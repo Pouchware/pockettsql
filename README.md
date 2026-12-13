@@ -93,6 +93,7 @@ docker compose -f docker-compose.oracle.yml up -d
   - **4-Table Star Join (200K fact × 3 dims, selective)**: **37.74 ms**.
   - **200K Parallel `GROUP BY`**: **48.49 ms** (`MAXDOP 4`) vs **94.12 ms** (`MAXDOP 1`, **1.94× speedup**).
   - **OLTP Parity Retained**: Go Pinned Table Point Lookup (16W) **65,526 QPS**, `SELECT 1` **68,859 QPS**.
+- **PostgreSQL 19.0 Optimizer Core (`v0.38`)**: Upgraded `pockettsql-planner` and `pockettsql-catalog` with PostgreSQL `REL_19_STABLE` optimizer techniques: 30K reservoir sampling + MCV list up to 100 entries with hypergeometric Wald CI pruning + physical ordering Pearson `correlation` (`__sys_column_stats.correlation`), Mackert-Lohman `index_pages_fetched` + `correlation^2` I/O cost and `HashMap`-accelerated `eqjoinsel`, `NOT NULL` constant folding (`IS [NOT] DISTINCT FROM`, `IS [NOT] NULL`, `COALESCE`), outer-join strength reduction (`LEFT/RIGHT -> INNER`, `FULL -> LEFT/RIGHT/INNER`, `LEFT -> AntiNullPad` on `not_null IS NULL`), `IN`/`EXISTS`/`NOT EXISTS` and non-null-proven `NOT IN` Semi/Anti-Join decorrelation, useless `LEFT JOIN` elimination & Self-Join Elimination (SJE), `InnerUnique` short-circuit on `HashJoin`/`MergeJoin`/`NestedLoopJoin`, mixed outer+inner DP reordering (`SpecialJoinInfo` + `join_is_legal_for_dp`, PG Identities 1 & 2), and `MinMaxIndexAgg` (`MIN`/`MAX` index shortcut) (`/healthz` `0.38.0`).
 
 ## Architectural Scope Boundaries
 

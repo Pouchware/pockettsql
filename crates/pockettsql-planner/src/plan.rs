@@ -12,7 +12,9 @@ use rusqlite::Connection;
 
 use crate::equiv::{EquivMember, EquivalenceSet};
 use crate::executor::execute_plan;
-use crate::rewrite::{combine_conjuncts, rewrite_select, split_conjuncts};
+use crate::rewrite::{
+    combine_conjuncts, rewrite_select, simplify_expr_with_nullability, split_conjuncts,
+};
 use crate::stats::{
     TableStats, col_is_ci_as, estimate_join_selectivity, estimate_predicate_selectivity,
     extract_col_ref, load_or_estimate_table_stats,
@@ -26,6 +28,7 @@ const CPU_OPERATOR_COST: f64 = 0.0025;
 const PARALLEL_SETUP_COST: f64 = 200.0;
 const PARALLEL_TUPLE_COST: f64 = 0.002;
 const PARALLEL_SCAN_MIN_ROWS: f64 = 4096.0;
+const EFFECTIVE_CACHE_SIZE_PAGES: f64 = 16_384.0;
 
 #[derive(Debug, Clone, Default)]
 pub struct PlannerConfig {
@@ -67,6 +70,10 @@ pub enum JoinOp {
     Right,
     Full,
     Cross,
+    Semi,
+    Anti,
+    /// `LEFT JOIN ... WHERE rhs.not_null_col IS NULL`: emits left rows with NULL-padded right slots.
+    AntiNullPad,
 }
 
 impl JoinOp {
@@ -77,6 +84,8 @@ impl JoinOp {
             JoinOp::Right => "Right Outer Join",
             JoinOp::Full => "Full Outer Join",
             JoinOp::Cross => "Cross Join",
+            JoinOp::Semi => "Left Semi Join",
+            JoinOp::Anti | JoinOp::AntiNullPad => "Left Anti Semi Join",
         }
     }
 }
@@ -158,6 +167,16 @@ pub struct AggSpec {
 pub type PathKey = (usize, String, bool); // (rel_idx, col_lower, asc)
 
 #[derive(Debug, Clone)]
+pub struct MinMaxTarget {
+    pub agg_key: String,
+    pub col_name: String,
+    pub index_name: String,
+    pub is_max: bool,
+    pub sql_type: SqlType,
+    pub eq_preds: Vec<(String, Expr)>,
+}
+
+#[derive(Debug, Clone)]
 pub enum PhysicalPlan {
     SeqScan {
         rel: RelScanSpec,
@@ -178,6 +197,11 @@ pub enum PhysicalPlan {
         cost: Cost,
         pathkeys: Vec<PathKey>,
     },
+    MinMaxIndexAgg {
+        rel: RelScanSpec,
+        targets: Vec<MinMaxTarget>,
+        cost: Cost,
+    },
     Filter {
         child: Box<PhysicalPlan>,
         pred: Expr,
@@ -193,6 +217,7 @@ pub enum PhysicalPlan {
         extra_preds: Vec<Expr>,
         /// True if `right` is the build side; false if `left` is the build side.
         build_right: bool,
+        inner_unique: bool,
         parallel: bool,
         workers: usize,
         push_minmax: bool,
@@ -205,6 +230,7 @@ pub enum PhysicalPlan {
         join_type: JoinOp,
         eq_keys: Vec<(Expr, Expr, bool)>,
         extra_preds: Vec<Expr>,
+        inner_unique: bool,
         est_rows: f64,
         cost: Cost,
         pathkeys: Vec<PathKey>,
@@ -214,6 +240,7 @@ pub enum PhysicalPlan {
         right: Box<PhysicalPlan>,
         join_type: JoinOp,
         extra_preds: Vec<Expr>,
+        inner_unique: bool,
         est_rows: f64,
         cost: Cost,
     },
@@ -266,6 +293,7 @@ impl PhysicalPlan {
             PhysicalPlan::SeqScan { cost, .. }
             | PhysicalPlan::ParallelSeqScan { cost, .. }
             | PhysicalPlan::IndexSeek { cost, .. }
+            | PhysicalPlan::MinMaxIndexAgg { cost, .. }
             | PhysicalPlan::Filter { cost, .. }
             | PhysicalPlan::HashJoin { cost, .. }
             | PhysicalPlan::MergeJoin { cost, .. }
@@ -294,6 +322,7 @@ impl PhysicalPlan {
             | PhysicalPlan::Limit { est_rows, .. }
             | PhysicalPlan::Distinct { est_rows, .. }
             | PhysicalPlan::Project { est_rows, .. } => *est_rows,
+            PhysicalPlan::MinMaxIndexAgg { .. } => 1.0,
         }
     }
 
@@ -314,16 +343,45 @@ impl PhysicalPlan {
             PhysicalPlan::SeqScan { rel, .. }
             | PhysicalPlan::ParallelSeqScan { rel, .. }
             | PhysicalPlan::IndexSeek { rel, .. } => rel.row_schema(),
+            PhysicalPlan::MinMaxIndexAgg { targets, .. } => targets
+                .iter()
+                .map(|t| RowColMeta {
+                    rel_idx: usize::MAX,
+                    alias_lower: String::new(),
+                    col_name: t.agg_key.clone(),
+                    col_lower: t.agg_key.to_ascii_lowercase(),
+                    sql_type: t.sql_type.clone(),
+                    nullable: true,
+                    ci_as: true,
+                })
+                .collect(),
             PhysicalPlan::Filter { child, .. }
             | PhysicalPlan::Sort { child, .. }
             | PhysicalPlan::TopNHeapSort { child, .. }
             | PhysicalPlan::Limit { child, .. }
             | PhysicalPlan::Distinct { child, .. } => child.output_schema(),
-            PhysicalPlan::HashJoin { left, right, .. }
-            | PhysicalPlan::MergeJoin { left, right, .. }
-            | PhysicalPlan::NestedLoopJoin { left, right, .. } => {
+            PhysicalPlan::HashJoin {
+                left,
+                right,
+                join_type,
+                ..
+            }
+            | PhysicalPlan::MergeJoin {
+                left,
+                right,
+                join_type,
+                ..
+            }
+            | PhysicalPlan::NestedLoopJoin {
+                left,
+                right,
+                join_type,
+                ..
+            } => {
                 let mut s = left.output_schema();
-                s.extend(right.output_schema());
+                if !matches!(join_type, JoinOp::Semi | JoinOp::Anti) {
+                    s.extend(right.output_schema());
+                }
                 s
             }
             PhysicalPlan::ParallelHashAggregate {
@@ -1431,6 +1489,28 @@ fn eval_const_usize(expr: &Expr, vars: &dyn SessionVarsView) -> Option<usize> {
     }
 }
 
+fn index_pages_fetched(tuples_fetched: f64, pages: f64, total_table_pages: f64) -> f64 {
+    let t = pages.max(1.0);
+    let total_pages = (total_table_pages + 1.0).max(t);
+    let mut b = EFFECTIVE_CACHE_SIZE_PAGES * t / total_pages;
+    if b <= 1.0 {
+        b = 1.0;
+    } else {
+        b = b.ceil();
+    }
+    let fetched = if t <= b {
+        ((2.0 * t * tuples_fetched) / (2.0 * t + tuples_fetched)).min(t)
+    } else {
+        let lim = (2.0 * t * b) / (2.0 * t - b);
+        if tuples_fetched <= lim {
+            (2.0 * t * tuples_fetched) / (2.0 * t + tuples_fetched)
+        } else {
+            b + (tuples_fetched - lim) * (t - b) / t
+        }
+    };
+    fetched.ceil().min(t)
+}
+
 fn build_single_rel_paths(
     rel: &RelScanSpec,
     vars: &dyn SessionVarsView,
@@ -1599,7 +1679,16 @@ fn build_single_rel_paths(
             let io_pages = if seek_rows <= 4.0 {
                 0.25 * seek_rows
             } else {
-                (seek_rows * 0.25).max(1.0).min(pages)
+                let max_io = index_pages_fetched(seek_rows, pages, pages);
+                let min_io = (seek_rows / total_rows * pages).clamp(1.0, pages);
+                let corr = idx
+                    .columns
+                    .first()
+                    .and_then(|c| rel.stats.column(c))
+                    .map(|cs| cs.correlation)
+                    .unwrap_or(if idx.is_primary_key { 1.0 } else { 0.0 });
+                let csq = (corr * corr).clamp(0.0, 1.0);
+                (max_io + csq * (min_io - max_io)).clamp(1.0, pages)
             };
             let cost = Cost {
                 startup: 0.0,
@@ -1653,7 +1742,6 @@ fn find_col_stats<'a>(
 }
 
 type MaskEqResult = (Vec<(Expr, Expr)>, Vec<(usize, String, usize, String)>);
-type RawJoinSpec = (usize, usize, JoinOp, Option<JoinHint>, Option<Expr>);
 
 fn mask_eq_keys(
     left_mask: usize,
@@ -1692,6 +1780,40 @@ fn mask_eq_keys(
     (exprs, pairs)
 }
 
+fn plan_is_unique_on_cols(
+    plan: &PhysicalPlan,
+    eq_cols_for_plan: &[String],
+    rels: &[RelScanSpec],
+) -> bool {
+    if eq_cols_for_plan.is_empty() {
+        return false;
+    }
+    let rel_idx = match plan {
+        PhysicalPlan::SeqScan { rel, .. }
+        | PhysicalPlan::ParallelSeqScan { rel, .. }
+        | PhysicalPlan::IndexSeek { rel, .. } => rel.rel_idx,
+        _ => return false,
+    };
+    let Some(rel) = rels.get(rel_idx) else {
+        return false;
+    };
+    rel_is_unique_on_cols(rel, eq_cols_for_plan)
+}
+
+fn rel_is_unique_on_cols(rel: &RelScanSpec, eq_cols: &[String]) -> bool {
+    if eq_cols.is_empty() {
+        return false;
+    }
+    rel.indexes.iter().any(|idx| {
+        (idx.is_primary_key || idx.is_unique)
+            && !idx.columns.is_empty()
+            && idx
+                .columns
+                .iter()
+                .all(|ic| eq_cols.iter().any(|ec| ec.eq_ignore_ascii_case(ic)))
+    })
+}
+
 fn estimate_join_pair_rows(
     left_rows: f64,
     right_rows: f64,
@@ -1700,7 +1822,11 @@ fn estimate_join_pair_rows(
     rels: &[RelScanSpec],
 ) -> f64 {
     if pairs.is_empty() {
-        return (left_rows * right_rows).max(1.0);
+        return match join_op {
+            JoinOp::Semi => left_rows.max(1.0),
+            JoinOp::Anti | JoinOp::AntiNullPad => 1.0,
+            _ => (left_rows * right_rows).max(1.0),
+        };
     }
     let mut sel = 1.0;
     for (ra, ca, rb, cb) in pairs {
@@ -1718,6 +1844,29 @@ fn estimate_join_pair_rows(
         JoinOp::Left => inner_est.max(left_rows),
         JoinOp::Right => inner_est.max(right_rows),
         JoinOp::Full => inner_est.max(left_rows + right_rows * 0.5),
+        JoinOp::Semi => {
+            // PG 19 compute_semi_anti_join_factors: semi match fraction scaled by inner NDV/distinctness
+            let (ra, ca, rb, cb) = &pairs[0];
+            let l_ndv = find_col_stats(rels, *ra, ca)
+                .map(|c| (c.ndv as f64).max(1.0))
+                .unwrap_or(left_rows.max(1.0));
+            let r_ndv = find_col_stats(rels, *rb, cb)
+                .map(|c| (c.ndv as f64).max(1.0))
+                .unwrap_or(right_rows.max(1.0));
+            let hit_frac = (r_ndv / l_ndv.max(r_ndv)).clamp(0.01, 1.0);
+            (left_rows * hit_frac).clamp(1.0, left_rows.max(1.0))
+        }
+        JoinOp::Anti | JoinOp::AntiNullPad => {
+            let (ra, ca, rb, cb) = &pairs[0];
+            let l_ndv = find_col_stats(rels, *ra, ca)
+                .map(|c| (c.ndv as f64).max(1.0))
+                .unwrap_or(left_rows.max(1.0));
+            let r_ndv = find_col_stats(rels, *rb, cb)
+                .map(|c| (c.ndv as f64).max(1.0))
+                .unwrap_or(right_rows.max(1.0));
+            let miss_frac = (1.0 - (r_ndv / l_ndv.max(r_ndv))).clamp(0.01, 1.0);
+            (left_rows * miss_frac).clamp(1.0, left_rows.max(1.0))
+        }
     }
 }
 
@@ -1741,6 +1890,11 @@ fn generate_join_candidates(
     let r_rows = rc.rows.max(1.0);
     let workers = cfg.effective_workers();
 
+    let left_cols: Vec<String> = eq_pairs.iter().map(|(_, ca, _, _)| ca.clone()).collect();
+    let right_cols: Vec<String> = eq_pairs.iter().map(|(_, _, _, cb)| cb.clone()).collect();
+    let right_unique = plan_is_unique_on_cols(right, &right_cols, rels);
+    let left_unique = plan_is_unique_on_cols(left, &left_cols, rels);
+
     let allow_hash = hint.is_none() || hint == Some(JoinHint::Hash);
     let allow_merge = hint.is_none() || hint == Some(JoinHint::Merge);
     let allow_loop = hint.is_none() || hint == Some(JoinHint::Loop);
@@ -1748,12 +1902,11 @@ fn generate_join_candidates(
     // 1. HashJoin (when equi-join keys exist)
     if allow_hash && !eq_exprs.is_empty() {
         let build_right = match join_op {
-            JoinOp::Inner => r_rows <= l_rows,
-            JoinOp::Left => true,   // build right, stream/probe left
-            JoinOp::Right => false, // build left, stream/probe right
-            JoinOp::Full => r_rows <= l_rows,
-            JoinOp::Cross => r_rows <= l_rows,
+            JoinOp::Inner | JoinOp::Full | JoinOp::Cross => r_rows <= l_rows,
+            JoinOp::Left | JoinOp::Semi | JoinOp::Anti | JoinOp::AntiNullPad => true,
+            JoinOp::Right => false,
         };
+        let build_unique = if build_right { right_unique } else { left_unique };
         let (build_c, probe_c) = if build_right { (rc, lc) } else { (lc, rc) };
         let par_probe = cfg.allow_parallel_disk() && workers > 1 && probe_c.rows >= 1024.0;
         let startup = build_c.total + build_c.rows * CPU_OPERATOR_COST * 2.0;
@@ -1764,12 +1917,11 @@ fn generate_join_candidates(
         };
         let total = startup + probe_c.total + probe_cpu + est_rows * CPU_TUPLE_COST;
         let push_minmax = eq_exprs.len() == 1
-            && matches!(join_op, JoinOp::Inner)
+            && matches!(join_op, JoinOp::Inner | JoinOp::Semi)
             && ((build_right
                 && matches!(left, PhysicalPlan::SeqScan { .. } | PhysicalPlan::ParallelSeqScan { .. }))
                 || (!build_right
                     && matches!(right, PhysicalPlan::SeqScan { .. } | PhysicalPlan::ParallelSeqScan { .. })));
-        let _ = rels;
         candidates.push(PhysicalPlan::HashJoin {
             left: Box::new(left.clone()),
             right: Box::new(right.clone()),
@@ -1777,6 +1929,7 @@ fn generate_join_candidates(
             eq_keys: eq_exprs.to_vec(),
             extra_preds: extra_preds.to_vec(),
             build_right,
+            inner_unique: build_unique,
             parallel: par_probe,
             workers,
             push_minmax,
@@ -1789,7 +1942,7 @@ fn generate_join_candidates(
         });
     }
 
-    // 2. MergeJoin (when equi-join keys exist)
+    // 2. MergeJoin (when equi-join keys exist; AntiNullPad handled via Hash/Loop or same merge structure)
     if allow_merge && !eq_exprs.is_empty() {
         let l_need: Vec<PathKey> = eq_pairs.iter().map(|(ra, ca, _, _)| (*ra, ca.clone(), true)).collect();
         let r_need: Vec<PathKey> = eq_pairs.iter().map(|(_, _, rb, cb)| (*rb, cb.clone(), true)).collect();
@@ -1851,7 +2004,10 @@ fn generate_join_candidates(
         let merge_startup = l_cost.startup.max(r_cost.startup);
         let merge_total =
             l_cost.total + r_cost.total + (l_rows + r_rows) * CPU_TUPLE_COST + est_rows * CPU_TUPLE_COST;
-        let out_pathkeys = if matches!(join_op, JoinOp::Inner | JoinOp::Left) {
+        let out_pathkeys = if matches!(
+            join_op,
+            JoinOp::Inner | JoinOp::Left | JoinOp::Semi | JoinOp::Anti | JoinOp::AntiNullPad
+        ) {
             l_need
         } else {
             Vec::new()
@@ -1866,6 +2022,7 @@ fn generate_join_candidates(
             join_type: join_op,
             eq_keys: eq_triples,
             extra_preds: extra_preds.to_vec(),
+            inner_unique: right_unique,
             est_rows,
             cost: Cost {
                 startup: merge_startup,
@@ -1886,12 +2043,17 @@ fn generate_join_candidates(
                 right: Box::new(r.clone()),
             });
         }
-        // Index-backed loop approximation vs full quadratic scan
+        // Index-backed loop approximation vs full quadratic scan (PG 19 inner_unique short-circuit discount)
         let inner_probe_cost = if matches!(right, PhysicalPlan::IndexSeek { .. }) && l_rows <= 5000.0
         {
             l_rows * (r_rows.log2().max(1.0) * RANDOM_PAGE_COST * 0.25 + CPU_TUPLE_COST)
         } else {
-            l_rows * (r_rows * CPU_OPERATOR_COST + rc.total * 0.1)
+            let factor = if right_unique || matches!(join_op, JoinOp::Semi | JoinOp::Anti | JoinOp::AntiNullPad) {
+                0.55
+            } else {
+                1.0
+            };
+            l_rows * (r_rows * CPU_OPERATOR_COST * factor + rc.total * 0.1)
         };
         let total = lc.total + rc.startup + inner_probe_cost + est_rows * CPU_TUPLE_COST;
         candidates.push(PhysicalPlan::NestedLoopJoin {
@@ -1899,6 +2061,7 @@ fn generate_join_candidates(
             right: Box::new(right.clone()),
             join_type: join_op,
             extra_preds: all_preds,
+            inner_unique: right_unique,
             est_rows,
             cost: Cost {
                 startup: lc.startup + rc.startup,
@@ -1914,19 +2077,21 @@ fn generate_join_candidates(
 fn expand_select_items(
     projection: &[SelectItem],
     rels: &[RelScanSpec],
+    orig_rel_count: usize,
     has_agg_or_gb: bool,
     group_by_exprs: &[Expr],
     aggs: &mut Vec<AggSpec>,
     referenced_cols: &mut [HashSet<String>],
 ) -> Option<Vec<(Expr, ColumnMeta)>> {
     let mut items = Vec::new();
+    let visible_rels = &rels[..orig_rel_count.min(rels.len())];
     for item in projection {
         match item {
             SelectItem::Wildcard => {
                 if has_agg_or_gb {
                     return None;
                 }
-                for (i, r) in rels.iter().enumerate() {
+                for (i, r) in visible_rels.iter().enumerate() {
                     for c in &r.table_meta.columns {
                         if c.is_computed {
                             continue;
@@ -1946,7 +2111,7 @@ fn expand_select_items(
                     return None;
                 }
                 let q = obj.table_name().to_ascii_lowercase();
-                let (i, r) = rels
+                let (i, r) = visible_rels
                     .iter()
                     .enumerate()
                     .find(|(_, r)| r.alias_lower == q || r.table_meta.table_name.eq_ignore_ascii_case(&q))?;
@@ -1983,6 +2148,722 @@ fn expand_select_items(
     Some(items)
 }
 
+#[derive(Debug, Clone)]
+struct RawJoinInput {
+    syn_lhs: usize,
+    right_rel: usize,
+    join_op: JoinOp,
+    hint: Option<JoinHint>,
+    on_expr: Option<Expr>,
+}
+
+fn expr_touches_alias_lower(expr: &Expr, alias_lower: &str) -> bool {
+    match expr {
+        Expr::CompoundIdent(parts) if parts.len() == 2 => parts[0].eq_ignore_ascii_case(alias_lower),
+        Expr::Unary { expr, .. }
+        | Expr::IsNull { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::Convert { expr, .. } => expr_touches_alias_lower(expr, alias_lower),
+        Expr::BinaryOp { left, right, .. } | Expr::IsDistinctFrom { left, right, .. } => {
+            expr_touches_alias_lower(left, alias_lower)
+                || expr_touches_alias_lower(right, alias_lower)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            expr_touches_alias_lower(expr, alias_lower)
+                || expr_touches_alias_lower(low, alias_lower)
+                || expr_touches_alias_lower(high, alias_lower)
+        }
+        Expr::InList { expr, list, .. } => {
+            expr_touches_alias_lower(expr, alias_lower)
+                || list.iter().any(|x| expr_touches_alias_lower(x, alias_lower))
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            expr_touches_alias_lower(expr, alias_lower)
+                || expr_touches_alias_lower(pattern, alias_lower)
+                || escape
+                    .as_deref()
+                    .is_some_and(|e| expr_touches_alias_lower(e, alias_lower))
+        }
+        Expr::Case {
+            operand,
+            when_clauses,
+            else_clause,
+        } => {
+            operand
+                .as_deref()
+                .is_some_and(|o| expr_touches_alias_lower(o, alias_lower))
+                || when_clauses.iter().any(|(w, t)| {
+                    expr_touches_alias_lower(w, alias_lower)
+                        || expr_touches_alias_lower(t, alias_lower)
+                })
+                || else_clause
+                    .as_deref()
+                    .is_some_and(|e| expr_touches_alias_lower(e, alias_lower))
+        }
+        Expr::FunctionCall { args, .. } => args.iter().any(|a| match a {
+            FunctionArg::Star => false,
+            FunctionArg::Expr(e) => expr_touches_alias_lower(e, alias_lower),
+        }),
+        _ => false,
+    }
+}
+
+fn rebind_alias_lower_in_expr(expr: &Expr, from_alias: &str, to_alias: &str) -> Expr {
+    match expr {
+        Expr::CompoundIdent(parts) if parts.len() == 2 && parts[0].eq_ignore_ascii_case(from_alias) => {
+            Expr::CompoundIdent(vec![to_alias.to_string(), parts[1].clone()])
+        }
+        Expr::Unary { op, expr } => Expr::Unary {
+            op: *op,
+            expr: Box::new(rebind_alias_lower_in_expr(expr, from_alias, to_alias)),
+        },
+        Expr::IsNull { expr, negated } => Expr::IsNull {
+            expr: Box::new(rebind_alias_lower_in_expr(expr, from_alias, to_alias)),
+            negated: *negated,
+        },
+        Expr::IsDistinctFrom {
+            left,
+            right,
+            negated,
+        } => Expr::IsDistinctFrom {
+            left: Box::new(rebind_alias_lower_in_expr(left, from_alias, to_alias)),
+            right: Box::new(rebind_alias_lower_in_expr(right, from_alias, to_alias)),
+            negated: *negated,
+        },
+        Expr::BinaryOp { op, left, right } => Expr::BinaryOp {
+            op: *op,
+            left: Box::new(rebind_alias_lower_in_expr(left, from_alias, to_alias)),
+            right: Box::new(rebind_alias_lower_in_expr(right, from_alias, to_alias)),
+        },
+        Expr::Between {
+            expr,
+            low,
+            high,
+            negated,
+        } => Expr::Between {
+            expr: Box::new(rebind_alias_lower_in_expr(expr, from_alias, to_alias)),
+            low: Box::new(rebind_alias_lower_in_expr(low, from_alias, to_alias)),
+            high: Box::new(rebind_alias_lower_in_expr(high, from_alias, to_alias)),
+            negated: *negated,
+        },
+        Expr::InList {
+            expr,
+            list,
+            negated,
+        } => Expr::InList {
+            expr: Box::new(rebind_alias_lower_in_expr(expr, from_alias, to_alias)),
+            list: list
+                .iter()
+                .map(|x| rebind_alias_lower_in_expr(x, from_alias, to_alias))
+                .collect(),
+            negated: *negated,
+        },
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+            negated,
+        } => Expr::Like {
+            expr: Box::new(rebind_alias_lower_in_expr(expr, from_alias, to_alias)),
+            pattern: Box::new(rebind_alias_lower_in_expr(pattern, from_alias, to_alias)),
+            escape: escape
+                .as_ref()
+                .map(|e| Box::new(rebind_alias_lower_in_expr(e, from_alias, to_alias))),
+            negated: *negated,
+        },
+        Expr::Cast {
+            expr,
+            sql_type,
+            is_try,
+        } => Expr::Cast {
+            expr: Box::new(rebind_alias_lower_in_expr(expr, from_alias, to_alias)),
+            sql_type: sql_type.clone(),
+            is_try: *is_try,
+        },
+        Expr::Case {
+            operand,
+            when_clauses,
+            else_clause,
+        } => Expr::Case {
+            operand: operand
+                .as_ref()
+                .map(|o| Box::new(rebind_alias_lower_in_expr(o, from_alias, to_alias))),
+            when_clauses: when_clauses
+                .iter()
+                .map(|(w, t)| {
+                    (
+                        rebind_alias_lower_in_expr(w, from_alias, to_alias),
+                        rebind_alias_lower_in_expr(t, from_alias, to_alias),
+                    )
+                })
+                .collect(),
+            else_clause: else_clause
+                .as_ref()
+                .map(|e| Box::new(rebind_alias_lower_in_expr(e, from_alias, to_alias))),
+        },
+        Expr::FunctionCall {
+            name,
+            distinct,
+            args,
+            within_group,
+            over,
+            ignore_nulls,
+        } => Expr::FunctionCall {
+            name: name.clone(),
+            distinct: *distinct,
+            args: args
+                .iter()
+                .map(|a| match a {
+                    FunctionArg::Star => FunctionArg::Star,
+                    FunctionArg::Expr(e) => {
+                        FunctionArg::Expr(rebind_alias_lower_in_expr(e, from_alias, to_alias))
+                    }
+                })
+                .collect(),
+            within_group: within_group.clone(),
+            over: over.clone(),
+            ignore_nulls: *ignore_nulls,
+        },
+        other => other.clone(),
+    }
+}
+
+fn expr_is_strict_for_rel(expr: &Expr, rel_idx: usize, rels: &[RelScanSpec]) -> bool {
+    let mut touched = HashSet::new();
+    collect_expr_rel_indices(expr, rels, &mut touched);
+    if !touched.contains(&rel_idx) {
+        return false;
+    }
+    match expr {
+        Expr::BinaryOp { op, left, right } => match op {
+            BinaryOp::And => {
+                expr_is_strict_for_rel(left, rel_idx, rels)
+                    || expr_is_strict_for_rel(right, rel_idx, rels)
+            }
+            BinaryOp::Or => {
+                expr_is_strict_for_rel(left, rel_idx, rels)
+                    && expr_is_strict_for_rel(right, rel_idx, rels)
+            }
+            BinaryOp::Eq
+            | BinaryOp::Neq
+            | BinaryOp::Lt
+            | BinaryOp::Le
+            | BinaryOp::Gt
+            | BinaryOp::Ge => true,
+            _ => false,
+        },
+        Expr::IsNull { negated, .. } => *negated,
+        Expr::Between { .. } | Expr::InList { .. } | Expr::Like { .. } => true,
+        _ => false,
+    }
+}
+
+fn expr_is_anti_null_check(expr: &Expr, rel_idx: usize, rels: &[RelScanSpec]) -> bool {
+    let Expr::IsNull { expr, negated: false } = expr else {
+        return false;
+    };
+    let Some((Some(alias), col)) = extract_col_ref(expr) else {
+        return false;
+    };
+    let r = &rels[rel_idx];
+    if !r.alias_lower.eq_ignore_ascii_case(&alias) {
+        return false;
+    }
+    r.table_meta
+        .columns
+        .iter()
+        .find(|c| c.name.eq_ignore_ascii_case(&col))
+        .is_some_and(|c| !c.nullable || c.is_primary_key)
+}
+
+fn can_expr_be_null(expr: &Expr, rels: &[RelScanSpec], extra_conjs: &[Expr]) -> bool {
+    match expr {
+        Expr::Null => true,
+        Expr::Bool(_) | Expr::Int(_) | Expr::Float(_) | Expr::String { .. } | Expr::Binary(_) => false,
+        Expr::Ident(_) | Expr::CompoundIdent(_) => {
+            let Some((qual, col)) = extract_col_ref(expr) else {
+                return true;
+            };
+            let rel_opt = match qual {
+                Some(ref q) => rels.iter().find(|r| {
+                    r.alias_lower.eq_ignore_ascii_case(q)
+                        || r.table_meta.table_name.eq_ignore_ascii_case(q)
+                }),
+                None => {
+                    let matching: Vec<_> = rels
+                        .iter()
+                        .filter(|r| {
+                            r.table_meta
+                                .columns
+                                .iter()
+                                .any(|c| c.name.eq_ignore_ascii_case(&col))
+                        })
+                        .collect();
+                    if matching.len() == 1 {
+                        matching.into_iter().next()
+                    } else {
+                        None
+                    }
+                }
+            };
+            let Some(r) = rel_opt else {
+                return true;
+            };
+            let phys = r
+                .col_alias_map
+                .get(&col.to_ascii_lowercase())
+                .map(|s| s.as_str())
+                .unwrap_or(col.as_str());
+            let cat_not_null = r
+                .table_meta
+                .columns
+                .iter()
+                .find(|c| c.name.eq_ignore_ascii_case(phys))
+                .is_some_and(|c| !c.nullable || c.is_primary_key);
+            if cat_not_null {
+                return false;
+            }
+            let has_not_null_filter = extra_conjs.iter().chain(r.base_filters.iter()).any(|f| {
+                matches!(
+                    f,
+                    Expr::IsNull { expr: inner, negated: true }
+                    if extract_col_ref(inner).is_some_and(|(iq, ic)| {
+                        ic.eq_ignore_ascii_case(&col)
+                            && iq.as_deref().is_none_or(|a| {
+                                a.eq_ignore_ascii_case(&r.alias_lower)
+                                    || a.eq_ignore_ascii_case(&r.table_meta.table_name)
+                            })
+                    })
+                )
+            });
+            !has_not_null_filter
+        }
+        Expr::Cast { expr, .. } | Expr::Unary { expr, .. } => {
+            can_expr_be_null(expr, rels, extra_conjs)
+        }
+        _ => true,
+    }
+}
+
+fn col_type_is_sqlite_ordered(ty: &SqlType) -> bool {
+    matches!(
+        ty,
+        SqlType::Bit
+            | SqlType::TinyInt
+            | SqlType::SmallInt
+            | SqlType::Int
+            | SqlType::BigInt
+            | SqlType::Real
+            | SqlType::Float
+            | SqlType::Date
+            | SqlType::DateTime
+            | SqlType::DateTime2(_)
+    )
+}
+
+#[derive(Debug, Clone)]
+struct SpecialJoinInfo {
+    min_lhs: usize,
+    min_rhs: usize,
+    syn_lhs: usize,
+    syn_rhs: usize,
+    join_op: JoinOp,
+    hint: Option<JoinHint>,
+    eq_pairs: Vec<(usize, String, usize, String)>,
+    extra_preds: Vec<Expr>,
+}
+
+fn join_is_legal_for_dp(
+    lm: usize,
+    rm: usize,
+    special_joins: &[SpecialJoinInfo],
+) -> Option<(JoinOp, Option<usize>)> {
+    let mask = lm | rm;
+    let mut matched_idx: Option<usize> = None;
+
+    for (idx, sj) in special_joins.iter().enumerate() {
+        let sj_all = sj.min_lhs | sj.min_rhs;
+        if (lm & sj_all) == sj_all || (rm & sj_all) == sj_all {
+            continue;
+        }
+        let rhs_touches_mask = (mask & sj.min_rhs) != 0;
+        let lhs_touches_mask = (mask & sj.min_lhs) != 0;
+        if !rhs_touches_mask && !lhs_touches_mask {
+            continue;
+        }
+
+        if (lm & sj.min_rhs) != 0 && (rm & sj.min_rhs) != 0 {
+            return None;
+        }
+        if matches!(sj.join_op, JoinOp::Full) {
+            if lm == sj.syn_lhs && rm == sj.syn_rhs {
+                if matched_idx.is_some() {
+                    return None;
+                }
+                matched_idx = Some(idx);
+                continue;
+            }
+            return None;
+        }
+
+        let whole_lhs_in = (lm & sj.min_lhs) == sj.min_lhs;
+        let whole_rhs_in = (rm & sj.min_rhs) == sj.min_rhs;
+        if whole_lhs_in && whole_rhs_in && (lm & sj.syn_rhs) == 0 && (rm & sj.syn_lhs) == 0 {
+            if matched_idx.is_some() {
+                return None;
+            }
+            matched_idx = Some(idx);
+            continue;
+        }
+
+        if rhs_touches_mask {
+            return None;
+        }
+    }
+
+    match matched_idx {
+        Some(idx) => Some((special_joins[idx].join_op, Some(idx))),
+        None => Some((JoinOp::Inner, None)),
+    }
+}
+
+fn collect_all_expr_refs(
+    expr: &Expr,
+    rels: &[RelScanSpec],
+    referenced: &mut [HashSet<String>],
+) {
+    match expr {
+        Expr::CompoundIdent(parts) if parts.len() == 2 => {
+            if let Some(i) = rels.iter().position(|r| r.alias_lower == parts[0]) {
+                referenced[i].insert(parts[1].to_ascii_lowercase());
+            }
+        }
+        Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } | Expr::Cast { expr, .. } => {
+            collect_all_expr_refs(expr, rels, referenced);
+        }
+        Expr::Convert { expr, style, .. } => {
+            collect_all_expr_refs(expr, rels, referenced);
+            if let Some(s) = style {
+                collect_all_expr_refs(s, rels, referenced);
+            }
+        }
+        Expr::BinaryOp { left, right, .. } | Expr::IsDistinctFrom { left, right, .. } => {
+            collect_all_expr_refs(left, rels, referenced);
+            collect_all_expr_refs(right, rels, referenced);
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            collect_all_expr_refs(expr, rels, referenced);
+            collect_all_expr_refs(low, rels, referenced);
+            collect_all_expr_refs(high, rels, referenced);
+        }
+        Expr::InList { expr, list, .. } => {
+            collect_all_expr_refs(expr, rels, referenced);
+            for x in list {
+                collect_all_expr_refs(x, rels, referenced);
+            }
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            collect_all_expr_refs(expr, rels, referenced);
+            collect_all_expr_refs(pattern, rels, referenced);
+            if let Some(e) = escape {
+                collect_all_expr_refs(e, rels, referenced);
+            }
+        }
+        Expr::Case {
+            operand,
+            when_clauses,
+            else_clause,
+        } => {
+            if let Some(o) = operand {
+                collect_all_expr_refs(o, rels, referenced);
+            }
+            for (w, t) in when_clauses {
+                collect_all_expr_refs(w, rels, referenced);
+                collect_all_expr_refs(t, rels, referenced);
+            }
+            if let Some(e) = else_clause {
+                collect_all_expr_refs(e, rels, referenced);
+            }
+        }
+        Expr::FunctionCall { args, .. } => {
+            for a in args {
+                if let FunctionArg::Expr(e) = a {
+                    collect_all_expr_refs(e, rels, referenced);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Resolves an expression from inside a subquery (`sub_rel` first, fallback to `outer_rels`).
+fn resolve_subquery_expr(
+    expr: &Expr,
+    sub_rel: &RelScanSpec,
+    sub_orig_alias: &str,
+    outer_rels: &[RelScanSpec],
+) -> Option<Expr> {
+    match expr {
+        Expr::Null
+        | Expr::Bool(_)
+        | Expr::Int(_)
+        | Expr::Float(_)
+        | Expr::String { .. }
+        | Expr::Binary(_)
+        | Expr::Var(_)
+        | Expr::SysVar(_) => Some(expr.clone()),
+        Expr::Ident(col) => {
+            let col_low = col.to_ascii_lowercase();
+            let phys = sub_rel
+                .col_alias_map
+                .get(&col_low)
+                .map(|s| s.as_str())
+                .unwrap_or(&col_low);
+            if sub_rel
+                .table_meta
+                .columns
+                .iter()
+                .any(|c| c.name.eq_ignore_ascii_case(phys))
+            {
+                return Some(Expr::CompoundIdent(vec![
+                    sub_rel.alias_lower.clone(),
+                    phys.to_string(),
+                ]));
+            }
+            // Fallback to outer rels if unqualified
+            let mut found = None;
+            for r in outer_rels {
+                let p = r
+                    .col_alias_map
+                    .get(&col_low)
+                    .map(|s| s.as_str())
+                    .unwrap_or(&col_low);
+                if r.table_meta
+                    .columns
+                    .iter()
+                    .any(|c| c.name.eq_ignore_ascii_case(p))
+                {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some((r.alias_lower.clone(), p.to_string()));
+                }
+            }
+            found.map(|(a, c)| Expr::CompoundIdent(vec![a, c]))
+        }
+        Expr::CompoundIdent(parts) if parts.len() == 2 || parts.len() == 3 => {
+            let alias_part = if parts.len() == 2 {
+                parts[0].to_ascii_lowercase()
+            } else {
+                parts[1].to_ascii_lowercase()
+            };
+            let col_part = parts.last()?.to_ascii_lowercase();
+            if alias_part == sub_orig_alias
+                || alias_part == sub_rel.alias_lower
+                || sub_rel.table_meta.table_name.eq_ignore_ascii_case(&alias_part)
+            {
+                let phys = sub_rel
+                    .col_alias_map
+                    .get(&col_part)
+                    .map(|s| s.as_str())
+                    .unwrap_or(&col_part);
+                if sub_rel
+                    .table_meta
+                    .columns
+                    .iter()
+                    .any(|c| c.name.eq_ignore_ascii_case(phys))
+                {
+                    return Some(Expr::CompoundIdent(vec![
+                        sub_rel.alias_lower.clone(),
+                        phys.to_string(),
+                    ]));
+                }
+            }
+            outer_rels.iter().find_map(|r| {
+                if r.alias_lower == alias_part || r.table_meta.table_name.eq_ignore_ascii_case(&alias_part)
+                {
+                    let phys = r
+                        .col_alias_map
+                        .get(&col_part)
+                        .map(|s| s.as_str())
+                        .unwrap_or(&col_part);
+                    if r.table_meta
+                        .columns
+                        .iter()
+                        .any(|c| c.name.eq_ignore_ascii_case(phys))
+                    {
+                        return Some(Expr::CompoundIdent(vec![
+                            r.alias_lower.clone(),
+                            phys.to_string(),
+                        ]));
+                    }
+                }
+                None
+            })
+        }
+        Expr::Unary { op, expr } => Some(Expr::Unary {
+            op: *op,
+            expr: Box::new(resolve_subquery_expr(expr, sub_rel, sub_orig_alias, outer_rels)?),
+        }),
+        Expr::BinaryOp { op, left, right } => Some(Expr::BinaryOp {
+            op: *op,
+            left: Box::new(resolve_subquery_expr(left, sub_rel, sub_orig_alias, outer_rels)?),
+            right: Box::new(resolve_subquery_expr(right, sub_rel, sub_orig_alias, outer_rels)?),
+        }),
+        Expr::IsNull { expr, negated } => Some(Expr::IsNull {
+            expr: Box::new(resolve_subquery_expr(expr, sub_rel, sub_orig_alias, outer_rels)?),
+            negated: *negated,
+        }),
+        Expr::Between {
+            expr,
+            low,
+            high,
+            negated,
+        } => Some(Expr::Between {
+            expr: Box::new(resolve_subquery_expr(expr, sub_rel, sub_orig_alias, outer_rels)?),
+            low: Box::new(resolve_subquery_expr(low, sub_rel, sub_orig_alias, outer_rels)?),
+            high: Box::new(resolve_subquery_expr(high, sub_rel, sub_orig_alias, outer_rels)?),
+            negated: *negated,
+        }),
+        Expr::InList {
+            expr,
+            list,
+            negated,
+        } => Some(Expr::InList {
+            expr: Box::new(resolve_subquery_expr(expr, sub_rel, sub_orig_alias, outer_rels)?),
+            list: list
+                .iter()
+                .map(|x| resolve_subquery_expr(x, sub_rel, sub_orig_alias, outer_rels))
+                .collect::<Option<Vec<_>>>()?,
+            negated: *negated,
+        }),
+        Expr::Cast {
+            expr,
+            sql_type,
+            is_try,
+        } => Some(Expr::Cast {
+            expr: Box::new(resolve_subquery_expr(expr, sub_rel, sub_orig_alias, outer_rels)?),
+            sql_type: sql_type.clone(),
+            is_try: *is_try,
+        }),
+        _ => None,
+    }
+}
+
+fn try_build_minmax_index_agg(
+    rel: &RelScanSpec,
+    aggs: &[AggSpec],
+) -> Option<PhysicalPlan> {
+    if aggs.is_empty() {
+        return None;
+    }
+    let mut eq_map: HashMap<String, Expr> = HashMap::new();
+    for f in &rel.base_filters {
+        if let Expr::BinaryOp {
+            op: BinaryOp::Eq,
+            left,
+            right,
+        } = f
+        {
+            if let (Some((_, c)), true) = (extract_col_ref(left), is_const_literal(right)) {
+                eq_map.insert(c.to_ascii_lowercase(), right.as_ref().clone());
+            } else if let (true, Some((_, c))) = (is_const_literal(left), extract_col_ref(right)) {
+                eq_map.insert(c.to_ascii_lowercase(), left.as_ref().clone());
+            } else {
+                return None;
+            }
+        } else {
+            return None;
+        }
+    }
+
+    let mut targets = Vec::with_capacity(aggs.len());
+    for agg in aggs {
+        let (target_expr, is_max) = match &agg.kind {
+            AggFuncKind::Min(e) => (e, false),
+            AggFuncKind::Max(e) => (e, true),
+            _ => return None,
+        };
+        let (_, col_name) = extract_col_ref(target_expr)?;
+        let col_low = col_name.to_ascii_lowercase();
+        let col_meta = rel
+            .table_meta
+            .columns
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(&col_low))?;
+        if !col_type_is_sqlite_ordered(&col_meta.sql_type) {
+            return None;
+        }
+
+        let mut chosen_idx: Option<&IndexMeta> = None;
+        let mut used_eqs: Vec<(String, Expr)> = Vec::new();
+        for idx in &rel.indexes {
+            if idx.columns.is_empty() {
+                continue;
+            }
+            if eq_map.is_empty() {
+                if idx.columns[0].eq_ignore_ascii_case(&col_low) {
+                    chosen_idx = Some(idx);
+                    break;
+                }
+            } else {
+                let mut idx_eqs = Vec::new();
+                let mut matched_target = false;
+                for ic in &idx.columns {
+                    let ic_low = ic.to_ascii_lowercase();
+                    if ic_low == col_low && idx_eqs.len() == eq_map.len() {
+                        matched_target = true;
+                        break;
+                    }
+                    if let Some(v) = eq_map.get(&ic_low) {
+                        idx_eqs.push((ic_low, v.clone()));
+                    } else {
+                        break;
+                    }
+                }
+                if matched_target {
+                    chosen_idx = Some(idx);
+                    used_eqs = idx_eqs;
+                    break;
+                }
+            }
+        }
+        let idx = chosen_idx?;
+        targets.push(MinMaxTarget {
+            agg_key: agg.key.clone(),
+            col_name: col_meta.name.clone(),
+            index_name: idx.name.clone(),
+            is_max,
+            sql_type: agg.sql_type.clone(),
+            eq_preds: used_eqs,
+        });
+    }
+
+    Some(PhysicalPlan::MinMaxIndexAgg {
+        rel: rel.clone(),
+        cost: Cost {
+            startup: 0.0,
+            total: 1.0 * (targets.len() as f64),
+            rows: 1.0,
+        },
+        targets,
+    })
+}
+
 fn build_plan_internal(
     sel: &SelectStmt,
     conn: &Connection,
@@ -2008,7 +2889,8 @@ fn build_plan_internal(
         return None;
     }
 
-    // Verify all expressions are supported before scanning catalog/stats
+    // Verify all expressions are supported before scanning catalog/stats.
+    // Top-level WHERE IN/EXISTS/NOT EXISTS conjuncts are eligible for semi/anti-join decorrelation.
     for item in &q.projection {
         if let SelectItem::Expr { expr, .. } = item
             && !expr_is_supported(expr)
@@ -2016,10 +2898,22 @@ fn build_plan_internal(
             return None;
         }
     }
-    if let Some(w) = &q.where_clause
-        && !expr_is_supported(w)
-    {
-        return None;
+    let mut raw_where_plain: Vec<Expr> = Vec::new();
+    let mut raw_where_sublinks: Vec<Expr> = Vec::new();
+    if let Some(w) = &q.where_clause {
+        let mut conjs = Vec::new();
+        split_conjuncts(w, &mut conjs);
+        for c in conjs {
+            match &c {
+                Expr::InSubquery { .. } | Expr::Exists { .. } => raw_where_sublinks.push(c),
+                other => {
+                    if !expr_is_supported(other) {
+                        return None;
+                    }
+                    raw_where_plain.push(c);
+                }
+            }
+        }
     }
     for gb in &q.group_by {
         if !expr_is_supported(gb) {
@@ -2050,6 +2944,7 @@ fn build_plan_internal(
     }
 
     let has_joins = q.from.len() > 1 || q.from.iter().any(|t| !t.joins.is_empty());
+    let has_sublinks = !raw_where_sublinks.is_empty();
     let has_derived = q.from.iter().any(|t| {
         matches!(t.factor, TableFactor::Derived { .. })
             || t.joins.iter().any(|j| matches!(j.right, TableFactor::Derived { .. }))
@@ -2065,6 +2960,7 @@ fn build_plan_internal(
     if !cfg.force_for_showplan
         && sel.query_hints.join_hint.is_none()
         && !has_joins
+        && !has_sublinks
         && !has_derived
         && !has_agg
     {
@@ -2074,7 +2970,7 @@ fn build_plan_internal(
     // Extract base relations and join sequence
     let mut rels: Vec<RelScanSpec> = Vec::new();
     let mut derived_wheres: Vec<(usize, Expr)> = Vec::new();
-    let mut raw_joins: Vec<RawJoinSpec> = Vec::new();
+    let mut raw_joins: Vec<RawJoinInput> = Vec::new();
     let mut used_aliases = HashSet::new();
 
     for (tref_i, tref) in q.from.iter().enumerate() {
@@ -2123,10 +3019,15 @@ fn build_plan_internal(
         });
 
         if tref_i > 0 {
-            raw_joins.push((rel_idx - 1, rel_idx, JoinOp::Cross, None, None));
+            raw_joins.push(RawJoinInput {
+                syn_lhs: (0..rel_idx).fold(0usize, |m, k| m | (1 << k)),
+                right_rel: rel_idx,
+                join_op: JoinOp::Cross,
+                hint: None,
+                on_expr: None,
+            });
         }
 
-        let mut left_head = rel_idx;
         for j in &tref.joins {
             let ext_r = extract_rel_from_factor(&j.right, conn, vars)?;
             let mut r_alias_low = ext_r.alias.to_ascii_lowercase();
@@ -2182,12 +3083,293 @@ fn build_plan_internal(
                 JoinType::Cross => JoinOp::Cross,
                 JoinType::CrossApply | JoinType::OuterApply => return None,
             };
-            raw_joins.push((left_head, r_idx, jop, j.hint, j.on.clone()));
-            left_head = r_idx;
+            raw_joins.push(RawJoinInput {
+                syn_lhs: (0..r_idx).fold(0usize, |m, k| m | (1 << k)),
+                right_rel: r_idx,
+                join_op: jop,
+                hint: j.hint,
+                on_expr: j.on.clone(),
+            });
         }
     }
 
-    // Threshold check for single-table aggregates without joins/hints/showplan
+    let orig_rel_count = rels.len();
+
+    // PG 19 `subselect.c` Semi-Join & Anti-Join Decorrelation (`IN`, `NOT IN`, `EXISTS`, `NOT EXISTS`)
+    for sublink in raw_where_sublinks {
+        match sublink {
+            Expr::InSubquery {
+                expr: outer_expr,
+                subquery,
+                negated,
+            } => {
+                if !expr_is_supported(&outer_expr)
+                    || !subquery.ctes.is_empty()
+                    || !subquery.order_by.is_empty()
+                    || subquery.offset.is_some()
+                    || subquery.fetch.is_some()
+                {
+                    return None;
+                }
+                let SetExpr::Query(sq) = &subquery.body else {
+                    return None;
+                };
+                if sq.distinct
+                    || sq.top.is_some()
+                    || !sq.group_by.is_empty()
+                    || sq.group_by_sets.is_some()
+                    || sq.having.is_some()
+                    || !sq.window_defs.is_empty()
+                    || sq.from.len() != 1
+                    || !sq.from[0].joins.is_empty()
+                    || sq.projection.len() != 1
+                {
+                    return None;
+                }
+                let SelectItem::Expr {
+                    expr: inner_proj, ..
+                } = &sq.projection[0]
+                else {
+                    return None;
+                };
+                if !expr_is_supported(inner_proj) || expr_contains_agg(inner_proj) {
+                    return None;
+                }
+                let ext_sub = extract_rel_from_factor(&sq.from[0].factor, conn, vars)?;
+                let orig_sub_alias = ext_sub.alias.to_ascii_lowercase();
+                let sub_idx = rels.len();
+                let sub_alias_low = format!("__sub_{sub_idx}");
+                used_aliases.insert(sub_alias_low.clone());
+
+                let sub_stats = load_or_estimate_table_stats(conn, &ext_sub.table_meta).ok()?;
+                let mut sub_indexes =
+                    load_table_indexes(conn, ext_sub.table_meta.object_id).unwrap_or_default();
+                if !sub_indexes.iter().any(|ix| ix.is_primary_key) {
+                    let pk_cols: Vec<String> = ext_sub
+                        .table_meta
+                        .columns
+                        .iter()
+                        .filter(|c| c.is_primary_key)
+                        .map(|c| c.name.clone())
+                        .collect();
+                    if !pk_cols.is_empty() {
+                        sub_indexes.push(IndexMeta {
+                            object_id: ext_sub.table_meta.object_id,
+                            index_id: 1,
+                            name: format!("PK_{}", ext_sub.table_meta.table_name),
+                            is_unique: true,
+                            is_primary_key: true,
+                            columns: pk_cols,
+                        });
+                    }
+                }
+                let mut sub_rel = RelScanSpec {
+                    rel_idx: sub_idx,
+                    display_name: format!(
+                        "{}.{}",
+                        ext_sub.table_meta.schema_name, ext_sub.table_meta.table_name
+                    ),
+                    table_meta: ext_sub.table_meta,
+                    alias: sub_alias_low.clone(),
+                    alias_lower: sub_alias_low,
+                    stats: sub_stats,
+                    indexes: sub_indexes,
+                    needed_cols: Vec::new(),
+                    col_alias_map: ext_sub.col_alias_map,
+                    base_filters: Vec::new(),
+                    selectivity: 1.0,
+                };
+
+                let mut sub_local_conjs = Vec::new();
+                if let Some(dw) = ext_sub.derived_where {
+                    if !expr_is_supported(&dw) {
+                        return None;
+                    }
+                    let res = resolve_subquery_expr(&dw, &sub_rel, &orig_sub_alias, &[])?;
+                    split_conjuncts(&res, &mut sub_local_conjs);
+                }
+                if let Some(sw) = &sq.where_clause {
+                    if !expr_is_supported(sw) {
+                        return None;
+                    }
+                    // Reject correlated predicates inside IN (let SQLite handle correlated IN)
+                    let res = resolve_subquery_expr(sw, &sub_rel, &orig_sub_alias, &[])?;
+                    split_conjuncts(&res, &mut sub_local_conjs);
+                }
+
+                let inner_can =
+                    resolve_subquery_expr(inner_proj, &sub_rel, &orig_sub_alias, &[])?;
+
+                // PG 19 commit 383eb21eb: only convert NOT IN to ANTI JOIN when BOTH sides proven NOT NULL!
+                if negated {
+                    let sub_slice = std::slice::from_ref(&sub_rel);
+                    if can_expr_be_null(&outer_expr, &rels[..orig_rel_count], &raw_where_plain)
+                        || can_expr_be_null(&inner_can, sub_slice, &sub_local_conjs)
+                    {
+                        return None;
+                    }
+                }
+
+                sub_rel.base_filters.extend(sub_local_conjs);
+                let mut touched_outer = HashSet::new();
+                let mut tmp_ref = vec![HashSet::new(); orig_rel_count];
+                let outer_can =
+                    resolve_and_canonicalize_expr(&outer_expr, &rels[..orig_rel_count], &mut tmp_ref)?;
+                collect_expr_rel_indices(&outer_can, &rels[..orig_rel_count], &mut touched_outer);
+                let syn_lhs = if touched_outer.is_empty() {
+                    1usize
+                } else {
+                    touched_outer.iter().fold(0usize, |m, &ri| m | (1 << ri))
+                };
+
+                rels.push(sub_rel);
+                raw_joins.push(RawJoinInput {
+                    syn_lhs,
+                    right_rel: sub_idx,
+                    join_op: if negated { JoinOp::Anti } else { JoinOp::Semi },
+                    hint: None,
+                    on_expr: Some(Expr::BinaryOp {
+                        op: BinaryOp::Eq,
+                        left: Box::new(outer_can),
+                        right: Box::new(inner_can),
+                    }),
+                });
+            }
+            Expr::Exists { subquery, negated } => {
+                if !subquery.ctes.is_empty()
+                    || !subquery.order_by.is_empty()
+                    || subquery.offset.is_some()
+                    || subquery.fetch.is_some()
+                {
+                    return None;
+                }
+                let SetExpr::Query(sq) = &subquery.body else {
+                    return None;
+                };
+                if sq.distinct
+                    || sq.top.is_some()
+                    || !sq.group_by.is_empty()
+                    || sq.group_by_sets.is_some()
+                    || sq.having.is_some()
+                    || !sq.window_defs.is_empty()
+                    || sq.from.len() != 1
+                    || !sq.from[0].joins.is_empty()
+                {
+                    return None;
+                }
+                let ext_sub = extract_rel_from_factor(&sq.from[0].factor, conn, vars)?;
+                let orig_sub_alias = ext_sub.alias.to_ascii_lowercase();
+                let sub_idx = rels.len();
+                let sub_alias_low = format!("__sub_{sub_idx}");
+                used_aliases.insert(sub_alias_low.clone());
+
+                let sub_stats = load_or_estimate_table_stats(conn, &ext_sub.table_meta).ok()?;
+                let mut sub_indexes =
+                    load_table_indexes(conn, ext_sub.table_meta.object_id).unwrap_or_default();
+                if !sub_indexes.iter().any(|ix| ix.is_primary_key) {
+                    let pk_cols: Vec<String> = ext_sub
+                        .table_meta
+                        .columns
+                        .iter()
+                        .filter(|c| c.is_primary_key)
+                        .map(|c| c.name.clone())
+                        .collect();
+                    if !pk_cols.is_empty() {
+                        sub_indexes.push(IndexMeta {
+                            object_id: ext_sub.table_meta.object_id,
+                            index_id: 1,
+                            name: format!("PK_{}", ext_sub.table_meta.table_name),
+                            is_unique: true,
+                            is_primary_key: true,
+                            columns: pk_cols,
+                        });
+                    }
+                }
+                let mut sub_rel = RelScanSpec {
+                    rel_idx: sub_idx,
+                    display_name: format!(
+                        "{}.{}",
+                        ext_sub.table_meta.schema_name, ext_sub.table_meta.table_name
+                    ),
+                    table_meta: ext_sub.table_meta,
+                    alias: sub_alias_low.clone(),
+                    alias_lower: sub_alias_low.clone(),
+                    stats: sub_stats,
+                    indexes: sub_indexes,
+                    needed_cols: Vec::new(),
+                    col_alias_map: ext_sub.col_alias_map,
+                    base_filters: Vec::new(),
+                    selectivity: 1.0,
+                };
+
+                let mut corr_preds = Vec::new();
+                let mut has_corr_eq = false;
+                let mut touched_outer = HashSet::new();
+
+                if let Some(dw) = ext_sub.derived_where {
+                    if !expr_is_supported(&dw) {
+                        return None;
+                    }
+                    let res = resolve_subquery_expr(&dw, &sub_rel, &orig_sub_alias, &[])?;
+                    split_conjuncts(&res, &mut sub_rel.base_filters);
+                }
+
+                let sw = sq.where_clause.as_ref()?;
+                if !expr_is_supported(sw) {
+                    return None;
+                }
+                let mut sw_conjs = Vec::new();
+                split_conjuncts(sw, &mut sw_conjs);
+                for c in sw_conjs {
+                    let res = resolve_subquery_expr(
+                        &c,
+                        &sub_rel,
+                        &orig_sub_alias,
+                        &rels[..orig_rel_count],
+                    )?;
+                    let touches_sub = expr_touches_alias_lower(&res, &sub_alias_low);
+                    let mut outer_hits = HashSet::new();
+                    collect_expr_rel_indices(&res, &rels[..orig_rel_count], &mut outer_hits);
+                    if touches_sub && outer_hits.is_empty() {
+                        sub_rel.base_filters.push(res);
+                    } else if touches_sub && !outer_hits.is_empty() {
+                        if let Expr::BinaryOp {
+                            op: BinaryOp::Eq,
+                            left,
+                            right,
+                        } = &res
+                            && extract_col_ref(left).is_some()
+                            && extract_col_ref(right).is_some()
+                        {
+                            has_corr_eq = true;
+                        }
+                        touched_outer.extend(outer_hits);
+                        corr_preds.push(res);
+                    } else {
+                        // Outer-only correlated constant inside EXISTS -> fallback cleanly
+                        return None;
+                    }
+                }
+                if !has_corr_eq {
+                    return None;
+                }
+
+                let on_expr = combine_conjuncts(corr_preds)?;
+                let syn_lhs = touched_outer.iter().fold(0usize, |m, &ri| m | (1 << ri));
+                rels.push(sub_rel);
+                raw_joins.push(RawJoinInput {
+                    syn_lhs,
+                    right_rel: sub_idx,
+                    join_op: if negated { JoinOp::Anti } else { JoinOp::Semi },
+                    hint: None,
+                    on_expr: Some(on_expr),
+                });
+            }
+            _ => return None,
+        }
+    }
+
+    // Threshold check for single-table aggregates without joins/sublinks/hints/showplan
     if !cfg.force_for_showplan
         && sel.query_hints.join_hint.is_none()
         && rels.len() == 1
@@ -2204,16 +3386,20 @@ fn build_plan_internal(
 
     // Rebind derived inner WHERE clauses onto rel.base_filters
     for (rel_idx, dw) in derived_wheres {
-        let can = resolve_and_canonicalize_expr(&dw, &rels[rel_idx..=rel_idx], &mut referenced_cols[rel_idx..=rel_idx])
-            .or_else(|| resolve_and_canonicalize_expr(&dw, &rels, &mut referenced_cols))?;
+        let can = resolve_and_canonicalize_expr(
+            &dw,
+            &rels[rel_idx..=rel_idx],
+            &mut referenced_cols[rel_idx..=rel_idx],
+        )
+        .or_else(|| resolve_and_canonicalize_expr(&dw, &rels, &mut referenced_cols))?;
         split_conjuncts(&can, &mut rels[rel_idx].base_filters);
     }
 
-    // Resolve projection, group_by, having, order_by, where, and join predicates
+    // Resolve projection, group_by, having, order_by, WHERE, and JOIN ON
     let mut group_by_can = Vec::with_capacity(q.group_by.len());
     let mut group_by_metas = Vec::with_capacity(q.group_by.len());
     for (gi, gb) in q.group_by.iter().enumerate() {
-        let can = resolve_and_canonicalize_expr(gb, &rels, &mut referenced_cols)?;
+        let can = resolve_and_canonicalize_expr(gb, &rels[..orig_rel_count], &mut referenced_cols)?;
         let (ty, nullable) = infer_expr_type(&can, &rels);
         let meta = match &can {
             Expr::CompoundIdent(parts) if parts.len() == 2 => RowColMeta {
@@ -2243,32 +3429,31 @@ fn build_plan_internal(
     }
 
     let mut aggs: Vec<AggSpec> = Vec::new();
-    let project_items = expand_select_items(
+    let mut project_items = expand_select_items(
         &q.projection,
         &rels,
+        orig_rel_count,
         has_agg,
         &group_by_can,
         &mut aggs,
         &mut referenced_cols,
     )?;
 
-    let having_can = match &q.having {
+    let mut having_can = match &q.having {
         Some(h) => {
-            let c = resolve_and_canonicalize_expr(h, &rels, &mut referenced_cols)?;
+            let c = resolve_and_canonicalize_expr(h, &rels[..orig_rel_count], &mut referenced_cols)?;
             Some(rewrite_expr_with_aggs(&c, &rels, &group_by_can, &mut aggs))
         }
         None => None,
     };
 
-    // Map projection aliases for ORDER BY resolution
     let proj_alias_map: HashMap<String, Expr> = q
         .projection
         .iter()
         .zip(project_items.iter())
         .filter_map(|(raw, (eval_e, cm))| {
             if let SelectItem::Expr {
-                alias: Some(a),
-                ..
+                alias: Some(a), ..
             } = raw
             {
                 Some((a.to_ascii_lowercase(), eval_e.clone()))
@@ -2293,7 +3478,11 @@ fn build_plan_internal(
         {
             mapped.clone()
         } else {
-            let c = resolve_and_canonicalize_expr(&ob.expr, &rels, &mut referenced_cols)?;
+            let c = resolve_and_canonicalize_expr(
+                &ob.expr,
+                &rels[..orig_rel_count],
+                &mut referenced_cols,
+            )?;
             if has_agg {
                 rewrite_expr_with_aggs(&c, &rels, &group_by_can, &mut aggs)
             } else {
@@ -2306,7 +3495,432 @@ fn build_plan_internal(
         });
     }
 
-    // Ensure every aggregate input column is marked referenced!
+    // Resolve all plain WHERE conjuncts
+    let mut where_conjs: Vec<Expr> = Vec::with_capacity(raw_where_plain.len());
+    for wc in &raw_where_plain {
+        let w_can = resolve_and_canonicalize_expr(wc, &rels[..orig_rel_count], &mut referenced_cols)?;
+        split_conjuncts(&w_can, &mut where_conjs);
+    }
+
+    // Resolve all JOIN ON clauses into canonical expressions
+    let mut raw_join_ons: Vec<Vec<Expr>> = Vec::with_capacity(raw_joins.len());
+    for rj in &raw_joins {
+        let mut on_conjs = Vec::new();
+        if let Some(on) = &rj.on_expr {
+            let on_can = resolve_and_canonicalize_expr(on, &rels, &mut referenced_cols)?;
+            split_conjuncts(&on_can, &mut on_conjs);
+        }
+        raw_join_ons.push(on_conjs);
+    }
+
+    // PG 19 `prepjointree.c` #3: Outer Join Strength Reduction
+    // (`LEFT -> INNER`, `RIGHT -> INNER`, `FULL -> LEFT/RIGHT/INNER`, `LEFT -> AntiNullPad`)
+    for _pass in 0..2 {
+        let mut changed_oj = false;
+        for (ji, rj) in raw_joins.iter_mut().enumerate() {
+            let r_idx = rj.right_rel;
+            let lhs_mask = rj.syn_lhs;
+            match rj.join_op {
+                JoinOp::Left => {
+                    if where_conjs
+                        .iter()
+                        .any(|w| expr_is_strict_for_rel(w, r_idx, &rels))
+                    {
+                        rj.join_op = JoinOp::Inner;
+                        changed_oj = true;
+                    } else if let Some(null_pos) = where_conjs.iter().position(|w| {
+                        expr_is_anti_null_check(w, r_idx, &rels)
+                    }) {
+                        let r_alias = &rels[r_idx].alias_lower;
+                        let other_where = where_conjs
+                            .iter()
+                            .enumerate()
+                            .any(|(idx, w)| idx != null_pos && expr_touches_alias_lower(w, r_alias));
+                        let other_joins = raw_join_ons.iter().enumerate().any(|(o_ji, conjs)| {
+                            o_ji != ji && conjs.iter().any(|c| expr_touches_alias_lower(c, r_alias))
+                        });
+                        if !other_where && !other_joins {
+                            rj.join_op = JoinOp::AntiNullPad;
+                            where_conjs.remove(null_pos);
+                            changed_oj = true;
+                        }
+                    }
+                }
+                JoinOp::Right => {
+                    let strict_lhs = (0..rels.len()).any(|li| {
+                        (lhs_mask & (1 << li)) != 0
+                            && where_conjs.iter().any(|w| expr_is_strict_for_rel(w, li, &rels))
+                    });
+                    if strict_lhs {
+                        rj.join_op = JoinOp::Inner;
+                        changed_oj = true;
+                    }
+                }
+                JoinOp::Full => {
+                    let strict_lhs = (0..rels.len()).any(|li| {
+                        (lhs_mask & (1 << li)) != 0
+                            && where_conjs.iter().any(|w| expr_is_strict_for_rel(w, li, &rels))
+                    });
+                    let strict_rhs = where_conjs
+                        .iter()
+                        .any(|w| expr_is_strict_for_rel(w, r_idx, &rels));
+                    match (strict_lhs, strict_rhs) {
+                        (true, true) => {
+                            rj.join_op = JoinOp::Inner;
+                            changed_oj = true;
+                        }
+                        (false, true) => {
+                            rj.join_op = JoinOp::Right;
+                            changed_oj = true;
+                        }
+                        (true, false) => {
+                            rj.join_op = JoinOp::Left;
+                            changed_oj = true;
+                        }
+                        (false, false) => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !changed_oj {
+            break;
+        }
+    }
+
+    // Compute nullable relation set after outer-join strength reduction
+    let compute_nullable_rels = |joins: &[RawJoinInput], n_rels: usize| -> HashSet<usize> {
+        let mut nulls = HashSet::new();
+        for j in joins {
+            match j.join_op {
+                JoinOp::Left | JoinOp::AntiNullPad => {
+                    nulls.insert(j.right_rel);
+                }
+                JoinOp::Right => {
+                    for li in 0..n_rels {
+                        if (j.syn_lhs & (1 << li)) != 0 {
+                            nulls.insert(li);
+                        }
+                    }
+                }
+                JoinOp::Full => {
+                    nulls.insert(j.right_rel);
+                    for li in 0..n_rels {
+                        if (j.syn_lhs & (1 << li)) != 0 {
+                            nulls.insert(li);
+                        }
+                    }
+                }
+                JoinOp::Inner | JoinOp::Cross | JoinOp::Semi | JoinOp::Anti => {}
+            }
+        }
+        nulls
+    };
+    let mut nullable_rels = compute_nullable_rels(&raw_joins, rels.len());
+
+    // PG 19 `clauses.c` #5: `NOT NULL` constant folding (`IS DISTINCT FROM`, `IS NULL`, `COALESCE`)
+    let non_null_checker = |e: &Expr| -> bool {
+        match e {
+            Expr::Bool(_) | Expr::Int(_) | Expr::Float(_) | Expr::String { .. } | Expr::Binary(_) => true,
+            Expr::CompoundIdent(parts) if parts.len() == 2 => rels
+                .iter()
+                .position(|r| r.alias_lower == parts[0])
+                .is_some_and(|ri| {
+                    !nullable_rels.contains(&ri) && !can_expr_be_null(e, &rels[ri..=ri], &[])
+                }),
+            _ => false,
+        }
+    };
+    let mut simplified_where = Vec::with_capacity(where_conjs.len());
+    for wc in where_conjs {
+        let sw = simplify_expr_with_nullability(&wc, &non_null_checker);
+        if matches!(sw, Expr::Bool(true)) {
+            continue;
+        }
+        split_conjuncts(&sw, &mut simplified_where);
+    }
+    where_conjs = simplified_where;
+    for conjs in &mut raw_join_ons {
+        for c in conjs.iter_mut() {
+            *c = simplify_expr_with_nullability(c, &non_null_checker);
+        }
+    }
+    for (pe, _) in &mut project_items {
+        *pe = simplify_expr_with_nullability(pe, &non_null_checker);
+    }
+    if let Some(h) = having_can {
+        having_can = Some(simplify_expr_with_nullability(&h, &non_null_checker));
+    }
+
+    // PG 19 `analyzejoins.c` #6: Useless Outer Join Elimination & Self-Join Elimination (SJE)
+    let mut active = vec![true; rels.len()];
+    let mut active_edge = vec![true; raw_joins.len()];
+
+    loop {
+        let mut eliminated = false;
+        for ji in 0..raw_joins.len() {
+            if !active_edge[ji] || !matches!(raw_joins[ji].join_op, JoinOp::Left) {
+                continue;
+            }
+            let r_idx = raw_joins[ji].right_rel;
+            let r_alias = &rels[r_idx].alias_lower;
+            // Must not be referenced in any output, filter, or other join
+            let used_elsewhere = project_items.iter().any(|(e, _)| expr_touches_alias_lower(e, r_alias))
+                || where_conjs.iter().any(|e| expr_touches_alias_lower(e, r_alias))
+                || group_by_can.iter().any(|e| expr_touches_alias_lower(e, r_alias))
+                || having_can.as_ref().is_some_and(|e| expr_touches_alias_lower(e, r_alias))
+                || order_by_can.iter().any(|o| expr_touches_alias_lower(&o.expr, r_alias))
+                || raw_join_ons.iter().enumerate().any(|(oji, conjs)| {
+                    oji != ji
+                        && active_edge[oji]
+                        && conjs.iter().any(|e| expr_touches_alias_lower(e, r_alias))
+                })
+                || raw_joins.iter().enumerate().any(|(oji, rj)| {
+                    oji != ji && active_edge[oji] && (rj.syn_lhs & (1 << r_idx)) != 0
+                });
+            if used_elsewhere {
+                continue;
+            }
+            // Collect RHS equality columns from this LEFT JOIN's ON clause
+            let mut rhs_eq_cols = Vec::new();
+            for c in &raw_join_ons[ji] {
+                if let Expr::BinaryOp {
+                    op: BinaryOp::Eq,
+                    left,
+                    right,
+                } = c
+                    && let (Some((Some(la), lc)), Some((Some(ra), rc))) =
+                        (extract_col_ref(left), extract_col_ref(right))
+                    && !la.eq_ignore_ascii_case(&ra)
+                {
+                    if la.eq_ignore_ascii_case(r_alias) {
+                        rhs_eq_cols.push(lc.to_ascii_lowercase());
+                    } else if ra.eq_ignore_ascii_case(r_alias) {
+                        rhs_eq_cols.push(rc.to_ascii_lowercase());
+                    }
+                }
+            }
+            if rel_is_unique_on_cols(&rels[r_idx], &rhs_eq_cols) {
+                active_edge[ji] = false;
+                active[r_idx] = false;
+                eliminated = true;
+            }
+        }
+        if !eliminated {
+            break;
+        }
+    }
+
+    // Self-Join Elimination (SJE): remove redundant self-joins on matching PK/UNIQUE NOT NULL columns
+    let all_surviving_inner = raw_joins
+        .iter()
+        .enumerate()
+        .filter(|(ji, _)| active_edge[*ji])
+        .all(|(_, rj)| matches!(rj.join_op, JoinOp::Inner | JoinOp::Cross));
+    if all_surviving_inner {
+        loop {
+            let mut merged_one = false;
+            for ji in 0..raw_joins.len() {
+                if !active_edge[ji] || raw_joins[ji].join_op != JoinOp::Inner {
+                    continue;
+                }
+                let r_idx = raw_joins[ji].right_rel;
+                if !active[r_idx] {
+                    continue;
+                }
+                let r_alias = rels[r_idx].alias_lower.clone();
+
+                // Check if ON equates r_idx with a single active left rel `l_idx` of the SAME table on PK/UNIQUE NOT NULL
+                let mut paired_l: Option<usize> = None;
+                let mut same_col_pairs: Vec<String> = Vec::new();
+                let mut simple_eqs_only = !raw_join_ons[ji].is_empty();
+                for c in &raw_join_ons[ji] {
+                    if let Expr::BinaryOp {
+                        op: BinaryOp::Eq,
+                        left,
+                        right,
+                    } = c
+                        && let (Some((Some(la), lc)), Some((Some(ra), rc))) =
+                            (extract_col_ref(left), extract_col_ref(right))
+                        && lc.eq_ignore_ascii_case(&rc)
+                    {
+                        let other_alias = if la.eq_ignore_ascii_case(&r_alias) {
+                            ra.to_ascii_lowercase()
+                        } else if ra.eq_ignore_ascii_case(&r_alias) {
+                            la.to_ascii_lowercase()
+                        } else {
+                            simple_eqs_only = false;
+                            break;
+                        };
+                        if let Some(li) = rels
+                            .iter()
+                            .position(|r| r.alias_lower == other_alias && active[r.rel_idx])
+                            && li != r_idx
+                        {
+                            if paired_l.is_none_or(|p| p == li) {
+                                paired_l = Some(li);
+                                same_col_pairs.push(lc.to_ascii_lowercase());
+                            } else {
+                                simple_eqs_only = false;
+                                break;
+                            }
+                        } else {
+                            simple_eqs_only = false;
+                            break;
+                        }
+                    } else {
+                        simple_eqs_only = false;
+                        break;
+                    }
+                }
+                if let Some(l_idx) = paired_l
+                    && simple_eqs_only
+                    && rels[l_idx].table_meta.object_id == rels[r_idx].table_meta.object_id
+                    && rels[l_idx].table_meta.schema_name == rels[r_idx].table_meta.schema_name
+                    && rels[r_idx].indexes.iter().any(|ix| {
+                        (ix.is_primary_key || ix.is_unique)
+                            && !ix.columns.is_empty()
+                            && ix.columns.iter().all(|ic| {
+                                same_col_pairs.iter().any(|sc| sc.eq_ignore_ascii_case(ic))
+                                    && rels[r_idx]
+                                        .table_meta
+                                        .columns
+                                        .iter()
+                                        .find(|c| c.name.eq_ignore_ascii_case(ic))
+                                        .is_some_and(|c| !c.nullable || c.is_primary_key)
+                            })
+                    })
+                {
+                    let l_alias = rels[l_idx].alias_lower.clone();
+                    for (pe, _) in &mut project_items {
+                        *pe = rebind_alias_lower_in_expr(pe, &r_alias, &l_alias);
+                    }
+                    for w in &mut where_conjs {
+                        *w = rebind_alias_lower_in_expr(w, &r_alias, &l_alias);
+                    }
+                    for gb in &mut group_by_can {
+                        *gb = rebind_alias_lower_in_expr(gb, &r_alias, &l_alias);
+                    }
+                    for gm in &mut group_by_metas {
+                        if gm.rel_idx == r_idx {
+                            gm.rel_idx = l_idx;
+                            gm.alias_lower = l_alias.clone();
+                        }
+                    }
+                    if let Some(h) = &mut having_can {
+                        *h = rebind_alias_lower_in_expr(h, &r_alias, &l_alias);
+                    }
+                    for ob in &mut order_by_can {
+                        ob.expr = rebind_alias_lower_in_expr(&ob.expr, &r_alias, &l_alias);
+                    }
+                    for agg in &mut aggs {
+                        match &mut agg.kind {
+                            AggFuncKind::CountExpr(e)
+                            | AggFuncKind::CountDistinct(e)
+                            | AggFuncKind::Sum(e)
+                            | AggFuncKind::Avg(e)
+                            | AggFuncKind::Min(e)
+                            | AggFuncKind::Max(e) => {
+                                *e = rebind_alias_lower_in_expr(e, &r_alias, &l_alias);
+                            }
+                            AggFuncKind::CountStar => {}
+                        }
+                    }
+                    for (oji, conjs) in raw_join_ons.iter_mut().enumerate() {
+                        if oji != ji && active_edge[oji] {
+                            for c in conjs.iter_mut() {
+                                *c = rebind_alias_lower_in_expr(c, &r_alias, &l_alias);
+                            }
+                        }
+                    }
+                    let extra_filters: Vec<Expr> = rels[r_idx]
+                        .base_filters
+                        .iter()
+                        .map(|f| rebind_alias_lower_in_expr(f, &r_alias, &l_alias))
+                        .collect();
+                    for f in extra_filters {
+                        if !rels[l_idx].base_filters.contains(&f) {
+                            rels[l_idx].base_filters.push(f);
+                        }
+                    }
+                    active_edge[ji] = false;
+                    active[r_idx] = false;
+                    merged_one = true;
+                }
+            }
+            if !merged_one {
+                break;
+            }
+        }
+    }
+
+    // Compact surviving active relations to contiguous indices 0..m
+    let mut old_to_new: Vec<Option<usize>> = vec![None; rels.len()];
+    let mut new_rels: Vec<RelScanSpec> = Vec::new();
+    for (old_i, mut r) in rels.into_iter().enumerate() {
+        if active[old_i] {
+            let new_i = new_rels.len();
+            old_to_new[old_i] = Some(new_i);
+            r.rel_idx = new_i;
+            new_rels.push(r);
+        }
+    }
+    rels = new_rels;
+    for gm in &mut group_by_metas {
+        if gm.rel_idx != usize::MAX {
+            gm.rel_idx = old_to_new.get(gm.rel_idx).and_then(|x| *x).unwrap_or(usize::MAX);
+        }
+    }
+
+    // Remap surviving raw_joins into compacted indices
+    let mut compacted_joins: Vec<(RawJoinInput, Vec<Expr>)> = Vec::new();
+    for (ji, mut rj) in raw_joins.into_iter().enumerate() {
+        if !active_edge[ji] {
+            continue;
+        }
+        let Some(new_r) = old_to_new[rj.right_rel] else {
+            continue;
+        };
+        let mut new_lhs = 0usize;
+        for (old_k, mapped) in old_to_new.iter().enumerate() {
+            if let Some(nk) = mapped
+                && (rj.syn_lhs & (1 << old_k)) != 0
+            {
+                new_lhs |= 1 << nk;
+            }
+        }
+        rj.right_rel = new_r;
+        rj.syn_lhs = new_lhs;
+        compacted_joins.push((rj, std::mem::take(&mut raw_join_ons[ji])));
+    }
+
+    // Recompute referenced_cols cleanly from surviving expressions
+    referenced_cols = vec![HashSet::new(); rels.len()];
+    for (e, _) in &project_items {
+        collect_all_expr_refs(e, &rels, &mut referenced_cols);
+    }
+    for gb in &group_by_can {
+        collect_all_expr_refs(gb, &rels, &mut referenced_cols);
+    }
+    if let Some(h) = &having_can {
+        collect_all_expr_refs(h, &rels, &mut referenced_cols);
+    }
+    for ob in &order_by_can {
+        collect_all_expr_refs(&ob.expr, &rels, &mut referenced_cols);
+    }
+    for w in &where_conjs {
+        collect_all_expr_refs(w, &rels, &mut referenced_cols);
+    }
+    for r in &rels {
+        for f in &r.base_filters {
+            collect_all_expr_refs(f, &rels, &mut referenced_cols);
+        }
+    }
+    for (_, on_conjs) in &compacted_joins {
+        for c in on_conjs {
+            collect_all_expr_refs(c, &rels, &mut referenced_cols);
+        }
+    }
     for agg in &aggs {
         match &agg.kind {
             AggFuncKind::CountExpr(e)
@@ -2314,209 +3928,250 @@ fn build_plan_internal(
             | AggFuncKind::Sum(e)
             | AggFuncKind::Avg(e)
             | AggFuncKind::Min(e)
-            | AggFuncKind::Max(e) => {
-                let mut tmp = HashSet::new();
-                collect_expr_rel_indices(e, &rels, &mut tmp);
-            }
+            | AggFuncKind::Max(e) => collect_all_expr_refs(e, &rels, &mut referenced_cols),
             AggFuncKind::CountStar => {}
         }
     }
 
-    // Collect WHERE conjuncts & build EquivalenceSet
-    let mut equiv = EquivalenceSet::new();
-    let mut residual_where_multi: Vec<Expr> = Vec::new();
-    let all_inner = raw_joins
-        .iter()
-        .all(|(_, _, op, _, _)| matches!(op, JoinOp::Inner | JoinOp::Cross));
-
-    let mut nullable_rels: HashSet<usize> = HashSet::new();
-    for (_, r_idx, jop, _, _) in &raw_joins {
-        match jop {
-            JoinOp::Left => {
-                nullable_rels.insert(*r_idx);
+    // Recompute nullable_rels over compacted joins
+    nullable_rels = HashSet::new();
+    for (rj, _) in &compacted_joins {
+        match rj.join_op {
+            JoinOp::Left | JoinOp::AntiNullPad => {
+                nullable_rels.insert(rj.right_rel);
             }
             JoinOp::Right => {
-                for li in 0..*r_idx {
-                    nullable_rels.insert(li);
+                for li in 0..rels.len() {
+                    if (rj.syn_lhs & (1 << li)) != 0 {
+                        nullable_rels.insert(li);
+                    }
                 }
             }
             JoinOp::Full => {
-                for li in 0..=*r_idx {
-                    nullable_rels.insert(li);
-                }
-            }
-            JoinOp::Inner | JoinOp::Cross => {}
-        }
-    }
-
-    if let Some(w) = &q.where_clause {
-        let w_can = resolve_and_canonicalize_expr(w, &rels, &mut referenced_cols)?;
-        let mut conj = Vec::new();
-        split_conjuncts(&w_can, &mut conj);
-        for c in conj {
-            let mut touched = HashSet::new();
-            collect_expr_rel_indices(&c, &rels, &mut touched);
-            if touched.len() == 1 {
-                let r_idx = *touched.iter().next().unwrap();
-                if nullable_rels.contains(&r_idx) {
-                    residual_where_multi.push(c);
-                    continue;
-                }
-                if let Expr::BinaryOp {
-                    op: BinaryOp::Eq,
-                    left,
-                    right,
-                } = &c
-                {
-                    if let (Some((_, col)), true) = (extract_col_ref(left), is_const_literal(right)) {
-                        equiv.add_const_equality(
-                            EquivMember {
-                                rel_idx: r_idx,
-                                rel_alias: rels[r_idx].alias_lower.clone(),
-                                col_name: col.to_ascii_lowercase(),
-                            },
-                            right.as_ref().clone(),
-                        );
-                    } else if let (true, Some((_, col))) =
-                        (is_const_literal(left), extract_col_ref(right))
-                    {
-                        equiv.add_const_equality(
-                            EquivMember {
-                                rel_idx: r_idx,
-                                rel_alias: rels[r_idx].alias_lower.clone(),
-                                col_name: col.to_ascii_lowercase(),
-                            },
-                            left.as_ref().clone(),
-                        );
+                nullable_rels.insert(rj.right_rel);
+                for li in 0..rels.len() {
+                    if (rj.syn_lhs & (1 << li)) != 0 {
+                        nullable_rels.insert(li);
                     }
                 }
-                rels[r_idx].base_filters.push(c);
-            } else if touched.len() == 2
-                && all_inner
-                && let Expr::BinaryOp {
-                    op: BinaryOp::Eq,
-                    left,
-                    right,
-                } = &c
-                && let (Some((Some(la), lc)), Some((Some(ra), rc))) =
-                    (extract_col_ref(left), extract_col_ref(right))
-                && let (Some(ri), Some(rj)) = (
-                    rels.iter().position(|r| r.alias_lower == la.to_ascii_lowercase()),
-                    rels.iter().position(|r| r.alias_lower == ra.to_ascii_lowercase()),
-                )
-            {
-                equiv.add_equality(
-                    EquivMember {
-                        rel_idx: ri,
-                        rel_alias: rels[ri].alias_lower.clone(),
-                        col_name: lc.to_ascii_lowercase(),
-                    },
-                    EquivMember {
-                        rel_idx: rj,
-                        rel_alias: rels[rj].alias_lower.clone(),
-                        col_name: rc.to_ascii_lowercase(),
-                    },
-                );
-                residual_where_multi.push(c);
-            } else {
-                residual_where_multi.push(c);
             }
+            JoinOp::Inner | JoinOp::Cross | JoinOp::Semi | JoinOp::Anti => {}
         }
     }
 
-    // Resolve JOIN ON conditions & fold INNER join equalities into EquivalenceSet
-    let mut join_edges: Vec<JoinEdge> = Vec::with_capacity(raw_joins.len());
+    // Build EquivalenceSet and partition WHERE / JOIN ON conjuncts
+    let mut equiv = EquivalenceSet::new();
+    let mut residual_where_multi: Vec<Expr> = Vec::new();
+    let all_inner = compacted_joins
+        .iter()
+        .all(|(j, _)| matches!(j.join_op, JoinOp::Inner | JoinOp::Cross));
+
+    for c in where_conjs {
+        let mut touched = HashSet::new();
+        collect_expr_rel_indices(&c, &rels, &mut touched);
+        if touched.len() == 1 {
+            let r_idx = *touched.iter().next().unwrap();
+            if nullable_rels.contains(&r_idx) {
+                residual_where_multi.push(c);
+                continue;
+            }
+            if let Expr::BinaryOp {
+                op: BinaryOp::Eq,
+                left,
+                right,
+            } = &c
+            {
+                if let (Some((_, col)), true) = (extract_col_ref(left), is_const_literal(right)) {
+                    equiv.add_const_equality(
+                        EquivMember {
+                            rel_idx: r_idx,
+                            rel_alias: rels[r_idx].alias_lower.clone(),
+                            col_name: col.to_ascii_lowercase(),
+                        },
+                        right.as_ref().clone(),
+                    );
+                } else if let (true, Some((_, col))) =
+                    (is_const_literal(left), extract_col_ref(right))
+                {
+                    equiv.add_const_equality(
+                        EquivMember {
+                            rel_idx: r_idx,
+                            rel_alias: rels[r_idx].alias_lower.clone(),
+                            col_name: col.to_ascii_lowercase(),
+                        },
+                        left.as_ref().clone(),
+                    );
+                }
+            }
+            rels[r_idx].base_filters.push(c);
+        } else if touched.len() == 2
+            && let Expr::BinaryOp {
+                op: BinaryOp::Eq,
+                left,
+                right,
+            } = &c
+            && let (Some((Some(la), lc)), Some((Some(ra), rc))) =
+                (extract_col_ref(left), extract_col_ref(right))
+            && let (Some(ri), Some(rj)) = (
+                rels.iter().position(|r| r.alias_lower == la.to_ascii_lowercase()),
+                rels.iter().position(|r| r.alias_lower == ra.to_ascii_lowercase()),
+            )
+            && !nullable_rels.contains(&ri)
+            && !nullable_rels.contains(&rj)
+        {
+            equiv.add_equality(
+                EquivMember {
+                    rel_idx: ri,
+                    rel_alias: rels[ri].alias_lower.clone(),
+                    col_name: lc.to_ascii_lowercase(),
+                },
+                EquivMember {
+                    rel_idx: rj,
+                    rel_alias: rels[rj].alias_lower.clone(),
+                    col_name: rc.to_ascii_lowercase(),
+                },
+            );
+            residual_where_multi.push(c);
+        } else {
+            residual_where_multi.push(c);
+        }
+    }
+
+    let mut join_edges: Vec<JoinEdge> = Vec::with_capacity(compacted_joins.len());
+    let mut special_joins: Vec<SpecialJoinInfo> = Vec::new();
     let mut all_inner_eq_pairs: Vec<(usize, String, usize, String)> = Vec::new();
     let mut all_inner_extra_preds: Vec<Expr> = Vec::new();
 
-    for (j_pos, (_, r_idx, jop, jhint, on_opt)) in raw_joins.iter().enumerate() {
+    for (rj, on_conjs) in compacted_joins {
         let mut eq_keys = Vec::new();
         let mut extra_preds = Vec::new();
-        if let Some(on) = on_opt {
-            let on_can = resolve_and_canonicalize_expr(on, &rels, &mut referenced_cols)?;
-            let mut conj = Vec::new();
-            split_conjuncts(&on_can, &mut conj);
-            for c in conj {
-                if let Expr::BinaryOp {
-                    op: BinaryOp::Eq,
-                    left,
-                    right,
-                } = &c
-                    && let (Some((Some(la), lc)), Some((Some(ra), rc))) =
-                        (extract_col_ref(left), extract_col_ref(right))
-                    && let (Some(ri), Some(rj)) = (
-                        rels.iter().position(|r| r.alias_lower == la.to_ascii_lowercase()),
-                        rels.iter().position(|r| r.alias_lower == ra.to_ascii_lowercase()),
-                    )
-                    && ri != rj
-                {
-                    let pair = (ri, lc.to_ascii_lowercase(), rj, rc.to_ascii_lowercase());
-                    eq_keys.push(pair.clone());
-                    if matches!(jop, JoinOp::Inner) {
-                        equiv.add_equality(
-                            EquivMember {
-                                rel_idx: ri,
-                                rel_alias: rels[ri].alias_lower.clone(),
-                                col_name: pair.1.clone(),
-                            },
-                            EquivMember {
-                                rel_idx: rj,
-                                rel_alias: rels[rj].alias_lower.clone(),
-                                col_name: pair.3.clone(),
-                            },
-                        );
-                        all_inner_eq_pairs.push(pair);
+        for c in on_conjs {
+            if let Expr::BinaryOp {
+                op: BinaryOp::Eq,
+                left,
+                right,
+            } = &c
+                && let (Some((Some(la), lc)), Some((Some(ra), rc))) =
+                    (extract_col_ref(left), extract_col_ref(right))
+                && let (Some(ri), Some(rj_idx)) = (
+                    rels.iter().position(|r| r.alias_lower == la.to_ascii_lowercase()),
+                    rels.iter().position(|r| r.alias_lower == ra.to_ascii_lowercase()),
+                )
+                && ri != rj_idx
+            {
+                let pair = (ri, lc.to_ascii_lowercase(), rj_idx, rc.to_ascii_lowercase());
+                eq_keys.push(pair.clone());
+                if matches!(rj.join_op, JoinOp::Inner) {
+                    equiv.add_equality(
+                        EquivMember {
+                            rel_idx: ri,
+                            rel_alias: rels[ri].alias_lower.clone(),
+                            col_name: pair.1.clone(),
+                        },
+                        EquivMember {
+                            rel_idx: rj_idx,
+                            rel_alias: rels[rj_idx].alias_lower.clone(),
+                            col_name: pair.3.clone(),
+                        },
+                    );
+                    all_inner_eq_pairs.push(pair);
+                }
+            } else if matches!(rj.join_op, JoinOp::Inner | JoinOp::Cross) {
+                let mut touched = HashSet::new();
+                collect_expr_rel_indices(&c, &rels, &mut touched);
+                if touched.len() == 1 {
+                    let idx = *touched.iter().next().unwrap();
+                    if !nullable_rels.contains(&idx) {
+                        rels[idx].base_filters.push(c);
+                    } else {
+                        all_inner_extra_preds.push(c);
                     }
                 } else {
-                    if matches!(jop, JoinOp::Inner | JoinOp::Cross) {
-                        let mut touched = HashSet::new();
-                        collect_expr_rel_indices(&c, &rels, &mut touched);
-                        if touched.len() == 1 {
-                            let idx = *touched.iter().next().unwrap();
-                            rels[idx].base_filters.push(c);
-                        } else {
-                            all_inner_extra_preds.push(c);
-                        }
-                    } else {
-                        extra_preds.push(c);
+                    all_inner_extra_preds.push(c);
+                }
+            } else {
+                extra_preds.push(c);
+            }
+        }
+
+        if !matches!(rj.join_op, JoinOp::Inner | JoinOp::Cross) {
+            // Canonicalize JoinOp::Right into JoinOp::Left inside DP (swap syn_lhs/syn_rhs)
+            let (canon_op, syn_lhs, syn_rhs) = if rj.join_op == JoinOp::Right {
+                (JoinOp::Left, 1usize << rj.right_rel, rj.syn_lhs)
+            } else {
+                (rj.join_op, rj.syn_lhs, 1usize << rj.right_rel)
+            };
+            // Minimal LHS = relations actually referenced in this outer join's clauses (if subset of syn_lhs),
+            // allowing Identity 1/2 reordering across INNER/LEFT joins!
+            let mut needed_lhs = 0usize;
+            for &(ri, _, rj_i, _) in &eq_keys {
+                if (syn_lhs & (1 << ri)) != 0 {
+                    needed_lhs |= 1 << ri;
+                }
+                if (syn_lhs & (1 << rj_i)) != 0 {
+                    needed_lhs |= 1 << rj_i;
+                }
+            }
+            for ep in &extra_preds {
+                let mut t = HashSet::new();
+                collect_expr_rel_indices(ep, &rels, &mut t);
+                for ri in t {
+                    if (syn_lhs & (1 << ri)) != 0 {
+                        needed_lhs |= 1 << ri;
                     }
                 }
             }
+            let min_lhs = if needed_lhs != 0 && canon_op != JoinOp::Full {
+                needed_lhs
+            } else {
+                syn_lhs
+            };
+            special_joins.push(SpecialJoinInfo {
+                min_lhs,
+                min_rhs: syn_rhs,
+                syn_lhs,
+                syn_rhs,
+                join_op: canon_op,
+                hint: rj.hint,
+                eq_pairs: eq_keys.clone(),
+                extra_preds: extra_preds.clone(),
+            });
         }
-        let _ = j_pos;
+
         join_edges.push(JoinEdge {
-            right_rel: *r_idx,
-            join_op: *jop,
-            hint: *jhint,
+            right_rel: rj.right_rel,
+            join_op: rj.join_op,
+            hint: rj.hint,
             eq_keys,
             extra_preds,
         });
     }
 
-    // Propagate EquivalenceSet inferred constants + transitive join edges
-    if all_inner {
-        for (rel_idx, pred) in equiv.implied_const_filters() {
-            if !rels[rel_idx].base_filters.contains(&pred) {
-                if let Expr::BinaryOp {
-                    op: BinaryOp::Eq,
-                    left,
-                    ..
-                } = &pred
-                    && let Some((_, col)) = extract_col_ref(left)
-                {
-                    referenced_cols[rel_idx].insert(col.to_ascii_lowercase());
-                }
-                rels[rel_idx].base_filters.push(pred);
+    // Propagate EquivalenceSet inferred constants + transitive join edges on non-nullable rels
+    for (rel_idx, pred) in equiv.implied_const_filters() {
+        if !nullable_rels.contains(&rel_idx) && !rels[rel_idx].base_filters.contains(&pred) {
+            if let Expr::BinaryOp {
+                op: BinaryOp::Eq,
+                left,
+                ..
+            } = &pred
+                && let Some((_, col)) = extract_col_ref(left)
+            {
+                referenced_cols[rel_idx].insert(col.to_ascii_lowercase());
             }
+            rels[rel_idx].base_filters.push(pred);
         }
-        for (a, b) in equiv.implied_join_pairs() {
+    }
+    for (a, b) in equiv.implied_join_pairs() {
+        if !nullable_rels.contains(&a.rel_idx) && !nullable_rels.contains(&b.rel_idx) {
             let pair = (a.rel_idx, a.col_name, b.rel_idx, b.col_name);
             let rev = (pair.2, pair.3.clone(), pair.0, pair.1.clone());
             if !all_inner_eq_pairs.contains(&pair) && !all_inner_eq_pairs.contains(&rev) {
                 all_inner_eq_pairs.push(pair);
             }
         }
-        // Check if multi-rel WHERE clauses gave us join equalities (comma join / WHERE join)
+    }
+    if all_inner {
         let mut remaining_multi = Vec::new();
         for c in residual_where_multi {
             if let Expr::BinaryOp {
@@ -2546,17 +4201,15 @@ fn build_plan_internal(
 
     // Finalize projection pruning (`needed_cols`) and single-table selectivity on every RelScanSpec
     for (i, r) in rels.iter_mut().enumerate() {
-        if referenced_cols[i].is_empty() {
-            // E.g. SELECT COUNT(*) FROM t — read smallest non-computed column (or PK) so row count is preserved
-            if let Some(first_col) = r
+        if referenced_cols[i].is_empty()
+            && let Some(first_col) = r
                 .table_meta
                 .columns
                 .iter()
                 .find(|c| c.is_primary_key && !c.is_computed)
                 .or_else(|| r.table_meta.columns.iter().find(|c| !c.is_computed))
-            {
-                referenced_cols[i].insert(first_col.name.to_ascii_lowercase());
-            }
+        {
+            referenced_cols[i].insert(first_col.name.to_ascii_lowercase());
         }
         let mut needed = Vec::new();
         for c in &r.table_meta.columns {
@@ -2575,6 +4228,30 @@ fn build_plan_internal(
         r.selectivity = sel_acc.clamp(1e-6, 1.0);
     }
 
+    // PG 19 `planagg.c` #9: Fast-path MIN/MAX index optimization for single-table scalar aggregates
+    if rels.len() == 1
+        && has_agg
+        && group_by_can.is_empty()
+        && having_can.is_none()
+        && residual_where_multi.is_empty()
+        && !q.distinct
+        && order_by_can.is_empty()
+        && let Some(minmax_plan) = try_build_minmax_index_agg(&rels[0], &aggs)
+    {
+        let c = minmax_plan.cost();
+        let final_plan = PhysicalPlan::Project {
+            child: Box::new(minmax_plan),
+            items: project_items,
+            est_rows: 1.0,
+            cost: Cost {
+                startup: c.startup,
+                total: c.total + CPU_OPERATOR_COST,
+                rows: 1.0,
+            },
+        };
+        return Some((final_plan, rels));
+    }
+
     // Build single-relation access paths
     let n = rels.len();
     let mut base_paths: Vec<Vec<PhysicalPlan>> = Vec::with_capacity(n);
@@ -2582,10 +4259,11 @@ fn build_plan_internal(
         base_paths.push(build_single_rel_paths(r, vars, cfg));
     }
 
-    // Join Search (PostgreSQL standard_join_search DP when all_inner && !force_order && n <= 10)
+    // PG 19 Join Search: unified bitmask DP over ALL queries with n <= 10 && !force_order
+    // (enforcing PG outer-join identities via `join_is_legal_for_dp`).
     let root_paths: Vec<PhysicalPlan> = if n == 1 {
         base_paths.remove(0)
-    } else if all_inner && !sel.query_hints.force_order && n <= 10 {
+    } else if !sel.query_hints.force_order && n <= 10 {
         let mut dp: HashMap<usize, Vec<PhysicalPlan>> = HashMap::new();
         for (i, p) in base_paths.into_iter().enumerate() {
             dp.insert(1usize << i, p);
@@ -2596,32 +4274,43 @@ fn build_plan_internal(
             .or_else(|| join_edges.iter().find_map(|e| e.hint));
 
         for level in 2..=n {
-            // Enumerate all bitmasks of popcount == level
             for mask in 1usize..(1usize << n) {
                 if mask.count_ones() as usize != level {
                     continue;
                 }
                 let mut subset_paths: Vec<PhysicalPlan> = Vec::new();
-                // Two-pass over submasks: first prefer splits that have join predicates,
-                // fallback to cross splits only if no connected join split exists!
                 let mut connected_found = false;
                 let mut sub = (mask - 1) & mask;
                 let mut splits = Vec::new();
                 while sub > 0 {
                     let other = mask ^ sub;
-                    if other > 0 {
-                        let (eq_exprs, eq_pairs) =
-                            mask_eq_keys(sub, other, &all_inner_eq_pairs, &rels);
-                        if !eq_pairs.is_empty() {
+                    if other > 0
+                        && let Some((legal_op, sj_opt)) =
+                            join_is_legal_for_dp(sub, other, &special_joins)
+                    {
+                        let (eq_exprs, eq_pairs, extra_p, eff_op, eff_hint) = match sj_opt {
+                            Some(sji) => {
+                                let sj = &special_joins[sji];
+                                let (ex, pr) = mask_eq_keys(sub, other, &sj.eq_pairs, &rels);
+                                (ex, pr, sj.extra_preds.as_slice(), legal_op, sj.hint.or(global_hint))
+                            }
+                            None => {
+                                let (ex, pr) =
+                                    mask_eq_keys(sub, other, &all_inner_eq_pairs, &rels);
+                                let jop = if pr.is_empty() { JoinOp::Cross } else { JoinOp::Inner };
+                                (ex, pr, [].as_slice(), jop, global_hint)
+                            }
+                        };
+                        if !eq_pairs.is_empty() || sj_opt.is_some() {
                             connected_found = true;
                         }
-                        splits.push((sub, other, eq_exprs, eq_pairs));
+                        splits.push((sub, other, eq_exprs, eq_pairs, extra_p, eff_op, eff_hint, sj_opt.is_some()));
                     }
                     sub = (sub - 1) & mask;
                 }
 
-                for (lm, rm, eq_exprs, eq_pairs) in splits {
-                    if connected_found && eq_pairs.is_empty() {
+                for (lm, rm, eq_exprs, eq_pairs, extra_p, jop, eff_hint, is_special) in splits {
+                    if connected_found && eq_pairs.is_empty() && !is_special {
                         continue;
                     }
                     let Some(l_list) = dp.get(&lm) else {
@@ -2629,11 +4318,6 @@ fn build_plan_internal(
                     };
                     let Some(r_list) = dp.get(&rm) else {
                         continue;
-                    };
-                    let jop = if eq_pairs.is_empty() {
-                        JoinOp::Cross
-                    } else {
-                        JoinOp::Inner
                     };
                     for lp in l_list {
                         for rp in r_list {
@@ -2648,10 +4332,10 @@ fn build_plan_internal(
                                 lp,
                                 rp,
                                 jop,
-                                global_hint,
+                                eff_hint,
                                 &eq_exprs,
                                 &eq_pairs,
-                                &[],
+                                extra_p,
                                 est_rows,
                                 &rels,
                                 cfg,
@@ -2668,7 +4352,7 @@ fn build_plan_internal(
         }
         dp.remove(&((1usize << n) - 1))?
     } else {
-        // Left-deep ordered plan preserving FORCE ORDER, outer joins, or n > 10
+        // Left-deep ordered plan preserving FORCE ORDER or n > 10
         let mut current = base_paths[0].clone();
         let mut cur_mask = 1usize;
         for edge in &join_edges {
@@ -3051,6 +4735,21 @@ fn format_node_text(plan: &PhysicalPlan, depth: usize, out: &mut Vec<String>) {
                 rel.display_name, seek.index_name, cost.total
             ));
         }
+        PhysicalPlan::MinMaxIndexAgg { rel, targets, cost } => {
+            let desc: Vec<String> = targets
+                .iter()
+                .map(|t| {
+                    let kind = if t.is_max { "MAX" } else { "MIN" };
+                    format!("{kind}({}) VIA [{}]", t.col_name, t.index_name)
+                })
+                .collect();
+            out.push(format!(
+                "{prefix}Index Seek(MinMax, OBJECT:({}), {}, EstRows=1, Cost={:.2})",
+                rel.display_name,
+                desc.join(", "),
+                cost.total
+            ));
+        }
         PhysicalPlan::Filter {
             child,
             est_rows,
@@ -3067,6 +4766,7 @@ fn format_node_text(plan: &PhysicalPlan, depth: usize, out: &mut Vec<String>) {
             left,
             right,
             join_type,
+            inner_unique,
             parallel,
             workers,
             push_minmax,
@@ -3080,8 +4780,9 @@ fn format_node_text(plan: &PhysicalPlan, depth: usize, out: &mut Vec<String>) {
                 String::new()
             };
             let mm = if *push_minmax { ", MinMaxPushdown" } else { "" };
+            let iu = if *inner_unique { ", InnerUnique" } else { "" };
             out.push(format!(
-                "{prefix}Hash Match({}{par}{mm}, EstRows={est_rows:.0}, Cost={:.2})",
+                "{prefix}Hash Match({}{par}{mm}{iu}, EstRows={est_rows:.0}, Cost={:.2})",
                 join_type.as_str(),
                 cost.total
             ));
@@ -3092,12 +4793,14 @@ fn format_node_text(plan: &PhysicalPlan, depth: usize, out: &mut Vec<String>) {
             left,
             right,
             join_type,
+            inner_unique,
             est_rows,
             cost,
             ..
         } => {
+            let iu = if *inner_unique { ", InnerUnique" } else { "" };
             out.push(format!(
-                "{prefix}Merge Join({}, EstRows={est_rows:.0}, Cost={:.2})",
+                "{prefix}Merge Join({}{iu}, EstRows={est_rows:.0}, Cost={:.2})",
                 join_type.as_str(),
                 cost.total
             ));
@@ -3108,12 +4811,14 @@ fn format_node_text(plan: &PhysicalPlan, depth: usize, out: &mut Vec<String>) {
             left,
             right,
             join_type,
+            inner_unique,
             est_rows,
             cost,
             ..
         } => {
+            let iu = if *inner_unique { ", InnerUnique" } else { "" };
             out.push(format!(
-                "{prefix}Nested Loops({}, EstRows={est_rows:.0}, Cost={:.2})",
+                "{prefix}Nested Loops({}{iu}, EstRows={est_rows:.0}, Cost={:.2})",
                 join_type.as_str(),
                 cost.total
             ));
@@ -3225,6 +4930,7 @@ fn format_node_xml(plan: &PhysicalPlan, next_id: &mut usize, out: &mut String) {
         PhysicalPlan::SeqScan { .. } => ("Table Scan", "Table Scan", 0, vec![]),
         PhysicalPlan::ParallelSeqScan { .. } => ("Table Scan", "Table Scan", 1, vec![]),
         PhysicalPlan::IndexSeek { .. } => ("Index Seek", "Index Seek", 0, vec![]),
+        PhysicalPlan::MinMaxIndexAgg { .. } => ("Index Seek", "Top", 0, vec![]),
         PhysicalPlan::Filter { child, .. } => ("Filter", "Filter", 0, vec![child]),
         PhysicalPlan::HashJoin {
             left,

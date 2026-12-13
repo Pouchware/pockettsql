@@ -331,6 +331,7 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
             column_name TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
             null_frac REAL NOT NULL,
             ndv INTEGER NOT NULL,
+            correlation REAL NOT NULL DEFAULT 0.0,
             min_val TEXT,
             max_val TEXT,
             mcv_json TEXT,

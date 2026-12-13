@@ -10,9 +10,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::key::SqlKey;
 
-pub const RESERVOIR_SAMPLE_SIZE: usize = 10_000;
+pub const RESERVOIR_SAMPLE_SIZE: usize = 30_000;
 pub const HISTOGRAM_BUCKETS: usize = 16;
-pub const MCV_MAX_LEN: usize = 32;
+pub const MCV_MAX_LEN: usize = 100;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McvEntry {
@@ -30,6 +30,7 @@ pub struct ColumnStats {
     pub column_name: String,
     pub null_frac: f64,
     pub ndv: i64,
+    pub correlation: f64,
     pub min_val: Option<SqlKey>,
     pub max_val: Option<SqlKey>,
     pub mcv: Vec<McvEntry>,
@@ -85,6 +86,7 @@ fn ensure_stats_tables(conn: &Connection) -> Result<(), SqlError> {
             column_name TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
             null_frac REAL NOT NULL,
             ndv INTEGER NOT NULL,
+            correlation REAL NOT NULL DEFAULT 0.0,
             min_val TEXT,
             max_val TEXT,
             mcv_json TEXT,
@@ -93,6 +95,10 @@ fn ensure_stats_tables(conn: &Connection) -> Result<(), SqlError> {
         );",
     )
     .map_err(|e| SqlError::internal(format!("stats schema init failed: {e}")))?;
+    let _ = conn.execute(
+        "ALTER TABLE __sys_column_stats ADD COLUMN correlation REAL NOT NULL DEFAULT 0.0",
+        [],
+    );
     Ok(())
 }
 
@@ -134,7 +140,8 @@ pub fn update_table_statistics(conn: &Connection, meta: &TableMeta) -> Result<Ta
         .filter(|c| !c.is_computed && (phys_cols.is_empty() || phys_cols.contains(&c.name.to_ascii_lowercase())))
         .collect();
 
-    let mut reservoir: Vec<Vec<SqlKey>> = Vec::with_capacity(RESERVOIR_SAMPLE_SIZE.min(row_count.max(0) as usize));
+    let mut reservoir: Vec<(usize, Vec<SqlKey>)> =
+        Vec::with_capacity(RESERVOIR_SAMPLE_SIZE.min(row_count.max(0) as usize));
     if !sample_cols.is_empty() && row_count > 0 {
         let select_cols: Vec<String> = sample_cols.iter().map(|c| sqlite_ident(&c.name)).collect();
         let scan_sql = format!("SELECT {} FROM {phys_q}", select_cols.join(", "));
@@ -162,6 +169,7 @@ pub fn update_table_statistics(conn: &Connection, meta: &TableMeta) -> Result<Ta
                 let j = (next_xorshift64(&mut rng_state) as usize) % (seen + 1);
                 if j < RESERVOIR_SAMPLE_SIZE { Some(j) } else { None }
             };
+            let seq_num = seen;
             seen += 1;
 
             if let Some(slot) = target_slot {
@@ -174,13 +182,15 @@ pub fn update_table_statistics(conn: &Connection, meta: &TableMeta) -> Result<Ta
                     keys.push(SqlKey::from_sql_value(&sql_val, ci_flags[idx]));
                 }
                 if slot < reservoir.len() {
-                    reservoir[slot] = keys;
+                    reservoir[slot] = (seq_num, keys);
                 } else {
-                    reservoir.push(keys);
+                    reservoir.push((seq_num, keys));
                 }
             }
         }
     }
+    // Restore physical arrival order across reservoir slots (PG analyze.c qsort_row order)
+    reservoir.sort_by_key(|(seq, _)| *seq);
 
     let sample_n = reservoir.len();
     let mut col_stats_map = HashMap::new();
@@ -193,6 +203,7 @@ pub fn update_table_statistics(conn: &Connection, meta: &TableMeta) -> Result<Ta
                 column_name: col.name.clone(),
                 null_frac: 0.0,
                 ndv: 0,
+                correlation: 1.0,
                 min_val: None,
                 max_val: None,
                 mcv: Vec::new(),
@@ -208,8 +219,9 @@ pub fn update_table_statistics(conn: &Connection, meta: &TableMeta) -> Result<Ta
         let mut freq_map: HashMap<SqlKey, usize> = HashMap::new();
         let mut min_val: Option<SqlKey> = None;
         let mut max_val: Option<SqlKey> = None;
+        let mut ordered_items: Vec<(&SqlKey, usize)> = Vec::new();
 
-        for row in &reservoir {
+        for (_, row) in &reservoir {
             let k = &row[idx];
             if k.is_null() {
                 null_count += 1;
@@ -220,6 +232,7 @@ pub fn update_table_statistics(conn: &Connection, meta: &TableMeta) -> Result<Ta
                 if max_val.as_ref().is_none_or(|m| k > m) {
                     max_val = Some(k.clone());
                 }
+                ordered_items.push((k, ordered_items.len()));
                 *freq_map.entry(k.clone()).or_insert(0) += 1;
             }
         }
@@ -227,6 +240,25 @@ pub fn update_table_statistics(conn: &Connection, meta: &TableMeta) -> Result<Ta
         let null_frac = null_count as f64 / sample_n as f64;
         let non_null_n = sample_n - null_count;
         let d_sample = freq_map.len();
+
+        // Compute PostgreSQL 19 physical ordering correlation (corr_xysum)
+        let correlation = if non_null_n <= 1 || d_sample <= 1 {
+            1.0
+        } else {
+            ordered_items.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
+            let n_f = non_null_n as f64;
+            let mut corr_xysum = 0.0f64;
+            for (rank, (_, tupno)) in ordered_items.iter().enumerate() {
+                corr_xysum += (rank as f64) * (*tupno as f64);
+            }
+            let mean = (n_f - 1.0) * 0.5;
+            let denom = n_f * (n_f * n_f - 1.0) / 12.0;
+            if denom > 0.0 {
+                ((corr_xysum - n_f * mean * mean) / denom).clamp(-1.0, 1.0)
+            } else {
+                1.0
+            }
+        };
 
         let singletons = freq_map.values().filter(|&&c| c == 1).count();
         let ndv = if non_null_n == 0 {
@@ -247,33 +279,68 @@ pub fn update_table_statistics(conn: &Connection, meta: &TableMeta) -> Result<Ta
                 .clamp(d_f, total_non_null) as i64
         };
 
-        // MCV extraction (PostgreSQL analyze.c: freq > 1.25 * avg_non_null_freq and count >= 2)
+        // MCV extraction using PG 19 analyze.c backward Wald CI pruning (analyze_mcv_list)
         let mut counts: Vec<(SqlKey, usize)> = freq_map.into_iter().collect();
         counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-        let avg_non_null_freq = if d_sample > 0 { 1.0 / d_sample as f64 } else { 1.0 };
-        let mut mcv = Vec::new();
-        let mut mcv_keys = HashSet::new();
-        for (key, cnt) in &counts {
-            if mcv.len() >= MCV_MAX_LEN {
-                break;
-            }
-            if *cnt >= 2 && (*cnt as f64 / non_null_n.max(1) as f64) > 1.25 * avg_non_null_freq {
-                let freq = *cnt as f64 / sample_n as f64;
-                mcv.push(McvEntry {
-                    key: key.clone(),
-                    freq,
-                });
-                mcv_keys.insert(key.clone());
+        let mut cand: Vec<(SqlKey, usize)> = counts
+            .into_iter()
+            .filter(|(_, c)| *c >= 2)
+            .take(MCV_MAX_LEN)
+            .collect();
+
+        let keep_n = if (sample_n as i64) >= row_count || row_count <= 1 {
+            cand.len()
+        } else {
+            let mut num_mcv = cand.len();
+            let mut sumcount: f64 = if num_mcv > 0 {
+                cand[..num_mcv - 1].iter().map(|(_, c)| *c as f64).sum()
             } else {
-                break;
+                0.0
+            };
+            let n_samp = sample_n as f64;
+            let n_pop = row_count as f64;
+            while num_mcv > 0 {
+                let selec = (1.0 - sumcount / n_samp - null_frac).clamp(0.0, 1.0);
+                let other_distinct = (ndv as f64) - ((num_mcv - 1) as f64);
+                let non_mcv_selec = if other_distinct > 1.0 {
+                    selec / other_distinct
+                } else {
+                    selec
+                };
+                let last_cnt = cand[num_mcv - 1].1 as f64;
+                let k_pop = n_pop * last_cnt / n_samp;
+                let variance =
+                    (n_samp * k_pop * (n_pop - k_pop) * (n_pop - n_samp) / (n_pop * n_pop * (n_pop - 1.0)))
+                        .max(0.0);
+                let stddev = variance.sqrt();
+                if last_cnt > non_mcv_selec * n_samp + 2.0 * stddev + 0.5 {
+                    break;
+                }
+                num_mcv -= 1;
+                if num_mcv == 0 {
+                    break;
+                }
+                sumcount -= cand[num_mcv - 1].1 as f64;
             }
+            num_mcv
+        };
+        cand.truncate(keep_n);
+
+        let mut mcv = Vec::with_capacity(cand.len());
+        let mut mcv_keys = HashSet::with_capacity(cand.len());
+        for (key, cnt) in cand {
+            mcv.push(McvEntry {
+                key: key.clone(),
+                freq: cnt as f64 / sample_n as f64,
+            });
+            mcv_keys.insert(key);
         }
 
         // MCV-excluded equi-depth histogram
         let mut non_mcv: Vec<SqlKey> = reservoir
             .iter()
-            .filter_map(|r| {
+            .filter_map(|(_, r)| {
                 let k = &r[idx];
                 if k.is_null() || mcv_keys.contains(k) {
                     None
@@ -299,6 +366,7 @@ pub fn update_table_statistics(conn: &Connection, meta: &TableMeta) -> Result<Ta
             column_name: col.name.clone(),
             null_frac,
             ndv,
+            correlation,
             min_val,
             max_val,
             mcv,
@@ -327,8 +395,8 @@ pub fn update_table_statistics(conn: &Connection, meta: &TableMeta) -> Result<Ta
     let mut ins = conn
         .prepare_cached(
             "INSERT INTO __sys_column_stats
-             (object_id, column_name, null_frac, ndv, min_val, max_val, mcv_json, histogram_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+             (object_id, column_name, null_frac, ndv, correlation, min_val, max_val, mcv_json, histogram_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )
         .map_err(|e| SqlError::internal(format!("UPDATE STATISTICS prepare failed: {e}")))?;
 
@@ -354,6 +422,7 @@ pub fn update_table_statistics(conn: &Connection, meta: &TableMeta) -> Result<Ta
             cs.column_name,
             cs.null_frac,
             cs.ndv,
+            cs.correlation,
             min_json,
             max_json,
             mcv_json,
@@ -392,17 +461,18 @@ pub fn load_or_estimate_table_stats(
     {
         let mut columns = HashMap::new();
         if let Ok(mut cstmt) = conn.prepare_cached(
-            "SELECT column_name, null_frac, ndv, min_val, max_val, mcv_json, histogram_json
+            "SELECT column_name, null_frac, ndv, correlation, min_val, max_val, mcv_json, histogram_json
              FROM __sys_column_stats WHERE object_id = ?1",
         ) && let Ok(rows) = cstmt.query_map(params![meta.object_id], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, f64>(1)?,
                 r.get::<_, i64>(2)?,
-                r.get::<_, Option<String>>(3)?,
+                r.get::<_, f64>(3)?,
                 r.get::<_, Option<String>>(4)?,
                 r.get::<_, Option<String>>(5)?,
                 r.get::<_, Option<String>>(6)?,
+                r.get::<_, Option<String>>(7)?,
             ))
         }) {
             let meta_cols: HashMap<String, bool> = meta
@@ -412,7 +482,7 @@ pub fn load_or_estimate_table_stats(
                 .collect();
 
             for item in rows.flatten() {
-                let (col_name, null_frac, ndv, min_s, max_s, mcv_s, hist_s) = item;
+                let (col_name, null_frac, ndv, correlation, min_s, max_s, mcv_s, hist_s) = item;
                 let key_name = col_name.to_ascii_lowercase();
                 let ci_as = meta_cols.get(&key_name).copied().unwrap_or(true);
                 let min_val = min_s.and_then(|s| serde_json::from_str::<SqlKey>(&s).ok());
@@ -430,6 +500,7 @@ pub fn load_or_estimate_table_stats(
                         column_name: col_name,
                         null_frac,
                         ndv,
+                        correlation,
                         min_val,
                         max_val,
                         mcv,
@@ -501,6 +572,7 @@ pub fn load_or_estimate_table_stats(
                 column_name: c.name.clone(),
                 null_frac: if c.nullable { 0.01 } else { 0.0 },
                 ndv,
+                correlation: if c.is_primary_key { 1.0 } else { 0.0 },
                 min_val: None,
                 max_val: None,
                 mcv: Vec::new(),
@@ -873,19 +945,36 @@ pub fn estimate_join_selectivity(
     let mut mcv_match_prob = 0.0;
     let mut matched1 = 0.0;
     let mut matched2 = 0.0;
-    let mut total1 = 0.0;
-    let mut total2 = 0.0;
+    let total1: f64 = c1.mcv.iter().map(|m| m.freq).sum();
+    let total2: f64 = c2.mcv.iter().map(|m| m.freq).sum();
 
-    for m1 in &c1.mcv {
-        total1 += m1.freq;
-        if let Some(m2) = c2.mcv.iter().find(|m| m.key == m1.key) {
-            mcv_match_prob += m1.freq * m2.freq;
-            matched1 += m1.freq;
-            matched2 += m2.freq;
+    if c1.mcv.len() * c2.mcv.len() >= 64 {
+        let (small, large, small_is_1) = if c1.mcv.len() <= c2.mcv.len() {
+            (&c1.mcv, &c2.mcv, true)
+        } else {
+            (&c2.mcv, &c1.mcv, false)
+        };
+        let lookup: HashMap<&SqlKey, f64> = small.iter().map(|m| (&m.key, m.freq)).collect();
+        for ml in large {
+            if let Some(&fs) = lookup.get(&ml.key) {
+                mcv_match_prob += fs * ml.freq;
+                if small_is_1 {
+                    matched1 += fs;
+                    matched2 += ml.freq;
+                } else {
+                    matched1 += ml.freq;
+                    matched2 += fs;
+                }
+            }
         }
-    }
-    for m2 in &c2.mcv {
-        total2 += m2.freq;
+    } else {
+        for m1 in &c1.mcv {
+            if let Some(m2) = c2.mcv.iter().find(|m| m.key == m1.key) {
+                mcv_match_prob += m1.freq * m2.freq;
+                matched1 += m1.freq;
+                matched2 += m2.freq;
+            }
+        }
     }
 
     // MCVs on one side that did not match an MCV on the other side match against

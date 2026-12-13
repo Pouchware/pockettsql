@@ -8,7 +8,7 @@ use pockettsql_binder::{
 };
 use pockettsql_parser::{BinaryOp, Expr, FunctionArg, OrderByExpr, UnaryOp};
 use pockettsql_types::{ColumnMeta, ResultSet, SqlDecimal, SqlError, SqlType, SqlValue};
-use rusqlite::{Connection, OpenFlags, params_from_iter};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params_from_iter};
 
 use crate::key::SqlKey;
 use crate::plan::{
@@ -215,6 +215,16 @@ fn snapshot_vars(plan: &PhysicalPlan, vars: &dyn SessionVarsView) -> VarsSnapsho
                     collect_vars_from_expr(f, src, snap);
                 }
             }
+            PhysicalPlan::MinMaxIndexAgg { rel, targets, .. } => {
+                for f in &rel.base_filters {
+                    collect_vars_from_expr(f, src, snap);
+                }
+                for t in targets {
+                    for (_, e) in &t.eq_preds {
+                        collect_vars_from_expr(e, src, snap);
+                    }
+                }
+            }
             PhysicalPlan::Filter { child, pred, .. } => {
                 walk(child, src, snap);
                 collect_vars_from_expr(pred, src, snap);
@@ -370,6 +380,9 @@ fn execute_node(
             exec_parallel_scan(rel, *workers, conn, vars, cfg, dyn_range)
         }
         PhysicalPlan::IndexSeek { rel, seek, .. } => exec_index_seek(rel, seek, conn, vars),
+        PhysicalPlan::MinMaxIndexAgg { rel, targets, .. } => {
+            exec_minmax_index_agg(rel, targets, conn, vars)
+        }
         PhysicalPlan::Filter { child, pred, .. } => {
             let schema = RowSchema::from_vec(child.output_schema());
             let rows = execute_node(child, conn, vars, cfg, dyn_range)?;
@@ -388,6 +401,7 @@ fn execute_node(
             eq_keys,
             extra_preds,
             build_right,
+            inner_unique,
             parallel,
             workers,
             push_minmax,
@@ -399,6 +413,7 @@ fn execute_node(
             eq_keys,
             extra_preds,
             *build_right,
+            *inner_unique,
             *parallel,
             *workers,
             *push_minmax,
@@ -412,15 +427,36 @@ fn execute_node(
             join_type,
             eq_keys,
             extra_preds,
+            inner_unique,
             ..
-        } => exec_merge_join(left, right, *join_type, eq_keys, extra_preds, conn, vars, cfg),
+        } => exec_merge_join(
+            left,
+            right,
+            *join_type,
+            eq_keys,
+            extra_preds,
+            *inner_unique,
+            conn,
+            vars,
+            cfg,
+        ),
         PhysicalPlan::NestedLoopJoin {
             left,
             right,
             join_type,
             extra_preds,
+            inner_unique,
             ..
-        } => exec_nested_loop(left, right, *join_type, extra_preds, conn, vars, cfg),
+        } => exec_nested_loop(
+            left,
+            right,
+            *join_type,
+            extra_preds,
+            *inner_unique,
+            conn,
+            vars,
+            cfg,
+        ),
         PhysicalPlan::ParallelHashAggregate {
             child,
             group_by,
@@ -863,6 +899,7 @@ fn exec_hash_join(
     eq_keys: &[(Expr, Expr)],
     extra_preds: &[Expr],
     build_right: bool,
+    inner_unique: bool,
     parallel: bool,
     workers: usize,
     push_minmax: bool,
@@ -887,8 +924,9 @@ fn exec_hash_join(
 
     let build_rows = execute_node(build_plan, conn, vars, cfg, None)?;
 
-    // Short-circuit Inner join if build side is empty!
-    if matches!(join_type, JoinOp::Inner | JoinOp::Cross) && build_rows.is_empty() {
+    // Short-circuit Inner / Semi join if build side is empty!
+    if matches!(join_type, JoinOp::Inner | JoinOp::Cross | JoinOp::Semi) && build_rows.is_empty()
+    {
         return Ok(Vec::new());
     }
 
@@ -953,17 +991,21 @@ fn exec_hash_join(
 
     let probe_rows = execute_node(probe_plan, conn, vars, cfg, dyn_range.as_ref())?;
 
+    let is_semi = join_type == JoinOp::Semi;
+    let is_anti = matches!(join_type, JoinOp::Anti | JoinOp::AntiNullPad);
     let probe_unmatched_emits = match join_type {
-        JoinOp::Left => build_right,   // left is probe
-        JoinOp::Right => !build_right, // right is probe
+        JoinOp::Left | JoinOp::Anti | JoinOp::AntiNullPad => build_right,
+        JoinOp::Right => !build_right,
         JoinOp::Full => true,
-        JoinOp::Inner | JoinOp::Cross => false,
+        JoinOp::Inner | JoinOp::Cross | JoinOp::Semi => false,
     };
     let build_unmatched_emits = match join_type {
-        JoinOp::Left => !build_right, // left is build
-        JoinOp::Right => build_right, // right is build
+        JoinOp::Left => !build_right,
+        JoinOp::Right => build_right,
         JoinOp::Full => true,
-        JoinOp::Inner | JoinOp::Cross => false,
+        JoinOp::Inner | JoinOp::Cross | JoinOp::Semi | JoinOp::Anti | JoinOp::AntiNullPad => {
+            false
+        }
     };
 
     let build_matched: Vec<AtomicBool> = if build_unmatched_emits {
@@ -1014,21 +1056,35 @@ fn exec_hash_join(
                         if build_unmatched_emits {
                             build_matched[b_idx].store(true, AtomicOrdering::Relaxed);
                         }
-                        local.push(combined);
+                        if is_semi {
+                            local.push(p_row.clone());
+                            break;
+                        } else if is_anti {
+                            break;
+                        } else {
+                            local.push(combined);
+                            if inner_unique {
+                                break;
+                            }
+                        }
                     }
                 }
             }
 
             if !matched_any && probe_unmatched_emits {
-                let mut combined = Vec::with_capacity(l_width + r_width);
-                if build_right {
-                    combined.extend(p_row.iter().cloned());
-                    combined.resize(l_width + null_build_len, SqlValue::Null);
+                if join_type == JoinOp::Anti {
+                    local.push(p_row.clone());
                 } else {
-                    combined.resize(null_build_len, SqlValue::Null);
-                    combined.extend(p_row.iter().cloned());
+                    let mut combined = Vec::with_capacity(l_width + r_width);
+                    if build_right {
+                        combined.extend(p_row.iter().cloned());
+                        combined.resize(l_width + null_build_len, SqlValue::Null);
+                    } else {
+                        combined.resize(null_build_len, SqlValue::Null);
+                        combined.extend(p_row.iter().cloned());
+                    }
+                    local.push(combined);
                 }
-                local.push(combined);
             }
         }
         Ok(local)
@@ -1085,6 +1141,7 @@ fn exec_merge_join(
     join_type: JoinOp,
     eq_keys: &[(Expr, Expr, bool)],
     extra_preds: &[Expr],
+    inner_unique: bool,
     conn: &Connection,
     vars: &VarsSnapshot,
     cfg: &PlannerConfig,
@@ -1124,8 +1181,23 @@ fn exec_merge_join(
     let l_keys = extract_keys(&l_rows, &l_schema, true)?;
     let r_keys = extract_keys(&r_rows, &r_schema, false)?;
 
-    let emit_left_null = matches!(join_type, JoinOp::Left | JoinOp::Full);
+    let is_semi = join_type == JoinOp::Semi;
+    let is_anti = matches!(join_type, JoinOp::Anti | JoinOp::AntiNullPad);
+    let emit_left_null = matches!(
+        join_type,
+        JoinOp::Left | JoinOp::Full | JoinOp::Anti | JoinOp::AntiNullPad
+    );
     let emit_right_null = matches!(join_type, JoinOp::Right | JoinOp::Full);
+
+    let push_unmatched_left = |out: &mut Vec<ExecRow>, l_row: &ExecRow| {
+        if join_type == JoinOp::Anti {
+            out.push(l_row.clone());
+        } else if emit_left_null {
+            let mut combined = l_row.clone();
+            combined.resize(l_width + r_width, SqlValue::Null);
+            out.push(combined);
+        }
+    };
 
     let cmp_key_vecs = |a: &[SqlKey], b: &[SqlKey]| -> Ordering {
         for (i, (ka, kb)) in a.iter().zip(b.iter()).enumerate() {
@@ -1144,11 +1216,7 @@ fn exec_merge_join(
 
     // NULLs sort first in ascending SQL order and never equate
     while li < l_rows.len() && l_keys[li].is_none() {
-        if emit_left_null {
-            let mut combined = l_rows[li].clone();
-            combined.resize(l_width + r_width, SqlValue::Null);
-            out.push(combined);
-        }
+        push_unmatched_left(&mut out, &l_rows[li]);
         li += 1;
     }
     while ri < r_rows.len() && r_keys[ri].is_none() {
@@ -1162,11 +1230,7 @@ fn exec_merge_join(
 
     while li < l_rows.len() && ri < r_rows.len() {
         let Some(lk) = &l_keys[li] else {
-            if emit_left_null {
-                let mut combined = l_rows[li].clone();
-                combined.resize(l_width + r_width, SqlValue::Null);
-                out.push(combined);
-            }
+            push_unmatched_left(&mut out, &l_rows[li]);
             li += 1;
             continue;
         };
@@ -1182,11 +1246,7 @@ fn exec_merge_join(
 
         match cmp_key_vecs(lk, rk) {
             Ordering::Less => {
-                if emit_left_null {
-                    let mut combined = l_rows[li].clone();
-                    combined.resize(l_width + r_width, SqlValue::Null);
-                    out.push(combined);
-                }
+                push_unmatched_left(&mut out, &l_rows[li]);
                 li += 1;
             }
             Ordering::Greater => {
@@ -1198,7 +1258,6 @@ fn exec_merge_join(
                 ri += 1;
             }
             Ordering::Equal => {
-                // Mark run end on both left & right (standard PG nodeMergejoin.c mark/restore)
                 let mut l_end = li + 1;
                 while l_end < l_rows.len()
                     && l_keys[l_end]
@@ -1233,13 +1292,21 @@ fn exec_merge_join(
                         if ok {
                             l_any = true;
                             r_matched[r_off] = true;
-                            out.push(combined);
+                            if is_semi {
+                                out.push(l_row.clone());
+                                break;
+                            } else if is_anti {
+                                break;
+                            } else {
+                                out.push(combined);
+                                if inner_unique {
+                                    break;
+                                }
+                            }
                         }
                     }
-                    if !l_any && emit_left_null {
-                        let mut combined = l_row.clone();
-                        combined.resize(l_width + r_width, SqlValue::Null);
-                        out.push(combined);
+                    if !l_any {
+                        push_unmatched_left(&mut out, l_row);
                     }
                 }
                 if emit_right_null {
@@ -1258,11 +1325,7 @@ fn exec_merge_join(
     }
 
     while li < l_rows.len() {
-        if emit_left_null {
-            let mut combined = l_rows[li].clone();
-            combined.resize(l_width + r_width, SqlValue::Null);
-            out.push(combined);
-        }
+        push_unmatched_left(&mut out, &l_rows[li]);
         li += 1;
     }
     while ri < r_rows.len() {
@@ -1277,11 +1340,13 @@ fn exec_merge_join(
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn exec_nested_loop(
     left: &PhysicalPlan,
     right: &PhysicalPlan,
     join_type: JoinOp,
     extra_preds: &[Expr],
+    inner_unique: bool,
     conn: &Connection,
     vars: &VarsSnapshot,
     cfg: &PlannerConfig,
@@ -1297,7 +1362,12 @@ fn exec_nested_loop(
     let l_rows = execute_node(left, conn, vars, cfg, None)?;
     let r_rows = execute_node(right, conn, vars, cfg, None)?;
 
-    let emit_left_null = matches!(join_type, JoinOp::Left | JoinOp::Full);
+    let is_semi = join_type == JoinOp::Semi;
+    let is_anti = matches!(join_type, JoinOp::Anti | JoinOp::AntiNullPad);
+    let emit_left_null = matches!(
+        join_type,
+        JoinOp::Left | JoinOp::Full | JoinOp::Anti | JoinOp::AntiNullPad
+    );
     let emit_right_null = matches!(join_type, JoinOp::Right | JoinOp::Full);
     let mut r_matched = if emit_right_null {
         vec![false; r_rows.len()]
@@ -1324,13 +1394,27 @@ fn exec_nested_loop(
                 if emit_right_null {
                     r_matched[ri] = true;
                 }
-                out.push(combined);
+                if is_semi {
+                    out.push(l_row.clone());
+                    break;
+                } else if is_anti {
+                    break;
+                } else {
+                    out.push(combined);
+                    if inner_unique {
+                        break;
+                    }
+                }
             }
         }
         if !any && emit_left_null {
-            let mut combined = l_row.clone();
-            combined.resize(l_width + r_width, SqlValue::Null);
-            out.push(combined);
+            if join_type == JoinOp::Anti {
+                out.push(l_row.clone());
+            } else {
+                let mut combined = l_row.clone();
+                combined.resize(l_width + r_width, SqlValue::Null);
+                out.push(combined);
+            }
         }
     }
 
@@ -1345,6 +1429,53 @@ fn exec_nested_loop(
     }
 
     Ok(out)
+}
+
+fn exec_minmax_index_agg(
+    rel: &RelScanSpec,
+    targets: &[crate::plan::MinMaxTarget],
+    conn: &Connection,
+    vars: &VarsSnapshot,
+) -> Result<Vec<ExecRow>, SqlError> {
+    let phys_q = sqlite_ident(&rel.table_meta.physical_name);
+    let mut row = Vec::with_capacity(targets.len());
+
+    for t in targets {
+        let col_q = sqlite_ident(&t.col_name);
+        let dir = if t.is_max { "DESC" } else { "ASC" };
+        let mut clauses = vec![format!("{col_q} IS NOT NULL")];
+        let mut params = Vec::new();
+        for (eq_col, eq_expr) in &t.eq_preds {
+            if let Some(cm) = rel
+                .table_meta
+                .columns
+                .iter()
+                .find(|c| c.name.eq_ignore_ascii_case(eq_col))
+                && let Some(sv) = eval_pure_const(eq_expr, vars)
+            {
+                clauses.push(format!("{} = ?", sqlite_ident(&cm.name)));
+                params.push(sql_value_to_sqlite_param(&sv));
+            }
+        }
+        let sql = format!(
+            "SELECT {col_q} FROM {phys_q} WHERE {} ORDER BY {col_q} {dir} LIMIT 1",
+            clauses.join(" AND ")
+        );
+        let mut stmt = conn
+            .prepare_cached(&sql)
+            .map_err(|e| SqlError::internal(format!("MinMaxIndexAgg prepare failed: {e}")))?;
+        let val_opt: Option<SqlValue> = stmt
+            .query_row(params_from_iter(params.iter()), |r| {
+                let vr = r.get_ref(0)?;
+                sqlite_value_to_sql_value(vr, &t.sql_type)
+                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
+            })
+            .optional()
+            .map_err(|e| SqlError::internal(format!("MinMaxIndexAgg query failed: {e}")))?;
+        row.push(val_opt.unwrap_or(SqlValue::Null));
+    }
+
+    Ok(vec![row])
 }
 
 #[derive(Debug, Clone)]

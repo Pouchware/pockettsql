@@ -942,7 +942,7 @@ async fn write_outputs_streamed<W: tokio::io::AsyncWrite + Unpin>(
 ) -> std::io::Result<()> {
     let max_body = max_packet_size.saturating_sub(PacketHeader::SIZE).max(512);
     let mut sw = TdsStreamWriter::new(writer, PacketType::TabularResult, spid, max_packet_size);
-    let mut any_done = false;
+    let mut last_done_was_final = false;
     let stmt_done_token = if is_rpc { 0xFF } else { 0xFD };
     let has_ret_vals = outputs
         .iter()
@@ -975,7 +975,7 @@ async fn write_outputs_streamed<W: tokio::io::AsyncWrite + Unpin>(
                         0x00C1,
                         rs.rows.len() as u64,
                     );
-                    any_done = true;
+                    last_done_was_final = !is_rpc && (status & 0x0001) == 0;
                 }
                 sw.flush_full_packets().await?;
             }
@@ -987,11 +987,12 @@ async fn write_outputs_streamed<W: tokio::io::AsyncWrite + Unpin>(
                     0x0010
                 };
                 encode_done(sw.buffer_mut(), stmt_done_token, status, cmd, *count);
-                any_done = true;
+                last_done_was_final = !is_rpc && (status & 0x0001) == 0;
                 sw.flush_full_packets().await?;
             }
             ExecOutput::Message(msg) => {
                 encode_info(sw.buffer_mut(), 0, 1, 0, msg);
+                last_done_was_final = false;
                 sw.flush_full_packets().await?;
             }
             ExecOutput::EnvDbChange { old_db, new_db } => {
@@ -1003,6 +1004,7 @@ async fn write_outputs_streamed<W: tokio::io::AsyncWrite + Unpin>(
                     0,
                     &format!("Changed database context to '{new_db}'."),
                 );
+                last_done_was_final = false;
                 sw.flush_full_packets().await?;
             }
             ExecOutput::ReturnValue { .. } => {}
@@ -1042,7 +1044,7 @@ async fn write_outputs_streamed<W: tokio::io::AsyncWrite + Unpin>(
         );
     } else if is_rpc {
         encode_done(sw.buffer_mut(), 0xFE, 0x0000, 0x00E0, 0);
-    } else if !any_done {
+    } else if !last_done_was_final {
         encode_done(sw.buffer_mut(), 0xFD, 0x0000, 0x0000, 0);
     }
 
@@ -1386,14 +1388,14 @@ async fn handle_mars_connection(
     Ok(())
 }
 
-fn encode_outputs(
+pub(crate) fn encode_outputs(
     buf: &mut Vec<u8>,
     outputs: &[ExecOutput],
     is_rpc: bool,
     client_ce: bool,
     max_body: usize,
 ) {
-    let mut any_done = false;
+    let mut last_done_was_final = false;
     // Inside an RPC, individual statement results terminate with DONEINPROC (0xFF)
     // and the overall RPC terminates with DONEPROC (0xFE). Drivers such as tedious/node-mssql
     // require DONEINPROC (or DONE for SQL_BATCH) to finalize each recordset.
@@ -1421,7 +1423,7 @@ fn encode_outputs(
                         0x0010
                     };
                     encode_done(buf, stmt_done_token, status, 0x00C1, rs.rows.len() as u64);
-                    any_done = true;
+                    last_done_was_final = !is_rpc && (status & 0x0001) == 0;
                 }
             }
             ExecOutput::RowCount { count, is_select } => {
@@ -1432,10 +1434,11 @@ fn encode_outputs(
                     0x0010
                 };
                 encode_done(buf, stmt_done_token, status, cmd, *count);
-                any_done = true;
+                last_done_was_final = !is_rpc && (status & 0x0001) == 0;
             }
             ExecOutput::Message(msg) => {
                 encode_info(buf, 0, 1, 0, msg);
+                last_done_was_final = false;
             }
             ExecOutput::EnvDbChange { old_db, new_db } => {
                 encode_envchange_str(buf, 1, new_db, old_db);
@@ -1446,6 +1449,7 @@ fn encode_outputs(
                     0,
                     &format!("Changed database context to '{new_db}'."),
                 );
+                last_done_was_final = false;
             }
             ExecOutput::ReturnValue { .. } => {}
         }
@@ -1481,7 +1485,7 @@ fn encode_outputs(
 
     if is_rpc {
         encode_done(buf, 0xFE, 0x0000, 0x00E0, 0);
-    } else if !any_done {
+    } else if !last_done_was_final {
         encode_done(buf, 0xFD, 0x0000, 0x0000, 0);
     }
 }

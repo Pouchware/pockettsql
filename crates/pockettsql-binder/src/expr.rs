@@ -260,9 +260,29 @@ pub fn lower_expr(
                         l.sql_type = SqlType::UniqueIdentifier;
                     }
 
+            let is_dt_arith = |ty: &SqlType| {
+                matches!(
+                    ty,
+                    SqlType::DateTime
+                        | SqlType::DateTime2(_)
+                        | SqlType::Date
+                        | SqlType::DateTimeOffset(_)
+                        | SqlType::Time(_)
+                )
+            };
+
             match op {
                 BinaryOp::Add => {
-                    if l.sql_type.is_string() || r.sql_type.is_string() {
+                    if (is_dt_arith(&l.sql_type)
+                        && (r.sql_type.is_numeric() || is_dt_arith(&r.sql_type)))
+                        || (is_dt_arith(&r.sql_type) && l.sql_type.is_numeric())
+                    {
+                        Ok(BoundExpr {
+                            sql: format!("tsql_date_arith(({}), ({}), 1)", l.sql, r.sql),
+                            sql_type: SqlType::DateTime,
+                            nullable,
+                        })
+                    } else if l.sql_type.is_string() || r.sql_type.is_string() {
                         Ok(BoundExpr {
                             sql: format!("(({}) || ({}))", l.sql, r.sql),
                             sql_type: SqlType::NVarChar(None),
@@ -309,7 +329,15 @@ pub fn lower_expr(
                     })
                 }
                 BinaryOp::Sub => {
-                    if l.sql_type.is_decimal() || r.sql_type.is_decimal() {
+                    if is_dt_arith(&l.sql_type)
+                        && (r.sql_type.is_numeric() || is_dt_arith(&r.sql_type))
+                    {
+                        Ok(BoundExpr {
+                            sql: format!("tsql_date_arith(({}), ({}), -1)", l.sql, r.sql),
+                            sql_type: SqlType::DateTime,
+                            nullable,
+                        })
+                    } else if l.sql_type.is_decimal() || r.sql_type.is_decimal() {
                         let scale = dec_scale(&l.sql_type).max(dec_scale(&r.sql_type));
                         Ok(BoundExpr {
                             sql: format!("tsql_dec_sub({}, {})", l.sql, r.sql),
@@ -797,6 +825,9 @@ pub fn lower_expr(
         Expr::Subquery(sq) => {
             if let Some(fx) = &sq.for_xml {
                 return crate::binder::lower_for_xml_scalar(sq, fx, ctx, scope);
+            }
+            if let Some(fj) = &sq.for_json {
+                return crate::binder::lower_for_json_scalar(sq, fj, ctx, scope);
             }
             let sub = lower_correlated_subquery(sq, ctx, scope)?;
             let ty = sub

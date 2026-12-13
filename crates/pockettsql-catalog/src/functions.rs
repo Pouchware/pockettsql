@@ -142,15 +142,7 @@ pub fn register_sqlite_extensions(
         if matches!(dt_val, ValueRef::Null) {
             return Ok(Value::Null);
         }
-        let s = value_ref_to_string(dt_val);
-        let st = s.trim();
-        let has_off = st.ends_with('Z')
-            || st.ends_with('z')
-            || (st.len() >= 6
-                && (st[st.len() - 6..].starts_with('+') || st[st.len() - 6..].starts_with('-'))
-                && st.as_bytes()[st.len() - 3] == b':');
-        let date_only = !s.contains(':');
-        let (dt, off) = crate::tz::parse_datetimeoffset_any(&s).ok_or_else(|| {
+        let (dt, off, has_off, date_only) = parse_datetime_val(dt_val).ok_or_else(|| {
             tsql_udf_err(241, 16, 1, "Conversion failed when converting date and/or time from character string.")
         })?;
         let out = apply_dateadd(&part, n, dt).ok_or_else(|| {
@@ -176,10 +168,10 @@ pub fn register_sqlite_extensions(
         if matches!(v1, ValueRef::Null) || matches!(v2, ValueRef::Null) {
             return Ok(Value::Null);
         }
-        let (d1, o1) = crate::tz::parse_datetimeoffset_any(&value_ref_to_string(v1)).ok_or_else(|| {
+        let (d1, o1, _, _) = parse_datetime_val(v1).ok_or_else(|| {
             tsql_udf_err(241, 16, 1, "Conversion failed when converting date and/or time from character string.")
         })?;
-        let (d2, o2) = crate::tz::parse_datetimeoffset_any(&value_ref_to_string(v2)).ok_or_else(|| {
+        let (d2, o2, _, _) = parse_datetime_val(v2).ok_or_else(|| {
             tsql_udf_err(241, 16, 1, "Conversion failed when converting date and/or time from character string.")
         })?;
         let u1 = d1 - chrono::Duration::minutes(o1 as i64);
@@ -195,16 +187,12 @@ pub fn register_sqlite_extensions(
         if matches!(v, ValueRef::Null) {
             return Ok(Value::Null);
         }
-        let s = value_ref_to_string(v);
-        if matches!(part.trim().to_ascii_lowercase().as_str(), "tzoffset" | "tz") {
-            let (_, off) = crate::tz::parse_datetimeoffset_any(&s).ok_or_else(|| {
-                tsql_udf_err(241, 16, 1, "Conversion failed when converting date and/or time from character string.")
-            })?;
-            return Ok(Value::Integer(off as i64));
-        }
-        let (dt, _) = crate::tz::parse_datetimeoffset_any(&s).ok_or_else(|| {
+        let (dt, off, _, _) = parse_datetime_val(v).ok_or_else(|| {
             tsql_udf_err(241, 16, 1, "Conversion failed when converting date and/or time from character string.")
         })?;
+        if matches!(part.trim().to_ascii_lowercase().as_str(), "tzoffset" | "tz") {
+            return Ok(Value::Integer(off as i64));
+        }
         let val = apply_datepart(&part, dt).ok_or_else(|| {
             tsql_udf_err(155, 15, 1, format!("'{part}' is not a recognized datepart option."))
         })?;
@@ -216,13 +204,70 @@ pub fn register_sqlite_extensions(
         if matches!(v, ValueRef::Null) {
             return Ok(Value::Null);
         }
-        let dt = parse_datetime_any(&value_ref_to_string(v)).ok_or_else(|| {
+        let (dt, _, _, _) = parse_datetime_val(v).ok_or_else(|| {
             tsql_udf_err(241, 16, 1, "Conversion failed when converting date and/or time from character string.")
         })?;
         let val = apply_datename(&part, dt).ok_or_else(|| {
             tsql_udf_err(155, 15, 1, format!("'{part}' is not a recognized datename option."))
         })?;
         Ok(Value::Text(val))
+    })?;
+    conn.create_scalar_function("tsql_date_arith", 3, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+        let lhs = ctx.get_raw(0);
+        let rhs = ctx.get_raw(1);
+        if matches!(lhs, ValueRef::Null) || matches!(rhs, ValueRef::Null) {
+            return Ok(Value::Null);
+        }
+        let sign: i64 = ctx.get(2)?;
+        let err = || tsql_udf_err(241, 16, 1, "Conversion failed when converting date and/or time from character string.");
+        let epoch_1900 = NaiveDate::from_ymd_opt(1900, 1, 1)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap();
+        let out_str = |dt: NaiveDateTime, off: i16, has_off: bool| -> Value {
+            if has_off {
+                Value::Text(crate::tz::format_datetimeoffset(dt, off))
+            } else {
+                Value::Text(dt.format("%Y-%m-%d %H:%M:%S%.3f").to_string())
+            }
+        };
+        let as_num = |v: ValueRef<'_>| -> Option<f64> {
+            match v {
+                ValueRef::Integer(i) => Some(i as f64),
+                ValueRef::Real(f) => Some(f),
+                ValueRef::Text(t) => std::str::from_utf8(t).ok()?.trim().parse::<f64>().ok(),
+                _ => None,
+            }
+        };
+        if !matches!(lhs, ValueRef::Integer(_) | ValueRef::Real(_))
+            && let Some((dt, off, has_off, _)) = parse_datetime_val(lhs)
+        {
+            if let Some(days) = as_num(rhs) {
+                let ms = (days * 86_400_000.0).round() as i64;
+                let res = dt.checked_add_signed(Duration::milliseconds(sign * ms)).ok_or_else(err)?;
+                return Ok(out_str(res, off, has_off));
+            }
+            if let Some((dt2, _, _, _)) = parse_datetime_val(rhs) {
+                let res = if sign < 0 {
+                    let diff = dt - dt2;
+                    epoch_1900.checked_add_signed(diff).ok_or_else(err)?
+                } else {
+                    let diff = dt2 - epoch_1900;
+                    dt.checked_add_signed(diff).ok_or_else(err)?
+                };
+                return Ok(out_str(res, off, has_off));
+            }
+        }
+        if sign >= 0
+            && let Some(days) = as_num(lhs)
+            && !matches!(rhs, ValueRef::Integer(_) | ValueRef::Real(_))
+            && let Some((dt, off, has_off, _)) = parse_datetime_val(rhs)
+        {
+            let ms = (days * 86_400_000.0).round() as i64;
+            let res = dt.checked_add_signed(Duration::milliseconds(ms)).ok_or_else(err)?;
+            return Ok(out_str(res, off, has_off));
+        }
+        Err(err())
     })?;
     conn.create_scalar_function("tsql_datefromparts", 3, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) || matches!(ctx.get_raw(2), ValueRef::Null) {
@@ -970,6 +1015,12 @@ pub fn register_sqlite_extensions(
             }
         }
     })?;
+    conn.create_scalar_function("tsql_for_json", 2, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+        let spec_s: String = ctx.get(0)?;
+        let rows_s: String = ctx.get(1)?;
+        format_rows_as_json_udf(&spec_s, &rows_s)
+            .map_err(|e| rusqlite::Error::UserFunctionError(e.into()))
+    })?;
     conn.create_scalar_function("tsql_iif", 3, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
         let cond = match ctx.get_raw(0) {
             ValueRef::Null => false,
@@ -1192,7 +1243,7 @@ pub fn register_sqlite_extensions(
         if let Some(formatted) = format_numeric_dotnet(val, &val_s, &fmt) {
             return Ok(Value::Text(formatted));
         }
-        if let Some(dt) = parse_datetime_any(&val_s) {
+        if let Some((dt, _, _, _)) = parse_datetime_val(val) {
             let chrono_fmt = fmt
                 .replace("yyyy", "%Y")
                 .replace("MM", "%m")
@@ -1277,8 +1328,9 @@ pub fn register_sqlite_extensions(
         if ctx.is_empty() || matches!(ctx.get_raw(0), ValueRef::Null) {
             return Ok(Value::Null);
         }
-        let s = value_ref_to_string(ctx.get_raw(0));
-        let Some(dt) = parse_datetime_any(&s) else {
+        let v = ctx.get_raw(0);
+        let Some((dt, _, _, _)) = parse_datetime_val(v) else {
+            let s = value_ref_to_string(v);
             return Err(rusqlite::Error::UserFunctionError(format!("Invalid date '{s}'").into()));
         };
         let offset = if ctx.len() >= 2 && !matches!(ctx.get_raw(1), ValueRef::Null) {
@@ -1300,9 +1352,9 @@ pub fn register_sqlite_extensions(
             return Ok(Value::Null);
         }
         let part = value_ref_to_string(ctx.get_raw(0)).trim().to_ascii_lowercase();
-        let s = value_ref_to_string(ctx.get_raw(1));
-        let date_only = !s.contains(':');
-        let Some(dt) = parse_datetime_any(&s) else {
+        let v = ctx.get_raw(1);
+        let Some((dt, _, _, date_only)) = parse_datetime_val(v) else {
+            let s = value_ref_to_string(v);
             return Err(rusqlite::Error::UserFunctionError(format!("Invalid date '{s}'").into()));
         };
         let d = dt.date();
@@ -1625,21 +1677,18 @@ pub fn register_sqlite_extensions(
                 "TSQL_ERR_9834_16_1:Invalid parameter 2 specified for date_bucket.".into(),
             ));
         }
-        let date_str = value_ref_to_string(ctx.get_raw(2));
-        let date_only = !date_str.contains(':');
-        let Some(dt) = parse_datetime_any(&date_str) else {
+        let Some((dt, _, _, date_only)) = parse_datetime_val(ctx.get_raw(2)) else {
             return Err(rusqlite::Error::UserFunctionError(
                 "TSQL_ERR_241_16_1:Conversion failed when converting date and/or time from character string.".into(),
             ));
         };
         let (origin, origin_date_only) = if ctx.len() >= 4 {
-            let os = value_ref_to_string(ctx.get_raw(3));
-            let Some(odt) = parse_datetime_any(&os) else {
+            let Some((odt, _, _, odo)) = parse_datetime_val(ctx.get_raw(3)) else {
                 return Err(rusqlite::Error::UserFunctionError(
                     "TSQL_ERR_241_16_1:Conversion failed when converting date and/or time from character string.".into(),
                 ));
             };
-            (odt, !os.contains(':'))
+            (odt, odo)
         } else {
             (
                 NaiveDate::from_ymd_opt(1900, 1, 1)
@@ -2834,7 +2883,9 @@ fn convert_value_with_style(target: &str, val: ValueRef<'_>, style: i64) -> Resu
                 }
                 ValueRef::Text(t) => {
                     let s = std::str::from_utf8(t).unwrap_or("").trim();
-                    if let Ok(i) = s.parse::<i64>() {
+                    if s.is_empty() {
+                        check_int_range(0)
+                    } else if let Ok(i) = s.parse::<i64>() {
                         check_int_range(i)
                     } else if let Ok(d) = SqlDecimal::parse(s) {
                         let r = d.rescale(0).map_err(|e| format!("TSQL_ERR_245_16_1:{}", e.message))?;
@@ -2856,7 +2907,7 @@ fn convert_value_with_style(target: &str, val: ValueRef<'_>, style: i64) -> Resu
                 let s = std::str::from_utf8(t).unwrap_or("").trim();
                 match s.to_ascii_uppercase().as_str() {
                     "1" | "TRUE" => Ok(Value::Integer(1)),
-                    "0" | "FALSE" => Ok(Value::Integer(0)),
+                    "0" | "FALSE" | "" => Ok(Value::Integer(0)),
                     _ => Err(format!(
                         "TSQL_ERR_245_16_1:Conversion failed when converting the nvarchar value '{s}' to data type bit."
                     )),
@@ -2865,6 +2916,12 @@ fn convert_value_with_style(target: &str, val: ValueRef<'_>, style: i64) -> Resu
             _ => Err("TSQL_ERR_245_16_1:Conversion failed when converting value to data type bit.".into()),
         },
         "DECIMAL" | "NUMERIC" | "MONEY" => {
+            if base == "MONEY"
+                && let ValueRef::Text(t) = val
+                && std::str::from_utf8(t).unwrap_or("").trim().is_empty()
+            {
+                return Ok(Value::Text("0.0000".into()));
+            }
             let base_lower = if base == "MONEY" { "money" } else { "numeric" };
             let d = value_ref_to_decimal(val).map_err(|_| {
                 format!("TSQL_ERR_8114_16_5:Error converting data type nvarchar to {base_lower}.")
@@ -2893,11 +2950,15 @@ fn convert_value_with_style(target: &str, val: ValueRef<'_>, style: i64) -> Resu
                 ValueRef::Real(f) => Ok(Value::Real(f)),
                 ValueRef::Text(t) => {
                     let s = std::str::from_utf8(t).unwrap_or("").trim();
-                    s.parse::<f64>().map(Value::Real).map_err(|_| {
-                        format!(
-                            "TSQL_ERR_8114_16_5:Error converting data type nvarchar to {base_lower}."
-                        )
-                    })
+                    if s.is_empty() {
+                        Ok(Value::Real(0.0))
+                    } else {
+                        s.parse::<f64>().map(Value::Real).map_err(|_| {
+                            format!(
+                                "TSQL_ERR_8114_16_5:Error converting data type nvarchar to {base_lower}."
+                            )
+                        })
+                    }
                 }
                 _ => Err(format!(
                     "TSQL_ERR_8114_16_5:Error converting data type to {base_lower}."
@@ -2934,16 +2995,32 @@ fn convert_value_with_style(target: &str, val: ValueRef<'_>, style: i64) -> Resu
             ),
         },
         "DATE" => {
-            let s = value_ref_to_string(val);
-            let dt = parse_datetime_any(&s).ok_or_else(|| {
+            if let ValueRef::Text(t) = val
+                && std::str::from_utf8(t).unwrap_or("").trim().is_empty()
+            {
+                return Ok(Value::Text("1900-01-01".into()));
+            }
+            let (dt, _, _, _) = parse_datetime_val(val).ok_or_else(|| {
                 "TSQL_ERR_241_16_1:Conversion failed when converting date and/or time from character string."
                     .to_string()
             })?;
             Ok(Value::Text(dt.date().format("%Y-%m-%d").to_string()))
         }
         "TIME" => {
-            let s = value_ref_to_string(val);
-            let (dt, _) = crate::tz::parse_datetimeoffset_any(&s).ok_or_else(|| {
+            if let ValueRef::Text(t) = val
+                && std::str::from_utf8(t).unwrap_or("").trim().is_empty()
+            {
+                let scale_opt = upper
+                    .split('(')
+                    .nth(1)
+                    .and_then(|rest| rest.trim_end_matches(')').trim().parse::<u32>().ok());
+                return Ok(Value::Text(if scale_opt == Some(0) {
+                    "00:00:00".into()
+                } else {
+                    "00:00:00.000".into()
+                }));
+            }
+            let (dt, _, _, _) = parse_datetime_val(val).ok_or_else(|| {
                 "TSQL_ERR_241_16_1:Conversion failed when converting date and/or time from character string."
                     .to_string()
             })?;
@@ -2958,11 +3035,21 @@ fn convert_value_with_style(target: &str, val: ValueRef<'_>, style: i64) -> Resu
             }
         }
         "DATETIME" | "DATETIME2" => {
-            let s = value_ref_to_string(val);
-            let (dt, _) = crate::tz::parse_datetimeoffset_any(&s).ok_or_else(|| {
-                "TSQL_ERR_241_16_1:Conversion failed when converting date and/or time from character string."
-                    .to_string()
-            })?;
+            let dt = if let ValueRef::Text(t) = val
+                && std::str::from_utf8(t).unwrap_or("").trim().is_empty()
+            {
+                NaiveDate::from_ymd_opt(1900, 1, 1)
+                    .unwrap()
+                    .and_hms_opt(0, 0, 0)
+                    .unwrap()
+            } else {
+                parse_datetime_val(val)
+                    .ok_or_else(|| {
+                        "TSQL_ERR_241_16_1:Conversion failed when converting date and/or time from character string."
+                            .to_string()
+                    })?
+                    .0
+            };
             let scale_opt = upper
                 .split('(')
                 .nth(1)
@@ -2974,8 +3061,12 @@ fn convert_value_with_style(target: &str, val: ValueRef<'_>, style: i64) -> Resu
             }
         }
         "DATETIMEOFFSET" => {
-            let s = value_ref_to_string(val);
-            let (dt, off) = crate::tz::parse_datetimeoffset_any(&s).ok_or_else(|| {
+            if let ValueRef::Text(t) = val
+                && std::str::from_utf8(t).unwrap_or("").trim().is_empty()
+            {
+                return Ok(Value::Text("1900-01-01 00:00:00.000 +00:00".into()));
+            }
+            let (dt, off, _, _) = parse_datetime_val(val).ok_or_else(|| {
                 "TSQL_ERR_241_16_1:Conversion failed when converting date and/or time from character string."
                     .to_string()
             })?;
@@ -3073,8 +3164,7 @@ fn parse_vector_f32(s: &str, expected_dims: Option<usize>) -> rusqlite::Result<V
     Ok(parsed)
 }
 
-pub fn parse_datetime_any(s: &str) -> Option<NaiveDateTime> {
-    let t = s.trim();
+fn parse_datetime_plain(t: &str) -> Option<NaiveDateTime> {
     for fmt in [
         "%Y-%m-%d %H:%M:%S%.f",
         "%Y-%m-%dT%H:%M:%S%.f",
@@ -3090,10 +3180,7 @@ pub fn parse_datetime_any(s: &str) -> Option<NaiveDateTime> {
             return d.and_hms_opt(0, 0, 0);
         }
     }
-    for fmt in [
-        "%H:%M:%S%.f",
-        "%H:%M:%S",
-    ] {
+    for fmt in ["%H:%M:%S%.f", "%H:%M:%S"] {
         if let Ok(tm) = NaiveTime::parse_from_str(t, fmt)
             && let Some(d) = NaiveDate::from_ymd_opt(1900, 1, 1)
         {
@@ -3101,6 +3188,195 @@ pub fn parse_datetime_any(s: &str) -> Option<NaiveDateTime> {
         }
     }
     None
+}
+
+pub fn parse_datetime_any(s: &str) -> Option<NaiveDateTime> {
+    let t = s.trim();
+    if let Some(dt) = parse_datetime_plain(t) {
+        return Some(dt);
+    }
+    if let Some(prefix) = t.strip_suffix('Z').or_else(|| t.strip_suffix('z')) {
+        return parse_datetime_plain(prefix.trim());
+    }
+    if t.len() >= 6 {
+        let split_at = t.len() - 6;
+        let b = t.as_bytes();
+        if (b[split_at] == b'+' || b[split_at] == b'-')
+            && b[split_at + 3] == b':'
+            && b[split_at + 1..split_at + 3].iter().all(u8::is_ascii_digit)
+            && b[split_at + 4..split_at + 6].iter().all(u8::is_ascii_digit)
+        {
+            return parse_datetime_plain(t[..split_at].trim());
+        }
+    }
+    None
+}
+
+fn parse_datetime_val(v: ValueRef<'_>) -> Option<(NaiveDateTime, i16, bool, bool)> {
+    let epoch_1900 = NaiveDate::from_ymd_opt(1900, 1, 1)?.and_hms_opt(0, 0, 0)?;
+    match v {
+        ValueRef::Integer(days) => {
+            let dt = epoch_1900.checked_add_signed(Duration::days(days))?;
+            Some((dt, 0, false, false))
+        }
+        ValueRef::Real(days_f) => {
+            let ms = (days_f * 86_400_000.0).round() as i64;
+            let dt = epoch_1900.checked_add_signed(Duration::milliseconds(ms))?;
+            Some((dt, 0, false, false))
+        }
+        ValueRef::Text(_) => {
+            let s = value_ref_to_string(v);
+            let st = s.trim();
+            let b = st.as_bytes();
+            let has_off = st.ends_with('Z')
+                || st.ends_with('z')
+                || (b.len() >= 6
+                    && (b[b.len() - 6] == b'+' || b[b.len() - 6] == b'-')
+                    && b[b.len() - 3] == b':'
+                    && b[b.len() - 5..b.len() - 3].iter().all(u8::is_ascii_digit)
+                    && b[b.len() - 2..].iter().all(u8::is_ascii_digit));
+            let date_only = !st.contains(':');
+            let (dt, off) = crate::tz::parse_datetimeoffset_any(st)?;
+            Some((dt, off, has_off, date_only))
+        }
+        _ => None,
+    }
+}
+
+fn insert_nested_json_path(
+    root: &mut serde_json::Map<String, serde_json::Value>,
+    dotted_key: &str,
+    val: serde_json::Value,
+) {
+    let mut parts = dotted_key.split('.').peekable();
+    let mut cur = root;
+    while let Some(part) = parts.next() {
+        if parts.peek().is_none() {
+            cur.insert(part.to_string(), val);
+            return;
+        }
+        let entry = cur
+            .entry(part.to_string())
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        if !entry.is_object() {
+            *entry = serde_json::Value::Object(serde_json::Map::new());
+        }
+        cur = entry.as_object_mut().unwrap();
+    }
+}
+
+fn format_rows_as_json_udf(spec_json: &str, rows_json: &str) -> Result<Value, String> {
+    let spec: serde_json::Value =
+        serde_json::from_str(spec_json).map_err(|e| format!("invalid FOR JSON spec: {e}"))?;
+    let rows: Vec<serde_json::Value> =
+        serde_json::from_str(rows_json).map_err(|e| format!("invalid FOR JSON rows: {e}"))?;
+    if rows.is_empty() {
+        return Ok(Value::Null);
+    }
+    let auto_mode = spec
+        .get("auto_mode")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let include_nulls = spec
+        .get("include_null_values")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let without_wrapper = spec
+        .get("without_array_wrapper")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let chunked = spec
+        .get("chunked")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let root_opt = spec.get("root").and_then(|v| v.as_str());
+    let cols = spec
+        .get("cols")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "missing cols in FOR JSON spec".to_string())?;
+
+    let mut arr = Vec::with_capacity(rows.len());
+    for row_val in rows {
+        let mut cells: Vec<serde_json::Value> = if chunked {
+            let chunks = row_val
+                .as_array()
+                .ok_or_else(|| "expected chunk array row".to_string())?;
+            let mut flat = Vec::new();
+            for ch in chunks {
+                if let Some(a) = ch.as_array() {
+                    flat.extend(a.iter().cloned());
+                }
+            }
+            flat
+        } else {
+            row_val
+                .as_array()
+                .ok_or_else(|| "expected array row".to_string())?
+                .clone()
+        };
+        if cells.len() < cols.len() {
+            cells.resize(cols.len(), serde_json::Value::Null);
+        }
+        let mut obj = serde_json::Map::new();
+        for (idx, (col_spec, cell)) in cols.iter().zip(cells.into_iter()).enumerate() {
+            if cell.is_null() && !include_nulls {
+                continue;
+            }
+            let key = col_spec
+                .get("name")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("col_{}", idx + 1));
+            let kind = col_spec
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .unwrap_or("other");
+            let jv = match cell {
+                serde_json::Value::Null => serde_json::Value::Null,
+                serde_json::Value::Number(ref n) if kind == "bit" => {
+                    let b = n
+                        .as_i64()
+                        .map(|i| i != 0)
+                        .or_else(|| n.as_f64().map(|f| f != 0.0))
+                        .unwrap_or(false);
+                    serde_json::Value::Bool(b)
+                }
+                serde_json::Value::String(ref s) if s.starts_with(BLOB_JSON_SENTINEL) => {
+                    let disp = decode_json_safe_display(s);
+                    serde_json::Value::String(disp)
+                }
+                other => other,
+            };
+            if !auto_mode && key.contains('.') {
+                insert_nested_json_path(&mut obj, &key, jv);
+            } else {
+                obj.insert(key, jv);
+            }
+        }
+        arr.push(serde_json::Value::Object(obj));
+    }
+
+    if let Some(root_key) = root_opt {
+        let inner = if without_wrapper && arr.len() == 1 {
+            arr.into_iter().next().unwrap()
+        } else {
+            serde_json::Value::Array(arr)
+        };
+        let mut root_obj = serde_json::Map::new();
+        root_obj.insert(root_key.to_string(), inner);
+        return Ok(Value::Text(serde_json::Value::Object(root_obj).to_string()));
+    }
+
+    if without_wrapper {
+        if arr.len() == 1 {
+            return Ok(Value::Text(arr.into_iter().next().unwrap().to_string()));
+        }
+        let joined: Vec<String> = arr.iter().map(serde_json::Value::to_string).collect();
+        return Ok(Value::Text(joined.join(",")));
+    }
+
+    Ok(Value::Text(serde_json::Value::Array(arr).to_string()))
 }
 
 fn apply_dateadd(part: &str, n: i64, dt: NaiveDateTime) -> Option<NaiveDateTime> {

@@ -6,8 +6,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use pockettsql_binder::{
     EmptySessionVars, SessionVarsView, bind_delete, bind_insert, bind_select, bind_update,
     build_temp_table_ddl, describe_undeclared_parameters, execute_alter_table, execute_create_index,
-    execute_create_schema, execute_create_statistics, execute_create_table, execute_drop_index,
-    execute_drop_statistics, execute_drop_table, sql_value_to_sqlite_param, sqlite_ident,
+    execute_create_index_on_meta, execute_create_schema, execute_create_statistics,
+    execute_create_table, execute_drop_index, execute_drop_index_on_meta, execute_drop_statistics,
+    execute_drop_table, sql_value_to_sqlite_param, sqlite_ident,
     sqlite_table_ref, sqlite_value_to_sql_value,
 };
 use pockettsql_catalog::{
@@ -1101,6 +1102,7 @@ impl Session {
         for batch in batches.iter() {
             let mut batch_vars = HashMap::new();
             std::mem::swap(&mut self.vars, &mut batch_vars);
+            self.hoist_declares(&batch.statements);
             let res = self.exec_stmt_list(&batch.statements, &mut outputs);
             self.cleanup_table_vars();
             self.vars = batch_vars;
@@ -1590,6 +1592,47 @@ impl Session {
             return Err(e);
         }
         Ok(outputs)
+    }
+
+    /// T-SQL variables have batch/routine scope, not block scope: a `DECLARE @x`
+    /// inside an unexecuted `IF`/`ELSE`/`WHILE`/`TRY` branch still defines `@x`
+    /// with value `NULL` across the batch/module (without overwriting parameters).
+    fn hoist_declares(&mut self, stmts: &[Stmt]) {
+        for s in stmts {
+            match s {
+                Stmt::Declare(decls) => {
+                    for d in decls {
+                        if d.table_type.is_none() {
+                            self.vars
+                                .entry(d.name.to_ascii_lowercase())
+                                .or_insert_with(|| (d.sql_type.clone(), SqlValue::Null));
+                        }
+                    }
+                }
+                Stmt::BeginEnd(inner) => self.hoist_declares(inner),
+                Stmt::If {
+                    then_branch,
+                    else_branch,
+                    ..
+                } => {
+                    self.hoist_declares(std::slice::from_ref(then_branch.as_ref()));
+                    if let Some(eb) = else_branch {
+                        self.hoist_declares(std::slice::from_ref(eb.as_ref()));
+                    }
+                }
+                Stmt::While { body, .. } => {
+                    self.hoist_declares(std::slice::from_ref(body.as_ref()));
+                }
+                Stmt::TryCatch {
+                    try_body,
+                    catch_body,
+                } => {
+                    self.hoist_declares(try_body);
+                    self.hoist_declares(catch_body);
+                }
+                _ => {}
+            }
+        }
     }
 
     fn exec_stmt_list(
@@ -2742,7 +2785,22 @@ impl Session {
                 Ok(FlowSignal::None)
             }
             Stmt::CreateIndex(ci) => {
-                execute_create_index(&self.conn, ci)?;
+                let tbl = ci.table.table_name();
+                if tbl.starts_with("##") {
+                    let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(
+                        "tempdb",
+                        &self.runtime.read().login_name,
+                    )));
+                    let (_, tconn) = self.instance.open_database_connection("tempdb", rt)?;
+                    execute_create_index(&tconn, ci)?;
+                } else if tbl.starts_with('#') {
+                    let meta = self
+                        .find_temp_table(tbl)
+                        .ok_or_else(|| SqlError::invalid_object(&ci.table.display()))?;
+                    execute_create_index_on_meta(&self.conn, &meta, ci, false)?;
+                } else {
+                    execute_create_index(&self.conn, ci)?;
+                }
                 outputs.push(ExecOutput::RowCount {
                     count: 0,
                     is_select: false,
@@ -2754,7 +2812,34 @@ impl Session {
                 table,
                 if_exists,
             } => {
-                execute_drop_index(&self.conn, name, table.as_ref(), *if_exists)?;
+                if let Some(tbl_obj) = table {
+                    let tbl = tbl_obj.table_name();
+                    if tbl.starts_with("##") {
+                        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(
+                            "tempdb",
+                            &self.runtime.read().login_name,
+                        )));
+                        let (_, tconn) = self.instance.open_database_connection("tempdb", rt)?;
+                        execute_drop_index(&tconn, name, Some(tbl_obj), *if_exists)?;
+                    } else if tbl.starts_with('#') {
+                        if let Some(meta) = self.find_temp_table(tbl) {
+                            execute_drop_index_on_meta(&self.conn, &meta, name, false)?;
+                        } else if !*if_exists {
+                            return Err(SqlError::new(
+                                3701,
+                                11,
+                                7,
+                                format!(
+                                    "Cannot drop the index '{name}', because it does not exist or you do not have permission."
+                                ),
+                            ));
+                        }
+                    } else {
+                        execute_drop_index(&self.conn, name, Some(tbl_obj), *if_exists)?;
+                    }
+                } else {
+                    execute_drop_index(&self.conn, name, None, *if_exists)?;
+                }
                 outputs.push(ExecOutput::RowCount {
                     count: 0,
                     is_select: false,
@@ -2980,6 +3065,13 @@ impl Session {
                 Ok(FlowSignal::None)
             }
             Stmt::ExecuteAsUser(user) => {
+                if user.is_empty() {
+                    outputs.push(ExecOutput::RowCount {
+                        count: 0,
+                        is_select: false,
+                    });
+                    return Ok(FlowSignal::None);
+                }
                 if !crate::security::user_exists(&self.conn, user)? {
                     return Err(SqlError::new(
                         15517,
@@ -4175,6 +4267,7 @@ impl Session {
         let saved_vars = std::mem::replace(&mut self.vars, child_vars);
         let mut last_res = Ok(FlowSignal::None);
         for b in batches.iter() {
+            self.hoist_declares(&b.statements);
             last_res = self.exec_stmt_list(&b.statements, outputs);
             if last_res.is_err() {
                 break;
@@ -5859,6 +5952,7 @@ impl Session {
         }
 
         std::mem::swap(&mut self.vars, &mut proc_vars);
+        self.hoist_declares(&cp.body);
         self.nestlevel += 1;
         let exec_res = self.exec_stmt_list(&cp.body, outputs);
         self.nestlevel -= 1;
@@ -6635,6 +6729,7 @@ impl Session {
             if let Ok(batch) = parse_batch(&t.definition)
                 && let Some(Stmt::CreateTrigger(ct)) = batch.statements.first()
             {
+                self.hoist_declares(&ct.body);
                 match self.exec_stmt_list(&ct.body, outputs) {
                     Ok(FlowSignal::Goto(label)) => {
                         trig_res = Err(SqlError::new(
@@ -8703,6 +8798,7 @@ impl Session {
                 let ret_key = format!("@{}", return_var.to_ascii_lowercase());
                 self.create_temp_table(&ret_key, columns, constraints, false)?;
                 std::mem::swap(&mut self.vars, &mut tf_vars);
+                self.hoist_declares(body);
                 self.nestlevel += 1;
                 let mut discard = Vec::new();
                 let body_res = self.exec_stmt_list(body, &mut discard);

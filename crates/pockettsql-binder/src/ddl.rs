@@ -1,6 +1,6 @@
 use chrono::Utc;
 use pockettsql_catalog::{
-    ensure_schema, find_table, physical_table_name, record_check_constraint,
+    TableMeta, ensure_schema, find_table, physical_table_name, record_check_constraint,
     set_temporal_enabled, upsert_temporal_meta,
 };
 use pockettsql_parser::{
@@ -1516,6 +1516,15 @@ pub fn execute_create_index(conn: &Connection, stmt: &CreateIndexStmt) -> Result
     let table = stmt.table.table_name();
     let meta = find_table(conn, schema, table)?
         .ok_or_else(|| SqlError::invalid_object(&stmt.table.display()))?;
+    execute_create_index_on_meta(conn, &meta, stmt, true)
+}
+
+pub fn execute_create_index_on_meta(
+    conn: &Connection,
+    meta: &TableMeta,
+    stmt: &CreateIndexStmt,
+    record_catalog: bool,
+) -> Result<(), SqlError> {
 
     let mut cols = Vec::with_capacity(stmt.columns.len());
     let mut col_names = Vec::with_capacity(stmt.columns.len());
@@ -1571,6 +1580,10 @@ pub fn execute_create_index(conn: &Connection, stmt: &CreateIndexStmt) -> Result
         sqlite_cols.join(", ")
     ))
     .map_err(|e| SqlError::internal(e.to_string()))?;
+
+    if !record_catalog {
+        return Ok(());
+    }
 
     let has_filter = if stmt.where_clause.is_some() { 1i32 } else { 0i32 };
     let filter_def = stmt
@@ -1741,20 +1754,7 @@ pub fn execute_drop_index(
     if let Some(tbl) = table {
         let schema = tbl.schema_name().unwrap_or("dbo");
         if let Some(meta) = find_table(conn, schema, tbl.table_name())? {
-            let idx_phys = format!("{}__{}", meta.physical_name, name.to_ascii_lowercase());
-            conn.execute_batch(&format!("DROP INDEX IF EXISTS {}", sqlite_ident(&idx_phys)))
-                .map_err(|e| SqlError::internal(e.to_string()))?;
-            conn.execute(
-                "DELETE FROM __sys_index_columns WHERE object_id = ?1 AND index_id IN (SELECT index_id FROM __sys_indexes WHERE object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS)",
-                params![meta.object_id, name],
-            )
-            .map_err(|e| SqlError::internal(e.to_string()))?;
-            conn.execute(
-                "DELETE FROM __sys_indexes WHERE object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
-                params![meta.object_id, name],
-            )
-            .map_err(|e| SqlError::internal(e.to_string()))?;
-            return Ok(());
+            return execute_drop_index_on_meta(conn, &meta, name, true);
         }
     }
     if if_exists {
@@ -1768,6 +1768,37 @@ pub fn execute_drop_index(
             "Cannot drop the index '{name}', because it does not exist or you do not have permission."
         ),
     ))
+}
+
+pub fn execute_drop_index_on_meta(
+    conn: &Connection,
+    meta: &TableMeta,
+    name: &str,
+    record_catalog: bool,
+) -> Result<(), SqlError> {
+    let idx_phys = format!("{}__{}", meta.physical_name, name.to_ascii_lowercase());
+    let idx_drop = match meta.physical_name.split_once('.') {
+        Some((schema_alias, _)) => {
+            format!("{}.{}", sqlite_ident(schema_alias), sqlite_ident(&idx_phys))
+        }
+        None => sqlite_ident(&idx_phys),
+    };
+    conn.execute_batch(&format!("DROP INDEX IF EXISTS {idx_drop}"))
+        .map_err(|e| SqlError::internal(e.to_string()))?;
+    if !record_catalog {
+        return Ok(());
+    }
+    conn.execute(
+        "DELETE FROM __sys_index_columns WHERE object_id = ?1 AND index_id IN (SELECT index_id FROM __sys_indexes WHERE object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS)",
+        params![meta.object_id, name],
+    )
+    .map_err(|e| SqlError::internal(e.to_string()))?;
+    conn.execute(
+        "DELETE FROM __sys_indexes WHERE object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
+        params![meta.object_id, name],
+    )
+    .map_err(|e| SqlError::internal(e.to_string()))?;
+    Ok(())
 }
 
 fn split_top_level_csv(body: &str) -> Vec<String> {

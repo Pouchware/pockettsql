@@ -285,4 +285,18 @@ mod tests {
             other => panic!("expected CreateProcedure, got {other:?}"),
         }
     }
+
+    #[test]
+    fn v053_execute_as_caller_self_owner_and_login() {
+        for sql in [
+            "EXECUTE AS CALLER;",
+            "EXECUTE AS SELF;",
+            "EXECUTE AS OWNER;",
+            "EXECUTE AS LOGIN = 'sa';",
+            "CREATE PROCEDURE dbo.sp_diag AS BEGIN EXECUTE AS CALLER; SELECT 1; END",
+        ] {
+            let b = parse_batch(sql).expect(sql);
+            assert!(!b.statements.is_empty());
+        }
+    }
 }

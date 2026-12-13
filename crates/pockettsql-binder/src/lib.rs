@@ -10,9 +10,10 @@ pub use binder::{
     infer_param_type_from_expr,
 };
 pub use ddl::{
-    build_temp_table_ddl, execute_alter_table, execute_create_index, execute_create_schema,
-    execute_create_statistics, execute_create_table, execute_drop_index, execute_drop_statistics,
-    execute_drop_table,
+    build_temp_table_ddl, execute_alter_table, execute_create_index,
+    execute_create_index_on_meta, execute_create_schema, execute_create_statistics,
+    execute_create_table, execute_drop_index, execute_drop_index_on_meta,
+    execute_drop_statistics, execute_drop_table,
 };
 pub use expr::lower_expr;
 pub use lower::{

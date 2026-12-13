@@ -324,6 +324,14 @@ impl<'a> Parser<'a> {
         if self.check_kw("EXECUTE") && self.check_kw_at(1, "AS") {
             self.advance(); // EXECUTE
             self.advance(); // AS
+            if self.eat_kw("CALLER") || self.eat_kw("SELF") || self.eat_kw("OWNER") {
+                return Ok(Stmt::ExecuteAsUser(String::new()));
+            }
+            if self.eat_kw("LOGIN") {
+                self.expect_tok(&TokenKind::Eq)?;
+                let uname = self.parse_ident_or_string()?;
+                return Ok(Stmt::ExecuteAsUser(uname));
+            }
             self.expect_kw("USER")?;
             self.expect_tok(&TokenKind::Eq)?;
             let uname = self.parse_ident_or_string()?;

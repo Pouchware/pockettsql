@@ -74,11 +74,16 @@ impl SqlValue {
             SqlValue::Real(v) => Ok(Some(*v as i64)),
             SqlValue::Float(v) => Ok(Some(*v as i64)),
             SqlValue::Decimal(d) => Ok(Some((d.rescale(0)?.unscaled) as i64)),
-            SqlValue::String(s) => s
-                .trim()
-                .parse::<i64>()
-                .map(Some)
-                .map_err(|_| SqlError::conversion_failed(s, "bigint")),
+            SqlValue::String(s) => {
+                let t = s.trim();
+                if t.is_empty() {
+                    Ok(Some(0))
+                } else {
+                    t.parse::<i64>()
+                        .map(Some)
+                        .map_err(|_| SqlError::conversion_failed(s, "bigint"))
+                }
+            }
             other => Err(SqlError::conversion_failed(
                 &other.to_display_string(),
                 "bigint",
@@ -97,7 +102,7 @@ impl SqlValue {
             SqlValue::Decimal(d) => Ok(Some(d.unscaled != 0)),
             SqlValue::String(s) => match s.trim().to_ascii_uppercase().as_str() {
                 "1" | "TRUE" => Ok(Some(true)),
-                "0" | "FALSE" => Ok(Some(false)),
+                "0" | "FALSE" | "" => Ok(Some(false)),
                 _ => Err(SqlError::conversion_failed(s, "bit")),
             },
             other => Err(SqlError::conversion_failed(&other.to_display_string(), "bit")),

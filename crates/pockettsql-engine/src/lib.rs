@@ -1815,4 +1815,155 @@ mod tests {
         assert_eq!(go_rs.rows.len(), 1);
         assert_eq!(go_rs.rows[0][1], SqlValue::Int(3));
     }
+
+    #[test]
+    fn v053_visametric_module_compat_fixes() {
+        let inst = Instance::in_memory().unwrap();
+        let eng = Engine::new(inst);
+        let mut sess = eng.open_session("master", "sa").unwrap();
+        sess.execute_batch("CREATE DATABASE VisaCompat; USE VisaCompat;")
+            .unwrap();
+
+        let first_rs = |outs: Vec<ExecOutput>| -> pockettsql_types::ResultSet {
+            outs.into_iter()
+                .find_map(|o| match o {
+                    ExecOutput::ResultSet(r) => Some(r),
+                    _ => None,
+                })
+                .expect("expected ResultSet")
+        };
+
+        // 1. Batch/module variable hoisting across skipped IF branch
+        sess.execute_batch(
+            r#"
+            CREATE PROCEDURE dbo.spHoist @run BIT
+            AS
+            BEGIN
+                IF @run = 1
+                BEGIN
+                    DECLARE @sigorta INT = 42;
+                END
+                SELECT COALESCE(@sigorta, 0) AS Sigorta;
+            END
+            "#,
+        )
+        .unwrap();
+        let rs = first_rs(
+            sess.execute_batch(
+                "IF 1 = 0 BEGIN DECLARE @b INT = 9; END; SELECT @b; EXEC dbo.spHoist 0;",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs.rows[0][0], SqlValue::Null);
+        let outs = sess.execute_batch("EXEC dbo.spHoist 0;").unwrap();
+        assert_eq!(first_rs(outs).rows[0][0], SqlValue::Int(0));
+        let outs = sess.execute_batch("EXEC dbo.spHoist 1;").unwrap();
+        assert_eq!(first_rs(outs).rows[0][0], SqlValue::Int(42));
+
+        // 2. CREATE CLUSTERED INDEX & DROP INDEX on #temp tables
+        let rs = first_rs(
+            sess.execute_batch(
+                "CREATE TABLE #states (statu INT, label NVARCHAR(20));
+                 CREATE CLUSTERED INDEX IX_states ON #states (statu);
+                 INSERT INTO #states VALUES (3, N'Basvuru');
+                 SELECT label FROM #states WHERE statu = 3;
+                 DROP INDEX IX_states ON #states;",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs.rows[0][0], SqlValue::String("Basvuru".into()));
+
+        // 3. Date day-offset (0 -> 1900-01-01), DateTime +/- days, DATETIMEOFFSET in DATE/EOMONTH, & ISDATE parity
+        let rs = first_rs(
+            sess.execute_batch(
+                "SELECT
+                    DATEADD(mm, DATEDIFF(m, 0, CAST('2026-10-13 15:00:00' AS DATETIME)), 0) AS MonthStart,
+                    CONVERT(DATE, CAST('2026-10-13 23:21:27.788' AS DATETIME) - 1) AS Yesterday,
+                    CAST('2026-10-13 23:21:27.788 +03:00' AS DATE) AS DtoDate,
+                    EOMONTH('2026-10-13 23:21:27.788 +03:00') AS DtoEom,
+                    ISDATE('0') AS IsDateZero,
+                    ISDATE('') AS IsDateEmpty;",
+            )
+            .unwrap(),
+        );
+        assert!(matches!(&rs.rows[0][0], SqlValue::DateTime2(dt) if dt.date().to_string() == "2026-10-01"));
+        assert_eq!(rs.rows[0][1].to_display_string(), "2026-10-12");
+        assert_eq!(rs.rows[0][2].to_display_string(), "2026-10-13");
+        assert_eq!(rs.rows[0][3].to_display_string(), "2026-10-31");
+        assert_eq!(rs.rows[0][4], SqlValue::Int(0));
+        assert_eq!(rs.rows[0][5], SqlValue::Int(0));
+
+        // 4. Empty string coercion to 0/false for int/bigint/bit/float & variable assignment
+        let rs = first_rs(
+            sess.execute_batch(
+                "DECLARE @n BIGINT = '';
+                 SELECT CAST('' AS INT), CAST('' AS BIGINT), CAST('' AS BIT), CAST('' AS FLOAT), @n;",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs.rows[0][0], SqlValue::Int(0));
+        assert_eq!(rs.rows[0][1], SqlValue::BigInt(0));
+        assert_eq!(rs.rows[0][2], SqlValue::Bit(false));
+        assert_eq!(rs.rows[0][3], SqlValue::Float(0.0));
+        assert_eq!(rs.rows[0][4], SqlValue::BigInt(0));
+
+        // 5. Planner table cast targets (Date / DateTime / UniqueIdentifier)
+        sess.execute_batch(
+            "CREATE TABLE dbo.LogTbl (Id UNIQUEIDENTIFIER PRIMARY KEY, Tarih DATETIME2, OkBit BIT);
+             INSERT INTO dbo.LogTbl VALUES ('11111111-2222-3333-4444-555555555555', '2026-10-13 14:22:33.123', 1);",
+        )
+        .unwrap();
+        let rs = first_rs(
+            sess.execute_batch(
+                "SELECT CONVERT(DATE, Tarih), CAST(Id AS NVARCHAR(36)) FROM dbo.LogTbl;",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs.rows[0][0].to_display_string(), "2026-10-13");
+        assert_eq!(
+            rs.rows[0][1],
+            SqlValue::String("11111111-2222-3333-4444-555555555555".to_uppercase())
+        );
+
+        // 6. FOR JSON scalar subquery (multi-col, BIT->bool, nested path, NULL omitted, 0 rows -> NULL)
+        let rs = first_rs(
+            sess.execute_batch(
+                "DECLARE @a INT = 7, @ok BIT = 1, @miss NVARCHAR(10) = NULL;
+                 SELECT
+                    (SELECT @a AS Num, @ok AS Ok, @miss AS Miss FOR JSON PATH, WITHOUT_ARRAY_WRAPPER) AS JsonObj,
+                    (SELECT TOP 0 @a AS Num FOR JSON PATH, WITHOUT_ARRAY_WRAPPER) AS EmptyJson;",
+            )
+            .unwrap(),
+        );
+        let j_str = rs.rows[0][0].to_display_string();
+        assert!(j_str.contains("\"Num\":7"), "got {j_str}");
+        assert!(j_str.contains("\"Ok\":true"), "got {j_str}");
+        assert!(!j_str.contains("Miss"), "got {j_str}");
+        assert_eq!(rs.rows[0][1], SqlValue::Null);
+
+        // 7. ORDER BY unique SELECT-list column when aliased away in joined tables
+        sess.execute_batch(
+            "CREATE TABLE dbo.T1 (Id INT, Tanim NVARCHAR(20));
+             CREATE TABLE dbo.T2 (Id INT, Tanim NVARCHAR(20));
+             INSERT INTO dbo.T1 VALUES (1, N'B'), (2, N'A');
+             INSERT INTO dbo.T2 VALUES (1, N'X'), (2, N'Y');",
+        )
+        .unwrap();
+        let rs = first_rs(
+            sess.execute_batch(
+                "SELECT t1.*, t2.Tanim AS BasvuruTipi FROM dbo.T1 t1 LEFT JOIN dbo.T2 t2 ON t2.Id = t1.Id ORDER BY Tanim;",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs.rows[0][1], SqlValue::String("A".into()));
+        assert_eq!(rs.rows[1][1], SqlValue::String("B".into()));
+
+        // 8. Stored procedure with EXECUTE AS CALLER inside body
+        sess.execute_batch(
+            "CREATE PROCEDURE dbo.spDiag AS BEGIN EXECUTE AS CALLER; SELECT 99 AS Val; END",
+        )
+        .unwrap();
+        let rs = first_rs(sess.execute_batch("EXEC dbo.spDiag;").unwrap());
+        assert_eq!(rs.rows[0][0], SqlValue::Int(99));
+    }
 }

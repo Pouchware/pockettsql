@@ -6,9 +6,10 @@ use pockettsql_catalog::{
     physical_table_name, resolve_system_view,
 };
 use pockettsql_parser::{
-    CreateViewStmt, Cte, DeleteStmt, Expr, ForXmlMode, ForXmlSpec, FunctionArg, FunctionKind,
-    InsertSource, InsertStmt, JoinType, ObjectName, OrderByExpr, OutputClause, QuerySpec,
-    SelectItem, SelectStmt, SetExpr, SetOp, Stmt, TableFactor, TableRef, TopClause, UpdateStmt,
+    CreateViewStmt, Cte, DeleteStmt, Expr, ForJsonSpec, ForXmlMode, ForXmlSpec, FunctionArg,
+    FunctionKind, InsertSource, InsertStmt, JoinType, ObjectName, OrderByExpr, OutputClause,
+    QuerySpec, SelectItem, SelectStmt, SetExpr, SetOp, Stmt, TableFactor, TableRef, TopClause,
+    UpdateStmt,
 };
 use crate::lower::sqlite_table_ref;
 use pockettsql_types::{ColumnCryptoMeta, ColumnMeta, SqlError, SqlType, SqlValue};
@@ -530,8 +531,23 @@ pub fn lower_select_with_ctx(
                 obs.push(format!("{ord} {dir}"));
                 continue;
             }
-            let be = lower_expr(&o.expr, ctx, &scope_for_order)?;
             let dir = if o.asc { "ASC" } else { "DESC" };
+            let be = match lower_expr(&o.expr, ctx, &scope_for_order) {
+                Ok(be) => be,
+                Err(err) => {
+                    if let Expr::Ident(col_name) = &o.expr {
+                        let mut matches = columns
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, c)| c.name.eq_ignore_ascii_case(col_name));
+                        if let (Some((idx, _)), None) = (matches.next(), matches.next()) {
+                            obs.push(format!("{} {dir}", idx + 1));
+                            continue;
+                        }
+                    }
+                    return Err(err);
+                }
+            };
             let coll = if matches!(be.sql_type, SqlType::DateTimeOffset(_)) {
                 " COLLATE DateTimeOffset_UTC"
             } else if matches!(be.sql_type, SqlType::HierarchyId) {
@@ -1358,6 +1374,91 @@ pub(crate) fn lower_for_xml_scalar(
     })
 }
 
+pub(crate) fn lower_for_json_scalar(
+    sq: &SelectStmt,
+    fj: &ForJsonSpec,
+    ctx: &mut BindContext<'_>,
+    outer_scope: &[ScopeColumn],
+) -> Result<crate::expr::BoundExpr, SqlError> {
+    let mut inner_sel = sq.clone();
+    inner_sel.for_json = None;
+    let sub = lower_correlated_subquery(&inner_sel, ctx, outer_scope)?;
+    let json_esc = |s: &str| {
+        let mut out = String::with_capacity(s.len() + 2);
+        out.push('"');
+        for ch in s.chars() {
+            match ch {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+        out
+    };
+    let opt_str = |o: Option<&str>| match o {
+        Some(s) => json_esc(s),
+        None => "null".into(),
+    };
+    let cols_json: Vec<String> = sub
+        .columns
+        .iter()
+        .map(|c| {
+            let kind = match &c.sql_type {
+                SqlType::Bit => "bit",
+                SqlType::UniqueIdentifier => "guid",
+                _ => "other",
+            };
+            format!("{{\"name\":{},\"kind\":\"{kind}\"}}", json_esc(&c.name))
+        })
+        .collect();
+    let arr_args: Vec<String> = sub
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let cname = if c.name.is_empty() {
+                format!("column_{}", i + 1)
+            } else {
+                c.name.clone()
+            };
+            format!("tsql_json_safe(__fj.{})", sqlite_ident(&cname))
+        })
+        .collect();
+    let chunked = arr_args.len() > 80;
+    let row_expr = if !chunked {
+        format!("json_array({})", arr_args.join(", "))
+    } else {
+        let chunk_exprs: Vec<String> = arr_args
+            .chunks(80)
+            .map(|ch| format!("json_array({})", ch.join(", ")))
+            .collect();
+        format!("json_array({})", chunk_exprs.join(", "))
+    };
+    let spec_json = format!(
+        "{{\"auto_mode\":{},\"include_null_values\":{},\"without_array_wrapper\":{},\"root\":{},\"chunked\":{},\"cols\":[{}]}}",
+        fj.auto_mode,
+        fj.include_null_values,
+        fj.without_array_wrapper,
+        opt_str(fj.root.as_deref()),
+        chunked,
+        cols_json.join(",")
+    );
+    let spec_idx = ctx.push_param(SqlValue::String(spec_json));
+    let sql = format!(
+        "tsql_for_json(?{spec_idx}, COALESCE((SELECT json_group_array({row_expr}) FROM ({}) AS __fj), '[]'))",
+        sub.sql
+    );
+    Ok(crate::expr::BoundExpr {
+        sql,
+        sql_type: SqlType::NVarChar(None),
+        nullable: true,
+    })
+}
+
 pub(crate) fn lower_for_xml_path_scalar(
     q: &QuerySpec,
     order_by: &[OrderByExpr],
@@ -1558,6 +1659,20 @@ fn lower_apply_derived(
             .first()
             .cloned()
             .unwrap_or_else(|| "XML_F52E2B61-18A1-11d1-B105-00805F49916B".into());
+        let inner_sql = format!("SELECT ({}) AS {}", bx.sql, sqlite_ident(&cname));
+        return Ok(wrap_inner_subquery_apply(
+            &inner_sql,
+            &[(cname, SqlType::NVarChar(None), true)],
+            alias,
+            ctx,
+        ));
+    }
+    if let Some(fj) = &query.for_json {
+        let bx = lower_for_json_scalar(query, fj, ctx, outer_scope)?;
+        let cname = columns
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "JSON_F52E2B61-18A1-11d1-B105-00805F49916B".into());
         let inner_sql = format!("SELECT ({}) AS {}", bx.sql, sqlite_ident(&cname));
         return Ok(wrap_inner_subquery_apply(
             &inner_sql,
@@ -1912,6 +2027,29 @@ fn lower_table_factor(
                     .first()
                     .cloned()
                     .unwrap_or_else(|| "XML_F52E2B61-18A1-11d1-B105-00805F49916B".into());
+                let sql = format!(
+                    "(SELECT ({}) AS {}) AS {}",
+                    bx.sql,
+                    sqlite_ident(&cname),
+                    sqlite_ident(alias)
+                );
+                let scope = vec![ScopeColumn {
+                    qualifier: Some(alias.clone()),
+                    display_name: cname.clone(),
+                    physical_name: cname,
+                    sql_type: SqlType::NVarChar(None),
+                    nullable: true,
+                    is_identity: false,
+                    computed_sql: None,
+                }];
+                return Ok((sql, scope));
+            }
+            if let Some(fj) = &query.for_json {
+                let bx = lower_for_json_scalar(query, fj, ctx, &[])?;
+                let cname = columns
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "JSON_F52E2B61-18A1-11d1-B105-00805F49916B".into());
                 let sql = format!(
                     "(SELECT ({}) AS {}) AS {}",
                     bx.sql,

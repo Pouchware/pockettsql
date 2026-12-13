@@ -85,6 +85,14 @@ pub enum Stmt {
         name: String,
         password: String,
     },
+    AlterLogin {
+        name: String,
+        password: Option<String>,
+    },
+    AlterAuthorization {
+        target: String,
+        principal: String,
+    },
     DropLogin {
         name: String,
         if_exists: bool,
@@ -413,6 +421,15 @@ pub enum Stmt {
     },
     UpdateStatistics {
         target: ObjectName,
+    },
+    CreateStatistics {
+        name: String,
+        table: ObjectName,
+        columns: Vec<String>,
+        where_clause: Option<Expr>,
+    },
+    DropStatistics {
+        targets: Vec<(ObjectName, String)>,
     },
     NoOp,
 }

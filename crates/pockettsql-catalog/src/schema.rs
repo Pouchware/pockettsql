@@ -140,8 +140,20 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
             is_unique INTEGER NOT NULL DEFAULT 0,
             is_primary_key INTEGER NOT NULL DEFAULT 0,
             is_unique_constraint INTEGER NOT NULL DEFAULT 0,
+            has_filter INTEGER NOT NULL DEFAULT 0,
+            filter_definition TEXT NULL,
+            is_disabled INTEGER NOT NULL DEFAULT 0,
             columns_json TEXT NOT NULL,
             PRIMARY KEY (object_id, index_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS __sys_user_stats (
+            object_id INTEGER NOT NULL,
+            stats_id INTEGER NOT NULL,
+            name TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
+            columns_json TEXT NOT NULL,
+            filter_definition TEXT NULL,
+            PRIMARY KEY (object_id, stats_id)
         );
 
         CREATE TABLE IF NOT EXISTS __sys_fks (
@@ -202,6 +214,7 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
             column_id INTEGER NOT NULL,
             key_ordinal INTEGER NOT NULL,
             is_descending_key INTEGER NOT NULL DEFAULT 0,
+            is_included_column INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (object_id, index_id, index_column_id)
         );
 
@@ -598,6 +611,22 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
             [],
         );
         let _ = conn.execute(
+            "ALTER TABLE __sys_indexes ADD COLUMN has_filter INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE __sys_indexes ADD COLUMN filter_definition TEXT NULL",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE __sys_indexes ADD COLUMN is_disabled INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE __sys_index_columns ADD COLUMN is_included_column INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
             "ALTER TABLE __sys_tables ADD COLUMN filegroup TEXT NOT NULL DEFAULT 'PRIMARY'",
             [],
         );
@@ -801,7 +830,7 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
             c.is_nullable AS is_nullable,
             c.is_identity AS is_identity,
             c.is_computed AS is_computed,
-            CASE WHEN c.default_expr IS NOT NULL THEN (2000000 + c.object_id * 1000 + c.column_id) ELSE 0 END AS default_object_id,
+            CASE WHEN c.is_computed = 0 AND c.default_expr IS NOT NULL THEN (2000000 + c.object_id * 1000 + c.column_id) ELSE 0 END AS default_object_id,
             c.encryption_type AS encryption_type,
             c.encryption_type_desc AS encryption_type_desc,
             c.encryption_algorithm_name AS encryption_algorithm_name,
@@ -828,14 +857,19 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
                CASE WHEN is_primary_key = 1 THEN 1 ELSE 2 END AS type,
                CASE WHEN is_primary_key = 1 THEN 'CLUSTERED' ELSE 'NONCLUSTERED' END AS type_desc,
                is_unique, is_primary_key,
-               CASE WHEN is_unique = 1 AND is_primary_key = 0 THEN 1 ELSE 0 END AS is_unique_constraint
+               CASE WHEN is_unique = 1 AND is_primary_key = 0 THEN 1 ELSE 0 END AS is_unique_constraint,
+               has_filter, filter_definition, is_disabled
         FROM __sys_indexes;
 
         DROP VIEW IF EXISTS __view_sys_stats;
         CREATE VIEW __view_sys_stats AS
         SELECT object_id, name, index_id AS stats_id,
                0 AS auto_created, 0 AS user_created, 0 AS no_recompute
-        FROM __sys_indexes;
+        FROM __sys_indexes
+        UNION ALL
+        SELECT object_id, name, stats_id,
+               0 AS auto_created, 1 AS user_created, 0 AS no_recompute
+        FROM __sys_user_stats;
 
         DROP VIEW IF EXISTS __view_sys_foreign_keys;
         CREATE VIEW __view_sys_foreign_keys AS
@@ -846,8 +880,24 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
         DROP VIEW IF EXISTS __view_sys_databases;
         CREATE VIEW __view_sys_databases AS
         SELECT name, database_id, create_date, 'SQL_Latin1_General_CP1_CI_AS' AS collation_name,
-               compatibility_level
+               compatibility_level, X'01' AS owner_sid
         FROM __sys_databases_cache;
+
+        DROP VIEW IF EXISTS __view_sys_syslanguages;
+        CREATE VIEW __view_sys_syslanguages AS
+        SELECT 0 AS langid, 'mdy' AS dateformat, 7 AS datefirst, 0 AS upgrade, 'us_english' AS name, 'English' AS alias, 'January,February,March,April,May,June,July,August,September,October,November,December' AS months, 'Jan,Feb,Mar,Apr,May,Jun,Jul,Aug,Sep,Oct,Nov,Dec' AS shortmonths, 'Monday,Tuesday,Wednesday,Thursday,Friday,Saturday,Sunday' AS days, 1033 AS lcid, 1033 AS msglangid
+        UNION ALL SELECT 1, 'dmy', 1, 0, 'Deutsch', 'German', 'Januar,Februar,März,April,Mai,Juni,Juli,August,September,Oktober,November,Dezember', 'Jan,Feb,Mrz,Apr,Mai,Jun,Jul,Aug,Sep,Okt,Nov,Dez', 'Montag,Dienstag,Mittwoch,Donnerstag,Freitag,Samstag,Sonntag', 1031, 1031
+        UNION ALL SELECT 2, 'dmy', 1, 0, 'Français', 'French', 'janvier,février,mars,avril,mai,juin,juillet,août,septembre,octobre,novembre,décembre', 'janv,févr,mars,avr,mai,juin,juil,août,sept,oct,nov,déc', 'lundi,mardi,mercredi,jeudi,vendredi,samedi,dimanche', 1036, 1036
+        UNION ALL SELECT 3, 'ymd', 1, 0, '日本語', 'Japanese', '1月,2月,3月,4月,5月,6月,7月,8月,9月,10月,11月,12月', '1,2,3,4,5,6,7,8,9,10,11,12', '月曜日,火曜日,水曜日,木曜日,金曜日,土曜日,日曜日', 1041, 1041
+        UNION ALL SELECT 4, 'dmy', 1, 0, 'Dansk', 'Danish', 'januar,februar,marts,april,maj,juni,juli,august,september,oktober,november,december', 'jan,feb,mar,apr,maj,jun,jul,aug,sep,okt,nov,dec', 'mandag,tirsdag,onsdag,torsdag,fredag,lørdag,søndag', 1030, 1030
+        UNION ALL SELECT 5, 'dmy', 1, 0, 'Español', 'Spanish', 'enero,febrero,marzo,abril,mayo,junio,julio,agosto,septiembre,octubre,noviembre,diciembre', 'ene,feb,mar,abr,may,jun,jul,ago,sep,oct,nov,dic', 'lunes,martes,miércoles,jueves,viernes,sábado,domingo', 3082, 3082
+        UNION ALL SELECT 6, 'dmy', 1, 0, 'Italiano', 'Italian', 'gennaio,febbraio,marzo,aprile,maggio,giugno,luglio,agosto,settembre,ottobre,novembre,dicembre', 'gen,feb,mar,apr,mag,giu,lug,ago,set,ott,nov,dic', 'lunedì,martedì,mercoledì,giovedì,venerdì,sabato,domenica', 1040, 1040
+        UNION ALL SELECT 7, 'dmy', 1, 0, 'Nederlands', 'Dutch', 'januari,februari,maart,april,mei,juni,juli,augustus,september,oktober,november,december', 'jan,feb,mrt,apr,mei,jun,jul,aug,sep,okt,nov,dec', 'maandag,dinsdag,woensdag,donderdag,vrijdag,zaterdag,zondag', 1043, 1043
+        UNION ALL SELECT 12, 'dmy', 1, 0, 'русский', 'Russian', 'Январь,Февраль,Март,Апрель,Май,Июнь,Июль,Август,Сентябрь,Октябрь,Ноябрь,Декабрь', 'Янв,Фев,Мар,Апр,Май,Июн,Июл,Авг,Сен,Окт,Ноя,Дек', 'понедельник,вторник,среда,четверг,пятница,суббота,воскресенье', 1049, 1049
+        UNION ALL SELECT 23, 'dmy', 1, 0, 'British', 'British English', 'January,February,March,April,May,June,July,August,September,October,November,December', 'Jan,Feb,Mar,Apr,May,Jun,Jul,Aug,Sep,Oct,Nov,Dec', 'Monday,Tuesday,Wednesday,Thursday,Friday,Saturday,Sunday', 2057, 1033
+        UNION ALL SELECT 27, 'dmy', 7, 0, 'Português (Brasil)', 'Brazilian', 'janeiro,fevereiro,março,abril,maio,junho,julho,agosto,setembro,outubro,novembro,dezembro', 'jan,fev,mar,abr,mai,jun,jul,ago,set,out,nov,dez', 'segunda-feira,terça-feira,quarta-feira,quinta-feira,sexta-feira,sábado,domingo', 1046, 1046
+        UNION ALL SELECT 30, 'ymd', 7, 0, '简体中文', 'Simplified Chinese', '01,02,03,04,05,06,07,08,09,10,11,12', '01,02,03,04,05,06,07,08,09,10,11,12', '星期一,星期二,星期三,星期四,星期五,星期六,星期日', 2052, 2052
+        UNION ALL SELECT 32, 'dmy', 1, 0, 'Türkçe', 'Turkish', 'Ocak,Şubat,Mart,Nisan,Mayıs,Haziran,Temmuz,Ağustos,Eylül,Ekim,Kasım,Aralık', 'Oca,Şub,Mar,Nis,May,Haz,Tem,Ağu,Eyl,Eki,Kas,Ara', 'Pazartesi,Salı,Çarşamba,Perşembe,Cuma,Cumartesi,Pazar', 1055, 1055;
 
         DROP VIEW IF EXISTS __view_info_schemata;
         CREATE VIEW __view_info_schemata AS
@@ -909,7 +959,7 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
         DROP VIEW IF EXISTS __view_sys_index_columns;
         CREATE VIEW __view_sys_index_columns AS
         SELECT object_id, index_id, index_column_id, column_id, key_ordinal, is_descending_key,
-               0 AS is_included_column
+               is_included_column
         FROM __sys_index_columns;
 
         DROP VIEW IF EXISTS __view_sys_foreign_key_columns;
@@ -929,7 +979,7 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
             c.default_expr AS definition
         FROM __sys_columns c
         JOIN __sys_tables t ON t.object_id = c.object_id
-        WHERE c.default_expr IS NOT NULL;
+        WHERE c.is_computed = 0 AND c.default_expr IS NOT NULL;
 
         DROP VIEW IF EXISTS __view_sys_procedures;
         CREATE VIEW __view_sys_procedures AS
@@ -2604,6 +2654,9 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
                 sys_col(6, "is_unique", SqlType::Bit, true),
                 sys_col(7, "is_primary_key", SqlType::Bit, true),
                 sys_col(8, "is_unique_constraint", SqlType::Bit, true),
+                sys_col(9, "has_filter", SqlType::Bit, false),
+                sys_col(10, "filter_definition", SqlType::NVarChar(None), true),
+                sys_col(11, "is_disabled", SqlType::Bit, false),
             ],
         )),
         ("SYS", "STATS") => Some((
@@ -2636,6 +2689,23 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
                 sys_col(3, "create_date", SqlType::DateTime, false),
                 sys_col(4, "collation_name", SqlType::NVarChar(Some(128)), true),
                 sys_col(5, "compatibility_level", SqlType::TinyInt, false),
+                sys_col(6, "owner_sid", SqlType::VarBinary(Some(85)), true),
+            ],
+        )),
+        ("SYS", "SYSLANGUAGES") | ("DBO", "SYSLANGUAGES") => Some((
+            "__view_sys_syslanguages",
+            vec![
+                sys_col(1, "langid", SqlType::SmallInt, false),
+                sys_col(2, "dateformat", SqlType::NChar(3), false),
+                sys_col(3, "datefirst", SqlType::TinyInt, false),
+                sys_col(4, "upgrade", SqlType::Int, false),
+                sys_col(5, "name", SqlType::NVarChar(Some(128)), false),
+                sys_col(6, "alias", SqlType::NVarChar(Some(128)), false),
+                sys_col(7, "months", SqlType::NVarChar(Some(372)), true),
+                sys_col(8, "shortmonths", SqlType::NVarChar(Some(132)), true),
+                sys_col(9, "days", SqlType::NVarChar(Some(217)), true),
+                sys_col(10, "lcid", SqlType::Int, false),
+                sys_col(11, "msglangid", SqlType::SmallInt, false),
             ],
         )),
         ("SYS", "INDEX_COLUMNS") => Some((

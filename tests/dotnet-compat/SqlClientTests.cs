@@ -537,4 +537,61 @@ public sealed class SqlClientTests(PocketTSQLServerFixture fx)
             try { Directory.Delete(tmpDir, true); } catch { }
         }
     }
+
+    [Fact]
+    public async Task NTextTextImageAndLargeParamCountRpcWorks()
+    {
+        await using var conn = new SqlConnection(fx.ConnectionString(encrypt: false, pooling: false));
+        await conn.OpenAsync();
+
+        await using (var ddl = new SqlCommand(
+            "CREATE TABLE dbo.LegacyLobRpcTest (Id INT PRIMARY KEY, Nt NTEXT NULL, Tx TEXT NULL, Img IMAGE NULL, Val NVARCHAR(100) NULL);", conn))
+        {
+            await ddl.ExecuteNonQueryAsync();
+        }
+
+        // Explicit NText / Text / Image parameters
+        await using (var ins = new SqlCommand(
+            "INSERT INTO dbo.LegacyLobRpcTest (Id, Nt, Tx, Img, Val) VALUES (@id, @nt, @tx, @img, @v);", conn))
+        {
+            ins.Parameters.Add(new SqlParameter("@id", SqlDbType.Int) { Value = 1 });
+            ins.Parameters.Add(new SqlParameter("@nt", SqlDbType.NText) { Value = "NText Unicode Türkçe" });
+            ins.Parameters.Add(new SqlParameter("@tx", SqlDbType.Text) { Value = "Plain Text" });
+            ins.Parameters.Add(new SqlParameter("@img", SqlDbType.Image) { Value = new byte[] { 0xDE, 0xAD, 0xBE, 0xEF } });
+            ins.Parameters.Add(new SqlParameter("@v", SqlDbType.NVarChar, 100) { Value = "ok" });
+            Assert.Equal(1, await ins.ExecuteNonQueryAsync());
+        }
+
+        // >400 parameters in one sp_executesql batch forces @params (>4000 chars) to be sent as 0x63 (NTEXT)
+        var valuesClauses = new List<string>();
+        await using (var big = new SqlCommand("", conn))
+        {
+            for (int r = 0; r < 85; r++)
+            {
+                var pId = $"@id{r}";
+                var pNt = $"@nt{r}";
+                var pTx = $"@tx{r}";
+                var pImg = $"@img{r}";
+                var pV = $"@v{r}";
+                valuesClauses.Add($"({pId}, {pNt}, {pTx}, {pImg}, {pV})");
+                big.Parameters.Add(new SqlParameter(pId, SqlDbType.Int) { Value = 100 + r });
+                big.Parameters.Add(new SqlParameter(pNt, SqlDbType.NVarChar, 100) { Value = $"nt_{r}" });
+                big.Parameters.Add(new SqlParameter(pTx, SqlDbType.NVarChar, 100) { Value = DBNull.Value });
+                big.Parameters.Add(new SqlParameter(pImg, SqlDbType.VarBinary, 16) { Value = DBNull.Value });
+                big.Parameters.Add(new SqlParameter(pV, SqlDbType.NVarChar, 100) { Value = $"val_{r}" });
+            }
+            big.CommandText = "INSERT INTO dbo.LegacyLobRpcTest (Id, Nt, Tx, Img, Val) VALUES " + string.Join(", ", valuesClauses) + ";";
+            Assert.Equal(85, await big.ExecuteNonQueryAsync());
+        }
+
+        await using (var sel = new SqlCommand("SELECT COUNT(*), MAX(CAST(Nt AS NVARCHAR(MAX))) FROM dbo.LegacyLobRpcTest WHERE Id IN (1, 184);", conn))
+        await using (var rdr = await sel.ExecuteReaderAsync())
+        {
+            Assert.True(await rdr.ReadAsync());
+            Assert.Equal(2, rdr.GetInt32(0));
+        }
+
+        await using var drop = new SqlCommand("DROP TABLE dbo.LegacyLobRpcTest;", conn);
+        await drop.ExecuteNonQueryAsync();
+    }
 }

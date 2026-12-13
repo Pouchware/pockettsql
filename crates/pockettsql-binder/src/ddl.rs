@@ -5,7 +5,7 @@ use pockettsql_catalog::{
 };
 use pockettsql_parser::{
     AlterTableAction, AlterTableStmt, ColumnDef, CreateIndexStmt, CreateTableStmt, Expr,
-    ObjectName, ReferentialAction, TableConstraint,
+    ObjectName, ReferentialAction, TableConstraint, UnaryOp,
 };
 use pockettsql_types::{SqlError, SqlType, SqlValue, canonical_collation_name};
 use rusqlite::{Connection, params};
@@ -162,9 +162,9 @@ pub fn execute_create_table(conn: &Connection, stmt: &CreateTableStmt) -> Result
                 col_defs_sql.push(format!("CONSTRAINT {} UNIQUE ({})", sqlite_ident(&uq_name), cols.join(", ")));
             }
             TableConstraint::ForeignKey {
+                name,
                 columns,
                 references,
-                ..
             } => {
                 let ref_schema = references.table.schema_name().unwrap_or("dbo");
                 let ref_table = references.table.table_name();
@@ -181,12 +181,16 @@ pub fn execute_create_table(conn: &Connection, stmt: &CreateTableStmt) -> Result
                 } else {
                     references.columns.iter().map(|c| sqlite_ident(c)).collect()
                 };
-                let mut fk_sql = format!(
+                let mut fk_sql = String::new();
+                if let Some(fk_name) = name {
+                    fk_sql.push_str(&format!("CONSTRAINT {} ", sqlite_ident(fk_name)));
+                }
+                fk_sql.push_str(&format!(
                     "FOREIGN KEY ({}) REFERENCES {} ({})",
                     local_cols.join(", "),
                     sqlite_ident(&ref_meta.physical_name),
                     ref_cols.join(", ")
-                );
+                ));
                 if let Some(act) = references.on_delete {
                     fk_sql.push_str(&format!(" ON DELETE {}", ref_action_sql(act)));
                 }
@@ -822,7 +826,7 @@ fn build_column_sql_with_scope_named(
     } else if col.is_row_end {
         parts.push("DEFAULT ('9999-12-31 23:59:59.999')".into());
     } else if matches!(col.sql_type, SqlType::RowVersion) {
-        parts.push("DEFAULT (zeroblob(8))".into());
+        parts.push("DEFAULT X'0000000000000000'".into());
     }
     if let Some(fk) = &col.references {
         let ref_schema = fk.table.schema_name().unwrap_or("dbo");
@@ -995,24 +999,60 @@ fn lower_default_expr(
             Ok(Some(format!("'{esc}'")))
         }
         Expr::Null => Ok(Some("NULL".into())),
+        Expr::Unary { op, expr: inner } => match (op, inner.as_ref()) {
+            (UnaryOp::Minus, Expr::Int(s)) => Ok(Some(if target_ty.is_decimal() {
+                format!("'-{s}'")
+            } else {
+                format!("-{s}")
+            })),
+            (UnaryOp::Minus, Expr::Float(s)) => Ok(Some(if target_ty.is_decimal() {
+                format!("'-{s}'")
+            } else {
+                format!("-{s}")
+            })),
+            (UnaryOp::Plus, _) => lower_default_expr(inner, target_ty, conn),
+            _ => Ok(None),
+        },
+        Expr::Cast {
+            expr: inner,
+            sql_type,
+            is_try: false,
+        }
+        | Expr::Convert {
+            expr: inner,
+            sql_type,
+            is_try: false,
+            ..
+        } => lower_default_expr(inner, sql_type, conn),
         Expr::FunctionCall { name, .. } => {
             let up = name.table_name().to_ascii_uppercase();
             match up.as_str() {
                 "GETDATE" | "SYSDATETIME" => Ok(Some("tsql_getdate()".into())),
                 "GETUTCDATE" | "SYSUTCDATETIME" => Ok(Some("tsql_getutcdate()".into())),
-                "NEWID" => Ok(Some("tsql_newid()".into())),
+                "SYSDATETIMEOFFSET" => Ok(Some("tsql_sysdatetimeoffset()".into())),
+                "NEWID" | "NEWSEQUENTIALID" => Ok(Some("tsql_newid()".into())),
                 _ => {
                     let vars = EmptySessionVars;
                     let mut ctx = BindContext::new(conn, &vars);
                     if let Ok(be) = lower_expr(expr, &mut ctx, &[])
-                        && ctx.params.is_empty() {
-                            return Ok(Some(be.sql));
-                        }
+                        && ctx.params.is_empty()
+                    {
+                        return Ok(Some(be.sql));
+                    }
                     Ok(None)
                 }
             }
         }
-        _ => Ok(None),
+        _ => {
+            let vars = EmptySessionVars;
+            let mut ctx = BindContext::new(conn, &vars);
+            if let Ok(be) = lower_expr(expr, &mut ctx, &[])
+                && ctx.params.is_empty()
+            {
+                return Ok(Some(be.sql));
+            }
+            Ok(None)
+        }
     }
 }
 
@@ -1051,6 +1091,8 @@ pub fn execute_drop_table(
         .map_err(|e| SqlError::internal(e.to_string()))?;
     conn.execute("DELETE FROM __sys_index_columns WHERE object_id = ?1", params![meta.object_id])
         .map_err(|e| SqlError::internal(e.to_string()))?;
+    conn.execute("DELETE FROM __sys_user_stats WHERE object_id = ?1", params![meta.object_id])
+        .map_err(|e| SqlError::internal(e.to_string()))?;
     conn.execute("DELETE FROM __sys_fk_columns WHERE parent_object_id = ?1", params![meta.object_id])
         .map_err(|e| SqlError::internal(e.to_string()))?;
     conn.execute("DELETE FROM __sys_fks WHERE parent_object_id = ?1", params![meta.object_id])
@@ -1071,16 +1113,36 @@ pub fn execute_alter_table(conn: &Connection, stmt: &AlterTableStmt) -> Result<(
         .ok_or_else(|| SqlError::invalid_object(&stmt.name.display()))?;
     let mut next_col_id = meta.columns.iter().map(|c| c.column_id).max().unwrap_or(0) + 1;
 
+    let mut scope_cols: Vec<ScopeColumn> = meta
+        .columns
+        .iter()
+        .map(|c| ScopeColumn {
+            qualifier: None,
+            display_name: c.name.clone(),
+            physical_name: c.name.clone(),
+            sql_type: c.sql_type.clone(),
+            nullable: c.nullable,
+            is_identity: c.is_identity,
+            computed_sql: None,
+        })
+        .collect();
+
     for action in &stmt.actions {
         match action {
             AlterTableAction::AddColumn(col) => {
-                let col_sql = build_column_sql(col, false, conn)?;
+                let (col_sql, resolved_ty) = build_column_sql_with_scope_named(
+                    col,
+                    false,
+                    conn,
+                    &scope_cols,
+                    Some(&meta.physical_name),
+                )?;
                 conn.execute_batch(&format!(
                     "ALTER TABLE {} ADD COLUMN {col_sql}",
                     sqlite_ident(&meta.physical_name)
                 ))
                 .map_err(|e| SqlError::internal(e.to_string()))?;
-                let collation = if col.sql_type.is_string() {
+                let collation = if resolved_ty.is_string() {
                     Some(
                         col.collation
                             .as_deref()
@@ -1089,6 +1151,25 @@ pub fn execute_alter_table(conn: &Connection, stmt: &AlterTableStmt) -> Result<(
                     )
                 } else {
                     None
+                };
+                let (prec, scale) = match resolved_ty {
+                    SqlType::Decimal { precision, scale } => (precision as i32, scale as i32),
+                    SqlType::Money => (19, 4),
+                    SqlType::Int => (10, 0),
+                    SqlType::BigInt => (19, 0),
+                    SqlType::SmallInt => (5, 0),
+                    SqlType::TinyInt => (3, 0),
+                    SqlType::Bit => (1, 0),
+                    _ => (0, 0),
+                };
+                let default_str = match col.default.as_ref() {
+                    Some(Expr::NextValueFor(obj)) => Some(format!(
+                        "NEXT VALUE FOR {}.{}",
+                        obj.schema_name().unwrap_or("dbo"),
+                        obj.table_name()
+                    )),
+                    Some(e) => Some(format!("{e:?}")),
+                    None => col.computed_expr.as_ref().map(|e| format!("{e:?}")),
                 };
                 let (enc_type, enc_type_desc, enc_alg, enc_cek_id) = match &col.encrypted_with {
                     Some((cek, etype, alg)) => {
@@ -1113,18 +1194,22 @@ pub fn execute_alter_table(conn: &Connection, stmt: &AlterTableStmt) -> Result<(
                     INSERT INTO __sys_columns (
                         object_id, column_id, name, type_spec, system_type_id, max_length,
                         precision, scale, is_nullable, is_identity, identity_seed, identity_increment,
-                        is_primary_key, default_expr, collation_name, masking_function,
+                        is_primary_key, is_computed, default_expr, collation_name, masking_function,
                         encryption_type, encryption_type_desc, encryption_algorithm_name, column_encryption_key_id
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 0, ?7, 0, 1, 1, 0, NULL, ?8, ?9, ?10, ?11, ?12, ?13)
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, 1, 1, 0, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
                     "#,
                     params![
                         meta.object_id,
                         next_col_id,
                         col.name,
-                        col.sql_type.serialize_spec(),
-                        col.sql_type.system_type_id() as i32,
-                        col.sql_type.max_length_bytes() as i32,
+                        resolved_ty.serialize_spec(),
+                        resolved_ty.system_type_id() as i32,
+                        resolved_ty.max_length_bytes() as i32,
+                        prec,
+                        scale,
                         if col.nullable.unwrap_or(true) { 1 } else { 0 },
+                        if col.computed_expr.is_some() { 1 } else { 0 },
+                        default_str,
                         collation,
                         col.masking_function,
                         enc_type,
@@ -1134,14 +1219,40 @@ pub fn execute_alter_table(conn: &Connection, stmt: &AlterTableStmt) -> Result<(
                     ],
                 )
                 .map_err(|e| SqlError::internal(e.to_string()))?;
+                if matches!(col.sql_type, SqlType::RowVersion) {
+                    create_rowversion_triggers(conn, &meta.physical_name, &col.name)?;
+                }
+                scope_cols.push(ScopeColumn {
+                    qualifier: None,
+                    display_name: col.name.clone(),
+                    physical_name: col.name.clone(),
+                    sql_type: resolved_ty,
+                    nullable: col.nullable.unwrap_or(true),
+                    is_identity: false,
+                    computed_sql: None,
+                });
                 next_col_id += 1;
             }
             AlterTableAction::DropColumn(cname) => {
-                conn.execute_batch(&format!(
+                if let Err(_e) = conn.execute_batch(&format!(
                     "ALTER TABLE {} DROP COLUMN {}",
                     sqlite_ident(&meta.physical_name),
                     sqlite_ident(cname)
-                ))
+                )) {
+                    let cname_own = cname.clone();
+                    rebuild_sqlite_table(conn, &meta.physical_name, Some(cname), |clause| {
+                        !clause_defines_or_constrains_col(clause, &cname_own)
+                    })?;
+                }
+                conn.execute(
+                    "DELETE FROM __sys_index_columns WHERE object_id = ?1 AND column_id IN (SELECT column_id FROM __sys_columns WHERE object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS)",
+                    params![meta.object_id, cname],
+                )
+                .map_err(|e| SqlError::internal(e.to_string()))?;
+                conn.execute(
+                    "DELETE FROM __sys_fk_columns WHERE parent_object_id = ?1 AND parent_column_id IN (SELECT column_id FROM __sys_columns WHERE object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS)",
+                    params![meta.object_id, cname],
+                )
                 .map_err(|e| SqlError::internal(e.to_string()))?;
                 conn.execute(
                     "DELETE FROM __sys_columns WHERE object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
@@ -1276,6 +1387,47 @@ pub fn execute_alter_table(conn: &Connection, stmt: &AlterTableStmt) -> Result<(
             AlterTableAction::DropConstraint(cname) => {
                 let idx_phys = format!("{}__{}", meta.physical_name, cname.to_ascii_lowercase());
                 let _ = conn.execute_batch(&format!("DROP INDEX IF EXISTS {}", sqlite_ident(&idx_phys)));
+
+                // Collect local column names for any matching FK constraint so we can strip
+                // physical SQLite FOREIGN KEY (...) clauses even when unnamed in sqlite_master.
+                let mut fk_cols: Vec<String> = Vec::new();
+                if let Ok(mut fk_stmt) = conn.prepare(
+                    "SELECT c.name
+                     FROM __sys_fks f
+                     JOIN __sys_fk_columns fc ON fc.constraint_object_id = f.object_id
+                     JOIN __sys_columns c ON c.object_id = f.parent_object_id AND c.column_id = fc.parent_column_id
+                     WHERE f.parent_object_id = ?1 AND f.name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS
+                     ORDER BY fc.constraint_column_id",
+                ) && let Ok(rows) = fk_stmt.query_map(params![meta.object_id, cname], |r| r.get::<_, String>(0))
+                {
+                    for col in rows.flatten() {
+                        fk_cols.push(col);
+                    }
+                }
+                let _ = rebuild_sqlite_table_dropping_constraint(
+                    conn,
+                    &meta.physical_name,
+                    cname,
+                    &fk_cols,
+                )?;
+
+                // Clear matching default constraint metadata on columns (`DF_<table>_<col>`).
+                for col in &meta.columns {
+                    let auto_df = format!("DF_{}_{}", meta.table_name, col.name);
+                    if cname.eq_ignore_ascii_case(&auto_df) {
+                        conn.execute(
+                            "UPDATE __sys_columns SET default_expr = NULL WHERE object_id = ?1 AND column_id = ?2",
+                            params![meta.object_id, col.column_id],
+                        )
+                        .map_err(|e| SqlError::internal(e.to_string()))?;
+                    }
+                }
+
+                conn.execute(
+                    "DELETE FROM __sys_index_columns WHERE object_id = ?1 AND index_id IN (SELECT index_id FROM __sys_indexes WHERE object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS)",
+                    params![meta.object_id, cname],
+                )
+                .map_err(|e| SqlError::internal(e.to_string()))?;
                 conn.execute(
                     "DELETE FROM __sys_indexes WHERE object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
                     params![meta.object_id, cname],
@@ -1387,6 +1539,11 @@ pub fn execute_create_index(conn: &Connection, stmt: &CreateIndexStmt) -> Result
     ))
     .map_err(|e| SqlError::internal(e.to_string()))?;
 
+    let has_filter = if stmt.where_clause.is_some() { 1i32 } else { 0i32 };
+    let filter_def = stmt
+        .where_clause
+        .as_ref()
+        .map(|_| where_sql.trim_start_matches(" WHERE ").to_string());
     let next_idx: i32 = conn
         .query_row(
             "SELECT COALESCE(MAX(index_id), 1) + 1 FROM __sys_indexes WHERE object_id = ?1",
@@ -1395,17 +1552,26 @@ pub fn execute_create_index(conn: &Connection, stmt: &CreateIndexStmt) -> Result
         )
         .unwrap_or(2);
     conn.execute(
-        "INSERT INTO __sys_indexes (object_id, index_id, name, is_unique, is_primary_key, is_unique_constraint, columns_json) VALUES (?1, ?2, ?3, ?4, 0, 0, ?5)",
+        "INSERT INTO __sys_indexes (object_id, index_id, name, is_unique, is_primary_key, is_unique_constraint, has_filter, filter_definition, is_disabled, columns_json) VALUES (?1, ?2, ?3, ?4, 0, 0, ?5, ?6, 0, ?7)",
         params![
             meta.object_id,
             next_idx,
             stmt.name,
             if stmt.unique { 1 } else { 0 },
+            has_filter,
+            filter_def,
             col_names.join(","),
         ],
     )
     .map_err(|e| SqlError::internal(e.to_string()))?;
 
+    conn.execute(
+        "DELETE FROM __sys_index_columns WHERE object_id = ?1 AND index_id = ?2",
+        params![meta.object_id, next_idx],
+    )
+    .map_err(|e| SqlError::internal(e.to_string()))?;
+
+    let mut next_ic_id = 1i32;
     for (ord, (cname, o)) in col_names.iter().zip(stmt.columns.iter()).enumerate() {
         if let Some(cmeta) = meta
             .columns
@@ -1413,16 +1579,121 @@ pub fn execute_create_index(conn: &Connection, stmt: &CreateIndexStmt) -> Result
             .find(|c| c.name.eq_ignore_ascii_case(cname))
         {
             conn.execute(
-                "INSERT INTO __sys_index_columns (object_id, index_id, index_column_id, column_id, key_ordinal, is_descending_key) VALUES (?1, ?2, ?3, ?4, ?3, ?5)",
+                "INSERT INTO __sys_index_columns (object_id, index_id, index_column_id, column_id, key_ordinal, is_descending_key, is_included_column) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)",
                 params![
                     meta.object_id,
                     next_idx,
-                    (ord + 1) as i32,
+                    next_ic_id,
                     cmeta.column_id,
+                    (ord + 1) as i32,
                     if o.asc { 0 } else { 1 },
                 ],
             )
             .map_err(|e| SqlError::internal(e.to_string()))?;
+            next_ic_id += 1;
+        }
+    }
+    for inc in &stmt.included_columns {
+        if let Some(cmeta) = meta
+            .columns
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(inc))
+        {
+            conn.execute(
+                "INSERT INTO __sys_index_columns (object_id, index_id, index_column_id, column_id, key_ordinal, is_descending_key, is_included_column) VALUES (?1, ?2, ?3, ?4, 0, 0, 1)",
+                params![meta.object_id, next_idx, next_ic_id, cmeta.column_id],
+            )
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+            next_ic_id += 1;
+        }
+    }
+    Ok(())
+}
+
+pub fn execute_create_statistics(
+    conn: &Connection,
+    name: &str,
+    table: &ObjectName,
+    columns: &[String],
+    where_clause: Option<&Expr>,
+) -> Result<pockettsql_catalog::TableMeta, SqlError> {
+    let schema = table.schema_name().unwrap_or("dbo");
+    let tbl = table.table_name();
+    let meta =
+        find_table(conn, schema, tbl)?.ok_or_else(|| SqlError::invalid_object(&table.display()))?;
+
+    let dup: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM __view_sys_stats WHERE object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
+            params![meta.object_id, name],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if dup > 0 {
+        return Err(SqlError::object_already_exists(name));
+    }
+
+    let filter_def = if let Some(w) = where_clause {
+        let col_scope: Vec<ScopeColumn> = meta
+            .columns
+            .iter()
+            .map(|c| ScopeColumn {
+                qualifier: None,
+                display_name: c.name.clone(),
+                physical_name: c.name.clone(),
+                sql_type: c.sql_type.clone(),
+                nullable: c.nullable,
+                is_identity: c.is_identity,
+                computed_sql: None,
+            })
+            .collect();
+        Some(lower_ddl_expr(w, conn, &col_scope)?)
+    } else {
+        None
+    };
+
+    let next_id: i32 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(stats_id), 1000) + 1 FROM __sys_user_stats WHERE object_id = ?1",
+            params![meta.object_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(1001);
+    conn.execute(
+        "INSERT INTO __sys_user_stats (object_id, stats_id, name, columns_json, filter_definition) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![meta.object_id, next_id, name, columns.join(","), filter_def],
+    )
+    .map_err(|e| SqlError::internal(e.to_string()))?;
+
+    Ok(meta)
+}
+
+pub fn execute_drop_statistics(
+    conn: &Connection,
+    targets: &[(ObjectName, String)],
+) -> Result<(), SqlError> {
+    for (table, stat_name) in targets {
+        let schema = table.schema_name().unwrap_or("dbo");
+        let tbl = table.table_name();
+        let meta = find_table(conn, schema, tbl)?
+            .ok_or_else(|| SqlError::invalid_object(&table.display()))?;
+        let deleted = conn
+            .execute(
+                "DELETE FROM __sys_user_stats WHERE object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                params![meta.object_id, stat_name],
+            )
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        if deleted == 0 {
+            return Err(SqlError::new(
+                3701,
+                11,
+                5,
+                format!(
+                    "Cannot drop the statistics '{}.{}', because it does not exist or you do not have permission.",
+                    table.display(),
+                    stat_name
+                ),
+            ));
         }
     }
     Ok(())
@@ -1440,6 +1711,11 @@ pub fn execute_drop_index(
             let idx_phys = format!("{}__{}", meta.physical_name, name.to_ascii_lowercase());
             conn.execute_batch(&format!("DROP INDEX IF EXISTS {}", sqlite_ident(&idx_phys)))
                 .map_err(|e| SqlError::internal(e.to_string()))?;
+            conn.execute(
+                "DELETE FROM __sys_index_columns WHERE object_id = ?1 AND index_id IN (SELECT index_id FROM __sys_indexes WHERE object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS)",
+                params![meta.object_id, name],
+            )
+            .map_err(|e| SqlError::internal(e.to_string()))?;
             conn.execute(
                 "DELETE FROM __sys_indexes WHERE object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
                 params![meta.object_id, name],
@@ -1459,4 +1735,279 @@ pub fn execute_drop_index(
             "Cannot drop the index '{name}', because it does not exist or you do not have permission."
         ),
     ))
+}
+
+fn split_top_level_csv(body: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = body.as_bytes();
+    let mut depth = 0i32;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_bracket = false;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 1;
+                } else {
+                    in_single = false;
+                }
+            }
+        } else if in_double {
+            if b == b'"' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                    i += 1;
+                } else {
+                    in_double = false;
+                }
+            }
+        } else if in_bracket {
+            if b == b']' {
+                in_bracket = false;
+            }
+        } else {
+            match b {
+                b'\'' => in_single = true,
+                b'"' => in_double = true,
+                b'[' => in_bracket = true,
+                b'(' => depth += 1,
+                b')' => depth = (depth - 1).max(0),
+                b',' if depth == 0 => {
+                    let piece = body[start..i].trim();
+                    if !piece.is_empty() {
+                        out.push(piece.to_string());
+                    }
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    let tail = body[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail.to_string());
+    }
+    out
+}
+
+fn is_table_constraint_clause(clause: &str) -> bool {
+    let up = clause.trim_start().to_ascii_uppercase();
+    up.starts_with("CONSTRAINT ")
+        || up.starts_with("PRIMARY KEY")
+        || up.starts_with("UNIQUE")
+        || up.starts_with("FOREIGN KEY")
+        || up.starts_with("CHECK")
+}
+
+fn leading_unquoted_ident(clause: &str) -> Option<String> {
+    let t = clause.trim_start();
+    if let Some(rest) = t.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = rest.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    out.push('"');
+                } else {
+                    return Some(out);
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        None
+    } else if let Some(rest) = t.strip_prefix('[') {
+        rest.split(']').next().map(ToString::to_string)
+    } else {
+        t.split_whitespace().next().map(ToString::to_string)
+    }
+}
+
+fn clause_references_quoted_col(clause: &str, col_name: &str) -> bool {
+    let quoted_lower = format!("\"{}\"", col_name.replace('"', "\"\"").to_ascii_lowercase());
+    clause.to_ascii_lowercase().contains(&quoted_lower)
+}
+
+fn clause_defines_or_constrains_col(clause: &str, col_name: &str) -> bool {
+    if is_table_constraint_clause(clause) {
+        return clause_references_quoted_col(clause, col_name);
+    }
+    leading_unquoted_ident(clause).is_some_and(|id| id.eq_ignore_ascii_case(col_name))
+}
+
+fn clause_matches_dropped_constraint(clause: &str, cname: &str, fk_cols: &[String]) -> bool {
+    let up = clause.trim_start().to_ascii_uppercase();
+    let cname_prefix = format!(
+        "CONSTRAINT \"{}\"",
+        cname.replace('"', "\"\"").to_ascii_uppercase()
+    );
+    if up.starts_with(&cname_prefix) {
+        return true;
+    }
+    if !fk_cols.is_empty()
+        && let Some(fk_pos) = up.find("FOREIGN KEY")
+    {
+        let after_fk = &clause.trim_start()[fk_pos + "FOREIGN KEY".len()..];
+        let trimmed = after_fk.trim_start();
+        if let Some(rest) = trimmed.strip_prefix('(')
+            && let Some(end) = rest.find(')')
+        {
+            let cols: Vec<String> = rest[..end]
+                .split(',')
+                .map(|c| c.trim().trim_matches(['"', '[', ']']).to_string())
+                .filter(|c| !c.is_empty())
+                .collect();
+            if cols.len() == fk_cols.len()
+                && cols
+                    .iter()
+                    .zip(fk_cols.iter())
+                    .all(|(a, b)| a.eq_ignore_ascii_case(b))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn rebuild_sqlite_table_dropping_constraint(
+    conn: &Connection,
+    phys: &str,
+    cname: &str,
+    fk_cols: &[String],
+) -> Result<bool, SqlError> {
+    let cname_own = cname.to_string();
+    let fk_cols_own = fk_cols.to_vec();
+    rebuild_sqlite_table(conn, phys, None, move |clause| {
+        !clause_matches_dropped_constraint(clause, &cname_own, &fk_cols_own)
+    })
+}
+
+fn rebuild_sqlite_table(
+    conn: &Connection,
+    phys: &str,
+    drop_col: Option<&str>,
+    keep_clause: impl Fn(&str) -> bool,
+) -> Result<bool, SqlError> {
+    let (db_prefix, bare_phys) = match phys.split_once('.') {
+        Some((s, b)) => (s, b),
+        None => ("main", phys),
+    };
+    let db_master = format!("{}.sqlite_master", sqlite_ident(db_prefix));
+    let create_sql_opt: Option<String> = conn
+        .query_row(
+            &format!("SELECT sql FROM {db_master} WHERE type = 'table' AND LOWER(name) = LOWER(?1)"),
+            params![bare_phys],
+            |r| r.get(0),
+        )
+        .ok()
+        .flatten();
+    let Some(create_sql) = create_sql_opt else {
+        return Ok(false);
+    };
+    let Some(open_p) = create_sql.find('(') else {
+        return Ok(false);
+    };
+    let Some(close_p) = create_sql.rfind(')') else {
+        return Ok(false);
+    };
+    let clauses = split_top_level_csv(&create_sql[open_p + 1..close_p]);
+    let kept: Vec<String> = clauses
+        .iter()
+        .filter(|c| keep_clause(c))
+        .cloned()
+        .collect();
+    if kept.len() == clauses.len() || kept.is_empty() {
+        return Ok(false);
+    }
+
+    let mut saved_indexes = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(&format!(
+        "SELECT sql FROM {db_master} WHERE type = 'index' AND LOWER(tbl_name) = LOWER(?1) AND sql IS NOT NULL"
+    )) && let Ok(rows) = stmt.query_map(params![bare_phys], |r| r.get::<_, String>(0))
+    {
+        for s in rows.flatten() {
+            if drop_col.is_some_and(|dc| clause_references_quoted_col(&s, dc)) {
+                continue;
+            }
+            saved_indexes.push(s);
+        }
+    }
+
+    let mut saved_triggers = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(&format!(
+        "SELECT sql FROM {db_master} WHERE type = 'trigger' AND LOWER(tbl_name) = LOWER(?1) AND sql IS NOT NULL"
+    )) && let Ok(rows) = stmt.query_map(params![bare_phys], |r| r.get::<_, String>(0))
+    {
+        for s in rows.flatten() {
+            saved_triggers.push(s);
+        }
+    }
+
+    let mut copy_cols = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(&format!(
+        "PRAGMA {}.table_xinfo({})",
+        sqlite_ident(db_prefix),
+        sqlite_ident(bare_phys)
+    )) && let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, i64>(5)?)))
+    {
+        for (col_name, hidden) in rows.flatten() {
+            if hidden != 0 {
+                continue;
+            }
+            if drop_col.is_some_and(|dc| dc.eq_ignore_ascii_case(&col_name)) {
+                continue;
+            }
+            copy_cols.push(col_name);
+        }
+    }
+
+    let tmp_bare = format!("{bare_phys}__pockettsql_rebuild");
+    let tmp_phys = if phys.contains('.') {
+        format!("{db_prefix}.{tmp_bare}")
+    } else {
+        tmp_bare.clone()
+    };
+    let tmp_ref = sqlite_ident(&tmp_phys);
+    let orig_ref = sqlite_ident(phys);
+
+    let _ = conn.execute_batch("PRAGMA defer_foreign_keys = ON; PRAGMA legacy_alter_table = ON;");
+    let res = (|| -> Result<(), SqlError> {
+        conn.execute_batch(&format!("DROP TABLE IF EXISTS {tmp_ref}"))
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        conn.execute_batch(&format!("CREATE TABLE {tmp_ref} ({})", kept.join(", ")))
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        if !copy_cols.is_empty() {
+            let cols_sql: Vec<String> = copy_cols.iter().map(|c| sqlite_ident(c)).collect();
+            let col_list = cols_sql.join(", ");
+            conn.execute_batch(&format!(
+                "INSERT INTO {tmp_ref} ({col_list}) SELECT {col_list} FROM {orig_ref}"
+            ))
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        }
+        conn.execute_batch(&format!("DROP TABLE {orig_ref}"))
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        conn.execute_batch(&format!(
+            "ALTER TABLE {tmp_ref} RENAME TO {}",
+            sqlite_ident(bare_phys)
+        ))
+        .map_err(|e| SqlError::internal(e.to_string()))?;
+        for idx_sql in saved_indexes {
+            conn.execute_batch(&idx_sql)
+                .map_err(|e| SqlError::internal(e.to_string()))?;
+        }
+        for trig_sql in saved_triggers {
+            conn.execute_batch(&trig_sql)
+                .map_err(|e| SqlError::internal(e.to_string()))?;
+        }
+        Ok(())
+    })();
+    let _ = conn.execute_batch("PRAGMA legacy_alter_table = OFF;");
+    res?;
+    Ok(true)
 }

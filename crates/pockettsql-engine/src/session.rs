@@ -6,8 +6,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use pockettsql_binder::{
     EmptySessionVars, SessionVarsView, bind_delete, bind_insert, bind_select, bind_update,
     build_temp_table_ddl, describe_undeclared_parameters, execute_alter_table, execute_create_index,
-    execute_create_schema, execute_create_table, execute_drop_index, execute_drop_table,
-    sql_value_to_sqlite_param, sqlite_ident, sqlite_table_ref, sqlite_value_to_sql_value,
+    execute_create_schema, execute_create_statistics, execute_create_table, execute_drop_index,
+    execute_drop_statistics, execute_drop_table, sql_value_to_sqlite_param, sqlite_ident,
+    sqlite_table_ref, sqlite_value_to_sql_value,
 };
 use pockettsql_catalog::{
     ColumnCatalogMeta, Instance, IsolationLevel, LockKey, LockMode, LockOwner, ModuleMeta,
@@ -180,6 +181,7 @@ pub struct Session {
     replication_suppressed: bool,
     in_execute_batch: bool,
     pending_wal_batches: Vec<(String, String)>,
+    language: String,
 }
 
 #[derive(Debug, Clone)]
@@ -328,6 +330,7 @@ impl Session {
             replication_suppressed: false,
             in_execute_batch: false,
             pending_wal_batches: Vec::new(),
+            language: "us_english".into(),
         })
     }
 
@@ -534,6 +537,7 @@ impl Session {
         self.showplan_xml = false;
         self.cursors.clear();
         self.fetch_status = -1;
+        self.language = "us_english".into();
 
         let cur = self.current_db();
         if !skip_tran && !cur.eq_ignore_ascii_case(&self.initial_db) {
@@ -1263,6 +1267,28 @@ impl Session {
                 "SP_HELPTEXT" | "DBO.SP_HELPTEXT" | "SYS.SP_HELPTEXT" => {
                     self.run_sp_helptext(&call.params, &mut outputs)?;
                 }
+                "SP_ADDROLEMEMBER" | "DBO.SP_ADDROLEMEMBER" | "SYS.SP_ADDROLEMEMBER" => {
+                    let role = find_param(&call.params, "rolename", 0)
+                        .ok_or_else(|| SqlError::syntax("sp_addrolemember requires @rolename.", 1))?
+                        .value
+                        .to_display_string();
+                    let member = find_param(&call.params, "membername", 1)
+                        .ok_or_else(|| SqlError::syntax("sp_addrolemember requires @membername.", 1))?
+                        .value
+                        .to_display_string();
+                    crate::security::exec_alter_role(&self.conn, &role, true, &member)?;
+                }
+                "SP_DROPROLEMEMBER" | "DBO.SP_DROPROLEMEMBER" | "SYS.SP_DROPROLEMEMBER" => {
+                    let role = find_param(&call.params, "rolename", 0)
+                        .ok_or_else(|| SqlError::syntax("sp_droprolemember requires @rolename.", 1))?
+                        .value
+                        .to_display_string();
+                    let member = find_param(&call.params, "membername", 1)
+                        .ok_or_else(|| SqlError::syntax("sp_droprolemember requires @membername.", 1))?
+                        .value
+                        .to_display_string();
+                    crate::security::exec_alter_role(&self.conn, &role, false, &member)?;
+                }
                 "SP_TABLES" | "DBO.SP_TABLES" | "SYS.SP_TABLES" => {
                     self.run_sp_tables(&call.params, &mut outputs)?;
                 }
@@ -1643,6 +1669,40 @@ impl Session {
             Stmt::UpdateStatistics { target } => {
                 let meta = self.resolve_user_table(target)?;
                 pockettsql_planner::update_table_statistics(&self.conn, &meta)?;
+                self.rowcount = 0;
+                if !self.nocount {
+                    outputs.push(ExecOutput::RowCount {
+                        count: 0,
+                        is_select: false,
+                    });
+                }
+                Ok(FlowSignal::None)
+            }
+            Stmt::CreateStatistics {
+                name,
+                table,
+                columns,
+                where_clause,
+            } => {
+                let meta = execute_create_statistics(
+                    &self.conn,
+                    name,
+                    table,
+                    columns,
+                    where_clause.as_ref(),
+                )?;
+                let _ = pockettsql_planner::update_table_statistics(&self.conn, &meta);
+                self.rowcount = 0;
+                if !self.nocount {
+                    outputs.push(ExecOutput::RowCount {
+                        count: 0,
+                        is_select: false,
+                    });
+                }
+                Ok(FlowSignal::None)
+            }
+            Stmt::DropStatistics { targets } => {
+                execute_drop_statistics(&self.conn, targets)?;
                 self.rowcount = 0;
                 if !self.nocount {
                     outputs.push(ExecOutput::RowCount {
@@ -2166,6 +2226,21 @@ impl Session {
             }
             Stmt::CreateLogin { name, password } => {
                 self.instance.create_login(name, password)?;
+                outputs.push(ExecOutput::RowCount {
+                    count: 0,
+                    is_select: false,
+                });
+                Ok(FlowSignal::None)
+            }
+            Stmt::AlterLogin { name, password } => {
+                self.instance.alter_login(name, password.as_deref())?;
+                outputs.push(ExecOutput::RowCount {
+                    count: 0,
+                    is_select: false,
+                });
+                Ok(FlowSignal::None)
+            }
+            Stmt::AlterAuthorization { .. } => {
                 outputs.push(ExecOutput::RowCount {
                     count: 0,
                     is_select: false,
@@ -2851,13 +2926,18 @@ impl Session {
                 target,
                 principal,
             } => {
-                crate::security::exec_permission_stmt(
+                if let Err(err) = crate::security::exec_permission_stmt(
                     &self.conn,
                     kind,
                     permissions,
                     target.as_ref(),
                     principal,
-                )?;
+                ) && !(err.number == 15151
+                    && target.is_none()
+                    && self.instance.login_exists(principal))
+                {
+                    return Err(err);
+                }
                 outputs.push(ExecOutput::RowCount { count: 0, is_select: false });
                 Ok(FlowSignal::None)
             }
@@ -3282,6 +3362,19 @@ impl Session {
                     && let Ok(ms) = opt.value.trim().parse::<i64>()
                 {
                     self.lock_timeout_ms = ms;
+                } else if opt.option.eq_ignore_ascii_case("LANGUAGE") {
+                    let resolved = if let Some(var_name) = opt.value.strip_prefix('@') {
+                        self.vars
+                            .get(&var_name.to_ascii_lowercase())
+                            .filter(|(_, v)| !v.is_null())
+                            .map(|(_, v)| v.to_display_string())
+                            .unwrap_or_default()
+                    } else {
+                        opt.value.clone()
+                    };
+                    if !resolved.trim().is_empty() {
+                        self.language = resolved;
+                    }
                 }
                 Ok(FlowSignal::None)
             }
@@ -5018,6 +5111,56 @@ impl Session {
                     params![clean_new, meta.object_id, old_col],
                 )
                 .map_err(|e| self.map_sqlite_err(e))?;
+        } else if obj_type == "INDEX" {
+            if parts.len() < 2 {
+                return Err(SqlError::syntax("sp_rename INDEX requires table.index.", 1));
+            }
+            let (schema, tbl, old_idx) = match parts.len() {
+                2 => ("dbo", parts[0], parts[1]),
+                _ => (
+                    parts[parts.len() - 3],
+                    parts[parts.len() - 2],
+                    parts[parts.len() - 1],
+                ),
+            };
+            let meta = find_table(&self.conn, schema, tbl)?
+                .ok_or_else(|| SqlError::invalid_object(&obj_raw))?;
+            let old_phys = format!("{}__{}", meta.physical_name, old_idx.to_ascii_lowercase());
+            let new_phys = format!("{}__{}", meta.physical_name, clean_new.to_ascii_lowercase());
+            let old_bare = old_phys.split_once('.').map(|(_, b)| b).unwrap_or(&old_phys);
+            let new_bare = new_phys.split_once('.').map(|(_, b)| b).unwrap_or(&new_phys);
+            let db_prefix = meta
+                .physical_name
+                .split_once('.')
+                .map(|(s, _)| s)
+                .unwrap_or("main");
+            let idx_sql_opt: Option<String> = self
+                .conn
+                .query_row(
+                    &format!(
+                        "SELECT sql FROM {}.sqlite_master WHERE type = 'index' AND LOWER(name) = LOWER(?1)",
+                        sqlite_ident(db_prefix)
+                    ),
+                    params![old_bare],
+                    |r| r.get(0),
+                )
+                .ok()
+                .flatten();
+            if let Some(old_sql) = idx_sql_opt {
+                self.conn
+                    .execute_batch(&format!("DROP INDEX IF EXISTS {}", sqlite_ident(&old_phys)))
+                    .map_err(|e| self.map_sqlite_err(e))?;
+                let new_sql = old_sql.replacen(old_bare, new_bare, 1);
+                self.conn
+                    .execute_batch(&new_sql)
+                    .map_err(|e| self.map_sqlite_err(e))?;
+            }
+            self.conn
+                .execute(
+                    "UPDATE __sys_indexes SET name = ?1 WHERE object_id = ?2 AND name = ?3 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                    params![clean_new, meta.object_id, old_idx],
+                )
+                .map_err(|e| self.map_sqlite_err(e))?;
         } else {
             let (schema, old_tbl) = match parts.len() {
                 0 => return Err(SqlError::invalid_object(&obj_raw)),
@@ -6599,6 +6742,10 @@ impl SessionVarsView for Session {
             "ERROR" => Some((SqlType::Int, SqlValue::Int(self.last_error))),
             "FETCH_STATUS" => Some((SqlType::Int, SqlValue::Int(self.fetch_status))),
             "NESTLEVEL" => Some((SqlType::Int, SqlValue::Int(self.nestlevel))),
+            "LANGUAGE" => Some((
+                SqlType::NVarChar(Some(128)),
+                SqlValue::String(self.language.clone()),
+            )),
             "XACT_STATE" => Some((
                 SqlType::SmallInt,
                 SqlValue::SmallInt(if self.xact_uncommittable {

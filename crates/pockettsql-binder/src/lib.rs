@@ -11,7 +11,8 @@ pub use binder::{
 };
 pub use ddl::{
     build_temp_table_ddl, execute_alter_table, execute_create_index, execute_create_schema,
-    execute_create_table, execute_drop_index, execute_drop_table,
+    execute_create_statistics, execute_create_table, execute_drop_index, execute_drop_statistics,
+    execute_drop_table,
 };
 pub use expr::lower_expr;
 pub use lower::{

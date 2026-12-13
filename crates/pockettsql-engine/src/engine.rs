@@ -354,6 +354,8 @@ pub(crate) fn stmt_is_ddl_like(stmt: &Stmt) -> bool {
             | Stmt::CreateSchema { .. }
             | Stmt::DropSchema { .. }
             | Stmt::CreateLogin { .. }
+            | Stmt::AlterLogin { .. }
+            | Stmt::AlterAuthorization { .. }
             | Stmt::DropLogin { .. }
             | Stmt::CreateMasterKey { .. }
             | Stmt::CreateCertificate { .. }
@@ -407,6 +409,8 @@ pub(crate) fn stmt_is_ddl_like(stmt: &Stmt) -> bool {
             | Stmt::CreateContract { .. }
             | Stmt::DropContract { .. }
             | Stmt::UpdateStatistics { .. }
+            | Stmt::CreateStatistics { .. }
+            | Stmt::DropStatistics { .. }
     )
 }
 

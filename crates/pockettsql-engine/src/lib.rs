@@ -1605,5 +1605,46 @@ mod tests {
             })
             .expect("thirdparty resultset");
         assert_eq!(rs_tp.rows.len(), 8);
+
+        // 6. GetExtendedPropsWithSchema (3-way UNION ALL ... ORDER BY output aliases colliding with KExtendedProperty columns)
+        sess.execute_batch(
+            r#"
+            INSERT INTO dbo.KExtendedProperty (Id, SchemaName, TableName, PropLevel, PropName, PropValue, ColumnName)
+            VALUES ('33333333-3333-3333-3333-333333333333', N'app_1', N'ChildTbl', N'Column', N'Id', N'col-title-id', N'Title');
+            "#,
+        )
+        .unwrap();
+
+        let out_ext = sess
+            .execute_batch(
+                r#"
+                DECLARE @projectSchema NVARCHAR(128) = N'app_1';
+                select t.TABLE_NAME COLLATE Latin1_General_CI_AI tablename, 'COLUMN' as objtype, t2.ColumnName as objname, t2.PropValue as value
+                from INFORMATION_SCHEMA.TABLES as t
+                cross apply (select * from KExtendedProperty WITH (NOLOCK) where TableName = t.TABLE_NAME and SchemaName = t.TABLE_SCHEMA and PropName = 'Id' and PropLevel = 'Column') as t2
+                where t.TABLE_SCHEMA in ('dbo', @projectSchema)
+                union all
+                select t.TABLE_NAME COLLATE Latin1_General_CI_AI tablename, 'KUIKA_TYPE' objtype, t3.ColumnName as objname, t3.PropValue as value
+                from INFORMATION_SCHEMA.TABLES as t
+                cross apply (select * from KExtendedProperty WITH (NOLOCK) where TableName = t.TABLE_NAME and SchemaName = t.TABLE_SCHEMA and PropLevel = 'Column' and PropName = 'KuikaType') as t3
+                where t.TABLE_SCHEMA in ('dbo', @projectSchema)
+                union all
+                select TableName COLLATE Latin1_General_CI_AI tablename, 'TABLE', TableName as objname, PropValue as value
+                from KExtendedProperty WITH (NOLOCK) where PropName = 'Id' and PropLevel = 'Table' and (SchemaName = @projectSchema or SchemaName = 'dbo')
+                order by tablename, objtype, objname, value;
+                "#,
+            )
+            .unwrap();
+        let rs_ext = out_ext
+            .into_iter()
+            .find_map(|o| match o {
+                ExecOutput::ResultSet(rs) => Some(rs),
+                _ => None,
+            })
+            .expect("extended props resultset");
+        assert_eq!(rs_ext.rows.len(), 3);
+        assert_eq!(rs_ext.rows[0][1], SqlValue::String("COLUMN".into()));
+        assert_eq!(rs_ext.rows[1][1], SqlValue::String("KUIKA_TYPE".into()));
+        assert_eq!(rs_ext.rows[2][1], SqlValue::String("TABLE".into()));
     }
 }

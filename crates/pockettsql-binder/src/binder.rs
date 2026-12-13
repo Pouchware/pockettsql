@@ -509,7 +509,13 @@ pub fn lower_select_with_ctx(
     ctx.order_by_consumed_by_group_sets = prev_consumed;
 
     let mut sql = cte_prefix;
-    sql.push_str(&body_sql);
+    let wrap_setop = matches!(stmt.body, SetExpr::SetOp { .. })
+        && ((!stmt.order_by.is_empty() && !ob_consumed) || stmt.offset.is_some());
+    if wrap_setop {
+        sql.push_str(&format!("SELECT * FROM ({body_sql}) AS __setop"));
+    } else {
+        sql.push_str(&body_sql);
+    }
 
     let mut order_clause = String::new();
     if !stmt.order_by.is_empty() && !ob_consumed {
@@ -626,7 +632,7 @@ fn lower_set_expr(
             left,
             right,
         } => {
-            let (lsql, lcols, _, lscope) = lower_set_expr(left, ctx, &[])?;
+            let (lsql, lcols, _, _lscope) = lower_set_expr(left, ctx, &[])?;
             let (rsql, _, _, _) = lower_set_expr(right, ctx, &[])?;
             let kw = match (op, *all) {
                 (SetOp::Union, true) => "UNION ALL",
@@ -634,7 +640,19 @@ fn lower_set_expr(
                 (SetOp::Intersect, _) => "INTERSECT",
                 (SetOp::Except, _) => "EXCEPT",
             };
-            Ok((format!("{lsql} {kw} {rsql}"), lcols, None, lscope))
+            let out_scope: Vec<ScopeColumn> = lcols
+                .iter()
+                .map(|c| ScopeColumn {
+                    qualifier: None,
+                    display_name: c.name.clone(),
+                    physical_name: c.name.clone(),
+                    sql_type: c.sql_type.clone(),
+                    nullable: c.nullable,
+                    is_identity: c.is_identity,
+                    computed_sql: None,
+                })
+                .collect();
+            Ok((format!("{lsql} {kw} {rsql}"), lcols, None, out_scope))
         }
     }
 }

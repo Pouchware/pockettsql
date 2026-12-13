@@ -76,21 +76,39 @@ docker compose -f docker-compose.oracle.yml up -d
 - **Change Tracking, CDC, WAL PITR & Raft HA (`v0.28`)**: Change Tracking (`ALTER DATABASE ... SET CHANGE_TRACKING`, `ALTER TABLE ... ENABLE/DISABLE CHANGE_TRACKING`, `CHANGE_TRACKING_CURRENT_VERSION()`, `CHANGETABLE(CHANGES ...)`, `sys.change_tracking_databases`, `sys.change_tracking_tables`), Change Data Capture (`sys.sp_cdc_enable_db/disable_db/enable_table/disable_table`, `cdc.<ci>_CT`, `sys.fn_cdc_get_min_lsn`, `sys.fn_cdc_get_max_lsn`, `cdc.fn_cdc_get_all_changes_<ci>`, `cdc.change_tables`), append-only JSON-lines WAL archive (`--wal-archive-dir`) + `RESTORE DATABASE ... WITH STOPAT` PITR, and 3-node pure-Rust Raft HA cluster + read-only followers (`Msg 3906` write rejection, `--replication-port`, `--cluster-node-id`, `--cluster-peers`).
 - **Enterprise Data & Identity Security (`v0.29` – `v0.30`)**: Pure-Rust **AES-256-GCM TDE** (`--tde-master-key`, `CREATE MASTER KEY`, `CREATE CERTIFICATE`, `CREATE/DROP DATABASE ENCRYPTION KEY`, `ALTER DATABASE ... SET ENCRYPTION ON|OFF`, `sys.dm_database_encryption_keys`, `MSQLTDE1` encrypted backup/restore with `Msg 33111`), **Always Encrypted** DDL/catalog (`CREATE/DROP COLUMN MASTER KEY`, `CREATE/DROP COLUMN ENCRYPTION KEY`, column `ENCRYPTED WITH (...)`, `sys.column_*`, TDS `FEATUREEXT 0x04` -> `FEATUREEXTACK 0x04`), and **Entra ID / OAuth2 JWT `FEDAUTH`** (`LOGIN7` `FEATUREEXT 0x02` HS256/RS256 validation via `--fedauth-issuer`, `--fedauth-audience`, `--fedauth-hs256-secret`, `--fedauth-rsa-pub-pem`).
 
+## 1:1 SQL Server Compatibility & Production Release Wave (`v0.31` – `v0.35`)
+
+- **Persistent Raft HA, InstallSnapshot & Full RPC/Bulk Replication (`v0.31`)**: Durable disk-backed Raft state (`current_term`, `voted_for`, `log`, `commit_index`) surviving node restarts, chunked `.db` `InstallSnapshot` RPC synchronization for lagging/new followers, `PacketType::Rpc` (`sp_executesql`, `sp_prepexec`, `sp_execute`) and `BULK_LOAD` routing through `WalArchiver` (`STOPAT` PITR) and Raft `ReplicationHook`, verified on a live 3-node `.NET 10` cluster.
+- **Live Page-Level AES-256 TDE, End-to-End Always Encrypted & Entra ID `FEDAUTHINFO` + JWKS (`v0.32`)**: Page-level AES-256 encrypted `.db`/WAL storage via custom SQLite VFS, full MS-TDS `COLMETADATA` `CEK_TABLE` + `CryptoMetadata` (`0x04`) wire flow for `.NET 10` `Microsoft.Data.SqlClient` (`Column Encryption Setting=Enabled`, `DETERMINISTIC` & `RANDOMIZED`), and 2-step `FEDAUTHINFO` (`0xEE`) + `--fedauth-jwks-url` HTTP(S) JWKS key rotation with RS256/HS256 verification.
+- **Concurrent Multi-Writer Transactions, Diagnostics & Enterprise Tail (`v0.33`)**: Parallel multi-session `BEGIN TRAN` staging deltas + atomic commit flush (`LockManager` row locks, `Msg 1205` / `Msg 3960`), `SET STATISTICS IO ON` / `TIME ON`, `SET SHOWPLAN_TEXT ON` / `SHOWPLAN_XML ON`, `sys.query_store_*` views, `BACKUP LOG` / `RESTORE LOG ... WITH STOPAT / NORECOVERY / RECOVERY`, automated Change Tracking / CDC retention cleanup, and `sp_addlinkedserver` + 4-part `[Server].[Db].[Schema].[Table]` TDS forwarding.
+- **Live SQL Server Differential Oracle (`v0.34`)**: Expanded `crates/pockettsql-server/tests/corpus/` to 673 T-SQL & catalog scenarios across CTEs, window frames, `MERGE`, `APPLY`, `PIVOT`/`UNPIVOT`, `JSON`, `XML`, `SPATIAL`, `HIERARCHYID`, `TEMPORAL`, `COLLATION`, `DATETIMEOFFSET`, `TRY/CATCH`, exact error code/severity/state/message parity, `2017`/`2019`/`2022`/`2025` compat gates, `TVP`, `MSTVF`, triggers, CT/CDC, and snapshots — verified at 667/667 (0 diffs) against live Docker SQL Server 2022 (plus 6 SQL Server 2025-only compat 170 scenarios).
+- **Final Release Verification Gate (`v0.35`)**: Bumped `/healthz` version to `0.35.0` and verified 0-warning `clippy`, release & debug builds, full Rust workspace tests (56/56), `.NET 10` (`SqlClient`, TDS 8.0 `Encrypt=Strict`, Always Encrypted, EF Core 10, Dapper, Raft HA — 18/18), `Node.js` (4/4), and `Go` (`go-mssqldb`).
+
+## Architectural Scope Boundaries
+
+The following capabilities remain out of scope by architectural design (SQLite/Rust standalone engine rather than Windows OS or JVM/.NET runtime hosting):
+
+- **.NET CLR Bytecode Execution**: `CREATE ASSEMBLY` / `sp_configure 'clr enabled'` cannot host arbitrary MSIL/.NET assemblies inside the Rust process.
+- **TB-Scale Clustered Columnstore OLAP**: Multi-terabyte columnar compressed segment storage and batch-mode SIMD warehouse analytics (Row-mode SQLite B-trees are used instead; DDL metadata views are emulated).
+- **Windows Kernel Kerberos/SSPI Integrated Auth**: Native Windows domain controller SSPI ticket handshakes (Entra ID JWT/`FEDAUTHINFO`, SQL Logins, and TLS 1.3 client auth are supported).
+- **Hekaton In-Memory OLTP Native C Compilation**: `WITH (MEMORY_OPTIMIZED = ON)` / `NATIVE_COMPILATION` generating & `dlopen`ing C DLLs (standard ACID/MVCC tables are used).
+
 ## Running Test Suites
 
 ```bash
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+cargo build --release --bin pockettsql-server
 cargo build --bin pockettsql-server
 
-# .NET 10 (SqlClient, Dapper, EF Core 10 + IMigrator)
-cd tests/dotnet-compat && dotnet test DotnetCompat.csproj -p:UseMicrosoftTestingPlatformRunner=false
+# .NET 10 (SqlClient, TDS 8.0, Always Encrypted, Dapper, EF Core 10 + IMigrator, Raft HA)
+cd tests/dotnet-compat && /usr/local/share/dotnet/dotnet test DotnetCompat.csproj -p:UseMicrosoftTestingPlatformRunner=false --verbosity normal
 
 # Node.js (mssql / tedious)
 cd tests/node-compat && pnpm install && node --test
 
 # Go (go-mssqldb)
-cd tests/go-compat && go test -v ./...
+cd tests/go-compat && go test -count=1 -v ./...
 
 # Differential Oracle vs Microsoft SQL Server 2022
 MSSQL_ORACLE_ADDR='127.0.0.1,11434' MSSQL_ORACLE_PASSWORD='OraclePass!2026' \

@@ -138,4 +138,52 @@ mod tests {
         assert!(matches!(batches[2].statements[0], Stmt::DeclareTable { .. }));
         assert!(matches!(batches[2].statements[2], Stmt::Merge(_)));
     }
+
+    #[test]
+    fn parse_select_assign_with_top_distinct_and_cte() {
+        let b1 = parse_batch(
+            "SELECT TOP (2) @InUseBy = [CreatedUser_Id] FROM [KScreenDesignInUseData] WHERE [KScreenDesign_Id] = @p0",
+        )
+        .unwrap();
+        match &b1.statements[0] {
+            Stmt::SelectAssign(sa) => {
+                assert!(sa.top.is_some());
+                assert!(!sa.distinct);
+                assert_eq!(sa.assignments.len(), 1);
+                assert_eq!(sa.assignments[0].0, "InUseBy");
+            }
+            other => panic!("expected SelectAssign, got {other:?}"),
+        }
+
+        let b2 = parse_batch(
+            "SELECT DISTINCT TOP 1 @a = x, @b += y FROM t ORDER BY x DESC",
+        )
+        .unwrap();
+        match &b2.statements[0] {
+            Stmt::SelectAssign(sa) => {
+                assert!(sa.distinct);
+                assert!(sa.top.is_some());
+                assert_eq!(sa.assignments.len(), 2);
+            }
+            other => panic!("expected SelectAssign, got {other:?}"),
+        }
+
+        let b3 = parse_batch(
+            "WITH cte AS (SELECT 1 AS v) SELECT TOP (1) @x = v FROM cte",
+        )
+        .unwrap();
+        match &b3.statements[0] {
+            Stmt::SelectAssign(sa) => {
+                assert_eq!(sa.ctes.len(), 1);
+                assert!(sa.top.is_some());
+            }
+            other => panic!("expected SelectAssign, got {other:?}"),
+        }
+
+        let b4 = parse_batch(
+            "SELECT TOP (2) [CreatedUser_Id] FROM [KScreenDesignInUseData]",
+        )
+        .unwrap();
+        assert!(matches!(b4.statements[0], Stmt::Select(_)));
+    }
 }

@@ -1223,4 +1223,82 @@ mod tests {
         assert_eq!(sets[2].rows[0][0], SqlValue::String("one".into()));
         assert_eq!(sets[2].rows[1][0], SqlValue::String("two".into()));
     }
+
+    #[test]
+    fn engine_select_top_assign_and_rowcount_screen_bookkeeping() {
+        let inst = Instance::in_memory().unwrap();
+        let engine = Engine::new(inst);
+        let mut sess = engine.open_session("master", "sa").unwrap();
+
+        sess.execute_batch(
+            r#"
+            CREATE TABLE dbo.KScreenDesignInUseData (
+                Id UNIQUEIDENTIFIER PRIMARY KEY,
+                KScreenDesign_Id UNIQUEIDENTIFIER NOT NULL,
+                CreatedUser_Id UNIQUEIDENTIFIER NULL
+            );
+            "#,
+        )
+        .unwrap();
+
+        let screen_id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+        let user_id = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+        let other_1 = "11111111-1111-1111-1111-111111111111";
+        let other_2 = "22222222-2222-2222-2222-222222222222";
+        let other_3 = "33333333-3333-3333-3333-333333333333";
+
+        let run_bookkeeping = |sess: &mut Session| -> Vec<Vec<SqlValue>> {
+            let sql = format!(
+                r#"
+                SET NOCOUNT ON;
+                EXEC sys.sp_set_session_context N'UserId', '{user_id}';
+                DECLARE @InUseCount int = 0;
+                DECLARE @InUseBy uniqueidentifier = NULL;
+                BEGIN TRANSACTION;
+                SELECT TOP (2) @InUseBy = [CreatedUser_Id]
+                FROM [KScreenDesignInUseData]
+                WHERE [KScreenDesign_Id] = '{screen_id}' AND ([CreatedUser_Id] <> '{user_id}' OR [CreatedUser_Id] IS NULL);
+                SET @InUseCount = @@ROWCOUNT;
+                COMMIT TRANSACTION;
+                SELECT @InUseCount AS [InUseCount], @InUseBy AS [InUseBy];
+                "#
+            );
+            let sets: Vec<_> = sess
+                .execute_batch(&sql)
+                .unwrap()
+                .into_iter()
+                .filter_map(|o| match o {
+                    ExecOutput::ResultSet(rs) => Some(rs),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(sets.len(), 1, "expected only the final resultset");
+            let col_names: Vec<_> = sets[0].columns.iter().map(|c| c.name.as_str()).collect();
+            assert_eq!(col_names, vec!["InUseCount", "InUseBy"]);
+            sets[0].rows.clone()
+        };
+
+        // 0 matching rows
+        let rows0 = run_bookkeeping(&mut sess);
+        assert_eq!(rows0[0][0], SqlValue::Int(0));
+        assert_eq!(rows0[0][1], SqlValue::Null);
+
+        // 1 matching row
+        sess.execute_batch(&format!(
+            "INSERT INTO dbo.KScreenDesignInUseData (Id, KScreenDesign_Id, CreatedUser_Id) VALUES ('{other_1}', '{screen_id}', '{other_1}');"
+        ))
+        .unwrap();
+        let rows1 = run_bookkeeping(&mut sess);
+        assert_eq!(rows1[0][0], SqlValue::Int(1));
+        assert!(matches!(rows1[0][1], SqlValue::Guid(_)));
+
+        // 3 matching rows -> capped at TOP (2)
+        sess.execute_batch(&format!(
+            "INSERT INTO dbo.KScreenDesignInUseData (Id, KScreenDesign_Id, CreatedUser_Id) VALUES ('{other_2}', '{screen_id}', '{other_2}'), ('{other_3}', '{screen_id}', '{other_3}');"
+        ))
+        .unwrap();
+        let rows3 = run_bookkeeping(&mut sess);
+        assert_eq!(rows3[0][0], SqlValue::Int(2));
+        assert!(matches!(rows3[0][1], SqlValue::Guid(_)));
+    }
 }

@@ -1,0 +1,98 @@
+use super::Scenario;
+
+pub fn scenarios() -> Vec<Scenario> {
+    vec![
+        Scenario {
+            name: "analytics_aggregates_null_and_integer_avg",
+            setup: "CREATE TABLE ANums (Grp INT, V INT NULL); INSERT INTO ANums VALUES (1, 1), (1, 2), (1, NULL), (2, 10), (2, 10);",
+            query: "SELECT Grp, COUNT(*) AS CntAll, COUNT(V) AS CntVal, COUNT(DISTINCT V) AS CntDist, SUM(V) AS SumV, AVG(V) AS IntAvg, AVG(CAST(V AS DECIMAL(10,2))) AS DecAvg, MIN(V) AS MinV, MAX(V) AS MaxV FROM ANums GROUP BY Grp HAVING COUNT(*) >= 2 ORDER BY Grp;",
+            expected_rows: vec![
+                vec!["1", "3", "2", "2", "3", "1", "1.500000", "1", "2"],
+                vec!["2", "2", "2", "1", "20", "10", "10.000000", "10", "10"],
+            ],
+        },
+        Scenario {
+            name: "analytics_cube_and_grouping_sets",
+            setup: "CREATE TABLE SalesG (Reg NVARCHAR(10), Cat NVARCHAR(10), Amt INT); INSERT INTO SalesG VALUES (N'EU', N'Book', 10), (N'EU', N'Pen', 5), (N'US', N'Book', 20);",
+            query: "SELECT Reg, Cat, SUM(Amt) AS Tot, GROUPING(Reg) AS Gr, GROUPING(Cat) AS Gc FROM SalesG GROUP BY CUBE(Reg, Cat) ORDER BY Gr, Gc, Reg, Cat;",
+            expected_rows: vec![
+                vec!["EU", "Book", "10", "0", "0"],
+                vec!["EU", "Pen", "5", "0", "0"],
+                vec!["US", "Book", "20", "0", "0"],
+                vec!["EU", "NULL", "15", "0", "1"],
+                vec!["US", "NULL", "20", "0", "1"],
+                vec!["NULL", "Book", "30", "1", "0"],
+                vec!["NULL", "Pen", "5", "1", "0"],
+                vec!["NULL", "NULL", "35", "1", "1"],
+            ],
+        },
+        Scenario {
+            name: "analytics_grouping_sets_explicit",
+            setup: "CREATE TABLE SalesGs (A NVARCHAR(10), B NVARCHAR(10), V INT); INSERT INTO SalesGs VALUES (N'x', N'p', 4), (N'y', N'q', 6);",
+            query: "SELECT A, B, SUM(V) AS Tot FROM SalesGs GROUP BY GROUPING SETS ((A), (B), ()) ORDER BY COALESCE(A, N'zz'), COALESCE(B, N'zz');",
+            expected_rows: vec![
+                vec!["x", "NULL", "4"],
+                vec!["y", "NULL", "6"],
+                vec!["NULL", "p", "4"],
+                vec!["NULL", "q", "6"],
+                vec!["NULL", "NULL", "10"],
+            ],
+        },
+        Scenario {
+            name: "analytics_unpivot_columns_to_rows",
+            setup: "CREATE TABLE QtrWide (Id INT PRIMARY KEY, Q1 INT NULL, Q2 INT NULL, Q3 INT NULL); INSERT INTO QtrWide VALUES (1, 10, NULL, 30), (2, 5, 15, 25);",
+            query: "SELECT Id, Qtr, Amt FROM QtrWide UNPIVOT (Amt FOR Qtr IN (Q1, Q2, Q3)) u ORDER BY Id, Qtr;",
+            expected_rows: vec![
+                vec!["1", "Q1", "10"],
+                vec!["1", "Q3", "30"],
+                vec!["2", "Q1", "5"],
+                vec!["2", "Q2", "15"],
+                vec!["2", "Q3", "25"],
+            ],
+        },
+        Scenario {
+            name: "analytics_ranking_ties_and_ntile",
+            setup: "CREATE TABLE Rk (Id INT PRIMARY KEY, Sc INT); INSERT INTO Rk VALUES (1, 100), (2, 100), (3, 90), (4, 80);",
+            query: "SELECT Id, ROW_NUMBER() OVER (ORDER BY Sc DESC, Id) AS Rn, RANK() OVER (ORDER BY Sc DESC) AS Rnk, DENSE_RANK() OVER (ORDER BY Sc DESC) AS Drnk, NTILE(2) OVER (ORDER BY Id) AS Nt FROM Rk ORDER BY Id;",
+            expected_rows: vec![
+                vec!["1", "1", "1", "1", "1"],
+                vec!["2", "2", "1", "1", "1"],
+                vec!["3", "3", "3", "2", "2"],
+                vec!["4", "4", "4", "3", "2"],
+            ],
+        },
+        Scenario {
+            name: "analytics_percent_rank_cume_dist_first_last",
+            setup: "CREATE TABLE WinVals (Id INT PRIMARY KEY, V INT); INSERT INTO WinVals VALUES (1, 10), (2, 20), (3, 30);",
+            query: "SELECT Id, CAST(PERCENT_RANK() OVER (ORDER BY V) AS DECIMAL(10,2)) AS Pr, CAST(CUME_DIST() OVER (ORDER BY V) AS DECIMAL(10,2)) AS Cd, FIRST_VALUE(V) OVER (ORDER BY Id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS Fv, LAST_VALUE(V) OVER (ORDER BY Id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS Lv FROM WinVals ORDER BY Id;",
+            expected_rows: vec![
+                vec!["1", "0.00", "0.33", "10", "30"],
+                vec!["2", "0.50", "0.67", "10", "30"],
+                vec!["3", "1.00", "1.00", "10", "30"],
+            ],
+        },
+        Scenario {
+            name: "analytics_lag_lead_partition_offset",
+            setup: "CREATE TABLE LData (G INT, Id INT, V INT); INSERT INTO LData VALUES (1, 1, 10), (1, 2, 20), (1, 3, 30), (2, 4, 40);",
+            query: "SELECT Id, LAG(V, 2, -1) OVER (PARTITION BY G ORDER BY Id) AS Lag2, LEAD(V, 1, 999) OVER (PARTITION BY G ORDER BY Id) AS Lead1 FROM LData ORDER BY Id;",
+            expected_rows: vec![
+                vec!["1", "-1", "20"],
+                vec!["2", "-1", "30"],
+                vec!["3", "10", "999"],
+                vec!["4", "-1", "999"],
+            ],
+        },
+        Scenario {
+            name: "analytics_top_with_ties_and_top_percent",
+            setup: "CREATE TABLE TopT (Id INT PRIMARY KEY, Sc INT); INSERT INTO TopT VALUES (1, 50), (2, 50), (3, 50), (4, 10);",
+            query: "SELECT TOP 1 WITH TIES Id FROM TopT ORDER BY Sc DESC; SELECT TOP 50 PERCENT Id FROM TopT ORDER BY Id;",
+            expected_rows: vec![
+                vec!["1"],
+                vec!["2"],
+                vec!["3"],
+                vec!["1"],
+                vec!["2"],
+            ],
+        },
+    ]
+}

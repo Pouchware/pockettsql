@@ -288,7 +288,7 @@ pub async fn start_server_with_shutdown(
                         let m = eng.metrics();
                         let json = serde_json::json!({
                             "status": if down.load(Ordering::Relaxed) { "draining" } else { "ok" },
-                            "version": "0.40.0",
+                            "version": "0.41.0",
                             "sql_version": inst.sql_version().product_version(),
                             "uptime_seconds": m.started_at.elapsed().as_secs(),
                             "databases": dbs,

@@ -39,7 +39,8 @@ public sealed class RaftHaTests
     public async Task ThreeNode_Raft_Cluster_Replicates_SqlClient_And_Dapper_Rpc_Writes_And_Fails_Over()
     {
         var repoRoot = FindRepoRoot();
-        var binPath = Path.Combine(repoRoot, "target", "debug", "pockettsql-server");
+        var exeName = OperatingSystem.IsWindows() ? "pockettsql-server.exe" : "pockettsql-server";
+        var binPath = Path.Combine(repoRoot, "target", "debug", exeName);
         if (!File.Exists(binPath))
         {
             throw new InvalidOperationException($"pockettsql-server binary missing at {binPath}");

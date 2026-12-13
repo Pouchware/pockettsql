@@ -583,16 +583,16 @@ pub fn build_client_tls_config(
         return Ok(Arc::new(cfg));
     }
 
-    let mut roots = RootCertStore::empty();
-    let pem_owned = match ca_pem {
-        Some(p) => p.to_string(),
-        None => std::fs::read_to_string("/etc/ssl/cert.pem")
-            .or_else(|_| std::fs::read_to_string("/etc/ssl/certs/ca-certificates.crt"))
-            .unwrap_or_default(),
+    let roots = match ca_pem {
+        Some(p) => {
+            let mut store = RootCertStore::empty();
+            for der in extract_pem_ders(p) {
+                let _ = store.add(CertificateDer::from(der));
+            }
+            store
+        }
+        None => load_system_root_certs(),
     };
-    for der in extract_pem_ders(&pem_owned) {
-        let _ = roots.add(CertificateDer::from(der));
-    }
     let cfg = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| io::Error::other(format!("rustls client versions: {e}")))?
@@ -688,5 +688,33 @@ impl AsyncWrite for TdsClientStream {
             TdsClientStream::Tds74Tls(s) => Pin::new(s).poll_shutdown(cx),
             TdsClientStream::DirectTls(s) => Pin::new(s).poll_shutdown(cx),
         }
+    }
+}
+
+pub(crate) fn load_system_root_certs() -> RootCertStore {
+    let mut roots = RootCertStore::empty();
+    let native = rustls_native_certs::load_native_certs();
+    for cert in native.certs {
+        let _ = roots.add(cert);
+    }
+    if let Ok(ssl_cert_file) = std::env::var("SSL_CERT_FILE")
+        && let Ok(pem) = std::fs::read_to_string(ssl_cert_file)
+    {
+        for der in extract_pem_ders(&pem) {
+            let _ = roots.add(CertificateDer::from(der));
+        }
+    }
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    roots
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn system_root_certs_loads_non_empty_store() {
+        let store = load_system_root_certs();
+        assert!(!store.is_empty());
     }
 }

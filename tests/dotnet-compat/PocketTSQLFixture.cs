@@ -24,7 +24,8 @@ public sealed class PocketTSQLServerFixture : IAsyncLifetime
 
         Port = GetFreeTcpPort();
         var repoRoot = FindRepoRoot();
-        var binPath = Path.Combine(repoRoot, "target", "debug", "pockettsql-server");
+        var exeName = OperatingSystem.IsWindows() ? "pockettsql-server.exe" : "pockettsql-server";
+        var binPath = Path.Combine(repoRoot, "target", "debug", exeName);
         if (!File.Exists(binPath))
         {
             throw new InvalidOperationException($"pockettsql-server binary not found at {binPath}. Run 'cargo build --bin pockettsql-server' first.");

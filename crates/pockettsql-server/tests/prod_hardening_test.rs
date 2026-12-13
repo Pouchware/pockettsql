@@ -618,7 +618,9 @@ async fn sigkill_crash_recovery_and_multi_db_concurrent_soak() {
         .unwrap()
         .parent()
         .unwrap()
-        .join("target/debug/pockettsql-server");
+        .join("target")
+        .join("debug")
+        .join(format!("pockettsql-server{}", std::env::consts::EXE_SUFFIX));
     if !bin.exists() {
         let status = Command::new("cargo")
             .args(["build", "--bin", "pockettsql-server"])

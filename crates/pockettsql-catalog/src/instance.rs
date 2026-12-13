@@ -367,7 +367,7 @@ impl Instance {
             for ext in ["-wal", "-shm", "-journal"] {
                 if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
                     let aux = p.with_file_name(format!("{fname}{ext}"));
-                    let _ = fs::remove_file(aux);
+                    remove_file_retry(&aux);
                 }
             }
             crate::aes_vfs::transform_file_ctr(p, &key_bytes, "db")?;
@@ -943,7 +943,7 @@ impl Instance {
                     if ext == "db" {
                         crate::aes_vfs::unregister_encrypted_db_path(&p);
                     }
-                    let _ = fs::remove_file(p);
+                    remove_file_retry(&p);
                 }
                 if let Ok(entries) = fs::read_dir(dir) {
                     let fg_prefix = format!("{safe}__fg_");
@@ -952,7 +952,7 @@ impl Instance {
                             && fname.starts_with(&fg_prefix)
                         {
                             crate::aes_vfs::unregister_encrypted_db_path(&entry.path());
-                            let _ = fs::remove_file(entry.path());
+                            remove_file_retry(&entry.path());
                         }
                     }
                 }
@@ -2074,6 +2074,26 @@ fn resolve_sandboxed_path(
                     1,
                     format!("Access to path '{raw_path}' is denied by server sandbox policy."),
                 ))
+            }
+        }
+    }
+}
+
+fn remove_file_retry(p: &Path) {
+    #[cfg(not(windows))]
+    {
+        let _ = fs::remove_file(p);
+    }
+    #[cfg(windows)]
+    {
+        for attempt in 0..8 {
+            match fs::remove_file(p) {
+                Ok(()) => return,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && attempt < 7 => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => return,
             }
         }
     }

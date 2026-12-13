@@ -473,7 +473,8 @@ public sealed class SqlClientTests(PocketTSQLServerFixture fx)
             dir = dir.Parent;
         }
         var repoRoot = dir?.FullName ?? Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
-        var binPath = Path.Combine(repoRoot, "target", "debug", "pockettsql-server");
+        var exeName = OperatingSystem.IsWindows() ? "pockettsql-server.exe" : "pockettsql-server";
+        var binPath = Path.Combine(repoRoot, "target", "debug", exeName);
 
         using var proc = new Process
         {

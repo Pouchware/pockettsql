@@ -7,6 +7,7 @@ import (
 	"net"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -30,7 +31,11 @@ func startTestServer(t *testing.T) (*sql.DB, func()) {
 	if err != nil {
 		t.Fatalf("abs path: %v", err)
 	}
-	binPath := filepath.Join(repoRoot, "target", "debug", "pockettsql-server")
+	binName := "pockettsql-server"
+	if runtime.GOOS == "windows" {
+		binName = "pockettsql-server.exe"
+	}
+	binPath := filepath.Join(repoRoot, "target", "debug", binName)
 	port := getFreePort(t)
 	cmd := exec.Command(binPath, "--host", "127.0.0.1", "--port", fmt.Sprintf("%d", port), "--memory")
 	cmd.Dir = repoRoot

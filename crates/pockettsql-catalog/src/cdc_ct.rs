@@ -296,9 +296,13 @@ pub fn cdc_enable_table(
     let ct_oid = if let Some(id) = existing_ct {
         id
     } else {
+        let now = chrono::Utc::now()
+            .naive_utc()
+            .format("%Y-%m-%d %H:%M:%S%.3f")
+            .to_string();
         conn.execute(
-            "INSERT INTO __sys_tables (schema_id, name, physical_name, filegroup) VALUES (?1, ?2, ?3, 'PRIMARY')",
-            params![cdc_schema_id, ct_table_name, ct_phys],
+            "INSERT INTO __sys_tables (schema_id, name, physical_name, create_date, modify_date, filegroup) VALUES (?1, ?2, ?3, ?4, ?4, 'PRIMARY')",
+            params![cdc_schema_id, ct_table_name, ct_phys, now],
         )
         .map_err(|e| SqlError::internal(e.to_string()))?;
         conn.last_insert_rowid()

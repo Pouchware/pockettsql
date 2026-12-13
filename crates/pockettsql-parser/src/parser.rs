@@ -2196,6 +2196,22 @@ impl<'a> Parser<'a> {
             false
         };
         if !or_alter && self.eat_kw("DATABASE") {
+            if self.eat_kw("ENCRYPTION") {
+                self.expect_kw("KEY")?;
+                self.expect_kw("WITH")?;
+                self.expect_kw("ALGORITHM")?;
+                self.expect_tok(&TokenKind::Eq)?;
+                let algorithm = self.parse_ident_or_string()?;
+                self.expect_kw("ENCRYPTION")?;
+                self.expect_kw("BY")?;
+                self.expect_kw("SERVER")?;
+                self.expect_kw("CERTIFICATE")?;
+                let encryptor_cert = self.parse_identifier()?;
+                return Ok(Stmt::CreateDatabaseEncryptionKey {
+                    algorithm,
+                    encryptor_cert,
+                });
+            }
             let name = self.parse_identifier()?;
             return Ok(Stmt::CreateDatabase { name });
         }
@@ -2242,23 +2258,6 @@ impl<'a> Parser<'a> {
                 subject = self.parse_ident_or_string()?;
             }
             return Ok(Stmt::CreateCertificate { name, subject });
-        }
-        if !or_alter && self.eat_kw("DATABASE") {
-            self.expect_kw("ENCRYPTION")?;
-            self.expect_kw("KEY")?;
-            self.expect_kw("WITH")?;
-            self.expect_kw("ALGORITHM")?;
-            self.expect_tok(&TokenKind::Eq)?;
-            let algorithm = self.parse_ident_or_string()?;
-            self.expect_kw("ENCRYPTION")?;
-            self.expect_kw("BY")?;
-            self.expect_kw("SERVER")?;
-            self.expect_kw("CERTIFICATE")?;
-            let encryptor_cert = self.parse_identifier()?;
-            return Ok(Stmt::CreateDatabaseEncryptionKey {
-                algorithm,
-                encryptor_cert,
-            });
         }
         if !or_alter && self.eat_kw("COLUMN") {
             if self.eat_kw("MASTER") {

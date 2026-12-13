@@ -1966,4 +1966,158 @@ mod tests {
         let rs = first_rs(sess.execute_batch("EXEC dbo.spDiag;").unwrap());
         assert_eq!(rs.rows[0][0], SqlValue::Int(99));
     }
+
+    #[test]
+    fn v054_procedural_scalar_udf_xp_regread_and_select_assign_accum() {
+        let inst = Instance::in_memory().unwrap();
+        let eng = Engine::new(inst);
+        let mut sess = eng.open_session("master", "sa").unwrap();
+        sess.execute_batch("CREATE DATABASE VisaUdf; USE VisaUdf;")
+            .unwrap();
+
+        let first_rs = |outs: Vec<ExecOutput>| -> pockettsql_types::ResultSet {
+            outs.into_iter()
+                .find_map(|o| match o {
+                    ExecOutput::ResultSet(r) => Some(r),
+                    _ => None,
+                })
+                .expect("expected ResultSet")
+        };
+
+        // 1. fnLocalTime pattern: table lookup + xp_regread + AT TIME ZONE + IF/RETURN
+        sess.execute_batch(
+            "CREATE TABLE dbo.Region (Id INT PRIMARY KEY, RegionCode NVARCHAR(10), TimeZoneInfo NVARCHAR(100), IsDefault BIT);
+             INSERT INTO dbo.Region VALUES (1, N'RUS', N'Turkey Standard Time', 1), (2, N'KAZ', N'Central Asia Standard Time', 0);
+             CREATE TABLE dbo.ReportFilters (Id INT IDENTITY(1,1) PRIMARY KEY, UserName NVARCHAR(100), RequestDate DATETIME NOT NULL);",
+        )
+        .unwrap();
+        sess.execute_batch(
+            r#"
+            CREATE FUNCTION [dbo].[fnLocalTime]()
+            RETURNS DATETIME
+            AS
+            BEGIN
+                DECLARE @RegionTimeZone NVARCHAR(MAX), @RegionCodeValue NVARCHAR(10);
+                SELECT @RegionTimeZone = TimeZoneInfo, @RegionCodeValue = RegionCode FROM Region WHERE IsDefault = 1;
+                DECLARE @SystemTimeZone VARCHAR(50);
+                EXEC MASTER.dbo.xp_regread 'HKEY_LOCAL_MACHINE', 'SYSTEM\CurrentControlSet\Control\TimeZoneInformation', 'TimeZoneKeyName', @SystemTimeZone OUT;
+                DECLARE @LocalTime1 DATETIME, @LocalTime2 DATETIME;
+                SELECT @LocalTime1 = CONVERT(DATETIME, GETDATE() AT TIME ZONE (SELECT @SystemTimeZone) AT TIME ZONE @RegionTimeZone);
+                IF (@RegionCodeValue = 'IR')
+                BEGIN
+                    SET @LocalTime2 = CAST(SWITCHOFFSET(@LocalTime1, '-01:00') AS DATETIME);
+                    RETURN @LocalTime2;
+                END
+                RETURN @LocalTime1;
+            END
+            "#,
+        )
+        .unwrap();
+        sess.execute_batch(
+            r#"
+            CREATE PROCEDURE [dbo].[spSaveReportFilter] @u NVARCHAR(100)
+            AS
+            BEGIN
+                DECLARE @GETDATE DATETIME;
+                SELECT @GETDATE = dbo.fnLocalTime();
+                INSERT INTO ReportFilters (UserName, RequestDate) VALUES (@u, @GETDATE);
+            END
+            "#,
+        )
+        .unwrap();
+
+        let tz_rs = first_rs(
+            sess.execute_batch("SELECT dbo.fnLocalTime() AS TzNow;")
+                .unwrap(),
+        );
+        assert!(
+            matches!(&tz_rs.rows[0][0], SqlValue::DateTime2(_)),
+            "expected non-NULL DateTime2, got {:?}",
+            tz_rs.rows[0][0]
+        );
+
+        sess.execute_batch("EXEC dbo.spSaveReportFilter N'test@example.com';")
+            .unwrap();
+        // Also test direct inline INSERT VALUES (dbo.fnLocalTime()) + uncommitted tx visibility
+        sess.execute_batch(
+            "BEGIN TRAN;
+             UPDATE dbo.Region SET RegionCode = N'IR' WHERE Id = 1;
+             INSERT INTO dbo.ReportFilters (UserName, RequestDate) VALUES (N'inline@example.com', dbo.fnLocalTime());
+             ROLLBACK;",
+        )
+        .unwrap();
+        let saved_rs = first_rs(
+            sess.execute_batch("SELECT UserName, RequestDate FROM dbo.ReportFilters;")
+                .unwrap(),
+        );
+        assert_eq!(saved_rs.rows.len(), 1);
+        assert!(matches!(&saved_rs.rows[0][1], SqlValue::DateTime2(_)));
+
+        // 2. Nested procedural scalar UDF + multi-row query calling procedural scalar UDF
+        sess.execute_batch(
+            r#"
+            CREATE FUNCTION dbo.fnDouble(@x INT) RETURNS INT AS
+            BEGIN
+                IF @x IS NULL RETURN 0;
+                RETURN @x * 2;
+            END
+            "#,
+        )
+        .unwrap();
+        sess.execute_batch(
+            r#"
+            CREATE FUNCTION dbo.fnLabel(@lang NVARCHAR(2), @code INT) RETURNS NVARCHAR(50) AS
+            BEGIN
+                DECLARE @d INT = dbo.fnDouble(@code);
+                IF @lang = 'TR'
+                    RETURN CONCAT(N'Kod-', @d);
+                RETURN CONCAT(N'Code-', @d);
+            END
+            "#,
+        )
+        .unwrap();
+        let lbl_rs = first_rs(
+            sess.execute_batch(
+                "SELECT dbo.fnLabel('TR', Id), dbo.fnLabel('EN', Id) FROM dbo.Region ORDER BY Id;",
+            )
+            .unwrap(),
+        );
+        assert_eq!(lbl_rs.rows[0][0], SqlValue::String("Kod-2".into()));
+        assert_eq!(lbl_rs.rows[1][1], SqlValue::String("Code-4".into()));
+
+        // 3. WHILE loop scalar UDF (`fnSplitStringAndMask` pattern)
+        sess.execute_batch(
+            r#"
+            CREATE FUNCTION dbo.fnSumUpTo(@n INT) RETURNS INT AS
+            BEGIN
+                DECLARE @i INT = 1, @acc INT = 0;
+                WHILE @i <= @n
+                BEGIN
+                    SET @acc = @acc + @i;
+                    SET @i = @i + 1;
+                END
+                RETURN @acc;
+            END
+            "#,
+        )
+        .unwrap();
+        let sum_rs = first_rs(sess.execute_batch("SELECT dbo.fnSumUpTo(5);").unwrap());
+        assert_eq!(sum_rs.rows[0][0], SqlValue::Int(15));
+
+        // 4. Row-by-row self-referencing SELECT @s = COALESCE(@s + ',', '') + col FROM tbl (`fnCombineString` pattern)
+        sess.execute_batch(
+            "CREATE TABLE dbo.Tags (Id INT PRIMARY KEY, Tanim NVARCHAR(20));
+             INSERT INTO dbo.Tags VALUES (1, N'A'), (2, N'B'), (3, N'C');",
+        )
+        .unwrap();
+        let accum_rs = first_rs(
+            sess.execute_batch(
+                "DECLARE @s NVARCHAR(MAX);
+                 SELECT @s = COALESCE(@s + ',', '') + Tanim FROM dbo.Tags ORDER BY Id;
+                 SELECT @s;",
+            )
+            .unwrap(),
+        );
+        assert_eq!(accum_rs.rows[0][0], SqlValue::String("A,B,C".into()));
+    }
 }

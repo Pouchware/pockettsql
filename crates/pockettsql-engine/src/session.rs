@@ -272,7 +272,7 @@ impl Session {
         let db_schema_ver = instance.db_schema_version_handle(&canonical);
         let init_ver = db_schema_ver.load(Ordering::Acquire);
         let synced_db_catalog_ver = instance.db_catalog_version();
-        Ok(Self {
+        let sess = Self {
             session_id,
             instance,
             runtime,
@@ -335,7 +335,9 @@ impl Session {
             pending_wal_batches: Vec::new(),
             language: "us_english".into(),
             synced_db_catalog_ver,
-        })
+        };
+        sess.attach_scalar_udf_hook();
+        Ok(sess)
     }
 
     pub fn set_replay_mode(&mut self, enabled: bool) {
@@ -570,6 +572,7 @@ impl Session {
                 .instance
                 .open_database_connection(&self.initial_db, Arc::clone(&self.runtime))?;
             self.conn = conn;
+            self.attach_scalar_udf_hook();
             self.trancount = 0;
             self.tx_sqlite_active = false;
             self.tx_staged_ops.clear();
@@ -1214,6 +1217,33 @@ impl Session {
         let mut outputs = Vec::new();
         let rpc_res: Result<(), SqlError> = (|| {
             match name_upper.as_str() {
+                "XP_REGREAD" | "DBO.XP_REGREAD" | "MASTER.DBO.XP_REGREAD" => {
+                    let val_name = find_param(&call.params, "value_name", 2)
+                        .or_else(|| call.params.get(2))
+                        .map(|p| p.value.to_display_string())
+                        .unwrap_or_default();
+                    let out_name = call
+                        .params
+                        .iter()
+                        .find(|p| p.is_output)
+                        .and_then(|p| p.name.clone())
+                        .unwrap_or_else(|| "@value".into());
+                    let reg_val = if val_name.eq_ignore_ascii_case("TimeZoneKeyName") {
+                        SqlValue::String("UTC".into())
+                    } else {
+                        SqlValue::Null
+                    };
+                    outputs.push(ExecOutput::ReturnValue {
+                        name: out_name,
+                        sql_type: SqlType::VarChar(Some(255)),
+                        value: reg_val,
+                    });
+                    outputs.push(ExecOutput::ReturnValue {
+                        name: "RETURN_VALUE".into(),
+                        sql_type: SqlType::Int,
+                        value: SqlValue::Int(0),
+                    });
+                }
                 "SP_EXECUTESQL" | "DBO.SP_EXECUTESQL" => {
                     self.run_sp_executesql_rpc(&call.params, &mut outputs)?;
                 }
@@ -2143,6 +2173,7 @@ impl Session {
                             .instance
                             .open_database_connection(&target_db, Arc::clone(&self.runtime))?;
                         self.conn = reopened;
+                        self.attach_scalar_udf_hook();
                     } else {
                         {
                             let helper_rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(
@@ -2278,6 +2309,7 @@ impl Session {
                     .unwrap_or_else(|_| self.instance.sql_version().default_compat_level());
                 self.runtime.write().compat_level = db_compat;
                 self.conn = conn;
+                self.attach_scalar_udf_hook();
                 self.trancount = 0;
                 self.temp_tables.clear();
                 self.prepared.clear();
@@ -2709,6 +2741,7 @@ impl Session {
                         .instance
                         .open_database_connection(&canonical, Arc::clone(&self.runtime))?;
                     self.conn = new_conn;
+                    self.attach_scalar_udf_hook();
                     self.refresh_db_schema_handle(&canonical);
                 }
                 outputs.push(ExecOutput::Message(format!(
@@ -2751,6 +2784,7 @@ impl Session {
                             .instance
                             .open_database_connection(&canonical, Arc::clone(&self.runtime))?;
                         self.conn = new_conn;
+                        self.attach_scalar_udf_hook();
                         self.refresh_db_schema_handle(&canonical);
                     }
                 }
@@ -3413,6 +3447,99 @@ impl Session {
                 Ok(FlowSignal::None)
             }
             Stmt::SelectAssign(sa) => {
+                let assigned_names: Vec<String> = sa
+                    .assignments
+                    .iter()
+                    .map(|(n, _, _)| n.to_ascii_lowercase())
+                    .collect();
+                let is_self_ref = !sa.from.is_empty()
+                    && sa
+                        .assignments
+                        .iter()
+                        .any(|(_, _, e)| expr_references_any_var(e, &assigned_names));
+                if is_self_ref {
+                    for (var_name, _, _) in &sa.assignments {
+                        if !self.vars.contains_key(&var_name.to_ascii_lowercase()) {
+                            return Err(SqlError::undeclared_variable(&format!("@{var_name}")));
+                        }
+                    }
+                    let mut col_proj: Vec<Expr> = Vec::new();
+                    let rewritten_rhs: Vec<Expr> = sa
+                        .assignments
+                        .iter()
+                        .map(|(_, _, e)| {
+                            extract_col_exprs_for_select_assign(e, &assigned_names, &mut col_proj)
+                        })
+                        .collect();
+                    if col_proj.is_empty() {
+                        col_proj.push(Expr::Int("1".into()));
+                    }
+                    let temp_count = col_proj.len();
+                    let projection: Vec<SelectItem> = col_proj
+                        .into_iter()
+                        .map(|e| SelectItem::Expr {
+                            expr: e,
+                            alias: None,
+                        })
+                        .collect();
+                    let sel = SelectStmt {
+                        ctes: sa.ctes.clone(),
+                        body: SetExpr::Query(QuerySpec {
+                            distinct: sa.distinct,
+                            top: sa.top.clone(),
+                            projection,
+                            into: None,
+                            from: sa.from.clone(),
+                            where_clause: sa.where_clause.clone(),
+                            group_by: sa.group_by.clone(),
+                            group_by_sets: sa.group_by_sets.clone(),
+                            having: sa.having.clone(),
+                            window_defs: Vec::new(),
+                        }),
+                        order_by: sa.order_by.clone(),
+                        offset: sa.offset.clone(),
+                        fetch: sa.fetch.clone(),
+                        for_json: None,
+                        for_xml: None,
+                        max_recursion: None,
+                        query_hints: Default::default(),
+                    };
+                    let (sel_rewritten, mstvf_temps) = self.materialize_mstvfs_in_select(&sel)?;
+                    let eff_sel = sel_rewritten.as_ref().unwrap_or(&sel);
+                    let bound = bind_select(eff_sel, &self.conn, self);
+                    let rs_res = bound.and_then(|b| self.run_bound_query(&b));
+                    self.drop_mstvf_temps(&mstvf_temps);
+                    let rs = rs_res?;
+                    self.rowcount = rs.rows.len() as i32;
+                    let loop_res: Result<(), SqlError> = (|| {
+                        for row in rs.rows {
+                            for (idx, val) in row.into_iter().enumerate() {
+                                let tk = format!("__sa_{idx}");
+                                self.vars.insert(tk, (val.default_type(), val));
+                            }
+                            for ((var_name, op, _), rw_e) in
+                                sa.assignments.iter().zip(rewritten_rhs.iter())
+                            {
+                                let key = var_name.to_ascii_lowercase();
+                                let Some((ty, cur)) = self.vars.get(&key).cloned() else {
+                                    return Err(SqlError::undeclared_variable(&format!(
+                                        "@{var_name}"
+                                    )));
+                                };
+                                let rhs = self.eval_expr_typed(rw_e, Some(&ty))?;
+                                let next = apply_assign_op(*op, cur, rhs, &ty)?;
+                                self.vars.insert(key, (ty, next));
+                            }
+                        }
+                        Ok(())
+                    })();
+                    for idx in 0..temp_count {
+                        self.vars.remove(&format!("__sa_{idx}"));
+                    }
+                    loop_res?;
+                    return Ok(FlowSignal::None);
+                }
+
                 let projection: Vec<SelectItem> = sa
                     .assignments
                     .iter()
@@ -8079,6 +8206,123 @@ pub(crate) fn coerce_value(val: SqlValue, target: &SqlType) -> Result<SqlValue, 
                 SqlDecimal::parse(&other.to_display_string())?.rescale(*scale)?,
             )),
         },
+        SqlType::Float => match val {
+            SqlValue::Float(f) => Ok(SqlValue::Float(f)),
+            SqlValue::Real(f) => Ok(SqlValue::Float(f as f64)),
+            SqlValue::TinyInt(i) => Ok(SqlValue::Float(i as f64)),
+            SqlValue::SmallInt(i) => Ok(SqlValue::Float(i as f64)),
+            SqlValue::Int(i) => Ok(SqlValue::Float(i as f64)),
+            SqlValue::BigInt(i) => Ok(SqlValue::Float(i as f64)),
+            SqlValue::Bit(b) => Ok(SqlValue::Float(if b { 1.0 } else { 0.0 })),
+            SqlValue::String(s) => {
+                let t = s.trim();
+                if t.is_empty() {
+                    Ok(SqlValue::Float(0.0))
+                } else {
+                    Ok(SqlValue::Float(
+                        t.parse::<f64>()
+                            .map_err(|_| SqlError::conversion_failed(&s, "float"))?,
+                    ))
+                }
+            }
+            other => Ok(SqlValue::Float(
+                other
+                    .to_display_string()
+                    .trim()
+                    .parse::<f64>()
+                    .map_err(|_| SqlError::conversion_failed(&other.to_display_string(), "float"))?,
+            )),
+        },
+        SqlType::Real => match val {
+            SqlValue::Real(f) => Ok(SqlValue::Real(f)),
+            SqlValue::Float(f) => Ok(SqlValue::Real(f as f32)),
+            other => {
+                let f = match coerce_value(other, &SqlType::Float)? {
+                    SqlValue::Float(f) => f as f32,
+                    _ => 0.0,
+                };
+                Ok(SqlValue::Real(f))
+            }
+        },
+        SqlType::Date => match val {
+            SqlValue::Date(d) => Ok(SqlValue::Date(d)),
+            SqlValue::DateTime2(dt) => Ok(SqlValue::Date(dt.date())),
+            SqlValue::DateTimeOffset { dt, .. } => Ok(SqlValue::Date(dt.date())),
+            SqlValue::String(s) => {
+                let t = s.trim();
+                if t.is_empty() {
+                    Ok(SqlValue::Date(
+                        chrono::NaiveDate::from_ymd_opt(1900, 1, 1).unwrap(),
+                    ))
+                } else {
+                    pockettsql_catalog::tz::parse_datetimeoffset_any(t)
+                        .map(|(dt, _)| SqlValue::Date(dt.date()))
+                        .ok_or_else(|| SqlError::conversion_failed(&s, "date"))
+                }
+            }
+            other => Ok(other),
+        },
+        SqlType::DateTime | SqlType::DateTime2(_) => match val {
+            SqlValue::DateTime2(dt) => Ok(SqlValue::DateTime2(dt)),
+            SqlValue::Date(d) => Ok(SqlValue::DateTime2(d.and_hms_opt(0, 0, 0).unwrap())),
+            SqlValue::DateTimeOffset { dt, .. } => Ok(SqlValue::DateTime2(dt)),
+            SqlValue::String(s) => {
+                let t = s.trim();
+                if t.is_empty() {
+                    Ok(SqlValue::DateTime2(
+                        chrono::NaiveDate::from_ymd_opt(1900, 1, 1)
+                            .unwrap()
+                            .and_hms_opt(0, 0, 0)
+                            .unwrap(),
+                    ))
+                } else {
+                    pockettsql_catalog::tz::parse_datetimeoffset_any(t)
+                        .map(|(dt, _)| SqlValue::DateTime2(dt))
+                        .ok_or_else(|| SqlError::conversion_failed(&s, "datetime"))
+                }
+            }
+            other => Ok(other),
+        },
+        SqlType::DateTimeOffset(_) => match val {
+            SqlValue::DateTimeOffset { dt, offset_minutes } => {
+                Ok(SqlValue::DateTimeOffset { dt, offset_minutes })
+            }
+            SqlValue::Date(d) => Ok(SqlValue::DateTimeOffset {
+                dt: d.and_hms_opt(0, 0, 0).unwrap(),
+                offset_minutes: 0,
+            }),
+            SqlValue::DateTime2(dt) => Ok(SqlValue::DateTimeOffset {
+                dt,
+                offset_minutes: 0,
+            }),
+            SqlValue::String(s) => {
+                let t = s.trim();
+                if t.is_empty() {
+                    Ok(SqlValue::DateTimeOffset {
+                        dt: chrono::NaiveDate::from_ymd_opt(1900, 1, 1)
+                            .unwrap()
+                            .and_hms_opt(0, 0, 0)
+                            .unwrap(),
+                        offset_minutes: 0,
+                    })
+                } else {
+                    pockettsql_catalog::tz::parse_datetimeoffset_any(t)
+                        .map(|(dt, offset_minutes)| SqlValue::DateTimeOffset { dt, offset_minutes })
+                        .ok_or_else(|| SqlError::conversion_failed(&s, "datetimeoffset"))
+                }
+            }
+            other => Ok(other),
+        },
+        SqlType::UniqueIdentifier => match val {
+            SqlValue::Guid(g) => Ok(SqlValue::Guid(g)),
+            SqlValue::String(s) => pockettsql_types::parse_guid_str(&s).map(SqlValue::Guid),
+            SqlValue::Binary(b) if b.len() == 16 => {
+                let mut arr = [0u8; 16];
+                arr.copy_from_slice(&b);
+                Ok(SqlValue::Guid(arr))
+            }
+            other => Ok(other),
+        },
         SqlType::Char(_)
         | SqlType::VarChar(_)
         | SqlType::NChar(_)
@@ -9351,5 +9595,967 @@ fn collect_param_crypto_from_expr(
             }
         }
         _ => {}
+    }
+}
+
+impl Session {
+    fn attach_scalar_udf_hook(&self) {
+        register_scalar_udf_hook(
+            &self.conn,
+            self.session_id,
+            Arc::clone(&self.runtime),
+            self.parse_cache.clone(),
+        );
+    }
+}
+
+thread_local! {
+    static SCALAR_UDF_DEPTH: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+struct UdfDepthGuard;
+
+impl UdfDepthGuard {
+    fn enter() -> Result<Self, String> {
+        let cur = SCALAR_UDF_DEPTH.with(|d| d.get());
+        if cur >= 32 {
+            return Err(
+                "TSQL_ERR_217_16_1:Maximum stored procedure, function, trigger, or view nesting level exceeded (limit 32)."
+                    .into(),
+            );
+        }
+        SCALAR_UDF_DEPTH.with(|d| d.set(cur + 1));
+        Ok(Self)
+    }
+}
+
+impl Drop for UdfDepthGuard {
+    fn drop(&mut self) {
+        SCALAR_UDF_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
+fn register_scalar_udf_hook(
+    conn: &Connection,
+    session_id: u64,
+    runtime: Arc<RwLock<SessionRuntimeInfo>>,
+    parse_cache: ParseCache,
+) {
+    let _ = conn.create_scalar_function(
+        "tsql_eval_scalar_udf",
+        -1,
+        rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+        move |ctx| {
+            if ctx.len() < 2 {
+                return Err(rusqlite::Error::UserFunctionError(
+                    "tsql_eval_scalar_udf requires schema and function name".into(),
+                ));
+            }
+            let _depth_guard = UdfDepthGuard::enter()
+                .map_err(|msg| rusqlite::Error::UserFunctionError(msg.into()))?;
+            let depth = SCALAR_UDF_DEPTH.with(|d| d.get()) as i32;
+            let schema: String = ctx.get(0)?;
+            let fn_name: String = ctx.get(1)?;
+            let mut raw_args = Vec::with_capacity(ctx.len() - 2);
+            for i in 2..ctx.len() {
+                raw_args.push(rusqlite::types::Value::from(ctx.get_raw(i)));
+            }
+            // SAFETY: `ConnectionRef` is non-owning and stays strictly on the current
+            // thread for the duration of this synchronous SQLite scalar UDF callback.
+            let conn_ref = unsafe { ctx.get_connection()? };
+            eval_scalar_udf_on_conn(
+                &conn_ref,
+                session_id,
+                &runtime,
+                &parse_cache,
+                &schema,
+                &fn_name,
+                &raw_args,
+                depth,
+            )
+            .map_err(|e| {
+                rusqlite::Error::UserFunctionError(
+                    format!("TSQL_ERR_{}_{}_{}:{}", e.number, e.severity, e.state, e.message).into(),
+                )
+            })
+        },
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_scalar_udf_on_conn(
+    conn: &Connection,
+    session_id: u64,
+    runtime: &Arc<RwLock<SessionRuntimeInfo>>,
+    parse_cache: &ParseCache,
+    schema: &str,
+    fn_name: &str,
+    raw_args: &[rusqlite::types::Value],
+    nestlevel: i32,
+) -> Result<rusqlite::types::Value, SqlError> {
+    let m_opt = find_module(conn, schema, fn_name, Some("FN"))?.or_else(|| {
+        if !schema.eq_ignore_ascii_case("dbo") {
+            find_module(conn, "dbo", fn_name, Some("FN")).ok().flatten()
+        } else {
+            None
+        }
+    });
+    let Some(m) = m_opt else {
+        return Err(SqlError::new(
+            4121,
+            16,
+            1,
+            format!("Cannot find either column \"{schema}\" or the user-defined function or aggregate \"{schema}.{fn_name}\", or the name is ambiguous."),
+        ));
+    };
+    let parsed = if let Some(cached) = parse_cache.get(&m.definition) {
+        cached
+    } else {
+        let entry = build_parsed_batch_entry(parse_batches(&m.definition)?);
+        if m.definition.len() <= 8192 {
+            parse_cache.insert(m.definition.clone(), entry.clone());
+        }
+        entry
+    };
+    let Some(Stmt::CreateFunction(cf)) = parsed.batches.first().and_then(|b| b.statements.first())
+    else {
+        return Err(SqlError::internal(format!(
+            "Invalid definition for scalar UDF '{schema}.{fn_name}'"
+        )));
+    };
+    let FunctionKind::Scalar { return_type, body } = &cf.kind else {
+        return Err(SqlError::internal(format!(
+            "Function '{schema}.{fn_name}' is not a scalar function"
+        )));
+    };
+
+    let mut vars: HashMap<String, (SqlType, SqlValue)> = HashMap::new();
+    for (i, p) in cf.params.iter().enumerate() {
+        let coerced = match raw_args.get(i) {
+            Some(v) => {
+                let sql_val =
+                    sqlite_value_to_sql_value(rusqlite::types::ValueRef::from(v), &p.sql_type)?;
+                coerce_value(sql_val, &p.sql_type)?
+            }
+            None => SqlValue::Null,
+        };
+        vars.insert(p.name.to_ascii_lowercase(), (p.sql_type.clone(), coerced));
+    }
+    let login_name = runtime.read().login_name.clone();
+    let mut vm = ScalarUdfVm {
+        conn,
+        session_id,
+        runtime,
+        login_name,
+        vars,
+        rowcount: 0,
+        last_error: 0,
+        last_catch_error: None,
+        return_type: return_type.clone(),
+        nestlevel,
+    };
+    vm.hoist_declares(body);
+    match vm.exec_stmt_list(body)? {
+        FlowSignal::Return(Some(v)) => {
+            let coerced = coerce_value(v, return_type)?;
+            Ok(sql_value_to_sqlite_param(&coerced))
+        }
+        _ => Ok(rusqlite::types::Value::Null),
+    }
+}
+
+struct ScalarUdfVm<'c> {
+    conn: &'c Connection,
+    session_id: u64,
+    runtime: &'c Arc<RwLock<SessionRuntimeInfo>>,
+    login_name: String,
+    vars: HashMap<String, (SqlType, SqlValue)>,
+    rowcount: i32,
+    last_error: i32,
+    last_catch_error: Option<SqlError>,
+    return_type: SqlType,
+    nestlevel: i32,
+}
+
+impl SessionVarsView for ScalarUdfVm<'_> {
+    fn get_var(&self, name: &str) -> Option<(SqlType, SqlValue)> {
+        self.vars.get(&name.to_ascii_lowercase()).cloned()
+    }
+
+    fn get_sys_var(&self, name: &str) -> Option<(SqlType, SqlValue)> {
+        match name.to_ascii_uppercase().as_str() {
+            "ROWCOUNT" => Some((SqlType::Int, SqlValue::Int(self.rowcount))),
+            "ERROR" => Some((SqlType::Int, SqlValue::Int(self.last_error))),
+            "NESTLEVEL" => Some((SqlType::Int, SqlValue::Int(self.nestlevel))),
+            "SPID" => Some((SqlType::Int, SqlValue::Int(self.session_id as i32))),
+            "TRANCOUNT" => Some((SqlType::Int, SqlValue::Int(0))),
+            "FETCH_STATUS" => Some((SqlType::Int, SqlValue::Int(-1))),
+            _ => None,
+        }
+    }
+
+    fn last_identity(&self) -> Option<i64> {
+        None
+    }
+
+    fn last_catch_error(&self) -> Option<&SqlError> {
+        self.last_catch_error.as_ref()
+    }
+
+    fn current_user(&self) -> &str {
+        &self.login_name
+    }
+
+    fn compat_level(&self) -> i32 {
+        self.runtime.read().compat_level
+    }
+
+    fn current_database(&self) -> String {
+        self.runtime.read().db_name.clone()
+    }
+}
+
+fn map_sqlite_err_simple(err: rusqlite::Error) -> SqlError {
+    let msg = err.to_string();
+    if let Some(pos) = msg.find("TSQL_ERR_") {
+        let after = &msg[pos + "TSQL_ERR_".len()..];
+        if let Some((head, rest)) = after.split_once(':') {
+            let parts: Vec<&str> = head.split('_').collect();
+            if let Some(code) = parts.first().and_then(|s| s.parse::<i32>().ok()) {
+                let sev = parts.get(1).and_then(|s| s.parse::<u8>().ok()).unwrap_or(16);
+                let state = parts.get(2).and_then(|s| s.parse::<u8>().ok()).unwrap_or(1);
+                return SqlError::new(code, sev, state, rest.trim());
+            }
+        }
+    }
+    SqlError::internal(msg)
+}
+
+impl ScalarUdfVm<'_> {
+    fn hoist_declares(&mut self, stmts: &[Stmt]) {
+        for s in stmts {
+            match s {
+                Stmt::Declare(decls) => {
+                    for d in decls {
+                        if d.table_type.is_none() {
+                            self.vars
+                                .entry(d.name.to_ascii_lowercase())
+                                .or_insert_with(|| (d.sql_type.clone(), SqlValue::Null));
+                        }
+                    }
+                }
+                Stmt::BeginEnd(inner) => self.hoist_declares(inner),
+                Stmt::If {
+                    then_branch,
+                    else_branch,
+                    ..
+                } => {
+                    self.hoist_declares(std::slice::from_ref(then_branch.as_ref()));
+                    if let Some(eb) = else_branch {
+                        self.hoist_declares(std::slice::from_ref(eb.as_ref()));
+                    }
+                }
+                Stmt::While { body, .. } => {
+                    self.hoist_declares(std::slice::from_ref(body.as_ref()));
+                }
+                Stmt::TryCatch {
+                    try_body,
+                    catch_body,
+                } => {
+                    self.hoist_declares(try_body);
+                    self.hoist_declares(catch_body);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn run_query(&self, sel: &SelectStmt) -> Result<ResultSet, SqlError> {
+        let rw_sel = pockettsql_planner::rewrite_select(sel);
+        let eff_sel = rw_sel.as_ref().unwrap_or(sel);
+        let bound = bind_select(eff_sel, self.conn, self)?;
+        let mut stmt = self
+            .conn
+            .prepare(&bound.sql)
+            .map_err(map_sqlite_err_simple)?;
+        let sqlite_params: Vec<rusqlite::types::Value> = bound
+            .params
+            .iter()
+            .map(sql_value_to_sqlite_param)
+            .collect();
+        let mut rows_iter = stmt
+            .query(rusqlite::params_from_iter(sqlite_params.iter()))
+            .map_err(map_sqlite_err_simple)?;
+        let mut rows = Vec::new();
+        while let Some(row) = rows_iter.next().map_err(map_sqlite_err_simple)? {
+            let mut vals = Vec::with_capacity(bound.columns.len());
+            for (idx, col) in bound.columns.iter().enumerate() {
+                let raw = row.get_ref(idx).map_err(map_sqlite_err_simple)?;
+                vals.push(sqlite_value_to_sql_value(raw, &col.sql_type)?);
+            }
+            rows.push(vals);
+        }
+        Ok(ResultSet {
+            columns: bound.columns,
+            rows,
+        })
+    }
+
+    fn eval_expr(&self, expr: &Expr, expected: Option<&SqlType>) -> Result<SqlValue, SqlError> {
+        let sel = SelectStmt {
+            ctes: Vec::new(),
+            body: SetExpr::Query(QuerySpec {
+                distinct: false,
+                top: None,
+                projection: vec![SelectItem::Expr {
+                    expr: expr.clone(),
+                    alias: None,
+                }],
+                into: None,
+                from: Vec::new(),
+                where_clause: None,
+                group_by: Vec::new(),
+                group_by_sets: None,
+                having: None,
+                window_defs: Vec::new(),
+            }),
+            order_by: Vec::new(),
+            offset: None,
+            fetch: None,
+            for_json: None,
+            for_xml: None,
+            max_recursion: None,
+            query_hints: Default::default(),
+        };
+        let bound = bind_select(&sel, self.conn, self)?;
+        let mut stmt = self
+            .conn
+            .prepare(&bound.sql)
+            .map_err(map_sqlite_err_simple)?;
+        let sqlite_params: Vec<rusqlite::types::Value> = bound
+            .params
+            .iter()
+            .map(sql_value_to_sqlite_param)
+            .collect();
+        let mut rows = stmt
+            .query(rusqlite::params_from_iter(sqlite_params.iter()))
+            .map_err(map_sqlite_err_simple)?;
+        let Some(row) = rows.next().map_err(map_sqlite_err_simple)? else {
+            return Ok(SqlValue::Null);
+        };
+        let raw = row.get_ref(0).map_err(map_sqlite_err_simple)?;
+        let inferred = expected.unwrap_or_else(|| {
+            bound
+                .columns
+                .first()
+                .map(|c| &c.sql_type)
+                .unwrap_or(&SqlType::NVarChar(None))
+        });
+        let val = sqlite_value_to_sql_value(raw, inferred)?;
+        if let Some(exp) = expected {
+            coerce_value(val, exp)
+        } else {
+            Ok(val)
+        }
+    }
+
+    fn eval_condition(&self, cond: &Expr) -> Result<bool, SqlError> {
+        let wrapped = Expr::Case {
+            operand: None,
+            when_clauses: vec![(cond.clone(), Expr::Int("1".into()))],
+            else_clause: Some(Box::new(Expr::Int("0".into()))),
+        };
+        Ok(self
+            .eval_expr(&wrapped, Some(&SqlType::Int))?
+            .as_i64()?
+            .unwrap_or(0)
+            != 0)
+    }
+
+    fn exec_stmt_list(&mut self, stmts: &[Stmt]) -> Result<FlowSignal, SqlError> {
+        let mut pc = 0usize;
+        while pc < stmts.len() {
+            match self.exec_stmt(&stmts[pc])? {
+                FlowSignal::None => {
+                    pc += 1;
+                }
+                FlowSignal::Goto(target) => {
+                    if let Some(pos) = stmts
+                        .iter()
+                        .position(|st| matches!(st, Stmt::Label(l) if l.eq_ignore_ascii_case(&target)))
+                    {
+                        pc = pos + 1;
+                    } else {
+                        return Ok(FlowSignal::Goto(target));
+                    }
+                }
+                sig => return Ok(sig),
+            }
+        }
+        Ok(FlowSignal::None)
+    }
+
+    fn exec_stmt(&mut self, stmt: &Stmt) -> Result<FlowSignal, SqlError> {
+        match stmt {
+            Stmt::NoOp | Stmt::SetOption(_) | Stmt::Label(_) => Ok(FlowSignal::None),
+            Stmt::Goto(lbl) => Ok(FlowSignal::Goto(lbl.clone())),
+            Stmt::Break => Ok(FlowSignal::Break),
+            Stmt::Continue => Ok(FlowSignal::Continue),
+            Stmt::BeginEnd(inner) => self.exec_stmt_list(inner),
+            Stmt::TryCatch {
+                try_body,
+                catch_body,
+            } => match self.exec_stmt_list(try_body) {
+                Ok(sig) => Ok(sig),
+                Err(err) => {
+                    self.last_error = err.number;
+                    let prev = self.last_catch_error.replace(err);
+                    let res = self.exec_stmt_list(catch_body);
+                    self.last_catch_error = prev;
+                    res
+                }
+            },
+            Stmt::Declare(decls) => {
+                for d in decls {
+                    if d.table_type.is_some() {
+                        return Err(SqlError::internal(
+                            "Table variables inside scalar UDF are not supported yet.",
+                        ));
+                    }
+                    let val = if let Some(expr) = &d.init {
+                        self.eval_expr(expr, Some(&d.sql_type))?
+                    } else {
+                        SqlValue::Null
+                    };
+                    self.vars
+                        .insert(d.name.to_ascii_lowercase(), (d.sql_type.clone(), val));
+                }
+                Ok(FlowSignal::None)
+            }
+            Stmt::SetVar { name, op, value } => {
+                let key = name.to_ascii_lowercase();
+                let Some((ty, cur)) = self.vars.get(&key).cloned() else {
+                    return Err(SqlError::undeclared_variable(&format!("@{name}")));
+                };
+                let rhs = self.eval_expr(value, Some(&ty))?;
+                let next = apply_assign_op(*op, cur, rhs, &ty)?;
+                self.vars.insert(key, (ty, next));
+                Ok(FlowSignal::None)
+            }
+            Stmt::SelectAssign(sa) => {
+                let assigned_names: Vec<String> = sa
+                    .assignments
+                    .iter()
+                    .map(|(n, _, _)| n.to_ascii_lowercase())
+                    .collect();
+                let is_self_ref = !sa.from.is_empty()
+                    && sa
+                        .assignments
+                        .iter()
+                        .any(|(_, _, e)| expr_references_any_var(e, &assigned_names));
+                if is_self_ref {
+                    for (var_name, _, _) in &sa.assignments {
+                        if !self.vars.contains_key(&var_name.to_ascii_lowercase()) {
+                            return Err(SqlError::undeclared_variable(&format!("@{var_name}")));
+                        }
+                    }
+                    let mut col_proj: Vec<Expr> = Vec::new();
+                    let rewritten_rhs: Vec<Expr> = sa
+                        .assignments
+                        .iter()
+                        .map(|(_, _, e)| {
+                            extract_col_exprs_for_select_assign(e, &assigned_names, &mut col_proj)
+                        })
+                        .collect();
+                    if col_proj.is_empty() {
+                        col_proj.push(Expr::Int("1".into()));
+                    }
+                    let temp_count = col_proj.len();
+                    let projection: Vec<SelectItem> = col_proj
+                        .into_iter()
+                        .map(|e| SelectItem::Expr {
+                            expr: e,
+                            alias: None,
+                        })
+                        .collect();
+                    let sel = SelectStmt {
+                        ctes: sa.ctes.clone(),
+                        body: SetExpr::Query(QuerySpec {
+                            distinct: sa.distinct,
+                            top: sa.top.clone(),
+                            projection,
+                            into: None,
+                            from: sa.from.clone(),
+                            where_clause: sa.where_clause.clone(),
+                            group_by: sa.group_by.clone(),
+                            group_by_sets: sa.group_by_sets.clone(),
+                            having: sa.having.clone(),
+                            window_defs: Vec::new(),
+                        }),
+                        order_by: sa.order_by.clone(),
+                        offset: sa.offset.clone(),
+                        fetch: sa.fetch.clone(),
+                        for_json: None,
+                        for_xml: None,
+                        max_recursion: None,
+                        query_hints: Default::default(),
+                    };
+                    let rs = self.run_query(&sel)?;
+                    self.rowcount = rs.rows.len() as i32;
+                    let loop_res: Result<(), SqlError> = (|| {
+                        for row in rs.rows {
+                            for (idx, val) in row.into_iter().enumerate() {
+                                let tk = format!("__sa_{idx}");
+                                self.vars.insert(tk, (val.default_type(), val));
+                            }
+                            for ((var_name, op, _), rw_e) in
+                                sa.assignments.iter().zip(rewritten_rhs.iter())
+                            {
+                                let key = var_name.to_ascii_lowercase();
+                                let Some((ty, cur)) = self.vars.get(&key).cloned() else {
+                                    return Err(SqlError::undeclared_variable(&format!(
+                                        "@{var_name}"
+                                    )));
+                                };
+                                let rhs = self.eval_expr(rw_e, Some(&ty))?;
+                                let next = apply_assign_op(*op, cur, rhs, &ty)?;
+                                self.vars.insert(key, (ty, next));
+                            }
+                        }
+                        Ok(())
+                    })();
+                    for idx in 0..temp_count {
+                        self.vars.remove(&format!("__sa_{idx}"));
+                    }
+                    loop_res?;
+                    return Ok(FlowSignal::None);
+                }
+
+                let projection: Vec<SelectItem> = sa
+                    .assignments
+                    .iter()
+                    .map(|(_, _, e)| SelectItem::Expr {
+                        expr: e.clone(),
+                        alias: None,
+                    })
+                    .collect();
+                let sel = SelectStmt {
+                    ctes: sa.ctes.clone(),
+                    body: SetExpr::Query(QuerySpec {
+                        distinct: sa.distinct,
+                        top: sa.top.clone(),
+                        projection,
+                        into: None,
+                        from: sa.from.clone(),
+                        where_clause: sa.where_clause.clone(),
+                        group_by: sa.group_by.clone(),
+                        group_by_sets: sa.group_by_sets.clone(),
+                        having: sa.having.clone(),
+                        window_defs: Vec::new(),
+                    }),
+                    order_by: sa.order_by.clone(),
+                    offset: sa.offset.clone(),
+                    fetch: sa.fetch.clone(),
+                    for_json: None,
+                    for_xml: None,
+                    max_recursion: None,
+                    query_hints: Default::default(),
+                };
+                let rs = self.run_query(&sel)?;
+                self.rowcount = rs.rows.len() as i32;
+                for row in rs.rows {
+                    for ((var_name, op, _), val) in sa.assignments.iter().zip(row.into_iter()) {
+                        let key = var_name.to_ascii_lowercase();
+                        let Some((ty, cur)) = self.vars.get(&key).cloned() else {
+                            return Err(SqlError::undeclared_variable(&format!("@{var_name}")));
+                        };
+                        let coerced = coerce_value(val, &ty)?;
+                        let next = apply_assign_op(*op, cur, coerced, &ty)?;
+                        self.vars.insert(key, (ty, next));
+                    }
+                }
+                Ok(FlowSignal::None)
+            }
+            Stmt::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                if self.eval_condition(condition)? {
+                    self.exec_stmt(then_branch)
+                } else if let Some(el) = else_branch {
+                    self.exec_stmt(el)
+                } else {
+                    Ok(FlowSignal::None)
+                }
+            }
+            Stmt::While { condition, body } => {
+                let mut iter_count = 0usize;
+                while self.eval_condition(condition)? {
+                    iter_count += 1;
+                    if iter_count > 1_000_000 {
+                        return Err(SqlError::internal("WHILE loop iteration limit exceeded."));
+                    }
+                    match self.exec_stmt(body)? {
+                        FlowSignal::None | FlowSignal::Continue => continue,
+                        FlowSignal::Break => break,
+                        sig @ (FlowSignal::Return(_) | FlowSignal::Goto(_)) => return Ok(sig),
+                    }
+                }
+                Ok(FlowSignal::None)
+            }
+            Stmt::Exec(exec_stmt) => {
+                let pname = exec_stmt.proc_name.display().to_ascii_uppercase();
+                if matches!(
+                    pname.as_str(),
+                    "XP_REGREAD" | "DBO.XP_REGREAD" | "MASTER.DBO.XP_REGREAD"
+                ) {
+                    let val_name = exec_stmt
+                        .args
+                        .get(2)
+                        .map(|a| self.eval_expr(&a.value, None))
+                        .transpose()?
+                        .map(|v| v.to_display_string())
+                        .unwrap_or_default();
+                    let reg_val = if val_name.eq_ignore_ascii_case("TimeZoneKeyName") {
+                        SqlValue::String("UTC".into())
+                    } else {
+                        SqlValue::Null
+                    };
+                    if let Some(out_arg) = exec_stmt.args.iter().find(|a| a.is_output)
+                        && let Expr::Var(vname) = &out_arg.value
+                    {
+                        let key = vname.to_ascii_lowercase();
+                        if let Some((ty, _)) = self.vars.get(&key).cloned() {
+                            let coerced = coerce_value(reg_val, &ty)?;
+                            self.vars.insert(key, (ty, coerced));
+                        }
+                    }
+                    if let Some(rv) = &exec_stmt.return_var {
+                        let key = rv.to_ascii_lowercase();
+                        let ty = self
+                            .vars
+                            .get(&key)
+                            .map(|(t, _)| t.clone())
+                            .unwrap_or(SqlType::Int);
+                        self.vars.insert(key, (ty, SqlValue::Int(0)));
+                    }
+                    return Ok(FlowSignal::None);
+                }
+                Err(SqlError::internal(format!(
+                    "EXEC '{pname}' is not permitted inside a scalar UDF."
+                )))
+            }
+            Stmt::Return(expr) => {
+                let val = match expr {
+                    Some(e) => Some(self.eval_expr(e, Some(&self.return_type))?),
+                    None => None,
+                };
+                Ok(FlowSignal::Return(val))
+            }
+            other => Err(SqlError::internal(format!(
+                "Statement not supported in scalar UDF: {other:?}"
+            ))),
+        }
+    }
+}
+
+fn expr_references_any_var(expr: &Expr, names: &[String]) -> bool {
+    match expr {
+        Expr::Var(v) => names.iter().any(|n| n.eq_ignore_ascii_case(v)),
+        Expr::Unary { expr, .. }
+        | Expr::IsNull { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::Collate { expr, .. } => expr_references_any_var(expr, names),
+        Expr::Convert { expr, style, .. } => {
+            expr_references_any_var(expr, names)
+                || style.as_deref().is_some_and(|s| expr_references_any_var(s, names))
+        }
+        Expr::BinaryOp { left, right, .. }
+        | Expr::IsDistinctFrom { left, right, .. }
+        | Expr::AtTimeZone { expr: left, tz: right } => {
+            expr_references_any_var(left, names) || expr_references_any_var(right, names)
+        }
+        Expr::InList { expr, list, .. } => {
+            expr_references_any_var(expr, names)
+                || list.iter().any(|x| expr_references_any_var(x, names))
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            expr_references_any_var(expr, names)
+                || expr_references_any_var(low, names)
+                || expr_references_any_var(high, names)
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            expr_references_any_var(expr, names)
+                || expr_references_any_var(pattern, names)
+                || escape.as_deref().is_some_and(|e| expr_references_any_var(e, names))
+        }
+        Expr::Case {
+            operand,
+            when_clauses,
+            else_clause,
+        } => {
+            operand.as_deref().is_some_and(|o| expr_references_any_var(o, names))
+                || when_clauses.iter().any(|(w, t)| {
+                    expr_references_any_var(w, names) || expr_references_any_var(t, names)
+                })
+                || else_clause
+                    .as_deref()
+                    .is_some_and(|e| expr_references_any_var(e, names))
+        }
+        Expr::FunctionCall { args, .. } => args.iter().any(|a| match a {
+            pockettsql_parser::FunctionArg::Expr(e) => expr_references_any_var(e, names),
+            pockettsql_parser::FunctionArg::Star => false,
+        }),
+        Expr::MethodCall { target, args, .. } => {
+            expr_references_any_var(target, names)
+                || args.iter().any(|a| expr_references_any_var(a, names))
+        }
+        Expr::StaticMethodCall { args, .. } => {
+            args.iter().any(|a| expr_references_any_var(a, names))
+        }
+        Expr::JsonObject { pairs, .. } => pairs
+            .iter()
+            .any(|(k, v)| expr_references_any_var(k, names) || expr_references_any_var(v, names)),
+        Expr::JsonArray { items, .. } => items.iter().any(|x| expr_references_any_var(x, names)),
+        _ => false,
+    }
+}
+
+fn expr_needs_from_scope(expr: &Expr) -> bool {
+    match expr {
+        Expr::Ident(_)
+        | Expr::CompoundIdent(_)
+        | Expr::Subquery(_)
+        | Expr::Exists { .. }
+        | Expr::InSubquery { .. }
+        | Expr::QuantifiedCompare { .. }
+        | Expr::FunctionCall { .. }
+        | Expr::MethodCall { .. } => true,
+        Expr::Unary { expr, .. }
+        | Expr::IsNull { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::Collate { expr, .. } => expr_needs_from_scope(expr),
+        Expr::Convert { expr, style, .. } => {
+            expr_needs_from_scope(expr) || style.as_deref().is_some_and(expr_needs_from_scope)
+        }
+        Expr::BinaryOp { left, right, .. }
+        | Expr::IsDistinctFrom { left, right, .. }
+        | Expr::AtTimeZone { expr: left, tz: right } => {
+            expr_needs_from_scope(left) || expr_needs_from_scope(right)
+        }
+        Expr::InList { expr, list, .. } => {
+            expr_needs_from_scope(expr) || list.iter().any(expr_needs_from_scope)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            expr_needs_from_scope(expr)
+                || expr_needs_from_scope(low)
+                || expr_needs_from_scope(high)
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            expr_needs_from_scope(expr)
+                || expr_needs_from_scope(pattern)
+                || escape.as_deref().is_some_and(expr_needs_from_scope)
+        }
+        Expr::Case {
+            operand,
+            when_clauses,
+            else_clause,
+        } => {
+            operand.as_deref().is_some_and(expr_needs_from_scope)
+                || when_clauses
+                    .iter()
+                    .any(|(w, t)| expr_needs_from_scope(w) || expr_needs_from_scope(t))
+                || else_clause.as_deref().is_some_and(expr_needs_from_scope)
+        }
+        _ => false,
+    }
+}
+
+fn extract_col_exprs_for_select_assign(
+    expr: &Expr,
+    assigned: &[String],
+    col_proj: &mut Vec<Expr>,
+) -> Expr {
+    if !expr_references_any_var(expr, assigned) {
+        if expr_needs_from_scope(expr) {
+            let idx = col_proj.len();
+            col_proj.push(expr.clone());
+            return Expr::Var(format!("__sa_{idx}"));
+        }
+        return expr.clone();
+    }
+    match expr {
+        Expr::Unary { op, expr: inner } => Expr::Unary {
+            op: *op,
+            expr: Box::new(extract_col_exprs_for_select_assign(inner, assigned, col_proj)),
+        },
+        Expr::BinaryOp { op, left, right } => Expr::BinaryOp {
+            op: *op,
+            left: Box::new(extract_col_exprs_for_select_assign(left, assigned, col_proj)),
+            right: Box::new(extract_col_exprs_for_select_assign(right, assigned, col_proj)),
+        },
+        Expr::IsNull { expr: inner, negated } => Expr::IsNull {
+            expr: Box::new(extract_col_exprs_for_select_assign(inner, assigned, col_proj)),
+            negated: *negated,
+        },
+        Expr::IsDistinctFrom {
+            left,
+            right,
+            negated,
+        } => Expr::IsDistinctFrom {
+            left: Box::new(extract_col_exprs_for_select_assign(left, assigned, col_proj)),
+            right: Box::new(extract_col_exprs_for_select_assign(right, assigned, col_proj)),
+            negated: *negated,
+        },
+        Expr::InList {
+            expr: inner,
+            list,
+            negated,
+        } => Expr::InList {
+            expr: Box::new(extract_col_exprs_for_select_assign(inner, assigned, col_proj)),
+            list: list
+                .iter()
+                .map(|x| extract_col_exprs_for_select_assign(x, assigned, col_proj))
+                .collect(),
+            negated: *negated,
+        },
+        Expr::Between {
+            expr: inner,
+            low,
+            high,
+            negated,
+        } => Expr::Between {
+            expr: Box::new(extract_col_exprs_for_select_assign(inner, assigned, col_proj)),
+            low: Box::new(extract_col_exprs_for_select_assign(low, assigned, col_proj)),
+            high: Box::new(extract_col_exprs_for_select_assign(high, assigned, col_proj)),
+            negated: *negated,
+        },
+        Expr::Like {
+            expr: inner,
+            pattern,
+            escape,
+            negated,
+        } => Expr::Like {
+            expr: Box::new(extract_col_exprs_for_select_assign(inner, assigned, col_proj)),
+            pattern: Box::new(extract_col_exprs_for_select_assign(pattern, assigned, col_proj)),
+            escape: escape
+                .as_ref()
+                .map(|e| Box::new(extract_col_exprs_for_select_assign(e, assigned, col_proj))),
+            negated: *negated,
+        },
+        Expr::Case {
+            operand,
+            when_clauses,
+            else_clause,
+        } => Expr::Case {
+            operand: operand
+                .as_ref()
+                .map(|o| Box::new(extract_col_exprs_for_select_assign(o, assigned, col_proj))),
+            when_clauses: when_clauses
+                .iter()
+                .map(|(w, t)| {
+                    (
+                        extract_col_exprs_for_select_assign(w, assigned, col_proj),
+                        extract_col_exprs_for_select_assign(t, assigned, col_proj),
+                    )
+                })
+                .collect(),
+            else_clause: else_clause
+                .as_ref()
+                .map(|e| Box::new(extract_col_exprs_for_select_assign(e, assigned, col_proj))),
+        },
+        Expr::Cast {
+            expr: inner,
+            sql_type,
+            is_try,
+        } => Expr::Cast {
+            expr: Box::new(extract_col_exprs_for_select_assign(inner, assigned, col_proj)),
+            sql_type: sql_type.clone(),
+            is_try: *is_try,
+        },
+        Expr::Convert {
+            sql_type,
+            expr: inner,
+            style,
+            is_try,
+        } => Expr::Convert {
+            sql_type: sql_type.clone(),
+            expr: Box::new(extract_col_exprs_for_select_assign(inner, assigned, col_proj)),
+            style: style
+                .as_ref()
+                .map(|s| Box::new(extract_col_exprs_for_select_assign(s, assigned, col_proj))),
+            is_try: *is_try,
+        },
+        Expr::FunctionCall {
+            name,
+            distinct,
+            args,
+            within_group,
+            over,
+            ignore_nulls,
+        } => Expr::FunctionCall {
+            name: name.clone(),
+            distinct: *distinct,
+            args: args
+                .iter()
+                .map(|a| match a {
+                    pockettsql_parser::FunctionArg::Star => pockettsql_parser::FunctionArg::Star,
+                    pockettsql_parser::FunctionArg::Expr(e) => pockettsql_parser::FunctionArg::Expr(
+                        extract_col_exprs_for_select_assign(e, assigned, col_proj),
+                    ),
+                })
+                .collect(),
+            within_group: within_group.clone(),
+            over: over.clone(),
+            ignore_nulls: *ignore_nulls,
+        },
+        Expr::MethodCall {
+            target,
+            method,
+            args,
+        } => Expr::MethodCall {
+            target: Box::new(extract_col_exprs_for_select_assign(target, assigned, col_proj)),
+            method: method.clone(),
+            args: args
+                .iter()
+                .map(|a| extract_col_exprs_for_select_assign(a, assigned, col_proj))
+                .collect(),
+        },
+        Expr::StaticMethodCall {
+            type_name,
+            method,
+            args,
+        } => Expr::StaticMethodCall {
+            type_name: type_name.clone(),
+            method: method.clone(),
+            args: args
+                .iter()
+                .map(|a| extract_col_exprs_for_select_assign(a, assigned, col_proj))
+                .collect(),
+        },
+        Expr::Collate { expr, collation } => Expr::Collate {
+            expr: Box::new(extract_col_exprs_for_select_assign(expr, assigned, col_proj)),
+            collation: collation.clone(),
+        },
+        Expr::AtTimeZone { expr, tz } => Expr::AtTimeZone {
+            expr: Box::new(extract_col_exprs_for_select_assign(expr, assigned, col_proj)),
+            tz: Box::new(extract_col_exprs_for_select_assign(tz, assigned, col_proj)),
+        },
+        other => other.clone(),
     }
 }

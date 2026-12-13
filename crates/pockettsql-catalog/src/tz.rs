@@ -42,6 +42,22 @@ pub const WINDOWS_TIME_ZONES: &[TimeZoneSpec] = &[
     TimeZoneSpec { name: "Singapore Standard Time", base_offset_minutes: 480, current_utc_offset: "+08:00", dst_rule: DstRule::None },
     TimeZoneSpec { name: "Tokyo Standard Time", base_offset_minutes: 540, current_utc_offset: "+09:00", dst_rule: DstRule::None },
     TimeZoneSpec { name: "AUS Eastern Standard Time", base_offset_minutes: 600, current_utc_offset: "+10:00", dst_rule: DstRule::AusEastern },
+    TimeZoneSpec { name: "Central Asia Standard Time", base_offset_minutes: 360, current_utc_offset: "+06:00", dst_rule: DstRule::None },
+    TimeZoneSpec { name: "Iran Standard Time", base_offset_minutes: 210, current_utc_offset: "+03:30", dst_rule: DstRule::None },
+    TimeZoneSpec { name: "Middle East Standard Time", base_offset_minutes: 120, current_utc_offset: "+02:00", dst_rule: DstRule::Eu },
+    TimeZoneSpec { name: "Azerbaijan Standard Time", base_offset_minutes: 240, current_utc_offset: "+04:00", dst_rule: DstRule::None },
+    TimeZoneSpec { name: "Caucasus Standard Time", base_offset_minutes: 240, current_utc_offset: "+04:00", dst_rule: DstRule::None },
+    TimeZoneSpec { name: "Georgian Standard Time", base_offset_minutes: 240, current_utc_offset: "+04:00", dst_rule: DstRule::None },
+    TimeZoneSpec { name: "West Asia Standard Time", base_offset_minutes: 300, current_utc_offset: "+05:00", dst_rule: DstRule::None },
+    TimeZoneSpec { name: "E. Europe Standard Time", base_offset_minutes: 120, current_utc_offset: "+02:00", dst_rule: DstRule::Eu },
+    TimeZoneSpec { name: "Central European Standard Time", base_offset_minutes: 60, current_utc_offset: "+01:00", dst_rule: DstRule::Eu },
+    TimeZoneSpec { name: "Arab Standard Time", base_offset_minutes: 180, current_utc_offset: "+03:00", dst_rule: DstRule::None },
+    TimeZoneSpec { name: "Egypt Standard Time", base_offset_minutes: 120, current_utc_offset: "+02:00", dst_rule: DstRule::None },
+    TimeZoneSpec { name: "Jordan Standard Time", base_offset_minutes: 180, current_utc_offset: "+03:00", dst_rule: DstRule::None },
+    TimeZoneSpec { name: "Syria Standard Time", base_offset_minutes: 180, current_utc_offset: "+03:00", dst_rule: DstRule::None },
+    TimeZoneSpec { name: "Pakistan Standard Time", base_offset_minutes: 300, current_utc_offset: "+05:00", dst_rule: DstRule::None },
+    TimeZoneSpec { name: "Israel Standard Time", base_offset_minutes: 120, current_utc_offset: "+02:00", dst_rule: DstRule::Eu },
+    TimeZoneSpec { name: "South Africa Standard Time", base_offset_minutes: 120, current_utc_offset: "+02:00", dst_rule: DstRule::None },
 ];
 
 pub fn lookup_windows_tz(name: &str) -> Option<&'static TimeZoneSpec> {

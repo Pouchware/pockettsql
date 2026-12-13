@@ -1556,20 +1556,24 @@ pub fn find_table(
     schema_name: &str,
     table_name: &str,
 ) -> Result<Option<TableMeta>, SqlError> {
-    let row: Option<(i64, i64, String, String, String, String)> = conn
-        .query_row(
-            r#"
+    let row: Option<(i64, i64, String, String, String, String)> = {
+        let mut stmt = conn
+            .prepare_cached(
+                r#"
             SELECT t.object_id, t.schema_id, s.name, t.name, t.physical_name, COALESCE(t.filegroup, 'PRIMARY')
             FROM __sys_tables t
             JOIN __sys_schemas s ON s.schema_id = t.schema_id
             WHERE s.name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS
               AND t.name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS
             "#,
-            params![schema_name, table_name],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
-        )
+            )
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        stmt.query_row(params![schema_name, table_name], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+        })
         .optional()
-        .map_err(|e| SqlError::internal(e.to_string()))?;
+        .map_err(|e| SqlError::internal(e.to_string()))?
+    };
 
     let Some((object_id, schema_id, schema_name, table_name, physical_name, filegroup)) = row else {
         return Ok(None);
@@ -1589,7 +1593,7 @@ pub fn find_table(
 
 pub fn load_columns(conn: &Connection, object_id: i64) -> Result<Vec<ColumnCatalogMeta>, SqlError> {
     let mut stmt = conn
-        .prepare(
+        .prepare_cached(
             r#"
             SELECT column_id, name, type_spec, is_nullable, is_identity,
                    identity_seed, identity_increment, is_primary_key,
@@ -1679,20 +1683,24 @@ pub fn find_module(
     name: &str,
     expected_type: Option<&str>,
 ) -> Result<Option<ModuleMeta>, SqlError> {
-    let row: Option<(i64, i64, String, String, String, String)> = conn
-        .query_row(
-            r#"
+    let row: Option<(i64, i64, String, String, String, String)> = {
+        let mut stmt = conn
+            .prepare_cached(
+                r#"
             SELECT m.object_id, m.schema_id, s.name, m.name, m.object_type, m.definition
             FROM __sys_modules m
             JOIN __sys_schemas s ON s.schema_id = m.schema_id
             WHERE s.name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS
               AND m.name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS
             "#,
-            params![schema_name, name],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
-        )
+            )
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        stmt.query_row(params![schema_name, name], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+        })
         .optional()
-        .map_err(|e| SqlError::internal(e.to_string()))?;
+        .map_err(|e| SqlError::internal(e.to_string()))?
+    };
 
     let Some((object_id, schema_id, sname, mname, object_type, definition)) = row else {
         return Ok(None);
@@ -1795,7 +1803,7 @@ pub fn find_triggers_for_table(
     parent_object_id: i64,
 ) -> Result<Vec<TriggerMeta>, SqlError> {
     let mut stmt = conn
-        .prepare(
+        .prepare_cached(
             r#"
             SELECT m.object_id, s.name, m.name, t.parent_object_id,
                    t.on_insert, t.on_update, t.on_delete, t.is_instead_of, m.definition
@@ -1973,19 +1981,20 @@ pub fn find_synonym(
     schema_name: &str,
     name: &str,
 ) -> Result<Option<String>, SqlError> {
-    conn.query_row(
-        r#"
+    let mut stmt = conn
+        .prepare_cached(
+            r#"
         SELECT sy.base_object_name
         FROM __sys_synonyms sy
         JOIN __sys_schemas s ON s.schema_id = sy.schema_id
         WHERE s.name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS
           AND sy.name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS
         "#,
-        params![schema_name, name],
-        |r| r.get(0),
-    )
-    .optional()
-    .map_err(|e| SqlError::internal(e.to_string()))
+        )
+        .map_err(|e| SqlError::internal(e.to_string()))?;
+    stmt.query_row(params![schema_name, name], |r| r.get(0))
+        .optional()
+        .map_err(|e| SqlError::internal(e.to_string()))
 }
 
 pub fn drop_synonym(
@@ -2126,14 +2135,16 @@ pub fn find_fulltext_index(
     conn: &Connection,
     object_id: i64,
 ) -> Result<Option<FullTextIndexMeta>, SqlError> {
-    let row: Option<(i32, i64, String, String)> = conn
-        .query_row(
-            "SELECT unique_index_id, fulltext_catalog_id, columns_json, fts_table_name FROM __sys_fulltext_indexes WHERE object_id = ?1",
-            params![object_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .optional()
-        .map_err(|e| SqlError::internal(e.to_string()))?;
+    let row: Option<(i32, i64, String, String)> = {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT unique_index_id, fulltext_catalog_id, columns_json, fts_table_name FROM __sys_fulltext_indexes WHERE object_id = ?1",
+            )
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        stmt.query_row(params![object_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .optional()
+            .map_err(|e| SqlError::internal(e.to_string()))?
+    };
     let Some((unique_index_id, fulltext_catalog_id, cols_json, fts_table_name)) = row else {
         return Ok(None);
     };
@@ -2202,20 +2213,21 @@ pub fn upsert_temporal_meta(
 }
 
 pub fn find_temporal_meta(conn: &Connection, object_id: i64) -> Result<Option<TemporalMeta>, SqlError> {
-    conn.query_row(
-        "SELECT start_col, end_col, history_object_id, history_physical_name, enabled FROM __sys_temporal_tables WHERE object_id = ?1",
-        params![object_id],
-        |r| {
-            Ok(TemporalMeta {
-                object_id,
-                start_col: r.get(0)?,
-                end_col: r.get(1)?,
-                history_object_id: r.get(2)?,
-                history_physical_name: r.get(3)?,
-                enabled: r.get::<_, i64>(4)? != 0,
-            })
-        },
-    )
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT start_col, end_col, history_object_id, history_physical_name, enabled FROM __sys_temporal_tables WHERE object_id = ?1",
+        )
+        .map_err(|e| SqlError::internal(e.to_string()))?;
+    stmt.query_row(params![object_id], |r| {
+        Ok(TemporalMeta {
+            object_id,
+            start_col: r.get(0)?,
+            end_col: r.get(1)?,
+            history_object_id: r.get(2)?,
+            history_physical_name: r.get(3)?,
+            enabled: r.get::<_, i64>(4)? != 0,
+        })
+    })
     .optional()
     .map_err(|e| SqlError::internal(e.to_string()))
 }
@@ -2264,7 +2276,7 @@ pub fn find_active_rls_policies(
     target_object_id: i64,
 ) -> Result<Vec<SecurityPolicyMeta>, SqlError> {
     let mut stmt = conn
-        .prepare(
+        .prepare_cached(
             "SELECT object_id, schema_id, name, predicate_func, predicate_arg_col, target_object_id FROM __sys_security_policies WHERE target_object_id = ?1 AND is_enabled = 1",
         )
         .map_err(|e| SqlError::internal(e.to_string()))?;

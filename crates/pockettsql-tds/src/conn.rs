@@ -3,6 +3,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use bytes::BytesMut;
 use pockettsql_engine::{Engine, Session};
 use pockettsql_types::ExecOutput;
 use parking_lot::Mutex;
@@ -15,7 +16,8 @@ use crate::fedauth::{FedAuthConfig, validate_fedauth_jwt_async};
 use crate::login7::{decode_utf16le, parse_login7};
 use crate::packet::{
     DEFAULT_MAX_TDS_MESSAGE_BYTES, PacketHeader, PacketType, TdsStreamWriter,
-    read_tds_message_limited, skip_all_headers, write_tds_message,
+    read_tds_message_from_buf, read_tds_message_limited, skip_all_headers, write_tds_message,
+    write_tds_message_buf,
 };
 use crate::prelogin::{
     ENCRYPT_ON, build_prelogin_response_with, negotiate_encryption_with_policy, parse_prelogin,
@@ -113,8 +115,6 @@ impl Default for ConnectionLimits {
     }
 }
 
-type TdsMsgResult = std::io::Result<Option<(PacketType, u8, Vec<u8>)>>;
-
 enum TdsWorkOutcome {
     Outputs {
         outputs: Vec<ExecOutput>,
@@ -124,25 +124,27 @@ enum TdsWorkOutcome {
 }
 
 enum RunOutcome {
-    Done(Session, TdsWorkOutcome),
-    Interrupted(Session),
-    TimedOut(Session),
+    Done(Box<Session>, TdsWorkOutcome),
+    Interrupted(Box<Session>),
+    TimedOut(Box<Session>),
     Disconnected,
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_interruptible<W, F>(
-    sess: Session,
-    pkt_rx: &mut tokio::sync::mpsc::Receiver<TdsMsgResult>,
-    wh: &mut W,
+async fn run_interruptible_direct<S, F>(
+    sess: Box<Session>,
+    stream: &mut S,
+    read_buf: &mut BytesMut,
+    max_msg_bytes: usize,
     max_packet_size: usize,
     query_timeout: Option<Duration>,
     metrics: &Arc<pockettsql_engine::EngineMetrics>,
     client_ce: bool,
+    pkt_scratch: &mut Vec<u8>,
     work: F,
-) -> std::io::Result<Option<Session>>
+) -> std::io::Result<Option<Box<Session>>>
 where
-    W: tokio::io::AsyncWrite + Unpin,
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     F: FnOnce(&mut Session) -> TdsWorkOutcome + Send + 'static,
 {
     let spid = sess.session_id as u16;
@@ -174,9 +176,9 @@ where
                 Err(e) => return Err(std::io::Error::other(format!("Engine task panicked: {e}"))),
             }
         }
-        recv = pkt_rx.recv() => {
+        recv = read_tds_message_from_buf(stream, read_buf, max_msg_bytes) => {
             match recv {
-                Some(Ok(Some((PacketType::Attention, _, _)))) => {
+                Ok(Some((PacketType::Attention, _, _))) => {
                     cancel_flag.store(true, std::sync::atomic::Ordering::Release);
                     ih.interrupt();
                     match handle.await {
@@ -196,20 +198,39 @@ where
 
     match outcome {
         RunOutcome::Done(s, TdsWorkOutcome::Outputs { outputs, is_rpc }) => {
-            write_outputs_streamed(wh, spid, max_packet_size, &outputs, is_rpc, client_ce).await?;
+            write_outputs_streamed(stream, spid, max_packet_size, &outputs, is_rpc, client_ce)
+                .await?;
             Ok(Some(s))
         }
         RunOutcome::Done(s, TdsWorkOutcome::Raw(bytes)) => {
-            write_tds_message(wh, PacketType::TabularResult, spid, max_packet_size, &bytes).await?;
+            write_tds_message_buf(
+                stream,
+                PacketType::TabularResult,
+                spid,
+                max_packet_size,
+                &bytes,
+                pkt_scratch,
+            )
+            .await?;
             Ok(Some(s))
         }
         RunOutcome::Interrupted(s) => {
+            cancel_flag.store(false, std::sync::atomic::Ordering::Release);
             let mut attn = Vec::new();
             encode_done(&mut attn, 0xFD, 0x0020, 0x0000, 0);
-            write_tds_message(wh, PacketType::TabularResult, spid, max_packet_size, &attn).await?;
+            write_tds_message_buf(
+                stream,
+                PacketType::TabularResult,
+                spid,
+                max_packet_size,
+                &attn,
+                pkt_scratch,
+            )
+            .await?;
             Ok(Some(s))
         }
         RunOutcome::TimedOut(s) => {
+            cancel_flag.store(false, std::sync::atomic::Ordering::Release);
             let mut msg = Vec::new();
             let err = pockettsql_types::SqlError::new(
                 -2,
@@ -219,7 +240,15 @@ where
             );
             encode_error(&mut msg, &err);
             encode_done(&mut msg, 0xFD, 0x0002, 0x0000, 0);
-            write_tds_message(wh, PacketType::TabularResult, spid, max_packet_size, &msg).await?;
+            write_tds_message_buf(
+                stream,
+                PacketType::TabularResult,
+                spid,
+                max_packet_size,
+                &msg,
+                pkt_scratch,
+            )
+            .await?;
             Ok(Some(s))
         }
         RunOutcome::Disconnected => Ok(None),
@@ -559,70 +588,253 @@ pub async fn handle_connection_with_limits(
     })
     .await;
 
-    let Some((stream, mut session, max_packet_size, mars_enabled, client_ce)) = (match handshake_res {
-        Ok(res) => res?,
+    let (mut stream, session, max_packet_size, mars_enabled, client_ce) = match handshake_res {
+        Ok(res) => match res? {
+            Some(v) => v,
+            None => return Ok(()),
+        },
         Err(_) => {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 "TDS handshake timed out",
             ));
         }
-    }) else {
-        return Ok(());
     };
 
     if mars_enabled {
         return handle_mars_connection(stream, session, max_packet_size, client_ce).await;
     }
 
-    let (mut rh, mut wh) = tokio::io::split(stream);
-    let (pkt_tx, mut pkt_rx) = tokio::sync::mpsc::channel(4);
+    let mut session = Box::new(session);
+    let mut read_buf = BytesMut::with_capacity(16 * 1024);
+    let mut resp_buf = Vec::with_capacity(4096);
+    let mut pkt_scratch = Vec::with_capacity(4096);
     let max_msg_bytes = limits.max_message_bytes;
-    let reader_task = tokio::spawn(async move {
-        loop {
-            let res = read_tds_message_limited(&mut rh, max_msg_bytes).await;
-            let is_end = matches!(&res, Ok(None) | Err(_));
-            if pkt_tx.send(res).await.is_err() || is_end {
-                break;
-            }
-        }
-    });
+    let allow_inline_runtime = tokio::runtime::Handle::current().runtime_flavor()
+        == tokio::runtime::RuntimeFlavor::MultiThread;
 
     let metrics_ref = Arc::clone(engine.metrics());
     loop {
         let next_msg = if let Some(idle) = limits.idle_timeout {
-            match tokio::time::timeout(idle, pkt_rx.recv()).await {
-                Ok(m) => m,
+            match tokio::time::timeout(
+                idle,
+                read_tds_message_from_buf(&mut stream, &mut read_buf, max_msg_bytes),
+            )
+            .await
+            {
+                Ok(m) => m?,
                 Err(_) => {
                     debug!(spid = session.session_id, "Closing idle TDS connection");
                     break;
                 }
             }
         } else {
-            pkt_rx.recv().await
+            read_tds_message_from_buf(&mut stream, &mut read_buf, max_msg_bytes).await?
         };
 
-        let (pkt_type, pkt_status, payload) = match next_msg {
-            Some(Ok(Some(msg))) => msg,
-            Some(Ok(None)) | None => break,
-            Some(Err(e)) => {
-                reader_task.abort();
-                return Err(e);
-            }
+        let Some((pkt_type, pkt_status, payload)) = next_msg else {
+            break;
         };
 
         let spid = session.session_id as u16;
+        let can_reset = (pkt_status & 0x18) == 0
+            || session.can_reset_connection_inline((pkt_status & 0x10) != 0);
+        let can_base_inline = allow_inline_runtime
+            && limits.query_timeout.is_none()
+            && session.trancount() == 0
+            && !session.has_replication_hook()
+            && can_reset;
 
         match pkt_type {
-            PacketType::SqlBatch | PacketType::Rpc | PacketType::BulkLoad => {
-                session = match run_interruptible(
+            PacketType::SqlBatch => {
+                if can_base_inline {
+                    let body = skip_all_headers(&payload);
+                    let sql = decode_utf16le(body);
+                    if session.is_fast_inline_sql(&sql) {
+                        debug!(spid = session.session_id, sql = %sql, "TDS SQL_BATCH (inline)");
+                        resp_buf.clear();
+                        if (pkt_status & 0x18) != 0 {
+                            encode_envchange_bytes(&mut resp_buf, 18, &[], &[]);
+                            if let Ok(Some((old_db, new_db))) =
+                                session.reset_connection((pkt_status & 0x10) != 0)
+                            {
+                                encode_envchange_str(&mut resp_buf, 1, &new_db, &old_db);
+                            }
+                        }
+                        match session.execute_batch(&sql) {
+                            Ok(outputs) => {
+                                let total_rows: usize = outputs
+                                    .iter()
+                                    .filter_map(|o| match o {
+                                        ExecOutput::ResultSet(rs) => Some(rs.rows.len()),
+                                        _ => None,
+                                    })
+                                    .sum();
+                                if total_rows <= 64 || !resp_buf.is_empty() {
+                                    encode_outputs(&mut resp_buf, &outputs, false, client_ce);
+                                    write_tds_message_buf(
+                                        &mut stream,
+                                        PacketType::TabularResult,
+                                        spid,
+                                        max_packet_size,
+                                        &resp_buf,
+                                        &mut pkt_scratch,
+                                    )
+                                    .await?;
+                                } else {
+                                    write_outputs_streamed(
+                                        &mut stream,
+                                        spid,
+                                        max_packet_size,
+                                        &outputs,
+                                        false,
+                                        client_ce,
+                                    )
+                                    .await?;
+                                }
+                            }
+                            Err(err) => {
+                                encode_error(&mut resp_buf, &err);
+                                encode_done(&mut resp_buf, 0xFD, 0x0002, 0x0000, 0);
+                                write_tds_message_buf(
+                                    &mut stream,
+                                    PacketType::TabularResult,
+                                    spid,
+                                    max_packet_size,
+                                    &resp_buf,
+                                    &mut pkt_scratch,
+                                )
+                                .await?;
+                            }
+                        }
+                        continue;
+                    }
+                }
+                session = match run_interruptible_direct(
                     session,
-                    &mut pkt_rx,
-                    &mut wh,
+                    &mut stream,
+                    &mut read_buf,
+                    max_msg_bytes,
                     max_packet_size,
                     limits.query_timeout,
                     &metrics_ref,
                     client_ce,
+                    &mut pkt_scratch,
+                    move |s| execute_tds_request_outcome(s, pkt_type, pkt_status, payload, client_ce),
+                )
+                .await?
+                {
+                    Some(next_sess) => next_sess,
+                    None => break,
+                };
+            }
+            PacketType::Rpc => {
+                if can_base_inline {
+                    let body = skip_all_headers(&payload);
+                    if let Ok(call) = parse_rpc(body) {
+                        let is_sp_exec = call.proc_id == Some(10)
+                            || call.proc_name.eq_ignore_ascii_case("sp_executesql")
+                            || call.proc_name.eq_ignore_ascii_case("dbo.sp_executesql");
+                        let fast_rpc = is_sp_exec
+                            && call.params.first().is_some_and(|p| {
+                                let stmt_sql = p.value.to_display_string();
+                                session.is_fast_inline_sql(&stmt_sql)
+                            });
+                        if fast_rpc {
+                            debug!(
+                                spid = session.session_id,
+                                proc_name = %call.proc_name,
+                                proc_id = ?call.proc_id,
+                                "TDS RPC (inline)"
+                            );
+                            resp_buf.clear();
+                            if (pkt_status & 0x18) != 0 {
+                                encode_envchange_bytes(&mut resp_buf, 18, &[], &[]);
+                                if let Ok(Some((old_db, new_db))) =
+                                    session.reset_connection((pkt_status & 0x10) != 0)
+                                {
+                                    encode_envchange_str(&mut resp_buf, 1, &new_db, &old_db);
+                                }
+                            }
+                            match session.execute_rpc(call) {
+                                Ok(outputs) => {
+                                    let total_rows: usize = outputs
+                                        .iter()
+                                        .filter_map(|o| match o {
+                                            ExecOutput::ResultSet(rs) => Some(rs.rows.len()),
+                                            _ => None,
+                                        })
+                                        .sum();
+                                    if total_rows <= 64 || !resp_buf.is_empty() {
+                                        encode_outputs(&mut resp_buf, &outputs, true, client_ce);
+                                        write_tds_message_buf(
+                                            &mut stream,
+                                            PacketType::TabularResult,
+                                            spid,
+                                            max_packet_size,
+                                            &resp_buf,
+                                            &mut pkt_scratch,
+                                        )
+                                        .await?;
+                                    } else {
+                                        write_outputs_streamed(
+                                            &mut stream,
+                                            spid,
+                                            max_packet_size,
+                                            &outputs,
+                                            true,
+                                            client_ce,
+                                        )
+                                        .await?;
+                                    }
+                                }
+                                Err(err) => {
+                                    encode_error(&mut resp_buf, &err);
+                                    encode_done(&mut resp_buf, 0xFE, 0x0002, 0x00E0, 0);
+                                    write_tds_message_buf(
+                                        &mut stream,
+                                        PacketType::TabularResult,
+                                        spid,
+                                        max_packet_size,
+                                        &resp_buf,
+                                        &mut pkt_scratch,
+                                    )
+                                    .await?;
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                }
+                session = match run_interruptible_direct(
+                    session,
+                    &mut stream,
+                    &mut read_buf,
+                    max_msg_bytes,
+                    max_packet_size,
+                    limits.query_timeout,
+                    &metrics_ref,
+                    client_ce,
+                    &mut pkt_scratch,
+                    move |s| execute_tds_request_outcome(s, pkt_type, pkt_status, payload, client_ce),
+                )
+                .await?
+                {
+                    Some(next_sess) => next_sess,
+                    None => break,
+                };
+            }
+            PacketType::BulkLoad => {
+                session = match run_interruptible_direct(
+                    session,
+                    &mut stream,
+                    &mut read_buf,
+                    max_msg_bytes,
+                    max_packet_size,
+                    limits.query_timeout,
+                    &metrics_ref,
+                    client_ce,
+                    &mut pkt_scratch,
                     move |s| execute_tds_request_outcome(s, pkt_type, pkt_status, payload, client_ce),
                 )
                 .await?
@@ -633,12 +845,13 @@ pub async fn handle_connection_with_limits(
             }
             PacketType::TransactionManager | PacketType::Attention => {
                 let resp = execute_tds_request(&mut session, pkt_type, pkt_status, payload, client_ce);
-                write_tds_message(
-                    &mut wh,
+                write_tds_message_buf(
+                    &mut stream,
                     PacketType::TabularResult,
                     spid,
                     max_packet_size,
                     &resp,
+                    &mut pkt_scratch,
                 )
                 .await?;
             }
@@ -649,7 +862,6 @@ pub async fn handle_connection_with_limits(
         }
     }
 
-    reader_task.abort();
     Ok(())
 }
 

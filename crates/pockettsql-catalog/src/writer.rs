@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -28,7 +28,16 @@ enum WorkerCmd {
 
 struct WorkerHandle {
     tx: Sender<WorkerCmd>,
+    inflight: Arc<AtomicUsize>,
     join: Option<JoinHandle<()>>,
+}
+
+struct InflightGuard(Arc<AtomicUsize>);
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 pub struct WriteCoordinator {
@@ -74,30 +83,36 @@ impl WriteCoordinator {
         params: Vec<SqliteValue>,
     ) -> Result<Result<(usize, i64), rusqlite::Error>, SqlError> {
         let key: ShardKey = (db_name.to_ascii_lowercase(), shard_name.to_ascii_lowercase());
-        let tx = {
+        let (tx, inflight) = {
             let mut guard = self.workers.lock();
             if let Some(h) = guard.get(&key) {
-                h.tx.clone()
+                (h.tx.clone(), Arc::clone(&h.inflight))
             } else {
                 let (tx, rx) = mpsc::channel::<WorkerCmd>();
                 let coord = Arc::clone(self);
+                let inflight = Arc::new(AtomicUsize::new(0));
+                let inflight_loop = Arc::clone(&inflight);
                 let db_clone = db_name.to_string();
                 let join = thread::Builder::new()
                     .name(format!("pockettsql-writer-{}-{}", key.0, key.1))
                     .spawn(move || {
-                        writer_loop(coord, db_clone, db_path, storage_cfg, rx);
+                        writer_loop(coord, db_clone, db_path, storage_cfg, rx, inflight_loop);
                     })
                     .map_err(|e| SqlError::internal(format!("Failed to spawn writer thread: {e}")))?;
                 guard.insert(
                     key.clone(),
                     WorkerHandle {
                         tx: tx.clone(),
+                        inflight: Arc::clone(&inflight),
                         join: Some(join),
                     },
                 );
-                tx
+                (tx, inflight)
             }
         };
+
+        inflight.fetch_add(1, Ordering::Relaxed);
+        let _inflight_guard = InflightGuard(inflight);
 
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let req = WriteRequest {
@@ -170,7 +185,8 @@ fn open_writer_conn(
     db_path: &PathBuf,
     sc: StorageConfig,
 ) -> Result<Connection, rusqlite::Error> {
-    let conn = if crate::aes_vfs::is_registered_encrypted_path(db_path) {
+    let is_aes = crate::aes_vfs::is_registered_encrypted_path(db_path);
+    let conn = if is_aes {
         crate::aes_vfs::ensure_aes_vfs_registered();
         Connection::open_with_flags_and_vfs(
             db_path,
@@ -184,11 +200,17 @@ fn open_writer_conn(
         SyncMode::Full => "FULL",
         SyncMode::Normal => "NORMAL",
     };
+    let mmap_pragma = if is_aes {
+        ""
+    } else {
+        " PRAGMA mmap_size = 268435456;"
+    };
     let pragmas = format!(
-        "PRAGMA journal_mode = WAL; PRAGMA synchronous = {sync_kw}; PRAGMA cache_size = {}; PRAGMA wal_autocheckpoint = {}; PRAGMA temp_store = MEMORY; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 15000;",
+        "PRAGMA journal_mode = WAL; PRAGMA synchronous = {sync_kw}; PRAGMA cache_size = {}; PRAGMA wal_autocheckpoint = {}; PRAGMA temp_store = MEMORY; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 15000;{mmap_pragma}",
         sc.cache_size_kb, sc.wal_autocheckpoint
     );
     conn.execute_batch(&pragmas)?;
+    conn.set_prepared_statement_cache_capacity(128);
     let rt = Arc::new(parking_lot::RwLock::new(SessionRuntimeInfo::new(
         db_name, "sa",
     )));
@@ -202,13 +224,14 @@ fn writer_loop(
     db_path: PathBuf,
     storage_cfg: StorageConfig,
     rx: Receiver<WorkerCmd>,
+    inflight: Arc<AtomicUsize>,
 ) {
     let Ok(mut conn) = open_writer_conn(&db_name, &db_path, storage_cfg) else {
         return;
     };
 
     while let Ok(first) = rx.recv() {
-        let mut batch: Vec<WriteRequest> = Vec::with_capacity(64);
+        let mut batch: Vec<WriteRequest> = Vec::with_capacity(128);
         let mut shutdown_ack: Option<SyncSender<()>> = None;
 
         match first {
@@ -220,7 +243,7 @@ fn writer_loop(
 
         if shutdown_ack.is_none() {
             // Drain immediately queued requests first.
-            while batch.len() < 64 {
+            while batch.len() < 128 {
                 match rx.try_recv() {
                     Ok(WorkerCmd::Exec(req)) => batch.push(req),
                     Ok(WorkerCmd::Shutdown(ack)) => {
@@ -230,11 +253,15 @@ fn writer_loop(
                     Err(_) => break,
                 }
             }
-            // Optionally wait briefly for concurrent writers to accumulate in the same fsync batch.
+            // Adaptive group commit: only wait for sibling writers when multiple writers are active.
             let win_us = coord.window_us();
-            if shutdown_ack.is_none() && win_us > 0 && batch.len() < 64 {
+            if shutdown_ack.is_none()
+                && win_us > 0
+                && batch.len() < 128
+                && (inflight.load(Ordering::Relaxed) > 1 || batch.len() > 1)
+            {
                 let deadline = Instant::now() + Duration::from_micros(win_us);
-                while batch.len() < 64 {
+                while batch.len() < 128 {
                     let now = Instant::now();
                     if now >= deadline {
                         break;
@@ -289,7 +316,8 @@ fn execute_group_commit_batch(conn: &mut Connection, batch: Vec<WriteRequest>) {
             continue;
         }
         let exec_res = conn
-            .execute(&req.sql, rusqlite::params_from_iter(req.params.iter()))
+            .prepare_cached(&req.sql)
+            .and_then(|mut stmt| stmt.execute(rusqlite::params_from_iter(req.params.iter())))
             .map(|affected| (affected, conn.last_insert_rowid()));
         match exec_res {
             Ok(val) => {

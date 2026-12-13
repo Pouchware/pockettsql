@@ -1,8 +1,9 @@
 use std::collections::HashMap;
 
 use pockettsql_catalog::{
-    ColumnCatalogMeta, TableMeta, ensure_schema, find_active_rls_policies, find_fulltext_index,
-    find_module, find_synonym, find_table, physical_table_name, resolve_system_view,
+    ColumnCatalogMeta, ModuleMeta, SecurityPolicyMeta, TableMeta, TemporalMeta, ensure_schema,
+    find_active_rls_policies, find_fulltext_index, find_module, find_synonym, find_table,
+    physical_table_name, resolve_system_view,
 };
 use pockettsql_parser::{
     CreateViewStmt, Cte, DeleteStmt, Expr, ForXmlMode, ForXmlSpec, FunctionArg, FunctionKind,
@@ -42,6 +43,32 @@ pub trait SessionVarsView {
     }
     fn current_database(&self) -> String {
         "master".to_string()
+    }
+    fn cached_database_id(&self) -> Option<u32> {
+        None
+    }
+    fn cached_find_synonym(&self, _schema: &str, _name: &str) -> Option<Option<String>> {
+        None
+    }
+    fn cached_find_table(&self, _schema: &str, _name: &str) -> Option<Option<TableMeta>> {
+        None
+    }
+    fn cached_find_module(
+        &self,
+        _schema: &str,
+        _name: &str,
+        _obj_type: Option<&str>,
+    ) -> Option<Option<ModuleMeta>> {
+        None
+    }
+    fn cached_rls_policies(&self, _object_id: i64) -> Option<Vec<SecurityPolicyMeta>> {
+        None
+    }
+    fn cached_table_crypto_map(&self, _object_id: i64) -> Option<HashMap<String, ColumnCryptoMeta>> {
+        None
+    }
+    fn cached_temporal_meta(&self, _object_id: i64) -> Option<Option<TemporalMeta>> {
+        None
     }
 }
 
@@ -147,6 +174,60 @@ impl<'a> BindContext<'a> {
             .ok_or_else(|| SqlError::syntax(format!("Unknown system variable '@@{name}'."), 1))
     }
 
+    pub fn find_synonym_cached(&self, schema: &str, name: &str) -> Result<Option<String>, SqlError> {
+        if let Some(cached) = self.vars.cached_find_synonym(schema, name) {
+            return Ok(cached);
+        }
+        find_synonym(self.conn, schema, name)
+    }
+
+    pub fn find_table_cached(&self, schema: &str, name: &str) -> Result<Option<TableMeta>, SqlError> {
+        if let Some(cached) = self.vars.cached_find_table(schema, name) {
+            return Ok(cached);
+        }
+        find_table(self.conn, schema, name)
+    }
+
+    pub fn find_module_cached(
+        &self,
+        schema: &str,
+        name: &str,
+        obj_type: Option<&str>,
+    ) -> Result<Option<ModuleMeta>, SqlError> {
+        if let Some(cached) = self.vars.cached_find_module(schema, name, obj_type) {
+            return Ok(cached);
+        }
+        find_module(self.conn, schema, name, obj_type)
+    }
+
+    pub fn find_rls_cached(&self, object_id: i64) -> Result<Vec<SecurityPolicyMeta>, SqlError> {
+        if let Some(cached) = self.vars.cached_rls_policies(object_id) {
+            return Ok(cached);
+        }
+        find_active_rls_policies(self.conn, object_id)
+    }
+
+    pub fn table_crypto_map_cached(
+        &self,
+        db_id: u32,
+        object_id: i64,
+    ) -> Result<HashMap<String, ColumnCryptoMeta>, SqlError> {
+        if let Some(cached) = self.vars.cached_table_crypto_map(object_id) {
+            return Ok(cached);
+        }
+        pockettsql_catalog::tde::load_table_column_crypto_map(self.conn, db_id, object_id)
+    }
+
+    pub fn find_temporal_meta_cached(
+        &self,
+        object_id: i64,
+    ) -> Result<Option<TemporalMeta>, SqlError> {
+        if let Some(cached) = self.vars.cached_temporal_meta(object_id) {
+            return Ok(cached);
+        }
+        pockettsql_catalog::find_temporal_meta(self.conn, object_id)
+    }
+
     pub fn resolve_synonym_target(&self, obj: &ObjectName) -> Result<Option<ObjectName>, SqlError> {
         let mut cur = obj.clone();
         let mut resolved_any = false;
@@ -156,10 +237,10 @@ impl<'a> BindContext<'a> {
                 break;
             }
             let schema = cur.schema_name().unwrap_or(self.default_schema);
-            let target_str = match find_synonym(self.conn, schema, tbl)? {
+            let target_str = match self.find_synonym_cached(schema, tbl)? {
                 Some(s) => Some(s),
                 None if cur.schema_name().is_none() && !schema.eq_ignore_ascii_case("dbo") => {
-                    find_synonym(self.conn, "dbo", tbl)?
+                    self.find_synonym_cached("dbo", tbl)?
                 }
                 None => None,
             };
@@ -247,7 +328,7 @@ impl<'a> BindContext<'a> {
             return Ok((sqlite_ident(view_name), cols, None));
         }
 
-        if let Some(tm) = find_table(self.conn, schema, table)? {
+        if let Some(tm) = self.find_table_cached(schema, table)? {
             let cols = tm.columns.clone();
             let sql_ref = sqlite_table_ref(&tm.physical_name);
             return Ok((sql_ref, cols, Some(tm)));
@@ -255,7 +336,7 @@ impl<'a> BindContext<'a> {
 
         // Fallback: if schema omitted, check dbo
         if obj.schema_name().is_none()
-            && let Some(tm) = find_table(self.conn, "dbo", table)?
+            && let Some(tm) = self.find_table_cached("dbo", table)?
         {
             let cols = tm.columns.clone();
             let sql_ref = sqlite_table_ref(&tm.physical_name);
@@ -858,7 +939,7 @@ fn collect_rls_predicates(
         if ctx.active_rls_objects.contains(&meta.object_id) {
             continue;
         }
-        let policies = find_active_rls_policies(ctx.conn, meta.object_id)?;
+        let policies = ctx.find_rls_cached(meta.object_id)?;
         if policies.is_empty() {
             continue;
         }
@@ -873,7 +954,7 @@ fn collect_rls_predicates(
             } else {
                 ("dbo", parts[0])
             };
-            if let Some(m) = find_module(ctx.conn, f_schema, f_name, Some("IF"))?
+            if let Some(m) = ctx.find_module_cached(f_schema, f_name, Some("IF"))?
                 && let Ok(batch) = pockettsql_parser::parse_batch(&m.definition)
                 && let Some(Stmt::CreateFunction(cf)) = batch.statements.first()
                 && let FunctionKind::InlineTable { query } = &cf.kind
@@ -913,14 +994,18 @@ fn lower_single_query_spec(
         scope.extend(part_scope);
     }
     let local_aliases: Vec<(String, TableMeta)> = ctx.table_aliases[aliases_start..].to_vec();
-    let db_id = pockettsql_catalog::tde::lookup_database_id(ctx.conn, &ctx.vars.current_database());
     let mut alias_crypto: HashMap<String, HashMap<String, ColumnCryptoMeta>> = HashMap::new();
-    for (alias_name, tmeta) in &local_aliases {
-        if let Ok(cmap) =
-            pockettsql_catalog::tde::load_table_column_crypto_map(ctx.conn, db_id, tmeta.object_id)
-            && !cmap.is_empty()
-        {
-            alias_crypto.insert(alias_name.to_ascii_lowercase(), cmap);
+    if !local_aliases.is_empty() {
+        let db_id = ctx
+            .vars
+            .cached_database_id()
+            .unwrap_or_else(|| pockettsql_catalog::tde::lookup_database_id(ctx.conn, &ctx.vars.current_database()));
+        for (alias_name, tmeta) in &local_aliases {
+            if let Ok(cmap) = ctx.table_crypto_map_cached(db_id, tmeta.object_id)
+                && !cmap.is_empty()
+            {
+                alias_crypto.insert(alias_name.to_ascii_lowercase(), cmap);
+            }
         }
     }
     let find_col_crypto = |qual: Option<&str>, phys_col: &str| -> Option<ColumnCryptoMeta> {
@@ -1362,9 +1447,9 @@ fn lower_table_ref(
                     {
                         let schema = name.schema_name().unwrap_or(ctx.default_schema);
                         let tbl = name.table_name();
-                        let tvf_opt = find_module(ctx.conn, schema, tbl, Some("IF"))?.or_else(|| {
+                        let tvf_opt = ctx.find_module_cached(schema, tbl, Some("IF"))?.or_else(|| {
                             if name.schema_name().is_none() {
-                                find_module(ctx.conn, "dbo", tbl, Some("IF")).ok().flatten()
+                                ctx.find_module_cached("dbo", tbl, Some("IF")).ok().flatten()
                             } else {
                                 None
                             }
@@ -1550,7 +1635,7 @@ fn lower_table_factor(
                     let temporal_opt = if system_time.is_some()
                         && let Some(meta) = &meta_opt
                     {
-                        pockettsql_catalog::find_temporal_meta(ctx.conn, meta.object_id)?
+                        ctx.find_temporal_meta_cached(meta.object_id)?
                     } else {
                         None
                     };
@@ -1615,9 +1700,9 @@ fn lower_table_factor(
                     let view_obj = ctx.resolve_synonym_target(name)?.unwrap_or_else(|| name.clone());
                     let schema = view_obj.schema_name().unwrap_or(ctx.default_schema);
                     let tbl = view_obj.table_name();
-                    let mod_opt = find_module(ctx.conn, schema, tbl, Some("V"))?.or_else(|| {
+                    let mod_opt = ctx.find_module_cached(schema, tbl, Some("V"))?.or_else(|| {
                         if view_obj.schema_name().is_none() {
-                            find_module(ctx.conn, "dbo", tbl, Some("V"))
+                            ctx.find_module_cached("dbo", tbl, Some("V"))
                                 .ok()
                                 .flatten()
                         } else {
@@ -2097,7 +2182,8 @@ fn lower_table_factor(
                         Some((s, t)) => (s.trim_matches(|c| c == '[' || c == ']'), t.trim_matches(|c| c == '[' || c == ']')),
                         None => ("dbo", tbl_display.trim_matches(|c| c == '[' || c == ']')),
                     };
-                    let meta = find_table(ctx.conn, sch, tbl_name)?
+                    let meta = ctx
+                        .find_table_cached(sch, tbl_name)?
                         .ok_or_else(|| SqlError::invalid_object(&tbl_display))?;
                     let oid = meta.object_id;
                     let ver_be = lower_expr(&args[1], ctx, outer_scope)?;
@@ -2196,7 +2282,8 @@ fn lower_table_factor(
                     let ci = &name.table_name()["FN_CDC_GET_ALL_CHANGES_".len()..];
                     let (ct_phys, _) = pockettsql_catalog::lookup_cdc_capture_instance(ctx.conn, ci)?
                         .ok_or_else(|| SqlError::invalid_object(&name.display()))?;
-                    let ct_meta = find_table(ctx.conn, "cdc", &format!("{ci}_CT"))?
+                    let ct_meta = ctx
+                        .find_table_cached("cdc", &format!("{ci}_CT"))?
                         .ok_or_else(|| SqlError::invalid_object(&name.display()))?;
                     let from_be = lower_expr(&args[0], ctx, outer_scope)?;
                     let to_be = lower_expr(&args[1], ctx, outer_scope)?;
@@ -2228,9 +2315,9 @@ fn lower_table_factor(
                 _ => {
                     let schema = name.schema_name().unwrap_or(ctx.default_schema);
                     let tbl = name.table_name();
-                    let tvf_opt = find_module(ctx.conn, schema, tbl, Some("IF"))?.or_else(|| {
+                    let tvf_opt = ctx.find_module_cached(schema, tbl, Some("IF"))?.or_else(|| {
                         if name.schema_name().is_none() {
-                            find_module(ctx.conn, "dbo", tbl, Some("IF")).ok().flatten()
+                            ctx.find_module_cached("dbo", tbl, Some("IF")).ok().flatten()
                         } else {
                             None
                         }
@@ -2454,9 +2541,8 @@ pub fn bind_insert(
     let meta = meta_opt
         .as_ref()
         .ok_or_else(|| SqlError::invalid_object(&stmt.table.display()))?;
-    let temporal_opt = pockettsql_catalog::find_temporal_meta(conn, meta.object_id)?;
-    let enc_cols = pockettsql_catalog::tde::load_table_column_crypto_map(conn, 0, meta.object_id)
-        .unwrap_or_default();
+    let temporal_opt = ctx.find_temporal_meta_cached(meta.object_id)?;
+    let enc_cols = ctx.table_crypto_map_cached(0, meta.object_id).unwrap_or_default();
 
     let mut omitted_defaults: Vec<Result<(String, String), String>> = Vec::new();
     let target_cols: Vec<ColumnCatalogMeta> = if stmt.columns.is_empty() {
@@ -2655,15 +2741,15 @@ fn extract_table_candidates(
 }
 
 fn find_view_def(
-    conn: &Connection,
+    ctx: &BindContext<'_>,
     obj: &ObjectName,
     default_schema: &str,
 ) -> Result<Option<CreateViewStmt>, SqlError> {
     let schema = obj.schema_name().unwrap_or(default_schema);
     let tbl = obj.table_name();
-    let mod_opt = find_module(conn, schema, tbl, Some("V"))?.or_else(|| {
+    let mod_opt = ctx.find_module_cached(schema, tbl, Some("V"))?.or_else(|| {
         if obj.schema_name().is_none() {
-            find_module(conn, "dbo", tbl, Some("V")).ok().flatten()
+            ctx.find_module_cached("dbo", tbl, Some("V")).ok().flatten()
         } else {
             None
         }
@@ -2869,7 +2955,7 @@ pub fn bind_update(
 
     // Check if target is an updatable single-table view
     if ctx.resolve_table_or_view(&stmt.target).is_err()
-        && let Some(cv) = find_view_def(conn, &stmt.target, ctx.default_schema)?
+        && let Some(cv) = find_view_def(&ctx, &stmt.target, ctx.default_schema)?
         && let SetExpr::Query(vq) = &cv.query.body
         && vq.from.len() == 1
         && vq.from[0].joins.is_empty()
@@ -2946,9 +3032,9 @@ pub fn bind_update(
     if stmt.from.is_empty() {
         let (phys, cols, meta_opt) = ctx.resolve_table_or_view(&stmt.target)?;
         let target_meta = meta_opt.ok_or_else(|| SqlError::invalid_object(&stmt.target.display()))?;
-        let enc_cols =
-            pockettsql_catalog::tde::load_table_column_crypto_map(conn, 0, target_meta.object_id)
-                .unwrap_or_default();
+        let enc_cols = ctx
+            .table_crypto_map_cached(0, target_meta.object_id)
+            .unwrap_or_default();
 
         let scope: Vec<ScopeColumn> = cols
             .iter()
@@ -3239,7 +3325,7 @@ pub fn bind_delete(
     let (cte_prefix, _) = lower_ctes_into_prefix(&stmt.ctes, None, &mut ctx)?;
 
     if ctx.resolve_table_or_view(&stmt.target).is_err()
-        && let Some(cv) = find_view_def(conn, &stmt.target, ctx.default_schema)?
+        && let Some(cv) = find_view_def(&ctx, &stmt.target, ctx.default_schema)?
         && let SetExpr::Query(vq) = &cv.query.body
         && vq.from.len() == 1
         && vq.from[0].joins.is_empty()

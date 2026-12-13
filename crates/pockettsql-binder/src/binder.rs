@@ -1655,6 +1655,146 @@ fn lower_table_factor(
                     }
                     Ok((sql, scope))
                 }
+                "CHANGETABLE" => {
+                    if args.len() < 2 {
+                        return Err(SqlError::syntax("CHANGETABLE requires (CHANGES table, sync_version).", 1));
+                    }
+                    let tbl_display = match &args[0] {
+                        Expr::String { value, .. } => value.clone(),
+                        _ => return Err(SqlError::syntax("Invalid CHANGETABLE table argument.", 1)),
+                    };
+                    let (sch, tbl_name) = match tbl_display.rsplit_once('.') {
+                        Some((s, t)) => (s.trim_matches(|c| c == '[' || c == ']'), t.trim_matches(|c| c == '[' || c == ']')),
+                        None => ("dbo", tbl_display.trim_matches(|c| c == '[' || c == ']')),
+                    };
+                    let meta = find_table(ctx.conn, sch, tbl_name)?
+                        .ok_or_else(|| SqlError::invalid_object(&tbl_display))?;
+                    let oid = meta.object_id;
+                    let ver_be = lower_expr(&args[1], ctx, outer_scope)?;
+                    let pk_cols: Vec<_> = meta.columns.iter().filter(|c| c.is_primary_key).collect();
+                    let mut pk_selects = Vec::with_capacity(pk_cols.len());
+                    let mut scope = vec![
+                        ScopeColumn {
+                            qualifier: Some(qual.clone()),
+                            display_name: "SYS_CHANGE_VERSION".into(),
+                            physical_name: "SYS_CHANGE_VERSION".into(),
+                            sql_type: SqlType::BigInt,
+                            nullable: false,
+                            is_identity: false,
+                            computed_sql: None,
+                        },
+                        ScopeColumn {
+                            qualifier: Some(qual.clone()),
+                            display_name: "SYS_CHANGE_CREATION_VERSION".into(),
+                            physical_name: "SYS_CHANGE_CREATION_VERSION".into(),
+                            sql_type: SqlType::BigInt,
+                            nullable: true,
+                            is_identity: false,
+                            computed_sql: None,
+                        },
+                        ScopeColumn {
+                            qualifier: Some(qual.clone()),
+                            display_name: "SYS_CHANGE_OPERATION".into(),
+                            physical_name: "SYS_CHANGE_OPERATION".into(),
+                            sql_type: SqlType::Char(1),
+                            nullable: false,
+                            is_identity: false,
+                            computed_sql: None,
+                        },
+                        ScopeColumn {
+                            qualifier: Some(qual.clone()),
+                            display_name: "SYS_CHANGE_COLUMNS".into(),
+                            physical_name: "SYS_CHANGE_COLUMNS".into(),
+                            sql_type: SqlType::VarBinary(Some(4100)),
+                            nullable: true,
+                            is_identity: false,
+                            computed_sql: None,
+                        },
+                        ScopeColumn {
+                            qualifier: Some(qual.clone()),
+                            display_name: "SYS_CHANGE_CONTEXT".into(),
+                            physical_name: "SYS_CHANGE_CONTEXT".into(),
+                            sql_type: SqlType::VarBinary(Some(128)),
+                            nullable: true,
+                            is_identity: false,
+                            computed_sql: None,
+                        },
+                    ];
+                    for c in &pk_cols {
+                        let esc_key = c.name.replace('\'', "''");
+                        let c_ident = sqlite_ident(&c.name);
+                        pk_selects.push(format!(", json_extract(c.pk_json, '$.{esc_key}') AS {c_ident}"));
+                        scope.push(ScopeColumn {
+                            qualifier: Some(qual.clone()),
+                            display_name: c.name.clone(),
+                            physical_name: c.name.clone(),
+                            sql_type: c.sql_type.clone(),
+                            nullable: false,
+                            is_identity: false,
+                            computed_sql: None,
+                        });
+                    }
+                    let ver_sql = &ver_be.sql;
+                    let q_ident = sqlite_ident(&qual);
+                    let sql = format!(
+                        "(SELECT \
+                            MAX(c.change_version) AS \"SYS_CHANGE_VERSION\", \
+                            MAX(c.creation_version) AS \"SYS_CHANGE_CREATION_VERSION\", \
+                            CASE \
+                                WHEN MAX(CASE WHEN c.operation = 'D' THEN c.change_seq ELSE -1 END) >= MAX(c.change_seq) THEN 'D' \
+                                WHEN MAX(CASE WHEN c.operation = 'I' THEN 1 ELSE 0 END) = 1 THEN 'I' \
+                                ELSE 'U' \
+                            END AS \"SYS_CHANGE_OPERATION\", \
+                            CAST((SELECT c2.changed_cols FROM __sys_ct_changes c2 WHERE c2.object_id = {oid} AND c2.change_seq = MAX(c.change_seq)) AS BLOB) AS \"SYS_CHANGE_COLUMNS\", \
+                            CAST(NULL AS BLOB) AS \"SYS_CHANGE_CONTEXT\" \
+                            {} \
+                          FROM __sys_ct_changes c \
+                          WHERE c.object_id = {oid} AND ({ver_sql} IS NULL OR c.change_version > ({ver_sql})) \
+                          GROUP BY c.pk_json \
+                          ORDER BY MAX(c.change_seq) ASC) AS {q_ident}",
+                        pk_selects.join("")
+                    );
+                    Ok((sql, scope))
+                }
+                s if s.starts_with("FN_CDC_GET_ALL_CHANGES_") => {
+                    if args.len() < 3 {
+                        return Err(SqlError::syntax(
+                            format!("{} requires (from_lsn, to_lsn, row_filter_option).", name.display()),
+                            1,
+                        ));
+                    }
+                    let ci = &name.table_name()["FN_CDC_GET_ALL_CHANGES_".len()..];
+                    let (ct_phys, _) = pockettsql_catalog::lookup_cdc_capture_instance(ctx.conn, ci)?
+                        .ok_or_else(|| SqlError::invalid_object(&name.display()))?;
+                    let ct_meta = find_table(ctx.conn, "cdc", &format!("{ci}_CT"))?
+                        .ok_or_else(|| SqlError::invalid_object(&name.display()))?;
+                    let from_be = lower_expr(&args[0], ctx, outer_scope)?;
+                    let to_be = lower_expr(&args[1], ctx, outer_scope)?;
+                    let opt_be = lower_expr(&args[2], ctx, outer_scope)?;
+                    let q_ident = sqlite_ident(&qual);
+                    let ct_ident = sqlite_ident(&ct_phys);
+                    let sql = format!(
+                        "(SELECT * FROM {ct_ident} \
+                          WHERE \"__$start_lsn\" >= ({}) AND \"__$start_lsn\" <= ({}) \
+                            AND (LOWER(COALESCE({}, 'all')) = 'all update old' OR \"__$operation\" != 3) \
+                          ORDER BY rowid ASC) AS {q_ident}",
+                        from_be.sql, to_be.sql, opt_be.sql
+                    );
+                    let scope = ct_meta
+                        .columns
+                        .iter()
+                        .map(|c| ScopeColumn {
+                            qualifier: Some(qual.clone()),
+                            display_name: c.name.clone(),
+                            physical_name: c.name.clone(),
+                            sql_type: c.sql_type.clone(),
+                            nullable: c.nullable,
+                            is_identity: false,
+                            computed_sql: None,
+                        })
+                        .collect();
+                    Ok((sql, scope))
+                }
                 _ => {
                     let schema = name.schema_name().unwrap_or(ctx.default_schema);
                     let tbl = name.table_name();

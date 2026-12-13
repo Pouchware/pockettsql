@@ -1583,6 +1583,34 @@ fn lower_function_call(
             sql_type: SqlType::NVarChar(Some(1)),
             nullable: true,
         },
+        "CHANGE_TRACKING_CURRENT_VERSION" => BoundExpr {
+            sql: "(SELECT CASE WHEN enabled = 1 THEN current_version ELSE NULL END FROM __sys_ct_state WHERE id = 1)".into(),
+            sql_type: SqlType::BigInt,
+            nullable: true,
+        },
+        "CHANGE_TRACKING_MIN_VALID_VERSION" => {
+            let oid_sql = arg_sqls.first().map(String::as_str).unwrap_or("0");
+            BoundExpr {
+                sql: format!("(SELECT min_valid_version FROM __sys_ct_tables WHERE object_id = ({oid_sql}))"),
+                sql_type: SqlType::BigInt,
+                nullable: true,
+            }
+        }
+        "FN_CDC_GET_MIN_LSN" => {
+            let ci_sql = arg_sqls.first().map(String::as_str).unwrap_or("''");
+            BoundExpr {
+                sql: format!(
+                    "COALESCE((SELECT start_lsn FROM __sys_cdc_tables WHERE capture_instance = ({ci_sql}) COLLATE SQL_Latin1_General_CP1_CI_AS), tsql_cdc_lsn(0))"
+                ),
+                sql_type: SqlType::Binary(10),
+                nullable: false,
+            }
+        }
+        "FN_CDC_GET_MAX_LSN" => BoundExpr {
+            sql: "tsql_cdc_lsn(COALESCE((SELECT lsn_seq FROM __sys_cdc_state WHERE id = 1), 0))".into(),
+            sql_type: SqlType::Binary(10),
+            nullable: false,
+        },
         "UPPER" | "LOWER" | "LTRIM" | "RTRIM" | "TRIM" => BoundExpr {
             sql: format!("{fn_upper}({})", arg_sqls.join(", ")),
             sql_type: arg_types

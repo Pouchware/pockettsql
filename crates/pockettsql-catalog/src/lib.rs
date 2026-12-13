@@ -1,10 +1,12 @@
 pub mod applock;
 pub mod broker;
+pub mod cdc_ct;
 pub mod fts;
 pub mod functions;
 pub mod hierarchy;
 pub mod instance;
 pub mod locks;
+pub mod replication;
 pub mod schema;
 pub mod spatial;
 pub mod tz;
@@ -13,11 +15,17 @@ pub mod xml;
 
 pub use applock::{AppLockRegistry, LockOwner};
 pub use broker::BrokerRegistry;
+pub use cdc_ct::{
+    cdc_disable_db, cdc_disable_table, cdc_enable_db, cdc_enable_table,
+    disable_table_change_tracking, enable_table_change_tracking, encode_lsn,
+    lookup_cdc_capture_instance, set_database_change_tracking,
+};
 pub use functions::{
     SequenceState, SessionRuntimeInfo, parse_datetime_any, register_sqlite_extensions,
 };
 pub use instance::{FileIoPolicy, Instance, StorageConfig, StorageMode, SyncMode};
 pub use locks::{IsolationLevel, LockKey, LockManager, LockMode, SnapshotManager};
+pub use replication::{ReplicationHook, WalArchiver, WalEntry, parse_stop_at_utc_ms};
 pub use writer::WriteCoordinator;
 pub use schema::{
     ColumnCatalogMeta, FullTextIndexMeta, ModuleMeta, ParamCatalogMeta, SecurityPolicyMeta,

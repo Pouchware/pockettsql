@@ -372,10 +372,24 @@ impl<'a> Parser<'a> {
                 _ => return Err(self.unexpected()),
             };
             let mut replace = false;
+            let mut stop_at = None;
             if self.eat_kw("WITH") {
                 while !self.is_stmt_end() && !self.is_eof() {
                     if self.eat_kw("REPLACE") {
                         replace = true;
+                        let _ = self.eat_tok(&TokenKind::Comma);
+                        continue;
+                    }
+                    if self.eat_kw("STOPAT") {
+                        self.expect_tok(&TokenKind::Eq)?;
+                        let val = match self.advance() {
+                            Some(Token {
+                                kind: TokenKind::StringLit { value, .. },
+                                ..
+                            }) => value.clone(),
+                            _ => return Err(self.unexpected()),
+                        };
+                        stop_at = Some(val);
                         let _ = self.eat_tok(&TokenKind::Comma);
                         continue;
                     }
@@ -386,6 +400,7 @@ impl<'a> Parser<'a> {
                 name,
                 disk_path,
                 replace,
+                stop_at,
             });
         }
         if self.eat_kw("RETURN") {
@@ -1561,25 +1576,37 @@ impl<'a> Parser<'a> {
             let fn_up = name.table_name().to_ascii_uppercase();
             let mut args = Vec::new();
             if !self.check_tok(&TokenKind::RParen) {
-                loop {
-                    if (fn_up == "CONTAINSTABLE" || fn_up == "FREETEXTTABLE") && args.len() == 1 {
-                        if self.eat_tok(&TokenKind::Star) {
-                            args.push(Expr::Ident("*".into()));
-                        } else if self.eat_tok(&TokenKind::LParen) {
-                            let cols = self.parse_ident_list()?;
-                            self.expect_tok(&TokenKind::RParen)?;
-                            args.push(Expr::String {
-                                value: format!("__COLS__:{}", cols.join(",")),
-                                is_unicode: false,
-                            });
+                if fn_up == "CHANGETABLE" && self.eat_kw("CHANGES") {
+                    let target = self.parse_object_name()?;
+                    self.expect_tok(&TokenKind::Comma)?;
+                    let ver_expr = self.parse_expr()?;
+                    args.push(Expr::String {
+                        value: target.display(),
+                        is_unicode: true,
+                    });
+                    args.push(ver_expr);
+                } else {
+                    loop {
+                        if (fn_up == "CONTAINSTABLE" || fn_up == "FREETEXTTABLE") && args.len() == 1
+                        {
+                            if self.eat_tok(&TokenKind::Star) {
+                                args.push(Expr::Ident("*".into()));
+                            } else if self.eat_tok(&TokenKind::LParen) {
+                                let cols = self.parse_ident_list()?;
+                                self.expect_tok(&TokenKind::RParen)?;
+                                args.push(Expr::String {
+                                    value: format!("__COLS__:{}", cols.join(",")),
+                                    is_unicode: false,
+                                });
+                            } else {
+                                args.push(self.parse_expr()?);
+                            }
                         } else {
                             args.push(self.parse_expr()?);
                         }
-                    } else {
-                        args.push(self.parse_expr()?);
-                    }
-                    if !self.eat_tok(&TokenKind::Comma) {
-                        break;
+                        if !self.eat_tok(&TokenKind::Comma) {
+                            break;
+                        }
                     }
                 }
             }
@@ -3396,6 +3423,26 @@ impl<'a> Parser<'a> {
                 enabled,
                 history_table,
             });
+        } else if self.eat_kw("ENABLE") {
+            self.expect_kw("CHANGE_TRACKING")?;
+            let mut track_columns_updated = false;
+            if self.eat_kw("WITH") {
+                self.expect_tok(&TokenKind::LParen)?;
+                if self.eat_kw("TRACK_COLUMNS_UPDATED") {
+                    self.expect_tok(&TokenKind::Eq)?;
+                    track_columns_updated = self.eat_kw("ON");
+                    if !track_columns_updated {
+                        self.expect_kw("OFF")?;
+                    }
+                }
+                self.expect_tok(&TokenKind::RParen)?;
+            }
+            actions.push(AlterTableAction::EnableChangeTracking {
+                track_columns_updated,
+            });
+        } else if self.eat_kw("DISABLE") {
+            self.expect_kw("CHANGE_TRACKING")?;
+            actions.push(AlterTableAction::DisableChangeTracking);
         } else {
             return Err(self.unexpected());
         }

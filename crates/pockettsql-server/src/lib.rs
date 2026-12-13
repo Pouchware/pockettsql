@@ -1,11 +1,14 @@
+pub mod replication;
+
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use pockettsql_catalog::{FileIoPolicy, Instance, StorageConfig};
+use pockettsql_catalog::{FileIoPolicy, Instance, ReplicationHook, StorageConfig};
 use pockettsql_engine::Engine;
+pub use replication::{ClusterConfig, ClusterNode, ClusterRole};
 use pockettsql_tds::{
     ConnectionLimits, DEFAULT_MAX_TDS_MESSAGE_BYTES, LoginRateLimiter, TlsPolicy,
     generate_self_signed_tls_config, handle_connection_with_limits, load_tls_config_from_pem,
@@ -43,6 +46,8 @@ pub struct ServerOptions {
     pub wal_checkpoint_interval: Option<Duration>,
     pub shutdown_timeout: Duration,
     pub slow_query_threshold_ms: u64,
+    pub wal_archive_dir: Option<PathBuf>,
+    pub cluster: Option<ClusterConfig>,
 }
 
 impl Default for ServerOptions {
@@ -67,6 +72,8 @@ impl Default for ServerOptions {
             wal_checkpoint_interval: None,
             shutdown_timeout: Duration::from_secs(15),
             slow_query_threshold_ms: 500,
+            wal_archive_dir: None,
+            cluster: None,
         }
     }
 }
@@ -103,8 +110,18 @@ pub async fn start_server_with_shutdown(
     };
     instance.set_storage_config(opts.storage_config);
     instance.set_file_io_policy(opts.file_io_policy);
+    instance.set_wal_archive_dir(opts.wal_archive_dir)
+        .map_err(|e| std::io::Error::other(e.message))?;
     instance.set_sa_password(opts.sa_password);
     instance.set_sql_version(opts.sql_version);
+    let cluster_node = if let Some(cluster_cfg) = opts.cluster {
+        let node = ClusterNode::start(cluster_cfg, Arc::clone(&instance), shutdown_rx.clone()).await?;
+        let hook: Arc<dyn ReplicationHook> = Arc::clone(&node) as Arc<dyn ReplicationHook>;
+        instance.set_replication_hook(Some(hook));
+        Some(node)
+    } else {
+        None
+    };
     let tls_config = match (opts.tls_cert, opts.tls_key) {
         (Some(cert_p), Some(key_p)) => {
             let cert = std::fs::read_to_string(cert_p)?;
@@ -170,6 +187,7 @@ pub async fn start_server_with_shutdown(
         let h_eng = Arc::clone(&engine);
         let h_down = Arc::clone(&shutting_down);
         let h_max_conns = opts.max_connections;
+        let h_cluster = cluster_node.clone();
         Some(tokio::spawn(async move {
             loop {
                 let Ok((mut sock, _)) = h_listener.accept().await else {
@@ -178,6 +196,7 @@ pub async fn start_server_with_shutdown(
                 let inst = Arc::clone(&h_inst);
                 let eng = Arc::clone(&h_eng);
                 let down = Arc::clone(&h_down);
+                let c_node = h_cluster.clone();
                 tokio::spawn(async move {
                     let mut buf = [0u8; 512];
                     let n = sock.read(&mut buf).await.unwrap_or(0);
@@ -190,9 +209,21 @@ pub async fn start_server_with_shutdown(
                         .map(|(_, n, _, _)| n)
                         .collect();
                     let (status_line, content_type, body) = if first_line.starts_with("GET /metrics") {
-                        let prom = eng
+                        let mut prom = eng
                             .metrics()
                             .render_prometheus(dbs.len(), inst.total_disk_bytes());
+                        if let Some(cn) = &c_node {
+                            prom.push_str(&format!(
+                                "# TYPE pockettsql_cluster_is_leader gauge\npockettsql_cluster_is_leader {}\n\
+                                 # TYPE pockettsql_cluster_term counter\npockettsql_cluster_term {}\n\
+                                 # TYPE pockettsql_cluster_leader_id gauge\npockettsql_cluster_leader_id {}\n\
+                                 # TYPE pockettsql_cluster_commit_index counter\npockettsql_cluster_commit_index {}\n",
+                                if cn.is_leader() { 1 } else { 0 },
+                                cn.current_term(),
+                                cn.leader_id().unwrap_or(0),
+                                cn.commit_index(),
+                            ));
+                        }
                         ("HTTP/1.1 200 OK", "text/plain; version=0.0.4; charset=utf-8", prom)
                     } else if first_line.starts_with("GET /readyz") {
                         let ready = !down.load(Ordering::Relaxed);
@@ -207,7 +238,7 @@ pub async fn start_server_with_shutdown(
                         let m = eng.metrics();
                         let json = serde_json::json!({
                             "status": if down.load(Ordering::Relaxed) { "draining" } else { "ok" },
-                            "version": "0.25.0",
+                            "version": "0.28.0",
                             "sql_version": inst.sql_version().product_version(),
                             "uptime_seconds": m.started_at.elapsed().as_secs(),
                             "databases": dbs,
@@ -215,6 +246,10 @@ pub async fn start_server_with_shutdown(
                             "max_connections": h_max_conns,
                             "total_queries": m.total_queries.load(Ordering::Relaxed),
                             "total_errors": m.total_errors.load(Ordering::Relaxed),
+                            "cluster_is_leader": c_node.as_ref().map(|c| c.is_leader()),
+                            "cluster_term": c_node.as_ref().map(|c| c.current_term()),
+                            "cluster_leader_id": c_node.as_ref().and_then(|c| c.leader_id()),
+                            "cluster_commit_index": c_node.as_ref().map(|c| c.commit_index()),
                         })
                         .to_string();
                         ("HTTP/1.1 200 OK", "application/json", json)

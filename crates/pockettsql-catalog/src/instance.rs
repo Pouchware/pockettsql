@@ -18,6 +18,7 @@ use crate::applock::AppLockRegistry;
 use crate::broker::BrokerRegistry;
 use crate::functions::{SequenceState, SessionRuntimeInfo, register_sqlite_extensions};
 use crate::locks::{LockManager, SnapshotManager};
+use crate::replication::{ReplicationHook, WalArchiver};
 use crate::schema::{ensure_schema, initialize_db_catalog, initialize_msdb_agent_tables, sync_databases_cache};
 use crate::writer::WriteCoordinator;
 
@@ -89,6 +90,8 @@ pub struct Instance {
     pub write_coordinator: Arc<WriteCoordinator>,
     pub lock_manager: LockManager,
     pub snapshot_manager: SnapshotManager,
+    wal_archiver: RwLock<Arc<WalArchiver>>,
+    replication_hook: RwLock<Option<Arc<dyn ReplicationHook>>>,
 }
 
 impl Instance {
@@ -110,6 +113,8 @@ impl Instance {
             write_coordinator: Arc::new(WriteCoordinator::new()),
             lock_manager: LockManager::new(),
             snapshot_manager: SnapshotManager::new(),
+            wal_archiver: RwLock::new(Arc::new(WalArchiver::new(None)?)),
+            replication_hook: RwLock::new(None),
         });
         inst.bootstrap()?;
         Ok(inst)
@@ -135,9 +140,29 @@ impl Instance {
             write_coordinator: Arc::new(WriteCoordinator::new()),
             lock_manager: LockManager::new(),
             snapshot_manager: SnapshotManager::new(),
+            wal_archiver: RwLock::new(Arc::new(WalArchiver::new(None)?)),
+            replication_hook: RwLock::new(None),
         });
         inst.bootstrap()?;
         Ok(inst)
+    }
+
+    pub fn set_wal_archive_dir(&self, dir: Option<PathBuf>) -> Result<(), SqlError> {
+        let archiver = Arc::new(WalArchiver::new(dir)?);
+        *self.wal_archiver.write() = archiver;
+        Ok(())
+    }
+
+    pub fn wal_archiver(&self) -> Arc<WalArchiver> {
+        Arc::clone(&self.wal_archiver.read())
+    }
+
+    pub fn set_replication_hook(&self, hook: Option<Arc<dyn ReplicationHook>>) {
+        *self.replication_hook.write() = hook;
+    }
+
+    pub fn replication_hook(&self) -> Option<Arc<dyn ReplicationHook>> {
+        self.replication_hook.read().clone()
     }
 
     pub fn set_sa_password(&self, password: Option<String>) {
@@ -856,6 +881,12 @@ impl Instance {
         let dest_str = dest.to_string_lossy().into_owned();
         let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(canonical.clone(), "sa")));
         let conn = self.open_raw_db(&canonical, rt)?;
+        let backup_ts_ms = chrono::Utc::now().timestamp_millis();
+        conn.execute(
+            "INSERT OR REPLACE INTO __sys_backup_meta (id, backup_ts_utc_ms) VALUES (1, ?1)",
+            params![backup_ts_ms],
+        )
+        .map_err(|e| SqlError::internal(format!("Backup metadata update failed: {e}")))?;
         conn.execute("VACUUM INTO ?1", params![dest_str])
             .map_err(|e| SqlError::internal(format!("Backup failed: {e}")))?;
         Ok(())
@@ -867,6 +898,16 @@ impl Instance {
         src_path: &str,
         replace: bool,
     ) -> Result<(), SqlError> {
+        let _ = self.restore_database_with_ts(db_name, src_path, replace)?;
+        Ok(())
+    }
+
+    pub fn restore_database_with_ts(
+        &self,
+        db_name: &str,
+        src_path: &str,
+        replace: bool,
+    ) -> Result<i64, SqlError> {
         if matches!(
             db_name.to_ascii_lowercase().as_str(),
             "master" | "tempdb" | "model" | "msdb"
@@ -935,12 +976,19 @@ impl Instance {
                 .run_to_completion(256, Duration::from_millis(5), None)
                 .map_err(|e| SqlError::internal(format!("Restore copy failed: {e}")))?;
         }
+        let backup_ts_ms: i64 = dst_conn
+            .query_row(
+                "SELECT COALESCE((SELECT backup_ts_utc_ms FROM __sys_backup_meta WHERE id = 1), 0)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
         let key = canonical.to_ascii_lowercase();
         let ver = self.db_catalog_version.fetch_add(1, Ordering::AcqRel) + 1;
         let dbs = self.list_databases()?;
         sync_databases_cache(&dst_conn, &dbs)?;
         self.initialized_dbs.lock().insert(key, ver);
-        Ok(())
+        Ok(backup_ts_ms)
     }
 
     pub fn checkpoint_all_dbs(&self) -> usize {

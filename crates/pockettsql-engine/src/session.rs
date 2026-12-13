@@ -109,6 +109,9 @@ pub struct Session {
     tx_snapshot_ver: Option<u64>,
     tx_touched_rows: Vec<(i64, String)>,
     tx_has_writes: bool,
+    archiving_suppressed: bool,
+    replication_suppressed: bool,
+    pending_wal_batches: Vec<(String, String)>,
 }
 
 impl Session {
@@ -196,7 +199,15 @@ impl Session {
             tx_snapshot_ver: None,
             tx_touched_rows: Vec::new(),
             tx_has_writes: false,
+            archiving_suppressed: false,
+            replication_suppressed: false,
+            pending_wal_batches: Vec::new(),
         })
+    }
+
+    pub fn set_replay_mode(&mut self, enabled: bool) {
+        self.archiving_suppressed = enabled;
+        self.replication_suppressed = enabled;
     }
 
     fn parse_cached(&self, sql: &str) -> Result<Arc<Vec<Batch>>, SqlError> {
@@ -544,6 +555,13 @@ impl Session {
                 .app_locks
                 .release_all_for_owner(LockOwner::Transaction(self.session_id));
             self.instance.lock_manager.release_all(self.session_id);
+            if !self.pending_wal_batches.is_empty() {
+                let mut pending = std::mem::take(&mut self.pending_wal_batches);
+                pending.push((self.current_db(), "COMMIT TRANSACTION;".to_string()));
+                for (db, q) in pending {
+                    self.publish_write(&db, &q)?;
+                }
+            }
         } else {
             self.conn
                 .execute_batch(&format!("RELEASE SAVEPOINT sp_{}", self.trancount))
@@ -572,10 +590,23 @@ impl Session {
         self.tx_has_writes = false;
         self.tx_touched_rows.clear();
         self.tx_snapshot_ver = None;
+        self.pending_wal_batches.clear();
         self.instance
             .app_locks
             .release_all_for_owner(LockOwner::Transaction(self.session_id));
         self.instance.lock_manager.release_all(self.session_id);
+        Ok(())
+    }
+
+    fn publish_write(&self, db: &str, sql: &str) -> Result<(), SqlError> {
+        if !self.archiving_suppressed {
+            self.instance.wal_archiver().append(db, sql)?;
+        }
+        if !self.replication_suppressed
+            && let Some(hook) = self.instance.replication_hook()
+        {
+            hook.replicate_write(db, sql)?;
+        }
         Ok(())
     }
 
@@ -590,6 +621,25 @@ impl Session {
                 return Err(e);
             }
         };
+        let has_write = batches_contain_write(&batches);
+        if has_write
+            && !self.replication_suppressed
+            && let Some(hook) = self.instance.replication_hook()
+            && !hook.is_leader()
+        {
+            let err = SqlError::new(
+                3906,
+                16,
+                1,
+                format!(
+                    "Failed to update database \"{}\" because the database is read-only.",
+                    self.current_db()
+                ),
+            );
+            self.metrics.record_error(err.number);
+            return Err(err);
+        }
+        let db_at_start = self.current_db();
         let mut outputs = Vec::new();
         for batch in batches.iter() {
             let mut batch_vars = HashMap::new();
@@ -621,6 +671,15 @@ impl Session {
                     self.metrics.record_query_duration_us(started.elapsed().as_micros() as u64);
                     return Err(e);
                 }
+            }
+        }
+        if has_write {
+            if self.trancount > 0 {
+                if !self.archiving_suppressed || !self.replication_suppressed {
+                    self.pending_wal_batches.push((db_at_start, sql.to_string()));
+                }
+            } else {
+                self.publish_write(&db_at_start, sql)?;
             }
         }
         let elapsed_us = started.elapsed().as_micros() as u64;
@@ -802,6 +861,67 @@ impl Session {
                 }
                 "SP_HELP_JOB" | "DBO.SP_HELP_JOB" | "MSDB.DBO.SP_HELP_JOB" => {
                     self.run_sp_help_job(&call.params, &mut outputs)?;
+                }
+                "SP_CDC_ENABLE_DB" | "SYS.SP_CDC_ENABLE_DB" | "DBO.SP_CDC_ENABLE_DB" => {
+                    pockettsql_catalog::cdc_enable_db(&self.conn)?;
+                }
+                "SP_CDC_DISABLE_DB" | "SYS.SP_CDC_DISABLE_DB" | "DBO.SP_CDC_DISABLE_DB" => {
+                    pockettsql_catalog::cdc_disable_db(&self.conn)?;
+                }
+                "SP_CDC_ENABLE_TABLE"
+                | "SYS.SP_CDC_ENABLE_TABLE"
+                | "DBO.SP_CDC_ENABLE_TABLE" => {
+                    let schema = find_param(&call.params, "source_schema", 0)
+                        .map(|p| p.value.to_display_string())
+                        .unwrap_or_else(|| "dbo".into());
+                    let table = find_param(&call.params, "source_name", 1)
+                        .ok_or_else(|| SqlError::syntax("sp_cdc_enable_table requires @source_name.", 1))?
+                        .value
+                        .to_display_string();
+                    let role = find_param(&call.params, "role_name", 2)
+                        .map(|p| {
+                            if p.value.is_null() {
+                                String::new()
+                            } else {
+                                p.value.to_display_string()
+                            }
+                        })
+                        .unwrap_or_default();
+                    let capture_instance = find_param(&call.params, "capture_instance", 3)
+                        .and_then(|p| {
+                            if p.value.is_null() {
+                                None
+                            } else {
+                                Some(p.value.to_display_string())
+                            }
+                        });
+                    let supports_net_changes = find_param(&call.params, "supports_net_changes", 4)
+                        .and_then(|p| p.value.as_i64().ok().flatten())
+                        .map(|v| v != 0)
+                        .unwrap_or(false);
+                    pockettsql_catalog::cdc_enable_table(
+                        &self.conn,
+                        &schema,
+                        &table,
+                        &role,
+                        capture_instance.as_deref(),
+                        supports_net_changes,
+                    )?;
+                }
+                "SP_CDC_DISABLE_TABLE"
+                | "SYS.SP_CDC_DISABLE_TABLE"
+                | "DBO.SP_CDC_DISABLE_TABLE" => {
+                    let schema = find_param(&call.params, "source_schema", 0)
+                        .map(|p| p.value.to_display_string())
+                        .unwrap_or_else(|| "dbo".into());
+                    let table = find_param(&call.params, "source_name", 1)
+                        .ok_or_else(|| SqlError::syntax("sp_cdc_disable_table requires @source_name.", 1))?
+                        .value
+                        .to_display_string();
+                    let ci = find_param(&call.params, "capture_instance", 2)
+                        .map(|p| p.value.to_display_string())
+                        .unwrap_or_else(|| format!("{schema}_{table}"));
+                    pockettsql_catalog::cdc_disable_table(&self.conn, &schema, &table, &ci)?;
                 }
                 _other => {
                     let (schema_opt, proc_name) = split_two_part_name(&call.proc_name);
@@ -1084,7 +1204,7 @@ impl Session {
                 compatibility_level,
                 allow_snapshot_isolation,
                 read_committed_snapshot,
-                change_tracking: _,
+                change_tracking,
                 encryption: _,
             } => {
                 let target_db = if name.eq_ignore_ascii_case("CURRENT") {
@@ -1105,6 +1225,16 @@ impl Session {
                         *allow_snapshot_isolation,
                         *read_committed_snapshot,
                     )?;
+                }
+                if let Some(ct_enabled) = change_tracking {
+                    if target_db.eq_ignore_ascii_case(&self.current_db()) {
+                        pockettsql_catalog::set_database_change_tracking(&self.conn, *ct_enabled)?;
+                    } else {
+                        let (_, target_conn) = self
+                            .instance
+                            .open_database_connection(&target_db, Arc::clone(&self.runtime))?;
+                        pockettsql_catalog::set_database_change_tracking(&target_conn, *ct_enabled)?;
+                    }
                 }
                 outputs.push(ExecOutput::RowCount {
                     count: 0,
@@ -1486,8 +1616,42 @@ impl Session {
                 name,
                 disk_path,
                 replace,
+                stop_at,
             } => {
-                self.instance.restore_database(name, disk_path, *replace)?;
+                let backup_ts_ms = self
+                    .instance
+                    .restore_database_with_ts(name, disk_path, *replace)?;
+                if let Some(stop_str) = stop_at {
+                    let stop_ms = pockettsql_catalog::parse_stop_at_utc_ms(stop_str)?;
+                    let canonical = self
+                        .instance
+                        .resolve_database_name(name)?
+                        .unwrap_or_else(|| name.clone());
+                    let entries = self
+                        .instance
+                        .wal_archiver()
+                        .entries_between(&canonical, backup_ts_ms, stop_ms)?;
+                    if !entries.is_empty() {
+                        let mut replay = Session::new_with_shared(
+                            Arc::clone(&self.instance),
+                            0,
+                            &canonical,
+                            "sa",
+                            Arc::clone(&self.metrics),
+                            Arc::clone(&self.parse_cache),
+                        )?;
+                        replay.set_replay_mode(true);
+                        for entry in entries {
+                            replay.execute_batch(&entry.sql)?;
+                        }
+                    }
+                    if self.current_db().eq_ignore_ascii_case(&canonical) {
+                        let (_, new_conn) = self
+                            .instance
+                            .open_database_connection(&canonical, Arc::clone(&self.runtime))?;
+                        self.conn = new_conn;
+                    }
+                }
                 outputs.push(ExecOutput::Message(format!(
                     "RESTORE DATABASE successfully processed database '{name}' from '{disk_path}'."
                 )));
@@ -6509,4 +6673,77 @@ fn extract_dup_key_hint(bound: &pockettsql_binder::BoundWrite, key_cols: &[Strin
         }
     }
     String::new()
+}
+
+fn batches_contain_write(batches: &[Batch]) -> bool {
+    batches
+        .iter()
+        .any(|b| b.statements.iter().any(stmt_contains_write))
+}
+
+fn stmt_contains_write(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Select(_)
+        | Stmt::UseDatabase { .. }
+        | Stmt::Declare(_)
+        | Stmt::DeclareTable { .. }
+        | Stmt::SetVar { .. }
+        | Stmt::SelectAssign(_)
+        | Stmt::SetOption(_)
+        | Stmt::DeclareCursor { .. }
+        | Stmt::OpenCursor { .. }
+        | Stmt::FetchCursor { .. }
+        | Stmt::CloseCursor { .. }
+        | Stmt::DeallocateCursor { .. }
+        | Stmt::BeginTran { .. }
+        | Stmt::CommitTran { .. }
+        | Stmt::RollbackTran { .. }
+        | Stmt::SaveTran { .. }
+        | Stmt::Return(_)
+        | Stmt::Print(_)
+        | Stmt::Throw(_)
+        | Stmt::RaisError { .. }
+        | Stmt::WaitForDelay(_)
+        | Stmt::Label(_)
+        | Stmt::Goto(_)
+        | Stmt::Break
+        | Stmt::Continue
+        | Stmt::ExecuteAsUser(_)
+        | Stmt::Revert
+        | Stmt::XmlModifyVar { .. }
+        | Stmt::BackupDatabase { .. } => false,
+        Stmt::Exec(ex) => {
+            let p = ex.proc_name.table_name().to_ascii_uppercase();
+            !matches!(
+                p.as_str(),
+                "SP_HELP"
+                    | "SP_HELPTEXT"
+                    | "SP_TABLES"
+                    | "SP_COLUMNS"
+                    | "SP_PKEYS"
+                    | "SP_FKEYS"
+                    | "SP_SPACEUSED"
+                    | "SP_WHO"
+                    | "SP_WHO2"
+                    | "SP_HELP_JOB"
+                    | "SP_DESCRIBE_FIRST_RESULT_SET"
+                    | "SP_DESCRIBE_UNDECLARED_PARAMETERS"
+            )
+        }
+        Stmt::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            stmt_contains_write(then_branch)
+                || else_branch.as_deref().is_some_and(stmt_contains_write)
+        }
+        Stmt::While { body, .. } => stmt_contains_write(body),
+        Stmt::BeginEnd(list) => list.iter().any(stmt_contains_write),
+        Stmt::TryCatch {
+            try_body,
+            catch_body,
+        } => try_body.iter().any(stmt_contains_write) || catch_body.iter().any(stmt_contains_write),
+        _ => true,
+    }
 }

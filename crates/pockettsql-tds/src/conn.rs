@@ -28,7 +28,7 @@ use crate::tls::TdsStream;
 use crate::tokens::{
     encode_colmetadata_ext, encode_done, encode_envchange_bytes, encode_envchange_str, encode_error,
     encode_featureextack_with, encode_fedauthinfo, encode_info, encode_loginack_with_version,
-    encode_return_status, encode_return_value, encode_row,
+    encode_return_status, encode_return_value_with_max_body, encode_row_with_max_body,
 };
 
 const DEFAULT_COLLATION_BYTES: [u8; 5] = [0x09, 0x04, 0xD0, 0x00, 0x34];
@@ -637,6 +637,7 @@ pub async fn handle_connection_with_limits(
         };
 
         let spid = session.session_id as u16;
+        let max_body = max_packet_size.saturating_sub(PacketHeader::SIZE).max(512);
         let can_reset = (pkt_status & 0x18) == 0
             || session.can_reset_connection_inline((pkt_status & 0x10) != 0);
         let can_base_inline = allow_inline_runtime
@@ -671,7 +672,7 @@ pub async fn handle_connection_with_limits(
                                     })
                                     .sum();
                                 if total_rows <= 64 || !resp_buf.is_empty() {
-                                    encode_outputs(&mut resp_buf, &outputs, false, client_ce);
+                                    encode_outputs(&mut resp_buf, &outputs, false, client_ce, max_body);
                                     write_tds_message_buf(
                                         &mut stream,
                                         PacketType::TabularResult,
@@ -720,7 +721,7 @@ pub async fn handle_connection_with_limits(
                     &metrics_ref,
                     client_ce,
                     &mut pkt_scratch,
-                    move |s| execute_tds_request_outcome(s, pkt_type, pkt_status, payload, client_ce),
+                    move |s| execute_tds_request_outcome(s, pkt_type, pkt_status, payload, client_ce, max_body),
                 )
                 .await?
                 {
@@ -766,7 +767,7 @@ pub async fn handle_connection_with_limits(
                                         })
                                         .sum();
                                     if total_rows <= 64 || !resp_buf.is_empty() {
-                                        encode_outputs(&mut resp_buf, &outputs, true, client_ce);
+                                        encode_outputs(&mut resp_buf, &outputs, true, client_ce, max_body);
                                         write_tds_message_buf(
                                             &mut stream,
                                             PacketType::TabularResult,
@@ -816,7 +817,7 @@ pub async fn handle_connection_with_limits(
                     &metrics_ref,
                     client_ce,
                     &mut pkt_scratch,
-                    move |s| execute_tds_request_outcome(s, pkt_type, pkt_status, payload, client_ce),
+                    move |s| execute_tds_request_outcome(s, pkt_type, pkt_status, payload, client_ce, max_body),
                 )
                 .await?
                 {
@@ -835,7 +836,7 @@ pub async fn handle_connection_with_limits(
                     &metrics_ref,
                     client_ce,
                     &mut pkt_scratch,
-                    move |s| execute_tds_request_outcome(s, pkt_type, pkt_status, payload, client_ce),
+                    move |s| execute_tds_request_outcome(s, pkt_type, pkt_status, payload, client_ce, max_body),
                 )
                 .await?
                 {
@@ -844,7 +845,7 @@ pub async fn handle_connection_with_limits(
                 };
             }
             PacketType::TransactionManager | PacketType::Attention => {
-                let resp = execute_tds_request(&mut session, pkt_type, pkt_status, payload, client_ce);
+                let resp = execute_tds_request(&mut session, pkt_type, pkt_status, payload, client_ce, max_body);
                 write_tds_message_buf(
                     &mut stream,
                     PacketType::TabularResult,
@@ -871,12 +872,13 @@ fn execute_tds_request_outcome(
     pkt_status: u8,
     payload: Vec<u8>,
     client_ce: bool,
+    max_body: usize,
 ) -> TdsWorkOutcome {
     match pkt_type {
         PacketType::SqlBatch => {
             if (pkt_status & 0x18) != 0 {
                 return TdsWorkOutcome::Raw(execute_tds_request(
-                    s, pkt_type, pkt_status, payload, client_ce,
+                    s, pkt_type, pkt_status, payload, client_ce, max_body,
                 ));
             }
             let body = skip_all_headers(&payload);
@@ -898,7 +900,7 @@ fn execute_tds_request_outcome(
         PacketType::Rpc => {
             if (pkt_status & 0x18) != 0 {
                 return TdsWorkOutcome::Raw(execute_tds_request(
-                    s, pkt_type, pkt_status, payload, client_ce,
+                    s, pkt_type, pkt_status, payload, client_ce, max_body,
                 ));
             }
             let body = skip_all_headers(&payload);
@@ -926,7 +928,7 @@ fn execute_tds_request_outcome(
                 }
             }
         }
-        _ => TdsWorkOutcome::Raw(execute_tds_request(s, pkt_type, pkt_status, payload, client_ce)),
+        _ => TdsWorkOutcome::Raw(execute_tds_request(s, pkt_type, pkt_status, payload, client_ce, max_body)),
     }
 }
 
@@ -938,6 +940,7 @@ async fn write_outputs_streamed<W: tokio::io::AsyncWrite + Unpin>(
     is_rpc: bool,
     client_ce: bool,
 ) -> std::io::Result<()> {
+    let max_body = max_packet_size.saturating_sub(PacketHeader::SIZE).max(512);
     let mut sw = TdsStreamWriter::new(writer, PacketType::TabularResult, spid, max_packet_size);
     let mut any_done = false;
     let stmt_done_token = if is_rpc { 0xFF } else { 0xFD };
@@ -954,7 +957,7 @@ async fn write_outputs_streamed<W: tokio::io::AsyncWrite + Unpin>(
                 encode_colmetadata_ext(sw.buffer_mut(), &rs.columns, client_ce);
                 sw.flush_full_packets().await?;
                 for row in &rs.rows {
-                    encode_row(sw.buffer_mut(), &rs.columns, row);
+                    encode_row_with_max_body(sw.buffer_mut(), &rs.columns, row, max_body);
                     if sw.buffer_mut().len() > max_packet_size {
                         sw.flush_full_packets().await?;
                     }
@@ -1027,7 +1030,7 @@ async fn write_outputs_streamed<W: tokio::io::AsyncWrite + Unpin>(
         }
         for (name, ty, val) in ret_vals {
             if !name.eq_ignore_ascii_case("RETURN_VALUE") {
-                encode_return_value(sw.buffer_mut(), name, ty, val);
+                encode_return_value_with_max_body(sw.buffer_mut(), name, ty, val, max_body);
             }
         }
         encode_done(
@@ -1052,6 +1055,7 @@ fn execute_tds_request(
     pkt_status: u8,
     payload: Vec<u8>,
     client_ce: bool,
+    max_body: usize,
 ) -> Vec<u8> {
     let mut resp = Vec::new();
     match pkt_type {
@@ -1066,7 +1070,7 @@ fn execute_tds_request(
             let sql = decode_utf16le(body);
             debug!(spid = s.session_id, sql = %sql, "TDS SQL_BATCH");
             match s.execute_batch(&sql) {
-                Ok(outputs) => encode_outputs(&mut resp, &outputs, false, client_ce),
+                Ok(outputs) => encode_outputs(&mut resp, &outputs, false, client_ce, max_body),
                 Err(err) => {
                     encode_error(&mut resp, &err);
                     encode_done(&mut resp, 0xFD, 0x0002, 0x0000, 0);
@@ -1085,7 +1089,7 @@ fn execute_tds_request(
                 Ok(call) => {
                     debug!(spid = s.session_id, proc_name = %call.proc_name, proc_id = ?call.proc_id, "TDS RPC");
                     match s.execute_rpc(call) {
-                        Ok(outputs) => encode_outputs(&mut resp, &outputs, true, client_ce),
+                        Ok(outputs) => encode_outputs(&mut resp, &outputs, true, client_ce, max_body),
                         Err(err) => {
                             encode_error(&mut resp, &err);
                             encode_done(&mut resp, 0xFE, 0x0002, 0x00E0, 0);
@@ -1335,6 +1339,7 @@ async fn handle_mars_connection(
             }
 
             let mut sent_data = false;
+            let max_body = max_packet_size.saturating_sub(PacketHeader::SIZE).max(512);
             for (pkt_type, pkt_status, tds_payload) in completed_requests {
                 let Some(sess) = session.take() else {
                     return Ok(());
@@ -1343,7 +1348,7 @@ async fn handle_mars_connection(
                 let (next_sess, resp_bytes) = tokio::task::spawn_blocking(move || {
                     let mut s = sess;
                     let bytes =
-                        execute_tds_request(&mut s, pkt_type, pkt_status, tds_payload, client_ce);
+                        execute_tds_request(&mut s, pkt_type, pkt_status, tds_payload, client_ce, max_body);
                     (s, bytes)
                 })
                 .await
@@ -1381,7 +1386,13 @@ async fn handle_mars_connection(
     Ok(())
 }
 
-fn encode_outputs(buf: &mut Vec<u8>, outputs: &[ExecOutput], is_rpc: bool, client_ce: bool) {
+fn encode_outputs(
+    buf: &mut Vec<u8>,
+    outputs: &[ExecOutput],
+    is_rpc: bool,
+    client_ce: bool,
+    max_body: usize,
+) {
     let mut any_done = false;
     // Inside an RPC, individual statement results terminate with DONEINPROC (0xFF)
     // and the overall RPC terminates with DONEPROC (0xFE). Drivers such as tedious/node-mssql
@@ -1400,7 +1411,7 @@ fn encode_outputs(buf: &mut Vec<u8>, outputs: &[ExecOutput], is_rpc: bool, clien
             ExecOutput::ResultSet(rs) => {
                 encode_colmetadata_ext(buf, &rs.columns, client_ce);
                 for row in &rs.rows {
-                    encode_row(buf, &rs.columns, row);
+                    encode_row_with_max_body(buf, &rs.columns, row, max_body);
                 }
                 // If no explicit RowCount follows immediately, emit DONE/DONEINPROC here
                 if !matches!(outputs.get(idx + 1), Some(ExecOutput::RowCount { .. })) {
@@ -1461,7 +1472,7 @@ fn encode_outputs(buf: &mut Vec<u8>, outputs: &[ExecOutput], is_rpc: bool, clien
         }
         for (name, ty, val) in ret_vals {
             if !name.eq_ignore_ascii_case("RETURN_VALUE") {
-                encode_return_value(buf, name, ty, val);
+                encode_return_value_with_max_body(buf, name, ty, val, max_body);
             }
         }
         encode_done(buf, if is_rpc { 0xFE } else { 0xFD }, 0x0000, 0x00E0, 0);

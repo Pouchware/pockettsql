@@ -352,13 +352,24 @@ fn write_type_info_with_collation(buf: &mut Vec<u8>, ty: &SqlType, collation: [u
     }
 }
 
+pub const DEFAULT_TDS_MAX_BODY: usize = 4088;
+
 pub fn encode_row(buf: &mut Vec<u8>, cols: &[ColumnMeta], values: &[SqlValue]) {
+    encode_row_with_max_body(buf, cols, values, DEFAULT_TDS_MAX_BODY);
+}
+
+pub fn encode_row_with_max_body(
+    buf: &mut Vec<u8>,
+    cols: &[ColumnMeta],
+    values: &[SqlValue],
+    max_body: usize,
+) {
     buf.push(0xD1); // ROW token
     for (col, val) in cols.iter().zip(values.iter()) {
         if col.crypto_meta.is_some() {
-            write_type_value(buf, &SqlType::VarBinary(Some(8000)), val);
+            write_type_value_with_max_body(buf, &SqlType::VarBinary(Some(8000)), val, max_body);
         } else {
-            write_type_value(buf, &col.sql_type, val);
+            write_type_value_with_max_body(buf, &col.sql_type, val, max_body);
         }
     }
 }
@@ -369,6 +380,16 @@ pub fn encode_return_status(buf: &mut Vec<u8>, status: i32) {
 }
 
 pub fn encode_return_value(buf: &mut Vec<u8>, name: &str, ty: &SqlType, val: &SqlValue) {
+    encode_return_value_with_max_body(buf, name, ty, val, DEFAULT_TDS_MAX_BODY);
+}
+
+pub fn encode_return_value_with_max_body(
+    buf: &mut Vec<u8>,
+    name: &str,
+    ty: &SqlType,
+    val: &SqlValue,
+    max_body: usize,
+) {
     buf.push(0xAC); // RETURNVALUE
     buf.extend_from_slice(&0_u16.to_le_bytes()); // ParamOrdinal
     write_b_varchar(buf, name);
@@ -376,10 +397,19 @@ pub fn encode_return_value(buf: &mut Vec<u8>, name: &str, ty: &SqlType, val: &Sq
     buf.extend_from_slice(&0_u32.to_le_bytes()); // UserType
     buf.extend_from_slice(&0x0001_u16.to_le_bytes()); // Flags (nullable)
     write_type_info(buf, ty);
-    write_type_value(buf, ty, val);
+    write_type_value_with_max_body(buf, ty, val, max_body);
 }
 
 pub fn write_type_value(buf: &mut Vec<u8>, ty: &SqlType, val: &SqlValue) {
+    write_type_value_with_max_body(buf, ty, val, DEFAULT_TDS_MAX_BODY);
+}
+
+pub fn write_type_value_with_max_body(
+    buf: &mut Vec<u8>,
+    ty: &SqlType,
+    val: &SqlValue,
+    max_body: usize,
+) {
     let is_plp = matches!(
         ty,
         SqlType::VarChar(None)
@@ -511,7 +541,7 @@ pub fn write_type_value(buf: &mut Vec<u8>, ty: &SqlType, val: &SqlValue) {
         | SqlType::Vector(_) => {
             let s = val.to_display_string();
             let raw = encode_utf16le(&s);
-            write_plp_bytes(buf, &raw);
+            write_plp_bytes_aligned(buf, &raw, max_body);
         }
         SqlType::Binary(_) | SqlType::VarBinary(Some(_)) | SqlType::RowVersion => {
             let raw = match val {
@@ -527,7 +557,7 @@ pub fn write_type_value(buf: &mut Vec<u8>, ty: &SqlType, val: &SqlValue) {
                 SqlValue::Binary(b) => b.as_slice(),
                 _ => &[],
             };
-            write_plp_bytes(buf, raw);
+            write_plp_bytes_aligned(buf, raw, max_body);
         }
         SqlType::Date => {
             let d = match val {
@@ -746,12 +776,26 @@ fn write_ssvariant_value(buf: &mut Vec<u8>, base_ty: &SqlType, val: &SqlValue) {
     buf.extend_from_slice(&data);
 }
 
-fn write_plp_bytes(buf: &mut Vec<u8>, raw: &[u8]) {
+/// Writes a PLP payload split into chunks that never cross a TDS packet payload boundary (`max_body`),
+/// preventing `Microsoft.Data.SqlClient` `TdsParserStateObject.TryReadChars` from reading past `_inBytesPacket`.
+pub fn write_plp_bytes_aligned(buf: &mut Vec<u8>, raw: &[u8], max_body: usize) {
+    let max_body = max_body.max(16);
     let total_len = raw.len() as u64;
     buf.extend_from_slice(&total_len.to_le_bytes());
-    for chunk in raw.chunks(32768) {
-        buf.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
-        buf.extend_from_slice(chunk);
+    let mut off = 0usize;
+    while off < raw.len() {
+        let pos_after_hdr = (buf.len() + 4) % max_body;
+        let avail_in_pkt = max_body - pos_after_hdr;
+        let rem = raw.len() - off;
+        let max_chunk = if avail_in_pkt <= 1 {
+            1
+        } else {
+            avail_in_pkt & !1
+        };
+        let take = rem.min(max_chunk);
+        buf.extend_from_slice(&(take as u32).to_le_bytes());
+        buf.extend_from_slice(&raw[off..off + take]);
+        off += take;
     }
     buf.extend_from_slice(&0_u32.to_le_bytes()); // PLP terminator
 }

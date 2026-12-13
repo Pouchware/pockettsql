@@ -629,7 +629,7 @@ pub fn lower_expr(
                 .filter(|c| !c.eq_ignore_ascii_case("SQL_Latin1_General_CP1_CI_AS"))
                 .unwrap_or_else(|| "SQL_Latin1_General_CP1_CI_AS".to_string());
             for item in list {
-                let b = lower_expr(item, ctx, scope)?;
+                let b = lower_comparison_operand(item, &lhs.sql_type, ctx, scope)?;
                 if lhs.sql_type.is_string() {
                     items.push(format!("{} COLLATE {coll}", b.sql));
                 } else {
@@ -663,8 +663,8 @@ pub fn lower_expr(
             negated,
         } => {
             let v = lower_expr(expr, ctx, scope)?;
-            let lo = lower_expr(low, ctx, scope)?;
-            let hi = lower_expr(high, ctx, scope)?;
+            let lo = lower_comparison_operand(low, &v.sql_type, ctx, scope)?;
+            let hi = lower_comparison_operand(high, &v.sql_type, ctx, scope)?;
             let kw = if *negated { "NOT BETWEEN" } else { "BETWEEN" };
             let sql = if v.sql_type.is_decimal() {
                 if *negated {
@@ -3209,6 +3209,18 @@ pub fn lower_correlated_subquery(
     let res = crate::binder::lower_select_with_ctx(sq, ctx);
     ctx.outer_scope = prev;
     res
+}
+
+pub fn lower_comparison_operand(
+    expr: &Expr,
+    target_ty: &SqlType,
+    ctx: &mut BindContext<'_>,
+    scope: &[ScopeColumn],
+) -> Result<BoundExpr, SqlError> {
+    if matches!(target_ty, SqlType::UniqueIdentifier) || target_ty.is_decimal() {
+        return normalize_literal_for_column(expr, target_ty, ctx, scope);
+    }
+    lower_expr(expr, ctx, scope)
 }
 
 pub fn normalize_literal_for_column(

@@ -594,4 +594,64 @@ public sealed class SqlClientTests(PocketTSQLServerFixture fx)
         await using var drop = new SqlCommand("DROP TABLE dbo.LegacyLobRpcTest;", conn);
         await drop.ExecuteNonQueryAsync();
     }
+
+    [Fact]
+    public async Task LargeNvarcharMaxPlpStreamingAndGuidInListWork()
+    {
+        var g1 = Guid.Parse("9173da03-15fe-4a9e-8a53-bc5d291a35c0");
+        var g2 = Guid.Parse("32024415-3d62-4357-b965-b5441c47f067");
+        var bigText = new string('x', 520_000);
+
+        await using (var setup = new SqlConnection(fx.ConnectionString(encrypt: false, pooling: false)))
+        {
+            await setup.OpenAsync();
+            await using var ddl = new SqlCommand(
+                "CREATE TABLE dbo.LargePlpItems (Id UNIQUEIDENTIFIER PRIMARY KEY, Pad NVARCHAR(4000) NOT NULL, Payload NVARCHAR(MAX) NOT NULL);",
+                setup);
+            await ddl.ExecuteNonQueryAsync();
+
+            await using var ins = new SqlCommand(
+                "INSERT INTO dbo.LargePlpItems (Id, Pad, Payload) VALUES (@id, @pad, @pl);",
+                setup);
+            ins.Parameters.Add(new SqlParameter("@id", SqlDbType.UniqueIdentifier) { Value = g1 });
+            ins.Parameters.Add(new SqlParameter("@pad", SqlDbType.NVarChar, 4000) { Value = new string('p', 2020) });
+            ins.Parameters.Add(new SqlParameter("@pl", SqlDbType.NVarChar, -1) { Value = bigText });
+            Assert.Equal(1, await ins.ExecuteNonQueryAsync());
+        }
+
+        // Repeat across both unencrypted & TLS connections to catch any _inBytesPacket overshoot
+        for (int iter = 0; iter < 12; iter++)
+        {
+            var encrypt = iter % 2 == 1;
+            await using var conn = new SqlConnection(fx.ConnectionString(encrypt: encrypt, pooling: false));
+            await conn.OpenAsync();
+            await using var cmd = new SqlCommand(
+                "SELECT Id, Pad, Payload FROM dbo.LargePlpItems WHERE Id = @id;",
+                conn);
+            cmd.Parameters.Add(new SqlParameter("@id", SqlDbType.UniqueIdentifier) { Value = g1 });
+            await using var rdr = await cmd.ExecuteReaderAsync();
+            Assert.True(await rdr.ReadAsync());
+            Assert.Equal(g1, rdr.GetGuid(0));
+            Assert.Equal(bigText, rdr.GetString(2));
+        }
+
+        // Test every byte alignment around a 4088-byte TDS packet boundary (incl. avail_in_pkt == 1)
+        await using (var conn = new SqlConnection(fx.ConnectionString(encrypt: false, pooling: false)))
+        {
+            await conn.OpenAsync();
+            for (int padChars = 2005; padChars <= 2015; padChars++)
+            {
+                await using var cmd = new SqlCommand(
+                    $"SELECT REPLICATE(N'z', {padChars}) AS P, SUBSTRING(Payload, 1, 20000) AS S FROM dbo.LargePlpItems WHERE Id IN ('{g1}', '{g2}');",
+                    conn);
+                await using var rdr = await cmd.ExecuteReaderAsync();
+                Assert.True(await rdr.ReadAsync());
+                Assert.Equal(padChars, rdr.GetString(0).Length);
+                Assert.Equal(20000, rdr.GetString(1).Length);
+            }
+
+            await using var drop = new SqlCommand("DROP TABLE dbo.LargePlpItems;", conn);
+            await drop.ExecuteNonQueryAsync();
+        }
+    }
 }

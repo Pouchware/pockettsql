@@ -1101,6 +1101,93 @@ impl Instance {
         }
         total
     }
+
+    pub fn export_user_db_snapshots(&self) -> Result<Vec<(String, Vec<u8>)>, SqlError> {
+        let dbs = self.list_databases()?;
+        let mut out = Vec::new();
+        for (_, name, _, _) in dbs {
+            if matches!(
+                name.to_ascii_lowercase().as_str(),
+                "master" | "tempdb" | "model" | "msdb"
+            ) {
+                continue;
+            }
+            let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(name.clone(), "sa")));
+            let conn = self.open_raw_db(&name, rt)?;
+            let tmp = std::env::temp_dir().join(format!(
+                "pockettsql_snap_out_{}_{}.db",
+                sanitize_db_filename(&name),
+                Uuid::new_v4().simple()
+            ));
+            let tmp_str = tmp.to_string_lossy().into_owned();
+            let res = (|| -> Result<Vec<u8>, SqlError> {
+                conn.execute("VACUUM INTO ?1", params![tmp_str])
+                    .map_err(|e| SqlError::internal(format!("Snapshot export failed: {e}")))?;
+                fs::read(&tmp)
+                    .map_err(|e| SqlError::internal(format!("Snapshot read failed: {e}")))
+            })();
+            let _ = fs::remove_file(&tmp);
+            out.push((name, res?));
+        }
+        Ok(out)
+    }
+
+    pub fn restore_user_db_snapshot_bytes(&self, db_name: &str, bytes: &[u8]) -> Result<(), SqlError> {
+        if matches!(
+            db_name.to_ascii_lowercase().as_str(),
+            "master" | "tempdb" | "model" | "msdb"
+        ) {
+            return Ok(());
+        }
+        let tmp = std::env::temp_dir().join(format!(
+            "pockettsql_snap_in_{}_{}.db",
+            sanitize_db_filename(db_name),
+            Uuid::new_v4().simple()
+        ));
+        fs::write(&tmp, bytes)
+            .map_err(|e| SqlError::internal(format!("Snapshot temp write failed: {e}")))?;
+        let res = (|| -> Result<(), SqlError> {
+            let src_conn = Connection::open_with_flags(&tmp, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(|e| SqlError::internal(format!("Snapshot open failed: {e}")))?;
+            let src_rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(db_name, "sa")));
+            register_sqlite_extensions(&src_conn, src_rt)
+                .map_err(|e| SqlError::internal(format!("Snapshot init failed: {e}")))?;
+            let integrity: String = src_conn
+                .query_row("PRAGMA quick_check", [], |r| r.get(0))
+                .map_err(|e| SqlError::internal(format!("Snapshot check failed: {e}")))?;
+            if !integrity.eq_ignore_ascii_case("ok") {
+                return Err(SqlError::internal(format!(
+                    "Snapshot integrity failure: {integrity}"
+                )));
+            }
+            let existing = self.resolve_database_name(db_name)?;
+            let canonical = if let Some(name) = existing {
+                name
+            } else {
+                self.create_database(db_name)?;
+                db_name.to_string()
+            };
+            self.write_coordinator.close_db(&canonical);
+            let _guard = self.catalog_lock.lock();
+            let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(canonical.clone(), "sa")));
+            let mut dst_conn = self.open_raw_db(&canonical, rt)?;
+            {
+                let backup = rusqlite::backup::Backup::new(&src_conn, &mut dst_conn)
+                    .map_err(|e| SqlError::internal(format!("Snapshot copy init failed: {e}")))?;
+                backup
+                    .run_to_completion(256, Duration::from_millis(5), None)
+                    .map_err(|e| SqlError::internal(format!("Snapshot copy failed: {e}")))?;
+            }
+            let key = canonical.to_ascii_lowercase();
+            let ver = self.db_catalog_version.fetch_add(1, Ordering::AcqRel) + 1;
+            let dbs = self.list_databases()?;
+            sync_databases_cache(&dst_conn, &dbs)?;
+            self.initialized_dbs.lock().insert(key, ver);
+            Ok(())
+        })();
+        let _ = fs::remove_file(&tmp);
+        res
+    }
 }
 
 fn hash_password_argon2(password: &str) -> Result<String, SqlError> {

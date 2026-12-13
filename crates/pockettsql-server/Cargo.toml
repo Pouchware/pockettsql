@@ -10,6 +10,7 @@ pockettsql-catalog = { workspace = true }
 pockettsql-engine = { workspace = true }
 pockettsql-tds = { workspace = true }
 pockettsql-types = { workspace = true }
+rusqlite = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }

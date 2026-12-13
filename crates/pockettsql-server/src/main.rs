@@ -121,6 +121,9 @@ struct Cli {
     cluster_peers: Option<String>,
 
     #[arg(long)]
+    raft_state_dir: Option<PathBuf>,
+
+    #[arg(long)]
     tde_master_key: Option<String>,
 
     #[arg(long)]
@@ -277,6 +280,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             node_id,
             listen_addr: SocketAddr::new(cli.host, rep_port),
             peers,
+            state_dir: cli.raft_state_dir,
         })
     } else {
         None

@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -7,6 +8,7 @@ use std::time::{Duration, Instant};
 use pockettsql_catalog::{Instance, ReplicationHook};
 use pockettsql_engine::Engine;
 use pockettsql_types::SqlError;
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -18,6 +20,7 @@ pub struct ClusterConfig {
     pub node_id: u64,
     pub listen_addr: SocketAddr,
     pub peers: Vec<(u64, SocketAddr)>,
+    pub state_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +47,9 @@ struct RaftState {
     log: Vec<LogEntry>,
     commit_index: u64,
     last_applied: u64,
+    snapshot_index: u64,
+    snapshot_term: u64,
+    snapshot_blobs: Vec<(String, Vec<u8>)>,
     last_heartbeat: Instant,
     next_index: HashMap<u64, u64>,
     match_index: HashMap<u64, u64>,
@@ -59,6 +65,9 @@ impl RaftState {
             log: Vec::new(),
             commit_index: 0,
             last_applied: 0,
+            snapshot_index: 0,
+            snapshot_term: 0,
+            snapshot_blobs: Vec::new(),
             last_heartbeat: Instant::now(),
             next_index: HashMap::new(),
             match_index: HashMap::new(),
@@ -66,21 +75,170 @@ impl RaftState {
     }
 
     fn last_log_index(&self) -> u64 {
-        self.log.last().map(|e| e.index).unwrap_or(0)
+        self.log.last().map(|e| e.index).unwrap_or(self.snapshot_index)
     }
 
     fn last_log_term(&self) -> u64 {
-        self.log.last().map(|e| e.term).unwrap_or(0)
+        self.log.last().map(|e| e.term).unwrap_or(self.snapshot_term)
+    }
+
+    fn entry_at(&self, index: u64) -> Option<&LogEntry> {
+        if index <= self.snapshot_index {
+            None
+        } else {
+            self.log.get((index - self.snapshot_index - 1) as usize)
+        }
     }
 
     fn entry_term(&self, index: u64) -> u64 {
         if index == 0 {
             0
+        } else if index == self.snapshot_index {
+            self.snapshot_term
         } else {
-            self.log
-                .get((index - 1) as usize)
-                .map(|e| e.term)
-                .unwrap_or(0)
+            self.entry_at(index).map(|e| e.term).unwrap_or(0)
+        }
+    }
+}
+
+struct RaftStore {
+    conn: Mutex<Connection>,
+}
+
+impl RaftStore {
+    fn open(state_dir: &Path) -> std::io::Result<Self> {
+        std::fs::create_dir_all(state_dir)?;
+        let db_path = state_dir.join("raft_state.db");
+        let conn = Connection::open(&db_path).map_err(|e| std::io::Error::other(e.to_string()))?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = FULL;
+             PRAGMA busy_timeout = 10000;
+             CREATE TABLE IF NOT EXISTS raft_meta (
+                 id INTEGER PRIMARY KEY CHECK (id = 1),
+                 current_term INTEGER NOT NULL,
+                 voted_for INTEGER NULL,
+                 commit_index INTEGER NOT NULL,
+                 last_applied INTEGER NOT NULL,
+                 snapshot_index INTEGER NOT NULL,
+                 snapshot_term INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS raft_log (
+                 idx INTEGER PRIMARY KEY,
+                 term INTEGER NOT NULL,
+                 db TEXT NOT NULL,
+                 sql TEXT NOT NULL,
+                 applied_locally INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE IF NOT EXISTS raft_snapshots (
+                 db_name TEXT PRIMARY KEY,
+                 data BLOB NOT NULL
+             );",
+        )
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    fn load_into(&self, s: &mut RaftState) {
+        let Ok(c) = self.conn.lock() else {
+            return;
+        };
+        if let Ok(Some((term, voted, commit, applied, snap_idx, snap_term))) = c
+            .query_row(
+                "SELECT current_term, voted_for, commit_index, last_applied, snapshot_index, snapshot_term FROM raft_meta WHERE id = 1",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)? as u64,
+                        r.get::<_, Option<i64>>(1)?.map(|v| v as u64),
+                        r.get::<_, i64>(2)? as u64,
+                        r.get::<_, i64>(3)? as u64,
+                        r.get::<_, i64>(4)? as u64,
+                        r.get::<_, i64>(5)? as u64,
+                    ))
+                },
+            )
+            .optional()
+        {
+            s.current_term = term;
+            s.voted_for = voted;
+            s.commit_index = commit;
+            s.last_applied = applied;
+            s.snapshot_index = snap_idx;
+            s.snapshot_term = snap_term;
+        }
+        if let Ok(mut stmt) =
+            c.prepare("SELECT idx, term, db, sql, applied_locally FROM raft_log ORDER BY idx ASC")
+            && let Ok(rows) = stmt.query_map([], |r| {
+                Ok(LogEntry {
+                    index: r.get::<_, i64>(0)? as u64,
+                    term: r.get::<_, i64>(1)? as u64,
+                    db: r.get(2)?,
+                    sql: r.get(3)?,
+                    applied_locally: r.get::<_, i64>(4)? != 0,
+                })
+            })
+        {
+            s.log = rows.filter_map(Result::ok).collect();
+        }
+        if let Ok(mut stmt) =
+            c.prepare("SELECT db_name, data FROM raft_snapshots ORDER BY db_name ASC")
+            && let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)))
+        {
+            s.snapshot_blobs = rows.filter_map(Result::ok).collect();
+        }
+    }
+
+    fn save(&self, s: &RaftState, save_snapshots: bool) {
+        let Ok(c) = self.conn.lock() else {
+            return;
+        };
+        if c.execute_batch("BEGIN IMMEDIATE;").is_err() {
+            return;
+        }
+        let ok = (|| -> rusqlite::Result<()> {
+            c.execute(
+                "INSERT OR REPLACE INTO raft_meta (id, current_term, voted_for, commit_index, last_applied, snapshot_index, snapshot_term) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    s.current_term as i64,
+                    s.voted_for.map(|v| v as i64),
+                    s.commit_index as i64,
+                    s.last_applied as i64,
+                    s.snapshot_index as i64,
+                    s.snapshot_term as i64,
+                ],
+            )?;
+            c.execute("DELETE FROM raft_log", [])?;
+            {
+                let mut ins = c.prepare_cached(
+                    "INSERT INTO raft_log (idx, term, db, sql, applied_locally) VALUES (?1, ?2, ?3, ?4, ?5)",
+                )?;
+                for e in &s.log {
+                    ins.execute(params![
+                        e.index as i64,
+                        e.term as i64,
+                        e.db,
+                        e.sql,
+                        if e.applied_locally { 1i64 } else { 0i64 },
+                    ])?;
+                }
+            }
+            if save_snapshots {
+                c.execute("DELETE FROM raft_snapshots", [])?;
+                let mut ins_snap =
+                    c.prepare_cached("INSERT INTO raft_snapshots (db_name, data) VALUES (?1, ?2)")?;
+                for (db, data) in &s.snapshot_blobs {
+                    ins_snap.execute(params![db, data])?;
+                }
+            }
+            Ok(())
+        })();
+        if ok.is_ok() {
+            let _ = c.execute_batch("COMMIT;");
+        } else {
+            let _ = c.execute_batch("ROLLBACK;");
         }
     }
 }
@@ -106,7 +264,10 @@ pub struct ClusterNode {
     term_atomic: AtomicU64,
     leader_atomic: AtomicU64,
     commit_atomic: AtomicU64,
+    snapshot_atomic: AtomicU64,
     state: Arc<Mutex<RaftState>>,
+    store: Option<RaftStore>,
+    instance: Arc<Instance>,
     rep_tx: mpsc::UnboundedSender<ReplicateRequest>,
 }
 
@@ -119,7 +280,23 @@ impl ClusterNode {
         let listener = TcpListener::bind(cfg.listen_addr).await?;
         let bound_addr = listener.local_addr()?;
         let total_nodes = cfg.peers.len() + 1;
-        let state = Arc::new(Mutex::new(RaftState::new()));
+
+        let mut initial = RaftState::new();
+        let store = match &cfg.state_dir {
+            Some(dir) => {
+                let st = RaftStore::open(dir)?;
+                st.load_into(&mut initial);
+                Some(st)
+            }
+            None => None,
+        };
+        // Wait: re-apply any persisted committed entries above snapshot if needed (note: in dir mode
+        // sqlite DB files already hold committed writes up to `last_applied`).
+        let init_term = initial.current_term;
+        let init_commit = initial.commit_index;
+        let init_snap = initial.snapshot_index;
+
+        let state = Arc::new(Mutex::new(initial));
         let is_leader_flag = Arc::new(AtomicBool::new(false));
         let (rep_tx, mut rep_rx) = mpsc::unbounded_channel::<ReplicateRequest>();
         let (apply_tx, mut apply_rx) = mpsc::unbounded_channel::<ApplyItem>();
@@ -129,10 +306,13 @@ impl ClusterNode {
             listen_addr: bound_addr,
             total_nodes,
             is_leader_flag: Arc::clone(&is_leader_flag),
-            term_atomic: AtomicU64::new(0),
+            term_atomic: AtomicU64::new(init_term),
             leader_atomic: AtomicU64::new(0),
-            commit_atomic: AtomicU64::new(0),
+            commit_atomic: AtomicU64::new(init_commit),
+            snapshot_atomic: AtomicU64::new(init_snap),
             state: Arc::clone(&state),
+            store,
+            instance: Arc::clone(&instance),
             rep_tx,
         });
 
@@ -234,7 +414,15 @@ impl ClusterNode {
             }
         });
 
-        info!(node_id = cfg.node_id, %bound_addr, peers = cfg.peers.len(), "Raft cluster node started");
+        info!(
+            node_id = cfg.node_id,
+            %bound_addr,
+            peers = cfg.peers.len(),
+            persistent = node.store.is_some(),
+            init_term,
+            init_commit,
+            "Raft cluster node started"
+        );
         Ok(node)
     }
 
@@ -267,6 +455,33 @@ impl ClusterNode {
         self.commit_atomic.load(Ordering::Relaxed)
     }
 
+    pub fn snapshot_index(&self) -> u64 {
+        self.snapshot_atomic.load(Ordering::Relaxed)
+    }
+
+    pub fn compact_to_snapshot(&self) -> Result<u64, SqlError> {
+        let snapshots = self.instance.export_user_db_snapshots()?;
+        let mut s = self.state.lock().unwrap();
+        let snap_idx = s.commit_index;
+        if snap_idx == 0 {
+            s.snapshot_blobs = snapshots;
+            if let Some(st) = &self.store {
+                st.save(&s, true);
+            }
+            return Ok(0);
+        }
+        let snap_term = s.entry_term(snap_idx);
+        s.snapshot_index = snap_idx;
+        s.snapshot_term = snap_term;
+        s.snapshot_blobs = snapshots;
+        s.log.retain(|e| e.index > snap_idx);
+        self.sync_atomics(&s);
+        if let Some(st) = &self.store {
+            st.save(&s, true);
+        }
+        Ok(snap_idx)
+    }
+
     fn sync_atomics(&self, s: &RaftState) {
         self.is_leader_flag
             .store(s.role == ClusterRole::Leader, Ordering::Release);
@@ -274,6 +489,14 @@ impl ClusterNode {
         self.leader_atomic
             .store(s.leader_id.unwrap_or(0), Ordering::Relaxed);
         self.commit_atomic.store(s.commit_index, Ordering::Relaxed);
+        self.snapshot_atomic
+            .store(s.snapshot_index, Ordering::Relaxed);
+    }
+
+    fn persist(&self, s: &RaftState, save_snapshots: bool) {
+        if let Some(st) = &self.store {
+            st.save(s, save_snapshots);
+        }
     }
 
     async fn run_election(&self, peers: &[(u64, SocketAddr)]) {
@@ -285,6 +508,7 @@ impl ClusterNode {
             s.leader_id = None;
             s.last_heartbeat = Instant::now();
             self.sync_atomics(&s);
+            self.persist(&s, false);
             (s.current_term, s.last_log_index(), s.last_log_term())
         };
 
@@ -304,7 +528,7 @@ impl ClusterNode {
             let mut handles = Vec::with_capacity(peers.len());
             for &(_, addr) in peers {
                 let p = payload.clone();
-                handles.push(tokio::spawn(async move { send_rpc(addr, &p).await }));
+                handles.push(tokio::spawn(async move { send_rpc(addr, &p, 400).await }));
             }
             for h in handles {
                 if let Ok(Some(resp)) = h.await {
@@ -321,6 +545,7 @@ impl ClusterNode {
                             s.voted_for = None;
                             s.last_heartbeat = Instant::now();
                             self.sync_atomics(&s);
+                            self.persist(&s, false);
                         }
                         return;
                     }
@@ -344,6 +569,7 @@ impl ClusterNode {
                     s.match_index.insert(pid, 0);
                 }
                 self.sync_atomics(&s);
+                self.persist(&s, false);
                 true
             } else {
                 false
@@ -382,12 +608,13 @@ impl ClusterNode {
                 applied_locally: true,
             });
             s.last_applied = s.last_applied.max(next_idx);
+            self.persist(&s, false);
             next_idx
         };
 
         let quorum = (self.total_nodes / 2) + 1;
         if quorum > 1 {
-            for _attempt in 0..8 {
+            for _attempt in 0..10 {
                 let acks = self.broadcast_append_entries(peers).await;
                 if acks >= quorum {
                     break;
@@ -415,6 +642,7 @@ impl ClusterNode {
             if match_count >= quorum {
                 s.commit_index = s.commit_index.max(target_idx);
                 self.sync_atomics(&s);
+                self.persist(&s, false);
                 true
             } else {
                 false
@@ -427,7 +655,6 @@ impl ClusterNode {
             ));
         }
 
-        // Flush commit_index immediately so followers apply before returning to caller.
         if !peers.is_empty() {
             let _ = self.broadcast_append_entries(peers).await;
         }
@@ -443,15 +670,46 @@ impl ClusterNode {
             if s.role != ClusterRole::Leader {
                 return 0;
             }
-            let mut per_peer: Vec<(u64, SocketAddr, u64, u64, String)> = Vec::with_capacity(peers.len());
+            let mut per_peer: Vec<(u64, SocketAddr, u64, u64, u64, String)> =
+                Vec::with_capacity(peers.len());
             for &(pid, addr) in peers {
                 let next_idx = s.next_index.get(&pid).copied().unwrap_or(1).max(1);
+                if s.snapshot_index > 0 && next_idx <= s.snapshot_index {
+                    let snaps: Vec<Value> = s
+                        .snapshot_blobs
+                        .iter()
+                        .map(|(db, data)| {
+                            json!({
+                                "db": db,
+                                "b64": b64_encode(data),
+                            })
+                        })
+                        .collect();
+                    per_peer.push((
+                        pid,
+                        addr,
+                        s.snapshot_index,
+                        s.snapshot_index,
+                        5000,
+                        json!({
+                            "type": "InstallSnapshot",
+                            "term": s.current_term,
+                            "leader_id": self.node_id,
+                            "last_included_index": s.snapshot_index,
+                            "last_included_term": s.snapshot_term,
+                            "snapshots": snaps,
+                        })
+                        .to_string(),
+                    ));
+                    continue;
+                }
                 let prev_idx = next_idx - 1;
                 let prev_term = s.entry_term(prev_idx);
+                let skip_count = prev_idx.saturating_sub(s.snapshot_index) as usize;
                 let entries: Vec<Value> = s
                     .log
                     .iter()
-                    .skip(prev_idx as usize)
+                    .skip(skip_count)
                     .map(|e| {
                         json!({
                             "term": e.term,
@@ -467,6 +725,7 @@ impl ClusterNode {
                     addr,
                     prev_idx,
                     sent_last,
+                    400,
                     json!({
                         "type": "AppendEntries",
                         "term": s.current_term,
@@ -484,9 +743,9 @@ impl ClusterNode {
 
         let (term, per_peer) = snapshot;
         let mut handles = Vec::with_capacity(per_peer.len());
-        for (pid, addr, prev_idx, sent_last, payload) in per_peer {
+        for (pid, addr, prev_idx, sent_last, timeout_ms, payload) in per_peer {
             handles.push(tokio::spawn(async move {
-                (pid, prev_idx, sent_last, send_rpc(addr, &payload).await)
+                (pid, prev_idx, sent_last, send_rpc(addr, &payload, timeout_ms).await)
             }));
         }
 
@@ -503,6 +762,7 @@ impl ClusterNode {
                         s.voted_for = None;
                         s.leader_id = None;
                         self.sync_atomics(&s);
+                        self.persist(&s, false);
                     }
                     return 0;
                 }
@@ -516,7 +776,9 @@ impl ClusterNode {
                     s.next_index.insert(pid, matched + 1);
                     acks += 1;
                 } else {
-                    s.next_index.insert(pid, prev_idx.max(1));
+                    let peer_last = resp.get("match_index").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let next_back = (peer_last + 1).min(prev_idx).max(1);
+                    s.next_index.insert(pid, next_back);
                 }
             }
         }
@@ -567,11 +829,13 @@ async fn handle_rpc_conn(
             let last_term = msg.get("last_log_term").and_then(|v| v.as_u64()).unwrap_or(0);
 
             let mut s = node.state.lock().unwrap();
+            let mut dirty = false;
             if term > s.current_term {
                 s.current_term = term;
                 s.voted_for = None;
                 s.role = ClusterRole::Follower;
                 s.leader_id = None;
+                dirty = true;
             }
             let up_to_date = (last_term, last_idx) >= (s.last_log_term(), s.last_log_index());
             let can_vote = s.voted_for.is_none() || s.voted_for == Some(cand_id);
@@ -579,8 +843,12 @@ async fn handle_rpc_conn(
             if grant {
                 s.voted_for = Some(cand_id);
                 s.last_heartbeat = Instant::now();
+                dirty = true;
             }
             node.sync_atomics(&s);
+            if dirty {
+                node.persist(&s, false);
+            }
             debug!(
                 node_id = node.node_id,
                 term = s.current_term,
@@ -589,6 +857,91 @@ async fn handle_rpc_conn(
                 "Handled RequestVote"
             );
             json!({ "term": s.current_term, "vote_granted": grant })
+        }
+        "InstallSnapshot" => {
+            let term = msg.get("term").and_then(|v| v.as_u64()).unwrap_or(0);
+            let leader_id = msg.get("leader_id").and_then(|v| v.as_u64()).unwrap_or(0);
+            let last_inc_idx = msg
+                .get("last_included_index")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let last_inc_term = msg
+                .get("last_included_term")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let snaps_raw = msg
+                .get("snapshots")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+
+            let (proceed, reply_term) = {
+                let mut s = node.state.lock().unwrap();
+                if term < s.current_term {
+                    (false, s.current_term)
+                } else {
+                    if term > s.current_term || s.role != ClusterRole::Follower {
+                        s.current_term = term;
+                        s.voted_for = None;
+                        s.role = ClusterRole::Follower;
+                    }
+                    s.leader_id = Some(leader_id);
+                    s.last_heartbeat = Instant::now();
+                    node.sync_atomics(&s);
+                    (true, s.current_term)
+                }
+            };
+
+            if !proceed {
+                json!({ "term": reply_term, "success": false, "match_index": 0 })
+            } else {
+                let mut decoded_snaps = Vec::with_capacity(snaps_raw.len());
+                for item in snaps_raw {
+                    let db = item
+                        .get("db")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let b64 = item.get("b64").and_then(|v| v.as_str()).unwrap_or("");
+                    if !db.is_empty()
+                        && let Some(bytes) = b64_decode(b64)
+                    {
+                        decoded_snaps.push((db, bytes));
+                    }
+                }
+                let inst = Arc::clone(&node.instance);
+                let snaps_for_restore = decoded_snaps.clone();
+                let restore_ok = tokio::task::spawn_blocking(move || -> Result<(), SqlError> {
+                    for (db, bytes) in snaps_for_restore {
+                        inst.restore_user_db_snapshot_bytes(&db, &bytes)?;
+                    }
+                    Ok(())
+                })
+                .await
+                .map(|r| r.is_ok())
+                .unwrap_or(false);
+
+                if restore_ok {
+                    let mut s = node.state.lock().unwrap();
+                    if last_inc_idx > s.snapshot_index {
+                        s.snapshot_index = last_inc_idx;
+                        s.snapshot_term = last_inc_term;
+                        s.snapshot_blobs = decoded_snaps;
+                        s.commit_index = s.commit_index.max(last_inc_idx);
+                        s.last_applied = s.last_applied.max(last_inc_idx);
+                        s.log.retain(|e| e.index > last_inc_idx);
+                        node.sync_atomics(&s);
+                        node.persist(&s, true);
+                    }
+                    json!({
+                        "term": s.current_term,
+                        "success": true,
+                        "match_index": s.last_log_index(),
+                    })
+                } else {
+                    json!({ "term": reply_term, "success": false, "match_index": 0 })
+                }
+            }
         }
         "AppendEntries" => {
             let term = msg.get("term").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -607,16 +960,27 @@ async fn handle_rpc_conn(
                 if term < s.current_term {
                     (s.current_term, false, 0, Vec::new())
                 } else {
+                    let mut dirty = false;
                     if term > s.current_term || s.role != ClusterRole::Follower {
                         s.current_term = term;
                         s.voted_for = None;
                         s.role = ClusterRole::Follower;
+                        dirty = true;
                     }
                     s.leader_id = Some(leader_id);
                     s.last_heartbeat = Instant::now();
 
-                    if prev_idx > s.last_log_index() || s.entry_term(prev_idx) != prev_term {
+                    if prev_idx < s.snapshot_index {
                         node.sync_atomics(&s);
+                        if dirty {
+                            node.persist(&s, false);
+                        }
+                        (s.current_term, true, s.last_log_index(), Vec::new())
+                    } else if prev_idx > s.last_log_index() || s.entry_term(prev_idx) != prev_term {
+                        node.sync_atomics(&s);
+                        if dirty {
+                            node.persist(&s, false);
+                        }
                         (s.current_term, false, s.last_log_index(), Vec::new())
                     } else {
                         for ev in entries {
@@ -632,8 +996,8 @@ async fn handle_rpc_conn(
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("")
                                 .to_string();
-                            if idx > 0 {
-                                let pos = (idx - 1) as usize;
+                            if idx > s.snapshot_index {
+                                let pos = (idx - s.snapshot_index - 1) as usize;
                                 if pos < s.log.len() {
                                     if s.log[pos].term != eterm {
                                         s.log.truncate(pos);
@@ -644,6 +1008,7 @@ async fn handle_rpc_conn(
                                             sql,
                                             applied_locally: false,
                                         });
+                                        dirty = true;
                                     }
                                 } else {
                                     s.log.push(LogEntry {
@@ -653,18 +1018,24 @@ async fn handle_rpc_conn(
                                         sql,
                                         applied_locally: false,
                                     });
+                                    dirty = true;
                                 }
                             }
                         }
 
                         if leader_commit > s.commit_index {
-                            s.commit_index = leader_commit.min(s.last_log_index());
+                            let new_c = leader_commit.min(s.last_log_index());
+                            if new_c > s.commit_index {
+                                s.commit_index = new_c;
+                                dirty = true;
+                            }
                         }
                         let mut waiters = Vec::new();
                         while s.last_applied < s.commit_index {
                             s.last_applied += 1;
                             let idx = s.last_applied;
-                            if let Some(entry) = s.log.get((idx - 1) as usize).cloned()
+                            dirty = true;
+                            if let Some(entry) = s.entry_at(idx).cloned()
                                 && !entry.applied_locally
                             {
                                 let (tx, rx) = oneshot::channel();
@@ -678,13 +1049,16 @@ async fn handle_rpc_conn(
                             }
                         }
                         node.sync_atomics(&s);
+                        if dirty {
+                            node.persist(&s, false);
+                        }
                         (s.current_term, true, s.last_log_index(), waiters)
                     }
                 }
             };
 
             for rx in waiters {
-                let _ = tokio::time::timeout(Duration::from_secs(2), rx).await;
+                let _ = tokio::time::timeout(Duration::from_secs(3), rx).await;
             }
             json!({
                 "term": reply_term,
@@ -700,23 +1074,87 @@ async fn handle_rpc_conn(
     Ok(())
 }
 
-async fn send_rpc(addr: SocketAddr, line_json: &str) -> Option<Value> {
+async fn send_rpc(addr: SocketAddr, line_json: &str, io_timeout_ms: u64) -> Option<Value> {
     let Ok(Ok(mut stream)) =
-        tokio::time::timeout(Duration::from_millis(200), TcpStream::connect(addr)).await
+        tokio::time::timeout(Duration::from_millis(250), TcpStream::connect(addr)).await
     else {
         return None;
     };
     let line = format!("{line_json}\n");
-    if tokio::time::timeout(Duration::from_millis(300), stream.write_all(line.as_bytes()))
-        .await
-        .is_err()
+    if tokio::time::timeout(
+        Duration::from_millis(io_timeout_ms),
+        stream.write_all(line.as_bytes()),
+    )
+    .await
+    .is_err()
     {
         return None;
     }
     let mut reader = BufReader::new(stream);
     let mut resp = String::new();
-    match tokio::time::timeout(Duration::from_millis(400), reader.read_line(&mut resp)).await {
+    match tokio::time::timeout(Duration::from_millis(io_timeout_ms), reader.read_line(&mut resp))
+        .await
+    {
         Ok(Ok(n)) if n > 0 => serde_json::from_str::<Value>(resp.trim()).ok(),
         _ => None,
     }
+}
+
+fn b64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn b64_decode(s: &str) -> Option<Vec<u8>> {
+    fn val(c: u8) -> Option<u32> {
+        match c {
+            b'A'..=b'Z' => Some((c - b'A') as u32),
+            b'a'..=b'z' => Some((c - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((c - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes = s.as_bytes();
+    if !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    for chunk in bytes.chunks_exact(4) {
+        let v0 = val(chunk[0])?;
+        let v1 = val(chunk[1])?;
+        let p2 = chunk[2] == b'=';
+        let p3 = chunk[3] == b'=';
+        let v2 = if p2 { 0 } else { val(chunk[2])? };
+        let v3 = if p3 { 0 } else { val(chunk[3])? };
+        let n = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
+        out.push(((n >> 16) & 0xFF) as u8);
+        if !p2 {
+            out.push(((n >> 8) & 0xFF) as u8);
+        }
+        if !p3 {
+            out.push((n & 0xFF) as u8);
+        }
+    }
+    Some(out)
 }

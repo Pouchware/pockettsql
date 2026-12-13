@@ -5,6 +5,7 @@ members = [
     "crates/pockettsql-parser",
     "crates/pockettsql-catalog",
     "crates/pockettsql-binder",
+    "crates/pockettsql-planner",
     "crates/pockettsql-engine",
     "crates/pockettsql-tds",
     "crates/pockettsql-server",
@@ -46,5 +47,6 @@ pockettsql-types = { path = "crates/pockettsql-types" }
 pockettsql-parser = { path = "crates/pockettsql-parser" }
 pockettsql-catalog = { path = "crates/pockettsql-catalog" }
 pockettsql-binder = { path = "crates/pockettsql-binder" }
+pockettsql-planner = { path = "crates/pockettsql-planner" }
 pockettsql-engine = { path = "crates/pockettsql-engine" }
 pockettsql-tds = { path = "crates/pockettsql-tds" }

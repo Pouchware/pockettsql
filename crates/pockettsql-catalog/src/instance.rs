@@ -1336,6 +1336,19 @@ impl Instance {
         Ok((canonical, dsn))
     }
 
+    pub fn parallel_read_db_path(&self, db_name: &str) -> Option<PathBuf> {
+        let StorageMode::Directory(dir) = &self.mode else {
+            return None;
+        };
+        let key = db_name.to_ascii_lowercase();
+        let safe = sanitize_db_filename(&key);
+        let path = dir.join(format!("{safe}.db"));
+        if crate::aes_vfs::is_registered_encrypted_path(&path) || !path.exists() {
+            return None;
+        }
+        Some(path)
+    }
+
     pub fn create_login(&self, name: &str, password: &str) -> Result<(), SqlError> {
         let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
         let master = self.open_raw_db("master", rt)?;

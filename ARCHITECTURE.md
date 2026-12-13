@@ -13,6 +13,7 @@ MS-TDS Client (sqlcmd / SqlClient / EF Core)
 [ pockettsql-engine ]  ── Stateful Session, Procedural VM (DECLARE/IF/WHILE/TRY-CATCH/sp_executesql)
        │
        ├──► [ pockettsql-parser ]  ── logos lexer + recursive-descent/Pratt T-SQL AST
+       ├──► [ pockettsql-planner ] ── CBO (analyze/selfuncs/equivclass/DP join/pathkeys) + Parallel Executor
        ├──► [ pockettsql-binder ]  ── Type-aware binder, expression inference, SQLite lowering
        └──► [ pockettsql-catalog ] ── Instance (master.db + {db}.db), sys.*/INFO_SCHEMA, UDFs, CI_AS, AppLock
                   │
@@ -71,6 +72,7 @@ MS-TDS Client (sqlcmd / SqlClient / EF Core)
   - **v0.34 (Differential Oracle — 0 Diffs)**: 673-scenario T-SQL/catalog corpus parity verified against live SQL Server 2022 (667/667 passed, 6 SQL 2025-only skipped) and `2017`/`2019`/`2022`/`2025` compatibility profiles.
   - **v0.35 (Final Verification Gate)**: Release & debug builds, zero-warning `clippy`, workspace test suite (56/56), `.NET 10` (18/18), `Node.js` (4/4), `Go` (`go test -count=1`), and `/healthz` `0.35.0`.
   - **v0.36 (High-Throughput Multi-Core Performance)**: 16-shard cache-line-aligned `EngineMetrics`, L1/L2 `RwLock` `SharedParseCache`, lazy atomic in-memory `DbQueryStore` with on-demand flush, schema-versioned `SessionCatalogCache` + `sp_executesql` `pdef_cache`, `prepare_cached` + non-TDE `mmap_size`, adaptive single-writer bypass in `WriteCoordinator`, cancellation-safe `BytesMut` TDS reader (`read_tds_message_from_buf` / `write_tds_message_buf`), and zero-`spawn_blocking` fast inline TDS path (`/healthz` `0.36.0`).
+  - **v0.37 (PostgreSQL-Inspired Cost-Based Query Planner & Parallel Execution)**: Added `crates/pockettsql-planner` (`key.rs`, `stats.rs`, `equiv.rs`, `rewrite.rs`, `plan.rs`, `executor.rs`) wired into `pockettsql-engine` with `UPDATE STATISTICS` (`__sys_table_stats`, `__sys_column_stats`, `ANALYZE`), 10K reservoir sampling + MCVs + 16-bucket histograms, `eqsel`/`scalarineqsel`/`eqjoinsel`, `EquivalenceSet` transitive closure, `prepjointree.c` derived-table pushdown, DP join search, `IndexSeek` vs `SeqScan`/`ParallelSeqScan`, `pathkeys` sort elision, `HASH`/`MERGE`/`LOOP` join hints, `OPTION (MAXDOP n, FORCE ORDER)`, CBO `SHOWPLAN_TEXT`/`SHOWPLAN_XML`, parallel WAL `_rowid_` readers (`SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX`), parallel `HashJoin` + min/max pushdown, mark/restore `MergeJoin`, 2-phase `ParallelHashAggregate`, and bounded `TopNHeapSort` (`/healthz` `0.37.0`).
 
 ## Architectural Scope Boundaries
 

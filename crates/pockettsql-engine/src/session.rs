@@ -1640,6 +1640,18 @@ impl Session {
             self.materialize_tx_to_sqlite()?;
         }
         match stmt {
+            Stmt::UpdateStatistics { target } => {
+                let meta = self.resolve_user_table(target)?;
+                pockettsql_planner::update_table_statistics(&self.conn, &meta)?;
+                self.rowcount = 0;
+                if !self.nocount {
+                    outputs.push(ExecOutput::RowCount {
+                        count: 0,
+                        is_select: false,
+                    });
+                }
+                Ok(FlowSignal::None)
+            }
             Stmt::NoOp => Ok(FlowSignal::None),
             Stmt::Select(sel) => {
                 self.check_select_permissions(sel)?;
@@ -1652,30 +1664,75 @@ impl Session {
                 let (sel_rewritten, mstvf_temps) = self.materialize_mstvfs_in_select(sel)?;
                 let eff_sel = sel_rewritten.as_ref().unwrap_or(sel);
                 self.acquire_select_logical_locks(eff_sel)?;
-                let bound = bind_select(eff_sel, &self.conn, self);
-                let bound = match bound {
-                    Ok(b) => b,
-                    Err(e) => {
-                        self.drop_mstvf_temps(&mstvf_temps);
-                        return Err(e);
-                    }
+
+                let planner_cfg = pockettsql_planner::PlannerConfig {
+                    parallel_db_path: self.instance.parallel_read_db_path(&self.current_db()),
+                    maxdop: eff_sel.query_hints.maxdop.unwrap_or(0) as usize,
+                    trancount: self.trancount,
+                    force_for_showplan: false,
                 };
-                if self.fmtonly {
+
+                if !self.fmtonly
+                    && (self.showplan_text || self.showplan_xml)
+                    && let Some(plan) = pockettsql_planner::explain_select_plan(
+                        eff_sel,
+                        &self.conn,
+                        self,
+                        planner_cfg.clone(),
+                    )
+                {
                     self.drop_mstvf_temps(&mstvf_temps);
-                    outputs.push(ExecOutput::ResultSet(ResultSet {
-                        columns: bound.columns,
-                        rows: Vec::new(),
-                    }));
-                    self.rowcount = 0;
-                    return Ok(FlowSignal::None);
+                    return self.emit_planner_showplan(eff_sel, &plan, outputs);
                 }
-                if self.showplan_text || self.showplan_xml {
+
+                let mut rs_opt = if !self.fmtonly && self.tx_staged_ops.is_empty() {
+                    match pockettsql_planner::try_plan_and_execute(
+                        eff_sel,
+                        &self.conn,
+                        self,
+                        planner_cfg,
+                    ) {
+                        Ok(opt) => opt,
+                        Err(e) => {
+                            self.drop_mstvf_temps(&mstvf_temps);
+                            return Err(e);
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                let mut rs = if let Some(planned_rs) = rs_opt.take() {
                     self.drop_mstvf_temps(&mstvf_temps);
-                    return self.emit_showplan(&bound.sql, outputs);
-                }
-                let rs_res = self.run_bound_query(&bound);
-                self.drop_mstvf_temps(&mstvf_temps);
-                let mut rs = rs_res?;
+                    planned_rs
+                } else {
+                    let rw_sel = pockettsql_planner::rewrite_select(eff_sel);
+                    let exec_sel = rw_sel.as_ref().unwrap_or(eff_sel);
+                    let bound = bind_select(exec_sel, &self.conn, self);
+                    let bound = match bound {
+                        Ok(b) => b,
+                        Err(e) => {
+                            self.drop_mstvf_temps(&mstvf_temps);
+                            return Err(e);
+                        }
+                    };
+                    if self.fmtonly {
+                        self.drop_mstvf_temps(&mstvf_temps);
+                        outputs.push(ExecOutput::ResultSet(ResultSet {
+                            columns: bound.columns,
+                            rows: Vec::new(),
+                        }));
+                        self.rowcount = 0;
+                        return Ok(FlowSignal::None);
+                    }
+                    if self.showplan_text || self.showplan_xml {
+                        self.drop_mstvf_temps(&mstvf_temps);
+                        return self.emit_showplan(&bound.sql, outputs);
+                    }
+                    let rs_res = self.run_bound_query(&bound);
+                    self.drop_mstvf_temps(&mstvf_temps);
+                    rs_res?
+                };
                 let count = rs.rows.len() as u64;
                 if let Some(fj) = &sel.for_json {
                     let json_str = format_resultset_as_json(&rs, fj);
@@ -3173,6 +3230,7 @@ impl Session {
                     for_json: None,
                     for_xml: None,
                     max_recursion: None,
+                    query_hints: Default::default(),
                 };
                 let (sel_rewritten, mstvf_temps) = self.materialize_mstvfs_in_select(&sel)?;
                 let eff_sel = sel_rewritten.as_ref().unwrap_or(&sel);
@@ -3675,6 +3733,7 @@ impl Session {
             for_json: None,
             for_xml: None,
             max_recursion: None,
+            query_hints: Default::default(),
         };
         let bound = bind_select(&sel, &self.conn, self)?;
         let mut stmt = self
@@ -6839,6 +6898,7 @@ impl Session {
                         for_json: None,
                         for_xml: None,
                         max_recursion: None,
+                        query_hints: Default::default(),
                     };
                     if let Ok(b) = bind_select(&rowid_sel, &self.conn, self)
                         && let Some(from_idx) = b.sql.find(" FROM ")
@@ -7322,6 +7382,44 @@ impl Session {
         format!(
             "<ShowPlanXML xmlns=\"http://schemas.microsoft.com/sqlserver/2004/07/showplan\" Version=\"1.5\" Build=\"16.0.1000.6\"><BatchSequence><Batch><Statements><StmtSimple StatementText=\"{escaped_stmt}\" StatementId=\"1\" StatementCompId=\"1\" StatementType=\"SELECT\"><QueryPlan CachedPlanSize=\"16\" CompileTime=\"1\" CompileCPU=\"1\">{ops_xml}</QueryPlan></StmtSimple></Statements></Batch></BatchSequence></ShowPlanXML>"
         )
+    }
+
+    fn emit_planner_showplan(
+        &mut self,
+        sel: &SelectStmt,
+        plan: &pockettsql_planner::PhysicalPlan,
+        outputs: &mut Vec<ExecOutput>,
+    ) -> Result<FlowSignal, SqlError> {
+        let stmt_summary = format!("SELECT /*+ CBO */ FROM {}", first_select_table_name(sel));
+        if self.showplan_xml {
+            let xml = pockettsql_planner::format_plan_xml(&stmt_summary, plan);
+            outputs.push(ExecOutput::ResultSet(ResultSet {
+                columns: vec![ColumnMeta::new(
+                    "Microsoft SQL Server 2005 XML Showplan",
+                    SqlType::NVarChar(None),
+                    true,
+                    false,
+                )],
+                rows: vec![vec![SqlValue::String(xml)]],
+            }));
+            self.rowcount = 1;
+        } else {
+            let lines = pockettsql_planner::format_plan_text(&stmt_summary, plan);
+            let rows: Vec<Vec<SqlValue>> =
+                lines.into_iter().map(|s| vec![SqlValue::String(s)]).collect();
+            self.rowcount = rows.len() as i32;
+            outputs.push(ExecOutput::ResultSet(ResultSet {
+                columns: vec![ColumnMeta::new("StmtText", SqlType::NVarChar(None), true, false)],
+                rows,
+            }));
+        }
+        if !self.nocount {
+            outputs.push(ExecOutput::RowCount {
+                count: self.rowcount as u64,
+                is_select: true,
+            });
+        }
+        Ok(FlowSignal::None)
     }
 
     fn emit_showplan(
@@ -8583,6 +8681,7 @@ fn build_target_select(
         for_json: None,
         for_xml: None,
         max_recursion: None,
+        query_hints: Default::default(),
     }
 }
 

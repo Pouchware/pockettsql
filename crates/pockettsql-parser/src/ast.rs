@@ -411,6 +411,9 @@ pub enum Stmt {
         state: Expr,
         args: Vec<Expr>,
     },
+    UpdateStatistics {
+        target: ObjectName,
+    },
     NoOp,
 }
 
@@ -460,6 +463,20 @@ pub struct SelectAssignStmt {
     pub order_by: Vec<OrderByExpr>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinHint {
+    Hash,
+    Merge,
+    Loop,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QueryHints {
+    pub join_hint: Option<JoinHint>,
+    pub maxdop: Option<u32>,
+    pub force_order: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SelectStmt {
     pub ctes: Vec<Cte>,
@@ -470,6 +487,7 @@ pub struct SelectStmt {
     pub for_json: Option<ForJsonSpec>,
     pub for_xml: Option<ForXmlSpec>,
     pub max_recursion: Option<u32>,
+    pub query_hints: QueryHints,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -734,6 +752,7 @@ pub enum TableFactor {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Join {
     pub join_type: JoinType,
+    pub hint: Option<JoinHint>,
     pub right: TableFactor,
     pub on: Option<Expr>,
 }

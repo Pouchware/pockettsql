@@ -1,0 +1,112 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 3 * * 1'
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Workspace Tests
+        run: cargo test --workspace
+      - name: Build Server Binary
+        run: cargo build --bin pockettsql-server
+
+  dotnet-compat:
+    needs: rust
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Build pockettsql-server
+        run: cargo build --bin pockettsql-server
+      - name: Run .NET 10 Compatibility Suite
+        working-directory: tests/dotnet-compat
+        run: dotnet test DotnetCompat.csproj -p:UseMicrosoftTestingPlatformRunner=false --verbosity normal
+
+  node-compat:
+    needs: rust
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Build pockettsql-server
+        run: cargo build --bin pockettsql-server
+      - name: Run Node.js (mssql/tedious) Suite
+        working-directory: tests/node-compat
+        run: npm install --no-audit --no-fund && node --test
+
+  go-compat:
+    needs: rust
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+      - name: Build pockettsql-server
+        run: cargo build --bin pockettsql-server
+      - name: Run Go (go-mssqldb) Suite
+        working-directory: tests/go-compat
+        run: go test -count=1 -v ./...
+
+  differential-oracle:
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
+    needs: rust
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - version: '2022'
+            compat: '160'
+            image: 'mcr.microsoft.com/mssql/server:2022-latest'
+          - version: '2025'
+            compat: '170'
+            image: 'mcr.microsoft.com/mssql/server:2025-latest'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Start SQL Server Oracle (${{ matrix.version }})
+        run: |
+          docker run -d --name sql-oracle -e ACCEPT_EULA=Y -e MSSQL_SA_PASSWORD='Oracle!Password2026' -e MSSQL_PID=Developer -p 11433:1433 ${{ matrix.image }}
+          for i in $(seq 1 45); do
+            if docker exec sql-oracle /opt/mssql-tools18/bin/sqlcmd -S localhost -C -U sa -P 'Oracle!Password2026' -Q "SELECT 1" >/dev/null 2>&1; then
+              exit 0
+            fi
+            sleep 2
+          done
+          exit 1
+      - name: Run Differential Oracle (${{ matrix.version }})
+        env:
+          MSSQL_ORACLE_ADDR: 127.0.0.1,11433
+          MSSQL_ORACLE_PASSWORD: Oracle!Password2026
+          MSSQL_ORACLE_VERSION: ${{ matrix.version }}
+          MSSQL_ORACLE_COMPAT: ${{ matrix.compat }}
+        run: cargo test -p pockettsql-server --test differential_oracle -- --nocapture
+      - name: Cleanup Oracle Container
+        if: always()
+        run: docker rm -f sql-oracle || true

@@ -1,0 +1,16 @@
+services:
+  pockettsql:
+    build: .
+    ports:
+      - "11433:1433"
+      - "18080:8080"
+    command: ["--host", "0.0.0.0", "--port", "1433", "--memory", "--health-port", "8080"]
+
+  sqlserver:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    platform: linux/amd64
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_SA_PASSWORD: "OraclePass123!"
+    ports:
+      - "11434:1433"

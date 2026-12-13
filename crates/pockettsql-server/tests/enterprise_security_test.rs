@@ -1,0 +1,463 @@
+use std::net::SocketAddr;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
+use pockettsql_catalog::FileIoPolicy;
+use pockettsql_server::{ServerOptions, ServerStorage, start_server_with_shutdown};
+use pockettsql_tds::FedAuthConfig;
+use pockettsql_tds::login7::{decode_utf16le, encode_utf16le};
+use pockettsql_tds::packet::{PacketType, read_tds_message, write_tds_message};
+use pockettsql_tds::prelogin::ENCRYPT_OFF;
+use serde::Serialize;
+use tokio::net::TcpStream;
+
+fn prelogin_pkt(enc: u8) -> Vec<u8> {
+    vec![0x01, 0x00, 0x06, 0x00, 0x01, 0xFF, enc]
+}
+
+fn build_login7_with_featureext(
+    user: &str,
+    password: &str,
+    db: &str,
+    column_encryption: bool,
+    fedauth_token: Option<&str>,
+) -> Vec<u8> {
+    let mut fixed = vec![0u8; 94];
+    fixed[8..12].copy_from_slice(&4096_u32.to_le_bytes());
+    if column_encryption || fedauth_token.is_some() {
+        fixed[27] |= 0x10; // fExtension
+    }
+
+    let mut tail = Vec::new();
+    let mut append_utf16 = |off_slot: usize, text: &str, is_pw: bool| {
+        let off = (94 + tail.len()) as u16;
+        let cch = text.encode_utf16().count() as u16;
+        for u in text.encode_utf16() {
+            let mut b = u.to_le_bytes();
+            if is_pw {
+                b[0] = b[0].rotate_right(4) ^ 0xA5;
+                b[1] = b[1].rotate_right(4) ^ 0xA5;
+            }
+            tail.extend_from_slice(&b);
+        }
+        fixed[off_slot..off_slot + 2].copy_from_slice(&off.to_le_bytes());
+        fixed[off_slot + 2..off_slot + 4].copy_from_slice(&cch.to_le_bytes());
+    };
+
+    append_utf16(40, user, false);
+    append_utf16(44, password, true);
+    append_utf16(48, "enterprise_security_test", false);
+    append_utf16(68, db, false);
+
+    if column_encryption || fedauth_token.is_some() {
+        let dw_off_slot = (94 + tail.len()) as u16;
+        fixed[86..88].copy_from_slice(&dw_off_slot.to_le_bytes());
+        fixed[88..90].copy_from_slice(&4_u16.to_le_bytes());
+        let ext_start = (94 + tail.len() + 4) as u32;
+        tail.extend_from_slice(&ext_start.to_le_bytes());
+
+        if let Some(tok) = fedauth_token {
+            let tok_bytes = encode_utf16le(tok);
+            let data_len = (1 + 4 + tok_bytes.len()) as u32;
+            tail.push(0x02); // FEDAUTH
+            tail.extend_from_slice(&data_len.to_le_bytes());
+            tail.push(0x02); // SecurityToken option
+            tail.extend_from_slice(&(tok_bytes.len() as u32).to_le_bytes());
+            tail.extend_from_slice(&tok_bytes);
+        }
+        if column_encryption {
+            tail.push(0x04); // COLUMNENCRYPTION
+            tail.extend_from_slice(&1_u32.to_le_bytes());
+            tail.push(0x01); // version 1
+        }
+        tail.push(0xFF); // FeatureId terminator
+    }
+
+    let total = (94 + tail.len()) as u32;
+    fixed[0..4].copy_from_slice(&total.to_le_bytes());
+    fixed.extend_from_slice(&tail);
+    fixed
+}
+
+fn sql_batch_pkt(sql: &str) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(4 + sql.len() * 2);
+    payload.extend_from_slice(&4_u32.to_le_bytes());
+    for u in sql.encode_utf16() {
+        payload.extend_from_slice(&u.to_le_bytes());
+    }
+    payload
+}
+
+async fn tds_handshake(
+    addr: SocketAddr,
+    user: &str,
+    pw: &str,
+    db: &str,
+    col_enc: bool,
+    fedauth: Option<&str>,
+) -> (TcpStream, Vec<u8>) {
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    write_tds_message(&mut s, PacketType::PreLogin, 0, 4096, &prelogin_pkt(ENCRYPT_OFF))
+        .await
+        .unwrap();
+    let _ = read_tds_message(&mut s).await.unwrap().unwrap();
+    let l7 = build_login7_with_featureext(user, pw, db, col_enc, fedauth);
+    write_tds_message(&mut s, PacketType::Login7, 0, 4096, &l7)
+        .await
+        .unwrap();
+    let (_, _, resp) = read_tds_message(&mut s).await.unwrap().unwrap();
+    (s, resp)
+}
+
+async fn exec_sql(stream: &mut TcpStream, sql: &str) -> Vec<u8> {
+    write_tds_message(stream, PacketType::SqlBatch, 0, 4096, &sql_batch_pkt(sql))
+        .await
+        .unwrap();
+    let (_, _, payload) = read_tds_message(stream).await.unwrap().unwrap();
+    payload
+}
+
+fn extract_errors(payload: &[u8]) -> Vec<(i32, String)> {
+    let mut out = Vec::new();
+    for i in 0..payload.len() {
+        if payload[i] == 0xAA && i + 11 < payload.len() {
+            let tok_len = u16::from_le_bytes([payload[i + 1], payload[i + 2]]) as usize;
+            let body_start = i + 3;
+            let body_end = body_start + tok_len;
+            if body_end <= payload.len() && tok_len >= 8 {
+                let err_num = i32::from_le_bytes([
+                    payload[body_start],
+                    payload[body_start + 1],
+                    payload[body_start + 2],
+                    payload[body_start + 3],
+                ]);
+                let msg_cch =
+                    u16::from_le_bytes([payload[body_start + 6], payload[body_start + 7]]) as usize;
+                let msg_start = body_start + 8;
+                let msg_end = msg_start + msg_cch * 2;
+                if msg_end <= body_end {
+                    out.push((err_num, decode_utf16le(&payload[msg_start..msg_end])));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn contains_utf16(payload: &[u8], needle: &str) -> bool {
+    let enc = encode_utf16le(needle);
+    payload.windows(enc.len()).any(|w| w == enc.as_slice())
+}
+
+fn parse_single_int_rows(payload: &[u8]) -> Vec<i32> {
+    let mut is_intn = false;
+    if let Some(mpos) = payload.iter().position(|&b| b == 0x81)
+        && mpos + 9 < payload.len()
+    {
+        is_intn = payload[mpos + 9] == 0x26;
+    }
+    let mut vals = Vec::new();
+    let mut i = payload.iter().position(|&b| b == 0x81).unwrap_or(0);
+    while i < payload.len() {
+        if payload[i] == 0xD1 {
+            if is_intn {
+                if i + 5 < payload.len() && payload[i + 1] == 4 {
+                    vals.push(i32::from_le_bytes([
+                        payload[i + 2],
+                        payload[i + 3],
+                        payload[i + 4],
+                        payload[i + 5],
+                    ]));
+                    i += 6;
+                    continue;
+                }
+            } else if i + 4 < payload.len() {
+                vals.push(i32::from_le_bytes([
+                    payload[i + 1],
+                    payload[i + 2],
+                    payload[i + 3],
+                    payload[i + 4],
+                ]));
+                i += 5;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    vals
+}
+
+#[derive(Serialize)]
+struct TestClaims<'a> {
+    sub: &'a str,
+    upn: &'a str,
+    iss: &'a str,
+    aud: &'a str,
+    exp: usize,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tde_aes256_gcm_backup_and_restore_e2e() {
+    let base = std::env::temp_dir().join(format!("pockettsql_tde_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let enc_bak = base.join("app_encrypted.bak");
+    let policy = FileIoPolicy {
+        allow_file_io: true,
+        backup_dir: Some(base.clone()),
+        bulk_dir: None,
+    };
+
+    // Server A with TDE master key creates encrypted DB and backup.
+    let (stx_a, srx_a) = tokio::sync::watch::channel(false);
+    let (addr_a, _, handle_a) = start_server_with_shutdown(
+        ServerOptions {
+            addr: "127.0.0.1:0".parse().unwrap(),
+            storage: ServerStorage::Directory(base.join("srv_a")),
+            sa_password: Some("SecPass!2026".into()),
+            file_io_policy: policy.clone(),
+            tde_master_key: Some("EnterpriseRootKey!2026".into()),
+            wal_checkpoint_interval: None,
+            ..Default::default()
+        },
+        srx_a,
+    )
+    .await
+    .unwrap();
+
+    let (mut sa, lresp) = tds_handshake(addr_a, "sa", "SecPass!2026", "master", false, None).await;
+    assert!(lresp.contains(&0xAD));
+    let ddl = format!(
+        "CREATE MASTER KEY ENCRYPTION BY PASSWORD = 'DmkPass!2026';
+         CREATE CERTIFICATE TdeCert WITH SUBJECT = 'AppSec TDE Certificate';
+         CREATE DATABASE AppSec;
+         GO
+         USE AppSec;
+         CREATE TABLE dbo.Vault (Id INT PRIMARY KEY, SecretCode INT NOT NULL);
+         INSERT INTO dbo.Vault VALUES (1, 7777);
+         CREATE DATABASE ENCRYPTION KEY WITH ALGORITHM = AES_256 ENCRYPTION BY SERVER CERTIFICATE TdeCert;
+         ALTER DATABASE AppSec SET ENCRYPTION ON;
+         BACKUP DATABASE AppSec TO DISK = '{}';",
+        enc_bak.display()
+    );
+    let ddl_resp = exec_sql(&mut sa, &ddl).await;
+    assert!(extract_errors(&ddl_resp).is_empty(), "TDE DDL err: {:?}", extract_errors(&ddl_resp));
+
+    let dm_resp = exec_sql(
+        &mut sa,
+        "SELECT encryption_state FROM sys.dm_database_encryption_keys WHERE database_name = N'AppSec';",
+    )
+    .await;
+    assert_eq!(parse_single_int_rows(&dm_resp), vec![3]);
+    let dek_bytes = std::fs::read(&enc_bak).unwrap();
+    assert!(dek_bytes.starts_with(b"MSQLTDE1"), "expected AES-256-GCM MSQLTDE1 header");
+    drop(sa);
+    let _ = stx_a.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle_a).await;
+
+    // Server B with wrong TDE master key fails restore with Msg 33111.
+    let (stx_b, srx_b) = tokio::sync::watch::channel(false);
+    let (addr_b, _, handle_b) = start_server_with_shutdown(
+        ServerOptions {
+            addr: "127.0.0.1:0".parse().unwrap(),
+            storage: ServerStorage::Directory(base.join("srv_b")),
+            sa_password: Some("SecPass!2026".into()),
+            file_io_policy: policy.clone(),
+            tde_master_key: Some("WrongMasterKey".into()),
+            wal_checkpoint_interval: None,
+            ..Default::default()
+        },
+        srx_b,
+    )
+    .await
+    .unwrap();
+    let (mut sb, _) = tds_handshake(addr_b, "sa", "SecPass!2026", "master", false, None).await;
+    let bad_restore = exec_sql(
+        &mut sb,
+        &format!("RESTORE DATABASE AppSec FROM DISK = '{}';", enc_bak.display()),
+    )
+    .await;
+    let bad_errs = extract_errors(&bad_restore);
+    assert!(
+        bad_errs.iter().any(|(n, _)| *n == 33111),
+        "expected Msg 33111 on wrong master key, got {bad_errs:?}"
+    );
+    drop(sb);
+    let _ = stx_b.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle_b).await;
+
+    // Server C with matching TDE master key restores decrypted database intact.
+    let (stx_c, srx_c) = tokio::sync::watch::channel(false);
+    let (addr_c, _, handle_c) = start_server_with_shutdown(
+        ServerOptions {
+            addr: "127.0.0.1:0".parse().unwrap(),
+            storage: ServerStorage::Directory(base.join("srv_c")),
+            sa_password: Some("SecPass!2026".into()),
+            file_io_policy: policy,
+            tde_master_key: Some("EnterpriseRootKey!2026".into()),
+            wal_checkpoint_interval: None,
+            ..Default::default()
+        },
+        srx_c,
+    )
+    .await
+    .unwrap();
+    let (mut sc, _) = tds_handshake(addr_c, "sa", "SecPass!2026", "master", false, None).await;
+    let ok_restore = exec_sql(
+        &mut sc,
+        &format!(
+            "RESTORE DATABASE AppSec FROM DISK = '{}'; USE AppSec; SELECT SecretCode FROM dbo.Vault;",
+            enc_bak.display()
+        ),
+    )
+    .await;
+    assert!(extract_errors(&ok_restore).is_empty(), "{:?}", extract_errors(&ok_restore));
+    assert_eq!(parse_single_int_rows(&ok_restore), vec![7777]);
+
+    drop(sc);
+    let _ = stx_c.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle_c).await;
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn always_encrypted_and_entra_fedauth_jwt_e2e() {
+    let secret = "super-secret-entra-signing-key-32bytes";
+    let issuer = "https://login.microsoftonline.com/contoso-tenant/v2.0";
+    let audience = "https://database.windows.net/";
+
+    let (stx, srx) = tokio::sync::watch::channel(false);
+    let (addr, _, handle) = start_server_with_shutdown(
+        ServerOptions {
+            addr: "127.0.0.1:0".parse().unwrap(),
+            storage: ServerStorage::Memory,
+            sa_password: Some("SecPass!2026".into()),
+            wal_checkpoint_interval: None,
+            fedauth: Some(FedAuthConfig {
+                issuer: Some(issuer.into()),
+                audience: Some(audience.into()),
+                hs256_secret: Some(secret.into()),
+                rsa_pub_pem: None,
+            }),
+            ..Default::default()
+        },
+        srx,
+    )
+    .await
+    .unwrap();
+
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as usize;
+    let valid_jwt = encode(
+        &Header::new(Algorithm::HS256),
+        &TestClaims {
+            sub: "sub-123",
+            upn: "alice@contoso.com",
+            iss: issuer,
+            aud: audience,
+            exp: now + 300,
+        },
+        &EncodingKey::from_secret(secret.as_bytes()),
+    )
+    .unwrap();
+
+    // 1. Valid FEDAUTH JWT + COLUMNENCRYPTION FEATUREEXT (0x02 + 0x04)
+    let (mut s_jwt, login_resp) =
+        tds_handshake(addr, "", "", "master", true, Some(&valid_jwt)).await;
+    assert!(login_resp.contains(&0xAD), "expected LOGINACK");
+    assert!(login_resp.contains(&0xAE), "expected FEATUREEXTACK");
+    assert!(
+        login_resp
+            .windows(5)
+            .any(|w| w == [0x02, 0x00, 0x00, 0x00, 0x00]),
+        "expected FEDAUTH ack"
+    );
+    assert!(
+        login_resp
+            .windows(6)
+            .any(|w| w == [0x04, 0x01, 0x00, 0x00, 0x00, 0x01]),
+        "expected COLUMNENCRYPTION ack"
+    );
+
+    let who_resp = exec_sql(&mut s_jwt, "SELECT SUSER_SNAME();").await;
+    assert!(contains_utf16(&who_resp, "alice@contoso.com"), "expected JWT upn from SUSER_SNAME()");
+
+    // 2. Always Encrypted DDL & catalog views
+    let ae_ddl = exec_sql(
+        &mut s_jwt,
+        "CREATE COLUMN MASTER KEY CmkHsm WITH (KEY_STORE_PROVIDER_NAME = N'MSSQL_CERTIFICATE_STORE', KEY_PATH = N'CurrentUser/My/THUMB1');
+         CREATE COLUMN ENCRYPTION KEY CekPay WITH VALUES (COLUMN_MASTER_KEY = CmkHsm, ALGORITHM = N'RSA_OAEP', ENCRYPTED_VALUE = 0x01020304AABB);
+         CREATE TABLE dbo.Payroll (
+             Id INT PRIMARY KEY,
+             SSN NVARCHAR(20) ENCRYPTED WITH (
+                 COLUMN_ENCRYPTION_KEY = CekPay,
+                 ENCRYPTION_TYPE = DETERMINISTIC,
+                 ALGORITHM = 'AEAD_AES_256_CBC_HMAC_SHA_256'
+             ) NOT NULL
+         );
+         SELECT COUNT(*) FROM sys.column_master_keys;
+         SELECT COUNT(*) FROM sys.column_encryption_keys;
+         SELECT encryption_type FROM sys.columns WHERE name = N'SSN';
+         DROP TABLE dbo.Payroll;
+         DROP COLUMN ENCRYPTION KEY CekPay;
+         DROP COLUMN MASTER KEY CmkHsm;",
+    )
+    .await;
+    assert!(extract_errors(&ae_ddl).is_empty(), "Always Encrypted error: {:?}", extract_errors(&ae_ddl));
+    assert_eq!(parse_single_int_rows(&ae_ddl), vec![1, 1, 1]);
+    drop(s_jwt);
+
+    // 3. Expired, wrong-audience, and tampered-signature JWTs are rejected with Msg 18456.
+    let expired_jwt = encode(
+        &Header::new(Algorithm::HS256),
+        &TestClaims {
+            sub: "sub-1",
+            upn: "bob@contoso.com",
+            iss: issuer,
+            aud: audience,
+            exp: now.saturating_sub(120),
+        },
+        &EncodingKey::from_secret(secret.as_bytes()),
+    )
+    .unwrap();
+    let wrong_aud_jwt = encode(
+        &Header::new(Algorithm::HS256),
+        &TestClaims {
+            sub: "sub-2",
+            upn: "bob@contoso.com",
+            iss: issuer,
+            aud: "https://wrong.audience/",
+            exp: now + 300,
+        },
+        &EncodingKey::from_secret(secret.as_bytes()),
+    )
+    .unwrap();
+    let bad_sig_jwt = encode(
+        &Header::new(Algorithm::HS256),
+        &TestClaims {
+            sub: "sub-3",
+            upn: "mallory@contoso.com",
+            iss: issuer,
+            aud: audience,
+            exp: now + 300,
+        },
+        &EncodingKey::from_secret(b"attacker-wrong-secret"),
+    )
+    .unwrap();
+
+    for (label, tok) in [
+        ("expired", expired_jwt),
+        ("wrong_aud", wrong_aud_jwt),
+        ("bad_sig", bad_sig_jwt),
+    ] {
+        let (_, resp) = tds_handshake(addr, "bob", "", "master", false, Some(&tok)).await;
+        assert!(!resp.contains(&0xAD), "{label} JWT must not receive LOGINACK");
+        let errs = extract_errors(&resp);
+        assert!(
+            errs.iter().any(|(n, _)| *n == 18456),
+            "{label} JWT expected Msg 18456, got {errs:?}"
+        );
+    }
+
+    let _ = stx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+}

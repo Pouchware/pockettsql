@@ -1745,7 +1745,7 @@ fn lower_table_factor(
                                 WHEN MAX(CASE WHEN c.operation = 'I' THEN 1 ELSE 0 END) = 1 THEN 'I' \
                                 ELSE 'U' \
                             END AS \"SYS_CHANGE_OPERATION\", \
-                            CAST((SELECT c2.changed_cols FROM __sys_ct_changes c2 WHERE c2.object_id = {oid} AND c2.change_seq = MAX(c.change_seq)) AS BLOB) AS \"SYS_CHANGE_COLUMNS\", \
+                            CAST((SELECT c2.changed_cols FROM __sys_ct_changes c2 WHERE c2.object_id = {oid} AND c2.pk_json = c.pk_json AND ({ver_sql} IS NULL OR c2.change_version > ({ver_sql})) ORDER BY c2.change_seq DESC LIMIT 1) AS BLOB) AS \"SYS_CHANGE_COLUMNS\", \
                             CAST(NULL AS BLOB) AS \"SYS_CHANGE_CONTEXT\" \
                             {} \
                           FROM __sys_ct_changes c \

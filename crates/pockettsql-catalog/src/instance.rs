@@ -17,6 +17,7 @@ use uuid::Uuid;
 use crate::applock::AppLockRegistry;
 use crate::broker::BrokerRegistry;
 use crate::functions::{SequenceState, SessionRuntimeInfo, register_sqlite_extensions};
+use crate::locks::{LockManager, SnapshotManager};
 use crate::schema::{ensure_schema, initialize_db_catalog, initialize_msdb_agent_tables, sync_databases_cache};
 use crate::writer::WriteCoordinator;
 
@@ -86,6 +87,8 @@ pub struct Instance {
     pub app_locks: AppLockRegistry,
     pub broker: BrokerRegistry,
     pub write_coordinator: Arc<WriteCoordinator>,
+    pub lock_manager: LockManager,
+    pub snapshot_manager: SnapshotManager,
 }
 
 impl Instance {
@@ -105,6 +108,8 @@ impl Instance {
             app_locks: AppLockRegistry::new(),
             broker: BrokerRegistry::new(),
             write_coordinator: Arc::new(WriteCoordinator::new()),
+            lock_manager: LockManager::new(),
+            snapshot_manager: SnapshotManager::new(),
         });
         inst.bootstrap()?;
         Ok(inst)
@@ -128,6 +133,8 @@ impl Instance {
             app_locks: AppLockRegistry::new(),
             broker: BrokerRegistry::new(),
             write_coordinator: Arc::new(WriteCoordinator::new()),
+            lock_manager: LockManager::new(),
+            snapshot_manager: SnapshotManager::new(),
         });
         inst.bootstrap()?;
         Ok(inst)
@@ -386,6 +393,20 @@ impl Instance {
         let dbs = self.list_databases_from(&master)?;
         sync_databases_cache(&master, &dbs)?;
         self.initialized_dbs.lock().insert("master".to_string(), ver);
+        Ok(())
+    }
+
+    pub fn set_database_snapshot_options(
+        &self,
+        name: &str,
+        allow_snapshot: Option<bool>,
+        rcsi: Option<bool>,
+    ) -> Result<(), SqlError> {
+        let canonical = self
+            .resolve_database_name(name)?
+            .ok_or_else(|| SqlError::database_not_found(name))?;
+        self.snapshot_manager
+            .set_db_flags(&canonical, allow_snapshot, rcsi);
         Ok(())
     }
 

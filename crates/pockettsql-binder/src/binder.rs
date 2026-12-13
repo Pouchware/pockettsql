@@ -1091,6 +1091,7 @@ fn lower_table_factor(
             name,
             system_time,
             alias,
+            ..
         } => {
             if name.parts.len() == 1 {
                 let key = name.table_name().to_ascii_lowercase();

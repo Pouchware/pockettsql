@@ -4,6 +4,7 @@ pub mod fts;
 pub mod functions;
 pub mod hierarchy;
 pub mod instance;
+pub mod locks;
 pub mod schema;
 pub mod spatial;
 pub mod tz;
@@ -16,6 +17,7 @@ pub use functions::{
     SequenceState, SessionRuntimeInfo, parse_datetime_any, register_sqlite_extensions,
 };
 pub use instance::{FileIoPolicy, Instance, StorageConfig, StorageMode, SyncMode};
+pub use locks::{IsolationLevel, LockKey, LockManager, LockMode, SnapshotManager};
 pub use writer::WriteCoordinator;
 pub use schema::{
     ColumnCatalogMeta, FullTextIndexMeta, ModuleMeta, ParamCatalogMeta, SecurityPolicyMeta,

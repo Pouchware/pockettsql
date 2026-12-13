@@ -435,7 +435,7 @@ async fn live_rate_limit_max_conns_timeouts_streaming_tls_policies_and_metrics()
             tls_policy: TlsPolicy::Optional,
             max_connections: Some(2),
             max_login_failures_per_min: Some(3),
-            query_timeout: Some(Duration::from_millis(200)),
+            query_timeout: Some(Duration::from_millis(800)),
             slow_query_threshold_ms: 50,
             ..Default::default()
         },

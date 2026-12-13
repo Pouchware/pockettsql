@@ -10,12 +10,12 @@ use pockettsql_binder::{
     sql_value_to_sqlite_param, sqlite_ident, sqlite_table_ref, sqlite_value_to_sql_value,
 };
 use pockettsql_catalog::{
-    ColumnCatalogMeta, Instance, LockOwner, ParamCatalogMeta, SequenceState, SessionRuntimeInfo,
-    TableMeta, create_fulltext_catalog, create_fulltext_index_meta, create_synonym,
-    create_table_type, drop_fulltext_catalog, drop_fulltext_index_meta, drop_module, drop_synonym,
-    drop_table_type, drop_trigger, find_fulltext_index, find_module, find_synonym, find_table,
-    find_table_type, find_triggers_for_table, upsert_module, upsert_module_parameters,
-    upsert_trigger,
+    ColumnCatalogMeta, Instance, IsolationLevel, LockKey, LockMode, LockOwner, ParamCatalogMeta,
+    SequenceState, SessionRuntimeInfo, TableMeta, create_fulltext_catalog,
+    create_fulltext_index_meta, create_synonym, create_table_type, drop_fulltext_catalog,
+    drop_fulltext_index_meta, drop_module, drop_synonym, drop_table_type, drop_trigger,
+    find_fulltext_index, find_module, find_synonym, find_table, find_table_type,
+    find_triggers_for_table, upsert_module, upsert_module_parameters, upsert_trigger,
 };
 use pockettsql_parser::{
     AssignOp, Batch, ColumnDef, CreateTableStmt, DeleteStmt, ExecStmt, Expr, ForJsonSpec,
@@ -104,6 +104,11 @@ pub struct Session {
     parse_cache: ParseCache,
     current_dml_verb: &'static str,
     current_dml_target_oid: Option<i64>,
+    isolation_level: IsolationLevel,
+    lock_timeout_ms: i64,
+    tx_snapshot_ver: Option<u64>,
+    tx_touched_rows: Vec<(i64, String)>,
+    tx_has_writes: bool,
 }
 
 impl Session {
@@ -186,6 +191,11 @@ impl Session {
             parse_cache,
             current_dml_verb: "INSERT",
             current_dml_target_oid: None,
+            isolation_level: IsolationLevel::ReadCommitted,
+            lock_timeout_ms: -1,
+            tx_snapshot_ver: None,
+            tx_touched_rows: Vec::new(),
+            tx_has_writes: false,
         })
     }
 
@@ -472,7 +482,31 @@ impl Session {
 
     pub fn begin_tx(&mut self) -> Result<(), SqlError> {
         if self.trancount == 0 {
-            retry_busy(|| self.conn.execute_batch("BEGIN IMMEDIATE"))
+            let db_now = self.current_db();
+            if self.isolation_level == IsolationLevel::Snapshot {
+                let (allow_snap, _) = self.instance.snapshot_manager.db_flags(&db_now);
+                if !allow_snap {
+                    return Err(SqlError::new(
+                        3952,
+                        16,
+                        1,
+                        format!(
+                            "Snapshot isolation transaction failed accessing database '{db_now}' because snapshot isolation is not allowed in this database. Use ALTER DATABASE to allow snapshot isolation."
+                        ),
+                    ));
+                }
+                self.tx_snapshot_ver = Some(self.instance.snapshot_manager.begin_snapshot(&db_now));
+            } else {
+                let (_, rcsi) = self.instance.snapshot_manager.db_flags(&db_now);
+                if self.isolation_level == IsolationLevel::ReadCommitted && rcsi {
+                    self.tx_snapshot_ver = Some(self.instance.snapshot_manager.begin_snapshot(&db_now));
+                } else {
+                    self.tx_snapshot_ver = None;
+                }
+            }
+            self.tx_has_writes = false;
+            self.tx_touched_rows.clear();
+            retry_busy(|| self.conn.execute_batch("BEGIN DEFERRED"))
                 .map_err(|e| self.map_sqlite_err(e))?;
         } else {
             self.conn
@@ -497,9 +531,19 @@ impl Session {
             self.conn
                 .execute_batch("COMMIT")
                 .map_err(|e| self.map_sqlite_err(e))?;
+            if self.tx_has_writes || !self.tx_touched_rows.is_empty() {
+                let db_now = self.current_db();
+                self.instance
+                    .snapshot_manager
+                    .record_commit(&db_now, &self.tx_touched_rows);
+            }
+            self.tx_has_writes = false;
+            self.tx_touched_rows.clear();
+            self.tx_snapshot_ver = None;
             self.instance
                 .app_locks
                 .release_all_for_owner(LockOwner::Transaction(self.session_id));
+            self.instance.lock_manager.release_all(self.session_id);
         } else {
             self.conn
                 .execute_batch(&format!("RELEASE SAVEPOINT sp_{}", self.trancount))
@@ -525,9 +569,13 @@ impl Session {
         }
         let _ = self.conn.execute_batch("ROLLBACK");
         self.trancount = 0;
+        self.tx_has_writes = false;
+        self.tx_touched_rows.clear();
+        self.tx_snapshot_ver = None;
         self.instance
             .app_locks
             .release_all_for_owner(LockOwner::Transaction(self.session_id));
+        self.instance.lock_manager.release_all(self.session_id);
         Ok(())
     }
 
@@ -856,6 +904,7 @@ impl Session {
                 }
                 let (sel_rewritten, mstvf_temps) = self.materialize_mstvfs_in_select(sel)?;
                 let eff_sel = sel_rewritten.as_ref().unwrap_or(sel);
+                self.acquire_select_logical_locks(eff_sel)?;
                 let bound = bind_select(eff_sel, &self.conn, self);
                 let bound = match bound {
                     Ok(b) => b,
@@ -1033,6 +1082,10 @@ impl Session {
             Stmt::AlterDatabase {
                 name,
                 compatibility_level,
+                allow_snapshot_isolation,
+                read_committed_snapshot,
+                change_tracking: _,
+                encryption: _,
             } => {
                 let target_db = if name.eq_ignore_ascii_case("CURRENT") {
                     self.current_db()
@@ -1045,6 +1098,13 @@ impl Session {
                         self.runtime.write().compat_level = *lvl;
                     }
                     let _ = self.instance.sync_connection_db_cache(&self.conn);
+                }
+                if allow_snapshot_isolation.is_some() || read_committed_snapshot.is_some() {
+                    self.instance.set_database_snapshot_options(
+                        &target_db,
+                        *allow_snapshot_isolation,
+                        *read_committed_snapshot,
+                    )?;
                 }
                 outputs.push(ExecOutput::RowCount {
                     count: 0,
@@ -2095,6 +2155,14 @@ impl Session {
                     } else {
                         self.identity_insert_table = None;
                     }
+                } else if opt.option.eq_ignore_ascii_case("TRANSACTION ISOLATION LEVEL") {
+                    if let Some(lvl) = IsolationLevel::parse_tsql(&opt.value) {
+                        self.isolation_level = lvl;
+                    }
+                } else if opt.option.eq_ignore_ascii_case("LOCK_TIMEOUT")
+                    && let Ok(ms) = opt.value.trim().parse::<i64>()
+                {
+                    self.lock_timeout_ms = ms;
                 }
                 Ok(FlowSignal::None)
             }
@@ -2304,13 +2372,54 @@ impl Session {
             let (affected, lid_opt) = if let Some(coord_res) =
                 self.try_execute_via_write_coordinator(bound, &sqlite_params)
             {
-                coord_res?
+                let res = coord_res?;
+                if let Some(oid) = self.current_dml_target_oid {
+                    let db_now = self.current_db();
+                    self.instance
+                        .snapshot_manager
+                        .record_commit(&db_now, &[(oid, "__table__".into())]);
+                }
+                res
             } else {
-                let n = retry_busy(|| {
+                self.acquire_write_logical_locks_and_check_snapshot(bound, &sqlite_params)?;
+                let mut exec_res = if self.trancount > 0
+                    && !self.tx_has_writes
+                    && self.isolation_level != IsolationLevel::Snapshot
+                {
+                    // Single non-blocking attempt to upgrade DEFERRED -> write; on busy/snapshot conflict,
+                    // roll back the empty read snapshot immediately and acquire BEGIN IMMEDIATE.
                     self.conn
                         .execute(&bound.sql, rusqlite::params_from_iter(sqlite_params.iter()))
-                })
-                .map_err(|e| self.map_sqlite_err_for_write(e, bound))?;
+                } else {
+                    retry_busy(|| {
+                        self.conn
+                            .execute(&bound.sql, rusqlite::params_from_iter(sqlite_params.iter()))
+                    })
+                };
+                if let Err(rusqlite::Error::SqliteFailure(f, _)) = &exec_res
+                    && self.trancount > 0
+                    && !self.tx_has_writes
+                    && self.isolation_level != IsolationLevel::Snapshot
+                    && (f.code == rusqlite::ErrorCode::DatabaseBusy
+                        || f.code == rusqlite::ErrorCode::DatabaseLocked)
+                {
+                    let _ = self.conn.execute_batch("ROLLBACK;");
+                    retry_busy(|| self.conn.execute_batch("BEGIN IMMEDIATE;"))
+                        .map_err(|e| self.map_sqlite_err(e))?;
+                    exec_res = retry_busy(|| {
+                        self.conn
+                            .execute(&bound.sql, rusqlite::params_from_iter(sqlite_params.iter()))
+                    });
+                }
+                let n = exec_res.map_err(|e| self.map_sqlite_err_for_write(e, bound))?;
+                if self.trancount > 0 {
+                    self.tx_has_writes = true;
+                } else if let Some(oid) = self.current_dml_target_oid {
+                    let db_now = self.current_db();
+                    self.instance
+                        .snapshot_manager
+                        .record_commit(&db_now, &[(oid, "__table__".into())]);
+                }
                 let lid = if bound.track_identity {
                     Some(self.conn.last_insert_rowid())
                 } else {
@@ -2389,6 +2498,10 @@ impl Session {
         }
 
         let cur_db = self.current_db();
+        let (allow_snap, _) = self.instance.snapshot_manager.db_flags(&cur_db);
+        if allow_snap && !bound.sql.starts_with("INSERT ") {
+            return None;
+        }
         let (alias, shard_path) = self.instance.shard_db_spec(&cur_db, &filegroup)?;
         let exec_sql = if alias != "main" {
             let prefix = format!("{}.", sqlite_ident(&alias));
@@ -5117,7 +5230,260 @@ impl Drop for Session {
         self.instance
             .app_locks
             .release_all_for_owner(LockOwner::Session(self.session_id));
+        self.instance.lock_manager.release_all(self.session_id);
     }
+}
+
+impl Session {
+    fn acquire_select_logical_locks(&self, sel: &SelectStmt) -> Result<(), SqlError> {
+        if self.trancount <= 0 {
+            return Ok(());
+        }
+        let SetExpr::Query(q) = &sel.body else {
+            return Ok(());
+        };
+        let db_now = self.current_db();
+        for tref in &q.from {
+            let mut factors: Vec<&TableFactor> = vec![&tref.factor];
+            for j in &tref.joins {
+                factors.push(&j.right);
+            }
+            for f in factors {
+                let TableFactor::Table { name, hints, .. } = f else {
+                    continue;
+                };
+                if is_temp_or_var_obj(name) {
+                    continue;
+                }
+                let has_nolock = hints
+                    .iter()
+                    .any(|h| h == "NOLOCK" || h == "READUNCOMMITTED");
+                if has_nolock || self.isolation_level == IsolationLevel::ReadUncommitted {
+                    continue;
+                }
+                let mode = if hints.iter().any(|h| h == "XLOCK") {
+                    Some(LockMode::Exclusive)
+                } else if hints.iter().any(|h| h == "UPDLOCK") {
+                    Some(LockMode::Update)
+                } else if hints.iter().any(|h| h == "HOLDLOCK" || h == "REPEATABLEREAD" || h == "SERIALIZABLE")
+                    || matches!(
+                        self.isolation_level,
+                        IsolationLevel::RepeatableRead | IsolationLevel::Serializable
+                    )
+                {
+                    Some(LockMode::Shared)
+                } else {
+                    None
+                };
+                let Some(lock_mode) = mode else {
+                    continue;
+                };
+                let schema = name.schema_name().unwrap_or("dbo");
+                let Some(tm) = find_table(&self.conn, schema, name.table_name())? else {
+                    continue;
+                };
+                // Probe matching rowids on filtered single-table SELECT so disjoint rows do not block each other.
+                let mut row_locked = false;
+                if q.from.len() == 1
+                    && tref.joins.is_empty()
+                    && let Some(w) = &q.where_clause
+                    && let Some(first_col) = tm.columns.first()
+                {
+                    let rowid_sel = SelectStmt {
+                        ctes: sel.ctes.clone(),
+                        body: SetExpr::Query(QuerySpec {
+                            distinct: false,
+                            top: q.top.clone(),
+                            projection: vec![SelectItem::Expr {
+                                expr: Expr::Ident(first_col.name.clone()),
+                                alias: None,
+                            }],
+                            into: None,
+                            from: vec![pockettsql_parser::TableRef {
+                                factor: TableFactor::Table {
+                                    name: name.clone(),
+                                    system_time: None,
+                                    hints: Vec::new(),
+                                    alias: None,
+                                },
+                                joins: Vec::new(),
+                            }],
+                            where_clause: Some(w.clone()),
+                            group_by: Vec::new(),
+                            group_by_sets: None,
+                            having: None,
+                            window_defs: Vec::new(),
+                        }),
+                        order_by: Vec::new(),
+                        offset: None,
+                        fetch: None,
+                        for_json: None,
+                        for_xml: None,
+                        max_recursion: None,
+                    };
+                    if let Ok(b) = bind_select(&rowid_sel, &self.conn, self)
+                        && let Some(from_idx) = b.sql.find(" FROM ")
+                    {
+                        let probe_sql = format!("SELECT rowid{}", &b.sql[from_idx..]);
+                        let sqlite_params: Vec<rusqlite::types::Value> =
+                            b.params.iter().map(sql_value_to_sqlite_param).collect();
+                        if let Ok(mut st) = self.conn.prepare(&probe_sql)
+                            && let Ok(mut rows) =
+                                st.query(rusqlite::params_from_iter(sqlite_params.iter()))
+                        {
+                            while let Ok(Some(r)) = rows.next() {
+                                if let Ok(rid) = r.get::<_, i64>(0) {
+                                    self.instance.lock_manager.acquire(
+                                        self.session_id,
+                                        LockKey::row(&db_now, tm.object_id, rid.to_string()),
+                                        lock_mode,
+                                        self.lock_timeout_ms,
+                                    )?;
+                                    row_locked = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if !row_locked {
+                    self.instance.lock_manager.acquire(
+                        self.session_id,
+                        LockKey::table(&db_now, tm.object_id),
+                        lock_mode,
+                        self.lock_timeout_ms,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn acquire_write_logical_locks_and_check_snapshot(
+        &mut self,
+        bound: &pockettsql_binder::BoundWrite,
+        sqlite_params: &[rusqlite::types::Value],
+    ) -> Result<(), SqlError> {
+        let Some(oid) = self.current_dml_target_oid else {
+            return Ok(());
+        };
+        let db_now = self.current_db();
+        let meta_info: Option<(String, String)> = self
+            .conn
+            .query_row(
+                "SELECT name, physical_name FROM __sys_tables WHERE object_id = ?1 LIMIT 1",
+                params![oid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok();
+        let Some((tname, phys)) = meta_info else {
+            return Ok(());
+        };
+
+        let mut target_row_keys: Vec<String> = Vec::new();
+        if let Some(where_idx) = bound.sql.find(" WHERE ")
+            && (bound.sql.starts_with("UPDATE ") || bound.sql.starts_with("DELETE FROM "))
+        {
+            let where_part = &bound.sql[where_idx..];
+            let (rewritten_where, probe_params) = remap_sqlite_numbered_params(where_part, sqlite_params);
+            let probe_sql = format!(
+                "SELECT rowid FROM {}{}",
+                sqlite_table_ref(&phys),
+                rewritten_where
+            );
+            if let Ok(mut st) = self.conn.prepare(&probe_sql)
+                && let Ok(mut rows) = st.query(rusqlite::params_from_iter(probe_params.iter()))
+            {
+                while let Ok(Some(r)) = rows.next() {
+                    if let Ok(rid) = r.get::<_, i64>(0) {
+                        target_row_keys.push(rid.to_string());
+                    }
+                }
+            }
+        }
+        if target_row_keys.is_empty() {
+            target_row_keys.push("__table__".to_string());
+        }
+
+        if self.trancount > 0 {
+            if self.isolation_level == IsolationLevel::Snapshot
+                && let Some(snap_ver) = self.tx_snapshot_ver
+            {
+                for rk in &target_row_keys {
+                    self.instance.snapshot_manager.check_write_conflict(
+                        &db_now,
+                        oid,
+                        rk,
+                        snap_ver,
+                        &tname,
+                    )?;
+                }
+            }
+            for rk in &target_row_keys {
+                let lkey = if rk == "__table__" {
+                    LockKey::table(&db_now, oid)
+                } else {
+                    LockKey::row(&db_now, oid, rk.clone())
+                };
+                self.instance.lock_manager.acquire(
+                    self.session_id,
+                    lkey,
+                    LockMode::Exclusive,
+                    self.lock_timeout_ms,
+                )?;
+                self.tx_touched_rows.push((oid, rk.clone()));
+            }
+        } else {
+            // Track auto-commit modifications for concurrent SNAPSHOT transactions.
+            let touched: Vec<(i64, String)> = target_row_keys.into_iter().map(|rk| (oid, rk)).collect();
+            self.instance.snapshot_manager.record_commit(&db_now, &touched);
+        }
+        Ok(())
+    }
+}
+
+fn remap_sqlite_numbered_params(
+    sql_frag: &str,
+    all_params: &[rusqlite::types::Value],
+) -> (String, Vec<rusqlite::types::Value>) {
+    let bytes = sql_frag.as_bytes();
+    let mut out = String::with_capacity(sql_frag.len());
+    let mut mapped = Vec::new();
+    let mut idx_map: HashMap<usize, usize> = HashMap::new();
+    let mut i = 0usize;
+    let mut in_single = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' {
+            in_single = !in_single;
+            out.push('\'');
+            i += 1;
+            continue;
+        }
+        if !in_single && b == b'?' {
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if end > start
+                && let Ok(orig_idx) = sql_frag[start..end].parse::<usize>()
+                && orig_idx >= 1
+                && orig_idx <= all_params.len()
+            {
+                let new_idx = *idx_map.entry(orig_idx).or_insert_with(|| {
+                    mapped.push(all_params[orig_idx - 1].clone());
+                    mapped.len()
+                });
+                out.push('?');
+                out.push_str(&new_idx.to_string());
+                i = end;
+                continue;
+            }
+        }
+        out.push(b as char);
+        i += 1;
+    }
+    (out, mapped)
 }
 
 pub(crate) fn find_param<'a>(params: &'a [RpcParam], name: &str, pos: usize) -> Option<&'a RpcParam> {
@@ -5837,6 +6203,7 @@ impl Session {
                     TableFactor::Table {
                         name: ObjectName::single(tmp_name),
                         system_time: None,
+                        hints: Vec::new(),
                         alias: alias.clone().or_else(|| Some(tbl.to_string())),
                     },
                     true,
@@ -5969,6 +6336,7 @@ fn build_target_select(
             factor: TableFactor::Table {
                 name: target.clone(),
                 system_time: None,
+                hints: Vec::new(),
                 alias: alias.map(|s| s.to_string()),
             },
             joins: Vec::new(),

@@ -1547,12 +1547,14 @@ impl<'a> Parser<'a> {
                 || self.check_kw("ROWLOCK")
                 || self.check_kw("UPDLOCK")
                 || self.check_kw("HOLDLOCK")
+                || self.check_kw("XLOCK")
             {
-                self.skip_paren_contents()?;
-                self.skip_table_hints()?;
+                let mut hints = self.collect_paren_hints()?;
+                hints.extend(self.parse_table_hints()?);
                 return Ok(TableFactor::Table {
                     name,
                     system_time: None,
+                    hints,
                     alias: None,
                 });
             }
@@ -1656,10 +1658,11 @@ impl<'a> Parser<'a> {
 
         let system_time = self.parse_optional_system_time()?;
         let alias = self.parse_optional_alias(false)?;
-        self.skip_table_hints()?;
+        let hints = self.parse_table_hints()?;
         Ok(TableFactor::Table {
             name,
             system_time,
+            hints,
             alias,
         })
     }
@@ -1728,20 +1731,50 @@ impl<'a> Parser<'a> {
     }
 
     fn skip_table_hints(&mut self) -> Result<(), SqlError> {
+        let _ = self.parse_table_hints()?;
+        Ok(())
+    }
+
+    fn parse_table_hints(&mut self) -> Result<Vec<String>, SqlError> {
         if self.check_kw("WITH") && matches!(self.peek_n(1), Some(Token { kind: TokenKind::LParen, .. })) {
             self.advance(); // WITH
             self.advance(); // (
-            self.skip_paren_contents()?;
+            return self.collect_paren_hints();
         } else if self.check_tok(&TokenKind::LParen)
             && (self.check_kw_at(1, "NOLOCK")
                 || self.check_kw_at(1, "READUNCOMMITTED")
                 || self.check_kw_at(1, "UPDLOCK")
-                || self.check_kw_at(1, "HOLDLOCK"))
+                || self.check_kw_at(1, "HOLDLOCK")
+                || self.check_kw_at(1, "XLOCK"))
         {
             self.advance(); // (
-            self.skip_paren_contents()?;
+            return self.collect_paren_hints();
         }
-        Ok(())
+        Ok(Vec::new())
+    }
+
+    fn collect_paren_hints(&mut self) -> Result<Vec<String>, SqlError> {
+        let mut hints = Vec::new();
+        let mut depth = 1usize;
+        while depth > 0 {
+            match self.advance() {
+                Some(Token {
+                    kind: TokenKind::LParen,
+                    ..
+                }) => depth += 1,
+                Some(Token {
+                    kind: TokenKind::RParen,
+                    ..
+                }) => depth -= 1,
+                Some(Token {
+                    kind: TokenKind::Ident(id),
+                    ..
+                }) if depth == 1 => hints.push(id.to_ascii_uppercase()),
+                None => return Err(self.syntax_err("Unterminated table hint list.")),
+                _ => {}
+            }
+        }
+        Ok(hints)
     }
 
     fn skip_paren_contents(&mut self) -> Result<(), SqlError> {
@@ -3177,6 +3210,10 @@ impl<'a> Parser<'a> {
         if self.eat_kw("DATABASE") {
             let name = self.parse_identifier()?;
             let mut compatibility_level = None;
+            let mut allow_snapshot_isolation = None;
+            let mut read_committed_snapshot = None;
+            let mut change_tracking = None;
+            let mut encryption = None;
             while !self.is_eof()
                 && !self.check_tok(&TokenKind::Semicolon)
                 && !self.check_kw("GO")
@@ -3189,14 +3226,46 @@ impl<'a> Parser<'a> {
                     if let Ok(lvl) = self.parse_i64_lit() {
                         compatibility_level = Some(lvl as i32);
                     }
+                } else if self.eat_kw("ALLOW_SNAPSHOT_ISOLATION") {
+                    allow_snapshot_isolation = Some(self.eat_kw("ON"));
+                    if allow_snapshot_isolation == Some(false) {
+                        let _ = self.eat_kw("OFF");
+                    }
+                } else if self.eat_kw("READ_COMMITTED_SNAPSHOT") {
+                    read_committed_snapshot = Some(self.eat_kw("ON"));
+                    if read_committed_snapshot == Some(false) {
+                        let _ = self.eat_kw("OFF");
+                    }
+                } else if self.eat_kw("CHANGE_TRACKING") {
+                    let _ = self.eat_tok(&TokenKind::Eq);
+                    let on = self.eat_kw("ON");
+                    if !on {
+                        let _ = self.eat_kw("OFF");
+                    }
+                    change_tracking = Some(on);
+                } else if self.eat_kw("ENCRYPTION") {
+                    let on = self.eat_kw("ON");
+                    if !on {
+                        let _ = self.eat_kw("OFF");
+                    }
+                    encryption = Some(on);
                 } else {
                     self.advance();
                 }
             }
-            if compatibility_level.is_some() {
+            if compatibility_level.is_some()
+                || allow_snapshot_isolation.is_some()
+                || read_committed_snapshot.is_some()
+                || change_tracking.is_some()
+                || encryption.is_some()
+            {
                 return Ok(Stmt::AlterDatabase {
                     name,
                     compatibility_level,
+                    allow_snapshot_isolation,
+                    read_committed_snapshot,
+                    change_tracking,
+                    encryption,
                 });
             }
             return Ok(Stmt::NoOp);
@@ -3455,6 +3524,14 @@ impl<'a> Parser<'a> {
             return Ok(Stmt::SetOption(SetOptionStmt {
                 option: "TRANSACTION ISOLATION LEVEL".into(),
                 value: parts.join(" "),
+            }));
+        }
+        if option.eq_ignore_ascii_case("LOCK_TIMEOUT") {
+            let neg = self.eat_tok(&TokenKind::Minus);
+            let n = self.parse_i64_lit()?;
+            return Ok(Stmt::SetOption(SetOptionStmt {
+                option: "LOCK_TIMEOUT".into(),
+                value: if neg { format!("-{n}") } else { n.to_string() },
             }));
         }
 

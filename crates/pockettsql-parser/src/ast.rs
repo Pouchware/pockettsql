@@ -64,6 +64,10 @@ pub enum Stmt {
     AlterDatabase {
         name: String,
         compatibility_level: Option<i32>,
+        allow_snapshot_isolation: Option<bool>,
+        read_committed_snapshot: Option<bool>,
+        change_tracking: Option<bool>,
+        encryption: Option<bool>,
     },
     UseDatabase {
         name: String,
@@ -642,6 +646,7 @@ pub enum TableFactor {
     Table {
         name: ObjectName,
         system_time: Option<SystemTimeClause>,
+        hints: Vec<String>,
         alias: Option<String>,
     },
     Derived {

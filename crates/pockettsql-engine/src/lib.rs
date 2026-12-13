@@ -702,4 +702,202 @@ mod tests {
         };
         assert_eq!(s2_rs.rows[0][0], SqlValue::String("shared_ok".into()));
     }
+
+    #[test]
+    fn engine_statistics_filtered_index_computed_alter_and_rowversion() {
+        let inst = Instance::in_memory().unwrap();
+        let engine = Engine::new(inst);
+        let mut sess = engine.open_session("master", "sa").unwrap();
+
+        let out = sess
+            .execute_batch(
+                r#"
+                CREATE TABLE dbo.KDomain (
+                    Id INT PRIMARY KEY,
+                    Name NVARCHAR(128) NULL,
+                    IsDeleted BIT NOT NULL DEFAULT 0,
+                    Extra NVARCHAR(50) NULL
+                );
+                INSERT INTO dbo.KDomain (Id, Name, IsDeleted, Extra) VALUES (1, N'Acme', 0, N'E1');
+
+                ALTER TABLE dbo.KDomain ADD [Name_Lower] AS LOWER([Name]);
+                ALTER TABLE dbo.KDomain ADD [RowVersion] rowversion NOT NULL;
+
+                CREATE INDEX [IX_KDomain_Name_Lower] ON [KDomain] ([Name_Lower]) INCLUDE ([Extra]) WHERE [IsDeleted] = 0;
+                CREATE STATISTICS [ST_KDomain_Name] ON [KDomain] ([Name]) WHERE [IsDeleted] = 0 WITH FULLSCAN;
+
+                SELECT Name_Lower FROM dbo.KDomain WHERE Id = 1;
+                SELECT COUNT(*) FROM sys.stats WHERE name = N'ST_KDomain_Name' AND object_id = OBJECT_ID(N'[KDomain]') AND user_created = 1;
+                SELECT has_filter, is_disabled FROM sys.indexes WHERE name = N'IX_KDomain_Name_Lower' AND object_id = OBJECT_ID(N'[KDomain]');
+                SELECT c.name, ic.key_ordinal, ic.is_descending_key, ic.is_included_column
+                FROM sys.indexes i
+                JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
+                JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
+                WHERE i.name = N'IX_KDomain_Name_Lower' AND i.object_id = OBJECT_ID(N'[KDomain]')
+                ORDER BY ic.index_column_id;
+                SELECT COUNT(*) FROM sys.computed_columns WHERE object_id = OBJECT_ID(N'[KDomain]') AND name = N'Name_Lower';
+                SELECT COUNT(*) FROM sys.default_constraints WHERE parent_object_id = OBJECT_ID(N'[KDomain]') AND OBJECT_NAME(parent_object_id) = N'KDomain';
+
+                DROP STATISTICS [KDomain].[ST_KDomain_Name];
+                SELECT COUNT(*) FROM sys.stats WHERE name = N'ST_KDomain_Name' AND object_id = OBJECT_ID(N'[KDomain]');
+                "#,
+            )
+            .unwrap();
+
+        let sets: Vec<_> = out
+            .into_iter()
+            .filter_map(|o| match o {
+                ExecOutput::ResultSet(rs) => Some(rs),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(sets[0].rows[0][0], SqlValue::String("acme".into()));
+        assert_eq!(sets[1].rows[0][0], SqlValue::Int(1));
+        assert_eq!(sets[2].rows[0][0], SqlValue::Bit(true));
+        assert_eq!(sets[2].rows[0][1], SqlValue::Bit(false));
+        assert_eq!(sets[3].rows.len(), 2);
+        assert_eq!(sets[3].rows[0][0], SqlValue::String("Name_Lower".into()));
+        assert_eq!(sets[3].rows[0][1], SqlValue::TinyInt(1));
+        assert_eq!(sets[3].rows[0][3], SqlValue::Bit(false));
+        assert_eq!(sets[3].rows[1][0], SqlValue::String("Extra".into()));
+        assert_eq!(sets[3].rows[1][1], SqlValue::TinyInt(0));
+        assert_eq!(sets[3].rows[1][3], SqlValue::Bit(true));
+        assert_eq!(sets[4].rows[0][0], SqlValue::Int(1));
+        assert_eq!(sets[5].rows[0][0], SqlValue::Int(1));
+        assert_eq!(sets[6].rows[0][0], SqlValue::Int(0));
+    }
+
+    #[test]
+    fn engine_cast_and_unary_default_constraints_on_create_and_alter() {
+        let inst = Instance::in_memory().unwrap();
+        let engine = Engine::new(inst);
+        let mut sess = engine.open_session("master", "sa").unwrap();
+
+        let out = sess
+            .execute_batch(
+                r#"
+                CREATE TABLE dbo.DefCastTest (
+                    Id INT PRIMARY KEY,
+                    Enabled BIT NOT NULL DEFAULT CAST(0 AS BIT),
+                    OffsetVal INT NOT NULL DEFAULT (-1)
+                );
+                ALTER TABLE dbo.DefCastTest ADD [FlagA] BIT NOT NULL DEFAULT CAST(0 AS BIT);
+                ALTER TABLE dbo.DefCastTest ADD [FlagB] BIT NOT NULL DEFAULT CAST(1 AS BIT);
+                ALTER TABLE dbo.DefCastTest ADD [BigCnt] BIGINT NOT NULL DEFAULT CAST(0 AS BIGINT);
+
+                INSERT INTO dbo.DefCastTest (Id) VALUES (42);
+                SELECT Id, Enabled, OffsetVal, FlagA, FlagB, BigCnt FROM dbo.DefCastTest;
+                "#,
+            )
+            .unwrap();
+
+        let rs = out
+            .into_iter()
+            .find_map(|o| match o {
+                ExecOutput::ResultSet(rs) => Some(rs),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(rs.rows.len(), 1);
+        assert_eq!(rs.rows[0][0], SqlValue::Int(42));
+        assert_eq!(rs.rows[0][1], SqlValue::Bit(false));
+        assert_eq!(rs.rows[0][2], SqlValue::Int(-1));
+        assert_eq!(rs.rows[0][3], SqlValue::Bit(false));
+        assert_eq!(rs.rows[0][4], SqlValue::Bit(true));
+        assert_eq!(rs.rows[0][5], SqlValue::BigInt(0));
+    }
+
+    #[test]
+    fn engine_login_alter_permissions_authorization_and_sp_addrolemember() {
+        let dir = std::env::temp_dir().join(format!("pockettsql_auth_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let inst = Instance::open_dir(&dir).unwrap();
+        let engine = Engine::new(inst);
+        let mut sess = engine.open_session("master", "sa").unwrap();
+
+        let out = sess
+            .execute_batch(
+                r#"
+                IF NOT EXISTS (SELECT name FROM sys.sql_logins WHERE name = N'tenant_u1')
+                BEGIN
+                    CREATE LOGIN [tenant_u1] WITH PASSWORD = N'OldPass!123', CHECK_POLICY = OFF, CHECK_EXPIRATION = OFF;
+                END
+                ELSE
+                BEGIN
+                    ALTER LOGIN [tenant_u1] WITH PASSWORD = N'NewPass!123';
+                END;
+                ALTER LOGIN [tenant_u1] WITH PASSWORD = N'UpdatedPass!123', DEFAULT_DATABASE = [master];
+                GRANT VIEW ANY DATABASE TO [tenant_u1];
+                GRANT CREATE ANY DATABASE TO [tenant_u1] AS [CustomerDbRootRole];
+                DENY VIEW ANY DATABASE TO [tenant_u1] CASCADE;
+                CREATE DATABASE TenantDb1;
+                ALTER AUTHORIZATION ON DATABASE::[TenantDb1] TO [tenant_u1];
+                USE TenantDb1;
+                CREATE USER [tenant_u1] FOR LOGIN [tenant_u1];
+                EXEC sp_addrolemember N'db_owner', N'tenant_u1';
+                SELECT SUSER_NAME(owner_sid) AS OwnName, SUSER_SNAME(owner_sid) AS SName FROM sys.databases WHERE name = N'TenantDb1';
+                "#,
+            )
+            .unwrap();
+
+        engine.verify_login("tenant_u1", "UpdatedPass!123").unwrap();
+
+        let mut u_sess = engine.open_session("TenantDb1", "tenant_u1").unwrap();
+        let u_out = u_sess.execute_batch("SELECT IS_MEMBER('db_owner');").unwrap();
+
+        let sets: Vec<_> = out
+            .into_iter()
+            .filter_map(|o| match o {
+                ExecOutput::ResultSet(rs) => Some(rs),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sets[0].rows.len(), 1);
+        assert_eq!(sets[0].rows[0][0], SqlValue::String("sa".into()));
+        assert_eq!(sets[0].rows[0][1], SqlValue::String("sa".into()));
+
+        let u_rs = u_out
+            .into_iter()
+            .find_map(|o| match o {
+                ExecOutput::ResultSet(rs) => Some(rs),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(u_rs.rows[0][0], SqlValue::Int(1));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn engine_syslanguages_and_set_language_var_preamble() {
+        let inst = Instance::in_memory().unwrap();
+        let engine = Engine::new(inst);
+        let mut sess = engine.open_session("master", "sa").unwrap();
+
+        let out = sess
+            .execute_batch(
+                r#"
+                SELECT @@LANGUAGE AS InitLang;
+                DECLARE @languagename nvarchar(max);
+                SELECT @languagename = name FROM syslanguages WHERE lcid = 1055;
+                IF (@languagename IS NOT NULL)
+                BEGIN
+                    SET LANGUAGE @languagename;
+                END
+                SELECT @@LANGUAGE AS AfterLang;
+                "#,
+            )
+            .unwrap();
+
+        let sets: Vec<_> = out
+            .into_iter()
+            .filter_map(|o| match o {
+                ExecOutput::ResultSet(rs) => Some(rs),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sets[0].rows[0][0], SqlValue::String("us_english".into()));
+        assert_eq!(sets[1].rows[0][0], SqlValue::String("Türkçe".into()));
+    }
 }

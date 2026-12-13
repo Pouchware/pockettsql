@@ -1373,6 +1373,48 @@ impl Instance {
         Ok(())
     }
 
+    pub fn alter_login(&self, name: &str, password: Option<&str>) -> Result<(), SqlError> {
+        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
+        let master = self.open_raw_db("master", rt)?;
+        let existing: Option<String> = master
+            .query_row(
+                "SELECT name FROM __master_logins WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                params![name],
+                |r| r.get(0),
+            )
+            .ok();
+        if existing.is_none() {
+            return Err(SqlError::invalid_object(name));
+        }
+        if let Some(pw) = password {
+            let hashed = hash_password_argon2(pw)?;
+            master
+                .execute(
+                    "UPDATE __master_logins SET password = ?1 WHERE name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                    params![hashed, name],
+                )
+                .map_err(|e| SqlError::internal(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    pub fn login_exists(&self, name: &str) -> bool {
+        if name.eq_ignore_ascii_case("sa") {
+            return true;
+        }
+        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
+        let Ok(master) = self.open_raw_db("master", rt) else {
+            return false;
+        };
+        master
+            .query_row(
+                "SELECT 1 FROM __master_logins WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1",
+                params![name],
+                |_| Ok(()),
+            )
+            .is_ok()
+    }
+
     pub fn drop_login(&self, name: &str, if_exists: bool) -> Result<(), SqlError> {
         if name.eq_ignore_ascii_case("sa") {
             return Err(SqlError::internal("Cannot drop the 'sa' login."));

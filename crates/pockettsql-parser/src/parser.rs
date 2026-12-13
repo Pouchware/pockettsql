@@ -3007,6 +3007,30 @@ impl<'a> Parser<'a> {
 
         let unique = self.eat_kw("UNIQUE");
         let _ = self.eat_kw("CLUSTERED") || self.eat_kw("NONCLUSTERED");
+        if self.eat_kw("STATISTICS") {
+            let name = self.parse_identifier()?;
+            self.expect_kw("ON")?;
+            let table = self.parse_object_name()?;
+            self.expect_tok(&TokenKind::LParen)?;
+            let columns = self.parse_ident_list()?;
+            self.expect_tok(&TokenKind::RParen)?;
+            let where_clause = if self.eat_kw("WHERE") {
+                Some(self.parse_expr()?)
+            } else {
+                None
+            };
+            if self.eat_kw("WITH") {
+                while !self.is_stmt_end() {
+                    self.advance();
+                }
+            }
+            return Ok(Stmt::CreateStatistics {
+                name,
+                table,
+                columns,
+                where_clause,
+            });
+        }
         if self.eat_kw("INDEX") {
             let name = self.parse_identifier()?;
             self.expect_kw("ON")?;
@@ -3155,9 +3179,13 @@ impl<'a> Parser<'a> {
     fn parse_column_def(&mut self) -> Result<ColumnDef, SqlError> {
         let name = self.parse_identifier()?;
         if self.eat_kw("AS") {
-            self.expect_tok(&TokenKind::LParen)?;
-            let computed = self.parse_expr()?;
-            self.expect_tok(&TokenKind::RParen)?;
+            let computed = if self.eat_tok(&TokenKind::LParen) {
+                let expr = self.parse_expr()?;
+                self.expect_tok(&TokenKind::RParen)?;
+                expr
+            } else {
+                self.parse_expr()?
+            };
             let persisted = self.eat_kw("PERSISTED");
             let nullable = if self.eat_kw("NOT") {
                 self.expect_kw("NULL")?;
@@ -3567,6 +3595,24 @@ impl<'a> Parser<'a> {
             }
             return Err(self.unexpected());
         }
+        if self.eat_kw("STATISTICS") {
+            let mut targets = Vec::new();
+            loop {
+                let mut obj = self.parse_object_name()?;
+                if obj.parts.len() < 2 {
+                    return Err(SqlError::syntax(
+                        "DROP STATISTICS requires <table>.<statistics_name>.",
+                        1,
+                    ));
+                }
+                let stat_name = obj.parts.pop().unwrap_or_default();
+                targets.push((obj, stat_name));
+                if !self.eat_tok(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            return Ok(Stmt::DropStatistics { targets });
+        }
         if self.eat_kw("INDEX") {
             let if_exists = self.parse_if_exists()?;
             let name = self.parse_identifier()?;
@@ -3595,6 +3641,56 @@ impl<'a> Parser<'a> {
 
     fn parse_alter(&mut self) -> Result<Stmt, SqlError> {
         self.expect_kw("ALTER")?;
+        if self.eat_kw("LOGIN") {
+            let name = self.parse_identifier()?;
+            let mut password = None;
+            if self.eat_kw("WITH") {
+                loop {
+                    if self.eat_kw("PASSWORD") {
+                        self.expect_tok(&TokenKind::Eq)?;
+                        password = Some(self.parse_ident_or_string()?);
+                    } else if !self.is_stmt_end() {
+                        let _key = self.parse_identifier()?;
+                        if self.eat_tok(&TokenKind::Eq) && !self.is_stmt_end() {
+                            let _val = self.parse_ident_or_string()?;
+                        }
+                    }
+                    if !self.eat_tok(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+            } else if self.eat_kw("ENABLE") || self.eat_kw("DISABLE") {
+                // accepted
+            }
+            return Ok(Stmt::AlterLogin { name, password });
+        }
+        if self.eat_kw("AUTHORIZATION") {
+            self.expect_kw("ON")?;
+            if (self.check_kw("DATABASE")
+                || self.check_kw("SCHEMA")
+                || self.check_kw("OBJECT")
+                || self.check_kw("LOGIN")
+                || self.check_kw("ROLE")
+                || self.check_kw("TYPE"))
+                && matches!(
+                    self.peek_n(1),
+                    Some(Token {
+                        kind: TokenKind::ColonColon | TokenKind::Colon,
+                        ..
+                    })
+                )
+            {
+                self.advance();
+                if !self.eat_tok(&TokenKind::ColonColon) {
+                    self.advance();
+                    let _ = self.eat_tok(&TokenKind::Colon);
+                }
+            }
+            let target = self.parse_object_name()?.display();
+            self.expect_kw("TO")?;
+            let principal = self.parse_identifier()?;
+            return Ok(Stmt::AlterAuthorization { target, principal });
+        }
         if self.eat_kw("DATABASE") {
             let name = self.parse_identifier()?;
             let mut compatibility_level = None;
@@ -4008,6 +4104,14 @@ impl<'a> Parser<'a> {
                 kind: TokenKind::Ident(_),
                 ..
             }) => self.parse_identifier()?,
+            Some(Token {
+                kind: TokenKind::Var(v),
+                ..
+            }) => {
+                let v = format!("@{v}");
+                self.advance();
+                v
+            }
             _ => String::new(),
         };
 
@@ -5209,22 +5313,48 @@ impl<'a> Parser<'a> {
         };
         let mut permissions = Vec::new();
         loop {
-            let mut p = self.parse_identifier()?;
-            if p.eq_ignore_ascii_case("ALL") && self.eat_kw("PRIVILEGES") {
-                p = "ALL".into();
+            let mut words = Vec::new();
+            let first = self.parse_identifier()?;
+            words.push(first.to_ascii_uppercase());
+            while !self.is_stmt_end()
+                && !self.check_tok(&TokenKind::Comma)
+                && !self.check_kw("ON")
+                && !self.check_kw("TO")
+                && !self.check_kw("FROM")
+                && !self.check_kw("AS")
+                && !self.check_kw("WITH")
+                && !self.check_kw("CASCADE")
+            {
+                if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Ident(_))) {
+                    words.push(self.parse_identifier()?.to_ascii_uppercase());
+                } else {
+                    break;
+                }
             }
-            permissions.push(p.to_ascii_uppercase());
+            permissions.push(words.join(" "));
             if !self.eat_tok(&TokenKind::Comma) {
                 break;
             }
         }
         let target = if self.eat_kw("ON") {
-            if (self.check_kw("OBJECT") || self.check_kw("SCHEMA"))
-                && matches!(self.peek_n(1), Some(Token { kind: TokenKind::Colon, .. }))
+            if (self.check_kw("OBJECT")
+                || self.check_kw("SCHEMA")
+                || self.check_kw("DATABASE")
+                || self.check_kw("LOGIN")
+                || self.check_kw("SERVER"))
+                && matches!(
+                    self.peek_n(1),
+                    Some(Token {
+                        kind: TokenKind::ColonColon | TokenKind::Colon,
+                        ..
+                    })
+                )
             {
                 self.advance();
-                self.advance();
-                let _ = self.eat_tok(&TokenKind::Colon);
+                if !self.eat_tok(&TokenKind::ColonColon) {
+                    self.advance();
+                    let _ = self.eat_tok(&TokenKind::Colon);
+                }
             }
             Some(self.parse_object_name()?)
         } else {
@@ -5236,6 +5366,19 @@ impl<'a> Parser<'a> {
             self.expect_kw("TO")?;
         }
         let principal = self.parse_identifier()?;
+        loop {
+            if self.eat_kw("WITH") {
+                if self.eat_kw("GRANT") {
+                    let _ = self.eat_kw("OPTION");
+                }
+            } else if self.eat_kw("CASCADE") {
+                // accepted
+            } else if self.eat_kw("AS") {
+                let _ = self.parse_identifier()?;
+            } else {
+                break;
+            }
+        }
         Ok(Stmt::PermissionStmt {
             kind,
             permissions,

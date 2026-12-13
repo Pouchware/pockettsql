@@ -338,6 +338,41 @@ pub fn parse_tds_type_info(buf: &[u8], pos: &mut usize) -> Result<TdsWireType, S
             let max_len = read_u32(buf, pos)?;
             Ok(TdsWireType { type_id, max_len, precision: 0, scale: 0, is_plp: false, sql_type: SqlType::SqlVariant })
         }
+        0x63 => {
+            let max_len = read_u32(buf, pos)?;
+            let _collation = read_slice(buf, pos, 5)?;
+            Ok(TdsWireType {
+                type_id,
+                max_len,
+                precision: 0,
+                scale: 0,
+                is_plp: false,
+                sql_type: SqlType::NVarChar(None),
+            })
+        }
+        0x23 => {
+            let max_len = read_u32(buf, pos)?;
+            let _collation = read_slice(buf, pos, 5)?;
+            Ok(TdsWireType {
+                type_id,
+                max_len,
+                precision: 0,
+                scale: 0,
+                is_plp: false,
+                sql_type: SqlType::VarChar(None),
+            })
+        }
+        0x22 => {
+            let max_len = read_u32(buf, pos)?;
+            Ok(TdsWireType {
+                type_id,
+                max_len,
+                precision: 0,
+                scale: 0,
+                is_plp: false,
+                sql_type: SqlType::VarBinary(None),
+            })
+        }
         other => Err(SqlError::syntax(
             format!("Unsupported TDS type id: 0x{other:02X}"),
             1,
@@ -581,6 +616,33 @@ pub fn read_tds_type_value(
             let data = read_slice(buf, pos, data_len)?;
             decode_ssvariant(base_id, props, data)
         }
+        0x63 => {
+            let len = read_u32(buf, pos)?;
+            if len == 0xFFFF_FFFF {
+                Ok(SqlValue::Null)
+            } else {
+                let b = read_slice(buf, pos, len as usize)?;
+                Ok(SqlValue::String(decode_utf16le(b)))
+            }
+        }
+        0x23 => {
+            let len = read_u32(buf, pos)?;
+            if len == 0xFFFF_FFFF {
+                Ok(SqlValue::Null)
+            } else {
+                let b = read_slice(buf, pos, len as usize)?;
+                Ok(SqlValue::String(String::from_utf8_lossy(b).into_owned()))
+            }
+        }
+        0x22 => {
+            let len = read_u32(buf, pos)?;
+            if len == 0xFFFF_FFFF {
+                Ok(SqlValue::Null)
+            } else {
+                let b = read_slice(buf, pos, len as usize)?;
+                Ok(SqlValue::Binary(b.to_vec()))
+            }
+        }
         other => Err(SqlError::syntax(
             format!("Unsupported TDS type id: 0x{other:02X}"),
             1,
@@ -750,4 +812,68 @@ pub(crate) fn read_slice<'a>(buf: &'a [u8], pos: &mut usize, len: usize) -> Resu
     let s = &buf[*pos..*pos + len];
     *pos += len;
     Ok(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn push_param_header(buf: &mut Vec<u8>, name: &str) {
+        let chars: Vec<u16> = name.encode_utf16().collect();
+        buf.push(chars.len() as u8);
+        for u in chars {
+            buf.extend_from_slice(&u.to_le_bytes());
+        }
+        buf.push(0); // status_flags
+    }
+
+    #[test]
+    fn rpc_decodes_ntext_text_image_and_nulls() {
+        let mut payload = Vec::new();
+        // ProcID = 10 (sp_executesql)
+        payload.extend_from_slice(&0xFFFFu16.to_le_bytes());
+        payload.extend_from_slice(&10u16.to_le_bytes());
+        // OptionFlags
+        payload.extend_from_slice(&0u16.to_le_bytes());
+
+        // 0x63 NTEXT non-null
+        push_param_header(&mut payload, "@nt");
+        payload.push(0x63);
+        payload.extend_from_slice(&0x7FFF_FFFFu32.to_le_bytes());
+        payload.extend_from_slice(&[0x09, 0x04, 0xD0, 0x00, 0x34]); // collation
+        let nt_bytes: Vec<u8> = "Merhaba"
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        payload.extend_from_slice(&(nt_bytes.len() as u32).to_le_bytes());
+        payload.extend_from_slice(&nt_bytes);
+
+        // 0x23 TEXT NULL
+        push_param_header(&mut payload, "@tx_null");
+        payload.push(0x23);
+        payload.extend_from_slice(&0x7FFF_FFFFu32.to_le_bytes());
+        payload.extend_from_slice(&[0x09, 0x04, 0xD0, 0x00, 0x34]);
+        payload.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+
+        // 0x22 IMAGE non-null
+        push_param_header(&mut payload, "@img");
+        payload.push(0x22);
+        payload.extend_from_slice(&0x7FFF_FFFFu32.to_le_bytes());
+        payload.extend_from_slice(&3u32.to_le_bytes());
+        payload.extend_from_slice(&[1, 2, 3]);
+
+        // 0x22 IMAGE NULL
+        push_param_header(&mut payload, "@img_null");
+        payload.push(0x22);
+        payload.extend_from_slice(&0x7FFF_FFFFu32.to_le_bytes());
+        payload.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+
+        let call = parse_rpc(&payload).unwrap();
+        assert_eq!(call.proc_id, Some(10));
+        assert_eq!(call.params.len(), 4);
+        assert_eq!(call.params[0].value, SqlValue::String("Merhaba".into()));
+        assert_eq!(call.params[1].value, SqlValue::Null);
+        assert_eq!(call.params[2].value, SqlValue::Binary(vec![1, 2, 3]));
+        assert_eq!(call.params[3].value, SqlValue::Null);
+    }
 }

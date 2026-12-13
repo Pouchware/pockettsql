@@ -1397,7 +1397,7 @@ fn lower_function_call(
             sql_type: SqlType::NVarChar(Some(128)),
             nullable: false,
         },
-        "SUSER_SNAME" => BoundExpr {
+        "SUSER_SNAME" | "SUSER_NAME" => BoundExpr {
             sql: "tsql_suser_sname()".into(),
             sql_type: SqlType::NVarChar(Some(128)),
             nullable: false,

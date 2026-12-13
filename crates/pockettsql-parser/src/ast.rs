@@ -836,6 +836,7 @@ pub struct UpdateStmt {
     pub target: ObjectName,
     pub alias: Option<String>,
     pub assignments: Vec<(String, Expr)>,
+    pub var_assignments: Vec<(String, Expr)>,
     pub xml_modifies: Vec<(String, String)>,
     pub output: Option<OutputClause>,
     pub from: Vec<TableRef>,

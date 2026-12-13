@@ -235,4 +235,54 @@ mod tests {
         .unwrap();
         assert_eq!(u1.statements.len(), 2);
     }
+
+    #[test]
+    fn v052_wildcard_with_exec_as_cursor_open_go_alias_update_var_xml_schema_and_constraints() {
+        // 1. Qualified wildcard `o.*` before FROM and before comma
+        let w1 = parse_batch("CREATE PROCEDURE dbo.spW @id INT AS SELECT o.* FROM Ofis o WHERE Id = @id;").unwrap();
+        assert!(matches!(w1.statements[0], Stmt::CreateProcedure(_)));
+        let w2 = parse_batch("SELECT o.*, a.Id FROM Ofis o JOIN Acente a ON a.Id = o.Id;").unwrap();
+        assert!(matches!(w2.statements[0], Stmt::Select(_)));
+
+        // 2. WITH EXECUTE AS on PROCEDURE & FUNCTION
+        let ex1 = parse_batch(
+            "CREATE PROCEDURE dbo.spExecAs @x INT WITH EXECUTE AS 'dbo' AS BEGIN SELECT @x; END",
+        )
+        .unwrap();
+        assert!(matches!(ex1.statements[0], Stmt::CreateProcedure(_)));
+        let ex2 = parse_batch(
+            "CREATE FUNCTION dbo.fnExecAs() RETURNS INT WITH EXECUTE AS N'dbo' AS BEGIN RETURN 1; END",
+        )
+        .unwrap();
+        assert!(matches!(ex2.statements[0], Stmt::CreateFunction(_)));
+
+        // 3. DECLARE ... CURSOR FOR SELECT ... FROM tbl OPEN ... (OPEN not eaten as table alias)
+        let cur = parse_batch(
+            "CREATE PROCEDURE dbo.spCur AS BEGIN DECLARE ofis_cursor CURSOR FOR SELECT Id FROM Ofis OPEN ofis_cursor CLOSE ofis_cursor DEALLOCATE ofis_cursor END",
+        )
+        .unwrap();
+        assert!(matches!(cur.statements[0], Stmt::CreateProcedure(_)));
+
+        // 4. `go` as non-standalone table alias (while standalone GO still splits batches)
+        let go_b = parse_batches("SELECT go.Id FROM #Tmp t LEFT JOIN #Grup go ON go.Id = t.Id;\nGO\nSELECT 1;").unwrap();
+        assert_eq!(go_b.len(), 2);
+
+        // 5. Typed XML(schema_collection) & comma-less table CONSTRAINT
+        let xml_b = parse_batch(
+            "DECLARE @x XML(dbo.LINK_XML_SCHEMA);
+             CREATE TABLE dbo.sysdiagrams (id INT IDENTITY PRIMARY KEY, name SYSNAME NOT NULL, def VARBINARY(MAX) CONSTRAINT UK_name UNIQUE (id, name));",
+        )
+        .unwrap();
+        assert_eq!(xml_b.statements.len(), 2);
+
+        // 6. UPDATE ... SET col = expr, @var = expr & BEGIN TRANSACTION proc body
+        let upd_p = parse_batch(
+            "CREATE PROCEDURE dbo.spBanko AS BEGIN TRANSACTION DECLARE @f BIT = 0 UPDATE Vize SET Statu = 3, @f = 1 WHERE Id = 1 SELECT @f COMMIT TRANSACTION",
+        )
+        .unwrap();
+        match &upd_p.statements[0] {
+            Stmt::CreateProcedure(p) => assert!(p.body.len() >= 4),
+            other => panic!("expected CreateProcedure, got {other:?}"),
+        }
+    }
 }

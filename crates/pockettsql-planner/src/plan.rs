@@ -738,11 +738,18 @@ fn extract_rel_from_factor(
                 derived_where: None,
             })
         }
-        TableFactor::Derived { query, alias } => {
-            if !query.ctes.is_empty()
+        TableFactor::Derived {
+            query,
+            alias,
+            columns,
+        } => {
+            if !columns.is_empty()
+                || !query.ctes.is_empty()
                 || !query.order_by.is_empty()
                 || query.offset.is_some()
                 || query.fetch.is_some()
+                || query.for_xml.is_some()
+                || query.for_json.is_some()
             {
                 return None;
             }

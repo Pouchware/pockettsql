@@ -351,12 +351,18 @@ pub fn execute_create_table(conn: &Connection, stmt: &CreateTableStmt) -> Result
         }
     }
 
-    for col in &stmt.columns {
+    for (col_idx, col) in stmt.columns.iter().enumerate() {
         if col.is_unique && !col.is_primary_key {
             let uq_name = format!("UQ_{table_name}_{}", col.name);
+            let idx_id = next_index_id;
             conn.execute(
                 "INSERT INTO __sys_indexes (object_id, index_id, name, is_unique, is_primary_key, is_unique_constraint, columns_json) VALUES (?1, ?2, ?3, 1, 0, 1, ?4)",
-                params![object_id, next_index_id, uq_name, col.name],
+                params![object_id, idx_id, uq_name, col.name],
+            )
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+            conn.execute(
+                "INSERT INTO __sys_index_columns (object_id, index_id, index_column_id, column_id, key_ordinal, is_descending_key) VALUES (?1, ?2, 1, ?3, 1, 0)",
+                params![object_id, idx_id, (col_idx + 1) as i32],
             )
             .map_err(|e| SqlError::internal(e.to_string()))?;
             next_index_id += 1;
@@ -369,11 +375,25 @@ pub fn execute_create_table(conn: &Connection, stmt: &CreateTableStmt) -> Result
             let uq_name = name
                 .clone()
                 .unwrap_or_else(|| format!("UQ_{table_name}_{rec_uq_counter}"));
+            let idx_id = next_index_id;
             conn.execute(
                 "INSERT INTO __sys_indexes (object_id, index_id, name, is_unique, is_primary_key, is_unique_constraint, columns_json) VALUES (?1, ?2, ?3, 1, 0, 1, ?4)",
-                params![object_id, next_index_id, uq_name, columns.join(",")],
+                params![object_id, idx_id, uq_name, columns.join(",")],
             )
             .map_err(|e| SqlError::internal(e.to_string()))?;
+            for (ord, uq_col) in columns.iter().enumerate() {
+                if let Some(col_idx) = stmt
+                    .columns
+                    .iter()
+                    .position(|c| c.name.eq_ignore_ascii_case(uq_col))
+                {
+                    conn.execute(
+                        "INSERT INTO __sys_index_columns (object_id, index_id, index_column_id, column_id, key_ordinal, is_descending_key) VALUES (?1, ?2, ?3, ?4, ?3, 0)",
+                        params![object_id, idx_id, (ord + 1) as i32, (col_idx + 1) as i32],
+                    )
+                    .map_err(|e| SqlError::internal(e.to_string()))?;
+                }
+            }
             next_index_id += 1;
         }
     }
@@ -1339,6 +1359,19 @@ pub fn execute_alter_table(conn: &Connection, stmt: &AlterTableStmt) -> Result<(
                         params![meta.object_id, next_idx, idx_name, columns.join(",")],
                     )
                     .map_err(|e| SqlError::internal(e.to_string()))?;
+                    for (ord, uq_col) in columns.iter().enumerate() {
+                        if let Some(col_meta) = meta
+                            .columns
+                            .iter()
+                            .find(|c| c.name.eq_ignore_ascii_case(uq_col))
+                        {
+                            conn.execute(
+                                "INSERT INTO __sys_index_columns (object_id, index_id, index_column_id, column_id, key_ordinal, is_descending_key) VALUES (?1, ?2, ?3, ?4, ?3, 0)",
+                                params![meta.object_id, next_idx, (ord + 1) as i32, col_meta.column_id],
+                            )
+                            .map_err(|e| SqlError::internal(e.to_string()))?;
+                        }
+                    }
                 }
                 TableConstraint::ForeignKey {
                     name,

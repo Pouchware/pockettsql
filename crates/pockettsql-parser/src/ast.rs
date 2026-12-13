@@ -739,6 +739,7 @@ pub enum TableFactor {
     Derived {
         query: Box<SelectStmt>,
         alias: String,
+        columns: Vec<String>,
     },
     Values {
         rows: Vec<Vec<Expr>>,

@@ -913,7 +913,16 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
             'BASE TABLE' AS TABLE_TYPE
         FROM __sys_tables t
         JOIN __sys_schemas s ON s.schema_id = t.schema_id
-        WHERE t.is_user_table = 1;
+        WHERE t.is_user_table = 1
+        UNION ALL
+        SELECT
+            tsql_db_name() AS TABLE_CATALOG,
+            s.name AS TABLE_SCHEMA,
+            m.name AS TABLE_NAME,
+            'VIEW' AS TABLE_TYPE
+        FROM __sys_modules m
+        JOIN __sys_schemas s ON s.schema_id = m.schema_id
+        WHERE m.object_type = 'V';
 
         DROP VIEW IF EXISTS __view_info_columns;
         CREATE VIEW __view_info_columns AS
@@ -932,26 +941,93 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
                 WHEN 48 THEN 'tinyint'
                 WHEN 104 THEN 'bit'
                 WHEN 106 THEN 'decimal'
+                WHEN 108 THEN 'numeric'
                 WHEN 60 THEN 'money'
+                WHEN 122 THEN 'smallmoney'
                 WHEN 62 THEN 'float'
                 WHEN 59 THEN 'real'
                 WHEN 231 THEN 'nvarchar'
                 WHEN 167 THEN 'varchar'
                 WHEN 239 THEN 'nchar'
                 WHEN 175 THEN 'char'
+                WHEN 35 THEN 'text'
+                WHEN 99 THEN 'ntext'
                 WHEN 36 THEN 'uniqueidentifier'
                 WHEN 40 THEN 'date'
                 WHEN 41 THEN 'time'
+                WHEN 58 THEN 'smalldatetime'
                 WHEN 61 THEN 'datetime'
                 WHEN 42 THEN 'datetime2'
                 WHEN 43 THEN 'datetimeoffset'
                 WHEN 165 THEN 'varbinary'
                 WHEN 173 THEN 'binary'
+                WHEN 34 THEN 'image'
                 WHEN 189 THEN 'timestamp'
+                WHEN 241 THEN 'xml'
                 ELSE 'sql_variant'
             END AS DATA_TYPE,
-            c.precision AS NUMERIC_PRECISION,
-            c.scale AS NUMERIC_SCALE
+            CASE
+                WHEN c.system_type_id IN (167, 175, 165, 173) THEN c.max_length
+                WHEN c.system_type_id IN (231, 239) THEN
+                    CASE WHEN c.max_length = -1 THEN -1 ELSE c.max_length / 2 END
+                WHEN c.system_type_id IN (35, 34) THEN 2147483647
+                WHEN c.system_type_id = 99 THEN 1073741823
+                WHEN c.system_type_id = 241 THEN -1
+                ELSE NULL
+            END AS CHARACTER_MAXIMUM_LENGTH,
+            CASE
+                WHEN c.system_type_id IN (167, 175, 165, 173, 231, 239) THEN c.max_length
+                WHEN c.system_type_id IN (35, 34) THEN 2147483647
+                WHEN c.system_type_id = 99 THEN 2147483646
+                WHEN c.system_type_id = 241 THEN -1
+                ELSE NULL
+            END AS CHARACTER_OCTET_LENGTH,
+            CASE
+                WHEN c.system_type_id IN (106, 108) THEN c.precision
+                WHEN c.system_type_id = 48 THEN 3
+                WHEN c.system_type_id = 52 THEN 5
+                WHEN c.system_type_id = 56 THEN 10
+                WHEN c.system_type_id = 127 THEN 19
+                WHEN c.system_type_id = 60 THEN 19
+                WHEN c.system_type_id = 122 THEN 10
+                WHEN c.system_type_id = 62 THEN 53
+                WHEN c.system_type_id = 59 THEN 24
+                ELSE NULL
+            END AS NUMERIC_PRECISION,
+            CASE
+                WHEN c.system_type_id IN (48, 52, 56, 127, 106, 108, 60, 122) THEN 10
+                WHEN c.system_type_id IN (59, 62) THEN 2
+                ELSE NULL
+            END AS NUMERIC_PRECISION_RADIX,
+            CASE
+                WHEN c.system_type_id IN (106, 108) THEN c.scale
+                WHEN c.system_type_id IN (48, 52, 56, 127) THEN 0
+                WHEN c.system_type_id IN (60, 122) THEN 4
+                ELSE NULL
+            END AS NUMERIC_SCALE,
+            CASE
+                WHEN c.system_type_id IN (41, 42, 43) THEN c.scale
+                WHEN c.system_type_id = 61 THEN 3
+                WHEN c.system_type_id IN (40, 58) THEN 0
+                ELSE NULL
+            END AS DATETIME_PRECISION,
+            NULL AS CHARACTER_SET_CATALOG,
+            NULL AS CHARACTER_SET_SCHEMA,
+            CASE
+                WHEN c.system_type_id IN (231, 239, 99) THEN 'UNICODE'
+                WHEN c.system_type_id IN (167, 175, 35) THEN 'iso_1'
+                ELSE NULL
+            END AS CHARACTER_SET_NAME,
+            NULL AS COLLATION_CATALOG,
+            NULL AS COLLATION_SCHEMA,
+            CASE
+                WHEN c.system_type_id IN (35, 99, 167, 175, 231, 239)
+                    THEN COALESCE(c.collation_name, 'SQL_Latin1_General_CP1_CI_AS')
+                ELSE NULL
+            END AS COLLATION_NAME,
+            NULL AS DOMAIN_CATALOG,
+            NULL AS DOMAIN_SCHEMA,
+            NULL AS DOMAIN_NAME
         FROM __sys_columns c
         JOIN __sys_tables t ON t.object_id = c.object_id
         JOIN __sys_schemas s ON s.schema_id = t.schema_id;
@@ -1480,6 +1556,47 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
         CREATE VIEW __view_sys_query_store_runtime_stats AS
         SELECT runtime_stats_id, plan_id, count_executions, avg_duration, last_duration, avg_logical_io_reads, last_execution_time
         FROM __sys_query_store_runtime_stats;
+
+        DROP VIEW IF EXISTS __view_sys_sql_dependencies;
+        CREATE VIEW __view_sys_sql_dependencies AS
+        SELECT DISTINCT
+            0 AS class,
+            'OBJECT_OR_COLUMN' AS class_desc,
+            m.object_id AS object_id,
+            0 AS column_id,
+            t.object_id AS referenced_major_id,
+            0 AS referenced_minor_id,
+            1 AS is_selected,
+            0 AS is_updated,
+            0 AS is_select_all
+        FROM __sys_modules m
+        JOIN __sys_tables t
+          ON t.is_user_table = 1
+         AND instr(LOWER(m.definition), LOWER(t.name)) > 0;
+
+        DROP VIEW IF EXISTS __view_sys_sql_expression_dependencies;
+        CREATE VIEW __view_sys_sql_expression_dependencies AS
+        SELECT DISTINCT
+            m.object_id AS referencing_id,
+            0 AS referencing_minor_id,
+            1 AS referencing_class,
+            'OBJECT_OR_COLUMN' AS referencing_class_desc,
+            0 AS is_schema_bound_reference,
+            1 AS referenced_class,
+            'OBJECT_OR_COLUMN' AS referenced_class_desc,
+            NULL AS referenced_server_name,
+            NULL AS referenced_database_name,
+            s.name AS referenced_schema_name,
+            t.name AS referenced_entity_name,
+            t.object_id AS referenced_id,
+            0 AS referenced_minor_id,
+            0 AS is_caller_dependent,
+            0 AS is_ambiguous
+        FROM __sys_modules m
+        JOIN __sys_tables t
+          ON t.is_user_table = 1
+         AND instr(LOWER(m.definition), LOWER(t.name)) > 0
+        JOIN __sys_schemas s ON s.schema_id = t.schema_id;
         "#,
         )
         .map_err(|e| SqlError::internal(format!("Failed to initialize catalog: {e}")))?;
@@ -2876,8 +2993,21 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
                 sys_col(6, "COLUMN_DEFAULT", SqlType::NVarChar(Some(4000)), true),
                 sys_col(7, "IS_NULLABLE", SqlType::VarChar(Some(3)), true),
                 sys_col(8, "DATA_TYPE", SqlType::NVarChar(Some(128)), true),
-                sys_col(9, "NUMERIC_PRECISION", SqlType::TinyInt, true),
-                sys_col(10, "NUMERIC_SCALE", SqlType::Int, true),
+                sys_col(9, "CHARACTER_MAXIMUM_LENGTH", SqlType::Int, true),
+                sys_col(10, "CHARACTER_OCTET_LENGTH", SqlType::Int, true),
+                sys_col(11, "NUMERIC_PRECISION", SqlType::TinyInt, true),
+                sys_col(12, "NUMERIC_PRECISION_RADIX", SqlType::SmallInt, true),
+                sys_col(13, "NUMERIC_SCALE", SqlType::Int, true),
+                sys_col(14, "DATETIME_PRECISION", SqlType::SmallInt, true),
+                sys_col(15, "CHARACTER_SET_CATALOG", SqlType::NVarChar(Some(128)), true),
+                sys_col(16, "CHARACTER_SET_SCHEMA", SqlType::NVarChar(Some(128)), true),
+                sys_col(17, "CHARACTER_SET_NAME", SqlType::NVarChar(Some(128)), true),
+                sys_col(18, "COLLATION_CATALOG", SqlType::NVarChar(Some(128)), true),
+                sys_col(19, "COLLATION_SCHEMA", SqlType::NVarChar(Some(128)), true),
+                sys_col(20, "COLLATION_NAME", SqlType::NVarChar(Some(128)), true),
+                sys_col(21, "DOMAIN_CATALOG", SqlType::NVarChar(Some(128)), true),
+                sys_col(22, "DOMAIN_SCHEMA", SqlType::NVarChar(Some(128)), true),
+                sys_col(23, "DOMAIN_NAME", SqlType::NVarChar(Some(128)), true),
             ],
         )),
         ("SYS", "SEQUENCES") => Some((
@@ -3467,6 +3597,40 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
                 sys_col(6, "catalog", SqlType::NVarChar(Some(128)), true),
                 sys_col(7, "is_linked", SqlType::Bit, false),
                 sys_col(8, "is_data_access_enabled", SqlType::Bit, false),
+            ],
+        )),
+        ("SYS", "SQL_DEPENDENCIES") => Some((
+            "__view_sys_sql_dependencies",
+            vec![
+                sys_col(1, "class", SqlType::TinyInt, false),
+                sys_col(2, "class_desc", SqlType::NVarChar(Some(60)), true),
+                sys_col(3, "object_id", SqlType::Int, false),
+                sys_col(4, "column_id", SqlType::Int, false),
+                sys_col(5, "referenced_major_id", SqlType::Int, false),
+                sys_col(6, "referenced_minor_id", SqlType::Int, false),
+                sys_col(7, "is_selected", SqlType::Bit, false),
+                sys_col(8, "is_updated", SqlType::Bit, false),
+                sys_col(9, "is_select_all", SqlType::Bit, false),
+            ],
+        )),
+        ("SYS", "SQL_EXPRESSION_DEPENDENCIES") => Some((
+            "__view_sys_sql_expression_dependencies",
+            vec![
+                sys_col(1, "referencing_id", SqlType::Int, false),
+                sys_col(2, "referencing_minor_id", SqlType::Int, false),
+                sys_col(3, "referencing_class", SqlType::TinyInt, false),
+                sys_col(4, "referencing_class_desc", SqlType::NVarChar(Some(60)), true),
+                sys_col(5, "is_schema_bound_reference", SqlType::Bit, false),
+                sys_col(6, "referenced_class", SqlType::TinyInt, true),
+                sys_col(7, "referenced_class_desc", SqlType::NVarChar(Some(60)), true),
+                sys_col(8, "referenced_server_name", SqlType::NVarChar(Some(128)), true),
+                sys_col(9, "referenced_database_name", SqlType::NVarChar(Some(128)), true),
+                sys_col(10, "referenced_schema_name", SqlType::NVarChar(Some(128)), true),
+                sys_col(11, "referenced_entity_name", SqlType::NVarChar(Some(128)), false),
+                sys_col(12, "referenced_id", SqlType::Int, true),
+                sys_col(13, "referenced_minor_id", SqlType::Int, true),
+                sys_col(14, "is_caller_dependent", SqlType::Bit, false),
+                sys_col(15, "is_ambiguous", SqlType::Bit, false),
             ],
         )),
         _ => None,

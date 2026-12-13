@@ -409,6 +409,7 @@ pub enum Stmt {
         message: Expr,
         severity: Expr,
         state: Expr,
+        args: Vec<Expr>,
     },
     NoOp,
 }
@@ -785,6 +786,7 @@ pub enum PermKind {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct UpdateStmt {
+    pub ctes: Vec<Cte>,
     pub top: Option<TopClause>,
     pub target: ObjectName,
     pub alias: Option<String>,
@@ -797,6 +799,7 @@ pub struct UpdateStmt {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct DeleteStmt {
+    pub ctes: Vec<Cte>,
     pub top: Option<TopClause>,
     pub target: ObjectName,
     pub alias: Option<String>,
@@ -834,6 +837,8 @@ pub struct ColumnDef {
     pub is_row_end: bool,
     pub masking_function: Option<String>,
     pub encrypted_with: Option<(String, String, String)>,
+    pub fk_constraint_name: Option<String>,
+    pub check_constraint_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -869,6 +874,11 @@ pub enum TableConstraint {
     },
     Check {
         name: Option<String>,
+        expr: Expr,
+    },
+    Default {
+        name: Option<String>,
+        column: String,
         expr: Expr,
     },
 }
@@ -1012,6 +1022,7 @@ pub enum Expr {
         args: Vec<FunctionArg>,
         within_group: Option<Vec<OrderByExpr>>,
         over: Option<WindowSpec>,
+        ignore_nulls: bool,
     },
     MethodCall {
         target: Box<Expr>,

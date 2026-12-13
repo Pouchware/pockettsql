@@ -219,7 +219,30 @@ impl<'a> Parser<'a> {
         }
 
         if self.check_kw("WITH") {
-            return Ok(Stmt::Select(self.parse_select()?));
+            let ctes = {
+                self.expect_kw("WITH")?;
+                self.parse_cte_list()?
+            };
+            if self.check_kw("INSERT") {
+                let mut ins = self.parse_insert()?;
+                if let InsertSource::Select(ref mut sel) = ins.source {
+                    let mut combined = ctes;
+                    combined.append(&mut sel.ctes);
+                    sel.ctes = combined;
+                }
+                return Ok(Stmt::Insert(ins));
+            }
+            if self.check_kw("UPDATE") {
+                let mut upd = self.parse_update()?;
+                upd.ctes = ctes;
+                return Ok(Stmt::Update(upd));
+            }
+            if self.check_kw("DELETE") {
+                let mut del = self.parse_delete()?;
+                del.ctes = ctes;
+                return Ok(Stmt::Delete(del));
+            }
+            return Ok(Stmt::Select(self.parse_select_with_ctes(ctes)?));
         }
         if self.check_kw("SELECT") {
             return self.parse_select_or_assign();
@@ -470,14 +493,16 @@ impl<'a> Parser<'a> {
             let severity = self.parse_expr()?;
             self.expect_tok(&TokenKind::Comma)?;
             let state = self.parse_expr()?;
+            let mut args = Vec::new();
             while self.eat_tok(&TokenKind::Comma) {
-                let _ = self.parse_expr()?;
+                args.push(self.parse_expr()?);
             }
             self.expect_tok(&TokenKind::RParen)?;
             return Ok(Stmt::RaisError {
                 message,
                 severity,
                 state,
+                args,
             });
         }
         if self.eat_kw("TRUNCATE") {
@@ -900,6 +925,10 @@ impl<'a> Parser<'a> {
         } else {
             Vec::new()
         };
+        self.parse_select_with_ctes(ctes)
+    }
+
+    fn parse_select_with_ctes(&mut self, ctes: Vec<Cte>) -> Result<SelectStmt, SqlError> {
 
         let body = self.parse_set_expr()?;
         let order_by = if self.eat_kw("ORDER") {
@@ -2071,6 +2100,7 @@ impl<'a> Parser<'a> {
         };
 
         Ok(UpdateStmt {
+            ctes: Vec::new(),
             top,
             target,
             alias: None,
@@ -2102,6 +2132,7 @@ impl<'a> Parser<'a> {
         };
 
         Ok(DeleteStmt {
+            ctes: Vec::new(),
             top,
             target,
             alias,
@@ -2115,6 +2146,7 @@ impl<'a> Parser<'a> {
         self.expect_kw("MERGE")?;
         let _ = self.eat_kw("INTO");
         let target = self.parse_object_name_or_var()?;
+        self.skip_table_hints()?;
         let target_alias = self.parse_optional_alias(false)?;
         self.skip_table_hints()?;
         self.expect_kw("USING")?;
@@ -3017,6 +3049,8 @@ impl<'a> Parser<'a> {
                 is_row_end: false,
                 masking_function: None,
                 encrypted_with: None,
+                fk_constraint_name: None,
+                check_constraint_name: None,
             });
         }
         let sql_type = self.parse_sql_type()?;
@@ -3037,6 +3071,8 @@ impl<'a> Parser<'a> {
             is_row_end: false,
             masking_function: None,
             encrypted_with: None,
+            fk_constraint_name: None,
+            check_constraint_name: None,
         };
 
         loop {
@@ -3088,7 +3124,7 @@ impl<'a> Parser<'a> {
                     col.identity = Some((1, 1));
                 }
             } else if self.eat_kw("CONSTRAINT") {
-                let _cname = self.parse_identifier()?;
+                let cname = self.parse_identifier()?;
                 if self.eat_kw("DEFAULT") {
                     col.default = Some(self.parse_default_expr()?);
                 } else if self.eat_kw("PRIMARY") {
@@ -3101,13 +3137,16 @@ impl<'a> Parser<'a> {
                 } else if self.eat_kw("CHECK") {
                     self.expect_tok(&TokenKind::LParen)?;
                     col.check_expr = Some(self.parse_expr()?);
+                    col.check_constraint_name = Some(cname);
                     self.expect_tok(&TokenKind::RParen)?;
                 } else if self.eat_kw("FOREIGN") {
                     self.expect_kw("KEY")?;
                     self.expect_kw("REFERENCES")?;
                     col.references = Some(self.parse_fk_ref()?);
+                    col.fk_constraint_name = Some(cname);
                 } else if self.eat_kw("REFERENCES") {
                     col.references = Some(self.parse_fk_ref()?);
+                    col.fk_constraint_name = Some(cname);
                 } else {
                     return Err(self.unexpected());
                 }
@@ -3243,6 +3282,11 @@ impl<'a> Parser<'a> {
             let expr = self.parse_expr()?;
             self.expect_tok(&TokenKind::RParen)?;
             Ok(TableConstraint::Check { name, expr })
+        } else if self.eat_kw("DEFAULT") {
+            let expr = self.parse_default_expr()?;
+            self.expect_kw("FOR")?;
+            let column = self.parse_identifier()?;
+            Ok(TableConstraint::Default { name, column, expr })
         } else {
             Err(self.unexpected())
         }
@@ -3542,6 +3586,7 @@ impl<'a> Parser<'a> {
                 || self.check_kw("UNIQUE")
                 || self.check_kw("FOREIGN")
                 || self.check_kw("CHECK")
+                || self.check_kw("DEFAULT")
             {
                 actions.push(AlterTableAction::AddConstraint(self.parse_table_constraint()?));
             } else {
@@ -3590,6 +3635,8 @@ impl<'a> Parser<'a> {
                     is_row_end: false,
                     masking_function: None,
                     encrypted_with: None,
+                    fk_constraint_name: None,
+                    check_constraint_name: None,
                 };
                 if self.eat_kw("NOT") {
                     self.expect_kw("NULL")?;
@@ -3720,6 +3767,7 @@ impl<'a> Parser<'a> {
                     (SqlType::NVarChar(None), Some(self.parse_object_name()?))
                 }
             };
+            let _ = self.eat_kw("OUTPUT") || self.eat_kw("OUT");
             let init = if self.eat_tok(&TokenKind::Eq) {
                 Some(self.parse_expr()?)
             } else {
@@ -3835,6 +3883,7 @@ impl<'a> Parser<'a> {
         self.expect_kw("IF")?;
         let condition = self.parse_expr()?;
         let then_branch = Box::new(self.parse_stmt()?);
+        self.skip_semicolons();
         let else_branch = if self.eat_kw("ELSE") {
             Some(Box::new(self.parse_stmt()?))
         } else {
@@ -4299,7 +4348,7 @@ impl<'a> Parser<'a> {
                 self.advance();
                 self.advance();
                 self.advance();
-                let tz = self.parse_primary()?;
+                let tz = self.parse_primary_atom()?;
                 expr = Expr::AtTimeZone {
                     expr: Box::new(expr),
                     tz: Box::new(tz),
@@ -4333,13 +4382,17 @@ impl<'a> Parser<'a> {
         if self.eat_kw("CASE") {
             return self.parse_case();
         }
-        if self.check_kw("CAST") || self.check_kw("TRY_CAST") {
-            let is_try = self.check_kw("TRY_CAST");
+        if self.check_kw("CAST") || self.check_kw("TRY_CAST") || self.check_kw("TRY_PARSE") {
+            let is_try_parse = self.check_kw("TRY_PARSE");
+            let is_try = self.check_kw("TRY_CAST") || is_try_parse;
             self.advance();
             self.expect_tok(&TokenKind::LParen)?;
             let expr = Box::new(self.parse_expr()?);
             self.expect_kw("AS")?;
             let sql_type = self.parse_sql_type()?;
+            if is_try_parse && self.eat_kw("USING") {
+                let _ = self.parse_expr()?;
+            }
             self.expect_tok(&TokenKind::RParen)?;
             return Ok(Expr::Cast {
                 expr,
@@ -4638,6 +4691,15 @@ impl<'a> Parser<'a> {
                         }
                     }
                     self.expect_tok(&TokenKind::RParen)?;
+                    let ignore_nulls = if self.eat_kw("IGNORE") {
+                        self.expect_kw("NULLS")?;
+                        true
+                    } else if self.eat_kw("RESPECT") {
+                        self.expect_kw("NULLS")?;
+                        false
+                    } else {
+                        false
+                    };
                     let within_group = if self.eat_kw("WITHIN") {
                         self.expect_kw("GROUP")?;
                         self.expect_tok(&TokenKind::LParen)?;
@@ -4670,6 +4732,7 @@ impl<'a> Parser<'a> {
                         args,
                         within_group,
                         over,
+                        ignore_nulls,
                     });
                 }
                 if obj.parts.len() == 1 {
@@ -4872,12 +4935,22 @@ impl<'a> Parser<'a> {
                         }
                     }
                     self.expect_tok(&TokenKind::RParen)?;
+                    let ignore_nulls = if self.eat_kw("IGNORE") {
+                        self.expect_kw("NULLS")?;
+                        true
+                    } else if self.eat_kw("RESPECT") {
+                        self.expect_kw("NULLS")?;
+                        false
+                    } else {
+                        false
+                    };
                     return Ok(Expr::FunctionCall {
                         name: obj,
                         distinct,
                         args,
                         within_group: None,
                         over: None,
+                        ignore_nulls,
                     });
                 }
                 if obj.parts.len() == 1 {

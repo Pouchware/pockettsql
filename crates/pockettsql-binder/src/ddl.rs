@@ -203,6 +203,7 @@ pub fn execute_create_table(conn: &Connection, stmt: &CreateTableStmt) -> Result
                 let check_sql = lower_ddl_expr(expr, conn, &table_col_scope)?;
                 col_defs_sql.push(format!("CONSTRAINT {} CHECK ({check_sql})", sqlite_ident(&ck_name)));
             }
+            TableConstraint::Default { .. } => {}
         }
     }
 
@@ -381,7 +382,7 @@ pub fn execute_create_table(conn: &Connection, stmt: &CreateTableStmt) -> Result
                 object_id,
                 table_name,
                 &stmt.columns,
-                None,
+                col.fk_constraint_name.as_deref(),
                 std::slice::from_ref(&col.name),
                 fk,
             )?;
@@ -391,7 +392,10 @@ pub fn execute_create_table(conn: &Connection, stmt: &CreateTableStmt) -> Result
     for (idx, col) in stmt.columns.iter().enumerate() {
         if let Some(ck) = &col.check_expr {
             let ck_sql = lower_ddl_expr(ck, conn, &table_col_scope)?;
-            let ck_name = format!("CK_{}_{}", table_name, col.name);
+            let ck_name = col
+                .check_constraint_name
+                .clone()
+                .unwrap_or_else(|| format!("CK_{}_{}", table_name, col.name));
             record_check_constraint(conn, object_id, (idx + 1) as i32, &ck_name, &format!("({ck_sql})"))?;
         }
     }
@@ -483,6 +487,8 @@ pub fn execute_create_table(conn: &Connection, stmt: &CreateTableStmt) -> Result
                 is_row_end: false,
                 masking_function: None,
                 encrypted_with: None,
+                fk_constraint_name: None,
+                check_constraint_name: None,
             })
             .collect();
         let hist_ct = CreateTableStmt {
@@ -1257,6 +1263,15 @@ pub fn execute_alter_table(conn: &Connection, stmt: &AlterTableStmt) -> Result<(
                     record_check_constraint(conn, meta.object_id, 0, &ck_name, &format!("({ck_sql})"))?;
                 }
                 TableConstraint::PrimaryKey { .. } => {}
+                TableConstraint::Default { column, expr, .. } => {
+                    let def_sql = lower_ddl_expr(expr, conn, &[])?;
+                    let tagged = format!("__SQL__:{def_sql}");
+                    conn.execute(
+                        "UPDATE __sys_columns SET default_expr = ?1 WHERE object_id = ?2 AND name = ?3 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                        params![tagged, meta.object_id, column],
+                    )
+                    .map_err(|e| SqlError::internal(e.to_string()))?;
+                }
             },
             AlterTableAction::DropConstraint(cname) => {
                 let idx_phys = format!("{}__{}", meta.physical_name, cname.to_ascii_lowercase());

@@ -824,7 +824,184 @@ pub fn register_xml_udfs(conn: &Connection) -> rusqlite::Result<()> {
         },
     )?;
 
+    conn.create_scalar_function(
+        "tsql_for_xml",
+        2,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            let spec_str = match ctx.get_raw(0) {
+                ValueRef::Text(t) => String::from_utf8_lossy(t).into_owned(),
+                _ => return Ok(Value::Null),
+            };
+            let rows_str = match ctx.get_raw(1) {
+                ValueRef::Text(t) => String::from_utf8_lossy(t).into_owned(),
+                ValueRef::Null => "[]".to_string(),
+                _ => "[]".to_string(),
+            };
+            let spec_val: serde_json::Value = serde_json::from_str(&spec_str)
+                .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
+            let row_tag = spec_val.get("row_tag").and_then(|v| v.as_str()).map(str::to_string);
+            let root = spec_val.get("root").and_then(|v| v.as_str()).map(str::to_string);
+            let use_elements = spec_val.get("use_elements").and_then(|v| v.as_bool()).unwrap_or(false);
+            let xsinil = spec_val.get("xsinil").and_then(|v| v.as_bool()).unwrap_or(false);
+            let cols: Vec<String> = spec_val
+                .get("cols")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .map(|c| c.as_str().unwrap_or("").to_string())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let raw_rows: Vec<Vec<serde_json::Value>> = serde_json::from_str(&rows_str)
+                .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
+            let rows: Vec<Vec<Option<String>>> = raw_rows
+                .into_iter()
+                .map(|r| {
+                    r.into_iter()
+                        .map(|v| match v {
+                            serde_json::Value::Null => None,
+                            serde_json::Value::String(s) => Some(s),
+                            serde_json::Value::Number(n) => Some(n.to_string()),
+                            serde_json::Value::Bool(b) => Some(if b { "1" } else { "0" }.to_string()),
+                            other => Some(other.to_string()),
+                        })
+                        .collect()
+                })
+                .collect();
+            let xml = format_rows_as_xml(
+                &cols,
+                &rows,
+                row_tag.as_deref(),
+                root.as_deref(),
+                use_elements,
+                xsinil,
+            );
+            Ok(Value::Text(xml))
+        },
+    )?;
+
     Ok(())
+}
+
+#[derive(Default)]
+struct XmlElemBuild {
+    attrs: Vec<(String, String)>,
+    children: Vec<(String, XmlElemBuild)>,
+    text: Option<String>,
+}
+
+impl XmlElemBuild {
+    fn insert_path(&mut self, segments: &[&str], val: Option<&str>, xsinil: bool) {
+        if segments.is_empty() {
+            return;
+        }
+        let head = segments[0];
+        if segments.len() == 1 {
+            if let Some(attr) = head.strip_prefix('@') {
+                if let Some(v) = val {
+                    self.attrs.push((attr.to_string(), v.to_string()));
+                }
+            } else if let Some(v) = val {
+                let child = self.get_or_create_child(head);
+                child.text = Some(v.to_string());
+            } else if xsinil {
+                let child = self.get_or_create_child(head);
+                child.attrs.push(("xsi:nil".into(), "true".into()));
+            }
+            return;
+        }
+        let child = self.get_or_create_child(head);
+        child.insert_path(&segments[1..], val, xsinil);
+    }
+
+    fn get_or_create_child(&mut self, name: &str) -> &mut XmlElemBuild {
+        if let Some(idx) = self.children.iter().position(|(n, _)| n == name) {
+            &mut self.children[idx].1
+        } else {
+            self.children.push((name.to_string(), XmlElemBuild::default()));
+            let last = self.children.len() - 1;
+            &mut self.children[last].1
+        }
+    }
+
+    fn write_children(&self, out: &mut String) {
+        for (name, child) in &self.children {
+            child.write_element(name, "", out);
+        }
+    }
+
+    fn write_element(&self, tag: &str, extra_xmlns: &str, out: &mut String) {
+        out.push('<');
+        out.push_str(tag);
+        out.push_str(extra_xmlns);
+        for (k, v) in &self.attrs {
+            out.push(' ');
+            out.push_str(k);
+            out.push_str("=\"");
+            out.push_str(&escape_xml_attr(v));
+            out.push('"');
+        }
+        if self.children.is_empty() && self.text.is_none() {
+            out.push_str("/>");
+        } else {
+            out.push('>');
+            if let Some(t) = &self.text {
+                out.push_str(&escape_xml_text(t));
+            }
+            self.write_children(out);
+            out.push_str("</");
+            out.push_str(tag);
+            out.push('>');
+        }
+    }
+}
+
+pub fn format_rows_as_xml(
+    col_names: &[String],
+    rows: &[Vec<Option<String>>],
+    row_tag: Option<&str>,
+    root: Option<&str>,
+    use_elements: bool,
+    elements_xsinil: bool,
+) -> String {
+    let mut out = String::new();
+    let xmlns_attr = if elements_xsinil {
+        " xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\""
+    } else {
+        ""
+    };
+
+    for row in rows {
+        let mut root_elem = XmlElemBuild::default();
+        for (idx, val_opt) in row.iter().enumerate() {
+            let col_name = col_names
+                .get(idx)
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .unwrap_or_else(|| format!("col_{}", idx + 1));
+            let val = val_opt.as_deref();
+            if use_elements {
+                let segs: Vec<&str> = col_name.split('/').collect();
+                root_elem.insert_path(&segs, val, elements_xsinil);
+            } else if let Some(v) = val {
+                let attr_name = col_name.strip_prefix('@').unwrap_or(&col_name);
+                root_elem.attrs.push((attr_name.to_string(), v.to_string()));
+            }
+        }
+        if let Some(tag) = row_tag {
+            let row_xmlns = if root.is_none() { xmlns_attr } else { "" };
+            root_elem.write_element(tag, row_xmlns, &mut out);
+        } else {
+            root_elem.write_children(&mut out);
+        }
+    }
+
+    if let Some(root_name) = root {
+        format!("<{root_name}{xmlns_attr}>{out}</{root_name}>")
+    } else {
+        out
+    }
 }
 
 /// Execute SQL Server XQuery DML (`insert`, `replace value of`, `delete`) via `.modify()`.

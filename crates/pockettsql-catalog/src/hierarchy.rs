@@ -125,7 +125,28 @@ pub fn hid_get_reparented(node: &str, old_root: &str, new_root: &str) -> Result<
     Ok(format!("{new}{suffix}"))
 }
 
+fn parse_hid_segments(raw: &str) -> Vec<Vec<i64>> {
+    let t = raw.trim();
+    if t == "/" || t.is_empty() {
+        return Vec::new();
+    }
+    t.trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(|seg| {
+            seg.split('.')
+                .map(|p| p.parse::<i64>().unwrap_or(0))
+                .collect()
+        })
+        .collect()
+}
+
+pub fn compare_hierarchyid(a: &str, b: &str) -> std::cmp::Ordering {
+    parse_hid_segments(a).cmp(&parse_hid_segments(b))
+}
+
 pub fn register_hierarchy_udfs(conn: &Connection) -> rusqlite::Result<()> {
+    conn.create_collation("TSQL_HIERARCHYID", compare_hierarchyid)?;
     conn.create_scalar_function(
         "tsql_hid_root",
         0,

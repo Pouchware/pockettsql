@@ -536,12 +536,12 @@ pub fn spatial_distance(a: &SpatialGeom, b: &SpatialGeom, is_geog: bool) -> f64 
         }
     }
     if !is_geog {
-        // Also check point-to-segment distance for polygons/linestrings
-        for segs in [extract_segments(&a.shape), extract_segments(&b.shape)] {
-            let pts = if segs.len() == extract_segments(&a.shape).len() { &pb } else { &pa };
+        let a_segs = extract_segments(&a.shape);
+        let b_segs = extract_segments(&b.shape);
+        for (segs, pts) in [(&a_segs, &pb), (&b_segs, &pa)] {
             for (s0, s1) in segs {
                 for p in pts {
-                    let d = seg_pt_dist(s0, s1, *p);
+                    let d = seg_pt_dist(*s0, *s1, *p);
                     if d < best {
                         best = d;
                     }
@@ -681,6 +681,99 @@ pub fn spatial_buffer(g: &SpatialGeom, dist: f64) -> SpatialGeom {
     }
 }
 
+fn polygon_ring_centroid(ring: &[Pt]) -> Option<(f64, Pt)> {
+    if ring.len() < 3 {
+        return None;
+    }
+    let mut signed_area2 = 0.0;
+    let mut cx = 0.0;
+    let mut cy = 0.0;
+    for i in 0..ring.len() {
+        let j = (i + 1) % ring.len();
+        let cross = ring[i].x * ring[j].y - ring[j].x * ring[i].y;
+        signed_area2 += cross;
+        cx += (ring[i].x + ring[j].x) * cross;
+        cy += (ring[i].y + ring[j].y) * cross;
+    }
+    if signed_area2.abs() < 1e-12 {
+        return None;
+    }
+    let area = signed_area2 * 0.5;
+    Some((
+        area.abs(),
+        Pt {
+            x: cx / (3.0 * signed_area2),
+            y: cy / (3.0 * signed_area2),
+        },
+    ))
+}
+
+fn spatial_centroid(g: &SpatialGeom) -> Option<(f64, f64)> {
+    match &g.shape {
+        GeomShape::Empty => None,
+        GeomShape::Point(p) => Some((p.x, p.y)),
+        GeomShape::Polygon(rings) => {
+            if let Some(outer) = rings.first()
+                && let Some((_, c)) = polygon_ring_centroid(outer)
+            {
+                return Some((c.x, c.y));
+            }
+            None
+        }
+        GeomShape::MultiPolygon(polys) => {
+            let mut total_a = 0.0;
+            let mut wx = 0.0;
+            let mut wy = 0.0;
+            for rings in polys {
+                if let Some(outer) = rings.first()
+                    && let Some((a, c)) = polygon_ring_centroid(outer)
+                {
+                    total_a += a;
+                    wx += a * c.x;
+                    wy += a * c.y;
+                }
+            }
+            if total_a > 0.0 {
+                Some((wx / total_a, wy / total_a))
+            } else {
+                None
+            }
+        }
+        _ => {
+            let pts = g.all_points();
+            if pts.is_empty() {
+                None
+            } else {
+                let cx = pts.iter().map(|p| p.x).sum::<f64>() / (pts.len() as f64);
+                let cy = pts.iter().map(|p| p.y).sum::<f64>() / (pts.len() as f64);
+                Some((cx, cy))
+            }
+        }
+    }
+}
+
+fn value_ref_to_f64(v: ValueRef<'_>) -> rusqlite::Result<f64> {
+    match v {
+        ValueRef::Real(f) => Ok(f),
+        ValueRef::Integer(i) => Ok(i as f64),
+        ValueRef::Text(t) => std::str::from_utf8(t)
+            .unwrap_or("")
+            .trim()
+            .parse::<f64>()
+            .map_err(|_| rusqlite::Error::InvalidFunctionParameterType(0, rusqlite::types::Type::Real)),
+        other => Err(rusqlite::Error::InvalidFunctionParameterType(0, other.data_type())),
+    }
+}
+
+fn value_ref_to_i64(v: ValueRef<'_>) -> Option<i64> {
+    match v {
+        ValueRef::Integer(i) => Some(i),
+        ValueRef::Real(f) => Some(f as i64),
+        ValueRef::Text(t) => std::str::from_utf8(t).ok()?.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
 pub fn register_spatial_udfs(conn: &Connection) -> rusqlite::Result<()> {
     let det = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
 
@@ -707,9 +800,9 @@ pub fn register_spatial_udfs(conn: &Connection) -> rusqlite::Result<()> {
     })?;
 
     conn.create_scalar_function("tsql_geom_point", 3, det, |ctx| {
-        let x: f64 = ctx.get(0)?;
-        let y: f64 = ctx.get(1)?;
-        let srid: i32 = ctx.get::<i64>(2).unwrap_or(0) as i32;
+        let x = value_ref_to_f64(ctx.get_raw(0))?;
+        let y = value_ref_to_f64(ctx.get_raw(1))?;
+        let srid: i32 = value_ref_to_i64(ctx.get_raw(2)).unwrap_or(0) as i32;
         let g = SpatialGeom {
             srid,
             shape: GeomShape::Point(Pt { x, y }),
@@ -718,9 +811,9 @@ pub fn register_spatial_udfs(conn: &Connection) -> rusqlite::Result<()> {
     })?;
 
     conn.create_scalar_function("tsql_geog_point", 3, det, |ctx| {
-        let lat: f64 = ctx.get(0)?;
-        let lon: f64 = ctx.get(1)?;
-        let srid: i32 = ctx.get::<i64>(2).unwrap_or(4326) as i32;
+        let lat = value_ref_to_f64(ctx.get_raw(0))?;
+        let lon = value_ref_to_f64(ctx.get_raw(1))?;
+        let srid: i32 = value_ref_to_i64(ctx.get_raw(2)).unwrap_or(4326) as i32;
         let g = SpatialGeom {
             srid,
             shape: GeomShape::Point(Pt { x: lon, y: lat }),
@@ -802,7 +895,7 @@ pub fn register_spatial_udfs(conn: &Connection) -> rusqlite::Result<()> {
         }
         let g = parse_spatial(&ctx.get::<String>(0)?, 0)
             .map_err(|e| rusqlite::Error::UserFunctionError(e.into()))?;
-        let d: f64 = ctx.get(1)?;
+        let d = value_ref_to_f64(ctx.get_raw(1))?;
         Ok(Value::Text(spatial_buffer(&g, d).encode(0)))
     })?;
 
@@ -812,17 +905,14 @@ pub fn register_spatial_udfs(conn: &Connection) -> rusqlite::Result<()> {
         }
         let g = parse_spatial(&ctx.get::<String>(0)?, 0)
             .map_err(|e| rusqlite::Error::UserFunctionError(e.into()))?;
-        let pts = g.all_points();
-        if pts.is_empty() {
-            return Ok(Value::Text("POINT EMPTY".into()));
+        if let Some((cx, cy)) = spatial_centroid(&g) {
+            let out = SpatialGeom {
+                srid: g.srid,
+                shape: GeomShape::Point(Pt { x: cx, y: cy }),
+            };
+            return Ok(Value::Text(out.encode(0)));
         }
-        let cx = pts.iter().map(|p| p.x).sum::<f64>() / (pts.len() as f64);
-        let cy = pts.iter().map(|p| p.y).sum::<f64>() / (pts.len() as f64);
-        let out = SpatialGeom {
-            srid: g.srid,
-            shape: GeomShape::Point(Pt { x: cx, y: cy }),
-        };
-        Ok(Value::Text(out.encode(0)))
+        Ok(Value::Text("POINT EMPTY".into()))
     })?;
 
     conn.create_scalar_function("tsql_spatial_envelope", 1, det, |ctx| {

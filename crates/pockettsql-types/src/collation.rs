@@ -4,6 +4,7 @@ use std::cmp::Ordering;
 pub enum Collation {
     #[default]
     SqlLatin1GeneralCp1CiAs,
+    SqlLatin1GeneralCp1CiAi,
     SqlLatin1GeneralCp1CsAs,
     Latin1General100CiAsUtf8,
     Latin1GeneralBin2,
@@ -15,6 +16,7 @@ impl Collation {
     pub fn name(&self) -> &'static str {
         match self {
             Collation::SqlLatin1GeneralCp1CiAs => "SQL_Latin1_General_CP1_CI_AS",
+            Collation::SqlLatin1GeneralCp1CiAi => "SQL_Latin1_General_CP1_CI_AI",
             Collation::SqlLatin1GeneralCp1CsAs => "SQL_Latin1_General_CP1_CS_AS",
             Collation::Latin1General100CiAsUtf8 => "Latin1_General_100_CI_AS_UTF8",
             Collation::Latin1GeneralBin2 => "Latin1_General_BIN2",
@@ -34,6 +36,10 @@ pub fn canonical_collation_name(raw: &str) -> Option<&'static str> {
         "SQL_LATIN1_GENERAL_CP1_CI_AS" | "LATIN1_GENERAL_CI_AS" | "DATABASE_DEFAULT" => {
             Some("SQL_Latin1_General_CP1_CI_AS")
         }
+        "SQL_LATIN1_GENERAL_CP1_CI_AI"
+        | "LATIN1_GENERAL_CI_AI"
+        | "LATIN1_GENERAL_100_CI_AI"
+        | "LATIN1_GENERAL_100_CI_AI_UTF8" => Some("SQL_Latin1_General_CP1_CI_AI"),
         "LATIN1_GENERAL_100_CI_AS_UTF8" | "LATIN1_GENERAL_100_CI_AS" => {
             Some("Latin1_General_100_CI_AS_UTF8")
         }
@@ -91,6 +97,58 @@ pub fn compare_ci_as(a: &str, b: &str) -> Ordering {
 /// Case-sensitive, accent-sensitive, ANSI trailing-space-trimmed comparison (`*_CS_AS`).
 pub fn compare_cs_as(a: &str, b: &str) -> Ordering {
     trim_trailing_spaces(a).cmp(trim_trailing_spaces(b))
+}
+
+fn fold_ci_ai_char(c: char) -> char {
+    let folded = match c {
+        'À'..='Å' | 'à'..='å' | 'Ā'..='Ą' | 'ā'..='ą' => 'a',
+        'Ç' | 'ç' | 'Ć'..='Č' | 'ć'..='č' => 'c',
+        'Ď' | 'ď' | 'Đ' | 'đ' => 'd',
+        'È'..='Ë' | 'è'..='ë' | 'Ē'..='Ě' | 'ē'..='ě' => 'e',
+        'Ĝ'..='Ģ' | 'ĝ'..='ģ' => 'g',
+        'Ĥ'..='Ħ' | 'ĥ'..='ħ' => 'h',
+        'Ì'..='Ï' | 'ì'..='ï' | 'Ĩ'..='İ' | 'ĩ'..='ı' => 'i',
+        'Ĵ' | 'ĵ' => 'j',
+        'Ķ' | 'ķ' => 'k',
+        'Ĺ'..='Ł' | 'ĺ'..='ł' => 'l',
+        'Ñ' | 'ñ' | 'Ń'..='Ň' | 'ń'..='ň' => 'n',
+        'Ò'..='Ö' | 'Ø' | 'ò'..='ö' | 'ø' | 'Ō'..='Ő' | 'ō'..='ő' => 'o',
+        'Ŕ'..='Ř' | 'ŕ'..='ř' => 'r',
+        'Ś'..='Š' | 'ś'..='š' => 's',
+        'Ţ'..='Ŧ' | 'ţ'..='ŧ' => 't',
+        'Ù'..='Ü' | 'ù'..='ü' | 'Ũ'..='Ű' | 'ũ'..='ű' => 'u',
+        'Ŵ' | 'ŵ' => 'w',
+        'Ý' | 'Ÿ' | 'ý' | 'ÿ' | 'Ŷ' | 'ŷ' => 'y',
+        'Ź'..='Ž' | 'ź'..='ž' => 'z',
+        other => other,
+    };
+    folded.to_lowercase().next().unwrap_or(folded)
+}
+
+/// Case-insensitive, accent-insensitive comparison (`SQL_Latin1_General_CP1_CI_AI`).
+pub fn compare_ci_ai(a: &str, b: &str) -> Ordering {
+    let ta = trim_trailing_spaces(a);
+    let tb = trim_trailing_spaces(b);
+    let mut ia = ta
+        .chars()
+        .filter(|c| !('\u{0300}'..='\u{036F}').contains(c))
+        .map(fold_ci_ai_char);
+    let mut ib = tb
+        .chars()
+        .filter(|c| !('\u{0300}'..='\u{036F}').contains(c))
+        .map(fold_ci_ai_char);
+    loop {
+        match (ia.next(), ib.next()) {
+            (Some(ca), Some(cb)) => {
+                if ca != cb {
+                    return ca.cmp(&cb);
+                }
+            }
+            (Some(_), None) => return Ordering::Greater,
+            (None, Some(_)) => return Ordering::Less,
+            (None, None) => return Ordering::Equal,
+        }
+    }
 }
 
 /// Codepoint binary comparison (`*_BIN2`) — preserves trailing spaces and exact case.

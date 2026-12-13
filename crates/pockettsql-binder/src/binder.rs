@@ -5,9 +5,9 @@ use pockettsql_catalog::{
     find_module, find_synonym, find_table, physical_table_name, resolve_system_view,
 };
 use pockettsql_parser::{
-    DeleteStmt, Expr, FunctionArg, FunctionKind, InsertSource, InsertStmt, JoinType, ObjectName,
-    OrderByExpr, OutputClause, QuerySpec, SelectItem, SelectStmt, SetExpr, SetOp, Stmt,
-    TableFactor, TableRef, TopClause, UpdateStmt,
+    CreateViewStmt, Cte, DeleteStmt, Expr, ForXmlMode, ForXmlSpec, FunctionArg, FunctionKind,
+    InsertSource, InsertStmt, JoinType, ObjectName, OrderByExpr, OutputClause, QuerySpec,
+    SelectItem, SelectStmt, SetExpr, SetOp, Stmt, TableFactor, TableRef, TopClause, UpdateStmt,
 };
 use crate::lower::sqlite_table_ref;
 use pockettsql_types::{ColumnCryptoMeta, ColumnMeta, SqlError, SqlType, SqlValue};
@@ -20,7 +20,7 @@ use crate::subst::subst_select;
 pub trait SessionVarsView {
     fn get_var(&self, name: &str) -> Option<(SqlType, SqlValue)>;
     fn get_sys_var(&self, name: &str) -> Option<(SqlType, SqlValue)>;
-    fn last_identity(&self) -> i64;
+    fn last_identity(&self) -> Option<i64>;
     fn last_catch_error(&self) -> Option<&SqlError>;
     fn find_temp_table(&self, _name: &str) -> Option<TableMeta> {
         None
@@ -64,8 +64,8 @@ impl SessionVarsView for EmptySessionVars {
             _ => None,
         }
     }
-    fn last_identity(&self) -> i64 {
-        0
+    fn last_identity(&self) -> Option<i64> {
+        None
     }
     fn last_catch_error(&self) -> Option<&SqlError> {
         None
@@ -106,7 +106,8 @@ pub struct BindContext<'a> {
     pub active_rls_objects: Vec<i64>,
     pub active_grouping_set: Option<Vec<Expr>>,
     pub window_defs: HashMap<String, pockettsql_parser::WindowSpec>,
-    pub last_identity: i64,
+    pub order_by_consumed_by_group_sets: bool,
+    pub last_identity: Option<i64>,
     pub last_catch_error: Option<SqlError>,
 }
 
@@ -123,6 +124,7 @@ impl<'a> BindContext<'a> {
             active_rls_objects: Vec::new(),
             active_grouping_set: None,
             window_defs: HashMap::new(),
+            order_by_consumed_by_group_sets: false,
             last_identity: vars.last_identity(),
             last_catch_error: vars.last_catch_error().cloned(),
         }
@@ -291,13 +293,17 @@ pub fn bind_select(
     Ok(bound)
 }
 
-pub fn lower_select_with_ctx(
-    stmt: &SelectStmt,
+fn lower_ctes_into_prefix(
+    ctes: &[Cte],
+    max_recursion: Option<u32>,
     ctx: &mut BindContext<'_>,
-) -> Result<BoundQuery, SqlError> {
-    let mut cte_sqls = Vec::new();
+) -> Result<(String, bool), SqlError> {
+    if ctes.is_empty() {
+        return Ok((String::new(), false));
+    }
+    let mut cte_sqls = Vec::with_capacity(ctes.len());
     let mut any_recursive = false;
-    for cte in &stmt.ctes {
+    for cte in ctes {
         let mut hidden_depth_col = false;
         let sub_sql = if let SetExpr::SetOp {
             op: SetOp::Union,
@@ -325,7 +331,7 @@ pub fn lower_select_with_ctx(
                     }
                 })
                 .collect();
-            let max_rec_opt = stmt.max_recursion.filter(|&n| n > 0);
+            let max_rec_opt = max_recursion.filter(|&n| n > 0);
             if let Some(max_rec) = max_rec_opt
                 && let SetExpr::Query(rq) = right.as_ref()
             {
@@ -354,6 +360,7 @@ pub fn lower_select_with_ctx(
                         ],
                         within_group: None,
                         over: None,
+                        ignore_nulls: false,
                     },
                     alias: Some("__pockettsql_depth".into()),
                 });
@@ -401,26 +408,49 @@ pub fn lower_select_with_ctx(
         };
         cte_sqls.push(format!("{}{col_list} AS ({sub_sql})", sqlite_ident(&cte.name)));
     }
+    let mut prefix = String::from(if any_recursive { "WITH RECURSIVE " } else { "WITH " });
+    prefix.push_str(&cte_sqls.join(", "));
+    prefix.push(' ');
+    Ok((prefix, any_recursive))
+}
 
+pub fn lower_select_with_ctx(
+    stmt: &SelectStmt,
+    ctx: &mut BindContext<'_>,
+) -> Result<BoundQuery, SqlError> {
+    let (cte_prefix, _) = lower_ctes_into_prefix(&stmt.ctes, stmt.max_recursion, ctx)?;
+
+    let prev_consumed = ctx.order_by_consumed_by_group_sets;
+    ctx.order_by_consumed_by_group_sets = false;
     let (body_sql, columns, top_spec_opt, scope_for_order) =
         lower_set_expr(&stmt.body, ctx, &stmt.order_by)?;
+    let ob_consumed = ctx.order_by_consumed_by_group_sets;
+    ctx.order_by_consumed_by_group_sets = prev_consumed;
 
-    let mut sql = String::new();
-    if !cte_sqls.is_empty() {
-        sql.push_str(if any_recursive { "WITH RECURSIVE " } else { "WITH " });
-        sql.push_str(&cte_sqls.join(", "));
-        sql.push(' ');
-    }
+    let mut sql = cte_prefix;
     sql.push_str(&body_sql);
 
     let mut order_clause = String::new();
-    if !stmt.order_by.is_empty() {
+    if !stmt.order_by.is_empty() && !ob_consumed {
         let mut obs = Vec::new();
         for o in &stmt.order_by {
+            if let Expr::Int(n_str) = &o.expr
+                && let Ok(ord) = n_str.parse::<usize>()
+                && ord >= 1
+                && ord <= columns.len()
+            {
+                let dir = if o.asc { "ASC" } else { "DESC" };
+                obs.push(format!("{ord} {dir}"));
+                continue;
+            }
             let be = lower_expr(&o.expr, ctx, &scope_for_order)?;
             let dir = if o.asc { "ASC" } else { "DESC" };
             let coll = if matches!(be.sql_type, SqlType::DateTimeOffset(_)) {
                 " COLLATE DateTimeOffset_UTC"
+            } else if matches!(be.sql_type, SqlType::HierarchyId) {
+                " COLLATE TSQL_HIERARCHYID"
+            } else if be.sql_type.is_string() && !matches!(o.expr, Expr::Collate { .. }) {
+                " COLLATE SQL_Latin1_General_CP1_CI_AS"
             } else {
                 ""
             };
@@ -528,6 +558,83 @@ fn lower_set_expr(
     }
 }
 
+fn expr_has_grouping(e: &Expr) -> bool {
+    match e {
+        Expr::FunctionCall { name, args, .. } => {
+            let up = name.table_name().to_ascii_uppercase();
+            if up == "GROUPING" || up == "GROUPING_ID" {
+                return true;
+            }
+            args.iter().any(|a| match a {
+                FunctionArg::Expr(sub) => expr_has_grouping(sub),
+                FunctionArg::Star => false,
+            })
+        }
+        Expr::BinaryOp { left, right, .. } => expr_has_grouping(left) || expr_has_grouping(right),
+        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::Convert { expr, .. } | Expr::Collate { expr, .. } => expr_has_grouping(expr),
+        Expr::Case { operand, when_clauses, else_clause } => {
+            operand.as_deref().is_some_and(expr_has_grouping)
+                || when_clauses.iter().any(|(w, t)| expr_has_grouping(w) || expr_has_grouping(t))
+                || else_clause.as_deref().is_some_and(expr_has_grouping)
+        }
+        _ => false,
+    }
+}
+
+fn nullify_inactive_group_expr(expr: &mut Expr, all_groups: &[Expr], active_set: &[Expr]) {
+    if let Expr::FunctionCall { name, .. } = expr {
+        let up = name.table_name().to_ascii_uppercase();
+        if up == "GROUPING" || up == "GROUPING_ID" {
+            return;
+        }
+    }
+    if all_groups.iter().any(|g| exprs_match_group(g, expr))
+        && !active_set.iter().any(|a| exprs_match_group(a, expr))
+    {
+        *expr = Expr::Null;
+        return;
+    }
+    match expr {
+        Expr::BinaryOp { left, right, .. } => {
+            nullify_inactive_group_expr(left, all_groups, active_set);
+            nullify_inactive_group_expr(right, all_groups, active_set);
+        }
+        Expr::Unary { expr: inner, .. }
+        | Expr::Cast { expr: inner, .. }
+        | Expr::Convert { expr: inner, .. }
+        | Expr::Collate { expr: inner, .. } => {
+            nullify_inactive_group_expr(inner, all_groups, active_set);
+        }
+        Expr::IsNull { expr: inner, .. } => {
+            nullify_inactive_group_expr(inner, all_groups, active_set);
+        }
+        Expr::FunctionCall { args, .. } => {
+            for a in args {
+                if let FunctionArg::Expr(sub) = a {
+                    nullify_inactive_group_expr(sub, all_groups, active_set);
+                }
+            }
+        }
+        Expr::Case {
+            operand,
+            when_clauses,
+            else_clause,
+        } => {
+            if let Some(op) = operand {
+                nullify_inactive_group_expr(op, all_groups, active_set);
+            }
+            for (w, t) in when_clauses {
+                nullify_inactive_group_expr(w, all_groups, active_set);
+                nullify_inactive_group_expr(t, all_groups, active_set);
+            }
+            if let Some(el) = else_clause {
+                nullify_inactive_group_expr(el, all_groups, active_set);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn lower_query_spec(
     q: &QuerySpec,
     ctx: &mut BindContext<'_>,
@@ -536,6 +643,15 @@ fn lower_query_spec(
     if let Some(sets) = &q.group_by_sets
         && !sets.is_empty()
     {
+        let has_grouping_ob = outer_order_by.iter().any(|o| expr_has_grouping(&o.expr));
+        let mut hidden_ob_aliases: Vec<(usize, String)> = Vec::new();
+        if has_grouping_ob {
+            for (oi, o) in outer_order_by.iter().enumerate() {
+                if expr_has_grouping(&o.expr) {
+                    hidden_ob_aliases.push((oi, format!("__grp_ord_{oi}")));
+                }
+            }
+        }
         let mut union_sqls = Vec::with_capacity(sets.len());
         let mut first_cols = Vec::new();
         let mut first_scope = Vec::new();
@@ -545,46 +661,124 @@ fn lower_query_spec(
             sub_q.group_by = active_set.clone();
             sub_q.group_by_sets = None;
             for item in &mut sub_q.projection {
-                if let SelectItem::Expr { expr, alias } = item
-                    && q.group_by.iter().any(|g| exprs_match_group(g, expr))
-                    && !active_set.iter().any(|a| exprs_match_group(a, expr))
-                {
-                    if alias.is_none() {
+                if let SelectItem::Expr { expr, alias } = item {
+                    if alias.is_none()
+                        && q.group_by.iter().any(|g| exprs_match_group(g, expr))
+                        && !active_set.iter().any(|a| exprs_match_group(a, expr))
+                    {
                         *alias = match expr {
                             Expr::Ident(id) => Some(id.clone()),
                             Expr::CompoundIdent(p) => p.last().cloned(),
                             _ => None,
                         };
                     }
-                    *expr = Expr::Null;
+                    nullify_inactive_group_expr(expr, &q.group_by, active_set);
                 }
             }
-            let (s_sql, s_cols, _, s_scope) = lower_single_query_spec(&sub_q, ctx, &[])?;
+            for (oi, hname) in &hidden_ob_aliases {
+                let mut gexpr = outer_order_by[*oi].expr.clone();
+                nullify_inactive_group_expr(&mut gexpr, &q.group_by, active_set);
+                sub_q.projection.push(SelectItem::Expr {
+                    expr: gexpr,
+                    alias: Some(hname.clone()),
+                });
+            }
+            let (s_sql, s_cols, _, _s_scope) = lower_single_query_spec(&sub_q, ctx, &[])?;
             ctx.active_grouping_set = prev_gs;
+            let visible_len = s_cols.len().saturating_sub(hidden_ob_aliases.len());
             if idx == 0 {
-                first_cols = s_cols;
-                first_scope = s_scope
-                    .into_iter()
-                    .map(|mut sc| {
-                        sc.qualifier = None;
-                        sc.physical_name = sc.display_name.clone();
-                        sc.computed_sql = None;
-                        sc
+                first_cols = s_cols[..visible_len].to_vec();
+                first_scope = first_cols
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| {
+                        let n = if c.name.is_empty() {
+                            format!("column_{}", i + 1)
+                        } else {
+                            c.name.clone()
+                        };
+                        ScopeColumn {
+                            qualifier: None,
+                            display_name: n.clone(),
+                            physical_name: n,
+                            sql_type: c.sql_type.clone(),
+                            nullable: c.nullable,
+                            is_identity: c.is_identity,
+                            computed_sql: None,
+                        }
                     })
                     .collect();
             } else {
-                for (fc, sc) in first_cols.iter_mut().zip(s_cols.iter()) {
+                for (fc, sc) in first_cols.iter_mut().zip(s_cols[..visible_len].iter()) {
                     if matches!(fc.sql_type, SqlType::Null) && !matches!(sc.sql_type, SqlType::Null) {
                         fc.sql_type = sc.sql_type.clone();
                     }
                 }
-                for (fs, ss) in first_scope.iter_mut().zip(s_scope.iter()) {
+                for (fs, ss) in first_scope.iter_mut().zip(s_cols[..visible_len].iter()) {
                     if matches!(fs.sql_type, SqlType::Null) && !matches!(ss.sql_type, SqlType::Null) {
                         fs.sql_type = ss.sql_type.clone();
                     }
                 }
             }
             union_sqls.push(s_sql);
+        }
+        let visible_idents: Vec<String> = first_cols
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let n = if c.name.is_empty() {
+                    format!("column_{}", i + 1)
+                } else {
+                    c.name.clone()
+                };
+                format!("__gs.{}", sqlite_ident(&n))
+            })
+            .collect();
+        if has_grouping_ob {
+            let mut full_scope = first_scope.clone();
+            for sc in &mut full_scope {
+                sc.qualifier = Some("__gs".into());
+            }
+            for (_, hname) in &hidden_ob_aliases {
+                full_scope.push(ScopeColumn {
+                    qualifier: Some("__gs".into()),
+                    display_name: hname.clone(),
+                    physical_name: hname.clone(),
+                    sql_type: SqlType::Int,
+                    nullable: false,
+                    is_identity: false,
+                    computed_sql: None,
+                });
+            }
+            let mut obs = Vec::new();
+            for (oi, o) in outer_order_by.iter().enumerate() {
+                let dir = if o.asc { "ASC" } else { "DESC" };
+                if let Some((_, hname)) = hidden_ob_aliases.iter().find(|(hi, _)| *hi == oi) {
+                    obs.push(format!("__gs.{} {dir}", sqlite_ident(hname)));
+                } else {
+                    let be = lower_expr(&o.expr, ctx, &full_scope)?;
+                    let coll = if matches!(be.sql_type, SqlType::DateTimeOffset(_)) {
+                        " COLLATE DateTimeOffset_UTC"
+                    } else if be.sql_type.is_string() && !matches!(o.expr, Expr::Collate { .. }) {
+                        " COLLATE SQL_Latin1_General_CP1_CI_AS"
+                    } else {
+                        ""
+                    };
+                    obs.push(format!("{}{coll} {dir}", be.sql));
+                }
+            }
+            ctx.order_by_consumed_by_group_sets = true;
+            return Ok((
+                format!(
+                    "SELECT {} FROM ({}) AS __gs ORDER BY {}",
+                    visible_idents.join(", "),
+                    union_sqls.join(" UNION ALL "),
+                    obs.join(", ")
+                ),
+                first_cols,
+                None,
+                first_scope,
+            ));
         }
         return Ok((
             format!("SELECT * FROM ({})", union_sqls.join(" UNION ALL ")),
@@ -975,6 +1169,91 @@ fn lower_single_query_spec(
     Ok((sql, out_cols, top_spec, order_scope))
 }
 
+pub(crate) fn lower_for_xml_scalar(
+    sq: &SelectStmt,
+    fx: &ForXmlSpec,
+    ctx: &mut BindContext<'_>,
+    outer_scope: &[ScopeColumn],
+) -> Result<crate::expr::BoundExpr, SqlError> {
+    if matches!(fx.mode, ForXmlMode::Path(Some(ref p)) if p.is_empty())
+        && let SetExpr::Query(q) = &sq.body
+        && q.projection.len() == 1
+        && fx.root.is_none()
+    {
+        return lower_for_xml_path_scalar(q, &sq.order_by, ctx, outer_scope);
+    }
+
+    let mut inner_sel = sq.clone();
+    inner_sel.for_xml = None;
+    let sub = lower_correlated_subquery(&inner_sel, ctx, outer_scope)?;
+    let row_tag: Option<String> = match &fx.mode {
+        ForXmlMode::Raw(opt) => Some(opt.clone().unwrap_or_else(|| "row".into())),
+        ForXmlMode::Auto => Some("row".into()),
+        ForXmlMode::Path(None) => Some("row".into()),
+        ForXmlMode::Path(Some(p)) => {
+            if p.is_empty() {
+                None
+            } else {
+                Some(p.clone())
+            }
+        }
+    };
+    let use_elements = matches!(fx.mode, ForXmlMode::Path(_)) || fx.elements;
+    let json_esc = |s: &str| {
+        let mut out = String::with_capacity(s.len() + 2);
+        out.push('"');
+        for ch in s.chars() {
+            match ch {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+        out
+    };
+    let opt_str = |o: Option<&str>| match o {
+        Some(s) => json_esc(s),
+        None => "null".into(),
+    };
+    let cols_json: Vec<String> = sub.columns.iter().map(|c| json_esc(&c.name)).collect();
+    let spec_json = format!(
+        "{{\"row_tag\":{},\"root\":{},\"use_elements\":{},\"xsinil\":{},\"cols\":[{}]}}",
+        opt_str(row_tag.as_deref()),
+        opt_str(fx.root.as_deref()),
+        use_elements,
+        fx.elements_xsinil,
+        cols_json.join(",")
+    );
+    let spec_idx = ctx.push_param(SqlValue::String(spec_json));
+    let arr_args: Vec<String> = sub
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let cname = if c.name.is_empty() {
+                format!("column_{}", i + 1)
+            } else {
+                c.name.clone()
+            };
+            format!("__fx.{}", sqlite_ident(&cname))
+        })
+        .collect();
+    let sql = format!(
+        "tsql_for_xml(?{spec_idx}, COALESCE((SELECT json_group_array(json_array({})) FROM ({}) AS __fx), '[]'))",
+        arr_args.join(", "),
+        sub.sql
+    );
+    Ok(crate::expr::BoundExpr {
+        sql,
+        sql_type: SqlType::Xml,
+        nullable: true,
+    })
+}
+
 pub(crate) fn lower_for_xml_path_scalar(
     q: &QuerySpec,
     order_by: &[OrderByExpr],
@@ -1045,18 +1324,77 @@ fn lower_table_ref(
     let (mut sql, mut scope) = lower_table_factor(&tref.factor, ctx, initial_outer_scope)?;
 
     for j in &tref.joins {
-        if matches!(j.join_type, JoinType::CrossApply | JoinType::OuterApply)
-            && let TableFactor::Derived { query, alias } = &j.right
-        {
-            let (rsql, rscope) = lower_apply_derived(query, alias, ctx, &scope)?;
+        if matches!(j.join_type, JoinType::CrossApply | JoinType::OuterApply) {
             let join_kw = if matches!(j.join_type, JoinType::OuterApply) {
                 "LEFT JOIN"
             } else {
                 "JOIN"
             };
-            scope.extend(rscope);
-            sql.push_str(&format!(" {join_kw} {rsql} ON 1=1"));
-            continue;
+            let mut combined_outer = scope.clone();
+            combined_outer.extend(initial_outer_scope.iter().cloned());
+            combined_outer.extend(ctx.outer_scope.iter().cloned());
+            match &j.right {
+                TableFactor::Derived { query, alias } => {
+                    let (rsql, rscope) = lower_apply_derived(query, alias, ctx, &combined_outer)?;
+                    scope.extend(rscope);
+                    sql.push_str(&format!(" {join_kw} {rsql} ON 1=1"));
+                    continue;
+                }
+                TableFactor::Values {
+                    rows,
+                    alias,
+                    columns,
+                } => {
+                    let (rsql, rscope) =
+                        lower_apply_values(rows, alias, columns, ctx, &combined_outer)?;
+                    scope.extend(rscope);
+                    sql.push_str(&format!(" {join_kw} {rsql} ON 1=1"));
+                    continue;
+                }
+                TableFactor::TableFunction { name, args, alias, .. } => {
+                    let fn_upper = name.table_name().to_ascii_uppercase();
+                    if fn_upper != "OPENJSON"
+                        && fn_upper != "STRING_SPLIT"
+                        && !fn_upper.starts_with("CHANGETABLE")
+                        && !fn_upper.starts_with("FN_CDC_")
+                        && fn_upper != "GENERATE_SERIES"
+                        && fn_upper != "OPENXML"
+                    {
+                        let schema = name.schema_name().unwrap_or(ctx.default_schema);
+                        let tbl = name.table_name();
+                        let tvf_opt = find_module(ctx.conn, schema, tbl, Some("IF"))?.or_else(|| {
+                            if name.schema_name().is_none() {
+                                find_module(ctx.conn, "dbo", tbl, Some("IF")).ok().flatten()
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(m) = tvf_opt
+                            && let Ok(batch) = pockettsql_parser::parse_batch(&m.definition)
+                            && let Some(Stmt::CreateFunction(cf)) = batch.statements.first()
+                            && let FunctionKind::InlineTable { query } = &cf.kind
+                        {
+                            let mut subst = HashMap::new();
+                            for (i, p) in cf.params.iter().enumerate() {
+                                let arg_e = args
+                                    .get(i)
+                                    .cloned()
+                                    .or_else(|| p.default.clone())
+                                    .unwrap_or(Expr::Null);
+                                subst.insert(p.name.to_ascii_lowercase(), arg_e);
+                            }
+                            let rewritten = subst_select(query, &subst);
+                            let qual = alias.clone().unwrap_or_else(|| tbl.to_string());
+                            let (rsql, rscope) =
+                                lower_apply_derived(&rewritten, &qual, ctx, &combined_outer)?;
+                            scope.extend(rscope);
+                            sql.push_str(&format!(" {join_kw} {rsql} ON 1=1"));
+                            continue;
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
         let join_kw = match j.join_type {
             JoinType::Inner => "INNER JOIN",
@@ -1117,6 +1455,55 @@ fn lower_apply_derived(
         pairs.join(", "),
         sub.sql
     );
+    Ok((sql, scope))
+}
+
+fn lower_apply_values(
+    rows: &[Vec<Expr>],
+    alias: &str,
+    columns: &[String],
+    ctx: &mut BindContext<'_>,
+    outer_scope: &[ScopeColumn],
+) -> Result<(String, Vec<ScopeColumn>), SqlError> {
+    if rows.is_empty() {
+        return Err(SqlError::syntax("VALUES clause cannot be empty.", 1));
+    }
+    let mut row_objs = Vec::with_capacity(rows.len());
+    let mut col_types: Vec<(String, SqlType)> = Vec::new();
+    for (r_idx, row) in rows.iter().enumerate() {
+        let mut kv_pairs = Vec::with_capacity(row.len());
+        for (c_idx, expr) in row.iter().enumerate() {
+            let be = lower_expr(expr, ctx, outer_scope)?;
+            let key = format!("c{c_idx}");
+            kv_pairs.push(format!("'{key}', {}", be.sql));
+            if r_idx == 0 {
+                let cname = columns
+                    .get(c_idx)
+                    .cloned()
+                    .unwrap_or_else(|| format!("col_{}", c_idx + 1));
+                col_types.push((cname, be.sql_type));
+            }
+        }
+        row_objs.push(format!("json_object({})", kv_pairs.join(", ")));
+    }
+    let q_ident = sqlite_ident(alias);
+    let mut scope = Vec::with_capacity(col_types.len());
+    for (i, (cname, sql_type)) in col_types.into_iter().enumerate() {
+        let path_idx = ctx.push_param(SqlValue::String(format!("$.c{i}")));
+        let spec_idx = ctx.push_param(SqlValue::String(sql_type.serialize_spec()));
+        scope.push(ScopeColumn {
+            qualifier: Some(alias.to_string()),
+            display_name: cname.clone(),
+            physical_name: cname,
+            sql_type,
+            nullable: true,
+            is_identity: false,
+            computed_sql: Some(format!(
+                "tsql_convert(?{spec_idx}, json_extract({q_ident}.\"value\", ?{path_idx}), 0, 0)"
+            )),
+        });
+    }
+    let sql = format!("json_each(json_array({})) AS {q_ident}", row_objs.join(", "));
     Ok((sql, scope))
 }
 
@@ -1294,12 +1681,14 @@ fn lower_table_factor(
             if rows.is_empty() {
                 return Err(SqlError::syntax("VALUES clause cannot be empty.", 1));
             }
+            let mut combined_scope = outer_scope.to_vec();
+            combined_scope.extend(ctx.outer_scope.iter().cloned());
             let mut row_selects = Vec::with_capacity(rows.len());
             let mut col_types = Vec::new();
             for (r_idx, row) in rows.iter().enumerate() {
                 let mut proj = Vec::with_capacity(row.len());
                 for (c_idx, expr) in row.iter().enumerate() {
-                    let be = lower_expr(expr, ctx, outer_scope)?;
+                    let be = lower_expr(expr, ctx, &combined_scope)?;
                     if r_idx == 0 {
                         let cname = columns
                             .get(c_idx)
@@ -1373,7 +1762,9 @@ fn lower_table_factor(
                                 sql_type: SqlType::NVarChar(None),
                                 nullable: true,
                                 is_identity: false,
-                                computed_sql: Some(format!("CAST({q_ident}.\"value\" AS TEXT)")),
+                                computed_sql: Some(format!(
+                                    "CASE {q_ident}.\"type\" WHEN 'true' THEN 'true' WHEN 'false' THEN 'false' ELSE CAST({q_ident}.\"value\" AS TEXT) END"
+                                )),
                             },
                             ScopeColumn {
                                 qualifier: Some(qual),
@@ -2067,7 +2458,7 @@ pub fn bind_insert(
     let enc_cols = pockettsql_catalog::tde::load_table_column_crypto_map(conn, 0, meta.object_id)
         .unwrap_or_default();
 
-    let mut seq_defaults: Vec<(String, String, String)> = Vec::new();
+    let mut omitted_defaults: Vec<Result<(String, String), String>> = Vec::new();
     let target_cols: Vec<ColumnCatalogMeta> = if stmt.columns.is_empty() {
         cols.iter()
             .filter(|c| {
@@ -2094,19 +2485,23 @@ pub fn bind_insert(
                 && !c.is_computed
                 && !resolved.iter().any(|r| r.name.eq_ignore_ascii_case(&c.name))
                 && let Some(def) = &c.default_expr
-                && let Some(seq_ref) = def.strip_prefix("NEXT VALUE FOR ")
             {
-                let mut parts = seq_ref.splitn(2, '.');
-                let s = parts.next().unwrap_or("dbo").to_string();
-                let n = parts.next().unwrap_or(seq_ref).to_string();
-                seq_defaults.push((c.name.clone(), s, n));
-                resolved.push(c.clone());
+                if let Some(seq_ref) = def.strip_prefix("NEXT VALUE FOR ") {
+                    let mut parts = seq_ref.splitn(2, '.');
+                    let s = parts.next().unwrap_or("dbo").to_string();
+                    let n = parts.next().unwrap_or(seq_ref).to_string();
+                    omitted_defaults.push(Ok((s, n)));
+                    resolved.push(c.clone());
+                } else if let Some(raw_sql) = def.strip_prefix("__SQL__:") {
+                    omitted_defaults.push(Err(raw_sql.to_string()));
+                    resolved.push(c.clone());
+                }
             }
         }
         resolved
     };
 
-    let explicit_col_count = target_cols.len() - seq_defaults.len();
+    let explicit_col_count = target_cols.len() - omitted_defaults.len();
     let col_names: Vec<String> = target_cols.iter().map(|c| sqlite_ident(&c.name)).collect();
 
     let mut sql = format!("INSERT INTO {phys}");
@@ -2130,15 +2525,19 @@ pub fn bind_insert(
                 let mut vals = Vec::with_capacity(target_cols.len());
                 for (expr, col) in row.iter().zip(target_cols[..explicit_col_count].iter()) {
                     if matches!(expr, Expr::Default) {
-                        if let Some(def) = &col.default_expr
-                            && let Some(seq_ref) = def.strip_prefix("NEXT VALUE FOR ")
-                        {
-                            let mut parts = seq_ref.splitn(2, '.');
-                            let s = parts.next().unwrap_or("dbo").to_string();
-                            let n = parts.next().unwrap_or(seq_ref).to_string();
-                            let si = ctx.push_param(SqlValue::String(s));
-                            let ni = ctx.push_param(SqlValue::String(n));
-                            vals.push(format!("tsql_next_seq(?{si}, ?{ni})"));
+                        if let Some(def) = &col.default_expr {
+                            if let Some(seq_ref) = def.strip_prefix("NEXT VALUE FOR ") {
+                                let mut parts = seq_ref.splitn(2, '.');
+                                let s = parts.next().unwrap_or("dbo").to_string();
+                                let n = parts.next().unwrap_or(seq_ref).to_string();
+                                let si = ctx.push_param(SqlValue::String(s));
+                                let ni = ctx.push_param(SqlValue::String(n));
+                                vals.push(format!("tsql_next_seq(?{si}, ?{ni})"));
+                            } else if let Some(raw_sql) = def.strip_prefix("__SQL__:") {
+                                vals.push(raw_sql.to_string());
+                            } else {
+                                vals.push("NULL".into());
+                            }
                         } else {
                             vals.push("NULL".into());
                         }
@@ -2161,10 +2560,15 @@ pub fn bind_insert(
                         }
                     }
                 }
-                for (_, s, n) in &seq_defaults {
-                    let si = ctx.push_param(SqlValue::String(s.clone()));
-                    let ni = ctx.push_param(SqlValue::String(n.clone()));
-                    vals.push(format!("tsql_next_seq(?{si}, ?{ni})"));
+                for od in &omitted_defaults {
+                    match od {
+                        Ok((s, n)) => {
+                            let si = ctx.push_param(SqlValue::String(s.clone()));
+                            let ni = ctx.push_param(SqlValue::String(n.clone()));
+                            vals.push(format!("tsql_next_seq(?{si}, ?{ni})"));
+                        }
+                        Err(raw_sql) => vals.push(raw_sql.clone()),
+                    }
                 }
                 row_sqls.push(format!("({})", vals.join(", ")));
             }
@@ -2173,18 +2577,23 @@ pub fn bind_insert(
         InsertSource::Select(sel) => {
             sql.push_str(&format!(" ({}) ", col_names.join(", ")));
             let sub = lower_select_with_ctx(sel, &mut ctx)?;
-            if seq_defaults.is_empty() {
+            if omitted_defaults.is_empty() {
                 sql.push_str(&sub.sql);
             } else {
-                let mut seq_exprs = Vec::new();
-                for (_, s, n) in &seq_defaults {
-                    let si = ctx.push_param(SqlValue::String(s.clone()));
-                    let ni = ctx.push_param(SqlValue::String(n.clone()));
-                    seq_exprs.push(format!("tsql_next_seq(?{si}, ?{ni})"));
+                let mut def_exprs = Vec::new();
+                for od in &omitted_defaults {
+                    match od {
+                        Ok((s, n)) => {
+                            let si = ctx.push_param(SqlValue::String(s.clone()));
+                            let ni = ctx.push_param(SqlValue::String(n.clone()));
+                            def_exprs.push(format!("tsql_next_seq(?{si}, ?{ni})"));
+                        }
+                        Err(raw_sql) => def_exprs.push(raw_sql.clone()),
+                    }
                 }
                 sql.push_str(&format!(
                     "SELECT __ins_sub.*, {} FROM ({}) AS __ins_sub",
-                    seq_exprs.join(", "),
+                    def_exprs.join(", "),
                     sub.sql
                 ));
             }
@@ -2223,12 +2632,316 @@ pub fn bind_insert(
     })
 }
 
+fn extract_table_candidates(
+    from: &[TableRef],
+    ctx: &mut BindContext<'_>,
+) -> Vec<(String, TableMeta, String)> {
+    let mut out = Vec::new();
+    let mut push_factor = |f: &TableFactor| {
+        if let TableFactor::Table { name, alias, .. } = f
+            && let Ok((phys, _, Some(meta))) = ctx.resolve_table_or_view(name)
+        {
+            let qual = alias.clone().unwrap_or_else(|| name.table_name().to_string());
+            out.push((phys, meta, qual));
+        }
+    };
+    for tref in from {
+        push_factor(&tref.factor);
+        for j in &tref.joins {
+            push_factor(&j.right);
+        }
+    }
+    out
+}
+
+fn find_view_def(
+    conn: &Connection,
+    obj: &ObjectName,
+    default_schema: &str,
+) -> Result<Option<CreateViewStmt>, SqlError> {
+    let schema = obj.schema_name().unwrap_or(default_schema);
+    let tbl = obj.table_name();
+    let mod_opt = find_module(conn, schema, tbl, Some("V"))?.or_else(|| {
+        if obj.schema_name().is_none() {
+            find_module(conn, "dbo", tbl, Some("V")).ok().flatten()
+        } else {
+            None
+        }
+    });
+    let Some(m) = mod_opt else {
+        return Ok(None);
+    };
+    let batch = pockettsql_parser::parse_batch(&m.definition)?;
+    if let Some(Stmt::CreateView(cv)) = batch.statements.first() {
+        Ok(Some(cv.clone()))
+    } else {
+        Ok(None)
+    }
+}
+
+fn inject_tgt_rowid_into_select(
+    sel: &SelectStmt,
+    base_qual: &str,
+) -> Result<SelectStmt, SqlError> {
+    let mut cloned = sel.clone();
+    match &mut cloned.body {
+        SetExpr::Query(q) => {
+            q.projection.push(SelectItem::Expr {
+                expr: Expr::CompoundIdent(vec![base_qual.to_string(), "__pockettsql_tgt_rowid".into()]),
+                alias: Some("__tgt_rowid".into()),
+            });
+            Ok(cloned)
+        }
+        _ => Err(SqlError::syntax(
+            "Target CTE or view is not updatable because its query expression is not a simple SELECT.",
+            1,
+        )),
+    }
+}
+
+fn resolve_base_col_for_alias<'a>(
+    q: &QuerySpec,
+    target_col: &str,
+    base_meta: &'a TableMeta,
+    view_cols: &[String],
+) -> Option<&'a ColumnCatalogMeta> {
+    if !view_cols.is_empty()
+        && let Some(pos) = view_cols.iter().position(|vc| vc.eq_ignore_ascii_case(target_col))
+        && let Some(SelectItem::Expr { expr, .. }) = q.projection.get(pos)
+    {
+        let src_name = match expr {
+            Expr::Ident(id) => Some(id.as_str()),
+            Expr::CompoundIdent(p) => p.last().map(|s| s.as_str()),
+            _ => None,
+        };
+        if let Some(sn) = src_name
+            && let Some(cm) = base_meta.columns.iter().find(|c| c.name.eq_ignore_ascii_case(sn))
+        {
+            return Some(cm);
+        }
+    }
+    for item in &q.projection {
+        if let SelectItem::Expr { expr, alias } = item {
+            let eff_name = alias.as_deref().or(match expr {
+                Expr::Ident(id) => Some(id.as_str()),
+                Expr::CompoundIdent(p) => p.last().map(|s| s.as_str()),
+                _ => None,
+            });
+            if let Some(en) = eff_name
+                && en.eq_ignore_ascii_case(target_col)
+            {
+                let src_name = match expr {
+                    Expr::Ident(id) => Some(id.as_str()),
+                    Expr::CompoundIdent(p) => p.last().map(|s| s.as_str()),
+                    _ => None,
+                };
+                if let Some(sn) = src_name
+                    && let Some(cm) = base_meta.columns.iter().find(|c| c.name.eq_ignore_ascii_case(sn))
+                {
+                    return Some(cm);
+                }
+            }
+        }
+    }
+    base_meta.columns.iter().find(|c| c.name.eq_ignore_ascii_case(target_col))
+}
+
 pub fn bind_update(
     stmt: &UpdateStmt,
     conn: &Connection,
     vars: &dyn SessionVarsView,
 ) -> Result<BoundWrite, SqlError> {
     let mut ctx = BindContext::new(conn, vars);
+
+    // Check if target is a CTE in `stmt.ctes`
+    if stmt.target.parts.len() == 1
+        && let Some(cte_idx) = stmt
+            .ctes
+            .iter()
+            .position(|c| c.name.eq_ignore_ascii_case(stmt.target.table_name()))
+    {
+        let prefix_ctes = &stmt.ctes[..cte_idx];
+        let _ = lower_ctes_into_prefix(prefix_ctes, None, &mut ctx)?;
+        let target_cte = &stmt.ctes[cte_idx];
+        let SetExpr::Query(cte_q) = &target_cte.query.body else {
+            return Err(SqlError::syntax("CTE target is not updatable.", 1));
+        };
+        let candidates = extract_table_candidates(&cte_q.from, &mut ctx);
+        let assigned_names: Vec<String> = stmt.assignments.iter().map(|(c, _)| c.clone()).collect();
+        let (base_phys, base_meta, base_qual) = candidates
+            .into_iter()
+            .find(|(_, meta, _)| {
+                assigned_names
+                    .iter()
+                    .all(|ac| resolve_base_col_for_alias(cte_q, ac, meta, &target_cte.columns).is_some())
+            })
+            .ok_or_else(|| SqlError::invalid_object(&stmt.target.display()))?;
+
+        let mut mod_ctes = stmt.ctes.clone();
+        *mod_ctes[cte_idx].query = inject_tgt_rowid_into_select(&target_cte.query, &base_qual)?;
+        if !mod_ctes[cte_idx].columns.is_empty() {
+            mod_ctes[cte_idx].columns.push("__tgt_rowid".into());
+        }
+        ctx.ctes.clear();
+        ctx.params.clear();
+        let (cte_prefix, _) = lower_ctes_into_prefix(&mod_ctes, None, &mut ctx)?;
+        let cte_qual = stmt
+            .alias
+            .clone()
+            .unwrap_or_else(|| target_cte.name.clone());
+        let cte_cols = ctx
+            .ctes
+            .get(&target_cte.name.to_ascii_lowercase())
+            .cloned()
+            .unwrap_or_default();
+        let mut scope: Vec<ScopeColumn> = cte_cols
+            .into_iter()
+            .map(|mut sc| {
+                sc.qualifier = Some(cte_qual.clone());
+                sc
+            })
+            .collect();
+        let mut from_list = vec![if cte_qual.eq_ignore_ascii_case(&target_cte.name) {
+            sqlite_ident(&target_cte.name)
+        } else {
+            format!("{} AS {}", sqlite_ident(&target_cte.name), sqlite_ident(&cte_qual))
+        }];
+        for tref in &stmt.from {
+            let (fs, sc) = lower_table_ref(tref, &mut ctx, &[])?;
+            from_list.push(fs);
+            scope.extend(sc);
+        }
+        let mut sets = Vec::with_capacity(stmt.assignments.len());
+        for (col_name, expr) in &stmt.assignments {
+            let cmeta = resolve_base_col_for_alias(cte_q, col_name, &base_meta, &target_cte.columns)
+                .ok_or_else(|| SqlError::invalid_column(col_name))?;
+            let be = normalize_literal_for_column(expr, &cmeta.sql_type, &mut ctx, &scope)?;
+            let checked_sql = wrap_dml_len_check(
+                be.sql,
+                &cmeta.sql_type,
+                "dbo",
+                &base_meta.table_name,
+                &cmeta.name,
+                &mut ctx,
+            );
+            sets.push(format!("{} = {}", sqlite_ident(&cmeta.name), checked_sql));
+        }
+        let mut where_parts = vec![format!(
+            "\"__tgt\".rowid = {}.\"__tgt_rowid\"",
+            sqlite_ident(&cte_qual)
+        )];
+        if let Some(w) = &stmt.where_clause {
+            where_parts.push(lower_expr(w, &mut ctx, &scope)?.sql);
+        }
+        let mut sql = format!(
+            "{cte_prefix}UPDATE {base_phys} AS \"__tgt\" SET {} FROM {} WHERE {}",
+            sets.join(", "),
+            from_list.join(", "),
+            where_parts.join(" AND ")
+        );
+        let mut output_into = None;
+        let output_columns = if let Some(out) = &stmt.output {
+            if let Some((into_obj, into_cols)) = &out.into_table {
+                let (into_phys, into_meta_cols, _) = ctx.resolve_table_or_view(into_obj)?;
+                let target_col_names = if into_cols.is_empty() {
+                    into_meta_cols.iter().map(|c| c.name.clone()).collect()
+                } else {
+                    into_cols.clone()
+                };
+                output_into = Some((into_phys, target_col_names));
+            }
+            let (ret_sql, ret_cols) = lower_output_clause(out, &base_meta.columns, &mut ctx)?;
+            sql.push_str(&format!(" RETURNING {ret_sql}"));
+            ret_cols
+        } else {
+            Vec::new()
+        };
+        return Ok(BoundWrite {
+            sql,
+            params: ctx.params,
+            output_columns,
+            output_into,
+            track_identity: false,
+        });
+    }
+
+    let (cte_prefix, _) = lower_ctes_into_prefix(&stmt.ctes, None, &mut ctx)?;
+
+    // Check if target is an updatable single-table view
+    if ctx.resolve_table_or_view(&stmt.target).is_err()
+        && let Some(cv) = find_view_def(conn, &stmt.target, ctx.default_schema)?
+        && let SetExpr::Query(vq) = &cv.query.body
+        && vq.from.len() == 1
+        && vq.from[0].joins.is_empty()
+    {
+        let candidates = extract_table_candidates(&vq.from, &mut ctx);
+        if let Some((base_phys, base_meta, base_qual)) = candidates.into_iter().next() {
+            let view_sel = inject_tgt_rowid_into_select(&cv.query, &base_qual)?;
+            let view_bound = lower_select_with_ctx(&view_sel, &mut ctx)?;
+            let view_qual = stmt
+                .alias
+                .clone()
+                .unwrap_or_else(|| "__view_tgt".to_string());
+            let mut scope: Vec<ScopeColumn> = view_bound
+                .columns
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    let cname = cv.columns.get(i).cloned().unwrap_or_else(|| c.name.clone());
+                    ScopeColumn {
+                        qualifier: Some(view_qual.clone()),
+                        display_name: cname,
+                        physical_name: c.name.clone(),
+                        sql_type: c.sql_type.clone(),
+                        nullable: c.nullable,
+                        is_identity: c.is_identity,
+                        computed_sql: None,
+                    }
+                })
+                .collect();
+            let mut from_list = vec![format!("({}) AS {}", view_bound.sql, sqlite_ident(&view_qual))];
+            for tref in &stmt.from {
+                let (fs, sc) = lower_table_ref(tref, &mut ctx, &[])?;
+                from_list.push(fs);
+                scope.extend(sc);
+            }
+            let mut sets = Vec::with_capacity(stmt.assignments.len());
+            for (col_name, expr) in &stmt.assignments {
+                let cmeta = resolve_base_col_for_alias(vq, col_name, &base_meta, &cv.columns)
+                    .ok_or_else(|| SqlError::invalid_column(col_name))?;
+                let be = normalize_literal_for_column(expr, &cmeta.sql_type, &mut ctx, &scope)?;
+                let checked_sql = wrap_dml_len_check(
+                    be.sql,
+                    &cmeta.sql_type,
+                    "dbo",
+                    &base_meta.table_name,
+                    &cmeta.name,
+                    &mut ctx,
+                );
+                sets.push(format!("{} = {}", sqlite_ident(&cmeta.name), checked_sql));
+            }
+            let mut where_parts = vec![format!(
+                "\"__tgt\".rowid = {}.\"__tgt_rowid\"",
+                sqlite_ident(&view_qual)
+            )];
+            if let Some(w) = &stmt.where_clause {
+                where_parts.push(lower_expr(w, &mut ctx, &scope)?.sql);
+            }
+            let sql = format!(
+                "{cte_prefix}UPDATE {base_phys} AS \"__tgt\" SET {} FROM {} WHERE {}",
+                sets.join(", "),
+                from_list.join(", "),
+                where_parts.join(" AND ")
+            );
+            return Ok(BoundWrite {
+                sql,
+                params: ctx.params,
+                output_columns: Vec::new(),
+                output_into: None,
+                track_identity: false,
+            });
+        }
+    }
 
     if stmt.from.is_empty() {
         let (phys, cols, meta_opt) = ctx.resolve_table_or_view(&stmt.target)?;
@@ -2275,7 +2988,7 @@ pub fn bind_update(
 
         let rls_conds = collect_rls_predicates(&[(None, target_meta)], &scope, &mut ctx)?;
 
-        let mut sql = format!("UPDATE {phys} SET {}", sets.join(", "));
+        let mut sql = format!("{cte_prefix}UPDATE {phys} SET {}", sets.join(", "));
         if let Some(top) = &stmt.top {
             let mut sub = format!("SELECT rowid FROM {phys}");
             let mut sub_where = Vec::new();
@@ -2358,7 +3071,7 @@ pub fn bind_update(
     }
 
     let mut sql = format!(
-        "UPDATE {target_phys} AS {} SET {}",
+        "{cte_prefix}UPDATE {target_phys} AS {} SET {}",
         sqlite_ident(&target_qual),
         sets.join(", ")
     );
@@ -2441,6 +3154,142 @@ pub fn bind_delete(
 ) -> Result<BoundWrite, SqlError> {
     let mut ctx = BindContext::new(conn, vars);
 
+    if stmt.target.parts.len() == 1
+        && let Some(cte_idx) = stmt
+            .ctes
+            .iter()
+            .position(|c| c.name.eq_ignore_ascii_case(stmt.target.table_name()))
+    {
+        let _ = lower_ctes_into_prefix(&stmt.ctes[..cte_idx], None, &mut ctx)?;
+        let target_cte = &stmt.ctes[cte_idx];
+        let SetExpr::Query(cte_q) = &target_cte.query.body else {
+            return Err(SqlError::syntax("CTE target is not updatable.", 1));
+        };
+        let candidates = extract_table_candidates(&cte_q.from, &mut ctx);
+        let (base_phys, base_meta, base_qual) = candidates
+            .into_iter()
+            .next()
+            .ok_or_else(|| SqlError::invalid_object(&stmt.target.display()))?;
+
+        let mut mod_ctes = stmt.ctes.clone();
+        *mod_ctes[cte_idx].query = inject_tgt_rowid_into_select(&target_cte.query, &base_qual)?;
+        if !mod_ctes[cte_idx].columns.is_empty() {
+            mod_ctes[cte_idx].columns.push("__tgt_rowid".into());
+        }
+        ctx.ctes.clear();
+        ctx.params.clear();
+        let (cte_prefix, _) = lower_ctes_into_prefix(&mod_ctes, None, &mut ctx)?;
+        let cte_qual = stmt
+            .alias
+            .clone()
+            .unwrap_or_else(|| target_cte.name.clone());
+        let cte_cols = ctx
+            .ctes
+            .get(&target_cte.name.to_ascii_lowercase())
+            .cloned()
+            .unwrap_or_default();
+        let mut scope: Vec<ScopeColumn> = cte_cols
+            .into_iter()
+            .map(|mut sc| {
+                sc.qualifier = Some(cte_qual.clone());
+                sc
+            })
+            .collect();
+        let mut sub_from = vec![if cte_qual.eq_ignore_ascii_case(&target_cte.name) {
+            sqlite_ident(&target_cte.name)
+        } else {
+            format!("{} AS {}", sqlite_ident(&target_cte.name), sqlite_ident(&cte_qual))
+        }];
+        for tref in &stmt.from {
+            let (fs, sc) = lower_table_ref(tref, &mut ctx, &[])?;
+            sub_from.push(fs);
+            scope.extend(sc);
+        }
+        let mut sub = format!("SELECT {}.\"__tgt_rowid\" FROM {}", sqlite_ident(&cte_qual), sub_from.join(", "));
+        if let Some(w) = &stmt.where_clause {
+            sub.push_str(&format!(" WHERE {}", lower_expr(w, &mut ctx, &scope)?.sql));
+        }
+        let mut sql = format!("{cte_prefix}DELETE FROM {base_phys} WHERE rowid IN ({sub})");
+        let mut output_into = None;
+        let output_columns = if let Some(out) = &stmt.output {
+            if let Some((into_obj, into_cols)) = &out.into_table {
+                let (into_phys, into_meta_cols, _) = ctx.resolve_table_or_view(into_obj)?;
+                let target_col_names = if into_cols.is_empty() {
+                    into_meta_cols.iter().map(|c| c.name.clone()).collect()
+                } else {
+                    into_cols.clone()
+                };
+                output_into = Some((into_phys, target_col_names));
+            }
+            let (ret_sql, ret_cols) = lower_output_clause(out, &base_meta.columns, &mut ctx)?;
+            sql.push_str(&format!(" RETURNING {ret_sql}"));
+            ret_cols
+        } else {
+            Vec::new()
+        };
+        return Ok(BoundWrite {
+            sql,
+            params: ctx.params,
+            output_columns,
+            output_into,
+            track_identity: false,
+        });
+    }
+
+    let (cte_prefix, _) = lower_ctes_into_prefix(&stmt.ctes, None, &mut ctx)?;
+
+    if ctx.resolve_table_or_view(&stmt.target).is_err()
+        && let Some(cv) = find_view_def(conn, &stmt.target, ctx.default_schema)?
+        && let SetExpr::Query(vq) = &cv.query.body
+        && vq.from.len() == 1
+        && vq.from[0].joins.is_empty()
+    {
+        let candidates = extract_table_candidates(&vq.from, &mut ctx);
+        if let Some((base_phys, _, base_qual)) = candidates.into_iter().next() {
+            let view_sel = inject_tgt_rowid_into_select(&cv.query, &base_qual)?;
+            let view_bound = lower_select_with_ctx(&view_sel, &mut ctx)?;
+            let view_qual = stmt
+                .alias
+                .clone()
+                .unwrap_or_else(|| "__view_tgt".to_string());
+            let mut scope: Vec<ScopeColumn> = view_bound
+                .columns
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    let cname = cv.columns.get(i).cloned().unwrap_or_else(|| c.name.clone());
+                    ScopeColumn {
+                        qualifier: Some(view_qual.clone()),
+                        display_name: cname,
+                        physical_name: c.name.clone(),
+                        sql_type: c.sql_type.clone(),
+                        nullable: c.nullable,
+                        is_identity: c.is_identity,
+                        computed_sql: None,
+                    }
+                })
+                .collect();
+            let mut sub_from = vec![format!("({}) AS {}", view_bound.sql, sqlite_ident(&view_qual))];
+            for tref in &stmt.from {
+                let (fs, sc) = lower_table_ref(tref, &mut ctx, &[])?;
+                sub_from.push(fs);
+                scope.extend(sc);
+            }
+            let mut sub = format!("SELECT {}.\"__tgt_rowid\" FROM {}", sqlite_ident(&view_qual), sub_from.join(", "));
+            if let Some(w) = &stmt.where_clause {
+                sub.push_str(&format!(" WHERE {}", lower_expr(w, &mut ctx, &scope)?.sql));
+            }
+            let sql = format!("{cte_prefix}DELETE FROM {base_phys} WHERE rowid IN ({sub})");
+            return Ok(BoundWrite {
+                sql,
+                params: ctx.params,
+                output_columns: Vec::new(),
+                output_into: None,
+                track_identity: false,
+            });
+        }
+    }
+
     if stmt.from.is_empty() {
         let (phys, cols, meta_opt) = ctx.resolve_table_or_view(&stmt.target)?;
         let target_meta = meta_opt.ok_or_else(|| SqlError::invalid_object(&stmt.target.display()))?;
@@ -2459,7 +3308,7 @@ pub fn bind_delete(
             .collect();
 
         let rls_conds = collect_rls_predicates(&[(None, target_meta)], &scope, &mut ctx)?;
-        let mut sql = format!("DELETE FROM {phys}");
+        let mut sql = format!("{cte_prefix}DELETE FROM {phys}");
         if let Some(top) = &stmt.top {
             let mut sub = format!("SELECT rowid FROM {phys}");
             let mut sub_where = Vec::new();
@@ -2518,6 +3367,8 @@ pub fn bind_delete(
         resolve_multi_table_target(&stmt.target, &stmt.from, &mut ctx)?;
     // Reset params because we lower from_list cleanly for the IN subquery
     ctx.params.clear();
+    ctx.ctes.clear();
+    let (cte_prefix, _) = lower_ctes_into_prefix(&stmt.ctes, None, &mut ctx)?;
     let aliases_start = ctx.table_aliases.len();
     let mut from_sqls = Vec::new();
     let mut scope = Vec::new();
@@ -2551,7 +3402,7 @@ pub fn bind_delete(
         sub.push_str(&format!(" LIMIT {top_limit}"));
     }
 
-    let mut sql = format!("DELETE FROM {target_phys} WHERE rowid IN ({sub})");
+    let mut sql = format!("{cte_prefix}DELETE FROM {target_phys} WHERE rowid IN ({sub})");
     let mut output_into = None;
     let output_columns = if let Some(out) = &stmt.output {
         if let Some((into_obj, into_cols)) = &out.into_table {
@@ -2989,10 +3840,10 @@ fn wrap_dml_len_check(
     col_name: &str,
     ctx: &mut BindContext<'_>,
 ) -> String {
-    let max_len = match col_type {
-        SqlType::Char(n) | SqlType::NChar(n) => Some(*n as i64),
-        SqlType::VarChar(Some(n)) | SqlType::NVarChar(Some(n)) => Some(*n as i64),
-        _ => None,
+    let (max_len, fixed_char_len) = match col_type {
+        SqlType::Char(n) | SqlType::NChar(n) => (Some(*n as i64), Some(*n as i64)),
+        SqlType::VarChar(Some(n)) | SqlType::NVarChar(Some(n)) => (Some(*n as i64), None),
+        _ => (None, None),
     };
     let Some(limit) = max_len else {
         return expr_sql;
@@ -3000,7 +3851,12 @@ fn wrap_dml_len_check(
     let stbl_idx = ctx.push_param(SqlValue::String(format!("{schema_name}.{table_name}")));
     let col_idx = ctx.push_param(SqlValue::String(col_name.to_string()));
     let compat = ctx.vars.compat_level();
-    format!("tsql_check_str_len({expr_sql}, {limit}, tsql_db_name(), ?{stbl_idx}, ?{col_idx}, {compat})")
+    let checked = format!("tsql_check_str_len({expr_sql}, {limit}, tsql_db_name(), ?{stbl_idx}, ?{col_idx}, {compat})");
+    if let Some(pad_len) = fixed_char_len {
+        format!("tsql_pad_char({checked}, {pad_len})")
+    } else {
+        checked
+    }
 }
 
 fn set_expr_references_name(se: &SetExpr, target: &str) -> bool {

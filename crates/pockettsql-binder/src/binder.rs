@@ -988,8 +988,9 @@ fn lower_single_query_spec(
     let mut scope = Vec::new();
     let aliases_start = ctx.table_aliases.len();
 
+    let query_outer = ctx.outer_scope.clone();
     for tref in &q.from {
-        let (part_sql, part_scope) = lower_table_ref(tref, ctx, &[])?;
+        let (part_sql, part_scope) = lower_table_ref(tref, ctx, &query_outer)?;
         from_parts.push(part_sql);
         scope.extend(part_scope);
     }
@@ -1444,6 +1445,7 @@ fn lower_table_ref(
                         && !fn_upper.starts_with("FN_CDC_")
                         && fn_upper != "GENERATE_SERIES"
                         && fn_upper != "OPENXML"
+                        && fn_upper != "FN_LISTEXTENDEDPROPERTY"
                     {
                         let schema = name.schema_name().unwrap_or(ctx.default_schema);
                         let tbl = name.table_name();
@@ -1476,6 +1478,21 @@ fn lower_table_ref(
                             sql.push_str(&format!(" {join_kw} {rsql} ON 1=1"));
                             continue;
                         }
+                    } else if fn_upper == "FN_LISTEXTENDEDPROPERTY" {
+                        let qual = alias
+                            .clone()
+                            .unwrap_or_else(|| name.table_name().to_string());
+                        let (inner_sql, cols) =
+                            lower_fn_listextendedproperty_inner(args, ctx, &combined_outer)?;
+                        let (rsql, rscope) = wrap_inner_subquery_apply(
+                            &inner_sql,
+                            &cols,
+                            &qual,
+                            ctx,
+                        );
+                        scope.extend(rscope);
+                        sql.push_str(&format!(" {join_kw} {rsql} ON 1=1"));
+                        continue;
                     }
                 }
                 _ => {}
@@ -1503,6 +1520,8 @@ fn lower_table_ref(
     Ok((sql, scope))
 }
 
+type TvfColSpec = (String, SqlType, bool);
+
 fn lower_apply_derived(
     query: &SelectStmt,
     alias: &str,
@@ -1510,24 +1529,41 @@ fn lower_apply_derived(
     outer_scope: &[ScopeColumn],
 ) -> Result<(String, Vec<ScopeColumn>), SqlError> {
     let sub = lower_correlated_subquery(query, ctx, outer_scope)?;
+    let cols: Vec<TvfColSpec> = sub
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let src_col = if c.name.is_empty() {
+                format!("column_{}", i + 1)
+            } else {
+                c.name.clone()
+            };
+            (src_col, c.sql_type.clone(), c.nullable)
+        })
+        .collect();
+    Ok(wrap_inner_subquery_apply(&sub.sql, &cols, alias, ctx))
+}
+
+fn wrap_inner_subquery_apply(
+    inner_sql: &str,
+    cols: &[TvfColSpec],
+    alias: &str,
+    ctx: &mut BindContext<'_>,
+) -> (String, Vec<ScopeColumn>) {
     let q_ident = sqlite_ident(alias);
-    let mut pairs = Vec::with_capacity(sub.columns.len());
-    let mut scope = Vec::with_capacity(sub.columns.len());
-    for (i, c) in sub.columns.iter().enumerate() {
+    let mut pairs = Vec::with_capacity(cols.len());
+    let mut scope = Vec::with_capacity(cols.len());
+    for (i, (cname, sql_type, _nullable)) in cols.iter().enumerate() {
         let key = format!("c{i}");
-        let src_col = if c.name.is_empty() {
-            format!("column_{}", i + 1)
-        } else {
-            c.name.clone()
-        };
-        pairs.push(format!("'{key}', tsql_json_safe(__ap_row.{})", sqlite_ident(&src_col)));
+        pairs.push(format!("'{key}', tsql_json_safe(__ap_row.{})", sqlite_ident(cname)));
         let path_idx = ctx.push_param(SqlValue::String(format!("$.{key}")));
-        let spec_idx = ctx.push_param(SqlValue::String(c.sql_type.serialize_spec()));
+        let spec_idx = ctx.push_param(SqlValue::String(sql_type.serialize_spec()));
         scope.push(ScopeColumn {
             qualifier: Some(alias.to_string()),
-            display_name: c.name.clone(),
-            physical_name: c.name.clone(),
-            sql_type: c.sql_type.clone(),
+            display_name: cname.clone(),
+            physical_name: cname.clone(),
+            sql_type: sql_type.clone(),
             nullable: true,
             is_identity: false,
             computed_sql: Some(format!(
@@ -1536,11 +1572,93 @@ fn lower_apply_derived(
         });
     }
     let sql = format!(
-        "json_each((SELECT COALESCE(json_group_array(json_object({})), '[]') FROM ({}) AS __ap_row)) AS {q_ident}",
+        "json_each((SELECT COALESCE(json_group_array(json_object({})), '[]') FROM ({inner_sql}) AS __ap_row)) AS {q_ident}",
         pairs.join(", "),
-        sub.sql
     );
-    Ok((sql, scope))
+    (sql, scope)
+}
+
+fn lower_fn_listextendedproperty_inner(
+    args: &[Expr],
+    ctx: &mut BindContext<'_>,
+    outer_scope: &[ScopeColumn],
+) -> Result<(String, Vec<TvfColSpec>), SqlError> {
+    if args.len() < 7 {
+        return Err(SqlError::new(
+            313,
+            16,
+            2,
+            "An insufficient number of arguments were supplied for the procedure or function sys.fn_listextendedproperty.",
+        ));
+    }
+    if args.len() > 7 {
+        return Err(SqlError::new(
+            8144,
+            16,
+            10,
+            "Procedure or function sys.fn_listextendedproperty has too many arguments specified.",
+        ));
+    }
+    let p_name = lower_expr(&args[0], ctx, outer_scope)?.sql;
+    let l0_t = lower_expr(&args[1], ctx, outer_scope)?.sql;
+    let l0_n = lower_expr(&args[2], ctx, outer_scope)?.sql;
+    let l1_t = lower_expr(&args[3], ctx, outer_scope)?.sql;
+    let l1_n = lower_expr(&args[4], ctx, outer_scope)?.sql;
+    let l2_t = lower_expr(&args[5], ctx, outer_scope)?.sql;
+    let l2_n = lower_expr(&args[6], ctx, outer_scope)?.sql;
+
+    let inner_sql = format!(
+        "SELECT \
+            CASE \
+                WHEN ep.class = 0 THEN NULL \
+                WHEN ep.class = 3 THEN 'SCHEMA' \
+                WHEN ep.class = 1 AND ep.minor_id > 0 THEN 'COLUMN' \
+                WHEN t1.object_id IS NOT NULL THEN 'TABLE' \
+                WHEN m1.object_type = 'V' THEN 'VIEW' \
+                WHEN m1.object_type = 'P' THEN 'PROCEDURE' \
+                WHEN m1.object_type IN ('FN','IF','TF') THEN 'FUNCTION' \
+                WHEN m1.object_type = 'TR' THEN 'TRIGGER' \
+                ELSE UPPER(CAST(COALESCE(({l1_t}), 'OBJECT') AS TEXT)) \
+            END AS \"objtype\", \
+            CASE \
+                WHEN ep.class = 0 THEN NULL \
+                WHEN ep.class = 3 THEN s0.name \
+                WHEN ep.minor_id > 0 THEN c2.name \
+                ELSE COALESCE(t1.name, m1.name) \
+            END AS \"objname\", \
+            ep.name AS \"name\", \
+            ep.value AS \"value\" \
+         FROM __sys_extended_properties ep \
+         LEFT JOIN __sys_schemas s0 ON ep.class = 3 AND s0.schema_id = ep.major_id \
+         LEFT JOIN __sys_tables t1 ON ep.class = 1 AND t1.object_id = ep.major_id \
+         LEFT JOIN __sys_modules m1 ON ep.class = 1 AND m1.object_id = ep.major_id \
+         LEFT JOIN __sys_schemas s1 ON s1.schema_id = COALESCE(t1.schema_id, m1.schema_id) \
+         LEFT JOIN __sys_columns c2 ON ep.class = 1 AND ep.minor_id > 0 AND c2.object_id = ep.major_id AND c2.column_id = ep.minor_id \
+         WHERE (({p_name}) IS NULL OR ep.name = ({p_name}) COLLATE SQL_Latin1_General_CP1_CI_AS) \
+           AND ( \
+               (({l0_t}) IS NULL AND ({l0_n}) IS NULL AND ({l1_t}) IS NULL AND ({l1_n}) IS NULL AND ({l2_t}) IS NULL AND ({l2_n}) IS NULL AND ep.class = 0) \
+               OR (({l0_t}) IS NOT NULL AND ({l1_t}) IS NULL AND ({l1_n}) IS NULL AND ({l2_t}) IS NULL AND ({l2_n}) IS NULL AND ep.class = 3 \
+                   AND (({l0_n}) IS NULL OR s0.name = ({l0_n}) COLLATE SQL_Latin1_General_CP1_CI_AS)) \
+               OR (({l0_t}) IS NOT NULL AND ({l1_t}) IS NOT NULL AND ({l2_t}) IS NULL AND ({l2_n}) IS NULL \
+                   AND ep.class = 1 AND ep.minor_id = 0 AND (t1.object_id IS NOT NULL OR m1.object_id IS NOT NULL) \
+                   AND (({l0_n}) IS NULL OR s1.name = ({l0_n}) COLLATE SQL_Latin1_General_CP1_CI_AS) \
+                   AND (({l1_n}) IS NULL OR COALESCE(t1.name, m1.name) = ({l1_n}) COLLATE SQL_Latin1_General_CP1_CI_AS) \
+                   AND (UPPER(CAST(({l1_t}) AS TEXT)) = CASE WHEN t1.object_id IS NOT NULL THEN 'TABLE' WHEN m1.object_type = 'V' THEN 'VIEW' WHEN m1.object_type = 'P' THEN 'PROCEDURE' WHEN m1.object_type IN ('FN','IF','TF') THEN 'FUNCTION' WHEN m1.object_type = 'TR' THEN 'TRIGGER' ELSE UPPER(CAST(({l1_t}) AS TEXT)) END)) \
+               OR (({l0_t}) IS NOT NULL AND ({l1_t}) IS NOT NULL AND ({l2_t}) IS NOT NULL \
+                   AND ep.class = 1 AND ep.minor_id > 0 AND c2.object_id IS NOT NULL \
+                   AND (({l0_n}) IS NULL OR s1.name = ({l0_n}) COLLATE SQL_Latin1_General_CP1_CI_AS) \
+                   AND (({l1_n}) IS NULL OR COALESCE(t1.name, m1.name) = ({l1_n}) COLLATE SQL_Latin1_General_CP1_CI_AS) \
+                   AND (({l2_n}) IS NULL OR c2.name = ({l2_n}) COLLATE SQL_Latin1_General_CP1_CI_AS) \
+                   AND UPPER(CAST(({l2_t}) AS TEXT)) = 'COLUMN') \
+           )"
+    );
+    let cols = vec![
+        ("objtype".into(), SqlType::NVarChar(Some(128)), true),
+        ("objname".into(), SqlType::NVarChar(Some(128)), true),
+        ("name".into(), SqlType::NVarChar(Some(128)), false),
+        ("value".into(), SqlType::NVarChar(None), true),
+    ];
+    Ok((inner_sql, cols))
 }
 
 fn lower_apply_values(
@@ -2306,6 +2424,25 @@ fn lower_table_factor(
                             physical_name: c.name.clone(),
                             sql_type: c.sql_type.clone(),
                             nullable: c.nullable,
+                            is_identity: false,
+                            computed_sql: None,
+                        })
+                        .collect();
+                    Ok((sql, scope))
+                }
+                "FN_LISTEXTENDEDPROPERTY" => {
+                    let (inner_sql, cols) =
+                        lower_fn_listextendedproperty_inner(args, ctx, outer_scope)?;
+                    let q_ident = sqlite_ident(&qual);
+                    let sql = format!("({inner_sql}) AS {q_ident}");
+                    let scope = cols
+                        .into_iter()
+                        .map(|(cname, sql_type, nullable)| ScopeColumn {
+                            qualifier: Some(qual.clone()),
+                            display_name: cname.clone(),
+                            physical_name: cname,
+                            sql_type,
+                            nullable,
                             is_identity: false,
                             computed_sql: None,
                         })

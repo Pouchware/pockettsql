@@ -413,6 +413,7 @@ fn materialize_merge_source(
         for_json: None,
         for_xml: None,
         max_recursion: None,
+        query_hints: Default::default(),
     };
     let bound = bind_select(&sel, sess.conn(), sess)?;
     let rs = sess.run_bound_query_pub(&bound)?;

@@ -404,6 +404,7 @@ pub(crate) fn stmt_is_ddl_like(stmt: &Stmt) -> bool {
             | Stmt::DropMessageType { .. }
             | Stmt::CreateContract { .. }
             | Stmt::DropContract { .. }
+            | Stmt::UpdateStatistics { .. }
     )
 }
 
@@ -418,10 +419,13 @@ pub(crate) fn build_parsed_batch_entry(batches: Vec<Batch>) -> ParsedBatchEntry 
                 sel.ctes.is_empty()
                     && sel.for_json.is_none()
                     && sel.for_xml.is_none()
+                    && sel.query_hints.join_hint.is_none()
+                    && sel.query_hints.maxdop.is_none()
                     && matches!(
                         &sel.body,
                         SetExpr::Query(q)
                             if q.into.is_none()
+                                && q.group_by.is_empty()
                                 && q.from.len() <= 1
                                 && q.from.first().is_none_or(|t| {
                                     t.joins.is_empty()

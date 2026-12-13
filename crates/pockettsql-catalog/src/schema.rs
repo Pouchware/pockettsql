@@ -57,6 +57,16 @@ pub struct TableMeta {
 }
 
 #[derive(Debug, Clone)]
+pub struct IndexMeta {
+    pub object_id: i64,
+    pub index_id: i64,
+    pub name: String,
+    pub is_unique: bool,
+    pub is_primary_key: bool,
+    pub columns: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
 pub struct ColumnCatalogMeta {
     pub column_id: i32,
     pub name: String,
@@ -307,6 +317,25 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
             current_version INTEGER NOT NULL DEFAULT 0,
             min_valid_version INTEGER NOT NULL DEFAULT 0,
             retention_hours INTEGER NOT NULL DEFAULT 48
+        );
+
+        CREATE TABLE IF NOT EXISTS __sys_table_stats (
+            object_id INTEGER PRIMARY KEY,
+            row_count INTEGER NOT NULL,
+            page_count INTEGER NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS __sys_column_stats (
+            object_id INTEGER NOT NULL,
+            column_name TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
+            null_frac REAL NOT NULL,
+            ndv INTEGER NOT NULL,
+            min_val TEXT,
+            max_val TEXT,
+            mcv_json TEXT,
+            histogram_json TEXT,
+            PRIMARY KEY (object_id, column_name)
         );
         INSERT OR IGNORE INTO __sys_ct_state (id, enabled, current_version, min_valid_version) VALUES (1, 0, 0, 0);
 
@@ -1622,6 +1651,49 @@ pub fn load_columns(conn: &Connection, object_id: i64) -> Result<Vec<ColumnCatal
                 default_expr: r.get(9)?,
                 collation_name: r.get(10)?,
                 masking_function: r.get(11)?,
+            })
+        })
+        .map_err(|e| SqlError::internal(e.to_string()))?;
+
+    let mut out = Vec::new();
+    for item in rows {
+        out.push(item.map_err(|e| SqlError::internal(e.to_string()))?);
+    }
+    Ok(out)
+}
+
+pub fn load_table_indexes(conn: &Connection, object_id: i64) -> Result<Vec<IndexMeta>, SqlError> {
+    let mut stmt = conn
+        .prepare_cached(
+            r#"
+            SELECT index_id, name, is_unique, is_primary_key, columns_json
+            FROM __sys_indexes
+            WHERE object_id = ?1
+            ORDER BY index_id ASC
+            "#,
+        )
+        .map_err(|e| SqlError::internal(e.to_string()))?;
+
+    let rows = stmt
+        .query_map(params![object_id], |r| {
+            let cols_raw: String = r.get(4)?;
+            let trimmed = cols_raw.trim();
+            let cols: Vec<String> = if trimmed.starts_with('[') {
+                serde_json::from_str(trimmed).unwrap_or_default()
+            } else {
+                trimmed
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            };
+            Ok(IndexMeta {
+                object_id,
+                index_id: r.get(0)?,
+                name: r.get(1)?,
+                is_unique: r.get::<_, i64>(2)? != 0,
+                is_primary_key: r.get::<_, i64>(3)? != 0,
+                columns: cols,
             })
         })
         .map_err(|e| SqlError::internal(e.to_string()))?;

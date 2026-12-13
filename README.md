@@ -48,6 +48,7 @@ docker compose -f docker-compose.oracle.yml up -d
 - `pockettsql-parser` — Hand-written T-SQL lexer (`logos`) + recursive-descent & Pratt AST parser
 - `pockettsql-catalog` — Multi-DB SQLite instance (`master.db` + `{db}.db`), `__sys_*` metadata, `sys.*` / `INFORMATION_SCHEMA.*` views, SQLite UDFs & collations, `AppLock` registry
 - `pockettsql-binder` — Type-aware binder, expression type inference, and SQLite lowering
+- `pockettsql-planner` — PostgreSQL-inspired Cost-Based Query Planner (`analyze.c`/`selfuncs.c` statistics & histograms, `equivclass.c`, `prepjointree.c` pushdown, DP join search, `pathkeys`) + parallel Hash/Merge/Aggregate execution engine
 - `pockettsql-engine` — Stateful session execution engine, procedural T-SQL VM, and built-in system procedures
 - `pockettsql-tds` — MS-TDS 7.4 wire protocol framing, token encoders, `PRELOGIN`/`LOGIN7`/`SQL_BATCH`/`RPC`/`TRANSACTION_MANAGER`
 - `pockettsql-server` — Standalone CLI binary and Tokio TCP server
@@ -86,6 +87,12 @@ docker compose -f docker-compose.oracle.yml up -d
 - **High-Throughput Multi-Core Performance (`v0.36`)**: Eliminated hot-path lock contention and per-query allocations via 16-shard cache-line-aligned `EngineMetrics`, L1/L2 `RwLock` `SharedParseCache`, lazy atomic in-memory `DbQueryStore`, schema-versioned session catalog cache + `sp_executesql` parameter cache, `prepare_cached` + non-TDE `PRAGMA mmap_size = 268435456`, adaptive single-writer group-commit bypass in `WriteCoordinator`, cancellation-safe `BytesMut` TDS framing, and zero-`spawn_blocking` fast inline TDS execution (`/healthz` `0.36.0`). Measured local release throughput (11-core Apple Silicon):
   - **Go (`go-mssqldb`)**: Pinned `SELECT 1` **83,659 QPS** (16W) / **18,878 QPS** (1W); Pinned Table `sp_executesql` **65,257 QPS** (8 DBs, 16W) & **64,418 QPS** (1 DB, 16W); Pooled Table `SqlBatch` **61,088 QPS** (8W, 24.1× vs pre-v0.36).
   - **Node.js (`mssql`/`tedious`)**: 8-worker point `SELECT` **7,170 QPS**; 1-connection autocommit `INSERT` **2,591 QPS** (P50 `0.31 ms`, 7.1× vs pre-v0.36); multi-row `INSERT` **35,637 rows/s**; `13.50 MB` binary / `17.72 MB` idle RSS.
+- **PostgreSQL-Inspired Cost-Based Query Planner & Parallel Execution (`v0.37`)**: Added `crates/pockettsql-planner` (`update_table_statistics` with deterministic 10K reservoir sampling, MCVs, singleton-adjusted NDV, 16-bucket equi-depth histograms in `__sys_table_stats`/`__sys_column_stats`, plus `ANALYZE`), `eqsel`/`scalarineqsel`/`eqjoinsel` selectivity estimation, transitive `EquivalenceSet` constant/join propagation, `prepjointree.c` derived-table predicate pushdown, `standard_join_search` DP join reordering (up to 10 `INNER` tables), `IndexSeek` vs `SeqScan`/`ParallelSeqScan` costing, `pathkeys` sort elision, `UPDATE STATISTICS`, `INNER HASH|MERGE|LOOP JOIN` & `OPTION (HASH|MERGE|LOOP JOIN, MAXDOP n, FORCE ORDER)`, CBO `SHOWPLAN_TEXT`/`SHOWPLAN_XML`, plus a pure-Rust parallel execution engine (`ParallelSeqScan` over disjoint WAL `_rowid_` chunks, parallel `HashJoin` with build min/max pushdown, mark/restore `MergeJoin`, 2-phase `ParallelHashAggregate`, and bounded `TopNHeapSort`) while bypassing single-table OLTP point reads in `O(1)` (`/healthz` `0.37.0`). Measured local release throughput (Apple Silicon):
+  - **5K × 5K Unindexed `INNER JOIN`**: `HASH JOIN` **10.47 ms** vs `LOOP JOIN` **4,751.21 ms** (**453.8× speedup**).
+  - **50K × 50K Unindexed `INNER HASH JOIN`**: **44.15 ms** (`MAXDOP 4`) / **41.97 ms** (`MAXDOP 1`).
+  - **4-Table Star Join (200K fact × 3 dims, selective)**: **37.74 ms**.
+  - **200K Parallel `GROUP BY`**: **48.49 ms** (`MAXDOP 4`) vs **94.12 ms** (`MAXDOP 1`, **1.94× speedup**).
+  - **OLTP Parity Retained**: Go Pinned Table Point Lookup (16W) **65,526 QPS**, `SELECT 1` **68,859 QPS**.
 
 ## Architectural Scope Boundaries
 

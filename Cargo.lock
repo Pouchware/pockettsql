@@ -662,6 +662,7 @@ dependencies = [
  "pockettsql-binder",
  "pockettsql-catalog",
  "pockettsql-parser",
+ "pockettsql-planner",
  "pockettsql-types",
  "parking_lot",
  "rusqlite",
@@ -676,6 +677,21 @@ version = "0.1.0"
 dependencies = [
  "logos",
  "pockettsql-types",
+]
+
+[[package]]
+name = "pockettsql-planner"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "pockettsql-binder",
+ "pockettsql-catalog",
+ "pockettsql-parser",
+ "pockettsql-types",
+ "parking_lot",
+ "rusqlite",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

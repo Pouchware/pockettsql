@@ -257,6 +257,9 @@ impl<'a> Parser<'a> {
             return Ok(Stmt::Insert(self.parse_insert()?));
         }
         if self.check_kw("UPDATE") {
+            if self.check_kw_at(1, "STATISTICS") {
+                return self.parse_update_statistics();
+            }
             return Ok(Stmt::Update(self.parse_update()?));
         }
         if self.check_kw("DELETE") {
@@ -1070,6 +1073,7 @@ impl<'a> Parser<'a> {
             }
         }
 
+        let mut query_hints = QueryHints::default();
         let max_recursion = if self.eat_kw("OPTION") {
             self.expect_tok(&TokenKind::LParen)?;
             let mut max_rec = None;
@@ -1083,6 +1087,31 @@ impl<'a> Parser<'a> {
                         self.advance();
                         max_rec = s.parse::<u32>().ok();
                     }
+                } else if self.eat_kw("MAXDOP") {
+                    if let Some(Token {
+                        kind: TokenKind::IntLit(s),
+                        ..
+                    }) = self.peek().cloned()
+                    {
+                        self.advance();
+                        query_hints.maxdop = s.parse::<u32>().ok();
+                    }
+                } else if self.check_kw("FORCE") && self.check_kw_at(1, "ORDER") {
+                    self.advance();
+                    self.advance();
+                    query_hints.force_order = true;
+                } else if self.check_kw("HASH") && self.check_kw_at(1, "JOIN") {
+                    self.advance();
+                    self.advance();
+                    query_hints.join_hint = Some(JoinHint::Hash);
+                } else if self.check_kw("MERGE") && self.check_kw_at(1, "JOIN") {
+                    self.advance();
+                    self.advance();
+                    query_hints.join_hint = Some(JoinHint::Merge);
+                } else if self.check_kw("LOOP") && self.check_kw_at(1, "JOIN") {
+                    self.advance();
+                    self.advance();
+                    query_hints.join_hint = Some(JoinHint::Loop);
                 } else {
                     self.advance();
                 }
@@ -1103,6 +1132,7 @@ impl<'a> Parser<'a> {
             for_json,
             for_xml,
             max_recursion,
+            query_hints,
         })
     }
 
@@ -1423,39 +1453,116 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn parse_join_hint(&mut self) -> Option<JoinHint> {
+        if self.check_kw_at(1, "JOIN") {
+            if self.eat_kw("HASH") {
+                return Some(JoinHint::Hash);
+            }
+            if self.eat_kw("MERGE") {
+                return Some(JoinHint::Merge);
+            }
+            if self.eat_kw("LOOP") {
+                return Some(JoinHint::Loop);
+            }
+        }
+        None
+    }
+
+    fn parse_update_statistics(&mut self) -> Result<Stmt, SqlError> {
+        self.expect_kw("UPDATE")?;
+        self.expect_kw("STATISTICS")?;
+        let target = self.parse_object_name()?;
+        if self.eat_tok(&TokenKind::LParen) {
+            while !self.check_tok(&TokenKind::RParen) && !self.is_eof() {
+                self.advance();
+            }
+            let _ = self.eat_tok(&TokenKind::RParen);
+        } else if !self.is_eof()
+            && !self.check_tok(&TokenKind::Semicolon)
+            && !self.check_kw("WITH")
+            && !self.check_kw("GO")
+            && !self.starts_new_stmt_keyword()
+        {
+            self.advance();
+        }
+        if self.eat_kw("WITH") {
+            while !self.is_eof()
+                && !self.check_tok(&TokenKind::Semicolon)
+                && !self.check_kw("GO")
+                && !self.starts_new_stmt_keyword()
+            {
+                self.advance();
+            }
+        }
+        Ok(Stmt::UpdateStatistics { target })
+    }
+
+    fn starts_new_stmt_keyword(&self) -> bool {
+        matches!(
+            self.peek().map(|t| &t.kind),
+            Some(TokenKind::Ident(s))
+                if s.eq_ignore_ascii_case("SELECT")
+                    || s.eq_ignore_ascii_case("INSERT")
+                    || s.eq_ignore_ascii_case("UPDATE")
+                    || s.eq_ignore_ascii_case("DELETE")
+                    || s.eq_ignore_ascii_case("CREATE")
+                    || s.eq_ignore_ascii_case("DROP")
+                    || s.eq_ignore_ascii_case("ALTER")
+                    || s.eq_ignore_ascii_case("SET")
+                    || s.eq_ignore_ascii_case("DECLARE")
+                    || s.eq_ignore_ascii_case("BEGIN")
+                    || s.eq_ignore_ascii_case("COMMIT")
+                    || s.eq_ignore_ascii_case("ROLLBACK")
+                    || s.eq_ignore_ascii_case("EXEC")
+                    || s.eq_ignore_ascii_case("EXECUTE")
+                    || s.eq_ignore_ascii_case("WITH")
+                    || s.eq_ignore_ascii_case("IF")
+                    || s.eq_ignore_ascii_case("WHILE")
+                    || s.eq_ignore_ascii_case("RETURN")
+                    || s.eq_ignore_ascii_case("PRINT")
+        )
+    }
+
     fn parse_from_list(&mut self) -> Result<Vec<TableRef>, SqlError> {
         let mut refs = Vec::new();
         loop {
             let factor = self.parse_table_factor()?;
             let mut joins = Vec::new();
             loop {
-                let join_type = if self.eat_kw("INNER") {
+                let (join_type, hint) = if self.eat_kw("INNER") {
+                    let h = self.parse_join_hint();
                     self.expect_kw("JOIN")?;
-                    JoinType::Inner
+                    (JoinType::Inner, h)
                 } else if self.eat_kw("LEFT") {
                     let _ = self.eat_kw("OUTER");
+                    let h = self.parse_join_hint();
                     self.expect_kw("JOIN")?;
-                    JoinType::Left
+                    (JoinType::Left, h)
                 } else if self.eat_kw("RIGHT") {
                     let _ = self.eat_kw("OUTER");
+                    let h = self.parse_join_hint();
                     self.expect_kw("JOIN")?;
-                    JoinType::Right
+                    (JoinType::Right, h)
                 } else if self.eat_kw("FULL") {
                     let _ = self.eat_kw("OUTER");
+                    let h = self.parse_join_hint();
                     self.expect_kw("JOIN")?;
-                    JoinType::Full
+                    (JoinType::Full, h)
                 } else if self.eat_kw("CROSS") {
                     if self.eat_kw("APPLY") {
-                        JoinType::CrossApply
+                        (JoinType::CrossApply, None)
                     } else {
                         self.expect_kw("JOIN")?;
-                        JoinType::Cross
+                        (JoinType::Cross, None)
                     }
                 } else if self.eat_kw("OUTER") {
                     self.expect_kw("APPLY")?;
-                    JoinType::OuterApply
+                    (JoinType::OuterApply, None)
+                } else if let Some(h) = self.parse_join_hint() {
+                    self.expect_kw("JOIN")?;
+                    (JoinType::Inner, Some(h))
                 } else if self.eat_kw("JOIN") {
-                    JoinType::Inner
+                    (JoinType::Inner, None)
                 } else {
                     break;
                 };
@@ -1470,6 +1577,7 @@ impl<'a> Parser<'a> {
                 };
                 joins.push(Join {
                     join_type,
+                    hint,
                     right,
                     on,
                 });

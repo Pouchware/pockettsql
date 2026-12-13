@@ -252,6 +252,7 @@ pub fn subst_select(stmt: &SelectStmt, map: &HashMap<String, Expr>) -> SelectStm
         for_json: stmt.for_json.clone(),
         for_xml: stmt.for_xml.clone(),
         max_recursion: stmt.max_recursion,
+        query_hints: stmt.query_hints.clone(),
     }
 }
 
@@ -326,6 +327,7 @@ fn subst_table_ref(tr: &TableRef, map: &HashMap<String, Expr>) -> TableRef {
             .iter()
             .map(|j| Join {
                 join_type: j.join_type,
+                hint: j.hint,
                 right: subst_factor(&j.right, map),
                 on: j.on.as_ref().map(|e| subst_expr(e, map)),
             })

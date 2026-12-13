@@ -9,6 +9,7 @@ chrono = { workspace = true }
 pockettsql-binder = { workspace = true }
 pockettsql-catalog = { workspace = true }
 pockettsql-parser = { workspace = true }
+pockettsql-planner = { workspace = true }
 pockettsql-types = { workspace = true }
 parking_lot = { workspace = true }
 rusqlite = { workspace = true }

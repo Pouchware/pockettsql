@@ -19,13 +19,17 @@ pub use applock::{AppLockRegistry, LockOwner};
 pub use broker::BrokerRegistry;
 pub use cdc_ct::{
     cdc_disable_db, cdc_disable_table, cdc_enable_db, cdc_enable_table,
-    disable_table_change_tracking, enable_table_change_tracking, encode_lsn,
-    lookup_cdc_capture_instance, set_database_change_tracking,
+    cdc_set_retention_minutes, disable_table_change_tracking, enable_table_change_tracking,
+    encode_lsn, lookup_cdc_capture_instance, prune_expired_retention,
+    set_database_change_tracking, set_database_change_tracking_options,
 };
 pub use functions::{
     SequenceState, SessionRuntimeInfo, parse_datetime_any, register_sqlite_extensions,
 };
-pub use instance::{FileIoPolicy, Instance, StorageConfig, StorageMode, SyncMode};
+pub use instance::{
+    FileIoPolicy, Instance, LinkedServerClient, LinkedServerConfig, StorageConfig, StorageMode,
+    SyncMode,
+};
 pub use locks::{IsolationLevel, LockKey, LockManager, LockMode, SnapshotManager};
 pub use replication::{ReplicationHook, WalArchiver, WalEntry, parse_stop_at_utc_ms};
 pub use writer::WriteCoordinator;

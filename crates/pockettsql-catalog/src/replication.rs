@@ -145,6 +145,50 @@ impl WalArchiver {
         entries.sort_by_key(|e| (e.ts_utc_ms, e.seq));
         Ok(entries)
     }
+
+    /// Return all archived writes for `db` strictly after `after_seq`.
+    pub fn entries_after_seq(&self, db: &str, after_seq: u64) -> Result<Vec<WalEntry>, SqlError> {
+        let Some(dir) = &self.dir else {
+            return Ok(Vec::new());
+        };
+        let path = dir.join("wal_archive.jsonl");
+        if !path.exists() {
+            return Ok(Vec::new());
+        }
+        let _guard = self.write_lock.lock();
+        let f = File::open(&path)
+            .map_err(|e| SqlError::internal(format!("WAL archive read failed: {e}")))?;
+        let mut entries = Vec::new();
+        for line in BufReader::new(f).lines().map_while(Result::ok) {
+            let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            let Some(entry_db) = v.get("db").and_then(|x| x.as_str()) else {
+                continue;
+            };
+            if !entry_db.eq_ignore_ascii_case(db) {
+                continue;
+            }
+            let seq = v.get("seq").and_then(|x| x.as_u64()).unwrap_or(0);
+            if seq <= after_seq {
+                continue;
+            }
+            let ts = v.get("ts_utc_ms").and_then(|x| x.as_i64()).unwrap_or(0);
+            let sql = v
+                .get("sql")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            entries.push(WalEntry {
+                seq,
+                ts_utc_ms: ts,
+                db: entry_db.to_string(),
+                sql,
+            });
+        }
+        entries.sort_by_key(|e| (e.seq, e.ts_utc_ms));
+        Ok(entries)
+    }
 }
 
 /// Parse T-SQL `STOPAT = '...'` timestamp (ISO-8601 UTC or `YYYY-MM-DD HH:MM:SS[.fff]`).

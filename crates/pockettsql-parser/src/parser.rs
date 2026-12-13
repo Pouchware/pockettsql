@@ -339,7 +339,12 @@ impl<'a> Parser<'a> {
             return Ok(Stmt::FetchCursor { name, into_vars });
         }
         if self.eat_kw("BACKUP") {
-            self.expect_kw("DATABASE")?;
+            let is_log = if self.eat_kw("LOG") {
+                true
+            } else {
+                self.expect_kw("DATABASE")?;
+                false
+            };
             let name = self.parse_identifier()?;
             self.expect_kw("TO")?;
             self.expect_kw("DISK")?;
@@ -356,27 +361,50 @@ impl<'a> Parser<'a> {
                     self.advance();
                 }
             }
-            return Ok(Stmt::BackupDatabase { name, disk_path });
+            return Ok(if is_log {
+                Stmt::BackupLog { name, disk_path }
+            } else {
+                Stmt::BackupDatabase { name, disk_path }
+            });
         }
         if self.eat_kw("RESTORE") {
-            self.expect_kw("DATABASE")?;
+            let is_log = if self.eat_kw("LOG") {
+                true
+            } else {
+                self.expect_kw("DATABASE")?;
+                false
+            };
             let name = self.parse_identifier()?;
-            self.expect_kw("FROM")?;
-            self.expect_kw("DISK")?;
-            self.expect_tok(&TokenKind::Eq)?;
-            let disk_path = match self.advance() {
-                Some(Token {
-                    kind: TokenKind::StringLit { value, .. },
-                    ..
-                }) => value.clone(),
-                _ => return Err(self.unexpected()),
+            let disk_path = if self.eat_kw("FROM") {
+                self.expect_kw("DISK")?;
+                self.expect_tok(&TokenKind::Eq)?;
+                match self.advance() {
+                    Some(Token {
+                        kind: TokenKind::StringLit { value, .. },
+                        ..
+                    }) => value.clone(),
+                    _ => return Err(self.unexpected()),
+                }
+            } else {
+                String::new()
             };
             let mut replace = false;
             let mut stop_at = None;
+            let mut recovery = true;
             if self.eat_kw("WITH") {
                 while !self.is_stmt_end() && !self.is_eof() {
                     if self.eat_kw("REPLACE") {
                         replace = true;
+                        let _ = self.eat_tok(&TokenKind::Comma);
+                        continue;
+                    }
+                    if self.eat_kw("NORECOVERY") {
+                        recovery = false;
+                        let _ = self.eat_tok(&TokenKind::Comma);
+                        continue;
+                    }
+                    if self.eat_kw("RECOVERY") {
+                        recovery = true;
                         let _ = self.eat_tok(&TokenKind::Comma);
                         continue;
                     }
@@ -396,11 +424,21 @@ impl<'a> Parser<'a> {
                     self.advance();
                 }
             }
-            return Ok(Stmt::RestoreDatabase {
-                name,
-                disk_path,
-                replace,
-                stop_at,
+            return Ok(if is_log {
+                Stmt::RestoreLog {
+                    name,
+                    disk_path,
+                    stop_at,
+                    recovery,
+                }
+            } else {
+                Stmt::RestoreDatabase {
+                    name,
+                    disk_path,
+                    replace,
+                    stop_at,
+                    recovery,
+                }
             });
         }
         if self.eat_kw("RETURN") {
@@ -3383,8 +3421,10 @@ impl<'a> Parser<'a> {
             let mut compatibility_level = None;
             let mut allow_snapshot_isolation = None;
             let mut read_committed_snapshot = None;
-            let mut change_tracking = None;
-            let mut encryption = None;
+            let mut change_tracking: Option<bool> = None;
+            let mut change_tracking_retention_minutes: Option<i64> = None;
+            let mut change_tracking_auto_cleanup: Option<bool> = None;
+            let mut encryption: Option<bool> = None;
             while !self.is_eof()
                 && !self.check_tok(&TokenKind::Semicolon)
                 && !self.check_kw("GO")
@@ -3414,6 +3454,33 @@ impl<'a> Parser<'a> {
                         let _ = self.eat_kw("OFF");
                     }
                     change_tracking = Some(on);
+                    if self.eat_tok(&TokenKind::LParen) {
+                        while !self.eat_tok(&TokenKind::RParen) && !self.is_eof() {
+                            if self.eat_kw("CHANGE_RETENTION") {
+                                let _ = self.eat_tok(&TokenKind::Eq);
+                                let num = self.parse_i64_lit().unwrap_or(48);
+                                let unit = self.parse_identifier().unwrap_or_else(|_| "HOURS".into());
+                                let mins = if unit.eq_ignore_ascii_case("DAYS") || unit.eq_ignore_ascii_case("DAY") {
+                                    num * 24 * 60
+                                } else if unit.eq_ignore_ascii_case("HOURS") || unit.eq_ignore_ascii_case("HOUR") {
+                                    num * 60
+                                } else {
+                                    num
+                                };
+                                change_tracking_retention_minutes = Some(mins.max(0));
+                            } else if self.eat_kw("AUTO_CLEANUP") {
+                                let _ = self.eat_tok(&TokenKind::Eq);
+                                let ac = self.eat_kw("ON");
+                                if !ac {
+                                    let _ = self.eat_kw("OFF");
+                                }
+                                change_tracking_auto_cleanup = Some(ac);
+                            } else {
+                                self.advance();
+                            }
+                            let _ = self.eat_tok(&TokenKind::Comma);
+                        }
+                    }
                 } else if self.eat_kw("ENCRYPTION") {
                     let on = self.eat_kw("ON");
                     if !on {
@@ -3436,6 +3503,8 @@ impl<'a> Parser<'a> {
                     allow_snapshot_isolation,
                     read_committed_snapshot,
                     change_tracking,
+                    change_tracking_retention_minutes,
+                    change_tracking_auto_cleanup,
                     encryption,
                 });
             }
@@ -3703,6 +3772,14 @@ impl<'a> Parser<'a> {
             let val = self.parse_identifier()?;
             return Ok(Stmt::SetOption(SetOptionStmt {
                 option: "IDENTITY_INSERT".into(),
+                value: val,
+            }));
+        }
+        if option.eq_ignore_ascii_case("STATISTICS") {
+            let kind = self.parse_identifier()?;
+            let val = self.parse_identifier()?;
+            return Ok(Stmt::SetOption(SetOptionStmt {
+                option: format!("STATISTICS {}", kind.to_ascii_uppercase()),
                 value: val,
             }));
         }

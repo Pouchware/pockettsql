@@ -6,18 +6,42 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use pockettsql_catalog::{FileIoPolicy, Instance, ReplicationHook, StorageConfig};
+use pockettsql_catalog::{
+    FileIoPolicy, Instance, LinkedServerClient, LinkedServerConfig, ReplicationHook, StorageConfig,
+};
 use pockettsql_engine::Engine;
 pub use replication::{ClusterConfig, ClusterNode, ClusterRole};
 use pockettsql_tds::{
     ConnectionLimits, DEFAULT_MAX_TDS_MESSAGE_BYTES, FedAuthConfig, LoginRateLimiter, TlsPolicy,
-    generate_self_signed_tls_config, handle_connection_with_limits, load_tls_config_from_pem,
+    client::tds_query_plain, generate_self_signed_tls_config, handle_connection_with_limits,
+    load_tls_config_from_pem,
 };
-use pockettsql_types::SqlServerVersion;
+use pockettsql_types::{ResultSet, SqlError, SqlServerVersion};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 use tracing::{error, info, warn};
+
+struct TdsLinkedServerClient;
+
+impl LinkedServerClient for TdsLinkedServerClient {
+    fn execute_query(&self, cfg: &LinkedServerConfig, sql: &str) -> Result<ResultSet, SqlError> {
+        let ds = cfg.data_source.clone();
+        let user = cfg.rmt_user.clone().unwrap_or_else(|| "sa".to_string());
+        let pw = cfg.rmt_password.clone().unwrap_or_default();
+        let db = cfg.catalog.clone().unwrap_or_else(|| "master".to_string());
+        let q = sql.to_string();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| SqlError::internal(format!("Failed creating TDS client runtime: {e}")))?;
+            rt.block_on(tds_query_plain(&ds, &user, &pw, &db, &q))
+        })
+        .join()
+        .map_err(|_| SqlError::internal("Linked server client thread panicked."))?
+    }
+}
 
 #[derive(Default)]
 pub enum ServerStorage {
@@ -123,6 +147,7 @@ pub async fn start_server_with_shutdown(
     instance.set_tde_master_key(opts.tde_master_key);
     instance.set_sa_password(opts.sa_password);
     instance.set_sql_version(opts.sql_version);
+    instance.set_linked_server_client(Some(Arc::new(TdsLinkedServerClient)));
     let cluster_node = if let Some(mut cluster_cfg) = opts.cluster {
         if cluster_cfg.state_dir.is_none() {
             cluster_cfg.state_dir = default_raft_dir;

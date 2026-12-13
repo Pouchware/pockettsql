@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -8,9 +8,9 @@ use std::time::Duration;
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::{Algorithm, Argon2, Params, Version};
 use chrono::Utc;
-use pockettsql_types::{SqlError, SqlServerVersion};
+use pockettsql_types::{ResultSet, SqlError, SqlServerVersion};
 use parking_lot::{Mutex, RwLock};
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
@@ -19,7 +19,10 @@ use crate::broker::BrokerRegistry;
 use crate::functions::{SequenceState, SessionRuntimeInfo, register_sqlite_extensions};
 use crate::locks::{LockManager, SnapshotManager};
 use crate::replication::{ReplicationHook, WalArchiver};
-use crate::schema::{ensure_schema, initialize_db_catalog, initialize_msdb_agent_tables, sync_databases_cache};
+use crate::schema::{
+    ensure_schema, initialize_db_catalog, initialize_msdb_agent_tables, sync_databases_cache,
+    sync_servers_cache,
+};
 use crate::writer::WriteCoordinator;
 
 #[derive(Debug, Clone)]
@@ -71,6 +74,22 @@ impl Default for FileIoPolicy {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct LinkedServerConfig {
+    pub server_id: i64,
+    pub name: String,
+    pub product: String,
+    pub provider: String,
+    pub data_source: String,
+    pub catalog: Option<String>,
+    pub rmt_user: Option<String>,
+    pub rmt_password: Option<String>,
+}
+
+pub trait LinkedServerClient: Send + Sync {
+    fn execute_query(&self, cfg: &LinkedServerConfig, sql: &str) -> Result<ResultSet, SqlError>;
+}
+
 pub type SequenceRegistry = Arc<Mutex<HashMap<(String, String, String), SequenceState>>>;
 
 pub struct Instance {
@@ -93,6 +112,9 @@ pub struct Instance {
     wal_archiver: RwLock<Arc<WalArchiver>>,
     replication_hook: RwLock<Option<Arc<dyn ReplicationHook>>>,
     tde_master_key: RwLock<Option<String>>,
+    restoring_dbs: RwLock<HashSet<String>>,
+    log_backup_watermarks: RwLock<HashMap<String, u64>>,
+    linked_server_client: RwLock<Option<Arc<dyn LinkedServerClient>>>,
 }
 
 impl Instance {
@@ -117,6 +139,9 @@ impl Instance {
             wal_archiver: RwLock::new(Arc::new(WalArchiver::new(None)?)),
             replication_hook: RwLock::new(None),
             tde_master_key: RwLock::new(None),
+            restoring_dbs: RwLock::new(HashSet::new()),
+            log_backup_watermarks: RwLock::new(HashMap::new()),
+            linked_server_client: RwLock::new(None),
         });
         inst.bootstrap()?;
         Ok(inst)
@@ -145,6 +170,9 @@ impl Instance {
             wal_archiver: RwLock::new(Arc::new(WalArchiver::new(None)?)),
             replication_hook: RwLock::new(None),
             tde_master_key: RwLock::new(None),
+            restoring_dbs: RwLock::new(HashSet::new()),
+            log_backup_watermarks: RwLock::new(HashMap::new()),
+            linked_server_client: RwLock::new(None),
         });
         inst.bootstrap()?;
         inst.sync_tde_vfs_registry();
@@ -419,6 +447,16 @@ impl Instance {
                     name TEXT PRIMARY KEY COLLATE SQL_Latin1_General_CP1_CI_AS,
                     password TEXT NOT NULL,
                     create_date TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS __master_linked_servers (
+                    server_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL UNIQUE COLLATE SQL_Latin1_General_CP1_CI_AS,
+                    product TEXT NOT NULL DEFAULT '',
+                    provider TEXT NOT NULL DEFAULT 'SQLNCLI',
+                    data_source TEXT NOT NULL DEFAULT '',
+                    catalog TEXT NULL,
+                    rmt_user TEXT NULL,
+                    rmt_password TEXT NULL
                 );
                 "#,
             )
@@ -815,16 +853,57 @@ impl Instance {
         sync_databases_cache(conn, &dbs)
     }
 
+    pub fn is_database_restoring(&self, db_name: &str) -> bool {
+        self.restoring_dbs
+            .read()
+            .contains(&db_name.to_ascii_lowercase())
+    }
+
+    pub fn set_database_restoring(&self, db_name: &str, restoring: bool) {
+        let key = db_name.to_ascii_lowercase();
+        let mut guard = self.restoring_dbs.write();
+        if restoring {
+            guard.insert(key);
+        } else {
+            guard.remove(&key);
+        }
+    }
+
     pub fn open_database_connection(
         &self,
         db_name: &str,
         runtime: Arc<RwLock<SessionRuntimeInfo>>,
+    ) -> Result<(String, Connection), SqlError> {
+        self.open_database_connection_inner(db_name, runtime, false)
+    }
+
+    pub fn open_database_connection_bypass_restoring(
+        &self,
+        db_name: &str,
+        runtime: Arc<RwLock<SessionRuntimeInfo>>,
+    ) -> Result<(String, Connection), SqlError> {
+        self.open_database_connection_inner(db_name, runtime, true)
+    }
+
+    fn open_database_connection_inner(
+        &self,
+        db_name: &str,
+        runtime: Arc<RwLock<SessionRuntimeInfo>>,
+        bypass_restoring: bool,
     ) -> Result<(String, Connection), SqlError> {
         let dbs = self.list_databases()?;
         let (_, canonical, _, compat) = dbs
             .into_iter()
             .find(|(_, n, _, _)| n.eq_ignore_ascii_case(db_name))
             .ok_or_else(|| SqlError::database_not_found(db_name))?;
+        if !bypass_restoring && self.is_database_restoring(&canonical) {
+            return Err(SqlError::new(
+                927,
+                14,
+                2,
+                format!("Database '{canonical}' cannot be opened. It is in the middle of a restore."),
+            ));
+        }
         {
             let mut rt_w = runtime.write();
             rt_w.db_name = canonical.clone();
@@ -834,7 +913,151 @@ impl Instance {
         let conn = self.open_raw_db(&canonical, runtime)?;
         self.ensure_db_initialized(&canonical, &conn)?;
         self.attach_existing_filegroups(&canonical, &conn)?;
+        let _ = self.sync_connection_servers_cache(&conn);
         Ok((canonical, conn))
+    }
+
+    pub fn set_linked_server_client(&self, client: Option<Arc<dyn LinkedServerClient>>) {
+        *self.linked_server_client.write() = client;
+    }
+
+    pub fn linked_server_client(&self) -> Option<Arc<dyn LinkedServerClient>> {
+        self.linked_server_client.read().clone()
+    }
+
+    pub fn add_linked_server(
+        &self,
+        name: &str,
+        product: &str,
+        provider: &str,
+        data_source: &str,
+        catalog: Option<&str>,
+    ) -> Result<(), SqlError> {
+        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
+        let master = self.open_raw_db("master", rt)?;
+        master
+            .execute(
+                "INSERT OR REPLACE INTO __master_linked_servers (name, product, provider, data_source, catalog) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![name, product, provider, data_source, catalog],
+            )
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn set_linked_server_login(
+        &self,
+        server_name: &str,
+        rmt_user: Option<&str>,
+        rmt_password: Option<&str>,
+    ) -> Result<(), SqlError> {
+        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
+        let master = self.open_raw_db("master", rt)?;
+        let changed = master
+            .execute(
+                "UPDATE __master_linked_servers SET rmt_user = ?1, rmt_password = ?2 WHERE name = ?3 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                params![rmt_user, rmt_password, server_name],
+            )
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        if changed == 0 {
+            return Err(SqlError::new(
+                15015,
+                16,
+                1,
+                format!("The server '{server_name}' does not exist."),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn drop_linked_server(&self, server_name: &str) -> Result<(), SqlError> {
+        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
+        let master = self.open_raw_db("master", rt)?;
+        let changed = master
+            .execute(
+                "DELETE FROM __master_linked_servers WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                params![server_name],
+            )
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        if changed == 0 {
+            return Err(SqlError::new(
+                15015,
+                16,
+                1,
+                format!("The server '{server_name}' does not exist."),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn get_linked_server(&self, server_name: &str) -> Result<Option<LinkedServerConfig>, SqlError> {
+        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
+        let master = self.open_raw_db("master", rt)?;
+        master
+            .query_row(
+                "SELECT server_id, name, product, provider, data_source, catalog, rmt_user, rmt_password FROM __master_linked_servers WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1",
+                params![server_name],
+                |r| {
+                    Ok(LinkedServerConfig {
+                        server_id: r.get(0)?,
+                        name: r.get(1)?,
+                        product: r.get(2)?,
+                        provider: r.get(3)?,
+                        data_source: r.get(4)?,
+                        catalog: r.get(5)?,
+                        rmt_user: r.get(6)?,
+                        rmt_password: r.get(7)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| SqlError::internal(e.to_string()))
+    }
+
+    pub fn list_linked_servers(&self) -> Result<Vec<LinkedServerConfig>, SqlError> {
+        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
+        let master = self.open_raw_db("master", rt)?;
+        let mut st = master
+            .prepare("SELECT server_id, name, product, provider, data_source, catalog, rmt_user, rmt_password FROM __master_linked_servers ORDER BY server_id")
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        let mut rows = st.query([]).map_err(|e| SqlError::internal(e.to_string()))?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next().map_err(|e| SqlError::internal(e.to_string()))? {
+            out.push(LinkedServerConfig {
+                server_id: r.get(0).map_err(|e| SqlError::internal(e.to_string()))?,
+                name: r.get(1).map_err(|e| SqlError::internal(e.to_string()))?,
+                product: r.get(2).map_err(|e| SqlError::internal(e.to_string()))?,
+                provider: r.get(3).map_err(|e| SqlError::internal(e.to_string()))?,
+                data_source: r.get(4).map_err(|e| SqlError::internal(e.to_string()))?,
+                catalog: r.get(5).map_err(|e| SqlError::internal(e.to_string()))?,
+                rmt_user: r.get(6).map_err(|e| SqlError::internal(e.to_string()))?,
+                rmt_password: r.get(7).map_err(|e| SqlError::internal(e.to_string()))?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn sync_connection_servers_cache(&self, conn: &Connection) -> Result<(), SqlError> {
+        let mut rows = vec![(
+            0i64,
+            "pockettsql".to_string(),
+            "SQL Server".to_string(),
+            "SQLNCLI".to_string(),
+            "localhost".to_string(),
+            None,
+            false,
+        )];
+        for srv in self.list_linked_servers()? {
+            rows.push((
+                srv.server_id,
+                srv.name,
+                srv.product,
+                srv.provider,
+                srv.data_source,
+                srv.catalog,
+                true,
+            ));
+        }
+        sync_servers_cache(conn, &rows)
     }
 
     pub fn shard_db_spec(&self, db_name: &str, filegroup: &str) -> Option<(String, PathBuf)> {
@@ -1286,6 +1509,114 @@ impl Instance {
             let _ = fs::remove_file(tmp);
         }
         restore_res
+    }
+
+    pub fn backup_log(&self, db_name: &str, dest_path: &str) -> Result<usize, SqlError> {
+        let canonical = self
+            .resolve_database_name(db_name)?
+            .ok_or_else(|| SqlError::database_not_found(db_name))?;
+        let policy = self.file_io_policy.read().clone();
+        let dest = resolve_sandboxed_path(
+            policy.backup_dir.as_deref(),
+            dest_path,
+            policy.allow_file_io,
+            true,
+        )?;
+        if let Some(parent) = dest.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)
+                .map_err(|e| SqlError::internal(format!("Cannot create log backup directory: {e}")))?;
+        }
+        let key = canonical.to_ascii_lowercase();
+        let after_seq = *self.log_backup_watermarks.read().get(&key).unwrap_or(&0);
+        let entries = self.wal_archiver().entries_after_seq(&canonical, after_seq)?;
+        let max_seq = entries.iter().map(|e| e.seq).max().unwrap_or(after_seq);
+        let count = entries.len();
+        let json_entries: Vec<serde_json::Value> = entries
+            .iter()
+            .map(|e| {
+                serde_json::json!({
+                    "seq": e.seq,
+                    "ts_utc_ms": e.ts_utc_ms,
+                    "db": e.db,
+                    "sql": e.sql,
+                })
+            })
+            .collect();
+        let payload = serde_json::json!({
+            "database": canonical,
+            "from_seq": after_seq,
+            "to_seq": max_seq,
+            "entries": json_entries,
+        })
+        .to_string();
+        fs::write(&dest, payload)
+            .map_err(|e| SqlError::internal(format!("Write log backup failed: {e}")))?;
+        self.log_backup_watermarks.write().insert(key, max_seq);
+        Ok(count)
+    }
+
+    pub fn read_log_backup(
+        &self,
+        db_name: &str,
+        src_path: &str,
+        stop_at_ms: Option<i64>,
+    ) -> Result<Vec<crate::replication::WalEntry>, SqlError> {
+        let canonical = self
+            .resolve_database_name(db_name)?
+            .unwrap_or_else(|| db_name.to_string());
+        if !self.is_database_restoring(&canonical) {
+            return Err(SqlError::new(
+                3117,
+                16,
+                1,
+                "The log or differential backup cannot be restored because no files are ready to rollforward.",
+            ));
+        }
+        let policy = self.file_io_policy.read().clone();
+        let src = resolve_sandboxed_path(
+            policy.backup_dir.as_deref(),
+            src_path,
+            policy.allow_file_io,
+            false,
+        )?;
+        let raw = fs::read_to_string(&src).map_err(|e| {
+            SqlError::new(3201, 16, 1, format!("Cannot open backup device '{src_path}': {e}"))
+        })?;
+        let val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
+            SqlError::internal(format!("Invalid transaction log backup '{src_path}': {e}"))
+        })?;
+        let mut out = Vec::new();
+        if let Some(arr) = val.get("entries").and_then(|x| x.as_array()) {
+            for item in arr {
+                let ts = item.get("ts_utc_ms").and_then(|x| x.as_i64()).unwrap_or(0);
+                if let Some(limit) = stop_at_ms
+                    && ts > limit
+                {
+                    continue;
+                }
+                let seq = item.get("seq").and_then(|x| x.as_u64()).unwrap_or(0);
+                let db = item
+                    .get("db")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or(&canonical)
+                    .to_string();
+                let sql = item
+                    .get("sql")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                out.push(crate::replication::WalEntry {
+                    seq,
+                    ts_utc_ms: ts,
+                    db,
+                    sql,
+                });
+            }
+        }
+        out.sort_by_key(|e| (e.seq, e.ts_utc_ms));
+        Ok(out)
     }
 
     pub fn checkpoint_all_dbs(&self) -> usize {

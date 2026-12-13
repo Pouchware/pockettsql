@@ -1,4 +1,5 @@
 pub mod bulk;
+pub mod client;
 pub mod conn;
 pub mod fedauth;
 pub mod login7;

@@ -67,6 +67,8 @@ pub enum Stmt {
         allow_snapshot_isolation: Option<bool>,
         read_committed_snapshot: Option<bool>,
         change_tracking: Option<bool>,
+        change_tracking_retention_minutes: Option<i64>,
+        change_tracking_auto_cleanup: Option<bool>,
         encryption: Option<bool>,
     },
     UseDatabase {
@@ -149,11 +151,22 @@ pub enum Stmt {
         name: String,
         disk_path: String,
     },
+    BackupLog {
+        name: String,
+        disk_path: String,
+    },
     RestoreDatabase {
         name: String,
         disk_path: String,
         replace: bool,
         stop_at: Option<String>,
+        recovery: bool,
+    },
+    RestoreLog {
+        name: String,
+        disk_path: String,
+        stop_at: Option<String>,
+        recovery: bool,
     },
     CreateTable(CreateTableStmt),
     DropTable {

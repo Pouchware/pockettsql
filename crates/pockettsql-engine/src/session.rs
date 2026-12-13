@@ -111,10 +111,29 @@ pub struct Session {
     tx_snapshot_ver: Option<u64>,
     tx_touched_rows: Vec<(i64, String)>,
     tx_has_writes: bool,
+    tx_sqlite_active: bool,
+    tx_staged_ops: Vec<StagedTxOp>,
+    stats_io: bool,
+    stats_time: bool,
+    showplan_text: bool,
+    showplan_xml: bool,
     archiving_suppressed: bool,
     replication_suppressed: bool,
     in_execute_batch: bool,
     pending_wal_batches: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone)]
+struct StagedWrite {
+    target_oid: i64,
+    bound: pockettsql_binder::BoundWrite,
+    params: Vec<rusqlite::types::Value>,
+}
+
+#[derive(Debug, Clone)]
+enum StagedTxOp {
+    Write(StagedWrite),
+    Savepoint(String),
 }
 
 impl Session {
@@ -142,6 +161,29 @@ impl Session {
         metrics: Arc<EngineMetrics>,
         parse_cache: ParseCache,
     ) -> Result<Self, SqlError> {
+        Self::new_with_shared_inner(instance, session_id, db_name, login_name, metrics, parse_cache, false)
+    }
+
+    pub fn new_replay_session(
+        instance: Arc<Instance>,
+        db_name: &str,
+        metrics: Arc<EngineMetrics>,
+        parse_cache: ParseCache,
+    ) -> Result<Self, SqlError> {
+        let mut s = Self::new_with_shared_inner(instance, 0, db_name, "sa", metrics, parse_cache, true)?;
+        s.set_replay_mode(true);
+        Ok(s)
+    }
+
+    fn new_with_shared_inner(
+        instance: Arc<Instance>,
+        session_id: u64,
+        db_name: &str,
+        login_name: &str,
+        metrics: Arc<EngineMetrics>,
+        parse_cache: ParseCache,
+        bypass_restoring: bool,
+    ) -> Result<Self, SqlError> {
         let initial_db = if db_name.trim().is_empty() {
             "master"
         } else {
@@ -155,7 +197,11 @@ impl Session {
                 login_name.trim()
             },
         )));
-        let (canonical, conn) = instance.open_database_connection(initial_db, Arc::clone(&runtime))?;
+        let (canonical, conn) = if bypass_restoring {
+            instance.open_database_connection_bypass_restoring(initial_db, Arc::clone(&runtime))?
+        } else {
+            instance.open_database_connection(initial_db, Arc::clone(&runtime))?
+        };
         let db_compat = instance
             .get_database_compat_level(&canonical)
             .unwrap_or_else(|_| instance.sql_version().default_compat_level());
@@ -202,6 +248,12 @@ impl Session {
             tx_snapshot_ver: None,
             tx_touched_rows: Vec::new(),
             tx_has_writes: false,
+            tx_sqlite_active: false,
+            tx_staged_ops: Vec::new(),
+            stats_io: false,
+            stats_time: false,
+            showplan_text: false,
+            showplan_xml: false,
             archiving_suppressed: false,
             replication_suppressed: false,
             in_execute_batch: false,
@@ -264,6 +316,10 @@ impl Session {
         self.active_instead_of.clear();
         self.xml_docs.clear();
         self.fmtonly = false;
+        self.stats_io = false;
+        self.stats_time = false;
+        self.showplan_text = false;
+        self.showplan_xml = false;
         self.cursors.clear();
         self.fetch_status = -1;
 
@@ -274,7 +330,13 @@ impl Session {
                 .open_database_connection(&self.initial_db, Arc::clone(&self.runtime))?;
             self.conn = conn;
             self.trancount = 0;
+            self.tx_sqlite_active = false;
+            self.tx_staged_ops.clear();
             return Ok(Some((cur, canonical)));
+        }
+        if !skip_tran {
+            self.tx_sqlite_active = false;
+            self.tx_staged_ops.clear();
         }
         Ok(None)
     }
@@ -429,7 +491,7 @@ impl Session {
     }
 
     pub(crate) fn run_bound_query_pub(
-        &self,
+        &mut self,
         bound: &pockettsql_binder::BoundQuery,
     ) -> Result<ResultSet, SqlError> {
         self.run_bound_query(bound)
@@ -577,12 +639,24 @@ impl Session {
             }
             self.tx_has_writes = false;
             self.tx_touched_rows.clear();
-            retry_busy(|| self.conn.execute_batch("BEGIN DEFERRED"))
-                .map_err(|e| self.map_sqlite_err(e))?;
-        } else {
+            self.tx_staged_ops.clear();
+            if matches!(
+                self.isolation_level,
+                IsolationLevel::Snapshot | IsolationLevel::RepeatableRead | IsolationLevel::Serializable
+            ) {
+                retry_busy(|| self.conn.execute_batch("BEGIN DEFERRED"))
+                    .map_err(|e| self.map_sqlite_err(e))?;
+                self.tx_sqlite_active = true;
+            } else {
+                self.tx_sqlite_active = false;
+            }
+        } else if self.tx_sqlite_active {
             self.conn
                 .execute_batch(&format!("SAVEPOINT sp_{}", self.trancount))
                 .map_err(|e| self.map_sqlite_err(e))?;
+        } else {
+            self.tx_staged_ops
+                .push(StagedTxOp::Savepoint(format!("sp_{}", self.trancount)));
         }
         self.trancount += 1;
         Ok(())
@@ -599,9 +673,18 @@ impl Session {
         }
         self.trancount -= 1;
         if self.trancount == 0 {
-            self.conn
-                .execute_batch("COMMIT")
-                .map_err(|e| self.map_sqlite_err(e))?;
+            if !self.tx_sqlite_active
+                && !self.tx_staged_ops.is_empty()
+                && let Err(e) = self.materialize_tx_to_sqlite()
+            {
+                self.trancount += 1;
+                return Err(e);
+            }
+            if self.tx_sqlite_active {
+                retry_busy(|| self.conn.execute_batch("COMMIT"))
+                    .map_err(|e| self.map_sqlite_err(e))?;
+                self.tx_sqlite_active = false;
+            }
             if self.tx_has_writes || !self.tx_touched_rows.is_empty() {
                 let db_now = self.current_db();
                 self.instance
@@ -610,6 +693,7 @@ impl Session {
             }
             self.tx_has_writes = false;
             self.tx_touched_rows.clear();
+            self.tx_staged_ops.clear();
             self.tx_snapshot_ver = None;
             self.instance
                 .app_locks
@@ -622,10 +706,19 @@ impl Session {
                     self.publish_write(&db, &q)?;
                 }
             }
-        } else {
+        } else if self.tx_sqlite_active {
             self.conn
                 .execute_batch(&format!("RELEASE SAVEPOINT sp_{}", self.trancount))
                 .map_err(|e| self.map_sqlite_err(e))?;
+        } else {
+            let sp_name = format!("sp_{}", self.trancount);
+            if let Some(pos) = self
+                .tx_staged_ops
+                .iter()
+                .rposition(|op| matches!(op, StagedTxOp::Savepoint(s) if s.eq_ignore_ascii_case(&sp_name)))
+            {
+                self.tx_staged_ops.remove(pos);
+            }
         }
         Ok(())
     }
@@ -640,15 +733,34 @@ impl Session {
             ));
         }
         if let Some(sp) = savepoint {
-            self.conn
-                .execute_batch(&format!("ROLLBACK TO SAVEPOINT \"{sp}\""))
-                .map_err(|e| self.map_sqlite_err(e))?;
+            if self.tx_sqlite_active {
+                self.conn
+                    .execute_batch(&format!("ROLLBACK TO SAVEPOINT \"{sp}\""))
+                    .map_err(|e| self.map_sqlite_err(e))?;
+            } else if let Some(idx) = self
+                .tx_staged_ops
+                .iter()
+                .rposition(|op| matches!(op, StagedTxOp::Savepoint(s) if s.eq_ignore_ascii_case(sp)))
+            {
+                self.tx_staged_ops.truncate(idx + 1);
+            } else {
+                return Err(SqlError::new(
+                    6401,
+                    16,
+                    1,
+                    format!("Cannot roll back {sp}. No transaction or savepoint of that name was found."),
+                ));
+            }
             return Ok(());
         }
-        let _ = self.conn.execute_batch("ROLLBACK");
+        if self.tx_sqlite_active {
+            let _ = self.conn.execute_batch("ROLLBACK");
+            self.tx_sqlite_active = false;
+        }
         self.trancount = 0;
         self.tx_has_writes = false;
         self.tx_touched_rows.clear();
+        self.tx_staged_ops.clear();
         self.tx_snapshot_ver = None;
         self.pending_wal_batches.clear();
         self.instance
@@ -748,6 +860,25 @@ impl Session {
             }
         }
         let elapsed_us = started.elapsed().as_micros() as u64;
+        if self.stats_time
+            && !batches.iter().all(|b| {
+                b.statements
+                    .iter()
+                    .all(|s| matches!(s, Stmt::SetOption(_) | Stmt::NoOp))
+            })
+        {
+            let elapsed_ms = elapsed_us / 1000;
+            outputs.push(ExecOutput::Message(format!(
+                "SQL Server Execution Times:\n   CPU time = {elapsed_ms} ms,  elapsed time = {elapsed_ms} ms."
+            )));
+        }
+        if !self.showplan_text
+            && !self.showplan_xml
+            && self.trancount == 0
+            && !self.replication_suppressed
+        {
+            let _ = self.record_query_store(sql, &batches, elapsed_us);
+        }
         if self.metrics.record_query_duration_us(elapsed_us) {
             tracing::warn!(
                 spid = self.session_id,
@@ -893,6 +1024,73 @@ impl Session {
                 "SP_REFRESHVIEW" | "DBO.SP_REFRESHVIEW" | "SYS.SP_REFRESHVIEW" => {
                     self.run_sp_refreshview(&call.params)?;
                 }
+                "SP_ADDLINKEDSERVER"
+                | "DBO.SP_ADDLINKEDSERVER"
+                | "SYS.SP_ADDLINKEDSERVER" => {
+                    let srv = find_param(&call.params, "server", 0)
+                        .ok_or_else(|| SqlError::syntax("sp_addlinkedserver requires @server.", 1))?
+                        .value
+                        .to_display_string();
+                    let product = find_param(&call.params, "srvproduct", 1)
+                        .map(|p| p.value.to_display_string())
+                        .unwrap_or_default();
+                    let provider = find_param(&call.params, "provider", 2)
+                        .map(|p| p.value.to_display_string())
+                        .unwrap_or_else(|| "SQLNCLI".into());
+                    let datasrc = find_param(&call.params, "datasrc", 3)
+                        .map(|p| p.value.to_display_string())
+                        .unwrap_or_else(|| srv.clone());
+                    let catalog = find_param(&call.params, "catalog", 6).and_then(|p| {
+                        if p.value.is_null() {
+                            None
+                        } else {
+                            Some(p.value.to_display_string())
+                        }
+                    });
+                    self.instance.add_linked_server(
+                        &srv,
+                        &product,
+                        &provider,
+                        &datasrc,
+                        catalog.as_deref(),
+                    )?;
+                    let _ = self.instance.sync_connection_servers_cache(&self.conn);
+                }
+                "SP_ADDLINKEDSRVLOGIN"
+                | "DBO.SP_ADDLINKEDSRVLOGIN"
+                | "SYS.SP_ADDLINKEDSRVLOGIN" => {
+                    let srv = find_param(&call.params, "rmtsrvname", 0)
+                        .ok_or_else(|| SqlError::syntax("sp_addlinkedsrvlogin requires @rmtsrvname.", 1))?
+                        .value
+                        .to_display_string();
+                    let rmt_user = find_param(&call.params, "rmtuser", 3).and_then(|p| {
+                        if p.value.is_null() {
+                            None
+                        } else {
+                            Some(p.value.to_display_string())
+                        }
+                    });
+                    let rmt_pw = find_param(&call.params, "rmtpassword", 4).and_then(|p| {
+                        if p.value.is_null() {
+                            None
+                        } else {
+                            Some(p.value.to_display_string())
+                        }
+                    });
+                    self.instance.set_linked_server_login(
+                        &srv,
+                        rmt_user.as_deref(),
+                        rmt_pw.as_deref(),
+                    )?;
+                }
+                "SP_DROPSERVER" | "DBO.SP_DROPSERVER" | "SYS.SP_DROPSERVER" => {
+                    let srv = find_param(&call.params, "server", 0)
+                        .ok_or_else(|| SqlError::syntax("sp_dropserver requires @server.", 1))?
+                        .value
+                        .to_display_string();
+                    self.instance.drop_linked_server(&srv)?;
+                    let _ = self.instance.sync_connection_servers_cache(&self.conn);
+                }
                 "SP_RECOMPILE" | "DBO.SP_RECOMPILE" | "SYS.SP_RECOMPILE" => {
                     self.run_sp_recompile(&call.params, &mut outputs)?;
                 }
@@ -993,6 +1191,23 @@ impl Session {
                         .unwrap_or_else(|| format!("{schema}_{table}"));
                     pockettsql_catalog::cdc_disable_table(&self.conn, &schema, &table, &ci)?;
                 }
+                "SP_CDC_CHANGE_JOB"
+                | "SYS.SP_CDC_CHANGE_JOB"
+                | "DBO.SP_CDC_CHANGE_JOB" => {
+                    if let Some(ret_mins) = find_param(&call.params, "retention", 1)
+                        .and_then(|p| p.value.as_i64().ok().flatten())
+                    {
+                        pockettsql_catalog::cdc_set_retention_minutes(&self.conn, ret_mins)?;
+                    }
+                    let now_ms = chrono::Utc::now().timestamp_millis();
+                    let _ = pockettsql_catalog::prune_expired_retention(&self.conn, now_ms);
+                }
+                "SP_CDC_CLEANUP_CHANGE_TABLE"
+                | "SYS.SP_CDC_CLEANUP_CHANGE_TABLE"
+                | "DBO.SP_CDC_CLEANUP_CHANGE_TABLE" => {
+                    let now_ms = chrono::Utc::now().timestamp_millis();
+                    let _ = pockettsql_catalog::prune_expired_retention(&self.conn, now_ms)?;
+                }
                 _other => {
                     let (schema_opt, proc_name) = split_two_part_name(&call.proc_name);
                     let schema = schema_opt.unwrap_or("dbo");
@@ -1082,6 +1297,39 @@ impl Session {
                 "A severe error occurred on the current command. Operation cancelled by user.",
             ));
         }
+        if !self.tx_staged_ops.is_empty()
+            && !matches!(
+                stmt,
+                Stmt::Select(_)
+                    | Stmt::Insert(_)
+                    | Stmt::Update(_)
+                    | Stmt::Delete(_)
+                    | Stmt::BeginTran { .. }
+                    | Stmt::CommitTran { .. }
+                    | Stmt::RollbackTran { .. }
+                    | Stmt::SaveTran { .. }
+                    | Stmt::WaitForDelay(_)
+                    | Stmt::SetOption(_)
+                    | Stmt::SetVar { .. }
+                    | Stmt::SelectAssign(_)
+                    | Stmt::Declare(_)
+                    | Stmt::DeclareTable { .. }
+                    | Stmt::Print(_)
+                    | Stmt::If { .. }
+                    | Stmt::While { .. }
+                    | Stmt::BeginEnd(_)
+                    | Stmt::TryCatch { .. }
+                    | Stmt::Return(_)
+                    | Stmt::Break
+                    | Stmt::Continue
+                    | Stmt::Goto(_)
+                    | Stmt::Label(_)
+                    | Stmt::Throw(_)
+                    | Stmt::RaisError { .. }
+            )
+        {
+            self.materialize_tx_to_sqlite()?;
+        }
         match stmt {
             Stmt::NoOp => Ok(FlowSignal::None),
             Stmt::Select(sel) => {
@@ -1111,6 +1359,10 @@ impl Session {
                     }));
                     self.rowcount = 0;
                     return Ok(FlowSignal::None);
+                }
+                if self.showplan_text || self.showplan_xml {
+                    self.drop_mstvf_temps(&mstvf_temps);
+                    return self.emit_showplan(&bound.sql, outputs);
                 }
                 let rs_res = self.run_bound_query(&bound);
                 self.drop_mstvf_temps(&mstvf_temps);
@@ -1144,6 +1396,9 @@ impl Session {
                     self.rowcount = count as i32;
                 }
                 outputs.push(ExecOutput::ResultSet(rs));
+                if self.stats_io {
+                    self.emit_stats_io(first_select_table_name(eff_sel), count, outputs);
+                }
                 if !self.nocount {
                     outputs.push(ExecOutput::RowCount {
                         count: self.rowcount as u64,
@@ -1153,6 +1408,10 @@ impl Session {
                 Ok(FlowSignal::None)
             }
             Stmt::Insert(ins) => {
+                if self.showplan_text || self.showplan_xml {
+                    let bound = bind_insert(ins, &self.conn, self)?;
+                    return self.emit_showplan(&bound.sql, outputs);
+                }
                 let mut target_oid = None;
                 if !is_temp_or_var_obj(&ins.table) {
                     let s = ins.table.schema_name().unwrap_or("dbo");
@@ -1179,6 +1438,9 @@ impl Session {
                 self.current_dml_verb = prev_verb;
                 self.current_dml_target_oid = prev_oid;
                 res?;
+                if self.stats_io {
+                    self.emit_stats_io(ins.table.table_name(), self.rowcount.max(0) as u64, outputs);
+                }
                 Ok(FlowSignal::None)
             }
             Stmt::InsertBulk {
@@ -1200,6 +1462,10 @@ impl Session {
                 Ok(FlowSignal::None)
             }
             Stmt::Update(upd) => {
+                if self.showplan_text || self.showplan_xml {
+                    let bound = bind_update(upd, &self.conn, self)?;
+                    return self.emit_showplan(&bound.sql, outputs);
+                }
                 let mut target_oid = None;
                 if !is_temp_or_var_obj(&upd.target) {
                     let s = upd.target.schema_name().unwrap_or("dbo");
@@ -1223,9 +1489,16 @@ impl Session {
                 self.current_dml_verb = prev_verb;
                 self.current_dml_target_oid = prev_oid;
                 res?;
+                if self.stats_io {
+                    self.emit_stats_io(upd.target.table_name(), self.rowcount.max(0) as u64, outputs);
+                }
                 Ok(FlowSignal::None)
             }
             Stmt::Delete(del) => {
+                if self.showplan_text || self.showplan_xml {
+                    let bound = bind_delete(del, &self.conn, self)?;
+                    return self.emit_showplan(&bound.sql, outputs);
+                }
                 let mut target_oid = None;
                 if !is_temp_or_var_obj(&del.target) {
                     let s = del.target.schema_name().unwrap_or("dbo");
@@ -1249,6 +1522,9 @@ impl Session {
                 self.current_dml_verb = prev_verb;
                 self.current_dml_target_oid = prev_oid;
                 res?;
+                if self.stats_io {
+                    self.emit_stats_io(del.target.table_name(), self.rowcount.max(0) as u64, outputs);
+                }
                 Ok(FlowSignal::None)
             }
             Stmt::CreateDatabase { name } => {
@@ -1275,6 +1551,8 @@ impl Session {
                 allow_snapshot_isolation,
                 read_committed_snapshot,
                 change_tracking,
+                change_tracking_retention_minutes,
+                change_tracking_auto_cleanup,
                 encryption,
             } => {
                 let target_db = if name.eq_ignore_ascii_case("CURRENT") {
@@ -1298,7 +1576,12 @@ impl Session {
                 }
                 if let Some(ct_enabled) = change_tracking {
                     if target_db.eq_ignore_ascii_case(&self.current_db()) {
-                        pockettsql_catalog::set_database_change_tracking(&self.conn, *ct_enabled)?;
+                        pockettsql_catalog::set_database_change_tracking_options(
+                            &self.conn,
+                            *ct_enabled,
+                            *change_tracking_retention_minutes,
+                            *change_tracking_auto_cleanup,
+                        )?;
                     } else {
                         let helper_rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(
                             target_db.as_str(),
@@ -1307,7 +1590,12 @@ impl Session {
                         let (_, target_conn) = self
                             .instance
                             .open_database_connection(&target_db, helper_rt)?;
-                        pockettsql_catalog::set_database_change_tracking(&target_conn, *ct_enabled)?;
+                        pockettsql_catalog::set_database_change_tracking_options(
+                            &target_conn,
+                            *ct_enabled,
+                            *change_tracking_retention_minutes,
+                            *change_tracking_auto_cleanup,
+                        )?;
                     }
                 }
                 if let Some(enc_on) = encryption {
@@ -1841,39 +2129,98 @@ impl Session {
                 )));
                 Ok(FlowSignal::None)
             }
+            Stmt::BackupLog { name, disk_path } => {
+                let entries = self.instance.backup_log(name, disk_path)?;
+                outputs.push(ExecOutput::Message(format!(
+                    "BACKUP LOG successfully processed {entries} log record(s) for database '{name}' to '{disk_path}'."
+                )));
+                Ok(FlowSignal::None)
+            }
             Stmt::RestoreDatabase {
                 name,
                 disk_path,
                 replace,
                 stop_at,
+                recovery,
             } => {
+                let canonical = self
+                    .instance
+                    .resolve_database_name(name)?
+                    .unwrap_or_else(|| name.clone());
+                if disk_path.is_empty() && *recovery {
+                    self.instance.set_database_restoring(&canonical, false);
+                    outputs.push(ExecOutput::Message(format!(
+                        "RESTORE DATABASE successfully recovered database '{name}'."
+                    )));
+                    return Ok(FlowSignal::None);
+                }
                 let backup_ts_ms = self
                     .instance
                     .restore_database_with_ts(name, disk_path, *replace)?;
+                let canonical = self
+                    .instance
+                    .resolve_database_name(name)?
+                    .unwrap_or(canonical);
                 if let Some(stop_str) = stop_at {
                     let stop_ms = pockettsql_catalog::parse_stop_at_utc_ms(stop_str)?;
-                    let canonical = self
-                        .instance
-                        .resolve_database_name(name)?
-                        .unwrap_or_else(|| name.clone());
                     let entries = self
                         .instance
                         .wal_archiver()
                         .entries_between(&canonical, backup_ts_ms, stop_ms)?;
                     if !entries.is_empty() {
-                        let mut replay = Session::new_with_shared(
+                        let mut replay = Self::new_replay_session(
                             Arc::clone(&self.instance),
-                            0,
                             &canonical,
-                            "sa",
                             Arc::clone(&self.metrics),
                             Arc::clone(&self.parse_cache),
                         )?;
-                        replay.set_replay_mode(true);
                         for entry in entries {
                             replay.execute_batch(&entry.sql)?;
                         }
                     }
+                }
+                self.instance.set_database_restoring(&canonical, !*recovery);
+                if *recovery && self.current_db().eq_ignore_ascii_case(&canonical) {
+                    let (_, new_conn) = self
+                        .instance
+                        .open_database_connection(&canonical, Arc::clone(&self.runtime))?;
+                    self.conn = new_conn;
+                }
+                outputs.push(ExecOutput::Message(format!(
+                    "RESTORE DATABASE successfully processed database '{name}' from '{disk_path}'."
+                )));
+                Ok(FlowSignal::None)
+            }
+            Stmt::RestoreLog {
+                name,
+                disk_path,
+                stop_at,
+                recovery,
+            } => {
+                let canonical = self
+                    .instance
+                    .resolve_database_name(name)?
+                    .unwrap_or_else(|| name.clone());
+                let stop_ms = match stop_at {
+                    Some(s) => Some(pockettsql_catalog::parse_stop_at_utc_ms(s)?),
+                    None => None,
+                };
+                let entries = self
+                    .instance
+                    .read_log_backup(&canonical, disk_path, stop_ms)?;
+                if !entries.is_empty() {
+                    let mut replay = Self::new_replay_session(
+                        Arc::clone(&self.instance),
+                        &canonical,
+                        Arc::clone(&self.metrics),
+                        Arc::clone(&self.parse_cache),
+                    )?;
+                    for entry in entries {
+                        replay.execute_batch(&entry.sql)?;
+                    }
+                }
+                if *recovery {
+                    self.instance.set_database_restoring(&canonical, false);
                     if self.current_db().eq_ignore_ascii_case(&canonical) {
                         let (_, new_conn) = self
                             .instance
@@ -1882,7 +2229,7 @@ impl Session {
                     }
                 }
                 outputs.push(ExecOutput::Message(format!(
-                    "RESTORE DATABASE successfully processed database '{name}' from '{disk_path}'."
+                    "RESTORE LOG successfully processed database '{name}' from '{disk_path}'."
                 )));
                 Ok(FlowSignal::None)
             }
@@ -2542,6 +2889,14 @@ impl Session {
                     self.xact_abort = opt.value.eq_ignore_ascii_case("ON");
                 } else if opt.option.eq_ignore_ascii_case("FMTONLY") {
                     self.fmtonly = opt.value.eq_ignore_ascii_case("ON");
+                } else if opt.option.eq_ignore_ascii_case("STATISTICS IO") {
+                    self.stats_io = opt.value.eq_ignore_ascii_case("ON");
+                } else if opt.option.eq_ignore_ascii_case("STATISTICS TIME") {
+                    self.stats_time = opt.value.eq_ignore_ascii_case("ON");
+                } else if opt.option.eq_ignore_ascii_case("SHOWPLAN_TEXT") {
+                    self.showplan_text = opt.value.eq_ignore_ascii_case("ON");
+                } else if opt.option.eq_ignore_ascii_case("SHOWPLAN_XML") {
+                    self.showplan_xml = opt.value.eq_ignore_ascii_case("ON");
                 } else if opt.option.eq_ignore_ascii_case("IDENTITY_INSERT") {
                     if opt.value.eq_ignore_ascii_case("ON") {
                         self.identity_insert_table = Some("ON".into());
@@ -2615,9 +2970,13 @@ impl Session {
                 Ok(FlowSignal::None)
             }
             Stmt::SaveTran { name } => {
-                self.conn
-                    .execute_batch(&format!("SAVEPOINT \"{name}\""))
-                    .map_err(|e| self.map_sqlite_err(e))?;
+                if self.trancount > 0 && !self.tx_sqlite_active {
+                    self.tx_staged_ops.push(StagedTxOp::Savepoint(name.clone()));
+                } else {
+                    self.conn
+                        .execute_batch(&format!("SAVEPOINT \"{name}\""))
+                        .map_err(|e| self.map_sqlite_err(e))?;
+                }
                 Ok(FlowSignal::None)
             }
             Stmt::Exec(exec_stmt) => {
@@ -2682,7 +3041,10 @@ impl Session {
         }
     }
 
-    fn run_bound_query(&self, bound: &pockettsql_binder::BoundQuery) -> Result<ResultSet, SqlError> {
+    fn run_bound_query(&mut self, bound: &pockettsql_binder::BoundQuery) -> Result<ResultSet, SqlError> {
+        if !self.tx_staged_ops.is_empty() {
+            self.materialize_tx_to_sqlite()?;
+        }
         let mut stmt = self
             .conn
             .prepare(&bound.sql)
@@ -2730,6 +3092,9 @@ impl Session {
             .collect();
 
         if !bound.output_columns.is_empty() {
+            if !self.tx_staged_ops.is_empty() {
+                self.materialize_tx_to_sqlite()?;
+            }
             let mut stmt = self
                 .conn
                 .prepare(&bound.sql)
@@ -2785,6 +3150,26 @@ impl Session {
                 res
             } else {
                 self.acquire_write_logical_locks_and_check_snapshot(bound, &sqlite_params)?;
+                if let Some((oid, phys)) = self.can_stage_tx_write(bound) {
+                    let count_affected = self.try_count_staged_affected(&phys, bound, &sqlite_params)?;
+                    self.tx_staged_ops.push(StagedTxOp::Write(StagedWrite {
+                        target_oid: oid,
+                        bound: bound.clone(),
+                        params: sqlite_params,
+                    }));
+                    self.tx_has_writes = true;
+                    self.rowcount = count_affected as i32;
+                    if !self.nocount {
+                        outputs.push(ExecOutput::RowCount {
+                            count: count_affected as u64,
+                            is_select: false,
+                        });
+                    }
+                    return Ok(());
+                }
+                if self.trancount > 0 && !self.tx_sqlite_active {
+                    self.materialize_tx_to_sqlite()?;
+                }
                 let mut exec_res = if self.trancount > 0
                     && !self.tx_has_writes
                     && self.isolation_level != IsolationLevel::Snapshot
@@ -2809,6 +3194,7 @@ impl Session {
                     let _ = self.conn.execute_batch("ROLLBACK;");
                     retry_busy(|| self.conn.execute_batch("BEGIN IMMEDIATE;"))
                         .map_err(|e| self.map_sqlite_err(e))?;
+                    self.tx_sqlite_active = true;
                     exec_res = retry_busy(|| {
                         self.conn
                             .execute(&bound.sql, rusqlite::params_from_iter(sqlite_params.iter()))
@@ -6083,6 +6469,589 @@ impl Session {
         }
         Ok(())
     }
+
+    fn materialize_tx_to_sqlite(&mut self) -> Result<(), SqlError> {
+        if self.tx_sqlite_active {
+            return Ok(());
+        }
+        let ops = std::mem::take(&mut self.tx_staged_ops);
+        retry_busy(|| self.conn.execute_batch("BEGIN IMMEDIATE;"))
+            .map_err(|e| self.map_sqlite_err(e))?;
+        self.tx_sqlite_active = true;
+        for op in ops {
+            match op {
+                StagedTxOp::Savepoint(name) => {
+                    let escaped = name.replace('"', "\"\"");
+                    self.conn
+                        .execute_batch(&format!("SAVEPOINT \"{escaped}\""))
+                        .map_err(|e| self.map_sqlite_err(e))?;
+                }
+                StagedTxOp::Write(w) => {
+                    self.conn
+                        .execute_batch("SAVEPOINT __stage_step")
+                        .map_err(|e| self.map_sqlite_err(e))?;
+                    let res = retry_busy(|| {
+                        self.conn
+                            .execute(&w.bound.sql, rusqlite::params_from_iter(w.params.iter()))
+                    });
+                    match res {
+                        Ok(_) => {
+                            let _ = self.conn.execute_batch("RELEASE SAVEPOINT __stage_step");
+                        }
+                        Err(e) => {
+                            let _ = self
+                                .conn
+                                .execute_batch("ROLLBACK TO SAVEPOINT __stage_step; RELEASE SAVEPOINT __stage_step");
+                            return Err(self.map_sqlite_err_for_write(e, &w.bound));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn can_stage_tx_write(&self, bound: &pockettsql_binder::BoundWrite) -> Option<(i64, String)> {
+        if self.trancount <= 0
+            || self.tx_sqlite_active
+            || self.trigger_depth > 0
+            || !bound.output_columns.is_empty()
+            || bound.track_identity
+            || bound.sql.contains(" RETURNING ")
+            || !self.attached_dbs.borrow().is_empty()
+            || bound.sql.contains("\"__temp_")
+            || bound.sql.contains("\"#")
+            || bound.sql.contains("\"__db_")
+        {
+            return None;
+        }
+        let oid = self.current_dml_target_oid?;
+        let phys: String = self
+            .conn
+            .query_row(
+                "SELECT physical_name FROM __sys_tables WHERE object_id = ?1 LIMIT 1",
+                params![oid],
+                |r| r.get(0),
+            )
+            .ok()?;
+        if phys.contains("__temp_") {
+            return None;
+        }
+        if !find_triggers_for_table(&self.conn, oid).ok()?.is_empty() {
+            return None;
+        }
+        let has_sqlite_trig: bool = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND tbl_name = ?1 LIMIT 1",
+                params![&phys],
+                |_| Ok(true),
+            )
+            .unwrap_or(false);
+        if has_sqlite_trig {
+            return None;
+        }
+        let has_fk = {
+            let mut st = self
+                .conn
+                .prepare(&format!("PRAGMA foreign_key_list({})", sqlite_ident(&phys)))
+                .ok()?;
+            st.query([]).ok()?.next().ok()?.is_some()
+        };
+        if has_fk || contains_subquery_select(&bound.sql) {
+            return None;
+        }
+        let is_insert = bound.sql.starts_with("INSERT INTO ");
+        let is_update = bound.sql.starts_with("UPDATE ");
+        let is_delete = bound.sql.starts_with("DELETE FROM ");
+        if !is_insert && !is_update && !is_delete {
+            return None;
+        }
+        if is_insert
+            && (find_top_level_keyword_outside_quotes(&bound.sql, " VALUES ").is_none()
+                || find_top_level_keyword_outside_quotes(&bound.sql, " ON CONFLICT ").is_some()
+                || bound.sql.starts_with("INSERT OR "))
+        {
+            return None;
+        }
+        if is_update && find_top_level_keyword_outside_quotes(&bound.sql, " FROM ").is_some() {
+            return None;
+        }
+        // If this same transaction already staged writes against the same table and this
+        // write is an UPDATE/DELETE, materialize first so predicates observe uncommitted rows.
+        if (is_update || is_delete)
+            && self
+                .tx_staged_ops
+                .iter()
+                .any(|op| matches!(op, StagedTxOp::Write(w) if w.target_oid == oid))
+        {
+            return None;
+        }
+        Some((oid, phys))
+    }
+
+    fn try_count_staged_affected(
+        &self,
+        phys: &str,
+        bound: &pockettsql_binder::BoundWrite,
+        sqlite_params: &[rusqlite::types::Value],
+    ) -> Result<usize, SqlError> {
+        if bound.sql.starts_with("INSERT INTO ") {
+            if let Some(v_idx) = find_top_level_keyword_outside_quotes(&bound.sql, " VALUES ") {
+                return Ok(count_insert_values_tuples(&bound.sql[v_idx + 8..]));
+            }
+            return Ok(1);
+        }
+        if let Some(where_idx) = find_top_level_keyword_outside_quotes(&bound.sql, " WHERE ") {
+            let where_part = &bound.sql[where_idx..];
+            let (rewritten_where, probe_params) =
+                remap_sqlite_numbered_params(where_part, sqlite_params);
+            let count_sql = format!(
+                "SELECT COUNT(*) FROM {}{}",
+                sqlite_table_ref(phys),
+                rewritten_where
+            );
+            let cnt: i64 = self
+                .conn
+                .query_row(
+                    &count_sql,
+                    rusqlite::params_from_iter(probe_params.iter()),
+                    |r| r.get(0),
+                )
+                .map_err(|e| self.map_sqlite_err(e))?;
+            Ok(cnt.max(0) as usize)
+        } else {
+            let count_sql = format!("SELECT COUNT(*) FROM {}", sqlite_table_ref(phys));
+            let cnt: i64 = self
+                .conn
+                .query_row(&count_sql, [], |r| r.get(0))
+                .map_err(|e| self.map_sqlite_err(e))?;
+            Ok(cnt.max(0) as usize)
+        }
+    }
+}
+
+fn find_top_level_keyword_outside_quotes(sql: &str, kw_upper: &str) -> Option<usize> {
+    let bytes = sql.as_bytes();
+    let kw_bytes = kw_upper.as_bytes();
+    if bytes.len() < kw_bytes.len() {
+        return None;
+    }
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut depth = 0i32;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'"' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                    i += 2;
+                    continue;
+                }
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' => {
+                in_single = true;
+                i += 1;
+                continue;
+            }
+            b'"' => {
+                in_double = true;
+                i += 1;
+                continue;
+            }
+            b'(' => depth += 1,
+            b')' => depth = (depth - 1).max(0),
+            _ => {}
+        }
+        if depth == 0
+            && i + kw_bytes.len() <= bytes.len()
+            && sql[i..i + kw_bytes.len()].eq_ignore_ascii_case(kw_upper)
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn contains_subquery_select(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'"' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                    i += 2;
+                    continue;
+                }
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\'' {
+            in_single = true;
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_double = true;
+            i += 1;
+            continue;
+        }
+        if i + 6 <= bytes.len() && sql[i..i + 6].eq_ignore_ascii_case("SELECT") {
+            let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            let next_ok = i + 6 == bytes.len() || !bytes[i + 6].is_ascii_alphanumeric();
+            if prev_ok && next_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn count_insert_values_tuples(values_tail: &str) -> usize {
+    let bytes = values_tail.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut depth = 0i32;
+    let mut tuples = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'"' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                    i += 2;
+                    continue;
+                }
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' => in_single = true,
+            b'"' => in_double = true,
+            b'(' => {
+                if depth == 0 {
+                    tuples += 1;
+                }
+                depth += 1;
+            }
+            b')' => depth = (depth - 1).max(0),
+            b';' if depth == 0 => break,
+            _ => {}
+        }
+        i += 1;
+    }
+    tuples.max(1)
+}
+
+impl Session {
+    fn explain_sqlite_plan(&self, sqlite_sql: &str) -> Vec<String> {
+        let eqp_sql = format!("EXPLAIN QUERY PLAN {sqlite_sql}");
+        let mut details = Vec::new();
+        if let Ok(mut stmt) = self.conn.prepare(&eqp_sql)
+            && let Ok(mut rows) = stmt.query([])
+        {
+            while let Ok(Some(r)) = rows.next() {
+                if let Ok(d) = r.get::<_, String>(3) {
+                    details.push(d);
+                }
+            }
+        }
+        if details.is_empty() {
+            details.push("CONSTANT ROW".to_string());
+        }
+        details
+    }
+
+    fn format_showplan_xml(&self, stmt_text: &str, details: &[String]) -> String {
+        let escaped_stmt = xml_escape_attr(stmt_text);
+        let mut ops_xml = String::new();
+        for (idx, detail) in details.iter().enumerate() {
+            let phys_op = if detail.contains("USING INDEX") || detail.contains("USING COVERING INDEX") {
+                "Index Seek"
+            } else if detail.starts_with("SEARCH") {
+                "Clustered Index Seek"
+            } else if detail.starts_with("SCAN") {
+                "Table Scan"
+            } else if detail.contains("TEMP B-TREE") {
+                "Sort"
+            } else {
+                "Compute Scalar"
+            };
+            let escaped_detail = xml_escape_attr(detail);
+            ops_xml.push_str(&format!(
+                "<RelOp NodeId=\"{idx}\" PhysicalOp=\"{phys_op}\" LogicalOp=\"{phys_op}\" EstimateRows=\"1\" Parallel=\"0\" EstimatedTotalSubtreeCost=\"0.001\" TableCardinality=\"1\"><OutputList/><Warnings><PlanAffectingConvert Expression=\"{escaped_detail}\"/></Warnings></RelOp>"
+            ));
+        }
+        format!(
+            "<ShowPlanXML xmlns=\"http://schemas.microsoft.com/sqlserver/2004/07/showplan\" Version=\"1.5\" Build=\"16.0.1000.6\"><BatchSequence><Batch><Statements><StmtSimple StatementText=\"{escaped_stmt}\" StatementId=\"1\" StatementCompId=\"1\" StatementType=\"SELECT\"><QueryPlan CachedPlanSize=\"16\" CompileTime=\"1\" CompileCPU=\"1\">{ops_xml}</QueryPlan></StmtSimple></Statements></Batch></BatchSequence></ShowPlanXML>"
+        )
+    }
+
+    fn emit_showplan(
+        &mut self,
+        sqlite_sql: &str,
+        outputs: &mut Vec<ExecOutput>,
+    ) -> Result<FlowSignal, SqlError> {
+        let details = self.explain_sqlite_plan(sqlite_sql);
+        if self.showplan_xml {
+            let xml = self.format_showplan_xml(sqlite_sql, &details);
+            outputs.push(ExecOutput::ResultSet(ResultSet {
+                columns: vec![ColumnMeta::new(
+                    "Microsoft SQL Server 2005 XML Showplan",
+                    SqlType::NVarChar(None),
+                    true,
+                    false,
+                )],
+                rows: vec![vec![SqlValue::String(xml)]],
+            }));
+            self.rowcount = 1;
+        } else {
+            let mut rows = vec![vec![SqlValue::String(sqlite_sql.to_string())]];
+            for d in details {
+                rows.push(vec![SqlValue::String(format!("  |--{d}"))]);
+            }
+            self.rowcount = rows.len() as i32;
+            outputs.push(ExecOutput::ResultSet(ResultSet {
+                columns: vec![ColumnMeta::new("StmtText", SqlType::NVarChar(None), true, false)],
+                rows,
+            }));
+        }
+        if !self.nocount {
+            outputs.push(ExecOutput::RowCount {
+                count: self.rowcount as u64,
+                is_select: true,
+            });
+        }
+        Ok(FlowSignal::None)
+    }
+
+    fn emit_stats_io(&self, table: &str, rows: u64, outputs: &mut Vec<ExecOutput>) {
+        let logical_reads = (rows.max(1)).div_ceil(8);
+        outputs.push(ExecOutput::Message(format!(
+            "Table '{table}'. Scan count 1, logical reads {logical_reads}, physical reads 0, page server reads 0, read-ahead reads 0, lob logical reads 0, lob physical reads 0, lob page server reads 0, lob read-ahead reads 0."
+        )));
+    }
+
+    fn record_query_store(
+        &self,
+        sql: &str,
+        batches: &[Batch],
+        elapsed_us: u64,
+    ) -> Result<(), SqlError> {
+        let sql_upper = sql.to_ascii_uppercase();
+        if sql_upper.contains("QUERY_STORE") || sql_upper.contains("__SYS_") {
+            return Ok(());
+        }
+        let mut target_stmt: Option<&Stmt> = None;
+        for b in batches {
+            for s in &b.statements {
+                if matches!(
+                    s,
+                    Stmt::Select(_) | Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_)
+                ) {
+                    target_stmt = Some(s);
+                    break;
+                }
+            }
+            if target_stmt.is_some() {
+                break;
+            }
+        }
+        let Some(st) = target_stmt else {
+            return Ok(());
+        };
+        let bound_sql = match st {
+            Stmt::Select(s) => bind_select(s, &self.conn, self).map(|b| b.sql).ok(),
+            Stmt::Insert(i) => bind_insert(i, &self.conn, self).map(|b| b.sql).ok(),
+            Stmt::Update(u) => bind_update(u, &self.conn, self).map(|b| b.sql).ok(),
+            Stmt::Delete(d) => bind_delete(d, &self.conn, self).map(|b| b.sql).ok(),
+            _ => None,
+        };
+        let plan_xml = match bound_sql.as_deref() {
+            Some(bsql) => {
+                let details = self.explain_sqlite_plan(bsql);
+                self.format_showplan_xml(sql, &details)
+            }
+            None => self.format_showplan_xml(sql, &[String::from("PLAN CACHED")]),
+        };
+        let now = chrono::Utc::now()
+            .naive_utc()
+            .format("%Y-%m-%d %H:%M:%S%.3f")
+            .to_string();
+        let trimmed = sql.trim();
+        self.conn
+            .execute(
+                "INSERT OR IGNORE INTO __sys_query_store_query_text (query_sql_text) VALUES (?1)",
+                params![trimmed],
+            )
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        let text_id: i64 = self
+            .conn
+            .query_row(
+                "SELECT query_text_id FROM __sys_query_store_query_text WHERE query_sql_text = ?1",
+                params![trimmed],
+                |r| r.get(0),
+            )
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        let qid_opt: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT query_id FROM __sys_query_store_query WHERE query_text_id = ?1 LIMIT 1",
+                params![text_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        let query_id = match qid_opt {
+            Some(id) => {
+                let _ = self.conn.execute(
+                    "UPDATE __sys_query_store_query SET last_execution_time = ?1 WHERE query_id = ?2",
+                    params![now, id],
+                );
+                id
+            }
+            None => {
+                self.conn
+                    .execute(
+                        "INSERT INTO __sys_query_store_query (query_text_id, object_id, count_compiles, last_execution_time) VALUES (?1, 0, 1, ?2)",
+                        params![text_id, now],
+                    )
+                    .map_err(|e| SqlError::internal(e.to_string()))?;
+                self.conn.last_insert_rowid()
+            }
+        };
+        let pid_opt: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT plan_id FROM __sys_query_store_plan WHERE query_id = ?1 LIMIT 1",
+                params![query_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        let plan_id = match pid_opt {
+            Some(pid) => {
+                let _ = self.conn.execute(
+                    "UPDATE __sys_query_store_plan SET query_plan = ?1, last_execution_time = ?2 WHERE plan_id = ?3",
+                    params![plan_xml, now, pid],
+                );
+                pid
+            }
+            None => {
+                self.conn
+                    .execute(
+                        "INSERT INTO __sys_query_store_plan (query_id, query_plan, is_forced_plan, last_execution_time) VALUES (?1, ?2, 0, ?3)",
+                        params![query_id, plan_xml, now],
+                    )
+                    .map_err(|e| SqlError::internal(e.to_string()))?;
+                self.conn.last_insert_rowid()
+            }
+        };
+        let reads = ((self.rowcount.max(1) as u64).div_ceil(8)) as f64;
+        let dur_f = elapsed_us as f64;
+        let cur_stats: Option<(i64, i64, f64, f64)> = self
+            .conn
+            .query_row(
+                "SELECT runtime_stats_id, count_executions, avg_duration, avg_logical_io_reads FROM __sys_query_store_runtime_stats WHERE plan_id = ?1 LIMIT 1",
+                params![plan_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        match cur_stats {
+            Some((rs_id, cnt, avg_d, avg_r)) => {
+                let new_cnt = cnt + 1;
+                let new_avg_d = (avg_d * cnt as f64 + dur_f) / new_cnt as f64;
+                let new_avg_r = (avg_r * cnt as f64 + reads) / new_cnt as f64;
+                let _ = self.conn.execute(
+                    "UPDATE __sys_query_store_runtime_stats SET count_executions = ?1, avg_duration = ?2, last_duration = ?3, avg_logical_io_reads = ?4, last_execution_time = ?5 WHERE runtime_stats_id = ?6",
+                    params![new_cnt, new_avg_d, dur_f, new_avg_r, now, rs_id],
+                );
+            }
+            None => {
+                self.conn
+                    .execute(
+                        "INSERT INTO __sys_query_store_runtime_stats (plan_id, count_executions, avg_duration, last_duration, avg_logical_io_reads, last_execution_time) VALUES (?1, 1, ?2, ?2, ?3, ?4)",
+                        params![plan_id, dur_f, reads, now],
+                    )
+                    .map_err(|e| SqlError::internal(e.to_string()))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn first_select_table_name(sel: &SelectStmt) -> &str {
+    if let SetExpr::Query(q) = &sel.body
+        && let Some(tr) = q.from.first()
+        && let TableFactor::Table { name, .. } = &tr.factor
+    {
+        return name.table_name();
+    }
+    "Worktable"
+}
+
+fn xml_escape_attr(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 fn remap_sqlite_numbered_params(
@@ -6737,6 +7706,74 @@ impl Session {
         temps: &mut Vec<String>,
     ) -> Result<(TableFactor, bool), SqlError> {
         match tf {
+            TableFactor::Table { name, alias, .. } if name.parts.len() == 4 => {
+                let server = &name.parts[0];
+                let remote_db = &name.parts[1];
+                let remote_schema = &name.parts[2];
+                let remote_table = &name.parts[3];
+                let cfg = self.instance.get_linked_server(server)?.ok_or_else(|| {
+                    SqlError::new(
+                        7202,
+                        11,
+                        2,
+                        format!("Could not find server '{server}' in sys.servers."),
+                    )
+                })?;
+                let client = self.instance.linked_server_client().ok_or_else(|| {
+                    SqlError::internal("No LinkedServerClient configured on server instance.")
+                })?;
+                let esc = |s: &str| format!("[{}]", s.replace(']', "]]"));
+                let remote_sql = format!(
+                    "SELECT * FROM {}.{}.{};",
+                    esc(remote_db),
+                    esc(remote_schema),
+                    esc(remote_table)
+                );
+                let rs = client.execute_query(&cfg, &remote_sql)?;
+                let col_defs: Vec<ColumnDef> = rs
+                    .columns
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, c)| ColumnDef {
+                        name: if c.name.is_empty() {
+                            format!("col_{}", idx + 1)
+                        } else {
+                            c.name.clone()
+                        },
+                        sql_type: c.sql_type.clone(),
+                        nullable: Some(c.nullable),
+                        identity: None,
+                        default: None,
+                        is_primary_key: false,
+                        is_unique: false,
+                        references: None,
+                        collation: None,
+                        computed_expr: None,
+                        persisted: false,
+                        check_expr: None,
+                        is_row_start: false,
+                        is_row_end: false,
+                        masking_function: None,
+                        encrypted_with: None,
+                    })
+                    .collect();
+                self.temp_counter += 1;
+                let tmp_name = format!("#__linked_{}", self.temp_counter);
+                self.create_temp_table(&tmp_name, &col_defs, &[], false)?;
+                let col_names: Vec<String> = col_defs.iter().map(|c| c.name.clone()).collect();
+                let meta = self.resolve_user_table(&ObjectName::single(&tmp_name))?;
+                self.insert_rows_into_physical(&meta.physical_name, &col_names, &rs.rows)?;
+                temps.push(tmp_name.clone());
+                Ok((
+                    TableFactor::Table {
+                        name: ObjectName::single(tmp_name),
+                        system_time: None,
+                        hints: Vec::new(),
+                        alias: alias.clone().or_else(|| Some(remote_table.clone())),
+                    },
+                    true,
+                ))
+            }
             TableFactor::TableFunction { name, args, alias, .. } => {
                 let schema = name.schema_name().unwrap_or("dbo");
                 let tbl = name.table_name();
@@ -7191,7 +8228,8 @@ fn stmt_contains_write(stmt: &Stmt) -> bool {
         | Stmt::ExecuteAsUser(_)
         | Stmt::Revert
         | Stmt::XmlModifyVar { .. }
-        | Stmt::BackupDatabase { .. } => false,
+        | Stmt::BackupDatabase { .. }
+        | Stmt::BackupLog { .. } => false,
         Stmt::Exec(ex) => {
             let p = ex.proc_name.table_name().to_ascii_uppercase();
             !matches!(

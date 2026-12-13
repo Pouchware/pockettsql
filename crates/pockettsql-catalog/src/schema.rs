@@ -162,6 +162,17 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
             compatibility_level INTEGER NOT NULL DEFAULT 160
         );
 
+        CREATE TABLE IF NOT EXISTS __sys_servers_cache (
+            server_id INTEGER PRIMARY KEY,
+            name TEXT NOT NULL UNIQUE COLLATE SQL_Latin1_General_CP1_CI_AS,
+            product TEXT NOT NULL DEFAULT '',
+            provider TEXT NOT NULL DEFAULT 'SQLNCLI',
+            data_source TEXT NULL,
+            catalog TEXT NULL,
+            is_linked INTEGER NOT NULL DEFAULT 0,
+            is_data_access_enabled INTEGER NOT NULL DEFAULT 1
+        );
+
         CREATE TABLE IF NOT EXISTS __sys_modules (
             object_id INTEGER PRIMARY KEY AUTOINCREMENT,
             schema_id INTEGER NOT NULL,
@@ -488,6 +499,42 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
             is_enabled INTEGER NOT NULL DEFAULT 1,
             UNIQUE(schema_id, name)
         );
+
+        CREATE TABLE IF NOT EXISTS __sys_query_store_query_text (
+            query_text_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            query_sql_text TEXT NOT NULL UNIQUE
+        );
+
+        CREATE TABLE IF NOT EXISTS __sys_query_store_query (
+            query_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            query_text_id INTEGER NOT NULL,
+            object_id INTEGER NOT NULL DEFAULT 0,
+            count_compiles INTEGER NOT NULL DEFAULT 1,
+            last_execution_time TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS __sys_query_store_plan (
+            plan_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            query_id INTEGER NOT NULL,
+            query_plan TEXT NOT NULL,
+            is_forced_plan INTEGER NOT NULL DEFAULT 0,
+            last_execution_time TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS __sys_query_store_runtime_stats (
+            runtime_stats_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            plan_id INTEGER NOT NULL,
+            count_executions INTEGER NOT NULL DEFAULT 1,
+            avg_duration REAL NOT NULL DEFAULT 0,
+            last_duration REAL NOT NULL DEFAULT 0,
+            avg_logical_io_reads REAL NOT NULL DEFAULT 0,
+            last_execution_time TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS __sys_cdc_lsn_time_mapping (
+            lsn BLOB PRIMARY KEY,
+            created_at_utc_ms INTEGER NOT NULL
+        );
         "#,
         )
         .map_err(|e| SqlError::internal(format!("Failed to initialize catalog tables: {e}")))?;
@@ -538,6 +585,22 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
         );
         let _ = conn.execute(
             "ALTER TABLE __sys_columns ADD COLUMN column_encryption_key_id INTEGER NULL",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE __sys_ct_state ADD COLUMN retention_minutes INTEGER NOT NULL DEFAULT 2880",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE __sys_ct_state ADD COLUMN auto_cleanup INTEGER NOT NULL DEFAULT 1",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE __sys_ct_changes ADD COLUMN created_at_utc_ms INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE __sys_cdc_state ADD COLUMN retention_minutes INTEGER NOT NULL DEFAULT 4320",
             [],
         );
 
@@ -1215,6 +1278,11 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
         CREATE VIEW __view_sys_server_principals AS
         SELECT 'sa' AS name, 1 AS principal_id, 'S' AS type, 'SQL_LOGIN' AS type_desc, 0 AS is_disabled, 'master' AS default_database_name;
 
+        DROP VIEW IF EXISTS __view_sys_servers;
+        CREATE VIEW __view_sys_servers AS
+        SELECT server_id, name, product, provider, data_source, catalog, is_linked, is_data_access_enabled
+        FROM __sys_servers_cache;
+
         DROP VIEW IF EXISTS __view_sys_sysprocesses;
         CREATE VIEW __view_sys_sysprocesses AS
         SELECT 51 AS spid, 0 AS blocked, 1 AS dbid, tsql_original_login() AS loginame, 'sleeping' AS status, 'SELECT' AS cmd, tsql_db_name() AS db_name;
@@ -1312,6 +1380,26 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
         CREATE VIEW __view_sys_column_encryption_key_values AS
         SELECT column_encryption_key_id, column_master_key_id, encrypted_value, encryption_algorithm_name
         FROM __sys_column_encryption_key_values;
+
+        DROP VIEW IF EXISTS __view_sys_query_store_query_text;
+        CREATE VIEW __view_sys_query_store_query_text AS
+        SELECT query_text_id, query_sql_text
+        FROM __sys_query_store_query_text;
+
+        DROP VIEW IF EXISTS __view_sys_query_store_query;
+        CREATE VIEW __view_sys_query_store_query AS
+        SELECT query_id, query_text_id, object_id, count_compiles, last_execution_time
+        FROM __sys_query_store_query;
+
+        DROP VIEW IF EXISTS __view_sys_query_store_plan;
+        CREATE VIEW __view_sys_query_store_plan AS
+        SELECT plan_id, query_id, query_plan, is_forced_plan, last_execution_time
+        FROM __sys_query_store_plan;
+
+        DROP VIEW IF EXISTS __view_sys_query_store_runtime_stats;
+        CREATE VIEW __view_sys_query_store_runtime_stats AS
+        SELECT runtime_stats_id, plan_id, count_executions, avg_duration, last_duration, avg_logical_io_reads, last_execution_time
+        FROM __sys_query_store_runtime_stats;
         "#,
         )
         .map_err(|e| SqlError::internal(format!("Failed to initialize catalog: {e}")))?;
@@ -1392,6 +1480,34 @@ pub fn sync_databases_cache(
             conn.execute(
                 "INSERT INTO __sys_databases_cache (database_id, name, create_date, compatibility_level) VALUES (?1, ?2, ?3, ?4)",
                 params![id, name, created, compat],
+            )
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        }
+        Ok(())
+    })();
+    match res {
+        Ok(()) => conn
+            .execute_batch("COMMIT;")
+            .map_err(|e| SqlError::internal(e.to_string())),
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(e)
+        }
+    }
+}
+
+pub type ServerCacheRow = (i64, String, String, String, String, Option<String>, bool);
+
+pub fn sync_servers_cache(conn: &Connection, servers: &[ServerCacheRow]) -> Result<(), SqlError> {
+    conn.execute_batch("BEGIN IMMEDIATE;")
+        .map_err(|e| SqlError::internal(e.to_string()))?;
+    let res = (|| -> Result<(), SqlError> {
+        conn.execute("DELETE FROM __sys_servers_cache", [])
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        for (id, name, product, provider, data_source, catalog, is_linked) in servers {
+            conn.execute(
+                "INSERT INTO __sys_servers_cache (server_id, name, product, provider, data_source, catalog, is_linked, is_data_access_enabled) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1)",
+                params![id, name, product, provider, data_source, catalog, if *is_linked { 1i64 } else { 0i64 }],
             )
             .map_err(|e| SqlError::internal(e.to_string()))?;
         }
@@ -3144,6 +3260,58 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
                 sys_col(2, "column_master_key_id", SqlType::Int, false),
                 sys_col(3, "encrypted_value", SqlType::VarBinary(Some(8000)), false),
                 sys_col(4, "encryption_algorithm_name", SqlType::NVarChar(Some(128)), false),
+            ],
+        )),
+        ("SYS", "QUERY_STORE_QUERY_TEXT") => Some((
+            "__view_sys_query_store_query_text",
+            vec![
+                sys_col(1, "query_text_id", SqlType::BigInt, false),
+                sys_col(2, "query_sql_text", SqlType::NVarChar(None), false),
+            ],
+        )),
+        ("SYS", "QUERY_STORE_QUERY") => Some((
+            "__view_sys_query_store_query",
+            vec![
+                sys_col(1, "query_id", SqlType::BigInt, false),
+                sys_col(2, "query_text_id", SqlType::BigInt, false),
+                sys_col(3, "object_id", SqlType::Int, false),
+                sys_col(4, "count_compiles", SqlType::BigInt, false),
+                sys_col(5, "last_execution_time", SqlType::DateTime2(7), false),
+            ],
+        )),
+        ("SYS", "QUERY_STORE_PLAN") => Some((
+            "__view_sys_query_store_plan",
+            vec![
+                sys_col(1, "plan_id", SqlType::BigInt, false),
+                sys_col(2, "query_id", SqlType::BigInt, false),
+                sys_col(3, "query_plan", SqlType::NVarChar(None), false),
+                sys_col(4, "is_forced_plan", SqlType::Bit, false),
+                sys_col(5, "last_execution_time", SqlType::DateTime2(7), false),
+            ],
+        )),
+        ("SYS", "QUERY_STORE_RUNTIME_STATS") => Some((
+            "__view_sys_query_store_runtime_stats",
+            vec![
+                sys_col(1, "runtime_stats_id", SqlType::BigInt, false),
+                sys_col(2, "plan_id", SqlType::BigInt, false),
+                sys_col(3, "count_executions", SqlType::BigInt, false),
+                sys_col(4, "avg_duration", SqlType::Float, false),
+                sys_col(5, "last_duration", SqlType::Float, false),
+                sys_col(6, "avg_logical_io_reads", SqlType::Float, false),
+                sys_col(7, "last_execution_time", SqlType::DateTime2(7), false),
+            ],
+        )),
+        ("SYS", "SERVERS") => Some((
+            "__view_sys_servers",
+            vec![
+                sys_col(1, "server_id", SqlType::Int, false),
+                sys_col(2, "name", SqlType::NVarChar(Some(128)), false),
+                sys_col(3, "product", SqlType::NVarChar(Some(128)), false),
+                sys_col(4, "provider", SqlType::NVarChar(Some(128)), false),
+                sys_col(5, "data_source", SqlType::NVarChar(Some(4000)), true),
+                sys_col(6, "catalog", SqlType::NVarChar(Some(128)), true),
+                sys_col(7, "is_linked", SqlType::Bit, false),
+                sys_col(8, "is_data_access_enabled", SqlType::Bit, false),
             ],
         )),
         _ => None,

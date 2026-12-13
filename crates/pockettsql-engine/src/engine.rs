@@ -331,6 +331,23 @@ impl Engine {
                 executed += 1;
             }
         }
+        // Periodic Change Tracking & CDC retention cleanup across all online user databases.
+        if let Ok(dbs) = self.instance.list_databases() {
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            for (_, db_name, _, _) in dbs {
+                if matches!(
+                    db_name.to_ascii_lowercase().as_str(),
+                    "master" | "tempdb" | "model" | "msdb"
+                ) || self.instance.is_database_restoring(&db_name)
+                {
+                    continue;
+                }
+                let db_rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(&db_name, "sa")));
+                if let Ok((_, db_conn)) = self.instance.open_database_connection(&db_name, db_rt) {
+                    let _ = pockettsql_catalog::prune_expired_retention(&db_conn, now_ms);
+                }
+            }
+        }
         Ok(executed)
     }
 

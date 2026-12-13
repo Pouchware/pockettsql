@@ -373,7 +373,7 @@ fn execute_merge_inner(
 type MaterializedSource = (String, Vec<ColumnMeta>, Vec<Vec<SqlValue>>);
 
 fn materialize_merge_source(
-    sess: &Session,
+    sess: &mut Session,
     factor: &TableFactor,
 ) -> Result<MaterializedSource, SqlError> {
     let alias = match factor {

@@ -319,3 +319,102 @@ async fn deadlock_1205_lock_timeout_1222_and_snapshot_isolation() {
     .await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_multi_writer_long_transactions_disjoint_rows_no_busy() {
+    let dir = std::env::temp_dir().join(format!("pockettsql_multiwriter_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let (addr, _, handle) = start_server_with_shutdown(
+        ServerOptions {
+            addr: "127.0.0.1:0".parse().unwrap(),
+            storage: ServerStorage::Directory(dir.clone()),
+            sa_password: Some("ArchPass!2026".into()),
+            wal_checkpoint_interval: None,
+            ..Default::default()
+        },
+        shutdown_rx,
+    )
+    .await
+    .unwrap();
+
+    let mut admin = tds_connect_plain(addr, "master").await;
+    let setup = exec_sql(
+        &mut admin,
+        "CREATE DATABASE MwDb; GO USE MwDb;
+         CREATE TABLE dbo.Accounts (Id INT PRIMARY KEY, Bal INT NOT NULL);
+         INSERT INTO dbo.Accounts VALUES (1, 100), (2, 200);",
+    )
+    .await;
+    assert!(extract_errors(&setup).is_empty(), "{:?}", extract_errors(&setup));
+
+    // Two concurrent long transactions updating disjoint rows in the same table
+    // hold open transactions across a barrier + 150ms sleep without SQLITE_BUSY.
+    let mut s1 = tds_connect_plain(addr, "MwDb").await;
+    let mut s2 = tds_connect_plain(addr, "MwDb").await;
+
+    let open_barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let ob1 = Arc::clone(&open_barrier);
+    let ob2 = Arc::clone(&open_barrier);
+
+    let t1 = tokio::spawn(async move {
+        let r1 = exec_sql(&mut s1, "BEGIN TRAN; UPDATE dbo.Accounts SET Bal = 111 WHERE Id = 1;").await;
+        assert!(extract_errors(&r1).is_empty(), "s1 update err: {:?}", extract_errors(&r1));
+        ob1.wait().await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let rc = exec_sql(&mut s1, "COMMIT;").await;
+        assert!(extract_errors(&rc).is_empty(), "s1 commit err: {:?}", extract_errors(&rc));
+    });
+    let t2 = tokio::spawn(async move {
+        let r2 = exec_sql(&mut s2, "BEGIN TRAN; UPDATE dbo.Accounts SET Bal = 222 WHERE Id = 2;").await;
+        assert!(extract_errors(&r2).is_empty(), "s2 update err: {:?}", extract_errors(&r2));
+        ob2.wait().await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let rc = exec_sql(&mut s2, "COMMIT;").await;
+        assert!(extract_errors(&rc).is_empty(), "s2 commit err: {:?}", extract_errors(&rc));
+    });
+
+    t1.await.unwrap();
+    t2.await.unwrap();
+
+    // Savepoint rollback inside a staged transaction also preserves only pre-savepoint writes.
+    let sp_resp = exec_sql(
+        &mut admin,
+        "BEGIN TRAN;
+         INSERT INTO dbo.Accounts VALUES (3, 300);
+         SAVE TRAN sp_mid;
+         INSERT INTO dbo.Accounts VALUES (4, 400);
+         ROLLBACK TRAN sp_mid;
+         COMMIT;",
+    )
+    .await;
+    assert!(extract_errors(&sp_resp).is_empty(), "sp err: {:?}", extract_errors(&sp_resp));
+
+    let verify = exec_sql(&mut admin, "SELECT Id, Bal FROM dbo.Accounts ORDER BY Id;").await;
+    assert!(extract_errors(&verify).is_empty(), "{:?}", extract_errors(&verify));
+    let raw_hex: Vec<u8> = verify;
+    // Check that 111 (0x6F), 222 (0xDE), 300 (0x012C) were committed and row 4 was rolled back.
+    assert!(
+        raw_hex.windows(4).any(|w| w == 111_i32.to_le_bytes()),
+        "expected Bal=111 committed"
+    );
+    assert!(
+        raw_hex.windows(4).any(|w| w == 222_i32.to_le_bytes()),
+        "expected Bal=222 committed"
+    );
+    assert!(
+        raw_hex.windows(4).any(|w| w == 300_i32.to_le_bytes()),
+        "expected Bal=300 committed"
+    );
+    assert!(
+        !raw_hex.windows(4).any(|w| w == 400_i32.to_le_bytes()),
+        "expected Bal=400 rolled back by SAVE TRAN"
+    );
+
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        let _ = shutdown_tx.send(true);
+        let _ = handle.await;
+    })
+    .await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

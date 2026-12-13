@@ -1647,4 +1647,104 @@ mod tests {
         assert_eq!(rs_ext.rows[1][1], SqlValue::String("KIND_TYPE".into()));
         assert_eq!(rs_ext.rows[2][1], SqlValue::String("TABLE".into()));
     }
+
+    #[test]
+    fn v050_sp_helptext_2_cursor_syscomments_raiserror_and_unicode() {
+        let inst = Instance::in_memory().unwrap();
+        let eng = Engine::new(inst);
+        let mut sess = eng.open_session("master", "sa").unwrap();
+        sess.execute_batch("CREATE DATABASE HelpTextDb; USE HelpTextDb;")
+            .unwrap();
+
+        // Create a sample procedure to inspect
+        sess.execute_batch(
+            "CREATE PROCEDURE dbo.usp_Demo @x INT AS BEGIN\r\nSELECT @x + 1;\r\nEND",
+        )
+        .unwrap();
+
+        // Create a scalar function without AS + using Turkish identifier & NBSP
+        sess.execute_batch(
+            "CREATE FUNCTION [dbo].[fn_NoAs](\u{00A0}@değer INT)\r\nRETURNS INT\r\nBEGIN\r\nRETURN @değer * 2;\r\nEND",
+        )
+        .unwrap();
+
+        let fn_rs = sess.execute_batch("SELECT dbo.fn_NoAs(21) AS DoubleVal;").unwrap();
+        let fn_val = fn_rs
+            .into_iter()
+            .find_map(|o| match o {
+                ExecOutput::ResultSet(rs) => Some(rs.rows[0][0].clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(fn_val, SqlValue::Int(42));
+
+        // Create a sp_helptext_2-style procedure exercising FOR READ ONLY, 'count'=..., syscomments/sysobjects, RAISERROR(..., -1, -1, ...)
+        sess.execute_batch(
+            r#"
+            CREATE OR ALTER PROCEDURE [dbo].[sp_helptext_2]
+                @objname nvarchar(776),
+                @columnname sysname = NULL
+            AS
+            SET NOCOUNT ON
+            DECLARE @objid int, @dbname sysname, @SyscomText nvarchar(max), @Line nvarchar(max), @LineId int
+            CREATE TABLE #CommentText (LineId int, Text nvarchar(max) collate database_default)
+            SELECT @dbname = PARSENAME(@objname, 3)
+            IF @dbname IS NULL SELECT @dbname = DB_NAME()
+            SELECT @objid = OBJECT_ID(@objname)
+            IF (@objid IS NULL)
+            BEGIN
+                RAISERROR(15009, -1, -1, @objname, @dbname)
+                RETURN (1)
+            END
+            IF ((SELECT 'count' = COUNT(*) FROM syscomments c, sysobjects o WHERE o.xtype NOT IN ('S', 'U') AND o.id = c.id AND o.id = @objid) = 0)
+            BEGIN
+                RAISERROR(15197, -1, -1, @objname)
+                RETURN (1)
+            END
+            DECLARE ms_crs_syscom CURSOR LOCAL
+            FOR SELECT text FROM syscomments WHERE id = @objid AND encrypted = 0
+                ORDER BY number, colid
+            FOR READ ONLY
+            SELECT @LineId = 1
+            OPEN ms_crs_syscom
+            FETCH NEXT FROM ms_crs_syscom INTO @SyscomText
+            WHILE @@FETCH_STATUS >= 0
+            BEGIN
+                INSERT #CommentText VALUES (@LineId, @SyscomText)
+                SELECT @LineId = @LineId + 1
+                FETCH NEXT FROM ms_crs_syscom INTO @SyscomText
+            END
+            CLOSE ms_crs_syscom
+            DEALLOCATE ms_crs_syscom
+            SELECT Text FROM #CommentText ORDER BY LineId
+            DROP TABLE #CommentText
+            RETURN (0)
+            "#,
+        )
+        .unwrap();
+
+        let out = sess
+            .execute_batch("EXEC dbo.sp_helptext_2 'dbo.usp_Demo';")
+            .unwrap();
+        let rs = out
+            .into_iter()
+            .find_map(|o| match o {
+                ExecOutput::ResultSet(r) => Some(r),
+                _ => None,
+            })
+            .expect("sp_helptext_2 resultset");
+        assert_eq!(rs.rows.len(), 1);
+        assert!(
+            rs.rows[0][0].to_display_string().contains("usp_Demo"),
+            "unexpected definition: {:?}",
+            rs.rows[0][0]
+        );
+
+        let err = sess
+            .execute_batch("EXEC dbo.sp_helptext_2 'dbo.MissingProc';")
+            .unwrap_err();
+        assert_eq!(err.number, 15009);
+        assert_eq!(err.severity, 16);
+        assert_eq!(err.state, 1);
+    }
 }

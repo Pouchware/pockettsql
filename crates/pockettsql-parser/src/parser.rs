@@ -1021,7 +1021,8 @@ impl<'a> Parser<'a> {
 
         let mut for_json = None;
         let mut for_xml = None;
-        if self.eat_kw("FOR") {
+        if self.check_kw("FOR") && (self.check_kw_at(1, "JSON") || self.check_kw_at(1, "XML")) {
+            self.advance();
             if self.eat_kw("JSON") {
                 let auto_mode = if self.eat_kw("AUTO") {
                     true
@@ -1434,16 +1435,25 @@ impl<'a> Parser<'a> {
             return Ok(SelectItem::Wildcard);
         }
 
-        // Check `alias = expr`
+        // Check `alias = expr` or `'alias' = expr`
         if matches!(
             self.peek(),
             Some(Token {
-                kind: TokenKind::Ident(_) | TokenKind::BracketIdent(_) | TokenKind::QuotedIdent(_),
+                kind: TokenKind::Ident(_)
+                    | TokenKind::BracketIdent(_)
+                    | TokenKind::QuotedIdent(_)
+                    | TokenKind::StringLit { .. },
                 ..
             })
         ) && matches!(self.peek_n(1), Some(Token { kind: TokenKind::Eq, .. }))
         {
-            let alias = self.parse_identifier()?;
+            let alias = match self.peek().map(|t| t.kind.clone()) {
+                Some(TokenKind::StringLit { value, .. }) => {
+                    self.advance();
+                    value
+                }
+                _ => self.parse_identifier()?,
+            };
             self.advance(); // =
             let expr = self.parse_expr()?;
             return Ok(SelectItem::Expr {
@@ -2742,6 +2752,11 @@ impl<'a> Parser<'a> {
                 };
                 self.expect_kw("TABLE")?;
                 let (columns, constraints, _) = self.parse_table_body()?;
+                if self.eat_kw("WITH") {
+                    while !self.check_kw("AS") && !self.check_kw("BEGIN") && !self.is_eof() {
+                        self.advance();
+                    }
+                }
                 let _ = self.eat_kw("AS");
                 let body = if self.check_kw("BEGIN") {
                     vec![self.parse_begin()?]
@@ -2756,7 +2771,16 @@ impl<'a> Parser<'a> {
                 }
             } else {
                 let return_type = self.parse_sql_type()?;
-                self.expect_kw("AS")?;
+                if self.eat_kw("WITH") {
+                    while !self.check_kw("AS")
+                        && !self.check_kw("BEGIN")
+                        && !self.check_kw("RETURN")
+                        && !self.is_eof()
+                    {
+                        self.advance();
+                    }
+                }
+                let _ = self.eat_kw("AS");
                 let body = if self.check_kw("BEGIN") {
                     vec![self.parse_begin()?]
                 } else {
@@ -4030,6 +4054,17 @@ impl<'a> Parser<'a> {
             }
             self.expect_kw("FOR")?;
             let query = Box::new(self.parse_select()?);
+            if self.eat_kw("FOR") {
+                if self.eat_kw("READ") {
+                    self.expect_kw("ONLY")?;
+                } else if self.eat_kw("UPDATE") {
+                    if self.eat_kw("OF") {
+                        let _ = self.parse_ident_list()?;
+                    }
+                } else {
+                    return Err(self.unexpected());
+                }
+            }
             return Ok(Stmt::DeclareCursor { name, query });
         }
         if matches!(self.peek(), Some(Token { kind: TokenKind::Var(_), .. }))

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -82,6 +83,14 @@ enum Command {
         #[arg(long, default_value_t = false)]
         strict_modules: bool,
 
+        /// Rename source database(s) into target database(s): SRC=DST (repeatable).
+        #[arg(long = "rename-db", value_name = "SRC=DST")]
+        rename_db: Vec<String>,
+
+        /// Skip copying row data for matching table(s) (schema.table or table, repeatable; schema/indexes/FKs still created).
+        #[arg(long = "exclude-table-data", value_name = "TABLE")]
+        exclude_table_data: Vec<String>,
+
         /// Output structured JSON report.
         #[arg(long, default_value_t = false)]
         json: bool,
@@ -142,8 +151,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             trust_server_cert,
             batch_size,
             strict_modules,
+            rename_db,
+            exclude_table_data,
             json,
         } => {
+            let mut rename_dbs = HashMap::new();
+            for entry in rename_db {
+                let Some((src, dst)) = entry.split_once('=') else {
+                    return Err(std::io::Error::other(format!(
+                        "Invalid --rename-db value '{entry}': expected SRC=DST"
+                    ))
+                    .into());
+                };
+                let src_t = src.trim();
+                let dst_t = dst.trim();
+                if src_t.is_empty() || dst_t.is_empty() {
+                    return Err(std::io::Error::other(format!(
+                        "Invalid --rename-db value '{entry}': both source and target names must be non-empty"
+                    ))
+                    .into());
+                }
+                rename_dbs.insert(src_t.to_string(), dst_t.to_string());
+            }
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
@@ -159,6 +188,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 trust_server_certificate: if trust_server_cert { Some(true) } else { None },
                 batch_size,
                 strict_modules,
+                rename_dbs,
+                exclude_table_data,
             };
             let rep = rt.block_on(migrate_live(&opts)).map_err(|e| {
                 std::io::Error::other(format!("Migration failed [{}]: {}", e.number, e.message))

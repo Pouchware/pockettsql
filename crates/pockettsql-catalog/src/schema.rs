@@ -1092,6 +1092,51 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
         CREATE VIEW __view_sys_sql_modules AS
         SELECT object_id, definition FROM __sys_modules;
 
+        DROP VIEW IF EXISTS __view_sys_syscomments;
+        CREATE VIEW __view_sys_syscomments AS
+        SELECT
+            m.object_id AS id,
+            1 AS number,
+            1 AS colid,
+            0 AS status,
+            NULL AS ctext,
+            2 AS texttype,
+            0 AS language,
+            0 AS encrypted,
+            0 AS compressed,
+            m.definition AS text
+        FROM __sys_modules m;
+
+        DROP VIEW IF EXISTS __view_sys_sysobjects;
+        CREATE VIEW __view_sys_sysobjects AS
+        SELECT
+            o.name AS name,
+            o.object_id AS id,
+            o.type AS xtype,
+            o.schema_id AS uid,
+            0 AS info,
+            0 AS status,
+            0 AS base_schema_ver,
+            0 AS replinfo,
+            o.parent_object_id AS parent_obj,
+            o.create_date AS crdate,
+            0 AS ftcatid,
+            0 AS schema_ver,
+            0 AS stats_schema_ver,
+            o.type AS type,
+            0 AS userstat,
+            0 AS sysstat,
+            0 AS indexdel,
+            o.create_date AS refdate,
+            0 AS version,
+            0 AS deltrig,
+            0 AS instrig,
+            0 AS updtrig,
+            0 AS seltrig,
+            0 AS category,
+            0 AS cache
+        FROM __view_sys_objects o;
+
         DROP VIEW IF EXISTS __view_sys_database_principals;
         CREATE VIEW __view_sys_database_principals AS
         SELECT name, principal_id, type, type_desc, default_schema_name, create_date, is_fixed_role
@@ -2890,6 +2935,51 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
             vec![
                 sys_col(1, "object_id", SqlType::Int, false),
                 sys_col(2, "definition", SqlType::NVarChar(None), true),
+            ],
+        )),
+        ("SYS", "SYSCOMMENTS") | ("DBO", "SYSCOMMENTS") => Some((
+            "__view_sys_syscomments",
+            vec![
+                sys_col(1, "id", SqlType::Int, false),
+                sys_col(2, "number", SqlType::SmallInt, false),
+                sys_col(3, "colid", SqlType::SmallInt, false),
+                sys_col(4, "status", SqlType::SmallInt, false),
+                sys_col(5, "ctext", SqlType::VarBinary(Some(8000)), true),
+                sys_col(6, "texttype", SqlType::SmallInt, true),
+                sys_col(7, "language", SqlType::SmallInt, true),
+                sys_col(8, "encrypted", SqlType::Bit, false),
+                sys_col(9, "compressed", SqlType::Bit, false),
+                sys_col(10, "text", SqlType::NVarChar(None), true),
+            ],
+        )),
+        ("SYS", "SYSOBJECTS") | ("DBO", "SYSOBJECTS") => Some((
+            "__view_sys_sysobjects",
+            vec![
+                sys_col(1, "name", SqlType::NVarChar(Some(128)), false),
+                sys_col(2, "id", SqlType::Int, false),
+                sys_col(3, "xtype", SqlType::Char(2), false),
+                sys_col(4, "uid", SqlType::SmallInt, true),
+                sys_col(5, "info", SqlType::SmallInt, true),
+                sys_col(6, "status", SqlType::Int, true),
+                sys_col(7, "base_schema_ver", SqlType::Int, true),
+                sys_col(8, "replinfo", SqlType::Int, true),
+                sys_col(9, "parent_obj", SqlType::Int, false),
+                sys_col(10, "crdate", SqlType::DateTime, false),
+                sys_col(11, "ftcatid", SqlType::SmallInt, true),
+                sys_col(12, "schema_ver", SqlType::Int, true),
+                sys_col(13, "stats_schema_ver", SqlType::Int, true),
+                sys_col(14, "type", SqlType::Char(2), true),
+                sys_col(15, "userstat", SqlType::SmallInt, true),
+                sys_col(16, "sysstat", SqlType::SmallInt, true),
+                sys_col(17, "indexdel", SqlType::SmallInt, true),
+                sys_col(18, "refdate", SqlType::DateTime, false),
+                sys_col(19, "version", SqlType::Int, true),
+                sys_col(20, "deltrig", SqlType::Int, true),
+                sys_col(21, "instrig", SqlType::Int, true),
+                sys_col(22, "updtrig", SqlType::Int, true),
+                sys_col(23, "seltrig", SqlType::Int, true),
+                sys_col(24, "category", SqlType::Int, true),
+                sys_col(25, "cache", SqlType::SmallInt, true),
             ],
         )),
         ("SYS", "DATABASE_PRINCIPALS") => Some((

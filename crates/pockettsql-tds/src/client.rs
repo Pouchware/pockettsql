@@ -233,6 +233,7 @@ fn build_login7(user: &str, password: &str, db: &str, app_name: &str) -> Vec<u8>
     let mut fixed = vec![0u8; 94];
     fixed[4..8].copy_from_slice(&0x7400_0004_u32.to_le_bytes()); // TDS 7.4
     fixed[8..12].copy_from_slice(&4096_u32.to_le_bytes());
+    fixed[25] = 0x02; // OptionFlags2: fODBC = 1 (sets TEXTSIZE 2147483647 & ANSI/SqlClient defaults)
     let mut tail = Vec::new();
     let mut append_utf16 = |off_slot: usize, text: &str, is_pw: bool| {
         let off = (94 + tail.len()) as u16;

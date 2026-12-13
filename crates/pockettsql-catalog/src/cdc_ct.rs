@@ -24,7 +24,7 @@ fn pk_json_expr(pk_cols: &[String], row_ref: &str) -> String {
         .iter()
         .map(|c| {
             let escaped_key = c.replace('\'', "''");
-            format!("'{escaped_key}', {row_ref}.{}", sqlite_ident(c))
+            format!("'{escaped_key}', tsql_json_safe({row_ref}.{})", sqlite_ident(c))
         })
         .collect();
     format!("json_object({})", parts.join(", "))

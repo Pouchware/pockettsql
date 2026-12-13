@@ -1324,7 +1324,7 @@ pub(crate) fn lower_for_xml_scalar(
             } else {
                 c.name.clone()
             };
-            format!("__fx.{}", sqlite_ident(&cname))
+            format!("tsql_json_safe(__fx.{})", sqlite_ident(&cname))
         })
         .collect();
     let sql = format!(
@@ -1520,7 +1520,7 @@ fn lower_apply_derived(
         } else {
             c.name.clone()
         };
-        pairs.push(format!("'{key}', __ap_row.{}", sqlite_ident(&src_col)));
+        pairs.push(format!("'{key}', tsql_json_safe(__ap_row.{})", sqlite_ident(&src_col)));
         let path_idx = ctx.push_param(SqlValue::String(format!("$.{key}")));
         let spec_idx = ctx.push_param(SqlValue::String(c.sql_type.serialize_spec()));
         scope.push(ScopeColumn {
@@ -1531,7 +1531,7 @@ fn lower_apply_derived(
             nullable: true,
             is_identity: false,
             computed_sql: Some(format!(
-                "tsql_convert(?{spec_idx}, json_extract({q_ident}.\"value\", ?{path_idx}), 0, 0)"
+                "tsql_convert(?{spec_idx}, tsql_json_unbox(json_extract({q_ident}.\"value\", ?{path_idx})), 0, 0)"
             )),
         });
     }
@@ -1560,7 +1560,7 @@ fn lower_apply_values(
         for (c_idx, expr) in row.iter().enumerate() {
             let be = lower_expr(expr, ctx, outer_scope)?;
             let key = format!("c{c_idx}");
-            kv_pairs.push(format!("'{key}', {}", be.sql));
+            kv_pairs.push(format!("'{key}', tsql_json_safe({})", be.sql));
             if r_idx == 0 {
                 let cname = columns
                     .get(c_idx)
@@ -1584,7 +1584,7 @@ fn lower_apply_values(
             nullable: true,
             is_identity: false,
             computed_sql: Some(format!(
-                "tsql_convert(?{spec_idx}, json_extract({q_ident}.\"value\", ?{path_idx}), 0, 0)"
+                "tsql_convert(?{spec_idx}, tsql_json_unbox(json_extract({q_ident}.\"value\", ?{path_idx})), 0, 0)"
             )),
         });
     }

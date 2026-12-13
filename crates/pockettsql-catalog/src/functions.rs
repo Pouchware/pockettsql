@@ -943,6 +943,33 @@ pub fn register_sqlite_extensions(
             other => Ok(Value::Text(value_ref_to_string(other))),
         }
     })?;
+    conn.create_scalar_function("tsql_json_safe", 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+        match ctx.get_raw(0) {
+            ValueRef::Null => Ok(Value::Null),
+            ValueRef::Integer(i) => Ok(Value::Integer(i)),
+            ValueRef::Real(f) => Ok(Value::Real(f)),
+            ValueRef::Text(t) => Ok(Value::Text(String::from_utf8_lossy(t).into_owned())),
+            ValueRef::Blob(b) => Ok(Value::Text(format!("{BLOB_JSON_SENTINEL}{}", hex_bytes(b)))),
+        }
+    })?;
+    conn.create_scalar_function("tsql_json_unbox", 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+        match ctx.get_raw(0) {
+            ValueRef::Null => Ok(Value::Null),
+            ValueRef::Integer(i) => Ok(Value::Integer(i)),
+            ValueRef::Real(f) => Ok(Value::Real(f)),
+            ValueRef::Blob(b) => Ok(Value::Blob(b.to_vec())),
+            ValueRef::Text(t) => {
+                let s = String::from_utf8_lossy(t);
+                if let Some(hex) = s.strip_prefix(BLOB_JSON_SENTINEL)
+                    && let Some(bytes) = decode_hex_bytes(hex)
+                {
+                    Ok(Value::Blob(bytes))
+                } else {
+                    Ok(Value::Text(s.into_owned()))
+                }
+            }
+        }
+    })?;
     conn.create_scalar_function("tsql_iif", 3, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
         let cond = match ctx.get_raw(0) {
             ValueRef::Null => false,
@@ -2598,6 +2625,30 @@ fn value_ref_to_string(v: ValueRef<'_>) -> String {
     }
 }
 
+pub(crate) const BLOB_JSON_SENTINEL: &str = "__POCKETTSQL_BLOB_HEX_V1__:";
+
+pub(crate) fn decode_hex_bytes(hex: &str) -> Option<Vec<u8>> {
+    let trimmed = hex.trim();
+    if !trimmed.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(trimmed.len() / 2);
+    for i in (0..trimmed.len()).step_by(2) {
+        let byte = u8::from_str_radix(&trimmed[i..i + 2], 16).ok()?;
+        out.push(byte);
+    }
+    Some(out)
+}
+
+pub(crate) fn decode_json_safe_display(s: &str) -> String {
+    if let Some(hex) = s.strip_prefix(BLOB_JSON_SENTINEL)
+        && let Some(bytes) = decode_hex_bytes(hex)
+    {
+        return value_ref_to_string(ValueRef::Blob(&bytes));
+    }
+    s.to_string()
+}
+
 fn hex_bytes(b: &[u8]) -> String {
     let mut s = String::with_capacity(b.len() * 2);
     for byte in b {
@@ -2947,6 +2998,21 @@ fn convert_value_with_style(target: &str, val: ValueRef<'_>, style: i64) -> Resu
             let vec = parse_vector_f32(&s, dims).map_err(|e| e.to_string())?;
             Ok(Value::Text(serde_json::to_string(&vec).unwrap_or_else(|_| "[]".into())))
         }
+        "VARBINARY" | "BINARY" | "IMAGE" | "ROWVERSION" | "TIMESTAMP" => match val {
+            ValueRef::Blob(b) => Ok(Value::Blob(b.to_vec())),
+            ValueRef::Text(t) => {
+                let s = std::str::from_utf8(t).unwrap_or("");
+                if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X"))
+                    && let Some(bytes) = decode_hex_bytes(hex)
+                {
+                    Ok(Value::Blob(bytes))
+                } else {
+                    Ok(Value::Blob(t.to_vec()))
+                }
+            }
+            ValueRef::Integer(i) => Ok(Value::Blob(i.to_be_bytes().to_vec())),
+            _ => Ok(Value::Blob(value_ref_to_string(val).into_bytes())),
+        },
         _ => Ok(Value::Text(value_ref_to_string(val))),
     }
 }

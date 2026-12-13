@@ -900,4 +900,77 @@ mod tests {
         assert_eq!(sets[0].rows[0][0], SqlValue::String("us_english".into()));
         assert_eq!(sets[1].rows[0][0], SqlValue::String("Türkçe".into()));
     }
+
+    #[test]
+    fn engine_apply_and_values_with_guid_and_blob_columns() {
+        let inst = Instance::in_memory().unwrap();
+        let engine = Engine::new(inst);
+        let mut sess = engine.open_session("master", "sa").unwrap();
+
+        let out = sess
+            .execute_batch(
+                r#"
+                CREATE TABLE dbo.UsersA (
+                    Id UNIQUEIDENTIFIER PRIMARY KEY,
+                    Name NVARCHAR(50) NOT NULL,
+                    RawBytes VARBINARY(16) NULL
+                );
+                CREATE TABLE dbo.DomainsA (
+                    Id UNIQUEIDENTIFIER PRIMARY KEY,
+                    ParentId UNIQUEIDENTIFIER NULL,
+                    Name NVARCHAR(50) NOT NULL,
+                    RawBytes VARBINARY(16) NULL,
+                    RowVer ROWVERSION NOT NULL
+                );
+                DECLARE @u1 UNIQUEIDENTIFIER = N'11111111-2222-3333-4444-555555555555';
+                DECLARE @u2 UNIQUEIDENTIFIER = N'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+                DECLARE @d1 UNIQUEIDENTIFIER = N'99999999-8888-7777-6666-555555555555';
+                INSERT INTO dbo.UsersA (Id, Name, RawBytes) VALUES
+                    (@u1, N'matched', 0xDEADBEEF),
+                    (@u2, N'unmatched', NULL);
+                INSERT INTO dbo.DomainsA (Id, ParentId, Name, RawBytes) VALUES
+                    (@d1, NULL, N'matched', 0xCAFEBABE);
+
+                SELECT u.Id, oa.Id AS DomId, oa.ParentId, oa.RawBytes, oa.RowVer, oa.Name
+                FROM dbo.UsersA u
+                OUTER APPLY (
+                    SELECT TOP(1) d.Id, d.ParentId, d.RawBytes, d.RowVer, d.Name
+                    FROM dbo.DomainsA d
+                    WHERE d.Name = u.Name
+                ) oa
+                ORDER BY u.Name;
+
+                SELECT v.g, v.b
+                FROM dbo.UsersA u
+                CROSS APPLY (VALUES (u.Id, u.RawBytes)) AS v(g, b)
+                WHERE u.Name = N'matched';
+                "#,
+            )
+            .unwrap();
+
+        let sets: Vec<_> = out
+            .into_iter()
+            .filter_map(|o| match o {
+                ExecOutput::ResultSet(rs) => Some(rs),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sets[0].rows.len(), 2);
+        // matched row
+        assert!(matches!(sets[0].rows[0][0], SqlValue::Guid(_)));
+        assert!(matches!(sets[0].rows[0][1], SqlValue::Guid(_)));
+        assert_eq!(sets[0].rows[0][2], SqlValue::Null);
+        assert_eq!(sets[0].rows[0][3], SqlValue::Binary(vec![0xCA, 0xFE, 0xBA, 0xBE]));
+        assert!(matches!(sets[0].rows[0][4], SqlValue::Binary(ref b) if b.len() == 8));
+        assert_eq!(sets[0].rows[0][5], SqlValue::String("matched".into()));
+        // unmatched OUTER APPLY row -> all NULLs
+        assert!(matches!(sets[0].rows[1][0], SqlValue::Guid(_)));
+        assert_eq!(sets[0].rows[1][1], SqlValue::Null);
+        assert_eq!(sets[0].rows[1][3], SqlValue::Null);
+        assert_eq!(sets[0].rows[1][5], SqlValue::Null);
+        // CROSS APPLY (VALUES ...)
+        assert_eq!(sets[1].rows.len(), 1);
+        assert!(matches!(sets[1].rows[0][0], SqlValue::Guid(_)));
+        assert_eq!(sets[1].rows[0][1], SqlValue::Binary(vec![0xDE, 0xAD, 0xBE, 0xEF]));
+    }
 }

@@ -1173,4 +1173,54 @@ mod tests {
         };
         assert_eq!(rs2.rows[0][0], SqlValue::Int(0));
     }
+
+    #[test]
+    fn engine_guid_and_decimal_in_list_and_between() {
+        let inst = Instance::in_memory().unwrap();
+        let engine = Engine::new(inst);
+        let mut sess = engine.open_session("master", "sa").unwrap();
+
+        let out = sess
+            .execute_batch(
+                r#"
+                CREATE TABLE dbo.GuidItems (
+                    Id UNIQUEIDENTIFIER PRIMARY KEY,
+                    Name NVARCHAR(20) NOT NULL,
+                    Amt DECIMAL(18, 2) NOT NULL
+                );
+                INSERT INTO dbo.GuidItems (Id, Name, Amt) VALUES
+                    ('11111111-1111-1111-1111-111111111111', N'one', '10.50'),
+                    ('22222222-2222-2222-2222-222222222222', N'two', '15.25'),
+                    ('33333333-3333-3333-3333-333333333333', N'three', '25.00');
+
+                SELECT Name FROM dbo.GuidItems
+                WHERE Id IN ('11111111-1111-1111-1111-111111111111', '33333333-3333-3333-3333-333333333333')
+                ORDER BY Name;
+
+                SELECT Name FROM dbo.GuidItems
+                WHERE Id NOT IN ('11111111-1111-1111-1111-111111111111', '33333333-3333-3333-3333-333333333333');
+
+                SELECT Name FROM dbo.GuidItems
+                WHERE Amt BETWEEN '10.50' AND '20.00'
+                ORDER BY Name;
+                "#,
+            )
+            .unwrap();
+
+        let sets: Vec<_> = out
+            .into_iter()
+            .filter_map(|o| match o {
+                ExecOutput::ResultSet(rs) => Some(rs),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sets[0].rows.len(), 2);
+        assert_eq!(sets[0].rows[0][0], SqlValue::String("one".into()));
+        assert_eq!(sets[0].rows[1][0], SqlValue::String("three".into()));
+        assert_eq!(sets[1].rows.len(), 1);
+        assert_eq!(sets[1].rows[0][0], SqlValue::String("two".into()));
+        assert_eq!(sets[2].rows.len(), 2);
+        assert_eq!(sets[2].rows[0][0], SqlValue::String("one".into()));
+        assert_eq!(sets[2].rows[1][0], SqlValue::String("two".into()));
+    }
 }

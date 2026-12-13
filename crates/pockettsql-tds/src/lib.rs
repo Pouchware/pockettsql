@@ -155,4 +155,40 @@ mod tests {
         assert_eq!(rows[1][0], SqlValue::Int(8));
         assert_eq!(rows[1][1], SqlValue::Null);
     }
+
+    #[test]
+    fn plp_chunks_never_cross_packet_payload_boundaries() {
+        use super::tokens::write_plp_bytes_aligned;
+
+        let max_body = 4088usize;
+        let payload: Vec<u8> = (0..100_000usize).map(|i| ((i % 251) + 1) as u8).collect();
+        for prefix_len in [0usize, 1, 17, 4082, 4083, 4084, 4085, 4086, 4087, 4088, 4089] {
+            let mut buf = vec![0xAAu8; prefix_len];
+            write_plp_bytes_aligned(&mut buf, &payload, max_body);
+
+            let mut pos = prefix_len;
+            let total = u64::from_le_bytes(buf[pos..pos + 8].try_into().unwrap()) as usize;
+            assert_eq!(total, payload.len());
+            pos += 8;
+
+            let mut rebuilt = Vec::with_capacity(total);
+            loop {
+                let clen = u32::from_le_bytes(buf[pos..pos + 4].try_into().unwrap()) as usize;
+                pos += 4;
+                if clen == 0 {
+                    break;
+                }
+                let start = pos;
+                let end = pos + clen;
+                assert_eq!(
+                    start / max_body,
+                    (end - 1) / max_body,
+                    "prefix_len={prefix_len}: PLP chunk [{start}..{end}) crossed max_body={max_body} boundary"
+                );
+                rebuilt.extend_from_slice(&buf[start..end]);
+                pos = end;
+            }
+            assert_eq!(rebuilt, payload);
+        }
+    }
 }

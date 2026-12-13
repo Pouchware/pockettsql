@@ -608,3 +608,171 @@ pub fn rewrite_select(sel: &SelectStmt) -> Option<SelectStmt> {
 
     if changed { Some(out) } else { None }
 }
+
+/// PostgreSQL 19 `clauses.c`-inspired nullability constant folding:
+/// - `x IS DISTINCT FROM NULL` -> `x IS NOT NULL`
+/// - `x IS NOT DISTINCT FROM NULL` -> `x IS NULL`
+/// - `x IS [NOT] DISTINCT FROM y` (both non-null) -> `x <> y` / `x = y`
+/// - `x IS [NOT] NULL` on proven non-null -> `Bool(false/true)`
+/// - `COALESCE(a, b, ...)` truncating after first non-null arg
+pub fn simplify_expr_with_nullability(expr: &Expr, is_non_nullable: &dyn Fn(&Expr) -> bool) -> Expr {
+    match expr {
+        Expr::IsNull { expr, negated } => {
+            let inner = simplify_expr_with_nullability(expr, is_non_nullable);
+            if is_non_nullable(&inner) {
+                Expr::Bool(*negated)
+            } else {
+                Expr::IsNull {
+                    expr: Box::new(inner),
+                    negated: *negated,
+                }
+            }
+        }
+        Expr::IsDistinctFrom {
+            left,
+            right,
+            negated,
+        } => {
+            let l = simplify_expr_with_nullability(left, is_non_nullable);
+            let r = simplify_expr_with_nullability(right, is_non_nullable);
+            if matches!(r, Expr::Null) {
+                if is_non_nullable(&l) {
+                    return Expr::Bool(!*negated);
+                }
+                return Expr::IsNull {
+                    expr: Box::new(l),
+                    negated: !*negated,
+                };
+            }
+            if matches!(l, Expr::Null) {
+                if is_non_nullable(&r) {
+                    return Expr::Bool(!*negated);
+                }
+                return Expr::IsNull {
+                    expr: Box::new(r),
+                    negated: !*negated,
+                };
+            }
+            if is_non_nullable(&l) && is_non_nullable(&r) {
+                return Expr::BinaryOp {
+                    op: if *negated { BinaryOp::Eq } else { BinaryOp::Neq },
+                    left: Box::new(l),
+                    right: Box::new(r),
+                };
+            }
+            Expr::IsDistinctFrom {
+                left: Box::new(l),
+                right: Box::new(r),
+                negated: *negated,
+            }
+        }
+        Expr::FunctionCall {
+            name,
+            distinct,
+            args,
+            within_group,
+            over,
+            ignore_nulls,
+        } => {
+            let mut new_args = Vec::with_capacity(args.len());
+            let is_coalesce = name.table_name().eq_ignore_ascii_case("COALESCE");
+            for a in args {
+                match a {
+                    pockettsql_parser::FunctionArg::Star => new_args.push(pockettsql_parser::FunctionArg::Star),
+                    pockettsql_parser::FunctionArg::Expr(e) => {
+                        let se = simplify_expr_with_nullability(e, is_non_nullable);
+                        let stop = is_coalesce && is_non_nullable(&se);
+                        new_args.push(pockettsql_parser::FunctionArg::Expr(se));
+                        if stop {
+                            break;
+                        }
+                    }
+                }
+            }
+            if is_coalesce
+                && new_args.len() == 1
+                && matches!(new_args.first(), Some(pockettsql_parser::FunctionArg::Expr(_)))
+                && let Some(pockettsql_parser::FunctionArg::Expr(only)) = new_args.pop()
+            {
+                return only;
+            }
+            Expr::FunctionCall {
+                name: name.clone(),
+                distinct: *distinct,
+                args: new_args,
+                within_group: within_group.clone(),
+                over: over.clone(),
+                ignore_nulls: *ignore_nulls,
+            }
+        }
+        Expr::Unary { op, expr } => Expr::Unary {
+            op: *op,
+            expr: Box::new(simplify_expr_with_nullability(expr, is_non_nullable)),
+        },
+        Expr::BinaryOp { op, left, right } => {
+            let l = simplify_expr_with_nullability(left, is_non_nullable);
+            let r = simplify_expr_with_nullability(right, is_non_nullable);
+            let combined = Expr::BinaryOp {
+                op: *op,
+                left: Box::new(l),
+                right: Box::new(r),
+            };
+            let mut dummy = false;
+            simplify_bool_expr(&combined, &mut dummy)
+        }
+        Expr::Between {
+            expr,
+            low,
+            high,
+            negated,
+        } => Expr::Between {
+            expr: Box::new(simplify_expr_with_nullability(expr, is_non_nullable)),
+            low: Box::new(simplify_expr_with_nullability(low, is_non_nullable)),
+            high: Box::new(simplify_expr_with_nullability(high, is_non_nullable)),
+            negated: *negated,
+        },
+        Expr::InList {
+            expr,
+            list,
+            negated,
+        } => Expr::InList {
+            expr: Box::new(simplify_expr_with_nullability(expr, is_non_nullable)),
+            list: list
+                .iter()
+                .map(|x| simplify_expr_with_nullability(x, is_non_nullable))
+                .collect(),
+            negated: *negated,
+        },
+        Expr::Case {
+            operand,
+            when_clauses,
+            else_clause,
+        } => Expr::Case {
+            operand: operand
+                .as_ref()
+                .map(|o| Box::new(simplify_expr_with_nullability(o, is_non_nullable))),
+            when_clauses: when_clauses
+                .iter()
+                .map(|(w, t)| {
+                    (
+                        simplify_expr_with_nullability(w, is_non_nullable),
+                        simplify_expr_with_nullability(t, is_non_nullable),
+                    )
+                })
+                .collect(),
+            else_clause: else_clause
+                .as_ref()
+                .map(|e| Box::new(simplify_expr_with_nullability(e, is_non_nullable))),
+        },
+        Expr::Cast {
+            expr,
+            sql_type,
+            is_try,
+        } => Expr::Cast {
+            expr: Box::new(simplify_expr_with_nullability(expr, is_non_nullable)),
+            sql_type: sql_type.clone(),
+            is_try: *is_try,
+        },
+        other => other.clone(),
+    }
+}

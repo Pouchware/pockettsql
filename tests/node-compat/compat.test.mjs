@@ -8,7 +8,8 @@ import sql from 'mssql';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../..');
-const binPath = path.join(repoRoot, 'target', 'debug', 'pockettsql-server');
+const exeName = process.platform === 'win32' ? 'pockettsql-server.exe' : 'pockettsql-server';
+const binPath = path.join(repoRoot, 'target', 'debug', exeName);
 
 function getFreePort() {
   return new Promise((resolve, reject) => {

@@ -25,22 +25,49 @@ fn default_vfs_ptr() -> *mut ffi::sqlite3_vfs {
     unsafe { ffi::sqlite3_vfs_find(ptr::null()) }
 }
 
-fn normalize_db_key_path(p: &Path) -> PathBuf {
-    let file_name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+fn normalize_windows_verbatim_prefix(s: &str, lowercase_for_win: bool) -> String {
+    let stripped = if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        s.to_string()
+    };
+    if lowercase_for_win {
+        stripped.replace('/', r"\").to_ascii_lowercase()
+    } else {
+        stripped
+    }
+}
+
+fn normalize_db_key_path_impl(p: &Path, win_norm: bool) -> PathBuf {
+    let raw_str = p.to_string_lossy();
+    let pre_norm = normalize_windows_verbatim_prefix(&raw_str, win_norm);
+    let pre_path = Path::new(&pre_norm);
+    let file_name = pre_path.file_name().and_then(|s| s.to_str()).unwrap_or("");
     let base_name = file_name
         .strip_suffix("-wal")
         .or_else(|| file_name.strip_suffix("-journal"))
         .unwrap_or(file_name);
-    let base_path = match p.parent() {
+    let base_path = match pre_path.parent() {
         Some(parent) => parent.join(base_name),
         None => PathBuf::from(base_name),
     };
-    if let (Some(parent), Some(fname)) = (base_path.parent(), base_path.file_name())
+    let resolved = if let (Some(parent), Some(fname)) = (base_path.parent(), base_path.file_name())
         && let Ok(canon_parent) = std::fs::canonicalize(parent)
     {
-        return canon_parent.join(fname);
-    }
-    base_path
+        canon_parent.join(fname)
+    } else {
+        base_path
+    };
+    PathBuf::from(normalize_windows_verbatim_prefix(
+        &resolved.to_string_lossy(),
+        win_norm,
+    ))
+}
+
+fn normalize_db_key_path(p: &Path) -> PathBuf {
+    normalize_db_key_path_impl(p, cfg!(windows))
 }
 
 fn suffix_tag_for_path(p: &Path) -> &'static str {
@@ -86,6 +113,60 @@ fn apply_ctr(key: &[u8; 32], iv: &[u8; 16], offset: u64, data: &mut [u8]) {
     cipher.apply_keystream(data);
 }
 
+fn replace_file_cross_platform(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(src, dst)
+    }
+    #[cfg(windows)]
+    {
+        let backup = dst.with_extension("tde_old");
+        let mut last_err = None;
+        for attempt in 0..10 {
+            let mut moved_old = false;
+            if dst.exists() {
+                let _ = std::fs::remove_file(&backup);
+                match std::fs::rename(dst, &backup) {
+                    Ok(()) => moved_old = true,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::PermissionDenied && attempt < 9 =>
+                    {
+                        last_err = Some(e);
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            match std::fs::rename(src, dst) {
+                Ok(()) => {
+                    if moved_old {
+                        let _ = std::fs::remove_file(&backup);
+                    }
+                    return Ok(());
+                }
+                Err(e) => {
+                    if moved_old {
+                        let _ = std::fs::rename(&backup, dst);
+                    }
+                    if e.kind() == std::io::ErrorKind::PermissionDenied && attempt < 9 {
+                        last_err = Some(e);
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Failed replacing file after retries",
+            )
+        }))
+    }
+}
+
 /// Encrypt or decrypt an on-disk SQLite file (symmetrical CTR XOR) atomically.
 pub fn transform_file_ctr(path: &Path, key: &[u8; 32], suffix_tag: &str) -> Result<(), SqlError> {
     if !path.exists() {
@@ -100,7 +181,7 @@ pub fn transform_file_ctr(path: &Path, key: &[u8; 32], suffix_tag: &str) -> Resu
     let tmp = path.with_extension("tde_tmp");
     std::fs::write(&tmp, &bytes)
         .map_err(|e| SqlError::internal(format!("Failed writing TDE temp file: {e}")))?;
-    std::fs::rename(&tmp, path)
+    replace_file_cross_platform(&tmp, path)
         .map_err(|e| SqlError::internal(format!("Failed replacing file during TDE transform: {e}")))?;
     Ok(())
 }
@@ -562,5 +643,32 @@ unsafe extern "C" fn aes_current_time_int64(
             .xCurrentTimeInt64
             .map(|f| f(base, pi_now))
             .unwrap_or(ffi::SQLITE_OK)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_key_path_handles_windows_verbatim_and_replace_roundtrip() {
+        assert_eq!(
+            normalize_windows_verbatim_prefix(r"\\?\UNC\server\share\App.db", true),
+            r"\\server\share\app.db"
+        );
+        let p1 = normalize_db_key_path_impl(Path::new(r"\\?\C:\Data\App.db-wal"), true);
+        let p2 = normalize_db_key_path_impl(Path::new("c:/data/app.db"), true);
+        assert_eq!(p1, p2);
+
+        let dir = std::env::temp_dir().join(format!("pockettsql_replace_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("new.bin");
+        let dst = dir.join("cur.bin");
+        std::fs::write(&dst, b"old").unwrap();
+        std::fs::write(&src, b"new-payload").unwrap();
+        replace_file_cross_platform(&src, &dst).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"new-payload");
+        assert!(!src.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

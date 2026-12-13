@@ -10,7 +10,11 @@ on:
 
 jobs:
   rust:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -21,12 +25,16 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Workspace Tests
         run: cargo test --workspace
-      - name: Build Server Binary
-        run: cargo build --bin pockettsql-server
+      - name: Build Server & Migrate Binaries
+        run: cargo build --bin pockettsql-server --bin pockettsql-migrate
 
   dotnet-compat:
     needs: rust
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -42,7 +50,11 @@ jobs:
 
   node-compat:
     needs: rust
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -52,13 +64,20 @@ jobs:
           node-version: '22'
       - name: Build pockettsql-server
         run: cargo build --bin pockettsql-server
+      - name: Install Node.js deps
+        working-directory: tests/node-compat
+        run: npm install --no-audit --no-fund
       - name: Run Node.js (mssql/tedious) Suite
         working-directory: tests/node-compat
-        run: npm install --no-audit --no-fund && node --test
+        run: node --test
 
   go-compat:
     needs: rust
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

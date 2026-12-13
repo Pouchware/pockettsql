@@ -2,7 +2,7 @@ FROM rust:1.94-bookworm AS builder
 WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
-RUN cargo build --release --bin pockettsql-server
+RUN cargo build --release --bin pockettsql-server --bin pockettsql-migrate
 
 FROM debian:bookworm-slim
 RUN apt-get update \
@@ -12,6 +12,7 @@ RUN apt-get update \
     && mkdir -p /data /backups /bulk \
     && chown -R pockettsql:pockettsql /data /backups /bulk
 COPY --from=builder /app/target/release/pockettsql-server /usr/local/bin/pockettsql-server
+COPY --from=builder /app/target/release/pockettsql-migrate /usr/local/bin/pockettsql-migrate
 USER pockettsql
 EXPOSE 1433 8080
 HEALTHCHECK --interval=10s --timeout=3s --retries=3 CMD ["pockettsql-server", "--healthcheck", "http://127.0.0.1:8080/healthz"]

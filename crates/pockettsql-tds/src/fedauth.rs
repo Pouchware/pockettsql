@@ -213,22 +213,7 @@ async fn fetch_jwks_keys(url: &str) -> Result<Vec<JwkEntry>, String> {
 
     let mut raw = Vec::new();
     if is_https {
-        let mut root_store = rustls::RootCertStore::empty();
-        for cert_path in [
-            std::env::var("SSL_CERT_FILE").ok().as_deref(),
-            Some("/etc/ssl/cert.pem"),
-            Some("/etc/ssl/certs/ca-certificates.crt"),
-            Some("/etc/pki/tls/certs/ca-bundle.crt"),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if let Ok(pem) = std::fs::read_to_string(cert_path) {
-                for der in extract_pem_cert_ders(&pem) {
-                    let _ = root_store.add(rustls::pki_types::CertificateDer::from(der));
-                }
-            }
-        }
+        let root_store = crate::tls::load_system_root_certs();
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let cfg = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
@@ -302,53 +287,4 @@ fn decode_http_chunked(mut src: &[u8]) -> Vec<u8> {
         }
     }
     out
-}
-
-fn extract_pem_cert_ders(pem: &str) -> Vec<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut in_cert = false;
-    let mut b64 = String::new();
-    for line in pem.lines() {
-        let trimmed = line.trim();
-        if trimmed == "-----BEGIN CERTIFICATE-----" {
-            in_cert = true;
-            b64.clear();
-        } else if trimmed == "-----END CERTIFICATE-----" && in_cert {
-            if let Ok(der) = base64_decode_std(&b64) {
-                out.push(der);
-            }
-            in_cert = false;
-            b64.clear();
-        } else if in_cert {
-            b64.push_str(trimmed);
-        }
-    }
-    out
-}
-
-fn base64_decode_std(input: &str) -> Result<Vec<u8>, ()> {
-    let mut out = Vec::with_capacity(input.len() * 3 / 4);
-    let mut buf: u32 = 0;
-    let mut bits: u8 = 0;
-    for b in input.bytes() {
-        if b.is_ascii_whitespace() || b == b'=' {
-            continue;
-        }
-        let val = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => return Err(()),
-        };
-        buf = (buf << 6) | (val as u32);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((buf >> bits) as u8);
-            buf &= (1 << bits) - 1;
-        }
-    }
-    Ok(out)
 }

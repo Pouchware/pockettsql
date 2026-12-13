@@ -5,16 +5,20 @@ use std::time::Duration;
 use pockettsql_server::{ServerStorage, start_server};
 
 fn find_sqlcmd() -> Option<String> {
-    if let Ok(out) = Command::new("which")
-        .arg("sqlcmd")
-        .stdin(Stdio::null())
-        .output()
-        && out.status.success() {
-            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !s.is_empty() {
-                return Some(s);
+    let path_var = std::env::var_os("PATH")?;
+    let candidates = if cfg!(windows) {
+        ["sqlcmd.exe", "sqlcmd"]
+    } else {
+        ["sqlcmd", "sqlcmd.exe"]
+    };
+    for dir in std::env::split_paths(&path_var) {
+        for cand in candidates {
+            let full = dir.join(cand);
+            if full.is_file() {
+                return Some(full.to_string_lossy().into_owned());
             }
         }
+    }
     None
 }
 

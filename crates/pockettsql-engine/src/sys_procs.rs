@@ -10,12 +10,7 @@ use crate::rpc::RpcParam;
 use crate::session::{Session, find_param, split_two_part_name};
 
 fn col(name: &str, sql_type: SqlType, nullable: bool) -> ColumnMeta {
-    ColumnMeta {
-        name: name.to_string(),
-        sql_type,
-        nullable,
-        is_identity: false,
-    }
+    ColumnMeta::new(name, sql_type, nullable, false)
 }
 
 fn s_opt(p: Option<&RpcParam>) -> Option<String> {

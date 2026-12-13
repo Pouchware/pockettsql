@@ -2,11 +2,43 @@ use crate::types::SqlType;
 use crate::value::SqlValue;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnCryptoMeta {
+    pub database_id: u32,
+    pub cek_id: u32,
+    pub cek_version: u32,
+    pub cek_md_version: [u8; 8],
+    pub encrypted_cek_value: Vec<u8>,
+    pub provider_name: String,
+    pub key_path: String,
+    pub cek_algorithm: String,
+    pub encryption_type: u8, // 1 = Deterministic, 2 = Randomized
+    pub base_type: SqlType,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ColumnMeta {
     pub name: String,
     pub sql_type: SqlType,
     pub nullable: bool,
     pub is_identity: bool,
+    pub crypto_meta: Option<ColumnCryptoMeta>,
+}
+
+impl ColumnMeta {
+    pub fn new(
+        name: impl Into<String>,
+        sql_type: SqlType,
+        nullable: bool,
+        is_identity: bool,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            sql_type,
+            nullable,
+            is_identity,
+            crypto_meta: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

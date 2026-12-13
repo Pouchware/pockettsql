@@ -1,3 +1,4 @@
+pub mod aes_vfs;
 pub mod applock;
 pub mod broker;
 pub mod cdc_ct;

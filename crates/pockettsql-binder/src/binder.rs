@@ -10,7 +10,7 @@ use pockettsql_parser::{
     TableFactor, TableRef, TopClause, UpdateStmt,
 };
 use crate::lower::sqlite_table_ref;
-use pockettsql_types::{ColumnMeta, SqlError, SqlType, SqlValue};
+use pockettsql_types::{ColumnCryptoMeta, ColumnMeta, SqlError, SqlType, SqlValue};
 use rusqlite::Connection;
 
 use crate::expr::{BoundExpr, lower_correlated_subquery, lower_expr, normalize_literal_for_column};
@@ -39,6 +39,9 @@ pub trait SessionVarsView {
     }
     fn compat_level(&self) -> i32 {
         160
+    }
+    fn current_database(&self) -> String {
+        "master".to_string()
     }
 }
 
@@ -716,6 +719,35 @@ fn lower_single_query_spec(
         scope.extend(part_scope);
     }
     let local_aliases: Vec<(String, TableMeta)> = ctx.table_aliases[aliases_start..].to_vec();
+    let db_id = pockettsql_catalog::tde::lookup_database_id(ctx.conn, &ctx.vars.current_database());
+    let mut alias_crypto: HashMap<String, HashMap<String, ColumnCryptoMeta>> = HashMap::new();
+    for (alias_name, tmeta) in &local_aliases {
+        if let Ok(cmap) =
+            pockettsql_catalog::tde::load_table_column_crypto_map(ctx.conn, db_id, tmeta.object_id)
+            && !cmap.is_empty()
+        {
+            alias_crypto.insert(alias_name.to_ascii_lowercase(), cmap);
+        }
+    }
+    let find_col_crypto = |qual: Option<&str>, phys_col: &str| -> Option<ColumnCryptoMeta> {
+        let key = phys_col.to_ascii_lowercase();
+        if let Some(q) = qual {
+            alias_crypto
+                .get(&q.to_ascii_lowercase())
+                .and_then(|m| m.get(&key))
+                .cloned()
+        } else {
+            for (aname, _) in &local_aliases {
+                if let Some(cm) = alias_crypto
+                    .get(&aname.to_ascii_lowercase())
+                    .and_then(|m| m.get(&key))
+                {
+                    return Some(cm.clone());
+                }
+            }
+            None
+        }
+    };
 
     let saved_windows = std::mem::take(&mut ctx.window_defs);
     for nw in &q.window_defs {
@@ -748,11 +780,13 @@ fn lower_single_query_spec(
                         ctx,
                     );
                     proj_sqls.push(format!("{ref_sql} AS {}", sqlite_ident(&col.display_name)));
+                    let cm = find_col_crypto(col.qualifier.as_deref(), &col.physical_name);
                     out_cols.push(ColumnMeta {
                         name: col.display_name.clone(),
                         sql_type: col.sql_type.clone(),
                         nullable: col.nullable,
                         is_identity: col.is_identity,
+                        crypto_meta: cm,
                     });
                 }
             }
@@ -779,19 +813,22 @@ fn lower_single_query_spec(
                         ctx,
                     );
                     proj_sqls.push(format!("{ref_sql} AS {}", sqlite_ident(&col.display_name)));
+                    let cm = find_col_crypto(col.qualifier.as_deref(), &col.physical_name);
                     out_cols.push(ColumnMeta {
                         name: col.display_name.clone(),
                         sql_type: col.sql_type.clone(),
                         nullable: col.nullable,
                         is_identity: col.is_identity,
+                        crypto_meta: cm,
                     });
                 }
             }
             SelectItem::Expr { expr, alias } => {
                 let mut be = lower_expr(expr, ctx, &expr_scope)?;
-                match expr {
+                let cm = match expr {
                     Expr::Ident(id) => {
                         be.sql = apply_ddm_if_needed(be.sql, &local_aliases, None, id, ctx);
+                        find_col_crypto(None, id)
                     }
                     Expr::CompoundIdent(parts) if !parts.is_empty() => {
                         let cname = parts[parts.len() - 1].as_str();
@@ -801,9 +838,10 @@ fn lower_single_query_spec(
                             None
                         };
                         be.sql = apply_ddm_if_needed(be.sql, &local_aliases, q, cname, ctx);
+                        find_col_crypto(q, cname)
                     }
-                    _ => {}
-                }
+                    _ => None,
+                };
                 let col_name = if let Some(a) = alias {
                     a.clone()
                 } else {
@@ -832,6 +870,7 @@ fn lower_single_query_spec(
                     sql_type: be.sql_type,
                     nullable: be.nullable,
                     is_identity: false,
+                    crypto_meta: cm,
                 });
             }
         }
@@ -2025,6 +2064,8 @@ pub fn bind_insert(
         .as_ref()
         .ok_or_else(|| SqlError::invalid_object(&stmt.table.display()))?;
     let temporal_opt = pockettsql_catalog::find_temporal_meta(conn, meta.object_id)?;
+    let enc_cols = pockettsql_catalog::tde::load_table_column_crypto_map(conn, 0, meta.object_id)
+        .unwrap_or_default();
 
     let mut seq_defaults: Vec<(String, String, String)> = Vec::new();
     let target_cols: Vec<ColumnCatalogMeta> = if stmt.columns.is_empty() {
@@ -2102,16 +2143,22 @@ pub fn bind_insert(
                             vals.push("NULL".into());
                         }
                     } else {
-                        let be = normalize_literal_for_column(expr, &col.sql_type, &mut ctx, &[])?;
-                        let checked_sql = wrap_dml_len_check(
-                            be.sql,
-                            &col.sql_type,
-                            stmt.table.schema_name().unwrap_or("dbo"),
-                            stmt.table.table_name(),
-                            &col.name,
-                            &mut ctx,
-                        );
-                        vals.push(checked_sql);
+                        let is_enc = enc_cols.contains_key(&col.name.to_ascii_lowercase());
+                        if is_enc {
+                            let be = lower_expr(expr, &mut ctx, &[])?;
+                            vals.push(be.sql);
+                        } else {
+                            let be = normalize_literal_for_column(expr, &col.sql_type, &mut ctx, &[])?;
+                            let checked_sql = wrap_dml_len_check(
+                                be.sql,
+                                &col.sql_type,
+                                stmt.table.schema_name().unwrap_or("dbo"),
+                                stmt.table.table_name(),
+                                &col.name,
+                                &mut ctx,
+                            );
+                            vals.push(checked_sql);
+                        }
                     }
                 }
                 for (_, s, n) in &seq_defaults {
@@ -2186,6 +2233,9 @@ pub fn bind_update(
     if stmt.from.is_empty() {
         let (phys, cols, meta_opt) = ctx.resolve_table_or_view(&stmt.target)?;
         let target_meta = meta_opt.ok_or_else(|| SqlError::invalid_object(&stmt.target.display()))?;
+        let enc_cols =
+            pockettsql_catalog::tde::load_table_column_crypto_map(conn, 0, target_meta.object_id)
+                .unwrap_or_default();
 
         let scope: Vec<ScopeColumn> = cols
             .iter()
@@ -2206,16 +2256,21 @@ pub fn bind_update(
                 .iter()
                 .find(|c| c.name.eq_ignore_ascii_case(col_name))
                 .ok_or_else(|| SqlError::invalid_column(col_name))?;
-            let be = normalize_literal_for_column(expr, &cmeta.sql_type, &mut ctx, &scope)?;
-            let checked_sql = wrap_dml_len_check(
-                be.sql,
-                &cmeta.sql_type,
-                stmt.target.schema_name().unwrap_or("dbo"),
-                stmt.target.table_name(),
-                &cmeta.name,
-                &mut ctx,
-            );
-            sets.push(format!("{} = {}", sqlite_ident(&cmeta.name), checked_sql));
+            if enc_cols.contains_key(&cmeta.name.to_ascii_lowercase()) {
+                let be = lower_expr(expr, &mut ctx, &scope)?;
+                sets.push(format!("{} = {}", sqlite_ident(&cmeta.name), be.sql));
+            } else {
+                let be = normalize_literal_for_column(expr, &cmeta.sql_type, &mut ctx, &scope)?;
+                let checked_sql = wrap_dml_len_check(
+                    be.sql,
+                    &cmeta.sql_type,
+                    stmt.target.schema_name().unwrap_or("dbo"),
+                    stmt.target.table_name(),
+                    &cmeta.name,
+                    &mut ctx,
+                );
+                sets.push(format!("{} = {}", sqlite_ident(&cmeta.name), checked_sql));
+            }
         }
 
         let rls_conds = collect_rls_predicates(&[(None, target_meta)], &scope, &mut ctx)?;
@@ -2673,12 +2728,12 @@ fn lower_output_clause(
             SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {
                 for c in table_cols {
                     ret_parts.push(sqlite_ident(&c.name));
-                    out_cols.push(ColumnMeta {
-                        name: c.name.clone(),
-                        sql_type: c.sql_type.clone(),
-                        nullable: c.nullable,
-                        is_identity: c.is_identity,
-                    });
+                    out_cols.push(ColumnMeta::new(
+                        c.name.clone(),
+                        c.sql_type.clone(),
+                        c.nullable,
+                        c.is_identity,
+                    ));
                 }
             }
             SelectItem::Expr { expr, alias } => {
@@ -2747,12 +2802,7 @@ fn lower_output_clause(
                 } else {
                     ret_parts.push(format!("{} AS {}", be.sql, sqlite_ident(&cname)));
                 }
-                out_cols.push(ColumnMeta {
-                    name: cname,
-                    sql_type: be.sql_type,
-                    nullable: be.nullable,
-                    is_identity: false,
-                });
+                out_cols.push(ColumnMeta::new(cname, be.sql_type, be.nullable, false));
             }
         }
     }

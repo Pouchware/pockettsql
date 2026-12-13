@@ -7,6 +7,7 @@ use crate::rpc::{
 
 pub fn parse_bulk_load_payload(
     payload: &[u8],
+    client_ce: bool,
 ) -> Result<(Vec<String>, Vec<Vec<SqlValue>>), SqlError> {
     let mut pos = 0usize;
     let tok = read_u8(payload, &mut pos)?;
@@ -22,14 +23,47 @@ pub fn parse_bulk_load_payload(
         return Ok((Vec::new(), Vec::new()));
     }
 
+    if client_ce {
+        let cek_count = read_u16(payload, &mut pos)?;
+        for _ in 0..cek_count {
+            let _db_id = read_u32(payload, &mut pos)?;
+            let _cek_id = read_u32(payload, &mut pos)?;
+            let _cek_ver = read_u32(payload, &mut pos)?;
+            let _md_ver = read_slice(payload, &mut pos, 8)?;
+            let ek_cnt = read_u8(payload, &mut pos)?;
+            for _ in 0..ek_cnt {
+                let val_len = read_u16(payload, &mut pos)? as usize;
+                let _val = read_slice(payload, &mut pos, val_len)?;
+                let prov_cch = read_u8(payload, &mut pos)? as usize;
+                let _prov = read_slice(payload, &mut pos, prov_cch * 2)?;
+                let path_cch = read_u16(payload, &mut pos)? as usize;
+                let _path = read_slice(payload, &mut pos, path_cch * 2)?;
+                let algo_cch = read_u8(payload, &mut pos)? as usize;
+                let _algo = read_slice(payload, &mut pos, algo_cch * 2)?;
+            }
+        }
+    }
+
     let cap = col_count.min(payload.len() / 8);
     let mut col_names = Vec::with_capacity(cap);
     let mut col_types: Vec<TdsWireType> = Vec::with_capacity(cap);
 
     for _ in 0..col_count {
         let _user_type = read_u32(payload, &mut pos)?;
-        let _flags = read_u16(payload, &mut pos)?;
+        let flags = read_u16(payload, &mut pos)?;
         let wire = parse_tds_type_info(payload, &mut pos)?;
+        if client_ce && (flags & 0x0800) != 0 {
+            let _ord = read_u16(payload, &mut pos)?;
+            let _base_ut = read_u32(payload, &mut pos)?;
+            let _base_wire = parse_tds_type_info(payload, &mut pos)?;
+            let enc_algo = read_u8(payload, &mut pos)?;
+            if enc_algo == 0 {
+                let cch = read_u8(payload, &mut pos)? as usize;
+                let _ = read_slice(payload, &mut pos, cch * 2)?;
+            }
+            let _enc_type = read_u8(payload, &mut pos)?;
+            let _norm_ver = read_u8(payload, &mut pos)?;
+        }
         let name_cch = read_u8(payload, &mut pos)? as usize;
         let name_bytes = read_slice(payload, &mut pos, name_cch * 2)?;
         col_names.push(decode_utf16le(name_bytes));

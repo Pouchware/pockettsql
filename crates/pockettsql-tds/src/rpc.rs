@@ -54,6 +54,7 @@ pub fn parse_rpc(payload: &[u8]) -> Result<RpcCall, SqlError> {
         let status_flags = payload[pos];
         pos += 1;
         let is_output = (status_flags & 0x01) != 0;
+        let is_encrypted = (status_flags & 0x08) != 0;
 
         if payload.get(pos) == Some(&0xF3) {
             pos += 1;
@@ -62,8 +63,22 @@ pub fn parse_rpc(payload: &[u8]) -> Result<RpcCall, SqlError> {
         } else {
             let wire = parse_tds_type_info(payload, &mut pos)?;
             let value = read_tds_type_value(payload, &mut pos, &wire)?;
-            let sql_type = wire.sql_type;
-            params.push(RpcParam::simple(name, value, sql_type, is_output));
+            let sql_type = if is_encrypted {
+                let base_wire = parse_tds_type_info(payload, &mut pos)?;
+                let enc_algo = read_u8(payload, &mut pos)?;
+                if enc_algo == 0 {
+                    let _algo_name = read_b_varchar(payload, &mut pos)?;
+                }
+                let _enc_type = read_u8(payload, &mut pos)?;
+                // DatabaseId(4) + CekId(4) + CekVersion(4) + CekMDVersion(8) + NormalizationRuleVersion(1) = 21 bytes
+                let _crypto_key_meta = read_slice(payload, &mut pos, 21)?;
+                base_wire.sql_type
+            } else {
+                wire.sql_type
+            };
+            let mut rp = RpcParam::simple(name, value, sql_type, is_output);
+            rp.is_encrypted = is_encrypted;
+            params.push(rp);
         }
     }
 
@@ -161,6 +176,7 @@ fn parse_tvp_param(
         value: SqlValue::Null,
         sql_type: SqlType::NVarChar(None),
         is_output,
+        is_encrypted: false,
         tvp_type: Some(full_type),
         tvp_cols,
         tvp_rows: Some(rows),

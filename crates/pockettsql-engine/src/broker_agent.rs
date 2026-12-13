@@ -633,42 +633,12 @@ impl Session {
             }
         } else {
             let cols = vec![
-                ColumnMeta {
-                    name: "conversation_handle".into(),
-                    sql_type: SqlType::UniqueIdentifier,
-                    nullable: false,
-                    is_identity: false,
-                },
-                ColumnMeta {
-                    name: "message_type_name".into(),
-                    sql_type: SqlType::NVarChar(Some(256)),
-                    nullable: false,
-                    is_identity: false,
-                },
-                ColumnMeta {
-                    name: "message_body".into(),
-                    sql_type: SqlType::VarBinary(None),
-                    nullable: true,
-                    is_identity: false,
-                },
-                ColumnMeta {
-                    name: "service_name".into(),
-                    sql_type: SqlType::NVarChar(Some(512)),
-                    nullable: false,
-                    is_identity: false,
-                },
-                ColumnMeta {
-                    name: "service_contract_name".into(),
-                    sql_type: SqlType::NVarChar(Some(256)),
-                    nullable: false,
-                    is_identity: false,
-                },
-                ColumnMeta {
-                    name: "message_sequence_number".into(),
-                    sql_type: SqlType::BigInt,
-                    nullable: false,
-                    is_identity: false,
-                },
+                ColumnMeta::new("conversation_handle", SqlType::UniqueIdentifier, false, false),
+                ColumnMeta::new("message_type_name", SqlType::NVarChar(Some(256)), false, false),
+                ColumnMeta::new("message_body", SqlType::VarBinary(None), true, false),
+                ColumnMeta::new("service_name", SqlType::NVarChar(Some(512)), false, false),
+                ColumnMeta::new("service_contract_name", SqlType::NVarChar(Some(256)), false, false),
+                ColumnMeta::new("message_sequence_number", SqlType::BigInt, false, false),
             ];
             let has_custom_proj = !items.is_empty() && !matches!(items, [SelectItem::Wildcard]);
             if has_custom_proj {
@@ -712,12 +682,7 @@ impl Session {
                                     be.sql
                                 };
                                 proj_sqls.push(col_sql);
-                                out_cols.push(ColumnMeta {
-                                    name: cname,
-                                    sql_type: be.sql_type,
-                                    nullable: be.nullable,
-                                    is_identity: false,
-                                });
+                                out_cols.push(ColumnMeta::new(cname, be.sql_type, be.nullable, false));
                             }
                         }
                     }
@@ -994,30 +959,10 @@ impl Session {
         }
         outputs.push(ExecOutput::ResultSet(ResultSet {
             columns: vec![
-                ColumnMeta {
-                    name: "job_id".into(),
-                    sql_type: SqlType::UniqueIdentifier,
-                    nullable: false,
-                    is_identity: false,
-                },
-                ColumnMeta {
-                    name: "name".into(),
-                    sql_type: SqlType::NVarChar(Some(128)),
-                    nullable: false,
-                    is_identity: false,
-                },
-                ColumnMeta {
-                    name: "enabled".into(),
-                    sql_type: SqlType::TinyInt,
-                    nullable: false,
-                    is_identity: false,
-                },
-                ColumnMeta {
-                    name: "description".into(),
-                    sql_type: SqlType::NVarChar(Some(512)),
-                    nullable: true,
-                    is_identity: false,
-                },
+                ColumnMeta::new("job_id", SqlType::UniqueIdentifier, false, false),
+                ColumnMeta::new("name", SqlType::NVarChar(Some(128)), false, false),
+                ColumnMeta::new("enabled", SqlType::TinyInt, false, false),
+                ColumnMeta::new("description", SqlType::NVarChar(Some(512)), true, false),
             ],
             rows,
         }));

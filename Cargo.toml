@@ -17,11 +17,13 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
+aes = "0.8"
 aes-gcm = "0.10"
 argon2 = "0.5"
 bytes = "1"
 chrono = "0.4"
 clap = { version = "4", features = ["derive"] }
+ctr = "0.9"
 jsonwebtoken = "9"
 logos = "0.15"
 parking_lot = "0.12"

@@ -1,7 +1,9 @@
+use std::collections::HashMap;
+
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use chrono::Utc;
-use pockettsql_types::SqlError;
+use pockettsql_types::{ColumnCryptoMeta, SqlError, SqlType};
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -329,4 +331,74 @@ pub fn find_column_encryption_key_id(conn: &Connection, name: &str) -> Result<i6
             format!("Cannot find the column encryption key '{name}'."),
         )
     })
+}
+
+pub fn lookup_database_id(conn: &Connection, db_name: &str) -> u32 {
+    conn.query_row(
+        "SELECT database_id FROM __sys_databases_cache WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS",
+        params![db_name],
+        |r| r.get::<_, i64>(0),
+    )
+    .ok()
+    .map(|v| v.max(1) as u32)
+    .unwrap_or(5)
+}
+
+pub fn load_table_column_crypto_map(
+    conn: &Connection,
+    database_id: u32,
+    object_id: i64,
+) -> Result<HashMap<String, ColumnCryptoMeta>, SqlError> {
+    let mut stmt = conn
+        .prepare(
+            r#"
+            SELECT c.name, c.type_spec, COALESCE(c.encryption_type, 1), c.column_encryption_key_id,
+                   v.encrypted_value, v.encryption_algorithm_name,
+                   m.key_store_provider_name, m.key_path
+            FROM __sys_columns c
+            JOIN __sys_column_encryption_key_values v
+              ON v.column_encryption_key_id = c.column_encryption_key_id
+            JOIN __sys_column_master_keys m
+              ON m.column_master_key_id = v.column_master_key_id
+            WHERE c.object_id = ?1 AND c.column_encryption_key_id IS NOT NULL
+            "#,
+        )
+        .map_err(|e| SqlError::internal(e.to_string()))?;
+
+    let rows = stmt
+        .query_map(params![object_id], |r| {
+            let col_name: String = r.get(0)?;
+            let type_spec: String = r.get(1)?;
+            let enc_type: i64 = r.get(2)?;
+            let cek_id: i64 = r.get(3)?;
+            let encrypted_cek_value: Vec<u8> = r.get(4)?;
+            let cek_algorithm: String = r.get(5)?;
+            let provider_name: String = r.get(6)?;
+            let key_path: String = r.get(7)?;
+            let base_type =
+                SqlType::deserialize_spec(&type_spec).unwrap_or(SqlType::NVarChar(Some(256)));
+            Ok((
+                col_name.to_ascii_lowercase(),
+                ColumnCryptoMeta {
+                    database_id,
+                    cek_id: cek_id.max(1) as u32,
+                    cek_version: 1,
+                    cek_md_version: [1, 0, 0, 0, 0, 0, 0, 0],
+                    encrypted_cek_value,
+                    provider_name,
+                    key_path,
+                    cek_algorithm,
+                    encryption_type: if enc_type == 2 { 2 } else { 1 },
+                    base_type,
+                },
+            ))
+        })
+        .map_err(|e| SqlError::internal(e.to_string()))?;
+
+    let mut out = HashMap::new();
+    for item in rows {
+        let (k, v) = item.map_err(|e| SqlError::internal(e.to_string()))?;
+        out.insert(k, v);
+    }
+    Ok(out)
 }

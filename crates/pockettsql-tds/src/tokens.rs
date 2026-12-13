@@ -1,9 +1,14 @@
+use std::collections::HashMap;
+
 use chrono::Timelike;
-use pockettsql_types::{ColumnMeta, SqlDecimal, SqlError, SqlType, SqlValue, guid_to_bytes_le};
+use pockettsql_types::{
+    ColumnCryptoMeta, ColumnMeta, SqlDecimal, SqlError, SqlType, SqlValue, guid_to_bytes_le,
+};
 
 use crate::login7::encode_utf16le;
 
 const DEFAULT_COLLATION: [u8; 5] = [0x09, 0x04, 0xD0, 0x00, 0x34];
+const BIN2_COLLATION: [u8; 5] = [0x09, 0x04, 0x00, 0x20, 0x00];
 
 pub fn write_b_varchar(buf: &mut Vec<u8>, s: &str) {
     let utf16: Vec<u16> = s.encode_utf16().collect();
@@ -84,6 +89,31 @@ pub fn encode_featureextack_with(buf: &mut Vec<u8>, fedauth: bool, column_encryp
     buf.push(0xFF); // FeatureId::Terminator
 }
 
+/// Encodes MS-TDS 2.2.7.10 `FEDAUTHINFO` (`0xEE`) token containing `STSURL` (`0x01`) and `SPN` (`0x02`).
+pub fn encode_fedauthinfo(buf: &mut Vec<u8>, spn: &str, sts_url: &str) {
+    let sts_bytes = encode_utf16le(sts_url);
+    let spn_bytes = encode_utf16le(spn);
+    // Offset relative to start of CountOfInfoIDs (4 + 2 * 9 = 22 bytes).
+    let sts_offset: u32 = 22;
+    let spn_offset: u32 = sts_offset + sts_bytes.len() as u32;
+    let total_len: u32 = spn_offset + spn_bytes.len() as u32;
+
+    buf.push(0xEE);
+    buf.extend_from_slice(&total_len.to_le_bytes());
+    buf.extend_from_slice(&2_u32.to_le_bytes()); // CountOfInfoIDs
+
+    buf.push(0x01); // InfoID::STSURL
+    buf.extend_from_slice(&(sts_bytes.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&sts_offset.to_le_bytes());
+
+    buf.push(0x02); // InfoID::SPN
+    buf.extend_from_slice(&(spn_bytes.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&spn_offset.to_le_bytes());
+
+    buf.extend_from_slice(&sts_bytes);
+    buf.extend_from_slice(&spn_bytes);
+}
+
 pub fn encode_info(buf: &mut Vec<u8>, number: i32, state: u8, class: u8, msg: &str) {
     let mut body = Vec::new();
     body.extend_from_slice(&number.to_le_bytes());
@@ -120,25 +150,91 @@ pub fn encode_done(buf: &mut Vec<u8>, token: u8, status: u16, cur_cmd: u16, row_
 }
 
 pub fn encode_colmetadata(buf: &mut Vec<u8>, cols: &[ColumnMeta]) {
+    encode_colmetadata_ext(buf, cols, false);
+}
+
+pub fn encode_colmetadata_ext(buf: &mut Vec<u8>, cols: &[ColumnMeta], client_ce: bool) {
     buf.push(0x81);
     buf.extend_from_slice(&(cols.len() as u16).to_le_bytes());
 
+    let mut cek_entries: Vec<&ColumnCryptoMeta> = Vec::new();
+    let mut cek_ordinals: HashMap<(u32, u32), u16> = HashMap::new();
+    if client_ce {
+        for col in cols {
+            if let Some(cm) = &col.crypto_meta {
+                cek_ordinals.entry((cm.database_id, cm.cek_id)).or_insert_with(|| {
+                    let ord = cek_entries.len() as u16;
+                    cek_entries.push(cm);
+                    ord
+                });
+            }
+        }
+        buf.extend_from_slice(&(cek_entries.len() as u16).to_le_bytes());
+        for cm in &cek_entries {
+            buf.extend_from_slice(&cm.database_id.to_le_bytes());
+            buf.extend_from_slice(&cm.cek_id.to_le_bytes());
+            buf.extend_from_slice(&cm.cek_version.to_le_bytes());
+            buf.extend_from_slice(&cm.cek_md_version);
+            buf.push(1); // Count of EK_INFO
+            let val_len = cm.encrypted_cek_value.len().min(u16::MAX as usize);
+            buf.extend_from_slice(&(val_len as u16).to_le_bytes());
+            buf.extend_from_slice(&cm.encrypted_cek_value[..val_len]);
+            write_b_varchar(buf, &cm.provider_name);
+            write_us_varchar(buf, &cm.key_path);
+            write_b_varchar(buf, &cm.cek_algorithm);
+        }
+    }
+
     for col in cols {
         buf.extend_from_slice(&0_u32.to_le_bytes()); // UserType
-        let mut flags: u16 = 0x0009; // fNullable | fUpdateable (since nullable wire types 0x26/0x6A are used)
-        if !col.nullable {
-            flags |= 0x0001;
+        let mut flags: u16 = 0x0008; // fUpdateable
+        if col.nullable {
+            flags |= 0x0001; // fNullable
         }
         if col.is_identity {
             flags |= 0x0010;
         }
-        buf.extend_from_slice(&flags.to_le_bytes());
-        write_type_info(buf, &col.sql_type);
+        if client_ce && let Some(cm) = &col.crypto_meta {
+            flags |= 0x0800; // fEncrypted
+            buf.extend_from_slice(&flags.to_le_bytes());
+            // Outer wire type: BIGVARBINARY(8000)
+            buf.push(0xA5);
+            buf.extend_from_slice(&8000_u16.to_le_bytes());
+            // CryptoMetadata
+            let ord = *cek_ordinals.get(&(cm.database_id, cm.cek_id)).unwrap_or(&0);
+            buf.extend_from_slice(&ord.to_le_bytes());
+            buf.extend_from_slice(&0_u32.to_le_bytes()); // Base UserType
+            let coll = if cm.encryption_type == 1 {
+                BIN2_COLLATION
+            } else {
+                DEFAULT_COLLATION
+            };
+            write_type_info_with_collation(buf, &cm.base_type, coll);
+            buf.push(2); // EncryptionAlgo = AEAD_AES_256_CBC_HMAC_SHA_256
+            buf.push(cm.encryption_type);
+            buf.push(1); // NormalizationRuleVersion
+        } else {
+            // Nullable wire types are always used (0x26/0x6A etc.) so keep fNullable/fUpdateable compatible.
+            if !col.nullable {
+                flags |= 0x0001;
+            }
+            buf.extend_from_slice(&flags.to_le_bytes());
+            if col.crypto_meta.is_some() {
+                buf.push(0xA5);
+                buf.extend_from_slice(&8000_u16.to_le_bytes());
+            } else {
+                write_type_info(buf, &col.sql_type);
+            }
+        }
         write_b_varchar(buf, &col.name);
     }
 }
 
 pub fn write_type_info(buf: &mut Vec<u8>, ty: &SqlType) {
+    write_type_info_with_collation(buf, ty, DEFAULT_COLLATION);
+}
+
+fn write_type_info_with_collation(buf: &mut Vec<u8>, ty: &SqlType, collation: [u8; 5]) {
     match ty {
         SqlType::Bit => {
             buf.push(0x68); // BITNTYPE
@@ -188,7 +284,7 @@ pub fn write_type_info(buf: &mut Vec<u8>, ty: &SqlType) {
             buf.push(0xE7); // NVARCHARTYPE
             let bytes_len = ((*n as u32) * 2).clamp(2, 8000) as u16;
             buf.extend_from_slice(&bytes_len.to_le_bytes());
-            buf.extend_from_slice(&DEFAULT_COLLATION);
+            buf.extend_from_slice(&collation);
         }
         SqlType::VarChar(opt) | SqlType::NVarChar(opt) => {
             buf.push(0xE7); // NVARCHARTYPE
@@ -197,13 +293,13 @@ pub fn write_type_info(buf: &mut Vec<u8>, ty: &SqlType) {
                 None => 0xFFFF,
             };
             buf.extend_from_slice(&bytes_len.to_le_bytes());
-            buf.extend_from_slice(&DEFAULT_COLLATION);
+            buf.extend_from_slice(&collation);
         }
         SqlType::NChar(n) => {
             buf.push(0xE7);
             let bytes_len = ((*n as u32) * 2).clamp(2, 8000) as u16;
             buf.extend_from_slice(&bytes_len.to_le_bytes());
-            buf.extend_from_slice(&DEFAULT_COLLATION);
+            buf.extend_from_slice(&collation);
         }
         SqlType::Binary(n) => {
             buf.push(0xA5); // BIGVARBINTYPE
@@ -259,7 +355,11 @@ pub fn write_type_info(buf: &mut Vec<u8>, ty: &SqlType) {
 pub fn encode_row(buf: &mut Vec<u8>, cols: &[ColumnMeta], values: &[SqlValue]) {
     buf.push(0xD1); // ROW token
     for (col, val) in cols.iter().zip(values.iter()) {
-        write_type_value(buf, &col.sql_type, val);
+        if col.crypto_meta.is_some() {
+            write_type_value(buf, &SqlType::VarBinary(Some(8000)), val);
+        } else {
+            write_type_value(buf, &col.sql_type, val);
+        }
     }
 }
 

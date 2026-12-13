@@ -2,8 +2,7 @@ use std::collections::HashMap;
 
 use pockettsql_catalog::{find_fulltext_index, find_module};
 use pockettsql_parser::{
-    AssignOp, BinaryOp, Expr, ForXmlMode, FunctionArg, FunctionKind, ObjectName, Quantifier,
-    Stmt, UnaryOp,
+    AssignOp, BinaryOp, Expr, FunctionArg, FunctionKind, ObjectName, Quantifier, Stmt, UnaryOp,
 };
 use pockettsql_types::{SqlDecimal, SqlError, SqlType, SqlValue, parse_guid_str};
 
@@ -172,6 +171,13 @@ pub fn lower_expr(
         },
         Expr::CompoundIdent(parts) => {
             let col_name = parts.last().map(|s| s.as_str()).unwrap_or("");
+            if parts.len() == 2 && col_name == "__pockettsql_tgt_rowid" {
+                return Ok(BoundExpr {
+                    sql: format!("{}.rowid", sqlite_ident(&parts[0])),
+                    sql_type: SqlType::BigInt,
+                    nullable: false,
+                });
+            }
             let qual = if parts.len() >= 2 {
                 Some(parts[parts.len() - 2].as_str())
             } else {
@@ -420,6 +426,13 @@ pub fn lower_expr(
                             "(({}) {} ({}) COLLATE DateTimeOffset_UTC)",
                             l.sql, sym, r.sql
                         )
+                    } else if matches!(l.sql_type, SqlType::HierarchyId)
+                        || matches!(r.sql_type, SqlType::HierarchyId)
+                    {
+                        format!(
+                            "(({}) {} ({}) COLLATE TSQL_HIERARCHYID)",
+                            l.sql, sym, r.sql
+                        )
                     } else if has_explicit_collate {
                         format!("(({}) {} ({}))", l.sql, sym, r.sql)
                     } else if l.sql_type.is_string() || r.sql_type.is_string() {
@@ -512,11 +525,16 @@ pub fn lower_expr(
             let mut fn_args = vec![if *absent_on_null { "1" } else { "0" }.to_string()];
             for (k, v) in pairs {
                 fn_args.push(lower_expr(k, ctx, scope)?.sql);
-                fn_args.push(lower_expr(v, ctx, scope)?.sql);
+                let v_be = lower_expr(v, ctx, scope)?;
+                let is_raw = matches!(v_be.sql_type, SqlType::Json)
+                    || matches!(v, Expr::JsonObject { .. } | Expr::JsonArray { .. })
+                    || matches!(v, Expr::FunctionCall { name, .. } if name.table_name().eq_ignore_ascii_case("JSON_QUERY"));
+                fn_args.push(v_be.sql);
+                fn_args.push(if is_raw { "1" } else { "0" }.to_string());
             }
             Ok(BoundExpr {
-                sql: format!("tsql_json_object({})", fn_args.join(", ")),
-                sql_type: SqlType::NVarChar(None),
+                sql: format!("tsql_json_object_typed({})", fn_args.join(", ")),
+                sql_type: SqlType::Json,
                 nullable: false,
             })
         }
@@ -526,11 +544,16 @@ pub fn lower_expr(
         } => {
             let mut fn_args = vec![if *absent_on_null { "1" } else { "0" }.to_string()];
             for item in items {
-                fn_args.push(lower_expr(item, ctx, scope)?.sql);
+                let b = lower_expr(item, ctx, scope)?;
+                let is_raw = matches!(b.sql_type, SqlType::Json)
+                    || matches!(item, Expr::JsonObject { .. } | Expr::JsonArray { .. })
+                    || matches!(item, Expr::FunctionCall { name, .. } if name.table_name().eq_ignore_ascii_case("JSON_QUERY"));
+                fn_args.push(b.sql);
+                fn_args.push(if is_raw { "1" } else { "0" }.to_string());
             }
             Ok(BoundExpr {
-                sql: format!("tsql_json_array({})", fn_args.join(", ")),
-                sql_type: SqlType::NVarChar(None),
+                sql: format!("tsql_json_array_typed({})", fn_args.join(", ")),
+                sql_type: SqlType::Json,
                 nullable: false,
             })
         }
@@ -681,7 +704,22 @@ pub fn lower_expr(
             let lhs = lower_expr(expr, ctx, scope)?;
             let pat = lower_expr(pattern, ctx, scope)?;
             let eq_val = if *negated { "0" } else { "1" };
-            let call = if let Some(e) = escape {
+            let coll_opt = infer_expr_collation(expr, ctx).or_else(|| infer_expr_collation(pattern, ctx));
+            let is_cs = coll_opt
+                .as_deref()
+                .map(|c| {
+                    let up = c.to_ascii_uppercase();
+                    up.contains("_CS_") || up.ends_with("_BIN") || up.ends_with("_BIN2")
+                })
+                .unwrap_or(false);
+            let call = if is_cs {
+                let esc_sql = if let Some(e) = escape {
+                    lower_expr(e, ctx, scope)?.sql
+                } else {
+                    "NULL".into()
+                };
+                format!("tsql_like_collated({}, {}, {esc_sql}, 1)", lhs.sql, pat.sql)
+            } else if let Some(e) = escape {
                 let be = lower_expr(e, ctx, scope)?;
                 format!("tsql_like({}, {}, {})", lhs.sql, pat.sql, be.sql)
             } else {
@@ -757,11 +795,8 @@ pub fn lower_expr(
             })
         }
         Expr::Subquery(sq) => {
-            if let Some(fx) = &sq.for_xml
-                && matches!(fx.mode, ForXmlMode::Path(Some(ref p)) if p.is_empty())
-                && let pockettsql_parser::SetExpr::Query(q) = &sq.body
-            {
-                return crate::binder::lower_for_xml_path_scalar(q, &sq.order_by, ctx, scope);
+            if let Some(fx) = &sq.for_xml {
+                return crate::binder::lower_for_xml_scalar(sq, fx, ctx, scope);
             }
             let sub = lower_correlated_subquery(sq, ctx, scope)?;
             let ty = sub
@@ -869,7 +904,11 @@ pub fn lower_expr(
                     nullable: inner.nullable,
                 });
             }
-            if matches!(inner.sql_type, SqlType::VarBinary(_) | SqlType::Binary(_)) {
+            let is_style_zero = match style {
+                None => true,
+                Some(e) => matches!(e.as_ref(), Expr::Int(s) if s == "0"),
+            };
+            if is_style_zero && matches!(inner.sql_type, SqlType::VarBinary(_) | SqlType::Binary(_)) {
                 match sql_type {
                     SqlType::NVarChar(_) | SqlType::NChar(_) => {
                         return Ok(BoundExpr {
@@ -913,12 +952,14 @@ pub fn lower_expr(
             args,
             within_group,
             over,
+            ignore_nulls,
         } => lower_function_call(
             name,
             *distinct,
             args,
             within_group.as_deref(),
             over.as_ref(),
+            *ignore_nulls,
             ctx,
             scope,
         ),
@@ -980,12 +1021,14 @@ pub fn lower_expr(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lower_function_call(
     name: &ObjectName,
     distinct: bool,
     args: &[FunctionArg],
     within_group: Option<&[pockettsql_parser::OrderByExpr]>,
     over: Option<&pockettsql_parser::WindowSpec>,
+    ignore_nulls: bool,
     ctx: &mut BindContext<'_>,
     scope: &[ScopeColumn],
 ) -> Result<BoundExpr, SqlError> {
@@ -1365,7 +1408,11 @@ fn lower_function_call(
             nullable: true,
         },
         "SCOPE_IDENTITY" => {
-            let idx = ctx.push_param(SqlValue::BigInt(ctx.last_identity));
+            let val = match ctx.last_identity {
+                Some(id) => SqlValue::BigInt(id),
+                None => SqlValue::Null,
+            };
+            let idx = ctx.push_param(val);
             BoundExpr {
                 sql: format!("?{idx}"),
                 sql_type: SqlType::Decimal {
@@ -1427,11 +1474,29 @@ fn lower_function_call(
                 nullable: true,
             }
         }
-        "ISNULL" => BoundExpr {
-            sql: format!("COALESCE({})", arg_sqls.join(", ")),
-            sql_type: arg_types.first().cloned().unwrap_or(SqlType::Null),
-            nullable: arg_types.get(1).is_none(),
-        },
+        "ISNULL" => {
+            let first_ty = arg_types.first().cloned().unwrap_or(SqlType::Null);
+            let raw_coalesce = format!("COALESCE({})", arg_sqls.join(", "));
+            let sql = if matches!(
+                first_ty,
+                SqlType::Char(_)
+                    | SqlType::VarChar(Some(_))
+                    | SqlType::NChar(_)
+                    | SqlType::NVarChar(Some(_))
+                    | SqlType::Binary(_)
+                    | SqlType::VarBinary(_)
+            ) {
+                let spec_idx = ctx.push_param(SqlValue::String(first_ty.serialize_spec()));
+                format!("tsql_convert(?{spec_idx}, {raw_coalesce}, 0, 0)")
+            } else {
+                raw_coalesce
+            };
+            BoundExpr {
+                sql,
+                sql_type: first_ty,
+                nullable: arg_types.get(1).is_none(),
+            }
+        }
         "COALESCE" => {
             let ty = arg_types
                 .iter()
@@ -1611,7 +1676,49 @@ fn lower_function_call(
             sql_type: SqlType::Binary(10),
             nullable: false,
         },
-        "UPPER" | "LOWER" | "LTRIM" | "RTRIM" | "TRIM" => BoundExpr {
+        "UPPER" => {
+            let is_tr = args
+                .first()
+                .and_then(|a| match a {
+                    FunctionArg::Expr(e) => infer_expr_collation(e, ctx),
+                    FunctionArg::Star => None,
+                })
+                .is_some_and(|c| c.to_ascii_uppercase().starts_with("TURKISH"));
+            BoundExpr {
+                sql: format!(
+                    "tsql_upper({}, {})",
+                    arg_sqls.first().map(String::as_str).unwrap_or("NULL"),
+                    if is_tr { 1 } else { 0 }
+                ),
+                sql_type: arg_types
+                    .first()
+                    .cloned()
+                    .unwrap_or(SqlType::NVarChar(None)),
+                nullable: true,
+            }
+        }
+        "LOWER" => {
+            let is_tr = args
+                .first()
+                .and_then(|a| match a {
+                    FunctionArg::Expr(e) => infer_expr_collation(e, ctx),
+                    FunctionArg::Star => None,
+                })
+                .is_some_and(|c| c.to_ascii_uppercase().starts_with("TURKISH"));
+            BoundExpr {
+                sql: format!(
+                    "tsql_lower({}, {})",
+                    arg_sqls.first().map(String::as_str).unwrap_or("NULL"),
+                    if is_tr { 1 } else { 0 }
+                ),
+                sql_type: arg_types
+                    .first()
+                    .cloned()
+                    .unwrap_or(SqlType::NVarChar(None)),
+                nullable: true,
+            }
+        }
+        "LTRIM" | "RTRIM" | "TRIM" => BoundExpr {
             sql: format!("{fn_upper}({})", arg_sqls.join(", ")),
             sql_type: arg_types
                 .first()
@@ -1656,21 +1763,40 @@ fn lower_function_call(
             let arg_ty = arg_types.first().cloned().unwrap_or(SqlType::Float);
             let inner = arg_sqls.join(", ");
             if arg_ty.is_integer() {
-                BoundExpr {
-                    sql: format!("CAST(AVG({distinct_prefix}{inner}) AS INTEGER)"),
-                    sql_type: arg_ty,
-                    nullable: true,
+                if over.is_some() {
+                    BoundExpr {
+                        sql: format!("AVG({distinct_prefix}{inner})"),
+                        sql_type: arg_ty,
+                        nullable: true,
+                    }
+                } else {
+                    BoundExpr {
+                        sql: format!("CAST(AVG({distinct_prefix}{inner}) AS INTEGER)"),
+                        sql_type: arg_ty,
+                        nullable: true,
+                    }
                 }
             } else if arg_ty.is_decimal() {
-                BoundExpr {
-                    sql: format!(
-                        "tsql_convert('DECIMAL(38,6)', AVG({distinct_prefix}CAST({inner} AS REAL)), 0, 0)"
-                    ),
-                    sql_type: SqlType::Decimal {
-                        precision: 38,
-                        scale: 6,
-                    },
-                    nullable: true,
+                if over.is_some() {
+                    BoundExpr {
+                        sql: format!("AVG({distinct_prefix}CAST({inner} AS REAL))"),
+                        sql_type: SqlType::Decimal {
+                            precision: 38,
+                            scale: 6,
+                        },
+                        nullable: true,
+                    }
+                } else {
+                    BoundExpr {
+                        sql: format!(
+                            "tsql_convert('DECIMAL(38,6)', AVG({distinct_prefix}CAST({inner} AS REAL)), 0, 0)"
+                        ),
+                        sql_type: SqlType::Decimal {
+                            precision: 38,
+                            scale: 6,
+                        },
+                        nullable: true,
+                    }
                 }
             } else {
                 BoundExpr {
@@ -1755,6 +1881,16 @@ fn lower_function_call(
                 arg_sqls[0], arg_sqls[1], arg_sqls[2]
             ),
             sql_type: SqlType::Int,
+            nullable: true,
+        },
+        "FIRST_VALUE" if ignore_nulls => BoundExpr {
+            sql: format!("tsql_first_non_null({})", arg_sqls.join(", ")),
+            sql_type: arg_types.first().cloned().unwrap_or(SqlType::NVarChar(None)),
+            nullable: true,
+        },
+        "LAST_VALUE" if ignore_nulls => BoundExpr {
+            sql: format!("tsql_last_non_null({})", arg_sqls.join(", ")),
+            sql_type: arg_types.first().cloned().unwrap_or(SqlType::NVarChar(None)),
             nullable: true,
         },
         "LAG" | "LEAD" | "FIRST_VALUE" | "LAST_VALUE" => BoundExpr {
@@ -1913,11 +2049,7 @@ fn lower_function_call(
             } else {
                 "tsql_least"
             };
-            let ret_ty = arg_types
-                .iter()
-                .find(|t| **t != SqlType::Null)
-                .cloned()
-                .unwrap_or(SqlType::Int);
+            let ret_ty = promote_greatest_type(&arg_types);
             BoundExpr {
                 sql: format!("{sql_fn}({})", arg_sqls.join(", ")),
                 sql_type: ret_ty,
@@ -2206,6 +2338,144 @@ fn lower_function_call(
             sql_type: SqlType::NVarChar(Some(256)),
             nullable: true,
         },
+        "OBJECT_SCHEMA_NAME" if !arg_sqls.is_empty() => BoundExpr {
+            sql: format!(
+                "COALESCE((SELECT s.name FROM __sys_tables t JOIN __sys_schemas s ON s.schema_id = t.schema_id WHERE t.object_id = ({0}) LIMIT 1), (SELECT s.name FROM __sys_modules m JOIN __sys_schemas s ON s.schema_id = m.schema_id WHERE m.object_id = ({0}) LIMIT 1))",
+                arg_sqls[0]
+            ),
+            sql_type: SqlType::NVarChar(Some(128)),
+            nullable: true,
+        },
+        "STR" => BoundExpr {
+            sql: format!("tsql_str({})", arg_sqls.join(", ")),
+            sql_type: SqlType::VarChar(None),
+            nullable: true,
+        },
+        "DIFFERENCE" => BoundExpr {
+            sql: format!("tsql_difference({})", arg_sqls.join(", ")),
+            sql_type: SqlType::Int,
+            nullable: true,
+        },
+        "HASHBYTES" if arg_sqls.len() >= 2 => {
+            let is_uni = i32::from(matches!(
+                arg_types.get(1),
+                Some(SqlType::NVarChar(_) | SqlType::NChar(_))
+            ));
+            BoundExpr {
+                sql: format!("tsql_hashbytes({}, {}, {is_uni})", arg_sqls[0], arg_sqls[1]),
+                sql_type: SqlType::VarBinary(Some(8000)),
+                nullable: true,
+            }
+        }
+        "COMPRESS" if !arg_sqls.is_empty() => {
+            let is_uni = i32::from(matches!(
+                arg_types.first(),
+                Some(SqlType::NVarChar(_) | SqlType::NChar(_))
+            ));
+            BoundExpr {
+                sql: format!("tsql_compress({}, {is_uni})", arg_sqls[0]),
+                sql_type: SqlType::VarBinary(None),
+                nullable: true,
+            }
+        }
+        "DECOMPRESS" => BoundExpr {
+            sql: format!("tsql_decompress({})", arg_sqls.join(", ")),
+            sql_type: SqlType::VarBinary(None),
+            nullable: true,
+        },
+        "VARP" | "VAR" | "STDEVP" | "STDEV" => {
+            let sql_fn = format!("tsql_{}", fn_upper.to_ascii_lowercase());
+            BoundExpr {
+                sql: format!("{sql_fn}({distinct_prefix}{})", arg_sqls.join(", ")),
+                sql_type: SqlType::Float,
+                nullable: true,
+            }
+        }
+        "PI" => BoundExpr {
+            sql: "tsql_pi()".into(),
+            sql_type: SqlType::Float,
+            nullable: false,
+        },
+        "SIN" | "COS" | "TAN" | "COT" | "ACOS" | "ASIN" | "ATAN" | "ATN2" | "DEGREES"
+        | "RADIANS" => {
+            let sql_fn = format!("tsql_{}", fn_upper.to_ascii_lowercase());
+            let ty = if matches!(fn_upper.as_str(), "DEGREES" | "RADIANS")
+                && matches!(arg_types.first(), Some(SqlType::Decimal { .. }))
+            {
+                SqlType::Decimal {
+                    precision: 38,
+                    scale: 10,
+                }
+            } else {
+                SqlType::Float
+            };
+            BoundExpr {
+                sql: format!("{sql_fn}({})", arg_sqls.join(", ")),
+                sql_type: ty,
+                nullable: true,
+            }
+        }
+        "LEFT_SHIFT" | "RIGHT_SHIFT" => {
+            if ctx.vars.compat_level() < 160 {
+                return Err(SqlError::new(
+                    195,
+                    15,
+                    10,
+                    format!("'{fn_upper}' is not a recognized built-in function name."),
+                ));
+            }
+            let sql_fn = format!("tsql_{}", fn_upper.to_ascii_lowercase());
+            BoundExpr {
+                sql: format!("{sql_fn}({})", arg_sqls.join(", ")),
+                sql_type: arg_types.first().cloned().unwrap_or(SqlType::BigInt),
+                nullable: true,
+            }
+        }
+        "GET_BIT" => {
+            if ctx.vars.compat_level() < 160 {
+                return Err(SqlError::new(
+                    195,
+                    15,
+                    10,
+                    "'GET_BIT' is not a recognized built-in function name.",
+                ));
+            }
+            BoundExpr {
+                sql: format!("tsql_get_bit({})", arg_sqls.join(", ")),
+                sql_type: SqlType::Bit,
+                nullable: true,
+            }
+        }
+        "SET_BIT" => {
+            if ctx.vars.compat_level() < 160 {
+                return Err(SqlError::new(
+                    195,
+                    15,
+                    10,
+                    "'SET_BIT' is not a recognized built-in function name.",
+                ));
+            }
+            BoundExpr {
+                sql: format!("tsql_set_bit({})", arg_sqls.join(", ")),
+                sql_type: arg_types.first().cloned().unwrap_or(SqlType::BigInt),
+                nullable: true,
+            }
+        }
+        "BIT_COUNT" => {
+            if ctx.vars.compat_level() < 160 {
+                return Err(SqlError::new(
+                    195,
+                    15,
+                    10,
+                    "'BIT_COUNT' is not a recognized built-in function name.",
+                ));
+            }
+            BoundExpr {
+                sql: format!("tsql_bit_count({})", arg_sqls.join(", ")),
+                sql_type: SqlType::BigInt,
+                nullable: true,
+            }
+        }
         other => BoundExpr {
             sql: format!("{other}({distinct_prefix}{})", arg_sqls.join(", ")),
             sql_type: SqlType::NVarChar(None),
@@ -2266,9 +2536,52 @@ fn lower_function_call(
             over_parts.push(frame.clone());
         }
         base.sql = format!("{} OVER ({})", base.sql, over_parts.join(" "));
+        if fn_upper == "AVG" {
+            let arg_ty = arg_types.first().cloned().unwrap_or(SqlType::Float);
+            if arg_ty.is_integer() {
+                base.sql = format!("CAST(({}) AS INTEGER)", base.sql);
+            } else if arg_ty.is_decimal() {
+                base.sql = format!("tsql_convert('DECIMAL(38,6)', ({}), 0, 0)", base.sql);
+            }
+        }
     }
 
     Ok(base)
+}
+
+fn promote_greatest_type(types: &[SqlType]) -> SqlType {
+    if types.iter().any(|t| matches!(t, SqlType::Float | SqlType::Real)) {
+        return SqlType::Float;
+    }
+    let mut max_p = 0u8;
+    let mut max_s = 0u8;
+    let mut any_dec = false;
+    for t in types {
+        match t {
+            SqlType::Decimal { precision, scale } => {
+                any_dec = true;
+                max_p = max_p.max(*precision);
+                max_s = max_s.max(*scale);
+            }
+            SqlType::Money => {
+                any_dec = true;
+                max_p = max_p.max(19);
+                max_s = max_s.max(4);
+            }
+            _ => {}
+        }
+    }
+    if any_dec {
+        return SqlType::Decimal {
+            precision: max_p.max(12),
+            scale: max_s,
+        };
+    }
+    types
+        .iter()
+        .find(|t| **t != SqlType::Null)
+        .cloned()
+        .unwrap_or(SqlType::Int)
 }
 
 fn is_known_type_method(up: &str) -> bool {

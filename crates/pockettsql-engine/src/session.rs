@@ -77,7 +77,7 @@ pub struct Session {
     pub(crate) vars: HashMap<String, (SqlType, SqlValue)>,
     pub(crate) rowcount: i32,
     trancount: i32,
-    last_identity: i64,
+    last_identity: Option<i64>,
     last_error: i32,
     pub(crate) nocount: bool,
     last_catch_error: Option<SqlError>,
@@ -87,6 +87,7 @@ pub struct Session {
     temp_counter: u64,
     initial_db: String,
     xact_abort: bool,
+    xact_uncommittable: bool,
     identity_insert_table: Option<String>,
     attached_dbs: RefCell<HashMap<String, String>>,
     trigger_depth: u8,
@@ -214,7 +215,7 @@ impl Session {
             vars: HashMap::new(),
             rowcount: 0,
             trancount: 0,
-            last_identity: 0,
+            last_identity: None,
             last_error: 0,
             nocount: false,
             last_catch_error: None,
@@ -224,6 +225,7 @@ impl Session {
             temp_counter: 0,
             initial_db: canonical,
             xact_abort: false,
+            xact_uncommittable: false,
             identity_insert_table: None,
             attached_dbs: RefCell::new(HashMap::new()),
             trigger_depth: 0,
@@ -303,10 +305,11 @@ impl Session {
         self.vars.clear();
         self.prepared.clear();
         self.rowcount = 0;
-        self.last_identity = 0;
+        self.last_identity = None;
         self.last_error = 0;
         self.nocount = false;
         self.xact_abort = false;
+        self.xact_uncommittable = false;
         self.last_catch_error = None;
         self.identity_insert_table = None;
         self.runtime.write().session_context.clear();
@@ -487,7 +490,7 @@ impl Session {
     }
 
     pub(crate) fn set_last_identity(&mut self, id: i64) {
-        self.last_identity = id;
+        self.last_identity = Some(id);
     }
 
     pub(crate) fn run_bound_query_pub(
@@ -671,6 +674,14 @@ impl Session {
                 "The COMMIT TRANSACTION request has no corresponding BEGIN TRANSACTION.",
             ));
         }
+        if self.xact_uncommittable {
+            return Err(SqlError::new(
+                3930,
+                16,
+                1,
+                "The current transaction cannot be committed and cannot support operations that write to the log file. Roll back the transaction.",
+            ));
+        }
         self.trancount -= 1;
         if self.trancount == 0 {
             if !self.tx_sqlite_active
@@ -758,6 +769,7 @@ impl Session {
             self.tx_sqlite_active = false;
         }
         self.trancount = 0;
+        self.xact_uncommittable = false;
         self.tx_has_writes = false;
         self.tx_touched_rows.clear();
         self.tx_staged_ops.clear();
@@ -1136,6 +1148,7 @@ impl Session {
                 "SP_CDC_DISABLE_DB" | "SYS.SP_CDC_DISABLE_DB" | "DBO.SP_CDC_DISABLE_DB" => {
                     pockettsql_catalog::cdc_disable_db(&self.conn)?;
                 }
+                "SP_CDC_SCAN" | "SYS.SP_CDC_SCAN" | "DBO.SP_CDC_SCAN" => {}
                 "SP_CDC_ENABLE_TABLE"
                 | "SYS.SP_CDC_ENABLE_TABLE"
                 | "DBO.SP_CDC_ENABLE_TABLE" => {
@@ -2951,6 +2964,10 @@ impl Session {
             } => match self.exec_stmt_list(try_body, outputs) {
                 Ok(sig) => Ok(sig),
                 Err(err) => {
+                    self.last_error = err.number;
+                    if self.xact_abort && self.trancount > 0 {
+                        self.xact_uncommittable = true;
+                    }
                     let prev = self.last_catch_error.replace(err);
                     let res = self.exec_stmt_list(catch_body, outputs);
                     self.last_catch_error = prev;
@@ -3019,10 +3036,16 @@ impl Session {
                 message,
                 severity,
                 state,
+                args,
             } => {
-                let msg = self
+                let raw_msg = self
                     .eval_expr_typed(message, None)?
                     .to_display_string();
+                let mut eval_args = Vec::with_capacity(args.len());
+                for a in args {
+                    eval_args.push(self.eval_expr_typed(a, None)?);
+                }
+                let msg = format_raiserror_message(&raw_msg, &eval_args);
                 let sev = self
                     .eval_expr_typed(severity, Some(&SqlType::Int))?
                     .as_i64()?
@@ -3120,7 +3143,7 @@ impl Session {
             let count = rows.len() as u64;
             self.rowcount = count as i32;
             if bound.track_identity {
-                self.last_identity = self.conn.last_insert_rowid();
+                self.last_identity = Some(self.conn.last_insert_rowid());
             }
             if let Some((into_phys, into_cols)) = &bound.output_into {
                 self.insert_rows_into_physical(into_phys, into_cols, &rows)?;
@@ -3218,7 +3241,7 @@ impl Session {
             };
             self.rowcount = affected as i32;
             if let Some(lid) = lid_opt {
-                self.last_identity = lid;
+                self.last_identity = Some(lid);
             }
             if !self.nocount {
                 outputs.push(ExecOutput::RowCount {
@@ -4429,8 +4452,8 @@ impl Session {
             fn get_sys_var(&self, name: &str) -> Option<(SqlType, SqlValue)> {
                 self.fallback.get_sys_var(name)
             }
-            fn last_identity(&self) -> i64 {
-                0
+            fn last_identity(&self) -> Option<i64> {
+                None
             }
             fn last_catch_error(&self) -> Option<&SqlError> {
                 None
@@ -5077,10 +5100,12 @@ impl Session {
                 is_primary_key: false,
                 is_unique: false,
                 references: None,
+                fk_constraint_name: None,
                 collation: None,
                 computed_expr: None,
                 persisted: false,
                 check_expr: None,
+                check_constraint_name: None,
                 is_row_start: false,
                 is_row_end: false,
                 masking_function: None,
@@ -5587,7 +5612,7 @@ impl Session {
         let Some(meta) = meta_opt else {
             self.run_bound_write(&bound, outputs)?;
             if let Some(lid) = custom_last_id {
-                self.last_identity = lid;
+                self.last_identity = Some(lid);
             }
             return Ok(());
         };
@@ -5624,7 +5649,7 @@ impl Session {
         let count = inserted_rows.len() as u64;
         self.rowcount = count as i32;
         if bound.track_identity {
-            self.last_identity = self.conn.last_insert_rowid();
+            self.last_identity = Some(self.conn.last_insert_rowid());
         }
         if !self.nocount {
             outputs.push(ExecOutput::RowCount {
@@ -5643,12 +5668,13 @@ impl Session {
         if !upd.xml_modifies.is_empty() {
             let tm = self.resolve_user_table(&upd.target)?;
             let probe_del = DeleteStmt {
+                ctes: Vec::new(),
+                top: upd.top.clone(),
                 target: upd.target.clone(),
                 alias: upd.alias.clone(),
-                from: upd.from.clone(),
-                top: upd.top.clone(),
-                where_clause: upd.where_clause.clone(),
                 output: None,
+                from: upd.from.clone(),
+                where_clause: upd.where_clause.clone(),
             };
             let bound = bind_delete(&probe_del, &self.conn, self)?;
             let sel_sql = bound
@@ -5964,10 +5990,12 @@ impl Session {
                 is_primary_key: false,
                 is_unique: false,
                 references: None,
+                fk_constraint_name: None,
                 collation: None,
                 computed_expr: None,
                 persisted: false,
                 check_expr: None,
+                check_constraint_name: None,
                 is_row_start: false,
                 is_row_end: false,
                 masking_function: None,
@@ -6159,20 +6187,29 @@ impl SessionVarsView for Session {
                     precision: 38,
                     scale: 0,
                 },
-                SqlValue::Decimal(SqlDecimal::from_i64(self.last_identity)),
+                match self.last_identity {
+                    Some(id) => SqlValue::Decimal(SqlDecimal::from_i64(id)),
+                    None => SqlValue::Null,
+                },
             )),
             "ERROR" => Some((SqlType::Int, SqlValue::Int(self.last_error))),
             "FETCH_STATUS" => Some((SqlType::Int, SqlValue::Int(self.fetch_status))),
             "NESTLEVEL" => Some((SqlType::Int, SqlValue::Int(self.nestlevel))),
             "XACT_STATE" => Some((
                 SqlType::SmallInt,
-                SqlValue::SmallInt(if self.trancount > 0 { 1 } else { 0 }),
+                SqlValue::SmallInt(if self.xact_uncommittable {
+                    -1
+                } else if self.trancount > 0 {
+                    1
+                } else {
+                    0
+                }),
             )),
             _ => None,
         }
     }
 
-    fn last_identity(&self) -> i64 {
+    fn last_identity(&self) -> Option<i64> {
         self.last_identity
     }
 
@@ -7054,6 +7091,40 @@ fn xml_escape_attr(s: &str) -> String {
     out
 }
 
+fn format_raiserror_message(template: &str, args: &[SqlValue]) -> String {
+    if args.is_empty() {
+        return template.to_string();
+    }
+    let mut out = String::with_capacity(template.len());
+    let chars: Vec<char> = template.chars().collect();
+    let mut i = 0usize;
+    let mut arg_idx = 0usize;
+    while i < chars.len() {
+        if chars[i] == '%' && i + 1 < chars.len() {
+            if chars[i + 1] == '%' {
+                out.push('%');
+                i += 2;
+                continue;
+            }
+            let mut j = i + 1;
+            while j < chars.len() && (chars[j].is_ascii_digit() || matches!(chars[j], '-' | '+' | '.' | '*' | 'l' | 'I')) {
+                j += 1;
+            }
+            if j < chars.len() && matches!(chars[j], 'd' | 'i' | 'u' | 'o' | 'x' | 'X' | 's' | 'S') {
+                if let Some(val) = args.get(arg_idx) {
+                    out.push_str(&val.to_display_string());
+                    arg_idx += 1;
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
 fn remap_sqlite_numbered_params(
     sql_frag: &str,
     all_params: &[rusqlite::types::Value],
@@ -7376,9 +7447,6 @@ fn format_resultset_as_json(rs: &ResultSet, fj: &ForJsonSpec) -> String {
 }
 
 fn format_resultset_as_xml(rs: &ResultSet, fx: &ForXmlSpec) -> String {
-    use pockettsql_catalog::xml::{escape_xml_attr, escape_xml_text};
-
-    let mut out = String::new();
     let row_tag: Option<String> = match &fx.mode {
         ForXmlMode::Raw(opt) => Some(opt.clone().unwrap_or_else(|| "row".into())),
         ForXmlMode::Auto => Some("row".into()),
@@ -7392,69 +7460,30 @@ fn format_resultset_as_xml(rs: &ResultSet, fx: &ForXmlSpec) -> String {
         }
     };
     let use_elements = matches!(fx.mode, ForXmlMode::Path(_)) || fx.elements;
-
-    for row in &rs.rows {
-        let mut attrs_sql = String::new();
-        let mut elems_sql = String::new();
-        for (idx, (col, val)) in rs.columns.iter().zip(row.iter()).enumerate() {
-            let cname = if col.name.is_empty() {
-                format!("col_{}", idx + 1)
-            } else {
-                col.name.clone()
-            };
-            if let Some(attr_name) = cname.strip_prefix('@') {
-                if !val.is_null() {
-                    attrs_sql.push_str(&format!(
-                        " {attr_name}=\"{}\"",
-                        escape_xml_attr(&val.to_display_string())
-                    ));
-                }
-                continue;
-            }
-            if use_elements {
-                if val.is_null() {
-                    if fx.elements_xsinil {
-                        elems_sql.push_str(&format!("<{cname} xsi:nil=\"true\"/>"));
+    let col_names: Vec<String> = rs.columns.iter().map(|c| c.name.clone()).collect();
+    let rows: Vec<Vec<Option<String>>> = rs
+        .rows
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|val| {
+                    if val.is_null() {
+                        None
+                    } else {
+                        Some(val.to_display_string())
                     }
-                } else {
-                    elems_sql.push_str(&format!(
-                        "<{cname}>{}</{cname}>",
-                        escape_xml_text(&val.to_display_string())
-                    ));
-                }
-            } else if !val.is_null() {
-                attrs_sql.push_str(&format!(
-                    " {cname}=\"{}\"",
-                    escape_xml_attr(&val.to_display_string())
-                ));
-            }
-        }
-        if let Some(tag) = &row_tag {
-            let row_xmlns = if fx.elements_xsinil && fx.root.is_none() {
-                " xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\""
-            } else {
-                ""
-            };
-            if elems_sql.is_empty() {
-                out.push_str(&format!("<{tag}{row_xmlns}{attrs_sql}/>"));
-            } else {
-                out.push_str(&format!("<{tag}{row_xmlns}{attrs_sql}>{elems_sql}</{tag}>"));
-            }
-        } else {
-            out.push_str(&elems_sql);
-        }
-    }
-
-    if let Some(root_name) = &fx.root {
-        let xmlns = if fx.elements_xsinil {
-            " xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\""
-        } else {
-            ""
-        };
-        format!("<{root_name}{xmlns}>{out}</{root_name}>")
-    } else {
-        out
-    }
+                })
+                .collect()
+        })
+        .collect();
+    pockettsql_catalog::xml::format_rows_as_xml(
+        &col_names,
+        &rows,
+        row_tag.as_deref(),
+        fx.root.as_deref(),
+        use_elements,
+        fx.elements_xsinil,
+    )
 }
 
 fn insert_nested_json(
@@ -7747,10 +7776,12 @@ impl Session {
                         is_primary_key: false,
                         is_unique: false,
                         references: None,
+                        fk_constraint_name: None,
                         collation: None,
                         computed_expr: None,
                         persisted: false,
                         check_expr: None,
+                        check_constraint_name: None,
                         is_row_start: false,
                         is_row_end: false,
                         masking_function: None,

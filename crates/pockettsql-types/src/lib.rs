@@ -8,7 +8,7 @@ pub mod value;
 pub mod version;
 
 pub use collation::{
-    Collation, canonical_collation_name, compare_bin2, compare_ci_as, compare_cs_as,
+    Collation, canonical_collation_name, compare_bin2, compare_ci_ai, compare_ci_as, compare_cs_as,
     compare_turkish_ci_as, compare_turkish_cs_as, trim_trailing_spaces,
 };
 pub use decimal::SqlDecimal;

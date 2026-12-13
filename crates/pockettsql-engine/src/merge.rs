@@ -791,7 +791,11 @@ fn describe_merge_output(
                         .unwrap_or(SqlType::NVarChar(None));
                     cols.push((alias.clone().unwrap_or_else(|| id.clone()), ty));
                 }
-                _ => cols.push((alias.clone().unwrap_or_default(), SqlType::NVarChar(None))),
+                _ => {
+                    let cname = alias.clone().unwrap_or_else(|| "expr".into());
+                    let ty = infer_merge_output_type(expr, tgt_meta, src_alias, src_cols);
+                    cols.push((cname, ty));
+                }
             },
         }
     }
@@ -873,9 +877,221 @@ fn build_merge_output_row(
                         }
                     }
                 }
-                _ => row.push(SqlValue::Null),
+                _ => row.push(eval_merge_output_expr(
+                    expr,
+                    action_name,
+                    &col_map,
+                    deleted,
+                    inserted,
+                    src_alias,
+                    &src_map,
+                    src_vals,
+                )),
             },
         }
     }
     Ok(row)
+}
+
+fn infer_merge_output_type(
+    expr: &Expr,
+    tgt_meta: &TableMeta,
+    src_alias: &str,
+    src_cols: &[ColumnMeta],
+) -> SqlType {
+    match expr {
+        Expr::DollarAction => SqlType::NVarChar(Some(10)),
+        Expr::CompoundIdent(parts) if parts.len() == 2 => {
+            if parts[0].eq_ignore_ascii_case(src_alias) {
+                src_cols
+                    .iter()
+                    .find(|c| c.name.eq_ignore_ascii_case(&parts[1]))
+                    .map(|c| c.sql_type.clone())
+                    .unwrap_or(SqlType::NVarChar(None))
+            } else {
+                tgt_meta
+                    .columns
+                    .iter()
+                    .find(|c| c.name.eq_ignore_ascii_case(&parts[1]))
+                    .map(|c| c.sql_type.clone())
+                    .unwrap_or(SqlType::NVarChar(None))
+            }
+        }
+        Expr::Ident(id) => tgt_meta
+            .columns
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(id))
+            .map(|c| c.sql_type.clone())
+            .or_else(|| {
+                src_cols
+                    .iter()
+                    .find(|c| c.name.eq_ignore_ascii_case(id))
+                    .map(|c| c.sql_type.clone())
+            })
+            .unwrap_or(SqlType::NVarChar(None)),
+        Expr::Int(_) => SqlType::Int,
+        Expr::Float(_) => SqlType::Float,
+        Expr::String { .. } => SqlType::NVarChar(None),
+        Expr::Bool(_) => SqlType::Bit,
+        Expr::Cast { sql_type, .. } | Expr::Convert { sql_type, .. } => sql_type.clone(),
+        Expr::FunctionCall { name, args, .. } => {
+            let up = name.table_name().to_ascii_uppercase();
+            match up.as_str() {
+                "COALESCE" | "ISNULL" => args
+                    .iter()
+                    .filter_map(|a| match a {
+                        pockettsql_parser::FunctionArg::Expr(e) => {
+                            let ty = infer_merge_output_type(e, tgt_meta, src_alias, src_cols);
+                            if ty == SqlType::Null { None } else { Some(ty) }
+                        }
+                        pockettsql_parser::FunctionArg::Star => None,
+                    })
+                    .next()
+                    .unwrap_or(SqlType::NVarChar(None)),
+                "LEN" => SqlType::Int,
+                _ => SqlType::NVarChar(None),
+            }
+        }
+        _ => SqlType::NVarChar(None),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_merge_output_expr(
+    expr: &Expr,
+    action_name: &str,
+    col_map: &HashMap<String, usize>,
+    deleted: Option<&[SqlValue]>,
+    inserted: Option<&[SqlValue]>,
+    src_alias: &str,
+    src_map: &HashMap<String, usize>,
+    src_vals: &[SqlValue],
+) -> SqlValue {
+    let eval_sub = |e: &Expr| {
+        eval_merge_output_expr(
+            e,
+            action_name,
+            col_map,
+            deleted,
+            inserted,
+            src_alias,
+            src_map,
+            src_vals,
+        )
+    };
+    match expr {
+        Expr::DollarAction => SqlValue::String(action_name.to_string()),
+        Expr::Null | Expr::Default => SqlValue::Null,
+        Expr::Int(s) => s.parse::<i64>().map(SqlValue::BigInt).unwrap_or(SqlValue::Null),
+        Expr::Float(s) => s.parse::<f64>().map(SqlValue::Float).unwrap_or(SqlValue::Null),
+        Expr::String { value, .. } => SqlValue::String(value.clone()),
+        Expr::Bool(b) => SqlValue::Bit(*b),
+        Expr::CompoundIdent(parts) if parts.len() == 2 => {
+            if parts[0].eq_ignore_ascii_case(src_alias) {
+                src_map
+                    .get(&parts[1].to_ascii_lowercase())
+                    .and_then(|&i| src_vals.get(i).cloned())
+                    .unwrap_or(SqlValue::Null)
+            } else {
+                let src = if parts[0].eq_ignore_ascii_case("DELETED") {
+                    deleted
+                } else {
+                    inserted
+                };
+                let idx = col_map.get(&parts[1].to_ascii_lowercase()).copied();
+                match (src, idx) {
+                    (Some(vals), Some(i)) => vals.get(i).cloned().unwrap_or(SqlValue::Null),
+                    _ => SqlValue::Null,
+                }
+            }
+        }
+        Expr::Ident(id) => {
+            if let (Some(vals), Some(&i)) = (inserted.or(deleted), col_map.get(&id.to_ascii_lowercase())) {
+                vals.get(i).cloned().unwrap_or(SqlValue::Null)
+            } else if let Some(&i) = src_map.get(&id.to_ascii_lowercase()) {
+                src_vals.get(i).cloned().unwrap_or(SqlValue::Null)
+            } else {
+                SqlValue::Null
+            }
+        }
+        Expr::FunctionCall { name, args, .. } => {
+            let up = name.table_name().to_ascii_uppercase();
+            let eval_args: Vec<SqlValue> = args
+                .iter()
+                .filter_map(|a| match a {
+                    pockettsql_parser::FunctionArg::Expr(e) => Some(eval_sub(e)),
+                    pockettsql_parser::FunctionArg::Star => None,
+                })
+                .collect();
+            match up.as_str() {
+                "COALESCE" | "ISNULL" => eval_args
+                    .into_iter()
+                    .find(|v| !v.is_null())
+                    .unwrap_or(SqlValue::Null),
+                "CONCAT" => SqlValue::String(
+                    eval_args
+                        .into_iter()
+                        .filter(|v| !v.is_null())
+                        .map(|v| v.to_display_string())
+                        .collect(),
+                ),
+                "UPPER" => eval_args
+                    .first()
+                    .filter(|v| !v.is_null())
+                    .map(|v| SqlValue::String(v.to_display_string().to_uppercase()))
+                    .unwrap_or(SqlValue::Null),
+                "LOWER" => eval_args
+                    .first()
+                    .filter(|v| !v.is_null())
+                    .map(|v| SqlValue::String(v.to_display_string().to_lowercase()))
+                    .unwrap_or(SqlValue::Null),
+                "TRIM" => eval_args
+                    .first()
+                    .filter(|v| !v.is_null())
+                    .map(|v| SqlValue::String(v.to_display_string().trim().to_string()))
+                    .unwrap_or(SqlValue::Null),
+                "LEN" => eval_args
+                    .first()
+                    .filter(|v| !v.is_null())
+                    .map(|v| SqlValue::Int(v.to_display_string().trim_end_matches(' ').chars().count() as i32))
+                    .unwrap_or(SqlValue::Null),
+                _ => SqlValue::Null,
+            }
+        }
+        Expr::Unary { op: pockettsql_parser::UnaryOp::Minus, expr: inner } => match eval_sub(inner) {
+            SqlValue::Int(i) => SqlValue::Int(-i),
+            SqlValue::BigInt(i) => SqlValue::BigInt(-i),
+            SqlValue::Float(f) => SqlValue::Float(-f),
+            _ => SqlValue::Null,
+        },
+        Expr::Case {
+            operand,
+            when_clauses,
+            else_clause,
+        } => {
+            if let Some(op_e) = operand {
+                let op_v = eval_sub(op_e);
+                for (w, t) in when_clauses {
+                    if !op_v.is_null() && eval_sub(w) == op_v {
+                        return eval_sub(t);
+                    }
+                }
+            } else {
+                for (w, t) in when_clauses {
+                    let wv = eval_sub(w);
+                    let truthy = match wv {
+                        SqlValue::Bit(b) => b,
+                        SqlValue::Int(i) => i != 0,
+                        SqlValue::BigInt(i) => i != 0,
+                        _ => false,
+                    };
+                    if truthy {
+                        return eval_sub(t);
+                    }
+                }
+            }
+            else_clause.as_deref().map(eval_sub).unwrap_or(SqlValue::Null)
+        }
+        _ => SqlValue::Null,
+    }
 }

@@ -157,6 +157,7 @@ pub fn subst_expr(expr: &Expr, map: &HashMap<String, Expr>) -> Expr {
             args,
             within_group,
             over,
+            ignore_nulls,
         } => Expr::FunctionCall {
             name: name.clone(),
             distinct: *distinct,
@@ -188,6 +189,7 @@ pub fn subst_expr(expr: &Expr, map: &HashMap<String, Expr>) -> Expr {
                     .collect(),
                 frame: w.frame.clone(),
             }),
+            ignore_nulls: *ignore_nulls,
         },
         Expr::MethodCall {
             target,

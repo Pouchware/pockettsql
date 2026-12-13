@@ -3014,16 +3014,43 @@ impl<'a> Parser<'a> {
             self.expect_tok(&TokenKind::LParen)?;
             let columns = self.parse_order_by_list()?;
             self.expect_tok(&TokenKind::RParen)?;
+            let mut included_columns = Vec::new();
+            if self.eat_kw("INCLUDE") {
+                self.expect_tok(&TokenKind::LParen)?;
+                while !self.check_tok(&TokenKind::RParen) && !self.is_eof() {
+                    included_columns.push(self.parse_identifier()?);
+                    if !self.eat_tok(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                self.expect_tok(&TokenKind::RParen)?;
+            }
             let where_clause = if self.eat_kw("WHERE") {
                 Some(self.parse_expr()?)
             } else {
                 None
             };
+            if self.eat_kw("WITH") && self.check_tok(&TokenKind::LParen) {
+                self.advance();
+                let mut depth = 1usize;
+                while depth > 0 && !self.is_eof() {
+                    if self.check_tok(&TokenKind::LParen) {
+                        depth += 1;
+                    } else if self.check_tok(&TokenKind::RParen) {
+                        depth -= 1;
+                    }
+                    self.advance();
+                }
+            }
+            if self.eat_kw("ON") {
+                let _ = self.parse_identifier()?;
+            }
             return Ok(Stmt::CreateIndex(CreateIndexStmt {
                 name,
                 table,
                 unique,
                 columns,
+                included_columns,
                 where_clause,
             }));
         }

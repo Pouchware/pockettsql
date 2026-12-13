@@ -1,0 +1,391 @@
+use pockettsql_engine::{Engine, Session};
+use pockettsql_parser::parse_batches;
+use pockettsql_types::{ExecOutput, ResultSet, SqlError, SqlValue};
+
+use crate::ddl_emit::{
+    bracket_ident, emit_add_fk, emit_create_index, emit_create_sequence, emit_create_synonym,
+    emit_create_table, emit_create_table_type, escape_sql_str, format_sql_literal, qualified_name,
+};
+use crate::model::{
+    ColumnDef, DatabaseMigrationResult, MigratedDatabase, MigrationWarning, TableDef,
+    TableMigrationSummary,
+};
+
+pub fn first_rs(outputs: &[ExecOutput]) -> Option<&ResultSet> {
+    outputs.iter().find_map(|o| match o {
+        ExecOutput::ResultSet(rs) => Some(rs),
+        _ => None,
+    })
+}
+
+pub fn validate_dry_run(db: &MigratedDatabase) -> DatabaseMigrationResult {
+    let mut warnings = db.warnings.clone();
+    for tt in &db.table_types {
+        if let Err(e) = parse_batches(&emit_create_table_type(tt)) {
+            warnings.push(MigrationWarning {
+                category: "table_type_syntax".to_string(),
+                object_name: format!("{}.{}", tt.schema, tt.name),
+                message: e.message,
+            });
+        }
+    }
+    for seq in &db.sequences {
+        if let Err(e) = parse_batches(&emit_create_sequence(seq)) {
+            warnings.push(MigrationWarning {
+                category: "sequence_syntax".to_string(),
+                object_name: format!("{}.{}", seq.schema, seq.name),
+                message: e.message,
+            });
+        }
+    }
+    for t in &db.tables {
+        if let Err(e) = parse_batches(&emit_create_table(t)) {
+            warnings.push(MigrationWarning {
+                category: "table_ddl".to_string(),
+                object_name: format!("{}.{}", t.schema, t.name),
+                message: e.message,
+            });
+        }
+        for idx in &t.indexes {
+            if !idx.is_primary_key
+                && !idx.is_unique_constraint
+                && let Err(e) = parse_batches(&emit_create_index(&t.schema, &t.name, idx))
+            {
+                warnings.push(MigrationWarning {
+                    category: "index_ddl".to_string(),
+                    object_name: format!("{}.{}.{}", t.schema, t.name, idx.name),
+                    message: e.message,
+                });
+            }
+        }
+        for fk in &t.foreign_keys {
+            if let Err(e) = parse_batches(&emit_add_fk(&t.schema, &t.name, fk)) {
+                warnings.push(MigrationWarning {
+                    category: "fk_ddl".to_string(),
+                    object_name: format!("{}.{}.{}", t.schema, t.name, fk.name),
+                    message: e.message,
+                });
+            }
+        }
+    }
+    for m in &db.modules {
+        if let Err(e) = parse_batches(&m.definition) {
+            warnings.push(MigrationWarning {
+                category: "module_syntax".to_string(),
+                object_name: format!("{}.{}", m.schema, m.name),
+                message: e.message,
+            });
+        }
+    }
+
+    let tables = db
+        .tables
+        .iter()
+        .map(|t| TableMigrationSummary {
+            schema: t.schema.clone(),
+            name: t.name.clone(),
+            rows_loaded: 0,
+            verification: None,
+        })
+        .collect();
+
+    DatabaseMigrationResult {
+        database: db.name.clone(),
+        tables,
+        modules_applied: 0,
+        warnings,
+    }
+}
+
+pub fn create_target_database(
+    engine: &Engine,
+    db: &MigratedDatabase,
+    replace: bool,
+) -> Result<Session, SqlError> {
+    let mut master = engine.open_session("master", "sa")?;
+    let db_b = bracket_ident(&db.name);
+    let db_esc = escape_sql_str(&db.name);
+    let check_sql = format!("SELECT DB_ID(N'{db_esc}');");
+    let exists = first_rs(&master.execute_batch(&check_sql)?)
+        .and_then(|rs| rs.rows.first())
+        .and_then(|r| r.first())
+        .is_some_and(|v| !v.is_null());
+    if exists {
+        if replace {
+            master.execute_batch(&format!(
+                "ALTER DATABASE {db_b} SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE {db_b};"
+            ))?;
+        } else {
+            return Err(SqlError::internal(format!(
+                "Target database '{}' already exists (pass --replace to overwrite).",
+                db.name
+            )));
+        }
+    }
+
+    master.execute_batch(&format!("CREATE DATABASE {db_b};"))?;
+    let compat = db.compatibility_level.clamp(100, 170);
+    // Use standard supported SQL Server compat levels cleanly
+    let compat_level = if compat >= 170 {
+        170
+    } else if compat >= 160 {
+        160
+    } else if compat >= 150 {
+        150
+    } else if compat >= 140 {
+        140
+    } else if compat >= 130 {
+        130
+    } else if compat >= 120 {
+        120
+    } else if compat >= 110 {
+        110
+    } else {
+        100
+    };
+    let _ = master.execute_batch(&format!(
+        "ALTER DATABASE {db_b} SET COMPATIBILITY_LEVEL = {compat_level};"
+    ));
+
+    let mut sess = engine.open_session(&db.name, "sa")?;
+    // 1. Schemas
+    for schema in &db.schemas {
+        let low = schema.to_ascii_lowercase();
+        if matches!(
+            low.as_str(),
+            "dbo" | "sys" | "information_schema" | "guest" | "db_owner" | "db_accessadmin"
+                | "db_securityadmin" | "db_ddladmin" | "db_backupoperator" | "db_datareader"
+                | "db_datawriter" | "db_denydatareader" | "db_denydatawriter"
+        ) {
+            continue;
+        }
+        sess.execute_batch(&format!("CREATE SCHEMA {};", bracket_ident(schema)))?;
+    }
+
+    // 2. Table types, sequences, synonyms
+    for tt in &db.table_types {
+        sess.execute_batch(&emit_create_table_type(tt))?;
+    }
+    for seq in &db.sequences {
+        sess.execute_batch(&emit_create_sequence(seq))?;
+    }
+    for syn in &db.synonyms {
+        sess.execute_batch(&emit_create_synonym(syn))?;
+    }
+
+    // 3. Base tables (without non-PK indexes or FKs)
+    for t in &db.tables {
+        sess.execute_batch(&emit_create_table(t))?;
+    }
+
+    Ok(sess)
+}
+
+pub fn load_table_rows_batch(
+    sess: &mut Session,
+    table: &TableDef,
+    loadable_cols: &[&ColumnDef],
+    rows: &[Vec<SqlValue>],
+    max_identity: &mut Option<i64>,
+) -> Result<(), SqlError> {
+    if rows.is_empty() || loadable_cols.is_empty() {
+        return Ok(());
+    }
+    let has_identity = loadable_cols.iter().any(|c| c.is_identity);
+    let id_col_idx = loadable_cols.iter().position(|c| c.is_identity);
+
+    if let Some(idx) = id_col_idx {
+        for r in rows {
+            if let Some(v) = r.get(idx) {
+                let n = match v {
+                    SqlValue::BigInt(x) => Some(*x),
+                    SqlValue::Int(x) => Some(*x as i64),
+                    SqlValue::SmallInt(x) => Some(*x as i64),
+                    SqlValue::TinyInt(x) => Some(*x as i64),
+                    _ => None,
+                };
+                if let Some(n) = n {
+                    *max_identity = Some(max_identity.map_or(n, |prev| prev.max(n)));
+                }
+            }
+        }
+    }
+
+    let tname = qualified_name(&table.schema, &table.name);
+    let col_list: String = loadable_cols
+        .iter()
+        .map(|c| bracket_ident(&c.name))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let mut sql = String::new();
+    sql.push_str("BEGIN TRAN;\n");
+    if has_identity {
+        sql.push_str(&format!("SET IDENTITY_INSERT {tname} ON;\n"));
+    }
+
+    for chunk in rows.chunks(250) {
+        sql.push_str(&format!("INSERT INTO {tname} ({col_list}) VALUES\n"));
+        for (ri, row) in chunk.iter().enumerate() {
+            if ri > 0 {
+                sql.push_str(",\n");
+            }
+            sql.push('(');
+            for (ci, col) in loadable_cols.iter().enumerate() {
+                if ci > 0 {
+                    sql.push_str(", ");
+                }
+                let val = row.get(ci).unwrap_or(&SqlValue::Null);
+                sql.push_str(&format_sql_literal(val, col));
+            }
+            sql.push(')');
+        }
+        sql.push_str(";\n");
+    }
+
+    if has_identity {
+        sql.push_str(&format!("SET IDENTITY_INSERT {tname} OFF;\n"));
+    }
+    sql.push_str("COMMIT;\n");
+
+    sess.execute_batch(&sql)?;
+    Ok(())
+}
+
+pub fn finalize_target_database(
+    sess: &mut Session,
+    db: &MigratedDatabase,
+    table_max_ids: &[Option<i64>],
+    warnings: &mut Vec<MigrationWarning>,
+    strict_modules: bool,
+) -> Result<usize, SqlError> {
+    // 1. Align IDENTITY seeds
+    for (ti, t) in db.tables.iter().enumerate() {
+        if let Some(id_col) = t.columns.iter().find(|c| c.is_identity) {
+            let loaded_max = table_max_ids.get(ti).copied().flatten();
+            let orig_last = id_col.identity_last_value;
+            let reseed = match (loaded_max, orig_last) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            if let Some(val) = reseed {
+                let qn = format!(
+                    "{}.{}",
+                    escape_sql_str(&t.schema),
+                    escape_sql_str(&t.name)
+                );
+                let _ = sess.execute_batch(&format!("DBCC CHECKIDENT ('{qn}', RESEED, {val});"));
+            }
+        }
+    }
+
+    // 2. Non-PK indexes
+    for t in &db.tables {
+        for idx in &t.indexes {
+            if idx.is_primary_key || idx.is_unique_constraint {
+                continue;
+            }
+            let ddl = emit_create_index(&t.schema, &t.name, idx);
+            if let Err(e) = sess.execute_batch(&ddl) {
+                if strict_modules {
+                    return Err(e);
+                }
+                warnings.push(MigrationWarning {
+                    category: "index_create".to_string(),
+                    object_name: format!("{}.{}.{}", t.schema, t.name, idx.name),
+                    message: e.message,
+                });
+            }
+        }
+    }
+
+    // 3. Foreign keys
+    for t in &db.tables {
+        for fk in &t.foreign_keys {
+            let ddl = emit_add_fk(&t.schema, &t.name, fk);
+            if let Err(e) = sess.execute_batch(&ddl) {
+                if strict_modules {
+                    return Err(e);
+                }
+                warnings.push(MigrationWarning {
+                    category: "fk_create".to_string(),
+                    object_name: format!("{}.{}.{}", t.schema, t.name, fk.name),
+                    message: e.message,
+                });
+            }
+        }
+    }
+
+    // 4. Views, Functions, Procedures, Triggers (multi-pass dependency order)
+    let mut pending: Vec<usize> = (0..db.modules.len()).collect();
+    let mut modules_applied = 0usize;
+    let mut last_errors: Vec<(usize, String)> = Vec::new();
+    for _pass in 0..4 {
+        if pending.is_empty() {
+            break;
+        }
+        let mut next_pending = Vec::new();
+        let mut progress = false;
+        last_errors.clear();
+        for mi in pending {
+            let m = &db.modules[mi];
+            match sess.execute_batch(&m.definition) {
+                Ok(_) => {
+                    modules_applied += 1;
+                    progress = true;
+                }
+                Err(e) => {
+                    next_pending.push(mi);
+                    last_errors.push((mi, e.message));
+                }
+            }
+        }
+        pending = next_pending;
+        if !progress {
+            break;
+        }
+    }
+    for (mi, err_msg) in last_errors {
+        let m = &db.modules[mi];
+        if strict_modules {
+            return Err(SqlError::internal(format!(
+                "Failed creating module '{}.{}': {err_msg}",
+                m.schema, m.name
+            )));
+        }
+        warnings.push(MigrationWarning {
+            category: "module_apply".to_string(),
+            object_name: format!("{}.{}", m.schema, m.name),
+            message: err_msg,
+        });
+    }
+
+    // 5. Populate PG 19.0 CBO statistics
+    for t in &db.tables {
+        let tname = qualified_name(&t.schema, &t.name);
+        let _ = sess.execute_batch(&format!("UPDATE STATISTICS {tname} WITH FULLSCAN;"));
+    }
+
+    Ok(modules_applied)
+}
+
+pub fn query_target_table_count(
+    sess: &mut Session,
+    schema: &str,
+    table: &str,
+) -> Result<usize, SqlError> {
+    let tname = qualified_name(schema, table);
+    let outs = sess.execute_batch(&format!("SELECT COUNT_BIG(*) FROM {tname};"))?;
+    let cnt = first_rs(&outs)
+        .and_then(|rs| rs.rows.first())
+        .and_then(|r| r.first())
+        .map(|v| match v {
+            SqlValue::BigInt(n) => (*n).max(0) as usize,
+            SqlValue::Int(n) => (*n).max(0) as usize,
+            _ => 0,
+        })
+        .unwrap_or(0);
+    Ok(cnt)
+}

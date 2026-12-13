@@ -10,6 +10,7 @@ pub mod smp;
 pub mod tls;
 pub mod tokens;
 
+pub use client::{TdsClient, TdsClientConfig, TdsEncryptMode, tds_query_plain};
 pub use conn::{
     ConnectionLimits, LoginRateLimiter, TlsPolicy, handle_connection,
     handle_connection_with_limits,

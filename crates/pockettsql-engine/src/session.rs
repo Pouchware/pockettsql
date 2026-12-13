@@ -3621,6 +3621,7 @@ impl Session {
         sqlite_params: &[rusqlite::types::Value],
     ) -> Option<Result<(usize, Option<i64>), SqlError>> {
         if self.trancount != 0
+            || self.trigger_depth > 0
             || self.identity_insert_table.is_some()
             || !bound.output_columns.is_empty()
             || bound.sql.contains(" RETURNING ")
@@ -3631,6 +3632,7 @@ impl Session {
         let oid = self.current_dml_target_oid?;
         // Skip writes that reference temp tables, attached cross-DB tables, stateful sequences, or session vars.
         if bound.sql.contains("\"__temp_")
+            || bound.sql.contains("\"__tmp_")
             || bound.sql.contains("\"#")
             || bound.sql.contains("\"__db_")
             || bound.sql.contains("tsql_next_seq")
@@ -6049,6 +6051,9 @@ impl Session {
         self.rowcount = count as i32;
         if bound.track_identity {
             self.last_identity = Some(self.conn.last_insert_rowid());
+        }
+        if let Some(lid) = custom_last_id {
+            self.last_identity = Some(lid);
         }
         if !self.nocount {
             outputs.push(ExecOutput::RowCount {

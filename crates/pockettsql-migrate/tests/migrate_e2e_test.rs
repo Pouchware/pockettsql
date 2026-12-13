@@ -1,0 +1,830 @@
+use std::fs::File;
+use std::io::Write;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+
+use chrono::{NaiveDate, NaiveTime};
+use pockettsql_catalog::Instance;
+use pockettsql_engine::Engine;
+use pockettsql_migrate::{
+    BacpacMigrateOptions, LiveMigrateOptions, migrate_bacpac, migrate_live,
+};
+use pockettsql_server::{ServerOptions, ServerStorage, start_server_with_options};
+use pockettsql_tds::{TdsClient, TdsClientConfig, TdsEncryptMode};
+use pockettsql_types::ExecOutput;
+use uuid::Uuid;
+use zip::ZipWriter;
+use zip::write::SimpleFileOptions;
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("{prefix}_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self) -> &PathBuf {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+async fn seed_live_source_server(port: u16) {
+    let mut cfg = TdsClientConfig::parse(&format!(
+        "Server=127.0.0.1,{port};User Id=sa;Password=;Encrypt=Disable"
+    ))
+    .unwrap();
+    cfg.encrypt = TdsEncryptMode::Disable;
+    let mut client = TdsClient::connect(cfg).await.unwrap();
+
+    client.query("CREATE DATABASE ShopDb;").await.unwrap();
+    client.query("USE ShopDb;").await.unwrap();
+    client.query("CREATE SCHEMA sales;").await.unwrap();
+    client
+        .query("CREATE TYPE dbo.IdListType AS TABLE (Id INT NOT NULL);")
+        .await
+        .unwrap();
+    client
+        .query("CREATE SEQUENCE sales.SeqOrder AS BIGINT START WITH 500 INCREMENT BY 10;")
+        .await
+        .unwrap();
+    client
+        .query("CREATE TABLE sales.AuditLog (Msg NVARCHAR(100) NOT NULL);")
+        .await
+        .unwrap();
+    client
+        .query(
+            "CREATE TABLE sales.Customers (
+                Id INT IDENTITY(100, 5) NOT NULL CONSTRAINT PK_Customers PRIMARY KEY,
+                Code NVARCHAR(20) NOT NULL CONSTRAINT UQ_Customers_Code UNIQUE,
+                Name NVARCHAR(100) NOT NULL CONSTRAINT DF_Customers_Name DEFAULT N'Anon',
+                IsActive BIT NOT NULL CONSTRAINT DF_Customers_Active DEFAULT 1,
+                CONSTRAINT CK_Customers_IdPos CHECK (Id > 0)
+            );",
+        )
+        .await
+        .unwrap();
+    client
+        .query(
+            "SET IDENTITY_INSERT sales.Customers ON;
+             INSERT INTO sales.Customers (Id, Code, Name, IsActive) VALUES
+               (100, N'C100', N'Alice', 1),
+               (105, N'C105', N'İstanbul Corp', 1);
+             SET IDENTITY_INSERT sales.Customers OFF;",
+        )
+        .await
+        .unwrap();
+    client
+        .query(
+            "CREATE TABLE sales.Orders (
+                OrderId INT NOT NULL CONSTRAINT PK_Orders PRIMARY KEY,
+                CustomerId INT NOT NULL,
+                Amt MONEY NOT NULL,
+                Tax DECIMAL(12, 4) NULL,
+                Ratio FLOAT NULL,
+                Tag CHAR(5) NOT NULL,
+                Note NVARCHAR(MAX) NULL,
+                Payload VARBINARY(MAX) NULL,
+                RowGuid UNIQUEIDENTIFIER NOT NULL,
+                OrderDate DATE NULL,
+                OrderTime TIME(3) NULL,
+                CreatedAt DATETIME2(7) NULL,
+                CreatedOffset DATETIMEOFFSET(7) NULL,
+                MetaXml XML NULL,
+                DoubleAmt AS (Amt * 2),
+                CONSTRAINT FK_Orders_Customer FOREIGN KEY (CustomerId) REFERENCES sales.Customers(Id)
+            );",
+        )
+        .await
+        .unwrap();
+    client
+        .query(
+            "CREATE INDEX IX_Orders_Customer ON sales.Orders (CustomerId ASC) INCLUDE (Amt, Note);",
+        )
+        .await
+        .unwrap();
+    client
+        .query(
+            "INSERT INTO sales.Orders (OrderId, CustomerId, Amt, Tax, Ratio, Tag, Note, Payload, RowGuid, OrderDate, OrderTime, CreatedAt, CreatedOffset, MetaXml) VALUES
+               (1, 100, 125.5000, 12.3456, 0.25, 'ORD01', N'First order İstanbul', 0xCAFEBABE, '11111111-2222-3333-4444-555555555555', '2026-12-13', '14:05:09.123', '2026-12-13 14:05:09.1234567', '2026-12-13 14:05:09.1234567 +03:00', '<o id=\"1\"/>'),
+               (2, 105, 50.0000, NULL, NULL, 'ORD02', NULL, 0x, 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', NULL, NULL, NULL, NULL, NULL);",
+        )
+        .await
+        .unwrap();
+    client
+        .query("CREATE SYNONYM dbo.OrderSyn FOR sales.Orders;")
+        .await
+        .unwrap();
+    client
+        .query(
+            "CREATE VIEW sales.vw_OrdersSummary AS
+             SELECT o.OrderId, c.Name AS CustomerName, o.Amt, o.DoubleAmt
+             FROM sales.Orders o
+             JOIN sales.Customers c ON c.Id = o.CustomerId;",
+        )
+        .await
+        .unwrap();
+    client
+        .query(
+            "CREATE FUNCTION dbo.fn_DoubleInt(@x INT) RETURNS INT AS
+             BEGIN
+                 RETURN @x * 2;
+             END;",
+        )
+        .await
+        .unwrap();
+    client
+        .query(
+            "CREATE PROCEDURE sales.usp_GetOrderByCust @CustId INT AS
+             BEGIN
+                 SELECT OrderId, Amt FROM sales.Orders WHERE CustomerId = @CustId;
+             END;",
+        )
+        .await
+        .unwrap();
+    client
+        .query(
+            "CREATE TRIGGER sales.tr_Customers_Ins ON sales.Customers AFTER INSERT AS
+             BEGIN
+                 INSERT INTO sales.AuditLog (Msg) SELECT Name FROM inserted;
+             END;",
+        )
+        .await
+        .unwrap();
+
+    client.query("CREATE DATABASE HrDb;").await.unwrap();
+    client.query("USE HrDb;").await.unwrap();
+    client
+        .query("CREATE TABLE dbo.Employees (EmpId INT PRIMARY KEY, FullName NVARCHAR(80) NOT NULL);")
+        .await
+        .unwrap();
+    client
+        .query("INSERT INTO dbo.Employees VALUES (1, N'Ada Lovelace'), (2, N'Grace Hopper');")
+        .await
+        .unwrap();
+}
+
+fn verify_migrated_shop_db(data_dir: &std::path::Path) {
+    let inst = Instance::open_dir(data_dir).unwrap();
+    let engine = Engine::new(inst.clone());
+
+    let mut sess = engine.open_session("ShopDb", "sa").unwrap();
+    // 1. Check view & joined rows
+    let v_out = sess
+        .execute_batch("SELECT OrderId, CustomerName FROM sales.vw_OrdersSummary ORDER BY OrderId;")
+        .unwrap();
+    let ExecOutput::ResultSet(rs) = &v_out[0] else {
+        panic!("expected view result set");
+    };
+    assert_eq!(rs.rows.len(), 2);
+    assert_eq!(rs.rows[0][1].to_display_string(), "Alice");
+    assert_eq!(rs.rows[1][1].to_display_string(), "İstanbul Corp");
+
+    // 2. Check scalar function & procedure
+    let f_out = sess.execute_batch("SELECT dbo.fn_DoubleInt(21);").unwrap();
+    let ExecOutput::ResultSet(frs) = &f_out[0] else {
+        panic!("expected function result set");
+    };
+    assert_eq!(frs.rows[0][0].as_i64().unwrap(), Some(42));
+
+    let p_out = sess.execute_batch("EXEC sales.usp_GetOrderByCust @CustId = 105;").unwrap();
+    let prs = p_out
+        .iter()
+        .find_map(|o| if let ExecOutput::ResultSet(r) = o { Some(r) } else { None })
+        .expect("expected SP result set");
+    assert_eq!(prs.rows.len(), 1);
+    assert_eq!(prs.rows[0][0].as_i64().unwrap(), Some(2));
+
+    // 3. Identity continuation (100, 105 -> next INSERT must be 110) + trigger execution
+    let id_out = sess
+        .execute_batch(
+            "INSERT INTO sales.Customers (Code, Name) VALUES (N'C110', N'Bob'); SELECT CAST(SCOPE_IDENTITY() AS INT);",
+        )
+        .unwrap();
+    let irs = id_out
+        .iter()
+        .find_map(|o| if let ExecOutput::ResultSet(r) = o { Some(r) } else { None })
+        .expect("expected identity result set");
+    assert_eq!(irs.rows[0][0].as_i64().unwrap(), Some(110));
+
+    let trig_out = sess
+        .execute_batch("SELECT Msg FROM sales.AuditLog ORDER BY Msg;")
+        .unwrap();
+    let ExecOutput::ResultSet(trs) = &trig_out[0] else {
+        panic!("expected audit log result set");
+    };
+    assert!(
+        trs.rows.iter().any(|r| r[0].to_display_string() == "Bob"),
+        "expected trigger to log 'Bob'"
+    );
+
+    // 4. Optimizer __sys_table_stats populated during finalize
+    let db_conn = rusqlite::Connection::open(inst.parallel_read_db_path("ShopDb").unwrap()).unwrap();
+    let stat_cnt: i64 = db_conn
+        .query_row("SELECT COUNT(*) FROM __sys_table_stats;", [], |r| r.get(0))
+        .unwrap();
+    assert!(stat_cnt >= 2, "expected __sys_table_stats populated, got {stat_cnt}");
+
+    // 5. Second database HrDb exists cleanly
+    let mut hr_sess = engine.open_session("HrDb", "sa").unwrap();
+    let hr_out = hr_sess
+        .execute_batch("SELECT FullName FROM dbo.Employees ORDER BY EmpId;")
+        .unwrap();
+    let ExecOutput::ResultSet(hrs) = &hr_out[0] else {
+        panic!("expected HrDb result set");
+    };
+    assert_eq!(hrs.rows.len(), 2);
+    assert_eq!(hrs.rows[0][0].to_display_string(), "Ada Lovelace");
+}
+
+#[tokio::test]
+async fn live_tds_migration_all_encrypt_modes_and_features() {
+    let src_dir = TempDirGuard::new("pockettsql_mig_src");
+    let (bound, _health, srv_handle) = start_server_with_options(ServerOptions {
+        addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        storage: ServerStorage::Directory(src_dir.path().to_path_buf()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    seed_live_source_server(bound.port()).await;
+
+    // 1. Dry run (Plaintext)
+    let dry_dir = TempDirGuard::new("pockettsql_mig_dry");
+    let dry_rep = migrate_live(&LiveMigrateOptions {
+        source: format!(
+            "Server=127.0.0.1,{};User Id=sa;Password=;Encrypt=Disable",
+            bound.port()
+        ),
+        databases: Vec::new(),
+        all_user_dbs: true,
+        data_dir: dry_dir.path().to_path_buf(),
+        replace: true,
+        dry_run: true,
+        verify: false,
+        encrypt: None,
+        trust_server_certificate: None,
+        batch_size: 1000,
+        strict_modules: false,
+    })
+    .await
+    .unwrap();
+    assert!(dry_rep.dry_run);
+    assert_eq!(dry_rep.databases.len(), 2);
+    assert!(dry_rep.databases.iter().all(|d| d.tables.iter().all(|t| t.rows_loaded == 0)));
+
+    // 2. Full live migration across Disable, Require (TLS), and Strict (TDS 8.0)
+    for (idx, enc_str, trust) in [
+        ("disable", "Disable", false),
+        ("require", "Require", true),
+        ("strict", "Strict", true),
+    ] {
+        let out_dir = TempDirGuard::new(&format!("pockettsql_mig_{idx}"));
+        let trust_part = if trust { ";TrustServerCertificate=True" } else { "" };
+        let report = migrate_live(&LiveMigrateOptions {
+            source: format!(
+                "Server=127.0.0.1,{};User Id=sa;Password=;Encrypt={enc_str}{trust_part}",
+                bound.port()
+            ),
+            databases: Vec::new(),
+            all_user_dbs: true,
+            data_dir: out_dir.path().to_path_buf(),
+            replace: true,
+            dry_run: false,
+            verify: true,
+            encrypt: None,
+            trust_server_certificate: None,
+            batch_size: 250,
+            strict_modules: false,
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(report.mode, "live");
+        assert!(!report.dry_run);
+        assert_eq!(report.databases.len(), 2, "mode={enc_str}");
+        for db in &report.databases {
+            assert!(
+                db.warnings.is_empty(),
+                "unexpected warnings in {} ({enc_str}): {:?}",
+                db.database,
+                db.warnings
+            );
+            for tbl in &db.tables {
+                let ver = tbl.verification.as_ref().unwrap();
+                assert!(
+                    ver.rows_matched,
+                    "verify mismatch in {}.{} ({enc_str}): {:?}",
+                    tbl.schema,
+                    tbl.name,
+                    ver.sample_mismatch
+                );
+            }
+        }
+        verify_migrated_shop_db(out_dir.path());
+    }
+
+    srv_handle.abort();
+}
+
+fn push_utf16_2byte(buf: &mut Vec<u8>, s: Option<&str>) {
+    match s {
+        None => buf.extend_from_slice(&0xFFFF_u16.to_le_bytes()),
+        Some(text) => {
+            let u16s: Vec<u16> = text.encode_utf16().collect();
+            buf.extend_from_slice(&((u16s.len() * 2) as u16).to_le_bytes());
+            for u in u16s {
+                buf.extend_from_slice(&u.to_le_bytes());
+            }
+        }
+    }
+}
+
+fn push_utf16_fixed_nonnull(buf: &mut Vec<u8>, text: &str, char_len: usize) {
+    let mut u16s: Vec<u16> = text.encode_utf16().collect();
+    u16s.resize(char_len, ' ' as u16);
+    for u in u16s.into_iter().take(char_len) {
+        buf.extend_from_slice(&u.to_le_bytes());
+    }
+}
+
+fn push_utf16_plp(buf: &mut Vec<u8>, s: Option<&str>) {
+    match s {
+        None => buf.extend_from_slice(&u64::MAX.to_le_bytes()),
+        Some(text) => {
+            let mut bytes = Vec::with_capacity(text.len() * 2);
+            for u in text.encode_utf16() {
+                bytes.extend_from_slice(&u.to_le_bytes());
+            }
+            buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            buf.extend_from_slice(&bytes);
+        }
+    }
+}
+
+fn push_binary_plp(buf: &mut Vec<u8>, data: Option<&[u8]>) {
+    match data {
+        None => buf.extend_from_slice(&u64::MAX.to_le_bytes()),
+        Some(bytes) => {
+            buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            buf.extend_from_slice(bytes);
+        }
+    }
+}
+
+fn push_guid_1byte(buf: &mut Vec<u8>, g: Option<Uuid>) {
+    match g {
+        None => buf.push(0xFF),
+        Some(u) => {
+            buf.push(16);
+            buf.extend_from_slice(&u.to_bytes_le());
+        }
+    }
+}
+
+fn push_decimal_1byte(buf: &mut Vec<u8>, prec: u8, scale: u8, sign: u8, mag: u128) {
+    buf.push(19);
+    buf.push(prec);
+    buf.push(scale);
+    buf.push(sign);
+    buf.extend_from_slice(&mag.to_le_bytes());
+}
+
+fn days_from_0001_01_01(d: NaiveDate) -> u32 {
+    let epoch = NaiveDate::from_ymd_opt(1, 1, 1).unwrap();
+    (d - epoch).num_days() as u32
+}
+
+fn ticks_100ns(t: NaiveTime) -> u64 {
+    use chrono::Timelike;
+    let secs = t.num_seconds_from_midnight() as u64;
+    let nanos = t.nanosecond() as u64;
+    secs * 10_000_000 + nanos / 100
+}
+
+struct BacpacItemRow<'a> {
+    id: i32,
+    parent_id: i32,
+    flag_nn: bool,
+    flag_null: Option<bool>,
+    amt_decimal_10_2: u128,
+    tag_char4_nn: &'a str,
+    name_vc: &'a str,
+    body_nvmax: Option<&'a str>,
+    blob_vbmax: Option<&'a [u8]>,
+    row_guid: Uuid,
+    d: NaiveDate,
+    t: NaiveTime,
+    xml_doc: Option<&'a str>,
+}
+
+fn build_bacpac_item_row(row: &BacpacItemRow<'_>) -> Vec<u8> {
+    let mut r = Vec::new();
+    // ItemId: INT NOT NULL -> 0B prefix, 4B LE
+    r.extend_from_slice(&row.id.to_le_bytes());
+    // ParentId: INT NOT NULL -> 0B prefix, 4B LE
+    r.extend_from_slice(&row.parent_id.to_le_bytes());
+    // FlagNN: BIT NOT NULL -> ALWAYS 1B length prefix in DacFx
+    r.push(1);
+    r.push(u8::from(row.flag_nn));
+    // FlagNull: BIT NULL -> 1B length prefix
+    match row.flag_null {
+        None => r.push(0xFF),
+        Some(b) => {
+            r.push(1);
+            r.push(u8::from(b));
+        }
+    }
+    // Price: DECIMAL(10, 2) NOT NULL -> ALWAYS 1B length prefix (19B)
+    push_decimal_1byte(&mut r, 10, 2, 1, row.amt_decimal_10_2);
+    // TagNN: CHAR(4) NOT NULL -> 0B prefix, 8 bytes UTF-16LE
+    push_utf16_fixed_nonnull(&mut r, row.tag_char4_nn, 4);
+    // Name: VARCHAR(40) NOT NULL -> 2B LE prefix UTF-16LE
+    push_utf16_2byte(&mut r, Some(row.name_vc));
+    // Body: NVARCHAR(MAX) NULL -> 8B LE PLP UTF-16LE
+    push_utf16_plp(&mut r, row.body_nvmax);
+    // Blob: VARBINARY(MAX) NULL -> 8B LE PLP
+    push_binary_plp(&mut r, row.blob_vbmax);
+    // RowGuid: UNIQUEIDENTIFIER NOT NULL -> ALWAYS 1B length prefix
+    push_guid_1byte(&mut r, Some(row.row_guid));
+    // ItemDate: DATE NULL -> 1B prefix + 3B days
+    r.push(3);
+    r.extend_from_slice(&days_from_0001_01_01(row.d).to_le_bytes()[..3]);
+    // ItemTime: TIME(3) NOT NULL -> 0B prefix, 5B 100ns ticks
+    r.extend_from_slice(&ticks_100ns(row.t).to_le_bytes()[..5]);
+    // ItemXml: XML NULL -> 8B LE PLP UTF-16LE
+    push_utf16_plp(&mut r, row.xml_doc);
+    r
+}
+
+#[test]
+fn bacpac_offline_import_e2e_types_multi_bcp_and_warnings() {
+    let tmp = TempDirGuard::new("pockettsql_bacpac_e2e");
+    let bacpac_path = tmp.path().join("sample.bacpac");
+
+    let model_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<DataSchemaModel FileFormatVersion="1.2" SchemaVersion="2.9" DspName="Microsoft.Data.Tools.Schema.Sql.Sql170DatabaseSchemaProvider" CollationLcid="1033" CollationCaseSensitive="False" xmlns="http://schemas.microsoft.com/sqlserver/dac/Serialization/2012/02">
+  <Model>
+    <Element Type="SqlAssembly" Name="[CustomClr]">
+      <Property Name="PermissionSet" Value="1" />
+    </Element>
+    <Element Type="SqlSchema" Name="[sales]" />
+    <Element Type="SqlSequence" Name="[sales].[SeqNum]">
+      <Property Name="StartValue" Value="10" />
+      <Property Name="Increment" Value="5" />
+      <Relationship Name="TypeSpecifier">
+        <Entry>
+          <Element Type="SqlTypeSpecifier">
+            <Relationship Name="Type">
+              <Entry><References ExternalSource="BuiltIns" Name="[bigint]" /></Entry>
+            </Relationship>
+          </Element>
+        </Entry>
+      </Relationship>
+    </Element>
+    <Element Type="SqlTableType" Name="[dbo].[IntSet]">
+      <Relationship Name="Columns">
+        <Entry>
+          <Element Type="SqlTableTypeSimpleColumn" Name="[dbo].[IntSet].[Id]">
+            <Property Name="IsNullable" Value="False" />
+            <Relationship Name="TypeSpecifier">
+              <Entry><Element Type="SqlTypeSpecifier"><Relationship Name="Type"><Entry><References ExternalSource="BuiltIns" Name="[int]" /></Entry></Relationship></Element></Entry>
+            </Relationship>
+          </Element>
+        </Entry>
+      </Relationship>
+    </Element>
+    <Element Type="SqlTable" Name="[dbo].[Parent]">
+      <Relationship Name="Columns">
+        <Entry>
+          <Element Type="SqlSimpleColumn" Name="[dbo].[Parent].[Id]">
+            <Property Name="IsNullable" Value="False" />
+            <Relationship Name="TypeSpecifier">
+              <Entry><Element Type="SqlTypeSpecifier"><Relationship Name="Type"><Entry><References ExternalSource="BuiltIns" Name="[int]" /></Entry></Relationship></Element></Entry>
+            </Relationship>
+          </Element>
+        </Entry>
+        <Entry>
+          <Element Type="SqlSimpleColumn" Name="[dbo].[Parent].[Code]">
+            <Property Name="IsNullable" Value="False" />
+            <Relationship Name="TypeSpecifier">
+              <Entry><Element Type="SqlTypeSpecifier"><Property Name="Length" Value="20" /><Relationship Name="Type"><Entry><References ExternalSource="BuiltIns" Name="[nvarchar]" /></Entry></Relationship></Element></Entry>
+            </Relationship>
+          </Element>
+        </Entry>
+      </Relationship>
+    </Element>
+    <Element Type="SqlPrimaryKeyConstraint" Name="[dbo].[PK_Parent]">
+      <Relationship Name="DefiningTable"><Entry><References Name="[dbo].[Parent]" /></Entry></Relationship>
+      <Relationship Name="ColumnSpecifications">
+        <Entry><Element Type="SqlIndexedColumnSpecification"><Relationship Name="Column"><Entry><References Name="[dbo].[Parent].[Id]" /></Entry></Relationship></Element></Entry>
+      </Relationship>
+    </Element>
+    <Element Type="SqlUniqueConstraint" Name="[dbo].[UQ_Parent_Code]">
+      <Relationship Name="DefiningTable"><Entry><References Name="[dbo].[Parent]" /></Entry></Relationship>
+      <Relationship Name="ColumnSpecifications">
+        <Entry><Element Type="SqlIndexedColumnSpecification"><Relationship Name="Column"><Entry><References Name="[dbo].[Parent].[Code]" /></Entry></Relationship></Element></Entry>
+      </Relationship>
+    </Element>
+    <Element Type="SqlTable" Name="[sales].[Items]">
+      <Relationship Name="Columns">
+        <Entry>
+          <Element Type="SqlSimpleColumn" Name="[sales].[Items].[ItemId]">
+            <Property Name="IsNullable" Value="False" />
+            <Property Name="IsIdentity" Value="True" />
+            <Property Name="IdentitySeed" Value="100" />
+            <Property Name="IdentityIncrement" Value="5" />
+            <Relationship Name="TypeSpecifier"><Entry><Element Type="SqlTypeSpecifier"><Relationship Name="Type"><Entry><References ExternalSource="BuiltIns" Name="[int]" /></Entry></Relationship></Element></Entry></Relationship>
+          </Element>
+        </Entry>
+        <Entry>
+          <Element Type="SqlSimpleColumn" Name="[sales].[Items].[ParentId]">
+            <Property Name="IsNullable" Value="False" />
+            <Relationship Name="TypeSpecifier"><Entry><Element Type="SqlTypeSpecifier"><Relationship Name="Type"><Entry><References ExternalSource="BuiltIns" Name="[int]" /></Entry></Relationship></Element></Entry></Relationship>
+          </Element>
+        </Entry>
+        <Entry>
+          <Element Type="SqlSimpleColumn" Name="[sales].[Items].[FlagNN]">
+            <Property Name="IsNullable" Value="False" />
+            <Relationship Name="TypeSpecifier"><Entry><Element Type="SqlTypeSpecifier"><Relationship Name="Type"><Entry><References ExternalSource="BuiltIns" Name="[bit]" /></Entry></Relationship></Element></Entry></Relationship>
+          </Element>
+        </Entry>
+        <Entry>
+          <Element Type="SqlSimpleColumn" Name="[sales].[Items].[FlagNull]">
+            <Property Name="IsNullable" Value="True" />
+            <Relationship Name="TypeSpecifier"><Entry><Element Type="SqlTypeSpecifier"><Relationship Name="Type"><Entry><References ExternalSource="BuiltIns" Name="[bit]" /></Entry></Relationship></Element></Entry></Relationship>
+          </Element>
+        </Entry>
+        <Entry>
+          <Element Type="SqlSimpleColumn" Name="[sales].[Items].[Price]">
+            <Property Name="IsNullable" Value="False" />
+            <Relationship Name="TypeSpecifier"><Entry><Element Type="SqlTypeSpecifier"><Property Name="Precision" Value="10" /><Property Name="Scale" Value="2" /><Relationship Name="Type"><Entry><References ExternalSource="BuiltIns" Name="[decimal]" /></Entry></Relationship></Element></Entry></Relationship>
+          </Element>
+        </Entry>
+        <Entry>
+          <Element Type="SqlSimpleColumn" Name="[sales].[Items].[TagNN]">
+            <Property Name="IsNullable" Value="False" />
+            <Relationship Name="TypeSpecifier"><Entry><Element Type="SqlTypeSpecifier"><Property Name="Length" Value="4" /><Relationship Name="Type"><Entry><References ExternalSource="BuiltIns" Name="[char]" /></Entry></Relationship></Element></Entry></Relationship>
+          </Element>
+        </Entry>
+        <Entry>
+          <Element Type="SqlSimpleColumn" Name="[sales].[Items].[Name]">
+            <Property Name="IsNullable" Value="False" />
+            <Relationship Name="TypeSpecifier"><Entry><Element Type="SqlTypeSpecifier"><Property Name="Length" Value="40" /><Relationship Name="Type"><Entry><References ExternalSource="BuiltIns" Name="[varchar]" /></Entry></Relationship></Element></Entry></Relationship>
+          </Element>
+        </Entry>
+        <Entry>
+          <Element Type="SqlSimpleColumn" Name="[sales].[Items].[Body]">
+            <Property Name="IsNullable" Value="True" />
+            <Relationship Name="TypeSpecifier"><Entry><Element Type="SqlTypeSpecifier"><Property Name="IsMax" Value="True" /><Relationship Name="Type"><Entry><References ExternalSource="BuiltIns" Name="[nvarchar]" /></Entry></Relationship></Element></Entry></Relationship>
+          </Element>
+        </Entry>
+        <Entry>
+          <Element Type="SqlSimpleColumn" Name="[sales].[Items].[Blob]">
+            <Property Name="IsNullable" Value="True" />
+            <Relationship Name="TypeSpecifier"><Entry><Element Type="SqlTypeSpecifier"><Property Name="IsMax" Value="True" /><Relationship Name="Type"><Entry><References ExternalSource="BuiltIns" Name="[varbinary]" /></Entry></Relationship></Element></Entry></Relationship>
+          </Element>
+        </Entry>
+        <Entry>
+          <Element Type="SqlSimpleColumn" Name="[sales].[Items].[RowGuid]">
+            <Property Name="IsNullable" Value="False" />
+            <Relationship Name="TypeSpecifier"><Entry><Element Type="SqlTypeSpecifier"><Relationship Name="Type"><Entry><References ExternalSource="BuiltIns" Name="[uniqueidentifier]" /></Entry></Relationship></Element></Entry></Relationship>
+          </Element>
+        </Entry>
+        <Entry>
+          <Element Type="SqlSimpleColumn" Name="[sales].[Items].[ItemDate]">
+            <Property Name="IsNullable" Value="True" />
+            <Relationship Name="TypeSpecifier"><Entry><Element Type="SqlTypeSpecifier"><Relationship Name="Type"><Entry><References ExternalSource="BuiltIns" Name="[date]" /></Entry></Relationship></Element></Entry></Relationship>
+          </Element>
+        </Entry>
+        <Entry>
+          <Element Type="SqlSimpleColumn" Name="[sales].[Items].[ItemTime]">
+            <Property Name="IsNullable" Value="False" />
+            <Relationship Name="TypeSpecifier"><Entry><Element Type="SqlTypeSpecifier"><Property Name="Scale" Value="3" /><Relationship Name="Type"><Entry><References ExternalSource="BuiltIns" Name="[time]" /></Entry></Relationship></Element></Entry></Relationship>
+          </Element>
+        </Entry>
+        <Entry>
+          <Element Type="SqlSimpleColumn" Name="[sales].[Items].[ItemXml]">
+            <Property Name="IsNullable" Value="True" />
+            <Relationship Name="TypeSpecifier"><Entry><Element Type="SqlXmlTypeSpecifier" /></Entry></Relationship>
+          </Element>
+        </Entry>
+        <Entry>
+          <Element Type="SqlComputedColumn" Name="[sales].[Items].[DoublePrice]">
+            <Property Name="ExpressionScript"><Value>([Price] * 2)</Value></Property>
+          </Element>
+        </Entry>
+      </Relationship>
+    </Element>
+    <Element Type="SqlPrimaryKeyConstraint" Name="[sales].[PK_Items]">
+      <Relationship Name="DefiningTable"><Entry><References Name="[sales].[Items]" /></Entry></Relationship>
+      <Relationship Name="ColumnSpecifications">
+        <Entry><Element Type="SqlIndexedColumnSpecification"><Relationship Name="Column"><Entry><References Name="[sales].[Items].[ItemId]" /></Entry></Relationship></Element></Entry>
+      </Relationship>
+    </Element>
+    <Element Type="SqlCheckConstraint" Name="[sales].[CK_Items_Price]">
+      <Property Name="CheckExpressionScript"><Value>([Price] >= 0)</Value></Property>
+      <Relationship Name="DefiningTable"><Entry><References Name="[sales].[Items]" /></Entry></Relationship>
+    </Element>
+    <Element Type="SqlForeignKeyConstraint" Name="[sales].[FK_Items_Parent]">
+      <Relationship Name="DefiningTable"><Entry><References Name="[sales].[Items]" /></Entry></Relationship>
+      <Relationship Name="ForeignTable"><Entry><References Name="[dbo].[Parent]" /></Entry></Relationship>
+      <Relationship Name="Columns"><Entry><References Name="[sales].[Items].[ParentId]" /></Entry></Relationship>
+      <Relationship Name="ForeignColumns"><Entry><References Name="[dbo].[Parent].[Id]" /></Entry></Relationship>
+    </Element>
+    <Element Type="SqlIndex" Name="[sales].[Items].[IX_Items_Parent]">
+      <Property Name="FilterPredicate"><Value>([FlagNN] = 1)</Value></Property>
+      <Relationship Name="IndexedObject"><Entry><References Name="[sales].[Items]" /></Entry></Relationship>
+      <Relationship Name="ColumnSpecifications">
+        <Entry><Element Type="SqlIndexedColumnSpecification"><Relationship Name="Column"><Entry><References Name="[sales].[Items].[ParentId]" /></Entry></Relationship></Element></Entry>
+      </Relationship>
+      <Relationship Name="IncludedColumns">
+        <Entry><References Name="[sales].[Items].[Name]" /></Entry>
+      </Relationship>
+    </Element>
+    <Element Type="SqlView" Name="[sales].[vw_ActiveItems]">
+      <Property Name="QueryScript"><Value>SELECT i.ItemId, i.Name, i.DoublePrice, i.ItemTime, p.Code AS ParentCode FROM sales.Items i JOIN dbo.Parent p ON p.Id = i.ParentId</Value></Property>
+      <Annotation Type="SysCommentsObjectAnnotation">
+        <Property Name="HeaderContents" Value="CREATE VIEW [sales].[vw_ActiveItems] AS" />
+      </Annotation>
+    </Element>
+    <Element Type="SqlScalarFunction" Name="[dbo].[fn_AddTax]">
+      <Property Name="BodyScript"><Value>BEGIN RETURN @x + 10; END</Value></Property>
+      <Annotation Type="SysCommentsObjectAnnotation">
+        <Property Name="HeaderContents" Value="CREATE FUNCTION [dbo].[fn_AddTax](@x INT) RETURNS INT AS" />
+      </Annotation>
+    </Element>
+    <Element Type="SqlProcedure" Name="[sales].[usp_FindItem]">
+      <Property Name="BodyScript"><Value>SELECT ItemId, Name FROM sales.Items WHERE ParentId = @Pid;</Value></Property>
+      <Annotation Type="SysCommentsObjectAnnotation">
+        <Property Name="HeaderContents" Value="CREATE PROCEDURE [sales].[usp_FindItem] @Pid INT AS" />
+      </Annotation>
+    </Element>
+  </Model>
+</DataSchemaModel>"#;
+
+    let mut parent_bcp = Vec::new();
+    for (id, code) in [(1_i32, "P-01"), (2_i32, "P-02")] {
+        parent_bcp.extend_from_slice(&id.to_le_bytes());
+        push_utf16_2byte(&mut parent_bcp, Some(code));
+    }
+
+    let d1 = NaiveDate::from_ymd_opt(2026, 12, 13).unwrap();
+    let t1 = NaiveTime::from_hms_milli_opt(14, 5, 9, 123).unwrap();
+    let g1 = Uuid::parse_str("11111111-2222-3333-4444-555555555555").unwrap();
+    let g2 = Uuid::parse_str("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").unwrap();
+
+    let item_bcp_0 = build_bacpac_item_row(&BacpacItemRow {
+        id: 100,
+        parent_id: 1,
+        flag_nn: true,
+        flag_null: Some(false),
+        amt_decimal_10_2: 12345,
+        tag_char4_nn: "ABCD",
+        name_vc: "First",
+        body_nvmax: Some("İstanbul MAX"),
+        blob_vbmax: Some(&[0xDE, 0xAD, 0xBE, 0xEF]),
+        row_guid: g1,
+        d: d1,
+        t: t1,
+        xml_doc: Some("<item id=\"100\"/>"),
+    });
+    let item_bcp_1 = build_bacpac_item_row(&BacpacItemRow {
+        id: 105,
+        parent_id: 2,
+        flag_nn: false,
+        flag_null: None,
+        amt_decimal_10_2: 50,
+        tag_char4_nn: "EF",
+        name_vc: "",
+        body_nvmax: None,
+        blob_vbmax: Some(&[]),
+        row_guid: g2,
+        d: d1,
+        t: t1,
+        xml_doc: None,
+    });
+
+    {
+        let f = File::create(&bacpac_path).unwrap();
+        let mut zip = ZipWriter::new(f);
+        let opt = SimpleFileOptions::default();
+        zip.start_file("model.xml", opt).unwrap();
+        zip.write_all(model_xml.as_bytes()).unwrap();
+        zip.start_file("Data/dbo.Parent/TableData-000-00000.BCP", opt).unwrap();
+        zip.write_all(&parent_bcp).unwrap();
+        zip.start_file("Data/sales.Items/TableData-000-00000.BCP", opt).unwrap();
+        zip.write_all(&item_bcp_0).unwrap();
+        zip.start_file("Data/sales.Items/TableData-000-00001.BCP", opt).unwrap();
+        zip.write_all(&item_bcp_1).unwrap();
+        zip.finish().unwrap();
+    }
+
+    // 1. Dry run reports CLR warning cleanly
+    let out_dir = TempDirGuard::new("pockettsql_bacpac_out");
+    let dry_rep = migrate_bacpac(&BacpacMigrateOptions {
+        input_path: bacpac_path.clone(),
+        database: Some("StoreFromBacpac".to_string()),
+        data_dir: out_dir.path().to_path_buf(),
+        replace: true,
+        dry_run: true,
+        verify: false,
+        batch_size: 1000,
+        strict_modules: false,
+    })
+    .unwrap();
+    assert!(dry_rep.dry_run);
+    assert!(
+        dry_rep.databases[0]
+            .warnings
+            .iter()
+            .any(|w| w.category == "unsupported_clr"),
+        "expected unsupported_clr warning in dry-run"
+    );
+
+    // 2. Full BACPAC migration + verification
+    let rep = migrate_bacpac(&BacpacMigrateOptions {
+        input_path: bacpac_path,
+        database: Some("StoreFromBacpac".to_string()),
+        data_dir: out_dir.path().to_path_buf(),
+        replace: true,
+        dry_run: false,
+        verify: true,
+        batch_size: 1,
+        strict_modules: false,
+    })
+    .unwrap();
+    assert_eq!(rep.mode, "bacpac");
+    let db_res = &rep.databases[0];
+    assert_eq!(db_res.modules_applied, 3);
+    assert!(
+        db_res
+            .warnings
+            .iter()
+            .all(|w| w.category == "unsupported_clr"),
+        "unexpected non-CLR warnings: {:?}",
+        db_res.warnings
+    );
+    for t in &db_res.tables {
+        assert!(t.verification.as_ref().unwrap().rows_matched);
+    }
+
+    // 3. Open migrated database in Engine and test view, function, SP, computed column, and identity continuation
+    let inst = Instance::open_dir(out_dir.path()).unwrap();
+    let engine = Engine::new(inst.clone());
+    let mut sess = engine.open_session("StoreFromBacpac", "sa").unwrap();
+
+    let v_out = sess
+        .execute_batch("SELECT ItemId, Name, DoublePrice, ItemTime, ParentCode FROM sales.vw_ActiveItems ORDER BY ItemId;")
+        .unwrap();
+    let ExecOutput::ResultSet(vrs) = &v_out[0] else {
+        panic!("expected view result");
+    };
+    assert_eq!(vrs.rows.len(), 2);
+    assert_eq!(vrs.rows[0][3].to_display_string(), "14:05:09.1230000");
+    assert_eq!(vrs.rows[0][4].to_display_string(), "P-01");
+    assert_eq!(vrs.rows[1][1].to_display_string(), "");
+
+    let f_out = sess.execute_batch("SELECT dbo.fn_AddTax(32);").unwrap();
+    let ExecOutput::ResultSet(frs) = &f_out[0] else {
+        panic!("expected fn result");
+    };
+    assert_eq!(frs.rows[0][0].as_i64().unwrap(), Some(42));
+
+    let p_out = sess.execute_batch("EXEC sales.usp_FindItem @Pid = 1;").unwrap();
+    let prs = p_out
+        .iter()
+        .find_map(|o| if let ExecOutput::ResultSet(r) = o { Some(r) } else { None })
+        .expect("expected SP result");
+    assert_eq!(prs.rows[0][0].as_i64().unwrap(), Some(100));
+
+    let id_out = sess
+        .execute_batch(
+            "INSERT INTO sales.Items (ParentId, FlagNN, Price, TagNN, Name, RowGuid, ItemTime) VALUES (1, 1, 9.99, 'ZZZZ', 'Third', '99999999-8888-7777-6666-555555555555', '09:00:00'); SELECT CAST(SCOPE_IDENTITY() AS INT);",
+        )
+        .unwrap();
+    let irs = id_out
+        .iter()
+        .find_map(|o| if let ExecOutput::ResultSet(r) = o { Some(r) } else { None })
+        .expect("expected identity result");
+    assert_eq!(irs.rows[0][0].as_i64().unwrap(), Some(110));
+
+    let bacpac_conn =
+        rusqlite::Connection::open(inst.parallel_read_db_path("StoreFromBacpac").unwrap())
+            .unwrap();
+    let bacpac_stat_cnt: i64 = bacpac_conn
+        .query_row("SELECT COUNT(*) FROM __sys_table_stats;", [], |r| r.get(0))
+        .unwrap();
+    assert!(
+        bacpac_stat_cnt >= 2,
+        "expected __sys_table_stats populated after bacpac import, got {bacpac_stat_cnt}"
+    );
+}

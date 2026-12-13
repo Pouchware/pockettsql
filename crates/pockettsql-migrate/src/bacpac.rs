@@ -1,0 +1,1152 @@
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::Read;
+
+use chrono::{NaiveDate, NaiveTime};
+use pockettsql_engine::Engine;
+use pockettsql_types::{SqlDecimal, SqlError, SqlValue};
+use roxmltree::Node;
+use zip::ZipArchive;
+
+use crate::loader::{
+    create_target_database, finalize_target_database, load_table_rows_batch,
+    query_target_table_count, validate_dry_run,
+};
+use crate::model::{
+    CheckConstraintDef, ColumnDef, DatabaseMigrationResult, ForeignKeyDef, IndexColumnDef,
+    IndexDef, MigratedDatabase, MigrationReport, MigrationWarning, ModuleDef, ModuleKind,
+    PrimaryKeyDef, SequenceDef, SynonymDef, TableDef, TableMigrationSummary, TableTypeDef,
+    UniqueConstraintDef, VerifyTableResult,
+};
+
+#[derive(Debug, Clone)]
+pub struct BacpacMigrateOptions {
+    pub input_path: std::path::PathBuf,
+    pub database: Option<String>,
+    pub data_dir: std::path::PathBuf,
+    pub replace: bool,
+    pub dry_run: bool,
+    pub verify: bool,
+    pub batch_size: usize,
+    pub strict_modules: bool,
+}
+
+pub fn migrate_bacpac(opts: &BacpacMigrateOptions) -> Result<MigrationReport, SqlError> {
+    let f = File::open(&opts.input_path).map_err(|e| {
+        SqlError::internal(format!(
+            "Failed opening BACPAC '{}': {e}",
+            opts.input_path.display()
+        ))
+    })?;
+    let mut archive = ZipArchive::new(f)
+        .map_err(|e| SqlError::internal(format!("Invalid BACPAC ZIP archive: {e}")))?;
+
+    let model_xml = {
+        let mut mf = archive
+            .by_name("model.xml")
+            .map_err(|e| SqlError::internal(format!("Missing model.xml in BACPAC: {e}")))?;
+        let mut s = String::new();
+        mf.read_to_string(&mut s)
+            .map_err(|e| SqlError::internal(format!("Failed reading model.xml: {e}")))?;
+        s
+    };
+
+    let db_name = opts
+        .database
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| {
+            opts.input_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("MigratedDb")
+                .to_string()
+        });
+
+    let migrated = parse_bacpac_model(&db_name, &model_xml)?;
+
+    if opts.dry_run {
+        return Ok(MigrationReport {
+            mode: "bacpac".to_string(),
+            dry_run: true,
+            databases: vec![validate_dry_run(&migrated)],
+        });
+    }
+
+    let inst = pockettsql_catalog::Instance::open_dir(&opts.data_dir)?;
+    let engine = Engine::new(inst);
+    let mut sess = create_target_database(&engine, &migrated, opts.replace)?;
+
+    // Collect Data/<schema>.<table>/*.BCP entry names grouped by lowercase schema.table
+    let mut bcp_map: HashMap<String, Vec<String>> = HashMap::new();
+    for i in 0..archive.len() {
+        let entry = archive
+            .by_index(i)
+            .map_err(|e| SqlError::internal(format!("Failed scanning ZIP index {i}: {e}")))?;
+        let name = entry.name().to_string();
+        if let Some(rest) = name.strip_prefix("Data/")
+            && rest.to_ascii_lowercase().ends_with(".bcp")
+            && let Some((dir, _file)) = rest.split_once('/')
+        {
+            bcp_map
+                .entry(dir.to_ascii_lowercase())
+                .or_default()
+                .push(name);
+        }
+    }
+    for list in bcp_map.values_mut() {
+        list.sort();
+    }
+
+    let mut table_max_ids = Vec::with_capacity(migrated.tables.len());
+    let mut table_summaries = Vec::with_capacity(migrated.tables.len());
+    let batch_sz = opts.batch_size.max(100);
+
+    for t in &migrated.tables {
+        let key = format!("{}.{}", t.schema, t.name).to_ascii_lowercase();
+        let bcp_files = bcp_map.get(&key).cloned().unwrap_or_default();
+        let loadable: Vec<&ColumnDef> = t.columns.iter().filter(|c| c.is_loadable()).collect();
+        let mut total_rows = 0usize;
+        let mut max_id: Option<i64> = None;
+
+        for bcp_entry in bcp_files {
+            let mut raw = Vec::new();
+            {
+                let mut zf = archive.by_name(&bcp_entry).map_err(|e| {
+                    SqlError::internal(format!("Failed reading BCP '{bcp_entry}': {e}"))
+                })?;
+                zf.read_to_end(&mut raw).map_err(|e| {
+                    SqlError::internal(format!("Failed reading BCP bytes '{bcp_entry}': {e}"))
+                })?;
+            }
+            let decoded = decode_bcp_rows(&raw, &loadable)?;
+            total_rows += decoded.len();
+            for chunk in decoded.chunks(batch_sz) {
+                load_table_rows_batch(&mut sess, t, &loadable, chunk, &mut max_id)?;
+            }
+        }
+
+        table_max_ids.push(max_id);
+        let verification = if opts.verify {
+            let tgt_cnt = query_target_table_count(&mut sess, &t.schema, &t.name)?;
+            Some(VerifyTableResult {
+                source_rows: total_rows,
+                target_rows: tgt_cnt,
+                rows_matched: tgt_cnt == total_rows,
+                sample_mismatch: if tgt_cnt == total_rows {
+                    None
+                } else {
+                    Some(format!("source={total_rows} target={tgt_cnt}"))
+                },
+            })
+        } else {
+            None
+        };
+        table_summaries.push(TableMigrationSummary {
+            schema: t.schema.clone(),
+            name: t.name.clone(),
+            rows_loaded: total_rows,
+            verification,
+        });
+    }
+
+    let mut warnings = migrated.warnings.clone();
+    let modules_applied = finalize_target_database(
+        &mut sess,
+        &migrated,
+        &table_max_ids,
+        &mut warnings,
+        opts.strict_modules,
+    )?;
+
+    Ok(MigrationReport {
+        mode: "bacpac".to_string(),
+        dry_run: false,
+        databases: vec![DatabaseMigrationResult {
+            database: migrated.name,
+            tables: table_summaries,
+            modules_applied,
+            warnings,
+        }],
+    })
+}
+
+fn split_dac_parts(name: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut in_bracket = false;
+    let chars: Vec<char> = name.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if in_bracket {
+            if ch == ']' {
+                if i + 1 < chars.len() && chars[i + 1] == ']' {
+                    cur.push(']');
+                    i += 2;
+                    continue;
+                }
+                in_bracket = false;
+            } else {
+                cur.push(ch);
+            }
+        } else if ch == '[' {
+            in_bracket = true;
+        } else if ch == '.' {
+            if !cur.is_empty() {
+                parts.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(ch);
+        }
+        i += 1;
+    }
+    if !cur.is_empty() {
+        parts.push(cur);
+    }
+    parts
+}
+
+fn child_prop<'a>(node: Node<'a, 'a>, prop_name: &str) -> Option<String> {
+    for ch in node.children().filter(|n| n.is_element()) {
+        if ch.tag_name().name() == "Property" && ch.attribute("Name") == Some(prop_name) {
+            if let Some(v) = ch.attribute("Value") {
+                return Some(v.to_string());
+            }
+            for sub in ch.children().filter(|n| n.is_element()) {
+                if sub.tag_name().name() == "Value" {
+                    return Some(sub.text().unwrap_or_default().to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn child_rel<'a>(node: Node<'a, 'a>, rel_name: &str) -> Option<Node<'a, 'a>> {
+    node.children()
+        .find(|n| n.is_element() && n.tag_name().name() == "Relationship" && n.attribute("Name") == Some(rel_name))
+}
+
+fn rel_first_ref(node: Node<'_, '_>, rel_name: &str) -> Option<String> {
+    let rel = child_rel(node, rel_name)?;
+    for entry in rel.children().filter(|n| n.is_element() && n.tag_name().name() == "Entry") {
+        if let Some(r) = entry
+            .children()
+            .find(|n| n.is_element() && n.tag_name().name() == "References")
+        {
+            return r.attribute("Name").map(ToString::to_string);
+        }
+    }
+    None
+}
+
+fn rel_all_refs(node: Node<'_, '_>, rel_name: &str) -> Vec<String> {
+    let Some(rel) = child_rel(node, rel_name) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in rel.children().filter(|n| n.is_element() && n.tag_name().name() == "Entry") {
+        if let Some(r) = entry
+            .children()
+            .find(|n| n.is_element() && n.tag_name().name() == "References")
+            && let Some(name) = r.attribute("Name")
+        {
+            out.push(name.to_string());
+        }
+    }
+    out
+}
+
+fn annotation_prop<'a>(node: Node<'a, 'a>, ann_type: &str, prop_name: &str) -> Option<String> {
+    for ch in node.children().filter(|n| n.is_element()) {
+        if ch.tag_name().name() == "Annotation" && ch.attribute("Type") == Some(ann_type) {
+            if prop_name == "@Name" {
+                return ch.attribute("Name").map(ToString::to_string);
+            }
+            if let Some(v) = child_prop(ch, prop_name) {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn annotation_by_type_name<'a>(
+    node: Node<'a, 'a>,
+    ann_type: &str,
+    ann_name: &str,
+    prop_name: &str,
+) -> Option<String> {
+    for ch in node.children().filter(|n| n.is_element()) {
+        if ch.tag_name().name() == "Annotation"
+            && ch.attribute("Type") == Some(ann_type)
+            && ch.attribute("Name") == Some(ann_name)
+        {
+            return child_prop(ch, prop_name);
+        }
+    }
+    None
+}
+
+fn parse_column_from_element(col_el: Node<'_, '_>, col_name: String) -> ColumnDef {
+    let elem_type = col_el.attribute("Type").unwrap_or("");
+    if elem_type == "SqlComputedColumn" {
+        let def = child_prop(col_el, "ExpressionScript");
+        let is_persisted = child_prop(col_el, "IsPersisted")
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+        return ColumnDef {
+            name: col_name,
+            type_name: "int".to_string(),
+            max_length: 0,
+            precision: 0,
+            scale: 0,
+            is_max: false,
+            nullable: true,
+            is_identity: false,
+            identity_seed: 1,
+            identity_increment: 1,
+            identity_last_value: None,
+            is_computed: true,
+            computed_definition: def,
+            is_persisted,
+            default_definition: None,
+            default_name: None,
+            collation_name: None,
+            masking_function: None,
+        };
+    }
+
+    let nullable = child_prop(col_el, "IsNullable")
+        .map(|v| !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(true);
+    let is_identity = child_prop(col_el, "IsIdentity")
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    let identity_seed = child_prop(col_el, "IdentitySeed")
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(1);
+    let identity_increment = child_prop(col_el, "IdentityIncrement")
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(1);
+    let identity_last_value =
+        annotation_by_type_name(col_el, "OnlinePropertyAnnotation", "[LastValue]", "Value")
+            .and_then(|s| s.parse::<i64>().ok());
+    let collation_name = child_prop(col_el, "Collation");
+    let masking_function = child_prop(col_el, "MaskingFunction");
+
+    let mut type_name = "nvarchar".to_string();
+    let mut max_length = 0i32;
+    let mut precision = 18u8;
+    let mut scale = 0u8;
+    let mut is_max = false;
+
+    if let Some(ts_rel) = child_rel(col_el, "TypeSpecifier")
+        && let Some(entry) = ts_rel
+            .children()
+            .find(|n| n.is_element() && n.tag_name().name() == "Entry")
+        && let Some(spec) = entry.children().find(|n| n.is_element())
+    {
+        if let Some(tref) = rel_first_ref(spec, "Type") {
+            let parts = split_dac_parts(&tref);
+            if let Some(last) = parts.last() {
+                type_name = last.to_ascii_lowercase();
+            }
+        }
+        is_max = child_prop(spec, "IsMax").is_some_and(|v| v.eq_ignore_ascii_case("true"));
+        if let Some(len_s) = child_prop(spec, "Length")
+            && let Ok(l) = len_s.parse::<i32>()
+        {
+            max_length = l;
+        }
+        if let Some(p_s) = child_prop(spec, "Precision")
+            && let Ok(p) = p_s.parse::<u8>()
+        {
+            precision = p;
+        }
+        if let Some(sc_s) = child_prop(spec, "Scale")
+            && let Ok(sc) = sc_s.parse::<u8>()
+        {
+            scale = sc;
+        } else if matches!(type_name.as_str(), "time" | "datetime2" | "datetimeoffset") {
+            scale = 7;
+        }
+        if spec.attribute("Type") == Some("SqlXmlTypeSpecifier") {
+            type_name = "xml".to_string();
+        }
+    }
+
+    if matches!(
+        type_name.as_str(),
+        "char" | "varchar" | "nchar" | "nvarchar" | "binary" | "varbinary"
+    ) && !is_max
+        && max_length == 0
+    {
+        max_length = 1;
+    }
+
+    ColumnDef {
+        name: col_name,
+        type_name,
+        max_length,
+        precision,
+        scale,
+        is_max,
+        nullable,
+        is_identity,
+        identity_seed,
+        identity_increment,
+        identity_last_value,
+        is_computed: false,
+        computed_definition: None,
+        is_persisted: false,
+        default_definition: None,
+        default_name: None,
+        collation_name,
+        masking_function,
+    }
+}
+
+fn parse_indexed_columns(node: Node<'_, '_>) -> Vec<IndexColumnDef> {
+    let Some(rel) = child_rel(node, "ColumnSpecifications") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in rel.children().filter(|n| n.is_element() && n.tag_name().name() == "Entry") {
+        for spec in entry.children().filter(|n| n.is_element()) {
+            if let Some(cref) = rel_first_ref(spec, "Column") {
+                let parts = split_dac_parts(&cref);
+                if let Some(col_name) = parts.last() {
+                    let descending = child_prop(spec, "IsAscending")
+                        .is_some_and(|v| v.eq_ignore_ascii_case("false"));
+                    out.push(IndexColumnDef {
+                        name: col_name.clone(),
+                        descending,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+fn parse_inline_or_elem_name(node: Node<'_, '_>, fallback: &str) -> String {
+    if let Some(n) = node.attribute("Name") {
+        let parts = split_dac_parts(n);
+        if let Some(last) = parts.last() {
+            return last.clone();
+        }
+    }
+    if let Some(n) = annotation_prop(node, "SqlInlineConstraintAnnotation", "@Name") {
+        let parts = split_dac_parts(&n);
+        if let Some(last) = parts.last() {
+            return last.clone();
+        }
+    }
+    fallback.to_string()
+}
+
+pub fn parse_bacpac_model(db_name: &str, model_xml: &str) -> Result<MigratedDatabase, SqlError> {
+    let doc = roxmltree::Document::parse(model_xml)
+        .map_err(|e| SqlError::internal(format!("Failed parsing model.xml: {e}")))?;
+
+    let root = doc.root_element();
+    let dsp = root.attribute("DspName").unwrap_or("Sql160DatabaseSchemaProvider");
+    let compatibility_level = if dsp.contains("Sql170") {
+        170
+    } else if dsp.contains("Sql160") {
+        160
+    } else if dsp.contains("Sql150") {
+        150
+    } else if dsp.contains("Sql140") {
+        140
+    } else if dsp.contains("Sql130") {
+        130
+    } else if dsp.contains("Sql120") {
+        120
+    } else if dsp.contains("Sql110") {
+        110
+    } else {
+        160
+    };
+
+    let model_node = root
+        .children()
+        .find(|n| n.is_element() && n.tag_name().name() == "Model")
+        .ok_or_else(|| SqlError::internal("Missing <Model> in model.xml"))?;
+
+    let mut collation_name = None;
+    let mut schemas = Vec::new();
+    let mut table_types = Vec::new();
+    let mut sequences = Vec::new();
+    let mut synonyms = Vec::new();
+    let mut tables: Vec<TableDef> = Vec::new();
+    let mut table_idx_by_key: HashMap<String, usize> = HashMap::new();
+    let mut modules = Vec::new();
+    let mut warnings = Vec::new();
+
+    // First pass: DbOptions, Schemas, TableTypes, Sequences, Synonyms, Tables, Modules
+    for el in model_node
+        .children()
+        .filter(|n| n.is_element() && n.tag_name().name() == "Element")
+    {
+        let ty = el.attribute("Type").unwrap_or("");
+        match ty {
+            "SqlDatabaseOptions" => {
+                collation_name = child_prop(el, "Collation");
+            }
+            "SqlSchema" => {
+                if let Some(n) = el.attribute("Name") {
+                    let parts = split_dac_parts(n);
+                    if let Some(s) = parts.last() {
+                        schemas.push(s.clone());
+                    }
+                }
+            }
+            "SqlTableType" => {
+                if let Some(n) = el.attribute("Name") {
+                    let parts = split_dac_parts(n);
+                    if parts.len() >= 2 {
+                        let schema = parts[0].clone();
+                        let name = parts[1].clone();
+                        let mut cols = Vec::new();
+                        if let Some(crel) = child_rel(el, "Columns") {
+                            for entry in crel.children().filter(|n| n.is_element() && n.tag_name().name() == "Entry") {
+                                for cel in entry.children().filter(|n| n.is_element()) {
+                                    if let Some(cn) = cel.attribute("Name") {
+                                        let cparts = split_dac_parts(cn);
+                                        if let Some(col_name) = cparts.last() {
+                                            cols.push(parse_column_from_element(cel, col_name.clone()));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        table_types.push(TableTypeDef {
+                            schema,
+                            name,
+                            columns: cols,
+                        });
+                    }
+                }
+            }
+            "SqlSequence" => {
+                if let Some(n) = el.attribute("Name") {
+                    let parts = split_dac_parts(n);
+                    if parts.len() >= 2 {
+                        let start_value = child_prop(el, "StartValue")
+                            .and_then(|s| s.parse::<i64>().ok())
+                            .unwrap_or(1);
+                        let increment = child_prop(el, "Increment")
+                            .and_then(|s| s.parse::<i64>().ok())
+                            .unwrap_or(1);
+                        let current_value = annotation_by_type_name(
+                            el,
+                            "OnlinePropertyAnnotation",
+                            "[CurrentValue]",
+                            "Value",
+                        )
+                        .and_then(|s| s.parse::<i64>().ok());
+                        let mut type_name = "bigint".to_string();
+                        if let Some(trel) = child_rel(el, "TypeSpecifier")
+                            && let Some(entry) = trel.children().find(|n| n.is_element() && n.tag_name().name() == "Entry")
+                            && let Some(spec) = entry.children().find(|n| n.is_element())
+                            && let Some(r) = rel_first_ref(spec, "Type")
+                            && let Some(last) = split_dac_parts(&r).last()
+                        {
+                            type_name = last.to_ascii_lowercase();
+                        }
+                        sequences.push(SequenceDef {
+                            schema: parts[0].clone(),
+                            name: parts[1].clone(),
+                            type_name,
+                            start_value,
+                            increment,
+                            current_value,
+                        });
+                    }
+                }
+            }
+            "SqlSynonym" => {
+                if let Some(n) = el.attribute("Name") {
+                    let parts = split_dac_parts(n);
+                    if parts.len() >= 2
+                        && let Some(target) = rel_first_ref(el, "ForObject")
+                    {
+                        synonyms.push(SynonymDef {
+                            schema: parts[0].clone(),
+                            name: parts[1].clone(),
+                            base_object_name: target,
+                        });
+                    }
+                }
+            }
+            "SqlTable" => {
+                if let Some(n) = el.attribute("Name") {
+                    let parts = split_dac_parts(n);
+                    if parts.len() >= 2 {
+                        let schema = parts[0].clone();
+                        let name = parts[1].clone();
+                        let mut cols = Vec::new();
+                        if let Some(crel) = child_rel(el, "Columns") {
+                            for entry in crel.children().filter(|n| n.is_element() && n.tag_name().name() == "Entry") {
+                                for cel in entry.children().filter(|n| n.is_element()) {
+                                    if let Some(cn) = cel.attribute("Name") {
+                                        let cparts = split_dac_parts(cn);
+                                        if let Some(col_name) = cparts.last() {
+                                            cols.push(parse_column_from_element(cel, col_name.clone()));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let key = format!("{schema}.{name}").to_ascii_lowercase();
+                        table_idx_by_key.insert(key, tables.len());
+                        tables.push(TableDef {
+                            schema,
+                            name,
+                            columns: cols,
+                            primary_key: None,
+                            unique_constraints: Vec::new(),
+                            check_constraints: Vec::new(),
+                            indexes: Vec::new(),
+                            foreign_keys: Vec::new(),
+                        });
+                    }
+                }
+            }
+            "SqlView" => {
+                if let Some(n) = el.attribute("Name") {
+                    let parts = split_dac_parts(n);
+                    if parts.len() >= 2
+                        && let Some(query) = child_prop(el, "QueryScript")
+                    {
+                        let hdr = annotation_prop(el, "SysCommentsObjectAnnotation", "HeaderContents")
+                            .unwrap_or_else(|| format!("CREATE VIEW [{}].[{}] AS", parts[0], parts[1]));
+                        let def = format!("{hdr}\n{query};");
+                        modules.push(ModuleDef {
+                            schema: parts[0].clone(),
+                            name: parts[1].clone(),
+                            kind: ModuleKind::View,
+                            definition: def,
+                        });
+                    }
+                }
+            }
+            "SqlProcedure" => {
+                if let Some(n) = el.attribute("Name") {
+                    let parts = split_dac_parts(n);
+                    if parts.len() >= 2
+                        && let Some(body) = child_prop(el, "BodyScript")
+                    {
+                        let hdr = annotation_prop(el, "SysCommentsObjectAnnotation", "HeaderContents")
+                            .unwrap_or_else(|| format!("CREATE PROCEDURE [{}].[{}] AS", parts[0], parts[1]));
+                        modules.push(ModuleDef {
+                            schema: parts[0].clone(),
+                            name: parts[1].clone(),
+                            kind: ModuleKind::Procedure,
+                            definition: format!("{hdr}\n{body}"),
+                        });
+                    }
+                }
+            }
+            "SqlScalarFunction"
+            | "SqlInlineTableValuedFunction"
+            | "SqlMultiStatementTableValuedFunction" => {
+                if let Some(n) = el.attribute("Name") {
+                    let parts = split_dac_parts(n);
+                    if parts.len() >= 2 {
+                        let body_opt = child_prop(el, "BodyScript").or_else(|| {
+                            child_rel(el, "FunctionBody").and_then(|rel| {
+                                rel.children()
+                                    .filter(|n| n.is_element() && n.tag_name().name() == "Entry")
+                                    .find_map(|entry| {
+                                        entry.children().find(|n| n.is_element()).and_then(|imp| {
+                                            let hdr = annotation_prop(
+                                                imp,
+                                                "SysCommentsObjectAnnotation",
+                                                "HeaderContents",
+                                            )?;
+                                            let b = child_prop(imp, "BodyScript")
+                                                .or_else(|| child_prop(imp, "QueryScript"))?;
+                                            Some(format!("{hdr}\n{b}"))
+                                        })
+                                    })
+                            })
+                        });
+                        if let Some(def) = body_opt {
+                            let full_def = if def.trim_start().to_ascii_uppercase().starts_with("CREATE") {
+                                def
+                            } else {
+                                let hdr = annotation_prop(el, "SysCommentsObjectAnnotation", "HeaderContents")
+                                    .unwrap_or_else(|| format!("CREATE FUNCTION [{}].[{}]() RETURNS INT AS", parts[0], parts[1]));
+                                format!("{hdr}\n{def}")
+                            };
+                            modules.push(ModuleDef {
+                                schema: parts[0].clone(),
+                                name: parts[1].clone(),
+                                kind: ModuleKind::Function,
+                                definition: full_def,
+                            });
+                        }
+                    }
+                }
+            }
+            "SqlDmlTrigger" => {
+                if let Some(n) = el.attribute("Name") {
+                    let parts = split_dac_parts(n);
+                    if parts.len() >= 2
+                        && let Some(body) = child_prop(el, "BodyScript")
+                    {
+                        let hdr = annotation_prop(el, "SysCommentsObjectAnnotation", "HeaderContents")
+                            .unwrap_or_default();
+                        let def = if hdr.is_empty() { body } else { format!("{hdr}\n{body}") };
+                        modules.push(ModuleDef {
+                            schema: parts[0].clone(),
+                            name: parts[1].clone(),
+                            kind: ModuleKind::Trigger,
+                            definition: def,
+                        });
+                    }
+                }
+            }
+            "SqlAssembly" => {
+                let obj = el.attribute("Name").unwrap_or("Assembly").to_string();
+                warnings.push(MigrationWarning {
+                    category: "unsupported_clr".to_string(),
+                    object_name: obj,
+                    message: ".NET CLR assemblies are out of scope in pockettsql and skipped.".to_string(),
+                });
+            }
+            "SqlColumnStoreIndex" => {
+                let obj = el.attribute("Name").unwrap_or("ColumnstoreIndex").to_string();
+                warnings.push(MigrationWarning {
+                    category: "columnstore_index".to_string(),
+                    object_name: obj,
+                    message: "Clustered/Nonclustered Columnstore index metadata ignored; row B-tree storage is used.".to_string(),
+                });
+            }
+            _ => {}
+        }
+    }
+
+    // Second pass: attach constraints and indexes onto tables
+    for el in model_node
+        .children()
+        .filter(|n| n.is_element() && n.tag_name().name() == "Element")
+    {
+        let ty = el.attribute("Type").unwrap_or("");
+        match ty {
+            "SqlPrimaryKeyConstraint" => {
+                if let Some(tref) = rel_first_ref(el, "DefiningTable") {
+                    let tp = split_dac_parts(&tref);
+                    if tp.len() >= 2
+                        && let Some(&ti) = table_idx_by_key.get(&format!("{}.{}", tp[0], tp[1]).to_ascii_lowercase())
+                    {
+                        let cols = parse_indexed_columns(el);
+                        let name = parse_inline_or_elem_name(el, &format!("PK_{}", tables[ti].name));
+                        tables[ti].primary_key = Some(PrimaryKeyDef { name, columns: cols });
+                    }
+                }
+            }
+            "SqlUniqueConstraint" => {
+                if let Some(tref) = rel_first_ref(el, "DefiningTable") {
+                    let tp = split_dac_parts(&tref);
+                    if tp.len() >= 2
+                        && let Some(&ti) = table_idx_by_key.get(&format!("{}.{}", tp[0], tp[1]).to_ascii_lowercase())
+                    {
+                        let cols = parse_indexed_columns(el);
+                        let idx = tables[ti].unique_constraints.len();
+                        let name = parse_inline_or_elem_name(el, &format!("UQ_{}_{idx}", tables[ti].name));
+                        tables[ti].unique_constraints.push(UniqueConstraintDef { name, columns: cols });
+                    }
+                }
+            }
+            "SqlDefaultConstraint" => {
+                if let Some(cref) = rel_first_ref(el, "TargetColumn")
+                    && let Some(expr) = child_prop(el, "DefaultExpressionScript")
+                {
+                    let cp = split_dac_parts(&cref);
+                    if cp.len() >= 3
+                        && let Some(&ti) = table_idx_by_key.get(&format!("{}.{}", cp[0], cp[1]).to_ascii_lowercase())
+                        && let Some(col) = tables[ti]
+                            .columns
+                            .iter_mut()
+                            .find(|c| c.name.eq_ignore_ascii_case(&cp[2]))
+                    {
+                        col.default_definition = Some(expr);
+                        col.default_name = el
+                            .attribute("Name")
+                            .and_then(|n| split_dac_parts(n).last().cloned());
+                    }
+                }
+            }
+            "SqlCheckConstraint" => {
+                if let Some(tref) = rel_first_ref(el, "DefiningTable")
+                    && let Some(expr) = child_prop(el, "CheckExpressionScript")
+                {
+                    let tp = split_dac_parts(&tref);
+                    if tp.len() >= 2
+                        && let Some(&ti) = table_idx_by_key.get(&format!("{}.{}", tp[0], tp[1]).to_ascii_lowercase())
+                    {
+                        let idx = tables[ti].check_constraints.len();
+                        let name = parse_inline_or_elem_name(el, &format!("CK_{}_{idx}", tables[ti].name));
+                        tables[ti].check_constraints.push(CheckConstraintDef {
+                            name,
+                            definition: expr,
+                        });
+                    }
+                }
+            }
+            "SqlIndex" => {
+                if let Some(tref) = rel_first_ref(el, "IndexedObject") {
+                    let tp = split_dac_parts(&tref);
+                    if tp.len() >= 2
+                        && let Some(&ti) = table_idx_by_key.get(&format!("{}.{}", tp[0], tp[1]).to_ascii_lowercase())
+                    {
+                        let cols = parse_indexed_columns(el);
+                        let included_columns: Vec<String> = rel_all_refs(el, "IncludedColumns")
+                            .into_iter()
+                            .filter_map(|r| split_dac_parts(&r).last().cloned())
+                            .collect();
+                        let is_unique = child_prop(el, "IsUnique")
+                            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+                        let filter_definition = child_prop(el, "FilterPredicate");
+                        let name = parse_inline_or_elem_name(el, "IX_Idx");
+                        tables[ti].indexes.push(IndexDef {
+                            name,
+                            is_unique,
+                            is_primary_key: false,
+                            is_unique_constraint: false,
+                            columns: cols,
+                            included_columns,
+                            filter_definition,
+                        });
+                    }
+                }
+            }
+            "SqlForeignKeyConstraint" => {
+                if let (Some(tref), Some(rtref)) = (
+                    rel_first_ref(el, "DefiningTable"),
+                    rel_first_ref(el, "ForeignTable"),
+                ) {
+                    let tp = split_dac_parts(&tref);
+                    let rtp = split_dac_parts(&rtref);
+                    if tp.len() >= 2
+                        && rtp.len() >= 2
+                        && let Some(&ti) = table_idx_by_key.get(&format!("{}.{}", tp[0], tp[1]).to_ascii_lowercase())
+                    {
+                        let columns: Vec<String> = rel_all_refs(el, "Columns")
+                            .into_iter()
+                            .filter_map(|r| split_dac_parts(&r).last().cloned())
+                            .collect();
+                        let ref_columns: Vec<String> = rel_all_refs(el, "ForeignColumns")
+                            .into_iter()
+                            .filter_map(|r| split_dac_parts(&r).last().cloned())
+                            .collect();
+                        let name = parse_inline_or_elem_name(el, "FK_Ref");
+                        let delete_action = match child_prop(el, "DeleteAction").as_deref() {
+                            Some("1") => "CASCADE",
+                            Some("2") => "SET NULL",
+                            Some("3") => "SET DEFAULT",
+                            _ => "NO ACTION",
+                        }
+                        .to_string();
+                        let update_action = match child_prop(el, "UpdateAction").as_deref() {
+                            Some("1") => "CASCADE",
+                            Some("2") => "SET NULL",
+                            Some("3") => "SET DEFAULT",
+                            _ => "NO ACTION",
+                        }
+                        .to_string();
+                        tables[ti].foreign_keys.push(ForeignKeyDef {
+                            name,
+                            columns,
+                            ref_schema: rtp[0].clone(),
+                            ref_table: rtp[1].clone(),
+                            ref_columns,
+                            delete_action,
+                            update_action,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Sort tables deterministically for repeatable output
+    tables.sort_by(|a, b| a.schema.cmp(&b.schema).then_with(|| a.name.cmp(&b.name)));
+
+    Ok(MigratedDatabase {
+        name: db_name.to_string(),
+        compatibility_level,
+        collation_name,
+        schemas,
+        table_types,
+        sequences,
+        synonyms,
+        tables,
+        modules,
+        warnings,
+    })
+}
+
+pub fn decode_utf16le_bytes(bytes: &[u8]) -> String {
+    let mut units = Vec::with_capacity(bytes.len() / 2);
+    for ch in bytes.chunks_exact(2) {
+        units.push(u16::from_le_bytes([ch[0], ch[1]]));
+    }
+    String::from_utf16_lossy(&units)
+}
+
+pub fn decode_bcp_rows(raw: &[u8], cols: &[&ColumnDef]) -> Result<Vec<Vec<SqlValue>>, SqlError> {
+    let mut pos = 0usize;
+    let mut rows = Vec::new();
+    while pos < raw.len() {
+        let mut row = Vec::with_capacity(cols.len());
+        for col in cols {
+            row.push(read_bcp_col(raw, &mut pos, col)?);
+        }
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
+fn read_bcp_slice<'a>(buf: &'a [u8], pos: &mut usize, len: usize) -> Result<&'a [u8], SqlError> {
+    if *pos + len > buf.len() {
+        return Err(SqlError::internal(format!(
+            "Unexpected EOF in .BCP stream at offset {} (needed {len}, len {})",
+            *pos,
+            buf.len()
+        )));
+    }
+    let out = &buf[*pos..*pos + len];
+    *pos += len;
+    Ok(out)
+}
+
+fn read_bcp_col(buf: &[u8], pos: &mut usize, col: &ColumnDef) -> Result<SqlValue, SqlError> {
+    let ty = col.type_name.to_ascii_lowercase();
+
+    // Empirically verified DacFx BCP framing rules:
+    // 1. Always 8-byte u64 prefix (0xFFFF_FFFF_FFFF_FFFF = NULL) for MAX/LOB types
+    if col.is_max
+        || col.max_length < 0
+        || matches!(ty.as_str(), "xml" | "text" | "ntext" | "image" | "hierarchyid" | "geometry" | "geography")
+    {
+        let lb = read_bcp_slice(buf, pos, 8)?;
+        let len = u64::from_le_bytes(lb.try_into().unwrap());
+        if len == u64::MAX {
+            return Ok(SqlValue::Null);
+        }
+        let data = read_bcp_slice(buf, pos, len as usize)?;
+        if matches!(ty.as_str(), "varbinary" | "image") {
+            return Ok(SqlValue::Binary(data.to_vec()));
+        }
+        return Ok(SqlValue::String(decode_utf16le_bytes(data)));
+    }
+
+    // 2. Always 1-byte length prefix (even when NOT NULL) for bit, decimal, numeric, uniqueidentifier
+    match ty.as_str() {
+        "bit" => {
+            let l = read_bcp_slice(buf, pos, 1)?[0];
+            if l == 0xFF {
+                return Ok(SqlValue::Null);
+            }
+            let b = read_bcp_slice(buf, pos, l as usize)?;
+            return Ok(SqlValue::Bit(b.first().copied().unwrap_or(0) != 0));
+        }
+        "decimal" | "numeric" => {
+            let l = read_bcp_slice(buf, pos, 1)?[0];
+            if l == 0xFF {
+                return Ok(SqlValue::Null);
+            }
+            let b = read_bcp_slice(buf, pos, l as usize)?;
+            let scale = if b.len() >= 2 { b[1] } else { col.scale };
+            let sign = if b.len() >= 3 { b[2] } else { 1 };
+            let mut mag = [0u8; 16];
+            if b.len() > 3 {
+                let copy_len = (b.len() - 3).min(16);
+                mag[..copy_len].copy_from_slice(&b[3..3 + copy_len]);
+            }
+            let mut v = i128::from_le_bytes(mag);
+            if sign == 0 {
+                v = -v;
+            }
+            return Ok(SqlValue::Decimal(SqlDecimal::new(v, scale)?));
+        }
+        "uniqueidentifier" => {
+            let l = read_bcp_slice(buf, pos, 1)?[0];
+            if l == 0xFF {
+                return Ok(SqlValue::Null);
+            }
+            let b = read_bcp_slice(buf, pos, l as usize)?;
+            let mut arr = [0u8; 16];
+            if b.len() >= 16 {
+                arr.copy_from_slice(&b[..16]);
+            }
+            return Ok(SqlValue::Guid(uuid::Uuid::from_bytes_le(arr).into_bytes()));
+        }
+        _ => {}
+    }
+
+    // 3. Always 2-byte u16 length prefix for varchar, nvarchar, binary, varbinary (non-MAX)
+    //    For char/nchar: 2-byte prefix when nullable, 0-byte fixed 2*n bytes when NOT NULL
+    match ty.as_str() {
+        "varchar" | "nvarchar" => {
+            let lb = read_bcp_slice(buf, pos, 2)?;
+            let len = u16::from_le_bytes([lb[0], lb[1]]);
+            if len == u16::MAX {
+                return Ok(SqlValue::Null);
+            }
+            let data = read_bcp_slice(buf, pos, len as usize)?;
+            return Ok(SqlValue::String(decode_utf16le_bytes(data)));
+        }
+        "char" | "nchar" => {
+            let byte_len = if col.nullable {
+                let lb = read_bcp_slice(buf, pos, 2)?;
+                let len = u16::from_le_bytes([lb[0], lb[1]]);
+                if len == u16::MAX {
+                    return Ok(SqlValue::Null);
+                }
+                len as usize
+            } else {
+                (col.max_length.max(1) as usize) * 2
+            };
+            let data = read_bcp_slice(buf, pos, byte_len)?;
+            return Ok(SqlValue::String(decode_utf16le_bytes(data)));
+        }
+        "binary" | "varbinary" => {
+            let lb = read_bcp_slice(buf, pos, 2)?;
+            let len = u16::from_le_bytes([lb[0], lb[1]]);
+            if len == u16::MAX {
+                return Ok(SqlValue::Null);
+            }
+            let data = read_bcp_slice(buf, pos, len as usize)?;
+            return Ok(SqlValue::Binary(data.to_vec()));
+        }
+        _ => {}
+    }
+
+    // 4. Fixed-width numeric, money, float, date/time types:
+    //    1-byte prefix (0xFF = NULL) if nullable; 0-byte prefix if NOT NULL
+    let fixed_len: usize = match ty.as_str() {
+        "tinyint" => 1,
+        "smallint" => 2,
+        "int" | "real" | "smallmoney" | "smalldatetime" => 4,
+        "bigint" | "float" | "money" | "datetime" | "datetime2" => 8,
+        "date" => 3,
+        "time" => 5,
+        "datetimeoffset" => 10,
+        _ => 4,
+    };
+    let slice = if col.nullable {
+        let l = read_bcp_slice(buf, pos, 1)?[0];
+        if l == 0xFF {
+            return Ok(SqlValue::Null);
+        }
+        read_bcp_slice(buf, pos, l as usize)?
+    } else {
+        read_bcp_slice(buf, pos, fixed_len)?
+    };
+
+    match ty.as_str() {
+        "tinyint" => Ok(SqlValue::TinyInt(slice[0])),
+        "smallint" => Ok(SqlValue::SmallInt(i16::from_le_bytes([slice[0], slice[1]]))),
+        "int" => Ok(SqlValue::Int(i32::from_le_bytes(
+            slice[..4].try_into().unwrap(),
+        ))),
+        "bigint" => Ok(SqlValue::BigInt(i64::from_le_bytes(
+            slice[..8].try_into().unwrap(),
+        ))),
+        "real" => Ok(SqlValue::Real(f32::from_le_bytes(
+            slice[..4].try_into().unwrap(),
+        ))),
+        "float" => Ok(SqlValue::Float(f64::from_le_bytes(
+            slice[..8].try_into().unwrap(),
+        ))),
+        "smallmoney" => {
+            let v = i32::from_le_bytes(slice[..4].try_into().unwrap()) as i128;
+            Ok(SqlValue::Decimal(SqlDecimal::new(v, 4)?))
+        }
+        "money" => {
+            let hi = i32::from_le_bytes(slice[..4].try_into().unwrap()) as i64;
+            let lo = u32::from_le_bytes(slice[4..8].try_into().unwrap()) as i64;
+            let v = ((hi << 32) | lo) as i128;
+            Ok(SqlValue::Decimal(SqlDecimal::new(v, 4)?))
+        }
+        "date" => {
+            let days = u32::from_le_bytes([slice[0], slice[1], slice[2], 0]);
+            let base = NaiveDate::from_ymd_opt(1, 1, 1).unwrap();
+            Ok(SqlValue::Date(base + chrono::Duration::days(days as i64)))
+        }
+        "time" => {
+            let mut tbuf = [0u8; 8];
+            let clen = slice.len().min(5);
+            tbuf[..clen].copy_from_slice(&slice[..clen]);
+            let ticks = u64::from_le_bytes(tbuf);
+            let secs = (ticks / 10_000_000) as u32;
+            let nanos = ((ticks % 10_000_000) * 100) as u32;
+            let t = NaiveTime::from_num_seconds_from_midnight_opt(secs, nanos)
+                .unwrap_or_else(|| NaiveTime::from_hms_opt(0, 0, 0).unwrap());
+            let base = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
+            Ok(SqlValue::DateTime2(base.and_time(t)))
+        }
+        "smalldatetime" => {
+            let days = u16::from_le_bytes([slice[0], slice[1]]) as i64;
+            let mins = u16::from_le_bytes([slice[2], slice[3]]) as u32;
+            let base = NaiveDate::from_ymd_opt(1900, 1, 1).unwrap();
+            let d = base + chrono::Duration::days(days);
+            let t = NaiveTime::from_num_seconds_from_midnight_opt(mins.saturating_mul(60).min(86399), 0)
+                .unwrap_or_else(|| NaiveTime::from_hms_opt(0, 0, 0).unwrap());
+            Ok(SqlValue::DateTime2(d.and_time(t)))
+        }
+        "datetime" => {
+            let days = i32::from_le_bytes(slice[..4].try_into().unwrap()) as i64;
+            let ticks300 = u32::from_le_bytes(slice[4..8].try_into().unwrap()) as u64;
+            let base = NaiveDate::from_ymd_opt(1900, 1, 1).unwrap();
+            let d = base + chrono::Duration::days(days);
+            let total_ms = (ticks300 * 1000 + 150) / 300;
+            let secs = ((total_ms / 1000) as u32).min(86399);
+            let nanos = ((total_ms % 1000) * 1_000_000) as u32;
+            let t = NaiveTime::from_num_seconds_from_midnight_opt(secs, nanos)
+                .unwrap_or_else(|| NaiveTime::from_hms_opt(0, 0, 0).unwrap());
+            Ok(SqlValue::DateTime2(d.and_time(t)))
+        }
+        "datetime2" => {
+            let tlen = slice.len().saturating_sub(3);
+            let mut tbuf = [0u8; 8];
+            tbuf[..tlen.min(5)].copy_from_slice(&slice[..tlen.min(5)]);
+            let ticks = u64::from_le_bytes(tbuf);
+            let days = u32::from_le_bytes([slice[tlen], slice[tlen + 1], slice[tlen + 2], 0]);
+            let base = NaiveDate::from_ymd_opt(1, 1, 1).unwrap();
+            let d = base + chrono::Duration::days(days as i64);
+            let secs = (ticks / 10_000_000) as u32;
+            let nanos = ((ticks % 10_000_000) * 100) as u32;
+            let t = NaiveTime::from_num_seconds_from_midnight_opt(secs, nanos)
+                .unwrap_or_else(|| NaiveTime::from_hms_opt(0, 0, 0).unwrap());
+            Ok(SqlValue::DateTime2(d.and_time(t)))
+        }
+        "datetimeoffset" => {
+            let tlen = slice.len().saturating_sub(5);
+            let mut tbuf = [0u8; 8];
+            tbuf[..tlen.min(5)].copy_from_slice(&slice[..tlen.min(5)]);
+            let ticks = u64::from_le_bytes(tbuf);
+            let days = u32::from_le_bytes([slice[tlen], slice[tlen + 1], slice[tlen + 2], 0]);
+            let off = i16::from_le_bytes([slice[tlen + 3], slice[tlen + 4]]);
+            let base = NaiveDate::from_ymd_opt(1, 1, 1).unwrap();
+            let d = base + chrono::Duration::days(days as i64);
+            let secs = (ticks / 10_000_000) as u32;
+            let nanos = ((ticks % 10_000_000) * 100) as u32;
+            let t = NaiveTime::from_num_seconds_from_midnight_opt(secs, nanos)
+                .unwrap_or_else(|| NaiveTime::from_hms_opt(0, 0, 0).unwrap());
+            Ok(SqlValue::DateTimeOffset {
+                dt: d.and_time(t),
+                offset_minutes: off,
+            })
+        }
+        _ => Ok(SqlValue::Binary(slice.to_vec())),
+    }
+}

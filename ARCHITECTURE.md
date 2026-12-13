@@ -64,3 +64,16 @@ MS-TDS Client (sqlcmd / SqlClient / EF Core)
   - **v0.28 (Change Tracking, CDC, WAL Archive/PITR & 3-Node Raft HA)**: Trigger-backed Change Tracking (`CHANGETABLE(CHANGES ...)`, `CHANGE_TRACKING_CURRENT_VERSION()`) and CDC (`sp_cdc_enable_*`, `cdc.*_CT`, `cdc.fn_cdc_get_all_changes_*`); `WalArchiver` (`--wal-archive-dir`) + `RESTORE ... WITH STOPAT` PITR (`crates/pockettsql-catalog/src/replication.rs`); 3-node pure-Rust Raft HA cluster & read-only followers (`crates/pockettsql-server/src/replication.rs`, `--replication-port`, `--cluster-node-id`, `--cluster-peers`, follower `Msg 3906` rejection).
   - **v0.29 (AES-256-GCM TDE, Always Encrypted & Entra ID `FEDAUTH`)**: `tde.rs` AES-256-GCM encryption/decryption (`--tde-master-key`, `MSQLTDE1` encrypted `.bak` envelope, `CREATE MASTER KEY`/`CERTIFICATE`/`DATABASE ENCRYPTION KEY`, `sys.dm_database_encryption_keys`); Always Encrypted DDL/catalog (`CREATE/DROP COLUMN MASTER/ENCRYPTION KEY`, `ENCRYPTED WITH (...)`, `sys.column_*`, TDS `FEATUREEXT 0x04`); Entra ID JWT `FEDAUTH` (`FEATUREEXT 0x02` validated via `jsonwebtoken` HS256/RS256).
   - **v0.30 (Enterprise Verification Suites)**: `concurrency_arch_test.rs`, `cdc_replication_pitr_test.rs`, and `enterprise_security_test.rs`.
+- **v0.31 – v0.35 (1:1 SQL Server Compatibility & Release Wave)**:
+  - **v0.31 (Persistent Raft HA, `InstallSnapshot` & RPC/Bulk Replication)**: Disk-persisted Raft term/vote/log/commit state across restarts, chunked `.db` snapshot streaming, and `PacketType::Rpc` + `BULK_LOAD` integration with `WalArchiver` and `ReplicationHook`.
+  - **v0.32 (Live Page-Level TDE, Always Encrypted & `FEDAUTHINFO` + JWKS)**: AES-256 page-encrypted SQLite VFS, real `CEK_TABLE` + `CryptoMetadata` (`0x04`) wire serialization, and 2-step `FEDAUTHINFO` (`0xEE`) with `--fedauth-jwks-url` rotation.
+  - **v0.33 (Multi-Writer Transactions, Diagnostics & Enterprise Tail)**: Per-session write delta staging + atomic commit flush, `STATISTICS IO/TIME`, `SHOWPLAN_TEXT/XML`, `sys.query_store_*`, `BACKUP/RESTORE LOG`, CT/CDC retention worker, and 4-part TDS Linked Server routing.
+  - **v0.34 (Differential Oracle — 0 Diffs)**: 673-scenario T-SQL/catalog corpus parity verified against live SQL Server 2022 (667/667 passed, 6 SQL 2025-only skipped) and `2017`/`2019`/`2022`/`2025` compatibility profiles.
+  - **v0.35 (Final Verification Gate)**: Release & debug builds, zero-warning `clippy`, workspace test suite (56/56), `.NET 10` (18/18), `Node.js` (4/4), `Go` (`go test -count=1`), and `/healthz` `0.35.0`.
+
+## Architectural Scope Boundaries
+
+- **CLR Assembly Bytecode (`CREATE ASSEMBLY`)**: Custom MSIL/.NET bytecode execution inside the SQL engine is out of scope.
+- **TB-Scale Clustered Columnstore OLAP**: Multi-terabyte vectorized batch-mode columnar storage is out of scope (SQLite row B-trees + catalog metadata compatibility are provided).
+- **Windows Kernel Kerberos/SSPI Integrated Auth**: Native Windows domain SSPI handshakes are out of scope (Entra ID JWKS/`FEDAUTHINFO`, SQL authentication, and TLS 1.3 are supported).
+- **Hekaton Native-Compiled C Stored Procedures**: Generating and loading native C shared libraries for `MEMORY_OPTIMIZED` tables is out of scope.

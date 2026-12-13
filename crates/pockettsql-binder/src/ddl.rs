@@ -12,7 +12,7 @@ use rusqlite::{Connection, params};
 
 use crate::binder::{BindContext, EmptySessionVars, ScopeColumn};
 use crate::expr::lower_expr;
-use crate::lower::sqlite_ident;
+use crate::lower::{sqlite_ident, sqlite_table_ref};
 
 pub fn execute_create_schema(conn: &Connection, name: &str) -> Result<(), SqlError> {
     let existing: Option<i64> = conn
@@ -56,7 +56,37 @@ pub fn execute_create_table(conn: &Connection, stmt: &CreateTableStmt) -> Result
     }
 
     let schema_id = ensure_schema(conn, schema_name)?;
-    let phys = physical_table_name(schema_name, table_name);
+    let bare_phys = physical_table_name(schema_name, table_name);
+    let raw_fg = stmt
+        .filegroup
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("PRIMARY");
+    let filegroup = if raw_fg.eq_ignore_ascii_case("PRIMARY") {
+        "PRIMARY".to_string()
+    } else {
+        raw_fg.to_string()
+    };
+    let mut phys = bare_phys.clone();
+    if !filegroup.eq_ignore_ascii_case("PRIMARY") {
+        let fg_safe: String = filegroup
+            .to_ascii_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+            .collect();
+        let expected_alias = format!("fg_{fg_safe}");
+        if let Ok(mut st) = conn.prepare("PRAGMA database_list")
+            && let Ok(rows) = st.query_map([], |r| r.get::<_, String>(1))
+        {
+            for alias in rows.flatten() {
+                if alias.eq_ignore_ascii_case(&expected_alias) {
+                    phys = format!("{alias}.{bare_phys}");
+                    break;
+                }
+            }
+        }
+    }
 
     // Collect table-level PK columns & optional PK constraint name
     let mut table_pk_cols: Vec<String> = Vec::new();
@@ -178,7 +208,7 @@ pub fn execute_create_table(conn: &Connection, stmt: &CreateTableStmt) -> Result
 
     let create_sql = format!(
         "CREATE TABLE {} ({})",
-        sqlite_ident(&phys),
+        sqlite_table_ref(&phys),
         col_defs_sql.join(", ")
     );
     conn.execute_batch(&create_sql)
@@ -186,8 +216,8 @@ pub fn execute_create_table(conn: &Connection, stmt: &CreateTableStmt) -> Result
 
     let now = Utc::now().naive_utc().format("%Y-%m-%d %H:%M:%S%.3f").to_string();
     conn.execute(
-        "INSERT INTO __sys_tables (schema_id, name, physical_name, create_date, modify_date, is_user_table) VALUES (?1, ?2, ?3, ?4, ?4, 1)",
-        params![schema_id, table_name, phys, now],
+        "INSERT INTO __sys_tables (schema_id, name, physical_name, create_date, modify_date, is_user_table, filegroup) VALUES (?1, ?2, ?3, ?4, ?4, 1, ?5)",
+        params![schema_id, table_name, phys, now, filegroup],
     )
     .map_err(|e| SqlError::internal(e.to_string()))?;
 
@@ -438,6 +468,7 @@ pub fn execute_create_table(conn: &Connection, stmt: &CreateTableStmt) -> Result
             period_system_time: None,
             system_versioning: false,
             history_table: None,
+            filegroup: None,
         };
         let hist_schema = hist_obj.schema_name().unwrap_or(schema_name);
         if find_table(conn, hist_schema, hist_obj.table_name())?.is_none() {
@@ -984,7 +1015,7 @@ pub fn execute_drop_table(
         ));
     };
 
-    conn.execute_batch(&format!("DROP TABLE IF EXISTS {}", sqlite_ident(&meta.physical_name)))
+    conn.execute_batch(&format!("DROP TABLE IF EXISTS {}", sqlite_table_ref(&meta.physical_name)))
         .map_err(|e| SqlError::internal(e.to_string()))?;
     conn.execute("DELETE FROM __sys_index_columns WHERE object_id = ?1", params![meta.object_id])
         .map_err(|e| SqlError::internal(e.to_string()))?;
@@ -1257,10 +1288,15 @@ pub fn execute_create_index(conn: &Connection, stmt: &CreateIndexStmt) -> Result
     } else {
         String::new()
     };
+    let (idx_qual, tbl_bare) = match meta.physical_name.split_once('.') {
+        Some((schema_alias, bare)) => (
+            format!("{}.{}", sqlite_ident(schema_alias), sqlite_ident(&idx_phys)),
+            sqlite_ident(bare),
+        ),
+        None => (sqlite_ident(&idx_phys), sqlite_ident(&meta.physical_name)),
+    };
     conn.execute_batch(&format!(
-        "CREATE {uniq}INDEX {} ON {} ({}){where_sql}",
-        sqlite_ident(&idx_phys),
-        sqlite_ident(&meta.physical_name),
+        "CREATE {uniq}INDEX {idx_qual} ON {tbl_bare} ({}){where_sql}",
         cols.join(", ")
     ))
     .map_err(|e| SqlError::internal(e.to_string()))?;

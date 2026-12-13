@@ -14,4 +14,6 @@ pub use ddl::{
     execute_create_table, execute_drop_index, execute_drop_table,
 };
 pub use expr::lower_expr;
-pub use lower::{sql_value_to_sqlite_param, sqlite_ident, sqlite_value_to_sql_value};
+pub use lower::{
+    sql_value_to_sqlite_param, sqlite_ident, sqlite_table_ref, sqlite_value_to_sql_value,
+};

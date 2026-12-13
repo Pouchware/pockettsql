@@ -52,6 +52,7 @@ pub struct TableMeta {
     pub schema_name: String,
     pub table_name: String,
     pub physical_name: String,
+    pub filegroup: String,
     pub columns: Vec<ColumnCatalogMeta>,
 }
 
@@ -98,6 +99,7 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
             create_date TEXT NOT NULL,
             modify_date TEXT NOT NULL,
             is_user_table INTEGER NOT NULL DEFAULT 1,
+            filegroup TEXT NOT NULL DEFAULT 'PRIMARY',
             UNIQUE(schema_id, name)
         );
 
@@ -417,6 +419,10 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
         );
         let _ = conn.execute(
             "ALTER TABLE __sys_indexes ADD COLUMN is_unique_constraint INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE __sys_tables ADD COLUMN filegroup TEXT NOT NULL DEFAULT 'PRIMARY'",
             [],
         );
 
@@ -787,7 +793,10 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
 
         DROP VIEW IF EXISTS __view_sys_filegroups;
         CREATE VIEW __view_sys_filegroups AS
-        SELECT 'PRIMARY' AS name, 1 AS data_space_id, 'FG' AS type, 'ROWS_FILEGROUP' AS type_desc, 1 AS is_default;
+        SELECT 'PRIMARY' AS name, 1 AS data_space_id, 'FG' AS type, 'ROWS_FILEGROUP' AS type_desc, 1 AS is_default
+        UNION ALL
+        SELECT fg_name, 1 + ROW_NUMBER() OVER (ORDER BY LOWER(fg_name)) AS data_space_id, 'FG' AS type, 'ROWS_FILEGROUP' AS type_desc, 0 AS is_default
+        FROM (SELECT DISTINCT filegroup AS fg_name FROM __sys_tables WHERE LOWER(filegroup) != 'primary');
 
         DROP VIEW IF EXISTS __view_sys_sql_logins;
         CREATE VIEW __view_sys_sql_logins AS
@@ -1267,22 +1276,22 @@ pub fn find_table(
     schema_name: &str,
     table_name: &str,
 ) -> Result<Option<TableMeta>, SqlError> {
-    let row: Option<(i64, i64, String, String, String)> = conn
+    let row: Option<(i64, i64, String, String, String, String)> = conn
         .query_row(
             r#"
-            SELECT t.object_id, t.schema_id, s.name, t.name, t.physical_name
+            SELECT t.object_id, t.schema_id, s.name, t.name, t.physical_name, COALESCE(t.filegroup, 'PRIMARY')
             FROM __sys_tables t
             JOIN __sys_schemas s ON s.schema_id = t.schema_id
             WHERE s.name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS
               AND t.name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS
             "#,
             params![schema_name, table_name],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
         )
         .optional()
         .map_err(|e| SqlError::internal(e.to_string()))?;
 
-    let Some((object_id, schema_id, schema_name, table_name, physical_name)) = row else {
+    let Some((object_id, schema_id, schema_name, table_name, physical_name, filegroup)) = row else {
         return Ok(None);
     };
 
@@ -1293,6 +1302,7 @@ pub fn find_table(
         schema_name,
         table_name,
         physical_name,
+        filegroup,
         columns,
     }))
 }

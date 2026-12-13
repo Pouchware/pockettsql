@@ -87,6 +87,9 @@ struct Cli {
     #[arg(long, default_value_t = 1000)]
     wal_autocheckpoint: i64,
 
+    #[arg(long, default_value_t = 1000)]
+    group_commit_us: u64,
+
     #[arg(long, default_value_t = 60)]
     wal_checkpoint_secs: u64,
 
@@ -254,6 +257,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 synchronous,
                 cache_size_kb: cli.cache_size_kb,
                 wal_autocheckpoint: cli.wal_autocheckpoint,
+                group_commit_window_us: cli.group_commit_us,
             },
             file_io_policy: FileIoPolicy {
                 allow_file_io: !cli.disable_file_io,

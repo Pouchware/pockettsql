@@ -7,7 +7,7 @@ use pockettsql_binder::{
     EmptySessionVars, SessionVarsView, bind_delete, bind_insert, bind_select, bind_update,
     build_temp_table_ddl, describe_undeclared_parameters, execute_alter_table, execute_create_index,
     execute_create_schema, execute_create_table, execute_drop_index, execute_drop_table,
-    sql_value_to_sqlite_param, sqlite_ident, sqlite_value_to_sql_value,
+    sql_value_to_sqlite_param, sqlite_ident, sqlite_table_ref, sqlite_value_to_sql_value,
 };
 use pockettsql_catalog::{
     ColumnCatalogMeta, Instance, LockOwner, ParamCatalogMeta, SequenceState, SessionRuntimeInfo,
@@ -282,7 +282,7 @@ impl Session {
         let placeholders: Vec<String> = (1..=target_cols.len()).map(|i| format!("?{i}")).collect();
         let sql = format!(
             "INSERT INTO {} ({}) VALUES ({})",
-            sqlite_ident(&tm.physical_name),
+            sqlite_table_ref(&tm.physical_name),
             col_sql.join(", "),
             placeholders.join(", ")
         );
@@ -1117,6 +1117,10 @@ impl Session {
                 } else if ct.name.parts.len() == 1 && tbl.starts_with('#') {
                     self.create_temp_table(tbl, &ct.columns, &ct.constraints, false)?;
                 } else {
+                    if let Some(fg) = &ct.filegroup {
+                        let cur_db = self.current_db();
+                        self.instance.ensure_filegroup_attached(&cur_db, &self.conn, fg)?;
+                    }
                     execute_create_table(&self.conn, ct)?;
                 }
                 outputs.push(ExecOutput::RowCount {
@@ -2297,14 +2301,26 @@ impl Session {
                 });
             }
         } else {
-            let affected = retry_busy(|| {
-                self.conn
-                    .execute(&bound.sql, rusqlite::params_from_iter(sqlite_params.iter()))
-            })
-            .map_err(|e| self.map_sqlite_err_for_write(e, bound))?;
+            let (affected, lid_opt) = if let Some(coord_res) =
+                self.try_execute_via_write_coordinator(bound, &sqlite_params)
+            {
+                coord_res?
+            } else {
+                let n = retry_busy(|| {
+                    self.conn
+                        .execute(&bound.sql, rusqlite::params_from_iter(sqlite_params.iter()))
+                })
+                .map_err(|e| self.map_sqlite_err_for_write(e, bound))?;
+                let lid = if bound.track_identity {
+                    Some(self.conn.last_insert_rowid())
+                } else {
+                    None
+                };
+                (n, lid)
+            };
             self.rowcount = affected as i32;
-            if bound.track_identity {
-                self.last_identity = self.conn.last_insert_rowid();
+            if let Some(lid) = lid_opt {
+                self.last_identity = lid;
             }
             if !self.nocount {
                 outputs.push(ExecOutput::RowCount {
@@ -2315,6 +2331,93 @@ impl Session {
         }
 
         Ok(())
+    }
+
+    fn try_execute_via_write_coordinator(
+        &self,
+        bound: &pockettsql_binder::BoundWrite,
+        sqlite_params: &[rusqlite::types::Value],
+    ) -> Option<Result<(usize, Option<i64>), SqlError>> {
+        if self.trancount != 0
+            || self.identity_insert_table.is_some()
+            || !bound.output_columns.is_empty()
+            || bound.sql.contains(" RETURNING ")
+            || self.instance.storage_config().group_commit_window_us == 0
+        {
+            return None;
+        }
+        let oid = self.current_dml_target_oid?;
+        // Skip writes that reference temp tables, attached cross-DB tables, stateful sequences, or session vars.
+        if bound.sql.contains("\"__temp_")
+            || bound.sql.contains("\"#")
+            || bound.sql.contains("\"__db_")
+            || bound.sql.contains("tsql_next_seq")
+            || bound.sql.contains("tsql_get_var")
+        {
+            return None;
+        }
+        let (phys, filegroup): (String, String) = self
+            .conn
+            .query_row(
+                "SELECT physical_name, COALESCE(filegroup, 'PRIMARY') FROM __sys_tables WHERE object_id = ?1 LIMIT 1",
+                params![oid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok()?;
+        let bare_phys = phys.split_once('.').map(|(_, b)| b).unwrap_or(&phys);
+        let has_sqlite_triggers: i64 = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND LOWER(tbl_name) = LOWER(?1))",
+                params![bare_phys],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if has_sqlite_triggers != 0 {
+            return None;
+        }
+        let has_fks: i64 = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM __sys_fks WHERE parent_object_id = ?1 OR referenced_object_id = ?1)",
+                params![oid],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if has_fks != 0 {
+            return None;
+        }
+
+        let cur_db = self.current_db();
+        let (alias, shard_path) = self.instance.shard_db_spec(&cur_db, &filegroup)?;
+        let exec_sql = if alias != "main" {
+            let prefix = format!("{}.", sqlite_ident(&alias));
+            bound.sql.replace(&prefix, "")
+        } else {
+            bound.sql.clone()
+        };
+        let coord = Arc::clone(&self.instance.write_coordinator);
+        let res = coord.execute_on_shard(
+            &cur_db,
+            &filegroup,
+            shard_path,
+            self.instance.storage_config(),
+            exec_sql,
+            sqlite_params.to_vec(),
+        );
+        self.metrics.group_commit_batches.store(
+            self.instance.write_coordinator.batches_committed.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.metrics.group_commit_ops.store(
+            self.instance.write_coordinator.ops_committed.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        Some(match res {
+            Ok(Ok((affected, lid))) => Ok((affected, bound.track_identity.then_some(lid))),
+            Ok(Err(sqlite_err)) => Err(self.map_sqlite_err_for_write(sqlite_err, bound)),
+            Err(sql_err) => Err(sql_err),
+        })
     }
 
     pub(crate) fn eval_expr_typed(
@@ -3771,6 +3874,7 @@ impl Session {
             schema_name: "tempdb".into(),
             table_name: name.to_string(),
             physical_name: phys,
+            filegroup: "PRIMARY".into(),
             columns: cols_meta,
         };
         self.temp_tables.insert(key, meta.clone());
@@ -3857,6 +3961,7 @@ impl Session {
                 period_system_time: None,
                 system_versioning: false,
                 history_table: None,
+                filegroup: None,
             };
             execute_create_table(&self.conn, &ct)?;
             self.resolve_user_table(dest)?
@@ -4119,6 +4224,7 @@ impl Session {
                         schema_name: vm.schema_name,
                         table_name: vm.name,
                         physical_name: String::new(),
+                        filegroup: "PRIMARY".into(),
                         columns: cols,
                     })
                 } else {
@@ -5249,6 +5355,7 @@ fn find_table_in_attached_schema(
         schema_name: row.2,
         table_name: row.3,
         physical_name: row.4,
+        filegroup: "PRIMARY".into(),
         columns,
     })
 }

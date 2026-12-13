@@ -8,6 +8,15 @@ pub fn sqlite_ident(name: &str) -> String {
     format!("\"{escaped}\"")
 }
 
+/// Formats a physical table identifier; supports attached filegroup shard names (`fg_alias.bare_phys`).
+pub fn sqlite_table_ref(phys: &str) -> String {
+    if let Some((schema_alias, table)) = phys.split_once('.') {
+        format!("{}.{}", sqlite_ident(schema_alias), sqlite_ident(table))
+    } else {
+        sqlite_ident(phys)
+    }
+}
+
 pub fn sql_value_to_sqlite_param(val: &SqlValue) -> SqliteValue {
     match val {
         SqlValue::Null => SqliteValue::Null,

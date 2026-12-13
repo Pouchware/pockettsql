@@ -1,0 +1,28 @@
+[package]
+name = "pockettsql-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+pockettsql-parser = { path = "../crates/pockettsql-parser" }
+pockettsql-tds = { path = "../crates/pockettsql-tds" }
+
+[[bin]]
+name = "fuzz_parser"
+path = "fuzz_targets/fuzz_parser.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_tds_packets"
+path = "fuzz_targets/fuzz_tds_packets.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_rpc"
+path = "fuzz_targets/fuzz_rpc.rs"
+doc = false

@@ -1,0 +1,585 @@
+mod corpus;
+
+use std::process::{Command, Stdio};
+
+use corpus::{Scenario, corpus_scenarios, max_compat, min_compat};
+use pockettsql_catalog::Instance;
+use pockettsql_engine::Engine;
+use pockettsql_types::{ExecOutput, SqlServerVersion};
+
+fn oracle_scenarios() -> Vec<Scenario> {
+    let mut all = vec![
+        Scenario {
+            name: "exact_decimal_arithmetic",
+            setup: "",
+            query: "SELECT CAST(10.00 AS DECIMAL(18,2)) + CAST(0.15 AS DECIMAL(18,2)) AS SumDec, CAST(CAST(100.00 AS DECIMAL(18,2)) / CAST(4 AS DECIMAL(18,2)) AS DECIMAL(18,2)) AS DivDec",
+            expected_rows: vec![vec!["10.15", "25.00"]],
+        },
+        Scenario {
+            name: "ci_as_collation_and_trailing_space",
+            setup: "",
+            query: "SELECT CASE WHEN N'İlyas   ' = N'İLYAS' THEN 1 ELSE 0 END AS Eq",
+            expected_rows: vec![vec!["1"]],
+        },
+        Scenario {
+            name: "top_offset_fetch",
+            setup: "CREATE TABLE OItems (Id INT PRIMARY KEY, V NVARCHAR(10)); INSERT INTO OItems VALUES (1, N'a'), (2, N'b'), (3, N'c'), (4, N'd');",
+            query: "SELECT Id, V FROM OItems ORDER BY Id OFFSET 1 ROWS FETCH NEXT 2 ROWS ONLY",
+            expected_rows: vec![vec!["2", "b"], vec!["3", "c"]],
+        },
+        Scenario {
+            name: "string_agg_within_group_and_split",
+            setup: "",
+            query: "SELECT STRING_AGG(s.value, N'-') WITHIN GROUP (ORDER BY s.value DESC) AS Agg FROM STRING_SPLIT(N'x,y,z', N',') s",
+            expected_rows: vec![vec!["z-y-x"]],
+        },
+        Scenario {
+            name: "openjson_with_schema",
+            setup: "",
+            query: r#"SELECT j.K, j.N FROM OPENJSON(N'[{"k":"a","n":10},{"k":"b","n":20}]') WITH (K NVARCHAR(10) N'$.k', N INT N'$.n') j ORDER BY j.N"#,
+            expected_rows: vec![vec!["a", "10"], vec!["b", "20"]],
+        },
+        Scenario {
+            name: "merge_output_action",
+            setup: "CREATE TABLE MTarget (Id INT PRIMARY KEY, V INT); INSERT INTO MTarget VALUES (1, 10), (2, 20);",
+            query: "DECLARE @Out TABLE (Act NVARCHAR(10), InsId INT, DelId INT); MERGE INTO MTarget AS t USING (VALUES (1, 99), (3, 30)) AS s(Id, V) ON t.Id = s.Id WHEN MATCHED THEN UPDATE SET t.V = s.V WHEN NOT MATCHED THEN INSERT (Id, V) VALUES (s.Id, s.V) WHEN NOT MATCHED BY SOURCE THEN DELETE OUTPUT $action, INSERTED.Id, DELETED.Id INTO @Out; SELECT Act, InsId, DelId FROM @Out ORDER BY COALESCE(InsId, 999), COALESCE(DelId, 999);",
+            expected_rows: vec![
+                vec!["UPDATE", "1", "1"],
+                vec!["INSERT", "3", "NULL"],
+                vec!["DELETE", "NULL", "2"],
+            ],
+        },
+        Scenario {
+            name: "recursive_cte",
+            setup: "",
+            query: "WITH r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 4) SELECT n FROM r ORDER BY n",
+            expected_rows: vec![vec!["1"], vec!["2"], vec!["3"], vec!["4"]],
+        },
+        Scenario {
+            name: "window_frame_and_lag",
+            setup: "CREATE TABLE WData (Id INT PRIMARY KEY, V INT); INSERT INTO WData VALUES (1, 10), (2, 25), (3, 40);",
+            query: "SELECT Id, SUM(V) OVER (ORDER BY Id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS WinSum, LAG(V, 1, 0) OVER (ORDER BY Id) AS PrevV FROM WData ORDER BY Id",
+            expected_rows: vec![
+                vec!["1", "10", "0"],
+                vec!["2", "35", "10"],
+                vec!["3", "65", "25"],
+            ],
+        },
+        Scenario {
+            name: "for_json_path",
+            setup: "CREATE TABLE JUsers (Id INT PRIMARY KEY, Name NVARCHAR(20)); INSERT INTO JUsers VALUES (1, N'Ada');",
+            query: "SELECT Id, Name AS [Profile.Name] FROM JUsers FOR JSON PATH",
+            expected_rows: vec![vec![r#"[{"Id":1,"Profile":{"Name":"Ada"}}]"#]],
+        },
+        Scenario {
+            name: "date_functions_and_convert",
+            setup: "",
+            query: "SELECT CONVERT(VARCHAR(10), CAST(N'2026-02-10' AS DATE), 112) AS IsoCompact, EOMONTH(N'2026-02-10') AS EoM",
+            expected_rows: vec![vec!["20260210", "2026-02-28"]],
+        },
+        Scenario {
+            name: "try_catch_error_numbers",
+            setup: "CREATE TABLE ETest (Id INT PRIMARY KEY, Name NVARCHAR(20) NOT NULL); INSERT INTO ETest VALUES (1, N'A');",
+            query: "BEGIN TRY INSERT INTO ETest VALUES (1, N'B'); END TRY BEGIN CATCH SELECT ERROR_NUMBER() AS E1; END CATCH; BEGIN TRY INSERT INTO ETest VALUES (2, NULL); END TRY BEGIN CATCH SELECT ERROR_NUMBER() AS E2; END CATCH;",
+            expected_rows: vec![vec!["2627"], vec!["515"]],
+        },
+        Scenario {
+            name: "kuika_schema_fingerprint_catalog_views",
+            setup: "CREATE TABLE FpTbl (Id INT IDENTITY(1,1) PRIMARY KEY, Code NVARCHAR(40) NOT NULL DEFAULT N'X', Qty INT NOT NULL, Total AS (Qty * 2) PERSISTED); CREATE UNIQUE INDEX UQ_FpTbl_Code ON FpTbl(Code);",
+            query: "SELECT COUNT(*) AS ColCnt FROM sys.columns c JOIN sys.objects o ON o.object_id = c.object_id WHERE o.type IN ('U', 'V') AND o.name = N'FpTbl' AND c.is_computed IN (0, 1) AND c.default_object_id >= 0; SELECT COUNT(*) AS DefCnt FROM sys.default_constraints WHERE OBJECT_NAME(parent_object_id) = N'FpTbl' OR definition IS NOT NULL;",
+            expected_rows: vec![vec!["4"], vec!["1"]],
+        },
+        Scenario {
+            name: "checksum_ci_as_and_checksum_agg",
+            setup: "",
+            query: "SELECT CASE WHEN CHECKSUM(N'abc') = CHECKSUM(N'ABC   ') THEN 1 ELSE 0 END AS CiEq, CHECKSUM_AGG(x) AS Agg FROM (VALUES (1), (2), (1)) v(x);",
+            expected_rows: vec![vec!["1", "2"]],
+        },
+        Scenario {
+            name: "json_modify_set_append_delete",
+            setup: "",
+            query: r#"SELECT JSON_VALUE(JSON_MODIFY(JSON_MODIFY(N'{"a":1,"tags":["x"]}', N'$.a', 2), N'append $.tags', N'y'), N'$.a') AS AVal, JSON_VALUE(JSON_MODIFY(N'{"a":1,"tags":["x"]}', N'append $.tags', N'y'), N'$.tags[1]') AS Tag2;"#,
+            expected_rows: vec![vec!["2", "y"]],
+        },
+        Scenario {
+            name: "string_split_with_ordinal",
+            setup: "",
+            query: "SELECT value, ordinal FROM STRING_SPLIT(N'alpha,beta,gamma', N',', 1) ORDER BY ordinal;",
+            expected_rows: vec![
+                vec!["alpha", "1"],
+                vec!["beta", "2"],
+                vec!["gamma", "3"],
+            ],
+        },
+        Scenario {
+            name: "computed_columns_and_check_constraint",
+            setup: "CREATE TABLE OrdersC (Id INT PRIMARY KEY, Qty INT NOT NULL, Price DECIMAL(10,2) NOT NULL, Total AS (Qty * 10) PERSISTED, CONSTRAINT CK_Qty CHECK (Qty > 0)); INSERT INTO OrdersC (Id, Qty, Price) VALUES (1, 3, 5.50);",
+            query: "SELECT Id, Total FROM OrdersC; BEGIN TRY INSERT INTO OrdersC (Id, Qty, Price) VALUES (2, 0, 1.00); END TRY BEGIN CATCH SELECT ERROR_NUMBER() AS Err; END CATCH;",
+            expected_rows: vec![vec!["1", "30"], vec!["547"]],
+        },
+        Scenario {
+            name: "filtered_index",
+            setup: "CREATE TABLE ItemsF (Id INT PRIMARY KEY, Active BIT NOT NULL, Code NVARCHAR(20) NOT NULL); CREATE UNIQUE INDEX IX_Active_Code ON ItemsF(Code) WHERE Active = 1; INSERT INTO ItemsF VALUES (1, 0, N'DUP'), (2, 0, N'DUP'), (3, 1, N'UNQ');",
+            query: "SELECT COUNT(*) FROM ItemsF;",
+            expected_rows: vec![vec!["3"]],
+        },
+        Scenario {
+            name: "sequence_create_and_next_value_for",
+            setup: "CREATE SEQUENCE dbo.OrderSeq START WITH 100 INCREMENT BY 5;",
+            query: "SELECT NEXT VALUE FOR dbo.OrderSeq AS S1; SELECT NEXT VALUE FOR dbo.OrderSeq AS S2;",
+            expected_rows: vec![vec!["100"], vec!["105"]],
+        },
+        Scenario {
+            name: "pivot_sales_quarters",
+            setup: "CREATE TABLE PivSales (Prod NVARCHAR(10), Q NVARCHAR(4), Amt INT); INSERT INTO PivSales VALUES (N'A', N'Q1', 10), (N'A', N'Q1', 5), (N'A', N'Q2', 20), (N'B', N'Q1', 7);",
+            query: "SELECT Prod, COALESCE(Q1, 0) AS Q1, COALESCE(Q2, 0) AS Q2 FROM (SELECT Prod, Q, Amt FROM PivSales) src PIVOT (SUM(Amt) FOR Q IN (Q1, Q2)) p ORDER BY Prod;",
+            expected_rows: vec![vec!["A", "15", "20"], vec!["B", "7", "0"]],
+        },
+        Scenario {
+            name: "group_by_rollup_with_grouping_fn",
+            setup: "CREATE TABLE SalesR (Dept NVARCHAR(10), Amt INT); INSERT INTO SalesR VALUES (N'IT', 10), (N'IT', 20), (N'HR', 5);",
+            query: "SELECT Dept, SUM(Amt) AS Total, GROUPING(Dept) AS IsTot FROM SalesR GROUP BY ROLLUP(Dept) ORDER BY IsTot, Dept;",
+            expected_rows: vec![
+                vec!["HR", "5", "0"],
+                vec!["IT", "30", "0"],
+                vec!["NULL", "35", "1"],
+            ],
+        },
+        Scenario {
+            name: "cursor_iteration_fetch_status",
+            setup: "CREATE TABLE CurNums (V INT); INSERT INTO CurNums VALUES (10), (20), (30);",
+            query: "DECLARE @v INT, @sum INT = 0; DECLARE c CURSOR FOR SELECT V FROM CurNums ORDER BY V; OPEN c; FETCH NEXT FROM c INTO @v; WHILE @@FETCH_STATUS = 0 BEGIN SET @sum += @v; FETCH NEXT FROM c INTO @v; END; CLOSE c; DEALLOCATE c; SELECT @sum AS SumV;",
+            expected_rows: vec![vec!["60"]],
+        },
+        Scenario {
+            name: "leading_semicolon_cte_nolock_try_cast_type_name",
+            setup: "CREATE TABLE TLock (Id INT PRIMARY KEY, Name NVARCHAR(20)); INSERT INTO TLock VALUES (1, N'ok');",
+            query: ";WITH c AS (SELECT Id, Name FROM TLock WITH (NOLOCK)) SELECT c.Id, TRY_CAST(N'not_an_int' AS INT) AS BadCast, TYPE_NAME(56) AS TName FROM c;",
+            expected_rows: vec![vec!["1", "NULL", "int"]],
+        },
+    ];
+    all.extend(corpus_scenarios());
+    all
+}
+
+#[test]
+fn differential_oracle_local_and_optional_sqlserver() {
+    let ver_str = std::env::var("MSSQL_ORACLE_VERSION").unwrap_or_else(|_| "2022".to_string());
+    let sql_ver = SqlServerVersion::parse_profile(&ver_str).expect("valid MSSQL_ORACLE_VERSION");
+    let target_compat: i32 = std::env::var("MSSQL_ORACLE_COMPAT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| sql_ver.default_compat_level());
+
+    let inst = Instance::in_memory().unwrap();
+    inst.set_sql_version(sql_ver);
+    let engine = Engine::new(inst);
+
+    let oracle_addr = std::env::var("MSSQL_ORACLE_ADDR").ok();
+    let oracle_pass = std::env::var("MSSQL_ORACLE_PASSWORD").ok();
+    let filter = std::env::var("ORACLE_FILTER").ok();
+
+    let scenarios = corpus_scenarios_with_base();
+    let mut passed = 0usize;
+    let mut skipped = 0usize;
+    let mut failures: Vec<String> = Vec::new();
+
+    for (idx, sc) in scenarios.iter().enumerate() {
+        if let Some(f) = &filter
+            && !sc.name.contains(f.as_str())
+        {
+            continue;
+        }
+        if target_compat < min_compat(sc.name) || target_compat > max_compat(sc.name) {
+            skipped += 1;
+            continue;
+        }
+
+        let mut sess = engine.open_session("master", "sa").unwrap();
+        let db = format!("OracleDb_{idx}");
+        if let Err(e) = sess.execute_batch(&format!(
+            "CREATE DATABASE {db}; GO ALTER DATABASE {db} SET COMPATIBILITY_LEVEL = {target_compat}; GO USE {db};"
+        )) {
+            failures.push(format!("[ERR-DB] {}: {e:?}", sc.name));
+            println!("FAIL [ERR-DB] {}", sc.name);
+            continue;
+        }
+        if !sc.setup.is_empty()
+            && let Err(e) = sess.execute_batch(sc.setup)
+        {
+            failures.push(format!("[ERR-SETUP] {}: {e:?}", sc.name));
+            println!("FAIL [ERR-SETUP] {}: {e:?}", sc.name);
+            continue;
+        }
+        let out = match sess.execute_batch(sc.query) {
+            Ok(o) => o,
+            Err(e) => {
+                failures.push(format!("[ERR-QUERY] {}: {e:?}", sc.name));
+                println!("FAIL [ERR-QUERY] {}: {e:?}", sc.name);
+                continue;
+            }
+        };
+        let actual: Vec<Vec<String>> = out
+            .iter()
+            .filter_map(|o| match o {
+                ExecOutput::ResultSet(r) => Some(r),
+                _ => None,
+            })
+            .flat_map(|rs| {
+                rs.rows.iter().map(|row| {
+                    row.iter()
+                        .map(|v| {
+                            if v.is_null() {
+                                "NULL".to_string()
+                            } else {
+                                v.to_display_string()
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+
+        let mut expected: Vec<Vec<String>> = sc
+            .expected_rows
+            .iter()
+            .map(|r| r.iter().map(|s| (*s).to_string()).collect())
+            .collect();
+        if sc.name == "tooling_serverproperty_major_edition_collation"
+            && let Some(first_row) = expected.first_mut()
+            && !first_row.is_empty()
+        {
+            first_row[0] = sql_ver.product_major_version().to_string();
+        }
+        if actual != expected {
+            failures.push(format!(
+                "[LOCAL-MISMATCH] {}\n  expected: {expected:?}\n  actual:   {actual:?}",
+                sc.name
+            ));
+            println!("FAIL [LOCAL-MISMATCH] {}", sc.name);
+            continue;
+        }
+
+        // Optional differential comparison against real SQL Server if MSSQL_ORACLE_ADDR is configured
+        if let (Some(addr), Some(pass)) = (&oracle_addr, &oracle_pass) {
+            let full_sql = format!(
+                "IF DB_ID(N'{db}') IS NOT NULL BEGIN ALTER DATABASE [{db}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [{db}]; END\nGO\nCREATE DATABASE [{db}];\nGO\nALTER DATABASE [{db}] SET COMPATIBILITY_LEVEL = {target_compat};\nGO\nUSE [{db}];\nGO\nSET NOCOUNT ON;\nGO\n{}\nGO\nPRINT '__ORACLE_BEGIN__';\nGO\n{}\nGO\nPRINT '__ORACLE_END__';\nGO\nUSE master;\nIF DB_ID(N'{db}') IS NOT NULL BEGIN ALTER DATABASE [{db}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [{db}]; END\nGO\n",
+                sc.setup, sc.query
+            );
+            let sql_path = std::env::temp_dir().join(format!(
+                "pockettsql_oracle_{}_{idx}.sql",
+                std::process::id()
+            ));
+            std::fs::write(&sql_path, &full_sql).expect("write oracle temp sql");
+            let res = Command::new("sqlcmd")
+                .args([
+                    "-S",
+                    addr,
+                    "-U",
+                    "sa",
+                    "-P",
+                    pass,
+                    "-C",
+                    "-b",
+                    "-m",
+                    "1",
+                    "-h",
+                    "-1",
+                    "-W",
+                    "-s",
+                    "|",
+                    "-i",
+                    sql_path.to_str().unwrap(),
+                ])
+                .stdin(Stdio::null())
+                .output()
+                .expect("failed to invoke sqlcmd against MSSQL_ORACLE_ADDR");
+            let _ = std::fs::remove_file(&sql_path);
+            if !res.status.success() {
+                let stdout = String::from_utf8_lossy(&res.stdout);
+                let stderr = String::from_utf8_lossy(&res.stderr);
+                failures.push(format!(
+                    "[SQLCMD-ERR] {} (exit {:?})\n  stdout: {}\n  stderr: {}",
+                    sc.name,
+                    res.status.code(),
+                    stdout.trim(),
+                    stderr.trim()
+                ));
+                println!("FAIL [SQLCMD-ERR] {}", sc.name);
+                continue;
+            }
+            let stdout = String::from_utf8_lossy(&res.stdout);
+            let mut in_query = false;
+            let oracle_rows: Vec<Vec<String>> = stdout
+                .lines()
+                .map(|l| l.trim())
+                .filter(|l| !l.is_empty())
+                .filter_map(|l| {
+                    if l == "__ORACLE_BEGIN__" {
+                        in_query = true;
+                        return None;
+                    }
+                    if l == "__ORACLE_END__" {
+                        in_query = false;
+                        return None;
+                    }
+                    if !in_query {
+                        return None;
+                    }
+                    if l.starts_with("Changed database context to ")
+                        || l.starts_with("Nonqualified transactions are being rolled back")
+                        || l.starts_with("Warning: Null value is eliminated")
+                        || l.starts_with("Caution: Changing any part of an object name")
+                    {
+                        return None;
+                    }
+                    Some(l.split('|').map(|c| c.trim().to_string()).collect())
+                })
+                .collect();
+            if actual != oracle_rows {
+                failures.push(format!(
+                    "[ORACLE-MISMATCH] {}\n  pockettsql:  {actual:?}\n  sqlserver: {oracle_rows:?}",
+                    sc.name
+                ));
+                println!("FAIL [ORACLE-MISMATCH] {}", sc.name);
+                continue;
+            }
+        }
+
+        passed += 1;
+        println!("PASS {}", sc.name);
+    }
+
+    println!(
+        "Oracle summary (SQL {ver_str}, compat {target_compat}): {passed} passed, {skipped} skipped, {} failed (total ran: {})",
+        failures.len(),
+        passed + failures.len()
+    );
+    assert!(
+        failures.is_empty(),
+        "Differential oracle failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n\n")
+    );
+}
+
+fn corpus_scenarios_with_base() -> Vec<Scenario> {
+    oracle_scenarios()
+}
+
+#[test]
+fn top_level_compile_and_syntax_error_parity() {
+    let ver_str = std::env::var("MSSQL_ORACLE_VERSION").unwrap_or_else(|_| "2022".to_string());
+    let sql_ver = SqlServerVersion::parse_profile(&ver_str).expect("valid MSSQL_ORACLE_VERSION");
+    let inst = Instance::in_memory().unwrap();
+    inst.set_sql_version(sql_ver);
+    let engine = Engine::new(inst);
+
+    struct ErrCase {
+        name: &'static str,
+        setup: &'static str,
+        bad_sql: &'static str,
+        expected_num: i32,
+        expected_sev: u8,
+        expected_state: u8,
+        expected_msg: &'static str,
+    }
+
+    let cases = vec![
+        ErrCase {
+            name: "syntax_near_keyword_156",
+            setup: "",
+            bad_sql: "SELECT FROM",
+            expected_num: 156,
+            expected_sev: 15,
+            expected_state: 1,
+            expected_msg: "Incorrect syntax near the keyword 'FROM'.",
+        },
+        ErrCase {
+            name: "syntax_near_token_102",
+            setup: "",
+            bad_sql: "SELECT 1 + )",
+            expected_num: 102,
+            expected_sev: 15,
+            expected_state: 1,
+            expected_msg: "Incorrect syntax near ')'.",
+        },
+        ErrCase {
+            name: "undeclared_var_137",
+            setup: "",
+            bad_sql: "SELECT @missing_var;",
+            expected_num: 137,
+            expected_sev: 15,
+            expected_state: 2,
+            expected_msg: "Must declare the scalar variable \"@missing_var\".",
+        },
+        ErrCase {
+            name: "unknown_builtin_fn_195",
+            setup: "",
+            bad_sql: "SELECT NO_SUCH_BUILTIN_FN(1);",
+            expected_num: 195,
+            expected_sev: 15,
+            expected_state: 10,
+            expected_msg: "'NO_SUCH_BUILTIN_FN' is not a recognized built-in function name.",
+        },
+        ErrCase {
+            name: "invalid_column_207",
+            setup: "CREATE TABLE ErrCols (Id INT);",
+            bad_sql: "SELECT NoSuchCol FROM ErrCols;",
+            expected_num: 207,
+            expected_sev: 16,
+            expected_state: 1,
+            expected_msg: "Invalid column name 'NoSuchCol'.",
+        },
+        ErrCase {
+            name: "invalid_object_208",
+            setup: "",
+            bad_sql: "SELECT * FROM dbo.NoSuchTbl208;",
+            expected_num: 208,
+            expected_sev: 16,
+            expected_state: 1,
+            expected_msg: "Invalid object name 'dbo.NoSuchTbl208'.",
+        },
+        ErrCase {
+            name: "ambiguous_column_209",
+            setup: "CREATE TABLE AmbA (Id INT); CREATE TABLE AmbB (Id INT);",
+            bad_sql: "SELECT Id FROM AmbA CROSS JOIN AmbB;",
+            expected_num: 209,
+            expected_sev: 16,
+            expected_state: 1,
+            expected_msg: "Ambiguous column name 'Id'.",
+        },
+        ErrCase {
+            name: "insert_mismatch_213",
+            setup: "CREATE TABLE InsMis (A INT, B INT);",
+            bad_sql: "INSERT INTO InsMis VALUES (1);",
+            expected_num: 213,
+            expected_sev: 16,
+            expected_state: 1,
+            expected_msg: "Column name or number of supplied values does not match table definition.",
+        },
+        ErrCase {
+            name: "dup_column_2705",
+            setup: "",
+            bad_sql: "CREATE TABLE DupCol (A INT, A INT);",
+            expected_num: 2705,
+            expected_sev: 16,
+            expected_state: 3,
+            expected_msg: "Column names in each table must be unique. Column name 'A' in table 'DupCol' is specified more than once.",
+        },
+        ErrCase {
+            name: "db_not_found_911",
+            setup: "",
+            bad_sql: "USE NoSuchDb_911;",
+            expected_num: 911,
+            expected_sev: 16,
+            expected_state: 1,
+            expected_msg: "Database 'NoSuchDb_911' does not exist. Make sure that the name is entered correctly.",
+        },
+    ];
+
+    let oracle_addr = std::env::var("MSSQL_ORACLE_ADDR").ok();
+    let oracle_pass = std::env::var("MSSQL_ORACLE_PASSWORD").ok();
+    let mut failures = Vec::new();
+
+    for (idx, c) in cases.iter().enumerate() {
+        let mut sess = engine.open_session("master", "sa").unwrap();
+        let db = format!("ErrTopDb_{idx}");
+        sess.execute_batch(&format!("CREATE DATABASE {db}; GO USE {db};"))
+            .unwrap();
+        if !c.setup.is_empty() {
+            sess.execute_batch(c.setup).unwrap();
+        }
+        let err = match sess.execute_batch(c.bad_sql) {
+            Ok(_) => {
+                failures.push(format!("[{}] expected error, got Ok", c.name));
+                continue;
+            }
+            Err(e) => e,
+        };
+        if (err.number, err.severity, err.state, err.message.as_str())
+            != (c.expected_num, c.expected_sev, c.expected_state, c.expected_msg)
+        {
+            failures.push(format!(
+                "[{}] local mismatch:\n  expected: ({}, {}, {}, {:?})\n  actual:   ({}, {}, {}, {:?})",
+                c.name,
+                c.expected_num,
+                c.expected_sev,
+                c.expected_state,
+                c.expected_msg,
+                err.number,
+                err.severity,
+                err.state,
+                err.message
+            ));
+            continue;
+        }
+
+        if let (Some(addr), Some(pass)) = (&oracle_addr, &oracle_pass) {
+            let full_sql = format!(
+                "IF DB_ID(N'{db}') IS NOT NULL BEGIN ALTER DATABASE [{db}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [{db}]; END\nGO\nCREATE DATABASE [{db}];\nGO\nUSE [{db}];\nGO\n{}\nGO\n{}\nGO\nUSE master;\nIF DB_ID(N'{db}') IS NOT NULL BEGIN ALTER DATABASE [{db}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [{db}]; END\nGO\n",
+                c.setup, c.bad_sql
+            );
+            let sql_path = std::env::temp_dir().join(format!(
+                "pockettsql_err_oracle_{}_{idx}.sql",
+                std::process::id()
+            ));
+            std::fs::write(&sql_path, &full_sql).unwrap();
+            let res = Command::new("sqlcmd")
+                .args(["-S", addr, "-U", "sa", "-P", pass, "-C", "-i", sql_path.to_str().unwrap()])
+                .stdin(Stdio::null())
+                .output()
+                .expect("sqlcmd failed");
+            let _ = std::fs::remove_file(&sql_path);
+            let combined = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&res.stdout),
+                String::from_utf8_lossy(&res.stderr)
+            );
+            let lines: Vec<&str> = combined.lines().collect();
+            let mut found = None;
+            for (li, line) in lines.iter().enumerate() {
+                if let Some(rest) = line.strip_prefix("Msg ")
+                    && let Some((num_s, after_num)) = rest.split_once(", Level ")
+                    && let Some((sev_s, after_sev)) = after_num.split_once(", State ")
+                {
+                    let state_s = after_sev.split(',').next().unwrap_or("").trim();
+                    if let (Ok(num), Ok(sev), Ok(st)) = (
+                        num_s.trim().parse::<i32>(),
+                        sev_s.trim().parse::<u8>(),
+                        state_s.parse::<u8>(),
+                    ) {
+                        let msg_line = lines.get(li + 1).map(|s| s.trim()).unwrap_or("");
+                        found = Some((num, sev, st, msg_line.to_string()));
+                        break;
+                    }
+                }
+            }
+            match found {
+                Some((onum, osev, ost, omsg)) => {
+                    if (err.number, err.severity, err.state, err.message.as_str())
+                        != (onum, osev, ost, omsg.as_str())
+                    {
+                        failures.push(format!(
+                            "[{}] SQL Server mismatch:\n  pockettsql:  ({}, {}, {}, {:?})\n  sqlserver: ({onum}, {osev}, {ost}, {:?})",
+                            c.name, err.number, err.severity, err.state, err.message, omsg
+                        ));
+                    }
+                }
+                None => {
+                    failures.push(format!(
+                        "[{}] could not parse Msg from sqlcmd output:\n{combined}",
+                        c.name
+                    ));
+                }
+            }
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "Top-level error parity failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n\n")
+    );
+}

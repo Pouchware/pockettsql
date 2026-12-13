@@ -1,0 +1,234 @@
+use super::Scenario;
+
+pub fn scenarios() -> Vec<Scenario> {
+    vec![
+        Scenario {
+            name: "err_parity_divide_by_zero",
+            setup: "",
+            query: "BEGIN TRY SELECT 1 / 0; END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_SEVERITY(), ERROR_STATE(), ERROR_MESSAGE(); END CATCH;",
+            expected_rows: vec![vec!["8134", "16", "1", "Divide by zero error encountered."]],
+        },
+        Scenario {
+            name: "err_parity_cast_conversion_int",
+            setup: "",
+            query: "BEGIN TRY SELECT CAST(N'not_an_int' AS INT); END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_SEVERITY(), ERROR_STATE(), ERROR_MESSAGE(); END CATCH;",
+            expected_rows: vec![vec![
+                "245",
+                "16",
+                "1",
+                "Conversion failed when converting the nvarchar value 'not_an_int' to data type int.",
+            ]],
+        },
+        Scenario {
+            name: "err_parity_cast_conversion_date",
+            setup: "",
+            query: "BEGIN TRY SELECT CAST(N'not_a_date' AS DATE); END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_SEVERITY(), ERROR_STATE(), ERROR_MESSAGE(); END CATCH;",
+            expected_rows: vec![vec![
+                "241",
+                "16",
+                "1",
+                "Conversion failed when converting date and/or time from character string.",
+            ]],
+        },
+        Scenario {
+            name: "err_parity_cast_conversion_guid",
+            setup: "",
+            query: "BEGIN TRY SELECT CAST(N'bad-guid' AS UNIQUEIDENTIFIER); END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_SEVERITY(), ERROR_STATE(), ERROR_MESSAGE(); END CATCH;",
+            expected_rows: vec![vec![
+                "8169",
+                "16",
+                "2",
+                "Conversion failed when converting from a character string to uniqueidentifier.",
+            ]],
+        },
+        Scenario {
+            name: "err_parity_arithmetic_overflow_tinyint",
+            setup: "",
+            query: "BEGIN TRY SELECT CAST(300 AS TINYINT); END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_SEVERITY(), ERROR_STATE(), ERROR_MESSAGE(); END CATCH;",
+            expected_rows: vec![vec![
+                "220",
+                "16",
+                "2",
+                "Arithmetic overflow error for data type tinyint, value = 300.",
+            ]],
+        },
+        Scenario {
+            name: "err_parity_negative_length_left_right_substring",
+            setup: "",
+            query: "DECLARE @neg INT = -1; BEGIN TRY SELECT SUBSTRING(N'abc', 1, @neg); END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_SEVERITY(), ERROR_STATE(), ERROR_MESSAGE(); END CATCH; BEGIN TRY SELECT LEFT(N'abc', @neg); END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_SEVERITY(), ERROR_STATE(), ERROR_MESSAGE(); END CATCH; BEGIN TRY SELECT RIGHT(N'abc', @neg); END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_SEVERITY(), ERROR_STATE(), ERROR_MESSAGE(); END CATCH;",
+            expected_rows: vec![
+                vec![
+                    "537",
+                    "16",
+                    "3",
+                    "Invalid length parameter passed to the LEFT or SUBSTRING function.",
+                ],
+                vec![
+                    "537",
+                    "16",
+                    "3",
+                    "Invalid length parameter passed to the LEFT or SUBSTRING function.",
+                ],
+                vec![
+                    "536",
+                    "16",
+                    "4",
+                    "Invalid length parameter passed to the RIGHT function.",
+                ],
+            ],
+        },
+        Scenario {
+            name: "err_parity_invalid_float_op_sqrt",
+            setup: "",
+            query: "BEGIN TRY SELECT SQRT(-1.0); END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_SEVERITY(), ERROR_STATE(), ERROR_MESSAGE(); END CATCH;",
+            expected_rows: vec![vec![
+                "3623",
+                "16",
+                "1",
+                "An invalid floating point operation occurred.",
+            ]],
+        },
+        Scenario {
+            name: "err_parity_datefromparts_invalid",
+            setup: "",
+            query: "BEGIN TRY SELECT DATEFROMPARTS(2026, 2, 30); END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_SEVERITY(), ERROR_STATE(), ERROR_MESSAGE(); END CATCH;",
+            expected_rows: vec![vec![
+                "289",
+                "16",
+                "1",
+                "Cannot construct data type date, some of the arguments have values which are not valid.",
+            ]],
+        },
+        Scenario {
+            name: "err_parity_not_null_violation",
+            setup: "CREATE TABLE ErrNn (Id INT PRIMARY KEY, Name NVARCHAR(20) NOT NULL);",
+            query: "BEGIN TRY INSERT INTO ErrNn (Id, Name) VALUES (1, NULL); END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_SEVERITY(), ERROR_STATE(), REPLACE(ERROR_MESSAGE(), DB_NAME(), N'<DB>'); END CATCH;",
+            expected_rows: vec![vec![
+                "515",
+                "16",
+                "2",
+                "Cannot insert the value NULL into column 'Name', table '<DB>.dbo.ErrNn'; column does not allow nulls. INSERT fails.",
+            ]],
+        },
+        Scenario {
+            name: "err_parity_named_pk_uq_idx_violations",
+            setup: "CREATE TABLE ErrUniq (Id INT NOT NULL, Code NVARCHAR(10) NOT NULL, Email NVARCHAR(20) NOT NULL, CONSTRAINT PK_ErrUniq PRIMARY KEY (Id), CONSTRAINT UQ_ErrUniq_Code UNIQUE (Code)); CREATE UNIQUE INDEX IX_ErrUniq_Email ON ErrUniq (Email); INSERT INTO ErrUniq VALUES (1, N'A', N'a@x');",
+            query: "BEGIN TRY INSERT INTO ErrUniq VALUES (1, N'B', N'b@x'); END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_SEVERITY(), ERROR_STATE(), ERROR_MESSAGE(); END CATCH; BEGIN TRY INSERT INTO ErrUniq VALUES (2, N'A', N'b@x'); END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_SEVERITY(), ERROR_STATE(), ERROR_MESSAGE(); END CATCH; BEGIN TRY INSERT INTO ErrUniq VALUES (3, N'C', N'a@x'); END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_SEVERITY(), ERROR_STATE(), ERROR_MESSAGE(); END CATCH;",
+            expected_rows: vec![
+                vec![
+                    "2627",
+                    "14",
+                    "1",
+                    "Violation of PRIMARY KEY constraint 'PK_ErrUniq'. Cannot insert duplicate key in object 'dbo.ErrUniq'. The duplicate key value is (1).",
+                ],
+                vec![
+                    "2627",
+                    "14",
+                    "1",
+                    "Violation of UNIQUE KEY constraint 'UQ_ErrUniq_Code'. Cannot insert duplicate key in object 'dbo.ErrUniq'. The duplicate key value is (A).",
+                ],
+                vec![
+                    "2601",
+                    "14",
+                    "1",
+                    "Cannot insert duplicate key row in object 'dbo.ErrUniq' with unique index 'IX_ErrUniq_Email'. The duplicate key value is (a@x).",
+                ],
+            ],
+        },
+        Scenario {
+            name: "err_parity_named_check_and_fk_violations",
+            setup: "CREATE TABLE ErrParent (Id INT NOT NULL, CONSTRAINT PK_ErrParent PRIMARY KEY (Id)); INSERT INTO ErrParent VALUES (1); CREATE TABLE ErrChild (Id INT NOT NULL, ParentId INT NOT NULL, Qty INT NOT NULL, CONSTRAINT PK_ErrChild PRIMARY KEY (Id), CONSTRAINT FK_ErrChild_Parent FOREIGN KEY (ParentId) REFERENCES ErrParent(Id), CONSTRAINT CK_ErrChild_Qty CHECK (Qty > 0)); INSERT INTO ErrChild VALUES (10, 1, 5);",
+            query: "BEGIN TRY INSERT INTO ErrChild VALUES (11, 1, 0); END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_SEVERITY(), ERROR_STATE(), REPLACE(ERROR_MESSAGE(), DB_NAME(), N'<DB>'); END CATCH; BEGIN TRY INSERT INTO ErrChild VALUES (12, 99, 1); END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_SEVERITY(), ERROR_STATE(), REPLACE(ERROR_MESSAGE(), DB_NAME(), N'<DB>'); END CATCH; BEGIN TRY DELETE FROM ErrParent WHERE Id = 1; END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_SEVERITY(), ERROR_STATE(), REPLACE(ERROR_MESSAGE(), DB_NAME(), N'<DB>'); END CATCH;",
+            expected_rows: vec![
+                vec![
+                    "547",
+                    "16",
+                    "0",
+                    "The INSERT statement conflicted with the CHECK constraint \"CK_ErrChild_Qty\". The conflict occurred in database \"<DB>\", table \"dbo.ErrChild\", column 'Qty'.",
+                ],
+                vec![
+                    "547",
+                    "16",
+                    "0",
+                    "The INSERT statement conflicted with the FOREIGN KEY constraint \"FK_ErrChild_Parent\". The conflict occurred in database \"<DB>\", table \"dbo.ErrParent\", column 'Id'.",
+                ],
+                vec![
+                    "547",
+                    "16",
+                    "0",
+                    "The DELETE statement conflicted with the REFERENCE constraint \"FK_ErrChild_Parent\". The conflict occurred in database \"<DB>\", table \"dbo.ErrChild\", column 'ParentId'.",
+                ],
+            ],
+        },
+        Scenario {
+            name: "err_parity_string_truncation_2019_plus",
+            setup: "CREATE TABLE ErrTrunc (Code NVARCHAR(4) NOT NULL);",
+            query: "BEGIN TRY INSERT INTO ErrTrunc VALUES (N'abcdef'); END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_SEVERITY(), ERROR_STATE(), REPLACE(ERROR_MESSAGE(), DB_NAME(), N'<DB>'); END CATCH;",
+            expected_rows: vec![vec![
+                "2628",
+                "16",
+                "1",
+                "String or binary data would be truncated in table '<DB>.dbo.ErrTrunc', column 'Code'. Truncated value: 'abcd'.",
+            ]],
+        },
+        Scenario {
+            name: "err_parity_string_truncation_legacy_2017",
+            setup: "CREATE TABLE ErrTruncLeg (Code NVARCHAR(4) NOT NULL);",
+            query: "BEGIN TRY INSERT INTO ErrTruncLeg VALUES (N'abcdef'); END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_SEVERITY(), ERROR_STATE(), ERROR_MESSAGE(); END CATCH;",
+            expected_rows: vec![vec![
+                "8152",
+                "16",
+                "30",
+                "String or binary data would be truncated.",
+            ]],
+        },
+        Scenario {
+            name: "err_parity_object_exists_drop_missing_exec_tran",
+            setup: "CREATE TABLE ErrDupObj (Id INT);",
+            query: "BEGIN TRY CREATE TABLE dbo.ErrDupObj (Id INT); END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_SEVERITY(), ERROR_STATE(), ERROR_MESSAGE(); END CATCH; BEGIN TRY DROP TABLE dbo.NoSuchTbl; END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_SEVERITY(), ERROR_STATE(), ERROR_MESSAGE(); END CATCH; BEGIN TRY EXEC dbo.NoSuchProc; END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_SEVERITY(), ERROR_STATE(), ERROR_MESSAGE(); END CATCH; BEGIN TRY COMMIT TRAN; END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_SEVERITY(), ERROR_STATE(), ERROR_MESSAGE(); END CATCH; BEGIN TRY ROLLBACK TRAN; END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_SEVERITY(), ERROR_STATE(), ERROR_MESSAGE(); END CATCH;",
+            expected_rows: vec![
+                vec![
+                    "2714",
+                    "16",
+                    "6",
+                    "There is already an object named 'ErrDupObj' in the database.",
+                ],
+                vec![
+                    "3701",
+                    "11",
+                    "5",
+                    "Cannot drop the table 'dbo.NoSuchTbl', because it does not exist or you do not have permission.",
+                ],
+                vec![
+                    "2812",
+                    "16",
+                    "62",
+                    "Could not find stored procedure 'dbo.NoSuchProc'.",
+                ],
+                vec![
+                    "3902",
+                    "16",
+                    "1",
+                    "The COMMIT TRANSACTION request has no corresponding BEGIN TRANSACTION.",
+                ],
+                vec![
+                    "3903",
+                    "16",
+                    "1",
+                    "The ROLLBACK TRANSACTION request has no corresponding BEGIN TRANSACTION.",
+                ],
+            ],
+        },
+        Scenario {
+            name: "err_parity_permission_denied_object_db_schema",
+            setup: "CREATE USER lowpriv WITHOUT LOGIN; CREATE TABLE dbo.SecretT (Id INT); DENY SELECT ON dbo.SecretT TO lowpriv;",
+            query: "EXECUTE AS USER = 'lowpriv'; BEGIN TRY SELECT * FROM dbo.SecretT; END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_SEVERITY(), ERROR_STATE(), REPLACE(ERROR_MESSAGE(), DB_NAME(), N'<DB>'); END CATCH; REVERT;",
+            expected_rows: vec![vec![
+                "229",
+                "14",
+                "5",
+                "The SELECT permission was denied on the object 'SecretT', database '<DB>', schema 'dbo'.",
+            ]],
+        },
+    ]
+}

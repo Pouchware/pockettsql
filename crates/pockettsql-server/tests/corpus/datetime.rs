@@ -1,0 +1,55 @@
+use super::Scenario;
+
+pub fn scenarios() -> Vec<Scenario> {
+    vec![
+        Scenario {
+            name: "datetime_dateadd_month_end_clamping_and_units",
+            setup: "",
+            query: "SELECT CAST(DATEADD(month, 1, CAST(N'2026-01-31' AS DATE)) AS NVARCHAR(20)) AS M1, CAST(DATEADD(year, 1, CAST(N'2024-02-29' AS DATE)) AS NVARCHAR(20)) AS Leap, CAST(DATEADD(quarter, 1, CAST(N'2026-01-15' AS DATE)) AS NVARCHAR(20)) AS Q1, CAST(DATEADD(day, -5, CAST(N'2026-03-02' AS DATE)) AS NVARCHAR(20)) AS DPrev;",
+            expected_rows: vec![vec!["2026-02-28", "2025-02-28", "2026-04-15", "2026-02-25"]],
+        },
+        Scenario {
+            name: "datetime_datediff_calendar_boundaries",
+            setup: "",
+            query: "SELECT DATEDIFF(year, CAST(N'2025-12-31' AS DATE), CAST(N'2026-01-01' AS DATE)) AS YrDiff, DATEDIFF(month, CAST(N'2026-01-31' AS DATE), CAST(N'2026-02-01' AS DATE)) AS MoDiff, DATEDIFF(day, CAST(N'2026-01-01' AS DATE), CAST(N'2026-01-10' AS DATE)) AS DyDiff, DATEDIFF(hour, CAST(N'2026-01-01 23:59:00' AS DATETIME2(0)), CAST(N'2026-01-02 00:01:00' AS DATETIME2(0))) AS HrDiff;",
+            expected_rows: vec![vec!["1", "1", "9", "1"]],
+        },
+        Scenario {
+            name: "datetime_datepart_datename_ymd",
+            setup: "",
+            query: "SELECT YEAR(CAST(N'2026-02-10' AS DATE)) AS Y, MONTH(CAST(N'2026-02-10' AS DATE)) AS M, DAY(CAST(N'2026-02-10' AS DATE)) AS D, DATEPART(quarter, CAST(N'2026-08-10' AS DATE)) AS Q, DATEPART(dayofyear, CAST(N'2026-02-01' AS DATE)) AS Doy, DATEPART(weekday, CAST(N'2026-01-04' AS DATE)) AS WdSun, DATENAME(month, CAST(N'2026-02-10' AS DATE)) AS MName;",
+            expected_rows: vec![vec!["2026", "2", "10", "3", "32", "1", "February"]],
+        },
+        Scenario {
+            name: "datetime_fromparts",
+            setup: "",
+            query: "SELECT CAST(DATEFROMPARTS(2026, 2, 10) AS NVARCHAR(20)) AS Df, CAST(TIMEFROMPARTS(14, 5, 9, 0, 0) AS NVARCHAR(20)) AS Tf, CAST(DATETIME2FROMPARTS(2026, 2, 10, 14, 5, 9, 0, 0) AS NVARCHAR(30)) AS Dt2;",
+            expected_rows: vec![vec!["2026-02-10", "14:05:09", "2026-02-10 14:05:09"]],
+        },
+        Scenario {
+            name: "datetime_eomonth_offset_and_datetrunc",
+            setup: "",
+            query: "SELECT CAST(EOMONTH(CAST(N'2026-01-15' AS DATE), 1) AS NVARCHAR(20)) AS EoNext, CAST(DATETRUNC(month, CAST(N'2026-02-17' AS DATE)) AS NVARCHAR(20)) AS TrMo, CAST(DATETRUNC(year, CAST(N'2026-02-17' AS DATE)) AS NVARCHAR(20)) AS TrYr;",
+            expected_rows: vec![vec!["2026-02-28", "2026-02-01", "2026-01-01"]],
+        },
+        Scenario {
+            name: "datetime_isdate",
+            setup: "",
+            query: "SELECT ISDATE(N'2026-02-28') AS Ok, ISDATE(N'2026-02-30') AS BadDay, ISDATE(N'not-a-date') AS BadStr;",
+            expected_rows: vec![vec!["1", "0", "0"]],
+        },
+        Scenario {
+            name: "datetime_convert_styles",
+            setup: "",
+            query: "SELECT CONVERT(VARCHAR(10), CAST(N'2026-02-05' AS DATE), 23) AS S23, CONVERT(VARCHAR(10), CAST(N'2026-02-05' AS DATE), 101) AS S101, CONVERT(VARCHAR(10), CAST(N'2026-02-05' AS DATE), 103) AS S103, CONVERT(VARCHAR(10), CAST(N'2026-02-05' AS DATE), 104) AS S104, CONVERT(VARCHAR(19), CAST(N'2026-02-05 09:04:03' AS DATETIME2(0)), 120) AS S120, CONVERT(VARCHAR(25), CAST(N'2026-02-05 09:04:03' AS DATETIME2(0)), 126) AS S126;",
+            expected_rows: vec![vec![
+                "2026-02-05",
+                "02/05/2026",
+                "05/02/2026",
+                "05.02.2026",
+                "2026-02-05 09:04:03",
+                "2026-02-05T09:04:03",
+            ]],
+        },
+    ]
+}

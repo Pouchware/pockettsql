@@ -1,0 +1,132 @@
+import test, { before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import net from 'node:net';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import sql from 'mssql';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(__dirname, '../..');
+const binPath = path.join(repoRoot, 'target', 'debug', 'pockettsql-server');
+
+function getFreePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      srv.close(() => resolve(addr.port));
+    });
+    srv.on('error', reject);
+  });
+}
+
+let serverProc;
+let port;
+let pool;
+
+async function connectWithRetry(cfg) {
+  const deadline = Date.now() + 15000;
+  let lastErr;
+  while (Date.now() < deadline) {
+    try {
+      const p = await new sql.ConnectionPool(cfg).connect();
+      return p;
+    } catch (e) {
+      lastErr = e;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+  }
+  throw lastErr;
+}
+
+before(async () => {
+  port = await getFreePort();
+  serverProc = spawn(binPath, ['--host', '127.0.0.1', '--port', String(port), '--memory'], {
+    cwd: repoRoot,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  pool = await connectWithRetry({
+    server: '127.0.0.1',
+    port,
+    user: 'sa',
+    password: 'TestPass123!',
+    database: 'master',
+    options: {
+      encrypt: false,
+      trustServerCertificate: true,
+    },
+  });
+});
+
+after(async () => {
+  if (pool) await pool.close();
+  if (serverProc && !serverProc.killed) {
+    serverProc.kill('SIGTERM');
+  }
+});
+
+test('basic query & parameterized SELECT', async () => {
+  const res = await pool
+    .request()
+    .input('n', sql.Int, 42)
+    .input('txt', sql.NVarChar(50), 'Merhaba')
+    .query('SELECT @n AS Num, @txt AS Greeting, SERVERPROPERTY(\'ProductMajorVersion\') AS MajVer');
+  assert.equal(res.recordset.length, 1);
+  assert.equal(res.recordset[0].Num, 42);
+  assert.equal(res.recordset[0].Greeting, 'Merhaba');
+  assert.equal(String(res.recordset[0].MajVer), '16');
+});
+
+test('stored procedure with OUTPUT param', async () => {
+  await pool.request().batch(`
+    CREATE OR ALTER PROCEDURE dbo.usp_AddTen @In INT, @Out INT OUTPUT AS
+    BEGIN
+      SET @Out = @In + 10;
+      SELECT @Out AS ResultVal;
+    END
+  `);
+  const res = await pool
+    .request()
+    .input('In', sql.Int, 32)
+    .output('Out', sql.Int)
+    .execute('dbo.usp_AddTen');
+  assert.equal(res.recordset[0].ResultVal, 42);
+  assert.equal(res.output.Out, 42);
+});
+
+test('transactions commit and rollback', async () => {
+  await pool.request().batch('CREATE TABLE dbo.NodeTx (Id INT PRIMARY KEY, Val NVARCHAR(30));');
+
+  const tx1 = new sql.Transaction(pool);
+  await tx1.begin();
+  await new sql.Request(tx1).query("INSERT INTO dbo.NodeTx VALUES (1, N'committed')");
+  await tx1.commit();
+
+  const tx2 = new sql.Transaction(pool);
+  await tx2.begin();
+  await new sql.Request(tx2).query("INSERT INTO dbo.NodeTx VALUES (2, N'rolledback')");
+  await tx2.rollback();
+
+  const res = await pool.request().query('SELECT Id, Val FROM dbo.NodeTx ORDER BY Id');
+  assert.equal(res.recordset.length, 1);
+  assert.equal(res.recordset[0].Val, 'committed');
+});
+
+test('temp table, Turkish_CI_AS, AT TIME ZONE, JSON and XML', async () => {
+  const res = await pool.request().batch(`
+    CREATE TABLE #Items (Id INT, Name NVARCHAR(50) COLLATE Turkish_CI_AS);
+    INSERT INTO #Items VALUES (1, N'istanbul'), (2, N'Ankara');
+    DECLARE @x XML = N'<root><item id="7">hello</item></root>';
+    SET @x.modify('replace value of (/root/item/text())[1] with "world"');
+    SELECT
+      (SELECT COUNT(*) FROM #Items WHERE Name = N'İSTANBUL') AS TrCount,
+      JSON_VALUE(N'{"ok":true,"v":99}', '$.v') AS JsonV,
+      @x.value('(/root/item)[1]', 'NVARCHAR(20)') AS XmlV,
+      CAST(CAST('2026-06-15 12:00:00 +00:00' AS DATETIMEOFFSET(0)) AT TIME ZONE 'Turkey Standard Time' AS NVARCHAR(40)) AS TzIso;
+  `);
+  assert.equal(res.recordset[0].TrCount, 1);
+  assert.equal(res.recordset[0].JsonV, '99');
+  assert.equal(res.recordset[0].XmlV, 'world');
+  assert.ok(res.recordset[0].TzIso.includes('+03:00'));
+});

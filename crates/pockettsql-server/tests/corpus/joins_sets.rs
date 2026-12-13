@@ -1,0 +1,66 @@
+use super::Scenario;
+
+pub fn scenarios() -> Vec<Scenario> {
+    vec![
+        Scenario {
+            name: "joins_inner_left_right_full_cross",
+            setup: "CREATE TABLE JA (Id INT PRIMARY KEY, Name NVARCHAR(10)); CREATE TABLE JB (Id INT PRIMARY KEY, Val INT); INSERT INTO JA VALUES (1, N'a'), (2, N'b'); INSERT INTO JB VALUES (2, 20), (3, 30);",
+            query: "SELECT COALESCE(a.Id, -1) AS AId, COALESCE(b.Id, -1) AS BId FROM JA a FULL OUTER JOIN JB b ON a.Id = b.Id ORDER BY AId, BId; SELECT a.Id, b.Id FROM JA a RIGHT JOIN JB b ON a.Id = b.Id ORDER BY b.Id; SELECT COUNT(*) FROM JA CROSS JOIN JB;",
+            expected_rows: vec![
+                vec!["-1", "3"],
+                vec!["1", "-1"],
+                vec!["2", "2"],
+                vec!["2", "2"],
+                vec!["NULL", "3"],
+                vec!["4"],
+            ],
+        },
+        Scenario {
+            name: "joins_self_join_and_multi_table",
+            setup: "CREATE TABLE Emp (Id INT PRIMARY KEY, Name NVARCHAR(10), MgrId INT NULL); INSERT INTO Emp VALUES (1, N'CEO', NULL), (2, N'VP', 1), (3, N'Dev', 2);",
+            query: "SELECT e.Name AS Emp, m.Name AS Mgr FROM Emp e LEFT JOIN Emp m ON e.MgrId = m.Id ORDER BY e.Id;",
+            expected_rows: vec![
+                vec!["CEO", "NULL"],
+                vec!["VP", "CEO"],
+                vec!["Dev", "VP"],
+            ],
+        },
+        Scenario {
+            name: "sets_union_intersect_except_and_offset",
+            setup: "",
+            query: "SELECT v FROM (VALUES (1), (2), (2), (3)) a(v) UNION SELECT v FROM (VALUES (2), (4)) b(v) ORDER BY v; SELECT v FROM (VALUES (1), (2), (3)) a(v) INTERSECT SELECT v FROM (VALUES (2), (3), (4)) b(v) ORDER BY v; SELECT v FROM (VALUES (1), (2), (3)) a(v) EXCEPT SELECT v FROM (VALUES (2)) b(v) ORDER BY v;",
+            expected_rows: vec![
+                vec!["1"],
+                vec!["2"],
+                vec!["3"],
+                vec!["4"],
+                vec!["2"],
+                vec!["3"],
+                vec!["1"],
+                vec!["3"],
+            ],
+        },
+        Scenario {
+            name: "subquery_correlated_scalar_and_exists",
+            setup: "CREATE TABLE Depts (Id INT PRIMARY KEY, Name NVARCHAR(10)); CREATE TABLE Staff (Id INT PRIMARY KEY, DeptId INT, Sal INT); INSERT INTO Depts VALUES (1, N'Eng'), (2, N'Sales'), (3, N'Empty'); INSERT INTO Staff VALUES (1, 1, 100), (2, 1, 200), (3, 2, 150);",
+            query: "SELECT d.Name, (SELECT MAX(s.Sal) FROM Staff s WHERE s.DeptId = d.Id) AS TopSal FROM Depts d WHERE EXISTS (SELECT 1 FROM Staff s WHERE s.DeptId = d.Id) ORDER BY d.Id;",
+            expected_rows: vec![vec!["Eng", "200"], vec!["Sales", "150"]],
+        },
+        Scenario {
+            name: "joins_derived_table_and_values_vtab",
+            setup: "",
+            query: "SELECT d.Id, COALESCE(v.Lbl, N'none') AS Lbl FROM (VALUES (1), (2), (3)) d(Id) LEFT JOIN (VALUES (1, N'x'), (3, N'z')) v(Id, Lbl) ON d.Id = v.Id ORDER BY d.Id;",
+            expected_rows: vec![vec!["1", "x"], vec!["2", "none"], vec!["3", "z"]],
+        },
+        Scenario {
+            name: "apply_cross_and_outer_top_n_per_group",
+            setup: "CREATE TABLE Cust (Id INT PRIMARY KEY, Name NVARCHAR(10)); CREATE TABLE Ord (Id INT PRIMARY KEY, CustId INT, Amt INT); INSERT INTO Cust VALUES (1, N'Ali'), (2, N'Veli'); INSERT INTO Ord VALUES (10, 1, 50), (11, 1, 90);",
+            query: "SELECT c.Name, o.Amt FROM Cust c OUTER APPLY (SELECT TOP 1 Amt FROM Ord o WHERE o.CustId = c.Id ORDER BY o.Amt DESC) o ORDER BY c.Id; SELECT c.Name, o.Amt FROM Cust c CROSS APPLY (SELECT TOP 1 Amt FROM Ord o WHERE o.CustId = c.Id ORDER BY o.Amt DESC) o ORDER BY c.Id;",
+            expected_rows: vec![
+                vec!["Ali", "90"],
+                vec!["Veli", "NULL"],
+                vec!["Ali", "90"],
+            ],
+        },
+    ]
+}

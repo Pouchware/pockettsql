@@ -191,4 +191,39 @@ mod tests {
             assert_eq!(rebuilt, payload);
         }
     }
+
+    #[test]
+    fn trailing_message_or_envchange_always_ends_with_final_done() {
+        use pockettsql_types::{ColumnMeta, ExecOutput, ResultSet, SqlType};
+        use super::conn::encode_outputs;
+
+        let assert_ends_with_final_done = |outputs: &[ExecOutput]| {
+            let mut buf = Vec::new();
+            encode_outputs(&mut buf, outputs, false, false, 4088);
+            assert!(buf.len() >= 13, "response shorter than DONE token");
+            let tail = &buf[buf.len() - 13..];
+            assert_eq!(tail[0], 0xFD, "expected DONE token at end of SQL batch");
+            let status = u16::from_le_bytes([tail[1], tail[2]]);
+            assert_eq!(status & 0x0001, 0, "DONE_MORE bit must be clear on final DONE");
+        };
+
+        assert_ends_with_final_done(&[
+            ExecOutput::RowCount { count: 1, is_select: false },
+            ExecOutput::Message("Column was created".into()),
+        ]);
+        assert_ends_with_final_done(&[ExecOutput::Message("only print".into())]);
+        assert_ends_with_final_done(&[
+            ExecOutput::ResultSet(ResultSet {
+                columns: vec![ColumnMeta {
+                    name: "X".into(),
+                    sql_type: SqlType::Int,
+                    nullable: false,
+                    is_identity: false,
+                    crypto_meta: None,
+                }],
+                rows: vec![vec![SqlValue::Int(1)]],
+            }),
+            ExecOutput::Message("after select".into()),
+        ]);
+    }
 }

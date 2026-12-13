@@ -654,4 +654,29 @@ public sealed class SqlClientTests(PocketTSQLServerFixture fx)
             await drop.ExecuteNonQueryAsync();
         }
     }
+
+    [Fact]
+    public async Task BatchWithDmlFollowedByPrintDoesNotHang()
+    {
+        await using var conn = new SqlConnection(fx.ConnectionString(encrypt: false, pooling: false));
+        await conn.OpenAsync();
+        var infos = new List<string>();
+        conn.InfoMessage += (_, e) => infos.Add(e.Message);
+
+        await using var cmd = new SqlCommand(
+            @"
+            CREATE TABLE dbo.PrintDoneCheck (Id INT PRIMARY KEY, Val NVARCHAR(20) NOT NULL);
+            INSERT INTO dbo.PrintDoneCheck (Id, Val) VALUES (1, N'a');
+            PRINT 'done 1';
+            UPDATE dbo.PrintDoneCheck SET Val = N'b' WHERE Id = 1;
+            PRINT 'done 2';
+            DROP TABLE dbo.PrintDoneCheck;
+            ",
+            conn);
+        cmd.CommandTimeout = 5;
+        await cmd.ExecuteNonQueryAsync();
+
+        Assert.Contains(infos, m => m.Contains("done 1"));
+        Assert.Contains(infos, m => m.Contains("done 2"));
+    }
 }

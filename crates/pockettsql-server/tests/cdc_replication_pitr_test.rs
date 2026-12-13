@@ -408,6 +408,7 @@ async fn raft_3_node_ha_replication_read_replica_and_failover() {
                     node_id,
                     listen_addr: rep_addrs[idx],
                     peers,
+                    state_dir: None,
                 }),
                 ..Default::default()
             },
@@ -510,5 +511,236 @@ async fn raft_3_node_ha_replication_read_replica_and_failover() {
         let _ = n.shutdown_tx.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(2), n.join).await;
     }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn raft_persistent_state_and_install_snapshot_catchup() {
+    let base = std::env::temp_dir().join(format!("pockettsql_raft_snap_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+
+    let mut rep_addrs = Vec::new();
+    let mut reserved = Vec::new();
+    for _ in 0..3 {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        rep_addrs.push(l.local_addr().unwrap());
+        reserved.push(l);
+    }
+    drop(reserved);
+
+    let start_node = |idx: usize| {
+        let node_id = (idx + 1) as u64;
+        let peers: Vec<(u64, SocketAddr)> = rep_addrs
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| *j != idx)
+            .map(|(j, &a)| ((j + 1) as u64, a))
+            .collect();
+        let dir = base.join(format!("n{node_id}"));
+        let rep_addr = rep_addrs[idx];
+        async move {
+            let (stx, srx) = tokio::sync::watch::channel(false);
+            let (tds, health_opt, join) = start_server_with_shutdown(
+                ServerOptions {
+                    addr: "127.0.0.1:0".parse().unwrap(),
+                    storage: ServerStorage::Directory(dir),
+                    health_port: Some(0),
+                    sa_password: Some("HaPass!2026".into()),
+                    wal_checkpoint_interval: None,
+                    cluster: Some(ClusterConfig {
+                        node_id,
+                        listen_addr: rep_addr,
+                        peers,
+                        state_dir: None,
+                    }),
+                    ..Default::default()
+                },
+                srx,
+            )
+            .await
+            .unwrap();
+            (tds, health_opt.unwrap(), stx, join)
+        }
+    };
+
+    // Start only nodes 1 & 2 (majority quorum = 2 of 3).
+    let n1 = start_node(0).await;
+    let n2 = start_node(1).await;
+
+    let mut leader = None;
+    for _ in 0..80 {
+        for (i, n) in [&n1, &n2].iter().enumerate() {
+            if http_get(n.1, "/healthz").await.contains("\"cluster_is_leader\":true") {
+                leader = Some(i);
+                break;
+            }
+        }
+        if leader.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let li = leader.expect("2 of 3 nodes should elect a leader");
+    let (l_tds, l_health) = if li == 0 { (n1.0, n1.1) } else { (n2.0, n2.1) };
+
+    let mut lc = tds_connect_plain(l_tds, "master").await;
+    let setup = exec_sql(
+        &mut lc,
+        "CREATE DATABASE SnapDb; GO USE SnapDb;
+         CREATE TABLE dbo.SnapItems (Id INT PRIMARY KEY, Val INT);
+         INSERT INTO dbo.SnapItems VALUES (1, 10), (2, 20), (3, 30);",
+    )
+    .await;
+    assert!(extract_errors(&setup).is_empty(), "{:?}", extract_errors(&setup));
+
+    // Compact leader log to snapshot, then write row 4 after snapshot_index.
+    let compact_resp = http_get(l_health, "/cluster/compact").await;
+    assert!(compact_resp.contains("\"ok\":true"), "compact failed: {compact_resp}");
+    let w_post = exec_sql(&mut lc, "INSERT INTO dbo.SnapItems VALUES (4, 40);").await;
+    assert!(extract_errors(&w_post).is_empty());
+    drop(lc);
+
+    // Shut down both nodes cleanly, then restart both and verify persisted Raft state reloads.
+    let _ = n1.2.send(true);
+    let _ = n2.2.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(2), n1.3).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), n2.3).await;
+
+    let n1_re = start_node(0).await;
+    let n2_re = start_node(1).await;
+    let n3_fresh = start_node(2).await;
+
+    // Wait for re-election and full InstallSnapshot + post-snapshot replication to fresh node 3.
+    let mut synced = false;
+    for _ in 0..100 {
+        let h3 = http_get(n3_fresh.1, "/healthz").await;
+        if h3.contains("\"databases\":[") && h3.contains("\"SnapDb\"") {
+            let mut c3 = tds_connect_plain(n3_fresh.0, "SnapDb").await;
+            let sel = exec_sql(&mut c3, "SELECT Val FROM dbo.SnapItems ORDER BY Id;").await;
+            if extract_errors(&sel).is_empty() && parse_single_int_rows(&sel) == vec![10, 20, 30, 40]
+            {
+                synced = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    assert!(synced, "fresh node 3 did not catch up via InstallSnapshot + AppendEntries");
+
+    // Verify persisted term & commit_index loaded cleanly on restarted nodes.
+    let h1_re = http_get(n1_re.1, "/healthz").await;
+    assert!(!h1_re.contains("\"cluster_commit_index\":0"), "commit_index lost across restart: {h1_re}");
+
+    for (_, _, stx, join) in [n1_re, n2_re, n3_fresh] {
+        let _ = stx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn rpc_sp_executesql_pitr_stopat_e2e() {
+    use pockettsql_engine::{RpcCall, RpcParam};
+    use pockettsql_types::{SqlType, SqlValue};
+
+    let base = std::env::temp_dir().join(format!("pockettsql_rpc_pitr_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let data_dir = base.join("data");
+    let archive_dir = base.join("wal_archive");
+    let bak_file = base.join("rpc_pitr.bak");
+    std::fs::create_dir_all(&base).unwrap();
+
+    let inst = Instance::open_dir(&data_dir).unwrap();
+    inst.set_file_io_policy(FileIoPolicy {
+        allow_file_io: true,
+        backup_dir: Some(base.clone()),
+        bulk_dir: None,
+    });
+    inst.set_wal_archive_dir(Some(archive_dir)).unwrap();
+    let eng = Engine::new(inst);
+    let mut sess = eng.open_session("master", "sa").unwrap();
+
+    sess.execute_batch(
+        "CREATE DATABASE RpcPitrDb; GO USE RpcPitrDb;
+         CREATE TABLE dbo.Entries (Id INT PRIMARY KEY, Title NVARCHAR(50));",
+    )
+    .unwrap();
+    sess.execute_batch(&format!("BACKUP DATABASE RpcPitrDb TO DISK = '{}';", bak_file.display()))
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(25));
+
+    // Execute parameterized RPC write (sp_executesql style) -> archived to WAL.
+    sess.execute_rpc(RpcCall {
+        proc_name: "sp_executesql".into(),
+        proc_id: Some(10),
+        params: vec![
+            RpcParam::simple(
+                None,
+                SqlValue::String("INSERT INTO dbo.Entries VALUES (@id, @t);".into()),
+                SqlType::NVarChar(None),
+                false,
+            ),
+            RpcParam::simple(
+                None,
+                SqlValue::String("@id INT, @t NVARCHAR(50)".into()),
+                SqlType::NVarChar(None),
+                false,
+            ),
+            RpcParam::simple(Some("@id".into()), SqlValue::Int(1), SqlType::Int, false),
+            RpcParam::simple(
+                Some("@t".into()),
+                SqlValue::String("KeptViaRpc".into()),
+                SqlType::NVarChar(Some(50)),
+                false,
+            ),
+        ],
+    })
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(25));
+    let stop_ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    std::thread::sleep(Duration::from_millis(25));
+
+    // Disaster RPC write after stop_ts
+    sess.execute_rpc(RpcCall {
+        proc_name: "sp_executesql".into(),
+        proc_id: Some(10),
+        params: vec![
+            RpcParam::simple(
+                None,
+                SqlValue::String("INSERT INTO dbo.Entries VALUES (@id, @t);".into()),
+                SqlType::NVarChar(None),
+                false,
+            ),
+            RpcParam::simple(
+                None,
+                SqlValue::String("@id INT, @t NVARCHAR(50)".into()),
+                SqlType::NVarChar(None),
+                false,
+            ),
+            RpcParam::simple(Some("@id".into()), SqlValue::Int(2), SqlType::Int, false),
+            RpcParam::simple(
+                Some("@t".into()),
+                SqlValue::String("AfterStopAt".into()),
+                SqlType::NVarChar(Some(50)),
+                false,
+            ),
+        ],
+    })
+    .unwrap();
+
+    sess.execute_batch(&format!(
+        "USE master;
+         RESTORE DATABASE RpcPitrDb FROM DISK = '{}' WITH REPLACE, STOPAT = '{stop_ts}';
+         USE RpcPitrDb;",
+        bak_file.display()
+    ))
+    .unwrap();
+
+    let rows = collect_rows(
+        sess.execute_batch("SELECT Id, Title FROM dbo.Entries ORDER BY Id;")
+            .unwrap(),
+    );
+    assert_eq!(rows, vec![vec!["1", "KeptViaRpc"]]);
     let _ = std::fs::remove_dir_all(&base);
 }

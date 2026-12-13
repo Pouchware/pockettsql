@@ -111,6 +111,7 @@ pub struct Session {
     tx_has_writes: bool,
     archiving_suppressed: bool,
     replication_suppressed: bool,
+    in_execute_batch: bool,
     pending_wal_batches: Vec<(String, String)>,
 }
 
@@ -201,6 +202,7 @@ impl Session {
             tx_has_writes: false,
             archiving_suppressed: false,
             replication_suppressed: false,
+            in_execute_batch: false,
             pending_wal_batches: Vec::new(),
         })
     }
@@ -285,6 +287,21 @@ impl Session {
         wire_col_names: &[String],
         rows: Vec<Vec<SqlValue>>,
     ) -> Result<u64, SqlError> {
+        if !self.in_execute_batch
+            && !self.replication_suppressed
+            && let Some(hook) = self.instance.replication_hook()
+            && !hook.is_leader()
+        {
+            return Err(SqlError::new(
+                3906,
+                16,
+                1,
+                format!(
+                    "Failed to update database \"{}\" because the database is read-only.",
+                    self.current_db()
+                ),
+            ));
+        }
         let pending = self.pending_bulk.take().ok_or_else(|| {
             SqlError::internal("Received TDS BulkLoad packet without prior INSERT BULK statement.")
         })?;
@@ -307,6 +324,37 @@ impl Session {
             col_sql.join(", "),
             placeholders.join(", ")
         );
+
+        let need_replay_sql = !self.in_execute_batch
+            && (!self.archiving_suppressed
+                || (!self.replication_suppressed && self.instance.replication_hook().is_some()));
+        let mut replay_chunks: Vec<String> = Vec::new();
+        if need_replay_sql && !rows.is_empty() {
+            let bracket_cols: Vec<String> = target_cols
+                .iter()
+                .map(|c| format!("[{}]", c.replace(']', "]]")))
+                .collect();
+            let header = format!(
+                "INSERT INTO [{}].[{}] ({}) VALUES ",
+                tm.schema_name.replace(']', "]]"),
+                tm.table_name.replace(']', "]]"),
+                bracket_cols.join(", ")
+            );
+            for chunk in rows.chunks(200) {
+                let row_tuples: Vec<String> = chunk
+                    .iter()
+                    .map(|row| {
+                        let vals: Vec<String> = row
+                            .iter()
+                            .take(target_cols.len())
+                            .map(render_tsql_literal)
+                            .collect();
+                        format!("({})", vals.join(", "))
+                    })
+                    .collect();
+                replay_chunks.push(format!("{header}{};", row_tuples.join(", ")));
+            }
+        }
 
         let started_tx = self.trancount == 0;
         if started_tx {
@@ -336,6 +384,16 @@ impl Session {
                     self.conn
                         .execute_batch("COMMIT")
                         .map_err(|e| self.map_sqlite_err(e))?;
+                }
+                if need_replay_sql {
+                    let db_now = self.current_db();
+                    for chunk_sql in replay_chunks {
+                        if self.trancount > 0 {
+                            self.pending_wal_batches.push((db_now.clone(), chunk_sql));
+                        } else {
+                            self.publish_write(&db_now, &chunk_sql)?;
+                        }
+                    }
                 }
                 self.metrics
                     .bulk_rows_inserted
@@ -640,6 +698,8 @@ impl Session {
             return Err(err);
         }
         let db_at_start = self.current_db();
+        let prev_in_batch = self.in_execute_batch;
+        self.in_execute_batch = true;
         let mut outputs = Vec::new();
         for batch in batches.iter() {
             let mut batch_vars = HashMap::new();
@@ -649,6 +709,7 @@ impl Session {
             self.vars = batch_vars;
             match res {
                 Ok(FlowSignal::Goto(label)) => {
+                    self.in_execute_batch = prev_in_batch;
                     let err = SqlError::new(
                         133,
                         15,
@@ -663,6 +724,7 @@ impl Session {
                 }
                 Ok(FlowSignal::Return(_)) | Ok(_) => {}
                 Err(e) => {
+                    self.in_execute_batch = prev_in_batch;
                     self.last_error = e.number;
                     if self.xact_abort && self.trancount > 0 {
                         let _ = self.rollback_tx(None);
@@ -673,6 +735,7 @@ impl Session {
                 }
             }
         }
+        self.in_execute_batch = prev_in_batch;
         if has_write {
             if self.trancount > 0 {
                 if !self.archiving_suppressed || !self.replication_suppressed {
@@ -3007,6 +3070,7 @@ impl Session {
         let stmt_sql = stmt_param.value.to_display_string();
 
         let mut child_vars = HashMap::new();
+        let mut decl_inits: Vec<String> = Vec::new();
         let mut output_names: Vec<(String, Option<String>)> = Vec::new();
 
         if let Some(pdef_param) = params.get(1) {
@@ -3033,6 +3097,12 @@ impl Session {
                                 provided.and_then(|p| p.name.clone()),
                             ));
                         }
+                        let clean_name = d.name.trim_start_matches('@');
+                        decl_inits.push(format!(
+                            "DECLARE @{clean_name} {} = {};",
+                            d.sql_type.serialize_spec(),
+                            render_tsql_literal(&val)
+                        ));
                         child_vars.insert(
                             d.name.to_ascii_lowercase(),
                             (d.sql_type.clone(), val),
@@ -3043,6 +3113,25 @@ impl Session {
         }
 
         let batches = self.parse_cached(&stmt_sql)?;
+        let has_write = batches_contain_write(&batches);
+        if has_write
+            && !self.in_execute_batch
+            && !self.replication_suppressed
+            && let Some(hook) = self.instance.replication_hook()
+            && !hook.is_leader()
+        {
+            return Err(SqlError::new(
+                3906,
+                16,
+                1,
+                format!(
+                    "Failed to update database \"{}\" because the database is read-only.",
+                    self.current_db()
+                ),
+            ));
+        }
+
+        let db_at_start = self.current_db();
         let saved_vars = std::mem::replace(&mut self.vars, child_vars);
         let mut last_res = Ok(FlowSignal::None);
         for b in batches.iter() {
@@ -3054,6 +3143,22 @@ impl Session {
         let final_child_vars = std::mem::replace(&mut self.vars, saved_vars);
 
         last_res?;
+
+        if has_write
+            && !self.in_execute_batch
+            && (!self.archiving_suppressed || !self.replication_suppressed)
+        {
+            let replay_sql = if decl_inits.is_empty() {
+                stmt_sql.clone()
+            } else {
+                format!("{}\n{stmt_sql}", decl_inits.join("\n"))
+            };
+            if self.trancount > 0 {
+                self.pending_wal_batches.push((db_at_start, replay_sql));
+            } else {
+                self.publish_write(&db_at_start, &replay_sql)?;
+            }
+        }
 
         for (local_name, out_name) in output_names {
             if let Some((ty, val)) = final_child_vars.get(&local_name.to_ascii_lowercase()) {
@@ -6865,5 +6970,60 @@ fn stmt_contains_write(stmt: &Stmt) -> bool {
             catch_body,
         } => try_body.iter().any(stmt_contains_write) || catch_body.iter().any(stmt_contains_write),
         _ => true,
+    }
+}
+
+pub(crate) fn render_tsql_literal(val: &SqlValue) -> String {
+    match val {
+        SqlValue::Null => "NULL".into(),
+        SqlValue::Bit(b) => if *b { "1" } else { "0" }.into(),
+        SqlValue::TinyInt(v) => v.to_string(),
+        SqlValue::SmallInt(v) => v.to_string(),
+        SqlValue::Int(v) => v.to_string(),
+        SqlValue::BigInt(v) => v.to_string(),
+        SqlValue::Real(f) => {
+            if f.is_finite() {
+                format!("{f}")
+            } else {
+                "NULL".into()
+            }
+        }
+        SqlValue::Float(f) => {
+            if f.is_finite() {
+                format!("{f}")
+            } else {
+                "NULL".into()
+            }
+        }
+        SqlValue::Decimal(d) => d.to_string(),
+        SqlValue::String(s) => format!("N'{}'", s.replace('\'', "''")),
+        SqlValue::Binary(b) => {
+            if b.is_empty() {
+                "0x".into()
+            } else {
+                let mut out = String::with_capacity(2 + b.len() * 2);
+                out.push_str("0x");
+                for byte in b {
+                    use std::fmt::Write;
+                    let _ = write!(&mut out, "{byte:02X}");
+                }
+                out
+            }
+        }
+        SqlValue::Guid(g) => format!("'{}'", pockettsql_types::format_guid_upper(g)),
+        SqlValue::Date(d) => format!("'{}'", d.format("%Y-%m-%d")),
+        SqlValue::DateTime2(dt) => format!("'{}'", dt.format("%Y-%m-%d %H:%M:%S%.6f")),
+        SqlValue::DateTimeOffset { dt, offset_minutes } => {
+            let sign = if *offset_minutes < 0 { '-' } else { '+' };
+            let abs = offset_minutes.abs();
+            format!(
+                "'{} {}{:02}:{:02}'",
+                dt.format("%Y-%m-%d %H:%M:%S%.6f"),
+                sign,
+                abs / 60,
+                abs % 60
+            )
+        }
+        SqlValue::Variant { value, .. } => render_tsql_literal(value),
     }
 }

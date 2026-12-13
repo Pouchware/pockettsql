@@ -106,6 +106,10 @@ pub async fn start_server_with_shutdown(
     opts: ServerOptions,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> std::io::Result<(SocketAddr, Option<SocketAddr>, tokio::task::JoinHandle<()>)> {
+    let default_raft_dir = match &opts.storage {
+        ServerStorage::Directory(dir) => Some(dir.join("_raft")),
+        ServerStorage::Memory => None,
+    };
     let instance = match opts.storage {
         ServerStorage::Memory => Instance::in_memory()
             .map_err(|e| std::io::Error::other(e.message))?,
@@ -119,7 +123,10 @@ pub async fn start_server_with_shutdown(
     instance.set_tde_master_key(opts.tde_master_key);
     instance.set_sa_password(opts.sa_password);
     instance.set_sql_version(opts.sql_version);
-    let cluster_node = if let Some(cluster_cfg) = opts.cluster {
+    let cluster_node = if let Some(mut cluster_cfg) = opts.cluster {
+        if cluster_cfg.state_dir.is_none() {
+            cluster_cfg.state_dir = default_raft_dir;
+        }
         let node = ClusterNode::start(cluster_cfg, Arc::clone(&instance), shutdown_rx.clone()).await?;
         let hook: Arc<dyn ReplicationHook> = Arc::clone(&node) as Arc<dyn ReplicationHook>;
         instance.set_replication_hook(Some(hook));
@@ -239,11 +246,21 @@ pub async fn start_server_with_shutdown(
                         };
                         let json = serde_json::json!({ "ready": ready }).to_string();
                         (status, "application/json", json)
+                    } else if first_line.contains("/cluster/compact") {
+                        let json = if let Some(cn) = &c_node {
+                            match tokio::task::block_in_place(|| cn.compact_to_snapshot()) {
+                                Ok(idx) => serde_json::json!({ "ok": true, "snapshot_index": idx }).to_string(),
+                                Err(e) => serde_json::json!({ "ok": false, "error": e.message }).to_string(),
+                            }
+                        } else {
+                            serde_json::json!({ "ok": false, "error": "clustering disabled" }).to_string()
+                        };
+                        ("HTTP/1.1 200 OK", "application/json", json)
                     } else {
                         let m = eng.metrics();
                         let json = serde_json::json!({
                             "status": if down.load(Ordering::Relaxed) { "draining" } else { "ok" },
-                            "version": "0.30.0",
+                            "version": "0.31.0",
                             "sql_version": inst.sql_version().product_version(),
                             "uptime_seconds": m.started_at.elapsed().as_secs(),
                             "databases": dbs,
@@ -255,6 +272,7 @@ pub async fn start_server_with_shutdown(
                             "cluster_term": c_node.as_ref().map(|c| c.current_term()),
                             "cluster_leader_id": c_node.as_ref().and_then(|c| c.leader_id()),
                             "cluster_commit_index": c_node.as_ref().map(|c| c.commit_index()),
+                            "cluster_snapshot_index": c_node.as_ref().map(|c| c.snapshot_index()),
                         })
                         .to_string();
                         ("HTTP/1.1 200 OK", "application/json", json)

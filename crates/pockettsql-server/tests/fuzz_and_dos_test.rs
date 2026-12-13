@@ -55,7 +55,8 @@ fn deterministic_fuzz_parser_and_tds_no_panic_50k() {
         let _ = parse_prelogin(&raw);
         let _ = parse_login7(&raw);
         let _ = parse_rpc(&raw);
-        let _ = parse_bulk_load_payload(&raw);
+        let _ = parse_bulk_load_payload(&raw, false);
+        let _ = parse_bulk_load_payload(&raw, true);
 
         if i % 2 == 0 {
             let n_toks = 1 + (rng.next() as usize % 20);

@@ -170,7 +170,16 @@ fn open_writer_conn(
     db_path: &PathBuf,
     sc: StorageConfig,
 ) -> Result<Connection, rusqlite::Error> {
-    let conn = Connection::open(db_path)?;
+    let conn = if crate::aes_vfs::is_registered_encrypted_path(db_path) {
+        crate::aes_vfs::ensure_aes_vfs_registered();
+        Connection::open_with_flags_and_vfs(
+            db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_CREATE,
+            crate::aes_vfs::AES_VFS_NAME,
+        )?
+    } else {
+        Connection::open(db_path)?
+    };
     let sync_kw = match sc.synchronous {
         SyncMode::Full => "FULL",
         SyncMode::Normal => "NORMAL",
@@ -250,6 +259,7 @@ fn writer_loop(
         }
 
         if let Some(ack) = shutdown_ack {
+            let _ = conn.close();
             let _ = ack.send(());
             break;
         }

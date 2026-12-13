@@ -147,11 +147,185 @@ impl Instance {
             tde_master_key: RwLock::new(None),
         });
         inst.bootstrap()?;
+        inst.sync_tde_vfs_registry();
         Ok(inst)
     }
 
     pub fn set_tde_master_key(&self, key: Option<String>) {
         *self.tde_master_key.write() = key.filter(|s| !s.is_empty());
+        self.sync_tde_vfs_registry();
+    }
+
+    pub fn sync_tde_vfs_registry(&self) {
+        let StorageMode::Directory(dir) = &self.mode else {
+            return;
+        };
+        let key_opt = self.tde_master_key().map(|mk| crate::tde::derive_key_256(&mk));
+        let dummy_rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
+        let Ok(master) = self.open_raw_db("master", dummy_rt) else {
+            return;
+        };
+        let Ok(mut stmt) =
+            master.prepare("SELECT name FROM __master_databases WHERE COALESCE(is_tde_encrypted, 0) = 1")
+        else {
+            return;
+        };
+        let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) else {
+            return;
+        };
+        if key_opt.is_some() {
+            crate::aes_vfs::ensure_aes_vfs_registered();
+        }
+        for name in rows.flatten() {
+            let safe = sanitize_db_filename(&name.to_ascii_lowercase());
+            let main_path = dir.join(format!("{safe}.db"));
+            if let Some(aes_key) = key_opt {
+                crate::aes_vfs::register_encrypted_db_path(&main_path, aes_key);
+            } else {
+                crate::aes_vfs::unregister_encrypted_db_path(&main_path);
+            }
+            if let Ok(entries) = fs::read_dir(dir) {
+                let fg_prefix = format!("{safe}__fg_");
+                for entry in entries.flatten() {
+                    if let Some(fname) = entry.file_name().to_str()
+                        && fname.starts_with(&fg_prefix)
+                        && fname.ends_with(".db")
+                    {
+                        if let Some(aes_key) = key_opt {
+                            crate::aes_vfs::register_encrypted_db_path(&entry.path(), aes_key);
+                        } else {
+                            crate::aes_vfs::unregister_encrypted_db_path(&entry.path());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn is_user_db_marked_tde(&self, db_name: &str) -> Result<bool, SqlError> {
+        if matches!(
+            db_name.to_ascii_lowercase().as_str(),
+            "master" | "tempdb" | "model" | "msdb"
+        ) {
+            return Ok(false);
+        }
+        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
+        let master = self.open_raw_db("master", rt)?;
+        let flag: Option<i64> = master
+            .query_row(
+                "SELECT COALESCE(is_tde_encrypted, 0) FROM __master_databases WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                params![db_name],
+                |r| r.get(0),
+            )
+            .ok();
+        Ok(flag == Some(1))
+    }
+
+    pub fn set_live_database_encryption(&self, db_name: &str, enabled: bool) -> Result<(), SqlError> {
+        let canonical = self
+            .resolve_database_name(db_name)?
+            .ok_or_else(|| SqlError::database_not_found(db_name))?;
+        let StorageMode::Directory(dir) = &self.mode else {
+            return Ok(());
+        };
+        let mk = self.tde_master_key().ok_or_else(|| {
+            SqlError::new(
+                33111,
+                16,
+                1,
+                "TDE database encryption is ON, but no --tde-master-key is configured on server.",
+            )
+        })?;
+        let cur_enabled = self.is_user_db_marked_tde(&canonical)?;
+        if cur_enabled == enabled {
+            return Ok(());
+        }
+
+        let key_bytes = crate::tde::derive_key_256(&mk);
+        self.write_coordinator.close_db(&canonical);
+        let _guard = self.catalog_lock.lock();
+
+        let safe = sanitize_db_filename(&canonical.to_ascii_lowercase());
+        let mut db_files = vec![dir.join(format!("{safe}.db"))];
+        if let Ok(entries) = fs::read_dir(dir) {
+            let fg_prefix = format!("{safe}__fg_");
+            for entry in entries.flatten() {
+                if let Some(fname) = entry.file_name().to_str()
+                    && fname.starts_with(&fg_prefix)
+                    && fname.ends_with(".db")
+                {
+                    db_files.push(entry.path());
+                }
+            }
+        }
+
+        crate::aes_vfs::ensure_aes_vfs_registered();
+        let rw_create = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE;
+        for p in &db_files {
+            if !p.exists() {
+                continue;
+            }
+            // Checkpoint and flush WAL using the file's *current* VFS before transforming bytes on disk.
+            {
+                let cur_conn = if cur_enabled && crate::aes_vfs::is_registered_encrypted_path(p) {
+                    Connection::open_with_flags_and_vfs(p, rw_create, crate::aes_vfs::AES_VFS_NAME)
+                } else {
+                    Connection::open(p)
+                }
+                .map_err(|e| SqlError::internal(format!("TDE flush open failed: {e}")))?;
+                cur_conn
+                    .busy_timeout(Duration::from_millis(15000))
+                    .map_err(|e| SqlError::internal(format!("TDE busy_timeout failed: {e}")))?;
+                let cp_busy: i64 = cur_conn
+                    .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
+                    .map_err(|e| SqlError::internal(format!("TDE wal_checkpoint failed: {e}")))?;
+                if cp_busy != 0 {
+                    return Err(SqlError::internal(format!(
+                        "TDE wal_checkpoint returned busy={cp_busy} for '{}'",
+                        p.display()
+                    )));
+                }
+                let jm: String = cur_conn
+                    .query_row("PRAGMA journal_mode = DELETE", [], |r| r.get(0))
+                    .map_err(|e| SqlError::internal(format!("TDE journal_mode=DELETE failed: {e}")))?;
+                let _ = jm;
+            }
+            for ext in ["-wal", "-shm", "-journal"] {
+                if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
+                    let aux = p.with_file_name(format!("{fname}{ext}"));
+                    let _ = fs::remove_file(aux);
+                }
+            }
+            crate::aes_vfs::transform_file_ctr(p, &key_bytes, "db")?;
+            if enabled {
+                crate::aes_vfs::register_encrypted_db_path(p, key_bytes);
+            } else {
+                crate::aes_vfs::unregister_encrypted_db_path(p);
+            }
+            {
+                let new_conn = if enabled {
+                    Connection::open_with_flags_and_vfs(p, rw_create, crate::aes_vfs::AES_VFS_NAME)
+                } else {
+                    Connection::open(p)
+                }
+                .map_err(|e| SqlError::internal(format!("TDE reopen failed: {e}")))?;
+                new_conn
+                    .execute_batch("PRAGMA journal_mode = WAL;")
+                    .map_err(|e| SqlError::internal(format!("TDE WAL restore failed: {e}")))?;
+            }
+        }
+
+        let master = self.open_raw_db(
+            "master",
+            Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa"))),
+        )?;
+        master
+            .execute(
+                "UPDATE __master_databases SET is_tde_encrypted = ?1 WHERE name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                params![if enabled { 1i64 } else { 0i64 }, canonical],
+            )
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        Ok(())
     }
 
     pub fn tde_master_key(&self) -> Option<String> {
@@ -254,6 +428,10 @@ impl Instance {
             "ALTER TABLE __master_databases ADD COLUMN compatibility_level INTEGER NOT NULL DEFAULT 160",
             [],
         );
+        let _ = master.execute(
+            "ALTER TABLE __master_databases ADD COLUMN is_tde_encrypted INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
         let def_compat = self.sql_version().default_compat_level();
         let now = Utc::now().naive_utc().format("%Y-%m-%d %H:%M:%S%.3f").to_string();
         for sys_db in ["master", "tempdb", "model", "msdb"] {
@@ -322,8 +500,33 @@ impl Instance {
             StorageMode::Directory(dir) => {
                 let safe = sanitize_db_filename(&key);
                 let path = dir.join(format!("{safe}.db"));
-                let c = Connection::open(&path)
-                    .map_err(|e| SqlError::internal(format!("Failed to open db '{db_name}': {e}")))?;
+                let mut use_aes = crate::aes_vfs::is_registered_encrypted_path(&path);
+                if !use_aes && self.is_user_db_marked_tde(db_name)? {
+                    if let Some(mk) = self.tde_master_key() {
+                        let aes_key = crate::tde::derive_key_256(&mk);
+                        crate::aes_vfs::ensure_aes_vfs_registered();
+                        crate::aes_vfs::register_encrypted_db_path(&path, aes_key);
+                        use_aes = true;
+                    } else {
+                        return Err(SqlError::new(
+                            33111,
+                            16,
+                            1,
+                            "Cannot find server certificate or master key to open TDE encrypted database.",
+                        ));
+                    }
+                }
+                let c = if use_aes {
+                    crate::aes_vfs::ensure_aes_vfs_registered();
+                    Connection::open_with_flags_and_vfs(
+                        &path,
+                        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
+                        crate::aes_vfs::AES_VFS_NAME,
+                    )
+                } else {
+                    Connection::open(&path)
+                }
+                .map_err(|e| SqlError::internal(format!("Failed to open db '{db_name}': {e}")))?;
                 let sc = *self.storage_config.read();
                 let sync_kw = match sc.synchronous {
                     SyncMode::Full => "FULL",
@@ -485,6 +688,10 @@ impl Instance {
         let mut init_map = self.initialized_dbs.lock();
         init_map.insert(name.to_ascii_lowercase(), ver);
         init_map.insert("master".to_string(), ver);
+        drop(init_map);
+        conn.close().map_err(|(_, e)| {
+            SqlError::internal(format!("create_database failed closing conn for '{name}': {e}"))
+        })?;
         Ok(())
     }
 
@@ -525,6 +732,9 @@ impl Instance {
                 let safe = sanitize_db_filename(&key);
                 for ext in ["db", "db-wal", "db-shm"] {
                     let p = dir.join(format!("{safe}.{ext}"));
+                    if ext == "db" {
+                        crate::aes_vfs::unregister_encrypted_db_path(&p);
+                    }
                     let _ = fs::remove_file(p);
                 }
                 if let Ok(entries) = fs::read_dir(dir) {
@@ -533,6 +743,7 @@ impl Instance {
                         if let Some(fname) = entry.file_name().to_str()
                             && fname.starts_with(&fg_prefix)
                         {
+                            crate::aes_vfs::unregister_encrypted_db_path(&entry.path());
                             let _ = fs::remove_file(entry.path());
                         }
                     }
@@ -666,7 +877,21 @@ impl Instance {
             }
         }
         if !already {
-            if let Ok(shard_conn) = Connection::open(&path) {
+            let main_encrypted = self.is_user_db_marked_tde(db_name).unwrap_or(false);
+            if main_encrypted
+                && let Some(mk) = self.tde_master_key()
+            {
+                let aes_key = crate::tde::derive_key_256(&mk);
+                crate::aes_vfs::ensure_aes_vfs_registered();
+                crate::aes_vfs::register_encrypted_db_path(&path, aes_key);
+                if let Ok(shard_conn) = Connection::open_with_flags_and_vfs(
+                    &path,
+                    OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
+                    crate::aes_vfs::AES_VFS_NAME,
+                ) {
+                    let _ = shard_conn.execute_batch("PRAGMA journal_mode = WAL;");
+                }
+            } else if let Ok(shard_conn) = Connection::open(&path) {
                 let _ = shard_conn.execute_batch("PRAGMA journal_mode = WAL;");
             }
             let escaped = path.to_string_lossy().replace('\'', "''");

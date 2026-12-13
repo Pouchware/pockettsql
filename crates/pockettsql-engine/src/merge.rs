@@ -354,12 +354,7 @@ fn execute_merge_inner(
         } else {
             let columns = cols_spec
                 .into_iter()
-                .map(|(name, sql_type)| ColumnMeta {
-                    name,
-                    sql_type,
-                    nullable: true,
-                    is_identity: false,
-                })
+                .map(|(name, sql_type)| ColumnMeta::new(name, sql_type, true, false))
                 .collect();
             outputs.push(ExecOutput::ResultSet(ResultSet {
                 columns,

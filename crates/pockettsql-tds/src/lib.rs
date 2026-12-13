@@ -1,5 +1,6 @@
 pub mod bulk;
 pub mod conn;
+pub mod fedauth;
 pub mod login7;
 pub mod packet;
 pub mod prelogin;
@@ -9,9 +10,10 @@ pub mod tls;
 pub mod tokens;
 
 pub use conn::{
-    ConnectionLimits, FedAuthConfig, LoginRateLimiter, TlsPolicy, handle_connection,
+    ConnectionLimits, LoginRateLimiter, TlsPolicy, handle_connection,
     handle_connection_with_limits,
 };
+pub use fedauth::FedAuthConfig;
 pub use packet::{DEFAULT_MAX_TDS_MESSAGE_BYTES, PacketHeader, PacketType, read_tds_message_limited};
 pub use tls::{generate_self_signed_tls_config, load_tls_config_from_pem};
 
@@ -70,21 +72,16 @@ mod tests {
     #[test]
     fn colmetadata_and_row_encoding_smoke() {
         let cols = vec![
-            ColumnMeta {
-                name: "Id".into(),
-                sql_type: SqlType::Int,
-                nullable: false,
-                is_identity: true,
-            },
-            ColumnMeta {
-                name: "Bal".into(),
-                sql_type: SqlType::Decimal {
+            ColumnMeta::new("Id", SqlType::Int, false, true),
+            ColumnMeta::new(
+                "Bal",
+                SqlType::Decimal {
                     precision: 18,
                     scale: 2,
                 },
-                nullable: false,
-                is_identity: false,
-            },
+                false,
+                false,
+            ),
         ];
         let mut buf = Vec::new();
         encode_colmetadata(&mut buf, &cols);
@@ -148,7 +145,7 @@ mod tests {
         buf.push(0xFD);
         buf.extend_from_slice(&[0u8; 12]);
 
-        let (names, rows) = parse_bulk_load_payload(&buf).unwrap();
+        let (names, rows) = parse_bulk_load_payload(&buf, false).unwrap();
         assert_eq!(names, vec!["Id", "T"]);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0][0], SqlValue::Int(7));

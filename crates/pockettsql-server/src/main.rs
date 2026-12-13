@@ -137,6 +137,15 @@ struct Cli {
 
     #[arg(long)]
     fedauth_rsa_pub_pem: Option<PathBuf>,
+
+    #[arg(long)]
+    fedauth_jwks_url: Option<String>,
+
+    #[arg(long)]
+    fedauth_spn: Option<String>,
+
+    #[arg(long)]
+    fedauth_sts_url: Option<String>,
 }
 
 struct JsonVisitor(serde_json::Map<String, serde_json::Value>);
@@ -332,6 +341,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .or_else(|| std::env::var("MSSQL_TDE_MASTER_KEY").ok()),
             fedauth: if cli.fedauth_hs256_secret.is_some()
                 || cli.fedauth_rsa_pub_pem.is_some()
+                || cli.fedauth_jwks_url.is_some()
                 || cli.fedauth_issuer.is_some()
                 || cli.fedauth_audience.is_some()
             {
@@ -344,6 +354,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     audience: cli.fedauth_audience,
                     hs256_secret: cli.fedauth_hs256_secret,
                     rsa_pub_pem: rsa_pem,
+                    jwks_url: cli.fedauth_jwks_url,
+                    spn: cli.fedauth_spn,
+                    sts_url: cli.fedauth_sts_url,
+                    ..Default::default()
                 })
             } else {
                 None

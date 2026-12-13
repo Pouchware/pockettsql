@@ -8,6 +8,7 @@ pub struct Login7Request {
     pub feature_ext: bool,
     pub column_encryption: bool,
     pub fedauth_token: Option<String>,
+    pub fedauth_two_step: bool,
 }
 
 pub fn parse_login7(payload: &[u8]) -> std::io::Result<Login7Request> {
@@ -31,11 +32,12 @@ pub fn parse_login7(payload: &[u8]) -> std::io::Result<Login7Request> {
     let app_name = read_utf16_pair(payload, 48);
     let database = read_utf16_pair(payload, 68);
 
-    let (column_encryption, fedauth_token) = if feature_ext && payload.len() >= 90 {
-        parse_feature_ext(payload)
-    } else {
-        (false, None)
-    };
+    let (column_encryption, fedauth_token, fedauth_two_step) =
+        if feature_ext && payload.len() >= 90 {
+            parse_feature_ext(payload)
+        } else {
+            (false, None, false)
+        };
 
     Ok(Login7Request {
         packet_size,
@@ -46,27 +48,35 @@ pub fn parse_login7(payload: &[u8]) -> std::io::Result<Login7Request> {
         feature_ext,
         column_encryption,
         fedauth_token,
+        fedauth_two_step,
     })
 }
 
-fn parse_feature_ext(payload: &[u8]) -> (bool, Option<String>) {
-    let ib_ext = u16::from_le_bytes([payload[86], payload[87]]) as usize;
-    let cb_ext = u16::from_le_bytes([payload[88], payload[89]]) as usize;
-    if ib_ext == 0 || cb_ext == 0 || ib_ext >= payload.len() {
-        return (false, None);
-    }
-    let mut pos = if cb_ext == 4 && ib_ext + 4 <= payload.len() {
-        u32::from_le_bytes([
-            payload[ib_ext],
-            payload[ib_ext + 1],
-            payload[ib_ext + 2],
-            payload[ib_ext + 3],
-        ]) as usize
-    } else {
-        ib_ext
+fn parse_feature_ext(payload: &[u8]) -> (bool, Option<String>, bool) {
+    // MS-TDS 2.2.6.4 LOGIN7 puts ibExtension/cbExtension at bytes 56..60.
+    // Keep fallback at 86..90 for legacy raw-byte test helpers.
+    let read_ext_ptr = |off: usize| -> Option<usize> {
+        if off + 4 > payload.len() {
+            return None;
+        }
+        let ib = u16::from_le_bytes([payload[off], payload[off + 1]]) as usize;
+        let cb = u16::from_le_bytes([payload[off + 2], payload[off + 3]]) as usize;
+        if ib == 0 || cb == 0 || ib >= payload.len() {
+            return None;
+        }
+        Some(if cb == 4 && ib + 4 <= payload.len() {
+            u32::from_le_bytes([payload[ib], payload[ib + 1], payload[ib + 2], payload[ib + 3]])
+                as usize
+        } else {
+            ib
+        })
+    };
+    let Some(mut pos) = read_ext_ptr(56).or_else(|| read_ext_ptr(86)) else {
+        return (false, None, false);
     };
     let mut column_encryption = false;
     let mut fedauth_token = None;
+    let mut fedauth_two_step = false;
     while pos < payload.len() {
         let feat_id = payload[pos];
         pos += 1;
@@ -93,29 +103,37 @@ fn parse_feature_ext(payload: &[u8]) -> (bool, Option<String>) {
                 column_encryption = true;
             }
             0x02 => {
-                // FEDAUTH FeatureExt: bOptions(1) + cbToken(4 LE) + SecurityToken bytes.
-                if feat_data.len() >= 5 {
-                    let cb_tok = u32::from_le_bytes([
-                        feat_data[1],
-                        feat_data[2],
-                        feat_data[3],
-                        feat_data[4],
-                    ]) as usize;
-                    let raw = &feat_data[5..5 + cb_tok.min(feat_data.len() - 5)];
-                    let tok = if raw.len() >= 2 && raw.len().is_multiple_of(2) && raw[1] == 0 {
-                        decode_utf16le(raw)
-                    } else {
-                        String::from_utf8_lossy(raw).into_owned()
-                    };
-                    if !tok.is_empty() {
-                        fedauth_token = Some(tok);
+                if !feat_data.is_empty() {
+                    let b_opts = feat_data[0];
+                    if feat_data.len() >= 5 {
+                        let cb_tok = u32::from_le_bytes([
+                            feat_data[1],
+                            feat_data[2],
+                            feat_data[3],
+                            feat_data[4],
+                        ]) as usize;
+                        if cb_tok > 0 {
+                            let raw = &feat_data[5..5 + cb_tok.min(feat_data.len() - 5)];
+                            let tok = if raw.len() >= 2 && raw.len().is_multiple_of(2) && raw[1] == 0
+                            {
+                                decode_utf16le(raw)
+                            } else {
+                                String::from_utf8_lossy(raw).into_owned()
+                            };
+                            if !tok.is_empty() {
+                                fedauth_token = Some(tok);
+                            }
+                        }
+                    }
+                    if fedauth_token.is_none() && (b_opts == 0x01 || (b_opts & 0x06) == 0x04 || feat_data.len() == 1) {
+                        fedauth_two_step = true;
                     }
                 }
             }
             _ => {}
         }
     }
-    (column_encryption, fedauth_token)
+    (column_encryption, fedauth_token, fedauth_two_step)
 }
 
 fn read_utf16_pair(payload: &[u8], pair_offset: usize) -> String {

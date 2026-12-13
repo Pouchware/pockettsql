@@ -14,7 +14,7 @@ pub use collation::{
 pub use decimal::SqlDecimal;
 pub use error::SqlError;
 pub use guid::{guid_from_bytes_le, guid_to_bytes_le, parse_guid_str, format_guid_upper};
-pub use result::{ColumnMeta, ExecOutput, ResultSet};
+pub use result::{ColumnCryptoMeta, ColumnMeta, ExecOutput, ResultSet};
 pub use types::SqlType;
 pub use value::SqlValue;
 pub use version::SqlServerVersion;

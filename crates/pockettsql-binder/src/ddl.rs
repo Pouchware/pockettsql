@@ -786,7 +786,9 @@ fn build_column_sql_with_scope_named(
         return Ok((parts.join(" "), col.sql_type.clone()));
     }
 
-    if let Some(col_raw) = &col.collation
+    if col.encrypted_with.is_some() {
+        parts.push("BLOB".into());
+    } else if let Some(col_raw) = &col.collation
         && col.sql_type.is_string()
     {
         let canon = canonical_collation_name(col_raw).ok_or_else(|| {

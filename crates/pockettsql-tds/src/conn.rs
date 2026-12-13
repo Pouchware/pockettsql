@@ -11,21 +11,22 @@ use tokio::net::TcpStream;
 use tracing::{debug, warn};
 
 use crate::bulk::parse_bulk_load_payload;
+use crate::fedauth::{FedAuthConfig, validate_fedauth_jwt_async};
 use crate::login7::{decode_utf16le, parse_login7};
 use crate::packet::{
     DEFAULT_MAX_TDS_MESSAGE_BYTES, PacketHeader, PacketType, TdsStreamWriter,
     read_tds_message_limited, skip_all_headers, write_tds_message,
 };
 use crate::prelogin::{
-    ENCRYPT_ON, build_prelogin_response, negotiate_encryption_with_policy, parse_prelogin,
+    ENCRYPT_ON, build_prelogin_response_with, negotiate_encryption_with_policy, parse_prelogin,
 };
 use crate::rpc::parse_rpc;
 use crate::smp::{SMP_ACK, SMP_DATA, SMP_FIN, SMP_SYN, SmpHeader, read_smp_frame, write_smp_frame};
 use crate::tls::TdsStream;
 use crate::tokens::{
-    encode_colmetadata, encode_done, encode_envchange_bytes, encode_envchange_str, encode_error,
-    encode_featureextack_with, encode_info, encode_loginack_with_version, encode_return_status,
-    encode_return_value, encode_row,
+    encode_colmetadata_ext, encode_done, encode_envchange_bytes, encode_envchange_str, encode_error,
+    encode_featureextack_with, encode_fedauthinfo, encode_info, encode_loginack_with_version,
+    encode_return_status, encode_return_value, encode_row,
 };
 
 const DEFAULT_COLLATION_BYTES: [u8; 5] = [0x09, 0x04, 0xD0, 0x00, 0x34];
@@ -85,81 +86,6 @@ impl LoginRateLimiter {
     }
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct FedAuthConfig {
-    pub issuer: Option<String>,
-    pub audience: Option<String>,
-    pub hs256_secret: Option<String>,
-    pub rsa_pub_pem: Option<String>,
-}
-
-#[derive(Debug, serde::Deserialize)]
-struct FedAuthClaims {
-    sub: Option<String>,
-    upn: Option<String>,
-    preferred_username: Option<String>,
-}
-
-fn validate_fedauth_jwt(
-    token: &str,
-    cfg_opt: Option<&FedAuthConfig>,
-    req_user: &str,
-) -> Result<String, pockettsql_types::SqlError> {
-    let fail = |reason: &str| {
-        pockettsql_types::SqlError::new(
-            18456,
-            14,
-            1,
-            format!("Login failed for user '{req_user}'. Federated authentication error: {reason}"),
-        )
-    };
-    let Some(cfg) = cfg_opt else {
-        return Err(fail("FEDAUTH is not configured on this server."));
-    };
-    let header = jsonwebtoken::decode_header(token)
-        .map_err(|_| fail("Malformed JWT header."))?;
-    let key = match header.alg {
-        jsonwebtoken::Algorithm::HS256 => {
-            let sec = cfg
-                .hs256_secret
-                .as_deref()
-                .ok_or_else(|| fail("HS256 secret is not configured."))?;
-            jsonwebtoken::DecodingKey::from_secret(sec.as_bytes())
-        }
-        jsonwebtoken::Algorithm::RS256 => {
-            let pem = cfg
-                .rsa_pub_pem
-                .as_deref()
-                .ok_or_else(|| fail("RS256 public key PEM is not configured."))?;
-            jsonwebtoken::DecodingKey::from_rsa_pem(pem.as_bytes())
-                .map_err(|_| fail("Invalid configured RSA public key."))?
-        }
-        _ => return Err(fail("Unsupported JWT signing algorithm.")),
-    };
-    let mut val = jsonwebtoken::Validation::new(header.alg);
-    val.leeway = 5;
-    val.validate_exp = true;
-    val.required_spec_claims.insert("exp".into());
-    if let Some(iss) = cfg.issuer.as_deref().filter(|s| !s.is_empty()) {
-        val.set_issuer(&[iss]);
-    }
-    if let Some(aud) = cfg.audience.as_deref().filter(|s| !s.is_empty()) {
-        val.set_audience(&[aud]);
-    } else {
-        val.validate_aud = false;
-    }
-    let decoded = jsonwebtoken::decode::<FedAuthClaims>(token, &key, &val)
-        .map_err(|e| fail(&format!("Invalid or expired token ({e}).")))?;
-    let user = decoded
-        .claims
-        .upn
-        .or(decoded.claims.preferred_username)
-        .or(decoded.claims.sub)
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "fedauth_user".into());
-    Ok(user)
-}
-
 #[derive(Debug, Clone)]
 pub struct ConnectionLimits {
     pub tls_policy: TlsPolicy,
@@ -204,6 +130,7 @@ enum RunOutcome {
     Disconnected,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_interruptible<W, F>(
     sess: Session,
     pkt_rx: &mut tokio::sync::mpsc::Receiver<TdsMsgResult>,
@@ -211,6 +138,7 @@ async fn run_interruptible<W, F>(
     max_packet_size: usize,
     query_timeout: Option<Duration>,
     metrics: &Arc<pockettsql_engine::EngineMetrics>,
+    client_ce: bool,
     work: F,
 ) -> std::io::Result<Option<Session>>
 where
@@ -268,7 +196,7 @@ where
 
     match outcome {
         RunOutcome::Done(s, TdsWorkOutcome::Outputs { outputs, is_rpc }) => {
-            write_outputs_streamed(wh, spid, max_packet_size, &outputs, is_rpc).await?;
+            write_outputs_streamed(wh, spid, max_packet_size, &outputs, is_rpc, client_ce).await?;
             Ok(Some(s))
         }
         RunOutcome::Done(s, TdsWorkOutcome::Raw(bytes)) => {
@@ -369,6 +297,7 @@ pub async fn handle_connection_with_limits(
         };
         let mut max_packet_size = 4096usize;
         let mut mars_enabled = false;
+        let mut prelogin_fedauth = false;
         let require_tls = matches!(
             limits.tls_policy,
             TlsPolicy::RequireTls | TlsPolicy::RequireTds8
@@ -393,14 +322,16 @@ pub async fn handle_connection_with_limits(
                     )
                 };
                 mars_enabled = req.mars;
+                prelogin_fedauth = req.fedauth_required && limits.fedauth.is_some();
                 debug!(
                     client_enc = req.encryption,
                     server_enc = enc,
                     mars = mars_enabled,
+                    fedauth = prelogin_fedauth,
                     tds8 = is_tds8,
                     "TDS PRELOGIN"
                 );
-                let resp = build_prelogin_response(enc, mars_enabled);
+                let resp = build_prelogin_response_with(enc, mars_enabled, prelogin_fedauth);
                 write_tds_message(&mut stream, PacketType::TabularResult, 0, max_packet_size, &resp)
                     .await?;
                 if (enc == ENCRYPT_ON || enc == crate::prelogin::ENCRYPT_REQ) && !is_tds8 {
@@ -446,6 +377,7 @@ pub async fn handle_connection_with_limits(
         }
 
         let req = parse_login7(&login_payload)?;
+        let client_ce = req.column_encryption;
         // Negotiate max packet size to 4096 so multi-packet TDS responses fit cleanly within TLS records.
         max_packet_size = req.packet_size.clamp(512, 4096);
         let db_req = if req.database.is_empty() {
@@ -493,8 +425,42 @@ pub async fn handle_connection_with_limits(
         }
 
         let mut fedauth_used = false;
-        let auth_res = if let Some(tok) = req.fedauth_token.as_deref() {
-            match validate_fedauth_jwt(tok, limits.fedauth.as_deref(), &req.username) {
+        let inline_tok = if let Some(tok) = req.fedauth_token.clone() {
+            Some(tok)
+        } else if req.fedauth_two_step || prelogin_fedauth {
+            let cfg_ref = limits.fedauth.as_deref();
+            let spn = cfg_ref
+                .and_then(|c| c.spn.as_deref())
+                .unwrap_or("https://database.windows.net/");
+            let sts = cfg_ref
+                .and_then(|c| c.sts_url.as_deref())
+                .unwrap_or("https://login.microsoftonline.com/common");
+            let mut info_buf = Vec::new();
+            encode_fedauthinfo(&mut info_buf, spn, sts);
+            write_tds_message(
+                &mut stream,
+                PacketType::TabularResult,
+                0,
+                max_packet_size,
+                &info_buf,
+            )
+            .await?;
+
+            let Some((fa_type, _fa_st, fa_payload)) =
+                read_tds_message_limited(&mut stream, limits.max_message_bytes).await?
+            else {
+                return Ok(None);
+            };
+            if fa_type != PacketType::FedAuthToken {
+                return Ok(None);
+            }
+            Some(parse_fedauth_token_packet(&fa_payload))
+        } else {
+            None
+        };
+
+        let auth_res = if let Some(tok) = inline_tok.as_deref() {
+            match validate_fedauth_jwt_async(tok, limits.fedauth.as_deref(), &req.username).await {
                 Ok(jwt_user) => {
                     fedauth_used = true;
                     engine.open_session(db_req, &jwt_user)
@@ -589,11 +555,11 @@ pub async fn handle_connection_with_limits(
                 return Ok(None);
             }
         };
-        Ok(Some((stream, session, max_packet_size, mars_enabled)))
+        Ok(Some((stream, session, max_packet_size, mars_enabled, client_ce)))
     })
     .await;
 
-    let Some((stream, mut session, max_packet_size, mars_enabled)) = (match handshake_res {
+    let Some((stream, mut session, max_packet_size, mars_enabled, client_ce)) = (match handshake_res {
         Ok(res) => res?,
         Err(_) => {
             return Err(std::io::Error::new(
@@ -606,7 +572,7 @@ pub async fn handle_connection_with_limits(
     };
 
     if mars_enabled {
-        return handle_mars_connection(stream, session, max_packet_size).await;
+        return handle_mars_connection(stream, session, max_packet_size, client_ce).await;
     }
 
     let (mut rh, mut wh) = tokio::io::split(stream);
@@ -656,7 +622,8 @@ pub async fn handle_connection_with_limits(
                     max_packet_size,
                     limits.query_timeout,
                     &metrics_ref,
-                    move |s| execute_tds_request_outcome(s, pkt_type, pkt_status, payload),
+                    client_ce,
+                    move |s| execute_tds_request_outcome(s, pkt_type, pkt_status, payload, client_ce),
                 )
                 .await?
                 {
@@ -665,7 +632,7 @@ pub async fn handle_connection_with_limits(
                 };
             }
             PacketType::TransactionManager | PacketType::Attention => {
-                let resp = execute_tds_request(&mut session, pkt_type, pkt_status, payload);
+                let resp = execute_tds_request(&mut session, pkt_type, pkt_status, payload, client_ce);
                 write_tds_message(
                     &mut wh,
                     PacketType::TabularResult,
@@ -691,11 +658,14 @@ fn execute_tds_request_outcome(
     pkt_type: PacketType,
     pkt_status: u8,
     payload: Vec<u8>,
+    client_ce: bool,
 ) -> TdsWorkOutcome {
     match pkt_type {
         PacketType::SqlBatch => {
             if (pkt_status & 0x18) != 0 {
-                return TdsWorkOutcome::Raw(execute_tds_request(s, pkt_type, pkt_status, payload));
+                return TdsWorkOutcome::Raw(execute_tds_request(
+                    s, pkt_type, pkt_status, payload, client_ce,
+                ));
             }
             let body = skip_all_headers(&payload);
             let sql = decode_utf16le(body);
@@ -715,7 +685,9 @@ fn execute_tds_request_outcome(
         }
         PacketType::Rpc => {
             if (pkt_status & 0x18) != 0 {
-                return TdsWorkOutcome::Raw(execute_tds_request(s, pkt_type, pkt_status, payload));
+                return TdsWorkOutcome::Raw(execute_tds_request(
+                    s, pkt_type, pkt_status, payload, client_ce,
+                ));
             }
             let body = skip_all_headers(&payload);
             match parse_rpc(body) {
@@ -742,7 +714,7 @@ fn execute_tds_request_outcome(
                 }
             }
         }
-        _ => TdsWorkOutcome::Raw(execute_tds_request(s, pkt_type, pkt_status, payload)),
+        _ => TdsWorkOutcome::Raw(execute_tds_request(s, pkt_type, pkt_status, payload, client_ce)),
     }
 }
 
@@ -752,6 +724,7 @@ async fn write_outputs_streamed<W: tokio::io::AsyncWrite + Unpin>(
     max_packet_size: usize,
     outputs: &[ExecOutput],
     is_rpc: bool,
+    client_ce: bool,
 ) -> std::io::Result<()> {
     let mut sw = TdsStreamWriter::new(writer, PacketType::TabularResult, spid, max_packet_size);
     let mut any_done = false;
@@ -766,7 +739,7 @@ async fn write_outputs_streamed<W: tokio::io::AsyncWrite + Unpin>(
             .any(|o| !matches!(o, ExecOutput::ReturnValue { .. }));
         match out {
             ExecOutput::ResultSet(rs) => {
-                encode_colmetadata(sw.buffer_mut(), &rs.columns);
+                encode_colmetadata_ext(sw.buffer_mut(), &rs.columns, client_ce);
                 sw.flush_full_packets().await?;
                 for row in &rs.rows {
                     encode_row(sw.buffer_mut(), &rs.columns, row);
@@ -866,6 +839,7 @@ fn execute_tds_request(
     pkt_type: PacketType,
     pkt_status: u8,
     payload: Vec<u8>,
+    client_ce: bool,
 ) -> Vec<u8> {
     let mut resp = Vec::new();
     match pkt_type {
@@ -880,7 +854,7 @@ fn execute_tds_request(
             let sql = decode_utf16le(body);
             debug!(spid = s.session_id, sql = %sql, "TDS SQL_BATCH");
             match s.execute_batch(&sql) {
-                Ok(outputs) => encode_outputs(&mut resp, &outputs, false),
+                Ok(outputs) => encode_outputs(&mut resp, &outputs, false, client_ce),
                 Err(err) => {
                     encode_error(&mut resp, &err);
                     encode_done(&mut resp, 0xFD, 0x0002, 0x0000, 0);
@@ -899,7 +873,7 @@ fn execute_tds_request(
                 Ok(call) => {
                     debug!(spid = s.session_id, proc_name = %call.proc_name, proc_id = ?call.proc_id, "TDS RPC");
                     match s.execute_rpc(call) {
-                        Ok(outputs) => encode_outputs(&mut resp, &outputs, true),
+                        Ok(outputs) => encode_outputs(&mut resp, &outputs, true, client_ce),
                         Err(err) => {
                             encode_error(&mut resp, &err);
                             encode_done(&mut resp, 0xFE, 0x0002, 0x00E0, 0);
@@ -912,7 +886,7 @@ fn execute_tds_request(
                 }
             }
         }
-        PacketType::BulkLoad => match parse_bulk_load_payload(&payload) {
+        PacketType::BulkLoad => match parse_bulk_load_payload(&payload, client_ce) {
             Ok((cols, rows)) => match s.execute_bulk_rows(&cols, rows) {
                 Ok(count) => {
                     encode_done(&mut resp, 0xFD, 0x0010, 0x00F0, count);
@@ -1050,6 +1024,7 @@ async fn handle_mars_connection(
     mut stream: TdsStream,
     session: Session,
     max_packet_size: usize,
+    client_ce: bool,
 ) -> std::io::Result<()> {
     let mut session = Some(session);
     let mut sids: HashMap<u16, MarsSidState> = HashMap::new();
@@ -1155,7 +1130,8 @@ async fn handle_mars_connection(
                 let spid = sess.session_id as u16;
                 let (next_sess, resp_bytes) = tokio::task::spawn_blocking(move || {
                     let mut s = sess;
-                    let bytes = execute_tds_request(&mut s, pkt_type, pkt_status, tds_payload);
+                    let bytes =
+                        execute_tds_request(&mut s, pkt_type, pkt_status, tds_payload, client_ce);
                     (s, bytes)
                 })
                 .await
@@ -1193,7 +1169,7 @@ async fn handle_mars_connection(
     Ok(())
 }
 
-fn encode_outputs(buf: &mut Vec<u8>, outputs: &[ExecOutput], is_rpc: bool) {
+fn encode_outputs(buf: &mut Vec<u8>, outputs: &[ExecOutput], is_rpc: bool, client_ce: bool) {
     let mut any_done = false;
     // Inside an RPC, individual statement results terminate with DONEINPROC (0xFF)
     // and the overall RPC terminates with DONEPROC (0xFE). Drivers such as tedious/node-mssql
@@ -1210,7 +1186,7 @@ fn encode_outputs(buf: &mut Vec<u8>, outputs: &[ExecOutput], is_rpc: bool) {
             .any(|o| !matches!(o, ExecOutput::ReturnValue { .. }));
         match out {
             ExecOutput::ResultSet(rs) => {
-                encode_colmetadata(buf, &rs.columns);
+                encode_colmetadata_ext(buf, &rs.columns, client_ce);
                 for row in &rs.rows {
                     encode_row(buf, &rs.columns, row);
                 }
@@ -1284,5 +1260,18 @@ fn encode_outputs(buf: &mut Vec<u8>, outputs: &[ExecOutput], is_rpc: bool) {
         encode_done(buf, 0xFE, 0x0000, 0x00E0, 0);
     } else if !any_done {
         encode_done(buf, 0xFD, 0x0000, 0x0000, 0);
+    }
+}
+
+fn parse_fedauth_token_packet(payload: &[u8]) -> String {
+    if payload.len() < 8 {
+        return String::new();
+    }
+    let cb_tok = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]) as usize;
+    let raw = &payload[8..8 + cb_tok.min(payload.len() - 8)];
+    if raw.len() >= 2 && raw.len().is_multiple_of(2) && raw[1] == 0 {
+        decode_utf16le(raw)
+    } else {
+        String::from_utf8_lossy(raw).into_owned()
     }
 }

@@ -639,9 +639,11 @@ dependencies = [
 name = "pockettsql-catalog"
 version = "0.1.0"
 dependencies = [
+ "aes",
  "aes-gcm",
  "argon2",
  "chrono",
+ "ctr",
  "pockettsql-types",
  "parking_lot",
  "regex",
@@ -712,6 +714,7 @@ dependencies = [
  "rcgen",
  "rustls",
  "serde",
+ "serde_json",
  "tokio",
  "tokio-rustls",
  "tracing",

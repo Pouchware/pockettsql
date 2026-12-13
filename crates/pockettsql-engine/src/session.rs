@@ -23,7 +23,9 @@ use pockettsql_parser::{
     SelectStmt, SetExpr, Stmt, TableConstraint, TableFactor, TriggerEvent, UpdateStmt, parse_batch,
     parse_batches,
 };
-use pockettsql_types::{ColumnMeta, ExecOutput, ResultSet, SqlDecimal, SqlError, SqlType, SqlValue};
+use pockettsql_types::{
+    ColumnCryptoMeta, ColumnMeta, ExecOutput, ResultSet, SqlDecimal, SqlError, SqlType, SqlValue,
+};
 use parking_lot::{Mutex, RwLock};
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -833,6 +835,11 @@ impl Session {
                 "SP_DESCRIBE_UNDECLARED_PARAMETERS" | "SYS.SP_DESCRIBE_UNDECLARED_PARAMETERS" => {
                     self.run_sp_describe_undeclared_parameters(&call.params, &mut outputs)?;
                 }
+                "SP_DESCRIBE_PARAMETER_ENCRYPTION"
+                | "DBO.SP_DESCRIBE_PARAMETER_ENCRYPTION"
+                | "SYS.SP_DESCRIBE_PARAMETER_ENCRYPTION" => {
+                    self.run_sp_describe_parameter_encryption(&call.params, &mut outputs)?;
+                }
                 "SP_DESCRIBE_FIRST_RESULT_SET" | "SYS.SP_DESCRIBE_FIRST_RESULT_SET" => {
                     self.run_sp_describe_first_result_set(&call.params, &mut outputs)?;
                 }
@@ -1112,24 +1119,24 @@ impl Session {
                 if let Some(fj) = &sel.for_json {
                     let json_str = format_resultset_as_json(&rs, fj);
                     rs = ResultSet {
-                        columns: vec![ColumnMeta {
-                            name: "JSON_F52E2B61-18A1-11d1-B105-00805F49916B".into(),
-                            sql_type: SqlType::NVarChar(None),
-                            nullable: true,
-                            is_identity: false,
-                        }],
+                        columns: vec![ColumnMeta::new(
+                            "JSON_F52E2B61-18A1-11d1-B105-00805F49916B",
+                            SqlType::NVarChar(None),
+                            true,
+                            false,
+                        )],
                         rows: vec![vec![SqlValue::String(json_str)]],
                     };
                     self.rowcount = 1;
                 } else if let Some(fx) = &sel.for_xml {
                     let xml_str = format_resultset_as_xml(&rs, fx);
                     rs = ResultSet {
-                        columns: vec![ColumnMeta {
-                            name: "XML_F52E2B61-18A1-11d1-B105-00805F49916B".into(),
-                            sql_type: SqlType::Xml,
-                            nullable: true,
-                            is_identity: false,
-                        }],
+                        columns: vec![ColumnMeta::new(
+                            "XML_F52E2B61-18A1-11d1-B105-00805F49916B",
+                            SqlType::Xml,
+                            true,
+                            false,
+                        )],
                         rows: vec![vec![SqlValue::String(xml_str)]],
                     };
                     self.rowcount = 1;
@@ -1293,9 +1300,13 @@ impl Session {
                     if target_db.eq_ignore_ascii_case(&self.current_db()) {
                         pockettsql_catalog::set_database_change_tracking(&self.conn, *ct_enabled)?;
                     } else {
+                        let helper_rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(
+                            target_db.as_str(),
+                            &self.runtime.read().login_name,
+                        )));
                         let (_, target_conn) = self
                             .instance
-                            .open_database_connection(&target_db, Arc::clone(&self.runtime))?;
+                            .open_database_connection(&target_db, helper_rt)?;
                         pockettsql_catalog::set_database_change_tracking(&target_conn, *ct_enabled)?;
                     }
                 }
@@ -1304,8 +1315,12 @@ impl Session {
                     let master_conn = if target_db.eq_ignore_ascii_case("master") {
                         None
                     } else {
+                        let helper_rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(
+                            "master",
+                            &self.runtime.read().login_name,
+                        )));
                         self.instance
-                            .open_database_connection("master", Arc::clone(&self.runtime))
+                            .open_database_connection("master", helper_rt)
                             .ok()
                             .map(|(_, c)| c)
                     };
@@ -1316,16 +1331,41 @@ impl Session {
                             &target_db,
                             *enc_on,
                         )?;
-                    } else {
-                        let (_, target_conn) = self
+                        drop(master_conn);
+                        // Detach current handle from target_db before live page-level encryption transform.
+                        let helper_rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(
+                            "master",
+                            &self.runtime.read().login_name,
+                        )));
+                        let (_, tmp_master) = self
+                            .instance
+                            .open_database_connection("master", helper_rt)?;
+                        self.conn = tmp_master;
+                        self.instance
+                            .set_live_database_encryption(&target_db, *enc_on)?;
+                        let (_, reopened) = self
                             .instance
                             .open_database_connection(&target_db, Arc::clone(&self.runtime))?;
-                        pockettsql_catalog::tde::set_database_encryption(
-                            &target_conn,
-                            master_conn.as_ref(),
-                            &target_db,
-                            *enc_on,
-                        )?;
+                        self.conn = reopened;
+                    } else {
+                        {
+                            let helper_rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(
+                                target_db.as_str(),
+                                &self.runtime.read().login_name,
+                            )));
+                            let (_, target_conn) = self
+                                .instance
+                                .open_database_connection(&target_db, helper_rt)?;
+                            pockettsql_catalog::tde::set_database_encryption(
+                                &target_conn,
+                                master_conn.as_ref(),
+                                &target_db,
+                                *enc_on,
+                            )?;
+                        }
+                        drop(master_conn);
+                        self.instance
+                            .set_live_database_encryption(&target_db, *enc_on)?;
                     }
                 }
                 outputs.push(ExecOutput::RowCount {
@@ -1358,8 +1398,12 @@ impl Session {
                 let master_conn = if db_now.eq_ignore_ascii_case("master") {
                     None
                 } else {
+                    let helper_rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(
+                        "master",
+                        &self.runtime.read().login_name,
+                    )));
                     self.instance
-                        .open_database_connection("master", Arc::clone(&self.runtime))
+                        .open_database_connection("master", helper_rt)
                         .ok()
                         .map(|(_, c)| c)
                 };
@@ -1378,8 +1422,12 @@ impl Session {
                 let master_conn = if db_now.eq_ignore_ascii_case("master") {
                     None
                 } else {
+                    let helper_rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(
+                        "master",
+                        &self.runtime.read().login_name,
+                    )));
                     self.instance
-                        .open_database_connection("master", Arc::clone(&self.runtime))
+                        .open_database_connection("master", helper_rt)
                         .ok()
                         .map(|(_, c)| c)
                 };
@@ -2654,7 +2702,12 @@ impl Session {
             let mut vals = Vec::with_capacity(bound.columns.len());
             for (idx, col) in bound.columns.iter().enumerate() {
                 let raw = row.get_ref(idx).map_err(|e| self.map_sqlite_err(e))?;
-                vals.push(sqlite_value_to_sql_value(raw, &col.sql_type)?);
+                let extract_ty = if col.crypto_meta.is_some() {
+                    &SqlType::VarBinary(Some(8000))
+                } else {
+                    &col.sql_type
+                };
+                vals.push(sqlite_value_to_sql_value(raw, extract_ty)?);
             }
             rows.push(vals);
         }
@@ -2690,7 +2743,12 @@ impl Session {
                 let mut vals = Vec::with_capacity(bound.output_columns.len());
                 for (idx, col) in bound.output_columns.iter().enumerate() {
                     let raw = row.get_ref(idx).map_err(|e| self.map_sqlite_err(e))?;
-                    vals.push(sqlite_value_to_sql_value(raw, &col.sql_type)?);
+                    let extract_ty = if col.crypto_meta.is_some() {
+                        &SqlType::VarBinary(Some(8000))
+                    } else {
+                        &col.sql_type
+                    };
+                    vals.push(sqlite_value_to_sql_value(raw, extract_ty)?);
                 }
                 rows.push(vals);
             }
@@ -2964,6 +3022,7 @@ impl Session {
                         value: SqlValue::Null,
                         sql_type: SqlType::NVarChar(None),
                         is_output: false,
+                        is_encrypted: false,
                         tvp_type: Some(tm.table_name.clone()),
                         tvp_cols: cols,
                         tvp_rows: Some(rows),
@@ -3087,9 +3146,24 @@ impl Session {
                                 .unwrap_or(false)
                         }).or_else(|| params.get(2 + i));
 
-                        let val = match provided {
-                            Some(p) => coerce_value(p.value.clone(), &d.sql_type)?,
-                            None => SqlValue::Null,
+                        let (var_type, val) = match provided {
+                            Some(p)
+                                if p.is_encrypted
+                                    || (matches!(&p.value, SqlValue::Binary(_))
+                                        && !matches!(
+                                            &d.sql_type,
+                                            SqlType::Binary(_)
+                                                | SqlType::VarBinary(_)
+                                                | SqlType::RowVersion
+                                        )) =>
+                            {
+                                (SqlType::VarBinary(Some(8000)), p.value.clone())
+                            }
+                            Some(p) => (
+                                d.sql_type.clone(),
+                                coerce_value(p.value.clone(), &d.sql_type)?,
+                            ),
+                            None => (d.sql_type.clone(), SqlValue::Null),
                         };
                         if provided.map(|p| p.is_output).unwrap_or(false) {
                             output_names.push((
@@ -3100,12 +3174,12 @@ impl Session {
                         let clean_name = d.name.trim_start_matches('@');
                         decl_inits.push(format!(
                             "DECLARE @{clean_name} {} = {};",
-                            d.sql_type.serialize_spec(),
+                            var_type.serialize_spec(),
                             render_tsql_literal(&val)
                         ));
                         child_vars.insert(
                             d.name.to_ascii_lowercase(),
-                            (d.sql_type.clone(), val),
+                            (var_type, val),
                         );
                     }
                 }
@@ -3609,36 +3683,11 @@ impl Session {
         let found = describe_undeclared_parameters(&tsql)?;
 
         let columns = vec![
-            ColumnMeta {
-                name: "parameter_ordinal".into(),
-                sql_type: SqlType::Int,
-                nullable: false,
-                is_identity: false,
-            },
-            ColumnMeta {
-                name: "name".into(),
-                sql_type: SqlType::NVarChar(Some(128)),
-                nullable: false,
-                is_identity: false,
-            },
-            ColumnMeta {
-                name: "suggested_system_type_id".into(),
-                sql_type: SqlType::Int,
-                nullable: false,
-                is_identity: false,
-            },
-            ColumnMeta {
-                name: "suggested_system_type_name".into(),
-                sql_type: SqlType::NVarChar(Some(256)),
-                nullable: false,
-                is_identity: false,
-            },
-            ColumnMeta {
-                name: "suggested_max_length".into(),
-                sql_type: SqlType::SmallInt,
-                nullable: false,
-                is_identity: false,
-            },
+            ColumnMeta::new("parameter_ordinal", SqlType::Int, false, false),
+            ColumnMeta::new("name", SqlType::NVarChar(Some(128)), false, false),
+            ColumnMeta::new("suggested_system_type_id", SqlType::Int, false, false),
+            ColumnMeta::new("suggested_system_type_name", SqlType::NVarChar(Some(256)), false, false),
+            ColumnMeta::new("suggested_max_length", SqlType::SmallInt, false, false),
         ];
 
         let rows = found
@@ -3657,6 +3706,278 @@ impl Session {
 
         outputs.push(ExecOutput::ResultSet(ResultSet { columns, rows }));
         Ok(())
+    }
+
+    fn run_sp_describe_parameter_encryption(
+        &self,
+        params: &[RpcParam],
+        outputs: &mut Vec<ExecOutput>,
+    ) -> Result<(), SqlError> {
+        let tsql = find_param(params, "tsql", 0)
+            .ok_or_else(|| SqlError::syntax("sp_describe_parameter_encryption requires @tsql.", 1))?
+            .value
+            .to_display_string();
+        let params_decl = find_param(params, "params", 1)
+            .filter(|p| !p.value.is_null())
+            .map(|p| p.value.to_display_string())
+            .unwrap_or_default();
+
+        let mut declared_names: Vec<String> = Vec::new();
+        if !params_decl.trim().is_empty() {
+            for part in split_top_level_param_decls(&params_decl) {
+                let first_tok = part.split_whitespace().next().unwrap_or("");
+                if first_tok.starts_with('@') {
+                    declared_names.push(first_tok.to_string());
+                }
+            }
+        }
+        if declared_names.is_empty()
+            && let Ok(undeclared) = describe_undeclared_parameters(&tsql)
+        {
+            for (pname, _) in undeclared {
+                declared_names.push(pname);
+            }
+        }
+
+        let db_id = pockettsql_catalog::tde::lookup_database_id(&self.conn, &self.current_db());
+        let mut param_crypto: HashMap<String, ColumnCryptoMeta> = HashMap::new();
+        if let Ok(batch) = parse_batch(&tsql) {
+            for st in &batch.statements {
+                self.collect_param_crypto_from_stmt(st, db_id, &mut param_crypto);
+            }
+        }
+
+        let mut cek_list: Vec<ColumnCryptoMeta> = Vec::new();
+        let mut cek_ordinals: HashMap<(u32, u32), i32> = HashMap::new();
+        let mut param_rows = Vec::with_capacity(declared_names.len());
+        for (idx, pname) in declared_names.iter().enumerate() {
+            let key = pname.trim_start_matches('@').to_ascii_lowercase();
+            if let Some(cm) = param_crypto.get(&key) {
+                let ord = *cek_ordinals.entry((cm.database_id, cm.cek_id)).or_insert_with(|| {
+                    let next = cek_list.len() as i32;
+                    cek_list.push(cm.clone());
+                    next
+                });
+                param_rows.push(vec![
+                    SqlValue::Int((idx + 1) as i32),
+                    SqlValue::String(pname.clone()),
+                    SqlValue::TinyInt(2), // AEAD_AES_256_CBC_HMAC_SHA_256
+                    SqlValue::TinyInt(cm.encryption_type),
+                    SqlValue::Int(ord),
+                    SqlValue::TinyInt(1),
+                ]);
+            } else {
+                param_rows.push(vec![
+                    SqlValue::Int((idx + 1) as i32),
+                    SqlValue::String(pname.clone()),
+                    SqlValue::TinyInt(0),
+                    SqlValue::TinyInt(0), // Plaintext
+                    SqlValue::Null,
+                    SqlValue::TinyInt(0),
+                ]);
+            }
+        }
+
+        let cek_cols = vec![
+            ColumnMeta::new("column_encryption_key_ordinal", SqlType::Int, false, false),
+            ColumnMeta::new("database_id", SqlType::Int, false, false),
+            ColumnMeta::new("column_encryption_key_id", SqlType::Int, false, false),
+            ColumnMeta::new("column_encryption_key_version", SqlType::Int, false, false),
+            ColumnMeta::new(
+                "column_encryption_key_metadata_version",
+                SqlType::Binary(8),
+                false,
+                false,
+            ),
+            ColumnMeta::new(
+                "column_encryption_key_encrypted_value",
+                SqlType::VarBinary(Some(8000)),
+                false,
+                false,
+            ),
+            ColumnMeta::new(
+                "column_master_key_store_provider_name",
+                SqlType::NVarChar(Some(128)),
+                false,
+                false,
+            ),
+            ColumnMeta::new(
+                "column_master_key_path",
+                SqlType::NVarChar(Some(4000)),
+                false,
+                false,
+            ),
+            ColumnMeta::new(
+                "column_encryption_key_encryption_algorithm_name",
+                SqlType::NVarChar(Some(128)),
+                false,
+                false,
+            ),
+        ];
+        let cek_rows: Vec<Vec<SqlValue>> = cek_list
+            .into_iter()
+            .enumerate()
+            .map(|(ord, cm)| {
+                vec![
+                    SqlValue::Int(ord as i32),
+                    SqlValue::Int(cm.database_id as i32),
+                    SqlValue::Int(cm.cek_id as i32),
+                    SqlValue::Int(cm.cek_version as i32),
+                    SqlValue::Binary(cm.cek_md_version.to_vec()),
+                    SqlValue::Binary(cm.encrypted_cek_value),
+                    SqlValue::String(cm.provider_name),
+                    SqlValue::String(cm.key_path),
+                    SqlValue::String(cm.cek_algorithm),
+                ]
+            })
+            .collect();
+
+        let param_cols = vec![
+            ColumnMeta::new("parameter_ordinal", SqlType::Int, false, false),
+            ColumnMeta::new("parameter_name", SqlType::NVarChar(Some(128)), false, false),
+            ColumnMeta::new("column_encryption_algorithm", SqlType::TinyInt, false, false),
+            ColumnMeta::new("column_encryption_type", SqlType::TinyInt, false, false),
+            ColumnMeta::new("column_encryption_key_ordinal", SqlType::Int, true, false),
+            ColumnMeta::new("column_normalization_rule_version", SqlType::TinyInt, false, false),
+        ];
+
+        outputs.push(ExecOutput::ResultSet(ResultSet {
+            columns: cek_cols,
+            rows: cek_rows,
+        }));
+        outputs.push(ExecOutput::ResultSet(ResultSet {
+            columns: param_cols,
+            rows: param_rows,
+        }));
+        Ok(())
+    }
+
+    fn collect_param_crypto_from_stmt(
+        &self,
+        stmt: &Stmt,
+        db_id: u32,
+        out: &mut HashMap<String, ColumnCryptoMeta>,
+    ) {
+        let mut table_maps: Vec<(Option<String>, TableMeta, HashMap<String, ColumnCryptoMeta>)> =
+            Vec::new();
+        let mut load_tbl = |obj: &ObjectName, alias: Option<&str>| {
+            let schema = obj.schema_name().unwrap_or("dbo");
+            let name = obj.table_name();
+            if let Ok(Some(tm)) = find_table(&self.conn, schema, name)
+                && let Ok(cmap) = pockettsql_catalog::tde::load_table_column_crypto_map(
+                    &self.conn,
+                    db_id,
+                    tm.object_id,
+                )
+                && !cmap.is_empty()
+            {
+                table_maps.push((alias.map(|s| s.to_ascii_lowercase()), tm, cmap));
+            }
+        };
+
+        match stmt {
+            Stmt::Insert(ins) => {
+                load_tbl(&ins.table, None);
+                if let Some((_, tm, cmap)) = table_maps.first()
+                    && let Ok(tcols) = pockettsql_catalog::load_columns(&self.conn, tm.object_id)
+                {
+                    let target_names: Vec<String> = if ins.columns.is_empty() {
+                        tcols
+                            .iter()
+                            .filter(|c| !c.is_identity && !c.is_computed)
+                            .map(|c| c.name.clone())
+                            .collect()
+                    } else {
+                        ins.columns.clone()
+                    };
+                    match &ins.source {
+                        pockettsql_parser::InsertSource::Values(rows) => {
+                            for row in rows {
+                                for (expr, cname) in row.iter().zip(target_names.iter()) {
+                                    if let Expr::Var(vname) = expr
+                                        && let Some(cm) = cmap.get(&cname.to_ascii_lowercase())
+                                    {
+                                        out.insert(vname.to_ascii_lowercase(), cm.clone());
+                                    }
+                                }
+                            }
+                        }
+                        pockettsql_parser::InsertSource::Select(sel) => {
+                            self.collect_param_crypto_from_query(&sel.body, db_id, out);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Stmt::Update(upd) => {
+                load_tbl(&upd.target, None);
+                for tr in &upd.from {
+                    collect_crypto_tables_from_tref(self, tr, db_id, &mut table_maps);
+                }
+                for (cname, expr) in &upd.assignments {
+                    if let Expr::Var(vname) = expr
+                        && let Some(cm) = find_crypto_in_maps(&table_maps, None, cname)
+                    {
+                        out.insert(vname.to_ascii_lowercase(), cm);
+                    }
+                }
+                if let Some(w) = &upd.where_clause {
+                    collect_param_crypto_from_expr(w, &table_maps, out);
+                }
+            }
+            Stmt::Delete(del) => {
+                load_tbl(&del.target, None);
+                for tr in &del.from {
+                    collect_crypto_tables_from_tref(self, tr, db_id, &mut table_maps);
+                }
+                if let Some(w) = &del.where_clause {
+                    collect_param_crypto_from_expr(w, &table_maps, out);
+                }
+            }
+            Stmt::Select(sel) => {
+                self.collect_param_crypto_from_query(&sel.body, db_id, out);
+            }
+            Stmt::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                self.collect_param_crypto_from_stmt(then_branch, db_id, out);
+                if let Some(el) = else_branch {
+                    self.collect_param_crypto_from_stmt(el, db_id, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_param_crypto_from_query(
+        &self,
+        body: &SetExpr,
+        db_id: u32,
+        out: &mut HashMap<String, ColumnCryptoMeta>,
+    ) {
+        match body {
+            SetExpr::Query(q) => {
+                let mut table_maps = Vec::new();
+                for tr in &q.from {
+                    collect_crypto_tables_from_tref(self, tr, db_id, &mut table_maps);
+                }
+                if let Some(w) = &q.where_clause {
+                    collect_param_crypto_from_expr(w, &table_maps, out);
+                }
+                if let Some(h) = &q.having {
+                    collect_param_crypto_from_expr(h, &table_maps, out);
+                }
+            }
+            SetExpr::SetOp { left, right, .. } => {
+                self.collect_param_crypto_from_query(left, db_id, out);
+                self.collect_param_crypto_from_query(right, db_id, out);
+            }
+            SetExpr::Parenthesized(inner) => {
+                self.collect_param_crypto_from_query(&inner.body, db_id, out);
+            }
+        }
     }
 
     fn run_sp_xml_preparedocument(
@@ -3752,66 +4073,16 @@ impl Session {
         }
 
         let columns = vec![
-            ColumnMeta {
-                name: "is_hidden".into(),
-                sql_type: SqlType::Bit,
-                nullable: false,
-                is_identity: false,
-            },
-            ColumnMeta {
-                name: "column_ordinal".into(),
-                sql_type: SqlType::Int,
-                nullable: false,
-                is_identity: false,
-            },
-            ColumnMeta {
-                name: "name".into(),
-                sql_type: SqlType::NVarChar(Some(128)),
-                nullable: true,
-                is_identity: false,
-            },
-            ColumnMeta {
-                name: "is_nullable".into(),
-                sql_type: SqlType::Bit,
-                nullable: false,
-                is_identity: false,
-            },
-            ColumnMeta {
-                name: "system_type_id".into(),
-                sql_type: SqlType::Int,
-                nullable: false,
-                is_identity: false,
-            },
-            ColumnMeta {
-                name: "system_type_name".into(),
-                sql_type: SqlType::NVarChar(Some(256)),
-                nullable: true,
-                is_identity: false,
-            },
-            ColumnMeta {
-                name: "max_length".into(),
-                sql_type: SqlType::SmallInt,
-                nullable: false,
-                is_identity: false,
-            },
-            ColumnMeta {
-                name: "precision".into(),
-                sql_type: SqlType::TinyInt,
-                nullable: false,
-                is_identity: false,
-            },
-            ColumnMeta {
-                name: "scale".into(),
-                sql_type: SqlType::TinyInt,
-                nullable: false,
-                is_identity: false,
-            },
-            ColumnMeta {
-                name: "is_identity_column".into(),
-                sql_type: SqlType::Bit,
-                nullable: false,
-                is_identity: false,
-            },
+            ColumnMeta::new("is_hidden", SqlType::Bit, false, false),
+            ColumnMeta::new("column_ordinal", SqlType::Int, false, false),
+            ColumnMeta::new("name", SqlType::NVarChar(Some(128)), true, false),
+            ColumnMeta::new("is_nullable", SqlType::Bit, false, false),
+            ColumnMeta::new("system_type_id", SqlType::Int, false, false),
+            ColumnMeta::new("system_type_name", SqlType::NVarChar(Some(256)), true, false),
+            ColumnMeta::new("max_length", SqlType::SmallInt, false, false),
+            ColumnMeta::new("precision", SqlType::TinyInt, false, false),
+            ColumnMeta::new("scale", SqlType::TinyInt, false, false),
+            ColumnMeta::new("is_identity_column", SqlType::Bit, false, false),
         ];
 
         let rows = result_cols
@@ -3862,30 +4133,10 @@ impl Session {
             _ => (parts[parts.len() - 2], parts[parts.len() - 1]),
         };
         let columns = vec![
-            ColumnMeta {
-                name: "colid".into(),
-                sql_type: SqlType::Int,
-                nullable: false,
-                is_identity: false,
-            },
-            ColumnMeta {
-                name: "name".into(),
-                sql_type: SqlType::NVarChar(Some(128)),
-                nullable: false,
-                is_identity: false,
-            },
-            ColumnMeta {
-                name: "tds_collation".into(),
-                sql_type: SqlType::Binary(5),
-                nullable: true,
-                is_identity: false,
-            },
-            ColumnMeta {
-                name: "name_col".into(),
-                sql_type: SqlType::NVarChar(Some(128)),
-                nullable: true,
-                is_identity: false,
-            },
+            ColumnMeta::new("colid", SqlType::Int, false, false),
+            ColumnMeta::new("name", SqlType::NVarChar(Some(128)), false, false),
+            ColumnMeta::new("tds_collation", SqlType::Binary(5), true, false),
+            ColumnMeta::new("name_col", SqlType::NVarChar(Some(128)), true, false),
         ];
         let mut rows = Vec::new();
         if let Some(tm) = find_table(&self.conn, schema, table)? {
@@ -5563,6 +5814,10 @@ impl SessionVarsView for Session {
         self.runtime.read().compat_level
     }
 
+    fn current_database(&self) -> String {
+        self.current_db()
+    }
+
     fn resolve_external_table(
         &self,
         db: &str,
@@ -7025,5 +7280,139 @@ pub(crate) fn render_tsql_literal(val: &SqlValue) -> String {
             )
         }
         SqlValue::Variant { value, .. } => render_tsql_literal(value),
+    }
+}
+
+fn split_top_level_param_decls(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut in_sq = false;
+    let mut start = 0usize;
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' => in_sq = !in_sq,
+            b'(' if !in_sq => depth += 1,
+            b')' if !in_sq => depth = (depth - 1).max(0),
+            b',' if !in_sq && depth == 0 => {
+                out.push(s[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if start < s.len() {
+        out.push(s[start..].trim());
+    }
+    out
+}
+
+fn collect_crypto_tables_from_factor(
+    sess: &Session,
+    factor: &TableFactor,
+    db_id: u32,
+    out: &mut Vec<(Option<String>, TableMeta, HashMap<String, ColumnCryptoMeta>)>,
+) {
+    if let TableFactor::Table { name, alias, .. } = factor {
+        let schema = name.schema_name().unwrap_or("dbo");
+        let tname = name.table_name();
+        if let Ok(Some(tm)) = find_table(&sess.conn, schema, tname)
+            && let Ok(cmap) = pockettsql_catalog::tde::load_table_column_crypto_map(
+                &sess.conn,
+                db_id,
+                tm.object_id,
+            )
+            && !cmap.is_empty()
+        {
+            let qual = alias.as_deref().unwrap_or(tname).to_ascii_lowercase();
+            out.push((Some(qual), tm, cmap));
+        }
+    }
+}
+
+fn collect_crypto_tables_from_tref(
+    sess: &Session,
+    tr: &pockettsql_parser::TableRef,
+    db_id: u32,
+    out: &mut Vec<(Option<String>, TableMeta, HashMap<String, ColumnCryptoMeta>)>,
+) {
+    collect_crypto_tables_from_factor(sess, &tr.factor, db_id, out);
+    for j in &tr.joins {
+        collect_crypto_tables_from_factor(sess, &j.right, db_id, out);
+    }
+}
+
+fn find_crypto_in_maps(
+    maps: &[(Option<String>, TableMeta, HashMap<String, ColumnCryptoMeta>)],
+    qual: Option<&str>,
+    col_name: &str,
+) -> Option<ColumnCryptoMeta> {
+    let key = col_name.to_ascii_lowercase();
+    for (qopt, tm, cmap) in maps {
+        let qmatch = match qual {
+            Some(q) => {
+                qopt.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(q))
+                    || tm.table_name.eq_ignore_ascii_case(q)
+            }
+            None => true,
+        };
+        if qmatch && let Some(cm) = cmap.get(&key) {
+            return Some(cm.clone());
+        }
+    }
+    None
+}
+
+fn extract_col_ref(expr: &Expr) -> Option<(Option<&str>, &str)> {
+    match expr {
+        Expr::Ident(id) => Some((None, id.as_str())),
+        Expr::CompoundIdent(parts) if parts.len() >= 2 => {
+            Some((Some(parts[parts.len() - 2].as_str()), parts[parts.len() - 1].as_str()))
+        }
+        _ => None,
+    }
+}
+
+fn collect_param_crypto_from_expr(
+    expr: &Expr,
+    maps: &[(Option<String>, TableMeta, HashMap<String, ColumnCryptoMeta>)],
+    out: &mut HashMap<String, ColumnCryptoMeta>,
+) {
+    match expr {
+        Expr::BinaryOp { left, right, .. } => {
+            if let (Some((q, cname)), Expr::Var(vname)) =
+                (extract_col_ref(left), right.as_ref())
+            {
+                if let Some(cm) = find_crypto_in_maps(maps, q, cname) {
+                    out.insert(vname.to_ascii_lowercase(), cm);
+                }
+            } else if let (Expr::Var(vname), Some((q, cname))) =
+                (left.as_ref(), extract_col_ref(right))
+                && let Some(cm) = find_crypto_in_maps(maps, q, cname)
+            {
+                out.insert(vname.to_ascii_lowercase(), cm);
+            }
+            collect_param_crypto_from_expr(left, maps, out);
+            collect_param_crypto_from_expr(right, maps, out);
+        }
+        Expr::Unary { expr: inner, .. } => {
+            collect_param_crypto_from_expr(inner, maps, out);
+        }
+        Expr::InList {
+            expr: target, list, ..
+        } => {
+            if let Some((q, cname)) = extract_col_ref(target)
+                && let Some(cm) = find_crypto_in_maps(maps, q, cname)
+            {
+                for item in list {
+                    if let Expr::Var(vname) = item {
+                        out.insert(vname.to_ascii_lowercase(), cm.clone());
+                    }
+                }
+            }
+        }
+        _ => {}
     }
 }

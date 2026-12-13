@@ -18,6 +18,7 @@ use crate::applock::AppLockRegistry;
 use crate::broker::BrokerRegistry;
 use crate::functions::{SequenceState, SessionRuntimeInfo, register_sqlite_extensions};
 use crate::schema::{ensure_schema, initialize_db_catalog, initialize_msdb_agent_tables, sync_databases_cache};
+use crate::writer::WriteCoordinator;
 
 #[derive(Debug, Clone)]
 pub enum StorageMode {
@@ -37,6 +38,7 @@ pub struct StorageConfig {
     pub synchronous: SyncMode,
     pub cache_size_kb: i64,
     pub wal_autocheckpoint: i64,
+    pub group_commit_window_us: u64,
 }
 
 impl Default for StorageConfig {
@@ -45,6 +47,7 @@ impl Default for StorageConfig {
             synchronous: SyncMode::Normal,
             cache_size_kb: -16384,
             wal_autocheckpoint: 1000,
+            group_commit_window_us: 1000,
         }
     }
 }
@@ -82,6 +85,7 @@ pub struct Instance {
     sequences: SequenceRegistry,
     pub app_locks: AppLockRegistry,
     pub broker: BrokerRegistry,
+    pub write_coordinator: Arc<WriteCoordinator>,
 }
 
 impl Instance {
@@ -100,6 +104,7 @@ impl Instance {
             sequences: Arc::new(Mutex::new(HashMap::new())),
             app_locks: AppLockRegistry::new(),
             broker: BrokerRegistry::new(),
+            write_coordinator: Arc::new(WriteCoordinator::new()),
         });
         inst.bootstrap()?;
         Ok(inst)
@@ -122,6 +127,7 @@ impl Instance {
             sequences: Arc::new(Mutex::new(HashMap::new())),
             app_locks: AppLockRegistry::new(),
             broker: BrokerRegistry::new(),
+            write_coordinator: Arc::new(WriteCoordinator::new()),
         });
         inst.bootstrap()?;
         Ok(inst)
@@ -133,6 +139,7 @@ impl Instance {
     }
 
     pub fn set_storage_config(&self, cfg: StorageConfig) {
+        self.write_coordinator.set_window_us(cfg.group_commit_window_us);
         *self.storage_config.write() = cfg;
     }
 
@@ -450,6 +457,7 @@ impl Instance {
         }
 
         let key = name.to_ascii_lowercase();
+        self.write_coordinator.close_db(name);
         let _guard = self.catalog_lock.lock();
         self.initialized_dbs.lock().remove(&key);
         match &self.mode {
@@ -461,6 +469,16 @@ impl Instance {
                 for ext in ["db", "db-wal", "db-shm"] {
                     let p = dir.join(format!("{safe}.{ext}"));
                     let _ = fs::remove_file(p);
+                }
+                if let Ok(entries) = fs::read_dir(dir) {
+                    let fg_prefix = format!("{safe}__fg_");
+                    for entry in entries.flatten() {
+                        if let Some(fname) = entry.file_name().to_str()
+                            && fname.starts_with(&fg_prefix)
+                        {
+                            let _ = fs::remove_file(entry.path());
+                        }
+                    }
                 }
             }
         }
@@ -547,7 +565,78 @@ impl Instance {
         }
         let conn = self.open_raw_db(&canonical, runtime)?;
         self.ensure_db_initialized(&canonical, &conn)?;
+        self.attach_existing_filegroups(&canonical, &conn)?;
         Ok((canonical, conn))
+    }
+
+    pub fn shard_db_spec(&self, db_name: &str, filegroup: &str) -> Option<(String, PathBuf)> {
+        let StorageMode::Directory(dir) = &self.mode else {
+            return None;
+        };
+        let safe_db = sanitize_db_filename(&db_name.to_ascii_lowercase());
+        if filegroup.eq_ignore_ascii_case("PRIMARY") || filegroup.trim().is_empty() {
+            Some(("main".to_string(), dir.join(format!("{safe_db}.db"))))
+        } else {
+            let safe_fg = sanitize_db_filename(&filegroup.to_ascii_lowercase());
+            Some((
+                format!("fg_{safe_fg}"),
+                dir.join(format!("{safe_db}__fg_{safe_fg}.db")),
+            ))
+        }
+    }
+
+    pub fn ensure_filegroup_attached(
+        &self,
+        db_name: &str,
+        conn: &Connection,
+        filegroup: &str,
+    ) -> Result<Option<String>, SqlError> {
+        if filegroup.eq_ignore_ascii_case("PRIMARY") || filegroup.trim().is_empty() {
+            return Ok(None);
+        }
+        let Some((alias, path)) = self.shard_db_spec(db_name, filegroup) else {
+            return Ok(None);
+        };
+        let mut already = false;
+        if let Ok(mut st) = conn.prepare("PRAGMA database_list")
+            && let Ok(rows) = st.query_map([], |r| r.get::<_, String>(1))
+        {
+            for n in rows.flatten() {
+                if n.eq_ignore_ascii_case(&alias) {
+                    already = true;
+                    break;
+                }
+            }
+        }
+        if !already {
+            if let Ok(shard_conn) = Connection::open(&path) {
+                let _ = shard_conn.execute_batch("PRAGMA journal_mode = WAL;");
+            }
+            let escaped = path.to_string_lossy().replace('\'', "''");
+            let alias_esc = alias.replace('"', "\"\"");
+            conn.execute_batch(&format!("ATTACH DATABASE '{escaped}' AS \"{alias_esc}\""))
+                .map_err(|e| SqlError::internal(format!("Failed to attach filegroup '{filegroup}': {e}")))?;
+        }
+        Ok(Some(alias))
+    }
+
+    fn attach_existing_filegroups(&self, db_name: &str, conn: &Connection) -> Result<(), SqlError> {
+        if !matches!(self.mode, StorageMode::Directory(_)) {
+            return Ok(());
+        }
+        let mut stmt = conn
+            .prepare("SELECT DISTINCT filegroup FROM __sys_tables WHERE LOWER(filegroup) != 'primary'")
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        let fgs: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| SqlError::internal(e.to_string()))?
+            .flatten()
+            .collect();
+        drop(stmt);
+        for fg in fgs {
+            self.ensure_filegroup_attached(db_name, conn, &fg)?;
+        }
+        Ok(())
     }
 
     pub fn db_attach_spec(&self, db_name: &str) -> Result<(String, String), SqlError> {
@@ -814,6 +903,7 @@ impl Instance {
             db_name.to_string()
         };
 
+        self.write_coordinator.close_db(&canonical);
         let _guard = self.catalog_lock.lock();
         let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(canonical.clone(), "sa")));
         let mut dst_conn = self.open_raw_db(&canonical, rt)?;
@@ -836,6 +926,7 @@ impl Instance {
         if !matches!(self.mode, StorageMode::Directory(_)) {
             return 0;
         }
+        self.write_coordinator.shutdown_all();
         let Ok(dbs) = self.list_databases() else {
             return 0;
         };

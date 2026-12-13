@@ -7,6 +7,7 @@ pub mod instance;
 pub mod schema;
 pub mod spatial;
 pub mod tz;
+pub mod writer;
 pub mod xml;
 
 pub use applock::{AppLockRegistry, LockOwner};
@@ -15,6 +16,7 @@ pub use functions::{
     SequenceState, SessionRuntimeInfo, parse_datetime_any, register_sqlite_extensions,
 };
 pub use instance::{FileIoPolicy, Instance, StorageConfig, StorageMode, SyncMode};
+pub use writer::WriteCoordinator;
 pub use schema::{
     ColumnCatalogMeta, FullTextIndexMeta, ModuleMeta, ParamCatalogMeta, SecurityPolicyMeta,
     TableMeta, TemporalMeta, TriggerMeta, create_fulltext_catalog, create_fulltext_index_meta,

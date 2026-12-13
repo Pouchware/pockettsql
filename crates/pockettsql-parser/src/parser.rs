@@ -2766,6 +2766,11 @@ impl<'a> Parser<'a> {
         let name = self.parse_object_name()?;
         let (columns, constraints, period_system_time) = self.parse_table_body()?;
         let (system_versioning, history_table) = self.parse_system_versioning_with()?;
+        let filegroup = if self.eat_kw("ON") {
+            Some(self.parse_identifier()?)
+        } else {
+            None
+        };
 
         Ok(CreateTableStmt {
             name,
@@ -2774,6 +2779,7 @@ impl<'a> Parser<'a> {
             period_system_time,
             system_versioning,
             history_table,
+            filegroup,
         })
     }
 

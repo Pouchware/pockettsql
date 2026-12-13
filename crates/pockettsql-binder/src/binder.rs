@@ -9,6 +9,7 @@ use pockettsql_parser::{
     OrderByExpr, OutputClause, QuerySpec, SelectItem, SelectStmt, SetExpr, SetOp, Stmt,
     TableFactor, TableRef, TopClause, UpdateStmt,
 };
+use crate::lower::sqlite_table_ref;
 use pockettsql_types::{ColumnMeta, SqlError, SqlType, SqlValue};
 use rusqlite::Connection;
 
@@ -243,7 +244,7 @@ impl<'a> BindContext<'a> {
 
         if let Some(tm) = find_table(self.conn, schema, table)? {
             let cols = tm.columns.clone();
-            let sql_ref = sqlite_ident(&tm.physical_name);
+            let sql_ref = sqlite_table_ref(&tm.physical_name);
             return Ok((sql_ref, cols, Some(tm)));
         }
 
@@ -252,7 +253,7 @@ impl<'a> BindContext<'a> {
             && let Some(tm) = find_table(self.conn, "dbo", table)?
         {
             let cols = tm.columns.clone();
-            let sql_ref = sqlite_ident(&tm.physical_name);
+            let sql_ref = sqlite_table_ref(&tm.physical_name);
             return Ok((sql_ref, cols, Some(tm)));
         }
 

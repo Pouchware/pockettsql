@@ -28,6 +28,8 @@ pub struct EngineMetrics {
     pub busy_retries: AtomicU64,
     pub bulk_rows_inserted: AtomicU64,
     pub wal_checkpoints: AtomicU64,
+    pub group_commit_batches: AtomicU64,
+    pub group_commit_ops: AtomicU64,
     /// Cumulative Prometheus histogram buckets (le = 1ms, 5ms, 25ms, 100ms, 500ms, 2s, +Inf).
     pub latency_buckets_ms: [AtomicU64; 7],
     pub error_counts: Mutex<HashMap<i32, u64>>,
@@ -51,6 +53,8 @@ impl Default for EngineMetrics {
             busy_retries: AtomicU64::new(0),
             bulk_rows_inserted: AtomicU64::new(0),
             wal_checkpoints: AtomicU64::new(0),
+            group_commit_batches: AtomicU64::new(0),
+            group_commit_ops: AtomicU64::new(0),
             latency_buckets_ms: std::array::from_fn(|_| AtomicU64::new(0)),
             error_counts: Mutex::new(HashMap::new()),
             started_at: Instant::now(),
@@ -98,6 +102,8 @@ impl EngineMetrics {
         let retries = self.busy_retries.load(Ordering::Relaxed);
         let bulk = self.bulk_rows_inserted.load(Ordering::Relaxed);
         let checkpoints = self.wal_checkpoints.load(Ordering::Relaxed);
+        let gc_batches = self.group_commit_batches.load(Ordering::Relaxed);
+        let gc_ops = self.group_commit_ops.load(Ordering::Relaxed);
         let dur_secs = (dur_us as f64) / 1_000_000.0;
 
         let mut out = format!(
@@ -140,6 +146,12 @@ pockettsql_bulk_rows_inserted_total {bulk}\n\
 # HELP pockettsql_wal_checkpoints_total Total WAL TRUNCATE checkpoint operations completed\n\
 # TYPE pockettsql_wal_checkpoints_total counter\n\
 pockettsql_wal_checkpoints_total {checkpoints}\n\
+# HELP pockettsql_group_commit_batches_total Total group-commit transactions executed by WriteCoordinator\n\
+# TYPE pockettsql_group_commit_batches_total counter\n\
+pockettsql_group_commit_batches_total {gc_batches}\n\
+# HELP pockettsql_group_commit_ops_total Total write operations batched through WriteCoordinator\n\
+# TYPE pockettsql_group_commit_ops_total counter\n\
+pockettsql_group_commit_ops_total {gc_ops}\n\
 # HELP pockettsql_databases Number of registered databases\n\
 # TYPE pockettsql_databases gauge\n\
 pockettsql_databases {db_count}\n\

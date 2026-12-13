@@ -765,6 +765,7 @@ pub struct CreateTableStmt {
     pub period_system_time: Option<(String, String)>,
     pub system_versioning: bool,
     pub history_table: Option<ObjectName>,
+    pub filegroup: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

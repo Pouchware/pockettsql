@@ -1,0 +1,316 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use pockettsql_types::SqlError;
+use parking_lot::Mutex;
+use rusqlite::{Connection, types::Value as SqliteValue};
+
+use crate::functions::{SessionRuntimeInfo, register_sqlite_extensions};
+use crate::instance::{StorageConfig, SyncMode};
+
+pub type ShardKey = (String, String);
+
+struct WriteRequest {
+    sql: String,
+    params: Vec<SqliteValue>,
+    reply: SyncSender<Result<(usize, i64), rusqlite::Error>>,
+}
+
+enum WorkerCmd {
+    Exec(WriteRequest),
+    Shutdown(SyncSender<()>),
+}
+
+struct WorkerHandle {
+    tx: Sender<WorkerCmd>,
+    join: Option<JoinHandle<()>>,
+}
+
+pub struct WriteCoordinator {
+    workers: Mutex<HashMap<ShardKey, WorkerHandle>>,
+    window_us: AtomicU64,
+    pub batches_committed: AtomicU64,
+    pub ops_committed: AtomicU64,
+}
+
+impl Default for WriteCoordinator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WriteCoordinator {
+    pub fn new() -> Self {
+        Self {
+            workers: Mutex::new(HashMap::new()),
+            window_us: AtomicU64::new(1000),
+            batches_committed: AtomicU64::new(0),
+            ops_committed: AtomicU64::new(0),
+        }
+    }
+
+    pub fn set_window_us(&self, window_us: u64) {
+        self.window_us.store(window_us, Ordering::Relaxed);
+    }
+
+    pub fn window_us(&self) -> u64 {
+        self.window_us.load(Ordering::Relaxed)
+    }
+
+    /// Submits a write SQL statement to the dedicated single-writer thread for `(db_key, shard_key)`
+    /// with group commit batching.
+    pub fn execute_on_shard(
+        self: &Arc<Self>,
+        db_name: &str,
+        shard_name: &str,
+        db_path: PathBuf,
+        storage_cfg: StorageConfig,
+        sql: String,
+        params: Vec<SqliteValue>,
+    ) -> Result<Result<(usize, i64), rusqlite::Error>, SqlError> {
+        let key: ShardKey = (db_name.to_ascii_lowercase(), shard_name.to_ascii_lowercase());
+        let tx = {
+            let mut guard = self.workers.lock();
+            if let Some(h) = guard.get(&key) {
+                h.tx.clone()
+            } else {
+                let (tx, rx) = mpsc::channel::<WorkerCmd>();
+                let coord = Arc::clone(self);
+                let db_clone = db_name.to_string();
+                let join = thread::Builder::new()
+                    .name(format!("pockettsql-writer-{}-{}", key.0, key.1))
+                    .spawn(move || {
+                        writer_loop(coord, db_clone, db_path, storage_cfg, rx);
+                    })
+                    .map_err(|e| SqlError::internal(format!("Failed to spawn writer thread: {e}")))?;
+                guard.insert(
+                    key.clone(),
+                    WorkerHandle {
+                        tx: tx.clone(),
+                        join: Some(join),
+                    },
+                );
+                tx
+            }
+        };
+
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let req = WriteRequest {
+            sql,
+            params,
+            reply: reply_tx,
+        };
+        if tx.send(WorkerCmd::Exec(req)).is_err() {
+            // Worker exited (e.g. DB dropped); evict stale handle cleanly.
+            self.workers.lock().remove(&key);
+            return Err(SqlError::internal("Database writer worker is closed."));
+        }
+        match reply_rx.recv() {
+            Ok(res) => Ok(res),
+            Err(_) => Err(SqlError::internal("Writer worker dropped reply channel.")),
+        }
+    }
+
+    pub fn close_db(&self, db_name: &str) {
+        let target = db_name.to_ascii_lowercase();
+        let handles: Vec<WorkerHandle> = {
+            let mut guard = self.workers.lock();
+            let keys: Vec<ShardKey> = guard
+                .keys()
+                .filter(|(d, _)| *d == target)
+                .cloned()
+                .collect();
+            let mut removed = Vec::with_capacity(keys.len());
+            for k in keys {
+                if let Some(h) = guard.remove(&k) {
+                    removed.push(h);
+                }
+            }
+            removed
+        };
+        for mut h in handles {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let _ = h.tx.send(WorkerCmd::Shutdown(tx));
+            let _ = rx.recv_timeout(Duration::from_secs(5));
+            if let Some(j) = h.join.take() {
+                let _ = j.join();
+            }
+        }
+    }
+
+    pub fn shutdown_all(&self) {
+        let handles: Vec<WorkerHandle> = {
+            let mut guard = self.workers.lock();
+            guard.drain().map(|(_, h)| h).collect()
+        };
+        for mut h in handles {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let _ = h.tx.send(WorkerCmd::Shutdown(tx));
+            let _ = rx.recv_timeout(Duration::from_secs(5));
+            if let Some(j) = h.join.take() {
+                let _ = j.join();
+            }
+        }
+    }
+}
+
+impl Drop for WriteCoordinator {
+    fn drop(&mut self) {
+        self.shutdown_all();
+    }
+}
+
+fn open_writer_conn(
+    db_name: &str,
+    db_path: &PathBuf,
+    sc: StorageConfig,
+) -> Result<Connection, rusqlite::Error> {
+    let conn = Connection::open(db_path)?;
+    let sync_kw = match sc.synchronous {
+        SyncMode::Full => "FULL",
+        SyncMode::Normal => "NORMAL",
+    };
+    let pragmas = format!(
+        "PRAGMA journal_mode = WAL; PRAGMA synchronous = {sync_kw}; PRAGMA cache_size = {}; PRAGMA wal_autocheckpoint = {}; PRAGMA temp_store = MEMORY; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 15000;",
+        sc.cache_size_kb, sc.wal_autocheckpoint
+    );
+    conn.execute_batch(&pragmas)?;
+    let rt = Arc::new(parking_lot::RwLock::new(SessionRuntimeInfo::new(
+        db_name, "sa",
+    )));
+    let _ = register_sqlite_extensions(&conn, rt);
+    Ok(conn)
+}
+
+fn writer_loop(
+    coord: Arc<WriteCoordinator>,
+    db_name: String,
+    db_path: PathBuf,
+    storage_cfg: StorageConfig,
+    rx: Receiver<WorkerCmd>,
+) {
+    let Ok(mut conn) = open_writer_conn(&db_name, &db_path, storage_cfg) else {
+        return;
+    };
+
+    while let Ok(first) = rx.recv() {
+        let mut batch: Vec<WriteRequest> = Vec::with_capacity(64);
+        let mut shutdown_ack: Option<SyncSender<()>> = None;
+
+        match first {
+            WorkerCmd::Exec(req) => batch.push(req),
+            WorkerCmd::Shutdown(ack) => {
+                shutdown_ack = Some(ack);
+            }
+        }
+
+        if shutdown_ack.is_none() {
+            // Drain immediately queued requests first.
+            while batch.len() < 64 {
+                match rx.try_recv() {
+                    Ok(WorkerCmd::Exec(req)) => batch.push(req),
+                    Ok(WorkerCmd::Shutdown(ack)) => {
+                        shutdown_ack = Some(ack);
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+            // Optionally wait briefly for concurrent writers to accumulate in the same fsync batch.
+            let win_us = coord.window_us();
+            if shutdown_ack.is_none() && win_us > 0 && batch.len() < 64 {
+                let deadline = Instant::now() + Duration::from_micros(win_us);
+                while batch.len() < 64 {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    match rx.recv_timeout(deadline - now) {
+                        Ok(WorkerCmd::Exec(req)) => batch.push(req),
+                        Ok(WorkerCmd::Shutdown(ack)) => {
+                            shutdown_ack = Some(ack);
+                            break;
+                        }
+                        Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            }
+        }
+
+        if !batch.is_empty() {
+            let n_ops = batch.len() as u64;
+            execute_group_commit_batch(&mut conn, batch);
+            coord.batches_committed.fetch_add(1, Ordering::Relaxed);
+            coord.ops_committed.fetch_add(n_ops, Ordering::Relaxed);
+        }
+
+        if let Some(ack) = shutdown_ack {
+            let _ = ack.send(());
+            break;
+        }
+    }
+}
+
+type WriteResult = Result<(usize, i64), rusqlite::Error>;
+
+fn execute_group_commit_batch(conn: &mut Connection, batch: Vec<WriteRequest>) {
+    if let Err(e) = conn.execute_batch("BEGIN IMMEDIATE;") {
+        let msg = e.to_string();
+        for req in batch {
+            let _ = req.reply.send(Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                Some(msg.clone()),
+            )));
+        }
+        return;
+    }
+
+    let mut outcomes: Vec<(SyncSender<WriteResult>, WriteResult)> = Vec::with_capacity(batch.len());
+
+    for (i, req) in batch.into_iter().enumerate() {
+        let sp_name = format!("gc_{i}");
+        if let Err(e) = conn.execute_batch(&format!("SAVEPOINT {sp_name};")) {
+            outcomes.push((req.reply, Err(e)));
+            continue;
+        }
+        let exec_res = conn
+            .execute(&req.sql, rusqlite::params_from_iter(req.params.iter()))
+            .map(|affected| (affected, conn.last_insert_rowid()));
+        match exec_res {
+            Ok(val) => {
+                let _ = conn.execute_batch(&format!("RELEASE {sp_name};"));
+                outcomes.push((req.reply, Ok(val)));
+            }
+            Err(err) => {
+                let _ = conn.execute_batch(&format!("ROLLBACK TO {sp_name}; RELEASE {sp_name};"));
+                outcomes.push((req.reply, Err(err)));
+            }
+        }
+    }
+
+    match conn.execute_batch("COMMIT;") {
+        Ok(()) => {
+            for (reply, res) in outcomes {
+                let _ = reply.send(res);
+            }
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            let msg = e.to_string();
+            for (reply, res) in outcomes {
+                let _ = match res {
+                    Err(orig) => reply.send(Err(orig)),
+                    Ok(_) => reply.send(Err(rusqlite::Error::SqliteFailure(
+                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR),
+                        Some(msg.clone()),
+                    ))),
+                };
+            }
+        }
+    }
+}

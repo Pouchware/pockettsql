@@ -186,4 +186,53 @@ mod tests {
         .unwrap();
         assert!(matches!(b4.statements[0], Stmt::Select(_)));
     }
+
+    #[test]
+    fn v050_cursor_read_only_unicode_nbsp_and_create_function_variants() {
+        // 1. Cursor FOR READ ONLY and FOR UPDATE OF
+        let c1 = parse_batch(
+            "DECLARE c1 CURSOR LOCAL FOR SELECT 1 FROM syscomments FOR READ ONLY;
+             DECLARE c2 CURSOR FOR SELECT a FROM t FOR UPDATE OF a, b;",
+        )
+        .unwrap();
+        assert!(matches!(c1.statements[0], Stmt::DeclareCursor { .. }));
+        assert!(matches!(c1.statements[1], Stmt::DeclareCursor { .. }));
+
+        // 2. Quoted string alias `SELECT 'count'=COUNT(*) ...`
+        let s1 = parse_batch("SELECT 'count'=COUNT(*) FROM dbo.t;").unwrap();
+        match &s1.statements[0] {
+            Stmt::Select(sel) => {
+                if let ast::SetExpr::Query(spec) = &sel.body {
+                    assert!(matches!(
+                        &spec.projection[0],
+                        ast::SelectItem::Expr { alias: Some(a), .. } if a == "count"
+                    ));
+                } else {
+                    panic!("expected Query");
+                }
+            }
+            other => panic!("expected Select, got {other:?}"),
+        }
+
+        // 3. Scalar CREATE FUNCTION without AS and with WITH options
+        let f1 = parse_batch(
+            "CREATE FUNCTION [dbo].[f_no_as]() RETURNS INT BEGIN RETURN 42; END",
+        )
+        .unwrap();
+        assert!(matches!(f1.statements[0], Stmt::CreateFunction(_)));
+
+        let f2 = parse_batch(
+            "CREATE FUNCTION [dbo].[f_with_opts](@x INT) RETURNS INT WITH SCHEMABINDING, RETURNS NULL ON NULL INPUT AS BEGIN RETURN @x + 1; END",
+        )
+        .unwrap();
+        assert!(matches!(f2.statements[0], Stmt::CreateFunction(_)));
+
+        // 4. Unicode / Turkish identifiers & NBSP whitespace
+        let u1 = parse_batch(
+            "DECLARE\u{00A0}@ofisİd INT = 7, @şube NVARCHAR(20) = N'İzmir';
+             SELECT @ofisİd AS ödemeTutarı;",
+        )
+        .unwrap();
+        assert_eq!(u1.statements.len(), 2);
+    }
 }

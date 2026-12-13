@@ -3506,24 +3506,49 @@ impl Session {
                 state,
                 args,
             } => {
-                let raw_msg = self
-                    .eval_expr_typed(message, None)?
-                    .to_display_string();
+                let raw_val = self.eval_expr_typed(message, None)?;
+                let (err_num, is_msg_id, raw_msg) = match &raw_val {
+                    SqlValue::TinyInt(n) => (*n as i32, true, String::new()),
+                    SqlValue::SmallInt(n) => (*n as i32, true, String::new()),
+                    SqlValue::Int(n) => (*n, true, String::new()),
+                    SqlValue::BigInt(n) => (*n as i32, true, String::new()),
+                    _ => (50000, false, raw_val.to_display_string()),
+                };
                 let mut eval_args = Vec::with_capacity(args.len());
                 for a in args {
                     eval_args.push(self.eval_expr_typed(a, None)?);
                 }
-                let msg = format_raiserror_message(&raw_msg, &eval_args);
-                let sev = self
+                let msg = if is_msg_id {
+                    if eval_args.is_empty() {
+                        format!("Error {err_num}")
+                    } else {
+                        let arg_strs: Vec<String> =
+                            eval_args.iter().map(|v| v.to_display_string()).collect();
+                        format!("Error {err_num}: {}", arg_strs.join(", "))
+                    }
+                } else {
+                    format_raiserror_message(&raw_msg, &eval_args)
+                };
+                let sev_i64 = self
                     .eval_expr_typed(severity, Some(&SqlType::Int))?
                     .as_i64()?
-                    .unwrap_or(16) as u8;
-                let st = self
+                    .unwrap_or(16);
+                let sev = if sev_i64 < 0 {
+                    16
+                } else {
+                    sev_i64.clamp(0, 25) as u8
+                };
+                let st_i64 = self
                     .eval_expr_typed(state, Some(&SqlType::Int))?
                     .as_i64()?
-                    .unwrap_or(1) as u8;
+                    .unwrap_or(1);
+                let st = if st_i64 < 0 {
+                    1
+                } else {
+                    st_i64.clamp(0, 255) as u8
+                };
                 if sev >= 11 {
-                    Err(SqlError::user_error(50000, sev, st, msg))
+                    Err(SqlError::user_error(err_num, sev, st, msg))
                 } else {
                     outputs.push(ExecOutput::Message(msg));
                     Ok(FlowSignal::None)

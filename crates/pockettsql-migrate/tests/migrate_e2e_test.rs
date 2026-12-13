@@ -274,6 +274,7 @@ async fn live_tds_migration_all_encrypt_modes_and_features() {
         trust_server_certificate: None,
         batch_size: 1000,
         strict_modules: false,
+        ..Default::default()
     })
     .await
     .unwrap();
@@ -304,6 +305,7 @@ async fn live_tds_migration_all_encrypt_modes_and_features() {
             trust_server_certificate: None,
             batch_size: 250,
             strict_modules: false,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -827,4 +829,71 @@ fn bacpac_offline_import_e2e_types_multi_bcp_and_warnings() {
         bacpac_stat_cnt >= 2,
         "expected __sys_table_stats populated after bacpac import, got {bacpac_stat_cnt}"
     );
+}
+
+#[tokio::test]
+async fn live_migration_rename_db_and_exclude_table_data() {
+    let src_dir = TempDirGuard::new("pockettsql_mig_rn_src");
+    let (bound, _health, srv_handle) = start_server_with_options(ServerOptions {
+        addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        storage: ServerStorage::Directory(src_dir.path().to_path_buf()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    seed_live_source_server(bound.port()).await;
+
+    let out_dir = TempDirGuard::new("pockettsql_mig_rn_out");
+    let mut rename_dbs = std::collections::HashMap::new();
+    rename_dbs.insert("ShopDb".to_string(), "ShopRenamed".to_string());
+
+    let report = migrate_live(&LiveMigrateOptions {
+        source: format!(
+            "Server=127.0.0.1,{};User Id=sa;Password=;Encrypt=Disable",
+            bound.port()
+        ),
+        databases: vec!["ShopDb".to_string()],
+        all_user_dbs: false,
+        data_dir: out_dir.path().to_path_buf(),
+        replace: true,
+        dry_run: false,
+        verify: true,
+        batch_size: 500,
+        rename_dbs,
+        exclude_table_data: vec!["sales.Orders".to_string()],
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(report.databases.len(), 1);
+    let db_res = &report.databases[0];
+    assert_eq!(db_res.database, "ShopRenamed");
+    assert!(
+        db_res
+            .warnings
+            .iter()
+            .any(|w| w.category == "data_excluded" && w.object_name == "sales.Orders"),
+        "expected data_excluded warning for sales.Orders, got {:?}",
+        db_res.warnings
+    );
+
+    let inst = pockettsql_catalog::Instance::open_dir(out_dir.path()).unwrap();
+    let eng = pockettsql_engine::Engine::new(inst);
+    let mut sess = eng.open_session("ShopRenamed", "sa").unwrap();
+    let out = sess
+        .execute_batch("SELECT COUNT(*) FROM sales.Orders; SELECT COUNT(*) FROM sales.Customers;")
+        .unwrap();
+    let rss: Vec<_> = out
+        .into_iter()
+        .filter_map(|o| match o {
+            pockettsql_types::ExecOutput::ResultSet(r) => Some(r),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rss[0].rows[0][0].as_i64().unwrap(), Some(0));
+    assert!(rss[1].rows[0][0].as_i64().unwrap().is_some_and(|n| n > 0));
+
+    srv_handle.abort();
 }

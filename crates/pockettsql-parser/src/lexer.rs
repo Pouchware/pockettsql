@@ -61,7 +61,7 @@ pub enum TokenKind {
 }
 
 #[derive(Logos, Debug, PartialEq)]
-#[logos(skip r"[ \t\r\n]+")]
+#[logos(skip r"[ \t\r\n\u{00A0}\u{FEFF}]+")]
 #[logos(skip r"--[^\r\n]*")]
 enum RawToken {
     #[regex(r"/\*", skip_block_comment)]
@@ -79,19 +79,19 @@ enum RawToken {
     #[regex(r#""([^"]|"")*""#)]
     QuotedIdent,
 
-    #[regex(r"@@[a-zA-Z_][a-zA-Z0-9_]*")]
+    #[regex(r"@@[\p{L}_][\p{L}0-9_]*")]
     SysVar,
 
-    #[regex(r"@[a-zA-Z_][a-zA-Z0-9_]*")]
+    #[regex(r"@[\p{L}_][\p{L}0-9_]*")]
     Var,
 
-    #[regex(r"##[a-zA-Z_][a-zA-Z0-9_]*")]
+    #[regex(r"##[\p{L}_][\p{L}0-9_]*")]
     GlobalTemp,
 
-    #[regex(r"#[a-zA-Z_][a-zA-Z0-9_]*")]
+    #[regex(r"#[\p{L}_][\p{L}0-9_]*")]
     Temp,
 
-    #[regex(r"\$[a-zA-Z_][a-zA-Z0-9_]*")]
+    #[regex(r"\$[\p{L}_][\p{L}0-9_]*")]
     DollarIdent,
 
     #[regex(r"0[xX][0-9a-fA-F]*")]
@@ -105,7 +105,7 @@ enum RawToken {
     #[regex(r"[0-9]+")]
     Int,
 
-    #[regex(r"[a-zA-Z_][a-zA-Z0-9_$]*")]
+    #[regex(r"[\p{L}_][\p{L}0-9_$]*")]
     Ident,
 
     #[token("::")]

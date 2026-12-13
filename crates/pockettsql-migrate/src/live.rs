@@ -17,7 +17,7 @@ use crate::model::{
     UniqueConstraintDef, VerifyTableResult,
 };
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct LiveMigrateOptions {
     pub source: String,
     pub databases: Vec<String>,
@@ -30,6 +30,36 @@ pub struct LiveMigrateOptions {
     pub trust_server_certificate: Option<bool>,
     pub batch_size: usize,
     pub strict_modules: bool,
+    pub rename_dbs: HashMap<String, String>,
+    pub exclude_table_data: Vec<String>,
+}
+
+fn resolve_target_db_name(rename_dbs: &HashMap<String, String>, src_name: &str) -> Option<String> {
+    rename_dbs
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(src_name))
+        .map(|(_, v)| v.clone())
+}
+
+fn normalize_table_pattern(raw: &str) -> String {
+    raw.trim()
+        .split('.')
+        .map(|part| {
+            let p = part.trim();
+            let p = p.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(p);
+            p.to_ascii_lowercase()
+        })
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+fn is_table_excluded(exclude_table_data: &[String], schema: &str, name: &str) -> bool {
+    let qualified = format!("{}.{}", schema.to_ascii_lowercase(), name.to_ascii_lowercase());
+    let unqualified = name.to_ascii_lowercase();
+    exclude_table_data.iter().any(|pat| {
+        let norm = normalize_table_pattern(pat);
+        norm == qualified || norm == unqualified
+    })
 }
 
 pub async fn migrate_live(opts: &LiveMigrateOptions) -> Result<MigrationReport, SqlError> {
@@ -62,7 +92,10 @@ pub async fn migrate_live(opts: &LiveMigrateOptions) -> Result<MigrationReport, 
     if opts.dry_run {
         let mut results = Vec::with_capacity(target_dbs.len());
         for db_name in &target_dbs {
-            let extracted = extract_live_database(&mut client, db_name).await?;
+            let mut extracted = extract_live_database(&mut client, db_name).await?;
+            if let Some(target_name) = resolve_target_db_name(&opts.rename_dbs, db_name) {
+                extracted.name = target_name;
+            }
             results.push(validate_dry_run(&extracted));
         }
         return Ok(MigrationReport {
@@ -78,13 +111,36 @@ pub async fn migrate_live(opts: &LiveMigrateOptions) -> Result<MigrationReport, 
     let batch_sz = opts.batch_size.max(100);
 
     for db_name in &target_dbs {
-        let extracted = extract_live_database(&mut client, db_name).await?;
+        let mut extracted = extract_live_database(&mut client, db_name).await?;
+        if let Some(target_name) = resolve_target_db_name(&opts.rename_dbs, db_name) {
+            extracted.name = target_name;
+        }
         let mut sess = create_target_database(&engine, &extracted, opts.replace)?;
 
+        let mut warnings = extracted.warnings.clone();
         let mut table_max_ids = Vec::with_capacity(extracted.tables.len());
         let mut table_summaries = Vec::with_capacity(extracted.tables.len());
 
         for t in &extracted.tables {
+            if is_table_excluded(&opts.exclude_table_data, &t.schema, &t.name) {
+                table_max_ids.push(None);
+                table_summaries.push(TableMigrationSummary {
+                    schema: t.schema.clone(),
+                    name: t.name.clone(),
+                    rows_loaded: 0,
+                    verification: None,
+                });
+                warnings.push(MigrationWarning {
+                    category: "data_excluded".to_string(),
+                    object_name: format!("{}.{}", t.schema, t.name),
+                    message: format!(
+                        "Row data skipped by --exclude-table-data for '{}.{}'.",
+                        t.schema, t.name
+                    ),
+                });
+                continue;
+            }
+
             let loadable: Vec<&ColumnDef> = t.columns.iter().filter(|c| c.is_loadable()).collect();
             let mut max_id: Option<i64> = None;
             let loaded_cnt =
@@ -105,7 +161,6 @@ pub async fn migrate_live(opts: &LiveMigrateOptions) -> Result<MigrationReport, 
             });
         }
 
-        let mut warnings = extracted.warnings.clone();
         let modules_applied = finalize_target_database(
             &mut sess,
             &extracted,

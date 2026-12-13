@@ -1,0 +1,12 @@
+/target
+*.db
+*.db-wal
+*.db-shm
+.DS_Store
+node_modules/
+/fuzz/target
+/fuzz/artifacts
+/fuzz/corpus
+tests/dotnet-compat/bin/
+tests/dotnet-compat/obj/
+tests/dotnet-compat/TestResults/

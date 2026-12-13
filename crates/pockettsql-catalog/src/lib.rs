@@ -1,0 +1,85 @@
+pub mod applock;
+pub mod broker;
+pub mod fts;
+pub mod functions;
+pub mod hierarchy;
+pub mod instance;
+pub mod schema;
+pub mod spatial;
+pub mod tz;
+pub mod xml;
+
+pub use applock::{AppLockRegistry, LockOwner};
+pub use broker::BrokerRegistry;
+pub use functions::{
+    SequenceState, SessionRuntimeInfo, parse_datetime_any, register_sqlite_extensions,
+};
+pub use instance::{FileIoPolicy, Instance, StorageConfig, StorageMode, SyncMode};
+pub use schema::{
+    ColumnCatalogMeta, FullTextIndexMeta, ModuleMeta, ParamCatalogMeta, SecurityPolicyMeta,
+    TableMeta, TemporalMeta, TriggerMeta, create_fulltext_catalog, create_fulltext_index_meta,
+    create_synonym, create_table_type, drop_extended_property, drop_fulltext_catalog,
+    drop_fulltext_index_meta, drop_module, drop_synonym, drop_table_type, drop_trigger,
+    ensure_schema, find_active_rls_policies, find_fulltext_index, find_module, find_synonym,
+    find_table, find_table_type, find_temporal_meta, find_triggers_for_table,
+    initialize_db_catalog, load_columns, physical_table_name, record_check_constraint,
+    resolve_system_view, set_temporal_enabled, sync_databases_cache, upsert_extended_property,
+    upsert_module, upsert_module_parameters, upsert_temporal_meta, upsert_trigger,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use parking_lot::RwLock;
+    use std::sync::Arc;
+
+    #[test]
+    fn instance_multi_db_and_collation_udfs() {
+        let inst = Instance::in_memory().unwrap();
+        inst.create_database("TestApp").unwrap();
+        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("TestApp", "sa")));
+        let (canonical, conn) = inst.open_database_connection("testapp", rt).unwrap();
+        assert_eq!(canonical, "TestApp");
+
+        let len: i64 = conn
+            .query_row("SELECT tsql_len('abc   ')", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(len, 3);
+
+        let eq: i64 = conn
+            .query_row(
+                "SELECT 'İlyas' = 'İLYAS  ' COLLATE SQL_Latin1_General_CP1_CI_AS",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(eq, 1);
+
+        let dec_cmp: i64 = conn
+            .query_row("SELECT tsql_dec_cmp('100.00', '20.00')", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(dec_cmp, 1);
+
+        let db_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM __view_sys_databases WHERE name = 'TestApp'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(db_count, 1);
+
+        // Verify JSON, split, and SQLite 3.44+ GROUP_CONCAT ORDER BY syntax
+        let jv: String = conn
+            .query_row(r#"SELECT tsql_json_value('{"user":{"name":"ilyas"}}', '$.user.name')"#, [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(jv, "ilyas");
+
+        let split_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM json_each(tsql_split_json('a,b,c', ','))", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(split_cnt, 3);
+
+        conn.execute_batch("CREATE TEMP TABLE gc_test (k TEXT); INSERT INTO gc_test VALUES ('b'), ('a'), ('c');").unwrap();
+        let gc: String = conn
+            .query_row("SELECT GROUP_CONCAT(k, ',' ORDER BY k DESC) FROM gc_test", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(gc, "c,b,a");
+    }
+}

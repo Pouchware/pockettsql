@@ -1,0 +1,334 @@
+use logos::Logos;
+use pockettsql_types::SqlError;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Span {
+    pub start: usize,
+    pub end: usize,
+    pub line: i32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Token {
+    pub kind: TokenKind,
+    pub span: Span,
+    pub lexeme: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TokenKind {
+    Ident(String),
+    BracketIdent(String),
+    QuotedIdent(String),
+    Var(String),
+    SysVar(String),
+    TempTable(String),
+    GlobalTempTable(String),
+    DollarIdent(String),
+    StringLit { value: String, is_unicode: bool },
+    HexLit(Vec<u8>),
+    IntLit(String),
+    FloatLit(String),
+    // Punctuation & Operators
+    LParen,
+    RParen,
+    Comma,
+    Semicolon,
+    Dot,
+    Star,
+    Plus,
+    Minus,
+    Slash,
+    Percent,
+    Eq,
+    Neq,      // <> or !=
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    PlusEq,
+    MinusEq,
+    StarEq,
+    SlashEq,
+    PercentEq,
+    Amp,
+    Pipe,
+    PipePipe,
+    Caret,
+    Tilde,
+    Colon,
+    ColonColon,
+}
+
+#[derive(Logos, Debug, PartialEq)]
+#[logos(skip r"[ \t\r\n]+")]
+#[logos(skip r"--[^\r\n]*")]
+enum RawToken {
+    #[regex(r"/\*", skip_block_comment)]
+    BlockComment,
+
+    #[regex(r"[Nn]'([^']|'')*'")]
+    NString,
+
+    #[regex(r"'([^']|'')*'")]
+    String,
+
+    #[regex(r"\[([^\]]|\]\])*\]")]
+    BracketIdent,
+
+    #[regex(r#""([^"]|"")*""#)]
+    QuotedIdent,
+
+    #[regex(r"@@[a-zA-Z_][a-zA-Z0-9_]*")]
+    SysVar,
+
+    #[regex(r"@[a-zA-Z_][a-zA-Z0-9_]*")]
+    Var,
+
+    #[regex(r"##[a-zA-Z_][a-zA-Z0-9_]*")]
+    GlobalTemp,
+
+    #[regex(r"#[a-zA-Z_][a-zA-Z0-9_]*")]
+    Temp,
+
+    #[regex(r"\$[a-zA-Z_][a-zA-Z0-9_]*")]
+    DollarIdent,
+
+    #[regex(r"0[xX][0-9a-fA-F]*")]
+    Hex,
+
+    #[regex(r"[0-9]+\.[0-9]+([eE][+-]?[0-9]+)?")]
+    #[regex(r"[0-9]+[eE][+-]?[0-9]+")]
+    #[regex(r"\.[0-9]+([eE][+-]?[0-9]+)?")]
+    Float,
+
+    #[regex(r"[0-9]+")]
+    Int,
+
+    #[regex(r"[a-zA-Z_][a-zA-Z0-9_$]*")]
+    Ident,
+
+    #[token("::")]
+    ColonColon,
+    #[token(":")]
+    Colon,
+    #[token("<>")]
+    NeqAngle,
+    #[token("!=")]
+    NeqBang,
+    #[token("<=")]
+    Le,
+    #[token(">=")]
+    Ge,
+    #[token("+=")]
+    PlusEq,
+    #[token("-=")]
+    MinusEq,
+    #[token("*=")]
+    StarEq,
+    #[token("/=")]
+    SlashEq,
+    #[token("%=")]
+    PercentEq,
+    #[token("(")]
+    LParen,
+    #[token(")")]
+    RParen,
+    #[token(",")]
+    Comma,
+    #[token(";")]
+    Semicolon,
+    #[token(".")]
+    Dot,
+    #[token("*")]
+    Star,
+    #[token("+")]
+    Plus,
+    #[token("-")]
+    Minus,
+    #[token("/")]
+    Slash,
+    #[token("%")]
+    Percent,
+    #[token("=")]
+    Eq,
+    #[token("<")]
+    Lt,
+    #[token(">")]
+    Gt,
+    #[token("&")]
+    Amp,
+    #[token("||")]
+    PipePipe,
+    #[token("|")]
+    Pipe,
+    #[token("^")]
+    Caret,
+    #[token("~")]
+    Tilde,
+}
+
+/// T-SQL supports nested block comments `/* outer /* inner */ outer */`.
+fn skip_block_comment(lex: &mut logos::Lexer<RawToken>) -> logos::Skip {
+    let rem = lex.remainder();
+    let bytes = rem.as_bytes();
+    let mut depth: usize = 1;
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            depth += 1;
+            i += 2;
+        } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+            depth -= 1;
+            i += 2;
+            if depth == 0 {
+                lex.bump(i);
+                return logos::Skip;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    lex.bump(bytes.len());
+    logos::Skip
+}
+
+pub fn tokenize(input: &str) -> Result<Vec<Token>, SqlError> {
+    let line_starts = compute_line_starts(input);
+    let mut tokens = Vec::new();
+    let mut lexer = RawToken::lexer(input);
+
+    while let Some(res) = lexer.next() {
+        let range = lexer.span();
+        let line = line_for_offset(&line_starts, range.start);
+        let slice = lexer.slice();
+        let span = Span {
+            start: range.start,
+            end: range.end,
+            line,
+        };
+
+        let tok = match res {
+            Ok(raw) => match raw {
+                RawToken::BlockComment => continue,
+                RawToken::NString => {
+                    let inner = &slice[2..slice.len() - 1];
+                    TokenKind::StringLit {
+                        value: inner.replace("''", "'"),
+                        is_unicode: true,
+                    }
+                }
+                RawToken::String => {
+                    let inner = &slice[1..slice.len() - 1];
+                    TokenKind::StringLit {
+                        value: inner.replace("''", "'"),
+                        is_unicode: false,
+                    }
+                }
+                RawToken::BracketIdent => {
+                    let inner = &slice[1..slice.len() - 1];
+                    TokenKind::BracketIdent(inner.replace("]]", "]"))
+                }
+                RawToken::QuotedIdent => {
+                    let inner = &slice[1..slice.len() - 1];
+                    TokenKind::QuotedIdent(inner.replace("\"\"", "\""))
+                }
+                RawToken::SysVar => TokenKind::SysVar(slice[2..].to_string()),
+                RawToken::Var => TokenKind::Var(slice[1..].to_string()),
+                RawToken::GlobalTemp => TokenKind::GlobalTempTable(slice.to_string()),
+                RawToken::Temp => TokenKind::TempTable(slice.to_string()),
+                RawToken::DollarIdent => TokenKind::DollarIdent(slice.to_string()),
+                RawToken::Hex => {
+                    let hex = &slice[2..];
+                    let bytes = decode_hex(hex, line)?;
+                    TokenKind::HexLit(bytes)
+                }
+                RawToken::Float => TokenKind::FloatLit(slice.to_string()),
+                RawToken::Int => TokenKind::IntLit(slice.to_string()),
+                RawToken::Ident => TokenKind::Ident(slice.to_string()),
+                RawToken::ColonColon => TokenKind::ColonColon,
+                RawToken::Colon => TokenKind::Colon,
+                RawToken::NeqAngle | RawToken::NeqBang => TokenKind::Neq,
+                RawToken::Le => TokenKind::Le,
+                RawToken::Ge => TokenKind::Ge,
+                RawToken::PlusEq => TokenKind::PlusEq,
+                RawToken::MinusEq => TokenKind::MinusEq,
+                RawToken::StarEq => TokenKind::StarEq,
+                RawToken::SlashEq => TokenKind::SlashEq,
+                RawToken::PercentEq => TokenKind::PercentEq,
+                RawToken::LParen => TokenKind::LParen,
+                RawToken::RParen => TokenKind::RParen,
+                RawToken::Comma => TokenKind::Comma,
+                RawToken::Semicolon => TokenKind::Semicolon,
+                RawToken::Dot => TokenKind::Dot,
+                RawToken::Star => TokenKind::Star,
+                RawToken::Plus => TokenKind::Plus,
+                RawToken::Minus => TokenKind::Minus,
+                RawToken::Slash => TokenKind::Slash,
+                RawToken::Percent => TokenKind::Percent,
+                RawToken::Eq => TokenKind::Eq,
+                RawToken::Lt => TokenKind::Lt,
+                RawToken::Gt => TokenKind::Gt,
+                RawToken::Amp => TokenKind::Amp,
+                RawToken::PipePipe => TokenKind::PipePipe,
+                RawToken::Pipe => TokenKind::Pipe,
+                RawToken::Caret => TokenKind::Caret,
+                RawToken::Tilde => TokenKind::Tilde,
+            },
+            Err(()) => {
+                return Err(SqlError::syntax(
+                    format!("Incorrect syntax near '{slice}'."),
+                    line,
+                ));
+            }
+        };
+
+        tokens.push(Token {
+            kind: tok,
+            span,
+            lexeme: slice.to_string(),
+        });
+    }
+
+    Ok(tokens)
+}
+
+fn decode_hex(hex: &str, line: i32) -> Result<Vec<u8>, SqlError> {
+    if hex.is_empty() {
+        return Ok(Vec::new());
+    }
+    let padded;
+    let src = if hex.len() % 2 == 1 {
+        padded = format!("0{hex}");
+        padded.as_str()
+    } else {
+        hex
+    };
+    let mut out = Vec::with_capacity(src.len() / 2);
+    let bytes = src.as_bytes();
+    for chunk in bytes.chunks_exact(2) {
+        let s = std::str::from_utf8(chunk)
+            .map_err(|_| SqlError::syntax("Invalid hex literal.", line))?;
+        let val = u8::from_str_radix(s, 16)
+            .map_err(|_| SqlError::syntax("Invalid hex literal.", line))?;
+        out.push(val);
+    }
+    Ok(out)
+}
+
+fn compute_line_starts(input: &str) -> Vec<usize> {
+    let mut starts = vec![0];
+    for (i, b) in input.bytes().enumerate() {
+        if b == b'\n' {
+            starts.push(i + 1);
+        }
+    }
+    starts
+}
+
+fn line_for_offset(line_starts: &[usize], offset: usize) -> i32 {
+    match line_starts.binary_search(&offset) {
+        Ok(idx) => (idx + 1) as i32,
+        Err(idx) => idx as i32,
+    }
+}

@@ -1,0 +1,323 @@
+use std::fmt;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum SqlType {
+    Bit,
+    TinyInt,
+    SmallInt,
+    Int,
+    BigInt,
+    Real,
+    Float,
+    Decimal { precision: u8, scale: u8 },
+    Money,
+    Char(u16),
+    VarChar(Option<u16>),
+    NChar(u16),
+    NVarChar(Option<u16>),
+    Binary(u16),
+    VarBinary(Option<u16>),
+    UniqueIdentifier,
+    Date,
+    Time(u8),
+    DateTime,
+    DateTime2(u8),
+    DateTimeOffset(u8),
+    RowVersion,
+    Xml,
+    Json,
+    Vector(u16),
+    HierarchyId,
+    SqlVariant,
+    Geometry,
+    Geography,
+    Null,
+}
+
+impl SqlType {
+    pub fn is_numeric(&self) -> bool {
+        matches!(
+            self,
+            SqlType::Bit
+                | SqlType::TinyInt
+                | SqlType::SmallInt
+                | SqlType::Int
+                | SqlType::BigInt
+                | SqlType::Real
+                | SqlType::Float
+                | SqlType::Decimal { .. }
+                | SqlType::Money
+        )
+    }
+
+    pub fn is_integer(&self) -> bool {
+        matches!(
+            self,
+            SqlType::Bit | SqlType::TinyInt | SqlType::SmallInt | SqlType::Int | SqlType::BigInt
+        )
+    }
+
+    pub fn is_decimal(&self) -> bool {
+        matches!(self, SqlType::Decimal { .. } | SqlType::Money)
+    }
+
+    pub fn is_string(&self) -> bool {
+        matches!(
+            self,
+            SqlType::Char(_) | SqlType::VarChar(_) | SqlType::NChar(_) | SqlType::NVarChar(_)
+        )
+    }
+
+    pub fn is_binary(&self) -> bool {
+        matches!(
+            self,
+            SqlType::Binary(_) | SqlType::VarBinary(_) | SqlType::RowVersion
+        )
+    }
+
+    pub fn is_datetime(&self) -> bool {
+        matches!(
+            self,
+            SqlType::Date
+                | SqlType::Time(_)
+                | SqlType::DateTime
+                | SqlType::DateTime2(_)
+                | SqlType::DateTimeOffset(_)
+        )
+    }
+
+    /// Canonical SQL Server type name for `sys.types` / `INFORMATION_SCHEMA`.
+    pub fn sql_server_name(&self) -> &'static str {
+        match self {
+            SqlType::Bit => "bit",
+            SqlType::TinyInt => "tinyint",
+            SqlType::SmallInt => "smallint",
+            SqlType::Int => "int",
+            SqlType::BigInt => "bigint",
+            SqlType::Real => "real",
+            SqlType::Float => "float",
+            SqlType::Decimal { .. } => "decimal",
+            SqlType::Money => "money",
+            SqlType::Char(_) => "char",
+            SqlType::VarChar(_) => "varchar",
+            SqlType::NChar(_) => "nchar",
+            SqlType::NVarChar(_) => "nvarchar",
+            SqlType::Binary(_) => "binary",
+            SqlType::VarBinary(_) => "varbinary",
+            SqlType::UniqueIdentifier => "uniqueidentifier",
+            SqlType::Date => "date",
+            SqlType::Time(_) => "time",
+            SqlType::DateTime => "datetime",
+            SqlType::DateTime2(_) => "datetime2",
+            SqlType::DateTimeOffset(_) => "datetimeoffset",
+            SqlType::RowVersion => "timestamp",
+            SqlType::Xml => "xml",
+            SqlType::Json => "json",
+            SqlType::Vector(_) => "vector",
+            SqlType::HierarchyId => "hierarchyid",
+            SqlType::SqlVariant => "sql_variant",
+            SqlType::Geometry => "geometry",
+            SqlType::Geography => "geography",
+            SqlType::Null => "int",
+        }
+    }
+
+    /// SQL Server `sys.types.user_type_id` / `system_type_id`
+    pub fn system_type_id(&self) -> u8 {
+        match self {
+            SqlType::Bit => 104,
+            SqlType::TinyInt => 48,
+            SqlType::SmallInt => 52,
+            SqlType::Int | SqlType::Null => 56,
+            SqlType::BigInt => 127,
+            SqlType::Real => 59,
+            SqlType::Float => 62,
+            SqlType::Decimal { .. } => 106,
+            SqlType::Money => 60,
+            SqlType::Char(_) => 175,
+            SqlType::VarChar(_) => 167,
+            SqlType::NChar(_) => 239,
+            SqlType::NVarChar(_) => 231,
+            SqlType::Binary(_) => 173,
+            SqlType::VarBinary(_) => 165,
+            SqlType::UniqueIdentifier => 36,
+            SqlType::Date => 40,
+            SqlType::Time(_) => 41,
+            SqlType::DateTime => 61,
+            SqlType::DateTime2(_) => 42,
+            SqlType::DateTimeOffset(_) => 43,
+            SqlType::RowVersion => 189,
+            SqlType::Xml => 241,
+            SqlType::Json => 244,
+            SqlType::Vector(_) => 245,
+            SqlType::HierarchyId | SqlType::Geometry | SqlType::Geography => 240,
+            SqlType::SqlVariant => 98,
+        }
+    }
+
+    pub fn max_length_bytes(&self) -> i16 {
+        match self {
+            SqlType::Bit | SqlType::TinyInt => 1,
+            SqlType::SmallInt => 2,
+            SqlType::Int | SqlType::Real | SqlType::Null => 4,
+            SqlType::BigInt | SqlType::Float | SqlType::Money | SqlType::DateTime | SqlType::RowVersion => 8,
+            SqlType::UniqueIdentifier => 16,
+            SqlType::Date => 3,
+            SqlType::Time(_) => 5,
+            SqlType::DateTime2(_) => 8,
+            SqlType::DateTimeOffset(_) => 10,
+            SqlType::Decimal { precision, .. } => {
+                if *precision <= 9 {
+                    5
+                } else if *precision <= 19 {
+                    9
+                } else if *precision <= 28 {
+                    13
+                } else {
+                    17
+                }
+            }
+            SqlType::Char(n) => (*n).min(8000) as i16,
+            SqlType::VarChar(Some(n)) => (*n).min(8000) as i16,
+            SqlType::VarChar(None) => -1,
+            SqlType::NChar(n) => ((*n as u32) * 2).min(8000) as i16,
+            SqlType::NVarChar(Some(n)) => ((*n as u32) * 2).min(8000) as i16,
+            SqlType::NVarChar(None) | SqlType::Xml | SqlType::Json | SqlType::HierarchyId | SqlType::Geometry | SqlType::Geography => -1,
+            SqlType::Vector(d) => ((*d as u32) * 4).min(i16::MAX as u32) as i16,
+            SqlType::SqlVariant => 8016,
+            SqlType::Binary(n) => (*n).min(8000) as i16,
+            SqlType::VarBinary(Some(n)) => (*n).min(8000) as i16,
+            SqlType::VarBinary(None) => -1,
+        }
+    }
+
+    /// Encode type into canonical metadata string for `__sys_columns`.
+    pub fn serialize_spec(&self) -> String {
+        match self {
+            SqlType::Bit => "BIT".into(),
+            SqlType::TinyInt => "TINYINT".into(),
+            SqlType::SmallInt => "SMALLINT".into(),
+            SqlType::Int => "INT".into(),
+            SqlType::BigInt => "BIGINT".into(),
+            SqlType::Real => "REAL".into(),
+            SqlType::Float => "FLOAT".into(),
+            SqlType::Decimal { precision, scale } => format!("DECIMAL({precision},{scale})"),
+            SqlType::Money => "MONEY".into(),
+            SqlType::Char(n) => format!("CHAR({n})"),
+            SqlType::VarChar(Some(n)) => format!("VARCHAR({n})"),
+            SqlType::VarChar(None) => "VARCHAR(MAX)".into(),
+            SqlType::NChar(n) => format!("NCHAR({n})"),
+            SqlType::NVarChar(Some(n)) => format!("NVARCHAR({n})"),
+            SqlType::NVarChar(None) => "NVARCHAR(MAX)".into(),
+            SqlType::Binary(n) => format!("BINARY({n})"),
+            SqlType::VarBinary(Some(n)) => format!("VARBINARY({n})"),
+            SqlType::VarBinary(None) => "VARBINARY(MAX)".into(),
+            SqlType::UniqueIdentifier => "UNIQUEIDENTIFIER".into(),
+            SqlType::Date => "DATE".into(),
+            SqlType::Time(s) => format!("TIME({s})"),
+            SqlType::DateTime => "DATETIME".into(),
+            SqlType::DateTime2(s) => format!("DATETIME2({s})"),
+            SqlType::DateTimeOffset(s) => format!("DATETIMEOFFSET({s})"),
+            SqlType::RowVersion => "ROWVERSION".into(),
+            SqlType::Xml => "XML".into(),
+            SqlType::Json => "JSON".into(),
+            SqlType::Vector(d) => {
+                if *d == 0 {
+                    "VECTOR".into()
+                } else {
+                    format!("VECTOR({d})")
+                }
+            }
+            SqlType::HierarchyId => "HIERARCHYID".into(),
+            SqlType::SqlVariant => "SQL_VARIANT".into(),
+            SqlType::Geometry => "GEOMETRY".into(),
+            SqlType::Geography => "GEOGRAPHY".into(),
+            SqlType::Null => "NULL".into(),
+        }
+    }
+
+    /// Parse from serialized metadata string.
+    pub fn deserialize_spec(s: &str) -> Option<Self> {
+        let upper = s.trim().to_ascii_uppercase();
+        if let Some(inner) = upper.strip_prefix("DECIMAL(").and_then(|r| r.strip_suffix(')')) {
+            let mut parts = inner.split(',');
+            let p = parts.next()?.trim().parse().ok()?;
+            let sc = parts.next()?.trim().parse().ok()?;
+            return Some(SqlType::Decimal {
+                precision: p,
+                scale: sc,
+            });
+        }
+        if let Some(inner) = upper.strip_prefix("CHAR(").and_then(|r| r.strip_suffix(')')) {
+            return Some(SqlType::Char(inner.trim().parse().ok()?));
+        }
+        if let Some(inner) = upper.strip_prefix("VARCHAR(").and_then(|r| r.strip_suffix(')')) {
+            if inner.trim() == "MAX" {
+                return Some(SqlType::VarChar(None));
+            }
+            return Some(SqlType::VarChar(Some(inner.trim().parse().ok()?)));
+        }
+        if let Some(inner) = upper.strip_prefix("NCHAR(").and_then(|r| r.strip_suffix(')')) {
+            return Some(SqlType::NChar(inner.trim().parse().ok()?));
+        }
+        if let Some(inner) = upper.strip_prefix("NVARCHAR(").and_then(|r| r.strip_suffix(')')) {
+            if inner.trim() == "MAX" {
+                return Some(SqlType::NVarChar(None));
+            }
+            return Some(SqlType::NVarChar(Some(inner.trim().parse().ok()?)));
+        }
+        if let Some(inner) = upper.strip_prefix("BINARY(").and_then(|r| r.strip_suffix(')')) {
+            return Some(SqlType::Binary(inner.trim().parse().ok()?));
+        }
+        if let Some(inner) = upper.strip_prefix("VARBINARY(").and_then(|r| r.strip_suffix(')')) {
+            if inner.trim() == "MAX" {
+                return Some(SqlType::VarBinary(None));
+            }
+            return Some(SqlType::VarBinary(Some(inner.trim().parse().ok()?)));
+        }
+        if let Some(inner) = upper.strip_prefix("TIME(").and_then(|r| r.strip_suffix(')')) {
+            return Some(SqlType::Time(inner.trim().parse().ok()?));
+        }
+        if let Some(inner) = upper.strip_prefix("DATETIME2(").and_then(|r| r.strip_suffix(')')) {
+            return Some(SqlType::DateTime2(inner.trim().parse().ok()?));
+        }
+        if let Some(inner) = upper
+            .strip_prefix("DATETIMEOFFSET(")
+            .and_then(|r| r.strip_suffix(')'))
+        {
+            return Some(SqlType::DateTimeOffset(inner.trim().parse().ok()?));
+        }
+        if let Some(inner) = upper.strip_prefix("VECTOR(").and_then(|r| r.strip_suffix(')')) {
+            return Some(SqlType::Vector(inner.trim().parse().ok()?));
+        }
+        match upper.as_str() {
+            "BIT" => Some(SqlType::Bit),
+            "TINYINT" => Some(SqlType::TinyInt),
+            "SMALLINT" => Some(SqlType::SmallInt),
+            "INT" | "INTEGER" => Some(SqlType::Int),
+            "BIGINT" => Some(SqlType::BigInt),
+            "REAL" => Some(SqlType::Real),
+            "FLOAT" => Some(SqlType::Float),
+            "MONEY" => Some(SqlType::Money),
+            "UNIQUEIDENTIFIER" => Some(SqlType::UniqueIdentifier),
+            "DATE" => Some(SqlType::Date),
+            "DATETIME" => Some(SqlType::DateTime),
+            "ROWVERSION" | "TIMESTAMP" => Some(SqlType::RowVersion),
+            "XML" => Some(SqlType::Xml),
+            "JSON" => Some(SqlType::Json),
+            "VECTOR" => Some(SqlType::Vector(0)),
+            "HIERARCHYID" => Some(SqlType::HierarchyId),
+            "SQL_VARIANT" => Some(SqlType::SqlVariant),
+            "GEOMETRY" => Some(SqlType::Geometry),
+            "GEOGRAPHY" => Some(SqlType::Geography),
+            "NULL" => Some(SqlType::Null),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for SqlType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.serialize_spec())
+    }
+}

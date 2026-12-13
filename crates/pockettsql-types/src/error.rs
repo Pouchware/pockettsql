@@ -1,0 +1,118 @@
+use thiserror::Error;
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+#[error("Msg {number}, Level {severity}, State {state}, Line {line}: {message}")]
+pub struct SqlError {
+    pub number: i32,
+    pub state: u8,
+    pub severity: u8,
+    pub message: String,
+    pub line: i32,
+}
+
+impl SqlError {
+    pub fn new(number: i32, severity: u8, state: u8, message: impl Into<String>) -> Self {
+        Self {
+            number,
+            state,
+            severity,
+            message: message.into(),
+            line: 1,
+        }
+    }
+
+    pub fn with_line(mut self, line: i32) -> Self {
+        self.line = line.max(1);
+        self
+    }
+
+    pub fn syntax(message: impl Into<String>, line: i32) -> Self {
+        Self::new(102, 15, 1, message).with_line(line)
+    }
+
+    pub fn undeclared_variable(name: &str) -> Self {
+        Self::new(
+            137,
+            15,
+            2,
+            format!("Must declare the scalar variable \"{name}\"."),
+        )
+    }
+
+    pub fn invalid_column(name: &str) -> Self {
+        Self::new(207, 16, 1, format!("Invalid column name '{name}'."))
+    }
+
+    pub fn invalid_object(name: &str) -> Self {
+        Self::new(208, 16, 1, format!("Invalid object name '{name}'."))
+    }
+
+    pub fn conversion_failed(value: &str, target: &str) -> Self {
+        Self::new(
+            245,
+            16,
+            1,
+            format!("Conversion failed when converting the value '{value}' to data type {target}."),
+        )
+    }
+
+    pub fn cannot_insert_null(column: &str, table: &str) -> Self {
+        Self::new(
+            515,
+            16,
+            2,
+            format!("Cannot insert the value NULL into column '{column}', table '{table}'; column does not allow nulls."),
+        )
+    }
+
+    pub fn fk_violation(detail: impl Into<String>) -> Self {
+        Self::new(547, 16, 0, detail)
+    }
+
+    pub fn unique_violation(detail: impl Into<String>) -> Self {
+        Self::new(2627, 14, 1, detail)
+    }
+
+    pub fn object_already_exists(name: &str) -> Self {
+        Self::new(
+            2714,
+            16,
+            6,
+            format!("There is already an object named '{name}' in the database."),
+        )
+    }
+
+    pub fn database_already_exists(name: &str) -> Self {
+        Self::new(
+            1801,
+            16,
+            3,
+            format!("Database '{name}' already exists. Choose a different database name."),
+        )
+    }
+
+    pub fn database_not_found(name: &str) -> Self {
+        Self::new(
+            911,
+            16,
+            1,
+            format!("Database '{name}' does not exist. Make sure that the name is entered correctly."),
+        )
+    }
+
+    pub fn divide_by_zero() -> Self {
+        Self::new(8134, 16, 1, "Divide by zero error encountered.")
+    }
+
+    pub fn arithmetic_overflow(detail: impl Into<String>) -> Self {
+        Self::new(8115, 16, 2, detail)
+    }
+
+    pub fn user_error(number: i32, severity: u8, state: u8, message: impl Into<String>) -> Self {
+        Self::new(number, severity, state, message)
+    }
+
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self::new(50000, 16, 1, message)
+    }
+}

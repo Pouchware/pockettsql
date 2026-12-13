@@ -1,0 +1,168 @@
+use std::cmp::Ordering;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Collation {
+    #[default]
+    SqlLatin1GeneralCp1CiAs,
+    SqlLatin1GeneralCp1CsAs,
+    Latin1General100CiAsUtf8,
+    Latin1GeneralBin2,
+    TurkishCiAs,
+    TurkishCsAs,
+}
+
+impl Collation {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Collation::SqlLatin1GeneralCp1CiAs => "SQL_Latin1_General_CP1_CI_AS",
+            Collation::SqlLatin1GeneralCp1CsAs => "SQL_Latin1_General_CP1_CS_AS",
+            Collation::Latin1General100CiAsUtf8 => "Latin1_General_100_CI_AS_UTF8",
+            Collation::Latin1GeneralBin2 => "Latin1_General_BIN2",
+            Collation::TurkishCiAs => "Turkish_CI_AS",
+            Collation::TurkishCsAs => "Turkish_CS_AS",
+        }
+    }
+}
+
+/// Maps any supported SQL Server collation name to its registered SQLite collation name.
+pub fn canonical_collation_name(raw: &str) -> Option<&'static str> {
+    let clean = raw
+        .trim()
+        .trim_matches(|c| c == '[' || c == ']')
+        .to_ascii_uppercase();
+    match clean.as_str() {
+        "SQL_LATIN1_GENERAL_CP1_CI_AS" | "LATIN1_GENERAL_CI_AS" | "DATABASE_DEFAULT" => {
+            Some("SQL_Latin1_General_CP1_CI_AS")
+        }
+        "LATIN1_GENERAL_100_CI_AS_UTF8" | "LATIN1_GENERAL_100_CI_AS" => {
+            Some("Latin1_General_100_CI_AS_UTF8")
+        }
+        "SQL_LATIN1_GENERAL_CP1_CS_AS" => Some("SQL_Latin1_General_CP1_CS_AS"),
+        "LATIN1_GENERAL_CS_AS" | "LATIN1_GENERAL_100_CS_AS" => Some("Latin1_General_CS_AS"),
+        "LATIN1_GENERAL_BIN2" => Some("Latin1_General_BIN2"),
+        "LATIN1_GENERAL_100_BIN2" | "SQL_LATIN1_GENERAL_CP1_BIN2" | "BIN2" => {
+            Some("Latin1_General_100_BIN2")
+        }
+        "TURKISH_CI_AS" | "TURKISH_100_CI_AS" => Some("Turkish_CI_AS"),
+        "TURKISH_CS_AS" | "TURKISH_100_CS_AS" => Some("Turkish_CS_AS"),
+        _ => None,
+    }
+}
+
+/// ANSI / SQL Server string comparison trims trailing ASCII spaces (`'abc' == 'abc   '`).
+pub fn trim_trailing_spaces(s: &str) -> &str {
+    s.trim_end_matches(' ')
+}
+
+/// Compare two strings using SQL Server `SQL_Latin1_General_CP1_CI_AS` semantics:
+/// case-insensitive (Unicode-aware lowercase folding) and trailing-space-insensitive.
+pub fn compare_ci_as(a: &str, b: &str) -> Ordering {
+    let ta = trim_trailing_spaces(a);
+    let tb = trim_trailing_spaces(b);
+
+    // Fast ASCII path
+    if ta.is_ascii() && tb.is_ascii() {
+        for (ba, bb) in ta.bytes().zip(tb.bytes()) {
+            let ca = ba.to_ascii_lowercase();
+            let cb = bb.to_ascii_lowercase();
+            if ca != cb {
+                return ca.cmp(&cb);
+            }
+        }
+        return ta.len().cmp(&tb.len());
+    }
+
+    let mut ia = ta.chars().flat_map(|c| c.to_lowercase());
+    let mut ib = tb.chars().flat_map(|c| c.to_lowercase());
+    loop {
+        match (ia.next(), ib.next()) {
+            (Some(ca), Some(cb)) => {
+                if ca != cb {
+                    return ca.cmp(&cb);
+                }
+            }
+            (Some(_), None) => return Ordering::Greater,
+            (None, Some(_)) => return Ordering::Less,
+            (None, None) => return Ordering::Equal,
+        }
+    }
+}
+
+/// Case-sensitive, accent-sensitive, ANSI trailing-space-trimmed comparison (`*_CS_AS`).
+pub fn compare_cs_as(a: &str, b: &str) -> Ordering {
+    trim_trailing_spaces(a).cmp(trim_trailing_spaces(b))
+}
+
+/// Codepoint binary comparison (`*_BIN2`) — preserves trailing spaces and exact case.
+pub fn compare_bin2(a: &str, b: &str) -> Ordering {
+    trim_trailing_spaces(a)
+        .as_bytes()
+        .cmp(trim_trailing_spaces(b).as_bytes())
+}
+
+fn turkish_lower(c: char) -> char {
+    match c {
+        'I' => 'ı',
+        'İ' => 'i',
+        'Ç' => 'ç',
+        'Ğ' => 'ğ',
+        'Ö' => 'ö',
+        'Ş' => 'ş',
+        'Ü' => 'ü',
+        other => other.to_lowercase().next().unwrap_or(other),
+    }
+}
+
+/// Turkish `Turkish_CI_AS`: `I` <-> `ı`, `İ` <-> `i`, trailing spaces trimmed.
+pub fn compare_turkish_ci_as(a: &str, b: &str) -> Ordering {
+    let ta = trim_trailing_spaces(a);
+    let tb = trim_trailing_spaces(b);
+    let mut ia = ta.chars().map(turkish_lower);
+    let mut ib = tb.chars().map(turkish_lower);
+    loop {
+        match (ia.next(), ib.next()) {
+            (Some(ca), Some(cb)) => {
+                if ca != cb {
+                    return ca.cmp(&cb);
+                }
+            }
+            (Some(_), None) => return Ordering::Greater,
+            (None, Some(_)) => return Ordering::Less,
+            (None, None) => return Ordering::Equal,
+        }
+    }
+}
+
+/// Turkish `Turkish_CS_AS`: case-sensitive, trailing spaces trimmed.
+pub fn compare_turkish_cs_as(a: &str, b: &str) -> Ordering {
+    trim_trailing_spaces(a).cmp(trim_trailing_spaces(b))
+}
+
+pub fn eq_ci_as(a: &str, b: &str) -> bool {
+    compare_ci_as(a, b) == Ordering::Equal
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ci_as_trailing_spaces_and_unicode() {
+        assert_eq!(compare_ci_as("ilyas", "ILYAS   "), Ordering::Equal);
+        assert_ne!(compare_ci_as("İlyas", "ilyas"), Ordering::Equal);
+        assert_eq!(compare_ci_as("ÜBER", "über  "), Ordering::Equal);
+        assert_eq!(compare_ci_as("abc", "abd"), Ordering::Less);
+        assert_eq!(compare_ci_as("  abc", "abc  "), Ordering::Less);
+    }
+
+    #[test]
+    fn turkish_cs_and_bin2_collations() {
+        assert_eq!(compare_turkish_ci_as("İSTANBUL", "istanbul  "), Ordering::Equal);
+        assert_eq!(compare_turkish_ci_as("ISPARTA", "ısparta"), Ordering::Equal);
+        assert_ne!(compare_turkish_ci_as("I", "i"), Ordering::Equal);
+        assert_eq!(compare_cs_as("abc   ", "abc"), Ordering::Equal);
+        assert_ne!(compare_cs_as("Abc", "abc"), Ordering::Equal);
+        assert_eq!(compare_bin2("abc ", "abc"), Ordering::Equal);
+        assert_ne!(compare_bin2("Abc", "abc"), Ordering::Equal);
+    }
+}

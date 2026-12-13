@@ -1,0 +1,9 @@
+[package]
+name = "pockettsql-parser"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+logos = { workspace = true }
+pockettsql-types = { workspace = true }

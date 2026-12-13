@@ -1,0 +1,272 @@
+use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, Weekday};
+use rusqlite::Connection;
+use rusqlite::functions::FunctionFlags;
+use rusqlite::types::{Value, ValueRef};
+
+use crate::functions::parse_datetime_any;
+
+#[derive(Debug, Clone, Copy)]
+pub struct TimeZoneSpec {
+    pub name: &'static str,
+    pub base_offset_minutes: i16,
+    pub current_utc_offset: &'static str,
+    pub dst_rule: DstRule,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DstRule {
+    None,
+    Us,
+    Eu,
+    AusEastern,
+}
+
+pub const WINDOWS_TIME_ZONES: &[TimeZoneSpec] = &[
+    TimeZoneSpec { name: "UTC", base_offset_minutes: 0, current_utc_offset: "+00:00", dst_rule: DstRule::None },
+    TimeZoneSpec { name: "Turkey Standard Time", base_offset_minutes: 180, current_utc_offset: "+03:00", dst_rule: DstRule::None },
+    TimeZoneSpec { name: "GMT Standard Time", base_offset_minutes: 0, current_utc_offset: "+00:00", dst_rule: DstRule::Eu },
+    TimeZoneSpec { name: "W. Europe Standard Time", base_offset_minutes: 60, current_utc_offset: "+01:00", dst_rule: DstRule::Eu },
+    TimeZoneSpec { name: "Central Europe Standard Time", base_offset_minutes: 60, current_utc_offset: "+01:00", dst_rule: DstRule::Eu },
+    TimeZoneSpec { name: "Romance Standard Time", base_offset_minutes: 60, current_utc_offset: "+01:00", dst_rule: DstRule::Eu },
+    TimeZoneSpec { name: "FLE Standard Time", base_offset_minutes: 120, current_utc_offset: "+02:00", dst_rule: DstRule::Eu },
+    TimeZoneSpec { name: "GTB Standard Time", base_offset_minutes: 120, current_utc_offset: "+02:00", dst_rule: DstRule::Eu },
+    TimeZoneSpec { name: "Eastern Standard Time", base_offset_minutes: -300, current_utc_offset: "-05:00", dst_rule: DstRule::Us },
+    TimeZoneSpec { name: "Central Standard Time", base_offset_minutes: -360, current_utc_offset: "-06:00", dst_rule: DstRule::Us },
+    TimeZoneSpec { name: "Mountain Standard Time", base_offset_minutes: -420, current_utc_offset: "-07:00", dst_rule: DstRule::Us },
+    TimeZoneSpec { name: "Pacific Standard Time", base_offset_minutes: -480, current_utc_offset: "-08:00", dst_rule: DstRule::Us },
+    TimeZoneSpec { name: "E. South America Standard Time", base_offset_minutes: -180, current_utc_offset: "-03:00", dst_rule: DstRule::None },
+    TimeZoneSpec { name: "Russian Standard Time", base_offset_minutes: 180, current_utc_offset: "+03:00", dst_rule: DstRule::None },
+    TimeZoneSpec { name: "Arabian Standard Time", base_offset_minutes: 240, current_utc_offset: "+04:00", dst_rule: DstRule::None },
+    TimeZoneSpec { name: "India Standard Time", base_offset_minutes: 330, current_utc_offset: "+05:30", dst_rule: DstRule::None },
+    TimeZoneSpec { name: "China Standard Time", base_offset_minutes: 480, current_utc_offset: "+08:00", dst_rule: DstRule::None },
+    TimeZoneSpec { name: "Singapore Standard Time", base_offset_minutes: 480, current_utc_offset: "+08:00", dst_rule: DstRule::None },
+    TimeZoneSpec { name: "Tokyo Standard Time", base_offset_minutes: 540, current_utc_offset: "+09:00", dst_rule: DstRule::None },
+    TimeZoneSpec { name: "AUS Eastern Standard Time", base_offset_minutes: 600, current_utc_offset: "+10:00", dst_rule: DstRule::AusEastern },
+];
+
+pub fn lookup_windows_tz(name: &str) -> Option<&'static TimeZoneSpec> {
+    let trimmed = name.trim();
+    WINDOWS_TIME_ZONES
+        .iter()
+        .find(|tz| tz.name.eq_ignore_ascii_case(trimmed))
+}
+
+fn nth_weekday_of_month(year: i32, month: u32, wd: Weekday, nth: i32) -> NaiveDate {
+    if nth > 0 {
+        let first = NaiveDate::from_ymd_opt(year, month, 1).unwrap();
+        let diff = (wd.num_days_from_monday() as i32 - first.weekday().num_days_from_monday() as i32 + 7) % 7;
+        first + Duration::days((diff + (nth - 1) * 7) as i64)
+    } else {
+        let next_m = if month == 12 {
+            NaiveDate::from_ymd_opt(year + 1, 1, 1).unwrap()
+        } else {
+            NaiveDate::from_ymd_opt(year, month + 1, 1).unwrap()
+        };
+        let last = next_m - Duration::days(1);
+        let diff = (last.weekday().num_days_from_monday() as i32 - wd.num_days_from_monday() as i32 + 7) % 7;
+        last - Duration::days(diff as i64)
+    }
+}
+
+pub fn effective_tz_offset_minutes(spec: &TimeZoneSpec, utc_dt: NaiveDateTime) -> i16 {
+    let year = utc_dt.year();
+    let in_dst = match spec.dst_rule {
+        DstRule::None => false,
+        DstRule::Us => {
+            // 2nd Sunday of March 02:00 local -> 1st Sunday of November 02:00 local
+            let start = nth_weekday_of_month(year, 3, Weekday::Sun, 2)
+                .and_hms_opt(2, 0, 0)
+                .unwrap()
+                - Duration::minutes(spec.base_offset_minutes as i64);
+            let end = nth_weekday_of_month(year, 11, Weekday::Sun, 1)
+                .and_hms_opt(2, 0, 0)
+                .unwrap()
+                - Duration::minutes((spec.base_offset_minutes + 60) as i64);
+            utc_dt >= start && utc_dt < end
+        }
+        DstRule::Eu => {
+            // Last Sunday of March 01:00 UTC -> Last Sunday of October 01:00 UTC
+            let start = nth_weekday_of_month(year, 3, Weekday::Sun, -1)
+                .and_hms_opt(1, 0, 0)
+                .unwrap();
+            let end = nth_weekday_of_month(year, 10, Weekday::Sun, -1)
+                .and_hms_opt(1, 0, 0)
+                .unwrap();
+            utc_dt >= start && utc_dt < end
+        }
+        DstRule::AusEastern => {
+            // 1st Sunday of October 02:00 -> 1st Sunday of April 03:00
+            let apr_end = nth_weekday_of_month(year, 4, Weekday::Sun, 1)
+                .and_hms_opt(3, 0, 0)
+                .unwrap()
+                - Duration::minutes((spec.base_offset_minutes + 60) as i64);
+            let oct_start = nth_weekday_of_month(year, 10, Weekday::Sun, 1)
+                .and_hms_opt(2, 0, 0)
+                .unwrap()
+                - Duration::minutes(spec.base_offset_minutes as i64);
+            utc_dt < apr_end || utc_dt >= oct_start
+        }
+    };
+    spec.base_offset_minutes + if in_dst { 60 } else { 0 }
+}
+
+pub fn parse_offset_spec(raw: &str) -> Option<i16> {
+    let t = raw.trim();
+    if t.eq_ignore_ascii_case("Z") {
+        return Some(0);
+    }
+    if let Ok(mins) = t.parse::<i16>() {
+        return Some(mins.clamp(-840, 840));
+    }
+    let (sign, rest) = if let Some(r) = t.strip_prefix('+') {
+        (1i16, r)
+    } else if let Some(r) = t.strip_prefix('-') {
+        (-1i16, r)
+    } else {
+        return None;
+    };
+    let mut parts = rest.split(':');
+    let hh: i16 = parts.next()?.trim().parse().ok()?;
+    let mm: i16 = parts.next()?.trim().parse().ok()?;
+    if hh > 14 || mm >= 60 {
+        return None;
+    }
+    Some(sign * (hh * 60 + mm))
+}
+
+pub fn parse_datetimeoffset_any(raw: &str) -> Option<(NaiveDateTime, i16)> {
+    let t = raw.trim();
+    if let Some(stripped) = t.strip_suffix('Z').or_else(|| t.strip_suffix('z')) {
+        let dt = parse_datetime_any(stripped.trim())?;
+        return Some((dt, 0));
+    }
+    // Check trailing +HH:MM or -HH:MM
+    if t.len() >= 6 {
+        let split_at = t.len() - 6;
+        let tail = &t[split_at..];
+        if (tail.starts_with('+') || tail.starts_with('-'))
+            && tail.as_bytes()[3] == b':'
+            && let Some(off) = parse_offset_spec(tail)
+        {
+            let dt = parse_datetime_any(t[..split_at].trim())?;
+            return Some((dt, off));
+        }
+    }
+    let dt = parse_datetime_any(t)?;
+    Some((dt, 0))
+}
+
+pub fn format_datetimeoffset(dt: NaiveDateTime, offset_minutes: i16) -> String {
+    let sign = if offset_minutes >= 0 { '+' } else { '-' };
+    let abs = offset_minutes.abs();
+    format!(
+        "{} {}{:02}:{:02}",
+        dt.format("%Y-%m-%d %H:%M:%S%.3f"),
+        sign,
+        abs / 60,
+        abs % 60
+    )
+}
+
+fn value_str(v: ValueRef<'_>) -> String {
+    match v {
+        ValueRef::Null => String::new(),
+        ValueRef::Integer(i) => i.to_string(),
+        ValueRef::Real(f) => f.to_string(),
+        ValueRef::Text(t) => String::from_utf8_lossy(t).into_owned(),
+        ValueRef::Blob(_) => String::new(),
+    }
+}
+
+pub fn register_timezone_udfs(conn: &Connection) -> rusqlite::Result<()> {
+    conn.create_scalar_function(
+        "tsql_at_time_zone",
+        3,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            let v_raw = ctx.get_raw(0);
+            let tz_raw = ctx.get_raw(1);
+            if matches!(v_raw, ValueRef::Null) || matches!(tz_raw, ValueRef::Null) {
+                return Ok(Value::Null);
+            }
+            let s = value_str(v_raw);
+            let tz_name = value_str(tz_raw);
+            let is_dto = ctx.get::<i64>(2).unwrap_or(0) != 0;
+
+            let spec = lookup_windows_tz(&tz_name).ok_or_else(|| {
+                rusqlite::Error::UserFunctionError(
+                    format!("The time zone parameter '{tz_name}' provided to AT TIME ZONE clause is invalid.").into(),
+                )
+            })?;
+
+            if is_dto {
+                let (local_dt, src_off) = parse_datetimeoffset_any(&s).ok_or_else(|| {
+                    rusqlite::Error::UserFunctionError(format!("Invalid datetimeoffset '{s}'").into())
+                })?;
+                let utc_dt = local_dt - Duration::minutes(src_off as i64);
+                let tgt_off = effective_tz_offset_minutes(spec, utc_dt);
+                let tgt_local = utc_dt + Duration::minutes(tgt_off as i64);
+                Ok(Value::Text(format_datetimeoffset(tgt_local, tgt_off)))
+            } else {
+                let wall_dt = parse_datetime_any(&s).ok_or_else(|| {
+                    rusqlite::Error::UserFunctionError(format!("Invalid datetime '{s}'").into())
+                })?;
+                let approx_utc = wall_dt - Duration::minutes(spec.base_offset_minutes as i64);
+                let off = effective_tz_offset_minutes(spec, approx_utc);
+                Ok(Value::Text(format_datetimeoffset(wall_dt, off)))
+            }
+        },
+    )?;
+
+    conn.create_scalar_function(
+        "tsql_switchoffset",
+        2,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            let v_raw = ctx.get_raw(0);
+            let off_raw = ctx.get_raw(1);
+            if matches!(v_raw, ValueRef::Null) || matches!(off_raw, ValueRef::Null) {
+                return Ok(Value::Null);
+            }
+            let s = value_str(v_raw);
+            let (local_dt, src_off) = parse_datetimeoffset_any(&s).ok_or_else(|| {
+                rusqlite::Error::UserFunctionError(format!("Invalid datetimeoffset '{s}'").into())
+            })?;
+            let new_off = match off_raw {
+                ValueRef::Integer(i) => (i as i16).clamp(-840, 840),
+                other => parse_offset_spec(&value_str(other)).ok_or_else(|| {
+                    rusqlite::Error::UserFunctionError("Invalid timezone offset in SWITCHOFFSET".into())
+                })?,
+            };
+            let utc_dt = local_dt - Duration::minutes(src_off as i64);
+            let new_local = utc_dt + Duration::minutes(new_off as i64);
+            Ok(Value::Text(format_datetimeoffset(new_local, new_off)))
+        },
+    )?;
+
+    conn.create_scalar_function(
+        "tsql_todatetimeoffset",
+        2,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            let v_raw = ctx.get_raw(0);
+            let off_raw = ctx.get_raw(1);
+            if matches!(v_raw, ValueRef::Null) || matches!(off_raw, ValueRef::Null) {
+                return Ok(Value::Null);
+            }
+            let s = value_str(v_raw);
+            let (dt, _) = parse_datetimeoffset_any(&s).ok_or_else(|| {
+                rusqlite::Error::UserFunctionError(format!("Invalid datetime '{s}'").into())
+            })?;
+            let off = match off_raw {
+                ValueRef::Integer(i) => (i as i16).clamp(-840, 840),
+                other => parse_offset_spec(&value_str(other)).ok_or_else(|| {
+                    rusqlite::Error::UserFunctionError("Invalid timezone offset in TODATETIMEOFFSET".into())
+                })?,
+            };
+            Ok(Value::Text(format_datetimeoffset(dt, off)))
+        },
+    )?;
+
+    Ok(())
+}

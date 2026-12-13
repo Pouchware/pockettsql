@@ -1,0 +1,44 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/pockettsql-types",
+    "crates/pockettsql-parser",
+    "crates/pockettsql-catalog",
+    "crates/pockettsql-binder",
+    "crates/pockettsql-engine",
+    "crates/pockettsql-tds",
+    "crates/pockettsql-server",
+]
+exclude = ["fuzz"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+argon2 = "0.5"
+bytes = "1"
+chrono = "0.4"
+clap = { version = "4", features = ["derive"] }
+logos = "0.15"
+parking_lot = "0.12"
+rcgen = "0.13"
+regex = "1"
+rusqlite = { version = "0.32", features = ["bundled", "functions", "collation", "vtab", "modern_sqlite", "backup"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde_json = "1"
+subtle = "2"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4"] }
+
+pockettsql-types = { path = "crates/pockettsql-types" }
+pockettsql-parser = { path = "crates/pockettsql-parser" }
+pockettsql-catalog = { path = "crates/pockettsql-catalog" }
+pockettsql-binder = { path = "crates/pockettsql-binder" }
+pockettsql-engine = { path = "crates/pockettsql-engine" }
+pockettsql-tds = { path = "crates/pockettsql-tds" }

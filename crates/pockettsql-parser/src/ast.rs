@@ -1,0 +1,1032 @@
+use pockettsql_types::SqlType;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Batch {
+    pub statements: Vec<Stmt>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ObjectName {
+    pub parts: Vec<String>,
+}
+
+impl ObjectName {
+    pub fn single(name: impl Into<String>) -> Self {
+        Self {
+            parts: vec![name.into()],
+        }
+    }
+
+    pub fn table_name(&self) -> &str {
+        self.parts.last().map(|s| s.as_str()).unwrap_or("")
+    }
+
+    pub fn schema_name(&self) -> Option<&str> {
+        if self.parts.len() >= 2 {
+            Some(self.parts[self.parts.len() - 2].as_str())
+        } else {
+            None
+        }
+    }
+
+    pub fn db_name(&self) -> Option<&str> {
+        if self.parts.len() >= 3 {
+            Some(self.parts[self.parts.len() - 3].as_str())
+        } else {
+            None
+        }
+    }
+
+    pub fn display(&self) -> String {
+        self.parts.join(".")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
+pub enum Stmt {
+    Select(SelectStmt),
+    Insert(InsertStmt),
+    InsertBulk {
+        table: ObjectName,
+        columns: Vec<(String, SqlType)>,
+        keep_identity: bool,
+    },
+    Update(UpdateStmt),
+    Delete(DeleteStmt),
+    CreateDatabase {
+        name: String,
+    },
+    DropDatabase {
+        name: String,
+        if_exists: bool,
+    },
+    AlterDatabase {
+        name: String,
+        compatibility_level: Option<i32>,
+    },
+    UseDatabase {
+        name: String,
+    },
+    CreateSchema {
+        name: String,
+    },
+    DropSchema {
+        name: String,
+        if_exists: bool,
+    },
+    CreateLogin {
+        name: String,
+        password: String,
+    },
+    DropLogin {
+        name: String,
+        if_exists: bool,
+    },
+    CreateSequence {
+        name: ObjectName,
+        start_with: Option<i64>,
+        increment_by: i64,
+        min_value: Option<i64>,
+        max_value: Option<i64>,
+        cycle: bool,
+    },
+    DropSequence {
+        name: ObjectName,
+        if_exists: bool,
+    },
+    DeclareCursor {
+        name: String,
+        query: Box<SelectStmt>,
+    },
+    OpenCursor {
+        name: String,
+    },
+    FetchCursor {
+        name: String,
+        into_vars: Vec<String>,
+    },
+    CloseCursor {
+        name: String,
+    },
+    DeallocateCursor {
+        name: String,
+    },
+    BackupDatabase {
+        name: String,
+        disk_path: String,
+    },
+    RestoreDatabase {
+        name: String,
+        disk_path: String,
+        replace: bool,
+    },
+    CreateTable(CreateTableStmt),
+    DropTable {
+        name: ObjectName,
+        if_exists: bool,
+    },
+    AlterTable(AlterTableStmt),
+    CreateIndex(CreateIndexStmt),
+    DropIndex {
+        name: String,
+        table: Option<ObjectName>,
+        if_exists: bool,
+    },
+    CreateFullTextCatalog {
+        name: String,
+        is_default: bool,
+    },
+    DropFullTextCatalog {
+        name: String,
+    },
+    CreateFullTextIndex {
+        table: ObjectName,
+        columns: Vec<String>,
+        key_index: Option<String>,
+        catalog: Option<String>,
+    },
+    DropFullTextIndex {
+        table: ObjectName,
+    },
+    CreateSpatialIndex {
+        name: String,
+        table: ObjectName,
+        column: String,
+    },
+    CreateMessageType {
+        name: String,
+        validation: String,
+    },
+    DropMessageType {
+        name: String,
+    },
+    CreateContract {
+        name: String,
+        usages: Vec<(String, String)>,
+    },
+    DropContract {
+        name: String,
+    },
+    CreateQueue {
+        name: ObjectName,
+        activation_status: bool,
+        activation_proc: Option<ObjectName>,
+        max_readers: i32,
+    },
+    AlterQueue {
+        name: ObjectName,
+        activation_status: Option<bool>,
+        activation_proc: Option<ObjectName>,
+        max_readers: Option<i32>,
+    },
+    DropQueue {
+        name: ObjectName,
+    },
+    CreateUser {
+        name: String,
+        login: Option<String>,
+    },
+    DropUser {
+        name: String,
+        if_exists: bool,
+    },
+    CreateRole {
+        name: String,
+    },
+    DropRole {
+        name: String,
+        if_exists: bool,
+    },
+    AlterRole {
+        role: String,
+        add: bool,
+        member: String,
+    },
+    PermissionStmt {
+        kind: PermKind,
+        permissions: Vec<String>,
+        target: Option<ObjectName>,
+        principal: String,
+    },
+    ExecuteAsUser(String),
+    Revert,
+    CreateSecurityPolicy {
+        name: ObjectName,
+        predicate_func: ObjectName,
+        predicate_arg_col: String,
+        target: ObjectName,
+        enabled: bool,
+    },
+    DropSecurityPolicy {
+        name: ObjectName,
+        if_exists: bool,
+    },
+    XmlModifyVar {
+        var: String,
+        dml: String,
+    },
+    CreateService {
+        name: String,
+        queue: ObjectName,
+        contracts: Vec<String>,
+    },
+    DropService {
+        name: String,
+    },
+    BeginDialog {
+        handle_var: String,
+        from_service: String,
+        to_service: Expr,
+        contract: Option<String>,
+    },
+    SendOnConversation {
+        handle: Expr,
+        message_type: Option<String>,
+        body: Option<Expr>,
+    },
+    ReceiveFromQueue {
+        top: Option<Expr>,
+        items: Vec<SelectItem>,
+        queue: ObjectName,
+        into_table: Option<String>,
+        timeout_ms: Option<Expr>,
+    },
+    EndConversation {
+        handle: Expr,
+    },
+    CreateProcedure(CreateProcedureStmt),
+    DropProcedure {
+        name: ObjectName,
+        if_exists: bool,
+    },
+    CreateFunction(CreateFunctionStmt),
+    DropFunction {
+        name: ObjectName,
+        if_exists: bool,
+    },
+    CreateTrigger(CreateTriggerStmt),
+    DropTrigger {
+        name: ObjectName,
+        if_exists: bool,
+    },
+    CreateView(CreateViewStmt),
+    DropView {
+        name: ObjectName,
+        if_exists: bool,
+    },
+    CreateTypeTable {
+        name: ObjectName,
+        columns: Vec<ColumnDef>,
+        constraints: Vec<TableConstraint>,
+    },
+    DropType {
+        name: ObjectName,
+        if_exists: bool,
+    },
+    CreateSynonym {
+        name: ObjectName,
+        target: ObjectName,
+    },
+    DropSynonym {
+        name: ObjectName,
+        if_exists: bool,
+    },
+    TruncateTable {
+        name: ObjectName,
+    },
+    DbccCheckIdent {
+        table: ObjectName,
+        reseed: Option<i64>,
+        noreseed: bool,
+    },
+    BulkInsert {
+        table: ObjectName,
+        path: String,
+        field_terminator: String,
+        row_terminator: String,
+        first_row: usize,
+        last_row: Option<usize>,
+        keep_nulls: bool,
+    },
+    Label(String),
+    Goto(String),
+    WaitForDelay(Expr),
+    Merge(MergeStmt),
+    Declare(Vec<VarDecl>),
+    DeclareTable {
+        name: String,
+        columns: Vec<ColumnDef>,
+        constraints: Vec<TableConstraint>,
+    },
+    SetVar {
+        name: String,
+        op: AssignOp,
+        value: Expr,
+    },
+    SelectAssign(SelectAssignStmt),
+    SetOption(SetOptionStmt),
+    If {
+        condition: Expr,
+        then_branch: Box<Stmt>,
+        else_branch: Option<Box<Stmt>>,
+    },
+    While {
+        condition: Expr,
+        body: Box<Stmt>,
+    },
+    Break,
+    Continue,
+    BeginEnd(Vec<Stmt>),
+    TryCatch {
+        try_body: Vec<Stmt>,
+        catch_body: Vec<Stmt>,
+    },
+    BeginTran {
+        name: Option<String>,
+    },
+    CommitTran {
+        name: Option<String>,
+    },
+    RollbackTran {
+        name: Option<String>,
+    },
+    SaveTran {
+        name: String,
+    },
+    Exec(ExecStmt),
+    Return(Option<Expr>),
+    Print(Expr),
+    Throw(Option<(Expr, Expr, Expr)>),
+    RaisError {
+        message: Expr,
+        severity: Expr,
+        state: Expr,
+    },
+    NoOp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssignOp {
+    Assign,
+    AddAssign,
+    SubAssign,
+    MulAssign,
+    DivAssign,
+    ModAssign,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct VarDecl {
+    pub name: String,
+    pub sql_type: SqlType,
+    pub init: Option<Expr>,
+    pub table_type: Option<ObjectName>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SetOptionStmt {
+    pub option: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExecStmt {
+    pub proc_name: ObjectName,
+    pub return_var: Option<String>,
+    pub args: Vec<ExecArg>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExecArg {
+    pub name: Option<String>,
+    pub value: Expr,
+    pub is_output: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SelectAssignStmt {
+    pub assignments: Vec<(String, AssignOp, Expr)>,
+    pub from: Vec<TableRef>,
+    pub where_clause: Option<Expr>,
+    pub order_by: Vec<OrderByExpr>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SelectStmt {
+    pub ctes: Vec<Cte>,
+    pub body: SetExpr,
+    pub order_by: Vec<OrderByExpr>,
+    pub offset: Option<Expr>,
+    pub fetch: Option<Expr>,
+    pub for_json: Option<ForJsonSpec>,
+    pub for_xml: Option<ForXmlSpec>,
+    pub max_recursion: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForXmlMode {
+    Raw(Option<String>),
+    Auto,
+    Path(Option<String>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForXmlSpec {
+    pub mode: ForXmlMode,
+    pub root: Option<String>,
+    pub elements: bool,
+    pub elements_xsinil: bool,
+    pub type_directive: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForJsonSpec {
+    pub auto_mode: bool,
+    pub without_array_wrapper: bool,
+    pub include_null_values: bool,
+    pub root: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cte {
+    pub name: String,
+    pub columns: Vec<String>,
+    pub query: Box<SelectStmt>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
+pub enum SetExpr {
+    Query(QuerySpec),
+    SetOp {
+        op: SetOp,
+        all: bool,
+        left: Box<SetExpr>,
+        right: Box<SetExpr>,
+    },
+    Parenthesized(Box<SelectStmt>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetOp {
+    Union,
+    Intersect,
+    Except,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateProcedureStmt {
+    pub name: ObjectName,
+    pub or_alter: bool,
+    pub params: Vec<ProcParam>,
+    pub body: Vec<Stmt>,
+    pub raw_sql: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProcParam {
+    pub name: String,
+    pub sql_type: SqlType,
+    pub default: Option<Expr>,
+    pub is_output: bool,
+    pub table_type: Option<ObjectName>,
+    pub is_readonly: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateViewStmt {
+    pub name: ObjectName,
+    pub or_alter: bool,
+    pub columns: Vec<String>,
+    pub query: Box<SelectStmt>,
+    pub raw_sql: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateFunctionStmt {
+    pub name: ObjectName,
+    pub or_alter: bool,
+    pub params: Vec<ProcParam>,
+    pub kind: FunctionKind,
+    pub raw_sql: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum FunctionKind {
+    Scalar {
+        return_type: SqlType,
+        body: Vec<Stmt>,
+    },
+    InlineTable {
+        query: Box<SelectStmt>,
+    },
+    MultiStatementTable {
+        return_var: String,
+        columns: Vec<ColumnDef>,
+        constraints: Vec<TableConstraint>,
+        body: Vec<Stmt>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateTriggerStmt {
+    pub name: ObjectName,
+    pub or_alter: bool,
+    pub table: ObjectName,
+    pub events: Vec<TriggerEvent>,
+    pub is_instead_of: bool,
+    pub body: Vec<Stmt>,
+    pub raw_sql: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriggerEvent {
+    Insert,
+    Update,
+    Delete,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MergeStmt {
+    pub target: ObjectName,
+    pub target_alias: Option<String>,
+    pub source: TableFactor,
+    pub on: Expr,
+    pub when_clauses: Vec<MergeWhen>,
+    pub output: Option<OutputClause>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum MergeWhen {
+    Matched {
+        condition: Option<Expr>,
+        action: MergeMatchedAction,
+    },
+    NotMatchedByTarget {
+        condition: Option<Expr>,
+        columns: Vec<String>,
+        values: Vec<Expr>,
+    },
+    NotMatchedBySource {
+        condition: Option<Expr>,
+        action: MergeMatchedAction,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum MergeMatchedAction {
+    Update(Vec<(String, Expr)>),
+    Delete,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct QuerySpec {
+    pub distinct: bool,
+    pub top: Option<TopClause>,
+    pub projection: Vec<SelectItem>,
+    pub into: Option<ObjectName>,
+    pub from: Vec<TableRef>,
+    pub where_clause: Option<Expr>,
+    pub group_by: Vec<Expr>,
+    pub group_by_sets: Option<Vec<Vec<Expr>>>,
+    pub having: Option<Expr>,
+    pub window_defs: Vec<NamedWindow>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NamedWindow {
+    pub name: String,
+    pub spec: WindowSpec,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TopClause {
+    pub expr: Box<Expr>,
+    pub percent: bool,
+    pub with_ties: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SelectItem {
+    Wildcard,
+    QualifiedWildcard(ObjectName),
+    Expr { expr: Expr, alias: Option<String> },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TableRef {
+    pub factor: TableFactor,
+    pub joins: Vec<Join>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TableFuncCol {
+    pub name: String,
+    pub sql_type: SqlType,
+    pub path: Option<String>,
+    pub as_json: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SystemTimeClause {
+    AsOf(Expr),
+    FromTo(Expr, Expr),
+    Between(Expr, Expr),
+    ContainedIn(Expr, Expr),
+    All,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TableFactor {
+    Table {
+        name: ObjectName,
+        system_time: Option<SystemTimeClause>,
+        alias: Option<String>,
+    },
+    Derived {
+        query: Box<SelectStmt>,
+        alias: String,
+    },
+    Values {
+        rows: Vec<Vec<Expr>>,
+        alias: String,
+        columns: Vec<String>,
+    },
+    TableFunction {
+        name: ObjectName,
+        args: Vec<Expr>,
+        with_schema: Vec<TableFuncCol>,
+        alias: Option<String>,
+    },
+    XmlNodes {
+        source: Expr,
+        xpath: Expr,
+        alias: String,
+        col_alias: String,
+    },
+    Pivot {
+        source: Box<TableFactor>,
+        agg_func: String,
+        agg_col: Expr,
+        for_col: String,
+        in_values: Vec<String>,
+        alias: Option<String>,
+    },
+    Unpivot {
+        source: Box<TableFactor>,
+        val_col: String,
+        for_col: String,
+        in_cols: Vec<String>,
+        alias: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Join {
+    pub join_type: JoinType,
+    pub right: TableFactor,
+    pub on: Option<Expr>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinType {
+    Inner,
+    Left,
+    Right,
+    Full,
+    Cross,
+    CrossApply,
+    OuterApply,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OrderByExpr {
+    pub expr: Expr,
+    pub asc: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OutputClause {
+    pub items: Vec<SelectItem>,
+    pub into_table: Option<(ObjectName, Vec<String>)>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct InsertStmt {
+    pub table: ObjectName,
+    pub columns: Vec<String>,
+    pub output: Option<OutputClause>,
+    pub source: InsertSource,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum InsertSource {
+    Values(Vec<Vec<Expr>>),
+    Select(Box<SelectStmt>),
+    Exec(ExecStmt),
+    DefaultValues,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermKind {
+    Grant,
+    Deny,
+    Revoke,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct UpdateStmt {
+    pub top: Option<TopClause>,
+    pub target: ObjectName,
+    pub alias: Option<String>,
+    pub assignments: Vec<(String, Expr)>,
+    pub xml_modifies: Vec<(String, String)>,
+    pub output: Option<OutputClause>,
+    pub from: Vec<TableRef>,
+    pub where_clause: Option<Expr>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeleteStmt {
+    pub top: Option<TopClause>,
+    pub target: ObjectName,
+    pub alias: Option<String>,
+    pub output: Option<OutputClause>,
+    pub from: Vec<TableRef>,
+    pub where_clause: Option<Expr>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateTableStmt {
+    pub name: ObjectName,
+    pub columns: Vec<ColumnDef>,
+    pub constraints: Vec<TableConstraint>,
+    pub period_system_time: Option<(String, String)>,
+    pub system_versioning: bool,
+    pub history_table: Option<ObjectName>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ColumnDef {
+    pub name: String,
+    pub sql_type: SqlType,
+    pub nullable: Option<bool>,
+    pub identity: Option<(i64, i64)>,
+    pub default: Option<Expr>,
+    pub is_primary_key: bool,
+    pub is_unique: bool,
+    pub references: Option<ForeignKeyRef>,
+    pub collation: Option<String>,
+    pub computed_expr: Option<Expr>,
+    pub persisted: bool,
+    pub check_expr: Option<Expr>,
+    pub is_row_start: bool,
+    pub is_row_end: bool,
+    pub masking_function: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ForeignKeyRef {
+    pub table: ObjectName,
+    pub columns: Vec<String>,
+    pub on_delete: Option<ReferentialAction>,
+    pub on_update: Option<ReferentialAction>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReferentialAction {
+    Cascade,
+    SetNull,
+    SetDefault,
+    NoAction,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TableConstraint {
+    PrimaryKey {
+        name: Option<String>,
+        columns: Vec<String>,
+    },
+    Unique {
+        name: Option<String>,
+        columns: Vec<String>,
+    },
+    ForeignKey {
+        name: Option<String>,
+        columns: Vec<String>,
+        references: ForeignKeyRef,
+    },
+    Check {
+        name: Option<String>,
+        expr: Expr,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlterTableStmt {
+    pub name: ObjectName,
+    pub actions: Vec<AlterTableAction>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum AlterTableAction {
+    AddColumn(ColumnDef),
+    AlterColumn(ColumnDef),
+    DropColumn(String),
+    AddConstraint(TableConstraint),
+    DropConstraint(String),
+    SetSystemVersioning {
+        enabled: bool,
+        history_table: Option<ObjectName>,
+    },
+    AlterColumnMask {
+        column: String,
+        masking_function: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateIndexStmt {
+    pub name: String,
+    pub table: ObjectName,
+    pub unique: bool,
+    pub columns: Vec<OrderByExpr>,
+    pub where_clause: Option<Expr>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Expr {
+    Null,
+    Bool(bool),
+    Int(String),
+    Float(String),
+    String { value: String, is_unicode: bool },
+    Binary(Vec<u8>),
+    Var(String),
+    SysVar(String),
+    Ident(String),
+    CompoundIdent(Vec<String>),
+    Unary {
+        op: UnaryOp,
+        expr: Box<Expr>,
+    },
+    BinaryOp {
+        op: BinaryOp,
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
+    IsNull {
+        expr: Box<Expr>,
+        negated: bool,
+    },
+    IsDistinctFrom {
+        left: Box<Expr>,
+        right: Box<Expr>,
+        negated: bool,
+    },
+    JsonObject {
+        pairs: Vec<(Expr, Expr)>,
+        absent_on_null: bool,
+    },
+    JsonArray {
+        items: Vec<Expr>,
+        absent_on_null: bool,
+    },
+    JsonObjectAgg {
+        key: Box<Expr>,
+        value: Box<Expr>,
+        absent_on_null: bool,
+    },
+    JsonArrayAgg {
+        value: Box<Expr>,
+        order_by: Vec<OrderByExpr>,
+        absent_on_null: bool,
+    },
+    InList {
+        expr: Box<Expr>,
+        list: Vec<Expr>,
+        negated: bool,
+    },
+    InSubquery {
+        expr: Box<Expr>,
+        subquery: Box<SelectStmt>,
+        negated: bool,
+    },
+    QuantifiedCompare {
+        left: Box<Expr>,
+        op: BinaryOp,
+        quantifier: Quantifier,
+        subquery: Box<SelectStmt>,
+    },
+    Between {
+        expr: Box<Expr>,
+        low: Box<Expr>,
+        high: Box<Expr>,
+        negated: bool,
+    },
+    Like {
+        expr: Box<Expr>,
+        pattern: Box<Expr>,
+        escape: Option<Box<Expr>>,
+        negated: bool,
+    },
+    Exists {
+        subquery: Box<SelectStmt>,
+        negated: bool,
+    },
+    Subquery(Box<SelectStmt>),
+    Case {
+        operand: Option<Box<Expr>>,
+        when_clauses: Vec<(Expr, Expr)>,
+        else_clause: Option<Box<Expr>>,
+    },
+    Cast {
+        expr: Box<Expr>,
+        sql_type: SqlType,
+        is_try: bool,
+    },
+    Convert {
+        sql_type: SqlType,
+        expr: Box<Expr>,
+        style: Option<Box<Expr>>,
+        is_try: bool,
+    },
+    FunctionCall {
+        name: ObjectName,
+        distinct: bool,
+        args: Vec<FunctionArg>,
+        within_group: Option<Vec<OrderByExpr>>,
+        over: Option<WindowSpec>,
+    },
+    MethodCall {
+        target: Box<Expr>,
+        method: String,
+        args: Vec<Expr>,
+    },
+    StaticMethodCall {
+        type_name: String,
+        method: String,
+        args: Vec<Expr>,
+    },
+    Collate {
+        expr: Box<Expr>,
+        collation: String,
+    },
+    AtTimeZone {
+        expr: Box<Expr>,
+        tz: Box<Expr>,
+    },
+    DollarAction,
+    Default,
+    NextValueFor(ObjectName),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum FunctionArg {
+    Star,
+    Expr(Expr),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowSpec {
+    pub window_ref: Option<String>,
+    pub partition_by: Vec<Expr>,
+    pub order_by: Vec<OrderByExpr>,
+    pub frame: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Quantifier {
+    All,
+    Any,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnaryOp {
+    Plus,
+    Minus,
+    Not,
+    BitNot,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinaryOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Concat,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Eq,
+    Neq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+}

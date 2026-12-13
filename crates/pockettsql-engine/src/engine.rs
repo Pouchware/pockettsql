@@ -4,13 +4,21 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use pockettsql_catalog::{Instance, SessionRuntimeInfo};
-use pockettsql_parser::{Batch, parse_batches};
+use pockettsql_parser::{Batch, InsertSource, SetExpr, Stmt, TableFactor, parse_batches};
 use pockettsql_types::SqlError;
 use parking_lot::{Mutex, RwLock};
 use rusqlite::OptionalExtension;
 
 use crate::broker_agent::run_msdb_job_by_id;
 use crate::session::Session;
+
+#[repr(align(64))]
+#[derive(Debug, Default)]
+pub struct QueryMetricsShard {
+    pub total_queries: AtomicU64,
+    pub total_query_duration_us: AtomicU64,
+    pub latency_buckets: [AtomicU64; 7],
+}
 
 #[derive(Debug)]
 pub struct EngineMetrics {
@@ -32,6 +40,7 @@ pub struct EngineMetrics {
     pub group_commit_ops: AtomicU64,
     /// Cumulative Prometheus histogram buckets (le = 1ms, 5ms, 25ms, 100ms, 500ms, 2s, +Inf).
     pub latency_buckets_ms: [AtomicU64; 7],
+    shards: [QueryMetricsShard; 16],
     pub error_counts: Mutex<HashMap<i32, u64>>,
     pub started_at: Instant,
 }
@@ -56,6 +65,7 @@ impl Default for EngineMetrics {
             group_commit_batches: AtomicU64::new(0),
             group_commit_ops: AtomicU64::new(0),
             latency_buckets_ms: std::array::from_fn(|_| AtomicU64::new(0)),
+            shards: std::array::from_fn(|_| QueryMetricsShard::default()),
             error_counts: Mutex::new(HashMap::new()),
             started_at: Instant::now(),
         }
@@ -66,20 +76,40 @@ impl EngineMetrics {
     const LATENCY_BOUNDS_US: [u64; 6] = [1_000, 5_000, 25_000, 100_000, 500_000, 2_000_000];
     const LATENCY_LABELS: [&'static str; 7] = ["0.001", "0.005", "0.025", "0.1", "0.5", "2.0", "+Inf"];
 
-    pub fn record_query_duration_us(&self, us: u64) -> bool {
-        self.total_query_duration_us.fetch_add(us, Ordering::Relaxed);
-        for (idx, bound) in Self::LATENCY_BOUNDS_US.iter().enumerate() {
-            if us <= *bound {
-                self.latency_buckets_ms[idx].fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        self.latency_buckets_ms[6].fetch_add(1, Ordering::Relaxed);
+    #[inline]
+    pub fn inc_queries_for_session(&self, session_id: u64) {
+        self.shards[(session_id as usize) & 15]
+            .total_queries
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn record_query_duration_for_session(&self, session_id: u64, us: u64) -> bool {
+        let shard = &self.shards[(session_id as usize) & 15];
+        shard.total_query_duration_us.fetch_add(us, Ordering::Relaxed);
+        let bucket_idx = Self::LATENCY_BOUNDS_US
+            .iter()
+            .position(|&b| us <= b)
+            .unwrap_or(6);
+        shard.latency_buckets[bucket_idx].fetch_add(1, Ordering::Relaxed);
         let threshold_ms = self.slow_query_threshold_ms.load(Ordering::Relaxed);
         if threshold_ms > 0 && us >= threshold_ms.saturating_mul(1_000) {
             self.slow_queries.fetch_add(1, Ordering::Relaxed);
             return true;
         }
         false
+    }
+
+    pub fn record_query_duration_us(&self, us: u64) -> bool {
+        self.record_query_duration_for_session(0, us)
+    }
+
+    pub fn total_queries_count(&self) -> u64 {
+        let mut total = self.total_queries.load(Ordering::Relaxed);
+        for s in &self.shards {
+            total += s.total_queries.load(Ordering::Relaxed);
+        }
+        total
     }
 
     pub fn record_error(&self, code: i32) {
@@ -94,11 +124,24 @@ impl EngineMetrics {
         let rejected = self.rejected_connections.load(Ordering::Relaxed);
         let auth_fail = self.auth_failures.load(Ordering::Relaxed);
         let rate_limited = self.rate_limited_logins.load(Ordering::Relaxed);
-        let queries = self.total_queries.load(Ordering::Relaxed);
+        let queries = self.total_queries_count();
         let errors = self.total_errors.load(Ordering::Relaxed);
         let timeouts = self.query_timeouts.load(Ordering::Relaxed);
         let slow = self.slow_queries.load(Ordering::Relaxed);
-        let dur_us = self.total_query_duration_us.load(Ordering::Relaxed);
+        let mut dur_us = self.total_query_duration_us.load(Ordering::Relaxed);
+        let mut exact_buckets = [0u64; 7];
+        for s in &self.shards {
+            dur_us += s.total_query_duration_us.load(Ordering::Relaxed);
+            for (idx, b) in s.latency_buckets.iter().enumerate() {
+                exact_buckets[idx] += b.load(Ordering::Relaxed);
+            }
+        }
+        let mut cum_buckets = [0u64; 7];
+        let mut running = 0u64;
+        for idx in 0..7 {
+            running += exact_buckets[idx];
+            cum_buckets[idx] = self.latency_buckets_ms[idx].load(Ordering::Relaxed) + running;
+        }
         let retries = self.busy_retries.load(Ordering::Relaxed);
         let bulk = self.bulk_rows_inserted.load(Ordering::Relaxed);
         let checkpoints = self.wal_checkpoints.load(Ordering::Relaxed);
@@ -162,12 +205,12 @@ pockettsql_disk_bytes {total_disk_bytes}\n\
 # TYPE pockettsql_query_duration_seconds histogram\n"
         );
         for (idx, le) in Self::LATENCY_LABELS.iter().enumerate() {
-            let cnt = self.latency_buckets_ms[idx].load(Ordering::Relaxed);
+            let cnt = cum_buckets[idx];
             out.push_str(&format!(
                 "pockettsql_query_duration_seconds_bucket{{le=\"{le}\"}} {cnt}\n"
             ));
         }
-        let total_hist = self.latency_buckets_ms[6].load(Ordering::Relaxed);
+        let total_hist = cum_buckets[6];
         out.push_str(&format!(
             "pockettsql_query_duration_seconds_sum {dur_secs:.6}\n\
 pockettsql_query_duration_seconds_count {total_hist}\n"
@@ -187,7 +230,223 @@ pockettsql_query_duration_seconds_count {total_hist}\n"
     }
 }
 
-pub type ParseCache = Arc<Mutex<HashMap<String, Arc<Vec<Batch>>>>>;
+#[derive(Clone)]
+pub struct ParsedBatchEntry {
+    pub batches: Arc<Vec<Batch>>,
+    pub has_write: bool,
+    pub has_ddl: bool,
+    pub is_fast_inline: bool,
+}
+
+#[derive(Default)]
+pub struct SharedParseCache {
+    pub map: RwLock<HashMap<String, ParsedBatchEntry>>,
+    pub epoch: AtomicU64,
+}
+
+impl SharedParseCache {
+    pub fn get(&self, sql: &str) -> Option<ParsedBatchEntry> {
+        self.map.read().get(sql).cloned()
+    }
+
+    pub fn insert(&self, sql: String, entry: ParsedBatchEntry) {
+        let mut guard = self.map.write();
+        if guard.len() >= 1024 {
+            guard.clear();
+        }
+        guard.insert(sql, entry);
+    }
+
+    pub fn clear(&self) {
+        self.map.write().clear();
+        self.epoch.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+}
+
+pub type ParseCache = Arc<SharedParseCache>;
+
+pub(crate) fn stmt_contains_write(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Select(_)
+        | Stmt::UseDatabase { .. }
+        | Stmt::Declare(_)
+        | Stmt::DeclareTable { .. }
+        | Stmt::SetVar { .. }
+        | Stmt::SelectAssign(_)
+        | Stmt::SetOption(_)
+        | Stmt::DeclareCursor { .. }
+        | Stmt::OpenCursor { .. }
+        | Stmt::FetchCursor { .. }
+        | Stmt::CloseCursor { .. }
+        | Stmt::DeallocateCursor { .. }
+        | Stmt::BeginTran { .. }
+        | Stmt::CommitTran { .. }
+        | Stmt::RollbackTran { .. }
+        | Stmt::SaveTran { .. }
+        | Stmt::Return(_)
+        | Stmt::Print(_)
+        | Stmt::Throw(_)
+        | Stmt::RaisError { .. }
+        | Stmt::WaitForDelay(_)
+        | Stmt::Label(_)
+        | Stmt::Goto(_)
+        | Stmt::Break
+        | Stmt::Continue
+        | Stmt::ExecuteAsUser(_)
+        | Stmt::Revert
+        | Stmt::XmlModifyVar { .. }
+        | Stmt::BackupDatabase { .. }
+        | Stmt::BackupLog { .. } => false,
+        Stmt::Exec(ex) => {
+            let p = ex.proc_name.table_name().to_ascii_uppercase();
+            !matches!(
+                p.as_str(),
+                "SP_HELP"
+                    | "SP_HELPTEXT"
+                    | "SP_TABLES"
+                    | "SP_COLUMNS"
+                    | "SP_PKEYS"
+                    | "SP_FKEYS"
+                    | "SP_SPACEUSED"
+                    | "SP_WHO"
+                    | "SP_WHO2"
+                    | "SP_HELP_JOB"
+                    | "SP_DESCRIBE_FIRST_RESULT_SET"
+                    | "SP_DESCRIBE_UNDECLARED_PARAMETERS"
+            )
+        }
+        Stmt::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            stmt_contains_write(then_branch)
+                || else_branch.as_deref().is_some_and(stmt_contains_write)
+        }
+        Stmt::While { body, .. } => stmt_contains_write(body),
+        Stmt::BeginEnd(list) => list.iter().any(stmt_contains_write),
+        Stmt::TryCatch {
+            try_body,
+            catch_body,
+        } => try_body.iter().any(stmt_contains_write) || catch_body.iter().any(stmt_contains_write),
+        _ => true,
+    }
+}
+
+pub(crate) fn batches_contain_write(batches: &[Batch]) -> bool {
+    batches
+        .iter()
+        .any(|b| b.statements.iter().any(stmt_contains_write))
+}
+
+pub(crate) fn stmt_is_ddl_like(stmt: &Stmt) -> bool {
+    matches!(
+        stmt,
+        Stmt::CreateDatabase { .. }
+            | Stmt::DropDatabase { .. }
+            | Stmt::AlterDatabase { .. }
+            | Stmt::CreateSchema { .. }
+            | Stmt::DropSchema { .. }
+            | Stmt::CreateLogin { .. }
+            | Stmt::DropLogin { .. }
+            | Stmt::CreateMasterKey { .. }
+            | Stmt::CreateCertificate { .. }
+            | Stmt::CreateDatabaseEncryptionKey { .. }
+            | Stmt::DropDatabaseEncryptionKey
+            | Stmt::CreateColumnMasterKey { .. }
+            | Stmt::DropColumnMasterKey { .. }
+            | Stmt::CreateColumnEncryptionKey { .. }
+            | Stmt::DropColumnEncryptionKey { .. }
+            | Stmt::CreateSequence { .. }
+            | Stmt::DropSequence { .. }
+            | Stmt::RestoreDatabase { .. }
+            | Stmt::RestoreLog { .. }
+            | Stmt::CreateTable(_)
+            | Stmt::AlterTable(_)
+            | Stmt::DropTable { .. }
+            | Stmt::CreateIndex(_)
+            | Stmt::DropIndex { .. }
+            | Stmt::CreateFullTextCatalog { .. }
+            | Stmt::DropFullTextCatalog { .. }
+            | Stmt::CreateFullTextIndex { .. }
+            | Stmt::DropFullTextIndex { .. }
+            | Stmt::CreateSpatialIndex { .. }
+            | Stmt::CreateView(_)
+            | Stmt::DropView { .. }
+            | Stmt::CreateProcedure(_)
+            | Stmt::DropProcedure { .. }
+            | Stmt::CreateFunction(_)
+            | Stmt::DropFunction { .. }
+            | Stmt::CreateTrigger(_)
+            | Stmt::DropTrigger { .. }
+            | Stmt::CreateTypeTable { .. }
+            | Stmt::DropType { .. }
+            | Stmt::CreateSynonym { .. }
+            | Stmt::DropSynonym { .. }
+            | Stmt::CreateUser { .. }
+            | Stmt::DropUser { .. }
+            | Stmt::CreateRole { .. }
+            | Stmt::DropRole { .. }
+            | Stmt::AlterRole { .. }
+            | Stmt::PermissionStmt { .. }
+            | Stmt::CreateSecurityPolicy { .. }
+            | Stmt::DropSecurityPolicy { .. }
+            | Stmt::CreateQueue { .. }
+            | Stmt::AlterQueue { .. }
+            | Stmt::DropQueue { .. }
+            | Stmt::CreateService { .. }
+            | Stmt::DropService { .. }
+            | Stmt::CreateMessageType { .. }
+            | Stmt::DropMessageType { .. }
+            | Stmt::CreateContract { .. }
+            | Stmt::DropContract { .. }
+    )
+}
+
+pub(crate) fn build_parsed_batch_entry(batches: Vec<Batch>) -> ParsedBatchEntry {
+    let has_write = batches_contain_write(&batches);
+    let has_ddl = batches
+        .iter()
+        .any(|b| b.statements.iter().any(stmt_is_ddl_like));
+    let is_fast_inline = if batches.len() == 1 && batches[0].statements.len() == 1 {
+        match &batches[0].statements[0] {
+            Stmt::Select(sel) => {
+                sel.ctes.is_empty()
+                    && sel.for_json.is_none()
+                    && sel.for_xml.is_none()
+                    && matches!(
+                        &sel.body,
+                        SetExpr::Query(q)
+                            if q.into.is_none()
+                                && q.from.len() <= 1
+                                && q.from.first().is_none_or(|t| {
+                                    t.joins.is_empty()
+                                        && matches!(
+                                            &t.factor,
+                                            TableFactor::Table { name, .. } if name.parts.len() < 4
+                                        )
+                                })
+                    )
+            }
+            Stmt::Insert(ins) => matches!(ins.source, InsertSource::Values(_)),
+            Stmt::Update(u) => u.ctes.is_empty(),
+            Stmt::Delete(d) => d.ctes.is_empty(),
+            _ => false,
+        }
+    } else {
+        false
+    };
+    ParsedBatchEntry {
+        batches: Arc::new(batches),
+        has_write,
+        has_ddl,
+        is_fast_inline,
+    }
+}
 
 pub struct Engine {
     instance: Arc<Instance>,
@@ -217,7 +476,7 @@ impl Engine {
             instance,
             next_session_id: AtomicU64::new(51),
             metrics: Arc::new(EngineMetrics::default()),
-            parse_cache: Arc::new(Mutex::new(HashMap::new())),
+            parse_cache: Arc::new(SharedParseCache::default()),
             agent_last_runs: Mutex::new(HashMap::new()),
         })
     }
@@ -232,19 +491,17 @@ impl Engine {
 
     pub fn parse_batches_cached(&self, sql: &str) -> Result<Arc<Vec<Batch>>, SqlError> {
         if sql.len() <= 8192
-            && let Some(cached) = self.parse_cache.lock().get(sql).cloned()
+            && let Some(cached) = self.parse_cache.get(sql)
         {
-            return Ok(cached);
+            return Ok(cached.batches);
         }
-        let parsed = Arc::new(parse_batches(sql)?);
+        let parsed = parse_batches(sql)?;
+        let entry = build_parsed_batch_entry(parsed);
+        let batches = Arc::clone(&entry.batches);
         if sql.len() <= 8192 {
-            let mut guard = self.parse_cache.lock();
-            if guard.len() >= 512 {
-                guard.clear();
-            }
-            guard.insert(sql.to_string(), Arc::clone(&parsed));
+            self.parse_cache.insert(sql.to_string(), entry);
         }
-        Ok(parsed)
+        Ok(batches)
     }
 
     pub fn open_session(&self, db_name: &str, login_name: &str) -> Result<Session, SqlError> {

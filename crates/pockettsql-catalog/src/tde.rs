@@ -334,11 +334,10 @@ pub fn find_column_encryption_key_id(conn: &Connection, name: &str) -> Result<i6
 }
 
 pub fn lookup_database_id(conn: &Connection, db_name: &str) -> u32 {
-    conn.query_row(
+    conn.prepare_cached(
         "SELECT database_id FROM __sys_databases_cache WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS",
-        params![db_name],
-        |r| r.get::<_, i64>(0),
     )
+    .and_then(|mut s| s.query_row(params![db_name], |r| r.get::<_, i64>(0)))
     .ok()
     .map(|v| v.max(1) as u32)
     .unwrap_or(5)
@@ -350,7 +349,7 @@ pub fn load_table_column_crypto_map(
     object_id: i64,
 ) -> Result<HashMap<String, ColumnCryptoMeta>, SqlError> {
     let mut stmt = conn
-        .prepare(
+        .prepare_cached(
             r#"
             SELECT c.name, c.type_spec, COALESCE(c.encryption_type, 1), c.column_encryption_key_id,
                    v.encrypted_value, v.encryption_algorithm_name,

@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
@@ -92,6 +92,40 @@ pub trait LinkedServerClient: Send + Sync {
 
 pub type SequenceRegistry = Arc<Mutex<HashMap<(String, String, String), SequenceState>>>;
 
+pub struct QueryStoreEntry {
+    pub count_executions: AtomicU64,
+    pub total_duration_us: AtomicU64,
+    pub last_duration_us: AtomicU64,
+    pub last_exec_epoch_ms: AtomicU64,
+    pub dirty: AtomicBool,
+}
+
+impl QueryStoreEntry {
+    fn new(elapsed_us: u64, now_epoch_ms: u64) -> Self {
+        Self {
+            count_executions: AtomicU64::new(1),
+            total_duration_us: AtomicU64::new(elapsed_us),
+            last_duration_us: AtomicU64::new(elapsed_us),
+            last_exec_epoch_ms: AtomicU64::new(now_epoch_ms),
+            dirty: AtomicBool::new(true),
+        }
+    }
+}
+
+pub struct DbQueryStore {
+    pub entries: RwLock<HashMap<String, Arc<QueryStoreEntry>>>,
+    pub has_dirty: AtomicBool,
+}
+
+impl Default for DbQueryStore {
+    fn default() -> Self {
+        Self {
+            entries: RwLock::new(HashMap::new()),
+            has_dirty: AtomicBool::new(false),
+        }
+    }
+}
+
 pub struct Instance {
     mode: StorageMode,
     /// Keeps in-memory SQLite databases alive for the lifetime of this `Instance`.
@@ -99,6 +133,10 @@ pub struct Instance {
     catalog_lock: Mutex<()>,
     initialized_dbs: Mutex<HashMap<String, u64>>,
     db_catalog_version: AtomicU64,
+    db_schema_versions: RwLock<HashMap<String, Arc<AtomicU64>>>,
+    query_stores: RwLock<HashMap<String, Arc<DbQueryStore>>>,
+    has_wal_archiver_flag: AtomicBool,
+    has_replication_hook_flag: AtomicBool,
     sa_password: RwLock<Option<String>>,
     server_version: RwLock<SqlServerVersion>,
     storage_config: RwLock<StorageConfig>,
@@ -126,6 +164,10 @@ impl Instance {
             catalog_lock: Mutex::new(()),
             initialized_dbs: Mutex::new(HashMap::new()),
             db_catalog_version: AtomicU64::new(1),
+            db_schema_versions: RwLock::new(HashMap::new()),
+            query_stores: RwLock::new(HashMap::new()),
+            has_wal_archiver_flag: AtomicBool::new(false),
+            has_replication_hook_flag: AtomicBool::new(false),
             sa_password: RwLock::new(None),
             server_version: RwLock::new(SqlServerVersion::Sql2022),
             storage_config: RwLock::new(StorageConfig::default()),
@@ -157,6 +199,10 @@ impl Instance {
             catalog_lock: Mutex::new(()),
             initialized_dbs: Mutex::new(HashMap::new()),
             db_catalog_version: AtomicU64::new(1),
+            db_schema_versions: RwLock::new(HashMap::new()),
+            query_stores: RwLock::new(HashMap::new()),
+            has_wal_archiver_flag: AtomicBool::new(false),
+            has_replication_hook_flag: AtomicBool::new(false),
             sa_password: RwLock::new(None),
             server_version: RwLock::new(SqlServerVersion::Sql2022),
             storage_config: RwLock::new(StorageConfig::default()),
@@ -353,7 +399,107 @@ impl Instance {
                 params![if enabled { 1i64 } else { 0i64 }, canonical],
             )
             .map_err(|e| SqlError::internal(e.to_string()))?;
+        self.bump_db_schema_version(&canonical);
         Ok(())
+    }
+
+    pub fn db_schema_version_handle(&self, db_name: &str) -> Arc<AtomicU64> {
+        let key = db_name.to_ascii_lowercase();
+        if let Some(h) = self.db_schema_versions.read().get(&key) {
+            return Arc::clone(h);
+        }
+        let mut guard = self.db_schema_versions.write();
+        Arc::clone(
+            guard
+                .entry(key)
+                .or_insert_with(|| Arc::new(AtomicU64::new(1))),
+        )
+    }
+
+    pub fn bump_db_schema_version(&self, db_name: &str) {
+        let h = self.db_schema_version_handle(db_name);
+        h.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn record_query_store_fast(
+        &self,
+        db_name: &str,
+        sql: &str,
+        elapsed_us: u64,
+        now_epoch_ms: u64,
+    ) {
+        let key = db_name.to_ascii_lowercase();
+        let store = {
+            if let Some(s) = self.query_stores.read().get(&key) {
+                Arc::clone(s)
+            } else {
+                let mut guard = self.query_stores.write();
+                Arc::clone(
+                    guard
+                        .entry(key)
+                        .or_insert_with(|| Arc::new(DbQueryStore::default())),
+                )
+            }
+        };
+        if let Some(entry) = store.entries.read().get(sql) {
+            entry.count_executions.fetch_add(1, Ordering::Relaxed);
+            entry.total_duration_us.fetch_add(elapsed_us, Ordering::Relaxed);
+            entry.last_duration_us.store(elapsed_us, Ordering::Relaxed);
+            entry.last_exec_epoch_ms.store(now_epoch_ms, Ordering::Relaxed);
+            entry.dirty.store(true, Ordering::Release);
+            store.has_dirty.store(true, Ordering::Release);
+            return;
+        }
+        let mut entries = store.entries.write();
+        if let Some(entry) = entries.get(sql) {
+            entry.count_executions.fetch_add(1, Ordering::Relaxed);
+            entry.total_duration_us.fetch_add(elapsed_us, Ordering::Relaxed);
+            entry.last_duration_us.store(elapsed_us, Ordering::Relaxed);
+            entry.last_exec_epoch_ms.store(now_epoch_ms, Ordering::Relaxed);
+            entry.dirty.store(true, Ordering::Release);
+            store.has_dirty.store(true, Ordering::Release);
+            return;
+        }
+        if entries.len() >= 4096 {
+            return;
+        }
+        entries.insert(
+            sql.to_string(),
+            Arc::new(QueryStoreEntry::new(elapsed_us, now_epoch_ms)),
+        );
+        store.has_dirty.store(true, Ordering::Release);
+    }
+
+    pub fn take_dirty_query_store_entries(
+        &self,
+        db_name: &str,
+    ) -> Vec<(String, u64, u64, u64, u64)> {
+        let key = db_name.to_ascii_lowercase();
+        let Some(store) = self.query_stores.read().get(&key).cloned() else {
+            return Vec::new();
+        };
+        if !store.has_dirty.swap(false, Ordering::AcqRel) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let entries = store.entries.read();
+        for (sql, entry) in entries.iter() {
+            if entry.dirty.swap(false, Ordering::AcqRel) {
+                out.push((
+                    sql.clone(),
+                    entry.count_executions.load(Ordering::Relaxed),
+                    entry.total_duration_us.load(Ordering::Relaxed),
+                    entry.last_duration_us.load(Ordering::Relaxed),
+                    entry.last_exec_epoch_ms.load(Ordering::Relaxed),
+                ));
+            }
+        }
+        out
+    }
+
+    pub fn clear_query_store(&self, db_name: &str) {
+        let key = db_name.to_ascii_lowercase();
+        self.query_stores.write().remove(&key);
     }
 
     pub fn tde_master_key(&self) -> Option<String> {
@@ -362,8 +508,15 @@ impl Instance {
 
     pub fn set_wal_archive_dir(&self, dir: Option<PathBuf>) -> Result<(), SqlError> {
         let archiver = Arc::new(WalArchiver::new(dir)?);
+        self.has_wal_archiver_flag
+            .store(archiver.is_enabled(), Ordering::Release);
         *self.wal_archiver.write() = archiver;
         Ok(())
+    }
+
+    #[inline]
+    pub fn has_wal_archiver(&self) -> bool {
+        self.has_wal_archiver_flag.load(Ordering::Relaxed)
     }
 
     pub fn wal_archiver(&self) -> Arc<WalArchiver> {
@@ -371,7 +524,14 @@ impl Instance {
     }
 
     pub fn set_replication_hook(&self, hook: Option<Arc<dyn ReplicationHook>>) {
+        self.has_replication_hook_flag
+            .store(hook.is_some(), Ordering::Release);
         *self.replication_hook.write() = hook;
+    }
+
+    #[inline]
+    pub fn has_replication_hook(&self) -> bool {
+        self.has_replication_hook_flag.load(Ordering::Relaxed)
     }
 
     pub fn replication_hook(&self) -> Option<Arc<dyn ReplicationHook>> {
@@ -570,8 +730,13 @@ impl Instance {
                     SyncMode::Full => "FULL",
                     SyncMode::Normal => "NORMAL",
                 };
+                let mmap_pragma = if use_aes {
+                    ""
+                } else {
+                    " PRAGMA mmap_size = 268435456;"
+                };
                 let pragmas = format!(
-                    "PRAGMA synchronous = {sync_kw}; PRAGMA cache_size = {}; PRAGMA wal_autocheckpoint = {}; PRAGMA temp_store = MEMORY;",
+                    "PRAGMA synchronous = {sync_kw}; PRAGMA cache_size = {}; PRAGMA wal_autocheckpoint = {}; PRAGMA temp_store = MEMORY;{mmap_pragma}",
                     sc.cache_size_kb, sc.wal_autocheckpoint
                 );
                 c.execute_batch(&pragmas)
@@ -579,6 +744,8 @@ impl Instance {
                 c
             }
         };
+
+        conn.set_prepared_statement_cache_capacity(128);
 
         register_sqlite_extensions(&conn, Arc::clone(&runtime))
             .map_err(|e| SqlError::internal(format!("Failed to register SQLite extensions: {e}")))?;
@@ -670,6 +837,7 @@ impl Instance {
         let dbs = self.list_databases_from(&master)?;
         sync_databases_cache(&master, &dbs)?;
         self.initialized_dbs.lock().insert("master".to_string(), ver);
+        self.bump_db_schema_version(name);
         Ok(())
     }
 
@@ -760,6 +928,8 @@ impl Instance {
 
         let key = name.to_ascii_lowercase();
         self.write_coordinator.close_db(name);
+        self.clear_query_store(name);
+        self.bump_db_schema_version(name);
         let _guard = self.catalog_lock.lock();
         self.initialized_dbs.lock().remove(&key);
         match &self.mode {
@@ -792,6 +962,7 @@ impl Instance {
         let dbs = self.list_databases_from(&master)?;
         sync_databases_cache(&master, &dbs)?;
         self.initialized_dbs.lock().insert("master".to_string(), ver);
+        self.bump_db_schema_version(name);
         Ok(())
     }
 
@@ -1503,6 +1674,8 @@ impl Instance {
             let dbs = self.list_databases()?;
             sync_databases_cache(&dst_conn, &dbs)?;
             self.initialized_dbs.lock().insert(key, ver);
+            self.clear_query_store(&canonical);
+            self.bump_db_schema_version(&canonical);
             Ok(backup_ts_ms)
         })();
         if let Some(tmp) = temp_plain_file {

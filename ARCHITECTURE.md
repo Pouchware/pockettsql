@@ -70,6 +70,7 @@ MS-TDS Client (sqlcmd / SqlClient / EF Core)
   - **v0.33 (Multi-Writer Transactions, Diagnostics & Enterprise Tail)**: Per-session write delta staging + atomic commit flush, `STATISTICS IO/TIME`, `SHOWPLAN_TEXT/XML`, `sys.query_store_*`, `BACKUP/RESTORE LOG`, CT/CDC retention worker, and 4-part TDS Linked Server routing.
   - **v0.34 (Differential Oracle — 0 Diffs)**: 673-scenario T-SQL/catalog corpus parity verified against live SQL Server 2022 (667/667 passed, 6 SQL 2025-only skipped) and `2017`/`2019`/`2022`/`2025` compatibility profiles.
   - **v0.35 (Final Verification Gate)**: Release & debug builds, zero-warning `clippy`, workspace test suite (56/56), `.NET 10` (18/18), `Node.js` (4/4), `Go` (`go test -count=1`), and `/healthz` `0.35.0`.
+  - **v0.36 (High-Throughput Multi-Core Performance)**: 16-shard cache-line-aligned `EngineMetrics`, L1/L2 `RwLock` `SharedParseCache`, lazy atomic in-memory `DbQueryStore` with on-demand flush, schema-versioned `SessionCatalogCache` + `sp_executesql` `pdef_cache`, `prepare_cached` + non-TDE `mmap_size`, adaptive single-writer bypass in `WriteCoordinator`, cancellation-safe `BytesMut` TDS reader (`read_tds_message_from_buf` / `write_tds_message_buf`), and zero-`spawn_blocking` fast inline TDS path (`/healthz` `0.36.0`).
 
 ## Architectural Scope Boundaries
 

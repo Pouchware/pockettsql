@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use pockettsql_binder::{
     EmptySessionVars, SessionVarsView, bind_delete, bind_insert, bind_select, bind_update,
@@ -10,26 +10,30 @@ use pockettsql_binder::{
     sql_value_to_sqlite_param, sqlite_ident, sqlite_table_ref, sqlite_value_to_sql_value,
 };
 use pockettsql_catalog::{
-    ColumnCatalogMeta, Instance, IsolationLevel, LockKey, LockMode, LockOwner, ParamCatalogMeta,
-    SequenceState, SessionRuntimeInfo, TableMeta, create_fulltext_catalog,
-    create_fulltext_index_meta, create_synonym, create_table_type, drop_fulltext_catalog,
-    drop_fulltext_index_meta, drop_module, drop_synonym, drop_table_type, drop_trigger,
-    find_fulltext_index, find_module, find_synonym, find_table, find_table_type,
-    find_triggers_for_table, upsert_module, upsert_module_parameters, upsert_trigger,
+    ColumnCatalogMeta, Instance, IsolationLevel, LockKey, LockMode, LockOwner, ModuleMeta,
+    ParamCatalogMeta, SecurityPolicyMeta, SequenceState, SessionRuntimeInfo, TableMeta,
+    TemporalMeta, TriggerMeta, create_fulltext_catalog, create_fulltext_index_meta, create_synonym,
+    create_table_type, drop_fulltext_catalog, drop_fulltext_index_meta, drop_module, drop_synonym,
+    drop_table_type, drop_trigger, find_active_rls_policies, find_fulltext_index, find_module,
+    find_synonym, find_table, find_table_type, find_temporal_meta, find_triggers_for_table,
+    upsert_module, upsert_module_parameters, upsert_trigger,
 };
 use pockettsql_parser::{
-    AssignOp, Batch, ColumnDef, CreateTableStmt, DeleteStmt, ExecStmt, Expr, ForJsonSpec,
-    ForXmlMode, ForXmlSpec, FunctionKind, InsertStmt, ObjectName, ProcParam, QuerySpec, SelectItem,
-    SelectStmt, SetExpr, Stmt, TableConstraint, TableFactor, TriggerEvent, UpdateStmt, parse_batch,
+    AssignOp, ColumnDef, CreateTableStmt, DeleteStmt, ExecStmt, Expr, ForJsonSpec, ForXmlMode,
+    ForXmlSpec, FunctionKind, InsertStmt, ObjectName, ProcParam, QuerySpec, SelectItem, SelectStmt,
+    SetExpr, Stmt, TableConstraint, TableFactor, TriggerEvent, UpdateStmt, VarDecl, parse_batch,
     parse_batches,
 };
 use pockettsql_types::{
     ColumnCryptoMeta, ColumnMeta, ExecOutput, ResultSet, SqlDecimal, SqlError, SqlType, SqlValue,
 };
-use parking_lot::{Mutex, RwLock};
+use parking_lot::RwLock;
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::engine::{EngineMetrics, ParseCache};
+use crate::engine::{
+    EngineMetrics, ParseCache, ParsedBatchEntry, SharedParseCache, build_parsed_batch_entry,
+    stmt_is_ddl_like,
+};
 use crate::rpc::{RpcCall, RpcParam};
 
 #[derive(Debug, Clone)]
@@ -69,6 +73,55 @@ fn is_temp_or_var_obj(name: &ObjectName) -> bool {
     t.starts_with('#') || t.starts_with('@')
 }
 
+#[inline]
+pub(crate) fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if h.len() < n.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+#[derive(Debug, Default)]
+struct SessionCatalogCache {
+    schema_ver: u64,
+    database_id: Option<u32>,
+    synonyms: HashMap<(String, String), Option<String>>,
+    tables: HashMap<(String, String), Option<TableMeta>>,
+    modules: HashMap<(String, String, Option<String>), Option<ModuleMeta>>,
+    rls_policies: HashMap<i64, Vec<SecurityPolicyMeta>>,
+    crypto_maps: HashMap<i64, HashMap<String, ColumnCryptoMeta>>,
+    temporal_metas: HashMap<i64, Option<TemporalMeta>>,
+    triggers: HashMap<i64, Vec<TriggerMeta>>,
+    has_any_mstvf: Option<bool>,
+}
+
+impl SessionCatalogCache {
+    #[inline]
+    fn sync_ver(&mut self, ver: u64) {
+        if self.schema_ver != ver {
+            self.clear(ver);
+        }
+    }
+
+    fn clear(&mut self, ver: u64) {
+        self.schema_ver = ver;
+        self.database_id = None;
+        self.synonyms.clear();
+        self.tables.clear();
+        self.modules.clear();
+        self.rls_policies.clear();
+        self.crypto_maps.clear();
+        self.temporal_metas.clear();
+        self.triggers.clear();
+        self.has_any_mstvf = None;
+    }
+}
+
 pub struct Session {
     pub session_id: u64,
     pub(crate) instance: Arc<Instance>,
@@ -105,6 +158,11 @@ pub struct Session {
     user_stack: Vec<String>,
     metrics: Arc<EngineMetrics>,
     parse_cache: ParseCache,
+    local_parse_cache: RefCell<(u64, HashMap<String, ParsedBatchEntry>)>,
+    pdef_cache: HashMap<String, Arc<Vec<VarDecl>>>,
+    db_schema_ver: Arc<AtomicU64>,
+    tx_had_ddl: bool,
+    catalog_cache: RefCell<SessionCatalogCache>,
     current_dml_verb: &'static str,
     current_dml_target_oid: Option<i64>,
     isolation_level: IsolationLevel,
@@ -150,7 +208,7 @@ impl Session {
             db_name,
             login_name,
             Arc::new(EngineMetrics::default()),
-            Arc::new(Mutex::new(HashMap::new())),
+            Arc::new(SharedParseCache::default()),
         )
     }
 
@@ -207,6 +265,8 @@ impl Session {
             .get_database_compat_level(&canonical)
             .unwrap_or_else(|_| instance.sql_version().default_compat_level());
         runtime.write().compat_level = db_compat;
+        let db_schema_ver = instance.db_schema_version_handle(&canonical);
+        let init_ver = db_schema_ver.load(Ordering::Acquire);
         Ok(Self {
             session_id,
             instance,
@@ -243,6 +303,14 @@ impl Session {
             user_stack: Vec::new(),
             metrics,
             parse_cache,
+            local_parse_cache: RefCell::new((0, HashMap::new())),
+            pdef_cache: HashMap::new(),
+            db_schema_ver,
+            tx_had_ddl: false,
+            catalog_cache: RefCell::new(SessionCatalogCache {
+                schema_ver: init_ver,
+                ..Default::default()
+            }),
             current_dml_verb: "INSERT",
             current_dml_target_oid: None,
             isolation_level: IsolationLevel::ReadCommitted,
@@ -268,25 +336,166 @@ impl Session {
         self.replication_suppressed = enabled;
     }
 
-    fn parse_cached(&self, sql: &str) -> Result<Arc<Vec<Batch>>, SqlError> {
-        if sql.len() <= 8192
-            && let Some(cached) = self.parse_cache.lock().get(sql).cloned()
-        {
-            return Ok(cached);
-        }
-        let parsed = Arc::new(parse_batches(sql)?);
+    fn parse_cached(&self, sql: &str) -> Result<ParsedBatchEntry, SqlError> {
         if sql.len() <= 8192 {
-            let mut guard = self.parse_cache.lock();
-            if guard.len() >= 512 {
-                guard.clear();
+            let epoch = self.parse_cache.epoch();
+            {
+                let mut l1 = self.local_parse_cache.borrow_mut();
+                if l1.0 != epoch {
+                    l1.0 = epoch;
+                    l1.1.clear();
+                } else if let Some(cached) = l1.1.get(sql) {
+                    return Ok(cached.clone());
+                }
             }
-            guard.insert(sql.to_string(), Arc::clone(&parsed));
+            if let Some(cached) = self.parse_cache.get(sql) {
+                let mut l1 = self.local_parse_cache.borrow_mut();
+                if l1.0 == epoch {
+                    if l1.1.len() >= 256 {
+                        l1.1.clear();
+                    }
+                    l1.1.insert(sql.to_string(), cached.clone());
+                }
+                return Ok(cached);
+            }
         }
-        Ok(parsed)
+        let parsed = parse_batches(sql)?;
+        let entry = build_parsed_batch_entry(parsed);
+        if sql.len() <= 8192 {
+            let epoch = self.parse_cache.epoch();
+            self.parse_cache.insert(sql.to_string(), entry.clone());
+            let mut l1 = self.local_parse_cache.borrow_mut();
+            if l1.0 != epoch {
+                l1.0 = epoch;
+                l1.1.clear();
+            }
+            if l1.1.len() >= 256 {
+                l1.1.clear();
+            }
+            l1.1.insert(sql.to_string(), entry.clone());
+        }
+        Ok(entry)
     }
 
     pub(crate) fn clear_parse_cache(&self) {
-        self.parse_cache.lock().clear();
+        self.parse_cache.clear();
+        let mut l1 = self.local_parse_cache.borrow_mut();
+        l1.0 = self.parse_cache.epoch();
+        l1.1.clear();
+    }
+
+    fn invalidate_db_schema(&mut self) {
+        self.conn.flush_prepared_statement_cache();
+        if self.trancount == 0 {
+            let cur_db = self.current_db();
+            self.instance.bump_db_schema_version(&cur_db);
+            let new_ver = self.db_schema_ver.load(Ordering::Acquire);
+            self.catalog_cache.borrow_mut().clear(new_ver);
+        } else {
+            self.tx_had_ddl = true;
+            let cur_ver = self.db_schema_ver.load(Ordering::Acquire);
+            self.catalog_cache.borrow_mut().clear(cur_ver);
+        }
+    }
+
+    fn refresh_db_schema_handle(&mut self, db_name: &str) {
+        let handle = self.instance.db_schema_version_handle(db_name);
+        let ver = handle.load(Ordering::Acquire);
+        self.db_schema_ver = handle;
+        self.tx_had_ddl = false;
+        self.catalog_cache.borrow_mut().clear(ver);
+    }
+
+    #[inline]
+    pub fn has_replication_hook(&self) -> bool {
+        self.instance.has_replication_hook()
+    }
+
+    #[inline]
+    pub fn can_reset_connection_inline(&self, skip_tran: bool) -> bool {
+        self.temp_tables.is_empty()
+            && (skip_tran || self.current_db().eq_ignore_ascii_case(&self.initial_db))
+    }
+
+    #[inline]
+    pub fn is_fast_inline_sql(&self, sql: &str) -> bool {
+        if contains_ascii_ignore_case(sql, "query_store") {
+            return false;
+        }
+        self.parse_cached(sql)
+            .map(|entry| entry.is_fast_inline)
+            .unwrap_or(false)
+    }
+
+    fn find_table_cached(&self, schema: &str, name: &str) -> Result<Option<TableMeta>, SqlError> {
+        let cur_ver = self.db_schema_ver.load(Ordering::Acquire);
+        let key = (schema.to_ascii_lowercase(), name.to_ascii_lowercase());
+        {
+            let mut cache = self.catalog_cache.borrow_mut();
+            cache.sync_ver(cur_ver);
+            if let Some(hit) = cache.tables.get(&key) {
+                return Ok(hit.clone());
+            }
+        }
+        let val = find_table(&self.conn, schema, name)?;
+        let mut cache = self.catalog_cache.borrow_mut();
+        if cache.schema_ver == cur_ver {
+            if cache.tables.len() >= 512 {
+                cache.tables.clear();
+            }
+            cache.tables.insert(key, val.clone());
+        }
+        Ok(val)
+    }
+
+    fn find_module_cached(
+        &self,
+        schema: &str,
+        name: &str,
+        obj_type: Option<&str>,
+    ) -> Result<Option<ModuleMeta>, SqlError> {
+        let cur_ver = self.db_schema_ver.load(Ordering::Acquire);
+        let key = (
+            schema.to_ascii_lowercase(),
+            name.to_ascii_lowercase(),
+            obj_type.map(|t| t.to_ascii_uppercase()),
+        );
+        {
+            let mut cache = self.catalog_cache.borrow_mut();
+            cache.sync_ver(cur_ver);
+            if let Some(hit) = cache.modules.get(&key) {
+                return Ok(hit.clone());
+            }
+        }
+        let val = find_module(&self.conn, schema, name, obj_type)?;
+        let mut cache = self.catalog_cache.borrow_mut();
+        if cache.schema_ver == cur_ver {
+            if cache.modules.len() >= 512 {
+                cache.modules.clear();
+            }
+            cache.modules.insert(key, val.clone());
+        }
+        Ok(val)
+    }
+
+    fn triggers_for_table_cached(&self, parent_object_id: i64) -> Result<Vec<TriggerMeta>, SqlError> {
+        let cur_ver = self.db_schema_ver.load(Ordering::Acquire);
+        {
+            let mut cache = self.catalog_cache.borrow_mut();
+            cache.sync_ver(cur_ver);
+            if let Some(hit) = cache.triggers.get(&parent_object_id) {
+                return Ok(hit.clone());
+            }
+        }
+        let val = find_triggers_for_table(&self.conn, parent_object_id)?;
+        let mut cache = self.catalog_cache.borrow_mut();
+        if cache.schema_ver == cur_ver {
+            if cache.triggers.len() >= 512 {
+                cache.triggers.clear();
+            }
+            cache.triggers.insert(parent_object_id, val.clone());
+        }
+        Ok(val)
     }
 
     pub fn reset_connection(&mut self, skip_tran: bool) -> Result<Option<(String, String)>, SqlError> {
@@ -335,11 +544,20 @@ impl Session {
             self.trancount = 0;
             self.tx_sqlite_active = false;
             self.tx_staged_ops.clear();
+            self.refresh_db_schema_handle(&canonical);
             return Ok(Some((cur, canonical)));
         }
         if !skip_tran {
             self.tx_sqlite_active = false;
             self.tx_staged_ops.clear();
+            if self.tx_had_ddl {
+                self.tx_had_ddl = false;
+                let cur_db = self.current_db();
+                self.instance.bump_db_schema_version(&cur_db);
+                self.conn.flush_prepared_statement_cache();
+                let ver = self.db_schema_ver.load(Ordering::Acquire);
+                self.catalog_cache.borrow_mut().clear(ver);
+            }
         }
         Ok(None)
     }
@@ -710,6 +928,14 @@ impl Session {
                 .app_locks
                 .release_all_for_owner(LockOwner::Transaction(self.session_id));
             self.instance.lock_manager.release_all(self.session_id);
+            if self.tx_had_ddl {
+                self.tx_had_ddl = false;
+                let db_now = self.current_db();
+                self.instance.bump_db_schema_version(&db_now);
+                self.conn.flush_prepared_statement_cache();
+                let ver = self.db_schema_ver.load(Ordering::Acquire);
+                self.catalog_cache.borrow_mut().clear(ver);
+            }
             if !self.pending_wal_batches.is_empty() {
                 let mut pending = std::mem::take(&mut self.pending_wal_batches);
                 pending.push((self.current_db(), "COMMIT TRANSACTION;".to_string()));
@@ -775,6 +1001,14 @@ impl Session {
         self.tx_staged_ops.clear();
         self.tx_snapshot_ver = None;
         self.pending_wal_batches.clear();
+        if self.tx_had_ddl {
+            self.tx_had_ddl = false;
+            let db_now = self.current_db();
+            self.instance.bump_db_schema_version(&db_now);
+            self.conn.flush_prepared_statement_cache();
+            let ver = self.db_schema_ver.load(Ordering::Acquire);
+            self.catalog_cache.borrow_mut().clear(ver);
+        }
         self.instance
             .app_locks
             .release_all_for_owner(LockOwner::Transaction(self.session_id));
@@ -796,16 +1030,19 @@ impl Session {
 
     pub fn execute_batch(&mut self, sql: &str) -> Result<Vec<ExecOutput>, SqlError> {
         let started = std::time::Instant::now();
-        self.metrics.total_queries.fetch_add(1, Ordering::Relaxed);
-        let batches = match self.parse_cached(sql) {
+        self.cancel_flag.store(false, Ordering::Release);
+        self.metrics.inc_queries_for_session(self.session_id);
+        let parsed = match self.parse_cached(sql) {
             Ok(b) => b,
             Err(e) => {
                 self.metrics.record_error(e.number);
-                self.metrics.record_query_duration_us(started.elapsed().as_micros() as u64);
+                self.metrics
+                    .record_query_duration_for_session(self.session_id, started.elapsed().as_micros() as u64);
                 return Err(e);
             }
         };
-        let has_write = batches_contain_write(&batches);
+        let batches = &parsed.batches;
+        let has_write = parsed.has_write;
         if has_write
             && !self.replication_suppressed
             && let Some(hook) = self.instance.replication_hook()
@@ -822,6 +1059,10 @@ impl Session {
             );
             self.metrics.record_error(err.number);
             return Err(err);
+        }
+        let mentions_query_store = contains_ascii_ignore_case(sql, "query_store");
+        if mentions_query_store && !parsed.has_ddl {
+            let _ = self.flush_query_store_for_current_db();
         }
         let db_at_start = self.current_db();
         let prev_in_batch = self.in_execute_batch;
@@ -845,7 +1086,8 @@ impl Session {
                         ),
                     );
                     self.metrics.record_error(err.number);
-                    self.metrics.record_query_duration_us(started.elapsed().as_micros() as u64);
+                    self.metrics
+                        .record_query_duration_for_session(self.session_id, started.elapsed().as_micros() as u64);
                     return Err(err);
                 }
                 Ok(FlowSignal::Return(_)) | Ok(_) => {}
@@ -856,7 +1098,8 @@ impl Session {
                         let _ = self.rollback_tx(None);
                     }
                     self.metrics.record_error(e.number);
-                    self.metrics.record_query_duration_us(started.elapsed().as_micros() as u64);
+                    self.metrics
+                        .record_query_duration_for_session(self.session_id, started.elapsed().as_micros() as u64);
                     return Err(e);
                 }
             }
@@ -865,7 +1108,7 @@ impl Session {
         if has_write {
             if self.trancount > 0 {
                 if !self.archiving_suppressed || !self.replication_suppressed {
-                    self.pending_wal_batches.push((db_at_start, sql.to_string()));
+                    self.pending_wal_batches.push((db_at_start.clone(), sql.to_string()));
                 }
             } else {
                 self.publish_write(&db_at_start, sql)?;
@@ -888,10 +1131,25 @@ impl Session {
             && !self.showplan_xml
             && self.trancount == 0
             && !self.replication_suppressed
+            && !mentions_query_store
+            && !contains_ascii_ignore_case(sql, "__sys_")
+            && batches.iter().any(|b| {
+                b.statements.iter().any(|s| {
+                    matches!(
+                        s,
+                        Stmt::Select(_) | Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_)
+                    )
+                })
+            })
         {
-            let _ = self.record_query_store(sql, &batches, elapsed_us);
+            let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+            self.instance
+                .record_query_store_fast(&db_at_start, sql, elapsed_us, now_ms);
         }
-        if self.metrics.record_query_duration_us(elapsed_us) {
+        if self
+            .metrics
+            .record_query_duration_for_session(self.session_id, elapsed_us)
+        {
             tracing::warn!(
                 spid = self.session_id,
                 elapsed_ms = elapsed_us / 1000,
@@ -904,7 +1162,8 @@ impl Session {
 
     pub fn execute_rpc(&mut self, call: RpcCall) -> Result<Vec<ExecOutput>, SqlError> {
         let started = std::time::Instant::now();
-        self.metrics.total_queries.fetch_add(1, Ordering::Relaxed);
+        self.cancel_flag.store(false, Ordering::Release);
+        self.metrics.inc_queries_for_session(self.session_id);
         let name_upper = match call.proc_id {
             Some(2) => "SP_CURSOROPEN".to_string(),
             Some(5) => "SP_CURSORPREPEXEC".to_string(),
@@ -996,6 +1255,7 @@ impl Session {
                 }
                 "SP_RENAME" | "DBO.SP_RENAME" | "SYS.SP_RENAME" => {
                     self.run_sp_rename(&call.params)?;
+                    self.invalidate_db_schema();
                 }
                 "SP_HELP" | "DBO.SP_HELP" | "SYS.SP_HELP" => {
                     self.run_sp_help(&call.params, &mut outputs)?;
@@ -1067,6 +1327,7 @@ impl Session {
                         catalog.as_deref(),
                     )?;
                     let _ = self.instance.sync_connection_servers_cache(&self.conn);
+                    self.invalidate_db_schema();
                 }
                 "SP_ADDLINKEDSRVLOGIN"
                 | "DBO.SP_ADDLINKEDSRVLOGIN"
@@ -1102,6 +1363,7 @@ impl Session {
                         .to_display_string();
                     self.instance.drop_linked_server(&srv)?;
                     let _ = self.instance.sync_connection_servers_cache(&self.conn);
+                    self.invalidate_db_schema();
                 }
                 "SP_RECOMPILE" | "DBO.SP_RECOMPILE" | "SYS.SP_RECOMPILE" => {
                     self.run_sp_recompile(&call.params, &mut outputs)?;
@@ -1144,9 +1406,11 @@ impl Session {
                 }
                 "SP_CDC_ENABLE_DB" | "SYS.SP_CDC_ENABLE_DB" | "DBO.SP_CDC_ENABLE_DB" => {
                     pockettsql_catalog::cdc_enable_db(&self.conn)?;
+                    self.invalidate_db_schema();
                 }
                 "SP_CDC_DISABLE_DB" | "SYS.SP_CDC_DISABLE_DB" | "DBO.SP_CDC_DISABLE_DB" => {
                     pockettsql_catalog::cdc_disable_db(&self.conn)?;
+                    self.invalidate_db_schema();
                 }
                 "SP_CDC_SCAN" | "SYS.SP_CDC_SCAN" | "DBO.SP_CDC_SCAN" => {}
                 "SP_CDC_ENABLE_TABLE"
@@ -1188,6 +1452,7 @@ impl Session {
                         capture_instance.as_deref(),
                         supports_net_changes,
                     )?;
+                    self.invalidate_db_schema();
                 }
                 "SP_CDC_DISABLE_TABLE"
                 | "SYS.SP_CDC_DISABLE_TABLE"
@@ -1203,6 +1468,7 @@ impl Session {
                         .map(|p| p.value.to_display_string())
                         .unwrap_or_else(|| format!("{schema}_{table}"));
                     pockettsql_catalog::cdc_disable_table(&self.conn, &schema, &table, &ci)?;
+                    self.invalidate_db_schema();
                 }
                 "SP_CDC_CHANGE_JOB"
                 | "SYS.SP_CDC_CHANGE_JOB"
@@ -1224,9 +1490,9 @@ impl Session {
                 _other => {
                     let (schema_opt, proc_name) = split_two_part_name(&call.proc_name);
                     let schema = schema_opt.unwrap_or("dbo");
-                    let mod_opt = find_module(&self.conn, schema, proc_name, Some("P"))?.or_else(|| {
+                    let mod_opt = self.find_module_cached(schema, proc_name, Some("P"))?.or_else(|| {
                         if schema_opt.is_none() {
-                            find_module(&self.conn, "dbo", proc_name, Some("P"))
+                            self.find_module_cached("dbo", proc_name, Some("P"))
                                 .ok()
                                 .flatten()
                         } else {
@@ -1255,7 +1521,10 @@ impl Session {
             Ok(())
         })();
         let elapsed_us = started.elapsed().as_micros() as u64;
-        if self.metrics.record_query_duration_us(elapsed_us) {
+        if self
+            .metrics
+            .record_query_duration_for_session(self.session_id, elapsed_us)
+        {
             tracing::warn!(
                 spid = self.session_id,
                 elapsed_ms = elapsed_us / 1000,
@@ -1298,6 +1567,33 @@ impl Session {
     }
 
     fn exec_stmt(
+        &mut self,
+        stmt: &Stmt,
+        outputs: &mut Vec<ExecOutput>,
+    ) -> Result<FlowSignal, SqlError> {
+        let res = self.exec_stmt_inner(stmt, outputs);
+        if res.is_ok() && stmt_is_ddl_like(stmt) {
+            let is_local_temp = match stmt {
+                Stmt::CreateTable(ct) => {
+                    ct.name.parts.len() == 1
+                        && ct.name.table_name().starts_with('#')
+                        && !ct.name.table_name().starts_with("##")
+                }
+                Stmt::DropTable { name, .. } => {
+                    name.parts.len() == 1
+                        && name.table_name().starts_with('#')
+                        && !name.table_name().starts_with("##")
+                }
+                _ => false,
+            };
+            if !is_local_temp {
+                self.invalidate_db_schema();
+            }
+        }
+        res
+    }
+
+    fn exec_stmt_inner(
         &mut self,
         stmt: &Stmt,
         outputs: &mut Vec<ExecOutput>,
@@ -1428,7 +1724,7 @@ impl Session {
                 let mut target_oid = None;
                 if !is_temp_or_var_obj(&ins.table) {
                     let s = ins.table.schema_name().unwrap_or("dbo");
-                    if let Some(tm) = find_table(&self.conn, s, ins.table.table_name())? {
+                    if let Some(tm) = self.find_table_cached(s, ins.table.table_name())? {
                         target_oid = Some(tm.object_id);
                         let db_now = self.current_db();
                         crate::security::check_object_permission(
@@ -1482,7 +1778,7 @@ impl Session {
                 let mut target_oid = None;
                 if !is_temp_or_var_obj(&upd.target) {
                     let s = upd.target.schema_name().unwrap_or("dbo");
-                    if let Some(tm) = find_table(&self.conn, s, upd.target.table_name())? {
+                    if let Some(tm) = self.find_table_cached(s, upd.target.table_name())? {
                         target_oid = Some(tm.object_id);
                         let db_now = self.current_db();
                         crate::security::check_object_permission(
@@ -1515,7 +1811,7 @@ impl Session {
                 let mut target_oid = None;
                 if !is_temp_or_var_obj(&del.target) {
                     let s = del.target.schema_name().unwrap_or("dbo");
-                    if let Some(tm) = find_table(&self.conn, s, del.target.table_name())? {
+                    if let Some(tm) = self.find_table_cached(s, del.target.table_name())? {
                         target_oid = Some(tm.object_id);
                         let db_now = self.current_db();
                         crate::security::check_object_permission(
@@ -1788,6 +2084,7 @@ impl Session {
                 self.prepared.clear();
                 self.attached_dbs.borrow_mut().clear();
                 self.user_stack.clear();
+                self.refresh_db_schema_handle(&canonical);
                 outputs.push(ExecOutput::EnvDbChange {
                     old_db,
                     new_db: canonical,
@@ -2198,6 +2495,7 @@ impl Session {
                         .instance
                         .open_database_connection(&canonical, Arc::clone(&self.runtime))?;
                     self.conn = new_conn;
+                    self.refresh_db_schema_handle(&canonical);
                 }
                 outputs.push(ExecOutput::Message(format!(
                     "RESTORE DATABASE successfully processed database '{name}' from '{disk_path}'."
@@ -2239,6 +2537,7 @@ impl Session {
                             .instance
                             .open_database_connection(&canonical, Arc::clone(&self.runtime))?;
                         self.conn = new_conn;
+                        self.refresh_db_schema_handle(&canonical);
                     }
                 }
                 outputs.push(ExecOutput::Message(format!(
@@ -3070,7 +3369,7 @@ impl Session {
         }
         let mut stmt = self
             .conn
-            .prepare(&bound.sql)
+            .prepare_cached(&bound.sql)
             .map_err(|e| self.map_sqlite_err(e))?;
         let sqlite_params: Vec<rusqlite::types::Value> = bound
             .params
@@ -3200,11 +3499,13 @@ impl Session {
                     // Single non-blocking attempt to upgrade DEFERRED -> write; on busy/snapshot conflict,
                     // roll back the empty read snapshot immediately and acquire BEGIN IMMEDIATE.
                     self.conn
-                        .execute(&bound.sql, rusqlite::params_from_iter(sqlite_params.iter()))
+                        .prepare_cached(&bound.sql)
+                        .and_then(|mut s| s.execute(rusqlite::params_from_iter(sqlite_params.iter())))
                 } else {
                     retry_busy(|| {
                         self.conn
-                            .execute(&bound.sql, rusqlite::params_from_iter(sqlite_params.iter()))
+                            .prepare_cached(&bound.sql)
+                            .and_then(|mut s| s.execute(rusqlite::params_from_iter(sqlite_params.iter())))
                     })
                 };
                 if let Err(rusqlite::Error::SqliteFailure(f, _)) = &exec_res
@@ -3220,7 +3521,8 @@ impl Session {
                     self.tx_sqlite_active = true;
                     exec_res = retry_busy(|| {
                         self.conn
-                            .execute(&bound.sql, rusqlite::params_from_iter(sqlite_params.iter()))
+                            .prepare_cached(&bound.sql)
+                            .and_then(|mut s| s.execute(rusqlite::params_from_iter(sqlite_params.iter())))
                     });
                 }
                 let n = exec_res.map_err(|e| self.map_sqlite_err_for_write(e, bound))?;
@@ -3377,7 +3679,7 @@ impl Session {
         let bound = bind_select(&sel, &self.conn, self)?;
         let mut stmt = self
             .conn
-            .prepare(&bound.sql)
+            .prepare_cached(&bound.sql)
             .map_err(|e| self.map_sqlite_err(e))?;
         let sqlite_params: Vec<rusqlite::types::Value> = bound
             .params
@@ -3537,23 +3839,73 @@ impl Session {
         };
         let stmt_sql = stmt_param.value.to_display_string();
 
+        let parsed = self.parse_cached(&stmt_sql)?;
+        let batches = &parsed.batches;
+        let has_write = parsed.has_write;
+        if has_write
+            && !self.in_execute_batch
+            && !self.replication_suppressed
+            && let Some(hook) = self.instance.replication_hook()
+            && !hook.is_leader()
+        {
+            return Err(SqlError::new(
+                3906,
+                16,
+                1,
+                format!(
+                    "Failed to update database \"{}\" because the database is read-only.",
+                    self.current_db()
+                ),
+            ));
+        }
+
+        let needs_wal_sql = has_write
+            && !self.in_execute_batch
+            && ((!self.archiving_suppressed && self.instance.has_wal_archiver())
+                || (!self.replication_suppressed && self.instance.has_replication_hook()));
+
         let mut child_vars = HashMap::new();
         let mut decl_inits: Vec<String> = Vec::new();
         let mut output_names: Vec<(String, Option<String>)> = Vec::new();
 
-        if let Some(pdef_param) = params.get(1) {
+        if let Some(pdef_param) = params.get(1)
+            && !pdef_param.value.is_null()
+        {
             let pdef_str = pdef_param.value.to_display_string();
-            if !pdef_str.trim().is_empty() && !pdef_param.value.is_null() {
-                let decl_sql = format!("DECLARE {pdef_str}");
-                let decl_batch = parse_batch(&decl_sql)?;
-                if let Some(Stmt::Declare(decls)) = decl_batch.statements.first() {
+            let pdef_trimmed = pdef_str.trim();
+            if !pdef_trimmed.is_empty() {
+                let decls = if let Some(cached) = self.pdef_cache.get(pdef_trimmed) {
+                    Arc::clone(cached)
+                } else {
+                    let decl_sql = format!("DECLARE {pdef_str}");
+                    let decl_batch = parse_batch(&decl_sql)?;
+                    let parsed_decls = if let Some(Stmt::Declare(d)) = decl_batch.statements.first() {
+                        Arc::new(d.clone())
+                    } else {
+                        Arc::new(Vec::new())
+                    };
+                    if pdef_trimmed.len() <= 2048 {
+                        if self.pdef_cache.len() >= 256 {
+                            self.pdef_cache.clear();
+                        }
+                        self.pdef_cache
+                            .insert(pdef_trimmed.to_string(), Arc::clone(&parsed_decls));
+                    }
+                    parsed_decls
+                };
+                if !decls.is_empty() {
+                    child_vars.reserve(decls.len());
                     for (i, d) in decls.iter().enumerate() {
-                        let provided = params.iter().skip(2).find(|p| {
-                            p.name
-                                .as_deref()
-                                .map(|n| n.trim_start_matches('@').eq_ignore_ascii_case(&d.name))
-                                .unwrap_or(false)
-                        }).or_else(|| params.get(2 + i));
+                        let provided = params
+                            .iter()
+                            .skip(2)
+                            .find(|p| {
+                                p.name
+                                    .as_deref()
+                                    .map(|n| n.trim_start_matches('@').eq_ignore_ascii_case(&d.name))
+                                    .unwrap_or(false)
+                            })
+                            .or_else(|| params.get(2 + i));
 
                         let (var_type, val) = match provided {
                             Some(p)
@@ -3580,12 +3932,14 @@ impl Session {
                                 provided.and_then(|p| p.name.clone()),
                             ));
                         }
-                        let clean_name = d.name.trim_start_matches('@');
-                        decl_inits.push(format!(
-                            "DECLARE @{clean_name} {} = {};",
-                            var_type.serialize_spec(),
-                            render_tsql_literal(&val)
-                        ));
+                        if needs_wal_sql {
+                            let clean_name = d.name.trim_start_matches('@');
+                            decl_inits.push(format!(
+                                "DECLARE @{clean_name} {} = {};",
+                                var_type.serialize_spec(),
+                                render_tsql_literal(&val)
+                            ));
+                        }
                         child_vars.insert(
                             d.name.to_ascii_lowercase(),
                             (var_type, val),
@@ -3595,23 +3949,8 @@ impl Session {
             }
         }
 
-        let batches = self.parse_cached(&stmt_sql)?;
-        let has_write = batches_contain_write(&batches);
-        if has_write
-            && !self.in_execute_batch
-            && !self.replication_suppressed
-            && let Some(hook) = self.instance.replication_hook()
-            && !hook.is_leader()
-        {
-            return Err(SqlError::new(
-                3906,
-                16,
-                1,
-                format!(
-                    "Failed to update database \"{}\" because the database is read-only.",
-                    self.current_db()
-                ),
-            ));
+        if contains_ascii_ignore_case(&stmt_sql, "query_store") && !parsed.has_ddl {
+            let _ = self.flush_query_store_for_current_db();
         }
 
         let db_at_start = self.current_db();
@@ -5311,7 +5650,7 @@ impl Session {
         if meta.object_id <= 0 {
             return Ok(None);
         }
-        let trigs = find_triggers_for_table(&self.conn, meta.object_id)?;
+        let trigs = self.triggers_for_table_cached(meta.object_id)?;
         let matches = trigs.iter().any(|t| !t.is_instead_of && match ev {
             TriggerEvent::Insert => t.on_insert,
             TriggerEvent::Update => t.on_update,
@@ -5348,9 +5687,9 @@ impl Session {
             if tm.object_id > 0 { Some(tm) } else { None }
         } else {
             let schema = eff.schema_name().unwrap_or("dbo");
-            let vm_opt = find_module(&self.conn, schema, tbl, Some("V"))?.or_else(|| {
+            let vm_opt = self.find_module_cached(schema, tbl, Some("V"))?.or_else(|| {
                 if eff.schema_name().is_none() {
-                    find_module(&self.conn, "dbo", tbl, Some("V")).ok().flatten()
+                    self.find_module_cached("dbo", tbl, Some("V")).ok().flatten()
                 } else {
                     None
                 }
@@ -5942,7 +6281,7 @@ impl Session {
         deleted_rows: &[Vec<SqlValue>],
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
-        let trigs = find_triggers_for_table(&self.conn, meta.object_id)?;
+        let trigs = self.triggers_for_table_cached(meta.object_id)?;
         let matching: Vec<_> = trigs
             .into_iter()
             .filter(|t| {
@@ -6239,6 +6578,119 @@ impl SessionVarsView for Session {
 
     fn current_database(&self) -> String {
         self.current_db()
+    }
+
+    fn cached_database_id(&self) -> Option<u32> {
+        let cur_ver = self.db_schema_ver.load(Ordering::Acquire);
+        {
+            let mut cache = self.catalog_cache.borrow_mut();
+            cache.sync_ver(cur_ver);
+            if let Some(id) = cache.database_id {
+                return Some(id);
+            }
+        }
+        let id = pockettsql_catalog::tde::lookup_database_id(&self.conn, &self.current_db());
+        let mut cache = self.catalog_cache.borrow_mut();
+        if cache.schema_ver == cur_ver {
+            cache.database_id = Some(id);
+        }
+        Some(id)
+    }
+
+    fn cached_find_synonym(&self, schema: &str, name: &str) -> Option<Option<String>> {
+        let cur_ver = self.db_schema_ver.load(Ordering::Acquire);
+        let key = (schema.to_ascii_lowercase(), name.to_ascii_lowercase());
+        {
+            let mut cache = self.catalog_cache.borrow_mut();
+            cache.sync_ver(cur_ver);
+            if let Some(hit) = cache.synonyms.get(&key) {
+                return Some(hit.clone());
+            }
+        }
+        let val = find_synonym(&self.conn, schema, name).ok()?;
+        let mut cache = self.catalog_cache.borrow_mut();
+        if cache.schema_ver == cur_ver {
+            if cache.synonyms.len() >= 512 {
+                cache.synonyms.clear();
+            }
+            cache.synonyms.insert(key, val.clone());
+        }
+        Some(val)
+    }
+
+    fn cached_find_table(&self, schema: &str, name: &str) -> Option<Option<TableMeta>> {
+        self.find_table_cached(schema, name).ok()
+    }
+
+    fn cached_find_module(
+        &self,
+        schema: &str,
+        name: &str,
+        obj_type: Option<&str>,
+    ) -> Option<Option<ModuleMeta>> {
+        self.find_module_cached(schema, name, obj_type).ok()
+    }
+
+    fn cached_rls_policies(&self, object_id: i64) -> Option<Vec<SecurityPolicyMeta>> {
+        let cur_ver = self.db_schema_ver.load(Ordering::Acquire);
+        {
+            let mut cache = self.catalog_cache.borrow_mut();
+            cache.sync_ver(cur_ver);
+            if let Some(hit) = cache.rls_policies.get(&object_id) {
+                return Some(hit.clone());
+            }
+        }
+        let val = find_active_rls_policies(&self.conn, object_id).ok()?;
+        let mut cache = self.catalog_cache.borrow_mut();
+        if cache.schema_ver == cur_ver {
+            if cache.rls_policies.len() >= 512 {
+                cache.rls_policies.clear();
+            }
+            cache.rls_policies.insert(object_id, val.clone());
+        }
+        Some(val)
+    }
+
+    fn cached_table_crypto_map(&self, object_id: i64) -> Option<HashMap<String, ColumnCryptoMeta>> {
+        let cur_ver = self.db_schema_ver.load(Ordering::Acquire);
+        {
+            let mut cache = self.catalog_cache.borrow_mut();
+            cache.sync_ver(cur_ver);
+            if let Some(hit) = cache.crypto_maps.get(&object_id) {
+                return Some(hit.clone());
+            }
+        }
+        let db_id = self.cached_database_id().unwrap_or(5);
+        let val = pockettsql_catalog::tde::load_table_column_crypto_map(&self.conn, db_id, object_id)
+            .ok()?;
+        let mut cache = self.catalog_cache.borrow_mut();
+        if cache.schema_ver == cur_ver {
+            if cache.crypto_maps.len() >= 512 {
+                cache.crypto_maps.clear();
+            }
+            cache.crypto_maps.insert(object_id, val.clone());
+        }
+        Some(val)
+    }
+
+    fn cached_temporal_meta(&self, object_id: i64) -> Option<Option<TemporalMeta>> {
+        let cur_ver = self.db_schema_ver.load(Ordering::Acquire);
+        {
+            let mut cache = self.catalog_cache.borrow_mut();
+            cache.sync_ver(cur_ver);
+            if let Some(hit) = cache.temporal_metas.get(&object_id) {
+                return Some(hit.clone());
+            }
+        }
+        let val = find_temporal_meta(&self.conn, object_id).ok()?;
+        let mut cache = self.catalog_cache.borrow_mut();
+        if cache.schema_ver == cur_ver {
+            if cache.temporal_metas.len() >= 512 {
+                cache.temporal_metas.clear();
+            }
+            cache.temporal_metas.insert(object_id, val.clone());
+        }
+        Some(val)
     }
 
     fn resolve_external_table(
@@ -6917,153 +7369,167 @@ impl Session {
         )));
     }
 
-    fn record_query_store(
-        &self,
-        sql: &str,
-        batches: &[Batch],
-        elapsed_us: u64,
-    ) -> Result<(), SqlError> {
-        let sql_upper = sql.to_ascii_uppercase();
-        if sql_upper.contains("QUERY_STORE") || sql_upper.contains("__SYS_") {
+    fn flush_query_store_for_current_db(&mut self) -> Result<(), SqlError> {
+        let db = self.current_db();
+        let dirty = self.instance.take_dirty_query_store_entries(&db);
+        if dirty.is_empty() {
             return Ok(());
         }
-        let mut target_stmt: Option<&Stmt> = None;
-        for b in batches {
-            for s in &b.statements {
-                if matches!(
-                    s,
-                    Stmt::Select(_) | Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_)
-                ) {
-                    target_stmt = Some(s);
-                    break;
-                }
-            }
-            if target_stmt.is_some() {
-                break;
-            }
+        let own_tx = self.trancount == 0 && !self.tx_sqlite_active;
+        if own_tx {
+            let _ = retry_busy(|| self.conn.execute_batch("BEGIN IMMEDIATE;"));
         }
-        let Some(st) = target_stmt else {
-            return Ok(());
-        };
-        let bound_sql = match st {
-            Stmt::Select(s) => bind_select(s, &self.conn, self).map(|b| b.sql).ok(),
-            Stmt::Insert(i) => bind_insert(i, &self.conn, self).map(|b| b.sql).ok(),
-            Stmt::Update(u) => bind_update(u, &self.conn, self).map(|b| b.sql).ok(),
-            Stmt::Delete(d) => bind_delete(d, &self.conn, self).map(|b| b.sql).ok(),
-            _ => None,
-        };
-        let plan_xml = match bound_sql.as_deref() {
-            Some(bsql) => {
-                let details = self.explain_sqlite_plan(bsql);
-                self.format_showplan_xml(sql, &details)
+        for (sql, count_exec, total_us, last_us, last_ms) in dirty {
+            let trimmed = sql.trim();
+            if trimmed.is_empty() {
+                continue;
             }
-            None => self.format_showplan_xml(sql, &[String::from("PLAN CACHED")]),
-        };
-        let now = chrono::Utc::now()
-            .naive_utc()
-            .format("%Y-%m-%d %H:%M:%S%.3f")
-            .to_string();
-        let trimmed = sql.trim();
-        self.conn
-            .execute(
+            let now = chrono::DateTime::from_timestamp_millis(last_ms as i64)
+                .map(|dt| dt.naive_utc().format("%Y-%m-%d %H:%M:%S%.3f").to_string())
+                .unwrap_or_else(|| {
+                    chrono::Utc::now()
+                        .naive_utc()
+                        .format("%Y-%m-%d %H:%M:%S%.3f")
+                        .to_string()
+                });
+            let _ = self.conn.prepare_cached(
                 "INSERT OR IGNORE INTO __sys_query_store_query_text (query_sql_text) VALUES (?1)",
-                params![trimmed],
-            )
-            .map_err(|e| SqlError::internal(e.to_string()))?;
-        let text_id: i64 = self
-            .conn
-            .query_row(
+            ).and_then(|mut s| s.execute(params![trimmed]));
+            let Ok(text_id) = self.conn.prepare_cached(
                 "SELECT query_text_id FROM __sys_query_store_query_text WHERE query_sql_text = ?1",
-                params![trimmed],
-                |r| r.get(0),
-            )
-            .map_err(|e| SqlError::internal(e.to_string()))?;
-        let qid_opt: Option<i64> = self
-            .conn
-            .query_row(
-                "SELECT query_id FROM __sys_query_store_query WHERE query_text_id = ?1 LIMIT 1",
-                params![text_id],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|e| SqlError::internal(e.to_string()))?;
-        let query_id = match qid_opt {
-            Some(id) => {
-                let _ = self.conn.execute(
-                    "UPDATE __sys_query_store_query SET last_execution_time = ?1 WHERE query_id = ?2",
-                    params![now, id],
-                );
-                id
-            }
-            None => {
-                self.conn
-                    .execute(
+            ).and_then(|mut s| s.query_row(params![trimmed], |r| r.get::<_, i64>(0))) else {
+                continue;
+            };
+            let qid_opt: Option<i64> = self
+                .conn
+                .prepare_cached("SELECT query_id FROM __sys_query_store_query WHERE query_text_id = ?1 LIMIT 1")
+                .and_then(|mut s| s.query_row(params![text_id], |r| r.get(0)).optional())
+                .ok()
+                .flatten();
+            let query_id = match qid_opt {
+                Some(id) => {
+                    let _ = self.conn.execute(
+                        "UPDATE __sys_query_store_query SET last_execution_time = ?1 WHERE query_id = ?2",
+                        params![now, id],
+                    );
+                    id
+                }
+                None => {
+                    if self.conn.execute(
                         "INSERT INTO __sys_query_store_query (query_text_id, object_id, count_compiles, last_execution_time) VALUES (?1, 0, 1, ?2)",
                         params![text_id, now],
-                    )
-                    .map_err(|e| SqlError::internal(e.to_string()))?;
-                self.conn.last_insert_rowid()
-            }
-        };
-        let pid_opt: Option<i64> = self
-            .conn
-            .query_row(
-                "SELECT plan_id FROM __sys_query_store_plan WHERE query_id = ?1 LIMIT 1",
-                params![query_id],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|e| SqlError::internal(e.to_string()))?;
-        let plan_id = match pid_opt {
-            Some(pid) => {
-                let _ = self.conn.execute(
-                    "UPDATE __sys_query_store_plan SET query_plan = ?1, last_execution_time = ?2 WHERE plan_id = ?3",
-                    params![plan_xml, now, pid],
-                );
-                pid
-            }
-            None => {
-                self.conn
-                    .execute(
+                    ).is_err() {
+                        continue;
+                    }
+                    self.conn.last_insert_rowid()
+                }
+            };
+            let pid_opt: Option<i64> = self
+                .conn
+                .prepare_cached("SELECT plan_id FROM __sys_query_store_plan WHERE query_id = ?1 LIMIT 1")
+                .and_then(|mut s| s.query_row(params![query_id], |r| r.get(0)).optional())
+                .ok()
+                .flatten();
+            let plan_id = match pid_opt {
+                Some(pid) => {
+                    let _ = self.conn.execute(
+                        "UPDATE __sys_query_store_plan SET last_execution_time = ?1 WHERE plan_id = ?2",
+                        params![now, pid],
+                    );
+                    pid
+                }
+                None => {
+                    let bound_sql = self.parse_cached(&sql).ok().and_then(|entry| {
+                        let st = entry
+                            .batches
+                            .iter()
+                            .flat_map(|b| b.statements.iter())
+                            .find(|s| {
+                                matches!(
+                                    s,
+                                    Stmt::Select(_) | Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_)
+                                )
+                            })?;
+                        match st {
+                            Stmt::Select(s) => bind_select(s, &self.conn, self).map(|b| b.sql).ok(),
+                            Stmt::Insert(i) => bind_insert(i, &self.conn, self).map(|b| b.sql).ok(),
+                            Stmt::Update(u) => bind_update(u, &self.conn, self).map(|b| b.sql).ok(),
+                            Stmt::Delete(d) => bind_delete(d, &self.conn, self).map(|b| b.sql).ok(),
+                            _ => None,
+                        }
+                    });
+                    let plan_xml = match bound_sql.as_deref() {
+                        Some(bsql) => {
+                            let details = self.explain_sqlite_plan(bsql);
+                            self.format_showplan_xml(&sql, &details)
+                        }
+                        None => self.format_showplan_xml(&sql, &[String::from("PLAN CACHED")]),
+                    };
+                    if self.conn.execute(
                         "INSERT INTO __sys_query_store_plan (query_id, query_plan, is_forced_plan, last_execution_time) VALUES (?1, ?2, 0, ?3)",
                         params![query_id, plan_xml, now],
-                    )
-                    .map_err(|e| SqlError::internal(e.to_string()))?;
-                self.conn.last_insert_rowid()
-            }
-        };
-        let reads = ((self.rowcount.max(1) as u64).div_ceil(8)) as f64;
-        let dur_f = elapsed_us as f64;
-        let cur_stats: Option<(i64, i64, f64, f64)> = self
-            .conn
-            .query_row(
-                "SELECT runtime_stats_id, count_executions, avg_duration, avg_logical_io_reads FROM __sys_query_store_runtime_stats WHERE plan_id = ?1 LIMIT 1",
-                params![plan_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .optional()
-            .map_err(|e| SqlError::internal(e.to_string()))?;
-        match cur_stats {
-            Some((rs_id, cnt, avg_d, avg_r)) => {
-                let new_cnt = cnt + 1;
-                let new_avg_d = (avg_d * cnt as f64 + dur_f) / new_cnt as f64;
-                let new_avg_r = (avg_r * cnt as f64 + reads) / new_cnt as f64;
+                    ).is_err() {
+                        continue;
+                    }
+                    self.conn.last_insert_rowid()
+                }
+            };
+            let avg_d = if count_exec > 0 {
+                (total_us as f64) / (count_exec as f64)
+            } else {
+                last_us as f64
+            };
+            let last_d = last_us as f64;
+            let reads = 1.0_f64;
+            let cur_rs: Option<i64> = self
+                .conn
+                .prepare_cached("SELECT runtime_stats_id FROM __sys_query_store_runtime_stats WHERE plan_id = ?1 LIMIT 1")
+                .and_then(|mut s| s.query_row(params![plan_id], |r| r.get(0)).optional())
+                .ok()
+                .flatten();
+            if let Some(rs_id) = cur_rs {
                 let _ = self.conn.execute(
                     "UPDATE __sys_query_store_runtime_stats SET count_executions = ?1, avg_duration = ?2, last_duration = ?3, avg_logical_io_reads = ?4, last_execution_time = ?5 WHERE runtime_stats_id = ?6",
-                    params![new_cnt, new_avg_d, dur_f, new_avg_r, now, rs_id],
+                    params![count_exec as i64, avg_d, last_d, reads, now, rs_id],
+                );
+            } else {
+                let _ = self.conn.execute(
+                    "INSERT INTO __sys_query_store_runtime_stats (plan_id, count_executions, avg_duration, last_duration, avg_logical_io_reads, last_execution_time) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![plan_id, count_exec as i64, avg_d, last_d, reads, now],
                 );
             }
-            None => {
-                self.conn
-                    .execute(
-                        "INSERT INTO __sys_query_store_runtime_stats (plan_id, count_executions, avg_duration, last_duration, avg_logical_io_reads, last_execution_time) VALUES (?1, 1, ?2, ?2, ?3, ?4)",
-                        params![plan_id, dur_f, reads, now],
-                    )
-                    .map_err(|e| SqlError::internal(e.to_string()))?;
-            }
+        }
+        if own_tx {
+            let _ = retry_busy(|| self.conn.execute_batch("COMMIT;"));
         }
         Ok(())
     }
+}
+
+fn factor_has_4part_table(tf: &TableFactor) -> bool {
+    match tf {
+        TableFactor::Table { name, .. } => name.parts.len() == 4,
+        TableFactor::Derived { query, .. } => select_has_4part_table(query),
+        _ => false,
+    }
+}
+
+fn set_expr_has_4part_table(se: &SetExpr) -> bool {
+    match se {
+        SetExpr::Query(q) => q.from.iter().any(|tr| {
+            factor_has_4part_table(&tr.factor)
+                || tr.joins.iter().any(|j| factor_has_4part_table(&j.right))
+        }),
+        SetExpr::SetOp { left, right, .. } => {
+            set_expr_has_4part_table(left) || set_expr_has_4part_table(right)
+        }
+        SetExpr::Parenthesized(inner) => select_has_4part_table(inner),
+    }
+}
+
+fn select_has_4part_table(sel: &SelectStmt) -> bool {
+    sel.ctes.iter().any(|c| select_has_4part_table(&c.query))
+        || set_expr_has_4part_table(&sel.body)
 }
 
 fn first_select_table_name(sel: &SelectStmt) -> &str {
@@ -7623,10 +8089,35 @@ impl Session {
         Ok(rows)
     }
 
+    fn has_any_mstvf_cached(&self) -> bool {
+        let cur_ver = self.db_schema_ver.load(Ordering::Acquire);
+        {
+            let mut cache = self.catalog_cache.borrow_mut();
+            cache.sync_ver(cur_ver);
+            if let Some(has) = cache.has_any_mstvf {
+                return has;
+            }
+        }
+        let has: bool = self
+            .conn
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM __sys_modules WHERE object_type = 'TF')")
+            .and_then(|mut s| s.query_row([], |r| r.get::<_, i64>(0)))
+            .map(|v| v != 0)
+            .unwrap_or(true);
+        let mut cache = self.catalog_cache.borrow_mut();
+        if cache.schema_ver == cur_ver {
+            cache.has_any_mstvf = Some(has);
+        }
+        has
+    }
+
     fn materialize_mstvfs_in_select(
         &mut self,
         sel: &SelectStmt,
     ) -> Result<(Option<SelectStmt>, Vec<String>), SqlError> {
+        if !self.has_any_mstvf_cached() && !select_has_4part_table(sel) {
+            return Ok((None, Vec::new()));
+        }
         let mut temps = Vec::new();
         let mut changed = false;
 
@@ -8221,80 +8712,6 @@ fn extract_dup_key_hint(bound: &pockettsql_binder::BoundWrite, key_cols: &[Strin
         }
     }
     String::new()
-}
-
-fn batches_contain_write(batches: &[Batch]) -> bool {
-    batches
-        .iter()
-        .any(|b| b.statements.iter().any(stmt_contains_write))
-}
-
-fn stmt_contains_write(stmt: &Stmt) -> bool {
-    match stmt {
-        Stmt::Select(_)
-        | Stmt::UseDatabase { .. }
-        | Stmt::Declare(_)
-        | Stmt::DeclareTable { .. }
-        | Stmt::SetVar { .. }
-        | Stmt::SelectAssign(_)
-        | Stmt::SetOption(_)
-        | Stmt::DeclareCursor { .. }
-        | Stmt::OpenCursor { .. }
-        | Stmt::FetchCursor { .. }
-        | Stmt::CloseCursor { .. }
-        | Stmt::DeallocateCursor { .. }
-        | Stmt::BeginTran { .. }
-        | Stmt::CommitTran { .. }
-        | Stmt::RollbackTran { .. }
-        | Stmt::SaveTran { .. }
-        | Stmt::Return(_)
-        | Stmt::Print(_)
-        | Stmt::Throw(_)
-        | Stmt::RaisError { .. }
-        | Stmt::WaitForDelay(_)
-        | Stmt::Label(_)
-        | Stmt::Goto(_)
-        | Stmt::Break
-        | Stmt::Continue
-        | Stmt::ExecuteAsUser(_)
-        | Stmt::Revert
-        | Stmt::XmlModifyVar { .. }
-        | Stmt::BackupDatabase { .. }
-        | Stmt::BackupLog { .. } => false,
-        Stmt::Exec(ex) => {
-            let p = ex.proc_name.table_name().to_ascii_uppercase();
-            !matches!(
-                p.as_str(),
-                "SP_HELP"
-                    | "SP_HELPTEXT"
-                    | "SP_TABLES"
-                    | "SP_COLUMNS"
-                    | "SP_PKEYS"
-                    | "SP_FKEYS"
-                    | "SP_SPACEUSED"
-                    | "SP_WHO"
-                    | "SP_WHO2"
-                    | "SP_HELP_JOB"
-                    | "SP_DESCRIBE_FIRST_RESULT_SET"
-                    | "SP_DESCRIBE_UNDECLARED_PARAMETERS"
-            )
-        }
-        Stmt::If {
-            then_branch,
-            else_branch,
-            ..
-        } => {
-            stmt_contains_write(then_branch)
-                || else_branch.as_deref().is_some_and(stmt_contains_write)
-        }
-        Stmt::While { body, .. } => stmt_contains_write(body),
-        Stmt::BeginEnd(list) => list.iter().any(stmt_contains_write),
-        Stmt::TryCatch {
-            try_body,
-            catch_body,
-        } => try_body.iter().any(stmt_contains_write) || catch_body.iter().any(stmt_contains_write),
-        _ => true,
-    }
 }
 
 pub(crate) fn render_tsql_literal(val: &SqlValue) -> String {

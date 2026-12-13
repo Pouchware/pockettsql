@@ -285,13 +285,13 @@ pub async fn start_server_with_shutdown(
                         let m = eng.metrics();
                         let json = serde_json::json!({
                             "status": if down.load(Ordering::Relaxed) { "draining" } else { "ok" },
-                            "version": "0.35.0",
+                            "version": "0.36.0",
                             "sql_version": inst.sql_version().product_version(),
                             "uptime_seconds": m.started_at.elapsed().as_secs(),
                             "databases": dbs,
                             "active_connections": m.active_connections.load(Ordering::Relaxed),
                             "max_connections": h_max_conns,
-                            "total_queries": m.total_queries.load(Ordering::Relaxed),
+                            "total_queries": m.total_queries_count(),
                             "total_errors": m.total_errors.load(Ordering::Relaxed),
                             "cluster_is_leader": c_node.as_ref().map(|c| c.is_leader()),
                             "cluster_term": c_node.as_ref().map(|c| c.current_term()),

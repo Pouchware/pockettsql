@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use pockettsql_catalog::{find_fulltext_index, find_module};
+use pockettsql_catalog::find_fulltext_index;
 use pockettsql_parser::{
     AssignOp, BinaryOp, Expr, FunctionArg, FunctionKind, ObjectName, Quantifier, Stmt, UnaryOp,
 };
@@ -1192,9 +1192,9 @@ fn lower_function_call(
     {
         let schema = name.schema_name().unwrap_or(ctx.default_schema);
         let tbl = name.table_name();
-        let udf_opt = find_module(ctx.conn, schema, tbl, Some("FN"))?.or_else(|| {
+        let udf_opt = ctx.find_module_cached(schema, tbl, Some("FN"))?.or_else(|| {
             if name.schema_name().is_none() {
-                find_module(ctx.conn, "dbo", tbl, Some("FN")).ok().flatten()
+                ctx.find_module_cached("dbo", tbl, Some("FN")).ok().flatten()
             } else {
                 None
             }

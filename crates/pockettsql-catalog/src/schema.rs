@@ -1713,6 +1713,37 @@ pub fn sync_databases_cache(
     conn: &Connection,
     dbs: &[(i64, String, String, i32)],
 ) -> Result<(), SqlError> {
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT database_id, name, create_date, compatibility_level FROM __sys_databases_cache ORDER BY database_id",
+    ) && let Ok(rows) = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, i32>(3)?,
+        ))
+    }) {
+        let mut cur = Vec::with_capacity(dbs.len());
+        let mut ok = true;
+        for row in rows {
+            match row {
+                Ok(r) => cur.push(r),
+                Err(_) => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            let mut want = dbs.to_vec();
+            cur.sort();
+            want.sort();
+            if cur == want {
+                return Ok(());
+            }
+        }
+    }
+
     conn.execute_batch("BEGIN IMMEDIATE;")
         .map_err(|e| SqlError::internal(e.to_string()))?;
     let res = (|| -> Result<(), SqlError> {
@@ -1741,6 +1772,40 @@ pub fn sync_databases_cache(
 pub type ServerCacheRow = (i64, String, String, String, String, Option<String>, bool);
 
 pub fn sync_servers_cache(conn: &Connection, servers: &[ServerCacheRow]) -> Result<(), SqlError> {
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT server_id, name, product, provider, data_source, catalog, is_linked FROM __sys_servers_cache ORDER BY server_id",
+    ) && let Ok(rows) = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, Option<String>>(5)?,
+            r.get::<_, i64>(6)? != 0,
+        ))
+    }) {
+        let mut cur = Vec::with_capacity(servers.len());
+        let mut ok = true;
+        for row in rows {
+            match row {
+                Ok(r) => cur.push(r),
+                Err(_) => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            let mut want = servers.to_vec();
+            cur.sort();
+            want.sort();
+            if cur == want {
+                return Ok(());
+            }
+        }
+    }
+
     conn.execute_batch("BEGIN IMMEDIATE;")
         .map_err(|e| SqlError::internal(e.to_string()))?;
     let res = (|| -> Result<(), SqlError> {

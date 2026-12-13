@@ -1,0 +1,252 @@
+use pockettsql_types::{
+    SqlDecimal, SqlError, SqlType, SqlValue, format_guid_upper, parse_guid_str,
+};
+use rusqlite::types::Value as SqliteValue;
+
+pub fn sqlite_ident(name: &str) -> String {
+    let escaped = name.replace('"', "\"\"");
+    format!("\"{escaped}\"")
+}
+
+pub fn sql_value_to_sqlite_param(val: &SqlValue) -> SqliteValue {
+    match val {
+        SqlValue::Null => SqliteValue::Null,
+        SqlValue::Bit(b) => SqliteValue::Integer(if *b { 1 } else { 0 }),
+        SqlValue::TinyInt(v) => SqliteValue::Integer(*v as i64),
+        SqlValue::SmallInt(v) => SqliteValue::Integer(*v as i64),
+        SqlValue::Int(v) => SqliteValue::Integer(*v as i64),
+        SqlValue::BigInt(v) => SqliteValue::Integer(*v),
+        SqlValue::Real(v) => SqliteValue::Real(*v as f64),
+        SqlValue::Float(v) => SqliteValue::Real(*v),
+        SqlValue::Decimal(d) => SqliteValue::Text(d.to_string()),
+        SqlValue::String(s) => SqliteValue::Text(s.clone()),
+        SqlValue::Binary(b) => SqliteValue::Blob(b.clone()),
+        SqlValue::Guid(g) => SqliteValue::Blob(g.to_vec()),
+        SqlValue::Date(d) => SqliteValue::Text(d.format("%Y-%m-%d").to_string()),
+        SqlValue::DateTime2(dt) => {
+            SqliteValue::Text(dt.format("%Y-%m-%d %H:%M:%S%.3f").to_string())
+        }
+        SqlValue::DateTimeOffset { dt, offset_minutes } => {
+            let sign = if *offset_minutes >= 0 { '+' } else { '-' };
+            let abs = offset_minutes.abs();
+            SqliteValue::Text(format!(
+                "{} {}{:02}:{:02}",
+                dt.format("%Y-%m-%d %H:%M:%S%.3f"),
+                sign,
+                abs / 60,
+                abs % 60
+            ))
+        }
+        SqlValue::Variant { base_type, value } => {
+            SqliteValue::Text(SqlValue::encode_variant_json(base_type, value))
+        }
+    }
+}
+
+pub fn sqlite_value_to_sql_value(
+    val: rusqlite::types::ValueRef<'_>,
+    expected: &SqlType,
+) -> Result<SqlValue, SqlError> {
+    use rusqlite::types::ValueRef;
+    if matches!(val, ValueRef::Null) {
+        return Ok(SqlValue::Null);
+    }
+
+    match expected {
+        SqlType::Bit => match val {
+            ValueRef::Integer(i) => Ok(SqlValue::Bit(i != 0)),
+            ValueRef::Real(f) => Ok(SqlValue::Bit(f != 0.0)),
+            ValueRef::Text(t) => {
+                let s = std::str::from_utf8(t).unwrap_or("");
+                Ok(SqlValue::Bit(
+                    s == "1" || s.eq_ignore_ascii_case("true"),
+                ))
+            }
+            _ => Ok(SqlValue::Bit(false)),
+        },
+        SqlType::TinyInt => match val {
+            ValueRef::Integer(i) => Ok(SqlValue::TinyInt(i as u8)),
+            ValueRef::Real(f) => Ok(SqlValue::TinyInt(f as u8)),
+            ValueRef::Text(t) => {
+                let s = std::str::from_utf8(t).unwrap_or("0").trim();
+                Ok(SqlValue::TinyInt(s.parse().unwrap_or(0)))
+            }
+            _ => Ok(SqlValue::TinyInt(0)),
+        },
+        SqlType::SmallInt => match val {
+            ValueRef::Integer(i) => Ok(SqlValue::SmallInt(i as i16)),
+            ValueRef::Real(f) => Ok(SqlValue::SmallInt(f as i16)),
+            ValueRef::Text(t) => {
+                let s = std::str::from_utf8(t).unwrap_or("0").trim();
+                Ok(SqlValue::SmallInt(s.parse().unwrap_or(0)))
+            }
+            _ => Ok(SqlValue::SmallInt(0)),
+        },
+        SqlType::Int | SqlType::Null => match val {
+            ValueRef::Integer(i) => Ok(SqlValue::Int(i as i32)),
+            ValueRef::Real(f) => Ok(SqlValue::Int(f as i32)),
+            ValueRef::Text(t) => {
+                let s = std::str::from_utf8(t).unwrap_or("0").trim();
+                Ok(SqlValue::Int(s.parse().unwrap_or(0)))
+            }
+            _ => Ok(SqlValue::Int(0)),
+        },
+        SqlType::BigInt => match val {
+            ValueRef::Integer(i) => Ok(SqlValue::BigInt(i)),
+            ValueRef::Real(f) => Ok(SqlValue::BigInt(f as i64)),
+            ValueRef::Text(t) => {
+                let s = std::str::from_utf8(t).unwrap_or("0").trim();
+                Ok(SqlValue::BigInt(s.parse().unwrap_or(0)))
+            }
+            _ => Ok(SqlValue::BigInt(0)),
+        },
+        SqlType::Real => match val {
+            ValueRef::Real(f) => Ok(SqlValue::Real(f as f32)),
+            ValueRef::Integer(i) => Ok(SqlValue::Real(i as f32)),
+            ValueRef::Text(t) => {
+                let s = std::str::from_utf8(t).unwrap_or("0").trim();
+                Ok(SqlValue::Real(s.parse().unwrap_or(0.0)))
+            }
+            _ => Ok(SqlValue::Real(0.0)),
+        },
+        SqlType::Float => match val {
+            ValueRef::Real(f) => Ok(SqlValue::Float(f)),
+            ValueRef::Integer(i) => Ok(SqlValue::Float(i as f64)),
+            ValueRef::Text(t) => {
+                let s = std::str::from_utf8(t).unwrap_or("0").trim();
+                Ok(SqlValue::Float(s.parse().unwrap_or(0.0)))
+            }
+            _ => Ok(SqlValue::Float(0.0)),
+        },
+        SqlType::Decimal { scale, .. } => {
+            let dec = match val {
+                ValueRef::Text(t) => {
+                    let s = std::str::from_utf8(t).unwrap_or("0");
+                    SqlDecimal::parse(s)?
+                }
+                ValueRef::Integer(i) => SqlDecimal::from_i64(i),
+                ValueRef::Real(f) => SqlDecimal::parse(&f.to_string())?,
+                _ => SqlDecimal::zero(*scale),
+            };
+            Ok(SqlValue::Decimal(dec.rescale(*scale)?))
+        }
+        SqlType::Money => {
+            let dec = match val {
+                ValueRef::Text(t) => SqlDecimal::parse(std::str::from_utf8(t).unwrap_or("0"))?,
+                ValueRef::Integer(i) => SqlDecimal::from_i64(i),
+                ValueRef::Real(f) => SqlDecimal::parse(&f.to_string())?,
+                _ => SqlDecimal::zero(4),
+            };
+            Ok(SqlValue::Decimal(dec.rescale(4)?))
+        }
+        SqlType::UniqueIdentifier => match val {
+            ValueRef::Blob(b) if b.len() == 16 => {
+                let arr: [u8; 16] = b.try_into().unwrap();
+                Ok(SqlValue::Guid(arr))
+            }
+            ValueRef::Text(t) => {
+                let s = std::str::from_utf8(t).unwrap_or("");
+                Ok(SqlValue::Guid(parse_guid_str(s)?))
+            }
+            _ => Err(SqlError::conversion_failed("value", "uniqueidentifier")),
+        },
+        SqlType::Binary(_) | SqlType::VarBinary(_) | SqlType::RowVersion => match val {
+            ValueRef::Blob(b) => Ok(SqlValue::Binary(b.to_vec())),
+            ValueRef::Text(t) => Ok(SqlValue::Binary(t.to_vec())),
+            ValueRef::Integer(i) => Ok(SqlValue::Binary(i.to_be_bytes().to_vec())),
+            _ => Ok(SqlValue::Binary(Vec::new())),
+        },
+        SqlType::Date => {
+            let s = match val {
+                ValueRef::Text(t) => std::str::from_utf8(t).unwrap_or("").to_string(),
+                _ => return Err(SqlError::conversion_failed("value", "date")),
+            };
+            let dt = pockettsql_catalog::parse_datetime_any(&s)
+                .ok_or_else(|| SqlError::conversion_failed(&s, "date"))?;
+            Ok(SqlValue::Date(dt.date()))
+        }
+        SqlType::DateTime | SqlType::DateTime2(_) => {
+            let s = match val {
+                ValueRef::Text(t) => std::str::from_utf8(t).unwrap_or("").to_string(),
+                _ => return Err(SqlError::conversion_failed("value", "datetime2")),
+            };
+            let dt = pockettsql_catalog::parse_datetime_any(&s)
+                .ok_or_else(|| SqlError::conversion_failed(&s, "datetime2"))?;
+            Ok(SqlValue::DateTime2(dt))
+        }
+        SqlType::DateTimeOffset(_) => {
+            let s = match val {
+                ValueRef::Text(t) => std::str::from_utf8(t).unwrap_or("").to_string(),
+                _ => return Err(SqlError::conversion_failed("value", "datetimeoffset")),
+            };
+            let (dt, offset_minutes) = pockettsql_catalog::tz::parse_datetimeoffset_any(&s)
+                .ok_or_else(|| SqlError::conversion_failed(&s, "datetimeoffset"))?;
+            Ok(SqlValue::DateTimeOffset { dt, offset_minutes })
+        }
+        SqlType::SqlVariant => match val {
+            ValueRef::Text(t) => {
+                let s = String::from_utf8_lossy(t);
+                if let Some((bt, v)) = SqlValue::decode_variant_json(&s) {
+                    Ok(SqlValue::Variant {
+                        base_type: Box::new(bt),
+                        value: Box::new(v),
+                    })
+                } else {
+                    Ok(SqlValue::Variant {
+                        base_type: Box::new(SqlType::NVarChar(Some(s.chars().count().clamp(1, 4000) as u16))),
+                        value: Box::new(SqlValue::String(s.into_owned())),
+                    })
+                }
+            }
+            ValueRef::Integer(i) => Ok(SqlValue::Variant {
+                base_type: Box::new(SqlType::Int),
+                value: Box::new(SqlValue::Int(i as i32)),
+            }),
+            ValueRef::Real(f) => Ok(SqlValue::Variant {
+                base_type: Box::new(SqlType::Float),
+                value: Box::new(SqlValue::Float(f)),
+            }),
+            ValueRef::Blob(b) => Ok(SqlValue::Variant {
+                base_type: Box::new(SqlType::VarBinary(Some(b.len().clamp(1, 8000) as u16))),
+                value: Box::new(SqlValue::Binary(b.to_vec())),
+            }),
+            ValueRef::Null => Ok(SqlValue::Null),
+        },
+        SqlType::Char(_)
+        | SqlType::VarChar(_)
+        | SqlType::NChar(_)
+        | SqlType::NVarChar(_)
+        | SqlType::Time(_)
+        | SqlType::Xml
+        | SqlType::HierarchyId
+        | SqlType::Geometry
+        | SqlType::Geography
+        | SqlType::Json
+        | SqlType::Vector(_) => {
+            match val {
+                ValueRef::Text(t) => Ok(SqlValue::String(
+                    String::from_utf8_lossy(t).into_owned(),
+                )),
+                ValueRef::Integer(i) => Ok(SqlValue::String(i.to_string())),
+                ValueRef::Real(f) => Ok(SqlValue::String(f.to_string())),
+                ValueRef::Blob(b) if b.len() == 16 => {
+                    let arr: [u8; 16] = b.try_into().unwrap();
+                    Ok(SqlValue::String(format_guid_upper(&arr)))
+                }
+                ValueRef::Blob(b) => Ok(SqlValue::String(format!("0x{}", hex::encode_upper(b)))),
+                ValueRef::Null => Ok(SqlValue::Null),
+            }
+        }
+    }
+}
+
+mod hex {
+    pub fn encode_upper(b: &[u8]) -> String {
+        let mut s = String::with_capacity(b.len() * 2);
+        for byte in b {
+            use std::fmt::Write;
+            let _ = write!(&mut s, "{byte:02X}");
+        }
+        s
+    }
+}

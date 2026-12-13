@@ -1,0 +1,17 @@
+pub mod binder;
+pub mod ddl;
+pub mod expr;
+pub mod lower;
+pub mod subst;
+
+pub use binder::{
+    BindContext, BoundQuery, BoundWrite, EmptySessionVars, ScopeColumn, SessionVarsView,
+    bind_delete, bind_insert, bind_select, bind_update, describe_undeclared_parameters,
+    infer_param_type_from_expr,
+};
+pub use ddl::{
+    build_temp_table_ddl, execute_alter_table, execute_create_index, execute_create_schema,
+    execute_create_table, execute_drop_index, execute_drop_table,
+};
+pub use expr::lower_expr;
+pub use lower::{sql_value_to_sqlite_param, sqlite_ident, sqlite_value_to_sql_value};

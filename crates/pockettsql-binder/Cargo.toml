@@ -1,0 +1,12 @@
+[package]
+name = "pockettsql-binder"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono = { workspace = true }
+pockettsql-catalog = { workspace = true }
+pockettsql-parser = { workspace = true }
+pockettsql-types = { workspace = true }
+rusqlite = { workspace = true }

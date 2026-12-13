@@ -1,0 +1,705 @@
+pub mod broker_agent;
+pub mod engine;
+pub mod merge;
+pub mod rpc;
+pub mod security;
+pub mod session;
+pub mod sys_procs;
+
+pub use engine::{Engine, EngineMetrics};
+pub use rpc::{RpcCall, RpcParam};
+pub use session::Session;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pockettsql_catalog::Instance;
+    use pockettsql_types::{ExecOutput, SqlDecimal, SqlValue};
+
+    #[test]
+    fn engine_e2e_ddl_crud_output_decimal_guid_ci_tx_sp() {
+        let inst = Instance::in_memory().unwrap();
+        let engine = Engine::new(inst);
+        let mut sess = engine.open_session("master", "sa").unwrap();
+
+        let outputs = sess
+            .execute_batch(
+                r#"
+                CREATE DATABASE TestApp
+                GO
+                USE TestApp
+                CREATE TABLE Users (
+                    Id INT IDENTITY(1,1) PRIMARY KEY,
+                    ExternalId UNIQUEIDENTIFIER NOT NULL,
+                    Name NVARCHAR(100) NOT NULL,
+                    Balance DECIMAL(18,2) NOT NULL,
+                    Active BIT NOT NULL
+                )
+                INSERT INTO Users (ExternalId, Name, Balance, Active)
+                OUTPUT INSERTED.Id, INSERTED.Name
+                VALUES (NEWID(), N'ilyas', 123.45, 1)
+                "#,
+            )
+            .unwrap();
+
+        let rs = outputs
+            .iter()
+            .filter_map(|o| match o {
+                ExecOutput::ResultSet(r) => Some(r),
+                _ => None,
+            })
+            .next()
+            .unwrap();
+        assert_eq!(rs.rows.len(), 1);
+        assert_eq!(rs.rows[0][0], SqlValue::Int(1));
+        assert_eq!(rs.rows[0][1], SqlValue::String("ilyas".into()));
+
+        // CI_AS + trailing space + TOP + OFFSET/FETCH
+        let sel = sess
+            .execute_batch(
+                "SELECT TOP 10 Id, ExternalId, Name, Balance, Active FROM Users WHERE Name = N'ILYAS   ' ORDER BY Id OFFSET 0 ROWS FETCH NEXT 5 ROWS ONLY",
+            )
+            .unwrap();
+        let ExecOutput::ResultSet(rs) = &sel[0] else {
+            panic!("expected rs");
+        };
+        assert_eq!(rs.rows.len(), 1);
+        assert_eq!(
+            rs.rows[0][3],
+            SqlValue::Decimal(SqlDecimal::parse("123.45").unwrap())
+        );
+        assert_eq!(rs.rows[0][4], SqlValue::Bit(true));
+        assert!(matches!(rs.rows[0][1], SqlValue::Guid(_)));
+
+        // Procedural WHILE + IF + sp_executesql
+        let proc_out = sess
+            .execute_batch(
+                r#"
+                DECLARE @x INT = 1
+                WHILE @x <= 3
+                BEGIN
+                    SET @x = @x + 1
+                END
+                SELECT @x AS FinalX
+                EXEC sp_executesql N'SELECT Name, Balance FROM Users WHERE Balance > @minBal', N'@minBal DECIMAL(18,2)', @minBal = 100.00
+                "#,
+            )
+            .unwrap();
+        let sets: Vec<_> = proc_out
+            .iter()
+            .filter_map(|o| match o {
+                ExecOutput::ResultSet(r) => Some(r),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sets.len(), 2);
+        assert_eq!(sets[0].rows[0][0], SqlValue::Int(4));
+        assert_eq!(sets[1].rows.len(), 1);
+
+        // Transaction rollback
+        let tx_out = sess
+            .execute_batch(
+                r#"
+                BEGIN TRAN
+                DELETE FROM Users
+                ROLLBACK TRAN
+                SELECT COUNT(*) AS StillThere FROM Users
+                "#,
+            )
+            .unwrap();
+        let ExecOutput::ResultSet(cnt_rs) = tx_out
+            .iter()
+            .find(|o| matches!(o, ExecOutput::ResultSet(_)))
+            .unwrap()
+        else {
+            unreachable!();
+        };
+        assert_eq!(cnt_rs.rows[0][0], SqlValue::Int(1));
+
+        // Catalog views
+        let cat_out = sess
+            .execute_batch(
+                "SELECT name FROM sys.tables; SELECT TABLE_SCHEMA, TABLE_NAME FROM INFORMATION_SCHEMA.TABLES;",
+            )
+            .unwrap();
+        let cat_sets: Vec<_> = cat_out
+            .iter()
+            .filter_map(|o| match o {
+                ExecOutput::ResultSet(r) => Some(r),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cat_sets[0].rows[0][0], SqlValue::String("Users".into()));
+        assert_eq!(cat_sets[1].rows[0][0], SqlValue::String("dbo".into()));
+        assert_eq!(cat_sets[1].rows[0][1], SqlValue::String("Users".into()));
+    }
+
+    #[test]
+    fn engine_try_catch_and_describe_and_applock() {
+        let inst = Instance::in_memory().unwrap();
+        let engine = Engine::new(inst);
+        let mut sess = engine.open_session("master", "sa").unwrap();
+
+        let out = sess
+            .execute_batch(
+                r#"
+                CREATE TABLE Items (Id INT PRIMARY KEY, Val INT NOT NULL)
+                INSERT INTO Items (Id, Val) VALUES (1, 10)
+                BEGIN TRY
+                    INSERT INTO Items (Id, Val) VALUES (1, 20)
+                END TRY
+                BEGIN CATCH
+                    SELECT ERROR_NUMBER() AS ErrNum
+                END CATCH
+                "#,
+            )
+            .unwrap();
+        let rs = out
+            .iter()
+            .filter_map(|o| match o {
+                ExecOutput::ResultSet(r) => Some(r),
+                _ => None,
+            })
+            .next()
+            .unwrap();
+        assert_eq!(rs.rows[0][0], SqlValue::Int(2627));
+
+        let desc = sess
+            .execute_batch(
+                r#"
+                EXEC sp_describe_undeclared_parameters N'SELECT Id, Val FROM Items WHERE Val > @minVal'
+                EXEC sp_describe_first_result_set N'SELECT Id, Val FROM Items WHERE Val > @minVal'
+                DECLARE @rc INT
+                EXEC @rc = sp_getapplock @Resource = N'my_lock', @LockMode = N'Exclusive', @LockOwner = N'Session', @LockTimeout = 0
+                SELECT @rc AS LockRc
+                EXEC sp_releaseapplock @Resource = N'my_lock', @LockOwner = N'Session'
+                "#,
+            )
+            .unwrap();
+        let sets: Vec<_> = desc
+            .iter()
+            .filter_map(|o| match o {
+                ExecOutput::ResultSet(r) => Some(r),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sets.len(), 3);
+        assert_eq!(sets[0].rows[0][1], SqlValue::String("@minVal".into()));
+        assert_eq!(sets[1].rows.len(), 2);
+        assert_eq!(sets[2].rows[0][0], SqlValue::Int(0));
+    }
+
+    #[test]
+    fn engine_v02_temp_tables_vars_views_procs_rowversion() {
+        let inst = Instance::in_memory().unwrap();
+        let engine = Engine::new(inst);
+        let mut sess = engine.open_session("master", "sa").unwrap();
+
+        // ROWVERSION auto-increment on INSERT & UPDATE + catalogs
+        let rv_out = sess
+            .execute_batch(
+                r#"
+                CREATE TABLE Depts (Id INT PRIMARY KEY, Name NVARCHAR(50) NOT NULL)
+                CREATE TABLE Emps (
+                    Id INT IDENTITY(1,1) PRIMARY KEY,
+                    DeptId INT NOT NULL REFERENCES Depts(Id),
+                    Name NVARCHAR(100) NOT NULL,
+                    Rv ROWVERSION NOT NULL
+                )
+                INSERT INTO Depts (Id, Name) VALUES (10, N'Eng')
+                INSERT INTO Emps (DeptId, Name) VALUES (10, N'Alice')
+                SELECT Rv FROM Emps WHERE Id = 1
+                UPDATE Emps SET Name = N'Alice2' WHERE Id = 1
+                SELECT Rv FROM Emps WHERE Id = 1
+                "#,
+            )
+            .unwrap();
+        let rv_sets: Vec<_> = rv_out
+            .iter()
+            .filter_map(|o| match o {
+                ExecOutput::ResultSet(r) => Some(r),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rv_sets.len(), 2);
+        let SqlValue::Binary(rv1) = &rv_sets[0].rows[0][0] else {
+            panic!("expected binary rowversion");
+        };
+        let SqlValue::Binary(rv2) = &rv_sets[1].rows[0][0] else {
+            panic!("expected binary rowversion after update");
+        };
+        assert_eq!(rv1.len(), 8);
+        assert_eq!(rv2.len(), 8);
+        assert!(rv2 > rv1, "rowversion must increase on update");
+
+        // Temp table #tmp + SELECT INTO #snap + @t TABLE
+        let tmp_out = sess
+            .execute_batch(
+                r#"
+                CREATE TABLE #tmp (Id INT PRIMARY KEY, Note NVARCHAR(50))
+                INSERT INTO #tmp (Id, Note) VALUES (1, N'one')
+                SELECT Id, Name INTO #snap FROM Emps
+                DECLARE @tv TABLE (K INT, V NVARCHAR(20))
+                INSERT INTO @tv (K, V) VALUES (42, N'answer')
+                SELECT t.Note, s.Name, tv.V FROM #tmp t CROSS JOIN #snap s CROSS JOIN @tv tv
+                "#,
+            )
+            .unwrap();
+        let tmp_rs = tmp_out
+            .iter()
+            .filter_map(|o| match o {
+                ExecOutput::ResultSet(r) => Some(r),
+                _ => None,
+            })
+            .next()
+            .unwrap();
+        assert_eq!(tmp_rs.rows[0][0], SqlValue::String("one".into()));
+        assert_eq!(tmp_rs.rows[0][1], SqlValue::String("Alice2".into()));
+        assert_eq!(tmp_rs.rows[0][2], SqlValue::String("answer".into()));
+
+        // #snap persists across batches, @tv is gone
+        let snap_again = sess.execute_batch("SELECT Name FROM #snap").unwrap();
+        let ExecOutput::ResultSet(rs_snap) = &snap_again[0] else {
+            panic!("expected #snap result");
+        };
+        assert_eq!(rs_snap.rows[0][0], SqlValue::String("Alice2".into()));
+        assert!(sess.execute_batch("SELECT * FROM @tv").is_err());
+
+        // CREATE OR ALTER VIEW & PROCEDURE with OUTPUT + RETURN + catalogs
+        let mod_out = sess
+            .execute_batch(
+                r#"
+                CREATE VIEW dbo.v_Emps AS SELECT e.Id, e.Name, d.Name AS DeptName FROM Emps e JOIN Depts d ON d.Id = e.DeptId
+                GO
+                CREATE OR ALTER VIEW dbo.v_Emps AS SELECT e.Id, e.Name, d.Name AS DeptName FROM Emps e JOIN Depts d ON d.Id = e.DeptId WHERE e.Id > 0
+                GO
+                CREATE OR ALTER PROCEDURE dbo.sp_AddEmp
+                    @DeptId INT,
+                    @EmpName NVARCHAR(100) = N'DefaultBob',
+                    @NewId INT OUTPUT
+                AS
+                BEGIN
+                    INSERT INTO Emps (DeptId, Name) VALUES (@DeptId, @EmpName)
+                    SET @NewId = SCOPE_IDENTITY()
+                    RETURN 77
+                END
+                GO
+                DECLARE @outId INT = 0
+                DECLARE @rc INT = 0
+                EXEC @rc = dbo.sp_AddEmp @DeptId = 10, @NewId = @outId OUTPUT
+                SELECT @rc AS Rc, @outId AS CreatedId
+                SELECT DeptName, COUNT(*) AS Cnt FROM dbo.v_Emps GROUP BY DeptName
+                SELECT name FROM sys.procedures
+                SELECT name FROM sys.views
+                SELECT CONSTRAINT_TYPE FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS WHERE TABLE_NAME = N'Emps'
+                SELECT ROUTINE_NAME, ROUTINE_TYPE FROM INFORMATION_SCHEMA.ROUTINES
+                SELECT COUNT(*) FROM sys.index_columns
+                SELECT COUNT(*) FROM sys.foreign_key_columns
+                "#,
+            )
+            .unwrap();
+        let mod_sets: Vec<_> = mod_out
+            .iter()
+            .filter_map(|o| match o {
+                ExecOutput::ResultSet(r) => Some(r),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(mod_sets[0].rows[0][0], SqlValue::Int(77));
+        assert_eq!(mod_sets[0].rows[0][1], SqlValue::Int(2));
+        assert_eq!(mod_sets[1].rows[0][0], SqlValue::String("Eng".into()));
+        assert_eq!(mod_sets[1].rows[0][1], SqlValue::Int(2));
+        assert_eq!(mod_sets[2].rows[0][0], SqlValue::String("sp_AddEmp".into()));
+        assert_eq!(mod_sets[3].rows[0][0], SqlValue::String("v_Emps".into()));
+        assert!(!mod_sets[4].rows.is_empty());
+        assert_eq!(mod_sets[5].rows.len(), 1);
+        assert!(mod_sets[6].rows[0][0].as_i64().unwrap().unwrap() >= 2);
+        assert_eq!(mod_sets[7].rows[0][0].as_i64().unwrap().unwrap(), 1);
+
+        // DROP VIEW & PROCEDURE
+        sess.execute_batch("DROP VIEW dbo.v_Emps; DROP PROCEDURE dbo.sp_AddEmp;")
+            .unwrap();
+    }
+
+    #[test]
+    fn engine_v02_merge_apply_json_string_multidml() {
+        let inst = Instance::in_memory().unwrap();
+        let engine = Engine::new(inst);
+        let mut sess = engine.open_session("master", "sa").unwrap();
+
+        let out = sess
+            .execute_batch(
+                r#"
+                CREATE TABLE Inventory (Id INT PRIMARY KEY, Name NVARCHAR(50) NOT NULL, Qty INT NOT NULL)
+                INSERT INTO Inventory (Id, Name, Qty) VALUES (1, N'Widget', 10), (2, N'OldItem', 5)
+
+                MERGE INTO Inventory AS t
+                USING (VALUES (1, N'WidgetPro', 25), (3, N'Gadget', 7)) AS s(Id, Name, Qty)
+                ON t.Id = s.Id
+                WHEN MATCHED THEN
+                    UPDATE SET t.Name = s.Name, t.Qty = s.Qty
+                WHEN NOT MATCHED THEN
+                    INSERT (Id, Name, Qty) VALUES (s.Id, s.Name, s.Qty)
+                WHEN NOT MATCHED BY SOURCE THEN
+                    DELETE
+                OUTPUT $action AS Act, INSERTED.Id AS InsId, DELETED.Id AS DelId;
+
+                SELECT STRING_AGG(Name, N'|') WITHIN GROUP (ORDER BY Id DESC) AS AggNames FROM Inventory
+
+                SELECT s.value AS Tag
+                FROM (SELECT N'a,b,c' AS Tags) x
+                CROSS APPLY STRING_SPLIT(x.Tags, N',') s
+
+                SELECT j.Name, j.Qty
+                FROM (SELECT N'[{"name":"alpha","qty":3},{"name":"beta","qty":9}]' AS Doc) x
+                CROSS APPLY OPENJSON(x.Doc) WITH (
+                    Name NVARCHAR(50) N'$.name',
+                    Qty INT N'$.qty'
+                ) j
+                ORDER BY j.Qty
+
+                SELECT
+                    JSON_VALUE(N'{"a":{"b":42}}', N'$.a.b') AS JVal,
+                    ISJSON(N'{"ok":true}') AS IsOk,
+                    JSON_QUERY(N'{"arr":[1,2]}', N'$.arr') AS JArr
+
+                CREATE TABLE Adj (Id INT PRIMARY KEY, Delta INT NOT NULL)
+                INSERT INTO Adj (Id, Delta) VALUES (1, 100)
+                UPDATE i SET Qty = i.Qty + a.Delta FROM Inventory i JOIN Adj a ON a.Id = i.Id
+                SELECT Qty FROM Inventory WHERE Id = 1
+
+                DELETE i FROM Inventory i JOIN Adj a ON a.Id = i.Id
+                SELECT COUNT(*) FROM Inventory
+                "#,
+            )
+            .unwrap();
+
+        let sets: Vec<_> = out
+            .iter()
+            .filter_map(|o| match o {
+                ExecOutput::ResultSet(r) => Some(r),
+                _ => None,
+            })
+            .collect();
+        // MERGE OUTPUT: 3 actions (UPDATE 1, INSERT 3, DELETE 2)
+        assert_eq!(sets[0].rows.len(), 3);
+        let acts: Vec<String> = sets[0]
+            .rows
+            .iter()
+            .map(|r| r[0].to_display_string())
+            .collect();
+        assert!(acts.contains(&"UPDATE".to_string()));
+        assert!(acts.contains(&"INSERT".to_string()));
+        assert!(acts.contains(&"DELETE".to_string()));
+
+        // STRING_AGG DESC (Id 3='Gadget', Id 1='WidgetPro')
+        assert_eq!(sets[1].rows[0][0], SqlValue::String("Gadget|WidgetPro".into()));
+
+        // STRING_SPLIT
+        assert_eq!(sets[2].rows.len(), 3);
+        assert_eq!(sets[2].rows[0][0], SqlValue::String("a".into()));
+        assert_eq!(sets[2].rows[2][0], SqlValue::String("c".into()));
+
+        // OPENJSON WITH
+        assert_eq!(sets[3].rows.len(), 2);
+        assert_eq!(sets[3].rows[0][0], SqlValue::String("alpha".into()));
+        assert_eq!(sets[3].rows[0][1], SqlValue::Int(3));
+        assert_eq!(sets[3].rows[1][0], SqlValue::String("beta".into()));
+        assert_eq!(sets[3].rows[1][1], SqlValue::Int(9));
+
+        // JSON_*
+        assert_eq!(sets[4].rows[0][0], SqlValue::String("42".into()));
+        assert_eq!(sets[4].rows[0][1], SqlValue::Int(1));
+        assert_eq!(sets[4].rows[0][2], SqlValue::String("[1,2]".into()));
+
+        // Multi-table UPDATE & DELETE
+        assert_eq!(sets[5].rows[0][0], SqlValue::Int(125));
+        assert_eq!(sets[6].rows[0][0], SqlValue::Int(1));
+    }
+
+    #[test]
+    fn engine_v02_prepared_rpcs() {
+        let inst = Instance::in_memory().unwrap();
+        let engine = Engine::new(inst);
+        let mut sess = engine.open_session("master", "sa").unwrap();
+        sess.execute_batch("CREATE TABLE PTest (Id INT PRIMARY KEY, V NVARCHAR(20))")
+            .unwrap();
+        sess.execute_batch("INSERT INTO PTest (Id, V) VALUES (1, N'one'), (2, N'two')")
+            .unwrap();
+
+        // sp_prepare (11)
+        let prep_out = sess
+            .execute_rpc(RpcCall {
+                proc_name: "sp_prepare".into(),
+                proc_id: Some(11),
+                params: vec![
+                    RpcParam::simple(
+                        Some("@handle".into()),
+                        SqlValue::Null,
+                        pockettsql_types::SqlType::Int,
+                        true,
+                    ),
+                    RpcParam::simple(
+                        Some("@params".into()),
+                        SqlValue::String("@id INT".into()),
+                        pockettsql_types::SqlType::NVarChar(None),
+                        false,
+                    ),
+                    RpcParam::simple(
+                        Some("@stmt".into()),
+                        SqlValue::String("SELECT V FROM PTest WHERE Id = @id".into()),
+                        pockettsql_types::SqlType::NVarChar(None),
+                        false,
+                    ),
+                ],
+            })
+            .unwrap();
+        let handle = match &prep_out[0] {
+            ExecOutput::ReturnValue { value, .. } => value.as_i64().unwrap().unwrap() as i32,
+            other => panic!("expected ReturnValue handle, got {other:?}"),
+        };
+        assert!(handle >= 1);
+
+        // sp_execute (12)
+        let exec_out = sess
+            .execute_rpc(RpcCall {
+                proc_name: "sp_execute".into(),
+                proc_id: Some(12),
+                params: vec![
+                    RpcParam::simple(None, SqlValue::Int(handle), pockettsql_types::SqlType::Int, false),
+                    RpcParam::simple(
+                        Some("@id".into()),
+                        SqlValue::Int(2),
+                        pockettsql_types::SqlType::Int,
+                        false,
+                    ),
+                ],
+            })
+            .unwrap();
+        let ExecOutput::ResultSet(rs) = exec_out
+            .iter()
+            .find(|o| matches!(o, ExecOutput::ResultSet(_)))
+            .unwrap()
+        else {
+            unreachable!();
+        };
+        assert_eq!(rs.rows[0][0], SqlValue::String("two".into()));
+
+        // sp_unprepare (15)
+        sess.execute_rpc(RpcCall {
+            proc_name: "sp_unprepare".into(),
+            proc_id: Some(15),
+            params: vec![RpcParam::simple(
+                None,
+                SqlValue::Int(handle),
+                pockettsql_types::SqlType::Int,
+                false,
+            )],
+        })
+        .unwrap();
+
+        // sp_prepexec (13)
+        let pe_out = sess
+            .execute_rpc(RpcCall {
+                proc_name: "sp_prepexec".into(),
+                proc_id: Some(13),
+                params: vec![
+                    RpcParam::simple(
+                        Some("@handle".into()),
+                        SqlValue::Null,
+                        pockettsql_types::SqlType::Int,
+                        true,
+                    ),
+                    RpcParam::simple(
+                        Some("@params".into()),
+                        SqlValue::String("@id INT".into()),
+                        pockettsql_types::SqlType::NVarChar(None),
+                        false,
+                    ),
+                    RpcParam::simple(
+                        Some("@stmt".into()),
+                        SqlValue::String("SELECT V FROM PTest WHERE Id = @id".into()),
+                        pockettsql_types::SqlType::NVarChar(None),
+                        false,
+                    ),
+                    RpcParam::simple(
+                        Some("@id".into()),
+                        SqlValue::Int(1),
+                        pockettsql_types::SqlType::Int,
+                        false,
+                    ),
+                ],
+            })
+            .unwrap();
+        let rs_pe = pe_out
+            .iter()
+            .filter_map(|o| match o {
+                ExecOutput::ResultSet(r) => Some(r),
+                _ => None,
+            })
+            .next()
+            .unwrap();
+        assert_eq!(rs_pe.rows[0][0], SqlValue::String("one".into()));
+    }
+
+    #[test]
+    fn engine_v04_udf_triggers_recte_window_forjson_alter_crossdb_globaltemp() {
+        let inst = Instance::in_memory().unwrap();
+        let engine = Engine::new(inst);
+        let mut sess1 = engine.open_session("master", "sa").unwrap();
+        let mut sess2 = engine.open_session("master", "sa").unwrap();
+
+        let out = sess1
+            .execute_batch(
+                r#"
+                CREATE DATABASE OtherDb;
+                GO
+                USE OtherDb;
+                CREATE TABLE dbo.Config (K NVARCHAR(50) PRIMARY KEY, V INT NOT NULL);
+                INSERT INTO dbo.Config (K, V) VALUES (N'Bonus', 50);
+                GO
+                USE master;
+                CREATE TABLE dbo.Staff (Id INT IDENTITY(1,1) PRIMARY KEY, Name NVARCHAR(50) NOT NULL, Salary INT NOT NULL);
+                CREATE TABLE dbo.AuditLog (Ev NVARCHAR(20) NOT NULL, StaffId INT NOT NULL, OldSal INT NULL, NewSal INT NULL);
+                GO
+
+                CREATE OR ALTER FUNCTION dbo.fn_CalcPay(@base INT, @mult INT = 2)
+                RETURNS INT
+                AS
+                BEGIN
+                    DECLARE @tot INT = @base * @mult;
+                    RETURN @tot;
+                END;
+                GO
+
+                CREATE FUNCTION dbo.fn_HighEarners(@min INT)
+                RETURNS TABLE
+                AS
+                RETURN (SELECT Id, Name, Salary FROM dbo.Staff WHERE Salary >= @min);
+                GO
+
+                CREATE TRIGGER dbo.tr_StaffAudit
+                ON dbo.Staff
+                AFTER INSERT, UPDATE, DELETE
+                AS
+                BEGIN
+                    INSERT INTO dbo.AuditLog (Ev, StaffId, OldSal, NewSal)
+                    SELECT N'INS', i.Id, NULL, i.Salary
+                    FROM INSERTED i
+                    WHERE NOT EXISTS (SELECT 1 FROM DELETED d WHERE d.Id = i.Id);
+
+                    INSERT INTO dbo.AuditLog (Ev, StaffId, OldSal, NewSal)
+                    SELECT N'UPD', i.Id, d.Salary, i.Salary
+                    FROM INSERTED i
+                    JOIN DELETED d ON d.Id = i.Id;
+
+                    INSERT INTO dbo.AuditLog (Ev, StaffId, OldSal, NewSal)
+                    SELECT N'DEL', d.Id, d.Salary, NULL
+                    FROM DELETED d
+                    WHERE NOT EXISTS (SELECT 1 FROM INSERTED i WHERE i.Id = d.Id);
+                END;
+                GO
+
+                INSERT INTO dbo.Staff (Name, Salary) VALUES (N'Ada', 100), (N'Bob', 200), (N'Cem', 300);
+                UPDATE dbo.Staff SET Salary = 250 WHERE Name = N'Bob';
+                DELETE FROM dbo.Staff WHERE Name = N'Ada';
+
+                SELECT Ev, StaffId, OldSal, NewSal FROM dbo.AuditLog ORDER BY Ev, StaffId;
+                SELECT Name, dbo.fn_CalcPay(Salary, DEFAULT) AS Doubled FROM dbo.Staff ORDER BY Id;
+                SELECT Name FROM dbo.fn_HighEarners(250) ORDER BY Id;
+
+                WITH nums AS (
+                    SELECT 1 AS n
+                    UNION ALL
+                    SELECT n + 1 FROM nums WHERE n < 5
+                )
+                SELECT n FROM nums ORDER BY n;
+
+                SELECT
+                    Id,
+                    SUM(Salary) OVER (ORDER BY Id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS Running2,
+                    LAG(Salary, 1, 0) OVER (ORDER BY Id) AS PrevSal,
+                    NTILE(2) OVER (ORDER BY Id) AS Bucket
+                FROM dbo.Staff
+                ORDER BY Id;
+
+                SELECT s.Id, s.Name AS [Meta.FullName], s.Salary
+                FROM dbo.Staff s
+                ORDER BY s.Id
+                FOR JSON PATH;
+
+                SELECT s.Name
+                FROM dbo.Staff s
+                WHERE s.Name = N'Cem'
+                FOR JSON PATH, WITHOUT_ARRAY_WRAPPER;
+
+                ALTER TABLE dbo.Staff ALTER COLUMN Name NVARCHAR(200) NOT NULL;
+                ALTER TABLE dbo.Staff ADD CONSTRAINT UQ_Staff_Name UNIQUE (Name);
+                ALTER TABLE dbo.Staff DROP CONSTRAINT UQ_Staff_Name;
+
+                SELECT c.K, c.V FROM OtherDb.dbo.Config c;
+
+                CREATE TABLE ##GlobalShared (Id INT PRIMARY KEY, Msg NVARCHAR(50));
+                INSERT INTO ##GlobalShared (Id, Msg) VALUES (1, N'shared_ok');
+                "#,
+            )
+            .unwrap();
+
+        let sets: Vec<_> = out
+            .iter()
+            .filter_map(|o| match o {
+                ExecOutput::ResultSet(r) => Some(r),
+                _ => None,
+            })
+            .collect();
+
+        // 0: AuditLog (3 INS + 1 UPD + 1 DEL = 5 rows, sorted by Ev: DEL, INS, INS, INS, UPD)
+        assert_eq!(sets[0].rows.len(), 5);
+        assert_eq!(sets[0].rows[0][0], SqlValue::String("DEL".into()));
+        assert_eq!(sets[0].rows[0][2], SqlValue::Int(100));
+        assert_eq!(sets[0].rows[4][0], SqlValue::String("UPD".into()));
+        assert_eq!(sets[0].rows[4][2], SqlValue::Int(200));
+        assert_eq!(sets[0].rows[4][3], SqlValue::Int(250));
+
+        // 1: Scalar UDF fn_CalcPay
+        assert_eq!(sets[1].rows[0][1], SqlValue::Int(500));
+        assert_eq!(sets[1].rows[1][1], SqlValue::Int(600));
+
+        // 2: Inline TVF fn_HighEarners(250)
+        assert_eq!(sets[2].rows.len(), 2);
+        assert_eq!(sets[2].rows[0][0], SqlValue::String("Bob".into()));
+        assert_eq!(sets[2].rows[1][0], SqlValue::String("Cem".into()));
+
+        // 3: Recursive CTE 1..5
+        assert_eq!(sets[3].rows.len(), 5);
+        assert_eq!(sets[3].rows[0][0], SqlValue::Int(1));
+        assert_eq!(sets[3].rows[4][0], SqlValue::Int(5));
+
+        // 4: Window frames & analytic types (Bob=250, Cem=300)
+        assert_eq!(sets[4].rows[0][1], SqlValue::Int(250));
+        assert_eq!(sets[4].rows[0][2], SqlValue::Int(0));
+        assert_eq!(sets[4].rows[1][1], SqlValue::Int(550));
+        assert_eq!(sets[4].rows[1][2], SqlValue::Int(250));
+        assert_eq!(sets[4].rows[1][3], SqlValue::BigInt(2));
+
+        // 5: FOR JSON PATH nested
+        let json_arr = sets[5].rows[0][0].to_display_string();
+        assert!(json_arr.contains("\"Meta\":{\"FullName\":\"Bob\"}"));
+        assert!(json_arr.contains("\"Salary\":300"));
+
+        // 6: FOR JSON PATH WITHOUT_ARRAY_WRAPPER
+        let json_single = sets[6].rows[0][0].to_display_string();
+        assert!(json_single.starts_with('{') && json_single.contains("Cem"));
+
+        // 7: Cross-DB OtherDb.dbo.Config
+        assert_eq!(sets[7].rows[0][0], SqlValue::String("Bonus".into()));
+        assert_eq!(sets[7].rows[0][1], SqlValue::Int(50));
+
+        // 8: Global temp table read from ANOTHER session (sess2)
+        let s2_out = sess2.execute_batch("SELECT Msg FROM ##GlobalShared WHERE Id = 1; DROP TABLE ##GlobalShared;").unwrap();
+        let ExecOutput::ResultSet(s2_rs) = &s2_out[0] else {
+            panic!("expected rs from sess2");
+        };
+        assert_eq!(s2_rs.rows[0][0], SqlValue::String("shared_ok".into()));
+    }
+}

@@ -1,0 +1,17 @@
+[package]
+name = "pockettsql-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono = { workspace = true }
+pockettsql-binder = { workspace = true }
+pockettsql-catalog = { workspace = true }
+pockettsql-parser = { workspace = true }
+pockettsql-types = { workspace = true }
+parking_lot = { workspace = true }
+rusqlite = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }

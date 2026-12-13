@@ -331,7 +331,8 @@ pub fn finalize_target_database(
         last_errors.clear();
         for mi in pending {
             let m = &db.modules[mi];
-            match sess.execute_batch(&m.definition) {
+            let effective_def = normalize_module_header_name(&m.definition, &m.schema, &m.name);
+            match sess.execute_batch(&effective_def) {
                 Ok(_) => {
                     modules_applied += 1;
                     progress = true;
@@ -388,4 +389,183 @@ pub fn query_target_table_count(
         })
         .unwrap_or(0);
     Ok(cnt)
+}
+
+/// Rewrites the DDL header object identifier when SQL Server `sp_rename` renamed the
+/// catalog object without updating `sys.sql_modules.definition`.
+pub fn normalize_module_header_name(def: &str, schema: &str, name: &str) -> String {
+    fn skip_ws_and_comments(s: &str, mut i: usize) -> usize {
+        let bytes = s.as_bytes();
+        loop {
+            while i < bytes.len() {
+                if bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                } else if s[i..].starts_with('\u{FEFF}') || s[i..].starts_with('\u{00A0}') {
+                    i += s[i..].chars().next().map_or(1, char::len_utf8);
+                } else {
+                    break;
+                }
+            }
+            if s[i..].starts_with("--") {
+                if let Some(nl) = s[i..].find('\n') {
+                    i += nl + 1;
+                } else {
+                    return s.len();
+                }
+            } else if s[i..].starts_with("/*") {
+                if let Some(end) = s[i + 2..].find("*/") {
+                    i += 2 + end + 2;
+                } else {
+                    return s.len();
+                }
+            } else {
+                break;
+            }
+        }
+        i
+    }
+
+    fn read_word(s: &str, i: usize) -> Option<(&str, usize)> {
+        let bytes = s.as_bytes();
+        if i >= bytes.len() || !(bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+            return None;
+        }
+        let mut j = i + 1;
+        while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+            j += 1;
+        }
+        Some((&s[i..j], j))
+    }
+
+    fn read_ident_part(s: &str, i: usize) -> Option<(String, usize)> {
+        let rest = &s[i..];
+        if rest.starts_with('[') {
+            let mut j = i + 1;
+            let mut out = String::new();
+            let bytes = s.as_bytes();
+            while j < bytes.len() {
+                if bytes[j] == b']' {
+                    if j + 1 < bytes.len() && bytes[j + 1] == b']' {
+                        out.push(']');
+                        j += 2;
+                        continue;
+                    }
+                    return Some((out, j + 1));
+                }
+                let ch = s[j..].chars().next()?;
+                out.push(ch);
+                j += ch.len_utf8();
+            }
+            None
+        } else if rest.starts_with('"') {
+            let mut j = i + 1;
+            let mut out = String::new();
+            while j < s.len() {
+                let ch = s[j..].chars().next()?;
+                if ch == '"' {
+                    return Some((out, j + 1));
+                }
+                out.push(ch);
+                j += ch.len_utf8();
+            }
+            None
+        } else {
+            let mut j = i;
+            let mut first = true;
+            for ch in rest.chars() {
+                let valid = if first {
+                    ch.is_alphabetic() || ch == '_' || ch == '#'
+                } else {
+                    ch.is_alphanumeric() || ch == '_' || ch == '$' || ch == '#'
+                };
+                if !valid {
+                    break;
+                }
+                first = false;
+                j += ch.len_utf8();
+            }
+            if j == i {
+                None
+            } else {
+                Some((s[i..j].to_string(), j))
+            }
+        }
+    }
+
+    let mut idx = skip_ws_and_comments(def, 0);
+    let Some((kw1, next1)) = read_word(def, idx) else {
+        return def.to_string();
+    };
+    if !kw1.eq_ignore_ascii_case("CREATE") && !kw1.eq_ignore_ascii_case("ALTER") {
+        return def.to_string();
+    }
+    idx = skip_ws_and_comments(def, next1);
+    if let Some((kw_or, next_or)) = read_word(def, idx)
+        && kw_or.eq_ignore_ascii_case("OR")
+    {
+        let idx2 = skip_ws_and_comments(def, next_or);
+        if let Some((kw_alt, next_alt)) = read_word(def, idx2)
+            && kw_alt.eq_ignore_ascii_case("ALTER")
+        {
+            idx = skip_ws_and_comments(def, next_alt);
+        }
+    }
+    let Some((kind_kw, next_kind)) = read_word(def, idx) else {
+        return def.to_string();
+    };
+    if !matches!(
+        kind_kw.to_ascii_uppercase().as_str(),
+        "PROCEDURE" | "PROC" | "VIEW" | "FUNCTION" | "TRIGGER"
+    ) {
+        return def.to_string();
+    }
+
+    let name_start = skip_ws_and_comments(def, next_kind);
+    let Some((first_part, mut name_end)) = read_ident_part(def, name_start) else {
+        return def.to_string();
+    };
+    let mut last_part = first_part;
+    loop {
+        let after_ws = skip_ws_and_comments(def, name_end);
+        if def.as_bytes().get(after_ws) == Some(&b'.') {
+            let part_start = skip_ws_and_comments(def, after_ws + 1);
+            if let Some((seg, seg_end)) = read_ident_part(def, part_start) {
+                last_part = seg;
+                name_end = seg_end;
+                continue;
+            }
+        }
+        break;
+    }
+
+    if last_part.eq_ignore_ascii_case(name) {
+        return def.to_string();
+    }
+
+    let mut out = String::with_capacity(def.len() + schema.len() + name.len() + 6);
+    out.push_str(&def[..name_start]);
+    out.push_str(&qualified_name(schema, name));
+    out.push_str(&def[name_end..]);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_module_header_name;
+
+    #[test]
+    fn rewrites_sp_renamed_procedure_header() {
+        let src = "CREATE PROCEDURE [dbo].[spOldName] @x INT AS BEGIN SELECT @x; END";
+        let got = normalize_module_header_name(src, "dbo", "spNewName_Bak");
+        assert_eq!(
+            got,
+            "CREATE PROCEDURE [dbo].[spNewName_Bak] @x INT AS BEGIN SELECT @x; END"
+        );
+    }
+
+    #[test]
+    fn leaves_matching_procedure_header_untouched() {
+        let src = "CREATE PROCEDURE [dbo].[spSame] @x INT AS BEGIN SELECT @x; END";
+        assert_eq!(normalize_module_header_name(src, "dbo", "spSame"), src);
+    }
 }

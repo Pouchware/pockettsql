@@ -645,6 +645,78 @@ impl<'a> Parser<'a> {
         Err(self.unexpected())
     }
 
+    fn is_standalone_go(&self) -> bool {
+        let Some(cur) = self.peek() else {
+            return false;
+        };
+        if !matches!(&cur.kind, TokenKind::Ident(s) if s.eq_ignore_ascii_case("GO")) {
+            return false;
+        }
+        let line_start = self.pos == 0 || self.tokens[self.pos - 1].span.line < cur.span.line;
+        if !line_start {
+            return false;
+        }
+        let after_idx = if matches!(
+            self.peek_n(1),
+            Some(Token {
+                kind: TokenKind::IntLit(_),
+                span,
+                ..
+            }) if span.line == cur.span.line
+        ) {
+            2
+        } else {
+            1
+        };
+        match self.peek_n(after_idx) {
+            None => true,
+            Some(next) => next.span.line > cur.span.line || matches!(next.kind, TokenKind::Semicolon),
+        }
+    }
+
+    fn is_block_begin(&self) -> bool {
+        self.check_kw("BEGIN")
+            && !self.check_kw_at(1, "TRAN")
+            && !self.check_kw_at(1, "TRANSACTION")
+            && !self.check_kw_at(1, "TRY")
+            && !self.check_kw_at(1, "DIALOG")
+    }
+
+    fn skip_module_with_options(&mut self) {
+        if !self.eat_kw("WITH") {
+            return;
+        }
+        while !self.is_eof() {
+            if self.eat_kw("EXECUTE") {
+                if self.eat_kw("AS") && !self.is_eof() {
+                    self.advance(); // CALLER | SELF | OWNER | 'user' | N'user'
+                }
+            } else if self.eat_kw("RETURNS") {
+                if self.eat_kw("NULL") && self.eat_kw("ON") && self.eat_kw("NULL") {
+                    let _ = self.eat_kw("INPUT");
+                }
+            } else if self.eat_kw("CALLED") {
+                if self.eat_kw("ON") && self.eat_kw("NULL") {
+                    let _ = self.eat_kw("INPUT");
+                }
+            } else if self.eat_kw("INLINE") {
+                if self.eat_tok(&TokenKind::Eq) && !self.is_eof() {
+                    self.advance();
+                }
+            } else if self.eat_kw("RECOMPILE")
+                || self.eat_kw("ENCRYPTION")
+                || self.eat_kw("SCHEMABINDING")
+                || self.eat_kw("NATIVE_COMPILATION")
+            {
+            } else {
+                break;
+            }
+            if !self.eat_tok(&TokenKind::Comma) {
+                break;
+            }
+        }
+    }
+
     fn is_stmt_end(&self) -> bool {
         if self.is_eof()
             || self.check_tok(&TokenKind::Semicolon)
@@ -759,6 +831,11 @@ impl<'a> Parser<'a> {
                         return Err(self.syntax_err("VECTOR dimensions must be between 1 and 1998."));
                     }
                     SqlType::Vector(dims)
+                }
+                "XML" => {
+                    let _ = self.eat_kw("CONTENT") || self.eat_kw("DOCUMENT");
+                    let _schema = self.parse_object_name()?;
+                    SqlType::Xml
                 }
                 _ => return Err(self.syntax_err(format!("Unsupported type '{name}'."))),
             };
@@ -1212,7 +1289,7 @@ impl<'a> Parser<'a> {
                 columns,
                 query,
             });
-            if !self.eat_tok(&TokenKind::Comma) {
+            if !self.eat_tok(&TokenKind::Comma) && !self.check_kw("CONSTRAINT") {
                 break;
             }
         }
@@ -1291,7 +1368,7 @@ impl<'a> Parser<'a> {
         let mut projection = Vec::new();
         loop {
             projection.push(self.parse_select_item()?);
-            if !self.eat_tok(&TokenKind::Comma) {
+            if !self.eat_tok(&TokenKind::Comma) && !self.check_kw("CONSTRAINT") {
                 break;
             }
         }
@@ -1423,7 +1500,7 @@ impl<'a> Parser<'a> {
         let mut exprs = Vec::new();
         loop {
             exprs.push(self.parse_expr()?);
-            if !self.eat_tok(&TokenKind::Comma) {
+            if !self.eat_tok(&TokenKind::Comma) && !self.check_kw("CONSTRAINT") {
                 break;
             }
         }
@@ -1464,10 +1541,22 @@ impl<'a> Parser<'a> {
 
         // Check `tbl.*` or `schema.tbl.*`
         let checkpoint = self.pos;
-        if let Ok(obj) = self.parse_object_name()
-            && self.eat_tok(&TokenKind::Dot) && self.eat_tok(&TokenKind::Star) {
-                return Ok(SelectItem::QualifiedWildcard(obj));
+        if let Ok(first) = self.parse_identifier() {
+            let mut parts = vec![first];
+            while self.check_tok(&TokenKind::Dot) {
+                if matches!(self.peek_n(1), Some(Token { kind: TokenKind::Star, .. })) {
+                    self.advance(); // .
+                    self.advance(); // *
+                    return Ok(SelectItem::QualifiedWildcard(ObjectName { parts }));
+                }
+                self.advance(); // .
+                if let Ok(seg) = self.parse_identifier() {
+                    parts.push(seg);
+                } else {
+                    break;
+                }
             }
+        }
         self.pos = checkpoint;
 
         let expr = self.parse_expr()?;
@@ -1509,7 +1598,9 @@ impl<'a> Parser<'a> {
             Some(Token {
                 kind: TokenKind::Ident(s),
                 ..
-            }) if !is_clause_boundary_kw(s) => {
+            }) if !(is_clause_boundary_kw(s)
+                || (s.eq_ignore_ascii_case("GO") && self.is_standalone_go())) =>
+            {
                 let s = s.clone();
                 self.advance();
                 Ok(Some(s))
@@ -1648,7 +1739,7 @@ impl<'a> Parser<'a> {
                 });
             }
             refs.push(TableRef { factor, joins });
-            if !self.eat_tok(&TokenKind::Comma) {
+            if !self.eat_tok(&TokenKind::Comma) && !self.check_kw("CONSTRAINT") {
                 break;
             }
         }
@@ -2082,7 +2173,7 @@ impl<'a> Parser<'a> {
                 true
             };
             items.push(OrderByExpr { expr, asc });
-            if !self.eat_tok(&TokenKind::Comma) {
+            if !self.eat_tok(&TokenKind::Comma) && !self.check_kw("CONSTRAINT") {
                 break;
             }
         }
@@ -2096,7 +2187,7 @@ impl<'a> Parser<'a> {
         let mut items = Vec::new();
         loop {
             items.push(self.parse_select_item()?);
-            if !self.eat_tok(&TokenKind::Comma) {
+            if !self.eat_tok(&TokenKind::Comma) && !self.check_kw("CONSTRAINT") {
                 break;
             }
         }
@@ -2235,8 +2326,23 @@ impl<'a> Parser<'a> {
         self.expect_kw("SET")?;
 
         let mut assignments = Vec::new();
+        let mut var_assignments = Vec::new();
         let mut xml_modifies = Vec::new();
         loop {
+            if let Some(Token {
+                kind: TokenKind::Var(v),
+                ..
+            }) = self.peek().cloned()
+            {
+                self.advance();
+                self.expect_tok(&TokenKind::Eq)?;
+                let val = self.parse_expr()?;
+                var_assignments.push((v, val));
+                if !self.eat_tok(&TokenKind::Comma) {
+                    break;
+                }
+                continue;
+            }
             // Optional qualifier e.g. `u.Col = ...` or `Col.modify('...')` or `u.Col.modify('...')`
             let mut col = self.parse_identifier()?;
             if self.eat_tok(&TokenKind::Dot) {
@@ -2269,7 +2375,7 @@ impl<'a> Parser<'a> {
             self.expect_tok(&TokenKind::Eq)?;
             let val = self.parse_expr()?;
             assignments.push((col, val));
-            if !self.eat_tok(&TokenKind::Comma) {
+            if !self.eat_tok(&TokenKind::Comma) && !self.check_kw("CONSTRAINT") {
                 break;
             }
         }
@@ -2292,6 +2398,7 @@ impl<'a> Parser<'a> {
             target,
             alias: None,
             assignments,
+            var_assignments,
             xml_modifies,
             output,
             from,
@@ -2435,7 +2542,7 @@ impl<'a> Parser<'a> {
             self.expect_tok(&TokenKind::Eq)?;
             let val = self.parse_expr()?;
             sets.push((col, val));
-            if !self.eat_tok(&TokenKind::Comma) {
+            if !self.eat_tok(&TokenKind::Comma) && !self.check_kw("CONSTRAINT") {
                 break;
             }
         }
@@ -2676,8 +2783,9 @@ impl<'a> Parser<'a> {
                     self.expect_tok(&TokenKind::RParen)?;
                 }
             }
+            self.skip_module_with_options();
             self.expect_kw("AS")?;
-            let body = if self.check_kw("BEGIN") {
+            let body = if self.is_block_begin() {
                 vec![self.parse_begin()?]
             } else {
                 self.parse_stmt_list(true)?
@@ -2727,11 +2835,7 @@ impl<'a> Parser<'a> {
             self.expect_tok(&TokenKind::RParen)?;
             self.expect_kw("RETURNS")?;
             let kind = if self.eat_kw("TABLE") {
-                if self.eat_kw("WITH") {
-                    while !self.check_kw("AS") && !self.is_eof() {
-                        self.advance();
-                    }
-                }
+                self.skip_module_with_options();
                 self.expect_kw("AS")?;
                 self.expect_kw("RETURN")?;
                 let query = if self.eat_tok(&TokenKind::LParen) {
@@ -2752,13 +2856,9 @@ impl<'a> Parser<'a> {
                 };
                 self.expect_kw("TABLE")?;
                 let (columns, constraints, _) = self.parse_table_body()?;
-                if self.eat_kw("WITH") {
-                    while !self.check_kw("AS") && !self.check_kw("BEGIN") && !self.is_eof() {
-                        self.advance();
-                    }
-                }
+                self.skip_module_with_options();
                 let _ = self.eat_kw("AS");
-                let body = if self.check_kw("BEGIN") {
+                let body = if self.is_block_begin() {
                     vec![self.parse_begin()?]
                 } else {
                     self.parse_stmt_list(true)?
@@ -2771,17 +2871,9 @@ impl<'a> Parser<'a> {
                 }
             } else {
                 let return_type = self.parse_sql_type()?;
-                if self.eat_kw("WITH") {
-                    while !self.check_kw("AS")
-                        && !self.check_kw("BEGIN")
-                        && !self.check_kw("RETURN")
-                        && !self.is_eof()
-                    {
-                        self.advance();
-                    }
-                }
+                self.skip_module_with_options();
                 let _ = self.eat_kw("AS");
-                let body = if self.check_kw("BEGIN") {
+                let body = if self.is_block_begin() {
                     vec![self.parse_begin()?]
                 } else {
                     self.parse_stmt_list(true)?
@@ -2825,8 +2917,9 @@ impl<'a> Parser<'a> {
                     break;
                 }
             }
+            self.skip_module_with_options();
             self.expect_kw("AS")?;
-            let body = if self.check_kw("BEGIN") {
+            let body = if self.is_block_begin() {
                 vec![self.parse_begin()?]
             } else {
                 self.parse_stmt_list(true)?
@@ -3209,7 +3302,7 @@ impl<'a> Parser<'a> {
             } else {
                 columns.push(self.parse_column_def()?);
             }
-            if !self.eat_tok(&TokenKind::Comma) {
+            if !self.eat_tok(&TokenKind::Comma) && !self.check_kw("CONSTRAINT") {
                 break;
             }
         }
@@ -3380,27 +3473,41 @@ impl<'a> Parser<'a> {
                 } else {
                     col.identity = Some((1, 1));
                 }
-            } else if self.eat_kw("CONSTRAINT") {
+            } else if self.check_kw("CONSTRAINT") {
+                let saved = self.pos;
+                self.advance(); // CONSTRAINT
                 let cname = self.parse_identifier()?;
-                if self.eat_kw("DEFAULT") {
-                    col.default = Some(self.parse_default_expr()?);
-                } else if self.eat_kw("PRIMARY") {
+                if self.eat_kw("PRIMARY") {
                     self.expect_kw("KEY")?;
                     let _ = self.eat_kw("CLUSTERED") || self.eat_kw("NONCLUSTERED");
+                    if self.check_tok(&TokenKind::LParen) {
+                        self.pos = saved;
+                        break;
+                    }
                     col.is_primary_key = true;
                 } else if self.eat_kw("UNIQUE") {
                     let _ = self.eat_kw("CLUSTERED") || self.eat_kw("NONCLUSTERED");
+                    if self.check_tok(&TokenKind::LParen) {
+                        self.pos = saved;
+                        break;
+                    }
                     col.is_unique = true;
+                } else if self.eat_kw("FOREIGN") {
+                    self.expect_kw("KEY")?;
+                    if self.check_tok(&TokenKind::LParen) {
+                        self.pos = saved;
+                        break;
+                    }
+                    self.expect_kw("REFERENCES")?;
+                    col.references = Some(self.parse_fk_ref()?);
+                    col.fk_constraint_name = Some(cname);
+                } else if self.eat_kw("DEFAULT") {
+                    col.default = Some(self.parse_default_expr()?);
                 } else if self.eat_kw("CHECK") {
                     self.expect_tok(&TokenKind::LParen)?;
                     col.check_expr = Some(self.parse_expr()?);
                     col.check_constraint_name = Some(cname);
                     self.expect_tok(&TokenKind::RParen)?;
-                } else if self.eat_kw("FOREIGN") {
-                    self.expect_kw("KEY")?;
-                    self.expect_kw("REFERENCES")?;
-                    col.references = Some(self.parse_fk_ref()?);
-                    col.fk_constraint_name = Some(cname);
                 } else if self.eat_kw("REFERENCES") {
                     col.references = Some(self.parse_fk_ref()?);
                     col.fk_constraint_name = Some(cname);
@@ -3554,7 +3661,7 @@ impl<'a> Parser<'a> {
         loop {
             cols.push(self.parse_identifier()?);
             let _ = self.eat_kw("ASC") || self.eat_kw("DESC");
-            if !self.eat_tok(&TokenKind::Comma) {
+            if !self.eat_tok(&TokenKind::Comma) && !self.check_kw("CONSTRAINT") {
                 break;
             }
         }
@@ -3565,7 +3672,7 @@ impl<'a> Parser<'a> {
         let mut cols = Vec::new();
         loop {
             cols.push(self.parse_identifier()?);
-            if !self.eat_tok(&TokenKind::Comma) {
+            if !self.eat_tok(&TokenKind::Comma) && !self.check_kw("CONSTRAINT") {
                 break;
             }
         }
@@ -4115,7 +4222,7 @@ impl<'a> Parser<'a> {
                 init,
                 table_type,
             });
-            if !self.eat_tok(&TokenKind::Comma) {
+            if !self.eat_tok(&TokenKind::Comma) && !self.check_kw("CONSTRAINT") {
                 break;
             }
         }
@@ -5437,7 +5544,7 @@ impl<'a> Parser<'a> {
                 }
             }
             permissions.push(words.join(" "));
-            if !self.eat_tok(&TokenKind::Comma) {
+            if !self.eat_tok(&TokenKind::Comma) && !self.check_kw("CONSTRAINT") {
                 break;
             }
         }
@@ -5682,6 +5789,10 @@ fn is_stmt_start_kw(s: &str) -> bool {
             | "REVOKE"
             | "REVERT"
             | "WITH"
+            | "OPEN"
+            | "CLOSE"
+            | "DEALLOCATE"
+            | "FETCH"
     )
 }
 
@@ -5735,7 +5846,6 @@ fn is_reserved_expr_kw(s: &str) -> bool {
             | "RETURN"
             | "EXEC"
             | "EXECUTE"
-            | "GO"
             | "CATCH"
             | "TRY"
             | "THROW"
@@ -5765,7 +5875,6 @@ fn is_clause_boundary_kw(s: &str) -> bool {
             | "SET"
             | "VALUES"
             | "OUTPUT"
-            | "GO"
             | "END"
             | "ELSE"
             | "CATCH"
@@ -5798,6 +5907,7 @@ fn is_clause_boundary_kw(s: &str) -> bool {
             | "EXECUTE"
             | "PRINT"
             | "THROW"
+            | "RAISERROR"
             | "SELECT"
             | "INSERT"
             | "UPDATE"
@@ -5809,6 +5919,17 @@ fn is_clause_boundary_kw(s: &str) -> bool {
             | "DROP"
             | "ALTER"
             | "USE"
+            | "OPEN"
+            | "CLOSE"
+            | "DEALLOCATE"
+            | "BREAK"
+            | "CONTINUE"
+            | "WAITFOR"
+            | "SAVE"
+            | "REVERT"
+            | "TRUNCATE"
+            | "DBCC"
+            | "GOTO"
     )
 }
 
@@ -5874,7 +5995,6 @@ fn is_reserved_tsql_keyword(s: &str) -> bool {
                 | "THEN"
                 | "TOP"
                 | "DISTINCT"
-                | "GO"
                 | "ASC"
                 | "DESC"
                 | "BETWEEN"

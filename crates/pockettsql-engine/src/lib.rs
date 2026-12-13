@@ -1747,4 +1747,72 @@ mod tests {
         assert_eq!(err.severity, 16);
         assert_eq!(err.state, 1);
     }
+
+    #[test]
+    fn v052_update_var_assignment_begin_tran_proc_go_alias_and_qualified_wildcard() {
+        let inst = Instance::in_memory().unwrap();
+        let eng = Engine::new(inst);
+        let mut sess = eng.open_session("master", "sa").unwrap();
+        sess.execute_batch("CREATE DATABASE VisaTest; USE VisaTest;").unwrap();
+        sess.execute_batch(
+            "CREATE TABLE dbo.Vize (Id INT PRIMARY KEY, Statu INT); INSERT INTO dbo.Vize VALUES (1, 2);",
+        )
+        .unwrap();
+
+        // SP starting with BEGIN TRANSACTION + mixed column & @var assignment in UPDATE
+        sess.execute_batch(
+            r#"
+            CREATE PROCEDURE dbo.spUpdateAndSelect @id INT
+            AS
+            BEGIN TRANSACTION
+                DECLARE @hit BIT = 0;
+                UPDATE dbo.Vize SET Statu = 3, @hit = 1 WHERE Id = @id;
+                SELECT v.*, @hit AS HitFlag FROM dbo.Vize v WHERE v.Id = @id;
+            COMMIT TRANSACTION
+            "#,
+        )
+        .unwrap();
+
+        let hit_out = sess.execute_batch("EXEC dbo.spUpdateAndSelect 1;").unwrap();
+        let hit_rs = hit_out
+            .into_iter()
+            .find_map(|o| match o {
+                ExecOutput::ResultSet(r) => Some(r),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(hit_rs.rows[0][1], SqlValue::Int(3));
+        assert_eq!(hit_rs.rows[0][2], SqlValue::Bit(true));
+
+        // Ensure @var is NOT mutated when UPDATE matches 0 rows
+        let miss_out = sess
+            .execute_batch(
+                "DECLARE @miss BIT = 0; UPDATE dbo.Vize SET Statu = 9, @miss = 1 WHERE Id = 999; SELECT @miss AS MissFlag;",
+            )
+            .unwrap();
+        let miss_rs = miss_out
+            .into_iter()
+            .find_map(|o| match o {
+                ExecOutput::ResultSet(r) => Some(r),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(miss_rs.rows[0][0], SqlValue::Bit(false));
+
+        // `go` used as a table alias in JOIN
+        let go_out = sess
+            .execute_batch(
+                "SELECT v.Id, go.Statu FROM dbo.Vize v LEFT JOIN dbo.Vize go ON go.Id = v.Id;",
+            )
+            .unwrap();
+        let go_rs = go_out
+            .into_iter()
+            .find_map(|o| match o {
+                ExecOutput::ResultSet(r) => Some(r),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(go_rs.rows.len(), 1);
+        assert_eq!(go_rs.rows[0][1], SqlValue::Int(3));
+    }
 }

@@ -1943,6 +1943,17 @@ impl Session {
                 self.current_dml_verb = prev_verb;
                 self.current_dml_target_oid = prev_oid;
                 res?;
+                if self.rowcount > 0 && !upd.var_assignments.is_empty() {
+                    for (vname, expr) in &upd.var_assignments {
+                        let key = vname.to_ascii_lowercase();
+                        let Some((ty, _)) = self.vars.get(&key).cloned() else {
+                            return Err(SqlError::undeclared_variable(&format!("@{vname}")));
+                        };
+                        let val = self.eval_expr_typed(expr, Some(&ty))?;
+                        let coerced = coerce_value(val.clone(), &ty).unwrap_or(val);
+                        self.vars.insert(key, (ty, coerced));
+                    }
+                }
                 if self.stats_io {
                     self.emit_stats_io(upd.target.table_name(), self.rowcount.max(0) as u64, outputs);
                 }

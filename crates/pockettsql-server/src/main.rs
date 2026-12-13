@@ -99,6 +99,9 @@ struct Cli {
     #[arg(long, default_value_t = 500)]
     slow_query_ms: u64,
 
+    #[arg(long, default_value_t = 64)]
+    work_mem_mb: usize,
+
     #[arg(long)]
     healthcheck: Option<String>,
 
@@ -334,6 +337,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .then(|| std::time::Duration::from_secs(cli.wal_checkpoint_secs)),
             shutdown_timeout: std::time::Duration::from_secs(cli.shutdown_timeout_secs),
             slow_query_threshold_ms: cli.slow_query_ms,
+            work_mem_bytes: cli.work_mem_mb.max(1).saturating_mul(1024 * 1024),
             wal_archive_dir: cli.wal_archive_dir,
             cluster,
             tde_master_key: cli

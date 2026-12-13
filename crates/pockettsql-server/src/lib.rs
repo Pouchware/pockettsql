@@ -70,6 +70,7 @@ pub struct ServerOptions {
     pub wal_checkpoint_interval: Option<Duration>,
     pub shutdown_timeout: Duration,
     pub slow_query_threshold_ms: u64,
+    pub work_mem_bytes: usize,
     pub wal_archive_dir: Option<PathBuf>,
     pub cluster: Option<ClusterConfig>,
     pub tde_master_key: Option<String>,
@@ -98,6 +99,7 @@ impl Default for ServerOptions {
             wal_checkpoint_interval: None,
             shutdown_timeout: Duration::from_secs(15),
             slow_query_threshold_ms: 500,
+            work_mem_bytes: 64 * 1024 * 1024,
             wal_archive_dir: None,
             cluster: None,
             tde_master_key: None,
@@ -172,6 +174,7 @@ pub async fn start_server_with_shutdown(
         .metrics()
         .slow_query_threshold_ms
         .store(opts.slow_query_threshold_ms, Ordering::Relaxed);
+    engine.set_work_mem_bytes(opts.work_mem_bytes);
     let _agent_guard = engine.spawn_agent_scheduler();
     let listener = TcpListener::bind(opts.addr).await?;
     let local_addr = listener.local_addr()?;
@@ -285,7 +288,7 @@ pub async fn start_server_with_shutdown(
                         let m = eng.metrics();
                         let json = serde_json::json!({
                             "status": if down.load(Ordering::Relaxed) { "draining" } else { "ok" },
-                            "version": "0.38.0",
+                            "version": "0.39.0",
                             "sql_version": inst.sql_version().product_version(),
                             "uptime_seconds": m.started_at.elapsed().as_secs(),
                             "databases": dbs,

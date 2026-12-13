@@ -1670,6 +1670,7 @@ impl Session {
                     maxdop: eff_sel.query_hints.maxdop.unwrap_or(0) as usize,
                     trancount: self.trancount,
                     force_for_showplan: false,
+                    work_mem_bytes: self.metrics.work_mem_bytes.load(Ordering::Relaxed),
                 };
 
                 if !self.fmtonly

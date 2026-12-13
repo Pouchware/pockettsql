@@ -242,10 +242,13 @@ impl<'a> Parser<'a> {
                 del.ctes = ctes;
                 return Ok(Stmt::Delete(del));
             }
+            if self.check_kw("SELECT") {
+                return self.parse_select_or_assign_with_ctes(ctes);
+            }
             return Ok(Stmt::Select(self.parse_select_with_ctes(ctes)?));
         }
         if self.check_kw("SELECT") {
-            return self.parse_select_or_assign();
+            return self.parse_select_or_assign_with_ctes(Vec::new());
         }
         if self.check_tok(&TokenKind::LParen) {
             return Ok(Stmt::Select(self.parse_select()?));
@@ -847,12 +850,24 @@ impl<'a> Parser<'a> {
 
     // ---- Statements ----
 
-    fn parse_select_or_assign(&mut self) -> Result<Stmt, SqlError> {
-        // Peek ahead: `SELECT @var = ...`
-        if self.check_kw("SELECT")
-            && matches!(self.peek_n(1), Some(Token { kind: TokenKind::Var(_), .. }))
-            && matches!(
-                self.peek_n(2),
+    fn parse_select_or_assign_with_ctes(&mut self, ctes: Vec<Cte>) -> Result<Stmt, SqlError> {
+        let saved_pos = self.pos;
+        if self.eat_kw("SELECT") {
+            let distinct = if self.eat_kw("DISTINCT") {
+                true
+            } else {
+                let _ = self.eat_kw("ALL");
+                false
+            };
+            let top = self.parse_top_clause()?;
+            if matches!(
+                self.peek(),
+                Some(Token {
+                    kind: TokenKind::Var(_),
+                    ..
+                })
+            ) && matches!(
+                self.peek_n(1),
                 Some(Token {
                     kind:
                         TokenKind::Eq
@@ -863,50 +878,90 @@ impl<'a> Parser<'a> {
                         | TokenKind::PercentEq,
                     ..
                 })
-            )
-        {
-            self.advance(); // SELECT
-            let mut assignments = Vec::new();
-            loop {
-                let var_name = match self.advance() {
-                    Some(Token {
-                        kind: TokenKind::Var(v),
-                        ..
-                    }) => v.clone(),
-                    _ => return Err(self.unexpected()),
-                };
-                let op = self.parse_assign_op()?;
-                let expr = self.parse_expr()?;
-                assignments.push((var_name, op, expr));
-                if !self.eat_tok(&TokenKind::Comma) {
-                    break;
+            ) {
+                let mut assignments = Vec::new();
+                loop {
+                    let var_name = match self.advance() {
+                        Some(Token {
+                            kind: TokenKind::Var(v),
+                            ..
+                        }) => v.clone(),
+                        _ => return Err(self.unexpected()),
+                    };
+                    let op = self.parse_assign_op()?;
+                    let expr = self.parse_expr()?;
+                    assignments.push((var_name, op, expr));
+                    if !self.eat_tok(&TokenKind::Comma) {
+                        break;
+                    }
                 }
+                let from = if self.eat_kw("FROM") {
+                    self.parse_from_list()?
+                } else {
+                    Vec::new()
+                };
+                let where_clause = if self.eat_kw("WHERE") {
+                    Some(self.parse_expr()?)
+                } else {
+                    None
+                };
+                let (group_by, group_by_sets) = if self.eat_kw("GROUP") {
+                    self.expect_kw("BY")?;
+                    self.parse_group_by()?
+                } else {
+                    (Vec::new(), None)
+                };
+                let having = if self.eat_kw("HAVING") {
+                    Some(self.parse_expr()?)
+                } else {
+                    None
+                };
+                let order_by = if self.eat_kw("ORDER") {
+                    self.expect_kw("BY")?;
+                    self.parse_order_by_list()?
+                } else {
+                    Vec::new()
+                };
+                let (offset, fetch) = if self.eat_kw("OFFSET") {
+                    let off = self.parse_expr()?;
+                    if !self.eat_kw("ROW") {
+                        self.expect_kw("ROWS")?;
+                    }
+                    let fet = if self.eat_kw("FETCH") {
+                        if !self.eat_kw("NEXT") {
+                            self.expect_kw("FIRST")?;
+                        }
+                        let f = self.parse_expr()?;
+                        if !self.eat_kw("ROW") {
+                            self.expect_kw("ROWS")?;
+                        }
+                        self.expect_kw("ONLY")?;
+                        Some(f)
+                    } else {
+                        None
+                    };
+                    (Some(off), fet)
+                } else {
+                    (None, None)
+                };
+                return Ok(Stmt::SelectAssign(SelectAssignStmt {
+                    ctes,
+                    distinct,
+                    top,
+                    assignments,
+                    from,
+                    where_clause,
+                    group_by,
+                    group_by_sets,
+                    having,
+                    order_by,
+                    offset,
+                    fetch,
+                }));
             }
-            let from = if self.eat_kw("FROM") {
-                self.parse_from_list()?
-            } else {
-                Vec::new()
-            };
-            let where_clause = if self.eat_kw("WHERE") {
-                Some(self.parse_expr()?)
-            } else {
-                None
-            };
-            let order_by = if self.eat_kw("ORDER") {
-                self.expect_kw("BY")?;
-                self.parse_order_by_list()?
-            } else {
-                Vec::new()
-            };
-            return Ok(Stmt::SelectAssign(SelectAssignStmt {
-                assignments,
-                from,
-                where_clause,
-                order_by,
-            }));
         }
-
-        Ok(Stmt::Select(self.parse_select()?))
+        self.pos = saved_pos;
+        Ok(Stmt::Select(self.parse_select_with_ctes(ctes)?))
     }
 
     fn parse_assign_op(&mut self) -> Result<AssignOp, SqlError> {

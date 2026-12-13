@@ -474,10 +474,18 @@ pub struct ExecArg {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SelectAssignStmt {
+    pub ctes: Vec<Cte>,
+    pub distinct: bool,
+    pub top: Option<TopClause>,
     pub assignments: Vec<(String, AssignOp, Expr)>,
     pub from: Vec<TableRef>,
     pub where_clause: Option<Expr>,
+    pub group_by: Vec<Expr>,
+    pub group_by_sets: Option<Vec<Vec<Expr>>>,
+    pub having: Option<Expr>,
     pub order_by: Vec<OrderByExpr>,
+    pub offset: Option<Expr>,
+    pub fetch: Option<Expr>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

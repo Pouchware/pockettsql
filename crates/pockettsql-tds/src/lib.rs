@@ -9,7 +9,8 @@ pub mod tls;
 pub mod tokens;
 
 pub use conn::{
-    ConnectionLimits, LoginRateLimiter, TlsPolicy, handle_connection, handle_connection_with_limits,
+    ConnectionLimits, FedAuthConfig, LoginRateLimiter, TlsPolicy, handle_connection,
+    handle_connection_with_limits,
 };
 pub use packet::{DEFAULT_MAX_TDS_MESSAGE_BYTES, PacketHeader, PacketType, read_tds_message_limited};
 pub use tls::{generate_self_signed_tls_config, load_tls_config_from_pem};

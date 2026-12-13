@@ -87,6 +87,35 @@ pub enum Stmt {
         name: String,
         if_exists: bool,
     },
+    CreateMasterKey {
+        password: String,
+    },
+    CreateCertificate {
+        name: String,
+        subject: String,
+    },
+    CreateDatabaseEncryptionKey {
+        algorithm: String,
+        encryptor_cert: String,
+    },
+    DropDatabaseEncryptionKey,
+    CreateColumnMasterKey {
+        name: String,
+        provider: String,
+        key_path: String,
+    },
+    DropColumnMasterKey {
+        name: String,
+    },
+    CreateColumnEncryptionKey {
+        name: String,
+        cmk_name: String,
+        algorithm: String,
+        encrypted_value: Vec<u8>,
+    },
+    DropColumnEncryptionKey {
+        name: String,
+    },
     CreateSequence {
         name: ObjectName,
         start_with: Option<i64>,
@@ -791,6 +820,7 @@ pub struct ColumnDef {
     pub is_row_start: bool,
     pub is_row_end: bool,
     pub masking_function: Option<String>,
+    pub encrypted_with: Option<(String, String, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -9,6 +9,7 @@ pub mod locks;
 pub mod replication;
 pub mod schema;
 pub mod spatial;
+pub mod tde;
 pub mod tz;
 pub mod writer;
 pub mod xml;

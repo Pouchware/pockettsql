@@ -2224,6 +2224,111 @@ impl<'a> Parser<'a> {
             }
             return Ok(Stmt::CreateLogin { name, password });
         }
+        if !or_alter && self.eat_kw("MASTER") {
+            self.expect_kw("KEY")?;
+            self.expect_kw("ENCRYPTION")?;
+            self.expect_kw("BY")?;
+            self.expect_kw("PASSWORD")?;
+            self.expect_tok(&TokenKind::Eq)?;
+            let password = self.parse_ident_or_string()?;
+            return Ok(Stmt::CreateMasterKey { password });
+        }
+        if !or_alter && self.eat_kw("CERTIFICATE") {
+            let name = self.parse_identifier()?;
+            let mut subject = String::new();
+            if self.eat_kw("WITH") {
+                self.expect_kw("SUBJECT")?;
+                self.expect_tok(&TokenKind::Eq)?;
+                subject = self.parse_ident_or_string()?;
+            }
+            return Ok(Stmt::CreateCertificate { name, subject });
+        }
+        if !or_alter && self.eat_kw("DATABASE") {
+            self.expect_kw("ENCRYPTION")?;
+            self.expect_kw("KEY")?;
+            self.expect_kw("WITH")?;
+            self.expect_kw("ALGORITHM")?;
+            self.expect_tok(&TokenKind::Eq)?;
+            let algorithm = self.parse_ident_or_string()?;
+            self.expect_kw("ENCRYPTION")?;
+            self.expect_kw("BY")?;
+            self.expect_kw("SERVER")?;
+            self.expect_kw("CERTIFICATE")?;
+            let encryptor_cert = self.parse_identifier()?;
+            return Ok(Stmt::CreateDatabaseEncryptionKey {
+                algorithm,
+                encryptor_cert,
+            });
+        }
+        if !or_alter && self.eat_kw("COLUMN") {
+            if self.eat_kw("MASTER") {
+                self.expect_kw("KEY")?;
+                let name = self.parse_identifier()?;
+                self.expect_kw("WITH")?;
+                self.expect_tok(&TokenKind::LParen)?;
+                let mut provider = String::new();
+                let mut key_path = String::new();
+                while !self.check_tok(&TokenKind::RParen) && !self.is_eof() {
+                    if self.eat_kw("KEY_STORE_PROVIDER_NAME") {
+                        self.expect_tok(&TokenKind::Eq)?;
+                        provider = self.parse_ident_or_string()?;
+                    } else if self.eat_kw("KEY_PATH") {
+                        self.expect_tok(&TokenKind::Eq)?;
+                        key_path = self.parse_ident_or_string()?;
+                    } else {
+                        self.advance();
+                    }
+                    let _ = self.eat_tok(&TokenKind::Comma);
+                }
+                self.expect_tok(&TokenKind::RParen)?;
+                return Ok(Stmt::CreateColumnMasterKey {
+                    name,
+                    provider,
+                    key_path,
+                });
+            }
+            self.expect_kw("ENCRYPTION")?;
+            self.expect_kw("KEY")?;
+            let name = self.parse_identifier()?;
+            self.expect_kw("WITH")?;
+            self.expect_kw("VALUES")?;
+            self.expect_tok(&TokenKind::LParen)?;
+            let mut cmk_name = String::new();
+            let mut algorithm = String::new();
+            let mut encrypted_value = Vec::new();
+            while !self.check_tok(&TokenKind::RParen) && !self.is_eof() {
+                if self.eat_kw("COLUMN_MASTER_KEY") {
+                    self.expect_tok(&TokenKind::Eq)?;
+                    cmk_name = self.parse_identifier()?;
+                } else if self.eat_kw("ALGORITHM") {
+                    self.expect_tok(&TokenKind::Eq)?;
+                    algorithm = self.parse_ident_or_string()?;
+                } else if self.eat_kw("ENCRYPTED_VALUE") {
+                    self.expect_tok(&TokenKind::Eq)?;
+                    encrypted_value = match self.advance() {
+                        Some(Token {
+                            kind: TokenKind::HexLit(bytes),
+                            ..
+                        }) => bytes.clone(),
+                        Some(Token {
+                            kind: TokenKind::StringLit { value, .. },
+                            ..
+                        }) => value.as_bytes().to_vec(),
+                        _ => return Err(self.unexpected()),
+                    };
+                } else {
+                    self.advance();
+                }
+                let _ = self.eat_tok(&TokenKind::Comma);
+            }
+            self.expect_tok(&TokenKind::RParen)?;
+            return Ok(Stmt::CreateColumnEncryptionKey {
+                name,
+                cmk_name,
+                algorithm,
+                encrypted_value,
+            });
+        }
         if !or_alter && self.eat_kw("TABLE") {
             return Ok(Stmt::CreateTable(self.parse_create_table()?));
         }
@@ -2874,6 +2979,7 @@ impl<'a> Parser<'a> {
                 is_row_start: false,
                 is_row_end: false,
                 masking_function: None,
+                encrypted_with: None,
             });
         }
         let sql_type = self.parse_sql_type()?;
@@ -2893,6 +2999,7 @@ impl<'a> Parser<'a> {
             is_row_start: false,
             is_row_end: false,
             masking_function: None,
+            encrypted_with: None,
         };
 
         loop {
@@ -2903,6 +3010,29 @@ impl<'a> Parser<'a> {
                 self.expect_tok(&TokenKind::Eq)?;
                 col.masking_function = Some(self.parse_ident_or_string()?);
                 self.expect_tok(&TokenKind::RParen)?;
+            } else if self.eat_kw("ENCRYPTED") {
+                self.expect_kw("WITH")?;
+                self.expect_tok(&TokenKind::LParen)?;
+                let mut cek = String::new();
+                let mut etype = String::from("DETERMINISTIC");
+                let mut alg = String::from("AEAD_AES_256_CBC_HMAC_SHA_256");
+                while !self.check_tok(&TokenKind::RParen) && !self.is_eof() {
+                    if self.eat_kw("COLUMN_ENCRYPTION_KEY") {
+                        self.expect_tok(&TokenKind::Eq)?;
+                        cek = self.parse_identifier()?;
+                    } else if self.eat_kw("ENCRYPTION_TYPE") {
+                        self.expect_tok(&TokenKind::Eq)?;
+                        etype = self.parse_ident_or_string()?.to_ascii_uppercase();
+                    } else if self.eat_kw("ALGORITHM") {
+                        self.expect_tok(&TokenKind::Eq)?;
+                        alg = self.parse_ident_or_string()?;
+                    } else {
+                        self.advance();
+                    }
+                    let _ = self.eat_tok(&TokenKind::Comma);
+                }
+                self.expect_tok(&TokenKind::RParen)?;
+                col.encrypted_with = Some((cek, etype, alg));
             } else if self.eat_kw("COLLATE") {
                 col.collation = Some(self.parse_identifier()?);
             } else if self.eat_kw("NOT") {
@@ -3107,9 +3237,24 @@ impl<'a> Parser<'a> {
     fn parse_drop(&mut self) -> Result<Stmt, SqlError> {
         self.expect_kw("DROP")?;
         if self.eat_kw("DATABASE") {
+            if self.eat_kw("ENCRYPTION") {
+                self.expect_kw("KEY")?;
+                return Ok(Stmt::DropDatabaseEncryptionKey);
+            }
             let if_exists = self.parse_if_exists()?;
             let name = self.parse_identifier()?;
             return Ok(Stmt::DropDatabase { name, if_exists });
+        }
+        if self.eat_kw("COLUMN") {
+            if self.eat_kw("MASTER") {
+                self.expect_kw("KEY")?;
+                let name = self.parse_identifier()?;
+                return Ok(Stmt::DropColumnMasterKey { name });
+            }
+            self.expect_kw("ENCRYPTION")?;
+            self.expect_kw("KEY")?;
+            let name = self.parse_identifier()?;
+            return Ok(Stmt::DropColumnEncryptionKey { name });
         }
         if self.eat_kw("SCHEMA") {
             let if_exists = self.parse_if_exists()?;
@@ -3376,6 +3521,7 @@ impl<'a> Parser<'a> {
                     is_row_start: false,
                     is_row_end: false,
                     masking_function: None,
+                    encrypted_with: None,
                 };
                 if self.eat_kw("NOT") {
                     self.expect_kw("NULL")?;

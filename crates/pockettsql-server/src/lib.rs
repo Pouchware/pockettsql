@@ -10,7 +10,7 @@ use pockettsql_catalog::{FileIoPolicy, Instance, ReplicationHook, StorageConfig}
 use pockettsql_engine::Engine;
 pub use replication::{ClusterConfig, ClusterNode, ClusterRole};
 use pockettsql_tds::{
-    ConnectionLimits, DEFAULT_MAX_TDS_MESSAGE_BYTES, LoginRateLimiter, TlsPolicy,
+    ConnectionLimits, DEFAULT_MAX_TDS_MESSAGE_BYTES, FedAuthConfig, LoginRateLimiter, TlsPolicy,
     generate_self_signed_tls_config, handle_connection_with_limits, load_tls_config_from_pem,
 };
 use pockettsql_types::SqlServerVersion;
@@ -48,6 +48,8 @@ pub struct ServerOptions {
     pub slow_query_threshold_ms: u64,
     pub wal_archive_dir: Option<PathBuf>,
     pub cluster: Option<ClusterConfig>,
+    pub tde_master_key: Option<String>,
+    pub fedauth: Option<FedAuthConfig>,
 }
 
 impl Default for ServerOptions {
@@ -74,6 +76,8 @@ impl Default for ServerOptions {
             slow_query_threshold_ms: 500,
             wal_archive_dir: None,
             cluster: None,
+            tde_master_key: None,
+            fedauth: None,
         }
     }
 }
@@ -112,6 +116,7 @@ pub async fn start_server_with_shutdown(
     instance.set_file_io_policy(opts.file_io_policy);
     instance.set_wal_archive_dir(opts.wal_archive_dir)
         .map_err(|e| std::io::Error::other(e.message))?;
+    instance.set_tde_master_key(opts.tde_master_key);
     instance.set_sa_password(opts.sa_password);
     instance.set_sql_version(opts.sql_version);
     let cluster_node = if let Some(cluster_cfg) = opts.cluster {
@@ -238,7 +243,7 @@ pub async fn start_server_with_shutdown(
                         let m = eng.metrics();
                         let json = serde_json::json!({
                             "status": if down.load(Ordering::Relaxed) { "draining" } else { "ok" },
-                            "version": "0.28.0",
+                            "version": "0.29.0",
                             "sql_version": inst.sql_version().product_version(),
                             "uptime_seconds": m.started_at.elapsed().as_secs(),
                             "databases": dbs,
@@ -275,6 +280,7 @@ pub async fn start_server_with_shutdown(
         query_timeout: opts.query_timeout,
         login_rate_limiter: rate_limiter,
         peer_ip: None,
+        fedauth: opts.fedauth.map(Arc::new),
     };
     let shutdown_timeout = opts.shutdown_timeout;
 

@@ -342,6 +342,53 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
         );
         INSERT OR IGNORE INTO __sys_backup_meta (id, backup_ts_utc_ms) VALUES (1, 0);
 
+        CREATE TABLE IF NOT EXISTS __sys_master_keys (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            key_hash TEXT NOT NULL,
+            create_date TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS __sys_certificates (
+            certificate_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL UNIQUE COLLATE SQL_Latin1_General_CP1_CI_AS,
+            subject TEXT NOT NULL,
+            thumbprint BLOB NOT NULL,
+            create_date TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS __sys_tde_keys (
+            database_id INTEGER PRIMARY KEY,
+            database_name TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
+            encryption_state INTEGER NOT NULL DEFAULT 1,
+            key_algorithm TEXT NOT NULL DEFAULT 'AES',
+            key_length INTEGER NOT NULL DEFAULT 256,
+            encryptor_name TEXT NOT NULL,
+            wrapped_dek BLOB NOT NULL,
+            create_date TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS __sys_column_master_keys (
+            column_master_key_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL UNIQUE COLLATE SQL_Latin1_General_CP1_CI_AS,
+            key_store_provider_name TEXT NOT NULL,
+            key_path TEXT NOT NULL,
+            create_date TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS __sys_column_encryption_keys (
+            column_encryption_key_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL UNIQUE COLLATE SQL_Latin1_General_CP1_CI_AS,
+            create_date TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS __sys_column_encryption_key_values (
+            column_encryption_key_id INTEGER NOT NULL,
+            column_master_key_id INTEGER NOT NULL,
+            encrypted_value BLOB NOT NULL,
+            encryption_algorithm_name TEXT NOT NULL,
+            PRIMARY KEY (column_encryption_key_id, column_master_key_id)
+        );
+
         CREATE TABLE IF NOT EXISTS __sys_service_message_types (
             message_type_id INTEGER PRIMARY KEY AUTOINCREMENT,
             name TEXT NOT NULL UNIQUE COLLATE SQL_Latin1_General_CP1_CI_AS,
@@ -475,6 +522,22 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
         );
         let _ = conn.execute(
             "ALTER TABLE __sys_tables ADD COLUMN filegroup TEXT NOT NULL DEFAULT 'PRIMARY'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE __sys_columns ADD COLUMN encryption_type INTEGER NULL",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE __sys_columns ADD COLUMN encryption_type_desc TEXT NULL",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE __sys_columns ADD COLUMN encryption_algorithm_name TEXT NULL",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE __sys_columns ADD COLUMN column_encryption_key_id INTEGER NULL",
             [],
         );
 
@@ -645,7 +708,11 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
             c.is_nullable AS is_nullable,
             c.is_identity AS is_identity,
             c.is_computed AS is_computed,
-            CASE WHEN c.default_expr IS NOT NULL THEN (2000000 + c.object_id * 1000 + c.column_id) ELSE 0 END AS default_object_id
+            CASE WHEN c.default_expr IS NOT NULL THEN (2000000 + c.object_id * 1000 + c.column_id) ELSE 0 END AS default_object_id,
+            c.encryption_type AS encryption_type,
+            c.encryption_type_desc AS encryption_type_desc,
+            c.encryption_algorithm_name AS encryption_algorithm_name,
+            c.column_encryption_key_id AS column_encryption_key_id
         FROM __sys_columns c;
 
         DROP VIEW IF EXISTS __view_sys_types;
@@ -1215,6 +1282,36 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
         CREATE VIEW __view_cdc_change_tables AS
         SELECT ct_object_id AS object_id, source_object_id, capture_instance, '2026-01-01 00:00:00' AS create_date, supports_net_changes, role_name, start_lsn
         FROM __sys_cdc_tables;
+
+        DROP VIEW IF EXISTS __view_sys_dm_database_encryption_keys;
+        CREATE VIEW __view_sys_dm_database_encryption_keys AS
+        SELECT database_id, database_name, encryption_state, key_algorithm, key_length, encryptor_name, create_date
+        FROM __sys_tde_keys;
+
+        DROP VIEW IF EXISTS __view_sys_certificates;
+        CREATE VIEW __view_sys_certificates AS
+        SELECT certificate_id, name, subject, thumbprint, create_date
+        FROM __sys_certificates;
+
+        DROP VIEW IF EXISTS __view_sys_symmetric_keys;
+        CREATE VIEW __view_sys_symmetric_keys AS
+        SELECT id AS symmetric_key_id, '##MS_DatabaseMasterKey##' AS name, 256 AS key_length, 'AES_256' AS key_algorithm, create_date
+        FROM __sys_master_keys;
+
+        DROP VIEW IF EXISTS __view_sys_column_master_keys;
+        CREATE VIEW __view_sys_column_master_keys AS
+        SELECT column_master_key_id, name, key_store_provider_name, key_path, create_date
+        FROM __sys_column_master_keys;
+
+        DROP VIEW IF EXISTS __view_sys_column_encryption_keys;
+        CREATE VIEW __view_sys_column_encryption_keys AS
+        SELECT column_encryption_key_id, name, create_date
+        FROM __sys_column_encryption_keys;
+
+        DROP VIEW IF EXISTS __view_sys_column_encryption_key_values;
+        CREATE VIEW __view_sys_column_encryption_key_values AS
+        SELECT column_encryption_key_id, column_master_key_id, encrypted_value, encryption_algorithm_name
+        FROM __sys_column_encryption_key_values;
         "#,
         )
         .map_err(|e| SqlError::internal(format!("Failed to initialize catalog: {e}")))?;
@@ -2274,6 +2371,10 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
                 sys_col(11, "is_identity", SqlType::Bit, false),
                 sys_col(12, "is_computed", SqlType::Bit, false),
                 sys_col(13, "default_object_id", SqlType::Int, false),
+                sys_col(14, "encryption_type", SqlType::Int, true),
+                sys_col(15, "encryption_type_desc", SqlType::NVarChar(Some(64)), true),
+                sys_col(16, "encryption_algorithm_name", SqlType::NVarChar(Some(128)), true),
+                sys_col(17, "column_encryption_key_id", SqlType::Int, true),
             ],
         )),
         ("SYS", "TYPES") => Some((
@@ -2984,6 +3085,65 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
                 sys_col(5, "supports_net_changes", SqlType::Bit, false),
                 sys_col(6, "role_name", SqlType::NVarChar(Some(128)), true),
                 sys_col(7, "start_lsn", SqlType::Binary(10), false),
+            ],
+        )),
+        ("SYS", "DM_DATABASE_ENCRYPTION_KEYS") => Some((
+            "__view_sys_dm_database_encryption_keys",
+            vec![
+                sys_col(1, "database_id", SqlType::Int, false),
+                sys_col(2, "database_name", SqlType::NVarChar(Some(128)), false),
+                sys_col(3, "encryption_state", SqlType::Int, false),
+                sys_col(4, "key_algorithm", SqlType::NVarChar(Some(128)), false),
+                sys_col(5, "key_length", SqlType::Int, false),
+                sys_col(6, "encryptor_name", SqlType::NVarChar(Some(128)), false),
+                sys_col(7, "create_date", SqlType::DateTime, false),
+            ],
+        )),
+        ("SYS", "CERTIFICATES") => Some((
+            "__view_sys_certificates",
+            vec![
+                sys_col(1, "certificate_id", SqlType::Int, false),
+                sys_col(2, "name", SqlType::NVarChar(Some(128)), false),
+                sys_col(3, "subject", SqlType::NVarChar(Some(4000)), false),
+                sys_col(4, "thumbprint", SqlType::VarBinary(Some(32)), false),
+                sys_col(5, "create_date", SqlType::DateTime, false),
+            ],
+        )),
+        ("SYS", "SYMMETRIC_KEYS") => Some((
+            "__view_sys_symmetric_keys",
+            vec![
+                sys_col(1, "symmetric_key_id", SqlType::Int, false),
+                sys_col(2, "name", SqlType::NVarChar(Some(128)), false),
+                sys_col(3, "key_length", SqlType::Int, false),
+                sys_col(4, "key_algorithm", SqlType::Char(16), false),
+                sys_col(5, "create_date", SqlType::DateTime, false),
+            ],
+        )),
+        ("SYS", "COLUMN_MASTER_KEYS") => Some((
+            "__view_sys_column_master_keys",
+            vec![
+                sys_col(1, "column_master_key_id", SqlType::Int, false),
+                sys_col(2, "name", SqlType::NVarChar(Some(128)), false),
+                sys_col(3, "key_store_provider_name", SqlType::NVarChar(Some(128)), false),
+                sys_col(4, "key_path", SqlType::NVarChar(Some(4000)), false),
+                sys_col(5, "create_date", SqlType::DateTime, false),
+            ],
+        )),
+        ("SYS", "COLUMN_ENCRYPTION_KEYS") => Some((
+            "__view_sys_column_encryption_keys",
+            vec![
+                sys_col(1, "column_encryption_key_id", SqlType::Int, false),
+                sys_col(2, "name", SqlType::NVarChar(Some(128)), false),
+                sys_col(3, "create_date", SqlType::DateTime, false),
+            ],
+        )),
+        ("SYS", "COLUMN_ENCRYPTION_KEY_VALUES") => Some((
+            "__view_sys_column_encryption_key_values",
+            vec![
+                sys_col(1, "column_encryption_key_id", SqlType::Int, false),
+                sys_col(2, "column_master_key_id", SqlType::Int, false),
+                sys_col(3, "encrypted_value", SqlType::VarBinary(Some(8000)), false),
+                sys_col(4, "encryption_algorithm_name", SqlType::NVarChar(Some(128)), false),
             ],
         )),
         _ => None,

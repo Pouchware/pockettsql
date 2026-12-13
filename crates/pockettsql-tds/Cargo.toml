@@ -12,6 +12,7 @@ pockettsql-engine = { workspace = true }
 pockettsql-types = { workspace = true }
 parking_lot = { workspace = true }
 rcgen = { workspace = true }
+ring = { workspace = true }
 rustls = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

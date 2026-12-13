@@ -9,6 +9,7 @@ members = [
     "crates/pockettsql-engine",
     "crates/pockettsql-tds",
     "crates/pockettsql-server",
+    "crates/pockettsql-migrate",
 ]
 exclude = ["fuzz"]
 
@@ -30,6 +31,8 @@ logos = "0.15"
 parking_lot = "0.12"
 rcgen = "0.13"
 regex = "1"
+ring = "0.17"
+roxmltree = "0.20"
 rusqlite = { version = "0.32", features = ["bundled", "functions", "window", "collation", "vtab", "modern_sqlite", "backup"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
@@ -42,6 +45,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 pockettsql-types = { path = "crates/pockettsql-types" }
 pockettsql-parser = { path = "crates/pockettsql-parser" }
@@ -50,3 +54,5 @@ pockettsql-binder = { path = "crates/pockettsql-binder" }
 pockettsql-planner = { path = "crates/pockettsql-planner" }
 pockettsql-engine = { path = "crates/pockettsql-engine" }
 pockettsql-tds = { path = "crates/pockettsql-tds" }
+pockettsql-server = { path = "crates/pockettsql-server" }
+pockettsql-migrate = { path = "crates/pockettsql-migrate" }

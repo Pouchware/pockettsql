@@ -542,9 +542,22 @@ pub fn write_type_value(buf: &mut Vec<u8>, ty: &SqlType, val: &SqlValue) {
         SqlType::Time(_) => {
             let t = match val {
                 SqlValue::DateTime2(dt) => dt.time(),
-                SqlValue::String(s) => chrono::NaiveTime::parse_from_str(s.trim(), "%H:%M:%S%.f")
-                    .or_else(|_| chrono::NaiveTime::parse_from_str(s.trim(), "%H:%M:%S"))
-                    .unwrap_or_else(|_| chrono::NaiveTime::from_hms_opt(0, 0, 0).unwrap()),
+                SqlValue::String(s) => {
+                    let trimmed = s.trim();
+                    chrono::NaiveTime::parse_from_str(trimmed, "%H:%M:%S%.f")
+                        .or_else(|_| chrono::NaiveTime::parse_from_str(trimmed, "%H:%M:%S"))
+                        .or_else(|_| {
+                            chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S%.f")
+                                .or_else(|_| {
+                                    chrono::NaiveDateTime::parse_from_str(
+                                        trimmed,
+                                        "%Y-%m-%d %H:%M:%S",
+                                    )
+                                })
+                                .map(|dt| dt.time())
+                        })
+                        .unwrap_or_else(|_| chrono::NaiveTime::from_hms_opt(0, 0, 0).unwrap())
+                }
                 _ => chrono::NaiveTime::from_hms_opt(0, 0, 0).unwrap(),
             };
             let ticks = ticks_100ns_in_day(t);

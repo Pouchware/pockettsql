@@ -1345,6 +1345,15 @@ pub fn execute_create_index(conn: &Connection, stmt: &CreateIndexStmt) -> Result
         col_names.push(name);
     }
 
+    let mut sqlite_cols = cols.clone();
+    if !stmt.unique {
+        for inc in &stmt.included_columns {
+            if !col_names.iter().any(|k| k.eq_ignore_ascii_case(inc)) {
+                sqlite_cols.push(format!("{} ASC", sqlite_ident(inc)));
+            }
+        }
+    }
+
     let uniq = if stmt.unique { "UNIQUE " } else { "" };
     let idx_phys = format!("{}__{}", meta.physical_name, stmt.name.to_ascii_lowercase());
     let where_sql = if let Some(w) = &stmt.where_clause {
@@ -1374,7 +1383,7 @@ pub fn execute_create_index(conn: &Connection, stmt: &CreateIndexStmt) -> Result
     };
     conn.execute_batch(&format!(
         "CREATE {uniq}INDEX {idx_qual} ON {tbl_bare} ({}){where_sql}",
-        cols.join(", ")
+        sqlite_cols.join(", ")
     ))
     .map_err(|e| SqlError::internal(e.to_string()))?;
 

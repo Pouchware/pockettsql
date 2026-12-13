@@ -5,6 +5,7 @@
 It provides:
 1. **An embeddable Rust execution engine** (`pockettsql-engine`) with zero network dependencies for in-memory or file-backed T-SQL execution.
 2. **A standalone MS-TDS 7.4 / 8.0 TCP server** (`pockettsql-server`) compatible with standard SQL Server clients (`sqlcmd`, `Microsoft.Data.SqlClient`, EF Core, Dapper, `mssql`/`tedious`, `go-mssqldb`).
+3. **A SQL Server → pockettsql migration toolkit** (`pockettsql-migrate`) supporting direct live MS-TDS multi-database extraction (`Disable`/`Require`/`Strict` TLS) and offline Microsoft DacFx `.bacpac` import (`model.xml` + `Data/*/*.BCP`).
 
 ## Architecture
 
@@ -26,6 +27,10 @@ cargo run -p pockettsql-server -- --host 127.0.0.1 --port 1433 --sql-version 202
 
 # Connect with Microsoft go-sqlcmd
 sqlcmd -S 127.0.0.1,1433 -U sa -P TestPass123! -N disable -Q "SELECT @@VERSION, DB_NAME()"
+
+# Migrate directly from a live SQL Server instance or offline .bacpac archive
+cargo run -p pockettsql-migrate -- live --source "Server=127.0.0.1,1433;User Id=sa;Password=YourPass!;Encrypt=Require;TrustServerCertificate=True" --all-user-dbs --data-dir ./data --replace --verify --json
+cargo run -p pockettsql-migrate -- bacpac --input ./backup.bacpac --db AppDb --data-dir ./data --replace --verify --json
 
 # Run the .NET 10 compatibility test suite (Microsoft.Data.SqlClient, Dapper, EF Core 10)
 cargo build --bin pockettsql-server
@@ -52,6 +57,7 @@ docker compose -f docker-compose.oracle.yml up -d
 - `pockettsql-engine` — Stateful session execution engine, procedural T-SQL VM, and built-in system procedures
 - `pockettsql-tds` — MS-TDS 7.4 wire protocol framing, token encoders, `PRELOGIN`/`LOGIN7`/`SQL_BATCH`/`RPC`/`TRANSACTION_MANAGER`
 - `pockettsql-server` — Standalone CLI binary and Tokio TCP server
+- `pockettsql-migrate` — SQL Server → pockettsql migration toolkit (`live` MS-TDS extractor + offline DacFx `.bacpac` importer CLI & library)
 
 ## Compatibility Highlights (v0.16 – v0.20)
 
@@ -99,6 +105,7 @@ docker compose -f docker-compose.oracle.yml up -d
   - **50K × 50K Unindexed Semi/Anti-Joins**: `IN` **68.71 ms**, `EXISTS` **68.67 ms**, `NOT EXISTS` **76.53 ms**.
   - **200K `MIN(id), MAX(id)` Index Shortcut**: **6.45 ms**.
   - **OLTP Parity Retained**: Go Pinned Table Point Lookup (16W) **85,290 QPS**, `SELECT 1` **82,216 QPS**.
+- **SQL Server Live TDS & `.bacpac` Migration Toolkit (`v0.40`)**: Added `crates/pockettsql-migrate` (`pockettsql-migrate` CLI + Rust library) and full-type persistent `TdsClient` in `pockettsql-tds` (`Encrypt=Disable|Optional|Require|Strict`, MS-TDS 7.4 `TransactionDescriptor` batch headers, and X.509 v1 SPKI fallback in `TrustAllServerCertVerifier` for SQL Server self-signed TLS certificates). Supports live single/multi-DB (`--all-user-dbs`, `--databases`) schema, constraint, `INCLUDE`/`WHERE` index (`CREATE INDEX ... INCLUDE (...)` now natively parsed/indexed), sequence, TVP, synonym, module (views/functions/SPs/triggers dependency-ordered), chunked row streaming, and `IDENTITY` reseed migration, plus offline DacFx `.bacpac` (`model.xml` via `roxmltree` + UTF-16LE/mixed-endian `.BCP` binary stream decoding across nullable & `NOT NULL` prefixes), `--dry-run`, `--verify` row/value equivalence checks, `--replace`, and `--json`, verified against live Microsoft SQL Server 2022 + DacFx 170 and always-on E2E suites (`/healthz` `0.40.0`).
 
 ## Architectural Scope Boundaries
 
@@ -114,8 +121,8 @@ The following capabilities remain out of scope by architectural design (SQLite/R
 ```bash
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo build --release --bin pockettsql-server
-cargo build --bin pockettsql-server
+cargo build --release --bin pockettsql-server --bin pockettsql-migrate
+cargo build --bin pockettsql-server --bin pockettsql-migrate
 
 # .NET 10 (SqlClient, TDS 8.0, Always Encrypted, Dapper, EF Core 10 + IMigrator, Raft HA)
 cd tests/dotnet-compat && /usr/local/share/dotnet/dotnet test DotnetCompat.csproj -p:UseMicrosoftTestingPlatformRunner=false --verbosity normal

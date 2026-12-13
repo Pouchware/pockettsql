@@ -5,6 +5,7 @@ MS-TDS Client (sqlcmd / SqlClient / EF Core)
        │ TCP :1433 (TDS 7.4 / TDS 8.0 Encrypt=Strict)
        ▼
 [ pockettsql-server ]  ── Tokio listener, graceful shutdown, CLI
+[ pockettsql-migrate ] ── Live MS-TDS & DacFx .bacpac migration CLI / library
        │
        ▼
 [ pockettsql-tds ]     ── Packet framing, PRELOGIN, LOGIN7, SQL_BATCH, RPC, TM_XACT, Tokens
@@ -75,6 +76,7 @@ MS-TDS Client (sqlcmd / SqlClient / EF Core)
   - **v0.37 (PostgreSQL-Inspired Cost-Based Query Planner & Parallel Execution)**: Added `crates/pockettsql-planner` (`key.rs`, `stats.rs`, `equiv.rs`, `rewrite.rs`, `plan.rs`, `executor.rs`) wired into `pockettsql-engine` with `UPDATE STATISTICS` (`__sys_table_stats`, `__sys_column_stats`, `ANALYZE`), 10K reservoir sampling + MCVs + 16-bucket histograms, `eqsel`/`scalarineqsel`/`eqjoinsel`, `EquivalenceSet` transitive closure, `prepjointree.c` derived-table pushdown, DP join search, `IndexSeek` vs `SeqScan`/`ParallelSeqScan`, `pathkeys` sort elision, `HASH`/`MERGE`/`LOOP` join hints, `OPTION (MAXDOP n, FORCE ORDER)`, CBO `SHOWPLAN_TEXT`/`SHOWPLAN_XML`, parallel WAL `_rowid_` readers (`SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX`), parallel `HashJoin` + min/max pushdown, mark/restore `MergeJoin`, 2-phase `ParallelHashAggregate`, and bounded `TopNHeapSort` (`/healthz` `0.37.0`).
   - **v0.38 (PostgreSQL 19.0 Optimizer Core)**: Added 30K sample + hypergeometric Wald CI MCV pruning + physical ordering Pearson `correlation` in `__sys_column_stats`, Mackert-Lohman page I/O cost + hash-based MCV `eqjoinsel`, `simplify_expr_with_nullability` `NOT NULL` constant folding, outer-join strength reduction (`LEFT/RIGHT/FULL/AntiNullPad`), `IN`/`EXISTS`/`NOT EXISTS`/safe `NOT IN` Semi/Anti-Join decorrelation (`can_expr_be_null` 3VL guard), useless outer-join elimination & Self-Join Elimination (SJE), `InnerUnique` short-circuit (`HashJoin`/`MergeJoin`/`NestedLoopJoin`), mixed outer+inner DP reordering (`SpecialJoinInfo`), and `MinMaxIndexAgg` index aggregate shortcut (`/healthz` `0.38.0`).
   - **v0.39 (PostgreSQL 19.0 Scale & Execution)**: Added star-schema Eager Aggregation (`AggStage::{Full, EagerPartial, FinalCombine}`, `CombineAvg`), `Memoize` LRU cache under `NestedLoopJoin`, `--work-mem-mb` / `Engine::set_work_mem_bytes` Grace Hash multi-batch spill (`TempSpillDir` RAII + binary `SqlValue` framing) with MCV `skewBucket`, `IncrementalSort` over presorted `pathkeys`, and deterministic greedy + GEQO join search for `n > 10` tables (`/healthz` `0.39.0`).
+  - **v0.40 (SQL Server Live TDS & `.bacpac` Migration Toolkit)**: Added `crates/pockettsql-migrate` (`pockettsql-migrate` CLI & library) with live multi-DB MS-TDS extraction (`Disable`/`Optional`/`Require`/`Strict` TLS, MS-TDS 7.4 `TransactionDescriptor` batch header, X.509 v1 cert fallback in `TrustAllServerCertVerifier`), offline DacFx `.bacpac` ZIP/BCP import, `--dry-run`, `--verify`, `--replace`, `--json`, and `CREATE INDEX ... INCLUDE (...)` support across parser/binder, verified against Microsoft SQL Server 2022 + DacFx 170 and `migrate_e2e_test.rs` (`/healthz` `0.40.0`).
 
 ## Architectural Scope Boundaries
 

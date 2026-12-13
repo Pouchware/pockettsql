@@ -935,6 +935,7 @@ pub struct CreateIndexStmt {
     pub table: ObjectName,
     pub unique: bool,
     pub columns: Vec<OrderByExpr>,
+    pub included_columns: Vec<String>,
     pub where_clause: Option<Expr>,
 }
 

@@ -67,7 +67,20 @@ pub fn encode_loginack_with_version(
 }
 
 pub fn encode_featureextack(buf: &mut Vec<u8>) {
+    encode_featureextack_with(buf, false, false);
+}
+
+pub fn encode_featureextack_with(buf: &mut Vec<u8>, fedauth: bool, column_encryption: bool) {
     buf.push(0xAE); // FEATUREEXTACK
+    if fedauth {
+        buf.push(0x02); // FEDAUTH
+        buf.extend_from_slice(&0_u32.to_le_bytes());
+    }
+    if column_encryption {
+        buf.push(0x04); // COLUMNENCRYPTION
+        buf.extend_from_slice(&1_u32.to_le_bytes());
+        buf.push(0x01); // Version 1 supported
+    }
     buf.push(0xFF); // FeatureId::Terminator
 }
 

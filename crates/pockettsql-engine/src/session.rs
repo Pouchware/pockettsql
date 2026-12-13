@@ -1205,7 +1205,7 @@ impl Session {
                 allow_snapshot_isolation,
                 read_committed_snapshot,
                 change_tracking,
-                encryption: _,
+                encryption,
             } => {
                 let target_db = if name.eq_ignore_ascii_case("CURRENT") {
                     self.current_db()
@@ -1236,10 +1236,128 @@ impl Session {
                         pockettsql_catalog::set_database_change_tracking(&target_conn, *ct_enabled)?;
                     }
                 }
+                if let Some(enc_on) = encryption {
+                    let is_curr = target_db.eq_ignore_ascii_case(&self.current_db());
+                    let master_conn = if target_db.eq_ignore_ascii_case("master") {
+                        None
+                    } else {
+                        self.instance
+                            .open_database_connection("master", Arc::clone(&self.runtime))
+                            .ok()
+                            .map(|(_, c)| c)
+                    };
+                    if is_curr {
+                        pockettsql_catalog::tde::set_database_encryption(
+                            &self.conn,
+                            master_conn.as_ref(),
+                            &target_db,
+                            *enc_on,
+                        )?;
+                    } else {
+                        let (_, target_conn) = self
+                            .instance
+                            .open_database_connection(&target_db, Arc::clone(&self.runtime))?;
+                        pockettsql_catalog::tde::set_database_encryption(
+                            &target_conn,
+                            master_conn.as_ref(),
+                            &target_db,
+                            *enc_on,
+                        )?;
+                    }
+                }
                 outputs.push(ExecOutput::RowCount {
                     count: 0,
                     is_select: false,
                 });
+                Ok(FlowSignal::None)
+            }
+            Stmt::CreateMasterKey { password } => {
+                pockettsql_catalog::tde::create_master_key(&self.conn, password)?;
+                Ok(FlowSignal::None)
+            }
+            Stmt::CreateCertificate { name, subject } => {
+                pockettsql_catalog::tde::create_certificate(&self.conn, name, subject)?;
+                Ok(FlowSignal::None)
+            }
+            Stmt::CreateDatabaseEncryptionKey {
+                algorithm,
+                encryptor_cert,
+            } => {
+                let db_now = self.current_db();
+                let db_id = self
+                    .instance
+                    .list_databases()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|(_, n, _, _)| n.eq_ignore_ascii_case(&db_now))
+                    .map(|(id, _, _, _)| id)
+                    .unwrap_or(1);
+                let master_conn = if db_now.eq_ignore_ascii_case("master") {
+                    None
+                } else {
+                    self.instance
+                        .open_database_connection("master", Arc::clone(&self.runtime))
+                        .ok()
+                        .map(|(_, c)| c)
+                };
+                pockettsql_catalog::tde::create_database_encryption_key(
+                    &self.conn,
+                    master_conn.as_ref(),
+                    &db_now,
+                    db_id,
+                    algorithm,
+                    encryptor_cert,
+                )?;
+                Ok(FlowSignal::None)
+            }
+            Stmt::DropDatabaseEncryptionKey => {
+                let db_now = self.current_db();
+                let master_conn = if db_now.eq_ignore_ascii_case("master") {
+                    None
+                } else {
+                    self.instance
+                        .open_database_connection("master", Arc::clone(&self.runtime))
+                        .ok()
+                        .map(|(_, c)| c)
+                };
+                pockettsql_catalog::tde::drop_database_encryption_key(
+                    &self.conn,
+                    master_conn.as_ref(),
+                    &db_now,
+                )?;
+                Ok(FlowSignal::None)
+            }
+            Stmt::CreateColumnMasterKey {
+                name,
+                provider,
+                key_path,
+            } => {
+                pockettsql_catalog::tde::create_column_master_key(
+                    &self.conn, name, provider, key_path,
+                )?;
+                Ok(FlowSignal::None)
+            }
+            Stmt::DropColumnMasterKey { name } => {
+                pockettsql_catalog::tde::drop_column_master_key(&self.conn, name)?;
+                Ok(FlowSignal::None)
+            }
+            Stmt::CreateColumnEncryptionKey {
+                name,
+                cmk_name,
+                algorithm,
+                encrypted_value,
+            } => {
+                pockettsql_catalog::tde::create_column_encryption_key(
+                    &self.conn,
+                    name,
+                    cmk_name,
+                    algorithm,
+                    encrypted_value,
+                )?;
+                Ok(FlowSignal::None)
+            }
+            Stmt::DropColumnEncryptionKey { name } => {
+                pockettsql_catalog::tde::drop_column_encryption_key(&self.conn, name)?;
                 Ok(FlowSignal::None)
             }
             Stmt::UseDatabase { name } => {
@@ -4224,6 +4342,7 @@ impl Session {
                 is_row_start: false,
                 is_row_end: false,
                 masking_function: None,
+                encrypted_with: None,
             });
         }
 
@@ -5110,6 +5229,7 @@ impl Session {
                 is_row_start: false,
                 is_row_end: false,
                 masking_function: None,
+                encrypted_with: None,
             })
             .collect();
         let col_names: Vec<String> = meta.columns.iter().map(|c| c.name.clone()).collect();

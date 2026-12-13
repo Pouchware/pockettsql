@@ -267,13 +267,32 @@ pub fn execute_create_table(conn: &Connection, stmt: &CreateTableStmt) -> Result
             _ => (0, 0),
         };
 
+        let (enc_type, enc_type_desc, enc_alg, enc_cek_id) = match &col.encrypted_with {
+            Some((cek, etype, alg)) => {
+                let cek_id = pockettsql_catalog::tde::find_column_encryption_key_id(conn, cek)?;
+                let code = if etype.eq_ignore_ascii_case("RANDOMIZED") {
+                    2i32
+                } else {
+                    1i32
+                };
+                (
+                    Some(code),
+                    Some(etype.to_ascii_uppercase()),
+                    Some(alg.clone()),
+                    Some(cek_id),
+                )
+            }
+            None => (None, None, None, None),
+        };
+
         conn.execute(
             r#"
             INSERT INTO __sys_columns (
                 object_id, column_id, name, type_spec, system_type_id, max_length,
                 precision, scale, is_nullable, is_identity, identity_seed, identity_increment,
-                is_primary_key, is_computed, default_expr, collation_name, masking_function
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+                is_primary_key, is_computed, default_expr, collation_name, masking_function,
+                encryption_type, encryption_type_desc, encryption_algorithm_name, column_encryption_key_id
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
             "#,
             params![
                 object_id,
@@ -293,6 +312,10 @@ pub fn execute_create_table(conn: &Connection, stmt: &CreateTableStmt) -> Result
                 default_str,
                 collation,
                 col.masking_function,
+                enc_type,
+                enc_type_desc,
+                enc_alg,
+                enc_cek_id,
             ],
         )
         .map_err(|e| SqlError::internal(e.to_string()))?;
@@ -459,6 +482,7 @@ pub fn execute_create_table(conn: &Connection, stmt: &CreateTableStmt) -> Result
                 is_row_start: false,
                 is_row_end: false,
                 masking_function: None,
+                encrypted_with: None,
             })
             .collect();
         let hist_ct = CreateTableStmt {
@@ -1058,13 +1082,32 @@ pub fn execute_alter_table(conn: &Connection, stmt: &AlterTableStmt) -> Result<(
                 } else {
                     None
                 };
+                let (enc_type, enc_type_desc, enc_alg, enc_cek_id) = match &col.encrypted_with {
+                    Some((cek, etype, alg)) => {
+                        let cek_id =
+                            pockettsql_catalog::tde::find_column_encryption_key_id(conn, cek)?;
+                        let code = if etype.eq_ignore_ascii_case("RANDOMIZED") {
+                            2i32
+                        } else {
+                            1i32
+                        };
+                        (
+                            Some(code),
+                            Some(etype.to_ascii_uppercase()),
+                            Some(alg.clone()),
+                            Some(cek_id),
+                        )
+                    }
+                    None => (None, None, None, None),
+                };
                 conn.execute(
                     r#"
                     INSERT INTO __sys_columns (
                         object_id, column_id, name, type_spec, system_type_id, max_length,
                         precision, scale, is_nullable, is_identity, identity_seed, identity_increment,
-                        is_primary_key, default_expr, collation_name, masking_function
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 0, ?7, 0, 1, 1, 0, NULL, ?8, ?9)
+                        is_primary_key, default_expr, collation_name, masking_function,
+                        encryption_type, encryption_type_desc, encryption_algorithm_name, column_encryption_key_id
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 0, ?7, 0, 1, 1, 0, NULL, ?8, ?9, ?10, ?11, ?12, ?13)
                     "#,
                     params![
                         meta.object_id,
@@ -1076,6 +1119,10 @@ pub fn execute_alter_table(conn: &Connection, stmt: &AlterTableStmt) -> Result<(
                         if col.nullable.unwrap_or(true) { 1 } else { 0 },
                         collation,
                         col.masking_function,
+                        enc_type,
+                        enc_type_desc,
+                        enc_alg,
+                        enc_cek_id,
                     ],
                 )
                 .map_err(|e| SqlError::internal(e.to_string()))?;

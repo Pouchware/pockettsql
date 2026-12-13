@@ -92,6 +92,7 @@ pub struct Instance {
     pub snapshot_manager: SnapshotManager,
     wal_archiver: RwLock<Arc<WalArchiver>>,
     replication_hook: RwLock<Option<Arc<dyn ReplicationHook>>>,
+    tde_master_key: RwLock<Option<String>>,
 }
 
 impl Instance {
@@ -115,6 +116,7 @@ impl Instance {
             snapshot_manager: SnapshotManager::new(),
             wal_archiver: RwLock::new(Arc::new(WalArchiver::new(None)?)),
             replication_hook: RwLock::new(None),
+            tde_master_key: RwLock::new(None),
         });
         inst.bootstrap()?;
         Ok(inst)
@@ -142,9 +144,18 @@ impl Instance {
             snapshot_manager: SnapshotManager::new(),
             wal_archiver: RwLock::new(Arc::new(WalArchiver::new(None)?)),
             replication_hook: RwLock::new(None),
+            tde_master_key: RwLock::new(None),
         });
         inst.bootstrap()?;
         Ok(inst)
+    }
+
+    pub fn set_tde_master_key(&self, key: Option<String>) {
+        *self.tde_master_key.write() = key.filter(|s| !s.is_empty());
+    }
+
+    pub fn tde_master_key(&self) -> Option<String> {
+        self.tde_master_key.read().clone()
     }
 
     pub fn set_wal_archive_dir(&self, dir: Option<PathBuf>) -> Result<(), SqlError> {
@@ -887,8 +898,31 @@ impl Instance {
             params![backup_ts_ms],
         )
         .map_err(|e| SqlError::internal(format!("Backup metadata update failed: {e}")))?;
-        conn.execute("VACUUM INTO ?1", params![dest_str])
-            .map_err(|e| SqlError::internal(format!("Backup failed: {e}")))?;
+        if crate::tde::is_database_encrypted(&conn)? {
+            let mk = self.tde_master_key().ok_or_else(|| {
+                SqlError::new(
+                    33111,
+                    16,
+                    1,
+                    "TDE database encryption is ON, but no --tde-master-key is configured on server.",
+                )
+            })?;
+            let tmp_path = dest.with_extension(format!("tmp_{}.sqlite", Uuid::new_v4().simple()));
+            let tmp_str = tmp_path.to_string_lossy().into_owned();
+            conn.execute("VACUUM INTO ?1", params![tmp_str])
+                .map_err(|e| SqlError::internal(format!("Backup failed: {e}")))?;
+            let plain_bytes = fs::read(&tmp_path).map_err(|e| {
+                let _ = fs::remove_file(&tmp_path);
+                SqlError::internal(format!("Read temporary backup failed: {e}"))
+            })?;
+            let _ = fs::remove_file(&tmp_path);
+            let enc_bytes = crate::tde::encrypt_tde_bytes(&mk, &plain_bytes)?;
+            fs::write(&dest, enc_bytes)
+                .map_err(|e| SqlError::internal(format!("Write encrypted backup failed: {e}")))?;
+        } else {
+            conn.execute("VACUUM INTO ?1", params![dest_str])
+                .map_err(|e| SqlError::internal(format!("Backup failed: {e}")))?;
+        }
         Ok(())
     }
 
@@ -923,72 +957,110 @@ impl Instance {
             policy.allow_file_io,
             false,
         )?;
-        let src_conn = Connection::open_with_flags(&src, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(
-            |e| {
-                SqlError::new(
-                    3201,
+        let mut temp_plain_file: Option<PathBuf> = None;
+        let open_path = {
+            let mut prefix = [0u8; 8];
+            let is_tde = fs::File::open(&src)
+                .and_then(|mut f| {
+                    use std::io::Read;
+                    f.read_exact(&mut prefix)
+                })
+                .map(|_| &prefix == crate::tde::TDE_MAGIC)
+                .unwrap_or(false);
+            if is_tde {
+                let enc = fs::read(&src).map_err(|e| {
+                    SqlError::new(3201, 16, 1, format!("Cannot open backup device '{src_path}': {e}"))
+                })?;
+                let mk = self.tde_master_key();
+                let plain = crate::tde::decrypt_tde_bytes(mk.as_deref(), &enc)?;
+                let tmp = std::env::temp_dir().join(format!(
+                    "pockettsql_tde_restore_{}.db",
+                    Uuid::new_v4().simple()
+                ));
+                fs::write(&tmp, plain)
+                    .map_err(|e| SqlError::internal(format!("Failed writing decrypted backup: {e}")))?;
+                temp_plain_file = Some(tmp.clone());
+                tmp
+            } else {
+                src
+            }
+        };
+        let restore_res = (|| -> Result<i64, SqlError> {
+            let src_conn =
+                Connection::open_with_flags(&open_path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(
+                    |e| {
+                        SqlError::new(
+                            3201,
+                            16,
+                            1,
+                            format!("Cannot open backup device '{src_path}': {e}"),
+                        )
+                    },
+                )?;
+            let src_rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(db_name, "sa")));
+            register_sqlite_extensions(&src_conn, src_rt).map_err(|e| {
+                SqlError::internal(format!("Failed to initialize backup connection: {e}"))
+            })?;
+            let integrity: String = src_conn
+                .query_row("PRAGMA quick_check", [], |r| r.get(0))
+                .map_err(|e| SqlError::internal(format!("Backup integrity check failed: {e}")))?;
+            if !integrity.eq_ignore_ascii_case("ok") {
+                return Err(SqlError::new(
+                    3241,
                     16,
                     1,
-                    format!("Cannot open backup device '{src_path}': {e}"),
+                    format!("Backup file '{src_path}' failed integrity verification: {integrity}"),
+                ));
+            }
+
+            let existing = self.resolve_database_name(db_name)?;
+            if existing.is_some() && !replace {
+                return Err(SqlError::new(
+                    3159,
+                    16,
+                    1,
+                    format!(
+                        "Database '{db_name}' already exists. Specify WITH REPLACE to overwrite it."
+                    ),
+                ));
+            }
+
+            let canonical = if let Some(name) = existing {
+                name
+            } else {
+                self.create_database(db_name)?;
+                db_name.to_string()
+            };
+
+            self.write_coordinator.close_db(&canonical);
+            let _guard = self.catalog_lock.lock();
+            let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(canonical.clone(), "sa")));
+            let mut dst_conn = self.open_raw_db(&canonical, rt)?;
+            {
+                let backup = rusqlite::backup::Backup::new(&src_conn, &mut dst_conn)
+                    .map_err(|e| SqlError::internal(format!("Restore init failed: {e}")))?;
+                backup
+                    .run_to_completion(256, Duration::from_millis(5), None)
+                    .map_err(|e| SqlError::internal(format!("Restore copy failed: {e}")))?;
+            }
+            let backup_ts_ms: i64 = dst_conn
+                .query_row(
+                    "SELECT COALESCE((SELECT backup_ts_utc_ms FROM __sys_backup_meta WHERE id = 1), 0)",
+                    [],
+                    |r| r.get(0),
                 )
-            },
-        )?;
-        let src_rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(db_name, "sa")));
-        register_sqlite_extensions(&src_conn, src_rt)
-            .map_err(|e| SqlError::internal(format!("Failed to initialize backup connection: {e}")))?;
-        let integrity: String = src_conn
-            .query_row("PRAGMA quick_check", [], |r| r.get(0))
-            .map_err(|e| SqlError::internal(format!("Backup integrity check failed: {e}")))?;
-        if !integrity.eq_ignore_ascii_case("ok") {
-            return Err(SqlError::new(
-                3241,
-                16,
-                1,
-                format!("Backup file '{src_path}' failed integrity verification: {integrity}"),
-            ));
+                .unwrap_or(0);
+            let key = canonical.to_ascii_lowercase();
+            let ver = self.db_catalog_version.fetch_add(1, Ordering::AcqRel) + 1;
+            let dbs = self.list_databases()?;
+            sync_databases_cache(&dst_conn, &dbs)?;
+            self.initialized_dbs.lock().insert(key, ver);
+            Ok(backup_ts_ms)
+        })();
+        if let Some(tmp) = temp_plain_file {
+            let _ = fs::remove_file(tmp);
         }
-
-        let existing = self.resolve_database_name(db_name)?;
-        if existing.is_some() && !replace {
-            return Err(SqlError::new(
-                3159,
-                16,
-                1,
-                format!("Database '{db_name}' already exists. Specify WITH REPLACE to overwrite it."),
-            ));
-        }
-
-        let canonical = if let Some(name) = existing {
-            name
-        } else {
-            self.create_database(db_name)?;
-            db_name.to_string()
-        };
-
-        self.write_coordinator.close_db(&canonical);
-        let _guard = self.catalog_lock.lock();
-        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(canonical.clone(), "sa")));
-        let mut dst_conn = self.open_raw_db(&canonical, rt)?;
-        {
-            let backup = rusqlite::backup::Backup::new(&src_conn, &mut dst_conn)
-                .map_err(|e| SqlError::internal(format!("Restore init failed: {e}")))?;
-            backup
-                .run_to_completion(256, Duration::from_millis(5), None)
-                .map_err(|e| SqlError::internal(format!("Restore copy failed: {e}")))?;
-        }
-        let backup_ts_ms: i64 = dst_conn
-            .query_row(
-                "SELECT COALESCE((SELECT backup_ts_utc_ms FROM __sys_backup_meta WHERE id = 1), 0)",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        let key = canonical.to_ascii_lowercase();
-        let ver = self.db_catalog_version.fetch_add(1, Ordering::AcqRel) + 1;
-        let dbs = self.list_databases()?;
-        sync_databases_cache(&dst_conn, &dbs)?;
-        self.initialized_dbs.lock().insert(key, ver);
-        Ok(backup_ts_ms)
+        restore_res
     }
 
     pub fn checkpoint_all_dbs(&self) -> usize {

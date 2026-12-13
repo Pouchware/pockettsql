@@ -7,7 +7,7 @@ use pockettsql_catalog::{FileIoPolicy, StorageConfig, SyncMode};
 use pockettsql_server::{
     ClusterConfig, ServerOptions, ServerStorage, run_healthcheck_probe, start_server_with_shutdown,
 };
-use pockettsql_tds::TlsPolicy;
+use pockettsql_tds::{FedAuthConfig, TlsPolicy};
 use pockettsql_types::SqlServerVersion;
 use tracing::Subscriber;
 use tracing_subscriber::EnvFilter;
@@ -119,6 +119,21 @@ struct Cli {
 
     #[arg(long)]
     cluster_peers: Option<String>,
+
+    #[arg(long)]
+    tde_master_key: Option<String>,
+
+    #[arg(long)]
+    fedauth_issuer: Option<String>,
+
+    #[arg(long)]
+    fedauth_audience: Option<String>,
+
+    #[arg(long)]
+    fedauth_hs256_secret: Option<String>,
+
+    #[arg(long)]
+    fedauth_rsa_pub_pem: Option<PathBuf>,
 }
 
 struct JsonVisitor(serde_json::Map<String, serde_json::Value>);
@@ -308,6 +323,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             slow_query_threshold_ms: cli.slow_query_ms,
             wal_archive_dir: cli.wal_archive_dir,
             cluster,
+            tde_master_key: cli
+                .tde_master_key
+                .or_else(|| std::env::var("MSSQL_TDE_MASTER_KEY").ok()),
+            fedauth: if cli.fedauth_hs256_secret.is_some()
+                || cli.fedauth_rsa_pub_pem.is_some()
+                || cli.fedauth_issuer.is_some()
+                || cli.fedauth_audience.is_some()
+            {
+                let rsa_pem = match cli.fedauth_rsa_pub_pem {
+                    Some(p) => Some(std::fs::read_to_string(p)?),
+                    None => None,
+                };
+                Some(FedAuthConfig {
+                    issuer: cli.fedauth_issuer,
+                    audience: cli.fedauth_audience,
+                    hs256_secret: cli.fedauth_hs256_secret,
+                    rsa_pub_pem: rsa_pem,
+                })
+            } else {
+                None
+            },
         },
         shutdown_rx,
     )

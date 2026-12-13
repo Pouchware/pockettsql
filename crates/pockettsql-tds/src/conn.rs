@@ -24,7 +24,7 @@ use crate::smp::{SMP_ACK, SMP_DATA, SMP_FIN, SMP_SYN, SmpHeader, read_smp_frame,
 use crate::tls::TdsStream;
 use crate::tokens::{
     encode_colmetadata, encode_done, encode_envchange_bytes, encode_envchange_str, encode_error,
-    encode_featureextack, encode_info, encode_loginack_with_version, encode_return_status,
+    encode_featureextack_with, encode_info, encode_loginack_with_version, encode_return_status,
     encode_return_value, encode_row,
 };
 
@@ -85,6 +85,81 @@ impl LoginRateLimiter {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct FedAuthConfig {
+    pub issuer: Option<String>,
+    pub audience: Option<String>,
+    pub hs256_secret: Option<String>,
+    pub rsa_pub_pem: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct FedAuthClaims {
+    sub: Option<String>,
+    upn: Option<String>,
+    preferred_username: Option<String>,
+}
+
+fn validate_fedauth_jwt(
+    token: &str,
+    cfg_opt: Option<&FedAuthConfig>,
+    req_user: &str,
+) -> Result<String, pockettsql_types::SqlError> {
+    let fail = |reason: &str| {
+        pockettsql_types::SqlError::new(
+            18456,
+            14,
+            1,
+            format!("Login failed for user '{req_user}'. Federated authentication error: {reason}"),
+        )
+    };
+    let Some(cfg) = cfg_opt else {
+        return Err(fail("FEDAUTH is not configured on this server."));
+    };
+    let header = jsonwebtoken::decode_header(token)
+        .map_err(|_| fail("Malformed JWT header."))?;
+    let key = match header.alg {
+        jsonwebtoken::Algorithm::HS256 => {
+            let sec = cfg
+                .hs256_secret
+                .as_deref()
+                .ok_or_else(|| fail("HS256 secret is not configured."))?;
+            jsonwebtoken::DecodingKey::from_secret(sec.as_bytes())
+        }
+        jsonwebtoken::Algorithm::RS256 => {
+            let pem = cfg
+                .rsa_pub_pem
+                .as_deref()
+                .ok_or_else(|| fail("RS256 public key PEM is not configured."))?;
+            jsonwebtoken::DecodingKey::from_rsa_pem(pem.as_bytes())
+                .map_err(|_| fail("Invalid configured RSA public key."))?
+        }
+        _ => return Err(fail("Unsupported JWT signing algorithm.")),
+    };
+    let mut val = jsonwebtoken::Validation::new(header.alg);
+    val.leeway = 5;
+    val.validate_exp = true;
+    val.required_spec_claims.insert("exp".into());
+    if let Some(iss) = cfg.issuer.as_deref().filter(|s| !s.is_empty()) {
+        val.set_issuer(&[iss]);
+    }
+    if let Some(aud) = cfg.audience.as_deref().filter(|s| !s.is_empty()) {
+        val.set_audience(&[aud]);
+    } else {
+        val.validate_aud = false;
+    }
+    let decoded = jsonwebtoken::decode::<FedAuthClaims>(token, &key, &val)
+        .map_err(|e| fail(&format!("Invalid or expired token ({e}).")))?;
+    let user = decoded
+        .claims
+        .upn
+        .or(decoded.claims.preferred_username)
+        .or(decoded.claims.sub)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "fedauth_user".into());
+    Ok(user)
+}
+
 #[derive(Debug, Clone)]
 pub struct ConnectionLimits {
     pub tls_policy: TlsPolicy,
@@ -94,6 +169,7 @@ pub struct ConnectionLimits {
     pub query_timeout: Option<Duration>,
     pub login_rate_limiter: Option<Arc<LoginRateLimiter>>,
     pub peer_ip: Option<IpAddr>,
+    pub fedauth: Option<Arc<FedAuthConfig>>,
 }
 
 impl Default for ConnectionLimits {
@@ -106,6 +182,7 @@ impl Default for ConnectionLimits {
             query_timeout: None,
             login_rate_limiter: None,
             peer_ip: None,
+            fedauth: None,
         }
     }
 }
@@ -415,9 +492,20 @@ pub async fn handle_connection_with_limits(
             return Ok(None);
         }
 
-        let auth_res = engine
-            .verify_login(&req.username, &req.password)
-            .and_then(|_| engine.open_session(db_req, &req.username));
+        let mut fedauth_used = false;
+        let auth_res = if let Some(tok) = req.fedauth_token.as_deref() {
+            match validate_fedauth_jwt(tok, limits.fedauth.as_deref(), &req.username) {
+                Ok(jwt_user) => {
+                    fedauth_used = true;
+                    engine.open_session(db_req, &jwt_user)
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            engine
+                .verify_login(&req.username, &req.password)
+                .and_then(|_| engine.open_session(db_req, &req.username))
+        };
         let session = match auth_res {
             Ok(s) => {
                 let actual_db = s.current_db();
@@ -453,7 +541,7 @@ pub async fn handle_connection_with_limits(
                     tds_ver_be,
                 );
                 if req.feature_ext {
-                    encode_featureextack(&mut login_resp);
+                    encode_featureextack_with(&mut login_resp, fedauth_used, req.column_encryption);
                 }
                 encode_done(&mut login_resp, 0xFD, 0x0000, 0x0000, 0);
                 write_tds_message(

@@ -1732,13 +1732,7 @@ impl<'a> Parser<'a> {
         }
         if self.eat_tok(&TokenKind::LParen) {
             // Check if table-valued function or bare table hint `(NOLOCK)`
-            if self.check_kw("NOLOCK")
-                || self.check_kw("READUNCOMMITTED")
-                || self.check_kw("ROWLOCK")
-                || self.check_kw("UPDLOCK")
-                || self.check_kw("HOLDLOCK")
-                || self.check_kw("XLOCK")
-            {
+            if self.is_table_hint_kw_at(0) {
                 let mut hints = self.collect_paren_hints()?;
                 hints.extend(self.parse_table_hints()?);
                 return Ok(TableFactor::Table {
@@ -1776,6 +1770,8 @@ impl<'a> Parser<'a> {
                             } else {
                                 args.push(self.parse_expr()?);
                             }
+                        } else if self.eat_kw("DEFAULT") {
+                            args.push(Expr::Default);
                         } else {
                             args.push(self.parse_expr()?);
                         }
@@ -1937,18 +1933,19 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    fn is_table_hint_kw_at(&self, offset: usize) -> bool {
+        matches!(
+            self.peek_n(offset),
+            Some(Token { kind: TokenKind::Ident(s), .. }) if is_table_hint_kw(s)
+        )
+    }
+
     fn parse_table_hints(&mut self) -> Result<Vec<String>, SqlError> {
         if self.check_kw("WITH") && matches!(self.peek_n(1), Some(Token { kind: TokenKind::LParen, .. })) {
             self.advance(); // WITH
             self.advance(); // (
             return self.collect_paren_hints();
-        } else if self.check_tok(&TokenKind::LParen)
-            && (self.check_kw_at(1, "NOLOCK")
-                || self.check_kw_at(1, "READUNCOMMITTED")
-                || self.check_kw_at(1, "UPDLOCK")
-                || self.check_kw_at(1, "HOLDLOCK")
-                || self.check_kw_at(1, "XLOCK"))
-        {
+        } else if self.check_tok(&TokenKind::LParen) && self.is_table_hint_kw_at(1) {
             self.advance(); // (
             return self.collect_paren_hints();
         }
@@ -2045,10 +2042,16 @@ impl<'a> Parser<'a> {
 
     fn parse_insert(&mut self) -> Result<InsertStmt, SqlError> {
         self.expect_kw("INSERT")?;
+        let _ = self.parse_top_clause()?;
         let _ = self.eat_kw("INTO");
         let table = self.parse_object_name_or_var()?;
+        self.skip_table_hints()?;
 
-        let columns = if self.eat_tok(&TokenKind::LParen) {
+        let columns = if self.check_tok(&TokenKind::LParen)
+            && !self.check_kw_at(1, "SELECT")
+            && !self.check_kw_at(1, "WITH")
+        {
+            self.advance();
             let cols = self.parse_ident_list()?;
             self.expect_tok(&TokenKind::RParen)?;
             cols
@@ -2225,6 +2228,7 @@ impl<'a> Parser<'a> {
         let top = self.parse_top_clause()?;
         let _ = self.eat_kw("FROM");
         let target = self.parse_object_name_or_var()?;
+        self.skip_table_hints()?;
         let alias = self.parse_optional_alias(false)?;
         self.skip_table_hints()?;
         let output = self.parse_output_clause()?;
@@ -5704,6 +5708,33 @@ fn is_clause_boundary_kw(s: &str) -> bool {
             | "DROP"
             | "ALTER"
             | "USE"
+    )
+}
+
+fn is_table_hint_kw(s: &str) -> bool {
+    matches!(
+        s.to_ascii_uppercase().as_str(),
+        "NOLOCK"
+            | "READUNCOMMITTED"
+            | "ROWLOCK"
+            | "UPDLOCK"
+            | "HOLDLOCK"
+            | "XLOCK"
+            | "READPAST"
+            | "PAGLOCK"
+            | "TABLOCK"
+            | "TABLOCKX"
+            | "READCOMMITTED"
+            | "READCOMMITTEDLOCK"
+            | "REPEATABLEREAD"
+            | "SERIALIZABLE"
+            | "SNAPSHOT"
+            | "NOWAIT"
+            | "NOEXPAND"
+            | "KEEPIDENTITY"
+            | "KEEPDEFAULTS"
+            | "IGNORE_CONSTRAINTS"
+            | "IGNORE_TRIGGERS"
     )
 }
 

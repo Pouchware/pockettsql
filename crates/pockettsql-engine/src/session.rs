@@ -182,6 +182,7 @@ pub struct Session {
     in_execute_batch: bool,
     pending_wal_batches: Vec<(String, String)>,
     language: String,
+    synced_db_catalog_ver: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -269,6 +270,7 @@ impl Session {
         runtime.write().compat_level = db_compat;
         let db_schema_ver = instance.db_schema_version_handle(&canonical);
         let init_ver = db_schema_ver.load(Ordering::Acquire);
+        let synced_db_catalog_ver = instance.db_catalog_version();
         Ok(Self {
             session_id,
             instance,
@@ -331,6 +333,7 @@ impl Session {
             in_execute_batch: false,
             pending_wal_batches: Vec::new(),
             language: "us_english".into(),
+            synced_db_catalog_ver,
         })
     }
 
@@ -407,6 +410,17 @@ impl Session {
         self.db_schema_ver = handle;
         self.tx_had_ddl = false;
         self.catalog_cache.borrow_mut().clear(ver);
+        self.synced_db_catalog_ver = self.instance.db_catalog_version();
+    }
+
+    fn maybe_sync_db_cache(&mut self) {
+        let cur = self.instance.db_catalog_version();
+        if self.synced_db_catalog_ver != cur && self.trancount == 0 && !self.tx_sqlite_active {
+            let db = self.current_db();
+            if let Ok(ver) = self.instance.sync_db_cache_if_stale(&db, &self.conn) {
+                self.synced_db_catalog_ver = ver;
+            }
+        }
     }
 
     #[inline]
@@ -563,6 +577,7 @@ impl Session {
                 self.catalog_cache.borrow_mut().clear(ver);
             }
         }
+        self.maybe_sync_db_cache();
         Ok(None)
     }
 
@@ -1036,6 +1051,7 @@ impl Session {
         let started = std::time::Instant::now();
         self.cancel_flag.store(false, Ordering::Release);
         self.metrics.inc_queries_for_session(self.session_id);
+        self.maybe_sync_db_cache();
         let parsed = match self.parse_cached(sql) {
             Ok(b) => b,
             Err(e) => {
@@ -1168,6 +1184,7 @@ impl Session {
         let started = std::time::Instant::now();
         self.cancel_flag.store(false, Ordering::Release);
         self.metrics.inc_queries_for_session(self.session_id);
+        self.maybe_sync_db_cache();
         let name_upper = match call.proc_id {
             Some(2) => "SP_CURSOROPEN".to_string(),
             Some(5) => "SP_CURSORPREPEXEC".to_string(),

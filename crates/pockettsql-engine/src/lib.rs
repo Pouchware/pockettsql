@@ -973,4 +973,204 @@ mod tests {
         assert!(matches!(sets[1].rows[0][0], SqlValue::Guid(_)));
         assert_eq!(sets[1].rows[0][1], SqlValue::Binary(vec![0xDE, 0xAD, 0xBE, 0xEF]));
     }
+
+    #[test]
+    fn engine_insert_and_delete_table_hints() {
+        let inst = Instance::in_memory().unwrap();
+        let engine = Engine::new(inst);
+        let mut sess = engine.open_session("master", "sa").unwrap();
+
+        let out = sess
+            .execute_batch(
+                r#"
+                CREATE TABLE dbo.HintTbl (Id INT PRIMARY KEY, Val NVARCHAR(20) NOT NULL);
+                INSERT INTO dbo.HintTbl WITH (ROWLOCK) (Id, Val) (SELECT 1, N'a');
+                INSERT TOP (1) INTO dbo.HintTbl WITH (ROWLOCK, READPAST) (Id, Val) VALUES (2, N'b');
+                DELETE TOP (1) FROM dbo.HintTbl WITH (ROWLOCK, READPAST) WHERE Id = 1;
+                DELETE FROM dbo.HintTbl (NOLOCK) WHERE Id = 999;
+                SELECT Id, Val FROM dbo.HintTbl ORDER BY Id;
+                "#,
+            )
+            .unwrap();
+
+        let sets: Vec<_> = out
+            .into_iter()
+            .filter_map(|o| match o {
+                ExecOutput::ResultSet(rs) => Some(rs),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sets[0].rows.len(), 1);
+        assert_eq!(sets[0].rows[0][0], SqlValue::Int(2));
+        assert_eq!(sets[0].rows[0][1], SqlValue::String("b".into()));
+    }
+
+    #[test]
+    fn engine_fn_listextendedproperty_and_extended_props_script() {
+        let inst = Instance::in_memory().unwrap();
+        let engine = Engine::new(inst);
+        let mut sess = engine.open_session("master", "sa").unwrap();
+
+        let out = sess
+            .execute_batch(
+                r#"
+                CREATE TABLE dbo.Customer (
+                    Id INT PRIMARY KEY,
+                    Name NVARCHAR(50) NOT NULL
+                );
+                EXEC sys.sp_addextendedproperty
+                    @name = N'Id',
+                    @value = N'tbl-cust-id',
+                    @level0type = N'Schema', @level0name = N'dbo',
+                    @level1type = N'Table', @level1name = N'Customer';
+                EXEC sys.sp_addextendedproperty
+                    @name = N'Id',
+                    @value = N'col-cust-id',
+                    @level0type = N'Schema', @level0name = N'dbo',
+                    @level1type = N'Table', @level1name = N'Customer',
+                    @level2type = N'Column', @level2name = N'Id';
+                EXEC sys.sp_addextendedproperty
+                    @name = N'KuikaType',
+                    @value = N'string',
+                    @level0type = N'Schema', @level0name = N'dbo',
+                    @level1type = N'Table', @level1name = N'Customer',
+                    @level2type = N'Column', @level2name = N'Name';
+
+                IF NOT EXISTS (SELECT TABLE_NAME FROM INFORMATION_SCHEMA.tables WHERE TABLE_NAME = N'KExtendedProperty')
+                begin
+                    create table KExtendedProperty
+                    (
+                        Id uniqueidentifier not null constraint PK_KExtendedProperty primary key,
+                        SchemaName nvarchar(250),
+                        PropLevel nvarchar(250),
+                        TableName nvarchar(250),
+                        ColumnName nvarchar(250),
+                        PropName nvarchar(500),
+                        PropValue nvarchar(500)
+                    )
+
+                    INSERT INTO KExtendedProperty WITH (ROWLOCK) (Id, SchemaName, PropLevel, TableName, ColumnName, PropName, PropValue)
+                        (SELECT NEWID(),
+                                ExistingProps.schemaname,
+                                ExistingProps.proplevel,
+                                ExistingProps.tablename,
+                                ExistingProps.columnname,
+                                ExistingProps.propname,
+                                ExistingProps.propvalue
+                         FROM (select t.TABLE_SCHEMA schemaname,
+                                      'Column' proplevel,
+                                      t.TABLE_NAME COLLATE Latin1_General_CI_AI tablename,
+                                      t2.objname columnname,
+                                      'Id' propname,
+                                      CAST(t2.value AS NVARCHAR(MAX)) propvalue
+                               from INFORMATION_SCHEMA.TABLES as t
+                                        cross apply (select *
+                                                     from sys.fn_listextendedproperty(N'Id', N'Schema', t.TABLE_SCHEMA, N'table',
+                                                                                      t.TABLE_NAME,
+                                                                                      N'Column', default)) as t2
+                               union all
+                               select t.TABLE_SCHEMA schemaname,
+                                      'Column' proplevel,
+                                      t.TABLE_NAME COLLATE Latin1_General_CI_AI tablename,
+                                      t3.objname columnname,
+                                      'KuikaType' propname,
+                                      CAST(t3.value AS NVARCHAR(MAX)) propvalue
+                               from INFORMATION_SCHEMA.TABLES as t
+                                        cross apply (select *
+                                                     from sys.fn_listextendedproperty(N'KuikaType', N'Schema', t.TABLE_SCHEMA,
+                                                                                      N'table',
+                                                                                      t.TABLE_NAME,
+                                                                                      N'Column', default)) as t3
+                               union all
+                               select schemas.TABLE_SCHEMA schemaname,
+                                      'Table' proplevel,
+                                      tableProbs.objname COLLATE Latin1_General_CI_AI tablename,
+                                      null as columnname,
+                                      'Id' propname,
+                                      CAST(tableProbs.value AS NVARCHAR(MAX)) propvalue
+                               FROM (select * from INFORMATION_SCHEMA.TABLES where TABLE_NAME != 'KExtendedProperty') schemas
+                                        CROSS APPLY (select *
+                                                     from sys.fn_listextendedproperty(N'Id', N'Schema', schemas.TABLE_SCHEMA,
+                                                                                      N'table', schemas.TABLE_NAME, null,
+                                                                                      null)) tableProbs) ExistingProps
+                                  LEFT JOIN KExtendedProperty ke WITH (NOLOCK)
+                                            on ke.SchemaName = ExistingProps.schemaname and ke.PropLevel = ExistingProps.proplevel
+                                                and ke.TableName = ExistingProps.tablename and
+                                               ISNULL(ke.ColumnName, '') COLLATE Latin1_General_CI_AI =
+                                               ISNULL(ExistingProps.columnname, '') and
+                                               ke.PropName = ExistingProps.propname
+                         WHERE ke.PropValue IS NULL);
+                end
+
+                SELECT PropLevel, TableName, ColumnName, PropName, PropValue
+                FROM KExtendedProperty
+                ORDER BY PropLevel, PropName;
+
+                SELECT fn.objtype, fn.objname, fn.name, fn.value
+                FROM INFORMATION_SCHEMA.TABLES t
+                CROSS APPLY sys.fn_listextendedproperty(N'KuikaType', N'Schema', t.TABLE_SCHEMA, N'Table', t.TABLE_NAME, N'Column', DEFAULT) fn;
+                "#,
+            )
+            .unwrap();
+
+        let sets: Vec<_> = out
+            .into_iter()
+            .filter_map(|o| match o {
+                ExecOutput::ResultSet(rs) => Some(rs),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sets[0].rows.len(), 3);
+        assert_eq!(sets[0].rows[0][0], SqlValue::String("Column".into()));
+        assert_eq!(sets[0].rows[0][1], SqlValue::String("Customer".into()));
+        assert_eq!(sets[0].rows[0][2], SqlValue::String("Id".into()));
+        assert_eq!(sets[0].rows[0][3], SqlValue::String("Id".into()));
+        assert_eq!(sets[0].rows[0][4], SqlValue::String("col-cust-id".into()));
+
+        assert_eq!(sets[0].rows[1][0], SqlValue::String("Column".into()));
+        assert_eq!(sets[0].rows[1][2], SqlValue::String("Name".into()));
+        assert_eq!(sets[0].rows[1][3], SqlValue::String("KuikaType".into()));
+        assert_eq!(sets[0].rows[1][4], SqlValue::String("string".into()));
+
+        assert_eq!(sets[0].rows[2][0], SqlValue::String("Table".into()));
+        assert_eq!(sets[0].rows[2][1], SqlValue::String("Customer".into()));
+        assert_eq!(sets[0].rows[2][2], SqlValue::Null);
+        assert_eq!(sets[0].rows[2][4], SqlValue::String("tbl-cust-id".into()));
+
+        assert_eq!(sets[1].rows.len(), 1);
+        assert_eq!(sets[1].rows[0][0], SqlValue::String("COLUMN".into()));
+        assert_eq!(sets[1].rows[0][1], SqlValue::String("Name".into()));
+        assert_eq!(sets[1].rows[0][2], SqlValue::String("KuikaType".into()));
+        assert_eq!(sets[1].rows[0][3], SqlValue::String("string".into()));
+    }
+
+    #[test]
+    fn engine_cross_connection_sysdatabases_cache_sync() {
+        let inst = Instance::in_memory().unwrap();
+        let engine = Engine::new(inst);
+        let mut sess_m = engine.open_session("master", "sa").unwrap();
+        sess_m.execute_batch("CREATE DATABASE [DbA];").unwrap();
+
+        let mut sess_a = engine.open_session("DbA", "sa").unwrap();
+        sess_m.execute_batch("CREATE DATABASE [DbB];").unwrap();
+
+        let out1 = sess_a
+            .execute_batch("SELECT COUNT(name) FROM master.dbo.sysdatabases WHERE name = N'DbB';")
+            .unwrap();
+        let rs1 = match &out1[0] {
+            ExecOutput::ResultSet(rs) => rs,
+            other => panic!("unexpected output: {other:?}"),
+        };
+        assert_eq!(rs1.rows[0][0], SqlValue::Int(1));
+
+        sess_m.execute_batch("DROP DATABASE [DbB];").unwrap();
+        let out2 = sess_a
+            .execute_batch("SELECT COUNT(name) FROM master.dbo.sysdatabases WHERE name = N'DbB';")
+            .unwrap();
+        let rs2 = match &out2[0] {
+            ExecOutput::ResultSet(rs) => rs,
+            other => panic!("unexpected output: {other:?}"),
+        };
+        assert_eq!(rs2.rows[0][0], SqlValue::Int(0));
+    }
 }

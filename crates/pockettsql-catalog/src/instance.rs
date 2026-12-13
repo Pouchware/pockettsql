@@ -1019,6 +1019,27 @@ impl Instance {
         Ok(())
     }
 
+    pub fn db_catalog_version(&self) -> u64 {
+        self.db_catalog_version.load(Ordering::Acquire)
+    }
+
+    pub fn sync_db_cache_if_stale(&self, canonical: &str, conn: &Connection) -> Result<u64, SqlError> {
+        let key = canonical.to_ascii_lowercase();
+        let target_ver = self.db_catalog_version.load(Ordering::Acquire);
+        if self.initialized_dbs.lock().get(&key).copied() == Some(target_ver) {
+            return Ok(target_ver);
+        }
+        let _guard = self.catalog_lock.lock();
+        let target_ver = self.db_catalog_version.load(Ordering::Acquire);
+        if self.initialized_dbs.lock().get(&key).copied() == Some(target_ver) {
+            return Ok(target_ver);
+        }
+        let dbs = self.list_databases()?;
+        sync_databases_cache(conn, &dbs)?;
+        self.initialized_dbs.lock().insert(key, target_ver);
+        Ok(target_ver)
+    }
+
     pub fn sync_connection_db_cache(&self, conn: &Connection) -> Result<(), SqlError> {
         let dbs = self.list_databases()?;
         sync_databases_cache(conn, &dbs)

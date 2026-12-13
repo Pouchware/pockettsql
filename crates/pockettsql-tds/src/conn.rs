@@ -1,0 +1,1200 @@
+use std::collections::{HashMap, VecDeque};
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use pockettsql_engine::{Engine, Session};
+use pockettsql_types::ExecOutput;
+use parking_lot::Mutex;
+use rustls::ServerConfig;
+use tokio::net::TcpStream;
+use tracing::{debug, warn};
+
+use crate::bulk::parse_bulk_load_payload;
+use crate::login7::{decode_utf16le, parse_login7};
+use crate::packet::{
+    DEFAULT_MAX_TDS_MESSAGE_BYTES, PacketHeader, PacketType, TdsStreamWriter,
+    read_tds_message_limited, skip_all_headers, write_tds_message,
+};
+use crate::prelogin::{
+    ENCRYPT_ON, build_prelogin_response, negotiate_encryption_with_policy, parse_prelogin,
+};
+use crate::rpc::parse_rpc;
+use crate::smp::{SMP_ACK, SMP_DATA, SMP_FIN, SMP_SYN, SmpHeader, read_smp_frame, write_smp_frame};
+use crate::tls::TdsStream;
+use crate::tokens::{
+    encode_colmetadata, encode_done, encode_envchange_bytes, encode_envchange_str, encode_error,
+    encode_featureextack, encode_info, encode_loginack_with_version, encode_return_status,
+    encode_return_value, encode_row,
+};
+
+const DEFAULT_COLLATION_BYTES: [u8; 5] = [0x09, 0x04, 0xD0, 0x00, 0x34];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TlsPolicy {
+    #[default]
+    Optional,
+    RequireTls,
+    RequireTds8,
+}
+
+#[derive(Debug)]
+pub struct LoginRateLimiter {
+    max_failures_per_min: u32,
+    attempts: Mutex<HashMap<IpAddr, VecDeque<Instant>>>,
+}
+
+impl LoginRateLimiter {
+    pub fn new(max_failures_per_min: u32) -> Self {
+        Self {
+            max_failures_per_min: max_failures_per_min.max(1),
+            attempts: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn is_limited(&self, ip: IpAddr) -> bool {
+        let now = Instant::now();
+        let cutoff = Duration::from_secs(60);
+        let mut guard = self.attempts.lock();
+        let Some(q) = guard.get_mut(&ip) else {
+            return false;
+        };
+        while let Some(&front) = q.front() {
+            if now.duration_since(front) > cutoff {
+                q.pop_front();
+            } else {
+                break;
+            }
+        }
+        q.len() >= self.max_failures_per_min as usize
+    }
+
+    pub fn record_failure(&self, ip: IpAddr) {
+        let now = Instant::now();
+        let cutoff = Duration::from_secs(60);
+        let mut guard = self.attempts.lock();
+        let q = guard.entry(ip).or_default();
+        while let Some(&front) = q.front() {
+            if now.duration_since(front) > cutoff {
+                q.pop_front();
+            } else {
+                break;
+            }
+        }
+        q.push_back(now);
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ConnectionLimits {
+    pub tls_policy: TlsPolicy,
+    pub max_message_bytes: usize,
+    pub handshake_timeout: Duration,
+    pub idle_timeout: Option<Duration>,
+    pub query_timeout: Option<Duration>,
+    pub login_rate_limiter: Option<Arc<LoginRateLimiter>>,
+    pub peer_ip: Option<IpAddr>,
+}
+
+impl Default for ConnectionLimits {
+    fn default() -> Self {
+        Self {
+            tls_policy: TlsPolicy::Optional,
+            max_message_bytes: DEFAULT_MAX_TDS_MESSAGE_BYTES,
+            handshake_timeout: Duration::from_secs(15),
+            idle_timeout: None,
+            query_timeout: None,
+            login_rate_limiter: None,
+            peer_ip: None,
+        }
+    }
+}
+
+type TdsMsgResult = std::io::Result<Option<(PacketType, u8, Vec<u8>)>>;
+
+enum TdsWorkOutcome {
+    Outputs {
+        outputs: Vec<ExecOutput>,
+        is_rpc: bool,
+    },
+    Raw(Vec<u8>),
+}
+
+enum RunOutcome {
+    Done(Session, TdsWorkOutcome),
+    Interrupted(Session),
+    TimedOut(Session),
+    Disconnected,
+}
+
+async fn run_interruptible<W, F>(
+    sess: Session,
+    pkt_rx: &mut tokio::sync::mpsc::Receiver<TdsMsgResult>,
+    wh: &mut W,
+    max_packet_size: usize,
+    query_timeout: Option<Duration>,
+    metrics: &Arc<pockettsql_engine::EngineMetrics>,
+    work: F,
+) -> std::io::Result<Option<Session>>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+    F: FnOnce(&mut Session) -> TdsWorkOutcome + Send + 'static,
+{
+    let spid = sess.session_id as u16;
+    let (ih, cancel_flag) = sess.interrupt_handle();
+    let mut handle = tokio::task::spawn_blocking(move || {
+        let mut s = sess;
+        let out = work(&mut s);
+        (s, out)
+    });
+
+    let outcome = tokio::select! {
+        res = &mut handle => {
+            match res {
+                Ok((s, out)) => RunOutcome::Done(s, out),
+                Err(e) => return Err(std::io::Error::other(format!("Engine task panicked: {e}"))),
+            }
+        }
+        _ = async {
+            match query_timeout {
+                Some(dur) => tokio::time::sleep(dur).await,
+                None => std::future::pending::<()>().await,
+            }
+        } => {
+            cancel_flag.store(true, std::sync::atomic::Ordering::Release);
+            ih.interrupt();
+            metrics.query_timeouts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            match handle.await {
+                Ok((s, _)) => RunOutcome::TimedOut(s),
+                Err(e) => return Err(std::io::Error::other(format!("Engine task panicked: {e}"))),
+            }
+        }
+        recv = pkt_rx.recv() => {
+            match recv {
+                Some(Ok(Some((PacketType::Attention, _, _)))) => {
+                    cancel_flag.store(true, std::sync::atomic::Ordering::Release);
+                    ih.interrupt();
+                    match handle.await {
+                        Ok((s, _)) => RunOutcome::Interrupted(s),
+                        Err(e) => return Err(std::io::Error::other(format!("Engine task panicked: {e}"))),
+                    }
+                }
+                _ => {
+                    cancel_flag.store(true, std::sync::atomic::Ordering::Release);
+                    ih.interrupt();
+                    let _ = handle.await;
+                    RunOutcome::Disconnected
+                }
+            }
+        }
+    };
+
+    match outcome {
+        RunOutcome::Done(s, TdsWorkOutcome::Outputs { outputs, is_rpc }) => {
+            write_outputs_streamed(wh, spid, max_packet_size, &outputs, is_rpc).await?;
+            Ok(Some(s))
+        }
+        RunOutcome::Done(s, TdsWorkOutcome::Raw(bytes)) => {
+            write_tds_message(wh, PacketType::TabularResult, spid, max_packet_size, &bytes).await?;
+            Ok(Some(s))
+        }
+        RunOutcome::Interrupted(s) => {
+            let mut attn = Vec::new();
+            encode_done(&mut attn, 0xFD, 0x0020, 0x0000, 0);
+            write_tds_message(wh, PacketType::TabularResult, spid, max_packet_size, &attn).await?;
+            Ok(Some(s))
+        }
+        RunOutcome::TimedOut(s) => {
+            let mut msg = Vec::new();
+            let err = pockettsql_types::SqlError::new(
+                -2,
+                11,
+                0,
+                "Execution Timeout Expired. The timeout period elapsed prior to completion of the operation.",
+            );
+            encode_error(&mut msg, &err);
+            encode_done(&mut msg, 0xFD, 0x0002, 0x0000, 0);
+            write_tds_message(wh, PacketType::TabularResult, spid, max_packet_size, &msg).await?;
+            Ok(Some(s))
+        }
+        RunOutcome::Disconnected => Ok(None),
+    }
+}
+
+struct ActiveConnGuard(Arc<pockettsql_engine::EngineMetrics>);
+
+impl ActiveConnGuard {
+    fn new(metrics: Arc<pockettsql_engine::EngineMetrics>) -> Self {
+        metrics
+            .active_connections
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        metrics
+            .total_connections
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self(metrics)
+    }
+}
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.0
+            .active_connections
+            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+pub async fn handle_connection(
+    tcp: TcpStream,
+    engine: Arc<Engine>,
+    tls_config: Option<Arc<ServerConfig>>,
+) -> std::io::Result<()> {
+    handle_connection_with_limits(tcp, engine, tls_config, ConnectionLimits::default()).await
+}
+
+pub async fn handle_connection_with_limits(
+    tcp: TcpStream,
+    engine: Arc<Engine>,
+    tls_config: Option<Arc<ServerConfig>>,
+    limits: ConnectionLimits,
+) -> std::io::Result<()> {
+    let _conn_guard = ActiveConnGuard::new(Arc::clone(engine.metrics()));
+    let _ = tcp.set_nodelay(true);
+    let peer_ip = limits
+        .peer_ip
+        .or_else(|| tcp.peer_addr().ok().map(|sa| sa.ip()));
+
+    let handshake_res = tokio::time::timeout(limits.handshake_timeout, async {
+        let mut peek = [0u8; 1];
+        let peeked = tcp.peek(&mut peek).await.unwrap_or(0);
+        let mut is_tds8 = false;
+        let mut stream = if peeked == 1 && peek[0] == 0x16 {
+            if let Some(cfg) = tls_config.as_ref() {
+                is_tds8 = true;
+                debug!("TDS 8.0 direct TLS ClientHello detected");
+                TdsStream::accept_direct_tls(tcp, Arc::clone(cfg)).await?
+            } else {
+                if limits.tls_policy == TlsPolicy::RequireTds8 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "TDS 8.0 requires TLS configuration",
+                    ));
+                }
+                TdsStream::Plain(tcp)
+            }
+        } else {
+            if limits.tls_policy == TlsPolicy::RequireTds8 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "TDS 8.0 direct TLS (Encrypt=Strict) is required by server policy",
+                ));
+            }
+            TdsStream::Plain(tcp)
+        };
+        let mut max_packet_size = 4096usize;
+        let mut mars_enabled = false;
+        let require_tls = matches!(
+            limits.tls_policy,
+            TlsPolicy::RequireTls | TlsPolicy::RequireTds8
+        );
+
+        // Handle initial PRELOGIN (and optional TLS upgrade) before LOGIN7 and MARS/non-MARS branching.
+        let mut pending_first = loop {
+            let Some((pkt_type, pkt_status, payload)) =
+                read_tds_message_limited(&mut stream, limits.max_message_bytes).await?
+            else {
+                return Ok(None);
+            };
+            if pkt_type == PacketType::PreLogin {
+                let req = parse_prelogin(&payload);
+                let enc = if is_tds8 {
+                    ENCRYPT_ON
+                } else {
+                    negotiate_encryption_with_policy(
+                        req.encryption,
+                        tls_config.is_some(),
+                        require_tls,
+                    )
+                };
+                mars_enabled = req.mars;
+                debug!(
+                    client_enc = req.encryption,
+                    server_enc = enc,
+                    mars = mars_enabled,
+                    tds8 = is_tds8,
+                    "TDS PRELOGIN"
+                );
+                let resp = build_prelogin_response(enc, mars_enabled);
+                write_tds_message(&mut stream, PacketType::TabularResult, 0, max_packet_size, &resp)
+                    .await?;
+                if (enc == ENCRYPT_ON || enc == crate::prelogin::ENCRYPT_REQ) && !is_tds8 {
+                    let TdsStream::Plain(raw_tcp) = stream else {
+                        return Err(std::io::Error::other("Unexpected TLS state"));
+                    };
+                    let cfg = tls_config
+                        .clone()
+                        .ok_or_else(|| std::io::Error::other("Missing TLS config"))?;
+                    stream = match TdsStream::accept_tds_tls(raw_tcp, cfg).await {
+                        Ok(s) => s,
+                        Err(e) => {
+                            warn!(error = %e, "TDS TLS handshake failed");
+                            return Err(e);
+                        }
+                    };
+                    debug!("TDS TLS handshake completed");
+                }
+            } else {
+                break Some((pkt_type, pkt_status, payload));
+            }
+        };
+
+        // Enforce TLS policy before accepting LOGIN7 credentials.
+        if require_tls && matches!(stream, TdsStream::Plain(_)) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "TLS encryption is required by server policy",
+            ));
+        }
+
+        // Perform LOGIN7 directly on `stream` before splitting or entering SMP/MARS framing.
+        let (login_type, _login_status, login_payload) = match pending_first.take() {
+            Some(msg) => msg,
+            None => match read_tds_message_limited(&mut stream, limits.max_message_bytes).await? {
+                Some(msg) => msg,
+                None => return Ok(None),
+            },
+        };
+        if login_type != PacketType::Login7 {
+            warn!(?login_type, "Expected LOGIN7 packet");
+            return Ok(None);
+        }
+
+        let req = parse_login7(&login_payload)?;
+        // Negotiate max packet size to 4096 so multi-packet TDS responses fit cleanly within TLS records.
+        max_packet_size = req.packet_size.clamp(512, 4096);
+        let db_req = if req.database.is_empty() {
+            "master"
+        } else {
+            req.database.as_str()
+        };
+        debug!(
+            user = %req.username,
+            db = %db_req,
+            app = %req.app_name,
+            mars = mars_enabled,
+            "TDS LOGIN7"
+        );
+
+        let mut login_resp = Vec::new();
+        if let (Some(lim), Some(ip)) = (&limits.login_rate_limiter, peer_ip)
+            && lim.is_limited(ip)
+        {
+            engine
+                .metrics()
+                .rate_limited_logins
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            engine
+                .metrics()
+                .auth_failures
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let err = pockettsql_types::SqlError::new(
+                18456,
+                14,
+                1,
+                format!("Login failed for user '{}'. Too many failed attempts.", req.username),
+            );
+            encode_error(&mut login_resp, &err);
+            encode_done(&mut login_resp, 0xFD, 0x0002, 0x0000, 0);
+            write_tds_message(
+                &mut stream,
+                PacketType::TabularResult,
+                0,
+                max_packet_size,
+                &login_resp,
+            )
+            .await?;
+            return Ok(None);
+        }
+
+        let auth_res = engine
+            .verify_login(&req.username, &req.password)
+            .and_then(|_| engine.open_session(db_req, &req.username));
+        let session = match auth_res {
+            Ok(s) => {
+                let actual_db = s.current_db();
+                let sess_spid = s.session_id as u16;
+                encode_envchange_str(&mut login_resp, 1, &actual_db, "master");
+                encode_envchange_bytes(&mut login_resp, 7, &DEFAULT_COLLATION_BYTES, &[]);
+                encode_envchange_str(&mut login_resp, 2, "us_english", "");
+                encode_envchange_str(&mut login_resp, 4, &max_packet_size.to_string(), "4096");
+                encode_info(
+                    &mut login_resp,
+                    5701,
+                    2,
+                    0,
+                    &format!("Changed database context to '{actual_db}'."),
+                );
+                encode_info(
+                    &mut login_resp,
+                    5703,
+                    1,
+                    0,
+                    "Changed language setting to us_english.",
+                );
+                let sql_ver = engine.instance().sql_version();
+                let tds_ver_be = if is_tds8 {
+                    [0x08, 0x00, 0x00, 0x00]
+                } else {
+                    [0x74, 0x00, 0x00, 0x04]
+                };
+                encode_loginack_with_version(
+                    &mut login_resp,
+                    "Microsoft SQL Server",
+                    sql_ver.loginack_prog_version(),
+                    tds_ver_be,
+                );
+                if req.feature_ext {
+                    encode_featureextack(&mut login_resp);
+                }
+                encode_done(&mut login_resp, 0xFD, 0x0000, 0x0000, 0);
+                write_tds_message(
+                    &mut stream,
+                    PacketType::TabularResult,
+                    sess_spid,
+                    max_packet_size,
+                    &login_resp,
+                )
+                .await?;
+                s
+            }
+            Err(err) => {
+                if err.number == 18456 {
+                    engine
+                        .metrics()
+                        .auth_failures
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if let (Some(lim), Some(ip)) = (&limits.login_rate_limiter, peer_ip) {
+                        lim.record_failure(ip);
+                    }
+                }
+                let login_err = if err.number == 911 {
+                    pockettsql_types::SqlError::new(
+                        4060,
+                        11,
+                        1,
+                        format!(
+                            "Cannot open database \"{db_req}\" requested by the login. The login failed."
+                        ),
+                    )
+                } else {
+                    err
+                };
+                encode_error(&mut login_resp, &login_err);
+                encode_done(&mut login_resp, 0xFD, 0x0002, 0x0000, 0);
+                write_tds_message(
+                    &mut stream,
+                    PacketType::TabularResult,
+                    0,
+                    max_packet_size,
+                    &login_resp,
+                )
+                .await?;
+                return Ok(None);
+            }
+        };
+        Ok(Some((stream, session, max_packet_size, mars_enabled)))
+    })
+    .await;
+
+    let Some((stream, mut session, max_packet_size, mars_enabled)) = (match handshake_res {
+        Ok(res) => res?,
+        Err(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "TDS handshake timed out",
+            ));
+        }
+    }) else {
+        return Ok(());
+    };
+
+    if mars_enabled {
+        return handle_mars_connection(stream, session, max_packet_size).await;
+    }
+
+    let (mut rh, mut wh) = tokio::io::split(stream);
+    let (pkt_tx, mut pkt_rx) = tokio::sync::mpsc::channel(4);
+    let max_msg_bytes = limits.max_message_bytes;
+    let reader_task = tokio::spawn(async move {
+        loop {
+            let res = read_tds_message_limited(&mut rh, max_msg_bytes).await;
+            let is_end = matches!(&res, Ok(None) | Err(_));
+            if pkt_tx.send(res).await.is_err() || is_end {
+                break;
+            }
+        }
+    });
+
+    let metrics_ref = Arc::clone(engine.metrics());
+    loop {
+        let next_msg = if let Some(idle) = limits.idle_timeout {
+            match tokio::time::timeout(idle, pkt_rx.recv()).await {
+                Ok(m) => m,
+                Err(_) => {
+                    debug!(spid = session.session_id, "Closing idle TDS connection");
+                    break;
+                }
+            }
+        } else {
+            pkt_rx.recv().await
+        };
+
+        let (pkt_type, pkt_status, payload) = match next_msg {
+            Some(Ok(Some(msg))) => msg,
+            Some(Ok(None)) | None => break,
+            Some(Err(e)) => {
+                reader_task.abort();
+                return Err(e);
+            }
+        };
+
+        let spid = session.session_id as u16;
+
+        match pkt_type {
+            PacketType::SqlBatch | PacketType::Rpc | PacketType::BulkLoad => {
+                session = match run_interruptible(
+                    session,
+                    &mut pkt_rx,
+                    &mut wh,
+                    max_packet_size,
+                    limits.query_timeout,
+                    &metrics_ref,
+                    move |s| execute_tds_request_outcome(s, pkt_type, pkt_status, payload),
+                )
+                .await?
+                {
+                    Some(next_sess) => next_sess,
+                    None => break,
+                };
+            }
+            PacketType::TransactionManager | PacketType::Attention => {
+                let resp = execute_tds_request(&mut session, pkt_type, pkt_status, payload);
+                write_tds_message(
+                    &mut wh,
+                    PacketType::TabularResult,
+                    spid,
+                    max_packet_size,
+                    &resp,
+                )
+                .await?;
+            }
+            other => {
+                warn!(?other, "Unhandled TDS packet type");
+                break;
+            }
+        }
+    }
+
+    reader_task.abort();
+    Ok(())
+}
+
+fn execute_tds_request_outcome(
+    s: &mut Session,
+    pkt_type: PacketType,
+    pkt_status: u8,
+    payload: Vec<u8>,
+) -> TdsWorkOutcome {
+    match pkt_type {
+        PacketType::SqlBatch => {
+            if (pkt_status & 0x18) != 0 {
+                return TdsWorkOutcome::Raw(execute_tds_request(s, pkt_type, pkt_status, payload));
+            }
+            let body = skip_all_headers(&payload);
+            let sql = decode_utf16le(body);
+            debug!(spid = s.session_id, sql = %sql, "TDS SQL_BATCH");
+            match s.execute_batch(&sql) {
+                Ok(outputs) => TdsWorkOutcome::Outputs {
+                    outputs,
+                    is_rpc: false,
+                },
+                Err(err) => {
+                    let mut resp = Vec::new();
+                    encode_error(&mut resp, &err);
+                    encode_done(&mut resp, 0xFD, 0x0002, 0x0000, 0);
+                    TdsWorkOutcome::Raw(resp)
+                }
+            }
+        }
+        PacketType::Rpc => {
+            if (pkt_status & 0x18) != 0 {
+                return TdsWorkOutcome::Raw(execute_tds_request(s, pkt_type, pkt_status, payload));
+            }
+            let body = skip_all_headers(&payload);
+            match parse_rpc(body) {
+                Ok(call) => {
+                    debug!(spid = s.session_id, proc_name = %call.proc_name, proc_id = ?call.proc_id, "TDS RPC");
+                    match s.execute_rpc(call) {
+                        Ok(outputs) => TdsWorkOutcome::Outputs {
+                            outputs,
+                            is_rpc: true,
+                        },
+                        Err(err) => {
+                            let mut resp = Vec::new();
+                            encode_error(&mut resp, &err);
+                            encode_done(&mut resp, 0xFE, 0x0002, 0x00E0, 0);
+                            TdsWorkOutcome::Raw(resp)
+                        }
+                    }
+                }
+                Err(err) => {
+                    let mut resp = Vec::new();
+                    encode_error(&mut resp, &err);
+                    encode_done(&mut resp, 0xFE, 0x0002, 0x00E0, 0);
+                    TdsWorkOutcome::Raw(resp)
+                }
+            }
+        }
+        _ => TdsWorkOutcome::Raw(execute_tds_request(s, pkt_type, pkt_status, payload)),
+    }
+}
+
+async fn write_outputs_streamed<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut W,
+    spid: u16,
+    max_packet_size: usize,
+    outputs: &[ExecOutput],
+    is_rpc: bool,
+) -> std::io::Result<()> {
+    let mut sw = TdsStreamWriter::new(writer, PacketType::TabularResult, spid, max_packet_size);
+    let mut any_done = false;
+    let stmt_done_token = if is_rpc { 0xFF } else { 0xFD };
+    let has_ret_vals = outputs
+        .iter()
+        .any(|o| matches!(o, ExecOutput::ReturnValue { .. }));
+
+    for (idx, out) in outputs.iter().enumerate() {
+        let has_more = outputs[idx + 1..]
+            .iter()
+            .any(|o| !matches!(o, ExecOutput::ReturnValue { .. }));
+        match out {
+            ExecOutput::ResultSet(rs) => {
+                encode_colmetadata(sw.buffer_mut(), &rs.columns);
+                sw.flush_full_packets().await?;
+                for row in &rs.rows {
+                    encode_row(sw.buffer_mut(), &rs.columns, row);
+                    if sw.buffer_mut().len() > max_packet_size {
+                        sw.flush_full_packets().await?;
+                    }
+                }
+                if !matches!(outputs.get(idx + 1), Some(ExecOutput::RowCount { .. })) {
+                    let status = if is_rpc || has_more || has_ret_vals {
+                        0x0011
+                    } else {
+                        0x0010
+                    };
+                    encode_done(
+                        sw.buffer_mut(),
+                        stmt_done_token,
+                        status,
+                        0x00C1,
+                        rs.rows.len() as u64,
+                    );
+                    any_done = true;
+                }
+                sw.flush_full_packets().await?;
+            }
+            ExecOutput::RowCount { count, is_select } => {
+                let cmd = if *is_select { 0x00C1 } else { 0x00C3 };
+                let status = if is_rpc || has_more || has_ret_vals {
+                    0x0011
+                } else {
+                    0x0010
+                };
+                encode_done(sw.buffer_mut(), stmt_done_token, status, cmd, *count);
+                any_done = true;
+                sw.flush_full_packets().await?;
+            }
+            ExecOutput::Message(msg) => {
+                encode_info(sw.buffer_mut(), 0, 1, 0, msg);
+                sw.flush_full_packets().await?;
+            }
+            ExecOutput::EnvDbChange { old_db, new_db } => {
+                encode_envchange_str(sw.buffer_mut(), 1, new_db, old_db);
+                encode_info(
+                    sw.buffer_mut(),
+                    5701,
+                    2,
+                    0,
+                    &format!("Changed database context to '{new_db}'."),
+                );
+                sw.flush_full_packets().await?;
+            }
+            ExecOutput::ReturnValue { .. } => {}
+        }
+    }
+
+    let ret_vals: Vec<_> = outputs
+        .iter()
+        .filter_map(|o| match o {
+            ExecOutput::ReturnValue {
+                name,
+                sql_type,
+                value,
+            } => Some((name, sql_type, value)),
+            _ => None,
+        })
+        .collect();
+
+    if !ret_vals.is_empty() {
+        for (name, _ty, val) in &ret_vals {
+            if name.eq_ignore_ascii_case("RETURN_VALUE") {
+                let rc = val.as_i64().ok().flatten().unwrap_or(0) as i32;
+                encode_return_status(sw.buffer_mut(), rc);
+            }
+        }
+        for (name, ty, val) in ret_vals {
+            if !name.eq_ignore_ascii_case("RETURN_VALUE") {
+                encode_return_value(sw.buffer_mut(), name, ty, val);
+            }
+        }
+        encode_done(
+            sw.buffer_mut(),
+            if is_rpc { 0xFE } else { 0xFD },
+            0x0000,
+            0x00E0,
+            0,
+        );
+    } else if is_rpc {
+        encode_done(sw.buffer_mut(), 0xFE, 0x0000, 0x00E0, 0);
+    } else if !any_done {
+        encode_done(sw.buffer_mut(), 0xFD, 0x0000, 0x0000, 0);
+    }
+
+    sw.finish().await
+}
+
+fn execute_tds_request(
+    s: &mut Session,
+    pkt_type: PacketType,
+    pkt_status: u8,
+    payload: Vec<u8>,
+) -> Vec<u8> {
+    let mut resp = Vec::new();
+    match pkt_type {
+        PacketType::SqlBatch => {
+            if (pkt_status & 0x18) != 0 {
+                encode_envchange_bytes(&mut resp, 18, &[], &[]);
+                if let Ok(Some((old_db, new_db))) = s.reset_connection((pkt_status & 0x10) != 0) {
+                    encode_envchange_str(&mut resp, 1, &new_db, &old_db);
+                }
+            }
+            let body = skip_all_headers(&payload);
+            let sql = decode_utf16le(body);
+            debug!(spid = s.session_id, sql = %sql, "TDS SQL_BATCH");
+            match s.execute_batch(&sql) {
+                Ok(outputs) => encode_outputs(&mut resp, &outputs, false),
+                Err(err) => {
+                    encode_error(&mut resp, &err);
+                    encode_done(&mut resp, 0xFD, 0x0002, 0x0000, 0);
+                }
+            }
+        }
+        PacketType::Rpc => {
+            if (pkt_status & 0x18) != 0 {
+                encode_envchange_bytes(&mut resp, 18, &[], &[]);
+                if let Ok(Some((old_db, new_db))) = s.reset_connection((pkt_status & 0x10) != 0) {
+                    encode_envchange_str(&mut resp, 1, &new_db, &old_db);
+                }
+            }
+            let body = skip_all_headers(&payload);
+            match parse_rpc(body) {
+                Ok(call) => {
+                    debug!(spid = s.session_id, proc_name = %call.proc_name, proc_id = ?call.proc_id, "TDS RPC");
+                    match s.execute_rpc(call) {
+                        Ok(outputs) => encode_outputs(&mut resp, &outputs, true),
+                        Err(err) => {
+                            encode_error(&mut resp, &err);
+                            encode_done(&mut resp, 0xFE, 0x0002, 0x00E0, 0);
+                        }
+                    }
+                }
+                Err(err) => {
+                    encode_error(&mut resp, &err);
+                    encode_done(&mut resp, 0xFE, 0x0002, 0x00E0, 0);
+                }
+            }
+        }
+        PacketType::BulkLoad => match parse_bulk_load_payload(&payload) {
+            Ok((cols, rows)) => match s.execute_bulk_rows(&cols, rows) {
+                Ok(count) => {
+                    encode_done(&mut resp, 0xFD, 0x0010, 0x00F0, count);
+                }
+                Err(err) => {
+                    encode_error(&mut resp, &err);
+                    encode_done(&mut resp, 0xFD, 0x0002, 0x0000, 0);
+                }
+            },
+            Err(err) => {
+                encode_error(&mut resp, &err);
+                encode_done(&mut resp, 0xFD, 0x0002, 0x0000, 0);
+            }
+        },
+        PacketType::TransactionManager => {
+            let body = skip_all_headers(&payload);
+            if body.len() >= 2 {
+                let req_type = u16::from_le_bytes([body[0], body[1]]);
+                let res = match req_type {
+                    5 => s.begin_tx().map(|_| {
+                        let tx_desc = [1u8, 0, 0, 0, 0, 0, 0, 0];
+                        encode_envchange_bytes(&mut resp, 8, &tx_desc, &[]);
+                    }),
+                    7 => s.commit_tx().map(|_| {
+                        let tx_desc = [1u8, 0, 0, 0, 0, 0, 0, 0];
+                        encode_envchange_bytes(&mut resp, 9, &[], &tx_desc);
+                    }),
+                    8 => s.rollback_tx(None).map(|_| {
+                        let tx_desc = [1u8, 0, 0, 0, 0, 0, 0, 0];
+                        encode_envchange_bytes(&mut resp, 10, &[], &tx_desc);
+                    }),
+                    other => {
+                        warn!(other, "Unsupported TM request type");
+                        Ok(())
+                    }
+                };
+                match res {
+                    Ok(()) => encode_done(&mut resp, 0xFD, 0x0000, 0x0000, 0),
+                    Err(err) => {
+                        encode_error(&mut resp, &err);
+                        encode_done(&mut resp, 0xFD, 0x0002, 0x0000, 0);
+                    }
+                }
+            } else {
+                encode_done(&mut resp, 0xFD, 0x0000, 0x0000, 0);
+            }
+        }
+        PacketType::Attention => {
+            encode_done(&mut resp, 0xFD, 0x0020, 0x0000, 0);
+        }
+        other => {
+            warn!(?other, "Unhandled TDS packet type in execute_tds_request");
+            encode_done(&mut resp, 0xFD, 0x0002, 0x0000, 0);
+        }
+    }
+    resp
+}
+
+struct MarsSidState {
+    seq_in: u32,
+    seq_out: u32,
+    peer_wndw: u32,
+    in_buf: Vec<u8>,
+    tds_type: Option<PacketType>,
+    tds_status: u8,
+    tds_payload: Vec<u8>,
+    pending_out: VecDeque<Vec<u8>>,
+}
+
+fn frame_tds_packets(
+    packet_type: PacketType,
+    spid: u16,
+    max_packet_size: usize,
+    payload: &[u8],
+) -> Vec<Vec<u8>> {
+    let max_body = max_packet_size.saturating_sub(PacketHeader::SIZE).max(512);
+    if payload.is_empty() {
+        let hdr = PacketHeader {
+            packet_type,
+            status: 0x01,
+            length: PacketHeader::SIZE as u16,
+            spid,
+            packet_id: 1,
+            window: 0,
+        };
+        return vec![hdr.to_bytes().to_vec()];
+    }
+
+    let chunks: Vec<&[u8]> = payload.chunks(max_body).collect();
+    let total = chunks.len();
+    let mut packets = Vec::with_capacity(total);
+    for (i, chunk) in chunks.into_iter().enumerate() {
+        let is_last = i + 1 == total;
+        let hdr = PacketHeader {
+            packet_type,
+            status: if is_last { 0x01 } else { 0x00 },
+            length: (PacketHeader::SIZE + chunk.len()) as u16,
+            spid,
+            packet_id: ((i % 255) + 1) as u8,
+            window: 0,
+        };
+        let mut pkt = Vec::with_capacity(PacketHeader::SIZE + chunk.len());
+        pkt.extend_from_slice(&hdr.to_bytes());
+        pkt.extend_from_slice(chunk);
+        packets.push(pkt);
+    }
+    packets
+}
+
+async fn flush_sid_out(
+    stream: &mut TdsStream,
+    sid: u16,
+    state: &mut MarsSidState,
+) -> std::io::Result<bool> {
+    let mut sent_any = false;
+    while state.seq_out < state.peer_wndw {
+        let Some(pkt) = state.pending_out.pop_front() else {
+            break;
+        };
+        state.seq_out += 1;
+        let hdr = SmpHeader {
+            flags: SMP_DATA,
+            sid,
+            length: (SmpHeader::SIZE + pkt.len()) as u32,
+            seqnum: state.seq_out,
+            wndw: state.seq_in + 4,
+        };
+        write_smp_frame(stream, hdr, &pkt).await?;
+        sent_any = true;
+    }
+    Ok(sent_any)
+}
+
+async fn handle_mars_connection(
+    mut stream: TdsStream,
+    session: Session,
+    max_packet_size: usize,
+) -> std::io::Result<()> {
+    let mut session = Some(session);
+    let mut sids: HashMap<u16, MarsSidState> = HashMap::new();
+
+    while let Some((hdr, payload)) = read_smp_frame(&mut stream).await? {
+        let sid = hdr.sid;
+        if (hdr.flags & SMP_SYN) != 0 {
+            debug!(sid, wndw = hdr.wndw, "MARS SMP SYN");
+            sids.insert(
+                sid,
+                MarsSidState {
+                    seq_in: 0,
+                    seq_out: 0,
+                    peer_wndw: hdr.wndw.max(1),
+                    in_buf: Vec::new(),
+                    tds_type: None,
+                    tds_status: 0,
+                    tds_payload: Vec::new(),
+                    pending_out: VecDeque::new(),
+                },
+            );
+            let ack = SmpHeader {
+                flags: SMP_ACK,
+                sid,
+                length: SmpHeader::SIZE as u32,
+                seqnum: 0,
+                wndw: 4,
+            };
+            write_smp_frame(&mut stream, ack, &[]).await?;
+            continue;
+        }
+
+        if (hdr.flags & SMP_FIN) != 0 {
+            debug!(sid, "MARS SMP FIN");
+            let (seq_out, wndw) = sids
+                .remove(&sid)
+                .map(|st| (st.seq_out, st.seq_in + 4))
+                .unwrap_or((0, 4));
+            let fin = SmpHeader {
+                flags: SMP_FIN,
+                sid,
+                length: SmpHeader::SIZE as u32,
+                seqnum: seq_out,
+                wndw,
+            };
+            write_smp_frame(&mut stream, fin, &[]).await?;
+            continue;
+        }
+
+        if (hdr.flags & SMP_ACK) != 0 {
+            if let Some(st) = sids.get_mut(&sid) {
+                st.peer_wndw = st.peer_wndw.max(hdr.wndw);
+                flush_sid_out(&mut stream, sid, st).await?;
+            }
+            continue;
+        }
+
+        if (hdr.flags & SMP_DATA) != 0 {
+            let mut completed_requests: Vec<(PacketType, u8, Vec<u8>)> = Vec::new();
+            let Some(st) = sids.get_mut(&sid) else {
+                warn!(sid, "MARS SMP DATA for unknown SID");
+                continue;
+            };
+            st.seq_in = hdr.seqnum;
+            st.peer_wndw = st.peer_wndw.max(hdr.wndw);
+            st.in_buf.extend_from_slice(&payload);
+
+            while st.in_buf.len() >= PacketHeader::SIZE {
+                let pkt_len = u16::from_be_bytes([st.in_buf[2], st.in_buf[3]]) as usize;
+                if pkt_len < PacketHeader::SIZE {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("Invalid TDS packet length inside SMP DATA: {pkt_len}"),
+                    ));
+                }
+                if st.in_buf.len() < pkt_len {
+                    break;
+                }
+                let raw_pkt: Vec<u8> = st.in_buf.drain(..pkt_len).collect();
+                let mut hdr_arr = [0u8; 8];
+                hdr_arr.copy_from_slice(&raw_pkt[..8]);
+                let tds_hdr = PacketHeader::from_bytes(&hdr_arr)?;
+                if st.tds_type.is_none() {
+                    st.tds_type = Some(tds_hdr.packet_type);
+                    st.tds_status = tds_hdr.status;
+                }
+                st.tds_payload.extend_from_slice(&raw_pkt[8..]);
+
+                if (tds_hdr.status & 0x01) != 0 {
+                    let pkt_type = st.tds_type.take().unwrap_or(tds_hdr.packet_type);
+                    let pkt_status = st.tds_status;
+                    st.tds_status = 0;
+                    let tds_payload = std::mem::take(&mut st.tds_payload);
+                    completed_requests.push((pkt_type, pkt_status, tds_payload));
+                }
+            }
+
+            let mut sent_data = false;
+            for (pkt_type, pkt_status, tds_payload) in completed_requests {
+                let Some(sess) = session.take() else {
+                    return Ok(());
+                };
+                let spid = sess.session_id as u16;
+                let (next_sess, resp_bytes) = tokio::task::spawn_blocking(move || {
+                    let mut s = sess;
+                    let bytes = execute_tds_request(&mut s, pkt_type, pkt_status, tds_payload);
+                    (s, bytes)
+                })
+                .await
+                .map_err(|e| std::io::Error::other(format!("Engine task panicked: {e}")))?;
+                session = Some(next_sess);
+
+                if let Some(st) = sids.get_mut(&sid) {
+                    for pkt in frame_tds_packets(
+                        PacketType::TabularResult,
+                        spid,
+                        max_packet_size,
+                        &resp_bytes,
+                    ) {
+                        st.pending_out.push_back(pkt);
+                    }
+                    if flush_sid_out(&mut stream, sid, st).await? {
+                        sent_data = true;
+                    }
+                }
+            }
+
+            if !sent_data && let Some(st) = sids.get(&sid) {
+                let ack = SmpHeader {
+                    flags: SMP_ACK,
+                    sid,
+                    length: SmpHeader::SIZE as u32,
+                    seqnum: st.seq_out,
+                    wndw: st.seq_in + 4,
+                };
+                write_smp_frame(&mut stream, ack, &[]).await?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn encode_outputs(buf: &mut Vec<u8>, outputs: &[ExecOutput], is_rpc: bool) {
+    let mut any_done = false;
+    // Inside an RPC, individual statement results terminate with DONEINPROC (0xFF)
+    // and the overall RPC terminates with DONEPROC (0xFE). Drivers such as tedious/node-mssql
+    // require DONEINPROC (or DONE for SQL_BATCH) to finalize each recordset.
+    let stmt_done_token = if is_rpc { 0xFF } else { 0xFD };
+    let has_ret_vals = outputs
+        .iter()
+        .any(|o| matches!(o, ExecOutput::ReturnValue { .. }));
+
+    // First emit any ResultSets, Messages, EnvChanges, RowCounts; ReturnValues go before final DONEPROC
+    for (idx, out) in outputs.iter().enumerate() {
+        let has_more = outputs[idx + 1..]
+            .iter()
+            .any(|o| !matches!(o, ExecOutput::ReturnValue { .. }));
+        match out {
+            ExecOutput::ResultSet(rs) => {
+                encode_colmetadata(buf, &rs.columns);
+                for row in &rs.rows {
+                    encode_row(buf, &rs.columns, row);
+                }
+                // If no explicit RowCount follows immediately, emit DONE/DONEINPROC here
+                if !matches!(outputs.get(idx + 1), Some(ExecOutput::RowCount { .. })) {
+                    let status = if is_rpc || has_more || has_ret_vals {
+                        0x0011
+                    } else {
+                        0x0010
+                    };
+                    encode_done(buf, stmt_done_token, status, 0x00C1, rs.rows.len() as u64);
+                    any_done = true;
+                }
+            }
+            ExecOutput::RowCount { count, is_select } => {
+                let cmd = if *is_select { 0x00C1 } else { 0x00C3 };
+                let status = if is_rpc || has_more || has_ret_vals {
+                    0x0011
+                } else {
+                    0x0010
+                };
+                encode_done(buf, stmt_done_token, status, cmd, *count);
+                any_done = true;
+            }
+            ExecOutput::Message(msg) => {
+                encode_info(buf, 0, 1, 0, msg);
+            }
+            ExecOutput::EnvDbChange { old_db, new_db } => {
+                encode_envchange_str(buf, 1, new_db, old_db);
+                encode_info(
+                    buf,
+                    5701,
+                    2,
+                    0,
+                    &format!("Changed database context to '{new_db}'."),
+                );
+            }
+            ExecOutput::ReturnValue { .. } => {}
+        }
+    }
+
+    let ret_vals: Vec<_> = outputs
+        .iter()
+        .filter_map(|o| match o {
+            ExecOutput::ReturnValue {
+                name,
+                sql_type,
+                value,
+            } => Some((name, sql_type, value)),
+            _ => None,
+        })
+        .collect();
+
+    if !ret_vals.is_empty() {
+        for (name, _ty, val) in &ret_vals {
+            if name.eq_ignore_ascii_case("RETURN_VALUE") {
+                let rc = val.as_i64().ok().flatten().unwrap_or(0) as i32;
+                encode_return_status(buf, rc);
+            }
+        }
+        for (name, ty, val) in ret_vals {
+            if !name.eq_ignore_ascii_case("RETURN_VALUE") {
+                encode_return_value(buf, name, ty, val);
+            }
+        }
+        encode_done(buf, if is_rpc { 0xFE } else { 0xFD }, 0x0000, 0x00E0, 0);
+        return;
+    }
+
+    if is_rpc {
+        encode_done(buf, 0xFE, 0x0000, 0x00E0, 0);
+    } else if !any_done {
+        encode_done(buf, 0xFD, 0x0000, 0x0000, 0);
+    }
+}

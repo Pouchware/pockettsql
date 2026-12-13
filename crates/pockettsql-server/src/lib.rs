@@ -1,0 +1,340 @@
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use pockettsql_catalog::{FileIoPolicy, Instance, StorageConfig};
+use pockettsql_engine::Engine;
+use pockettsql_tds::{
+    ConnectionLimits, DEFAULT_MAX_TDS_MESSAGE_BYTES, LoginRateLimiter, TlsPolicy,
+    generate_self_signed_tls_config, handle_connection_with_limits, load_tls_config_from_pem,
+};
+use pockettsql_types::SqlServerVersion;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
+use tracing::{error, info, warn};
+
+#[derive(Default)]
+pub enum ServerStorage {
+    #[default]
+    Memory,
+    Directory(PathBuf),
+}
+
+pub struct ServerOptions {
+    pub addr: SocketAddr,
+    pub storage: ServerStorage,
+    pub health_port: Option<u16>,
+    pub tls_cert: Option<PathBuf>,
+    pub tls_key: Option<PathBuf>,
+    pub sa_password: Option<String>,
+    pub sql_version: SqlServerVersion,
+    pub tls_policy: TlsPolicy,
+    pub max_connections: Option<usize>,
+    pub max_message_bytes: usize,
+    pub handshake_timeout: Duration,
+    pub idle_timeout: Option<Duration>,
+    pub query_timeout: Option<Duration>,
+    pub max_login_failures_per_min: Option<u32>,
+    pub storage_config: StorageConfig,
+    pub file_io_policy: FileIoPolicy,
+    pub wal_checkpoint_interval: Option<Duration>,
+    pub shutdown_timeout: Duration,
+    pub slow_query_threshold_ms: u64,
+}
+
+impl Default for ServerOptions {
+    fn default() -> Self {
+        Self {
+            addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            storage: ServerStorage::Memory,
+            health_port: None,
+            tls_cert: None,
+            tls_key: None,
+            sa_password: None,
+            sql_version: SqlServerVersion::default(),
+            tls_policy: TlsPolicy::Optional,
+            max_connections: Some(1024),
+            max_message_bytes: DEFAULT_MAX_TDS_MESSAGE_BYTES,
+            handshake_timeout: Duration::from_secs(15),
+            idle_timeout: None,
+            query_timeout: None,
+            max_login_failures_per_min: None,
+            storage_config: StorageConfig::default(),
+            file_io_policy: FileIoPolicy::default(),
+            wal_checkpoint_interval: None,
+            shutdown_timeout: Duration::from_secs(15),
+            slow_query_threshold_ms: 500,
+        }
+    }
+}
+
+pub async fn start_server(
+    addr: SocketAddr,
+    storage: ServerStorage,
+) -> std::io::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
+    let (tds_addr, _health, handle) = start_server_with_options(ServerOptions {
+        addr,
+        storage,
+        ..Default::default()
+    })
+    .await?;
+    Ok((tds_addr, handle))
+}
+
+pub async fn start_server_with_options(
+    opts: ServerOptions,
+) -> std::io::Result<(SocketAddr, Option<SocketAddr>, tokio::task::JoinHandle<()>)> {
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    start_server_with_shutdown(opts, rx).await
+}
+
+pub async fn start_server_with_shutdown(
+    opts: ServerOptions,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> std::io::Result<(SocketAddr, Option<SocketAddr>, tokio::task::JoinHandle<()>)> {
+    let instance = match opts.storage {
+        ServerStorage::Memory => Instance::in_memory()
+            .map_err(|e| std::io::Error::other(e.message))?,
+        ServerStorage::Directory(dir) => Instance::open_dir(dir)
+            .map_err(|e| std::io::Error::other(e.message))?,
+    };
+    instance.set_storage_config(opts.storage_config);
+    instance.set_file_io_policy(opts.file_io_policy);
+    instance.set_sa_password(opts.sa_password);
+    instance.set_sql_version(opts.sql_version);
+    let tls_config = match (opts.tls_cert, opts.tls_key) {
+        (Some(cert_p), Some(key_p)) => {
+            let cert = std::fs::read_to_string(cert_p)?;
+            let key = std::fs::read_to_string(key_p)?;
+            load_tls_config_from_pem(&cert, &key)?
+        }
+        _ => generate_self_signed_tls_config()?,
+    };
+    let engine = Engine::new(Arc::clone(&instance));
+    engine
+        .metrics()
+        .slow_query_threshold_ms
+        .store(opts.slow_query_threshold_ms, Ordering::Relaxed);
+    let _agent_guard = engine.spawn_agent_scheduler();
+    let listener = TcpListener::bind(opts.addr).await?;
+    let local_addr = listener.local_addr()?;
+    info!(%local_addr, sql_version = ?opts.sql_version, tls_policy = ?opts.tls_policy, "pockettsql TDS server listening");
+
+    let shutting_down = Arc::new(AtomicBool::new(false));
+    let conn_sem = opts
+        .max_connections
+        .filter(|&n| n > 0)
+        .map(|n| Arc::new(Semaphore::new(n)));
+    let rate_limiter = opts
+        .max_login_failures_per_min
+        .filter(|&n| n > 0)
+        .map(|n| Arc::new(LoginRateLimiter::new(n)));
+
+    let checkpoint_task = opts.wal_checkpoint_interval.filter(|d| !d.is_zero()).map(|interval| {
+        let cp_inst = Arc::clone(&instance);
+        let cp_eng = Arc::clone(&engine);
+        let cp_stop = Arc::clone(&shutting_down);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                if cp_stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let inst = Arc::clone(&cp_inst);
+                let eng = Arc::clone(&cp_eng);
+                let _ = tokio::task::spawn_blocking(move || {
+                    let count = inst.checkpoint_all_dbs();
+                    if count > 0 {
+                        eng.metrics()
+                            .wal_checkpoints
+                            .fetch_add(count as u64, Ordering::Relaxed);
+                    }
+                })
+                .await;
+            }
+        })
+    });
+
+    let mut health_addr = None;
+    let health_task = if let Some(hp) = opts.health_port {
+        let h_listener = TcpListener::bind(SocketAddr::new(opts.addr.ip(), hp)).await?;
+        let bound_h = h_listener.local_addr()?;
+        health_addr = Some(bound_h);
+        info!(%bound_h, "pockettsql HTTP health/metrics endpoint listening");
+        let h_inst = Arc::clone(&instance);
+        let h_eng = Arc::clone(&engine);
+        let h_down = Arc::clone(&shutting_down);
+        let h_max_conns = opts.max_connections;
+        Some(tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = h_listener.accept().await else {
+                    break;
+                };
+                let inst = Arc::clone(&h_inst);
+                let eng = Arc::clone(&h_eng);
+                let down = Arc::clone(&h_down);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let dbs: Vec<String> = inst
+                        .list_databases()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|(_, n, _, _)| n)
+                        .collect();
+                    let (status_line, content_type, body) = if first_line.starts_with("GET /metrics") {
+                        let prom = eng
+                            .metrics()
+                            .render_prometheus(dbs.len(), inst.total_disk_bytes());
+                        ("HTTP/1.1 200 OK", "text/plain; version=0.0.4; charset=utf-8", prom)
+                    } else if first_line.starts_with("GET /readyz") {
+                        let ready = !down.load(Ordering::Relaxed);
+                        let status = if ready {
+                            "HTTP/1.1 200 OK"
+                        } else {
+                            "HTTP/1.1 503 Service Unavailable"
+                        };
+                        let json = serde_json::json!({ "ready": ready }).to_string();
+                        (status, "application/json", json)
+                    } else {
+                        let m = eng.metrics();
+                        let json = serde_json::json!({
+                            "status": if down.load(Ordering::Relaxed) { "draining" } else { "ok" },
+                            "version": "0.25.0",
+                            "sql_version": inst.sql_version().product_version(),
+                            "uptime_seconds": m.started_at.elapsed().as_secs(),
+                            "databases": dbs,
+                            "active_connections": m.active_connections.load(Ordering::Relaxed),
+                            "max_connections": h_max_conns,
+                            "total_queries": m.total_queries.load(Ordering::Relaxed),
+                            "total_errors": m.total_errors.load(Ordering::Relaxed),
+                        })
+                        .to_string();
+                        ("HTTP/1.1 200 OK", "application/json", json)
+                    };
+                    let resp = format!(
+                        "{status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        }))
+    } else {
+        None
+    };
+
+    let base_limits = ConnectionLimits {
+        tls_policy: opts.tls_policy,
+        max_message_bytes: opts.max_message_bytes,
+        handshake_timeout: opts.handshake_timeout,
+        idle_timeout: opts.idle_timeout,
+        query_timeout: opts.query_timeout,
+        login_rate_limiter: rate_limiter,
+        peer_ip: None,
+    };
+    let shutdown_timeout = opts.shutdown_timeout;
+
+    let handle = tokio::spawn(async move {
+        let _keep_health = health_task;
+        let _keep_checkpoint = checkpoint_task;
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        info!("pockettsql TDS server shutting down gracefully");
+                        shutting_down.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                }
+                accepted = listener.accept() => {
+                    match accepted {
+                        Ok((stream, peer)) => {
+                            let permit = match &conn_sem {
+                                Some(sem) => match Arc::clone(sem).try_acquire_owned() {
+                                    Ok(p) => Some(p),
+                                    Err(_) => {
+                                        engine
+                                            .metrics()
+                                            .rejected_connections
+                                            .fetch_add(1, Ordering::Relaxed);
+                                        warn!(%peer, "Connection rejected: max_connections reached");
+                                        drop(stream);
+                                        continue;
+                                    }
+                                },
+                                None => None,
+                            };
+                            let eng = Arc::clone(&engine);
+                            let tls = Some(Arc::clone(&tls_config));
+                            let mut conn_limits = base_limits.clone();
+                            conn_limits.peer_ip = Some(peer.ip());
+                            tokio::spawn(async move {
+                                let _permit = permit;
+                                if let Err(e) = handle_connection_with_limits(stream, eng, tls, conn_limits).await
+                                    && e.kind() != std::io::ErrorKind::UnexpectedEof
+                                    && e.kind() != std::io::ErrorKind::ConnectionReset
+                                {
+                                    error!(%peer, error = %e, "Connection error");
+                                }
+                            });
+                        }
+                        Err(e) => {
+                            error!(error = %e, "Accept failed");
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Wait up to shutdown_timeout for active connections to finish draining.
+        let deadline = tokio::time::Instant::now() + shutdown_timeout;
+        while engine.metrics().active_connections.load(Ordering::Relaxed) > 0
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let cp_inst = Arc::clone(&instance);
+        let _ = tokio::task::spawn_blocking(move || cp_inst.checkpoint_all_dbs()).await;
+    });
+
+    Ok((local_addr, health_addr, handle))
+}
+
+pub async fn run_healthcheck_probe(url: &str) -> std::io::Result<()> {
+    let trimmed = url.strip_prefix("http://").unwrap_or(url);
+    let (host_port, path) = match trimmed.split_once('/') {
+        Some((hp, p)) => (hp, format!("/{p}")),
+        None => (trimmed, "/healthz".to_string()),
+    };
+    let mut stream = tokio::time::timeout(
+        Duration::from_secs(3),
+        TcpStream::connect(host_port),
+    )
+    .await
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "Healthcheck connect timeout"))??;
+    let req = format!("GET {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).await?;
+    let mut buf = vec![0u8; 2048];
+    let n = tokio::time::timeout(Duration::from_secs(3), stream.read(&mut buf))
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "Healthcheck read timeout"))??;
+    let resp = String::from_utf8_lossy(&buf[..n]);
+    let status_line = resp.lines().next().unwrap_or("");
+    if status_line.contains(" 200 ") {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!(
+            "Unhealthy HTTP response: {status_line}"
+        )))
+    }
+}

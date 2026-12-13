@@ -1,0 +1,274 @@
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PacketType {
+    SqlBatch = 0x01,
+    PreTds7Login = 0x02,
+    Rpc = 0x03,
+    TabularResult = 0x04,
+    Attention = 0x06,
+    BulkLoad = 0x07,
+    TransactionManager = 0x0E,
+    Login7 = 0x10,
+    Sspi = 0x11,
+    PreLogin = 0x12,
+}
+
+impl PacketType {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0x01 => Some(Self::SqlBatch),
+            0x02 => Some(Self::PreTds7Login),
+            0x03 => Some(Self::Rpc),
+            0x04 => Some(Self::TabularResult),
+            0x06 => Some(Self::Attention),
+            0x07 => Some(Self::BulkLoad),
+            0x0E => Some(Self::TransactionManager),
+            0x10 => Some(Self::Login7),
+            0x11 => Some(Self::Sspi),
+            0x12 => Some(Self::PreLogin),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PacketHeader {
+    pub packet_type: PacketType,
+    pub status: u8,
+    pub length: u16,
+    pub spid: u16,
+    pub packet_id: u8,
+    pub window: u8,
+}
+
+pub const DEFAULT_MAX_TDS_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+
+impl PacketHeader {
+    pub const SIZE: usize = 8;
+
+    pub fn from_bytes(buf: &[u8; 8]) -> std::io::Result<Self> {
+        let packet_type = PacketType::from_u8(buf[0]).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("Unknown TDS packet type: 0x{:02X}", buf[0]),
+            )
+        })?;
+        let length = u16::from_be_bytes([buf[2], buf[3]]);
+        if (length as usize) < Self::SIZE {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("Invalid TDS packet length < {}: {length}", Self::SIZE),
+            ));
+        }
+        Ok(Self {
+            packet_type,
+            status: buf[1],
+            length,
+            spid: u16::from_be_bytes([buf[4], buf[5]]),
+            packet_id: buf[6],
+            window: buf[7],
+        })
+    }
+
+    pub fn to_bytes(self) -> [u8; 8] {
+        let len = self.length.to_be_bytes();
+        let spid = self.spid.to_be_bytes();
+        [
+            self.packet_type as u8,
+            self.status,
+            len[0],
+            len[1],
+            spid[0],
+            spid[1],
+            self.packet_id,
+            self.window,
+        ]
+    }
+}
+
+pub async fn read_tds_message<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> std::io::Result<Option<(PacketType, u8, Vec<u8>)>> {
+    read_tds_message_limited(reader, DEFAULT_MAX_TDS_MESSAGE_BYTES).await
+}
+
+pub async fn read_tds_message_limited<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<Option<(PacketType, u8, Vec<u8>)>> {
+    let mut payload = Vec::new();
+    let mut msg_type = None;
+    let mut msg_status = 0u8;
+
+    loop {
+        let mut hdr_buf = [0u8; PacketHeader::SIZE];
+        match reader.read_exact(&mut hdr_buf).await {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && payload.is_empty() => {
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        }
+
+        let hdr = PacketHeader::from_bytes(&hdr_buf)?;
+        if msg_type.is_none() {
+            msg_type = Some(hdr.packet_type);
+            msg_status = hdr.status;
+        }
+
+        let body_len = (hdr.length as usize) - PacketHeader::SIZE;
+        let new_len = payload.len().saturating_add(body_len);
+        if new_len > max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("TDS message exceeds maximum allowed size ({max_bytes} bytes)"),
+            ));
+        }
+        let start = payload.len();
+        payload.resize(new_len, 0);
+        if body_len > 0 {
+            reader.read_exact(&mut payload[start..]).await?;
+        }
+
+        if (hdr.status & 0x01) != 0 {
+            break;
+        }
+    }
+
+    Ok(msg_type.map(|t| (t, msg_status, payload)))
+}
+
+pub struct TdsStreamWriter<'a, W: AsyncWrite + Unpin> {
+    writer: &'a mut W,
+    packet_type: PacketType,
+    spid: u16,
+    max_body: usize,
+    staging: Vec<u8>,
+    packet_buf: Vec<u8>,
+    packet_idx: u8,
+}
+
+impl<'a, W: AsyncWrite + Unpin> TdsStreamWriter<'a, W> {
+    pub fn new(
+        writer: &'a mut W,
+        packet_type: PacketType,
+        spid: u16,
+        max_packet_size: usize,
+    ) -> Self {
+        let max_body = max_packet_size.saturating_sub(PacketHeader::SIZE).max(512);
+        Self {
+            writer,
+            packet_type,
+            spid,
+            max_body,
+            staging: Vec::with_capacity(max_body * 2),
+            packet_buf: Vec::with_capacity(PacketHeader::SIZE + max_body),
+            packet_idx: 1,
+        }
+    }
+
+    pub fn buffer_mut(&mut self) -> &mut Vec<u8> {
+        &mut self.staging
+    }
+
+    /// Flushes complete packets whenever strictly more than `max_body` bytes are buffered,
+    /// keeping at least one final non-empty packet for `finish()`.
+    pub async fn flush_full_packets(&mut self) -> std::io::Result<()> {
+        while self.staging.len() > self.max_body {
+            let chunk_len = self.max_body;
+            let hdr = PacketHeader {
+                packet_type: self.packet_type,
+                status: 0x00,
+                length: (PacketHeader::SIZE + chunk_len) as u16,
+                spid: self.spid,
+                packet_id: self.packet_idx,
+                window: 0,
+            };
+            self.packet_idx = self.packet_idx.wrapping_add(1).max(1);
+            self.packet_buf.clear();
+            self.packet_buf.extend_from_slice(&hdr.to_bytes());
+            self.packet_buf.extend_from_slice(&self.staging[..chunk_len]);
+            self.writer.write_all(&self.packet_buf).await?;
+            self.staging.drain(..chunk_len);
+        }
+        Ok(())
+    }
+
+    pub async fn finish(mut self) -> std::io::Result<()> {
+        self.flush_full_packets().await?;
+        let hdr = PacketHeader {
+            packet_type: self.packet_type,
+            status: 0x01,
+            length: (PacketHeader::SIZE + self.staging.len()) as u16,
+            spid: self.spid,
+            packet_id: self.packet_idx,
+            window: 0,
+        };
+        self.packet_buf.clear();
+        self.packet_buf.extend_from_slice(&hdr.to_bytes());
+        self.packet_buf.extend_from_slice(&self.staging);
+        self.writer.write_all(&self.packet_buf).await?;
+        self.writer.flush().await
+    }
+}
+
+pub async fn write_tds_message<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    packet_type: PacketType,
+    spid: u16,
+    max_packet_size: usize,
+    payload: &[u8],
+) -> std::io::Result<()> {
+    let max_body = max_packet_size.saturating_sub(PacketHeader::SIZE).max(512);
+    if payload.is_empty() {
+        let hdr = PacketHeader {
+            packet_type,
+            status: 0x01,
+            length: PacketHeader::SIZE as u16,
+            spid,
+            packet_id: 1,
+            window: 0,
+        };
+        writer.write_all(&hdr.to_bytes()).await?;
+        writer.flush().await?;
+        return Ok(());
+    }
+
+    // Stream packet-by-packet using one reusable packet buffer instead of doubling payload RAM.
+    let mut pkt_buf = Vec::with_capacity(PacketHeader::SIZE + max_body);
+    let mut offset = 0usize;
+    let mut pkt_idx = 0usize;
+    while offset < payload.len() {
+        let end = (offset + max_body).min(payload.len());
+        let is_last = end == payload.len();
+        let chunk = &payload[offset..end];
+        let hdr = PacketHeader {
+            packet_type,
+            status: if is_last { 0x01 } else { 0x00 },
+            length: (PacketHeader::SIZE + chunk.len()) as u16,
+            spid,
+            packet_id: ((pkt_idx % 255) + 1) as u8,
+            window: 0,
+        };
+        pkt_buf.clear();
+        pkt_buf.extend_from_slice(&hdr.to_bytes());
+        pkt_buf.extend_from_slice(chunk);
+        writer.write_all(&pkt_buf).await?;
+        offset = end;
+        pkt_idx += 1;
+    }
+    writer.flush().await
+}
+
+/// Skip `ALL_HEADERS` (4-byte LE total length including itself) at the start of SQL_BATCH / RPC / TM.
+pub fn skip_all_headers(payload: &[u8]) -> &[u8] {
+    if payload.len() >= 4 {
+        let total_len = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
+        if total_len >= 4 && total_len <= payload.len() {
+            return &payload[total_len..];
+        }
+    }
+    payload
+}

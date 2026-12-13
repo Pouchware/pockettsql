@@ -337,9 +337,14 @@ fn subst_table_ref(tr: &TableRef, map: &HashMap<String, Expr>) -> TableRef {
 
 fn subst_factor(tf: &TableFactor, map: &HashMap<String, Expr>) -> TableFactor {
     match tf {
-        TableFactor::Derived { query, alias } => TableFactor::Derived {
+        TableFactor::Derived {
+            query,
+            alias,
+            columns,
+        } => TableFactor::Derived {
             query: Box::new(subst_select(query, map)),
             alias: alias.clone(),
+            columns: columns.clone(),
         },
         TableFactor::TableFunction {
             name,

@@ -1420,8 +1420,13 @@ fn lower_table_ref(
             combined_outer.extend(initial_outer_scope.iter().cloned());
             combined_outer.extend(ctx.outer_scope.iter().cloned());
             match &j.right {
-                TableFactor::Derived { query, alias } => {
-                    let (rsql, rscope) = lower_apply_derived(query, alias, ctx, &combined_outer)?;
+                TableFactor::Derived {
+                    query,
+                    alias,
+                    columns,
+                } => {
+                    let (rsql, rscope) =
+                        lower_apply_derived(query, alias, columns, ctx, &combined_outer)?;
                     scope.extend(rscope);
                     sql.push_str(&format!(" {join_kw} {rsql} ON 1=1"));
                     continue;
@@ -1473,7 +1478,7 @@ fn lower_table_ref(
                             let rewritten = subst_select(query, &subst);
                             let qual = alias.clone().unwrap_or_else(|| tbl.to_string());
                             let (rsql, rscope) =
-                                lower_apply_derived(&rewritten, &qual, ctx, &combined_outer)?;
+                                lower_apply_derived(&rewritten, &qual, &[], ctx, &combined_outer)?;
                             scope.extend(rscope);
                             sql.push_str(&format!(" {join_kw} {rsql} ON 1=1"));
                             continue;
@@ -1525,9 +1530,24 @@ type TvfColSpec = (String, SqlType, bool);
 fn lower_apply_derived(
     query: &SelectStmt,
     alias: &str,
+    columns: &[String],
     ctx: &mut BindContext<'_>,
     outer_scope: &[ScopeColumn],
 ) -> Result<(String, Vec<ScopeColumn>), SqlError> {
+    if let Some(fx) = &query.for_xml {
+        let bx = lower_for_xml_scalar(query, fx, ctx, outer_scope)?;
+        let cname = columns
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "XML_F52E2B61-18A1-11d1-B105-00805F49916B".into());
+        let inner_sql = format!("SELECT ({}) AS {}", bx.sql, sqlite_ident(&cname));
+        return Ok(wrap_inner_subquery_apply(
+            &inner_sql,
+            &[(cname, SqlType::NVarChar(None), true)],
+            alias,
+            ctx,
+        ));
+    }
     let sub = lower_correlated_subquery(query, ctx, outer_scope)?;
     let cols: Vec<TvfColSpec> = sub
         .columns
@@ -1542,7 +1562,12 @@ fn lower_apply_derived(
             (src_col, c.sql_type.clone(), c.nullable)
         })
         .collect();
-    Ok(wrap_inner_subquery_apply(&sub.sql, &cols, alias, ctx))
+    let (sql, mut scope) = wrap_inner_subquery_apply(&sub.sql, &cols, alias, ctx);
+    for (sc, dst) in scope.iter_mut().zip(columns.iter()) {
+        sc.display_name = dst.clone();
+        sc.physical_name = dst.clone();
+    }
+    Ok((sql, scope))
 }
 
 fn wrap_inner_subquery_apply(
@@ -1858,23 +1883,79 @@ fn lower_table_factor(
                 }
             }
         }
-        TableFactor::Derived { query, alias } => {
-            let sub = lower_select_with_ctx(query, ctx)?;
-            let scope = sub
-                .columns
-                .iter()
-                .map(|c| ScopeColumn {
+        TableFactor::Derived {
+            query,
+            alias,
+            columns,
+        } => {
+            if let Some(fx) = &query.for_xml {
+                let bx = lower_for_xml_scalar(query, fx, ctx, &[])?;
+                let cname = columns
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "XML_F52E2B61-18A1-11d1-B105-00805F49916B".into());
+                let sql = format!(
+                    "(SELECT ({}) AS {}) AS {}",
+                    bx.sql,
+                    sqlite_ident(&cname),
+                    sqlite_ident(alias)
+                );
+                let scope = vec![ScopeColumn {
                     qualifier: Some(alias.clone()),
-                    display_name: c.name.clone(),
-                    physical_name: c.name.clone(),
-                    sql_type: c.sql_type.clone(),
-                    nullable: c.nullable,
-                    is_identity: c.is_identity,
+                    display_name: cname.clone(),
+                    physical_name: cname,
+                    sql_type: SqlType::NVarChar(None),
+                    nullable: true,
+                    is_identity: false,
                     computed_sql: None,
-                })
-                .collect();
-            let sql = format!("({}) AS {}", sub.sql, sqlite_ident(alias));
-            Ok((sql, scope))
+                }];
+                return Ok((sql, scope));
+            }
+            let sub = lower_select_with_ctx(query, ctx)?;
+            if !columns.is_empty() {
+                let mut proj_parts = Vec::with_capacity(sub.columns.len());
+                let mut scope = Vec::with_capacity(sub.columns.len());
+                for (i, c) in sub.columns.iter().enumerate() {
+                    let dst = columns.get(i).cloned().unwrap_or_else(|| c.name.clone());
+                    proj_parts.push(format!(
+                        "__d.{} AS {}",
+                        sqlite_ident(&c.name),
+                        sqlite_ident(&dst)
+                    ));
+                    scope.push(ScopeColumn {
+                        qualifier: Some(alias.clone()),
+                        display_name: dst.clone(),
+                        physical_name: dst,
+                        sql_type: c.sql_type.clone(),
+                        nullable: c.nullable,
+                        is_identity: c.is_identity,
+                        computed_sql: None,
+                    });
+                }
+                let sql = format!(
+                    "(SELECT {} FROM ({}) AS __d) AS {}",
+                    proj_parts.join(", "),
+                    sub.sql,
+                    sqlite_ident(alias)
+                );
+                Ok((sql, scope))
+            } else {
+                let scope = sub
+                    .columns
+                    .iter()
+                    .map(|c| ScopeColumn {
+                        qualifier: Some(alias.clone()),
+                        display_name: c.name.clone(),
+                        physical_name: c.name.clone(),
+                        sql_type: c.sql_type.clone(),
+                        nullable: c.nullable,
+                        is_identity: c.is_identity,
+                        computed_sql: None,
+                    })
+                    .collect();
+                let sql = format!("({}) AS {}", sub.sql, sqlite_ident(alias));
+                Ok((sql, scope))
+            }
         }
         TableFactor::Values {
             rows,

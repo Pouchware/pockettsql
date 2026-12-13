@@ -1753,7 +1753,18 @@ impl<'a> Parser<'a> {
             let alias = self
                 .parse_optional_alias(false)?
                 .ok_or_else(|| self.syntax_err("Derived table requires an alias."))?;
-            return Ok(TableFactor::Derived { query, alias });
+            let columns = if self.eat_tok(&TokenKind::LParen) {
+                let cols = self.parse_ident_list()?;
+                self.expect_tok(&TokenKind::RParen)?;
+                cols
+            } else {
+                Vec::new()
+            };
+            return Ok(TableFactor::Derived {
+                query,
+                alias,
+                columns,
+            });
         }
 
         let name = self.parse_object_name_or_var()?;

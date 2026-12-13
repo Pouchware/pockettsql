@@ -1301,4 +1301,309 @@ mod tests {
         assert_eq!(rows3[0][0], SqlValue::Int(2));
         assert!(matches!(rows3[0][1], SqlValue::Guid(_)));
     }
+
+    #[test]
+    fn engine_kuika_sqlserver_scripts_schema_fk_and_deps() {
+        let inst = Instance::in_memory().unwrap();
+        let engine = Engine::new(inst);
+        let mut sess = engine.open_session("master", "sa").unwrap();
+
+        sess.execute_batch(
+            r#"
+            CREATE SCHEMA [app_1];
+            CREATE TABLE dbo.KExtendedProperty (
+                Id UNIQUEIDENTIFIER PRIMARY KEY,
+                SchemaName NVARCHAR(128) NOT NULL,
+                TableName NVARCHAR(128) NOT NULL,
+                PropLevel NVARCHAR(64) NOT NULL,
+                PropName NVARCHAR(128) NOT NULL,
+                PropValue NVARCHAR(256) NULL,
+                ColumnName NVARCHAR(128) NULL
+            );
+            CREATE TABLE [app_1].[ParentTbl] (
+                Id BIGINT IDENTITY(1,1) PRIMARY KEY,
+                Code NVARCHAR(32) NOT NULL UNIQUE
+            );
+            CREATE TABLE [app_1].[ChildTbl] (
+                Id INT PRIMARY KEY,
+                ParentId BIGINT NOT NULL REFERENCES [app_1].[ParentTbl](Id),
+                Title NVARCHAR(100) NOT NULL,
+                Notes NVARCHAR(MAX) NULL,
+                Amount DECIMAL(18, 2) NOT NULL DEFAULT (0),
+                Sku NVARCHAR(20) NOT NULL UNIQUE
+            );
+            INSERT INTO dbo.KExtendedProperty (Id, SchemaName, TableName, PropLevel, PropName, PropValue, ColumnName)
+            VALUES
+                ('11111111-1111-1111-1111-111111111111', N'app_1', N'ChildTbl', N'Table', N'Id', N'tbl-child-id', NULL),
+                ('22222222-2222-2222-2222-222222222222', N'app_1', N'ChildTbl', N'Column', N'KuikaType', N'Image', N'Title');
+            "#,
+        )
+        .unwrap();
+
+        sess.execute_batch(
+            r#"
+            CREATE PROCEDURE [app_1].[usp_GetChild] AS
+            BEGIN
+                SELECT Id, Title FROM [app_1].[ChildTbl];
+            END;
+            "#,
+        )
+        .unwrap();
+
+        // 1. Exact GetSchemaForExternal query with INFORMATION_SCHEMA.COLUMNS.CHARACTER_MAXIMUM_LENGTH
+        let out_schema = sess
+            .execute_batch(
+                r#"
+                DECLARE @projectSchema NVARCHAR(128) = N'app_1';
+                ;WITH ConstraintCols AS (
+                    SELECT ic.object_id, ic.column_id,
+                           MAX(CASE WHEN i.is_primary_key = 1 THEN 1 END)       AS isPk,
+                           MAX(CASE WHEN i.is_unique_constraint = 1 THEN 1 END) AS isUnique
+                    FROM sys.indexes i
+                    INNER JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
+                    WHERE i.is_primary_key = 1 OR i.is_unique_constraint = 1
+                    GROUP BY ic.object_id, ic.column_id
+                ),
+                TableIds AS (
+                    SELECT SchemaName, TableName, MIN(PropValue) AS tableid
+                    FROM KExtendedProperty WITH (NOLOCK)
+                    WHERE PropLevel = 'Table' AND PropName = 'Id'
+                    GROUP BY SchemaName, TableName
+                )
+                SELECT C.TABLE_SCHEMA AS tableschema,
+                       C.TABLE_NAME   AS tablename,
+                       TID1.tableid   AS tableid,
+                       C.COLUMN_NAME  AS columnname,
+                       CASE WHEN col.is_identity = 1 AND C.DATA_TYPE = 'bigint'
+                            THEN 'bigint identity(1,1) not'
+                            ELSE C.DATA_TYPE
+                       END                                     AS datatype,
+                       C.CHARACTER_MAXIMUM_LENGTH              AS maxlenght,
+                       T.TABLE_TYPE                            AS tabletype,
+                       cc.isPk                                 AS isPk,
+                       CAST(col.is_identity AS int)            AS isidentity,
+                       C.COLUMN_DEFAULT                        AS columndefault,
+                       C.IS_NULLABLE                           AS isnullable,
+                       cc.isUnique                             AS isUnique,
+                       COALESCE(C.NUMERIC_SCALE, -1)           AS decimalscale,
+                       CAST(ISNULL(col.is_identity, 0) AS bit) AS isAutoIncremented
+                FROM INFORMATION_SCHEMA.COLUMNS C
+                LEFT JOIN INFORMATION_SCHEMA.TABLES T
+                       ON T.TABLE_NAME = C.TABLE_NAME AND T.TABLE_SCHEMA = C.TABLE_SCHEMA
+                LEFT JOIN sys.tables st
+                       ON st.name = C.TABLE_NAME AND st.schema_id = SCHEMA_ID(C.TABLE_SCHEMA)
+                LEFT JOIN sys.columns col
+                       ON col.object_id = st.object_id AND col.name = C.COLUMN_NAME
+                LEFT JOIN ConstraintCols cc
+                       ON cc.object_id = col.object_id AND cc.column_id = col.column_id
+                LEFT JOIN TableIds TID1
+                       ON TID1.TableName  = C.TABLE_NAME   COLLATE SQL_Latin1_General_CP1_CI_AS
+                      AND TID1.SchemaName = C.TABLE_SCHEMA COLLATE SQL_Latin1_General_CP1_CI_AS
+                WHERE C.TABLE_SCHEMA != 'wfc'
+                  AND (C.TABLE_SCHEMA = 'dbo' OR C.TABLE_SCHEMA IN (@projectSchema))
+                  AND NOT (C.TABLE_NAME LIKE 'QRTZ_%')
+                  AND C.TABLE_NAME  NOT IN ('__EFMigrationsHistory', 'KExtendedProperty')
+                  AND C.COLUMN_NAME NOT IN ('Timestamp')
+                ORDER BY tablename, columnname, tableschema;
+                "#,
+            )
+            .unwrap();
+        let rs_schema = out_schema
+            .into_iter()
+            .find_map(|o| match o {
+                ExecOutput::ResultSet(rs) => Some(rs),
+                _ => None,
+            })
+            .expect("schema resultset");
+        assert!(!rs_schema.rows.is_empty());
+
+        let find_col = |tbl: &str, col: &str| {
+            rs_schema
+                .rows
+                .iter()
+                .find(|r| {
+                    r[1].to_display_string().eq_ignore_ascii_case(tbl)
+                        && r[3].to_display_string().eq_ignore_ascii_case(col)
+                })
+                .unwrap_or_else(|| panic!("missing row for {tbl}.{col}"))
+        };
+
+        let r_title = find_col("ChildTbl", "Title");
+        assert_eq!(r_title[2], SqlValue::String("tbl-child-id".into()));
+        assert_eq!(r_title[5], SqlValue::Int(100)); // maxlenght
+        assert_eq!(r_title[12], SqlValue::Int(-1)); // decimalscale
+
+        let r_notes = find_col("ChildTbl", "Notes");
+        assert_eq!(r_notes[5], SqlValue::Int(-1)); // NVARCHAR(MAX)
+
+        let r_amt = find_col("ChildTbl", "Amount");
+        assert_eq!(r_amt[5], SqlValue::Null); // DECIMAL -> maxlenght NULL
+        assert_eq!(r_amt[12], SqlValue::Int(2)); // decimalscale
+
+        let r_id = find_col("ChildTbl", "Id");
+        assert_eq!(r_id[7], SqlValue::Int(1)); // isPk
+        assert_eq!(r_id[12], SqlValue::Int(0)); // INT decimalscale
+
+        let r_sku = find_col("ChildTbl", "Sku");
+        assert_eq!(r_sku[11], SqlValue::Int(1)); // isUnique
+
+        let r_pid = find_col("ParentTbl", "Id");
+        assert_eq!(r_pid[4], SqlValue::String("bigint identity(1,1) not".into()));
+        assert_eq!(r_pid[8], SqlValue::Int(1)); // isidentity
+
+        // 2. CheckSum & SchemaFingerprint
+        let out_chk = sess
+            .execute_batch(
+                r#"
+                SELECT CHECKSUM_AGG(CHECKSUM(concat(TABLE_NAME,COLUMN_NAME),COLUMN_NAME, DATA_TYPE, IS_NULLABLE, CHARACTER_MAXIMUM_LENGTH,COLUMN_DEFAULT,NUMERIC_SCALE))
+                FROM INFORMATION_SCHEMA.COLUMNS;
+                SELECT CHECKSUM_AGG(t.x) FROM (
+                    SELECT CHECKSUM(o.name, o.schema_id, c.name, c.column_id, c.system_type_id, c.user_type_id, c.max_length, c.precision, c.scale, c.is_nullable, c.is_identity, c.is_computed, c.default_object_id) AS x
+                    FROM sys.columns c
+                    INNER JOIN sys.objects o ON o.object_id = c.object_id
+                    WHERE o.is_ms_shipped = 0
+                    UNION ALL
+                    SELECT CHECKSUM(o.object_id, o.name, o.schema_id, o.type, o.parent_object_id)
+                    FROM sys.objects o
+                    WHERE o.is_ms_shipped = 0
+                ) t;
+                "#,
+            )
+            .unwrap();
+        let chk_sets: Vec<_> = out_chk
+            .into_iter()
+            .filter_map(|o| match o {
+                ExecOutput::ResultSet(rs) => Some(rs),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(chk_sets.len(), 2);
+        assert_ne!(chk_sets[0].rows[0][0], SqlValue::Null);
+        assert_ne!(chk_sets[1].rows[0][0], SqlValue::Null);
+
+        // 3. GetForeignKeys with CROSS APPLY (... FOR XML PATH('')) D (column_names)
+        let out_fk = sess
+            .execute_batch(
+                r#"
+                DECLARE @projectSchema NVARCHAR(128) = N'app_1';
+                select fk_tab.name as tablename, scfk.name as tableschema, pk_tab.name as ref_tablename, scpk.name as ref_tableschema,
+                       substring(column_names, 1, len(column_names)-1) as [fk_column],
+                       substring(ref_column_names, 1, len(ref_column_names)-1) as [ref_column],
+                       fk.name as fk_constraint_name
+                from sys.foreign_keys fk
+                inner join sys.tables fk_tab on fk_tab.object_id = fk.parent_object_id
+                inner join sys.tables pk_tab on pk_tab.object_id = fk.referenced_object_id
+                inner join sys.schemas scfk on fk_tab.schema_id = scfk.schema_id
+                inner join sys.schemas scpk on pk_tab.schema_id = scpk.schema_id
+                cross apply (
+                    select col.[name] + ', '
+                    from sys.foreign_key_columns fk_c
+                    inner join sys.columns col on fk_c.parent_object_id = col.object_id and fk_c.parent_column_id = col.column_id
+                    where fk_c.parent_object_id = fk_tab.object_id and fk_c.constraint_object_id = fk.object_id
+                    order by col.column_id
+                    for xml path ('')
+                ) D (column_names)
+                cross apply (
+                    select rcol.[name] + ', '
+                    from sys.foreign_key_columns rfk_c
+                    inner join sys.columns rcol on rfk_c.referenced_object_id = rcol.object_id and rfk_c.referenced_column_id = rcol.column_id
+                    where rfk_c.referenced_object_id = pk_tab.object_id and rfk_c.constraint_object_id = fk.object_id
+                    order by rcol.column_id
+                    for xml path ('')
+                ) R (ref_column_names)
+                where NOT (fk.name like ('FK_QRTZ_%'))
+                  and scfk.name in ('dbo', @projectSchema)
+                  and fk_tab.name not in ('__EFMigrationsHistory')
+                  and pk_tab.name not in ('__EFMigrationsHistory')
+                order by scfk.name, fk_tab.name, fk.name;
+                "#,
+            )
+            .unwrap();
+        let rs_fk = out_fk
+            .into_iter()
+            .find_map(|o| match o {
+                ExecOutput::ResultSet(rs) => Some(rs),
+                _ => None,
+            })
+            .expect("fk resultset");
+        assert_eq!(rs_fk.rows.len(), 1);
+        assert_eq!(rs_fk.rows[0][0], SqlValue::String("ChildTbl".into()));
+        assert_eq!(rs_fk.rows[0][2], SqlValue::String("ParentTbl".into()));
+        assert_eq!(rs_fk.rows[0][4], SqlValue::String("ParentId".into()));
+        assert_eq!(rs_fk.rows[0][5], SqlValue::String("Id".into()));
+
+        // 4. GetImageFields (sys.sql_dependencies + sys.procedures + sys.tables)
+        let out_deps = sess
+            .execute_batch(
+                r#"
+                DECLARE @projectSchema NVARCHAR(128) = N'app_1';
+                select DISTINCT '' spname, @projectSchema as tableschema, tbl.name tablename, e.ColumnName columnname, e.PropValue kuikatype
+                from sys.tables as tbl
+                cross apply (select * from KExtendedProperty WITH (NOLOCK) where SchemaName = @projectSchema and TableName = tbl.name and PropLevel = 'Column' and PropName = 'KuikaType') e
+                where e.PropValue = 'Image'
+                UNION ALL
+                select DISTINCT p.name spname, @projectSchema as tableschema, t.name tablename, e.ColumnName columnname, e.PropValue kuikatype
+                FROM sys.sql_dependencies d
+                INNER JOIN sys.procedures p ON p.object_id = d.object_id
+                INNER JOIN sys.tables     t ON t.object_id = d.referenced_major_id
+                cross apply (select * from KExtendedProperty WITH (NOLOCK) where SchemaName = @projectSchema and TableName = t.name and PropLevel = 'Column' and PropName = 'KuikaType') e
+                where e.PropValue = 'Image';
+                "#,
+            )
+            .unwrap();
+        let rs_deps = out_deps
+            .into_iter()
+            .find_map(|o| match o {
+                ExecOutput::ResultSet(rs) => Some(rs),
+                _ => None,
+            })
+            .expect("deps resultset");
+        assert_eq!(rs_deps.rows.len(), 2);
+
+        // 5. ThirdPartyDbColumnsByObjectId
+        let out_tp = sess
+            .execute_batch(
+                r#"
+                ;WITH ConstraintCols AS (
+                    SELECT ic.object_id, ic.column_id,
+                           MAX(CASE WHEN i.is_primary_key = 1 THEN 1 END)       AS isPk,
+                           MAX(CASE WHEN i.is_unique_constraint = 1 THEN 1 END) AS isUnique
+                    FROM sys.indexes i
+                    INNER JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
+                    WHERE i.is_primary_key = 1 OR i.is_unique_constraint = 1
+                    GROUP BY ic.object_id, ic.column_id
+                )
+                SELECT s.name AS tableschema,
+                       o.name AS tablename,
+                       c.name AS columnname,
+                       ISNULL(sty.name, ty.name) AS datatype,
+                       CASE WHEN c.system_type_id IN (167, 175, 165, 173) THEN CAST(c.max_length AS int)
+                            WHEN c.system_type_id IN (231, 239) THEN CASE WHEN c.max_length = -1 THEN -1 ELSE c.max_length / 2 END
+                            WHEN c.system_type_id IN (35, 34) THEN 2147483647
+                            WHEN c.system_type_id = 99 THEN 1073741823
+                            WHEN c.system_type_id = 241 THEN -1
+                            WHEN c.system_type_id IN (98, 240) THEN COLUMNPROPERTY(c.object_id, c.name, 'charmaxlen')
+                            ELSE NULL END AS maxlenght,
+                       CONVERT(nvarchar(4000), dc.definition) AS columndefault
+                FROM sys.objects o
+                JOIN sys.schemas s ON s.schema_id = o.schema_id
+                JOIN sys.columns c ON c.object_id = o.object_id
+                JOIN sys.types ty ON ty.user_type_id = c.user_type_id
+                LEFT JOIN sys.types sty ON sty.user_type_id = c.system_type_id
+                LEFT JOIN sys.default_constraints dc ON dc.object_id = c.default_object_id
+                LEFT JOIN ConstraintCols cc ON cc.object_id = c.object_id AND cc.column_id = c.column_id
+                WHERE o.type IN ('U', 'V') AND o.is_ms_shipped = 0 AND s.name = 'app_1'
+                ORDER BY tablename, columnname;
+                "#,
+            )
+            .unwrap();
+        let rs_tp = out_tp
+            .into_iter()
+            .find_map(|o| match o {
+                ExecOutput::ResultSet(rs) => Some(rs),
+                _ => None,
+            })
+            .expect("thirdparty resultset");
+        assert_eq!(rs_tp.rows.len(), 8);
+    }
 }

@@ -8680,7 +8680,11 @@ impl Session {
                     true,
                 ))
             }
-            TableFactor::Derived { query, alias } => {
+            TableFactor::Derived {
+                query,
+                alias,
+                columns,
+            } => {
                 let (rw, t) = self.materialize_mstvfs_in_select(query)?;
                 temps.extend(t);
                 if let Some(q) = rw {
@@ -8688,6 +8692,7 @@ impl Session {
                         TableFactor::Derived {
                             query: Box::new(q),
                             alias: alias.clone(),
+                            columns: columns.clone(),
                         },
                         true,
                     ))

@@ -506,14 +506,24 @@ fn rewrite_query_spec(q: &mut QuerySpec, changed: &mut bool) {
     });
     if !has_right_or_full {
         for (fi, tref) in q.from.iter().enumerate() {
-            if let TableFactor::Derived { query, alias } = &tref.factor
+            if let TableFactor::Derived {
+                query,
+                alias,
+                columns,
+            } = &tref.factor
+                && columns.is_empty()
                 && derived_is_pushdown_safe(query)
             {
                 push_targets.push((fi, None, alias.to_ascii_lowercase()));
             }
             for (ji, j) in tref.joins.iter().enumerate() {
                 if matches!(j.join_type, JoinType::Inner | JoinType::Cross)
-                    && let TableFactor::Derived { query, alias } = &j.right
+                    && let TableFactor::Derived {
+                        query,
+                        alias,
+                        columns,
+                    } = &j.right
+                    && columns.is_empty()
                     && derived_is_pushdown_safe(query)
                 {
                     push_targets.push((fi, Some(ji), alias.to_ascii_lowercase()));

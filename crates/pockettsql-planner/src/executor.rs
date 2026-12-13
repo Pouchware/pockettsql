@@ -2958,6 +2958,14 @@ fn sql_as_i128(v: &SqlValue) -> Option<i128> {
         SqlValue::SmallInt(x) => Some(*x as i128),
         SqlValue::Int(x) => Some(*x as i128),
         SqlValue::BigInt(x) => Some(*x as i128),
+        SqlValue::String(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                Some(0)
+            } else {
+                t.parse::<i128>().ok()
+            }
+        }
         SqlValue::Variant { value, .. } => sql_as_i128(value),
         _ => None,
     }
@@ -2973,7 +2981,14 @@ fn sql_as_f64(v: &SqlValue) -> Option<f64> {
         SqlValue::Real(x) => Some(*x as f64),
         SqlValue::Float(x) => Some(*x),
         SqlValue::Decimal(d) => Some((d.unscaled as f64) / 10f64.powi(d.scale as i32)),
-        SqlValue::String(s) => s.trim().parse::<f64>().ok(),
+        SqlValue::String(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                Some(0.0)
+            } else {
+                t.parse::<f64>().ok()
+            }
+        }
         SqlValue::Variant { value, .. } => sql_as_f64(value),
         _ => None,
     }
@@ -2999,7 +3014,7 @@ fn sql_as_string(v: &SqlValue) -> String {
             offset_minutes / 60,
             offset_minutes.abs() % 60
         ),
-        SqlValue::Guid(g) => format!("{:02x?}", g),
+        SqlValue::Guid(g) => pockettsql_types::format_guid_upper(g),
         SqlValue::Binary(b) => format!("0x{}B", b.len()),
         SqlValue::Variant { value, .. } => sql_as_string(value),
     }
@@ -3452,6 +3467,172 @@ fn cast_sql_value(v: &SqlValue, ty: &SqlType) -> Result<SqlValue, SqlError> {
                 SqlValue::Decimal(SqlDecimal { unscaled: u, scale: s })
             })
             .ok_or_else(|| SqlError::internal("cast error")),
+        SqlType::Money => sql_as_f64(v)
+            .map(|f| {
+                let s = 4u8;
+                let u = (f * 10_000.0).round() as i128;
+                SqlValue::Decimal(SqlDecimal { unscaled: u, scale: s })
+            })
+            .ok_or_else(|| SqlError::internal("cast error")),
+        SqlType::Date => match v {
+            SqlValue::Date(d) => Ok(SqlValue::Date(*d)),
+            SqlValue::DateTime2(dt) => Ok(SqlValue::Date(dt.date())),
+            SqlValue::DateTimeOffset { dt, .. } => Ok(SqlValue::Date(dt.date())),
+            SqlValue::TinyInt(_)
+            | SqlValue::SmallInt(_)
+            | SqlValue::Int(_)
+            | SqlValue::BigInt(_)
+            | SqlValue::Real(_)
+            | SqlValue::Float(_)
+            | SqlValue::Decimal(_) => {
+                let epoch = chrono::NaiveDate::from_ymd_opt(1900, 1, 1).unwrap();
+                let days = sql_as_i128(v)
+                    .or_else(|| sql_as_f64(v).map(|f| f.trunc() as i128))
+                    .unwrap_or(0) as i64;
+                epoch
+                    .checked_add_signed(chrono::Duration::days(days))
+                    .map(SqlValue::Date)
+                    .ok_or_else(|| SqlError::internal("date cast overflow"))
+            }
+            SqlValue::String(s) => {
+                let t = s.trim();
+                if t.is_empty() {
+                    Ok(SqlValue::Date(
+                        chrono::NaiveDate::from_ymd_opt(1900, 1, 1).unwrap(),
+                    ))
+                } else {
+                    pockettsql_catalog::tz::parse_datetimeoffset_any(t)
+                        .map(|(dt, _)| SqlValue::Date(dt.date()))
+                        .ok_or_else(|| SqlError::conversion_failed(s, "date"))
+                }
+            }
+            _ => Err(SqlError::internal("cast error to date")),
+        },
+        SqlType::DateTime | SqlType::DateTime2(_) => match v {
+            SqlValue::Date(d) => Ok(SqlValue::DateTime2(d.and_hms_opt(0, 0, 0).unwrap())),
+            SqlValue::DateTime2(dt) => Ok(SqlValue::DateTime2(*dt)),
+            SqlValue::DateTimeOffset { dt, .. } => Ok(SqlValue::DateTime2(*dt)),
+            SqlValue::TinyInt(_)
+            | SqlValue::SmallInt(_)
+            | SqlValue::Int(_)
+            | SqlValue::BigInt(_)
+            | SqlValue::Real(_)
+            | SqlValue::Float(_)
+            | SqlValue::Decimal(_) => {
+                let epoch = chrono::NaiveDate::from_ymd_opt(1900, 1, 1)
+                    .unwrap()
+                    .and_hms_opt(0, 0, 0)
+                    .unwrap();
+                let ms = sql_as_f64(v)
+                    .map(|f| (f * 86_400_000.0).round() as i64)
+                    .unwrap_or(0);
+                epoch
+                    .checked_add_signed(chrono::Duration::milliseconds(ms))
+                    .map(SqlValue::DateTime2)
+                    .ok_or_else(|| SqlError::internal("datetime cast overflow"))
+            }
+            SqlValue::String(s) => {
+                let t = s.trim();
+                if t.is_empty() {
+                    Ok(SqlValue::DateTime2(
+                        chrono::NaiveDate::from_ymd_opt(1900, 1, 1)
+                            .unwrap()
+                            .and_hms_opt(0, 0, 0)
+                            .unwrap(),
+                    ))
+                } else {
+                    pockettsql_catalog::tz::parse_datetimeoffset_any(t)
+                        .map(|(dt, _)| SqlValue::DateTime2(dt))
+                        .ok_or_else(|| SqlError::conversion_failed(s, "datetime"))
+                }
+            }
+            _ => Err(SqlError::internal("cast error to datetime")),
+        },
+        SqlType::DateTimeOffset(_) => match v {
+            SqlValue::Date(d) => Ok(SqlValue::DateTimeOffset {
+                dt: d.and_hms_opt(0, 0, 0).unwrap(),
+                offset_minutes: 0,
+            }),
+            SqlValue::DateTime2(dt) => Ok(SqlValue::DateTimeOffset {
+                dt: *dt,
+                offset_minutes: 0,
+            }),
+            SqlValue::DateTimeOffset { dt, offset_minutes } => Ok(SqlValue::DateTimeOffset {
+                dt: *dt,
+                offset_minutes: *offset_minutes,
+            }),
+            SqlValue::TinyInt(_)
+            | SqlValue::SmallInt(_)
+            | SqlValue::Int(_)
+            | SqlValue::BigInt(_)
+            | SqlValue::Real(_)
+            | SqlValue::Float(_)
+            | SqlValue::Decimal(_) => {
+                let epoch = chrono::NaiveDate::from_ymd_opt(1900, 1, 1)
+                    .unwrap()
+                    .and_hms_opt(0, 0, 0)
+                    .unwrap();
+                let ms = sql_as_f64(v)
+                    .map(|f| (f * 86_400_000.0).round() as i64)
+                    .unwrap_or(0);
+                let dt = epoch
+                    .checked_add_signed(chrono::Duration::milliseconds(ms))
+                    .ok_or_else(|| SqlError::internal("datetimeoffset cast overflow"))?;
+                Ok(SqlValue::DateTimeOffset {
+                    dt,
+                    offset_minutes: 0,
+                })
+            }
+            SqlValue::String(s) => {
+                let t = s.trim();
+                if t.is_empty() {
+                    Ok(SqlValue::DateTimeOffset {
+                        dt: chrono::NaiveDate::from_ymd_opt(1900, 1, 1)
+                            .unwrap()
+                            .and_hms_opt(0, 0, 0)
+                            .unwrap(),
+                        offset_minutes: 0,
+                    })
+                } else {
+                    pockettsql_catalog::tz::parse_datetimeoffset_any(t)
+                        .map(|(dt, offset_minutes)| SqlValue::DateTimeOffset { dt, offset_minutes })
+                        .ok_or_else(|| SqlError::conversion_failed(s, "datetimeoffset"))
+                }
+            }
+            _ => Err(SqlError::internal("cast error to datetimeoffset")),
+        },
+        SqlType::Time(scale) => {
+            let dt = match v {
+                SqlValue::DateTime2(dt) => *dt,
+                SqlValue::DateTimeOffset { dt, .. } => *dt,
+                SqlValue::String(s) => {
+                    let t = s.trim();
+                    if t.is_empty() {
+                        chrono::NaiveDate::from_ymd_opt(1900, 1, 1)
+                            .unwrap()
+                            .and_hms_opt(0, 0, 0)
+                            .unwrap()
+                    } else {
+                        pockettsql_catalog::tz::parse_datetimeoffset_any(t)
+                            .map(|(dt, _)| dt)
+                            .ok_or_else(|| SqlError::conversion_failed(s, "time"))?
+                    }
+                }
+                _ => return Err(SqlError::internal("cast error to time")),
+            };
+            let fmt = if *scale == 0 { "%H:%M:%S" } else { "%H:%M:%S%.3f" };
+            Ok(SqlValue::String(dt.format(fmt).to_string()))
+        }
+        SqlType::UniqueIdentifier => match v {
+            SqlValue::Guid(g) => Ok(SqlValue::Guid(*g)),
+            SqlValue::String(s) => pockettsql_types::parse_guid_str(s).map(SqlValue::Guid),
+            SqlValue::Binary(b) if b.len() == 16 => {
+                let mut arr = [0u8; 16];
+                arr.copy_from_slice(b);
+                Ok(SqlValue::Guid(arr))
+            }
+            _ => Err(SqlError::internal("cast error to uniqueidentifier")),
+        },
         SqlType::Char(_)
         | SqlType::VarChar(_)
         | SqlType::NChar(_)

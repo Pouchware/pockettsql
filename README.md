@@ -1,0 +1,96 @@
+# pockettsql
+
+**pockettsql** is a standalone, SQLite-backed SQL Server (T-SQL + MS-TDS 7.4 / 8.0) compatible database engine and runtime written in Rust, supporting configurable SQL Server version profiles (`2016`, `2017`, `2019`, `2022`, `2025`, `azure`) and per-database `COMPATIBILITY_LEVEL` (`100`–`170`).
+
+It provides:
+1. **An embeddable Rust execution engine** (`pockettsql-engine`) with zero network dependencies for in-memory or file-backed T-SQL execution.
+2. **A standalone MS-TDS 7.4 / 8.0 TCP server** (`pockettsql-server`) compatible with standard SQL Server clients (`sqlcmd`, `Microsoft.Data.SqlClient`, EF Core, Dapper, `mssql`/`tedious`, `go-mssqldb`).
+
+## Architecture
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the crate layout, data model, and execution pipeline.
+
+## Quick Start
+
+```bash
+# Build and run all unit & integration tests
+cargo test --workspace
+
+# Run the standalone TDS server (in-memory) with SQL Server version profile, HTTP /healthz, /readyz, /metrics, auth & JSON logs
+cargo run -p pockettsql-server -- --host 127.0.0.1 --port 1433 --sql-version 2022 --health-port 8080 --sa-password TestPass123! --log-json --memory
+
+# Production hardened startup example (strict TDS 8.0 TLS, sandboxed backup/bulk dirs, FULL sync, limits):
+# cargo run -p pockettsql-server -- --host 0.0.0.0 --port 1433 --data-dir /data --backup-dir /backups --bulk-dir /bulk \
+#   --sa-password "$MSSQL_SA_PASSWORD" --require-tds8 --tls-cert cert.pem --tls-key key.pem \
+#   --synchronous full --max-connections 1024 --idle-timeout-secs 300 --query-timeout-secs 30 --health-port 8080
+
+# Connect with Microsoft go-sqlcmd
+sqlcmd -S 127.0.0.1,1433 -U sa -P TestPass123! -N disable -Q "SELECT @@VERSION, DB_NAME()"
+
+# Run the .NET 10 compatibility test suite (Microsoft.Data.SqlClient, Dapper, EF Core 10)
+cargo build --bin pockettsql-server
+(cd tests/dotnet-compat && /usr/local/share/dotnet/dotnet test --verbosity normal)
+
+# Build and run with Docker / differential oracle against SQL Server
+docker build -t pockettsql:latest .
+docker compose -f docker-compose.oracle.yml up -d
+```
+
+## Capabilities
+
+- **MS-TDS 7.4 Protocol**: `PRELOGIN`, `LOGIN7` (packet size negotiation, password verification with `18456`, `CREATE/DROP LOGIN`, unknown-DB `4060`), `FEATUREEXTACK`, TDS-wrapped TLS 1.2/1.3 (`rustls`), multi-packet coalesced writes, **MARS** (`MultipleActiveResultSets=True` / MS-SMP `0x53` session multiplexing over plaintext and TLS), `SQL_BATCH`, `RPC` (`sp_executesql` + stored procedures with `OUTPUT`, `RETURNSTATUS`, and **`0xF3` Table-Valued Parameters**), `0xF1` **`xml`**, `0x62` **`sql_variant`** (`SSVARIANT`), `BULK_LOAD` (`SqlBulkCopy` / `INSERT BULK` with `COLMETADATA`, `ROW`, `NBCROW`, and unknown-length PLP), `ATTENTION` out-of-band query cancellation (`InterruptHandle` + cancel flag), `TRANSACTION_MANAGER`, and `RESETCONNECTION`.
+- **Full T-SQL, Catalog & Platform Parity**: Multi-DB SQLite storage (`master.db`, `tempdb.db`, `model.db`, `msdb.db`, `{db}.db`), large PLP `NVARCHAR(MAX)` / `VARBINARY(MAX)` streaming, `IDENTITY(seed, increment)`, `ROWVERSION`, `UNIQUEIDENTIFIER`, `DECIMAL`, `BIT`, `CI_AS`, **TVPs** (`CREATE/DROP TYPE ... AS TABLE`, `READONLY`), **Multi-Statement TVFs** (`RETURNS @t TABLE`), **`INSTEAD OF` triggers** on tables and views, `@@NESTLEVEL` (max 32, error `217`), `GOTO`/labels, `WAITFOR DELAY`/`TIME`, `CREATE/DROP SYNONYM`, `TRUNCATE TABLE` (with FK error `4712`), `DBCC CHECKIDENT`, `UPDATE/DELETE TOP (n) [PERCENT]`, **Full-Text Search** (SQLite FTS5: `CREATE/DROP FULLTEXT CATALOG/INDEX`, `CONTAINS`, `FREETEXT`, `CONTAINSTABLE`, `FREETEXTTABLE`), **`xml` type + XPath** (`.value`/`.query`/`.exist`/`.nodes`, `sp_xml_preparedocument`/`removedocument`, `OPENXML`, `FOR XML RAW/AUTO/PATH` with `ROOT`/`ELEMENTS`/`XSINIL`/`TYPE`), **`hierarchyid`** (`Parse`, `ToString`, `GetLevel`, `IsDescendantOf`, `GetAncestor`, `GetReparentedValue`), **`sql_variant`** + `SQL_VARIANT_PROPERTY`, **Spatial `geometry`/`geography` + R\*Tree** (`STDistance`, `STArea`, `STLength`, `STContains`, `STIntersects`, `STWithin`, `STX`/`STY`/`Lat`/`Long`/`STSrid`, `CREATE SPATIAL INDEX`), **Service Broker** (`MESSAGE TYPE`, `CONTRACT`, `QUEUE`, `SERVICE`, `BEGIN DIALOG`, `SEND`, `RECEIVE`, `WAITFOR (RECEIVE ...)`, `END CONVERSATION`), **SQL Agent** (`msdb.dbo.sysjobs`/`sysjobsteps`/`sysschedules`/`sysjobschedules`/`sysjobhistory` + `sp_add_job`/`sp_add_jobstep`/`sp_add_schedule`/`sp_attach_schedule`/`sp_start_job`/`sp_delete_job`/`sp_help_job`), full `sys.*`/`INFORMATION_SCHEMA.*` views, and 15 system SPs (`sp_help`, `sp_helptext`, `sp_columns`, `sp_tables`, `sp_pkeys`, `sp_fkeys`, `sp_spaceused`, `sp_who`, `sp_who2`, `sp_addextendedproperty`/`update`/`drop`, `sp_refreshview`, `sp_recompile`, `sp_depends`).
+- **Operations, Security Hardening & Verification**: Bounded `ParseCache` (512 entries), `SQLITE_BUSY` retry + `PRAGMA busy_timeout = 15000`, `BACKUP DATABASE ... TO DISK` + `RESTORE DATABASE ... FROM DISK [WITH REPLACE]` (via `PRAGMA quick_check` + SQLite Online Backup API), `--backup-dir`/`--bulk-dir`/`--disable-file-io` path sandboxing, **Argon2id** hashed logins (`__master_logins` & `sa_password`) + constant-time fallback, per-IP brute-force rate limiting, `--require-tls` / `--require-tds8` enforcement, non-loopback password guard, bounded `64 MiB` TDS reads (`DEFAULT_MAX_TDS_MESSAGE_BYTES`), chunked TDS result streaming (`TdsStreamWriter`), `--max-connections`, `--idle-timeout-secs`, `--query-timeout-secs`, `--synchronous full|normal`, periodic `TRUNCATE` WAL checkpointing + drain-to-zero shutdown, `GET /healthz`, `GET /readyz`, `GET /metrics` (Prometheus latency histograms & per-error-code counters), `--healthcheck` CLI probe, non-root `Dockerfile`, `.github/workflows/ci.yml`, `sp_cursoropen`/`sp_cursorprepexec`/`sp_cursorfetch`/`sp_cursoroption`/`sp_cursorclose`, 50K fuzz + live DoS tests (`fuzz_and_dos_test.rs`), `SIGKILL` crash-recovery + soak tests (`prod_hardening_test.rs`), and 4-version live SQL Server differential oracle (`2017`, `2019`, `2022`, `2025`).
+
+## Workspace Crates
+
+- `pockettsql-types` — Exact T-SQL type & value system (`SqlDecimal`, mixed-endian `Guid`, `CI_AS` collation, `SqlError`)
+- `pockettsql-parser` — Hand-written T-SQL lexer (`logos`) + recursive-descent & Pratt AST parser
+- `pockettsql-catalog` — Multi-DB SQLite instance (`master.db` + `{db}.db`), `__sys_*` metadata, `sys.*` / `INFORMATION_SCHEMA.*` views, SQLite UDFs & collations, `AppLock` registry
+- `pockettsql-binder` — Type-aware binder, expression type inference, and SQLite lowering
+- `pockettsql-engine` — Stateful session execution engine, procedural T-SQL VM, and built-in system procedures
+- `pockettsql-tds` — MS-TDS 7.4 wire protocol framing, token encoders, `PRELOGIN`/`LOGIN7`/`SQL_BATCH`/`RPC`/`TRANSACTION_MANAGER`
+- `pockettsql-server` — Standalone CLI binary and Tokio TCP server
+
+## Compatibility Highlights (v0.16 – v0.20)
+
+- **Multi-Version Profiles & Per-DB Compatibility Level**: Select server behavior with `--sql-version` (`2016`, `2017`, `2019`, `2022`, `2025`, `azure`) driving `@@VERSION`, `SERVERPROPERTY`, `DATABASEPROPERTYEX`, and `LOGINACK`, plus per-database `ALTER DATABASE ... SET COMPATIBILITY_LEVEL = 100..170` (`sys.databases.compatibility_level` and feature gates for `OPENJSON >= 130`, `STRING_SPLIT` ordinal / SQL 2022 functions `>= 160`, and SQL 2025 functions `>= 170`).
+- **MS-TDS 8.0 (`Encrypt=Strict`)**: Direct TLS 1.2/1.3 handshake (`0x16` ClientHello peek) before `PRELOGIN`, `ENCRYPT_ON` negotiation, and `LOGINACK` TDS `8.0` (`0x08000000`) alongside full TDS `7.4` TLS-wrapped framing and MARS (`0x53`).
+- **SQL Server 2022 (`160`) Features**: `IS [NOT] DISTINCT FROM`, `GREATEST`, `LEAST`, `DATE_BUCKET`, `GENERATE_SERIES`, `JSON_OBJECT`, `JSON_ARRAY`, `JSON_PATH_EXISTS`, and named `WINDOW w AS (...)` + `OVER w`.
+- **SQL Server 2025 (`170`) Features**: `||` string concatenation, `CURRENT_DATE`, 2-argument `SUBSTRING(str, start)`, `REGEXP_LIKE` / `REGEXP_REPLACE` / `REGEXP_SUBSTR` / `REGEXP_INSTR` / `REGEXP_COUNT`, native `JSON` and `VECTOR(n)` column types + `VECTOR_DISTANCE` (`cosine`, `euclidean`, `dot`), and `JSON_OBJECTAGG` / `JSON_ARRAYAGG`.
+- **Exact MSSQL Error Code, Severity, State & Verbatim Message Parity**: Top-level compile/syntax errors (`102`, `137`, `156`, `174`, `195`, `207`, `208`, `209`, `213`, `911`, `2705`, `2714`, `3701`, `3902`, `3903`) and `TRY/CATCH`-catchable runtime errors (`220`, `229`, `241`, `245`, `289`, `515`, `530`, `536`, `537`, `547`, `2601`, `2627`, `2628`, `2812`, `3623`, `8114`, `8115`, `8134`, `8152`, `8169`, `9834`, `10796`, `13609`), including compat-gated `2628` (`>= 150`) vs `8152` (`< 150`) truncation parity.
+- **4-Version Live Docker Differential Oracle**: Verified verbatim with `0` failures against live Microsoft SQL Server **2017 (`140`: 243/243)**, **2019 (`150`: 243/243)**, **2022 (`160`: 251/251)**, and **2025 (`170`: 256/256)** plus `top_level_compile_and_syntax_error_parity` (10/10).
+- **Multi-Collation Engine**: `SQL_Latin1_General_CP1_CI_AS`, `SQL_Latin1_General_CP1_CS_AS`, `Turkish_CI_AS`, `Turkish_CS_AS`, `Latin1_General_BIN2`, with explicit `COLLATE` precedence and column-level collation metadata.
+- **Time Zones & `DATETIMEOFFSET`**: Full Windows time-zone DST resolution (`AT TIME ZONE`, `SWITCHOFFSET`, `TODATETIMEOFFSET`, `DATEPART(TZOFFSET, ...)`, `sys.time_zone_info`) with UTC comparison/sorting and ISO-8601 (`126`/`127`) conversion.
+- **Temporal Tables & `BULK INSERT`**: `GENERATED ALWAYS AS ROW START/END`, `PERIOD FOR SYSTEM_TIME`, `WITH (SYSTEM_VERSIONING = ON)`, SQLite history triggers, `FOR SYSTEM_TIME` (`ALL`, `AS OF`, `BETWEEN`, `FROM ... TO`, `CONTAINED IN`), and `BULK INSERT ... FROM '...'` CSV loading.
+- **`XML.modify()`, Enhanced FTS, Spatial Ops**: `XML.modify()` (`insert`, `replace value of`, `delete`, `sql:variable`) on variables and table columns; FTS5 `NEAR`, `FORMSOF(INFLECTIONAL, ...)`, `ISABOUT(... WEIGHT(...))`; polygon boolean/topological spatial methods (`STIntersection`, `STUnion`, `STDifference`, `STSymDifference`, `STEquals`, `STDisjoint`, `STTouches`, `STCrosses`, `STOverlaps`, `STNumGeometries`, `STGeometryN`, `STStartPoint`, `STEndPoint`, `STIsClosed`, `STIsSimple`, `STExteriorRing`).
+- **Security (RBAC, DDM, RLS)**: `CREATE/DROP USER`, `CREATE/DROP ROLE`, `ALTER ROLE ADD/DROP MEMBER`, `GRANT/DENY/REVOKE`, `EXECUTE AS USER`/`REVERT`, `USER_NAME()`, `CURRENT_USER`, `IS_MEMBER`, `HAS_PERMS_BY_NAME`, Dynamic Data Masking (`default()`, `email()`, `partial()`, `random()`, `UNMASK`), and Row-Level Security (`CREATE/DROP SECURITY POLICY`).
+- **Service Broker `ACTIVATION` & SQL Agent Scheduler**: Queue activation procedure dispatch on `SEND` with bounded reader concurrency, plus background `msdb` scheduled job execution recording `sysjobhistory`.
+- **Tooling Introspection & Drivers**: `SERVERPROPERTY`, `DATABASEPROPERTYEX`, `OBJECTPROPERTY`, `OBJECTPROPERTYEX`, `INDEXPROPERTY`, `DB_ID`, extended `sys.*` catalog views, TDS `DONEINPROC`/`DONEPROC` RPC framing, and `sp_cursor*` server-side API cursors. Verified across **.NET 10** (`SqlClient` including `Encrypt=Strict` TDS 8.0, `Dapper`, `EF Core 10` + `IMigrator`), **Node.js** (`mssql`/`tedious`), **Go** (`go-mssqldb`), and `sqlcmd`.
+
+## Production Hardening & Workload Scope (`v0.21` – `v0.25`)
+
+- **Security & Auth**: Argon2id hashing (`$argon2id$`) for `CREATE LOGIN` and `--sa-password` (`subtle` constant-time fallback for legacy strings), per-IP sliding-window login brute-force throttling (`--max-login-failures-per-min`), non-loopback `--sa-password` startup guard (`--allow-insecure-no-password` to override), `--require-tls` / `--require-tds8`, and canonical path sandboxing (`--backup-dir`, `--bulk-dir`, `--disable-file-io`).
+- **Limits, Streaming & Durability**: Bounded TDS message reads (`--max-message-mb`, header length `>= 8`), chunked `TdsStreamWriter` result-set streaming, `--max-connections`, `--handshake-timeout-secs`, `--idle-timeout-secs`, `--query-timeout-secs`, `--synchronous full|normal`, periodic WAL `TRUNCATE` checkpointing (`--wal-checkpoint-secs`), `RESTORE DATABASE ... FROM DISK [WITH REPLACE]`, `/readyz` draining probe, `--healthcheck`, Prometheus latency histogram & `errors_by_code` metrics, and non-root `Dockerfile` + GitHub Actions CI.
+- **Architectural Scope**: Because each database is its own SQLite file (`WAL`), **pockettsql** scales well for multi-tenant, preview-environment-per-DB, CI/dev/test, and read-heavy/moderate-write workloads; high-contention single-database OLTP expecting parallel multi-writer row locking (`SNAPSHOT` / `READ UNCOMMITTED`) remains bounded by SQLite's single-writer-per-DB model.
+
+## Running Test Suites
+
+```bash
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo build --bin pockettsql-server
+
+# .NET 10 (SqlClient, Dapper, EF Core 10 + IMigrator)
+cd tests/dotnet-compat && dotnet test DotnetCompat.csproj -p:UseMicrosoftTestingPlatformRunner=false
+
+# Node.js (mssql / tedious)
+cd tests/node-compat && pnpm install && node --test
+
+# Go (go-mssqldb)
+cd tests/go-compat && go test -v ./...
+
+# Differential Oracle vs Microsoft SQL Server 2022
+MSSQL_ORACLE_ADDR='127.0.0.1,11434' MSSQL_ORACLE_PASSWORD='OraclePass!2026' \
+  cargo test -p pockettsql-server --test differential_oracle -- --nocapture
+```

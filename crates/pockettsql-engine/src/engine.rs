@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use pockettsql_catalog::{Instance, SessionRuntimeInfo};
@@ -32,6 +32,7 @@ pub struct EngineMetrics {
     pub query_timeouts: AtomicU64,
     pub slow_queries: AtomicU64,
     pub slow_query_threshold_ms: AtomicU64,
+    pub work_mem_bytes: AtomicUsize,
     pub total_query_duration_us: AtomicU64,
     pub busy_retries: AtomicU64,
     pub bulk_rows_inserted: AtomicU64,
@@ -58,6 +59,7 @@ impl Default for EngineMetrics {
             query_timeouts: AtomicU64::new(0),
             slow_queries: AtomicU64::new(0),
             slow_query_threshold_ms: AtomicU64::new(500),
+            work_mem_bytes: AtomicUsize::new(64 * 1024 * 1024),
             total_query_duration_us: AtomicU64::new(0),
             busy_retries: AtomicU64::new(0),
             bulk_rows_inserted: AtomicU64::new(0),
@@ -491,6 +493,16 @@ impl Engine {
 
     pub fn metrics(&self) -> &Arc<EngineMetrics> {
         &self.metrics
+    }
+
+    pub fn set_work_mem_bytes(&self, bytes: usize) {
+        self.metrics
+            .work_mem_bytes
+            .store(bytes.max(4096), Ordering::Relaxed);
+    }
+
+    pub fn work_mem_bytes(&self) -> usize {
+        self.metrics.work_mem_bytes.load(Ordering::Relaxed)
     }
 
     pub fn parse_batches_cached(&self, sql: &str) -> Result<Arc<Vec<Batch>>, SqlError> {

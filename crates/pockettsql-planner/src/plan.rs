@@ -30,15 +30,38 @@ const PARALLEL_TUPLE_COST: f64 = 0.002;
 const PARALLEL_SCAN_MIN_ROWS: f64 = 4096.0;
 const EFFECTIVE_CACHE_SIZE_PAGES: f64 = 16_384.0;
 
-#[derive(Debug, Clone, Default)]
+const DEFAULT_WORK_MEM_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
 pub struct PlannerConfig {
     pub parallel_db_path: Option<PathBuf>,
     pub maxdop: usize,
     pub trancount: i32,
     pub force_for_showplan: bool,
+    pub work_mem_bytes: usize,
+}
+
+impl Default for PlannerConfig {
+    fn default() -> Self {
+        Self {
+            parallel_db_path: None,
+            maxdop: 0,
+            trancount: 0,
+            force_for_showplan: false,
+            work_mem_bytes: DEFAULT_WORK_MEM_BYTES,
+        }
+    }
 }
 
 impl PlannerConfig {
+    pub fn effective_work_mem_bytes(&self) -> usize {
+        if self.work_mem_bytes == 0 {
+            DEFAULT_WORK_MEM_BYTES
+        } else {
+            self.work_mem_bytes.max(4096)
+        }
+    }
+
     pub fn effective_workers(&self) -> usize {
         let cores = std::thread::available_parallelism()
             .map(|p| p.get())
@@ -145,6 +168,13 @@ impl RelScanSpec {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AggStage {
+    Full,
+    EagerPartial,
+    FinalCombine,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum AggFuncKind {
     CountStar,
@@ -152,6 +182,7 @@ pub enum AggFuncKind {
     CountDistinct(Expr),
     Sum(Expr),
     Avg(Expr),
+    CombineAvg { sum_expr: Expr, count_expr: Expr },
     Min(Expr),
     Max(Expr),
 }
@@ -221,6 +252,7 @@ pub enum PhysicalPlan {
         parallel: bool,
         workers: usize,
         push_minmax: bool,
+        probe_mcv: Vec<crate::key::SqlKey>,
         est_rows: f64,
         cost: Cost,
     },
@@ -244,8 +276,18 @@ pub enum PhysicalPlan {
         est_rows: f64,
         cost: Cost,
     },
+    Memoize {
+        child: Box<PhysicalPlan>,
+        cache_keys: Vec<Expr>,
+        inner_keys: Vec<String>,
+        max_entries: usize,
+        est_hit_ratio: f64,
+        est_rows: f64,
+        cost: Cost,
+    },
     ParallelHashAggregate {
         child: Box<PhysicalPlan>,
+        stage: AggStage,
         group_by: Vec<(Expr, RowColMeta)>,
         aggs: Vec<AggSpec>,
         having: Option<Expr>,
@@ -256,6 +298,15 @@ pub enum PhysicalPlan {
     Sort {
         child: Box<PhysicalPlan>,
         order_by: Vec<OrderByExpr>,
+        est_rows: f64,
+        cost: Cost,
+    },
+    IncrementalSort {
+        child: Box<PhysicalPlan>,
+        presorted_keys: usize,
+        order_by: Vec<OrderByExpr>,
+        limit: Option<usize>,
+        offset: usize,
         est_rows: f64,
         cost: Cost,
     },
@@ -298,8 +349,10 @@ impl PhysicalPlan {
             | PhysicalPlan::HashJoin { cost, .. }
             | PhysicalPlan::MergeJoin { cost, .. }
             | PhysicalPlan::NestedLoopJoin { cost, .. }
+            | PhysicalPlan::Memoize { cost, .. }
             | PhysicalPlan::ParallelHashAggregate { cost, .. }
             | PhysicalPlan::Sort { cost, .. }
+            | PhysicalPlan::IncrementalSort { cost, .. }
             | PhysicalPlan::TopNHeapSort { cost, .. }
             | PhysicalPlan::Limit { cost, .. }
             | PhysicalPlan::Distinct { cost, .. }
@@ -316,8 +369,10 @@ impl PhysicalPlan {
             | PhysicalPlan::HashJoin { est_rows, .. }
             | PhysicalPlan::MergeJoin { est_rows, .. }
             | PhysicalPlan::NestedLoopJoin { est_rows, .. }
+            | PhysicalPlan::Memoize { est_rows, .. }
             | PhysicalPlan::ParallelHashAggregate { est_rows, .. }
             | PhysicalPlan::Sort { est_rows, .. }
+            | PhysicalPlan::IncrementalSort { est_rows, .. }
             | PhysicalPlan::TopNHeapSort { est_rows, .. }
             | PhysicalPlan::Limit { est_rows, .. }
             | PhysicalPlan::Distinct { est_rows, .. }
@@ -356,7 +411,9 @@ impl PhysicalPlan {
                 })
                 .collect(),
             PhysicalPlan::Filter { child, .. }
+            | PhysicalPlan::Memoize { child, .. }
             | PhysicalPlan::Sort { child, .. }
+            | PhysicalPlan::IncrementalSort { child, .. }
             | PhysicalPlan::TopNHeapSort { child, .. }
             | PhysicalPlan::Limit { child, .. }
             | PhysicalPlan::Distinct { child, .. } => child.output_schema(),
@@ -427,6 +484,14 @@ fn pathkeys_satisfy(have: &[PathKey], need: &[PathKey]) -> bool {
     have.iter()
         .zip(need.iter())
         .all(|(h, n)| h.0 == n.0 && h.1 == n.1 && h.2 == n.2)
+}
+
+/// Returns the number of leading pathkeys matching `need`.
+fn pathkeys_prefix_len(have: &[PathKey], need: &[PathKey]) -> usize {
+    have.iter()
+        .zip(need.iter())
+        .take_while(|(h, n)| h.0 == n.0 && h.1 == n.1 && h.2 == n.2)
+        .count()
 }
 
 /// Keeps Pareto-optimal physical paths: cheapest unsorted path + cheapest per distinct pathkeys.
@@ -1712,10 +1777,18 @@ fn build_single_rel_paths(
                 },
             );
         } else if !rel.needed_cols.is_empty() && !pathkeys.is_empty() {
-            // Unfiltered ordered index scan (only useful when ORDER BY / MergeJoin needs pathkeys)
+            // Unfiltered ordered index scan (correlation-adjusted I/O cost matching PG 19 `cost_index`)
+            let corr = idx
+                .columns
+                .first()
+                .and_then(|c| rel.stats.column(c))
+                .map(|cs| cs.correlation)
+                .unwrap_or(if idx.is_primary_key { 1.0 } else { 0.0 });
+            let csq = (corr * corr).clamp(0.0, 1.0);
+            let eff_page_cost = RANDOM_PAGE_COST - (RANDOM_PAGE_COST - SEQ_PAGE_COST) * csq;
             let cost = Cost {
-                startup: RANDOM_PAGE_COST,
-                total: pages * RANDOM_PAGE_COST * 1.1 + total_rows * CPU_TUPLE_COST,
+                startup: eff_page_cost,
+                total: pages * eff_page_cost + total_rows * CPU_TUPLE_COST,
                 rows: est_rows,
             };
             add_path(
@@ -1922,6 +1995,25 @@ fn generate_join_candidates(
                 && matches!(left, PhysicalPlan::SeqScan { .. } | PhysicalPlan::ParallelSeqScan { .. }))
                 || (!build_right
                     && matches!(right, PhysicalPlan::SeqScan { .. } | PhysicalPlan::ParallelSeqScan { .. })));
+        let probe_mcv: Vec<crate::key::SqlKey> = if eq_pairs.len() == 1 {
+            let (probe_rel, probe_col) = if build_right {
+                (eq_pairs[0].0, &eq_pairs[0].1)
+            } else {
+                (eq_pairs[0].2, &eq_pairs[0].3)
+            };
+            find_col_stats(rels, probe_rel, probe_col)
+                .filter(|cs| cs.mcv.iter().map(|m| m.freq).sum::<f64>() >= 0.02)
+                .map(|cs| {
+                    cs.mcv
+                        .iter()
+                        .take(16)
+                        .map(|m| m.key.clone())
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         candidates.push(PhysicalPlan::HashJoin {
             left: Box::new(left.clone()),
             right: Box::new(right.clone()),
@@ -1933,6 +2025,7 @@ fn generate_join_candidates(
             parallel: par_probe,
             workers,
             push_minmax,
+            probe_mcv,
             est_rows,
             cost: Cost {
                 startup,
@@ -2060,7 +2153,7 @@ fn generate_join_candidates(
             left: Box::new(left.clone()),
             right: Box::new(right.clone()),
             join_type: join_op,
-            extra_preds: all_preds,
+            extra_preds: all_preds.clone(),
             inner_unique: right_unique,
             est_rows,
             cost: Cost {
@@ -2069,9 +2162,665 @@ fn generate_join_candidates(
                 rows: est_rows,
             },
         });
+
+        // PG 19 `Memoize` LRU cache node under NestedLoopJoin (`nodeMemoize.c`, incl. ANTI)
+        if allow_loop
+            && matches!(
+                join_op,
+                JoinOp::Inner | JoinOp::Left | JoinOp::Semi | JoinOp::Anti | JoinOp::AntiNullPad
+            )
+            && !eq_pairs.is_empty()
+            && l_rows >= 32.0
+            && let PhysicalPlan::SeqScan { rel: r_rel, .. }
+            | PhysicalPlan::IndexSeek { rel: r_rel, .. } = right
+            && right_cols.len() == eq_pairs.len()
+        {
+            let inner_has_idx = r_rel.indexes.iter().any(|idx| {
+                !idx.columns.is_empty()
+                    && right_cols.len() <= idx.columns.len()
+                    && right_cols
+                        .iter()
+                        .zip(idx.columns.iter())
+                        .all(|(rc_c, ic)| rc_c.eq_ignore_ascii_case(ic))
+            });
+            let (l_rel_idx, l_col_low, _, _) = &eq_pairs[0];
+            let l_catalog_ndv = rels
+                .get(*l_rel_idx)
+                .filter(|lr| lr.stats.from_catalog)
+                .and_then(|_| find_col_stats(rels, *l_rel_idx, l_col_low))
+                .map(|cs| (cs.ndv as f64).max(1.0));
+            if inner_has_idx && let Some(ndistinct) = l_catalog_ndv {
+                let est_hit_ratio = (1.0 - (ndistinct / l_rows)).clamp(0.0, 0.99);
+                if est_hit_ratio >= 0.25 {
+                    let max_entries = (cfg.effective_work_mem_bytes() / 256).clamp(64, 65_536);
+                    let miss_lookup = r_rows.log2().max(1.0) * RANDOM_PAGE_COST * 0.25 + CPU_TUPLE_COST;
+                    let memo_probe_cost = (1.0 - est_hit_ratio) * l_rows * miss_lookup
+                        + est_hit_ratio * l_rows * CPU_OPERATOR_COST * 1.5;
+                    let memo_total = lc.total + memo_probe_cost + est_rows * CPU_TUPLE_COST;
+                    let memo_child = PhysicalPlan::Memoize {
+                        child: Box::new(right.clone()),
+                        cache_keys: eq_exprs.iter().map(|(l, _)| l.clone()).collect(),
+                        inner_keys: right_cols.clone(),
+                        max_entries,
+                        est_hit_ratio,
+                        est_rows: rc.rows,
+                        cost: Cost {
+                            startup: 0.0,
+                            total: memo_probe_cost,
+                            rows: rc.rows,
+                        },
+                    };
+                    candidates.push(PhysicalPlan::NestedLoopJoin {
+                        left: Box::new(left.clone()),
+                        right: Box::new(memo_child),
+                        join_type: join_op,
+                        extra_preds: all_preds,
+                        inner_unique: right_unique,
+                        est_rows,
+                        cost: Cost {
+                            startup: lc.startup,
+                            total: memo_total,
+                            rows: est_rows,
+                        },
+                    });
+                }
+            }
+        }
     }
 
     candidates
+}
+
+/// PG 19 `geqo_main.c` #14: Deterministic greedy + seeded genetic left-deep join search for `n > 10`.
+fn geqo_join_search(
+    base_paths: &[Vec<PhysicalPlan>],
+    special_joins: &[SpecialJoinInfo],
+    all_inner_eq_pairs: &[(usize, String, usize, String)],
+    global_hint: Option<JoinHint>,
+    rels: &[RelScanSpec],
+    cfg: &PlannerConfig,
+) -> Option<Vec<PhysicalPlan>> {
+    let n = base_paths.len();
+    if n < 2 {
+        return base_paths.first().cloned();
+    }
+
+    let eval_perm = |perm: &[usize]| -> Option<Vec<PhysicalPlan>> {
+        let first = perm[0];
+        let mut remaining: Vec<usize> = perm[1..].to_vec();
+        let mut cur_mask = 1usize << first;
+        let mut current = base_paths[first].clone();
+
+        while !remaining.is_empty() {
+            let mut chosen_pos: Option<(usize, JoinOp, Option<usize>)> = None;
+            for (pos, &r) in remaining.iter().enumerate() {
+                if let Some((jop, sj_opt)) =
+                    join_is_legal_for_dp(cur_mask, 1usize << r, special_joins)
+                {
+                    let is_connected = if sj_opt.is_some() {
+                        true
+                    } else {
+                        let (_, pr) = mask_eq_keys(cur_mask, 1usize << r, all_inner_eq_pairs, rels);
+                        !pr.is_empty()
+                    };
+                    if is_connected {
+                        chosen_pos = Some((pos, jop, sj_opt));
+                        break;
+                    }
+                    if chosen_pos.is_none() {
+                        chosen_pos = Some((pos, jop, sj_opt));
+                    }
+                }
+            }
+            let (pos, legal_op, sj_opt) = chosen_pos?;
+            let r_idx = remaining.remove(pos);
+            let r_mask = 1usize << r_idx;
+            let (eq_exprs, eq_pairs, extra_p, eff_op, eff_hint) = match sj_opt {
+                Some(sji) => {
+                    let sj = &special_joins[sji];
+                    let (ex, pr) = mask_eq_keys(cur_mask, r_mask, &sj.eq_pairs, rels);
+                    (ex, pr, sj.extra_preds.as_slice(), legal_op, sj.hint.or(global_hint))
+                }
+                None => {
+                    let (ex, pr) = mask_eq_keys(cur_mask, r_mask, all_inner_eq_pairs, rels);
+                    let jop = if pr.is_empty() { JoinOp::Cross } else { JoinOp::Inner };
+                    (ex, pr, [].as_slice(), jop, global_hint)
+                }
+            };
+            let mut next_paths = Vec::new();
+            for lp in &current {
+                for rp in &base_paths[r_idx] {
+                    let est_rows =
+                        estimate_join_pair_rows(lp.est_rows(), rp.est_rows(), eff_op, &eq_pairs, rels);
+                    for cand in generate_join_candidates(
+                        lp,
+                        rp,
+                        eff_op,
+                        eff_hint,
+                        &eq_exprs,
+                        &eq_pairs,
+                        extra_p,
+                        est_rows,
+                        rels,
+                        cfg,
+                    ) {
+                        add_path(&mut next_paths, cand);
+                    }
+                }
+            }
+            if next_paths.is_empty() {
+                return None;
+            }
+            cur_mask |= r_mask;
+            current = next_paths;
+        }
+        Some(current)
+    };
+
+    let min_cost = |plans: &[PhysicalPlan]| -> f64 {
+        plans
+            .iter()
+            .map(|p| p.cost().total)
+            .fold(f64::INFINITY, f64::min)
+    };
+
+    let mut greedy_order = Vec::with_capacity(n);
+    let mut used = vec![false; n];
+    let mut start_rel = (0..n)
+        .min_by(|&a, &b| base_paths[a][0].cost().rows.total_cmp(&base_paths[b][0].cost().rows))
+        .unwrap_or(0);
+    if let Some((ra, _, _, _)) = all_inner_eq_pairs.first()
+        && base_paths[*ra][0].cost().rows < base_paths[start_rel][0].cost().rows * 2.0
+    {
+        start_rel = *ra;
+    }
+    greedy_order.push(start_rel);
+    used[start_rel] = true;
+    let mut g_mask = 1usize << start_rel;
+    let mut g_plans = base_paths[start_rel].clone();
+    while greedy_order.len() < n {
+        let mut best_step: Option<(usize, f64, Vec<PhysicalPlan>)> = None;
+        for (cand_r, r_used) in used.iter().enumerate() {
+            if *r_used {
+                continue;
+            }
+            let r_mask = 1usize << cand_r;
+            let Some((legal_op, sj_opt)) = join_is_legal_for_dp(g_mask, r_mask, special_joins)
+            else {
+                continue;
+            };
+            let (eq_exprs, eq_pairs, extra_p, eff_op, eff_hint) = match sj_opt {
+                Some(sji) => {
+                    let sj = &special_joins[sji];
+                    let (ex, pr) = mask_eq_keys(g_mask, r_mask, &sj.eq_pairs, rels);
+                    (ex, pr, sj.extra_preds.as_slice(), legal_op, sj.hint.or(global_hint))
+                }
+                None => {
+                    let (ex, pr) = mask_eq_keys(g_mask, r_mask, all_inner_eq_pairs, rels);
+                    let jop = if pr.is_empty() { JoinOp::Cross } else { JoinOp::Inner };
+                    (ex, pr, [].as_slice(), jop, global_hint)
+                }
+            };
+            let mut next_paths = Vec::new();
+            for lp in &g_plans {
+                for rp in &base_paths[cand_r] {
+                    let est_rows =
+                        estimate_join_pair_rows(lp.est_rows(), rp.est_rows(), eff_op, &eq_pairs, rels);
+                    for c in generate_join_candidates(
+                        lp, rp, eff_op, eff_hint, &eq_exprs, &eq_pairs, extra_p, est_rows, rels, cfg,
+                    ) {
+                        add_path(&mut next_paths, c);
+                    }
+                }
+            }
+            if !next_paths.is_empty() {
+                let c = min_cost(&next_paths)
+                    + if eq_pairs.is_empty() && sj_opt.is_none() {
+                        1e9
+                    } else {
+                        0.0
+                    };
+                if best_step.as_ref().is_none_or(|(_, bc, _)| c < *bc) {
+                    best_step = Some((cand_r, c, next_paths));
+                }
+            }
+        }
+        let (pick, _, np) = best_step?;
+        used[pick] = true;
+        g_mask |= 1usize << pick;
+        g_plans = np;
+        greedy_order.push(pick);
+    }
+
+    let mut best_cost = min_cost(&g_plans);
+    let mut best_plans = g_plans;
+    let mut pop: Vec<(Vec<usize>, f64)> = vec![(greedy_order, best_cost)];
+
+    let mut rng_state: u64 = 0x5EED_6E00_1900_0039;
+    let mut next_rand = || -> usize {
+        rng_state ^= rng_state << 13;
+        rng_state ^= rng_state >> 7;
+        rng_state ^= rng_state << 17;
+        rng_state as usize
+    };
+
+    for seed_idx in 1..10 {
+        let mut p: Vec<usize> = (0..n).collect();
+        if seed_idx == 1 {
+            p.reverse();
+        } else {
+            for k in (1..n).rev() {
+                let swap_idx = next_rand() % (k + 1);
+                p.swap(k, swap_idx);
+            }
+        }
+        if let Some(plans) = eval_perm(&p) {
+            let c = min_cost(&plans);
+            if c < best_cost {
+                best_cost = c;
+                best_plans = plans;
+            }
+            pop.push((p, c));
+        }
+    }
+
+    for _gen in 0..4 {
+        pop.sort_by(|a, b| a.1.total_cmp(&b.1));
+        pop.truncate(6);
+        let snap_len = pop.len();
+        if snap_len == 0 {
+            break;
+        }
+        for i in 0..snap_len {
+            let mut child = pop[i].0.clone();
+            if snap_len >= 2 && (next_rand() & 1) == 0 {
+                let p2 = &pop[next_rand() % snap_len.min(3)].0;
+                let a = next_rand() % n;
+                let b = (a + 1 + next_rand() % (n / 2).max(1)).min(n);
+                let slice: Vec<usize> = child[a..b].to_vec();
+                let mut rest = Vec::with_capacity(n);
+                for &x in p2 {
+                    if !slice.contains(&x) {
+                        rest.push(x);
+                    }
+                }
+                let mut merged = Vec::with_capacity(n);
+                merged.extend_from_slice(&rest[..a.min(rest.len())]);
+                merged.extend_from_slice(&slice);
+                merged.extend_from_slice(&rest[a.min(rest.len())..]);
+                child = merged;
+            } else if n >= 2 {
+                let x = next_rand() % n;
+                let y = next_rand() % n;
+                child.swap(x, y);
+            }
+            if let Some(plans) = eval_perm(&child) {
+                let c = min_cost(&plans);
+                if c < best_cost {
+                    best_cost = c;
+                    best_plans = plans;
+                }
+                pop.push((child, c));
+            }
+        }
+    }
+
+    Some(best_plans)
+}
+
+fn agg_expr_single_rel(expr: &Expr, rels: &[RelScanSpec]) -> Option<Option<usize>> {
+    let mut ref_sets = vec![HashSet::new(); rels.len()];
+    collect_all_expr_refs(expr, rels, &mut ref_sets);
+    let touched: Vec<usize> = ref_sets
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| !s.is_empty())
+        .map(|(i, _)| i)
+        .collect();
+    if touched.is_empty() {
+        Some(None)
+    } else if touched.len() == 1 {
+        Some(Some(touched[0]))
+    } else {
+        None
+    }
+}
+
+/// PG 19 `agg_pushdown` (`8e1185910`) #10: Eager partial aggregation before unique dimension joins.
+#[allow(clippy::too_many_arguments)]
+fn try_build_eager_agg_plan(
+    cheapest_base: &[PhysicalPlan],
+    rels: &[RelScanSpec],
+    all_inner_eq_pairs: &[(usize, String, usize, String)],
+    gb_pairs: &[(Expr, RowColMeta)],
+    aggs: &[AggSpec],
+    having: Option<&Expr>,
+    global_hint: Option<JoinHint>,
+    cfg: &PlannerConfig,
+) -> Option<PhysicalPlan> {
+    if rels.len() < 2 || gb_pairs.is_empty() || aggs.is_empty() {
+        return None;
+    }
+    let mut fact_idx_opt: Option<usize> = None;
+    for agg in aggs {
+        let e_opt = match &agg.kind {
+            AggFuncKind::CountStar => None,
+            AggFuncKind::CountExpr(e)
+            | AggFuncKind::Sum(e)
+            | AggFuncKind::Avg(e)
+            | AggFuncKind::Min(e)
+            | AggFuncKind::Max(e) => Some(e),
+            AggFuncKind::CountDistinct(_) | AggFuncKind::CombineAvg { .. } => return None,
+        };
+        if let Some(e) = e_opt
+            && let Some(ri) = agg_expr_single_rel(e, rels)?
+        {
+            match fact_idx_opt {
+                None => fact_idx_opt = Some(ri),
+                Some(prev) if prev != ri => return None,
+                _ => {}
+            }
+        }
+    }
+    let fact_idx = fact_idx_opt?;
+    let fact_rel = &rels[fact_idx];
+
+    type EagerDimStep = (usize, Vec<(Expr, Expr)>, Vec<(usize, String, usize, String)>);
+    let mut dim_order: Vec<EagerDimStep> = Vec::with_capacity(rels.len() - 1);
+    let mut cur_mask = 1usize << fact_idx;
+    let mut joined = vec![false; rels.len()];
+    joined[fact_idx] = true;
+    while dim_order.len() + 1 < rels.len() {
+        let mut next_dim = None;
+        for (d_idx, d_rel) in rels.iter().enumerate() {
+            if joined[d_idx] {
+                continue;
+            }
+            let (eq_exprs, eq_pairs) =
+                mask_eq_keys(cur_mask, 1usize << d_idx, all_inner_eq_pairs, rels);
+            if eq_pairs.is_empty() {
+                continue;
+            }
+            let dim_cols: Vec<String> = eq_pairs.iter().map(|(_, _, _, dc)| dc.clone()).collect();
+            if !rel_is_unique_on_cols(d_rel, &dim_cols) {
+                return None;
+            }
+            next_dim = Some((d_idx, eq_exprs, eq_pairs));
+            break;
+        }
+        let (d_idx, eq_exprs, eq_pairs) = next_dim?;
+        joined[d_idx] = true;
+        cur_mask |= 1usize << d_idx;
+        dim_order.push((d_idx, eq_exprs, eq_pairs));
+    }
+
+    let fact_schema = fact_rel.row_schema();
+    let mut partial_gb: Vec<(Expr, RowColMeta)> = Vec::new();
+    let mut seen_fact_cols: HashSet<String> = HashSet::new();
+    let push_fact_gb_col = |col_low: &str,
+                            out: &mut Vec<(Expr, RowColMeta)>,
+                            seen: &mut HashSet<String>|
+     -> Option<()> {
+        if !seen.insert(col_low.to_string()) {
+            return Some(());
+        }
+        let meta = fact_schema
+            .iter()
+            .find(|m| m.col_lower == col_low)?
+            .clone();
+        out.push((
+            Expr::CompoundIdent(vec![fact_rel.alias_lower.clone(), col_low.to_string()]),
+            meta,
+        ));
+        Some(())
+    };
+
+    for (_, _, eq_pairs) in &dim_order {
+        for (la, lc, _, _) in eq_pairs {
+            if *la == fact_idx {
+                push_fact_gb_col(lc, &mut partial_gb, &mut seen_fact_cols)?;
+            }
+        }
+    }
+    for (gb_e, _) in gb_pairs {
+        let mut ref_sets = vec![HashSet::new(); rels.len()];
+        collect_all_expr_refs(gb_e, rels, &mut ref_sets);
+        if !ref_sets[fact_idx].is_empty() {
+            if let Some((_, c)) = extract_col_ref(gb_e) {
+                push_fact_gb_col(&c.to_ascii_lowercase(), &mut partial_gb, &mut seen_fact_cols)?;
+            } else {
+                return None;
+            }
+        }
+    }
+    if partial_gb.is_empty() {
+        return None;
+    }
+
+    let fact_base = cheapest_base.get(fact_idx)?.clone();
+    let fact_rows = fact_base.est_rows().max(1.0);
+    let mut est_partial_ndv = 1.0_f64;
+    for col in &seen_fact_cols {
+        let col_ndv = fact_rel
+            .stats
+            .column(col)
+            .map(|cs| (cs.ndv as f64).max(1.0))
+            .unwrap_or(fact_rows * 0.1);
+        est_partial_ndv *= col_ndv.clamp(1.0, fact_rows);
+    }
+    let est_partial_groups = est_partial_ndv.clamp(1.0, fact_rows);
+    if est_partial_groups >= fact_rows * 0.5 {
+        return None;
+    }
+
+    let mut partial_aggs: Vec<AggSpec> = Vec::with_capacity(aggs.len() + 2);
+    let mut final_aggs: Vec<AggSpec> = Vec::with_capacity(aggs.len());
+    for (i, agg) in aggs.iter().enumerate() {
+        match &agg.kind {
+            AggFuncKind::CountStar => {
+                let pkey = format!("__ea_{i}");
+                partial_aggs.push(AggSpec {
+                    key: pkey.clone(),
+                    kind: AggFuncKind::CountStar,
+                    sql_type: SqlType::BigInt,
+                    nullable: false,
+                });
+                final_aggs.push(AggSpec {
+                    key: agg.key.clone(),
+                    kind: AggFuncKind::Sum(Expr::Ident(pkey)),
+                    sql_type: agg.sql_type.clone(),
+                    nullable: agg.nullable,
+                });
+            }
+            AggFuncKind::CountExpr(e) => {
+                let pkey = format!("__ea_{i}");
+                partial_aggs.push(AggSpec {
+                    key: pkey.clone(),
+                    kind: AggFuncKind::CountExpr(e.clone()),
+                    sql_type: SqlType::BigInt,
+                    nullable: false,
+                });
+                final_aggs.push(AggSpec {
+                    key: agg.key.clone(),
+                    kind: AggFuncKind::Sum(Expr::Ident(pkey)),
+                    sql_type: agg.sql_type.clone(),
+                    nullable: agg.nullable,
+                });
+            }
+            AggFuncKind::Sum(e) => {
+                let pkey = format!("__ea_{i}");
+                partial_aggs.push(AggSpec {
+                    key: pkey.clone(),
+                    kind: AggFuncKind::Sum(e.clone()),
+                    sql_type: agg.sql_type.clone(),
+                    nullable: agg.nullable,
+                });
+                final_aggs.push(AggSpec {
+                    key: agg.key.clone(),
+                    kind: AggFuncKind::Sum(Expr::Ident(pkey)),
+                    sql_type: agg.sql_type.clone(),
+                    nullable: agg.nullable,
+                });
+            }
+            AggFuncKind::Min(e) => {
+                let pkey = format!("__ea_{i}");
+                partial_aggs.push(AggSpec {
+                    key: pkey.clone(),
+                    kind: AggFuncKind::Min(e.clone()),
+                    sql_type: agg.sql_type.clone(),
+                    nullable: agg.nullable,
+                });
+                final_aggs.push(AggSpec {
+                    key: agg.key.clone(),
+                    kind: AggFuncKind::Min(Expr::Ident(pkey)),
+                    sql_type: agg.sql_type.clone(),
+                    nullable: agg.nullable,
+                });
+            }
+            AggFuncKind::Max(e) => {
+                let pkey = format!("__ea_{i}");
+                partial_aggs.push(AggSpec {
+                    key: pkey.clone(),
+                    kind: AggFuncKind::Max(e.clone()),
+                    sql_type: agg.sql_type.clone(),
+                    nullable: agg.nullable,
+                });
+                final_aggs.push(AggSpec {
+                    key: agg.key.clone(),
+                    kind: AggFuncKind::Max(Expr::Ident(pkey)),
+                    sql_type: agg.sql_type.clone(),
+                    nullable: agg.nullable,
+                });
+            }
+            AggFuncKind::Avg(e) => {
+                let skey = format!("__ea_{i}_sum");
+                let ckey = format!("__ea_{i}_cnt");
+                let sum_ty = if agg.sql_type.is_integer() {
+                    SqlType::BigInt
+                } else {
+                    SqlType::Float
+                };
+                partial_aggs.push(AggSpec {
+                    key: skey.clone(),
+                    kind: AggFuncKind::Sum(e.clone()),
+                    sql_type: sum_ty,
+                    nullable: true,
+                });
+                partial_aggs.push(AggSpec {
+                    key: ckey.clone(),
+                    kind: AggFuncKind::CountExpr(e.clone()),
+                    sql_type: SqlType::BigInt,
+                    nullable: false,
+                });
+                final_aggs.push(AggSpec {
+                    key: agg.key.clone(),
+                    kind: AggFuncKind::CombineAvg {
+                        sum_expr: Expr::Ident(skey),
+                        count_expr: Expr::Ident(ckey),
+                    },
+                    sql_type: agg.sql_type.clone(),
+                    nullable: agg.nullable,
+                });
+            }
+            AggFuncKind::CountDistinct(_) | AggFuncKind::CombineAvg { .. } => return None,
+        }
+    }
+
+    let workers = cfg.effective_workers();
+    let p_workers = if workers > 1 && fact_rows >= 2048.0 && cfg.maxdop != 1 {
+        workers
+    } else {
+        1
+    };
+    let fc = fact_base.cost();
+    let p_startup = fc.total + fact_rows * CPU_OPERATOR_COST * 2.0 / (p_workers as f64);
+    let mut plan = PhysicalPlan::ParallelHashAggregate {
+        child: Box::new(fact_base),
+        stage: AggStage::EagerPartial,
+        group_by: partial_gb,
+        aggs: partial_aggs,
+        having: None,
+        workers: p_workers,
+        est_rows: est_partial_groups,
+        cost: Cost {
+            startup: p_startup,
+            total: p_startup + est_partial_groups * CPU_TUPLE_COST,
+            rows: est_partial_groups,
+        },
+    };
+
+    for (d_idx, eq_exprs, _eq_pairs) in dim_order {
+        let dim_plan = cheapest_base.get(d_idx)?.clone();
+        let lc = plan.cost();
+        let rc = dim_plan.cost();
+        let est_j = plan.est_rows();
+        let allow_hash = global_hint.is_none() || global_hint == Some(JoinHint::Hash);
+        if allow_hash {
+            let startup = rc.total + rc.rows * CPU_OPERATOR_COST * 2.0;
+            let total = startup + lc.total + lc.rows * CPU_TUPLE_COST + est_j * CPU_TUPLE_COST;
+            plan = PhysicalPlan::HashJoin {
+                left: Box::new(plan),
+                right: Box::new(dim_plan),
+                join_type: JoinOp::Inner,
+                eq_keys: eq_exprs,
+                extra_preds: Vec::new(),
+                build_right: true,
+                inner_unique: true,
+                parallel: false,
+                workers: 1,
+                push_minmax: false,
+                probe_mcv: Vec::new(),
+                est_rows: est_j,
+                cost: Cost {
+                    startup,
+                    total,
+                    rows: est_j,
+                },
+            };
+        } else {
+            let mut preds = Vec::with_capacity(eq_exprs.len());
+            for (le, re) in eq_exprs {
+                preds.push(Expr::BinaryOp {
+                    op: BinaryOp::Eq,
+                    left: Box::new(le),
+                    right: Box::new(re),
+                });
+            }
+            let total = lc.total + rc.total + lc.rows * rc.rows * CPU_OPERATOR_COST * 0.55;
+            plan = PhysicalPlan::NestedLoopJoin {
+                left: Box::new(plan),
+                right: Box::new(dim_plan),
+                join_type: JoinOp::Inner,
+                extra_preds: preds,
+                inner_unique: true,
+                est_rows: est_j,
+                cost: Cost {
+                    startup: lc.startup + rc.startup,
+                    total,
+                    rows: est_j,
+                },
+            };
+        }
+    }
+
+    let final_in = plan.est_rows().max(1.0);
+    let final_groups = (final_in * 0.5).clamp(1.0, final_in);
+    let jc = plan.cost();
+    let f_startup = jc.total + final_in * CPU_OPERATOR_COST * 2.0;
+    Some(PhysicalPlan::ParallelHashAggregate {
+        child: Box::new(plan),
+        stage: AggStage::FinalCombine,
+        group_by: gb_pairs.to_vec(),
+        aggs: final_aggs,
+        having: having.cloned(),
+        workers: 1,
+        est_rows: final_groups,
+        cost: Cost {
+            startup: f_startup,
+            total: f_startup + final_groups * CPU_TUPLE_COST,
+            rows: final_groups,
+        },
+    })
 }
 
 fn expand_select_items(
@@ -3823,7 +4572,7 @@ fn build_plan_internal(
                             | AggFuncKind::Max(e) => {
                                 *e = rebind_alias_lower_in_expr(e, &r_alias, &l_alias);
                             }
-                            AggFuncKind::CountStar => {}
+                            AggFuncKind::CountStar | AggFuncKind::CombineAvg { .. } => {}
                         }
                     }
                     for (oji, conjs) in raw_join_ons.iter_mut().enumerate() {
@@ -3929,7 +4678,7 @@ fn build_plan_internal(
             | AggFuncKind::Avg(e)
             | AggFuncKind::Min(e)
             | AggFuncKind::Max(e) => collect_all_expr_refs(e, &rels, &mut referenced_cols),
-            AggFuncKind::CountStar => {}
+            AggFuncKind::CountStar | AggFuncKind::CombineAvg { .. } => {}
         }
     }
 
@@ -4258,9 +5007,13 @@ fn build_plan_internal(
     for r in &rels {
         base_paths.push(build_single_rel_paths(r, vars, cfg));
     }
+    let cheapest_base: Vec<PhysicalPlan> = base_paths.iter().map(|v| v[0].clone()).collect();
+    let global_hint = sel
+        .query_hints
+        .join_hint
+        .or_else(|| join_edges.iter().find_map(|e| e.hint));
 
-    // PG 19 Join Search: unified bitmask DP over ALL queries with n <= 10 && !force_order
-    // (enforcing PG outer-join identities via `join_is_legal_for_dp`).
+    // PG 19 Join Search: unified bitmask DP for n <= 10, deterministic greedy + GEQO for n > 10
     let root_paths: Vec<PhysicalPlan> = if n == 1 {
         base_paths.remove(0)
     } else if !sel.query_hints.force_order && n <= 10 {
@@ -4268,10 +5021,6 @@ fn build_plan_internal(
         for (i, p) in base_paths.into_iter().enumerate() {
             dp.insert(1usize << i, p);
         }
-        let global_hint = sel
-            .query_hints
-            .join_hint
-            .or_else(|| join_edges.iter().find_map(|e| e.hint));
 
         for level in 2..=n {
             for mask in 1usize..(1usize << n) {
@@ -4351,8 +5100,17 @@ fn build_plan_internal(
             }
         }
         dp.remove(&((1usize << n) - 1))?
+    } else if !sel.query_hints.force_order {
+        geqo_join_search(
+            &base_paths,
+            &special_joins,
+            &all_inner_eq_pairs,
+            global_hint,
+            &rels,
+            cfg,
+        )?
     } else {
-        // Left-deep ordered plan preserving FORCE ORDER or n > 10
+        // Left-deep ordered plan preserving FORCE ORDER
         let mut current = base_paths[0].clone();
         let mut cur_mask = 1usize;
         for edge in &join_edges {
@@ -4424,26 +5182,28 @@ fn build_plan_internal(
     let mut best_plan = root_paths
         .into_iter()
         .min_by(|a, b| {
-            let ca = a.cost().total
-                + if can_elide_with_pk && !pathkeys_satisfy(a.pathkeys(), &desired_pk) {
-                    let r = a.est_rows().max(1.0);
-                    r * r.log2().max(1.0) * CPU_OPERATOR_COST * 2.0
+            let extra_sort_cost = |p: &PhysicalPlan| -> f64 {
+                if !can_elide_with_pk || pathkeys_satisfy(p.pathkeys(), &desired_pk) {
+                    return 0.0;
+                }
+                let r = p.est_rows().max(1.0);
+                let pref = pathkeys_prefix_len(p.pathkeys(), &desired_pk);
+                if pref > 0 && pref < desired_pk.len() {
+                    let grp_sz = (r / 16.0).max(2.0);
+                    r * grp_sz.log2().max(1.0) * CPU_OPERATOR_COST * 1.5
                 } else {
-                    0.0
-                };
-            let cb = b.cost().total
-                + if can_elide_with_pk && !pathkeys_satisfy(b.pathkeys(), &desired_pk) {
-                    let r = b.est_rows().max(1.0);
                     r * r.log2().max(1.0) * CPU_OPERATOR_COST * 2.0
-                } else {
-                    0.0
-                };
+                }
+            };
+            let ca = a.cost().total + extra_sort_cost(a);
+            let cb = b.cost().total + extra_sort_cost(b);
             ca.total_cmp(&cb)
         })?;
 
     // Apply any residual cross-table filters (outside ON/equijoin)
     let mut all_residual = residual_where_multi;
     all_residual.extend(all_inner_extra_preds);
+    let has_residual_preds = !all_residual.is_empty();
     if !all_residual.is_empty()
         && let Some(pred) = combine_conjuncts(all_residual)
     {
@@ -4461,12 +5221,10 @@ fn build_plan_internal(
         };
     }
 
-    // Aggregate stage (2-phase ParallelHashAggregate when rows >= threshold)
+    // Aggregate stage (2-phase ParallelHashAggregate, competing with Eager Aggregation for star joins)
     if has_agg {
-        let mut gb_pairs: Vec<(Expr, RowColMeta)> =
+        let gb_pairs: Vec<(Expr, RowColMeta)> =
             group_by_can.into_iter().zip(group_by_metas).collect();
-        // Also deduplicate group_by_metas if identical
-        let _ = &mut gb_pairs;
         let in_rows = best_plan.est_rows().max(1.0);
         let est_groups = if gb_pairs.is_empty() {
             1.0
@@ -4481,11 +5239,12 @@ fn build_plan_internal(
         };
         let c = best_plan.cost();
         let startup = c.total + in_rows * CPU_OPERATOR_COST * 2.0 / (agg_workers as f64);
-        best_plan = PhysicalPlan::ParallelHashAggregate {
+        let full_agg = PhysicalPlan::ParallelHashAggregate {
             child: Box::new(best_plan),
-            group_by: gb_pairs,
-            aggs,
-            having: having_can,
+            stage: AggStage::Full,
+            group_by: gb_pairs.clone(),
+            aggs: aggs.clone(),
+            having: having_can.clone(),
             workers: agg_workers,
             est_rows: est_groups,
             cost: Cost {
@@ -4493,6 +5252,28 @@ fn build_plan_internal(
                 total: startup + est_groups * CPU_TUPLE_COST,
                 rows: est_groups,
             },
+        };
+        let eager_opt = if !has_residual_preds
+            && special_joins.is_empty()
+            && rels.len() >= 2
+            && !sel.query_hints.force_order
+        {
+            try_build_eager_agg_plan(
+                &cheapest_base,
+                &rels,
+                &all_inner_eq_pairs,
+                &gb_pairs,
+                &aggs,
+                having_can.as_ref(),
+                global_hint,
+                cfg,
+            )
+        } else {
+            None
+        };
+        best_plan = match eager_opt {
+            Some(ep) if ep.cost().total < full_agg.cost().total => ep,
+            _ => full_agg,
         };
     }
 
@@ -4598,12 +5379,34 @@ fn build_plan_internal(
             };
         }
     } else {
-        // Non-distinct: Sort / TopNHeapSort (or elide!) before Project so ORDER BY can reference any table column
+        // Non-distinct: Sort / IncrementalSort / TopNHeapSort (or elide!) before Project
         let sort_already_satisfied = can_elide_with_pk && pathkeys_satisfy(best_plan.pathkeys(), &desired_pk);
+        let presorted_prefix = if can_elide_with_pk {
+            pathkeys_prefix_len(best_plan.pathkeys(), &desired_pk)
+        } else {
+            0
+        };
         if !order_by_can.is_empty() && !sort_already_satisfied {
             let c = best_plan.cost();
             let r = best_plan.est_rows().max(1.0);
-            if let Some(lim) = eff_limit {
+            if presorted_prefix > 0 && presorted_prefix < order_by_can.len() {
+                let out_rows = eff_limit.map(|l| (l as f64).min(r)).unwrap_or(r);
+                let grp_sz = (r / 16.0).max(2.0);
+                let inc_c = r * grp_sz.log2().max(1.0) * CPU_OPERATOR_COST * 1.5;
+                best_plan = PhysicalPlan::IncrementalSort {
+                    child: Box::new(best_plan),
+                    presorted_keys: presorted_prefix,
+                    order_by: order_by_can,
+                    limit: eff_limit,
+                    offset: offset_val,
+                    est_rows: out_rows,
+                    cost: Cost {
+                        startup: c.startup + grp_sz.log2().max(1.0) * CPU_OPERATOR_COST,
+                        total: c.total + inc_c + out_rows * CPU_TUPLE_COST,
+                        rows: out_rows,
+                    },
+                };
+            } else if let Some(lim) = eff_limit {
                 let k = (lim + offset_val).max(2) as f64;
                 let out_rows = (lim as f64).min(r);
                 let sort_c = r * k.log2() * CPU_OPERATOR_COST;
@@ -4825,17 +5628,40 @@ fn format_node_text(plan: &PhysicalPlan, depth: usize, out: &mut Vec<String>) {
             format_node_text(left, depth + 1, out);
             format_node_text(right, depth + 1, out);
         }
+        PhysicalPlan::Memoize {
+            child,
+            inner_keys,
+            max_entries,
+            est_hit_ratio,
+            est_rows,
+            cost,
+            ..
+        } => {
+            out.push(format!(
+                "{prefix}Memoize(keys=[{}], max_entries={max_entries}, HitRatio={:.0}%, EstRows={est_rows:.0}, Cost={:.2})",
+                inner_keys.join(", "),
+                est_hit_ratio * 100.0,
+                cost.total
+            ));
+            format_node_text(child, depth + 1, out);
+        }
         PhysicalPlan::ParallelHashAggregate {
             child,
+            stage,
             workers,
             est_rows,
             cost,
             ..
         } => {
+            let stage_tag = match stage {
+                AggStage::Full => "Aggregate",
+                AggStage::EagerPartial => "Eager Partial Aggregate",
+                AggStage::FinalCombine => "Final Combine Aggregate",
+            };
             let op_name = if *workers > 1 {
-                format!("Parallel Hash Match(Aggregate, Workers={workers}")
+                format!("Parallel Hash Match({stage_tag}, Workers={workers}")
             } else {
-                "Hash Match(Aggregate".to_string()
+                format!("Hash Match({stage_tag}")
             };
             out.push(format!(
                 "{prefix}{op_name}, EstRows={est_rows:.0}, Cost={:.2})",
@@ -4851,6 +5677,21 @@ fn format_node_text(plan: &PhysicalPlan, depth: usize, out: &mut Vec<String>) {
         } => {
             out.push(format!(
                 "{prefix}Sort(EstRows={est_rows:.0}, Cost={:.2})",
+                cost.total
+            ));
+            format_node_text(child, depth + 1, out);
+        }
+        PhysicalPlan::IncrementalSort {
+            child,
+            presorted_keys,
+            limit,
+            est_rows,
+            cost,
+            ..
+        } => {
+            let top_tag = limit.map(|l| format!(", TOP {l}")).unwrap_or_default();
+            out.push(format!(
+                "{prefix}Incremental Sort(presorted={presorted_keys}{top_tag}, EstRows={est_rows:.0}, Cost={:.2})",
                 cost.total
             ));
             format_node_text(child, depth + 1, out);
@@ -4956,15 +5797,24 @@ fn format_node_xml(plan: &PhysicalPlan, next_id: &mut usize, out: &mut String) {
             join_type,
             ..
         } => ("Nested Loops", join_type.as_str(), 0, vec![left, right]),
+        PhysicalPlan::Memoize { child, .. } => ("Memoize", "Cache", 0, vec![child]),
         PhysicalPlan::ParallelHashAggregate {
-            child, workers, ..
+            child,
+            stage,
+            workers,
+            ..
         } => (
             "Hash Match",
-            "Aggregate",
+            match stage {
+                AggStage::Full => "Aggregate",
+                AggStage::EagerPartial => "Partial Aggregate",
+                AggStage::FinalCombine => "Final Aggregate",
+            },
             u8::from(*workers > 1),
             vec![child],
         ),
         PhysicalPlan::Sort { child, .. } => ("Sort", "Sort", 0, vec![child]),
+        PhysicalPlan::IncrementalSort { child, .. } => ("Incremental Sort", "Incremental Sort", 0, vec![child]),
         PhysicalPlan::TopNHeapSort { child, .. } => ("Sort", "TopN Sort", 0, vec![child]),
         PhysicalPlan::Limit { child, .. } => ("Top", "Top", 0, vec![child]),
         PhysicalPlan::Distinct { child, .. } => ("Hash Match", "Distinct Sort", 0, vec![child]),

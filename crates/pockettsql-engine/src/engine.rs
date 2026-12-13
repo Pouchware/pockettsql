@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use pockettsql_catalog::{Instance, SessionRuntimeInfo};
-use pockettsql_parser::{Batch, InsertSource, SetExpr, Stmt, TableFactor, parse_batches};
+use pockettsql_parser::{Batch, SetExpr, Stmt, TableFactor, parse_batches};
 use pockettsql_types::SqlError;
 use parking_lot::{Mutex, RwLock};
 use rusqlite::OptionalExtension;
@@ -442,9 +442,6 @@ pub(crate) fn build_parsed_batch_entry(batches: Vec<Batch>) -> ParsedBatchEntry 
                                 })
                     )
             }
-            Stmt::Insert(ins) => matches!(ins.source, InsertSource::Values(_)),
-            Stmt::Update(u) => u.ctes.is_empty(),
-            Stmt::Delete(d) => d.ctes.is_empty(),
             _ => false,
         }
     } else {

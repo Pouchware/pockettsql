@@ -516,8 +516,18 @@ impl Session {
     }
 
     pub fn reset_connection(&mut self, skip_tran: bool) -> Result<Option<(String, String)>, SqlError> {
-        if !skip_tran && self.trancount > 0 {
-            let _ = self.rollback_tx(None);
+        if !skip_tran {
+            if self.trancount > 0 {
+                let _ = self.rollback_tx(None);
+            }
+            if self.tx_sqlite_active || !self.conn.is_autocommit() {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                self.tx_sqlite_active = false;
+            }
+            self.instance
+                .app_locks
+                .release_all_for_owner(LockOwner::Transaction(self.session_id));
+            self.instance.lock_manager.release_all(self.session_id);
         }
         let temp_keys: Vec<String> = self.temp_tables.keys().cloned().collect();
         for k in temp_keys {
@@ -929,7 +939,7 @@ impl Session {
                 return Err(e);
             }
             if self.tx_sqlite_active {
-                retry_busy(|| self.conn.execute_batch("COMMIT"))
+                retry_busy_cancellable(&self.cancel_flag, || self.conn.execute_batch("COMMIT"))
                     .map_err(|e| self.map_sqlite_err(e))?;
                 self.tx_sqlite_active = false;
             }
@@ -6994,8 +7004,9 @@ impl SessionVarsView for Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        if self.trancount > 0 {
+        if self.trancount > 0 || self.tx_sqlite_active || !self.conn.is_autocommit() {
             let _ = self.conn.execute_batch("ROLLBACK");
+            self.tx_sqlite_active = false;
         }
         self.instance
             .app_locks
@@ -7219,8 +7230,10 @@ impl Session {
             return Ok(());
         }
         let ops = std::mem::take(&mut self.tx_staged_ops);
-        retry_busy(|| self.conn.execute_batch("BEGIN IMMEDIATE;"))
-            .map_err(|e| self.map_sqlite_err(e))?;
+        if let Err(e) = retry_busy_cancellable(&self.cancel_flag, || self.conn.execute_batch("BEGIN IMMEDIATE;")) {
+            self.tx_staged_ops = ops;
+            return Err(self.map_sqlite_err(e));
+        }
         self.tx_sqlite_active = true;
         for op in ops {
             match op {
@@ -7234,7 +7247,7 @@ impl Session {
                     self.conn
                         .execute_batch("SAVEPOINT __stage_step")
                         .map_err(|e| self.map_sqlite_err(e))?;
-                    let res = retry_busy(|| {
+                    let res = retry_busy_cancellable(&self.cancel_flag, || {
                         self.conn
                             .execute(&w.bound.sql, rusqlite::params_from_iter(w.params.iter()))
                     });
@@ -8296,6 +8309,7 @@ fn retry_busy<T, F>(mut op: F) -> Result<T, rusqlite::Error>
 where
     F: FnMut() -> Result<T, rusqlite::Error>,
 {
+    let started = std::time::Instant::now();
     let mut attempt = 0u32;
     loop {
         match op() {
@@ -8303,10 +8317,41 @@ where
             Err(rusqlite::Error::SqliteFailure(f, _))
                 if (f.code == rusqlite::ErrorCode::DatabaseBusy
                     || f.code == rusqlite::ErrorCode::DatabaseLocked)
-                    && attempt < 10 =>
+                    && attempt < 4
+                    && started.elapsed() < std::time::Duration::from_secs(10) =>
             {
                 attempt += 1;
-                std::thread::sleep(std::time::Duration::from_millis(5 * attempt as u64));
+                std::thread::sleep(std::time::Duration::from_millis((5 * attempt as u64).min(50)));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn retry_busy_cancellable<T, F>(cancel_flag: &AtomicBool, mut op: F) -> Result<T, rusqlite::Error>
+where
+    F: FnMut() -> Result<T, rusqlite::Error>,
+{
+    let started = std::time::Instant::now();
+    let mut attempt = 0u32;
+    loop {
+        if cancel_flag.load(Ordering::Acquire) {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_INTERRUPT),
+                Some("interrupted".to_string()),
+            ));
+        }
+        match op() {
+            Ok(v) => return Ok(v),
+            Err(rusqlite::Error::SqliteFailure(f, _))
+                if (f.code == rusqlite::ErrorCode::DatabaseBusy
+                    || f.code == rusqlite::ErrorCode::DatabaseLocked)
+                    && attempt < 4
+                    && started.elapsed() < std::time::Duration::from_secs(10)
+                    && !cancel_flag.load(Ordering::Acquire) =>
+            {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis((5 * attempt as u64).min(50)));
             }
             Err(e) => return Err(e),
         }

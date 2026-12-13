@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
 use pockettsql_engine::{Engine, Session};
-use pockettsql_types::ExecOutput;
+use pockettsql_types::{ExecOutput, SqlError};
 use parking_lot::Mutex;
 use rustls::ServerConfig;
 use tokio::net::TcpStream;
@@ -492,14 +492,25 @@ pub async fn handle_connection_with_limits(
             match validate_fedauth_jwt_async(tok, limits.fedauth.as_deref(), &req.username).await {
                 Ok(jwt_user) => {
                     fedauth_used = true;
-                    engine.open_session(db_req, &jwt_user)
+                    let eng = Arc::clone(&engine);
+                    let db_owned = db_req.to_string();
+                    tokio::task::spawn_blocking(move || eng.open_session(&db_owned, &jwt_user))
+                        .await
+                        .unwrap_or_else(|e| Err(SqlError::internal(format!("login task failed: {e}"))))
                 }
                 Err(e) => Err(e),
             }
         } else {
-            engine
-                .verify_login(&req.username, &req.password)
-                .and_then(|_| engine.open_session(db_req, &req.username))
+            let eng = Arc::clone(&engine);
+            let db_owned = db_req.to_string();
+            let user_owned = req.username.clone();
+            let pass_owned = req.password.clone();
+            tokio::task::spawn_blocking(move || {
+                eng.verify_login(&user_owned, &pass_owned)
+                    .and_then(|_| eng.open_session(&db_owned, &user_owned))
+            })
+            .await
+            .unwrap_or_else(|e| Err(SqlError::internal(format!("login task failed: {e}"))))
         };
         let session = match auth_res {
             Ok(s) => {
@@ -844,7 +855,26 @@ pub async fn handle_connection_with_limits(
                     None => break,
                 };
             }
-            PacketType::TransactionManager | PacketType::Attention => {
+            PacketType::TransactionManager => {
+                session = match run_interruptible_direct(
+                    session,
+                    &mut stream,
+                    &mut read_buf,
+                    max_msg_bytes,
+                    max_packet_size,
+                    limits.query_timeout,
+                    &metrics_ref,
+                    client_ce,
+                    &mut pkt_scratch,
+                    move |s| execute_tds_request_outcome(s, pkt_type, pkt_status, payload, client_ce, max_body),
+                )
+                .await?
+                {
+                    Some(next_sess) => next_sess,
+                    None => break,
+                };
+            }
+            PacketType::Attention => {
                 let resp = execute_tds_request(&mut session, pkt_type, pkt_status, payload, client_ce, max_body);
                 write_tds_message_buf(
                     &mut stream,
@@ -1120,6 +1150,12 @@ fn execute_tds_request(
             }
         },
         PacketType::TransactionManager => {
+            if (pkt_status & 0x18) != 0 {
+                encode_envchange_bytes(&mut resp, 18, &[], &[]);
+                if let Ok(Some((old_db, new_db))) = s.reset_connection((pkt_status & 0x10) != 0) {
+                    encode_envchange_str(&mut resp, 1, &new_db, &old_db);
+                }
+            }
             let body = skip_all_headers(&payload);
             if body.len() >= 2 {
                 let req_type = u16::from_le_bytes([body[0], body[1]]);

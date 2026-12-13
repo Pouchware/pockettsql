@@ -1253,6 +1253,31 @@ fn lower_function_call(
                 be.sql_type = return_type.clone();
                 return Ok(be);
             }
+            let mut sql_args = Vec::with_capacity(cf.params.len() + 2);
+            let s_idx = ctx.push_param(SqlValue::String(m.schema_name.clone()));
+            let n_idx = ctx.push_param(SqlValue::String(m.name.clone()));
+            sql_args.push(format!("?{s_idx}"));
+            sql_args.push(format!("?{n_idx}"));
+            for (i, p) in cf.params.iter().enumerate() {
+                let explicit = args.get(i).and_then(|a| match a {
+                    FunctionArg::Expr(Expr::Default) => None,
+                    FunctionArg::Expr(Expr::Ident(s)) if s.eq_ignore_ascii_case("DEFAULT") => None,
+                    FunctionArg::Expr(e) => Some(e.clone()),
+                    FunctionArg::Star => None,
+                });
+                if let Some(arg_e) = explicit {
+                    sql_args.push(lower_expr(&arg_e, ctx, scope)?.sql);
+                } else if let Some(def_e) = &p.default {
+                    sql_args.push(lower_expr(def_e, ctx, scope)?.sql);
+                } else {
+                    sql_args.push("NULL".into());
+                }
+            }
+            return Ok(BoundExpr {
+                sql: format!("tsql_eval_scalar_udf({})", sql_args.join(", ")),
+                sql_type: return_type.clone(),
+                nullable: true,
+            });
         }
     }
 
@@ -3132,6 +3157,9 @@ fn extract_scalar_udf_return(stmts: &[Stmt], subst: &mut HashMap<String, Expr>) 
             }
             Stmt::Declare(decls) => {
                 for d in decls {
+                    if d.table_type.is_some() {
+                        return None;
+                    }
                     let e = d
                         .init
                         .as_ref()
@@ -3151,7 +3179,7 @@ fn extract_scalar_udf_return(stmts: &[Stmt], subst: &mut HashMap<String, Expr>) 
             Stmt::Return(Some(e)) => {
                 return Some(subst_expr(e, subst));
             }
-            _ => {}
+            _ => return None,
         }
     }
     None

@@ -1875,6 +1875,7 @@ pub fn register_sqlite_extensions(
     crate::tz::register_timezone_udfs(conn)?;
     register_variant_udfs(conn)?;
     register_ddm_udf(conn)?;
+    crate::cdc_ct::register_ct_cdc_functions(conn)?;
 
     Ok(())
 }

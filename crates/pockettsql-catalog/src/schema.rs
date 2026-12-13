@@ -290,6 +290,58 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
             is_enabled INTEGER NOT NULL DEFAULT 1
         );
 
+        CREATE TABLE IF NOT EXISTS __sys_ct_state (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            enabled INTEGER NOT NULL DEFAULT 0,
+            current_version INTEGER NOT NULL DEFAULT 0,
+            min_valid_version INTEGER NOT NULL DEFAULT 0,
+            retention_hours INTEGER NOT NULL DEFAULT 48
+        );
+        INSERT OR IGNORE INTO __sys_ct_state (id, enabled, current_version, min_valid_version) VALUES (1, 0, 0, 0);
+
+        CREATE TABLE IF NOT EXISTS __sys_ct_tables (
+            object_id INTEGER PRIMARY KEY,
+            schema_name TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
+            table_name TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
+            track_columns_updated INTEGER NOT NULL DEFAULT 0,
+            min_valid_version INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS __sys_ct_changes (
+            change_seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            change_version INTEGER NOT NULL,
+            object_id INTEGER NOT NULL,
+            operation TEXT NOT NULL,
+            pk_json TEXT NOT NULL,
+            changed_cols TEXT NULL,
+            creation_version INTEGER NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS __sys_cdc_state (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            enabled INTEGER NOT NULL DEFAULT 0,
+            lsn_seq INTEGER NOT NULL DEFAULT 0
+        );
+        INSERT OR IGNORE INTO __sys_cdc_state (id, enabled, lsn_seq) VALUES (1, 0, 0);
+
+        CREATE TABLE IF NOT EXISTS __sys_cdc_tables (
+            capture_instance TEXT PRIMARY KEY COLLATE SQL_Latin1_General_CP1_CI_AS,
+            source_object_id INTEGER NOT NULL,
+            source_schema TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
+            source_table TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
+            role_name TEXT NOT NULL DEFAULT '',
+            ct_table_phys TEXT NOT NULL,
+            ct_object_id INTEGER NOT NULL,
+            start_lsn BLOB NOT NULL,
+            supports_net_changes INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS __sys_backup_meta (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            backup_ts_utc_ms INTEGER NOT NULL DEFAULT 0
+        );
+        INSERT OR IGNORE INTO __sys_backup_meta (id, backup_ts_utc_ms) VALUES (1, 0);
+
         CREATE TABLE IF NOT EXISTS __sys_service_message_types (
             message_type_id INTEGER PRIMARY KEY AUTOINCREMENT,
             name TEXT NOT NULL UNIQUE COLLATE SQL_Latin1_General_CP1_CI_AS,
@@ -1148,6 +1200,21 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
         DROP VIEW IF EXISTS __view_sys_time_zone_info;
         CREATE VIEW __view_sys_time_zone_info AS
         SELECT name, current_utc_offset, is_currently_dst FROM __sys_time_zone_info;
+
+        DROP VIEW IF EXISTS __view_sys_change_tracking_databases;
+        CREATE VIEW __view_sys_change_tracking_databases AS
+        SELECT 1 AS database_id, 1 AS is_auto_cleanup_on, retention_hours AS retention_period, 3 AS retention_period_units, 'HOURS' AS retention_period_units_desc, 0 AS max_cleanup_version
+        FROM __sys_ct_state WHERE enabled = 1;
+
+        DROP VIEW IF EXISTS __view_sys_change_tracking_tables;
+        CREATE VIEW __view_sys_change_tracking_tables AS
+        SELECT object_id, track_columns_updated AS is_track_columns_updated_on, min_valid_version, 0 AS begin_version, 0 AS cleanup_version
+        FROM __sys_ct_tables;
+
+        DROP VIEW IF EXISTS __view_cdc_change_tables;
+        CREATE VIEW __view_cdc_change_tables AS
+        SELECT ct_object_id AS object_id, source_object_id, capture_instance, '2026-01-01 00:00:00' AS create_date, supports_net_changes, role_name, start_lsn
+        FROM __sys_cdc_tables;
         "#,
         )
         .map_err(|e| SqlError::internal(format!("Failed to initialize catalog: {e}")))?;
@@ -2884,6 +2951,39 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
                 sys_col(2, "DOMAIN_SCHEMA", SqlType::NVarChar(Some(128)), true),
                 sys_col(3, "DOMAIN_NAME", SqlType::NVarChar(Some(128)), false),
                 sys_col(4, "DATA_TYPE", SqlType::NVarChar(Some(128)), true),
+            ],
+        )),
+        ("SYS", "CHANGE_TRACKING_DATABASES") => Some((
+            "__view_sys_change_tracking_databases",
+            vec![
+                sys_col(1, "database_id", SqlType::Int, false),
+                sys_col(2, "is_auto_cleanup_on", SqlType::Bit, false),
+                sys_col(3, "retention_period", SqlType::Int, false),
+                sys_col(4, "retention_period_units", SqlType::TinyInt, false),
+                sys_col(5, "retention_period_units_desc", SqlType::NVarChar(Some(60)), false),
+                sys_col(6, "max_cleanup_version", SqlType::BigInt, false),
+            ],
+        )),
+        ("SYS", "CHANGE_TRACKING_TABLES") => Some((
+            "__view_sys_change_tracking_tables",
+            vec![
+                sys_col(1, "object_id", SqlType::Int, false),
+                sys_col(2, "is_track_columns_updated_on", SqlType::Bit, false),
+                sys_col(3, "min_valid_version", SqlType::BigInt, false),
+                sys_col(4, "begin_version", SqlType::BigInt, false),
+                sys_col(5, "cleanup_version", SqlType::BigInt, false),
+            ],
+        )),
+        ("CDC", "CHANGE_TABLES") => Some((
+            "__view_cdc_change_tables",
+            vec![
+                sys_col(1, "object_id", SqlType::Int, false),
+                sys_col(2, "source_object_id", SqlType::Int, false),
+                sys_col(3, "capture_instance", SqlType::NVarChar(Some(128)), false),
+                sys_col(4, "create_date", SqlType::DateTime, false),
+                sys_col(5, "supports_net_changes", SqlType::Bit, false),
+                sys_col(6, "role_name", SqlType::NVarChar(Some(128)), true),
+                sys_col(7, "start_lsn", SqlType::Binary(10), false),
             ],
         )),
         _ => None,

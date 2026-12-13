@@ -1244,6 +1244,19 @@ pub fn execute_alter_table(conn: &Connection, stmt: &AlterTableStmt) -> Result<(
                 )
                 .map_err(|e| SqlError::internal(e.to_string()))?;
             }
+            AlterTableAction::EnableChangeTracking {
+                track_columns_updated,
+            } => {
+                pockettsql_catalog::enable_table_change_tracking(
+                    conn,
+                    schema,
+                    table,
+                    *track_columns_updated,
+                )?;
+            }
+            AlterTableAction::DisableChangeTracking => {
+                pockettsql_catalog::disable_table_change_tracking(conn, schema, table)?;
+            }
         }
     }
     Ok(())

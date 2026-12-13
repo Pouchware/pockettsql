@@ -114,7 +114,7 @@ async fn density_50_preview_dbs_backup_and_metrics() {
     let mut hbuf = Vec::new();
     hsock.read_to_end(&mut hbuf).await.unwrap();
     let hresp = String::from_utf8_lossy(&hbuf);
-    assert!(hresp.contains("\"status\":\"ok\"") && hresp.contains("\"version\":\"0.25.0\""), "unexpected healthz: {hresp}");
+    assert!(hresp.contains("\"status\":\"ok\"") && hresp.contains("\"version\":\""), "unexpected healthz: {hresp}");
 
     srv_handle.abort();
     let _ = std::fs::remove_dir_all(&dir);

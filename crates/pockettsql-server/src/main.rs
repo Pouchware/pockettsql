@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use clap::Parser;
 use pockettsql_catalog::{FileIoPolicy, StorageConfig, SyncMode};
 use pockettsql_server::{
-    ServerOptions, ServerStorage, run_healthcheck_probe, start_server_with_shutdown,
+    ClusterConfig, ServerOptions, ServerStorage, run_healthcheck_probe, start_server_with_shutdown,
 };
 use pockettsql_tds::TlsPolicy;
 use pockettsql_types::SqlServerVersion;
@@ -107,6 +107,18 @@ struct Cli {
 
     #[arg(long, default_value = "2022")]
     sql_version: String,
+
+    #[arg(long)]
+    wal_archive_dir: Option<PathBuf>,
+
+    #[arg(long)]
+    replication_port: Option<u16>,
+
+    #[arg(long)]
+    cluster_node_id: Option<u64>,
+
+    #[arg(long)]
+    cluster_peers: Option<String>,
 }
 
 struct JsonVisitor(serde_json::Map<String, serde_json::Value>);
@@ -229,6 +241,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, e)
     })?;
 
+    let cluster = if let (Some(node_id), Some(rep_port)) = (cli.cluster_node_id, cli.replication_port)
+    {
+        let mut peers = Vec::new();
+        if let Some(raw) = &cli.cluster_peers {
+            for item in raw.split(',').filter(|s| !s.trim().is_empty()) {
+                let Some((id_s, addr_s)) = item.trim().split_once('=') else {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("Invalid --cluster-peers entry '{item}': expected id=host:port"),
+                    )
+                    .into());
+                };
+                let pid: u64 = id_s.parse()?;
+                let paddr: SocketAddr = addr_s.parse()?;
+                peers.push((pid, paddr));
+            }
+        }
+        Some(ClusterConfig {
+            node_id,
+            listen_addr: SocketAddr::new(cli.host, rep_port),
+            peers,
+        })
+    } else {
+        None
+    };
+
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let (bound, health, handle) = start_server_with_shutdown(
         ServerOptions {
@@ -268,6 +306,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .then(|| std::time::Duration::from_secs(cli.wal_checkpoint_secs)),
             shutdown_timeout: std::time::Duration::from_secs(cli.shutdown_timeout_secs),
             slow_query_threshold_ms: cli.slow_query_ms,
+            wal_archive_dir: cli.wal_archive_dir,
+            cluster,
         },
         shutdown_rx,
     )

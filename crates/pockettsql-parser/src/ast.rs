@@ -124,6 +124,7 @@ pub enum Stmt {
         name: String,
         disk_path: String,
         replace: bool,
+        stop_at: Option<String>,
     },
     CreateTable(CreateTableStmt),
     DropTable {
@@ -850,6 +851,10 @@ pub enum AlterTableAction {
         column: String,
         masking_function: Option<String>,
     },
+    EnableChangeTracking {
+        track_columns_updated: bool,
+    },
+    DisableChangeTracking,
 }
 
 #[derive(Debug, Clone, PartialEq)]

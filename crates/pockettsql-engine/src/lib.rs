@@ -2513,4 +2513,118 @@ mod tests {
         assert_eq!(rs.rows[0][3], SqlValue::SmallInt(1));
         assert_eq!(rs.rows[0][4].to_display_string(), "2026-04-14");
     }
+
+    #[test]
+    fn v060_cbo_planner_guid_date_numeric_string_comparisons() {
+        let inst = Instance::in_memory().unwrap();
+        let eng = Engine::new(inst);
+        let mut sess = eng.open_session("master", "sa").unwrap();
+
+        let first_rs = |outs: Vec<ExecOutput>| -> pockettsql_types::ResultSet {
+            outs.into_iter()
+                .find_map(|o| match o {
+                    ExecOutput::ResultSet(r) => Some(r),
+                    _ => None,
+                })
+                .expect("expected ResultSet")
+        };
+
+        sess.execute_batch(
+            "CREATE TABLE dbo.LogTxV060 (
+                Id UNIQUEIDENTIFIER NOT NULL PRIMARY KEY,
+                VizeId UNIQUEIDENTIFIER NOT NULL,
+                Dt DATETIME2 NOT NULL,
+                D DATE NOT NULL,
+                N INT NOT NULL,
+                Amt DECIMAL(18,2) NOT NULL
+            );
+            CREATE INDEX IX_LogTxV060_Vize ON dbo.LogTxV060(VizeId);
+            DECLARE @i INT = 1;
+            WHILE @i <= 40
+            BEGIN
+                INSERT INTO dbo.LogTxV060 (Id, VizeId, Dt, D, N, Amt)
+                VALUES (
+                    NEWID(),
+                    CASE WHEN @i <= 3 THEN '17F5D207-6A0B-41E7-85CE-D9D95618967B' ELSE 'AAAAAAAA-1111-2222-3333-444444444444' END,
+                    CASE WHEN @i <= 3 THEN '2026-06-15T10:30:00' ELSE '2025-01-01T00:00:00' END,
+                    CASE WHEN @i <= 3 THEN '2026-06-15' ELSE '2025-01-01' END,
+                    @i,
+                    CAST(@i AS DECIMAL(18,2)) + 0.50
+                );
+                SET @i += 1;
+            END;",
+        )
+        .unwrap();
+
+        let rs_top = first_rs(
+            sess.execute_batch(
+                "SELECT COUNT(*) FROM dbo.LogTxV060 WHERE VizeId = '17F5D207-6A0B-41E7-85CE-D9D95618967B';",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs_top.rows[0][0], SqlValue::Int(3));
+
+        let rs_top_lower = first_rs(
+            sess.execute_batch(
+                "SELECT COUNT(*) FROM dbo.LogTxV060 WHERE VizeId = '17f5d207-6a0b-41e7-85ce-d9d95618967b';",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs_top_lower.rows[0][0], SqlValue::Int(3));
+
+        let rs_top_in = first_rs(
+            sess.execute_batch(
+                "SELECT COUNT(*) FROM dbo.LogTxV060 WHERE VizeId IN ('17F5D207-6A0B-41E7-85CE-D9D95618967B', 'BBBBBBBB-1111-2222-3333-444444444444');",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs_top_in.rows[0][0], SqlValue::Int(3));
+
+        let rs_top_dt = first_rs(
+            sess.execute_batch(
+                "SELECT COUNT(*) FROM dbo.LogTxV060 WHERE Dt >= '2026-01-01' AND D BETWEEN '2026-01-01' AND '2026-12-31';",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs_top_dt.rows[0][0], SqlValue::Int(3));
+
+        let rs_top_num = first_rs(
+            sess.execute_batch(
+                "SELECT COUNT(*) FROM dbo.LogTxV060 WHERE N = '2' AND Amt = '2.50';",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs_top_num.rows[0][0], SqlValue::Int(1));
+
+        let rs_top_case = first_rs(
+            sess.execute_batch(
+                "SELECT SUM(CASE VizeId WHEN '17F5D207-6A0B-41E7-85CE-D9D95618967B' THEN 1 ELSE 0 END) FROM dbo.LogTxV060;",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs_top_case.rows[0][0], SqlValue::Int(3));
+
+        let rs = first_rs(
+            sess.execute_batch(
+                "SELECT
+                    (SELECT COUNT(*) FROM dbo.LogTxV060 WHERE VizeId = '17F5D207-6A0B-41E7-85CE-D9D95618967B') AS cnt_upper,
+                    (SELECT COUNT(*) FROM dbo.LogTxV060 WHERE VizeId = '17f5d207-6a0b-41e7-85ce-d9d95618967b') AS cnt_lower,
+                    (SELECT COUNT(*) FROM dbo.LogTxV060 WHERE VizeId IN ('17F5D207-6A0B-41E7-85CE-D9D95618967B', 'BBBBBBBB-1111-2222-3333-444444444444')) AS cnt_in,
+                    (SELECT COUNT(*) FROM dbo.LogTxV060 WHERE Dt >= '2026-01-01') AS cnt_dt,
+                    (SELECT COUNT(*) FROM dbo.LogTxV060 WHERE D BETWEEN '2026-01-01' AND '2026-12-31') AS cnt_between,
+                    (SELECT COUNT(*) FROM dbo.LogTxV060 WHERE N = '2') AS cnt_int_str,
+                    (SELECT COUNT(*) FROM dbo.LogTxV060 WHERE Amt = '2.50') AS cnt_dec_str,
+                    (SELECT SUM(CASE VizeId WHEN '17F5D207-6A0B-41E7-85CE-D9D95618967B' THEN 1 ELSE 0 END) FROM dbo.LogTxV060) AS cnt_case;",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs.rows[0][0], SqlValue::Int(3));
+        assert_eq!(rs.rows[0][1], SqlValue::Int(3));
+        assert_eq!(rs.rows[0][2], SqlValue::Int(3));
+        assert_eq!(rs.rows[0][3], SqlValue::Int(3));
+        assert_eq!(rs.rows[0][4], SqlValue::Int(3));
+        assert_eq!(rs.rows[0][5], SqlValue::Int(1));
+        assert_eq!(rs.rows[0][6], SqlValue::Int(1));
+        assert_eq!(rs.rows[0][7], SqlValue::Int(3));
+    }
 }

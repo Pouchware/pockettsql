@@ -847,13 +847,19 @@ pub fn lower_expr(
             else_clause,
         } => {
             let mut parts = vec!["CASE".to_string()];
+            let mut op_ty_opt: Option<SqlType> = None;
             if let Some(op) = operand {
                 let bop = lower_expr(op, ctx, scope)?;
+                op_ty_opt = Some(bop.sql_type.clone());
                 parts.push(bop.sql);
             }
             let mut res_ty = SqlType::Null;
             for (w, t) in when_clauses {
-                let bw = lower_expr(w, ctx, scope)?;
+                let bw = if let Some(ref op_ty) = op_ty_opt {
+                    lower_comparison_operand(w, op_ty, ctx, scope)?
+                } else {
+                    lower_expr(w, ctx, scope)?
+                };
                 let bt = lower_expr(t, ctx, scope)?;
                 res_ty = widen_branch_type(res_ty, &bt.sql_type);
                 parts.push(format!("WHEN {} THEN {}", bw.sql, bt.sql));
@@ -3335,8 +3341,8 @@ pub fn normalize_literal_for_column(
     ctx: &mut BindContext<'_>,
     scope: &[ScopeColumn],
 ) -> Result<BoundExpr, SqlError> {
-    if matches!(target_col, SqlType::UniqueIdentifier)
-        && let Expr::String { value, .. } = expr {
+    if matches!(target_col, SqlType::UniqueIdentifier) {
+        if let Expr::String { value, .. } = expr {
             let bytes = parse_guid_str(value)?;
             let idx = ctx.push_param(SqlValue::Guid(bytes));
             return Ok(BoundExpr {
@@ -3345,6 +3351,17 @@ pub fn normalize_literal_for_column(
                 nullable: false,
             });
         }
+        let be = lower_expr(expr, ctx, scope)?;
+        if be.sql_type.is_string() {
+            let spec_idx = ctx.push_param(SqlValue::String(SqlType::UniqueIdentifier.serialize_spec()));
+            return Ok(BoundExpr {
+                sql: format!("tsql_convert(?{spec_idx}, {}, 0, 0)", be.sql),
+                sql_type: SqlType::UniqueIdentifier,
+                nullable: be.nullable,
+            });
+        }
+        return Ok(be);
+    }
     if target_col.is_decimal()
         && let Expr::String { value, .. } = expr {
             let d = SqlDecimal::parse(value)?;

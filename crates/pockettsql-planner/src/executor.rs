@@ -607,7 +607,9 @@ fn translate_simple_sqlite_filter(
                 .enumerate()
                 .find(|(_, c)| c.name.eq_ignore_ascii_case(&col_name))
                 .map(|(i, c)| (c, i))
-            && matches!(
+            && let Some(sql_val) = eval_pure_const(lit_expr, vars)
+        {
+            if matches!(
                 col_meta.sql_type,
                 SqlType::Bit
                     | SqlType::TinyInt
@@ -616,19 +618,24 @@ fn translate_simple_sqlite_filter(
                     | SqlType::BigInt
                     | SqlType::Float
                     | SqlType::Real
-            )
-            && let Some(sql_val) = eval_pure_const(lit_expr, vars)
-        {
-            let op_str = match eff_op {
-                BinaryOp::Eq => "=",
-                BinaryOp::Lt => "<",
-                BinaryOp::Le => "<=",
-                BinaryOp::Gt => ">",
-                BinaryOp::Ge => ">=",
-                _ => "=",
-            };
-            clauses.push(format!("{} {op_str} ?", sqlite_ident(&col_meta.name)));
-            bind_params.push(sql_value_to_sqlite_param(&sql_val));
+            ) {
+                let op_str = match eff_op {
+                    BinaryOp::Eq => "=",
+                    BinaryOp::Lt => "<",
+                    BinaryOp::Le => "<=",
+                    BinaryOp::Gt => ">",
+                    BinaryOp::Ge => ">=",
+                    _ => "=",
+                };
+                clauses.push(format!("{} {op_str} ?", sqlite_ident(&col_meta.name)));
+                bind_params.push(sql_value_to_sqlite_param(&sql_val));
+            } else if matches!(col_meta.sql_type, SqlType::UniqueIdentifier)
+                && eff_op == BinaryOp::Eq
+                && let Some(guid_val) = coerce_to_guid(&sql_val)
+            {
+                clauses.push(format!("{} = ?", sqlite_ident(&col_meta.name)));
+                bind_params.push(sql_value_to_sqlite_param(&guid_val));
+            }
         }
     }
 
@@ -766,7 +773,9 @@ fn exec_index_seek(
             .columns
             .iter()
             .find(|c| c.name.eq_ignore_ascii_case(col_low))
-            && matches!(
+            && let Some(sv) = eval_pure_const(val_expr, vars)
+        {
+            if matches!(
                 c.sql_type,
                 SqlType::Bit
                     | SqlType::TinyInt
@@ -775,11 +784,15 @@ fn exec_index_seek(
                     | SqlType::BigInt
                     | SqlType::Float
                     | SqlType::Real
-            )
-            && let Some(sv) = eval_pure_const(val_expr, vars)
-        {
-            clauses.push(format!("{} = ?", sqlite_ident(&c.name)));
-            params.push(sql_value_to_sqlite_param(&sv));
+            ) {
+                clauses.push(format!("{} = ?", sqlite_ident(&c.name)));
+                params.push(sql_value_to_sqlite_param(&sv));
+            } else if matches!(c.sql_type, SqlType::UniqueIdentifier)
+                && let Some(guid_val) = coerce_to_guid(&sv)
+            {
+                clauses.push(format!("{} = ?", sqlite_ident(&c.name)));
+                params.push(sql_value_to_sqlite_param(&guid_val));
+            }
         }
     }
     for (col_low, op, val_expr) in &seek.range_preds {
@@ -3162,7 +3175,7 @@ pub fn eval_expr(
                     return Ok(SqlValue::Null);
                 }
                 let ci = schema.col_ci_as(left) && schema.col_ci_as(right);
-                let ord = SqlKey::from_sql_value(&lv, ci).cmp(&SqlKey::from_sql_value(&rv, ci));
+                let ord = compare_sql_values(&lv, &rv, ci)?;
                 let res = match op {
                     BinaryOp::Eq => ord == Ordering::Equal,
                     BinaryOp::Neq => ord != Ordering::Equal,
@@ -3220,8 +3233,14 @@ pub fn eval_expr(
         } => {
             let lv = eval_expr(left, row, schema, vars)?;
             let rv = eval_expr(right, row, schema, vars)?;
-            let ci = schema.col_ci_as(left) && schema.col_ci_as(right);
-            let same = SqlKey::from_sql_value(&lv, ci) == SqlKey::from_sql_value(&rv, ci);
+            let same = match (lv.is_null(), rv.is_null()) {
+                (true, true) => true,
+                (true, false) | (false, true) => false,
+                (false, false) => {
+                    let ci = schema.col_ci_as(left) && schema.col_ci_as(right);
+                    compare_sql_values(&lv, &rv, ci)? == Ordering::Equal
+                }
+            };
             Ok(SqlValue::Bit(if *negated { same } else { !same }))
         }
         Expr::Between {
@@ -3237,8 +3256,8 @@ pub fn eval_expr(
                 return Ok(SqlValue::Null);
             }
             let ci = schema.col_ci_as(expr);
-            let kv = SqlKey::from_sql_value(&v, ci);
-            let inside = kv >= SqlKey::from_sql_value(&l, ci) && kv <= SqlKey::from_sql_value(&h, ci);
+            let inside = compare_sql_values(&v, &l, ci)? != Ordering::Less
+                && compare_sql_values(&v, &h, ci)? != Ordering::Greater;
             Ok(SqlValue::Bit(if *negated { !inside } else { inside }))
         }
         Expr::InList {
@@ -3251,13 +3270,12 @@ pub fn eval_expr(
                 return Ok(SqlValue::Null);
             }
             let ci = schema.col_ci_as(expr);
-            let kv = SqlKey::from_sql_value(&v, ci);
             let mut saw_null = false;
             for item in list {
                 let iv = eval_expr(item, row, schema, vars)?;
                 if iv.is_null() {
                     saw_null = true;
-                } else if kv == SqlKey::from_sql_value(&iv, ci) {
+                } else if compare_sql_values(&v, &iv, ci)? == Ordering::Equal {
                     return Ok(SqlValue::Bit(!*negated));
                 }
             }
@@ -3302,10 +3320,10 @@ pub fn eval_expr(
             if let Some(op_expr) = operand {
                 let ov = eval_expr(op_expr, row, schema, vars)?;
                 if !ov.is_null() {
-                    let ok = SqlKey::from_sql_value(&ov, schema.col_ci_as(op_expr));
+                    let ci = schema.col_ci_as(op_expr);
                     for (w, t) in when_clauses {
                         let wv = eval_expr(w, row, schema, vars)?;
-                        if !wv.is_null() && SqlKey::from_sql_value(&wv, schema.col_ci_as(op_expr)) == ok {
+                        if !wv.is_null() && compare_sql_values(&ov, &wv, ci)? == Ordering::Equal {
                             return eval_expr(t, row, schema, vars);
                         }
                     }
@@ -3427,6 +3445,85 @@ fn eval_numeric_binop(op: BinaryOp, lv: &SqlValue, rv: &SqlValue) -> Result<SqlV
     }
 
     Err(SqlError::internal("incompatible numeric operands"))
+}
+
+fn unwrap_variant_ref(mut v: &SqlValue) -> &SqlValue {
+    while let SqlValue::Variant { value, .. } = v {
+        v = value.as_ref();
+    }
+    v
+}
+
+fn coerce_to_guid(v: &SqlValue) -> Option<SqlValue> {
+    match unwrap_variant_ref(v) {
+        SqlValue::Guid(g) => Some(SqlValue::Guid(*g)),
+        SqlValue::String(s) => pockettsql_types::parse_guid_str(s).ok().map(SqlValue::Guid),
+        SqlValue::Binary(b) if b.len() == 16 => {
+            let mut arr = [0u8; 16];
+            arr.copy_from_slice(b);
+            Some(SqlValue::Guid(arr))
+        }
+        _ => None,
+    }
+}
+
+fn coerce_string_for_target(str_val: &SqlValue, target: &SqlValue) -> Result<SqlValue, SqlError> {
+    let target_u = unwrap_variant_ref(target);
+    let s_raw = match unwrap_variant_ref(str_val) {
+        SqlValue::String(s) => s.as_str(),
+        other => return Ok(other.clone()),
+    };
+    match target_u {
+        SqlValue::Guid(_) => cast_sql_value(str_val, &SqlType::UniqueIdentifier),
+        SqlValue::DateTimeOffset { .. } => cast_sql_value(str_val, &SqlType::DateTimeOffset(7)),
+        SqlValue::DateTime2(_) => cast_sql_value(str_val, &SqlType::DateTime2(7)),
+        SqlValue::Date(_) => cast_sql_value(str_val, &SqlType::Date),
+        SqlValue::Bit(_) => cast_sql_value(str_val, &SqlType::Bit),
+        SqlValue::TinyInt(_)
+        | SqlValue::SmallInt(_)
+        | SqlValue::Int(_)
+        | SqlValue::BigInt(_) => {
+            let t = s_raw.trim();
+            if t.contains('.') || t.contains('e') || t.contains('E') {
+                cast_sql_value(str_val, &SqlType::Float)
+            } else {
+                cast_sql_value(str_val, &SqlType::BigInt)
+                    .or_else(|_| cast_sql_value(str_val, &SqlType::Float))
+            }
+        }
+        SqlValue::Decimal(_) => {
+            let t = s_raw.trim();
+            if t.contains('e') || t.contains('E') {
+                cast_sql_value(str_val, &SqlType::Float)
+            } else {
+                cast_sql_value(
+                    str_val,
+                    &SqlType::Decimal {
+                        precision: 38,
+                        scale: 10,
+                    },
+                )
+            }
+        }
+        SqlValue::Real(_) | SqlValue::Float(_) => cast_sql_value(str_val, &SqlType::Float),
+        _ => Ok(str_val.clone()),
+    }
+}
+
+fn compare_sql_values(lv: &SqlValue, rv: &SqlValue, ci: bool) -> Result<Ordering, SqlError> {
+    let lu = unwrap_variant_ref(lv);
+    let ru = unwrap_variant_ref(rv);
+    match (lu, ru) {
+        (SqlValue::String(_), other) if !matches!(other, SqlValue::String(_) | SqlValue::Null) => {
+            let coerced = coerce_string_for_target(lu, other)?;
+            Ok(SqlKey::from_sql_value(&coerced, ci).cmp(&SqlKey::from_sql_value(other, ci)))
+        }
+        (other, SqlValue::String(_)) if !matches!(other, SqlValue::String(_) | SqlValue::Null) => {
+            let coerced = coerce_string_for_target(ru, other)?;
+            Ok(SqlKey::from_sql_value(other, ci).cmp(&SqlKey::from_sql_value(&coerced, ci)))
+        }
+        _ => Ok(SqlKey::from_sql_value(lu, ci).cmp(&SqlKey::from_sql_value(ru, ci))),
+    }
 }
 
 fn cast_sql_value(v: &SqlValue, ty: &SqlType) -> Result<SqlValue, SqlError> {

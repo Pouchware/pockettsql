@@ -2294,4 +2294,154 @@ mod tests {
         ));
         assert_eq!(rs2.rows[0][0].to_display_string(), "12.50");
     }
+
+    #[test]
+    fn v057_non_pk_identity_proc_temps_update_corr_collation_dmvs() {
+        let inst = Instance::in_memory().unwrap();
+        let eng = Engine::new(inst);
+        let mut sess = eng.open_session("master", "sa").unwrap();
+        sess.execute_batch("CREATE DATABASE VisaV057; USE VisaV057;")
+            .unwrap();
+
+        let first_rs = |outs: Vec<ExecOutput>| -> pockettsql_types::ResultSet {
+            outs.into_iter()
+                .find_map(|o| match o {
+                    ExecOutput::ResultSet(r) => Some(r),
+                    _ => None,
+                })
+                .expect("expected ResultSet")
+        };
+
+        // 1. Non-PK BIGINT IDENTITY(1,1) on UNIQUEIDENTIFIER PK table + VALUES / SELECT / SCOPE_IDENTITY
+        sess.execute_batch(
+            "CREATE TABLE dbo.VizeDoc (
+                Id UNIQUEIDENTIFIER NOT NULL PRIMARY KEY,
+                Barkod BIGINT IDENTITY(1,1) NOT NULL,
+                Ad NVARCHAR(50) NOT NULL
+             );
+             CREATE TABLE dbo.PaketDoc (
+                PaketId UNIQUEIDENTIFIER NOT NULL,
+                VizeId UNIQUEIDENTIFIER NOT NULL
+             );",
+        )
+        .unwrap();
+
+        let r_id = first_rs(
+            sess.execute_batch(
+                "INSERT INTO dbo.VizeDoc (Id, Ad) VALUES ('11111111-1111-1111-1111-111111111111', N'Ali');
+                 DECLARE @s1 BIGINT = SCOPE_IDENTITY();
+                 INSERT INTO dbo.VizeDoc (Id, Ad)
+                 SELECT '22222222-2222-2222-2222-222222222222', N'Veli'
+                 UNION ALL
+                 SELECT '33333333-3333-3333-3333-333333333333', N'Can';
+                 DECLARE @s2 BIGINT = SCOPE_IDENTITY();
+                 SELECT @s1 AS S1, @s2 AS S2, COUNT(*) AS Cnt, MAX(Barkod) AS MaxB FROM dbo.VizeDoc;",
+            )
+            .unwrap(),
+        );
+        assert_eq!(r_id.rows[0][0], SqlValue::BigInt(1));
+        assert_eq!(r_id.rows[0][1], SqlValue::BigInt(3));
+        assert_eq!(r_id.rows[0][2], SqlValue::Int(3));
+        assert_eq!(r_id.rows[0][3], SqlValue::BigInt(3));
+
+        // 2. Proc-local #temp cleanup without dropping caller #outer_temp
+        sess.execute_batch(
+            "CREATE PROCEDURE dbo.spLocalTempTest @x INT AS
+             BEGIN
+                 CREATE TABLE #local_t (v INT);
+                 INSERT INTO #local_t VALUES (@x);
+                 SELECT v FROM #local_t;
+             END;",
+        )
+        .unwrap();
+        let rt1 = first_rs(
+            sess.execute_batch(
+                "CREATE TABLE #outer_t (k INT);
+                 INSERT INTO #outer_t VALUES (99);
+                 EXEC dbo.spLocalTempTest @x = 7;",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rt1.rows[0][0], SqlValue::Int(7));
+        let rt2 = first_rs(
+            sess.execute_batch(
+                "EXEC dbo.spLocalTempTest @x = 8;
+                 SELECT k FROM #outer_t;",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rt2.rows[0][0], SqlValue::Int(8));
+        // Second result set has #outer_t
+        let outer_outs = sess.execute_batch("SELECT k FROM #outer_t;").unwrap();
+        assert_eq!(first_rs(outer_outs).rows[0][0], SqlValue::Int(99));
+
+        // 3. Single-table UPDATE & DELETE correlated subqueries referencing TableName.Col
+        sess.execute_batch(
+            "INSERT INTO dbo.PaketDoc VALUES ('aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', '22222222-2222-2222-2222-222222222222');
+             UPDATE dbo.VizeDoc SET Ad = N'VeliUpdated'
+             WHERE EXISTS (SELECT 1 FROM dbo.PaketDoc pd WHERE pd.VizeId = VizeDoc.Id);
+             DELETE FROM dbo.VizeDoc
+             WHERE EXISTS (SELECT 1 FROM dbo.PaketDoc pd WHERE pd.VizeId = VizeDoc.Id AND VizeDoc.Barkod = 999);",
+        )
+        .unwrap();
+        let upd_rs = first_rs(
+            sess.execute_batch(
+                "SELECT Ad FROM dbo.VizeDoc WHERE Id = '22222222-2222-2222-2222-222222222222';",
+            )
+            .unwrap(),
+        );
+        assert_eq!(upd_rs.rows[0][0].to_display_string(), "VeliUpdated");
+
+        // 4. Latin1_General_BIN LIKE character-class check & CP1254
+        let bin_rs = first_rs(
+            sess.execute_batch(
+                "SELECT
+                    CASE WHEN N'ABC123' LIKE '%[^a-zA-Z0-9]%' COLLATE Latin1_General_BIN THEN 1 ELSE 0 END AS bad_ascii,
+                    CASE WHEN N'ABC_123' LIKE '%[^a-zA-Z0-9]%' COLLATE Latin1_General_BIN THEN 1 ELSE 0 END AS bad_under,
+                    CASE WHEN N'ÖABC' LIKE '%[^a-zA-Z0-9]%' COLLATE Latin1_General_BIN THEN 1 ELSE 0 END AS bad_umlaut,
+                    CASE WHEN N'İstanbul' COLLATE SQL_Latin1_General_Cp1254_CI_AS = N'istanbul' COLLATE SQL_Latin1_General_Cp1254_CI_AS THEN 1 ELSE 0 END AS tr_eq;",
+            )
+            .unwrap(),
+        );
+        assert_eq!(bin_rs.rows[0][0], SqlValue::Int(0));
+        assert_eq!(bin_rs.rows[0][1], SqlValue::Int(1));
+        assert_eq!(bin_rs.rows[0][2], SqlValue::Int(1));
+        assert_eq!(bin_rs.rows[0][3], SqlValue::Int(1));
+
+        // 5. DATEPART / DATEADD MILLISECOND & WEEK
+        let dt_rs = first_rs(
+            sess.execute_batch(
+                "DECLARE @dt DATETIME = '2026-04-14 10:20:30.456';
+                 SELECT DATEPART(MILLISECOND, @dt) AS ms,
+                        DATEPART(MILLISECOND, DATEADD(MILLISECOND, -DATEPART(MILLISECOND, @dt), @dt)) AS zeroed,
+                        DATEPART(WEEK, @dt) AS wk;",
+            )
+            .unwrap(),
+        );
+        assert_eq!(dt_rs.rows[0][0], SqlValue::Int(456));
+        assert_eq!(dt_rs.rows[0][1], SqlValue::Int(0));
+        assert_eq!(dt_rs.rows[0][2], SqlValue::Int(16));
+
+        // 6. sys.sysprocesses / sys.dm_exec_connections joined on @@SPID, sys.foreign_keys.schema_id,
+        // sys.procedures.is_ms_shipped, DATABASE_PRINCIPAL_ID(), dm_db_index_physical_stats, CHECKPOINT
+        let dmv_rs = first_rs(
+            sess.execute_batch(
+                "CHECKPOINT;
+                 SELECT
+                    (SELECT TOP 1 RTRIM(s.hostname) FROM sys.sysprocesses s JOIN sys.dm_exec_connections dc ON s.spid = dc.session_id WHERE s.spid = @@SPID) AS hn,
+                    (SELECT TOP 1 dc.client_net_address FROM sys.dm_exec_connections dc WHERE dc.session_id = @@SPID) AS ip,
+                    (SELECT COUNT(*) FROM sys.foreign_keys fk WHERE fk.schema_id = 1) AS fk_cnt,
+                    (SELECT COUNT(*) FROM sys.procedures pr WHERE pr.is_ms_shipped = 0) AS proc_cnt,
+                    DATABASE_PRINCIPAL_ID() AS dp_id,
+                    (SELECT COUNT(*) FROM sys.dm_db_index_physical_stats(DB_ID(), NULL, NULL, NULL, NULL)) AS ips_cnt;",
+            )
+            .unwrap(),
+        );
+        assert_eq!(dmv_rs.rows[0][0].to_display_string(), "pockettsql-client");
+        assert_eq!(dmv_rs.rows[0][1].to_display_string(), "127.0.0.1");
+        assert_eq!(dmv_rs.rows[0][2], SqlValue::Int(0));
+        assert!(dmv_rs.rows[0][3].as_i64().unwrap().unwrap_or(0) >= 1);
+        assert_eq!(dmv_rs.rows[0][4], SqlValue::Int(1));
+        assert_eq!(dmv_rs.rows[0][5], SqlValue::Int(0));
+    }
 }

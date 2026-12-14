@@ -321,6 +321,12 @@ impl<'a> Parser<'a> {
         if self.eat_kw("REVERT") {
             return Ok(Stmt::Revert);
         }
+        if self.eat_kw("CHECKPOINT") {
+            if !self.is_stmt_end() {
+                let _ = self.parse_expr()?;
+            }
+            return Ok(Stmt::Checkpoint);
+        }
         if self.check_kw("EXECUTE") && self.check_kw_at(1, "AS") {
             self.advance(); // EXECUTE
             self.advance(); // AS
@@ -5796,6 +5802,7 @@ fn is_stmt_start_kw(s: &str) -> bool {
             | "DENY"
             | "REVOKE"
             | "REVERT"
+            | "CHECKPOINT"
             | "WITH"
             | "OPEN"
             | "CLOSE"
@@ -5935,6 +5942,7 @@ fn is_clause_boundary_kw(s: &str) -> bool {
             | "WAITFOR"
             | "SAVE"
             | "REVERT"
+            | "CHECKPOINT"
             | "TRUNCATE"
             | "DBCC"
             | "GOTO"

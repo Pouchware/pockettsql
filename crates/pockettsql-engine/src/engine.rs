@@ -300,6 +300,7 @@ pub(crate) fn stmt_contains_write(stmt: &Stmt) -> bool {
         | Stmt::Continue
         | Stmt::ExecuteAsUser(_)
         | Stmt::Revert
+        | Stmt::Checkpoint
         | Stmt::XmlModifyVar { .. }
         | Stmt::BackupDatabase { .. }
         | Stmt::BackupLog { .. } => false,

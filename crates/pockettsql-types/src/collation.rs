@@ -46,11 +46,22 @@ pub fn canonical_collation_name(raw: &str) -> Option<&'static str> {
         "SQL_LATIN1_GENERAL_CP1_CS_AS" => Some("SQL_Latin1_General_CP1_CS_AS"),
         "LATIN1_GENERAL_CS_AS" | "LATIN1_GENERAL_100_CS_AS" => Some("Latin1_General_CS_AS"),
         "LATIN1_GENERAL_BIN2" => Some("Latin1_General_BIN2"),
-        "LATIN1_GENERAL_100_BIN2" | "SQL_LATIN1_GENERAL_CP1_BIN2" | "BIN2" => {
+        "LATIN1_GENERAL_BIN"
+        | "SQL_LATIN1_GENERAL_CP1_BIN"
+        | "LATIN1_GENERAL_100_BIN"
+        | "TURKISH_BIN"
+        | "TURKISH_BIN2"
+        | "TURKISH_100_BIN"
+        | "TURKISH_100_BIN2" => Some("Latin1_General_BIN2"),
+        "LATIN1_GENERAL_100_BIN2" | "SQL_LATIN1_GENERAL_CP1_BIN2" | "BIN" | "BIN2" => {
             Some("Latin1_General_100_BIN2")
         }
-        "TURKISH_CI_AS" | "TURKISH_100_CI_AS" => Some("Turkish_CI_AS"),
-        "TURKISH_CS_AS" | "TURKISH_100_CS_AS" => Some("Turkish_CS_AS"),
+        "TURKISH_CI_AS" | "TURKISH_100_CI_AS" | "SQL_LATIN1_GENERAL_CP1254_CI_AS" => {
+            Some("Turkish_CI_AS")
+        }
+        "TURKISH_CS_AS" | "TURKISH_100_CS_AS" | "SQL_LATIN1_GENERAL_CP1254_CS_AS" => {
+            Some("Turkish_CS_AS")
+        }
         _ => None,
     }
 }

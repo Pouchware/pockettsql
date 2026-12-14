@@ -367,6 +367,7 @@ pub enum Stmt {
     Label(String),
     Goto(String),
     WaitForDelay(Expr),
+    Checkpoint,
     Merge(MergeStmt),
     Declare(Vec<VarDecl>),
     DeclareTable {

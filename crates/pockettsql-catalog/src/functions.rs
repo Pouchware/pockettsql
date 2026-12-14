@@ -2570,6 +2570,254 @@ pub fn register_sqlite_extensions(
         Ok(Value::Text(out))
     })?;
 
+    conn.create_scalar_function("tsql_percentile_eval", 4, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+        if matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
+            return Ok(Value::Null);
+        }
+        let arr_str = value_ref_to_string(ctx.get_raw(0));
+        let p = match ctx.get_raw(1) {
+            ValueRef::Integer(i) => i as f64,
+            ValueRef::Real(r) => r,
+            _ => value_ref_to_string(ctx.get_raw(1)).trim().parse::<f64>().unwrap_or(f64::NAN),
+        };
+        if p.is_nan() || !(0.0..=1.0).contains(&p) {
+            return Err(rusqlite::Error::UserFunctionError(
+                "TSQL_ERR_10760_16_1:The argument passed to the percentile function must be within the range of 0.0 to 1.0.".into(),
+            ));
+        }
+        let is_desc = ctx.get::<i64>(2).unwrap_or(0) != 0;
+        let is_cont = ctx.get::<i64>(3).unwrap_or(0) != 0;
+
+        let parsed: serde_json::Value = serde_json::from_str(&arr_str).unwrap_or(serde_json::Value::Array(Vec::new()));
+        let serde_json::Value::Array(raw_items) = parsed else {
+            return Ok(Value::Null);
+        };
+        let items: Vec<serde_json::Value> = raw_items.into_iter().filter(|v| !v.is_null()).collect();
+        if items.is_empty() {
+            return Ok(Value::Null);
+        }
+
+        if is_cont {
+            let mut nums = Vec::with_capacity(items.len());
+            for item in &items {
+                if let Some(f) = json_as_f64(item) {
+                    nums.push(f);
+                } else {
+                    return Err(rusqlite::Error::UserFunctionError(
+                        "TSQL_ERR_8117_16_1:Operand data type is invalid for percentile_cont.".into(),
+                    ));
+                }
+            }
+            nums.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            if is_desc {
+                nums.reverse();
+            }
+            let n = nums.len();
+            if n == 1 {
+                return Ok(Value::Real(nums[0]));
+            }
+            let pos = p * ((n - 1) as f64);
+            let lo = (pos.floor() as usize).min(n - 1);
+            let hi = (pos.ceil() as usize).min(n - 1);
+            let frac = pos - (lo as f64);
+            return Ok(Value::Real(nums[lo] + frac * (nums[hi] - nums[lo])));
+        }
+
+        // PERCENTILE_DISC / APPROX_PERCENTILE_DISC
+        let all_nums: Option<Vec<(serde_json::Value, f64)>> = items
+            .iter()
+            .map(|v| json_as_f64(v).map(|f| (v.clone(), f)))
+            .collect();
+        let chosen = if let Some(mut pairs) = all_nums {
+            pairs.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+            if is_desc {
+                pairs.reverse();
+            }
+            let n = pairs.len();
+            let idx = if p == 0.0 {
+                0
+            } else {
+                ((p * (n as f64)).ceil() as usize).saturating_sub(1).min(n - 1)
+            };
+            pairs.swap_remove(idx).0
+        } else {
+            let mut strs: Vec<(serde_json::Value, String)> = items
+                .into_iter()
+                .map(|v| {
+                    let s = match &v {
+                        serde_json::Value::String(st) => st.clone(),
+                        other => other.to_string(),
+                    };
+                    (v, s)
+                })
+                .collect();
+            strs.sort_by(|a, b| a.1.cmp(&b.1));
+            if is_desc {
+                strs.reverse();
+            }
+            let n = strs.len();
+            let idx = if p == 0.0 {
+                0
+            } else {
+                ((p * (n as f64)).ceil() as usize).saturating_sub(1).min(n - 1)
+            };
+            strs.swap_remove(idx).0
+        };
+        Ok(match chosen {
+            serde_json::Value::Number(n) => {
+                if let Some(i) = n.as_i64() {
+                    Value::Integer(i)
+                } else {
+                    Value::Real(n.as_f64().unwrap_or(0.0))
+                }
+            }
+            serde_json::Value::Bool(b) => Value::Integer(i64::from(b)),
+            serde_json::Value::String(s) => Value::Text(s),
+            other => Value::Text(other.to_string()),
+        })
+    })?;
+
+    conn.create_scalar_function("tsql_json_contains", -1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+        if ctx.len() < 2 || matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
+            return Ok(Value::Null);
+        }
+        let target_raw = value_ref_to_string(ctx.get_raw(0));
+        let candidate_raw = value_ref_to_string(ctx.get_raw(1));
+        let target: serde_json::Value = match serde_json::from_str(&target_raw) {
+            Ok(v) => v,
+            Err(_) => return Ok(Value::Integer(0)),
+        };
+        let candidate: serde_json::Value = match serde_json::from_str(&candidate_raw) {
+            Ok(v) => v,
+            Err(_) => match ctx.get_raw(1) {
+                ValueRef::Integer(i) => serde_json::Value::Number(i.into()),
+                ValueRef::Real(r) => serde_json::Number::from_f64(r).map(serde_json::Value::Number).unwrap_or(serde_json::Value::Null),
+                _ => serde_json::Value::String(candidate_raw),
+            },
+        };
+            if ctx.len() >= 3 && !matches!(ctx.get_raw(2), ValueRef::Null) {
+                let path = value_ref_to_string(ctx.get_raw(2));
+                let Some(sub) = resolve_json_path(&target, &path) else {
+                    return Ok(Value::Integer(0));
+                };
+                return Ok(Value::Integer(if json_value_contains(sub, &candidate) { 1 } else { 0 }));
+            }
+            Ok(Value::Integer(if json_value_contains(&target, &candidate) { 1 } else { 0 }))
+    })?;
+
+    conn.create_scalar_function("tsql_vector_norm", 2, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+        if matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
+            return Ok(Value::Null);
+        }
+        let v = parse_vector_f32(&value_ref_to_string(ctx.get_raw(0)), None)?;
+        let norm_ty = value_ref_to_string(ctx.get_raw(1)).trim().to_ascii_lowercase();
+        let val = compute_vector_norm(&v, &norm_ty)?;
+        Ok(Value::Real(val))
+    })?;
+
+    conn.create_scalar_function("tsql_vector_normalize", 2, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+        if matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
+            return Ok(Value::Null);
+        }
+        let v = parse_vector_f32(&value_ref_to_string(ctx.get_raw(0)), None)?;
+        let norm_ty = value_ref_to_string(ctx.get_raw(1)).trim().to_ascii_lowercase();
+        let n = compute_vector_norm(&v, &norm_ty)?;
+        let out: Vec<f32> = if n == 0.0 {
+            vec![0.0; v.len()]
+        } else {
+            v.into_iter().map(|x| ((x as f64) / n) as f32).collect()
+        };
+        Ok(Value::Text(serde_json::to_string(&out).unwrap_or_else(|_| "[]".into())))
+    })?;
+
+    conn.create_scalar_function("tsql_regexp_matches_json", -1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+        if ctx.len() < 2 || matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
+            return Ok(Value::Text("[]".into()));
+        }
+        let s = value_ref_to_string(ctx.get_raw(0));
+        let pat = value_ref_to_string(ctx.get_raw(1));
+        let flags = if ctx.len() >= 3 && !matches!(ctx.get_raw(2), ValueRef::Null) {
+            value_ref_to_string(ctx.get_raw(2))
+        } else {
+            "c".into()
+        };
+        let re = build_tsql_regex(&pat, &flags)?;
+        let mut arr = Vec::new();
+        for (idx, caps) in re.captures_iter(&s).enumerate() {
+            let Some(m0) = caps.get(0) else {
+                continue;
+            };
+            let start_pos = s[..m0.start()].chars().count() as i64 + 1;
+            let end_pos = s[..m0.end()].chars().count() as i64 + 1;
+            let groups: Vec<serde_json::Value> = (1..caps.len())
+                .map(|gi| match caps.get(gi) {
+                    Some(gm) => serde_json::Value::String(gm.as_str().to_string()),
+                    None => serde_json::Value::Null,
+                })
+                .collect();
+            arr.push(serde_json::json!({
+                "match_id": (idx as i64) + 1,
+                "start_position": start_pos,
+                "end_position": end_pos,
+                "match_value": m0.as_str(),
+                "substring_matches": serde_json::Value::Array(groups).to_string(),
+            }));
+        }
+        Ok(Value::Text(serde_json::Value::Array(arr).to_string()))
+    })?;
+
+    conn.create_scalar_function("tsql_regexp_split_json", -1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+        if ctx.len() < 2 || matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
+            return Ok(Value::Text("[]".into()));
+        }
+        let s = value_ref_to_string(ctx.get_raw(0));
+        let pat = value_ref_to_string(ctx.get_raw(1));
+        let flags = if ctx.len() >= 3 && !matches!(ctx.get_raw(2), ValueRef::Null) {
+            value_ref_to_string(ctx.get_raw(2))
+        } else {
+            "c".into()
+        };
+        let re = build_tsql_regex(&pat, &flags)?;
+        let arr: Vec<serde_json::Value> = re
+            .split(&s)
+            .enumerate()
+            .map(|(i, part)| {
+                serde_json::json!({
+                    "value": part,
+                    "ordinal": (i as i64) + 1,
+                })
+            })
+            .collect();
+        Ok(Value::Text(serde_json::Value::Array(arr).to_string()))
+    })?;
+
+    conn.create_scalar_function("tsql_tablesample_keep", 4, FunctionFlags::SQLITE_UTF8, |ctx| {
+        static TS_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let rowid = ctx.get::<i64>(0).unwrap_or(0) as u64;
+        let val = match ctx.get_raw(1) {
+            ValueRef::Integer(i) => i as f64,
+            ValueRef::Real(r) => r,
+            _ => value_ref_to_string(ctx.get_raw(1)).trim().parse::<f64>().unwrap_or(0.0),
+        };
+        let is_percent = ctx.get::<i64>(2).unwrap_or(1) != 0;
+        let seed_u64 = match ctx.get_raw(3) {
+            ValueRef::Null => TS_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            ValueRef::Integer(i) => i as u64,
+            ValueRef::Real(r) => r as u64,
+            _ => 0x517cc1b727220a95,
+        };
+        let mut x = rowid ^ (seed_u64.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^= x >> 31;
+        if is_percent {
+            let pct_bp = (val.clamp(0.0, 100.0) * 100.0) as u64;
+            Ok(Value::Integer(if (x % 10_000) < pct_bp { 1 } else { 0 }))
+        } else {
+            Ok(Value::Integer((x & 0x7FFF_FFFF_FFFF_FFFF) as i64))
+        }
+    })?;
+
     conn.create_scalar_function("tsql_json_array_typed", -1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
         let absent_on_null = ctx.get::<i64>(0).unwrap_or(1) != 0;
         let mut items: Vec<String> = Vec::new();
@@ -4169,6 +4417,56 @@ fn parse_vector_f32(s: &str, expected_dims: Option<usize>) -> rusqlite::Result<V
         ));
     }
     Ok(parsed)
+}
+
+fn json_as_f64(v: &serde_json::Value) -> Option<f64> {
+    match v {
+        serde_json::Value::Number(n) => n.as_f64(),
+        serde_json::Value::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
+        serde_json::Value::String(s) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    }
+}
+
+fn json_value_contains(target: &serde_json::Value, candidate: &serde_json::Value) -> bool {
+    match (target, candidate) {
+        (serde_json::Value::Object(tmap), serde_json::Value::Object(cmap)) => cmap
+            .iter()
+            .all(|(k, cv)| tmap.get(k).is_some_and(|tv| json_value_contains(tv, cv))),
+        (serde_json::Value::Array(tarr), serde_json::Value::Array(carr)) => carr
+            .iter()
+            .all(|cv| tarr.iter().any(|tv| json_value_contains(tv, cv))),
+        (serde_json::Value::Array(tarr), other) => {
+            tarr.iter().any(|tv| json_value_contains(tv, other))
+        }
+        (serde_json::Value::Number(a), serde_json::Value::Number(b)) => {
+            if a == b {
+                true
+            } else if let (Some(fa), Some(fb)) = (a.as_f64(), b.as_f64()) {
+                (fa - fb).abs() < 1e-12
+            } else {
+                false
+            }
+        }
+        _ => target == candidate,
+    }
+}
+
+fn compute_vector_norm(v: &[f32], norm_ty: &str) -> rusqlite::Result<f64> {
+    match norm_ty {
+        "norm2" | "euclidean" => {
+            let s: f64 = v.iter().map(|x| (*x as f64) * (*x as f64)).sum();
+            Ok(s.sqrt())
+        }
+        "norm1" | "manhattan" => Ok(v.iter().map(|x| (*x as f64).abs()).sum()),
+        "norminf" | "chebyshev" => Ok(v
+            .iter()
+            .map(|x| (*x as f64).abs())
+            .fold(0.0_f64, f64::max)),
+        _ => Err(rusqlite::Error::UserFunctionError(
+            format!("TSQL_ERR_42209_16_1:The norm type '{norm_ty}' is not valid.").into(),
+        )),
+    }
 }
 
 fn parse_datetime_plain(t: &str) -> Option<NaiveDateTime> {

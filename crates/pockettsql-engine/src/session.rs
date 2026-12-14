@@ -5930,6 +5930,7 @@ impl Session {
                         .collect();
                     let sel = SelectStmt {
                         ctes: sa.ctes.clone(),
+                        xml_namespaces: Vec::new(),
                         body: SetExpr::Query(QuerySpec {
                             distinct: sa.distinct,
                             top: sa.top.clone(),
@@ -5996,6 +5997,7 @@ impl Session {
                     .collect();
                 let sel = SelectStmt {
                     ctes: sa.ctes.clone(),
+                    xml_namespaces: Vec::new(),
                     body: SetExpr::Query(QuerySpec {
                         distinct: sa.distinct,
                         top: sa.top.clone(),
@@ -6817,6 +6819,7 @@ impl Session {
     ) -> Result<SqlValue, SqlError> {
         let sel = SelectStmt {
             ctes: Vec::new(),
+            xml_namespaces: Vec::new(),
             body: SetExpr::Query(QuerySpec {
                 distinct: false,
                 top: None,
@@ -6915,6 +6918,76 @@ impl Session {
         exec_stmt: &ExecStmt,
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
+        if let Some(srv_name) = &exec_stmt.at_server {
+            let cfg = self.instance.get_linked_server(srv_name)?.ok_or_else(|| {
+                SqlError::new(
+                    7202,
+                    11,
+                    2,
+                    format!(
+                        "Could not find server '{srv_name}' in sys.servers. Verify that the correct server name was specified."
+                    ),
+                )
+            })?;
+            let sql_template = exec_stmt
+                .args
+                .first()
+                .map(|a| self.eval_expr_typed(&a.value, None))
+                .transpose()?
+                .map(|v| v.to_display_string())
+                .unwrap_or_default();
+            let mut param_vals = Vec::with_capacity(exec_stmt.args.len().saturating_sub(1));
+            for arg in exec_stmt.args.iter().skip(1) {
+                param_vals.push(self.eval_expr_typed(&arg.value, None)?);
+            }
+            let rendered = render_positional_placeholders(&sql_template, &param_vals);
+            let is_local = cfg.data_source.is_empty()
+                || cfg.data_source.eq_ignore_ascii_case("localhost")
+                || cfg.data_source.eq_ignore_ascii_case("127.0.0.1")
+                || cfg.data_source.eq_ignore_ascii_case("(local)")
+                || self
+                    .instance
+                    .resolve_database_name(&cfg.data_source)
+                    .ok()
+                    .flatten()
+                    .is_some();
+            if is_local {
+                let prev_db = self.current_db();
+                let target_db = cfg
+                    .catalog
+                    .clone()
+                    .filter(|c| !c.is_empty())
+                    .or_else(|| {
+                        if !cfg.data_source.is_empty()
+                            && !cfg.data_source.eq_ignore_ascii_case("localhost")
+                            && !cfg.data_source.eq_ignore_ascii_case("127.0.0.1")
+                            && !cfg.data_source.eq_ignore_ascii_case("(local)")
+                        {
+                            Some(cfg.data_source.clone())
+                        } else {
+                            None
+                        }
+                    });
+                if let Some(ref tdb) = target_db
+                    && !tdb.eq_ignore_ascii_case(&prev_db)
+                {
+                    self.execute_batch(&format!("USE [{}]", tdb.replace(']', "]]")))?;
+                }
+                let exec_res = self.execute_batch(&rendered);
+                if target_db.is_some() && !self.current_db().eq_ignore_ascii_case(&prev_db) {
+                    let _ = self.execute_batch(&format!("USE [{}]", prev_db.replace(']', "]]")));
+                }
+                outputs.extend(exec_res?);
+            } else {
+                let client = self.instance.linked_server_client().ok_or_else(|| {
+                    SqlError::internal("No LinkedServerClient configured on server instance.")
+                })?;
+                let rs = client.execute_query(&cfg, &rendered)?;
+                self.rowcount = rs.rows.len() as i32;
+                outputs.push(ExecOutput::ResultSet(rs));
+            }
+            return Ok(());
+        }
         let mut rpc_params = Vec::with_capacity(exec_stmt.args.len());
         let mut caller_var_refs: Vec<(usize, String)> = Vec::new();
         let mut cursor_out_targets: Vec<(Option<String>, usize, String)> = Vec::new();
@@ -11974,6 +12047,7 @@ impl Session {
                 {
                     let rowid_sel = SelectStmt {
                         ctes: sel.ctes.clone(),
+                        xml_namespaces: Vec::new(),
                         body: SetExpr::Query(QuerySpec {
                             distinct: false,
                             top: q.top.clone(),
@@ -11986,6 +12060,7 @@ impl Session {
                                 factor: TableFactor::Table {
                                     name: name.clone(),
                                     system_time: None,
+                                    tablesample: None,
                                     hints: Vec::new(),
                                     alias: None,
                                 },
@@ -12790,7 +12865,9 @@ fn factor_has_4part_table(tf: &TableFactor) -> bool {
     match tf {
         TableFactor::Table { name, .. } => name.parts.len() == 4,
         TableFactor::TableFunction { name, .. } => {
-            name.parts.len() == 1 && name.table_name().eq_ignore_ascii_case("OPENQUERY")
+            name.parts.len() == 1
+                && (name.table_name().eq_ignore_ascii_case("OPENQUERY")
+                    || name.table_name().eq_ignore_ascii_case("OPENROWSET"))
         }
         TableFactor::Derived { query, .. } => select_has_4part_table(query),
         _ => false,
@@ -13336,13 +13413,14 @@ fn format_resultset_as_xml_for_select(
                         .collect()
                 })
                 .collect();
-            pockettsql_catalog::xml::format_rows_as_xml_auto(
+            pockettsql_catalog::xml::format_rows_as_xml_auto_with_ns(
                 &col_names,
                 &col_tables,
                 &rows,
                 fx.root.as_deref(),
                 fx.elements,
                 fx.elements_xsinil,
+                &sel.xml_namespaces,
             )
         }
         ForXmlMode::Explicit => {
@@ -13369,7 +13447,7 @@ fn format_resultset_as_xml_for_select(
                 fx.elements_xsinil,
             )
         }
-        _ => format_resultset_as_xml(rs, fx),
+        _ => format_resultset_as_xml_with_ns(rs, fx, &sel.xml_namespaces),
     }
 }
 
@@ -13437,7 +13515,11 @@ fn derive_for_xml_auto_tables(sel: &SelectStmt, col_len: usize) -> Vec<String> {
     out
 }
 
-fn format_resultset_as_xml(rs: &ResultSet, fx: &ForXmlSpec) -> String {
+fn format_resultset_as_xml_with_ns(
+    rs: &ResultSet,
+    fx: &ForXmlSpec,
+    xml_namespaces: &[(Option<String>, String)],
+) -> String {
     let row_tag: Option<String> = match &fx.mode {
         ForXmlMode::Raw(opt) => Some(opt.clone().unwrap_or_else(|| "row".into())),
         ForXmlMode::Auto | ForXmlMode::Explicit => Some("row".into()),
@@ -13467,13 +13549,14 @@ fn format_resultset_as_xml(rs: &ResultSet, fx: &ForXmlSpec) -> String {
                 .collect()
         })
         .collect();
-    pockettsql_catalog::xml::format_rows_as_xml(
+    pockettsql_catalog::xml::format_rows_as_xml_with_ns(
         &col_names,
         &rows,
         row_tag.as_deref(),
         fx.root.as_deref(),
         use_elements,
         fx.elements_xsinil,
+        xml_namespaces,
     )
 }
 
@@ -14017,6 +14100,7 @@ impl Session {
                     TableFactor::Table {
                         name: ObjectName::single(tmp_name),
                         system_time: None,
+                        tablesample: None,
                         hints: Vec::new(),
                         alias: alias.clone().or_else(|| Some(remote_table.clone())),
                     },
@@ -14098,8 +14182,89 @@ impl Session {
                         TableFactor::Table {
                             name: ObjectName::single(tmp_name),
                             system_time: None,
+                            tablesample: None,
                             hints: Vec::new(),
                             alias: alias.clone().or_else(|| Some("openquery".into())),
+                        },
+                        true,
+                    ));
+                }
+                if name.parts.len() == 1 && name.table_name().eq_ignore_ascii_case("OPENROWSET") {
+                    if args.len() < 2 {
+                        return Err(SqlError::syntax(
+                            "OPENROWSET(BULK) requires file path and SINGLE_CLOB/SINGLE_NCLOB/SINGLE_BLOB.",
+                            1,
+                        ));
+                    }
+                    let raw_path = self.eval_expr_typed(&args[0], None)?.to_display_string();
+                    let mode = self
+                        .eval_expr_typed(&args[1], None)?
+                        .to_display_string()
+                        .to_ascii_uppercase();
+                    let resolved = self.instance.resolve_bulk_path(&raw_path)?;
+                    let bytes = std::fs::read(&resolved).map_err(|e| {
+                        SqlError::new(
+                            4860,
+                            16,
+                            1,
+                            format!(
+                                "Cannot bulk load. The file \"{raw_path}\" does not exist or could not be opened: {e}"
+                            ),
+                        )
+                    })?;
+                    let (col_ty, cell_val) = match mode.as_str() {
+                        "SINGLE_BLOB" => (SqlType::VarBinary(None), SqlValue::Binary(bytes)),
+                        "SINGLE_CLOB" => (
+                            SqlType::VarChar(None),
+                            SqlValue::String(String::from_utf8_lossy(&bytes).into_owned()),
+                        ),
+                        "SINGLE_NCLOB" => {
+                            let s = decode_nclob_bytes(&bytes);
+                            (SqlType::NVarChar(None), SqlValue::String(s))
+                        }
+                        other => {
+                            return Err(SqlError::syntax(
+                                format!("Unsupported OPENROWSET(BULK) option '{other}'."),
+                                1,
+                            ));
+                        }
+                    };
+                    let cdef = ColumnDef {
+                        name: "BulkColumn".into(),
+                        sql_type: col_ty,
+                        nullable: Some(true),
+                        identity: None,
+                        default: None,
+                        is_primary_key: false,
+                        is_unique: false,
+                        references: None,
+                        fk_constraint_name: None,
+                        collation: None,
+                        computed_expr: None,
+                        persisted: false,
+                        check_expr: None,
+                        check_constraint_name: None,
+                        is_row_start: false,
+                        is_row_end: false,
+                        masking_function: None,
+                        encrypted_with: None,
+                    };
+                    self.temp_counter += 1;
+                    let tmp_name = format!("#__openrowset_{}", self.temp_counter);
+                    let meta = self.create_temp_table(&tmp_name, &[cdef], &[], false)?;
+                    self.insert_rows_into_physical(
+                        &meta.physical_name,
+                        &["BulkColumn".to_string()],
+                        &[vec![cell_val]],
+                    )?;
+                    temps.push(tmp_name.clone());
+                    return Ok((
+                        TableFactor::Table {
+                            name: ObjectName::single(tmp_name),
+                            system_time: None,
+                            tablesample: None,
+                            hints: Vec::new(),
+                            alias: alias.clone().or_else(|| Some("openrowset".into())),
                         },
                         true,
                     ));
@@ -14218,6 +14383,7 @@ impl Session {
                     TableFactor::Table {
                         name: ObjectName::single(tmp_name),
                         system_time: None,
+                        tablesample: None,
                         hints: Vec::new(),
                         alias: alias.clone().or_else(|| Some(tbl.to_string())),
                     },
@@ -14446,6 +14612,7 @@ fn build_target_select(
             factor: TableFactor::Table {
                 name: target.clone(),
                 system_time: None,
+                tablesample: None,
                 hints: Vec::new(),
                 alias: alias.map(|s| s.to_string()),
             },
@@ -14472,6 +14639,7 @@ fn build_target_select(
         .collect();
     SelectStmt {
         ctes: Vec::new(),
+        xml_namespaces: Vec::new(),
         body: SetExpr::Query(QuerySpec {
             distinct: false,
             top: top.cloned(),
@@ -14970,6 +15138,8 @@ fn bind_and_run_udf<'c>(
         login_name,
         vars,
         table_vars: init_table_vars,
+        cursors: HashMap::new(),
+        fetch_status: -1,
         rowcount: 0,
         last_error: 0,
         last_catch_error: None,
@@ -15172,6 +15342,8 @@ fn sql_value_to_mstvf_json_cell(val: SqlValue) -> serde_json::Value {
     }
 }
 
+type UdfCursorState = Option<(Vec<Vec<SqlValue>>, isize)>;
+
 struct ScalarUdfVm<'c> {
     conn: &'c Connection,
     session_id: u64,
@@ -15179,6 +15351,8 @@ struct ScalarUdfVm<'c> {
     login_name: String,
     vars: HashMap<String, (SqlType, SqlValue)>,
     table_vars: HashMap<String, (Vec<ColumnDef>, Vec<Vec<SqlValue>>)>,
+    cursors: HashMap<String, (SelectStmt, UdfCursorState)>,
+    fetch_status: i32,
     rowcount: i32,
     last_error: i32,
     last_catch_error: Option<SqlError>,
@@ -15204,7 +15378,7 @@ impl SessionVarsView for ScalarUdfVm<'_> {
                 SqlValue::String("MSSQLSERVER".into()),
             )),
             "TRANCOUNT" => Some((SqlType::Int, SqlValue::Int(0))),
-            "FETCH_STATUS" => Some((SqlType::Int, SqlValue::Int(-1))),
+            "FETCH_STATUS" => Some((SqlType::Int, SqlValue::Int(self.fetch_status))),
             other => builtin_static_sys_var(other),
         }
     }
@@ -15290,7 +15464,11 @@ impl ScalarUdfVm<'_> {
                 Stmt::Declare(decls) => {
                     for d in decls {
                         if let Some(tt_obj) = &d.table_type {
-                            if let Some(base_ty) = resolve_alias_obj_on_conn(self.conn, tt_obj).ok().flatten() {
+                            if let Some(cols) = resolve_table_type_cols(self.conn, tt_obj).ok().flatten() {
+                                self.table_vars
+                                    .entry(normalize_tv_name(&d.name))
+                                    .or_insert_with(|| (cols, Vec::new()));
+                            } else if let Some(base_ty) = resolve_alias_obj_on_conn(self.conn, tt_obj).ok().flatten() {
                                 self.vars
                                     .entry(d.name.to_ascii_lowercase())
                                     .or_insert_with(|| (base_ty, SqlValue::Null));
@@ -15332,6 +15510,15 @@ impl ScalarUdfVm<'_> {
     }
 
     fn run_query(&self, sel: &SelectStmt) -> Result<ResultSet, SqlError> {
+        let tv_sel = if self.table_vars.is_empty() {
+            None
+        } else {
+            Some(rewrite_select_for_tv(sel, &self.table_vars, None))
+        };
+        self.run_query_raw(tv_sel.as_ref().unwrap_or(sel))
+    }
+
+    fn run_query_raw(&self, sel: &SelectStmt) -> Result<ResultSet, SqlError> {
         let rw_sel = pockettsql_planner::rewrite_select(sel);
         let eff_sel = rw_sel.as_ref().unwrap_or(sel);
         let bound = bind_select(eff_sel, self.conn, self)?;
@@ -15365,6 +15552,7 @@ impl ScalarUdfVm<'_> {
     fn eval_expr(&self, expr: &Expr, expected: Option<&SqlType>) -> Result<SqlValue, SqlError> {
         let sel = SelectStmt {
             ctes: Vec::new(),
+            xml_namespaces: Vec::new(),
             body: SetExpr::Query(QuerySpec {
                 distinct: false,
                 top: None,
@@ -15478,18 +15666,41 @@ impl ScalarUdfVm<'_> {
             },
             Stmt::Declare(decls) => {
                 for d in decls {
-                    if d.table_type.is_some() {
-                        return Err(SqlError::internal(
-                            "Table variables inside scalar UDF are not supported yet.",
+                    if let Some(tt_obj) = &d.table_type {
+                        if let Some(cols) = resolve_table_type_cols(self.conn, tt_obj)? {
+                            self.table_vars
+                                .entry(normalize_tv_name(&d.name))
+                                .or_insert_with(|| (cols, Vec::new()));
+                            continue;
+                        }
+                        if let Some(base_ty) = resolve_alias_obj_on_conn(self.conn, tt_obj)? {
+                            let val = if let Some(expr) = &d.init {
+                                self.eval_expr(expr, Some(&base_ty))?
+                            } else {
+                                SqlValue::Null
+                            };
+                            self.vars
+                                .insert(d.name.to_ascii_lowercase(), (base_ty, val));
+                            continue;
+                        }
+                        return Err(SqlError::new(
+                            2715,
+                            16,
+                            3,
+                            format!(
+                                "Column, parameter, or variable : Cannot find data type {}.",
+                                tt_obj.display()
+                            ),
                         ));
                     }
+                    let (eff_ty, _) = resolve_sql_type_alias(self.conn, &d.sql_type)?;
                     let val = if let Some(expr) = &d.init {
-                        self.eval_expr(expr, Some(&d.sql_type))?
+                        self.eval_expr(expr, Some(&eff_ty))?
                     } else {
                         SqlValue::Null
                     };
                     self.vars
-                        .insert(d.name.to_ascii_lowercase(), (d.sql_type.clone(), val));
+                        .insert(d.name.to_ascii_lowercase(), (eff_ty, val));
                 }
                 Ok(FlowSignal::None)
             }
@@ -15541,6 +15752,7 @@ impl ScalarUdfVm<'_> {
                         .collect();
                     let sel = SelectStmt {
                         ctes: sa.ctes.clone(),
+                        xml_namespaces: Vec::new(),
                         body: SetExpr::Query(QuerySpec {
                             distinct: sa.distinct,
                             top: sa.top.clone(),
@@ -15602,6 +15814,7 @@ impl ScalarUdfVm<'_> {
                     .collect();
                 let sel = SelectStmt {
                     ctes: sa.ctes.clone(),
+                    xml_namespaces: Vec::new(),
                     body: SetExpr::Query(QuerySpec {
                         distinct: sa.distinct,
                         top: sa.top.clone(),
@@ -15769,18 +15982,253 @@ impl ScalarUdfVm<'_> {
                 }
                 Ok(FlowSignal::None)
             }
+            Stmt::Update(upd) => {
+                let tv_key = normalize_tv_name(upd.target.table_name());
+                let Some((cols_def, _)) = self.table_vars.get(&tv_key).cloned() else {
+                    return Err(SqlError::invalid_object(&upd.target.display()));
+                };
+                let mut target_col_indices = Vec::with_capacity(upd.assignments.len());
+                let mut proj = vec![SelectItem::Expr {
+                    expr: Expr::Ident("__tv_idx".into()),
+                    alias: Some("__tv_idx".into()),
+                }];
+                for (cname, rhs_expr) in &upd.assignments {
+                    let pos = cols_def
+                        .iter()
+                        .position(|c| c.name.eq_ignore_ascii_case(cname))
+                        .ok_or_else(|| SqlError::invalid_column(cname))?;
+                    target_col_indices.push(pos);
+                    proj.push(SelectItem::Expr {
+                        expr: rhs_expr.clone(),
+                        alias: None,
+                    });
+                }
+                let eff_from = if upd.from.is_empty() {
+                    vec![pockettsql_parser::TableRef {
+                        factor: TableFactor::Table {
+                            name: upd.target.clone(),
+                            system_time: None,
+                            tablesample: None,
+                            hints: Vec::new(),
+                            alias: upd.alias.clone(),
+                        },
+                        joins: Vec::new(),
+                    }]
+                } else {
+                    upd.from.clone()
+                };
+                let sel = SelectStmt {
+                    ctes: upd.ctes.clone(),
+                    xml_namespaces: Vec::new(),
+                    body: SetExpr::Query(QuerySpec {
+                        distinct: false,
+                        top: upd.top.clone(),
+                        projection: proj,
+                        into: None,
+                        from: eff_from,
+                        where_clause: upd.where_clause.clone(),
+                        group_by: Vec::new(),
+                        group_by_sets: None,
+                        having: None,
+                        window_defs: Vec::new(),
+                    }),
+                    order_by: Vec::new(),
+                    offset: None,
+                    fetch: None,
+                    for_json: None,
+                    for_xml: None,
+                    max_recursion: None,
+                    query_hints: Default::default(),
+                };
+                let rw = rewrite_select_for_tv(&sel, &self.table_vars, Some(&tv_key));
+                let rs = self.run_query_raw(&rw)?;
+                let mut updated = 0i32;
+                if let Some((_, rows_vec)) = self.table_vars.get_mut(&tv_key) {
+                    for row in rs.rows {
+                        let Some(idx) = row
+                            .first()
+                            .and_then(|v| v.as_i64().ok().flatten())
+                            .and_then(|i| usize::try_from(i).ok())
+                        else {
+                            continue;
+                        };
+                        if let Some(target_row) = rows_vec.get_mut(idx) {
+                            for (&col_pos, val) in target_col_indices.iter().zip(row.iter().skip(1))
+                            {
+                                target_row[col_pos] =
+                                    coerce_value(val.clone(), &cols_def[col_pos].sql_type)?;
+                            }
+                            updated += 1;
+                        }
+                    }
+                }
+                self.rowcount = updated;
+                Ok(FlowSignal::None)
+            }
             Stmt::Delete(del) => {
                 let tv_key = normalize_tv_name(del.target.table_name());
-                if let Some((_, rows_vec)) = self.table_vars.get_mut(&tv_key)
-                    && del.where_clause.is_none()
-                {
-                    self.rowcount = rows_vec.len() as i32;
-                    rows_vec.clear();
+                if !self.table_vars.contains_key(&tv_key) {
+                    return Err(SqlError::invalid_object(&del.target.display()));
+                }
+                if del.where_clause.is_none() && del.from.is_empty() && del.top.is_none() {
+                    if let Some((_, rows_vec)) = self.table_vars.get_mut(&tv_key) {
+                        self.rowcount = rows_vec.len() as i32;
+                        rows_vec.clear();
+                    }
                     return Ok(FlowSignal::None);
                 }
-                Err(SqlError::internal(
-                    "Filtered DELETE on table variable inside UDF is not supported.",
-                ))
+                let eff_from = if del.from.is_empty() {
+                    vec![pockettsql_parser::TableRef {
+                        factor: TableFactor::Table {
+                            name: del.target.clone(),
+                            system_time: None,
+                            tablesample: None,
+                            hints: Vec::new(),
+                            alias: del.alias.clone(),
+                        },
+                        joins: Vec::new(),
+                    }]
+                } else {
+                    del.from.clone()
+                };
+                let sel = SelectStmt {
+                    ctes: del.ctes.clone(),
+                    xml_namespaces: Vec::new(),
+                    body: SetExpr::Query(QuerySpec {
+                        distinct: false,
+                        top: del.top.clone(),
+                        projection: vec![SelectItem::Expr {
+                            expr: Expr::Ident("__tv_idx".into()),
+                            alias: Some("__tv_idx".into()),
+                        }],
+                        into: None,
+                        from: eff_from,
+                        where_clause: del.where_clause.clone(),
+                        group_by: Vec::new(),
+                        group_by_sets: None,
+                        having: None,
+                        window_defs: Vec::new(),
+                    }),
+                    order_by: Vec::new(),
+                    offset: None,
+                    fetch: None,
+                    for_json: None,
+                    for_xml: None,
+                    max_recursion: None,
+                    query_hints: Default::default(),
+                };
+                let rw = rewrite_select_for_tv(&sel, &self.table_vars, Some(&tv_key));
+                let rs = self.run_query_raw(&rw)?;
+                let mut to_del: HashSet<usize> = HashSet::new();
+                for row in rs.rows {
+                    if let Some(i) = row
+                        .first()
+                        .and_then(|v| v.as_i64().ok().flatten())
+                        .and_then(|n| usize::try_from(n).ok())
+                    {
+                        to_del.insert(i);
+                    }
+                }
+                if let Some((_, rows_vec)) = self.table_vars.get_mut(&tv_key) {
+                    let mut idx = 0usize;
+                    let mut removed = 0i32;
+                    rows_vec.retain(|_| {
+                        let keep = !to_del.contains(&idx);
+                        idx += 1;
+                        if !keep {
+                            removed += 1;
+                        }
+                        keep
+                    });
+                    self.rowcount = removed;
+                }
+                Ok(FlowSignal::None)
+            }
+            Stmt::DeclareCursor { name, query, .. } => {
+                self.cursors
+                    .insert(name.to_ascii_lowercase(), (*query.clone(), None));
+                Ok(FlowSignal::None)
+            }
+            Stmt::OpenCursor { name, .. } => {
+                let key = name.to_ascii_lowercase();
+                let Some(q) = self.cursors.get(&key).map(|(q, _)| q.clone()) else {
+                    return Err(SqlError::new(
+                        16916,
+                        16,
+                        1,
+                        format!("A cursor with the name '{name}' does not exist."),
+                    ));
+                };
+                let rs = self.run_query(&q)?;
+                if let Some((_, st)) = self.cursors.get_mut(&key) {
+                    *st = Some((rs.rows, -1));
+                }
+                Ok(FlowSignal::None)
+            }
+            Stmt::FetchCursor {
+                orientation,
+                name,
+                into_vars,
+                ..
+            } => {
+                let key = name.to_ascii_lowercase();
+                let fetched: Option<Vec<SqlValue>> = {
+                    let pre_step = match orientation {
+                        FetchOrientation::Absolute(e) | FetchOrientation::Relative(e) => {
+                            Some(self.eval_expr(e, Some(&SqlType::Int))?.as_i64()?.unwrap_or(0) as isize)
+                        }
+                        _ => None,
+                    };
+                    let Some((_, Some((rows, pos)))) = self.cursors.get_mut(&key) else {
+                        self.fetch_status = -1;
+                        return Ok(FlowSignal::None);
+                    };
+                    let n = rows.len() as isize;
+                    let next_pos = match orientation {
+                        FetchOrientation::Next => *pos + 1,
+                        FetchOrientation::Prior => *pos - 1,
+                        FetchOrientation::First => 0,
+                        FetchOrientation::Last => n - 1,
+                        FetchOrientation::Absolute(_) => {
+                            let step = pre_step.unwrap_or(0);
+                            if step > 0 { step - 1 } else if step < 0 { n + step } else { -1 }
+                        }
+                        FetchOrientation::Relative(_) => {
+                            *pos + pre_step.unwrap_or(0)
+                        }
+                    };
+                    if next_pos >= 0 && next_pos < n {
+                        *pos = next_pos;
+                        Some(rows[next_pos as usize].clone())
+                    } else {
+                        *pos = next_pos;
+                        None
+                    }
+                };
+                if let Some(vals) = fetched {
+                    self.fetch_status = 0;
+                    for (vname, val) in into_vars.iter().zip(vals.into_iter()) {
+                        let vkey = vname.to_ascii_lowercase();
+                        if let Some((ty, _)) = self.vars.get(&vkey).cloned() {
+                            let coerced = coerce_value(val, &ty)?;
+                            self.vars.insert(vkey, (ty, coerced));
+                        }
+                    }
+                } else {
+                    self.fetch_status = -1;
+                }
+                Ok(FlowSignal::None)
+            }
+            Stmt::CloseCursor { name, .. } => {
+                let key = name.to_ascii_lowercase();
+                if let Some((_, st)) = self.cursors.get_mut(&key) {
+                    *st = None;
+                }
+                Ok(FlowSignal::None)
+            }
+            Stmt::DeallocateCursor { name, .. } => {
+                self.cursors.remove(&name.to_ascii_lowercase());
+                Ok(FlowSignal::None)
             }
             Stmt::Return(expr) => {
                 let val = match expr {
@@ -15793,6 +16241,279 @@ impl ScalarUdfVm<'_> {
                 "Statement not supported in scalar UDF: {other:?}"
             ))),
         }
+    }
+}
+
+fn resolve_table_type_cols(
+    conn: &Connection,
+    tt_obj: &ObjectName,
+) -> Result<Option<Vec<ColumnDef>>, SqlError> {
+    let schema = tt_obj.schema_name().unwrap_or("dbo");
+    let tbl = tt_obj.table_name();
+    let Some((_, json_str)) = find_table_type(conn, schema, tbl)?.or_else(|| {
+        if tt_obj.schema_name().is_none() {
+            find_table_type(conn, "dbo", tbl).ok().flatten()
+        } else {
+            None
+        }
+    }) else {
+        return Ok(None);
+    };
+    let val: serde_json::Value = serde_json::from_str(&json_str)
+        .map_err(|e| SqlError::internal(format!("Corrupt table type metadata: {e}")))?;
+    let ddl = val
+        .get("ddl")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| SqlError::internal("Missing ddl in table type metadata."))?;
+    let batch = parse_batch(ddl)?;
+    if let Some(Stmt::CreateTable(ct)) = batch.statements.first() {
+        Ok(Some(ct.columns.clone()))
+    } else {
+        Ok(None)
+    }
+}
+
+fn sql_value_to_expr(v: &SqlValue) -> Expr {
+    match v {
+        SqlValue::Null => Expr::Null,
+        SqlValue::Bit(b) => Expr::Int(if *b { "1" } else { "0" }.into()),
+        SqlValue::TinyInt(n) => Expr::Int(n.to_string()),
+        SqlValue::SmallInt(n) => Expr::Int(n.to_string()),
+        SqlValue::Int(n) => Expr::Int(n.to_string()),
+        SqlValue::BigInt(n) => Expr::Int(n.to_string()),
+        SqlValue::Real(f) => Expr::Float(f.to_string()),
+        SqlValue::Float(f) => Expr::Float(f.to_string()),
+        SqlValue::Decimal(d) => Expr::Float(d.to_string()),
+        SqlValue::Binary(b) => Expr::Binary(b.clone()),
+        other => Expr::String {
+            value: other.to_display_string(),
+            is_unicode: true,
+        },
+    }
+}
+
+fn rewrite_select_for_tv(
+    sel: &SelectStmt,
+    tvs: &HashMap<String, (Vec<ColumnDef>, Vec<Vec<SqlValue>>)>,
+    inject_idx_for: Option<&str>,
+) -> SelectStmt {
+    let mut out = sel.clone();
+    out.ctes = out
+        .ctes
+        .into_iter()
+        .map(|mut c| {
+            c.query = Box::new(rewrite_select_for_tv(&c.query, tvs, inject_idx_for));
+            c
+        })
+        .collect();
+    out.body = rewrite_set_expr_for_tv(&out.body, tvs, inject_idx_for);
+    out
+}
+
+fn rewrite_set_expr_for_tv(
+    se: &SetExpr,
+    tvs: &HashMap<String, (Vec<ColumnDef>, Vec<Vec<SqlValue>>)>,
+    inject_idx_for: Option<&str>,
+) -> SetExpr {
+    match se {
+        SetExpr::Query(q) => {
+            let mut nq = q.clone();
+            nq.from = q
+                .from
+                .iter()
+                .map(|tr| pockettsql_parser::TableRef {
+                    factor: rewrite_factor_for_tv(&tr.factor, tvs, inject_idx_for),
+                    joins: tr
+                        .joins
+                        .iter()
+                        .map(|j| pockettsql_parser::Join {
+                            join_type: j.join_type,
+                            hint: j.hint,
+                            right: rewrite_factor_for_tv(&j.right, tvs, inject_idx_for),
+                            on: j.on.clone(),
+                        })
+                        .collect(),
+                })
+                .collect();
+            SetExpr::Query(nq)
+        }
+        SetExpr::SetOp { op, all, left, right } => SetExpr::SetOp {
+            op: *op,
+            all: *all,
+            left: Box::new(rewrite_set_expr_for_tv(left, tvs, inject_idx_for)),
+            right: Box::new(rewrite_set_expr_for_tv(right, tvs, inject_idx_for)),
+        },
+        SetExpr::Parenthesized(s) => SetExpr::Parenthesized(Box::new(rewrite_select_for_tv(
+            s,
+            tvs,
+            inject_idx_for,
+        ))),
+    }
+}
+
+fn rewrite_factor_for_tv(
+    tf: &TableFactor,
+    tvs: &HashMap<String, (Vec<ColumnDef>, Vec<Vec<SqlValue>>)>,
+    inject_idx_for: Option<&str>,
+) -> TableFactor {
+    match tf {
+        TableFactor::Table { name, alias, .. } if name.parts.len() == 1 => {
+            let tv_key = normalize_tv_name(name.table_name());
+            let Some((cols_def, rows_vec)) = tvs.get(&tv_key) else {
+                return tf.clone();
+            };
+            let qual = alias
+                .clone()
+                .unwrap_or_else(|| name.table_name().to_string());
+            let add_idx = inject_idx_for.is_some_and(|k| k == tv_key);
+            if rows_vec.is_empty() {
+                let mut proj = Vec::new();
+                if add_idx {
+                    proj.push(SelectItem::Expr {
+                        expr: Expr::Cast {
+                            expr: Box::new(Expr::Null),
+                            sql_type: SqlType::Int,
+                            is_try: false,
+                        },
+                        alias: Some("__tv_idx".into()),
+                    });
+                }
+                for c in cols_def {
+                    proj.push(SelectItem::Expr {
+                        expr: Expr::Cast {
+                            expr: Box::new(Expr::Null),
+                            sql_type: c.sql_type.clone(),
+                            is_try: false,
+                        },
+                        alias: Some(c.name.clone()),
+                    });
+                }
+                return TableFactor::Derived {
+                    query: Box::new(SelectStmt {
+                        ctes: Vec::new(),
+                        xml_namespaces: Vec::new(),
+                        body: SetExpr::Query(QuerySpec {
+                            distinct: false,
+                            top: None,
+                            projection: proj,
+                            into: None,
+                            from: Vec::new(),
+                            where_clause: Some(Expr::BinaryOp {
+                                op: pockettsql_parser::BinaryOp::Eq,
+                                left: Box::new(Expr::Int("1".into())),
+                                right: Box::new(Expr::Int("0".into())),
+                            }),
+                            group_by: Vec::new(),
+                            group_by_sets: None,
+                            having: None,
+                            window_defs: Vec::new(),
+                        }),
+                        order_by: Vec::new(),
+                        offset: None,
+                        fetch: None,
+                        for_json: None,
+                        for_xml: None,
+                        max_recursion: None,
+                        query_hints: Default::default(),
+                    }),
+                    alias: qual,
+                    columns: Vec::new(),
+                };
+            }
+            let mut col_names = Vec::new();
+            if add_idx {
+                col_names.push("__tv_idx".to_string());
+            }
+            for c in cols_def {
+                col_names.push(c.name.clone());
+            }
+            let val_rows: Vec<Vec<Expr>> = rows_vec
+                .iter()
+                .enumerate()
+                .map(|(idx, r)| {
+                    let mut erow = Vec::with_capacity(col_names.len());
+                    if add_idx {
+                        erow.push(Expr::Int(idx.to_string()));
+                    }
+                    for v in r {
+                        erow.push(sql_value_to_expr(v));
+                    }
+                    erow
+                })
+                .collect();
+            TableFactor::Values {
+                rows: val_rows,
+                alias: qual,
+                columns: col_names,
+            }
+        }
+        TableFactor::Derived {
+            query,
+            alias,
+            columns,
+        } => TableFactor::Derived {
+            query: Box::new(rewrite_select_for_tv(query, tvs, inject_idx_for)),
+            alias: alias.clone(),
+            columns: columns.clone(),
+        },
+        _ => tf.clone(),
+    }
+}
+
+fn render_positional_placeholders(template: &str, args: &[SqlValue]) -> String {
+    if args.is_empty() {
+        return template.to_string();
+    }
+    let mut out = String::with_capacity(template.len() + 32);
+    let mut chars = template.chars().peekable();
+    let mut in_sq = false;
+    let mut arg_idx = 0usize;
+    while let Some(ch) = chars.next() {
+        if ch == '\'' {
+            out.push(ch);
+            if in_sq && chars.peek() == Some(&'\'') {
+                out.push('\'');
+                chars.next();
+            } else {
+                in_sq = !in_sq;
+            }
+        } else if ch == '?' && !in_sq && arg_idx < args.len() {
+            let lit = match &args[arg_idx] {
+                SqlValue::Null => "NULL".to_string(),
+                SqlValue::Bit(b) => if *b { "1" } else { "0" }.to_string(),
+                SqlValue::TinyInt(n) => n.to_string(),
+                SqlValue::SmallInt(n) => n.to_string(),
+                SqlValue::Int(n) => n.to_string(),
+                SqlValue::BigInt(n) => n.to_string(),
+                SqlValue::Real(f) => f.to_string(),
+                SqlValue::Float(f) => f.to_string(),
+                SqlValue::Decimal(d) => d.to_string(),
+                other => format!("N'{}'", other.to_display_string().replace('\'', "''")),
+            };
+            out.push_str(&lit);
+            arg_idx += 1;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn decode_nclob_bytes(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let u16s: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&u16s)
+    } else if bytes.starts_with(&[0xFE, 0xFF]) {
+        let u16s: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&u16s)
+    } else {
+        String::from_utf8_lossy(bytes).into_owned()
     }
 }
 
@@ -16206,7 +16927,7 @@ fn sql_value_as_i64(v: &SqlValue) -> Option<i64> {
 }
 
 fn select_is_compiled_cacheable(sel: &SelectStmt) -> bool {
-    if sel.for_json.is_some() || sel.for_xml.is_some() {
+    if sel.for_json.is_some() || sel.for_xml.is_some() || !sel.xml_namespaces.is_empty() {
         return false;
     }
     set_expr_is_compiled_cacheable(&sel.body)
@@ -16245,9 +16966,14 @@ fn factor_is_compiled_cacheable(f: &TableFactor) -> bool {
         TableFactor::Table {
             name,
             system_time,
+            tablesample,
             ..
         } => {
-            if system_time.is_some() || name.parts.len() > 2 || name.db_name().is_some() {
+            if system_time.is_some()
+                || tablesample.is_some()
+                || name.parts.len() > 2
+                || name.db_name().is_some()
+            {
                 return false;
             }
             let tbl = name.table_name();
@@ -16265,6 +16991,7 @@ fn factor_is_compiled_cacheable(f: &TableFactor) -> bool {
         TableFactor::Values { .. } => true,
         TableFactor::TableFunction { name, .. } => {
             !name.table_name().eq_ignore_ascii_case("OPENQUERY")
+                && !name.table_name().eq_ignore_ascii_case("OPENROWSET")
                 && !name.table_name().eq_ignore_ascii_case("OPENXML")
         }
         TableFactor::XmlNodes { .. }

@@ -1648,6 +1648,8 @@ fn lower_table_ref(
                     let fn_upper = name.table_name().to_ascii_uppercase();
                     if fn_upper != "OPENJSON"
                         && fn_upper != "STRING_SPLIT"
+                        && fn_upper != "REGEXP_MATCHES"
+                        && fn_upper != "REGEXP_SPLIT_TO_TABLE"
                         && !fn_upper.starts_with("CHANGETABLE")
                         && !fn_upper.starts_with("FN_CDC_")
                         && fn_upper != "GENERATE_SERIES"
@@ -2117,6 +2119,7 @@ fn lower_table_factor(
         TableFactor::Table {
             name,
             system_time,
+            tablesample,
             alias,
             ..
         } => {
@@ -2194,6 +2197,29 @@ fn lower_table_factor(
                             "(SELECT {col_csv} FROM {union_src} WHERE {pred}) AS {}",
                             sqlite_ident(&qual)
                         )
+                    } else if let Some(ts) = tablesample {
+                        let val_sql = lower_expr(&ts.expr, ctx, outer_scope)?.sql;
+                        let seed_sql = match &ts.repeatable {
+                            Some(se) => lower_expr(se, ctx, outer_scope)?.sql,
+                            None => "NULL".to_string(),
+                        };
+                        let col_list: Vec<String> =
+                            cols.iter().map(|c| sqlite_ident(&c.name)).collect();
+                        let col_csv = if col_list.is_empty() {
+                            "*".to_string()
+                        } else {
+                            col_list.join(", ")
+                        };
+                        let sub_sql = if ts.is_percent {
+                            format!(
+                                "(SELECT {col_csv} FROM {phys} WHERE tsql_tablesample_keep(rowid, {val_sql}, 1, {seed_sql}) = 1)"
+                            )
+                        } else {
+                            format!(
+                                "(SELECT {col_csv} FROM {phys} ORDER BY tsql_tablesample_keep(rowid, 0, 0, {seed_sql}), rowid LIMIT CAST(({val_sql}) AS INTEGER))"
+                            )
+                        };
+                        format!("{sub_sql} AS {}", sqlite_ident(&qual))
                     } else {
                         format!("{phys} AS {}", sqlite_ident(&qual))
                     };
@@ -2536,6 +2562,115 @@ fn lower_table_factor(
                             nullable: false,
                             is_identity: false,
                             computed_sql: Some(format!("(CAST({q_ident}.\"key\" AS INTEGER) + 1)")),
+                        },
+                    ];
+                    Ok((sql, scope))
+                }
+                "REGEXP_MATCHES" => {
+                    if ctx.vars.compat_level() < 170 {
+                        return Err(SqlError::invalid_object("REGEXP_MATCHES"));
+                    }
+                    if args.len() < 2 {
+                        return Err(SqlError::syntax(
+                            "REGEXP_MATCHES requires string and pattern arguments.",
+                            1,
+                        ));
+                    }
+                    let mut l_args = Vec::with_capacity(args.len());
+                    for a in args {
+                        l_args.push(lower_expr(a, ctx, outer_scope)?.sql);
+                    }
+                    let q_ident = sqlite_ident(&qual);
+                    let sql = format!(
+                        "json_each(tsql_regexp_matches_json({})) AS {q_ident}",
+                        l_args.join(", ")
+                    );
+                    let scope = vec![
+                        ScopeColumn {
+                            qualifier: Some(qual.clone()),
+                            display_name: "match_id".into(),
+                            physical_name: "match_id".into(),
+                            sql_type: SqlType::Int,
+                            nullable: false,
+                            is_identity: false,
+                            computed_sql: Some(format!("CAST(json_extract({q_ident}.\"value\", '$.match_id') AS INTEGER)")),
+                        },
+                        ScopeColumn {
+                            qualifier: Some(qual.clone()),
+                            display_name: "start_position".into(),
+                            physical_name: "start_position".into(),
+                            sql_type: SqlType::Int,
+                            nullable: false,
+                            is_identity: false,
+                            computed_sql: Some(format!("CAST(json_extract({q_ident}.\"value\", '$.start_position') AS INTEGER)")),
+                        },
+                        ScopeColumn {
+                            qualifier: Some(qual.clone()),
+                            display_name: "end_position".into(),
+                            physical_name: "end_position".into(),
+                            sql_type: SqlType::Int,
+                            nullable: false,
+                            is_identity: false,
+                            computed_sql: Some(format!("CAST(json_extract({q_ident}.\"value\", '$.end_position') AS INTEGER)")),
+                        },
+                        ScopeColumn {
+                            qualifier: Some(qual.clone()),
+                            display_name: "match_value".into(),
+                            physical_name: "match_value".into(),
+                            sql_type: SqlType::NVarChar(None),
+                            nullable: true,
+                            is_identity: false,
+                            computed_sql: Some(format!("json_extract({q_ident}.\"value\", '$.match_value')")),
+                        },
+                        ScopeColumn {
+                            qualifier: Some(qual),
+                            display_name: "substring_matches".into(),
+                            physical_name: "substring_matches".into(),
+                            sql_type: SqlType::NVarChar(None),
+                            nullable: true,
+                            is_identity: false,
+                            computed_sql: Some(format!("json_extract({q_ident}.\"value\", '$.substring_matches')")),
+                        },
+                    ];
+                    Ok((sql, scope))
+                }
+                "REGEXP_SPLIT_TO_TABLE" => {
+                    if ctx.vars.compat_level() < 170 {
+                        return Err(SqlError::invalid_object("REGEXP_SPLIT_TO_TABLE"));
+                    }
+                    if args.len() < 2 {
+                        return Err(SqlError::syntax(
+                            "REGEXP_SPLIT_TO_TABLE requires string and pattern arguments.",
+                            1,
+                        ));
+                    }
+                    let mut l_args = Vec::with_capacity(args.len());
+                    for a in args {
+                        l_args.push(lower_expr(a, ctx, outer_scope)?.sql);
+                    }
+                    let q_ident = sqlite_ident(&qual);
+                    let sql = format!(
+                        "json_each(tsql_regexp_split_json({})) AS {q_ident}",
+                        l_args.join(", ")
+                    );
+                    let scope = vec![
+                        ScopeColumn {
+                            qualifier: Some(qual.clone()),
+                            display_name: "value".into(),
+                            physical_name: "value".into(),
+                            sql_type: SqlType::NVarChar(None),
+                            nullable: true,
+                            is_identity: false,
+                            computed_sql: Some(format!("json_extract({q_ident}.\"value\", '$.value')")),
+                        },
+                        ScopeColumn {
+                            qualifier: Some(qual),
+                            display_name: "ordinal".into(),
+                            physical_name: "ordinal".into(),
+                            sql_type: SqlType::BigInt,
+                            nullable: false,
+                            is_identity: false,
+                            computed_sql: Some(format!("CAST(json_extract({q_ident}.\"value\", '$.ordinal') AS INTEGER)")),
                         },
                     ];
                     Ok((sql, scope))

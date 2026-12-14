@@ -971,12 +971,38 @@ pub fn format_rows_as_xml(
     use_elements: bool,
     elements_xsinil: bool,
 ) -> String {
+    format_rows_as_xml_with_ns(col_names, rows, row_tag, root, use_elements, elements_xsinil, &[])
+}
+
+fn build_xmlns_attr(elements_xsinil: bool, xml_namespaces: &[(Option<String>, String)]) -> String {
     let mut out = String::new();
-    let xmlns_attr = if elements_xsinil {
-        " xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\""
-    } else {
-        ""
-    };
+    if elements_xsinil {
+        out.push_str(" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"");
+    }
+    for (prefix_opt, uri) in xml_namespaces {
+        match prefix_opt {
+            Some(p) => {
+                out.push_str(&format!(" xmlns:{p}=\"{}\"", escape_xml_attr(uri)));
+            }
+            None => {
+                out.push_str(&format!(" xmlns=\"{}\"", escape_xml_attr(uri)));
+            }
+        }
+    }
+    out
+}
+
+pub fn format_rows_as_xml_with_ns(
+    col_names: &[String],
+    rows: &[Vec<Option<String>>],
+    row_tag: Option<&str>,
+    root: Option<&str>,
+    use_elements: bool,
+    elements_xsinil: bool,
+    xml_namespaces: &[(Option<String>, String)],
+) -> String {
+    let mut out = String::new();
+    let xmlns_attr = build_xmlns_attr(elements_xsinil, xml_namespaces);
 
     for row in rows {
         let mut root_elem = XmlElemBuild::default();
@@ -996,7 +1022,7 @@ pub fn format_rows_as_xml(
             }
         }
         if let Some(tag) = row_tag {
-            let row_xmlns = if root.is_none() { xmlns_attr } else { "" };
+            let row_xmlns = if root.is_none() { &xmlns_attr } else { "" };
             root_elem.write_element(tag, row_xmlns, &mut out);
         } else {
             root_elem.write_children(&mut out);
@@ -1018,6 +1044,26 @@ pub fn format_rows_as_xml_auto(
     use_elements: bool,
     elements_xsinil: bool,
 ) -> String {
+    format_rows_as_xml_auto_with_ns(
+        col_names,
+        col_tables,
+        rows,
+        root,
+        use_elements,
+        elements_xsinil,
+        &[],
+    )
+}
+
+pub fn format_rows_as_xml_auto_with_ns(
+    col_names: &[String],
+    col_tables: &[String],
+    rows: &[Vec<Option<String>>],
+    root: Option<&str>,
+    use_elements: bool,
+    elements_xsinil: bool,
+    xml_namespaces: &[(Option<String>, String)],
+) -> String {
     let mut groups: Vec<(String, Vec<(usize, String)>)> = Vec::new();
     for (idx, cname) in col_names.iter().enumerate() {
         let tbl = col_tables
@@ -1038,17 +1084,13 @@ pub fn format_rows_as_xml_auto(
             groups.push((tbl, vec![(idx, label)]));
         }
     }
-    let xmlns_attr = if elements_xsinil {
-        " xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\""
-    } else {
-        ""
-    };
+    let xmlns_attr = build_xmlns_attr(elements_xsinil, xml_namespaces);
     let mut out = String::new();
     if !groups.is_empty() && !rows.is_empty() {
         let built = build_xml_auto_level(&groups, 0, rows, use_elements, elements_xsinil);
         for (idx, (tag, elem)) in built.into_iter().enumerate() {
             let x = if idx == 0 && root.is_none() {
-                xmlns_attr
+                xmlns_attr.as_str()
             } else {
                 ""
             };

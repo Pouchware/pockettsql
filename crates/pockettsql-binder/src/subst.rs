@@ -238,6 +238,7 @@ pub fn subst_expr(expr: &Expr, map: &HashMap<String, Expr>) -> Expr {
 pub fn subst_select(stmt: &SelectStmt, map: &HashMap<String, Expr>) -> SelectStmt {
     SelectStmt {
         ctes: stmt.ctes.clone(),
+        xml_namespaces: stmt.xml_namespaces.clone(),
         body: subst_set_expr(&stmt.body, map),
         order_by: stmt
             .order_by

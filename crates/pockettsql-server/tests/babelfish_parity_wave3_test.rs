@@ -578,3 +578,236 @@ fn wave3_v072_ddl_triggers_eventdata_alter_and_sps() {
     );
     assert_eq!(rs_rdb.rows.len(), 1);
 }
+
+#[test]
+fn wave3_v073_analytics_2025_xml_tablesample_openrowset_exec_at_udf() {
+    let instance = Instance::in_memory().unwrap();
+    let bulk_dir = std::env::temp_dir().join("pockettsql_v73_bulk_test");
+    let _ = std::fs::create_dir_all(&bulk_dir);
+    instance.set_file_io_policy(pockettsql_catalog::FileIoPolicy {
+        allow_file_io: true,
+        bulk_dir: Some(bulk_dir.clone()),
+        backup_dir: None,
+    });
+    let engine = Engine::new(Arc::clone(&instance));
+    let mut sess = engine.open_session("master", "sa").unwrap();
+    sess.execute_batch(
+        "CREATE DATABASE BfV73;
+         ALTER DATABASE BfV73 SET COMPATIBILITY_LEVEL = 170;
+         USE BfV73;",
+    )
+    .unwrap();
+
+    // 1. PERCENTILE_CONT / PERCENTILE_DISC / APPROX_*
+    sess.execute_batch(
+        "CREATE TABLE dbo.EmpSal (Dept NVARCHAR(20), Sal INT);
+         INSERT INTO dbo.EmpSal VALUES
+           (N'Eng', 100), (N'Eng', 200), (N'Eng', 300), (N'Eng', 400),
+           (N'Sales', 50), (N'Sales', 150), (N'Sales', 250);",
+    )
+    .unwrap();
+    let rs_pct = first_rs(
+        sess.execute_batch(
+            "SELECT DISTINCT Dept,
+                    PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY Sal) OVER (PARTITION BY Dept) AS PCont,
+                    PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY Sal) OVER (PARTITION BY Dept) AS PDisc
+             FROM dbo.EmpSal
+             ORDER BY Dept;",
+        )
+        .unwrap(),
+    );
+    assert_eq!(rs_pct.rows.len(), 2);
+    assert_eq!(rs_pct.rows[0][0].to_display_string(), "Eng");
+    assert!((rs_pct.rows[0][1].to_display_string().parse::<f64>().unwrap() - 250.0).abs() < 1e-6);
+    assert_eq!(rs_pct.rows[0][2].as_i64().unwrap(), Some(200));
+    assert_eq!(rs_pct.rows[1][0].to_display_string(), "Sales");
+    assert!((rs_pct.rows[1][1].to_display_string().parse::<f64>().unwrap() - 150.0).abs() < 1e-6);
+
+    let rs_apx = first_rs(
+        sess.execute_batch(
+            "SELECT APPROX_COUNT_DISTINCT(Dept) AS Cnt,
+                    APPROX_PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY Sal) AS MedCont,
+                    APPROX_PERCENTILE_DISC(0.9) WITHIN GROUP (ORDER BY Sal) AS P90Disc
+             FROM dbo.EmpSal;",
+        )
+        .unwrap(),
+    );
+    assert_eq!(rs_apx.rows[0][0].as_i64().unwrap(), Some(2));
+    assert!((rs_apx.rows[0][1].to_display_string().parse::<f64>().unwrap() - 200.0).abs() < 1e-6);
+    assert_eq!(rs_apx.rows[0][2].as_i64().unwrap(), Some(400));
+
+    let pct_err = sess
+        .execute_batch("SELECT TOP 1 PERCENTILE_CONT(1.5) WITHIN GROUP (ORDER BY Sal) OVER () FROM dbo.EmpSal;")
+        .unwrap_err();
+    assert_eq!(pct_err.number, 10760);
+
+    // 2. JSON_CONTAINS / VECTOR_NORM / VECTOR_NORMALIZE / REGEXP_MATCHES / REGEXP_SPLIT_TO_TABLE
+    let rs_jc = first_rs(
+        sess.execute_batch(
+            r#"SELECT JSON_CONTAINS(N'{"a":1,"b":{"c":2}}', N'{"b":{"c":2}}') AS H1,
+                      JSON_CONTAINS(N'{"a":1,"b":{"c":2}}', N'{"c":9}') AS H0,
+                      JSON_CONTAINS(N'{"a":[10,20,30]}', N'20', N'$.a') AS HArr;"#,
+        )
+        .unwrap(),
+    );
+    assert_eq!(rs_jc.rows[0][0].to_display_string(), "1");
+    assert_eq!(rs_jc.rows[0][1].to_display_string(), "0");
+    assert_eq!(rs_jc.rows[0][2].to_display_string(), "1");
+
+    let rs_vec = first_rs(
+        sess.execute_batch(
+            "SELECT VECTOR_NORM(CAST(N'[3,4,0]' AS VECTOR(3)), N'norm2') AS N2,
+                    VECTOR_NORM(CAST(N'[3,-4,0]' AS VECTOR(3)), N'norm1') AS N1,
+                    VECTOR_NORM(CAST(N'[3,-7,2]' AS VECTOR(3)), N'norminf') AS NInf,
+                    VECTOR_DISTANCE(N'euclidean', VECTOR_NORMALIZE(CAST(N'[3,4]' AS VECTOR(2)), N'norm2'), CAST(N'[0,0]' AS VECTOR(2))) AS UnitLen;",
+        )
+        .unwrap(),
+    );
+    assert!((rs_vec.rows[0][0].to_display_string().parse::<f64>().unwrap() - 5.0).abs() < 1e-6);
+    assert!((rs_vec.rows[0][1].to_display_string().parse::<f64>().unwrap() - 7.0).abs() < 1e-6);
+    assert!((rs_vec.rows[0][2].to_display_string().parse::<f64>().unwrap() - 7.0).abs() < 1e-6);
+    assert!((rs_vec.rows[0][3].to_display_string().parse::<f64>().unwrap() - 1.0).abs() < 1e-6);
+
+    let rs_rm = first_rs(
+        sess.execute_batch(
+            "SELECT match_id, start_position, end_position, match_value
+             FROM REGEXP_MATCHES(N'id=42, id=99', N'(\\d+)', N'c')
+             ORDER BY match_id;",
+        )
+        .unwrap(),
+    );
+    assert_eq!(rs_rm.rows.len(), 2);
+    assert_eq!(rs_rm.rows[0][0].as_i64().unwrap(), Some(1));
+    assert_eq!(rs_rm.rows[0][1].as_i64().unwrap(), Some(4));
+    assert_eq!(rs_rm.rows[0][3].to_display_string(), "42");
+    assert_eq!(rs_rm.rows[1][3].to_display_string(), "99");
+
+    let rs_rs = first_rs(
+        sess.execute_batch(
+            "SELECT value, ordinal FROM REGEXP_SPLIT_TO_TABLE(N'alpha,beta;gamma', N'[,;]') ORDER BY ordinal;",
+        )
+        .unwrap(),
+    );
+    assert_eq!(rs_rs.rows.len(), 3);
+    assert_eq!(rs_rs.rows[0][0].to_display_string(), "alpha");
+    assert_eq!(rs_rs.rows[2][1].as_i64().unwrap(), Some(3));
+
+    // 3. WITH XMLNAMESPACES (standalone & combined with CTE)
+    let rs_xml = first_rs(
+        sess.execute_batch(
+            "WITH XMLNAMESPACES ('http://example.com/v1' AS ns)
+             SELECT 1 AS Id, N'Ada' AS Name FOR XML PATH('Emp'), ROOT('Emps');",
+        )
+        .unwrap(),
+    );
+    let xml_s = rs_xml.rows[0][0].to_display_string();
+    assert!(xml_s.contains("xmlns:ns=\"http://example.com/v1\""), "xml={xml_s}");
+
+    let rs_xml_def = first_rs(
+        sess.execute_batch(
+            "WITH XMLNAMESPACES (DEFAULT 'http://def.example'),
+                  c AS (SELECT 7 AS K)
+             SELECT K FROM c FOR XML PATH('Item');",
+        )
+        .unwrap(),
+    );
+    let xml_def = rs_xml_def.rows[0][0].to_display_string();
+    assert!(xml_def.contains("xmlns=\"http://def.example\""), "xml_def={xml_def}");
+
+    // 4. TABLESAMPLE REPEATABLE
+    sess.execute_batch(
+        "CREATE TABLE dbo.SampleSrc (Id INT PRIMARY KEY, V INT);
+         ;WITH N AS (SELECT 1 AS i UNION ALL SELECT i + 1 FROM N WHERE i < 40)
+         INSERT INTO dbo.SampleSrc SELECT i, i * 2 FROM N;",
+    )
+    .unwrap();
+    let rs_ts1 = first_rs(
+        sess.execute_batch(
+            "SELECT Id FROM dbo.SampleSrc TABLESAMPLE SYSTEM (50 PERCENT) REPEATABLE (99) ORDER BY Id;",
+        )
+        .unwrap(),
+    );
+    let rs_ts2 = first_rs(
+        sess.execute_batch(
+            "SELECT Id FROM dbo.SampleSrc TABLESAMPLE SYSTEM (50 PERCENT) REPEATABLE (99) ORDER BY Id;",
+        )
+        .unwrap(),
+    );
+    assert_eq!(rs_ts1.rows, rs_ts2.rows, "REPEATABLE seed must be deterministic");
+    assert!(!rs_ts1.rows.is_empty() && rs_ts1.rows.len() < 40);
+
+    let rs_ts_rows = first_rs(
+        sess.execute_batch("SELECT Id FROM dbo.SampleSrc TABLESAMPLE (5 ROWS) REPEATABLE (7);")
+            .unwrap(),
+    );
+    assert_eq!(rs_ts_rows.rows.len(), 5);
+
+    // 5. OPENROWSET(BULK ...)
+    let clob_path = bulk_dir.join("hello.txt");
+    std::fs::write(&clob_path, "hello openrowset").unwrap();
+    let rs_clob = first_rs(
+        sess.execute_batch(&format!(
+            "SELECT BulkColumn FROM OPENROWSET(BULK '{}', SINGLE_CLOB) AS b;",
+            clob_path.display()
+        ))
+        .unwrap(),
+    );
+    assert_eq!(rs_clob.rows[0][0].to_display_string(), "hello openrowset");
+    let rs_blob = first_rs(
+        sess.execute_batch(&format!(
+            "SELECT DATALENGTH(BulkColumn) FROM OPENROWSET(BULK '{}', SINGLE_BLOB) AS b;",
+            clob_path.display()
+        ))
+        .unwrap(),
+    );
+    assert_eq!(rs_blob.rows[0][0].as_i64().unwrap(), Some(16));
+
+    // 6. EXEC (...) AT [LinkedServer]
+    sess.execute_batch(
+        "EXEC sp_addlinkedserver @server = N'LS_V73', @srvproduct = N'MSSQL', @provider = N'SQLNCLI', @datasrc = N'localhost', @catalog = N'BfV73';",
+    )
+    .unwrap();
+    let rs_at = first_rs(
+        sess.execute_batch("EXEC (N'SELECT ? + ? AS SumV, ? AS Tag', 10, 32, N'ok') AT LS_V73;")
+            .unwrap(),
+    );
+    assert_eq!(rs_at.rows[0][0].as_i64().unwrap(), Some(42));
+    assert_eq!(rs_at.rows[0][1].to_display_string(), "ok");
+    let at_err = sess
+        .execute_batch("EXEC (N'SELECT 1') AT MissingServer;")
+        .unwrap_err();
+    assert_eq!(at_err.number, 7202);
+
+    // 7. Scalar UDF Depth: TableType, UPDATE @t, DELETE @t WHERE, local CURSOR
+    sess.execute_batch(
+        "CREATE TYPE dbo.PairList73 AS TABLE (K INT, V INT);
+         GO
+         CREATE FUNCTION dbo.udf_TableAndCursor(@factor INT) RETURNS INT AS
+         BEGIN
+             DECLARE @t dbo.PairList73;
+             INSERT INTO @t VALUES (1, 2), (2, 5), (3, 4);
+             UPDATE @t SET V = V * @factor WHERE K >= 2;
+             DELETE FROM @t WHERE K = 2;
+             DECLARE @acc INT = 0, @cur_v INT;
+             DECLARE c CURSOR FOR SELECT V FROM @t;
+             OPEN c;
+             FETCH NEXT FROM c INTO @cur_v;
+             WHILE @@FETCH_STATUS = 0
+             BEGIN
+                 SET @acc += @cur_v;
+                 FETCH NEXT FROM c INTO @cur_v;
+             END;
+             CLOSE c;
+             DEALLOCATE c;
+             RETURN @acc;
+         END;",
+    )
+    .unwrap();
+    let rs_udf = first_rs(
+        sess.execute_batch("SELECT dbo.udf_TableAndCursor(10) AS Res;")
+            .unwrap(),
+    );
+    // K=1 -> V=2; K=2 deleted; K=3 -> V=4*10=40 => total 42
+    assert_eq!(rs_udf.rows[0][0].as_i64().unwrap(), Some(42));
+    let _ = std::fs::remove_dir_all(&bulk_dir);
+}

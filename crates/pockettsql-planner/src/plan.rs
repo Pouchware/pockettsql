@@ -691,10 +691,11 @@ fn extract_rel_from_factor(
         TableFactor::Table {
             name,
             system_time,
+            tablesample,
             alias,
             ..
         } => {
-            if system_time.is_some() || name.parts.len() > 2 {
+            if system_time.is_some() || tablesample.is_some() || name.parts.len() > 2 {
                 return None;
             }
             let tbl_name = name.table_name();
@@ -5486,6 +5487,9 @@ pub fn will_intercept_select(
     vars: &dyn SessionVarsView,
     cfg: PlannerConfig,
 ) -> bool {
+    if !sel.xml_namespaces.is_empty() {
+        return false;
+    }
     let rw = rewrite_select(sel);
     let eff = rw.as_ref().unwrap_or(sel);
     build_plan_internal(eff, conn, vars, &cfg).is_some()
@@ -5497,6 +5501,9 @@ pub fn explain_select_plan(
     vars: &dyn SessionVarsView,
     mut cfg: PlannerConfig,
 ) -> Option<PhysicalPlan> {
+    if !sel.xml_namespaces.is_empty() {
+        return None;
+    }
     cfg.force_for_showplan = true;
     let rw = rewrite_select(sel);
     let eff = rw.as_ref().unwrap_or(sel);
@@ -5509,6 +5516,9 @@ pub fn try_plan_and_execute(
     vars: &dyn SessionVarsView,
     cfg: PlannerConfig,
 ) -> Result<Option<pockettsql_types::ResultSet>, SqlError> {
+    if !sel.xml_namespaces.is_empty() {
+        return Ok(None);
+    }
     let rw = rewrite_select(sel);
     let eff = rw.as_ref().unwrap_or(sel);
     let Some((plan, _rels)) = build_plan_internal(eff, conn, vars, &cfg) else {

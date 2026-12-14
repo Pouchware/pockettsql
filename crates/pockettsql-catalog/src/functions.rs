@@ -1,6 +1,10 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
+use aes_gcm::{
+    Aes256Gcm, Nonce,
+    aead::{Aead, KeyInit, Payload},
+};
 use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, Timelike, Utc};
 use pockettsql_types::{
     SqlDecimal, SqlServerVersion, SqlType, SqlValue, compare_bin2, compare_ci_ai, compare_ci_as,
@@ -30,6 +34,7 @@ pub struct SessionRuntimeInfo {
     pub context_info: Option<Vec<u8>>,
     pub last_catch_procedure: Option<String>,
     pub trigger_nestlevel: i32,
+    pub trigger_stack: Vec<(i64, bool)>,
     pub host_id: String,
 }
 
@@ -50,6 +55,7 @@ impl Default for SessionRuntimeInfo {
             context_info: None,
             last_catch_procedure: None,
             trigger_nestlevel: 0,
+            trigger_stack: Vec::new(),
             host_id: std::process::id().to_string(),
         }
     }
@@ -1239,6 +1245,336 @@ pub fn register_sqlite_extensions(
     conn.create_scalar_function("tsql_host_id", 0, FunctionFlags::SQLITE_UTF8, move |_ctx| {
         Ok(Value::Text(rt_hid.read().host_id.clone()))
     })?;
+    let rt_tn = Arc::clone(&runtime);
+    conn.create_scalar_function("tsql_trigger_nestlevel", -1, FunctionFlags::SQLITE_UTF8, move |ctx| {
+        let stack = rt_tn.read().trigger_stack.clone();
+        let oid_filter: Option<i64> = if !ctx.is_empty() && !matches!(ctx.get_raw(0), ValueRef::Null) {
+            Some(ctx.get::<i64>(0)?)
+        } else {
+            None
+        };
+        let type_filter: Option<bool> = if ctx.len() >= 2 && !matches!(ctx.get_raw(1), ValueRef::Null) {
+            let s = value_ref_to_string(ctx.get_raw(1)).trim().to_ascii_uppercase();
+            if s == "INSTEAD OF" {
+                Some(true)
+            } else if s == "AFTER" {
+                Some(false)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if ctx.len() >= 3 && !matches!(ctx.get_raw(2), ValueRef::Null) {
+            let s = value_ref_to_string(ctx.get_raw(2)).trim().to_ascii_uppercase();
+            if s == "DDL" {
+                return Ok(Value::Integer(0));
+            }
+        }
+        let count = stack
+            .iter()
+            .filter(|(oid, is_io)| {
+                oid_filter.is_none_or(|f| *oid == f) && type_filter.is_none_or(|io| *is_io == io)
+            })
+            .count();
+        Ok(Value::Integer(count as i64))
+    })?;
+
+    conn.create_scalar_function(
+        "tsql_string_escape",
+        2,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            let v_raw = ctx.get_raw(0);
+            let t_raw = ctx.get_raw(1);
+            if matches!(v_raw, ValueRef::Null) || matches!(t_raw, ValueRef::Null) {
+                return Ok(Value::Null);
+            }
+            let esc_type = value_ref_to_string(t_raw);
+            if !esc_type.trim().eq_ignore_ascii_case("json") {
+                return Ok(Value::Null);
+            }
+            let s = value_ref_to_string(v_raw);
+            let mut out = String::with_capacity(s.len() + 8);
+            for ch in s.chars() {
+                match ch {
+                    '"' => out.push_str("\\\""),
+                    '\\' => out.push_str("\\\\"),
+                    '/' => out.push_str("\\/"),
+                    '\x08' => out.push_str("\\b"),
+                    '\x0c' => out.push_str("\\f"),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    c if (c as u32) < 0x20 => {
+                        use std::fmt::Write;
+                        let _ = write!(&mut out, "\\u{:04x}", c as u32);
+                    }
+                    c => out.push(c),
+                }
+            }
+            Ok(Value::Text(out))
+        },
+    )?;
+
+    conn.create_scalar_function(
+        "tsql_varbintohexstr",
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            let v = ctx.get_raw(0);
+            let bytes = match v {
+                ValueRef::Null => return Ok(Value::Null),
+                ValueRef::Blob(b) => b.to_vec(),
+                ValueRef::Text(t) => t.to_vec(),
+                ValueRef::Integer(i) => i.to_be_bytes().to_vec(),
+                ValueRef::Real(f) => f.to_be_bytes().to_vec(),
+            };
+            let mut s = String::with_capacity(2 + bytes.len() * 2);
+            s.push_str("0x");
+            for b in bytes {
+                use std::fmt::Write;
+                let _ = write!(&mut s, "{b:02x}");
+            }
+            Ok(Value::Text(s))
+        },
+    )?;
+
+    conn.create_scalar_function(
+        "tsql_varbintohexsubstring",
+        4,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            let f_prefix: i64 = match ctx.get_raw(0) {
+                ValueRef::Null => return Ok(Value::Null),
+                _ => ctx.get(0)?,
+            };
+            let bytes = match ctx.get_raw(1) {
+                ValueRef::Null => return Ok(Value::Null),
+                ValueRef::Blob(b) => b.to_vec(),
+                ValueRef::Text(t) => t.to_vec(),
+                ValueRef::Integer(i) => i.to_be_bytes().to_vec(),
+                ValueRef::Real(f) => f.to_be_bytes().to_vec(),
+            };
+            let start = match ctx.get_raw(2) {
+                ValueRef::Null => return Ok(Value::Null),
+                _ => ctx.get::<i64>(2)?,
+            };
+            let cbytes = match ctx.get_raw(3) {
+                ValueRef::Null => return Ok(Value::Null),
+                _ => ctx.get::<i64>(3)?,
+            };
+            let start_idx = (start.max(1) - 1) as usize;
+            let slice: &[u8] = if start_idx >= bytes.len() {
+                &[]
+            } else if cbytes <= 0 {
+                &bytes[start_idx..]
+            } else {
+                let end = start_idx.saturating_add(cbytes as usize).min(bytes.len());
+                &bytes[start_idx..end]
+            };
+            let mut s = String::with_capacity(2 + slice.len() * 2);
+            if f_prefix != 0 {
+                s.push_str("0x");
+            }
+            for b in slice {
+                use std::fmt::Write;
+                let _ = write!(&mut s, "{b:02x}");
+            }
+            Ok(Value::Text(s))
+        },
+    )?;
+
+    conn.create_scalar_function("tsql_encryptbypassphrase", -1, FunctionFlags::SQLITE_UTF8, |ctx| {
+        if ctx.len() < 2 {
+            return Ok(Value::Null);
+        }
+        let pass_raw = ctx.get_raw(0);
+        let clear_raw = ctx.get_raw(1);
+        if matches!(pass_raw, ValueRef::Null) || matches!(clear_raw, ValueRef::Null) {
+            return Ok(Value::Null);
+        }
+        let pass_bytes = value_ref_raw_bytes(pass_raw);
+        let clear_bytes = value_ref_raw_bytes(clear_raw);
+        let add_auth = ctx.len() >= 3
+            && !matches!(ctx.get_raw(2), ValueRef::Null)
+            && ctx.get::<i64>(2).unwrap_or(0) != 0;
+        let auth_bytes = if add_auth && ctx.len() >= 4 && !matches!(ctx.get_raw(3), ValueRef::Null) {
+            value_ref_raw_bytes(ctx.get_raw(3))
+        } else {
+            Vec::new()
+        };
+        let key: [u8; 32] = Sha256::digest(&pass_bytes).into();
+        let cipher = Aes256Gcm::new_from_slice(&key)
+            .map_err(|e| rusqlite::Error::UserFunctionError(e.to_string().into()))?;
+        let nonce_uuid = Uuid::new_v4();
+        let nonce_bytes = &nonce_uuid.as_bytes()[..12];
+        let nonce = Nonce::from_slice(nonce_bytes);
+        let ct = cipher
+            .encrypt(
+                nonce,
+                Payload {
+                    msg: &clear_bytes,
+                    aad: &auth_bytes,
+                },
+            )
+            .map_err(|e| rusqlite::Error::UserFunctionError(e.to_string().into()))?;
+        let mut out = Vec::with_capacity(3 + 12 + ct.len());
+        out.extend_from_slice(&[0x01, 0x00, u8::from(add_auth)]);
+        out.extend_from_slice(nonce_bytes);
+        out.extend_from_slice(&ct);
+        Ok(Value::Blob(out))
+    })?;
+
+    conn.create_scalar_function("tsql_decryptbypassphrase", -1, FunctionFlags::SQLITE_UTF8, |ctx| {
+        if ctx.len() < 2 {
+            return Ok(Value::Null);
+        }
+        let pass_raw = ctx.get_raw(0);
+        let ct_raw = ctx.get_raw(1);
+        if matches!(pass_raw, ValueRef::Null) || matches!(ct_raw, ValueRef::Null) {
+            return Ok(Value::Null);
+        }
+        let ValueRef::Blob(blob) = ct_raw else {
+            return Ok(Value::Null);
+        };
+        if blob.len() < 15 || blob[0] != 0x01 || blob[1] != 0x00 {
+            return Ok(Value::Null);
+        }
+        let expected_auth = blob[2] != 0;
+        let add_auth = ctx.len() >= 3
+            && !matches!(ctx.get_raw(2), ValueRef::Null)
+            && ctx.get::<i64>(2).unwrap_or(0) != 0;
+        if expected_auth != add_auth {
+            return Ok(Value::Null);
+        }
+        let auth_bytes = if add_auth && ctx.len() >= 4 && !matches!(ctx.get_raw(3), ValueRef::Null) {
+            value_ref_raw_bytes(ctx.get_raw(3))
+        } else {
+            Vec::new()
+        };
+        let pass_bytes = value_ref_raw_bytes(pass_raw);
+        let key: [u8; 32] = Sha256::digest(&pass_bytes).into();
+        let Ok(cipher) = Aes256Gcm::new_from_slice(&key) else {
+            return Ok(Value::Null);
+        };
+        let nonce = Nonce::from_slice(&blob[3..15]);
+        match cipher.decrypt(
+            nonce,
+            Payload {
+                msg: &blob[15..],
+                aad: &auth_bytes,
+            },
+        ) {
+            Ok(pt) => Ok(Value::Blob(pt)),
+            Err(_) => Ok(Value::Null),
+        }
+    })?;
+
+    conn.create_scalar_function(
+        "tsql_collationproperty",
+        2,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            let c_raw = ctx.get_raw(0);
+            let p_raw = ctx.get_raw(1);
+            if matches!(c_raw, ValueRef::Null) || matches!(p_raw, ValueRef::Null) {
+                return Ok(Value::Null);
+            }
+            let coll = value_ref_to_string(c_raw).trim().to_ascii_uppercase();
+            let prop = value_ref_to_string(p_raw).trim().to_ascii_uppercase();
+            let (cp, lcid) = if coll.contains("UTF8") {
+                (65001i64, 1033i64)
+            } else if coll.contains("TURKISH") {
+                (1254i64, 1055i64)
+            } else if coll.contains("CYRILLIC") {
+                (1251i64, 1049i64)
+            } else if coll.contains("JAPANESE") {
+                (932i64, 1041i64)
+            } else if coll.contains("LATIN1") || coll.contains("CP1") {
+                (1252i64, 1033i64)
+            } else {
+                return Ok(Value::Null);
+            };
+            let comp_style = if coll.contains("_BIN") {
+                0i64
+            } else if coll.contains("_CS_") {
+                if coll.contains("_AI") { 196610 } else { 196608 }
+            } else if coll.contains("_AI") {
+                196611
+            } else {
+                196609
+            };
+            let out = match prop.as_str() {
+                "CODEPAGE" => Value::Integer(cp),
+                "LCID" => Value::Integer(lcid),
+                "COMPARISONSTYLE" => Value::Integer(comp_style),
+                "VERSION" => Value::Integer(if coll.contains("_100_") || coll.contains("_140_") { 2 } else { 0 }),
+                _ => Value::Null,
+            };
+            Ok(out)
+        },
+    )?;
+
+    conn.create_scalar_function(
+        "tsql_typeproperty",
+        2,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            let t_raw = ctx.get_raw(0);
+            let p_raw = ctx.get_raw(1);
+            if matches!(t_raw, ValueRef::Null) || matches!(p_raw, ValueRef::Null) {
+                return Ok(Value::Null);
+            }
+            let typ = value_ref_to_string(t_raw)
+                .trim()
+                .split('.')
+                .next_back()
+                .unwrap_or("")
+                .to_ascii_uppercase();
+            let prop = value_ref_to_string(p_raw).trim().to_ascii_uppercase();
+            let info: Option<(i64, i64, i64, i64)> = match typ.as_str() {
+                "BIT" => Some((1, 0, 1, 0)),
+                "TINYINT" => Some((3, 0, 1, 0)),
+                "SMALLINT" => Some((5, 0, 1, 0)),
+                "INT" | "INTEGER" => Some((10, 0, 1, 0)),
+                "BIGINT" => Some((19, 0, 1, 0)),
+                "DECIMAL" | "NUMERIC" => Some((38, 0, 1, 0)),
+                "MONEY" => Some((19, 4, 1, 0)),
+                "SMALLMONEY" => Some((10, 4, 1, 0)),
+                "FLOAT" => Some((53, 0, 1, 0)),
+                "REAL" => Some((24, 0, 1, 0)),
+                "DATE" => Some((10, 0, 1, 0)),
+                "TIME" => Some((16, 7, 1, 0)),
+                "DATETIME" => Some((23, 3, 1, 0)),
+                "DATETIME2" => Some((27, 7, 1, 0)),
+                "DATETIMEOFFSET" => Some((34, 7, 1, 0)),
+                "CHAR" | "VARCHAR" | "NCHAR" | "NVARCHAR" => Some((0, 0, 1, 1)),
+                "BINARY" | "VARBINARY" => Some((0, 0, 1, 1)),
+                "UNIQUEIDENTIFIER" => Some((36, 0, 1, 0)),
+                _ => None,
+            };
+            let Some((prec, scale, allows_null, ansi_trim)) = info else {
+                return Ok(Value::Null);
+            };
+            let out = match prop.as_str() {
+                "PRECISION" => Value::Integer(prec),
+                "SCALE" => Value::Integer(scale),
+                "ALLOWSNULL" => Value::Integer(allows_null),
+                "USESANSITRIM" => Value::Integer(ansi_trim),
+                "OWNERID" => Value::Integer(4), // sys schema owner_id
+                _ => Value::Null,
+            };
+            Ok(out)
+        },
+    )?;
+
+    conn.create_scalar_function(
+        "tsql_assemblyproperty",
+        2,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |_ctx| Ok(Value::Null),
+    )?;
 
     // 9. Exact integer division guard (omits DETERMINISTIC so SQLite doesn't hoist div-by-zero out of CASE/IIF)
     let rt_idiv = Arc::clone(&runtime);
@@ -1536,6 +1872,36 @@ pub fn register_sqlite_extensions(
                 ValueRef::Blob(b) => {
                     for byte in b {
                         h = (h ^ *byte as u32).wrapping_mul(16_777_619);
+                    }
+                }
+            }
+        }
+        Ok(Value::Integer((h as i32) as i64))
+    })?;
+
+    conn.create_scalar_function("tsql_binary_checksum", -1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+        let mut h: u32 = 2_166_136_261;
+        for i in 0..ctx.len() {
+            match ctx.get_raw(i) {
+                ValueRef::Null => h ^= 0x9E37_79B9,
+                ValueRef::Integer(n) => {
+                    for b in n.to_le_bytes() {
+                        h = (h ^ b as u32).wrapping_mul(16_777_619);
+                    }
+                }
+                ValueRef::Real(f) => {
+                    for b in f.to_bits().to_le_bytes() {
+                        h = (h ^ b as u32).wrapping_mul(16_777_619);
+                    }
+                }
+                ValueRef::Text(t) => {
+                    for &ch in t {
+                        h = (h ^ ch as u32).wrapping_mul(16_777_619);
+                    }
+                }
+                ValueRef::Blob(b) => {
+                    for &byte in b {
+                        h = (h ^ byte as u32).wrapping_mul(16_777_619);
                     }
                 }
             }
@@ -2753,6 +3119,16 @@ fn value_ref_to_string(v: ValueRef<'_>) -> String {
     }
 }
 
+fn value_ref_raw_bytes(v: ValueRef<'_>) -> Vec<u8> {
+    match v {
+        ValueRef::Null => Vec::new(),
+        ValueRef::Integer(i) => i.to_le_bytes().to_vec(),
+        ValueRef::Real(f) => f.to_le_bytes().to_vec(),
+        ValueRef::Text(t) => t.to_vec(),
+        ValueRef::Blob(b) => b.to_vec(),
+    }
+}
+
 pub(crate) const BLOB_JSON_SENTINEL: &str = "__POCKETTSQL_BLOB_HEX_V1__:";
 
 pub(crate) fn decode_hex_bytes(hex: &str) -> Option<Vec<u8>> {
@@ -3050,7 +3426,20 @@ fn convert_value_with_style_fmt(
             }
         }
         "NVARCHAR" | "VARCHAR" | "NCHAR" | "CHAR" | "TEXT" | "NTEXT" => {
-            let mut s = value_ref_to_string(val);
+            let mut s = if let ValueRef::Blob(b) = val {
+                let is_non_printable_guid = b.len() == 16
+                    && !b
+                        .iter()
+                        .all(|c| (0x20..=0x7E).contains(c) || matches!(c, b'\t' | b'\n' | b'\r'));
+                if is_non_printable_guid {
+                    let arr: [u8; 16] = b.try_into().unwrap();
+                    format_guid_upper(&arr)
+                } else {
+                    String::from_utf8_lossy(b).into_owned()
+                }
+            } else {
+                value_ref_to_string(val)
+            };
             if let Some(n) = upper
                 .split('(')
                 .nth(1)

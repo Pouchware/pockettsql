@@ -2798,4 +2798,114 @@ mod tests {
         assert_eq!(rs_tv.rows[0][1], SqlValue::Int(1));
         assert_eq!(rs_tv.rows[0][2], SqlValue::Int(0));
     }
+
+    #[test]
+    fn v062_babelfish_builtin_functions() {
+        let inst = Instance::in_memory().unwrap();
+        let eng = Engine::new(inst);
+        let mut sess = eng.open_session("master", "sa").unwrap();
+
+        let first_rs = |outs: Vec<ExecOutput>| -> pockettsql_types::ResultSet {
+            outs.into_iter()
+                .find_map(|o| match o {
+                    ExecOutput::ResultSet(r) => Some(r),
+                    _ => None,
+                })
+                .expect("expected ResultSet")
+        };
+
+        // 1. ERROR_PROCEDURE() top-level NULL vs stored procedure catch
+        sess.execute_batch(
+            "CREATE PROCEDURE dbo.usp_FailInnerV062 AS
+             BEGIN
+                RAISERROR('boom', 16, 1);
+             END;",
+        )
+        .unwrap();
+        let rs_ep = first_rs(
+            sess.execute_batch(
+                "DECLARE @top NVARCHAR(128), @inner NVARCHAR(128);
+                 BEGIN TRY SELECT 1/0; END TRY BEGIN CATCH SET @top = ERROR_PROCEDURE(); END CATCH;
+                 BEGIN TRY EXEC dbo.usp_FailInnerV062; END TRY BEGIN CATCH SET @inner = ERROR_PROCEDURE(); END CATCH;
+                 SELECT @top, @inner;",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs_ep.rows[0][0], SqlValue::Null);
+        assert_eq!(rs_ep.rows[0][1], SqlValue::String("usp_FailInnerV062".into()));
+
+        // 2. IDENT_SEED / IDENT_INCR & TRIGGER_NESTLEVEL
+        sess.execute_batch(
+            "CREATE TABLE dbo.TIdV062 (id INT IDENTITY(100, 5) PRIMARY KEY, name VARCHAR(20));
+             CREATE TABLE dbo.TLogV062 (nl INT, nl_after INT, nl_io INT, host VARCHAR(50));
+             CREATE TRIGGER dbo.tr_v062 ON dbo.TIdV062 AFTER INSERT AS
+             BEGIN
+                INSERT INTO dbo.TLogV062
+                SELECT TRIGGER_NESTLEVEL(),
+                       TRIGGER_NESTLEVEL(OBJECT_ID('dbo.tr_v062'), 'AFTER', 'DML'),
+                       TRIGGER_NESTLEVEL(OBJECT_ID('dbo.tr_v062'), 'INSTEAD OF', 'DML'),
+                       HOST_ID();
+             END;
+             INSERT INTO dbo.TIdV062(name) VALUES ('Abc');",
+        )
+        .unwrap();
+        let rs_trig = first_rs(
+            sess.execute_batch(
+                "SELECT nl, nl_after, nl_io, LEN(host),
+                        TRIGGER_NESTLEVEL(),
+                        IDENT_SEED('dbo.TIdV062'),
+                        IDENT_INCR('dbo.TIdV062')
+                 FROM dbo.TLogV062;",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs_trig.rows[0][0], SqlValue::Int(1));
+        assert_eq!(rs_trig.rows[0][1], SqlValue::Int(1));
+        assert_eq!(rs_trig.rows[0][2], SqlValue::Int(0));
+        assert!(matches!(rs_trig.rows[0][3], SqlValue::Int(n) if n > 0));
+        assert_eq!(rs_trig.rows[0][4], SqlValue::Int(0));
+        assert_eq!(rs_trig.rows[0][5].to_display_string(), "100");
+        assert_eq!(rs_trig.rows[0][6].to_display_string(), "5");
+
+        // 3. STRING_ESCAPE, BINARY_CHECKSUM(*), fn_varbintohexstr/substring, ENCRYPT/DECRYPTBYPASSPHRASE, *PROPERTY
+        let rs_fn = first_rs(
+            sess.execute_batch(
+                "DECLARE @enc VARBINARY(8000) = ENCRYPTBYPASSPHRASE('secret!', 'hello world', 1, 'auth1');
+                 SELECT
+                    STRING_ESCAPE('a\"b\\c\nd', 'json'),
+                    STRING_ESCAPE('x', 'xml'),
+                    CASE WHEN BINARY_CHECKSUM('Abc') <> BINARY_CHECKSUM('abc') THEN 1 ELSE 0 END,
+                    CASE WHEN CHECKSUM('Abc') = CHECKSUM('abc') THEN 1 ELSE 0 END,
+                    (SELECT BINARY_CHECKSUM(*) FROM dbo.TIdV062),
+                    sys.fn_varbintohexstr(0xDEAD01),
+                    sys.fn_varbintohexsubstring(0, 0xDEAD01, 2, 2),
+                    CONVERT(VARCHAR(100), DECRYPTBYPASSPHRASE('secret!', @enc, 1, 'auth1')),
+                    DECRYPTBYPASSPHRASE('wrong!', @enc, 1, 'auth1'),
+                    DECRYPTBYPASSPHRASE('secret!', @enc, 1, 'wrong_auth'),
+                    COLLATIONPROPERTY('SQL_Latin1_General_CP1_CI_AS', 'CodePage'),
+                    COLLATIONPROPERTY('SQL_Latin1_General_CP1_CI_AS', 'LCID'),
+                    TYPEPROPERTY('decimal', 'Precision'),
+                    LOGINPROPERTY('sa', 'IsLocked'),
+                    LOGINPROPERTY('nonexistent_login_xyz', 'IsLocked'),
+                    ASSEMBLYPROPERTY('MyAsm', 'SimpleName');",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs_fn.rows[0][0], SqlValue::String("a\\\"b\\\\c\\nd".into()));
+        assert_eq!(rs_fn.rows[0][1], SqlValue::Null);
+        assert_eq!(rs_fn.rows[0][2], SqlValue::Int(1));
+        assert_eq!(rs_fn.rows[0][3], SqlValue::Int(1));
+        assert!(matches!(rs_fn.rows[0][4], SqlValue::Int(_)));
+        assert_eq!(rs_fn.rows[0][5], SqlValue::String("0xdead01".into()));
+        assert_eq!(rs_fn.rows[0][6], SqlValue::String("ad01".into()));
+        assert_eq!(rs_fn.rows[0][7], SqlValue::String("hello world".into()));
+        assert_eq!(rs_fn.rows[0][8], SqlValue::Null);
+        assert_eq!(rs_fn.rows[0][9], SqlValue::Null);
+        assert_eq!(rs_fn.rows[0][10], SqlValue::Int(1252));
+        assert_eq!(rs_fn.rows[0][11], SqlValue::Int(1033));
+        assert_eq!(rs_fn.rows[0][12], SqlValue::Int(38));
+        assert_eq!(rs_fn.rows[0][13], SqlValue::Int(0));
+        assert_eq!(rs_fn.rows[0][14], SqlValue::Null);
+        assert_eq!(rs_fn.rows[0][15], SqlValue::Null);
+    }
 }

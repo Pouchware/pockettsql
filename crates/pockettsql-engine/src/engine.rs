@@ -566,6 +566,7 @@ pub(crate) fn stmt_is_ddl_like(stmt: &Stmt) -> bool {
             | Stmt::CreateTrigger(_)
             | Stmt::DropTrigger { .. }
             | Stmt::CreateTypeTable { .. }
+            | Stmt::CreateTypeAlias { .. }
             | Stmt::DropType { .. }
             | Stmt::CreateSynonym { .. }
             | Stmt::DropSynonym { .. }

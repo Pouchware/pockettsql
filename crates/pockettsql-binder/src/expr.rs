@@ -896,6 +896,8 @@ pub fn lower_expr(
             sql_type,
             is_try,
         } => {
+            let (eff_sql_type, _) = pockettsql_catalog::resolve_sql_type_alias(ctx.conn, sql_type)?;
+            let sql_type = &eff_sql_type;
             let inner = lower_expr(expr, ctx, scope)?;
             if *sql_type == SqlType::SqlVariant {
                 let src_spec = ctx.push_param(SqlValue::String(inner.sql_type.serialize_spec()));
@@ -943,6 +945,8 @@ pub fn lower_expr(
             style,
             is_try,
         } => {
+            let (eff_sql_type, _) = pockettsql_catalog::resolve_sql_type_alias(ctx.conn, sql_type)?;
+            let sql_type = &eff_sql_type;
             let inner = lower_expr(expr, ctx, scope)?;
             if *sql_type == SqlType::SqlVariant {
                 let src_spec = ctx.push_param(SqlValue::String(inner.sql_type.serialize_spec()));
@@ -1338,6 +1342,37 @@ fn lower_function_call(
                 .collect();
             return lower_method_call(target_be, name.table_name(), &arg_exprs, ctx, scope);
         }
+    }
+
+    if name.parts.len() == 1 && fn_upper == "UPDATE" && args.len() == 1 {
+        let col_name = match &args[0] {
+            FunctionArg::Expr(Expr::Ident(c)) | FunctionArg::Expr(Expr::QuotedIdent(c)) => {
+                c.clone()
+            }
+            FunctionArg::Expr(Expr::CompoundIdent(parts)) => {
+                parts.last().cloned().unwrap_or_default()
+            }
+            FunctionArg::Expr(Expr::String { value, .. }) => value.clone(),
+            _ => {
+                return Err(SqlError::syntax(
+                    "UPDATE() expects a column identifier.",
+                    1,
+                ));
+            }
+        };
+        let p = ctx.push_param(SqlValue::String(col_name));
+        return Ok(BoundExpr {
+            sql: format!("tsql_trigger_update_col(?{p})"),
+            sql_type: SqlType::Bit,
+            nullable: false,
+        });
+    }
+    if name.parts.len() == 1 && fn_upper == "COLUMNS_UPDATED" {
+        return Ok(BoundExpr {
+            sql: "tsql_columns_updated()".into(),
+            sql_type: SqlType::VarBinary(Some(128)),
+            nullable: false,
+        });
     }
 
     let mut arg_sqls = Vec::with_capacity(args.len());

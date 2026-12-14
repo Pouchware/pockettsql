@@ -34,16 +34,17 @@ pub use locks::{IsolationLevel, LockKey, LockManager, LockMode, SnapshotManager}
 pub use replication::{ReplicationHook, WalArchiver, WalEntry, parse_stop_at_utc_ms};
 pub use writer::WriteCoordinator;
 pub use schema::{
-    ColumnCatalogMeta, FullTextIndexMeta, IndexMeta, ModuleMeta, ParamCatalogMeta,
-    SecurityPolicyMeta, TableMeta, TemporalMeta, TriggerMeta, create_fulltext_catalog,
-    create_fulltext_index_meta, create_synonym, create_table_type, drop_extended_property,
-    drop_fulltext_catalog, drop_fulltext_index_meta, drop_module, drop_synonym, drop_table_type,
-    drop_trigger, ensure_schema, find_active_rls_policies, find_fulltext_index, find_module,
-    find_synonym, find_table, find_table_type, find_temporal_meta, find_triggers_for_table,
+    AliasTypeMeta, ColumnCatalogMeta, FullTextIndexMeta, IndexMeta, ModuleMeta, ParamCatalogMeta,
+    SecurityPolicyMeta, TableMeta, TemporalMeta, TriggerMeta, create_alias_type,
+    create_fulltext_catalog, create_fulltext_index_meta, create_synonym, create_table_type,
+    drop_alias_type, drop_extended_property, drop_fulltext_catalog, drop_fulltext_index_meta,
+    drop_module, drop_synonym, drop_table_type, drop_trigger, ensure_schema,
+    find_active_rls_policies, find_alias_type, find_fulltext_index, find_module, find_synonym,
+    find_table, find_table_type, find_temporal_meta, find_triggers_for_table,
     initialize_db_catalog, load_columns, load_table_indexes, physical_table_name,
-    record_check_constraint, resolve_system_view, set_temporal_enabled, sync_databases_cache,
-    upsert_extended_property, upsert_module, upsert_module_parameters, upsert_temporal_meta,
-    upsert_trigger,
+    record_check_constraint, resolve_sql_type_alias, resolve_system_view, set_temporal_enabled,
+    sync_databases_cache, upsert_extended_property, upsert_module, upsert_module_parameters,
+    upsert_temporal_meta, upsert_trigger,
 };
 
 #[cfg(test)]

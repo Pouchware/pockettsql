@@ -35,6 +35,7 @@ pub struct SessionRuntimeInfo {
     pub last_catch_procedure: Option<String>,
     pub trigger_nestlevel: i32,
     pub trigger_stack: Vec<(i64, bool)>,
+    pub trigger_updated_cols: Vec<(Vec<u8>, Vec<String>)>,
     pub host_id: String,
 }
 
@@ -56,6 +57,7 @@ impl Default for SessionRuntimeInfo {
             last_catch_procedure: None,
             trigger_nestlevel: 0,
             trigger_stack: Vec::new(),
+            trigger_updated_cols: Vec::new(),
             host_id: std::process::id().to_string(),
         }
     }
@@ -1278,6 +1280,30 @@ pub fn register_sqlite_extensions(
             })
             .count();
         Ok(Value::Integer(count as i64))
+    })?;
+
+    let rt_cu = Arc::clone(&runtime);
+    conn.create_scalar_function("tsql_columns_updated", 0, FunctionFlags::SQLITE_UTF8, move |_ctx| {
+        let guard = rt_cu.read();
+        let bytes = guard
+            .trigger_updated_cols
+            .last()
+            .map(|(mask, _)| mask.clone())
+            .unwrap_or_default();
+        Ok(Value::Blob(bytes))
+    })?;
+    let rt_upd = Arc::clone(&runtime);
+    conn.create_scalar_function("tsql_trigger_update_col", 1, FunctionFlags::SQLITE_UTF8, move |ctx| {
+        if matches!(ctx.get_raw(0), ValueRef::Null) {
+            return Ok(Value::Integer(0));
+        }
+        let col_name = value_ref_to_string(ctx.get_raw(0)).trim().to_ascii_lowercase();
+        let guard = rt_upd.read();
+        let matched = guard
+            .trigger_updated_cols
+            .last()
+            .is_some_and(|(_, cols)| cols.iter().any(|c| c == &col_name));
+        Ok(Value::Integer(if matched { 1 } else { 0 }))
     })?;
 
     conn.create_scalar_function(

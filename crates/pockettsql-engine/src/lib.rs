@@ -3325,4 +3325,180 @@ mod tests {
         let rs_ddl = first_rs(sess.execute_batch("SELECT id, tag FROM dbo.DdlU;").unwrap());
         assert_eq!(rs_ddl.columns.len(), 2);
     }
+
+    #[test]
+    fn v067_uddt_temp_bulk_insert_exec_output_and_columns_updated() {
+        use pockettsql_types::{ResultSet, SqlType};
+        let inst = Instance::in_memory().unwrap();
+        let eng = Engine::new(inst);
+        let mut sess = eng.open_session("master", "sa").unwrap();
+        let first_rs = |outs: Vec<ExecOutput>| -> ResultSet {
+            outs.into_iter()
+                .find_map(|o| match o {
+                    ExecOutput::ResultSet(rs) => Some(rs),
+                    _ => None,
+                })
+                .expect("expected result set")
+        };
+
+        // 1. Scalar UDDTs via CREATE TYPE ... FROM ... and sp_addtype / sp_droptype
+        sess.execute_batch(
+            "CREATE TYPE dbo.PhoneType FROM NVARCHAR(20) NOT NULL;
+             EXEC sp_addtype @typename = 'dbo.MoneyAmt', @phystype = 'decimal(10, 2)', @nulltype = 'NOT NULL';
+             CREATE TABLE dbo.CustomersV067 (
+                 Id INT IDENTITY(1,1) PRIMARY KEY,
+                 Phone dbo.PhoneType,
+                 Bal dbo.MoneyAmt
+             );
+             CREATE FUNCTION dbo.fn_EchoPhone(@p dbo.PhoneType) RETURNS dbo.PhoneType
+             AS BEGIN
+                 RETURN @p;
+             END;
+             DECLARE @ph dbo.PhoneType = N'+905551112233';
+             INSERT INTO dbo.CustomersV067 (Phone, Bal) VALUES (dbo.fn_EchoPhone(@ph), CAST(42.5 AS dbo.MoneyAmt));",
+        )
+        .unwrap();
+
+        let rs_cust = first_rs(
+            sess.execute_batch(
+                "SELECT Phone, Bal FROM dbo.CustomersV067;
+                 SELECT name, is_user_defined, is_nullable FROM sys.types WHERE is_user_defined = 1 AND is_table_type = 0 ORDER BY name;
+                 SELECT DOMAIN_NAME, DATA_TYPE FROM INFORMATION_SCHEMA.DOMAINS WHERE DATA_TYPE <> 'table type' ORDER BY DOMAIN_NAME;",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs_cust.rows[0][0], SqlValue::String("+905551112233".into()));
+        assert_eq!(rs_cust.rows[0][1].to_display_string(), "42.50");
+
+        // NOT NULL inherited from dbo.PhoneType must reject NULL
+        assert!(
+            sess.execute_batch("INSERT INTO dbo.CustomersV067 (Phone, Bal) VALUES (NULL, 1.0);")
+                .is_err()
+        );
+
+        let rs_sys_ty = sess
+            .execute_batch(
+                "SELECT name, is_user_defined, is_nullable FROM sys.types WHERE is_user_defined = 1 AND is_table_type = 0 ORDER BY name;",
+            )
+            .unwrap();
+        let rs_ty = first_rs(rs_sys_ty);
+        assert_eq!(rs_ty.rows.len(), 2);
+        assert_eq!(rs_ty.rows[0][0], SqlValue::String("MoneyAmt".into()));
+        assert_eq!(rs_ty.rows[1][0], SqlValue::String("PhoneType".into()));
+
+        // Drop UDDTs via DROP TYPE and sp_droptype
+        sess.execute_batch(
+            "CREATE TYPE dbo.TempAlias FROM INT NULL;
+             DROP TYPE dbo.TempAlias;
+             EXEC sp_addtype 'dbo.TempAlias2', 'INT', 'NULL';
+             EXEC sp_droptype 'dbo.TempAlias2';",
+        )
+        .unwrap();
+
+        // 2. #temp BulkCopy (INSERT BULK + apply_bulk_load)
+        sess.execute_batch("CREATE TABLE #BulkTemp (Id INT NOT NULL, Label NVARCHAR(30) NOT NULL);")
+            .unwrap();
+        sess.execute_batch("INSERT BULK #BulkTemp (Id INT, Label NVARCHAR(30));")
+            .unwrap();
+        let bulk_rows = vec![
+            vec![SqlValue::Int(10), SqlValue::String("ten".into())],
+            vec![SqlValue::Int(20), SqlValue::String("twenty".into())],
+        ];
+        let inserted = sess
+            .execute_bulk_rows(&["Id".into(), "Label".into()], bulk_rows)
+            .unwrap();
+        assert_eq!(inserted, 2);
+        let rs_bt = first_rs(
+            sess.execute_batch("SELECT Id, Label FROM #BulkTemp ORDER BY Id;").unwrap(),
+        );
+        assert_eq!(rs_bt.rows.len(), 2);
+        assert_eq!(rs_bt.rows[1][1], SqlValue::String("twenty".into()));
+
+        // 3. INSERT ... EXEC ... OUTPUT & EXEC ... WITH RESULT SETS
+        sess.execute_batch(
+            "CREATE PROCEDURE dbo.usp_GenItems @n INT AS
+             BEGIN
+                 SELECT @n AS Code, N'item_' + CAST(@n AS NVARCHAR(10)) AS Name;
+             END;
+             CREATE TABLE dbo.DestV067 (
+                 Id INT IDENTITY(100, 1) PRIMARY KEY,
+                 Code INT NOT NULL,
+                 Name NVARCHAR(40) NOT NULL
+             );
+             CREATE TABLE #CapOut (NewId INT, NewName NVARCHAR(40));
+             INSERT INTO dbo.DestV067 (Code, Name)
+             OUTPUT INSERTED.Id, INSERTED.Name INTO #CapOut (NewId, NewName)
+             EXEC dbo.usp_GenItems @n = 7;",
+        )
+        .unwrap();
+        let rs_cap = first_rs(sess.execute_batch("SELECT NewId, NewName FROM #CapOut;").unwrap());
+        assert_eq!(rs_cap.rows.len(), 1);
+        assert_eq!(rs_cap.rows[0][0], SqlValue::Int(100));
+        assert_eq!(rs_cap.rows[0][1], SqlValue::String("item_7".into()));
+
+        let rs_wrs = first_rs(
+            sess.execute_batch(
+                "EXEC dbo.usp_GenItems @n = 9 WITH RESULT SETS ((ItemCode BIGINT NOT NULL, ItemLabel NVARCHAR(50) NULL));",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs_wrs.columns[0].name, "ItemCode");
+        assert_eq!(rs_wrs.columns[0].sql_type, SqlType::BigInt);
+        assert_eq!(rs_wrs.rows[0][0], SqlValue::BigInt(9));
+        assert_eq!(rs_wrs.rows[0][1], SqlValue::String("item_9".into()));
+
+        assert_eq!(
+            sess.execute_batch("EXEC dbo.usp_GenItems @n = 1 WITH RESULT SETS NONE;")
+                .unwrap_err()
+                .number,
+            11535
+        );
+        assert_eq!(
+            sess.execute_batch("EXEC dbo.usp_GenItems @n = 1 WITH RESULT SETS ((OnlyOne INT));")
+                .unwrap_err()
+                .number,
+            11537
+        );
+
+        // 4. Trigger UPDATE(col) and COLUMNS_UPDATED()
+        sess.execute_batch(
+            "CREATE TABLE dbo.AuditTarget (Id INT PRIMARY KEY, A INT, B NVARCHAR(20), C INT);
+             CREATE TABLE dbo.AuditLog (Ev NVARCHAR(20), UpdB BIT, Mask VARBINARY(16));
+             CREATE TRIGGER dbo.tr_AuditTarget ON dbo.AuditTarget AFTER INSERT, UPDATE AS
+             BEGIN
+                 INSERT INTO dbo.AuditLog (Ev, UpdB, Mask)
+                 SELECT CASE WHEN EXISTS(SELECT 1 FROM deleted) THEN N'UPD' ELSE N'INS' END,
+                        CASE WHEN UPDATE(B) THEN CAST(1 AS BIT) ELSE CAST(0 AS BIT) END,
+                        COLUMNS_UPDATED();
+             END;
+             INSERT INTO dbo.AuditTarget (Id, A, B, C) VALUES (1, 10, N'x', 30);
+             UPDATE dbo.AuditTarget SET A = 11 WHERE Id = 1;
+             UPDATE dbo.AuditTarget SET B = N'y', C = 31 WHERE Id = 1;",
+        )
+        .unwrap();
+        let rs_aud = first_rs(
+            sess.execute_batch("SELECT Ev, CAST(UpdB AS INT), Mask FROM dbo.AuditLog ORDER BY Ev, UpdB;")
+                .unwrap(),
+        );
+        assert_eq!(rs_aud.rows.len(), 3);
+        // INSERT sets all 4 bits (0x0F); UPDATE A sets bit 1 (0x02); UPDATE B,C sets bits 2&3 (0x0C)
+        let masks: Vec<(String, i64, Vec<u8>)> = rs_aud
+            .rows
+            .iter()
+            .map(|r| {
+                let b = match &r[2] {
+                    SqlValue::Binary(v) => v.clone(),
+                    _ => Vec::new(),
+                };
+                (
+                    r[0].to_display_string(),
+                    r[1].as_i64().unwrap().unwrap(),
+                    b,
+                )
+            })
+            .collect();
+        assert!(masks.contains(&("INS".into(), 1, vec![0x0F])));
+        assert!(masks.contains(&("UPD".into(), 0, vec![0x02])));
+        assert!(masks.contains(&("UPD".into(), 1, vec![0x0C])));
+    }
 }

@@ -134,6 +134,10 @@ impl<'a> Parser<'a> {
         self.peek().map(|t| &t.kind == kind).unwrap_or(false)
     }
 
+    fn check_tok_at(&self, offset: usize, kind: &TokenKind) -> bool {
+        self.peek_n(offset).map(|t| &t.kind == kind).unwrap_or(false)
+    }
+
     fn eat_tok(&mut self, kind: &TokenKind) -> bool {
         if self.check_tok(kind) {
             self.pos += 1;
@@ -792,6 +796,34 @@ impl<'a> Parser<'a> {
 
     fn parse_sql_type(&mut self) -> Result<SqlType, SqlError> {
         self.parse_sql_type_with_default_len(1)
+    }
+
+    fn parse_sql_type_or_alias(&mut self) -> Result<SqlType, SqlError> {
+        self.parse_sql_type_or_alias_with_default_len(1)
+    }
+
+    fn parse_sql_type_or_alias_with_default_len(
+        &mut self,
+        default_len: u16,
+    ) -> Result<SqlType, SqlError> {
+        if self.check_tok_at(1, &TokenKind::Dot) {
+            let obj = self.parse_object_name()?;
+            return Ok(SqlType::UserDefined(obj.display()));
+        }
+        let saved = self.pos;
+        match self.parse_sql_type_with_default_len(default_len) {
+            Ok(ty) => Ok(ty),
+            Err(orig_err) => {
+                self.pos = saved;
+                if let Ok(obj) = self.parse_object_name()
+                    && !self.check_tok(&TokenKind::LParen)
+                {
+                    return Ok(SqlType::UserDefined(obj.display()));
+                }
+                self.pos = saved;
+                Err(orig_err)
+            }
+        }
     }
 
     fn parse_sql_type_with_default_len(&mut self, default_len: u16) -> Result<SqlType, SqlError> {
@@ -2726,6 +2758,21 @@ impl<'a> Parser<'a> {
         }
         if !or_alter && self.eat_kw("TYPE") {
             let name = self.parse_object_name()?;
+            if self.eat_kw("FROM") {
+                let base_type = self.parse_sql_type()?;
+                let nullable = if self.eat_kw("NOT") {
+                    self.expect_kw("NULL")?;
+                    false
+                } else {
+                    let _ = self.eat_kw("NULL");
+                    true
+                };
+                return Ok(Stmt::CreateTypeAlias {
+                    name,
+                    base_type,
+                    nullable,
+                });
+            }
             self.expect_kw("AS")?;
             self.expect_kw("TABLE")?;
             let (columns, constraints, _) = self.parse_table_body()?;
@@ -3278,7 +3325,7 @@ impl<'a> Parser<'a> {
                 check_constraint_name: None,
             });
         }
-        let sql_type = self.parse_sql_type()?;
+        let sql_type = self.parse_sql_type_or_alias()?;
         let mut col = ColumnDef {
             name,
             sql_type,
@@ -3828,7 +3875,7 @@ impl<'a> Parser<'a> {
                     _ => return Err(self.unexpected()),
                 };
                 let _ = self.eat_kw("AS");
-                let sql_type = self.parse_sql_type()?;
+                let sql_type = self.parse_sql_type_or_alias()?;
                 let default = if self.eat_tok(&TokenKind::Eq) {
                     Some(self.parse_expr()?)
                 } else {
@@ -3885,7 +3932,7 @@ impl<'a> Parser<'a> {
                 body,
             }
         } else {
-            let return_type = self.parse_sql_type()?;
+            let return_type = self.parse_sql_type_or_alias()?;
             self.skip_module_with_options();
             let _ = self.eat_kw("AS");
             let body = if self.is_block_begin() {
@@ -4219,7 +4266,7 @@ impl<'a> Parser<'a> {
                 // Re-parse full column def after putting back? Parse rest directly:
                 let mut col = ColumnDef {
                     name: col_name,
-                    sql_type: self.parse_sql_type()?,
+                    sql_type: self.parse_sql_type_or_alias()?,
                     nullable: None,
                     identity: None,
                     default: None,
@@ -4668,6 +4715,7 @@ impl<'a> Parser<'a> {
         if self.eat_tok(&TokenKind::LParen) {
             let sql_expr = self.parse_expr()?;
             self.expect_tok(&TokenKind::RParen)?;
+            let result_sets = self.parse_optional_result_sets()?;
             return Ok(ExecStmt {
                 proc_name: ObjectName::single("sp_executesql"),
                 return_var: None,
@@ -4676,6 +4724,7 @@ impl<'a> Parser<'a> {
                     value: sql_expr,
                     is_output: false,
                 }],
+                result_sets,
             });
         }
 
@@ -4693,7 +4742,7 @@ impl<'a> Parser<'a> {
 
         let proc_name = self.parse_object_name()?;
         let mut args = Vec::new();
-        if !self.is_stmt_end() {
+        if !(self.is_stmt_end() || (self.check_kw("WITH") && self.check_kw_at(1, "RESULT"))) {
             loop {
                 let name = if let Some(Token {
                     kind: TokenKind::Var(v),
@@ -4719,12 +4768,63 @@ impl<'a> Parser<'a> {
                 }
             }
         }
+        let result_sets = self.parse_optional_result_sets()?;
 
         Ok(ExecStmt {
             proc_name,
             return_var,
             args,
+            result_sets,
         })
+    }
+
+    fn parse_optional_result_sets(&mut self) -> Result<Option<ResultSetsSpec>, SqlError> {
+        if !(self.check_kw("WITH") && self.check_kw_at(1, "RESULT")) {
+            return Ok(None);
+        }
+        self.advance(); // WITH
+        self.expect_kw("RESULT")?;
+        self.expect_kw("SETS")?;
+        if self.eat_kw("NONE") {
+            return Ok(Some(ResultSetsSpec::None));
+        }
+        if self.eat_kw("UNDEFINED") {
+            return Ok(Some(ResultSetsSpec::Undefined));
+        }
+        self.expect_tok(&TokenKind::LParen)?;
+        let mut defs = Vec::new();
+        if !self.check_tok(&TokenKind::RParen) {
+            loop {
+                self.expect_tok(&TokenKind::LParen)?;
+                let mut cols = Vec::new();
+                while !self.check_tok(&TokenKind::RParen) && !self.is_eof() {
+                    let col_name = self.parse_identifier()?;
+                    let col_ty = self.parse_sql_type_or_alias()?;
+                    let nullable = if self.eat_kw("NOT") {
+                        self.expect_kw("NULL")?;
+                        false
+                    } else {
+                        let _ = self.eat_kw("NULL");
+                        true
+                    };
+                    let _ = self.eat_kw("COLLATE") && {
+                        let _ = self.parse_identifier()?;
+                        true
+                    };
+                    cols.push((col_name, col_ty, nullable));
+                    if !self.eat_tok(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                self.expect_tok(&TokenKind::RParen)?;
+                defs.push(cols);
+                if !self.eat_tok(&TokenKind::Comma) {
+                    break;
+                }
+            }
+        }
+        self.expect_tok(&TokenKind::RParen)?;
+        Ok(Some(ResultSetsSpec::Definitions(defs)))
     }
 
     // ---- Expressions (Pratt parser) ----
@@ -5045,6 +5145,20 @@ impl<'a> Parser<'a> {
         if self.eat_kw("CASE") {
             return self.parse_case();
         }
+        if self.check_kw("UPDATE") && self.check_tok_at(1, &TokenKind::LParen) {
+            self.advance();
+            self.expect_tok(&TokenKind::LParen)?;
+            let col_name = self.parse_identifier()?;
+            self.expect_tok(&TokenKind::RParen)?;
+            return Ok(Expr::FunctionCall {
+                name: ObjectName::single("UPDATE"),
+                distinct: false,
+                args: vec![FunctionArg::Expr(Expr::Ident(col_name))],
+                within_group: None,
+                over: None,
+                ignore_nulls: false,
+            });
+        }
         if self.check_kw("CAST") || self.check_kw("TRY_CAST") || self.check_kw("TRY_PARSE") {
             let is_try_parse = self.check_kw("TRY_PARSE");
             let is_try = self.check_kw("TRY_CAST") || is_try_parse;
@@ -5052,7 +5166,7 @@ impl<'a> Parser<'a> {
             self.expect_tok(&TokenKind::LParen)?;
             let expr = Box::new(self.parse_expr()?);
             self.expect_kw("AS")?;
-            let sql_type = self.parse_sql_type_with_default_len(30)?;
+            let sql_type = self.parse_sql_type_or_alias_with_default_len(30)?;
             if is_try_parse && self.eat_kw("USING") {
                 let _ = self.parse_expr()?;
             }
@@ -5067,7 +5181,7 @@ impl<'a> Parser<'a> {
             let is_try = self.check_kw("TRY_CONVERT");
             self.advance();
             self.expect_tok(&TokenKind::LParen)?;
-            let sql_type = self.parse_sql_type_with_default_len(30)?;
+            let sql_type = self.parse_sql_type_or_alias_with_default_len(30)?;
             self.expect_tok(&TokenKind::Comma)?;
             let expr = Box::new(self.parse_expr()?);
             let style = if self.eat_tok(&TokenKind::Comma) {

@@ -31,6 +31,7 @@ pub enum SqlType {
     SqlVariant,
     Geometry,
     Geography,
+    UserDefined(String),
     Null,
 }
 
@@ -118,6 +119,7 @@ impl SqlType {
             SqlType::SqlVariant => "sql_variant",
             SqlType::Geometry => "geometry",
             SqlType::Geography => "geography",
+            SqlType::UserDefined(_) => "nvarchar",
             SqlType::Null => "int",
         }
     }
@@ -151,6 +153,7 @@ impl SqlType {
             SqlType::Json => 244,
             SqlType::Vector(_) => 245,
             SqlType::HierarchyId | SqlType::Geometry | SqlType::Geography => 240,
+            SqlType::UserDefined(_) => 231,
             SqlType::SqlVariant => 98,
         }
     }
@@ -185,6 +188,7 @@ impl SqlType {
             SqlType::NVarChar(None) | SqlType::Xml | SqlType::Json | SqlType::HierarchyId | SqlType::Geometry | SqlType::Geography => -1,
             SqlType::Vector(d) => ((*d as u32) * 4).min(i16::MAX as u32) as i16,
             SqlType::SqlVariant => 8016,
+            SqlType::UserDefined(_) => -1,
             SqlType::Binary(n) => (*n).min(8000) as i16,
             SqlType::VarBinary(Some(n)) => (*n).min(8000) as i16,
             SqlType::VarBinary(None) => -1,
@@ -232,6 +236,7 @@ impl SqlType {
             SqlType::SqlVariant => "SQL_VARIANT".into(),
             SqlType::Geometry => "GEOMETRY".into(),
             SqlType::Geography => "GEOGRAPHY".into(),
+            SqlType::UserDefined(n) => format!("USERDEFINED({n})"),
             SqlType::Null => "NULL".into(),
         }
     }
@@ -289,6 +294,9 @@ impl SqlType {
         }
         if let Some(inner) = upper.strip_prefix("VECTOR(").and_then(|r| r.strip_suffix(')')) {
             return Some(SqlType::Vector(inner.trim().parse().ok()?));
+        }
+        if let Some(inner) = s.trim().strip_prefix("USERDEFINED(").and_then(|r| r.strip_suffix(')')) {
+            return Some(SqlType::UserDefined(inner.trim().to_string()));
         }
         match upper.as_str() {
             "BIT" => Some(SqlType::Bit),

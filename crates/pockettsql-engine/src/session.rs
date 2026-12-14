@@ -15,18 +15,19 @@ use pockettsql_binder::{
 use pockettsql_catalog::{
     ColumnCatalogMeta, DbCatalogCache, DbQueryStore, Instance, IsolationLevel, LockKey, LockMode,
     LockOwner, ModuleMeta, ParamCatalogMeta, SecurityPolicyMeta, SequenceState, SessionRuntimeInfo,
-    TableMeta, TemporalMeta, TriggerMeta, create_fulltext_catalog, create_fulltext_index_meta,
-    create_synonym, create_table_type, drop_fulltext_catalog, drop_fulltext_index_meta,
-    drop_module, drop_synonym, drop_table_type, drop_trigger, find_active_rls_policies,
+    TableMeta, TemporalMeta, TriggerMeta, create_alias_type, create_fulltext_catalog,
+    create_fulltext_index_meta, create_synonym, create_table_type, drop_alias_type,
+    drop_fulltext_catalog, drop_fulltext_index_meta, drop_module, drop_synonym,
+    drop_table_type, drop_trigger, find_active_rls_policies, find_alias_type,
     find_fulltext_index, find_module, find_synonym, find_table, find_table_type,
-    find_temporal_meta, find_triggers_for_table, upsert_module, upsert_module_parameters,
-    upsert_trigger,
+    find_temporal_meta, find_triggers_for_table, resolve_sql_type_alias, upsert_module,
+    upsert_module_parameters, upsert_trigger,
 };
 use pockettsql_parser::{
     AssignOp, ColumnDef, CreateTableStmt, DeleteStmt, ExecStmt, Expr, ForJsonSpec, ForXmlMode,
-    ForXmlSpec, FunctionKind, InsertStmt, ObjectName, ProcParam, QuerySpec, SelectItem, SelectStmt,
-    SetExpr, Stmt, TableConstraint, TableFactor, TriggerEvent, UpdateStmt, parse_batch,
-    parse_batches,
+    ForXmlSpec, FunctionKind, InsertStmt, ObjectName, ProcParam, QuerySpec, ResultSetsSpec,
+    SelectItem, SelectStmt, SetExpr, Stmt, TableConstraint, TableFactor, TriggerEvent, UpdateStmt,
+    parse_batch, parse_batches,
 };
 use pockettsql_types::{
     ColumnCryptoMeta, ColumnMeta, ExecOutput, ResultSet, SqlDecimal, SqlError, SqlType, SqlValue,
@@ -64,6 +65,7 @@ pub struct PendingBulkInsert {
     pub table_name: String,
     pub columns: Vec<String>,
     pub keep_identity: bool,
+    pub is_temp: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1329,8 +1331,15 @@ impl Session {
         let pending = self.pending_bulk.take().ok_or_else(|| {
             SqlError::internal("Received TDS BulkLoad packet without prior INSERT BULK statement.")
         })?;
-        let tm = find_table(&self.conn, &pending.table_schema, &pending.table_name)?
-            .ok_or_else(|| SqlError::invalid_object(&pending.table_name))?;
+        let tm = if pending.is_temp {
+            self.temp_tables
+                .get(&pending.table_name.to_ascii_lowercase())
+                .cloned()
+                .ok_or_else(|| SqlError::invalid_object(&pending.table_name))?
+        } else {
+            find_table(&self.conn, &pending.table_schema, &pending.table_name)?
+                .ok_or_else(|| SqlError::invalid_object(&pending.table_name))?
+        };
 
         let target_cols: Vec<String> = if !pending.columns.is_empty() {
             pending.columns
@@ -1349,7 +1358,8 @@ impl Session {
             placeholders.join(", ")
         );
 
-        let need_replay_sql = !self.in_execute_batch
+        let need_replay_sql = !pending.is_temp
+            && !self.in_execute_batch
             && (!self.archiving_suppressed
                 || (!self.replication_suppressed && self.instance.replication_hook().is_some()));
         let mut replay_chunks: Vec<String> = Vec::new();
@@ -2067,6 +2077,41 @@ impl Session {
                     self.run_sp_rename(&call.params)?;
                     self.invalidate_db_schema();
                 }
+                "SP_ADDTYPE" | "DBO.SP_ADDTYPE" | "SYS.SP_ADDTYPE" => {
+                    let tname_raw = find_param(&call.params, "typename", 0)
+                        .ok_or_else(|| SqlError::syntax("sp_addtype requires @typename.", 1))?
+                        .value
+                        .to_display_string();
+                    let phystype = find_param(&call.params, "phystype", 1)
+                        .ok_or_else(|| SqlError::syntax("sp_addtype requires @phystype.", 1))?
+                        .value
+                        .to_display_string();
+                    let nulltype = find_param(&call.params, "nulltype", 2)
+                        .map(|p| p.value.to_display_string())
+                        .unwrap_or_else(|| "NULL".into());
+                    let nullable = !nulltype.trim().eq_ignore_ascii_case("NOT NULL")
+                        && !nulltype.trim().eq_ignore_ascii_case("NONULL");
+                    let parsed = parse_batch(&format!("DECLARE @_x {phystype};"))?;
+                    let base_ty = match parsed.statements.first() {
+                        Some(Stmt::Declare(decls)) => decls[0].sql_type.clone(),
+                        _ => return Err(SqlError::syntax(format!("Invalid @phystype '{phystype}'."), 1)),
+                    };
+                    let (sc, tn) = split_two_part_name(&tname_raw);
+                    create_alias_type(&self.conn, sc.unwrap_or("dbo"), tn, &base_ty, nullable)?;
+                    self.invalidate_db_schema();
+                }
+                "SP_DROPTYPE" | "DBO.SP_DROPTYPE" | "SYS.SP_DROPTYPE" => {
+                    let tname_raw = find_param(&call.params, "typename", 0)
+                        .ok_or_else(|| SqlError::syntax("sp_droptype requires @typename.", 1))?
+                        .value
+                        .to_display_string();
+                    let (sc, tn) = split_two_part_name(&tname_raw);
+                    let schema = sc.unwrap_or("dbo");
+                    if !drop_alias_type(&self.conn, schema, tn)? {
+                        return Err(SqlError::invalid_object(&tname_raw));
+                    }
+                    self.invalidate_db_schema();
+                }
                 "SP_HELP" | "DBO.SP_HELP" | "SYS.SP_HELP" => {
                     self.run_sp_help(&call.params, &mut outputs)?;
                 }
@@ -2401,10 +2446,19 @@ impl Session {
             match s {
                 Stmt::Declare(decls) => {
                     for d in decls {
-                        if d.table_type.is_none() {
+                        if let Some(tt_obj) = &d.table_type {
+                            if let Some(base_ty) = resolve_alias_obj_on_conn(&self.conn, tt_obj).ok().flatten() {
+                                self.vars
+                                    .entry(d.name.to_ascii_lowercase())
+                                    .or_insert_with(|| (base_ty, SqlValue::Null));
+                            }
+                        } else {
+                            let base_ty = resolve_sql_type_alias(&self.conn, &d.sql_type)
+                                .map(|(t, _)| t)
+                                .unwrap_or_else(|_| d.sql_type.clone());
                             self.vars
                                 .entry(d.name.to_ascii_lowercase())
-                                .or_insert_with(|| (d.sql_type.clone(), SqlValue::Null));
+                                .or_insert_with(|| (base_ty, SqlValue::Null));
                         }
                     }
                 }
@@ -2773,7 +2827,12 @@ impl Session {
             } => {
                 let schema = table.schema_name().unwrap_or("dbo").to_string();
                 let tname = table.table_name().to_string();
-                if find_table(&self.conn, &schema, &tname)?.is_none() {
+                let is_temp = tname.starts_with('#') && !tname.starts_with("##");
+                if is_temp {
+                    if !self.temp_tables.contains_key(&tname.to_ascii_lowercase()) {
+                        return Err(SqlError::invalid_object(&table.display()));
+                    }
+                } else if find_table(&self.conn, &schema, &tname)?.is_none() {
                     return Err(SqlError::invalid_object(&table.display()));
                 }
                 self.pending_bulk = Some(PendingBulkInsert {
@@ -2781,6 +2840,7 @@ impl Session {
                     table_name: tname,
                     columns: columns.iter().map(|(c, _)| c.clone()).collect(),
                     keep_identity: *keep_identity,
+                    is_temp,
                 });
                 Ok(FlowSignal::None)
             }
@@ -4042,7 +4102,7 @@ impl Session {
                 constraints,
             } => {
                 let schema = name.schema_name().unwrap_or("dbo");
-                let ddl = table_type_to_synth_ddl(columns, constraints);
+                let ddl = table_type_to_synth_ddl(&self.conn, columns, constraints)?;
                 let json = serde_json::json!({ "ddl": ddl }).to_string();
                 create_table_type(&self.conn, schema, name.table_name(), &json)?;
                 outputs.push(ExecOutput::RowCount {
@@ -4051,9 +4111,25 @@ impl Session {
                 });
                 Ok(FlowSignal::None)
             }
+            Stmt::CreateTypeAlias {
+                name,
+                base_type,
+                nullable,
+            } => {
+                let schema = name.schema_name().unwrap_or("dbo");
+                create_alias_type(&self.conn, schema, name.table_name(), base_type, *nullable)?;
+                outputs.push(ExecOutput::RowCount {
+                    count: 0,
+                    is_select: false,
+                });
+                Ok(FlowSignal::None)
+            }
             Stmt::DropType { name, if_exists } => {
                 let schema = name.schema_name().unwrap_or("dbo");
-                drop_table_type(&self.conn, schema, name.table_name(), *if_exists)?;
+                let tname = name.table_name();
+                if !drop_alias_type(&self.conn, schema, tname)? {
+                    drop_table_type(&self.conn, schema, tname, *if_exists)?;
+                }
                 outputs.push(ExecOutput::RowCount {
                     count: 0,
                     is_select: false,
@@ -4342,15 +4418,24 @@ impl Session {
             Stmt::Declare(decls) => {
                 for d in decls {
                     if let Some(tt_obj) = &d.table_type {
-                        self.create_var_from_table_type(&d.name, tt_obj)?;
+                        if let Some(base_ty) = self.resolve_alias_obj(tt_obj)? {
+                            let val = if let Some(expr) = &d.init {
+                                self.eval_expr_typed(expr, Some(&base_ty))?
+                            } else {
+                                SqlValue::Null
+                            };
+                            self.vars.insert(d.name.to_ascii_lowercase(), (base_ty, val));
+                        } else {
+                            self.create_var_from_table_type(&d.name, tt_obj)?;
+                        }
                     } else {
+                        let (eff_ty, _) = resolve_sql_type_alias(&self.conn, &d.sql_type)?;
                         let val = if let Some(expr) = &d.init {
-                            self.eval_expr_typed(expr, Some(&d.sql_type))?
+                            self.eval_expr_typed(expr, Some(&eff_ty))?
                         } else {
                             SqlValue::Null
                         };
-                        self.vars
-                            .insert(d.name.to_ascii_lowercase(), (d.sql_type.clone(), val));
+                        self.vars.insert(d.name.to_ascii_lowercase(), (eff_ty, val));
                     }
                 }
                 Ok(FlowSignal::None)
@@ -5292,6 +5377,9 @@ impl Session {
             }
             _ => true,
         });
+        if let Some(rs_spec) = &exec_stmt.result_sets {
+            self.apply_result_sets_spec(&mut rpc_outputs, rs_spec)?;
+        }
         outputs.extend(rpc_outputs);
 
         if let Some(rv) = &exec_stmt.return_var {
@@ -7338,8 +7426,11 @@ impl Session {
             .iter()
             .enumerate()
             .map(|(i, col)| {
+                let (eff_ty, alias_null) = resolve_sql_type_alias(&self.conn, &col.sql_type)
+                    .unwrap_or_else(|_| (col.sql_type.clone(), None));
+                let eff_nullable = col.nullable.or(alias_null);
                 let is_pk = col.is_primary_key || pk_cols.contains(&col.name.to_ascii_lowercase());
-                let col_collation = if col.sql_type.is_string() {
+                let col_collation = if eff_ty.is_string() {
                     Some(
                         col.collation
                             .as_deref()
@@ -7353,8 +7444,8 @@ impl Session {
                 ColumnCatalogMeta {
                     column_id: (i + 1) as i32,
                     name: col.name.clone(),
-                    sql_type: col.sql_type.clone(),
-                    nullable: col.nullable.unwrap_or(!is_pk),
+                    sql_type: eff_ty,
+                    nullable: eff_nullable.unwrap_or(!is_pk),
                     is_identity: col.identity.is_some(),
                     identity_seed: col.identity.map(|x| x.0).unwrap_or(1),
                     identity_increment: col.identity.map(|x| x.1).unwrap_or(1),
@@ -7694,6 +7785,28 @@ impl Session {
                 .or_else(|| params.get(idx).filter(|rp| rp.name.is_none()));
 
             if let Some(tt_obj) = &p.table_type {
+                if let Some(alias_ty) = self.resolve_alias_obj(tt_obj)? {
+                    let val = match provided {
+                        Some(rp) => coerce_value(rp.value.clone(), &alias_ty)?,
+                        None => match &p.default {
+                            Some(def_expr) => self.eval_expr_typed(def_expr, Some(&alias_ty))?,
+                            None => {
+                                return Err(SqlError::new(
+                                    201,
+                                    16,
+                                    4,
+                                    format!(
+                                        "Procedure or function '{}' expects parameter '@{}', which was not supplied.",
+                                        cp.name.display(),
+                                        p.name
+                                    ),
+                                ));
+                            }
+                        },
+                    };
+                    proc_vars.insert(p.name.to_ascii_lowercase(), (alias_ty, val));
+                    continue;
+                }
                 tvp_payloads.push((p.name.clone(), tt_obj.clone(), provided));
                 continue;
             }
@@ -8058,9 +8171,105 @@ impl Session {
                     }
                 }
             }
-            self.insert_rows_into_physical(&tmeta.physical_name, &target_cols, &inserted_rows)?;
+            let pre_max_rowid: i64 = if ins.output.is_some() || meta_opt.is_some() {
+                self.conn
+                    .query_row(
+                        &format!("SELECT COALESCE(MAX(rowid), 0) FROM {}", sqlite_ident(&tmeta.physical_name)),
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let pk_count = tmeta.columns.iter().filter(|c| c.is_primary_key).count();
+            let mut exec_target_cols = target_cols;
+            if let Some(id_col) = tmeta.columns.iter().find(|c| c.is_identity)
+                && (!id_col.is_primary_key
+                    || pk_count > 1
+                    || id_col.identity_seed != 1
+                    || id_col.identity_increment != 1)
+                && !exec_target_cols
+                    .iter()
+                    .any(|c| c.eq_ignore_ascii_case(&id_col.name))
+                && !inserted_rows.is_empty()
+            {
+                let cur_max: Option<i64> = self
+                    .conn
+                    .query_row(
+                        &format!(
+                            "SELECT MAX({}) FROM {}",
+                            sqlite_ident(&id_col.name),
+                            sqlite_ident(&tmeta.physical_name)
+                        ),
+                        [],
+                        |r| r.get(0),
+                    )
+                    .ok()
+                    .flatten();
+                let seq_max: Option<i64> = self
+                    .conn
+                    .query_row(
+                        "SELECT seq FROM sqlite_sequence WHERE name = ?1",
+                        params![tmeta.physical_name],
+                        |r| r.get(0),
+                    )
+                    .ok();
+                let hwm = match (cur_max, seq_max) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                };
+                let mut next_val = match hwm {
+                    Some(v) => v + id_col.identity_increment,
+                    None => id_col.identity_seed,
+                };
+                exec_target_cols.push(id_col.name.clone());
+                let mut last_id = None;
+                for row in &mut inserted_rows {
+                    let id_v = next_val;
+                    next_val += id_col.identity_increment;
+                    last_id = Some(id_v);
+                    while row.len() < exec_target_cols.len() - 1 {
+                        row.push(SqlValue::Null);
+                    }
+                    row.truncate(exec_target_cols.len() - 1);
+                    row.push(match id_col.sql_type {
+                        pockettsql_types::SqlType::BigInt => SqlValue::BigInt(id_v),
+                        _ => SqlValue::Int(id_v as i32),
+                    });
+                }
+                if last_id.is_some() {
+                    self.last_identity = last_id;
+                }
+            }
+            self.insert_rows_into_physical(&tmeta.physical_name, &exec_target_cols, &inserted_rows)?;
             let count = inserted_rows.len() as u64;
             self.rowcount = count as i32;
+            let full_rows = if (ins.output.is_some() || meta_opt.is_some()) && count > 0 {
+                let all_col_sql: Vec<String> = tmeta.columns.iter().map(|c| sqlite_ident(&c.name)).collect();
+                let qsql = format!(
+                    "SELECT {} FROM {} WHERE rowid > ?1 ORDER BY rowid ASC",
+                    all_col_sql.join(", "),
+                    sqlite_ident(&tmeta.physical_name)
+                );
+                let mut stmt = self.conn.prepare(&qsql).map_err(|e| self.map_sqlite_err(e))?;
+                let mut rows_iter = stmt.query(params![pre_max_rowid]).map_err(|e| self.map_sqlite_err(e))?;
+                let mut out_full = Vec::with_capacity(inserted_rows.len());
+                while let Some(r) = rows_iter.next().map_err(|e| self.map_sqlite_err(e))? {
+                    let mut vals = Vec::with_capacity(tmeta.columns.len());
+                    for (ci, cm) in tmeta.columns.iter().enumerate() {
+                        let raw = r.get_ref(ci).map_err(|e| self.map_sqlite_err(e))?;
+                        vals.push(sqlite_value_to_sql_value(raw, &cm.sql_type)?);
+                    }
+                    out_full.push(vals);
+                }
+                out_full
+            } else {
+                inserted_rows
+            };
+            if let Some(out) = &ins.output {
+                self.emit_output_rows_for_insert(out, &tmeta.columns, &full_rows, outputs)?;
+            }
             if !self.nocount {
                 outputs.push(ExecOutput::RowCount {
                     count,
@@ -8068,7 +8277,8 @@ impl Session {
                 });
             }
             if let Some(meta) = meta_opt {
-                self.fire_triggers_for_event(&meta, TriggerEvent::Insert, &inserted_rows, &[], outputs)?;
+                let all_cols: Vec<String> = meta.columns.iter().map(|c| c.name.clone()).collect();
+                self.fire_triggers_for_event_with_cols(&meta, TriggerEvent::Insert, &full_rows, &[], &all_cols, outputs)?;
             }
             return Ok(());
         }
@@ -8435,12 +8645,21 @@ impl Session {
                 is_select: false,
             });
         }
+        let mut updated_col_names: Vec<String> = upd
+            .assignments
+            .iter()
+            .map(|(c, _)| c.clone())
+            .collect();
+        for (c, _) in &upd.xml_modifies {
+            updated_col_names.push(c.clone());
+        }
         if has_triggers {
-            self.fire_triggers_for_event(
+            self.fire_triggers_for_event_with_cols(
                 &meta,
                 TriggerEvent::Update,
                 &inserted_rows,
                 &deleted_rows,
+                &updated_col_names,
                 outputs,
             )?;
         }
@@ -8516,6 +8735,23 @@ impl Session {
         deleted_rows: &[Vec<SqlValue>],
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
+        let default_cols: Vec<String> = if ev == TriggerEvent::Insert {
+            meta.columns.iter().map(|c| c.name.clone()).collect()
+        } else {
+            Vec::new()
+        };
+        self.fire_triggers_for_event_with_cols(meta, ev, inserted_rows, deleted_rows, &default_cols, outputs)
+    }
+
+    fn fire_triggers_for_event_with_cols(
+        &mut self,
+        meta: &TableMeta,
+        ev: TriggerEvent,
+        inserted_rows: &[Vec<SqlValue>],
+        deleted_rows: &[Vec<SqlValue>],
+        updated_col_names: &[String],
+        outputs: &mut Vec<ExecOutput>,
+    ) -> Result<(), SqlError> {
         let trigs = self.triggers_for_table_cached(meta.object_id)?;
         let matching: Vec<_> = trigs
             .into_iter()
@@ -8531,7 +8767,11 @@ impl Session {
         if matching.is_empty() {
             return Ok(());
         }
-        self.run_trigger_list(meta, matching, inserted_rows, deleted_rows, false, outputs)
+        let upd_entry = build_columns_updated_entry(meta, updated_col_names);
+        self.runtime.write().trigger_updated_cols.push(upd_entry);
+        let res = self.run_trigger_list(meta, matching, inserted_rows, deleted_rows, false, outputs);
+        self.runtime.write().trigger_updated_cols.pop();
+        res
     }
 
     fn run_trigger_list(
@@ -10566,6 +10806,168 @@ where
 }
 
 impl Session {
+    fn resolve_alias_obj(&self, obj: &ObjectName) -> Result<Option<SqlType>, SqlError> {
+        resolve_alias_obj_on_conn(&self.conn, obj)
+    }
+
+    fn emit_output_rows_for_insert(
+        &mut self,
+        out: &pockettsql_parser::OutputClause,
+        cols: &[pockettsql_catalog::ColumnCatalogMeta],
+        inserted_rows: &[Vec<SqlValue>],
+        outputs: &mut Vec<ExecOutput>,
+    ) -> Result<(), SqlError> {
+        let mut out_columns = Vec::new();
+        for item in &out.items {
+            match item {
+                SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {
+                    for c in cols {
+                        out_columns.push(ColumnMeta::new(
+                            c.name.clone(),
+                            c.sql_type.clone(),
+                            c.nullable,
+                            c.is_identity,
+                        ));
+                    }
+                }
+                SelectItem::Expr { expr, alias } => {
+                    let (cname, cty) = match expr {
+                        Expr::CompoundIdent(parts) if parts.len() >= 2 => {
+                            let cname = parts.last().cloned().unwrap_or_default();
+                            let found = cols.iter().find(|c| c.name.eq_ignore_ascii_case(&cname));
+                            (
+                                alias.clone().unwrap_or(cname),
+                                found.map(|c| c.sql_type.clone()).unwrap_or(SqlType::NVarChar(None)),
+                            )
+                        }
+                        Expr::Ident(c) => {
+                            let found = cols.iter().find(|col| col.name.eq_ignore_ascii_case(c));
+                            (
+                                alias.clone().unwrap_or_else(|| c.clone()),
+                                found.map(|col| col.sql_type.clone()).unwrap_or(SqlType::NVarChar(None)),
+                            )
+                        }
+                        Expr::Int(_) => (alias.clone().unwrap_or_default(), SqlType::Int),
+                        _ => (alias.clone().unwrap_or_default(), SqlType::NVarChar(None)),
+                    };
+                    out_columns.push(ColumnMeta::new(cname, cty, true, false));
+                }
+            }
+        }
+        let empty: Vec<SqlValue> = Vec::new();
+        let out_rows: Vec<Vec<SqlValue>> = inserted_rows
+            .iter()
+            .map(|r| build_update_output_row(out, cols, &empty, r))
+            .collect();
+        if let Some((into_obj, into_cols)) = &out.into_table {
+            let (into_phys, into_meta_cols) = self.resolve_table_or_temp(into_obj)?;
+            let target_cols = if into_cols.is_empty() {
+                into_meta_cols.iter().map(|c| c.name.clone()).collect()
+            } else {
+                into_cols.clone()
+            };
+            self.insert_rows_into_physical(&into_phys, &target_cols, &out_rows)?;
+        } else {
+            outputs.push(ExecOutput::ResultSet(ResultSet {
+                columns: out_columns,
+                rows: out_rows,
+            }));
+        }
+        Ok(())
+    }
+
+    fn resolve_table_or_temp(
+        &self,
+        obj: &ObjectName,
+    ) -> Result<(String, Vec<pockettsql_catalog::ColumnCatalogMeta>), SqlError> {
+        let tname = obj.table_name();
+        if is_temp_or_var_obj(obj)
+            && let Some(tm) = self.temp_tables.get(&tname.to_ascii_lowercase())
+        {
+            return Ok((tm.physical_name.clone(), tm.columns.clone()));
+        }
+        let tm = self.resolve_user_table(obj)?;
+        Ok((tm.physical_name, tm.columns))
+    }
+
+    fn apply_result_sets_spec(
+        &self,
+        rpc_outputs: &mut [ExecOutput],
+        spec: &ResultSetsSpec,
+    ) -> Result<(), SqlError> {
+        match spec {
+            ResultSetsSpec::Undefined => Ok(()),
+            ResultSetsSpec::None => {
+                if rpc_outputs.iter().any(|o| matches!(o, ExecOutput::ResultSet(_))) {
+                    return Err(SqlError::new(
+                        11535,
+                        16,
+                        1,
+                        "EXECUTE statement failed because its WITH RESULT SETS clause specified 0 result set(s), and the statement tried to send more result sets than this.",
+                    ));
+                }
+                Ok(())
+            }
+            ResultSetsSpec::Definitions(defs) => {
+                let mut rs_idx = 0usize;
+                for out in rpc_outputs.iter_mut() {
+                    if let ExecOutput::ResultSet(rs) = out {
+                        let Some(col_defs) = defs.get(rs_idx) else {
+                            return Err(SqlError::new(
+                                11535,
+                                16,
+                                1,
+                                "EXECUTE statement failed because its WITH RESULT SETS clause specified fewer result set(s) than the statement sent.",
+                            ));
+                        };
+                        if rs.columns.len() != col_defs.len() {
+                            return Err(SqlError::new(
+                                11537,
+                                16,
+                                1,
+                                format!(
+                                    "EXECUTE statement failed because its WITH RESULT SETS clause specified {} column(s) for result set number {}, but the statement sent {} column(s) at run time.",
+                                    col_defs.len(),
+                                    rs_idx + 1,
+                                    rs.columns.len()
+                                ),
+                            ));
+                        }
+                        let mut resolved_defs = Vec::with_capacity(col_defs.len());
+                        for (ci, (cname, cty, cnull)) in col_defs.iter().enumerate() {
+                            let (eff_ty, alias_null) = resolve_sql_type_alias(&self.conn, cty)?;
+                            let eff_null = *cnull && alias_null.unwrap_or(true);
+                            rs.columns[ci].name = cname.clone();
+                            rs.columns[ci].sql_type = eff_ty.clone();
+                            rs.columns[ci].nullable = eff_null;
+                            resolved_defs.push(eff_ty);
+                        }
+                        for row in &mut rs.rows {
+                            for (ci, val) in row.iter_mut().enumerate() {
+                                let taken = std::mem::replace(val, SqlValue::Null);
+                                *val = coerce_value(taken, &resolved_defs[ci])?;
+                            }
+                        }
+                        rs_idx += 1;
+                    }
+                }
+                if rs_idx != defs.len() {
+                    return Err(SqlError::new(
+                        11535,
+                        16,
+                        1,
+                        format!(
+                            "EXECUTE statement failed because its WITH RESULT SETS clause specified {} result set(s), and the statement tried to send {} result set(s).",
+                            defs.len(),
+                            rs_idx
+                        ),
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+
     fn create_var_from_table_type(
         &mut self,
         var_name: &str,
@@ -10969,9 +11371,10 @@ impl Session {
                 }
                 let mut tf_vars: HashMap<String, (SqlType, SqlValue)> = HashMap::new();
                 for (i, p) in cf.params.iter().enumerate() {
+                    let (eff_ty, _) = resolve_sql_type_alias(&self.conn, &p.sql_type)?;
                     let arg_expr = args.get(i).cloned().or_else(|| p.default.clone()).unwrap_or(Expr::Null);
-                    let val = self.eval_expr_typed(&arg_expr, Some(&p.sql_type))?;
-                    tf_vars.insert(p.name.to_ascii_lowercase(), (p.sql_type.clone(), val));
+                    let val = self.eval_expr_typed(&arg_expr, Some(&eff_ty))?;
+                    tf_vars.insert(p.name.to_ascii_lowercase(), (eff_ty, val));
                 }
 
                 let at_keys: Vec<String> = self
@@ -11080,6 +11483,47 @@ impl Session {
     }
 }
 
+fn build_columns_updated_entry(
+    meta: &TableMeta,
+    updated_col_names: &[String],
+) -> (Vec<u8>, Vec<String>) {
+    let nbytes = meta.columns.len().div_ceil(8).max(1);
+    let mut mask = vec![0u8; nbytes];
+    let mut names = Vec::with_capacity(updated_col_names.len());
+    for uc in updated_col_names {
+        let lower = uc.to_ascii_lowercase();
+        if !names.contains(&lower) {
+            names.push(lower);
+        }
+        if let Some(pos) = meta
+            .columns
+            .iter()
+            .position(|c| c.name.eq_ignore_ascii_case(uc))
+        {
+            mask[pos / 8] |= 1u8 << (pos % 8);
+        }
+    }
+    (mask, names)
+}
+
+fn resolve_alias_obj_on_conn(
+    conn: &Connection,
+    obj: &ObjectName,
+) -> Result<Option<SqlType>, SqlError> {
+    let schema = obj.schema_name().unwrap_or("dbo");
+    let tname = obj.table_name();
+    if let Some(meta) = find_alias_type(conn, schema, tname)? {
+        return Ok(Some(meta.base_type));
+    }
+    if obj.schema_name().is_none()
+        && !schema.eq_ignore_ascii_case("dbo")
+        && let Some(meta) = find_alias_type(conn, "dbo", tname)?
+    {
+        return Ok(Some(meta.base_type));
+    }
+    Ok(None)
+}
+
 fn params_to_catalog_meta(params: &[ProcParam]) -> Vec<ParamCatalogMeta> {
     params
         .iter()
@@ -11111,14 +11555,20 @@ fn params_to_catalog_meta(params: &[ProcParam]) -> Vec<ParamCatalogMeta> {
         .collect()
 }
 
-fn table_type_to_synth_ddl(columns: &[ColumnDef], constraints: &[TableConstraint]) -> String {
+fn table_type_to_synth_ddl(
+    conn: &Connection,
+    columns: &[ColumnDef],
+    constraints: &[TableConstraint],
+) -> Result<String, SqlError> {
     let mut parts = Vec::with_capacity(columns.len() + constraints.len());
     for c in columns {
-        let mut s = format!("[{}] {}", c.name, c.sql_type.serialize_spec());
+        let (eff_ty, alias_null) = resolve_sql_type_alias(conn, &c.sql_type)?;
+        let eff_nullable = c.nullable.or(alias_null);
+        let mut s = format!("[{}] {}", c.name, eff_ty.serialize_spec());
         if let Some((seed, inc)) = c.identity {
             s.push_str(&format!(" IDENTITY({seed},{inc})"));
         }
-        match c.nullable {
+        match eff_nullable {
             Some(false) => s.push_str(" NOT NULL"),
             Some(true) => s.push_str(" NULL"),
             None => {}
@@ -11152,7 +11602,7 @@ fn table_type_to_synth_ddl(columns: &[ColumnDef], constraints: &[TableConstraint
             _ => {}
         }
     }
-    format!("CREATE TABLE __tt ({})", parts.join(", "))
+    Ok(format!("CREATE TABLE __tt ({})", parts.join(", ")))
 }
 
 fn parse_waitfor_delay_ms(s: &str) -> u64 {
@@ -11686,15 +12136,16 @@ fn bind_and_run_udf<'c>(
 ) -> Result<(FlowSignal, ScalarUdfVm<'c>), SqlError> {
     let mut vars: HashMap<String, (SqlType, SqlValue)> = HashMap::new();
     for (i, p) in params.iter().enumerate() {
+        let (eff_ty, _) = resolve_sql_type_alias(conn, &p.sql_type)?;
         let coerced = match raw_args.get(i) {
             Some(v) => {
                 let sql_val =
-                    sqlite_value_to_sql_value(rusqlite::types::ValueRef::from(v), &p.sql_type)?;
-                coerce_value(sql_val, &p.sql_type)?
+                    sqlite_value_to_sql_value(rusqlite::types::ValueRef::from(v), &eff_ty)?;
+                coerce_value(sql_val, &eff_ty)?
             }
             None => SqlValue::Null,
         };
-        vars.insert(p.name.to_ascii_lowercase(), (p.sql_type.clone(), coerced));
+        vars.insert(p.name.to_ascii_lowercase(), (eff_ty, coerced));
     }
     let login_name = runtime.read().login_name.clone();
     let mut vm = ScalarUdfVm {
@@ -11786,9 +12237,10 @@ fn eval_scalar_udf_on_conn(
         HashMap::new(),
         body,
     )?;
+    let (eff_ret_ty, _) = resolve_sql_type_alias(conn, return_type)?;
     match sig {
         FlowSignal::Return(Some(v)) => {
-            let coerced = coerce_value(v, return_type)?;
+            let coerced = coerce_value(v, &eff_ret_ty)?;
             Ok(sql_value_to_sqlite_param(&coerced))
         }
         _ => Ok(rusqlite::types::Value::Null),
@@ -12000,10 +12452,19 @@ impl ScalarUdfVm<'_> {
             match s {
                 Stmt::Declare(decls) => {
                     for d in decls {
-                        if d.table_type.is_none() {
+                        if let Some(tt_obj) = &d.table_type {
+                            if let Some(base_ty) = resolve_alias_obj_on_conn(self.conn, tt_obj).ok().flatten() {
+                                self.vars
+                                    .entry(d.name.to_ascii_lowercase())
+                                    .or_insert_with(|| (base_ty, SqlValue::Null));
+                            }
+                        } else {
+                            let base_ty = resolve_sql_type_alias(self.conn, &d.sql_type)
+                                .map(|(t, _)| t)
+                                .unwrap_or_else(|_| d.sql_type.clone());
                             self.vars
                                 .entry(d.name.to_ascii_lowercase())
-                                .or_insert_with(|| (d.sql_type.clone(), SqlValue::Null));
+                                .or_insert_with(|| (base_ty, SqlValue::Null));
                         }
                     }
                 }

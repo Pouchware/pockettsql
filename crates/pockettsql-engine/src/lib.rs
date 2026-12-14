@@ -2240,4 +2240,58 @@ mod tests {
         assert_eq!(outer_rs.rows.len(), 3);
         assert_eq!(outer_rs.rows[2][1], SqlValue::Null);
     }
+
+    #[test]
+    fn v056_case_coalesce_iif_bit_and_money_type_preservation() {
+        let inst = Instance::in_memory().unwrap();
+        let eng = Engine::new(inst);
+        let mut sess = eng.open_session("master", "sa").unwrap();
+
+        let first_rs = |outs: Vec<ExecOutput>| -> pockettsql_types::ResultSet {
+            outs.into_iter()
+                .find_map(|o| match o {
+                    ExecOutput::ResultSet(r) => Some(r),
+                    _ => None,
+                })
+                .expect("expected ResultSet")
+        };
+
+        let rs = first_rs(
+            sess.execute_batch(
+                "SELECT
+                    CASE WHEN 1 = 1 THEN CAST(1 AS bit) ELSE CAST(0 AS bit) END AS b_case,
+                    IIF(1 = 1, CAST(1 AS bit), CAST(0 AS bit)) AS b_iif,
+                    COALESCE(CAST(NULL AS bit), CAST(1 AS bit)) AS b_coal,
+                    CASE WHEN 1 = 1 THEN 0 ELSE CAST(12.50 AS decimal(18,2)) END AS dec_mixed,
+                    CASE WHEN 1 = 1 THEN CAST(10 AS money) ELSE 0 END AS mon_mixed;",
+            )
+            .unwrap(),
+        );
+
+        assert_eq!(rs.columns[0].sql_type, pockettsql_types::SqlType::Bit);
+        assert_eq!(rs.rows[0][0], SqlValue::Bit(true));
+        assert_eq!(rs.columns[1].sql_type, pockettsql_types::SqlType::Bit);
+        assert_eq!(rs.rows[0][1], SqlValue::Bit(true));
+        assert_eq!(rs.columns[2].sql_type, pockettsql_types::SqlType::Bit);
+        assert_eq!(rs.rows[0][2], SqlValue::Bit(true));
+        assert!(matches!(
+            rs.columns[3].sql_type,
+            pockettsql_types::SqlType::Decimal { .. }
+        ));
+        assert_eq!(rs.rows[0][3].to_display_string(), "0.00");
+        assert_eq!(rs.columns[4].sql_type, pockettsql_types::SqlType::Money);
+        assert_eq!(rs.rows[0][4].to_display_string(), "10.0000");
+
+        let rs2 = first_rs(
+            sess.execute_batch(
+                "SELECT CASE WHEN 1 = 0 THEN 0 ELSE CAST(12.50 AS decimal(18,2)) END AS dec_else;",
+            )
+            .unwrap(),
+        );
+        assert!(matches!(
+            rs2.columns[0].sql_type,
+            pockettsql_types::SqlType::Decimal { .. }
+        ));
+        assert_eq!(rs2.rows[0][0].to_display_string(), "12.50");
+    }
 }

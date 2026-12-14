@@ -1333,90 +1333,80 @@ pub fn execute_alter_table(conn: &Connection, stmt: &AlterTableStmt) -> Result<(
                 )
                 .map_err(|e| SqlError::internal(e.to_string()))?;
             }
-            AlterTableAction::AddConstraint(constraint) => match constraint {
-                TableConstraint::Unique { name, columns } => {
-                    let idx_name = name
-                        .clone()
-                        .unwrap_or_else(|| format!("UQ_{}_{}", table, columns.join("_")));
-                    let idx_phys = format!("{}__{}", meta.physical_name, idx_name.to_ascii_lowercase());
-                    let cols_sql: Vec<String> = columns.iter().map(|c| sqlite_ident(c)).collect();
-                    conn.execute_batch(&format!(
-                        "CREATE UNIQUE INDEX {} ON {} ({})",
-                        sqlite_ident(&idx_phys),
-                        sqlite_ident(&meta.physical_name),
-                        cols_sql.join(", ")
-                    ))
-                    .map_err(|e| SqlError::internal(e.to_string()))?;
-                    let next_idx: i32 = conn
-                        .query_row(
-                            "SELECT COALESCE(MAX(index_id), 1) + 1 FROM __sys_indexes WHERE object_id = ?1",
-                            params![meta.object_id],
-                            |r| r.get(0),
+            AlterTableAction::AddConstraint(constraint) => {
+                execute_add_constraint(conn, table, &meta, constraint, true)?;
+            }
+            AlterTableAction::AddConstraintWithCheck {
+                constraint,
+                with_check,
+            } => {
+                execute_add_constraint(conn, table, &meta, constraint, *with_check)?;
+            }
+            AlterTableAction::ToggleConstraint {
+                with_check,
+                enable,
+                constraint,
+            } => {
+                if !*enable {
+                    if let Some(cname) = constraint {
+                        conn.execute(
+                            "UPDATE __sys_check_constraints SET is_disabled = 1, is_not_trusted = 1 WHERE parent_object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                            params![meta.object_id, cname],
                         )
-                        .unwrap_or(2);
-                    conn.execute(
-                        "INSERT INTO __sys_indexes (object_id, index_id, name, is_unique, is_primary_key, is_unique_constraint, columns_json) VALUES (?1, ?2, ?3, 1, 0, 1, ?4)",
-                        params![meta.object_id, next_idx, idx_name, columns.join(",")],
-                    )
-                    .map_err(|e| SqlError::internal(e.to_string()))?;
-                    for (ord, uq_col) in columns.iter().enumerate() {
-                        if let Some(col_meta) = meta
-                            .columns
-                            .iter()
-                            .find(|c| c.name.eq_ignore_ascii_case(uq_col))
-                        {
-                            conn.execute(
-                                "INSERT INTO __sys_index_columns (object_id, index_id, index_column_id, column_id, key_ordinal, is_descending_key) VALUES (?1, ?2, ?3, ?4, ?3, 0)",
-                                params![meta.object_id, next_idx, (ord + 1) as i32, col_meta.column_id],
-                            )
-                            .map_err(|e| SqlError::internal(e.to_string()))?;
-                        }
+                        .map_err(|e| SqlError::internal(e.to_string()))?;
+                        conn.execute(
+                            "UPDATE __sys_fks SET is_disabled = 1, is_not_trusted = 1 WHERE parent_object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                            params![meta.object_id, cname],
+                        )
+                        .map_err(|e| SqlError::internal(e.to_string()))?;
+                    } else {
+                        conn.execute(
+                            "UPDATE __sys_check_constraints SET is_disabled = 1, is_not_trusted = 1 WHERE parent_object_id = ?1",
+                            params![meta.object_id],
+                        )
+                        .map_err(|e| SqlError::internal(e.to_string()))?;
+                        conn.execute(
+                            "UPDATE __sys_fks SET is_disabled = 1, is_not_trusted = 1 WHERE parent_object_id = ?1",
+                            params![meta.object_id],
+                        )
+                        .map_err(|e| SqlError::internal(e.to_string()))?;
+                    }
+                } else {
+                    let validate_existing = *with_check == Some(true);
+                    if validate_existing {
+                        validate_table_constraints_in_conn(
+                            conn,
+                            &meta,
+                            constraint.as_deref(),
+                            false,
+                        )?;
+                    }
+                    let not_trusted_val = i32::from(!validate_existing);
+                    if let Some(cname) = constraint {
+                        conn.execute(
+                            "UPDATE __sys_check_constraints SET is_disabled = 0, is_not_trusted = CASE WHEN ?3 = 0 THEN 0 ELSE 1 END WHERE parent_object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                            params![meta.object_id, cname, not_trusted_val],
+                        )
+                        .map_err(|e| SqlError::internal(e.to_string()))?;
+                        conn.execute(
+                            "UPDATE __sys_fks SET is_disabled = 0, is_not_trusted = CASE WHEN ?3 = 0 THEN 0 ELSE 1 END WHERE parent_object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                            params![meta.object_id, cname, not_trusted_val],
+                        )
+                        .map_err(|e| SqlError::internal(e.to_string()))?;
+                    } else {
+                        conn.execute(
+                            "UPDATE __sys_check_constraints SET is_disabled = 0, is_not_trusted = CASE WHEN ?2 = 0 THEN 0 ELSE 1 END WHERE parent_object_id = ?1",
+                            params![meta.object_id, not_trusted_val],
+                        )
+                        .map_err(|e| SqlError::internal(e.to_string()))?;
+                        conn.execute(
+                            "UPDATE __sys_fks SET is_disabled = 0, is_not_trusted = CASE WHEN ?2 = 0 THEN 0 ELSE 1 END WHERE parent_object_id = ?1",
+                            params![meta.object_id, not_trusted_val],
+                        )
+                        .map_err(|e| SqlError::internal(e.to_string()))?;
                     }
                 }
-                TableConstraint::ForeignKey {
-                    name,
-                    columns,
-                    references,
-                } => {
-                    record_fk_metadata(
-                        conn,
-                        meta.object_id,
-                        table,
-                        &[],
-                        name.as_deref(),
-                        columns,
-                        references,
-                    )?;
-                }
-                TableConstraint::Check { name, expr } => {
-                    let col_scope: Vec<ScopeColumn> = meta
-                        .columns
-                        .iter()
-                        .map(|c| ScopeColumn {
-                            qualifier: None,
-                            display_name: c.name.clone(),
-                            physical_name: c.name.clone(),
-                            sql_type: c.sql_type.clone(),
-                            nullable: c.nullable,
-                            is_identity: c.is_identity,
-                            computed_sql: None,
-                        })
-                        .collect();
-                    let ck_sql = lower_ddl_expr(expr, conn, &col_scope)?;
-                    let ck_name = name.clone().unwrap_or_else(|| format!("CK_{table}"));
-                    record_check_constraint(conn, meta.object_id, 0, &ck_name, &format!("({ck_sql})"))?;
-                }
-                TableConstraint::PrimaryKey { .. } => {}
-                TableConstraint::Default { column, expr, .. } => {
-                    let def_sql = lower_ddl_expr(expr, conn, &[])?;
-                    let tagged = format!("__SQL__:{def_sql}");
-                    conn.execute(
-                        "UPDATE __sys_columns SET default_expr = ?1 WHERE object_id = ?2 AND name = ?3 COLLATE SQL_Latin1_General_CP1_CI_AS",
-                        params![tagged, meta.object_id, column],
-                    )
-                    .map_err(|e| SqlError::internal(e.to_string()))?;
-                }
-            },
+            }
             AlterTableAction::DropConstraint(cname) => {
                 let idx_phys = format!("{}__{}", meta.physical_name, cname.to_ascii_lowercase());
                 let _ = conn.execute_batch(&format!("DROP INDEX IF EXISTS {}", sqlite_ident(&idx_phys)));
@@ -1476,6 +1466,11 @@ pub fn execute_alter_table(conn: &Connection, stmt: &AlterTableStmt) -> Result<(
                     params![meta.object_id, cname],
                 )
                 .map_err(|e| SqlError::internal(e.to_string()))?;
+                conn.execute(
+                    "DELETE FROM __sys_check_constraints WHERE parent_object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                    params![meta.object_id, cname],
+                )
+                .map_err(|e| SqlError::internal(e.to_string()))?;
             }
             AlterTableAction::SetSystemVersioning {
                 enabled,
@@ -1506,6 +1501,301 @@ pub fn execute_alter_table(conn: &Connection, stmt: &AlterTableStmt) -> Result<(
             AlterTableAction::DisableChangeTracking => {
                 pockettsql_catalog::disable_table_change_tracking(conn, schema, table)?;
             }
+        }
+    }
+    Ok(())
+}
+
+fn execute_add_constraint(
+    conn: &Connection,
+    table: &str,
+    meta: &TableMeta,
+    constraint: &TableConstraint,
+    with_check: bool,
+) -> Result<(), SqlError> {
+    match constraint {
+        TableConstraint::Unique { name, columns } => {
+            let idx_name = name
+                .clone()
+                .unwrap_or_else(|| format!("UQ_{}_{}", table, columns.join("_")));
+            let idx_phys = format!("{}__{}", meta.physical_name, idx_name.to_ascii_lowercase());
+            let cols_sql: Vec<String> = columns.iter().map(|c| sqlite_ident(c)).collect();
+            conn.execute_batch(&format!(
+                "CREATE UNIQUE INDEX {} ON {} ({})",
+                sqlite_ident(&idx_phys),
+                sqlite_ident(&meta.physical_name),
+                cols_sql.join(", ")
+            ))
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+            let next_idx: i32 = conn
+                .query_row(
+                    "SELECT COALESCE(MAX(index_id), 1) + 1 FROM __sys_indexes WHERE object_id = ?1",
+                    params![meta.object_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(2);
+            conn.execute(
+                "INSERT INTO __sys_indexes (object_id, index_id, name, is_unique, is_primary_key, is_unique_constraint, columns_json) VALUES (?1, ?2, ?3, 1, 0, 1, ?4)",
+                params![meta.object_id, next_idx, idx_name, columns.join(",")],
+            )
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+            for (ord, uq_col) in columns.iter().enumerate() {
+                if let Some(col_meta) = meta
+                    .columns
+                    .iter()
+                    .find(|c| c.name.eq_ignore_ascii_case(uq_col))
+                {
+                    conn.execute(
+                        "INSERT INTO __sys_index_columns (object_id, index_id, index_column_id, column_id, key_ordinal, is_descending_key) VALUES (?1, ?2, ?3, ?4, ?3, 0)",
+                        params![meta.object_id, next_idx, (ord + 1) as i32, col_meta.column_id],
+                    )
+                    .map_err(|e| SqlError::internal(e.to_string()))?;
+                }
+            }
+        }
+        TableConstraint::ForeignKey {
+            name,
+            columns,
+            references,
+        } => {
+            let fk_name = name.clone().unwrap_or_else(|| {
+                format!(
+                    "FK_{}_{}_{}",
+                    table,
+                    references.table.table_name(),
+                    columns.first().map(|s| s.as_str()).unwrap_or("Id")
+                )
+            });
+            record_fk_metadata(
+                conn,
+                meta.object_id,
+                table,
+                &[],
+                Some(&fk_name),
+                columns,
+                references,
+            )?;
+            if with_check {
+                if let Err(e) =
+                    validate_table_constraints_in_conn(conn, meta, Some(&fk_name), false)
+                {
+                    let _ = conn.execute(
+                        "DELETE FROM __sys_fk_columns WHERE constraint_object_id IN (SELECT object_id FROM __sys_fks WHERE parent_object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS)",
+                        params![meta.object_id, fk_name],
+                    );
+                    let _ = conn.execute(
+                        "DELETE FROM __sys_fks WHERE parent_object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                        params![meta.object_id, fk_name],
+                    );
+                    return Err(e);
+                }
+            } else {
+                conn.execute(
+                    "UPDATE __sys_fks SET is_not_trusted = 1 WHERE parent_object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                    params![meta.object_id, fk_name],
+                )
+                .map_err(|e| SqlError::internal(e.to_string()))?;
+            }
+        }
+        TableConstraint::Check { name, expr } => {
+            let col_scope: Vec<ScopeColumn> = meta
+                .columns
+                .iter()
+                .map(|c| ScopeColumn {
+                    qualifier: None,
+                    display_name: c.name.clone(),
+                    physical_name: c.name.clone(),
+                    sql_type: c.sql_type.clone(),
+                    nullable: c.nullable,
+                    is_identity: c.is_identity,
+                    computed_sql: None,
+                })
+                .collect();
+            let ck_sql = lower_ddl_expr(expr, conn, &col_scope)?;
+            let ck_name = name.clone().unwrap_or_else(|| format!("CK_{table}"));
+            record_check_constraint(conn, meta.object_id, 0, &ck_name, &format!("({ck_sql})"))?;
+            if with_check {
+                if let Err(e) =
+                    validate_table_constraints_in_conn(conn, meta, Some(&ck_name), false)
+                {
+                    let _ = conn.execute(
+                        "DELETE FROM __sys_check_constraints WHERE parent_object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                        params![meta.object_id, ck_name],
+                    );
+                    return Err(e);
+                }
+            } else {
+                conn.execute(
+                    "UPDATE __sys_check_constraints SET is_not_trusted = 1 WHERE parent_object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                    params![meta.object_id, ck_name],
+                )
+                .map_err(|e| SqlError::internal(e.to_string()))?;
+            }
+        }
+        TableConstraint::PrimaryKey { .. } => {}
+        TableConstraint::Default { column, expr, .. } => {
+            let def_sql = lower_ddl_expr(expr, conn, &[])?;
+            let tagged = format!("__SQL__:{def_sql}");
+            conn.execute(
+                "UPDATE __sys_columns SET default_expr = ?1 WHERE object_id = ?2 AND name = ?3 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                params![tagged, meta.object_id, column],
+            )
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_table_constraints_in_conn(
+    conn: &Connection,
+    meta: &TableMeta,
+    target_constraint: Option<&str>,
+    only_enabled: bool,
+) -> Result<(), SqlError> {
+    let phys = sqlite_ident(&meta.physical_name);
+    let enabled_cond = if only_enabled { " AND is_disabled = 0" } else { "" };
+
+    // 1. Validate CHECK constraints
+    let ck_sql = if target_constraint.is_some() {
+        format!(
+            "SELECT name, definition FROM __sys_check_constraints WHERE parent_object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS{enabled_cond}"
+        )
+    } else {
+        format!(
+            "SELECT name, definition FROM __sys_check_constraints WHERE parent_object_id = ?1{enabled_cond}"
+        )
+    };
+    let mut ck_rows = Vec::new();
+    {
+        let mut st = conn.prepare(&ck_sql).map_err(|e| SqlError::internal(e.to_string()))?;
+        if let Some(cname) = target_constraint {
+            let mut it = st
+                .query(params![meta.object_id, cname])
+                .map_err(|e| SqlError::internal(e.to_string()))?;
+            while let Some(r) = it.next().map_err(|e| SqlError::internal(e.to_string()))? {
+                ck_rows.push((
+                    r.get::<_, String>(0).map_err(|e| SqlError::internal(e.to_string()))?,
+                    r.get::<_, String>(1).map_err(|e| SqlError::internal(e.to_string()))?,
+                ));
+            }
+        } else {
+            let mut it = st
+                .query(params![meta.object_id])
+                .map_err(|e| SqlError::internal(e.to_string()))?;
+            while let Some(r) = it.next().map_err(|e| SqlError::internal(e.to_string()))? {
+                ck_rows.push((
+                    r.get::<_, String>(0).map_err(|e| SqlError::internal(e.to_string()))?,
+                    r.get::<_, String>(1).map_err(|e| SqlError::internal(e.to_string()))?,
+                ));
+            }
+        }
+    }
+    for (ck_name, def) in ck_rows {
+        let probe = format!("SELECT COUNT(*) FROM {phys} WHERE ({def}) = 0");
+        let bad: i64 = conn
+            .query_row(&probe, [], |r| r.get(0))
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        if bad > 0 {
+            return Err(SqlError::new(
+                547,
+                16,
+                0,
+                format!(
+                    "The statement conflicted with the CHECK constraint \"{ck_name}\". The conflict occurred in table \"{}.{}\".",
+                    meta.schema_name, meta.table_name
+                ),
+            ));
+        }
+    }
+
+    // 2. Validate FOREIGN KEY constraints
+    let fk_enabled = if only_enabled { " AND f.is_disabled = 0" } else { "" };
+    let fk_sql = if target_constraint.is_some() {
+        format!(
+            "SELECT f.name, f.parent_columns, f.referenced_columns, tr.physical_name, sr.name, tr.name \
+             FROM __sys_fks f \
+             JOIN __sys_tables tr ON tr.object_id = f.referenced_object_id \
+             JOIN __sys_schemas sr ON sr.schema_id = tr.schema_id \
+             WHERE f.parent_object_id = ?1 AND f.name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS{fk_enabled}"
+        )
+    } else {
+        format!(
+            "SELECT f.name, f.parent_columns, f.referenced_columns, tr.physical_name, sr.name, tr.name \
+             FROM __sys_fks f \
+             JOIN __sys_tables tr ON tr.object_id = f.referenced_object_id \
+             JOIN __sys_schemas sr ON sr.schema_id = tr.schema_id \
+             WHERE f.parent_object_id = ?1{fk_enabled}"
+        )
+    };
+    let mut fk_rows = Vec::new();
+    {
+        let mut st = conn.prepare(&fk_sql).map_err(|e| SqlError::internal(e.to_string()))?;
+        if let Some(cname) = target_constraint {
+            let mut it = st
+                .query(params![meta.object_id, cname])
+                .map_err(|e| SqlError::internal(e.to_string()))?;
+            while let Some(r) = it.next().map_err(|e| SqlError::internal(e.to_string()))? {
+                let err_m = |e: rusqlite::Error| SqlError::internal(e.to_string());
+                fk_rows.push((
+                    r.get::<_, String>(0).map_err(err_m)?,
+                    r.get::<_, String>(1).map_err(err_m)?,
+                    r.get::<_, String>(2).map_err(err_m)?,
+                    r.get::<_, String>(3).map_err(err_m)?,
+                    r.get::<_, String>(4).map_err(err_m)?,
+                    r.get::<_, String>(5).map_err(err_m)?,
+                ));
+            }
+        } else {
+            let mut it = st
+                .query(params![meta.object_id])
+                .map_err(|e| SqlError::internal(e.to_string()))?;
+            while let Some(r) = it.next().map_err(|e| SqlError::internal(e.to_string()))? {
+                let err_m = |e: rusqlite::Error| SqlError::internal(e.to_string());
+                fk_rows.push((
+                    r.get::<_, String>(0).map_err(err_m)?,
+                    r.get::<_, String>(1).map_err(err_m)?,
+                    r.get::<_, String>(2).map_err(err_m)?,
+                    r.get::<_, String>(3).map_err(err_m)?,
+                    r.get::<_, String>(4).map_err(err_m)?,
+                    r.get::<_, String>(5).map_err(err_m)?,
+                ));
+            }
+        }
+    }
+    for (fk_name, pcols_csv, rcols_csv, ref_phys, _ref_schema, _ref_tbl) in fk_rows {
+        let pcols: Vec<&str> = pcols_csv.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+        let rcols: Vec<&str> = rcols_csv.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+        if pcols.is_empty() || pcols.len() != rcols.len() {
+            continue;
+        }
+        let non_null: Vec<String> = pcols
+            .iter()
+            .map(|c| format!("p.{} IS NOT NULL", sqlite_ident(c)))
+            .collect();
+        let joins: Vec<String> = pcols
+            .iter()
+            .zip(rcols.iter())
+            .map(|(pc, rc)| format!("r.{} = p.{}", sqlite_ident(rc), sqlite_ident(pc)))
+            .collect();
+        let probe = format!(
+            "SELECT COUNT(*) FROM {phys} p WHERE ({}) AND NOT EXISTS (SELECT 1 FROM {} r WHERE {})",
+            non_null.join(" AND "),
+            sqlite_ident(&ref_phys),
+            joins.join(" AND ")
+        );
+        let bad: i64 = conn
+            .query_row(&probe, [], |r| r.get(0))
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        if bad > 0 {
+            return Err(SqlError::new(
+                547,
+                16,
+                0,
+                format!(
+                    "The statement conflicted with the FOREIGN KEY constraint \"{fk_name}\". The conflict occurred in table \"{}.{}\".",
+                    meta.schema_name, meta.table_name
+                ),
+            ));
         }
     }
     Ok(())

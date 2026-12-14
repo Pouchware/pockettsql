@@ -421,6 +421,10 @@ pub(crate) fn stmt_is_ddl_like(stmt: &Stmt) -> bool {
             | Stmt::UpdateStatistics { .. }
             | Stmt::CreateStatistics { .. }
             | Stmt::DropStatistics { .. }
+            | Stmt::CreatePartitionFunction { .. }
+            | Stmt::DropPartitionFunction { .. }
+            | Stmt::CreatePartitionScheme { .. }
+            | Stmt::DropPartitionScheme { .. }
     )
 }
 

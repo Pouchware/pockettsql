@@ -164,7 +164,9 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
             parent_columns TEXT NOT NULL,
             referenced_columns TEXT NOT NULL,
             delete_referential_action INTEGER NOT NULL DEFAULT 0,
-            update_referential_action INTEGER NOT NULL DEFAULT 0
+            update_referential_action INTEGER NOT NULL DEFAULT 0,
+            is_disabled INTEGER NOT NULL DEFAULT 0,
+            is_not_trusted INTEGER NOT NULL DEFAULT 0
         );
 
         CREATE TABLE IF NOT EXISTS __sys_types (
@@ -262,9 +264,34 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
             parent_object_id INTEGER NOT NULL,
             parent_column_id INTEGER NOT NULL DEFAULT 0,
             name TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
-            definition TEXT NOT NULL
+            definition TEXT NOT NULL,
+            is_disabled INTEGER NOT NULL DEFAULT 0,
+            is_not_trusted INTEGER NOT NULL DEFAULT 0
         );
         INSERT OR IGNORE INTO sqlite_sequence (name, seq) VALUES ('__sys_check_constraints', 3000000);
+
+        CREATE TABLE IF NOT EXISTS __sys_partition_functions (
+            function_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL UNIQUE COLLATE SQL_Latin1_General_CP1_CI_AS,
+            type_name TEXT NOT NULL,
+            boundary_value_on_right INTEGER NOT NULL DEFAULT 0,
+            fanout INTEGER NOT NULL DEFAULT 1
+        );
+
+        CREATE TABLE IF NOT EXISTS __sys_partition_range_values (
+            function_id INTEGER NOT NULL,
+            boundary_id INTEGER NOT NULL,
+            value_num REAL NULL,
+            value_text TEXT NOT NULL,
+            PRIMARY KEY (function_id, boundary_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS __sys_partition_schemes (
+            data_space_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL UNIQUE COLLATE SQL_Latin1_General_CP1_CI_AS,
+            function_id INTEGER NOT NULL,
+            filegroups_json TEXT NOT NULL
+        );
 
         CREATE TABLE IF NOT EXISTS __sys_parameters (
             object_id INTEGER NOT NULL,
@@ -662,6 +689,22 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
             "ALTER TABLE __sys_cdc_state ADD COLUMN retention_minutes INTEGER NOT NULL DEFAULT 4320",
             [],
         );
+        let _ = conn.execute(
+            "ALTER TABLE __sys_fks ADD COLUMN is_disabled INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE __sys_fks ADD COLUMN is_not_trusted INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE __sys_check_constraints ADD COLUMN is_disabled INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE __sys_check_constraints ADD COLUMN is_not_trusted INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
 
         conn.execute_batch(
             r#"
@@ -875,7 +918,8 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
         CREATE VIEW __view_sys_foreign_keys AS
         SELECT name, object_id, parent_object_id, referenced_object_id,
                delete_referential_action, update_referential_action,
-               COALESCE((SELECT t.schema_id FROM __sys_tables t WHERE t.object_id = __sys_fks.parent_object_id LIMIT 1), 1) AS schema_id
+               COALESCE((SELECT t.schema_id FROM __sys_tables t WHERE t.object_id = __sys_fks.parent_object_id LIMIT 1), 1) AS schema_id,
+               is_disabled, is_not_trusted
         FROM __sys_fks;
 
         DROP VIEW IF EXISTS __view_sys_databases;
@@ -1369,9 +1413,25 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
             cc.parent_object_id AS parent_object_id,
             cc.parent_column_id AS parent_column_id,
             cc.definition AS definition,
-            0 AS is_disabled
+            cc.is_disabled AS is_disabled,
+            cc.is_not_trusted AS is_not_trusted
         FROM __sys_check_constraints cc
         JOIN __sys_tables t ON t.object_id = cc.parent_object_id;
+
+        DROP VIEW IF EXISTS __view_sys_partition_functions;
+        CREATE VIEW __view_sys_partition_functions AS
+        SELECT name, function_id, 'R' AS type, 'RANGE' AS type_desc, fanout, boundary_value_on_right
+        FROM __sys_partition_functions;
+
+        DROP VIEW IF EXISTS __view_sys_partition_range_values;
+        CREATE VIEW __view_sys_partition_range_values AS
+        SELECT function_id, boundary_id, 1 AS parameter_id, value_text AS value
+        FROM __sys_partition_range_values;
+
+        DROP VIEW IF EXISTS __view_sys_partition_schemes;
+        CREATE VIEW __view_sys_partition_schemes AS
+        SELECT name, data_space_id, 'PS' AS type, 'PARTITION_SCHEME' AS type_desc, function_id
+        FROM __sys_partition_schemes;
 
         DROP VIEW IF EXISTS __view_sys_triggers;
         CREATE VIEW __view_sys_triggers AS
@@ -2616,8 +2676,14 @@ fn seed_principals(conn: &Connection) -> Result<(), SqlError> {
         (1, "dbo", "S", "SQL_USER", "dbo", 0),
         (2, "guest", "S", "SQL_USER", "guest", 0),
         (16384, "db_owner", "R", "DATABASE_ROLE", "dbo", 1),
+        (16385, "db_accessadmin", "R", "DATABASE_ROLE", "dbo", 1),
+        (16386, "db_securityadmin", "R", "DATABASE_ROLE", "dbo", 1),
+        (16387, "db_ddladmin", "R", "DATABASE_ROLE", "dbo", 1),
+        (16389, "db_backupoperator", "R", "DATABASE_ROLE", "dbo", 1),
         (16390, "db_datareader", "R", "DATABASE_ROLE", "dbo", 1),
         (16391, "db_datawriter", "R", "DATABASE_ROLE", "dbo", 1),
+        (16392, "db_denydatareader", "R", "DATABASE_ROLE", "dbo", 1),
+        (16393, "db_denydatawriter", "R", "DATABASE_ROLE", "dbo", 1),
     ];
     for (pid, name, ty, desc, def_sch, fixed) in defaults {
         conn.execute(
@@ -2915,6 +2981,8 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
                 sys_col(5, "delete_referential_action", SqlType::TinyInt, true),
                 sys_col(6, "update_referential_action", SqlType::TinyInt, true),
                 sys_col(7, "schema_id", SqlType::Int, false),
+                sys_col(8, "is_disabled", SqlType::Bit, false),
+                sys_col(9, "is_not_trusted", SqlType::Bit, false),
             ],
         )),
         ("SYS", "DATABASES") | ("SYS", "SYSDATABASES") | ("DBO", "SYSDATABASES") => Some((
@@ -3214,6 +3282,37 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
                 sys_col(5, "parent_column_id", SqlType::Int, false),
                 sys_col(6, "definition", SqlType::NVarChar(None), true),
                 sys_col(7, "is_disabled", SqlType::Bit, false),
+                sys_col(8, "is_not_trusted", SqlType::Bit, false),
+            ],
+        )),
+        ("SYS", "PARTITION_FUNCTIONS") => Some((
+            "__view_sys_partition_functions",
+            vec![
+                sys_col(1, "name", SqlType::NVarChar(Some(128)), false),
+                sys_col(2, "function_id", SqlType::Int, false),
+                sys_col(3, "type", SqlType::Char(2), false),
+                sys_col(4, "type_desc", SqlType::NVarChar(Some(60)), true),
+                sys_col(5, "fanout", SqlType::Int, false),
+                sys_col(6, "boundary_value_on_right", SqlType::Bit, false),
+            ],
+        )),
+        ("SYS", "PARTITION_RANGE_VALUES") => Some((
+            "__view_sys_partition_range_values",
+            vec![
+                sys_col(1, "function_id", SqlType::Int, false),
+                sys_col(2, "boundary_id", SqlType::Int, false),
+                sys_col(3, "parameter_id", SqlType::Int, false),
+                sys_col(4, "value", SqlType::NVarChar(None), true),
+            ],
+        )),
+        ("SYS", "PARTITION_SCHEMES") => Some((
+            "__view_sys_partition_schemes",
+            vec![
+                sys_col(1, "name", SqlType::NVarChar(Some(128)), false),
+                sys_col(2, "data_space_id", SqlType::Int, false),
+                sys_col(3, "type", SqlType::Char(2), false),
+                sys_col(4, "type_desc", SqlType::NVarChar(Some(60)), true),
+                sys_col(5, "function_id", SqlType::Int, false),
             ],
         )),
         ("SYS", "TRIGGERS") => Some((

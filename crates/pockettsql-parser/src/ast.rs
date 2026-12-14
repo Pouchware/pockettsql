@@ -423,6 +423,23 @@ pub enum Stmt {
     UpdateStatistics {
         target: ObjectName,
     },
+    CreatePartitionFunction {
+        name: String,
+        input_type: SqlType,
+        range_right: bool,
+        values: Vec<Expr>,
+    },
+    DropPartitionFunction {
+        name: String,
+    },
+    CreatePartitionScheme {
+        name: String,
+        function_name: String,
+        filegroups: Vec<String>,
+    },
+    DropPartitionScheme {
+        name: String,
+    },
     CreateStatistics {
         name: String,
         table: ObjectName,
@@ -956,6 +973,15 @@ pub enum AlterTableAction {
         track_columns_updated: bool,
     },
     DisableChangeTracking,
+    ToggleConstraint {
+        with_check: Option<bool>,
+        enable: bool,
+        constraint: Option<String>,
+    },
+    AddConstraintWithCheck {
+        constraint: TableConstraint,
+        with_check: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]

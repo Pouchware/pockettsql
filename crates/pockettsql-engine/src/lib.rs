@@ -3131,4 +3131,198 @@ mod tests {
         })
         .unwrap();
     }
+
+    #[test]
+    fn v064_constraints_openquery_partitioning_roles() {
+        use std::sync::Arc;
+        use pockettsql_catalog::{LinkedServerClient, LinkedServerConfig};
+        use pockettsql_types::{ColumnMeta, ResultSet, SqlError, SqlType};
+
+        struct MockRemote;
+        impl LinkedServerClient for MockRemote {
+            fn execute_query(&self, _cfg: &LinkedServerConfig, sql: &str) -> Result<ResultSet, SqlError> {
+                Ok(ResultSet {
+                    columns: vec![
+                        ColumnMeta::new("k", SqlType::Int, false, false),
+                        ColumnMeta::new("sql_txt", SqlType::NVarChar(Some(100)), false, false),
+                    ],
+                    rows: vec![vec![SqlValue::Int(42), SqlValue::String(sql.to_string())]],
+                })
+            }
+        }
+
+        let inst = Instance::in_memory().unwrap();
+        inst.set_linked_server_client(Some(Arc::new(MockRemote)));
+        let eng = Engine::new(inst.clone());
+        let mut sess = eng.open_session("master", "sa").unwrap();
+
+        let first_rs = |outs: Vec<ExecOutput>| -> ResultSet {
+            outs.into_iter()
+                .find_map(|o| match o {
+                    ExecOutput::ResultSet(r) => Some(r),
+                    _ => None,
+                })
+                .expect("expected ResultSet")
+        };
+
+        // 1. ALTER TABLE NOCHECK / CHECK / WITH CHECK CHECK CONSTRAINT + Msg 547
+        sess.execute_batch(
+            "CREATE TABLE dbo.ParentV064 (pid INT PRIMARY KEY);
+             INSERT INTO dbo.ParentV064 VALUES (1);
+             CREATE TABLE dbo.OrdV064 (
+                id INT PRIMARY KEY,
+                pid INT NULL,
+                amt INT NOT NULL,
+                CONSTRAINT CK_Pos CHECK (amt > 0),
+                CONSTRAINT FK_Ord_Parent FOREIGN KEY (pid) REFERENCES dbo.ParentV064(pid)
+             );
+             INSERT INTO dbo.OrdV064 VALUES (1, 1, 10);",
+        )
+        .unwrap();
+
+        // Disable CHECK & FK via NOCHECK
+        sess.execute_batch(
+            "ALTER TABLE dbo.OrdV064 NOCHECK CONSTRAINT CK_Pos;
+             ALTER TABLE dbo.OrdV064 NOCHECK CONSTRAINT FK_Ord_Parent;
+             INSERT INTO dbo.OrdV064 VALUES (2, 999, -5);",
+        )
+        .unwrap();
+
+        // WITH CHECK CHECK fails with Msg 547 on existing bad row
+        let err_ck = sess
+            .execute_batch("ALTER TABLE dbo.OrdV064 WITH CHECK CHECK CONSTRAINT CK_Pos;")
+            .unwrap_err();
+        assert_eq!(err_ck.number, 547);
+
+        // WITH NOCHECK CHECK re-enables for future rows without validating old rows, marks is_not_trusted=1
+        sess.execute_batch("ALTER TABLE dbo.OrdV064 WITH NOCHECK CHECK CONSTRAINT CK_Pos;")
+            .unwrap();
+        let err_new = sess
+            .execute_batch("INSERT INTO dbo.OrdV064 VALUES (3, NULL, -1);")
+            .unwrap_err();
+        assert_eq!(err_new.number, 547);
+
+        let rs_untrust = first_rs(
+            sess.execute_batch(
+                "SELECT is_disabled, is_not_trusted FROM sys.check_constraints WHERE name = N'CK_Pos';",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs_untrust.rows[0][0], SqlValue::Bit(false));
+        assert_eq!(rs_untrust.rows[0][1], SqlValue::Bit(true));
+
+        // Clean bad row, then WITH CHECK CHECK ALL succeeds & resets is_not_trusted=0
+        sess.execute_batch(
+            "DELETE FROM dbo.OrdV064 WHERE id = 2;
+             ALTER TABLE dbo.OrdV064 WITH CHECK CHECK CONSTRAINT ALL;",
+        )
+        .unwrap();
+        let rs_trust = first_rs(
+            sess.execute_batch(
+                "SELECT is_disabled, is_not_trusted FROM sys.check_constraints WHERE name = N'CK_Pos';",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs_trust.rows[0][0], SqlValue::Bit(false));
+        assert_eq!(rs_trust.rows[0][1], SqlValue::Bit(false));
+
+        // 2. OPENQUERY
+        sess.execute_batch("EXEC sp_addlinkedserver @server = N'RemoteA';")
+            .unwrap();
+        let rs_oq = first_rs(
+            sess.execute_batch("SELECT k, sql_txt FROM OPENQUERY(RemoteA, 'SELECT 42 AS k');")
+                .unwrap(),
+        );
+        assert_eq!(rs_oq.rows[0][0], SqlValue::Int(42));
+        assert_eq!(rs_oq.rows[0][1], SqlValue::String("SELECT 42 AS k".into()));
+
+        // 3. Partitioning (RANGE LEFT, RANGE RIGHT, sys views, $PARTITION)
+        sess.execute_batch(
+            "CREATE PARTITION FUNCTION pf_left (INT) AS RANGE LEFT FOR VALUES (10, 20);
+             CREATE PARTITION FUNCTION pf_right (INT) AS RANGE RIGHT FOR VALUES (10, 20);
+             CREATE PARTITION SCHEME ps_left AS PARTITION pf_left ALL TO ([PRIMARY]);",
+        )
+        .unwrap();
+        let rs_part = first_rs(
+            sess.execute_batch(
+                "SELECT
+                    $PARTITION.pf_left(NULL),
+                    $PARTITION.pf_left(10),
+                    $PARTITION.pf_left(11),
+                    $PARTITION.pf_left(20),
+                    $PARTITION.pf_left(25),
+                    $PARTITION.pf_right(9),
+                    $PARTITION.pf_right(10),
+                    $PARTITION.pf_right(19),
+                    $PARTITION.pf_right(20),
+                    (SELECT COUNT(*) FROM sys.partition_functions),
+                    (SELECT COUNT(*) FROM sys.partition_schemes);",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs_part.rows[0][0], SqlValue::Int(1));
+        assert_eq!(rs_part.rows[0][1], SqlValue::Int(1));
+        assert_eq!(rs_part.rows[0][2], SqlValue::Int(2));
+        assert_eq!(rs_part.rows[0][3], SqlValue::Int(2));
+        assert_eq!(rs_part.rows[0][4], SqlValue::Int(3));
+        assert_eq!(rs_part.rows[0][5], SqlValue::Int(1));
+        assert_eq!(rs_part.rows[0][6], SqlValue::Int(2));
+        assert_eq!(rs_part.rows[0][7], SqlValue::Int(2));
+        assert_eq!(rs_part.rows[0][8], SqlValue::Int(3));
+        assert_eq!(rs_part.rows[0][9], SqlValue::Int(2));
+        assert_eq!(rs_part.rows[0][10], SqlValue::Int(1));
+        sess.execute_batch("DROP PARTITION SCHEME ps_left; DROP PARTITION FUNCTION pf_left; DROP PARTITION FUNCTION pf_right;")
+            .unwrap();
+
+        // 4. Fixed DB roles + Ownership chaining + Dynamic SQL chain break + DDL cache invalidation
+        sess.execute_batch(
+            "CREATE USER reader_u WITHOUT LOGIN;
+             EXEC sp_addrolemember N'db_datareader', N'reader_u';
+             CREATE PROCEDURE dbo.usp_ReadOrd AS BEGIN SELECT COUNT(*) FROM dbo.OrdV064; END;
+             CREATE PROCEDURE dbo.usp_DynOrd AS BEGIN EXEC sp_executesql N'SELECT COUNT(*) FROM dbo.OrdV064'; END;
+             GRANT EXECUTE ON dbo.usp_ReadOrd TO reader_u;
+             GRANT EXECUTE ON dbo.usp_DynOrd TO reader_u;
+             CREATE USER ddl_u WITHOUT LOGIN;
+             EXEC sp_addrolemember N'db_ddladmin', N'ddl_u';",
+        )
+        .unwrap();
+
+        // Check reader_u can SELECT, cannot INSERT (229), cannot CREATE TABLE (262)
+        sess.execute_batch("EXECUTE AS USER = 'reader_u';").unwrap();
+        let rs_r = first_rs(sess.execute_batch("SELECT COUNT(*) FROM dbo.OrdV064;").unwrap());
+        assert_eq!(rs_r.rows[0][0], SqlValue::Int(1));
+        assert_eq!(
+            sess.execute_batch("INSERT INTO dbo.OrdV064 VALUES (10, 1, 5);").unwrap_err().number,
+            229
+        );
+        assert_eq!(
+            sess.execute_batch("CREATE TABLE dbo.DeniedTbl (id INT);").unwrap_err().number,
+            262
+        );
+        sess.execute_batch("REVERT;").unwrap();
+
+        // Add db_denydatareader -> direct SELECT denied, dbo proc ownership chaining allowed, dynamic SQL denied
+        sess.execute_batch("EXEC sp_addrolemember N'db_denydatareader', N'reader_u';")
+            .unwrap();
+        sess.execute_batch("EXECUTE AS USER = 'reader_u';").unwrap();
+        assert_eq!(
+            sess.execute_batch("SELECT COUNT(*) FROM dbo.OrdV064;").unwrap_err().number,
+            229
+        );
+        let rs_chain = first_rs(sess.execute_batch("EXEC dbo.usp_ReadOrd;").unwrap());
+        assert_eq!(rs_chain.rows[0][0], SqlValue::Int(1));
+        assert_eq!(
+            sess.execute_batch("EXEC dbo.usp_DynOrd;").unwrap_err().number,
+            229
+        );
+        sess.execute_batch("REVERT;").unwrap();
+
+        // db_ddladmin + DDL cache invalidation
+        sess.execute_batch("EXECUTE AS USER = 'ddl_u';").unwrap();
+        sess.execute_batch("CREATE TABLE dbo.DdlU (id INT); ALTER TABLE dbo.DdlU ADD tag VARCHAR(20) NULL;")
+            .unwrap();
+        sess.execute_batch("REVERT;").unwrap();
+        let rs_ddl = first_rs(sess.execute_batch("SELECT id, tag FROM dbo.DdlU;").unwrap());
+        assert_eq!(rs_ddl.columns.len(), 2);
+    }
 }

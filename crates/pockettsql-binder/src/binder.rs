@@ -727,8 +727,12 @@ fn lower_set_expr(
             left,
             right,
         } => {
-            let (lsql, lcols, _, _lscope) = lower_set_expr(left, ctx, &[])?;
-            let (rsql, _, _, _) = lower_set_expr(right, ctx, &[])?;
+            let (lsql, mut lcols, _, _lscope) = lower_set_expr(left, ctx, &[])?;
+            let (rsql, rcols, _, _) = lower_set_expr(right, ctx, &[])?;
+            for (lc, rc) in lcols.iter_mut().zip(rcols.iter()) {
+                lc.sql_type = crate::expr::widen_branch_type(lc.sql_type.clone(), &rc.sql_type);
+                lc.nullable |= rc.nullable;
+            }
             let kw = match (op, *all) {
                 (SetOp::Union, true) => "UNION ALL",
                 (SetOp::Union, false) => "UNION",
@@ -1387,7 +1391,7 @@ pub(crate) fn lower_for_xml_scalar(
     let sub = lower_correlated_subquery(&inner_sel, ctx, outer_scope)?;
     let row_tag: Option<String> = match &fx.mode {
         ForXmlMode::Raw(opt) => Some(opt.clone().unwrap_or_else(|| "row".into())),
-        ForXmlMode::Auto => Some("row".into()),
+        ForXmlMode::Auto | ForXmlMode::Explicit => Some("row".into()),
         ForXmlMode::Path(None) => Some("row".into()),
         ForXmlMode::Path(Some(p)) => {
             if p.is_empty() {

@@ -593,6 +593,7 @@ pub struct SelectStmt {
 pub enum ForXmlMode {
     Raw(Option<String>),
     Auto,
+    Explicit,
     Path(Option<String>),
 }
 

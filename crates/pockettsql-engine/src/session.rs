@@ -20,8 +20,10 @@ use pockettsql_catalog::{
     drop_fulltext_catalog, drop_fulltext_index_meta, drop_module, drop_synonym,
     drop_table_type, drop_trigger, find_active_rls_policies, find_alias_type,
     find_fulltext_index, find_module, find_synonym, find_table, find_table_type,
-    find_temporal_meta, find_triggers_for_table, resolve_sql_type_alias, upsert_module,
-    upsert_module_parameters, upsert_trigger,
+    find_temporal_meta, find_triggers_for_table, resolve_sql_type_alias, sync_configs_cache,
+    sync_dm_hadr_replica_states_cache, sync_dm_tran_locks_cache, sync_messages_cache,
+    sync_server_role_members_cache, sync_syslogins_cache, upsert_module, upsert_module_parameters,
+    upsert_trigger,
 };
 use pockettsql_parser::{
     AssignOp, ColumnDef, CreateTableStmt, DeleteStmt, ExecStmt, Expr, FetchOrientation,
@@ -605,7 +607,7 @@ impl Session {
         self.instance.refresh_principals_cache();
     }
 
-    fn is_current_principal_sysadmin(&self) -> bool {
+    pub(crate) fn is_current_principal_sysadmin(&self) -> bool {
         let rt = self.runtime.read();
         let who = self
             .user_stack
@@ -682,7 +684,7 @@ impl Session {
         l1.1.clear();
     }
 
-    fn invalidate_db_schema(&mut self) {
+    pub(crate) fn invalidate_db_schema(&mut self) {
         self.fast_stmts.clear();
         self.conn.flush_prepared_statement_cache();
         self.pdef_cache.clear();
@@ -928,6 +930,7 @@ impl Session {
             || pdef.len() > 2048
             || contains_ascii_ignore_case(sql, "query_store")
             || contains_ascii_ignore_case(sql, "__sys_")
+            || contains_ascii_ignore_case(sql, "sys.")
         {
             return Ok(None);
         }
@@ -2294,6 +2297,206 @@ impl Session {
                 "SP_LOCK" | "DBO.SP_LOCK" | "SYS.SP_LOCK" => {
                     self.run_sp_lock(&call.params, &mut outputs)?;
                 }
+                "SP_HELPDB" | "DBO.SP_HELPDB" | "SYS.SP_HELPDB" => {
+                    self.run_sp_helpdb(&call.params, &mut outputs)?;
+                }
+                "SP_HELPINDEX" | "DBO.SP_HELPINDEX" | "SYS.SP_HELPINDEX" => {
+                    self.run_sp_helpindex(&call.params, &mut outputs)?;
+                }
+                "SP_HELPCONSTRAINT" | "DBO.SP_HELPCONSTRAINT" | "SYS.SP_HELPCONSTRAINT" => {
+                    self.run_sp_helpconstraint(&call.params, &mut outputs)?;
+                }
+                "SP_HELPFILE" | "DBO.SP_HELPFILE" | "SYS.SP_HELPFILE" => {
+                    self.run_sp_helpfile(&call.params, &mut outputs)?;
+                }
+                "SP_DATABASES" | "DBO.SP_DATABASES" | "SYS.SP_DATABASES" => {
+                    self.run_sp_databases(&call.params, &mut outputs)?;
+                }
+                "SP_COLUMNS_100" | "DBO.SP_COLUMNS_100" | "SYS.SP_COLUMNS_100" => {
+                    self.run_sp_columns(&call.params, &mut outputs)?;
+                }
+                "SP_SPROC_COLUMNS_100" | "DBO.SP_SPROC_COLUMNS_100" | "SYS.SP_SPROC_COLUMNS_100" => {
+                    self.run_sp_sproc_columns(&call.params, &mut outputs)?;
+                }
+                "SP_TABLES_INFO_90_ROWSET" | "DBO.SP_TABLES_INFO_90_ROWSET" | "SYS.SP_TABLES_INFO_90_ROWSET" => {
+                    self.run_sp_tables_info_90_rowset(&call.params, &mut outputs)?;
+                }
+                "SP_COLUMN_PRIVILEGES" | "DBO.SP_COLUMN_PRIVILEGES" | "SYS.SP_COLUMN_PRIVILEGES" => {
+                    self.run_sp_column_privileges(&call.params, &mut outputs)?;
+                }
+                "SP_TABLE_PRIVILEGES" | "DBO.SP_TABLE_PRIVILEGES" | "SYS.SP_TABLE_PRIVILEGES" => {
+                    self.run_sp_table_privileges(&call.params, &mut outputs)?;
+                }
+                "SP_REFRESHSQLMODULE" | "DBO.SP_REFRESHSQLMODULE" | "SYS.SP_REFRESHSQLMODULE" => {
+                    self.run_sp_refreshsqlmodule(&call.params, &mut outputs)?;
+                }
+                "SP_HELPROLE" | "DBO.SP_HELPROLE" | "SYS.SP_HELPROLE" => {
+                    self.run_sp_helprole(&call.params, &mut outputs)?;
+                }
+                "SP_HELPROLEMEMBER" | "DBO.SP_HELPROLEMEMBER" | "SYS.SP_HELPROLEMEMBER" => {
+                    self.run_sp_helprolemember(&call.params, &mut outputs)?;
+                }
+                "SP_HELPUSER" | "DBO.SP_HELPUSER" | "SYS.SP_HELPUSER" => {
+                    self.run_sp_helpuser(&call.params, &mut outputs)?;
+                }
+                "SP_ADDUSER" | "DBO.SP_ADDUSER" | "SYS.SP_ADDUSER" | "SP_GRANTDBACCESS" | "DBO.SP_GRANTDBACCESS" | "SYS.SP_GRANTDBACCESS" => {
+                    crate::security::check_access_admin(
+                        &self.conn,
+                        self.current_user_name(),
+                        self.is_current_principal_sysadmin(),
+                    )?;
+                    let login = find_param(&call.params, "loginame", 0)
+                        .ok_or_else(|| SqlError::syntax("sp_adduser requires @loginame.", 1))?
+                        .value
+                        .to_display_string();
+                    let name_in_db = find_param(&call.params, "name_in_db", 1)
+                        .filter(|p| !p.value.is_null())
+                        .map(|p| p.value.to_display_string())
+                        .unwrap_or_else(|| login.clone());
+                    let grp = find_param(&call.params, "grpname", 2)
+                        .filter(|p| !p.value.is_null())
+                        .map(|p| p.value.to_display_string());
+                    crate::security::exec_create_user(&self.conn, &name_in_db, Some(&login))?;
+                    if let Some(role) = grp {
+                        crate::security::exec_alter_role(&self.conn, &role, true, &name_in_db)?;
+                    }
+                }
+                "SP_DROPUSER" | "DBO.SP_DROPUSER" | "SYS.SP_DROPUSER" | "SP_REVOKEDBACCESS" | "DBO.SP_REVOKEDBACCESS" | "SYS.SP_REVOKEDBACCESS" => {
+                    crate::security::check_access_admin(
+                        &self.conn,
+                        self.current_user_name(),
+                        self.is_current_principal_sysadmin(),
+                    )?;
+                    let uname = find_param(&call.params, "name_in_db", 0)
+                        .ok_or_else(|| SqlError::syntax("sp_dropuser requires @name_in_db.", 1))?
+                        .value
+                        .to_display_string();
+                    crate::security::exec_drop_user(&self.conn, &uname, false)?;
+                }
+                "SP_ADDROLE" | "DBO.SP_ADDROLE" | "SYS.SP_ADDROLE" => {
+                    crate::security::check_security_admin(
+                        &self.conn,
+                        self.current_user_name(),
+                        self.is_current_principal_sysadmin(),
+                    )?;
+                    let role = find_param(&call.params, "rolename", 0)
+                        .ok_or_else(|| SqlError::syntax("sp_addrole requires @rolename.", 1))?
+                        .value
+                        .to_display_string();
+                    crate::security::exec_create_role(&self.conn, &role)?;
+                }
+                "SP_DROPROLE" | "DBO.SP_DROPROLE" | "SYS.SP_DROPROLE" => {
+                    crate::security::check_security_admin(
+                        &self.conn,
+                        self.current_user_name(),
+                        self.is_current_principal_sysadmin(),
+                    )?;
+                    let role = find_param(&call.params, "rolename", 0)
+                        .ok_or_else(|| SqlError::syntax("sp_droprole requires @rolename.", 1))?
+                        .value
+                        .to_display_string();
+                    crate::security::exec_drop_role(&self.conn, &role, false)?;
+                }
+                "SP_DEFAULTDB" | "DBO.SP_DEFAULTDB" | "SYS.SP_DEFAULTDB" => {
+                    if !self.is_current_principal_sysadmin() {
+                        return Err(SqlError::new(
+                            15247,
+                            16,
+                            1,
+                            "User does not have permission to perform this action.",
+                        ));
+                    }
+                    let login = find_param(&call.params, "loginame", 0)
+                        .ok_or_else(|| SqlError::syntax("sp_defaultdb requires @loginame.", 1))?
+                        .value
+                        .to_display_string();
+                    let db = find_param(&call.params, "defdb", 1)
+                        .ok_or_else(|| SqlError::syntax("sp_defaultdb requires @defdb.", 1))?
+                        .value
+                        .to_display_string();
+                    self.instance.set_login_default_db(&login, &db)?;
+                }
+                "SP_PASSWORD" | "DBO.SP_PASSWORD" | "SYS.SP_PASSWORD" => {
+                    let old_pw = find_param(&call.params, "old", 0)
+                        .filter(|p| !p.value.is_null())
+                        .map(|p| p.value.to_display_string());
+                    let new_pw = find_param(&call.params, "new", 1)
+                        .ok_or_else(|| SqlError::syntax("sp_password requires @new.", 1))?
+                        .value
+                        .to_display_string();
+                    let target = find_param(&call.params, "loginame", 2)
+                        .filter(|p| !p.value.is_null())
+                        .map(|p| p.value.to_display_string())
+                        .unwrap_or_else(|| self.runtime.read().login_name.clone());
+                    let cur_login = self.runtime.read().login_name.clone();
+                    if !self.is_current_principal_sysadmin() {
+                        if !target.eq_ignore_ascii_case(&cur_login) {
+                            return Err(SqlError::new(
+                                15247,
+                                16,
+                                1,
+                                "User does not have permission to perform this action.",
+                            ));
+                        }
+                        self.instance
+                            .verify_login(&target, old_pw.as_deref().unwrap_or(""))?;
+                    }
+                    self.instance.alter_login(&target, Some(&new_pw))?;
+                }
+                "SP_CONFIGURE" | "DBO.SP_CONFIGURE" | "SYS.SP_CONFIGURE" => {
+                    self.run_sp_configure(&call.params, &mut outputs)?;
+                }
+                "SP_ADDMESSAGE" | "DBO.SP_ADDMESSAGE" | "SYS.SP_ADDMESSAGE" => {
+                    if !self.is_current_principal_sysadmin() {
+                        return Err(SqlError::new(
+                            15247,
+                            16,
+                            1,
+                            "User does not have permission to perform this action.",
+                        ));
+                    }
+                    let msgnum = find_param(&call.params, "msgnum", 0)
+                        .and_then(|p| p.value.as_i64().ok().flatten())
+                        .ok_or_else(|| SqlError::syntax("sp_addmessage requires @msgnum.", 1))?
+                        as i32;
+                    let severity = find_param(&call.params, "severity", 1)
+                        .and_then(|p| p.value.as_i64().ok().flatten())
+                        .unwrap_or(16) as i32;
+                    let msgtext = find_param(&call.params, "msgtext", 2)
+                        .ok_or_else(|| SqlError::syntax("sp_addmessage requires @msgtext.", 1))?
+                        .value
+                        .to_display_string();
+                    let with_log = find_param(&call.params, "with_log", 4)
+                        .filter(|p| !p.value.is_null())
+                        .is_some_and(|p| p.value.to_display_string().eq_ignore_ascii_case("true"));
+                    let replace = find_param(&call.params, "replace", 5)
+                        .filter(|p| !p.value.is_null())
+                        .is_some_and(|p| {
+                            p.value
+                                .to_display_string()
+                                .eq_ignore_ascii_case("replace")
+                        });
+                    self.instance
+                        .add_custom_message(msgnum, severity, &msgtext, 1033, with_log, replace)?;
+                }
+                "SP_DROPMESSAGE" | "DBO.SP_DROPMESSAGE" | "SYS.SP_DROPMESSAGE" => {
+                    if !self.is_current_principal_sysadmin() {
+                        return Err(SqlError::new(
+                            15247,
+                            16,
+                            1,
+                            "User does not have permission to perform this action.",
+                        ));
+                    }
+                    let msgnum = find_param(&call.params, "msgnum", 0)
+                        .and_then(|p| p.value.as_i64().ok().flatten())
+                        .ok_or_else(|| SqlError::syntax("sp_dropmessage requires @msgnum.", 1))?
+                        as i32;
+                    self.instance.drop_custom_message(msgnum)?;
+                }
+                "SP_TABLEOPTION" | "DBO.SP_TABLEOPTION" | "SYS.SP_TABLEOPTION" => {
+                    self.run_sp_tableoption(&call.params, &mut outputs)?;
+                }
                 "SP_SPACEUSED" | "DBO.SP_SPACEUSED" | "SYS.SP_SPACEUSED" => {
                     self.run_sp_spaceused(&call.params, &mut outputs)?;
                 }
@@ -2807,6 +3010,7 @@ impl Session {
             Stmt::NoOp => Ok(FlowSignal::None),
             Stmt::Select(sel) => {
                 self.check_select_permissions(sel)?;
+                self.maybe_sync_dynamic_sys_views(sel)?;
                 if let SetExpr::Query(q) = &sel.body
                     && let Some(dest) = &q.into
                 {
@@ -2903,7 +3107,7 @@ impl Session {
                     };
                     self.rowcount = 1;
                 } else if let Some(fx) = &sel.for_xml {
-                    let xml_str = format_resultset_as_xml(&rs, fx);
+                    let xml_str = format_resultset_as_xml_for_select(sel, &rs, fx);
                     rs = ResultSet {
                         columns: vec![ColumnMeta::new(
                             "XML_F52E2B61-18A1-11d1-B105-00805F49916B",
@@ -5342,23 +5546,34 @@ impl Session {
                 for a in args {
                     eval_args.push(self.eval_expr_typed(a, None)?);
                 }
-                let msg = if is_msg_id {
-                    if eval_args.is_empty() {
-                        format!("Error {err_num}")
+                let (def_sev_opt, msg) = if is_msg_id {
+                    if let Some((def_sev, tmpl)) = self.instance.lookup_custom_message(err_num) {
+                        (Some(def_sev), format_raiserror_message(&tmpl, &eval_args))
+                    } else if err_num > 50000 {
+                        return Err(SqlError::new(
+                            18054,
+                            16,
+                            1,
+                            format!(
+                                "Error {err_num} was raised, but no message with that error number was found in sys.messages."
+                            ),
+                        ));
+                    } else if eval_args.is_empty() {
+                        (None, format!("Error {err_num}"))
                     } else {
                         let arg_strs: Vec<String> =
                             eval_args.iter().map(|v| v.to_display_string()).collect();
-                        format!("Error {err_num}: {}", arg_strs.join(", "))
+                        (None, format!("Error {err_num}: {}", arg_strs.join(", ")))
                     }
                 } else {
-                    format_raiserror_message(&raw_msg, &eval_args)
+                    (None, format_raiserror_message(&raw_msg, &eval_args))
                 };
                 let sev_i64 = self
                     .eval_expr_typed(severity, Some(&SqlType::Int))?
                     .as_i64()?
                     .unwrap_or(16);
                 let sev = if sev_i64 < 0 {
-                    16
+                    def_sev_opt.unwrap_or(16).clamp(0, 25) as u8
                 } else {
                     sev_i64.clamp(0, 25) as u8
                 };
@@ -9981,7 +10196,262 @@ impl Drop for Session {
     }
 }
 
+#[derive(Default, Clone, Copy)]
+struct DynSysViewFlags {
+    msgs: bool,
+    cfgs: bool,
+    logins: bool,
+    srv_mem: bool,
+    locks: bool,
+    hadr: bool,
+}
+
 impl Session {
+    fn collect_expr_sys_views(expr: &Expr, flags: &mut DynSysViewFlags) {
+        match expr {
+            Expr::Subquery(sub) | Expr::Exists { subquery: sub, .. } => {
+                Self::collect_sys_view_flags(sub, flags);
+            }
+            Expr::InSubquery { expr, subquery, .. } => {
+                Self::collect_expr_sys_views(expr, flags);
+                Self::collect_sys_view_flags(subquery, flags);
+            }
+            Expr::QuantifiedCompare { left, subquery, .. } => {
+                Self::collect_expr_sys_views(left, flags);
+                Self::collect_sys_view_flags(subquery, flags);
+            }
+            Expr::Unary { expr, .. }
+            | Expr::IsNull { expr, .. }
+            | Expr::Cast { expr, .. }
+            | Expr::Collate { expr, .. } => Self::collect_expr_sys_views(expr, flags),
+            Expr::BinaryOp { left, right, .. } | Expr::IsDistinctFrom { left, right, .. } => {
+                Self::collect_expr_sys_views(left, flags);
+                Self::collect_expr_sys_views(right, flags);
+            }
+            Expr::AtTimeZone { expr, tz } => {
+                Self::collect_expr_sys_views(expr, flags);
+                Self::collect_expr_sys_views(tz, flags);
+            }
+            Expr::InList { expr, list, .. } => {
+                Self::collect_expr_sys_views(expr, flags);
+                for item in list {
+                    Self::collect_expr_sys_views(item, flags);
+                }
+            }
+            Expr::Between {
+                expr, low, high, ..
+            } => {
+                Self::collect_expr_sys_views(expr, flags);
+                Self::collect_expr_sys_views(low, flags);
+                Self::collect_expr_sys_views(high, flags);
+            }
+            Expr::Like {
+                expr,
+                pattern,
+                escape,
+                ..
+            } => {
+                Self::collect_expr_sys_views(expr, flags);
+                Self::collect_expr_sys_views(pattern, flags);
+                if let Some(esc) = escape {
+                    Self::collect_expr_sys_views(esc, flags);
+                }
+            }
+            Expr::Case {
+                operand,
+                when_clauses,
+                else_clause,
+            } => {
+                if let Some(op) = operand {
+                    Self::collect_expr_sys_views(op, flags);
+                }
+                for (w, t) in when_clauses {
+                    Self::collect_expr_sys_views(w, flags);
+                    Self::collect_expr_sys_views(t, flags);
+                }
+                if let Some(e) = else_clause {
+                    Self::collect_expr_sys_views(e, flags);
+                }
+            }
+            Expr::Convert { expr, style, .. } => {
+                Self::collect_expr_sys_views(expr, flags);
+                if let Some(st) = style {
+                    Self::collect_expr_sys_views(st, flags);
+                }
+            }
+            Expr::FunctionCall {
+                args,
+                within_group,
+                over,
+                ..
+            } => {
+                for arg in args {
+                    if let pockettsql_parser::FunctionArg::Expr(e) = arg {
+                        Self::collect_expr_sys_views(e, flags);
+                    }
+                }
+                if let Some(wg) = within_group {
+                    for ob in wg {
+                        Self::collect_expr_sys_views(&ob.expr, flags);
+                    }
+                }
+                if let Some(w) = over {
+                    for p in &w.partition_by {
+                        Self::collect_expr_sys_views(p, flags);
+                    }
+                    for ob in &w.order_by {
+                        Self::collect_expr_sys_views(&ob.expr, flags);
+                    }
+                }
+            }
+            Expr::MethodCall { target, args, .. } => {
+                Self::collect_expr_sys_views(target, flags);
+                for a in args {
+                    Self::collect_expr_sys_views(a, flags);
+                }
+            }
+            Expr::StaticMethodCall { args, .. } => {
+                for a in args {
+                    Self::collect_expr_sys_views(a, flags);
+                }
+            }
+            Expr::JsonObject { pairs, .. } => {
+                for (k, v) in pairs {
+                    Self::collect_expr_sys_views(k, flags);
+                    Self::collect_expr_sys_views(v, flags);
+                }
+            }
+            Expr::JsonArray { items, .. } => {
+                for item in items {
+                    Self::collect_expr_sys_views(item, flags);
+                }
+            }
+            Expr::JsonObjectAgg { key, value, .. } => {
+                Self::collect_expr_sys_views(key, flags);
+                Self::collect_expr_sys_views(value, flags);
+            }
+            Expr::JsonArrayAgg {
+                value, order_by, ..
+            } => {
+                Self::collect_expr_sys_views(value, flags);
+                for ob in order_by {
+                    Self::collect_expr_sys_views(&ob.expr, flags);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_tf_sys_views(tf: &TableFactor, flags: &mut DynSysViewFlags) {
+        match tf {
+            TableFactor::Table { name, .. } => {
+                let sch = name.schema_name().unwrap_or("");
+                if sch.eq_ignore_ascii_case("sys") {
+                    match name.table_name().to_ascii_uppercase().as_str() {
+                        "MESSAGES" | "SYSMESSAGES" => flags.msgs = true,
+                        "SYSCONFIGURES" | "SYSCURCONFIGS" => flags.cfgs = true,
+                        "SYSLOGINS" => flags.logins = true,
+                        "SERVER_ROLE_MEMBERS" => flags.srv_mem = true,
+                        "DM_TRAN_LOCKS" => flags.locks = true,
+                        "DM_HADR_DATABASE_REPLICA_STATES" => flags.hadr = true,
+                        _ => {}
+                    }
+                }
+            }
+            TableFactor::Derived { query, .. } => {
+                Self::collect_sys_view_flags(query, flags);
+            }
+            TableFactor::Pivot { source, .. } | TableFactor::Unpivot { source, .. } => {
+                Self::collect_tf_sys_views(source, flags);
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_sys_view_flags(sel: &SelectStmt, flags: &mut DynSysViewFlags) {
+        for c in &sel.ctes {
+            Self::collect_sys_view_flags(&c.query, flags);
+        }
+        Self::collect_set_expr_sys_views(&sel.body, flags);
+    }
+
+    fn collect_set_expr_sys_views(se: &SetExpr, flags: &mut DynSysViewFlags) {
+        match se {
+            SetExpr::Query(q) => {
+                for item in &q.projection {
+                    if let SelectItem::Expr { expr, .. } = item {
+                        Self::collect_expr_sys_views(expr, flags);
+                    }
+                }
+                for tr in &q.from {
+                    Self::collect_tf_sys_views(&tr.factor, flags);
+                    for j in &tr.joins {
+                        Self::collect_tf_sys_views(&j.right, flags);
+                        if let Some(on_expr) = &j.on {
+                            Self::collect_expr_sys_views(on_expr, flags);
+                        }
+                    }
+                }
+                if let Some(w) = &q.where_clause {
+                    Self::collect_expr_sys_views(w, flags);
+                }
+                if let Some(h) = &q.having {
+                    Self::collect_expr_sys_views(h, flags);
+                }
+            }
+            SetExpr::SetOp { left, right, .. } => {
+                Self::collect_set_expr_sys_views(left, flags);
+                Self::collect_set_expr_sys_views(right, flags);
+            }
+            SetExpr::Parenthesized(inner) => Self::collect_sys_view_flags(inner, flags),
+        }
+    }
+
+    fn maybe_sync_dynamic_sys_views(&self, sel: &SelectStmt) -> Result<(), SqlError> {
+        let mut flags = DynSysViewFlags::default();
+        Self::collect_sys_view_flags(sel, &mut flags);
+        if flags.msgs {
+            sync_messages_cache(&self.conn, &self.instance.list_custom_messages())?;
+        }
+        if flags.cfgs {
+            sync_configs_cache(&self.conn, &self.instance.list_configurations())?;
+        }
+        if flags.logins {
+            sync_syslogins_cache(&self.conn, &self.instance.list_logins_detailed())?;
+        }
+        if flags.srv_mem {
+            sync_server_role_members_cache(
+                &self.conn,
+                &self.instance.list_server_role_members_detailed(),
+            )?;
+        }
+        if flags.locks {
+            let db_id: i64 = self
+                .instance
+                .list_databases()?
+                .into_iter()
+                .find(|(_, n, _, _)| n.eq_ignore_ascii_case(&self.current_db_cached))
+                .map(|(id, ..)| id)
+                .unwrap_or(1);
+            sync_dm_tran_locks_cache(
+                &self.conn,
+                db_id,
+                &self.instance.lock_manager.active_locks_snapshot(),
+            )?;
+        }
+        if flags.hadr {
+            let ids: Vec<i64> = self
+                .instance
+                .list_databases()?
+                .into_iter()
+                .map(|(id, ..)| id)
+                .collect();
+            let is_pri = self.instance.replication_hook().is_none_or(|h| h.is_leader());
+            sync_dm_hadr_replica_states_cache(&self.conn, &ids, is_pri)?;
+        }
+        Ok(())
+    }
+
     fn acquire_select_logical_locks(&self, sel: &SelectStmt) -> Result<(), SqlError> {
         if self.trancount <= 0 {
             return Ok(());
@@ -11376,10 +11846,135 @@ fn format_resultset_as_json(rs: &ResultSet, fj: &ForJsonSpec) -> String {
     }
 }
 
+fn format_resultset_as_xml_for_select(
+    sel: &SelectStmt,
+    rs: &ResultSet,
+    fx: &ForXmlSpec,
+) -> String {
+    match &fx.mode {
+        ForXmlMode::Auto => {
+            let col_names: Vec<String> = rs.columns.iter().map(|c| c.name.clone()).collect();
+            let col_tables = derive_for_xml_auto_tables(sel, col_names.len());
+            let rows: Vec<Vec<Option<String>>> = rs
+                .rows
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .map(|val| {
+                            if val.is_null() {
+                                None
+                            } else {
+                                Some(val.to_display_string())
+                            }
+                        })
+                        .collect()
+                })
+                .collect();
+            pockettsql_catalog::xml::format_rows_as_xml_auto(
+                &col_names,
+                &col_tables,
+                &rows,
+                fx.root.as_deref(),
+                fx.elements,
+                fx.elements_xsinil,
+            )
+        }
+        ForXmlMode::Explicit => {
+            let col_names: Vec<String> = rs.columns.iter().map(|c| c.name.clone()).collect();
+            let rows: Vec<Vec<Option<String>>> = rs
+                .rows
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .map(|val| {
+                            if val.is_null() {
+                                None
+                            } else {
+                                Some(val.to_display_string())
+                            }
+                        })
+                        .collect()
+                })
+                .collect();
+            pockettsql_catalog::xml::format_rows_as_xml_explicit(
+                &col_names,
+                &rows,
+                fx.root.as_deref(),
+                fx.elements_xsinil,
+            )
+        }
+        _ => format_resultset_as_xml(rs, fx),
+    }
+}
+
+fn derive_for_xml_auto_tables(sel: &SelectStmt, col_len: usize) -> Vec<String> {
+    let SetExpr::Query(q) = &sel.body else {
+        return vec!["row".into(); col_len];
+    };
+    let mut table_entries: Vec<(String, String)> = Vec::new();
+    let push_tf = |tf: &TableFactor, entries: &mut Vec<(String, String)>| {
+        if let TableFactor::Table { name, alias, .. } = tf {
+            let tname = name.table_name().to_string();
+            let key = alias
+                .as_ref()
+                .map(|a| a.to_string())
+                .unwrap_or_else(|| tname.clone());
+            entries.push((key, tname));
+        }
+    };
+    for tr in &q.from {
+        push_tf(&tr.factor, &mut table_entries);
+        for j in &tr.joins {
+            push_tf(&j.right, &mut table_entries);
+        }
+    }
+    let default_tbl = table_entries
+        .first()
+        .map(|(k, _)| k.clone())
+        .unwrap_or_else(|| "row".into());
+    if table_entries.len() <= 1 && q.projection.len() != col_len {
+        return vec![default_tbl; col_len];
+    }
+    let mut out = Vec::with_capacity(col_len);
+    for item in &q.projection {
+        match item {
+            SelectItem::QualifiedWildcard(qual_name) => {
+                let qual = qual_name.table_name();
+                let tag = table_entries
+                    .iter()
+                    .find(|(k, t)| k.eq_ignore_ascii_case(qual) || t.eq_ignore_ascii_case(qual))
+                    .map(|(k, _)| k.clone())
+                    .unwrap_or_else(|| qual.to_string());
+                out.push(tag);
+            }
+            SelectItem::Wildcard => out.push(default_tbl.clone()),
+            SelectItem::Expr { expr, .. } => {
+                let tag = match expr {
+                    Expr::CompoundIdent(parts) if parts.len() >= 2 => {
+                        let q = &parts[parts.len() - 2];
+                        table_entries
+                            .iter()
+                            .find(|(k, t)| k.eq_ignore_ascii_case(q) || t.eq_ignore_ascii_case(q))
+                            .map(|(k, _)| k.clone())
+                            .unwrap_or_else(|| q.clone())
+                    }
+                    _ => default_tbl.clone(),
+                };
+                out.push(tag);
+            }
+        }
+    }
+    while out.len() < col_len {
+        out.push(default_tbl.clone());
+    }
+    out.truncate(col_len);
+    out
+}
+
 fn format_resultset_as_xml(rs: &ResultSet, fx: &ForXmlSpec) -> String {
     let row_tag: Option<String> = match &fx.mode {
         ForXmlMode::Raw(opt) => Some(opt.clone().unwrap_or_else(|| "row".into())),
-        ForXmlMode::Auto => Some("row".into()),
+        ForXmlMode::Auto | ForXmlMode::Explicit => Some("row".into()),
         ForXmlMode::Path(None) => Some("row".into()),
         ForXmlMode::Path(Some(p)) => {
             if p.is_empty() {

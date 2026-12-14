@@ -608,6 +608,7 @@ pub struct ExecStmt {
     pub return_var: Option<String>,
     pub args: Vec<ExecArg>,
     pub result_sets: Option<ResultSetsSpec>,
+    pub at_server: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -650,6 +651,7 @@ pub struct QueryHints {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SelectStmt {
     pub ctes: Vec<Cte>,
+    pub xml_namespaces: Vec<(Option<String>, String)>,
     pub body: SetExpr,
     pub order_by: Vec<OrderByExpr>,
     pub offset: Option<Expr>,
@@ -892,10 +894,18 @@ pub enum SystemTimeClause {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct TableSample {
+    pub expr: Expr,
+    pub is_percent: bool,
+    pub repeatable: Option<Expr>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum TableFactor {
     Table {
         name: ObjectName,
         system_time: Option<SystemTimeClause>,
+        tablesample: Option<Box<TableSample>>,
         hints: Vec<String>,
         alias: Option<String>,
     },

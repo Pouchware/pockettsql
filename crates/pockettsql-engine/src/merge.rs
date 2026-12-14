@@ -392,6 +392,7 @@ fn materialize_merge_source(
 
     let sel = SelectStmt {
         ctes: Vec::new(),
+        xml_namespaces: Vec::new(),
         body: SetExpr::Query(QuerySpec {
             distinct: false,
             top: None,

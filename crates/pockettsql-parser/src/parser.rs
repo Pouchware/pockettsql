@@ -223,33 +223,37 @@ impl<'a> Parser<'a> {
         }
 
         if self.check_kw("WITH") {
-            let ctes = {
+            let (xml_namespaces, ctes) = {
                 self.expect_kw("WITH")?;
-                self.parse_cte_list()?
+                self.parse_with_prefix()?
             };
-            if self.check_kw("INSERT") {
-                let mut ins = self.parse_insert()?;
-                if let InsertSource::Select(ref mut sel) = ins.source {
-                    let mut combined = ctes;
-                    combined.append(&mut sel.ctes);
-                    sel.ctes = combined;
+            if xml_namespaces.is_empty() {
+                if self.check_kw("INSERT") {
+                    let mut ins = self.parse_insert()?;
+                    if let InsertSource::Select(ref mut sel) = ins.source {
+                        let mut combined = ctes;
+                        combined.append(&mut sel.ctes);
+                        sel.ctes = combined;
+                    }
+                    return Ok(Stmt::Insert(ins));
                 }
-                return Ok(Stmt::Insert(ins));
+                if self.check_kw("UPDATE") {
+                    let mut upd = self.parse_update()?;
+                    upd.ctes = ctes;
+                    return Ok(Stmt::Update(upd));
+                }
+                if self.check_kw("DELETE") {
+                    let mut del = self.parse_delete()?;
+                    del.ctes = ctes;
+                    return Ok(Stmt::Delete(del));
+                }
+                if self.check_kw("SELECT") {
+                    return self.parse_select_or_assign_with_ctes(ctes);
+                }
             }
-            if self.check_kw("UPDATE") {
-                let mut upd = self.parse_update()?;
-                upd.ctes = ctes;
-                return Ok(Stmt::Update(upd));
-            }
-            if self.check_kw("DELETE") {
-                let mut del = self.parse_delete()?;
-                del.ctes = ctes;
-                return Ok(Stmt::Delete(del));
-            }
-            if self.check_kw("SELECT") {
-                return self.parse_select_or_assign_with_ctes(ctes);
-            }
-            return Ok(Stmt::Select(self.parse_select_with_ctes(ctes)?));
+            return Ok(Stmt::Select(
+                self.parse_select_with_ctes_and_ns(ctes, xml_namespaces)?,
+            ));
         }
         if self.check_kw("SELECT") {
             return self.parse_select_or_assign_with_ctes(Vec::new());
@@ -1126,15 +1130,23 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_select(&mut self) -> Result<SelectStmt, SqlError> {
-        let ctes = if self.eat_kw("WITH") {
-            self.parse_cte_list()?
+        let (xml_namespaces, ctes) = if self.eat_kw("WITH") {
+            self.parse_with_prefix()?
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
-        self.parse_select_with_ctes(ctes)
+        self.parse_select_with_ctes_and_ns(ctes, xml_namespaces)
     }
 
     fn parse_select_with_ctes(&mut self, ctes: Vec<Cte>) -> Result<SelectStmt, SqlError> {
+        self.parse_select_with_ctes_and_ns(ctes, Vec::new())
+    }
+
+    fn parse_select_with_ctes_and_ns(
+        &mut self,
+        ctes: Vec<Cte>,
+        xml_namespaces: Vec<(Option<String>, String)>,
+    ) -> Result<SelectStmt, SqlError> {
 
         let body = self.parse_set_expr()?;
         let order_by = if self.eat_kw("ORDER") {
@@ -1331,6 +1343,7 @@ impl<'a> Parser<'a> {
 
         Ok(SelectStmt {
             ctes,
+            xml_namespaces,
             body,
             order_by,
             offset,
@@ -1340,6 +1353,52 @@ impl<'a> Parser<'a> {
             max_recursion,
             query_hints,
         })
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn parse_with_prefix(
+        &mut self,
+    ) -> Result<(Vec<(Option<String>, String)>, Vec<Cte>), SqlError> {
+        let mut xml_ns = Vec::new();
+        let mut ctes = Vec::new();
+        if self.eat_kw("XMLNAMESPACES") {
+            self.expect_tok(&TokenKind::LParen)?;
+            loop {
+                if self.eat_kw("DEFAULT") {
+                    let uri = match self.advance().map(|t| t.kind.clone()) {
+                        Some(TokenKind::StringLit { value, .. }) => value,
+                        _ => {
+                            return Err(self.syntax_err(
+                                "WITH XMLNAMESPACES DEFAULT requires a string URI literal.",
+                            ));
+                        }
+                    };
+                    xml_ns.push((None, uri));
+                } else {
+                    let uri = match self.advance().map(|t| t.kind.clone()) {
+                        Some(TokenKind::StringLit { value, .. }) => value,
+                        _ => {
+                            return Err(self.syntax_err(
+                                "WITH XMLNAMESPACES requires a string URI literal.",
+                            ));
+                        }
+                    };
+                    self.expect_kw("AS")?;
+                    let prefix = self.parse_identifier()?;
+                    xml_ns.push((Some(prefix), uri));
+                }
+                if !self.eat_tok(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.expect_tok(&TokenKind::RParen)?;
+            if self.eat_tok(&TokenKind::Comma) {
+                ctes = self.parse_cte_list()?;
+            }
+        } else {
+            ctes = self.parse_cte_list()?;
+        }
+        Ok((xml_ns, ctes))
     }
 
     fn parse_cte_list(&mut self) -> Result<Vec<Cte>, SqlError> {
@@ -1978,6 +2037,7 @@ impl<'a> Parser<'a> {
                 return Ok(TableFactor::Table {
                     name,
                     system_time: None,
+                    tablesample: None,
                     hints,
                     alias: None,
                 });
@@ -1994,6 +2054,15 @@ impl<'a> Parser<'a> {
                         is_unicode: true,
                     });
                     args.push(ver_expr);
+                } else if fn_up == "OPENROWSET" && self.eat_kw("BULK") {
+                    let path_expr = self.parse_expr()?;
+                    self.expect_tok(&TokenKind::Comma)?;
+                    let mode_kw = self.parse_identifier()?;
+                    args.push(path_expr);
+                    args.push(Expr::String {
+                        value: mode_kw.to_ascii_uppercase(),
+                        is_unicode: false,
+                    });
                 } else {
                     loop {
                         if (fn_up == "CONTAINSTABLE" || fn_up == "FREETEXTTABLE") && args.len() == 1
@@ -2096,13 +2165,49 @@ impl<'a> Parser<'a> {
 
         let system_time = self.parse_optional_system_time()?;
         let alias = self.parse_optional_alias(false)?;
+        let tablesample = self.parse_optional_tablesample()?;
+        let alias = if alias.is_none() {
+            self.parse_optional_alias(false)?
+        } else {
+            alias
+        };
         let hints = self.parse_table_hints()?;
         Ok(TableFactor::Table {
             name,
             system_time,
+            tablesample,
             hints,
             alias,
         })
+    }
+
+    fn parse_optional_tablesample(&mut self) -> Result<Option<Box<TableSample>>, SqlError> {
+        if !self.eat_kw("TABLESAMPLE") {
+            return Ok(None);
+        }
+        let _ = self.eat_kw("SYSTEM");
+        self.expect_tok(&TokenKind::LParen)?;
+        let expr = self.parse_expr()?;
+        let is_percent = if self.eat_kw("PERCENT") {
+            true
+        } else {
+            self.expect_kw("ROWS")?;
+            false
+        };
+        self.expect_tok(&TokenKind::RParen)?;
+        let repeatable = if self.eat_kw("REPEATABLE") {
+            self.expect_tok(&TokenKind::LParen)?;
+            let seed = self.parse_expr()?;
+            self.expect_tok(&TokenKind::RParen)?;
+            Some(seed)
+        } else {
+            None
+        };
+        Ok(Some(Box::new(TableSample {
+            expr,
+            is_percent,
+            repeatable,
+        })))
     }
 
     fn parse_optional_system_time(&mut self) -> Result<Option<SystemTimeClause>, SqlError> {
@@ -5269,18 +5374,35 @@ impl<'a> Parser<'a> {
     fn parse_exec(&mut self) -> Result<ExecStmt, SqlError> {
         self.advance(); // EXEC / EXECUTE
         if self.eat_tok(&TokenKind::LParen) {
+            let mut args = Vec::new();
             let sql_expr = self.parse_expr()?;
+            args.push(ExecArg {
+                name: None,
+                value: sql_expr,
+                is_output: false,
+            });
+            while self.eat_tok(&TokenKind::Comma) {
+                let val = self.parse_expr()?;
+                let is_output = self.eat_kw("OUTPUT") || self.eat_kw("OUT");
+                args.push(ExecArg {
+                    name: None,
+                    value: val,
+                    is_output,
+                });
+            }
             self.expect_tok(&TokenKind::RParen)?;
+            let at_server = if self.eat_kw("AT") {
+                Some(self.parse_identifier()?)
+            } else {
+                None
+            };
             let result_sets = self.parse_optional_result_sets()?;
             return Ok(ExecStmt {
                 proc_name: ObjectName::single("sp_executesql"),
                 return_var: None,
-                args: vec![ExecArg {
-                    name: None,
-                    value: sql_expr,
-                    is_output: false,
-                }],
+                args,
                 result_sets,
+                at_server,
             });
         }
 
@@ -5331,6 +5453,7 @@ impl<'a> Parser<'a> {
             return_var,
             args,
             result_sets,
+            at_server: None,
         })
     }
 
@@ -6808,6 +6931,8 @@ fn is_clause_boundary_kw(s: &str) -> bool {
             | "WITH"
             | "PIVOT"
             | "UNPIVOT"
+            | "TABLESAMPLE"
+            | "REPEATABLE"
             | "BEGIN"
             | "COMMIT"
             | "ROLLBACK"

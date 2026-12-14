@@ -1402,6 +1402,59 @@ fn lower_function_call(
 
     let distinct_prefix = if distinct { "DISTINCT " } else { "" };
 
+    if matches!(
+        fn_upper.as_str(),
+        "PERCENTILE_CONT" | "PERCENTILE_DISC" | "APPROX_PERCENTILE_CONT" | "APPROX_PERCENTILE_DISC"
+    ) {
+        let wg = within_group.ok_or_else(|| {
+            SqlError::syntax(
+                format!("{fn_upper} requires a WITHIN GROUP (ORDER BY ...) clause."),
+                1,
+            )
+        })?;
+        let first_ob = wg.first().ok_or_else(|| {
+            SqlError::syntax(format!("{fn_upper} requires ORDER BY expression."), 1)
+        })?;
+        let p_sql = arg_sqls.first().ok_or_else(|| {
+            SqlError::syntax(format!("{fn_upper} requires a percentile argument."), 1)
+        })?;
+        let val_be = lower_expr(&first_ob.expr, ctx, scope)?;
+        let is_desc = i32::from(!first_ob.asc);
+        let is_cont = i32::from(fn_upper.ends_with("_CONT"));
+        let agg_expr = format!("json_group_array({})", val_be.sql);
+        let over_clause = if let Some(w) = over {
+            let resolved_w = if let Some(ref_name) = &w.window_ref {
+                ctx.window_defs
+                    .get(&ref_name.to_ascii_lowercase())
+                    .cloned()
+                    .unwrap_or_else(|| w.clone())
+            } else {
+                w.clone()
+            };
+            let mut parts = Vec::new();
+            if !resolved_w.partition_by.is_empty() {
+                let mut ps = Vec::new();
+                for p in &resolved_w.partition_by {
+                    ps.push(lower_expr(p, ctx, scope)?.sql);
+                }
+                parts.push(format!("PARTITION BY {}", ps.join(", ")));
+            }
+            format!(" OVER ({})", parts.join(" "))
+        } else {
+            String::new()
+        };
+        let ret_ty = if is_cont != 0 {
+            SqlType::Float
+        } else {
+            val_be.sql_type
+        };
+        return Ok(BoundExpr {
+            sql: format!("tsql_percentile_eval({agg_expr}{over_clause}, {p_sql}, {is_desc}, {is_cont})"),
+            sql_type: ret_ty,
+            nullable: true,
+        });
+    }
+
     let mut base = match fn_upper.as_str() {
         "GETDATE" => BoundExpr {
             sql: "tsql_getdate()".into(),
@@ -2984,6 +3037,56 @@ fn lower_function_call(
             BoundExpr {
                 sql: format!("tsql_set_bit({})", arg_sqls.join(", ")),
                 sql_type: arg_types.first().cloned().unwrap_or(SqlType::BigInt),
+                nullable: true,
+            }
+        }
+        "APPROX_COUNT_DISTINCT" => BoundExpr {
+            sql: format!("COUNT(DISTINCT {})", arg_sqls.join(", ")),
+            sql_type: SqlType::BigInt,
+            nullable: false,
+        },
+        "JSON_CONTAINS" => BoundExpr {
+            sql: format!("tsql_json_contains({})", arg_sqls.join(", ")),
+            sql_type: SqlType::Bit,
+            nullable: true,
+        },
+        "VECTOR_NORM" => {
+            if ctx.vars.compat_level() < 170 {
+                return Err(SqlError::new(
+                    195,
+                    15,
+                    10,
+                    "'VECTOR_NORM' is not a recognized built-in function name.",
+                ));
+            }
+            let arg_list = if arg_sqls.len() == 1 {
+                format!("{}, 'norm2'", arg_sqls[0])
+            } else {
+                arg_sqls.join(", ")
+            };
+            BoundExpr {
+                sql: format!("tsql_vector_norm({arg_list})"),
+                sql_type: SqlType::Float,
+                nullable: true,
+            }
+        }
+        "VECTOR_NORMALIZE" => {
+            if ctx.vars.compat_level() < 170 {
+                return Err(SqlError::new(
+                    195,
+                    15,
+                    10,
+                    "'VECTOR_NORMALIZE' is not a recognized built-in function name.",
+                ));
+            }
+            let arg_list = if arg_sqls.len() == 1 {
+                format!("{}, 'norm2'", arg_sqls[0])
+            } else {
+                arg_sqls.join(", ")
+            };
+            BoundExpr {
+                sql: format!("tsql_vector_normalize({arg_list})"),
+                sql_type: SqlType::NVarChar(None),
                 nullable: true,
             }
         }

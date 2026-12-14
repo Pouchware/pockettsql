@@ -465,7 +465,8 @@ fn write_type_info_with_collation(buf: &mut Vec<u8>, ty: &SqlType, collation: [u
         | SqlType::Geometry
         | SqlType::Geography
         | SqlType::Json
-        | SqlType::Vector(_) => {
+        | SqlType::Vector(_)
+        | SqlType::UserDefined(_) => {
             buf.push(0xE7); // NVARCHAR(MAX) wire representation
             buf.extend_from_slice(&0xFFFF_u16.to_le_bytes());
             buf.extend_from_slice(&DEFAULT_COLLATION);
@@ -542,6 +543,7 @@ pub fn write_type_value_with_max_body(
             | SqlType::Geography
             | SqlType::Json
             | SqlType::Vector(_)
+            | SqlType::UserDefined(_)
     );
 
     if val.is_null() {
@@ -660,7 +662,8 @@ pub fn write_type_value_with_max_body(
         | SqlType::Geometry
         | SqlType::Geography
         | SqlType::Json
-        | SqlType::Vector(_) => {
+        | SqlType::Vector(_)
+        | SqlType::UserDefined(_) => {
             if let SqlValue::String(s) = val {
                 write_str_utf16le_plp_aligned(buf, s, max_body);
             } else {
@@ -1112,7 +1115,8 @@ pub fn encode_fast_cell_with_max_body(
         | SqlType::Geometry
         | SqlType::Geography
         | SqlType::Json
-        | SqlType::Vector(_) => match cell {
+        | SqlType::Vector(_)
+        | SqlType::UserDefined(_) => match cell {
             FastCellRef::Str(s) => write_str_utf16le_plp_aligned(buf, s, max_body),
             FastCellRef::Int(i) => {
                 let mut cur = std::io::Cursor::new(&mut stack_buf[..]);

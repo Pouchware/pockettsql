@@ -335,6 +335,11 @@ pub enum Stmt {
         columns: Vec<ColumnDef>,
         constraints: Vec<TableConstraint>,
     },
+    CreateTypeAlias {
+        name: ObjectName,
+        base_type: SqlType,
+        nullable: bool,
+    },
     DropType {
         name: ObjectName,
         if_exists: bool,
@@ -478,10 +483,18 @@ pub struct SetOptionStmt {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub enum ResultSetsSpec {
+    Undefined,
+    None,
+    Definitions(Vec<Vec<(String, SqlType, bool)>>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct ExecStmt {
     pub proc_name: ObjectName,
     pub return_var: Option<String>,
     pub args: Vec<ExecArg>,
+    pub result_sets: Option<ResultSetsSpec>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

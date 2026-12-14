@@ -315,6 +315,20 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
         );
         INSERT OR IGNORE INTO sqlite_sequence (name, seq) VALUES ('__sys_table_types', 4000000);
 
+        CREATE TABLE IF NOT EXISTS __sys_alias_types (
+            user_type_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            schema_id INTEGER NOT NULL,
+            name TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
+            system_type_id INTEGER NOT NULL,
+            base_type TEXT NOT NULL,
+            max_length INTEGER NOT NULL,
+            precision INTEGER NOT NULL,
+            scale INTEGER NOT NULL,
+            is_nullable INTEGER NOT NULL DEFAULT 1,
+            UNIQUE(schema_id, name)
+        );
+        INSERT OR IGNORE INTO sqlite_sequence (name, seq) VALUES ('__sys_alias_types', 256);
+
         CREATE TABLE IF NOT EXISTS __sys_synonyms (
             object_id INTEGER PRIMARY KEY AUTOINCREMENT,
             schema_id INTEGER NOT NULL,
@@ -889,6 +903,12 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
             FROM __sys_types
         )
         UNION ALL
+        SELECT at.name AS name, at.system_type_id AS system_type_id, at.user_type_id AS user_type_id,
+               at.schema_id AS schema_id, at.max_length AS max_length, at.precision AS precision,
+               at.scale AS scale, at.is_nullable AS is_nullable,
+               1 AS is_user_defined, 0 AS is_table_type
+        FROM __sys_alias_types at
+        UNION ALL
         SELECT tt.name AS name, 243 AS system_type_id, tt.type_table_object_id AS user_type_id,
                tt.schema_id AS schema_id, -1 AS max_length, 0 AS precision, 0 AS scale,
                0 AS is_nullable, 1 AS is_user_defined, 1 AS is_table_type
@@ -1382,6 +1402,14 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
 
         DROP VIEW IF EXISTS __view_info_domains;
         CREATE VIEW __view_info_domains AS
+        SELECT
+            tsql_db_name() AS DOMAIN_CATALOG,
+            s.name AS DOMAIN_SCHEMA,
+            at.name AS DOMAIN_NAME,
+            LOWER(COALESCE((SELECT tp.name FROM __sys_types tp WHERE tp.system_type_id = at.system_type_id AND tp.user_type_id = at.system_type_id LIMIT 1), at.base_type)) AS DATA_TYPE
+        FROM __sys_alias_types at
+        JOIN __sys_schemas s ON s.schema_id = at.schema_id
+        UNION ALL
         SELECT
             tsql_db_name() AS DOMAIN_CATALOG,
             s.name AS DOMAIN_SCHEMA,
@@ -2365,6 +2393,155 @@ pub fn drop_table_type(
         return Ok(());
     }
     Err(SqlError::invalid_object(&format!("{schema_name}.{name}")))
+}
+
+#[derive(Debug, Clone)]
+pub struct AliasTypeMeta {
+    pub user_type_id: i64,
+    pub schema_id: i64,
+    pub schema_name: String,
+    pub name: String,
+    pub base_type: SqlType,
+    pub nullable: bool,
+}
+
+fn type_prec_scale(ty: &SqlType) -> (i32, i32) {
+    match ty {
+        SqlType::Decimal { precision, scale } => (*precision as i32, *scale as i32),
+        SqlType::Money => (19, 4),
+        SqlType::Int => (10, 0),
+        SqlType::BigInt => (19, 0),
+        SqlType::SmallInt => (5, 0),
+        SqlType::TinyInt => (3, 0),
+        SqlType::Bit => (1, 0),
+        SqlType::Float => (53, 0),
+        SqlType::Real => (24, 0),
+        SqlType::Date => (10, 0),
+        SqlType::Time(s) => (16, *s as i32),
+        SqlType::DateTime => (23, 3),
+        SqlType::DateTime2(s) => (27, *s as i32),
+        SqlType::DateTimeOffset(s) => (34, *s as i32),
+        _ => (0, 0),
+    }
+}
+
+pub fn create_alias_type(
+    conn: &Connection,
+    schema_name: &str,
+    name: &str,
+    base_type: &SqlType,
+    nullable: bool,
+) -> Result<i64, SqlError> {
+    let (resolved_base, _) = resolve_sql_type_alias(conn, base_type)?;
+    let schema_id = ensure_schema(conn, schema_name)?;
+    let exists_alias: Option<i64> = conn
+        .query_row(
+            "SELECT user_type_id FROM __sys_alias_types WHERE schema_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
+            params![schema_id, name],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| SqlError::internal(e.to_string()))?;
+    let exists_table = find_table_type(conn, schema_name, name)?.is_some();
+    if exists_alias.is_some() || exists_table {
+        return Err(SqlError::object_already_exists(&format!("{schema_name}.{name}")));
+    }
+    let sys_id = resolved_base.system_type_id() as i64;
+    let max_len = resolved_base.max_length_bytes() as i64;
+    let (prec, scale) = type_prec_scale(&resolved_base);
+    let base_spec = resolved_base.serialize_spec();
+    conn.execute(
+        "INSERT INTO __sys_alias_types (schema_id, name, system_type_id, base_type, max_length, precision, scale, is_nullable) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![schema_id, name, sys_id, base_spec, max_len, prec, scale, if nullable { 1i64 } else { 0i64 }],
+    )
+    .map_err(|e| SqlError::internal(e.to_string()))?;
+    Ok(conn.last_insert_rowid())
+}
+
+pub fn find_alias_type(
+    conn: &Connection,
+    schema_name: &str,
+    name: &str,
+) -> Result<Option<AliasTypeMeta>, SqlError> {
+    let row = conn
+        .query_row(
+            r#"
+            SELECT at.user_type_id, at.schema_id, s.name, at.name, at.base_type, at.is_nullable
+            FROM __sys_alias_types at
+            JOIN __sys_schemas s ON s.schema_id = at.schema_id
+            WHERE s.name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS
+              AND at.name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS
+            "#,
+            params![schema_name, name],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, i64>(5)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|e| SqlError::internal(e.to_string()))?;
+    let Some((user_type_id, schema_id, sname, tname, spec, is_null)) = row else {
+        return Ok(None);
+    };
+    let base_type = SqlType::deserialize_spec(&spec).unwrap_or(SqlType::NVarChar(None));
+    Ok(Some(AliasTypeMeta {
+        user_type_id,
+        schema_id,
+        schema_name: sname,
+        name: tname,
+        base_type,
+        nullable: is_null != 0,
+    }))
+}
+
+pub fn drop_alias_type(
+    conn: &Connection,
+    schema_name: &str,
+    name: &str,
+) -> Result<bool, SqlError> {
+    if let Some(meta) = find_alias_type(conn, schema_name, name)? {
+        conn.execute(
+            "DELETE FROM __sys_alias_types WHERE user_type_id = ?1",
+            params![meta.user_type_id],
+        )
+        .map_err(|e| SqlError::internal(e.to_string()))?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+pub fn resolve_sql_type_alias(
+    conn: &Connection,
+    ty: &SqlType,
+) -> Result<(SqlType, Option<bool>), SqlError> {
+    let SqlType::UserDefined(raw_name) = ty else {
+        return Ok((ty.clone(), None));
+    };
+    let (schema, tname) = if let Some((s, t)) = raw_name.split_once('.') {
+        (s.trim(), t.trim())
+    } else {
+        ("dbo", raw_name.trim())
+    };
+    if let Some(meta) = find_alias_type(conn, schema, tname)? {
+        return Ok((meta.base_type, Some(meta.nullable)));
+    }
+    if schema != "dbo"
+        && let Some(meta) = find_alias_type(conn, "dbo", tname)?
+    {
+        return Ok((meta.base_type, Some(meta.nullable)));
+    }
+    Err(SqlError::new(
+        2715,
+        16,
+        6,
+        format!("Column, parameter, or variable: Cannot find data type {raw_name}."),
+    ))
 }
 
 pub fn create_synonym(

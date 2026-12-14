@@ -231,7 +231,8 @@ pub fn sqlite_value_to_sql_value(
         | SqlType::Geometry
         | SqlType::Geography
         | SqlType::Json
-        | SqlType::Vector(_) => {
+        | SqlType::Vector(_)
+        | SqlType::UserDefined(_) => {
             match val {
                 ValueRef::Text(t) => Ok(SqlValue::String(
                     String::from_utf8_lossy(t).into_owned(),

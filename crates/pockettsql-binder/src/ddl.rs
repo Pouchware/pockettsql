@@ -109,12 +109,13 @@ pub fn execute_create_table(conn: &Connection, stmt: &CreateTableStmt) -> Result
     let single_pk = table_pk_cols.len() == 1;
     let mut col_defs_sql = Vec::with_capacity(stmt.columns.len() + stmt.constraints.len());
     let mut resolved_col_types = Vec::with_capacity(stmt.columns.len());
+    let mut resolved_col_nullables = Vec::with_capacity(stmt.columns.len());
 
     for col in &stmt.columns {
         let is_pk_col = table_pk_cols
             .iter()
             .any(|p| p.eq_ignore_ascii_case(&col.name));
-        let (col_sql, inferred_ty) = build_column_sql_with_scope_named(
+        let (col_sql, inferred_ty, inferred_nullable) = build_column_sql_with_scope_named(
             col,
             is_pk_col && single_pk,
             conn,
@@ -123,6 +124,7 @@ pub fn execute_create_table(conn: &Connection, stmt: &CreateTableStmt) -> Result
         )?;
         col_defs_sql.push(col_sql);
         resolved_col_types.push(inferred_ty);
+        resolved_col_nullables.push(inferred_nullable);
     }
 
     // Add composite PK or non-inline constraints
@@ -236,7 +238,7 @@ pub fn execute_create_table(conn: &Connection, stmt: &CreateTableStmt) -> Result
         let nullable = if is_pk {
             false
         } else {
-            col.nullable.unwrap_or(true)
+            resolved_col_nullables[idx].unwrap_or(true)
         };
         let (is_id, seed, inc) = match col.identity {
             Some((s, i)) => (1i64, s, i),
@@ -782,7 +784,7 @@ fn build_column_sql(
     is_single_pk: bool,
     conn: &Connection,
 ) -> Result<String, SqlError> {
-    build_column_sql_with_scope_named(col, is_single_pk, conn, &[], None).map(|(s, _)| s)
+    build_column_sql_with_scope_named(col, is_single_pk, conn, &[], None).map(|(s, _, _)| s)
 }
 
 fn build_column_sql_with_scope_named(
@@ -791,7 +793,7 @@ fn build_column_sql_with_scope_named(
     conn: &Connection,
     table_scope: &[ScopeColumn],
     table_name_opt: Option<&str>,
-) -> Result<(String, SqlType), SqlError> {
+) -> Result<(String, SqlType, Option<bool>), SqlError> {
     if let Some(comp_expr) = &col.computed_expr {
         let vars = EmptySessionVars;
         let mut ctx = BindContext::new(conn, &vars);
@@ -803,33 +805,36 @@ fn build_column_sql_with_scope_named(
             "{} {sqlite_ty} GENERATED ALWAYS AS ({expr_sql}) {storage}",
             sqlite_ident(&col.name)
         );
-        return Ok((col_sql, be.sql_type));
+        return Ok((col_sql, be.sql_type, col.nullable));
     }
+
+    let (eff_ty, alias_nullable) = pockettsql_catalog::resolve_sql_type_alias(conn, &col.sql_type)?;
+    let eff_nullable = col.nullable.or(alias_nullable);
 
     let mut parts = vec![sqlite_ident(&col.name)];
 
     let is_int_identity_pk =
-        is_single_pk && col.identity.is_some() && col.sql_type.is_integer();
+        is_single_pk && col.identity.is_some() && eff_ty.is_integer();
 
     if is_int_identity_pk {
         parts.push("INTEGER PRIMARY KEY AUTOINCREMENT".into());
-        return Ok((parts.join(" "), col.sql_type.clone()));
+        return Ok((parts.join(" "), eff_ty, eff_nullable));
     }
 
     if col.encrypted_with.is_some() {
         parts.push("BLOB".into());
     } else if let Some(col_raw) = &col.collation
-        && col.sql_type.is_string()
+        && eff_ty.is_string()
     {
         let canon = canonical_collation_name(col_raw).ok_or_else(|| {
             SqlError::new(448, 16, 1, format!("Invalid collation '{col_raw}'."))
         })?;
         parts.push(format!("TEXT COLLATE {canon}"));
     } else {
-        parts.push(sql_type_to_sqlite_affinity(&col.sql_type).into());
+        parts.push(sql_type_to_sqlite_affinity(&eff_ty).into());
     }
 
-    if col.nullable == Some(false) || is_single_pk {
+    if eff_nullable == Some(false) || is_single_pk {
         parts.push("NOT NULL".into());
     }
     if col.is_primary_key && is_single_pk {
@@ -838,14 +843,14 @@ fn build_column_sql_with_scope_named(
         parts.push("UNIQUE".into());
     }
     if let Some(def_expr) = &col.default {
-        if let Some(def_sql) = lower_default_expr(def_expr, &col.sql_type, conn)? {
+        if let Some(def_sql) = lower_default_expr(def_expr, &eff_ty, conn)? {
             parts.push(format!("DEFAULT ({def_sql})"));
         }
     } else if col.is_row_start {
         parts.push("DEFAULT (tsql_getutcdate())".into());
     } else if col.is_row_end {
         parts.push("DEFAULT ('9999-12-31 23:59:59.999')".into());
-    } else if matches!(col.sql_type, SqlType::RowVersion) {
+    } else if matches!(eff_ty, SqlType::RowVersion) {
         parts.push("DEFAULT X'0000000000000000'".into());
     }
     if let Some(fk) = &col.references {
@@ -888,7 +893,7 @@ fn build_column_sql_with_scope_named(
         }
     }
 
-    Ok((parts.join(" "), col.sql_type.clone()))
+    Ok((parts.join(" "), eff_ty, eff_nullable))
 }
 
 fn sql_type_to_sqlite_affinity(ty: &SqlType) -> &'static str {
@@ -916,7 +921,8 @@ fn sql_type_to_sqlite_affinity(ty: &SqlType) -> &'static str {
         | SqlType::Geometry
         | SqlType::Geography
         | SqlType::Json
-        | SqlType::Vector(_) => "TEXT",
+        | SqlType::Vector(_)
+        | SqlType::UserDefined(_) => "TEXT",
         SqlType::Null => "TEXT",
     }
 }
@@ -1150,7 +1156,7 @@ pub fn execute_alter_table(conn: &Connection, stmt: &AlterTableStmt) -> Result<(
     for action in &stmt.actions {
         match action {
             AlterTableAction::AddColumn(col) => {
-                let (col_sql, resolved_ty) = build_column_sql_with_scope_named(
+                let (col_sql, resolved_ty, resolved_nullable) = build_column_sql_with_scope_named(
                     col,
                     false,
                     conn,
@@ -1227,7 +1233,7 @@ pub fn execute_alter_table(conn: &Connection, stmt: &AlterTableStmt) -> Result<(
                         resolved_ty.max_length_bytes() as i32,
                         prec,
                         scale,
-                        if col.nullable.unwrap_or(true) { 1 } else { 0 },
+                        if resolved_nullable.unwrap_or(true) { 1 } else { 0 },
                         if col.computed_expr.is_some() { 1 } else { 0 },
                         default_str,
                         collation,
@@ -1288,7 +1294,10 @@ pub fn execute_alter_table(conn: &Connection, stmt: &AlterTableStmt) -> Result<(
                 else {
                     return Err(SqlError::invalid_column(&col.name));
                 };
-                if col.nullable == Some(false) {
+                let (eff_ty, alias_nullable) =
+                    pockettsql_catalog::resolve_sql_type_alias(conn, &col.sql_type)?;
+                let eff_nullable = col.nullable.or(alias_nullable);
+                if eff_nullable == Some(false) {
                     let has_null: i64 = conn
                         .query_row(
                             &format!(
@@ -1304,12 +1313,12 @@ pub fn execute_alter_table(conn: &Connection, stmt: &AlterTableStmt) -> Result<(
                         return Err(SqlError::cannot_insert_null(&col.name, table));
                     }
                 }
-                let (prec, scale) = match col.sql_type {
+                let (prec, scale) = match eff_ty {
                     SqlType::Decimal { precision, scale } => (precision as i32, scale as i32),
                     SqlType::Money => (19, 4),
                     _ => (0, 0),
                 };
-                let is_nullable = match col.nullable {
+                let is_nullable = match eff_nullable {
                     Some(b) => b,
                     None => existing.nullable,
                 };
@@ -1321,9 +1330,9 @@ pub fn execute_alter_table(conn: &Connection, stmt: &AlterTableStmt) -> Result<(
                     WHERE object_id = ?7 AND column_id = ?8
                     "#,
                     params![
-                        col.sql_type.serialize_spec(),
-                        col.sql_type.system_type_id() as i32,
-                        col.sql_type.max_length_bytes() as i32,
+                        eff_ty.serialize_spec(),
+                        eff_ty.system_type_id() as i32,
+                        eff_ty.max_length_bytes() as i32,
                         prec,
                         scale,
                         if is_nullable { 1 } else { 0 },

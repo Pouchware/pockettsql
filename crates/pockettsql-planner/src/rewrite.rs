@@ -285,7 +285,7 @@ fn rewrite_expr_for_derived(
         | Expr::Binary(_)
         | Expr::Var(_)
         | Expr::SysVar(_) => Some(expr.clone()),
-        Expr::Ident(col) => {
+        Expr::Ident(col) | Expr::QuotedIdent(col) => {
             let low = col.to_ascii_lowercase();
             if let Some(mapped) = out_map.get(&low) {
                 Some(mapped.clone())

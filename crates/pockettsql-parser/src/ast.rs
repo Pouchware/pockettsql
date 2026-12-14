@@ -457,6 +457,7 @@ pub struct VarDecl {
 pub struct SetOptionStmt {
     pub option: String,
     pub value: String,
+    pub value_expr: Option<Expr>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -978,6 +979,7 @@ pub enum Expr {
     Var(String),
     SysVar(String),
     Ident(String),
+    QuotedIdent(String),
     CompoundIdent(Vec<String>),
     Unary {
         op: UnaryOp,

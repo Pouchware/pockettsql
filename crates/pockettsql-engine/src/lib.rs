@@ -2627,4 +2627,175 @@ mod tests {
         assert_eq!(rs.rows[0][6], SqlValue::Int(1));
         assert_eq!(rs.rows[0][7], SqlValue::Int(3));
     }
+
+    #[test]
+    fn v061_set_options_and_table_var_rollback_survival() {
+        let inst = Instance::in_memory().unwrap();
+        let eng = Engine::new(inst);
+        let mut sess = eng.open_session("master", "sa").unwrap();
+
+        let first_rs = |outs: Vec<ExecOutput>| -> pockettsql_types::ResultSet {
+            outs.into_iter()
+                .find_map(|o| match o {
+                    ExecOutput::ResultSet(r) => Some(r),
+                    _ => None,
+                })
+                .expect("expected ResultSet")
+        };
+
+        sess.execute_batch("CREATE TABLE dbo.TSetV061 (id INT, note VARCHAR(50));")
+            .unwrap();
+
+        // 1. Default @@OPTIONS, @@DATEFIRST, @@LOCK_TIMEOUT, @@MICROSOFTVERSION
+        let rs_def = first_rs(
+            sess.execute_batch(
+                "SELECT @@OPTIONS, @@DATEFIRST, @@LOCK_TIMEOUT, @@MICROSOFTVERSION, ROWCOUNT_BIG();",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs_def.rows[0][0], SqlValue::Int(5496));
+        assert_eq!(rs_def.rows[0][1], SqlValue::TinyInt(7));
+        assert_eq!(rs_def.rows[0][2], SqlValue::Int(-1));
+        assert_eq!(rs_def.rows[0][3], SqlValue::Int(0x1000_03E8));
+        assert_eq!(rs_def.rows[0][4], SqlValue::BigInt(0));
+
+        // 2. IMPLICIT_TRANSACTIONS
+        sess.execute_batch("SET IMPLICIT_TRANSACTIONS ON;").unwrap();
+        let tc0 = first_rs(sess.execute_batch("SELECT @@TRANCOUNT;").unwrap());
+        assert_eq!(tc0.rows[0][0], SqlValue::Int(0));
+        sess.execute_batch("INSERT INTO dbo.TSetV061 VALUES (1, 'imp');")
+            .unwrap();
+        let tc1 = first_rs(sess.execute_batch("SELECT @@TRANCOUNT;").unwrap());
+        assert_eq!(tc1.rows[0][0], SqlValue::Int(1));
+        sess.execute_batch("ROLLBACK TRAN;").unwrap();
+        let tc2 = first_rs(sess.execute_batch("SELECT @@TRANCOUNT;").unwrap());
+        assert_eq!(tc2.rows[0][0], SqlValue::Int(0));
+        let cnt_after_rb = first_rs(sess.execute_batch("SELECT COUNT(*) FROM dbo.TSetV061;").unwrap());
+        assert_eq!(cnt_after_rb.rows[0][0], SqlValue::Int(0));
+        sess.execute_batch("COMMIT TRAN;").unwrap(); // SELECT FROM above started implicit tx
+        sess.execute_batch("SET IMPLICIT_TRANSACTIONS OFF;")
+            .unwrap();
+
+        // 3. ROWCOUNT limiting SELECT / UPDATE / DELETE + ROWCOUNT_BIG()
+        sess.execute_batch(
+            "INSERT INTO dbo.TSetV061 VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, NULL);",
+        )
+        .unwrap();
+        sess.execute_batch("SET ROWCOUNT 2;").unwrap();
+        let rs_rc = first_rs(
+            sess.execute_batch("SELECT id FROM dbo.TSetV061 ORDER BY id;")
+                .unwrap(),
+        );
+        assert_eq!(rs_rc.rows.len(), 2);
+        let rs_rcbig = first_rs(sess.execute_batch("SELECT ROWCOUNT_BIG();").unwrap());
+        assert_eq!(rs_rcbig.rows[0][0], SqlValue::BigInt(2));
+        sess.execute_batch("UPDATE dbo.TSetV061 SET note = 'upd';")
+            .unwrap();
+        let rs_upd = first_rs(sess.execute_batch("SELECT ROWCOUNT_BIG();").unwrap());
+        assert_eq!(rs_upd.rows[0][0], SqlValue::BigInt(2));
+        sess.execute_batch("SET ROWCOUNT 0;").unwrap();
+
+        // 4. DATEFIRST & DATEFORMAT
+        sess.execute_batch("SET DATEFIRST 1; SET DATEFORMAT dmy;")
+            .unwrap();
+        let rs_dt = first_rs(
+            sess.execute_batch(
+                "SELECT @@DATEFIRST, DATEPART(weekday, '2026-12-14'), CAST('25/12/2026' AS DATE), ISDATE('25/12/2026'), ISDATE('13/25/2026');",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs_dt.rows[0][0], SqlValue::TinyInt(1));
+        assert_eq!(rs_dt.rows[0][1], SqlValue::Int(1));
+        assert_eq!(rs_dt.rows[0][2], SqlValue::Date(chrono::NaiveDate::from_ymd_opt(2026, 12, 25).unwrap()));
+        assert_eq!(rs_dt.rows[0][3], SqlValue::Int(1));
+        assert_eq!(rs_dt.rows[0][4], SqlValue::Int(0));
+        sess.execute_batch("SET DATEFIRST 7; SET DATEFORMAT mdy;")
+            .unwrap();
+
+        // 5. ANSI_NULLS OFF & CONCAT_NULL_YIELDS_NULL OFF & QUOTED_IDENTIFIER OFF
+        sess.execute_batch("INSERT INTO dbo.TSetV061 VALUES (5, NULL);")
+            .unwrap();
+        sess.execute_batch("SET ANSI_NULLS OFF; SET CONCAT_NULL_YIELDS_NULL OFF; SET QUOTED_IDENTIFIER OFF;")
+            .unwrap();
+        let rs_ansi = first_rs(
+            sess.execute_batch(
+                "DECLARE @x VARCHAR(10) = NULL;
+                 SELECT
+                    CASE WHEN NULL = NULL THEN 1 ELSE 0 END,
+                    (SELECT COUNT(*) FROM dbo.TSetV061 WHERE note = NULL),
+                    (SELECT COUNT(*) FROM dbo.TSetV061 WHERE note = @x),
+                    'abc' + NULL,
+                    \"quoted_str\";",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs_ansi.rows[0][0], SqlValue::Int(1));
+        assert_eq!(rs_ansi.rows[0][1], SqlValue::Int(2));
+        assert_eq!(rs_ansi.rows[0][2], SqlValue::Int(2));
+        assert_eq!(rs_ansi.rows[0][3], SqlValue::String("abc".into()));
+        assert_eq!(rs_ansi.rows[0][4], SqlValue::String("quoted_str".into()));
+        sess.execute_batch("SET ANSI_NULLS, QUOTED_IDENTIFIER ON; SET CONCAT_NULL_YIELDS_NULL ON;")
+            .unwrap();
+
+        // 6. ARITHABORT OFF + ANSI_WARNINGS OFF & ARITHIGNORE ON
+        sess.execute_batch("SET ARITHABORT OFF; SET ANSI_WARNINGS OFF;")
+            .unwrap();
+        let rs_div = first_rs(
+            sess.execute_batch(
+                "SELECT 1 / 0, 1.0 / 0.0, CAST(10 AS DECIMAL(10,2)) / 0;",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs_div.rows[0][0], SqlValue::Null);
+        assert_eq!(rs_div.rows[0][1], SqlValue::Null);
+        assert_eq!(rs_div.rows[0][2], SqlValue::Null);
+        sess.execute_batch("SET ARITHABORT ON; SET ANSI_WARNINGS ON;")
+            .unwrap();
+
+        // 7. PARSEONLY, CONTEXT_INFO, LOCK_TIMEOUT
+        sess.execute_batch("SET LOCK_TIMEOUT 2500; SET CONTEXT_INFO 0xDEADBEEF;")
+            .unwrap();
+        let rs_ctx = first_rs(
+            sess.execute_batch("SELECT @@LOCK_TIMEOUT, CONTEXT_INFO();")
+                .unwrap(),
+        );
+        assert_eq!(rs_ctx.rows[0][0], SqlValue::Int(2500));
+        assert_eq!(
+            rs_ctx.rows[0][1],
+            SqlValue::Binary(vec![0xDE, 0xAD, 0xBE, 0xEF])
+        );
+
+        sess.execute_batch("SET PARSEONLY ON;").unwrap();
+        sess.execute_batch("INSERT INTO dbo.TSetV061 VALUES (999, 'skipped');")
+            .unwrap();
+        sess.execute_batch("SET PARSEONLY OFF;").unwrap();
+        let rs_po = first_rs(
+            sess.execute_batch("SELECT COUNT(*) FROM dbo.TSetV061 WHERE id = 999;")
+                .unwrap(),
+        );
+        assert_eq!(rs_po.rows[0][0], SqlValue::Int(0));
+
+        // 8. @table variable rollback survival vs permanent + #temp rollback
+        let rs_tv = first_rs(
+            sess.execute_batch(
+                "DECLARE @tv TABLE (id INT, val VARCHAR(20));
+                 INSERT INTO @tv VALUES (1, 'before');
+                 CREATE TABLE #tmp (id INT);
+                 INSERT INTO #tmp VALUES (1);
+                 BEGIN TRAN;
+                 INSERT INTO dbo.TSetV061 VALUES (888, 'rolled_back');
+                 INSERT INTO #tmp VALUES (2);
+                 INSERT INTO @tv VALUES (2, 'survived');
+                 ROLLBACK TRAN;
+                 SELECT
+                    (SELECT COUNT(*) FROM @tv) AS tv_cnt,
+                    (SELECT COUNT(*) FROM #tmp) AS tmp_cnt,
+                    (SELECT COUNT(*) FROM dbo.TSetV061 WHERE id = 888) AS perm_cnt;",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs_tv.rows[0][0], SqlValue::Int(2));
+        assert_eq!(rs_tv.rows[0][1], SqlValue::Int(1));
+        assert_eq!(rs_tv.rows[0][2], SqlValue::Int(0));
+    }
 }

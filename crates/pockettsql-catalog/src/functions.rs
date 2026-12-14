@@ -22,6 +22,15 @@ pub struct SessionRuntimeInfo {
     pub session_context: HashMap<String, String>,
     pub server_version: SqlServerVersion,
     pub compat_level: i32,
+    pub datefirst: i32,
+    pub dateformat: String,
+    pub arithabort: bool,
+    pub arithignore: bool,
+    pub ansi_warnings: bool,
+    pub context_info: Option<Vec<u8>>,
+    pub last_catch_procedure: Option<String>,
+    pub trigger_nestlevel: i32,
+    pub host_id: String,
 }
 
 impl Default for SessionRuntimeInfo {
@@ -33,6 +42,15 @@ impl Default for SessionRuntimeInfo {
             session_context: HashMap::new(),
             server_version: SqlServerVersion::Sql2022,
             compat_level: 160,
+            datefirst: 7,
+            dateformat: "mdy".into(),
+            arithabort: true,
+            arithignore: false,
+            ansi_warnings: true,
+            context_info: None,
+            last_catch_procedure: None,
+            trigger_nestlevel: 0,
+            host_id: std::process::id().to_string(),
         }
     }
 }
@@ -137,14 +155,16 @@ pub fn register_sqlite_extensions(
         FunctionFlags::SQLITE_UTF8,
         |_ctx| Ok(Utc::now().format("%Y-%m-%d %H:%M:%S%.6f +00:00").to_string()),
     )?;
-    conn.create_scalar_function("tsql_dateadd", 3, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    let rt_dateadd = Arc::clone(&runtime);
+    conn.create_scalar_function("tsql_dateadd", 3, FunctionFlags::SQLITE_UTF8, move |ctx| {
         let part: String = ctx.get(0)?;
         let n: i64 = ctx.get(1)?;
         let dt_val = ctx.get_raw(2);
         if matches!(dt_val, ValueRef::Null) {
             return Ok(Value::Null);
         }
-        let (dt, off, has_off, date_only) = parse_datetime_val(dt_val).ok_or_else(|| {
+        let dfmt = rt_dateadd.read().dateformat.clone();
+        let (dt, off, has_off, date_only) = parse_datetime_val_fmt(dt_val, &dfmt).ok_or_else(|| {
             tsql_udf_err(241, 16, 1, "Conversion failed when converting date and/or time from character string.")
         })?;
         let out = apply_dateadd(&part, n, dt).ok_or_else(|| {
@@ -163,17 +183,19 @@ pub fn register_sqlite_extensions(
             Ok(Value::Text(out.format("%Y-%m-%d %H:%M:%S%.3f").to_string()))
         }
     })?;
-    conn.create_scalar_function("tsql_datediff", 3, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    let rt_datediff = Arc::clone(&runtime);
+    conn.create_scalar_function("tsql_datediff", 3, FunctionFlags::SQLITE_UTF8, move |ctx| {
         let part: String = ctx.get(0)?;
         let v1 = ctx.get_raw(1);
         let v2 = ctx.get_raw(2);
         if matches!(v1, ValueRef::Null) || matches!(v2, ValueRef::Null) {
             return Ok(Value::Null);
         }
-        let (d1, o1, _, _) = parse_datetime_val(v1).ok_or_else(|| {
+        let dfmt = rt_datediff.read().dateformat.clone();
+        let (d1, o1, _, _) = parse_datetime_val_fmt(v1, &dfmt).ok_or_else(|| {
             tsql_udf_err(241, 16, 1, "Conversion failed when converting date and/or time from character string.")
         })?;
-        let (d2, o2, _, _) = parse_datetime_val(v2).ok_or_else(|| {
+        let (d2, o2, _, _) = parse_datetime_val_fmt(v2, &dfmt).ok_or_else(|| {
             tsql_udf_err(241, 16, 1, "Conversion failed when converting date and/or time from character string.")
         })?;
         let u1 = d1 - chrono::Duration::minutes(o1 as i64);
@@ -183,30 +205,43 @@ pub fn register_sqlite_extensions(
         })?;
         Ok(Value::Integer(diff))
     })?;
-    conn.create_scalar_function("tsql_datepart", 2, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    let rt_dp = Arc::clone(&runtime);
+    conn.create_scalar_function("tsql_datepart", 2, FunctionFlags::SQLITE_UTF8, move |ctx| {
         let part: String = ctx.get(0)?;
         let v = ctx.get_raw(1);
         if matches!(v, ValueRef::Null) {
             return Ok(Value::Null);
         }
-        let (dt, off, _, _) = parse_datetime_val(v).ok_or_else(|| {
+        let (datefirst, dfmt) = {
+            let g = rt_dp.read();
+            (g.datefirst, g.dateformat.clone())
+        };
+        let (dt, off, _, _) = parse_datetime_val_fmt(v, &dfmt).ok_or_else(|| {
             tsql_udf_err(241, 16, 1, "Conversion failed when converting date and/or time from character string.")
         })?;
-        if matches!(part.trim().to_ascii_lowercase().as_str(), "tzoffset" | "tz") {
+        let part_low = part.trim().to_ascii_lowercase();
+        if matches!(part_low.as_str(), "tzoffset" | "tz") {
             return Ok(Value::Integer(off as i64));
+        }
+        if matches!(part_low.as_str(), "weekday" | "dw") {
+            let iso = dt.weekday().number_from_monday() as i64;
+            let df = (datefirst.clamp(1, 7)) as i64;
+            return Ok(Value::Integer(((iso - df + 7) % 7) + 1));
         }
         let val = apply_datepart(&part, dt).ok_or_else(|| {
             tsql_udf_err(155, 15, 1, format!("'{part}' is not a recognized datepart option."))
         })?;
         Ok(Value::Integer(val))
     })?;
-    conn.create_scalar_function("tsql_datename", 2, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    let rt_dn = Arc::clone(&runtime);
+    conn.create_scalar_function("tsql_datename", 2, FunctionFlags::SQLITE_UTF8, move |ctx| {
         let part: String = ctx.get(0)?;
         let v = ctx.get_raw(1);
         if matches!(v, ValueRef::Null) {
             return Ok(Value::Null);
         }
-        let (dt, _, _, _) = parse_datetime_val(v).ok_or_else(|| {
+        let dfmt = rt_dn.read().dateformat.clone();
+        let (dt, _, _, _) = parse_datetime_val_fmt(v, &dfmt).ok_or_else(|| {
             tsql_udf_err(241, 16, 1, "Conversion failed when converting date and/or time from character string.")
         })?;
         let val = apply_datename(&part, dt).ok_or_else(|| {
@@ -354,12 +389,14 @@ pub fn register_sqlite_extensions(
             Ok(Value::Text(format!("{}.{}", dt.format("%Y-%m-%d %H:%M:%S"), &frac_str[..width])))
         }
     })?;
-    conn.create_scalar_function("tsql_isdate", 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    let rt_isdate = Arc::clone(&runtime);
+    conn.create_scalar_function("tsql_isdate", 1, FunctionFlags::SQLITE_UTF8, move |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) {
             return Ok(Value::Integer(0));
         }
         let s = value_ref_to_string(ctx.get_raw(0));
-        Ok(Value::Integer(if parse_datetime_any(&s).is_some() { 1 } else { 0 }))
+        let dfmt = rt_isdate.read().dateformat.clone();
+        Ok(Value::Integer(if parse_datetime_with_dateformat(&s, &dfmt).is_some() { 1 } else { 0 }))
     })?;
     conn.create_scalar_function("tsql_isnumeric", 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) {
@@ -1034,7 +1071,8 @@ pub fn register_sqlite_extensions(
         let chosen = if cond { ctx.get_raw(1) } else { ctx.get_raw(2) };
         Ok(Value::from(chosen))
     })?;
-    conn.create_scalar_function("tsql_convert", -1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    let rt_conv = Arc::clone(&runtime);
+    conn.create_scalar_function("tsql_convert", -1, FunctionFlags::SQLITE_UTF8, move |ctx| {
         if ctx.len() < 2 {
             return Err(rusqlite::Error::UserFunctionError("tsql_convert requires >= 2 args".into()));
         }
@@ -1049,7 +1087,8 @@ pub fn register_sqlite_extensions(
         if matches!(val, ValueRef::Null) {
             return Ok(Value::Null);
         }
-        match convert_value_with_style(&target, val, style) {
+        let dfmt = rt_conv.read().dateformat.clone();
+        match convert_value_with_style_fmt(&target, val, style, &dfmt) {
             Ok(v) => Ok(v),
             Err(_) if is_try => Ok(Value::Null),
             Err(e) => Err(rusqlite::Error::UserFunctionError(e.into())),
@@ -1066,8 +1105,20 @@ pub fn register_sqlite_extensions(
     conn.create_scalar_function("tsql_dec_mul", 2, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
         dec_bin_op(ctx.get_raw(0), ctx.get_raw(1), |a, b| a.checked_mul(b))
     })?;
-    conn.create_scalar_function("tsql_dec_div", 2, FunctionFlags::SQLITE_UTF8, |ctx| {
-        dec_bin_op(ctx.get_raw(0), ctx.get_raw(1), |a, b| a.checked_div(b))
+    let rt_ddiv = Arc::clone(&runtime);
+    conn.create_scalar_function("tsql_dec_div", 2, FunctionFlags::SQLITE_UTF8, move |ctx| {
+        let v1 = ctx.get_raw(0);
+        let v2 = ctx.get_raw(1);
+        if matches!(v1, ValueRef::Null) || matches!(v2, ValueRef::Null) {
+            return Ok(Value::Null);
+        }
+        let g = rt_ddiv.read();
+        let suppress = g.arithignore || (!g.arithabort && !g.ansi_warnings);
+        drop(g);
+        if suppress && let Ok(d2) = value_ref_to_decimal(v2) && d2.unscaled == 0 {
+            return Ok(Value::Null);
+        }
+        dec_bin_op(v1, v2, |a, b| a.checked_div(b))
     })?;
     conn.create_scalar_function("tsql_dec_neg", 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
         let v = ctx.get_raw(0);
@@ -1094,13 +1145,18 @@ pub fn register_sqlite_extensions(
         Ok(Value::Integer(ord))
     })?;
 
-    conn.create_scalar_function("tsql_imod", 2, FunctionFlags::SQLITE_UTF8, |ctx| {
+    let rt_imod = Arc::clone(&runtime);
+    conn.create_scalar_function("tsql_imod", 2, FunctionFlags::SQLITE_UTF8, move |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
             return Ok(Value::Null);
         }
         let a: i64 = ctx.get(0)?;
         let b: i64 = ctx.get(1)?;
         if b == 0 {
+            let g = rt_imod.read();
+            if g.arithignore || (!g.arithabort && !g.ansi_warnings) {
+                return Ok(Value::Null);
+            }
             return Err(tsql_udf_err(8134, 16, 1, "Divide by zero error encountered."));
         }
         Ok(Value::Integer(a % b))
@@ -1172,14 +1228,31 @@ pub fn register_sqlite_extensions(
         Ok(Value::Null)
     })?;
 
+    let rt_ci = Arc::clone(&runtime);
+    conn.create_scalar_function("tsql_context_info", 0, FunctionFlags::SQLITE_UTF8, move |_ctx| {
+        match &rt_ci.read().context_info {
+            Some(bytes) => Ok(Value::Blob(bytes.clone())),
+            None => Ok(Value::Null),
+        }
+    })?;
+    let rt_hid = Arc::clone(&runtime);
+    conn.create_scalar_function("tsql_host_id", 0, FunctionFlags::SQLITE_UTF8, move |_ctx| {
+        Ok(Value::Text(rt_hid.read().host_id.clone()))
+    })?;
+
     // 9. Exact integer division guard (omits DETERMINISTIC so SQLite doesn't hoist div-by-zero out of CASE/IIF)
-    conn.create_scalar_function("tsql_idiv", 2, FunctionFlags::SQLITE_UTF8, |ctx| {
+    let rt_idiv = Arc::clone(&runtime);
+    conn.create_scalar_function("tsql_idiv", 2, FunctionFlags::SQLITE_UTF8, move |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
             return Ok(Value::Null);
         }
         let a: i64 = ctx.get(0)?;
         let b: i64 = ctx.get(1)?;
         if b == 0 {
+            let g = rt_idiv.read();
+            if g.arithignore || (!g.arithabort && !g.ansi_warnings) {
+                return Ok(Value::Null);
+            }
             return Err(rusqlite::Error::UserFunctionError("TSQL_ERR_8134:Divide by zero error encountered.".into()));
         }
         Ok(Value::Integer(a / b))
@@ -2741,7 +2814,12 @@ where
     Ok(Value::Text(res.to_string()))
 }
 
-fn convert_value_with_style(target: &str, val: ValueRef<'_>, style: i64) -> Result<Value, String> {
+fn convert_value_with_style_fmt(
+    target: &str,
+    val: ValueRef<'_>,
+    style: i64,
+    dateformat: &str,
+) -> Result<Value, String> {
     let upper = target.trim().to_ascii_uppercase();
     let base = upper.split('(').next().unwrap_or(&upper).trim();
     if matches!(base, "NVARCHAR" | "VARCHAR" | "NCHAR" | "CHAR") && style != 0 {
@@ -3006,7 +3084,7 @@ fn convert_value_with_style(target: &str, val: ValueRef<'_>, style: i64) -> Resu
             {
                 return Ok(Value::Text("1900-01-01".into()));
             }
-            let (dt, _, _, _) = parse_datetime_val_with_style(val, style).ok_or_else(|| {
+            let (dt, _, _, _) = parse_datetime_val_with_style_fmt(val, style, dateformat).ok_or_else(|| {
                 "TSQL_ERR_241_16_1:Conversion failed when converting date and/or time from character string."
                     .to_string()
             })?;
@@ -3026,7 +3104,7 @@ fn convert_value_with_style(target: &str, val: ValueRef<'_>, style: i64) -> Resu
                     "00:00:00.000".into()
                 }));
             }
-            let (dt, _, _, _) = parse_datetime_val_with_style(val, style).ok_or_else(|| {
+            let (dt, _, _, _) = parse_datetime_val_with_style_fmt(val, style, dateformat).ok_or_else(|| {
                 "TSQL_ERR_241_16_1:Conversion failed when converting date and/or time from character string."
                     .to_string()
             })?;
@@ -3049,7 +3127,7 @@ fn convert_value_with_style(target: &str, val: ValueRef<'_>, style: i64) -> Resu
                     .and_hms_opt(0, 0, 0)
                     .unwrap()
             } else {
-                parse_datetime_val_with_style(val, style)
+                parse_datetime_val_with_style_fmt(val, style, dateformat)
                     .ok_or_else(|| {
                         "TSQL_ERR_241_16_1:Conversion failed when converting date and/or time from character string."
                             .to_string()
@@ -3072,7 +3150,7 @@ fn convert_value_with_style(target: &str, val: ValueRef<'_>, style: i64) -> Resu
             {
                 return Ok(Value::Text("1900-01-01 00:00:00.000 +00:00".into()));
             }
-            let (dt, off, _, _) = parse_datetime_val_with_style(val, style).ok_or_else(|| {
+            let (dt, off, _, _) = parse_datetime_val_with_style_fmt(val, style, dateformat).ok_or_else(|| {
                 "TSQL_ERR_241_16_1:Conversion failed when converting date and/or time from character string."
                     .to_string()
             })?;
@@ -3218,7 +3296,111 @@ pub fn parse_datetime_any(s: &str) -> Option<NaiveDateTime> {
     None
 }
 
-fn parse_datetime_val_with_style(v: ValueRef<'_>, style: i64) -> Option<(NaiveDateTime, i16, bool, bool)> {
+pub fn parse_datetime_with_dateformat(s: &str, dateformat: &str) -> Option<NaiveDateTime> {
+    let t = s.trim();
+    if let Some(dt) = parse_datetime_plain_with_df(t, dateformat) {
+        return Some(dt);
+    }
+    if let Some(prefix) = t.strip_suffix('Z').or_else(|| t.strip_suffix('z')) {
+        return parse_datetime_plain_with_df(prefix.trim(), dateformat);
+    }
+    if t.len() >= 6 {
+        let split_at = t.len() - 6;
+        let b = t.as_bytes();
+        if (b[split_at] == b'+' || b[split_at] == b'-')
+            && b[split_at + 3] == b':'
+            && b[split_at + 1..split_at + 3].iter().all(u8::is_ascii_digit)
+            && b[split_at + 4..split_at + 6].iter().all(u8::is_ascii_digit)
+        {
+            return parse_datetime_plain_with_df(t[..split_at].trim(), dateformat);
+        }
+    }
+    None
+}
+
+fn parse_datetime_plain_with_df(t: &str, dateformat: &str) -> Option<NaiveDateTime> {
+    let df_fmts: &[&str] = match dateformat.to_ascii_lowercase().as_str() {
+        "dmy" => &[
+            "%d/%m/%Y %H:%M:%S%.f",
+            "%d/%m/%Y %H:%M:%S",
+            "%d-%m-%Y %H:%M:%S%.f",
+            "%d-%m-%Y %H:%M:%S",
+            "%d.%m.%Y %H:%M:%S%.f",
+            "%d.%m.%Y %H:%M:%S",
+            "%d/%m/%Y",
+            "%d-%m-%Y",
+            "%d.%m.%Y",
+            "%d/%m/%y",
+            "%d-%m-%y",
+        ],
+        "ymd" => &[
+            "%Y/%m/%d %H:%M:%S%.f",
+            "%Y/%m/%d %H:%M:%S",
+            "%Y-%m-%d %H:%M:%S%.f",
+            "%Y-%m-%d %H:%M:%S",
+            "%Y.%m.%d %H:%M:%S%.f",
+            "%Y.%m.%d %H:%M:%S",
+            "%Y/%m/%d",
+            "%Y-%m-%d",
+            "%Y.%m.%d",
+        ],
+        "ydm" => &[
+            "%Y/%d/%m %H:%M:%S%.f",
+            "%Y/%d/%m %H:%M:%S",
+            "%Y-%d-%m %H:%M:%S%.f",
+            "%Y-%d-%m %H:%M:%S",
+            "%Y.%d.%m %H:%M:%S%.f",
+            "%Y.%d.%m %H:%M:%S",
+            "%Y/%d/%m",
+            "%Y-%d-%m",
+            "%Y.%d.%m",
+        ],
+        "myd" => &[
+            "%m/%Y/%d %H:%M:%S%.f",
+            "%m/%Y/%d %H:%M:%S",
+            "%m-%Y-%d %H:%M:%S%.f",
+            "%m-%Y-%d %H:%M:%S",
+            "%m/%Y/%d",
+            "%m-%Y-%d",
+        ],
+        "dym" => &[
+            "%d/%Y/%m %H:%M:%S%.f",
+            "%d/%Y/%m %H:%M:%S",
+            "%d-%Y-%m %H:%M:%S%.f",
+            "%d-%Y-%m %H:%M:%S",
+            "%d/%Y/%m",
+            "%d-%Y-%m",
+        ],
+        _ => &[
+            "%m/%d/%Y %H:%M:%S%.f",
+            "%m/%d/%Y %H:%M:%S",
+            "%m-%d-%Y %H:%M:%S%.f",
+            "%m-%d-%Y %H:%M:%S",
+            "%m.%d.%Y %H:%M:%S%.f",
+            "%m.%d.%Y %H:%M:%S",
+            "%m/%d/%Y",
+            "%m-%d-%Y",
+            "%m.%d.%Y",
+            "%m/%d/%y",
+            "%m-%d-%y",
+        ],
+    };
+    for fmt in df_fmts {
+        if let Ok(dt) = NaiveDateTime::parse_from_str(t, fmt) {
+            return Some(dt);
+        }
+        if let Ok(d) = NaiveDate::parse_from_str(t, fmt) {
+            return d.and_hms_opt(0, 0, 0);
+        }
+    }
+    parse_datetime_plain(t)
+}
+
+fn parse_datetime_val_with_style_fmt(
+    v: ValueRef<'_>,
+    style: i64,
+    dateformat: &str,
+) -> Option<(NaiveDateTime, i16, bool, bool)> {
     if style != 0 && matches!(v, ValueRef::Text(_)) {
         let s = value_ref_to_string(v);
         let st = s.trim();
@@ -3258,10 +3440,14 @@ fn parse_datetime_val_with_style(v: ValueRef<'_>, style: i64) -> Option<(NaiveDa
             }
         }
     }
-    parse_datetime_val(v)
+    parse_datetime_val_fmt(v, dateformat)
 }
 
 fn parse_datetime_val(v: ValueRef<'_>) -> Option<(NaiveDateTime, i16, bool, bool)> {
+    parse_datetime_val_fmt(v, "mdy")
+}
+
+fn parse_datetime_val_fmt(v: ValueRef<'_>, dateformat: &str) -> Option<(NaiveDateTime, i16, bool, bool)> {
     let epoch_1900 = NaiveDate::from_ymd_opt(1900, 1, 1)?.and_hms_opt(0, 0, 0)?;
     match v {
         ValueRef::Integer(days) => {
@@ -3285,6 +3471,9 @@ fn parse_datetime_val(v: ValueRef<'_>) -> Option<(NaiveDateTime, i16, bool, bool
                     && b[b.len() - 5..b.len() - 3].iter().all(u8::is_ascii_digit)
                     && b[b.len() - 2..].iter().all(u8::is_ascii_digit));
             let date_only = !st.contains(':');
+            if !has_off && let Some(dt) = parse_datetime_with_dateformat(st, dateformat) {
+                return Some((dt, 0, false, date_only));
+            }
             let (dt, off) = crate::tz::parse_datetimeoffset_any(st)?;
             Some((dt, off, has_off, date_only))
         }

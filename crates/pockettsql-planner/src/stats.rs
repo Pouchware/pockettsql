@@ -656,7 +656,7 @@ pub fn eval_const_to_key(expr: &Expr, vars: &dyn SessionVarsView, ci_as: bool) -
 /// Extracts `(table_qualifier_opt, column_name)` if `expr` is a plain column reference.
 pub fn extract_col_ref(expr: &Expr) -> Option<(Option<String>, String)> {
     match expr {
-        Expr::Ident(col) => Some((None, col.clone())),
+        Expr::Ident(col) | Expr::QuotedIdent(col) => Some((None, col.clone())),
         Expr::CompoundIdent(parts) if parts.len() == 2 => {
             Some((Some(parts[0].clone()), parts[1].clone()))
         }

@@ -2444,4 +2444,39 @@ mod tests {
         assert_eq!(dmv_rs.rows[0][4], SqlValue::Int(1));
         assert_eq!(dmv_rs.rows[0][5], SqlValue::Int(0));
     }
+
+    #[test]
+    fn v058_convert_date_styles_104_103_105_101_112() {
+        let inst = Instance::in_memory().unwrap();
+        let eng = Engine::new(inst);
+        let mut sess = eng.open_session("master", "sa").unwrap();
+
+        let first_rs = |outs: Vec<ExecOutput>| -> pockettsql_types::ResultSet {
+            outs.into_iter()
+                .find_map(|o| match o {
+                    ExecOutput::ResultSet(r) => Some(r),
+                    _ => None,
+                })
+                .expect("expected ResultSet")
+        };
+
+        let rs = first_rs(
+            sess.execute_batch(
+                "SELECT
+                    CONVERT(DATE, '14.04.2026', 104) AS d104,
+                    CONVERT(DATETIME, '14.04.2026 15:30:00', 104) AS dt104,
+                    CONVERT(DATE, '14/04/2026', 103) AS d103,
+                    CONVERT(DATE, '14-04-2026', 105) AS d105,
+                    CONVERT(DATE, '04/14/2026', 101) AS d101,
+                    CONVERT(DATE, '20260414', 112) AS d112;",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs.rows[0][0].to_display_string(), "2026-04-14");
+        assert!(rs.rows[0][1].to_display_string().starts_with("2026-04-14 15:30:00"));
+        assert_eq!(rs.rows[0][2].to_display_string(), "2026-04-14");
+        assert_eq!(rs.rows[0][3].to_display_string(), "2026-04-14");
+        assert_eq!(rs.rows[0][4].to_display_string(), "2026-04-14");
+        assert_eq!(rs.rows[0][5].to_display_string(), "2026-04-14");
+    }
 }

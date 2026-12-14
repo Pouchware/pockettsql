@@ -3006,7 +3006,7 @@ fn convert_value_with_style(target: &str, val: ValueRef<'_>, style: i64) -> Resu
             {
                 return Ok(Value::Text("1900-01-01".into()));
             }
-            let (dt, _, _, _) = parse_datetime_val(val).ok_or_else(|| {
+            let (dt, _, _, _) = parse_datetime_val_with_style(val, style).ok_or_else(|| {
                 "TSQL_ERR_241_16_1:Conversion failed when converting date and/or time from character string."
                     .to_string()
             })?;
@@ -3026,7 +3026,7 @@ fn convert_value_with_style(target: &str, val: ValueRef<'_>, style: i64) -> Resu
                     "00:00:00.000".into()
                 }));
             }
-            let (dt, _, _, _) = parse_datetime_val(val).ok_or_else(|| {
+            let (dt, _, _, _) = parse_datetime_val_with_style(val, style).ok_or_else(|| {
                 "TSQL_ERR_241_16_1:Conversion failed when converting date and/or time from character string."
                     .to_string()
             })?;
@@ -3049,7 +3049,7 @@ fn convert_value_with_style(target: &str, val: ValueRef<'_>, style: i64) -> Resu
                     .and_hms_opt(0, 0, 0)
                     .unwrap()
             } else {
-                parse_datetime_val(val)
+                parse_datetime_val_with_style(val, style)
                     .ok_or_else(|| {
                         "TSQL_ERR_241_16_1:Conversion failed when converting date and/or time from character string."
                             .to_string()
@@ -3072,7 +3072,7 @@ fn convert_value_with_style(target: &str, val: ValueRef<'_>, style: i64) -> Resu
             {
                 return Ok(Value::Text("1900-01-01 00:00:00.000 +00:00".into()));
             }
-            let (dt, off, _, _) = parse_datetime_val(val).ok_or_else(|| {
+            let (dt, off, _, _) = parse_datetime_val_with_style(val, style).ok_or_else(|| {
                 "TSQL_ERR_241_16_1:Conversion failed when converting date and/or time from character string."
                     .to_string()
             })?;
@@ -3216,6 +3216,49 @@ pub fn parse_datetime_any(s: &str) -> Option<NaiveDateTime> {
         }
     }
     None
+}
+
+fn parse_datetime_val_with_style(v: ValueRef<'_>, style: i64) -> Option<(NaiveDateTime, i16, bool, bool)> {
+    if style != 0 && matches!(v, ValueRef::Text(_)) {
+        let s = value_ref_to_string(v);
+        let st = s.trim();
+        let date_fmts: &[&str] = match style {
+            1 | 101 => &["%m/%d/%Y", "%m/%d/%y"],
+            2 | 102 => &["%Y.%m.%d", "%y.%m.%d"],
+            3 | 103 => &["%d/%m/%Y", "%d/%m/%y"],
+            4 | 104 => &["%d.%m.%Y", "%d.%m.%y"],
+            5 | 105 => &["%d-%m-%Y", "%d-%m-%y"],
+            10 | 110 => &["%m-%d-%Y", "%m-%d-%y"],
+            11 | 111 => &["%Y/%m/%d", "%y/%m/%d"],
+            12 | 112 => &["%Y%m%d", "%y%m%d"],
+            13 | 113 => &["%d %b %Y"],
+            20 | 120 | 21 | 121 => &["%Y-%m-%d"],
+            _ => &[],
+        };
+        let dt_fmts: &[&str] = match style {
+            1 | 101 => &["%m/%d/%Y %H:%M:%S%.f", "%m/%d/%Y %H:%M:%S", "%m/%d/%Y %H:%M"],
+            2 | 102 => &["%Y.%m.%d %H:%M:%S%.f", "%Y.%m.%d %H:%M:%S", "%Y.%m.%d %H:%M"],
+            3 | 103 => &["%d/%m/%Y %H:%M:%S%.f", "%d/%m/%Y %H:%M:%S", "%d/%m/%Y %H:%M"],
+            4 | 104 => &["%d.%m.%Y %H:%M:%S%.f", "%d.%m.%Y %H:%M:%S", "%d.%m.%Y %H:%M"],
+            5 | 105 => &["%d-%m-%Y %H:%M:%S%.f", "%d-%m-%Y %H:%M:%S", "%d-%m-%Y %H:%M"],
+            13 | 113 => &["%d %b %Y %H:%M:%S%.f", "%d %b %Y %H:%M:%S"],
+            20 | 120 | 21 | 121 => &["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%d %H:%M:%S"],
+            _ => &[],
+        };
+        for fmt in dt_fmts {
+            if let Ok(dt) = NaiveDateTime::parse_from_str(st, fmt) {
+                return Some((dt, 0, false, false));
+            }
+        }
+        for fmt in date_fmts {
+            if let Ok(d) = NaiveDate::parse_from_str(st, fmt)
+                && let Some(dt) = d.and_hms_opt(0, 0, 0)
+            {
+                return Some((dt, 0, false, true));
+            }
+        }
+    }
+    parse_datetime_val(v)
 }
 
 fn parse_datetime_val(v: ValueRef<'_>) -> Option<(NaiveDateTime, i16, bool, bool)> {

@@ -154,7 +154,7 @@ pub struct Session {
     next_api_cursor_handle: i32,
     fetch_status: i32,
     proc_id_stack: Vec<i64>,
-    user_stack: Vec<String>,
+    pub(crate) user_stack: Vec<String>,
     metrics: Arc<EngineMetrics>,
     parse_cache: ParseCache,
     local_parse_cache: LocalParseCache,
@@ -212,6 +212,7 @@ pub struct Session {
     last_input_sql: String,
     in_ddl_trigger: bool,
     ddl_trigger_rolled_back: bool,
+    pub(crate) app_role_cookie: Option<(String, Vec<u8>)>,
 }
 
 type TableVarSnapshot = (String, String, Vec<String>, Vec<Vec<rusqlite::types::Value>>);
@@ -600,6 +601,7 @@ impl Session {
             last_input_sql: String::new(),
             in_ddl_trigger: false,
             ddl_trigger_rolled_back: false,
+            app_role_cookie: None,
         };
         sess.attach_scalar_udf_hook();
         Ok(sess)
@@ -1321,12 +1323,16 @@ impl Session {
         self.api_prepared_cursors.clear();
         self.fetch_status = -1;
         self.proc_id_stack.clear();
+        self.user_stack.clear();
+        self.app_role_cookie = None;
         {
             let mut rt = self.runtime.write();
             rt.proc_id = 0;
             rt.cursor_rows = 0;
             rt.cursor_status.clear();
             rt.trigger_stack.clear();
+            rt.open_symmetric_keys.clear();
+            rt.current_user_name = "dbo".into();
         }
         self.language = "us_english".into();
         self.implicit_transactions = false;
@@ -1803,6 +1809,30 @@ impl Session {
         Ok(())
     }
 
+    pub fn save_tx(&mut self, name: &str) -> Result<(), SqlError> {
+        if self.trancount <= 0 {
+            return Err(SqlError::new(
+                628,
+                16,
+                0,
+                "Cannot issue SAVE TRANSACTION when there is no active transaction.",
+            ));
+        }
+        if !self.tx_sqlite_active {
+            self.tx_staged_ops.push(StagedTxOp::Savepoint(name.to_string()));
+        } else {
+            self.conn
+                .execute_batch(&format!("SAVEPOINT \"{}\"", name.replace('"', "\"\"")))
+                .map_err(|e| self.map_sqlite_err(e))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn sync_runtime_user(&self) {
+        let cur = self.current_user_name().to_string();
+        self.runtime.write().current_user_name = cur;
+    }
+
     pub fn rollback_tx(&mut self, savepoint: Option<&str>) -> Result<(), SqlError> {
         if self.trancount <= 0 {
             return Err(SqlError::new(
@@ -2039,6 +2069,7 @@ impl Session {
             Some(11) => "SP_PREPARE".to_string(),
             Some(12) => "SP_EXECUTE".to_string(),
             Some(13) => "SP_PREPEXEC".to_string(),
+            Some(14) => "SP_PREPEXEC".to_string(),
             Some(15) => "SP_UNPREPARE".to_string(),
             _ => call.proc_name.to_ascii_uppercase(),
         };
@@ -2601,6 +2632,7 @@ impl Session {
                         rmt_user.as_deref(),
                         rmt_pw.as_deref(),
                     )?;
+                    let _ = self.instance.sync_connection_servers_cache(&self.conn);
                 }
                 "SP_DROPSERVER" | "DBO.SP_DROPSERVER" | "SYS.SP_DROPSERVER" => {
                     let srv = find_param(&call.params, "server", 0)
@@ -2785,6 +2817,52 @@ impl Session {
                 | "DBO.SP_TESTLINKEDSERVER"
                 | "SYS.SP_TESTLINKEDSERVER" => {
                     self.run_sp_testlinkedserver(&call.params)?;
+                }
+                "SP_SETAPPROLE" | "DBO.SP_SETAPPROLE" | "SYS.SP_SETAPPROLE" => {
+                    self.run_sp_setapprole(&call.params, &mut outputs)?;
+                }
+                "SP_UNSETAPPROLE" | "DBO.SP_UNSETAPPROLE" | "SYS.SP_UNSETAPPROLE" => {
+                    self.run_sp_unsetapprole(&call.params)?;
+                }
+                "SP_DATATYPE_INFO_100"
+                | "DBO.SP_DATATYPE_INFO_100"
+                | "SYS.SP_DATATYPE_INFO_100" => {
+                    self.run_sp_datatype_info_100(&call.params, &mut outputs)?;
+                }
+                "SP_SPECIAL_COLUMNS_100"
+                | "DBO.SP_SPECIAL_COLUMNS_100"
+                | "SYS.SP_SPECIAL_COLUMNS_100" => {
+                    self.run_sp_special_columns_100(&call.params, &mut outputs)?;
+                }
+                "SP_STATISTICS_100" | "DBO.SP_STATISTICS_100" | "SYS.SP_STATISTICS_100" => {
+                    self.run_sp_statistics_100(&call.params, &mut outputs)?;
+                }
+                "SP_COLUMNS_MANAGED" | "DBO.SP_COLUMNS_MANAGED" | "SYS.SP_COLUMNS_MANAGED" => {
+                    self.run_sp_columns_managed(&call.params, &mut outputs)?;
+                }
+                "SP_PROCEDURE_PARAMS_100_MANAGED"
+                | "DBO.SP_PROCEDURE_PARAMS_100_MANAGED"
+                | "SYS.SP_PROCEDURE_PARAMS_100_MANAGED" => {
+                    self.run_sp_procedure_params_100_managed(&call.params, &mut outputs)?;
+                }
+                "SP_ENUM_OLEDB_PROVIDERS"
+                | "DBO.SP_ENUM_OLEDB_PROVIDERS"
+                | "SYS.SP_ENUM_OLEDB_PROVIDERS" => {
+                    self.run_sp_enum_oledb_providers(&mut outputs)?;
+                }
+                "SP_OLEDB_RO_USRNAME"
+                | "DBO.SP_OLEDB_RO_USRNAME"
+                | "SYS.SP_OLEDB_RO_USRNAME" => {
+                    self.run_sp_oledb_ro_usrname(&mut outputs)?;
+                }
+                "XP_INSTANCE_REGREAD"
+                | "DBO.XP_INSTANCE_REGREAD"
+                | "SYS.XP_INSTANCE_REGREAD"
+                | "MASTER.DBO.XP_INSTANCE_REGREAD" => {
+                    self.run_xp_instance_regread(&call.params, &mut outputs)?;
+                }
+                "XP_QV" | "DBO.XP_QV" | "SYS.XP_QV" | "MASTER.DBO.XP_QV" => {
+                    self.run_xp_qv(&mut outputs)?;
                 }
                 _other => {
                     let (schema_opt, proc_name) = split_two_part_name(&call.proc_name);
@@ -3536,6 +3614,96 @@ impl Session {
                 pockettsql_catalog::tde::create_certificate(&self.conn, name, subject)?;
                 Ok(FlowSignal::None)
             }
+            Stmt::CreateSymmetricKey {
+                name,
+                algorithm,
+                encryptor_cert,
+                password,
+            } => {
+                pockettsql_catalog::tde::create_symmetric_key(
+                    &self.conn,
+                    name,
+                    algorithm,
+                    encryptor_cert.as_deref(),
+                    password.as_deref(),
+                )?;
+                Ok(FlowSignal::None)
+            }
+            Stmt::OpenSymmetricKey {
+                name,
+                decryptor_cert,
+                password,
+            } => {
+                let (guid, key) = pockettsql_catalog::tde::open_symmetric_key(
+                    &self.conn,
+                    name,
+                    decryptor_cert.as_deref(),
+                    password.as_deref(),
+                )?;
+                self.runtime.write().open_symmetric_keys.insert(guid, key);
+                Ok(FlowSignal::None)
+            }
+            Stmt::CloseSymmetricKey { name } => {
+                match name {
+                    None => self.runtime.write().open_symmetric_keys.clear(),
+                    Some(kname) => {
+                        let guid_opt: Option<Vec<u8>> = self
+                            .conn
+                            .query_row(
+                                "SELECT key_guid FROM __sys_symmetric_keys WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                                params![kname],
+                                |r| r.get(0),
+                            )
+                            .optional()
+                            .map_err(|e| self.map_sqlite_err(e))?;
+                        if let Some(gv) = guid_opt
+                            && gv.len() == 16
+                        {
+                            let mut g = [0u8; 16];
+                            g.copy_from_slice(&gv);
+                            self.runtime.write().open_symmetric_keys.remove(&g);
+                        }
+                    }
+                }
+                Ok(FlowSignal::None)
+            }
+            Stmt::DropSymmetricKey { name, if_exists } => {
+                let guid_opt: Option<Vec<u8>> = self
+                    .conn
+                    .query_row(
+                        "SELECT key_guid FROM __sys_symmetric_keys WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                        params![name],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| self.map_sqlite_err(e))?;
+                pockettsql_catalog::tde::drop_symmetric_key(&self.conn, name, *if_exists)?;
+                if let Some(gv) = guid_opt
+                    && gv.len() == 16
+                {
+                    let mut g = [0u8; 16];
+                    g.copy_from_slice(&gv);
+                    self.runtime.write().open_symmetric_keys.remove(&g);
+                }
+                Ok(FlowSignal::None)
+            }
+            Stmt::CreateAsymmetricKey {
+                name,
+                algorithm,
+                password,
+            } => {
+                pockettsql_catalog::tde::create_asymmetric_key(
+                    &self.conn,
+                    name,
+                    algorithm,
+                    password.as_deref(),
+                )?;
+                Ok(FlowSignal::None)
+            }
+            Stmt::DropAsymmetricKey { name, if_exists } => {
+                pockettsql_catalog::tde::drop_asymmetric_key(&self.conn, name, *if_exists)?;
+                Ok(FlowSignal::None)
+            }
             Stmt::CreateDatabaseEncryptionKey {
                 algorithm,
                 encryptor_cert,
@@ -3643,6 +3811,12 @@ impl Session {
                 self.prepared.clear();
                 self.attached_dbs.borrow_mut().clear();
                 self.user_stack.clear();
+                self.app_role_cookie = None;
+                {
+                    let mut rt = self.runtime.write();
+                    rt.open_symmetric_keys.clear();
+                    rt.current_user_name = "dbo".into();
+                }
                 self.refresh_db_schema_handle(&canonical);
                 outputs.push(ExecOutput::EnvDbChange {
                     old_db,
@@ -5191,6 +5365,56 @@ impl Session {
                 outputs.push(ExecOutput::RowCount { count: 0, is_select: false });
                 Ok(FlowSignal::None)
             }
+            Stmt::CreateApplicationRole {
+                name,
+                password,
+                default_schema,
+            } => {
+                crate::security::check_security_admin(
+                    &self.conn,
+                    self.current_user_name(),
+                    self.is_current_principal_sysadmin(),
+                )?;
+                crate::security::exec_create_application_role(
+                    &self.conn,
+                    name,
+                    password,
+                    default_schema.as_deref(),
+                )?;
+                outputs.push(ExecOutput::RowCount { count: 0, is_select: false });
+                Ok(FlowSignal::None)
+            }
+            Stmt::AlterApplicationRole {
+                name,
+                new_name,
+                password,
+                default_schema,
+            } => {
+                crate::security::check_security_admin(
+                    &self.conn,
+                    self.current_user_name(),
+                    self.is_current_principal_sysadmin(),
+                )?;
+                crate::security::exec_alter_application_role(
+                    &self.conn,
+                    name,
+                    new_name.as_deref(),
+                    password.as_deref(),
+                    default_schema.as_deref(),
+                )?;
+                outputs.push(ExecOutput::RowCount { count: 0, is_select: false });
+                Ok(FlowSignal::None)
+            }
+            Stmt::DropApplicationRole { name, if_exists } => {
+                crate::security::check_security_admin(
+                    &self.conn,
+                    self.current_user_name(),
+                    self.is_current_principal_sysadmin(),
+                )?;
+                crate::security::exec_drop_application_role(&self.conn, name, *if_exists)?;
+                outputs.push(ExecOutput::RowCount { count: 0, is_select: false });
+                Ok(FlowSignal::None)
+            }
             Stmt::CreateServerRole {
                 name,
                 authorization,
@@ -5283,11 +5507,13 @@ impl Session {
                     ));
                 }
                 self.user_stack.push(user.clone());
+                self.sync_runtime_user();
                 outputs.push(ExecOutput::RowCount { count: 0, is_select: false });
                 Ok(FlowSignal::None)
             }
             Stmt::Revert => {
                 self.user_stack.pop();
+                self.sync_runtime_user();
                 outputs.push(ExecOutput::RowCount { count: 0, is_select: false });
                 Ok(FlowSignal::None)
             }
@@ -6414,13 +6640,7 @@ impl Session {
                 Ok(FlowSignal::None)
             }
             Stmt::SaveTran { name } => {
-                if self.trancount > 0 && !self.tx_sqlite_active {
-                    self.tx_staged_ops.push(StagedTxOp::Savepoint(name.clone()));
-                } else {
-                    self.conn
-                        .execute_batch(&format!("SAVEPOINT \"{name}\""))
-                        .map_err(|e| self.map_sqlite_err(e))?;
-                }
+                self.save_tx(name)?;
                 Ok(FlowSignal::None)
             }
             Stmt::Exec(exec_stmt) => {
@@ -10745,7 +10965,7 @@ impl Session {
 
         trig_res
     }
-    fn current_user_name(&self) -> &str {
+    pub(crate) fn current_user_name(&self) -> &str {
         self.user_stack.last().map(|s| s.as_str()).unwrap_or("dbo")
     }
 
@@ -16888,6 +17108,15 @@ fn is_object_ddl_stmt(stmt: &Stmt) -> bool {
             | Stmt::CreatePartitionScheme { .. }
             | Stmt::DropPartitionScheme { .. }
             | Stmt::AlterPartitionScheme { .. }
+            | Stmt::CreateMasterKey { .. }
+            | Stmt::CreateCertificate { .. }
+            | Stmt::CreateSymmetricKey { .. }
+            | Stmt::DropSymmetricKey { .. }
+            | Stmt::CreateAsymmetricKey { .. }
+            | Stmt::DropAsymmetricKey { .. }
+            | Stmt::CreateApplicationRole { .. }
+            | Stmt::AlterApplicationRole { .. }
+            | Stmt::DropApplicationRole { .. }
     )
 }
 

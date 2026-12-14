@@ -355,6 +355,40 @@ impl<'a> Parser<'a> {
             return Ok(Stmt::Exec(self.parse_exec()?));
         }
         if self.eat_kw("OPEN") {
+            if self.eat_kw("SYMMETRIC") {
+                self.expect_kw("KEY")?;
+                let name = self.parse_identifier()?;
+                self.expect_kw("DECRYPTION")?;
+                self.expect_kw("BY")?;
+                let mut decryptor_cert = None;
+                let mut password = None;
+                if self.eat_kw("CERTIFICATE") {
+                    decryptor_cert = Some(self.parse_identifier()?);
+                    if self.eat_kw("WITH") {
+                        self.expect_kw("PASSWORD")?;
+                        self.expect_tok(&TokenKind::Eq)?;
+                        password = Some(self.parse_ident_or_string()?);
+                    }
+                } else if self.eat_kw("PASSWORD") {
+                    self.expect_tok(&TokenKind::Eq)?;
+                    password = Some(self.parse_ident_or_string()?);
+                } else if self.eat_kw("ASYMMETRIC") || self.eat_kw("SYMMETRIC") {
+                    self.expect_kw("KEY")?;
+                    let _ = self.parse_identifier()?;
+                    if self.eat_kw("WITH") {
+                        self.expect_kw("PASSWORD")?;
+                        self.expect_tok(&TokenKind::Eq)?;
+                        password = Some(self.parse_ident_or_string()?);
+                    }
+                } else {
+                    return Err(self.unexpected());
+                }
+                return Ok(Stmt::OpenSymmetricKey {
+                    name,
+                    decryptor_cert,
+                    password,
+                });
+            }
             let (name, is_global, is_var) = self.parse_cursor_target()?;
             return Ok(Stmt::OpenCursor {
                 name,
@@ -363,6 +397,16 @@ impl<'a> Parser<'a> {
             });
         }
         if self.eat_kw("CLOSE") {
+            if self.eat_kw("SYMMETRIC") {
+                self.expect_kw("KEY")?;
+                let name = self.parse_identifier()?;
+                return Ok(Stmt::CloseSymmetricKey { name: Some(name) });
+            }
+            if self.eat_kw("ALL") {
+                self.expect_kw("SYMMETRIC")?;
+                self.expect_kw("KEYS")?;
+                return Ok(Stmt::CloseSymmetricKey { name: None });
+            }
             let (name, is_global, is_var) = self.parse_cursor_target()?;
             return Ok(Stmt::CloseCursor {
                 name,
@@ -2802,6 +2846,102 @@ impl<'a> Parser<'a> {
             }
             return Ok(Stmt::CreateCertificate { name, subject });
         }
+        if !or_alter && self.eat_kw("SYMMETRIC") {
+            self.expect_kw("KEY")?;
+            let name = self.parse_identifier()?;
+            if self.eat_kw("AUTHORIZATION") {
+                let _ = self.parse_identifier()?;
+            }
+            let mut algorithm = "AES_256".to_string();
+            let mut encryptor_cert = None;
+            let mut password = None;
+            if self.eat_kw("FROM") {
+                let _ = self.eat_kw("PROVIDER");
+                let _ = self.parse_identifier();
+            }
+            if self.eat_kw("WITH") {
+                while !self.is_stmt_end() {
+                    if self.eat_kw("ALGORITHM") {
+                        self.expect_tok(&TokenKind::Eq)?;
+                        algorithm = self.parse_identifier()?;
+                    } else if self.eat_kw("KEY_SOURCE") || self.eat_kw("IDENTITY_VALUE") {
+                        self.expect_tok(&TokenKind::Eq)?;
+                        let _ = self.parse_ident_or_string()?;
+                    } else {
+                        break;
+                    }
+                    let _ = self.eat_tok(&TokenKind::Comma);
+                }
+            }
+            if self.eat_kw("ENCRYPTION") {
+                self.expect_kw("BY")?;
+                loop {
+                    if self.eat_kw("CERTIFICATE") {
+                        encryptor_cert = Some(self.parse_identifier()?);
+                    } else if self.eat_kw("PASSWORD") {
+                        self.expect_tok(&TokenKind::Eq)?;
+                        password = Some(self.parse_ident_or_string()?);
+                    } else if self.eat_kw("ASYMMETRIC") || self.eat_kw("SYMMETRIC") {
+                        self.expect_kw("KEY")?;
+                        let _ = self.parse_identifier()?;
+                    } else {
+                        break;
+                    }
+                    if !self.eat_tok(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+            }
+            return Ok(Stmt::CreateSymmetricKey {
+                name,
+                algorithm,
+                encryptor_cert,
+                password,
+            });
+        }
+        if !or_alter && self.eat_kw("ASYMMETRIC") {
+            self.expect_kw("KEY")?;
+            let name = self.parse_identifier()?;
+            if self.eat_kw("AUTHORIZATION") {
+                let _ = self.parse_identifier()?;
+            }
+            if self.eat_kw("FROM") {
+                if self.eat_kw("FILE") || self.eat_kw("EXECUTABLE") || self.eat_kw("ASSEMBLY") {
+                    let _ = self.eat_kw("FILE");
+                    let _ = self.eat_tok(&TokenKind::Eq);
+                    let _ = self.parse_ident_or_string();
+                } else {
+                    let _ = self.parse_identifier();
+                }
+            }
+            let mut algorithm = "RSA_2048".to_string();
+            let mut password = None;
+            if self.eat_kw("WITH") {
+                while !self.is_stmt_end() {
+                    if self.eat_kw("ALGORITHM") {
+                        self.expect_tok(&TokenKind::Eq)?;
+                        algorithm = self.parse_identifier()?;
+                    } else if self.eat_kw("PROVIDER_KEY_NAME") || self.eat_kw("CREATION_DISPOSITION") {
+                        self.expect_tok(&TokenKind::Eq)?;
+                        let _ = self.parse_ident_or_string()?;
+                    } else {
+                        break;
+                    }
+                    let _ = self.eat_tok(&TokenKind::Comma);
+                }
+            }
+            if self.eat_kw("ENCRYPTION") {
+                self.expect_kw("BY")?;
+                self.expect_kw("PASSWORD")?;
+                self.expect_tok(&TokenKind::Eq)?;
+                password = Some(self.parse_ident_or_string()?);
+            }
+            return Ok(Stmt::CreateAsymmetricKey {
+                name,
+                algorithm,
+                password,
+            });
+        }
         if !or_alter && self.eat_kw("COLUMN") {
             if self.eat_kw("MASTER") {
                 self.expect_kw("KEY")?;
@@ -3190,6 +3330,32 @@ impl<'a> Parser<'a> {
                 }
             }
             return Ok(Stmt::CreateUser { name, login });
+        }
+        if !or_alter && self.eat_kw("APPLICATION") {
+            self.expect_kw("ROLE")?;
+            let name = self.parse_identifier()?;
+            self.expect_kw("WITH")?;
+            let mut password = String::new();
+            let mut default_schema = None;
+            loop {
+                if self.eat_kw("PASSWORD") {
+                    self.expect_tok(&TokenKind::Eq)?;
+                    password = self.parse_ident_or_string()?;
+                } else if self.eat_kw("DEFAULT_SCHEMA") {
+                    self.expect_tok(&TokenKind::Eq)?;
+                    default_schema = Some(self.parse_identifier()?);
+                } else {
+                    return Err(self.unexpected());
+                }
+                if !self.eat_tok(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            return Ok(Stmt::CreateApplicationRole {
+                name,
+                password,
+                default_schema,
+            });
         }
         if !or_alter && self.eat_kw("ROLE") {
             let name = self.parse_identifier()?;
@@ -3847,6 +4013,26 @@ impl<'a> Parser<'a> {
             let if_exists = self.parse_if_exists()?;
             let name = self.parse_identifier()?;
             return Ok(Stmt::DropUser { name, if_exists });
+        }
+        if self.eat_kw("SYMMETRIC") {
+            self.expect_kw("KEY")?;
+            let if_exists = self.parse_if_exists()?;
+            let name = self.parse_identifier()?;
+            let _ = self.eat_kw("REMOVE") && self.eat_kw("PROVIDER") && self.eat_kw("KEY");
+            return Ok(Stmt::DropSymmetricKey { name, if_exists });
+        }
+        if self.eat_kw("ASYMMETRIC") {
+            self.expect_kw("KEY")?;
+            let if_exists = self.parse_if_exists()?;
+            let name = self.parse_identifier()?;
+            let _ = self.eat_kw("REMOVE") && self.eat_kw("PROVIDER") && self.eat_kw("KEY");
+            return Ok(Stmt::DropAsymmetricKey { name, if_exists });
+        }
+        if self.eat_kw("APPLICATION") {
+            self.expect_kw("ROLE")?;
+            let if_exists = self.parse_if_exists()?;
+            let name = self.parse_identifier()?;
+            return Ok(Stmt::DropApplicationRole { name, if_exists });
         }
         if self.eat_kw("ROLE") {
             let if_exists = self.parse_if_exists()?;
@@ -4518,6 +4704,37 @@ impl<'a> Parser<'a> {
                 });
             }
             return Ok(Stmt::NoOp);
+        }
+        if self.eat_kw("APPLICATION") {
+            self.expect_kw("ROLE")?;
+            let name = self.parse_identifier()?;
+            self.expect_kw("WITH")?;
+            let mut new_name = None;
+            let mut password = None;
+            let mut default_schema = None;
+            loop {
+                if self.eat_kw("NAME") {
+                    self.expect_tok(&TokenKind::Eq)?;
+                    new_name = Some(self.parse_identifier()?);
+                } else if self.eat_kw("PASSWORD") {
+                    self.expect_tok(&TokenKind::Eq)?;
+                    password = Some(self.parse_ident_or_string()?);
+                } else if self.eat_kw("DEFAULT_SCHEMA") {
+                    self.expect_tok(&TokenKind::Eq)?;
+                    default_schema = Some(self.parse_identifier()?);
+                } else {
+                    return Err(self.unexpected());
+                }
+                if !self.eat_tok(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            return Ok(Stmt::AlterApplicationRole {
+                name,
+                new_name,
+                password,
+                default_schema,
+            });
         }
         if self.eat_kw("ROLE") {
             let role = self.parse_identifier()?;

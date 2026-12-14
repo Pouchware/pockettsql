@@ -326,6 +326,18 @@ pub fn execute_create_table(conn: &Connection, stmt: &CreateTableStmt) -> Result
             ],
         )
         .map_err(|e| SqlError::internal(e.to_string()))?;
+        if let SqlType::UserDefined(raw_name) = &col.sql_type {
+            let (dom_schema, dom_name) = if let Some((s, n)) = raw_name.split_once('.') {
+                (s.trim(), n.trim())
+            } else {
+                ("dbo", raw_name.trim())
+            };
+            conn.execute(
+                "INSERT OR REPLACE INTO __sys_column_domains (object_id, column_id, domain_schema, domain_name) VALUES (?1, ?2, ?3, ?4)",
+                params![object_id, (idx + 1) as i32, dom_schema, dom_name],
+            )
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        }
     }
 
     let mut next_index_id = 1i32;
@@ -1240,11 +1252,23 @@ pub fn execute_alter_table(conn: &Connection, stmt: &AlterTableStmt) -> Result<(
                         col.masking_function,
                         enc_type,
                         enc_type_desc,
-                        enc_alg,
+                enc_alg,
                         enc_cek_id,
                     ],
                 )
                 .map_err(|e| SqlError::internal(e.to_string()))?;
+                if let SqlType::UserDefined(raw_name) = &col.sql_type {
+                    let (dom_schema, dom_name) = if let Some((s, n)) = raw_name.split_once('.') {
+                        (s.trim(), n.trim())
+                    } else {
+                        ("dbo", raw_name.trim())
+                    };
+                    conn.execute(
+                        "INSERT OR REPLACE INTO __sys_column_domains (object_id, column_id, domain_schema, domain_name) VALUES (?1, ?2, ?3, ?4)",
+                        params![meta.object_id, next_col_id, dom_schema, dom_name],
+                    )
+                    .map_err(|e| SqlError::internal(e.to_string()))?;
+                }
                 if matches!(col.sql_type, SqlType::RowVersion) {
                     create_rowversion_triggers(conn, &meta.physical_name, &col.name)?;
                 }

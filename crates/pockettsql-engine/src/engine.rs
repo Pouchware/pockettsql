@@ -540,6 +540,10 @@ pub(crate) fn stmt_is_ddl_like(stmt: &Stmt) -> bool {
             | Stmt::DropLogin { .. }
             | Stmt::CreateMasterKey { .. }
             | Stmt::CreateCertificate { .. }
+            | Stmt::CreateSymmetricKey { .. }
+            | Stmt::DropSymmetricKey { .. }
+            | Stmt::CreateAsymmetricKey { .. }
+            | Stmt::DropAsymmetricKey { .. }
             | Stmt::CreateDatabaseEncryptionKey { .. }
             | Stmt::DropDatabaseEncryptionKey
             | Stmt::CreateColumnMasterKey { .. }
@@ -580,6 +584,9 @@ pub(crate) fn stmt_is_ddl_like(stmt: &Stmt) -> bool {
             | Stmt::DropSynonym { .. }
             | Stmt::CreateUser { .. }
             | Stmt::DropUser { .. }
+            | Stmt::CreateApplicationRole { .. }
+            | Stmt::AlterApplicationRole { .. }
+            | Stmt::DropApplicationRole { .. }
             | Stmt::CreateRole { .. }
             | Stmt::DropRole { .. }
             | Stmt::AlterRole { .. }

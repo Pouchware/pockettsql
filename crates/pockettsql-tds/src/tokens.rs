@@ -1202,3 +1202,59 @@ pub fn encode_fast_cell_with_max_body(
         }
     }
 }
+
+/// MS-TDS `TABNAME` (`0xA4`) token used in BROWSE mode / keyset cursors.
+pub fn encode_tabname(buf: &mut Vec<u8>, parts: &[&str]) {
+    buf.push(0xA4);
+    let len_pos = buf.len();
+    buf.extend_from_slice(&0_u16.to_le_bytes());
+    let body_start = buf.len();
+    buf.push(parts.len().min(4) as u8);
+    for part in parts.iter().take(4) {
+        write_us_varchar(buf, part);
+    }
+    let len_le = ((buf.len() - body_start) as u16).to_le_bytes();
+    buf[len_pos] = len_le[0];
+    buf[len_pos + 1] = len_le[1];
+}
+
+/// MS-TDS `COLINFO` (`0xA5`) token used alongside `TABNAME`.
+/// Each entry: `(col_num, table_num, status, optional_base_col_name)`.
+pub fn encode_colinfo(buf: &mut Vec<u8>, entries: &[(u8, u8, u8, Option<&str>)]) {
+    buf.push(0xA5);
+    let len_pos = buf.len();
+    buf.extend_from_slice(&0_u16.to_le_bytes());
+    let body_start = buf.len();
+    for &(col_num, table_num, status, base_name) in entries {
+        buf.push(col_num);
+        buf.push(table_num);
+        buf.push(status);
+        if let Some(name) = base_name {
+            write_b_varchar(buf, name);
+        }
+    }
+    let len_le = ((buf.len() - body_start) as u16).to_le_bytes();
+    buf[len_pos] = len_le[0];
+    buf[len_pos + 1] = len_le[1];
+}
+
+#[cfg(test)]
+mod tabname_colinfo_tests {
+    use super::{encode_colinfo, encode_tabname};
+
+    #[test]
+    fn encodes_tabname_and_colinfo_tokens() {
+        let mut buf = Vec::new();
+        encode_tabname(&mut buf, &["dbo", "Users"]);
+        assert_eq!(buf[0], 0xA4);
+        let tlen = u16::from_le_bytes([buf[1], buf[2]]) as usize;
+        assert_eq!(buf.len(), 3 + tlen);
+        assert_eq!(buf[3], 2);
+
+        let start = buf.len();
+        encode_colinfo(&mut buf, &[(1, 1, 0x20, Some("Id")), (2, 1, 0x00, None)]);
+        assert_eq!(buf[start], 0xA5);
+        let clen = u16::from_le_bytes([buf[start + 1], buf[start + 2]]) as usize;
+        assert_eq!(buf.len(), start + 3 + clen);
+    }
+}

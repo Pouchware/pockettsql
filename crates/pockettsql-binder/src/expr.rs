@@ -1885,6 +1885,70 @@ fn lower_function_call(
             sql_type: SqlType::VarBinary(Some(8000)),
             nullable: true,
         },
+        "KEY_GUID" if !arg_sqls.is_empty() => BoundExpr {
+            sql: format!(
+                "(SELECT key_guid FROM __sys_symmetric_keys WHERE name = ({}) COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1)",
+                arg_sqls[0]
+            ),
+            sql_type: SqlType::UniqueIdentifier,
+            nullable: true,
+        },
+        "CERT_ID" if !arg_sqls.is_empty() => BoundExpr {
+            sql: format!(
+                "(SELECT certificate_id FROM __sys_certificates WHERE name = ({}) COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1)",
+                arg_sqls[0]
+            ),
+            sql_type: SqlType::Int,
+            nullable: true,
+        },
+        "ASYMKEY_ID" if !arg_sqls.is_empty() => BoundExpr {
+            sql: format!(
+                "(SELECT asymmetric_key_id FROM __sys_asymmetric_keys WHERE name = ({}) COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1)",
+                arg_sqls[0]
+            ),
+            sql_type: SqlType::Int,
+            nullable: true,
+        },
+        "ENCRYPTBYKEY" if arg_sqls.len() >= 2 => BoundExpr {
+            sql: format!("tsql_encryptbykey({})", arg_sqls.join(", ")),
+            sql_type: SqlType::VarBinary(Some(8000)),
+            nullable: true,
+        },
+        "DECRYPTBYKEY" if !arg_sqls.is_empty() => BoundExpr {
+            sql: format!("tsql_decryptbykey({})", arg_sqls.join(", ")),
+            sql_type: SqlType::VarBinary(Some(8000)),
+            nullable: true,
+        },
+        "SIGNBYCERT" if arg_sqls.len() >= 2 => {
+            let cid = &arg_sqls[0];
+            let data = &arg_sqls[1];
+            let thumb = format!(
+                "(SELECT thumbprint FROM __sys_certificates WHERE certificate_id = ({cid}) LIMIT 1)"
+            );
+            let sql = if arg_sqls.len() >= 3 {
+                format!("tsql_signbycert({thumb}, {cid}, {data}, {})", arg_sqls[2])
+            } else {
+                format!("tsql_signbycert({thumb}, {cid}, {data})")
+            };
+            BoundExpr {
+                sql,
+                sql_type: SqlType::VarBinary(Some(8000)),
+                nullable: true,
+            }
+        }
+        "VERIFYSIGNEDBYCERT" if arg_sqls.len() >= 3 => {
+            let cid = &arg_sqls[0];
+            let data = &arg_sqls[1];
+            let sig = &arg_sqls[2];
+            let thumb = format!(
+                "(SELECT thumbprint FROM __sys_certificates WHERE certificate_id = ({cid}) LIMIT 1)"
+            );
+            BoundExpr {
+                sql: format!("tsql_verifysignedbycert({thumb}, {cid}, {data}, {sig})"),
+                sql_type: SqlType::Int,
+                nullable: true,
+            }
+        }
         "EVENTDATA" => BoundExpr {
             sql: "tsql_eventdata()".into(),
             sql_type: SqlType::Xml,

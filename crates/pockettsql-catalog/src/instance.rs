@@ -23,7 +23,8 @@ use crate::locks::{LockManager, SnapshotManager};
 use crate::replication::{ReplicationHook, WalArchiver};
 use crate::schema::{
     ModuleMeta, SecurityPolicyMeta, TableMeta, TemporalMeta, TriggerMeta, ensure_schema,
-    initialize_db_catalog, initialize_msdb_agent_tables, sync_databases_cache, sync_servers_cache,
+    initialize_db_catalog, initialize_msdb_agent_tables, sync_databases_cache,
+    sync_linked_logins_cache, sync_servers_cache,
 };
 use crate::writer::WriteCoordinator;
 
@@ -1591,7 +1592,12 @@ impl Instance {
             None,
             false,
         )];
-        for srv in self.list_linked_servers()? {
+        let linked = self.list_linked_servers()?;
+        let login_rows: Vec<(i64, i64, bool, Option<String>)> = linked
+            .iter()
+            .map(|srv| (srv.server_id, 0i64, srv.rmt_user.is_none(), srv.rmt_user.clone()))
+            .collect();
+        for srv in linked {
             rows.push((
                 srv.server_id,
                 srv.name,
@@ -1602,7 +1608,8 @@ impl Instance {
                 true,
             ));
         }
-        sync_servers_cache(conn, &rows)
+        sync_servers_cache(conn, &rows)?;
+        sync_linked_logins_cache(conn, &login_rows)
     }
 
     pub fn shard_db_spec(&self, db_name: &str, filegroup: &str) -> Option<(String, PathBuf)> {

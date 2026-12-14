@@ -811,3 +811,427 @@ fn wave3_v073_analytics_2025_xml_tablesample_openrowset_exec_at_udf() {
     assert_eq!(rs_udf.rows[0][0].as_i64().unwrap(), Some(42));
     let _ = std::fs::remove_dir_all(&bulk_dir);
 }
+
+#[test]
+fn wave3_v074_crypto_approle_catalog_sps_and_tds() {
+    let instance = Instance::in_memory().unwrap();
+    let engine = Engine::new(Arc::clone(&instance));
+    let mut sess = engine.open_session("master", "sa").unwrap();
+
+    sess.execute_batch("CREATE DATABASE BfV74; USE BfV74;").unwrap();
+
+    // 1. Symmetric & Asymmetric Keys + Certificates + Crypto UDFs
+    sess.execute_batch(
+        r#"
+        CREATE MASTER KEY ENCRYPTION BY PASSWORD = 'Master!Pwd74';
+        CREATE CERTIFICATE CertV74 WITH SUBJECT = 'Wave74 Signing';
+        CREATE CERTIFICATE CertOther74 WITH SUBJECT = 'Wrong Cert';
+        CREATE SYMMETRIC KEY SymV74 WITH ALGORITHM = AES_256 ENCRYPTION BY CERTIFICATE CertV74;
+        CREATE SYMMETRIC KEY SymPwd74 WITH ALGORITHM = AES_128 ENCRYPTION BY PASSWORD = 'Sym!Pwd74';
+        CREATE ASYMMETRIC KEY AsymV74 WITH ALGORITHM = RSA_2048;
+        "#,
+    )
+    .unwrap();
+
+    let rs_ids = first_rs(
+        sess.execute_batch(
+            "SELECT CERT_ID('CertV74') AS Cid, ASYMKEY_ID('AsymV74') AS Aid, DATALENGTH(KEY_GUID('SymV74')) AS GBytes;",
+        )
+        .unwrap(),
+    );
+    assert!(rs_ids.rows[0][0].as_i64().unwrap().is_some());
+    assert!(rs_ids.rows[0][1].as_i64().unwrap().is_some());
+    assert_eq!(rs_ids.rows[0][2].as_i64().unwrap(), Some(16));
+
+    // Wrong cert fails decrypt with 15466
+    let wrong_cert_err = sess
+        .execute_batch("OPEN SYMMETRIC KEY SymV74 DECRYPTION BY CERTIFICATE CertOther74;")
+        .unwrap_err();
+    assert_eq!(wrong_cert_err.number, 15466);
+
+    // Wrong password fails decrypt with 15466
+    let wrong_pw_err = sess
+        .execute_batch("OPEN SYMMETRIC KEY SymPwd74 DECRYPTION BY PASSWORD = 'Wrong';")
+        .unwrap_err();
+    assert_eq!(wrong_pw_err.number, 15466);
+
+    // Open with right cert & encrypt/decrypt round-trip + AAD check + CLOSE
+    let rs_enc = first_rs(
+        sess.execute_batch(
+            r#"
+            OPEN SYMMETRIC KEY SymV74 DECRYPTION BY CERTIFICATE CertV74;
+            DECLARE @ct VARBINARY(8000) = ENCRYPTBYKEY(KEY_GUID('SymV74'), 'SecretPayload74');
+            DECLARE @ct_aad VARBINARY(8000) = ENCRYPTBYKEY(KEY_GUID('SymV74'), 'AuthPayload74', 1, 'Ctx99');
+            SELECT CONVERT(VARCHAR(100), DECRYPTBYKEY(@ct)) AS Pt1,
+                   CONVERT(VARCHAR(100), DECRYPTBYKEY(@ct_aad, 1, 'Ctx99')) AS PtAadOk,
+                   DECRYPTBYKEY(@ct_aad, 1, 'BadCtx') AS PtAadBad;
+            CLOSE SYMMETRIC KEY SymV74;
+            "#,
+        )
+        .unwrap(),
+    );
+    assert_eq!(rs_enc.rows[0][0].to_display_string(), "SecretPayload74");
+    assert_eq!(rs_enc.rows[0][1].to_display_string(), "AuthPayload74");
+    assert!(rs_enc.rows[0][2].is_null(), "wrong AAD must fail decryption");
+
+    // Re-encrypt & close -> DecryptByKey must return NULL once closed
+    let rs_closed = first_rs(
+        sess.execute_batch(
+            r#"
+            OPEN SYMMETRIC KEY SymPwd74 DECRYPTION BY PASSWORD = 'Sym!Pwd74';
+            DECLARE @b VARBINARY(8000) = ENCRYPTBYKEY(KEY_GUID('SymPwd74'), 'ClosedCheck');
+            CLOSE ALL SYMMETRIC KEYS;
+            SELECT DECRYPTBYKEY(@b) AS AfterClose;
+            "#,
+        )
+        .unwrap(),
+    );
+    assert!(rs_closed.rows[0][0].is_null());
+
+    // SIGNBYCERT + VERIFYSIGNEDBYCERT
+    let rs_sig = first_rs(
+        sess.execute_batch(
+            r#"
+            DECLARE @cid INT = CERT_ID('CertV74');
+            DECLARE @sig VARBINARY(8000) = SIGNBYCERT(@cid, 'SignMe74');
+            SELECT VERIFYSIGNEDBYCERT(@cid, 'SignMe74', @sig) AS ValidSig,
+                   VERIFYSIGNEDBYCERT(@cid, 'Tampered74', @sig) AS BadSig;
+            "#,
+        )
+        .unwrap(),
+    );
+    assert_eq!(rs_sig.rows[0][0].as_i64().unwrap(), Some(1));
+    assert_eq!(rs_sig.rows[0][1].as_i64().unwrap(), Some(0));
+
+    // Check sys.symmetric_keys and sys.asymmetric_keys
+    let rs_sym_view = first_rs(
+        sess.execute_batch("SELECT name, key_length FROM sys.symmetric_keys WHERE name = 'SymV74';")
+            .unwrap(),
+    );
+    assert_eq!(rs_sym_view.rows.len(), 1);
+    assert_eq!(rs_sym_view.rows[0][1].as_i64().unwrap(), Some(256));
+
+    // 2. Application Roles & sp_setapprole / sp_unsetapprole
+    sess.execute_batch(
+        r#"
+        CREATE SCHEMA Sales74;
+        CREATE APPLICATION ROLE AppSales74 WITH PASSWORD = 'Role!Pwd1', DEFAULT_SCHEMA = Sales74;
+        "#,
+    )
+    .unwrap();
+    let dup_role = sess
+        .execute_batch("CREATE APPLICATION ROLE AppSales74 WITH PASSWORD = 'x';")
+        .unwrap_err();
+    assert_eq!(dup_role.number, 15023);
+
+    sess.execute_batch("ALTER APPLICATION ROLE AppSales74 WITH PASSWORD = 'Role!Pwd2';")
+        .unwrap();
+    let bad_pw = sess
+        .execute_batch("EXEC sp_setapprole @rolename = N'AppSales74', @password = N'Role!Pwd1';")
+        .unwrap_err();
+    assert_eq!(bad_pw.number, 15421);
+
+    let rs_app = first_rs(
+        sess.execute_batch(
+            r#"
+            DECLARE @ck VARBINARY(8000);
+            EXEC sp_setapprole @rolename = N'AppSales74', @password = N'Role!Pwd2', @fCreateCookie = 1, @cookie = @ck OUTPUT;
+            DECLARE @active NVARCHAR(128) = USER_NAME();
+            EXEC sp_unsetapprole @cookie = @ck;
+            SELECT @active AS ActiveRole, USER_NAME() AS RevertedUser, DATALENGTH(@ck) AS CookieBytes;
+            "#,
+        )
+        .unwrap(),
+    );
+    assert_eq!(rs_app.rows[0][0].to_display_string(), "AppSales74");
+    assert_eq!(rs_app.rows[0][1].to_display_string(), "dbo");
+    assert_eq!(rs_app.rows[0][2].as_i64().unwrap(), Some(32));
+
+    let bad_cookie = sess
+        .execute_batch("EXEC sp_unsetapprole @cookie = 0x010203;")
+        .unwrap_err();
+    assert_eq!(bad_cookie.number, 15423);
+
+    // 3. Objects to populate all new catalog views & SPs
+    sess.execute_batch(
+        r#"
+        CREATE TYPE dbo.Phone74 FROM VARCHAR(20) NOT NULL;
+        CREATE TABLE dbo.Cat74 (Id INT NOT NULL PRIMARY KEY, Code dbo.Phone74, Loc GEOMETRY);
+        CREATE NONCLUSTERED INDEX IX_Cat74_Code ON dbo.Cat74 (Code);
+        CREATE SPATIAL INDEX SpIdx74 ON dbo.Cat74 (Loc);
+        CREATE SEQUENCE dbo.Seq74 AS BIGINT START WITH 100 INCREMENT BY 5;
+        GO
+        CREATE PROCEDURE dbo.usp_Echo74 @p INT, @o INT OUTPUT AS BEGIN SET @o = @p + 1; END;
+        GO
+        EXEC sp_addlinkedserver @server = N'LS_V74', @srvproduct = N'SQL', @provider = N'SQLNCLI', @datasrc = N'localhost', @catalog = N'BfV74';
+        EXEC sp_addlinkedsrvlogin @rmtsrvname = N'LS_V74', @rmtuser = N'sa', @rmtpassword = N'pw';
+        "#,
+    )
+    .unwrap();
+
+    // Query ALL 37 newly added sys.* / dbo.sys* / INFORMATION_SCHEMA.* views
+    let views = [
+        "INFORMATION_SCHEMA.SEQUENCES",
+        "INFORMATION_SCHEMA.COLUMN_DOMAIN_USAGE",
+        "sys.asymmetric_keys",
+        "sys.credentials",
+        "sys.endpoints",
+        "sys.events",
+        "sys.hash_indexes",
+        "sys.linked_logins",
+        "sys.login_token",
+        "sys.partition_parameters",
+        "sys.plan_guides",
+        "sys.spatial_indexes",
+        "sys.spatial_index_tessellations",
+        "sys.xml_indexes",
+        "sys.syscolumns",
+        "dbo.syscolumns",
+        "sys.sysforeignkeys",
+        "dbo.sysforeignkeys",
+        "sys.sysindexes",
+        "dbo.sysindexes",
+        "sys.systypes",
+        "dbo.systypes",
+        "sys.syscharsets",
+        "dbo.syscharsets",
+        "sys.fulltext_index_columns",
+        "sys.fulltext_languages",
+        "sys.fulltext_stoplists",
+        "sys.numbered_procedures",
+        "sys.user_token",
+        "sys.availability_groups",
+        "sys.availability_replicas",
+        "sys.database_mirroring",
+        "sys.database_recovery_status",
+        "sys.destination_data_spaces",
+        "sys.dm_hadr_cluster",
+        "sys.assembly_modules",
+        "sys.assembly_types",
+        "sys.database_filestream_options",
+        "sys.filetables",
+        "sys.filetable_system_defined_objects",
+        "sys.registered_search_property_lists",
+        "sys.selective_xml_index_paths",
+    ];
+    for v in views {
+        sess.execute_batch(&format!("SELECT TOP 1 * FROM {v};"))
+            .unwrap_or_else(|e| panic!("Catalog view {v} failed: {e}"));
+    }
+
+    let rs_seq = first_rs(
+        sess.execute_batch("SELECT SEQUENCE_NAME FROM INFORMATION_SCHEMA.SEQUENCES WHERE SEQUENCE_NAME = 'Seq74';")
+            .unwrap(),
+    );
+    assert_eq!(rs_seq.rows.len(), 1);
+    let rs_dom = first_rs(
+        sess.execute_batch("SELECT DOMAIN_NAME, COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMN_DOMAIN_USAGE WHERE TABLE_NAME = 'Cat74';")
+            .unwrap(),
+    );
+    assert_eq!(rs_dom.rows[0][0].to_display_string(), "Phone74");
+    let rs_ll = first_rs(
+        sess.execute_batch("SELECT remote_name FROM sys.linked_logins WHERE remote_name = 'sa';")
+            .unwrap(),
+    );
+    assert_eq!(rs_ll.rows.len(), 1);
+
+    // 4. All 9 remaining SPs / XPs
+    assert!(!first_rs(sess.execute_batch("EXEC sp_datatype_info_100;").unwrap()).rows.is_empty());
+    assert!(!first_rs(sess.execute_batch("EXEC sp_special_columns_100 @table_name = N'Cat74';").unwrap()).rows.is_empty());
+    assert!(!first_rs(sess.execute_batch("EXEC sp_statistics_100 @table_name = N'Cat74';").unwrap()).rows.is_empty());
+    let rs_cm = first_rs(
+        sess.execute_batch("EXEC sp_columns_managed @Table = N'Cat74';")
+            .unwrap(),
+    );
+    assert_eq!(rs_cm.rows.len(), 3);
+    let rs_pm = first_rs(
+        sess.execute_batch("EXEC sp_procedure_params_100_managed @procedure_name = N'usp_Echo74';")
+            .unwrap(),
+    );
+    assert_eq!(rs_pm.rows.len(), 2);
+    assert!(!first_rs(sess.execute_batch("EXEC sp_enum_oledb_providers;").unwrap()).rows.is_empty());
+    let rs_ro = first_rs(sess.execute_batch("EXEC sp_oledb_ro_usrname;").unwrap());
+    assert_eq!(rs_ro.rows[0][0].to_display_string(), "N");
+    let rs_ir = first_rs(
+        sess.execute_batch("EXEC master.dbo.xp_instance_regread N'HKEY_LOCAL_MACHINE', N'SOFTWARE\\Microsoft\\MSSQLServer', N'LoginMode';")
+            .unwrap(),
+    );
+    assert_eq!(rs_ir.rows[0][1].as_i64().unwrap(), Some(2));
+    sess.execute_batch("EXEC master.dbo.xp_qv N'2725216466', N'MSSQLSERVER';")
+        .unwrap();
+
+    // 5. ProcId 14 (SP_PREPEXECRPC) + Drop crypto/approle
+    let handle_out = first_rs(
+        sess.execute_rpc(pockettsql_engine::RpcCall {
+            proc_name: String::new(),
+            proc_id: Some(14),
+            params: vec![
+                pockettsql_engine::RpcParam::simple(Some("@handle".into()), SqlValue::Int(0), pockettsql_types::SqlType::Int, true),
+                pockettsql_engine::RpcParam::simple(Some("@params".into()), SqlValue::String("@x INT".into()), pockettsql_types::SqlType::NVarChar(None), false),
+                pockettsql_engine::RpcParam::simple(Some("@stmt".into()), SqlValue::String("SELECT @x * 2 AS Doubled".into()), pockettsql_types::SqlType::NVarChar(None), false),
+                pockettsql_engine::RpcParam::simple(Some("@x".into()), SqlValue::Int(21), pockettsql_types::SqlType::Int, false),
+            ],
+        })
+        .unwrap(),
+    );
+    assert_eq!(handle_out.rows[0][0].as_i64().unwrap(), Some(42));
+
+    sess.execute_batch(
+        r#"
+        DROP SYMMETRIC KEY SymV74;
+        DROP SYMMETRIC KEY SymPwd74;
+        DROP ASYMMETRIC KEY AsymV74;
+        DROP APPLICATION ROLE AppSales74;
+        EXEC sp_droplinkedsrvlogin N'LS_V74', NULL;
+        EXEC sp_dropserver N'LS_V74';
+        "#,
+    )
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wave3_v074_live_tds_wire_tm_savepoint_and_reset() {
+    use pockettsql_server::{ServerOptions, ServerStorage, start_server_with_options};
+    use pockettsql_tds::packet::{PacketType, read_tds_message, write_tds_message};
+    use pockettsql_tds::prelogin::ENCRYPT_NOT_SUP;
+    use pockettsql_tds::{TdsClient, TdsClientConfig, TdsEncryptMode};
+    use std::net::SocketAddr;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpStream;
+
+    let (tds_addr, _h, srv_handle) = start_server_with_options(ServerOptions {
+        addr: "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
+        storage: ServerStorage::Memory,
+        health_port: None,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    let mut cfg = TdsClientConfig::parse(&format!(
+        "Server=127.0.0.1,{};User Id=sa;Password=;Encrypt=Disable",
+        tds_addr.port()
+    ))
+    .unwrap();
+    cfg.encrypt = TdsEncryptMode::Disable;
+    let mut verifier = TdsClient::connect(cfg).await.unwrap();
+    verifier
+        .query("CREATE TABLE dbo.WireSp74 (V INT NOT NULL);")
+        .await
+        .unwrap();
+
+    // Connect raw TDS socket
+    let mut sock = TcpStream::connect(tds_addr).await.unwrap();
+    let prelogin = vec![0x01, 0x00, 0x06, 0x00, 0x01, 0xFF, ENCRYPT_NOT_SUP];
+    write_tds_message(&mut sock, PacketType::PreLogin, 0, 4096, &prelogin)
+        .await
+        .unwrap();
+    let _ = read_tds_message(&mut sock).await.unwrap().unwrap();
+
+    // Login7
+    let mut fixed = vec![0u8; 94];
+    fixed[4..8].copy_from_slice(&0x7400_0004_u32.to_le_bytes());
+    fixed[8..12].copy_from_slice(&4096_u32.to_le_bytes());
+    fixed[25] = 0x02;
+    let mut tail = Vec::new();
+    let mut append = |slot: usize, text: &str| {
+        let off = (94 + tail.len()) as u16;
+        let cch = text.encode_utf16().count() as u16;
+        for u in text.encode_utf16() {
+            tail.extend_from_slice(&u.to_le_bytes());
+        }
+        fixed[slot..slot + 2].copy_from_slice(&off.to_le_bytes());
+        fixed[slot + 2..slot + 4].copy_from_slice(&cch.to_le_bytes());
+    };
+    append(36, "wire-host");
+    append(40, "sa");
+    append(44, "");
+    append(48, "v74-wire");
+    append(68, "master");
+    let total = (94 + tail.len()) as u32;
+    fixed[0..4].copy_from_slice(&total.to_le_bytes());
+    fixed.extend_from_slice(&tail);
+    write_tds_message(&mut sock, PacketType::Login7, 0, 4096, &fixed)
+        .await
+        .unwrap();
+    let _ = read_tds_message(&mut sock).await.unwrap().unwrap();
+
+    let all_headers = || -> Vec<u8> {
+        let mut out = Vec::with_capacity(22);
+        out.extend_from_slice(&22_u32.to_le_bytes());
+        out.extend_from_slice(&18_u32.to_le_bytes());
+        out.extend_from_slice(&2_u16.to_le_bytes());
+        out.extend_from_slice(&0_u64.to_le_bytes());
+        out.extend_from_slice(&1_u32.to_le_bytes());
+        out
+    };
+    let sql_batch = |sql: &str| -> Vec<u8> {
+        let mut out = all_headers();
+        for u in sql.encode_utf16() {
+            out.extend_from_slice(&u.to_le_bytes());
+        }
+        out
+    };
+    let tm_pkt = |req_type: u16, sp_name: Option<&str>| -> Vec<u8> {
+        let mut out = all_headers();
+        out.extend_from_slice(&req_type.to_le_bytes());
+        if let Some(sp) = sp_name {
+            let utf16: Vec<u8> = sp
+                .encode_utf16()
+                .flat_map(|u| u.to_le_bytes())
+                .collect();
+            out.push(utf16.len() as u8);
+            out.extend_from_slice(&utf16);
+        } else {
+            out.push(0);
+        }
+        out
+    };
+
+    // 1. TM_GET_DTC_ADDRESS (0) succeeds cleanly
+    write_tds_message(&mut sock, PacketType::TransactionManager, 0, 4096, &tm_pkt(0, None))
+        .await
+        .unwrap();
+    let (_, _, dtc_resp) = read_tds_message(&mut sock).await.unwrap().unwrap();
+    assert!(!dtc_resp.contains(&0xAA), "TM_GET_DTC_ADDRESS must not emit Error token");
+
+    // 2. TM_BEGIN_XACT (5) -> INSERT 10 -> TM_SAVE_XACT (9, "sp_a") -> INSERT 99 -> TM_ROLLBACK_XACT (8, "sp_a") -> TM_COMMIT_XACT (7)
+    write_tds_message(&mut sock, PacketType::TransactionManager, 0, 4096, &tm_pkt(5, None))
+        .await
+        .unwrap();
+    let _ = read_tds_message(&mut sock).await.unwrap().unwrap();
+
+    write_tds_message(&mut sock, PacketType::SqlBatch, 0, 4096, &sql_batch("INSERT INTO dbo.WireSp74 VALUES (10);"))
+        .await
+        .unwrap();
+    let _ = read_tds_message(&mut sock).await.unwrap().unwrap();
+
+    write_tds_message(&mut sock, PacketType::TransactionManager, 0, 4096, &tm_pkt(9, Some("sp_a")))
+        .await
+        .unwrap();
+    let (_, _, sp_resp) = read_tds_message(&mut sock).await.unwrap().unwrap();
+    assert!(!sp_resp.contains(&0xAA), "TM_SAVE_XACT must succeed");
+
+    write_tds_message(&mut sock, PacketType::SqlBatch, 0, 4096, &sql_batch("INSERT INTO dbo.WireSp74 VALUES (99);"))
+        .await
+        .unwrap();
+    let _ = read_tds_message(&mut sock).await.unwrap().unwrap();
+
+    write_tds_message(&mut sock, PacketType::TransactionManager, 0, 4096, &tm_pkt(8, Some("sp_a")))
+        .await
+        .unwrap();
+    let (_, _, rb_resp) = read_tds_message(&mut sock).await.unwrap().unwrap();
+    assert!(!rb_resp.contains(&0xAA), "TM_ROLLBACK_XACT to savepoint must succeed");
+    assert!(!rb_resp.contains(&0xE3), "savepoint rollback must NOT emit ROLLBACKTXN ENVCHANGE");
+
+    write_tds_message(&mut sock, PacketType::TransactionManager, 0, 4096, &tm_pkt(7, None))
+        .await
+        .unwrap();
+    let _ = read_tds_message(&mut sock).await.unwrap().unwrap();
+
+    let rs = verifier.query("SELECT V FROM dbo.WireSp74 ORDER BY V;").await.unwrap();
+    assert_eq!(rs.rows, vec![vec![SqlValue::Int(10)]]);
+
+    let _ = sock.shutdown().await;
+    srv_handle.abort();
+}

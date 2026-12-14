@@ -53,6 +53,8 @@ pub struct SessionRuntimeInfo {
     pub principals: Arc<RwLock<ServerPrincipalsSnapshot>>,
     pub app_locks: Option<Arc<crate::AppLockRegistry>>,
     pub eventdata_xml: Option<String>,
+    pub open_symmetric_keys: HashMap<[u8; 16], [u8; 32]>,
+    pub current_user_name: String,
 }
 
 #[derive(Debug, Clone)]
@@ -118,6 +120,8 @@ impl Default for SessionRuntimeInfo {
             principals: Arc::new(RwLock::new(ServerPrincipalsSnapshot::default())),
             app_locks: None,
             eventdata_xml: None,
+            open_symmetric_keys: HashMap::new(),
+            current_user_name: "dbo".into(),
         }
     }
 }
@@ -1418,6 +1422,10 @@ pub fn register_sqlite_extensions(
     conn.create_scalar_function("tsql_original_login", 0, FunctionFlags::SQLITE_UTF8, move |_ctx| {
         Ok(rt_login1.read().login_name.clone())
     })?;
+    let rt_user = Arc::clone(&runtime);
+    conn.create_scalar_function("tsql_user_name", 0, FunctionFlags::SQLITE_UTF8, move |_ctx| {
+        Ok(rt_user.read().current_user_name.clone())
+    })?;
     let rt_login2 = Arc::clone(&runtime);
     conn.create_scalar_function("tsql_suser_sname", 0, FunctionFlags::SQLITE_UTF8, move |_ctx| {
         Ok(rt_login2.read().login_name.clone())
@@ -1777,6 +1785,126 @@ pub fn register_sqlite_extensions(
             }
         }
         Ok(Value::Blob(buf))
+    })?;
+    let rt_enc = Arc::clone(&runtime);
+    conn.create_scalar_function("tsql_encryptbykey", -1, FunctionFlags::SQLITE_UTF8, move |ctx| {
+        if ctx.len() < 2 || matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
+            return Ok(Value::Null);
+        }
+        let key_guid: [u8; 16] = match ctx.get_raw(0) {
+            ValueRef::Blob(b) if b.len() == 16 => b.try_into().unwrap(),
+            ValueRef::Text(t) => {
+                let Ok(s) = std::str::from_utf8(t) else { return Ok(Value::Null); };
+                let Ok(u) = Uuid::parse_str(s.trim()) else { return Ok(Value::Null); };
+                *u.as_bytes()
+            }
+            _ => return Ok(Value::Null),
+        };
+        let raw_key = {
+            let g = rt_enc.read();
+            g.open_symmetric_keys.get(&key_guid).copied()
+        };
+        let Some(key_bytes) = raw_key else {
+            return Ok(Value::Null);
+        };
+        let plaintext = match ctx.get_raw(1) {
+            ValueRef::Blob(b) => b.to_vec(),
+            ValueRef::Text(t) => t.to_vec(),
+            other => value_ref_to_string(other).into_bytes(),
+        };
+        let aad: Option<Vec<u8>> = if ctx.len() >= 4
+            && ctx.get::<i64>(2).unwrap_or(0) != 0
+            && !matches!(ctx.get_raw(3), ValueRef::Null)
+        {
+            Some(match ctx.get_raw(3) {
+                ValueRef::Blob(b) => b.to_vec(),
+                ValueRef::Text(t) => t.to_vec(),
+                other => value_ref_to_string(other).into_bytes(),
+            })
+        } else {
+            None
+        };
+        let ct = crate::tde::encrypt_by_sym_key(&key_guid, &key_bytes, &plaintext, aad.as_deref())
+            .map_err(|e| rusqlite::Error::UserFunctionError(e.to_string().into()))?;
+        Ok(Value::Blob(ct))
+    })?;
+    let rt_dec = Arc::clone(&runtime);
+    conn.create_scalar_function("tsql_decryptbykey", -1, FunctionFlags::SQLITE_UTF8, move |ctx| {
+        if ctx.is_empty() || matches!(ctx.get_raw(0), ValueRef::Null) {
+            return Ok(Value::Null);
+        }
+        let ValueRef::Blob(ct) = ctx.get_raw(0) else {
+            return Ok(Value::Null);
+        };
+        let aad: Option<Vec<u8>> = if ctx.len() >= 3
+            && ctx.get::<i64>(1).unwrap_or(0) != 0
+            && !matches!(ctx.get_raw(2), ValueRef::Null)
+        {
+            Some(match ctx.get_raw(2) {
+                ValueRef::Blob(b) => b.to_vec(),
+                ValueRef::Text(t) => t.to_vec(),
+                other => value_ref_to_string(other).into_bytes(),
+            })
+        } else {
+            None
+        };
+        let g = rt_dec.read();
+        match crate::tde::decrypt_by_sym_key(&g.open_symmetric_keys, ct, aad.as_deref()) {
+            Some(pt) => Ok(Value::Blob(pt)),
+            None => Ok(Value::Null),
+        }
+    })?;
+    conn.create_scalar_function("tsql_signbycert", -1, FunctionFlags::SQLITE_UTF8, |ctx| {
+        if ctx.len() < 3
+            || matches!(ctx.get_raw(0), ValueRef::Null)
+            || matches!(ctx.get_raw(1), ValueRef::Null)
+            || matches!(ctx.get_raw(2), ValueRef::Null)
+        {
+            return Ok(Value::Null);
+        }
+        let ValueRef::Blob(thumb) = ctx.get_raw(0) else {
+            return Ok(Value::Null);
+        };
+        let cert_id = ctx.get::<i64>(1).unwrap_or(0);
+        let data = match ctx.get_raw(2) {
+            ValueRef::Blob(b) => b.to_vec(),
+            ValueRef::Text(t) => t.to_vec(),
+            other => value_ref_to_string(other).into_bytes(),
+        };
+        let pwd = if ctx.len() >= 4 && !matches!(ctx.get_raw(3), ValueRef::Null) {
+            Some(value_ref_to_string(ctx.get_raw(3)))
+        } else {
+            None
+        };
+        Ok(Value::Blob(crate::tde::sign_by_cert_mac(
+            thumb,
+            cert_id,
+            &data,
+            pwd.as_deref(),
+        )))
+    })?;
+    conn.create_scalar_function("tsql_verifysignedbycert", 4, FunctionFlags::SQLITE_UTF8, |ctx| {
+        if matches!(ctx.get_raw(0), ValueRef::Null)
+            || matches!(ctx.get_raw(1), ValueRef::Null)
+            || matches!(ctx.get_raw(2), ValueRef::Null)
+            || matches!(ctx.get_raw(3), ValueRef::Null)
+        {
+            return Ok(Value::Null);
+        }
+        let ValueRef::Blob(thumb) = ctx.get_raw(0) else {
+            return Ok(Value::Integer(0));
+        };
+        let cert_id = ctx.get::<i64>(1).unwrap_or(0);
+        let data = match ctx.get_raw(2) {
+            ValueRef::Blob(b) => b.to_vec(),
+            ValueRef::Text(t) => t.to_vec(),
+            other => value_ref_to_string(other).into_bytes(),
+        };
+        let ValueRef::Blob(sig) = ctx.get_raw(3) else {
+            return Ok(Value::Integer(0));
+        };
+        let ok = crate::tde::verify_signed_by_cert_mac(thumb, cert_id, &data, sig);
+        Ok(Value::Integer(if ok { 1 } else { 0 }))
     })?;
     let rt_txid = Arc::clone(&runtime);
     conn.create_scalar_function("tsql_current_transaction_id", 0, FunctionFlags::SQLITE_UTF8, move |_ctx| {

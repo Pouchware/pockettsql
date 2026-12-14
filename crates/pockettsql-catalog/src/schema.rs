@@ -512,6 +512,55 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
             create_date TEXT NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS __sys_symmetric_keys (
+            symmetric_key_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL UNIQUE COLLATE SQL_Latin1_General_CP1_CI_AS,
+            key_guid BLOB NOT NULL,
+            key_algorithm TEXT NOT NULL,
+            key_length INTEGER NOT NULL,
+            encryptor_cert TEXT NULL,
+            key_material BLOB NOT NULL,
+            create_date TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS __sys_asymmetric_keys (
+            asymmetric_key_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL UNIQUE COLLATE SQL_Latin1_General_CP1_CI_AS,
+            key_algorithm TEXT NOT NULL,
+            key_length INTEGER NOT NULL,
+            algorithm_desc TEXT NOT NULL,
+            thumbprint BLOB NOT NULL,
+            public_key BLOB NOT NULL,
+            private_key BLOB NOT NULL,
+            pvt_key_encryption_type TEXT NOT NULL,
+            create_date TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS __sys_app_roles (
+            principal_id INTEGER PRIMARY KEY,
+            name TEXT NOT NULL UNIQUE COLLATE SQL_Latin1_General_CP1_CI_AS,
+            password_hash TEXT NOT NULL,
+            default_schema_name TEXT NULL,
+            create_date TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS __sys_linked_logins_cache (
+            server_id INTEGER NOT NULL,
+            local_principal_id INTEGER NOT NULL DEFAULT 0,
+            uses_self_credential INTEGER NOT NULL DEFAULT 0,
+            remote_name TEXT NULL,
+            modify_date TEXT NULL,
+            PRIMARY KEY (server_id, local_principal_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS __sys_column_domains (
+            object_id INTEGER NOT NULL,
+            column_id INTEGER NOT NULL,
+            domain_schema TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
+            domain_name TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
+            PRIMARY KEY (object_id, column_id)
+        );
+
         CREATE TABLE IF NOT EXISTS __sys_tde_keys (
             database_id INTEGER PRIMARY KEY,
             database_name TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
@@ -1735,8 +1784,11 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
 
         DROP VIEW IF EXISTS __view_sys_symmetric_keys;
         CREATE VIEW __view_sys_symmetric_keys AS
-        SELECT id AS symmetric_key_id, '##MS_DatabaseMasterKey##' AS name, 256 AS key_length, 'AES_256' AS key_algorithm, create_date
-        FROM __sys_master_keys;
+        SELECT id AS symmetric_key_id, '##MS_DatabaseMasterKey##' AS name, 256 AS key_length, 'AES_256' AS key_algorithm, create_date, X'00000000000000000000000000000000' AS key_guid, 'AES_256' AS algorithm_desc
+        FROM __sys_master_keys
+        UNION ALL
+        SELECT symmetric_key_id + 100 AS symmetric_key_id, name, key_length, key_algorithm, create_date, key_guid, key_algorithm AS algorithm_desc
+        FROM __sys_symmetric_keys;
 
         DROP VIEW IF EXISTS __view_sys_column_master_keys;
         CREATE VIEW __view_sys_column_master_keys AS
@@ -2006,6 +2058,283 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
                ('CK_' || DOMAIN_NAME) AS CONSTRAINT_NAME,
                DOMAIN_CATALOG, DOMAIN_SCHEMA, DOMAIN_NAME, 'NO' AS IS_DEFERRABLE, 'NO' AS INITIALLY_DEFERRED
         FROM __view_info_domains WHERE 0 = 1;
+
+        DROP VIEW IF EXISTS __view_info_sequences;
+        CREATE VIEW __view_info_sequences AS
+        SELECT
+            tsql_db_name() AS SEQUENCE_CATALOG,
+            s.name AS SEQUENCE_SCHEMA,
+            seq.name AS SEQUENCE_NAME,
+            'bigint' AS DATA_TYPE,
+            19 AS NUMERIC_PRECISION,
+            10 AS NUMERIC_PRECISION_RADIX,
+            0 AS NUMERIC_SCALE,
+            CAST(seq.current_value AS TEXT) AS START_VALUE,
+            CAST(seq.min_value AS TEXT) AS MINIMUM_VALUE,
+            CAST(seq.max_value AS TEXT) AS MAXIMUM_VALUE,
+            CAST(seq.increment_by AS TEXT) AS INCREMENT,
+            seq.is_cycling AS CYCLE_OPTION
+        FROM __sys_sequences seq
+        JOIN __sys_schemas s ON s.schema_id = seq.schema_id;
+
+        DROP VIEW IF EXISTS __view_info_column_domain_usage;
+        CREATE VIEW __view_info_column_domain_usage AS
+        SELECT
+            tsql_db_name() AS DOMAIN_CATALOG,
+            cd.domain_schema AS DOMAIN_SCHEMA,
+            cd.domain_name AS DOMAIN_NAME,
+            tsql_db_name() AS TABLE_CATALOG,
+            st.name AS TABLE_SCHEMA,
+            t.name AS TABLE_NAME,
+            c.name AS COLUMN_NAME
+        FROM __sys_column_domains cd
+        JOIN __sys_columns c ON c.object_id = cd.object_id AND c.column_id = cd.column_id
+        JOIN __sys_tables t ON t.object_id = cd.object_id
+        JOIN __sys_schemas st ON st.schema_id = t.schema_id;
+
+        DROP VIEW IF EXISTS __view_sys_asymmetric_keys;
+        CREATE VIEW __view_sys_asymmetric_keys AS
+        SELECT
+            name,
+            1 AS principal_id,
+            asymmetric_key_id,
+            pvt_key_encryption_type,
+            CASE WHEN pvt_key_encryption_type = 'PW' THEN 'ENCRYPTED_BY_PASSWORD' ELSE 'ENCRYPTED_BY_MASTER_KEY' END AS pvt_key_encryption_type_desc,
+            thumbprint,
+            key_algorithm AS algorithm,
+            algorithm_desc,
+            key_length,
+            public_key,
+            create_date
+        FROM __sys_asymmetric_keys;
+
+        DROP VIEW IF EXISTS __view_sys_credentials;
+        CREATE VIEW __view_sys_credentials AS
+        SELECT 0 AS credential_id, '' AS name, '' AS credential_identity,
+               CAST(NULL AS TEXT) AS create_date, CAST(NULL AS TEXT) AS modify_date,
+               CAST(NULL AS TEXT) AS target_type, CAST(NULL AS INTEGER) AS target_id
+        WHERE 0 = 1;
+
+        DROP VIEW IF EXISTS __view_sys_endpoints;
+        CREATE VIEW __view_sys_endpoints AS
+        SELECT 'TSQL Default TCP' AS name, 4 AS endpoint_id, 1 AS principal_id,
+               2 AS protocol, 'TCP' AS protocol_desc,
+               2 AS type, 'TSQL' AS type_desc,
+               0 AS state, 'STARTED' AS state_desc, 0 AS is_admin_endpoint;
+
+        DROP VIEW IF EXISTS __view_sys_events;
+        CREATE VIEW __view_sys_events AS
+        SELECT object_id, 1 AS type, parent_class_desc AS type_desc,
+               1 AS is_trigger_event, CAST(NULL AS INTEGER) AS event_group_type,
+               CAST(NULL AS TEXT) AS event_group_type_desc
+        FROM __view_sys_triggers;
+
+        DROP VIEW IF EXISTS __view_sys_hash_indexes;
+        CREATE VIEW __view_sys_hash_indexes AS
+        SELECT object_id, name, index_id, 7 AS type, 'NONCLUSTERED HASH' AS type_desc,
+               is_unique, 1 AS data_space_id, 0 AS ignore_dup_key,
+               is_primary_key, is_unique_constraint, 0 AS fill_factor,
+               0 AS is_padded, is_disabled, 1024 AS bucket_count
+        FROM __sys_indexes WHERE 0 = 1;
+
+        DROP VIEW IF EXISTS __view_sys_linked_logins;
+        CREATE VIEW __view_sys_linked_logins AS
+        SELECT server_id, local_principal_id, uses_self_credential, remote_name, modify_date
+        FROM __sys_linked_logins_cache;
+
+        DROP VIEW IF EXISTS __view_sys_login_token;
+        CREATE VIEW __view_sys_login_token AS
+        SELECT 1 AS principal_id, X'01' AS sid, tsql_original_login() AS name,
+               'SQL LOGIN' AS type, 'GRANT OR DENY' AS usage;
+
+        DROP VIEW IF EXISTS __view_sys_partition_parameters;
+        CREATE VIEW __view_sys_partition_parameters AS
+        SELECT pf.function_id, 1 AS parameter_id,
+               COALESCE((SELECT tp.system_type_id FROM __sys_types tp WHERE LOWER(tp.name) = LOWER(pf.type_name) LIMIT 1), 56) AS system_type_id,
+               COALESCE((SELECT tp.user_type_id FROM __sys_types tp WHERE LOWER(tp.name) = LOWER(pf.type_name) LIMIT 1), 56) AS user_type_id,
+               8 AS max_length, 10 AS precision, 0 AS scale,
+               'SQL_Latin1_General_CP1_CI_AS' AS collation_name
+        FROM __sys_partition_functions pf;
+
+        DROP VIEW IF EXISTS __view_sys_plan_guides;
+        CREATE VIEW __view_sys_plan_guides AS
+        SELECT 0 AS plan_guide_id, '' AS name, CAST(NULL AS TEXT) AS create_date,
+               CAST(NULL AS TEXT) AS modify_date, 0 AS is_disabled, '' AS query_text,
+               0 AS scope_type, '' AS scope_type_desc, 0 AS scope_type_id,
+               '' AS scope_batch, '' AS parameters, '' AS hints
+        WHERE 0 = 1;
+
+        DROP VIEW IF EXISTS __view_sys_spatial_indexes;
+        CREATE VIEW __view_sys_spatial_indexes AS
+        SELECT object_id, name, index_id, 4 AS type, 'SPATIAL' AS type_desc,
+               0 AS is_unique, 1 AS data_space_id, 2 AS spatial_index_type,
+               'GEOMETRY_GRID' AS spatial_index_type_desc, 'GEOMETRY_GRID' AS tessellation_scheme
+        FROM __sys_indexes
+        WHERE UPPER(COALESCE(filter_definition, '')) = 'SPATIAL' OR LOWER(name) LIKE 'spidx%';
+
+        DROP VIEW IF EXISTS __view_sys_spatial_index_tessellations;
+        CREATE VIEW __view_sys_spatial_index_tessellations AS
+        SELECT object_id, index_id, 'GEOMETRY_GRID' AS tessellation_scheme,
+               0.0 AS bounding_box_xmin, 0.0 AS bounding_box_ymin,
+               100.0 AS bounding_box_xmax, 100.0 AS bounding_box_ymax,
+               16 AS cells_per_object
+        FROM __sys_indexes
+        WHERE UPPER(COALESCE(filter_definition, '')) = 'SPATIAL' OR LOWER(name) LIKE 'spidx%';
+
+        DROP VIEW IF EXISTS __view_sys_xml_indexes;
+        CREATE VIEW __view_sys_xml_indexes AS
+        SELECT object_id, name, index_id, 3 AS type, 'XML' AS type_desc,
+               is_unique, 1 AS data_space_id, is_disabled,
+               CAST(NULL AS TEXT) AS secondary_type, CAST(NULL AS TEXT) AS secondary_type_desc
+        FROM __sys_indexes WHERE 0 = 1;
+
+        DROP VIEW IF EXISTS __view_sys_syscolumns;
+        CREATE VIEW __view_sys_syscolumns AS
+        SELECT c.name AS name, c.object_id AS id, c.system_type_id AS xtype,
+               0 AS typestat, c.system_type_id AS xusertype, c.max_length AS length,
+               c.precision AS xprec, c.scale AS xscale, c.column_id AS colid,
+               0 AS xoffset, 0 AS colstat, 0 AS cdefault, 0 AS domain,
+               c.column_id AS colorder, c.is_nullable AS isnullable
+        FROM __sys_columns c;
+
+        DROP VIEW IF EXISTS __view_sys_sysforeignkeys;
+        CREATE VIEW __view_sys_sysforeignkeys AS
+        SELECT f.object_id AS constid, f.parent_object_id AS fkeyid, f.referenced_object_id AS rkeyid,
+               fc.parent_column_id AS fkey, fc.referenced_column_id AS rkey, fc.constraint_column_id AS keyno
+        FROM __sys_fks f
+        JOIN __sys_fk_columns fc ON fc.constraint_object_id = f.object_id;
+
+        DROP VIEW IF EXISTS __view_sys_sysindexes;
+        CREATE VIEW __view_sys_sysindexes AS
+        SELECT object_id AS id, 0 AS status, index_id AS indid, 0 AS minlen,
+               1 AS keycnt, 1 AS groupid, 0 AS dpages, 0 AS reserved,
+               0 AS used, 0 AS rowcnt, 0 AS rowmodctr, name
+        FROM __sys_indexes;
+
+        DROP VIEW IF EXISTS __view_sys_systypes;
+        CREATE VIEW __view_sys_systypes AS
+        SELECT name, system_type_id AS xtype, CASE WHEN is_nullable = 1 THEN 0 ELSE 1 END AS status,
+               user_type_id AS xusertype, max_length AS length, precision AS xprec,
+               scale AS xscale, 0 AS tdefault, 0 AS domain, 4 AS uid,
+               user_type_id AS usertype, is_nullable AS allownulls, system_type_id AS type
+        FROM __sys_types;
+
+        DROP VIEW IF EXISTS __view_sys_syscharsets;
+        CREATE VIEW __view_sys_syscharsets AS
+        SELECT 1001 AS type, 1 AS id, 0 AS csid, 0 AS status,
+               'iso_1' AS name, 'ISO 8859-1 (Latin-1)' AS description;
+
+        DROP VIEW IF EXISTS __view_sys_fulltext_index_columns;
+        CREATE VIEW __view_sys_fulltext_index_columns AS
+        SELECT object_id, 1 AS column_id, CAST(NULL AS INTEGER) AS type_column_id,
+               1033 AS language_id, 0 AS statistical_semantics
+        FROM __sys_fulltext_indexes;
+
+        DROP VIEW IF EXISTS __view_sys_fulltext_languages;
+        CREATE VIEW __view_sys_fulltext_languages AS
+        SELECT 1033 AS lcid, 'English' AS name;
+
+        DROP VIEW IF EXISTS __view_sys_fulltext_stoplists;
+        CREATE VIEW __view_sys_fulltext_stoplists AS
+        SELECT 0 AS stoplist_id, '' AS name, CAST(NULL AS TEXT) AS create_date,
+               CAST(NULL AS TEXT) AS modify_date, 1 AS principal_id
+        WHERE 0 = 1;
+
+        DROP VIEW IF EXISTS __view_sys_numbered_procedures;
+        CREATE VIEW __view_sys_numbered_procedures AS
+        SELECT object_id, 1 AS procedure_number, definition
+        FROM __sys_modules WHERE 0 = 1;
+
+        DROP VIEW IF EXISTS __view_sys_user_token;
+        CREATE VIEW __view_sys_user_token AS
+        SELECT principal_id, X'01' AS sid, name, type_desc AS type, 'GRANT OR DENY' AS usage
+        FROM __sys_principals
+        WHERE LOWER(name) = LOWER(tsql_user_name()) OR is_fixed_role = 1;
+
+        DROP VIEW IF EXISTS __view_sys_availability_groups;
+        CREATE VIEW __view_sys_availability_groups AS
+        SELECT CAST(NULL AS BLOB) AS group_id, CAST(NULL AS TEXT) AS name,
+               0 AS failure_condition_level, 30000 AS health_check_timeout,
+               2 AS automated_backup_preference, 'SECONDARY' AS automated_backup_preference_desc
+        WHERE 0 = 1;
+
+        DROP VIEW IF EXISTS __view_sys_availability_replicas;
+        CREATE VIEW __view_sys_availability_replicas AS
+        SELECT CAST(NULL AS BLOB) AS replica_id, CAST(NULL AS BLOB) AS group_id,
+               0 AS replica_metadata_id, CAST(NULL AS TEXT) AS replica_server_name,
+               0 AS availability_mode, 'ASYNCHRONOUS_COMMIT' AS availability_mode_desc,
+               1 AS failover_mode, 'MANUAL' AS failover_mode_desc
+        WHERE 0 = 1;
+
+        DROP VIEW IF EXISTS __view_sys_database_mirroring;
+        CREATE VIEW __view_sys_database_mirroring AS
+        SELECT database_id, CAST(NULL AS BLOB) AS mirroring_guid,
+               CAST(NULL AS INTEGER) AS mirroring_state, CAST(NULL AS TEXT) AS mirroring_state_desc,
+               CAST(NULL AS INTEGER) AS mirroring_role, CAST(NULL AS TEXT) AS mirroring_role_desc,
+               CAST(NULL AS TEXT) AS mirroring_partner_name
+        FROM __sys_databases_cache;
+
+        DROP VIEW IF EXISTS __view_sys_database_recovery_status;
+        CREATE VIEW __view_sys_database_recovery_status AS
+        SELECT database_id, CAST(NULL AS BLOB) AS database_guid,
+               CAST(NULL AS BLOB) AS family_guid, 0 AS last_log_backup_lsn,
+               CAST(NULL AS BLOB) AS recovery_fork_guid, 0 AS fork_point_lsn
+        FROM __sys_databases_cache;
+
+        DROP VIEW IF EXISTS __view_sys_destination_data_spaces;
+        CREATE VIEW __view_sys_destination_data_spaces AS
+        SELECT data_space_id AS partition_scheme_id, 1 AS destination_id, 1 AS data_space_id
+        FROM __sys_partition_schemes;
+
+        DROP VIEW IF EXISTS __view_sys_dm_hadr_cluster;
+        CREATE VIEW __view_sys_dm_hadr_cluster AS
+        SELECT '' AS cluster_name, 0 AS quorum_type, 'NODE_MAJORITY' AS quorum_type_desc,
+               0 AS quorum_state, 'NORMAL_QUORUM' AS quorum_state_desc
+        WHERE 0 = 1;
+
+        DROP VIEW IF EXISTS __view_sys_assembly_modules;
+        CREATE VIEW __view_sys_assembly_modules AS
+        SELECT 0 AS object_id, 0 AS assembly_id, '' AS assembly_class,
+               '' AS assembly_method, 0 AS null_on_null_input, 1 AS execute_as_principal_id
+        WHERE 0 = 1;
+
+        DROP VIEW IF EXISTS __view_sys_assembly_types;
+        CREATE VIEW __view_sys_assembly_types AS
+        SELECT name, system_type_id, user_type_id, 4 AS schema_id, 1 AS principal_id,
+               max_length, precision, scale, 'SQL_Latin1_General_CP1_CI_AS' AS collation_name,
+               is_nullable, 1 AS is_user_defined, 1 AS is_assembly_type
+        FROM __sys_types WHERE 0 = 1;
+
+        DROP VIEW IF EXISTS __view_sys_database_filestream_options;
+        CREATE VIEW __view_sys_database_filestream_options AS
+        SELECT 0 AS database_id, '' AS directory_name,
+               0 AS non_transacted_access, 'OFF' AS non_transacted_access_desc
+        WHERE 0 = 1;
+
+        DROP VIEW IF EXISTS __view_sys_filetables;
+        CREATE VIEW __view_sys_filetables AS
+        SELECT 0 AS object_id, 0 AS is_enabled, '' AS directory_name,
+               0 AS filename_collation_id, '' AS filename_collation_name
+        WHERE 0 = 1;
+
+        DROP VIEW IF EXISTS __view_sys_filetable_system_defined_objects;
+        CREATE VIEW __view_sys_filetable_system_defined_objects AS
+        SELECT 0 AS object_id, 0 AS parent_object_id
+        WHERE 0 = 1;
+
+        DROP VIEW IF EXISTS __view_sys_registered_search_property_lists;
+        CREATE VIEW __view_sys_registered_search_property_lists AS
+        SELECT 0 AS property_list_id, '' AS name, CAST(NULL AS TEXT) AS create_date,
+               CAST(NULL AS TEXT) AS modify_date, 1 AS principal_id
+        WHERE 0 = 1;
+
+        DROP VIEW IF EXISTS __view_sys_selective_xml_index_paths;
+        CREATE VIEW __view_sys_selective_xml_index_paths AS
+        SELECT 0 AS object_id, 0 AS index_id, 0 AS path_id, '' AS path, '' AS name,
+               0 AS path_type, '' AS path_type_desc, 0 AS xml_component_id,
+               '' AS xquery_type_description, 0 AS is_xquery_type_inferred,
+               0 AS xquery_max_length, 0 AS is_xquery_max_length_inferred, 0 AS is_node
+        WHERE 0 = 1;
         "#,
         )
         .map_err(|e| SqlError::internal(format!("Failed to initialize catalog: {e}")))?;
@@ -2283,6 +2612,66 @@ pub fn sync_servers_cache(conn: &Connection, servers: &[ServerCacheRow]) -> Resu
             conn.execute(
                 "INSERT INTO __sys_servers_cache (server_id, name, product, provider, data_source, catalog, is_linked, is_data_access_enabled) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1)",
                 params![id, name, product, provider, data_source, catalog, if *is_linked { 1i64 } else { 0i64 }],
+            )
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        }
+        Ok(())
+    })();
+    match res {
+        Ok(()) => conn
+            .execute_batch("COMMIT;")
+            .map_err(|e| SqlError::internal(e.to_string())),
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(e)
+        }
+    }
+}
+
+pub fn sync_linked_logins_cache(
+    conn: &Connection,
+    rows: &[(i64, i64, bool, Option<String>)],
+) -> Result<(), SqlError> {
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT server_id, local_principal_id, uses_self_credential, remote_name FROM __sys_linked_logins_cache ORDER BY server_id, local_principal_id",
+    ) && let Ok(existing) = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, i64>(2)? != 0,
+            r.get::<_, Option<String>>(3)?,
+        ))
+    }) {
+        let mut cur = Vec::with_capacity(rows.len());
+        let mut ok = true;
+        for row in existing {
+            match row {
+                Ok(r) => cur.push(r),
+                Err(_) => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            let mut want = rows.to_vec();
+            cur.sort();
+            want.sort();
+            if cur == want {
+                return Ok(());
+            }
+        }
+    }
+
+    conn.execute_batch("BEGIN IMMEDIATE;")
+        .map_err(|e| SqlError::internal(e.to_string()))?;
+    let res = (|| -> Result<(), SqlError> {
+        conn.execute("DELETE FROM __sys_linked_logins_cache", [])
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        for (server_id, local_pid, uses_self, rmt_name) in rows {
+            conn.execute(
+                "INSERT INTO __sys_linked_logins_cache (server_id, local_principal_id, uses_self_credential, remote_name, modify_date) VALUES (?1, ?2, ?3, ?4, datetime('now'))",
+                params![server_id, local_pid, if *uses_self { 1i64 } else { 0i64 }, rmt_name],
             )
             .map_err(|e| SqlError::internal(e.to_string()))?;
         }
@@ -4463,6 +4852,8 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
                 sys_col(3, "key_length", SqlType::Int, false),
                 sys_col(4, "key_algorithm", SqlType::Char(16), false),
                 sys_col(5, "create_date", SqlType::DateTime, false),
+                sys_col(6, "key_guid", SqlType::UniqueIdentifier, false),
+                sys_col(7, "algorithm_desc", SqlType::NVarChar(Some(60)), false),
             ],
         )),
         ("SYS", "COLUMN_MASTER_KEYS") => Some((
@@ -4876,6 +5267,470 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
                 sys_col(6, "DOMAIN_NAME", SqlType::NVarChar(Some(128)), false),
                 sys_col(7, "IS_DEFERRABLE", SqlType::VarChar(Some(2)), false),
                 sys_col(8, "INITIALLY_DEFERRED", SqlType::VarChar(Some(2)), false),
+            ],
+        )),
+        ("INFORMATION_SCHEMA", "SEQUENCES") => Some((
+            "__view_info_sequences",
+            vec![
+                sys_col(1, "SEQUENCE_CATALOG", SqlType::NVarChar(Some(128)), true),
+                sys_col(2, "SEQUENCE_SCHEMA", SqlType::NVarChar(Some(128)), true),
+                sys_col(3, "SEQUENCE_NAME", SqlType::NVarChar(Some(128)), false),
+                sys_col(4, "DATA_TYPE", SqlType::NVarChar(Some(128)), true),
+                sys_col(5, "NUMERIC_PRECISION", SqlType::SmallInt, true),
+                sys_col(6, "NUMERIC_PRECISION_RADIX", SqlType::SmallInt, true),
+                sys_col(7, "NUMERIC_SCALE", SqlType::Int, true),
+                sys_col(8, "START_VALUE", SqlType::NVarChar(Some(128)), true),
+                sys_col(9, "MINIMUM_VALUE", SqlType::NVarChar(Some(128)), true),
+                sys_col(10, "MAXIMUM_VALUE", SqlType::NVarChar(Some(128)), true),
+                sys_col(11, "INCREMENT", SqlType::NVarChar(Some(128)), true),
+                sys_col(12, "CYCLE_OPTION", SqlType::Int, false),
+            ],
+        )),
+        ("INFORMATION_SCHEMA", "COLUMN_DOMAIN_USAGE") => Some((
+            "__view_info_column_domain_usage",
+            vec![
+                sys_col(1, "DOMAIN_CATALOG", SqlType::NVarChar(Some(128)), true),
+                sys_col(2, "DOMAIN_SCHEMA", SqlType::NVarChar(Some(128)), true),
+                sys_col(3, "DOMAIN_NAME", SqlType::NVarChar(Some(128)), false),
+                sys_col(4, "TABLE_CATALOG", SqlType::NVarChar(Some(128)), true),
+                sys_col(5, "TABLE_SCHEMA", SqlType::NVarChar(Some(128)), true),
+                sys_col(6, "TABLE_NAME", SqlType::NVarChar(Some(128)), false),
+                sys_col(7, "COLUMN_NAME", SqlType::NVarChar(Some(128)), false),
+            ],
+        )),
+        ("SYS", "ASYMMETRIC_KEYS") => Some((
+            "__view_sys_asymmetric_keys",
+            vec![
+                sys_col(1, "name", SqlType::NVarChar(Some(128)), false),
+                sys_col(2, "principal_id", SqlType::Int, false),
+                sys_col(3, "asymmetric_key_id", SqlType::Int, false),
+                sys_col(4, "pvt_key_encryption_type", SqlType::Char(2), false),
+                sys_col(5, "pvt_key_encryption_type_desc", SqlType::NVarChar(Some(60)), true),
+                sys_col(6, "thumbprint", SqlType::VarBinary(Some(32)), false),
+                sys_col(7, "algorithm", SqlType::Char(2), false),
+                sys_col(8, "algorithm_desc", SqlType::NVarChar(Some(60)), false),
+                sys_col(9, "key_length", SqlType::Int, false),
+                sys_col(10, "public_key", SqlType::VarBinary(Some(8000)), false),
+                sys_col(11, "create_date", SqlType::DateTime, false),
+            ],
+        )),
+        ("SYS", "CREDENTIALS") => Some((
+            "__view_sys_credentials",
+            vec![
+                sys_col(1, "credential_id", SqlType::Int, false),
+                sys_col(2, "name", SqlType::NVarChar(Some(128)), false),
+                sys_col(3, "credential_identity", SqlType::NVarChar(Some(4000)), true),
+                sys_col(4, "create_date", SqlType::DateTime, true),
+                sys_col(5, "modify_date", SqlType::DateTime, true),
+                sys_col(6, "target_type", SqlType::NVarChar(Some(100)), true),
+                sys_col(7, "target_id", SqlType::Int, true),
+            ],
+        )),
+        ("SYS", "ENDPOINTS") => Some((
+            "__view_sys_endpoints",
+            vec![
+                sys_col(1, "name", SqlType::NVarChar(Some(128)), false),
+                sys_col(2, "endpoint_id", SqlType::Int, false),
+                sys_col(3, "principal_id", SqlType::Int, false),
+                sys_col(4, "protocol", SqlType::TinyInt, false),
+                sys_col(5, "protocol_desc", SqlType::NVarChar(Some(60)), true),
+                sys_col(6, "type", SqlType::TinyInt, false),
+                sys_col(7, "type_desc", SqlType::NVarChar(Some(60)), true),
+                sys_col(8, "state", SqlType::TinyInt, false),
+                sys_col(9, "state_desc", SqlType::NVarChar(Some(60)), true),
+                sys_col(10, "is_admin_endpoint", SqlType::Bit, false),
+            ],
+        )),
+        ("SYS", "EVENTS") => Some((
+            "__view_sys_events",
+            vec![
+                sys_col(1, "object_id", SqlType::Int, false),
+                sys_col(2, "type", SqlType::Int, false),
+                sys_col(3, "type_desc", SqlType::NVarChar(Some(60)), false),
+                sys_col(4, "is_trigger_event", SqlType::Bit, false),
+                sys_col(5, "event_group_type", SqlType::Int, true),
+                sys_col(6, "event_group_type_desc", SqlType::NVarChar(Some(60)), true),
+            ],
+        )),
+        ("SYS", "HASH_INDEXES") => Some((
+            "__view_sys_hash_indexes",
+            vec![
+                sys_col(1, "object_id", SqlType::Int, false),
+                sys_col(2, "name", SqlType::NVarChar(Some(128)), true),
+                sys_col(3, "index_id", SqlType::Int, false),
+                sys_col(4, "type", SqlType::TinyInt, false),
+                sys_col(5, "type_desc", SqlType::NVarChar(Some(60)), true),
+                sys_col(6, "is_unique", SqlType::Bit, false),
+                sys_col(7, "data_space_id", SqlType::Int, false),
+                sys_col(8, "ignore_dup_key", SqlType::Bit, false),
+                sys_col(9, "is_primary_key", SqlType::Bit, false),
+                sys_col(10, "is_unique_constraint", SqlType::Bit, false),
+                sys_col(11, "fill_factor", SqlType::TinyInt, false),
+                sys_col(12, "is_padded", SqlType::Bit, false),
+                sys_col(13, "is_disabled", SqlType::Bit, false),
+                sys_col(14, "bucket_count", SqlType::Int, false),
+            ],
+        )),
+        ("SYS", "LINKED_LOGINS") => Some((
+            "__view_sys_linked_logins",
+            vec![
+                sys_col(1, "server_id", SqlType::Int, false),
+                sys_col(2, "local_principal_id", SqlType::Int, false),
+                sys_col(3, "uses_self_credential", SqlType::Bit, false),
+                sys_col(4, "remote_name", SqlType::NVarChar(Some(128)), true),
+                sys_col(5, "modify_date", SqlType::DateTime, true),
+            ],
+        )),
+        ("SYS", "LOGIN_TOKEN") => Some((
+            "__view_sys_login_token",
+            vec![
+                sys_col(1, "principal_id", SqlType::Int, false),
+                sys_col(2, "sid", SqlType::VarBinary(Some(85)), true),
+                sys_col(3, "name", SqlType::NVarChar(Some(128)), false),
+                sys_col(4, "type", SqlType::NVarChar(Some(128)), false),
+                sys_col(5, "usage", SqlType::NVarChar(Some(128)), false),
+            ],
+        )),
+        ("SYS", "PARTITION_PARAMETERS") => Some((
+            "__view_sys_partition_parameters",
+            vec![
+                sys_col(1, "function_id", SqlType::Int, false),
+                sys_col(2, "parameter_id", SqlType::Int, false),
+                sys_col(3, "system_type_id", SqlType::TinyInt, false),
+                sys_col(4, "user_type_id", SqlType::Int, false),
+                sys_col(5, "max_length", SqlType::SmallInt, false),
+                sys_col(6, "precision", SqlType::TinyInt, false),
+                sys_col(7, "scale", SqlType::TinyInt, false),
+                sys_col(8, "collation_name", SqlType::NVarChar(Some(128)), true),
+            ],
+        )),
+        ("SYS", "PLAN_GUIDES") => Some((
+            "__view_sys_plan_guides",
+            vec![
+                sys_col(1, "plan_guide_id", SqlType::Int, false),
+                sys_col(2, "name", SqlType::NVarChar(Some(128)), false),
+                sys_col(3, "create_date", SqlType::DateTime, true),
+                sys_col(4, "modify_date", SqlType::DateTime, true),
+                sys_col(5, "is_disabled", SqlType::Bit, false),
+                sys_col(6, "query_text", SqlType::NVarChar(None), true),
+                sys_col(7, "scope_type", SqlType::TinyInt, false),
+                sys_col(8, "scope_type_desc", SqlType::NVarChar(Some(60)), true),
+                sys_col(9, "scope_type_id", SqlType::Int, true),
+                sys_col(10, "scope_batch", SqlType::NVarChar(None), true),
+                sys_col(11, "parameters", SqlType::NVarChar(None), true),
+                sys_col(12, "hints", SqlType::NVarChar(None), true),
+            ],
+        )),
+        ("SYS", "SPATIAL_INDEXES") => Some((
+            "__view_sys_spatial_indexes",
+            vec![
+                sys_col(1, "object_id", SqlType::Int, false),
+                sys_col(2, "name", SqlType::NVarChar(Some(128)), false),
+                sys_col(3, "index_id", SqlType::Int, false),
+                sys_col(4, "type", SqlType::TinyInt, false),
+                sys_col(5, "type_desc", SqlType::NVarChar(Some(60)), false),
+                sys_col(6, "is_unique", SqlType::Bit, false),
+                sys_col(7, "data_space_id", SqlType::Int, false),
+                sys_col(8, "spatial_index_type", SqlType::Int, false),
+                sys_col(9, "spatial_index_type_desc", SqlType::NVarChar(Some(60)), false),
+                sys_col(10, "tessellation_scheme", SqlType::NVarChar(Some(128)), false),
+            ],
+        )),
+        ("SYS", "SPATIAL_INDEX_TESSELLATIONS") => Some((
+            "__view_sys_spatial_index_tessellations",
+            vec![
+                sys_col(1, "object_id", SqlType::Int, false),
+                sys_col(2, "index_id", SqlType::Int, false),
+                sys_col(3, "tessellation_scheme", SqlType::NVarChar(Some(128)), false),
+                sys_col(4, "bounding_box_xmin", SqlType::Float, true),
+                sys_col(5, "bounding_box_ymin", SqlType::Float, true),
+                sys_col(6, "bounding_box_xmax", SqlType::Float, true),
+                sys_col(7, "bounding_box_ymax", SqlType::Float, true),
+                sys_col(8, "cells_per_object", SqlType::Int, true),
+            ],
+        )),
+        ("SYS", "XML_INDEXES") => Some((
+            "__view_sys_xml_indexes",
+            vec![
+                sys_col(1, "object_id", SqlType::Int, false),
+                sys_col(2, "name", SqlType::NVarChar(Some(128)), true),
+                sys_col(3, "index_id", SqlType::Int, false),
+                sys_col(4, "type", SqlType::TinyInt, false),
+                sys_col(5, "type_desc", SqlType::NVarChar(Some(60)), true),
+                sys_col(6, "is_unique", SqlType::Bit, false),
+                sys_col(7, "data_space_id", SqlType::Int, false),
+                sys_col(8, "is_disabled", SqlType::Bit, false),
+                sys_col(9, "secondary_type", SqlType::Char(1), true),
+                sys_col(10, "secondary_type_desc", SqlType::NVarChar(Some(60)), true),
+            ],
+        )),
+        ("SYS", "SYSCOLUMNS") | ("DBO", "SYSCOLUMNS") => Some((
+            "__view_sys_syscolumns",
+            vec![
+                sys_col(1, "name", SqlType::NVarChar(Some(128)), false),
+                sys_col(2, "id", SqlType::Int, false),
+                sys_col(3, "xtype", SqlType::TinyInt, false),
+                sys_col(4, "typestat", SqlType::TinyInt, false),
+                sys_col(5, "xusertype", SqlType::SmallInt, true),
+                sys_col(6, "length", SqlType::SmallInt, false),
+                sys_col(7, "xprec", SqlType::TinyInt, false),
+                sys_col(8, "xscale", SqlType::TinyInt, false),
+                sys_col(9, "colid", SqlType::SmallInt, false),
+                sys_col(10, "xoffset", SqlType::SmallInt, false),
+                sys_col(11, "colstat", SqlType::SmallInt, false),
+                sys_col(12, "cdefault", SqlType::Int, false),
+                sys_col(13, "domain", SqlType::Int, false),
+                sys_col(14, "colorder", SqlType::SmallInt, false),
+                sys_col(15, "isnullable", SqlType::Int, false),
+            ],
+        )),
+        ("SYS", "SYSFOREIGNKEYS") | ("DBO", "SYSFOREIGNKEYS") => Some((
+            "__view_sys_sysforeignkeys",
+            vec![
+                sys_col(1, "constid", SqlType::Int, false),
+                sys_col(2, "fkeyid", SqlType::Int, false),
+                sys_col(3, "rkeyid", SqlType::Int, false),
+                sys_col(4, "fkey", SqlType::SmallInt, false),
+                sys_col(5, "rkey", SqlType::SmallInt, false),
+                sys_col(6, "keyno", SqlType::SmallInt, false),
+            ],
+        )),
+        ("SYS", "SYSINDEXES") | ("DBO", "SYSINDEXES") => Some((
+            "__view_sys_sysindexes",
+            vec![
+                sys_col(1, "id", SqlType::Int, false),
+                sys_col(2, "status", SqlType::Int, true),
+                sys_col(3, "indid", SqlType::SmallInt, false),
+                sys_col(4, "minlen", SqlType::SmallInt, false),
+                sys_col(5, "keycnt", SqlType::SmallInt, false),
+                sys_col(6, "groupid", SqlType::SmallInt, true),
+                sys_col(7, "dpages", SqlType::Int, false),
+                sys_col(8, "reserved", SqlType::Int, false),
+                sys_col(9, "used", SqlType::Int, false),
+                sys_col(10, "rowcnt", SqlType::BigInt, false),
+                sys_col(11, "rowmodctr", SqlType::Int, false),
+                sys_col(12, "name", SqlType::NVarChar(Some(128)), true),
+            ],
+        )),
+        ("SYS", "SYSTYPES") | ("DBO", "SYSTYPES") => Some((
+            "__view_sys_systypes",
+            vec![
+                sys_col(1, "name", SqlType::NVarChar(Some(128)), false),
+                sys_col(2, "xtype", SqlType::TinyInt, false),
+                sys_col(3, "status", SqlType::TinyInt, false),
+                sys_col(4, "xusertype", SqlType::SmallInt, true),
+                sys_col(5, "length", SqlType::SmallInt, false),
+                sys_col(6, "xprec", SqlType::TinyInt, false),
+                sys_col(7, "xscale", SqlType::TinyInt, false),
+                sys_col(8, "tdefault", SqlType::Int, false),
+                sys_col(9, "domain", SqlType::Int, false),
+                sys_col(10, "uid", SqlType::SmallInt, true),
+                sys_col(11, "usertype", SqlType::SmallInt, true),
+                sys_col(12, "allownulls", SqlType::Bit, false),
+                sys_col(13, "type", SqlType::TinyInt, false),
+            ],
+        )),
+        ("SYS", "SYSCHARSETS") | ("DBO", "SYSCHARSETS") => Some((
+            "__view_sys_syscharsets",
+            vec![
+                sys_col(1, "type", SqlType::SmallInt, false),
+                sys_col(2, "id", SqlType::TinyInt, false),
+                sys_col(3, "csid", SqlType::TinyInt, false),
+                sys_col(4, "status", SqlType::SmallInt, false),
+                sys_col(5, "name", SqlType::NVarChar(Some(128)), true),
+                sys_col(6, "description", SqlType::NVarChar(Some(255)), true),
+            ],
+        )),
+        ("SYS", "FULLTEXT_INDEX_COLUMNS") => Some((
+            "__view_sys_fulltext_index_columns",
+            vec![
+                sys_col(1, "object_id", SqlType::Int, false),
+                sys_col(2, "column_id", SqlType::Int, false),
+                sys_col(3, "type_column_id", SqlType::Int, true),
+                sys_col(4, "language_id", SqlType::Int, false),
+                sys_col(5, "statistical_semantics", SqlType::Int, false),
+            ],
+        )),
+        ("SYS", "FULLTEXT_LANGUAGES") => Some((
+            "__view_sys_fulltext_languages",
+            vec![
+                sys_col(1, "lcid", SqlType::Int, false),
+                sys_col(2, "name", SqlType::NVarChar(Some(128)), false),
+            ],
+        )),
+        ("SYS", "FULLTEXT_STOPLISTS") => Some((
+            "__view_sys_fulltext_stoplists",
+            vec![
+                sys_col(1, "stoplist_id", SqlType::Int, false),
+                sys_col(2, "name", SqlType::NVarChar(Some(128)), false),
+                sys_col(3, "create_date", SqlType::DateTime, true),
+                sys_col(4, "modify_date", SqlType::DateTime, true),
+                sys_col(5, "principal_id", SqlType::Int, false),
+            ],
+        )),
+        ("SYS", "NUMBERED_PROCEDURES") => Some((
+            "__view_sys_numbered_procedures",
+            vec![
+                sys_col(1, "object_id", SqlType::Int, false),
+                sys_col(2, "procedure_number", SqlType::SmallInt, false),
+                sys_col(3, "definition", SqlType::NVarChar(None), true),
+            ],
+        )),
+        ("SYS", "USER_TOKEN") => Some((
+            "__view_sys_user_token",
+            vec![
+                sys_col(1, "principal_id", SqlType::Int, false),
+                sys_col(2, "sid", SqlType::VarBinary(Some(85)), true),
+                sys_col(3, "name", SqlType::NVarChar(Some(128)), false),
+                sys_col(4, "type", SqlType::NVarChar(Some(128)), false),
+                sys_col(5, "usage", SqlType::NVarChar(Some(128)), false),
+            ],
+        )),
+        ("SYS", "AVAILABILITY_GROUPS") => Some((
+            "__view_sys_availability_groups",
+            vec![
+                sys_col(1, "group_id", SqlType::UniqueIdentifier, true),
+                sys_col(2, "name", SqlType::NVarChar(Some(128)), true),
+                sys_col(3, "failure_condition_level", SqlType::Int, false),
+                sys_col(4, "health_check_timeout", SqlType::Int, false),
+                sys_col(5, "automated_backup_preference", SqlType::TinyInt, false),
+                sys_col(6, "automated_backup_preference_desc", SqlType::NVarChar(Some(60)), true),
+            ],
+        )),
+        ("SYS", "AVAILABILITY_REPLICAS") => Some((
+            "__view_sys_availability_replicas",
+            vec![
+                sys_col(1, "replica_id", SqlType::UniqueIdentifier, true),
+                sys_col(2, "group_id", SqlType::UniqueIdentifier, true),
+                sys_col(3, "replica_metadata_id", SqlType::Int, false),
+                sys_col(4, "replica_server_name", SqlType::NVarChar(Some(256)), true),
+                sys_col(5, "availability_mode", SqlType::TinyInt, false),
+                sys_col(6, "availability_mode_desc", SqlType::NVarChar(Some(60)), true),
+                sys_col(7, "failover_mode", SqlType::TinyInt, false),
+                sys_col(8, "failover_mode_desc", SqlType::NVarChar(Some(60)), true),
+            ],
+        )),
+        ("SYS", "DATABASE_MIRRORING") => Some((
+            "__view_sys_database_mirroring",
+            vec![
+                sys_col(1, "database_id", SqlType::Int, false),
+                sys_col(2, "mirroring_guid", SqlType::UniqueIdentifier, true),
+                sys_col(3, "mirroring_state", SqlType::TinyInt, true),
+                sys_col(4, "mirroring_state_desc", SqlType::NVarChar(Some(60)), true),
+                sys_col(5, "mirroring_role", SqlType::TinyInt, true),
+                sys_col(6, "mirroring_role_desc", SqlType::NVarChar(Some(60)), true),
+                sys_col(7, "mirroring_partner_name", SqlType::NVarChar(Some(128)), true),
+            ],
+        )),
+        ("SYS", "DATABASE_RECOVERY_STATUS") => Some((
+            "__view_sys_database_recovery_status",
+            vec![
+                sys_col(1, "database_id", SqlType::Int, false),
+                sys_col(2, "database_guid", SqlType::UniqueIdentifier, true),
+                sys_col(3, "family_guid", SqlType::UniqueIdentifier, true),
+                sys_col(4, "last_log_backup_lsn", SqlType::Decimal { precision: 25, scale: 0 }, true),
+                sys_col(5, "recovery_fork_guid", SqlType::UniqueIdentifier, true),
+                sys_col(6, "fork_point_lsn", SqlType::Decimal { precision: 25, scale: 0 }, true),
+            ],
+        )),
+        ("SYS", "DESTINATION_DATA_SPACES") => Some((
+            "__view_sys_destination_data_spaces",
+            vec![
+                sys_col(1, "partition_scheme_id", SqlType::Int, false),
+                sys_col(2, "destination_id", SqlType::Int, false),
+                sys_col(3, "data_space_id", SqlType::Int, false),
+            ],
+        )),
+        ("SYS", "DM_HADR_CLUSTER") => Some((
+            "__view_sys_dm_hadr_cluster",
+            vec![
+                sys_col(1, "cluster_name", SqlType::NVarChar(Some(128)), false),
+                sys_col(2, "quorum_type", SqlType::TinyInt, false),
+                sys_col(3, "quorum_type_desc", SqlType::NVarChar(Some(50)), false),
+                sys_col(4, "quorum_state", SqlType::TinyInt, false),
+                sys_col(5, "quorum_state_desc", SqlType::NVarChar(Some(50)), false),
+            ],
+        )),
+        ("SYS", "ASSEMBLY_MODULES") => Some((
+            "__view_sys_assembly_modules",
+            vec![
+                sys_col(1, "object_id", SqlType::Int, false),
+                sys_col(2, "assembly_id", SqlType::Int, false),
+                sys_col(3, "assembly_class", SqlType::NVarChar(Some(128)), false),
+                sys_col(4, "assembly_method", SqlType::NVarChar(Some(128)), false),
+                sys_col(5, "null_on_null_input", SqlType::Bit, false),
+                sys_col(6, "execute_as_principal_id", SqlType::Int, true),
+            ],
+        )),
+        ("SYS", "ASSEMBLY_TYPES") => Some((
+            "__view_sys_assembly_types",
+            vec![
+                sys_col(1, "name", SqlType::NVarChar(Some(128)), false),
+                sys_col(2, "system_type_id", SqlType::Int, false),
+                sys_col(3, "user_type_id", SqlType::Int, false),
+                sys_col(4, "schema_id", SqlType::Int, false),
+                sys_col(5, "principal_id", SqlType::Int, true),
+                sys_col(6, "max_length", SqlType::SmallInt, false),
+                sys_col(7, "precision", SqlType::TinyInt, false),
+                sys_col(8, "scale", SqlType::TinyInt, false),
+                sys_col(9, "collation_name", SqlType::NVarChar(Some(128)), true),
+                sys_col(10, "is_nullable", SqlType::Bit, false),
+                sys_col(11, "is_user_defined", SqlType::Bit, false),
+                sys_col(12, "is_assembly_type", SqlType::Bit, false),
+            ],
+        )),
+        ("SYS", "DATABASE_FILESTREAM_OPTIONS") => Some((
+            "__view_sys_database_filestream_options",
+            vec![
+                sys_col(1, "database_id", SqlType::Int, false),
+                sys_col(2, "directory_name", SqlType::NVarChar(Some(255)), true),
+                sys_col(3, "non_transacted_access", SqlType::TinyInt, false),
+                sys_col(4, "non_transacted_access_desc", SqlType::NVarChar(Some(60)), false),
+            ],
+        )),
+        ("SYS", "FILETABLES") => Some((
+            "__view_sys_filetables",
+            vec![
+                sys_col(1, "object_id", SqlType::Int, false),
+                sys_col(2, "is_enabled", SqlType::Bit, false),
+                sys_col(3, "directory_name", SqlType::VarChar(Some(255)), false),
+                sys_col(4, "filename_collation_id", SqlType::Int, false),
+                sys_col(5, "filename_collation_name", SqlType::NVarChar(Some(128)), true),
+            ],
+        )),
+        ("SYS", "FILETABLE_SYSTEM_DEFINED_OBJECTS") => Some((
+            "__view_sys_filetable_system_defined_objects",
+            vec![
+                sys_col(1, "object_id", SqlType::Int, false),
+                sys_col(2, "parent_object_id", SqlType::Int, false),
+            ],
+        )),
+        ("SYS", "REGISTERED_SEARCH_PROPERTY_LISTS") => Some((
+            "__view_sys_registered_search_property_lists",
+            vec![
+                sys_col(1, "property_list_id", SqlType::Int, false),
+                sys_col(2, "name", SqlType::NVarChar(Some(128)), false),
+                sys_col(3, "create_date", SqlType::DateTime, true),
+                sys_col(4, "modify_date", SqlType::DateTime, true),
+                sys_col(5, "principal_id", SqlType::Int, true),
+            ],
+        )),
+        ("SYS", "SELECTIVE_XML_INDEX_PATHS") => Some((
+            "__view_sys_selective_xml_index_paths",
+            vec![
+                sys_col(1, "object_id", SqlType::Int, false),
+                sys_col(2, "index_id", SqlType::Int, false),
+                sys_col(3, "path_id", SqlType::Int, false),
+                sys_col(4, "path", SqlType::NVarChar(Some(4000)), true),
+                sys_col(5, "name", SqlType::NVarChar(Some(128)), true),
+                sys_col(6, "path_type", SqlType::TinyInt, true),
+                sys_col(7, "path_type_desc", SqlType::NVarChar(Some(60)), true),
+                sys_col(8, "xml_component_id", SqlType::Int, true),
+                sys_col(9, "xquery_type_description", SqlType::NVarChar(Some(4000)), true),
+                sys_col(10, "is_xquery_type_inferred", SqlType::Bit, true),
+                sys_col(11, "xquery_max_length", SqlType::SmallInt, true),
+                sys_col(12, "is_xquery_max_length_inferred", SqlType::Bit, true),
+                sys_col(13, "is_node", SqlType::Bit, true),
             ],
         )),
         _ => None,

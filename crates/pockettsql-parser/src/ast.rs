@@ -104,6 +104,33 @@ pub enum Stmt {
         name: String,
         subject: String,
     },
+    CreateSymmetricKey {
+        name: String,
+        algorithm: String,
+        encryptor_cert: Option<String>,
+        password: Option<String>,
+    },
+    OpenSymmetricKey {
+        name: String,
+        decryptor_cert: Option<String>,
+        password: Option<String>,
+    },
+    CloseSymmetricKey {
+        name: Option<String>,
+    },
+    DropSymmetricKey {
+        name: String,
+        if_exists: bool,
+    },
+    CreateAsymmetricKey {
+        name: String,
+        algorithm: String,
+        password: Option<String>,
+    },
+    DropAsymmetricKey {
+        name: String,
+        if_exists: bool,
+    },
     CreateDatabaseEncryptionKey {
         algorithm: String,
         encryptor_cert: String,
@@ -275,6 +302,21 @@ pub enum Stmt {
         role: String,
         add: bool,
         member: String,
+    },
+    CreateApplicationRole {
+        name: String,
+        password: String,
+        default_schema: Option<String>,
+    },
+    AlterApplicationRole {
+        name: String,
+        new_name: Option<String>,
+        password: Option<String>,
+        default_schema: Option<String>,
+    },
+    DropApplicationRole {
+        name: String,
+        if_exists: bool,
     },
     CreateServerRole {
         name: String,

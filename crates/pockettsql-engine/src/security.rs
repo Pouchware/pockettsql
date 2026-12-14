@@ -548,6 +548,156 @@ pub(crate) fn check_access_admin(
     ))
 }
 
+pub(crate) fn exec_create_application_role(
+    conn: &Connection,
+    name: &str,
+    password: &str,
+    default_schema: Option<&str>,
+) -> Result<(), SqlError> {
+    if find_principal_id(conn, name, None)?.is_some() {
+        return Err(SqlError::new(
+            15023,
+            16,
+            1,
+            format!("User, group, or role '{name}' already exists in the current database."),
+        ));
+    }
+    let ds = default_schema.unwrap_or("dbo");
+    let pid = next_principal_id(conn)?;
+    let now = Utc::now().naive_utc().format("%Y-%m-%d %H:%M:%S%.3f").to_string();
+    let pw_hash = pockettsql_catalog::tde::sha256_hex(password.as_bytes());
+    conn.execute(
+        "INSERT INTO __sys_principals (principal_id, name, type, type_desc, default_schema_name, create_date, is_fixed_role) VALUES (?1, ?2, 'A', 'APPLICATION_ROLE', ?3, ?4, 0)",
+        params![pid, name, ds, now],
+    )
+    .map_err(|e| SqlError::internal(e.to_string()))?;
+    conn.execute(
+        "INSERT INTO __sys_app_roles (principal_id, name, password_hash, default_schema_name, create_date) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![pid, name, pw_hash, ds, now],
+    )
+    .map_err(|e| SqlError::internal(e.to_string()))?;
+    Ok(())
+}
+
+pub(crate) fn exec_alter_application_role(
+    conn: &Connection,
+    name: &str,
+    new_name: Option<&str>,
+    password: Option<&str>,
+    default_schema: Option<&str>,
+) -> Result<(), SqlError> {
+    let Some(pid) = find_principal_id(conn, name, Some("A"))? else {
+        return Err(SqlError::new(
+            15151,
+            16,
+            1,
+            format!("Cannot alter the application role '{name}', because it does not exist or you do not have permission."),
+        ));
+    };
+    if let Some(nn) = new_name {
+        if let Some(other) = find_principal_id(conn, nn, None)?
+            && other != pid
+        {
+            return Err(SqlError::new(
+                15023,
+                16,
+                1,
+                format!("User, group, or role '{nn}' already exists in the current database."),
+            ));
+        }
+        conn.execute(
+            "UPDATE __sys_principals SET name = ?1 WHERE principal_id = ?2",
+            params![nn, pid],
+        )
+        .map_err(|e| SqlError::internal(e.to_string()))?;
+        conn.execute(
+            "UPDATE __sys_app_roles SET name = ?1 WHERE principal_id = ?2",
+            params![nn, pid],
+        )
+        .map_err(|e| SqlError::internal(e.to_string()))?;
+    }
+    if let Some(pw) = password {
+        let pw_hash = pockettsql_catalog::tde::sha256_hex(pw.as_bytes());
+        conn.execute(
+            "UPDATE __sys_app_roles SET password_hash = ?1 WHERE principal_id = ?2",
+            params![pw_hash, pid],
+        )
+        .map_err(|e| SqlError::internal(e.to_string()))?;
+    }
+    if let Some(ds) = default_schema {
+        conn.execute(
+            "UPDATE __sys_principals SET default_schema_name = ?1 WHERE principal_id = ?2",
+            params![ds, pid],
+        )
+        .map_err(|e| SqlError::internal(e.to_string()))?;
+        conn.execute(
+            "UPDATE __sys_app_roles SET default_schema_name = ?1 WHERE principal_id = ?2",
+            params![ds, pid],
+        )
+        .map_err(|e| SqlError::internal(e.to_string()))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn exec_drop_application_role(
+    conn: &Connection,
+    name: &str,
+    if_exists: bool,
+) -> Result<(), SqlError> {
+    let Some(pid) = find_principal_id(conn, name, Some("A"))? else {
+        if if_exists {
+            return Ok(());
+        }
+        return Err(SqlError::new(
+            15151,
+            16,
+            1,
+            format!("Cannot drop the application role '{name}', because it does not exist or you do not have permission."),
+        ));
+    };
+    conn.execute(
+        "DELETE FROM __sys_permissions WHERE grantee_principal_id = ?1",
+        params![pid],
+    )
+    .map_err(|e| SqlError::internal(e.to_string()))?;
+    conn.execute(
+        "DELETE FROM __sys_app_roles WHERE principal_id = ?1",
+        params![pid],
+    )
+    .map_err(|e| SqlError::internal(e.to_string()))?;
+    conn.execute(
+        "DELETE FROM __sys_principals WHERE principal_id = ?1",
+        params![pid],
+    )
+    .map_err(|e| SqlError::internal(e.to_string()))?;
+    Ok(())
+}
+
+pub(crate) fn verify_application_role_password(
+    conn: &Connection,
+    name: &str,
+    password: &str,
+) -> Result<(), SqlError> {
+    let stored: Option<String> = conn
+        .query_row(
+            "SELECT password_hash FROM __sys_app_roles WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1",
+            params![name],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| SqlError::internal(e.to_string()))?;
+    let expected = pockettsql_catalog::tde::sha256_hex(password.as_bytes());
+    match stored {
+        Some(h) if h == expected => Ok(()),
+        _ => Err(SqlError::new(
+            15421,
+            16,
+            1,
+            format!("Invalid parameter(s) or password passed for application role '{name}'."),
+        )),
+    }
+}
+
 pub(crate) fn check_security_admin(
     conn: &Connection,
     user: &str,

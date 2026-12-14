@@ -2120,4 +2120,124 @@ mod tests {
         );
         assert_eq!(accum_rs.rows[0][0], SqlValue::String("A,B,C".into()));
     }
+
+    #[test]
+    fn v055_correlated_subquery_and_apply_mstvf() {
+        let inst = Instance::in_memory().unwrap();
+        let eng = Engine::new(inst);
+        let mut sess = eng.open_session("master", "sa").unwrap();
+        sess.execute_batch("CREATE DATABASE VisaMstvf; USE VisaMstvf;")
+            .unwrap();
+
+        let first_rs = |outs: Vec<ExecOutput>| -> pockettsql_types::ResultSet {
+            outs.into_iter()
+                .find_map(|o| match o {
+                    ExecOutput::ResultSet(r) => Some(r),
+                    _ => None,
+                })
+                .expect("expected ResultSet")
+        };
+
+        sess.execute_batch(
+            "CREATE TABLE dbo.FeeConfig (Code NVARCHAR(20) PRIMARY KEY, Rate DECIMAL(18, 2));
+             INSERT INTO dbo.FeeConfig VALUES (N'VISA', 80.50), (N'VIP', 150.25);
+             CREATE TABLE dbo.Apps (
+                 Id INT PRIMARY KEY,
+                 Code NVARCHAR(20),
+                 Qty INT,
+                 RefGuid UNIQUEIDENTIFIER
+             );
+             INSERT INTO dbo.Apps VALUES
+                 (1, N'VISA', 2, '11111111-2222-3333-4444-555555555555'),
+                 (2, N'VIP', 1, 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'),
+                 (3, N'NONE', 1, NULL);",
+        )
+        .unwrap();
+
+        sess.execute_batch(
+            r#"
+            CREATE FUNCTION dbo.fnApplyRate(@val DECIMAL(18,2), @qty INT) RETURNS DECIMAL(18,2) AS
+            BEGIN
+                IF @val IS NULL OR @qty IS NULL RETURN 0;
+                RETURN @val * @qty;
+            END
+            "#,
+        )
+        .unwrap();
+
+        sess.execute_batch(
+            r#"
+            CREATE FUNCTION dbo.fnCalcFee(@code NVARCHAR(20), @qty INT, @tag UNIQUEIDENTIFIER)
+            RETURNS @ret TABLE (
+                Total DECIMAL(18, 2),
+                CodeOut NVARCHAR(20),
+                IsValid BIT,
+                TagOut UNIQUEIDENTIFIER
+            )
+            AS
+            BEGIN
+                DECLARE @r DECIMAL(18, 2);
+                SELECT TOP 1 @r = Rate FROM dbo.FeeConfig WHERE Code = @code;
+                IF @r IS NOT NULL
+                BEGIN
+                    INSERT INTO @ret
+                    SELECT dbo.fnApplyRate(@r, @qty), @code, 1, @tag;
+                END
+                RETURN;
+            END
+            "#,
+        )
+        .unwrap();
+
+        let direct_scalar = first_rs(sess.execute_batch("SELECT dbo.fnApplyRate(80.50, 2);").unwrap());
+        assert_eq!(direct_scalar.rows[0][0].to_display_string(), "161.00");
+
+        // 1. Correlated MSTVF inside scalar subquery and CASE WHEN
+        let subq_rs = first_rs(
+            sess.execute_batch(
+                "SELECT a.Id,
+                        CASE WHEN a.Code = N'NONE' THEN 0
+                             ELSE COALESCE((SELECT TOP 1 Total FROM dbo.fnCalcFee(a.Code, a.Qty, a.RefGuid)), 0)
+                        END AS Fee,
+                        (SELECT TOP 1 TagOut FROM dbo.fnCalcFee(a.Code, a.Qty, a.RefGuid)) AS TagOut
+                 FROM dbo.Apps a
+                 ORDER BY a.Id;",
+            )
+            .unwrap(),
+        );
+        assert_eq!(subq_rs.rows[0][1].to_display_string(), "161.00");
+        assert_eq!(
+            subq_rs.rows[0][2],
+            SqlValue::Guid(pockettsql_types::parse_guid_str("11111111-2222-3333-4444-555555555555").unwrap())
+        );
+        assert_eq!(subq_rs.rows[1][1].to_display_string(), "150.25");
+        assert_eq!(subq_rs.rows[2][1].to_display_string(), "0.00");
+        assert_eq!(subq_rs.rows[2][2], SqlValue::Null);
+
+        // 2. CROSS APPLY & OUTER APPLY with correlated MSTVF arguments
+        let cross_rs = first_rs(
+            sess.execute_batch(
+                "SELECT a.Id, f.Total, f.CodeOut, f.IsValid
+                 FROM dbo.Apps a
+                 CROSS APPLY dbo.fnCalcFee(a.Code, a.Qty, a.RefGuid) f
+                 ORDER BY a.Id;",
+            )
+            .unwrap(),
+        );
+        assert_eq!(cross_rs.rows.len(), 2);
+        assert_eq!(cross_rs.rows[0][1].to_display_string(), "161.00");
+        assert_eq!(cross_rs.rows[0][3], SqlValue::Bit(true));
+
+        let outer_rs = first_rs(
+            sess.execute_batch(
+                "SELECT a.Id, f.Total
+                 FROM dbo.Apps a
+                 OUTER APPLY dbo.fnCalcFee(a.Code, a.Qty, a.RefGuid) f
+                 ORDER BY a.Id;",
+            )
+            .unwrap(),
+        );
+        assert_eq!(outer_rs.rows.len(), 3);
+        assert_eq!(outer_rs.rows[2][1], SqlValue::Null);
+    }
 }

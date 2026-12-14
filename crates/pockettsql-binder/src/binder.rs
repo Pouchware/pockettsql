@@ -1602,6 +1602,31 @@ fn lower_table_ref(
                             sql.push_str(&format!(" {join_kw} {rsql} ON 1=1"));
                             continue;
                         }
+                        let mstv_opt = ctx.find_module_cached(schema, tbl, Some("TF"))?.or_else(|| {
+                            if name.schema_name().is_none() {
+                                ctx.find_module_cached("dbo", tbl, Some("TF")).ok().flatten()
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(m) = mstv_opt
+                            && let Ok(batch) = pockettsql_parser::parse_batch(&m.definition)
+                            && let Some(Stmt::CreateFunction(cf)) = batch.statements.first()
+                            && matches!(cf.kind, FunctionKind::MultiStatementTable { .. })
+                        {
+                            let qual = alias.clone().unwrap_or_else(|| tbl.to_string());
+                            let (rsql, rscope) = lower_mstvf_table_factor(
+                                &m,
+                                cf,
+                                args,
+                                &qual,
+                                ctx,
+                                &combined_outer,
+                            )?;
+                            scope.extend(rscope);
+                            sql.push_str(&format!(" {join_kw} {rsql} ON 1=1"));
+                            continue;
+                        }
                     } else if fn_upper == "FN_LISTEXTENDEDPROPERTY" {
                         let qual = alias
                             .clone()
@@ -1865,6 +1890,59 @@ fn lower_apply_values(
         });
     }
     let sql = format!("json_each(json_array({})) AS {q_ident}", row_objs.join(", "));
+    Ok((sql, scope))
+}
+
+fn lower_mstvf_table_factor(
+    m: &ModuleMeta,
+    cf: &pockettsql_parser::CreateFunctionStmt,
+    args: &[Expr],
+    qual: &str,
+    ctx: &mut BindContext<'_>,
+    arg_scope: &[ScopeColumn],
+) -> Result<(String, Vec<ScopeColumn>), SqlError> {
+    let FunctionKind::MultiStatementTable { columns, .. } = &cf.kind else {
+        return Err(SqlError::invalid_object(&m.name));
+    };
+    let mut sql_args = Vec::with_capacity(cf.params.len() + 2);
+    let s_idx = ctx.push_param(SqlValue::String(m.schema_name.clone()));
+    let n_idx = ctx.push_param(SqlValue::String(m.name.clone()));
+    sql_args.push(format!("?{s_idx}"));
+    sql_args.push(format!("?{n_idx}"));
+    for (i, p) in cf.params.iter().enumerate() {
+        let explicit = args.get(i).and_then(|e| match e {
+            Expr::Default => None,
+            Expr::Ident(s) if s.eq_ignore_ascii_case("DEFAULT") => None,
+            other => Some(other),
+        });
+        if let Some(arg_e) = explicit {
+            sql_args.push(lower_expr(arg_e, ctx, arg_scope)?.sql);
+        } else if let Some(def_e) = &p.default {
+            sql_args.push(lower_expr(def_e, ctx, arg_scope)?.sql);
+        } else {
+            sql_args.push("NULL".into());
+        }
+    }
+    let q_ident = sqlite_ident(qual);
+    let sql = format!(
+        "json_each(tsql_eval_mstvf_json({})) AS {q_ident}",
+        sql_args.join(", ")
+    );
+    let scope = columns
+        .iter()
+        .enumerate()
+        .map(|(i, col)| ScopeColumn {
+            qualifier: Some(qual.to_string()),
+            display_name: col.name.clone(),
+            physical_name: col.name.clone(),
+            sql_type: col.sql_type.clone(),
+            nullable: col.nullable.unwrap_or(true),
+            is_identity: col.identity.is_some(),
+            computed_sql: Some(format!(
+                "tsql_json_unbox(json_extract({q_ident}.\"value\", '$[{i}]'))"
+            )),
+        })
+        .collect();
     Ok((sql, scope))
 }
 
@@ -2723,6 +2801,29 @@ fn lower_table_factor(
                             .collect();
                         let sql = format!("({}) AS {}", sub.sql, sqlite_ident(&qual));
                         return Ok((sql, scope));
+                    }
+                    let mstv_opt = ctx.find_module_cached(schema, tbl, Some("TF"))?.or_else(|| {
+                        if name.schema_name().is_none() {
+                            ctx.find_module_cached("dbo", tbl, Some("TF")).ok().flatten()
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(m) = mstv_opt
+                        && let Ok(batch) = pockettsql_parser::parse_batch(&m.definition)
+                        && let Some(Stmt::CreateFunction(cf)) = batch.statements.first()
+                        && matches!(cf.kind, FunctionKind::MultiStatementTable { .. })
+                    {
+                        let mut combined_arg_scope = outer_scope.to_vec();
+                        combined_arg_scope.extend(ctx.outer_scope.iter().cloned());
+                        return lower_mstvf_table_factor(
+                            &m,
+                            cf,
+                            args,
+                            &qual,
+                            ctx,
+                            &combined_arg_scope,
+                        );
                     }
                     Err(SqlError::invalid_object(&name.display()))
                 }

@@ -855,16 +855,12 @@ pub fn lower_expr(
             for (w, t) in when_clauses {
                 let bw = lower_expr(w, ctx, scope)?;
                 let bt = lower_expr(t, ctx, scope)?;
-                if res_ty == SqlType::Null {
-                    res_ty = bt.sql_type.clone();
-                }
+                res_ty = widen_branch_type(res_ty, &bt.sql_type);
                 parts.push(format!("WHEN {} THEN {}", bw.sql, bt.sql));
             }
             if let Some(el) = else_clause {
                 let bel = lower_expr(el, ctx, scope)?;
-                if res_ty == SqlType::Null {
-                    res_ty = bel.sql_type.clone();
-                }
+                res_ty = widen_branch_type(res_ty, &bel.sql_type);
                 parts.push(format!("ELSE {}", bel.sql));
             }
             parts.push("END".into());
@@ -1554,25 +1550,33 @@ fn lower_function_call(
             }
         }
         "COALESCE" => {
-            let ty = arg_types
-                .iter()
-                .find(|t| **t != SqlType::Null)
-                .cloned()
-                .unwrap_or(SqlType::Null);
+            let mut ty = SqlType::Null;
+            for at in &arg_types {
+                ty = widen_branch_type(ty, at);
+            }
             BoundExpr {
                 sql: format!("COALESCE({})", arg_sqls.join(", ")),
                 sql_type: ty,
                 nullable: true,
             }
         }
-        "IIF" if arg_sqls.len() >= 3 => BoundExpr {
-            sql: format!(
-                "(CASE WHEN ({}) THEN ({}) ELSE ({}) END)",
-                arg_sqls[0], arg_sqls[1], arg_sqls[2]
-            ),
-            sql_type: arg_types.get(1).cloned().unwrap_or(SqlType::Null),
-            nullable: true,
-        },
+        "IIF" if arg_sqls.len() >= 3 => {
+            let mut ty = SqlType::Null;
+            if let Some(t1) = arg_types.get(1) {
+                ty = widen_branch_type(ty, t1);
+            }
+            if let Some(t2) = arg_types.get(2) {
+                ty = widen_branch_type(ty, t2);
+            }
+            BoundExpr {
+                sql: format!(
+                    "(CASE WHEN ({}) THEN ({}) ELSE ({}) END)",
+                    arg_sqls[0], arg_sqls[1], arg_sqls[2]
+                ),
+                sql_type: ty,
+                nullable: true,
+            }
+        }
         "CHOOSE" => BoundExpr {
             sql: format!("tsql_choose({})", arg_sqls.join(", ")),
             sql_type: arg_types.get(1).cloned().unwrap_or(SqlType::Null),
@@ -3234,6 +3238,31 @@ fn resolve_scope_col(
         return Ok(c.clone());
     }
     Err(SqlError::invalid_column(name))
+}
+
+fn widen_branch_type(cur: SqlType, next: &SqlType) -> SqlType {
+    if cur == SqlType::Null {
+        return next.clone();
+    }
+    if *next == SqlType::Null {
+        return cur;
+    }
+    if (cur.is_numeric() || cur.is_decimal()) && (next.is_numeric() || next.is_decimal()) {
+        if matches!(cur, SqlType::Float) || matches!(next, SqlType::Float) {
+            return SqlType::Float;
+        }
+        if matches!(cur, SqlType::Real) || matches!(next, SqlType::Real) {
+            return SqlType::Real;
+        }
+        if cur.is_decimal() || next.is_decimal() {
+            return SqlType::Decimal {
+                precision: 38,
+                scale: dec_scale(&cur).max(dec_scale(next)),
+            };
+        }
+        return widen_numeric(&cur, next);
+    }
+    cur
 }
 
 fn widen_numeric(a: &SqlType, b: &SqlType) -> SqlType {

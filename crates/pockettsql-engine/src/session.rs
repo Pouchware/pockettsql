@@ -9019,6 +9019,9 @@ impl Session {
                     return Ok((tf.clone(), false));
                 };
 
+                if args.iter().any(expr_needs_from_scope) {
+                    return Ok((tf.clone(), false));
+                }
                 let mut tf_vars: HashMap<String, (SqlType, SqlValue)> = HashMap::new();
                 for (i, p) in cf.params.iter().enumerate() {
                     let arg_expr = args.get(i).cloned().or_else(|| p.default.clone()).unwrap_or(Expr::Null);
@@ -9641,6 +9644,8 @@ fn register_scalar_udf_hook(
     runtime: Arc<RwLock<SessionRuntimeInfo>>,
     parse_cache: ParseCache,
 ) {
+    let rt_scalar = Arc::clone(&runtime);
+    let pc_scalar = parse_cache.clone();
     let _ = conn.create_scalar_function(
         "tsql_eval_scalar_udf",
         -1,
@@ -9666,8 +9671,8 @@ fn register_scalar_udf_hook(
             eval_scalar_udf_on_conn(
                 &conn_ref,
                 session_id,
-                &runtime,
-                &parse_cache,
+                &rt_scalar,
+                &pc_scalar,
                 &schema,
                 &fn_name,
                 &raw_args,
@@ -9680,57 +9685,62 @@ fn register_scalar_udf_hook(
             })
         },
     );
+    let _ = conn.create_scalar_function(
+        "tsql_eval_mstvf_json",
+        -1,
+        rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+        move |ctx| {
+            if ctx.len() < 2 {
+                return Err(rusqlite::Error::UserFunctionError(
+                    "tsql_eval_mstvf_json requires schema and function name".into(),
+                ));
+            }
+            let _depth_guard = UdfDepthGuard::enter()
+                .map_err(|msg| rusqlite::Error::UserFunctionError(msg.into()))?;
+            let depth = SCALAR_UDF_DEPTH.with(|d| d.get()) as i32;
+            let schema: String = ctx.get(0)?;
+            let fn_name: String = ctx.get(1)?;
+            let mut raw_args = Vec::with_capacity(ctx.len() - 2);
+            for i in 2..ctx.len() {
+                raw_args.push(rusqlite::types::Value::from(ctx.get_raw(i)));
+            }
+            // SAFETY: `ConnectionRef` is non-owning and stays strictly on the current
+            // thread for the duration of this synchronous SQLite scalar UDF callback.
+            let conn_ref = unsafe { ctx.get_connection()? };
+            eval_mstvf_json_on_conn(
+                &conn_ref,
+                session_id,
+                &runtime,
+                &parse_cache,
+                &schema,
+                &fn_name,
+                &raw_args,
+                depth,
+            )
+            .map(rusqlite::types::Value::Text)
+            .map_err(|e| {
+                rusqlite::Error::UserFunctionError(
+                    format!("TSQL_ERR_{}_{}_{}:{}", e.number, e.severity, e.state, e.message).into(),
+                )
+            })
+        },
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
-fn eval_scalar_udf_on_conn(
-    conn: &Connection,
+fn bind_and_run_udf<'c>(
+    conn: &'c Connection,
     session_id: u64,
-    runtime: &Arc<RwLock<SessionRuntimeInfo>>,
-    parse_cache: &ParseCache,
-    schema: &str,
-    fn_name: &str,
+    runtime: &'c Arc<RwLock<SessionRuntimeInfo>>,
+    params: &[ProcParam],
     raw_args: &[rusqlite::types::Value],
+    return_type: SqlType,
     nestlevel: i32,
-) -> Result<rusqlite::types::Value, SqlError> {
-    let m_opt = find_module(conn, schema, fn_name, Some("FN"))?.or_else(|| {
-        if !schema.eq_ignore_ascii_case("dbo") {
-            find_module(conn, "dbo", fn_name, Some("FN")).ok().flatten()
-        } else {
-            None
-        }
-    });
-    let Some(m) = m_opt else {
-        return Err(SqlError::new(
-            4121,
-            16,
-            1,
-            format!("Cannot find either column \"{schema}\" or the user-defined function or aggregate \"{schema}.{fn_name}\", or the name is ambiguous."),
-        ));
-    };
-    let parsed = if let Some(cached) = parse_cache.get(&m.definition) {
-        cached
-    } else {
-        let entry = build_parsed_batch_entry(parse_batches(&m.definition)?);
-        if m.definition.len() <= 8192 {
-            parse_cache.insert(m.definition.clone(), entry.clone());
-        }
-        entry
-    };
-    let Some(Stmt::CreateFunction(cf)) = parsed.batches.first().and_then(|b| b.statements.first())
-    else {
-        return Err(SqlError::internal(format!(
-            "Invalid definition for scalar UDF '{schema}.{fn_name}'"
-        )));
-    };
-    let FunctionKind::Scalar { return_type, body } = &cf.kind else {
-        return Err(SqlError::internal(format!(
-            "Function '{schema}.{fn_name}' is not a scalar function"
-        )));
-    };
-
+    init_table_vars: HashMap<String, (Vec<ColumnDef>, Vec<Vec<SqlValue>>)>,
+    body: &[Stmt],
+) -> Result<(FlowSignal, ScalarUdfVm<'c>), SqlError> {
     let mut vars: HashMap<String, (SqlType, SqlValue)> = HashMap::new();
-    for (i, p) in cf.params.iter().enumerate() {
+    for (i, p) in params.iter().enumerate() {
         let coerced = match raw_args.get(i) {
             Some(v) => {
                 let sql_val =
@@ -9748,19 +9758,189 @@ fn eval_scalar_udf_on_conn(
         runtime,
         login_name,
         vars,
+        table_vars: init_table_vars,
         rowcount: 0,
         last_error: 0,
         last_catch_error: None,
-        return_type: return_type.clone(),
+        return_type,
         nestlevel,
     };
     vm.hoist_declares(body);
-    match vm.exec_stmt_list(body)? {
+    let sig = vm.exec_stmt_list(body)?;
+    Ok((sig, vm))
+}
+
+fn load_parsed_udf(
+    conn: &Connection,
+    parse_cache: &ParseCache,
+    schema: &str,
+    fn_name: &str,
+    expected_kind: &str,
+) -> Result<ParsedBatchEntry, SqlError> {
+    let m_opt = find_module(conn, schema, fn_name, Some(expected_kind))?.or_else(|| {
+        if !schema.eq_ignore_ascii_case("dbo") {
+            find_module(conn, "dbo", fn_name, Some(expected_kind))
+                .ok()
+                .flatten()
+        } else {
+            None
+        }
+    });
+    let Some(m) = m_opt else {
+        return Err(SqlError::invalid_object(&format!("{schema}.{fn_name}")));
+    };
+    if let Some(cached) = parse_cache.get(&m.definition) {
+        return Ok(cached);
+    }
+    let entry = build_parsed_batch_entry(parse_batches(&m.definition)?);
+    if m.definition.len() <= 8192 {
+        parse_cache.insert(m.definition.clone(), entry.clone());
+    }
+    Ok(entry)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_scalar_udf_on_conn(
+    conn: &Connection,
+    session_id: u64,
+    runtime: &Arc<RwLock<SessionRuntimeInfo>>,
+    parse_cache: &ParseCache,
+    schema: &str,
+    fn_name: &str,
+    raw_args: &[rusqlite::types::Value],
+    nestlevel: i32,
+) -> Result<rusqlite::types::Value, SqlError> {
+    let parsed = load_parsed_udf(conn, parse_cache, schema, fn_name, "FN").map_err(|_| {
+        SqlError::new(
+            4121,
+            16,
+            1,
+            format!("Cannot find either column \"{schema}\" or the user-defined function or aggregate \"{schema}.{fn_name}\", or the name is ambiguous."),
+        )
+    })?;
+    let Some(Stmt::CreateFunction(cf)) = parsed.batches.first().and_then(|b| b.statements.first())
+    else {
+        return Err(SqlError::internal(format!(
+            "Invalid definition for scalar UDF '{schema}.{fn_name}'"
+        )));
+    };
+    let FunctionKind::Scalar { return_type, body } = &cf.kind else {
+        return Err(SqlError::internal(format!(
+            "Function '{schema}.{fn_name}' is not a scalar function"
+        )));
+    };
+
+    let (sig, _) = bind_and_run_udf(
+        conn,
+        session_id,
+        runtime,
+        &cf.params,
+        raw_args,
+        return_type.clone(),
+        nestlevel,
+        HashMap::new(),
+        body,
+    )?;
+    match sig {
         FlowSignal::Return(Some(v)) => {
             let coerced = coerce_value(v, return_type)?;
             Ok(sql_value_to_sqlite_param(&coerced))
         }
         _ => Ok(rusqlite::types::Value::Null),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_mstvf_json_on_conn(
+    conn: &Connection,
+    session_id: u64,
+    runtime: &Arc<RwLock<SessionRuntimeInfo>>,
+    parse_cache: &ParseCache,
+    schema: &str,
+    fn_name: &str,
+    raw_args: &[rusqlite::types::Value],
+    nestlevel: i32,
+) -> Result<String, SqlError> {
+    let parsed = load_parsed_udf(conn, parse_cache, schema, fn_name, "TF")?;
+    let Some(Stmt::CreateFunction(cf)) = parsed.batches.first().and_then(|b| b.statements.first())
+    else {
+        return Err(SqlError::internal(format!(
+            "Invalid definition for MSTVF '{schema}.{fn_name}'"
+        )));
+    };
+    let FunctionKind::MultiStatementTable {
+        return_var,
+        columns,
+        body,
+        ..
+    } = &cf.kind
+    else {
+        return Err(SqlError::internal(format!(
+            "Function '{schema}.{fn_name}' is not a multi-statement table-valued function"
+        )));
+    };
+
+    let ret_key = normalize_tv_name(return_var);
+    let mut init_tvs = HashMap::new();
+    init_tvs.insert(ret_key.clone(), (columns.clone(), Vec::new()));
+
+    let (_, mut vm) = bind_and_run_udf(
+        conn,
+        session_id,
+        runtime,
+        &cf.params,
+        raw_args,
+        SqlType::Int,
+        nestlevel,
+        init_tvs,
+        body,
+    )?;
+
+    let (_, rows) = vm.table_vars.remove(&ret_key).unwrap_or_default();
+    let json_rows: Vec<serde_json::Value> = rows
+        .into_iter()
+        .map(|row| {
+            serde_json::Value::Array(
+                row.into_iter()
+                    .map(sql_value_to_mstvf_json_cell)
+                    .collect(),
+            )
+        })
+        .collect();
+    Ok(serde_json::Value::Array(json_rows).to_string())
+}
+
+fn normalize_tv_name(raw: &str) -> String {
+    let t = raw.trim().trim_start_matches('@').to_ascii_lowercase();
+    format!("@{t}")
+}
+
+fn sql_value_to_mstvf_json_cell(val: SqlValue) -> serde_json::Value {
+    let hex_str = |bytes: &[u8]| -> String {
+        use std::fmt::Write;
+        let mut s = String::with_capacity(24 + bytes.len() * 2);
+        s.push_str("__POCKETTSQL_BLOB_HEX_V1__:");
+        for b in bytes {
+            let _ = write!(s, "{b:02x}");
+        }
+        s
+    };
+    match val {
+        SqlValue::Null => serde_json::Value::Null,
+        SqlValue::Bit(b) => serde_json::Value::Number(i64::from(b).into()),
+        SqlValue::TinyInt(v) => serde_json::Value::Number(v.into()),
+        SqlValue::SmallInt(v) => serde_json::Value::Number(v.into()),
+        SqlValue::Int(v) => serde_json::Value::Number(v.into()),
+        SqlValue::BigInt(v) => serde_json::Value::Number(v.into()),
+        SqlValue::Real(f) => serde_json::Number::from_f64(f as f64)
+            .map(serde_json::Value::Number)
+            .unwrap_or(serde_json::Value::Null),
+        SqlValue::Float(f) => serde_json::Number::from_f64(f)
+            .map(serde_json::Value::Number)
+            .unwrap_or(serde_json::Value::Null),
+        SqlValue::Guid(g) => serde_json::Value::String(hex_str(&g)),
+        SqlValue::Binary(b) => serde_json::Value::String(hex_str(&b)),
+        other => serde_json::Value::String(other.to_display_string()),
     }
 }
 
@@ -9770,6 +9950,7 @@ struct ScalarUdfVm<'c> {
     runtime: &'c Arc<RwLock<SessionRuntimeInfo>>,
     login_name: String,
     vars: HashMap<String, (SqlType, SqlValue)>,
+    table_vars: HashMap<String, (Vec<ColumnDef>, Vec<Vec<SqlValue>>)>,
     rowcount: i32,
     last_error: i32,
     last_catch_error: Option<SqlError>,
@@ -10245,6 +10426,81 @@ impl ScalarUdfVm<'_> {
                 Err(SqlError::internal(format!(
                     "EXEC '{pname}' is not permitted inside a scalar UDF."
                 )))
+            }
+            Stmt::DeclareTable { name, columns, .. } => {
+                self.table_vars
+                    .insert(normalize_tv_name(name), (columns.clone(), Vec::new()));
+                Ok(FlowSignal::None)
+            }
+            Stmt::Insert(ins) => {
+                let tv_key = normalize_tv_name(ins.table.table_name());
+                let cols_def = self
+                    .table_vars
+                    .get(&tv_key)
+                    .map(|(c, _)| c.clone())
+                    .ok_or_else(|| SqlError::invalid_object(&ins.table.display()))?;
+                let col_indices: Vec<usize> = if ins.columns.is_empty() {
+                    (0..cols_def.len()).collect()
+                } else {
+                    let mut idxs = Vec::with_capacity(ins.columns.len());
+                    for cname in &ins.columns {
+                        let pos = cols_def
+                            .iter()
+                            .position(|c| c.name.eq_ignore_ascii_case(cname))
+                            .ok_or_else(|| SqlError::invalid_column(cname))?;
+                        idxs.push(pos);
+                    }
+                    idxs
+                };
+                let mut appended = Vec::new();
+                match &ins.source {
+                    pockettsql_parser::InsertSource::Values(val_rows) => {
+                        for vrow in val_rows {
+                            let mut full = vec![SqlValue::Null; cols_def.len()];
+                            for (&ci, expr) in col_indices.iter().zip(vrow.iter()) {
+                                let v = self.eval_expr(expr, Some(&cols_def[ci].sql_type))?;
+                                full[ci] = v;
+                            }
+                            appended.push(full);
+                        }
+                    }
+                    pockettsql_parser::InsertSource::Select(sel) => {
+                        let rs = self.run_query(sel)?;
+                        for rrow in rs.rows {
+                            let mut full = vec![SqlValue::Null; cols_def.len()];
+                            for (&ci, val) in col_indices.iter().zip(rrow.into_iter()) {
+                                full[ci] = coerce_value(val, &cols_def[ci].sql_type)?;
+                            }
+                            appended.push(full);
+                        }
+                    }
+                    pockettsql_parser::InsertSource::DefaultValues => {
+                        appended.push(vec![SqlValue::Null; cols_def.len()]);
+                    }
+                    pockettsql_parser::InsertSource::Exec(_) => {
+                        return Err(SqlError::internal(
+                            "INSERT ... EXEC inside UDF table variable is not supported.",
+                        ));
+                    }
+                }
+                self.rowcount = appended.len() as i32;
+                if let Some((_, rows_vec)) = self.table_vars.get_mut(&tv_key) {
+                    rows_vec.extend(appended);
+                }
+                Ok(FlowSignal::None)
+            }
+            Stmt::Delete(del) => {
+                let tv_key = normalize_tv_name(del.target.table_name());
+                if let Some((_, rows_vec)) = self.table_vars.get_mut(&tv_key)
+                    && del.where_clause.is_none()
+                {
+                    self.rowcount = rows_vec.len() as i32;
+                    rows_vec.clear();
+                    return Ok(FlowSignal::None);
+                }
+                Err(SqlError::internal(
+                    "Filtered DELETE on table variable inside UDF is not supported.",
+                ))
             }
             Stmt::Return(expr) => {
                 let val = match expr {

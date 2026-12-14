@@ -3244,7 +3244,7 @@ fn widen_branch_type(cur: SqlType, next: &SqlType) -> SqlType {
     if cur == SqlType::Null {
         return next.clone();
     }
-    if *next == SqlType::Null {
+    if *next == SqlType::Null || cur == *next {
         return cur;
     }
     if (cur.is_numeric() || cur.is_decimal()) && (next.is_numeric() || next.is_decimal()) {
@@ -3254,11 +3254,14 @@ fn widen_branch_type(cur: SqlType, next: &SqlType) -> SqlType {
         if matches!(cur, SqlType::Real) || matches!(next, SqlType::Real) {
             return SqlType::Real;
         }
-        if cur.is_decimal() || next.is_decimal() {
+        if matches!(cur, SqlType::Decimal { .. }) || matches!(next, SqlType::Decimal { .. }) {
             return SqlType::Decimal {
                 precision: 38,
                 scale: dec_scale(&cur).max(dec_scale(next)),
             };
+        }
+        if matches!(cur, SqlType::Money) || matches!(next, SqlType::Money) {
+            return SqlType::Money;
         }
         return widen_numeric(&cur, next);
     }
@@ -3273,6 +3276,7 @@ fn widen_numeric(a: &SqlType, b: &SqlType) -> SqlType {
         (SqlType::Int, _) | (_, SqlType::Int) => SqlType::Int,
         (SqlType::SmallInt, _) | (_, SqlType::SmallInt) => SqlType::SmallInt,
         (SqlType::TinyInt, _) | (_, SqlType::TinyInt) => SqlType::TinyInt,
+        (SqlType::Bit, SqlType::Bit) => SqlType::Bit,
         _ => SqlType::Int,
     }
 }

@@ -575,7 +575,7 @@ impl Session {
                 r#"
                 SELECT s_pk.name, t_pk.name, c_pk.name,
                        s_fk.name, t_fk.name, c_fk.name,
-                       fc.constraint_column_id, f.update_action, f.delete_action,
+                       fc.constraint_column_id, f.update_referential_action, f.delete_referential_action,
                        f.name, COALESCE(pk_i.name, 'PK_' || t_pk.name)
                 FROM __sys_fks f
                 JOIN __sys_fk_columns fc ON fc.constraint_object_id = f.object_id

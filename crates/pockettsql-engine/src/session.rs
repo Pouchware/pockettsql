@@ -53,6 +53,7 @@ struct ApiCursorState {
     columns: Vec<ColumnMeta>,
     rows: Vec<Vec<SqlValue>>,
     pos: usize,
+    last_start: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -5156,6 +5157,7 @@ impl Session {
                 columns: rs.columns,
                 rows: rs.rows,
                 pos: 0,
+                last_start: 0,
             },
         );
 
@@ -5239,10 +5241,10 @@ impl Session {
                 (0, e, e)
             }
             4 => {
-                // PREV: return up to nrows strictly before last fetched slice
-                let s = st.pos.saturating_sub(nrows);
-                let e = st.pos.min(total);
-                (s, e, s)
+                // PREV: return up to nrows strictly before current fetch window
+                let e = st.last_start.min(total);
+                let s = e.saturating_sub(nrows);
+                (s, e, e)
             }
             8 => {
                 // LAST
@@ -5262,8 +5264,8 @@ impl Session {
                 (s, e, e)
             }
             32 => {
-                // RELATIVE
-                let base = st.pos as i64 + rownum;
+                // RELATIVE (from start of current fetch window)
+                let base = st.last_start as i64 + rownum;
                 let s = if base <= 0 { 0 } else { (base as usize).min(total) };
                 let e = s.saturating_add(nrows).min(total);
                 (s, e, e)
@@ -5275,6 +5277,7 @@ impl Session {
                 (s, e, e)
             }
         };
+        st.last_start = start;
         st.pos = next_pos;
         let sliced = if start < end {
             st.rows[start..end].to_vec()
@@ -5411,6 +5414,7 @@ impl Session {
                 columns: rs.columns,
                 rows: rs.rows,
                 pos: 0,
+                last_start: 0,
             },
         );
         outputs.push(ExecOutput::ReturnValue {
@@ -5744,11 +5748,13 @@ impl Session {
         params: &[RpcParam],
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
-        let source = find_param(params, "cursor_source", 1)
+        let identity = find_param(params, "cursor_identity", 2)
+            .filter(|p| !p.value.is_null())
+            .or_else(|| find_param(params, "cursor_source", 1))
             .map(|p| p.value.to_display_string())
             .unwrap_or_default();
         let mut rows = Vec::new();
-        if let Ok(handle) = source.trim().parse::<i32>()
+        if let Ok(handle) = identity.trim().parse::<i32>()
             && let Some(ac) = self.api_cursors.get(&handle)
         {
             rows.push(vec![
@@ -5762,7 +5768,7 @@ impl Session {
         } else if let Some((name, c)) = self
             .cursors
             .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(source.trim()))
+            .find(|(k, _)| k.eq_ignore_ascii_case(identity.trim()))
         {
             rows.push(vec![
                 SqlValue::String(name.clone()),
@@ -9508,7 +9514,7 @@ pub(crate) fn find_param<'a>(params: &'a [RpcParam], name: &str, pos: usize) -> 
                 .map(|n| n.trim_start_matches('@').eq_ignore_ascii_case(name))
                 .unwrap_or(false)
         })
-        .or_else(|| params.get(pos))
+        .or_else(|| params.get(pos).filter(|p| p.name.is_none()))
 }
 
 pub(crate) fn coerce_value(val: SqlValue, target: &SqlType) -> Result<SqlValue, SqlError> {

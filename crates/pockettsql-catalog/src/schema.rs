@@ -874,7 +874,8 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
         DROP VIEW IF EXISTS __view_sys_foreign_keys;
         CREATE VIEW __view_sys_foreign_keys AS
         SELECT name, object_id, parent_object_id, referenced_object_id,
-               delete_referential_action, update_referential_action
+               delete_referential_action, update_referential_action,
+               COALESCE((SELECT t.schema_id FROM __sys_tables t WHERE t.object_id = __sys_fks.parent_object_id LIMIT 1), 1) AS schema_id
         FROM __sys_fks;
 
         DROP VIEW IF EXISTS __view_sys_databases;
@@ -1061,7 +1062,8 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
         CREATE VIEW __view_sys_procedures AS
         SELECT m.name AS name, m.object_id AS object_id, m.schema_id AS schema_id,
                0 AS parent_object_id, ('P' COLLATE SQL_Latin1_General_CP1_CI_AS) AS type, 'SQL_STORED_PROCEDURE' AS type_desc,
-               m.create_date AS create_date, m.modify_date AS modify_date
+               m.create_date AS create_date, m.modify_date AS modify_date,
+               0 AS is_ms_shipped
         FROM __sys_modules m WHERE m.object_type = 'P';
 
         DROP VIEW IF EXISTS __view_sys_views;
@@ -1486,20 +1488,26 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
 
         DROP VIEW IF EXISTS __view_sys_sysprocesses;
         CREATE VIEW __view_sys_sysprocesses AS
-        SELECT 51 AS spid, 0 AS blocked, 1 AS dbid, tsql_original_login() AS loginame, 'sleeping' AS status, 'SELECT' AS cmd, tsql_db_name() AS db_name;
+        SELECT tsql_spid() AS spid, 0 AS blocked, 1 AS dbid, tsql_original_login() AS loginame,
+               'sleeping' AS status, 'SELECT' AS cmd, tsql_db_name() AS db_name,
+               'pockettsql-client' AS hostname, 'pockettsql-client' AS program_name,
+               '' AS nt_domain, '' AS nt_username, '000000000000' AS net_address,
+               'TCP/IP' AS net_library, 0 AS ecid, 0 AS kpid;
 
         DROP VIEW IF EXISTS __view_sys_dm_exec_sessions;
         CREATE VIEW __view_sys_dm_exec_sessions AS
-        SELECT 51 AS session_id, tsql_original_login() AS login_name, 'pockettsql-client' AS host_name,
+        SELECT tsql_spid() AS session_id, tsql_original_login() AS login_name, 'pockettsql-client' AS host_name,
                'pockettsql-client' AS program_name, 'running' AS status, 'SQL_Latin1_General_CP1_CI_AS' AS collation_name;
 
         DROP VIEW IF EXISTS __view_sys_dm_exec_connections;
         CREATE VIEW __view_sys_dm_exec_connections AS
-        SELECT 51 AS session_id, 51 AS connection_id, 'TCP' AS net_transport, 'TDS' AS protocol_type;
+        SELECT tsql_spid() AS session_id, tsql_spid() AS connection_id, 'TCP' AS net_transport, 'TDS' AS protocol_type,
+               '127.0.0.1' AS client_net_address, 0 AS client_tcp_port,
+               '127.0.0.1' AS local_net_address, 1434 AS local_tcp_port;
 
         DROP VIEW IF EXISTS __view_sys_dm_exec_requests;
         CREATE VIEW __view_sys_dm_exec_requests AS
-        SELECT 51 AS session_id, 0 AS request_id, 'running' AS status, 'SELECT' AS command, 0 AS blocking_session_id;
+        SELECT tsql_spid() AS session_id, 0 AS request_id, 'running' AS status, 'SELECT' AS command, 0 AS blocking_session_id;
 
         DROP VIEW IF EXISTS __view_sys_dm_db_index_usage_stats;
         CREATE VIEW __view_sys_dm_db_index_usage_stats AS
@@ -2906,6 +2914,7 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
                 sys_col(4, "referenced_object_id", SqlType::Int, false),
                 sys_col(5, "delete_referential_action", SqlType::TinyInt, true),
                 sys_col(6, "update_referential_action", SqlType::TinyInt, true),
+                sys_col(7, "schema_id", SqlType::Int, false),
             ],
         )),
         ("SYS", "DATABASES") | ("SYS", "SYSDATABASES") | ("DBO", "SYSDATABASES") => Some((
@@ -2980,6 +2989,7 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
                 sys_col(6, "type_desc", SqlType::NVarChar(Some(60)), true),
                 sys_col(7, "create_date", SqlType::DateTime, false),
                 sys_col(8, "modify_date", SqlType::DateTime, false),
+                sys_col(9, "is_ms_shipped", SqlType::Bit, false),
             ],
         )),
         ("SYS", "VIEWS") | ("SYS", "ALL_VIEWS") => Some((
@@ -3380,6 +3390,14 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
                 sys_col(5, "status", SqlType::NVarChar(Some(30)), true),
                 sys_col(6, "cmd", SqlType::NVarChar(Some(16)), true),
                 sys_col(7, "db_name", SqlType::NVarChar(Some(128)), true),
+                sys_col(8, "hostname", SqlType::NChar(128), true),
+                sys_col(9, "program_name", SqlType::NChar(128), true),
+                sys_col(10, "nt_domain", SqlType::NChar(128), true),
+                sys_col(11, "nt_username", SqlType::NChar(128), true),
+                sys_col(12, "net_address", SqlType::NChar(12), true),
+                sys_col(13, "net_library", SqlType::NChar(12), true),
+                sys_col(14, "ecid", SqlType::SmallInt, false),
+                sys_col(15, "kpid", SqlType::SmallInt, false),
             ],
         )),
         ("SYS", "DM_EXEC_SESSIONS") => Some((
@@ -3400,6 +3418,10 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
                 sys_col(2, "connection_id", SqlType::Int, true),
                 sys_col(3, "net_transport", SqlType::NVarChar(Some(40)), false),
                 sys_col(4, "protocol_type", SqlType::NVarChar(Some(40)), true),
+                sys_col(5, "client_net_address", SqlType::VarChar(Some(48)), true),
+                sys_col(6, "client_tcp_port", SqlType::Int, true),
+                sys_col(7, "local_net_address", SqlType::VarChar(Some(48)), true),
+                sys_col(8, "local_tcp_port", SqlType::Int, true),
             ],
         )),
         ("SYS", "DM_EXEC_REQUESTS") => Some((

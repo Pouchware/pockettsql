@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use pockettsql_catalog::{
     ColumnCatalogMeta, ModuleMeta, SecurityPolicyMeta, TableMeta, TemporalMeta, ensure_schema,
@@ -137,6 +137,7 @@ pub struct BindContext<'a> {
     pub order_by_consumed_by_group_sets: bool,
     pub last_identity: Option<i64>,
     pub last_catch_error: Option<SqlError>,
+    pub force_column_aliases: bool,
 }
 
 impl<'a> BindContext<'a> {
@@ -155,6 +156,7 @@ impl<'a> BindContext<'a> {
             order_by_consumed_by_group_sets: false,
             last_identity: vars.last_identity(),
             last_catch_error: vars.last_catch_error().cloned(),
+            force_column_aliases: false,
         }
     }
 
@@ -1166,7 +1168,7 @@ fn lower_single_query_spec(
                         }
                         _ => {
                             anon_counter += 1;
-                            if anon_counter == 1 {
+                            if anon_counter == 1 && !ctx.force_column_aliases {
                                 String::new()
                             } else {
                                 format!("column_{anon_counter}")
@@ -1570,6 +1572,7 @@ fn lower_table_ref(
                         && fn_upper != "GENERATE_SERIES"
                         && fn_upper != "OPENXML"
                         && fn_upper != "FN_LISTEXTENDEDPROPERTY"
+                        && fn_upper != "DM_DB_INDEX_PHYSICAL_STATS"
                     {
                         let schema = name.schema_name().unwrap_or(ctx.default_schema);
                         let tbl = name.table_name();
@@ -2764,6 +2767,44 @@ fn lower_table_factor(
                         .collect();
                     Ok((sql, scope))
                 }
+                "DM_DB_INDEX_PHYSICAL_STATS" => {
+                    for a in args {
+                        let _ = lower_expr(a, ctx, outer_scope)?;
+                    }
+                    let q_ident = sqlite_ident(&qual);
+                    let cols = [
+                        ("database_id", SqlType::SmallInt),
+                        ("object_id", SqlType::Int),
+                        ("index_id", SqlType::Int),
+                        ("partition_number", SqlType::Int),
+                        ("index_type_desc", SqlType::NVarChar(Some(60))),
+                        ("alloc_unit_type_desc", SqlType::NVarChar(Some(60))),
+                        ("index_depth", SqlType::TinyInt),
+                        ("index_level", SqlType::TinyInt),
+                        ("avg_fragmentation_in_percent", SqlType::Float),
+                        ("fragment_count", SqlType::BigInt),
+                        ("avg_fragment_size_in_pages", SqlType::Float),
+                        ("page_count", SqlType::BigInt),
+                    ];
+                    let select_cols: Vec<String> = cols
+                        .iter()
+                        .map(|(cname, _)| format!("NULL AS {}", sqlite_ident(cname)))
+                        .collect();
+                    let sql = format!("(SELECT {} WHERE 0 = 1) AS {q_ident}", select_cols.join(", "));
+                    let scope = cols
+                        .into_iter()
+                        .map(|(cname, sql_type)| ScopeColumn {
+                            qualifier: Some(qual.clone()),
+                            display_name: cname.into(),
+                            physical_name: cname.into(),
+                            sql_type,
+                            nullable: true,
+                            is_identity: false,
+                            computed_sql: None,
+                        })
+                        .collect();
+                    Ok((sql, scope))
+                }
                 _ => {
                     let schema = name.schema_name().unwrap_or(ctx.default_schema);
                     let tbl = name.table_name();
@@ -3011,6 +3052,15 @@ pub fn bind_insert(
     conn: &Connection,
     vars: &dyn SessionVarsView,
 ) -> Result<BoundWrite, SqlError> {
+    bind_insert_with_identity(stmt, conn, vars, None)
+}
+
+pub fn bind_insert_with_identity(
+    stmt: &InsertStmt,
+    conn: &Connection,
+    vars: &dyn SessionVarsView,
+    explicit_ident: Option<(&str, i64, i64)>,
+) -> Result<BoundWrite, SqlError> {
     let mut ctx = BindContext::new(conn, vars);
     let (phys, cols, meta_opt) = ctx.resolve_table_or_view(&stmt.table)?;
     let meta = meta_opt
@@ -3063,7 +3113,7 @@ pub fn bind_insert(
     };
 
     let explicit_col_count = target_cols.len() - omitted_defaults.len();
-    let col_names: Vec<String> = target_cols.iter().map(|c| sqlite_ident(&c.name)).collect();
+    let mut col_names: Vec<String> = target_cols.iter().map(|c| sqlite_ident(&c.name)).collect();
 
     let mut sql = format!("INSERT INTO {phys}");
     match &stmt.source {
@@ -3136,28 +3186,76 @@ pub fn bind_insert(
             sql.push_str(&row_sqls.join(", "));
         }
         InsertSource::Select(sel) => {
-            sql.push_str(&format!(" ({}) ", col_names.join(", ")));
-            let sub = lower_select_with_ctx(sel, &mut ctx)?;
-            if omitted_defaults.is_empty() {
-                sql.push_str(&sub.sql);
-            } else {
-                let mut def_exprs = Vec::new();
-                for od in &omitted_defaults {
-                    match od {
-                        Ok((s, n)) => {
-                            let si = ctx.push_param(SqlValue::String(s.clone()));
-                            let ni = ctx.push_param(SqlValue::String(n.clone()));
-                            def_exprs.push(format!("tsql_next_seq(?{si}, ?{ni})"));
-                        }
-                        Err(raw_sql) => def_exprs.push(raw_sql.clone()),
+            let prev_force = ctx.force_column_aliases;
+            ctx.force_column_aliases = true;
+            let sub_res = lower_select_with_ctx(sel, &mut ctx);
+            ctx.force_column_aliases = prev_force;
+            let sub = sub_res?;
+
+            let mut seen_names = HashSet::new();
+            let can_project_cols = sub.columns.len() == explicit_col_count
+                && sub.columns.iter().all(|c| {
+                    !c.name.is_empty() && seen_names.insert(c.name.to_ascii_lowercase())
+                });
+            let coerced_cols: Option<Vec<String>> = if can_project_cols {
+                let mut need_wrap = false;
+                let mut proj = Vec::with_capacity(explicit_col_count);
+                for (src_col, tgt_col) in sub.columns.iter().zip(target_cols[..explicit_col_count].iter()) {
+                    let src_ref = format!("__ins_sub.{}", sqlite_ident(&src_col.name));
+                    let is_enc = enc_cols.contains_key(&tgt_col.name.to_ascii_lowercase());
+                    if !is_enc && needs_insert_select_coercion(&src_col.sql_type, &tgt_col.sql_type) {
+                        need_wrap = true;
+                        let spec_idx = ctx.push_param(SqlValue::String(tgt_col.sql_type.serialize_spec()));
+                        proj.push(format!("tsql_convert(?{spec_idx}, {src_ref}, 0, 0)"));
+                    } else {
+                        proj.push(src_ref);
                     }
                 }
-                sql.push_str(&format!(
+                if need_wrap { Some(proj) } else { None }
+            } else {
+                None
+            };
+
+            let mut def_exprs = Vec::new();
+            for od in &omitted_defaults {
+                match od {
+                    Ok((s, n)) => {
+                        let si = ctx.push_param(SqlValue::String(s.clone()));
+                        let ni = ctx.push_param(SqlValue::String(n.clone()));
+                        def_exprs.push(format!("tsql_next_seq(?{si}, ?{ni})"));
+                    }
+                    Err(raw_sql) => def_exprs.push(raw_sql.clone()),
+                }
+            }
+
+            let has_ident = explicit_ident
+                .map(|(id_name, _, _)| {
+                    !col_names
+                        .iter()
+                        .any(|cn| cn.trim_matches('"').eq_ignore_ascii_case(id_name))
+                })
+                .unwrap_or(false);
+
+            let mut inner_sel = if let Some(proj) = coerced_cols {
+                let mut all_exprs = proj;
+                all_exprs.extend(def_exprs);
+                format!("SELECT {} FROM ({}) AS __ins_sub", all_exprs.join(", "), sub.sql)
+            } else if def_exprs.is_empty() {
+                sub.sql
+            } else {
+                format!(
                     "SELECT __ins_sub.*, {} FROM ({}) AS __ins_sub",
                     def_exprs.join(", "),
                     sub.sql
-                ));
+                )
+            };
+            if has_ident && let Some((id_name, start_val, inc)) = explicit_ident {
+                col_names.push(sqlite_ident(id_name));
+                inner_sel = format!(
+                    "SELECT __id_sub.*, ({start_val} + (ROW_NUMBER() OVER () - 1) * {inc}) FROM ({inner_sel}) AS __id_sub"
+                );
             }
+            sql.push_str(&format!(" ({}) {inner_sel}", col_names.join(", ")));
         }
         InsertSource::Exec(_) => {
             return Err(SqlError::syntax("INSERT EXEC must be executed via session.", 1));
@@ -3511,16 +3609,20 @@ pub fn bind_update(
             .table_crypto_map_cached(0, target_meta.object_id)
             .unwrap_or_default();
 
+        let target_qual = stmt
+            .alias
+            .clone()
+            .unwrap_or_else(|| stmt.target.table_name().to_string());
         let scope: Vec<ScopeColumn> = cols
             .iter()
             .map(|c| ScopeColumn {
-                qualifier: None,
+                qualifier: Some(target_qual.clone()),
                 display_name: c.name.clone(),
                 physical_name: c.name.clone(),
                 sql_type: c.sql_type.clone(),
                 nullable: c.nullable,
                 is_identity: c.is_identity,
-                computed_sql: None,
+                computed_sql: Some(format!("{phys}.{}", sqlite_ident(&c.name))),
             })
             .collect();
 
@@ -3547,7 +3649,7 @@ pub fn bind_update(
             }
         }
 
-        let rls_conds = collect_rls_predicates(&[(None, target_meta)], &scope, &mut ctx)?;
+        let rls_conds = collect_rls_predicates(&[(Some(target_qual), target_meta)], &scope, &mut ctx)?;
 
         let mut sql = format!("{cte_prefix}UPDATE {phys} SET {}", sets.join(", "));
         if let Some(top) = &stmt.top {
@@ -3855,20 +3957,24 @@ pub fn bind_delete(
         let (phys, cols, meta_opt) = ctx.resolve_table_or_view(&stmt.target)?;
         let target_meta = meta_opt.ok_or_else(|| SqlError::invalid_object(&stmt.target.display()))?;
 
+        let target_qual = stmt
+            .alias
+            .clone()
+            .unwrap_or_else(|| stmt.target.table_name().to_string());
         let scope: Vec<ScopeColumn> = cols
             .iter()
             .map(|c| ScopeColumn {
-                qualifier: None,
+                qualifier: Some(target_qual.clone()),
                 display_name: c.name.clone(),
                 physical_name: c.name.clone(),
                 sql_type: c.sql_type.clone(),
                 nullable: c.nullable,
                 is_identity: c.is_identity,
-                computed_sql: None,
+                computed_sql: Some(format!("{phys}.{}", sqlite_ident(&c.name))),
             })
             .collect();
 
-        let rls_conds = collect_rls_predicates(&[(None, target_meta)], &scope, &mut ctx)?;
+        let rls_conds = collect_rls_predicates(&[(Some(target_qual), target_meta)], &scope, &mut ctx)?;
         let mut sql = format!("{cte_prefix}DELETE FROM {phys}");
         if let Some(top) = &stmt.top {
             let mut sub = format!("SELECT rowid FROM {phys}");
@@ -4446,4 +4552,24 @@ fn set_expr_references_name(se: &SetExpr, target: &str) -> bool {
         }
         SetExpr::Parenthesized(s) => set_expr_references_name(&s.body, target),
     }
+}
+
+fn needs_insert_select_coercion(src: &SqlType, tgt: &SqlType) -> bool {
+    if src == tgt || matches!(src, SqlType::Null) {
+        return false;
+    }
+    matches!(
+        tgt,
+        SqlType::UniqueIdentifier
+            | SqlType::Bit
+            | SqlType::Decimal { .. }
+            | SqlType::Money
+            | SqlType::Date
+            | SqlType::Time(_)
+            | SqlType::DateTime
+            | SqlType::DateTime2(_)
+            | SqlType::DateTimeOffset(_)
+            | SqlType::VarBinary(_)
+            | SqlType::Binary(_)
+    )
 }

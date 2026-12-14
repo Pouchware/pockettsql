@@ -1935,6 +1935,20 @@ fn lower_function_call(
             sql_type: SqlType::NVarChar(Some(128)),
             nullable: true,
         },
+        "DATABASE_PRINCIPAL_ID" => {
+            let sql = if let Some(arg) = arg_sqls.first() {
+                format!(
+                    "(CASE LOWER(TRIM(({arg}))) WHEN 'dbo' THEN 1 WHEN 'guest' THEN 2 WHEN 'public' THEN 0 WHEN 'db_owner' THEN 16384 ELSE 1 END)"
+                )
+            } else {
+                "1".to_string()
+            };
+            BoundExpr {
+                sql,
+                sql_type: SqlType::Int,
+                nullable: true,
+            }
+        }
         "COLUMNPROPERTY" if arg_sqls.len() >= 3 => BoundExpr {
             sql: format!(
                 "(SELECT CASE UPPER(({2})) WHEN 'ALLOWSNULL' THEN c.is_nullable WHEN 'ISIDENTITY' THEN c.is_identity WHEN 'ISCOMPUTED' THEN c.is_computed WHEN 'CHARMAXLEN' THEN CASE WHEN c.max_length IN (-1, 0) THEN c.max_length WHEN c.system_type_id IN (231, 239) THEN c.max_length / 2 ELSE c.max_length END ELSE NULL END FROM __sys_columns c WHERE c.object_id = ({0}) AND c.name = ({1}) COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1)",

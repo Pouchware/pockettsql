@@ -18,6 +18,7 @@ use uuid::Uuid;
 pub struct SessionRuntimeInfo {
     pub db_name: String,
     pub login_name: String,
+    pub spid: u64,
     pub session_context: HashMap<String, String>,
     pub server_version: SqlServerVersion,
     pub compat_level: i32,
@@ -28,6 +29,7 @@ impl Default for SessionRuntimeInfo {
         Self {
             db_name: "master".into(),
             login_name: "sa".into(),
+            spid: 51,
             session_context: HashMap::new(),
             server_version: SqlServerVersion::Sql2022,
             compat_level: 160,
@@ -1144,6 +1146,10 @@ pub fn register_sqlite_extensions(
     let rt_login2 = Arc::clone(&runtime);
     conn.create_scalar_function("tsql_suser_sname", 0, FunctionFlags::SQLITE_UTF8, move |_ctx| {
         Ok(rt_login2.read().login_name.clone())
+    })?;
+    let rt_spid = Arc::clone(&runtime);
+    conn.create_scalar_function("tsql_spid", 0, FunctionFlags::SQLITE_UTF8, move |_ctx| {
+        Ok(rt_spid.read().spid as i64)
     })?;
     let rt_sc = Arc::clone(&runtime);
     conn.create_scalar_function("tsql_session_context", 1, FunctionFlags::SQLITE_UTF8, move |ctx| {
@@ -3402,6 +3408,8 @@ fn apply_dateadd(part: &str, n: i64, dt: NaiveDateTime) -> Option<NaiveDateTime>
         "minute" | "mi" | "n" => Some(dt + Duration::minutes(n)),
         "second" | "ss" | "s" => Some(dt + Duration::seconds(n)),
         "millisecond" | "ms" => Some(dt + Duration::milliseconds(n)),
+        "microsecond" | "mcs" => Some(dt + Duration::microseconds(n)),
+        "nanosecond" | "ns" => Some(dt + Duration::nanoseconds(n)),
         _ => None,
     }
 }
@@ -3440,6 +3448,8 @@ fn apply_datediff(part: &str, d1: NaiveDateTime, d2: NaiveDateTime) -> Option<i6
             Some((t2 - t1).num_seconds())
         }
         "millisecond" | "ms" => Some((d2 - d1).num_milliseconds()),
+        "microsecond" | "mcs" => (d2 - d1).num_microseconds(),
+        "nanosecond" | "ns" => (d2 - d1).num_nanoseconds(),
         _ => None,
     }
 }
@@ -3453,6 +3463,13 @@ fn apply_datepart(part: &str, dt: NaiveDateTime) -> Option<i64> {
         "hour" | "hh" => Some(dt.hour() as i64),
         "minute" | "mi" | "n" => Some(dt.minute() as i64),
         "second" | "ss" | "s" => Some(dt.second() as i64),
+        "millisecond" | "ms" => Some((dt.nanosecond() / 1_000_000) as i64),
+        "microsecond" | "mcs" => Some((dt.nanosecond() / 1_000) as i64),
+        "nanosecond" | "ns" => Some(dt.nanosecond() as i64),
+        "week" | "wk" | "ww" => {
+            let jan1 = NaiveDate::from_ymd_opt(dt.year(), 1, 1)?;
+            Some(((dt.ordinal0() + jan1.weekday().num_days_from_sunday()) / 7 + 1) as i64)
+        }
         "dayofyear" | "dy" | "y" => Some(dt.ordinal() as i64),
         "weekday" | "dw" => Some(dt.weekday().number_from_sunday() as i64),
         "iso_week" | "isowk" | "isoww" => Some(dt.iso_week().week() as i64),

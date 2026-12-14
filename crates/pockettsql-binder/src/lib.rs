@@ -6,7 +6,8 @@ pub mod subst;
 
 pub use binder::{
     BindContext, BoundQuery, BoundWrite, EmptySessionVars, ScopeColumn, SessionVarsView,
-    bind_delete, bind_insert, bind_select, bind_update, describe_undeclared_parameters,
+    bind_delete, bind_insert, bind_insert_with_identity, bind_select, bind_update,
+    describe_undeclared_parameters,
     infer_param_type_from_expr,
 };
 pub use ddl::{

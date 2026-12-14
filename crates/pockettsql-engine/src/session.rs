@@ -184,8 +184,26 @@ pub struct Session {
     in_execute_batch: bool,
     pending_wal_batches: Vec<(String, String)>,
     language: String,
+    implicit_transactions: bool,
+    rowcount_limit: i64,
+    datefirst: i32,
+    dateformat: String,
+    ansi_nulls: bool,
+    concat_null_yields_null: bool,
+    quoted_identifier: bool,
+    arithabort: bool,
+    arithignore: bool,
+    ansi_warnings: bool,
+    ansi_padding: bool,
+    ansi_null_dflt_on: bool,
+    cursor_close_on_commit: bool,
+    numeric_roundabort: bool,
+    parseonly: bool,
+    context_info: Option<Vec<u8>>,
     synced_db_catalog_ver: u64,
 }
+
+type TableVarSnapshot = (String, String, Vec<String>, Vec<Vec<rusqlite::types::Value>>);
 
 #[derive(Debug, Clone)]
 struct StagedWrite {
@@ -337,6 +355,22 @@ impl Session {
             in_execute_batch: false,
             pending_wal_batches: Vec::new(),
             language: "us_english".into(),
+            implicit_transactions: false,
+            rowcount_limit: 0,
+            datefirst: 7,
+            dateformat: "mdy".into(),
+            ansi_nulls: true,
+            concat_null_yields_null: true,
+            quoted_identifier: true,
+            arithabort: true,
+            arithignore: false,
+            ansi_warnings: true,
+            ansi_padding: true,
+            ansi_null_dflt_on: true,
+            cursor_close_on_commit: false,
+            numeric_roundabort: false,
+            parseonly: false,
+            context_info: None,
             synced_db_catalog_ver,
         };
         sess.attach_scalar_udf_hook();
@@ -568,6 +602,23 @@ impl Session {
         self.cursors.clear();
         self.fetch_status = -1;
         self.language = "us_english".into();
+        self.implicit_transactions = false;
+        self.rowcount_limit = 0;
+        self.datefirst = 7;
+        self.dateformat = "mdy".into();
+        self.ansi_nulls = true;
+        self.concat_null_yields_null = true;
+        self.quoted_identifier = true;
+        self.arithabort = true;
+        self.arithignore = false;
+        self.ansi_warnings = true;
+        self.ansi_padding = true;
+        self.ansi_null_dflt_on = true;
+        self.cursor_close_on_commit = false;
+        self.numeric_roundabort = false;
+        self.parseonly = false;
+        self.context_info = None;
+        self.sync_runtime_set_options();
 
         let cur = self.current_db();
         if !skip_tran && !cur.eq_ignore_ascii_case(&self.initial_db) {
@@ -1007,9 +1058,12 @@ impl Session {
         }
         if let Some(sp) = savepoint {
             if self.tx_sqlite_active {
+                let tv_snap = self.snapshot_table_vars();
                 self.conn
                     .execute_batch(&format!("ROLLBACK TO SAVEPOINT \"{sp}\""))
                     .map_err(|e| self.map_sqlite_err(e))?;
+                self.restore_table_vars(tv_snap);
+                self.prune_rolled_back_temp_tables();
             } else if let Some(idx) = self
                 .tx_staged_ops
                 .iter()
@@ -1027,8 +1081,11 @@ impl Session {
             return Ok(());
         }
         if self.tx_sqlite_active {
+            let tv_snap = self.snapshot_table_vars();
             let _ = self.conn.execute_batch("ROLLBACK");
             self.tx_sqlite_active = false;
+            self.restore_table_vars(tv_snap);
+            self.prune_rolled_back_temp_tables();
         }
         self.trancount = 0;
         self.xact_uncommittable = false;
@@ -1735,6 +1792,20 @@ impl Session {
                 "A severe error occurred on the current command. Operation cancelled by user.",
             ));
         }
+        if self.parseonly {
+            let is_parseonly_off = matches!(
+                stmt,
+                Stmt::SetOption(opt)
+                    if opt.option.eq_ignore_ascii_case("PARSEONLY")
+                        && opt.value.eq_ignore_ascii_case("OFF")
+            );
+            if !is_parseonly_off {
+                return Ok(FlowSignal::None);
+            }
+        }
+        if self.implicit_transactions && self.trancount == 0 && stmt_starts_implicit_tx(stmt) {
+            self.begin_tx()?;
+        }
         if !self.tx_staged_ops.is_empty()
             && !matches!(
                 stmt,
@@ -1849,7 +1920,10 @@ impl Session {
                     return self.emit_planner_showplan(eff_sel, &plan, outputs);
                 }
 
-                let mut rs_opt = if !self.fmtonly && self.tx_staged_ops.is_empty() {
+                let mut rs_opt = if !self.fmtonly
+                    && self.tx_staged_ops.is_empty()
+                    && !self.has_nondefault_planner_set_options()
+                {
                     match pockettsql_planner::try_plan_and_execute(
                         eff_sel,
                         &self.conn,
@@ -3601,22 +3675,128 @@ impl Session {
                 Ok(FlowSignal::None)
             }
             Stmt::SetOption(opt) => {
+                let on = opt.value.eq_ignore_ascii_case("ON");
                 if opt.option.eq_ignore_ascii_case("NOCOUNT") {
-                    self.nocount = opt.value.eq_ignore_ascii_case("ON");
+                    self.nocount = on;
                 } else if opt.option.eq_ignore_ascii_case("XACT_ABORT") {
-                    self.xact_abort = opt.value.eq_ignore_ascii_case("ON");
+                    self.xact_abort = on;
                 } else if opt.option.eq_ignore_ascii_case("FMTONLY") {
-                    self.fmtonly = opt.value.eq_ignore_ascii_case("ON");
+                    self.fmtonly = on;
+                } else if opt.option.eq_ignore_ascii_case("IMPLICIT_TRANSACTIONS") {
+                    self.implicit_transactions = on;
+                } else if opt.option.eq_ignore_ascii_case("ANSI_NULLS") {
+                    self.ansi_nulls = on;
+                } else if opt.option.eq_ignore_ascii_case("CONCAT_NULL_YIELDS_NULL") {
+                    self.concat_null_yields_null = on;
+                } else if opt.option.eq_ignore_ascii_case("QUOTED_IDENTIFIER") {
+                    self.quoted_identifier = on;
+                } else if opt.option.eq_ignore_ascii_case("ARITHABORT") {
+                    self.arithabort = on;
+                } else if opt.option.eq_ignore_ascii_case("ARITHIGNORE") {
+                    self.arithignore = on;
+                } else if opt.option.eq_ignore_ascii_case("ANSI_WARNINGS") {
+                    self.ansi_warnings = on;
+                } else if opt.option.eq_ignore_ascii_case("ANSI_PADDING") {
+                    self.ansi_padding = on;
+                } else if opt.option.eq_ignore_ascii_case("ANSI_NULL_DFLT_ON") {
+                    self.ansi_null_dflt_on = on;
+                } else if opt.option.eq_ignore_ascii_case("CURSOR_CLOSE_ON_COMMIT") {
+                    self.cursor_close_on_commit = on;
+                } else if opt.option.eq_ignore_ascii_case("NUMERIC_ROUNDABORT") {
+                    self.numeric_roundabort = on;
+                } else if opt.option.eq_ignore_ascii_case("PARSEONLY") {
+                    self.parseonly = on;
+                } else if opt.option.eq_ignore_ascii_case("ANSI_DEFAULTS") {
+                    self.ansi_nulls = on;
+                    self.ansi_null_dflt_on = on;
+                    self.ansi_padding = on;
+                    self.ansi_warnings = on;
+                    self.cursor_close_on_commit = on;
+                    self.implicit_transactions = on;
+                    self.quoted_identifier = on;
+                } else if opt.option.eq_ignore_ascii_case("ROWCOUNT") {
+                    let n = if let Some(expr) = &opt.value_expr {
+                        let v = self.eval_expr_typed(expr, Some(&SqlType::BigInt))?;
+                        sql_value_as_i64(&v).ok_or_else(|| {
+                            SqlError::syntax("Incorrect syntax near SET ROWCOUNT.", 1)
+                        })?
+                    } else {
+                        opt.value.trim().parse::<i64>().unwrap_or(0)
+                    };
+                    if n < 0 {
+                        return Err(SqlError::new(
+                            195,
+                            15,
+                            10,
+                            "SET ROWCOUNT value must be >= 0.",
+                        ));
+                    }
+                    self.rowcount_limit = n;
+                } else if opt.option.eq_ignore_ascii_case("DATEFIRST") {
+                    let df = if let Some(expr) = &opt.value_expr {
+                        let v = self.eval_expr_typed(expr, Some(&SqlType::Int))?;
+                        sql_value_as_i64(&v).unwrap_or(0) as i32
+                    } else {
+                        opt.value.trim().parse::<i32>().unwrap_or(0)
+                    };
+                    if !(1..=7).contains(&df) {
+                        return Err(SqlError::new(
+                            1091,
+                            16,
+                            1,
+                            format!("Cannot use the DATEFIRST value {df}; must be between 1 and 7."),
+                        ));
+                    }
+                    self.datefirst = df;
+                } else if opt.option.eq_ignore_ascii_case("DATEFORMAT") {
+                    let resolved = if let Some(var_name) = opt.value.strip_prefix('@') {
+                        self.vars
+                            .get(&var_name.to_ascii_lowercase())
+                            .filter(|(_, v)| !v.is_null())
+                            .map(|(_, v)| v.to_display_string())
+                            .unwrap_or_default()
+                    } else {
+                        opt.value.clone()
+                    }
+                    .trim()
+                    .to_ascii_lowercase();
+                    if !matches!(
+                        resolved.as_str(),
+                        "mdy" | "dmy" | "ymd" | "ydm" | "myd" | "dym"
+                    ) {
+                        return Err(SqlError::new(
+                            2931,
+                            16,
+                            1,
+                            format!("The dateformat value '{resolved}' is invalid."),
+                        ));
+                    }
+                    self.dateformat = resolved;
+                } else if opt.option.eq_ignore_ascii_case("CONTEXT_INFO") {
+                    let bytes = if let Some(expr) = &opt.value_expr {
+                        let v = self.eval_expr_typed(expr, Some(&SqlType::VarBinary(Some(128))))?;
+                        match v {
+                            SqlValue::Null => None,
+                            SqlValue::Binary(b) => Some(b.into_iter().take(128).collect()),
+                            other => {
+                                let b = other.to_display_string().into_bytes();
+                                Some(b.into_iter().take(128).collect())
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    self.context_info = bytes;
                 } else if opt.option.eq_ignore_ascii_case("STATISTICS IO") {
-                    self.stats_io = opt.value.eq_ignore_ascii_case("ON");
+                    self.stats_io = on;
                 } else if opt.option.eq_ignore_ascii_case("STATISTICS TIME") {
-                    self.stats_time = opt.value.eq_ignore_ascii_case("ON");
+                    self.stats_time = on;
                 } else if opt.option.eq_ignore_ascii_case("SHOWPLAN_TEXT") {
-                    self.showplan_text = opt.value.eq_ignore_ascii_case("ON");
+                    self.showplan_text = on;
                 } else if opt.option.eq_ignore_ascii_case("SHOWPLAN_XML") {
-                    self.showplan_xml = opt.value.eq_ignore_ascii_case("ON");
+                    self.showplan_xml = on;
                 } else if opt.option.eq_ignore_ascii_case("IDENTITY_INSERT") {
-                    if opt.value.eq_ignore_ascii_case("ON") {
+                    if on {
                         self.identity_insert_table = Some("ON".into());
                     } else {
                         self.identity_insert_table = None;
@@ -3625,9 +3805,13 @@ impl Session {
                     if let Some(lvl) = IsolationLevel::parse_tsql(&opt.value) {
                         self.isolation_level = lvl;
                     }
-                } else if opt.option.eq_ignore_ascii_case("LOCK_TIMEOUT")
-                    && let Ok(ms) = opt.value.trim().parse::<i64>()
-                {
+                } else if opt.option.eq_ignore_ascii_case("LOCK_TIMEOUT") {
+                    let ms = if let Some(expr) = &opt.value_expr {
+                        let v = self.eval_expr_typed(expr, Some(&SqlType::Int))?;
+                        sql_value_as_i64(&v).unwrap_or(-1)
+                    } else {
+                        opt.value.trim().parse::<i64>().unwrap_or(-1)
+                    };
                     self.lock_timeout_ms = ms;
                 } else if opt.option.eq_ignore_ascii_case("LANGUAGE") {
                     let resolved = if let Some(var_name) = opt.value.strip_prefix('@') {
@@ -3643,6 +3827,7 @@ impl Session {
                         self.language = resolved;
                     }
                 }
+                self.sync_runtime_set_options();
                 Ok(FlowSignal::None)
             }
             Stmt::If {
@@ -5912,6 +6097,166 @@ impl Session {
         }
     }
 
+    fn sync_runtime_set_options(&self) {
+        let mut rt = self.runtime.write();
+        rt.datefirst = self.datefirst;
+        rt.dateformat = self.dateformat.clone();
+        rt.arithabort = self.arithabort;
+        rt.arithignore = self.arithignore;
+        rt.ansi_warnings = self.ansi_warnings;
+        rt.context_info = self.context_info.clone();
+    }
+
+    fn has_nondefault_planner_set_options(&self) -> bool {
+        !self.ansi_nulls
+            || !self.concat_null_yields_null
+            || !self.quoted_identifier
+            || !self.arithabort
+            || self.arithignore
+            || !self.ansi_warnings
+            || self.rowcount_limit > 0
+    }
+
+    fn options_bitmask(&self) -> i32 {
+        let mut mask = 0i32;
+        if self.implicit_transactions {
+            mask |= 2;
+        }
+        if self.cursor_close_on_commit {
+            mask |= 4;
+        }
+        if self.ansi_warnings {
+            mask |= 8;
+        }
+        if self.ansi_padding {
+            mask |= 16;
+        }
+        if self.ansi_nulls {
+            mask |= 32;
+        }
+        if self.arithabort {
+            mask |= 64;
+        }
+        if self.arithignore {
+            mask |= 128;
+        }
+        if self.quoted_identifier {
+            mask |= 256;
+        }
+        if self.nocount {
+            mask |= 512;
+        }
+        if self.ansi_null_dflt_on {
+            mask |= 1024;
+        }
+        if self.concat_null_yields_null {
+            mask |= 4096;
+        }
+        if self.numeric_roundabort {
+            mask |= 8192;
+        }
+        if self.xact_abort {
+            mask |= 16384;
+        }
+        mask
+    }
+
+    fn snapshot_table_vars(&self) -> Vec<TableVarSnapshot> {
+        let mut out = Vec::new();
+        for (k, meta) in &self.temp_tables {
+            if !k.starts_with('@') {
+                continue;
+            }
+            let phys = &meta.physical_name;
+            let Ok(ddl) = self.conn.query_row(
+                "SELECT sql FROM sqlite_temp_master WHERE type='table' AND name = ?1",
+                rusqlite::params![phys],
+                |r| r.get::<_, String>(0),
+            ) else {
+                continue;
+            };
+            let mut idx_ddls = Vec::new();
+            if let Ok(mut istmt) = self.conn.prepare(
+                "SELECT sql FROM sqlite_temp_master WHERE type='index' AND tbl_name = ?1 AND sql IS NOT NULL",
+            ) && let Ok(mut irows) = istmt.query(rusqlite::params![phys])
+            {
+                while let Ok(Some(r)) = irows.next() {
+                    if let Ok(s) = r.get::<_, String>(0) {
+                        idx_ddls.push(s);
+                    }
+                }
+            }
+            let mut saved_rows = Vec::new();
+            let sel_sql = format!("SELECT * FROM {}", sqlite_ident(phys));
+            if let Ok(mut qstmt) = self.conn.prepare(&sel_sql) {
+                let ncols = qstmt.column_count();
+                if let Ok(mut qrows) = qstmt.query([]) {
+                    while let Ok(Some(r)) = qrows.next() {
+                        let mut vals = Vec::with_capacity(ncols);
+                        for i in 0..ncols {
+                            vals.push(r.get::<_, rusqlite::types::Value>(i).unwrap_or(rusqlite::types::Value::Null));
+                        }
+                        saved_rows.push(vals);
+                    }
+                }
+            }
+            out.push((phys.clone(), ddl, idx_ddls, saved_rows));
+        }
+        out
+    }
+
+    fn restore_table_vars(&self, snap: Vec<TableVarSnapshot>) {
+        for (phys, ddl, idx_ddls, rows) in snap {
+            let _ = self
+                .conn
+                .execute_batch(&format!("DROP TABLE IF EXISTS {}", sqlite_ident(&phys)));
+            if self.conn.execute_batch(&ddl).is_err() {
+                continue;
+            }
+            for idx_sql in idx_ddls {
+                let _ = self.conn.execute_batch(&idx_sql);
+            }
+            if let Some(first) = rows.first()
+                && !first.is_empty()
+            {
+                let placeholders: Vec<String> = (1..=first.len()).map(|i| format!("?{i}")).collect();
+                let ins_sql = format!(
+                    "INSERT INTO {} VALUES ({})",
+                    sqlite_ident(&phys),
+                    placeholders.join(", ")
+                );
+                if let Ok(mut stmt) = self.conn.prepare(&ins_sql) {
+                    for row in rows {
+                        let _ = stmt.execute(rusqlite::params_from_iter(row.iter()));
+                    }
+                }
+            }
+        }
+    }
+
+    fn prune_rolled_back_temp_tables(&mut self) {
+        let stale: Vec<String> = self
+            .temp_tables
+            .iter()
+            .filter(|(k, meta)| {
+                !k.starts_with('@')
+                    && self
+                        .conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM sqlite_temp_master WHERE type='table' AND name = ?1",
+                            rusqlite::params![&meta.physical_name],
+                            |r| r.get::<_, i64>(0),
+                        )
+                        .unwrap_or(0)
+                        == 0
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in stale {
+            self.temp_tables.remove(&k);
+        }
+    }
+
     fn exec_select_into(
         &mut self,
         sel: &SelectStmt,
@@ -7104,6 +7449,16 @@ impl SessionVarsView for Session {
                 SqlType::NVarChar(Some(128)),
                 SqlValue::String(self.language.clone()),
             )),
+            "DATEFIRST" => Some((
+                SqlType::TinyInt,
+                SqlValue::TinyInt(self.datefirst as u8),
+            )),
+            "LOCK_TIMEOUT" => Some((
+                SqlType::Int,
+                SqlValue::Int(self.lock_timeout_ms as i32),
+            )),
+            "OPTIONS" => Some((SqlType::Int, SqlValue::Int(self.options_bitmask()))),
+            "MICROSOFTVERSION" => Some((SqlType::Int, SqlValue::Int(0x1000_03E8_u32 as i32))),
             "XACT_STATE" => Some((
                 SqlType::SmallInt,
                 SqlValue::SmallInt(if self.xact_uncommittable {
@@ -7144,6 +7499,42 @@ impl SessionVarsView for Session {
 
     fn compat_level(&self) -> i32 {
         self.runtime.read().compat_level
+    }
+
+    fn ansi_nulls(&self) -> bool {
+        self.ansi_nulls
+    }
+
+    fn concat_null_yields_null(&self) -> bool {
+        self.concat_null_yields_null
+    }
+
+    fn quoted_identifier(&self) -> bool {
+        self.quoted_identifier
+    }
+
+    fn arithabort(&self) -> bool {
+        self.arithabort
+    }
+
+    fn arithignore(&self) -> bool {
+        self.arithignore
+    }
+
+    fn ansi_warnings(&self) -> bool {
+        self.ansi_warnings
+    }
+
+    fn datefirst(&self) -> i32 {
+        self.datefirst
+    }
+
+    fn dateformat(&self) -> &str {
+        &self.dateformat
+    }
+
+    fn rowcount_limit(&self) -> i64 {
+        self.rowcount_limit
     }
 
     fn current_database(&self) -> String {
@@ -10064,6 +10455,22 @@ impl SessionVarsView for ScalarUdfVm<'_> {
         self.runtime.read().compat_level
     }
 
+    fn arithabort(&self) -> bool {
+        self.runtime.read().arithabort
+    }
+
+    fn arithignore(&self) -> bool {
+        self.runtime.read().arithignore
+    }
+
+    fn ansi_warnings(&self) -> bool {
+        self.runtime.read().ansi_warnings
+    }
+
+    fn datefirst(&self) -> i32 {
+        self.runtime.read().datefirst
+    }
+
     fn current_database(&self) -> String {
         self.runtime.read().db_name.clone()
     }
@@ -10886,5 +11293,81 @@ fn extract_col_exprs_for_select_assign(
             tz: Box::new(extract_col_exprs_for_select_assign(tz, assigned, col_proj)),
         },
         other => other.clone(),
+    }
+}
+
+fn select_has_table_source(sel: &SelectStmt) -> bool {
+    match &sel.body {
+        SetExpr::Query(q) => {
+            !q.from.is_empty()
+                || q.into.is_some()
+                || q.projection.iter().any(|item| match item {
+                    SelectItem::Expr { expr, .. } => expr_has_subquery(expr),
+                    _ => false,
+                })
+        }
+        SetExpr::SetOp { .. } | SetExpr::Parenthesized(_) => true,
+    }
+}
+
+fn expr_has_subquery(expr: &Expr) -> bool {
+    match expr {
+        Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => true,
+        Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } | Expr::Cast { expr, .. } => {
+            expr_has_subquery(expr)
+        }
+        Expr::Convert { expr, style, .. } => {
+            expr_has_subquery(expr) || style.as_deref().is_some_and(expr_has_subquery)
+        }
+        Expr::BinaryOp { left, right, .. } | Expr::IsDistinctFrom { left, right, .. } => {
+            expr_has_subquery(left) || expr_has_subquery(right)
+        }
+        Expr::Case {
+            operand,
+            when_clauses,
+            else_clause,
+        } => {
+            operand.as_deref().is_some_and(expr_has_subquery)
+                || when_clauses
+                    .iter()
+                    .any(|(w, t)| expr_has_subquery(w) || expr_has_subquery(t))
+                || else_clause.as_deref().is_some_and(expr_has_subquery)
+        }
+        _ => false,
+    }
+}
+
+fn stmt_starts_implicit_tx(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Insert(_)
+        | Stmt::Update(_)
+        | Stmt::Delete(_)
+        | Stmt::Merge(_)
+        | Stmt::TruncateTable { .. } => true,
+        Stmt::Select(sel) => select_has_table_source(sel),
+        _ => {
+            stmt_is_ddl_like(stmt)
+                && !matches!(
+                    stmt,
+                    Stmt::CreateDatabase { .. }
+                        | Stmt::DropDatabase { .. }
+                        | Stmt::AlterDatabase { .. }
+                )
+        }
+    }
+}
+
+fn sql_value_as_i64(v: &SqlValue) -> Option<i64> {
+    match v {
+        SqlValue::Bit(b) => Some(i64::from(*b)),
+        SqlValue::TinyInt(u) => Some(*u as i64),
+        SqlValue::SmallInt(s) => Some(*s as i64),
+        SqlValue::Int(i) => Some(*i as i64),
+        SqlValue::BigInt(b) => Some(*b),
+        SqlValue::Real(f) => Some(*f as i64),
+        SqlValue::Float(f) => Some(*f as i64),
+        SqlValue::Decimal(d) => Some((d.unscaled / 10i128.pow(d.scale as u32)) as i64),
+        SqlValue::String(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
     }
 }

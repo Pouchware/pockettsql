@@ -130,45 +130,19 @@ pub fn lower_expr(
                 nullable: false,
             })
         }
-        Expr::Ident(name) => match resolve_scope_col(None, name, scope, ctx.outer_scope.len()) {
-            Ok(col) => Ok(BoundExpr {
-                sql: col.sql_ref(),
-                sql_type: col.sql_type,
-                nullable: col.nullable,
-            }),
-            Err(_)
-                if name.eq_ignore_ascii_case("CURRENT_USER")
-                    || name.eq_ignore_ascii_case("SESSION_USER") =>
-            {
-                let u_idx = ctx.push_param(SqlValue::String(ctx.vars.current_user().to_string()));
+        Expr::QuotedIdent(name) => {
+            if !ctx.vars.quoted_identifier() {
+                let idx = ctx.push_param(SqlValue::String(name.clone()));
                 Ok(BoundExpr {
-                    sql: format!("?{u_idx}"),
-                    sql_type: SqlType::NVarChar(Some(128)),
+                    sql: format!("?{idx}"),
+                    sql_type: SqlType::VarChar(None),
                     nullable: false,
                 })
+            } else {
+                lower_ident_expr(name, ctx, scope)
             }
-            Err(_) if name.eq_ignore_ascii_case("SYSTEM_USER") => Ok(BoundExpr {
-                sql: "tsql_suser_sname()".into(),
-                sql_type: SqlType::NVarChar(Some(128)),
-                nullable: false,
-            }),
-            Err(_) if name.eq_ignore_ascii_case("CURRENT_DATE") => {
-                if ctx.vars.compat_level() < 170 {
-                    return Err(SqlError::invalid_column("CURRENT_DATE"));
-                }
-                Ok(BoundExpr {
-                    sql: "tsql_current_date()".into(),
-                    sql_type: SqlType::Date,
-                    nullable: false,
-                })
-            }
-            Err(_) if name.eq_ignore_ascii_case("CURRENT_TIMESTAMP") => Ok(BoundExpr {
-                sql: "tsql_getdate()".into(),
-                sql_type: SqlType::DateTime,
-                nullable: false,
-            }),
-            Err(e) => Err(e),
-        },
+        }
+        Expr::Ident(name) => lower_ident_expr(name, ctx, scope),
         Expr::CompoundIdent(parts) => {
             let col_name = parts.last().map(|s| s.as_str()).unwrap_or("");
             if parts.len() == 2 && col_name == "__pockettsql_tgt_rowid" {
@@ -283,8 +257,16 @@ pub fn lower_expr(
                             nullable,
                         })
                     } else if l.sql_type.is_string() || r.sql_type.is_string() {
+                        let sql = if !ctx.vars.concat_null_yields_null() {
+                            format!(
+                                "(COALESCE(CAST(({}) AS TEXT), '') || COALESCE(CAST(({}) AS TEXT), ''))",
+                                l.sql, r.sql
+                            )
+                        } else {
+                            format!("(({}) || ({}))", l.sql, r.sql)
+                        };
                         Ok(BoundExpr {
-                            sql: format!("(({}) || ({}))", l.sql, r.sql),
+                            sql,
                             sql_type: SqlType::NVarChar(None),
                             nullable,
                         })
@@ -391,8 +373,19 @@ pub fn lower_expr(
                             nullable,
                         })
                     } else {
+                        let suppress = ctx.vars.arithignore()
+                            || (!ctx.vars.arithabort() && !ctx.vars.ansi_warnings());
+                        let sql = if suppress {
+                            format!(
+                                "(CASE WHEN CAST(({r}) AS REAL) = 0.0 THEN NULL ELSE (({l}) / ({r})) END)",
+                                l = l.sql,
+                                r = r.sql
+                            )
+                        } else {
+                            format!("(({}) / ({}))", l.sql, r.sql)
+                        };
                         Ok(BoundExpr {
-                            sql: format!("(({}) / ({}))", l.sql, r.sql),
+                            sql,
                             sql_type: SqlType::Float,
                             nullable,
                         })
@@ -443,26 +436,47 @@ pub fn lower_expr(
                         BinaryOp::Ge => ">=",
                         _ => unreachable!(),
                     };
+                    let use_ansi_null_off = !ctx.vars.ansi_nulls()
+                        && matches!(op, BinaryOp::Eq | BinaryOp::Neq)
+                        && (matches!(left.as_ref(), Expr::Null | Expr::Var(_))
+                            || matches!(right.as_ref(), Expr::Null | Expr::Var(_)));
+                    let eff_sym = if use_ansi_null_off {
+                        if matches!(op, BinaryOp::Eq) { "IS" } else { "IS NOT" }
+                    } else {
+                        sym
+                    };
                     let has_explicit_collate = matches!(left.as_ref(), Expr::Collate { .. })
                         || matches!(right.as_ref(), Expr::Collate { .. });
                     let sql = if l.sql_type.is_decimal() || r.sql_type.is_decimal() {
-                        format!("(tsql_dec_cmp({}, {}) {} 0)", l.sql, r.sql, sym)
+                        if use_ansi_null_off {
+                            let eq_expr = format!(
+                                "((({}) IS NULL AND ({}) IS NULL) OR (tsql_dec_cmp({}, {}) = 0))",
+                                l.sql, r.sql, l.sql, r.sql
+                            );
+                            if matches!(op, BinaryOp::Eq) {
+                                eq_expr
+                            } else {
+                                format!("(NOT {eq_expr})")
+                            }
+                        } else {
+                            format!("(tsql_dec_cmp({}, {}) {} 0)", l.sql, r.sql, sym)
+                        }
                     } else if matches!(l.sql_type, SqlType::DateTimeOffset(_))
                         || matches!(r.sql_type, SqlType::DateTimeOffset(_))
                     {
                         format!(
                             "(({}) {} ({}) COLLATE DateTimeOffset_UTC)",
-                            l.sql, sym, r.sql
+                            l.sql, eff_sym, r.sql
                         )
                     } else if matches!(l.sql_type, SqlType::HierarchyId)
                         || matches!(r.sql_type, SqlType::HierarchyId)
                     {
                         format!(
                             "(({}) {} ({}) COLLATE TSQL_HIERARCHYID)",
-                            l.sql, sym, r.sql
+                            l.sql, eff_sym, r.sql
                         )
                     } else if has_explicit_collate {
-                        format!("(({}) {} ({}))", l.sql, sym, r.sql)
+                        format!("(({}) {} ({}))", l.sql, eff_sym, r.sql)
                     } else if l.sql_type.is_string() || r.sql_type.is_string() {
                         let coll = infer_expr_collation(left, ctx)
                             .filter(|c| !c.eq_ignore_ascii_case("SQL_Latin1_General_CP1_CI_AS"))
@@ -471,9 +485,9 @@ pub fn lower_expr(
                                     .filter(|c| !c.eq_ignore_ascii_case("SQL_Latin1_General_CP1_CI_AS"))
                             })
                             .unwrap_or_else(|| "SQL_Latin1_General_CP1_CI_AS".to_string());
-                        format!("(({}) {} ({}) COLLATE {coll})", l.sql, sym, r.sql)
+                        format!("(({}) {} ({}) COLLATE {coll})", l.sql, eff_sym, r.sql)
                     } else {
-                        format!("(({}) {} ({}))", l.sql, sym, r.sql)
+                        format!("(({}) {} ({}))", l.sql, eff_sym, r.sql)
                     };
                     Ok(BoundExpr {
                         sql,
@@ -1465,6 +1479,24 @@ fn lower_function_call(
             sql_type: SqlType::NVarChar(None),
             nullable: true,
         },
+        "CONTEXT_INFO" => BoundExpr {
+            sql: "tsql_context_info()".into(),
+            sql_type: SqlType::VarBinary(Some(128)),
+            nullable: true,
+        },
+        "ROWCOUNT_BIG" => {
+            let val = match ctx.resolve_sys_var("ROWCOUNT") {
+                Ok((_, SqlValue::Int(i))) => SqlValue::BigInt(i as i64),
+                Ok((_, SqlValue::BigInt(b))) => SqlValue::BigInt(b),
+                _ => SqlValue::BigInt(0),
+            };
+            let idx = ctx.push_param(val);
+            BoundExpr {
+                sql: format!("?{idx}"),
+                sql_type: SqlType::BigInt,
+                nullable: false,
+            }
+        }
         "SCOPE_IDENTITY" => {
             let val = match ctx.last_identity {
                 Some(id) => SqlValue::BigInt(id),
@@ -3479,4 +3511,50 @@ fn lower_objectproperty_sql(id_e: &str, prop_e: &str, include_basetype: bool) ->
             ELSE NULL END) \
           END)"
     )
+}
+
+fn lower_ident_expr(
+    name: &str,
+    ctx: &mut BindContext<'_>,
+    scope: &[ScopeColumn],
+) -> Result<BoundExpr, SqlError> {
+    match resolve_scope_col(None, name, scope, ctx.outer_scope.len()) {
+        Ok(col) => Ok(BoundExpr {
+            sql: col.sql_ref(),
+            sql_type: col.sql_type,
+            nullable: col.nullable,
+        }),
+        Err(_)
+            if name.eq_ignore_ascii_case("CURRENT_USER")
+                || name.eq_ignore_ascii_case("SESSION_USER") =>
+        {
+            let u_idx = ctx.push_param(SqlValue::String(ctx.vars.current_user().to_string()));
+            Ok(BoundExpr {
+                sql: format!("?{u_idx}"),
+                sql_type: SqlType::NVarChar(Some(128)),
+                nullable: false,
+            })
+        }
+        Err(_) if name.eq_ignore_ascii_case("SYSTEM_USER") => Ok(BoundExpr {
+            sql: "tsql_suser_sname()".into(),
+            sql_type: SqlType::NVarChar(Some(128)),
+            nullable: false,
+        }),
+        Err(_) if name.eq_ignore_ascii_case("CURRENT_DATE") => {
+            if ctx.vars.compat_level() < 170 {
+                return Err(SqlError::invalid_column("CURRENT_DATE"));
+            }
+            Ok(BoundExpr {
+                sql: "tsql_current_date()".into(),
+                sql_type: SqlType::Date,
+                nullable: false,
+            })
+        }
+        Err(_) if name.eq_ignore_ascii_case("CURRENT_TIMESTAMP") => Ok(BoundExpr {
+            sql: "tsql_getdate()".into(),
+            sql_type: SqlType::DateTime,
+            nullable: false,
+        }),
+        Err(e) => Err(e),
+    }
 }

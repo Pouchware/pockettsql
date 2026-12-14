@@ -534,7 +534,8 @@ pub fn expr_is_supported(expr: &Expr) -> bool {
         | Expr::Binary(_)
         | Expr::Var(_)
         | Expr::SysVar(_)
-        | Expr::Ident(_) => true,
+        | Expr::Ident(_)
+        | Expr::QuotedIdent(_) => true,
         Expr::CompoundIdent(parts) => parts.len() <= 3,
         Expr::Unary { expr, .. }
         | Expr::IsNull { expr, .. }
@@ -808,7 +809,7 @@ fn qualify_unqualified_or_rebind_alias(
     col_map: &HashMap<String, String>,
 ) -> Expr {
     match expr {
-        Expr::Ident(col) => {
+        Expr::Ident(col) | Expr::QuotedIdent(col) => {
             let mapped = col_map
                 .get(&col.to_ascii_lowercase())
                 .cloned()
@@ -965,7 +966,7 @@ fn resolve_and_canonicalize_expr(
         | Expr::Binary(_)
         | Expr::Var(_)
         | Expr::SysVar(_) => Some(expr.clone()),
-        Expr::Ident(col) => {
+        Expr::Ident(col) | Expr::QuotedIdent(col) => {
             let col_low = col.to_ascii_lowercase();
             let mut found: Option<(usize, String)> = None;
             for (i, r) in rels.iter().enumerate() {
@@ -3143,7 +3144,7 @@ fn can_expr_be_null(expr: &Expr, rels: &[RelScanSpec], extra_conjs: &[Expr]) -> 
     match expr {
         Expr::Null => true,
         Expr::Bool(_) | Expr::Int(_) | Expr::Float(_) | Expr::String { .. } | Expr::Binary(_) => false,
-        Expr::Ident(_) | Expr::CompoundIdent(_) => {
+        Expr::Ident(_) | Expr::QuotedIdent(_) | Expr::CompoundIdent(_) => {
             let Some((qual, col)) = extract_col_ref(expr) else {
                 return true;
             };
@@ -3382,7 +3383,7 @@ fn resolve_subquery_expr(
         | Expr::Binary(_)
         | Expr::Var(_)
         | Expr::SysVar(_) => Some(expr.clone()),
-        Expr::Ident(col) => {
+        Expr::Ident(col) | Expr::QuotedIdent(col) => {
             let col_low = col.to_ascii_lowercase();
             let phys = sub_rel
                 .col_alias_map

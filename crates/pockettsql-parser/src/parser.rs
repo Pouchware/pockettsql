@@ -4289,6 +4289,7 @@ impl<'a> Parser<'a> {
             return Ok(Stmt::SetOption(SetOptionStmt {
                 option: "IDENTITY_INSERT".into(),
                 value: val,
+                value_expr: None,
             }));
         }
         if option.eq_ignore_ascii_case("STATISTICS") {
@@ -4297,6 +4298,7 @@ impl<'a> Parser<'a> {
             return Ok(Stmt::SetOption(SetOptionStmt {
                 option: format!("STATISTICS {}", kind.to_ascii_uppercase()),
                 value: val,
+                value_expr: None,
             }));
         }
         if option.eq_ignore_ascii_case("TRANSACTION") {
@@ -4309,15 +4311,39 @@ impl<'a> Parser<'a> {
             return Ok(Stmt::SetOption(SetOptionStmt {
                 option: "TRANSACTION ISOLATION LEVEL".into(),
                 value: parts.join(" "),
+                value_expr: None,
             }));
         }
-        if option.eq_ignore_ascii_case("LOCK_TIMEOUT") {
-            let neg = self.eat_tok(&TokenKind::Minus);
-            let n = self.parse_i64_lit()?;
+        if option.eq_ignore_ascii_case("LOCK_TIMEOUT")
+            || option.eq_ignore_ascii_case("ROWCOUNT")
+            || option.eq_ignore_ascii_case("DATEFIRST")
+            || option.eq_ignore_ascii_case("CONTEXT_INFO")
+        {
+            let expr = self.parse_expr()?;
+            let value = match &expr {
+                Expr::Int(n) => n.clone(),
+                Expr::Unary {
+                    op: UnaryOp::Minus,
+                    expr: inner,
+                } => match inner.as_ref() {
+                    Expr::Int(n) => format!("-{n}"),
+                    _ => String::new(),
+                },
+                Expr::Var(v) => format!("@{v}"),
+                Expr::String { value, .. } => value.clone(),
+                _ => String::new(),
+            };
             return Ok(Stmt::SetOption(SetOptionStmt {
-                option: "LOCK_TIMEOUT".into(),
-                value: if neg { format!("-{n}") } else { n.to_string() },
+                option,
+                value,
+                value_expr: Some(expr),
             }));
+        }
+
+        // Support comma-separated SET options, e.g. SET ANSI_NULLS, QUOTED_IDENTIFIER ON
+        let mut options = vec![option];
+        while self.eat_tok(&TokenKind::Comma) {
+            options.push(self.parse_identifier()?);
         }
 
         let value = match self.peek() {
@@ -4352,7 +4378,26 @@ impl<'a> Parser<'a> {
             _ => String::new(),
         };
 
-        Ok(Stmt::SetOption(SetOptionStmt { option, value }))
+        if options.len() == 1 {
+            Ok(Stmt::SetOption(SetOptionStmt {
+                option: options.into_iter().next().unwrap(),
+                value,
+                value_expr: None,
+            }))
+        } else {
+            Ok(Stmt::BeginEnd(
+                options
+                    .into_iter()
+                    .map(|opt| {
+                        Stmt::SetOption(SetOptionStmt {
+                            option: opt,
+                            value: value.clone(),
+                            value_expr: None,
+                        })
+                    })
+                    .collect(),
+            ))
+        }
     }
 
     fn parse_if(&mut self) -> Result<Stmt, SqlError> {
@@ -5221,6 +5266,13 @@ impl<'a> Parser<'a> {
                 kind: TokenKind::BracketIdent(_) | TokenKind::QuotedIdent(_),
                 ..
             }) => {
+                let is_quoted_ident = matches!(
+                    self.peek(),
+                    Some(Token {
+                        kind: TokenKind::QuotedIdent(_),
+                        ..
+                    })
+                );
                 let obj = self.parse_object_name()?;
                 if self.eat_tok(&TokenKind::LParen) {
                     let fn_up = obj.table_name().to_ascii_uppercase();
@@ -5430,7 +5482,12 @@ impl<'a> Parser<'a> {
                     });
                 }
                 if obj.parts.len() == 1 {
-                    Ok(Expr::Ident(obj.parts.into_iter().next().unwrap()))
+                    let s = obj.parts.into_iter().next().unwrap();
+                    if is_quoted_ident {
+                        Ok(Expr::QuotedIdent(s))
+                    } else {
+                        Ok(Expr::Ident(s))
+                    }
                 } else {
                     Ok(Expr::CompoundIdent(obj.parts))
                 }

@@ -42,6 +42,39 @@ pub trait SessionVarsView {
     fn compat_level(&self) -> i32 {
         160
     }
+    fn ansi_nulls(&self) -> bool {
+        true
+    }
+    fn concat_null_yields_null(&self) -> bool {
+        true
+    }
+    fn quoted_identifier(&self) -> bool {
+        true
+    }
+    fn arithabort(&self) -> bool {
+        true
+    }
+    fn arithignore(&self) -> bool {
+        false
+    }
+    fn ansi_warnings(&self) -> bool {
+        true
+    }
+    fn datefirst(&self) -> i32 {
+        7
+    }
+    fn dateformat(&self) -> &str {
+        "mdy"
+    }
+    fn rowcount_limit(&self) -> i64 {
+        0
+    }
+    fn last_catch_procedure(&self) -> Option<&str> {
+        None
+    }
+    fn trigger_nestlevel(&self, _obj_id: Option<i64>, _kind: Option<&str>) -> i32 {
+        0
+    }
     fn current_database(&self) -> String {
         "master".to_string()
     }
@@ -585,8 +618,13 @@ pub fn lower_select_with_ctx(
         } else {
             format!("__top.\"__pockettsql_top_rnk\" <= ({top_sql}) ORDER BY __top.\"__pockettsql_top_rnk\" ASC")
         };
+        let rc_limit = if ctx.vars.rowcount_limit() > 0 {
+            format!(" LIMIT {}", ctx.vars.rowcount_limit())
+        } else {
+            String::new()
+        };
         let wrapped = format!(
-            "SELECT {} FROM ({sql}) AS __top WHERE {filter_sql}",
+            "SELECT {} FROM ({sql}) AS __top WHERE {filter_sql}{rc_limit}",
             out_select_cols.join(", ")
         );
         return Ok(BoundQuery {
@@ -598,16 +636,29 @@ pub fn lower_select_with_ctx(
 
     sql.push_str(&order_clause);
 
+    let rc = ctx.vars.rowcount_limit();
     if let Some(off) = &stmt.offset {
         let bo = lower_expr(off, ctx, &scope_for_order)?;
         if let Some(fet) = &stmt.fetch {
             let bf = lower_expr(fet, ctx, &scope_for_order)?;
-            sql.push_str(&format!(" LIMIT {} OFFSET {}", bf.sql, bo.sql));
+            if rc > 0 {
+                sql.push_str(&format!(" LIMIT MIN({}, {rc}) OFFSET {}", bf.sql, bo.sql));
+            } else {
+                sql.push_str(&format!(" LIMIT {} OFFSET {}", bf.sql, bo.sql));
+            }
+        } else if rc > 0 {
+            sql.push_str(&format!(" LIMIT {rc} OFFSET {}", bo.sql));
         } else {
             sql.push_str(&format!(" LIMIT -1 OFFSET {}", bo.sql));
         }
     } else if let Some((top_sql, _, _)) = top_spec_opt {
-        sql.push_str(&format!(" LIMIT {top_sql}"));
+        if rc > 0 {
+            sql.push_str(&format!(" LIMIT MIN(CAST(({top_sql}) AS INTEGER), {rc})"));
+        } else {
+            sql.push_str(&format!(" LIMIT {top_sql}"));
+        }
+    } else if rc > 0 {
+        sql.push_str(&format!(" LIMIT {rc}"));
     }
 
     Ok(BoundQuery {
@@ -3652,7 +3703,8 @@ pub fn bind_update(
         let rls_conds = collect_rls_predicates(&[(Some(target_qual), target_meta)], &scope, &mut ctx)?;
 
         let mut sql = format!("{cte_prefix}UPDATE {phys} SET {}", sets.join(", "));
-        if let Some(top) = &stmt.top {
+        let rc = ctx.vars.rowcount_limit();
+        if stmt.top.is_some() || rc > 0 {
             let mut sub = format!("SELECT rowid FROM {phys}");
             let mut sub_where = Vec::new();
             if let Some(w) = &stmt.where_clause {
@@ -3663,8 +3715,17 @@ pub fn bind_update(
             if !sub_where.is_empty() {
                 sub.push_str(&format!(" WHERE {}", sub_where.join(" AND ")));
             }
-            let top_limit = lower_dml_top_limit(top, &phys, None, stmt.where_clause.as_ref(), &mut ctx, &scope)?;
-            sub.push_str(&format!(" LIMIT {top_limit}"));
+            let eff_limit = if let Some(top) = &stmt.top {
+                let top_limit = lower_dml_top_limit(top, &phys, None, stmt.where_clause.as_ref(), &mut ctx, &scope)?;
+                if rc > 0 {
+                    format!("MIN({top_limit}, {rc})")
+                } else {
+                    top_limit
+                }
+            } else {
+                rc.to_string()
+            };
+            sub.push_str(&format!(" LIMIT {eff_limit}"));
             sql.push_str(&format!(" WHERE rowid IN ({sub})"));
         } else {
             let mut w_parts = Vec::new();
@@ -3749,7 +3810,8 @@ pub fn bind_update(
     if !where_parts.is_empty() {
         sql.push_str(&format!(" WHERE {}", where_parts.join(" AND ")));
     }
-    if let Some(top) = &stmt.top {
+    let rc = ctx.vars.rowcount_limit();
+    if stmt.top.is_some() || rc > 0 {
         let mut sub_from = format!("{target_phys} AS {}", sqlite_ident(&target_qual));
         if !other_from_sqls.is_empty() {
             sub_from.push_str(&format!(", {}", other_from_sqls.join(", ")));
@@ -3771,9 +3833,18 @@ pub fn bind_update(
         } else {
             format!(" WHERE {}", sub_conds.join(" AND "))
         };
-        let top_limit = lower_dml_top_limit(top, &target_phys, Some(&sub_from), stmt.where_clause.as_ref(), &mut ctx, &scope)?;
+        let eff_limit = if let Some(top) = &stmt.top {
+            let top_limit = lower_dml_top_limit(top, &target_phys, Some(&sub_from), stmt.where_clause.as_ref(), &mut ctx, &scope)?;
+            if rc > 0 {
+                format!("MIN({top_limit}, {rc})")
+            } else {
+                top_limit
+            }
+        } else {
+            rc.to_string()
+        };
         let sub = format!(
-            "SELECT {}.rowid FROM {sub_from}{sub_where} LIMIT {top_limit}",
+            "SELECT {}.rowid FROM {sub_from}{sub_where} LIMIT {eff_limit}",
             sqlite_ident(&target_qual)
         );
         if where_parts.is_empty() {
@@ -3976,7 +4047,8 @@ pub fn bind_delete(
 
         let rls_conds = collect_rls_predicates(&[(Some(target_qual), target_meta)], &scope, &mut ctx)?;
         let mut sql = format!("{cte_prefix}DELETE FROM {phys}");
-        if let Some(top) = &stmt.top {
+        let rc = ctx.vars.rowcount_limit();
+        if stmt.top.is_some() || rc > 0 {
             let mut sub = format!("SELECT rowid FROM {phys}");
             let mut sub_where = Vec::new();
             if let Some(w) = &stmt.where_clause {
@@ -3987,8 +4059,17 @@ pub fn bind_delete(
             if !sub_where.is_empty() {
                 sub.push_str(&format!(" WHERE {}", sub_where.join(" AND ")));
             }
-            let top_limit = lower_dml_top_limit(top, &phys, None, stmt.where_clause.as_ref(), &mut ctx, &scope)?;
-            sub.push_str(&format!(" LIMIT {top_limit}"));
+            let eff_limit = if let Some(top) = &stmt.top {
+                let top_limit = lower_dml_top_limit(top, &phys, None, stmt.where_clause.as_ref(), &mut ctx, &scope)?;
+                if rc > 0 {
+                    format!("MIN({top_limit}, {rc})")
+                } else {
+                    top_limit
+                }
+            } else {
+                rc.to_string()
+            };
+            sub.push_str(&format!(" LIMIT {eff_limit}"));
             sql.push_str(&format!(" WHERE rowid IN ({sub})"));
         } else {
             let mut w_parts = Vec::new();
@@ -4063,10 +4144,17 @@ pub fn bind_delete(
     if !sub_where.is_empty() {
         sub.push_str(&format!(" WHERE {}", sub_where.join(" AND ")));
     }
+    let rc = ctx.vars.rowcount_limit();
     if let Some(top) = &stmt.top {
         let sub_from = from_sqls.join(", ");
         let top_limit = lower_dml_top_limit(top, &target_phys, Some(&sub_from), stmt.where_clause.as_ref(), &mut ctx, &scope)?;
-        sub.push_str(&format!(" LIMIT {top_limit}"));
+        if rc > 0 {
+            sub.push_str(&format!(" LIMIT MIN({top_limit}, {rc})"));
+        } else {
+            sub.push_str(&format!(" LIMIT {top_limit}"));
+        }
+    } else if rc > 0 {
+        sub.push_str(&format!(" LIMIT {rc}"));
     }
 
     let mut sql = format!("{cte_prefix}DELETE FROM {target_phys} WHERE rowid IN ({sub})");

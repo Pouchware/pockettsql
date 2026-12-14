@@ -54,7 +54,7 @@ impl RowSchema {
                     .iter()
                     .position(|m| m.rel_idx == usize::MAX && m.col_lower == c)
             }
-            Expr::Ident(name) => {
+            Expr::Ident(name) | Expr::QuotedIdent(name) => {
                 let low = name.to_ascii_lowercase();
                 self.cols.iter().position(|m| m.col_lower == low)
             }
@@ -3064,6 +3064,14 @@ pub fn eval_expr(
     {
         return Ok(row[slot].clone());
     }
+    if let Expr::QuotedIdent(s) = expr {
+        if !vars.quoted_identifier() {
+            return Ok(SqlValue::String(s.clone()));
+        }
+        if let Some(slot) = schema.resolve_slot(expr) {
+            return Ok(row[slot].clone());
+        }
+    }
 
     match expr {
         Expr::Null => Ok(SqlValue::Null),
@@ -3219,7 +3227,9 @@ pub fn eval_expr(
                 {
                     return Ok(SqlValue::String(format!("{a}{b}")));
                 }
-                eval_numeric_binop(*op, &lv, &rv)
+                let suppress_div0 =
+                    vars.arithignore() || (!vars.arithabort() && !vars.ansi_warnings());
+                eval_numeric_binop(*op, &lv, &rv, suppress_div0)
             }
         },
         Expr::IsNull { expr, negated } => {
@@ -3370,7 +3380,12 @@ pub fn eval_expr(
     }
 }
 
-fn eval_numeric_binop(op: BinaryOp, lv: &SqlValue, rv: &SqlValue) -> Result<SqlValue, SqlError> {
+fn eval_numeric_binop(
+    op: BinaryOp,
+    lv: &SqlValue,
+    rv: &SqlValue,
+    suppress_div0: bool,
+) -> Result<SqlValue, SqlError> {
     if matches!(op, BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor) {
         let li = sql_as_i128(lv).ok_or_else(|| SqlError::internal("bitwise operand not int"))? as i64;
         let ri = sql_as_i128(rv).ok_or_else(|| SqlError::internal("bitwise operand not int"))? as i64;
@@ -3384,6 +3399,9 @@ fn eval_numeric_binop(op: BinaryOp, lv: &SqlValue, rv: &SqlValue) -> Result<SqlV
 
     if let (Some(li), Some(ri)) = (sql_as_i128(lv), sql_as_i128(rv)) {
         if matches!(op, BinaryOp::Div | BinaryOp::Mod) && ri == 0 {
+            if suppress_div0 {
+                return Ok(SqlValue::Null);
+            }
             return Err(SqlError::new(
                 8134,
                 16,
@@ -3412,6 +3430,9 @@ fn eval_numeric_binop(op: BinaryOp, lv: &SqlValue, rv: &SqlValue) -> Result<SqlV
 
     if let (Some(lf), Some(rf)) = (sql_as_f64(lv), sql_as_f64(rv)) {
         if matches!(op, BinaryOp::Div | BinaryOp::Mod) && rf == 0.0 {
+            if suppress_div0 {
+                return Ok(SqlValue::Null);
+            }
             return Err(SqlError::new(
                 8134,
                 16,

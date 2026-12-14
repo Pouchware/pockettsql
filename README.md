@@ -31,6 +31,7 @@ sqlcmd -S 127.0.0.1,1433 -U sa -P TestPass123! -N disable -Q "SELECT @@VERSION, 
 # Migrate directly from a live SQL Server instance or offline .bacpac archive
 cargo run -p pockettsql-migrate -- live --source "Server=127.0.0.1,1433;User Id=sa;Password=YourPass!;Encrypt=Require;TrustServerCertificate=True" --all-user-dbs --data-dir ./data --replace --verify --json
 cargo run -p pockettsql-migrate -- bacpac --input ./backup.bacpac --db AppDb --data-dir ./data --replace --verify --json
+cargo run -p pockettsql-migrate -- assess --input ./schema.sql --format text
 
 # Run the .NET 10 compatibility test suite (Microsoft.Data.SqlClient, Dapper, EF Core 10)
 cargo build --bin pockettsql-server
@@ -57,7 +58,7 @@ docker compose -f docker-compose.oracle.yml up -d
 - `pockettsql-engine` — Stateful session execution engine, procedural T-SQL VM, and built-in system procedures
 - `pockettsql-tds` — MS-TDS 7.4 wire protocol framing, token encoders, `PRELOGIN`/`LOGIN7`/`SQL_BATCH`/`RPC`/`TRANSACTION_MANAGER`
 - `pockettsql-server` — Standalone CLI binary and Tokio TCP server
-- `pockettsql-migrate` — SQL Server → pockettsql migration toolkit (`live` MS-TDS extractor + offline DacFx `.bacpac` importer CLI & library)
+- `pockettsql-migrate` — SQL Server → pockettsql migration & compatibility assessment toolkit (`live` MS-TDS extractor, offline DacFx `.bacpac` importer, and `assess` T-SQL/`.bacpac`/live analyzer)
 
 ## Compatibility Highlights (v0.16 – v0.20)
 
@@ -107,6 +108,14 @@ docker compose -f docker-compose.oracle.yml up -d
   - **OLTP Parity Retained**: Go Pinned Table Point Lookup (16W) **85,290 QPS**, `SELECT 1` **82,216 QPS**.
 - **SQL Server Live TDS & `.bacpac` Migration Toolkit (`v0.40`)**: Added `crates/pockettsql-migrate` (`pockettsql-migrate` CLI + Rust library) and full-type persistent `TdsClient` in `pockettsql-tds` (`Encrypt=Disable|Optional|Require|Strict`, MS-TDS 7.4 `TransactionDescriptor` batch headers, and X.509 v1 SPKI fallback in `TrustAllServerCertVerifier` for SQL Server self-signed TLS certificates). Supports live single/multi-DB (`--all-user-dbs`, `--databases`) schema, constraint, `INCLUDE`/`WHERE` index (`CREATE INDEX ... INCLUDE (...)` now natively parsed/indexed), sequence, TVP, synonym, module (views/functions/SPs/triggers dependency-ordered), chunked row streaming, and `IDENTITY` reseed migration, plus offline DacFx `.bacpac` (`model.xml` via `roxmltree` + UTF-16LE/mixed-endian `.BCP` binary stream decoding across nullable & `NOT NULL` prefixes), `--dry-run`, `--verify` row/value equivalence checks, `--replace`, and `--json`, verified against live Microsoft SQL Server 2022 + DacFx 170 and always-on E2E suites (`/healthz` `0.40.0`).
 - **Cross-Platform Windows, Linux & macOS Support (`v0.41`)**: Replaced hardcoded `/etc/ssl/...` CA lookups in `pockettsql-tds` (`tls.rs` and `fedauth.rs`) with cross-platform `rustls-native-certs` + `webpki-roots` fallback (`load_system_root_certs`) for native Windows Cert Store / macOS Keychain / Linux CA support; made TDE VFS path key normalization (`\\?\` / `\\?\UNC\` stripping + Windows backslash/case folding) and atomic file replacement (`replace_file_cross_platform` & `remove_file_retry`) Windows-safe; updated all Rust/C#/Node/Go test suites for `.exe` binary lookup and pure-Rust `PATH` search; packaged `pockettsql-migrate` alongside `pockettsql-server` in `Dockerfile`; expanded `.github/workflows/ci.yml` to a `ubuntu-latest`/`windows-latest`/`macos-latest` matrix; and added `.github/workflows/release.yml` for Linux (`x86_64`/`aarch64`), macOS (`aarch64`), and Windows (`x86_64`) release archives (`/healthz` `0.41.0`).
+
+## Babelfish-Informed Compatibility & Assessment Wave (`v0.61` – `v0.65`)
+
+- **Real `SET` Session Semantics & `@table` Rollback Survival (`v0.61`)**: Enforced `IMPLICIT_TRANSACTIONS`, `ROWCOUNT`, `DATEFIRST`, `DATEFORMAT`, `ANSI_NULLS`, `CONCAT_NULL_YIELDS_NULL`, `QUOTED_IDENTIFIER`, `ARITHABORT` / `ARITHIGNORE` / `ANSI_WARNINGS`, `PARSEONLY`, `CONTEXT_INFO`, and `ANSI_DEFAULTS`, plus `@@OPTIONS`, `@@DATEFIRST`, `@@LOCK_TIMEOUT`, `@@MICROSOFTVERSION`, `ROWCOUNT_BIG()`, and snapshot/restore isolation so `@table` variables survive `ROLLBACK TRAN` / `SAVE TRAN` rollbacks.
+- **Babelfish Built-in Function Parity (`v0.62`)**: Added `ERROR_PROCEDURE()`, `TRIGGER_NESTLEVEL([obj_id])`, `HOST_ID()`, `IDENT_SEED()`, `IDENT_INCR()`, `STRING_ESCAPE(..., 'json')`, `BINARY_CHECKSUM(* | expr...)`, `sys.fn_varbintohexstr`, `sys.fn_varbintohexsubstring`, AES-256-GCM `ENCRYPTBYPASSPHRASE` / `DECRYPTBYPASSPHRASE`, and `COLLATIONPROPERTY`, `TYPEPROPERTY`, `LOGINPROPERTY`, and `ASSEMBLYPROPERTY`.
+- **ODBC/JDBC Catalog SPs, `sp_reset_connection` & API Cursors (`v0.63`)**: Added `sp_datatype_info`, `sp_server_info`, `sp_statistics`, `sp_special_columns`, `sp_stored_procedures`, `sp_sproc_columns`, `sp_lock`, wired `sp_reset_connection` RPC, and completed API cursor RPCs (`sp_cursorprepare`, `sp_cursorexecute`, `sp_cursorunprepare`, `sp_cursor`, `sp_cursor_list`, `sp_describe_cursor` alongside `sp_cursoropen`/`sp_cursorfetch`/`sp_cursoroption`/`sp_cursorclose`).
+- **Constraints, `OPENQUERY`, Partitioning, DB Roles & `pockettsql-migrate assess` (`v0.64`)**: Implemented `ALTER TABLE ... [WITH CHECK | WITH NOCHECK] CHECK | NOCHECK CONSTRAINT { ALL | name }` (`is_disabled`/`is_not_trusted`, `Msg 547`), `OPENQUERY(server, 'query')`, `CREATE/DROP PARTITION FUNCTION`, `CREATE/DROP PARTITION SCHEME`, `$PARTITION.pf(val)` + `sys.partition_*`, fixed DB role enforcement (`db_denydatareader`, `db_denydatawriter`, `db_ddladmin`) + `dbo` ownership chaining + dynamic SQL chain break, full DDL cache invalidation, `ALTER VIEW/PROCEDURE/FUNCTION/TRIGGER` parser dispatch, and `pockettsql-migrate assess` (`.sql`, `.bacpac`, live `--source`, `text`/`json`).
+- **Babelfish T-SQL/TDS Compatibility Suite (`v0.65`)**: Verified 108 scenarios in `crates/pockettsql-server/tests/babelfish_compat_test.rs` covering `Engine` and live MS-TDS wire RPCs (`sp_reset_connection`, ODBC catalog SPs, ProcID API cursors), collations, `TRY/CATCH`, `MERGE`, `APPLY`, `PIVOT/UNPIVOT`, JSON/XML, time zones, window frames, `TVP`, and `MSTVF`.
 
 ## Architectural Scope Boundaries
 

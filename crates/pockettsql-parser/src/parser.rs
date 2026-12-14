@@ -2722,24 +2722,7 @@ impl<'a> Parser<'a> {
             return Ok(Stmt::CreateTable(self.parse_create_table()?));
         }
         if self.eat_kw("VIEW") {
-            let name = self.parse_object_name()?;
-            let columns = if self.eat_tok(&TokenKind::LParen) {
-                let cols = self.parse_ident_list()?;
-                self.expect_tok(&TokenKind::RParen)?;
-                cols
-            } else {
-                Vec::new()
-            };
-            self.expect_kw("AS")?;
-            let query = Box::new(self.parse_select()?);
-            let raw_sql = self.slice_raw(start_tok_idx, self.pos);
-            return Ok(Stmt::CreateView(CreateViewStmt {
-                name,
-                or_alter,
-                columns,
-                query,
-                raw_sql,
-            }));
+            return self.parse_view_def(start_tok_idx, or_alter);
         }
         if !or_alter && self.eat_kw("TYPE") {
             let name = self.parse_object_name()?;
@@ -2819,206 +2802,13 @@ impl<'a> Parser<'a> {
             return Ok(Stmt::CreateSynonym { name, target });
         }
         if self.eat_kw("PROCEDURE") || self.eat_kw("PROC") {
-            let name = self.parse_object_name()?;
-            let has_parens = self.eat_tok(&TokenKind::LParen);
-            let mut params = Vec::new();
-            if has_parens || matches!(self.peek(), Some(Token { kind: TokenKind::Var(_), .. })) {
-                if !(has_parens && self.check_tok(&TokenKind::RParen)) {
-                    loop {
-                        let pname = match self.advance() {
-                            Some(Token {
-                                kind: TokenKind::Var(v),
-                                ..
-                            }) => v.clone(),
-                            _ => return Err(self.unexpected()),
-                        };
-                        let _ = self.eat_kw("AS");
-                        let saved = self.pos;
-                        let (sql_type, table_type) = match self.parse_sql_type() {
-                            Ok(ty) => (ty, None),
-                            Err(_) => {
-                                self.pos = saved;
-                                (SqlType::NVarChar(None), Some(self.parse_object_name()?))
-                            }
-                        };
-                        let default = if self.eat_tok(&TokenKind::Eq) {
-                            Some(self.parse_expr()?)
-                        } else {
-                            None
-                        };
-                        let mut is_output = self.eat_kw("OUTPUT") || self.eat_kw("OUT");
-                        let is_readonly = self.eat_kw("READONLY");
-                        if !is_output {
-                            is_output = self.eat_kw("OUTPUT") || self.eat_kw("OUT");
-                        }
-                        params.push(ProcParam {
-                            name: pname,
-                            sql_type,
-                            default,
-                            is_output,
-                            table_type,
-                            is_readonly,
-                        });
-                        if !self.eat_tok(&TokenKind::Comma) {
-                            break;
-                        }
-                    }
-                }
-                if has_parens {
-                    self.expect_tok(&TokenKind::RParen)?;
-                }
-            }
-            self.skip_module_with_options();
-            self.expect_kw("AS")?;
-            let body = if self.is_block_begin() {
-                vec![self.parse_begin()?]
-            } else {
-                self.parse_stmt_list(true)?
-            };
-            let raw_sql = self.slice_raw(start_tok_idx, self.pos);
-            return Ok(Stmt::CreateProcedure(CreateProcedureStmt {
-                name,
-                or_alter,
-                params,
-                body,
-                raw_sql,
-            }));
+            return self.parse_procedure_def(start_tok_idx, or_alter);
         }
         if self.eat_kw("FUNCTION") {
-            let name = self.parse_object_name()?;
-            self.expect_tok(&TokenKind::LParen)?;
-            let mut params = Vec::new();
-            if !self.check_tok(&TokenKind::RParen) {
-                loop {
-                    let pname = match self.advance() {
-                        Some(Token {
-                            kind: TokenKind::Var(v),
-                            ..
-                        }) => v.clone(),
-                        _ => return Err(self.unexpected()),
-                    };
-                    let _ = self.eat_kw("AS");
-                    let sql_type = self.parse_sql_type()?;
-                    let default = if self.eat_tok(&TokenKind::Eq) {
-                        Some(self.parse_expr()?)
-                    } else {
-                        None
-                    };
-                    params.push(ProcParam {
-                        name: pname,
-                        sql_type,
-                        default,
-                        is_output: false,
-                        table_type: None,
-                        is_readonly: false,
-                    });
-                    if !self.eat_tok(&TokenKind::Comma) {
-                        break;
-                    }
-                }
-            }
-            self.expect_tok(&TokenKind::RParen)?;
-            self.expect_kw("RETURNS")?;
-            let kind = if self.eat_kw("TABLE") {
-                self.skip_module_with_options();
-                self.expect_kw("AS")?;
-                self.expect_kw("RETURN")?;
-                let query = if self.eat_tok(&TokenKind::LParen) {
-                    let q = Box::new(self.parse_select()?);
-                    self.expect_tok(&TokenKind::RParen)?;
-                    q
-                } else {
-                    Box::new(self.parse_select()?)
-                };
-                FunctionKind::InlineTable { query }
-            } else if matches!(self.peek(), Some(Token { kind: TokenKind::Var(_), .. })) {
-                let return_var = match self.advance() {
-                    Some(Token {
-                        kind: TokenKind::Var(v),
-                        ..
-                    }) => v.clone(),
-                    _ => unreachable!(),
-                };
-                self.expect_kw("TABLE")?;
-                let (columns, constraints, _) = self.parse_table_body()?;
-                self.skip_module_with_options();
-                let _ = self.eat_kw("AS");
-                let body = if self.is_block_begin() {
-                    vec![self.parse_begin()?]
-                } else {
-                    self.parse_stmt_list(true)?
-                };
-                FunctionKind::MultiStatementTable {
-                    return_var,
-                    columns,
-                    constraints,
-                    body,
-                }
-            } else {
-                let return_type = self.parse_sql_type()?;
-                self.skip_module_with_options();
-                let _ = self.eat_kw("AS");
-                let body = if self.is_block_begin() {
-                    vec![self.parse_begin()?]
-                } else {
-                    self.parse_stmt_list(true)?
-                };
-                FunctionKind::Scalar { return_type, body }
-            };
-            let raw_sql = self.slice_raw(start_tok_idx, self.pos);
-            return Ok(Stmt::CreateFunction(CreateFunctionStmt {
-                name,
-                or_alter,
-                params,
-                kind,
-                raw_sql,
-            }));
+            return self.parse_function_def(start_tok_idx, or_alter);
         }
         if self.eat_kw("TRIGGER") {
-            let name = self.parse_object_name()?;
-            self.expect_kw("ON")?;
-            let table = self.parse_object_name()?;
-            let mut is_instead_of = false;
-            if self.eat_kw("AFTER") || self.eat_kw("FOR") {
-                // accepted
-            } else if self.eat_kw("INSTEAD") {
-                self.expect_kw("OF")?;
-                is_instead_of = true;
-            } else {
-                return Err(self.unexpected());
-            }
-            let mut events = Vec::new();
-            loop {
-                if self.eat_kw("INSERT") {
-                    events.push(TriggerEvent::Insert);
-                } else if self.eat_kw("UPDATE") {
-                    events.push(TriggerEvent::Update);
-                } else if self.eat_kw("DELETE") {
-                    events.push(TriggerEvent::Delete);
-                } else {
-                    return Err(self.unexpected());
-                }
-                if !self.eat_tok(&TokenKind::Comma) {
-                    break;
-                }
-            }
-            self.skip_module_with_options();
-            self.expect_kw("AS")?;
-            let body = if self.is_block_begin() {
-                vec![self.parse_begin()?]
-            } else {
-                self.parse_stmt_list(true)?
-            };
-            let raw_sql = self.slice_raw(start_tok_idx, self.pos);
-            return Ok(Stmt::CreateTrigger(CreateTriggerStmt {
-                name,
-                or_alter,
-                table,
-                events,
-                is_instead_of,
-                body,
-                raw_sql,
-            }));
+            return self.parse_trigger_def(start_tok_idx, or_alter);
         }
 
         if !or_alter && self.eat_kw("SEQUENCE") {
@@ -3936,8 +3726,247 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn parse_view_def(&mut self, start_tok_idx: usize, or_alter: bool) -> Result<Stmt, SqlError> {
+        let name = self.parse_object_name()?;
+        let columns = if self.eat_tok(&TokenKind::LParen) {
+            let cols = self.parse_ident_list()?;
+            self.expect_tok(&TokenKind::RParen)?;
+            cols
+        } else {
+            Vec::new()
+        };
+        self.expect_kw("AS")?;
+        let query = Box::new(self.parse_select()?);
+        let raw_sql = self.slice_raw(start_tok_idx, self.pos);
+        Ok(Stmt::CreateView(CreateViewStmt {
+            name,
+            or_alter,
+            columns,
+            query,
+            raw_sql,
+        }))
+    }
+
+    fn parse_procedure_def(&mut self, start_tok_idx: usize, or_alter: bool) -> Result<Stmt, SqlError> {
+        let name = self.parse_object_name()?;
+        let has_parens = self.eat_tok(&TokenKind::LParen);
+        let mut params = Vec::new();
+        if has_parens || matches!(self.peek(), Some(Token { kind: TokenKind::Var(_), .. })) {
+            if !(has_parens && self.check_tok(&TokenKind::RParen)) {
+                loop {
+                    let pname = match self.advance() {
+                        Some(Token {
+                            kind: TokenKind::Var(v),
+                            ..
+                        }) => v.clone(),
+                        _ => return Err(self.unexpected()),
+                    };
+                    let _ = self.eat_kw("AS");
+                    let saved = self.pos;
+                    let (sql_type, table_type) = match self.parse_sql_type() {
+                        Ok(ty) => (ty, None),
+                        Err(_) => {
+                            self.pos = saved;
+                            (SqlType::NVarChar(None), Some(self.parse_object_name()?))
+                        }
+                    };
+                    let default = if self.eat_tok(&TokenKind::Eq) {
+                        Some(self.parse_expr()?)
+                    } else {
+                        None
+                    };
+                    let mut is_output = self.eat_kw("OUTPUT") || self.eat_kw("OUT");
+                    let is_readonly = self.eat_kw("READONLY");
+                    if !is_output {
+                        is_output = self.eat_kw("OUTPUT") || self.eat_kw("OUT");
+                    }
+                    params.push(ProcParam {
+                        name: pname,
+                        sql_type,
+                        default,
+                        is_output,
+                        table_type,
+                        is_readonly,
+                    });
+                    if !self.eat_tok(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+            }
+            if has_parens {
+                self.expect_tok(&TokenKind::RParen)?;
+            }
+        }
+        self.skip_module_with_options();
+        self.expect_kw("AS")?;
+        let body = if self.is_block_begin() {
+            vec![self.parse_begin()?]
+        } else {
+            self.parse_stmt_list(true)?
+        };
+        let raw_sql = self.slice_raw(start_tok_idx, self.pos);
+        Ok(Stmt::CreateProcedure(CreateProcedureStmt {
+            name,
+            or_alter,
+            params,
+            body,
+            raw_sql,
+        }))
+    }
+
+    fn parse_function_def(&mut self, start_tok_idx: usize, or_alter: bool) -> Result<Stmt, SqlError> {
+        let name = self.parse_object_name()?;
+        self.expect_tok(&TokenKind::LParen)?;
+        let mut params = Vec::new();
+        if !self.check_tok(&TokenKind::RParen) {
+            loop {
+                let pname = match self.advance() {
+                    Some(Token {
+                        kind: TokenKind::Var(v),
+                        ..
+                    }) => v.clone(),
+                    _ => return Err(self.unexpected()),
+                };
+                let _ = self.eat_kw("AS");
+                let sql_type = self.parse_sql_type()?;
+                let default = if self.eat_tok(&TokenKind::Eq) {
+                    Some(self.parse_expr()?)
+                } else {
+                    None
+                };
+                params.push(ProcParam {
+                    name: pname,
+                    sql_type,
+                    default,
+                    is_output: false,
+                    table_type: None,
+                    is_readonly: false,
+                });
+                if !self.eat_tok(&TokenKind::Comma) {
+                    break;
+                }
+            }
+        }
+        self.expect_tok(&TokenKind::RParen)?;
+        self.expect_kw("RETURNS")?;
+        let kind = if self.eat_kw("TABLE") {
+            self.skip_module_with_options();
+            self.expect_kw("AS")?;
+            self.expect_kw("RETURN")?;
+            let query = if self.eat_tok(&TokenKind::LParen) {
+                let q = Box::new(self.parse_select()?);
+                self.expect_tok(&TokenKind::RParen)?;
+                q
+            } else {
+                Box::new(self.parse_select()?)
+            };
+            FunctionKind::InlineTable { query }
+        } else if matches!(self.peek(), Some(Token { kind: TokenKind::Var(_), .. })) {
+            let return_var = match self.advance() {
+                Some(Token {
+                    kind: TokenKind::Var(v),
+                    ..
+                }) => v.clone(),
+                _ => unreachable!(),
+            };
+            self.expect_kw("TABLE")?;
+            let (columns, constraints, _) = self.parse_table_body()?;
+            self.skip_module_with_options();
+            let _ = self.eat_kw("AS");
+            let body = if self.is_block_begin() {
+                vec![self.parse_begin()?]
+            } else {
+                self.parse_stmt_list(true)?
+            };
+            FunctionKind::MultiStatementTable {
+                return_var,
+                columns,
+                constraints,
+                body,
+            }
+        } else {
+            let return_type = self.parse_sql_type()?;
+            self.skip_module_with_options();
+            let _ = self.eat_kw("AS");
+            let body = if self.is_block_begin() {
+                vec![self.parse_begin()?]
+            } else {
+                self.parse_stmt_list(true)?
+            };
+            FunctionKind::Scalar { return_type, body }
+        };
+        let raw_sql = self.slice_raw(start_tok_idx, self.pos);
+        Ok(Stmt::CreateFunction(CreateFunctionStmt {
+            name,
+            or_alter,
+            params,
+            kind,
+            raw_sql,
+        }))
+    }
+
+    fn parse_trigger_def(&mut self, start_tok_idx: usize, or_alter: bool) -> Result<Stmt, SqlError> {
+        let name = self.parse_object_name()?;
+        self.expect_kw("ON")?;
+        let table = self.parse_object_name()?;
+        let mut is_instead_of = false;
+        if self.eat_kw("AFTER") || self.eat_kw("FOR") {
+            // accepted
+        } else if self.eat_kw("INSTEAD") {
+            self.expect_kw("OF")?;
+            is_instead_of = true;
+        } else {
+            return Err(self.unexpected());
+        }
+        let mut events = Vec::new();
+        loop {
+            if self.eat_kw("INSERT") {
+                events.push(TriggerEvent::Insert);
+            } else if self.eat_kw("UPDATE") {
+                events.push(TriggerEvent::Update);
+            } else if self.eat_kw("DELETE") {
+                events.push(TriggerEvent::Delete);
+            } else {
+                return Err(self.unexpected());
+            }
+            if !self.eat_tok(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.skip_module_with_options();
+        self.expect_kw("AS")?;
+        let body = if self.is_block_begin() {
+            vec![self.parse_begin()?]
+        } else {
+            self.parse_stmt_list(true)?
+        };
+        let raw_sql = self.slice_raw(start_tok_idx, self.pos);
+        Ok(Stmt::CreateTrigger(CreateTriggerStmt {
+            name,
+            or_alter,
+            table,
+            events,
+            is_instead_of,
+            body,
+            raw_sql,
+        }))
+    }
+
     fn parse_alter(&mut self) -> Result<Stmt, SqlError> {
+        let start_tok_idx = self.pos;
         self.expect_kw("ALTER")?;
+        if self.eat_kw("VIEW") {
+            return self.parse_view_def(start_tok_idx, true);
+        }
+        if self.eat_kw("PROCEDURE") || self.eat_kw("PROC") {
+            return self.parse_procedure_def(start_tok_idx, true);
+        }
+        if self.eat_kw("FUNCTION") {
+            return self.parse_function_def(start_tok_idx, true);
+        }
+        if self.eat_kw("TRIGGER") {
+            return self.parse_trigger_def(start_tok_idx, true);
+        }
         if self.eat_kw("LOGIN") {
             let name = self.parse_identifier()?;
             let mut password = None;

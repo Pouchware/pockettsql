@@ -578,6 +578,9 @@ pub(crate) fn stmt_is_ddl_like(stmt: &Stmt) -> bool {
             | Stmt::CreateRole { .. }
             | Stmt::DropRole { .. }
             | Stmt::AlterRole { .. }
+            | Stmt::CreateServerRole { .. }
+            | Stmt::DropServerRole { .. }
+            | Stmt::AlterServerRole { .. }
             | Stmt::PermissionStmt { .. }
             | Stmt::CreateSecurityPolicy { .. }
             | Stmt::DropSecurityPolicy { .. }

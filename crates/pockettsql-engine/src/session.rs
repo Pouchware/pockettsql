@@ -475,6 +475,7 @@ impl Session {
             },
         );
         rt_info.spid = session_id;
+        rt_info.principals = instance.shared_principals();
         let runtime = Arc::new(RwLock::new(rt_info));
         let (canonical, conn) = if bypass_restoring {
             instance.open_database_connection_bypass_restoring(initial_db, Arc::clone(&runtime))?
@@ -591,6 +592,35 @@ impl Session {
         };
         sess.attach_scalar_udf_hook();
         Ok(sess)
+    }
+
+    pub fn set_network_endpoints(&self, local_ip: String, local_port: i32, client_ip: String) {
+        let mut rt = self.runtime.write();
+        rt.local_net_address = local_ip;
+        rt.local_tcp_port = local_port;
+        rt.client_net_address = client_ip;
+    }
+
+    fn sync_server_principals_runtime(&self) {
+        self.instance.refresh_principals_cache();
+    }
+
+    fn is_current_principal_sysadmin(&self) -> bool {
+        let rt = self.runtime.read();
+        let who = self
+            .user_stack
+            .last()
+            .map(|s| s.as_str())
+            .unwrap_or(rt.login_name.as_str())
+            .to_ascii_lowercase();
+        who == "sa"
+            || who == "dbo"
+            || rt
+                .principals
+                .read()
+                .memberships
+                .iter()
+                .any(|(r, m)| r == "sysadmin" && m == &who)
     }
 
     pub fn set_replay_mode(&mut self, enabled: bool) {
@@ -1622,6 +1652,7 @@ impl Session {
 
     pub fn begin_tx(&mut self) -> Result<(), SqlError> {
         if self.trancount == 0 {
+            self.runtime.write().current_tx_id = self.instance.allocate_tx_id();
             let db_now = self.current_db();
             if self.isolation_level == IsolationLevel::Snapshot {
                 let (allow_snap, _) = self.instance.snapshot_manager.db_flags(&db_now);
@@ -2159,6 +2190,11 @@ impl Session {
                     self.run_sp_helptext(&call.params, &mut outputs)?;
                 }
                 "SP_ADDROLEMEMBER" | "DBO.SP_ADDROLEMEMBER" | "SYS.SP_ADDROLEMEMBER" => {
+                    crate::security::check_security_admin(
+                        &self.conn,
+                        self.current_user_name(),
+                        self.is_current_principal_sysadmin(),
+                    )?;
                     let role = find_param(&call.params, "rolename", 0)
                         .ok_or_else(|| SqlError::syntax("sp_addrolemember requires @rolename.", 1))?
                         .value
@@ -2170,6 +2206,11 @@ impl Session {
                     crate::security::exec_alter_role(&self.conn, &role, true, &member)?;
                 }
                 "SP_DROPROLEMEMBER" | "DBO.SP_DROPROLEMEMBER" | "SYS.SP_DROPROLEMEMBER" => {
+                    crate::security::check_security_admin(
+                        &self.conn,
+                        self.current_user_name(),
+                        self.is_current_principal_sysadmin(),
+                    )?;
                     let role = find_param(&call.params, "rolename", 0)
                         .ok_or_else(|| SqlError::syntax("sp_droprolemember requires @rolename.", 1))?
                         .value
@@ -2179,6 +2220,46 @@ impl Session {
                         .value
                         .to_display_string();
                     crate::security::exec_alter_role(&self.conn, &role, false, &member)?;
+                }
+                "SP_ADDSRVROLEMEMBER" | "DBO.SP_ADDSRVROLEMEMBER" | "SYS.SP_ADDSRVROLEMEMBER" => {
+                    if !self.is_current_principal_sysadmin() {
+                        return Err(SqlError::new(
+                            15247,
+                            16,
+                            1,
+                            "User does not have permission to perform this action.",
+                        ));
+                    }
+                    let member = find_param(&call.params, "loginame", 0)
+                        .ok_or_else(|| SqlError::syntax("sp_addsrvrolemember requires @loginame.", 1))?
+                        .value
+                        .to_display_string();
+                    let role = find_param(&call.params, "rolename", 1)
+                        .ok_or_else(|| SqlError::syntax("sp_addsrvrolemember requires @rolename.", 1))?
+                        .value
+                        .to_display_string();
+                    self.instance.alter_server_role_member(&role, true, &member)?;
+                    self.sync_server_principals_runtime();
+                }
+                "SP_DROPSRVROLEMEMBER" | "DBO.SP_DROPSRVROLEMEMBER" | "SYS.SP_DROPSRVROLEMEMBER" => {
+                    if !self.is_current_principal_sysadmin() {
+                        return Err(SqlError::new(
+                            15247,
+                            16,
+                            1,
+                            "User does not have permission to perform this action.",
+                        ));
+                    }
+                    let member = find_param(&call.params, "loginame", 0)
+                        .ok_or_else(|| SqlError::syntax("sp_dropsrvrolemember requires @loginame.", 1))?
+                        .value
+                        .to_display_string();
+                    let role = find_param(&call.params, "rolename", 1)
+                        .ok_or_else(|| SqlError::syntax("sp_dropsrvrolemember requires @rolename.", 1))?
+                        .value
+                        .to_display_string();
+                    self.instance.alter_server_role_member(&role, false, &member)?;
+                    self.sync_server_principals_runtime();
                 }
                 "SP_TABLES" | "DBO.SP_TABLES" | "SYS.SP_TABLES" => {
                     self.run_sp_tables(&call.params, &mut outputs)?;
@@ -2446,14 +2527,16 @@ impl Session {
                         ));
                     };
                     let db_now = self.current_db();
-                    crate::security::check_object_permission_with_chain(
-                        &self.conn,
-                        &db_now,
-                        self.current_user_name(),
-                        m.object_id,
-                        "EXECUTE",
-                        self.ownership_chain_schema.as_deref(),
-                    )?;
+                    if !self.is_current_principal_sysadmin() {
+                        crate::security::check_object_permission_with_chain(
+                            &self.conn,
+                            &db_now,
+                            self.current_user_name(),
+                            m.object_id,
+                            "EXECUTE",
+                            self.ownership_chain_schema.as_deref(),
+                        )?;
+                    }
                     self.run_user_procedure(&m.definition, &call.params, m.object_id, &mut outputs)?;
                 }
             }
@@ -2573,12 +2656,15 @@ impl Session {
             }
             _ => false,
         };
-        if is_object_ddl_stmt(stmt) && !is_local_temp {
+        if is_object_ddl_stmt(stmt) && !is_local_temp && !self.is_current_principal_sysadmin() {
             crate::security::check_ddl_permission(
                 &self.conn,
                 &self.current_db(),
                 self.current_user_name(),
             )?;
+        }
+        if self.trancount == 0 {
+            self.runtime.write().current_tx_id = self.instance.allocate_tx_id();
         }
         let res = self.exec_stmt_inner(stmt, outputs);
         if res.is_ok() && stmt_is_ddl_like(stmt) && !is_local_temp {
@@ -2875,14 +2961,16 @@ impl Session {
                     if let Some(tm) = self.find_table_cached(s, ins.table.table_name())? {
                         target_oid = Some(tm.object_id);
                         let db_now = self.current_db();
-                        crate::security::check_object_permission_with_chain(
-                            &self.conn,
-                            &db_now,
-                            self.current_user_name(),
-                            tm.object_id,
-                            "INSERT",
-                            self.ownership_chain_schema.as_deref(),
-                        )?;
+                        if !self.is_current_principal_sysadmin() {
+                            crate::security::check_object_permission_with_chain(
+                                &self.conn,
+                                &db_now,
+                                self.current_user_name(),
+                                tm.object_id,
+                                "INSERT",
+                                self.ownership_chain_schema.as_deref(),
+                            )?;
+                        }
                         target_meta_opt = Some(tm);
                     }
                 }
@@ -2940,14 +3028,16 @@ impl Session {
                     if let Some(tm) = self.find_table_cached(s, upd.target.table_name())? {
                         target_oid = Some(tm.object_id);
                         let db_now = self.current_db();
-                        crate::security::check_object_permission_with_chain(
-                            &self.conn,
-                            &db_now,
-                            self.current_user_name(),
-                            tm.object_id,
-                            "UPDATE",
-                            self.ownership_chain_schema.as_deref(),
-                        )?;
+                        if !self.is_current_principal_sysadmin() {
+                            crate::security::check_object_permission_with_chain(
+                                &self.conn,
+                                &db_now,
+                                self.current_user_name(),
+                                tm.object_id,
+                                "UPDATE",
+                                self.ownership_chain_schema.as_deref(),
+                            )?;
+                        }
                         target_meta_opt = Some(tm);
                     }
                 }
@@ -2988,14 +3078,16 @@ impl Session {
                     if let Some(tm) = self.find_table_cached(s, del.target.table_name())? {
                         target_oid = Some(tm.object_id);
                         let db_now = self.current_db();
-                        crate::security::check_object_permission_with_chain(
-                            &self.conn,
-                            &db_now,
-                            self.current_user_name(),
-                            tm.object_id,
-                            "DELETE",
-                            self.ownership_chain_schema.as_deref(),
-                        )?;
+                        if !self.is_current_principal_sysadmin() {
+                            crate::security::check_object_permission_with_chain(
+                                &self.conn,
+                                &db_now,
+                                self.current_user_name(),
+                                tm.object_id,
+                                "DELETE",
+                                self.ownership_chain_schema.as_deref(),
+                            )?;
+                        }
                     }
                 }
                 let prev_verb = self.current_dml_verb;
@@ -3290,6 +3382,7 @@ impl Session {
             }
             Stmt::CreateLogin { name, password } => {
                 self.instance.create_login(name, password)?;
+                self.sync_server_principals_runtime();
                 outputs.push(ExecOutput::RowCount {
                     count: 0,
                     is_select: false,
@@ -3313,6 +3406,7 @@ impl Session {
             }
             Stmt::DropLogin { name, if_exists } => {
                 self.instance.drop_login(name, *if_exists)?;
+                self.sync_server_principals_runtime();
                 outputs.push(ExecOutput::RowCount {
                     count: 0,
                     is_select: false,
@@ -4167,27 +4261,99 @@ impl Session {
                 Ok(FlowSignal::None)
             }
             Stmt::CreateUser { name, login } => {
+                crate::security::check_access_admin(
+                    &self.conn,
+                    self.current_user_name(),
+                    self.is_current_principal_sysadmin(),
+                )?;
                 crate::security::exec_create_user(&self.conn, name, login.as_deref())?;
                 outputs.push(ExecOutput::RowCount { count: 0, is_select: false });
                 Ok(FlowSignal::None)
             }
             Stmt::DropUser { name, if_exists } => {
+                crate::security::check_access_admin(
+                    &self.conn,
+                    self.current_user_name(),
+                    self.is_current_principal_sysadmin(),
+                )?;
                 crate::security::exec_drop_user(&self.conn, name, *if_exists)?;
                 outputs.push(ExecOutput::RowCount { count: 0, is_select: false });
                 Ok(FlowSignal::None)
             }
             Stmt::CreateRole { name } => {
+                crate::security::check_security_admin(
+                    &self.conn,
+                    self.current_user_name(),
+                    self.is_current_principal_sysadmin(),
+                )?;
                 crate::security::exec_create_role(&self.conn, name)?;
                 outputs.push(ExecOutput::RowCount { count: 0, is_select: false });
                 Ok(FlowSignal::None)
             }
             Stmt::DropRole { name, if_exists } => {
+                crate::security::check_security_admin(
+                    &self.conn,
+                    self.current_user_name(),
+                    self.is_current_principal_sysadmin(),
+                )?;
                 crate::security::exec_drop_role(&self.conn, name, *if_exists)?;
                 outputs.push(ExecOutput::RowCount { count: 0, is_select: false });
                 Ok(FlowSignal::None)
             }
             Stmt::AlterRole { role, add, member } => {
+                crate::security::check_security_admin(
+                    &self.conn,
+                    self.current_user_name(),
+                    self.is_current_principal_sysadmin(),
+                )?;
                 crate::security::exec_alter_role(&self.conn, role, *add, member)?;
+                outputs.push(ExecOutput::RowCount { count: 0, is_select: false });
+                Ok(FlowSignal::None)
+            }
+            Stmt::CreateServerRole {
+                name,
+                authorization,
+            } => {
+                if !self.is_current_principal_sysadmin() {
+                    return Err(SqlError::new(
+                        15247,
+                        16,
+                        1,
+                        "User does not have permission to perform this action.",
+                    ));
+                }
+                self.instance
+                    .create_server_role(name, authorization.as_deref())?;
+                self.sync_server_principals_runtime();
+                outputs.push(ExecOutput::RowCount { count: 0, is_select: false });
+                Ok(FlowSignal::None)
+            }
+            Stmt::DropServerRole { name, if_exists } => {
+                if !self.is_current_principal_sysadmin() {
+                    return Err(SqlError::new(
+                        15247,
+                        16,
+                        1,
+                        "User does not have permission to perform this action.",
+                    ));
+                }
+                self.instance.drop_server_role(name, *if_exists)?;
+                self.sync_server_principals_runtime();
+                outputs.push(ExecOutput::RowCount { count: 0, is_select: false });
+                Ok(FlowSignal::None)
+            }
+            Stmt::AlterServerRole { role, add, member } => {
+                if !self.is_current_principal_sysadmin() {
+                    return Err(SqlError::new(
+                        15247,
+                        16,
+                        1,
+                        "User does not have permission to perform this action.",
+                    ));
+                }
+                self.instance
+                    .alter_server_role_member(role, *add, member)?;
+                self.sync_server_principals_runtime();
                 outputs.push(ExecOutput::RowCount { count: 0, is_select: false });
                 Ok(FlowSignal::None)
             }
@@ -4197,6 +4363,11 @@ impl Session {
                 target,
                 principal,
             } => {
+                crate::security::check_security_admin(
+                    &self.conn,
+                    self.current_user_name(),
+                    self.is_current_principal_sysadmin(),
+                )?;
                 if let Err(err) = crate::security::exec_permission_stmt(
                     &self.conn,
                     kind,
@@ -4870,18 +5041,25 @@ impl Session {
                     self.implicit_transactions = on;
                 } else if opt.option.eq_ignore_ascii_case("ANSI_NULLS") {
                     self.ansi_nulls = on;
+                    self.sync_runtime_set_options();
                 } else if opt.option.eq_ignore_ascii_case("CONCAT_NULL_YIELDS_NULL") {
                     self.concat_null_yields_null = on;
+                    self.sync_runtime_set_options();
                 } else if opt.option.eq_ignore_ascii_case("QUOTED_IDENTIFIER") {
                     self.quoted_identifier = on;
+                    self.sync_runtime_set_options();
                 } else if opt.option.eq_ignore_ascii_case("ARITHABORT") {
                     self.arithabort = on;
+                    self.sync_runtime_set_options();
                 } else if opt.option.eq_ignore_ascii_case("ARITHIGNORE") {
                     self.arithignore = on;
+                    self.sync_runtime_set_options();
                 } else if opt.option.eq_ignore_ascii_case("ANSI_WARNINGS") {
                     self.ansi_warnings = on;
+                    self.sync_runtime_set_options();
                 } else if opt.option.eq_ignore_ascii_case("ANSI_PADDING") {
                     self.ansi_padding = on;
+                    self.sync_runtime_set_options();
                 } else if opt.option.eq_ignore_ascii_case("ANSI_NULL_DFLT_ON") {
                     self.ansi_null_dflt_on = on;
                 } else if opt.option.eq_ignore_ascii_case("CURSOR_CLOSE_ON_COMMIT") {
@@ -4901,6 +5079,7 @@ impl Session {
                     self.cursor_close_on_commit = on;
                     self.implicit_transactions = on;
                     self.quoted_identifier = on;
+                    self.sync_runtime_set_options();
                 } else if opt.option.eq_ignore_ascii_case("ROWCOUNT") {
                     let n = if let Some(expr) = &opt.value_expr {
                         let v = self.eval_expr_typed(expr, Some(&SqlType::BigInt))?;
@@ -7869,6 +8048,10 @@ impl Session {
         rt.arithabort = self.arithabort;
         rt.arithignore = self.arithignore;
         rt.ansi_warnings = self.ansi_warnings;
+        rt.ansi_nulls = self.ansi_nulls;
+        rt.ansi_padding = self.ansi_padding;
+        rt.concat_null_yields_null = self.concat_null_yields_null;
+        rt.quoted_identifier = self.quoted_identifier;
         rt.numeric_roundabort = self.numeric_roundabort;
         rt.textsize = self.textsize;
         rt.context_info = self.context_info.clone();
@@ -9329,6 +9512,9 @@ impl Session {
     }
 
     fn check_select_permissions(&self, sel: &SelectStmt) -> Result<(), SqlError> {
+        if self.is_current_principal_sysadmin() {
+            return Ok(());
+        }
         let user = self.current_user_name();
         if user.eq_ignore_ascii_case("dbo") || user.eq_ignore_ascii_case("sa") {
             return Ok(());

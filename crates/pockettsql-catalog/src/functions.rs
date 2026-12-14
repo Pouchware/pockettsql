@@ -42,6 +42,42 @@ pub struct SessionRuntimeInfo {
     pub textsize: i64,
     pub numeric_roundabort: bool,
     pub cursor_status: HashMap<(String, String), i32>,
+    pub client_net_address: String,
+    pub local_net_address: String,
+    pub local_tcp_port: i32,
+    pub current_tx_id: i64,
+    pub ansi_nulls: bool,
+    pub ansi_padding: bool,
+    pub concat_null_yields_null: bool,
+    pub quoted_identifier: bool,
+    pub principals: Arc<RwLock<ServerPrincipalsSnapshot>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ServerPrincipalsSnapshot {
+    pub roles: Vec<String>,
+    pub memberships: Vec<(String, String)>,
+    pub logins: Vec<(i32, String, Vec<u8>)>,
+}
+
+impl Default for ServerPrincipalsSnapshot {
+    fn default() -> Self {
+        Self {
+            roles: vec![
+                "public".into(),
+                "sysadmin".into(),
+                "securityadmin".into(),
+                "serveradmin".into(),
+                "setupadmin".into(),
+                "processadmin".into(),
+                "diskadmin".into(),
+                "dbcreator".into(),
+                "bulkadmin".into(),
+            ],
+            memberships: vec![("sysadmin".into(), "sa".into())],
+            logins: vec![(1, "sa".into(), vec![0x01])],
+        }
+    }
 }
 
 impl Default for SessionRuntimeInfo {
@@ -69,6 +105,15 @@ impl Default for SessionRuntimeInfo {
             textsize: 2_147_483_647,
             numeric_roundabort: false,
             cursor_status: HashMap::new(),
+            client_net_address: "127.0.0.1".into(),
+            local_net_address: "127.0.0.1".into(),
+            local_tcp_port: 1433,
+            current_tx_id: 100,
+            ansi_nulls: true,
+            ansi_padding: true,
+            concat_null_yields_null: true,
+            quoted_identifier: true,
+            principals: Arc::new(RwLock::new(ServerPrincipalsSnapshot::default())),
         }
     }
 }
@@ -405,6 +450,133 @@ pub fn register_sqlite_extensions(
             let width = (prec as usize).min(7);
             let frac_str = format!("{frac:0>width$}");
             Ok(Value::Text(format!("{}.{}", dt.format("%Y-%m-%d %H:%M:%S"), &frac_str[..width])))
+        }
+    })?;
+    conn.create_scalar_function("tsql_datetimefromparts", 7, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+        for i in 0..7 {
+            if matches!(ctx.get_raw(i), ValueRef::Null) {
+                return Ok(Value::Null);
+            }
+        }
+        let y: i32 = ctx.get(0)?;
+        let mo: u32 = ctx.get::<i64>(1)?.try_into().map_err(|_| {
+            tsql_udf_err(289, 16, 1, "Cannot construct data type datetime, some of the arguments have values which are not valid.")
+        })?;
+        let d: u32 = ctx.get::<i64>(2)?.try_into().map_err(|_| {
+            tsql_udf_err(289, 16, 1, "Cannot construct data type datetime, some of the arguments have values which are not valid.")
+        })?;
+        let h: u32 = ctx.get::<i64>(3)?.try_into().map_err(|_| {
+            tsql_udf_err(289, 16, 1, "Cannot construct data type datetime, some of the arguments have values which are not valid.")
+        })?;
+        let mi: u32 = ctx.get::<i64>(4)?.try_into().map_err(|_| {
+            tsql_udf_err(289, 16, 1, "Cannot construct data type datetime, some of the arguments have values which are not valid.")
+        })?;
+        let s: u32 = ctx.get::<i64>(5)?.try_into().map_err(|_| {
+            tsql_udf_err(289, 16, 1, "Cannot construct data type datetime, some of the arguments have values which are not valid.")
+        })?;
+        let ms: i64 = ctx.get(6)?;
+        if !(1753..=9999).contains(&y) || !(0..=999).contains(&ms) {
+            return Err(tsql_udf_err(289, 16, 1, "Cannot construct data type datetime, some of the arguments have values which are not valid."));
+        }
+        let nd = NaiveDate::from_ymd_opt(y, mo, d).ok_or_else(|| {
+            tsql_udf_err(289, 16, 1, "Cannot construct data type datetime, some of the arguments have values which are not valid.")
+        })?;
+        let nt = chrono::NaiveTime::from_hms_milli_opt(h, mi, s, ms as u32).ok_or_else(|| {
+            tsql_udf_err(289, 16, 1, "Cannot construct data type datetime, some of the arguments have values which are not valid.")
+        })?;
+        let dt = NaiveDateTime::new(nd, nt);
+        Ok(Value::Text(dt.format("%Y-%m-%d %H:%M:%S%.3f").to_string()))
+    })?;
+    conn.create_scalar_function("tsql_smalldatetimefromparts", 5, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+        for i in 0..5 {
+            if matches!(ctx.get_raw(i), ValueRef::Null) {
+                return Ok(Value::Null);
+            }
+        }
+        let y: i32 = ctx.get(0)?;
+        let mo: u32 = ctx.get::<i64>(1)?.try_into().map_err(|_| {
+            tsql_udf_err(289, 16, 1, "Cannot construct data type smalldatetime, some of the arguments have values which are not valid.")
+        })?;
+        let d: u32 = ctx.get::<i64>(2)?.try_into().map_err(|_| {
+            tsql_udf_err(289, 16, 1, "Cannot construct data type smalldatetime, some of the arguments have values which are not valid.")
+        })?;
+        let h: u32 = ctx.get::<i64>(3)?.try_into().map_err(|_| {
+            tsql_udf_err(289, 16, 1, "Cannot construct data type smalldatetime, some of the arguments have values which are not valid.")
+        })?;
+        let mi: u32 = ctx.get::<i64>(4)?.try_into().map_err(|_| {
+            tsql_udf_err(289, 16, 1, "Cannot construct data type smalldatetime, some of the arguments have values which are not valid.")
+        })?;
+        if !(1900..=2079).contains(&y) || (y == 2079 && (mo > 6 || (mo == 6 && d > 6))) {
+            return Err(tsql_udf_err(289, 16, 1, "Cannot construct data type smalldatetime, some of the arguments have values which are not valid."));
+        }
+        let nd = NaiveDate::from_ymd_opt(y, mo, d).ok_or_else(|| {
+            tsql_udf_err(289, 16, 1, "Cannot construct data type smalldatetime, some of the arguments have values which are not valid.")
+        })?;
+        let nt = chrono::NaiveTime::from_hms_opt(h, mi, 0).ok_or_else(|| {
+            tsql_udf_err(289, 16, 1, "Cannot construct data type smalldatetime, some of the arguments have values which are not valid.")
+        })?;
+        let dt = NaiveDateTime::new(nd, nt);
+        Ok(Value::Text(dt.format("%Y-%m-%d %H:%M:%S").to_string()))
+    })?;
+    conn.create_scalar_function("tsql_datetimeoffsetfromparts", 10, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+        for i in 0..10 {
+            if matches!(ctx.get_raw(i), ValueRef::Null) {
+                return Ok(Value::Null);
+            }
+        }
+        let y: i32 = ctx.get(0)?;
+        let mo: u32 = ctx.get::<i64>(1)?.try_into().map_err(|_| {
+            tsql_udf_err(289, 16, 1, "Cannot construct data type datetimeoffset, some of the arguments have values which are not valid.")
+        })?;
+        let d: u32 = ctx.get::<i64>(2)?.try_into().map_err(|_| {
+            tsql_udf_err(289, 16, 1, "Cannot construct data type datetimeoffset, some of the arguments have values which are not valid.")
+        })?;
+        let h: u32 = ctx.get::<i64>(3)?.try_into().map_err(|_| {
+            tsql_udf_err(289, 16, 1, "Cannot construct data type datetimeoffset, some of the arguments have values which are not valid.")
+        })?;
+        let mi: u32 = ctx.get::<i64>(4)?.try_into().map_err(|_| {
+            tsql_udf_err(289, 16, 1, "Cannot construct data type datetimeoffset, some of the arguments have values which are not valid.")
+        })?;
+        let s: u32 = ctx.get::<i64>(5)?.try_into().map_err(|_| {
+            tsql_udf_err(289, 16, 1, "Cannot construct data type datetimeoffset, some of the arguments have values which are not valid.")
+        })?;
+        let frac: i64 = ctx.get(6)?;
+        let h_off: i32 = ctx.get(7)?;
+        let m_off: i32 = ctx.get(8)?;
+        let prec: i64 = ctx.get(9)?;
+        if !(1..=9999).contains(&y)
+            || !(0..=7).contains(&prec)
+            || frac < 0
+            || !(-14..=14).contains(&h_off)
+            || !(-59..=59).contains(&m_off)
+            || (h_off != 0 && m_off != 0 && h_off.signum() != m_off.signum())
+        {
+            return Err(tsql_udf_err(289, 16, 1, "Cannot construct data type datetimeoffset, some of the arguments have values which are not valid."));
+        }
+        let total_off = h_off * 60 + m_off;
+        if !(-840..=840).contains(&total_off) {
+            return Err(tsql_udf_err(289, 16, 1, "Cannot construct data type datetimeoffset, some of the arguments have values which are not valid."));
+        }
+        let max_frac = 10_i64.pow(prec as u32);
+        if frac >= max_frac {
+            return Err(tsql_udf_err(289, 16, 1, "Cannot construct data type datetimeoffset, some of the arguments have values which are not valid."));
+        }
+        let nd = NaiveDate::from_ymd_opt(y, mo, d).ok_or_else(|| {
+            tsql_udf_err(289, 16, 1, "Cannot construct data type datetimeoffset, some of the arguments have values which are not valid.")
+        })?;
+        let nt = chrono::NaiveTime::from_hms_opt(h, mi, s).ok_or_else(|| {
+            tsql_udf_err(289, 16, 1, "Cannot construct data type datetimeoffset, some of the arguments have values which are not valid.")
+        })?;
+        let dt = NaiveDateTime::new(nd, nt);
+        let sign = if total_off < 0 { '-' } else { '+' };
+        let abs_off = total_off.abs();
+        let off_str = format!("{sign}{:02}:{:02}", abs_off / 60, abs_off % 60);
+        if prec == 0 {
+            Ok(Value::Text(format!("{} {off_str}", dt.format("%Y-%m-%d %H:%M:%S"))))
+        } else {
+            let width = prec as usize;
+            let frac_str = format!("{frac:0>width$}");
+            Ok(Value::Text(format!("{}.{} {off_str}", dt.format("%Y-%m-%d %H:%M:%S"), &frac_str[..width])))
         }
     })?;
     let rt_isdate = Arc::clone(&runtime);
@@ -1334,6 +1506,137 @@ pub fn register_sqlite_extensions(
             .copied()
             .unwrap_or(-3);
         Ok(Value::Integer(status as i64))
+    })?;
+    let rt_cp = Arc::clone(&runtime);
+    conn.create_scalar_function("tsql_connectionproperty", 1, FunctionFlags::SQLITE_UTF8, move |ctx| {
+        if matches!(ctx.get_raw(0), ValueRef::Null) {
+            return Ok(Value::Null);
+        }
+        let prop = value_ref_to_string(ctx.get_raw(0)).trim().to_ascii_lowercase();
+        let rt = rt_cp.read();
+        match prop.as_str() {
+            "net_transport" | "physical_net_transport" => Ok(Value::Text("TCP".into())),
+            "protocol_type" => Ok(Value::Text("TSQL".into())),
+            "auth_scheme" => Ok(Value::Text("SQL".into())),
+            "local_net_address" => Ok(Value::Text(rt.local_net_address.clone())),
+            "local_tcp_port" => Ok(Value::Integer(rt.local_tcp_port as i64)),
+            "client_net_address" => Ok(Value::Text(rt.client_net_address.clone())),
+            _ => Ok(Value::Null),
+        }
+    })?;
+    let rt_sp = Arc::clone(&runtime);
+    conn.create_scalar_function("tsql_sessionproperty", 1, FunctionFlags::SQLITE_UTF8, move |ctx| {
+        if matches!(ctx.get_raw(0), ValueRef::Null) {
+            return Ok(Value::Null);
+        }
+        let opt = value_ref_to_string(ctx.get_raw(0)).trim().to_ascii_uppercase();
+        let rt = rt_sp.read();
+        let flag = match opt.as_str() {
+            "ANSI_NULLS" => Some(rt.ansi_nulls),
+            "ANSI_PADDING" => Some(rt.ansi_padding),
+            "ANSI_WARNINGS" => Some(rt.ansi_warnings),
+            "ARITHABORT" => Some(rt.arithabort),
+            "CONCAT_NULL_YIELDS_NULL" => Some(rt.concat_null_yields_null),
+            "NUMERIC_ROUNDABORT" => Some(rt.numeric_roundabort),
+            "QUOTED_IDENTIFIER" => Some(rt.quoted_identifier),
+            _ => None,
+        };
+        Ok(match flag {
+            Some(b) => Value::Integer(if b { 1 } else { 0 }),
+            None => Value::Null,
+        })
+    })?;
+    let rt_sid = Arc::clone(&runtime);
+    conn.create_scalar_function("tsql_suser_id", -1, FunctionFlags::SQLITE_UTF8, move |ctx| {
+        let rt = rt_sid.read();
+        let target = if ctx.is_empty() {
+            rt.login_name.to_ascii_lowercase()
+        } else if matches!(ctx.get_raw(0), ValueRef::Null) {
+            return Ok(Value::Null);
+        } else {
+            value_ref_to_string(ctx.get_raw(0)).trim().to_ascii_lowercase()
+        };
+        let p = rt.principals.read();
+        if let Some((id, _, _)) = p.logins.iter().find(|(_, n, _)| n == &target) {
+            Ok(Value::Integer(*id as i64))
+        } else {
+            Ok(Value::Null)
+        }
+    })?;
+    let rt_ssid = Arc::clone(&runtime);
+    conn.create_scalar_function("tsql_suser_sid", -1, FunctionFlags::SQLITE_UTF8, move |ctx| {
+        let rt = rt_ssid.read();
+        let target = if ctx.is_empty() {
+            rt.login_name.to_ascii_lowercase()
+        } else if matches!(ctx.get_raw(0), ValueRef::Null) {
+            return Ok(Value::Null);
+        } else {
+            value_ref_to_string(ctx.get_raw(0)).trim().to_ascii_lowercase()
+        };
+        let p = rt.principals.read();
+        if let Some((_, _, sid)) = p.logins.iter().find(|(_, n, _)| n == &target) {
+            Ok(Value::Blob(sid.clone()))
+        } else {
+            Ok(Value::Null)
+        }
+    })?;
+    let rt_srv = Arc::clone(&runtime);
+    conn.create_scalar_function("tsql_is_srvrolemember", -1, FunctionFlags::SQLITE_UTF8, move |ctx| {
+        if ctx.is_empty() || matches!(ctx.get_raw(0), ValueRef::Null) {
+            return Ok(Value::Null);
+        }
+        let role = value_ref_to_string(ctx.get_raw(0)).trim().to_ascii_lowercase();
+        let rt = rt_srv.read();
+        let cur_user = if ctx.len() >= 2 && !matches!(ctx.get_raw(1), ValueRef::Null) {
+            Some(value_ref_to_string(ctx.get_raw(1)).trim().to_ascii_lowercase())
+        } else {
+            None
+        };
+        let explicit = ctx.len() >= 3 && ctx.get::<i64>(2).unwrap_or(1) != 0;
+        if explicit && cur_user.is_none() {
+            return Ok(Value::Null);
+        }
+        let login = if explicit {
+            cur_user.unwrap_or_default()
+        } else {
+            match cur_user.as_deref() {
+                Some("dbo") | None => rt.login_name.to_ascii_lowercase(),
+                Some(u) => u.to_string(),
+            }
+        };
+        let p = rt.principals.read();
+        if !p.roles.iter().any(|r| r == &role) {
+            return Ok(Value::Null);
+        }
+        if explicit && !p.logins.iter().any(|(_, n, _)| n == &login) && login != "dbo" {
+            return Ok(Value::Null);
+        }
+        if role == "public" {
+            return Ok(Value::Integer(1));
+        }
+        let is_mem = (login == "dbo" && role == "sysadmin")
+            || p.memberships.iter().any(|(r, m)| r == &role && m == &login);
+        Ok(Value::Integer(if is_mem { 1 } else { 0 }))
+    })?;
+    conn.create_scalar_function("tsql_fulltextserviceproperty", 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+        if matches!(ctx.get_raw(0), ValueRef::Null) {
+            return Ok(Value::Null);
+        }
+        let prop = value_ref_to_string(ctx.get_raw(0)).trim().to_ascii_lowercase();
+        Ok(match prop.as_str() {
+            "isfulltextinstalled" => Value::Integer(1),
+            "resourceusage" => Value::Integer(3),
+            "verifysignature" | "loadosresourcesenabled" => Value::Integer(0),
+            "connecttimeout" => Value::Integer(20),
+            _ => Value::Null,
+        })
+    })?;
+    conn.create_scalar_function("tsql_current_request_id", 0, FunctionFlags::SQLITE_UTF8, |_ctx| {
+        Ok(Value::Integer(1))
+    })?;
+    let rt_txid = Arc::clone(&runtime);
+    conn.create_scalar_function("tsql_current_transaction_id", 0, FunctionFlags::SQLITE_UTF8, move |_ctx| {
+        Ok(Value::Integer(rt_txid.read().current_tx_id))
     })?;
 
     conn.create_scalar_function(

@@ -791,6 +791,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_sql_type(&mut self) -> Result<SqlType, SqlError> {
+        self.parse_sql_type_with_default_len(1)
+    }
+
+    fn parse_sql_type_with_default_len(&mut self, default_len: u16) -> Result<SqlType, SqlError> {
         let name = self.parse_identifier()?;
         let upper = name.to_ascii_uppercase();
 
@@ -870,11 +874,11 @@ impl<'a> Parser<'a> {
                 scale: 0,
             },
             "MONEY" | "SMALLMONEY" => SqlType::Money,
-            "CHAR" => SqlType::Char(1),
-            "VARCHAR" => SqlType::VarChar(Some(1)),
+            "CHAR" => SqlType::Char(default_len),
+            "VARCHAR" => SqlType::VarChar(Some(default_len)),
             "TEXT" => SqlType::VarChar(None),
-            "NCHAR" => SqlType::NChar(1),
-            "NVARCHAR" => SqlType::NVarChar(Some(1)),
+            "NCHAR" => SqlType::NChar(default_len),
+            "NVARCHAR" => SqlType::NVarChar(Some(default_len)),
             "NTEXT" => SqlType::NVarChar(None),
             "XML" => SqlType::Xml,
             "JSON" => SqlType::Json,
@@ -882,8 +886,15 @@ impl<'a> Parser<'a> {
             "SQL_VARIANT" => SqlType::SqlVariant,
             "GEOMETRY" => SqlType::Geometry,
             "GEOGRAPHY" => SqlType::Geography,
-            "BINARY" => SqlType::Binary(1),
-            "VARBINARY" | "IMAGE" => SqlType::VarBinary(None),
+            "BINARY" => SqlType::Binary(default_len),
+            "VARBINARY" => {
+                if default_len == 1 {
+                    SqlType::VarBinary(None)
+                } else {
+                    SqlType::VarBinary(Some(default_len))
+                }
+            }
+            "IMAGE" => SqlType::VarBinary(None),
             "UNIQUEIDENTIFIER" => SqlType::UniqueIdentifier,
             "DATE" => SqlType::Date,
             "TIME" => SqlType::Time(7),
@@ -4854,7 +4865,7 @@ impl<'a> Parser<'a> {
             self.expect_tok(&TokenKind::LParen)?;
             let expr = Box::new(self.parse_expr()?);
             self.expect_kw("AS")?;
-            let sql_type = self.parse_sql_type()?;
+            let sql_type = self.parse_sql_type_with_default_len(30)?;
             if is_try_parse && self.eat_kw("USING") {
                 let _ = self.parse_expr()?;
             }
@@ -4869,7 +4880,7 @@ impl<'a> Parser<'a> {
             let is_try = self.check_kw("TRY_CONVERT");
             self.advance();
             self.expect_tok(&TokenKind::LParen)?;
-            let sql_type = self.parse_sql_type()?;
+            let sql_type = self.parse_sql_type_with_default_len(30)?;
             self.expect_tok(&TokenKind::Comma)?;
             let expr = Box::new(self.parse_expr()?);
             let style = if self.eat_tok(&TokenKind::Comma) {

@@ -2479,4 +2479,38 @@ mod tests {
         assert_eq!(rs.rows[0][4].to_display_string(), "2026-04-14");
         assert_eq!(rs.rows[0][5].to_display_string(), "2026-04-14");
     }
+
+    #[test]
+    fn v059_cast_convert_bare_varchar_default_len_30() {
+        let inst = Instance::in_memory().unwrap();
+        let eng = Engine::new(inst);
+        let mut sess = eng.open_session("master", "sa").unwrap();
+
+        let first_rs = |outs: Vec<ExecOutput>| -> pockettsql_types::ResultSet {
+            outs.into_iter()
+                .find_map(|o| match o {
+                    ExecOutput::ResultSet(r) => Some(r),
+                    _ => None,
+                })
+                .expect("expected ResultSet")
+        };
+
+        let rs = first_rs(
+            sess.execute_batch(
+                "CREATE TABLE dbo.V059Ddl (v VARCHAR NOT NULL);
+                 SELECT
+                    CAST(2026 AS VARCHAR) AS c_vc,
+                    CAST(N'1234567890' AS NVARCHAR) AS c_nvc,
+                    CONVERT(VARCHAR, 2026) AS cv_vc,
+                    COL_LENGTH('dbo.V059Ddl', 'v') AS ddl_vc1,
+                    CONVERT(DATE, RIGHT('0' + CAST(14 AS VARCHAR), 2) + '.' + RIGHT('0' + CAST(4 AS VARCHAR), 2) + '.' + CAST(2026 AS VARCHAR), 104) AS parsed_104;",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs.rows[0][0].to_display_string(), "2026");
+        assert_eq!(rs.rows[0][1].to_display_string(), "1234567890");
+        assert_eq!(rs.rows[0][2].to_display_string(), "2026");
+        assert_eq!(rs.rows[0][3], SqlValue::SmallInt(1));
+        assert_eq!(rs.rows[0][4].to_display_string(), "2026-04-14");
+    }
 }

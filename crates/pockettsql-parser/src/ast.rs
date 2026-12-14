@@ -355,6 +355,43 @@ pub enum Stmt {
     DropTrigger {
         name: ObjectName,
         if_exists: bool,
+        scope: Option<TriggerScope>,
+    },
+    ToggleTrigger {
+        enable: bool,
+        triggers: Option<Vec<ObjectName>>,
+        scope: TriggerScope,
+    },
+    AlterSequence {
+        name: ObjectName,
+        restart_with: Option<Option<i64>>,
+        increment_by: Option<i64>,
+        min_value: Option<Option<i64>>,
+        max_value: Option<Option<i64>>,
+        cycle: Option<bool>,
+    },
+    AlterSchemaTransfer {
+        target_schema: String,
+        object: ObjectName,
+    },
+    AlterUser {
+        name: String,
+        new_name: Option<String>,
+        default_schema: Option<Option<String>>,
+    },
+    AlterIndex {
+        index_name: Option<String>,
+        table: ObjectName,
+        action: AlterIndexAction,
+    },
+    AlterPartitionFunction {
+        name: String,
+        split_value: Option<Expr>,
+        merge_value: Option<Expr>,
+    },
+    AlterPartitionScheme {
+        name: String,
+        next_used: Option<String>,
     },
     CreateView(CreateViewStmt),
     DropView {
@@ -731,11 +768,27 @@ pub enum FunctionKind {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub enum TriggerScope {
+    Table(ObjectName),
+    Database,
+    AllServer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlterIndexAction {
+    Rebuild,
+    Reorganize,
+    Disable,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct CreateTriggerStmt {
     pub name: ObjectName,
     pub or_alter: bool,
     pub table: ObjectName,
+    pub scope: TriggerScope,
     pub events: Vec<TriggerEvent>,
+    pub ddl_events: Vec<String>,
     pub is_instead_of: bool,
     pub body: Vec<Stmt>,
     pub raw_sql: String,

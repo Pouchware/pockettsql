@@ -52,6 +52,7 @@ pub struct SessionRuntimeInfo {
     pub quoted_identifier: bool,
     pub principals: Arc<RwLock<ServerPrincipalsSnapshot>>,
     pub app_locks: Option<Arc<crate::AppLockRegistry>>,
+    pub eventdata_xml: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -116,6 +117,7 @@ impl Default for SessionRuntimeInfo {
             quoted_identifier: true,
             principals: Arc::new(RwLock::new(ServerPrincipalsSnapshot::default())),
             app_locks: None,
+            eventdata_xml: None,
         }
     }
 }
@@ -1693,6 +1695,13 @@ pub fn register_sqlite_extensions(
             Ok(Value::Text(format_message_template(&tmpl, &arg_vals)))
         },
     )?;
+    let rt_evdata = Arc::clone(&runtime);
+    conn.create_scalar_function("tsql_eventdata", 0, FunctionFlags::SQLITE_UTF8, move |_ctx| {
+        match &rt_evdata.read().eventdata_xml {
+            Some(xml) => Ok(Value::Text(xml.clone())),
+            None => Ok(Value::Null),
+        }
+    })?;
     let rt_appm = Arc::clone(&runtime);
     conn.create_scalar_function("tsql_applock_mode", 3, FunctionFlags::SQLITE_UTF8, move |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null)

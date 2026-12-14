@@ -564,6 +564,29 @@ impl<'a> Parser<'a> {
             let name = self.parse_object_name()?;
             return Ok(Stmt::TruncateTable { name });
         }
+        if (self.check_kw("ENABLE") || self.check_kw("DISABLE")) && self.check_kw_at(1, "TRIGGER") {
+            let enable = self.eat_kw("ENABLE");
+            if !enable {
+                self.advance();
+            }
+            self.expect_kw("TRIGGER")?;
+            let triggers = if self.eat_kw("ALL") {
+                None
+            } else {
+                let mut list = vec![self.parse_object_name()?];
+                while self.eat_tok(&TokenKind::Comma) {
+                    list.push(self.parse_object_name()?);
+                }
+                Some(list)
+            };
+            self.expect_kw("ON")?;
+            let scope = self.parse_trigger_scope()?;
+            return Ok(Stmt::ToggleTrigger {
+                enable,
+                triggers,
+                scope,
+            });
+        }
         if self.eat_kw("DBCC") {
             return self.parse_dbcc();
         }
@@ -729,6 +752,10 @@ impl<'a> Parser<'a> {
             || (self.check_kw("END") && !self.check_kw_at(1, "CONVERSATION"))
             || self.check_kw("ELSE")
             || self.check_kw("CATCH")
+        {
+            return true;
+        }
+        if (self.check_kw("ENABLE") || self.check_kw("DISABLE")) && self.check_kw_at(1, "TRIGGER")
         {
             return true;
         }
@@ -3657,7 +3684,16 @@ impl<'a> Parser<'a> {
         if self.eat_kw("TRIGGER") {
             let if_exists = self.parse_if_exists()?;
             let name = self.parse_object_name()?;
-            return Ok(Stmt::DropTrigger { name, if_exists });
+            let scope = if self.eat_kw("ON") {
+                Some(self.parse_trigger_scope()?)
+            } else {
+                None
+            };
+            return Ok(Stmt::DropTrigger {
+                name,
+                if_exists,
+                scope,
+            });
         }
         if self.eat_kw("SEQUENCE") {
             let if_exists = self.parse_if_exists()?;
@@ -3967,10 +4003,26 @@ impl<'a> Parser<'a> {
         }))
     }
 
+    fn parse_trigger_scope(&mut self) -> Result<TriggerScope, SqlError> {
+        if self.eat_kw("DATABASE") {
+            Ok(TriggerScope::Database)
+        } else if self.eat_kw("ALL") {
+            self.expect_kw("SERVER")?;
+            Ok(TriggerScope::AllServer)
+        } else {
+            Ok(TriggerScope::Table(self.parse_object_name()?))
+        }
+    }
+
     fn parse_trigger_def(&mut self, start_tok_idx: usize, or_alter: bool) -> Result<Stmt, SqlError> {
         let name = self.parse_object_name()?;
         self.expect_kw("ON")?;
-        let table = self.parse_object_name()?;
+        let scope = self.parse_trigger_scope()?;
+        let table = match &scope {
+            TriggerScope::Table(t) => t.clone(),
+            TriggerScope::Database => ObjectName::single("DATABASE"),
+            TriggerScope::AllServer => ObjectName::single("ALL SERVER"),
+        };
         let mut is_instead_of = false;
         if self.eat_kw("AFTER") || self.eat_kw("FOR") {
             // accepted
@@ -3981,15 +4033,21 @@ impl<'a> Parser<'a> {
             return Err(self.unexpected());
         }
         let mut events = Vec::new();
+        let mut ddl_events = Vec::new();
         loop {
-            if self.eat_kw("INSERT") {
-                events.push(TriggerEvent::Insert);
-            } else if self.eat_kw("UPDATE") {
-                events.push(TriggerEvent::Update);
-            } else if self.eat_kw("DELETE") {
-                events.push(TriggerEvent::Delete);
+            if matches!(scope, TriggerScope::Table(_)) {
+                if self.eat_kw("INSERT") {
+                    events.push(TriggerEvent::Insert);
+                } else if self.eat_kw("UPDATE") {
+                    events.push(TriggerEvent::Update);
+                } else if self.eat_kw("DELETE") {
+                    events.push(TriggerEvent::Delete);
+                } else {
+                    return Err(self.unexpected());
+                }
             } else {
-                return Err(self.unexpected());
+                let ev_name = self.parse_identifier()?.to_ascii_uppercase();
+                ddl_events.push(ev_name);
             }
             if !self.eat_tok(&TokenKind::Comma) {
                 break;
@@ -4007,7 +4065,9 @@ impl<'a> Parser<'a> {
             name,
             or_alter,
             table,
+            scope,
             events,
+            ddl_events,
             is_instead_of,
             body,
             raw_sql,
@@ -4028,6 +4088,187 @@ impl<'a> Parser<'a> {
         }
         if self.eat_kw("TRIGGER") {
             return self.parse_trigger_def(start_tok_idx, true);
+        }
+        if self.eat_kw("SEQUENCE") {
+            let name = self.parse_object_name()?;
+            let mut restart_with = None;
+            let mut increment_by = None;
+            let mut min_value = None;
+            let mut max_value = None;
+            let mut cycle = None;
+            while !self.is_stmt_end() {
+                if self.eat_kw("RESTART") {
+                    if self.eat_kw("WITH") {
+                        restart_with = Some(Some(self.parse_i64_lit()?));
+                    } else {
+                        restart_with = Some(None);
+                    }
+                } else if self.eat_kw("INCREMENT") {
+                    self.expect_kw("BY")?;
+                    increment_by = Some(self.parse_i64_lit()?);
+                } else if self.eat_kw("MINVALUE") {
+                    min_value = Some(Some(self.parse_i64_lit()?));
+                } else if self.eat_kw("MAXVALUE") {
+                    max_value = Some(Some(self.parse_i64_lit()?));
+                } else if self.eat_kw("CYCLE") {
+                    cycle = Some(true);
+                } else if self.eat_kw("NO") {
+                    if self.eat_kw("MINVALUE") {
+                        min_value = Some(None);
+                    } else if self.eat_kw("MAXVALUE") {
+                        max_value = Some(None);
+                    } else if self.eat_kw("CYCLE") {
+                        cycle = Some(false);
+                    } else {
+                        return Err(self.unexpected());
+                    }
+                } else if self.eat_kw("CACHE") || self.eat_kw("START") {
+                    let _ = self.eat_kw("WITH");
+                    if !self.is_stmt_end() {
+                        let _ = self.parse_i64_lit();
+                    }
+                } else {
+                    break;
+                }
+            }
+            return Ok(Stmt::AlterSequence {
+                name,
+                restart_with,
+                increment_by,
+                min_value,
+                max_value,
+                cycle,
+            });
+        }
+        if self.eat_kw("SCHEMA") {
+            let target_schema = self.parse_identifier()?;
+            self.expect_kw("TRANSFER")?;
+            if (self.check_kw("OBJECT")
+                || self.check_kw("TYPE")
+                || self.check_kw("XML"))
+                && matches!(
+                    self.peek_n(1),
+                    Some(Token {
+                        kind: TokenKind::ColonColon,
+                        ..
+                    })
+                )
+            {
+                self.advance();
+                self.advance();
+            }
+            let object = self.parse_object_name()?;
+            return Ok(Stmt::AlterSchemaTransfer {
+                target_schema,
+                object,
+            });
+        }
+        if self.eat_kw("USER") {
+            let name = self.parse_identifier()?;
+            self.expect_kw("WITH")?;
+            let mut new_name = None;
+            let mut default_schema = None;
+            loop {
+                if self.eat_kw("NAME") {
+                    self.expect_tok(&TokenKind::Eq)?;
+                    new_name = Some(self.parse_identifier()?);
+                } else if self.eat_kw("DEFAULT_SCHEMA") {
+                    self.expect_tok(&TokenKind::Eq)?;
+                    if self.eat_kw("NULL") {
+                        default_schema = Some(None);
+                    } else {
+                        default_schema = Some(Some(self.parse_identifier()?));
+                    }
+                } else if self.eat_kw("LOGIN") {
+                    self.expect_tok(&TokenKind::Eq)?;
+                    let _ = self.parse_identifier()?;
+                } else {
+                    return Err(self.unexpected());
+                }
+                if !self.eat_tok(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            return Ok(Stmt::AlterUser {
+                name,
+                new_name,
+                default_schema,
+            });
+        }
+        if self.eat_kw("INDEX") {
+            let index_name = if self.eat_kw("ALL") {
+                None
+            } else {
+                Some(self.parse_identifier()?)
+            };
+            self.expect_kw("ON")?;
+            let table = self.parse_object_name()?;
+            let action = if self.eat_kw("REBUILD") {
+                AlterIndexAction::Rebuild
+            } else if self.eat_kw("REORGANIZE") {
+                AlterIndexAction::Reorganize
+            } else if self.eat_kw("DISABLE") {
+                AlterIndexAction::Disable
+            } else {
+                return Err(self.unexpected());
+            };
+            if self.eat_kw("WITH") && self.eat_tok(&TokenKind::LParen) {
+                let mut depth = 1usize;
+                while depth > 0 && self.peek().is_some() {
+                    if self.eat_tok(&TokenKind::LParen) {
+                        depth += 1;
+                    } else if self.eat_tok(&TokenKind::RParen) {
+                        depth -= 1;
+                    } else {
+                        self.advance();
+                    }
+                }
+            }
+            return Ok(Stmt::AlterIndex {
+                index_name,
+                table,
+                action,
+            });
+        }
+        if self.eat_kw("PARTITION") {
+            if self.eat_kw("FUNCTION") {
+                let name = self.parse_identifier()?;
+                if self.eat_tok(&TokenKind::LParen) {
+                    self.expect_tok(&TokenKind::RParen)?;
+                }
+                let mut split_value = None;
+                let mut merge_value = None;
+                if self.eat_kw("SPLIT") {
+                    self.expect_kw("RANGE")?;
+                    self.expect_tok(&TokenKind::LParen)?;
+                    split_value = Some(self.parse_expr()?);
+                    self.expect_tok(&TokenKind::RParen)?;
+                } else if self.eat_kw("MERGE") {
+                    self.expect_kw("RANGE")?;
+                    self.expect_tok(&TokenKind::LParen)?;
+                    merge_value = Some(self.parse_expr()?);
+                    self.expect_tok(&TokenKind::RParen)?;
+                } else {
+                    return Err(self.unexpected());
+                }
+                return Ok(Stmt::AlterPartitionFunction {
+                    name,
+                    split_value,
+                    merge_value,
+                });
+            }
+            if self.eat_kw("SCHEME") {
+                let name = self.parse_identifier()?;
+                self.expect_kw("NEXT")?;
+                self.expect_kw("USED")?;
+                let next_used = if self.is_stmt_end() {
+                    None
+                } else {
+                    Some(self.parse_identifier()?)
+                };
+                return Ok(Stmt::AlterPartitionScheme { name, next_used });
+            }
+            return Err(self.unexpected());
         }
         if self.eat_kw("LOGIN") {
             let name = self.parse_identifier()?;

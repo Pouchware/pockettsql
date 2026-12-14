@@ -86,6 +86,49 @@ pub(crate) fn exec_drop_user(
     Ok(())
 }
 
+pub(crate) fn exec_alter_user(
+    conn: &Connection,
+    name: &str,
+    new_name: Option<&str>,
+    default_schema: Option<Option<&str>>,
+) -> Result<(), SqlError> {
+    let Some(pid) = find_principal_id(conn, name, Some("S"))? else {
+        return Err(SqlError::new(
+            15151,
+            16,
+            1,
+            format!(
+                "Cannot alter the user '{name}', because it does not exist or you do not have permission."
+            ),
+        ));
+    };
+    if let Some(nn) = new_name {
+        if let Some(other) = find_principal_id(conn, nn, None)?
+            && other != pid
+        {
+            return Err(SqlError::new(
+                15023,
+                16,
+                1,
+                format!("User, group, or role '{nn}' already exists in the current database."),
+            ));
+        }
+        conn.execute(
+            "UPDATE __sys_principals SET name = ?1 WHERE principal_id = ?2",
+            params![nn, pid],
+        )
+        .map_err(|e| SqlError::internal(e.to_string()))?;
+    }
+    if let Some(ds_opt) = default_schema {
+        conn.execute(
+            "UPDATE __sys_principals SET default_schema_name = ?1 WHERE principal_id = ?2",
+            params![ds_opt, pid],
+        )
+        .map_err(|e| SqlError::internal(e.to_string()))?;
+    }
+    Ok(())
+}
+
 pub(crate) fn exec_create_role(conn: &Connection, name: &str) -> Result<(), SqlError> {
     if find_principal_id(conn, name, None)?.is_some() {
         return Err(SqlError::new(

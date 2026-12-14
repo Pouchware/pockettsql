@@ -1832,6 +1832,11 @@ fn lower_function_call(
             sql_type: SqlType::VarBinary(Some(8000)),
             nullable: true,
         },
+        "EVENTDATA" => BoundExpr {
+            sql: "tsql_eventdata()".into(),
+            sql_type: SqlType::Xml,
+            nullable: true,
+        },
         "TRIGGER_NESTLEVEL" => BoundExpr {
             sql: format!("tsql_trigger_nestlevel({})", arg_sqls.join(", ")),
             sql_type: SqlType::Int,

@@ -1,9 +1,13 @@
+use std::sync::Arc;
+
 use pockettsql_binder::bind_select;
 use pockettsql_catalog::{
-    drop_extended_property, find_module, find_table, upsert_extended_property,
+    SessionRuntimeInfo, drop_extended_property, find_module, find_table,
+    upsert_extended_property,
 };
 use pockettsql_parser::{Stmt, parse_batch};
 use pockettsql_types::{ColumnMeta, ExecOutput, ResultSet, SqlError, SqlType, SqlValue};
+use parking_lot::RwLock;
 use rusqlite::{OptionalExtension, params};
 
 use crate::rpc::RpcParam;
@@ -2356,6 +2360,685 @@ impl Session {
         let schema = schema_opt.unwrap_or("dbo");
         if find_table(&self.conn, schema, tname)?.is_none() {
             return Err(SqlError::invalid_object(&tname_raw));
+        }
+        Ok(())
+    }
+
+    fn open_master_conn(&self) -> Result<rusqlite::Connection, SqlError> {
+        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(
+            "master",
+            &self.runtime.read().login_name,
+        )));
+        let (_, mconn) = self.instance.open_database_connection("master", rt)?;
+        Ok(mconn)
+    }
+
+    pub(crate) fn run_sp_updatestats(
+        &mut self,
+        params: &[RpcParam],
+        outputs: &mut Vec<ExecOutput>,
+    ) -> Result<(), SqlError> {
+        let _resample = s_opt(find_param(params, "resample", 0));
+        self.conn
+            .execute_batch("ANALYZE;")
+            .map_err(|e| self.map_sqlite_err(e))?;
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT s.name, t.name FROM __sys_tables t JOIN __sys_schemas s ON s.schema_id = t.schema_id ORDER BY s.name, t.name",
+            )
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        for r in rows {
+            let (sch, tbl) = r.map_err(|e| SqlError::internal(e.to_string()))?;
+            outputs.push(ExecOutput::Message(format!(
+                "Updating [{sch}].[{tbl}]\n    Statistics for table '[{sch}].[{tbl}]' have been updated."
+            )));
+        }
+        outputs.push(ExecOutput::Message(
+            "Statistics for all tables have been updated.".to_string(),
+        ));
+        Ok(())
+    }
+
+    pub(crate) fn run_sp_createstats(
+        &mut self,
+        params: &[RpcParam],
+        outputs: &mut Vec<ExecOutput>,
+    ) -> Result<(), SqlError> {
+        let indexonly = s_opt(find_param(params, "indexonly", 0))
+            .map(|v| v.eq_ignore_ascii_case("indexonly") || v.eq_ignore_ascii_case("yes"))
+            .unwrap_or(false);
+        let mut tbl_stmt = self
+            .conn
+            .prepare("SELECT object_id, name FROM __sys_tables ORDER BY object_id")
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        let tables: Vec<(i64, String)> = tbl_stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(|e| SqlError::internal(e.to_string()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        let mut created = 0usize;
+        for (oid, _tname) in tables {
+            let mut next_sid: i32 = self
+                .conn
+                .query_row(
+                    "SELECT COALESCE(MAX(stats_id), 1) + 1 FROM __sys_user_stats WHERE object_id = ?1",
+                    params![oid],
+                    |r| r.get(0),
+                )
+                .unwrap_or(2);
+            let mut col_stmt = self
+                .conn
+                .prepare("SELECT name, column_id FROM __sys_columns WHERE object_id = ?1 ORDER BY column_id")
+                .map_err(|e| SqlError::internal(e.to_string()))?;
+            let cols: Vec<(String, i32)> = col_stmt
+                .query_map(params![oid], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(|e| SqlError::internal(e.to_string()))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| SqlError::internal(e.to_string()))?;
+            for (cname, cid) in cols {
+                if indexonly {
+                    let is_idx: bool = self
+                        .conn
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM __sys_index_columns WHERE object_id = ?1 AND column_id = ?2 AND key_ordinal = 1)",
+                            params![oid, cid],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(false);
+                    if !is_idx {
+                        continue;
+                    }
+                }
+                let has_stat: bool = self
+                    .conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM __sys_user_stats WHERE object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS)",
+                        params![oid, cname],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(false);
+                if !has_stat {
+                    self.conn
+                        .execute(
+                            "INSERT INTO __sys_user_stats (object_id, stats_id, name, columns_json, filter_definition) VALUES (?1, ?2, ?3, ?4, NULL)",
+                            params![oid, next_sid, cname, cname],
+                        )
+                        .map_err(|e| SqlError::internal(e.to_string()))?;
+                    next_sid += 1;
+                    created += 1;
+                }
+            }
+        }
+        outputs.push(ExecOutput::Message(format!(
+            "Number of statistics created: {created}."
+        )));
+        Ok(())
+    }
+
+    pub(crate) fn run_sp_msforeachtable(
+        &mut self,
+        params: &[RpcParam],
+        outputs: &mut Vec<ExecOutput>,
+    ) -> Result<(), SqlError> {
+        let cmd1 = s_opt(find_param(params, "command1", 0))
+            .ok_or_else(|| SqlError::syntax("sp_MSforeachtable requires @command1.", 1))?;
+        let replace_char = s_opt(find_param(params, "replacechar", 1))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "?".to_string());
+        let cmd2 = s_opt(find_param(params, "command2", 2));
+        let cmd3 = s_opt(find_param(params, "command3", 3));
+        let whereand = s_opt(find_param(params, "whereand", 4));
+        let precommand = s_opt(find_param(params, "precommand", 5));
+        let postcommand = s_opt(find_param(params, "postcommand", 6));
+
+        if let Some(pre) = precommand {
+            let pre_out = self.execute_batch(&pre)?;
+            outputs.extend(pre_out);
+        }
+
+        let mut sql = String::from(
+            "SELECT '[' + s.name + '].[' + o.name + ']' AS qname FROM sys.objects o JOIN sys.schemas s ON s.schema_id = o.schema_id WHERE o.type = 'U'",
+        );
+        if let Some(wa) = whereand {
+            sql.push(' ');
+            sql.push_str(&wa);
+        }
+        sql.push_str(" ORDER BY s.name, o.name");
+        let list_out = self.execute_batch(&sql)?;
+        let mut tables: Vec<String> = Vec::new();
+        for item in list_out {
+            if let ExecOutput::ResultSet(rs) = item {
+                for r in rs.rows {
+                    if let Some(v) = r.first() {
+                        tables.push(v.to_display_string());
+                    }
+                }
+            }
+        }
+
+        for qname in tables {
+            let expanded1 = cmd1.replace(&replace_char, &qname);
+            outputs.extend(self.execute_batch(&expanded1)?);
+            if let Some(c2) = &cmd2 {
+                let expanded2 = c2.replace(&replace_char, &qname);
+                outputs.extend(self.execute_batch(&expanded2)?);
+            }
+            if let Some(c3) = &cmd3 {
+                let expanded3 = c3.replace(&replace_char, &qname);
+                outputs.extend(self.execute_batch(&expanded3)?);
+            }
+        }
+
+        if let Some(post) = postcommand {
+            let post_out = self.execute_batch(&post)?;
+            outputs.extend(post_out);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn run_sp_msforeachdb(
+        &mut self,
+        params: &[RpcParam],
+        outputs: &mut Vec<ExecOutput>,
+    ) -> Result<(), SqlError> {
+        let cmd1 = s_opt(find_param(params, "command1", 0))
+            .ok_or_else(|| SqlError::syntax("sp_MSforeachdb requires @command1.", 1))?;
+        let replace_char = s_opt(find_param(params, "replacechar", 1))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "?".to_string());
+        let cmd2 = s_opt(find_param(params, "command2", 2));
+        let cmd3 = s_opt(find_param(params, "command3", 3));
+        let precommand = s_opt(find_param(params, "precommand", 4));
+        let postcommand = s_opt(find_param(params, "postcommand", 5));
+
+        if let Some(pre) = precommand {
+            outputs.extend(self.execute_batch(&pre)?);
+        }
+
+        let mconn = self.open_master_conn()?;
+        let mut stmt = mconn
+            .prepare("SELECT name FROM __master_databases ORDER BY database_id")
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        let dbs: Vec<String> = stmt
+            .query_map([], |r| r.get(0))
+            .map_err(|e| SqlError::internal(e.to_string()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        drop(stmt);
+        drop(mconn);
+
+        let orig_db = self.current_db();
+        for dbname in dbs {
+            let expanded1 = cmd1.replace(&replace_char, &dbname);
+            outputs.extend(self.execute_batch(&expanded1)?);
+            if let Some(c2) = &cmd2 {
+                let expanded2 = c2.replace(&replace_char, &dbname);
+                outputs.extend(self.execute_batch(&expanded2)?);
+            }
+            if let Some(c3) = &cmd3 {
+                let expanded3 = c3.replace(&replace_char, &dbname);
+                outputs.extend(self.execute_batch(&expanded3)?);
+            }
+        }
+        if !self.current_db().eq_ignore_ascii_case(&orig_db) {
+            let _ = self.execute_batch(&format!("USE [{}]", orig_db.replace(']', "]]")));
+        }
+
+        if let Some(post) = postcommand {
+            outputs.extend(self.execute_batch(&post)?);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn run_sp_changedbowner(
+        &mut self,
+        params: &[RpcParam],
+    ) -> Result<(), SqlError> {
+        let login = s_opt(find_param(params, "loginame", 0))
+            .ok_or_else(|| SqlError::syntax("sp_changedbowner requires @loginame.", 1))?;
+        if !self.is_current_principal_sysadmin() {
+            return Err(SqlError::new(
+                15247,
+                16,
+                1,
+                "User does not have permission to perform this action.",
+            ));
+        }
+        let login_exists = self
+            .instance
+            .list_logins_detailed()
+            .into_iter()
+            .any(|(_, n, _, _, _)| n.eq_ignore_ascii_case(&login));
+        if !login_exists {
+            return Err(SqlError::new(
+                15007,
+                16,
+                1,
+                format!("'{login}' is not a valid login or you do not have permission."),
+            ));
+        }
+        let db = self.current_db();
+        self.instance.set_database_owner(&db, &login)?;
+        self.invalidate_db_schema();
+        Ok(())
+    }
+
+    pub(crate) fn run_sp_renamedb(
+        &mut self,
+        params: &[RpcParam],
+        outputs: &mut Vec<ExecOutput>,
+    ) -> Result<(), SqlError> {
+        if !self.is_current_principal_sysadmin() {
+            return Err(SqlError::new(
+                15247,
+                16,
+                1,
+                "User does not have permission to perform this action.",
+            ));
+        }
+        let old_name = s_opt(find_param(params, "dbname", 0))
+            .ok_or_else(|| SqlError::syntax("sp_renamedb requires @dbname.", 1))?;
+        let new_name = s_opt(find_param(params, "newname", 1))
+            .ok_or_else(|| SqlError::syntax("sp_renamedb requires @newname.", 1))?;
+        let cur = self.current_db();
+        if cur.eq_ignore_ascii_case(&old_name) {
+            let _ = self.execute_batch("USE [master]")?;
+        }
+        self.instance.rename_database(&old_name, &new_name)?;
+        let _ = self.instance.sync_connection_db_cache(&self.conn);
+        self.invalidate_db_schema();
+        outputs.push(ExecOutput::Message(format!(
+            "The database name '{new_name}' has been set."
+        )));
+        Ok(())
+    }
+
+    pub(crate) fn run_sp_helpdbfixedrole(
+        &mut self,
+        params: &[RpcParam],
+        outputs: &mut Vec<ExecOutput>,
+    ) -> Result<(), SqlError> {
+        let filter = s_opt(find_param(params, "dbfixedrole", 0));
+        let roles: &[(&str, &str)] = &[
+            ("db_owner", "Can perform all configuration and maintenance activities on the database, and can also drop the database."),
+            ("db_accessadmin", "Can add or remove access to the database for Windows logins, Windows groups, and SQL Server logins."),
+            ("db_securityadmin", "Can modify role membership and manage permissions."),
+            ("db_ddladmin", "Can run any Data Definition Language (DDL) command in a database."),
+            ("db_backupoperator", "Can back up the database."),
+            ("db_datareader", "Can read all data from all user tables."),
+            ("db_datawriter", "Can add, delete, or change data in all user tables."),
+            ("db_denydatareader", "Cannot read any data in the user tables within a database."),
+            ("db_denydatawriter", "Cannot add, modify, or delete any data in the user tables within a database."),
+        ];
+        let rows = roles
+            .iter()
+            .filter(|(r, _)| match &filter {
+                Some(f) => sql_like_match(f, r),
+                None => true,
+            })
+            .map(|(r, d)| {
+                vec![
+                    SqlValue::String((*r).to_string()),
+                    SqlValue::String((*d).to_string()),
+                ]
+            })
+            .collect();
+        outputs.push(ExecOutput::ResultSet(ResultSet {
+            columns: vec![
+                col("DbFixedRole", SqlType::NVarChar(Some(128)), false),
+                col("Description", SqlType::NVarChar(Some(255)), false),
+            ],
+            rows,
+        }));
+        Ok(())
+    }
+
+    pub(crate) fn run_sp_helplogins(
+        &mut self,
+        params: &[RpcParam],
+        outputs: &mut Vec<ExecOutput>,
+    ) -> Result<(), SqlError> {
+        let pat = s_opt(find_param(params, "LoginNamePattern", 0));
+        let filtered: Vec<(String, String, Vec<u8>)> = self
+            .instance
+            .list_logins_detailed()
+            .into_iter()
+            .filter(|(_, n, _, _, _)| match &pat {
+                Some(p) => sql_like_match(p, n),
+                None => true,
+            })
+            .map(|(_, n, defdb, _, sid)| (n, defdb, sid))
+            .collect();
+
+        let rows1: Vec<Vec<SqlValue>> = filtered
+            .iter()
+            .map(|(n, defdb, sid)| {
+                vec![
+                    SqlValue::String(n.clone()),
+                    SqlValue::Binary(sid.clone()),
+                    SqlValue::String(defdb.clone()),
+                    SqlValue::String("us_english".to_string()),
+                    SqlValue::String("yes".to_string()),
+                    SqlValue::String("no".to_string()),
+                ]
+            })
+            .collect();
+        let rows2: Vec<Vec<SqlValue>> = filtered
+            .iter()
+            .map(|(n, defdb, _)| {
+                let uname = if n.eq_ignore_ascii_case("sa") {
+                    "dbo".to_string()
+                } else {
+                    n.clone()
+                };
+                vec![
+                    SqlValue::String(n.clone()),
+                    SqlValue::String(defdb.clone()),
+                    SqlValue::String(uname),
+                    SqlValue::String("User".to_string()),
+                ]
+            })
+            .collect();
+
+        outputs.push(ExecOutput::ResultSet(ResultSet {
+            columns: vec![
+                col("LoginName", SqlType::NVarChar(Some(128)), false),
+                col("SID", SqlType::VarBinary(Some(85)), true),
+                col("DefDBName", SqlType::NVarChar(Some(128)), true),
+                col("DefLangName", SqlType::NVarChar(Some(128)), true),
+                col("AUser", SqlType::Char(5), true),
+                col("ARemote", SqlType::Char(7), true),
+            ],
+            rows: rows1,
+        }));
+        outputs.push(ExecOutput::ResultSet(ResultSet {
+            columns: vec![
+                col("LoginName", SqlType::NVarChar(Some(128)), false),
+                col("DBName", SqlType::NVarChar(Some(128)), false),
+                col("UserName", SqlType::NVarChar(Some(128)), false),
+                col("UserOrAlias", SqlType::Char(8), false),
+            ],
+            rows: rows2,
+        }));
+        Ok(())
+    }
+
+    pub(crate) fn run_sp_helpsrvrolemember(
+        &mut self,
+        params: &[RpcParam],
+        outputs: &mut Vec<ExecOutput>,
+    ) -> Result<(), SqlError> {
+        let filter = s_opt(find_param(params, "srvrolename", 0));
+        let mconn = self.open_master_conn()?;
+        let mut stmt = mconn
+            .prepare(
+                "SELECT r.name, m.member_name FROM __master_server_role_members m JOIN __master_server_roles r ON r.principal_id = m.role_principal_id ORDER BY r.principal_id, m.member_name",
+            )
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        let pairs: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(|e| SqlError::internal(e.to_string()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        drop(stmt);
+        drop(mconn);
+
+        let rows: Vec<Vec<SqlValue>> = pairs
+            .into_iter()
+            .filter(|(r, _)| match &filter {
+                Some(f) => r.eq_ignore_ascii_case(f),
+                None => true,
+            })
+            .enumerate()
+            .map(|(idx, (r, m))| {
+                let sid = vec![0x01, 0x05, 0, 0, 0, 0, 0, 5, (idx as u8).wrapping_add(1)];
+                vec![
+                    SqlValue::String(r),
+                    SqlValue::String(m),
+                    SqlValue::Binary(sid),
+                ]
+            })
+            .collect();
+        outputs.push(ExecOutput::ResultSet(ResultSet {
+            columns: vec![
+                col("ServerRole", SqlType::NVarChar(Some(128)), false),
+                col("MemberName", SqlType::NVarChar(Some(128)), false),
+                col("MemberSID", SqlType::VarBinary(Some(85)), true),
+            ],
+            rows,
+        }));
+        Ok(())
+    }
+
+    pub(crate) fn run_sp_linkedservers(
+        &mut self,
+        outputs: &mut Vec<ExecOutput>,
+    ) -> Result<(), SqlError> {
+        let mconn = self.open_master_conn()?;
+        let mut stmt = mconn
+            .prepare(
+                "SELECT name, provider, product, data_source, catalog FROM __master_linked_servers ORDER BY server_id",
+            )
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        let rows: Vec<Vec<SqlValue>> = stmt
+            .query_map([], |r| {
+                Ok(vec![
+                    SqlValue::String(r.get::<_, String>(0)?),
+                    SqlValue::String(r.get::<_, String>(1)?),
+                    SqlValue::String(r.get::<_, String>(2)?),
+                    SqlValue::String(r.get::<_, String>(3)?),
+                    SqlValue::Null,
+                    SqlValue::Null,
+                    r.get::<_, Option<String>>(4)?
+                        .map(SqlValue::String)
+                        .unwrap_or(SqlValue::Null),
+                ])
+            })
+            .map_err(|e| SqlError::internal(e.to_string()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        outputs.push(ExecOutput::ResultSet(ResultSet {
+            columns: vec![
+                col("SRV_NAME", SqlType::NVarChar(Some(128)), false),
+                col("SRV_PROVIDERNAME", SqlType::NVarChar(Some(128)), false),
+                col("SRV_PRODUCT", SqlType::NVarChar(Some(128)), false),
+                col("SRV_DATASOURCE", SqlType::NVarChar(Some(4000)), false),
+                col("SRV_LOCATION", SqlType::NVarChar(Some(4000)), true),
+                col("SRV_PROVIDERSTRING", SqlType::NVarChar(Some(4000)), true),
+                col("SRV_CAT", SqlType::NVarChar(Some(128)), true),
+            ],
+            rows,
+        }));
+        Ok(())
+    }
+
+    pub(crate) fn run_sp_helpserver(
+        &mut self,
+        params: &[RpcParam],
+        outputs: &mut Vec<ExecOutput>,
+    ) -> Result<(), SqlError> {
+        let filter = s_opt(find_param(params, "server", 0));
+        let mconn = self.open_master_conn()?;
+        let mut stmt = mconn
+            .prepare(
+                "SELECT server_id, name, data_source, COALESCE(options_json, '{}') FROM __master_linked_servers ORDER BY server_id",
+            )
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        let list: Vec<(i32, String, String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .map_err(|e| SqlError::internal(e.to_string()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        let mut rows: Vec<Vec<SqlValue>> = Vec::new();
+        for (sid, name, ds, opts_json) in list {
+            if let Some(f) = &filter
+                && !name.eq_ignore_ascii_case(f)
+            {
+                continue;
+            }
+            let mut flags: Vec<String> = vec!["data access".to_string(), "use remote collation".to_string()];
+            if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&opts_json) {
+                for (k, v) in map {
+                    if v == serde_json::Value::Bool(true) && !flags.contains(&k) {
+                        flags.push(k);
+                    } else if v == serde_json::Value::Bool(false) {
+                        flags.retain(|x| !x.eq_ignore_ascii_case(&k));
+                    }
+                }
+            }
+            rows.push(vec![
+                SqlValue::String(name),
+                SqlValue::String(ds),
+                SqlValue::String(flags.join(",")),
+                SqlValue::Int(sid),
+                SqlValue::Null,
+                SqlValue::Int(0),
+                SqlValue::Int(0),
+            ]);
+        }
+        outputs.push(ExecOutput::ResultSet(ResultSet {
+            columns: vec![
+                col("name", SqlType::NVarChar(Some(128)), false),
+                col("network_name", SqlType::NVarChar(Some(256)), true),
+                col("status", SqlType::NVarChar(Some(256)), true),
+                col("id", SqlType::Int, false),
+                col("collation_name", SqlType::NVarChar(Some(128)), true),
+                col("connect_timeout", SqlType::Int, false),
+                col("query_timeout", SqlType::Int, false),
+            ],
+            rows,
+        }));
+        Ok(())
+    }
+
+    pub(crate) fn run_sp_serveroption(
+        &mut self,
+        params: &[RpcParam],
+    ) -> Result<(), SqlError> {
+        let srv = s_opt(find_param(params, "server", 0))
+            .ok_or_else(|| SqlError::syntax("sp_serveroption requires @server.", 1))?;
+        let opt = s_opt(find_param(params, "optname", 1))
+            .ok_or_else(|| SqlError::syntax("sp_serveroption requires @optname.", 1))?;
+        let val_s = s_opt(find_param(params, "optvalue", 2))
+            .ok_or_else(|| SqlError::syntax("sp_serveroption requires @optvalue.", 1))?;
+        let opt_val = matches!(
+            val_s.trim().to_ascii_lowercase().as_str(),
+            "true" | "on" | "1" | "yes"
+        );
+        self.instance.set_linked_server_option(&srv, &opt, opt_val)?;
+        let _ = self.instance.sync_connection_servers_cache(&self.conn);
+        self.invalidate_db_schema();
+        Ok(())
+    }
+
+    pub(crate) fn run_sp_helplinkedsrvlogin(
+        &mut self,
+        params: &[RpcParam],
+        outputs: &mut Vec<ExecOutput>,
+    ) -> Result<(), SqlError> {
+        let filter_srv = s_opt(find_param(params, "rmtsrvname", 0));
+        let filter_local = s_opt(find_param(params, "locallogin", 1));
+        let mconn = self.open_master_conn()?;
+        let mut stmt = mconn
+            .prepare("SELECT name, rmt_user FROM __master_linked_servers ORDER BY server_id")
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        let list: Vec<(String, Option<String>)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(|e| SqlError::internal(e.to_string()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        let mut rows: Vec<Vec<SqlValue>> = Vec::new();
+        for (srv, rmt_user) in list {
+            if let Some(fs) = &filter_srv
+                && !srv.eq_ignore_ascii_case(fs)
+            {
+                continue;
+            }
+            if let Some(fl) = &filter_local
+                && !fl.eq_ignore_ascii_case("NULL")
+            {
+                continue;
+            }
+            rows.push(vec![
+                SqlValue::String(srv),
+                SqlValue::String("NULL".to_string()),
+                SqlValue::SmallInt(if rmt_user.is_none() { 1 } else { 0 }),
+                rmt_user.map(SqlValue::String).unwrap_or(SqlValue::Null),
+            ]);
+        }
+        outputs.push(ExecOutput::ResultSet(ResultSet {
+            columns: vec![
+                col("Linked Server", SqlType::NVarChar(Some(128)), false),
+                col("Local Login", SqlType::NVarChar(Some(128)), true),
+                col("Is Self Mapping", SqlType::SmallInt, false),
+                col("Remote Login", SqlType::NVarChar(Some(128)), true),
+            ],
+            rows,
+        }));
+        Ok(())
+    }
+
+    pub(crate) fn run_sp_droplinkedsrvlogin(
+        &mut self,
+        params: &[RpcParam],
+    ) -> Result<(), SqlError> {
+        let srv = s_opt(find_param(params, "rmtsrvname", 0))
+            .ok_or_else(|| SqlError::syntax("sp_droplinkedsrvlogin requires @rmtsrvname.", 1))?;
+        self.instance.drop_linked_server_login(&srv)?;
+        let _ = self.instance.sync_connection_servers_cache(&self.conn);
+        Ok(())
+    }
+
+    pub(crate) fn run_sp_testlinkedserver(
+        &mut self,
+        params: &[RpcParam],
+    ) -> Result<(), SqlError> {
+        let srv = s_opt(find_param(params, "servername", 0))
+            .ok_or_else(|| SqlError::syntax("sp_testlinkedserver requires @servername.", 1))?;
+        let mconn = self.open_master_conn()?;
+        let row: Option<(String,)> = mconn
+            .query_row(
+                "SELECT data_source FROM __master_linked_servers WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1",
+                params![srv],
+                |r| Ok((r.get(0)?,)),
+            )
+            .optional()
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        let Some((ds,)) = row else {
+            return Err(SqlError::new(
+                7202,
+                11,
+                2,
+                format!("Could not find server '{srv}' in sys.servers. Verify that the correct server name was specified. If necessary, execute the stored procedure sp_addlinkedserver to add the server to sys.servers."),
+            ));
+        };
+        if ds.is_empty()
+            || ds.eq_ignore_ascii_case("localhost")
+            || ds.eq_ignore_ascii_case("127.0.0.1")
+            || ds.eq_ignore_ascii_case("(local)")
+            || self.instance.resolve_database_name(&ds)?.is_some()
+        {
+            return Ok(());
+        }
+        // Check if ds looks like an unreachable host:port (attempt quick TCP check with short timeout if host:port)
+        if ds.contains(':') {
+            use std::net::ToSocketAddrs;
+            use std::time::Duration;
+            if let Ok(mut addrs) = ds.to_socket_addrs()
+                && let Some(addr) = addrs.next()
+                && std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_err()
+            {
+                return Err(SqlError::new(
+                    10061,
+                    16,
+                    1,
+                    format!("Named Pipes Provider: Could not open a connection to SQL Server '{srv}'."),
+                ));
+            }
         }
         Ok(())
     }

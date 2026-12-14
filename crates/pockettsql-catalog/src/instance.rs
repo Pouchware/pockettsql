@@ -172,6 +172,7 @@ pub struct DbCatalogCacheInner {
     pub temporal_metas: HashMap<i64, Option<TemporalMeta>>,
     pub triggers: HashMap<i64, Arc<[TriggerMeta]>>,
     pub has_any_mstvf: Option<bool>,
+    pub has_any_disabled_clustered: Option<bool>,
 }
 
 impl DbCatalogCacheInner {
@@ -186,6 +187,7 @@ impl DbCatalogCacheInner {
         self.temporal_metas.clear();
         self.triggers.clear();
         self.has_any_mstvf = None;
+        self.has_any_disabled_clustered = None;
     }
 }
 
@@ -763,6 +765,14 @@ impl Instance {
             "ALTER TABLE __master_logins ADD COLUMN default_database TEXT NOT NULL DEFAULT 'master'",
             [],
         );
+        let _ = master.execute(
+            "ALTER TABLE __master_databases ADD COLUMN owner_name TEXT NOT NULL DEFAULT 'sa'",
+            [],
+        );
+        let _ = master.execute(
+            "ALTER TABLE __master_linked_servers ADD COLUMN options_json TEXT NOT NULL DEFAULT '{}'",
+            [],
+        );
         let def_compat = self.sql_version().default_compat_level();
         let now = Utc::now().naive_utc().format("%Y-%m-%d %H:%M:%S%.3f").to_string();
         for sys_db in ["master", "tempdb", "model", "msdb"] {
@@ -1147,6 +1157,108 @@ impl Instance {
         Ok(())
     }
 
+    pub fn set_database_owner(&self, db_name: &str, owner: &str) -> Result<(), SqlError> {
+        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
+        let master = self.open_raw_db("master", rt)?;
+        let changed = master
+            .execute(
+                "UPDATE __master_databases SET owner_name = ?1 WHERE name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                params![owner, db_name],
+            )
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        if changed == 0 {
+            return Err(SqlError::database_not_found(db_name));
+        }
+        Ok(())
+    }
+
+    pub fn rename_database(&self, old_name: &str, new_name: &str) -> Result<(), SqlError> {
+        if matches!(
+            old_name.to_ascii_lowercase().as_str(),
+            "master" | "tempdb" | "model" | "msdb"
+        ) {
+            return Err(SqlError::new(
+                15051,
+                16,
+                1,
+                format!("Cannot rename system database '{old_name}'."),
+            ));
+        }
+        if new_name.trim().is_empty() {
+            return Err(SqlError::syntax("Invalid new database name.", 1));
+        }
+        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
+        let master = self.open_raw_db("master", rt)?;
+        let exists_old: Option<String> = master
+            .query_row(
+                "SELECT name FROM __master_databases WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                params![old_name],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        let Some(canonical_old) = exists_old else {
+            return Err(SqlError::database_not_found(old_name));
+        };
+        let exists_new: Option<String> = master
+            .query_row(
+                "SELECT name FROM __master_databases WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                params![new_name],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        if exists_new.is_some() {
+            return Err(SqlError::new(
+                1801,
+                16,
+                3,
+                format!("Database '{new_name}' already exists."),
+            ));
+        }
+
+        let old_key = canonical_old.to_ascii_lowercase();
+        let new_key = new_name.to_ascii_lowercase();
+        self.write_coordinator.close_db(&canonical_old);
+        self.clear_query_store(&canonical_old);
+        self.db_catalog_caches.write().remove(&old_key);
+        self.db_schema_versions.write().remove(&old_key);
+        let _guard = self.catalog_lock.lock();
+        self.initialized_dbs.lock().remove(&old_key);
+
+        match &self.mode {
+            StorageMode::Memory { .. } => {
+                let mut anchors = self.mem_anchors.lock();
+                if let Some(conn) = anchors.remove(&old_key) {
+                    anchors.insert(new_key, conn);
+                }
+            }
+            StorageMode::Directory(dir) => {
+                let old_safe = sanitize_db_filename(&old_key);
+                let new_safe = sanitize_db_filename(&new_key);
+                for ext in ["db", "db-wal", "db-shm"] {
+                    let src = dir.join(format!("{old_safe}.{ext}"));
+                    let dst = dir.join(format!("{new_safe}.{ext}"));
+                    if src.exists() {
+                        let _ = fs::rename(&src, &dst);
+                    }
+                }
+            }
+        }
+
+        master
+            .execute(
+                "UPDATE __master_databases SET name = ?1 WHERE name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                params![new_name, canonical_old],
+            )
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        let dbs = self.list_databases_from(&master)?;
+        sync_databases_cache(&master, &dbs)?;
+        self.db_catalog_version.fetch_add(1, Ordering::Release);
+        self.bump_db_schema_version(new_name);
+        Ok(())
+    }
+
     fn ensure_db_initialized(&self, canonical: &str, conn: &Connection) -> Result<(), SqlError> {
         let key = canonical.to_ascii_lowercase();
         let target_ver = self.db_catalog_version.load(Ordering::Acquire);
@@ -1359,6 +1471,66 @@ impl Instance {
                 format!("The server '{server_name}' does not exist."),
             ));
         }
+        Ok(())
+    }
+
+    pub fn drop_linked_server_login(&self, server_name: &str) -> Result<(), SqlError> {
+        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
+        let master = self.open_raw_db("master", rt)?;
+        let changed = master
+            .execute(
+                "UPDATE __master_linked_servers SET rmt_user = NULL, rmt_password = NULL WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                params![server_name],
+            )
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        if changed == 0 {
+            return Err(SqlError::new(
+                15015,
+                16,
+                1,
+                format!("The server '{server_name}' does not exist."),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn set_linked_server_option(
+        &self,
+        server_name: &str,
+        opt_name: &str,
+        opt_value: bool,
+    ) -> Result<(), SqlError> {
+        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
+        let master = self.open_raw_db("master", rt)?;
+        let cur_json: Option<String> = master
+            .query_row(
+                "SELECT COALESCE(options_json, '{}') FROM __master_linked_servers WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1",
+                params![server_name],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        let Some(raw) = cur_json else {
+            return Err(SqlError::new(
+                15015,
+                16,
+                1,
+                format!("The server '{server_name}' does not exist."),
+            ));
+        };
+        let mut map: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&raw).unwrap_or_default();
+        map.insert(
+            opt_name.trim().to_ascii_lowercase(),
+            serde_json::Value::Bool(opt_value),
+        );
+        let next = serde_json::Value::Object(map).to_string();
+        master
+            .execute(
+                "UPDATE __master_linked_servers SET options_json = ?1 WHERE name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                params![next, server_name],
+            )
+            .map_err(|e| SqlError::internal(e.to_string()))?;
         Ok(())
     }
 
@@ -2222,6 +2394,26 @@ impl Instance {
             return Err(SqlError::invalid_object(&format!("{schema_name}.{name}")));
         }
         Ok(())
+    }
+
+    pub fn update_sequence_cache(
+        &self,
+        db_name: &str,
+        schema_name: &str,
+        name: &str,
+        state: Option<SequenceState>,
+    ) {
+        let key = (
+            db_name.to_ascii_lowercase(),
+            schema_name.to_ascii_lowercase(),
+            name.to_ascii_lowercase(),
+        );
+        let mut guard = self.sequences.lock();
+        if let Some(st) = state {
+            guard.insert(key, st);
+        } else {
+            guard.remove(&key);
+        }
     }
 
     pub fn backup_database(&self, db_name: &str, dest_path: &str) -> Result<(), SqlError> {

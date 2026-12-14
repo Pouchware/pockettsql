@@ -565,54 +565,7 @@ impl<'a> Parser<'a> {
             return Ok(Stmt::TruncateTable { name });
         }
         if self.eat_kw("DBCC") {
-            self.expect_kw("CHECKIDENT")?;
-            self.expect_tok(&TokenKind::LParen)?;
-            let table = if let Some(Token {
-                kind: TokenKind::StringLit { value, .. },
-                ..
-            }) = self.peek().cloned()
-            {
-                self.advance();
-                let parts: Vec<String> = value
-                    .split('.')
-                    .map(|p| {
-                        let t = p.trim();
-                        if t.starts_with('[') && t.ends_with(']') && t.len() >= 2 {
-                            t[1..t.len() - 1].to_string()
-                        } else {
-                            t.to_string()
-                        }
-                    })
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                if parts.is_empty() {
-                    return Err(self.syntax_err("Invalid table name in DBCC CHECKIDENT."));
-                }
-                ObjectName { parts }
-            } else {
-                self.parse_object_name()?
-            };
-            let mut noreseed = false;
-            let mut reseed = None;
-            if self.eat_tok(&TokenKind::Comma) {
-                if self.eat_kw("NORESEED") {
-                    noreseed = true;
-                } else {
-                    self.expect_kw("RESEED")?;
-                    if self.eat_tok(&TokenKind::Comma) {
-                        reseed = Some(self.parse_i64_lit()?);
-                    }
-                }
-            }
-            self.expect_tok(&TokenKind::RParen)?;
-            if self.eat_kw("WITH") {
-                let _ = self.parse_identifier()?;
-            }
-            return Ok(Stmt::DbccCheckIdent {
-                table,
-                reseed,
-                noreseed,
-            });
+            return self.parse_dbcc();
         }
         if self.eat_kw("GOTO") {
             let label = self.parse_identifier()?;
@@ -4618,12 +4571,13 @@ impl<'a> Parser<'a> {
         // Session options: SET NOCOUNT ON, SET TRANSACTION ISOLATION LEVEL ..., etc.
         let option = self.parse_identifier()?;
         if option.eq_ignore_ascii_case("IDENTITY_INSERT") {
-            let _tbl = self.parse_object_name()?;
+            let tbl = self.parse_object_name()?;
             let val = self.parse_identifier()?;
             return Ok(Stmt::SetOption(SetOptionStmt {
                 option: "IDENTITY_INSERT".into(),
                 value: val,
                 value_expr: None,
+                target_table: Some(tbl),
             }));
         }
         if option.eq_ignore_ascii_case("STATISTICS") {
@@ -4633,6 +4587,7 @@ impl<'a> Parser<'a> {
                 option: format!("STATISTICS {}", kind.to_ascii_uppercase()),
                 value: val,
                 value_expr: None,
+                target_table: None,
             }));
         }
         if option.eq_ignore_ascii_case("TRANSACTION") {
@@ -4646,6 +4601,7 @@ impl<'a> Parser<'a> {
                 option: "TRANSACTION ISOLATION LEVEL".into(),
                 value: parts.join(" "),
                 value_expr: None,
+                target_table: None,
             }));
         }
         if option.eq_ignore_ascii_case("LOCK_TIMEOUT")
@@ -4653,10 +4609,12 @@ impl<'a> Parser<'a> {
             || option.eq_ignore_ascii_case("DATEFIRST")
             || option.eq_ignore_ascii_case("CONTEXT_INFO")
             || option.eq_ignore_ascii_case("TEXTSIZE")
+            || option.eq_ignore_ascii_case("DEADLOCK_PRIORITY")
         {
             let expr = self.parse_expr()?;
             let value = match &expr {
                 Expr::Int(n) => n.clone(),
+                Expr::Ident(s) => s.clone(),
                 Expr::Unary {
                     op: UnaryOp::Minus,
                     expr: inner,
@@ -4672,6 +4630,7 @@ impl<'a> Parser<'a> {
                 option,
                 value,
                 value_expr: Some(expr),
+                target_table: None,
             }));
         }
 
@@ -4718,6 +4677,7 @@ impl<'a> Parser<'a> {
                 option: options.into_iter().next().unwrap(),
                 value,
                 value_expr: None,
+                target_table: None,
             }))
         } else {
             Ok(Stmt::BeginEnd(
@@ -4728,10 +4688,219 @@ impl<'a> Parser<'a> {
                             option: opt,
                             value: value.clone(),
                             value_expr: None,
+                            target_table: None,
                         })
                     })
                     .collect(),
             ))
+        }
+    }
+
+    fn parse_dbcc_string_or_obj(&mut self) -> Result<ObjectName, SqlError> {
+        if let Some(Token {
+            kind: TokenKind::StringLit { value, .. },
+            ..
+        }) = self.peek().cloned()
+        {
+            self.advance();
+            let parts: Vec<String> = value
+                .split('.')
+                .map(|p| {
+                    let t = p.trim();
+                    if t.starts_with('[') && t.ends_with(']') && t.len() >= 2 {
+                        t[1..t.len() - 1].to_string()
+                    } else {
+                        t.to_string()
+                    }
+                })
+                .filter(|s| !s.is_empty())
+                .collect();
+            if parts.is_empty() {
+                return Err(self.syntax_err("Invalid object name in DBCC statement."));
+            }
+            Ok(ObjectName { parts })
+        } else {
+            self.parse_object_name()
+        }
+    }
+
+    fn parse_dbcc(&mut self) -> Result<Stmt, SqlError> {
+        let cmd = self.parse_identifier()?.to_ascii_uppercase();
+        match cmd.as_str() {
+            "CHECKIDENT" => {
+                self.expect_tok(&TokenKind::LParen)?;
+                let table = self.parse_dbcc_string_or_obj()?;
+                let mut noreseed = false;
+                let mut reseed = None;
+                if self.eat_tok(&TokenKind::Comma) {
+                    if self.eat_kw("NORESEED") {
+                        noreseed = true;
+                    } else {
+                        self.expect_kw("RESEED")?;
+                        if self.eat_tok(&TokenKind::Comma) {
+                            reseed = Some(self.parse_i64_lit()?);
+                        }
+                    }
+                }
+                self.expect_tok(&TokenKind::RParen)?;
+                if self.eat_kw("WITH") {
+                    let _ = self.parse_identifier()?;
+                }
+                Ok(Stmt::DbccCheckIdent {
+                    table,
+                    reseed,
+                    noreseed,
+                })
+            }
+            "FREEPROCCACHE" => {
+                if self.eat_tok(&TokenKind::LParen) {
+                    while !self.eat_tok(&TokenKind::RParen) && self.peek().is_some() {
+                        self.advance();
+                    }
+                }
+                let mut no_infomsgs = false;
+                if self.eat_kw("WITH") {
+                    no_infomsgs = self.parse_identifier()?.eq_ignore_ascii_case("NO_INFOMSGS");
+                }
+                Ok(Stmt::Dbcc(DbccStmt::FreeProcCache { no_infomsgs }))
+            }
+            "DROPCLEANBUFFERS" => {
+                let mut no_infomsgs = false;
+                if self.eat_kw("WITH") {
+                    no_infomsgs = self.parse_identifier()?.eq_ignore_ascii_case("NO_INFOMSGS");
+                }
+                Ok(Stmt::Dbcc(DbccStmt::DropCleanBuffers { no_infomsgs }))
+            }
+            "USEROPTIONS" => Ok(Stmt::Dbcc(DbccStmt::UserOptions)),
+            "SHOW_STATISTICS" => {
+                self.expect_tok(&TokenKind::LParen)?;
+                let table = self.parse_dbcc_string_or_obj()?;
+                self.expect_tok(&TokenKind::Comma)?;
+                let target = match self.peek().cloned() {
+                    Some(Token {
+                        kind: TokenKind::StringLit { value, .. },
+                        ..
+                    }) => {
+                        self.advance();
+                        value
+                    }
+                    _ => self.parse_identifier()?,
+                };
+                self.expect_tok(&TokenKind::RParen)?;
+                let mut option = None;
+                if self.eat_kw("WITH") {
+                    option = Some(self.parse_identifier()?.to_ascii_uppercase());
+                }
+                Ok(Stmt::Dbcc(DbccStmt::ShowStatistics {
+                    table,
+                    target,
+                    option,
+                }))
+            }
+            "OPENTRAN" => {
+                let mut database = None;
+                if self.eat_tok(&TokenKind::LParen) {
+                    if !self.check_tok(&TokenKind::RParen) {
+                        database = Some(match self.peek().cloned() {
+                            Some(Token {
+                                kind: TokenKind::StringLit { value, .. },
+                                ..
+                            }) => {
+                                self.advance();
+                                value
+                            }
+                            _ => self.parse_identifier()?,
+                        });
+                    }
+                    self.expect_tok(&TokenKind::RParen)?;
+                }
+                let mut table_results = false;
+                let mut no_infomsgs = false;
+                if self.eat_kw("WITH") {
+                    loop {
+                        let w = self.parse_identifier()?;
+                        if w.eq_ignore_ascii_case("TABLERESULTS") {
+                            table_results = true;
+                        } else if w.eq_ignore_ascii_case("NO_INFOMSGS") {
+                            no_infomsgs = true;
+                        }
+                        if !self.eat_tok(&TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                }
+                Ok(Stmt::Dbcc(DbccStmt::OpenTran {
+                    database,
+                    table_results,
+                    no_infomsgs,
+                }))
+            }
+            "INPUTBUFFER" => {
+                self.expect_tok(&TokenKind::LParen)?;
+                let spid = self.parse_i64_lit()?;
+                self.expect_tok(&TokenKind::RParen)?;
+                if self.eat_kw("WITH") {
+                    let _ = self.parse_identifier()?;
+                }
+                Ok(Stmt::Dbcc(DbccStmt::InputBuffer { spid }))
+            }
+            "SHRINKDATABASE" => {
+                self.expect_tok(&TokenKind::LParen)?;
+                let database = match self.peek().cloned() {
+                    Some(Token {
+                        kind: TokenKind::StringLit { value, .. },
+                        ..
+                    }) => {
+                        self.advance();
+                        value
+                    }
+                    _ => self.parse_identifier()?,
+                };
+                let target_percent = if self.eat_tok(&TokenKind::Comma) {
+                    Some(self.parse_i64_lit()?)
+                } else {
+                    None
+                };
+                if self.eat_tok(&TokenKind::Comma) {
+                    let _ = self.parse_identifier()?;
+                }
+                self.expect_tok(&TokenKind::RParen)?;
+                Ok(Stmt::Dbcc(DbccStmt::ShrinkDatabase {
+                    database,
+                    target_percent,
+                }))
+            }
+            "SHRINKFILE" => {
+                self.expect_tok(&TokenKind::LParen)?;
+                let file = match self.peek().cloned() {
+                    Some(Token {
+                        kind: TokenKind::StringLit { value, .. },
+                        ..
+                    }) => {
+                        self.advance();
+                        value
+                    }
+                    Some(Token {
+                        kind: TokenKind::IntLit(n),
+                        ..
+                    }) => {
+                        self.advance();
+                        n
+                    }
+                    _ => self.parse_identifier()?,
+                };
+                let target_size = if self.eat_tok(&TokenKind::Comma) {
+                    Some(self.parse_i64_lit()?)
+                } else {
+                    None
+                };
+                if self.eat_tok(&TokenKind::Comma) {
+                    let _ = self.parse_identifier()?;
+                }
+                self.expect_tok(&TokenKind::RParen)?;
+                Ok(Stmt::Dbcc(DbccStmt::ShrinkFile { file, target_size }))
+            }
+            _ => Err(self.syntax_err(format!("Unsupported DBCC command: DBCC {cmd}"))),
         }
     }
 

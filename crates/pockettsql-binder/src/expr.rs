@@ -1142,7 +1142,7 @@ fn lower_function_call(
 
     if matches!(
         fn_upper.as_str(),
-        "DATEADD" | "DATEDIFF" | "DATEPART" | "DATETRUNC" | "DATENAME"
+        "DATEADD" | "DATEDIFF" | "DATEDIFF_BIG" | "DATEPART" | "DATETRUNC" | "DATENAME"
     ) && !args.is_empty()
     {
         let part_str = match &args[0] {
@@ -1166,6 +1166,7 @@ fn lower_function_call(
         let sql_fn = match fn_upper.as_str() {
             "DATEADD" => "tsql_dateadd",
             "DATEDIFF" => "tsql_datediff",
+            "DATEDIFF_BIG" => "tsql_datediff_big",
             "DATETRUNC" => "tsql_datetrunc",
             "DATENAME" => "tsql_datename",
             _ => "tsql_datepart",
@@ -1178,6 +1179,7 @@ fn lower_function_call(
                     SqlType::DateTime2(3)
                 }
             }
+            "DATEDIFF_BIG" => SqlType::BigInt,
             "DATENAME" => SqlType::NVarChar(Some(64)),
             _ => SqlType::Int,
         };
@@ -1727,6 +1729,109 @@ fn lower_function_call(
                 nullable: true,
             }
         }
+        "ERROR_LINE" => {
+            let val = ctx
+                .last_catch_error
+                .as_ref()
+                .map(|e| SqlValue::Int(e.line.max(1)))
+                .unwrap_or(SqlValue::Null);
+            let idx = ctx.push_param(val);
+            BoundExpr {
+                sql: format!("?{idx}"),
+                sql_type: SqlType::Int,
+                nullable: true,
+            }
+        }
+        "SQUARE" => BoundExpr {
+            sql: format!("tsql_square({})", arg_sqls.join(", ")),
+            sql_type: SqlType::Float,
+            nullable: true,
+        },
+        "FORMATMESSAGE" if !arg_sqls.is_empty() => {
+            let tmpl_expr = match arg_types.first() {
+                Some(
+                    SqlType::Int | SqlType::BigInt | SqlType::SmallInt | SqlType::TinyInt,
+                ) => format!(
+                    "(SELECT text FROM __view_sys_messages WHERE message_id = ({}) LIMIT 1)",
+                    arg_sqls[0]
+                ),
+                Some(t) if t.is_string() => arg_sqls[0].clone(),
+                _ => format!(
+                    "(SELECT CASE WHEN typeof(__v) IN ('integer','real') THEN (SELECT text FROM __view_sys_messages WHERE message_id = CAST(__v AS INTEGER) LIMIT 1) ELSE __v END FROM (SELECT ({}) AS __v))",
+                    arg_sqls[0]
+                ),
+            };
+            let mut call_args = Vec::with_capacity(arg_sqls.len());
+            call_args.push(tmpl_expr);
+            call_args.extend(arg_sqls.iter().skip(1).cloned());
+            BoundExpr {
+                sql: format!("tsql_formatmessage({})", call_args.join(", ")),
+                sql_type: SqlType::NVarChar(Some(4000)),
+                nullable: true,
+            }
+        }
+        "HAS_DBACCESS" if !arg_sqls.is_empty() => BoundExpr {
+            sql: format!(
+                "(SELECT CASE WHEN EXISTS(SELECT 1 FROM __sys_databases_cache WHERE name = ({0}) COLLATE SQL_Latin1_General_CP1_CI_AS) THEN 1 ELSE NULL END)",
+                arg_sqls[0]
+            ),
+            sql_type: SqlType::Int,
+            nullable: true,
+        },
+        "USER_ID" => {
+            let sql = if let Some(arg0) = arg_sqls.first() {
+                format!(
+                    "(SELECT principal_id FROM __sys_principals WHERE name = ({arg0}) COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1)"
+                )
+            } else {
+                let u_idx = ctx.push_param(SqlValue::String(ctx.vars.current_user().to_string()));
+                format!(
+                    "COALESCE((SELECT principal_id FROM __sys_principals WHERE name = (?{u_idx}) COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1), 1)"
+                )
+            };
+            BoundExpr {
+                sql,
+                sql_type: SqlType::Int,
+                nullable: true,
+            }
+        }
+        "COL_NAME" if arg_sqls.len() >= 2 => BoundExpr {
+            sql: format!(
+                "(SELECT name FROM __sys_columns WHERE object_id = ({0}) AND column_id = ({1}) LIMIT 1)",
+                arg_sqls[0], arg_sqls[1]
+            ),
+            sql_type: SqlType::NVarChar(Some(128)),
+            nullable: true,
+        },
+        "INDEX_COL" if arg_sqls.len() >= 3 => BoundExpr {
+            sql: format!(
+                "(SELECT c.name FROM __sys_tables t JOIN __sys_schemas s ON s.schema_id = t.schema_id JOIN __sys_index_columns ic ON ic.object_id = t.object_id JOIN __sys_columns c ON c.object_id = t.object_id AND c.column_id = ic.column_id WHERE ((s.name || '.' || t.name) = ({0}) COLLATE SQL_Latin1_General_CP1_CI_AS OR t.name = ({0}) COLLATE SQL_Latin1_General_CP1_CI_AS) AND ic.index_id = ({1}) AND ic.key_ordinal = ({2}) AND ic.is_included_column = 0 LIMIT 1)",
+                arg_sqls[0], arg_sqls[1], arg_sqls[2]
+            ),
+            sql_type: SqlType::NVarChar(Some(128)),
+            nullable: true,
+        },
+        "APPLOCK_MODE" if arg_sqls.len() >= 3 => BoundExpr {
+            sql: format!(
+                "tsql_applock_mode({}, {}, {})",
+                arg_sqls[0], arg_sqls[1], arg_sqls[2]
+            ),
+            sql_type: SqlType::NVarChar(Some(32)),
+            nullable: true,
+        },
+        "APPLOCK_TEST" if arg_sqls.len() >= 4 => BoundExpr {
+            sql: format!(
+                "tsql_applock_test({}, {}, {}, {})",
+                arg_sqls[0], arg_sqls[1], arg_sqls[2], arg_sqls[3]
+            ),
+            sql_type: SqlType::SmallInt,
+            nullable: true,
+        },
+        "CRYPT_GEN_RANDOM" if !arg_sqls.is_empty() => BoundExpr {
+            sql: format!("tsql_crypt_gen_random({})", arg_sqls.join(", ")),
+            sql_type: SqlType::VarBinary(Some(8000)),
+            nullable: true,
+        },
         "TRIGGER_NESTLEVEL" => BoundExpr {
             sql: format!("tsql_trigger_nestlevel({})", arg_sqls.join(", ")),
             sql_type: SqlType::Int,

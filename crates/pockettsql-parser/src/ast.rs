@@ -391,6 +391,7 @@ pub enum Stmt {
         reseed: Option<i64>,
         noreseed: bool,
     },
+    Dbcc(DbccStmt),
     BulkInsert {
         table: ObjectName,
         path: String,
@@ -518,10 +519,43 @@ pub struct VarDecl {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub enum DbccStmt {
+    FreeProcCache {
+        no_infomsgs: bool,
+    },
+    DropCleanBuffers {
+        no_infomsgs: bool,
+    },
+    UserOptions,
+    ShowStatistics {
+        table: ObjectName,
+        target: String,
+        option: Option<String>,
+    },
+    OpenTran {
+        database: Option<String>,
+        table_results: bool,
+        no_infomsgs: bool,
+    },
+    InputBuffer {
+        spid: i64,
+    },
+    ShrinkDatabase {
+        database: String,
+        target_percent: Option<i64>,
+    },
+    ShrinkFile {
+        file: String,
+        target_size: Option<i64>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct SetOptionStmt {
     pub option: String,
     pub value: String,
     pub value_expr: Option<Expr>,
+    pub target_table: Option<ObjectName>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

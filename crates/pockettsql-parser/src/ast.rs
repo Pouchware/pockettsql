@@ -140,20 +140,38 @@ pub enum Stmt {
     },
     DeclareCursor {
         name: String,
+        is_global: bool,
+        scrollable: bool,
+        query: Box<SelectStmt>,
+    },
+    DeclareCursorVar(String),
+    SetCursorVar {
+        var: String,
+        is_global: bool,
+        scrollable: bool,
         query: Box<SelectStmt>,
     },
     OpenCursor {
         name: String,
+        is_global: bool,
+        is_var: bool,
     },
     FetchCursor {
+        orientation: FetchOrientation,
         name: String,
+        is_global: bool,
+        is_var: bool,
         into_vars: Vec<String>,
     },
     CloseCursor {
         name: String,
+        is_global: bool,
+        is_var: bool,
     },
     DeallocateCursor {
         name: String,
+        is_global: bool,
+        is_var: bool,
     },
     BackupDatabase {
         name: String,
@@ -372,6 +390,7 @@ pub enum Stmt {
     Label(String),
     Goto(String),
     WaitForDelay(Expr),
+    WaitForTime(Expr),
     Checkpoint,
     Merge(MergeStmt),
     Declare(Vec<VarDecl>),
@@ -455,6 +474,16 @@ pub enum Stmt {
         targets: Vec<(ObjectName, String)>,
     },
     NoOp,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum FetchOrientation {
+    Next,
+    Prior,
+    First,
+    Last,
+    Absolute(Box<Expr>),
+    Relative(Box<Expr>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -615,6 +644,7 @@ pub struct ProcParam {
     pub is_output: bool,
     pub table_type: Option<ObjectName>,
     pub is_readonly: bool,
+    pub is_cursor: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]

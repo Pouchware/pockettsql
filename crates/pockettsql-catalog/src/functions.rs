@@ -37,6 +37,11 @@ pub struct SessionRuntimeInfo {
     pub trigger_stack: Vec<(i64, bool)>,
     pub trigger_updated_cols: Vec<(Vec<u8>, Vec<String>)>,
     pub host_id: String,
+    pub proc_id: i64,
+    pub cursor_rows: i64,
+    pub textsize: i64,
+    pub numeric_roundabort: bool,
+    pub cursor_status: HashMap<(String, String), i32>,
 }
 
 impl Default for SessionRuntimeInfo {
@@ -59,6 +64,11 @@ impl Default for SessionRuntimeInfo {
             trigger_stack: Vec::new(),
             trigger_updated_cols: Vec::new(),
             host_id: std::process::id().to_string(),
+            proc_id: 0,
+            cursor_rows: 0,
+            textsize: 2_147_483_647,
+            numeric_roundabort: false,
+            cursor_status: HashMap::new(),
         }
     }
 }
@@ -1095,8 +1105,11 @@ pub fn register_sqlite_extensions(
         if matches!(val, ValueRef::Null) {
             return Ok(Value::Null);
         }
-        let dfmt = rt_conv.read().dateformat.clone();
-        match convert_value_with_style_fmt(&target, val, style, &dfmt) {
+        let (dfmt, num_ra) = {
+            let guard = rt_conv.read();
+            (guard.dateformat.clone(), guard.numeric_roundabort)
+        };
+        match convert_value_with_style_fmt(&target, val, style, &dfmt, num_ra) {
             Ok(v) => Ok(v),
             Err(_) if is_try => Ok(Value::Null),
             Err(e) => Err(rusqlite::Error::UserFunctionError(e.into())),
@@ -1304,6 +1317,23 @@ pub fn register_sqlite_extensions(
             .last()
             .is_some_and(|(_, cols)| cols.iter().any(|c| c == &col_name));
         Ok(Value::Integer(if matched { 1 } else { 0 }))
+    })?;
+    let rt_cs = Arc::clone(&runtime);
+    conn.create_scalar_function("tsql_cursor_status", 2, FunctionFlags::SQLITE_UTF8, move |ctx| {
+        let s_raw = ctx.get_raw(0);
+        let n_raw = ctx.get_raw(1);
+        if matches!(s_raw, ValueRef::Null) || matches!(n_raw, ValueRef::Null) {
+            return Ok(Value::Null);
+        }
+        let scope = value_ref_to_string(s_raw).trim().to_ascii_lowercase();
+        let name = value_ref_to_string(n_raw).trim().to_ascii_lowercase();
+        let status = rt_cs
+            .read()
+            .cursor_status
+            .get(&(scope, name))
+            .copied()
+            .unwrap_or(-3);
+        Ok(Value::Integer(status as i64))
     })?;
 
     conn.create_scalar_function(
@@ -3221,6 +3251,7 @@ fn convert_value_with_style_fmt(
     val: ValueRef<'_>,
     style: i64,
     dateformat: &str,
+    numeric_roundabort: bool,
 ) -> Result<Value, String> {
     let upper = target.trim().to_ascii_uppercase();
     let base = upper.split('(').next().unwrap_or(&upper).trim();
@@ -3299,7 +3330,8 @@ fn convert_value_with_style_fmt(
                         base_dt
                     }
                 }
-                8 | 108 => dt.time().format("%H:%M:%S").to_string(),
+                8 | 24 | 108 => dt.time().format("%H:%M:%S").to_string(),
+                14 | 114 => dt.time().format("%H:%M:%S:%3f").to_string(),
                 126 | 127 => {
                     let utc_dt = if has_offset {
                         dt - chrono::Duration::minutes(off as i64)
@@ -3412,7 +3444,18 @@ fn convert_value_with_style_fmt(
             let d = value_ref_to_decimal(val).map_err(|_| {
                 format!("TSQL_ERR_8114_16_5:Error converting data type nvarchar to {base_lower}.")
             })?;
-            let target_scale = if base == "MONEY" {
+            let target_prec = if base == "MONEY" {
+                Some(19u8)
+            } else if base == "SMALLMONEY" {
+                Some(10u8)
+            } else {
+                upper
+                    .split('(')
+                    .nth(1)
+                    .and_then(|rest| rest.trim_end_matches(')').split(',').next())
+                    .and_then(|s| s.trim().parse::<u8>().ok())
+            };
+            let target_scale = if base == "MONEY" || base == "SMALLMONEY" {
                 Some(4u8)
             } else {
                 upper
@@ -3427,6 +3470,24 @@ fn convert_value_with_style_fmt(
                     .map_err(|e| format!("TSQL_ERR_8115_16_8:{}", e.message))?,
                 None => d,
             };
+            if let Some(p) = target_prec {
+                let s_eff = target_scale.unwrap_or(0);
+                let int_digits = out.unscaled.abs().checked_div(10_i128.pow(s_eff as u32)).unwrap_or(0);
+                let max_int = 10_i128.checked_pow((p.saturating_sub(s_eff)) as u32).unwrap_or(i128::MAX);
+                if int_digits >= max_int {
+                    return Err(format!(
+                        "TSQL_ERR_8115_16_8:Arithmetic overflow error converting expression to data type {base_lower}."
+                    ));
+                }
+            }
+            if numeric_roundabort
+                && target_scale.is_some_and(|s| s < d.scale)
+                && out.rescale(d.scale).map(|r| r.unscaled != d.unscaled).unwrap_or(true)
+            {
+                return Err(format!(
+                    "TSQL_ERR_8115_16_8:Arithmetic overflow error converting expression to data type {base_lower}."
+                ));
+            }
             Ok(Value::Text(out.to_string()))
         }
         "FLOAT" | "REAL" => {

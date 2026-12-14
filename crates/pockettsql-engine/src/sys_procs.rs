@@ -1019,6 +1019,576 @@ impl Session {
         }));
         Ok(())
     }
+
+    pub(crate) fn run_sp_datatype_info(
+        &mut self,
+        params: &[RpcParam],
+        outputs: &mut Vec<ExecOutput>,
+    ) -> Result<(), SqlError> {
+        let filter_dt = find_param(params, "data_type", 0)
+            .and_then(|p| p.value.as_i64().ok().flatten())
+            .filter(|&dt| dt != 0);
+
+        struct DtRow(&'static str, i16, i32, Option<&'static str>, Option<&'static str>, Option<&'static str>, i16, i16, i16, i16);
+        let catalog = [
+            DtRow("int", 4, 10, None, None, None, 1, 0, 2, 56),
+            DtRow("bigint", -5, 19, None, None, None, 1, 0, 2, 127),
+            DtRow("smallint", 5, 5, None, None, None, 1, 0, 2, 52),
+            DtRow("tinyint", -6, 3, None, None, None, 1, 0, 2, 48),
+            DtRow("bit", -7, 1, None, None, None, 1, 0, 2, 104),
+            DtRow("decimal", 3, 38, None, None, Some("precision,scale"), 1, 0, 2, 106),
+            DtRow("numeric", 2, 38, None, None, Some("precision,scale"), 1, 0, 2, 108),
+            DtRow("money", 3, 19, Some("$"), None, None, 1, 0, 2, 60),
+            DtRow("smallmoney", 3, 10, Some("$"), None, None, 1, 0, 2, 122),
+            DtRow("float", 8, 53, None, None, None, 1, 0, 2, 62),
+            DtRow("real", 7, 24, None, None, None, 1, 0, 2, 59),
+            DtRow("varchar", 12, 8000, Some("'"), Some("'"), Some("max length"), 1, 0, 3, 167),
+            DtRow("nvarchar", -9, 4000, Some("N'"), Some("'"), Some("max length"), 1, 0, 3, 231),
+            DtRow("char", 1, 8000, Some("'"), Some("'"), Some("length"), 1, 0, 3, 175),
+            DtRow("nchar", -8, 4000, Some("N'"), Some("'"), Some("length"), 1, 0, 3, 239),
+            DtRow("text", -1, 2_147_483_647, Some("'"), Some("'"), None, 1, 0, 1, 35),
+            DtRow("ntext", -10, 1_073_741_823, Some("N'"), Some("'"), None, 1, 0, 1, 99),
+            DtRow("varbinary", -3, 8000, Some("0x"), None, Some("max length"), 1, 0, 2, 165),
+            DtRow("binary", -2, 8000, Some("0x"), None, Some("length"), 1, 0, 2, 173),
+            DtRow("image", -4, 2_147_483_647, Some("0x"), None, None, 1, 0, 0, 34),
+            DtRow("date", 91, 10, Some("'"), Some("'"), None, 1, 0, 2, 40),
+            DtRow("time", -154, 16, Some("'"), Some("'"), Some("scale"), 1, 0, 2, 41),
+            DtRow("datetime", 93, 23, Some("'"), Some("'"), None, 1, 0, 2, 61),
+            DtRow("datetime2", 93, 27, Some("'"), Some("'"), Some("scale"), 1, 0, 2, 42),
+            DtRow("datetimeoffset", -155, 34, Some("'"), Some("'"), Some("scale"), 1, 0, 2, 43),
+            DtRow("uniqueidentifier", -11, 36, Some("'"), Some("'"), None, 1, 0, 2, 36),
+            DtRow("xml", -152, 2_147_483_647, Some("N'"), Some("'"), None, 1, 1, 0, 241),
+        ];
+
+        let mut rows = Vec::new();
+        for d in catalog {
+            if let Some(f) = filter_dt
+                && i64::from(d.1) != f
+            {
+                continue;
+            }
+            let is_money = i16::from(d.0.contains("money"));
+            rows.push(vec![
+                SqlValue::String(d.0.into()),
+                SqlValue::SmallInt(d.1),
+                SqlValue::Int(d.2),
+                d.3.map(|s| SqlValue::String(s.into())).unwrap_or(SqlValue::Null),
+                d.4.map(|s| SqlValue::String(s.into())).unwrap_or(SqlValue::Null),
+                d.5.map(|s| SqlValue::String(s.into())).unwrap_or(SqlValue::Null),
+                SqlValue::SmallInt(d.6),
+                SqlValue::SmallInt(d.7),
+                SqlValue::SmallInt(d.8),
+                SqlValue::SmallInt(0),
+                SqlValue::SmallInt(is_money),
+                SqlValue::SmallInt(i16::from(matches!(d.0, "int" | "bigint" | "smallint" | "tinyint"))),
+                SqlValue::String(d.0.into()),
+                SqlValue::SmallInt(0),
+                SqlValue::SmallInt(if matches!(d.0, "decimal" | "numeric") { 38 } else { 0 }),
+                SqlValue::SmallInt(d.1),
+                SqlValue::Null,
+                SqlValue::Int(10),
+                SqlValue::Null,
+                SqlValue::SmallInt(d.9),
+            ]);
+        }
+
+        outputs.push(ExecOutput::ResultSet(ResultSet {
+            columns: vec![
+                col("TYPE_NAME", SqlType::NVarChar(Some(128)), false),
+                col("DATA_TYPE", SqlType::SmallInt, false),
+                col("PRECISION", SqlType::Int, true),
+                col("LITERAL_PREFIX", SqlType::VarChar(Some(32)), true),
+                col("LITERAL_SUFFIX", SqlType::VarChar(Some(32)), true),
+                col("CREATE_PARAMS", SqlType::VarChar(Some(32)), true),
+                col("NULLABLE", SqlType::SmallInt, true),
+                col("CASE_SENSITIVE", SqlType::SmallInt, true),
+                col("SEARCHABLE", SqlType::SmallInt, true),
+                col("UNSIGNED_ATTRIBUTE", SqlType::SmallInt, true),
+                col("MONEY", SqlType::SmallInt, true),
+                col("AUTO_INCREMENT", SqlType::SmallInt, true),
+                col("LOCAL_TYPE_NAME", SqlType::NVarChar(Some(128)), true),
+                col("MINIMUM_SCALE", SqlType::SmallInt, true),
+                col("MAXIMUM_SCALE", SqlType::SmallInt, true),
+                col("SQL_DATA_TYPE", SqlType::SmallInt, false),
+                col("SQL_DATETIME_SUB", SqlType::SmallInt, true),
+                col("NUM_PREC_RADIX", SqlType::Int, true),
+                col("INTERVAL_PRECISION", SqlType::SmallInt, true),
+                col("USERTYPE", SqlType::SmallInt, true),
+            ],
+            rows,
+        }));
+        Ok(())
+    }
+
+    pub(crate) fn run_sp_server_info(
+        &mut self,
+        params: &[RpcParam],
+        outputs: &mut Vec<ExecOutput>,
+    ) -> Result<(), SqlError> {
+        let attr_filter = find_param(params, "attribute_id", 0)
+            .and_then(|p| p.value.as_i64().ok().flatten())
+            .filter(|&id| id != 0);
+        let ver_str = self.instance.sql_version().product_version().to_string();
+        let attrs: Vec<(i32, &str, String)> = vec![
+            (1, "DBMS_NAME", "Microsoft SQL Server".into()),
+            (2, "DBMS_VER", format!("Microsoft SQL Server 2022 - {ver_str}")),
+            (10, "OWNER_TERM", "owner".into()),
+            (11, "QUALIFIER_TERM", "database".into()),
+            (12, "IDENTIFIER_CASE", "MIXED".into()),
+            (13, "TX_ISOLATION", "2".into()),
+            (14, "COLLATION_SEQ", "charset=iso_1 sort_order=nocase_iso charset_num=1 sort_order_num=52".into()),
+            (16, "IDENTIFIER_QUOTE_CHAR", "\"".into()),
+            (17, "MULTI_RESULT_SETS", "Y".into()),
+            (18, "ACCESSIBLE_TABLES", "Y".into()),
+            (19, "USER_FUNCTIONS", "Y".into()),
+            (20, "ORDER_BY_EXPRESSIONS", "Y".into()),
+            (22, "NUMERIC_FUNCTIONS", "ABS,ACOS,ASIN,ATAN,ATAN2,CEILING,COS,COT,DEGREES,EXP,FLOOR,LOG,LOG10,MOD,PI,POWER,RADIANS,RAND,ROUND,SIGN,SIN,SQRT,TAN".into()),
+            (500, "SYS_SPROC_VERSION", ver_str),
+        ];
+        let mut rows = Vec::new();
+        for (id, name, val) in attrs {
+            if let Some(f) = attr_filter
+                && i64::from(id) != f
+            {
+                continue;
+            }
+            rows.push(vec![
+                SqlValue::Int(id),
+                SqlValue::String(name.into()),
+                SqlValue::String(val),
+            ]);
+        }
+        outputs.push(ExecOutput::ResultSet(ResultSet {
+            columns: vec![
+                col("attribute_id", SqlType::Int, false),
+                col("attribute_name", SqlType::VarChar(Some(60)), false),
+                col("attribute_value", SqlType::VarChar(Some(255)), true),
+            ],
+            rows,
+        }));
+        Ok(())
+    }
+
+    pub(crate) fn run_sp_statistics(
+        &mut self,
+        params: &[RpcParam],
+        outputs: &mut Vec<ExecOutput>,
+    ) -> Result<(), SqlError> {
+        let tbl_raw = s_opt(find_param(params, "table_name", 0))
+            .ok_or_else(|| SqlError::syntax("sp_statistics requires @table_name.", 1))?;
+        let owner = s_opt(find_param(params, "table_owner", 1)).unwrap_or_else(|| "dbo".into());
+        let index_pat = s_opt(find_param(params, "index_name", 3));
+        let is_unique_only = s_opt(find_param(params, "is_unique", 4))
+            .map(|s| s.eq_ignore_ascii_case("Y"))
+            .unwrap_or(false);
+        let db = self.current_db();
+        let mut rows = Vec::new();
+        if let Some(tm) = find_table(&self.conn, &owner, &tbl_raw)? {
+            let card: i64 = self
+                .conn
+                .query_row(
+                    &format!("SELECT COUNT(*) FROM \"{}\"", tm.physical_name.replace('"', "\"\"")),
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if !is_unique_only && index_pat.is_none() {
+                rows.push(vec![
+                    SqlValue::String(db.clone()),
+                    SqlValue::String(tm.schema_name.clone()),
+                    SqlValue::String(tm.table_name.clone()),
+                    SqlValue::Null,
+                    SqlValue::Null,
+                    SqlValue::Null,
+                    SqlValue::SmallInt(0),
+                    SqlValue::Null,
+                    SqlValue::Null,
+                    SqlValue::Null,
+                    SqlValue::Int(card as i32),
+                    SqlValue::Int(1),
+                    SqlValue::Null,
+                ]);
+            }
+            let mut st = self
+                .conn
+                .prepare(
+                    r#"
+                    SELECT i.name, i.is_unique, i.is_primary_key, CASE WHEN i.is_primary_key != 0 THEN 1 ELSE 2 END, ic.key_ordinal, c.name, ic.is_descending_key, i.filter_definition
+                    FROM __sys_indexes i
+                    JOIN __sys_index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
+                    JOIN __sys_columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
+                    WHERE i.object_id = ?1 AND ic.is_included_column = 0
+                    ORDER BY i.index_id, ic.key_ordinal
+                    "#,
+                )
+                .map_err(|e| self.map_sqlite_err(e))?;
+            let mut it = st.query(params![tm.object_id]).map_err(|e| self.map_sqlite_err(e))?;
+            while let Some(r) = it.next().map_err(|e| self.map_sqlite_err(e))? {
+                let iname: String = r.get(0).map_err(|e| self.map_sqlite_err(e))?;
+                let is_uniq: i32 = r.get(1).map_err(|e| self.map_sqlite_err(e))?;
+                let _is_pk: i32 = r.get(2).map_err(|e| self.map_sqlite_err(e))?;
+                let idx_type: i32 = r.get(3).map_err(|e| self.map_sqlite_err(e))?;
+                let seq: i32 = r.get(4).map_err(|e| self.map_sqlite_err(e))?;
+                let cname: String = r.get(5).map_err(|e| self.map_sqlite_err(e))?;
+                let is_desc: i32 = r.get(6).map_err(|e| self.map_sqlite_err(e))?;
+                let filter_def: Option<String> = r.get(7).map_err(|e| self.map_sqlite_err(e))?;
+                if is_unique_only && is_uniq == 0 {
+                    continue;
+                }
+                if let Some(pat) = &index_pat
+                    && !sql_like_match(pat, &iname)
+                {
+                    continue;
+                }
+                let stat_type = if idx_type == 1 { 1i16 } else { 3i16 };
+                rows.push(vec![
+                    SqlValue::String(db.clone()),
+                    SqlValue::String(tm.schema_name.clone()),
+                    SqlValue::String(tm.table_name.clone()),
+                    SqlValue::SmallInt(if is_uniq != 0 { 0 } else { 1 }),
+                    SqlValue::String(tm.table_name.clone()),
+                    SqlValue::String(iname),
+                    SqlValue::SmallInt(stat_type),
+                    SqlValue::SmallInt(seq as i16),
+                    SqlValue::String(cname),
+                    SqlValue::String(if is_desc != 0 { "D" } else { "A" }.into()),
+                    SqlValue::Int(card as i32),
+                    SqlValue::Int(1),
+                    filter_def.map(SqlValue::String).unwrap_or(SqlValue::Null),
+                ]);
+            }
+        }
+        outputs.push(ExecOutput::ResultSet(ResultSet {
+            columns: vec![
+                col("TABLE_QUALIFIER", SqlType::NVarChar(Some(128)), true),
+                col("TABLE_OWNER", SqlType::NVarChar(Some(128)), true),
+                col("TABLE_NAME", SqlType::NVarChar(Some(128)), false),
+                col("NON_UNIQUE", SqlType::SmallInt, true),
+                col("INDEX_QUALIFIER", SqlType::NVarChar(Some(128)), true),
+                col("INDEX_NAME", SqlType::NVarChar(Some(128)), true),
+                col("TYPE", SqlType::SmallInt, false),
+                col("SEQ_IN_INDEX", SqlType::SmallInt, true),
+                col("COLUMN_NAME", SqlType::NVarChar(Some(128)), true),
+                col("COLLATION", SqlType::Char(1), true),
+                col("CARDINALITY", SqlType::Int, true),
+                col("PAGES", SqlType::Int, true),
+                col("FILTER_CONDITION", SqlType::VarChar(Some(128)), true),
+            ],
+            rows,
+        }));
+        Ok(())
+    }
+
+    pub(crate) fn run_sp_special_columns(
+        &mut self,
+        params: &[RpcParam],
+        outputs: &mut Vec<ExecOutput>,
+    ) -> Result<(), SqlError> {
+        let tbl_raw = s_opt(find_param(params, "table_name", 0))
+            .ok_or_else(|| SqlError::syntax("sp_special_columns requires @table_name.", 1))?;
+        let owner = s_opt(find_param(params, "table_owner", 1)).unwrap_or_else(|| "dbo".into());
+        let mut rows = Vec::new();
+        if let Some(tm) = find_table(&self.conn, &owner, &tbl_raw)? {
+            let mut st = self
+                .conn
+                .prepare(
+                    r#"
+                    SELECT c.name, c.system_type_id, tp.name, c.max_length, c.precision, c.scale
+                    FROM __sys_columns c
+                    LEFT JOIN __sys_types tp ON tp.system_type_id = c.system_type_id AND tp.user_type_id = c.system_type_id
+                    WHERE c.object_id = ?1 AND c.is_primary_key = 1
+                    ORDER BY c.column_id
+                    "#,
+                )
+                .map_err(|e| self.map_sqlite_err(e))?;
+            let mut it = st.query(params![tm.object_id]).map_err(|e| self.map_sqlite_err(e))?;
+            while let Some(r) = it.next().map_err(|e| self.map_sqlite_err(e))? {
+                let cname: String = r.get(0).map_err(|e| self.map_sqlite_err(e))?;
+                let sid: i32 = r.get(1).map_err(|e| self.map_sqlite_err(e))?;
+                let tname: Option<String> = r.get(2).map_err(|e| self.map_sqlite_err(e))?;
+                let max_len: i32 = r.get(3).map_err(|e| self.map_sqlite_err(e))?;
+                let prec: i32 = r.get(4).map_err(|e| self.map_sqlite_err(e))?;
+                let scale: i32 = r.get(5).map_err(|e| self.map_sqlite_err(e))?;
+                rows.push(vec![
+                    SqlValue::SmallInt(1),
+                    SqlValue::String(cname),
+                    SqlValue::SmallInt(odbc_data_type(sid)),
+                    SqlValue::String(tname.unwrap_or_else(|| "int".into())),
+                    SqlValue::Int(if prec > 0 { prec } else { max_len }),
+                    SqlValue::Int(max_len),
+                    SqlValue::SmallInt(scale as i16),
+                    SqlValue::SmallInt(1),
+                ]);
+            }
+        }
+        outputs.push(ExecOutput::ResultSet(ResultSet {
+            columns: vec![
+                col("SCOPE", SqlType::SmallInt, true),
+                col("COLUMN_NAME", SqlType::NVarChar(Some(128)), false),
+                col("DATA_TYPE", SqlType::SmallInt, false),
+                col("TYPE_NAME", SqlType::NVarChar(Some(128)), false),
+                col("PRECISION", SqlType::Int, true),
+                col("LENGTH", SqlType::Int, true),
+                col("SCALE", SqlType::SmallInt, true),
+                col("PSEUDO_COLUMN", SqlType::SmallInt, true),
+            ],
+            rows,
+        }));
+        Ok(())
+    }
+
+    pub(crate) fn run_sp_stored_procedures(
+        &mut self,
+        params: &[RpcParam],
+        outputs: &mut Vec<ExecOutput>,
+    ) -> Result<(), SqlError> {
+        let name_pat = s_opt(find_param(params, "sp_name", 0));
+        let owner_pat = s_opt(find_param(params, "sp_owner", 1));
+        let db = self.current_db();
+        let mut st = self
+            .conn
+            .prepare(
+                r#"
+                SELECT s.name, m.name, m.object_id
+                FROM __sys_modules m
+                JOIN __sys_schemas s ON s.schema_id = m.schema_id
+                WHERE m.object_type IN ('P', 'FN', 'IF', 'TF')
+                ORDER BY s.name, m.name
+                "#,
+            )
+            .map_err(|e| self.map_sqlite_err(e))?;
+        let mut it = st.query([]).map_err(|e| self.map_sqlite_err(e))?;
+        let mut rows = Vec::new();
+        while let Some(r) = it.next().map_err(|e| self.map_sqlite_err(e))? {
+            let owner: String = r.get(0).map_err(|e| self.map_sqlite_err(e))?;
+            let pname: String = r.get(1).map_err(|e| self.map_sqlite_err(e))?;
+            let _oid: i64 = r.get(2).map_err(|e| self.map_sqlite_err(e))?;
+            if let Some(pat) = &name_pat
+                && !sql_like_match(pat, &pname)
+            {
+                continue;
+            }
+            if let Some(opat) = &owner_pat
+                && !sql_like_match(opat, &owner)
+            {
+                continue;
+            }
+            rows.push(vec![
+                SqlValue::String(db.clone()),
+                SqlValue::String(owner),
+                SqlValue::String(format!("{pname};1")),
+                SqlValue::Int(-1),
+                SqlValue::Int(-1),
+                SqlValue::Int(-1),
+                SqlValue::Null,
+                SqlValue::SmallInt(1),
+            ]);
+        }
+        outputs.push(ExecOutput::ResultSet(ResultSet {
+            columns: vec![
+                col("PROCEDURE_QUALIFIER", SqlType::NVarChar(Some(128)), true),
+                col("PROCEDURE_OWNER", SqlType::NVarChar(Some(128)), true),
+                col("PROCEDURE_NAME", SqlType::NVarChar(Some(134)), false),
+                col("NUM_INPUT_PARAMS", SqlType::Int, true),
+                col("NUM_OUTPUT_PARAMS", SqlType::Int, true),
+                col("NUM_RESULT_SETS", SqlType::Int, true),
+                col("REMARKS", SqlType::VarChar(Some(254)), true),
+                col("PROCEDURE_TYPE", SqlType::SmallInt, true),
+            ],
+            rows,
+        }));
+        Ok(())
+    }
+
+    pub(crate) fn run_sp_sproc_columns(
+        &mut self,
+        params: &[RpcParam],
+        outputs: &mut Vec<ExecOutput>,
+    ) -> Result<(), SqlError> {
+        let name_pat = s_opt(find_param(params, "procedure_name", 0));
+        let owner_pat = s_opt(find_param(params, "procedure_owner", 1));
+        let col_pat = s_opt(find_param(params, "column_name", 3));
+        let db = self.current_db();
+        let mut st = self
+            .conn
+            .prepare(
+                r#"
+                SELECT s.name, m.name, m.object_id
+                FROM __sys_modules m
+                JOIN __sys_schemas s ON s.schema_id = m.schema_id
+                WHERE m.object_type IN ('P', 'FN', 'IF', 'TF')
+                ORDER BY s.name, m.name
+                "#,
+            )
+            .map_err(|e| self.map_sqlite_err(e))?;
+        let mut it = st.query([]).map_err(|e| self.map_sqlite_err(e))?;
+        let mut procs = Vec::new();
+        while let Some(r) = it.next().map_err(|e| self.map_sqlite_err(e))? {
+            let owner: String = r.get(0).map_err(|e| self.map_sqlite_err(e))?;
+            let pname: String = r.get(1).map_err(|e| self.map_sqlite_err(e))?;
+            let oid: i64 = r.get(2).map_err(|e| self.map_sqlite_err(e))?;
+            if let Some(pat) = &name_pat
+                && !sql_like_match(pat, &pname)
+            {
+                continue;
+            }
+            if let Some(opat) = &owner_pat
+                && !sql_like_match(opat, &owner)
+            {
+                continue;
+            }
+            procs.push((owner, pname, oid));
+        }
+
+        let mut rows = Vec::new();
+        for (owner, pname, oid) in procs {
+            if col_pat.as_deref().is_none_or(|pat| sql_like_match(pat, "@RETURN_VALUE")) {
+                rows.push(vec![
+                    SqlValue::String(db.clone()),
+                    SqlValue::String(owner.clone()),
+                    SqlValue::String(format!("{pname};1")),
+                    SqlValue::String("@RETURN_VALUE".into()),
+                    SqlValue::SmallInt(5), // SQL_RETURN_VALUE
+                    SqlValue::SmallInt(4), // SQL_INTEGER
+                    SqlValue::String("int".into()),
+                    SqlValue::Int(10),
+                    SqlValue::Int(4),
+                    SqlValue::SmallInt(0),
+                    SqlValue::SmallInt(10),
+                    SqlValue::SmallInt(0),
+                    SqlValue::Null,
+                    SqlValue::Null,
+                    SqlValue::SmallInt(4),
+                    SqlValue::Null,
+                    SqlValue::Null,
+                    SqlValue::Int(0),
+                    SqlValue::String("NO".into()),
+                    SqlValue::TinyInt(56),
+                ]);
+            }
+            let mut pst = self
+                .conn
+                .prepare(
+                    r#"
+                    SELECT p.name, p.system_type_id, tp.name, p.max_length, p.precision, p.scale, p.is_output, p.parameter_id
+                    FROM __sys_parameters p
+                    LEFT JOIN __sys_types tp ON tp.system_type_id = p.system_type_id AND tp.user_type_id = p.system_type_id
+                    WHERE p.object_id = ?1
+                    ORDER BY p.parameter_id
+                    "#,
+                )
+                .map_err(|e| self.map_sqlite_err(e))?;
+            let mut pit = pst.query(params![oid]).map_err(|e| self.map_sqlite_err(e))?;
+            while let Some(pr) = pit.next().map_err(|e| self.map_sqlite_err(e))? {
+                let cname: String = pr.get(0).map_err(|e| self.map_sqlite_err(e))?;
+                let sid: i32 = pr.get(1).map_err(|e| self.map_sqlite_err(e))?;
+                let tname: Option<String> = pr.get(2).map_err(|e| self.map_sqlite_err(e))?;
+                let max_len: i32 = pr.get(3).map_err(|e| self.map_sqlite_err(e))?;
+                let prec: i32 = pr.get(4).map_err(|e| self.map_sqlite_err(e))?;
+                let scale: i32 = pr.get(5).map_err(|e| self.map_sqlite_err(e))?;
+                let is_out: i32 = pr.get(6).map_err(|e| self.map_sqlite_err(e))?;
+                let pid: i32 = pr.get(7).map_err(|e| self.map_sqlite_err(e))?;
+                if let Some(pat) = &col_pat
+                    && !sql_like_match(pat, &cname)
+                {
+                    continue;
+                }
+                rows.push(vec![
+                    SqlValue::String(db.clone()),
+                    SqlValue::String(owner.clone()),
+                    SqlValue::String(format!("{pname};1")),
+                    SqlValue::String(cname),
+                    SqlValue::SmallInt(if is_out != 0 { 2 } else { 1 }),
+                    SqlValue::SmallInt(odbc_data_type(sid)),
+                    SqlValue::String(tname.unwrap_or_else(|| "nvarchar".into())),
+                    SqlValue::Int(if prec > 0 { prec } else { max_len }),
+                    SqlValue::Int(max_len),
+                    SqlValue::SmallInt(scale as i16),
+                    SqlValue::SmallInt(10),
+                    SqlValue::SmallInt(1),
+                    SqlValue::Null,
+                    SqlValue::Null,
+                    SqlValue::SmallInt(odbc_data_type(sid)),
+                    SqlValue::Null,
+                    SqlValue::Int(max_len),
+                    SqlValue::Int(pid),
+                    SqlValue::String("YES".into()),
+                    SqlValue::TinyInt(sid as u8),
+                ]);
+            }
+        }
+        outputs.push(ExecOutput::ResultSet(ResultSet {
+            columns: vec![
+                col("PROCEDURE_QUALIFIER", SqlType::NVarChar(Some(128)), true),
+                col("PROCEDURE_OWNER", SqlType::NVarChar(Some(128)), true),
+                col("PROCEDURE_NAME", SqlType::NVarChar(Some(134)), false),
+                col("COLUMN_NAME", SqlType::NVarChar(Some(128)), false),
+                col("COLUMN_TYPE", SqlType::SmallInt, false),
+                col("DATA_TYPE", SqlType::SmallInt, false),
+                col("TYPE_NAME", SqlType::NVarChar(Some(128)), false),
+                col("PRECISION", SqlType::Int, true),
+                col("LENGTH", SqlType::Int, true),
+                col("SCALE", SqlType::SmallInt, true),
+                col("RADIX", SqlType::SmallInt, true),
+                col("NULLABLE", SqlType::SmallInt, false),
+                col("REMARKS", SqlType::VarChar(Some(254)), true),
+                col("COLUMN_DEF", SqlType::NVarChar(Some(4000)), true),
+                col("SQL_DATA_TYPE", SqlType::SmallInt, false),
+                col("SQL_DATETIME_SUB", SqlType::SmallInt, true),
+                col("CHAR_OCTET_LENGTH", SqlType::Int, true),
+                col("ORDINAL_POSITION", SqlType::Int, false),
+                col("IS_NULLABLE", SqlType::VarChar(Some(254)), true),
+                col("SS_DATA_TYPE", SqlType::TinyInt, true),
+            ],
+            rows,
+        }));
+        Ok(())
+    }
+
+    pub(crate) fn run_sp_lock(
+        &mut self,
+        params: &[RpcParam],
+        outputs: &mut Vec<ExecOutput>,
+    ) -> Result<(), SqlError> {
+        let spid1 = find_param(params, "spid1", 0).and_then(|p| p.value.as_i64().ok().flatten());
+        let spid2 = find_param(params, "spid2", 1).and_then(|p| p.value.as_i64().ok().flatten());
+        let snap = self.instance.lock_manager.active_locks_snapshot();
+        let mut rows = Vec::new();
+        for (tx_id, db, oid, row_key, mode) in snap {
+            if spid1.is_some()
+                && spid1 != Some(tx_id as i64)
+                && spid2 != Some(tx_id as i64)
+            {
+                continue;
+            }
+            let rtype = if row_key.is_some() { "RID " } else { "TAB " };
+            let res_str = row_key.unwrap_or(db);
+            rows.push(vec![
+                SqlValue::SmallInt(tx_id as i16),
+                SqlValue::SmallInt(1),
+                SqlValue::Int(oid as i32),
+                SqlValue::SmallInt(0),
+                SqlValue::String(rtype.into()),
+                SqlValue::String(res_str),
+                SqlValue::String(mode.into()),
+                SqlValue::String("GRANT".into()),
+            ]);
+        }
+        outputs.push(ExecOutput::ResultSet(ResultSet {
+            columns: vec![
+                col("spid", SqlType::SmallInt, false),
+                col("dbid", SqlType::SmallInt, false),
+                col("ObjId", SqlType::Int, false),
+                col("IndId", SqlType::SmallInt, false),
+                col("Type", SqlType::Char(4), false),
+                col("Resource", SqlType::Char(32), false),
+                col("Mode", SqlType::NVarChar(Some(8)), false),
+                col("Status", SqlType::NVarChar(Some(5)), false),
+            ],
+            rows,
+        }));
+        Ok(())
+    }
 }
 
 fn odbc_data_type(sys_id: i32) -> i16 {

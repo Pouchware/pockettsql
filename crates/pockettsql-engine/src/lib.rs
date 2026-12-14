@@ -2908,4 +2908,227 @@ mod tests {
         assert_eq!(rs_fn.rows[0][14], SqlValue::Null);
         assert_eq!(rs_fn.rows[0][15], SqlValue::Null);
     }
+
+    #[test]
+    fn v063_odbc_catalog_sps_and_api_cursors() {
+        use pockettsql_types::SqlType;
+        let inst = Instance::in_memory().unwrap();
+        let eng = Engine::new(inst);
+        let mut sess = eng.open_session("master", "sa").unwrap();
+
+        let first_rs = |outs: Vec<ExecOutput>| -> pockettsql_types::ResultSet {
+            outs.into_iter()
+                .find_map(|o| match o {
+                    ExecOutput::ResultSet(r) => Some(r),
+                    _ => None,
+                })
+                .expect("expected ResultSet")
+        };
+
+        sess.execute_batch(
+            "CREATE TABLE dbo.ItemsV063 (id INT PRIMARY KEY, name VARCHAR(50));
+             CREATE INDEX IX_ItemsV063_Name ON dbo.ItemsV063(name);
+             INSERT INTO dbo.ItemsV063 VALUES (1, 'alpha'), (2, 'beta');
+             CREATE PROCEDURE dbo.usp_EchoV063 @p1 INT, @p2 VARCHAR(20) OUTPUT AS
+             BEGIN SET @p2 = 'ok'; RETURN @p1; END;",
+        )
+        .unwrap();
+
+        // 1. ODBC / JDBC / SSMS catalog SPs
+        let rs_dt = first_rs(sess.execute_batch("EXEC sp_datatype_info;").unwrap());
+        assert!(rs_dt.rows.len() >= 20);
+        assert_eq!(rs_dt.columns[0].name, "TYPE_NAME");
+        let rs_dt_int = first_rs(sess.execute_batch("EXEC sp_datatype_info @data_type = 4;").unwrap());
+        assert!(rs_dt_int.rows.iter().any(|r| r[0] == SqlValue::String("int".into())));
+
+        let rs_si = first_rs(sess.execute_batch("EXEC sp_server_info;").unwrap());
+        assert!(rs_si.rows.iter().any(|r| r[1] == SqlValue::String("DBMS_NAME".into())));
+
+        let rs_stat = first_rs(sess.execute_batch("EXEC sp_statistics @table_name = N'ItemsV063';").unwrap());
+        assert!(rs_stat.rows.len() >= 3); // table stat row + PK + IX_ItemsV063_Name
+        assert!(rs_stat.rows.iter().any(|r| r[5] == SqlValue::String("IX_ItemsV063_Name".into())));
+
+        let rs_sc = first_rs(sess.execute_batch("EXEC sp_special_columns @table_name = N'ItemsV063';").unwrap());
+        assert_eq!(rs_sc.rows.len(), 1);
+        assert_eq!(rs_sc.rows[0][1], SqlValue::String("id".into()));
+
+        let rs_sps = first_rs(sess.execute_batch("EXEC sp_stored_procedures @sp_name = N'usp_EchoV063';").unwrap());
+        assert_eq!(rs_sps.rows.len(), 1);
+
+        let rs_spcols = first_rs(sess.execute_batch("EXEC sp_sproc_columns @procedure_name = N'usp_EchoV063';").unwrap());
+        assert_eq!(rs_spcols.rows.len(), 3); // @RETURN_VALUE, @p1, @p2
+
+        let rs_lock = first_rs(sess.execute_batch("EXEC sp_lock;").unwrap());
+        assert_eq!(rs_lock.columns[0].name, "spid");
+
+        // 2. sp_reset_connection resets SET options & session context
+        sess.execute_batch(
+            "SET DATEFIRST 1; SET ANSI_NULLS OFF; EXEC sp_set_session_context N'k', N'v';",
+        )
+        .unwrap();
+        sess.execute_rpc(RpcCall {
+            proc_name: "sp_reset_connection".into(),
+            proc_id: None,
+            params: vec![],
+        })
+        .unwrap();
+        let rs_reset = first_rs(
+            sess.execute_batch("SELECT @@DATEFIRST, SESSION_CONTEXT(N'k'), @@OPTIONS;")
+                .unwrap(),
+        );
+        assert_eq!(rs_reset.rows[0][0], SqlValue::TinyInt(7));
+        assert_eq!(rs_reset.rows[0][1], SqlValue::Null);
+        assert_eq!(rs_reset.rows[0][2], SqlValue::Int(5496));
+
+        // 3. Full API Cursor RPCs: sp_cursorprepare -> sp_cursorexecute -> sp_cursorfetch -> sp_cursor_list -> sp_describe_cursor -> sp_cursor (UPDATE/DELETE/INSERT/REFRESH) -> close -> unprepare
+        let out_prep = sess
+            .execute_rpc(RpcCall {
+                proc_name: String::new(),
+                proc_id: Some(3), // sp_cursorprepare
+                params: vec![
+                    RpcParam::simple(Some("@prepared_handle".into()), SqlValue::Null, SqlType::Int, true),
+                    RpcParam::simple(Some("@params".into()), SqlValue::Null, SqlType::NVarChar(None), false),
+                    RpcParam::simple(
+                        Some("@stmt".into()),
+                        SqlValue::String("SELECT id, name FROM dbo.ItemsV063 ORDER BY id".into()),
+                        SqlType::NVarChar(None),
+                        false,
+                    ),
+                ],
+            })
+            .unwrap();
+        let prep_handle = out_prep
+            .into_iter()
+            .find_map(|o| match o {
+                ExecOutput::ReturnValue { name, value, .. } if name == "@prepared_handle" => {
+                    value.as_i64().ok().flatten()
+                }
+                _ => None,
+            })
+            .unwrap() as i32;
+
+        let out_exec = sess
+            .execute_rpc(RpcCall {
+                proc_name: String::new(),
+                proc_id: Some(4), // sp_cursorexecute
+                params: vec![
+                    RpcParam::simple(
+                        Some("@prepared_handle".into()),
+                        SqlValue::Int(prep_handle),
+                        SqlType::Int,
+                        false,
+                    ),
+                    RpcParam::simple(Some("@cursor".into()), SqlValue::Null, SqlType::Int, true),
+                    RpcParam::simple(Some("@scrollopt".into()), SqlValue::Int(1), SqlType::Int, false),
+                    RpcParam::simple(Some("@ccopt".into()), SqlValue::Int(4), SqlType::Int, false),
+                    RpcParam::simple(Some("@rowcount".into()), SqlValue::Null, SqlType::Int, true),
+                ],
+            })
+            .unwrap();
+        let cursor_handle = out_exec
+            .iter()
+            .find_map(|o| match o {
+                ExecOutput::ReturnValue { name, value, .. } if name == "@cursor" => {
+                    value.as_i64().ok().flatten()
+                }
+                _ => None,
+            })
+            .unwrap() as i32;
+        assert!(
+            out_exec.iter().any(|o| matches!(
+                o,
+                ExecOutput::ReturnValue { name, value: SqlValue::Int(2), .. } if name == "@rowcount"
+            ))
+        );
+
+        let rs_cl = first_rs(
+            sess.execute_rpc(RpcCall {
+                proc_name: "sp_cursor_list".into(),
+                proc_id: None,
+                params: vec![],
+            })
+            .unwrap(),
+        );
+        assert_eq!(rs_cl.rows.len(), 1);
+
+        let rs_dc = first_rs(
+            sess.execute_rpc(RpcCall {
+                proc_name: "sp_describe_cursor".into(),
+                proc_id: None,
+                params: vec![
+                    RpcParam::simple(None, SqlValue::Null, SqlType::Int, true),
+                    RpcParam::simple(
+                        Some("@cursor_source".into()),
+                        SqlValue::String(cursor_handle.to_string()),
+                        SqlType::NVarChar(None),
+                        false,
+                    ),
+                ],
+            })
+            .unwrap(),
+        );
+        assert_eq!(rs_dc.rows[0][3], SqlValue::Int(2));
+
+        // Positioned UPDATE on row 1
+        sess.execute_rpc(RpcCall {
+            proc_name: String::new(),
+            proc_id: Some(1), // sp_cursor
+            params: vec![
+                RpcParam::simple(Some("@cursor".into()), SqlValue::Int(cursor_handle), SqlType::Int, false),
+                RpcParam::simple(Some("@optype".into()), SqlValue::Int(1), SqlType::Int, false),
+                RpcParam::simple(Some("@rownum".into()), SqlValue::Int(1), SqlType::Int, false),
+                RpcParam::simple(Some("@table".into()), SqlValue::Null, SqlType::NVarChar(None), false),
+                RpcParam::simple(Some("@name".into()), SqlValue::String("alpha_upd".into()), SqlType::VarChar(Some(50)), false),
+            ],
+        })
+        .unwrap();
+        // Positioned DELETE on row 2
+        sess.execute_rpc(RpcCall {
+            proc_name: String::new(),
+            proc_id: Some(1),
+            params: vec![
+                RpcParam::simple(Some("@cursor".into()), SqlValue::Int(cursor_handle), SqlType::Int, false),
+                RpcParam::simple(Some("@optype".into()), SqlValue::Int(2), SqlType::Int, false),
+                RpcParam::simple(Some("@rownum".into()), SqlValue::Int(2), SqlType::Int, false),
+                RpcParam::simple(Some("@table".into()), SqlValue::Null, SqlType::NVarChar(None), false),
+            ],
+        })
+        .unwrap();
+        // Positioned INSERT
+        sess.execute_rpc(RpcCall {
+            proc_name: String::new(),
+            proc_id: Some(1),
+            params: vec![
+                RpcParam::simple(Some("@cursor".into()), SqlValue::Int(cursor_handle), SqlType::Int, false),
+                RpcParam::simple(Some("@optype".into()), SqlValue::Int(4), SqlType::Int, false),
+                RpcParam::simple(Some("@rownum".into()), SqlValue::Int(1), SqlType::Int, false),
+                RpcParam::simple(Some("@table".into()), SqlValue::Null, SqlType::NVarChar(None), false),
+                RpcParam::simple(Some("@id".into()), SqlValue::Int(3), SqlType::Int, false),
+                RpcParam::simple(Some("@name".into()), SqlValue::String("gamma".into()), SqlType::VarChar(Some(50)), false),
+            ],
+        })
+        .unwrap();
+
+        let rs_after = first_rs(
+            sess.execute_batch("SELECT id, name FROM dbo.ItemsV063 ORDER BY id;")
+                .unwrap(),
+        );
+        assert_eq!(rs_after.rows.len(), 2);
+        assert_eq!(rs_after.rows[0], vec![SqlValue::Int(1), SqlValue::String("alpha_upd".into())]);
+        assert_eq!(rs_after.rows[1], vec![SqlValue::Int(3), SqlValue::String("gamma".into())]);
+
+        // Close & unprepare
+        sess.execute_rpc(RpcCall {
+            proc_name: String::new(),
+            proc_id: Some(9),
+            params: vec![RpcParam::simple(Some("@cursor".into()), SqlValue::Int(cursor_handle), SqlType::Int, false)],
+        })
+        .unwrap();
+        sess.execute_rpc(RpcCall {
+            proc_name: String::new(),
+            proc_id: Some(6),
+            params: vec![RpcParam::simple(Some("@prepared_handle".into()), SqlValue::Int(prep_handle), SqlType::Int, false)],
+        })
+        .unwrap();
+    }
 }

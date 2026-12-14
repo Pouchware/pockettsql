@@ -1,0 +1,374 @@
+use std::sync::{Arc, Barrier};
+use std::thread;
+
+use pockettsql_catalog::Instance;
+use pockettsql_engine::Engine;
+use pockettsql_types::{ExecOutput, ResultSet, SqlValue};
+
+fn first_rs(outputs: Vec<ExecOutput>) -> ResultSet {
+    outputs
+        .into_iter()
+        .find_map(|o| match o {
+            ExecOutput::ResultSet(rs) => Some(rs),
+            _ => None,
+        })
+        .expect("expected at least one ResultSet")
+}
+
+fn all_rs(outputs: Vec<ExecOutput>) -> Vec<ResultSet> {
+    outputs
+        .into_iter()
+        .filter_map(|o| match o {
+            ExecOutput::ResultSet(rs) => Some(rs),
+            _ => None,
+        })
+        .collect()
+}
+
+fn all_msgs(outputs: Vec<ExecOutput>) -> Vec<String> {
+    outputs
+        .into_iter()
+        .filter_map(|o| match o {
+            ExecOutput::Message(m) => Some(m),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn wave3_v071_functions_sysvars_dbcc_identity_insert_and_applock() {
+    let instance = Instance::in_memory().unwrap();
+    let engine = Engine::new(Arc::clone(&instance));
+    let mut sess = engine.open_session("master", "sa").unwrap();
+
+    // 1. Setup database & schema objects
+    sess.execute_batch(
+        "CREATE DATABASE BfW3;
+         USE BfW3;
+         CREATE TABLE dbo.IdA (
+             Id INT IDENTITY(1,1) PRIMARY KEY,
+             Label NVARCHAR(50) NOT NULL
+         );
+         CREATE TABLE dbo.IdB (
+             Id INT IDENTITY(10,5) PRIMARY KEY,
+             Title NVARCHAR(50) NOT NULL
+         );
+         CREATE TABLE dbo.NoId (
+             Id INT PRIMARY KEY,
+             Note NVARCHAR(50) NOT NULL
+         );
+         CREATE INDEX IX_IdB_Title ON dbo.IdB (Title, Id);",
+    )
+    .unwrap();
+
+    // 2. ERROR_LINE(): NULL outside CATCH, >= 1 inside CATCH
+    let rs_err_line = first_rs(
+        sess.execute_batch(
+            "DECLARE @outside INT = ERROR_LINE();
+             DECLARE @inside INT;
+             BEGIN TRY
+                 SELECT 1 / 0;
+             END TRY
+             BEGIN CATCH
+                 SET @inside = ERROR_LINE();
+             END CATCH;
+             SELECT @outside AS OutLine, @inside AS InLine;",
+        )
+        .unwrap(),
+    );
+    assert!(matches!(rs_err_line.rows[0][0], SqlValue::Null));
+    assert!(rs_err_line.rows[0][1].as_i64().unwrap().unwrap() >= 1);
+
+    // 3. SQUARE() & DATEDIFF_BIG() (exceeding 32-bit INT across centuries)
+    let rs_math_dt = first_rs(
+        sess.execute_batch(
+            "SELECT
+                SQUARE(9),
+                SQUARE(NULL),
+                DATEDIFF_BIG(millisecond, '2000-01-01', '2100-01-01'),
+                DATEDIFF_BIG(microsecond, '2000-01-01', '2050-01-01'),
+                DATEDIFF_BIG(nanosecond, '2020-01-01', '2025-01-01');",
+        )
+        .unwrap(),
+    );
+    assert_eq!(rs_math_dt.rows[0][0], SqlValue::Float(81.0));
+    assert!(matches!(rs_math_dt.rows[0][1], SqlValue::Null));
+    let ms_100y = rs_math_dt.rows[0][2].as_i64().unwrap().unwrap();
+    assert!(ms_100y > i32::MAX as i64, "ms_100y={ms_100y}");
+    let us_50y = rs_math_dt.rows[0][3].as_i64().unwrap().unwrap();
+    assert!(us_50y > i32::MAX as i64 * 1000, "us_50y={us_50y}");
+    let ns_5y = rs_math_dt.rows[0][4].as_i64().unwrap().unwrap();
+    assert!(ns_5y > 100_000_000_000_000_i64, "ns_5y={ns_5y}");
+
+    // 4. FORMATMESSAGE string template + numeric custom message lookup
+    sess.execute_batch(
+        "EXEC sp_addmessage @msgnum = 56001, @severity = 16, @msgtext = N'Item %s hex=0x%X count=%d';",
+    )
+    .unwrap();
+    let rs_fmt = first_rs(
+        sess.execute_batch(
+            "SELECT
+                FORMATMESSAGE(N'Hi %s #%d 100%%', N'Alice', 7),
+                FORMATMESSAGE(56001, N'Bolt', 255, 12),
+                FORMATMESSAGE(56999, N'Missing');",
+        )
+        .unwrap(),
+    );
+    assert_eq!(rs_fmt.rows[0][0].to_display_string(), "Hi Alice #7 100%");
+    assert_eq!(rs_fmt.rows[0][1].to_display_string(), "Item Bolt hex=0xFF count=12");
+    assert!(matches!(rs_fmt.rows[0][2], SqlValue::Null));
+
+    // 5. HAS_DBACCESS, USER_ID, COL_NAME, INDEX_COL, CRYPT_GEN_RANDOM
+    let rs_meta = first_rs(
+        sess.execute_batch(
+            "SELECT
+                HAS_DBACCESS(N'BfW3'),
+                HAS_DBACCESS(N'NoSuchDbXYZ'),
+                USER_ID(),
+                USER_ID(N'dbo'),
+                COL_NAME(OBJECT_ID(N'dbo.IdB'), 2),
+                INDEX_COL(N'dbo.IdB', 2, 1),
+                DATALENGTH(CRYPT_GEN_RANDOM(16)),
+                CRYPT_GEN_RANDOM(0),
+                CRYPT_GEN_RANDOM(8001);",
+        )
+        .unwrap(),
+    );
+    assert_eq!(rs_meta.rows[0][0].as_i64().unwrap(), Some(1));
+    assert!(matches!(rs_meta.rows[0][1], SqlValue::Null));
+    assert_eq!(rs_meta.rows[0][2].as_i64().unwrap(), Some(1));
+    assert_eq!(rs_meta.rows[0][3].as_i64().unwrap(), Some(1));
+    assert_eq!(rs_meta.rows[0][4].to_display_string(), "Title");
+    assert_eq!(rs_meta.rows[0][5].to_display_string(), "Title");
+    assert_eq!(rs_meta.rows[0][6].as_i64().unwrap(), Some(16));
+    assert!(matches!(rs_meta.rows[0][7], SqlValue::Null));
+    assert!(matches!(rs_meta.rows[0][8], SqlValue::Null));
+
+    // CRYPT_GEN_RANDOM produces distinct values
+    let rs_rnd = first_rs(
+        sess.execute_batch("SELECT CRYPT_GEN_RANDOM(16), CRYPT_GEN_RANDOM(16);")
+            .unwrap(),
+    );
+    assert_ne!(rs_rnd.rows[0][0], rs_rnd.rows[0][1]);
+
+    // 6. sys.fn_helpcollations() & sys.fn_mapped_system_error_list()
+    let rs_tvf = first_rs(
+        sess.execute_batch(
+            "SELECT
+                (SELECT COUNT(*) FROM sys.fn_helpcollations() WHERE name = N'SQL_Latin1_General_CP1_CI_AS'),
+                (SELECT COUNT(*) FROM sys.fn_mapped_system_error_list() WHERE sql_error_code = 1205);",
+        )
+        .unwrap(),
+    );
+    assert_eq!(rs_tvf.rows[0][0].as_i64().unwrap(), Some(1));
+    assert!(rs_tvf.rows[0][1].as_i64().unwrap().unwrap() >= 1);
+
+    // 7. APPLOCK_MODE & APPLOCK_TEST across 2 sessions
+    let mut sess2 = engine.open_session("BfW3", "sa").unwrap();
+    let rs_before = first_rs(
+        sess.execute_batch(
+            "SELECT APPLOCK_MODE(N'public', N'res_w3', N'Session'),
+                    APPLOCK_TEST(N'public', N'res_w3', N'Exclusive', N'Session');",
+        )
+        .unwrap(),
+    );
+    assert_eq!(rs_before.rows[0][0].to_display_string(), "NoLock");
+    assert_eq!(rs_before.rows[0][1].as_i64().unwrap(), Some(1));
+
+    sess.execute_batch(
+        "DECLARE @rc INT;
+         EXEC @rc = sp_getapplock @Resource = N'res_w3', @LockMode = N'Exclusive', @LockOwner = N'Session', @LockTimeout = 0;",
+    )
+    .unwrap();
+    let rs_held1 = first_rs(
+        sess.execute_batch("SELECT APPLOCK_MODE(N'public', N'res_w3', N'Session');")
+            .unwrap(),
+    );
+    assert_eq!(rs_held1.rows[0][0].to_display_string(), "Exclusive");
+    let rs_held2 = first_rs(
+        sess2
+            .execute_batch(
+                "SELECT APPLOCK_MODE(N'public', N'res_w3', N'Session'),
+                        APPLOCK_TEST(N'public', N'res_w3', N'Shared', N'Session'),
+                        APPLOCK_TEST(N'public', N'res_w3', N'Exclusive', N'Session');",
+            )
+            .unwrap(),
+    );
+    assert_eq!(rs_held2.rows[0][0].to_display_string(), "NoLock");
+    assert_eq!(rs_held2.rows[0][1].as_i64().unwrap(), Some(0));
+    assert_eq!(rs_held2.rows[0][2].as_i64().unwrap(), Some(0));
+
+    sess.execute_batch(
+        "EXEC sp_releaseapplock @Resource = N'res_w3', @LockOwner = N'Session';",
+    )
+    .unwrap();
+    let rs_after = first_rs(
+        sess2
+            .execute_batch("SELECT APPLOCK_TEST(N'public', N'res_w3', N'Exclusive', N'Session');")
+            .unwrap(),
+    );
+    assert_eq!(rs_after.rows[0][0].as_i64().unwrap(), Some(1));
+
+    // 8. All 14 @@ globals
+    let rs_globals = first_rs(
+        sess.execute_batch(
+            "SELECT
+                @@CONNECTIONS, @@MAX_CONNECTIONS, @@LANGID, @@CPU_BUSY, @@IO_BUSY, @@IDLE,
+                @@PACK_RECEIVED, @@PACK_SENT, @@PACKET_ERRORS, @@REMSERVER, @@TIMETICKS,
+                @@TOTAL_ERRORS, @@TOTAL_READ, @@TOTAL_WRITE;",
+        )
+        .unwrap(),
+    );
+    assert_eq!(rs_globals.rows[0][1].as_i64().unwrap(), Some(32767));
+    assert_eq!(rs_globals.rows[0][2].as_i64().unwrap(), Some(0));
+    assert!(matches!(rs_globals.rows[0][9], SqlValue::Null));
+    assert_eq!(rs_globals.rows[0][10].as_i64().unwrap(), Some(31250));
+
+    // 9. Per-table SET IDENTITY_INSERT enforcement (Msg 544, Msg 8107, Msg 8106, Msg 1088)
+    let err_544 = sess
+        .execute_batch("INSERT INTO dbo.IdA (Id, Label) VALUES (77, N'fail');")
+        .unwrap_err();
+    assert_eq!(err_544.number, 544);
+
+    let err_8106 = sess
+        .execute_batch("SET IDENTITY_INSERT dbo.NoId ON;")
+        .unwrap_err();
+    assert_eq!(err_8106.number, 8106);
+
+    let err_1088 = sess
+        .execute_batch("SET IDENTITY_INSERT dbo.NoSuchTbl ON;")
+        .unwrap_err();
+    assert_eq!(err_1088.number, 1088);
+
+    sess.execute_batch("SET IDENTITY_INSERT dbo.IdA ON;").unwrap();
+    let err_other_tbl = sess
+        .execute_batch("INSERT INTO dbo.IdB (Id, Title) VALUES (99, N'wrong_tbl');")
+        .unwrap_err();
+    assert_eq!(err_other_tbl.number, 544);
+
+    let err_8107 = sess
+        .execute_batch("SET IDENTITY_INSERT dbo.IdB ON;")
+        .unwrap_err();
+    assert_eq!(err_8107.number, 8107);
+
+    sess.execute_batch(
+        "INSERT INTO dbo.IdA (Id, Label) VALUES (77, N'explicit_ok');
+         SET IDENTITY_INSERT dbo.IdA OFF;
+         SET IDENTITY_INSERT dbo.IdB ON;
+         INSERT INTO dbo.IdB (Id, Title) VALUES (555, N'explicit_b');
+         SET IDENTITY_INSERT dbo.IdB OFF;",
+    )
+    .unwrap();
+    let rs_ids = first_rs(
+        sess.execute_batch("SELECT Id, Label FROM dbo.IdA;").unwrap(),
+    );
+    assert_eq!(rs_ids.rows[0][0].as_i64().unwrap(), Some(77));
+
+    // 10. DBCC suite
+    sess.execute_batch("UPDATE STATISTICS dbo.IdB;").unwrap();
+
+    let free_msgs = all_msgs(sess.execute_batch("DBCC FREEPROCCACHE;").unwrap());
+    assert!(!free_msgs.is_empty());
+    let quiet_msgs = all_msgs(
+        sess.execute_batch("DBCC FREEPROCCACHE WITH NO_INFOMSGS;")
+            .unwrap(),
+    );
+    assert!(quiet_msgs.is_empty());
+
+    let drop_msgs = all_msgs(sess.execute_batch("DBCC DROPCLEANBUFFERS;").unwrap());
+    assert!(!drop_msgs.is_empty());
+
+    let rs_uopt = first_rs(sess.execute_batch("DBCC USEROPTIONS;").unwrap());
+    assert!(rs_uopt
+        .rows
+        .iter()
+        .any(|r| r[0].to_display_string() == "ansi_nulls" && r[1].to_display_string() == "SET"));
+
+    let stats_sets = all_rs(
+        sess.execute_batch("DBCC SHOW_STATISTICS (N'dbo.IdB', IX_IdB_Title);")
+            .unwrap(),
+    );
+    assert_eq!(stats_sets.len(), 3);
+    let hist_only = all_rs(
+        sess.execute_batch("DBCC SHOW_STATISTICS (N'dbo.IdB', IX_IdB_Title) WITH HISTOGRAM;")
+            .unwrap(),
+    );
+    assert_eq!(hist_only.len(), 1);
+    assert_eq!(hist_only[0].columns[0].name, "RANGE_HI_KEY");
+
+    let ot_msgs = all_msgs(sess.execute_batch("DBCC OPENTRAN;").unwrap());
+    assert!(ot_msgs[0].contains("No active open transactions"));
+    let rs_ot_tbl = first_rs(
+        sess.execute_batch("BEGIN TRAN; DBCC OPENTRAN(N'BfW3') WITH TABLERESULTS; ROLLBACK;")
+            .unwrap(),
+    );
+    assert_eq!(rs_ot_tbl.rows.len(), 1);
+
+    let rs_inp = first_rs(sess.execute_batch("DBCC INPUTBUFFER(0);").unwrap());
+    assert!(rs_inp.rows[0][2].to_display_string().contains("INPUTBUFFER"));
+
+    let rs_sd = first_rs(sess.execute_batch("DBCC SHRINKDATABASE(BfW3, 10);").unwrap());
+    assert_eq!(rs_sd.columns[0].name, "DbId");
+    let rs_sf = first_rs(sess.execute_batch("DBCC SHRINKFILE(1, 1);").unwrap());
+    assert_eq!(rs_sf.rows[0][1].as_i64().unwrap(), Some(1));
+}
+
+#[test]
+fn wave3_v071_deadlock_priority_chooses_low_victim() {
+    let instance = Instance::in_memory().unwrap();
+    let engine = Engine::new(Arc::clone(&instance));
+    {
+        let mut setup = engine.open_session("master", "sa").unwrap();
+        setup
+            .execute_batch(
+                "CREATE TABLE dbo.DlRows (Id INT PRIMARY KEY, V INT NOT NULL);
+                 INSERT INTO dbo.DlRows VALUES (1, 10), (2, 20);",
+            )
+            .unwrap();
+    }
+
+    let barrier = Arc::new(Barrier::new(2));
+    let b1 = Arc::clone(&barrier);
+    let b2 = Arc::clone(&barrier);
+    let e1 = Arc::clone(&engine);
+    let e2 = Arc::clone(&engine);
+
+    let t_high = thread::spawn(move || {
+        let mut s = e1.open_session("master", "sa").unwrap();
+        s.execute_batch(
+            "SET DEADLOCK_PRIORITY HIGH;
+             BEGIN TRAN;
+             UPDATE dbo.DlRows SET V = 11 WHERE Id = 1;",
+        )
+        .unwrap();
+        b1.wait();
+        let res = s.execute_batch("UPDATE dbo.DlRows SET V = 21 WHERE Id = 2; COMMIT;");
+        if res.is_err() {
+            let _ = s.execute_batch("ROLLBACK;");
+        }
+        res.map(|_| ())
+    });
+
+    let t_low = thread::spawn(move || {
+        let mut s = e2.open_session("master", "sa").unwrap();
+        s.execute_batch(
+            "SET DEADLOCK_PRIORITY LOW;
+             BEGIN TRAN;
+             UPDATE dbo.DlRows SET V = 22 WHERE Id = 2;",
+        )
+        .unwrap();
+        b2.wait();
+        let res = s.execute_batch("UPDATE dbo.DlRows SET V = 12 WHERE Id = 1; COMMIT;");
+        if let Err(ref e) = res {
+            let _ = s.execute_batch("ROLLBACK;");
+            return Err(e.number);
+        }
+        Ok(())
+    });
+
+    let high_res = t_high.join().unwrap();
+    let low_res = t_low.join().unwrap();
+
+    assert_eq!(low_res, Err(1205), "LOW priority session must be deadlock victim");
+    assert!(high_res.is_ok(), "HIGH priority session should survive deadlock, got {high_res:?}");
+}

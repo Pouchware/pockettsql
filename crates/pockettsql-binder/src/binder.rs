@@ -1711,12 +1711,22 @@ fn lower_table_ref(
                             sql.push_str(&format!(" {join_kw} {rsql} ON 1=1"));
                             continue;
                         }
-                    } else if fn_upper == "FN_LISTEXTENDEDPROPERTY" {
+                    } else if matches!(
+                        fn_upper.as_str(),
+                        "FN_LISTEXTENDEDPROPERTY"
+                            | "FN_HELPCOLLATIONS"
+                            | "FN_MAPPED_SYSTEM_ERROR_LIST"
+                    ) {
                         let qual = alias
                             .clone()
                             .unwrap_or_else(|| name.table_name().to_string());
-                        let (inner_sql, cols) =
-                            lower_fn_listextendedproperty_inner(args, ctx, &combined_outer)?;
+                        let (inner_sql, cols) = lower_builtin_catalog_tvf(
+                            &fn_upper,
+                            args,
+                            ctx,
+                            &combined_outer,
+                        )?
+                        .unwrap();
                         let (rsql, rscope) = wrap_inner_subquery_apply(
                             &inner_sql,
                             &cols,
@@ -1843,6 +1853,74 @@ fn wrap_inner_subquery_apply(
         pairs.join(", "),
     );
     (sql, scope)
+}
+
+fn lower_builtin_catalog_tvf(
+    fn_upper: &str,
+    args: &[Expr],
+    ctx: &mut BindContext<'_>,
+    outer_scope: &[ScopeColumn],
+) -> Result<Option<(String, Vec<TvfColSpec>)>, SqlError> {
+    match fn_upper {
+        "FN_LISTEXTENDEDPROPERTY" => {
+            lower_fn_listextendedproperty_inner(args, ctx, outer_scope).map(Some)
+        }
+        "FN_HELPCOLLATIONS" => {
+            let rows = [
+                ("SQL_Latin1_General_CP1_CI_AS", "Latin1-General, case-insensitive, accent-sensitive, kanatype-insensitive, width-insensitive for Unicode Data, SQL Server Sort Order 52 on Code Page 1252 for non-Unicode Data"),
+                ("SQL_Latin1_General_CP1_CS_AS", "Latin1-General, case-sensitive, accent-sensitive, kanatype-insensitive, width-insensitive for Unicode Data, SQL Server Sort Order 51 on Code Page 1252 for non-Unicode Data"),
+                ("SQL_Latin1_General_CP1_CI_AI", "Latin1-General, case-insensitive, accent-insensitive, kanatype-insensitive, width-insensitive for Unicode Data"),
+                ("Latin1_General_CI_AS", "Latin1-General, case-insensitive, accent-sensitive, kanatype-insensitive, width-insensitive"),
+                ("Latin1_General_CS_AS", "Latin1-General, case-sensitive, accent-sensitive, kanatype-insensitive, width-insensitive"),
+                ("Latin1_General_BIN", "Latin1-General, binary sort"),
+                ("Latin1_General_BIN2", "Latin1-General, binary code point comparison sort"),
+                ("Latin1_General_100_CI_AS_SC_UTF8", "Latin1-General-100, case-insensitive, accent-sensitive, kanatype-insensitive, width-insensitive, supplementary characters, UTF8"),
+                ("Turkish_CI_AS", "Turkish, case-insensitive, accent-sensitive, kanatype-insensitive, width-insensitive"),
+                ("Turkish_CS_AS", "Turkish, case-sensitive, accent-sensitive, kanatype-insensitive, width-insensitive"),
+            ];
+            let mut union_parts = Vec::with_capacity(rows.len());
+            for (cname, cdesc) in rows {
+                let i1 = ctx.push_param(SqlValue::String(cname.into()));
+                let i2 = ctx.push_param(SqlValue::String(cdesc.into()));
+                union_parts.push(format!("SELECT ?{i1} AS \"name\", ?{i2} AS \"description\""));
+            }
+            let cols = vec![
+                ("name".into(), SqlType::NVarChar(Some(128)), false),
+                ("description".into(), SqlType::NVarChar(Some(1000)), false),
+            ];
+            Ok(Some((union_parts.join(" UNION ALL "), cols)))
+        }
+        "FN_MAPPED_SYSTEM_ERROR_LIST" => {
+            let rows = [
+                ("22012", "Divide by zero error encountered.", 8134i32),
+                ("23505", "Violation of PRIMARY KEY/UNIQUE constraint.", 2627),
+                ("23503", "The statement conflicted with the FOREIGN KEY constraint.", 547),
+                ("23502", "Cannot insert the value NULL into column.", 515),
+                ("22001", "String or binary data would be truncated.", 8152),
+                ("22003", "Arithmetic overflow error converting expression.", 8115),
+                ("40P01", "Transaction was deadlocked on lock resources.", 1205),
+                ("42P01", "Invalid object name.", 208),
+                ("42703", "Invalid column name.", 207),
+                ("42501", "The permission was denied on the object.", 229),
+            ];
+            let mut union_parts = Vec::with_capacity(rows.len());
+            for (sqlstate, msg, code) in rows {
+                let i1 = ctx.push_param(SqlValue::String(sqlstate.into()));
+                let i2 = ctx.push_param(SqlValue::String(msg.into()));
+                let i3 = ctx.push_param(SqlValue::Int(code));
+                union_parts.push(format!(
+                    "SELECT ?{i1} AS \"pg_sql_state\", ?{i2} AS \"error_message\", ?{i3} AS \"sql_error_code\""
+                ));
+            }
+            let cols = vec![
+                ("pg_sql_state".into(), SqlType::VarChar(Some(5)), false),
+                ("error_message".into(), SqlType::NVarChar(Some(4000)), false),
+                ("sql_error_code".into(), SqlType::Int, false),
+            ];
+            Ok(Some((union_parts.join(" UNION ALL "), cols)))
+        }
+        _ => Ok(None),
+    }
 }
 
 fn lower_fn_listextendedproperty_inner(
@@ -2829,9 +2907,11 @@ fn lower_table_factor(
                         .collect();
                     Ok((sql, scope))
                 }
-                "FN_LISTEXTENDEDPROPERTY" => {
+                "FN_LISTEXTENDEDPROPERTY"
+                | "FN_HELPCOLLATIONS"
+                | "FN_MAPPED_SYSTEM_ERROR_LIST" => {
                     let (inner_sql, cols) =
-                        lower_fn_listextendedproperty_inner(args, ctx, outer_scope)?;
+                        lower_builtin_catalog_tvf(&fn_upper, args, ctx, outer_scope)?.unwrap();
                     let q_ident = sqlite_ident(&qual);
                     let sql = format!("({inner_sql}) AS {q_ident}");
                     let scope = cols

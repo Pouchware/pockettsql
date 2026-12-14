@@ -51,6 +51,7 @@ pub struct SessionRuntimeInfo {
     pub concat_null_yields_null: bool,
     pub quoted_identifier: bool,
     pub principals: Arc<RwLock<ServerPrincipalsSnapshot>>,
+    pub app_locks: Option<Arc<crate::AppLockRegistry>>,
 }
 
 #[derive(Debug, Clone)]
@@ -114,6 +115,7 @@ impl Default for SessionRuntimeInfo {
             concat_null_yields_null: true,
             quoted_identifier: true,
             principals: Arc::new(RwLock::new(ServerPrincipalsSnapshot::default())),
+            app_locks: None,
         }
     }
 }
@@ -265,6 +267,28 @@ pub fn register_sqlite_extensions(
         let u2 = d2 - chrono::Duration::minutes(o2 as i64);
         let diff = apply_datediff(&part, u1, u2).ok_or_else(|| {
             tsql_udf_err(155, 15, 1, format!("'{part}' is not a recognized datediff option."))
+        })?;
+        Ok(Value::Integer(diff))
+    })?;
+    let rt_datediff_big = Arc::clone(&runtime);
+    conn.create_scalar_function("tsql_datediff_big", 3, FunctionFlags::SQLITE_UTF8, move |ctx| {
+        let part: String = ctx.get(0)?;
+        let v1 = ctx.get_raw(1);
+        let v2 = ctx.get_raw(2);
+        if matches!(v1, ValueRef::Null) || matches!(v2, ValueRef::Null) {
+            return Ok(Value::Null);
+        }
+        let dfmt = rt_datediff_big.read().dateformat.clone();
+        let (d1, o1, _, _) = parse_datetime_val_fmt(v1, &dfmt).ok_or_else(|| {
+            tsql_udf_err(241, 16, 1, "Conversion failed when converting date and/or time from character string.")
+        })?;
+        let (d2, o2, _, _) = parse_datetime_val_fmt(v2, &dfmt).ok_or_else(|| {
+            tsql_udf_err(241, 16, 1, "Conversion failed when converting date and/or time from character string.")
+        })?;
+        let u1 = d1 - chrono::Duration::minutes(o1 as i64);
+        let u2 = d2 - chrono::Duration::minutes(o2 as i64);
+        let diff = apply_datediff_big(&part, u1, u2).ok_or_else(|| {
+            tsql_udf_err(155, 15, 1, format!("'{part}' is not a recognized datediff_big option."))
         })?;
         Ok(Value::Integer(diff))
     })?;
@@ -1633,6 +1657,117 @@ pub fn register_sqlite_extensions(
     })?;
     conn.create_scalar_function("tsql_current_request_id", 0, FunctionFlags::SQLITE_UTF8, |_ctx| {
         Ok(Value::Integer(1))
+    })?;
+    conn.create_scalar_function(
+        "tsql_square",
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            let v = ctx.get_raw(0);
+            let f = match v {
+                ValueRef::Null => return Ok(Value::Null),
+                ValueRef::Integer(i) => i as f64,
+                ValueRef::Real(r) => r,
+                ValueRef::Text(s) => std::str::from_utf8(s)
+                    .ok()
+                    .and_then(|t| t.trim().parse::<f64>().ok())
+                    .unwrap_or(0.0),
+                ValueRef::Blob(_) => return Ok(Value::Null),
+            };
+            Ok(Value::Real(f * f))
+        },
+    )?;
+    conn.create_scalar_function(
+        "tsql_formatmessage",
+        -1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            if ctx.is_empty() || matches!(ctx.get_raw(0), ValueRef::Null) {
+                return Ok(Value::Null);
+            }
+            let tmpl = value_ref_to_string(ctx.get_raw(0));
+            let mut arg_vals = Vec::with_capacity(ctx.len().saturating_sub(1));
+            for i in 1..ctx.len() {
+                arg_vals.push(ctx.get_raw(i));
+            }
+            Ok(Value::Text(format_message_template(&tmpl, &arg_vals)))
+        },
+    )?;
+    let rt_appm = Arc::clone(&runtime);
+    conn.create_scalar_function("tsql_applock_mode", 3, FunctionFlags::SQLITE_UTF8, move |ctx| {
+        if matches!(ctx.get_raw(0), ValueRef::Null)
+            || matches!(ctx.get_raw(1), ValueRef::Null)
+            || matches!(ctx.get_raw(2), ValueRef::Null)
+        {
+            return Ok(Value::Null);
+        }
+        let _principal = value_ref_to_string(ctx.get_raw(0));
+        let resource = value_ref_to_string(ctx.get_raw(1));
+        let owner_s = value_ref_to_string(ctx.get_raw(2));
+        let g = rt_appm.read();
+        let Some(ref locks) = g.app_locks else {
+            return Ok(Value::Text("NoLock".into()));
+        };
+        let owner = if owner_s.trim().eq_ignore_ascii_case("Session") {
+            crate::LockOwner::Session(g.spid)
+        } else {
+            crate::LockOwner::Transaction(g.spid)
+        };
+        Ok(Value::Text(locks.applock_mode(&g.db_name, &resource, owner).into()))
+    })?;
+    let rt_appt = Arc::clone(&runtime);
+    conn.create_scalar_function("tsql_applock_test", 4, FunctionFlags::SQLITE_UTF8, move |ctx| {
+        if matches!(ctx.get_raw(0), ValueRef::Null)
+            || matches!(ctx.get_raw(1), ValueRef::Null)
+            || matches!(ctx.get_raw(2), ValueRef::Null)
+            || matches!(ctx.get_raw(3), ValueRef::Null)
+        {
+            return Ok(Value::Null);
+        }
+        let _principal = value_ref_to_string(ctx.get_raw(0));
+        let resource = value_ref_to_string(ctx.get_raw(1));
+        let mode_s = value_ref_to_string(ctx.get_raw(2));
+        let owner_s = value_ref_to_string(ctx.get_raw(3));
+        let g = rt_appt.read();
+        let Some(ref locks) = g.app_locks else {
+            return Ok(Value::Integer(1));
+        };
+        let owner = if owner_s.trim().eq_ignore_ascii_case("Session") {
+            crate::LockOwner::Session(g.spid)
+        } else {
+            crate::LockOwner::Transaction(g.spid)
+        };
+        Ok(Value::Integer(i64::from(locks.applock_test(
+            &g.db_name,
+            &resource,
+            &mode_s,
+            owner,
+        ))))
+    })?;
+    conn.create_scalar_function("tsql_crypt_gen_random", -1, FunctionFlags::SQLITE_UTF8, |ctx| {
+        if ctx.is_empty() || matches!(ctx.get_raw(0), ValueRef::Null) {
+            return Ok(Value::Null);
+        }
+        let len = match ctx.get_raw(0) {
+            ValueRef::Integer(i) => i,
+            ValueRef::Real(r) => r as i64,
+            ValueRef::Text(t) => std::str::from_utf8(t).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0),
+            _ => return Ok(Value::Null),
+        };
+        if !(1..=8000).contains(&len) {
+            return Ok(Value::Null);
+        }
+        let mut buf = vec![0u8; len as usize];
+        aes_gcm::aead::rand_core::RngCore::fill_bytes(&mut aes_gcm::aead::OsRng, &mut buf);
+        if ctx.len() >= 2
+            && let ValueRef::Blob(seed) = ctx.get_raw(1)
+            && !seed.is_empty()
+        {
+            for (i, b) in buf.iter_mut().enumerate() {
+                *b ^= seed[i % seed.len()];
+            }
+        }
+        Ok(Value::Blob(buf))
     })?;
     let rt_txid = Arc::clone(&runtime);
     conn.create_scalar_function("tsql_current_transaction_id", 0, FunctionFlags::SQLITE_UTF8, move |_ctx| {
@@ -4423,6 +4558,99 @@ fn apply_dateadd(part: &str, n: i64, dt: NaiveDateTime) -> Option<NaiveDateTime>
         "nanosecond" | "ns" => Some(dt + Duration::nanoseconds(n)),
         _ => None,
     }
+}
+
+fn apply_datediff_big(part: &str, d1: NaiveDateTime, d2: NaiveDateTime) -> Option<i64> {
+    let p = part.trim().to_ascii_lowercase();
+    match p.as_str() {
+        "microsecond" | "mcs" => {
+            let days = (d2.date() - d1.date()).num_days() as i128;
+            let us1 = d1.time().num_seconds_from_midnight() as i128 * 1_000_000
+                + (d1.time().nanosecond() / 1_000) as i128;
+            let us2 = d2.time().num_seconds_from_midnight() as i128 * 1_000_000
+                + (d2.time().nanosecond() / 1_000) as i128;
+            i64::try_from(days * 86_400 * 1_000_000 + (us2 - us1)).ok()
+        }
+        "nanosecond" | "ns" => {
+            let days = (d2.date() - d1.date()).num_days() as i128;
+            let ns1 = d1.time().num_seconds_from_midnight() as i128 * 1_000_000_000
+                + d1.time().nanosecond() as i128;
+            let ns2 = d2.time().num_seconds_from_midnight() as i128 * 1_000_000_000
+                + d2.time().nanosecond() as i128;
+            i64::try_from(days * 86_400 * 1_000_000_000 + (ns2 - ns1)).ok()
+        }
+        _ => apply_datediff(part, d1, d2),
+    }
+}
+
+fn format_message_template(template: &str, args: &[ValueRef<'_>]) -> String {
+    let chars: Vec<char> = template.chars().collect();
+    let mut out = String::with_capacity(template.len());
+    let mut i = 0usize;
+    let mut arg_idx = 0usize;
+    while i < chars.len() {
+        if chars[i] == '%' && i + 1 < chars.len() {
+            if chars[i + 1] == '%' {
+                out.push('%');
+                i += 2;
+                continue;
+            }
+            let mut j = i + 1;
+            while j < chars.len()
+                && (chars[j].is_ascii_digit()
+                    || matches!(chars[j], '-' | '+' | ' ' | '0' | '#' | '.' | '*' | 'l' | 'I'))
+            {
+                j += 1;
+            }
+            if j < chars.len()
+                && matches!(chars[j], 'd' | 'i' | 'u' | 'o' | 'x' | 'X' | 's' | 'S')
+            {
+                let spec = chars[j];
+                if let Some(raw) = args.get(arg_idx) {
+                    arg_idx += 1;
+                    if matches!(raw, ValueRef::Null) {
+                        out.push_str("(null)");
+                    } else {
+                        match spec {
+                            'o' => {
+                                let n = match raw {
+                                    ValueRef::Integer(v) => *v,
+                                    ValueRef::Real(r) => *r as i64,
+                                    _ => value_ref_to_string(*raw).trim().parse::<i64>().unwrap_or(0),
+                                };
+                                use std::fmt::Write;
+                                let _ = write!(&mut out, "{n:o}");
+                            }
+                            'x' => {
+                                let n = match raw {
+                                    ValueRef::Integer(v) => *v,
+                                    ValueRef::Real(r) => *r as i64,
+                                    _ => value_ref_to_string(*raw).trim().parse::<i64>().unwrap_or(0),
+                                };
+                                use std::fmt::Write;
+                                let _ = write!(&mut out, "{n:x}");
+                            }
+                            'X' => {
+                                let n = match raw {
+                                    ValueRef::Integer(v) => *v,
+                                    ValueRef::Real(r) => *r as i64,
+                                    _ => value_ref_to_string(*raw).trim().parse::<i64>().unwrap_or(0),
+                                };
+                                use std::fmt::Write;
+                                let _ = write!(&mut out, "{n:X}");
+                            }
+                            _ => out.push_str(&value_ref_to_string(*raw)),
+                        }
+                    }
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
 }
 
 fn apply_datediff(part: &str, d1: NaiveDateTime, d2: NaiveDateTime) -> Option<i64> {

@@ -21,9 +21,32 @@ struct LockEntry {
     owners: Vec<(LockOwner, usize)>,
 }
 
+#[derive(Debug)]
 pub struct AppLockRegistry {
     state: Mutex<HashMap<LockKey, LockEntry>>,
     cv: Condvar,
+}
+
+fn normalize_applock_mode(mode: &str) -> &'static str {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "shared" | "s" => "Shared",
+        "exclusive" | "x" => "Exclusive",
+        "update" | "u" => "Update",
+        "intentshared" | "is" => "IntentShared",
+        "intentexclusive" | "ix" => "IntentExclusive",
+        "sharedintentexclusive" | "six" => "SharedIntentExclusive",
+        _ => "Exclusive",
+    }
+}
+
+fn applock_modes_compatible(held: &str, req: &str) -> bool {
+    match (held, req) {
+        ("IntentShared", "Exclusive") | ("Exclusive", "IntentShared") => false,
+        ("IntentShared", _) | (_, "IntentShared") => true,
+        ("Shared", "Shared") | ("Shared", "Update") | ("Update", "Shared") => true,
+        ("IntentExclusive", "IntentExclusive") => true,
+        _ => false,
+    }
 }
 
 impl Default for AppLockRegistry {
@@ -52,7 +75,7 @@ impl AppLockRegistry {
             database: database.to_ascii_lowercase(),
             resource: resource.to_ascii_lowercase(),
         };
-        let norm_mode = mode.to_ascii_lowercase();
+        let norm_mode = normalize_applock_mode(mode).to_string();
         let deadline = if timeout_ms < 0 {
             None
         } else {
@@ -65,8 +88,8 @@ impl AppLockRegistry {
                 None => true,
                 Some(entry) => {
                     let only_self = entry.owners.iter().all(|(o, _)| *o == owner);
-                    let both_shared = entry.mode == "shared" && norm_mode == "shared";
-                    only_self || both_shared
+                    let compat = applock_modes_compatible(&entry.mode, &norm_mode);
+                    only_self || compat
                 }
             };
 
@@ -145,6 +168,44 @@ impl AppLockRegistry {
         });
         if changed {
             self.cv.notify_all();
+        }
+    }
+
+    pub fn applock_mode(&self, database: &str, resource: &str, owner: LockOwner) -> &'static str {
+        let key = LockKey {
+            database: database.to_ascii_lowercase(),
+            resource: resource.to_ascii_lowercase(),
+        };
+        let map = self.state.lock();
+        let Some(entry) = map.get(&key) else {
+            return "NoLock";
+        };
+        if entry.owners.iter().any(|(o, _)| *o == owner) {
+            normalize_applock_mode(&entry.mode)
+        } else {
+            "NoLock"
+        }
+    }
+
+    pub fn applock_test(
+        &self,
+        database: &str,
+        resource: &str,
+        mode: &str,
+        owner: LockOwner,
+    ) -> bool {
+        let key = LockKey {
+            database: database.to_ascii_lowercase(),
+            resource: resource.to_ascii_lowercase(),
+        };
+        let norm_req = normalize_applock_mode(mode);
+        let map = self.state.lock();
+        match map.get(&key) {
+            None => true,
+            Some(entry) => {
+                entry.owners.iter().all(|(o, _)| *o == owner)
+                    || applock_modes_compatible(&entry.mode, norm_req)
+            }
         }
     }
 }

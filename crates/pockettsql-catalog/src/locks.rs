@@ -89,28 +89,61 @@ impl LockKey {
 struct LockState {
     holders: HashMap<LockKey, HashMap<u64, LockMode>>,
     wait_for: HashMap<u64, HashSet<u64>>,
+    priorities: HashMap<u64, i8>,
+    victims: HashSet<u64>,
 }
 
 impl LockState {
-    fn would_deadlock(&self, requester: u64, blockers: &[u64]) -> bool {
-        let mut stack: Vec<u64> = blockers.to_vec();
-        let mut visited: HashSet<u64> = HashSet::new();
-        while let Some(cur) = stack.pop() {
-            if cur == requester {
-                return true;
+    fn deadlock_cycle_participants(&self, requester: u64, blockers: &[u64]) -> Option<Vec<u64>> {
+        // BFS from blockers to see if `requester` is reachable; reconstruct cycle participants.
+        let mut parent: HashMap<u64, u64> = HashMap::new();
+        let mut queue: std::collections::VecDeque<u64> = std::collections::VecDeque::new();
+        for &b in blockers {
+            if b == requester {
+                return Some(vec![requester]);
             }
-            if !visited.insert(cur) {
-                continue;
+            if let std::collections::hash_map::Entry::Vacant(e) = parent.entry(b) {
+                e.insert(requester);
+                queue.push_back(b);
             }
+        }
+        while let Some(cur) = queue.pop_front() {
             if let Some(nexts) = self.wait_for.get(&cur) {
                 for &nxt in nexts {
-                    if !visited.contains(&nxt) {
-                        stack.push(nxt);
+                    if nxt == requester {
+                        let mut cycle = vec![requester];
+                        let mut trace = cur;
+                        while trace != requester {
+                            cycle.push(trace);
+                            match parent.get(&trace) {
+                                Some(&p) => trace = p,
+                                None => break,
+                            }
+                        }
+                        return Some(cycle);
+                    }
+                    if let std::collections::hash_map::Entry::Vacant(e) = parent.entry(nxt) {
+                        e.insert(cur);
+                        queue.push_back(nxt);
                     }
                 }
             }
         }
-        false
+        None
+    }
+
+    fn pick_deadlock_victim(&self, requester: u64, cycle: &[u64]) -> u64 {
+        let req_prio = self.priorities.get(&requester).copied().unwrap_or(0);
+        let mut victim = requester;
+        let mut lowest = req_prio;
+        for &sid in cycle {
+            let p = self.priorities.get(&sid).copied().unwrap_or(0);
+            if p < lowest {
+                lowest = p;
+                victim = sid;
+            }
+        }
+        victim
     }
 }
 
@@ -133,6 +166,16 @@ impl LockManager {
         }
     }
 
+    pub fn set_session_priority(&self, session_id: u64, priority: i8) {
+        self.state.lock().priorities.insert(session_id, priority);
+    }
+
+    pub fn clear_session(&self, session_id: u64) {
+        let mut st = self.state.lock();
+        st.priorities.remove(&session_id);
+        st.victims.remove(&session_id);
+    }
+
     pub fn acquire(
         &self,
         tx_id: u64,
@@ -148,6 +191,18 @@ impl LockManager {
 
         let mut st = self.state.lock();
         loop {
+            if st.victims.remove(&tx_id) {
+                st.wait_for.remove(&tx_id);
+                self.cv.notify_all();
+                return Err(SqlError::new(
+                    1205,
+                    13,
+                    51,
+                    format!(
+                        "Transaction (Process ID {tx_id}) was deadlocked on lock resources with another process and has been chosen as the deadlock victim. Rerun the transaction."
+                    ),
+                ));
+            }
             let blockers: Vec<u64> = st
                 .holders
                 .get(&key)
@@ -172,17 +227,23 @@ impl LockManager {
                 return Ok(());
             }
 
-            if st.would_deadlock(tx_id, &blockers) {
-                st.wait_for.remove(&tx_id);
+            if let Some(cycle) = st.deadlock_cycle_participants(tx_id, &blockers) {
+                let victim = st.pick_deadlock_victim(tx_id, &cycle);
+                if victim == tx_id {
+                    st.wait_for.remove(&tx_id);
+                    self.cv.notify_all();
+                    return Err(SqlError::new(
+                        1205,
+                        13,
+                        51,
+                        format!(
+                            "Transaction (Process ID {tx_id}) was deadlocked on lock resources with another process and has been chosen as the deadlock victim. Rerun the transaction."
+                        ),
+                    ));
+                }
+                st.victims.insert(victim);
+                st.wait_for.remove(&victim);
                 self.cv.notify_all();
-                return Err(SqlError::new(
-                    1205,
-                    13,
-                    51,
-                    format!(
-                        "Transaction (Process ID {tx_id}) was deadlocked on lock resources with another process and has been chosen as the deadlock victim. Rerun the transaction."
-                    ),
-                ));
             }
 
             st.wait_for.insert(tx_id, blockers.into_iter().collect());
@@ -199,6 +260,18 @@ impl LockManager {
                 }
                 let res = self.cv.wait_until(&mut st, dl);
                 if res.timed_out() {
+                    if st.victims.remove(&tx_id) {
+                        st.wait_for.remove(&tx_id);
+                        self.cv.notify_all();
+                        return Err(SqlError::new(
+                            1205,
+                            13,
+                            51,
+                            format!(
+                                "Transaction (Process ID {tx_id}) was deadlocked on lock resources with another process and has been chosen as the deadlock victim. Rerun the transaction."
+                            ),
+                        ));
+                    }
                     let still_blocked = st
                         .holders
                         .get(&key)
@@ -226,6 +299,7 @@ impl LockManager {
     pub fn release_all(&self, tx_id: u64) {
         let mut st = self.state.lock();
         let mut changed = st.wait_for.remove(&tx_id).is_some();
+        st.victims.remove(&tx_id);
         st.holders.retain(|_, bucket| {
             if bucket.remove(&tx_id).is_some() {
                 changed = true;

@@ -26,7 +26,7 @@ use pockettsql_catalog::{
     upsert_trigger,
 };
 use pockettsql_parser::{
-    AssignOp, ColumnDef, CreateTableStmt, DeleteStmt, ExecStmt, Expr, FetchOrientation,
+    AssignOp, ColumnDef, CreateTableStmt, DbccStmt, DeleteStmt, ExecStmt, Expr, FetchOrientation,
     ForJsonSpec, ForXmlMode, ForXmlSpec, FunctionKind, InsertStmt, ObjectName, ProcParam,
     QuerySpec, ResultSetsSpec, SelectItem, SelectStmt, SetExpr, Stmt, TableConstraint, TableFactor,
     TriggerEvent, UpdateStmt, parse_batch, parse_batches,
@@ -208,6 +208,8 @@ pub struct Session {
     active_trigger_stack: Vec<(i64, bool)>,
     ownership_chain_schema: Option<String>,
     synced_db_catalog_ver: u64,
+    deadlock_priority: i8,
+    last_input_sql: String,
 }
 
 type TableVarSnapshot = (String, String, Vec<String>, Vec<Vec<rusqlite::types::Value>>);
@@ -478,6 +480,7 @@ impl Session {
         );
         rt_info.spid = session_id;
         rt_info.principals = instance.shared_principals();
+        rt_info.app_locks = Some(Arc::clone(&instance.app_locks));
         let runtime = Arc::new(RwLock::new(rt_info));
         let (canonical, conn) = if bypass_restoring {
             instance.open_database_connection_bypass_restoring(initial_db, Arc::clone(&runtime))?
@@ -591,6 +594,8 @@ impl Session {
             active_trigger_stack: Vec::new(),
             ownership_chain_schema: None,
             synced_db_catalog_ver,
+            deadlock_priority: 0,
+            last_input_sql: String::new(),
         };
         sess.attach_scalar_udf_hook();
         Ok(sess)
@@ -931,6 +936,7 @@ impl Session {
             || contains_ascii_ignore_case(sql, "query_store")
             || contains_ascii_ignore_case(sql, "__sys_")
             || contains_ascii_ignore_case(sql, "sys.")
+            || contains_ascii_ignore_case(sql, "formatmessage")
         {
             return Ok(None);
         }
@@ -1335,6 +1341,9 @@ impl Session {
         self.last_catch_procedure = None;
         self.active_trigger_stack.clear();
         self.ownership_chain_schema = None;
+        self.deadlock_priority = 0;
+        self.instance.lock_manager.clear_session(self.session_id);
+        self.last_input_sql.clear();
         self.runtime.write().trigger_stack.clear();
         self.sync_runtime_set_options();
 
@@ -1865,6 +1874,8 @@ impl Session {
         self.cancel_flag.store(false, Ordering::Release);
         self.metrics.inc_queries_for_session(self.session_id);
         self.maybe_sync_db_cache();
+        self.last_input_sql.clear();
+        self.last_input_sql.push_str(sql);
         let parsed = match self.parse_cached(sql) {
             Ok(b) => b,
             Err(e) => {
@@ -2001,6 +2012,8 @@ impl Session {
         self.cancel_flag.store(false, Ordering::Release);
         self.metrics.inc_queries_for_session(self.session_id);
         self.maybe_sync_db_cache();
+        self.last_input_sql.clear();
+        self.last_input_sql.push_str(&call.proc_name);
         let name_upper = match call.proc_id {
             Some(1) => "SP_CURSOR".to_string(),
             Some(2) => "SP_CURSOROPEN".to_string(),
@@ -4980,6 +4993,10 @@ impl Session {
                 )));
                 Ok(FlowSignal::None)
             }
+            Stmt::Dbcc(dbcc_stmt) => {
+                self.exec_dbcc(dbcc_stmt, outputs)?;
+                Ok(FlowSignal::None)
+            }
             Stmt::BulkInsert {
                 table,
                 path,
@@ -5377,11 +5394,128 @@ impl Session {
                     self.textsize = if n <= 0 { 2_147_483_647 } else { n.min(2_147_483_647) };
                     self.sync_runtime_set_options();
                 } else if opt.option.eq_ignore_ascii_case("IDENTITY_INSERT") {
+                    let Some(ref tbl_name) = opt.target_table else {
+                        return Err(SqlError::syntax("SET IDENTITY_INSERT requires a table name.", 1));
+                    };
+                    let tm = self.resolve_user_table(tbl_name).map_err(|_| {
+                        SqlError::new(
+                            1088,
+                            16,
+                            7,
+                            format!(
+                                "Cannot find the object \"{}\" because it does not exist or you do not have permissions.",
+                                tbl_name.display()
+                            ),
+                        )
+                    })?;
+                    if !tm.columns.iter().any(|c| c.is_identity) {
+                        return Err(SqlError::new(
+                            8106,
+                            16,
+                            1,
+                            format!(
+                                "Table '{}' does not have the identity property. Cannot perform SET operation.",
+                                tm.table_name
+                            ),
+                        ));
+                    }
+                    let canon_key = format!(
+                        "{}.{}.{}",
+                        self.current_db_lower,
+                        tm.schema_name.to_ascii_lowercase(),
+                        tm.table_name.to_ascii_lowercase()
+                    );
                     if on {
-                        self.identity_insert_table = Some("ON".into());
-                    } else {
+                        if let Some(ref existing) = self.identity_insert_table
+                            && existing != &canon_key
+                        {
+                            return Err(SqlError::new(
+                                8107,
+                                16,
+                                1,
+                                format!(
+                                    "IDENTITY_INSERT is already ON for table '{existing}'. Cannot perform SET operation for table '{canon_key}'."
+                                ),
+                            ));
+                        }
+                        self.identity_insert_table = Some(canon_key);
+                    } else if self.identity_insert_table.as_deref() == Some(canon_key.as_str()) {
                         self.identity_insert_table = None;
                     }
+                } else if opt.option.eq_ignore_ascii_case("DEADLOCK_PRIORITY") {
+                    let prio: i8 = if let Some(expr) = &opt.value_expr {
+                        match expr {
+                            Expr::Ident(s) => match s.to_ascii_uppercase().as_str() {
+                                "LOW" => -5,
+                                "NORMAL" => 0,
+                                "HIGH" => 5,
+                                _ => {
+                                    return Err(SqlError::new(
+                                        1018,
+                                        15,
+                                        1,
+                                        format!("Incorrect syntax near '{s}'."),
+                                    ));
+                                }
+                            },
+                            _ => {
+                                let v = self.eval_expr_typed(expr, Some(&SqlType::SqlVariant))?;
+                                match v {
+                                    SqlValue::String(s) => match s.trim().to_ascii_uppercase().as_str() {
+                                        "LOW" => -5,
+                                        "NORMAL" => 0,
+                                        "HIGH" => 5,
+                                        other => {
+                                            return Err(SqlError::new(
+                                                1018,
+                                                15,
+                                                1,
+                                                format!("The value '{other}' is not valid for SET DEADLOCK_PRIORITY."),
+                                            ));
+                                        }
+                                    },
+                                    other => {
+                                        let n = sql_value_as_i64(&other).ok_or_else(|| {
+                                            SqlError::new(1018, 15, 1, "Invalid DEADLOCK_PRIORITY value.")
+                                        })?;
+                                        if !(-10..=10).contains(&n) {
+                                            return Err(SqlError::new(
+                                                1018,
+                                                15,
+                                                1,
+                                                "DEADLOCK_PRIORITY integer value must be between -10 and 10.",
+                                            ));
+                                        }
+                                        n as i8
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        match opt.value.trim().to_ascii_uppercase().as_str() {
+                            "LOW" => -5,
+                            "NORMAL" => 0,
+                            "HIGH" => 5,
+                            s => {
+                                let n = s.parse::<i64>().map_err(|_| {
+                                    SqlError::new(1018, 15, 1, "Invalid DEADLOCK_PRIORITY value.")
+                                })?;
+                                if !(-10..=10).contains(&n) {
+                                    return Err(SqlError::new(
+                                        1018,
+                                        15,
+                                        1,
+                                        "DEADLOCK_PRIORITY integer value must be between -10 and 10.",
+                                    ));
+                                }
+                                n as i8
+                            }
+                        }
+                    };
+                    self.deadlock_priority = prio;
+                    self.instance
+                        .lock_manager
+                        .set_session_priority(self.session_id, prio);
                 } else if opt.option.eq_ignore_ascii_case("TRANSACTION ISOLATION LEVEL") {
                     if let Some(lvl) = IsolationLevel::parse_tsql(&opt.value) {
                         self.isolation_level = lvl;
@@ -5911,6 +6045,7 @@ impl Session {
             max_recursion: None,
             query_hints: Default::default(),
         };
+        self.maybe_sync_dynamic_sys_views(&sel)?;
         let bound = bind_select(&sel, &self.conn, self)?;
         let mut stmt = self
             .conn
@@ -9099,6 +9234,32 @@ impl Session {
             return Ok(());
         }
 
+        // Enforce per-table SET IDENTITY_INSERT ON/OFF when an INSERT explicitly lists an IDENTITY column.
+        if !is_temp_or_var_obj(&ins.table)
+            && !ins.columns.is_empty()
+            && let Ok(tmeta) = self.resolve_user_table(&ins.table)
+            && let Some(id_col) = tmeta.columns.iter().find(|c| c.is_identity)
+            && ins.columns.iter().any(|c| c.eq_ignore_ascii_case(&id_col.name))
+        {
+            let canon_key = format!(
+                "{}.{}.{}",
+                self.current_db_lower,
+                tmeta.schema_name.to_ascii_lowercase(),
+                tmeta.table_name.to_ascii_lowercase()
+            );
+            if self.identity_insert_table.as_deref() != Some(canon_key.as_str()) {
+                return Err(SqlError::new(
+                    544,
+                    16,
+                    1,
+                    format!(
+                        "Cannot insert explicit value for identity column in table '{}' when IDENTITY_INSERT is set to OFF.",
+                        tmeta.table_name
+                    ),
+                ));
+            }
+        }
+
         // Handle explicit IDENTITY generation when:
         // - the IDENTITY column is not a single-column INTEGER PRIMARY KEY (SQLite won't auto-generate it), OR
         // - custom IDENTITY(seed, increment) != (1, 1)
@@ -9901,7 +10062,7 @@ impl SessionVarsView for Session {
                     0
                 }),
             )),
-            _ => None,
+            other => builtin_static_sys_var(other),
         }
     }
 
@@ -10193,6 +10354,7 @@ impl Drop for Session {
             .app_locks
             .release_all_for_owner(LockOwner::Session(self.session_id));
         self.instance.lock_manager.release_all(self.session_id);
+        self.instance.lock_manager.clear_session(self.session_id);
     }
 }
 
@@ -10280,11 +10442,15 @@ impl Session {
                 }
             }
             Expr::FunctionCall {
+                name,
                 args,
                 within_group,
                 over,
                 ..
             } => {
+                if name.table_name().eq_ignore_ascii_case("FORMATMESSAGE") {
+                    flags.msgs = true;
+                }
                 for arg in args {
                     if let pockettsql_parser::FunctionArg::Expr(e) = arg {
                         Self::collect_expr_sys_views(e, flags);
@@ -13739,7 +13905,7 @@ impl SessionVarsView for ScalarUdfVm<'_> {
             )),
             "TRANCOUNT" => Some((SqlType::Int, SqlValue::Int(0))),
             "FETCH_STATUS" => Some((SqlType::Int, SqlValue::Int(-1))),
-            _ => None,
+            other => builtin_static_sys_var(other),
         }
     }
 
@@ -15245,5 +15411,368 @@ fn sqlite_value_ref_to_fast_cell<'a>(
             Ok(FastCellRef::Owned(sqlite_value_to_sql_value(val, expected)?))
         }
         _ => Ok(FastCellRef::Owned(sqlite_value_to_sql_value(val, expected)?)),
+    }
+}
+
+fn builtin_static_sys_var(upper: &str) -> Option<(SqlType, SqlValue)> {
+    match upper {
+        "CONNECTIONS" => Some((SqlType::Int, SqlValue::Int(1))),
+        "MAX_CONNECTIONS" => Some((SqlType::Int, SqlValue::Int(32767))),
+        "LANGID" => Some((SqlType::SmallInt, SqlValue::SmallInt(0))),
+        "CPU_BUSY" => Some((SqlType::Int, SqlValue::Int(0))),
+        "IO_BUSY" => Some((SqlType::Int, SqlValue::Int(0))),
+        "IDLE" => Some((SqlType::Int, SqlValue::Int(0))),
+        "PACK_RECEIVED" => Some((SqlType::Int, SqlValue::Int(1))),
+        "PACK_SENT" => Some((SqlType::Int, SqlValue::Int(1))),
+        "PACKET_ERRORS" => Some((SqlType::Int, SqlValue::Int(0))),
+        "REMSERVER" => Some((SqlType::NVarChar(Some(128)), SqlValue::Null)),
+        "TIMETICKS" => Some((SqlType::Int, SqlValue::Int(31250))),
+        "TOTAL_ERRORS" => Some((SqlType::Int, SqlValue::Int(0))),
+        "TOTAL_READ" => Some((SqlType::Int, SqlValue::Int(0))),
+        "TOTAL_WRITE" => Some((SqlType::Int, SqlValue::Int(0))),
+        _ => None,
+    }
+}
+
+impl Session {
+    fn exec_dbcc(&mut self, stmt: &DbccStmt, outputs: &mut Vec<ExecOutput>) -> Result<(), SqlError> {
+        match stmt {
+            DbccStmt::FreeProcCache { no_infomsgs } => {
+                self.parse_cache.clear();
+                self.plan_cache.clear();
+                self.pdef_cache.clear();
+                self.fast_stmts.clear();
+                self.local_plan_l1.clear();
+                self.local_parse_cache.borrow_mut().1.clear();
+                if !*no_infomsgs {
+                    outputs.push(ExecOutput::Message(
+                        "DBCC execution completed. If DBCC printed error messages, contact your system administrator.".into(),
+                    ));
+                }
+                Ok(())
+            }
+            DbccStmt::DropCleanBuffers { no_infomsgs } => {
+                self.fast_stmts.clear();
+                self.conn.flush_prepared_statement_cache();
+                if !*no_infomsgs {
+                    outputs.push(ExecOutput::Message(
+                        "DBCC execution completed. If DBCC printed error messages, contact your system administrator.".into(),
+                    ));
+                }
+                Ok(())
+            }
+            DbccStmt::UserOptions => {
+                let iso_str = match self.isolation_level {
+                    IsolationLevel::ReadUncommitted => "read uncommitted",
+                    IsolationLevel::ReadCommitted => "read committed",
+                    IsolationLevel::ReadCommittedSnapshot => "read committed snapshot",
+                    IsolationLevel::RepeatableRead => "repeatable read",
+                    IsolationLevel::Serializable => "serializable",
+                    IsolationLevel::Snapshot => "snapshot",
+                };
+                let on_off = |b: bool| if b { "SET" } else { "OFF" };
+                let entries: Vec<(&str, String)> = vec![
+                    ("textsize", self.textsize.to_string()),
+                    ("language", self.language.clone()),
+                    ("dateformat", self.dateformat.clone()),
+                    ("datefirst", self.datefirst.to_string()),
+                    ("lock_timeout", self.lock_timeout_ms.to_string()),
+                    ("quoted_identifier", on_off(self.quoted_identifier).into()),
+                    ("arithabort", on_off(self.arithabort).into()),
+                    ("ansi_null_dflt_on", on_off(self.ansi_null_dflt_on).into()),
+                    ("ansi_warnings", on_off(self.ansi_warnings).into()),
+                    ("ansi_padding", on_off(self.ansi_padding).into()),
+                    ("ansi_nulls", on_off(self.ansi_nulls).into()),
+                    ("concat_null_yields_null", on_off(self.concat_null_yields_null).into()),
+                    ("isolation level", iso_str.into()),
+                    ("deadlock_priority", self.deadlock_priority.to_string()),
+                ];
+                let rows = entries
+                    .into_iter()
+                    .map(|(k, v)| vec![SqlValue::String(k.into()), SqlValue::String(v)])
+                    .collect();
+                outputs.push(ExecOutput::ResultSet(ResultSet {
+                    columns: vec![
+                        ColumnMeta::new("Set Option", SqlType::NVarChar(Some(64)), false, false),
+                        ColumnMeta::new("Value", SqlType::NVarChar(Some(128)), false, false),
+                    ],
+                    rows,
+                }));
+                Ok(())
+            }
+            DbccStmt::ShowStatistics {
+                table,
+                target,
+                option,
+            } => {
+                let tm = self.resolve_user_table(table)?;
+                let (row_count, updated_at): (i64, String) = self
+                    .conn
+                    .query_row(
+                        "SELECT row_count, updated_at FROM __sys_table_stats WHERE object_id = ?1 LIMIT 1",
+                        params![tm.object_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()
+                    .map_err(|e| self.map_sqlite_err(e))?
+                    .unwrap_or_else(|| {
+                        let cnt: i64 = self
+                            .conn
+                            .query_row(
+                                &format!("SELECT COUNT(*) FROM {}", sqlite_ident(&tm.physical_name)),
+                                [],
+                                |r| r.get(0),
+                            )
+                            .unwrap_or(0);
+                        (cnt, "1900-01-01 00:00:00".into())
+                    });
+                let mut col_lookup = target.clone();
+                if let Ok(Some(first_key_col)) = self.conn.query_row(
+                    r#"
+                    SELECT c.name
+                    FROM __sys_indexes i
+                    JOIN __sys_index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
+                    JOIN __sys_columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
+                    WHERE i.object_id = ?1 AND i.name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS
+                    ORDER BY ic.key_ordinal ASC LIMIT 1
+                    "#,
+                    params![tm.object_id, target],
+                    |r| r.get::<_, String>(0),
+                ).optional() {
+                    col_lookup = first_key_col;
+                }
+                let stat_row: Option<(String, i64, Option<String>)> = self
+                    .conn
+                    .query_row(
+                        "SELECT column_name, ndv, histogram_json FROM __sys_column_stats WHERE object_id = ?1 AND column_name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1",
+                        params![tm.object_id, col_lookup],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()
+                    .map_err(|e| self.map_sqlite_err(e))?;
+                let (stat_col, ndv, hist_json) = stat_row.unwrap_or_else(|| {
+                    (
+                        tm.columns
+                            .first()
+                            .map(|c| c.name.clone())
+                            .unwrap_or_else(|| col_lookup.clone()),
+                        row_count.max(1),
+                        None,
+                    )
+                });
+                let bounds: Vec<String> = hist_json
+                    .as_deref()
+                    .and_then(|j| serde_json::from_str::<Vec<serde_json::Value>>(j).ok())
+                    .map(|arr| {
+                        arr.into_iter()
+                            .map(|v| match v {
+                                serde_json::Value::String(s) => s,
+                                other => other.to_string(),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let density = if ndv > 0 { 1.0 / (ndv as f64) } else { 0.0 };
+                let opt_up = option.as_deref().unwrap_or("");
+                let show_header = opt_up.is_empty() || opt_up == "STAT_HEADER";
+                let show_density = opt_up.is_empty() || opt_up == "DENSITY_VECTOR";
+                let show_hist = opt_up.is_empty() || opt_up == "HISTOGRAM";
+
+                if show_header {
+                    outputs.push(ExecOutput::ResultSet(ResultSet {
+                        columns: vec![
+                            ColumnMeta::new("Name", SqlType::NVarChar(Some(128)), false, false),
+                            ColumnMeta::new("Updated", SqlType::NVarChar(Some(64)), true, false),
+                            ColumnMeta::new("Rows", SqlType::BigInt, false, false),
+                            ColumnMeta::new("Rows Sampled", SqlType::BigInt, false, false),
+                            ColumnMeta::new("Steps", SqlType::SmallInt, false, false),
+                            ColumnMeta::new("Density", SqlType::Real, false, false),
+                            ColumnMeta::new("Average key length", SqlType::Real, false, false),
+                            ColumnMeta::new("String Index", SqlType::VarChar(Some(10)), false, false),
+                            ColumnMeta::new("Filter Expression", SqlType::NVarChar(Some(4000)), true, false),
+                            ColumnMeta::new("Unfiltered Rows", SqlType::BigInt, false, false),
+                        ],
+                        rows: vec![vec![
+                            SqlValue::String(target.clone()),
+                            SqlValue::String(updated_at),
+                            SqlValue::BigInt(row_count),
+                            SqlValue::BigInt(row_count),
+                            SqlValue::SmallInt(bounds.len().max(1) as i16),
+                            SqlValue::Real(density as f32),
+                            SqlValue::Real(8.0),
+                            SqlValue::String("NO".into()),
+                            SqlValue::Null,
+                            SqlValue::BigInt(row_count),
+                        ]],
+                    }));
+                }
+                if show_density {
+                    outputs.push(ExecOutput::ResultSet(ResultSet {
+                        columns: vec![
+                            ColumnMeta::new("All density", SqlType::Real, false, false),
+                            ColumnMeta::new("Average Length", SqlType::Real, false, false),
+                            ColumnMeta::new("Columns", SqlType::NVarChar(Some(128)), false, false),
+                        ],
+                        rows: vec![vec![
+                            SqlValue::Real(density as f32),
+                            SqlValue::Real(8.0),
+                            SqlValue::String(stat_col),
+                        ]],
+                    }));
+                }
+                if show_hist {
+                    let steps = if bounds.is_empty() {
+                        vec![vec![
+                            SqlValue::String("0".into()),
+                            SqlValue::Real(0.0),
+                            SqlValue::Real(row_count.max(0) as f32),
+                            SqlValue::BigInt(ndv.max(0)),
+                            SqlValue::Real(1.0),
+                        ]]
+                    } else {
+                        let per_step = (row_count as f32 / bounds.len() as f32).max(1.0);
+                        bounds
+                            .into_iter()
+                            .map(|b| {
+                                vec![
+                                    SqlValue::String(b),
+                                    SqlValue::Real(0.0),
+                                    SqlValue::Real(per_step),
+                                    SqlValue::BigInt(1),
+                                    SqlValue::Real(per_step),
+                                ]
+                            })
+                            .collect()
+                    };
+                    outputs.push(ExecOutput::ResultSet(ResultSet {
+                        columns: vec![
+                            ColumnMeta::new("RANGE_HI_KEY", SqlType::NVarChar(Some(256)), true, false),
+                            ColumnMeta::new("RANGE_ROWS", SqlType::Real, false, false),
+                            ColumnMeta::new("EQ_ROWS", SqlType::Real, false, false),
+                            ColumnMeta::new("DISTINCT_RANGE_ROWS", SqlType::BigInt, false, false),
+                            ColumnMeta::new("AVG_RANGE_ROWS", SqlType::Real, false, false),
+                        ],
+                        rows: steps,
+                    }));
+                }
+                Ok(())
+            }
+            DbccStmt::OpenTran {
+                database,
+                table_results,
+                no_infomsgs,
+            } => {
+                let db = database.clone().unwrap_or_else(|| self.current_db());
+                if *table_results {
+                    let rows = if self.trancount > 0 {
+                        vec![vec![
+                            SqlValue::String("OLDACT_SPID".into()),
+                            SqlValue::String(self.session_id.to_string()),
+                        ]]
+                    } else {
+                        Vec::new()
+                    };
+                    outputs.push(ExecOutput::ResultSet(ResultSet {
+                        columns: vec![
+                            ColumnMeta::new("TransactionDescriptor", SqlType::NVarChar(Some(64)), false, false),
+                            ColumnMeta::new("TransactionInformation", SqlType::NVarChar(Some(128)), false, false),
+                        ],
+                        rows,
+                    }));
+                } else if !*no_infomsgs {
+                    if self.trancount > 0 {
+                        outputs.push(ExecOutput::Message(format!(
+                            "Transaction information for database '{db}'.\nOldest active transaction:\n    SPID (server process ID): {}",
+                            self.session_id
+                        )));
+                    } else {
+                        outputs.push(ExecOutput::Message(format!(
+                            "No active open transactions for database '{db}'."
+                        )));
+                    }
+                }
+                Ok(())
+            }
+            DbccStmt::InputBuffer { spid } => {
+                let info = if *spid == self.session_id as i64 || *spid <= 0 {
+                    self.last_input_sql.clone()
+                } else {
+                    String::new()
+                };
+                outputs.push(ExecOutput::ResultSet(ResultSet {
+                    columns: vec![
+                        ColumnMeta::new("EventType", SqlType::NVarChar(Some(30)), true, false),
+                        ColumnMeta::new("Parameters", SqlType::SmallInt, true, false),
+                        ColumnMeta::new("EventInfo", SqlType::NVarChar(Some(4000)), true, false),
+                    ],
+                    rows: vec![vec![
+                        SqlValue::String("Language Event".into()),
+                        SqlValue::SmallInt(0),
+                        SqlValue::String(info),
+                    ]],
+                }));
+                Ok(())
+            }
+            DbccStmt::ShrinkDatabase { database, .. } => {
+                let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+                let db_id: i32 = self
+                    .instance
+                    .list_databases()?
+                    .into_iter()
+                    .find(|(_, n, _, _)| n.eq_ignore_ascii_case(database))
+                    .map(|(id, ..)| id as i32)
+                    .unwrap_or(1);
+                let page_count: i32 = self
+                    .conn
+                    .query_row("PRAGMA page_count", [], |r| r.get(0))
+                    .unwrap_or(1);
+                outputs.push(ExecOutput::ResultSet(ResultSet {
+                    columns: vec![
+                        ColumnMeta::new("DbId", SqlType::Int, true, false),
+                        ColumnMeta::new("FileId", SqlType::Int, true, false),
+                        ColumnMeta::new("CurrentSize", SqlType::Int, true, false),
+                        ColumnMeta::new("MinimumSize", SqlType::Int, true, false),
+                        ColumnMeta::new("UsedPages", SqlType::Int, true, false),
+                        ColumnMeta::new("EstimatedPages", SqlType::Int, true, false),
+                    ],
+                    rows: vec![vec![
+                        SqlValue::Int(db_id),
+                        SqlValue::Int(1),
+                        SqlValue::Int(page_count),
+                        SqlValue::Int(1),
+                        SqlValue::Int(page_count),
+                        SqlValue::Int(page_count),
+                    ]],
+                }));
+                Ok(())
+            }
+            DbccStmt::ShrinkFile { file, .. } => {
+                let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+                let page_count: i32 = self
+                    .conn
+                    .query_row("PRAGMA page_count", [], |r| r.get(0))
+                    .unwrap_or(1);
+                let file_id = file.trim().parse::<i32>().unwrap_or(1);
+                outputs.push(ExecOutput::ResultSet(ResultSet {
+                    columns: vec![
+                        ColumnMeta::new("DbId", SqlType::Int, true, false),
+                        ColumnMeta::new("FileId", SqlType::Int, true, false),
+                        ColumnMeta::new("CurrentSize", SqlType::Int, true, false),
+                        ColumnMeta::new("MinimumSize", SqlType::Int, true, false),
+                        ColumnMeta::new("UsedPages", SqlType::Int, true, false),
+                        ColumnMeta::new("EstimatedPages", SqlType::Int, true, false),
+                    ],
+                    rows: vec![vec![
+                        SqlValue::Int(1),
+                        SqlValue::Int(file_id),
+                        SqlValue::Int(page_count),
+                        SqlValue::Int(1),
+                        SqlValue::Int(page_count),
+                        SqlValue::Int(page_count),
+                    ]],
+                }));
+                Ok(())
+            }
+        }
     }
 }

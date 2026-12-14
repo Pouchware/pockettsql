@@ -206,6 +206,7 @@ pub struct Session {
     error_origin_proc: Option<String>,
     last_catch_procedure: Option<String>,
     active_trigger_stack: Vec<(i64, bool)>,
+    ownership_chain_schema: Option<String>,
     synced_db_catalog_ver: u64,
 }
 
@@ -382,6 +383,7 @@ impl Session {
             error_origin_proc: None,
             last_catch_procedure: None,
             active_trigger_stack: Vec::new(),
+            ownership_chain_schema: None,
             synced_db_catalog_ver,
         };
         sess.attach_scalar_udf_hook();
@@ -443,6 +445,8 @@ impl Session {
 
     fn invalidate_db_schema(&mut self) {
         self.conn.flush_prepared_statement_cache();
+        self.pdef_cache.clear();
+        self.local_parse_cache.borrow_mut().1.clear();
         if self.trancount == 0 {
             let cur_db = self.current_db();
             self.instance.bump_db_schema_version(&cur_db);
@@ -453,6 +457,122 @@ impl Session {
             let cur_ver = self.db_schema_ver.load(Ordering::Acquire);
             self.catalog_cache.borrow_mut().clear(cur_ver);
         }
+    }
+
+    fn begin_constraint_guard(
+        &mut self,
+        target_oid: Option<i64>,
+        is_delete: bool,
+    ) -> Result<Option<(bool, bool, bool)>, SqlError> {
+        let Some(oid) = target_oid else {
+            return Ok(None);
+        };
+        let dis_ck: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM __sys_check_constraints WHERE parent_object_id = ?1 AND is_disabled = 1)",
+                params![oid],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        let dis_fk: bool = if is_delete {
+            self.conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM __sys_fks WHERE referenced_object_id = ?1 AND is_disabled = 1)",
+                    params![oid],
+                    |r| r.get(0),
+                )
+                .unwrap_or(false)
+        } else {
+            self.conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM __sys_fks WHERE parent_object_id = ?1 AND is_disabled = 1)",
+                    params![oid],
+                    |r| r.get(0),
+                )
+                .unwrap_or(false)
+        };
+        if !dis_ck && !dis_fk {
+            return Ok(None);
+        }
+        let has_enabled: bool = !is_delete
+            && (self
+                .conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM __sys_check_constraints WHERE parent_object_id = ?1 AND is_disabled = 0)",
+                    params![oid],
+                    |r| r.get(0),
+                )
+                .unwrap_or(false)
+                || self
+                    .conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM __sys_fks WHERE parent_object_id = ?1 AND is_disabled = 0)",
+                        params![oid],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(false));
+        let toggled_fk = dis_fk && !self.tx_sqlite_active;
+        if toggled_fk {
+            let _ = self.conn.execute_batch("PRAGMA foreign_keys = OFF;");
+        }
+        if dis_ck {
+            let _ = self.conn.execute_batch("PRAGMA ignore_check_constraints = ON;");
+        }
+        if self.trancount > 0
+            && !self.tx_sqlite_active
+            && let Err(e) = self.materialize_tx_to_sqlite()
+        {
+            if dis_ck {
+                let _ = self.conn.execute_batch("PRAGMA ignore_check_constraints = OFF;");
+            }
+            if toggled_fk && !self.tx_sqlite_active {
+                let _ = self.conn.execute_batch("PRAGMA foreign_keys = ON;");
+            }
+            return Err(e);
+        }
+        let _ = self.conn.execute_batch("SAVEPOINT __pockettsql_ck;");
+        Ok(Some((dis_ck, toggled_fk, has_enabled)))
+    }
+
+    fn finish_constraint_guard(
+        &self,
+        target_meta: Option<&TableMeta>,
+        guard: Option<(bool, bool, bool)>,
+        res: Result<(), SqlError>,
+    ) -> Result<(), SqlError> {
+        let Some((dis_ck, toggled_fk, validate_enabled)) = guard else {
+            return res;
+        };
+        if dis_ck {
+            let _ = self.conn.execute_batch("PRAGMA ignore_check_constraints = OFF;");
+        }
+        let final_res = match res {
+            Ok(()) => {
+                if validate_enabled && let Some(tm) = target_meta {
+                    pockettsql_binder::validate_table_constraints_in_conn(
+                        &self.conn,
+                        tm,
+                        None,
+                        true,
+                    )
+                } else {
+                    Ok(())
+                }
+            }
+            Err(e) => Err(e),
+        };
+        if final_res.is_err() {
+            let _ = self.conn.execute_batch(
+                "ROLLBACK TO SAVEPOINT __pockettsql_ck; RELEASE SAVEPOINT __pockettsql_ck;",
+            );
+        } else {
+            let _ = self.conn.execute_batch("RELEASE SAVEPOINT __pockettsql_ck;");
+        }
+        if !self.tx_sqlite_active && toggled_fk {
+            let _ = self.conn.execute_batch("PRAGMA foreign_keys = ON;");
+        }
+        final_res
     }
 
     fn refresh_db_schema_handle(&mut self, db_name: &str) {
@@ -635,6 +755,7 @@ impl Session {
         self.error_origin_proc = None;
         self.last_catch_procedure = None;
         self.active_trigger_stack.clear();
+        self.ownership_chain_schema = None;
         self.runtime.write().trigger_stack.clear();
         self.sync_runtime_set_options();
 
@@ -1018,6 +1139,7 @@ impl Session {
                 retry_busy_cancellable(&self.cancel_flag, || self.conn.execute_batch("COMMIT"))
                     .map_err(|e| self.map_sqlite_err(e))?;
                 self.tx_sqlite_active = false;
+                let _ = self.conn.execute_batch("PRAGMA foreign_keys = ON;");
             }
             if self.tx_has_writes || !self.tx_touched_rows.is_empty() {
                 let db_now = self.current_db();
@@ -1102,6 +1224,7 @@ impl Session {
             let tv_snap = self.snapshot_table_vars();
             let _ = self.conn.execute_batch("ROLLBACK");
             self.tx_sqlite_active = false;
+            let _ = self.conn.execute_batch("PRAGMA foreign_keys = ON;");
             self.restore_table_vars(tv_snap);
             self.prune_rolled_back_temp_tables();
         }
@@ -1722,12 +1845,13 @@ impl Session {
                         ));
                     };
                     let db_now = self.current_db();
-                    crate::security::check_object_permission(
+                    crate::security::check_object_permission_with_chain(
                         &self.conn,
                         &db_now,
                         self.current_user_name(),
                         m.object_id,
                         "EXECUTE",
+                        self.ownership_chain_schema.as_deref(),
                     )?;
                     self.run_user_procedure(&m.definition, &call.params, &mut outputs)?;
                 }
@@ -1826,24 +1950,29 @@ impl Session {
         stmt: &Stmt,
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<FlowSignal, SqlError> {
-        let res = self.exec_stmt_inner(stmt, outputs);
-        if res.is_ok() && stmt_is_ddl_like(stmt) {
-            let is_local_temp = match stmt {
-                Stmt::CreateTable(ct) => {
-                    ct.name.parts.len() == 1
-                        && ct.name.table_name().starts_with('#')
-                        && !ct.name.table_name().starts_with("##")
-                }
-                Stmt::DropTable { name, .. } => {
-                    name.parts.len() == 1
-                        && name.table_name().starts_with('#')
-                        && !name.table_name().starts_with("##")
-                }
-                _ => false,
-            };
-            if !is_local_temp {
-                self.invalidate_db_schema();
+        let is_local_temp = match stmt {
+            Stmt::CreateTable(ct) => {
+                ct.name.parts.len() == 1
+                    && ct.name.table_name().starts_with('#')
+                    && !ct.name.table_name().starts_with("##")
             }
+            Stmt::DropTable { name, .. } => {
+                name.parts.len() == 1
+                    && name.table_name().starts_with('#')
+                    && !name.table_name().starts_with("##")
+            }
+            _ => false,
+        };
+        if is_object_ddl_stmt(stmt) && !is_local_temp {
+            crate::security::check_ddl_permission(
+                &self.conn,
+                &self.current_db(),
+                self.current_user_name(),
+            )?;
+        }
+        let res = self.exec_stmt_inner(stmt, outputs);
+        if res.is_ok() && stmt_is_ddl_like(stmt) && !is_local_temp {
+            self.invalidate_db_schema();
         }
         res
     }
@@ -2086,18 +2215,21 @@ impl Session {
                     return self.emit_showplan(&bound.sql, outputs);
                 }
                 let mut target_oid = None;
+                let mut target_meta_opt = None;
                 if !is_temp_or_var_obj(&ins.table) {
                     let s = ins.table.schema_name().unwrap_or("dbo");
                     if let Some(tm) = self.find_table_cached(s, ins.table.table_name())? {
                         target_oid = Some(tm.object_id);
                         let db_now = self.current_db();
-                        crate::security::check_object_permission(
+                        crate::security::check_object_permission_with_chain(
                             &self.conn,
                             &db_now,
                             self.current_user_name(),
                             tm.object_id,
                             "INSERT",
+                            self.ownership_chain_schema.as_deref(),
                         )?;
+                        target_meta_opt = Some(tm);
                     }
                 }
                 if let pockettsql_parser::InsertSource::Select(sel) = &ins.source {
@@ -2107,7 +2239,9 @@ impl Session {
                 let prev_oid = self.current_dml_target_oid;
                 self.current_dml_verb = "INSERT";
                 self.current_dml_target_oid = target_oid;
-                let res = self.exec_insert_with_triggers(ins, outputs);
+                let ck_guard = self.begin_constraint_guard(target_oid, false)?;
+                let mut res = self.exec_insert_with_triggers(ins, outputs);
+                res = self.finish_constraint_guard(target_meta_opt.as_ref(), ck_guard, res);
                 self.current_dml_verb = prev_verb;
                 self.current_dml_target_oid = prev_oid;
                 res?;
@@ -2140,25 +2274,30 @@ impl Session {
                     return self.emit_showplan(&bound.sql, outputs);
                 }
                 let mut target_oid = None;
+                let mut target_meta_opt = None;
                 if !is_temp_or_var_obj(&upd.target) {
                     let s = upd.target.schema_name().unwrap_or("dbo");
                     if let Some(tm) = self.find_table_cached(s, upd.target.table_name())? {
                         target_oid = Some(tm.object_id);
                         let db_now = self.current_db();
-                        crate::security::check_object_permission(
+                        crate::security::check_object_permission_with_chain(
                             &self.conn,
                             &db_now,
                             self.current_user_name(),
                             tm.object_id,
                             "UPDATE",
+                            self.ownership_chain_schema.as_deref(),
                         )?;
+                        target_meta_opt = Some(tm);
                     }
                 }
                 let prev_verb = self.current_dml_verb;
                 let prev_oid = self.current_dml_target_oid;
                 self.current_dml_verb = "UPDATE";
                 self.current_dml_target_oid = target_oid;
-                let res = self.exec_update_with_triggers(upd, outputs);
+                let ck_guard = self.begin_constraint_guard(target_oid, false)?;
+                let mut res = self.exec_update_with_triggers(upd, outputs);
+                res = self.finish_constraint_guard(target_meta_opt.as_ref(), ck_guard, res);
                 self.current_dml_verb = prev_verb;
                 self.current_dml_target_oid = prev_oid;
                 res?;
@@ -2189,12 +2328,13 @@ impl Session {
                     if let Some(tm) = self.find_table_cached(s, del.target.table_name())? {
                         target_oid = Some(tm.object_id);
                         let db_now = self.current_db();
-                        crate::security::check_object_permission(
+                        crate::security::check_object_permission_with_chain(
                             &self.conn,
                             &db_now,
                             self.current_user_name(),
                             tm.object_id,
                             "DELETE",
+                            self.ownership_chain_schema.as_deref(),
                         )?;
                     }
                 }
@@ -2202,7 +2342,9 @@ impl Session {
                 let prev_oid = self.current_dml_target_oid;
                 self.current_dml_verb = "DELETE";
                 self.current_dml_target_oid = target_oid;
-                let res = self.exec_delete_with_triggers(del, outputs);
+                let ck_guard = self.begin_constraint_guard(target_oid, true)?;
+                let mut res = self.exec_delete_with_triggers(del, outputs);
+                res = self.finish_constraint_guard(None, ck_guard, res);
                 self.current_dml_verb = prev_verb;
                 self.current_dml_target_oid = prev_oid;
                 res?;
@@ -3413,6 +3555,109 @@ impl Session {
                     count: 0,
                     is_select: false,
                 });
+                Ok(FlowSignal::None)
+            }
+            Stmt::CreatePartitionFunction {
+                name,
+                input_type,
+                range_right,
+                values,
+            } => {
+                let mut evals: Vec<(Option<f64>, String)> = Vec::with_capacity(values.len());
+                for ve in values {
+                    let v = self.eval_expr_typed(ve, Some(input_type))?;
+                    let num = match &v {
+                        SqlValue::TinyInt(u) => Some(*u as f64),
+                        SqlValue::SmallInt(s) => Some(*s as f64),
+                        SqlValue::Int(i) => Some(*i as f64),
+                        SqlValue::BigInt(b) => Some(*b as f64),
+                        SqlValue::Real(f) => Some(*f as f64),
+                        SqlValue::Float(f) => Some(*f),
+                        SqlValue::Decimal(d) => d.to_string().parse::<f64>().ok(),
+                        _ => None,
+                    };
+                    evals.push((num, v.to_display_string()));
+                }
+                evals.sort_by(|a, b| match (a.0, b.0) {
+                    (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal),
+                    _ => a.1.cmp(&b.1),
+                });
+                let fanout = (evals.len() + 1) as i32;
+                let right_flag = i32::from(*range_right);
+                self.conn
+                    .execute(
+                        "INSERT INTO __sys_partition_functions (name, type_name, boundary_value_on_right, fanout) VALUES (?1, ?2, ?3, ?4)",
+                        params![name, input_type.sql_server_name(), right_flag, fanout],
+                    )
+                    .map_err(|e| self.map_sqlite_err(e))?;
+                let fid = self.conn.last_insert_rowid();
+                for (idx, (num, txt)) in evals.into_iter().enumerate() {
+                    self.conn
+                        .execute(
+                            "INSERT INTO __sys_partition_range_values (function_id, boundary_id, value_num, value_text) VALUES (?1, ?2, ?3, ?4)",
+                            params![fid, (idx + 1) as i32, num, txt],
+                        )
+                        .map_err(|e| self.map_sqlite_err(e))?;
+                }
+                Ok(FlowSignal::None)
+            }
+            Stmt::DropPartitionFunction { name } => {
+                let fid_opt: Option<i64> = self
+                    .conn
+                    .query_row(
+                        "SELECT function_id FROM __sys_partition_functions WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1",
+                        params![name],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| self.map_sqlite_err(e))?;
+                if let Some(fid) = fid_opt {
+                    self.conn
+                        .execute(
+                            "DELETE FROM __sys_partition_range_values WHERE function_id = ?1",
+                            params![fid],
+                        )
+                        .map_err(|e| self.map_sqlite_err(e))?;
+                    self.conn
+                        .execute(
+                            "DELETE FROM __sys_partition_functions WHERE function_id = ?1",
+                            params![fid],
+                        )
+                        .map_err(|e| self.map_sqlite_err(e))?;
+                }
+                Ok(FlowSignal::None)
+            }
+            Stmt::CreatePartitionScheme {
+                name,
+                function_name,
+                filegroups,
+            } => {
+                let fid: i64 = self
+                    .conn
+                    .query_row(
+                        "SELECT function_id FROM __sys_partition_functions WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1",
+                        params![function_name],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| self.map_sqlite_err(e))?
+                    .ok_or_else(|| SqlError::invalid_object(function_name))?;
+                let fg_json = serde_json::to_string(filegroups).unwrap_or_else(|_| "[]".into());
+                self.conn
+                    .execute(
+                        "INSERT INTO __sys_partition_schemes (name, function_id, filegroups_json) VALUES (?1, ?2, ?3)",
+                        params![name, fid, fg_json],
+                    )
+                    .map_err(|e| self.map_sqlite_err(e))?;
+                Ok(FlowSignal::None)
+            }
+            Stmt::DropPartitionScheme { name } => {
+                self.conn
+                    .execute(
+                        "DELETE FROM __sys_partition_schemes WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                        params![name],
+                    )
+                    .map_err(|e| self.map_sqlite_err(e))?;
                 Ok(FlowSignal::None)
             }
             Stmt::TruncateTable { name } => {
@@ -4668,6 +4913,7 @@ impl Session {
 
         let db_at_start = self.current_db();
         let saved_vars = std::mem::replace(&mut self.vars, child_vars);
+        let saved_chain = self.ownership_chain_schema.take();
         let mut last_res = Ok(FlowSignal::None);
         for b in batches.iter() {
             self.hoist_declares(&b.statements);
@@ -4676,6 +4922,7 @@ impl Session {
                 break;
             }
         }
+        self.ownership_chain_schema = saved_chain;
         let final_child_vars = std::mem::replace(&mut self.vars, saved_vars);
 
         last_res?;
@@ -7007,7 +7254,10 @@ impl Session {
         self.hoist_declares(&cp.body);
         self.nestlevel += 1;
         self.proc_stack.push(cp.name.table_name().to_string());
+        let proc_schema = cp.name.schema_name().unwrap_or("dbo").to_string();
+        let prev_chain = self.ownership_chain_schema.replace(proc_schema);
         let exec_res = self.exec_stmt_list(&cp.body, outputs);
+        self.ownership_chain_schema = prev_chain;
         if exec_res.is_err() && self.error_origin_proc.is_none() {
             self.error_origin_proc = self.proc_stack.last().cloned();
         }
@@ -7979,7 +8229,14 @@ impl Session {
                 }
                 if let Some(tm) = find_table(&self.conn, schema, name.table_name())? {
                     let db_now = self.current_db();
-                    crate::security::check_object_permission(&self.conn, &db_now, user, tm.object_id, "SELECT")?;
+                    crate::security::check_object_permission_with_chain(
+                        &self.conn,
+                        &db_now,
+                        user,
+                        tm.object_id,
+                        "SELECT",
+                        self.ownership_chain_schema.as_deref(),
+                    )?;
                 }
                 Ok(())
             }
@@ -9112,6 +9369,9 @@ impl Session {
 fn factor_has_4part_table(tf: &TableFactor) -> bool {
     match tf {
         TableFactor::Table { name, .. } => name.parts.len() == 4,
+        TableFactor::TableFunction { name, .. } => {
+            name.parts.len() == 1 && name.table_name().eq_ignore_ascii_case("OPENQUERY")
+        }
         TableFactor::Derived { query, .. } => select_has_4part_table(query),
         _ => false,
     }
@@ -10049,6 +10309,86 @@ impl Session {
                 ))
             }
             TableFactor::TableFunction { name, args, alias, .. } => {
+                if name.parts.len() == 1 && name.table_name().eq_ignore_ascii_case("OPENQUERY") {
+                    let server = match args.first() {
+                        Some(Expr::Ident(s))
+                        | Some(Expr::QuotedIdent(s))
+                        | Some(Expr::String { value: s, .. }) => s.clone(),
+                        _ => {
+                            return Err(SqlError::syntax(
+                                "OPENQUERY requires a linked server name as first argument.",
+                                1,
+                            ));
+                        }
+                    };
+                    let remote_sql = match args.get(1) {
+                        Some(q_expr) => self.eval_expr_typed(q_expr, None)?.to_display_string(),
+                        None => {
+                            return Err(SqlError::syntax(
+                                "OPENQUERY requires a query string as second argument.",
+                                1,
+                            ));
+                        }
+                    };
+                    let cfg = self.instance.get_linked_server(&server)?.ok_or_else(|| {
+                        SqlError::new(
+                            7202,
+                            11,
+                            2,
+                            format!("Could not find server '{server}' in sys.servers."),
+                        )
+                    })?;
+                    let client = self.instance.linked_server_client().ok_or_else(|| {
+                        SqlError::internal("No LinkedServerClient configured on server instance.")
+                    })?;
+                    let rs = client.execute_query(&cfg, &remote_sql)?;
+                    let col_defs: Vec<ColumnDef> = rs
+                        .columns
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, c)| ColumnDef {
+                            name: if c.name.is_empty() {
+                                format!("col_{}", idx + 1)
+                            } else {
+                                c.name.clone()
+                            },
+                            sql_type: c.sql_type.clone(),
+                            nullable: Some(c.nullable),
+                            identity: None,
+                            default: None,
+                            is_primary_key: false,
+                            is_unique: false,
+                            references: None,
+                            fk_constraint_name: None,
+                            collation: None,
+                            computed_expr: None,
+                            persisted: false,
+                            check_expr: None,
+                            check_constraint_name: None,
+                            is_row_start: false,
+                            is_row_end: false,
+                            masking_function: None,
+                            encrypted_with: None,
+                        })
+                        .collect();
+                    self.temp_counter += 1;
+                    let tmp_name = format!("#__openquery_{}", self.temp_counter);
+                    let meta = self.create_temp_table(&tmp_name, &col_defs, &[], false)?;
+                    let cnames: Vec<String> = col_defs.iter().map(|c| c.name.clone()).collect();
+                    if !rs.rows.is_empty() {
+                        self.insert_rows_into_physical(&meta.physical_name, &cnames, &rs.rows)?;
+                    }
+                    temps.push(tmp_name.clone());
+                    return Ok((
+                        TableFactor::Table {
+                            name: ObjectName::single(tmp_name),
+                            system_time: None,
+                            hints: Vec::new(),
+                            alias: alias.clone().or_else(|| Some("openquery".into())),
+                        },
+                        true,
+                    ));
+                }
                 let schema = name.schema_name().unwrap_or("dbo");
                 let tbl = name.table_name();
                 let m_opt = find_module(&self.conn, schema, tbl, Some("TF"))?.or_else(|| {
@@ -11956,6 +12296,32 @@ fn expr_has_subquery(expr: &Expr) -> bool {
         }
         _ => false,
     }
+}
+
+fn is_object_ddl_stmt(stmt: &Stmt) -> bool {
+    matches!(
+        stmt,
+        Stmt::CreateSchema { .. }
+            | Stmt::DropSchema { .. }
+            | Stmt::CreateTable(_)
+            | Stmt::AlterTable(_)
+            | Stmt::DropTable { .. }
+            | Stmt::CreateIndex(_)
+            | Stmt::DropIndex { .. }
+            | Stmt::CreateView(_)
+            | Stmt::DropView { .. }
+            | Stmt::CreateProcedure(_)
+            | Stmt::DropProcedure { .. }
+            | Stmt::CreateFunction(_)
+            | Stmt::DropFunction { .. }
+            | Stmt::CreateTrigger(_)
+            | Stmt::DropTrigger { .. }
+            | Stmt::TruncateTable { .. }
+            | Stmt::CreatePartitionFunction { .. }
+            | Stmt::DropPartitionFunction { .. }
+            | Stmt::CreatePartitionScheme { .. }
+            | Stmt::DropPartitionScheme { .. }
+    )
 }
 
 fn stmt_starts_implicit_tx(stmt: &Stmt) -> bool {

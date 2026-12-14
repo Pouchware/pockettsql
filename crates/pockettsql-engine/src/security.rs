@@ -344,12 +344,13 @@ pub(crate) fn has_unmask_permission(conn: &Connection, user: &str) -> bool {
     granted
 }
 
-pub(crate) fn check_object_permission(
+pub(crate) fn check_object_permission_with_chain(
     conn: &Connection,
     db_name: &str,
     user: &str,
     object_id: i64,
     perm: &str,
+    ownership_chain_schema: Option<&str>,
 ) -> Result<(), SqlError> {
     if user.eq_ignore_ascii_case("dbo") || user.eq_ignore_ascii_case("sa") {
         return Ok(());
@@ -366,12 +367,32 @@ pub(crate) fn check_object_permission(
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .unwrap_or_else(|_| ("dbo".to_string(), object_id.to_string()));
+    if ownership_chain_schema.is_some_and(|cs| cs.eq_ignore_ascii_case(&schema_name)) {
+        return Ok(());
+    }
     let principals = collect_principal_and_roles(conn, user);
     if principals
         .iter()
         .any(|(_, name)| name.eq_ignore_ascii_case("db_owner"))
     {
         return Ok(());
+    }
+
+    let perm_up = perm.to_ascii_uppercase();
+    let is_fixed_denied = principals.iter().any(|(_, role)| {
+        (role.eq_ignore_ascii_case("db_denydatareader") && perm_up == "SELECT")
+            || (role.eq_ignore_ascii_case("db_denydatawriter")
+                && matches!(perm_up.as_str(), "INSERT" | "UPDATE" | "DELETE"))
+    });
+    if is_fixed_denied {
+        return Err(SqlError::new(
+            229,
+            14,
+            5,
+            format!(
+                "The {perm_up} permission was denied on the object '{obj_name}', database '{db_name}', schema '{schema_name}'."
+            ),
+        ));
     }
 
     let mut granted = false;
@@ -407,7 +428,6 @@ pub(crate) fn check_object_permission(
         return Ok(());
     }
 
-    let perm_up = perm.to_ascii_uppercase();
     let is_fixed_covered = principals.iter().any(|(_, role)| {
         (role.eq_ignore_ascii_case("db_datareader") && perm_up == "SELECT")
             || (role.eq_ignore_ascii_case("db_datawriter")
@@ -424,5 +444,39 @@ pub(crate) fn check_object_permission(
         format!(
             "The {perm_up} permission was denied on the object '{obj_name}', database '{db_name}', schema '{schema_name}'."
         ),
+    ))
+}
+
+pub(crate) fn check_ddl_permission(
+    conn: &Connection,
+    db_name: &str,
+    user: &str,
+) -> Result<(), SqlError> {
+    if user.eq_ignore_ascii_case("dbo") || user.eq_ignore_ascii_case("sa") {
+        return Ok(());
+    }
+    let principals = collect_principal_and_roles(conn, user);
+    if principals.iter().any(|(_, role)| {
+        role.eq_ignore_ascii_case("db_owner") || role.eq_ignore_ascii_case("db_ddladmin")
+    }) {
+        return Ok(());
+    }
+    for (pid, _) in &principals {
+        let has_perm: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM __sys_permissions WHERE grantee_principal_id = ?1 AND state = 'G' AND major_id = 0 AND permission_name IN ('CONTROL', 'CREATE TABLE', 'CREATE VIEW', 'CREATE PROCEDURE', 'CREATE FUNCTION', 'ALTER'))",
+                params![pid],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if has_perm {
+            return Ok(());
+        }
+    }
+    Err(SqlError::new(
+        262,
+        14,
+        1,
+        format!("CREATE/ALTER/DROP permission denied in database '{db_name}'."),
     ))
 }

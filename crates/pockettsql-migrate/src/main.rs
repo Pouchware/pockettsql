@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use pockettsql_migrate::{BacpacMigrateOptions, LiveMigrateOptions, migrate_bacpac, migrate_live};
-use pockettsql_tds::TdsEncryptMode;
+use pockettsql_tds::{TdsClient, TdsClientConfig, TdsEncryptMode};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -134,6 +134,21 @@ enum Command {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
+
+    /// Assess T-SQL script (.sql) or DacFx (.bacpac) compatibility for pockettsql (Babelfish Compass equivalent).
+    Assess {
+        /// Path to an input .sql script or .bacpac package.
+        #[arg(long)]
+        input: Option<PathBuf>,
+
+        /// Optional live SQL Server URL to assess its modules/tables.
+        #[arg(long)]
+        source: Option<String>,
+
+        /// Output format: text or json.
+        #[arg(long, default_value = "text")]
+        format: String,
+    },
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -222,6 +237,55 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 std::io::Error::other(format!("BACPAC import failed [{}]: {}", e.number, e.message))
             })?;
             print_report(&rep, json);
+        }
+        Command::Assess {
+            input,
+            source,
+            format,
+        } => {
+            let report = if let Some(path) = input {
+                pockettsql_migrate::assess_file(&path).map_err(std::io::Error::other)?
+            } else if let Some(src) = source {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                let cfg = TdsClientConfig::parse(&src)
+                    .map_err(|e| std::io::Error::other(e.message))?;
+                let combined_sql = rt
+                    .block_on(async move {
+                        let mut client = TdsClient::connect(cfg.clone()).await?;
+                        let mut dbs = pockettsql_migrate::list_user_databases(&mut client).await?;
+                        if dbs.is_empty() && !cfg.database.eq_ignore_ascii_case("master") {
+                            dbs.push(cfg.database.clone());
+                        }
+                        let mut sql_buf = String::new();
+                        for db_name in &dbs {
+                            let ext = pockettsql_migrate::extract_live_database(&mut client, db_name)
+                                .await?;
+                            for t in &ext.tables {
+                                sql_buf.push_str(&pockettsql_migrate::ddl_emit::emit_create_table(t));
+                                sql_buf.push_str("\nGO\n");
+                            }
+                            for m in &ext.modules {
+                                sql_buf.push_str(&m.definition);
+                                sql_buf.push_str("\nGO\n");
+                            }
+                        }
+                        Ok::<String, pockettsql_types::SqlError>(sql_buf)
+                    })
+                    .map_err(|e| std::io::Error::other(e.message))?;
+                pockettsql_migrate::assess_sql_text(&src, &combined_sql)
+            } else {
+                return Err(std::io::Error::other(
+                    "pockettsql-migrate assess requires --input <path> or --source <tds_url>",
+                )
+                .into());
+            };
+            if format.eq_ignore_ascii_case("json") {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
+            } else {
+                print!("{}", report.format_text());
+            }
         }
     }
     Ok(())

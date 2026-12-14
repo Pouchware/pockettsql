@@ -2752,6 +2752,66 @@ impl<'a> Parser<'a> {
                 constraints,
             });
         }
+        if !or_alter && self.eat_kw("PARTITION") {
+            if self.eat_kw("FUNCTION") {
+                let name = self.parse_identifier()?;
+                self.expect_tok(&TokenKind::LParen)?;
+                let input_type = self.parse_sql_type()?;
+                self.expect_tok(&TokenKind::RParen)?;
+                self.expect_kw("AS")?;
+                self.expect_kw("RANGE")?;
+                let range_right = if self.eat_kw("RIGHT") {
+                    true
+                } else {
+                    let _ = self.eat_kw("LEFT");
+                    false
+                };
+                self.expect_kw("FOR")?;
+                self.expect_kw("VALUES")?;
+                self.expect_tok(&TokenKind::LParen)?;
+                let mut values = Vec::new();
+                if !self.check_tok(&TokenKind::RParen) {
+                    loop {
+                        values.push(self.parse_expr()?);
+                        if !self.eat_tok(&TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                }
+                self.expect_tok(&TokenKind::RParen)?;
+                return Ok(Stmt::CreatePartitionFunction {
+                    name,
+                    input_type,
+                    range_right,
+                    values,
+                });
+            }
+            if self.eat_kw("SCHEME") {
+                let name = self.parse_identifier()?;
+                self.expect_kw("AS")?;
+                self.expect_kw("PARTITION")?;
+                let function_name = self.parse_identifier()?;
+                let _all = self.eat_kw("ALL");
+                self.expect_kw("TO")?;
+                self.expect_tok(&TokenKind::LParen)?;
+                let mut filegroups = Vec::new();
+                if !self.check_tok(&TokenKind::RParen) {
+                    loop {
+                        filegroups.push(self.parse_identifier()?);
+                        if !self.eat_tok(&TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                }
+                self.expect_tok(&TokenKind::RParen)?;
+                return Ok(Stmt::CreatePartitionScheme {
+                    name,
+                    function_name,
+                    filegroups,
+                });
+            }
+            return Err(self.unexpected());
+        }
         if !or_alter && self.eat_kw("SYNONYM") {
             let name = self.parse_object_name()?;
             self.expect_kw("FOR")?;
@@ -3771,6 +3831,17 @@ impl<'a> Parser<'a> {
             let name = self.parse_object_name()?;
             return Ok(Stmt::DropType { name, if_exists });
         }
+        if self.eat_kw("PARTITION") {
+            if self.eat_kw("FUNCTION") {
+                let name = self.parse_identifier()?;
+                return Ok(Stmt::DropPartitionFunction { name });
+            }
+            if self.eat_kw("SCHEME") {
+                let name = self.parse_identifier()?;
+                return Ok(Stmt::DropPartitionScheme { name });
+            }
+            return Err(self.unexpected());
+        }
         if self.eat_kw("SYNONYM") {
             let if_exists = self.parse_if_exists()?;
             let name = self.parse_object_name()?;
@@ -4037,7 +4108,41 @@ impl<'a> Parser<'a> {
         self.expect_kw("TABLE")?;
         let name = self.parse_object_name()?;
         let mut actions = Vec::new();
-        if self.eat_kw("ADD") {
+        let with_check = if self.eat_kw("WITH") {
+            if self.eat_kw("CHECK") {
+                Some(true)
+            } else {
+                self.expect_kw("NOCHECK")?;
+                Some(false)
+            }
+        } else {
+            None
+        };
+        if self.eat_kw("CHECK") {
+            self.expect_kw("CONSTRAINT")?;
+            let constraint = if self.eat_kw("ALL") {
+                None
+            } else {
+                Some(self.parse_identifier()?)
+            };
+            actions.push(AlterTableAction::ToggleConstraint {
+                with_check,
+                enable: true,
+                constraint,
+            });
+        } else if self.eat_kw("NOCHECK") {
+            self.expect_kw("CONSTRAINT")?;
+            let constraint = if self.eat_kw("ALL") {
+                None
+            } else {
+                Some(self.parse_identifier()?)
+            };
+            actions.push(AlterTableAction::ToggleConstraint {
+                with_check,
+                enable: false,
+                constraint,
+            });
+        } else if self.eat_kw("ADD") {
             if self.check_kw("CONSTRAINT")
                 || self.check_kw("PRIMARY")
                 || self.check_kw("UNIQUE")
@@ -4045,7 +4150,15 @@ impl<'a> Parser<'a> {
                 || self.check_kw("CHECK")
                 || self.check_kw("DEFAULT")
             {
-                actions.push(AlterTableAction::AddConstraint(self.parse_table_constraint()?));
+                let c = self.parse_table_constraint()?;
+                if let Some(wc) = with_check {
+                    actions.push(AlterTableAction::AddConstraintWithCheck {
+                        constraint: c,
+                        with_check: wc,
+                    });
+                } else {
+                    actions.push(AlterTableAction::AddConstraint(c));
+                }
             } else {
                 loop {
                     actions.push(AlterTableAction::AddColumn(self.parse_column_def()?));
@@ -5011,6 +5124,23 @@ impl<'a> Parser<'a> {
                 if d.eq_ignore_ascii_case("$action") {
                     self.advance();
                     Ok(Expr::DollarAction)
+                } else if d.eq_ignore_ascii_case("$partition") {
+                    self.advance();
+                    self.expect_tok(&TokenKind::Dot)?;
+                    let pf = self.parse_identifier()?;
+                    self.expect_tok(&TokenKind::LParen)?;
+                    let arg = self.parse_expr()?;
+                    self.expect_tok(&TokenKind::RParen)?;
+                    Ok(Expr::FunctionCall {
+                        name: ObjectName {
+                            parts: vec!["$PARTITION".into(), pf],
+                        },
+                        distinct: false,
+                        args: vec![FunctionArg::Expr(arg)],
+                        within_group: None,
+                        over: None,
+                        ignore_nulls: false,
+                    })
                 } else {
                     Err(SqlError::syntax(
                         format!("Unsupported special identifier '{d}'."),

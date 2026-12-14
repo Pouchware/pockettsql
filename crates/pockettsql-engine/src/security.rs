@@ -480,3 +480,49 @@ pub(crate) fn check_ddl_permission(
         format!("CREATE/ALTER/DROP permission denied in database '{db_name}'."),
     ))
 }
+
+pub(crate) fn check_access_admin(
+    conn: &Connection,
+    user: &str,
+    is_sysadmin: bool,
+) -> Result<(), SqlError> {
+    if is_sysadmin || user.eq_ignore_ascii_case("dbo") || user.eq_ignore_ascii_case("sa") {
+        return Ok(());
+    }
+    let principals = collect_principal_and_roles(conn, user);
+    if principals.iter().any(|(_, role)| {
+        role.eq_ignore_ascii_case("db_owner")
+            || role.eq_ignore_ascii_case("db_accessadmin")
+            || role.eq_ignore_ascii_case("db_securityadmin")
+    }) {
+        return Ok(());
+    }
+    Err(SqlError::new(
+        15247,
+        16,
+        1,
+        "User does not have permission to perform this action.",
+    ))
+}
+
+pub(crate) fn check_security_admin(
+    conn: &Connection,
+    user: &str,
+    is_sysadmin: bool,
+) -> Result<(), SqlError> {
+    if is_sysadmin || user.eq_ignore_ascii_case("dbo") || user.eq_ignore_ascii_case("sa") {
+        return Ok(());
+    }
+    let principals = collect_principal_and_roles(conn, user);
+    if principals.iter().any(|(_, role)| {
+        role.eq_ignore_ascii_case("db_owner") || role.eq_ignore_ascii_case("db_securityadmin")
+    }) {
+        return Ok(());
+    }
+    Err(SqlError::new(
+        15247,
+        16,
+        1,
+        "User does not have permission to perform this action.",
+    ))
+}

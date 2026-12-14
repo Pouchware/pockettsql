@@ -24,7 +24,8 @@ pub use cdc_ct::{
     set_database_change_tracking, set_database_change_tracking_options,
 };
 pub use functions::{
-    SequenceState, SessionRuntimeInfo, parse_datetime_any, register_sqlite_extensions,
+    SequenceState, ServerPrincipalsSnapshot, SessionRuntimeInfo, parse_datetime_any,
+    register_sqlite_extensions,
 };
 pub use instance::{
     DbCatalogCache, DbQueryStore, FileIoPolicy, Instance, LinkedServerClient, LinkedServerConfig,

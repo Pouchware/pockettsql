@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
 
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
@@ -16,7 +16,9 @@ use uuid::Uuid;
 
 use crate::applock::AppLockRegistry;
 use crate::broker::BrokerRegistry;
-use crate::functions::{SequenceState, SessionRuntimeInfo, register_sqlite_extensions};
+use crate::functions::{
+    SequenceState, ServerPrincipalsSnapshot, SessionRuntimeInfo, register_sqlite_extensions,
+};
 use crate::locks::{LockManager, SnapshotManager};
 use crate::replication::{ReplicationHook, WalArchiver};
 use crate::schema::{
@@ -250,6 +252,8 @@ pub struct Instance {
     restoring_dbs: RwLock<HashSet<String>>,
     log_backup_watermarks: RwLock<HashMap<String, u64>>,
     linked_server_client: RwLock<Option<Arc<dyn LinkedServerClient>>>,
+    next_tx_id: AtomicI64,
+    server_principals: Arc<RwLock<ServerPrincipalsSnapshot>>,
 }
 
 impl Instance {
@@ -282,8 +286,11 @@ impl Instance {
             restoring_dbs: RwLock::new(HashSet::new()),
             log_backup_watermarks: RwLock::new(HashMap::new()),
             linked_server_client: RwLock::new(None),
+            next_tx_id: AtomicI64::new(100),
+            server_principals: Arc::new(RwLock::new(ServerPrincipalsSnapshot::default())),
         });
         inst.bootstrap()?;
+        inst.refresh_principals_cache();
         Ok(inst)
     }
 
@@ -318,8 +325,11 @@ impl Instance {
             restoring_dbs: RwLock::new(HashSet::new()),
             log_backup_watermarks: RwLock::new(HashMap::new()),
             linked_server_client: RwLock::new(None),
+            next_tx_id: AtomicI64::new(100),
+            server_principals: Arc::new(RwLock::new(ServerPrincipalsSnapshot::default())),
         });
         inst.bootstrap()?;
+        inst.refresh_principals_cache();
         inst.sync_tde_vfs_registry();
         Ok(inst)
     }
@@ -706,6 +716,18 @@ impl Instance {
                     rmt_user TEXT NULL,
                     rmt_password TEXT NULL
                 );
+                CREATE TABLE IF NOT EXISTS __master_server_roles (
+                    principal_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL UNIQUE COLLATE SQL_Latin1_General_CP1_CI_AS,
+                    is_fixed_role INTEGER NOT NULL DEFAULT 0,
+                    owning_principal_id INTEGER NOT NULL DEFAULT 1,
+                    create_date TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS __master_server_role_members (
+                    role_principal_id INTEGER NOT NULL,
+                    member_name TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
+                    PRIMARY KEY (role_principal_id, member_name)
+                );
                 "#,
             )
             .map_err(|e| SqlError::internal(e.to_string()))?;
@@ -728,6 +750,31 @@ impl Instance {
                 )
                 .map_err(|e| SqlError::internal(e.to_string()))?;
         }
+        let fixed_srv_roles: &[(i64, &str)] = &[
+            (2, "public"),
+            (3, "sysadmin"),
+            (4, "securityadmin"),
+            (5, "serveradmin"),
+            (6, "setupadmin"),
+            (7, "processadmin"),
+            (8, "diskadmin"),
+            (9, "dbcreator"),
+            (10, "bulkadmin"),
+        ];
+        for (pid, rname) in fixed_srv_roles {
+            master
+                .execute(
+                    "INSERT OR IGNORE INTO __master_server_roles (principal_id, name, is_fixed_role, owning_principal_id, create_date) VALUES (?1, ?2, 1, 1, ?3)",
+                    params![pid, rname, now],
+                )
+                .map_err(|e| SqlError::internal(e.to_string()))?;
+        }
+        master
+            .execute(
+                "INSERT OR IGNORE INTO __master_server_role_members (role_principal_id, member_name) VALUES (3, 'sa')",
+                [],
+            )
+            .map_err(|e| SqlError::internal(e.to_string()))?;
 
         // Ensure master's own catalog tables exist
         initialize_db_catalog(&master)?;
@@ -1542,6 +1589,237 @@ impl Instance {
             return Err(SqlError::invalid_object(name));
         }
         Ok(())
+    }
+
+    pub fn shared_principals(&self) -> Arc<RwLock<ServerPrincipalsSnapshot>> {
+        Arc::clone(&self.server_principals)
+    }
+
+    pub fn refresh_principals_cache(&self) {
+        let (roles, memberships) = self.server_role_snapshot();
+        let logins = self.login_snapshot();
+        let mut w = self.server_principals.write();
+        w.roles = roles;
+        w.memberships = memberships;
+        w.logins = logins;
+    }
+
+    pub fn allocate_tx_id(&self) -> i64 {
+        self.next_tx_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub fn create_server_role(
+        &self,
+        name: &str,
+        _authorization: Option<&str>,
+    ) -> Result<(), SqlError> {
+        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
+        let master = self.open_raw_db("master", rt)?;
+        let existing: Option<i64> = master
+            .query_row(
+                "SELECT principal_id FROM __master_server_roles WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                params![name],
+                |r| r.get(0),
+            )
+            .ok();
+        if existing.is_some() {
+            return Err(SqlError::new(
+                15023,
+                16,
+                1,
+                format!("Server role '{name}' already exists."),
+            ));
+        }
+        let next_id: i64 = master
+            .query_row(
+                "SELECT COALESCE(MAX(CASE WHEN principal_id >= 100 THEN principal_id ELSE 99 END), 99) + 1 FROM __master_server_roles",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        let now = Utc::now().naive_utc().format("%Y-%m-%d %H:%M:%S%.3f").to_string();
+        master
+            .execute(
+                "INSERT INTO __master_server_roles (principal_id, name, is_fixed_role, owning_principal_id, create_date) VALUES (?1, ?2, 0, 1, ?3)",
+                params![next_id, name, now],
+            )
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn drop_server_role(&self, name: &str, if_exists: bool) -> Result<(), SqlError> {
+        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
+        let master = self.open_raw_db("master", rt)?;
+        let row: Option<(i64, i64)> = master
+            .query_row(
+                "SELECT principal_id, is_fixed_role FROM __master_server_roles WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                params![name],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        let Some((pid, is_fixed)) = row else {
+            if if_exists {
+                return Ok(());
+            }
+            return Err(SqlError::new(
+                15151,
+                16,
+                1,
+                format!("Cannot drop the server role '{name}', because it does not exist or you do not have permission."),
+            ));
+        };
+        if is_fixed != 0 {
+            return Err(SqlError::new(
+                15151,
+                16,
+                1,
+                format!("Cannot drop fixed server role '{name}'."),
+            ));
+        }
+        master
+            .execute(
+                "DELETE FROM __master_server_role_members WHERE role_principal_id = ?1",
+                params![pid],
+            )
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        master
+            .execute(
+                "DELETE FROM __master_server_roles WHERE principal_id = ?1",
+                params![pid],
+            )
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn alter_server_role_member(
+        &self,
+        role: &str,
+        add: bool,
+        member: &str,
+    ) -> Result<(), SqlError> {
+        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
+        let master = self.open_raw_db("master", rt)?;
+        let role_id: Option<i64> = master
+            .query_row(
+                "SELECT principal_id FROM __master_server_roles WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                params![role],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        let Some(rid) = role_id else {
+            return Err(SqlError::new(
+                15007,
+                16,
+                1,
+                format!("The server role '{role}' does not exist."),
+            ));
+        };
+        if !self.login_exists(member) {
+            return Err(SqlError::new(
+                15007,
+                16,
+                1,
+                format!("The server principal '{member}' is not valid."),
+            ));
+        }
+        if add {
+            master
+                .execute(
+                    "INSERT OR IGNORE INTO __master_server_role_members (role_principal_id, member_name) VALUES (?1, ?2)",
+                    params![rid, member],
+                )
+                .map_err(|e| SqlError::internal(e.to_string()))?;
+        } else {
+            master
+                .execute(
+                    "DELETE FROM __master_server_role_members WHERE role_principal_id = ?1 AND member_name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                    params![rid, member],
+                )
+                .map_err(|e| SqlError::internal(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    pub fn is_server_role_member(&self, role: &str, login: &str) -> Option<bool> {
+        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
+        let master = self.open_raw_db("master", rt).ok()?;
+        let rid: Option<i64> = master
+            .query_row(
+                "SELECT principal_id FROM __master_server_roles WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                params![role],
+                |r| r.get(0),
+            )
+            .ok();
+        let rid = rid?;
+        if !self.login_exists(login) {
+            return None;
+        }
+        if role.eq_ignore_ascii_case("public") {
+            return Some(true);
+        }
+        let is_mem: bool = master
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM __master_server_role_members WHERE role_principal_id = ?1 AND member_name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS)",
+                params![rid, login],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        Some(is_mem)
+    }
+
+    pub fn server_role_snapshot(&self) -> (Vec<String>, Vec<(String, String)>) {
+        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
+        let Ok(master) = self.open_raw_db("master", rt) else {
+            return (Vec::new(), Vec::new());
+        };
+        let mut roles = Vec::new();
+        if let Ok(mut stmt) = master.prepare("SELECT name FROM __master_server_roles")
+            && let Ok(mut rows) = stmt.query([])
+        {
+            while let Ok(Some(r)) = rows.next() {
+                if let Ok(n) = r.get::<_, String>(0) {
+                    roles.push(n.to_ascii_lowercase());
+                }
+            }
+        }
+        let mut members = Vec::new();
+        if let Ok(mut stmt) = master.prepare(
+            "SELECT r.name, m.member_name FROM __master_server_role_members m JOIN __master_server_roles r ON r.principal_id = m.role_principal_id",
+        ) && let Ok(mut rows) = stmt.query([])
+        {
+            while let Ok(Some(r)) = rows.next() {
+                if let (Ok(rn), Ok(mn)) = (r.get::<_, String>(0), r.get::<_, String>(1)) {
+                    members.push((rn.to_ascii_lowercase(), mn.to_ascii_lowercase()));
+                }
+            }
+        }
+        (roles, members)
+    }
+
+    pub fn login_snapshot(&self) -> Vec<(i32, String, Vec<u8>)> {
+        let mut out = vec![(1, "sa".to_string(), vec![0x01])];
+        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
+        let Ok(master) = self.open_raw_db("master", rt) else {
+            return out;
+        };
+        if let Ok(mut stmt) = master.prepare("SELECT rowid, name FROM __master_logins ORDER BY rowid")
+            && let Ok(mut rows) = stmt.query([])
+        {
+            while let Ok(Some(r)) = rows.next() {
+                if let (Ok(rid), Ok(name)) = (r.get::<_, i64>(0), r.get::<_, String>(1)) {
+                    if name.eq_ignore_ascii_case("sa") {
+                        continue;
+                    }
+                    let id = (rid as i32) + 255;
+                    let mut sid = vec![0x01, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05];
+                    sid.extend_from_slice(&id.to_le_bytes());
+                    out.push((id, name.to_ascii_lowercase(), sid));
+                }
+            }
+        }
+        out
     }
 
     pub fn verify_login(&self, username: &str, password: &str) -> Result<(), SqlError> {

@@ -3696,4 +3696,209 @@ mod tests {
         )
         .unwrap();
     }
+
+    #[test]
+    fn v069_babelfish_functions_and_server_db_roles() {
+        use pockettsql_types::ResultSet;
+        let inst = Instance::in_memory().unwrap();
+        let eng = Engine::new(inst);
+        let mut sess = eng.open_session("master", "sa").unwrap();
+        let first_rs = |outs: Vec<ExecOutput>| -> ResultSet {
+            outs.into_iter()
+                .find_map(|o| match o {
+                    ExecOutput::ResultSet(rs) => Some(rs),
+                    _ => None,
+                })
+                .expect("expected result set")
+        };
+
+        // 1. Date constructors + Msg 289 on invalid parts
+        let rs_dt = first_rs(
+            sess.execute_batch(
+                "SELECT CAST(DATETIMEFROMPARTS(2025, 6, 15, 14, 30, 5, 123) AS NVARCHAR(30)),
+                        CAST(SMALLDATETIMEFROMPARTS(2025, 6, 15, 14, 30) AS NVARCHAR(30)),
+                        CAST(DATETIMEOFFSETFROMPARTS(2025, 6, 15, 14, 30, 5, 50, 3, 0, 2) AS NVARCHAR(40)),
+                        DATETIMEFROMPARTS(2025, NULL, 1, 0, 0, 0, 0);",
+            )
+            .unwrap(),
+        );
+        assert!(rs_dt.rows[0][0].to_display_string().starts_with("2025-06-15 14:30:05"));
+        assert!(rs_dt.rows[0][1].to_display_string().starts_with("2025-06-15 14:30:00"));
+        assert!(rs_dt.rows[0][2].to_display_string().contains("+03:00"));
+        assert_eq!(rs_dt.rows[0][3], SqlValue::Null);
+
+        assert_eq!(
+            sess.execute_batch("SELECT DATETIMEFROMPARTS(2025, 2, 30, 0, 0, 0, 0);")
+                .unwrap_err()
+                .number,
+            289
+        );
+        assert_eq!(
+            sess.execute_batch("SELECT SMALLDATETIMEFROMPARTS(2080, 1, 1, 0, 0);")
+                .unwrap_err()
+                .number,
+            289
+        );
+        assert_eq!(
+            sess.execute_batch("SELECT DATETIMEOFFSETFROMPARTS(2025, 1, 1, 0, 0, 0, 0, 15, 0, 0);")
+                .unwrap_err()
+                .number,
+            289
+        );
+
+        // 2. CONNECTIONPROPERTY, SESSIONPROPERTY, FILEGROUP_*, FULLTEXTSERVICEPROPERTY, CURRENT_REQUEST_ID, MIN_ACTIVE_ROWVERSION
+        let rs_props = first_rs(
+            sess.execute_batch(
+                "SET ANSI_NULLS OFF;
+                 SELECT CONNECTIONPROPERTY('net_transport'),
+                        CONNECTIONPROPERTY('protocol_type'),
+                        CONNECTIONPROPERTY('auth_scheme'),
+                        CONNECTIONPROPERTY('client_net_address'),
+                        SESSIONPROPERTY('ANSI_NULLS'),
+                        SESSIONPROPERTY('QUOTED_IDENTIFIER'),
+                        SESSIONPROPERTY('UNKNOWN_PROP'),
+                        FILEGROUP_NAME(1),
+                        FILEGROUP_ID(N'PRIMARY'),
+                        FILEGROUP_ID(N'MISSING'),
+                        FULLTEXTSERVICEPROPERTY('IsFulltextInstalled'),
+                        CURRENT_REQUEST_ID(),
+                        CASE WHEN MIN_ACTIVE_ROWVERSION() > @@DBTS THEN 1 ELSE 0 END;
+                 SET ANSI_NULLS ON;",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs_props.rows[0][0], SqlValue::String("TCP".into()));
+        assert_eq!(rs_props.rows[0][1], SqlValue::String("TSQL".into()));
+        assert_eq!(rs_props.rows[0][2], SqlValue::String("SQL".into()));
+        assert_eq!(rs_props.rows[0][3], SqlValue::String("127.0.0.1".into()));
+        assert_eq!(rs_props.rows[0][4], SqlValue::Int(0));
+        assert_eq!(rs_props.rows[0][5], SqlValue::Int(1));
+        assert_eq!(rs_props.rows[0][6], SqlValue::Null);
+        assert_eq!(rs_props.rows[0][7], SqlValue::String("PRIMARY".into()));
+        assert_eq!(rs_props.rows[0][8], SqlValue::Int(1));
+        assert_eq!(rs_props.rows[0][9], SqlValue::Null);
+        assert_eq!(rs_props.rows[0][10], SqlValue::Int(1));
+        assert!(rs_props.rows[0][11].as_i64().unwrap().unwrap() >= 1);
+        assert_eq!(rs_props.rows[0][12], SqlValue::Int(1));
+
+        // 3. CURRENT_TRANSACTION_ID steady within BEGIN TRAN, advances across auto-commit
+        let rs_tx = first_rs(
+            sess.execute_batch(
+                "BEGIN TRAN;
+                 DECLARE @t1 BIGINT = CURRENT_TRANSACTION_ID();
+                 DECLARE @t2 BIGINT = CURRENT_TRANSACTION_ID();
+                 COMMIT;
+                 DECLARE @t3 BIGINT = CURRENT_TRANSACTION_ID();
+                 SELECT @t1, @t2, @t3;",
+            )
+            .unwrap(),
+        );
+        let t1 = rs_tx.rows[0][0].as_i64().unwrap().unwrap();
+        let t2 = rs_tx.rows[0][1].as_i64().unwrap().unwrap();
+        let t3 = rs_tx.rows[0][2].as_i64().unwrap().unwrap();
+        assert_eq!(t1, t2);
+        assert!(t3 > t1);
+
+        // 4. INDEXKEY_PROPERTY & STATS_DATE
+        sess.execute_batch(
+            "CREATE TABLE dbo.IdxStatsTbl (Id INT NOT NULL PRIMARY KEY, Code INT NOT NULL);
+             CREATE NONCLUSTERED INDEX IX_IdxStatsTbl_Code ON dbo.IdxStatsTbl (Code DESC);",
+        )
+        .unwrap();
+        let rs_meta = first_rs(
+            sess.execute_batch(
+                "DECLARE @oid INT = OBJECT_ID('dbo.IdxStatsTbl');
+                 DECLARE @iid INT = (SELECT index_id FROM sys.indexes WHERE object_id = @oid AND name = N'IX_IdxStatsTbl_Code');
+                 SELECT INDEXKEY_PROPERTY(@oid, @iid, 1, N'ColumnId'),
+                        INDEXKEY_PROPERTY(@oid, @iid, 1, N'IsDescending'),
+                        STATS_DATE(@oid, @iid),
+                        STATS_DATE(@oid, 9999);",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs_meta.rows[0][0], SqlValue::Int(2));
+        assert_eq!(rs_meta.rows[0][1], SqlValue::Int(1));
+        assert!(!rs_meta.rows[0][2].is_null());
+        assert_eq!(rs_meta.rows[0][3], SqlValue::Null);
+
+        // 5. Server roles, SUSER_ID/SUSER_SID, IS_SRVROLEMEMBER, IS_ROLEMEMBER & fixed DB roles
+        let rs_roles = first_rs(
+            sess.execute_batch(
+                "CREATE LOGIN app_ops WITH PASSWORD = N'OpsPass!123', CHECK_POLICY = OFF;
+                 CREATE SERVER ROLE audit_role;
+                 ALTER SERVER ROLE audit_role ADD MEMBER app_ops;
+                 EXEC sp_addsrvrolemember N'app_ops', N'dbcreator';
+                 SELECT SUSER_ID(N'sa'), SUSER_ID(N'app_ops'), SUSER_ID(N'no_such_login'),
+                        SUSER_SID(N'sa'), SUSER_SID(N'app_ops'),
+                        IS_SRVROLEMEMBER(N'sysadmin', N'sa'),
+                        IS_SRVROLEMEMBER(N'audit_role', N'app_ops'),
+                        IS_SRVROLEMEMBER(N'dbcreator', N'app_ops'),
+                        IS_SRVROLEMEMBER(N'sysadmin', N'app_ops'),
+                        IS_SRVROLEMEMBER(N'no_role');",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs_roles.rows[0][0], SqlValue::Int(1));
+        assert!(rs_roles.rows[0][1].as_i64().unwrap().unwrap() > 1);
+        assert_eq!(rs_roles.rows[0][2], SqlValue::Null);
+        assert!(matches!(rs_roles.rows[0][3], SqlValue::Binary(_)));
+        assert!(matches!(rs_roles.rows[0][4], SqlValue::Binary(ref b) if b.len() > 1));
+        assert_eq!(rs_roles.rows[0][5], SqlValue::Int(1));
+        assert_eq!(rs_roles.rows[0][6], SqlValue::Int(1));
+        assert_eq!(rs_roles.rows[0][7], SqlValue::Int(1));
+        assert_eq!(rs_roles.rows[0][8], SqlValue::Int(0));
+        assert_eq!(rs_roles.rows[0][9], SqlValue::Null);
+
+        sess.execute_batch(
+            "CREATE TABLE dbo.SecData (Id INT PRIMARY KEY, Note NVARCHAR(20));
+             INSERT INTO dbo.SecData VALUES (1, N'ok');
+             CREATE USER sec_u FOR LOGIN app_ops;
+             CREATE USER acc_u WITHOUT LOGIN;
+             CREATE USER w_u WITHOUT LOGIN;
+             EXEC sp_addrolemember N'db_accessadmin', N'acc_u';
+             EXEC sp_addrolemember N'db_datawriter', N'w_u';
+             EXEC sp_addrolemember N'db_securityadmin', N'sec_u';
+             SELECT IS_ROLEMEMBER(N'db_securityadmin', N'sec_u'),
+                    IS_ROLEMEMBER(N'db_owner', N'sec_u'),
+                    IS_ROLEMEMBER(N'missing_role', N'sec_u');",
+        )
+        .unwrap();
+
+        // acc_u (db_accessadmin) can CREATE USER, cannot CREATE ROLE (15247)
+        sess.execute_batch("EXECUTE AS USER = 'acc_u';").unwrap();
+        sess.execute_batch("CREATE USER tmp_u1 WITHOUT LOGIN; DROP USER tmp_u1;")
+            .unwrap();
+        assert_eq!(
+            sess.execute_batch("CREATE ROLE deny_r;").unwrap_err().number,
+            15247
+        );
+        sess.execute_batch("REVERT;").unwrap();
+
+        // w_u (db_datawriter) can INSERT, then db_denydatawriter blocks INSERT (229)
+        sess.execute_batch("EXECUTE AS USER = 'w_u';").unwrap();
+        sess.execute_batch("INSERT INTO dbo.SecData VALUES (2, N'by_w');").unwrap();
+        sess.execute_batch("REVERT;").unwrap();
+        sess.execute_batch("EXEC sp_addrolemember N'db_denydatawriter', N'w_u';")
+            .unwrap();
+        sess.execute_batch("EXECUTE AS USER = 'w_u';").unwrap();
+        assert_eq!(
+            sess.execute_batch("INSERT INTO dbo.SecData VALUES (3, N'blocked');")
+                .unwrap_err()
+                .number,
+            229
+        );
+        sess.execute_batch("REVERT;").unwrap();
+
+        // Clean drop of custom server role
+        sess.execute_batch(
+            "ALTER SERVER ROLE audit_role DROP MEMBER app_ops;
+             DROP SERVER ROLE audit_role;",
+        )
+        .unwrap();
+        let rs_after_drop = first_rs(
+            sess.execute_batch("SELECT IS_SRVROLEMEMBER(N'audit_role', N'app_ops');")
+                .unwrap(),
+        );
+        assert_eq!(rs_after_drop.rows[0][0], SqlValue::Null);
+    }
 }

@@ -308,6 +308,7 @@ pub async fn handle_connection_with_limits(
 ) -> std::io::Result<()> {
     let _conn_guard = ActiveConnGuard::new(Arc::clone(engine.metrics()));
     let _ = tcp.set_nodelay(true);
+    let local_sa = tcp.local_addr().ok();
     let peer_ip = limits
         .peer_ip
         .or_else(|| tcp.peer_addr().ok().map(|sa| sa.ip()));
@@ -529,6 +530,12 @@ pub async fn handle_connection_with_limits(
         };
         let session = match auth_res {
             Ok(s) => {
+                if let Some(lsa) = local_sa {
+                    let c_ip = peer_ip
+                        .map(|ip| ip.to_string())
+                        .unwrap_or_else(|| "127.0.0.1".to_string());
+                    s.set_network_endpoints(lsa.ip().to_string(), lsa.port() as i32, c_ip);
+                }
                 let actual_db = s.current_db();
                 let sess_spid = s.session_id as u16;
                 encode_envchange_str(&mut login_resp, 1, &actual_db, "master");

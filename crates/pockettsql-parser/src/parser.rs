@@ -3111,6 +3111,18 @@ impl<'a> Parser<'a> {
             }
             return Ok(Stmt::CreateRole { name });
         }
+        if !or_alter && self.eat_kw("SERVER") && self.eat_kw("ROLE") {
+            let name = self.parse_identifier()?;
+            let authorization = if self.eat_kw("AUTHORIZATION") {
+                Some(self.parse_identifier()?)
+            } else {
+                None
+            };
+            return Ok(Stmt::CreateServerRole {
+                name,
+                authorization,
+            });
+        }
         if !or_alter && self.eat_kw("SECURITY") {
             self.expect_kw("POLICY")?;
             let name = self.parse_object_name()?;
@@ -3745,6 +3757,11 @@ impl<'a> Parser<'a> {
             let name = self.parse_identifier()?;
             return Ok(Stmt::DropRole { name, if_exists });
         }
+        if self.eat_kw("SERVER") && self.eat_kw("ROLE") {
+            let if_exists = self.parse_if_exists()?;
+            let name = self.parse_identifier()?;
+            return Ok(Stmt::DropServerRole { name, if_exists });
+        }
         if self.eat_kw("SECURITY") {
             self.expect_kw("POLICY")?;
             let if_exists = self.parse_if_exists()?;
@@ -4212,6 +4229,18 @@ impl<'a> Parser<'a> {
             self.expect_kw("MEMBER")?;
             let member = self.parse_identifier()?;
             return Ok(Stmt::AlterRole { role, add, member });
+        }
+        if self.eat_kw("SERVER") && self.eat_kw("ROLE") {
+            let role = self.parse_identifier()?;
+            let add = if self.eat_kw("ADD") {
+                true
+            } else {
+                self.expect_kw("DROP")?;
+                false
+            };
+            self.expect_kw("MEMBER")?;
+            let member = self.parse_identifier()?;
+            return Ok(Stmt::AlterServerRole { role, add, member });
         }
         if self.eat_kw("QUEUE") {
             let name = self.parse_object_name()?;

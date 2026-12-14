@@ -276,6 +276,19 @@ pub enum Stmt {
         add: bool,
         member: String,
     },
+    CreateServerRole {
+        name: String,
+        authorization: Option<String>,
+    },
+    DropServerRole {
+        name: String,
+        if_exists: bool,
+    },
+    AlterServerRole {
+        role: String,
+        add: bool,
+        member: String,
+    },
     PermissionStmt {
         kind: PermKind,
         permissions: Vec<String>,

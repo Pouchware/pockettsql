@@ -1535,6 +1535,95 @@ fn lower_function_call(
             sql_type: SqlType::NVarChar(Some(128)),
             nullable: false,
         },
+        "SUSER_ID" => BoundExpr {
+            sql: format!("tsql_suser_id({})", arg_sqls.join(", ")),
+            sql_type: SqlType::Int,
+            nullable: true,
+        },
+        "SUSER_SID" => BoundExpr {
+            sql: format!("tsql_suser_sid({})", arg_sqls.join(", ")),
+            sql_type: SqlType::VarBinary(Some(85)),
+            nullable: true,
+        },
+        "CONNECTIONPROPERTY" => BoundExpr {
+            sql: format!("tsql_connectionproperty({})", arg_sqls.join(", ")),
+            sql_type: SqlType::NVarChar(Some(128)),
+            nullable: true,
+        },
+        "SESSIONPROPERTY" => BoundExpr {
+            sql: format!("tsql_sessionproperty({})", arg_sqls.join(", ")),
+            sql_type: SqlType::Int,
+            nullable: true,
+        },
+        "FULLTEXTSERVICEPROPERTY" => BoundExpr {
+            sql: format!("tsql_fulltextserviceproperty({})", arg_sqls.join(", ")),
+            sql_type: SqlType::Int,
+            nullable: true,
+        },
+        "CURRENT_REQUEST_ID" => BoundExpr {
+            sql: "tsql_current_request_id()".into(),
+            sql_type: SqlType::SmallInt,
+            nullable: false,
+        },
+        "CURRENT_TRANSACTION_ID" => BoundExpr {
+            sql: "tsql_current_transaction_id()".into(),
+            sql_type: SqlType::BigInt,
+            nullable: false,
+        },
+        "MIN_ACTIVE_ROWVERSION" => BoundExpr {
+            sql: "(SELECT tsql_rowversion_bytes(COALESCE(val, 0) + 1) FROM __sys_rowversion_seq WHERE id = 1)".into(),
+            sql_type: SqlType::Binary(8),
+            nullable: false,
+        },
+        "FILEGROUP_NAME" => {
+            let fg_id = arg_sqls.first().map(|s| s.as_str()).unwrap_or("NULL");
+            BoundExpr {
+                sql: format!("(CASE WHEN CAST(({fg_id}) AS INTEGER) = 1 THEN 'PRIMARY' ELSE NULL END)"),
+                sql_type: SqlType::NVarChar(Some(128)),
+                nullable: true,
+            }
+        }
+        "FILEGROUP_ID" => {
+            let fg_name = arg_sqls.first().map(|s| s.as_str()).unwrap_or("NULL");
+            BoundExpr {
+                sql: format!("(CASE WHEN ({fg_name}) COLLATE SQL_Latin1_General_CP1_CI_AS = 'PRIMARY' THEN 1 ELSE NULL END)"),
+                sql_type: SqlType::Int,
+                nullable: true,
+            }
+        }
+        "INDEXKEY_PROPERTY" => {
+            let oid = arg_sqls.first().map(|s| s.as_str()).unwrap_or("NULL");
+            let iid = arg_sqls.get(1).map(|s| s.as_str()).unwrap_or("NULL");
+            let kid = arg_sqls.get(2).map(|s| s.as_str()).unwrap_or("NULL");
+            let prop = arg_sqls.get(3).map(|s| s.as_str()).unwrap_or("''");
+            BoundExpr {
+                sql: format!(
+                    "(SELECT CASE LOWER(TRIM({prop})) \
+                     WHEN 'columnid' THEN ic.column_id \
+                     WHEN 'isdescending' THEN ic.is_descending_key \
+                     ELSE NULL END \
+                     FROM __sys_index_columns ic \
+                     WHERE ic.object_id = ({oid}) AND ic.index_id = ({iid}) AND ic.key_ordinal = ({kid}) \
+                     LIMIT 1)"
+                ),
+                sql_type: SqlType::Int,
+                nullable: true,
+            }
+        }
+        "STATS_DATE" => {
+            let oid = arg_sqls.first().map(|s| s.as_str()).unwrap_or("NULL");
+            let sid = arg_sqls.get(1).map(|s| s.as_str()).unwrap_or("NULL");
+            BoundExpr {
+                sql: format!(
+                    "(CASE WHEN EXISTS (SELECT 1 FROM __view_sys_stats vs WHERE vs.object_id = ({oid}) AND vs.stats_id = ({sid})) \
+                     THEN COALESCE((SELECT updated_at FROM __sys_table_stats ts WHERE ts.object_id = ({oid}) LIMIT 1), \
+                                   (SELECT modify_date FROM __sys_tables t WHERE t.object_id = ({oid}) LIMIT 1)) \
+                     ELSE NULL END)"
+                ),
+                sql_type: SqlType::DateTime2(7),
+                nullable: true,
+            }
+        }
         "SESSION_CONTEXT" => BoundExpr {
             sql: format!("tsql_session_context({})", arg_sqls.join(", ")),
             sql_type: SqlType::NVarChar(None),
@@ -2238,6 +2327,21 @@ fn lower_function_call(
             sql_type: SqlType::DateTime2(7),
             nullable: true,
         },
+        "DATETIMEFROMPARTS" => BoundExpr {
+            sql: format!("tsql_datetimefromparts({})", arg_sqls.join(", ")),
+            sql_type: SqlType::DateTime,
+            nullable: true,
+        },
+        "SMALLDATETIMEFROMPARTS" => BoundExpr {
+            sql: format!("tsql_smalldatetimefromparts({})", arg_sqls.join(", ")),
+            sql_type: SqlType::DateTime,
+            nullable: true,
+        },
+        "DATETIMEOFFSETFROMPARTS" => BoundExpr {
+            sql: format!("tsql_datetimeoffsetfromparts({})", arg_sqls.join(", ")),
+            sql_type: SqlType::DateTimeOffset(7),
+            nullable: true,
+        },
         "ISDATE" => BoundExpr {
             sql: format!("tsql_isdate({})", arg_sqls.join(", ")),
             sql_type: SqlType::Int,
@@ -2480,15 +2584,45 @@ fn lower_function_call(
                 nullable: true,
             }
         }
-        "IS_SRVROLEMEMBER" => {
-            let role_expr = arg_sqls.first().map(|s| s.as_str()).unwrap_or("''");
-            let cur_idx = ctx.push_param(SqlValue::String(ctx.vars.current_user().to_string()));
+        "IS_ROLEMEMBER" => {
+            let role_expr = arg_sqls.first().map(|s| s.as_str()).unwrap_or("NULL");
+            let principal_expr = match arg_sqls.get(1) {
+                Some(s) => format!("({s})"),
+                None => {
+                    let cur_idx =
+                        ctx.push_param(SqlValue::String(ctx.vars.current_user().to_string()));
+                    format!("?{cur_idx}")
+                }
+            };
             BoundExpr {
                 sql: format!(
-                    "(CASE WHEN lower(?{cur_idx}) IN ('dbo', 'sa') \
-                     AND ({role_expr}) COLLATE SQL_Latin1_General_CP1_CI_AS = 'sysadmin' \
+                    "(CASE \
+                     WHEN ({role_expr}) IS NULL OR {principal_expr} IS NULL THEN NULL \
+                     WHEN NOT EXISTS(SELECT 1 FROM __sys_principals rp WHERE rp.type = 'R' AND rp.name = ({role_expr}) COLLATE SQL_Latin1_General_CP1_CI_AS) THEN NULL \
+                     WHEN (({role_expr}) COLLATE SQL_Latin1_General_CP1_CI_AS = 'public') \
+                       OR (lower({principal_expr}) IN ('dbo', 'sa') AND ({role_expr}) COLLATE SQL_Latin1_General_CP1_CI_AS = 'db_owner') \
+                       OR EXISTS(SELECT 1 FROM __sys_role_members rm \
+                         JOIN __sys_principals r ON r.principal_id = rm.role_principal_id \
+                         JOIN __sys_principals u ON u.principal_id = rm.member_principal_id \
+                         WHERE u.name = {principal_expr} COLLATE SQL_Latin1_General_CP1_CI_AS \
+                           AND r.name = ({role_expr}) COLLATE SQL_Latin1_General_CP1_CI_AS) \
                      THEN 1 ELSE 0 END)"
                 ),
+                sql_type: SqlType::Int,
+                nullable: true,
+            }
+        }
+        "IS_SRVROLEMEMBER" => {
+            let role_expr = arg_sqls.first().map(|s| s.as_str()).unwrap_or("NULL");
+            let sql = if let Some(login_expr) = arg_sqls.get(1) {
+                format!("tsql_is_srvrolemember({role_expr}, {login_expr}, 1)")
+            } else {
+                let cur_idx =
+                    ctx.push_param(SqlValue::String(ctx.vars.current_user().to_string()));
+                format!("tsql_is_srvrolemember({role_expr}, ?{cur_idx}, 0)")
+            };
+            BoundExpr {
+                sql,
                 sql_type: SqlType::Int,
                 nullable: true,
             }

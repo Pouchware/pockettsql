@@ -1241,6 +1241,8 @@ impl<'a> Parser<'a> {
                     ForXmlMode::Raw(row_name)
                 } else if self.eat_kw("AUTO") {
                     ForXmlMode::Auto
+                } else if self.eat_kw("EXPLICIT") {
+                    ForXmlMode::Explicit
                 } else {
                     self.expect_kw("PATH")?;
                     let row_name = if self.eat_tok(&TokenKind::LParen) {

@@ -890,6 +890,7 @@ pub fn register_xml_udfs(conn: &Connection) -> rusqlite::Result<()> {
 struct XmlElemBuild {
     attrs: Vec<(String, String)>,
     children: Vec<(String, XmlElemBuild)>,
+    raw_children: Vec<String>,
     text: Option<String>,
 }
 
@@ -931,6 +932,9 @@ impl XmlElemBuild {
         for (name, child) in &self.children {
             child.write_element(name, "", out);
         }
+        for raw in &self.raw_children {
+            out.push_str(raw);
+        }
     }
 
     fn write_element(&self, tag: &str, extra_xmlns: &str, out: &mut String) {
@@ -944,7 +948,7 @@ impl XmlElemBuild {
             out.push_str(&escape_xml_attr(v));
             out.push('"');
         }
-        if self.children.is_empty() && self.text.is_none() {
+        if self.children.is_empty() && self.raw_children.is_empty() && self.text.is_none() {
             out.push_str("/>");
         } else {
             out.push('>');
@@ -999,6 +1003,253 @@ pub fn format_rows_as_xml(
         }
     }
 
+    if let Some(root_name) = root {
+        format!("<{root_name}{xmlns_attr}>{out}</{root_name}>")
+    } else {
+        out
+    }
+}
+
+pub fn format_rows_as_xml_auto(
+    col_names: &[String],
+    col_tables: &[String],
+    rows: &[Vec<Option<String>>],
+    root: Option<&str>,
+    use_elements: bool,
+    elements_xsinil: bool,
+) -> String {
+    let mut groups: Vec<(String, Vec<(usize, String)>)> = Vec::new();
+    for (idx, cname) in col_names.iter().enumerate() {
+        let tbl = col_tables
+            .get(idx)
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .unwrap_or_else(|| "row".into());
+        let label = if cname.is_empty() {
+            format!("col_{}", idx + 1)
+        } else {
+            cname.clone()
+        };
+        if let Some(last) = groups.last_mut()
+            && last.0.eq_ignore_ascii_case(&tbl)
+        {
+            last.1.push((idx, label));
+        } else {
+            groups.push((tbl, vec![(idx, label)]));
+        }
+    }
+    let xmlns_attr = if elements_xsinil {
+        " xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\""
+    } else {
+        ""
+    };
+    let mut out = String::new();
+    if !groups.is_empty() && !rows.is_empty() {
+        let built = build_xml_auto_level(&groups, 0, rows, use_elements, elements_xsinil);
+        for (idx, (tag, elem)) in built.into_iter().enumerate() {
+            let x = if idx == 0 && root.is_none() {
+                xmlns_attr
+            } else {
+                ""
+            };
+            elem.write_element(&tag, x, &mut out);
+        }
+    }
+    if let Some(root_name) = root {
+        format!("<{root_name}{xmlns_attr}>{out}</{root_name}>")
+    } else {
+        out
+    }
+}
+
+fn build_xml_auto_level(
+    groups: &[(String, Vec<(usize, String)>)],
+    depth: usize,
+    rows: &[Vec<Option<String>>],
+    use_elements: bool,
+    xsinil: bool,
+) -> Vec<(String, XmlElemBuild)> {
+    let (tag, cols) = &groups[depth];
+    let has_child = depth + 1 < groups.len();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < rows.len() {
+        let first_row = &rows[i];
+        let mut end = i + 1;
+        if has_child {
+            while end < rows.len()
+                && cols
+                    .iter()
+                    .all(|(ci, _)| first_row.get(*ci) == rows[end].get(*ci))
+            {
+                end += 1;
+            }
+        }
+        let all_null = cols
+            .iter()
+            .all(|(ci, _)| first_row.get(*ci).is_none_or(|v| v.is_none()));
+        if all_null && has_child {
+            out.extend(build_xml_auto_level(
+                groups,
+                depth + 1,
+                &rows[i..end],
+                use_elements,
+                xsinil,
+            ));
+            i = end;
+            continue;
+        }
+        let mut elem = XmlElemBuild::default();
+        for (ci, cname) in cols {
+            let val = first_row.get(*ci).and_then(|o| o.as_deref());
+            if use_elements {
+                elem.insert_path(&[cname.as_str()], val, xsinil);
+            } else if let Some(v) = val {
+                elem.attrs.push((cname.clone(), v.to_string()));
+            }
+        }
+        if has_child {
+            let child_elems =
+                build_xml_auto_level(groups, depth + 1, &rows[i..end], use_elements, xsinil);
+            elem.children.extend(child_elems);
+        }
+        out.push((tag.clone(), elem));
+        i = end;
+    }
+    out
+}
+
+pub fn format_rows_as_xml_explicit(
+    col_names: &[String],
+    rows: &[Vec<Option<String>>],
+    root: Option<&str>,
+    elements_xsinil: bool,
+) -> String {
+    struct ExplicitCol<'a> {
+        elem_name: &'a str,
+        tag_num: i64,
+        attr_name: Option<&'a str>,
+        directive: Option<&'a str>,
+    }
+    let parsed_cols: Vec<Option<ExplicitCol<'_>>> = col_names
+        .iter()
+        .enumerate()
+        .map(|(i, raw)| {
+            if i < 2 {
+                return None;
+            }
+            let parts: Vec<&str> = raw.split('!').collect();
+            if parts.len() < 2 {
+                return None;
+            }
+            let tag_num = parts[1].trim().parse::<i64>().ok()?;
+            Some(ExplicitCol {
+                elem_name: parts[0].trim(),
+                tag_num,
+                attr_name: parts.get(2).map(|s| s.trim()).filter(|s| !s.is_empty()),
+                directive: parts.get(3).map(|s| s.trim()),
+            })
+        })
+        .collect();
+
+    let xmlns_attr = if elements_xsinil {
+        " xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\""
+    } else {
+        ""
+    };
+    let mut out = String::new();
+    let mut stack: Vec<(i64, String, XmlElemBuild)> = Vec::new();
+    let flush_to_parent = |stack: &mut Vec<(i64, String, XmlElemBuild)>,
+                           target_parent: Option<i64>,
+                           out: &mut String| {
+        while let Some((top_tag, _, _)) = stack.last() {
+            if target_parent.is_some_and(|p| *top_tag == p) {
+                break;
+            }
+            let (_, name, elem) = stack.pop().unwrap();
+            if let Some((_, _, parent_elem)) = stack.last_mut() {
+                parent_elem.children.push((name, elem));
+            } else {
+                elem.write_element(&name, "", out);
+            }
+        }
+    };
+
+    for row in rows {
+        let tag_num = row
+            .first()
+            .and_then(|o| o.as_deref())
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .unwrap_or(1);
+        let parent_num = row
+            .get(1)
+            .and_then(|o| o.as_deref())
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .filter(|&p| p > 0);
+        flush_to_parent(&mut stack, parent_num, &mut out);
+
+        let mut elem_tag = col_names
+            .iter()
+            .zip(parsed_cols.iter())
+            .find_map(|(_, pc)| {
+                pc.as_ref()
+                    .filter(|c| c.tag_num == tag_num)
+                    .map(|c| c.elem_name.to_string())
+            })
+            .unwrap_or_else(|| format!("tag_{tag_num}"));
+        let mut node = XmlElemBuild::default();
+        for (idx, col_opt) in parsed_cols.iter().enumerate() {
+            let Some(ec) = col_opt else {
+                continue;
+            };
+            if ec.tag_num != tag_num {
+                continue;
+            }
+            elem_tag = ec.elem_name.to_string();
+            let val_opt = row.get(idx).and_then(|o| o.as_deref());
+            let dir = ec.directive.map(|d| d.to_ascii_lowercase());
+            if dir.as_deref() == Some("hide") {
+                continue;
+            }
+            match (ec.attr_name, dir.as_deref(), val_opt) {
+                (_, Some("cdata"), Some(v)) => {
+                    let cdata = format!("<![CDATA[{v}]]>");
+                    if let Some(a) = ec.attr_name {
+                        let mut c = XmlElemBuild::default();
+                        c.raw_children.push(cdata);
+                        node.children.push((a.to_string(), c));
+                    } else {
+                        node.raw_children.push(cdata);
+                    }
+                }
+                (_, Some("xml"), Some(v)) => {
+                    if let Some(a) = ec.attr_name {
+                        let mut c = XmlElemBuild::default();
+                        c.raw_children.push(v.to_string());
+                        node.children.push((a.to_string(), c));
+                    } else {
+                        node.raw_children.push(v.to_string());
+                    }
+                }
+                (Some(a), Some("element") | Some("elementxsinil"), val) => {
+                    node.insert_path(
+                        &[a],
+                        val,
+                        elements_xsinil || dir.as_deref() == Some("elementxsinil"),
+                    );
+                }
+                (None, _, Some(v)) => {
+                    node.text = Some(v.to_string());
+                }
+                (Some(a), _, Some(v)) => {
+                    node.attrs.push((a.to_string(), v.to_string()));
+                }
+                _ => {}
+            }
+        }
+        stack.push((tag_num, elem_tag, node));
+    }
+    flush_to_parent(&mut stack, None, &mut out);
     if let Some(root_name) = root {
         format!("<{root_name}{xmlns_attr}>{out}</{root_name}>")
     } else {

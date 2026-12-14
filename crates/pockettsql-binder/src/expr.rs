@@ -3636,7 +3636,7 @@ fn resolve_scope_col(
     Err(SqlError::invalid_column(name))
 }
 
-fn widen_branch_type(cur: SqlType, next: &SqlType) -> SqlType {
+pub(crate) fn widen_branch_type(cur: SqlType, next: &SqlType) -> SqlType {
     if cur == SqlType::Null {
         return next.clone();
     }
@@ -3660,6 +3660,11 @@ fn widen_branch_type(cur: SqlType, next: &SqlType) -> SqlType {
             return SqlType::Money;
         }
         return widen_numeric(&cur, next);
+    }
+    if matches!(cur, SqlType::VarChar(_) | SqlType::Char(_))
+        && matches!(next, SqlType::NVarChar(_) | SqlType::NChar(_))
+    {
+        return SqlType::NVarChar(None);
     }
     cur
 }

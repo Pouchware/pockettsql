@@ -704,7 +704,8 @@ impl Instance {
                 CREATE TABLE IF NOT EXISTS __master_logins (
                     name TEXT PRIMARY KEY COLLATE SQL_Latin1_General_CP1_CI_AS,
                     password TEXT NOT NULL,
-                    create_date TEXT NOT NULL
+                    create_date TEXT NOT NULL,
+                    default_database TEXT NOT NULL DEFAULT 'master'
                 );
                 CREATE TABLE IF NOT EXISTS __master_linked_servers (
                     server_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -728,6 +729,24 @@ impl Instance {
                     member_name TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
                     PRIMARY KEY (role_principal_id, member_name)
                 );
+                CREATE TABLE IF NOT EXISTS __master_messages (
+                    message_id INTEGER PRIMARY KEY,
+                    language_id INTEGER NOT NULL DEFAULT 1033,
+                    severity INTEGER NOT NULL DEFAULT 16,
+                    is_event_logged INTEGER NOT NULL DEFAULT 0,
+                    text TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS __master_configurations (
+                    configuration_id INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL UNIQUE COLLATE SQL_Latin1_General_CP1_CI_AS,
+                    value INTEGER NOT NULL,
+                    minimum INTEGER NOT NULL,
+                    maximum INTEGER NOT NULL,
+                    value_in_use INTEGER NOT NULL,
+                    description TEXT NOT NULL,
+                    is_dynamic INTEGER NOT NULL DEFAULT 1,
+                    is_advanced INTEGER NOT NULL DEFAULT 0
+                );
                 "#,
             )
             .map_err(|e| SqlError::internal(e.to_string()))?;
@@ -738,6 +757,10 @@ impl Instance {
         );
         let _ = master.execute(
             "ALTER TABLE __master_databases ADD COLUMN is_tde_encrypted INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = master.execute(
+            "ALTER TABLE __master_logins ADD COLUMN default_database TEXT NOT NULL DEFAULT 'master'",
             [],
         );
         let def_compat = self.sql_version().default_compat_level();
@@ -775,6 +798,27 @@ impl Instance {
                 [],
             )
             .map_err(|e| SqlError::internal(e.to_string()))?;
+        type DefaultCfgSeed<'a> = (i32, &'a str, i32, i32, i32, &'a str, i32, i32);
+        let default_cfgs: &[DefaultCfgSeed<'_>] = &[
+            (518, "show advanced options", 0, 0, 1, "show advanced options", 1, 0),
+            (1544, "max server memory (MB)", 2147483647, 128, 2147483647, "Maximum size of server memory (MB)", 1, 1),
+            (1539, "max degree of parallelism", 0, 0, 32767, "maximum degree of parallelism", 1, 1),
+            (1538, "cost threshold for parallelism", 5, 0, 32767, "cost threshold for parallelism", 1, 1),
+            (109, "fill factor (%)", 0, 0, 100, "Default fill factor percentage", 0, 1),
+            (124, "default language", 0, 0, 9999, "default language", 1, 0),
+            (115, "nested triggers", 1, 0, 1, "Allow triggers to be invoked by other triggers", 1, 0),
+            (1562, "clr enabled", 0, 0, 1, "CLR user code execution enabled in the server", 1, 0),
+            (16391, "contained database authentication", 0, 0, 1, "Enables contained databases", 1, 0),
+            (1576, "remote admin connections", 0, 0, 1, "Dedicated Admin Connections are allowed from remote clients", 1, 0),
+        ];
+        for (cid, cname, val, min_v, max_v, desc, is_dyn, is_adv) in default_cfgs {
+            master
+                .execute(
+                    "INSERT OR IGNORE INTO __master_configurations (configuration_id, name, value, minimum, maximum, value_in_use, description, is_dynamic, is_advanced) VALUES (?1, ?2, ?3, ?4, ?5, ?3, ?6, ?7, ?8)",
+                    params![cid, cname, val, min_v, max_v, desc, is_dyn, is_adv],
+                )
+                .map_err(|e| SqlError::internal(e.to_string()))?;
+        }
 
         // Ensure master's own catalog tables exist
         initialize_db_catalog(&master)?;
@@ -1606,6 +1650,254 @@ impl Instance {
 
     pub fn allocate_tx_id(&self) -> i64 {
         self.next_tx_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub fn add_custom_message(
+        &self,
+        msgnum: i32,
+        severity: i32,
+        msgtext: &str,
+        lang: i32,
+        with_log: bool,
+        replace: bool,
+    ) -> Result<(), SqlError> {
+        if msgnum <= 50000 {
+            return Err(SqlError::new(
+                15043,
+                16,
+                1,
+                "You must specify a message number greater than 50000.",
+            ));
+        }
+        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
+        let master = self.open_raw_db("master", rt)?;
+        let exists: bool = master
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM __master_messages WHERE message_id = ?1)",
+                params![msgnum],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if exists && !replace {
+            return Err(SqlError::new(
+                15041,
+                16,
+                1,
+                format!("Message number {msgnum} already exists. Specify WITH REPLACE to overwrite it."),
+            ));
+        }
+        master
+            .execute(
+                "INSERT OR REPLACE INTO __master_messages (message_id, language_id, severity, is_event_logged, text) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![msgnum, lang, severity, i32::from(with_log), msgtext],
+            )
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn drop_custom_message(&self, msgnum: i32) -> Result<(), SqlError> {
+        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
+        let master = self.open_raw_db("master", rt)?;
+        let deleted = master
+            .execute(
+                "DELETE FROM __master_messages WHERE message_id = ?1",
+                params![msgnum],
+            )
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        if deleted == 0 {
+            return Err(SqlError::new(
+                15046,
+                16,
+                1,
+                format!("Cannot drop message {msgnum} because it does not exist."),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn lookup_custom_message(&self, msgnum: i32) -> Option<(i32, String)> {
+        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
+        let master = self.open_raw_db("master", rt).ok()?;
+        master
+            .query_row(
+                "SELECT severity, text FROM __master_messages WHERE message_id = ?1 LIMIT 1",
+                params![msgnum],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok()
+    }
+
+    pub fn list_custom_messages(&self) -> Vec<(i32, i32, i32, bool, String)> {
+        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
+        let Ok(master) = self.open_raw_db("master", rt) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        if let Ok(mut stmt) = master.prepare(
+            "SELECT message_id, language_id, severity, is_event_logged, text FROM __master_messages ORDER BY message_id",
+        ) && let Ok(mut rows) = stmt.query([])
+        {
+            while let Ok(Some(r)) = rows.next() {
+                if let (Ok(id), Ok(l), Ok(s), Ok(log), Ok(txt)) = (
+                    r.get(0),
+                    r.get(1),
+                    r.get(2),
+                    r.get::<_, i32>(3),
+                    r.get(4),
+                ) {
+                    out.push((id, l, s, log != 0, txt));
+                }
+            }
+        }
+        out
+    }
+
+    pub fn list_configurations(&self) -> Vec<crate::schema::ConfigurationRow> {
+        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
+        let Ok(master) = self.open_raw_db("master", rt) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        if let Ok(mut stmt) = master.prepare(
+            "SELECT configuration_id, name, value, minimum, maximum, value_in_use, description, is_dynamic, is_advanced FROM __master_configurations ORDER BY name",
+        ) && let Ok(mut rows) = stmt.query([])
+        {
+            while let Ok(Some(r)) = rows.next() {
+                if let (Ok(id), Ok(n), Ok(v), Ok(mn), Ok(mx), Ok(vu), Ok(d), Ok(dy), Ok(ad)) = (
+                    r.get(0),
+                    r.get(1),
+                    r.get(2),
+                    r.get(3),
+                    r.get(4),
+                    r.get(5),
+                    r.get(6),
+                    r.get::<_, i32>(7),
+                    r.get::<_, i32>(8),
+                ) {
+                    out.push((id, n, v, mn, mx, vu, d, dy != 0, ad != 0));
+                }
+            }
+        }
+        out
+    }
+
+    pub fn set_configuration(&self, name: &str, value: i32) -> Result<(), SqlError> {
+        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
+        let master = self.open_raw_db("master", rt)?;
+        let row: Option<(i32, String, i32, i32)> = master
+            .query_row(
+                "SELECT configuration_id, name, minimum, maximum FROM __master_configurations WHERE name LIKE ?1 COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1",
+                params![format!("%{name}%")],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        let Some((cid, _cname, min_v, max_v)) = row else {
+            return Err(SqlError::new(
+                15123,
+                16,
+                1,
+                format!("The configuration option '{name}' does not exist, or it may be an advanced option."),
+            ));
+        };
+        if value < min_v || value > max_v {
+            return Err(SqlError::new(
+                15129,
+                16,
+                1,
+                format!("'{value}' is not a valid value for configuration option '{name}'."),
+            ));
+        }
+        master
+            .execute(
+                "UPDATE __master_configurations SET value = ?1, value_in_use = ?1 WHERE configuration_id = ?2",
+                params![value, cid],
+            )
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn set_login_default_db(&self, login: &str, db: &str) -> Result<(), SqlError> {
+        if !self.login_exists(login) {
+            return Err(SqlError::new(
+                15007,
+                16,
+                1,
+                format!("The login '{login}' does not exist."),
+            ));
+        }
+        if login.eq_ignore_ascii_case("sa") {
+            return Ok(());
+        }
+        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
+        let master = self.open_raw_db("master", rt)?;
+        master
+            .execute(
+                "UPDATE __master_logins SET default_database = ?1 WHERE name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                params![db, login],
+            )
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn list_logins_detailed(&self) -> Vec<(i32, String, String, String, Vec<u8>)> {
+        let now = Utc::now().naive_utc().format("%Y-%m-%d %H:%M:%S%.3f").to_string();
+        let mut out = vec![(1, "sa".to_string(), "master".to_string(), now, vec![0x01])];
+        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
+        let Ok(master) = self.open_raw_db("master", rt) else {
+            return out;
+        };
+        if let Ok(mut stmt) = master.prepare(
+            "SELECT rowid, name, default_database, create_date FROM __master_logins ORDER BY rowid",
+        ) && let Ok(mut rows) = stmt.query([])
+        {
+            while let Ok(Some(r)) = rows.next() {
+                if let (Ok(rid), Ok(name), Ok(ddb), Ok(cd)) = (
+                    r.get::<_, i64>(0),
+                    r.get::<_, String>(1),
+                    r.get::<_, String>(2),
+                    r.get::<_, String>(3),
+                ) {
+                    if name.eq_ignore_ascii_case("sa") {
+                        continue;
+                    }
+                    let id = (rid as i32) + 255;
+                    let mut sid = vec![0x01, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05];
+                    sid.extend_from_slice(&id.to_le_bytes());
+                    out.push((id, name, ddb, cd, sid));
+                }
+            }
+        }
+        out
+    }
+
+    pub fn list_server_role_members_detailed(&self) -> Vec<(i32, i32, String, String)> {
+        let logins = self.login_snapshot();
+        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
+        let Ok(master) = self.open_raw_db("master", rt) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        if let Ok(mut stmt) = master.prepare(
+            "SELECT r.principal_id, r.name, m.member_name FROM __master_server_role_members m JOIN __master_server_roles r ON r.principal_id = m.role_principal_id",
+        ) && let Ok(mut rows) = stmt.query([])
+        {
+            while let Ok(Some(r)) = rows.next() {
+                if let (Ok(rid), Ok(rname), Ok(mname)) = (
+                    r.get::<_, i32>(0),
+                    r.get::<_, String>(1),
+                    r.get::<_, String>(2),
+                ) {
+                    let mid = logins
+                        .iter()
+                        .find(|(_, n, _)| n.eq_ignore_ascii_case(&mname))
+                        .map(|(id, _, _)| *id)
+                        .unwrap_or(1);
+                    out.push((rid, mid, rname, mname));
+                }
+            }
+        }
+        out
     }
 
     pub fn create_server_role(

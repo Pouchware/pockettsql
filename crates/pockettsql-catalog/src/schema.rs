@@ -197,6 +197,61 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
             is_data_access_enabled INTEGER NOT NULL DEFAULT 1
         );
 
+        CREATE TABLE IF NOT EXISTS __sys_messages_cache (
+            message_id INTEGER PRIMARY KEY,
+            language_id INTEGER NOT NULL DEFAULT 1033,
+            severity INTEGER NOT NULL DEFAULT 16,
+            is_event_logged INTEGER NOT NULL DEFAULT 0,
+            text TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS __sys_configs_cache (
+            configuration_id INTEGER PRIMARY KEY,
+            name TEXT NOT NULL UNIQUE COLLATE SQL_Latin1_General_CP1_CI_AS,
+            value INTEGER NOT NULL,
+            minimum INTEGER NOT NULL,
+            maximum INTEGER NOT NULL,
+            value_in_use INTEGER NOT NULL,
+            description TEXT NOT NULL,
+            is_dynamic INTEGER NOT NULL DEFAULT 1,
+            is_advanced INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS __sys_syslogins_cache (
+            principal_id INTEGER PRIMARY KEY,
+            name TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
+            dbname TEXT NOT NULL DEFAULT 'master',
+            create_date TEXT NOT NULL,
+            sid BLOB NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS __sys_server_role_members_cache (
+            role_principal_id INTEGER NOT NULL,
+            member_principal_id INTEGER NOT NULL,
+            PRIMARY KEY (role_principal_id, member_principal_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS __sys_dm_tran_locks_cache (
+            resource_type TEXT NOT NULL,
+            resource_database_id INTEGER NOT NULL,
+            resource_associated_entity_id INTEGER NOT NULL,
+            resource_description TEXT NOT NULL DEFAULT '',
+            request_mode TEXT NOT NULL,
+            request_type TEXT NOT NULL DEFAULT 'LOCK',
+            request_status TEXT NOT NULL DEFAULT 'GRANT',
+            request_session_id INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS __sys_dm_hadr_replica_states_cache (
+            database_id INTEGER PRIMARY KEY,
+            is_local INTEGER NOT NULL DEFAULT 1,
+            synchronization_state INTEGER NOT NULL DEFAULT 2,
+            synchronization_state_desc TEXT NOT NULL DEFAULT 'SYNCHRONIZED',
+            synchronization_health INTEGER NOT NULL DEFAULT 2,
+            synchronization_health_desc TEXT NOT NULL DEFAULT 'HEALTHY',
+            is_primary_replica INTEGER NOT NULL DEFAULT 1
+        );
+
         CREATE TABLE IF NOT EXISTS __sys_modules (
             object_id INTEGER PRIMARY KEY AUTOINCREMENT,
             schema_id INTEGER NOT NULL,
@@ -1738,6 +1793,199 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
           ON t.is_user_table = 1
          AND instr(LOWER(m.definition), LOWER(t.name)) > 0
         JOIN __sys_schemas s ON s.schema_id = t.schema_id;
+
+        DROP VIEW IF EXISTS __view_sys_data_spaces;
+        CREATE VIEW __view_sys_data_spaces AS
+        SELECT 1 AS data_space_id, 'PRIMARY' AS name, 'FG' AS type, 'ROWS_FILEGROUP' AS type_desc, 1 AS is_default, 0 AS is_system;
+
+        DROP VIEW IF EXISTS __view_sys_messages;
+        CREATE VIEW __view_sys_messages AS
+        SELECT message_id, language_id, severity, is_event_logged, text FROM __sys_messages_cache
+        UNION ALL
+        SELECT 50000 AS message_id, 1033 AS language_id, 16 AS severity, 0 AS is_event_logged, '%s' AS text
+        WHERE NOT EXISTS (SELECT 1 FROM __sys_messages_cache WHERE message_id = 50000);
+
+        DROP VIEW IF EXISTS __view_sys_sysmessages;
+        CREATE VIEW __view_sys_sysmessages AS
+        SELECT message_id AS error, severity, 0 AS dlevel, text AS description, language_id AS msglangid
+        FROM __view_sys_messages;
+
+        DROP VIEW IF EXISTS __view_sys_sysconfigures;
+        CREATE VIEW __view_sys_sysconfigures AS
+        SELECT configuration_id AS config, value, name AS comment,
+               CASE WHEN is_dynamic = 1 THEN 1 ELSE 0 END AS status
+        FROM __sys_configs_cache;
+
+        DROP VIEW IF EXISTS __view_sys_sysusers;
+        CREATE VIEW __view_sys_sysusers AS
+        SELECT principal_id AS uid,
+               CASE WHEN type = 'R' THEN 0 ELSE 1 END AS status,
+               name,
+               CAST(principal_id AS BLOB) AS sid,
+               0 AS roles,
+               create_date AS createdate,
+               create_date AS updatedate,
+               CASE WHEN type = 'R' THEN 1 ELSE 0 END AS islogin,
+               CASE WHEN type = 'R' THEN 1 ELSE 0 END AS issqlrole,
+               CASE WHEN type = 'S' THEN 1 ELSE 0 END AS issqluser
+        FROM __sys_principals;
+
+        DROP VIEW IF EXISTS __view_sys_syslogins;
+        CREATE VIEW __view_sys_syslogins AS
+        SELECT sid, 0 AS status, create_date AS createdate, create_date AS updatedate,
+               name, dbname, 'us_english' AS language,
+               CASE WHEN name = 'sa' COLLATE SQL_Latin1_General_CP1_CI_AS THEN 1 ELSE 0 END AS sysadmin,
+               CASE WHEN name = 'sa' COLLATE SQL_Latin1_General_CP1_CI_AS THEN 1 ELSE 0 END AS securityadmin,
+               CASE WHEN name = 'sa' COLLATE SQL_Latin1_General_CP1_CI_AS THEN 1 ELSE 0 END AS serveradmin,
+               CASE WHEN name = 'sa' COLLATE SQL_Latin1_General_CP1_CI_AS THEN 1 ELSE 0 END AS setupadmin,
+               CASE WHEN name = 'sa' COLLATE SQL_Latin1_General_CP1_CI_AS THEN 1 ELSE 0 END AS processadmin,
+               CASE WHEN name = 'sa' COLLATE SQL_Latin1_General_CP1_CI_AS THEN 1 ELSE 0 END AS diskadmin,
+               CASE WHEN name = 'sa' COLLATE SQL_Latin1_General_CP1_CI_AS THEN 1 ELSE 0 END AS dbcreator,
+               CASE WHEN name = 'sa' COLLATE SQL_Latin1_General_CP1_CI_AS THEN 1 ELSE 0 END AS bulkadmin,
+               name AS loginname
+        FROM __sys_syslogins_cache;
+
+        DROP VIEW IF EXISTS __view_sys_sysmembers;
+        CREATE VIEW __view_sys_sysmembers AS
+        SELECT role_principal_id AS groupuid, member_principal_id AS memberuid
+        FROM __sys_role_members;
+
+        DROP VIEW IF EXISTS __view_sys_server_permissions;
+        CREATE VIEW __view_sys_server_permissions AS
+        SELECT 'SERVER' AS class_desc, 0 AS major_id, 0 AS minor_id,
+               1 AS grantee_principal_id, 1 AS grantor_principal_id,
+               'COSQ' AS type, 'CONNECT SQL' AS permission_name, 'G' AS state, 'GRANT' AS state_desc;
+
+        DROP VIEW IF EXISTS __view_sys_server_role_members;
+        CREATE VIEW __view_sys_server_role_members AS
+        SELECT role_principal_id, member_principal_id
+        FROM __sys_server_role_members_cache;
+
+        DROP VIEW IF EXISTS __view_sys_stats_columns;
+        CREATE VIEW __view_sys_stats_columns AS
+        SELECT ic.object_id, ic.index_id AS stats_id, ic.key_ordinal AS stats_column_id, ic.column_id
+        FROM __sys_index_columns ic
+        WHERE ic.is_included_column = 0;
+
+        DROP VIEW IF EXISTS __view_sys_all_parameters;
+        CREATE VIEW __view_sys_all_parameters AS
+        SELECT object_id, name, parameter_id, system_type_id, system_type_id AS user_type_id,
+               max_length, precision, scale, is_output, has_default_value
+        FROM __sys_parameters;
+
+        DROP VIEW IF EXISTS __view_sys_system_views;
+        CREATE VIEW __view_sys_system_views AS
+        SELECT 'tables' AS name, -1 AS object_id, 4 AS schema_id, 0 AS parent_object_id, 'V' AS type, 'VIEW' AS type_desc
+        UNION ALL SELECT 'columns', -2, 4, 0, 'V', 'VIEW'
+        UNION ALL SELECT 'objects', -3, 4, 0, 'V', 'VIEW'
+        UNION ALL SELECT 'views', -4, 4, 0, 'V', 'VIEW'
+        UNION ALL SELECT 'procedures', -5, 4, 0, 'V', 'VIEW';
+
+        DROP VIEW IF EXISTS __view_sys_system_sql_modules;
+        CREATE VIEW __view_sys_system_sql_modules AS
+        SELECT object_id, definition, 1 AS uses_ansi_nulls, 1 AS uses_quoted_identifier
+        FROM __sys_modules
+        WHERE object_id < 0;
+
+        DROP VIEW IF EXISTS __view_sys_xml_schema_collections;
+        CREATE VIEW __view_sys_xml_schema_collections AS
+        SELECT 1 AS xml_collection_id, 4 AS schema_id, 1 AS principal_id, 'sys' AS name,
+               '2022-01-01 00:00:00.000' AS create_date, '2022-01-01 00:00:00.000' AS modify_date;
+
+        DROP VIEW IF EXISTS __view_sys_dm_tran_locks;
+        CREATE VIEW __view_sys_dm_tran_locks AS
+        SELECT resource_type, resource_database_id, resource_associated_entity_id,
+               resource_description, request_mode, request_type, request_status, request_session_id
+        FROM __sys_dm_tran_locks_cache;
+
+        DROP VIEW IF EXISTS __view_sys_dm_os_sys_info;
+        CREATE VIEW __view_sys_dm_os_sys_info AS
+        SELECT 4 AS cpu_count, 1 AS hyperthread_ratio, 8388608 AS physical_memory_kb,
+               8388608 AS virtual_memory_kb, 4 AS max_workers_count, 1 AS scheduler_count;
+
+        DROP VIEW IF EXISTS __view_sys_dm_os_host_info;
+        CREATE VIEW __view_sys_dm_os_host_info AS
+        SELECT 'Linux' AS host_platform, 'Ubuntu' AS host_distribution, '22.04' AS host_release, 'en-US' AS os_language_version;
+
+        DROP VIEW IF EXISTS __view_sys_dm_db_partition_stats;
+        CREATE VIEW __view_sys_dm_db_partition_stats AS
+        SELECT p.partition_id, p.object_id, p.index_id, p.partition_number,
+               COALESCE(ts.row_count, p.rows) AS row_count,
+               COALESCE(ts.page_count, 1) AS in_row_data_page_count,
+               COALESCE(ts.page_count, 1) AS used_page_count,
+               COALESCE(ts.page_count, 1) AS reserved_page_count
+        FROM __view_sys_partitions p
+        LEFT JOIN __sys_table_stats ts ON ts.object_id = p.object_id;
+
+        DROP VIEW IF EXISTS __view_sys_dm_hadr_database_replica_states;
+        CREATE VIEW __view_sys_dm_hadr_database_replica_states AS
+        SELECT database_id, is_local, synchronization_state, synchronization_state_desc,
+               synchronization_health, synchronization_health_desc, is_primary_replica
+        FROM __sys_dm_hadr_replica_states_cache;
+
+        DROP VIEW IF EXISTS __view_info_table_privileges;
+        CREATE VIEW __view_info_table_privileges AS
+        SELECT 'dbo' AS GRANTOR, pr.name AS GRANTEE, tsql_db_name() AS TABLE_CATALOG,
+               s.name AS TABLE_SCHEMA, t.name AS TABLE_NAME,
+               p.permission_name AS PRIVILEGE_TYPE, 'NO' AS IS_GRANTABLE
+        FROM __sys_permissions p
+        JOIN __sys_principals pr ON pr.principal_id = p.grantee_principal_id
+        JOIN __sys_tables t ON t.object_id = p.major_id
+        JOIN __sys_schemas s ON s.schema_id = t.schema_id
+        WHERE p.class_desc = 'OBJECT_OR_COLUMN' AND p.state = 'G';
+
+        DROP VIEW IF EXISTS __view_info_column_privileges;
+        CREATE VIEW __view_info_column_privileges AS
+        SELECT 'dbo' AS GRANTOR, pr.name AS GRANTEE, tsql_db_name() AS TABLE_CATALOG,
+               s.name AS TABLE_SCHEMA, t.name AS TABLE_NAME, c.name AS COLUMN_NAME,
+               p.permission_name AS PRIVILEGE_TYPE, 'NO' AS IS_GRANTABLE
+        FROM __sys_permissions p
+        JOIN __sys_principals pr ON pr.principal_id = p.grantee_principal_id
+        JOIN __sys_tables t ON t.object_id = p.major_id
+        JOIN __sys_schemas s ON s.schema_id = t.schema_id
+        JOIN __sys_columns c ON c.object_id = t.object_id
+        WHERE p.class_desc = 'OBJECT_OR_COLUMN' AND p.state = 'G';
+
+        DROP VIEW IF EXISTS __view_info_routine_columns;
+        CREATE VIEW __view_info_routine_columns AS
+        SELECT tsql_db_name() AS TABLE_CATALOG, s.name AS TABLE_SCHEMA, m.name AS TABLE_NAME,
+               CAST(NULL AS TEXT) AS COLUMN_NAME, 0 AS ORDINAL_POSITION, CAST(NULL AS TEXT) AS DATA_TYPE
+        FROM __sys_modules m
+        JOIN __sys_schemas s ON s.schema_id = m.schema_id
+        WHERE 0 = 1;
+
+        DROP VIEW IF EXISTS __view_info_view_table_usage;
+        CREATE VIEW __view_info_view_table_usage AS
+        SELECT DISTINCT tsql_db_name() AS VIEW_CATALOG, sv.name AS VIEW_SCHEMA, m.name AS VIEW_NAME,
+               tsql_db_name() AS TABLE_CATALOG, st.name AS TABLE_SCHEMA, t.name AS TABLE_NAME
+        FROM __sys_modules m
+        JOIN __sys_schemas sv ON sv.schema_id = m.schema_id
+        JOIN __sys_tables t ON t.is_user_table = 1 AND instr(LOWER(m.definition), LOWER(t.name)) > 0
+        JOIN __sys_schemas st ON st.schema_id = t.schema_id
+        WHERE m.object_type = 'V';
+
+        DROP VIEW IF EXISTS __view_info_view_column_usage;
+        CREATE VIEW __view_info_view_column_usage AS
+        SELECT DISTINCT tsql_db_name() AS VIEW_CATALOG, sv.name AS VIEW_SCHEMA, m.name AS VIEW_NAME,
+               tsql_db_name() AS TABLE_CATALOG, st.name AS TABLE_SCHEMA, t.name AS TABLE_NAME, c.name AS COLUMN_NAME
+        FROM __sys_modules m
+        JOIN __sys_schemas sv ON sv.schema_id = m.schema_id
+        JOIN __sys_tables t ON t.is_user_table = 1 AND instr(LOWER(m.definition), LOWER(t.name)) > 0
+        JOIN __sys_schemas st ON st.schema_id = t.schema_id
+        JOIN __sys_columns c ON c.object_id = t.object_id AND instr(LOWER(m.definition), LOWER(c.name)) > 0
+        WHERE m.object_type = 'V';
+
+        DROP VIEW IF EXISTS __view_info_constraint_table_usage;
+        CREATE VIEW __view_info_constraint_table_usage AS
+        SELECT TABLE_CATALOG, TABLE_SCHEMA, TABLE_NAME, CONSTRAINT_CATALOG, CONSTRAINT_SCHEMA, CONSTRAINT_NAME
+        FROM __view_info_table_constraints;
+
+        DROP VIEW IF EXISTS __view_info_domain_constraints;
+        CREATE VIEW __view_info_domain_constraints AS
+        SELECT DOMAIN_CATALOG AS CONSTRAINT_CATALOG, DOMAIN_SCHEMA AS CONSTRAINT_SCHEMA,
+               ('CK_' || DOMAIN_NAME) AS CONSTRAINT_NAME,
+               DOMAIN_CATALOG, DOMAIN_SCHEMA, DOMAIN_NAME, 'NO' AS IS_DEFERRABLE, 'NO' AS INITIALLY_DEFERRED
+        FROM __view_info_domains WHERE 0 = 1;
         "#,
         )
         .map_err(|e| SqlError::internal(format!("Failed to initialize catalog: {e}")))?;
@@ -1863,6 +2111,110 @@ pub fn sync_databases_cache(
             Err(e)
         }
     }
+}
+
+pub fn sync_messages_cache(
+    conn: &Connection,
+    msgs: &[(i32, i32, i32, bool, String)],
+) -> Result<(), SqlError> {
+    conn.execute("DELETE FROM __sys_messages_cache", [])
+        .map_err(|e| SqlError::internal(e.to_string()))?;
+    for (id, lang, sev, is_log, txt) in msgs {
+        conn.execute(
+            "INSERT INTO __sys_messages_cache (message_id, language_id, severity, is_event_logged, text) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, lang, sev, i32::from(*is_log), txt],
+        )
+        .map_err(|e| SqlError::internal(e.to_string()))?;
+    }
+    Ok(())
+}
+
+/// Row tuple for `sys.configurations` (`configuration_id`, `name`, `value`,
+/// `minimum`, `maximum`, `value_in_use`, `description`, `is_dynamic`, `is_advanced`).
+pub type ConfigurationRow = (i32, String, i32, i32, i32, i32, String, bool, bool);
+
+pub fn sync_configs_cache(
+    conn: &Connection,
+    cfgs: &[ConfigurationRow],
+) -> Result<(), SqlError> {
+    conn.execute("DELETE FROM __sys_configs_cache", [])
+        .map_err(|e| SqlError::internal(e.to_string()))?;
+    for (id, name, val, mn, mx, vu, desc, dyn_f, adv_f) in cfgs {
+        conn.execute(
+            "INSERT INTO __sys_configs_cache (configuration_id, name, value, minimum, maximum, value_in_use, description, is_dynamic, is_advanced) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![id, name, val, mn, mx, vu, desc, i32::from(*dyn_f), i32::from(*adv_f)],
+        )
+        .map_err(|e| SqlError::internal(e.to_string()))?;
+    }
+    Ok(())
+}
+
+pub fn sync_syslogins_cache(
+    conn: &Connection,
+    logins: &[(i32, String, String, String, Vec<u8>)],
+) -> Result<(), SqlError> {
+    conn.execute("DELETE FROM __sys_syslogins_cache", [])
+        .map_err(|e| SqlError::internal(e.to_string()))?;
+    for (id, name, ddb, cd, sid) in logins {
+        conn.execute(
+            "INSERT INTO __sys_syslogins_cache (principal_id, name, dbname, create_date, sid) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, name, ddb, cd, sid],
+        )
+        .map_err(|e| SqlError::internal(e.to_string()))?;
+    }
+    Ok(())
+}
+
+pub fn sync_server_role_members_cache(
+    conn: &Connection,
+    members: &[(i32, i32, String, String)],
+) -> Result<(), SqlError> {
+    conn.execute("DELETE FROM __sys_server_role_members_cache", [])
+        .map_err(|e| SqlError::internal(e.to_string()))?;
+    for (rid, mid, _, _) in members {
+        conn.execute(
+            "INSERT OR IGNORE INTO __sys_server_role_members_cache (role_principal_id, member_principal_id) VALUES (?1, ?2)",
+            params![rid, mid],
+        )
+        .map_err(|e| SqlError::internal(e.to_string()))?;
+    }
+    Ok(())
+}
+
+pub fn sync_dm_tran_locks_cache(
+    conn: &Connection,
+    db_id: i64,
+    locks: &[(u64, String, i64, Option<String>, &'static str)],
+) -> Result<(), SqlError> {
+    conn.execute("DELETE FROM __sys_dm_tran_locks_cache", [])
+        .map_err(|e| SqlError::internal(e.to_string()))?;
+    for (sess_id, _db_name, oid, row_key, mode) in locks {
+        let rtype = if row_key.is_some() { "KEY" } else { "OBJECT" };
+        let rdesc = row_key.as_deref().unwrap_or("");
+        conn.execute(
+            "INSERT INTO __sys_dm_tran_locks_cache (resource_type, resource_database_id, resource_associated_entity_id, resource_description, request_mode, request_type, request_status, request_session_id) VALUES (?1, ?2, ?3, ?4, ?5, 'LOCK', 'GRANT', ?6)",
+            params![rtype, db_id, oid, rdesc, mode, *sess_id as i64],
+        )
+        .map_err(|e| SqlError::internal(e.to_string()))?;
+    }
+    Ok(())
+}
+
+pub fn sync_dm_hadr_replica_states_cache(
+    conn: &Connection,
+    db_ids: &[i64],
+    is_primary: bool,
+) -> Result<(), SqlError> {
+    conn.execute("DELETE FROM __sys_dm_hadr_replica_states_cache", [])
+        .map_err(|e| SqlError::internal(e.to_string()))?;
+    for db_id in db_ids {
+        conn.execute(
+            "INSERT INTO __sys_dm_hadr_replica_states_cache (database_id, is_local, synchronization_state, synchronization_state_desc, synchronization_health, synchronization_health_desc, is_primary_replica) VALUES (?1, 1, 2, 'SYNCHRONIZED', 2, 'HEALTHY', ?2)",
+            params![db_id, i32::from(is_primary)],
+        )
+        .map_err(|e| SqlError::internal(e.to_string()))?;
+    }
+    Ok(())
 }
 
 pub type ServerCacheRow = (i64, String, String, String, String, Option<String>, bool);
@@ -4084,6 +4436,306 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
                 sys_col(13, "referenced_minor_id", SqlType::Int, true),
                 sys_col(14, "is_caller_dependent", SqlType::Bit, false),
                 sys_col(15, "is_ambiguous", SqlType::Bit, false),
+            ],
+        )),
+        ("SYS", "DATA_SPACES") => Some((
+            "__view_sys_data_spaces",
+            vec![
+                sys_col(1, "data_space_id", SqlType::Int, false),
+                sys_col(2, "name", SqlType::NVarChar(Some(128)), false),
+                sys_col(3, "type", SqlType::Char(2), false),
+                sys_col(4, "type_desc", SqlType::NVarChar(Some(60)), true),
+                sys_col(5, "is_default", SqlType::Bit, false),
+                sys_col(6, "is_system", SqlType::Bit, false),
+            ],
+        )),
+        ("SYS", "MESSAGES") => Some((
+            "__view_sys_messages",
+            vec![
+                sys_col(1, "message_id", SqlType::Int, false),
+                sys_col(2, "language_id", SqlType::SmallInt, false),
+                sys_col(3, "severity", SqlType::TinyInt, true),
+                sys_col(4, "is_event_logged", SqlType::Bit, false),
+                sys_col(5, "text", SqlType::NVarChar(Some(2048)), false),
+            ],
+        )),
+        ("SYS", "SYSMESSAGES") => Some((
+            "__view_sys_sysmessages",
+            vec![
+                sys_col(1, "error", SqlType::Int, false),
+                sys_col(2, "severity", SqlType::TinyInt, true),
+                sys_col(3, "dlevel", SqlType::SmallInt, true),
+                sys_col(4, "description", SqlType::NVarChar(Some(255)), true),
+                sys_col(5, "msglangid", SqlType::SmallInt, false),
+            ],
+        )),
+        ("SYS", "SYSCONFIGURES") | ("SYS", "SYSCURCONFIGS") => Some((
+            "__view_sys_sysconfigures",
+            vec![
+                sys_col(1, "config", SqlType::SmallInt, false),
+                sys_col(2, "value", SqlType::Int, false),
+                sys_col(3, "comment", SqlType::NVarChar(Some(255)), false),
+                sys_col(4, "status", SqlType::SmallInt, false),
+            ],
+        )),
+        ("SYS", "SYSUSERS") => Some((
+            "__view_sys_sysusers",
+            vec![
+                sys_col(1, "uid", SqlType::SmallInt, false),
+                sys_col(2, "status", SqlType::SmallInt, true),
+                sys_col(3, "name", SqlType::NVarChar(Some(128)), false),
+                sys_col(4, "sid", SqlType::VarBinary(Some(85)), true),
+                sys_col(5, "roles", SqlType::VarBinary(Some(2048)), true),
+                sys_col(6, "createdate", SqlType::DateTime, false),
+                sys_col(7, "updatedate", SqlType::DateTime, false),
+                sys_col(8, "islogin", SqlType::Int, true),
+                sys_col(9, "issqlrole", SqlType::Int, true),
+                sys_col(10, "issqluser", SqlType::Int, true),
+            ],
+        )),
+        ("SYS", "SYSLOGINS") => Some((
+            "__view_sys_syslogins",
+            vec![
+                sys_col(1, "sid", SqlType::VarBinary(Some(85)), true),
+                sys_col(2, "status", SqlType::SmallInt, true),
+                sys_col(3, "createdate", SqlType::DateTime, false),
+                sys_col(4, "updatedate", SqlType::DateTime, false),
+                sys_col(5, "name", SqlType::NVarChar(Some(128)), false),
+                sys_col(6, "dbname", SqlType::NVarChar(Some(128)), true),
+                sys_col(7, "language", SqlType::NVarChar(Some(128)), true),
+                sys_col(8, "sysadmin", SqlType::Int, true),
+                sys_col(9, "securityadmin", SqlType::Int, true),
+                sys_col(10, "serveradmin", SqlType::Int, true),
+                sys_col(11, "setupadmin", SqlType::Int, true),
+                sys_col(12, "processadmin", SqlType::Int, true),
+                sys_col(13, "diskadmin", SqlType::Int, true),
+                sys_col(14, "dbcreator", SqlType::Int, true),
+                sys_col(15, "bulkadmin", SqlType::Int, true),
+                sys_col(16, "loginname", SqlType::NVarChar(Some(128)), false),
+            ],
+        )),
+        ("SYS", "SYSMEMBERS") => Some((
+            "__view_sys_sysmembers",
+            vec![
+                sys_col(1, "groupuid", SqlType::SmallInt, false),
+                sys_col(2, "memberuid", SqlType::SmallInt, false),
+            ],
+        )),
+        ("SYS", "SERVER_PERMISSIONS") => Some((
+            "__view_sys_server_permissions",
+            vec![
+                sys_col(1, "class_desc", SqlType::NVarChar(Some(60)), true),
+                sys_col(2, "major_id", SqlType::Int, false),
+                sys_col(3, "minor_id", SqlType::Int, false),
+                sys_col(4, "grantee_principal_id", SqlType::Int, false),
+                sys_col(5, "grantor_principal_id", SqlType::Int, false),
+                sys_col(6, "type", SqlType::Char(4), false),
+                sys_col(7, "permission_name", SqlType::NVarChar(Some(128)), true),
+                sys_col(8, "state", SqlType::Char(1), false),
+                sys_col(9, "state_desc", SqlType::NVarChar(Some(60)), true),
+            ],
+        )),
+        ("SYS", "SERVER_ROLE_MEMBERS") => Some((
+            "__view_sys_server_role_members",
+            vec![
+                sys_col(1, "role_principal_id", SqlType::Int, false),
+                sys_col(2, "member_principal_id", SqlType::Int, false),
+            ],
+        )),
+        ("SYS", "STATS_COLUMNS") => Some((
+            "__view_sys_stats_columns",
+            vec![
+                sys_col(1, "object_id", SqlType::Int, false),
+                sys_col(2, "stats_id", SqlType::Int, false),
+                sys_col(3, "stats_column_id", SqlType::Int, false),
+                sys_col(4, "column_id", SqlType::Int, false),
+            ],
+        )),
+        ("SYS", "ALL_PARAMETERS") => Some((
+            "__view_sys_all_parameters",
+            vec![
+                sys_col(1, "object_id", SqlType::Int, false),
+                sys_col(2, "name", SqlType::NVarChar(Some(128)), true),
+                sys_col(3, "parameter_id", SqlType::Int, false),
+                sys_col(4, "system_type_id", SqlType::TinyInt, false),
+                sys_col(5, "user_type_id", SqlType::Int, false),
+                sys_col(6, "max_length", SqlType::SmallInt, false),
+                sys_col(7, "precision", SqlType::TinyInt, false),
+                sys_col(8, "scale", SqlType::TinyInt, false),
+                sys_col(9, "is_output", SqlType::Bit, false),
+                sys_col(10, "has_default_value", SqlType::Bit, false),
+            ],
+        )),
+        ("SYS", "SYSTEM_VIEWS") => Some((
+            "__view_sys_system_views",
+            vec![
+                sys_col(1, "name", SqlType::NVarChar(Some(128)), false),
+                sys_col(2, "object_id", SqlType::Int, false),
+                sys_col(3, "schema_id", SqlType::Int, false),
+                sys_col(4, "parent_object_id", SqlType::Int, false),
+                sys_col(5, "type", SqlType::Char(2), false),
+                sys_col(6, "type_desc", SqlType::NVarChar(Some(60)), true),
+            ],
+        )),
+        ("SYS", "SYSTEM_SQL_MODULES") => Some((
+            "__view_sys_system_sql_modules",
+            vec![
+                sys_col(1, "object_id", SqlType::Int, false),
+                sys_col(2, "definition", SqlType::NVarChar(None), true),
+                sys_col(3, "uses_ansi_nulls", SqlType::Bit, true),
+                sys_col(4, "uses_quoted_identifier", SqlType::Bit, true),
+            ],
+        )),
+        ("SYS", "XML_SCHEMA_COLLECTIONS") => Some((
+            "__view_sys_xml_schema_collections",
+            vec![
+                sys_col(1, "xml_collection_id", SqlType::Int, false),
+                sys_col(2, "schema_id", SqlType::Int, false),
+                sys_col(3, "principal_id", SqlType::Int, true),
+                sys_col(4, "name", SqlType::NVarChar(Some(128)), false),
+                sys_col(5, "create_date", SqlType::DateTime, false),
+                sys_col(6, "modify_date", SqlType::DateTime, false),
+            ],
+        )),
+        ("SYS", "DM_TRAN_LOCKS") => Some((
+            "__view_sys_dm_tran_locks",
+            vec![
+                sys_col(1, "resource_type", SqlType::NVarChar(Some(60)), false),
+                sys_col(2, "resource_database_id", SqlType::Int, false),
+                sys_col(3, "resource_associated_entity_id", SqlType::BigInt, false),
+                sys_col(4, "resource_description", SqlType::NVarChar(Some(256)), false),
+                sys_col(5, "request_mode", SqlType::NVarChar(Some(60)), false),
+                sys_col(6, "request_type", SqlType::NVarChar(Some(60)), false),
+                sys_col(7, "request_status", SqlType::NVarChar(Some(60)), false),
+                sys_col(8, "request_session_id", SqlType::Int, false),
+            ],
+        )),
+        ("SYS", "DM_OS_SYS_INFO") => Some((
+            "__view_sys_dm_os_sys_info",
+            vec![
+                sys_col(1, "cpu_count", SqlType::Int, false),
+                sys_col(2, "hyperthread_ratio", SqlType::Int, false),
+                sys_col(3, "physical_memory_kb", SqlType::BigInt, false),
+                sys_col(4, "virtual_memory_kb", SqlType::BigInt, false),
+                sys_col(5, "max_workers_count", SqlType::Int, false),
+                sys_col(6, "scheduler_count", SqlType::Int, false),
+            ],
+        )),
+        ("SYS", "DM_OS_HOST_INFO") => Some((
+            "__view_sys_dm_os_host_info",
+            vec![
+                sys_col(1, "host_platform", SqlType::NVarChar(Some(256)), false),
+                sys_col(2, "host_distribution", SqlType::NVarChar(Some(256)), false),
+                sys_col(3, "host_release", SqlType::NVarChar(Some(256)), false),
+                sys_col(4, "os_language_version", SqlType::NVarChar(Some(256)), false),
+            ],
+        )),
+        ("SYS", "DM_DB_PARTITION_STATS") => Some((
+            "__view_sys_dm_db_partition_stats",
+            vec![
+                sys_col(1, "partition_id", SqlType::BigInt, true),
+                sys_col(2, "object_id", SqlType::Int, false),
+                sys_col(3, "index_id", SqlType::Int, false),
+                sys_col(4, "partition_number", SqlType::Int, false),
+                sys_col(5, "row_count", SqlType::BigInt, false),
+                sys_col(6, "in_row_data_page_count", SqlType::BigInt, false),
+                sys_col(7, "used_page_count", SqlType::BigInt, false),
+                sys_col(8, "reserved_page_count", SqlType::BigInt, false),
+            ],
+        )),
+        ("SYS", "DM_HADR_DATABASE_REPLICA_STATES") => Some((
+            "__view_sys_dm_hadr_database_replica_states",
+            vec![
+                sys_col(1, "database_id", SqlType::Int, false),
+                sys_col(2, "is_local", SqlType::Bit, false),
+                sys_col(3, "synchronization_state", SqlType::TinyInt, false),
+                sys_col(4, "synchronization_state_desc", SqlType::NVarChar(Some(60)), false),
+                sys_col(5, "synchronization_health", SqlType::TinyInt, false),
+                sys_col(6, "synchronization_health_desc", SqlType::NVarChar(Some(60)), false),
+                sys_col(7, "is_primary_replica", SqlType::Bit, false),
+            ],
+        )),
+        ("INFORMATION_SCHEMA", "TABLE_PRIVILEGES") => Some((
+            "__view_info_table_privileges",
+            vec![
+                sys_col(1, "GRANTOR", SqlType::NVarChar(Some(128)), true),
+                sys_col(2, "GRANTEE", SqlType::NVarChar(Some(128)), true),
+                sys_col(3, "TABLE_CATALOG", SqlType::NVarChar(Some(128)), true),
+                sys_col(4, "TABLE_SCHEMA", SqlType::NVarChar(Some(128)), true),
+                sys_col(5, "TABLE_NAME", SqlType::NVarChar(Some(128)), false),
+                sys_col(6, "PRIVILEGE_TYPE", SqlType::VarChar(Some(10)), true),
+                sys_col(7, "IS_GRANTABLE", SqlType::VarChar(Some(3)), true),
+            ],
+        )),
+        ("INFORMATION_SCHEMA", "COLUMN_PRIVILEGES") => Some((
+            "__view_info_column_privileges",
+            vec![
+                sys_col(1, "GRANTOR", SqlType::NVarChar(Some(128)), true),
+                sys_col(2, "GRANTEE", SqlType::NVarChar(Some(128)), true),
+                sys_col(3, "TABLE_CATALOG", SqlType::NVarChar(Some(128)), true),
+                sys_col(4, "TABLE_SCHEMA", SqlType::NVarChar(Some(128)), true),
+                sys_col(5, "TABLE_NAME", SqlType::NVarChar(Some(128)), false),
+                sys_col(6, "COLUMN_NAME", SqlType::NVarChar(Some(128)), false),
+                sys_col(7, "PRIVILEGE_TYPE", SqlType::VarChar(Some(10)), true),
+                sys_col(8, "IS_GRANTABLE", SqlType::VarChar(Some(3)), true),
+            ],
+        )),
+        ("INFORMATION_SCHEMA", "ROUTINE_COLUMNS") => Some((
+            "__view_info_routine_columns",
+            vec![
+                sys_col(1, "TABLE_CATALOG", SqlType::NVarChar(Some(128)), true),
+                sys_col(2, "TABLE_SCHEMA", SqlType::NVarChar(Some(128)), true),
+                sys_col(3, "TABLE_NAME", SqlType::NVarChar(Some(128)), false),
+                sys_col(4, "COLUMN_NAME", SqlType::NVarChar(Some(128)), false),
+                sys_col(5, "ORDINAL_POSITION", SqlType::Int, false),
+                sys_col(6, "DATA_TYPE", SqlType::NVarChar(Some(128)), true),
+            ],
+        )),
+        ("INFORMATION_SCHEMA", "VIEW_TABLE_USAGE") => Some((
+            "__view_info_view_table_usage",
+            vec![
+                sys_col(1, "VIEW_CATALOG", SqlType::NVarChar(Some(128)), true),
+                sys_col(2, "VIEW_SCHEMA", SqlType::NVarChar(Some(128)), true),
+                sys_col(3, "VIEW_NAME", SqlType::NVarChar(Some(128)), false),
+                sys_col(4, "TABLE_CATALOG", SqlType::NVarChar(Some(128)), true),
+                sys_col(5, "TABLE_SCHEMA", SqlType::NVarChar(Some(128)), true),
+                sys_col(6, "TABLE_NAME", SqlType::NVarChar(Some(128)), false),
+            ],
+        )),
+        ("INFORMATION_SCHEMA", "VIEW_COLUMN_USAGE") => Some((
+            "__view_info_view_column_usage",
+            vec![
+                sys_col(1, "VIEW_CATALOG", SqlType::NVarChar(Some(128)), true),
+                sys_col(2, "VIEW_SCHEMA", SqlType::NVarChar(Some(128)), true),
+                sys_col(3, "VIEW_NAME", SqlType::NVarChar(Some(128)), false),
+                sys_col(4, "TABLE_CATALOG", SqlType::NVarChar(Some(128)), true),
+                sys_col(5, "TABLE_SCHEMA", SqlType::NVarChar(Some(128)), true),
+                sys_col(6, "TABLE_NAME", SqlType::NVarChar(Some(128)), false),
+                sys_col(7, "COLUMN_NAME", SqlType::NVarChar(Some(128)), false),
+            ],
+        )),
+        ("INFORMATION_SCHEMA", "CONSTRAINT_TABLE_USAGE") => Some((
+            "__view_info_constraint_table_usage",
+            vec![
+                sys_col(1, "TABLE_CATALOG", SqlType::NVarChar(Some(128)), true),
+                sys_col(2, "TABLE_SCHEMA", SqlType::NVarChar(Some(128)), true),
+                sys_col(3, "TABLE_NAME", SqlType::NVarChar(Some(128)), false),
+                sys_col(4, "CONSTRAINT_CATALOG", SqlType::NVarChar(Some(128)), true),
+                sys_col(5, "CONSTRAINT_SCHEMA", SqlType::NVarChar(Some(128)), true),
+                sys_col(6, "CONSTRAINT_NAME", SqlType::NVarChar(Some(128)), false),
+            ],
+        )),
+        ("INFORMATION_SCHEMA", "DOMAIN_CONSTRAINTS") => Some((
+            "__view_info_domain_constraints",
+            vec![
+                sys_col(1, "CONSTRAINT_CATALOG", SqlType::NVarChar(Some(128)), true),
+                sys_col(2, "CONSTRAINT_SCHEMA", SqlType::NVarChar(Some(128)), true),
+                sys_col(3, "CONSTRAINT_NAME", SqlType::NVarChar(Some(128)), false),
+                sys_col(4, "DOMAIN_CATALOG", SqlType::NVarChar(Some(128)), true),
+                sys_col(5, "DOMAIN_SCHEMA", SqlType::NVarChar(Some(128)), true),
+                sys_col(6, "DOMAIN_NAME", SqlType::NVarChar(Some(128)), false),
+                sys_col(7, "IS_DEFERRABLE", SqlType::VarChar(Some(2)), false),
+                sys_col(8, "INITIALLY_DEFERRED", SqlType::VarChar(Some(2)), false),
             ],
         )),
         _ => None,

@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use pockettsql_types::SqlError;
@@ -267,6 +267,7 @@ impl LockManager {
 
 pub struct SnapshotManager {
     commit_seq: AtomicU64,
+    any_snapshot_enabled: AtomicBool,
     db_commit_versions: Mutex<HashMap<String, u64>>,
     row_versions: Mutex<HashMap<(String, i64, String), u64>>,
     db_flags: Mutex<HashMap<String, (bool, bool)>>,
@@ -282,6 +283,7 @@ impl SnapshotManager {
     pub fn new() -> Self {
         Self {
             commit_seq: AtomicU64::new(1),
+            any_snapshot_enabled: AtomicBool::new(false),
             db_commit_versions: Mutex::new(HashMap::new()),
             row_versions: Mutex::new(HashMap::new()),
             db_flags: Mutex::new(HashMap::new()),
@@ -289,6 +291,9 @@ impl SnapshotManager {
     }
 
     pub fn set_db_flags(&self, db: &str, allow_snapshot: Option<bool>, rcsi: Option<bool>) {
+        if allow_snapshot == Some(true) || rcsi == Some(true) {
+            self.any_snapshot_enabled.store(true, Ordering::Release);
+        }
         let key = db.to_ascii_lowercase();
         let mut guard = self.db_flags.lock();
         let entry = guard.entry(key).or_insert((false, false));
@@ -301,6 +306,9 @@ impl SnapshotManager {
     }
 
     pub fn db_flags(&self, db: &str) -> (bool, bool) {
+        if !self.any_snapshot_enabled.load(Ordering::Relaxed) {
+            return (false, false);
+        }
         self.db_flags
             .lock()
             .get(&db.to_ascii_lowercase())
@@ -309,6 +317,7 @@ impl SnapshotManager {
     }
 
     pub fn begin_snapshot(&self, db: &str) -> u64 {
+        self.any_snapshot_enabled.store(true, Ordering::Release);
         let key = db.to_ascii_lowercase();
         *self
             .db_commit_versions
@@ -342,6 +351,9 @@ impl SnapshotManager {
     }
 
     pub fn record_commit(&self, db: &str, touched_rows: &[(i64, String)]) -> u64 {
+        if !self.any_snapshot_enabled.load(Ordering::Relaxed) {
+            return self.commit_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        }
         let ver = self.commit_seq.fetch_add(1, Ordering::AcqRel) + 1;
         let db_key = db.to_ascii_lowercase();
         self.db_commit_versions.lock().insert(db_key.clone(), ver);

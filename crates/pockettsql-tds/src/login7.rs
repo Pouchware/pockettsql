@@ -173,12 +173,40 @@ pub fn deobfuscate_password(bytes: &[u8]) -> String {
     decode_utf16le(&decoded)
 }
 
+#[inline]
+pub fn append_utf16le_into(bytes: &[u8], out: &mut String) {
+    let pairs = bytes.chunks_exact(2);
+    let mut is_ascii = true;
+    for chunk in pairs.clone() {
+        if chunk[1] != 0 || chunk[0] >= 0x80 {
+            is_ascii = false;
+            break;
+        }
+    }
+    if is_ascii {
+        out.reserve(bytes.len() / 2);
+        let vec = unsafe { out.as_mut_vec() };
+        for chunk in pairs {
+            vec.push(chunk[0]);
+        }
+        return;
+    }
+    out.reserve(bytes.len());
+    for r in std::char::decode_utf16(pairs.map(|c| u16::from_le_bytes([c[0], c[1]]))) {
+        out.push(r.unwrap_or(char::REPLACEMENT_CHARACTER));
+    }
+}
+
+#[inline]
+pub fn decode_utf16le_into(bytes: &[u8], out: &mut String) {
+    out.clear();
+    append_utf16le_into(bytes, out);
+}
+
 pub fn decode_utf16le(bytes: &[u8]) -> String {
-    let u16s: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-        .collect();
-    String::from_utf16_lossy(&u16s)
+    let mut out = String::new();
+    decode_utf16le_into(bytes, &mut out);
+    out
 }
 
 pub fn encode_utf16le(s: &str) -> Vec<u8> {

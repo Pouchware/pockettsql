@@ -23,7 +23,7 @@ pub use equiv::{EquivalenceClass, EquivalenceSet};
 pub use key::SqlKey;
 pub use plan::{
     PhysicalPlan, PlannerConfig, explain_select_plan, format_plan_text, format_plan_xml,
-    try_plan_and_execute,
+    try_plan_and_execute, will_intercept_select,
 };
 pub use rewrite::rewrite_select;
 pub use stats::{

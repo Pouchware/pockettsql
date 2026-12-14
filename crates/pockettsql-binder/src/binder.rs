@@ -156,11 +156,19 @@ impl ScopeColumn {
     }
 }
 
+#[derive(Debug, Clone)]
+pub enum BoundParamOrigin {
+    Literal,
+    Var(String),
+}
+
 pub struct BindContext<'a> {
     pub conn: &'a Connection,
     pub vars: &'a dyn SessionVarsView,
     pub default_schema: &'a str,
     pub params: Vec<SqlValue>,
+    pub param_origins: Vec<BoundParamOrigin>,
+    pub has_volatile_sysvar: bool,
     pub ctes: HashMap<String, Vec<ScopeColumn>>,
     pub outer_scope: Vec<ScopeColumn>,
     pub table_aliases: Vec<(String, TableMeta)>,
@@ -180,6 +188,8 @@ impl<'a> BindContext<'a> {
             vars,
             default_schema: "dbo",
             params: Vec::new(),
+            param_origins: Vec::new(),
+            has_volatile_sysvar: false,
             ctes: HashMap::new(),
             outer_scope: Vec::new(),
             table_aliases: Vec::new(),
@@ -195,6 +205,14 @@ impl<'a> BindContext<'a> {
 
     pub fn push_param(&mut self, val: SqlValue) -> usize {
         self.params.push(val);
+        self.param_origins.push(BoundParamOrigin::Literal);
+        self.params.len()
+    }
+
+    pub fn push_var_param(&mut self, name: &str, val: SqlValue) -> usize {
+        self.params.push(val);
+        self.param_origins
+            .push(BoundParamOrigin::Var(name.to_ascii_lowercase()));
         self.params.len()
     }
 
@@ -387,6 +405,8 @@ impl<'a> BindContext<'a> {
 pub struct BoundQuery {
     pub sql: String,
     pub params: Vec<SqlValue>,
+    pub param_origins: Vec<BoundParamOrigin>,
+    pub has_volatile_sysvar: bool,
     pub columns: Vec<ColumnMeta>,
 }
 
@@ -407,6 +427,8 @@ pub fn bind_select(
     let mut ctx = BindContext::new(conn, vars);
     let mut bound = lower_select_with_ctx(stmt, &mut ctx)?;
     bound.params = std::mem::take(&mut ctx.params);
+    bound.param_origins = std::mem::take(&mut ctx.param_origins);
+    bound.has_volatile_sysvar = ctx.has_volatile_sysvar;
     Ok(bound)
 }
 
@@ -630,6 +652,8 @@ pub fn lower_select_with_ctx(
         return Ok(BoundQuery {
             sql: wrapped,
             params: Vec::new(),
+            param_origins: Vec::new(),
+            has_volatile_sysvar: false,
             columns,
         });
     }
@@ -664,6 +688,8 @@ pub fn lower_select_with_ctx(
     Ok(BoundQuery {
         sql,
         params: Vec::new(),
+        param_origins: Vec::new(),
+        has_volatile_sysvar: false,
         columns,
     })
 }

@@ -27,8 +27,8 @@ pub use functions::{
     SequenceState, SessionRuntimeInfo, parse_datetime_any, register_sqlite_extensions,
 };
 pub use instance::{
-    FileIoPolicy, Instance, LinkedServerClient, LinkedServerConfig, StorageConfig, StorageMode,
-    SyncMode,
+    DbCatalogCache, DbQueryStore, FileIoPolicy, Instance, LinkedServerClient, LinkedServerConfig,
+    StorageConfig, StorageMode, SyncMode,
 };
 pub use locks::{IsolationLevel, LockKey, LockManager, LockMode, SnapshotManager};
 pub use replication::{ReplicationHook, WalArchiver, WalEntry, parse_stop_at_utc_ms};

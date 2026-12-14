@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use chrono::Timelike;
+use pockettsql_engine::FastCellRef;
 use pockettsql_types::{
     ColumnCryptoMeta, ColumnMeta, SqlDecimal, SqlError, SqlType, SqlValue, guid_to_bytes_le,
 };
@@ -10,44 +11,145 @@ use crate::login7::encode_utf16le;
 const DEFAULT_COLLATION: [u8; 5] = [0x09, 0x04, 0xD0, 0x00, 0x34];
 const BIN2_COLLATION: [u8; 5] = [0x09, 0x04, 0x00, 0x20, 0x00];
 
+#[inline]
 pub fn write_b_varchar(buf: &mut Vec<u8>, s: &str) {
-    let utf16: Vec<u16> = s.encode_utf16().collect();
-    let len = utf16.len().min(255);
-    buf.push(len as u8);
-    for u in &utf16[..len] {
-        buf.extend_from_slice(&u.to_le_bytes());
+    let len_pos = buf.len();
+    buf.push(0);
+    let mut cch = 0usize;
+    if s.is_ascii() {
+        let take = s.len().min(255);
+        buf.reserve(take * 2);
+        for &b in &s.as_bytes()[..take] {
+            buf.push(b);
+            buf.push(0);
+        }
+        cch = take;
+    } else {
+        for u in s.encode_utf16() {
+            if cch >= 255 {
+                break;
+            }
+            buf.extend_from_slice(&u.to_le_bytes());
+            cch += 1;
+        }
     }
+    buf[len_pos] = cch as u8;
 }
 
+#[inline]
 pub fn write_us_varchar(buf: &mut Vec<u8>, s: &str) {
-    let utf16: Vec<u16> = s.encode_utf16().collect();
-    let len = utf16.len().min(u16::MAX as usize);
-    buf.extend_from_slice(&(len as u16).to_le_bytes());
-    for u in &utf16[..len] {
-        buf.extend_from_slice(&u.to_le_bytes());
+    let len_pos = buf.len();
+    buf.extend_from_slice(&0_u16.to_le_bytes());
+    let mut cch = 0usize;
+    if s.is_ascii() {
+        let take = s.len().min(u16::MAX as usize);
+        buf.reserve(take * 2);
+        for &b in &s.as_bytes()[..take] {
+            buf.push(b);
+            buf.push(0);
+        }
+        cch = take;
+    } else {
+        for u in s.encode_utf16() {
+            if cch >= u16::MAX as usize {
+                break;
+            }
+            buf.extend_from_slice(&u.to_le_bytes());
+            cch += 1;
+        }
     }
+    let bytes = (cch as u16).to_le_bytes();
+    buf[len_pos] = bytes[0];
+    buf[len_pos + 1] = bytes[1];
+}
+
+#[inline]
+fn write_str_utf16le_varlen(buf: &mut Vec<u8>, s: &str, max_bytes: usize) {
+    let len_pos = buf.len();
+    buf.extend_from_slice(&0_u16.to_le_bytes());
+    let max_cch = max_bytes / 2;
+    let mut written_bytes = 0usize;
+    if s.is_ascii() {
+        let take = s.len().min(max_cch);
+        buf.reserve(take * 2);
+        for &b in &s.as_bytes()[..take] {
+            buf.push(b);
+            buf.push(0);
+        }
+        written_bytes = take * 2;
+    } else {
+        for u in s.encode_utf16() {
+            if written_bytes + 2 > max_bytes {
+                break;
+            }
+            buf.extend_from_slice(&u.to_le_bytes());
+            written_bytes += 2;
+        }
+    }
+    let len_le = (written_bytes as u16).to_le_bytes();
+    buf[len_pos] = len_le[0];
+    buf[len_pos + 1] = len_le[1];
+}
+
+#[inline]
+fn write_str_utf16le_plp_aligned(buf: &mut Vec<u8>, s: &str, max_body: usize) {
+    let max_body = max_body.max(16);
+    if s.is_ascii() {
+        let raw = s.as_bytes();
+        let total_bytes = (raw.len() * 2) as u64;
+        buf.extend_from_slice(&total_bytes.to_le_bytes());
+        let mut off = 0usize;
+        while off < raw.len() {
+            let pos_after_hdr = (buf.len() + 4) % max_body;
+            let avail_in_pkt = max_body - pos_after_hdr;
+            let max_chunk_bytes = if avail_in_pkt <= 1 {
+                2
+            } else {
+                avail_in_pkt & !1
+            };
+            let take_chars = (raw.len() - off).min((max_chunk_bytes / 2).max(1));
+            let chunk_bytes = (take_chars * 2) as u32;
+            buf.extend_from_slice(&chunk_bytes.to_le_bytes());
+            buf.reserve(chunk_bytes as usize);
+            for &b in &raw[off..off + take_chars] {
+                buf.push(b);
+                buf.push(0);
+            }
+            off += take_chars;
+        }
+        buf.extend_from_slice(&0_u32.to_le_bytes());
+        return;
+    }
+    let raw = encode_utf16le(s);
+    write_plp_bytes_aligned(buf, &raw, max_body);
 }
 
 pub fn encode_envchange_str(buf: &mut Vec<u8>, env_type: u8, new_val: &str, old_val: &str) {
-    let mut body = Vec::new();
-    body.push(env_type);
-    write_b_varchar(&mut body, new_val);
-    write_b_varchar(&mut body, old_val);
     buf.push(0xE3);
-    buf.extend_from_slice(&(body.len() as u16).to_le_bytes());
-    buf.extend_from_slice(&body);
+    let len_pos = buf.len();
+    buf.extend_from_slice(&0_u16.to_le_bytes());
+    let body_start = buf.len();
+    buf.push(env_type);
+    write_b_varchar(buf, new_val);
+    write_b_varchar(buf, old_val);
+    let len_le = ((buf.len() - body_start) as u16).to_le_bytes();
+    buf[len_pos] = len_le[0];
+    buf[len_pos + 1] = len_le[1];
 }
 
 pub fn encode_envchange_bytes(buf: &mut Vec<u8>, env_type: u8, new_val: &[u8], old_val: &[u8]) {
-    let mut body = Vec::new();
-    body.push(env_type);
-    body.push(new_val.len() as u8);
-    body.extend_from_slice(new_val);
-    body.push(old_val.len() as u8);
-    body.extend_from_slice(old_val);
     buf.push(0xE3);
-    buf.extend_from_slice(&(body.len() as u16).to_le_bytes());
-    buf.extend_from_slice(&body);
+    let len_pos = buf.len();
+    buf.extend_from_slice(&0_u16.to_le_bytes());
+    let body_start = buf.len();
+    buf.push(env_type);
+    buf.push(new_val.len() as u8);
+    buf.extend_from_slice(new_val);
+    buf.push(old_val.len() as u8);
+    buf.extend_from_slice(old_val);
+    let len_le = ((buf.len() - body_start) as u16).to_le_bytes();
+    buf[len_pos] = len_le[0];
+    buf[len_pos + 1] = len_le[1];
 }
 
 pub fn encode_loginack(buf: &mut Vec<u8>, prog_name: &str) {
@@ -60,15 +162,18 @@ pub fn encode_loginack_with_version(
     prog_version: [u8; 4],
     tds_version_be: [u8; 4],
 ) {
-    let mut body = Vec::new();
-    body.push(0x01); // Interface: SQL_TSQL
-    // CRITICAL: TDSVersion in LOGINACK is big-endian!
-    body.extend_from_slice(&tds_version_be);
-    write_b_varchar(&mut body, prog_name);
-    body.extend_from_slice(&prog_version);
     buf.push(0xAD);
-    buf.extend_from_slice(&(body.len() as u16).to_le_bytes());
-    buf.extend_from_slice(&body);
+    let len_pos = buf.len();
+    buf.extend_from_slice(&0_u16.to_le_bytes());
+    let body_start = buf.len();
+    buf.push(0x01); // Interface: SQL_TSQL
+    // CRITICAL: TDSVersion in LOGINACK is big-endian!
+    buf.extend_from_slice(&tds_version_be);
+    write_b_varchar(buf, prog_name);
+    buf.extend_from_slice(&prog_version);
+    let len_le = ((buf.len() - body_start) as u16).to_le_bytes();
+    buf[len_pos] = len_le[0];
+    buf[len_pos + 1] = len_le[1];
 }
 
 pub fn encode_featureextack(buf: &mut Vec<u8>) {
@@ -115,31 +220,37 @@ pub fn encode_fedauthinfo(buf: &mut Vec<u8>, spn: &str, sts_url: &str) {
 }
 
 pub fn encode_info(buf: &mut Vec<u8>, number: i32, state: u8, class: u8, msg: &str) {
-    let mut body = Vec::new();
-    body.extend_from_slice(&number.to_le_bytes());
-    body.push(state);
-    body.push(class);
-    write_us_varchar(&mut body, msg);
-    write_b_varchar(&mut body, "pockettsql");
-    write_b_varchar(&mut body, "");
-    body.extend_from_slice(&1_i32.to_le_bytes());
     buf.push(0xAB);
-    buf.extend_from_slice(&(body.len() as u16).to_le_bytes());
-    buf.extend_from_slice(&body);
+    let len_pos = buf.len();
+    buf.extend_from_slice(&0_u16.to_le_bytes());
+    let body_start = buf.len();
+    buf.extend_from_slice(&number.to_le_bytes());
+    buf.push(state);
+    buf.push(class);
+    write_us_varchar(buf, msg);
+    write_b_varchar(buf, "pockettsql");
+    write_b_varchar(buf, "");
+    buf.extend_from_slice(&1_i32.to_le_bytes());
+    let len_le = ((buf.len() - body_start) as u16).to_le_bytes();
+    buf[len_pos] = len_le[0];
+    buf[len_pos + 1] = len_le[1];
 }
 
 pub fn encode_error(buf: &mut Vec<u8>, err: &SqlError) {
-    let mut body = Vec::new();
-    body.extend_from_slice(&err.number.to_le_bytes());
-    body.push(err.state);
-    body.push(err.severity);
-    write_us_varchar(&mut body, &err.message);
-    write_b_varchar(&mut body, "pockettsql");
-    write_b_varchar(&mut body, "");
-    body.extend_from_slice(&err.line.to_le_bytes());
     buf.push(0xAA);
-    buf.extend_from_slice(&(body.len() as u16).to_le_bytes());
-    buf.extend_from_slice(&body);
+    let len_pos = buf.len();
+    buf.extend_from_slice(&0_u16.to_le_bytes());
+    let body_start = buf.len();
+    buf.extend_from_slice(&err.number.to_le_bytes());
+    buf.push(err.state);
+    buf.push(err.severity);
+    write_us_varchar(buf, &err.message);
+    write_b_varchar(buf, "pockettsql");
+    write_b_varchar(buf, "");
+    buf.extend_from_slice(&err.line.to_le_bytes());
+    let len_le = ((buf.len() - body_start) as u16).to_le_bytes();
+    buf[len_pos] = len_le[0];
+    buf[len_pos + 1] = len_le[1];
 }
 
 pub fn encode_done(buf: &mut Vec<u8>, token: u8, status: u16, cur_cmd: u16, row_count: u64) {
@@ -157,31 +268,38 @@ pub fn encode_colmetadata_ext(buf: &mut Vec<u8>, cols: &[ColumnMeta], client_ce:
     buf.push(0x81);
     buf.extend_from_slice(&(cols.len() as u16).to_le_bytes());
 
-    let mut cek_entries: Vec<&ColumnCryptoMeta> = Vec::new();
-    let mut cek_ordinals: HashMap<(u32, u32), u16> = HashMap::new();
+    let any_ce = client_ce && cols.iter().any(|c| c.crypto_meta.is_some());
+    let mut cek_ordinals: Option<HashMap<(u32, u32), u16>> = None;
     if client_ce {
-        for col in cols {
-            if let Some(cm) = &col.crypto_meta {
-                cek_ordinals.entry((cm.database_id, cm.cek_id)).or_insert_with(|| {
-                    let ord = cek_entries.len() as u16;
-                    cek_entries.push(cm);
-                    ord
-                });
+        if any_ce {
+            let mut cek_entries: Vec<&ColumnCryptoMeta> = Vec::new();
+            let mut ordinals: HashMap<(u32, u32), u16> = HashMap::new();
+            for col in cols {
+                if let Some(cm) = &col.crypto_meta {
+                    ordinals.entry((cm.database_id, cm.cek_id)).or_insert_with(|| {
+                        let ord = cek_entries.len() as u16;
+                        cek_entries.push(cm);
+                        ord
+                    });
+                }
             }
-        }
-        buf.extend_from_slice(&(cek_entries.len() as u16).to_le_bytes());
-        for cm in &cek_entries {
-            buf.extend_from_slice(&cm.database_id.to_le_bytes());
-            buf.extend_from_slice(&cm.cek_id.to_le_bytes());
-            buf.extend_from_slice(&cm.cek_version.to_le_bytes());
-            buf.extend_from_slice(&cm.cek_md_version);
-            buf.push(1); // Count of EK_INFO
-            let val_len = cm.encrypted_cek_value.len().min(u16::MAX as usize);
-            buf.extend_from_slice(&(val_len as u16).to_le_bytes());
-            buf.extend_from_slice(&cm.encrypted_cek_value[..val_len]);
-            write_b_varchar(buf, &cm.provider_name);
-            write_us_varchar(buf, &cm.key_path);
-            write_b_varchar(buf, &cm.cek_algorithm);
+            buf.extend_from_slice(&(cek_entries.len() as u16).to_le_bytes());
+            for cm in &cek_entries {
+                buf.extend_from_slice(&cm.database_id.to_le_bytes());
+                buf.extend_from_slice(&cm.cek_id.to_le_bytes());
+                buf.extend_from_slice(&cm.cek_version.to_le_bytes());
+                buf.extend_from_slice(&cm.cek_md_version);
+                buf.push(1); // Count of EK_INFO
+                let val_len = cm.encrypted_cek_value.len().min(u16::MAX as usize);
+                buf.extend_from_slice(&(val_len as u16).to_le_bytes());
+                buf.extend_from_slice(&cm.encrypted_cek_value[..val_len]);
+                write_b_varchar(buf, &cm.provider_name);
+                write_us_varchar(buf, &cm.key_path);
+                write_b_varchar(buf, &cm.cek_algorithm);
+            }
+            cek_ordinals = Some(ordinals);
+        } else {
+            buf.extend_from_slice(&0_u16.to_le_bytes());
         }
     }
 
@@ -194,14 +312,17 @@ pub fn encode_colmetadata_ext(buf: &mut Vec<u8>, cols: &[ColumnMeta], client_ce:
         if col.is_identity {
             flags |= 0x0010;
         }
-        if client_ce && let Some(cm) = &col.crypto_meta {
+        if any_ce && let Some(cm) = &col.crypto_meta {
             flags |= 0x0800; // fEncrypted
             buf.extend_from_slice(&flags.to_le_bytes());
             // Outer wire type: BIGVARBINARY(8000)
             buf.push(0xA5);
             buf.extend_from_slice(&8000_u16.to_le_bytes());
             // CryptoMetadata
-            let ord = *cek_ordinals.get(&(cm.database_id, cm.cek_id)).unwrap_or(&0);
+            let ord = cek_ordinals
+                .as_ref()
+                .and_then(|m| m.get(&(cm.database_id, cm.cek_id)).copied())
+                .unwrap_or(0);
             buf.extend_from_slice(&ord.to_le_bytes());
             buf.extend_from_slice(&0_u32.to_le_bytes()); // Base UserType
             let coll = if cm.encryption_type == 1 {
@@ -525,11 +646,12 @@ pub fn write_type_value_with_max_body(
             buf.extend_from_slice(&guid_to_bytes_le(bytes));
         }
         SqlType::Char(_) | SqlType::VarChar(Some(_)) | SqlType::NChar(_) | SqlType::NVarChar(Some(_)) => {
-            let s = val.to_display_string();
-            let raw = encode_utf16le(&s);
-            let len = raw.len().min(8000);
-            buf.extend_from_slice(&(len as u16).to_le_bytes());
-            buf.extend_from_slice(&raw[..len]);
+            if let SqlValue::String(s) = val {
+                write_str_utf16le_varlen(buf, s, 8000);
+            } else {
+                let s = val.to_display_string();
+                write_str_utf16le_varlen(buf, &s, 8000);
+            }
         }
         SqlType::VarChar(None)
         | SqlType::NVarChar(None)
@@ -539,9 +661,12 @@ pub fn write_type_value_with_max_body(
         | SqlType::Geography
         | SqlType::Json
         | SqlType::Vector(_) => {
-            let s = val.to_display_string();
-            let raw = encode_utf16le(&s);
-            write_plp_bytes_aligned(buf, &raw, max_body);
+            if let SqlValue::String(s) = val {
+                write_str_utf16le_plp_aligned(buf, s, max_body);
+            } else {
+                let s = val.to_display_string();
+                write_str_utf16le_plp_aligned(buf, &s, max_body);
+            }
         }
         SqlType::Binary(_) | SqlType::VarBinary(Some(_)) | SqlType::RowVersion => {
             let raw = match val {
@@ -809,4 +934,267 @@ fn ticks_100ns_in_day(t: chrono::NaiveTime) -> u64 {
     let secs = t.num_seconds_from_midnight() as u64;
     let nanos = t.nanosecond() as u64;
     secs * 10_000_000 + (nanos / 100)
+}
+
+/// Zero-allocation encoder for `FastCellRef<'_>` streaming directly from SQLite `ValueRef` into `buf`.
+pub fn encode_fast_cell_with_max_body(
+    buf: &mut Vec<u8>,
+    ty: &SqlType,
+    cell: FastCellRef<'_>,
+    max_body: usize,
+) {
+    use std::io::Write;
+
+    if matches!(cell, FastCellRef::Null) {
+        let is_plp = matches!(
+            ty,
+            SqlType::VarChar(None)
+                | SqlType::NVarChar(None)
+                | SqlType::VarBinary(None)
+                | SqlType::Xml
+                | SqlType::HierarchyId
+                | SqlType::Geometry
+                | SqlType::Geography
+                | SqlType::Json
+                | SqlType::Vector(_)
+        );
+        match ty {
+            SqlType::Char(_)
+            | SqlType::VarChar(Some(_))
+            | SqlType::NChar(_)
+            | SqlType::NVarChar(Some(_))
+            | SqlType::Binary(_)
+            | SqlType::VarBinary(Some(_))
+            | SqlType::RowVersion => buf.extend_from_slice(&0xFFFF_u16.to_le_bytes()),
+            SqlType::SqlVariant => buf.extend_from_slice(&0_u32.to_le_bytes()),
+            _ if is_plp => buf.extend_from_slice(&0xFFFF_FFFF_FFFF_FFFF_u64.to_le_bytes()),
+            _ => buf.push(0),
+        }
+        return;
+    }
+
+    if let FastCellRef::Owned(sv) = cell {
+        write_type_value_with_max_body(buf, ty, &sv, max_body);
+        return;
+    }
+
+    let mut stack_buf = [0u8; 64];
+    match ty {
+        SqlType::Bit => {
+            let b = match cell {
+                FastCellRef::Bit(b) => b,
+                FastCellRef::Int(i) => i != 0,
+                FastCellRef::Float(f) => f != 0.0,
+                FastCellRef::Str(s) => s == "1" || s.eq_ignore_ascii_case("true"),
+                _ => false,
+            };
+            buf.push(1);
+            buf.push(u8::from(b));
+        }
+        SqlType::TinyInt => {
+            let v = match cell {
+                FastCellRef::Int(i) => i as u8,
+                FastCellRef::Bit(b) => u8::from(b),
+                FastCellRef::Float(f) => f as u8,
+                _ => 0,
+            };
+            buf.push(1);
+            buf.push(v);
+        }
+        SqlType::SmallInt => {
+            let v = match cell {
+                FastCellRef::Int(i) => i as i16,
+                FastCellRef::Bit(b) => i16::from(b),
+                FastCellRef::Float(f) => f as i16,
+                _ => 0,
+            };
+            buf.push(2);
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        SqlType::Int | SqlType::Null => {
+            let v = match cell {
+                FastCellRef::Int(i) => i as i32,
+                FastCellRef::Bit(b) => i32::from(b),
+                FastCellRef::Float(f) => f as i32,
+                _ => 0,
+            };
+            buf.push(4);
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        SqlType::BigInt => {
+            let v = match cell {
+                FastCellRef::Int(i) => i,
+                FastCellRef::Bit(b) => i64::from(b),
+                FastCellRef::Float(f) => f as i64,
+                _ => 0,
+            };
+            buf.push(8);
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        SqlType::Real => {
+            let f = match cell {
+                FastCellRef::Float(f) => f as f32,
+                FastCellRef::Int(i) => i as f32,
+                FastCellRef::Bit(b) => if b { 1.0 } else { 0.0 },
+                _ => 0.0,
+            };
+            buf.push(4);
+            buf.extend_from_slice(&f.to_le_bytes());
+        }
+        SqlType::Float => {
+            let f = match cell {
+                FastCellRef::Float(f) => f,
+                FastCellRef::Int(i) => i as f64,
+                FastCellRef::Bit(b) => if b { 1.0 } else { 0.0 },
+                _ => 0.0,
+            };
+            buf.push(8);
+            buf.extend_from_slice(&f.to_le_bytes());
+        }
+        SqlType::Decimal { scale, .. } => {
+            let d = match cell {
+                FastCellRef::Decimal(d) => d.rescale(*scale).unwrap_or(d),
+                FastCellRef::Int(i) => SqlDecimal::from_i64(i)
+                    .rescale(*scale)
+                    .unwrap_or(SqlDecimal::zero(*scale)),
+                _ => SqlDecimal::zero(*scale),
+            };
+            buf.push(17);
+            buf.push(u8::from(d.unscaled >= 0));
+            buf.extend_from_slice(&d.unscaled.unsigned_abs().to_le_bytes());
+        }
+        SqlType::Money => {
+            let d = match cell {
+                FastCellRef::Decimal(d) => d.rescale(4).unwrap_or(d),
+                FastCellRef::Int(i) => SqlDecimal::from_i64(i)
+                    .rescale(4)
+                    .unwrap_or(SqlDecimal::zero(4)),
+                _ => SqlDecimal::zero(4),
+            };
+            buf.push(17);
+            buf.push(u8::from(d.unscaled >= 0));
+            buf.extend_from_slice(&d.unscaled.unsigned_abs().to_le_bytes());
+        }
+        SqlType::UniqueIdentifier => {
+            let bytes = match cell {
+                FastCellRef::Guid(g) => g,
+                FastCellRef::Bin(b) if b.len() == 16 => b.try_into().unwrap(),
+                _ => [0; 16],
+            };
+            buf.push(16);
+            buf.extend_from_slice(&guid_to_bytes_le(bytes));
+        }
+        SqlType::Char(_)
+        | SqlType::VarChar(Some(_))
+        | SqlType::NChar(_)
+        | SqlType::NVarChar(Some(_)) => match cell {
+            FastCellRef::Str(s) => write_str_utf16le_varlen(buf, s, 8000),
+            FastCellRef::Int(i) => {
+                let mut cur = std::io::Cursor::new(&mut stack_buf[..]);
+                let _ = write!(cur, "{i}");
+                let pos = cur.position() as usize;
+                let s = std::str::from_utf8(&stack_buf[..pos]).unwrap_or("");
+                write_str_utf16le_varlen(buf, s, 8000);
+            }
+            FastCellRef::Float(f) => {
+                let mut cur = std::io::Cursor::new(&mut stack_buf[..]);
+                let _ = write!(cur, "{f}");
+                let pos = cur.position() as usize;
+                let s = std::str::from_utf8(&stack_buf[..pos]).unwrap_or("");
+                write_str_utf16le_varlen(buf, s, 8000);
+            }
+            _ => buf.extend_from_slice(&0_u16.to_le_bytes()),
+        },
+        SqlType::VarChar(None)
+        | SqlType::NVarChar(None)
+        | SqlType::Xml
+        | SqlType::HierarchyId
+        | SqlType::Geometry
+        | SqlType::Geography
+        | SqlType::Json
+        | SqlType::Vector(_) => match cell {
+            FastCellRef::Str(s) => write_str_utf16le_plp_aligned(buf, s, max_body),
+            FastCellRef::Int(i) => {
+                let mut cur = std::io::Cursor::new(&mut stack_buf[..]);
+                let _ = write!(cur, "{i}");
+                let pos = cur.position() as usize;
+                let s = std::str::from_utf8(&stack_buf[..pos]).unwrap_or("");
+                write_str_utf16le_plp_aligned(buf, s, max_body);
+            }
+            _ => write_plp_bytes_aligned(buf, &[], max_body),
+        },
+        SqlType::Binary(_) | SqlType::VarBinary(Some(_)) | SqlType::RowVersion => {
+            let raw = match cell {
+                FastCellRef::Bin(b) => b,
+                _ => &[],
+            };
+            let len = raw.len().min(8000);
+            buf.extend_from_slice(&(len as u16).to_le_bytes());
+            buf.extend_from_slice(&raw[..len]);
+        }
+        SqlType::VarBinary(None) => {
+            let raw = match cell {
+                FastCellRef::Bin(b) => b,
+                _ => &[],
+            };
+            write_plp_bytes_aligned(buf, raw, max_body);
+        }
+        SqlType::Date => {
+            let d = match cell {
+                FastCellRef::Date(d) => d,
+                FastCellRef::DateTime2(dt) => dt.date(),
+                _ => chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap(),
+            };
+            let days = days_since_0001_01_01(d);
+            buf.push(3);
+            buf.extend_from_slice(&days.to_le_bytes()[..3]);
+        }
+        SqlType::Time(_) => {
+            let t = match cell {
+                FastCellRef::Time(t) => t,
+                FastCellRef::DateTime2(dt) => dt.time(),
+                _ => chrono::NaiveTime::from_hms_opt(0, 0, 0).unwrap(),
+            };
+            let ticks = ticks_100ns_in_day(t);
+            buf.push(5);
+            buf.extend_from_slice(&ticks.to_le_bytes()[..5]);
+        }
+        SqlType::DateTime | SqlType::DateTime2(_) => {
+            let dt = match cell {
+                FastCellRef::DateTime2(dt) => dt,
+                FastCellRef::Date(d) => d.and_hms_opt(0, 0, 0).unwrap(),
+                _ => chrono::NaiveDate::from_ymd_opt(1970, 1, 1)
+                    .unwrap()
+                    .and_hms_opt(0, 0, 0)
+                    .unwrap(),
+            };
+            let days = days_since_0001_01_01(dt.date());
+            let ticks = ticks_100ns_in_day(dt.time());
+            buf.push(8);
+            buf.extend_from_slice(&ticks.to_le_bytes()[..5]);
+            buf.extend_from_slice(&days.to_le_bytes()[..3]);
+        }
+        SqlType::DateTimeOffset(_) => {
+            let (dt, offset) = match cell {
+                FastCellRef::DateTimeOffset { dt, offset_minutes } => (dt, offset_minutes),
+                FastCellRef::DateTime2(dt) => (dt, 0),
+                _ => (
+                    chrono::NaiveDate::from_ymd_opt(1970, 1, 1)
+                        .unwrap()
+                        .and_hms_opt(0, 0, 0)
+                        .unwrap(),
+                    0,
+                ),
+            };
+            let days = days_since_0001_01_01(dt.date());
+            let ticks = ticks_100ns_in_day(dt.time());
+            buf.push(10);
+            buf.extend_from_slice(&ticks.to_le_bytes()[..5]);
+            buf.extend_from_slice(&days.to_le_bytes()[..3]);
+            buf.extend_from_slice(&offset.to_le_bytes());
+        }
+        SqlType::SqlVariant => {
+            buf.extend_from_slice(&0_u32.to_le_bytes());
+        }
+    }
 }

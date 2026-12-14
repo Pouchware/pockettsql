@@ -151,6 +151,21 @@ pub async fn read_tds_message_from_buf<R: AsyncRead + Unpin>(
     buf: &mut BytesMut,
     max_bytes: usize,
 ) -> std::io::Result<Option<(PacketType, u8, Vec<u8>)>> {
+    let mut payload = Vec::new();
+    match read_tds_message_into(reader, buf, max_bytes, &mut payload).await? {
+        Some((t, st)) => Ok(Some((t, st, payload))),
+        None => Ok(None),
+    }
+}
+
+/// Zero-allocation cancellation-safe TDS message reader operating on reusable `buf` and `payload_out`.
+pub async fn read_tds_message_into<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    buf: &mut BytesMut,
+    max_bytes: usize,
+    payload_out: &mut Vec<u8>,
+) -> std::io::Result<Option<(PacketType, u8)>> {
+    payload_out.clear();
     loop {
         let mut cursor = 0usize;
         let mut msg_type = None;
@@ -190,15 +205,15 @@ pub async fn read_tds_message_from_buf<R: AsyncRead + Unpin>(
         }
 
         if complete {
-            let mut payload = Vec::with_capacity(total_payload_len);
+            payload_out.reserve(total_payload_len);
             let mut off = 0usize;
             for _ in 0..packet_count {
                 let pkt_len = u16::from_be_bytes([buf[off + 2], buf[off + 3]]) as usize;
-                payload.extend_from_slice(&buf[off + PacketHeader::SIZE..off + pkt_len]);
+                payload_out.extend_from_slice(&buf[off + PacketHeader::SIZE..off + pkt_len]);
                 off += pkt_len;
             }
             buf.advance(off);
-            return Ok(msg_type.map(|t| (t, msg_status, payload)));
+            return Ok(msg_type.map(|t| (t, msg_status)));
         }
 
         let n = reader.read_buf(buf).await?;
@@ -214,13 +229,28 @@ pub async fn read_tds_message_from_buf<R: AsyncRead + Unpin>(
     }
 }
 
+enum BufSlot<'a> {
+    Owned(Vec<u8>),
+    Borrowed(&'a mut Vec<u8>),
+}
+
+impl BufSlot<'_> {
+    #[inline]
+    fn get_mut(&mut self) -> &mut Vec<u8> {
+        match self {
+            BufSlot::Owned(v) => v,
+            BufSlot::Borrowed(v) => v,
+        }
+    }
+}
+
 pub struct TdsStreamWriter<'a, W: AsyncWrite + Unpin> {
     writer: &'a mut W,
     packet_type: PacketType,
     spid: u16,
     max_body: usize,
-    staging: Vec<u8>,
-    packet_buf: Vec<u8>,
+    staging: BufSlot<'a>,
+    packet_buf: BufSlot<'a>,
     packet_idx: u8,
 }
 
@@ -237,20 +267,41 @@ impl<'a, W: AsyncWrite + Unpin> TdsStreamWriter<'a, W> {
             packet_type,
             spid,
             max_body,
-            staging: Vec::with_capacity(max_body * 2),
-            packet_buf: Vec::with_capacity(PacketHeader::SIZE + max_body),
+            staging: BufSlot::Owned(Vec::with_capacity(max_body * 2)),
+            packet_buf: BufSlot::Owned(Vec::with_capacity(PacketHeader::SIZE + max_body)),
+            packet_idx: 1,
+        }
+    }
+
+    pub fn with_buffers(
+        writer: &'a mut W,
+        packet_type: PacketType,
+        spid: u16,
+        max_packet_size: usize,
+        staging: &'a mut Vec<u8>,
+        packet_buf: &'a mut Vec<u8>,
+    ) -> Self {
+        staging.clear();
+        let max_body = max_packet_size.saturating_sub(PacketHeader::SIZE).max(512);
+        Self {
+            writer,
+            packet_type,
+            spid,
+            max_body,
+            staging: BufSlot::Borrowed(staging),
+            packet_buf: BufSlot::Borrowed(packet_buf),
             packet_idx: 1,
         }
     }
 
     pub fn buffer_mut(&mut self) -> &mut Vec<u8> {
-        &mut self.staging
+        self.staging.get_mut()
     }
 
     /// Flushes complete packets whenever strictly more than `max_body` bytes are buffered,
     /// keeping at least one final non-empty packet for `finish()`.
     pub async fn flush_full_packets(&mut self) -> std::io::Result<()> {
-        while self.staging.len() > self.max_body {
+        while self.staging.get_mut().len() > self.max_body {
             let chunk_len = self.max_body;
             let hdr = PacketHeader {
                 packet_type: self.packet_type,
@@ -261,29 +312,34 @@ impl<'a, W: AsyncWrite + Unpin> TdsStreamWriter<'a, W> {
                 window: 0,
             };
             self.packet_idx = self.packet_idx.wrapping_add(1).max(1);
-            self.packet_buf.clear();
-            self.packet_buf.extend_from_slice(&hdr.to_bytes());
-            self.packet_buf.extend_from_slice(&self.staging[..chunk_len]);
-            self.writer.write_all(&self.packet_buf).await?;
-            self.staging.drain(..chunk_len);
+            let pbuf = self.packet_buf.get_mut();
+            let sbuf = self.staging.get_mut();
+            pbuf.clear();
+            pbuf.extend_from_slice(&hdr.to_bytes());
+            pbuf.extend_from_slice(&sbuf[..chunk_len]);
+            self.writer.write_all(pbuf).await?;
+            sbuf.drain(..chunk_len);
         }
         Ok(())
     }
 
     pub async fn finish(mut self) -> std::io::Result<()> {
         self.flush_full_packets().await?;
+        let sbuf = self.staging.get_mut();
+        let pbuf = self.packet_buf.get_mut();
         let hdr = PacketHeader {
             packet_type: self.packet_type,
             status: 0x01,
-            length: (PacketHeader::SIZE + self.staging.len()) as u16,
+            length: (PacketHeader::SIZE + sbuf.len()) as u16,
             spid: self.spid,
             packet_id: self.packet_idx,
             window: 0,
         };
-        self.packet_buf.clear();
-        self.packet_buf.extend_from_slice(&hdr.to_bytes());
-        self.packet_buf.extend_from_slice(&self.staging);
-        self.writer.write_all(&self.packet_buf).await?;
+        pbuf.clear();
+        pbuf.extend_from_slice(&hdr.to_bytes());
+        pbuf.extend_from_slice(sbuf);
+        self.writer.write_all(pbuf).await?;
+        sbuf.clear();
         self.writer.flush().await
     }
 }

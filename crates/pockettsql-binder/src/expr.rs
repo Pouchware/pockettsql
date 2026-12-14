@@ -114,7 +114,7 @@ pub fn lower_expr(
         }
         Expr::Var(name) => {
             let (ty, val) = ctx.resolve_var(name)?;
-            let idx = ctx.push_param(val);
+            let idx = ctx.push_var_param(name, val);
             Ok(BoundExpr {
                 sql: format!("?{idx}"),
                 sql_type: ty,
@@ -122,6 +122,7 @@ pub fn lower_expr(
             })
         }
         Expr::SysVar(name) => {
+            ctx.has_volatile_sysvar = true;
             let (ty, val) = ctx.resolve_sys_var(name)?;
             let idx = ctx.push_param(val);
             Ok(BoundExpr {

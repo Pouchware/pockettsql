@@ -1,4 +1,47 @@
-use pockettsql_types::{SqlType, SqlValue};
+use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
+use pockettsql_types::{ColumnMeta, SqlDecimal, SqlType, SqlValue};
+
+/// Zero-allocation borrowed RPC parameter value for hot-path `sp_executesql` execution.
+#[derive(Debug, Clone, Copy)]
+pub enum FastRpcVal<'a> {
+    Null,
+    Bit(bool),
+    Int(i64),
+    Float(f64),
+    Decimal(SqlDecimal),
+    Guid([u8; 16]),
+    Date(NaiveDate),
+    DateTime2(NaiveDateTime),
+    Str(&'a str),
+    Bin(&'a [u8]),
+}
+
+/// Zero-allocation borrowed result cell passed directly from SQLite `ValueRef` to MS-TDS encoding.
+#[derive(Debug, Clone)]
+pub enum FastCellRef<'a> {
+    Null,
+    Bit(bool),
+    Int(i64),
+    Float(f64),
+    Decimal(SqlDecimal),
+    Guid([u8; 16]),
+    Date(NaiveDate),
+    Time(NaiveTime),
+    DateTime2(NaiveDateTime),
+    DateTimeOffset { dt: NaiveDateTime, offset_minutes: i16 },
+    Str(&'a str),
+    Bin(&'a [u8]),
+    Owned(SqlValue),
+}
+
+pub trait CompiledRowSink {
+    fn on_columns(&mut self, cols: &[ColumnMeta]);
+    fn on_row_start(&mut self);
+    fn on_cell(&mut self, col: &ColumnMeta, cell: FastCellRef<'_>);
+    fn should_abort(&self) -> bool {
+        false
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct RpcParam {

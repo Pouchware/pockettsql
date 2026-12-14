@@ -24,10 +24,10 @@ use pockettsql_catalog::{
     upsert_module_parameters, upsert_trigger,
 };
 use pockettsql_parser::{
-    AssignOp, ColumnDef, CreateTableStmt, DeleteStmt, ExecStmt, Expr, ForJsonSpec, ForXmlMode,
-    ForXmlSpec, FunctionKind, InsertStmt, ObjectName, ProcParam, QuerySpec, ResultSetsSpec,
-    SelectItem, SelectStmt, SetExpr, Stmt, TableConstraint, TableFactor, TriggerEvent, UpdateStmt,
-    parse_batch, parse_batches,
+    AssignOp, ColumnDef, CreateTableStmt, DeleteStmt, ExecStmt, Expr, FetchOrientation,
+    ForJsonSpec, ForXmlMode, ForXmlSpec, FunctionKind, InsertStmt, ObjectName, ProcParam,
+    QuerySpec, ResultSetsSpec, SelectItem, SelectStmt, SetExpr, Stmt, TableConstraint, TableFactor,
+    TriggerEvent, UpdateStmt, parse_batch, parse_batches,
 };
 use pockettsql_types::{
     ColumnCryptoMeta, ColumnMeta, ExecOutput, ResultSet, SqlDecimal, SqlError, SqlType, SqlValue,
@@ -45,9 +45,11 @@ use crate::rpc::{CompiledRowSink, FastCellRef, FastRpcVal, RpcCall, RpcParam};
 #[derive(Debug, Clone)]
 struct CursorState {
     query: Box<SelectStmt>,
+    columns: Vec<ColumnMeta>,
     rows: Vec<Vec<SqlValue>>,
-    pos: usize,
+    pos: isize,
     is_open: bool,
+    scrollable: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -137,11 +139,19 @@ pub struct Session {
     pending_bulk: Option<PendingBulkInsert>,
     pub(crate) cancel_flag: Arc<AtomicBool>,
     fmtonly: bool,
+    noexec: bool,
+    showplan_all: bool,
+    textsize: i64,
     cursors: HashMap<String, CursorState>,
+    global_cursors: HashMap<String, CursorState>,
+    cursor_vars: HashMap<String, Option<CursorState>>,
+    cursor_output_handoff: HashMap<String, CursorState>,
+    last_cursor_rows: i32,
     api_cursors: HashMap<i32, ApiCursorState>,
     api_prepared_cursors: HashMap<i32, (String, String)>,
     next_api_cursor_handle: i32,
     fetch_status: i32,
+    proc_id_stack: Vec<i64>,
     user_stack: Vec<String>,
     metrics: Arc<EngineMetrics>,
     parse_cache: ParseCache,
@@ -511,11 +521,19 @@ impl Session {
             pending_bulk: None,
             cancel_flag: Arc::new(AtomicBool::new(false)),
             fmtonly: false,
+            noexec: false,
+            showplan_all: false,
+            textsize: 2_147_483_647,
             cursors: HashMap::new(),
+            global_cursors: HashMap::new(),
+            cursor_vars: HashMap::new(),
+            cursor_output_handoff: HashMap::new(),
+            last_cursor_rows: 0,
             api_cursors: HashMap::new(),
             api_prepared_cursors: HashMap::new(),
             next_api_cursor_handle: 180150001,
             fetch_status: -1,
+            proc_id_stack: Vec::new(),
             user_stack: Vec::new(),
             metrics,
             parse_cache,
@@ -858,11 +876,15 @@ impl Session {
         let _ = client_ce;
         let pdef_trimmed = pdef.trim();
         if self.fmtonly
+            || self.noexec
             || self.showplan_text
             || self.showplan_xml
+            || self.showplan_all
             || self.stats_io
             || self.stats_time
             || self.parseonly
+            || self.numeric_roundabort
+            || self.textsize < 2_147_483_647
             || self.implicit_transactions
             || self.trancount != 0
             || self.tx_had_ddl
@@ -1235,14 +1257,29 @@ impl Session {
         self.active_instead_of.clear();
         self.xml_docs.clear();
         self.fmtonly = false;
+        self.noexec = false;
         self.stats_io = false;
         self.stats_time = false;
         self.showplan_text = false;
         self.showplan_xml = false;
+        self.showplan_all = false;
+        self.textsize = 2_147_483_647;
         self.cursors.clear();
+        self.global_cursors.clear();
+        self.cursor_vars.clear();
+        self.cursor_output_handoff.clear();
+        self.last_cursor_rows = 0;
         self.api_cursors.clear();
         self.api_prepared_cursors.clear();
         self.fetch_status = -1;
+        self.proc_id_stack.clear();
+        {
+            let mut rt = self.runtime.write();
+            rt.proc_id = 0;
+            rt.cursor_rows = 0;
+            rt.cursor_status.clear();
+            rt.trigger_stack.clear();
+        }
         self.language = "us_english".into();
         self.implicit_transactions = false;
         self.rowcount_limit = 0;
@@ -1892,6 +1929,9 @@ impl Session {
         }
         if !self.showplan_text
             && !self.showplan_xml
+            && !self.showplan_all
+            && !self.noexec
+            && !self.parseonly
             && self.trancount == 0
             && !self.replication_suppressed
             && !mentions_query_store
@@ -2414,7 +2454,7 @@ impl Session {
                         "EXECUTE",
                         self.ownership_chain_schema.as_deref(),
                     )?;
-                    self.run_user_procedure(&m.definition, &call.params, &mut outputs)?;
+                    self.run_user_procedure(&m.definition, &call.params, m.object_id, &mut outputs)?;
                 }
             }
             Ok(())
@@ -2571,6 +2611,29 @@ impl Session {
                 return Ok(FlowSignal::None);
             }
         }
+        if self.noexec {
+            let is_noexec_off = matches!(
+                stmt,
+                Stmt::SetOption(opt)
+                    if opt.option.eq_ignore_ascii_case("NOEXEC")
+                        && opt.value.eq_ignore_ascii_case("OFF")
+            );
+            if !is_noexec_off {
+                return Ok(FlowSignal::None);
+            }
+        }
+        if self.showplan_all
+            && !matches!(
+                stmt,
+                Stmt::Select(_)
+                    | Stmt::Insert(_)
+                    | Stmt::Update(_)
+                    | Stmt::Delete(_)
+                    | Stmt::SetOption(_)
+            )
+        {
+            return Ok(FlowSignal::None);
+        }
         if self.implicit_transactions && self.trancount == 0 && stmt_starts_implicit_tx(stmt) {
             self.begin_tx()?;
         }
@@ -2586,6 +2649,7 @@ impl Session {
                     | Stmt::RollbackTran { .. }
                     | Stmt::SaveTran { .. }
                     | Stmt::WaitForDelay(_)
+                    | Stmt::WaitForTime(_)
                     | Stmt::SetOption(_)
                     | Stmt::SetVar { .. }
                     | Stmt::SelectAssign(_)
@@ -2676,7 +2740,7 @@ impl Session {
                 };
 
                 if !self.fmtonly
-                    && (self.showplan_text || self.showplan_xml)
+                    && (self.showplan_text || self.showplan_xml || self.showplan_all)
                     && let Some(plan) = pockettsql_planner::explain_select_plan(
                         eff_sel,
                         &self.conn,
@@ -2731,7 +2795,7 @@ impl Session {
                         self.rowcount = 0;
                         return Ok(FlowSignal::None);
                     }
-                    if self.showplan_text || self.showplan_xml {
+                    if self.showplan_text || self.showplan_xml || self.showplan_all {
                         self.drop_mstvf_temps(&mstvf_temps);
                         return self.emit_showplan(&bound.sql, outputs);
                     }
@@ -2765,6 +2829,26 @@ impl Session {
                     };
                     self.rowcount = 1;
                 } else {
+                    if self.textsize < 2_147_483_647 {
+                        let limit = self.textsize.max(0) as usize;
+                        for row in &mut rs.rows {
+                            for cell in row.iter_mut() {
+                                match cell {
+                                    SqlValue::String(s) if s.len() > limit => {
+                                        let mut end = limit;
+                                        while end > 0 && !s.is_char_boundary(end) {
+                                            end -= 1;
+                                        }
+                                        s.truncate(end);
+                                    }
+                                    SqlValue::Binary(b) if b.len() > limit => {
+                                        b.truncate(limit);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
                     self.rowcount = count as i32;
                 }
                 outputs.push(ExecOutput::ResultSet(rs));
@@ -2780,7 +2864,7 @@ impl Session {
                 Ok(FlowSignal::None)
             }
             Stmt::Insert(ins) => {
-                if self.showplan_text || self.showplan_xml {
+                if self.showplan_text || self.showplan_xml || self.showplan_all {
                     let bound = bind_insert(ins, &self.conn, self)?;
                     return self.emit_showplan(&bound.sql, outputs);
                 }
@@ -2845,7 +2929,7 @@ impl Session {
                 Ok(FlowSignal::None)
             }
             Stmt::Update(upd) => {
-                if self.showplan_text || self.showplan_xml {
+                if self.showplan_text || self.showplan_xml || self.showplan_all {
                     let bound = bind_update(upd, &self.conn, self)?;
                     return self.emit_showplan(&bound.sql, outputs);
                 }
@@ -2894,7 +2978,7 @@ impl Session {
                 Ok(FlowSignal::None)
             }
             Stmt::Delete(del) => {
-                if self.showplan_text || self.showplan_xml {
+                if self.showplan_text || self.showplan_xml || self.showplan_all {
                     let bound = bind_delete(del, &self.conn, self)?;
                     return self.emit_showplan(&bound.sql, outputs);
                 }
@@ -3469,61 +3553,192 @@ impl Session {
                 });
                 Ok(FlowSignal::None)
             }
-            Stmt::DeclareCursor { name, query } => {
-                self.cursors.insert(
-                    name.to_ascii_lowercase(),
-                    CursorState {
-                        query: query.clone(),
-                        rows: Vec::new(),
-                        pos: 0,
-                        is_open: false,
-                    },
-                );
+            Stmt::DeclareCursor {
+                name,
+                is_global,
+                scrollable,
+                query,
+            } => {
+                let state = CursorState {
+                    query: query.clone(),
+                    columns: Vec::new(),
+                    rows: Vec::new(),
+                    pos: -1,
+                    is_open: false,
+                    scrollable: *scrollable,
+                };
+                if *is_global {
+                    self.global_cursors.insert(name.to_ascii_lowercase(), state);
+                } else {
+                    self.cursors.insert(name.to_ascii_lowercase(), state);
+                }
+                self.sync_cursor_status();
                 Ok(FlowSignal::None)
             }
-            Stmt::OpenCursor { name } => {
+            Stmt::DeclareCursorVar(var) => {
+                self.cursor_vars.insert(var.to_ascii_lowercase(), None);
+                self.sync_cursor_status();
+                Ok(FlowSignal::None)
+            }
+            Stmt::SetCursorVar {
+                var,
+                scrollable,
+                query,
+                ..
+            } => {
+                let key = var.to_ascii_lowercase();
+                if !self.cursor_vars.contains_key(&key) {
+                    return Err(SqlError::undeclared_variable(&format!("@{var}")));
+                }
+                self.cursor_vars.insert(
+                    key,
+                    Some(CursorState {
+                        query: query.clone(),
+                        columns: Vec::new(),
+                        rows: Vec::new(),
+                        pos: -1,
+                        is_open: false,
+                        scrollable: *scrollable,
+                    }),
+                );
+                self.sync_cursor_status();
+                Ok(FlowSignal::None)
+            }
+            Stmt::OpenCursor {
+                name,
+                is_global,
+                is_var,
+            } => {
                 let key = name.to_ascii_lowercase();
-                let query = self
-                    .cursors
-                    .get(&key)
-                    .map(|c| c.query.clone())
-                    .ok_or_else(|| SqlError::internal(format!("Cursor '{name}' does not exist.")))?;
+                let query = if *is_var {
+                    self.cursor_vars
+                        .get(&key)
+                        .ok_or_else(|| SqlError::undeclared_variable(&format!("@{name}")))?
+                        .as_ref()
+                        .map(|c| c.query.clone())
+                        .ok_or_else(|| {
+                            SqlError::new(16950, 16, 2, format!("The variable '@{name}' does not currently have a cursor allocated to it."))
+                        })?
+                } else if *is_global {
+                    self.global_cursors
+                        .get(&key)
+                        .map(|c| c.query.clone())
+                        .ok_or_else(|| SqlError::internal(format!("Cursor '{name}' does not exist.")))?
+                } else {
+                    self.cursors
+                        .get(&key)
+                        .or_else(|| self.global_cursors.get(&key))
+                        .map(|c| c.query.clone())
+                        .ok_or_else(|| SqlError::internal(format!("Cursor '{name}' does not exist.")))?
+                };
                 let (sel_rewritten, mstvf_temps) = self.materialize_mstvfs_in_select(&query)?;
                 let eff_query = sel_rewritten.as_ref().unwrap_or(&query);
                 let bound = bind_select(eff_query, &self.conn, self);
                 let rs_res = bound.and_then(|b| self.run_bound_query(&b));
                 self.drop_mstvf_temps(&mstvf_temps);
                 let rs = rs_res?;
-                if let Some(c) = self.cursors.get_mut(&key) {
+                let row_cnt = rs.rows.len() as i32;
+                let target_opt = if *is_var {
+                    self.cursor_vars.get_mut(&key).and_then(|o| o.as_mut())
+                } else if *is_global {
+                    self.global_cursors.get_mut(&key)
+                } else if self.cursors.contains_key(&key) {
+                    self.cursors.get_mut(&key)
+                } else {
+                    self.global_cursors.get_mut(&key)
+                };
+                if let Some(c) = target_opt {
+                    c.columns = rs.columns;
                     c.rows = rs.rows;
-                    c.pos = 0;
+                    c.pos = -1;
                     c.is_open = true;
                 }
+                self.last_cursor_rows = row_cnt;
+                self.runtime.write().cursor_rows = row_cnt as i64;
+                self.sync_cursor_status();
                 Ok(FlowSignal::None)
             }
-            Stmt::FetchCursor { name, into_vars } => {
+            Stmt::FetchCursor {
+                orientation,
+                name,
+                is_global,
+                is_var,
+                into_vars,
+            } => {
+                let offset_val: Option<isize> = match orientation {
+                    FetchOrientation::Absolute(e) | FetchOrientation::Relative(e) => {
+                        Some(self.eval_expr_typed(e, Some(&SqlType::BigInt))?.as_i64()?.unwrap_or(0) as isize)
+                    }
+                    _ => None,
+                };
                 let key = name.to_ascii_lowercase();
-                let row_opt = {
-                    let Some(c) = self.cursors.get_mut(&key) else {
+                let (row_opt, cols_meta) = {
+                    let c_opt = if *is_var {
+                        self.cursor_vars
+                            .get_mut(&key)
+                            .ok_or_else(|| SqlError::undeclared_variable(&format!("@{name}")))?
+                            .as_mut()
+                    } else if *is_global {
+                        self.global_cursors.get_mut(&key)
+                    } else if self.cursors.contains_key(&key) {
+                        self.cursors.get_mut(&key)
+                    } else {
+                        self.global_cursors.get_mut(&key)
+                    };
+                    let Some(c) = c_opt else {
                         return Err(SqlError::internal(format!("Cursor '{name}' does not exist.")));
                     };
                     if !c.is_open {
                         return Err(SqlError::internal(format!("Cursor '{name}' is not open.")));
                     }
-                    if c.pos < c.rows.len() {
-                        let r = c.rows[c.pos].clone();
-                        c.pos += 1;
-                        Some(r)
+                    if !c.scrollable && !matches!(orientation, FetchOrientation::Next) {
+                        return Err(SqlError::new(
+                            16911,
+                            16,
+                            1,
+                            "fetch: The fetch type cannot be used with forward only cursors.",
+                        ));
+                    }
+                    let len = c.rows.len() as isize;
+                    match orientation {
+                        FetchOrientation::Next => c.pos += 1,
+                        FetchOrientation::Prior => c.pos -= 1,
+                        FetchOrientation::First => c.pos = 0,
+                        FetchOrientation::Last => c.pos = len - 1,
+                        FetchOrientation::Absolute(_) => {
+                            let n = offset_val.unwrap_or(0);
+                            c.pos = if n > 0 {
+                                n - 1
+                            } else if n < 0 {
+                                len + n
+                            } else {
+                                -1
+                            };
+                        }
+                        FetchOrientation::Relative(_) => {
+                            c.pos += offset_val.unwrap_or(0);
+                        }
+                    }
+                    if len == 0 || c.pos < 0 || c.pos >= len {
+                        c.pos = if c.pos < 0 { -1 } else { len };
+                        (None, c.columns.clone())
                     } else {
-                        None
+                        (Some(c.rows[c.pos as usize].clone()), c.columns.clone())
                     }
                 };
                 if let Some(row) = row_opt {
-                    for (var_name, val) in into_vars.iter().zip(row.into_iter()) {
-                        let vkey = var_name.to_ascii_lowercase();
-                        if let Some((ty, _)) = self.vars.get(&vkey).cloned() {
-                            let coerced = coerce_value(val, &ty)?;
-                            self.vars.insert(vkey, (ty, coerced));
+                    if into_vars.is_empty() {
+                        outputs.push(ExecOutput::ResultSet(ResultSet {
+                            columns: cols_meta,
+                            rows: vec![row],
+                        }));
+                    } else {
+                        for (var_name, val) in into_vars.iter().zip(row.into_iter()) {
+                            let vkey = var_name.to_ascii_lowercase();
+                            if let Some((ty, _)) = self.vars.get(&vkey).cloned() {
+                                let coerced = coerce_value(val, &ty)?;
+                                self.vars.insert(vkey, (ty, coerced));
+                            }
                         }
                     }
                     self.fetch_status = 0;
@@ -3532,17 +3747,47 @@ impl Session {
                 }
                 Ok(FlowSignal::None)
             }
-            Stmt::CloseCursor { name } => {
+            Stmt::CloseCursor {
+                name,
+                is_global,
+                is_var,
+            } => {
                 let key = name.to_ascii_lowercase();
-                if let Some(c) = self.cursors.get_mut(&key) {
+                let target_opt = if *is_var {
+                    self.cursor_vars.get_mut(&key).and_then(|o| o.as_mut())
+                } else if *is_global {
+                    self.global_cursors.get_mut(&key)
+                } else if self.cursors.contains_key(&key) {
+                    self.cursors.get_mut(&key)
+                } else {
+                    self.global_cursors.get_mut(&key)
+                };
+                if let Some(c) = target_opt {
                     c.is_open = false;
                     c.rows.clear();
-                    c.pos = 0;
+                    c.pos = -1;
                 }
+                self.last_cursor_rows = 0;
+                self.runtime.write().cursor_rows = 0;
+                self.sync_cursor_status();
                 Ok(FlowSignal::None)
             }
-            Stmt::DeallocateCursor { name } => {
-                self.cursors.remove(&name.to_ascii_lowercase());
+            Stmt::DeallocateCursor {
+                name,
+                is_global,
+                is_var,
+            } => {
+                let key = name.to_ascii_lowercase();
+                if *is_var {
+                    if let Some(slot) = self.cursor_vars.get_mut(&key) {
+                        *slot = None;
+                    }
+                } else if *is_global || self.cursors.remove(&key).is_none() {
+                    self.global_cursors.remove(&key);
+                }
+                self.last_cursor_rows = 0;
+                self.runtime.write().cursor_rows = 0;
+                self.sync_cursor_status();
                 Ok(FlowSignal::None)
             }
             Stmt::BackupDatabase { name, disk_path } => {
@@ -4402,6 +4647,25 @@ impl Session {
                 }
                 Ok(FlowSignal::None)
             }
+            Stmt::WaitForTime(expr) => {
+                let s = self.eval_expr_typed(expr, None)?.to_display_string();
+                let ms = compute_waitfor_time_ms(&s)?;
+                let mut elapsed = 0u64;
+                while elapsed < ms {
+                    if self.cancel_flag.load(Ordering::Relaxed) {
+                        return Err(SqlError::new(
+                            0,
+                            11,
+                            0,
+                            "A severe error occurred on the current command. Operation cancelled by user.",
+                        ));
+                    }
+                    let step = (ms - elapsed).min(20);
+                    std::thread::sleep(std::time::Duration::from_millis(step));
+                    elapsed += step;
+                }
+                Ok(FlowSignal::None)
+            }
             Stmt::DeclareTable {
                 name,
                 columns,
@@ -4624,8 +4888,11 @@ impl Session {
                     self.cursor_close_on_commit = on;
                 } else if opt.option.eq_ignore_ascii_case("NUMERIC_ROUNDABORT") {
                     self.numeric_roundabort = on;
+                    self.sync_runtime_set_options();
                 } else if opt.option.eq_ignore_ascii_case("PARSEONLY") {
                     self.parseonly = on;
+                } else if opt.option.eq_ignore_ascii_case("NOEXEC") {
+                    self.noexec = on;
                 } else if opt.option.eq_ignore_ascii_case("ANSI_DEFAULTS") {
                     self.ansi_nulls = on;
                     self.ansi_null_dflt_on = on;
@@ -4715,6 +4982,17 @@ impl Session {
                     self.showplan_text = on;
                 } else if opt.option.eq_ignore_ascii_case("SHOWPLAN_XML") {
                     self.showplan_xml = on;
+                } else if opt.option.eq_ignore_ascii_case("SHOWPLAN_ALL") {
+                    self.showplan_all = on;
+                } else if opt.option.eq_ignore_ascii_case("TEXTSIZE") {
+                    let n = if let Some(expr) = &opt.value_expr {
+                        let v = self.eval_expr_typed(expr, Some(&SqlType::BigInt))?;
+                        sql_value_as_i64(&v).unwrap_or(-1)
+                    } else {
+                        opt.value.trim().parse::<i64>().unwrap_or(-1)
+                    };
+                    self.textsize = if n <= 0 { 2_147_483_647 } else { n.min(2_147_483_647) };
+                    self.sync_runtime_set_options();
                 } else if opt.option.eq_ignore_ascii_case("IDENTITY_INSERT") {
                     if on {
                         self.identity_insert_table = Some("ON".into());
@@ -5266,6 +5544,40 @@ impl Session {
             });
         }
         let target_ty = expected.unwrap_or(&bound.columns[0].sql_type);
+        if self.numeric_roundabort
+            && let Some(SqlType::Decimal { precision, scale }) = expected
+        {
+            let orig_str = match raw {
+                rusqlite::types::ValueRef::Text(t) => Some(std::str::from_utf8(t).unwrap_or("").trim().to_string()),
+                rusqlite::types::ValueRef::Real(f) => Some(format!("{f}")),
+                rusqlite::types::ValueRef::Integer(i) => Some(i.to_string()),
+                _ => None,
+            };
+            if let Some(s) = orig_str
+                && let Ok(orig) = SqlDecimal::parse(&s)
+            {
+                let res = orig.rescale(*scale)?;
+                let int_digits = res
+                    .unscaled
+                    .abs()
+                    .checked_div(10_i128.pow(*scale as u32))
+                    .unwrap_or(0);
+                let max_int = 10_i128
+                    .checked_pow((precision.saturating_sub(*scale)) as u32)
+                    .unwrap_or(i128::MAX);
+                if int_digits >= max_int
+                    || (*scale < orig.scale
+                        && res.rescale(orig.scale).map(|r| r.unscaled != orig.unscaled).unwrap_or(true))
+                {
+                    return Err(SqlError::new(
+                        8115,
+                        16,
+                        8,
+                        "Arithmetic overflow error converting expression to data type numeric.",
+                    ));
+                }
+            }
+        }
         sqlite_value_to_sql_value(raw, target_ty)
     }
 
@@ -5281,9 +5593,27 @@ impl Session {
     ) -> Result<(), SqlError> {
         let mut rpc_params = Vec::with_capacity(exec_stmt.args.len());
         let mut caller_var_refs: Vec<(usize, String)> = Vec::new();
+        let mut cursor_out_targets: Vec<(Option<String>, usize, String)> = Vec::new();
         for (idx, arg) in exec_stmt.args.iter().enumerate() {
             if let Expr::Var(v) = &arg.value {
-                let tv_key = format!("@{}", v.to_ascii_lowercase());
+                let vkey = v.to_ascii_lowercase();
+                if self.cursor_vars.contains_key(&vkey) {
+                    if arg.is_output {
+                        cursor_out_targets.push((
+                            arg.name.as_ref().map(|n| n.trim_start_matches('@').to_ascii_lowercase()),
+                            idx,
+                            vkey,
+                        ));
+                    }
+                    rpc_params.push(RpcParam::simple(
+                        arg.name.clone().map(|n| format!("@{n}")),
+                        SqlValue::Null,
+                        SqlType::NVarChar(None),
+                        arg.is_output,
+                    ));
+                    continue;
+                }
+                let tv_key = format!("@{vkey}");
                 if let Some(tm) = self.temp_tables.get(&tv_key).cloned() {
                     let rows = self.read_all_table_rows(&tm)?;
                     let cols = tm
@@ -5319,11 +5649,38 @@ impl Session {
         }
 
         let proc_name = exec_stmt.proc_name.display();
+        self.cursor_output_handoff.clear();
         let mut rpc_outputs = self.execute_rpc(RpcCall {
             proc_name,
             proc_id: None,
             params: rpc_params,
         })?;
+        let handoff = std::mem::take(&mut self.cursor_output_handoff);
+        if !handoff.is_empty() && !cursor_out_targets.is_empty() {
+            let mut pos_cur_idx = 0usize;
+            for (param_key, cur_state) in handoff {
+                let pclean = param_key.trim_start_matches('@');
+                let target_vkey = cursor_out_targets
+                    .iter()
+                    .find(|(aname, _, _)| aname.as_deref() == Some(pclean))
+                    .map(|(_, _, vk)| vk.clone())
+                    .or_else(|| {
+                        let res = cursor_out_targets
+                            .iter()
+                            .filter(|(aname, _, _)| aname.is_none())
+                            .nth(pos_cur_idx)
+                            .map(|(_, _, vk)| vk.clone());
+                        if res.is_some() {
+                            pos_cur_idx += 1;
+                        }
+                        res
+                    });
+                if let Some(vk) = target_vkey {
+                    self.cursor_vars.insert(vk, Some(cur_state));
+                }
+            }
+            self.sync_cursor_status();
+        }
 
         let mut return_code = 0i32;
         let mut positional_out_idx = 0usize;
@@ -7512,7 +7869,44 @@ impl Session {
         rt.arithabort = self.arithabort;
         rt.arithignore = self.arithignore;
         rt.ansi_warnings = self.ansi_warnings;
+        rt.numeric_roundabort = self.numeric_roundabort;
+        rt.textsize = self.textsize;
         rt.context_info = self.context_info.clone();
+    }
+
+    fn sync_cursor_status(&self) {
+        let mut map = HashMap::new();
+        for (name, c) in &self.cursors {
+            let code = if !c.is_open {
+                -1
+            } else if c.rows.is_empty() {
+                0
+            } else {
+                1
+            };
+            map.insert(("local".to_string(), name.clone()), code);
+        }
+        for (name, c) in &self.global_cursors {
+            let code = if !c.is_open {
+                -1
+            } else if c.rows.is_empty() {
+                0
+            } else {
+                1
+            };
+            map.insert(("global".to_string(), name.clone()), code);
+        }
+        for (name, opt_c) in &self.cursor_vars {
+            let code = match opt_c {
+                None => -2,
+                Some(c) if !c.is_open => -1,
+                Some(c) if c.rows.is_empty() => 0,
+                Some(_) => 1,
+            };
+            map.insert(("variable".to_string(), format!("@{name}")), code);
+            map.insert(("variable".to_string(), name.clone()), code);
+        }
+        self.runtime.write().cursor_status = map;
     }
 
     fn has_nondefault_planner_set_options(&self) -> bool {
@@ -7756,6 +8150,7 @@ impl Session {
         &mut self,
         definition: &str,
         params: &[RpcParam],
+        proc_object_id: i64,
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
         if self.nestlevel >= 32 {
@@ -7772,8 +8167,13 @@ impl Session {
         };
 
         let mut proc_vars: HashMap<String, (SqlType, SqlValue)> = HashMap::new();
+        let mut proc_cursor_vars: HashMap<String, Option<CursorState>> = HashMap::new();
         let mut tvp_payloads: Vec<(String, ObjectName, Option<&RpcParam>)> = Vec::new();
         for (idx, p) in cp.params.iter().enumerate() {
+            if p.is_cursor {
+                proc_cursor_vars.insert(p.name.to_ascii_lowercase(), None);
+                continue;
+            }
             let provided = params
                 .iter()
                 .find(|rp| {
@@ -7870,10 +8270,16 @@ impl Session {
             .cloned()
             .collect();
 
+        let saved_local_cursors = std::mem::take(&mut self.cursors);
+        let saved_cursor_vars = std::mem::replace(&mut self.cursor_vars, proc_cursor_vars);
+        self.sync_cursor_status();
+
         std::mem::swap(&mut self.vars, &mut proc_vars);
         self.hoist_declares(&cp.body);
         self.nestlevel += 1;
         self.proc_stack.push(cp.name.table_name().to_string());
+        self.proc_id_stack.push(proc_object_id);
+        self.runtime.write().proc_id = proc_object_id;
         let proc_schema = cp.name.schema_name().unwrap_or("dbo").to_string();
         let prev_chain = self.ownership_chain_schema.replace(proc_schema);
         let exec_res = self.exec_stmt_list(&cp.body, outputs);
@@ -7881,8 +8287,13 @@ impl Session {
         if exec_res.is_err() && self.error_origin_proc.is_none() {
             self.error_origin_proc = self.proc_stack.last().cloned();
         }
+        self.proc_id_stack.pop();
+        self.runtime.write().proc_id = *self.proc_id_stack.last().unwrap_or(&0);
         self.proc_stack.pop();
         self.nestlevel -= 1;
+        self.cursors = saved_local_cursors;
+        let proc_out_cursor_vars = std::mem::replace(&mut self.cursor_vars, saved_cursor_vars);
+        self.sync_cursor_status();
         self.cleanup_table_vars();
         let proc_local_temps: Vec<String> = self
             .temp_tables
@@ -7910,6 +8321,13 @@ impl Session {
             ));
         }
         for p in &cp.params {
+            if p.is_cursor && p.is_output {
+                if let Some(Some(cs)) = proc_out_cursor_vars.get(&p.name.to_ascii_lowercase()) {
+                    self.cursor_output_handoff
+                        .insert(format!("@{}", p.name.to_ascii_lowercase()), cs.clone());
+                }
+                continue;
+            }
             if p.is_output {
                 let (ty, val) = proc_vars
                     .get(&p.name.to_ascii_lowercase())
@@ -8838,7 +9256,12 @@ impl Session {
             }
             self.active_trigger_stack.push((t.object_id, is_instead_of));
             self.proc_stack.push(t.name.clone());
-            self.runtime.write().trigger_stack = self.active_trigger_stack.clone();
+            self.proc_id_stack.push(t.object_id);
+            {
+                let mut rt = self.runtime.write();
+                rt.trigger_stack = self.active_trigger_stack.clone();
+                rt.proc_id = t.object_id;
+            }
             if let Ok(batch) = parse_batch(&t.definition)
                 && let Some(Stmt::CreateTrigger(ct)) = batch.statements.first()
             {
@@ -8863,9 +9286,14 @@ impl Session {
             if trig_res.is_err() && self.error_origin_proc.is_none() {
                 self.error_origin_proc = self.proc_stack.last().cloned();
             }
+            self.proc_id_stack.pop();
             self.proc_stack.pop();
             self.active_trigger_stack.pop();
-            self.runtime.write().trigger_stack = self.active_trigger_stack.clone();
+            {
+                let mut rt = self.runtime.write();
+                rt.trigger_stack = self.active_trigger_stack.clone();
+                rt.proc_id = *self.proc_id_stack.last().unwrap_or(&0);
+            }
             if is_instead_of {
                 self.active_instead_of.pop();
             }
@@ -9025,6 +9453,28 @@ impl SessionVarsView for Session {
             )),
             "ERROR" => Some((SqlType::Int, SqlValue::Int(self.last_error))),
             "FETCH_STATUS" => Some((SqlType::Int, SqlValue::Int(self.fetch_status))),
+            "CURSOR_ROWS" => Some((SqlType::Int, SqlValue::Int(self.last_cursor_rows))),
+            "PROCID" => Some((
+                SqlType::Int,
+                SqlValue::Int(*self.proc_id_stack.last().unwrap_or(&0) as i32),
+            )),
+            "TEXTSIZE" => Some((SqlType::Int, SqlValue::Int(self.textsize as i32))),
+            "MAX_PRECISION" => Some((SqlType::TinyInt, SqlValue::TinyInt(38))),
+            "SERVICENAME" => Some((
+                SqlType::NVarChar(Some(128)),
+                SqlValue::String("MSSQLSERVER".into()),
+            )),
+            "DBTS" => {
+                let rv: u64 = self
+                    .conn
+                    .query_row(
+                        "SELECT COALESCE(val, 0) FROM __sys_rowversion_seq WHERE id = 1",
+                        [],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .unwrap_or(0) as u64;
+                Some((SqlType::Binary(8), SqlValue::Binary(rv.to_be_bytes().to_vec())))
+            }
             "NESTLEVEL" => Some((SqlType::Int, SqlValue::Int(self.nestlevel))),
             "LANGUAGE" => Some((
                 SqlType::NVarChar(Some(128)),
@@ -9919,6 +10369,72 @@ impl Session {
         )
     }
 
+    fn build_showplan_all_rows(stmt_text: &str, details: &[String]) -> ResultSet {
+        let cols = vec![
+            ColumnMeta::new("StmtText", SqlType::NVarChar(None), true, false),
+            ColumnMeta::new("StmtId", SqlType::Int, false, false),
+            ColumnMeta::new("NodeId", SqlType::Int, false, false),
+            ColumnMeta::new("Parent", SqlType::Int, false, false),
+            ColumnMeta::new("PhysicalOp", SqlType::NVarChar(Some(128)), true, false),
+            ColumnMeta::new("LogicalOp", SqlType::NVarChar(Some(128)), true, false),
+            ColumnMeta::new("Argument", SqlType::NVarChar(None), true, false),
+            ColumnMeta::new("DefinedValues", SqlType::NVarChar(None), true, false),
+            ColumnMeta::new("EstimateRows", SqlType::Float, false, false),
+            ColumnMeta::new("EstimateIO", SqlType::Float, false, false),
+            ColumnMeta::new("EstimateCPU", SqlType::Float, false, false),
+            ColumnMeta::new("AvgRowSize", SqlType::Int, false, false),
+            ColumnMeta::new("TotalSubtreeCost", SqlType::Float, false, false),
+            ColumnMeta::new("OutputList", SqlType::NVarChar(None), true, false),
+            ColumnMeta::new("Warnings", SqlType::NVarChar(None), true, false),
+            ColumnMeta::new("Type", SqlType::NVarChar(Some(128)), false, false),
+            ColumnMeta::new("Parallel", SqlType::Bit, false, false),
+            ColumnMeta::new("EstimateExecutions", SqlType::Float, false, false),
+        ];
+        let mut rows = vec![vec![
+            SqlValue::String(stmt_text.to_string()),
+            SqlValue::Int(1),
+            SqlValue::Int(1),
+            SqlValue::Int(0),
+            SqlValue::Null,
+            SqlValue::Null,
+            SqlValue::Null,
+            SqlValue::Null,
+            SqlValue::Float(1.0),
+            SqlValue::Float(0.0),
+            SqlValue::Float(0.0001),
+            SqlValue::Int(32),
+            SqlValue::Float(0.001),
+            SqlValue::Null,
+            SqlValue::Null,
+            SqlValue::String("SELECT".into()),
+            SqlValue::Bit(false),
+            SqlValue::Float(1.0),
+        ]];
+        for (idx, d) in details.iter().enumerate() {
+            rows.push(vec![
+                SqlValue::String(format!("  |--{d}")),
+                SqlValue::Int(1),
+                SqlValue::Int((idx + 2) as i32),
+                SqlValue::Int(1),
+                SqlValue::String("PlanNode".into()),
+                SqlValue::String(d.clone()),
+                SqlValue::Null,
+                SqlValue::Null,
+                SqlValue::Float(1.0),
+                SqlValue::Float(0.003125),
+                SqlValue::Float(0.0001581),
+                SqlValue::Int(32),
+                SqlValue::Float(0.0032831),
+                SqlValue::Null,
+                SqlValue::Null,
+                SqlValue::String("PLAN_ROW".into()),
+                SqlValue::Bit(false),
+                SqlValue::Float(1.0),
+            ]);
+        }
+        ResultSet { columns: cols, rows }
+    }
+
     fn emit_planner_showplan(
         &mut self,
         sel: &SelectStmt,
@@ -9938,6 +10454,11 @@ impl Session {
                 rows: vec![vec![SqlValue::String(xml)]],
             }));
             self.rowcount = 1;
+        } else if self.showplan_all {
+            let lines = pockettsql_planner::format_plan_text(&stmt_summary, plan);
+            let rs = Self::build_showplan_all_rows(&stmt_summary, &lines);
+            self.rowcount = rs.rows.len() as i32;
+            outputs.push(ExecOutput::ResultSet(rs));
         } else {
             let lines = pockettsql_planner::format_plan_text(&stmt_summary, plan);
             let rows: Vec<Vec<SqlValue>> =
@@ -9975,6 +10496,10 @@ impl Session {
                 rows: vec![vec![SqlValue::String(xml)]],
             }));
             self.rowcount = 1;
+        } else if self.showplan_all {
+            let rs = Self::build_showplan_all_rows(sqlite_sql, &details);
+            self.rowcount = rs.rows.len() as i32;
+            outputs.push(ExecOutput::ResultSet(rs));
         } else {
             let mut rows = vec![vec![SqlValue::String(sqlite_sql.to_string())]];
             for d in details {
@@ -11617,6 +12142,49 @@ fn parse_waitfor_delay_ms(s: &str) -> u64 {
     t.parse::<u64>().unwrap_or(0)
 }
 
+fn compute_waitfor_time_ms(s: &str) -> Result<u64, SqlError> {
+    let trimmed = s.trim();
+    let time_part = trimmed.split_whitespace().last().unwrap_or(trimmed);
+    let parts: Vec<&str> = time_part.split(':').collect();
+    let (h, m, sec, ms) = match parts.len() {
+        2 => (
+            parts[0].parse::<u32>().map_err(|_| SqlError::conversion_failed(s, "time"))?,
+            parts[1].parse::<u32>().map_err(|_| SqlError::conversion_failed(s, "time"))?,
+            0u32,
+            0u32,
+        ),
+        3 => {
+            let sec_ms = parts[2]
+                .parse::<f64>()
+                .map_err(|_| SqlError::conversion_failed(s, "time"))?;
+            (
+                parts[0].parse::<u32>().map_err(|_| SqlError::conversion_failed(s, "time"))?,
+                parts[1].parse::<u32>().map_err(|_| SqlError::conversion_failed(s, "time"))?,
+                sec_ms.trunc() as u32,
+                ((sec_ms - sec_ms.trunc()) * 1000.0).round() as u32,
+            )
+        }
+        4 => (
+            parts[0].parse::<u32>().map_err(|_| SqlError::conversion_failed(s, "time"))?,
+            parts[1].parse::<u32>().map_err(|_| SqlError::conversion_failed(s, "time"))?,
+            parts[2].parse::<u32>().map_err(|_| SqlError::conversion_failed(s, "time"))?,
+            parts[3].parse::<u32>().map_err(|_| SqlError::conversion_failed(s, "time"))?,
+        ),
+        _ => return Err(SqlError::conversion_failed(s, "time")),
+    };
+    let target = chrono::NaiveTime::from_hms_milli_opt(h, m, sec.min(59), ms.min(999))
+        .ok_or_else(|| SqlError::conversion_failed(s, "time"))?;
+    let now = chrono::Utc::now().time();
+    let delta = target.signed_duration_since(now).num_milliseconds();
+    if delta >= 0 {
+        Ok(delta as u64)
+    } else if delta >= -1000 {
+        Ok(0)
+    } else {
+        Ok((86_400_000 + delta) as u64)
+    }
+}
+
 fn build_target_select(
     target: &ObjectName,
     alias: Option<&str>,
@@ -12172,7 +12740,7 @@ fn load_parsed_udf(
     schema: &str,
     fn_name: &str,
     expected_kind: &str,
-) -> Result<ParsedBatchEntry, SqlError> {
+) -> Result<(i64, ParsedBatchEntry), SqlError> {
     let m_opt = find_module(conn, schema, fn_name, Some(expected_kind))?.or_else(|| {
         if !schema.eq_ignore_ascii_case("dbo") {
             find_module(conn, "dbo", fn_name, Some(expected_kind))
@@ -12186,13 +12754,13 @@ fn load_parsed_udf(
         return Err(SqlError::invalid_object(&format!("{schema}.{fn_name}")));
     };
     if let Some(cached) = parse_cache.get(&m.definition) {
-        return Ok(cached);
+        return Ok((m.object_id, cached));
     }
     let entry = build_parsed_batch_entry(parse_batches(&m.definition)?);
     if m.definition.len() <= 8192 {
         parse_cache.insert(&m.definition, entry.clone());
     }
-    Ok(entry)
+    Ok((m.object_id, entry))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -12206,7 +12774,7 @@ fn eval_scalar_udf_on_conn(
     raw_args: &[rusqlite::types::Value],
     nestlevel: i32,
 ) -> Result<rusqlite::types::Value, SqlError> {
-    let parsed = load_parsed_udf(conn, parse_cache, schema, fn_name, "FN").map_err(|_| {
+    let (oid, parsed) = load_parsed_udf(conn, parse_cache, schema, fn_name, "FN").map_err(|_| {
         SqlError::new(
             4121,
             16,
@@ -12226,7 +12794,13 @@ fn eval_scalar_udf_on_conn(
         )));
     };
 
-    let (sig, _) = bind_and_run_udf(
+    let prev_proc_id = {
+        let mut rt = runtime.write();
+        let prev = rt.proc_id;
+        rt.proc_id = oid;
+        prev
+    };
+    let run_res = bind_and_run_udf(
         conn,
         session_id,
         runtime,
@@ -12236,7 +12810,9 @@ fn eval_scalar_udf_on_conn(
         nestlevel,
         HashMap::new(),
         body,
-    )?;
+    );
+    runtime.write().proc_id = prev_proc_id;
+    let (sig, _) = run_res?;
     let (eff_ret_ty, _) = resolve_sql_type_alias(conn, return_type)?;
     match sig {
         FlowSignal::Return(Some(v)) => {
@@ -12258,7 +12834,7 @@ fn eval_mstvf_json_on_conn(
     raw_args: &[rusqlite::types::Value],
     nestlevel: i32,
 ) -> Result<String, SqlError> {
-    let parsed = load_parsed_udf(conn, parse_cache, schema, fn_name, "TF")?;
+    let (oid, parsed) = load_parsed_udf(conn, parse_cache, schema, fn_name, "TF")?;
     let Some(Stmt::CreateFunction(cf)) = parsed.batches.first().and_then(|b| b.statements.first())
     else {
         return Err(SqlError::internal(format!(
@@ -12281,7 +12857,13 @@ fn eval_mstvf_json_on_conn(
     let mut init_tvs = HashMap::new();
     init_tvs.insert(ret_key.clone(), (columns.clone(), Vec::new()));
 
-    let (_, mut vm) = bind_and_run_udf(
+    let prev_proc_id = {
+        let mut rt = runtime.write();
+        let prev = rt.proc_id;
+        rt.proc_id = oid;
+        prev
+    };
+    let run_res = bind_and_run_udf(
         conn,
         session_id,
         runtime,
@@ -12291,7 +12873,9 @@ fn eval_mstvf_json_on_conn(
         nestlevel,
         init_tvs,
         body,
-    )?;
+    );
+    runtime.write().proc_id = prev_proc_id;
+    let (_, mut vm) = run_res?;
 
     let (_, rows) = vm.table_vars.remove(&ret_key).unwrap_or_default();
     let json_rows: Vec<serde_json::Value> = rows
@@ -12366,6 +12950,12 @@ impl SessionVarsView for ScalarUdfVm<'_> {
             "ERROR" => Some((SqlType::Int, SqlValue::Int(self.last_error))),
             "NESTLEVEL" => Some((SqlType::Int, SqlValue::Int(self.nestlevel))),
             "SPID" => Some((SqlType::Int, SqlValue::Int(self.session_id as i32))),
+            "PROCID" => Some((SqlType::Int, SqlValue::Int(self.runtime.read().proc_id as i32))),
+            "MAX_PRECISION" => Some((SqlType::TinyInt, SqlValue::TinyInt(38))),
+            "SERVICENAME" => Some((
+                SqlType::NVarChar(Some(128)),
+                SqlValue::String("MSSQLSERVER".into()),
+            )),
             "TRANCOUNT" => Some((SqlType::Int, SqlValue::Int(0))),
             "FETCH_STATUS" => Some((SqlType::Int, SqlValue::Int(-1))),
             _ => None,

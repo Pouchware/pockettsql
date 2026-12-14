@@ -351,39 +351,69 @@ impl<'a> Parser<'a> {
             return Ok(Stmt::Exec(self.parse_exec()?));
         }
         if self.eat_kw("OPEN") {
-            let name = self.parse_identifier()?;
-            return Ok(Stmt::OpenCursor { name });
+            let (name, is_global, is_var) = self.parse_cursor_target()?;
+            return Ok(Stmt::OpenCursor {
+                name,
+                is_global,
+                is_var,
+            });
         }
         if self.eat_kw("CLOSE") {
-            let name = self.parse_identifier()?;
-            return Ok(Stmt::CloseCursor { name });
+            let (name, is_global, is_var) = self.parse_cursor_target()?;
+            return Ok(Stmt::CloseCursor {
+                name,
+                is_global,
+                is_var,
+            });
         }
         if self.eat_kw("DEALLOCATE") {
-            let name = self.parse_identifier()?;
-            return Ok(Stmt::DeallocateCursor { name });
+            let (name, is_global, is_var) = self.parse_cursor_target()?;
+            return Ok(Stmt::DeallocateCursor {
+                name,
+                is_global,
+                is_var,
+            });
         }
         if self.eat_kw("FETCH") {
-            let _ = self.eat_kw("NEXT")
-                || self.eat_kw("FIRST")
-                || self.eat_kw("PRIOR")
-                || self.eat_kw("LAST");
+            let orientation = if self.eat_kw("NEXT") {
+                FetchOrientation::Next
+            } else if self.eat_kw("PRIOR") {
+                FetchOrientation::Prior
+            } else if self.eat_kw("FIRST") {
+                FetchOrientation::First
+            } else if self.eat_kw("LAST") {
+                FetchOrientation::Last
+            } else if self.eat_kw("ABSOLUTE") {
+                FetchOrientation::Absolute(Box::new(self.parse_expr()?))
+            } else if self.eat_kw("RELATIVE") {
+                FetchOrientation::Relative(Box::new(self.parse_expr()?))
+            } else {
+                FetchOrientation::Next
+            };
             let _ = self.eat_kw("FROM");
-            let name = self.parse_identifier()?;
-            self.expect_kw("INTO")?;
+            let (name, is_global, is_var) = self.parse_cursor_target()?;
             let mut into_vars = Vec::new();
-            loop {
-                match self.advance() {
-                    Some(Token {
-                        kind: TokenKind::Var(v),
-                        ..
-                    }) => into_vars.push(v.clone()),
-                    _ => return Err(self.unexpected()),
-                }
-                if !self.eat_tok(&TokenKind::Comma) {
-                    break;
+            if self.eat_kw("INTO") {
+                loop {
+                    match self.advance() {
+                        Some(Token {
+                            kind: TokenKind::Var(v),
+                            ..
+                        }) => into_vars.push(v.clone()),
+                        _ => return Err(self.unexpected()),
+                    }
+                    if !self.eat_tok(&TokenKind::Comma) {
+                        break;
+                    }
                 }
             }
-            return Ok(Stmt::FetchCursor { name, into_vars });
+            return Ok(Stmt::FetchCursor {
+                orientation,
+                name,
+                is_global,
+                is_var,
+                into_vars,
+            });
         }
         if self.eat_kw("BACKUP") {
             let is_log = if self.eat_kw("LOG") {
@@ -589,9 +619,13 @@ impl<'a> Parser<'a> {
             return Ok(Stmt::Goto(label));
         }
         if self.eat_kw("WAITFOR") {
-            if self.eat_kw("DELAY") || self.eat_kw("TIME") {
+            if self.eat_kw("DELAY") {
                 let expr = self.parse_expr()?;
                 return Ok(Stmt::WaitForDelay(expr));
+            }
+            if self.eat_kw("TIME") {
+                let expr = self.parse_expr()?;
+                return Ok(Stmt::WaitForTime(expr));
             }
             if self.eat_tok(&TokenKind::LParen) {
                 let mut stmt = self.parse_receive()?;
@@ -3809,15 +3843,22 @@ impl<'a> Parser<'a> {
                         _ => return Err(self.unexpected()),
                     };
                     let _ = self.eat_kw("AS");
-                    let saved = self.pos;
-                    let (sql_type, table_type) = match self.parse_sql_type() {
-                        Ok(ty) => (ty, None),
-                        Err(_) => {
-                            self.pos = saved;
-                            (SqlType::NVarChar(None), Some(self.parse_object_name()?))
+                    let mut is_cursor = false;
+                    let (sql_type, table_type) = if self.eat_kw("CURSOR") {
+                        is_cursor = true;
+                        let _ = self.eat_kw("VARYING");
+                        (SqlType::NVarChar(None), None)
+                    } else {
+                        let saved = self.pos;
+                        match self.parse_sql_type() {
+                            Ok(ty) => (ty, None),
+                            Err(_) => {
+                                self.pos = saved;
+                                (SqlType::NVarChar(None), Some(self.parse_object_name()?))
+                            }
                         }
                     };
-                    let default = if self.eat_tok(&TokenKind::Eq) {
+                    let default = if !is_cursor && self.eat_tok(&TokenKind::Eq) {
                         Some(self.parse_expr()?)
                     } else {
                         None
@@ -3834,6 +3875,7 @@ impl<'a> Parser<'a> {
                         is_output,
                         table_type,
                         is_readonly,
+                        is_cursor,
                     });
                     if !self.eat_tok(&TokenKind::Comma) {
                         break;
@@ -3888,6 +3930,7 @@ impl<'a> Parser<'a> {
                     is_output: false,
                     table_type: None,
                     is_readonly: false,
+                    is_cursor: false,
                 });
                 if !self.eat_tok(&TokenKind::Comma) {
                     break;
@@ -4358,6 +4401,52 @@ impl<'a> Parser<'a> {
 
     // ---- Procedural ----
 
+    fn parse_cursor_target(&mut self) -> Result<(String, bool, bool), SqlError> {
+        let is_global = self.eat_kw("GLOBAL");
+        if let Some(Token {
+            kind: TokenKind::Var(v),
+            ..
+        }) = self.peek().cloned()
+        {
+            self.advance();
+            return Ok((v, false, true));
+        }
+        let name = self.parse_identifier()?;
+        Ok((name, is_global, false))
+    }
+
+    fn parse_cursor_options_and_query(&mut self, pre_scroll: bool, default_global: bool) -> Result<(bool, bool, Box<SelectStmt>), SqlError> {
+        let mut is_global = default_global;
+        let mut scrollable: Option<bool> = if pre_scroll { Some(true) } else { None };
+        let mut static_or_keyset = false;
+        while !self.is_eof() && !self.check_kw("FOR") {
+            let opt = self.parse_identifier()?.to_ascii_uppercase();
+            match opt.as_str() {
+                "LOCAL" => is_global = false,
+                "GLOBAL" => is_global = true,
+                "SCROLL" => scrollable = Some(true),
+                "FORWARD_ONLY" | "FAST_FORWARD" => scrollable = Some(false),
+                "STATIC" | "KEYSET" => static_or_keyset = true,
+                _ => {}
+            }
+        }
+        self.expect_kw("FOR")?;
+        let query = Box::new(self.parse_select()?);
+        if self.eat_kw("FOR") {
+            if self.eat_kw("READ") {
+                self.expect_kw("ONLY")?;
+            } else if self.eat_kw("UPDATE") {
+                if self.eat_kw("OF") {
+                    let _ = self.parse_ident_list()?;
+                }
+            } else {
+                return Err(self.unexpected());
+            }
+        }
+        let is_scrollable = scrollable.unwrap_or(static_or_keyset);
+        Ok((is_global, is_scrollable, query))
+    }
+
     fn parse_declare(&mut self) -> Result<Stmt, SqlError> {
         self.expect_kw("DECLARE")?;
         if matches!(
@@ -4366,27 +4455,27 @@ impl<'a> Parser<'a> {
                 kind: TokenKind::Ident(_) | TokenKind::BracketIdent(_) | TokenKind::QuotedIdent(_),
                 ..
             })
-        ) && self.check_kw_at(1, "CURSOR")
+        ) && (self.check_kw_at(1, "CURSOR")
+            || self.check_kw_at(1, "INSENSITIVE")
+            || self.check_kw_at(1, "SCROLL"))
         {
             let name = self.parse_identifier()?;
-            self.expect_kw("CURSOR")?;
-            while !self.is_eof() && !self.check_kw("FOR") {
-                self.advance();
-            }
-            self.expect_kw("FOR")?;
-            let query = Box::new(self.parse_select()?);
-            if self.eat_kw("FOR") {
-                if self.eat_kw("READ") {
-                    self.expect_kw("ONLY")?;
-                } else if self.eat_kw("UPDATE") {
-                    if self.eat_kw("OF") {
-                        let _ = self.parse_ident_list()?;
-                    }
-                } else {
-                    return Err(self.unexpected());
+            let mut pre_scroll = false;
+            while !self.is_eof() && !self.check_kw("CURSOR") {
+                let kw = self.parse_identifier()?;
+                if kw.eq_ignore_ascii_case("SCROLL") {
+                    pre_scroll = true;
                 }
             }
-            return Ok(Stmt::DeclareCursor { name, query });
+            self.expect_kw("CURSOR")?;
+            let (is_global, scrollable, query) =
+                self.parse_cursor_options_and_query(pre_scroll, true)?;
+            return Ok(Stmt::DeclareCursor {
+                name,
+                is_global,
+                scrollable,
+                query,
+            });
         }
         if matches!(self.peek(), Some(Token { kind: TokenKind::Var(_), .. }))
             && self.check_kw_at(1, "TABLE")
@@ -4407,6 +4496,7 @@ impl<'a> Parser<'a> {
             });
         }
         let mut decls = Vec::new();
+        let mut cursor_vars = Vec::new();
         loop {
             let name = match self.advance() {
                 Some(Token {
@@ -4416,31 +4506,45 @@ impl<'a> Parser<'a> {
                 _ => return Err(self.unexpected()),
             };
             let _ = self.eat_kw("AS");
-            let saved = self.pos;
-            let (sql_type, table_type) = match self.parse_sql_type() {
-                Ok(ty) => (ty, None),
-                Err(_) => {
-                    self.pos = saved;
-                    (SqlType::NVarChar(None), Some(self.parse_object_name()?))
-                }
-            };
-            let _ = self.eat_kw("OUTPUT") || self.eat_kw("OUT");
-            let init = if self.eat_tok(&TokenKind::Eq) {
-                Some(self.parse_expr()?)
+            if self.eat_kw("CURSOR") {
+                cursor_vars.push(name);
             } else {
-                None
-            };
-            decls.push(VarDecl {
-                name,
-                sql_type,
-                init,
-                table_type,
-            });
+                let saved = self.pos;
+                let (sql_type, table_type) = match self.parse_sql_type() {
+                    Ok(ty) => (ty, None),
+                    Err(_) => {
+                        self.pos = saved;
+                        (SqlType::NVarChar(None), Some(self.parse_object_name()?))
+                    }
+                };
+                let _ = self.eat_kw("OUTPUT") || self.eat_kw("OUT");
+                let init = if self.eat_tok(&TokenKind::Eq) {
+                    Some(self.parse_expr()?)
+                } else {
+                    None
+                };
+                decls.push(VarDecl {
+                    name,
+                    sql_type,
+                    init,
+                    table_type,
+                });
+            }
             if !self.eat_tok(&TokenKind::Comma) && !self.check_kw("CONSTRAINT") {
                 break;
             }
         }
-        Ok(Stmt::Declare(decls))
+        if cursor_vars.is_empty() {
+            Ok(Stmt::Declare(decls))
+        } else if decls.is_empty() && cursor_vars.len() == 1 {
+            Ok(Stmt::DeclareCursorVar(cursor_vars.into_iter().next().unwrap()))
+        } else {
+            let mut stmts: Vec<Stmt> = cursor_vars.into_iter().map(Stmt::DeclareCursorVar).collect();
+            if !decls.is_empty() {
+                stmts.push(Stmt::Declare(decls));
+            }
+            Ok(Stmt::BeginEnd(stmts))
+        }
     }
 
     fn parse_set(&mut self) -> Result<Stmt, SqlError> {
@@ -4462,6 +4566,16 @@ impl<'a> Parser<'a> {
                 return Err(self.syntax_err(format!("Unsupported variable method '.{m}'.")));
             }
             let op = self.parse_assign_op()?;
+            if matches!(op, AssignOp::Assign) && self.eat_kw("CURSOR") {
+                let (is_global, scrollable, query) =
+                    self.parse_cursor_options_and_query(false, false)?;
+                return Ok(Stmt::SetCursorVar {
+                    var: v,
+                    is_global,
+                    scrollable,
+                    query,
+                });
+            }
             let value = self.parse_expr()?;
             return Ok(Stmt::SetVar {
                 name: v,
@@ -4507,6 +4621,7 @@ impl<'a> Parser<'a> {
             || option.eq_ignore_ascii_case("ROWCOUNT")
             || option.eq_ignore_ascii_case("DATEFIRST")
             || option.eq_ignore_ascii_case("CONTEXT_INFO")
+            || option.eq_ignore_ascii_case("TEXTSIZE")
         {
             let expr = self.parse_expr()?;
             let value = match &expr {

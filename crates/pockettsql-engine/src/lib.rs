@@ -3501,4 +3501,199 @@ mod tests {
         assert!(masks.contains(&("UPD".into(), 0, vec![0x02])));
         assert!(masks.contains(&("UPD".into(), 1, vec![0x0C])));
     }
+
+    #[test]
+    fn v068_scrollable_cursors_procid_set_options_and_waitfor_time() {
+        use pockettsql_types::ResultSet;
+        let inst = Instance::in_memory().unwrap();
+        let eng = Engine::new(inst);
+        let mut sess = eng.open_session("master", "sa").unwrap();
+        let first_rs = |outs: Vec<ExecOutput>| -> ResultSet {
+            outs.into_iter()
+                .find_map(|o| match o {
+                    ExecOutput::ResultSet(rs) => Some(rs),
+                    _ => None,
+                })
+                .expect("expected result set")
+        };
+
+        // 1. Scrollable cursor (FIRST/LAST/PRIOR/NEXT/ABSOLUTE/RELATIVE) + CURSOR_STATUS + @@CURSOR_ROWS
+        sess.execute_batch(
+            "CREATE TABLE dbo.CurSrc (Id INT PRIMARY KEY, Val NVARCHAR(10));
+             INSERT INTO dbo.CurSrc VALUES (1, N'one'), (2, N'two'), (3, N'three'), (4, N'four');
+             DECLARE @a INT, @b INT, @c INT, @d INT, @e INT, @f INT;
+             DECLARE @st_closed SMALLINT, @st_open SMALLINT, @cr_open INT;
+             DECLARE c_scroll CURSOR LOCAL SCROLL STATIC FOR SELECT Id FROM dbo.CurSrc ORDER BY Id;
+             SET @st_closed = CURSOR_STATUS('local', 'c_scroll');
+             OPEN c_scroll;
+             SET @st_open = CURSOR_STATUS('local', 'c_scroll');
+             SET @cr_open = @@CURSOR_ROWS;
+             FETCH LAST FROM c_scroll INTO @a;
+             FETCH PRIOR FROM c_scroll INTO @b;
+             FETCH FIRST FROM c_scroll INTO @c;
+             FETCH NEXT FROM c_scroll INTO @d;
+             FETCH ABSOLUTE 4 FROM c_scroll INTO @e;
+             FETCH RELATIVE -2 FROM c_scroll INTO @f;
+             CLOSE c_scroll;
+             DEALLOCATE c_scroll;
+             SELECT @st_closed AS st_closed, @st_open AS st_open, @cr_open AS cr_open,
+                    @a AS last_v, @b AS prior_v, @c AS first_v, @d AS next_v, @e AS abs_v, @f AS rel_v,
+                    CURSOR_STATUS('local', 'c_scroll') AS st_dealloc;",
+        )
+        .unwrap();
+        // Re-run into a persistent check table to inspect returned values cleanly:
+        let rs_cur = first_rs(
+            sess.execute_batch(
+                "DECLARE @a INT, @b INT, @c INT, @d INT, @e INT, @f INT;
+                 DECLARE @st_closed SMALLINT, @st_open SMALLINT, @cr_open INT;
+                 DECLARE c_s2 CURSOR LOCAL SCROLL STATIC FOR SELECT Id FROM dbo.CurSrc ORDER BY Id;
+                 SET @st_closed = CURSOR_STATUS('local', 'c_s2');
+                 OPEN c_s2;
+                 SET @st_open = CURSOR_STATUS('local', 'c_s2');
+                 SET @cr_open = @@CURSOR_ROWS;
+                 FETCH LAST FROM c_s2 INTO @a;
+                 FETCH PRIOR FROM c_s2 INTO @b;
+                 FETCH FIRST FROM c_s2 INTO @c;
+                 FETCH NEXT FROM c_s2 INTO @d;
+                 FETCH ABSOLUTE 4 FROM c_s2 INTO @e;
+                 FETCH RELATIVE -2 FROM c_s2 INTO @f;
+                 CLOSE c_s2;
+                 DEALLOCATE c_s2;
+                 SELECT @st_closed, @st_open, @cr_open, @a, @b, @c, @d, @e, @f, CURSOR_STATUS('local', 'c_s2');",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs_cur.rows[0][0], SqlValue::SmallInt(-1));
+        assert_eq!(rs_cur.rows[0][1], SqlValue::SmallInt(1));
+        assert_eq!(rs_cur.rows[0][2], SqlValue::Int(4));
+        assert_eq!(rs_cur.rows[0][3], SqlValue::Int(4)); // LAST
+        assert_eq!(rs_cur.rows[0][4], SqlValue::Int(3)); // PRIOR
+        assert_eq!(rs_cur.rows[0][5], SqlValue::Int(1)); // FIRST
+        assert_eq!(rs_cur.rows[0][6], SqlValue::Int(2)); // NEXT
+        assert_eq!(rs_cur.rows[0][7], SqlValue::Int(4)); // ABSOLUTE 4
+        assert_eq!(rs_cur.rows[0][8], SqlValue::Int(2)); // RELATIVE -2
+        assert_eq!(rs_cur.rows[0][9], SqlValue::SmallInt(-3)); // deallocated
+
+        // Forward-only non-NEXT -> Msg 16911
+        let err_fo = sess
+            .execute_batch(
+                "DECLARE c_fo CURSOR FORWARD_ONLY FOR SELECT Id FROM dbo.CurSrc ORDER BY Id;
+                 OPEN c_fo;
+                 FETCH PRIOR FROM c_fo;",
+            )
+            .unwrap_err();
+        assert_eq!(err_fo.number, 16911);
+        let _ = sess.execute_batch("CLOSE GLOBAL c_fo; DEALLOCATE GLOBAL c_fo;");
+
+        // 2. DECLARE @c CURSOR, SET @c = CURSOR FOR ..., CURSOR VARYING OUTPUT SP
+        let rs_cvar = first_rs(
+            sess.execute_batch(
+                "CREATE PROCEDURE dbo.usp_OpenOutCur @out_cur CURSOR VARYING OUTPUT AS
+                 BEGIN
+                     SET @out_cur = CURSOR SCROLL FOR SELECT Id FROM dbo.CurSrc ORDER BY Id DESC;
+                     OPEN @out_cur;
+                 END;
+                 DECLARE @mc CURSOR, @st_unassigned SMALLINT, @v1 INT, @v2 INT;
+                 SET @st_unassigned = CURSOR_STATUS('variable', '@mc');
+                 EXEC dbo.usp_OpenOutCur @out_cur = @mc OUTPUT;
+                 FETCH NEXT FROM @mc INTO @v1;
+                 FETCH LAST FROM @mc INTO @v2;
+                 SELECT @st_unassigned, CURSOR_STATUS('variable', '@mc'), @v1, @v2;
+                 CLOSE @mc;
+                 DEALLOCATE @mc;",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs_cvar.rows[0][0], SqlValue::SmallInt(-2));
+        assert_eq!(rs_cvar.rows[0][1], SqlValue::SmallInt(1));
+        assert_eq!(rs_cvar.rows[0][2], SqlValue::Int(4));
+        assert_eq!(rs_cvar.rows[0][3], SqlValue::Int(1));
+
+        // 3. @@PROCID (top-level 0, inside SP, inside UDF, inside trigger) + @@DBTS + @@TEXTSIZE + @@MAX_PRECISION + @@SERVICENAME
+        let rs_sys = first_rs(
+            sess.execute_batch(
+                "CREATE PROCEDURE dbo.usp_PidCheck AS BEGIN SELECT @@PROCID AS p; END;
+                 GO
+                 CREATE FUNCTION dbo.fn_PidCheck() RETURNS INT AS BEGIN RETURN @@PROCID; END;
+                 GO
+                 CREATE TABLE dbo.PidTrigTbl (Id INT PRIMARY KEY);
+                 CREATE TABLE dbo.PidTrigLog (Pid INT);
+                 GO
+                 CREATE TRIGGER dbo.tr_PidCheck ON dbo.PidTrigTbl AFTER INSERT AS
+                 BEGIN
+                     INSERT INTO dbo.PidTrigLog (Pid) VALUES (@@PROCID);
+                 END;
+                 GO
+                 INSERT INTO dbo.PidTrigTbl (Id) VALUES (1);
+                 SELECT @@PROCID AS top_pid, dbo.fn_PidCheck() AS fn_pid,
+                        (SELECT TOP 1 Pid FROM dbo.PidTrigLog) AS tr_pid,
+                        @@MAX_PRECISION AS max_p, @@SERVICENAME AS svc, @@TEXTSIZE AS ts, @@DBTS AS dbts;",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs_sys.rows[0][0], SqlValue::Int(0));
+        assert!(rs_sys.rows[0][1].as_i64().unwrap().unwrap() > 0);
+        assert!(rs_sys.rows[0][2].as_i64().unwrap().unwrap() > 0);
+        assert_eq!(rs_sys.rows[0][3], SqlValue::TinyInt(38));
+        assert_eq!(rs_sys.rows[0][4], SqlValue::String("MSSQLSERVER".into()));
+        assert_eq!(rs_sys.rows[0][5], SqlValue::Int(2_147_483_647));
+        assert!(matches!(rs_sys.rows[0][6], SqlValue::Binary(ref b) if b.len() == 8));
+        let rs_sp_pid = first_rs(sess.execute_batch("EXEC dbo.usp_PidCheck;").unwrap());
+        assert!(rs_sp_pid.rows[0][0].as_i64().unwrap().unwrap() > 0);
+
+        // 4. SET TEXTSIZE, SET NOEXEC, SET SHOWPLAN_ALL, SET NUMERIC_ROUNDABORT
+        let rs_ts = first_rs(
+            sess.execute_batch(
+                "SET TEXTSIZE 4;
+                 SELECT N'abcdefg' AS s, @@TEXTSIZE AS ts;",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs_ts.rows[0][0], SqlValue::String("abcd".into()));
+        assert_eq!(rs_ts.rows[0][1], SqlValue::Int(4));
+        sess.execute_batch("SET TEXTSIZE -1;").unwrap();
+
+        let noexec_outs = sess
+            .execute_batch(
+                "SET NOEXEC ON;
+                 INSERT INTO dbo.CurSrc VALUES (999, N'skip');
+                 SELECT 1 AS skipped;
+                 SET NOEXEC OFF;",
+            )
+            .unwrap();
+        assert!(!noexec_outs.iter().any(|o| matches!(o, ExecOutput::ResultSet(_))));
+        let rs_after_noexec = first_rs(
+            sess.execute_batch("SELECT COUNT(*) FROM dbo.CurSrc WHERE Id = 999;")
+                .unwrap(),
+        );
+        assert_eq!(rs_after_noexec.rows[0][0], SqlValue::Int(0));
+
+        let rs_spa = first_rs(
+            sess.execute_batch(
+                "SET SHOWPLAN_ALL ON;
+                 SELECT Id, Val FROM dbo.CurSrc WHERE Id = 1;
+                 SET SHOWPLAN_ALL OFF;",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs_spa.columns.len(), 18);
+        assert_eq!(rs_spa.columns[0].name, "StmtText");
+        assert_eq!(rs_spa.columns[4].name, "PhysicalOp");
+
+        let err_ra = sess
+            .execute_batch(
+                "SET NUMERIC_ROUNDABORT ON;
+                 SELECT CAST(1.234 AS DECIMAL(5, 2));",
+            )
+            .unwrap_err();
+        assert_eq!(err_ra.number, 8115);
+        sess.execute_batch("SET NUMERIC_ROUNDABORT OFF;").unwrap();
+
+        // 5. WAITFOR TIME
+        sess.execute_batch(
+            "DECLARE @t VARCHAR(12) = CONVERT(VARCHAR(12), DATEADD(MILLISECOND, 30, GETDATE()), 114);
+             WAITFOR TIME @t;",
+        )
+        .unwrap();
+    }
 }

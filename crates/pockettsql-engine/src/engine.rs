@@ -449,6 +449,8 @@ pub(crate) fn stmt_contains_write(stmt: &Stmt) -> bool {
         | Stmt::SelectAssign(_)
         | Stmt::SetOption(_)
         | Stmt::DeclareCursor { .. }
+        | Stmt::DeclareCursorVar(_)
+        | Stmt::SetCursorVar { .. }
         | Stmt::OpenCursor { .. }
         | Stmt::FetchCursor { .. }
         | Stmt::CloseCursor { .. }
@@ -462,6 +464,7 @@ pub(crate) fn stmt_contains_write(stmt: &Stmt) -> bool {
         | Stmt::Throw(_)
         | Stmt::RaisError { .. }
         | Stmt::WaitForDelay(_)
+        | Stmt::WaitForTime(_)
         | Stmt::Label(_)
         | Stmt::Goto(_)
         | Stmt::Break

@@ -1643,6 +1643,11 @@ fn lower_function_call(
             sql_type: SqlType::Int,
             nullable: false,
         },
+        "CURSOR_STATUS" => BoundExpr {
+            sql: format!("tsql_cursor_status({})", arg_sqls.join(", ")),
+            sql_type: SqlType::SmallInt,
+            nullable: true,
+        },
         "ISNULL" => {
             let first_ty = arg_types.first().cloned().unwrap_or(SqlType::Null);
             let raw_coalesce = format!("COALESCE({})", arg_sqls.join(", "));
@@ -3398,12 +3403,52 @@ fn extract_scalar_udf_return(stmts: &[Stmt], subst: &mut HashMap<String, Expr>) 
                 subst.insert(name.to_ascii_lowercase(), e);
             }
             Stmt::Return(Some(e)) => {
-                return Some(subst_expr(e, subst));
+                let s = subst_expr(e, subst);
+                if expr_contains_procid(&s) {
+                    return None;
+                }
+                return Some(s);
             }
             _ => return None,
         }
     }
     None
+}
+
+fn expr_contains_procid(expr: &Expr) -> bool {
+    match expr {
+        Expr::SysVar(n) => n.eq_ignore_ascii_case("PROCID"),
+        Expr::Unary { expr, .. }
+        | Expr::IsNull { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::Convert { expr, .. }
+        | Expr::Collate { expr, .. } => expr_contains_procid(expr),
+        Expr::BinaryOp { left, right, .. } | Expr::IsDistinctFrom { left, right, .. } => {
+            expr_contains_procid(left) || expr_contains_procid(right)
+        }
+        Expr::FunctionCall { args, .. } => args.iter().any(|a| match a {
+            FunctionArg::Expr(e) => expr_contains_procid(e),
+            FunctionArg::Star => false,
+        }),
+        Expr::Case {
+            operand,
+            when_clauses,
+            else_clause,
+        } => {
+            operand.as_deref().is_some_and(expr_contains_procid)
+                || when_clauses
+                    .iter()
+                    .any(|(c, r)| expr_contains_procid(c) || expr_contains_procid(r))
+                || else_clause.as_deref().is_some_and(expr_contains_procid)
+        }
+        Expr::InList { expr, list, .. } => {
+            expr_contains_procid(expr) || list.iter().any(expr_contains_procid)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => expr_contains_procid(expr) || expr_contains_procid(low) || expr_contains_procid(high),
+        _ => false,
+    }
 }
 
 fn resolve_scope_col(

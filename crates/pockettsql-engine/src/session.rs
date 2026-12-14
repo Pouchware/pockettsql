@@ -19,17 +19,17 @@ use pockettsql_catalog::{
     create_fulltext_index_meta, create_synonym, create_table_type, drop_alias_type,
     drop_fulltext_catalog, drop_fulltext_index_meta, drop_module, drop_synonym,
     drop_table_type, drop_trigger, find_active_rls_policies, find_alias_type,
-    find_fulltext_index, find_module, find_synonym, find_table, find_table_type,
-    find_temporal_meta, find_triggers_for_table, resolve_sql_type_alias, sync_configs_cache,
-    sync_dm_hadr_replica_states_cache, sync_dm_tran_locks_cache, sync_messages_cache,
-    sync_server_role_members_cache, sync_syslogins_cache, upsert_module, upsert_module_parameters,
-    upsert_trigger,
+    find_ddl_triggers, find_fulltext_index, find_module, find_synonym, find_table,
+    find_table_type, find_temporal_meta, find_triggers_for_table, resolve_sql_type_alias,
+    set_trigger_disabled, sync_configs_cache, sync_dm_hadr_replica_states_cache,
+    sync_dm_tran_locks_cache, sync_messages_cache, sync_server_role_members_cache,
+    sync_syslogins_cache, upsert_module, upsert_module_parameters, upsert_trigger_with_scope,
 };
 use pockettsql_parser::{
-    AssignOp, ColumnDef, CreateTableStmt, DbccStmt, DeleteStmt, ExecStmt, Expr, FetchOrientation,
-    ForJsonSpec, ForXmlMode, ForXmlSpec, FunctionKind, InsertStmt, ObjectName, ProcParam,
-    QuerySpec, ResultSetsSpec, SelectItem, SelectStmt, SetExpr, Stmt, TableConstraint, TableFactor,
-    TriggerEvent, UpdateStmt, parse_batch, parse_batches,
+    AlterIndexAction, AssignOp, ColumnDef, CreateTableStmt, DbccStmt, DeleteStmt, ExecStmt, Expr,
+    FetchOrientation, ForJsonSpec, ForXmlMode, ForXmlSpec, FunctionKind, InsertStmt, ObjectName,
+    ProcParam, QuerySpec, ResultSetsSpec, SelectItem, SelectStmt, SetExpr, Stmt, TableConstraint,
+    TableFactor, TriggerEvent, TriggerScope, UpdateStmt, parse_batch, parse_batches,
 };
 use pockettsql_types::{
     ColumnCryptoMeta, ColumnMeta, ExecOutput, ResultSet, SqlDecimal, SqlError, SqlType, SqlValue,
@@ -210,6 +210,8 @@ pub struct Session {
     synced_db_catalog_ver: u64,
     deadlock_priority: i8,
     last_input_sql: String,
+    in_ddl_trigger: bool,
+    ddl_trigger_rolled_back: bool,
 }
 
 type TableVarSnapshot = (String, String, Vec<String>, Vec<Vec<rusqlite::types::Value>>);
@@ -596,6 +598,8 @@ impl Session {
             synced_db_catalog_ver,
             deadlock_priority: 0,
             last_input_sql: String::new(),
+            in_ddl_trigger: false,
+            ddl_trigger_rolled_back: false,
         };
         sess.attach_scalar_udf_hook();
         Ok(sess)
@@ -1169,6 +1173,11 @@ impl Session {
                 if self.cached_temporal_meta(tm.object_id).flatten().is_some() {
                     return Ok(true);
                 }
+                if self.has_any_disabled_clustered_cached()
+                    && self.has_disabled_clustered_index(tm.object_id)
+                {
+                    return Ok(true);
+                }
             }
         }
         Ok(false)
@@ -1342,6 +1351,8 @@ impl Session {
         self.active_trigger_stack.clear();
         self.ownership_chain_schema = None;
         self.deadlock_priority = 0;
+        self.in_ddl_trigger = false;
+        self.ddl_trigger_rolled_back = false;
         self.instance.lock_manager.clear_session(self.session_id);
         self.last_input_sql.clear();
         self.runtime.write().trigger_stack.clear();
@@ -2722,6 +2733,59 @@ impl Session {
                     let now_ms = chrono::Utc::now().timestamp_millis();
                     let _ = pockettsql_catalog::prune_expired_retention(&self.conn, now_ms)?;
                 }
+                "SP_UPDATESTATS" | "DBO.SP_UPDATESTATS" | "SYS.SP_UPDATESTATS" => {
+                    self.run_sp_updatestats(&call.params, &mut outputs)?;
+                }
+                "SP_CREATESTATS" | "DBO.SP_CREATESTATS" | "SYS.SP_CREATESTATS" => {
+                    self.run_sp_createstats(&call.params, &mut outputs)?;
+                }
+                "SP_MSFOREACHTABLE" | "DBO.SP_MSFOREACHTABLE" | "SYS.SP_MSFOREACHTABLE" => {
+                    self.run_sp_msforeachtable(&call.params, &mut outputs)?;
+                }
+                "SP_MSFOREACHDB" | "DBO.SP_MSFOREACHDB" | "SYS.SP_MSFOREACHDB" => {
+                    self.run_sp_msforeachdb(&call.params, &mut outputs)?;
+                }
+                "SP_CHANGEDBOWNER" | "DBO.SP_CHANGEDBOWNER" | "SYS.SP_CHANGEDBOWNER" => {
+                    self.run_sp_changedbowner(&call.params)?;
+                }
+                "SP_RENAMEDB" | "DBO.SP_RENAMEDB" | "SYS.SP_RENAMEDB" => {
+                    self.run_sp_renamedb(&call.params, &mut outputs)?;
+                }
+                "SP_HELPDBFIXEDROLE" | "DBO.SP_HELPDBFIXEDROLE" | "SYS.SP_HELPDBFIXEDROLE" => {
+                    self.run_sp_helpdbfixedrole(&call.params, &mut outputs)?;
+                }
+                "SP_HELPLOGINS" | "DBO.SP_HELPLOGINS" | "SYS.SP_HELPLOGINS" => {
+                    self.run_sp_helplogins(&call.params, &mut outputs)?;
+                }
+                "SP_HELPSRVROLEMEMBER"
+                | "DBO.SP_HELPSRVROLEMEMBER"
+                | "SYS.SP_HELPSRVROLEMEMBER" => {
+                    self.run_sp_helpsrvrolemember(&call.params, &mut outputs)?;
+                }
+                "SP_LINKEDSERVERS" | "DBO.SP_LINKEDSERVERS" | "SYS.SP_LINKEDSERVERS" => {
+                    self.run_sp_linkedservers(&mut outputs)?;
+                }
+                "SP_HELPSERVER" | "DBO.SP_HELPSERVER" | "SYS.SP_HELPSERVER" => {
+                    self.run_sp_helpserver(&call.params, &mut outputs)?;
+                }
+                "SP_SERVEROPTION" | "DBO.SP_SERVEROPTION" | "SYS.SP_SERVEROPTION" => {
+                    self.run_sp_serveroption(&call.params)?;
+                }
+                "SP_HELPLINKEDSRVLOGIN"
+                | "DBO.SP_HELPLINKEDSRVLOGIN"
+                | "SYS.SP_HELPLINKEDSRVLOGIN" => {
+                    self.run_sp_helplinkedsrvlogin(&call.params, &mut outputs)?;
+                }
+                "SP_DROPLINKEDSRVLOGIN"
+                | "DBO.SP_DROPLINKEDSRVLOGIN"
+                | "SYS.SP_DROPLINKEDSRVLOGIN" => {
+                    self.run_sp_droplinkedsrvlogin(&call.params)?;
+                }
+                "SP_TESTLINKEDSERVER"
+                | "DBO.SP_TESTLINKEDSERVER"
+                | "SYS.SP_TESTLINKEDSERVER" => {
+                    self.run_sp_testlinkedserver(&call.params)?;
+                }
                 _other => {
                     let (schema_opt, proc_name) = split_two_part_name(&call.proc_name);
                     let schema = schema_opt.unwrap_or("dbo");
@@ -3023,6 +3087,7 @@ impl Session {
             Stmt::NoOp => Ok(FlowSignal::None),
             Stmt::Select(sel) => {
                 self.check_select_permissions(sel)?;
+                self.check_select_disabled_clustered_indexes(sel)?;
                 self.maybe_sync_dynamic_sys_views(sel)?;
                 if let SetExpr::Query(q) = &sel.body
                     && let Some(dest) = &q.into
@@ -3176,6 +3241,7 @@ impl Session {
                 if !is_temp_or_var_obj(&ins.table) {
                     let s = ins.table.schema_name().unwrap_or("dbo");
                     if let Some(tm) = self.find_table_cached(s, ins.table.table_name())? {
+                        self.check_table_clustered_index_enabled(tm.object_id, &ins.table.display())?;
                         target_oid = Some(tm.object_id);
                         let db_now = self.current_db();
                         if !self.is_current_principal_sysadmin() {
@@ -3243,6 +3309,7 @@ impl Session {
                 if !is_temp_or_var_obj(&upd.target) {
                     let s = upd.target.schema_name().unwrap_or("dbo");
                     if let Some(tm) = self.find_table_cached(s, upd.target.table_name())? {
+                        self.check_table_clustered_index_enabled(tm.object_id, &upd.target.display())?;
                         target_oid = Some(tm.object_id);
                         let db_now = self.current_db();
                         if !self.is_current_principal_sysadmin() {
@@ -3293,6 +3360,7 @@ impl Session {
                 if !is_temp_or_var_obj(&del.target) {
                     let s = del.target.schema_name().unwrap_or("dbo");
                     if let Some(tm) = self.find_table_cached(s, del.target.table_name())? {
+                        self.check_table_clustered_index_enabled(tm.object_id, &del.target.display())?;
                         target_oid = Some(tm.object_id);
                         let db_now = self.current_db();
                         if !self.is_current_principal_sysadmin() {
@@ -3642,11 +3710,25 @@ impl Session {
                 } else if ct.name.parts.len() == 1 && tbl.starts_with('#') {
                     self.create_temp_table(tbl, &ct.columns, &ct.constraints, false)?;
                 } else {
-                    if let Some(fg) = &ct.filegroup {
-                        let cur_db = self.current_db();
-                        self.instance.ensure_filegroup_attached(&cur_db, &self.conn, fg)?;
-                    }
-                    execute_create_table(&self.conn, ct)?;
+                    let sch = ct.name.schema_name().unwrap_or("dbo").to_string();
+                    let obj = tbl.to_string();
+                    let cmd_txt = format!("CREATE TABLE {}", ct.name.display());
+                    self.run_with_ddl_trigger(
+                        "CREATE_TABLE",
+                        &sch,
+                        &obj,
+                        "TABLE",
+                        &cmd_txt,
+                        outputs,
+                        |s| {
+                            if let Some(fg) = &ct.filegroup {
+                                let cur_db = s.current_db();
+                                s.instance.ensure_filegroup_attached(&cur_db, &s.conn, fg)?;
+                            }
+                            execute_create_table(&s.conn, ct)?;
+                            Ok(())
+                        },
+                    )?;
                 }
                 outputs.push(ExecOutput::RowCount {
                     count: 0,
@@ -3666,7 +3748,18 @@ impl Session {
                 } else if name.parts.len() == 1 && tbl.starts_with('#') {
                     self.drop_temp_table(tbl, *if_exists)?;
                 } else {
-                    execute_drop_table(&self.conn, name, *if_exists)?;
+                    let sch = name.schema_name().unwrap_or("dbo").to_string();
+                    let obj = tbl.to_string();
+                    let cmd_txt = format!("DROP TABLE {}", name.display());
+                    self.run_with_ddl_trigger(
+                        "DROP_TABLE",
+                        &sch,
+                        &obj,
+                        "TABLE",
+                        &cmd_txt,
+                        outputs,
+                        |s| execute_drop_table(&s.conn, name, *if_exists),
+                    )?;
                 }
                 outputs.push(ExecOutput::RowCount {
                     count: 0,
@@ -3677,13 +3770,24 @@ impl Session {
             Stmt::CreateView(cv) => {
                 let _ = bind_select(&cv.query, &self.conn, self)?;
                 let schema = cv.name.schema_name().unwrap_or("dbo");
-                upsert_module(
-                    &self.conn,
+                self.run_with_ddl_trigger(
+                    "CREATE_VIEW",
                     schema,
                     cv.name.table_name(),
-                    "V",
+                    "VIEW",
                     &cv.raw_sql,
-                    cv.or_alter,
+                    outputs,
+                    |s| {
+                        upsert_module(
+                            &s.conn,
+                            schema,
+                            cv.name.table_name(),
+                            "V",
+                            &cv.raw_sql,
+                            cv.or_alter,
+                        )?;
+                        Ok(())
+                    },
                 )?;
                 outputs.push(ExecOutput::RowCount {
                     count: 0,
@@ -3693,7 +3797,16 @@ impl Session {
             }
             Stmt::DropView { name, if_exists } => {
                 let schema = name.schema_name().unwrap_or("dbo");
-                drop_module(&self.conn, schema, name.table_name(), "V", *if_exists)?;
+                let cmd_txt = format!("DROP VIEW {}", name.display());
+                self.run_with_ddl_trigger(
+                    "DROP_VIEW",
+                    schema,
+                    name.table_name(),
+                    "VIEW",
+                    &cmd_txt,
+                    outputs,
+                    |s| drop_module(&s.conn, schema, name.table_name(), "V", *if_exists),
+                )?;
                 outputs.push(ExecOutput::RowCount {
                     count: 0,
                     is_select: false,
@@ -3702,16 +3815,27 @@ impl Session {
             }
             Stmt::CreateProcedure(cp) => {
                 let schema = cp.name.schema_name().unwrap_or("dbo");
-                let oid = upsert_module(
-                    &self.conn,
+                self.run_with_ddl_trigger(
+                    "CREATE_PROCEDURE",
                     schema,
                     cp.name.table_name(),
-                    "P",
+                    "PROCEDURE",
                     &cp.raw_sql,
-                    cp.or_alter,
+                    outputs,
+                    |s| {
+                        let oid = upsert_module(
+                            &s.conn,
+                            schema,
+                            cp.name.table_name(),
+                            "P",
+                            &cp.raw_sql,
+                            cp.or_alter,
+                        )?;
+                        let pmeta = params_to_catalog_meta(&cp.params);
+                        upsert_module_parameters(&s.conn, oid, &pmeta)?;
+                        Ok(())
+                    },
                 )?;
-                let pmeta = params_to_catalog_meta(&cp.params);
-                upsert_module_parameters(&self.conn, oid, &pmeta)?;
                 outputs.push(ExecOutput::RowCount {
                     count: 0,
                     is_select: false,
@@ -3720,7 +3844,16 @@ impl Session {
             }
             Stmt::DropProcedure { name, if_exists } => {
                 let schema = name.schema_name().unwrap_or("dbo");
-                drop_module(&self.conn, schema, name.table_name(), "P", *if_exists)?;
+                let cmd_txt = format!("DROP PROCEDURE {}", name.display());
+                self.run_with_ddl_trigger(
+                    "DROP_PROCEDURE",
+                    schema,
+                    name.table_name(),
+                    "PROCEDURE",
+                    &cmd_txt,
+                    outputs,
+                    |s| drop_module(&s.conn, schema, name.table_name(), "P", *if_exists),
+                )?;
                 outputs.push(ExecOutput::RowCount {
                     count: 0,
                     is_select: false,
@@ -3734,16 +3867,27 @@ impl Session {
                     FunctionKind::InlineTable { .. } => "IF",
                     FunctionKind::MultiStatementTable { .. } => "TF",
                 };
-                let oid = upsert_module(
-                    &self.conn,
+                self.run_with_ddl_trigger(
+                    "CREATE_FUNCTION",
                     schema,
                     cf.name.table_name(),
-                    obj_ty,
+                    "FUNCTION",
                     &cf.raw_sql,
-                    cf.or_alter,
+                    outputs,
+                    |s| {
+                        let oid = upsert_module(
+                            &s.conn,
+                            schema,
+                            cf.name.table_name(),
+                            obj_ty,
+                            &cf.raw_sql,
+                            cf.or_alter,
+                        )?;
+                        let pmeta = params_to_catalog_meta(&cf.params);
+                        upsert_module_parameters(&s.conn, oid, &pmeta)?;
+                        Ok(())
+                    },
                 )?;
-                let pmeta = params_to_catalog_meta(&cf.params);
-                upsert_module_parameters(&self.conn, oid, &pmeta)?;
                 outputs.push(ExecOutput::RowCount {
                     count: 0,
                     is_select: false,
@@ -3753,13 +3897,24 @@ impl Session {
             Stmt::DropFunction { name, if_exists } => {
                 let schema = name.schema_name().unwrap_or("dbo");
                 let tbl = name.table_name();
-                if find_module(&self.conn, schema, tbl, Some("FN"))?.is_some() {
-                    drop_module(&self.conn, schema, tbl, "FN", *if_exists)?;
-                } else if find_module(&self.conn, schema, tbl, Some("IF"))?.is_some() {
-                    drop_module(&self.conn, schema, tbl, "IF", *if_exists)?;
-                } else {
-                    drop_module(&self.conn, schema, tbl, "TF", *if_exists)?;
-                }
+                let cmd_txt = format!("DROP FUNCTION {}", name.display());
+                self.run_with_ddl_trigger(
+                    "DROP_FUNCTION",
+                    schema,
+                    tbl,
+                    "FUNCTION",
+                    &cmd_txt,
+                    outputs,
+                    |s| {
+                        if find_module(&s.conn, schema, tbl, Some("FN"))?.is_some() {
+                            drop_module(&s.conn, schema, tbl, "FN", *if_exists)
+                        } else if find_module(&s.conn, schema, tbl, Some("IF"))?.is_some() {
+                            drop_module(&s.conn, schema, tbl, "IF", *if_exists)
+                        } else {
+                            drop_module(&s.conn, schema, tbl, "TF", *if_exists)
+                        }
+                    },
+                )?;
                 outputs.push(ExecOutput::RowCount {
                     count: 0,
                     is_select: false,
@@ -3768,51 +3923,313 @@ impl Session {
             }
             Stmt::CreateTrigger(ct) => {
                 let schema = ct.name.schema_name().unwrap_or("dbo");
-                let parent_oid = match self.resolve_user_table(&ct.table) {
-                    Ok(tm) => tm.object_id,
-                    Err(e) => {
-                        if ct.is_instead_of {
-                            let vschema = ct.table.schema_name().unwrap_or("dbo");
-                            let vtbl = ct.table.table_name();
-                            let vm = find_module(&self.conn, vschema, vtbl, Some("V"))?
-                                .or_else(|| {
-                                    if ct.table.schema_name().is_none() {
-                                        find_module(&self.conn, "dbo", vtbl, Some("V")).ok().flatten()
-                                    } else {
-                                        None
-                                    }
-                                })
-                                .ok_or(e)?;
-                            vm.object_id
+                match &ct.scope {
+                    TriggerScope::Database => {
+                        self.run_with_ddl_trigger(
+                            "CREATE_TRIGGER",
+                            schema,
+                            ct.name.table_name(),
+                            "TRIGGER",
+                            &ct.raw_sql,
+                            outputs,
+                            |s| {
+                                upsert_trigger_with_scope(
+                                    &s.conn,
+                                    schema,
+                                    ct.name.table_name(),
+                                    0,
+                                    0,
+                                    &ct.ddl_events,
+                                    false,
+                                    false,
+                                    false,
+                                    false,
+                                    &ct.raw_sql,
+                                    ct.or_alter,
+                                )?;
+                                Ok(())
+                            },
+                        )?;
+                    }
+                    TriggerScope::AllServer => {
+                        let cur_db = self.current_db();
+                        if cur_db.eq_ignore_ascii_case("master") {
+                            upsert_trigger_with_scope(
+                                &self.conn,
+                                "dbo",
+                                ct.name.table_name(),
+                                0,
+                                100,
+                                &ct.ddl_events,
+                                false,
+                                false,
+                                false,
+                                false,
+                                &ct.raw_sql,
+                                ct.or_alter,
+                            )?;
                         } else {
-                            return Err(e);
+                            let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(
+                                "master",
+                                &self.runtime.read().login_name,
+                            )));
+                            let (_, mconn) =
+                                self.instance.open_database_connection("master", rt)?;
+                            upsert_trigger_with_scope(
+                                &mconn,
+                                "dbo",
+                                ct.name.table_name(),
+                                0,
+                                100,
+                                &ct.ddl_events,
+                                false,
+                                false,
+                                false,
+                                false,
+                                &ct.raw_sql,
+                                ct.or_alter,
+                            )?;
                         }
                     }
-                };
-                let on_ins = ct.events.contains(&TriggerEvent::Insert);
-                let on_upd = ct.events.contains(&TriggerEvent::Update);
-                let on_del = ct.events.contains(&TriggerEvent::Delete);
-                upsert_trigger(
-                    &self.conn,
-                    schema,
-                    ct.name.table_name(),
-                    parent_oid,
-                    on_ins,
-                    on_upd,
-                    on_del,
-                    ct.is_instead_of,
-                    &ct.raw_sql,
-                    ct.or_alter,
-                )?;
+                    TriggerScope::Table(_) => {
+                        let parent_oid = match self.resolve_user_table(&ct.table) {
+                            Ok(tm) => tm.object_id,
+                            Err(e) => {
+                                if ct.is_instead_of {
+                                    let vschema = ct.table.schema_name().unwrap_or("dbo");
+                                    let vtbl = ct.table.table_name();
+                                    let vm = find_module(&self.conn, vschema, vtbl, Some("V"))?
+                                        .or_else(|| {
+                                            if ct.table.schema_name().is_none() {
+                                                find_module(&self.conn, "dbo", vtbl, Some("V"))
+                                                    .ok()
+                                                    .flatten()
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                        .ok_or(e)?;
+                                    vm.object_id
+                                } else {
+                                    return Err(e);
+                                }
+                            }
+                        };
+                        let on_ins = ct.events.contains(&TriggerEvent::Insert);
+                        let on_upd = ct.events.contains(&TriggerEvent::Update);
+                        let on_del = ct.events.contains(&TriggerEvent::Delete);
+                        self.run_with_ddl_trigger(
+                            "CREATE_TRIGGER",
+                            schema,
+                            ct.name.table_name(),
+                            "TRIGGER",
+                            &ct.raw_sql,
+                            outputs,
+                            |s| {
+                                upsert_trigger_with_scope(
+                                    &s.conn,
+                                    schema,
+                                    ct.name.table_name(),
+                                    parent_oid,
+                                    1,
+                                    &[],
+                                    on_ins,
+                                    on_upd,
+                                    on_del,
+                                    ct.is_instead_of,
+                                    &ct.raw_sql,
+                                    ct.or_alter,
+                                )?;
+                                Ok(())
+                            },
+                        )?;
+                    }
+                }
                 outputs.push(ExecOutput::RowCount {
                     count: 0,
                     is_select: false,
                 });
                 Ok(FlowSignal::None)
             }
-            Stmt::DropTrigger { name, if_exists } => {
+            Stmt::DropTrigger {
+                name,
+                if_exists,
+                scope,
+            } => {
                 let schema = name.schema_name().unwrap_or("dbo");
-                drop_trigger(&self.conn, schema, name.table_name(), *if_exists)?;
+                match scope {
+                    Some(TriggerScope::AllServer) => {
+                        let cur_db = self.current_db();
+                        if cur_db.eq_ignore_ascii_case("master") {
+                            drop_trigger(&self.conn, "dbo", name.table_name(), *if_exists)?;
+                        } else {
+                            let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(
+                                "master",
+                                &self.runtime.read().login_name,
+                            )));
+                            let (_, mconn) =
+                                self.instance.open_database_connection("master", rt)?;
+                            drop_trigger(&mconn, "dbo", name.table_name(), *if_exists)?;
+                        }
+                    }
+                    _ => {
+                        let cmd_txt = format!("DROP TRIGGER {}", name.display());
+                        self.run_with_ddl_trigger(
+                            "DROP_TRIGGER",
+                            schema,
+                            name.table_name(),
+                            "TRIGGER",
+                            &cmd_txt,
+                            outputs,
+                            |s| drop_trigger(&s.conn, schema, name.table_name(), *if_exists),
+                        )?;
+                    }
+                }
+                outputs.push(ExecOutput::RowCount {
+                    count: 0,
+                    is_select: false,
+                });
+                Ok(FlowSignal::None)
+            }
+            Stmt::ToggleTrigger {
+                enable,
+                triggers,
+                scope,
+            } => {
+                let disabled = !*enable;
+                match scope {
+                    TriggerScope::Table(tbl) => {
+                        let tm = self.resolve_user_table(tbl)?;
+                        if let Some(list) = triggers {
+                            for t in list {
+                                let sch = t.schema_name().unwrap_or(&tm.schema_name);
+                                let cnt = set_trigger_disabled(
+                                    &self.conn,
+                                    sch,
+                                    Some(t.table_name()),
+                                    Some(tm.object_id),
+                                    1,
+                                    disabled,
+                                )?;
+                                if cnt == 0 {
+                                    return Err(SqlError::new(
+                                        15151,
+                                        16,
+                                        1,
+                                        format!(
+                                            "Cannot find the object '{}' because it does not exist or you do not have permission.",
+                                            t.display()
+                                        ),
+                                    ));
+                                }
+                            }
+                        } else {
+                            let _ = set_trigger_disabled(
+                                &self.conn,
+                                &tm.schema_name,
+                                None,
+                                Some(tm.object_id),
+                                1,
+                                disabled,
+                            )?;
+                        }
+                    }
+                    TriggerScope::Database => {
+                        if let Some(list) = triggers {
+                            for t in list {
+                                let sch = t.schema_name().unwrap_or("dbo");
+                                let cnt = set_trigger_disabled(
+                                    &self.conn,
+                                    sch,
+                                    Some(t.table_name()),
+                                    None,
+                                    0,
+                                    disabled,
+                                )?;
+                                if cnt == 0 {
+                                    return Err(SqlError::new(
+                                        15151,
+                                        16,
+                                        1,
+                                        format!(
+                                            "Cannot find the object '{}' because it does not exist or you do not have permission.",
+                                            t.display()
+                                        ),
+                                    ));
+                                }
+                            }
+                        } else {
+                            let _ =
+                                set_trigger_disabled(&self.conn, "dbo", None, None, 0, disabled)?;
+                        }
+                    }
+                    TriggerScope::AllServer => {
+                        let cur_db = self.current_db();
+                        if cur_db.eq_ignore_ascii_case("master") {
+                            if let Some(list) = triggers {
+                                for t in list {
+                                    let cnt = set_trigger_disabled(
+                                        &self.conn,
+                                        "dbo",
+                                        Some(t.table_name()),
+                                        None,
+                                        100,
+                                        disabled,
+                                    )?;
+                                    if cnt == 0 {
+                                        return Err(SqlError::new(
+                                            15151,
+                                            16,
+                                            1,
+                                            format!(
+                                                "Cannot find the object '{}' because it does not exist or you do not have permission.",
+                                                t.display()
+                                            ),
+                                        ));
+                                    }
+                                }
+                            } else {
+                                let _ = set_trigger_disabled(
+                                    &self.conn, "dbo", None, None, 100, disabled,
+                                )?;
+                            }
+                        } else {
+                            let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(
+                                "master",
+                                &self.runtime.read().login_name,
+                            )));
+                            let (_, mconn) =
+                                self.instance.open_database_connection("master", rt)?;
+                            if let Some(list) = triggers {
+                                for t in list {
+                                    let cnt = set_trigger_disabled(
+                                        &mconn,
+                                        "dbo",
+                                        Some(t.table_name()),
+                                        None,
+                                        100,
+                                        disabled,
+                                    )?;
+                                    if cnt == 0 {
+                                        return Err(SqlError::new(
+                                            15151,
+                                            16,
+                                            1,
+                                            format!(
+                                                "Cannot find the object '{}' because it does not exist or you do not have permission.",
+                                                t.display()
+                                            ),
+                                        ));
+                                    }
+                                }
+                            } else {
+                                let _ = set_trigger_disabled(
+                                    &mconn, "dbo", None, None, 100, disabled,
+                                )?;
+                            }
+                        }
+                    }
+                }
                 outputs.push(ExecOutput::RowCount {
                     count: 0,
                     is_select: false,
@@ -3858,6 +4275,181 @@ impl Session {
                     name.table_name(),
                     *if_exists,
                 )?;
+                outputs.push(ExecOutput::RowCount {
+                    count: 0,
+                    is_select: false,
+                });
+                Ok(FlowSignal::None)
+            }
+            Stmt::AlterSequence {
+                name,
+                restart_with,
+                increment_by,
+                min_value,
+                max_value,
+                cycle,
+            } => {
+                let schema = name.schema_name().unwrap_or("dbo");
+                let seq_name = name.table_name();
+                let row: Option<(i64, i64, i64, i64, i64, i64, i64)> = self
+                    .conn
+                    .query_row(
+                        r#"
+                        SELECT sq.object_id, sq.current_value, sq.increment_by, sq.min_value, sq.max_value, sq.is_cycling, sq.has_started
+                        FROM __sys_sequences sq
+                        JOIN __sys_schemas s ON s.schema_id = sq.schema_id
+                        WHERE s.name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS
+                          AND sq.name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS
+                        LIMIT 1
+                        "#,
+                        params![schema, seq_name],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+                    )
+                    .optional()
+                    .map_err(|e| self.map_sqlite_err(e))?;
+                let Some((oid, mut cur_v, mut inc_v, mut min_v, mut max_v, is_cyc, has_started)) = row else {
+                    return Err(SqlError::invalid_object(&name.display()));
+                };
+                let mut started_b = has_started != 0;
+                let mut cycle_b = is_cyc != 0;
+                if let Some(inc) = increment_by {
+                    inc_v = *inc;
+                }
+                if let Some(min_opt) = min_value {
+                    min_v = min_opt.unwrap_or(i64::MIN);
+                }
+                if let Some(max_opt) = max_value {
+                    max_v = max_opt.unwrap_or(i64::MAX);
+                }
+                if let Some(c) = cycle {
+                    cycle_b = *c;
+                }
+                if let Some(rw_opt) = restart_with {
+                    cur_v = rw_opt.unwrap_or(min_v);
+                    started_b = false;
+                }
+                self.conn
+                    .execute(
+                        "UPDATE __sys_sequences SET current_value = ?1, increment_by = ?2, min_value = ?3, max_value = ?4, is_cycling = ?5, has_started = ?6 WHERE object_id = ?7",
+                        params![cur_v, inc_v, min_v, max_v, i32::from(cycle_b), i32::from(started_b), oid],
+                    )
+                    .map_err(|e| self.map_sqlite_err(e))?;
+                let db = self.current_db();
+                self.instance.update_sequence_cache(
+                    &db,
+                    schema,
+                    seq_name,
+                    Some(SequenceState {
+                        current: cur_v,
+                        increment: inc_v,
+                        min_val: min_v,
+                        max_val: max_v,
+                        cycle: cycle_b,
+                        started: started_b,
+                    }),
+                );
+                outputs.push(ExecOutput::RowCount {
+                    count: 0,
+                    is_select: false,
+                });
+                Ok(FlowSignal::None)
+            }
+            Stmt::AlterSchemaTransfer {
+                target_schema,
+                object,
+            } => {
+                let target_sid: Option<i64> = self
+                    .conn
+                    .query_row(
+                        "SELECT schema_id FROM __sys_schemas WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1",
+                        params![target_schema],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| self.map_sqlite_err(e))?;
+                let Some(target_sid) = target_sid else {
+                    return Err(SqlError::new(
+                        15151,
+                        16,
+                        1,
+                        format!(
+                            "Cannot find the object '{target_schema}', because it does not exist or you do not have permission."
+                        ),
+                    ));
+                };
+                let src_schema = object.schema_name().unwrap_or("dbo");
+                let obj_name = object.table_name();
+                if let Some(tm) = find_table(&self.conn, src_schema, obj_name)? {
+                    if !src_schema.eq_ignore_ascii_case(target_schema)
+                        && find_table(&self.conn, target_schema, obj_name)?.is_some()
+                    {
+                        return Err(SqlError::object_already_exists(&format!(
+                            "{target_schema}.{obj_name}"
+                        )));
+                    }
+                    self.conn
+                        .execute(
+                            "UPDATE __sys_tables SET schema_id = ?1 WHERE object_id = ?2",
+                            params![target_sid, tm.object_id],
+                        )
+                        .map_err(|e| self.map_sqlite_err(e))?;
+                } else if let Some(mm) = find_module(&self.conn, src_schema, obj_name, None)? {
+                    if !src_schema.eq_ignore_ascii_case(target_schema)
+                        && find_module(&self.conn, target_schema, obj_name, None)?.is_some()
+                    {
+                        return Err(SqlError::object_already_exists(&format!(
+                            "{target_schema}.{obj_name}"
+                        )));
+                    }
+                    self.conn
+                        .execute(
+                            "UPDATE __sys_modules SET schema_id = ?1 WHERE object_id = ?2",
+                            params![target_sid, mm.object_id],
+                        )
+                        .map_err(|e| self.map_sqlite_err(e))?;
+                } else {
+                    let seq_row: Option<(i64, i64, i64, i64, i64, i64, i64)> = self
+                        .conn
+                        .query_row(
+                            r#"
+                            SELECT sq.object_id, sq.current_value, sq.increment_by, sq.min_value, sq.max_value, sq.is_cycling, sq.has_started
+                            FROM __sys_sequences sq
+                            JOIN __sys_schemas s ON s.schema_id = sq.schema_id
+                            WHERE s.name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS
+                              AND sq.name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS
+                            LIMIT 1
+                            "#,
+                            params![src_schema, obj_name],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+                        )
+                        .optional()
+                        .map_err(|e| self.map_sqlite_err(e))?;
+                    let Some((oid, cur_v, inc_v, min_v, max_v, is_cyc, has_st)) = seq_row else {
+                        return Err(SqlError::invalid_object(&object.display()));
+                    };
+                    self.conn
+                        .execute(
+                            "UPDATE __sys_sequences SET schema_id = ?1 WHERE object_id = ?2",
+                            params![target_sid, oid],
+                        )
+                        .map_err(|e| self.map_sqlite_err(e))?;
+                    let db = self.current_db();
+                    self.instance
+                        .update_sequence_cache(&db, src_schema, obj_name, None);
+                    self.instance.update_sequence_cache(
+                        &db,
+                        target_schema,
+                        obj_name,
+                        Some(SequenceState {
+                            current: cur_v,
+                            increment: inc_v,
+                            min_val: min_v,
+                            max_val: max_v,
+                            cycle: is_cyc != 0,
+                            started: has_st != 0,
+                        }),
+                    );
+                }
                 outputs.push(ExecOutput::RowCount {
                     count: 0,
                     is_select: false,
@@ -4236,7 +4828,17 @@ impl Session {
                 Ok(FlowSignal::None)
             }
             Stmt::AlterTable(at) => {
-                execute_alter_table(&self.conn, at)?;
+                let sch = at.name.schema_name().unwrap_or("dbo");
+                let cmd_txt = format!("ALTER TABLE {}", at.name.display());
+                self.run_with_ddl_trigger(
+                    "ALTER_TABLE",
+                    sch,
+                    at.name.table_name(),
+                    "TABLE",
+                    &cmd_txt,
+                    outputs,
+                    |s| execute_alter_table(&s.conn, at),
+                )?;
                 outputs.push(ExecOutput::RowCount {
                     count: 0,
                     is_select: false,
@@ -4258,7 +4860,17 @@ impl Session {
                         .ok_or_else(|| SqlError::invalid_object(&ci.table.display()))?;
                     execute_create_index_on_meta(&self.conn, &meta, ci, false)?;
                 } else {
-                    execute_create_index(&self.conn, ci)?;
+                    let sch = ci.table.schema_name().unwrap_or("dbo");
+                    let cmd_txt = format!("CREATE INDEX {} ON {}", ci.name, ci.table.display());
+                    self.run_with_ddl_trigger(
+                        "CREATE_INDEX",
+                        sch,
+                        &ci.name,
+                        "INDEX",
+                        &cmd_txt,
+                        outputs,
+                        |s| execute_create_index(&s.conn, ci),
+                    )?;
                 }
                 outputs.push(ExecOutput::RowCount {
                     count: 0,
@@ -4294,11 +4906,44 @@ impl Session {
                             ));
                         }
                     } else {
-                        execute_drop_index(&self.conn, name, Some(tbl_obj), *if_exists)?;
+                        let sch = tbl_obj.schema_name().unwrap_or("dbo");
+                        let cmd_txt = format!("DROP INDEX {name} ON {}", tbl_obj.display());
+                        self.run_with_ddl_trigger(
+                            "DROP_INDEX",
+                            sch,
+                            name,
+                            "INDEX",
+                            &cmd_txt,
+                            outputs,
+                            |s| execute_drop_index(&s.conn, name, Some(tbl_obj), *if_exists),
+                        )?;
                     }
                 } else {
                     execute_drop_index(&self.conn, name, None, *if_exists)?;
                 }
+                outputs.push(ExecOutput::RowCount {
+                    count: 0,
+                    is_select: false,
+                });
+                Ok(FlowSignal::None)
+            }
+            Stmt::AlterIndex {
+                index_name,
+                table,
+                action,
+            } => {
+                let sch = table.schema_name().unwrap_or("dbo").to_string();
+                let target_nm = index_name.clone().unwrap_or_else(|| "ALL".to_string());
+                let cmd_txt = format!("ALTER INDEX {target_nm} ON {}", table.display());
+                self.run_with_ddl_trigger(
+                    "ALTER_INDEX",
+                    &sch,
+                    &target_nm,
+                    "INDEX",
+                    &cmd_txt,
+                    outputs,
+                    |s| s.exec_alter_index(index_name.as_deref(), table, *action),
+                )?;
                 outputs.push(ExecOutput::RowCount {
                     count: 0,
                     is_select: false,
@@ -4494,6 +5139,25 @@ impl Session {
                     self.is_current_principal_sysadmin(),
                 )?;
                 crate::security::exec_drop_user(&self.conn, name, *if_exists)?;
+                outputs.push(ExecOutput::RowCount { count: 0, is_select: false });
+                Ok(FlowSignal::None)
+            }
+            Stmt::AlterUser {
+                name,
+                new_name,
+                default_schema,
+            } => {
+                crate::security::check_access_admin(
+                    &self.conn,
+                    self.current_user_name(),
+                    self.is_current_principal_sysadmin(),
+                )?;
+                crate::security::exec_alter_user(
+                    &self.conn,
+                    name,
+                    new_name.as_deref(),
+                    default_schema.as_ref().map(|o| o.as_deref()),
+                )?;
                 outputs.push(ExecOutput::RowCount { count: 0, is_select: false });
                 Ok(FlowSignal::None)
             }
@@ -4888,6 +5552,128 @@ impl Session {
                         params![name],
                     )
                     .map_err(|e| self.map_sqlite_err(e))?;
+                Ok(FlowSignal::None)
+            }
+            Stmt::AlterPartitionFunction {
+                name,
+                split_value,
+                merge_value,
+            } => {
+                let pf: Option<(i64, String, i32)> = self
+                    .conn
+                    .query_row(
+                        "SELECT function_id, type_name, boundary_value_on_right FROM __sys_partition_functions WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1",
+                        params![name],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()
+                    .map_err(|e| self.map_sqlite_err(e))?;
+                let Some((fid, _ty_name, _)) = pf else {
+                    return Err(SqlError::invalid_object(name));
+                };
+                let mut cur_rows: Vec<(Option<f64>, String)> = {
+                    let mut st = self
+                        .conn
+                        .prepare(
+                            "SELECT value_num, value_text FROM __sys_partition_range_values WHERE function_id = ?1 ORDER BY boundary_id",
+                        )
+                        .map_err(|e| SqlError::internal(e.to_string()))?;
+                    st.query_map(params![fid], |r| Ok((r.get(0)?, r.get(1)?)))
+                        .map_err(|e| SqlError::internal(e.to_string()))?
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|e| SqlError::internal(e.to_string()))?
+                };
+                let eval_num_txt = |v: &SqlValue| -> (Option<f64>, String) {
+                    let num = match v {
+                        SqlValue::TinyInt(u) => Some(*u as f64),
+                        SqlValue::SmallInt(s) => Some(*s as f64),
+                        SqlValue::Int(i) => Some(*i as f64),
+                        SqlValue::BigInt(b) => Some(*b as f64),
+                        SqlValue::Real(f) => Some(*f as f64),
+                        SqlValue::Float(f) => Some(*f),
+                        SqlValue::Decimal(d) => d.to_string().parse::<f64>().ok(),
+                        _ => None,
+                    };
+                    (num, v.to_display_string())
+                };
+                if let Some(se) = split_value {
+                    let v = self.eval_expr_typed(se, None)?;
+                    let (num, txt) = eval_num_txt(&v);
+                    if cur_rows.iter().any(|(_, t)| t.eq_ignore_ascii_case(&txt)) {
+                        return Err(SqlError::new(
+                            7727,
+                            16,
+                            1,
+                            format!("Cannot alter partition function '{name}' because boundary value '{txt}' already exists."),
+                        ));
+                    }
+                    cur_rows.push((num, txt));
+                }
+                if let Some(me) = merge_value {
+                    let v = self.eval_expr_typed(me, None)?;
+                    let (_num, txt) = eval_num_txt(&v);
+                    let before = cur_rows.len();
+                    cur_rows.retain(|(_, t)| !t.eq_ignore_ascii_case(&txt));
+                    if cur_rows.len() == before {
+                        return Err(SqlError::new(
+                            7717,
+                            16,
+                            1,
+                            format!("Boundary value '{txt}' does not exist in partition function '{name}'."),
+                        ));
+                    }
+                }
+                cur_rows.sort_by(|a, b| match (a.0, b.0) {
+                    (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal),
+                    _ => a.1.cmp(&b.1),
+                });
+                self.conn
+                    .execute(
+                        "DELETE FROM __sys_partition_range_values WHERE function_id = ?1",
+                        params![fid],
+                    )
+                    .map_err(|e| self.map_sqlite_err(e))?;
+                for (idx, (num, txt)) in cur_rows.iter().enumerate() {
+                    self.conn
+                        .execute(
+                            "INSERT INTO __sys_partition_range_values (function_id, boundary_id, value_num, value_text) VALUES (?1, ?2, ?3, ?4)",
+                            params![fid, (idx + 1) as i32, num, txt],
+                        )
+                        .map_err(|e| self.map_sqlite_err(e))?;
+                }
+                let fanout = (cur_rows.len() + 1) as i32;
+                self.conn
+                    .execute(
+                        "UPDATE __sys_partition_functions SET fanout = ?1 WHERE function_id = ?2",
+                        params![fanout, fid],
+                    )
+                    .map_err(|e| self.map_sqlite_err(e))?;
+                Ok(FlowSignal::None)
+            }
+            Stmt::AlterPartitionScheme { name, next_used } => {
+                let cur_json: Option<String> = self
+                    .conn
+                    .query_row(
+                        "SELECT filegroups_json FROM __sys_partition_schemes WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1",
+                        params![name],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| self.map_sqlite_err(e))?;
+                let Some(raw) = cur_json else {
+                    return Err(SqlError::invalid_object(name));
+                };
+                if let Some(fg) = next_used {
+                    let mut list: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
+                    list.push(fg.clone());
+                    let next = serde_json::to_string(&list).unwrap_or_else(|_| "[]".into());
+                    self.conn
+                        .execute(
+                            "UPDATE __sys_partition_schemes SET filegroups_json = ?1 WHERE name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                            params![next, name],
+                        )
+                        .map_err(|e| self.map_sqlite_err(e))?;
+                }
                 Ok(FlowSignal::None)
             }
             Stmt::TruncateTable { name } => {
@@ -5613,6 +6399,15 @@ impl Session {
                 Ok(FlowSignal::None)
             }
             Stmt::RollbackTran { name } => {
+                if self.in_ddl_trigger && name.is_none() {
+                    self.ddl_trigger_rolled_back = true;
+                    return Err(SqlError::new(
+                        3609,
+                        16,
+                        1,
+                        "The transaction ended in the trigger. The batch has been aborted.",
+                    ));
+                }
                 self.rollback_tx(name.as_deref())?;
                 Ok(FlowSignal::None)
             }
@@ -8992,6 +9787,7 @@ impl Session {
             .into_iter()
             .filter(|t| {
                 t.is_instead_of
+                    && !t.is_disabled
                     && !self.active_instead_of.contains(&t.object_id)
                     && match ev {
                         TriggerEvent::Insert => t.on_insert,
@@ -9734,6 +10530,7 @@ impl Session {
             .into_iter()
             .filter(|t| {
                 !t.is_instead_of
+                    && !t.is_disabled
                     && match ev {
                         TriggerEvent::Insert => t.on_insert,
                         TriggerEvent::Update => t.on_update,
@@ -9983,6 +10780,509 @@ impl Session {
             _ => Ok(()),
         }
     }
+
+    fn has_any_disabled_clustered_cached(&self) -> bool {
+        if self.tx_had_ddl {
+            return self
+                .conn
+                .prepare_cached(
+                    "SELECT 1 FROM __sys_indexes WHERE index_id = 1 AND is_disabled = 1 LIMIT 1",
+                )
+                .and_then(|mut s| s.exists([]))
+                .unwrap_or(false);
+        }
+        let cur_ver = self.db_schema_ver.load(Ordering::Acquire);
+        self.catalog_cache.sync_ver(cur_ver);
+        {
+            let guard = self.catalog_cache.inner.read();
+            if let Some(flag) = guard.has_any_disabled_clustered {
+                return flag;
+            }
+        }
+        let val = self
+            .conn
+            .prepare_cached(
+                "SELECT 1 FROM __sys_indexes WHERE index_id = 1 AND is_disabled = 1 LIMIT 1",
+            )
+            .and_then(|mut s| s.exists([]))
+            .unwrap_or(false);
+        let mut guard = self.catalog_cache.inner.write();
+        if guard.schema_ver == cur_ver {
+            guard.has_any_disabled_clustered = Some(val);
+        }
+        val
+    }
+
+    fn has_disabled_clustered_index(&self, object_id: i64) -> bool {
+        if !self.has_any_disabled_clustered_cached() {
+            return false;
+        }
+        self.conn
+            .prepare_cached(
+                "SELECT 1 FROM __sys_indexes WHERE object_id = ?1 AND index_id = 1 AND is_disabled = 1 LIMIT 1",
+            )
+            .and_then(|mut s| s.exists(params![object_id]))
+            .unwrap_or(false)
+    }
+
+    fn check_table_clustered_index_enabled(
+        &self,
+        object_id: i64,
+        display_name: &str,
+    ) -> Result<(), SqlError> {
+        if !self.has_any_disabled_clustered_cached() {
+            return Ok(());
+        }
+        let disabled_idx: Option<String> = self
+            .conn
+            .prepare_cached(
+                "SELECT name FROM __sys_indexes WHERE object_id = ?1 AND index_id = 1 AND is_disabled = 1 LIMIT 1",
+            )
+            .map_err(|e| SqlError::internal(e.to_string()))?
+            .query_row(params![object_id], |r| r.get(0))
+            .optional()
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        if let Some(idx_name) = disabled_idx {
+            return Err(SqlError::new(
+                8655,
+                16,
+                1,
+                format!(
+                    "The query processor is unable to produce a plan because the index '{idx_name}' on table or view '{display_name}' is disabled."
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_select_disabled_clustered_indexes(&self, sel: &SelectStmt) -> Result<(), SqlError> {
+        if !self.has_any_disabled_clustered_cached() {
+            return Ok(());
+        }
+        let mut tables: Vec<&ObjectName> = Vec::new();
+        collect_table_names_from_set_expr(&sel.body, &mut tables);
+        for cte in &sel.ctes {
+            collect_table_names_from_set_expr(&cte.query.body, &mut tables);
+        }
+        for name in tables {
+            if is_temp_or_var_obj(name) {
+                continue;
+            }
+            let schema = name.schema_name().unwrap_or("dbo");
+            if let Some(tm) = self.find_table_cached(schema, name.table_name())? {
+                self.check_table_clustered_index_enabled(tm.object_id, &name.display())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn exec_alter_index(
+        &self,
+        index_name: Option<&str>,
+        table: &ObjectName,
+        action: AlterIndexAction,
+    ) -> Result<(), SqlError> {
+        let tm = self.resolve_user_table(table)?;
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT index_id, name, is_unique, is_disabled, columns_json, filter_definition FROM __sys_indexes WHERE object_id = ?1 ORDER BY index_id",
+            )
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        let all_idxs: Vec<(i64, String, bool, bool, String, Option<String>)> = stmt
+            .query_map(params![tm.object_id], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)? != 0,
+                    r.get::<_, i64>(3)? != 0,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                ))
+            })
+            .map_err(|e| SqlError::internal(e.to_string()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        drop(stmt);
+
+        let matching: Vec<_> = all_idxs
+            .into_iter()
+            .filter(|(_, nm, _, _, _, _)| match index_name {
+                Some(target) => nm.eq_ignore_ascii_case(target),
+                None => true,
+            })
+            .collect();
+        if index_name.is_some() && matching.is_empty() {
+            return Err(SqlError::new(
+                1088,
+                16,
+                1,
+                format!(
+                    "Cannot find the index '{}' because it does not exist or you do not have permission.",
+                    index_name.unwrap_or("")
+                ),
+            ));
+        }
+
+        for (idx_id, nm, is_unique, is_disabled, cols_json, filter_def) in matching {
+            let idx_phys = format!("{}__{}", tm.physical_name, nm.to_ascii_lowercase());
+            let (idx_qual, tbl_bare) = match tm.physical_name.split_once('.') {
+                Some((sch_alias, bare)) => (
+                    format!("{}.{}", sqlite_ident(sch_alias), sqlite_ident(&idx_phys)),
+                    sqlite_ident(bare),
+                ),
+                None => (sqlite_ident(&idx_phys), sqlite_ident(&tm.physical_name)),
+            };
+            match action {
+                AlterIndexAction::Disable => {
+                    self.conn
+                        .execute(
+                            "UPDATE __sys_indexes SET is_disabled = 1 WHERE object_id = ?1 AND index_id = ?2",
+                            params![tm.object_id, idx_id],
+                        )
+                        .map_err(|e| SqlError::internal(e.to_string()))?;
+                    if idx_id > 1 {
+                        self.conn
+                            .execute_batch(&format!("DROP INDEX IF EXISTS {idx_qual}"))
+                            .map_err(|e| SqlError::internal(e.to_string()))?;
+                    }
+                }
+                AlterIndexAction::Rebuild => {
+                    if idx_id > 1 {
+                        self.conn
+                            .execute_batch(&format!("DROP INDEX IF EXISTS {idx_qual}"))
+                            .map_err(|e| SqlError::internal(e.to_string()))?;
+                        let mut ic_stmt = self
+                            .conn
+                            .prepare(
+                                r#"
+                                SELECT c.name, ic.is_descending_key, ic.is_included_column
+                                FROM __sys_index_columns ic
+                                JOIN __sys_columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
+                                WHERE ic.object_id = ?1 AND ic.index_id = ?2
+                                ORDER BY ic.is_included_column ASC, ic.key_ordinal ASC, ic.index_column_id ASC
+                                "#,
+                            )
+                            .map_err(|e| SqlError::internal(e.to_string()))?;
+                        let ic_cols: Vec<(String, bool, bool)> = ic_stmt
+                            .query_map(params![tm.object_id, idx_id], |r| {
+                                Ok((
+                                    r.get::<_, String>(0)?,
+                                    r.get::<_, i64>(1)? != 0,
+                                    r.get::<_, i64>(2)? != 0,
+                                ))
+                            })
+                            .map_err(|e| SqlError::internal(e.to_string()))?
+                            .collect::<Result<Vec<_>, _>>()
+                            .map_err(|e| SqlError::internal(e.to_string()))?;
+                        let mut col_exprs: Vec<String> = Vec::new();
+                        if !ic_cols.is_empty() {
+                            let mut key_names = Vec::new();
+                            for (cname, is_desc, is_inc) in ic_cols {
+                                if !is_inc {
+                                    let dir = if is_desc { "DESC" } else { "ASC" };
+                                    col_exprs.push(format!("{} {dir}", sqlite_ident(&cname)));
+                                    key_names.push(cname);
+                                } else if !is_unique
+                                    && !key_names.iter().any(|k| k.eq_ignore_ascii_case(&cname))
+                                {
+                                    col_exprs.push(format!("{} ASC", sqlite_ident(&cname)));
+                                }
+                            }
+                        } else {
+                            let parsed_cols: Vec<String> = if cols_json.trim().starts_with('[') {
+                                serde_json::from_str(&cols_json).unwrap_or_default()
+                            } else {
+                                cols_json
+                                    .split(',')
+                                    .map(|s| s.trim().to_string())
+                                    .filter(|s| !s.is_empty())
+                                    .collect()
+                            };
+                            for cname in parsed_cols {
+                                col_exprs.push(format!("{} ASC", sqlite_ident(&cname)));
+                            }
+                        }
+                        if !col_exprs.is_empty() {
+                            let uniq = if is_unique { "UNIQUE " } else { "" };
+                            let where_sql = filter_def
+                                .as_deref()
+                                .filter(|w| !w.trim().is_empty())
+                                .map(|w| format!(" WHERE {w}"))
+                                .unwrap_or_default();
+                            let sql = format!(
+                                "CREATE {uniq}INDEX {idx_qual} ON {tbl_bare} ({}){where_sql}",
+                                col_exprs.join(", ")
+                            );
+                            if let Err(e) = self.conn.execute_batch(&sql) {
+                                if matches!(
+                                    e,
+                                    rusqlite::Error::SqliteFailure(
+                                        rusqlite::ffi::Error {
+                                            code: rusqlite::ErrorCode::ConstraintViolation,
+                                            ..
+                                        },
+                                        _
+                                    )
+                                ) {
+                                    return Err(SqlError::new(
+                                        1505,
+                                        16,
+                                        1,
+                                        format!(
+                                            "The CREATE UNIQUE INDEX statement terminated because a duplicate key was found for the object name '{}' and the index name '{nm}'.",
+                                            table.display()
+                                        ),
+                                    ));
+                                }
+                                return Err(self.map_sqlite_err(e));
+                            }
+                        }
+                    }
+                    self.conn
+                        .execute(
+                            "UPDATE __sys_indexes SET is_disabled = 0 WHERE object_id = ?1 AND index_id = ?2",
+                            params![tm.object_id, idx_id],
+                        )
+                        .map_err(|e| SqlError::internal(e.to_string()))?;
+                }
+                AlterIndexAction::Reorganize => {
+                    if is_disabled && index_name.is_some() {
+                        return Err(SqlError::new(
+                            2552,
+                            16,
+                            1,
+                            format!(
+                                "The index '{nm}' on table '{}' cannot be reorganized because it is disabled.",
+                                table.display()
+                            ),
+                        ));
+                    }
+                    let _ = self.conn.execute_batch("PRAGMA optimize;");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_with_ddl_trigger<F>(
+        &mut self,
+        event_type: &str,
+        schema_name: &str,
+        object_name: &str,
+        object_type: &str,
+        tsql_cmd: &str,
+        outputs: &mut Vec<ExecOutput>,
+        ddl_op: F,
+    ) -> Result<(), SqlError>
+    where
+        F: FnOnce(&mut Self) -> Result<(), SqlError>,
+    {
+        if self.in_ddl_trigger {
+            return ddl_op(self);
+        }
+        let db_trigs = find_ddl_triggers(&self.conn, 0)?;
+        let srv_trigs = {
+            let cur_db = self.current_db();
+            if cur_db.eq_ignore_ascii_case("master") {
+                find_ddl_triggers(&self.conn, 100)?
+            } else {
+                let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(
+                    "master",
+                    &self.runtime.read().login_name,
+                )));
+                let (_, mconn) = self.instance.open_database_connection("master", rt)?;
+                find_ddl_triggers(&mconn, 100)?
+            }
+        };
+        let matching: Vec<_> = db_trigs
+            .into_iter()
+            .chain(srv_trigs)
+            .filter(|t| !t.is_disabled && ddl_event_matches(&t.ddl_events, event_type))
+            .collect();
+        if matching.is_empty() {
+            return ddl_op(self);
+        }
+
+        let sp_name = format!("__ddl_trig_sp_{}", self.trigger_depth);
+        self.conn
+            .execute_batch(&format!("SAVEPOINT \"{sp_name}\""))
+            .map_err(|e| self.map_sqlite_err(e))?;
+
+        if let Err(e) = ddl_op(self) {
+            let _ = self.conn.execute_batch(&format!(
+                "ROLLBACK TO SAVEPOINT \"{sp_name}\"; RELEASE SAVEPOINT \"{sp_name}\";"
+            ));
+            return Err(e);
+        }
+
+        let xml = build_eventdata_xml(
+            event_type,
+            schema_name,
+            object_name,
+            object_type,
+            tsql_cmd,
+            self.session_id as u32,
+            &self.current_db(),
+            &self.runtime.read().login_name,
+            self.current_user_name(),
+        );
+        let prev_in_ddl = self.in_ddl_trigger;
+        let prev_rb = self.ddl_trigger_rolled_back;
+        let prev_eventdata = self.runtime.read().eventdata_xml.clone();
+        self.runtime.write().eventdata_xml = Some(xml);
+        self.in_ddl_trigger = true;
+        self.ddl_trigger_rolled_back = false;
+        self.trigger_depth += 1;
+        self.nestlevel += 1;
+
+        let mut trig_res: Result<(), SqlError> = Ok(());
+        for trig in matching {
+            if let Ok(parsed) = parse_batch(&trig.definition)
+                && let Some(Stmt::CreateTrigger(ct)) = parsed.statements.first()
+            {
+                for st in &ct.body {
+                    match self.exec_stmt(st, outputs) {
+                        Ok(FlowSignal::Return(_)) | Ok(FlowSignal::None) => {}
+                        Ok(_) => {}
+                        Err(err) => {
+                            trig_res = Err(err);
+                            break;
+                        }
+                    }
+                    if self.ddl_trigger_rolled_back {
+                        break;
+                    }
+                }
+            }
+            if trig_res.is_err() || self.ddl_trigger_rolled_back {
+                break;
+            }
+        }
+
+        self.trigger_depth -= 1;
+        self.nestlevel -= 1;
+        self.in_ddl_trigger = prev_in_ddl;
+        let was_rb = self.ddl_trigger_rolled_back;
+        self.ddl_trigger_rolled_back = prev_rb;
+        self.runtime.write().eventdata_xml = prev_eventdata;
+
+        if was_rb || trig_res.is_err() {
+            let _ = self.conn.execute_batch(&format!(
+                "ROLLBACK TO SAVEPOINT \"{sp_name}\"; RELEASE SAVEPOINT \"{sp_name}\";"
+            ));
+            self.invalidate_db_schema();
+            return match trig_res {
+                Err(e) => Err(e),
+                Ok(()) => Err(SqlError::new(
+                    3609,
+                    16,
+                    1,
+                    "The transaction ended in the trigger. The batch has been aborted.",
+                )),
+            };
+        }
+
+        self.conn
+            .execute_batch(&format!("RELEASE SAVEPOINT \"{sp_name}\""))
+            .map_err(|e| self.map_sqlite_err(e))?;
+        Ok(())
+    }
+}
+
+fn ddl_event_matches(configured: &[String], event_type: &str) -> bool {
+    let ev = event_type.to_ascii_uppercase();
+    for raw in configured {
+        let g = raw.trim().to_ascii_uppercase();
+        if g == ev || g == "DDL_EVENTS" || g == "DDL_DATABASE_LEVEL_EVENTS" || g == "DDL_SERVER_LEVEL_EVENTS" {
+            return true;
+        }
+        let matched = match g.as_str() {
+            "DDL_TABLE_VIEW_EVENTS" => matches!(
+                ev.as_str(),
+                "CREATE_TABLE"
+                    | "ALTER_TABLE"
+                    | "DROP_TABLE"
+                    | "CREATE_VIEW"
+                    | "ALTER_VIEW"
+                    | "DROP_VIEW"
+            ),
+            "DDL_TABLE_EVENTS" => {
+                matches!(ev.as_str(), "CREATE_TABLE" | "ALTER_TABLE" | "DROP_TABLE")
+            }
+            "DDL_VIEW_EVENTS" => matches!(ev.as_str(), "CREATE_VIEW" | "ALTER_VIEW" | "DROP_VIEW"),
+            "DDL_INDEX_EVENTS" => {
+                matches!(ev.as_str(), "CREATE_INDEX" | "ALTER_INDEX" | "DROP_INDEX")
+            }
+            "DDL_PROCEDURE_EVENTS" => matches!(
+                ev.as_str(),
+                "CREATE_PROCEDURE" | "ALTER_PROCEDURE" | "DROP_PROCEDURE"
+            ),
+            "DDL_FUNCTION_EVENTS" => matches!(
+                ev.as_str(),
+                "CREATE_FUNCTION" | "ALTER_FUNCTION" | "DROP_FUNCTION"
+            ),
+            "DDL_TRIGGER_EVENTS" => matches!(
+                ev.as_str(),
+                "CREATE_TRIGGER" | "ALTER_TRIGGER" | "DROP_TRIGGER"
+            ),
+            "DDL_PROGRAMMING_EVENTS" => matches!(
+                ev.as_str(),
+                "CREATE_PROCEDURE"
+                    | "ALTER_PROCEDURE"
+                    | "DROP_PROCEDURE"
+                    | "CREATE_FUNCTION"
+                    | "ALTER_FUNCTION"
+                    | "DROP_FUNCTION"
+                    | "CREATE_TRIGGER"
+                    | "ALTER_TRIGGER"
+                    | "DROP_TRIGGER"
+            ),
+            _ => false,
+        };
+        if matched {
+            return true;
+        }
+    }
+    false
+}
+
+fn xml_escape_text(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_eventdata_xml(
+    event_type: &str,
+    schema_name: &str,
+    object_name: &str,
+    object_type: &str,
+    tsql_cmd: &str,
+    spid: u32,
+    db_name: &str,
+    login_name: &str,
+    user_name: &str,
+) -> String {
+    let post_time = chrono::Utc::now()
+        .naive_utc()
+        .format("%Y-%m-%dT%H:%M:%S%.3f")
+        .to_string();
+    format!(
+        "<EVENT_INSTANCE><EventType>{}</EventType><PostTime>{}</PostTime><SPID>{}</SPID><ServerName>pockettsql</ServerName><LoginName>{}</LoginName><UserName>{}</UserName><DatabaseName>{}</DatabaseName><SchemaName>{}</SchemaName><ObjectName>{}</ObjectName><ObjectType>{}</ObjectType><TSQLCommand><SetOptions ANSI_NULLS=\"ON\" /><CommandText>{}</CommandText></TSQLCommand></EVENT_INSTANCE>",
+        xml_escape_text(event_type),
+        post_time,
+        spid,
+        xml_escape_text(login_name),
+        xml_escape_text(user_name),
+        xml_escape_text(db_name),
+        xml_escape_text(schema_name),
+        xml_escape_text(object_name),
+        xml_escape_text(object_type),
+        xml_escape_text(tsql_cmd),
+    )
 }
 
 impl SessionVarsView for Session {
@@ -14855,11 +16155,18 @@ fn is_object_ddl_stmt(stmt: &Stmt) -> bool {
             | Stmt::DropFunction { .. }
             | Stmt::CreateTrigger(_)
             | Stmt::DropTrigger { .. }
+            | Stmt::ToggleTrigger { .. }
+            | Stmt::AlterSequence { .. }
+            | Stmt::AlterSchemaTransfer { .. }
+            | Stmt::AlterUser { .. }
+            | Stmt::AlterIndex { .. }
             | Stmt::TruncateTable { .. }
             | Stmt::CreatePartitionFunction { .. }
             | Stmt::DropPartitionFunction { .. }
+            | Stmt::AlterPartitionFunction { .. }
             | Stmt::CreatePartitionScheme { .. }
             | Stmt::DropPartitionScheme { .. }
+            | Stmt::AlterPartitionScheme { .. }
     )
 }
 

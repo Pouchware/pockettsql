@@ -568,6 +568,11 @@ pub(crate) fn stmt_is_ddl_like(stmt: &Stmt) -> bool {
             | Stmt::DropFunction { .. }
             | Stmt::CreateTrigger(_)
             | Stmt::DropTrigger { .. }
+            | Stmt::ToggleTrigger { .. }
+            | Stmt::AlterSequence { .. }
+            | Stmt::AlterSchemaTransfer { .. }
+            | Stmt::AlterUser { .. }
+            | Stmt::AlterIndex { .. }
             | Stmt::CreateTypeTable { .. }
             | Stmt::CreateTypeAlias { .. }
             | Stmt::DropType { .. }
@@ -598,8 +603,10 @@ pub(crate) fn stmt_is_ddl_like(stmt: &Stmt) -> bool {
             | Stmt::DropStatistics { .. }
             | Stmt::CreatePartitionFunction { .. }
             | Stmt::DropPartitionFunction { .. }
+            | Stmt::AlterPartitionFunction { .. }
             | Stmt::CreatePartitionScheme { .. }
             | Stmt::DropPartitionScheme { .. }
+            | Stmt::AlterPartitionScheme { .. }
     )
 }
 

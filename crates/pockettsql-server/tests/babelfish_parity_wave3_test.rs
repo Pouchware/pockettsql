@@ -372,3 +372,209 @@ fn wave3_v071_deadlock_priority_chooses_low_victim() {
     assert_eq!(low_res, Err(1205), "LOW priority session must be deadlock victim");
     assert!(high_res.is_ok(), "HIGH priority session should survive deadlock, got {high_res:?}");
 }
+
+#[test]
+fn wave3_v072_ddl_triggers_eventdata_alter_and_sps() {
+    let instance = Instance::in_memory().unwrap();
+    let engine = Engine::new(Arc::clone(&instance));
+    let mut sess = engine.open_session("master", "sa").unwrap();
+    sess.execute_batch("CREATE DATABASE BfV72; USE BfV72;").unwrap();
+
+    // 1. DML Trigger ENABLE / DISABLE + sys.triggers.is_disabled
+    sess.execute_batch(
+        "CREATE TABLE dbo.DmlAud (Id INT IDENTITY(1,1) PRIMARY KEY, V INT);
+         CREATE TABLE dbo.DmlSrc (Id INT PRIMARY KEY, V INT);
+         GO
+         CREATE TRIGGER dbo.tr_DmlSrc_Ins ON dbo.DmlSrc AFTER INSERT AS
+         BEGIN
+             INSERT INTO dbo.DmlAud (V) SELECT V FROM inserted;
+         END;",
+    )
+    .unwrap();
+    sess.execute_batch("INSERT INTO dbo.DmlSrc VALUES (1, 100);").unwrap();
+    let rs_cnt1 = first_rs(sess.execute_batch("SELECT COUNT(*) FROM dbo.DmlAud;").unwrap());
+    assert_eq!(rs_cnt1.rows[0][0].as_i64().unwrap(), Some(1));
+
+    sess.execute_batch("DISABLE TRIGGER dbo.tr_DmlSrc_Ins ON dbo.DmlSrc;").unwrap();
+    let rs_dis = first_rs(
+        sess.execute_batch("SELECT CAST(is_disabled AS INT) FROM sys.triggers WHERE name = N'tr_DmlSrc_Ins';")
+            .unwrap(),
+    );
+    assert_eq!(rs_dis.rows[0][0].as_i64().unwrap(), Some(1));
+    sess.execute_batch("INSERT INTO dbo.DmlSrc VALUES (2, 200);").unwrap();
+    let rs_cnt2 = first_rs(sess.execute_batch("SELECT COUNT(*) FROM dbo.DmlAud;").unwrap());
+    assert_eq!(rs_cnt2.rows[0][0].as_i64().unwrap(), Some(1), "disabled DML trigger must not fire");
+
+    sess.execute_batch("ENABLE TRIGGER ALL ON dbo.DmlSrc;").unwrap();
+    sess.execute_batch("INSERT INTO dbo.DmlSrc VALUES (3, 300);").unwrap();
+    let rs_cnt3 = first_rs(sess.execute_batch("SELECT COUNT(*) FROM dbo.DmlAud;").unwrap());
+    assert_eq!(rs_cnt3.rows[0][0].as_i64().unwrap(), Some(2));
+
+    // 2. DDL Trigger + EVENTDATA() + ROLLBACK (Msg 3609) + ON ALL SERVER
+    sess.execute_batch(
+        "CREATE TABLE dbo.DdlLog (Id INT IDENTITY(1,1) PRIMARY KEY, EvXml XML);
+         GO
+         CREATE TRIGGER tr_DdlAudit ON DATABASE FOR CREATE_TABLE, ALTER_TABLE AS
+         BEGIN
+             INSERT INTO dbo.DdlLog (EvXml) VALUES (EVENTDATA());
+         END;
+         GO
+         CREATE TRIGGER tr_BlockDrop ON DATABASE FOR DROP_TABLE AS
+         BEGIN
+             ROLLBACK;
+         END;",
+    )
+    .unwrap();
+    sess.execute_batch("CREATE TABLE dbo.DdlTemp (A INT PRIMARY KEY);").unwrap();
+    let rs_ev = first_rs(
+        sess.execute_batch("SELECT EvXml.value('(/EVENT_INSTANCE/EventType)[1]', 'NVARCHAR(50)'), EvXml.value('(/EVENT_INSTANCE/ObjectName)[1]', 'NVARCHAR(50)') FROM dbo.DdlLog;")
+            .unwrap(),
+    );
+    assert_eq!(rs_ev.rows[0][0].to_display_string(), "CREATE_TABLE");
+    assert_eq!(rs_ev.rows[0][1].to_display_string(), "DdlTemp");
+
+    let drop_err = sess.execute_batch("DROP TABLE dbo.DdlTemp;").unwrap_err();
+    assert_eq!(drop_err.number, 3609);
+    // Verify table still exists because DDL trigger rolled back
+    let rs_still = first_rs(
+        sess.execute_batch("SELECT OBJECT_ID('dbo.DdlTemp') IS NOT NULL AS Kept;").unwrap(),
+    );
+    assert_eq!(rs_still.rows[0][0].to_display_string(), "1");
+
+    sess.execute_batch("DISABLE TRIGGER tr_BlockDrop ON DATABASE; DROP TABLE dbo.DdlTemp;")
+        .unwrap();
+    sess.execute_batch(
+        "CREATE TRIGGER tr_SrvAudit ON ALL SERVER FOR CREATE_TABLE AS BEGIN DECLARE @x XML = EVENTDATA(); END;
+         DISABLE TRIGGER tr_SrvAudit ON ALL SERVER;
+         ENABLE TRIGGER tr_SrvAudit ON ALL SERVER;
+         DROP TRIGGER tr_SrvAudit ON ALL SERVER;",
+    )
+    .unwrap();
+
+    // 3. ALTER SEQUENCE
+    sess.execute_batch(
+        "CREATE SEQUENCE dbo.SeqV72 START WITH 10 INCREMENT BY 5 MINVALUE 1 MAXVALUE 100 NO CYCLE;
+         SELECT NEXT VALUE FOR dbo.SeqV72;
+         ALTER SEQUENCE dbo.SeqV72 RESTART WITH 50 INCREMENT BY 10 CYCLE;",
+    )
+    .unwrap();
+    let rs_seq = first_rs(sess.execute_batch("SELECT NEXT VALUE FOR dbo.SeqV72;").unwrap());
+    assert_eq!(rs_seq.rows[0][0].as_i64().unwrap(), Some(50));
+    let rs_seq2 = first_rs(sess.execute_batch("SELECT NEXT VALUE FOR dbo.SeqV72;").unwrap());
+    assert_eq!(rs_seq2.rows[0][0].as_i64().unwrap(), Some(60));
+
+    // 4. ALTER SCHEMA ... TRANSFER + ALTER USER
+    sess.execute_batch(
+        "CREATE SCHEMA archive72;
+         CREATE TABLE dbo.Movable (Id INT PRIMARY KEY, Tag NVARCHAR(20));
+         INSERT INTO dbo.Movable VALUES (1, N'ok');
+         ALTER SCHEMA archive72 TRANSFER dbo.Movable;",
+    )
+    .unwrap();
+    let rs_mv = first_rs(sess.execute_batch("SELECT Tag FROM archive72.Movable;").unwrap());
+    assert_eq!(rs_mv.rows[0][0].to_display_string(), "ok");
+    let old_err = sess.execute_batch("SELECT * FROM dbo.Movable;").unwrap_err();
+    assert_eq!(old_err.number, 208);
+
+    sess.execute_batch(
+        "CREATE USER u72 WITHOUT LOGIN;
+         ALTER USER u72 WITH NAME = u72_ren, DEFAULT_SCHEMA = archive72;",
+    )
+    .unwrap();
+    let rs_usr = first_rs(
+        sess.execute_batch("SELECT name, default_schema_name FROM sys.database_principals WHERE name = N'u72_ren';")
+            .unwrap(),
+    );
+    assert_eq!(rs_usr.rows.len(), 1);
+    assert_eq!(rs_usr.rows[0][1].to_display_string(), "archive72");
+
+    // 5. ALTER INDEX (DISABLE / REBUILD / REORGANIZE / Msg 1505 / Msg 2552 / Msg 8655)
+    sess.execute_batch(
+        "CREATE TABLE dbo.IdxT (Id INT NOT NULL, Code INT NOT NULL, CONSTRAINT PK_IdxT PRIMARY KEY (Id));
+         CREATE UNIQUE INDEX IX_IdxT_Code ON dbo.IdxT (Code);
+         INSERT INTO dbo.IdxT VALUES (1, 77);",
+    )
+    .unwrap();
+    sess.execute_batch("ALTER INDEX IX_IdxT_Code ON dbo.IdxT DISABLE;").unwrap();
+    let reorg_err = sess.execute_batch("ALTER INDEX IX_IdxT_Code ON dbo.IdxT REORGANIZE;").unwrap_err();
+    assert_eq!(reorg_err.number, 2552);
+    // With unique nonclustered index disabled, duplicate Code can be inserted
+    sess.execute_batch("INSERT INTO dbo.IdxT VALUES (2, 77);").unwrap();
+    let rebuild_err = sess.execute_batch("ALTER INDEX IX_IdxT_Code ON dbo.IdxT REBUILD;").unwrap_err();
+    assert_eq!(rebuild_err.number, 1505);
+    sess.execute_batch("DELETE FROM dbo.IdxT WHERE Id = 2; ALTER INDEX IX_IdxT_Code ON dbo.IdxT REBUILD; ALTER INDEX IX_IdxT_Code ON dbo.IdxT REORGANIZE;")
+        .unwrap();
+    // Disabled clustered index raises Msg 8655 on SELECT and DML
+    sess.execute_batch("ALTER INDEX PK_IdxT ON dbo.IdxT DISABLE;").unwrap();
+    let sel_err = sess.execute_batch("SELECT * FROM dbo.IdxT;").unwrap_err();
+    assert_eq!(sel_err.number, 8655);
+    let ins_err = sess.execute_batch("INSERT INTO dbo.IdxT VALUES (3, 99);").unwrap_err();
+    assert_eq!(ins_err.number, 8655);
+    sess.execute_batch("ALTER INDEX PK_IdxT ON dbo.IdxT REBUILD;").unwrap();
+    let rs_ok = first_rs(sess.execute_batch("SELECT COUNT(*) FROM dbo.IdxT;").unwrap());
+    assert_eq!(rs_ok.rows[0][0].as_i64().unwrap(), Some(1));
+
+    // 6. ALTER PARTITION FUNCTION & ALTER PARTITION SCHEME
+    sess.execute_batch(
+        "CREATE PARTITION FUNCTION pf_v72 (INT) AS RANGE RIGHT FOR VALUES (10, 20);
+         CREATE PARTITION SCHEME ps_v72 AS PARTITION pf_v72 ALL TO ([PRIMARY]);
+         ALTER PARTITION SCHEME ps_v72 NEXT USED [FG2];
+         ALTER PARTITION FUNCTION pf_v72() SPLIT RANGE (30);
+         ALTER PARTITION FUNCTION pf_v72() MERGE RANGE (10);",
+    )
+    .unwrap();
+    let rs_pf = first_rs(
+        sess.execute_batch("SELECT fanout FROM sys.partition_functions WHERE name = N'pf_v72';")
+            .unwrap(),
+    );
+    assert_eq!(rs_pf.rows[0][0].as_i64().unwrap(), Some(3));
+
+    // 7. System Stored Procedures (all 15)
+    let msgs_upd = all_msgs(sess.execute_batch("EXEC sp_updatestats;").unwrap());
+    assert!(msgs_upd.iter().any(|m| m.contains("Statistics for all tables have been updated.")));
+    let msgs_cre = all_msgs(sess.execute_batch("EXEC sp_createstats @indexonly = 'NO';").unwrap());
+    assert!(msgs_cre[0].contains("Number of statistics created:"));
+
+    let fe_tbl = all_rs(sess.execute_batch("EXEC sp_MSforeachtable N'SELECT ''?'' AS T';").unwrap());
+    assert!(!fe_tbl.is_empty());
+    let fe_db = all_rs(sess.execute_batch("EXEC sp_MSforeachdb N'SELECT ''?'' AS D';").unwrap());
+    assert!(!fe_db.is_empty());
+
+    let rs_fixed = first_rs(sess.execute_batch("EXEC sp_helpdbfixedrole N'db_owner';").unwrap());
+    assert_eq!(rs_fixed.rows.len(), 1);
+    assert_eq!(rs_fixed.rows[0][0].to_display_string(), "db_owner");
+
+    let rs_logins = all_rs(sess.execute_batch("EXEC sp_helplogins;").unwrap());
+    assert_eq!(rs_logins.len(), 2);
+    assert!(!rs_logins[0].rows.is_empty());
+
+    let rs_srvmem = first_rs(sess.execute_batch("EXEC sp_helpsrvrolemember N'sysadmin';").unwrap());
+    assert!(rs_srvmem.rows.iter().any(|r| r[1].to_display_string().eq_ignore_ascii_case("sa")));
+
+    sess.execute_batch("EXEC sp_changedbowner N'sa';").unwrap();
+
+    sess.execute_batch(
+        "EXEC sp_addlinkedserver @server = N'LS_V72', @srvproduct = N'MSSQL', @provider = N'SQLNCLI', @datasrc = N'localhost';
+         EXEC sp_serveroption @server = N'LS_V72', @optname = N'rpc out', @optvalue = N'true';
+         EXEC sp_addlinkedsrvlogin @rmtsrvname = N'LS_V72', @rmtuser = N'sa', @rmtpassword = N'pass';
+         EXEC sp_testlinkedserver N'LS_V72';",
+    )
+    .unwrap();
+    let rs_ls = first_rs(sess.execute_batch("EXEC sp_linkedservers;").unwrap());
+    assert!(rs_ls.rows.iter().any(|r| r[0].to_display_string() == "LS_V72"));
+    let rs_hs = first_rs(sess.execute_batch("EXEC sp_helpserver N'LS_V72';").unwrap());
+    assert_eq!(rs_hs.rows.len(), 1);
+    let rs_hl = first_rs(sess.execute_batch("EXEC sp_helplinkedsrvlogin N'LS_V72';").unwrap());
+    assert_eq!(rs_hl.rows.len(), 1);
+    assert_eq!(rs_hl.rows[0][3].to_display_string(), "sa");
+    sess.execute_batch("EXEC sp_droplinkedsrvlogin N'LS_V72', NULL; EXEC sp_dropserver N'LS_V72';")
+        .unwrap();
+
+    sess.execute_batch("CREATE DATABASE OldDb72; EXEC sp_renamedb N'OldDb72', N'NewDb72';")
+        .unwrap();
+    let rs_rdb = first_rs(
+        sess.execute_batch("SELECT name FROM sys.databases WHERE name = N'NewDb72';")
+            .unwrap(),
+    );
+    assert_eq!(rs_rdb.rows.len(), 1);
+}

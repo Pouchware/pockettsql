@@ -22,6 +22,9 @@ pub struct TriggerMeta {
     pub on_update: bool,
     pub on_delete: bool,
     pub is_instead_of: bool,
+    pub is_disabled: bool,
+    pub parent_class: i32,
+    pub ddl_events: Vec<String>,
     pub definition: String,
 }
 
@@ -297,7 +300,10 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
             on_insert INTEGER NOT NULL DEFAULT 0,
             on_update INTEGER NOT NULL DEFAULT 0,
             on_delete INTEGER NOT NULL DEFAULT 0,
-            is_instead_of INTEGER NOT NULL DEFAULT 0
+            is_instead_of INTEGER NOT NULL DEFAULT 0,
+            is_disabled INTEGER NOT NULL DEFAULT 0,
+            parent_class INTEGER NOT NULL DEFAULT 1,
+            ddl_events TEXT NOT NULL DEFAULT ''
         );
 
         CREATE TABLE IF NOT EXISTS __sys_sequences (
@@ -760,6 +766,18 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
         );
         let _ = conn.execute(
             "ALTER TABLE __sys_fks ADD COLUMN is_disabled INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE __sys_triggers ADD COLUMN is_disabled INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE __sys_triggers ADD COLUMN parent_class INTEGER NOT NULL DEFAULT 1",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE __sys_triggers ADD COLUMN ddl_events TEXT NOT NULL DEFAULT ''",
             [],
         );
         let _ = conn.execute(
@@ -1521,13 +1539,15 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
         SELECT
             m.name AS name,
             m.object_id AS object_id,
-            1 AS parent_class,
-            'OBJECT_OR_COLUMN' AS parent_class_desc,
+            tr.parent_class AS parent_class,
+            CASE WHEN tr.parent_class = 0 THEN 'DATABASE'
+                 WHEN tr.parent_class = 100 THEN 'SERVER'
+                 ELSE 'OBJECT_OR_COLUMN' END AS parent_class_desc,
             tr.parent_object_id AS parent_id,
             ('TR' COLLATE SQL_Latin1_General_CP1_CI_AS) AS type,
             'SQL_TRIGGER' AS type_desc,
             tr.is_instead_of AS is_instead_of_trigger,
-            0 AS is_disabled,
+            tr.is_disabled AS is_disabled,
             m.create_date AS create_date,
             m.modify_date AS modify_date
         FROM __sys_triggers tr
@@ -2552,17 +2572,51 @@ pub fn upsert_trigger(
     definition: &str,
     or_alter: bool,
 ) -> Result<i64, SqlError> {
+    upsert_trigger_with_scope(
+        conn,
+        schema_name,
+        name,
+        parent_object_id,
+        1,
+        &[],
+        on_insert,
+        on_update,
+        on_delete,
+        is_instead_of,
+        definition,
+        or_alter,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn upsert_trigger_with_scope(
+    conn: &Connection,
+    schema_name: &str,
+    name: &str,
+    parent_object_id: i64,
+    parent_class: i32,
+    ddl_events: &[String],
+    on_insert: bool,
+    on_update: bool,
+    on_delete: bool,
+    is_instead_of: bool,
+    definition: &str,
+    or_alter: bool,
+) -> Result<i64, SqlError> {
     let oid = upsert_module(conn, schema_name, name, "TR", definition, or_alter)?;
+    let ddl_joined = ddl_events.join(",");
     conn.execute(
         r#"
-        INSERT INTO __sys_triggers (object_id, parent_object_id, on_insert, on_update, on_delete, is_instead_of)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+        INSERT INTO __sys_triggers (object_id, parent_object_id, on_insert, on_update, on_delete, is_instead_of, is_disabled, parent_class, ddl_events)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8)
         ON CONFLICT(object_id) DO UPDATE SET
             parent_object_id = excluded.parent_object_id,
             on_insert = excluded.on_insert,
             on_update = excluded.on_update,
             on_delete = excluded.on_delete,
-            is_instead_of = excluded.is_instead_of
+            is_instead_of = excluded.is_instead_of,
+            parent_class = excluded.parent_class,
+            ddl_events = excluded.ddl_events
         "#,
         params![
             oid,
@@ -2571,10 +2625,56 @@ pub fn upsert_trigger(
             if on_update { 1 } else { 0 },
             if on_delete { 1 } else { 0 },
             if is_instead_of { 1 } else { 0 },
+            parent_class,
+            ddl_joined,
         ],
     )
     .map_err(|e| SqlError::internal(e.to_string()))?;
     Ok(oid)
+}
+
+pub fn set_trigger_disabled(
+    conn: &Connection,
+    schema_name: &str,
+    name: Option<&str>,
+    parent_object_id: Option<i64>,
+    parent_class: i32,
+    disabled: bool,
+) -> Result<usize, SqlError> {
+    let val = if disabled { 1i32 } else { 0i32 };
+    if let Some(trig_name) = name {
+        let changed = conn
+            .execute(
+                r#"
+                UPDATE __sys_triggers
+                SET is_disabled = ?1
+                WHERE parent_class = ?2
+                  AND (?3 IS NULL OR parent_object_id = ?3)
+                  AND object_id IN (
+                      SELECT m.object_id FROM __sys_modules m
+                      JOIN __sys_schemas s ON s.schema_id = m.schema_id
+                      WHERE m.object_type = 'TR'
+                        AND s.name = ?4 COLLATE SQL_Latin1_General_CP1_CI_AS
+                        AND m.name = ?5 COLLATE SQL_Latin1_General_CP1_CI_AS
+                  )
+                "#,
+                params![val, parent_class, parent_object_id, schema_name, trig_name],
+            )
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        return Ok(changed);
+    }
+    let changed = conn
+        .execute(
+            r#"
+            UPDATE __sys_triggers
+            SET is_disabled = ?1
+            WHERE parent_class = ?2
+              AND (?3 IS NULL OR parent_object_id = ?3)
+            "#,
+            params![val, parent_class, parent_object_id],
+        )
+        .map_err(|e| SqlError::internal(e.to_string()))?;
+    Ok(changed)
 }
 
 pub fn drop_trigger(
@@ -2596,6 +2696,29 @@ pub fn drop_trigger(
     Err(SqlError::invalid_object(&format!("{schema_name}.{name}")))
 }
 
+fn map_trigger_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TriggerMeta> {
+    let ddl_raw: String = r.get(11)?;
+    let ddl_events = ddl_raw
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    Ok(TriggerMeta {
+        object_id: r.get(0)?,
+        schema_name: r.get(1)?,
+        name: r.get(2)?,
+        parent_object_id: r.get(3)?,
+        on_insert: r.get::<_, i64>(4)? != 0,
+        on_update: r.get::<_, i64>(5)? != 0,
+        on_delete: r.get::<_, i64>(6)? != 0,
+        is_instead_of: r.get::<_, i64>(7)? != 0,
+        definition: r.get(8)?,
+        is_disabled: r.get::<_, i64>(9)? != 0,
+        parent_class: r.get::<_, i64>(10)? as i32,
+        ddl_events,
+    })
+}
+
 pub fn find_triggers_for_table(
     conn: &Connection,
     parent_object_id: i64,
@@ -2604,29 +2727,46 @@ pub fn find_triggers_for_table(
         .prepare_cached(
             r#"
             SELECT m.object_id, s.name, m.name, t.parent_object_id,
-                   t.on_insert, t.on_update, t.on_delete, t.is_instead_of, m.definition
+                   t.on_insert, t.on_update, t.on_delete, t.is_instead_of, m.definition,
+                   t.is_disabled, t.parent_class, t.ddl_events
             FROM __sys_triggers t
             JOIN __sys_modules m ON m.object_id = t.object_id
             JOIN __sys_schemas s ON s.schema_id = m.schema_id
-            WHERE t.parent_object_id = ?1
+            WHERE t.parent_object_id = ?1 AND t.parent_class = 1
             ORDER BY m.object_id ASC
             "#,
         )
         .map_err(|e| SqlError::internal(e.to_string()))?;
     let rows = stmt
-        .query_map(params![parent_object_id], |r| {
-            Ok(TriggerMeta {
-                object_id: r.get(0)?,
-                schema_name: r.get(1)?,
-                name: r.get(2)?,
-                parent_object_id: r.get(3)?,
-                on_insert: r.get::<_, i64>(4)? != 0,
-                on_update: r.get::<_, i64>(5)? != 0,
-                on_delete: r.get::<_, i64>(6)? != 0,
-                is_instead_of: r.get::<_, i64>(7)? != 0,
-                definition: r.get(8)?,
-            })
-        })
+        .query_map(params![parent_object_id], map_trigger_row)
+        .map_err(|e| SqlError::internal(e.to_string()))?;
+    let mut out = Vec::new();
+    for item in rows {
+        out.push(item.map_err(|e| SqlError::internal(e.to_string()))?);
+    }
+    Ok(out)
+}
+
+pub fn find_ddl_triggers(
+    conn: &Connection,
+    parent_class: i32,
+) -> Result<Vec<TriggerMeta>, SqlError> {
+    let mut stmt = conn
+        .prepare_cached(
+            r#"
+            SELECT m.object_id, s.name, m.name, t.parent_object_id,
+                   t.on_insert, t.on_update, t.on_delete, t.is_instead_of, m.definition,
+                   t.is_disabled, t.parent_class, t.ddl_events
+            FROM __sys_triggers t
+            JOIN __sys_modules m ON m.object_id = t.object_id
+            JOIN __sys_schemas s ON s.schema_id = m.schema_id
+            WHERE t.parent_class = ?1 AND t.is_disabled = 0
+            ORDER BY m.object_id ASC
+            "#,
+        )
+        .map_err(|e| SqlError::internal(e.to_string()))?;
+    let rows = stmt
+        .query_map(params![parent_class], map_trigger_row)
         .map_err(|e| SqlError::internal(e.to_string()))?;
     let mut out = Vec::new();
     for item in rows {

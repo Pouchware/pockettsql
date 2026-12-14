@@ -200,6 +200,10 @@ pub struct Session {
     numeric_roundabort: bool,
     parseonly: bool,
     context_info: Option<Vec<u8>>,
+    proc_stack: Vec<String>,
+    error_origin_proc: Option<String>,
+    last_catch_procedure: Option<String>,
+    active_trigger_stack: Vec<(i64, bool)>,
     synced_db_catalog_ver: u64,
 }
 
@@ -371,6 +375,10 @@ impl Session {
             numeric_roundabort: false,
             parseonly: false,
             context_info: None,
+            proc_stack: Vec::new(),
+            error_origin_proc: None,
+            last_catch_procedure: None,
+            active_trigger_stack: Vec::new(),
             synced_db_catalog_ver,
         };
         sess.attach_scalar_udf_hook();
@@ -618,6 +626,11 @@ impl Session {
         self.numeric_roundabort = false;
         self.parseonly = false;
         self.context_info = None;
+        self.proc_stack.clear();
+        self.error_origin_proc = None;
+        self.last_catch_procedure = None;
+        self.active_trigger_stack.clear();
+        self.runtime.write().trigger_stack.clear();
         self.sync_runtime_set_options();
 
         let cur = self.current_db();
@@ -3864,19 +3877,31 @@ impl Session {
             Stmt::TryCatch {
                 try_body,
                 catch_body,
-            } => match self.exec_stmt_list(try_body, outputs) {
-                Ok(sig) => Ok(sig),
-                Err(err) => {
-                    self.last_error = err.number;
-                    if self.xact_abort && self.trancount > 0 {
-                        self.xact_uncommittable = true;
+            } => {
+                self.error_origin_proc = None;
+                match self.exec_stmt_list(try_body, outputs) {
+                    Ok(sig) => {
+                        self.error_origin_proc = None;
+                        Ok(sig)
                     }
-                    let prev = self.last_catch_error.replace(err);
-                    let res = self.exec_stmt_list(catch_body, outputs);
-                    self.last_catch_error = prev;
-                    res
+                    Err(err) => {
+                        self.last_error = err.number;
+                        if self.xact_abort && self.trancount > 0 {
+                            self.xact_uncommittable = true;
+                        }
+                        let caught_proc = self
+                            .error_origin_proc
+                            .take()
+                            .or_else(|| self.proc_stack.last().cloned());
+                        let prev = self.last_catch_error.replace(err);
+                        let prev_proc = std::mem::replace(&mut self.last_catch_procedure, caught_proc);
+                        let res = self.exec_stmt_list(catch_body, outputs);
+                        self.last_catch_error = prev;
+                        self.last_catch_procedure = prev_proc;
+                        res
+                    }
                 }
-            },
+            }
             Stmt::BeginTran { .. } => {
                 self.begin_tx()?;
                 Ok(FlowSignal::None)
@@ -6443,7 +6468,12 @@ impl Session {
         std::mem::swap(&mut self.vars, &mut proc_vars);
         self.hoist_declares(&cp.body);
         self.nestlevel += 1;
+        self.proc_stack.push(cp.name.table_name().to_string());
         let exec_res = self.exec_stmt_list(&cp.body, outputs);
+        if exec_res.is_err() && self.error_origin_proc.is_none() {
+            self.error_origin_proc = self.proc_stack.last().cloned();
+        }
+        self.proc_stack.pop();
         self.nestlevel -= 1;
         self.cleanup_table_vars();
         let proc_local_temps: Vec<String> = self
@@ -7271,6 +7301,9 @@ impl Session {
             if is_instead_of {
                 self.active_instead_of.push(t.object_id);
             }
+            self.active_trigger_stack.push((t.object_id, is_instead_of));
+            self.proc_stack.push(t.name.clone());
+            self.runtime.write().trigger_stack = self.active_trigger_stack.clone();
             if let Ok(batch) = parse_batch(&t.definition)
                 && let Some(Stmt::CreateTrigger(ct)) = batch.statements.first()
             {
@@ -7292,6 +7325,12 @@ impl Session {
                     }
                 }
             }
+            if trig_res.is_err() && self.error_origin_proc.is_none() {
+                self.error_origin_proc = self.proc_stack.last().cloned();
+            }
+            self.proc_stack.pop();
+            self.active_trigger_stack.pop();
+            self.runtime.write().trigger_stack = self.active_trigger_stack.clone();
             if is_instead_of {
                 self.active_instead_of.pop();
             }
@@ -7479,6 +7518,29 @@ impl SessionVarsView for Session {
 
     fn last_catch_error(&self) -> Option<&SqlError> {
         self.last_catch_error.as_ref()
+    }
+
+    fn last_catch_procedure(&self) -> Option<&str> {
+        self.last_catch_procedure.as_deref()
+    }
+
+    fn trigger_nestlevel(&self, obj_id: Option<i64>, kind: Option<&str>) -> i32 {
+        let type_filter = kind.and_then(|k| {
+            let up = k.trim().to_ascii_uppercase();
+            if up == "INSTEAD OF" {
+                Some(true)
+            } else if up == "AFTER" {
+                Some(false)
+            } else {
+                None
+            }
+        });
+        self.active_trigger_stack
+            .iter()
+            .filter(|(oid, is_io)| {
+                obj_id.is_none_or(|f| *oid == f) && type_filter.is_none_or(|io| *is_io == io)
+            })
+            .count() as i32
     }
 
     fn find_temp_table(&self, name: &str) -> Option<TableMeta> {
@@ -10445,6 +10507,27 @@ impl SessionVarsView for ScalarUdfVm<'_> {
 
     fn last_catch_error(&self) -> Option<&SqlError> {
         self.last_catch_error.as_ref()
+    }
+
+    fn trigger_nestlevel(&self, obj_id: Option<i64>, kind: Option<&str>) -> i32 {
+        let type_filter = kind.and_then(|k| {
+            let up = k.trim().to_ascii_uppercase();
+            if up == "INSTEAD OF" {
+                Some(true)
+            } else if up == "AFTER" {
+                Some(false)
+            } else {
+                None
+            }
+        });
+        self.runtime
+            .read()
+            .trigger_stack
+            .iter()
+            .filter(|(oid, is_io)| {
+                obj_id.is_none_or(|f| *oid == f) && type_filter.is_none_or(|io| *is_io == io)
+            })
+            .count() as i32
     }
 
     fn current_user(&self) -> &str {

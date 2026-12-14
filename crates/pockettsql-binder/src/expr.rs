@@ -1326,8 +1326,15 @@ fn lower_function_call(
     for a in args {
         match a {
             FunctionArg::Star => {
-                arg_sqls.push("*".into());
-                arg_types.push(SqlType::Null);
+                if matches!(fn_upper.as_str(), "CHECKSUM" | "BINARY_CHECKSUM") {
+                    for c in scope {
+                        arg_sqls.push(c.sql_ref());
+                        arg_types.push(c.sql_type.clone());
+                    }
+                } else {
+                    arg_sqls.push("*".into());
+                    arg_types.push(SqlType::Null);
+                }
             }
             FunctionArg::Expr(e) => {
                 let be = lower_expr(e, ctx, scope)?;
@@ -1564,6 +1571,24 @@ fn lower_function_call(
                 nullable: true,
             }
         }
+        "ERROR_PROCEDURE" => {
+            let val = ctx
+                .vars
+                .last_catch_procedure()
+                .map(|s| SqlValue::String(s.to_string()))
+                .unwrap_or(SqlValue::Null);
+            let idx = ctx.push_param(val);
+            BoundExpr {
+                sql: format!("?{idx}"),
+                sql_type: SqlType::NVarChar(Some(128)),
+                nullable: true,
+            }
+        }
+        "TRIGGER_NESTLEVEL" => BoundExpr {
+            sql: format!("tsql_trigger_nestlevel({})", arg_sqls.join(", ")),
+            sql_type: SqlType::Int,
+            nullable: false,
+        },
         "ISNULL" => {
             let first_ty = arg_types.first().cloned().unwrap_or(SqlType::Null);
             let raw_coalesce = format!("COALESCE({})", arg_sqls.join(", "));
@@ -1942,6 +1967,65 @@ fn lower_function_call(
             sql_type: SqlType::Int,
             nullable: false,
         },
+        "BINARY_CHECKSUM" => BoundExpr {
+            sql: format!("tsql_binary_checksum({})", arg_sqls.join(", ")),
+            sql_type: SqlType::Int,
+            nullable: false,
+        },
+        "STRING_ESCAPE" if arg_sqls.len() >= 2 => BoundExpr {
+            sql: format!("tsql_string_escape({}, {})", arg_sqls[0], arg_sqls[1]),
+            sql_type: SqlType::NVarChar(None),
+            nullable: true,
+        },
+        "FN_VARBINTOHEXSTR" if !arg_sqls.is_empty() => BoundExpr {
+            sql: format!("tsql_varbintohexstr({})", arg_sqls[0]),
+            sql_type: SqlType::NVarChar(None),
+            nullable: true,
+        },
+        "FN_VARBINTOHEXSUBSTRING" if arg_sqls.len() >= 4 => BoundExpr {
+            sql: format!(
+                "tsql_varbintohexsubstring({}, {}, {}, {})",
+                arg_sqls[0], arg_sqls[1], arg_sqls[2], arg_sqls[3]
+            ),
+            sql_type: SqlType::NVarChar(None),
+            nullable: true,
+        },
+        "ENCRYPTBYPASSPHRASE" if arg_sqls.len() >= 2 => BoundExpr {
+            sql: format!("tsql_encryptbypassphrase({})", arg_sqls.join(", ")),
+            sql_type: SqlType::VarBinary(Some(8000)),
+            nullable: true,
+        },
+        "DECRYPTBYPASSPHRASE" if arg_sqls.len() >= 2 => BoundExpr {
+            sql: format!("tsql_decryptbypassphrase({})", arg_sqls.join(", ")),
+            sql_type: SqlType::VarBinary(Some(8000)),
+            nullable: true,
+        },
+        "COLLATIONPROPERTY" if arg_sqls.len() >= 2 => BoundExpr {
+            sql: format!("tsql_collationproperty({}, {})", arg_sqls[0], arg_sqls[1]),
+            sql_type: SqlType::Int,
+            nullable: true,
+        },
+        "TYPEPROPERTY" if arg_sqls.len() >= 2 => BoundExpr {
+            sql: format!("tsql_typeproperty({}, {})", arg_sqls[0], arg_sqls[1]),
+            sql_type: SqlType::Int,
+            nullable: true,
+        },
+        "ASSEMBLYPROPERTY" if arg_sqls.len() >= 2 => BoundExpr {
+            sql: format!("tsql_assemblyproperty({}, {})", arg_sqls[0], arg_sqls[1]),
+            sql_type: SqlType::NVarChar(Some(256)),
+            nullable: true,
+        },
+        "LOGINPROPERTY" if arg_sqls.len() >= 2 => BoundExpr {
+            sql: format!(
+                "(CASE WHEN (({0}) IS NULL OR ({1}) IS NULL OR NOT (({0}) = tsql_suser_sname() COLLATE SQL_Latin1_General_CP1_CI_AS OR EXISTS(SELECT 1 FROM __view_sys_server_principals sp WHERE sp.name = ({0}) COLLATE SQL_Latin1_General_CP1_CI_AS) OR EXISTS(SELECT 1 FROM __sys_principals p WHERE p.name = ({0}) COLLATE SQL_Latin1_General_CP1_CI_AS))) THEN NULL \
+                 WHEN UPPER(TRIM(({1}))) IN ('ISLOCKED', 'ISEXPIRED', 'ISMUSTCHANGE', 'BADPASSWORDCOUNT', 'HISTORYLENGTH', 'DAYSUNTILEXPIRATION') THEN 0 \
+                 WHEN UPPER(TRIM(({1}))) = 'PASSWORDLASTSETTIME' THEN tsql_getdate() \
+                 ELSE NULL END)",
+                arg_sqls[0], arg_sqls[1]
+            ),
+            sql_type: SqlType::Int,
+            nullable: true,
+        },
         "CHECKSUM_AGG" => BoundExpr {
             sql: format!("tsql_checksum_agg({distinct_prefix}{})", arg_sqls.join(", ")),
             sql_type: SqlType::Int,
@@ -2287,6 +2371,11 @@ fn lower_function_call(
             sql_type: SqlType::NVarChar(Some(128)),
             nullable: false,
         },
+        "HOST_ID" => BoundExpr {
+            sql: "tsql_host_id()".into(),
+            sql_type: SqlType::Char(10),
+            nullable: false,
+        },
         "USER_NAME" => {
             if arg_sqls.is_empty() {
                 let u_idx = ctx.push_param(SqlValue::String(ctx.vars.current_user().to_string()));
@@ -2437,6 +2526,28 @@ fn lower_function_call(
         "IDENT_CURRENT" if !arg_sqls.is_empty() => BoundExpr {
             sql: format!(
                 "COALESCE((SELECT sq.seq FROM sqlite_sequence sq JOIN __sys_tables t ON t.physical_name = sq.name JOIN __sys_schemas s ON s.schema_id = t.schema_id WHERE (s.name || '.' || t.name) = ({0}) COLLATE SQL_Latin1_General_CP1_CI_AS OR t.name = ({0}) COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1), 1)",
+                arg_sqls[0]
+            ),
+            sql_type: SqlType::Decimal {
+                precision: 38,
+                scale: 0,
+            },
+            nullable: true,
+        },
+        "IDENT_SEED" if !arg_sqls.is_empty() => BoundExpr {
+            sql: format!(
+                "(SELECT c.identity_seed FROM __sys_columns c JOIN __sys_tables t ON t.object_id = c.object_id JOIN __sys_schemas s ON s.schema_id = t.schema_id WHERE ((s.name || '.' || t.name) = ({0}) COLLATE SQL_Latin1_General_CP1_CI_AS OR t.name = ({0}) COLLATE SQL_Latin1_General_CP1_CI_AS) AND c.is_identity = 1 LIMIT 1)",
+                arg_sqls[0]
+            ),
+            sql_type: SqlType::Decimal {
+                precision: 38,
+                scale: 0,
+            },
+            nullable: true,
+        },
+        "IDENT_INCR" if !arg_sqls.is_empty() => BoundExpr {
+            sql: format!(
+                "(SELECT c.identity_increment FROM __sys_columns c JOIN __sys_tables t ON t.object_id = c.object_id JOIN __sys_schemas s ON s.schema_id = t.schema_id WHERE ((s.name || '.' || t.name) = ({0}) COLLATE SQL_Latin1_General_CP1_CI_AS OR t.name = ({0}) COLLATE SQL_Latin1_General_CP1_CI_AS) AND c.is_identity = 1 LIMIT 1)",
                 arg_sqls[0]
             ),
             sql_type: SqlType::Decimal {

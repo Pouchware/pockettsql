@@ -8,7 +8,7 @@ use std::time::Duration;
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::{Algorithm, Argon2, Params, Version};
 use chrono::Utc;
-use pockettsql_types::{ResultSet, SqlError, SqlServerVersion};
+use pockettsql_types::{ColumnCryptoMeta, ResultSet, SqlError, SqlServerVersion};
 use parking_lot::{Mutex, RwLock};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use subtle::ConstantTimeEq;
@@ -20,8 +20,8 @@ use crate::functions::{SequenceState, SessionRuntimeInfo, register_sqlite_extens
 use crate::locks::{LockManager, SnapshotManager};
 use crate::replication::{ReplicationHook, WalArchiver};
 use crate::schema::{
-    ensure_schema, initialize_db_catalog, initialize_msdb_agent_tables, sync_databases_cache,
-    sync_servers_cache,
+    ModuleMeta, SecurityPolicyMeta, TableMeta, TemporalMeta, TriggerMeta, ensure_schema,
+    initialize_db_catalog, initialize_msdb_agent_tables, sync_databases_cache, sync_servers_cache,
 };
 use crate::writer::WriteCoordinator;
 
@@ -50,7 +50,7 @@ impl Default for StorageConfig {
     fn default() -> Self {
         Self {
             synchronous: SyncMode::Normal,
-            cache_size_kb: -16384,
+            cache_size_kb: -1024,
             wal_autocheckpoint: 1000,
             group_commit_window_us: 1000,
         }
@@ -126,6 +126,102 @@ impl Default for DbQueryStore {
     }
 }
 
+impl DbQueryStore {
+    pub fn record_fast(&self, sql: &str, elapsed_us: u64, now_epoch_ms: u64) {
+        if let Some(entry) = self.entries.read().get(sql) {
+            entry.count_executions.fetch_add(1, Ordering::Relaxed);
+            entry.total_duration_us.fetch_add(elapsed_us, Ordering::Relaxed);
+            entry.last_duration_us.store(elapsed_us, Ordering::Relaxed);
+            entry.last_exec_epoch_ms.store(now_epoch_ms, Ordering::Relaxed);
+            entry.dirty.store(true, Ordering::Release);
+            self.has_dirty.store(true, Ordering::Release);
+            return;
+        }
+        let mut entries = self.entries.write();
+        if let Some(entry) = entries.get(sql) {
+            entry.count_executions.fetch_add(1, Ordering::Relaxed);
+            entry.total_duration_us.fetch_add(elapsed_us, Ordering::Relaxed);
+            entry.last_duration_us.store(elapsed_us, Ordering::Relaxed);
+            entry.last_exec_epoch_ms.store(now_epoch_ms, Ordering::Relaxed);
+            entry.dirty.store(true, Ordering::Release);
+            self.has_dirty.store(true, Ordering::Release);
+            return;
+        }
+        if entries.len() >= 4096 {
+            return;
+        }
+        entries.insert(
+            sql.to_string(),
+            Arc::new(QueryStoreEntry::new(elapsed_us, now_epoch_ms)),
+        );
+        self.has_dirty.store(true, Ordering::Release);
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct DbCatalogCacheInner {
+    pub schema_ver: u64,
+    pub database_id: Option<u32>,
+    pub synonyms: HashMap<(String, String), Option<String>>,
+    pub tables: HashMap<(String, String), Option<Arc<TableMeta>>>,
+    pub modules: HashMap<(String, String, Option<String>), Option<Arc<ModuleMeta>>>,
+    pub rls_policies: HashMap<i64, Arc<[SecurityPolicyMeta]>>,
+    pub crypto_maps: HashMap<i64, Arc<HashMap<String, ColumnCryptoMeta>>>,
+    pub temporal_metas: HashMap<i64, Option<TemporalMeta>>,
+    pub triggers: HashMap<i64, Arc<[TriggerMeta]>>,
+    pub has_any_mstvf: Option<bool>,
+}
+
+impl DbCatalogCacheInner {
+    pub fn clear(&mut self, ver: u64) {
+        self.schema_ver = ver;
+        self.database_id = None;
+        self.synonyms.clear();
+        self.tables.clear();
+        self.modules.clear();
+        self.rls_policies.clear();
+        self.crypto_maps.clear();
+        self.temporal_metas.clear();
+        self.triggers.clear();
+        self.has_any_mstvf = None;
+    }
+}
+
+#[derive(Debug)]
+pub struct DbCatalogCache {
+    pub schema_ver: AtomicU64,
+    pub inner: RwLock<DbCatalogCacheInner>,
+}
+
+impl DbCatalogCache {
+    pub fn new(ver: u64) -> Self {
+        Self {
+            schema_ver: AtomicU64::new(ver),
+            inner: RwLock::new(DbCatalogCacheInner {
+                schema_ver: ver,
+                ..Default::default()
+            }),
+        }
+    }
+
+    #[inline]
+    pub fn sync_ver(&self, ver: u64) {
+        if self.schema_ver.load(Ordering::Acquire) != ver {
+            let mut w = self.inner.write();
+            if w.schema_ver != ver {
+                w.clear(ver);
+                self.schema_ver.store(ver, Ordering::Release);
+            }
+        }
+    }
+
+    pub fn clear(&self, ver: u64) {
+        let mut w = self.inner.write();
+        w.clear(ver);
+        self.schema_ver.store(ver, Ordering::Release);
+    }
+}
+
 pub struct Instance {
     mode: StorageMode,
     /// Keeps in-memory SQLite databases alive for the lifetime of this `Instance`.
@@ -134,6 +230,7 @@ pub struct Instance {
     initialized_dbs: Mutex<HashMap<String, u64>>,
     db_catalog_version: AtomicU64,
     db_schema_versions: RwLock<HashMap<String, Arc<AtomicU64>>>,
+    db_catalog_caches: RwLock<HashMap<String, Arc<DbCatalogCache>>>,
     query_stores: RwLock<HashMap<String, Arc<DbQueryStore>>>,
     has_wal_archiver_flag: AtomicBool,
     has_replication_hook_flag: AtomicBool,
@@ -165,6 +262,7 @@ impl Instance {
             initialized_dbs: Mutex::new(HashMap::new()),
             db_catalog_version: AtomicU64::new(1),
             db_schema_versions: RwLock::new(HashMap::new()),
+            db_catalog_caches: RwLock::new(HashMap::new()),
             query_stores: RwLock::new(HashMap::new()),
             has_wal_archiver_flag: AtomicBool::new(false),
             has_replication_hook_flag: AtomicBool::new(false),
@@ -200,6 +298,7 @@ impl Instance {
             initialized_dbs: Mutex::new(HashMap::new()),
             db_catalog_version: AtomicU64::new(1),
             db_schema_versions: RwLock::new(HashMap::new()),
+            db_catalog_caches: RwLock::new(HashMap::new()),
             query_stores: RwLock::new(HashMap::new()),
             has_wal_archiver_flag: AtomicBool::new(false),
             has_replication_hook_flag: AtomicBool::new(false),
@@ -421,6 +520,33 @@ impl Instance {
         h.fetch_add(1, Ordering::Release);
     }
 
+    pub fn db_catalog_cache(&self, db_name: &str) -> Arc<DbCatalogCache> {
+        let key = db_name.to_ascii_lowercase();
+        if let Some(c) = self.db_catalog_caches.read().get(&key) {
+            return Arc::clone(c);
+        }
+        let ver = self.db_schema_version_handle(db_name).load(Ordering::Acquire);
+        let mut guard = self.db_catalog_caches.write();
+        Arc::clone(
+            guard
+                .entry(key)
+                .or_insert_with(|| Arc::new(DbCatalogCache::new(ver))),
+        )
+    }
+
+    pub fn query_store_handle(&self, db_name: &str) -> Arc<DbQueryStore> {
+        let key = db_name.to_ascii_lowercase();
+        if let Some(s) = self.query_stores.read().get(&key) {
+            return Arc::clone(s);
+        }
+        let mut guard = self.query_stores.write();
+        Arc::clone(
+            guard
+                .entry(key)
+                .or_insert_with(|| Arc::new(DbQueryStore::default())),
+        )
+    }
+
     pub fn record_query_store_fast(
         &self,
         db_name: &str,
@@ -428,46 +554,8 @@ impl Instance {
         elapsed_us: u64,
         now_epoch_ms: u64,
     ) {
-        let key = db_name.to_ascii_lowercase();
-        let store = {
-            if let Some(s) = self.query_stores.read().get(&key) {
-                Arc::clone(s)
-            } else {
-                let mut guard = self.query_stores.write();
-                Arc::clone(
-                    guard
-                        .entry(key)
-                        .or_insert_with(|| Arc::new(DbQueryStore::default())),
-                )
-            }
-        };
-        if let Some(entry) = store.entries.read().get(sql) {
-            entry.count_executions.fetch_add(1, Ordering::Relaxed);
-            entry.total_duration_us.fetch_add(elapsed_us, Ordering::Relaxed);
-            entry.last_duration_us.store(elapsed_us, Ordering::Relaxed);
-            entry.last_exec_epoch_ms.store(now_epoch_ms, Ordering::Relaxed);
-            entry.dirty.store(true, Ordering::Release);
-            store.has_dirty.store(true, Ordering::Release);
-            return;
-        }
-        let mut entries = store.entries.write();
-        if let Some(entry) = entries.get(sql) {
-            entry.count_executions.fetch_add(1, Ordering::Relaxed);
-            entry.total_duration_us.fetch_add(elapsed_us, Ordering::Relaxed);
-            entry.last_duration_us.store(elapsed_us, Ordering::Relaxed);
-            entry.last_exec_epoch_ms.store(now_epoch_ms, Ordering::Relaxed);
-            entry.dirty.store(true, Ordering::Release);
-            store.has_dirty.store(true, Ordering::Release);
-            return;
-        }
-        if entries.len() >= 4096 {
-            return;
-        }
-        entries.insert(
-            sql.to_string(),
-            Arc::new(QueryStoreEntry::new(elapsed_us, now_epoch_ms)),
-        );
-        store.has_dirty.store(true, Ordering::Release);
+        let store = self.query_store_handle(db_name);
+        store.record_fast(sql, elapsed_us, now_epoch_ms);
     }
 
     pub fn take_dirty_query_store_entries(
@@ -745,7 +833,7 @@ impl Instance {
             }
         };
 
-        conn.set_prepared_statement_cache_capacity(128);
+        conn.set_prepared_statement_cache_capacity(64);
 
         register_sqlite_extensions(&conn, Arc::clone(&runtime))
             .map_err(|e| SqlError::internal(format!("Failed to register SQLite extensions: {e}")))?;
@@ -929,6 +1017,8 @@ impl Instance {
         let key = name.to_ascii_lowercase();
         self.write_coordinator.close_db(name);
         self.clear_query_store(name);
+        self.db_catalog_caches.write().remove(&key);
+        self.db_schema_versions.write().remove(&key);
         self.bump_db_schema_version(name);
         let _guard = self.catalog_lock.lock();
         self.initialized_dbs.lock().remove(&key);

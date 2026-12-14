@@ -1,8 +1,8 @@
 use chrono::{Duration, NaiveDate, NaiveDateTime, NaiveTime};
-use pockettsql_engine::{RpcCall, RpcParam};
+use pockettsql_engine::{FastRpcVal, RpcCall, RpcParam};
 use pockettsql_types::{SqlDecimal, SqlError, SqlType, SqlValue, guid_from_bytes_le};
 
-use crate::login7::decode_utf16le;
+use crate::login7::{append_utf16le_into, decode_utf16le};
 
 pub fn parse_rpc(payload: &[u8]) -> Result<RpcCall, SqlError> {
     let mut pos = 0usize;
@@ -812,6 +812,441 @@ pub(crate) fn read_slice<'a>(buf: &'a [u8], pos: &mut usize, len: usize) -> Resu
     let s = &buf[*pos..*pos + len];
     *pos += len;
     Ok(s)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum FastRpcSlot {
+    Null,
+    Bit(bool),
+    Int(i64),
+    Float(f64),
+    Decimal(SqlDecimal),
+    Guid([u8; 16]),
+    Date(NaiveDate),
+    DateTime2(NaiveDateTime),
+    StrRange(usize, usize),
+    BinRange(usize, usize),
+}
+
+/// Reusable per-connection scratch arena for zero-allocation `sp_executesql` RPC decoding.
+#[derive(Debug, Default)]
+pub struct RpcFastScratch {
+    pub stmt_sql: String,
+    pub pdef_sql: String,
+    pub name_arena: String,
+    pub str_arena: String,
+    pub args: Vec<(usize, usize, FastRpcSlot)>,
+}
+
+impl RpcFastScratch {
+    pub fn with_default_cap() -> Self {
+        Self {
+            stmt_sql: String::with_capacity(512),
+            pdef_sql: String::with_capacity(256),
+            name_arena: String::with_capacity(256),
+            str_arena: String::with_capacity(512),
+            args: Vec::with_capacity(16),
+        }
+    }
+
+    pub fn shrink_if_oversized(&mut self) {
+        if self.stmt_sql.capacity() > 32 * 1024 {
+            self.stmt_sql = String::with_capacity(1024);
+        }
+        if self.pdef_sql.capacity() > 16 * 1024 {
+            self.pdef_sql = String::with_capacity(512);
+        }
+        if self.name_arena.capacity() > 16 * 1024 {
+            self.name_arena = String::with_capacity(256);
+        }
+        if self.str_arena.capacity() > 32 * 1024 {
+            self.str_arena = String::with_capacity(1024);
+        }
+        if self.args.capacity() > 64 {
+            self.args = Vec::with_capacity(16);
+        }
+    }
+}
+
+pub struct FastSpExec<'a> {
+    pub stmt_sql: &'a str,
+    pub pdef_sql: &'a str,
+    name_arena: &'a str,
+    str_arena: &'a str,
+    body: &'a [u8],
+    args: &'a [(usize, usize, FastRpcSlot)],
+}
+
+impl<'a> FastSpExec<'a> {
+    #[inline]
+    pub fn fill_args<'b>(&'b self, dst: &mut [(&'b str, FastRpcVal<'b>)]) -> usize
+    where
+        'a: 'b,
+    {
+        let n = self.args.len().min(dst.len());
+        for (i, &(ns, nl, slot)) in self.args[..n].iter().enumerate() {
+            let name = &self.name_arena[ns..ns + nl];
+            let val = match slot {
+                FastRpcSlot::Null => FastRpcVal::Null,
+                FastRpcSlot::Bit(b) => FastRpcVal::Bit(b),
+                FastRpcSlot::Int(v) => FastRpcVal::Int(v),
+                FastRpcSlot::Float(v) => FastRpcVal::Float(v),
+                FastRpcSlot::Decimal(d) => FastRpcVal::Decimal(d),
+                FastRpcSlot::Guid(g) => FastRpcVal::Guid(g),
+                FastRpcSlot::Date(d) => FastRpcVal::Date(d),
+                FastRpcSlot::DateTime2(dt) => FastRpcVal::DateTime2(dt),
+                FastRpcSlot::StrRange(s, l) => FastRpcVal::Str(&self.str_arena[s..s + l]),
+                FastRpcSlot::BinRange(s, l) => FastRpcVal::Bin(&self.body[s..s + l]),
+            };
+            dst[i] = (name, val);
+        }
+        n
+    }
+}
+
+#[inline]
+fn utf16le_eq_ascii_ci(bytes: &[u8], ascii_target: &[u8]) -> bool {
+    if bytes.len() != ascii_target.len() * 2 {
+        return false;
+    }
+    for (c, &expected) in bytes.chunks_exact(2).zip(ascii_target.iter()) {
+        if c[1] != 0 || !c[0].eq_ignore_ascii_case(&expected) {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline]
+fn skip_plp_single_or_slices(
+    buf: &[u8],
+    pos: &mut usize,
+) -> Option<Option<(usize, usize)>> {
+    let total = read_u64(buf, pos).ok()?;
+    if total == 0xFFFF_FFFF_FFFF_FFFF {
+        return Some(None);
+    }
+    // Single-chunk fast path (covers >= 99% of RPC PLP values without allocating/reassembling).
+    let chunk_len = read_u32(buf, pos).ok()? as usize;
+    if chunk_len == 0 {
+        return Some(Some((*pos, 0)));
+    }
+    if *pos + chunk_len > buf.len() {
+        return None;
+    }
+    let data_start = *pos;
+    *pos += chunk_len;
+    let next_len = read_u32(buf, pos).ok()? as usize;
+    if next_len != 0 {
+        // Multi-chunk PLP falls back to general RPC parser cleanly.
+        return None;
+    }
+    Some(Some((data_start, chunk_len)))
+}
+
+#[inline]
+fn parse_fast_scalar_param(
+    buf: &[u8],
+    pos: &mut usize,
+    wire: &TdsWireType,
+    str_arena: &mut String,
+) -> Option<FastRpcSlot> {
+    match wire.type_id {
+        0x26 => {
+            let vlen = read_u8(buf, pos).ok()?;
+            match vlen {
+                0 => Some(FastRpcSlot::Null),
+                1 => Some(FastRpcSlot::Int(read_u8(buf, pos).ok()? as i64)),
+                2 => Some(FastRpcSlot::Int(read_i16(buf, pos).ok()? as i64)),
+                4 => Some(FastRpcSlot::Int(read_i32(buf, pos).ok()? as i64)),
+                8 => Some(FastRpcSlot::Int(read_i64(buf, pos).ok()?)),
+                _ => None,
+            }
+        }
+        0x30 => Some(FastRpcSlot::Int(read_u8(buf, pos).ok()? as i64)),
+        0x32 => Some(FastRpcSlot::Bit(read_u8(buf, pos).ok()? != 0)),
+        0x34 => Some(FastRpcSlot::Int(read_i16(buf, pos).ok()? as i64)),
+        0x38 => Some(FastRpcSlot::Int(read_i32(buf, pos).ok()? as i64)),
+        0x7F => Some(FastRpcSlot::Int(read_i64(buf, pos).ok()?)),
+        0x3B => {
+            let b = read_exact::<4>(buf, pos).ok()?;
+            Some(FastRpcSlot::Float(f32::from_le_bytes(b) as f64))
+        }
+        0x3E => {
+            let b = read_exact::<8>(buf, pos).ok()?;
+            Some(FastRpcSlot::Float(f64::from_le_bytes(b)))
+        }
+        0x68 => {
+            let vlen = read_u8(buf, pos).ok()?;
+            if vlen == 0 {
+                Some(FastRpcSlot::Null)
+            } else {
+                Some(FastRpcSlot::Bit(read_u8(buf, pos).ok()? != 0))
+            }
+        }
+        0x6D => {
+            let vlen = read_u8(buf, pos).ok()?;
+            if vlen == 0 {
+                Some(FastRpcSlot::Null)
+            } else if vlen == 4 {
+                let b = read_exact::<4>(buf, pos).ok()?;
+                Some(FastRpcSlot::Float(f32::from_le_bytes(b) as f64))
+            } else {
+                let b = read_exact::<8>(buf, pos).ok()?;
+                Some(FastRpcSlot::Float(f64::from_le_bytes(b)))
+            }
+        }
+        0x6A | 0x6C => {
+            let vlen = read_u8(buf, pos).ok()?;
+            if vlen == 0 {
+                return Some(FastRpcSlot::Null);
+            }
+            let sign = read_u8(buf, pos).ok()?;
+            let mag_len = (vlen - 1) as usize;
+            if *pos + mag_len > buf.len() || mag_len > 16 {
+                return None;
+            }
+            let mut mag_bytes = [0u8; 16];
+            mag_bytes[..mag_len].copy_from_slice(&buf[*pos..*pos + mag_len]);
+            *pos += mag_len;
+            let mag = u128::from_le_bytes(mag_bytes) as i128;
+            let signed = if sign == 0 { -mag } else { mag };
+            let dec = SqlDecimal::new(signed, wire.scale).ok()?;
+            Some(FastRpcSlot::Decimal(dec))
+        }
+        0x24 => {
+            let vlen = read_u8(buf, pos).ok()?;
+            if vlen == 0 {
+                return Some(FastRpcSlot::Null);
+            }
+            let b = read_exact::<16>(buf, pos).ok()?;
+            Some(FastRpcSlot::Guid(guid_from_bytes_le(b)))
+        }
+        0xE7 | 0xEF => {
+            let slice = if wire.is_plp {
+                match skip_plp_single_or_slices(buf, pos)? {
+                    None => return Some(FastRpcSlot::Null),
+                    Some((s, l)) => &buf[s..s + l],
+                }
+            } else {
+                let len = read_u16(buf, pos).ok()?;
+                if len == 0xFFFF {
+                    return Some(FastRpcSlot::Null);
+                }
+                read_slice(buf, pos, len as usize).ok()?
+            };
+            let start = str_arena.len();
+            append_utf16le_into(slice, str_arena);
+            Some(FastRpcSlot::StrRange(start, str_arena.len() - start))
+        }
+        0xA7 | 0xAF => {
+            let slice = if wire.is_plp {
+                match skip_plp_single_or_slices(buf, pos)? {
+                    None => return Some(FastRpcSlot::Null),
+                    Some((s, l)) => &buf[s..s + l],
+                }
+            } else {
+                let len = read_u16(buf, pos).ok()?;
+                if len == 0xFFFF {
+                    return Some(FastRpcSlot::Null);
+                }
+                read_slice(buf, pos, len as usize).ok()?
+            };
+            let start = str_arena.len();
+            if let Ok(utf8) = std::str::from_utf8(slice) {
+                str_arena.push_str(utf8);
+            } else {
+                return None;
+            }
+            Some(FastRpcSlot::StrRange(start, str_arena.len() - start))
+        }
+        0xA5 | 0xAD => {
+            if wire.is_plp {
+                match skip_plp_single_or_slices(buf, pos)? {
+                    None => Some(FastRpcSlot::Null),
+                    Some((s, l)) => Some(FastRpcSlot::BinRange(s, l)),
+                }
+            } else {
+                let len = read_u16(buf, pos).ok()?;
+                if len == 0xFFFF {
+                    return Some(FastRpcSlot::Null);
+                }
+                let start = *pos;
+                let _ = read_slice(buf, pos, len as usize).ok()?;
+                Some(FastRpcSlot::BinRange(start, len as usize))
+            }
+        }
+        0x28 => {
+            let vlen = read_u8(buf, pos).ok()?;
+            if vlen == 0 {
+                return Some(FastRpcSlot::Null);
+            }
+            let b = read_slice(buf, pos, 3).ok()?;
+            let mut dbytes = [0u8; 4];
+            dbytes[..3].copy_from_slice(b);
+            let days = u32::from_le_bytes(dbytes) as i64;
+            let epoch = NaiveDate::from_ymd_opt(1, 1, 1)?;
+            let d = epoch + Duration::days(days);
+            Some(FastRpcSlot::Date(d))
+        }
+        0x2A => {
+            let vlen = read_u8(buf, pos).ok()?;
+            if vlen == 0 {
+                return Some(FastRpcSlot::Null);
+            }
+            let time_bytes_len = vlen.saturating_sub(3) as usize;
+            let tslice = read_slice(buf, pos, time_bytes_len).ok()?;
+            let dslice = read_slice(buf, pos, 3).ok()?;
+            let mut tbytes = [0u8; 8];
+            tbytes[..time_bytes_len.min(8)].copy_from_slice(&tslice[..time_bytes_len.min(8)]);
+            let raw_ticks = u64::from_le_bytes(tbytes);
+            let scale_div = 10_u64.pow((7_u8.saturating_sub(wire.scale)) as u32);
+            let ticks_100ns = raw_ticks * scale_div;
+            let secs = (ticks_100ns / 10_000_000) as u32;
+            let nanos = ((ticks_100ns % 10_000_000) * 100) as u32;
+            let mut dbytes = [0u8; 4];
+            dbytes[..3].copy_from_slice(dslice);
+            let days = u32::from_le_bytes(dbytes) as i64;
+            let epoch = NaiveDate::from_ymd_opt(1, 1, 1)?;
+            let d = epoch + Duration::days(days);
+            let t = NaiveTime::from_num_seconds_from_midnight_opt(secs, nanos)?;
+            Some(FastRpcSlot::DateTime2(NaiveDateTime::new(d, t)))
+        }
+        _ => None,
+    }
+}
+
+/// Zero-allocation fast decoder for `sp_executesql` RPC requests (`ProcID 10` or named).
+/// Falls back (`None`) for OUTPUT parameters, TVPs, Always Encrypted params, multi-chunk PLPs,
+/// >32 bound args, or exotic types.
+pub fn try_parse_sp_executesql_fast<'a>(
+    payload: &'a [u8],
+    scratch: &'a mut RpcFastScratch,
+) -> Option<FastSpExec<'a>> {
+    if payload.len() < 6 {
+        return None;
+    }
+    let mut pos = 0usize;
+    let name_len = u16::from_le_bytes([payload[0], payload[1]]);
+    pos += 2;
+    if name_len == 0xFFFF {
+        if pos + 2 > payload.len() {
+            return None;
+        }
+        let pid = u16::from_le_bytes([payload[pos], payload[pos + 1]]);
+        pos += 2;
+        if pid != 10 {
+            return None;
+        }
+    } else {
+        let byte_len = (name_len as usize) * 2;
+        if pos + byte_len > payload.len() {
+            return None;
+        }
+        let pname = &payload[pos..pos + byte_len];
+        pos += byte_len;
+        if !utf16le_eq_ascii_ci(pname, b"sp_executesql")
+            && !utf16le_eq_ascii_ci(pname, b"dbo.sp_executesql")
+        {
+            return None;
+        }
+    }
+
+    if pos + 2 > payload.len() {
+        return None;
+    }
+    pos += 2; // OptionFlags
+
+    scratch.stmt_sql.clear();
+    scratch.pdef_sql.clear();
+    scratch.name_arena.clear();
+    scratch.str_arena.clear();
+    scratch.args.clear();
+
+    let mut param_ordinal = 0usize;
+    while pos < payload.len() {
+        let pname_len = payload[pos] as usize;
+        pos += 1;
+        let pname_bytes = pname_len * 2;
+        if pos + pname_bytes + 1 > payload.len() {
+            break;
+        }
+        let name_start = scratch.name_arena.len();
+        if pname_len > 0 {
+            append_utf16le_into(&payload[pos..pos + pname_bytes], &mut scratch.name_arena);
+        }
+        let name_str_len = scratch.name_arena.len() - name_start;
+        pos += pname_bytes;
+
+        let status_flags = payload[pos];
+        pos += 1;
+        // OUTPUT or encrypted parameters fall back to general parse_rpc
+        if (status_flags & 0x09) != 0 {
+            return None;
+        }
+        if payload.get(pos) == Some(&0xF3) {
+            return None;
+        }
+
+        let wire = parse_tds_type_info(payload, &mut pos).ok()?;
+
+        if param_ordinal == 0 {
+            // @stmt
+            if !matches!(wire.type_id, 0xE7 | 0xEF | 0xA7 | 0xAF) {
+                return None;
+            }
+            match parse_fast_scalar_param(payload, &mut pos, &wire, &mut scratch.stmt_sql)? {
+                FastRpcSlot::StrRange(_, _) => {}
+                _ => return None,
+            }
+            if name_str_len > 0 {
+                let p0 = &scratch.name_arena[name_start..name_start + name_str_len];
+                if !p0.trim_start_matches('@').eq_ignore_ascii_case("stmt") {
+                    return None;
+                }
+            }
+            scratch.name_arena.truncate(name_start);
+        } else if param_ordinal == 1 {
+            // @params (optional declaration string)
+            if name_str_len > 0 {
+                let p1 = &scratch.name_arena[name_start..name_start + name_str_len];
+                if !p1.trim_start_matches('@').eq_ignore_ascii_case("params") {
+                    // Single non-declared named param directly at index 1? Fall back cleanly.
+                    return None;
+                }
+            }
+            scratch.name_arena.truncate(name_start);
+            if matches!(wire.type_id, 0xE7 | 0xEF | 0xA7 | 0xAF) {
+                match parse_fast_scalar_param(payload, &mut pos, &wire, &mut scratch.pdef_sql)? {
+                    FastRpcSlot::StrRange(_, _) | FastRpcSlot::Null => {}
+                    _ => return None,
+                }
+            } else {
+                return None;
+            }
+        } else {
+            if scratch.args.len() >= 32 {
+                return None;
+            }
+            let slot = parse_fast_scalar_param(payload, &mut pos, &wire, &mut scratch.str_arena)?;
+            scratch.args.push((name_start, name_str_len, slot));
+        }
+
+        param_ordinal += 1;
+    }
+
+    if param_ordinal == 0 || scratch.stmt_sql.is_empty() {
+        return None;
+    }
+
+    Some(FastSpExec {
+        stmt_sql: &scratch.stmt_sql,
+        pdef_sql: &scratch.pdef_sql,
+        name_arena: &scratch.name_arena,
+        str_arena: &scratch.str_arena,
+        body: payload,
+        args: &scratch.args,
+    })
 }
 
 #[cfg(test)]

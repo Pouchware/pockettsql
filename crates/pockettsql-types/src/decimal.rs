@@ -71,14 +71,16 @@ impl SqlDecimal {
         }
 
         let scale = frac_part.len() as u8;
-        let combined = format!("{int_part}{frac_part}");
-        let mag: i128 = if combined.is_empty() {
-            0
-        } else {
-            combined
-                .parse::<i128>()
-                .map_err(|_| SqlError::arithmetic_overflow(format!("Decimal overflow: {input}")))?
-        };
+        let mut mag: i128 = 0;
+        for &b in int_part.as_bytes().iter().chain(frac_part.as_bytes()) {
+            let d = (b - b'0') as i128;
+            mag = mag
+                .checked_mul(10)
+                .and_then(|v| v.checked_add(d))
+                .ok_or_else(|| {
+                    SqlError::arithmetic_overflow(format!("Decimal overflow: {input}"))
+                })?;
+        }
         let unscaled = if neg { -mag } else { mag };
         Ok(Self { unscaled, scale })
     }

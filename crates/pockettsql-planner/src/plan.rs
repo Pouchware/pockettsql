@@ -5480,6 +5480,17 @@ fn build_plan_internal(
     Some((best_plan, rels))
 }
 
+pub fn will_intercept_select(
+    sel: &SelectStmt,
+    conn: &Connection,
+    vars: &dyn SessionVarsView,
+    cfg: PlannerConfig,
+) -> bool {
+    let rw = rewrite_select(sel);
+    let eff = rw.as_ref().unwrap_or(sel);
+    build_plan_internal(eff, conn, vars, &cfg).is_some()
+}
+
 pub fn explain_select_plan(
     sel: &SelectStmt,
     conn: &Connection,

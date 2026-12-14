@@ -67,16 +67,16 @@ enum RawToken {
     #[regex(r"/\*", skip_block_comment)]
     BlockComment,
 
-    #[regex(r"[Nn]'([^']|'')*'")]
+    #[regex(r"[Nn]'", lex_single_quoted)]
     NString,
 
-    #[regex(r"'([^']|'')*'")]
+    #[token("'", lex_single_quoted)]
     String,
 
-    #[regex(r"\[([^\]]|\]\])*\]")]
+    #[token("[", lex_bracket_ident)]
     BracketIdent,
 
-    #[regex(r#""([^"]|"")*""#)]
+    #[token("\"", lex_double_quoted)]
     QuotedIdent,
 
     #[regex(r"@@[\p{L}_][\p{L}0-9_]*")]
@@ -94,7 +94,7 @@ enum RawToken {
     #[regex(r"\$[\p{L}_][\p{L}0-9_]*")]
     DollarIdent,
 
-    #[regex(r"0[xX][0-9a-fA-F]*")]
+    #[regex(r"0[xX]", lex_hex)]
     Hex,
 
     #[regex(r"[0-9]+\.[0-9]+([eE][+-]?[0-9]+)?")]
@@ -191,6 +191,51 @@ fn skip_block_comment(lex: &mut logos::Lexer<RawToken>) -> logos::Skip {
     }
     lex.bump(bytes.len());
     logos::Skip
+}
+
+/// Scans `'...'`, `N'...'`, `[...]`, or `"..."` iteratively in O(1) stack space so
+/// arbitrarily large string/identifier literals never overflow debug stacks.
+#[inline]
+fn lex_delimited(lex: &mut logos::Lexer<RawToken>, delim: u8) -> bool {
+    let bytes = lex.remainder().as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == delim {
+            if i + 1 < bytes.len() && bytes[i + 1] == delim {
+                i += 2;
+                continue;
+            }
+            lex.bump(i + 1);
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[inline]
+fn lex_single_quoted(lex: &mut logos::Lexer<RawToken>) -> bool {
+    lex_delimited(lex, b'\'')
+}
+
+#[inline]
+fn lex_bracket_ident(lex: &mut logos::Lexer<RawToken>) -> bool {
+    lex_delimited(lex, b']')
+}
+
+#[inline]
+fn lex_double_quoted(lex: &mut logos::Lexer<RawToken>) -> bool {
+    lex_delimited(lex, b'"')
+}
+
+#[inline]
+fn lex_hex(lex: &mut logos::Lexer<RawToken>) {
+    let bytes = lex.remainder().as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
+        i += 1;
+    }
+    lex.bump(i);
 }
 
 pub fn tokenize(input: &str) -> Result<Vec<Token>, SqlError> {

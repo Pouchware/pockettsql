@@ -6,8 +6,8 @@ pub mod security;
 pub mod session;
 pub mod sys_procs;
 
-pub use engine::{Engine, EngineMetrics};
-pub use rpc::{RpcCall, RpcParam};
+pub use engine::{CompiledSelectPlan, Engine, EngineMetrics};
+pub use rpc::{CompiledRowSink, FastCellRef, FastRpcVal, RpcCall, RpcParam};
 pub use session::Session;
 
 #[cfg(test)]

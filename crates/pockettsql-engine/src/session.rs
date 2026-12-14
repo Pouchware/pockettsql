@@ -4,27 +4,28 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use pockettsql_binder::{
-    EmptySessionVars, SessionVarsView, bind_delete, bind_insert, bind_insert_with_identity,
-    bind_select, bind_update,
-    build_temp_table_ddl, describe_undeclared_parameters, execute_alter_table, execute_create_index,
+    BoundParamOrigin, EmptySessionVars, SessionVarsView, bind_delete, bind_insert,
+    bind_insert_with_identity, bind_select, bind_update, build_temp_table_ddl,
+    describe_undeclared_parameters, execute_alter_table, execute_create_index,
     execute_create_index_on_meta, execute_create_schema, execute_create_statistics,
     execute_create_table, execute_drop_index, execute_drop_index_on_meta, execute_drop_statistics,
-    execute_drop_table, sql_value_to_sqlite_param, sqlite_ident,
-    sqlite_table_ref, sqlite_value_to_sql_value,
+    execute_drop_table, sql_value_to_sqlite_param, sqlite_ident, sqlite_table_ref,
+    sqlite_value_to_sql_value,
 };
 use pockettsql_catalog::{
-    ColumnCatalogMeta, Instance, IsolationLevel, LockKey, LockMode, LockOwner, ModuleMeta,
-    ParamCatalogMeta, SecurityPolicyMeta, SequenceState, SessionRuntimeInfo, TableMeta,
-    TemporalMeta, TriggerMeta, create_fulltext_catalog, create_fulltext_index_meta, create_synonym,
-    create_table_type, drop_fulltext_catalog, drop_fulltext_index_meta, drop_module, drop_synonym,
-    drop_table_type, drop_trigger, find_active_rls_policies, find_fulltext_index, find_module,
-    find_synonym, find_table, find_table_type, find_temporal_meta, find_triggers_for_table,
-    upsert_module, upsert_module_parameters, upsert_trigger,
+    ColumnCatalogMeta, DbCatalogCache, DbQueryStore, Instance, IsolationLevel, LockKey, LockMode,
+    LockOwner, ModuleMeta, ParamCatalogMeta, SecurityPolicyMeta, SequenceState, SessionRuntimeInfo,
+    TableMeta, TemporalMeta, TriggerMeta, create_fulltext_catalog, create_fulltext_index_meta,
+    create_synonym, create_table_type, drop_fulltext_catalog, drop_fulltext_index_meta,
+    drop_module, drop_synonym, drop_table_type, drop_trigger, find_active_rls_policies,
+    find_fulltext_index, find_module, find_synonym, find_table, find_table_type,
+    find_temporal_meta, find_triggers_for_table, upsert_module, upsert_module_parameters,
+    upsert_trigger,
 };
 use pockettsql_parser::{
     AssignOp, ColumnDef, CreateTableStmt, DeleteStmt, ExecStmt, Expr, ForJsonSpec, ForXmlMode,
     ForXmlSpec, FunctionKind, InsertStmt, ObjectName, ProcParam, QuerySpec, SelectItem, SelectStmt,
-    SetExpr, Stmt, TableConstraint, TableFactor, TriggerEvent, UpdateStmt, VarDecl, parse_batch,
+    SetExpr, Stmt, TableConstraint, TableFactor, TriggerEvent, UpdateStmt, parse_batch,
     parse_batches,
 };
 use pockettsql_types::{
@@ -34,10 +35,11 @@ use parking_lot::RwLock;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::engine::{
-    EngineMetrics, ParseCache, ParsedBatchEntry, SharedParseCache, build_parsed_batch_entry,
-    stmt_is_ddl_like,
+    CachedVarDecl, CompiledParamSlot, CompiledSelectPlan, EngineMetrics, ParseCache,
+    ParsedBatchEntry, SharedParseCache, SharedPdefCache, SharedPlanCache,
+    build_parsed_batch_entry, hash_plan_key, stmt_is_ddl_like,
 };
-use crate::rpc::{RpcCall, RpcParam};
+use crate::rpc::{CompiledRowSink, FastCellRef, FastRpcVal, RpcCall, RpcParam};
 
 #[derive(Debug, Clone)]
 struct CursorState {
@@ -91,46 +93,23 @@ pub(crate) fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
     h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
 }
 
-#[derive(Debug, Default)]
-struct SessionCatalogCache {
-    schema_ver: u64,
-    database_id: Option<u32>,
-    synonyms: HashMap<(String, String), Option<String>>,
-    tables: HashMap<(String, String), Option<TableMeta>>,
-    modules: HashMap<(String, String, Option<String>), Option<ModuleMeta>>,
-    rls_policies: HashMap<i64, Vec<SecurityPolicyMeta>>,
-    crypto_maps: HashMap<i64, HashMap<String, ColumnCryptoMeta>>,
-    temporal_metas: HashMap<i64, Option<TemporalMeta>>,
-    triggers: HashMap<i64, Vec<TriggerMeta>>,
-    has_any_mstvf: Option<bool>,
+#[inline]
+fn hash_str_fnv64(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.as_bytes() {
+        h = (h ^ (*b as u64)).wrapping_mul(0x1000_0000_01b3);
+    }
+    h
 }
 
-impl SessionCatalogCache {
-    #[inline]
-    fn sync_ver(&mut self, ver: u64) {
-        if self.schema_ver != ver {
-            self.clear(ver);
-        }
-    }
-
-    fn clear(&mut self, ver: u64) {
-        self.schema_ver = ver;
-        self.database_id = None;
-        self.synonyms.clear();
-        self.tables.clear();
-        self.modules.clear();
-        self.rls_policies.clear();
-        self.crypto_maps.clear();
-        self.temporal_metas.clear();
-        self.triggers.clear();
-        self.has_any_mstvf = None;
-    }
-}
+type LocalParseCache = RefCell<(u64, Vec<(u64, Arc<str>, ParsedBatchEntry)>)>;
+type LocalPlanL1Entry = (u64, u64, Arc<str>, Arc<str>, Arc<str>, Arc<CompiledSelectPlan>);
 
 pub struct Session {
     pub session_id: u64,
     pub(crate) instance: Arc<Instance>,
     pub(crate) runtime: Arc<RwLock<SessionRuntimeInfo>>,
+    fast_stmts: FastStmtCache,
     pub(crate) conn: Connection,
     pub(crate) vars: HashMap<String, (SqlType, SqlValue)>,
     pub(crate) rowcount: i32,
@@ -164,11 +143,17 @@ pub struct Session {
     user_stack: Vec<String>,
     metrics: Arc<EngineMetrics>,
     parse_cache: ParseCache,
-    local_parse_cache: RefCell<(u64, HashMap<String, ParsedBatchEntry>)>,
-    pdef_cache: HashMap<String, Arc<Vec<VarDecl>>>,
+    local_parse_cache: LocalParseCache,
+    pdef_cache: Arc<SharedPdefCache>,
+    plan_cache: Arc<SharedPlanCache>,
+    local_plan_l1: Vec<LocalPlanL1Entry>,
     db_schema_ver: Arc<AtomicU64>,
     tx_had_ddl: bool,
-    catalog_cache: RefCell<SessionCatalogCache>,
+    catalog_cache: Arc<DbCatalogCache>,
+    current_db_cached: String,
+    current_db_lower: String,
+    query_store: Arc<DbQueryStore>,
+    param_scratch: Vec<rusqlite::types::Value>,
     current_dml_verb: &'static str,
     current_dml_target_oid: Option<i64>,
     isolation_level: IsolationLevel,
@@ -226,6 +211,168 @@ enum StagedTxOp {
     Savepoint(String),
 }
 
+const MAX_FAST_STMTS: usize = 32;
+
+struct FastStmtEntry {
+    plan: Arc<CompiledSelectPlan>,
+    schema_ver: u64,
+    stmt: *mut rusqlite::ffi::sqlite3_stmt,
+}
+
+struct FastStmtCache {
+    entries: Vec<FastStmtEntry>,
+}
+
+// SAFETY: Owned exclusively by a single `!Sync` `Session` (same guarantee as `rusqlite::StatementCache`).
+unsafe impl Send for FastStmtCache {}
+
+impl FastStmtCache {
+    fn new() -> Self {
+        Self {
+            entries: Vec::with_capacity(8),
+        }
+    }
+
+    fn clear(&mut self) {
+        for entry in self.entries.drain(..) {
+            if !entry.stmt.is_null() {
+                unsafe {
+                    rusqlite::ffi::sqlite3_finalize(entry.stmt);
+                }
+            }
+        }
+    }
+
+    fn get_or_prepare(
+        &mut self,
+        conn: &Connection,
+        plan: &Arc<CompiledSelectPlan>,
+        schema_ver: u64,
+    ) -> Result<*mut rusqlite::ffi::sqlite3_stmt, rusqlite::Error> {
+        for entry in &self.entries {
+            if entry.schema_ver == schema_ver && Arc::ptr_eq(&entry.plan, plan) {
+                return Ok(entry.stmt);
+            }
+        }
+        // Evict stale-schema entries first if schema version bumped, else FIFO at capacity.
+        let mut idx = 0;
+        while idx < self.entries.len() {
+            if self.entries[idx].schema_ver != schema_ver {
+                let old = self.entries.swap_remove(idx);
+                if !old.stmt.is_null() {
+                    unsafe {
+                        rusqlite::ffi::sqlite3_finalize(old.stmt);
+                    }
+                }
+            } else {
+                idx += 1;
+            }
+        }
+        if self.entries.len() >= MAX_FAST_STMTS {
+            let evicted = self.entries.remove(0);
+            if !evicted.stmt.is_null() {
+                unsafe {
+                    rusqlite::ffi::sqlite3_finalize(evicted.stmt);
+                }
+            }
+        }
+        let sql = &plan.sqlite_sql;
+        let sql_len = i32::try_from(sql.len()).unwrap_or(i32::MAX);
+        let mut raw_stmt: *mut rusqlite::ffi::sqlite3_stmt = std::ptr::null_mut();
+        let rc = unsafe {
+            rusqlite::ffi::sqlite3_prepare_v3(
+                conn.handle(),
+                sql.as_ptr().cast::<std::ffi::c_char>(),
+                sql_len,
+                rusqlite::ffi::SQLITE_PREPARE_PERSISTENT,
+                &mut raw_stmt,
+                std::ptr::null_mut(),
+            )
+        };
+        if rc != rusqlite::ffi::SQLITE_OK || raw_stmt.is_null() {
+            if !raw_stmt.is_null() {
+                unsafe {
+                    rusqlite::ffi::sqlite3_finalize(raw_stmt);
+                }
+            }
+            return Err(raw_sqlite_error(conn, rc));
+        }
+        self.entries.push(FastStmtEntry {
+            plan: Arc::clone(plan),
+            schema_ver,
+            stmt: raw_stmt,
+        });
+        Ok(raw_stmt)
+    }
+}
+
+impl Drop for FastStmtCache {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+struct FastStmtGuard(*mut rusqlite::ffi::sqlite3_stmt);
+
+impl Drop for FastStmtGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                rusqlite::ffi::sqlite3_reset(self.0);
+                rusqlite::ffi::sqlite3_clear_bindings(self.0);
+            }
+        }
+    }
+}
+
+fn raw_sqlite_error(conn: &Connection, rc: std::ffi::c_int) -> rusqlite::Error {
+    let msg = unsafe {
+        let p = rusqlite::ffi::sqlite3_errmsg(conn.handle());
+        if p.is_null() {
+            None
+        } else {
+            Some(std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned())
+        }
+    };
+    rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rc), msg)
+}
+
+#[inline]
+unsafe fn raw_col_value_ref<'a>(
+    raw_stmt: *mut rusqlite::ffi::sqlite3_stmt,
+    col_idx: std::ffi::c_int,
+) -> rusqlite::types::ValueRef<'a> {
+    use rusqlite::ffi;
+    use rusqlite::types::ValueRef;
+
+    match unsafe { ffi::sqlite3_column_type(raw_stmt, col_idx) } {
+        ffi::SQLITE_NULL => ValueRef::Null,
+        ffi::SQLITE_INTEGER => {
+            ValueRef::Integer(unsafe { ffi::sqlite3_column_int64(raw_stmt, col_idx) })
+        }
+        ffi::SQLITE_FLOAT => ValueRef::Real(unsafe { ffi::sqlite3_column_double(raw_stmt, col_idx) }),
+        ffi::SQLITE_TEXT => unsafe {
+            let ptr = ffi::sqlite3_column_text(raw_stmt, col_idx);
+            let len = ffi::sqlite3_column_bytes(raw_stmt, col_idx);
+            if ptr.is_null() || len <= 0 {
+                ValueRef::Text(&[])
+            } else {
+                ValueRef::Text(std::slice::from_raw_parts(ptr.cast::<u8>(), len as usize))
+            }
+        },
+        ffi::SQLITE_BLOB => unsafe {
+            let ptr = ffi::sqlite3_column_blob(raw_stmt, col_idx);
+            let len = ffi::sqlite3_column_bytes(raw_stmt, col_idx);
+            if ptr.is_null() || len <= 0 {
+                ValueRef::Blob(&[])
+            } else {
+                ValueRef::Blob(std::slice::from_raw_parts(ptr.cast::<u8>(), len as usize))
+            }
+        },
+        _ => ValueRef::Null,
+    }
+}
+
 impl Session {
     pub fn new(
         instance: Arc<Instance>,
@@ -240,9 +387,12 @@ impl Session {
             login_name,
             Arc::new(EngineMetrics::default()),
             Arc::new(SharedParseCache::default()),
+            Arc::new(SharedPdefCache::default()),
+            Arc::new(SharedPlanCache::default()),
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn new_with_shared(
         instance: Arc<Instance>,
         session_id: u64,
@@ -250,8 +400,20 @@ impl Session {
         login_name: &str,
         metrics: Arc<EngineMetrics>,
         parse_cache: ParseCache,
+        pdef_cache: Arc<SharedPdefCache>,
+        plan_cache: Arc<SharedPlanCache>,
     ) -> Result<Self, SqlError> {
-        Self::new_with_shared_inner(instance, session_id, db_name, login_name, metrics, parse_cache, false)
+        Self::new_with_shared_inner(
+            instance,
+            session_id,
+            db_name,
+            login_name,
+            metrics,
+            parse_cache,
+            pdef_cache,
+            plan_cache,
+            false,
+        )
     }
 
     pub fn new_replay_session(
@@ -260,11 +422,22 @@ impl Session {
         metrics: Arc<EngineMetrics>,
         parse_cache: ParseCache,
     ) -> Result<Self, SqlError> {
-        let mut s = Self::new_with_shared_inner(instance, 0, db_name, "sa", metrics, parse_cache, true)?;
+        let mut s = Self::new_with_shared_inner(
+            instance,
+            0,
+            db_name,
+            "sa",
+            metrics,
+            parse_cache,
+            Arc::new(SharedPdefCache::default()),
+            Arc::new(SharedPlanCache::default()),
+            true,
+        )?;
         s.set_replay_mode(true);
         Ok(s)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new_with_shared_inner(
         instance: Arc<Instance>,
         session_id: u64,
@@ -272,6 +445,8 @@ impl Session {
         login_name: &str,
         metrics: Arc<EngineMetrics>,
         parse_cache: ParseCache,
+        pdef_cache: Arc<SharedPdefCache>,
+        plan_cache: Arc<SharedPlanCache>,
         bypass_restoring: bool,
     ) -> Result<Self, SqlError> {
         let initial_db = if db_name.trim().is_empty() {
@@ -299,12 +474,16 @@ impl Session {
             .unwrap_or_else(|_| instance.sql_version().default_compat_level());
         runtime.write().compat_level = db_compat;
         let db_schema_ver = instance.db_schema_version_handle(&canonical);
-        let init_ver = db_schema_ver.load(Ordering::Acquire);
+        let catalog_cache = instance.db_catalog_cache(&canonical);
+        let query_store = instance.query_store_handle(&canonical);
+        let current_db_cached = canonical.clone();
+        let current_db_lower = canonical.to_ascii_lowercase();
         let synced_db_catalog_ver = instance.db_catalog_version();
         let sess = Self {
             session_id,
             instance,
             runtime,
+            fast_stmts: FastStmtCache::new(),
             conn,
             vars: HashMap::new(),
             rowcount: 0,
@@ -338,14 +517,17 @@ impl Session {
             user_stack: Vec::new(),
             metrics,
             parse_cache,
-            local_parse_cache: RefCell::new((0, HashMap::new())),
-            pdef_cache: HashMap::new(),
+            local_parse_cache: RefCell::new((0, Vec::with_capacity(16))),
+            pdef_cache,
+            plan_cache,
+            local_plan_l1: Vec::with_capacity(8),
             db_schema_ver,
             tx_had_ddl: false,
-            catalog_cache: RefCell::new(SessionCatalogCache {
-                schema_ver: init_ver,
-                ..Default::default()
-            }),
+            catalog_cache,
+            current_db_cached,
+            current_db_lower,
+            query_store,
+            param_scratch: Vec::with_capacity(16),
             current_dml_verb: "INSERT",
             current_dml_target_oid: None,
             isolation_level: IsolationLevel::ReadCommitted,
@@ -399,22 +581,27 @@ impl Session {
     fn parse_cached(&self, sql: &str) -> Result<ParsedBatchEntry, SqlError> {
         if sql.len() <= 8192 {
             let epoch = self.parse_cache.epoch();
+            let h = hash_str_fnv64(sql);
             {
                 let mut l1 = self.local_parse_cache.borrow_mut();
                 if l1.0 != epoch {
                     l1.0 = epoch;
                     l1.1.clear();
-                } else if let Some(cached) = l1.1.get(sql) {
+                } else if let Some((_, _, cached)) = l1
+                    .1
+                    .iter()
+                    .find(|(eh, ek, _)| *eh == h && &**ek == sql)
+                {
                     return Ok(cached.clone());
                 }
             }
-            if let Some(cached) = self.parse_cache.get(sql) {
+            if let Some((k_arc, cached)) = self.parse_cache.get_keyed(sql) {
                 let mut l1 = self.local_parse_cache.borrow_mut();
                 if l1.0 == epoch {
-                    if l1.1.len() >= 256 {
-                        l1.1.clear();
+                    if l1.1.len() >= 16 {
+                        l1.1.remove(0);
                     }
-                    l1.1.insert(sql.to_string(), cached.clone());
+                    l1.1.push((h, k_arc, cached.clone()));
                 }
                 return Ok(cached);
             }
@@ -423,16 +610,17 @@ impl Session {
         let entry = build_parsed_batch_entry(parsed);
         if sql.len() <= 8192 {
             let epoch = self.parse_cache.epoch();
-            self.parse_cache.insert(sql.to_string(), entry.clone());
+            let h = hash_str_fnv64(sql);
+            let k_arc = self.parse_cache.insert(sql, entry.clone());
             let mut l1 = self.local_parse_cache.borrow_mut();
             if l1.0 != epoch {
                 l1.0 = epoch;
                 l1.1.clear();
             }
-            if l1.1.len() >= 256 {
-                l1.1.clear();
+            if l1.1.len() >= 16 {
+                l1.1.remove(0);
             }
-            l1.1.insert(sql.to_string(), entry.clone());
+            l1.1.push((h, k_arc, entry.clone()));
         }
         Ok(entry)
     }
@@ -445,18 +633,18 @@ impl Session {
     }
 
     fn invalidate_db_schema(&mut self) {
+        self.fast_stmts.clear();
         self.conn.flush_prepared_statement_cache();
         self.pdef_cache.clear();
         self.local_parse_cache.borrow_mut().1.clear();
+        self.local_plan_l1.clear();
         if self.trancount == 0 {
-            let cur_db = self.current_db();
+            let cur_db = self.current_db_cached.clone();
             self.instance.bump_db_schema_version(&cur_db);
             let new_ver = self.db_schema_ver.load(Ordering::Acquire);
-            self.catalog_cache.borrow_mut().clear(new_ver);
+            self.catalog_cache.clear(new_ver);
         } else {
             self.tx_had_ddl = true;
-            let cur_ver = self.db_schema_ver.load(Ordering::Acquire);
-            self.catalog_cache.borrow_mut().clear(cur_ver);
         }
     }
 
@@ -581,14 +769,27 @@ impl Session {
         let ver = handle.load(Ordering::Acquire);
         self.db_schema_ver = handle;
         self.tx_had_ddl = false;
-        self.catalog_cache.borrow_mut().clear(ver);
+        self.current_db_cached = db_name.to_string();
+        self.current_db_lower = db_name.to_ascii_lowercase();
+        self.catalog_cache = self.instance.db_catalog_cache(db_name);
+        self.catalog_cache.sync_ver(ver);
+        self.query_store = self.instance.query_store_handle(db_name);
+        self.local_plan_l1.clear();
         self.synced_db_catalog_ver = self.instance.db_catalog_version();
+    }
+
+    pub fn shrink_idle_memory(&mut self) {
+        self.fast_stmts.clear();
+        let _ = self.conn.execute_batch("PRAGMA shrink_memory;");
+        if self.param_scratch.capacity() > 64 {
+            self.param_scratch = Vec::with_capacity(16);
+        }
     }
 
     fn maybe_sync_db_cache(&mut self) {
         let cur = self.instance.db_catalog_version();
         if self.synced_db_catalog_ver != cur && self.trancount == 0 && !self.tx_sqlite_active {
-            let db = self.current_db();
+            let db = self.current_db_cached.clone();
             if let Ok(ver) = self.instance.sync_db_cache_if_stale(&db, &self.conn) {
                 self.synced_db_catalog_ver = ver;
             }
@@ -603,7 +804,7 @@ impl Session {
     #[inline]
     pub fn can_reset_connection_inline(&self, skip_tran: bool) -> bool {
         self.temp_tables.is_empty()
-            && (skip_tran || self.current_db().eq_ignore_ascii_case(&self.initial_db))
+            && (skip_tran || self.current_db_cached.eq_ignore_ascii_case(&self.initial_db))
     }
 
     #[inline]
@@ -616,23 +817,320 @@ impl Session {
             .unwrap_or(false)
     }
 
-    fn find_table_cached(&self, schema: &str, name: &str) -> Result<Option<TableMeta>, SqlError> {
+    fn parse_pdef_shared(&self, pdef_trimmed: &str) -> Result<Arc<[CachedVarDecl]>, SqlError> {
+        if let Some(cached) = self.pdef_cache.get(pdef_trimmed) {
+            return Ok(cached);
+        }
+        let decl_sql = format!("DECLARE {pdef_trimmed}");
+        let decl_batch = parse_batch(&decl_sql)?;
+        let vec_decls: Vec<CachedVarDecl> = if let Some(Stmt::Declare(d)) = decl_batch.statements.first() {
+            d.iter()
+                .map(|vd| CachedVarDecl {
+                    orig_name: Box::from(vd.name.as_str()),
+                    name_lower: Box::from(vd.name.to_ascii_lowercase().as_str()),
+                    sql_type: vd.sql_type.clone(),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let arc: Arc<[CachedVarDecl]> = Arc::from(vec_decls);
+        if pdef_trimmed.len() <= 2048 {
+            self.pdef_cache.insert(pdef_trimmed, Arc::clone(&arc));
+        }
+        Ok(arc)
+    }
+
+    /// Zero-allocation fast-path execution for steady-state cached `SELECT` batches and
+    /// parameterized `sp_executesql` RPCs. Returns `Ok(None)` when the statement requires the
+    /// general execution pipeline (multi-statement, DML, non-default SET flags, CBO planner,
+    /// triggers/RLS/DDM/AE, or sink abort on large streaming payloads).
+    pub fn execute_compiled_select_streaming<S: CompiledRowSink>(
+        &mut self,
+        sql: &str,
+        pdef: &str,
+        rpc_args: &[(&str, FastRpcVal<'_>)],
+        client_ce: bool,
+        sink: &mut S,
+    ) -> Result<Option<u64>, SqlError> {
+        let _ = client_ce;
+        let pdef_trimmed = pdef.trim();
+        if self.fmtonly
+            || self.showplan_text
+            || self.showplan_xml
+            || self.stats_io
+            || self.stats_time
+            || self.parseonly
+            || self.implicit_transactions
+            || self.trancount != 0
+            || self.tx_had_ddl
+            || !self.tx_staged_ops.is_empty()
+            || self.has_nondefault_planner_set_options()
+            || self.isolation_level != IsolationLevel::ReadCommitted
+            || !self.user_stack.is_empty()
+            || (pdef_trimmed.is_empty() && !self.vars.is_empty())
+            || contains_ascii_ignore_case(pdef_trimmed, "out")
+            || sql.len() > 8192
+            || pdef.len() > 2048
+            || contains_ascii_ignore_case(sql, "query_store")
+            || contains_ascii_ignore_case(sql, "__sys_")
+        {
+            return Ok(None);
+        }
+
+        let started = std::time::Instant::now();
+        self.cancel_flag.store(false, Ordering::Release);
+        self.maybe_sync_db_cache();
+
         let cur_ver = self.db_schema_ver.load(Ordering::Acquire);
+        let key_hash = hash_plan_key(&self.current_db_lower, cur_ver, sql, pdef_trimmed);
+
+        let plan = if let Some((_, _, _, _, _, hit)) = self.local_plan_l1.iter().find(|e| {
+            e.0 == key_hash
+                && e.1 == cur_ver
+                && *e.2 == *self.current_db_lower
+                && &*e.3 == sql
+                && &*e.4 == pdef_trimmed
+        }) {
+            Arc::clone(hit)
+        } else if let Some((db_k, sql_k, pdef_k, hit)) =
+            self.plan_cache
+                .get(key_hash, &self.current_db_lower, cur_ver, sql, pdef_trimmed)
+        {
+            if self.local_plan_l1.len() >= 8 {
+                self.local_plan_l1.remove(0);
+            }
+            self.local_plan_l1.push((
+                key_hash,
+                cur_ver,
+                db_k,
+                sql_k,
+                pdef_k,
+                Arc::clone(&hit),
+            ));
+            hit
+        } else {
+            let entry = self.parse_cached(sql)?;
+            if entry.has_write || entry.has_ddl {
+                return Ok(None);
+            }
+            let batches = entry.batches;
+            if batches.len() != 1 || batches[0].statements.len() != 1 {
+                return Ok(None);
+            }
+            let Stmt::Select(sel) = &batches[0].statements[0] else {
+                return Ok(None);
+            };
+            if !select_is_compiled_cacheable(sel) {
+                return Ok(None);
+            }
+            if self.select_has_rls_ddm_crypto_or_temporal(sel)? {
+                return Ok(None);
+            }
+
+            let pdef_decls = if pdef_trimmed.is_empty() {
+                None
+            } else {
+                Some(self.parse_pdef_shared(pdef_trimmed)?)
+            };
+
+            let mut dummy_vars = HashMap::new();
+            if let Some(decls) = &pdef_decls {
+                dummy_vars.reserve(decls.len());
+                for (i, d) in decls.iter().enumerate() {
+                    let fv = find_fast_rpc_arg(rpc_args, &d.name_lower, Some(i));
+                    let sv = fast_rpc_val_to_sql_value(fv, &d.sql_type)?;
+                    dummy_vars.insert(d.name_lower.to_string(), (d.sql_type.clone(), sv));
+                }
+            }
+            let saved_vars = std::mem::replace(&mut self.vars, dummy_vars);
+
+            let bind_attempt = (|| -> Result<Option<Arc<CompiledSelectPlan>>, SqlError> {
+                let (sel_rw, mstvf_temps) = self.materialize_mstvfs_in_select(sel)?;
+                if sel_rw.is_some() {
+                    self.drop_mstvf_temps(&mstvf_temps);
+                    return Ok(None);
+                }
+                let planner_cfg = pockettsql_planner::PlannerConfig {
+                    parallel_db_path: self.instance.parallel_read_db_path(&self.current_db_cached),
+                    maxdop: sel.query_hints.maxdop.unwrap_or(0) as usize,
+                    trancount: 0,
+                    force_for_showplan: false,
+                    work_mem_bytes: self.metrics.work_mem_bytes.load(Ordering::Relaxed),
+                };
+                if pockettsql_planner::will_intercept_select(sel, &self.conn, self, planner_cfg) {
+                    return Ok(None);
+                }
+                let rw_sel = pockettsql_planner::rewrite_select(sel);
+                let exec_sel = rw_sel.as_ref().unwrap_or(sel);
+                let bound = bind_select(exec_sel, &self.conn, self)?;
+                if bound.has_volatile_sysvar
+                    || bound.params.len() > 64
+                    || bound.columns.iter().any(|c| c.crypto_meta.is_some())
+                {
+                    return Ok(None);
+                }
+                let mut slots = Vec::with_capacity(bound.params.len());
+                for (val, origin) in bound.params.iter().zip(bound.param_origins.iter()) {
+                    match origin {
+                        BoundParamOrigin::Literal => {
+                            slots.push(CompiledParamSlot::Literal(sql_value_to_sqlite_param(val)));
+                        }
+                        BoundParamOrigin::Var(var_lower) => {
+                            let Some((param_pos, sql_type)) = pdef_decls.as_ref().and_then(|decls| {
+                                decls
+                                    .iter()
+                                    .enumerate()
+                                    .find(|(_, d)| &*d.name_lower == var_lower.as_str())
+                                    .map(|(i, d)| (i, d.sql_type.clone()))
+                            }) else {
+                                return Ok(None);
+                            };
+                            slots.push(CompiledParamSlot::RpcVar {
+                                var_lower: Box::from(var_lower.as_str()),
+                                param_pos,
+                                sql_type,
+                            });
+                        }
+                    }
+                }
+                Ok(Some(Arc::new(CompiledSelectPlan {
+                    sqlite_sql: Box::from(bound.sql.as_str()),
+                    columns: bound.columns.into_boxed_slice(),
+                    slots: slots.into_boxed_slice(),
+                })))
+            })();
+
+            self.vars = saved_vars;
+            let Some(built) = bind_attempt? else {
+                return Ok(None);
+            };
+            let (db_k, sql_k, pdef_k, cached) = self.plan_cache.insert(
+                key_hash,
+                &self.current_db_lower,
+                cur_ver,
+                sql,
+                pdef_trimmed,
+                built,
+            );
+            if self.local_plan_l1.len() >= 8 {
+                self.local_plan_l1.remove(0);
+            }
+            self.local_plan_l1
+                .push((key_hash, cur_ver, db_k, sql_k, pdef_k, Arc::clone(&cached)));
+            cached
+        };
+
+        let raw_stmt = self
+            .fast_stmts
+            .get_or_prepare(&self.conn, &plan, cur_ver)
+            .map_err(|e| self.map_sqlite_err(e))?;
+        let guard = FastStmtGuard(raw_stmt);
+
+        for (slot_idx, slot) in plan.slots.iter().enumerate() {
+            let bind_idx = (slot_idx + 1) as std::ffi::c_int;
+            let rc = match slot {
+                CompiledParamSlot::Literal(v) => bind_raw_sqlite_value(raw_stmt, bind_idx, v),
+                CompiledParamSlot::RpcVar {
+                    var_lower,
+                    param_pos,
+                    sql_type,
+                } => {
+                    let fv = find_fast_rpc_arg(rpc_args, var_lower, Some(*param_pos));
+                    bind_fast_rpc_param_raw(raw_stmt, bind_idx, fv, sql_type)
+                }
+            };
+            if rc != rusqlite::ffi::SQLITE_OK {
+                drop(guard);
+                return Err(self.map_sqlite_err(raw_sqlite_error(&self.conn, rc)));
+            }
+        }
+
+        sink.on_columns(&plan.columns);
+        let mut row_count = 0u64;
+        loop {
+            let rc = unsafe { rusqlite::ffi::sqlite3_step(raw_stmt) };
+            if rc == rusqlite::ffi::SQLITE_ROW {
+                if sink.should_abort() {
+                    return Ok(None);
+                }
+                sink.on_row_start();
+                for (cidx, col) in plan.columns.iter().enumerate() {
+                    let raw = unsafe { raw_col_value_ref(raw_stmt, cidx as std::ffi::c_int) };
+                    let cell = sqlite_value_ref_to_fast_cell(raw, &col.sql_type)?;
+                    sink.on_cell(col, cell);
+                }
+                row_count += 1;
+            } else if rc == rusqlite::ffi::SQLITE_DONE {
+                break;
+            } else {
+                drop(guard);
+                return Err(self.map_sqlite_err(raw_sqlite_error(&self.conn, rc)));
+            }
+        }
+        drop(guard);
+
+        self.rowcount = row_count as i32;
+        self.metrics.inc_queries_for_session(self.session_id);
+        let elapsed_us = started.elapsed().as_micros() as u64;
+        let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+        self.query_store.record_fast(sql, elapsed_us, now_ms);
+        self.metrics
+            .record_query_duration_for_session(self.session_id, elapsed_us);
+        Ok(Some(row_count))
+    }
+
+    fn select_has_rls_ddm_crypto_or_temporal(&self, sel: &SelectStmt) -> Result<bool, SqlError> {
+        let mut tables: Vec<&ObjectName> = Vec::new();
+        collect_table_names_from_set_expr(&sel.body, &mut tables);
+        for cte in &sel.ctes {
+            collect_table_names_from_set_expr(&cte.query.body, &mut tables);
+        }
+        for name in tables {
+            let schema = name.schema_name().unwrap_or("dbo");
+            let tname = name.table_name();
+            if let Some(tm) = self.find_table_cached(schema, tname)? {
+                if tm.columns.iter().any(|c| c.masking_function.is_some()) {
+                    return Ok(true);
+                }
+                if !self.cached_rls_policies(tm.object_id).unwrap_or_default().is_empty() {
+                    return Ok(true);
+                }
+                if !self
+                    .cached_table_crypto_map(tm.object_id)
+                    .unwrap_or_default()
+                    .is_empty()
+                {
+                    return Ok(true);
+                }
+                if self.cached_temporal_meta(tm.object_id).flatten().is_some() {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn find_table_cached(&self, schema: &str, name: &str) -> Result<Option<TableMeta>, SqlError> {
+        if self.tx_had_ddl {
+            return find_table(&self.conn, schema, name);
+        }
+        let cur_ver = self.db_schema_ver.load(Ordering::Acquire);
+        self.catalog_cache.sync_ver(cur_ver);
         let key = (schema.to_ascii_lowercase(), name.to_ascii_lowercase());
         {
-            let mut cache = self.catalog_cache.borrow_mut();
-            cache.sync_ver(cur_ver);
-            if let Some(hit) = cache.tables.get(&key) {
-                return Ok(hit.clone());
+            let guard = self.catalog_cache.inner.read();
+            if let Some(hit) = guard.tables.get(&key) {
+                return Ok(hit.as_deref().cloned());
             }
         }
         let val = find_table(&self.conn, schema, name)?;
-        let mut cache = self.catalog_cache.borrow_mut();
-        if cache.schema_ver == cur_ver {
-            if cache.tables.len() >= 512 {
-                cache.tables.clear();
+        let mut guard = self.catalog_cache.inner.write();
+        if guard.schema_ver == cur_ver {
+            if guard.tables.len() >= 2048 {
+                guard.tables.clear();
             }
-            cache.tables.insert(key, val.clone());
+            guard.tables.insert(key, val.clone().map(Arc::new));
         }
         Ok(val)
     }
@@ -643,46 +1141,54 @@ impl Session {
         name: &str,
         obj_type: Option<&str>,
     ) -> Result<Option<ModuleMeta>, SqlError> {
+        if self.tx_had_ddl {
+            return find_module(&self.conn, schema, name, obj_type);
+        }
         let cur_ver = self.db_schema_ver.load(Ordering::Acquire);
+        self.catalog_cache.sync_ver(cur_ver);
         let key = (
             schema.to_ascii_lowercase(),
             name.to_ascii_lowercase(),
             obj_type.map(|t| t.to_ascii_uppercase()),
         );
         {
-            let mut cache = self.catalog_cache.borrow_mut();
-            cache.sync_ver(cur_ver);
-            if let Some(hit) = cache.modules.get(&key) {
-                return Ok(hit.clone());
+            let guard = self.catalog_cache.inner.read();
+            if let Some(hit) = guard.modules.get(&key) {
+                return Ok(hit.as_deref().cloned());
             }
         }
         let val = find_module(&self.conn, schema, name, obj_type)?;
-        let mut cache = self.catalog_cache.borrow_mut();
-        if cache.schema_ver == cur_ver {
-            if cache.modules.len() >= 512 {
-                cache.modules.clear();
+        let mut guard = self.catalog_cache.inner.write();
+        if guard.schema_ver == cur_ver {
+            if guard.modules.len() >= 2048 {
+                guard.modules.clear();
             }
-            cache.modules.insert(key, val.clone());
+            guard.modules.insert(key, val.clone().map(Arc::new));
         }
         Ok(val)
     }
 
     fn triggers_for_table_cached(&self, parent_object_id: i64) -> Result<Vec<TriggerMeta>, SqlError> {
+        if self.tx_had_ddl {
+            return find_triggers_for_table(&self.conn, parent_object_id);
+        }
         let cur_ver = self.db_schema_ver.load(Ordering::Acquire);
+        self.catalog_cache.sync_ver(cur_ver);
         {
-            let mut cache = self.catalog_cache.borrow_mut();
-            cache.sync_ver(cur_ver);
-            if let Some(hit) = cache.triggers.get(&parent_object_id) {
-                return Ok(hit.clone());
+            let guard = self.catalog_cache.inner.read();
+            if let Some(hit) = guard.triggers.get(&parent_object_id) {
+                return Ok(hit.to_vec());
             }
         }
         let val = find_triggers_for_table(&self.conn, parent_object_id)?;
-        let mut cache = self.catalog_cache.borrow_mut();
-        if cache.schema_ver == cur_ver {
-            if cache.triggers.len() >= 512 {
-                cache.triggers.clear();
+        let mut guard = self.catalog_cache.inner.write();
+        if guard.schema_ver == cur_ver {
+            if guard.triggers.len() >= 1024 {
+                guard.triggers.clear();
             }
-            cache.triggers.insert(parent_object_id, val.clone());
+            guard
+                .triggers
+                .insert(parent_object_id, Arc::from(val.clone()));
         }
         Ok(val)
     }
@@ -765,6 +1271,7 @@ impl Session {
             let (canonical, conn) = self
                 .instance
                 .open_database_connection(&self.initial_db, Arc::clone(&self.runtime))?;
+            self.fast_stmts.clear();
             self.conn = conn;
             self.attach_scalar_udf_hook();
             self.trancount = 0;
@@ -780,10 +1287,15 @@ impl Session {
                 self.tx_had_ddl = false;
                 let cur_db = self.current_db();
                 self.instance.bump_db_schema_version(&cur_db);
+                self.fast_stmts.clear();
                 self.conn.flush_prepared_statement_cache();
                 let ver = self.db_schema_ver.load(Ordering::Acquire);
-                self.catalog_cache.borrow_mut().clear(ver);
+                self.catalog_cache.clear(ver);
+                self.local_plan_l1.clear();
             }
+        }
+        if !skip_tran {
+            self.shrink_idle_memory();
         }
         self.maybe_sync_db_cache();
         Ok(None)
@@ -1054,7 +1566,7 @@ impl Session {
     }
 
     pub fn current_db(&self) -> String {
-        self.runtime.read().db_name.clone()
+        self.current_db_cached.clone()
     }
 
     pub fn trancount(&self) -> i32 {
@@ -1160,9 +1672,11 @@ impl Session {
                 self.tx_had_ddl = false;
                 let db_now = self.current_db();
                 self.instance.bump_db_schema_version(&db_now);
+                self.fast_stmts.clear();
                 self.conn.flush_prepared_statement_cache();
                 let ver = self.db_schema_ver.load(Ordering::Acquire);
-                self.catalog_cache.borrow_mut().clear(ver);
+                self.catalog_cache.clear(ver);
+                self.local_plan_l1.clear();
             }
             if !self.pending_wal_batches.is_empty() {
                 let mut pending = std::mem::take(&mut self.pending_wal_batches);
@@ -1240,9 +1754,11 @@ impl Session {
             self.tx_had_ddl = false;
             let db_now = self.current_db();
             self.instance.bump_db_schema_version(&db_now);
+            self.fast_stmts.clear();
             self.conn.flush_prepared_statement_cache();
             let ver = self.db_schema_ver.load(Ordering::Acquire);
-            self.catalog_cache.borrow_mut().clear(ver);
+            self.catalog_cache.clear(ver);
+            self.local_plan_l1.clear();
         }
         self.instance
             .app_locks
@@ -1380,8 +1896,7 @@ impl Session {
             })
         {
             let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
-            self.instance
-                .record_query_store_fast(&db_at_start, sql, elapsed_us, now_ms);
+            self.query_store.record_fast(sql, elapsed_us, now_ms);
         }
         if self
             .metrics
@@ -2455,12 +2970,14 @@ impl Session {
                         let (_, tmp_master) = self
                             .instance
                             .open_database_connection("master", helper_rt)?;
+                        self.fast_stmts.clear();
                         self.conn = tmp_master;
                         self.instance
                             .set_live_database_encryption(&target_db, *enc_on)?;
                         let (_, reopened) = self
                             .instance
                             .open_database_connection(&target_db, Arc::clone(&self.runtime))?;
+                        self.fast_stmts.clear();
                         self.conn = reopened;
                         self.attach_scalar_udf_hook();
                     } else {
@@ -2597,6 +3114,7 @@ impl Session {
                     .get_database_compat_level(&canonical)
                     .unwrap_or_else(|_| self.instance.sql_version().default_compat_level());
                 self.runtime.write().compat_level = db_compat;
+                self.fast_stmts.clear();
                 self.conn = conn;
                 self.attach_scalar_udf_hook();
                 self.trancount = 0;
@@ -3029,6 +3547,7 @@ impl Session {
                     let (_, new_conn) = self
                         .instance
                         .open_database_connection(&canonical, Arc::clone(&self.runtime))?;
+                    self.fast_stmts.clear();
                     self.conn = new_conn;
                     self.attach_scalar_udf_hook();
                     self.refresh_db_schema_handle(&canonical);
@@ -3072,6 +3591,7 @@ impl Session {
                         let (_, new_conn) = self
                             .instance
                             .open_database_connection(&canonical, Arc::clone(&self.runtime))?;
+                        self.fast_stmts.clear();
                         self.conn = new_conn;
                         self.attach_scalar_udf_hook();
                         self.refresh_db_schema_handle(&canonical);
@@ -4327,14 +4847,13 @@ impl Session {
             .conn
             .prepare_cached(&bound.sql)
             .map_err(|e| self.map_sqlite_err(e))?;
-        let sqlite_params: Vec<rusqlite::types::Value> = bound
-            .params
-            .iter()
-            .map(sql_value_to_sqlite_param)
-            .collect();
+        self.param_scratch.clear();
+        for p in &bound.params {
+            self.param_scratch.push(sql_value_to_sqlite_param(p));
+        }
 
         let mut rows_iter = stmt
-            .query(rusqlite::params_from_iter(sqlite_params.iter()))
+            .query(rusqlite::params_from_iter(self.param_scratch.iter()))
             .map_err(|e| self.map_sqlite_err(e))?;
 
         let mut rows = Vec::new();
@@ -4375,7 +4894,7 @@ impl Session {
             }
             let mut stmt = self
                 .conn
-                .prepare(&bound.sql)
+                .prepare_cached(&bound.sql)
                 .map_err(|e| self.map_sqlite_err(e))?;
             let mut rows_iter = stmt
                 .query(rusqlite::params_from_iter(sqlite_params.iter()))
@@ -4833,25 +5352,7 @@ impl Session {
             let pdef_str = pdef_param.value.to_display_string();
             let pdef_trimmed = pdef_str.trim();
             if !pdef_trimmed.is_empty() {
-                let decls = if let Some(cached) = self.pdef_cache.get(pdef_trimmed) {
-                    Arc::clone(cached)
-                } else {
-                    let decl_sql = format!("DECLARE {pdef_str}");
-                    let decl_batch = parse_batch(&decl_sql)?;
-                    let parsed_decls = if let Some(Stmt::Declare(d)) = decl_batch.statements.first() {
-                        Arc::new(d.clone())
-                    } else {
-                        Arc::new(Vec::new())
-                    };
-                    if pdef_trimmed.len() <= 2048 {
-                        if self.pdef_cache.len() >= 256 {
-                            self.pdef_cache.clear();
-                        }
-                        self.pdef_cache
-                            .insert(pdef_trimmed.to_string(), Arc::clone(&parsed_decls));
-                    }
-                    parsed_decls
-                };
+                let decls = self.parse_pdef_shared(pdef_trimmed)?;
                 if !decls.is_empty() {
                     child_vars.reserve(decls.len());
                     for (i, d) in decls.iter().enumerate() {
@@ -4861,7 +5362,7 @@ impl Session {
                             .find(|p| {
                                 p.name
                                     .as_deref()
-                                    .map(|n| n.trim_start_matches('@').eq_ignore_ascii_case(&d.name))
+                                    .map(|n| n.trim_start_matches('@').eq_ignore_ascii_case(&d.name_lower))
                                     .unwrap_or(false)
                             })
                             .or_else(|| params.get(2 + i));
@@ -4887,12 +5388,12 @@ impl Session {
                         };
                         if provided.map(|p| p.is_output).unwrap_or(false) {
                             output_names.push((
-                                d.name.clone(),
+                                d.orig_name.to_string(),
                                 provided.and_then(|p| p.name.clone()),
                             ));
                         }
                         if needs_wal_sql {
-                            let clean_name = d.name.trim_start_matches('@');
+                            let clean_name = d.orig_name.trim_start_matches('@');
                             decl_inits.push(format!(
                                 "DECLARE @{clean_name} {} = {};",
                                 var_type.serialize_spec(),
@@ -4900,7 +5401,7 @@ impl Session {
                             ));
                         }
                         child_vars.insert(
-                            d.name.to_ascii_lowercase(),
+                            d.name_lower.to_string(),
                             (var_type, val),
                         );
                     }
@@ -8405,39 +8906,48 @@ impl SessionVarsView for Session {
     }
 
     fn cached_database_id(&self) -> Option<u32> {
+        if self.tx_had_ddl {
+            return Some(pockettsql_catalog::tde::lookup_database_id(
+                &self.conn,
+                &self.current_db_cached,
+            ));
+        }
         let cur_ver = self.db_schema_ver.load(Ordering::Acquire);
+        self.catalog_cache.sync_ver(cur_ver);
         {
-            let mut cache = self.catalog_cache.borrow_mut();
-            cache.sync_ver(cur_ver);
-            if let Some(id) = cache.database_id {
+            let guard = self.catalog_cache.inner.read();
+            if let Some(id) = guard.database_id {
                 return Some(id);
             }
         }
-        let id = pockettsql_catalog::tde::lookup_database_id(&self.conn, &self.current_db());
-        let mut cache = self.catalog_cache.borrow_mut();
-        if cache.schema_ver == cur_ver {
-            cache.database_id = Some(id);
+        let id = pockettsql_catalog::tde::lookup_database_id(&self.conn, &self.current_db_cached);
+        let mut guard = self.catalog_cache.inner.write();
+        if guard.schema_ver == cur_ver {
+            guard.database_id = Some(id);
         }
         Some(id)
     }
 
     fn cached_find_synonym(&self, schema: &str, name: &str) -> Option<Option<String>> {
+        if self.tx_had_ddl {
+            return find_synonym(&self.conn, schema, name).ok();
+        }
         let cur_ver = self.db_schema_ver.load(Ordering::Acquire);
+        self.catalog_cache.sync_ver(cur_ver);
         let key = (schema.to_ascii_lowercase(), name.to_ascii_lowercase());
         {
-            let mut cache = self.catalog_cache.borrow_mut();
-            cache.sync_ver(cur_ver);
-            if let Some(hit) = cache.synonyms.get(&key) {
+            let guard = self.catalog_cache.inner.read();
+            if let Some(hit) = guard.synonyms.get(&key) {
                 return Some(hit.clone());
             }
         }
         let val = find_synonym(&self.conn, schema, name).ok()?;
-        let mut cache = self.catalog_cache.borrow_mut();
-        if cache.schema_ver == cur_ver {
-            if cache.synonyms.len() >= 512 {
-                cache.synonyms.clear();
+        let mut guard = self.catalog_cache.inner.write();
+        if guard.schema_ver == cur_ver {
+            if guard.synonyms.len() >= 1024 {
+                guard.synonyms.clear();
             }
-            cache.synonyms.insert(key, val.clone());
+            guard.synonyms.insert(key, val.clone());
         }
         Some(val)
     }
@@ -8456,63 +8966,80 @@ impl SessionVarsView for Session {
     }
 
     fn cached_rls_policies(&self, object_id: i64) -> Option<Vec<SecurityPolicyMeta>> {
+        if self.tx_had_ddl {
+            return find_active_rls_policies(&self.conn, object_id).ok();
+        }
         let cur_ver = self.db_schema_ver.load(Ordering::Acquire);
+        self.catalog_cache.sync_ver(cur_ver);
         {
-            let mut cache = self.catalog_cache.borrow_mut();
-            cache.sync_ver(cur_ver);
-            if let Some(hit) = cache.rls_policies.get(&object_id) {
-                return Some(hit.clone());
+            let guard = self.catalog_cache.inner.read();
+            if let Some(hit) = guard.rls_policies.get(&object_id) {
+                return Some(hit.to_vec());
             }
         }
         let val = find_active_rls_policies(&self.conn, object_id).ok()?;
-        let mut cache = self.catalog_cache.borrow_mut();
-        if cache.schema_ver == cur_ver {
-            if cache.rls_policies.len() >= 512 {
-                cache.rls_policies.clear();
+        let mut guard = self.catalog_cache.inner.write();
+        if guard.schema_ver == cur_ver {
+            if guard.rls_policies.len() >= 1024 {
+                guard.rls_policies.clear();
             }
-            cache.rls_policies.insert(object_id, val.clone());
+            guard
+                .rls_policies
+                .insert(object_id, Arc::from(val.clone()));
         }
         Some(val)
     }
 
     fn cached_table_crypto_map(&self, object_id: i64) -> Option<HashMap<String, ColumnCryptoMeta>> {
+        if self.tx_had_ddl {
+            let db_id = self.cached_database_id().unwrap_or(5);
+            return pockettsql_catalog::tde::load_table_column_crypto_map(
+                &self.conn, db_id, object_id,
+            )
+            .ok();
+        }
         let cur_ver = self.db_schema_ver.load(Ordering::Acquire);
+        self.catalog_cache.sync_ver(cur_ver);
         {
-            let mut cache = self.catalog_cache.borrow_mut();
-            cache.sync_ver(cur_ver);
-            if let Some(hit) = cache.crypto_maps.get(&object_id) {
-                return Some(hit.clone());
+            let guard = self.catalog_cache.inner.read();
+            if let Some(hit) = guard.crypto_maps.get(&object_id) {
+                return Some((**hit).clone());
             }
         }
         let db_id = self.cached_database_id().unwrap_or(5);
         let val = pockettsql_catalog::tde::load_table_column_crypto_map(&self.conn, db_id, object_id)
             .ok()?;
-        let mut cache = self.catalog_cache.borrow_mut();
-        if cache.schema_ver == cur_ver {
-            if cache.crypto_maps.len() >= 512 {
-                cache.crypto_maps.clear();
+        let mut guard = self.catalog_cache.inner.write();
+        if guard.schema_ver == cur_ver {
+            if guard.crypto_maps.len() >= 1024 {
+                guard.crypto_maps.clear();
             }
-            cache.crypto_maps.insert(object_id, val.clone());
+            guard
+                .crypto_maps
+                .insert(object_id, Arc::new(val.clone()));
         }
         Some(val)
     }
 
     fn cached_temporal_meta(&self, object_id: i64) -> Option<Option<TemporalMeta>> {
+        if self.tx_had_ddl {
+            return find_temporal_meta(&self.conn, object_id).ok();
+        }
         let cur_ver = self.db_schema_ver.load(Ordering::Acquire);
+        self.catalog_cache.sync_ver(cur_ver);
         {
-            let mut cache = self.catalog_cache.borrow_mut();
-            cache.sync_ver(cur_ver);
-            if let Some(hit) = cache.temporal_metas.get(&object_id) {
+            let guard = self.catalog_cache.inner.read();
+            if let Some(hit) = guard.temporal_metas.get(&object_id) {
                 return Some(hit.clone());
             }
         }
         let val = find_temporal_meta(&self.conn, object_id).ok()?;
-        let mut cache = self.catalog_cache.borrow_mut();
-        if cache.schema_ver == cur_ver {
-            if cache.temporal_metas.len() >= 512 {
-                cache.temporal_metas.clear();
+        let mut guard = self.catalog_cache.inner.write();
+        if guard.schema_ver == cur_ver {
+            if guard.temporal_metas.len() >= 1024 {
+                guard.temporal_metas.clear();
             }
-            cache.temporal_metas.insert(object_id, val.clone());
+            guard.temporal_metas.insert(object_id, val.clone());
         }
         Some(val)
     }
@@ -10108,11 +10635,19 @@ impl Session {
     }
 
     fn has_any_mstvf_cached(&self) -> bool {
+        if self.tx_had_ddl {
+            return self
+                .conn
+                .prepare_cached("SELECT EXISTS(SELECT 1 FROM __sys_modules WHERE object_type = 'TF')")
+                .and_then(|mut s| s.query_row([], |r| r.get::<_, i64>(0)))
+                .map(|v| v != 0)
+                .unwrap_or(true);
+        }
         let cur_ver = self.db_schema_ver.load(Ordering::Acquire);
+        self.catalog_cache.sync_ver(cur_ver);
         {
-            let mut cache = self.catalog_cache.borrow_mut();
-            cache.sync_ver(cur_ver);
-            if let Some(has) = cache.has_any_mstvf {
+            let guard = self.catalog_cache.inner.read();
+            if let Some(has) = guard.has_any_mstvf {
                 return has;
             }
         }
@@ -10122,9 +10657,9 @@ impl Session {
             .and_then(|mut s| s.query_row([], |r| r.get::<_, i64>(0)))
             .map(|v| v != 0)
             .unwrap_or(true);
-        let mut cache = self.catalog_cache.borrow_mut();
-        if cache.schema_ver == cur_ver {
-            cache.has_any_mstvf = Some(has);
+        let mut guard = self.catalog_cache.inner.write();
+        if guard.schema_ver == cur_ver {
+            guard.has_any_mstvf = Some(has);
         }
         has
     }
@@ -11204,7 +11739,7 @@ fn load_parsed_udf(
     }
     let entry = build_parsed_batch_entry(parse_batches(&m.definition)?);
     if m.definition.len() <= 8192 {
-        parse_cache.insert(m.definition.clone(), entry.clone());
+        parse_cache.insert(&m.definition, entry.clone());
     }
     Ok(entry)
 }
@@ -12362,5 +12897,521 @@ fn sql_value_as_i64(v: &SqlValue) -> Option<i64> {
         SqlValue::Decimal(d) => Some((d.unscaled / 10i128.pow(d.scale as u32)) as i64),
         SqlValue::String(s) => s.trim().parse::<i64>().ok(),
         _ => None,
+    }
+}
+
+fn select_is_compiled_cacheable(sel: &SelectStmt) -> bool {
+    if sel.for_json.is_some() || sel.for_xml.is_some() {
+        return false;
+    }
+    set_expr_is_compiled_cacheable(&sel.body)
+        && sel
+            .ctes
+            .iter()
+            .all(|c| set_expr_is_compiled_cacheable(&c.query.body))
+}
+
+fn set_expr_is_compiled_cacheable(se: &SetExpr) -> bool {
+    match se {
+        SetExpr::Query(q) => {
+            if q.into.is_some() {
+                return false;
+            }
+            q.from.iter().all(table_ref_is_compiled_cacheable)
+        }
+        SetExpr::SetOp { left, right, .. } => {
+            set_expr_is_compiled_cacheable(left) && set_expr_is_compiled_cacheable(right)
+        }
+        SetExpr::Parenthesized(s) => select_is_compiled_cacheable(s),
+    }
+}
+
+fn table_ref_is_compiled_cacheable(tr: &pockettsql_parser::TableRef) -> bool {
+    if !factor_is_compiled_cacheable(&tr.factor) {
+        return false;
+    }
+    tr.joins
+        .iter()
+        .all(|j| factor_is_compiled_cacheable(&j.right))
+}
+
+fn factor_is_compiled_cacheable(f: &TableFactor) -> bool {
+    match f {
+        TableFactor::Table {
+            name,
+            system_time,
+            ..
+        } => {
+            if system_time.is_some() || name.parts.len() > 2 || name.db_name().is_some() {
+                return false;
+            }
+            let tbl = name.table_name();
+            if tbl.starts_with('#') || tbl.starts_with('@') {
+                return false;
+            }
+            if let Some(s) = name.schema_name()
+                && (s.eq_ignore_ascii_case("sys") || s.eq_ignore_ascii_case("INFORMATION_SCHEMA"))
+            {
+                return false;
+            }
+            true
+        }
+        TableFactor::Derived { query, .. } => select_is_compiled_cacheable(query),
+        TableFactor::Values { .. } => true,
+        TableFactor::TableFunction { name, .. } => {
+            !name.table_name().eq_ignore_ascii_case("OPENQUERY")
+                && !name.table_name().eq_ignore_ascii_case("OPENXML")
+        }
+        TableFactor::XmlNodes { .. }
+        | TableFactor::Pivot { .. }
+        | TableFactor::Unpivot { .. } => false,
+    }
+}
+
+fn collect_table_names_from_set_expr<'a>(se: &'a SetExpr, out: &mut Vec<&'a ObjectName>) {
+    match se {
+        SetExpr::Query(q) => {
+            for tr in &q.from {
+                collect_table_names_from_factor(&tr.factor, out);
+                for j in &tr.joins {
+                    collect_table_names_from_factor(&j.right, out);
+                }
+            }
+        }
+        SetExpr::SetOp { left, right, .. } => {
+            collect_table_names_from_set_expr(left, out);
+            collect_table_names_from_set_expr(right, out);
+        }
+        SetExpr::Parenthesized(s) => collect_table_names_from_set_expr(&s.body, out),
+    }
+}
+
+fn collect_table_names_from_factor<'a>(f: &'a TableFactor, out: &mut Vec<&'a ObjectName>) {
+    match f {
+        TableFactor::Table { name, .. } => out.push(name),
+        TableFactor::Derived { query, .. } => collect_table_names_from_set_expr(&query.body, out),
+        _ => {}
+    }
+}
+
+#[inline]
+fn find_fast_rpc_arg<'a>(
+    args: &[(&str, FastRpcVal<'a>)],
+    var_lower: &str,
+    pos_opt: Option<usize>,
+) -> FastRpcVal<'a> {
+    if let Some((_, v)) = args.iter().find(|(n, _)| {
+        !n.is_empty() && n.trim_start_matches('@').eq_ignore_ascii_case(var_lower)
+    }) {
+        return *v;
+    }
+    if let Some(pos) = pos_opt
+        && let Some((n, v)) = args.get(pos)
+        && n.is_empty()
+    {
+        return *v;
+    }
+    FastRpcVal::Null
+}
+
+fn fast_rpc_val_to_sql_value(fv: FastRpcVal<'_>, target: &SqlType) -> Result<SqlValue, SqlError> {
+    let raw = match fv {
+        FastRpcVal::Null => return Ok(SqlValue::Null),
+        FastRpcVal::Bit(b) => SqlValue::Bit(b),
+        FastRpcVal::Int(i) => {
+            if let Ok(v) = i32::try_from(i) {
+                SqlValue::Int(v)
+            } else {
+                SqlValue::BigInt(i)
+            }
+        }
+        FastRpcVal::Float(f) => SqlValue::Float(f),
+        FastRpcVal::Decimal(d) => SqlValue::Decimal(d),
+        FastRpcVal::Guid(g) => SqlValue::Guid(g),
+        FastRpcVal::Date(d) => SqlValue::Date(d),
+        FastRpcVal::DateTime2(dt) => SqlValue::DateTime2(dt),
+        FastRpcVal::Str(s) => SqlValue::String(s.to_string()),
+        FastRpcVal::Bin(b) => SqlValue::Binary(b.to_vec()),
+    };
+    coerce_value(raw, target)
+}
+
+#[inline]
+fn bind_raw_text(
+    stmt: *mut rusqlite::ffi::sqlite3_stmt,
+    bind_idx: std::ffi::c_int,
+    s: &str,
+    transient: bool,
+) -> std::ffi::c_int {
+    let bytes = s.as_bytes();
+    let len = i32::try_from(bytes.len()).unwrap_or(i32::MAX);
+    unsafe {
+        if len == 0 {
+            rusqlite::ffi::sqlite3_bind_text(
+                stmt,
+                bind_idx,
+                "".as_ptr().cast::<std::ffi::c_char>(),
+                0,
+                rusqlite::ffi::SQLITE_STATIC(),
+            )
+        } else {
+            rusqlite::ffi::sqlite3_bind_text(
+                stmt,
+                bind_idx,
+                bytes.as_ptr().cast::<std::ffi::c_char>(),
+                len,
+                if transient {
+                    rusqlite::ffi::SQLITE_TRANSIENT()
+                } else {
+                    rusqlite::ffi::SQLITE_STATIC()
+                },
+            )
+        }
+    }
+}
+
+#[inline]
+fn bind_raw_blob(
+    stmt: *mut rusqlite::ffi::sqlite3_stmt,
+    bind_idx: std::ffi::c_int,
+    b: &[u8],
+    transient: bool,
+) -> std::ffi::c_int {
+    let len = i32::try_from(b.len()).unwrap_or(i32::MAX);
+    unsafe {
+        if len == 0 {
+            rusqlite::ffi::sqlite3_bind_zeroblob(stmt, bind_idx, 0)
+        } else {
+            rusqlite::ffi::sqlite3_bind_blob(
+                stmt,
+                bind_idx,
+                b.as_ptr().cast::<std::ffi::c_void>(),
+                len,
+                if transient {
+                    rusqlite::ffi::SQLITE_TRANSIENT()
+                } else {
+                    rusqlite::ffi::SQLITE_STATIC()
+                },
+            )
+        }
+    }
+}
+
+#[inline]
+fn bind_raw_sqlite_value(
+    stmt: *mut rusqlite::ffi::sqlite3_stmt,
+    bind_idx: std::ffi::c_int,
+    val: &rusqlite::types::Value,
+) -> std::ffi::c_int {
+    match val {
+        rusqlite::types::Value::Null => unsafe { rusqlite::ffi::sqlite3_bind_null(stmt, bind_idx) },
+        rusqlite::types::Value::Integer(i) => unsafe {
+            rusqlite::ffi::sqlite3_bind_int64(stmt, bind_idx, *i)
+        },
+        rusqlite::types::Value::Real(f) => unsafe {
+            rusqlite::ffi::sqlite3_bind_double(stmt, bind_idx, *f)
+        },
+        // SAFETY: `val` belongs to `Arc<CompiledSelectPlan>`, which outlives `FastStmtGuard`.
+        rusqlite::types::Value::Text(s) => bind_raw_text(stmt, bind_idx, s, false),
+        rusqlite::types::Value::Blob(b) => bind_raw_blob(stmt, bind_idx, b, false),
+    }
+}
+
+#[inline]
+fn bind_fast_rpc_param_raw(
+    stmt: *mut rusqlite::ffi::sqlite3_stmt,
+    bind_idx: std::ffi::c_int,
+    fv: FastRpcVal<'_>,
+    sql_type: &SqlType,
+) -> std::ffi::c_int {
+    use std::io::Write;
+
+    if matches!(fv, FastRpcVal::Null) {
+        return unsafe { rusqlite::ffi::sqlite3_bind_null(stmt, bind_idx) };
+    }
+
+    let mut stack_buf = [0u8; 64];
+    match sql_type {
+        SqlType::Bit => {
+            let b = match fv {
+                FastRpcVal::Bit(b) => b,
+                FastRpcVal::Int(i) => i != 0,
+                FastRpcVal::Float(f) => f != 0.0,
+                FastRpcVal::Str(s) => {
+                    let t = s.trim();
+                    t == "1" || t.eq_ignore_ascii_case("true")
+                }
+                _ => false,
+            };
+            unsafe { rusqlite::ffi::sqlite3_bind_int64(stmt, bind_idx, i64::from(b)) }
+        }
+        SqlType::TinyInt | SqlType::SmallInt | SqlType::Int | SqlType::BigInt | SqlType::Null => {
+            let n = match fv {
+                FastRpcVal::Int(i) => i,
+                FastRpcVal::Bit(b) => i64::from(b),
+                FastRpcVal::Float(f) => f as i64,
+                FastRpcVal::Decimal(d) => (d.unscaled / 10i128.pow(d.scale as u32)) as i64,
+                FastRpcVal::Str(s) => s.trim().parse::<i64>().unwrap_or(0),
+                _ => 0,
+            };
+            unsafe { rusqlite::ffi::sqlite3_bind_int64(stmt, bind_idx, n) }
+        }
+        SqlType::Real | SqlType::Float => {
+            let f = match fv {
+                FastRpcVal::Float(f) => f,
+                FastRpcVal::Int(i) => i as f64,
+                FastRpcVal::Bit(b) => {
+                    if b {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                }
+                FastRpcVal::Decimal(d) => d.to_f64(),
+                FastRpcVal::Str(s) => s.trim().parse::<f64>().unwrap_or(0.0),
+                _ => 0.0,
+            };
+            unsafe { rusqlite::ffi::sqlite3_bind_double(stmt, bind_idx, f) }
+        }
+        SqlType::Decimal { scale, .. } => {
+            let sc = *scale;
+            let d = match fv {
+                FastRpcVal::Decimal(d) => d.rescale(sc).unwrap_or(d),
+                FastRpcVal::Int(i) => SqlDecimal::from_i64(i)
+                    .rescale(sc)
+                    .unwrap_or(SqlDecimal::zero(sc)),
+                FastRpcVal::Str(s) => SqlDecimal::parse(s)
+                    .and_then(|x| x.rescale(sc))
+                    .unwrap_or(SqlDecimal::zero(sc)),
+                _ => SqlDecimal::zero(sc),
+            };
+            let mut cur = std::io::Cursor::new(&mut stack_buf[..]);
+            let _ = write!(cur, "{d}");
+            let len = cur.position() as usize;
+            let s = std::str::from_utf8(&stack_buf[..len]).unwrap_or("0");
+            bind_raw_text(stmt, bind_idx, s, true)
+        }
+        SqlType::Money => {
+            let d = match fv {
+                FastRpcVal::Decimal(d) => d.rescale(4).unwrap_or(d),
+                FastRpcVal::Int(i) => SqlDecimal::from_i64(i)
+                    .rescale(4)
+                    .unwrap_or(SqlDecimal::zero(4)),
+                FastRpcVal::Str(s) => SqlDecimal::parse(s)
+                    .and_then(|x| x.rescale(4))
+                    .unwrap_or(SqlDecimal::zero(4)),
+                _ => SqlDecimal::zero(4),
+            };
+            let mut cur = std::io::Cursor::new(&mut stack_buf[..]);
+            let _ = write!(cur, "{d}");
+            let len = cur.position() as usize;
+            let s = std::str::from_utf8(&stack_buf[..len]).unwrap_or("0");
+            bind_raw_text(stmt, bind_idx, s, true)
+        }
+        SqlType::UniqueIdentifier => match fv {
+            FastRpcVal::Guid(g) => bind_raw_blob(stmt, bind_idx, g.as_slice(), true),
+            FastRpcVal::Bin(b) => bind_raw_blob(stmt, bind_idx, b, false),
+            FastRpcVal::Str(s) => {
+                if let Ok(g) = pockettsql_types::parse_guid_str(s) {
+                    bind_raw_blob(stmt, bind_idx, g.as_slice(), true)
+                } else {
+                    bind_raw_text(stmt, bind_idx, s, false)
+                }
+            }
+            _ => unsafe { rusqlite::ffi::sqlite3_bind_null(stmt, bind_idx) },
+        },
+        SqlType::Binary(_) | SqlType::VarBinary(_) | SqlType::RowVersion => match fv {
+            FastRpcVal::Bin(b) => bind_raw_blob(stmt, bind_idx, b, false),
+            FastRpcVal::Str(s) => bind_raw_blob(stmt, bind_idx, s.as_bytes(), false),
+            _ => unsafe { rusqlite::ffi::sqlite3_bind_zeroblob(stmt, bind_idx, 0) },
+        },
+        SqlType::Date => match fv {
+            FastRpcVal::Date(d) => {
+                let mut cur = std::io::Cursor::new(&mut stack_buf[..]);
+                let _ = write!(cur, "{}", d.format("%Y-%m-%d"));
+                let len = cur.position() as usize;
+                let s = std::str::from_utf8(&stack_buf[..len]).unwrap_or("");
+                bind_raw_text(stmt, bind_idx, s, true)
+            }
+            FastRpcVal::DateTime2(dt) => {
+                let mut cur = std::io::Cursor::new(&mut stack_buf[..]);
+                let _ = write!(cur, "{}", dt.date().format("%Y-%m-%d"));
+                let len = cur.position() as usize;
+                let s = std::str::from_utf8(&stack_buf[..len]).unwrap_or("");
+                bind_raw_text(stmt, bind_idx, s, true)
+            }
+            FastRpcVal::Str(s) => bind_raw_text(stmt, bind_idx, s, false),
+            _ => unsafe { rusqlite::ffi::sqlite3_bind_null(stmt, bind_idx) },
+        },
+        SqlType::DateTime | SqlType::DateTime2(_) => match fv {
+            FastRpcVal::DateTime2(dt) => {
+                let mut cur = std::io::Cursor::new(&mut stack_buf[..]);
+                let _ = write!(cur, "{}", dt.format("%Y-%m-%d %H:%M:%S%.3f"));
+                let len = cur.position() as usize;
+                let s = std::str::from_utf8(&stack_buf[..len]).unwrap_or("");
+                bind_raw_text(stmt, bind_idx, s, true)
+            }
+            FastRpcVal::Date(d) => {
+                let mut cur = std::io::Cursor::new(&mut stack_buf[..]);
+                let _ = write!(cur, "{} 00:00:00.000", d.format("%Y-%m-%d"));
+                let len = cur.position() as usize;
+                let s = std::str::from_utf8(&stack_buf[..len]).unwrap_or("");
+                bind_raw_text(stmt, bind_idx, s, true)
+            }
+            FastRpcVal::Str(s) => bind_raw_text(stmt, bind_idx, s, false),
+            _ => unsafe { rusqlite::ffi::sqlite3_bind_null(stmt, bind_idx) },
+        },
+        _ => match fv {
+            FastRpcVal::Str(s) => bind_raw_text(stmt, bind_idx, s, false),
+            FastRpcVal::Int(i) => {
+                let mut cur = std::io::Cursor::new(&mut stack_buf[..]);
+                let _ = write!(cur, "{i}");
+                let len = cur.position() as usize;
+                let s = std::str::from_utf8(&stack_buf[..len]).unwrap_or("");
+                bind_raw_text(stmt, bind_idx, s, true)
+            }
+            FastRpcVal::Float(f) => {
+                let mut cur = std::io::Cursor::new(&mut stack_buf[..]);
+                let _ = write!(cur, "{f}");
+                let len = cur.position() as usize;
+                let s = std::str::from_utf8(&stack_buf[..len]).unwrap_or("");
+                bind_raw_text(stmt, bind_idx, s, true)
+            }
+            FastRpcVal::Bit(b) => bind_raw_text(stmt, bind_idx, if b { "1" } else { "0" }, false),
+            FastRpcVal::Decimal(d) => {
+                let mut cur = std::io::Cursor::new(&mut stack_buf[..]);
+                let _ = write!(cur, "{d}");
+                let len = cur.position() as usize;
+                let s = std::str::from_utf8(&stack_buf[..len]).unwrap_or("");
+                bind_raw_text(stmt, bind_idx, s, true)
+            }
+            FastRpcVal::Guid(g) => {
+                let mut cur = std::io::Cursor::new(&mut stack_buf[..]);
+                let _ = write!(cur, "{}", pockettsql_types::format_guid_upper(&g));
+                let len = cur.position() as usize;
+                let s = std::str::from_utf8(&stack_buf[..len]).unwrap_or("");
+                bind_raw_text(stmt, bind_idx, s, true)
+            }
+            FastRpcVal::Bin(b) => bind_raw_blob(stmt, bind_idx, b, false),
+            _ => unsafe { rusqlite::ffi::sqlite3_bind_null(stmt, bind_idx) },
+        },
+    }
+}
+
+#[inline]
+fn sqlite_value_ref_to_fast_cell<'a>(
+    val: rusqlite::types::ValueRef<'a>,
+    expected: &SqlType,
+) -> Result<FastCellRef<'a>, SqlError> {
+    use rusqlite::types::ValueRef;
+
+    if matches!(val, ValueRef::Null) {
+        return Ok(FastCellRef::Null);
+    }
+    match expected {
+        SqlType::Bit => match val {
+            ValueRef::Integer(i) => Ok(FastCellRef::Bit(i != 0)),
+            ValueRef::Real(f) => Ok(FastCellRef::Bit(f != 0.0)),
+            ValueRef::Text(t) => {
+                let s = std::str::from_utf8(t).unwrap_or("");
+                Ok(FastCellRef::Bit(s == "1" || s.eq_ignore_ascii_case("true")))
+            }
+            _ => Ok(FastCellRef::Bit(false)),
+        },
+        SqlType::TinyInt | SqlType::SmallInt | SqlType::Int | SqlType::BigInt | SqlType::Null => {
+            match val {
+                ValueRef::Integer(i) => Ok(FastCellRef::Int(i)),
+                ValueRef::Real(f) => Ok(FastCellRef::Int(f as i64)),
+                ValueRef::Text(t) => {
+                    let s = std::str::from_utf8(t).unwrap_or("0").trim();
+                    Ok(FastCellRef::Int(s.parse().unwrap_or(0)))
+                }
+                _ => Ok(FastCellRef::Int(0)),
+            }
+        }
+        SqlType::Real | SqlType::Float => match val {
+            ValueRef::Real(f) => Ok(FastCellRef::Float(f)),
+            ValueRef::Integer(i) => Ok(FastCellRef::Float(i as f64)),
+            ValueRef::Text(t) => {
+                let s = std::str::from_utf8(t).unwrap_or("0").trim();
+                Ok(FastCellRef::Float(s.parse().unwrap_or(0.0)))
+            }
+            _ => Ok(FastCellRef::Float(0.0)),
+        },
+        SqlType::Decimal { scale, .. } => {
+            let dec = match val {
+                ValueRef::Text(t) => {
+                    let s = std::str::from_utf8(t).unwrap_or("0");
+                    SqlDecimal::parse(s)?
+                }
+                ValueRef::Integer(i) => SqlDecimal::from_i64(i),
+                _ => return Ok(FastCellRef::Owned(sqlite_value_to_sql_value(val, expected)?)),
+            };
+            Ok(FastCellRef::Decimal(dec.rescale(*scale)?))
+        }
+        SqlType::Money => {
+            let dec = match val {
+                ValueRef::Text(t) => {
+                    let s = std::str::from_utf8(t).unwrap_or("0");
+                    SqlDecimal::parse(s)?
+                }
+                ValueRef::Integer(i) => SqlDecimal::from_i64(i),
+                _ => return Ok(FastCellRef::Owned(sqlite_value_to_sql_value(val, expected)?)),
+            };
+            Ok(FastCellRef::Decimal(dec.rescale(4)?))
+        }
+        SqlType::UniqueIdentifier => match val {
+            ValueRef::Blob(b) if b.len() == 16 => {
+                let arr: [u8; 16] = b.try_into().unwrap();
+                Ok(FastCellRef::Guid(arr))
+            }
+            ValueRef::Text(t) => {
+                let s = std::str::from_utf8(t).unwrap_or("");
+                Ok(FastCellRef::Guid(pockettsql_types::parse_guid_str(s)?))
+            }
+            _ => Err(SqlError::conversion_failed("value", "uniqueidentifier")),
+        },
+        SqlType::Char(_)
+        | SqlType::VarChar(_)
+        | SqlType::NChar(_)
+        | SqlType::NVarChar(_) => match val {
+            ValueRef::Text(t) => Ok(FastCellRef::Str(std::str::from_utf8(t).unwrap_or(""))),
+            ValueRef::Integer(i) => Ok(FastCellRef::Int(i)),
+            ValueRef::Real(f) => Ok(FastCellRef::Float(f)),
+            other => Ok(FastCellRef::Owned(sqlite_value_to_sql_value(other, expected)?)),
+        },
+        SqlType::Binary(_) | SqlType::VarBinary(_) | SqlType::RowVersion => match val {
+            ValueRef::Blob(b) => Ok(FastCellRef::Bin(b)),
+            ValueRef::Text(t) => Ok(FastCellRef::Bin(t)),
+            other => Ok(FastCellRef::Owned(sqlite_value_to_sql_value(other, expected)?)),
+        },
+        SqlType::Date => {
+            if let ValueRef::Text(t) = val
+                && let Ok(s) = std::str::from_utf8(t)
+                && let Some(dt) = pockettsql_catalog::parse_datetime_any(s)
+            {
+                return Ok(FastCellRef::Date(dt.date()));
+            }
+            Ok(FastCellRef::Owned(sqlite_value_to_sql_value(val, expected)?))
+        }
+        SqlType::DateTime | SqlType::DateTime2(_) => {
+            if let ValueRef::Text(t) = val
+                && let Ok(s) = std::str::from_utf8(t)
+                && let Some(dt) = pockettsql_catalog::parse_datetime_any(s)
+            {
+                return Ok(FastCellRef::DateTime2(dt));
+            }
+            Ok(FastCellRef::Owned(sqlite_value_to_sql_value(val, expected)?))
+        }
+        SqlType::DateTimeOffset(_) => {
+            if let ValueRef::Text(t) = val
+                && let Ok(s) = std::str::from_utf8(t)
+                && let Some((dt, offset_minutes)) = pockettsql_catalog::tz::parse_datetimeoffset_any(s)
+            {
+                return Ok(FastCellRef::DateTimeOffset { dt, offset_minutes });
+            }
+            Ok(FastCellRef::Owned(sqlite_value_to_sql_value(val, expected)?))
+        }
+        _ => Ok(FastCellRef::Owned(sqlite_value_to_sql_value(val, expected)?)),
     }
 }

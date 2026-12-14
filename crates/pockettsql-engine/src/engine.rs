@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use pockettsql_catalog::{Instance, SessionRuntimeInfo};
 use pockettsql_parser::{Batch, SetExpr, Stmt, TableFactor, parse_batches};
-use pockettsql_types::SqlError;
+use pockettsql_types::{ColumnMeta, SqlError, SqlType};
 use parking_lot::{Mutex, RwLock};
 use rusqlite::OptionalExtension;
 
@@ -242,7 +242,7 @@ pub struct ParsedBatchEntry {
 
 #[derive(Default)]
 pub struct SharedParseCache {
-    pub map: RwLock<HashMap<String, ParsedBatchEntry>>,
+    pub map: RwLock<HashMap<Arc<str>, ParsedBatchEntry>>,
     pub epoch: AtomicU64,
 }
 
@@ -251,12 +251,23 @@ impl SharedParseCache {
         self.map.read().get(sql).cloned()
     }
 
-    pub fn insert(&self, sql: String, entry: ParsedBatchEntry) {
+    pub fn get_keyed(&self, sql: &str) -> Option<(Arc<str>, ParsedBatchEntry)> {
+        let g = self.map.read();
+        g.get_key_value(sql)
+            .map(|(k, v)| (Arc::clone(k), v.clone()))
+    }
+
+    pub fn insert(&self, sql: &str, entry: ParsedBatchEntry) -> Arc<str> {
+        let key: Arc<str> = Arc::from(sql);
         let mut guard = self.map.write();
+        if let Some((existing_k, _)) = guard.get_key_value(sql) {
+            return Arc::clone(existing_k);
+        }
         if guard.len() >= 1024 {
             guard.clear();
         }
-        guard.insert(sql, entry);
+        guard.insert(Arc::clone(&key), entry);
+        key
     }
 
     pub fn clear(&self) {
@@ -270,6 +281,163 @@ impl SharedParseCache {
 }
 
 pub type ParseCache = Arc<SharedParseCache>;
+
+#[derive(Debug, Clone)]
+pub struct CachedVarDecl {
+    pub orig_name: Box<str>,
+    pub name_lower: Box<str>,
+    pub sql_type: SqlType,
+}
+
+#[derive(Default)]
+pub struct SharedPdefCache {
+    pub map: RwLock<HashMap<Box<str>, Arc<[CachedVarDecl]>>>,
+}
+
+impl SharedPdefCache {
+    pub fn get(&self, pdef: &str) -> Option<Arc<[CachedVarDecl]>> {
+        self.map.read().get(pdef).cloned()
+    }
+
+    pub fn insert(&self, pdef: &str, decls: Arc<[CachedVarDecl]>) {
+        let mut guard = self.map.write();
+        if guard.len() >= 512 {
+            guard.clear();
+        }
+        guard.insert(Box::from(pdef), decls);
+    }
+
+    pub fn clear(&self) {
+        self.map.write().clear();
+    }
+}
+
+#[derive(Debug)]
+pub enum CompiledParamSlot {
+    Literal(rusqlite::types::Value),
+    RpcVar {
+        var_lower: Box<str>,
+        param_pos: usize,
+        sql_type: SqlType,
+    },
+}
+
+#[derive(Debug)]
+pub struct CompiledSelectPlan {
+    pub sqlite_sql: Box<str>,
+    pub columns: Box<[ColumnMeta]>,
+    pub slots: Box<[CompiledParamSlot]>,
+}
+
+struct PlanBucketEntry {
+    db_lower: Arc<str>,
+    schema_ver: u64,
+    sql: Arc<str>,
+    pdef: Arc<str>,
+    plan: Arc<CompiledSelectPlan>,
+}
+
+#[derive(Default)]
+pub struct SharedPlanCache {
+    buckets: RwLock<HashMap<u64, Vec<PlanBucketEntry>>>,
+    count: AtomicUsize,
+}
+
+#[inline]
+pub fn hash_plan_key(db_lower: &str, schema_ver: u64, sql: &str, pdef: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ schema_ver.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    for b in db_lower.as_bytes() {
+        h = (h ^ (*b as u64)).wrapping_mul(0x1000_0000_01b3);
+    }
+    h ^= 0xff;
+    for b in sql.as_bytes() {
+        h = (h ^ (*b as u64)).wrapping_mul(0x1000_0000_01b3);
+    }
+    h ^= 0xfe;
+    for b in pdef.as_bytes() {
+        h = (h ^ (*b as u64)).wrapping_mul(0x1000_0000_01b3);
+    }
+    h
+}
+
+pub type PlanCacheHit = (Arc<str>, Arc<str>, Arc<str>, Arc<CompiledSelectPlan>);
+
+impl SharedPlanCache {
+    #[inline]
+    pub fn get(
+        &self,
+        hash: u64,
+        db_lower: &str,
+        schema_ver: u64,
+        sql: &str,
+        pdef: &str,
+    ) -> Option<PlanCacheHit> {
+        let g = self.buckets.read();
+        let list = g.get(&hash)?;
+        list.iter()
+            .find(|e| {
+                e.schema_ver == schema_ver
+                    && &*e.db_lower == db_lower
+                    && &*e.sql == sql
+                    && &*e.pdef == pdef
+            })
+            .map(|e| {
+                (
+                    Arc::clone(&e.db_lower),
+                    Arc::clone(&e.sql),
+                    Arc::clone(&e.pdef),
+                    Arc::clone(&e.plan),
+                )
+            })
+    }
+
+    pub fn insert(
+        &self,
+        hash: u64,
+        db_lower: &str,
+        schema_ver: u64,
+        sql: &str,
+        pdef: &str,
+        plan: Arc<CompiledSelectPlan>,
+    ) -> PlanCacheHit {
+        let db_k: Arc<str> = Arc::from(db_lower);
+        let sql_k: Arc<str> = Arc::from(sql);
+        let pdef_k: Arc<str> = Arc::from(pdef);
+        let mut g = self.buckets.write();
+        if self.count.load(Ordering::Relaxed) >= 1024 {
+            g.clear();
+            self.count.store(0, Ordering::Relaxed);
+        }
+        let list = g.entry(hash).or_default();
+        if let Some(existing) = list.iter().find(|e| {
+            e.schema_ver == schema_ver
+                && &*e.db_lower == db_lower
+                && &*e.sql == sql
+                && &*e.pdef == pdef
+        }) {
+            return (
+                Arc::clone(&existing.db_lower),
+                Arc::clone(&existing.sql),
+                Arc::clone(&existing.pdef),
+                Arc::clone(&existing.plan),
+            );
+        }
+        list.push(PlanBucketEntry {
+            db_lower: Arc::clone(&db_k),
+            schema_ver,
+            sql: Arc::clone(&sql_k),
+            pdef: Arc::clone(&pdef_k),
+            plan: Arc::clone(&plan),
+        });
+        self.count.fetch_add(1, Ordering::Relaxed);
+        (db_k, sql_k, pdef_k, plan)
+    }
+
+    pub fn clear(&self) {
+        self.buckets.write().clear();
+        self.count.store(0, Ordering::Relaxed);
+    }
+}
 
 pub(crate) fn stmt_contains_write(stmt: &Stmt) -> bool {
     match stmt {
@@ -474,6 +642,8 @@ pub struct Engine {
     next_session_id: AtomicU64,
     metrics: Arc<EngineMetrics>,
     parse_cache: ParseCache,
+    pdef_cache: Arc<SharedPdefCache>,
+    plan_cache: Arc<SharedPlanCache>,
     agent_last_runs: Mutex<HashMap<Vec<u8>, Instant>>,
 }
 
@@ -498,6 +668,8 @@ impl Engine {
             next_session_id: AtomicU64::new(51),
             metrics: Arc::new(EngineMetrics::default()),
             parse_cache: Arc::new(SharedParseCache::default()),
+            pdef_cache: Arc::new(SharedPdefCache::default()),
+            plan_cache: Arc::new(SharedPlanCache::default()),
             agent_last_runs: Mutex::new(HashMap::new()),
         })
     }
@@ -530,7 +702,7 @@ impl Engine {
         let entry = build_parsed_batch_entry(parsed);
         let batches = Arc::clone(&entry.batches);
         if sql.len() <= 8192 {
-            self.parse_cache.insert(sql.to_string(), entry);
+            self.parse_cache.insert(sql, entry);
         }
         Ok(batches)
     }
@@ -544,6 +716,8 @@ impl Engine {
             login_name,
             Arc::clone(&self.metrics),
             Arc::clone(&self.parse_cache),
+            Arc::clone(&self.pdef_cache),
+            Arc::clone(&self.plan_cache),
         )
     }
 

@@ -241,6 +241,28 @@ impl LockManager {
             self.cv.notify_all();
         }
     }
+
+    pub fn active_locks_snapshot(&self) -> Vec<(u64, String, i64, Option<String>, &'static str)> {
+        let st = self.state.lock();
+        let mut out = Vec::new();
+        for (key, holders) in &st.holders {
+            for (&tx_id, &mode) in holders {
+                let mstr = match mode {
+                    LockMode::Shared => "S",
+                    LockMode::Update => "U",
+                    LockMode::Exclusive => "X",
+                };
+                out.push((
+                    tx_id,
+                    key.db.clone(),
+                    key.table_oid,
+                    key.row_key.clone(),
+                    mstr,
+                ));
+            }
+        }
+        out
+    }
 }
 
 pub struct SnapshotManager {

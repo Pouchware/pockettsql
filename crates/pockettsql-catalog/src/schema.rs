@@ -2116,7 +2116,12 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
 
         DROP VIEW IF EXISTS __view_sys_dm_os_host_info;
         CREATE VIEW __view_sys_dm_os_host_info AS
-        SELECT 'Linux' AS host_platform, 'Ubuntu' AS host_distribution, '22.04' AS host_release, 'en-US' AS os_language_version;
+        SELECT 'Linux' AS host_platform,
+               '' AS host_distribution,
+               '' AS host_release,
+               '' AS host_service_pack_level,
+               CAST(NULL AS INTEGER) AS host_sku,
+               1033 AS os_language_version;
 
         DROP VIEW IF EXISTS __view_sys_dm_db_partition_stats;
         CREATE VIEW __view_sys_dm_db_partition_stats AS
@@ -5537,7 +5542,9 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
                 sys_col(1, "host_platform", SqlType::NVarChar(Some(256)), false),
                 sys_col(2, "host_distribution", SqlType::NVarChar(Some(256)), false),
                 sys_col(3, "host_release", SqlType::NVarChar(Some(256)), false),
-                sys_col(4, "os_language_version", SqlType::NVarChar(Some(256)), false),
+                sys_col(4, "host_service_pack_level", SqlType::NVarChar(Some(256)), false),
+                sys_col(5, "host_sku", SqlType::Int, true),
+                sys_col(6, "os_language_version", SqlType::Int, false),
             ],
         )),
         ("SYS", "DM_DB_PARTITION_STATS") => Some((

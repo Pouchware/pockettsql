@@ -2140,7 +2140,24 @@ impl Session {
             Some(13) => "SP_PREPEXEC".to_string(),
             Some(14) => "SP_PREPEXEC".to_string(),
             Some(15) => "SP_UNPREPARE".to_string(),
-            _ => call.proc_name.to_ascii_uppercase(),
+            _ => {
+                let parts: Vec<String> = call
+                    .proc_name
+                    .split('.')
+                    .map(|p| p.trim().trim_matches(|c| c == '[' || c == ']').to_ascii_uppercase())
+                    .collect();
+                match parts.as_slice() {
+                    [proc] => proc.clone(),
+                    [sch, proc] if sch == "SYS" || sch == "DBO" => proc.clone(),
+                    [_db, sch, proc]
+                        if (sch == "SYS" || sch == "DBO")
+                            && (proc.starts_with("SP_") || proc.starts_with("XP_")) =>
+                    {
+                        proc.clone()
+                    }
+                    _ => call.proc_name.to_ascii_uppercase(),
+                }
+            }
         };
 
         let mut outputs = Vec::new();
@@ -7275,6 +7292,14 @@ impl Session {
                 }
             }
         }
+        if let Some(exp @ (SqlType::TinyInt | SqlType::SmallInt | SqlType::Int)) = expected {
+            let decoded = match raw {
+                rusqlite::types::ValueRef::Null => SqlValue::Null,
+                rusqlite::types::ValueRef::Integer(i) => SqlValue::BigInt(i),
+                _ => sqlite_value_to_sql_value(raw, &bound.columns[0].sql_type)?,
+            };
+            return coerce_value(decoded, exp);
+        }
         sqlite_value_to_sql_value(raw, target_ty)
     }
 
@@ -10532,8 +10557,24 @@ impl Session {
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
         if let Some((io_meta, io_trigs)) = self.resolve_instead_of_target(&ins.table, TriggerEvent::Insert)? {
+            let canon_key = format!(
+                "{}.{}.{}",
+                self.current_db_lower,
+                io_meta.schema_name.to_ascii_lowercase(),
+                io_meta.table_name.to_ascii_lowercase()
+            );
+            let allow_id = self.identity_insert_table.as_deref() == Some(canon_key.as_str());
             let target_cols: Vec<String> = if ins.columns.is_empty() {
-                io_meta.columns.iter().map(|c| c.name.clone()).collect()
+                io_meta
+                    .columns
+                    .iter()
+                    .filter(|c| {
+                        !c.is_computed
+                            && !matches!(c.sql_type, SqlType::RowVersion)
+                            && (!c.is_identity || allow_id)
+                    })
+                    .map(|c| c.name.clone())
+                    .collect()
             } else {
                 ins.columns.clone()
             };
@@ -13864,9 +13905,24 @@ pub(crate) fn coerce_value(val: SqlValue, target: &SqlType) -> Result<SqlValue, 
     }
     match target {
         SqlType::Bit => Ok(SqlValue::Bit(val.as_bool()?.unwrap_or(false))),
-        SqlType::TinyInt => Ok(SqlValue::TinyInt(val.as_i64()?.unwrap_or(0) as u8)),
-        SqlType::SmallInt => Ok(SqlValue::SmallInt(val.as_i64()?.unwrap_or(0) as i16)),
-        SqlType::Int => Ok(SqlValue::Int(val.as_i64()?.unwrap_or(0) as i32)),
+        SqlType::TinyInt => {
+            let v = val.as_i64()?.unwrap_or(0);
+            u8::try_from(v).map(SqlValue::TinyInt).map_err(|_| {
+                SqlError::new(220, 16, 2, "Arithmetic overflow error for data type tinyint.")
+            })
+        }
+        SqlType::SmallInt => {
+            let v = val.as_i64()?.unwrap_or(0);
+            i16::try_from(v).map(SqlValue::SmallInt).map_err(|_| {
+                SqlError::new(220, 16, 2, "Arithmetic overflow error for data type smallint.")
+            })
+        }
+        SqlType::Int => {
+            let v = val.as_i64()?.unwrap_or(0);
+            i32::try_from(v).map(SqlValue::Int).map_err(|_| {
+                SqlError::new(220, 16, 2, "Arithmetic overflow error for data type int.")
+            })
+        }
         SqlType::BigInt => Ok(SqlValue::BigInt(val.as_i64()?.unwrap_or(0))),
         SqlType::Decimal { scale, .. } => match val {
             SqlValue::Decimal(d) => Ok(SqlValue::Decimal(d.rescale(*scale)?)),

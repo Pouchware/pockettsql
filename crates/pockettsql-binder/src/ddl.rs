@@ -851,6 +851,9 @@ fn build_column_sql_with_scope_named(
             SqlError::new(448, 16, 1, format!("Invalid collation '{col_raw}'."))
         })?;
         parts.push(format!("TEXT COLLATE {canon}"));
+    } else if is_single_pk && col.identity.is_none() && eff_ty.is_integer() {
+        // Avoid SQLite's `INTEGER PRIMARY KEY` rowid alias so inserting NULL raises Msg 515.
+        parts.push("INT".into());
     } else {
         parts.push(sql_type_to_sqlite_affinity(&eff_ty).into());
     }

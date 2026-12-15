@@ -13,8 +13,17 @@ pub fn guid_from_bytes_le(le: [u8; 16]) -> [u8; 16] {
 }
 
 pub fn parse_guid_str(s: &str) -> Result<[u8; 16], SqlError> {
-    let trimmed = s.trim().trim_matches(|c| c == '{' || c == '}');
-    let parsed = Uuid::parse_str(trimmed)
+    let inner = s.trim().trim_start_matches('{').trim_end_matches('}');
+    let candidate = if inner.len() > 36 {
+        if inner.is_char_boundary(36) {
+            &inner[..36]
+        } else {
+            return Err(SqlError::conversion_failed(s, "uniqueidentifier"));
+        }
+    } else {
+        inner
+    };
+    let parsed = Uuid::parse_str(candidate)
         .map_err(|_| SqlError::conversion_failed(s, "uniqueidentifier"))?;
     Ok(*parsed.as_bytes())
 }

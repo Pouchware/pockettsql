@@ -17,6 +17,17 @@ pub fn sqlite_table_ref(phys: &str) -> String {
     }
 }
 
+fn format_dt_sqlite(dt: chrono::NaiveDateTime) -> String {
+    let nanos = dt.and_utc().timestamp_subsec_nanos();
+    if nanos.is_multiple_of(1_000_000) {
+        dt.format("%Y-%m-%d %H:%M:%S%.3f").to_string()
+    } else {
+        let frac7 = format!("{:07}", nanos / 100);
+        let trimmed = frac7.trim_end_matches('0');
+        format!("{}.{}", dt.format("%Y-%m-%d %H:%M:%S"), trimmed)
+    }
+}
+
 pub fn sql_value_to_sqlite_param(val: &SqlValue) -> SqliteValue {
     match val {
         SqlValue::Null => SqliteValue::Null,
@@ -32,15 +43,13 @@ pub fn sql_value_to_sqlite_param(val: &SqlValue) -> SqliteValue {
         SqlValue::Binary(b) => SqliteValue::Blob(b.clone()),
         SqlValue::Guid(g) => SqliteValue::Blob(g.to_vec()),
         SqlValue::Date(d) => SqliteValue::Text(d.format("%Y-%m-%d").to_string()),
-        SqlValue::DateTime2(dt) => {
-            SqliteValue::Text(dt.format("%Y-%m-%d %H:%M:%S%.3f").to_string())
-        }
+        SqlValue::DateTime2(dt) => SqliteValue::Text(format_dt_sqlite(*dt)),
         SqlValue::DateTimeOffset { dt, offset_minutes } => {
             let sign = if *offset_minutes >= 0 { '+' } else { '-' };
             let abs = offset_minutes.abs();
             SqliteValue::Text(format!(
                 "{} {}{:02}:{:02}",
-                dt.format("%Y-%m-%d %H:%M:%S%.3f"),
+                format_dt_sqlite(*dt),
                 sign,
                 abs / 60,
                 abs % 60

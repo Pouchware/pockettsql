@@ -1984,9 +1984,7 @@ impl Session {
             Ok(b) => b,
             Err(e) => {
                 self.last_error = e.number;
-                if self.xact_abort && self.trancount > 0 {
-                    let _ = self.rollback_tx(None);
-                }
+                // Parse/compile errors do NOT honor SET XACT_ABORT ON in SQL Server
                 self.metrics.record_error(e.number);
                 self.metrics
                     .record_query_duration_for_session(self.session_id, started.elapsed().as_micros() as u64);

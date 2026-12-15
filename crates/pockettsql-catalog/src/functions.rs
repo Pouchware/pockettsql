@@ -5322,7 +5322,398 @@ fn parse_datetime_plain(t: &str) -> Option<NaiveDateTime> {
             return Some(NaiveDateTime::new(d, tm));
         }
     }
+    if let Some(tm) = parse_tsql_time_flex(t)
+        && let Some(d) = NaiveDate::from_ymd_opt(1900, 1, 1)
+    {
+        return Some(NaiveDateTime::new(d, tm));
+    }
+    if let Some(dt) = parse_tsql_monthname_date(t) {
+        return Some(dt);
+    }
     None
+}
+
+#[inline]
+fn expand_tsql_2digit_year(y: i32) -> i32 {
+    if y <= 49 { 2000 + y } else { 1900 + y }
+}
+
+fn parse_tsql_time_flex(raw: &str) -> Option<NaiveTime> {
+    let mut s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let mut is_pm: Option<bool> = None;
+    let bytes = s.as_bytes();
+    if bytes.len() >= 2 {
+        let last2 = &bytes[bytes.len() - 2..];
+        let mer = if last2.eq_ignore_ascii_case(b"am") {
+            Some(false)
+        } else if last2.eq_ignore_ascii_case(b"pm") {
+            Some(true)
+        } else {
+            None
+        };
+        if let Some(pm) = mer {
+            let before = &s[..s.len() - 2];
+            if before
+                .as_bytes()
+                .last()
+                .is_some_and(|b| b.is_ascii_digit() || b.is_ascii_whitespace())
+            {
+                is_pm = Some(pm);
+                s = before.trim_end();
+            }
+        }
+    }
+    let (hh_str, rest) = s.split_once(':')?;
+    if hh_str.is_empty() || hh_str.len() > 2 || !hh_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let hh_raw: u32 = hh_str.parse().ok()?;
+
+    let (mm, ss, ns) = if let Some((mm_str, after_colon)) = rest.split_once(':') {
+        if mm_str.is_empty() || mm_str.len() > 2 || !mm_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let mm: u32 = mm_str.parse().ok()?;
+        if let Some((ss_str, frac_str)) = after_colon.split_once('.') {
+            if ss_str.is_empty()
+                || ss_str.len() > 2
+                || !ss_str.bytes().all(|b| b.is_ascii_digit())
+                || frac_str.is_empty()
+                || frac_str.len() > 9
+                || !frac_str.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            let ss: u32 = ss_str.parse().ok()?;
+            let mut ns: u32 = frac_str.parse().ok()?;
+            for _ in frac_str.len()..9 {
+                ns *= 10;
+            }
+            (mm, ss, ns)
+        } else if let Some((ss_str, ms_str)) = after_colon.split_once(':') {
+            // SQL Server colon-millisecond notation `HH:MM:SS:fff` (up to 3 digits)
+            if ss_str.is_empty()
+                || ss_str.len() > 2
+                || !ss_str.bytes().all(|b| b.is_ascii_digit())
+                || ms_str.is_empty()
+                || ms_str.len() > 3
+                || !ms_str.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            let ss: u32 = ss_str.parse().ok()?;
+            let ms: u32 = ms_str.parse().ok()?;
+            (mm, ss, ms * 1_000_000)
+        } else {
+            if after_colon.is_empty()
+                || after_colon.len() > 2
+                || !after_colon.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            let ss: u32 = after_colon.parse().ok()?;
+            (mm, ss, 0)
+        }
+    } else if let Some((mm_str, ss_str)) = rest.split_once('.') {
+        // SQL Server supports `HH:MM.SS`
+        if mm_str.is_empty()
+            || mm_str.len() > 2
+            || !mm_str.bytes().all(|b| b.is_ascii_digit())
+            || ss_str.is_empty()
+            || ss_str.len() > 2
+            || !ss_str.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        (mm_str.parse().ok()?, ss_str.parse().ok()?, 0)
+    } else {
+        if rest.is_empty() || rest.len() > 2 || !rest.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        (rest.parse().ok()?, 0, 0)
+    };
+
+    if mm > 59 || ss > 59 {
+        return None;
+    }
+    let hh = match is_pm {
+        Some(pm) => {
+            if !(1..=12).contains(&hh_raw) {
+                return None;
+            }
+            if pm {
+                if hh_raw == 12 { 12 } else { hh_raw + 12 }
+            } else if hh_raw == 12 {
+                0
+            } else {
+                hh_raw
+            }
+        }
+        None => {
+            if hh_raw > 23 {
+                return None;
+            }
+            hh_raw
+        }
+    };
+    NaiveTime::from_hms_nano_opt(hh, mm, ss, ns)
+}
+
+fn parse_tsql_month_token(tok: &str) -> Option<u32> {
+    match tok.to_ascii_lowercase().as_str() {
+        "jan" | "january" => Some(1),
+        "feb" | "february" => Some(2),
+        "mar" | "march" => Some(3),
+        "apr" | "april" => Some(4),
+        "may" => Some(5),
+        "jun" | "june" => Some(6),
+        "jul" | "july" => Some(7),
+        "aug" | "august" => Some(8),
+        "sep" | "sept" | "september" => Some(9),
+        "oct" | "october" => Some(10),
+        "nov" | "november" => Some(11),
+        "dec" | "december" => Some(12),
+        _ => None,
+    }
+}
+
+fn parse_tsql_monthname_date(raw: &str) -> Option<NaiveDateTime> {
+    let s = raw.trim();
+    if s.is_empty() || !s.bytes().any(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    // Peel optional trailing time substring (must contain `:` and parse via parse_tsql_time_flex).
+    let mut date_part = s;
+    let mut time_val = NaiveTime::from_hms_opt(0, 0, 0)?;
+    if s.contains(':') {
+        let mut found_split = None;
+        for (idx, b) in s.bytes().enumerate() {
+            if b.is_ascii_whitespace() || b == b',' {
+                let tail = s[idx + 1..].trim();
+                if tail.contains(':') && let Some(tm) = parse_tsql_time_flex(tail) {
+                    found_split = Some((s[..idx].trim_end_matches([',', ' ', '\t']), tm));
+                    break;
+                }
+            }
+        }
+        let (dp, tm) = found_split?;
+        date_part = dp;
+        time_val = tm;
+    }
+
+    // Tokenize into ASCII alpha runs and ASCII digit runs (reject unexpected symbols other than whitespace/comma).
+    let mut tokens: Vec<&str> = Vec::with_capacity(4);
+    let bytes = date_part.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() || b == b',' {
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_alphabetic() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            tokens.push(&date_part[start..i]);
+        } else if b.is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            tokens.push(&date_part[start..i]);
+        } else {
+            return None;
+        }
+    }
+    if tokens.len() < 2 || tokens.len() > 3 {
+        return None;
+    }
+
+    let mut month_opt: Option<u32> = None;
+    let mut nums: Vec<(usize, i32)> = Vec::with_capacity(2);
+    for tok in &tokens {
+        if tok.bytes().all(|b| b.is_ascii_alphabetic()) {
+            if month_opt.is_some() {
+                return None;
+            }
+            month_opt = parse_tsql_month_token(tok);
+            month_opt?;
+        } else {
+            if tok.len() == 3 || tok.len() > 4 {
+                return None;
+            }
+            let val: i32 = tok.parse().ok()?;
+            nums.push((tok.len(), val));
+        }
+    }
+    let month = month_opt?;
+    let (year, day) = match nums.as_slice() {
+        [(len, val)] => {
+            if *len != 4 {
+                return None;
+            }
+            (*val, 1u32)
+        }
+        [(l1, v1), (l2, v2)] => {
+            if *l1 == 4 && *l2 == 4 {
+                return None;
+            }
+            if *l1 == 4 {
+                (*v1, (*v2).try_into().ok()?)
+            } else if *l2 == 4 {
+                (*v2, (*v1).try_into().ok()?)
+            } else {
+                (expand_tsql_2digit_year(*v2), (*v1).try_into().ok()?)
+            }
+        }
+        _ => return None,
+    };
+    if year <= 0 {
+        return None;
+    }
+    let d = NaiveDate::from_ymd_opt(year, month, day)?;
+    Some(NaiveDateTime::new(d, time_val))
+}
+
+fn parse_tsql_datetime_flex(raw: &str, dateformat: &str) -> Option<NaiveDateTime> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let bytes = t.as_bytes();
+    if bytes[0].is_ascii_alphabetic() {
+        return parse_tsql_monthname_date(t);
+    }
+    let is_sep = |b: u8| b == b'-' || b == b'/' || b == b'.';
+    let skip_ws = |mut idx: usize| -> usize {
+        while idx < bytes.len() && (bytes[idx] == b' ' || bytes[idx] == b'\t') {
+            idx += 1;
+        }
+        idx
+    };
+    let read_digits = |start: usize| -> Option<(usize, &str)> {
+        let mut idx = start;
+        while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+            idx += 1;
+        }
+        if idx == start {
+            None
+        } else {
+            Some((idx, &t[start..idx]))
+        }
+    };
+
+    // Pure digit date forms: YYYY / YYMMDD / YYYYMMDD (+ optional whitespace + time)
+    if let Some((end0, d0)) = read_digits(0)
+        && (end0 == bytes.len() || bytes[end0] == b' ' || bytes[end0] == b'\t')
+        && !t[end0..].trim_start().starts_with(['-', '/', '.'])
+    {
+        let rem = t[end0..].trim_start();
+        if rem.is_empty() || rem.contains(':') {
+            let tm = if rem.is_empty() {
+                NaiveTime::from_hms_opt(0, 0, 0)?
+            } else {
+                parse_tsql_time_flex(rem)?
+            };
+            if d0.len() == 4 {
+                let y: i32 = d0.parse().ok()?;
+                if y > 0 {
+                    let d = NaiveDate::from_ymd_opt(y, 1, 1)?;
+                    return Some(NaiveDateTime::new(d, tm));
+                }
+            } else if d0.len() == 6 {
+                let yy: i32 = d0[0..2].parse().ok()?;
+                let mm: u32 = d0[2..4].parse().ok()?;
+                let dd: u32 = d0[4..6].parse().ok()?;
+                let d = NaiveDate::from_ymd_opt(expand_tsql_2digit_year(yy), mm, dd)?;
+                return Some(NaiveDateTime::new(d, tm));
+            } else if d0.len() == 8 {
+                let yyyy: i32 = d0[0..4].parse().ok()?;
+                let mm: u32 = d0[4..6].parse().ok()?;
+                let dd: u32 = d0[6..8].parse().ok()?;
+                if yyyy > 0 {
+                    let d = NaiveDate::from_ymd_opt(yyyy, mm, dd)?;
+                    return Some(NaiveDateTime::new(d, tm));
+                }
+            }
+            return None;
+        }
+        return parse_tsql_monthname_date(t);
+    }
+
+    // Separated 3-part numeric dates with `-`, `/`, `.` and arbitrary horizontal whitespace around separators
+    let (mut pos, p0) = read_digits(0)?;
+    pos = skip_ws(pos);
+    if pos >= bytes.len() || !is_sep(bytes[pos]) {
+        return parse_tsql_monthname_date(t);
+    }
+    pos = skip_ws(pos + 1);
+    let (mut pos, p1) = read_digits(pos)?;
+    pos = skip_ws(pos);
+    if pos >= bytes.len() || !is_sep(bytes[pos]) {
+        return None;
+    }
+    pos = skip_ws(pos + 1);
+    let (pos, p2) = read_digits(pos)?;
+
+    for p in [p0, p1, p2] {
+        if p.len() == 3 || p.len() > 4 {
+            return None;
+        }
+    }
+    let four_count = [p0, p1, p2].iter().filter(|p| p.len() == 4).count();
+    if four_count > 1 {
+        return None;
+    }
+
+    let rem = &t[pos..];
+    let tm = if rem.is_empty() {
+        NaiveTime::from_hms_opt(0, 0, 0)?
+    } else if rem.starts_with([' ', '\t']) {
+        parse_tsql_time_flex(rem.trim_start())?
+    } else if rem.starts_with(['T', 't']) {
+        // SQL Server rejects spaces immediately after 'T' or around separators when 'T' is used
+        let after_t = &rem[1..];
+        if after_t.starts_with(|c: char| c.is_ascii_whitespace()) {
+            return None;
+        }
+        parse_tsql_time_flex(after_t)?
+    } else {
+        return None;
+    };
+
+    let n0: i32 = p0.parse().ok()?;
+    let n1: i32 = p1.parse().ok()?;
+    let n2: i32 = p2.parse().ok()?;
+    let df = dateformat.to_ascii_lowercase();
+    let d_before_m = matches!(df.as_str(), "dmy" | "ydm" | "dym");
+
+    let (year, m_i32, d_i32) = if p0.len() == 4 {
+        if d_before_m { (n0, n2, n1) } else { (n0, n1, n2) }
+    } else if p1.len() == 4 {
+        if d_before_m { (n1, n2, n0) } else { (n1, n0, n2) }
+    } else if p2.len() == 4 {
+        if d_before_m { (n2, n1, n0) } else { (n2, n0, n1) }
+    } else {
+        match df.as_str() {
+            "dmy" => (expand_tsql_2digit_year(n2), n1, n0),
+            "ymd" => (expand_tsql_2digit_year(n0), n1, n2),
+            "ydm" => (expand_tsql_2digit_year(n0), n2, n1),
+            "myd" => (expand_tsql_2digit_year(n1), n0, n2),
+            "dym" => (expand_tsql_2digit_year(n1), n2, n0),
+            _ => (expand_tsql_2digit_year(n2), n0, n1),
+        }
+    };
+    if year <= 0 {
+        return None;
+    }
+    let date = NaiveDate::from_ymd_opt(year, m_i32.try_into().ok()?, d_i32.try_into().ok()?)?;
+    Some(NaiveDateTime::new(date, tm))
 }
 
 pub fn parse_datetime_any(s: &str) -> Option<NaiveDateTime> {
@@ -5354,6 +5745,9 @@ pub fn parse_datetime_with_dateformat(s: &str, dateformat: &str) -> Option<Naive
 }
 
 fn parse_datetime_plain_with_df(t: &str, dateformat: &str) -> Option<NaiveDateTime> {
+    if let Some(dt) = parse_tsql_datetime_flex(t, dateformat) {
+        return Some(dt);
+    }
     let df_fmts: &[&str] = match dateformat.to_ascii_lowercase().as_str() {
         "dmy" => &[
             "%d/%m/%y %H:%M:%S%.f",

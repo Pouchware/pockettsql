@@ -365,12 +365,15 @@ impl SnapshotManager {
     }
 
     pub fn set_db_flags(&self, db: &str, allow_snapshot: Option<bool>, rcsi: Option<bool>) {
-        if allow_snapshot == Some(true) || rcsi == Some(true) {
-            self.any_snapshot_enabled.store(true, Ordering::Release);
-        }
+        self.any_snapshot_enabled.store(true, Ordering::Release);
         let key = db.to_ascii_lowercase();
+        let default_flags = if key == "master" || key == "msdb" {
+            (true, false)
+        } else {
+            (false, false)
+        };
         let mut guard = self.db_flags.lock();
-        let entry = guard.entry(key).or_insert((false, false));
+        let entry = guard.entry(key).or_insert(default_flags);
         if let Some(a) = allow_snapshot {
             entry.0 = a;
         }
@@ -380,14 +383,15 @@ impl SnapshotManager {
     }
 
     pub fn db_flags(&self, db: &str) -> (bool, bool) {
+        let default_allow = db.eq_ignore_ascii_case("master") || db.eq_ignore_ascii_case("msdb");
         if !self.any_snapshot_enabled.load(Ordering::Relaxed) {
-            return (false, false);
+            return (default_allow, false);
         }
         self.db_flags
             .lock()
             .get(&db.to_ascii_lowercase())
             .copied()
-            .unwrap_or((false, false))
+            .unwrap_or((default_allow, false))
     }
 
     pub fn begin_snapshot(&self, db: &str) -> u64 {

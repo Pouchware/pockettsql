@@ -991,28 +991,28 @@ impl<'a> Parser<'a> {
                         scale: s,
                     }
                 }
-                "CHAR" => SqlType::Char(self.parse_u16()?),
+                "CHAR" => SqlType::Char(self.parse_bounded_len("char", 8000)?),
                 "VARCHAR" => {
                     if self.eat_kw("MAX") {
                         SqlType::VarChar(None)
                     } else {
-                        SqlType::VarChar(Some(self.parse_u16()?))
+                        SqlType::VarChar(Some(self.parse_bounded_len("varchar", 8000)?))
                     }
                 }
-                "NCHAR" => SqlType::NChar(self.parse_u16()?),
+                "NCHAR" => SqlType::NChar(self.parse_bounded_len("nchar", 4000)?),
                 "NVARCHAR" => {
                     if self.eat_kw("MAX") {
                         SqlType::NVarChar(None)
                     } else {
-                        SqlType::NVarChar(Some(self.parse_u16()?))
+                        SqlType::NVarChar(Some(self.parse_bounded_len("nvarchar", 4000)?))
                     }
                 }
-                "BINARY" => SqlType::Binary(self.parse_u16()?),
+                "BINARY" => SqlType::Binary(self.parse_bounded_len("binary", 8000)?),
                 "VARBINARY" => {
                     if self.eat_kw("MAX") {
                         SqlType::VarBinary(None)
                     } else {
-                        SqlType::VarBinary(Some(self.parse_u16()?))
+                        SqlType::VarBinary(Some(self.parse_bounded_len("varbinary", 8000)?))
                     }
                 }
                 "TIME" => SqlType::Time(self.parse_u8()?),
@@ -1097,6 +1097,29 @@ impl<'a> Parser<'a> {
             }) => s
                 .parse::<u8>()
                 .map_err(|_| SqlError::syntax("Invalid numeric length/scale.", span.line)),
+            _ => Err(self.unexpected()),
+        }
+    }
+
+    fn parse_bounded_len(&mut self, ty_name: &str, max_len: u64) -> Result<u16, SqlError> {
+        match self.advance() {
+            Some(Token {
+                kind: TokenKind::IntLit(s),
+                ..
+            }) => {
+                let n = s.parse::<u64>().unwrap_or(u64::MAX);
+                if n == 0 || n > max_len {
+                    return Err(SqlError::new(
+                        131,
+                        15,
+                        2,
+                        format!(
+                            "The size ({n}) given to the type '{ty_name}' exceeds the maximum allowed for any data type ({max_len})."
+                        ),
+                    ));
+                }
+                Ok(n as u16)
+            }
             _ => Err(self.unexpected()),
         }
     }
@@ -1350,6 +1373,14 @@ impl<'a> Parser<'a> {
                     } else {
                         break;
                     }
+                }
+                if without_array_wrapper && root.is_some() {
+                    return Err(SqlError::new(
+                        13620,
+                        16,
+                        1,
+                        "ROOT option and WITHOUT_ARRAY_WRAPPER option cannot be used together in FOR JSON. Remove one of these options.",
+                    ));
                 }
                 for_json = Some(ForJsonSpec {
                     auto_mode,

@@ -5369,4 +5369,113 @@ mod tests {
         assert_eq!(rs_desc.rows[0][7], SqlValue::TinyInt(10));
         assert_eq!(rs_desc.rows[1][9], SqlValue::String("SQL_Latin1_General_CP1_CI_AS".into()));
     }
+
+    #[test]
+    fn wave16_babelfish_tsql_compat() {
+        let inst = Instance::in_memory().unwrap();
+        let engine = Engine::new(inst);
+        let mut sess = engine.open_session("master", "sa").unwrap();
+        let first_rs = |out: Vec<ExecOutput>| {
+            out.into_iter()
+                .find_map(|o| match o {
+                    ExecOutput::ResultSet(r) => Some(r),
+                    _ => None,
+                })
+                .unwrap()
+        };
+
+        // 1. JSON_QUERY 1-arg default '$', JSON_MODIFY lax/strict/append, FOR JSON ROOT+WITHOUT_ARRAY_WRAPPER
+        let rs_json = first_rs(
+            sess.execute_batch(
+                "SELECT JSON_QUERY(N'{\"a\":1,\"arr\":[10]}'),
+                        JSON_MODIFY(N'{\"name\":\"old\"}', N'lax $.name', N'new'),
+                        JSON_MODIFY(N'{\"items\":[1]}', N'append lax $.items', 2);",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs_json.rows[0][0].to_display_string(), "{\"a\":1,\"arr\":[10]}");
+        assert!(rs_json.rows[0][1].to_display_string().contains("\"new\""));
+        assert_eq!(rs_json.rows[0][2].to_display_string(), "{\"items\":[1,2]}");
+        assert_eq!(
+            sess.execute_batch(
+                "CREATE TABLE dbo.w16_j (id INT);
+                 GO
+                 SELECT id FROM dbo.w16_j FOR JSON PATH, ROOT('r'), WITHOUT_ARRAY_WRAPPER;",
+            )
+            .unwrap_err()
+            .number,
+            13620
+        );
+
+        // 2. DATETRUNC week/iso_week/millisecond/microsecond & DATEDIFF Msg 535 overflow
+        let rs_dt = first_rs(
+            sess.execute_batch(
+                "SELECT DATETRUNC(week, CAST('2020-04-15' AS DATE)),
+                        DATETRUNC(iso_week, CAST('2020-04-15' AS DATE)),
+                        DATEDIFF_BIG(millisecond, '1900-01-01', '2020-01-01');",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs_dt.rows[0][0].to_display_string(), "2020-04-12");
+        assert_eq!(rs_dt.rows[0][1].to_display_string(), "2020-04-13");
+        assert_eq!(
+            sess.execute_batch("SELECT DATEDIFF(millisecond, '1900-01-01', '2020-01-01');")
+                .unwrap_err()
+                .number,
+            535
+        );
+
+        // 3. TOP (N) PERCENT WITH TIES
+        sess.execute_batch(
+            "CREATE TABLE dbo.w16_top (id INT, grp INT);
+             INSERT INTO dbo.w16_top VALUES (1, 10), (2, 10), (3, 20), (4, 30);",
+        )
+        .unwrap();
+        let rs_top = first_rs(
+            sess.execute_batch("SELECT TOP (25) PERCENT WITH TIES id, grp FROM dbo.w16_top ORDER BY grp;")
+                .unwrap(),
+        );
+        assert_eq!(rs_top.rows.len(), 2);
+
+        // 4. Length bounds Msg 131
+        assert_eq!(
+            sess.execute_batch("CREATE TABLE dbo.w16_badlen (a NVARCHAR(4996));")
+                .unwrap_err()
+                .number,
+            131
+        );
+
+        // 5. Expanded catalog views & msdb policy views
+        sess.execute_batch("CREATE TYPE dbo.w16_dom FROM VARCHAR(20) NOT NULL;")
+            .unwrap();
+        let rs_sch = first_rs(
+            sess.execute_batch("SELECT * FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME = 'dbo';")
+                .unwrap(),
+        );
+        assert_eq!(rs_sch.columns.len(), 6);
+        let rs_dom = first_rs(
+            sess.execute_batch("SELECT * FROM INFORMATION_SCHEMA.DOMAINS WHERE DOMAIN_NAME = 'w16_dom';")
+                .unwrap(),
+        );
+        assert_eq!(rs_dom.columns.len(), 17);
+        assert_eq!(rs_dom.rows[0][4], SqlValue::Int(20));
+        let rs_cs = first_rs(sess.execute_batch("SELECT * FROM sys.syscharsets;").unwrap());
+        assert_eq!(rs_cs.columns.len(), 8);
+        let rs_dm = first_rs(
+            sess.execute_batch("SELECT * FROM sys.database_mirroring WHERE database_id = 1;")
+                .unwrap(),
+        );
+        assert_eq!(rs_dm.columns.len(), 21);
+        let rs_pc = first_rs(
+            sess.execute_batch("SELECT name, current_value FROM msdb.dbo.syspolicy_configuration ORDER BY name;")
+                .unwrap(),
+        );
+        assert_eq!(rs_pc.rows.len(), 3);
+        let rs_ph = first_rs(
+            sess.execute_batch("SELECT * FROM msdb.dbo.syspolicy_system_health_state;")
+                .unwrap(),
+        );
+        assert_eq!(rs_ph.columns.len(), 6);
+        assert_eq!(rs_ph.rows.len(), 0);
+    }
 }

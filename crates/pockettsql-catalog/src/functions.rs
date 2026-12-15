@@ -316,6 +316,14 @@ pub fn register_sqlite_extensions(
         let diff = apply_datediff(&part, u1, u2).ok_or_else(|| {
             tsql_udf_err(155, 15, 1, format!("'{part}' is not a recognized datediff option."))
         })?;
+        if diff < i32::MIN as i64 || diff > i32::MAX as i64 {
+            return Err(tsql_udf_err(
+                535,
+                16,
+                0,
+                "The datediff function resulted in an overflow. The number of dateparts separating two date/time instances is too large. Try to use datediff with a less precise datepart.",
+            ));
+        }
         Ok(Value::Integer(diff))
     })?;
     let rt_datediff_big = Arc::clone(&runtime);
@@ -2538,12 +2546,24 @@ pub fn register_sqlite_extensions(
         }
     })?;
 
-    conn.create_scalar_function("tsql_json_query", 2, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
-        if matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
+    conn.create_scalar_function("tsql_json_query", -1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+        if ctx.is_empty() || ctx.len() > 2 {
+            return Err(rusqlite::Error::UserFunctionError(
+                "TSQL_ERR_174_15_1:The json_query function requires 1 to 2 arguments.".into(),
+            ));
+        }
+        if matches!(ctx.get_raw(0), ValueRef::Null) {
             return Ok(Value::Null);
         }
+        let path = if ctx.len() == 2 {
+            if matches!(ctx.get_raw(1), ValueRef::Null) {
+                return Ok(Value::Null);
+            }
+            value_ref_to_string(ctx.get_raw(1))
+        } else {
+            "$".to_string()
+        };
         let json_str = value_ref_to_string(ctx.get_raw(0));
-        let path = value_ref_to_string(ctx.get_raw(1));
         let Ok(root) = serde_json::from_str::<serde_json::Value>(&json_str) else {
             return Err(rusqlite::Error::UserFunctionError(
                 "TSQL_ERR_13609_16_1:JSON text is not properly formatted.".into(),
@@ -2818,13 +2838,18 @@ pub fn register_sqlite_extensions(
         Ok(Value::Text(eo.format("%Y-%m-%d").to_string()))
     })?;
 
-    conn.create_scalar_function("tsql_datetrunc", 2, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    let rt_dt = Arc::clone(&runtime);
+    conn.create_scalar_function("tsql_datetrunc", 2, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, move |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
             return Ok(Value::Null);
         }
         let part = value_ref_to_string(ctx.get_raw(0)).trim().to_ascii_lowercase();
         let v = ctx.get_raw(1);
-        let Some((dt, _, _, date_only)) = parse_datetime_val(v) else {
+        let (datefirst, dfmt) = {
+            let r = rt_dt.read();
+            (r.datefirst, r.dateformat.clone())
+        };
+        let Some((dt, _, _, date_only)) = parse_datetime_val_fmt(v, &dfmt) else {
             let s = value_ref_to_string(v);
             return Err(rusqlite::Error::UserFunctionError(format!("Invalid date '{s}'").into()));
         };
@@ -2837,14 +2862,73 @@ pub fn register_sqlite_extensions(
                 NaiveDate::from_ymd_opt(d.year(), qm, 1).unwrap().and_hms_opt(0, 0, 0).unwrap()
             }
             "month" | "mm" | "m" => NaiveDate::from_ymd_opt(d.year(), d.month(), 1).unwrap().and_hms_opt(0, 0, 0).unwrap(),
-            "day" | "dd" | "d" => d.and_hms_opt(0, 0, 0).unwrap(),
+            "week" | "wk" | "ww" => {
+                let dow = d.weekday().num_days_from_monday() as i64 + 1;
+                let offset = (dow - datefirst as i64).rem_euclid(7);
+                (d - Duration::days(offset)).and_hms_opt(0, 0, 0).unwrap()
+            }
+            "iso_week" | "isowk" | "isoww" => {
+                let offset = d.weekday().num_days_from_monday() as i64;
+                (d - Duration::days(offset)).and_hms_opt(0, 0, 0).unwrap()
+            }
+            "dayofyear" | "dy" | "y" | "day" | "dd" | "d" => d.and_hms_opt(0, 0, 0).unwrap(),
             "hour" | "hh" => d.and_hms_opt(t.hour(), 0, 0).unwrap(),
             "minute" | "mi" | "n" => d.and_hms_opt(t.hour(), t.minute(), 0).unwrap(),
             "second" | "ss" | "s" => d.and_hms_opt(t.hour(), t.minute(), t.second()).unwrap(),
-            _ => dt,
+            "millisecond" | "ms" => d
+                .and_hms_nano_opt(
+                    t.hour(),
+                    t.minute(),
+                    t.second(),
+                    (t.nanosecond() / 1_000_000) * 1_000_000,
+                )
+                .unwrap_or(dt),
+            "microsecond" | "mcs" => d
+                .and_hms_nano_opt(
+                    t.hour(),
+                    t.minute(),
+                    t.second(),
+                    (t.nanosecond() / 1_000) * 1_000,
+                )
+                .unwrap_or(dt),
+            _ => {
+                return Err(tsql_udf_err(
+                    9810,
+                    16,
+                    1,
+                    format!("The datepart {part} is not supported by date function datetrunc."),
+                ));
+            }
         };
-        if date_only && matches!(part.as_str(), "year" | "yy" | "yyyy" | "quarter" | "qq" | "q" | "month" | "mm" | "m" | "day" | "dd" | "d") {
+        if date_only
+            && matches!(
+                part.as_str(),
+                "year"
+                    | "yy"
+                    | "yyyy"
+                    | "quarter"
+                    | "qq"
+                    | "q"
+                    | "month"
+                    | "mm"
+                    | "m"
+                    | "week"
+                    | "wk"
+                    | "ww"
+                    | "iso_week"
+                    | "isowk"
+                    | "isoww"
+                    | "dayofyear"
+                    | "dy"
+                    | "y"
+                    | "day"
+                    | "dd"
+                    | "d"
+            )
+        {
             Ok(Value::Text(truncated.date().format("%Y-%m-%d").to_string()))
+        } else if matches!(part.as_str(), "microsecond" | "mcs") {
+            Ok(Value::Text(truncated.format("%Y-%m-%d %H:%M:%S%.6f").to_string()))
         } else {
             Ok(Value::Text(truncated.format("%Y-%m-%d %H:%M:%S%.3f").to_string()))
         }
@@ -4246,20 +4330,40 @@ fn register_variant_udfs(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+fn strip_json_path_kw<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
+    let prefix = s.get(..kw.len())?;
+    if !prefix.eq_ignore_ascii_case(kw) {
+        return None;
+    }
+    let rest = &s[kw.len()..];
+    if rest.starts_with(char::is_whitespace) {
+        Some(rest.trim_start())
+    } else {
+        None
+    }
+}
+
 fn apply_json_modify(
     root: &mut serde_json::Value,
     path_raw: &str,
     new_val: Option<serde_json::Value>,
 ) -> Result<(), String> {
     let trimmed = path_raw.trim();
-    let (append_mode, strict_mode, path_only) = if let Some(rest) = trimmed.strip_prefix("append ").or_else(|| trimmed.strip_prefix("APPEND ")) {
-        (true, false, rest.trim())
-    } else if let Some(rest) = trimmed.strip_prefix("strict ").or_else(|| trimmed.strip_prefix("STRICT ")) {
-        (false, true, rest.trim())
+    let (append_mode, after_append) = if let Some(rest) = strip_json_path_kw(trimmed, "append") {
+        (true, rest)
     } else {
-        (false, false, trimmed)
+        (false, trimmed)
     };
-    let rest = path_only.strip_prefix('$').unwrap_or(path_only);
+    let (strict_mode, path_only) = if let Some(rest) = strip_json_path_kw(after_append, "strict") {
+        (true, rest)
+    } else if let Some(rest) = strip_json_path_kw(after_append, "lax") {
+        (false, rest)
+    } else {
+        (false, after_append)
+    };
+    let Some(rest) = path_only.strip_prefix('$') else {
+        return Err("TSQL_ERR_13607_16_3:JSON path is not properly formatted.".into());
+    };
     if rest.is_empty() {
         if let Some(v) = new_val {
             if append_mode {

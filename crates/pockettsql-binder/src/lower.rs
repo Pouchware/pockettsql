@@ -170,7 +170,12 @@ pub fn sqlite_value_to_sql_value(
                 ValueRef::Text(t) => std::str::from_utf8(t).unwrap_or("").to_string(),
                 _ => return Err(SqlError::conversion_failed("value", "date")),
             };
-            let dt = pockettsql_catalog::parse_datetime_any(&s)
+            if s.trim().is_empty() {
+                return Ok(SqlValue::Date(
+                    chrono::NaiveDate::from_ymd_opt(1900, 1, 1).unwrap(),
+                ));
+            }
+            let dt = pockettsql_catalog::functions::parse_datetime_with_dateformat(&s, "mdy")
                 .ok_or_else(|| SqlError::conversion_failed(&s, "date"))?;
             Ok(SqlValue::Date(dt.date()))
         }
@@ -179,7 +184,15 @@ pub fn sqlite_value_to_sql_value(
                 ValueRef::Text(t) => std::str::from_utf8(t).unwrap_or("").to_string(),
                 _ => return Err(SqlError::conversion_failed("value", "datetime2")),
             };
-            let dt = pockettsql_catalog::parse_datetime_any(&s)
+            if s.trim().is_empty() {
+                return Ok(SqlValue::DateTime2(
+                    chrono::NaiveDate::from_ymd_opt(1900, 1, 1)
+                        .unwrap()
+                        .and_hms_opt(0, 0, 0)
+                        .unwrap(),
+                ));
+            }
+            let dt = pockettsql_catalog::functions::parse_datetime_with_dateformat(&s, "mdy")
                 .ok_or_else(|| SqlError::conversion_failed(&s, "datetime2"))?;
             Ok(SqlValue::DateTime2(dt))
         }
@@ -188,6 +201,15 @@ pub fn sqlite_value_to_sql_value(
                 ValueRef::Text(t) => std::str::from_utf8(t).unwrap_or("").to_string(),
                 _ => return Err(SqlError::conversion_failed("value", "datetimeoffset")),
             };
+            if s.trim().is_empty() {
+                return Ok(SqlValue::DateTimeOffset {
+                    dt: chrono::NaiveDate::from_ymd_opt(1900, 1, 1)
+                        .unwrap()
+                        .and_hms_opt(0, 0, 0)
+                        .unwrap(),
+                    offset_minutes: 0,
+                });
+            }
             let (dt, offset_minutes) = pockettsql_catalog::tz::parse_datetimeoffset_any(&s)
                 .ok_or_else(|| SqlError::conversion_failed(&s, "datetimeoffset"))?;
             Ok(SqlValue::DateTimeOffset { dt, offset_minutes })

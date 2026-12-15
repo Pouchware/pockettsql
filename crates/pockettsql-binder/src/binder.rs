@@ -705,7 +705,11 @@ fn lower_set_expr(
     match set_expr {
         SetExpr::Query(q) => lower_query_spec(q, ctx, outer_order_by),
         SetExpr::Parenthesized(inner) => {
-            let sub = lower_select_with_ctx(inner, ctx)?;
+            let prev_force = ctx.force_column_aliases;
+            ctx.force_column_aliases = true;
+            let sub_res = lower_select_with_ctx(inner, ctx);
+            ctx.force_column_aliases = prev_force;
+            let sub = sub_res?;
             let scope = sub
                 .columns
                 .iter()
@@ -1713,6 +1717,19 @@ fn lower_table_ref(
                             sql.push_str(&format!(" {join_kw} {rsql} ON 1=1"));
                             continue;
                         }
+                        let qual = alias.clone().unwrap_or_else(|| tbl.to_string());
+                        if let Some(res) = try_lower_scalar_fn_as_table_factor(
+                            name,
+                            args,
+                            &qual,
+                            ctx,
+                            &combined_outer,
+                        ) {
+                            let (rsql, rscope) = res?;
+                            scope.extend(rscope);
+                            sql.push_str(&format!(" {join_kw} {rsql} ON 1=1"));
+                            continue;
+                        }
                     } else if matches!(
                         fn_upper.as_str(),
                         "FN_LISTEXTENDEDPROPERTY"
@@ -2057,6 +2074,65 @@ fn lower_apply_values(
     Ok((sql, scope))
 }
 
+fn try_lower_scalar_fn_as_table_factor(
+    name: &ObjectName,
+    args: &[Expr],
+    qual: &str,
+    ctx: &mut BindContext<'_>,
+    outer_scope: &[ScopeColumn],
+) -> Option<Result<(String, Vec<ScopeColumn>), SqlError>> {
+    let schema = name.schema_name().unwrap_or(ctx.default_schema);
+    let tbl = name.table_name();
+    let is_user_scalar_fn = ctx
+        .find_module_cached(schema, tbl, Some("FN"))
+        .ok()
+        .flatten()
+        .is_some()
+        || (name.schema_name().is_none()
+            && ctx
+                .find_module_cached("dbo", tbl, Some("FN"))
+                .ok()
+                .flatten()
+                .is_some());
+    let is_builtin_candidate = name.schema_name().is_none()
+        || name
+            .schema_name()
+            .is_some_and(|s| s.eq_ignore_ascii_case("sys") || s.eq_ignore_ascii_case("dbo"));
+    if !is_user_scalar_fn && !is_builtin_candidate {
+        return None;
+    }
+    let fn_expr = Expr::FunctionCall {
+        name: name.clone(),
+        distinct: false,
+        args: args.iter().cloned().map(FunctionArg::Expr).collect(),
+        within_group: None,
+        over: None,
+        ignore_nulls: false,
+    };
+    match lower_expr(&fn_expr, ctx, outer_scope) {
+        Ok(be) => {
+            let sql = format!("(SELECT {} AS \"col1\") AS {}", be.sql, sqlite_ident(qual));
+            let scope = vec![ScopeColumn {
+                qualifier: Some(qual.to_string()),
+                display_name: String::new(),
+                physical_name: "col1".into(),
+                sql_type: be.sql_type,
+                nullable: be.nullable,
+                is_identity: false,
+                computed_sql: None,
+            }];
+            Some(Ok((sql, scope)))
+        }
+        Err(e) => {
+            if is_user_scalar_fn {
+                Some(Err(e))
+            } else {
+                None
+            }
+        }
+    }
+}
+
 fn lower_mstvf_table_factor(
     m: &ModuleMeta,
     cf: &pockettsql_parser::CreateFunctionStmt,
@@ -2252,13 +2328,42 @@ fn lower_table_factor(
                         }
                     });
                     let Some(m) = mod_opt else {
+                        if view_obj.schema_name().is_none()
+                            && let Some((view_name, cols)) = resolve_system_view("sys", tbl)
+                        {
+                            let qual = alias
+                                .clone()
+                                .unwrap_or_else(|| name.table_name().to_string());
+                            let sql = format!(
+                                "{} AS {}",
+                                sqlite_ident(view_name),
+                                sqlite_ident(&qual)
+                            );
+                            let scope = cols
+                                .into_iter()
+                                .map(|c| ScopeColumn {
+                                    qualifier: Some(qual.clone()),
+                                    display_name: c.name.clone(),
+                                    physical_name: c.name,
+                                    sql_type: c.sql_type,
+                                    nullable: c.nullable,
+                                    is_identity: c.is_identity,
+                                    computed_sql: None,
+                                })
+                                .collect();
+                            return Ok((sql, scope));
+                        }
                         return Err(orig_err);
                     };
                     let batch = pockettsql_parser::parse_batch(&m.definition)?;
                     let Some(pockettsql_parser::Stmt::CreateView(cv)) = batch.statements.first() else {
                         return Err(orig_err);
                     };
-                    let sub = lower_select_with_ctx(&cv.query, ctx)?;
+                    let prev_force = ctx.force_column_aliases;
+                    ctx.force_column_aliases = true;
+                    let sub_res = lower_select_with_ctx(&cv.query, ctx);
+                    ctx.force_column_aliases = prev_force;
+                    let sub = sub_res?;
                     let qual = alias.clone().unwrap_or_else(|| tbl.to_string());
                     let scope = sub
                         .columns
@@ -2333,7 +2438,11 @@ fn lower_table_factor(
                 }];
                 return Ok((sql, scope));
             }
-            let sub = lower_select_with_ctx(query, ctx)?;
+            let prev_force = ctx.force_column_aliases;
+            ctx.force_column_aliases = true;
+            let sub_res = lower_select_with_ctx(query, ctx);
+            ctx.force_column_aliases = prev_force;
+            let sub = sub_res?;
             if !columns.is_empty() {
                 let mut proj_parts = Vec::with_capacity(sub.columns.len());
                 let mut scope = Vec::with_capacity(sub.columns.len());
@@ -3168,6 +3277,15 @@ fn lower_table_factor(
                             ctx,
                             &combined_arg_scope,
                         );
+                    }
+                    if let Some(res) = try_lower_scalar_fn_as_table_factor(
+                        name,
+                        args,
+                        &qual,
+                        ctx,
+                        outer_scope,
+                    ) {
+                        return res;
                     }
                     Err(SqlError::invalid_object(&name.display()))
                 }

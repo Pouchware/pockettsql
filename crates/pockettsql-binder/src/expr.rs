@@ -1586,9 +1586,9 @@ fn lower_function_call(
             nullable: false,
         },
         "SUSER_SNAME" | "SUSER_NAME" => BoundExpr {
-            sql: "tsql_suser_sname()".into(),
+            sql: format!("tsql_suser_sname({})", arg_sqls.join(", ")),
             sql_type: SqlType::NVarChar(Some(128)),
-            nullable: false,
+            nullable: !arg_sqls.is_empty(),
         },
         "SUSER_ID" => BoundExpr {
             sql: format!("tsql_suser_id({})", arg_sqls.join(", ")),
@@ -2785,7 +2785,7 @@ fn lower_function_call(
                 }
             }
         }
-        "CURRENT_USER" | "SESSION_USER" => {
+        "USER" | "CURRENT_USER" | "SESSION_USER" => {
             let u_idx = ctx.push_param(SqlValue::String(ctx.vars.current_user().to_string()));
             BoundExpr {
                 sql: format!("?{u_idx}"),
@@ -4152,7 +4152,8 @@ fn lower_ident_expr(
         }),
         Err(_)
             if name.eq_ignore_ascii_case("CURRENT_USER")
-                || name.eq_ignore_ascii_case("SESSION_USER") =>
+                || name.eq_ignore_ascii_case("SESSION_USER")
+                || name.eq_ignore_ascii_case("USER") =>
         {
             let u_idx = ctx.push_param(SqlValue::String(ctx.vars.current_user().to_string()));
             Ok(BoundExpr {

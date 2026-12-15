@@ -859,7 +859,7 @@ impl Instance {
         let key = db_name.to_ascii_lowercase();
         let conn = match &self.mode {
             StorageMode::Memory { instance_tag } => {
-                let uri = format!("file:pockettsql_{instance_tag}_{key}?mode=memory&cache=shared");
+                let uri = memory_db_uri(instance_tag, &key);
                 let mut anchors = self.mem_anchors.lock();
                 if !anchors.contains_key(&key) {
                     let anchor = Connection::open_with_flags(
@@ -1706,9 +1706,7 @@ impl Instance {
         self.ensure_db_initialized(&canonical, &conn)?;
         drop(conn);
         let dsn = match &self.mode {
-            StorageMode::Memory { instance_tag } => {
-                format!("file:pockettsql_{instance_tag}_{key}?mode=memory&cache=shared")
-            }
+            StorageMode::Memory { instance_tag } => memory_db_uri(instance_tag, &key),
             StorageMode::Directory(dir) => {
                 let safe = sanitize_db_filename(&key);
                 dir.join(format!("{safe}.db")).to_string_lossy().into_owned()
@@ -3019,6 +3017,20 @@ fn remove_file_retry(p: &Path) {
             }
         }
     }
+}
+
+fn memory_db_uri(instance_tag: &str, key: &str) -> String {
+    let encoded = safe_uri_db_key(key);
+    format!("file:pockettsql_{instance_tag}_{encoded}?mode=memory&cache=shared")
+}
+
+fn safe_uri_db_key(key: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(key.len() * 2);
+    for b in key.as_bytes() {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 
 fn sanitize_db_filename(name: &str) -> String {

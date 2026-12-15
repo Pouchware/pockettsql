@@ -226,6 +226,10 @@ pub enum Stmt {
         name: ObjectName,
         if_exists: bool,
     },
+    DropTables {
+        names: Vec<ObjectName>,
+        if_exists: bool,
+    },
     AlterTable(AlterTableStmt),
     CreateIndex(CreateIndexStmt),
     DropIndex {

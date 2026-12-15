@@ -151,26 +151,64 @@ impl SqlDecimal {
     }
 
     pub fn checked_mul(self, rhs: Self) -> Result<Self, SqlError> {
-        let total_scale = self.scale as u16 + rhs.scale as u16;
-        let prod = self
-            .unscaled
-            .checked_mul(rhs.unscaled)
-            .ok_or_else(|| SqlError::arithmetic_overflow("Decimal multiplication overflow"))?;
-        if total_scale <= Self::MAX_PRECISION as u16 {
-            Ok(Self {
-                unscaled: prod,
-                scale: total_scale as u8,
-            })
-        } else {
-            let excess = (total_scale - Self::MAX_PRECISION as u16) as u32;
-            let div = 10_i128
-                .checked_pow(excess)
-                .ok_or_else(|| SqlError::arithmetic_overflow("Decimal multiplication overflow"))?;
-            Ok(Self {
-                unscaled: prod / div,
-                scale: Self::MAX_PRECISION,
-            })
+        const MAX_DEC: u128 = 99_999_999_999_999_999_999_999_999_999_999_999_999;
+        let mut total_scale = self.scale as u16 + rhs.scale as u16;
+        let neg = (self.unscaled < 0) ^ (rhs.unscaled < 0);
+        let a = self.unscaled.unsigned_abs();
+        let b = rhs.unscaled.unsigned_abs();
+
+        // Exact 128x128 -> 256-bit unsigned product (hi, lo).
+        let a_lo = a as u64 as u128;
+        let a_hi = (a >> 64) as u64 as u128;
+        let b_lo = b as u64 as u128;
+        let b_hi = (b >> 64) as u64 as u128;
+        let p00 = a_lo * b_lo;
+        let p01 = a_lo * b_hi;
+        let p10 = a_hi * b_lo;
+        let p11 = a_hi * b_hi;
+        let mid = (p00 >> 64) + (p01 as u64 as u128) + (p10 as u64 as u128);
+        let mut lo = (p00 & (u64::MAX as u128)) | (mid << 64);
+        let mut hi = p11 + (p01 >> 64) + (p10 >> 64) + (mid >> 64);
+
+        let mut last_rem = 0u64;
+        while hi > 0 || lo > MAX_DEC || total_scale > Self::MAX_PRECISION as u16 {
+            if total_scale == 0 {
+                return Err(SqlError::arithmetic_overflow(
+                    "Decimal multiplication overflow",
+                ));
+            }
+            let (q_hi, q_lo, rem) = div_u256_by_10(hi, lo);
+            hi = q_hi;
+            lo = q_lo;
+            last_rem = rem;
+            total_scale -= 1;
         }
+        if last_rem >= 5 {
+            if lo < MAX_DEC {
+                lo += 1;
+            } else if total_scale > 0 {
+                let (_, q_lo, _) = div_u256_by_10(0, lo);
+                lo = q_lo + 1;
+                total_scale -= 1;
+            } else {
+                return Err(SqlError::arithmetic_overflow(
+                    "Decimal multiplication overflow",
+                ));
+            }
+        }
+        let mag = i128::try_from(lo)
+            .map_err(|_| SqlError::arithmetic_overflow("Decimal multiplication overflow"))?;
+        let unscaled = if mag == 0 {
+            0
+        } else if neg {
+            -mag
+        } else {
+            mag
+        };
+        Ok(Self {
+            unscaled,
+            scale: total_scale as u8,
+        })
     }
 
     pub fn checked_div(self, rhs: Self) -> Result<Self, SqlError> {
@@ -265,6 +303,25 @@ impl fmt::Display for SqlDecimal {
     }
 }
 
+fn div_u256_by_10(hi: u128, lo: u128) -> (u128, u128, u64) {
+    let limbs = [
+        (hi >> 64) as u64,
+        hi as u64,
+        (lo >> 64) as u64,
+        lo as u64,
+    ];
+    let mut rem: u128 = 0;
+    let mut q = [0u64; 4];
+    for (idx, limb) in limbs.into_iter().enumerate() {
+        let cur = (rem << 64) | (limb as u128);
+        q[idx] = (cur / 10) as u64;
+        rem = cur % 10;
+    }
+    let q_hi = ((q[0] as u128) << 64) | (q[1] as u128);
+    let q_lo = ((q[2] as u128) << 64) | (q[3] as u128);
+    (q_hi, q_lo, rem as u64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -302,5 +359,17 @@ mod tests {
         let b = SqlDecimal::parse("0.2").unwrap();
         let c = a.checked_add(b).unwrap();
         assert_eq!(c, SqlDecimal::parse("0.3").unwrap());
+    }
+
+    #[test]
+    fn decimal_256bit_mul_large_38_digit_without_spurious_overflow() {
+        let big = SqlDecimal::parse("99999999999999999999999999999999999.000").unwrap();
+        let one = SqlDecimal::parse("1.000").unwrap();
+        let prod = big.checked_mul(one).unwrap();
+        assert_eq!(prod, big);
+
+        let max_int = SqlDecimal::parse("99999999999999999999999999999999999999").unwrap();
+        let ten = SqlDecimal::parse("10").unwrap();
+        assert_eq!(max_int.checked_mul(ten).unwrap_err().number, 8115);
     }
 }

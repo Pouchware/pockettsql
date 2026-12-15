@@ -3,8 +3,8 @@ pub mod lexer;
 pub mod parser;
 
 pub use ast::*;
-pub use lexer::{Span, Token, TokenKind, tokenize};
-pub use parser::{parse_batch, parse_batches};
+pub use lexer::{Span, Token, TokenKind, tokenize, tokenize_with_options};
+pub use parser::{parse_batch, parse_batches, parse_batches_with_options};
 
 #[cfg(test)]
 mod tests {

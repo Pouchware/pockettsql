@@ -1081,6 +1081,16 @@ fn lower_default_expr(
                 }
             }
         }
+        Expr::Ident(id)
+            if id.eq_ignore_ascii_case("USER")
+                || id.eq_ignore_ascii_case("CURRENT_USER")
+                || id.eq_ignore_ascii_case("SESSION_USER") =>
+        {
+            Ok(Some("'dbo'".into()))
+        }
+        Expr::Ident(id) if id.eq_ignore_ascii_case("SYSTEM_USER") => {
+            Ok(Some("tsql_suser_sname()".into()))
+        }
         _ => {
             let vars = EmptySessionVars;
             let mut ctx = BindContext::new(conn, &vars);

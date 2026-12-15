@@ -94,6 +94,9 @@ enum RawToken {
     #[regex(r"\$[\p{L}_][\p{L}0-9_]*")]
     DollarIdent,
 
+    #[regex(r"[$€£¥]([0-9]+(\.[0-9]+)?|\.[0-9]+)")]
+    CurrencyLit,
+
     #[regex(r"0[xX]", lex_hex)]
     Hex,
 
@@ -239,6 +242,10 @@ fn lex_hex(lex: &mut logos::Lexer<RawToken>) {
 }
 
 pub fn tokenize(input: &str) -> Result<Vec<Token>, SqlError> {
+    tokenize_with_options(input, true)
+}
+
+pub fn tokenize_with_options(input: &str, quoted_identifier: bool) -> Result<Vec<Token>, SqlError> {
     let line_starts = compute_line_starts(input);
     let mut tokens = Vec::new();
     let mut lexer = RawToken::lexer(input);
@@ -276,13 +283,30 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, SqlError> {
                 }
                 RawToken::QuotedIdent => {
                     let inner = &slice[1..slice.len() - 1];
-                    TokenKind::QuotedIdent(inner.replace("\"\"", "\""))
+                    let val = inner.replace("\"\"", "\"");
+                    if quoted_identifier {
+                        TokenKind::QuotedIdent(val)
+                    } else {
+                        TokenKind::StringLit {
+                            value: val,
+                            is_unicode: false,
+                        }
+                    }
                 }
                 RawToken::SysVar => TokenKind::SysVar(slice[2..].to_string()),
                 RawToken::Var => TokenKind::Var(slice[1..].to_string()),
                 RawToken::GlobalTemp => TokenKind::GlobalTempTable(slice.to_string()),
                 RawToken::Temp => TokenKind::TempTable(slice.to_string()),
                 RawToken::DollarIdent => TokenKind::DollarIdent(slice.to_string()),
+                RawToken::CurrencyLit => {
+                    let sym_len = slice.chars().next().map_or(1, char::len_utf8);
+                    let num = &slice[sym_len..];
+                    if num.contains('.') {
+                        TokenKind::FloatLit(num.to_string())
+                    } else {
+                        TokenKind::IntLit(num.to_string())
+                    }
+                }
                 RawToken::Hex => {
                     let hex = &slice[2..];
                     let bytes = decode_hex(hex, line)?;

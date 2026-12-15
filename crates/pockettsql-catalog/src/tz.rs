@@ -3,7 +3,7 @@ use rusqlite::Connection;
 use rusqlite::functions::FunctionFlags;
 use rusqlite::types::{Value, ValueRef};
 
-use crate::functions::parse_datetime_any;
+use crate::functions::{parse_datetime_any, parse_datetime_with_dateformat};
 
 #[derive(Debug, Clone, Copy)]
 pub struct TimeZoneSpec {
@@ -255,25 +255,56 @@ pub fn parse_offset_spec(raw: &str) -> Option<i16> {
     Some(sign * (hh * 60 + mm))
 }
 
+pub fn split_trailing_tz_offset(raw: &str) -> Option<(&str, i16)> {
+    let t = raw.trim();
+    let bytes = t.as_bytes();
+    let len = bytes.len();
+    let start_scan = len.saturating_sub(6);
+    for pos in (start_scan..len).rev() {
+        let sign = match bytes[pos] {
+            b'+' => 1i16,
+            b'-' => -1i16,
+            _ => continue,
+        };
+        if pos == 0 || !t.is_char_boundary(pos) {
+            return None;
+        }
+        let prefix = t[..pos].trim_end();
+        if prefix.is_empty() || (!bytes[pos - 1].is_ascii_whitespace() && !prefix.contains(':')) {
+            return None;
+        }
+        let tail = &t[pos + 1..];
+        let (hh_s, mm_s) = tail.split_once(':')?;
+        if hh_s.is_empty()
+            || hh_s.len() > 2
+            || mm_s.is_empty()
+            || mm_s.len() > 2
+            || !hh_s.bytes().all(|b| b.is_ascii_digit())
+            || !mm_s.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let hh: i16 = hh_s.parse().ok()?;
+        let mm: i16 = mm_s.parse().ok()?;
+        if hh > 14 || mm >= 60 || (hh == 14 && mm > 0) {
+            return None;
+        }
+        return Some((prefix, sign * (hh * 60 + mm)));
+    }
+    None
+}
+
 pub fn parse_datetimeoffset_any(raw: &str) -> Option<(NaiveDateTime, i16)> {
     let t = raw.trim();
     if let Some(stripped) = t.strip_suffix('Z').or_else(|| t.strip_suffix('z')) {
-        let dt = parse_datetime_any(stripped.trim())?;
+        let dt = parse_datetime_with_dateformat(stripped.trim(), "mdy")?;
         return Some((dt, 0));
     }
-    // Check trailing +HH:MM or -HH:MM
-    if t.len() >= 6 {
-        let split_at = t.len() - 6;
-        let tail = &t[split_at..];
-        if (tail.starts_with('+') || tail.starts_with('-'))
-            && tail.as_bytes()[3] == b':'
-            && let Some(off) = parse_offset_spec(tail)
-        {
-            let dt = parse_datetime_any(t[..split_at].trim())?;
-            return Some((dt, off));
-        }
+    if let Some((prefix, off)) = split_trailing_tz_offset(t) {
+        let dt = parse_datetime_with_dateformat(prefix, "mdy")?;
+        return Some((dt, off));
     }
-    let dt = parse_datetime_any(t)?;
+    let dt = parse_datetime_with_dateformat(t, "mdy")?;
     Some((dt, 0))
 }
 
@@ -390,4 +421,15 @@ pub fn register_timezone_udfs(conn: &Connection) -> rusqlite::Result<()> {
     )?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_datetimeoffset_any_handles_multibyte_utf8_safely() {
+        assert!(parse_datetimeoffset_any("محرم 2000").is_none());
+        assert!(parse_datetimeoffset_any("2020-05-10 12:34:56 +03:00").is_some());
+    }
 }

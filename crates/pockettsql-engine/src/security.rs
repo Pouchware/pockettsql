@@ -32,7 +32,7 @@ fn find_principal_id(conn: &Connection, name: &str, req_type: Option<&str>) -> R
 pub(crate) fn exec_create_user(
     conn: &Connection,
     name: &str,
-    _login: Option<&str>,
+    login: Option<&str>,
 ) -> Result<(), SqlError> {
     if find_principal_id(conn, name, None)?.is_some() {
         return Err(SqlError::new(
@@ -45,8 +45,8 @@ pub(crate) fn exec_create_user(
     let pid = next_principal_id(conn)?;
     let now = Utc::now().naive_utc().format("%Y-%m-%d %H:%M:%S%.3f").to_string();
     conn.execute(
-        "INSERT INTO __sys_principals (principal_id, name, type, type_desc, default_schema_name, create_date, is_fixed_role) VALUES (?1, ?2, 'S', 'SQL_USER', 'dbo', ?3, 0)",
-        params![pid, name, now],
+        "INSERT INTO __sys_principals (principal_id, name, type, type_desc, default_schema_name, create_date, is_fixed_role, login_name) VALUES (?1, ?2, 'S', 'SQL_USER', 'dbo', ?3, 0, ?4)",
+        params![pid, name, now, login],
     )
     .map_err(|e| SqlError::internal(e.to_string()))?;
     Ok(())

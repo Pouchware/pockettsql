@@ -25,3 +25,4 @@ rusqlite = { workspace = true }
 rustls = { workspace = true }
 serde = { workspace = true }
 tokio-rustls = { workspace = true }
+zip = { workspace = true }

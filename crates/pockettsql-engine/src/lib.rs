@@ -5478,4 +5478,94 @@ mod tests {
         assert_eq!(rs_ph.columns.len(), 6);
         assert_eq!(rs_ph.rows.len(), 0);
     }
+
+    #[test]
+    fn wave17_babelfish_tsql_compat() {
+        let inst = Instance::in_memory().unwrap();
+        let engine = Engine::new(inst);
+        let mut sess = engine.open_session("master", "sa").unwrap();
+        let first_rs = |out: Vec<ExecOutput>| {
+            out.into_iter()
+                .find_map(|o| match o {
+                    ExecOutput::ResultSet(r) => Some(r),
+                    _ => None,
+                })
+                .unwrap()
+        };
+
+        // 1. JSON_MODIFY escapes plain strings vs raw JSON_QUERY, plus strict/append error codes
+        let rs_jm = first_rs(
+            sess.execute_batch(
+                "SELECT JSON_MODIFY(N'{\"a\":1}', N'$.a', N'{\"x\":\"s\"}'),
+                        JSON_MODIFY(N'{\"a\":1}', N'$.a', JSON_QUERY(N'{\"x\":\"s\"}'));",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs_jm.rows[0][0].to_display_string(), "{\"a\":\"{\\\"x\\\":\\\"s\\\"}\"}");
+        assert_eq!(rs_jm.rows[0][1].to_display_string(), "{\"a\":{\"x\":\"s\"}}");
+        assert_eq!(
+            sess.execute_batch("SELECT JSON_MODIFY(N'{\"a\":1}', N'append strict $.a', 2);")
+                .unwrap_err()
+                .number,
+            13610
+        );
+        assert_eq!(
+            sess.execute_batch("SELECT JSON_MODIFY(N'{\"a\":1}', N'strict $.missing', 2);")
+                .unwrap_err()
+                .number,
+            13608
+        );
+
+        // 2. FOR JSON bare ROOT + WITHOUT_ARRAY_WRAPPER (Msg 13620) and multi-row WITHOUT_ARRAY_WRAPPER
+        sess.execute_batch(
+            "CREATE TABLE dbo.w17_fj (id INT);
+             INSERT INTO dbo.w17_fj VALUES (1), (2);",
+        )
+        .unwrap();
+        assert_eq!(
+            sess.execute_batch("SELECT id FROM dbo.w17_fj FOR JSON PATH, ROOT, WITHOUT_ARRAY_WRAPPER;")
+                .unwrap_err()
+                .number,
+            13620
+        );
+        let rs_fj = first_rs(
+            sess.execute_batch("SELECT id FROM dbo.w17_fj ORDER BY id FOR JSON PATH, WITHOUT_ARRAY_WRAPPER;")
+                .unwrap(),
+        );
+        assert_eq!(rs_fj.rows[0][0].to_display_string(), "{\"id\":1},{\"id\":2}");
+
+        // 3. DATETRUNC TIME-only input preserves time-only output
+        let rs_tm = first_rs(
+            sess.execute_batch("SELECT DATETRUNC(hour, CAST('12:34:56' AS TIME));")
+                .unwrap(),
+        );
+        assert_eq!(rs_tm.rows[0][0].to_display_string(), "12:00:00");
+
+        // 4. Expanded sys.* catalog views
+        let rs_types = first_rs(
+            sess.execute_batch(
+                "SELECT TOP 1 collation_name FROM sys.types WHERE name = 'varchar' AND is_user_defined = 0;",
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            rs_types.rows[0][0].to_display_string(),
+            "SQL_Latin1_General_CP1_CI_AS"
+        );
+        let rs_at = first_rs(
+            sess.execute_batch("SELECT default_object_id, assembly_qualified_name FROM sys.assembly_types;")
+                .unwrap(),
+        );
+        assert_eq!(rs_at.columns.len(), 2);
+        let rs_cfg = first_rs(
+            sess.execute_batch("SELECT minimum, maximum, value_in_use, is_dynamic, is_advanced FROM sys.configurations;")
+                .unwrap(),
+        );
+        assert_eq!(rs_cfg.rows.len(), 2);
+        let rs_ssm = first_rs(
+            sess.execute_batch("SELECT is_schema_bound, uses_native_compilation FROM sys.system_sql_modules;")
+                .unwrap(),
+        );
+        assert_eq!(rs_ssm.columns.len(), 2);
+    }
 }

@@ -14684,6 +14684,16 @@ fn format_resultset_as_json(rs: &ResultSet, fj: &ForJsonSpec) -> String {
         }
         arr.push(serde_json::Value::Object(obj));
     }
+    if fj.without_array_wrapper && fj.root.is_none() {
+        if arr.is_empty() {
+            return String::new();
+        }
+        return arr
+            .iter()
+            .map(serde_json::Value::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+    }
     let body = if fj.without_array_wrapper && arr.len() == 1 {
         arr.into_iter().next().unwrap()
     } else {

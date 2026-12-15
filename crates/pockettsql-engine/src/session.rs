@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use pockettsql_binder::{
     BoundParamOrigin, EmptySessionVars, SessionVarsView, bind_delete, bind_insert,
     bind_insert_with_identity, bind_select, bind_update, build_temp_table_ddl,
-    describe_undeclared_parameters, execute_alter_table, execute_create_index,
+    describe_undeclared_parameters, describe_undeclared_parameters_with_conn, execute_alter_table,
+    execute_create_index,
     execute_create_index_on_meta, execute_create_schema, execute_create_statistics,
     execute_create_table, execute_drop_index, execute_drop_index_on_meta, execute_drop_statistics,
     execute_drop_table, sql_value_to_sqlite_param, sqlite_ident, sqlite_table_ref,
@@ -8638,7 +8639,14 @@ impl Session {
             .ok_or_else(|| SqlError::syntax("sp_describe_undeclared_parameters requires @tsql.", 1))?
             .value
             .to_display_string();
-        let found = describe_undeclared_parameters(&tsql)?;
+        let params_decl = find_param(params, "params", 1)
+            .filter(|p| !p.value.is_null())
+            .map(|p| p.value.to_display_string());
+        let found = describe_undeclared_parameters_with_conn(
+            &self.conn,
+            &tsql,
+            params_decl.as_deref(),
+        )?;
 
         let columns = vec![
             ColumnMeta::new("parameter_ordinal", SqlType::Int, false, false),
@@ -8646,24 +8654,122 @@ impl Session {
             ColumnMeta::new("suggested_system_type_id", SqlType::Int, false, false),
             ColumnMeta::new("suggested_system_type_name", SqlType::NVarChar(Some(256)), false, false),
             ColumnMeta::new("suggested_max_length", SqlType::SmallInt, false, false),
+            ColumnMeta::new("suggested_precision", SqlType::TinyInt, false, false),
+            ColumnMeta::new("suggested_scale", SqlType::TinyInt, false, false),
+            ColumnMeta::new("suggested_user_type_id", SqlType::Int, true, false),
+            ColumnMeta::new("suggested_user_type_database", SqlType::NVarChar(Some(128)), true, false),
+            ColumnMeta::new("suggested_user_type_schema", SqlType::NVarChar(Some(128)), true, false),
+            ColumnMeta::new("suggested_user_type_name", SqlType::NVarChar(Some(128)), true, false),
+            ColumnMeta::new("suggested_assembly_qualified_type_name", SqlType::NVarChar(Some(4000)), true, false),
+            ColumnMeta::new("suggested_xml_collection_id", SqlType::Int, true, false),
+            ColumnMeta::new("suggested_xml_collection_database", SqlType::NVarChar(Some(128)), true, false),
+            ColumnMeta::new("suggested_xml_collection_schema", SqlType::NVarChar(Some(128)), true, false),
+            ColumnMeta::new("suggested_xml_collection_name", SqlType::NVarChar(Some(128)), true, false),
+            ColumnMeta::new("suggested_is_xml_document", SqlType::Bit, false, false),
+            ColumnMeta::new("suggested_is_case_sensitive", SqlType::Bit, false, false),
+            ColumnMeta::new("suggested_is_fixed_length_clr_type", SqlType::Bit, false, false),
+            ColumnMeta::new("suggested_is_input", SqlType::Bit, false, false),
+            ColumnMeta::new("suggested_is_output", SqlType::Bit, false, false),
+            ColumnMeta::new("formal_parameter_name", SqlType::NVarChar(Some(128)), true, false),
+            ColumnMeta::new("suggested_tds_type_id", SqlType::Int, false, false),
+            ColumnMeta::new("suggested_tds_length", SqlType::Int, false, false),
         ];
 
         let rows = found
             .into_iter()
             .enumerate()
             .map(|(i, (name, ty))| {
+                let (prec, scale, tds_type, tds_len) = Self::describe_param_tds_metrics(&ty);
                 vec![
                     SqlValue::Int((i + 1) as i32),
                     SqlValue::String(name),
                     SqlValue::Int(ty.system_type_id() as i32),
                     SqlValue::String(ty.sql_server_name().into()),
                     SqlValue::SmallInt(ty.max_length_bytes()),
+                    SqlValue::TinyInt(prec),
+                    SqlValue::TinyInt(scale),
+                    SqlValue::Null,
+                    SqlValue::Null,
+                    SqlValue::Null,
+                    SqlValue::Null,
+                    SqlValue::Null,
+                    SqlValue::Null,
+                    SqlValue::Null,
+                    SqlValue::Null,
+                    SqlValue::Null,
+                    SqlValue::Bit(false),
+                    SqlValue::Bit(false),
+                    SqlValue::Bit(false),
+                    SqlValue::Bit(true),
+                    SqlValue::Bit(false),
+                    SqlValue::Null,
+                    SqlValue::Int(tds_type),
+                    SqlValue::Int(tds_len),
                 ]
             })
             .collect();
 
         outputs.push(ExecOutput::ResultSet(ResultSet { columns, rows }));
         Ok(())
+    }
+
+    fn describe_param_tds_metrics(ty: &SqlType) -> (u8, u8, i32, i32) {
+        let prec = match ty {
+            SqlType::Bit => 1,
+            SqlType::TinyInt => 3,
+            SqlType::SmallInt => 5,
+            SqlType::Int => 10,
+            SqlType::BigInt => 19,
+            SqlType::Real => 24,
+            SqlType::Float => 53,
+            SqlType::Money => 19,
+            SqlType::Decimal { precision, .. } => *precision,
+            SqlType::Date => 10,
+            SqlType::DateTime => 23,
+            SqlType::DateTime2(s) => 19 + if *s > 0 { *s + 1 } else { 0 },
+            SqlType::Time(s) => 8 + if *s > 0 { *s + 1 } else { 0 },
+            SqlType::DateTimeOffset(s) => 26 + if *s > 0 { *s + 1 } else { 0 },
+            _ => 0,
+        };
+        let scale = match ty {
+            SqlType::Money => 4,
+            SqlType::Decimal { scale, .. } => *scale,
+            SqlType::DateTime => 3,
+            SqlType::DateTime2(s) | SqlType::Time(s) | SqlType::DateTimeOffset(s) => *s,
+            _ => 0,
+        };
+        let tds_type = match ty {
+            SqlType::Bit => 104,
+            SqlType::TinyInt | SqlType::SmallInt | SqlType::Int | SqlType::BigInt => 38,
+            SqlType::Real | SqlType::Float => 109,
+            SqlType::Money => 110,
+            SqlType::Decimal { .. } => 108,
+            SqlType::Date => 40,
+            SqlType::Time(_) => 41,
+            SqlType::DateTime => 111,
+            SqlType::DateTime2(_) => 42,
+            SqlType::DateTimeOffset(_) => 43,
+            SqlType::UniqueIdentifier => 36,
+            SqlType::Xml => 241,
+            SqlType::VarChar(_) => 167,
+            SqlType::Char(_) => 175,
+            SqlType::NVarChar(_) => 231,
+            SqlType::NChar(_) => 239,
+            SqlType::VarBinary(_) => 165,
+            SqlType::Binary(_) => 173,
+            _ => 231,
+        };
+        let tds_len = match ty {
+            SqlType::Xml => 0,
+            SqlType::VarChar(None) | SqlType::NVarChar(None) | SqlType::VarBinary(None) => 0,
+            SqlType::Decimal { .. } => 17,
+            SqlType::Date => 3,
+            SqlType::Time(_) => 5,
+            SqlType::DateTime2(_) => 8,
+            SqlType::DateTimeOffset(_) => 10,
+            _ => ty.max_length_bytes() as i32,
+        };
+        (prec, scale, tds_type, tds_len)
     }
 
     fn run_sp_describe_parameter_encryption(

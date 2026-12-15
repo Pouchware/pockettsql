@@ -335,6 +335,17 @@ impl SqlDecimal {
         })
     }
 
+    pub fn checked_rem(self, rhs: Self) -> Result<Self, SqlError> {
+        if rhs.unscaled == 0 {
+            return Err(SqlError::divide_by_zero());
+        }
+        let (a, b, scale) = Self::align(self, rhs)?;
+        Ok(Self {
+            unscaled: a % b,
+            scale,
+        })
+    }
+
     pub fn checked_neg(self) -> Result<Self, SqlError> {
         let unscaled = self
             .unscaled

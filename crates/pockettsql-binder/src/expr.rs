@@ -476,6 +476,26 @@ pub fn lower_expr(
                             "(({}) {} ({}) COLLATE TSQL_HIERARCHYID)",
                             l.sql, eff_sym, r.sql
                         )
+                    } else if matches!(
+                        l.sql_type,
+                        SqlType::Binary(_) | SqlType::VarBinary(_)
+                    ) && matches!(
+                        r.sql_type,
+                        SqlType::Binary(_) | SqlType::VarBinary(_)
+                    ) {
+                        if use_ansi_null_off {
+                            let eq_expr = format!(
+                                "((({}) IS NULL AND ({}) IS NULL) OR (tsql_bin_cmp({}, {}) = 0))",
+                                l.sql, r.sql, l.sql, r.sql
+                            );
+                            if matches!(op, BinaryOp::Eq) {
+                                eq_expr
+                            } else {
+                                format!("(NOT {eq_expr})")
+                            }
+                        } else {
+                            format!("(tsql_bin_cmp({}, {}) {} 0)", l.sql, r.sql, sym)
+                        }
                     } else if has_explicit_collate {
                         format!("(({}) {} ({}))", l.sql, eff_sym, r.sql)
                     } else if l.sql_type.is_string() || r.sql_type.is_string() {
@@ -4021,15 +4041,20 @@ pub fn normalize_literal_for_column(
         return Ok(be);
     }
     if target_col.is_decimal()
-        && let Expr::String { value, .. } = expr {
-            let d = SqlDecimal::parse(value)?;
-            let idx = ctx.push_param(SqlValue::Decimal(d));
-            return Ok(BoundExpr {
-                sql: format!("?{idx}"),
-                sql_type: target_col.clone(),
-                nullable: false,
-            });
-        }
+        && let Expr::String { value, .. } = expr
+    {
+        let d = if matches!(target_col, SqlType::Money) {
+            SqlDecimal::parse_money(value, false)?
+        } else {
+            SqlDecimal::parse(value)?
+        };
+        let idx = ctx.push_param(SqlValue::Decimal(d));
+        return Ok(BoundExpr {
+            sql: format!("?{idx}"),
+            sql_type: target_col.clone(),
+            nullable: false,
+        });
+    }
     if matches!(target_col, SqlType::SqlVariant) {
         let be = lower_expr(expr, ctx, scope)?;
         if !matches!(be.sql_type, SqlType::SqlVariant | SqlType::Null) {

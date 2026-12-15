@@ -188,6 +188,9 @@ fn split_go_batches(input: &str, is_mix: bool) -> Vec<MixOrSqlItem> {
         let low = trimmed.to_ascii_lowercase();
 
         if !in_string && !in_double_quote && !in_bracket && block_comment_depth == 0 {
+            if trimmed == "#" || trimmed.starts_with("# ") {
+                continue;
+            }
             if is_mix && (low.starts_with("-- tsql") || low.starts_with("--tsql")) {
                 if !cur.trim().is_empty() {
                     out.push(MixOrSqlItem::Sql {
@@ -1371,10 +1374,8 @@ fn parse_txt_value(raw: &str, sql_type: &SqlType) -> Result<SqlValue, SqlError> 
                 .map_err(|_| SqlError::conversion_failed(&s, "float"))?;
             Ok(SqlValue::Float(v))
         }
-        SqlType::Decimal { .. } | SqlType::Money => {
-            let cleaned = s.replace(['$', ','], "");
-            SqlDecimal::parse(cleaned.trim()).map(SqlValue::Decimal)
-        }
+        SqlType::Decimal { .. } => SqlDecimal::parse(s.trim()).map(SqlValue::Decimal),
+        SqlType::Money => SqlDecimal::parse_money(&s, false).map(SqlValue::Decimal),
         SqlType::Date => {
             if let Ok(d) = NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d") {
                 Ok(SqlValue::Date(d))

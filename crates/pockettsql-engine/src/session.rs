@@ -9545,6 +9545,25 @@ impl Session {
         rt.numeric_roundabort = self.numeric_roundabort;
         rt.textsize = self.textsize;
         rt.context_info = self.context_info.clone();
+        rt.isolation_level = match self.isolation_level {
+            IsolationLevel::ReadUncommitted => 1,
+            IsolationLevel::ReadCommitted | IsolationLevel::ReadCommittedSnapshot => 2,
+            IsolationLevel::RepeatableRead => 3,
+            IsolationLevel::Serializable => 4,
+            IsolationLevel::Snapshot => 5,
+        };
+        rt.lock_timeout_ms = self.lock_timeout_ms;
+        rt.deadlock_priority = self.deadlock_priority;
+        rt.row_count = self.rowcount as i64;
+        rt.prev_error = self.last_error;
+        rt.ansi_null_dflt_on = self.ansi_null_dflt_on;
+        rt.ansi_defaults = self.ansi_warnings
+            && self.ansi_nulls
+            && self.ansi_padding
+            && self.ansi_null_dflt_on
+            && !self.quoted_identifier
+            && self.implicit_transactions;
+        rt.language = self.language.clone();
     }
 
     fn sync_cursor_status(&self) {
@@ -13695,6 +13714,16 @@ pub(crate) fn coerce_value(val: SqlValue, target: &SqlType) -> Result<SqlValue, 
             other => Ok(SqlValue::Decimal(
                 SqlDecimal::parse(&other.to_display_string())?.rescale(*scale)?,
             )),
+        },
+        SqlType::Money => match val {
+            SqlValue::Decimal(d) => Ok(SqlValue::Decimal(d.rescale(4)?)),
+            SqlValue::Int(i) => Ok(SqlValue::Decimal(SqlDecimal::from_i64(i as i64).rescale(4)?)),
+            SqlValue::BigInt(i) => Ok(SqlValue::Decimal(SqlDecimal::from_i64(i).rescale(4)?)),
+            SqlValue::String(s) => Ok(SqlValue::Decimal(SqlDecimal::parse_money(&s, false)?)),
+            other => Ok(SqlValue::Decimal(SqlDecimal::parse_money(
+                &other.to_display_string(),
+                false,
+            )?)),
         },
         SqlType::Float => match val {
             SqlValue::Float(f) => Ok(SqlValue::Float(f)),
@@ -18076,7 +18105,7 @@ fn sqlite_value_ref_to_fast_cell<'a>(
             let dec = match val {
                 ValueRef::Text(t) => {
                     let s = std::str::from_utf8(t).unwrap_or("0");
-                    SqlDecimal::parse(s)?
+                    SqlDecimal::parse_money(s, false)?
                 }
                 ValueRef::Integer(i) => SqlDecimal::from_i64(i),
                 _ => return Ok(FastCellRef::Owned(sqlite_value_to_sql_value(val, expected)?)),

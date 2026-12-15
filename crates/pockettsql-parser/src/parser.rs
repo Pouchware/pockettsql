@@ -722,6 +722,59 @@ impl<'a> Parser<'a> {
             return Ok(Stmt::Label(label));
         }
 
+        if let Some(Token {
+            kind:
+                TokenKind::Ident(s)
+                | TokenKind::BracketIdent(s)
+                | TokenKind::QuotedIdent(s),
+            ..
+        }) = self.peek().cloned()
+        {
+            let up = s.to_ascii_uppercase();
+            let is_reserved_non_proc = is_stmt_start_kw(&up)
+                || matches!(
+                    up.as_str(),
+                    "END"
+                        | "ELSE"
+                        | "CATCH"
+                        | "WHEN"
+                        | "THEN"
+                        | "GO"
+                        | "FROM"
+                        | "WHERE"
+                        | "GROUP"
+                        | "ORDER"
+                        | "HAVING"
+                        | "UNION"
+                        | "INTERSECT"
+                        | "EXCEPT"
+                        | "JOIN"
+                        | "INNER"
+                        | "LEFT"
+                        | "RIGHT"
+                        | "FULL"
+                        | "CROSS"
+                        | "ON"
+                        | "AS"
+                        | "AND"
+                        | "OR"
+                        | "NOT"
+                        | "NULL"
+                        | "INTO"
+                        | "VALUES"
+                        | "OUTPUT"
+                );
+            if !is_reserved_non_proc {
+                let saved = self.pos;
+                if let Ok(exec_stmt) = self.parse_exec_body(true)
+                    && self.is_stmt_end()
+                {
+                    return Ok(Stmt::Exec(exec_stmt));
+                }
+                self.pos = saved;
+            }
+        }
+
         Err(self.unexpected())
     }
 
@@ -2872,6 +2925,12 @@ impl<'a> Parser<'a> {
                 });
             }
             let name = self.parse_identifier()?;
+            while self.eat_kw("COLLATE") {
+                let _ = self.parse_identifier()?;
+            }
+            if self.eat_kw("CONTAINMENT") && self.eat_tok(&TokenKind::Eq) {
+                let _ = self.parse_identifier()?;
+            }
             return Ok(Stmt::CreateDatabase { name });
         }
         if !or_alter && self.eat_kw("SCHEMA") {
@@ -3777,6 +3836,7 @@ impl<'a> Parser<'a> {
                 } else {
                     col.identity = Some((1, 1));
                 }
+                let _ = self.eat_not_for_replication();
             } else if self.check_kw("CONSTRAINT") {
                 let saved = self.pos;
                 self.advance(); // CONSTRAINT
@@ -3805,9 +3865,11 @@ impl<'a> Parser<'a> {
                     self.expect_kw("REFERENCES")?;
                     col.references = Some(self.parse_fk_ref()?);
                     col.fk_constraint_name = Some(cname);
+                    let _ = self.eat_not_for_replication();
                 } else if self.eat_kw("DEFAULT") {
                     col.default = Some(self.parse_default_expr()?);
                 } else if self.eat_kw("CHECK") {
+                    let _ = self.eat_not_for_replication();
                     self.expect_tok(&TokenKind::LParen)?;
                     col.check_expr = Some(self.parse_expr()?);
                     col.check_constraint_name = Some(cname);
@@ -3815,6 +3877,7 @@ impl<'a> Parser<'a> {
                 } else if self.eat_kw("REFERENCES") {
                     col.references = Some(self.parse_fk_ref()?);
                     col.fk_constraint_name = Some(cname);
+                    let _ = self.eat_not_for_replication();
                 } else {
                     return Err(self.unexpected());
                 }
@@ -3828,6 +3891,7 @@ impl<'a> Parser<'a> {
                 let _ = self.eat_kw("CLUSTERED") || self.eat_kw("NONCLUSTERED");
                 col.is_unique = true;
             } else if self.eat_kw("CHECK") {
+                let _ = self.eat_not_for_replication();
                 self.expect_tok(&TokenKind::LParen)?;
                 col.check_expr = Some(self.parse_expr()?);
                 self.expect_tok(&TokenKind::RParen)?;
@@ -3835,8 +3899,10 @@ impl<'a> Parser<'a> {
                 self.expect_kw("KEY")?;
                 self.expect_kw("REFERENCES")?;
                 col.references = Some(self.parse_fk_ref()?);
+                let _ = self.eat_not_for_replication();
             } else if self.eat_kw("REFERENCES") {
                 col.references = Some(self.parse_fk_ref()?);
+                let _ = self.eat_not_for_replication();
             } else if self.eat_kw("GENERATED") {
                 self.expect_kw("ALWAYS")?;
                 self.expect_kw("AS")?;
@@ -3940,12 +4006,14 @@ impl<'a> Parser<'a> {
             self.expect_tok(&TokenKind::RParen)?;
             self.expect_kw("REFERENCES")?;
             let references = self.parse_fk_ref()?;
+            let _ = self.eat_not_for_replication();
             Ok(TableConstraint::ForeignKey {
                 name,
                 columns,
                 references,
             })
         } else if self.eat_kw("CHECK") {
+            let _ = self.eat_not_for_replication();
             self.expect_tok(&TokenKind::LParen)?;
             let expr = self.parse_expr()?;
             self.expect_tok(&TokenKind::RParen)?;
@@ -4503,6 +4571,7 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
+        let _ = self.eat_not_for_replication();
         self.skip_module_with_options();
         self.expect_kw("AS")?;
         let body = if self.is_block_begin() {
@@ -5755,6 +5824,20 @@ impl<'a> Parser<'a> {
         Ok(Stmt::SaveTran { name })
     }
 
+    fn eat_not_for_replication(&mut self) -> bool {
+        if self.check_kw("NOT")
+            && self.check_kw_at(1, "FOR")
+            && self.check_kw_at(2, "REPLICATION")
+        {
+            self.advance();
+            self.advance();
+            self.advance();
+            true
+        } else {
+            false
+        }
+    }
+
     fn parse_exec(&mut self) -> Result<ExecStmt, SqlError> {
         self.advance(); // EXEC / EXECUTE
         if self.eat_tok(&TokenKind::LParen) {
@@ -5789,7 +5872,10 @@ impl<'a> Parser<'a> {
                 at_server,
             });
         }
+        self.parse_exec_body(false)
+    }
 
+    fn parse_exec_body(&mut self, implicit: bool) -> Result<ExecStmt, SqlError> {
         let mut return_var = None;
         if let Some(Token {
             kind: TokenKind::Var(v),
@@ -5803,6 +5889,14 @@ impl<'a> Parser<'a> {
         }
 
         let proc_name = self.parse_object_name()?;
+        if implicit
+            && matches!(
+                self.peek().map(|t| &t.kind),
+                Some(TokenKind::Eq | TokenKind::LParen | TokenKind::Star)
+            )
+        {
+            return Err(self.unexpected());
+        }
         let mut args = Vec::new();
         if !(self.is_stmt_end() || (self.check_kw("WITH") && self.check_kw_at(1, "RESULT"))) {
             loop {

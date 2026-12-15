@@ -4760,6 +4760,8 @@ fn convert_value_with_style_fmt(
                 SqlDecimal::parse_money(&s, is_sm).map_err(|e| {
                     if e.number == 8115 {
                         format!("TSQL_ERR_8115_16_8:{}", e.message)
+                    } else if e.number == 293 {
+                        format!("TSQL_ERR_293_16_0:{}", e.message)
                     } else {
                         format!("TSQL_ERR_8114_16_5:Error converting data type nvarchar to {base_lower}.")
                     }
@@ -5254,7 +5256,7 @@ pub fn round_smalldatetime(dt: NaiveDateTime) -> Result<NaiveDateTime, &'static 
         .unwrap_or(dt);
     let sec = dt.time().second();
     let ms = dt.time().nanosecond() / 1_000_000;
-    let out = if sec > 29 || (sec == 29 && ms >= 998) {
+    let out = if sec > 29 || (sec == 29 && ms >= 999) {
         base.checked_add_signed(Duration::minutes(1)).ok_or(
             "TSQL_ERR_242_16_3:The conversion of a varchar data type to a smalldatetime data type resulted in an out-of-range value.",
         )?

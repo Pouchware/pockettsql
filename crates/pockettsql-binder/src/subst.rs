@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 
 use pockettsql_parser::{
-    Expr, FunctionArg, Join, OrderByExpr, QuerySpec, SelectItem, SelectStmt, SetExpr, TableFactor,
-    TableRef, WindowSpec,
+    Cte, Expr, FunctionArg, Join, OrderByExpr, QuerySpec, SelectItem, SelectStmt, SetExpr,
+    TableFactor, TableRef, TopClause, WindowSpec,
 };
 
 pub fn subst_expr(expr: &Expr, map: &HashMap<String, Expr>) -> Expr {
@@ -237,7 +237,15 @@ pub fn subst_expr(expr: &Expr, map: &HashMap<String, Expr>) -> Expr {
 
 pub fn subst_select(stmt: &SelectStmt, map: &HashMap<String, Expr>) -> SelectStmt {
     SelectStmt {
-        ctes: stmt.ctes.clone(),
+        ctes: stmt
+            .ctes
+            .iter()
+            .map(|c| Cte {
+                name: c.name.clone(),
+                columns: c.columns.clone(),
+                query: Box::new(subst_select(&c.query, map)),
+            })
+            .collect(),
         xml_namespaces: stmt.xml_namespaces.clone(),
         body: subst_set_expr(&stmt.body, map),
         order_by: stmt
@@ -261,7 +269,11 @@ fn subst_set_expr(se: &SetExpr, map: &HashMap<String, Expr>) -> SetExpr {
     match se {
         SetExpr::Query(q) => SetExpr::Query(QuerySpec {
             distinct: q.distinct,
-            top: q.top.clone(),
+            top: q.top.as_ref().map(|t| TopClause {
+                expr: Box::new(subst_expr(&t.expr, map)),
+                percent: t.percent,
+                with_ties: t.with_ties,
+            }),
             projection: q
                 .projection
                 .iter()

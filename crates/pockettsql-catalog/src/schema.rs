@@ -30,12 +30,14 @@ pub struct TriggerMeta {
 
 #[derive(Debug, Clone)]
 pub struct ParamCatalogMeta {
+    pub parameter_id: i32,
     pub name: String,
     pub system_type_id: i32,
     pub max_length: i16,
     pub precision: u8,
     pub scale: u8,
     pub is_output: bool,
+    pub is_readonly: bool,
     pub has_default_value: bool,
 }
 
@@ -376,6 +378,7 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
             precision INTEGER NOT NULL,
             scale INTEGER NOT NULL,
             is_output INTEGER NOT NULL DEFAULT 0,
+            is_readonly INTEGER NOT NULL DEFAULT 0,
             has_default_value INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (object_id, parameter_id)
         );
@@ -856,6 +859,10 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
         );
         let _ = conn.execute(
             "ALTER TABLE __sys_check_constraints ADD COLUMN is_not_trusted INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE __sys_parameters ADD COLUMN is_readonly INTEGER NOT NULL DEFAULT 0",
             [],
         );
 
@@ -1692,7 +1699,7 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
         SELECT object_id, name, parameter_id, system_type_id, system_type_id AS user_type_id,
                max_length, precision, scale, is_output, 0 AS is_cursor_ref,
                has_default_value, 0 AS is_xml_document, NULL AS default_value,
-               0 AS xml_collection_id, 0 AS is_readonly, 1 AS is_nullable,
+               0 AS xml_collection_id, is_readonly, 1 AS is_nullable,
                NULL AS encryption_type, NULL AS encryption_type_desc,
                NULL AS encryption_algorithm_name, NULL AS column_encryption_key_id,
                NULL AS column_encryption_key_database_name
@@ -2095,7 +2102,7 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
         SELECT object_id, name, parameter_id, system_type_id, system_type_id AS user_type_id,
                max_length, precision, scale, is_output, 0 AS is_cursor_ref,
                has_default_value, 0 AS is_xml_document, NULL AS default_value,
-               0 AS xml_collection_id, 0 AS is_readonly, 1 AS is_nullable,
+               0 AS xml_collection_id, is_readonly, 1 AS is_nullable,
                NULL AS encryption_type, NULL AS encryption_type_desc,
                NULL AS encryption_algorithm_name, NULL AS column_encryption_key_id,
                NULL AS column_encryption_key_database_name
@@ -3440,22 +3447,23 @@ pub fn upsert_module_parameters(
 ) -> Result<(), SqlError> {
     conn.execute("DELETE FROM __sys_parameters WHERE object_id = ?1", params![object_id])
         .map_err(|e| SqlError::internal(e.to_string()))?;
-    for (idx, p) in params_meta.iter().enumerate() {
+    for p in params_meta {
         conn.execute(
             r#"
             INSERT INTO __sys_parameters (
-                object_id, parameter_id, name, system_type_id, max_length, precision, scale, is_output, has_default_value
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                object_id, parameter_id, name, system_type_id, max_length, precision, scale, is_output, is_readonly, has_default_value
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
             "#,
             params![
                 object_id,
-                (idx + 1) as i32,
+                p.parameter_id,
                 p.name,
                 p.system_type_id,
                 p.max_length,
                 p.precision as i32,
                 p.scale as i32,
                 if p.is_output { 1 } else { 0 },
+                if p.is_readonly { 1 } else { 0 },
                 if p.has_default_value { 1 } else { 0 },
             ],
         )

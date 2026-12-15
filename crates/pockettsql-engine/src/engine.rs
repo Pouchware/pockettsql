@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use pockettsql_catalog::{Instance, SessionRuntimeInfo};
-use pockettsql_parser::{Batch, SetExpr, Stmt, TableFactor, parse_batches};
+use pockettsql_parser::{Batch, Expr, SelectStmt, SetExpr, Stmt, TableFactor, parse_batches};
 use pockettsql_types::{ColumnMeta, SqlError, SqlType};
 use parking_lot::{Mutex, RwLock};
 use rusqlite::OptionalExtension;
@@ -617,6 +617,28 @@ pub(crate) fn stmt_is_ddl_like(stmt: &Stmt) -> bool {
     )
 }
 
+fn is_fast_inline_select(sel: &SelectStmt) -> bool {
+    sel.ctes.is_empty()
+        && sel.for_json.is_none()
+        && sel.for_xml.is_none()
+        && sel.query_hints.join_hint.is_none()
+        && sel.query_hints.maxdop.is_none()
+        && matches!(
+            &sel.body,
+            SetExpr::Query(q)
+                if q.into.is_none()
+                    && q.group_by.is_empty()
+                    && q.from.len() <= 1
+                    && q.from.first().is_none_or(|t| {
+                        t.joins.is_empty()
+                            && matches!(
+                                &t.factor,
+                                TableFactor::Table { name, .. } if name.parts.len() < 4
+                            )
+                    })
+        )
+}
+
 pub(crate) fn build_parsed_batch_entry(batches: Vec<Batch>) -> ParsedBatchEntry {
     let has_write = batches_contain_write(&batches);
     let has_ddl = batches
@@ -624,26 +646,26 @@ pub(crate) fn build_parsed_batch_entry(batches: Vec<Batch>) -> ParsedBatchEntry 
         .any(|b| b.statements.iter().any(stmt_is_ddl_like));
     let is_fast_inline = if batches.len() == 1 && batches[0].statements.len() == 1 {
         match &batches[0].statements[0] {
-            Stmt::Select(sel) => {
-                sel.ctes.is_empty()
-                    && sel.for_json.is_none()
-                    && sel.for_xml.is_none()
-                    && sel.query_hints.join_hint.is_none()
-                    && sel.query_hints.maxdop.is_none()
-                    && matches!(
-                        &sel.body,
-                        SetExpr::Query(q)
-                            if q.into.is_none()
-                                && q.group_by.is_empty()
-                                && q.from.len() <= 1
-                                && q.from.first().is_none_or(|t| {
-                                    t.joins.is_empty()
-                                        && matches!(
-                                            &t.factor,
-                                            TableFactor::Table { name, .. } if name.parts.len() < 4
-                                        )
-                                })
-                    )
+            Stmt::Select(sel) => is_fast_inline_select(sel),
+            Stmt::Exec(exec)
+                if exec.at_server.is_none()
+                    && exec.return_var.is_none()
+                    && exec.proc_name.table_name().eq_ignore_ascii_case("sp_executesql")
+                    && exec
+                        .proc_name
+                        .schema_name()
+                        .is_none_or(|s| s.eq_ignore_ascii_case("dbo") || s.eq_ignore_ascii_case("sys")) =>
+            {
+                if let Some(arg0) = exec.args.first()
+                    && let Expr::String { value: inner_sql, .. } = &arg0.value
+                    && let Ok(inner_batches) = parse_batches(inner_sql)
+                {
+                    inner_batches.len() == 1
+                        && inner_batches[0].statements.len() == 1
+                        && matches!(&inner_batches[0].statements[0], Stmt::Select(sel) if is_fast_inline_select(sel))
+                } else {
+                    false
+                }
             }
             _ => false,
         }

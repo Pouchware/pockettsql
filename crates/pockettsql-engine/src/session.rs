@@ -3614,96 +3614,12 @@ impl Session {
                 pockettsql_catalog::tde::create_certificate(&self.conn, name, subject)?;
                 Ok(FlowSignal::None)
             }
-            Stmt::CreateSymmetricKey {
-                name,
-                algorithm,
-                encryptor_cert,
-                password,
-            } => {
-                pockettsql_catalog::tde::create_symmetric_key(
-                    &self.conn,
-                    name,
-                    algorithm,
-                    encryptor_cert.as_deref(),
-                    password.as_deref(),
-                )?;
-                Ok(FlowSignal::None)
-            }
-            Stmt::OpenSymmetricKey {
-                name,
-                decryptor_cert,
-                password,
-            } => {
-                let (guid, key) = pockettsql_catalog::tde::open_symmetric_key(
-                    &self.conn,
-                    name,
-                    decryptor_cert.as_deref(),
-                    password.as_deref(),
-                )?;
-                self.runtime.write().open_symmetric_keys.insert(guid, key);
-                Ok(FlowSignal::None)
-            }
-            Stmt::CloseSymmetricKey { name } => {
-                match name {
-                    None => self.runtime.write().open_symmetric_keys.clear(),
-                    Some(kname) => {
-                        let guid_opt: Option<Vec<u8>> = self
-                            .conn
-                            .query_row(
-                                "SELECT key_guid FROM __sys_symmetric_keys WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS",
-                                params![kname],
-                                |r| r.get(0),
-                            )
-                            .optional()
-                            .map_err(|e| self.map_sqlite_err(e))?;
-                        if let Some(gv) = guid_opt
-                            && gv.len() == 16
-                        {
-                            let mut g = [0u8; 16];
-                            g.copy_from_slice(&gv);
-                            self.runtime.write().open_symmetric_keys.remove(&g);
-                        }
-                    }
-                }
-                Ok(FlowSignal::None)
-            }
-            Stmt::DropSymmetricKey { name, if_exists } => {
-                let guid_opt: Option<Vec<u8>> = self
-                    .conn
-                    .query_row(
-                        "SELECT key_guid FROM __sys_symmetric_keys WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS",
-                        params![name],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(|e| self.map_sqlite_err(e))?;
-                pockettsql_catalog::tde::drop_symmetric_key(&self.conn, name, *if_exists)?;
-                if let Some(gv) = guid_opt
-                    && gv.len() == 16
-                {
-                    let mut g = [0u8; 16];
-                    g.copy_from_slice(&gv);
-                    self.runtime.write().open_symmetric_keys.remove(&g);
-                }
-                Ok(FlowSignal::None)
-            }
-            Stmt::CreateAsymmetricKey {
-                name,
-                algorithm,
-                password,
-            } => {
-                pockettsql_catalog::tde::create_asymmetric_key(
-                    &self.conn,
-                    name,
-                    algorithm,
-                    password.as_deref(),
-                )?;
-                Ok(FlowSignal::None)
-            }
-            Stmt::DropAsymmetricKey { name, if_exists } => {
-                pockettsql_catalog::tde::drop_asymmetric_key(&self.conn, name, *if_exists)?;
-                Ok(FlowSignal::None)
-            }
+            Stmt::CreateSymmetricKey { .. }
+            | Stmt::OpenSymmetricKey { .. }
+            | Stmt::CloseSymmetricKey { .. }
+            | Stmt::DropSymmetricKey { .. }
+            | Stmt::CreateAsymmetricKey { .. }
+            | Stmt::DropAsymmetricKey { .. } => self.exec_crypto_or_approle_stmt(stmt, outputs),
             Stmt::CreateDatabaseEncryptionKey {
                 algorithm,
                 encryptor_cert,
@@ -5365,56 +5281,9 @@ impl Session {
                 outputs.push(ExecOutput::RowCount { count: 0, is_select: false });
                 Ok(FlowSignal::None)
             }
-            Stmt::CreateApplicationRole {
-                name,
-                password,
-                default_schema,
-            } => {
-                crate::security::check_security_admin(
-                    &self.conn,
-                    self.current_user_name(),
-                    self.is_current_principal_sysadmin(),
-                )?;
-                crate::security::exec_create_application_role(
-                    &self.conn,
-                    name,
-                    password,
-                    default_schema.as_deref(),
-                )?;
-                outputs.push(ExecOutput::RowCount { count: 0, is_select: false });
-                Ok(FlowSignal::None)
-            }
-            Stmt::AlterApplicationRole {
-                name,
-                new_name,
-                password,
-                default_schema,
-            } => {
-                crate::security::check_security_admin(
-                    &self.conn,
-                    self.current_user_name(),
-                    self.is_current_principal_sysadmin(),
-                )?;
-                crate::security::exec_alter_application_role(
-                    &self.conn,
-                    name,
-                    new_name.as_deref(),
-                    password.as_deref(),
-                    default_schema.as_deref(),
-                )?;
-                outputs.push(ExecOutput::RowCount { count: 0, is_select: false });
-                Ok(FlowSignal::None)
-            }
-            Stmt::DropApplicationRole { name, if_exists } => {
-                crate::security::check_security_admin(
-                    &self.conn,
-                    self.current_user_name(),
-                    self.is_current_principal_sysadmin(),
-                )?;
-                crate::security::exec_drop_application_role(&self.conn, name, *if_exists)?;
-                outputs.push(ExecOutput::RowCount { count: 0, is_select: false });
-                Ok(FlowSignal::None)
-            }
+            Stmt::CreateApplicationRole { .. }
+            | Stmt::AlterApplicationRole { .. }
+            | Stmt::DropApplicationRole { .. } => self.exec_crypto_or_approle_stmt(stmt, outputs),
             Stmt::CreateServerRole {
                 name,
                 authorization,
@@ -10965,6 +10834,166 @@ impl Session {
 
         trig_res
     }
+    #[inline(never)]
+    fn exec_crypto_or_approle_stmt(
+        &mut self,
+        stmt: &Stmt,
+        outputs: &mut Vec<ExecOutput>,
+    ) -> Result<FlowSignal, SqlError> {
+        match stmt {
+            Stmt::CreateSymmetricKey {
+                name,
+                algorithm,
+                encryptor_cert,
+                password,
+            } => {
+                pockettsql_catalog::tde::create_symmetric_key(
+                    &self.conn,
+                    name,
+                    algorithm,
+                    encryptor_cert.as_deref(),
+                    password.as_deref(),
+                )?;
+                Ok(FlowSignal::None)
+            }
+            Stmt::OpenSymmetricKey {
+                name,
+                decryptor_cert,
+                password,
+            } => {
+                let (guid, key) = pockettsql_catalog::tde::open_symmetric_key(
+                    &self.conn,
+                    name,
+                    decryptor_cert.as_deref(),
+                    password.as_deref(),
+                )?;
+                self.runtime.write().open_symmetric_keys.insert(guid, key);
+                Ok(FlowSignal::None)
+            }
+            Stmt::CloseSymmetricKey { name } => {
+                match name {
+                    None => self.runtime.write().open_symmetric_keys.clear(),
+                    Some(kname) => {
+                        let guid_opt: Option<Vec<u8>> = self
+                            .conn
+                            .query_row(
+                                "SELECT key_guid FROM __sys_symmetric_keys WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                                params![kname],
+                                |r| r.get(0),
+                            )
+                            .optional()
+                            .map_err(|e| self.map_sqlite_err(e))?;
+                        if let Some(gv) = guid_opt
+                            && gv.len() == 16
+                        {
+                            let mut g = [0u8; 16];
+                            g.copy_from_slice(&gv);
+                            self.runtime.write().open_symmetric_keys.remove(&g);
+                        }
+                    }
+                }
+                Ok(FlowSignal::None)
+            }
+            Stmt::DropSymmetricKey { name, if_exists } => {
+                let guid_opt: Option<Vec<u8>> = self
+                    .conn
+                    .query_row(
+                        "SELECT key_guid FROM __sys_symmetric_keys WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                        params![name],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| self.map_sqlite_err(e))?;
+                pockettsql_catalog::tde::drop_symmetric_key(&self.conn, name, *if_exists)?;
+                if let Some(gv) = guid_opt
+                    && gv.len() == 16
+                {
+                    let mut g = [0u8; 16];
+                    g.copy_from_slice(&gv);
+                    self.runtime.write().open_symmetric_keys.remove(&g);
+                }
+                Ok(FlowSignal::None)
+            }
+            Stmt::CreateAsymmetricKey {
+                name,
+                algorithm,
+                password,
+            } => {
+                pockettsql_catalog::tde::create_asymmetric_key(
+                    &self.conn,
+                    name,
+                    algorithm,
+                    password.as_deref(),
+                )?;
+                Ok(FlowSignal::None)
+            }
+            Stmt::DropAsymmetricKey { name, if_exists } => {
+                pockettsql_catalog::tde::drop_asymmetric_key(&self.conn, name, *if_exists)?;
+                Ok(FlowSignal::None)
+            }
+            Stmt::CreateApplicationRole {
+                name,
+                password,
+                default_schema,
+            } => {
+                crate::security::check_security_admin(
+                    &self.conn,
+                    self.current_user_name(),
+                    self.is_current_principal_sysadmin(),
+                )?;
+                crate::security::exec_create_application_role(
+                    &self.conn,
+                    name,
+                    password,
+                    default_schema.as_deref(),
+                )?;
+                outputs.push(ExecOutput::RowCount {
+                    count: 0,
+                    is_select: false,
+                });
+                Ok(FlowSignal::None)
+            }
+            Stmt::AlterApplicationRole {
+                name,
+                new_name,
+                password,
+                default_schema,
+            } => {
+                crate::security::check_security_admin(
+                    &self.conn,
+                    self.current_user_name(),
+                    self.is_current_principal_sysadmin(),
+                )?;
+                crate::security::exec_alter_application_role(
+                    &self.conn,
+                    name,
+                    new_name.as_deref(),
+                    password.as_deref(),
+                    default_schema.as_deref(),
+                )?;
+                outputs.push(ExecOutput::RowCount {
+                    count: 0,
+                    is_select: false,
+                });
+                Ok(FlowSignal::None)
+            }
+            Stmt::DropApplicationRole { name, if_exists } => {
+                crate::security::check_security_admin(
+                    &self.conn,
+                    self.current_user_name(),
+                    self.is_current_principal_sysadmin(),
+                )?;
+                crate::security::exec_drop_application_role(&self.conn, name, *if_exists)?;
+                outputs.push(ExecOutput::RowCount {
+                    count: 0,
+                    is_select: false,
+                });
+                Ok(FlowSignal::None)
+            }
+            _ => Ok(FlowSignal::None),
+        }
+    }
+
     pub(crate) fn current_user_name(&self) -> &str {
         self.user_stack.last().map(|s| s.as_str()).unwrap_or("dbo")
     }

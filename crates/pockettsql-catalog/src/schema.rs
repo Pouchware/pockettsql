@@ -1152,7 +1152,12 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
 
         DROP VIEW IF EXISTS __view_info_schemata;
         CREATE VIEW __view_info_schemata AS
-        SELECT tsql_db_name() AS CATALOG_NAME, name AS SCHEMA_NAME, 'dbo' AS SCHEMA_OWNER
+        SELECT tsql_db_name() AS CATALOG_NAME,
+               name AS SCHEMA_NAME,
+               'dbo' AS SCHEMA_OWNER,
+               CAST(NULL AS TEXT) AS DEFAULT_CHARACTER_SET_CATALOG,
+               CAST(NULL AS TEXT) AS DEFAULT_CHARACTER_SET_SCHEMA,
+               CAST(NULL AS TEXT) AS DEFAULT_CHARACTER_SET_NAME
         FROM __sys_schemas;
 
         DROP VIEW IF EXISTS __view_info_tables;
@@ -1612,7 +1617,57 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
             tsql_db_name() AS DOMAIN_CATALOG,
             s.name AS DOMAIN_SCHEMA,
             at.name AS DOMAIN_NAME,
-            LOWER(COALESCE((SELECT tp.name FROM __sys_types tp WHERE tp.system_type_id = at.system_type_id AND tp.user_type_id = at.system_type_id LIMIT 1), at.base_type)) AS DATA_TYPE
+            LOWER(COALESCE((SELECT tp.name FROM __sys_types tp WHERE tp.system_type_id = at.system_type_id AND tp.user_type_id = at.system_type_id LIMIT 1), at.base_type)) AS DATA_TYPE,
+            CASE
+                WHEN at.system_type_id IN (175, 167) THEN at.max_length
+                WHEN at.system_type_id IN (239, 231) THEN CASE WHEN at.max_length < 0 THEN -1 ELSE at.max_length / 2 END
+                WHEN at.system_type_id IN (173, 165) THEN at.max_length
+                WHEN at.system_type_id IN (35, 99, 34) THEN 2147483647
+                ELSE NULL
+            END AS CHARACTER_MAXIMUM_LENGTH,
+            CASE
+                WHEN at.system_type_id IN (175, 167, 239, 231, 173, 165) THEN at.max_length
+                WHEN at.system_type_id IN (35, 99, 34) THEN 2147483647
+                ELSE NULL
+            END AS CHARACTER_OCTET_LENGTH,
+            CAST(NULL AS TEXT) AS COLLATION_CATALOG,
+            CAST(NULL AS TEXT) AS COLLATION_SCHEMA,
+            CASE WHEN at.system_type_id IN (175, 167, 239, 231, 35, 99) THEN 'SQL_Latin1_General_CP1_CI_AS' ELSE NULL END AS COLLATION_NAME,
+            CAST(NULL AS TEXT) AS CHARACTER_SET_CATALOG,
+            CAST(NULL AS TEXT) AS CHARACTER_SET_SCHEMA,
+            CASE
+                WHEN at.system_type_id IN (175, 167, 35) THEN 'iso_1'
+                WHEN at.system_type_id IN (239, 231, 99) THEN 'UNICODE'
+                ELSE NULL
+            END AS CHARACTER_SET_NAME,
+            CASE
+                WHEN at.system_type_id IN (48, 52, 56, 127, 106, 108, 60, 122, 59, 62) THEN
+                    CASE WHEN at.precision > 0 THEN at.precision
+                    ELSE CASE at.system_type_id
+                        WHEN 48 THEN 3 WHEN 52 THEN 5 WHEN 56 THEN 10 WHEN 127 THEN 19
+                        WHEN 60 THEN 19 WHEN 122 THEN 10 WHEN 59 THEN 24 WHEN 62 THEN 53
+                        ELSE 18 END
+                    END
+                ELSE NULL
+            END AS NUMERIC_PRECISION,
+            CASE
+                WHEN at.system_type_id IN (48, 52, 56, 127, 106, 108, 60, 122) THEN 10
+                WHEN at.system_type_id IN (59, 62) THEN 2
+                ELSE NULL
+            END AS NUMERIC_PRECISION_RADIX,
+            CASE
+                WHEN at.system_type_id IN (48, 52, 56, 127) THEN 0
+                WHEN at.system_type_id IN (60, 122) THEN 4
+                WHEN at.system_type_id IN (106, 108) THEN at.scale
+                ELSE NULL
+            END AS NUMERIC_SCALE,
+            CASE
+                WHEN at.system_type_id IN (40, 58) THEN 0
+                WHEN at.system_type_id = 61 THEN 3
+                WHEN at.system_type_id IN (41, 42, 43) THEN at.scale
+                ELSE NULL
+            END AS DATETIME_PRECISION,
+            CAST(NULL AS TEXT) AS DOMAIN_DEFAULT
         FROM __sys_alias_types at
         JOIN __sys_schemas s ON s.schema_id = at.schema_id
         UNION ALL
@@ -1620,7 +1675,8 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
             tsql_db_name() AS DOMAIN_CATALOG,
             s.name AS DOMAIN_SCHEMA,
             tt.name AS DOMAIN_NAME,
-            'table type' AS DATA_TYPE
+            'table type' AS DATA_TYPE,
+            NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
         FROM __sys_table_types tt
         JOIN __sys_schemas s ON s.schema_id = tt.schema_id;
 
@@ -2398,7 +2454,9 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
         DROP VIEW IF EXISTS __view_sys_syscharsets;
         CREATE VIEW __view_sys_syscharsets AS
         SELECT 1001 AS type, 1 AS id, 0 AS csid, 0 AS status,
-               'iso_1' AS name, 'ISO 8859-1 (Latin-1)' AS description;
+               'iso_1' AS name, 'ISO 8859-1 (Latin-1)' AS description,
+               CAST(NULL AS BLOB) AS binarydefinition,
+               CAST(NULL AS BLOB) AS definition;
 
         DROP VIEW IF EXISTS __view_sys_fulltext_index_columns;
         CREATE VIEW __view_sys_fulltext_index_columns AS
@@ -2444,10 +2502,27 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
 
         DROP VIEW IF EXISTS __view_sys_database_mirroring;
         CREATE VIEW __view_sys_database_mirroring AS
-        SELECT database_id, CAST(NULL AS BLOB) AS mirroring_guid,
-               CAST(NULL AS INTEGER) AS mirroring_state, CAST(NULL AS TEXT) AS mirroring_state_desc,
-               CAST(NULL AS INTEGER) AS mirroring_role, CAST(NULL AS TEXT) AS mirroring_role_desc,
-               CAST(NULL AS TEXT) AS mirroring_partner_name
+        SELECT database_id,
+               CAST(NULL AS BLOB) AS mirroring_guid,
+               CAST(NULL AS INTEGER) AS mirroring_state,
+               CAST(NULL AS TEXT) AS mirroring_state_desc,
+               CAST(NULL AS INTEGER) AS mirroring_role,
+               CAST(NULL AS TEXT) AS mirroring_role_desc,
+               CAST(NULL AS INTEGER) AS mirroring_role_sequence,
+               CAST(NULL AS INTEGER) AS mirroring_safety_level,
+               CAST(NULL AS TEXT) AS mirroring_safety_level_desc,
+               CAST(NULL AS INTEGER) AS mirroring_safety_sequence,
+               CAST(NULL AS TEXT) AS mirroring_partner_name,
+               CAST(NULL AS TEXT) AS mirroring_partner_instance,
+               CAST(NULL AS TEXT) AS mirroring_witness_name,
+               CAST(NULL AS INTEGER) AS mirroring_witness_state,
+               CAST(NULL AS TEXT) AS mirroring_witness_state_desc,
+               CAST(NULL AS TEXT) AS mirroring_failover_lsn,
+               CAST(NULL AS INTEGER) AS mirroring_connection_timeout,
+               CAST(NULL AS INTEGER) AS mirroring_redo_queue,
+               CAST(NULL AS TEXT) AS mirroring_redo_queue_type,
+               CAST(NULL AS TEXT) AS mirroring_end_of_log_lsn,
+               CAST(NULL AS TEXT) AS mirroring_replication_lsn
         FROM __sys_databases_cache;
 
         DROP VIEW IF EXISTS __view_sys_database_recovery_status;
@@ -4086,6 +4161,20 @@ pub fn initialize_msdb_agent_tables(conn: &Connection) -> Result<(), SqlError> {
             "run_date" INTEGER NOT NULL,
             "run_time" INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS "dbo__syspolicy_configuration" (
+            "name" TEXT PRIMARY KEY COLLATE SQL_Latin1_General_CP1_CI_AS,
+            "current_value" INTEGER NULL
+        );
+        INSERT OR IGNORE INTO "dbo__syspolicy_configuration" ("name", "current_value")
+        VALUES ('Enabled', 0), ('HistoryRetentionInDays', 0), ('LogOnSuccess', 0);
+        CREATE TABLE IF NOT EXISTS "dbo__syspolicy_system_health_state" (
+            "health_state_id" INTEGER NOT NULL,
+            "policy_id" INTEGER NOT NULL,
+            "last_run_date" TEXT NOT NULL,
+            "target_query_expression_with_id" TEXT NOT NULL,
+            "target_query_expression" TEXT NOT NULL,
+            "result" INTEGER NOT NULL
+        );
         "#,
     )
     .map_err(|e| SqlError::internal(format!("Failed to initialize msdb agent tables: {e}")))?;
@@ -4149,6 +4238,26 @@ pub fn initialize_msdb_agent_tables(conn: &Connection) -> Result<(), SqlError> {
                 ("message", "NVARCHAR(MAX)", 231, -1, false, false),
                 ("run_date", "INT", 56, 4, false, false),
                 ("run_time", "INT", 56, 4, false, false),
+            ],
+        ),
+        (
+            "syspolicy_configuration",
+            "dbo__syspolicy_configuration",
+            &[
+                ("name", "VARCHAR(128)", 167, 128, false, true),
+                ("current_value", "SQL_VARIANT", 98, 8016, true, false),
+            ],
+        ),
+        (
+            "syspolicy_system_health_state",
+            "dbo__syspolicy_system_health_state",
+            &[
+                ("health_state_id", "BIGINT", 127, 8, false, false),
+                ("policy_id", "INT", 56, 4, false, false),
+                ("last_run_date", "DATETIME", 61, 8, false, false),
+                ("target_query_expression_with_id", "NVARCHAR(4000)", 231, 8000, false, false),
+                ("target_query_expression", "NVARCHAR(4000)", 231, 8000, false, false),
+                ("result", "BIT", 104, 1, false, false),
             ],
         ),
     ];
@@ -4633,6 +4742,9 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
                 sys_col(1, "CATALOG_NAME", SqlType::NVarChar(Some(128)), true),
                 sys_col(2, "SCHEMA_NAME", SqlType::NVarChar(Some(128)), false),
                 sys_col(3, "SCHEMA_OWNER", SqlType::NVarChar(Some(128)), true),
+                sys_col(4, "DEFAULT_CHARACTER_SET_CATALOG", SqlType::NVarChar(Some(128)), true),
+                sys_col(5, "DEFAULT_CHARACTER_SET_SCHEMA", SqlType::NVarChar(Some(128)), true),
+                sys_col(6, "DEFAULT_CHARACTER_SET_NAME", SqlType::NVarChar(Some(128)), true),
             ],
         )),
         ("INFORMATION_SCHEMA", "TABLES") => Some((
@@ -5224,6 +5336,19 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
                 sys_col(2, "DOMAIN_SCHEMA", SqlType::NVarChar(Some(128)), true),
                 sys_col(3, "DOMAIN_NAME", SqlType::NVarChar(Some(128)), false),
                 sys_col(4, "DATA_TYPE", SqlType::NVarChar(Some(128)), true),
+                sys_col(5, "CHARACTER_MAXIMUM_LENGTH", SqlType::Int, true),
+                sys_col(6, "CHARACTER_OCTET_LENGTH", SqlType::Int, true),
+                sys_col(7, "COLLATION_CATALOG", SqlType::NVarChar(Some(128)), true),
+                sys_col(8, "COLLATION_SCHEMA", SqlType::NVarChar(Some(128)), true),
+                sys_col(9, "COLLATION_NAME", SqlType::NVarChar(Some(128)), true),
+                sys_col(10, "CHARACTER_SET_CATALOG", SqlType::NVarChar(Some(128)), true),
+                sys_col(11, "CHARACTER_SET_SCHEMA", SqlType::NVarChar(Some(128)), true),
+                sys_col(12, "CHARACTER_SET_NAME", SqlType::NVarChar(Some(128)), true),
+                sys_col(13, "NUMERIC_PRECISION", SqlType::TinyInt, true),
+                sys_col(14, "NUMERIC_PRECISION_RADIX", SqlType::SmallInt, true),
+                sys_col(15, "NUMERIC_SCALE", SqlType::Int, true),
+                sys_col(16, "DATETIME_PRECISION", SqlType::SmallInt, true),
+                sys_col(17, "DOMAIN_DEFAULT", SqlType::NVarChar(Some(4000)), true),
             ],
         )),
         ("SYS", "CHANGE_TRACKING_DATABASES") => Some((
@@ -5989,6 +6114,8 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
                 sys_col(4, "status", SqlType::SmallInt, false),
                 sys_col(5, "name", SqlType::NVarChar(Some(128)), true),
                 sys_col(6, "description", SqlType::NVarChar(Some(255)), true),
+                sys_col(7, "binarydefinition", SqlType::VarBinary(Some(6000)), true),
+                sys_col(8, "definition", SqlType::VarBinary(None), true),
             ],
         )),
         ("SYS", "FULLTEXT_INDEX_COLUMNS") => Some((
@@ -6069,7 +6196,21 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
                 sys_col(4, "mirroring_state_desc", SqlType::NVarChar(Some(60)), true),
                 sys_col(5, "mirroring_role", SqlType::TinyInt, true),
                 sys_col(6, "mirroring_role_desc", SqlType::NVarChar(Some(60)), true),
-                sys_col(7, "mirroring_partner_name", SqlType::NVarChar(Some(128)), true),
+                sys_col(7, "mirroring_role_sequence", SqlType::Int, true),
+                sys_col(8, "mirroring_safety_level", SqlType::TinyInt, true),
+                sys_col(9, "mirroring_safety_level_desc", SqlType::NVarChar(Some(60)), true),
+                sys_col(10, "mirroring_safety_sequence", SqlType::Int, true),
+                sys_col(11, "mirroring_partner_name", SqlType::NVarChar(Some(128)), true),
+                sys_col(12, "mirroring_partner_instance", SqlType::NVarChar(Some(128)), true),
+                sys_col(13, "mirroring_witness_name", SqlType::NVarChar(Some(128)), true),
+                sys_col(14, "mirroring_witness_state", SqlType::TinyInt, true),
+                sys_col(15, "mirroring_witness_state_desc", SqlType::NVarChar(Some(60)), true),
+                sys_col(16, "mirroring_failover_lsn", SqlType::Decimal { precision: 25, scale: 0 }, true),
+                sys_col(17, "mirroring_connection_timeout", SqlType::Int, true),
+                sys_col(18, "mirroring_redo_queue", SqlType::Int, true),
+                sys_col(19, "mirroring_redo_queue_type", SqlType::NVarChar(Some(60)), true),
+                sys_col(20, "mirroring_end_of_log_lsn", SqlType::Decimal { precision: 25, scale: 0 }, true),
+                sys_col(21, "mirroring_replication_lsn", SqlType::Decimal { precision: 25, scale: 0 }, true),
             ],
         )),
         ("SYS", "DATABASE_RECOVERY_STATUS") => Some((

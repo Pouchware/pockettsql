@@ -696,6 +696,16 @@ fn cells_equivalent_opts(exp: &str, act: &str, allow_empty_as_null: bool) -> boo
     {
         return true;
     }
+    // JSON semantic equality (ignores PG jsonb formatting whitespace & key ordering differences)
+    if ((et.starts_with('{') && at.starts_with('{')) || (et.starts_with('[') && at.starts_with('[')))
+        && let (Ok(ev), Ok(av)) = (
+            serde_json::from_str::<serde_json::Value>(et),
+            serde_json::from_str::<serde_json::Value>(at),
+        )
+        && ev == av
+    {
+        return true;
+    }
     false
 }
 

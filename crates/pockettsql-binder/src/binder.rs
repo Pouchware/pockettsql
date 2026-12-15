@@ -694,7 +694,9 @@ pub fn lower_select_with_ctx(
                 format!("__top.{nm}")
             })
             .collect();
-        let filter_sql = if percent {
+        let filter_sql = if percent && with_ties {
+            format!("((__top.\"__pockettsql_top_rnk\" - 1) * 100) < (__top.\"__pockettsql_top_tot\" * ({top_sql})) ORDER BY __top.\"__pockettsql_top_rnk\" ASC")
+        } else if percent {
             format!("((__top.\"__pockettsql_top_rn\" - 1) * 100) < (__top.\"__pockettsql_top_tot\" * ({top_sql})) ORDER BY __top.\"__pockettsql_top_rn\" ASC")
         } else {
             format!("__top.\"__pockettsql_top_rnk\" <= ({top_sql}) ORDER BY __top.\"__pockettsql_top_rnk\" ASC")
@@ -1412,6 +1414,9 @@ fn lower_single_query_spec(
                 "RANK() OVER (ORDER BY {}) AS \"__pockettsql_top_rnk\"",
                 obs.join(", ")
             ));
+            if top.percent {
+                proj_sqls.push("COUNT(*) OVER () AS \"__pockettsql_top_tot\"".to_string());
+            }
         } else if top.percent {
             let order_clause = if outer_order_by.is_empty() {
                 String::from("ORDER BY (SELECT 1)")

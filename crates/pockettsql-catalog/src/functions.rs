@@ -3181,7 +3181,7 @@ pub fn register_sqlite_extensions(
             ),
             ValueRef::Text(t) => {
                 let s = std::str::from_utf8(t).unwrap_or("");
-                if is_raw && ((s.starts_with('{') && s.ends_with('}')) || (s.starts_with('[') && s.ends_with(']'))) {
+                if is_raw && !s.is_empty() {
                     serde_json::from_str::<serde_json::Value>(s)
                         .ok()
                         .or_else(|| Some(serde_json::Value::String(s.to_string())))
@@ -4527,9 +4527,7 @@ fn apply_json_modify(
                 };
                 match map.get_mut(k) {
                     Some(serde_json::Value::Array(arr)) => {
-                        if let Some(v) = new_val {
-                            arr.push(v);
-                        }
+                        arr.push(new_val.unwrap_or(serde_json::Value::Null));
                     }
                     Some(_) => {
                         if strict_mode {
@@ -4555,9 +4553,7 @@ fn apply_json_modify(
                 };
                 match arr.get_mut(*i) {
                     Some(serde_json::Value::Array(inner)) => {
-                        if let Some(v) = new_val {
-                            inner.push(v);
-                        }
+                        inner.push(new_val.unwrap_or(serde_json::Value::Null));
                     }
                     _ => {
                         if strict_mode {
@@ -6298,6 +6294,15 @@ fn format_rows_as_json_udf(spec_json: &str, rows_json: &str) -> Result<Value, St
                         .or_else(|| n.as_f64().map(|f| f != 0.0))
                         .unwrap_or(false);
                     serde_json::Value::Bool(b)
+                }
+                serde_json::Value::String(ref s) if kind == "json" => {
+                    let txt = if s.starts_with(BLOB_JSON_SENTINEL) {
+                        decode_json_safe_display(s)
+                    } else {
+                        s.clone()
+                    };
+                    serde_json::from_str::<serde_json::Value>(&txt)
+                        .unwrap_or(serde_json::Value::String(txt))
                 }
                 serde_json::Value::String(ref s) if s.starts_with(BLOB_JSON_SENTINEL) => {
                     let disp = decode_json_safe_display(s);

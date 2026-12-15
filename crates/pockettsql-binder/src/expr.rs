@@ -2449,10 +2449,19 @@ fn lower_function_call(
             nullable: false,
         },
         "JSON_MODIFY" => {
+            fn is_raw_json_arg(e: &Expr) -> bool {
+                match e {
+                    Expr::FunctionCall { name, .. } => matches!(
+                        name.table_name().to_ascii_uppercase().as_str(),
+                        "JSON_QUERY" | "JSON_MODIFY"
+                    ),
+                    Expr::Subquery(sel) => sel.for_json.is_some(),
+                    _ => false,
+                }
+            }
             let is_raw = matches!(
                 args.get(2),
-                Some(pockettsql_parser::FunctionArg::Expr(Expr::FunctionCall { name, .. }))
-                    if name.table_name().eq_ignore_ascii_case("JSON_QUERY")
+                Some(pockettsql_parser::FunctionArg::Expr(e)) if is_raw_json_arg(e)
             );
             let sql = if arg_sqls.len() == 3 {
                 format!(
@@ -2824,6 +2833,11 @@ fn lower_function_call(
         "HOST_ID" => BoundExpr {
             sql: "tsql_host_id()".into(),
             sql_type: SqlType::Char(10),
+            nullable: false,
+        },
+        "MAX_CONNECTIONS" => BoundExpr {
+            sql: "32767".into(),
+            sql_type: SqlType::Int,
             nullable: false,
         },
         "USER_NAME" => {

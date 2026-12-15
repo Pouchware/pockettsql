@@ -3414,7 +3414,8 @@ impl Session {
                 };
                 let count = rs.rows.len() as u64;
                 if let Some(fj) = &sel.for_json {
-                    let json_str = format_resultset_as_json(&rs, fj);
+                    let json_flags = pockettsql_binder::binder::select_json_col_flags(sel);
+                    let json_str = format_resultset_as_json(&rs, fj, &json_flags)?;
                     rs = ResultSet {
                         columns: vec![ColumnMeta::new(
                             "JSON_F52E2B61-18A1-11d1-B105-00805F49916B",
@@ -6631,6 +6632,13 @@ impl Session {
                     } else if self.identity_insert_table.as_deref() == Some(canon_key.as_str()) {
                         self.identity_insert_table = None;
                     }
+                } else if opt.option.eq_ignore_ascii_case("MAX_CONNECTIONS") {
+                    return Err(SqlError::new(
+                        195,
+                        15,
+                        1,
+                        "'MAX_CONNECTIONS' is not a recognized SET option.",
+                    ));
                 } else if opt.option.eq_ignore_ascii_case("DEADLOCK_PRIORITY") {
                     let prio: i8 = if let Some(expr) = &opt.value_expr {
                         match expr {
@@ -14662,7 +14670,19 @@ fn find_table_in_attached_schema(
     })
 }
 
-fn format_resultset_as_json(rs: &ResultSet, fj: &ForJsonSpec) -> String {
+fn format_resultset_as_json(
+    rs: &ResultSet,
+    fj: &ForJsonSpec,
+    json_flags: &[bool],
+) -> Result<String, SqlError> {
+    if !fj.auto_mode && rs.columns.iter().any(|c| c.name.is_empty()) {
+        return Err(SqlError::new(
+            13600,
+            16,
+            1,
+            "Column expressions and data sources without names or aliases cannot be formatted as JSON text using FOR JSON clause. Add alias to the unnamed column or table.",
+        ));
+    }
     let mut arr = Vec::with_capacity(rs.rows.len());
     for row in &rs.rows {
         let mut obj = serde_json::Map::new();
@@ -14675,7 +14695,14 @@ fn format_resultset_as_json(rs: &ResultSet, fj: &ForJsonSpec) -> String {
             } else {
                 col.name.clone()
             };
-            let jv = sql_value_to_json(val);
+            let jv = if json_flags.get(idx).copied().unwrap_or(false)
+                && let SqlValue::String(s) = val
+            {
+                serde_json::from_str::<serde_json::Value>(s)
+                    .unwrap_or_else(|_| sql_value_to_json(val))
+            } else {
+                sql_value_to_json(val)
+            };
             if !fj.auto_mode && key.contains('.') {
                 insert_nested_json(&mut obj, &key, jv);
             } else {
@@ -14686,26 +14713,26 @@ fn format_resultset_as_json(rs: &ResultSet, fj: &ForJsonSpec) -> String {
     }
     if fj.without_array_wrapper && fj.root.is_none() {
         if arr.is_empty() {
-            return String::new();
+            return Ok(String::new());
         }
-        return arr
+        return Ok(arr
             .iter()
             .map(serde_json::Value::to_string)
             .collect::<Vec<_>>()
-            .join(",");
+            .join(","));
     }
     let body = if fj.without_array_wrapper && arr.len() == 1 {
         arr.into_iter().next().unwrap()
     } else {
         serde_json::Value::Array(arr)
     };
-    if let Some(root_key) = &fj.root {
+    Ok(if let Some(root_key) = &fj.root {
         let mut root_obj = serde_json::Map::new();
         root_obj.insert(root_key.clone(), body);
         serde_json::Value::Object(root_obj).to_string()
     } else {
         body.to_string()
-    }
+    })
 }
 
 fn format_resultset_as_xml_for_select(

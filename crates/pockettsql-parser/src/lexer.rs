@@ -85,13 +85,13 @@ enum RawToken {
     #[regex(r"@[\p{L}_0-9][\p{L}0-9_]*")]
     Var,
 
-    #[regex(r"##[\p{L}_][\p{L}0-9_]*")]
+    #[regex(r"##[\p{L}_][\p{L}0-9_$#]*")]
     GlobalTemp,
 
-    #[regex(r"#[\p{L}_][\p{L}0-9_]*")]
+    #[regex(r"#[\p{L}_][\p{L}0-9_$#]*")]
     Temp,
 
-    #[regex(r"\$[\p{L}_][\p{L}0-9_]*")]
+    #[regex(r"\$[\p{L}_][\p{L}0-9_$]*")]
     DollarIdent,
 
     #[regex(r"[$€£¥]([0-9]+(\.[0-9]+)?|\.[0-9]+)")]
@@ -108,7 +108,7 @@ enum RawToken {
     #[regex(r"[0-9]+")]
     Int,
 
-    #[regex(r"[\p{L}_][\p{L}0-9_$]*")]
+    #[regex(r"[\p{L}_][\p{L}0-9_$#]*")]
     Ident,
 
     #[token("::")]

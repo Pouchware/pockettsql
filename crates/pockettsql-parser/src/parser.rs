@@ -1897,6 +1897,20 @@ impl<'a> Parser<'a> {
         self.pos = checkpoint;
 
         let expr = self.parse_expr()?;
+        if matches!(
+            &expr,
+            Expr::BinaryOp {
+                op: BinaryOp::Eq
+                    | BinaryOp::Neq
+                    | BinaryOp::Lt
+                    | BinaryOp::Le
+                    | BinaryOp::Gt
+                    | BinaryOp::Ge,
+                ..
+            }
+        ) {
+            return Err(SqlError::new(102, 15, 1, "Incorrect syntax near '='."));
+        }
         let alias = self.parse_optional_alias(true)?;
         Ok(SelectItem::Expr { expr, alias })
     }
@@ -3902,16 +3916,15 @@ impl<'a> Parser<'a> {
         let name = self.parse_object_name()?;
         let (columns, constraints, period_system_time) = self.parse_table_body()?;
         let (system_versioning, history_table) = self.parse_system_versioning_with()?;
-        let filegroup = if self.eat_kw("ON") {
-            Some(self.parse_identifier()?)
-        } else {
-            None
-        };
-        if self.eat_kw("TEXTIMAGE_ON") {
-            let _ = self.parse_ident_or_string()?;
-        }
-        if self.eat_kw("FILESTREAM_ON") {
-            let _ = self.parse_ident_or_string()?;
+        let mut filegroup = None;
+        loop {
+            if self.eat_kw("ON") {
+                filegroup = Some(self.parse_identifier()?);
+            } else if self.eat_kw("TEXTIMAGE_ON") || self.eat_kw("FILESTREAM_ON") {
+                let _ = self.parse_ident_or_string()?;
+            } else {
+                break;
+            }
         }
 
         Ok(CreateTableStmt {
@@ -5577,7 +5590,8 @@ impl<'a> Parser<'a> {
                 return Err(self.unexpected());
             }
         }
-        let is_scrollable = scrollable.unwrap_or(static_or_keyset);
+        let _ = static_or_keyset;
+        let is_scrollable = scrollable.unwrap_or(true);
         Ok((is_global, is_scrollable, query))
     }
 
@@ -6871,7 +6885,10 @@ impl<'a> Parser<'a> {
                 }
             }
             Some(Token {
-                kind: TokenKind::Ident(s),
+                kind:
+                    TokenKind::Ident(s)
+                    | TokenKind::TempTable(s)
+                    | TokenKind::GlobalTempTable(s),
                 ..
             }) if !is_reserved_expr_kw(&s) => {
                 let obj = self.parse_object_name()?;

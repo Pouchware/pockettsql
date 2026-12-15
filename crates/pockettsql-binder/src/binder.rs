@@ -1588,6 +1588,35 @@ pub(crate) fn lower_for_xml_scalar(
     })
 }
 
+pub fn expr_is_raw_json(e: &Expr) -> bool {
+    match e {
+        Expr::FunctionCall { name, .. } => matches!(
+            name.table_name().to_ascii_uppercase().as_str(),
+            "JSON_QUERY" | "JSON_MODIFY" | "JSON_OBJECT" | "JSON_ARRAY"
+        ),
+        Expr::Subquery(sel) => sel.for_json.is_some(),
+        _ => false,
+    }
+}
+
+pub fn select_json_col_flags(sel: &SelectStmt) -> Vec<bool> {
+    if let SetExpr::Query(q) = &sel.body
+        && q.projection
+            .iter()
+            .all(|item| matches!(item, SelectItem::Expr { .. }))
+    {
+        q.projection
+            .iter()
+            .filter_map(|item| match item {
+                SelectItem::Expr { expr, .. } => Some(expr_is_raw_json(expr)),
+                _ => None,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    }
+}
+
 pub(crate) fn lower_for_json_scalar(
     sq: &SelectStmt,
     fj: &ForJsonSpec,
@@ -1597,6 +1626,15 @@ pub(crate) fn lower_for_json_scalar(
     let mut inner_sel = sq.clone();
     inner_sel.for_json = None;
     let sub = lower_correlated_subquery(&inner_sel, ctx, outer_scope)?;
+    if !fj.auto_mode && sub.columns.iter().any(|c| c.name.is_empty()) {
+        return Err(SqlError::new(
+            13600,
+            16,
+            1,
+            "Column expressions and data sources without names or aliases cannot be formatted as JSON text using FOR JSON clause. Add alias to the unnamed column or table.",
+        ));
+    }
+    let json_flags = select_json_col_flags(sq);
     let json_esc = |s: &str| {
         let mut out = String::with_capacity(s.len() + 2);
         out.push('"');
@@ -1620,11 +1658,16 @@ pub(crate) fn lower_for_json_scalar(
     let cols_json: Vec<String> = sub
         .columns
         .iter()
-        .map(|c| {
-            let kind = match &c.sql_type {
-                SqlType::Bit => "bit",
-                SqlType::UniqueIdentifier => "guid",
-                _ => "other",
+        .enumerate()
+        .map(|(i, c)| {
+            let kind = if json_flags.get(i).copied().unwrap_or(false) {
+                "json"
+            } else {
+                match &c.sql_type {
+                    SqlType::Bit => "bit",
+                    SqlType::UniqueIdentifier => "guid",
+                    _ => "other",
+                }
             };
             format!("{{\"name\":{},\"kind\":\"{kind}\"}}", json_esc(&c.name))
         })
@@ -1779,6 +1822,7 @@ fn lower_table_ref(
                     let fn_upper = name.table_name().to_ascii_uppercase();
                     if fn_upper != "OPENJSON"
                         && fn_upper != "STRING_SPLIT"
+                        && fn_upper != "MAX_CONNECTIONS"
                         && fn_upper != "REGEXP_MATCHES"
                         && fn_upper != "REGEXP_SPLIT_TO_TABLE"
                         && !fn_upper.starts_with("CHANGETABLE")
@@ -2816,6 +2860,20 @@ fn lower_table_factor(
                             computed_sql: Some(format!("(CAST({q_ident}.\"key\" AS INTEGER) + 1)")),
                         },
                     ];
+                    Ok((sql, scope))
+                }
+                "MAX_CONNECTIONS" => {
+                    let q_ident = sqlite_ident(&qual);
+                    let sql = format!("(SELECT 32767 AS max_connections) AS {q_ident}");
+                    let scope = vec![ScopeColumn {
+                        qualifier: Some(qual),
+                        display_name: "max_connections".into(),
+                        physical_name: "max_connections".into(),
+                        sql_type: SqlType::Int,
+                        nullable: false,
+                        is_identity: false,
+                        computed_sql: None,
+                    }];
                     Ok((sql, scope))
                 }
                 "REGEXP_MATCHES" => {

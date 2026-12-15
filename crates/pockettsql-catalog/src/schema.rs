@@ -1902,7 +1902,8 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
                'sleeping' AS status, 'SELECT' AS cmd, tsql_db_name() AS db_name,
                'pockettsql-client' AS hostname, 'pockettsql-client' AS program_name,
                '' AS nt_domain, '' AS nt_username, '000000000000' AS net_address,
-               'TCP/IP' AS net_library, 0 AS ecid, 0 AS kpid;
+               'TCP/IP' AS net_library, 0 AS ecid, 0 AS kpid,
+               tsql_host_id() AS hostprocess;
 
         DROP VIEW IF EXISTS __view_sys_dm_exec_sessions;
         CREATE VIEW __view_sys_dm_exec_sessions AS
@@ -1919,7 +1920,7 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
                tsql_session_prop('lock_timeout') AS lock_timeout, tsql_session_prop('deadlock_priority') AS deadlock_priority,
                tsql_session_prop('row_count') AS row_count, tsql_session_prop('prev_error') AS prev_error,
                tsql_original_login() AS original_login_name, '' AS nt_domain, '' AS nt_user_name,
-               CURRENT_TIMESTAMP AS login_time, 0 AS host_process_id,
+               CURRENT_TIMESTAMP AS login_time, CAST(tsql_host_id() AS INTEGER) AS host_process_id,
                COALESCE((SELECT d.database_id FROM __sys_databases_cache d WHERE d.name = tsql_db_name() LIMIT 1), 1) AS database_id,
                1 AS is_user_process;
 
@@ -2007,8 +2008,33 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
 
         DROP VIEW IF EXISTS __view_sys_certificates;
         CREATE VIEW __view_sys_certificates AS
-        SELECT certificate_id, name, subject, thumbprint, create_date
+        SELECT name, certificate_id, 1 AS principal_id,
+               'MK' AS pvt_key_encryption_type,
+               'ENCRYPTED_BY_MASTER_KEY' AS pvt_key_encryption_type_desc,
+               1 AS is_active_for_begin_dialog,
+               subject AS issuer_name,
+               CAST(certificate_id AS TEXT) AS cert_serial_number,
+               CAST(NULL AS BLOB) AS sid,
+               CAST(NULL AS TEXT) AS string_sid,
+               subject,
+               '2099-12-31 00:00:00.000' AS expiry_date,
+               create_date AS start_date,
+               thumbprint,
+               CAST(NULL AS TEXT) AS attested_by,
+               CAST(NULL AS TEXT) AS pvt_key_last_backup_date,
+               2048 AS key_length
         FROM __sys_certificates;
+
+        DROP VIEW IF EXISTS __view_sys_assemblies;
+        CREATE VIEW __view_sys_assemblies AS
+        SELECT '' AS name, 1 AS principal_id, 0 AS assembly_id,
+               '' AS clr_name, 1 AS permission_set,
+               'SAFE_ACCESS' AS permission_set_desc,
+               1 AS is_visible,
+               '2022-01-01 00:00:00.000' AS create_date,
+               '2022-01-01 00:00:00.000' AS modify_date,
+               0 AS is_user_defined
+        WHERE 0 = 1;
 
         DROP VIEW IF EXISTS __view_sys_symmetric_keys;
         CREATE VIEW __view_sys_symmetric_keys AS
@@ -2568,14 +2594,33 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
 
         DROP VIEW IF EXISTS __view_sys_assembly_types;
         CREATE VIEW __view_sys_assembly_types AS
-        SELECT name, system_type_id, user_type_id, 4 AS schema_id, 1 AS principal_id,
-               max_length, precision, scale, 'SQL_Latin1_General_CP1_CI_AS' AS collation_name,
-               is_nullable, 1 AS is_user_defined, 1 AS is_assembly_type,
-               0 AS default_object_id, 0 AS rule_object_id, 0 AS assembly_id,
-               CAST(NULL AS TEXT) AS assembly_class, 0 AS is_binary_ordered,
-               0 AS is_fixed_length, CAST(NULL AS TEXT) AS prog_id,
-               CAST(NULL AS TEXT) AS assembly_qualified_name, 0 AS is_table_type
-        FROM __sys_types WHERE 0 = 1;
+        SELECT 'geometry' AS name, 240 AS system_type_id, 129 AS user_type_id,
+               4 AS schema_id, CAST(NULL AS INTEGER) AS principal_id,
+               -1 AS max_length, 0 AS precision, 0 AS scale,
+               CAST(NULL AS TEXT) AS collation_name,
+               1 AS is_nullable, 0 AS is_user_defined, 1 AS is_assembly_type,
+               0 AS default_object_id, 0 AS rule_object_id,
+               CAST(NULL AS INTEGER) AS assembly_id,
+               CAST(NULL AS TEXT) AS assembly_class,
+               CAST(NULL AS INTEGER) AS is_binary_ordered,
+               CAST(NULL AS INTEGER) AS is_fixed_length,
+               CAST(NULL AS TEXT) AS prog_id,
+               CAST(NULL AS TEXT) AS assembly_qualified_name,
+               0 AS is_table_type
+        UNION ALL
+        SELECT 'geography' AS name, 240 AS system_type_id, 130 AS user_type_id,
+               4 AS schema_id, CAST(NULL AS INTEGER) AS principal_id,
+               -1 AS max_length, 0 AS precision, 0 AS scale,
+               CAST(NULL AS TEXT) AS collation_name,
+               1 AS is_nullable, 0 AS is_user_defined, 1 AS is_assembly_type,
+               0 AS default_object_id, 0 AS rule_object_id,
+               CAST(NULL AS INTEGER) AS assembly_id,
+               CAST(NULL AS TEXT) AS assembly_class,
+               CAST(NULL AS INTEGER) AS is_binary_ordered,
+               CAST(NULL AS INTEGER) AS is_fixed_length,
+               CAST(NULL AS TEXT) AS prog_id,
+               CAST(NULL AS TEXT) AS assembly_qualified_name,
+               0 AS is_table_type;
 
         DROP VIEW IF EXISTS __view_sys_database_filestream_options;
         CREATE VIEW __view_sys_database_filestream_options AS
@@ -5089,6 +5134,7 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
                 sys_col(14, "net_library", SqlType::NChar(12), true),
                 sys_col(15, "ecid", SqlType::SmallInt, false),
                 sys_col(16, "kpid", SqlType::SmallInt, false),
+                sys_col(17, "hostprocess", SqlType::NChar(10), true),
             ],
         )),
         ("SYS", "SPT_TABLECOLLATIONS_VIEW") | ("DBO", "SPT_TABLECOLLATIONS_VIEW") => Some((
@@ -5430,11 +5476,38 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
         ("SYS", "CERTIFICATES") => Some((
             "__view_sys_certificates",
             vec![
-                sys_col(1, "certificate_id", SqlType::Int, false),
-                sys_col(2, "name", SqlType::NVarChar(Some(128)), false),
-                sys_col(3, "subject", SqlType::NVarChar(Some(4000)), false),
-                sys_col(4, "thumbprint", SqlType::VarBinary(Some(32)), false),
-                sys_col(5, "create_date", SqlType::DateTime, false),
+                sys_col(1, "name", SqlType::NVarChar(Some(128)), false),
+                sys_col(2, "certificate_id", SqlType::Int, false),
+                sys_col(3, "principal_id", SqlType::Int, true),
+                sys_col(4, "pvt_key_encryption_type", SqlType::Char(2), false),
+                sys_col(5, "pvt_key_encryption_type_desc", SqlType::NVarChar(Some(60)), true),
+                sys_col(6, "is_active_for_begin_dialog", SqlType::Bit, true),
+                sys_col(7, "issuer_name", SqlType::NVarChar(Some(4000)), true),
+                sys_col(8, "cert_serial_number", SqlType::NVarChar(Some(64)), true),
+                sys_col(9, "sid", SqlType::VarBinary(Some(85)), true),
+                sys_col(10, "string_sid", SqlType::NVarChar(Some(128)), true),
+                sys_col(11, "subject", SqlType::NVarChar(Some(4000)), false),
+                sys_col(12, "expiry_date", SqlType::DateTime, false),
+                sys_col(13, "start_date", SqlType::DateTime, false),
+                sys_col(14, "thumbprint", SqlType::VarBinary(Some(32)), false),
+                sys_col(15, "attested_by", SqlType::NVarChar(Some(260)), true),
+                sys_col(16, "pvt_key_last_backup_date", SqlType::DateTime, true),
+                sys_col(17, "key_length", SqlType::Int, true),
+            ],
+        )),
+        ("SYS", "ASSEMBLIES") => Some((
+            "__view_sys_assemblies",
+            vec![
+                sys_col(1, "name", SqlType::NVarChar(Some(128)), false),
+                sys_col(2, "principal_id", SqlType::Int, true),
+                sys_col(3, "assembly_id", SqlType::Int, false),
+                sys_col(4, "clr_name", SqlType::NVarChar(Some(4000)), true),
+                sys_col(5, "permission_set", SqlType::TinyInt, true),
+                sys_col(6, "permission_set_desc", SqlType::NVarChar(Some(60)), true),
+                sys_col(7, "is_visible", SqlType::Bit, false),
+                sys_col(8, "create_date", SqlType::DateTime, false),
+                sys_col(9, "modify_date", SqlType::DateTime, false),
+                sys_col(10, "is_user_defined", SqlType::Bit, true),
             ],
         )),
         ("SYS", "SYMMETRIC_KEYS") => Some((

@@ -5568,4 +5568,115 @@ mod tests {
         );
         assert_eq!(rs_ssm.columns.len(), 2);
     }
+
+    #[test]
+    fn wave18_babelfish_tsql_compat() {
+        let inst = Instance::in_memory().unwrap();
+        let engine = Engine::new(inst);
+        let mut sess = engine.open_session("master", "sa").unwrap();
+        let first_rs = |out: Vec<ExecOutput>| {
+            out.into_iter()
+                .find_map(|o| match o {
+                    ExecOutput::ResultSet(r) => Some(r),
+                    _ => None,
+                })
+                .unwrap()
+        };
+
+        // 1. Identifiers with #/$ (`col#`, `#col`, `co##l`, `co_#$#$l`) & storage options order
+        sess.execute_batch(
+            "CREATE TABLE dbo.w18_id (col# INT, #col INT, co##l INT, co_#$#$l INT) TEXTIMAGE_ON [PRIMARY] ON [PRIMARY];
+             INSERT INTO dbo.w18_id VALUES (1, 2, 3, 4);",
+        )
+        .unwrap();
+        let rs_id = first_rs(
+            sess.execute_batch("SELECT col#, #col, co##l, co_#$#$l FROM dbo.w18_id;")
+                .unwrap(),
+        );
+        assert_eq!(
+            rs_id.rows[0],
+            vec![SqlValue::Int(1), SqlValue::Int(2), SqlValue::Int(3), SqlValue::Int(4)]
+        );
+
+        // 2. SELECT 42 = ... rejected as Msg 102, while SELECT a = 42 works as alias
+        assert_eq!(
+            sess.execute_batch("SELECT 42 = CAST(42 AS NUMERIC(10,0));")
+                .unwrap_err()
+                .number,
+            102
+        );
+        let rs_al = first_rs(sess.execute_batch("SELECT a = 42;").unwrap());
+        assert_eq!(rs_al.columns[0].name, "a");
+        assert_eq!(rs_al.rows[0][0], SqlValue::Int(42));
+
+        // 3. Default DECLARE cur CURSOR FOR ... supports FETCH PRIOR/LAST, while FORWARD_ONLY raises 16911
+        sess.execute_batch(
+            "CREATE TABLE dbo.w18_cur (v INT);
+             INSERT INTO dbo.w18_cur VALUES (10), (20);",
+        )
+        .unwrap();
+        let rs_cur = first_rs(
+            sess.execute_batch(
+                "DECLARE @x INT, @y INT;
+                 DECLARE c_def CURSOR FOR SELECT v FROM dbo.w18_cur ORDER BY v;
+                 OPEN c_def;
+                 FETCH LAST FROM c_def INTO @x;
+                 FETCH PRIOR FROM c_def INTO @y;
+                 CLOSE c_def; DEALLOCATE c_def;
+                 SELECT @x, @y;",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs_cur.rows[0], vec![SqlValue::Int(20), SqlValue::Int(10)]);
+        assert_eq!(
+            sess.execute_batch(
+                "DECLARE c_fwd CURSOR FORWARD_ONLY FOR SELECT v FROM dbo.w18_cur;
+                 OPEN c_fwd;
+                 FETCH PRIOR FROM c_fwd;",
+            )
+            .unwrap_err()
+            .number,
+            16911
+        );
+
+        // 4. JSON_MODIFY append NULL, nested raw JSON_MODIFY/JSON_QUERY in FOR JSON, unnamed col Msg 13600
+        let rs_jm = first_rs(
+            sess.execute_batch(
+                "SELECT JSON_MODIFY(N'{\"skills\":[\"C#\"]}', N'append $.skills', NULL),
+                        (SELECT JSON_QUERY(N'[\"SQL\",\"Rust\"]') AS tags FOR JSON PATH);",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs_jm.rows[0][0].to_display_string(), "{\"skills\":[\"C#\",null]}");
+        assert_eq!(rs_jm.rows[0][1].to_display_string(), "[{\"tags\":[\"SQL\",\"Rust\"]}]");
+        assert_eq!(
+            sess.execute_batch("SELECT 1+1 FROM dbo.w18_cur FOR JSON PATH;")
+                .unwrap_err()
+                .number,
+            13600
+        );
+
+        // 5. Catalog views + hostprocess + max_connections
+        let rs_asm = first_rs(sess.execute_batch("SELECT * FROM sys.assemblies;").unwrap());
+        assert_eq!(rs_asm.columns.len(), 10);
+        let rs_cert = first_rs(sess.execute_batch("SELECT key_length FROM sys.certificates;").unwrap());
+        assert_eq!(rs_cert.columns.len(), 1);
+        let rs_hp = first_rs(
+            sess.execute_batch(
+                "SELECT CAST((SELECT TOP 1 hostprocess FROM sys.sysprocesses WHERE spid = @@SPID) AS INT),
+                        (SELECT TOP 1 host_process_id FROM sys.dm_exec_sessions WHERE session_id = @@SPID),
+                        CAST(HOST_ID() AS INT),
+                        (SELECT COUNT(*) FROM sys.assembly_types),
+                        sys.max_connections();",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs_hp.rows[0][0], rs_hp.rows[0][2]);
+        assert_eq!(rs_hp.rows[0][1], rs_hp.rows[0][2]);
+        assert_eq!(rs_hp.rows[0][3], SqlValue::Int(2));
+        assert_eq!(rs_hp.rows[0][4], SqlValue::Int(32767));
+        let rs_mc = first_rs(sess.execute_batch("SELECT * FROM sys.max_connections();").unwrap());
+        assert_eq!(rs_mc.rows[0][0], SqlValue::Int(32767));
+        assert!(sess.execute_batch("SET MAX_CONNECTIONS 3;").is_err());
+    }
 }

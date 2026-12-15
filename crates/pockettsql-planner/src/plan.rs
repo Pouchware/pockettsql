@@ -1736,6 +1736,7 @@ fn build_single_rel_paths(
                             | SqlType::Float
                             | SqlType::Date
                             | SqlType::DateTime
+                            | SqlType::SmallDateTime
                             | SqlType::DateTime2(_)
                     )
                 })
@@ -3222,6 +3223,7 @@ fn col_type_is_sqlite_ordered(ty: &SqlType) -> bool {
             | SqlType::Float
             | SqlType::Date
             | SqlType::DateTime
+            | SqlType::SmallDateTime
             | SqlType::DateTime2(_)
     )
 }

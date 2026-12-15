@@ -4116,7 +4116,7 @@ fn register_variant_udfs(conn: &Connection) -> rusqlite::Result<()> {
                             .and_then(|d| d.rescale(scale))
                             .map(SqlValue::Decimal)
                             .unwrap_or(SqlValue::String(s)),
-                        SqlType::Money => SqlDecimal::parse(&s)
+                        SqlType::Money | SqlType::SmallMoney => SqlDecimal::parse(&s)
                             .and_then(|d| d.rescale(4))
                             .map(SqlValue::Decimal)
                             .unwrap_or(SqlValue::String(s)),
@@ -4171,18 +4171,21 @@ fn register_variant_udfs(conn: &Connection) -> rusqlite::Result<()> {
                     SqlType::Float => 53,
                     SqlType::Decimal { precision, .. } => precision as i64,
                     SqlType::Money => 19,
+                    SqlType::SmallMoney => 10,
                     SqlType::Date => 10,
                     SqlType::Time(_) => 16,
                     SqlType::DateTime => 23,
+                    SqlType::SmallDateTime => 16,
                     SqlType::DateTime2(_) => 27,
                     SqlType::DateTimeOffset(_) => 34,
                     _ => 0,
                 }),
                 "SCALE" => Value::Integer(match bt {
                     SqlType::Decimal { scale, .. } => scale as i64,
-                    SqlType::Money => 4,
+                    SqlType::Money | SqlType::SmallMoney => 4,
                     SqlType::Time(s) | SqlType::DateTime2(s) | SqlType::DateTimeOffset(s) => s as i64,
                     SqlType::DateTime => 3,
+                    SqlType::SmallDateTime => 0,
                     _ => 0,
                 }),
                 "MAXLENGTH" => Value::Integer(bt.max_length_bytes() as i64),
@@ -4224,7 +4227,10 @@ fn register_variant_udfs(conn: &Connection) -> rusqlite::Result<()> {
                             SqlValue::Real(f) => Value::Real(f as f64),
                             SqlValue::Float(f) => Value::Real(f),
                             SqlValue::Binary(b) => Value::Blob(b),
-                            _ if matches!(bt, SqlType::Decimal { .. } | SqlType::Money) => {
+                            _ if matches!(
+                                bt,
+                                SqlType::Decimal { .. } | SqlType::Money | SqlType::SmallMoney
+                            ) => {
                                 Value::Text(inner.to_display_string())
                             }
                             _ => Value::Text(inner.to_display_string()),
@@ -4798,6 +4804,18 @@ fn convert_value_with_style_fmt(
                         "TSQL_ERR_8115_16_8:Arithmetic overflow error converting expression to data type {base_lower}."
                     ));
                 }
+            }
+            if is_sm && (out.unscaled < i32::MIN as i128 || out.unscaled > i32::MAX as i128) {
+                return Err(
+                    "TSQL_ERR_8115_16_8:Arithmetic overflow error converting expression to data type smallmoney."
+                        .into(),
+                );
+            }
+            if base == "MONEY" && (out.unscaled < i64::MIN as i128 || out.unscaled > i64::MAX as i128) {
+                return Err(
+                    "TSQL_ERR_8115_16_8:Arithmetic overflow error converting expression to data type money."
+                        .into(),
+                );
             }
             if numeric_roundabort
                 && target_scale.is_some_and(|s| s < d.scale)

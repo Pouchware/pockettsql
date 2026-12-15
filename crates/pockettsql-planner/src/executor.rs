@@ -3585,7 +3585,7 @@ fn cast_sql_value(v: &SqlValue, ty: &SqlType) -> Result<SqlValue, SqlError> {
                 SqlValue::Decimal(SqlDecimal { unscaled: u, scale: s })
             })
             .ok_or_else(|| SqlError::internal("cast error")),
-        SqlType::Money => sql_as_f64(v)
+        SqlType::Money | SqlType::SmallMoney => sql_as_f64(v)
             .map(|f| {
                 let s = 4u8;
                 let u = (f * 10_000.0).round() as i128;
@@ -3628,7 +3628,7 @@ fn cast_sql_value(v: &SqlValue, ty: &SqlType) -> Result<SqlValue, SqlError> {
             }
             _ => Err(SqlError::internal("cast error to date")),
         },
-        SqlType::DateTime | SqlType::DateTime2(_) => match v {
+        SqlType::DateTime | SqlType::SmallDateTime | SqlType::DateTime2(_) => match v {
             SqlValue::Date(d) => Ok(SqlValue::DateTime2(d.and_hms_opt(0, 0, 0).unwrap())),
             SqlValue::DateTime2(dt) => Ok(SqlValue::DateTime2(*dt)),
             SqlValue::DateTimeOffset { dt, .. } => Ok(SqlValue::DateTime2(*dt)),

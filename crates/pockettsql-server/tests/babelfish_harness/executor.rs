@@ -1600,10 +1600,11 @@ fn parse_txt_sql_type(type_str: &str) -> (SqlType, String) {
             "DECIMAL(38,10)".into(),
         ),
         "money" => (SqlType::Money, "MONEY".into()),
-        "smallmoney" => (SqlType::Money, "SMALLMONEY".into()),
+        "smallmoney" => (SqlType::SmallMoney, "SMALLMONEY".into()),
         "date" => (SqlType::Date, "DATE".into()),
         "time" => (SqlType::Time(7), "TIME(7)".into()),
-        "datetime" | "smalldatetime" => (SqlType::DateTime, "DATETIME".into()),
+        "datetime" => (SqlType::DateTime, "DATETIME".into()),
+        "smalldatetime" => (SqlType::SmallDateTime, "SMALLDATETIME".into()),
         "datetime2" => (SqlType::DateTime2(7), "DATETIME2(7)".into()),
         "datetimeoffset" => (SqlType::DateTimeOffset(7), "DATETIMEOFFSET(7)".into()),
         "uniqueidentifier" => (SqlType::UniqueIdentifier, "UNIQUEIDENTIFIER".into()),
@@ -1692,7 +1693,10 @@ fn parse_txt_value(raw: &str, sql_type: &SqlType) -> Result<SqlValue, SqlError> 
             Ok(SqlValue::Float(v))
         }
         SqlType::Decimal { .. } => SqlDecimal::parse(s.trim()).map(SqlValue::Decimal),
-        SqlType::Money => SqlDecimal::parse_money(&s, false).map(SqlValue::Decimal),
+        SqlType::Money | SqlType::SmallMoney => {
+            SqlDecimal::parse_money(&s, matches!(sql_type, SqlType::SmallMoney))
+                .map(SqlValue::Decimal)
+        }
         SqlType::Date => {
             if let Ok(d) = NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d") {
                 Ok(SqlValue::Date(d))
@@ -1700,7 +1704,7 @@ fn parse_txt_value(raw: &str, sql_type: &SqlType) -> Result<SqlValue, SqlError> 
                 Ok(SqlValue::String(s))
             }
         }
-        SqlType::DateTime => {
+        SqlType::DateTime | SqlType::SmallDateTime => {
             for fmt in ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"] {
                 if let Ok(dt) = NaiveDateTime::parse_from_str(s.trim(), fmt) {
                     return pockettsql_catalog::functions::round_sql_datetime(dt)

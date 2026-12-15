@@ -1052,7 +1052,8 @@ impl<'a> Parser<'a> {
                 precision: 18,
                 scale: 0,
             },
-            "MONEY" | "SMALLMONEY" => SqlType::Money,
+            "MONEY" => SqlType::Money,
+            "SMALLMONEY" => SqlType::SmallMoney,
             "CHAR" => SqlType::Char(default_len),
             "VARCHAR" => SqlType::VarChar(Some(default_len)),
             "TEXT" => SqlType::VarChar(None),
@@ -1077,7 +1078,8 @@ impl<'a> Parser<'a> {
             "UNIQUEIDENTIFIER" => SqlType::UniqueIdentifier,
             "DATE" => SqlType::Date,
             "TIME" => SqlType::Time(7),
-            "DATETIME" | "SMALLDATETIME" => SqlType::DateTime,
+            "DATETIME" => SqlType::DateTime,
+            "SMALLDATETIME" => SqlType::SmallDateTime,
             "DATETIME2" => SqlType::DateTime2(7),
             "DATETIMEOFFSET" => SqlType::DateTimeOffset(7),
             "ROWVERSION" | "TIMESTAMP" => SqlType::RowVersion,
@@ -4676,13 +4678,14 @@ impl<'a> Parser<'a> {
                 } else {
                     None
                 };
+                let is_readonly = self.eat_kw("READONLY");
                 params.push(ProcParam {
                     name: pname,
                     sql_type,
                     default,
                     is_output: false,
                     table_type: None,
-                    is_readonly: false,
+                    is_readonly,
                     is_cursor: false,
                 });
                 if !self.eat_tok(&TokenKind::Comma) {

@@ -202,7 +202,7 @@ impl SqlValue {
                 .and_then(|d| d.rescale(*scale))
                 .map(SqlValue::Decimal)
                 .unwrap_or(SqlValue::String(unesc)),
-            SqlType::Money => SqlDecimal::parse(&unesc)
+            SqlType::Money | SqlType::SmallMoney => SqlDecimal::parse(&unesc)
                 .and_then(|d| d.rescale(4))
                 .map(SqlValue::Decimal)
                 .unwrap_or(SqlValue::String(unesc)),

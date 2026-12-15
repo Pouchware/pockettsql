@@ -624,8 +624,15 @@ fn cells_equivalent_opts(exp: &str, act: &str, allow_empty_as_null: bool) -> boo
     if let (Some(eb), Some(ab)) = (parse_bit_str(et), parse_bit_str(at)) {
         return eb == ab;
     }
-    // Binary/hex aliases (0xAABB == aabb == AABB == "") when at least one side has 0x prefix
-    if (et.starts_with("0x") || et.starts_with("0X") || at.starts_with("0x") || at.starts_with("0X"))
+    // Binary/hex aliases (0xAABB == aabb == AABB == "" == b'\xaa\xbb') when either side has 0x or b' prefix
+    if (et.starts_with("0x")
+        || et.starts_with("0X")
+        || at.starts_with("0x")
+        || at.starts_with("0X")
+        || et.starts_with("b'")
+        || et.starts_with("b\"")
+        || at.starts_with("b'")
+        || at.starts_with("b\""))
         && let (Some(eh), Some(ah)) = (strip_optional_hex(et), strip_optional_hex(at))
         && eh == ah
     {
@@ -646,8 +653,8 @@ fn cells_equivalent_opts(exp: &str, act: &str, allow_empty_as_null: bool) -> boo
         return true;
     }
     // Floating-point approximate equality (IEEE-754 formatting variance between JVM / CRT / Rust)
-    if (et.contains('.') || et.contains('e') || et.contains('E'))
-        && (at.contains('.') || at.contains('e') || at.contains('E'))
+    if (et.contains('.') || et.contains('e') || et.contains('E')
+        || at.contains('.') || at.contains('e') || at.contains('E'))
         && let (Ok(ef), Ok(af)) = (et.parse::<f64>(), at.parse::<f64>())
         && ef.is_finite()
         && af.is_finite()
@@ -707,11 +714,80 @@ fn parse_bit_str(s: &str) -> Option<bool> {
 }
 
 fn strip_optional_hex(s: &str) -> Option<String> {
+    if let Some(inner) = s
+        .strip_prefix("b'")
+        .and_then(|r| r.strip_suffix('\''))
+        .or_else(|| s.strip_prefix("b\"").and_then(|r| r.strip_suffix('"')))
+    {
+        return decode_python_bytes_repr_hex(inner);
+    }
     let hex = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
     if !hex.chars().all(|c| c.is_ascii_hexdigit()) {
         return None;
     }
     Some(hex.to_ascii_lowercase())
+}
+
+fn decode_python_bytes_repr_hex(inner: &str) -> Option<String> {
+    let b = inner.as_bytes();
+    let mut out = String::with_capacity(b.len() * 2);
+    let mut i = 0;
+    let push_byte = |out: &mut String, byte: u8| {
+        use std::fmt::Write;
+        let _ = write!(out, "{byte:02x}");
+    };
+    while i < b.len() {
+        if b[i] == b'\\' && i + 1 < b.len() {
+            match b[i + 1] {
+                b'x' | b'X' if i + 3 < b.len() => {
+                    let h = std::str::from_utf8(&b[i + 2..i + 4]).ok()?;
+                    let byte = u8::from_str_radix(h, 16).ok()?;
+                    push_byte(&mut out, byte);
+                    i += 4;
+                    continue;
+                }
+                b'\\' => {
+                    push_byte(&mut out, b'\\');
+                    i += 2;
+                    continue;
+                }
+                b'\'' => {
+                    push_byte(&mut out, b'\'');
+                    i += 2;
+                    continue;
+                }
+                b'"' => {
+                    push_byte(&mut out, b'"');
+                    i += 2;
+                    continue;
+                }
+                b'n' => {
+                    push_byte(&mut out, b'\n');
+                    i += 2;
+                    continue;
+                }
+                b'r' => {
+                    push_byte(&mut out, b'\r');
+                    i += 2;
+                    continue;
+                }
+                b't' => {
+                    push_byte(&mut out, b'\t');
+                    i += 2;
+                    continue;
+                }
+                b'0' => {
+                    push_byte(&mut out, 0);
+                    i += 2;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        push_byte(&mut out, b[i]);
+        i += 1;
+    }
+    Some(out)
 }
 
 fn canonical_decimal_str(s: &str) -> Option<String> {

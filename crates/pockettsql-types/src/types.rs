@@ -11,6 +11,7 @@ pub enum SqlType {
     Float,
     Decimal { precision: u8, scale: u8 },
     Money,
+    SmallMoney,
     Char(u16),
     VarChar(Option<u16>),
     NChar(u16),
@@ -21,6 +22,7 @@ pub enum SqlType {
     Date,
     Time(u8),
     DateTime,
+    SmallDateTime,
     DateTime2(u8),
     DateTimeOffset(u8),
     RowVersion,
@@ -48,6 +50,7 @@ impl SqlType {
                 | SqlType::Float
                 | SqlType::Decimal { .. }
                 | SqlType::Money
+                | SqlType::SmallMoney
         )
     }
 
@@ -59,7 +62,10 @@ impl SqlType {
     }
 
     pub fn is_decimal(&self) -> bool {
-        matches!(self, SqlType::Decimal { .. } | SqlType::Money)
+        matches!(
+            self,
+            SqlType::Decimal { .. } | SqlType::Money | SqlType::SmallMoney
+        )
     }
 
     pub fn is_string(&self) -> bool {
@@ -82,6 +88,7 @@ impl SqlType {
             SqlType::Date
                 | SqlType::Time(_)
                 | SqlType::DateTime
+                | SqlType::SmallDateTime
                 | SqlType::DateTime2(_)
                 | SqlType::DateTimeOffset(_)
         )
@@ -99,6 +106,7 @@ impl SqlType {
             SqlType::Float => "float",
             SqlType::Decimal { .. } => "decimal",
             SqlType::Money => "money",
+            SqlType::SmallMoney => "smallmoney",
             SqlType::Char(_) => "char",
             SqlType::VarChar(_) => "varchar",
             SqlType::NChar(_) => "nchar",
@@ -109,6 +117,7 @@ impl SqlType {
             SqlType::Date => "date",
             SqlType::Time(_) => "time",
             SqlType::DateTime => "datetime",
+            SqlType::SmallDateTime => "smalldatetime",
             SqlType::DateTime2(_) => "datetime2",
             SqlType::DateTimeOffset(_) => "datetimeoffset",
             SqlType::RowVersion => "timestamp",
@@ -136,6 +145,7 @@ impl SqlType {
             SqlType::Float => 62,
             SqlType::Decimal { .. } => 106,
             SqlType::Money => 60,
+            SqlType::SmallMoney => 122,
             SqlType::Char(_) => 175,
             SqlType::VarChar(_) => 167,
             SqlType::NChar(_) => 239,
@@ -146,6 +156,7 @@ impl SqlType {
             SqlType::Date => 40,
             SqlType::Time(_) => 41,
             SqlType::DateTime => 61,
+            SqlType::SmallDateTime => 58,
             SqlType::DateTime2(_) => 42,
             SqlType::DateTimeOffset(_) => 43,
             SqlType::RowVersion => 189,
@@ -162,7 +173,7 @@ impl SqlType {
         match self {
             SqlType::Bit | SqlType::TinyInt => 1,
             SqlType::SmallInt => 2,
-            SqlType::Int | SqlType::Real | SqlType::Null => 4,
+            SqlType::Int | SqlType::Real | SqlType::SmallMoney | SqlType::SmallDateTime | SqlType::Null => 4,
             SqlType::BigInt | SqlType::Float | SqlType::Money | SqlType::DateTime | SqlType::RowVersion => 8,
             SqlType::UniqueIdentifier => 16,
             SqlType::Date => 3,
@@ -207,6 +218,7 @@ impl SqlType {
             SqlType::Float => "FLOAT".into(),
             SqlType::Decimal { precision, scale } => format!("DECIMAL({precision},{scale})"),
             SqlType::Money => "MONEY".into(),
+            SqlType::SmallMoney => "SMALLMONEY".into(),
             SqlType::Char(n) => format!("CHAR({n})"),
             SqlType::VarChar(Some(n)) => format!("VARCHAR({n})"),
             SqlType::VarChar(None) => "VARCHAR(MAX)".into(),
@@ -220,6 +232,7 @@ impl SqlType {
             SqlType::Date => "DATE".into(),
             SqlType::Time(s) => format!("TIME({s})"),
             SqlType::DateTime => "DATETIME".into(),
+            SqlType::SmallDateTime => "SMALLDATETIME".into(),
             SqlType::DateTime2(s) => format!("DATETIME2({s})"),
             SqlType::DateTimeOffset(s) => format!("DATETIMEOFFSET({s})"),
             SqlType::RowVersion => "ROWVERSION".into(),
@@ -307,9 +320,11 @@ impl SqlType {
             "REAL" => Some(SqlType::Real),
             "FLOAT" => Some(SqlType::Float),
             "MONEY" => Some(SqlType::Money),
+            "SMALLMONEY" => Some(SqlType::SmallMoney),
             "UNIQUEIDENTIFIER" => Some(SqlType::UniqueIdentifier),
             "DATE" => Some(SqlType::Date),
             "DATETIME" => Some(SqlType::DateTime),
+            "SMALLDATETIME" => Some(SqlType::SmallDateTime),
             "ROWVERSION" | "TIMESTAMP" => Some(SqlType::RowVersion),
             "XML" => Some(SqlType::Xml),
             "JSON" => Some(SqlType::Json),

@@ -791,7 +791,7 @@ fn bacpac_offline_import_e2e_types_multi_bcp_and_warnings() {
         panic!("expected view result");
     };
     assert_eq!(vrs.rows.len(), 2);
-    assert_eq!(vrs.rows[0][3].to_display_string(), "14:05:09.1230000");
+    assert_eq!(vrs.rows[0][3].to_display_string(), "14:05:09.123");
     assert_eq!(vrs.rows[0][4].to_display_string(), "P-01");
     assert_eq!(vrs.rows[1][1].to_display_string(), "");
 

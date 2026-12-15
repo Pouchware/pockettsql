@@ -1059,17 +1059,10 @@ fn execute_tds_request_outcome(
             let body = skip_all_headers(&payload);
             let sql = decode_utf16le(body);
             debug!(spid = s.session_id, sql = %sql, "TDS SQL_BATCH");
-            match s.execute_batch(&sql) {
-                Ok(outputs) => TdsWorkOutcome::Outputs {
-                    outputs,
-                    is_rpc: false,
-                },
-                Err(err) => {
-                    let mut resp = Vec::new();
-                    encode_error(&mut resp, &err);
-                    encode_done(&mut resp, 0xFD, 0x0002, 0x0000, 0);
-                    TdsWorkOutcome::Raw(resp)
-                }
+            let outputs = s.execute_batch_stream(&sql);
+            TdsWorkOutcome::Outputs {
+                outputs,
+                is_rpc: false,
             }
         }
         PacketType::Rpc => {
@@ -1212,6 +1205,7 @@ async fn write_outputs_streamed_with_bufs<W: tokio::io::AsyncWrite + Unpin>(
         pkt_buf,
     );
     let mut last_done_was_final = false;
+    let mut had_error = false;
     let stmt_done_token = if is_rpc { 0xFF } else { 0xFD };
     let has_ret_vals = outputs
         .iter()
@@ -1277,9 +1271,21 @@ async fn write_outputs_streamed_with_bufs<W: tokio::io::AsyncWrite + Unpin>(
                 sw.flush_full_packets().await?;
             }
             ExecOutput::ReturnValue { .. } => {}
+            ExecOutput::Error(err) => {
+                encode_error(sw.buffer_mut(), err);
+                had_error = true;
+                if !is_rpc && !has_more && !has_ret_vals {
+                    encode_done(sw.buffer_mut(), 0xFD, 0x0002, 0x0000, 0);
+                    last_done_was_final = true;
+                } else {
+                    last_done_was_final = false;
+                }
+                sw.flush_full_packets().await?;
+            }
         }
     }
 
+    let final_err_flag = if had_error { 0x0002 } else { 0x0000 };
     if has_ret_vals {
         for out in outputs {
             if let ExecOutput::ReturnValue { name, value, .. } = out
@@ -1303,14 +1309,14 @@ async fn write_outputs_streamed_with_bufs<W: tokio::io::AsyncWrite + Unpin>(
         encode_done(
             sw.buffer_mut(),
             if is_rpc { 0xFE } else { 0xFD },
-            0x0000,
+            final_err_flag,
             0x00E0,
             0,
         );
     } else if is_rpc {
-        encode_done(sw.buffer_mut(), 0xFE, 0x0000, 0x00E0, 0);
+        encode_done(sw.buffer_mut(), 0xFE, final_err_flag, 0x00E0, 0);
     } else if !last_done_was_final {
-        encode_done(sw.buffer_mut(), 0xFD, 0x0000, 0x0000, 0);
+        encode_done(sw.buffer_mut(), 0xFD, final_err_flag, 0x0000, 0);
     }
 
     sw.finish().await
@@ -1336,13 +1342,8 @@ fn execute_tds_request(
             let body = skip_all_headers(&payload);
             let sql = decode_utf16le(body);
             debug!(spid = s.session_id, sql = %sql, "TDS SQL_BATCH");
-            match s.execute_batch(&sql) {
-                Ok(outputs) => encode_outputs(&mut resp, &outputs, false, client_ce, max_body),
-                Err(err) => {
-                    encode_error(&mut resp, &err);
-                    encode_done(&mut resp, 0xFD, 0x0002, 0x0000, 0);
-                }
-            }
+            let outputs = s.execute_batch_stream(&sql);
+            encode_outputs(&mut resp, &outputs, false, client_ce, max_body);
         }
         PacketType::Rpc => {
             if (pkt_status & 0x18) != 0 {
@@ -1696,6 +1697,7 @@ pub(crate) fn encode_outputs(
     max_body: usize,
 ) {
     let mut last_done_was_final = false;
+    let mut had_error = false;
     // Inside an RPC, individual statement results terminate with DONEINPROC (0xFF)
     // and the overall RPC terminates with DONEPROC (0xFE). Drivers such as tedious/node-mssql
     // require DONEINPROC (or DONE for SQL_BATCH) to finalize each recordset.
@@ -1752,9 +1754,20 @@ pub(crate) fn encode_outputs(
                 last_done_was_final = false;
             }
             ExecOutput::ReturnValue { .. } => {}
+            ExecOutput::Error(err) => {
+                encode_error(buf, err);
+                had_error = true;
+                if !is_rpc && !has_more && !has_ret_vals {
+                    encode_done(buf, 0xFD, 0x0002, 0x0000, 0);
+                    last_done_was_final = true;
+                } else {
+                    last_done_was_final = false;
+                }
+            }
         }
     }
 
+    let final_err_flag = if had_error { 0x0002 } else { 0x0000 };
     if has_ret_vals {
         for out in outputs {
             if let ExecOutput::ReturnValue { name, value, .. } = out
@@ -1775,14 +1788,20 @@ pub(crate) fn encode_outputs(
                 encode_return_value_with_max_body(buf, name, sql_type, value, max_body);
             }
         }
-        encode_done(buf, if is_rpc { 0xFE } else { 0xFD }, 0x0000, 0x00E0, 0);
+        encode_done(
+            buf,
+            if is_rpc { 0xFE } else { 0xFD },
+            final_err_flag,
+            0x00E0,
+            0,
+        );
         return;
     }
 
     if is_rpc {
-        encode_done(buf, 0xFE, 0x0000, 0x00E0, 0);
+        encode_done(buf, 0xFE, final_err_flag, 0x00E0, 0);
     } else if !last_done_was_final {
-        encode_done(buf, 0xFD, 0x0000, 0x0000, 0);
+        encode_done(buf, 0xFD, final_err_flag, 0x0000, 0);
     }
 }
 

@@ -4386,4 +4386,151 @@ mod tests {
         assert_eq!(rs_dm.rows[0][1], SqlValue::String("mdy".into()));
         assert_eq!(rs_dm.rows[0][4], SqlValue::SmallInt(5));
     }
+
+    #[test]
+    fn wave8_babelfish_tsql_compat() {
+        let inst = Instance::in_memory().unwrap();
+        let engine = Engine::new(inst);
+        let mut sess = engine.open_session("master", "sa").unwrap();
+
+        let first_rs = |outs: Vec<ExecOutput>| {
+            outs.into_iter()
+                .find_map(|o| match o {
+                    ExecOutput::ResultSet(r) => Some(r),
+                    _ => None,
+                })
+                .unwrap()
+        };
+
+        // 1. Transactional DDL + Msg 3701 on missing DROP PROCEDURE/FUNCTION/VIEW
+        sess.execute_batch(
+            "BEGIN TRAN;
+             GO
+             CREATE PROCEDURE dbo.w8_p AS SELECT 1;
+             GO
+             ROLLBACK;",
+        )
+        .unwrap();
+        let drop_err = sess.execute_batch("DROP PROCEDURE dbo.w8_p;").unwrap_err();
+        assert_eq!(drop_err.number, 3701);
+        assert!(
+            drop_err.message.contains("Cannot drop the procedure"),
+            "unexpected Msg 3701 message: {}",
+            drop_err.message
+        );
+
+        // 2. Statement-terminating Msg 515 inside proc with XACT_ABORT OFF continues vs XACT_ABORT ON rolls back
+        sess.execute_batch(
+            "CREATE TABLE dbo.w8_nn (c1 INT NOT NULL);
+             GO
+             CREATE PROCEDURE dbo.w8_eh1 AS
+             BEGIN
+                 INSERT INTO dbo.w8_nn VALUES (NULL);
+                 IF @@ERROR > 0 SELECT 'CONTINUED';
+                 SELECT @@TRANCOUNT;
+             END;",
+        )
+        .unwrap();
+        let stream_off = sess.execute_batch_stream("BEGIN TRAN; EXEC dbo.w8_eh1;");
+        assert!(stream_off.iter().any(|o| matches!(o, ExecOutput::Error(e) if e.number == 515)));
+        let rs_vals: Vec<String> = stream_off
+            .iter()
+            .filter_map(|o| match o {
+                ExecOutput::ResultSet(rs) => Some(rs.rows[0][0].to_display_string()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rs_vals, vec!["CONTINUED".to_string(), "1".to_string()]);
+        sess.execute_batch("ROLLBACK; SET XACT_ABORT ON; BEGIN TRAN;").unwrap();
+        let stream_on = sess.execute_batch_stream("EXEC dbo.w8_eh1;");
+        assert!(stream_on.iter().any(|o| matches!(o, ExecOutput::Error(e) if e.number == 515)));
+        let rs_tr = first_rs(sess.execute_batch("SELECT @@TRANCOUNT; SET XACT_ABORT OFF;").unwrap());
+        assert_eq!(rs_tr.rows[0][0], SqlValue::Int(0));
+
+        // 3. CREATE SEQUENCE CACHE / NO CACHE + Msg 11706
+        let seq_err = sess
+            .execute_batch("CREATE SEQUENCE dbo.w8_seq START WITH 1 CACHE 0;")
+            .unwrap_err();
+        assert_eq!(seq_err.number, 11706);
+        sess.execute_batch(
+            "CREATE SEQUENCE dbo.w8_seq2 START WITH 5 CACHE 10;
+             CREATE SEQUENCE dbo.w8_seq3 START WITH 1 NO CACHE;",
+        )
+        .unwrap();
+
+        // 4. Live sys.server_principals across databases + ALTER LOGIN ENABLE/DISABLE
+        sess.execute_batch(
+            "CREATE DATABASE w8_db1;
+             GO
+             USE w8_db1;
+             GO
+             CREATE LOGIN w8_login WITH PASSWORD = 'pw1';
+             ALTER LOGIN w8_login DISABLE;",
+        )
+        .unwrap();
+        let rs_sp = first_rs(
+            sess.execute_batch(
+                "SELECT is_disabled, default_database_name FROM sys.server_principals WHERE name = 'w8_login';",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs_sp.rows.len(), 1);
+        assert_eq!(rs_sp.rows[0][0], SqlValue::Bit(true));
+
+        // 5. sys.sysindexes heap indid = 0 & sys.partitions columns + 2 rows when nonclustered index exists
+        sess.execute_batch(
+            "CREATE TABLE dbo.w8_heap (a INT);
+             CREATE INDEX ix_w8_heap_a ON dbo.w8_heap (a);",
+        )
+        .unwrap();
+        let rs_idx = first_rs(
+            sess.execute_batch(
+                "SELECT indid, name FROM sys.sysindexes WHERE id = OBJECT_ID('dbo.w8_heap') ORDER BY indid;",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs_idx.rows.len(), 2);
+        assert_eq!(rs_idx.rows[0][0], SqlValue::SmallInt(0));
+        assert_eq!(rs_idx.rows[0][1], SqlValue::Null);
+        let rs_part = first_rs(
+            sess.execute_batch(
+                "SELECT index_id, hobt_id, filestream_filegroup_id, data_compression, data_compression_desc
+                 FROM sys.partitions WHERE object_id = OBJECT_ID('dbo.w8_heap') ORDER BY index_id;",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs_part.rows.len(), 2);
+        assert_eq!(rs_part.rows[0][4], SqlValue::String("NONE".into()));
+
+        // 6. DATETIME 1/300s rounding, DATETIME2(p)/DATETIMEOFFSET(p) scale, DATETIMEOFFSET year bounds
+        let rs_dt = first_rs(
+            sess.execute_batch(
+                "CREATE TABLE dbo.w8_dt (a DATETIME, b DATETIMEOFFSET(2), c DATETIME2(2));
+                 INSERT INTO dbo.w8_dt VALUES ('2000-02-28 23:59:59.989', '2030-05-06 13:59:29.123456 -08:00', '2030-05-06 13:59:29.126');
+                 INSERT INTO dbo.w8_dt VALUES ('2000-02-28 23:59:59.999', '2030-05-06 13:59:29.120 -08:00', '2030-05-06 13:59:29.123');
+                 SELECT CAST(a AS NVARCHAR(30)), CAST(b AS NVARCHAR(40)), CAST(c AS NVARCHAR(30)) FROM dbo.w8_dt;",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs_dt.rows[0][0], SqlValue::String("2000-02-28 23:59:59.990".into()));
+        assert_eq!(rs_dt.rows[1][0], SqlValue::String("2000-02-29 00:00:00.000".into()));
+        assert_eq!(rs_dt.rows[0][1], SqlValue::String("2030-05-06 13:59:29.12 -08:00".into()));
+        assert_eq!(rs_dt.rows[0][2], SqlValue::String("2030-05-06 13:59:29.13".into()));
+        assert!(sess.execute_batch("INSERT INTO dbo.w8_dt (b) VALUES ('10000-01-01 00:00:00 +00:00');").is_err());
+
+        // 7. sp_stored_procedures qualifier & fusepattern & ;0/;1 & PROCEDURE_TYPE = 2
+        let qual_err = sess
+            .execute_batch("EXEC sp_stored_procedures @sp_qualifier = N'nonexistent_db';")
+            .unwrap_err();
+        assert_eq!(qual_err.number, 15250);
+        sess.execute_batch("CREATE FUNCTION dbo.w8_fn() RETURNS INT AS BEGIN RETURN 1; END;")
+            .unwrap();
+        let rs_sp_fn = first_rs(
+            sess.execute_batch("EXEC sp_stored_procedures @sp_name = N'w8_fn', @fusepattern = 0;")
+                .unwrap(),
+        );
+        assert_eq!(rs_sp_fn.rows.len(), 1);
+        assert_eq!(rs_sp_fn.rows[0][2], SqlValue::String("w8_fn;0".into()));
+        assert_eq!(rs_sp_fn.rows[0][7], SqlValue::SmallInt(2));
+    }
 }

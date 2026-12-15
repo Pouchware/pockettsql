@@ -4089,6 +4089,25 @@ pub fn normalize_literal_for_column(
             nullable: be.nullable,
         });
     }
+    if matches!(
+        target_col,
+        SqlType::Date
+            | SqlType::Time(_)
+            | SqlType::DateTime
+            | SqlType::DateTime2(_)
+            | SqlType::DateTimeOffset(_)
+    ) {
+        let be = lower_expr(expr, ctx, scope)?;
+        if matches!(expr, Expr::Null) || be.sql_type == SqlType::Null {
+            return Ok(be);
+        }
+        let spec_idx = ctx.push_param(SqlValue::String(target_col.serialize_spec()));
+        return Ok(BoundExpr {
+            sql: format!("tsql_convert(?{spec_idx}, {}, 0, 0)", be.sql),
+            sql_type: target_col.clone(),
+            nullable: be.nullable,
+        });
+    }
     let _ = sql_value_to_sqlite_param(&SqlValue::Null);
     lower_expr(expr, ctx, scope)
 }

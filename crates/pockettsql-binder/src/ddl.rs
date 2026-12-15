@@ -14,6 +14,24 @@ use crate::binder::{BindContext, EmptySessionVars, ScopeColumn};
 use crate::expr::lower_expr;
 use crate::lower::{sqlite_ident, sqlite_table_ref};
 
+fn ddl_prec_scale(ty: &SqlType) -> (i32, i32) {
+    match ty {
+        SqlType::Decimal { precision, scale } => (*precision as i32, *scale as i32),
+        SqlType::Money => (19, 4),
+        SqlType::Int => (10, 0),
+        SqlType::BigInt => (19, 0),
+        SqlType::SmallInt => (5, 0),
+        SqlType::TinyInt => (3, 0),
+        SqlType::Bit => (1, 0),
+        SqlType::Date => (10, 0),
+        SqlType::Time(s) => (16, *s as i32),
+        SqlType::DateTime => (23, 3),
+        SqlType::DateTime2(s) => (27, *s as i32),
+        SqlType::DateTimeOffset(s) => (34, *s as i32),
+        _ => (0, 0),
+    }
+}
+
 pub fn execute_create_schema(conn: &Connection, name: &str) -> Result<(), SqlError> {
     let existing: Option<i64> = conn
         .query_row(
@@ -263,16 +281,7 @@ pub fn execute_create_table(conn: &Connection, stmt: &CreateTableStmt) -> Result
             Some(e) => Some(format!("{e:?}")),
             None => None,
         };
-        let (prec, scale) = match col_ty {
-            SqlType::Decimal { precision, scale } => (*precision as i32, *scale as i32),
-            SqlType::Money => (19, 4),
-            SqlType::Int => (10, 0),
-            SqlType::BigInt => (19, 0),
-            SqlType::SmallInt => (5, 0),
-            SqlType::TinyInt => (3, 0),
-            SqlType::Bit => (1, 0),
-            _ => (0, 0),
-        };
+        let (prec, scale) = ddl_prec_scale(col_ty);
 
         let (enc_type, enc_type_desc, enc_alg, enc_cek_id) = match &col.encrypted_with {
             Some((cek, etype, alg)) => {
@@ -1200,16 +1209,7 @@ pub fn execute_alter_table(conn: &Connection, stmt: &AlterTableStmt) -> Result<(
                 } else {
                     None
                 };
-                let (prec, scale) = match resolved_ty {
-                    SqlType::Decimal { precision, scale } => (precision as i32, scale as i32),
-                    SqlType::Money => (19, 4),
-                    SqlType::Int => (10, 0),
-                    SqlType::BigInt => (19, 0),
-                    SqlType::SmallInt => (5, 0),
-                    SqlType::TinyInt => (3, 0),
-                    SqlType::Bit => (1, 0),
-                    _ => (0, 0),
-                };
+                let (prec, scale) = ddl_prec_scale(&resolved_ty);
                 let default_str = match col.default.as_ref() {
                     Some(Expr::NextValueFor(obj)) => Some(format!(
                         "NEXT VALUE FOR {}.{}",
@@ -1347,11 +1347,7 @@ pub fn execute_alter_table(conn: &Connection, stmt: &AlterTableStmt) -> Result<(
                         return Err(SqlError::cannot_insert_null(&col.name, table));
                     }
                 }
-                let (prec, scale) = match eff_ty {
-                    SqlType::Decimal { precision, scale } => (precision as i32, scale as i32),
-                    SqlType::Money => (19, 4),
-                    _ => (0, 0),
-                };
+                let (prec, scale) = ddl_prec_scale(&eff_ty);
                 let is_nullable = match eff_nullable {
                     Some(b) => b,
                     None => existing.nullable,

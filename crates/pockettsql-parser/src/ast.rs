@@ -88,6 +88,8 @@ pub enum Stmt {
     AlterLogin {
         name: String,
         password: Option<String>,
+        enable: Option<bool>,
+        default_database: Option<String>,
     },
     AlterAuthorization {
         target: String,
@@ -160,6 +162,7 @@ pub enum Stmt {
         min_value: Option<i64>,
         max_value: Option<i64>,
         cycle: bool,
+        cache: Option<i64>,
     },
     DropSequence {
         name: ObjectName,

@@ -123,6 +123,7 @@ pub struct Session {
     trancount: i32,
     last_identity: Option<i64>,
     last_error: i32,
+    try_depth: usize,
     pub(crate) nocount: bool,
     last_catch_error: Option<SqlError>,
     prepared: HashMap<i32, (String, String)>,
@@ -513,6 +514,7 @@ impl Session {
             trancount: 0,
             last_identity: None,
             last_error: 0,
+            try_depth: 0,
             nocount: false,
             last_catch_error: None,
             prepared: HashMap::new(),
@@ -619,6 +621,10 @@ impl Session {
 
     fn sync_server_principals_runtime(&self) {
         self.instance.refresh_principals_cache();
+        let _ = pockettsql_catalog::sync_server_principals_cache(
+            &self.conn,
+            &self.instance.server_principal_rows(),
+        );
     }
 
     pub(crate) fn is_current_principal_sysadmin(&self) -> bool {
@@ -1303,6 +1309,7 @@ impl Session {
         self.rowcount = 0;
         self.last_identity = None;
         self.last_error = 0;
+        self.try_depth = 0;
         self.nocount = false;
         self.xact_abort = false;
         self.xact_uncommittable = false;
@@ -1949,6 +1956,18 @@ impl Session {
     }
 
     pub fn execute_batch(&mut self, sql: &str) -> Result<Vec<ExecOutput>, SqlError> {
+        let (outputs, fatal_err) = self.execute_batch_core(sql);
+        if let Some(err) = fatal_err {
+            return Err(err);
+        }
+        finalize_outputs_or_error(outputs)
+    }
+
+    pub fn execute_batch_stream(&mut self, sql: &str) -> Vec<ExecOutput> {
+        self.execute_batch_core(sql).0
+    }
+
+    fn execute_batch_core(&mut self, sql: &str) -> (Vec<ExecOutput>, Option<SqlError>) {
         let started = std::time::Instant::now();
         self.cancel_flag.store(false, Ordering::Release);
         self.metrics.inc_queries_for_session(self.session_id);
@@ -1965,7 +1984,7 @@ impl Session {
                 self.metrics.record_error(e.number);
                 self.metrics
                     .record_query_duration_for_session(self.session_id, started.elapsed().as_micros() as u64);
-                return Err(e);
+                return (vec![ExecOutput::Error(e.clone())], Some(e));
             }
         };
         let batches = &parsed.batches;
@@ -1985,7 +2004,7 @@ impl Session {
                 ),
             );
             self.metrics.record_error(err.number);
-            return Err(err);
+            return (vec![ExecOutput::Error(err.clone())], Some(err));
         }
         let mentions_query_store = contains_ascii_ignore_case(sql, "query_store");
         if mentions_query_store && !parsed.has_ddl {
@@ -2016,7 +2035,8 @@ impl Session {
                     self.metrics.record_error(err.number);
                     self.metrics
                         .record_query_duration_for_session(self.session_id, started.elapsed().as_micros() as u64);
-                    return Err(err);
+                    outputs.push(ExecOutput::Error(err.clone()));
+                    return (outputs, Some(err));
                 }
                 Ok(FlowSignal::Return(_)) | Ok(_) => {}
                 Err(e) => {
@@ -2028,7 +2048,8 @@ impl Session {
                     self.metrics.record_error(e.number);
                     self.metrics
                         .record_query_duration_for_session(self.session_id, started.elapsed().as_micros() as u64);
-                    return Err(e);
+                    outputs.push(ExecOutput::Error(e.clone()));
+                    return (outputs, Some(e));
                 }
             }
         }
@@ -2038,8 +2059,9 @@ impl Session {
                 if !self.archiving_suppressed || !self.replication_suppressed {
                     self.pending_wal_batches.push((db_at_start.clone(), sql.to_string()));
                 }
-            } else {
-                self.publish_write(&db_at_start, sql)?;
+            } else if let Err(e) = self.publish_write(&db_at_start, sql) {
+                outputs.push(ExecOutput::Error(e.clone()));
+                return (outputs, Some(e));
             }
         }
         let elapsed_us = started.elapsed().as_micros() as u64;
@@ -2087,7 +2109,7 @@ impl Session {
                 "Slow SQL batch"
             );
         }
-        Ok(outputs)
+        (outputs, None)
     }
 
     pub fn execute_rpc(&mut self, call: RpcCall) -> Result<Vec<ExecOutput>, SqlError> {
@@ -2538,7 +2560,7 @@ impl Session {
                         self.instance
                             .verify_login(&target, old_pw.as_deref().unwrap_or(""))?;
                     }
-                    self.instance.alter_login(&target, Some(&new_pw))?;
+                    self.instance.alter_login(&target, Some(&new_pw), None, None)?;
                 }
                 "SP_CONFIGURE" | "DBO.SP_CONFIGURE" | "SYS.SP_CONFIGURE" => {
                     self.run_sp_configure(&call.params, &mut outputs)?;
@@ -2988,7 +3010,7 @@ impl Session {
             self.metrics.record_error(e.number);
             return Err(e);
         }
-        Ok(outputs)
+        finalize_outputs_or_error(outputs)
     }
 
     /// T-SQL variables have batch/routine scope, not block scope: a `DECLARE @x`
@@ -3049,7 +3071,22 @@ impl Session {
         let mut pc = 0usize;
         while pc < stmts.len() {
             let cur_stmt = &stmts[pc];
-            let sig = self.exec_stmt(cur_stmt, outputs)?;
+            let sig = match self.exec_stmt(cur_stmt, outputs) {
+                Ok(s) => s,
+                Err(e) => {
+                    self.last_error = e.number;
+                    self.metrics.record_error(e.number);
+                    if self.try_depth == 0
+                        && !self.xact_abort
+                        && is_statement_terminating_error(e.number)
+                    {
+                        outputs.push(ExecOutput::Error(e));
+                        pc += 1;
+                        continue;
+                    }
+                    return Err(e);
+                }
+            };
             if !matches!(
                 cur_stmt,
                 Stmt::Declare(_)
@@ -3173,7 +3210,8 @@ impl Session {
         if self.implicit_transactions && self.trancount == 0 && stmt_starts_implicit_tx(stmt) {
             self.begin_tx()?;
         }
-        if !self.tx_staged_ops.is_empty()
+        if self.trancount > 0
+            && !self.tx_sqlite_active
             && !matches!(
                 stmt,
                 Stmt::Select(_)
@@ -3203,6 +3241,7 @@ impl Session {
                     | Stmt::Label(_)
                     | Stmt::Throw(_)
                     | Stmt::RaisError { .. }
+                    | Stmt::NoOp
             )
         {
             self.materialize_tx_to_sqlite()?;
@@ -3880,8 +3919,19 @@ impl Session {
                 });
                 Ok(FlowSignal::None)
             }
-            Stmt::AlterLogin { name, password } => {
-                self.instance.alter_login(name, password.as_deref())?;
+            Stmt::AlterLogin {
+                name,
+                password,
+                enable,
+                default_database,
+            } => {
+                self.instance.alter_login(
+                    name,
+                    password.as_deref(),
+                    *enable,
+                    default_database.as_deref(),
+                )?;
+                self.sync_server_principals_runtime();
                 outputs.push(ExecOutput::RowCount {
                     count: 0,
                     is_select: false,
@@ -4458,7 +4508,19 @@ impl Session {
                 min_value,
                 max_value,
                 cycle,
+                cache,
             } => {
+                if cache.is_some_and(|c| c <= 0) {
+                    return Err(SqlError::new(
+                        11706,
+                        16,
+                        1,
+                        format!(
+                            "The cache size for sequence object '{}' must be greater than 0.",
+                            name.table_name()
+                        ),
+                    ));
+                }
                 let schema = name.schema_name().unwrap_or("dbo");
                 let min_v = min_value.unwrap_or(i64::MIN);
                 let max_v = max_value.unwrap_or(i64::MAX);
@@ -6589,7 +6651,10 @@ impl Session {
                 catch_body,
             } => {
                 self.error_origin_proc = None;
-                match self.exec_stmt_list(try_body, outputs) {
+                self.try_depth += 1;
+                let try_res = self.exec_stmt_list(try_body, outputs);
+                self.try_depth -= 1;
+                match try_res {
                     Ok(sig) => {
                         self.error_origin_proc = None;
                         Ok(sig)
@@ -13781,57 +13846,157 @@ pub(crate) fn coerce_value(val: SqlValue, target: &SqlType) -> Result<SqlValue, 
             }
             other => Ok(other),
         },
-        SqlType::DateTime | SqlType::DateTime2(_) => match val {
-            SqlValue::DateTime2(dt) => Ok(SqlValue::DateTime2(dt)),
-            SqlValue::Date(d) => Ok(SqlValue::DateTime2(d.and_hms_opt(0, 0, 0).unwrap())),
-            SqlValue::DateTimeOffset { dt, .. } => Ok(SqlValue::DateTime2(dt)),
-            SqlValue::String(s) => {
-                let t = s.trim();
-                if t.is_empty() {
-                    Ok(SqlValue::DateTime2(
-                        chrono::NaiveDate::from_ymd_opt(1900, 1, 1)
-                            .unwrap()
-                            .and_hms_opt(0, 0, 0)
-                            .unwrap(),
-                    ))
-                } else {
-                    pockettsql_catalog::tz::parse_datetimeoffset_any(t)
-                        .map(|(dt, _)| SqlValue::DateTime2(dt))
-                        .ok_or_else(|| SqlError::conversion_failed(&s, "datetime"))
-                }
-            }
-            other => Ok(other),
-        },
-        SqlType::DateTimeOffset(_) => match val {
-            SqlValue::DateTimeOffset { dt, offset_minutes } => {
-                Ok(SqlValue::DateTimeOffset { dt, offset_minutes })
-            }
-            SqlValue::Date(d) => Ok(SqlValue::DateTimeOffset {
-                dt: d.and_hms_opt(0, 0, 0).unwrap(),
-                offset_minutes: 0,
+        SqlType::DateTime => match val {
+            SqlValue::DateTime2(dt) => pockettsql_catalog::functions::round_sql_datetime(dt)
+                .map(SqlValue::DateTime2)
+                .map_err(|msg| {
+                    SqlError::new(
+                        242,
+                        16,
+                        3,
+                        msg.split_once(':').map(|x| x.1).unwrap_or(msg),
+                    )
+                }),
+            SqlValue::Date(d) => pockettsql_catalog::functions::round_sql_datetime(
+                d.and_hms_opt(0, 0, 0).unwrap(),
+            )
+            .map(SqlValue::DateTime2)
+            .map_err(|msg| {
+                SqlError::new(
+                    242,
+                    16,
+                    3,
+                    msg.split_once(':').map(|x| x.1).unwrap_or(msg),
+                )
             }),
-            SqlValue::DateTime2(dt) => Ok(SqlValue::DateTimeOffset {
-                dt,
-                offset_minutes: 0,
-            }),
-            SqlValue::String(s) => {
-                let t = s.trim();
-                if t.is_empty() {
-                    Ok(SqlValue::DateTimeOffset {
-                        dt: chrono::NaiveDate::from_ymd_opt(1900, 1, 1)
-                            .unwrap()
-                            .and_hms_opt(0, 0, 0)
-                            .unwrap(),
-                        offset_minutes: 0,
+            SqlValue::DateTimeOffset { dt, .. } => {
+                pockettsql_catalog::functions::round_sql_datetime(dt)
+                    .map(SqlValue::DateTime2)
+                    .map_err(|msg| {
+                        SqlError::new(
+                            242,
+                            16,
+                            3,
+                            msg.split_once(':').map(|x| x.1).unwrap_or(msg),
+                        )
                     })
+            }
+            SqlValue::String(s) => {
+                let t = s.trim();
+                let dt = if t.is_empty() {
+                    chrono::NaiveDate::from_ymd_opt(1900, 1, 1)
+                        .unwrap()
+                        .and_hms_opt(0, 0, 0)
+                        .unwrap()
                 } else {
                     pockettsql_catalog::tz::parse_datetimeoffset_any(t)
-                        .map(|(dt, offset_minutes)| SqlValue::DateTimeOffset { dt, offset_minutes })
-                        .ok_or_else(|| SqlError::conversion_failed(&s, "datetimeoffset"))
-                }
+                        .map(|(dt, _)| dt)
+                        .ok_or_else(|| SqlError::conversion_failed(&s, "datetime"))?
+                };
+                pockettsql_catalog::functions::round_sql_datetime(dt)
+                    .map(SqlValue::DateTime2)
+                    .map_err(|msg| {
+                        SqlError::new(
+                            242,
+                            16,
+                            3,
+                            msg.split_once(':').map(|x| x.1).unwrap_or(msg),
+                        )
+                    })
             }
             other => Ok(other),
         },
+        SqlType::DateTime2(scale) => {
+            use chrono::Datelike;
+            let sc = u32::from(*scale);
+            match val {
+                SqlValue::DateTime2(dt) => {
+                    if !(1..=9999).contains(&dt.date().year()) {
+                        return Err(SqlError::conversion_failed("datetime2", "datetime2"));
+                    }
+                    Ok(SqlValue::DateTime2(pockettsql_catalog::tz::round_dt_to_scale(
+                        dt, sc,
+                    )))
+                }
+                SqlValue::Date(d) => Ok(SqlValue::DateTime2(d.and_hms_opt(0, 0, 0).unwrap())),
+                SqlValue::DateTimeOffset { dt, .. } => {
+                    if !(1..=9999).contains(&dt.date().year()) {
+                        return Err(SqlError::conversion_failed("datetime2", "datetime2"));
+                    }
+                    Ok(SqlValue::DateTime2(pockettsql_catalog::tz::round_dt_to_scale(
+                        dt, sc,
+                    )))
+                }
+                SqlValue::String(s) => {
+                    let t = s.trim();
+                    if t.is_empty() {
+                        Ok(SqlValue::DateTime2(
+                            chrono::NaiveDate::from_ymd_opt(1900, 1, 1)
+                                .unwrap()
+                                .and_hms_opt(0, 0, 0)
+                                .unwrap(),
+                        ))
+                    } else {
+                        let (dt, _) = pockettsql_catalog::tz::parse_datetimeoffset_any(t)
+                            .ok_or_else(|| SqlError::conversion_failed(&s, "datetime2"))?;
+                        if !(1..=9999).contains(&dt.date().year()) {
+                            return Err(SqlError::conversion_failed(&s, "datetime2"));
+                        }
+                        Ok(SqlValue::DateTime2(pockettsql_catalog::tz::round_dt_to_scale(
+                            dt, sc,
+                        )))
+                    }
+                }
+                other => Ok(other),
+            }
+        }
+        SqlType::DateTimeOffset(scale) => {
+            use chrono::Datelike;
+            let sc = u32::from(*scale);
+            match val {
+                SqlValue::DateTimeOffset { dt, offset_minutes } => {
+                    if !(1..=9999).contains(&dt.date().year()) {
+                        return Err(SqlError::conversion_failed("datetimeoffset", "datetimeoffset"));
+                    }
+                    Ok(SqlValue::DateTimeOffset {
+                        dt: pockettsql_catalog::tz::round_dt_to_scale(dt, sc),
+                        offset_minutes,
+                    })
+                }
+                SqlValue::Date(d) => Ok(SqlValue::DateTimeOffset {
+                    dt: d.and_hms_opt(0, 0, 0).unwrap(),
+                    offset_minutes: 0,
+                }),
+                SqlValue::DateTime2(dt) => Ok(SqlValue::DateTimeOffset {
+                    dt: pockettsql_catalog::tz::round_dt_to_scale(dt, sc),
+                    offset_minutes: 0,
+                }),
+                SqlValue::String(s) => {
+                    let t = s.trim();
+                    if t.is_empty() {
+                        Ok(SqlValue::DateTimeOffset {
+                            dt: chrono::NaiveDate::from_ymd_opt(1900, 1, 1)
+                                .unwrap()
+                                .and_hms_opt(0, 0, 0)
+                                .unwrap(),
+                            offset_minutes: 0,
+                        })
+                    } else {
+                        let (dt, offset_minutes) =
+                            pockettsql_catalog::tz::parse_datetimeoffset_any(t)
+                                .ok_or_else(|| SqlError::conversion_failed(&s, "datetimeoffset"))?;
+                        if !(1..=9999).contains(&dt.date().year()) {
+                            return Err(SqlError::conversion_failed(&s, "datetimeoffset"));
+                        }
+                        Ok(SqlValue::DateTimeOffset {
+                            dt: pockettsql_catalog::tz::round_dt_to_scale(dt, sc),
+                            offset_minutes,
+                        })
+                    }
+                }
+                other => Ok(other),
+            }
+        }
         SqlType::UniqueIdentifier => match val {
             SqlValue::Guid(g) => Ok(SqlValue::Guid(g)),
             SqlValue::String(s) => pockettsql_types::parse_guid_str(&s).map(SqlValue::Guid),
@@ -17608,6 +17773,29 @@ fn is_object_ddl_stmt(stmt: &Stmt) -> bool {
             | Stmt::CreateApplicationRole { .. }
             | Stmt::AlterApplicationRole { .. }
             | Stmt::DropApplicationRole { .. }
+    )
+}
+
+fn finalize_outputs_or_error(outputs: Vec<ExecOutput>) -> Result<Vec<ExecOutput>, SqlError> {
+    if let Some(first_err_idx) = outputs
+        .iter()
+        .position(|o| matches!(o, ExecOutput::Error(_)))
+    {
+        let has_rs_after = outputs[first_err_idx + 1..]
+            .iter()
+            .any(|o| matches!(o, ExecOutput::ResultSet(_)));
+        if !has_rs_after && let ExecOutput::Error(err) = &outputs[first_err_idx] {
+            return Err(err.clone());
+        }
+    }
+    Ok(outputs)
+}
+
+fn is_statement_terminating_error(num: i32) -> bool {
+    matches!(
+        num,
+        515 | 547 | 2601 | 2627 | 3701 | 8115 | 8134 | 8152 | 2628 | 245 | 241 | 242 | 296 | 517
+            | 8114 | 8169 | 544 | 512 | 220
     )
 }
 

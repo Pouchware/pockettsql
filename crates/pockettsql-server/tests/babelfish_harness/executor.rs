@@ -154,8 +154,8 @@ fn run_sql_or_mix(
                     }
                     continue;
                 }
-                let res = ctx.active_session_mut().execute_batch(&cleaned);
-                exec_outputs_to_outcomes(res, show_rc, ignore_columns.as_ref(), outcomes);
+                let items = ctx.active_session_mut().execute_batch_stream(&cleaned);
+                exec_outputs_to_outcomes(Ok(items), show_rc, ignore_columns.as_ref(), outcomes);
             }
         }
     }
@@ -583,8 +583,8 @@ fn run_txt(
             if cleaned.trim().is_empty() {
                 continue;
             }
-            let res = ctx.active_session_mut().execute_batch(&cleaned);
-            exec_outputs_to_outcomes(res, show_rc, None, outcomes);
+            let items = ctx.active_session_mut().execute_batch_stream(&cleaned);
+            exec_outputs_to_outcomes(Ok(items), show_rc, None, outcomes);
         }
     }
 }
@@ -647,8 +647,8 @@ fn handle_prepst(
     }
 
     if params.is_empty() && !raw_sql.contains('?') {
-        let res = ctx.active_session_mut().execute_batch(&raw_sql);
-        exec_outputs_to_outcomes(res, show_rc, None, outcomes);
+        let items = ctx.active_session_mut().execute_batch_stream(&raw_sql);
+        exec_outputs_to_outcomes(Ok(items), show_rc, None, outcomes);
         return;
     }
 
@@ -1383,7 +1383,38 @@ fn parse_txt_value(raw: &str, sql_type: &SqlType) -> Result<SqlValue, SqlError> 
                 Ok(SqlValue::String(s))
             }
         }
-        SqlType::DateTime | SqlType::DateTime2(_) => {
+        SqlType::DateTime => {
+            for fmt in ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"] {
+                if let Ok(dt) = NaiveDateTime::parse_from_str(s.trim(), fmt) {
+                    return pockettsql_catalog::functions::round_sql_datetime(dt)
+                        .map(SqlValue::DateTime2)
+                        .map_err(|msg| {
+                            SqlError::new(
+                                242,
+                                16,
+                                3,
+                                msg.split_once(':').map(|x| x.1).unwrap_or(msg),
+                            )
+                        });
+                }
+            }
+            if let Ok(d) = NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d") {
+                return pockettsql_catalog::functions::round_sql_datetime(
+                    d.and_time(NaiveTime::from_hms_opt(0, 0, 0).unwrap()),
+                )
+                .map(SqlValue::DateTime2)
+                .map_err(|msg| {
+                    SqlError::new(
+                        242,
+                        16,
+                        3,
+                        msg.split_once(':').map(|x| x.1).unwrap_or(msg),
+                    )
+                });
+            }
+            Ok(SqlValue::String(s))
+        }
+        SqlType::DateTime2(_) => {
             for fmt in ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"] {
                 if let Ok(dt) = NaiveDateTime::parse_from_str(s.trim(), fmt) {
                     return Ok(SqlValue::DateTime2(dt));

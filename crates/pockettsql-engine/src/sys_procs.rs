@@ -1348,12 +1348,31 @@ impl Session {
     ) -> Result<(), SqlError> {
         let name_pat = s_opt(find_param(params, "sp_name", 0));
         let owner_pat = s_opt(find_param(params, "sp_owner", 1));
+        let qualifier = s_opt(
+            find_param(params, "sp_qualifier", 2)
+                .or_else(|| find_param(params, "table_qualifier", 2)),
+        );
+        let use_pattern = find_param(params, "fusepattern", 3)
+            .and_then(|p| p.value.as_i64().ok().flatten())
+            .map(|v| v != 0)
+            .unwrap_or(true);
         let db = self.current_db();
+        if let Some(q) = &qualifier
+            && !q.is_empty()
+            && !q.eq_ignore_ascii_case(&db)
+        {
+            return Err(SqlError::new(
+                15250,
+                16,
+                1,
+                "The database name component of the object qualifier must be the name of the current database.",
+            ));
+        }
         let mut st = self
             .conn
             .prepare(
                 r#"
-                SELECT s.name, m.name, m.object_id
+                SELECT s.name, m.name, m.object_id, m.object_type
                 FROM __sys_modules m
                 JOIN __sys_schemas s ON s.schema_id = m.schema_id
                 WHERE m.object_type IN ('P', 'FN', 'IF', 'TF')
@@ -1367,25 +1386,41 @@ impl Session {
             let owner: String = r.get(0).map_err(|e| self.map_sqlite_err(e))?;
             let pname: String = r.get(1).map_err(|e| self.map_sqlite_err(e))?;
             let _oid: i64 = r.get(2).map_err(|e| self.map_sqlite_err(e))?;
-            if let Some(pat) = &name_pat
-                && !sql_like_match(pat, &pname)
-            {
-                continue;
+            let obj_type: String = r.get(3).map_err(|e| self.map_sqlite_err(e))?;
+            if let Some(pat) = &name_pat {
+                let ok = if use_pattern {
+                    sql_like_match(pat, &pname)
+                } else {
+                    pname.eq_ignore_ascii_case(pat)
+                };
+                if !ok {
+                    continue;
+                }
             }
-            if let Some(opat) = &owner_pat
-                && !sql_like_match(opat, &owner)
-            {
-                continue;
+            if let Some(opat) = &owner_pat {
+                let ok = if use_pattern {
+                    sql_like_match(opat, &owner)
+                } else {
+                    owner.eq_ignore_ascii_case(opat)
+                };
+                if !ok {
+                    continue;
+                }
             }
+            let proc_display = if obj_type == "P" {
+                format!("{pname};1")
+            } else {
+                format!("{pname};0")
+            };
             rows.push(vec![
                 SqlValue::String(db.clone()),
                 SqlValue::String(owner),
-                SqlValue::String(format!("{pname};1")),
+                SqlValue::String(proc_display),
                 SqlValue::Int(-1),
                 SqlValue::Int(-1),
                 SqlValue::Int(-1),
                 SqlValue::Null,
-                SqlValue::SmallInt(1),
+                SqlValue::SmallInt(2),
             ]);
         }
         outputs.push(ExecOutput::ResultSet(ResultSet {

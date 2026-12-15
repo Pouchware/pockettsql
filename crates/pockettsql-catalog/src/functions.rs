@@ -4731,37 +4731,52 @@ fn convert_value_with_style_fmt(
                 "TSQL_ERR_241_16_1:Conversion failed when converting date and/or time from character string."
                     .to_string()
             })?;
+            if !(1..=9999).contains(&dt.date().year()) {
+                return Err(
+                    "TSQL_ERR_241_16_1:Conversion failed when converting date and/or time from character string."
+                        .to_string(),
+                );
+            }
             Ok(Value::Text(dt.date().format("%Y-%m-%d").to_string()))
         }
         "TIME" => {
+            let explicit_scale = upper.contains('(').then(|| {
+                upper
+                    .split('(')
+                    .nth(1)
+                    .and_then(|rest| rest.trim_end_matches(')').trim().parse::<u32>().ok())
+                    .unwrap_or(7)
+            });
             if let ValueRef::Text(t) = val
                 && std::str::from_utf8(t).unwrap_or("").trim().is_empty()
             {
-                let scale_opt = upper
-                    .split('(')
-                    .nth(1)
-                    .and_then(|rest| rest.trim_end_matches(')').trim().parse::<u32>().ok());
-                return Ok(Value::Text(if scale_opt == Some(0) {
-                    "00:00:00".into()
-                } else {
-                    "00:00:00.000".into()
-                }));
+                let sc = explicit_scale.unwrap_or(3).min(7);
+                if sc == 0 {
+                    return Ok(Value::Text("00:00:00".into()));
+                }
+                let zeros: String = "0".repeat(sc as usize);
+                return Ok(Value::Text(format!("00:00:00.{zeros}")));
             }
             let (dt, _, _, _) = parse_datetime_val_with_style_fmt(val, style, dateformat).ok_or_else(|| {
                 "TSQL_ERR_241_16_1:Conversion failed when converting date and/or time from character string."
                     .to_string()
             })?;
-            let scale_opt = upper
-                .split('(')
-                .nth(1)
-                .and_then(|rest| rest.trim_end_matches(')').trim().parse::<u32>().ok());
-            if scale_opt == Some(0) {
-                Ok(Value::Text(dt.format("%H:%M:%S").to_string()))
-            } else {
-                Ok(Value::Text(dt.format("%H:%M:%S%.3f").to_string()))
+            match explicit_scale {
+                Some(s) => {
+                    let (rdt, frac) = crate::tz::format_subsec_fraction(dt, s);
+                    Ok(Value::Text(format!("{}{}", rdt.format("%H:%M:%S"), frac)))
+                }
+                None => {
+                    if dt.time().nanosecond() % 1_000_000 == 0 {
+                        Ok(Value::Text(dt.format("%H:%M:%S%.3f").to_string()))
+                    } else {
+                        let (rdt, frac) = crate::tz::format_subsec_fraction(dt, 7);
+                        Ok(Value::Text(format!("{}{}", rdt.format("%H:%M:%S"), frac)))
+                    }
+                }
             }
         }
-        "DATETIME" | "DATETIME2" => {
+        "SMALLDATETIME" => {
             let dt = if let ValueRef::Text(t) = val
                 && std::str::from_utf8(t).unwrap_or("").trim().is_empty()
             {
@@ -4777,27 +4792,112 @@ fn convert_value_with_style_fmt(
                     })?
                     .0
             };
-            let scale_opt = upper
-                .split('(')
-                .nth(1)
-                .and_then(|rest| rest.trim_end_matches(')').trim().parse::<u32>().ok());
-            if base == "DATETIME2" && scale_opt == Some(0) {
-                Ok(Value::Text(dt.format("%Y-%m-%d %H:%M:%S").to_string()))
+            let rounded = round_smalldatetime(dt).map_err(str::to_string)?;
+            Ok(Value::Text(rounded.format("%Y-%m-%d %H:%M:%S").to_string()))
+        }
+        "DATETIME" => {
+            let dt = if let ValueRef::Text(t) = val
+                && std::str::from_utf8(t).unwrap_or("").trim().is_empty()
+            {
+                NaiveDate::from_ymd_opt(1900, 1, 1)
+                    .unwrap()
+                    .and_hms_opt(0, 0, 0)
+                    .unwrap()
             } else {
-                Ok(Value::Text(dt.format("%Y-%m-%d %H:%M:%S%.3f").to_string()))
+                parse_datetime_val_with_style_fmt(val, style, dateformat)
+                    .ok_or_else(|| {
+                        "TSQL_ERR_241_16_1:Conversion failed when converting date and/or time from character string."
+                            .to_string()
+                    })?
+                    .0
+            };
+            let rounded = round_sql_datetime(dt).map_err(str::to_string)?;
+            Ok(Value::Text(rounded.format("%Y-%m-%d %H:%M:%S%.3f").to_string()))
+        }
+        "DATETIME2" => {
+            let explicit_scale = upper.contains('(').then(|| {
+                upper
+                    .split('(')
+                    .nth(1)
+                    .and_then(|rest| rest.trim_end_matches(')').trim().parse::<u32>().ok())
+                    .unwrap_or(7)
+            });
+            let dt = if let ValueRef::Text(t) = val
+                && std::str::from_utf8(t).unwrap_or("").trim().is_empty()
+            {
+                NaiveDate::from_ymd_opt(1900, 1, 1)
+                    .unwrap()
+                    .and_hms_opt(0, 0, 0)
+                    .unwrap()
+            } else {
+                parse_datetime_val_with_style_fmt(val, style, dateformat)
+                    .ok_or_else(|| {
+                        "TSQL_ERR_241_16_1:Conversion failed when converting date and/or time from character string."
+                            .to_string()
+                    })?
+                    .0
+            };
+            if !(1..=9999).contains(&dt.date().year()) {
+                return Err(
+                    "TSQL_ERR_241_16_1:Conversion failed when converting date and/or time from character string."
+                        .to_string(),
+                );
+            }
+            match explicit_scale {
+                Some(s) if s <= 6 => {
+                    let (rdt, frac) = crate::tz::format_subsec_fraction(dt, s);
+                    Ok(Value::Text(format!("{}{}", rdt.format("%Y-%m-%d %H:%M:%S"), frac)))
+                }
+                _ => {
+                    if dt.time().nanosecond() % 1_000_000 == 0 {
+                        Ok(Value::Text(dt.format("%Y-%m-%d %H:%M:%S%.3f").to_string()))
+                    } else {
+                        let (rdt, frac) = crate::tz::format_subsec_fraction(dt, 7);
+                        Ok(Value::Text(format!("{}{}", rdt.format("%Y-%m-%d %H:%M:%S"), frac)))
+                    }
+                }
             }
         }
         "DATETIMEOFFSET" => {
+            let explicit_scale = upper.contains('(').then(|| {
+                upper
+                    .split('(')
+                    .nth(1)
+                    .and_then(|rest| rest.trim_end_matches(')').trim().parse::<u32>().ok())
+                    .unwrap_or(7)
+            });
             if let ValueRef::Text(t) = val
                 && std::str::from_utf8(t).unwrap_or("").trim().is_empty()
             {
-                return Ok(Value::Text("1900-01-01 00:00:00.000 +00:00".into()));
+                let dt0 = NaiveDate::from_ymd_opt(1900, 1, 1)
+                    .unwrap()
+                    .and_hms_opt(0, 0, 0)
+                    .unwrap();
+                return Ok(match explicit_scale {
+                    Some(s) if s <= 6 => Value::Text(crate::tz::format_datetimeoffset_with_scale(dt0, 0, s)),
+                    _ => Value::Text("1900-01-01 00:00:00.000 +00:00".into()),
+                });
             }
             let (dt, off, _, _) = parse_datetime_val_with_style_fmt(val, style, dateformat).ok_or_else(|| {
                 "TSQL_ERR_241_16_1:Conversion failed when converting date and/or time from character string."
                     .to_string()
             })?;
-            Ok(Value::Text(crate::tz::format_datetimeoffset(dt, off)))
+            if !(1..=9999).contains(&dt.date().year()) {
+                return Err(
+                    "TSQL_ERR_241_16_1:Conversion failed when converting date and/or time from character string."
+                        .to_string(),
+                );
+            }
+            match explicit_scale {
+                Some(s) if s <= 6 => Ok(Value::Text(crate::tz::format_datetimeoffset_with_scale(dt, off, s))),
+                _ => {
+                    if dt.time().nanosecond() % 1_000_000 == 0 {
+                        Ok(Value::Text(crate::tz::format_datetimeoffset(dt, off)))
+                    } else {
+                        Ok(Value::Text(crate::tz::format_datetimeoffset_with_scale(dt, off, 7)))
+                    }
+                }
+            }
         }
         "JSON" => {
             let s = value_ref_to_string(val);
@@ -4939,6 +5039,72 @@ fn compute_vector_norm(v: &[f32], norm_ty: &str) -> rusqlite::Result<f64> {
             format!("TSQL_ERR_42209_16_1:The norm type '{norm_ty}' is not valid.").into(),
         )),
     }
+}
+
+pub fn round_sql_datetime(dt: NaiveDateTime) -> Result<NaiveDateTime, &'static str> {
+    if !(1753..=9999).contains(&dt.date().year()) {
+        return Err(
+            "TSQL_ERR_242_16_3:The conversion of a varchar data type to a datetime data type resulted in an out-of-range value.",
+        );
+    }
+    let ns = dt.time().nanosecond() as u64;
+    let ms = (ns + 500_000) / 1_000_000;
+    let ticks = (ms * 300 + 500) / 1000;
+    let base = dt
+        .date()
+        .and_hms_opt(dt.time().hour(), dt.time().minute(), dt.time().second())
+        .unwrap_or(dt);
+    let out = if ticks >= 300 {
+        base.checked_add_signed(Duration::seconds(1)).ok_or(
+            "TSQL_ERR_242_16_3:The conversion of a varchar data type to a datetime data type resulted in an out-of-range value.",
+        )?
+    } else {
+        let rounded_ms = ((ticks * 1000 + 150) / 300) as u32;
+        dt.date()
+            .and_hms_milli_opt(
+                dt.time().hour(),
+                dt.time().minute(),
+                dt.time().second(),
+                rounded_ms,
+            )
+            .unwrap_or(base)
+    };
+    if !(1753..=9999).contains(&out.date().year()) {
+        return Err(
+            "TSQL_ERR_242_16_3:The conversion of a varchar data type to a datetime data type resulted in an out-of-range value.",
+        );
+    }
+    Ok(out)
+}
+
+pub fn round_smalldatetime(dt: NaiveDateTime) -> Result<NaiveDateTime, &'static str> {
+    let base = dt
+        .date()
+        .and_hms_opt(dt.time().hour(), dt.time().minute(), 0)
+        .unwrap_or(dt);
+    let sec = dt.time().second();
+    let ms = dt.time().nanosecond() / 1_000_000;
+    let out = if sec > 29 || (sec == 29 && ms >= 998) {
+        base.checked_add_signed(Duration::minutes(1)).ok_or(
+            "TSQL_ERR_242_16_3:The conversion of a varchar data type to a smalldatetime data type resulted in an out-of-range value.",
+        )?
+    } else {
+        base
+    };
+    let min_dt = NaiveDate::from_ymd_opt(1900, 1, 1)
+        .unwrap()
+        .and_hms_opt(0, 0, 0)
+        .unwrap();
+    let max_dt = NaiveDate::from_ymd_opt(2079, 6, 6)
+        .unwrap()
+        .and_hms_opt(23, 59, 0)
+        .unwrap();
+    if out < min_dt || out > max_dt {
+        return Err(
+            "TSQL_ERR_242_16_3:The conversion of a varchar data type to a smalldatetime data type resulted in an out-of-range value.",
+        );
+    }
+    Ok(out)
 }
 
 fn parse_datetime_plain(t: &str) -> Option<NaiveDateTime> {

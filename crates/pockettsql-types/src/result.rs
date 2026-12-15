@@ -1,3 +1,4 @@
+use crate::error::SqlError;
 use crate::types::SqlType;
 use crate::value::SqlValue;
 
@@ -63,4 +64,5 @@ pub enum ExecOutput {
     Message(String),
     EnvDbChange { old_db: String, new_db: String },
     ReturnValue { name: String, sql_type: SqlType, value: SqlValue },
+    Error(SqlError),
 }

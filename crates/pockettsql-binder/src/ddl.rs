@@ -49,6 +49,63 @@ pub fn execute_create_schema(conn: &Connection, name: &str) -> Result<(), SqlErr
     Ok(())
 }
 
+pub fn execute_drop_schema(conn: &Connection, name: &str, if_exists: bool) -> Result<(), SqlError> {
+    if matches!(
+        name.to_ascii_lowercase().as_str(),
+        "dbo" | "sys" | "information_schema" | "guest"
+    ) {
+        return Err(SqlError::new(
+            15151,
+            16,
+            1,
+            format!(
+                "Cannot drop the schema '{name}', because it does not exist or you do not have permission."
+            ),
+        ));
+    }
+    let schema_id: Option<i64> = conn
+        .query_row(
+            "SELECT schema_id FROM __sys_schemas WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS",
+            params![name],
+            |r| r.get(0),
+        )
+        .ok();
+    let Some(sid) = schema_id else {
+        if if_exists {
+            return Ok(());
+        }
+        return Err(SqlError::new(
+            15151,
+            16,
+            1,
+            format!(
+                "Cannot drop the schema '{name}', because it does not exist or you do not have permission."
+            ),
+        ));
+    };
+    let ref_queries = [
+        "SELECT name FROM __sys_tables WHERE schema_id = ?1 LIMIT 1",
+        "SELECT name FROM __sys_modules WHERE schema_id = ?1 LIMIT 1",
+        "SELECT name FROM __sys_sequences WHERE schema_id = ?1 LIMIT 1",
+        "SELECT name FROM __sys_table_types WHERE schema_id = ?1 LIMIT 1",
+        "SELECT name FROM __sys_alias_types WHERE schema_id = ?1 LIMIT 1",
+        "SELECT name FROM __sys_synonyms WHERE schema_id = ?1 LIMIT 1",
+    ];
+    for q in ref_queries {
+        if let Ok(obj) = conn.query_row(q, params![sid], |r| r.get::<_, String>(0)) {
+            return Err(SqlError::new(
+                3729,
+                16,
+                1,
+                format!("Cannot drop schema '{name}' because it is being referenced by object '{obj}'."),
+            ));
+        }
+    }
+    conn.execute("DELETE FROM __sys_schemas WHERE schema_id = ?1", params![sid])
+        .map_err(|e| SqlError::internal(e.to_string()))?;
+    Ok(())
+}
+
 pub fn execute_create_table(conn: &Connection, stmt: &CreateTableStmt) -> Result<(), SqlError> {
     let schema_name = stmt.name.schema_name().unwrap_or("dbo");
     let table_name = stmt.name.table_name();

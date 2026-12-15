@@ -459,6 +459,12 @@ pub fn lower_expr(
                     };
                     let has_explicit_collate = matches!(left.as_ref(), Expr::Collate { .. })
                         || matches!(right.as_ref(), Expr::Collate { .. });
+                    if l.sql_type == SqlType::SqlVariant {
+                        l.sql = format!("tsql_variant_unwrap({})", l.sql);
+                    }
+                    if r.sql_type == SqlType::SqlVariant {
+                        r.sql = format!("tsql_variant_unwrap({})", r.sql);
+                    }
                     let sql = if l.sql_type.is_decimal() || r.sql_type.is_decimal() {
                         if use_ansi_null_off {
                             let eq_expr = format!(
@@ -509,6 +515,14 @@ pub fn lower_expr(
                         }
                     } else if has_explicit_collate {
                         format!("(({}) {} ({}))", l.sql, eff_sym, r.sql)
+                    } else if l.sql_type.is_string() && r.sql_type.is_numeric() {
+                        let spec_idx = ctx.push_param(SqlValue::String(r.sql_type.serialize_spec()));
+                        let conv_l = format!("tsql_convert(?{spec_idx}, {}, 0, 0)", l.sql);
+                        format!("(({conv_l}) {eff_sym} ({}))", r.sql)
+                    } else if r.sql_type.is_string() && l.sql_type.is_numeric() {
+                        let spec_idx = ctx.push_param(SqlValue::String(l.sql_type.serialize_spec()));
+                        let conv_r = format!("tsql_convert(?{spec_idx}, {}, 0, 0)", r.sql);
+                        format!("(({}) {eff_sym} ({conv_r}))", l.sql)
                     } else if l.sql_type.is_string() || r.sql_type.is_string() {
                         let coll = infer_expr_collation(left, ctx)
                             .filter(|c| !c.eq_ignore_ascii_case("SQL_Latin1_General_CP1_CI_AS"))
@@ -870,12 +884,17 @@ pub fn lower_expr(
         }
         Expr::Subquery(sq) => {
             if let Some(fx) = &sq.for_xml {
+                ctx.last_subquery_is_raw_json = false;
                 return crate::binder::lower_for_xml_scalar(sq, fx, ctx, scope);
             }
             if let Some(fj) = &sq.for_json {
-                return crate::binder::lower_for_json_scalar(sq, fj, ctx, scope);
+                let res = crate::binder::lower_for_json_scalar(sq, fj, ctx, scope)?;
+                ctx.last_subquery_is_raw_json = !fj.without_array_wrapper;
+                return Ok(res);
             }
             let sub = lower_correlated_subquery(sq, ctx, scope)?;
+            ctx.last_subquery_is_raw_json =
+                sub.columns.len() == 1 && sub.col_is_raw_json.first().copied().unwrap_or(false);
             let ty = sub
                 .columns
                 .first()
@@ -1194,6 +1213,18 @@ fn lower_function_call(
                 FunctionArg::Star => lowered_args.push("*".into()),
             }
         }
+        if fn_upper == "DATETRUNC" {
+            let type_tag = match arg_types.last() {
+                Some(SqlType::Date) => "date",
+                Some(SqlType::Time(_)) => "time",
+                Some(SqlType::SmallDateTime) => "smalldatetime",
+                Some(SqlType::DateTime) => "datetime",
+                Some(SqlType::DateTimeOffset(_)) => "datetimeoffset",
+                _ => "datetime2",
+            };
+            let tag_idx = ctx.push_param(SqlValue::String(type_tag.to_string()));
+            lowered_args.push(format!("?{tag_idx}"));
+        }
         let sql_fn = match fn_upper.as_str() {
             "DATEADD" => "tsql_dateadd",
             "DATEDIFF" => "tsql_datediff",
@@ -1421,6 +1452,7 @@ fn lower_function_call(
 
     let mut arg_sqls = Vec::with_capacity(args.len());
     let mut arg_types = Vec::with_capacity(args.len());
+    let mut arg_is_raw = Vec::with_capacity(args.len());
     for a in args {
         match a {
             FunctionArg::Star => {
@@ -1428,14 +1460,18 @@ fn lower_function_call(
                     for c in scope {
                         arg_sqls.push(c.sql_ref());
                         arg_types.push(c.sql_type.clone());
+                        arg_is_raw.push(false);
                     }
                 } else {
                     arg_sqls.push("*".into());
                     arg_types.push(SqlType::Null);
+                    arg_is_raw.push(false);
                 }
             }
             FunctionArg::Expr(e) => {
+                ctx.last_subquery_is_raw_json = false;
                 let be = lower_expr(e, ctx, scope)?;
+                arg_is_raw.push(crate::binder::expr_is_raw_json_in_ctx(e, ctx));
                 arg_sqls.push(be.sql);
                 arg_types.push(be.sql_type);
             }
@@ -2449,20 +2485,7 @@ fn lower_function_call(
             nullable: false,
         },
         "JSON_MODIFY" => {
-            fn is_raw_json_arg(e: &Expr) -> bool {
-                match e {
-                    Expr::FunctionCall { name, .. } => matches!(
-                        name.table_name().to_ascii_uppercase().as_str(),
-                        "JSON_QUERY" | "JSON_MODIFY"
-                    ),
-                    Expr::Subquery(sel) => sel.for_json.is_some(),
-                    _ => false,
-                }
-            }
-            let is_raw = matches!(
-                args.get(2),
-                Some(pockettsql_parser::FunctionArg::Expr(e)) if is_raw_json_arg(e)
-            );
+            let is_raw = arg_is_raw.get(2).copied().unwrap_or(false);
             let sql = if arg_sqls.len() == 3 {
                 format!(
                     "tsql_json_modify({}, {}, {}, {})",
@@ -4052,7 +4075,9 @@ pub fn lower_correlated_subquery(
     let mut combined = scope.to_vec();
     combined.extend(prev.iter().cloned());
     ctx.outer_scope = combined;
+    ctx.outer_raw_json_cols.push(ctx.cur_raw_json_cols.clone());
     let res = crate::binder::lower_select_with_ctx(sq, ctx);
+    ctx.outer_raw_json_cols.pop();
     ctx.outer_scope = prev;
     res
 }

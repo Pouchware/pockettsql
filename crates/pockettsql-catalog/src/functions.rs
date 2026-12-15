@@ -63,6 +63,7 @@ pub struct SessionRuntimeInfo {
     pub ansi_null_dflt_on: bool,
     pub ansi_defaults: bool,
     pub language: String,
+    pub options_bitmask: i32,
 }
 
 #[derive(Debug, Clone)]
@@ -138,6 +139,7 @@ impl Default for SessionRuntimeInfo {
             ansi_null_dflt_on: true,
             ansi_defaults: false,
             language: "us_english".into(),
+            options_bitmask: 8 | 16 | 32 | 64 | 256 | 1024 | 4096,
         }
     }
 }
@@ -1760,20 +1762,26 @@ pub fn register_sqlite_extensions(
     let rt_cu = Arc::clone(&runtime);
     conn.create_scalar_function("tsql_columns_updated", 0, FunctionFlags::SQLITE_UTF8, move |_ctx| {
         let guard = rt_cu.read();
-        let bytes = guard
-            .trigger_updated_cols
-            .last()
-            .map(|(mask, _)| mask.clone())
-            .unwrap_or_default();
-        Ok(Value::Blob(bytes))
+        let Some((mask, _)) = guard.trigger_updated_cols.last() else {
+            return Ok(Value::Null);
+        };
+        Ok(Value::Blob(mask.clone()))
     })?;
     let rt_upd = Arc::clone(&runtime);
     conn.create_scalar_function("tsql_trigger_update_col", 1, FunctionFlags::SQLITE_UTF8, move |ctx| {
+        let guard = rt_upd.read();
+        if guard.trigger_updated_cols.is_empty() {
+            return Err(tsql_udf_err(
+                140,
+                15,
+                1,
+                "Can only use IF UPDATE within a CREATE TRIGGER statement.",
+            ));
+        }
         if matches!(ctx.get_raw(0), ValueRef::Null) {
             return Ok(Value::Integer(0));
         }
         let col_name = value_ref_to_string(ctx.get_raw(0)).trim().to_ascii_lowercase();
-        let guard = rt_upd.read();
         let matched = guard
             .trigger_updated_cols
             .last()
@@ -2839,12 +2847,102 @@ pub fn register_sqlite_extensions(
     })?;
 
     let rt_dt = Arc::clone(&runtime);
-    conn.create_scalar_function("tsql_datetrunc", 2, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, move |ctx| {
-        if matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
+    conn.create_scalar_function("tsql_datetrunc", -1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, move |ctx| {
+        if ctx.len() < 2
+            || matches!(ctx.get_raw(0), ValueRef::Null)
+            || matches!(ctx.get_raw(1), ValueRef::Null)
+        {
             return Ok(Value::Null);
         }
         let part = value_ref_to_string(ctx.get_raw(0)).trim().to_ascii_lowercase();
         let v = ctx.get_raw(1);
+        let type_tag = if ctx.len() >= 3 && !matches!(ctx.get_raw(2), ValueRef::Null) {
+            value_ref_to_string(ctx.get_raw(2)).trim().to_ascii_lowercase()
+        } else {
+            String::new()
+        };
+        let is_date_part = matches!(
+            part.as_str(),
+            "year"
+                | "yy"
+                | "yyyy"
+                | "quarter"
+                | "qq"
+                | "q"
+                | "month"
+                | "mm"
+                | "m"
+                | "week"
+                | "wk"
+                | "ww"
+                | "iso_week"
+                | "isowk"
+                | "isoww"
+                | "dayofyear"
+                | "dy"
+                | "y"
+                | "day"
+                | "dd"
+                | "d"
+        );
+        let is_time_part = matches!(
+            part.as_str(),
+            "hour"
+                | "hh"
+                | "minute"
+                | "mi"
+                | "n"
+                | "second"
+                | "ss"
+                | "s"
+                | "millisecond"
+                | "ms"
+                | "microsecond"
+                | "mcs"
+        );
+        if !is_date_part && !is_time_part {
+            return Err(tsql_udf_err(
+                9810,
+                16,
+                1,
+                format!("The datepart {part} is not supported by date function datetrunc."),
+            ));
+        }
+        match type_tag.as_str() {
+            "date" if is_time_part => {
+                return Err(tsql_udf_err(
+                    9810,
+                    16,
+                    1,
+                    format!("The datepart '{part}' is not supported by date function datetrunc for data type 'date'."),
+                ));
+            }
+            "time" if is_date_part => {
+                return Err(tsql_udf_err(
+                    9810,
+                    16,
+                    1,
+                    format!("The datepart '{part}' is not supported by date function datetrunc for data type 'time'."),
+                ));
+            }
+            "smalldatetime" if matches!(part.as_str(), "millisecond" | "ms" | "microsecond" | "mcs") => {
+                return Err(tsql_udf_err(
+                    9810,
+                    16,
+                    1,
+                    format!("The datepart '{part}' is not supported by date function datetrunc for data type 'smalldatetime'."),
+                ));
+            }
+            "datetime" if matches!(part.as_str(), "microsecond" | "mcs") => {
+                return Err(tsql_udf_err(
+                    9810,
+                    16,
+                    1,
+                    format!("The datepart '{part}' is not supported by date function datetrunc for data type 'datetime'."),
+                ));
+            }
+            _ => {}
+        }
         let (datefirst, dfmt) = {
             let r = rt_dt.read();
             (r.datefirst, r.dateformat.clone())
@@ -2855,9 +2953,24 @@ pub fn register_sqlite_extensions(
         } else {
             false
         };
-        if is_time_only {
-            let s = value_ref_to_string(v);
-            let t = parse_tsql_time_flex(&s).unwrap();
+        if type_tag == "time" || (type_tag.is_empty() && is_time_only) {
+            if is_date_part {
+                return Err(tsql_udf_err(
+                    9810,
+                    16,
+                    1,
+                    format!("The datepart '{part}' is not supported by date function datetrunc for data type 'time'."),
+                ));
+            }
+            let t = if is_time_only {
+                let s = value_ref_to_string(v);
+                parse_tsql_time_flex(&s).unwrap()
+            } else if let Some((dt, _, _, _)) = parse_datetime_val_fmt(v, &dfmt) {
+                dt.time()
+            } else {
+                let s = value_ref_to_string(v);
+                return Err(rusqlite::Error::UserFunctionError(format!("Invalid time '{s}'").into()));
+            };
             let trunc_t = match part.as_str() {
                 "hour" | "hh" => NaiveTime::from_hms_opt(t.hour(), 0, 0).unwrap(),
                 "minute" | "mi" | "n" => NaiveTime::from_hms_opt(t.hour(), t.minute(), 0).unwrap(),
@@ -2876,14 +2989,7 @@ pub fn register_sqlite_extensions(
                     (t.nanosecond() / 1_000) * 1_000,
                 )
                 .unwrap_or(t),
-                _ => {
-                    return Err(tsql_udf_err(
-                        9810,
-                        16,
-                        1,
-                        format!("The datepart {part} is not supported by date function datetrunc for data type time."),
-                    ));
-                }
+                _ => unreachable!(),
             };
             let formatted = if matches!(part.as_str(), "microsecond" | "mcs") {
                 trunc_t.format("%H:%M:%S%.6f").to_string()
@@ -2894,9 +3000,25 @@ pub fn register_sqlite_extensions(
             };
             return Ok(Value::Text(formatted));
         }
-        let Some((dt, _, _, date_only)) = parse_datetime_val_fmt(v, &dfmt) else {
+
+        let dto_parsed: Option<(chrono::NaiveDateTime, i16)> = if type_tag == "datetimeoffset" {
             let s = value_ref_to_string(v);
-            return Err(rusqlite::Error::UserFunctionError(format!("Invalid date '{s}'").into()));
+            crate::tz::parse_datetimeoffset_any(&s)
+        } else {
+            None
+        };
+        let (dt, dto_offset, date_only) = if let Some((d, off)) = dto_parsed {
+            (d, Some(off), false)
+        } else if is_time_only {
+            let s = value_ref_to_string(v);
+            let t = parse_tsql_time_flex(&s).unwrap();
+            (NaiveDate::from_ymd_opt(1900, 1, 1).unwrap().and_time(t), None, false)
+        } else {
+            let Some((dt, _, _, date_only)) = parse_datetime_val_fmt(v, &dfmt) else {
+                let s = value_ref_to_string(v);
+                return Err(rusqlite::Error::UserFunctionError(format!("Invalid date '{s}'").into()));
+            };
+            (dt, None, date_only)
         };
         let d = dt.date();
         let t = dt.time();
@@ -2910,11 +3032,17 @@ pub fn register_sqlite_extensions(
             "week" | "wk" | "ww" => {
                 let dow = d.weekday().num_days_from_monday() as i64 + 1;
                 let offset = (dow - datefirst as i64).rem_euclid(7);
-                (d - Duration::days(offset)).and_hms_opt(0, 0, 0).unwrap()
+                d.checked_sub_signed(Duration::days(offset))
+                    .unwrap_or(d)
+                    .and_hms_opt(0, 0, 0)
+                    .unwrap()
             }
             "iso_week" | "isowk" | "isoww" => {
                 let offset = d.weekday().num_days_from_monday() as i64;
-                (d - Duration::days(offset)).and_hms_opt(0, 0, 0).unwrap()
+                d.checked_sub_signed(Duration::days(offset))
+                    .unwrap_or(d)
+                    .and_hms_opt(0, 0, 0)
+                    .unwrap()
             }
             "dayofyear" | "dy" | "y" | "day" | "dd" | "d" => d.and_hms_opt(0, 0, 0).unwrap(),
             "hour" | "hh" => d.and_hms_opt(t.hour(), 0, 0).unwrap(),
@@ -2936,42 +3064,27 @@ pub fn register_sqlite_extensions(
                     (t.nanosecond() / 1_000) * 1_000,
                 )
                 .unwrap_or(dt),
-            _ => {
-                return Err(tsql_udf_err(
-                    9810,
-                    16,
-                    1,
-                    format!("The datepart {part} is not supported by date function datetrunc."),
-                ));
-            }
+            _ => unreachable!(),
         };
-        if date_only
-            && matches!(
-                part.as_str(),
-                "year"
-                    | "yy"
-                    | "yyyy"
-                    | "quarter"
-                    | "qq"
-                    | "q"
-                    | "month"
-                    | "mm"
-                    | "m"
-                    | "week"
-                    | "wk"
-                    | "ww"
-                    | "iso_week"
-                    | "isowk"
-                    | "isoww"
-                    | "dayofyear"
-                    | "dy"
-                    | "y"
-                    | "day"
-                    | "dd"
-                    | "d"
-            )
-        {
+        let subsec7 = truncated.time().nanosecond() / 100;
+        if let Some(off) = dto_offset {
+            let sign = if off >= 0 { '+' } else { '-' };
+            let abs = off.abs();
+            return Ok(Value::Text(format!(
+                "{}.{subsec7:07} {}{:02}:{:02}",
+                truncated.format("%Y-%m-%d %H:%M:%S"),
+                sign,
+                abs / 60,
+                abs % 60
+            )));
+        }
+        if type_tag == "date" || (type_tag.is_empty() && date_only && is_date_part) {
             Ok(Value::Text(truncated.date().format("%Y-%m-%d").to_string()))
+        } else if matches!(type_tag.as_str(), "datetime2") {
+            Ok(Value::Text(format!(
+                "{}.{subsec7:07}",
+                truncated.format("%Y-%m-%d %H:%M:%S")
+            )))
         } else if matches!(part.as_str(), "microsecond" | "mcs") {
             Ok(Value::Text(truncated.format("%Y-%m-%d %H:%M:%S%.6f").to_string()))
         } else {
@@ -4261,7 +4374,14 @@ fn register_variant_udfs(conn: &Connection) -> rusqlite::Result<()> {
                         _ => SqlValue::String(s),
                     }
                 }
-                ValueRef::Blob(b) => SqlValue::Binary(b.to_vec()),
+                ValueRef::Blob(b) => match base_ty {
+                    SqlType::UniqueIdentifier if b.len() == 16 => {
+                        let mut arr = [0u8; 16];
+                        arr.copy_from_slice(b);
+                        SqlValue::Guid(arr)
+                    }
+                    _ => SqlValue::Binary(b.to_vec()),
+                },
                 ValueRef::Null => SqlValue::Null,
             };
             Ok(Value::Text(SqlValue::encode_variant_json(&base_ty, &inner)))
@@ -4365,6 +4485,7 @@ fn register_variant_udfs(conn: &Connection) -> rusqlite::Result<()> {
                             SqlValue::Real(f) => Value::Real(f as f64),
                             SqlValue::Float(f) => Value::Real(f),
                             SqlValue::Binary(b) => Value::Blob(b),
+                            SqlValue::Guid(g) => Value::Blob(g.to_vec()),
                             _ if matches!(
                                 bt,
                                 SqlType::Decimal { .. } | SqlType::Money | SqlType::SmallMoney
@@ -4538,9 +4659,10 @@ fn apply_json_modify(
                         if strict_mode {
                             return Err("TSQL_ERR_13610_16_1:Array cannot be found in the specified JSON path.".into());
                         }
-                        if let Some(v) = new_val {
-                            map.insert(k.clone(), serde_json::Value::Array(vec![v]));
-                        }
+                        map.insert(
+                            k.clone(),
+                            serde_json::Value::Array(vec![new_val.unwrap_or(serde_json::Value::Null)]),
+                        );
                     }
                 }
             }
@@ -6248,7 +6370,7 @@ fn format_rows_as_json_udf(spec_json: &str, rows_json: &str) -> Result<Value, St
         .and_then(|v| v.as_array())
         .ok_or_else(|| "missing cols in FOR JSON spec".to_string())?;
 
-    let mut arr = Vec::with_capacity(rows.len());
+    let mut row_strs = Vec::with_capacity(rows.len());
     for row_val in rows {
         let mut cells: Vec<serde_json::Value> = if chunked {
             let chunks = row_val
@@ -6271,16 +6393,22 @@ fn format_rows_as_json_udf(spec_json: &str, rows_json: &str) -> Result<Value, St
             cells.resize(cols.len(), serde_json::Value::Null);
         }
         let mut obj = serde_json::Map::new();
+        let mut auto_pairs: Vec<(String, serde_json::Value)> = Vec::new();
         for (idx, (col_spec, cell)) in cols.iter().zip(cells.into_iter()).enumerate() {
             if cell.is_null() && !include_nulls {
                 continue;
             }
-            let key = col_spec
-                .get("name")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("col_{}", idx + 1));
+            let raw_name = col_spec.get("name").and_then(|v| v.as_str());
+            let key = if auto_mode {
+                raw_name
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("col_{}", idx + 1))
+            } else {
+                raw_name
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("col_{}", idx + 1))
+            };
             let kind = col_spec
                 .get("kind")
                 .and_then(|v| v.as_str())
@@ -6310,35 +6438,49 @@ fn format_rows_as_json_udf(spec_json: &str, rows_json: &str) -> Result<Value, St
                 }
                 other => other,
             };
-            if !auto_mode && key.contains('.') {
+            if auto_mode {
+                auto_pairs.push((key, jv));
+            } else if key.contains('.') {
                 insert_nested_json_path(&mut obj, &key, jv);
             } else {
                 obj.insert(key, jv);
             }
         }
-        arr.push(serde_json::Value::Object(obj));
+        if auto_mode {
+            let mut s = String::from("{");
+            for (i, (k, v)) in auto_pairs.iter().enumerate() {
+                if i > 0 {
+                    s.push(',');
+                }
+                let k_json = serde_json::to_string(k).unwrap_or_else(|_| "\"\"".to_string());
+                s.push_str(&k_json);
+                s.push(':');
+                s.push_str(&v.to_string());
+            }
+            s.push('}');
+            row_strs.push(s);
+        } else {
+            row_strs.push(serde_json::Value::Object(obj).to_string());
+        }
     }
 
     if let Some(root_key) = root_opt {
-        let inner = if without_wrapper && arr.len() == 1 {
-            arr.into_iter().next().unwrap()
+        let inner = if without_wrapper && row_strs.len() == 1 {
+            row_strs.into_iter().next().unwrap()
         } else {
-            serde_json::Value::Array(arr)
+            format!("[{}]", row_strs.join(","))
         };
-        let mut root_obj = serde_json::Map::new();
-        root_obj.insert(root_key.to_string(), inner);
-        return Ok(Value::Text(serde_json::Value::Object(root_obj).to_string()));
+        let rk = serde_json::to_string(root_key).unwrap_or_else(|_| "\"root\"".to_string());
+        return Ok(Value::Text(format!("{{{rk}:{inner}}}")));
     }
 
     if without_wrapper {
-        if arr.len() == 1 {
-            return Ok(Value::Text(arr.into_iter().next().unwrap().to_string()));
+        if row_strs.len() == 1 {
+            return Ok(Value::Text(row_strs.into_iter().next().unwrap()));
         }
-        let joined: Vec<String> = arr.iter().map(serde_json::Value::to_string).collect();
-        return Ok(Value::Text(joined.join(",")));
+        return Ok(Value::Text(row_strs.join(",")));
     }
-
-    Ok(Value::Text(serde_json::Value::Array(arr).to_string()))
+    Ok(Value::Text(format!("[{}]", row_strs.join(","))))
 }
 
 fn apply_dateadd(part: &str, n: i64, dt: NaiveDateTime) -> Option<NaiveDateTime> {

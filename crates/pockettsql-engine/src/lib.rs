@@ -5679,4 +5679,202 @@ mod tests {
         assert_eq!(rs_mc.rows[0][0], SqlValue::Int(32767));
         assert!(sess.execute_batch("SET MAX_CONNECTIONS 3;").is_err());
     }
+
+    #[test]
+    fn wave19_babelfish_tsql_compat() {
+        let inst = Instance::in_memory().unwrap();
+        let engine = Engine::new(inst);
+        let mut sess = engine.open_session("master", "sa").unwrap();
+        let first_rs = |out: Vec<ExecOutput>| {
+            out.into_iter()
+                .find_map(|o| match o {
+                    ExecOutput::ResultSet(r) => Some(r),
+                    _ => None,
+                })
+                .unwrap()
+        };
+
+        // 1. JSON_MODIFY append lax NULL on missing key + FOR JSON AUTO empty alias & raw propagation
+        sess.execute_batch(
+            "CREATE TABLE dbo.w19_j (id INT, j NVARCHAR(MAX));
+             INSERT INTO dbo.w19_j VALUES (1, N'{\"c\":{\"e\":\"a@b.com\"}}');
+             CREATE VIEW dbo.w19_jv AS SELECT id, JSON_QUERY(j, '$.c') AS jc FROM dbo.w19_j;",
+        )
+        .unwrap();
+        let rs_j = first_rs(
+            sess.execute_batch(
+                "SELECT JSON_MODIFY(N'{}', N'append $.k', NULL),
+                        (SELECT id AS '', j AS '' FROM dbo.w19_j FOR JSON AUTO),
+                        (SELECT JSON_MODIFY(N'{\"a\":\"b\"}', N'$.a', x) FROM (SELECT id FROM dbo.w19_j FOR JSON PATH) a ([x])),
+                        (SELECT JSON_MODIFY(N'{\"a\":\"b\"}', N'$.a', x) FROM (SELECT id FROM dbo.w19_j FOR JSON PATH, WITHOUT_ARRAY_WRAPPER) a ([x])),
+                        (SELECT id, (SELECT JSON_QUERY(j, '$.c') FROM dbo.w19_j) AS sub_c FROM dbo.w19_j FOR JSON PATH),
+                        (SELECT * FROM dbo.w19_jv FOR JSON PATH);",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs_j.rows[0][0].to_display_string(), "{\"k\":[null]}");
+        assert_eq!(
+            rs_j.rows[0][1].to_display_string(),
+            "[{\"\":1,\"\":\"{\\\"c\\\":{\\\"e\\\":\\\"a@b.com\\\"}}\"}]"
+        );
+        assert_eq!(rs_j.rows[0][2].to_display_string(), "{\"a\":[{\"id\":1}]}");
+        assert_eq!(rs_j.rows[0][3].to_display_string(), "{\"a\":\"{\\\"id\\\":1}\"}");
+        assert_eq!(
+            rs_j.rows[0][4].to_display_string(),
+            "[{\"id\":1,\"sub_c\":{\"e\":\"a@b.com\"}}]"
+        );
+        assert_eq!(
+            rs_j.rows[0][5].to_display_string(),
+            "[{\"id\":1,\"jc\":{\"e\":\"a@b.com\"}}]"
+        );
+
+        // 2. SQL_VARIANT comparison (DATETIMEOFFSET + UNIQUEIDENTIFIER) & numeric > string precedence
+        let rs_cmp = first_rs(
+            sess.execute_batch(
+                "SELECT CASE WHEN CAST('2020-10-05 09:00:00.123456-9:00' AS DATETIMEOFFSET) < CAST(CAST('2020-10-05 09:00:00.123456-8:00' AS DATETIMEOFFSET) AS SQL_VARIANT) THEN 1 ELSE 2 END,
+                        CASE WHEN CAST('1E984725-C51C-4BF4-9960-E1C80E27ABA0' AS UNIQUEIDENTIFIER) < CAST(CAST('2E984725-C51C-4BF4-9960-E1C80E27ABA0' AS UNIQUEIDENTIFIER) AS SQL_VARIANT) THEN 1 ELSE 2 END,
+                        CASE WHEN (SELECT DISTINCT ISNULL(hostprocess, 0) FROM sys.sysprocesses WHERE spid = @@SPID) = CAST(HOST_ID() AS INT) THEN 1 ELSE 0 END;",
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            rs_cmp.rows[0],
+            vec![SqlValue::Int(2), SqlValue::Int(1), SqlValue::Int(1)]
+        );
+
+        // 3. T-SQL float exponent-without-digits literals
+        let rs_flt = first_rs(
+            sess.execute_batch("SELECT 2E, 2E +1, 2E+ +1, -.2E-, 2.e;")
+                .unwrap(),
+        );
+        assert_eq!(rs_flt.rows[0][0], SqlValue::Float(2.0));
+        assert_eq!(rs_flt.rows[0][1], SqlValue::Float(3.0));
+        assert_eq!(rs_flt.rows[0][2], SqlValue::Float(3.0));
+        assert_eq!(rs_flt.rows[0][3], SqlValue::Float(-0.2));
+        assert_eq!(rs_flt.rows[0][4], SqlValue::Float(2.0));
+        assert!(sess.execute_batch("SELECT 2E+ 1;").is_err());
+
+        // 4. Real DROP SCHEMA + Msg 3729 + Msg 15151
+        sess.execute_batch("CREATE SCHEMA w19_s; CREATE TABLE w19_s.t (a INT);")
+            .unwrap();
+        assert_eq!(
+            sess.execute_batch("DROP SCHEMA w19_s;").unwrap_err().number,
+            3729
+        );
+        sess.execute_batch("DROP TABLE w19_s.t; DROP SCHEMA w19_s; CREATE SCHEMA w19_s; DROP SCHEMA w19_s;")
+            .unwrap();
+        assert_eq!(
+            sess.execute_batch("DROP SCHEMA w19_s;").unwrap_err().number,
+            15151
+        );
+
+        // 5. IDENTITY_INSERT ON @@IDENTITY + negative increment
+        sess.execute_batch(
+            "CREATE TABLE dbo.w19_id (c INT, id INT IDENTITY(1, -1));
+             SET IDENTITY_INSERT dbo.w19_id ON;
+             INSERT INTO dbo.w19_id(c, id) VALUES (1, -10);
+             SET IDENTITY_INSERT dbo.w19_id OFF;",
+        )
+        .unwrap();
+        let rs_id1 = first_rs(sess.execute_batch("SELECT @@IDENTITY;").unwrap());
+        assert_eq!(rs_id1.rows[0][0].to_display_string(), "-10");
+        sess.execute_batch("INSERT INTO dbo.w19_id(c) VALUES (2);").unwrap();
+        let rs_id2 = first_rs(sess.execute_batch("SELECT @@IDENTITY;").unwrap());
+        assert_eq!(rs_id2.rows[0][0].to_display_string(), "-11");
+
+        // 6. @@OPTIONS in scalar UDF + procedure-scoped SET NOCOUNT
+        sess.execute_batch(
+            "CREATE FUNCTION dbo.w19_nc() RETURNS VARCHAR(3) AS BEGIN
+                 IF ((512 & @@OPTIONS) = 512) RETURN 'ON';
+                 RETURN 'OFF';
+             END;",
+        )
+        .unwrap();
+        sess.execute_batch(
+            "CREATE PROCEDURE dbo.w19_pnc AS BEGIN SET NOCOUNT ON; END;",
+        )
+        .unwrap();
+        sess.execute_batch("SET NOCOUNT OFF; EXEC dbo.w19_pnc;").unwrap();
+        let rs_nc = first_rs(sess.execute_batch("SELECT dbo.w19_nc();").unwrap());
+        assert_eq!(rs_nc.rows[0][0].to_display_string(), "OFF");
+        sess.execute_batch("SET NOCOUNT ON;").unwrap();
+        let rs_nc2 = first_rs(sess.execute_batch("SELECT dbo.w19_nc();").unwrap());
+        assert_eq!(rs_nc2.rows[0][0].to_display_string(), "ON");
+        sess.execute_batch("SET NOCOUNT OFF;").unwrap();
+
+        // 7. DATETRUNC Msg 9810 per type + DATETIMEOFFSET + time-only anchoring
+        assert_eq!(
+            sess.execute_batch("SELECT DATETRUNC(microsecond, CAST('2004-06-17 09:32:42.566' AS DATETIME));")
+                .unwrap_err()
+                .number,
+            9810
+        );
+        assert_eq!(
+            sess.execute_batch("SELECT DATETRUNC(millisecond, CAST('2004-08-14 22:34:20' AS SMALLDATETIME));")
+                .unwrap_err()
+                .number,
+            9810
+        );
+        assert_eq!(
+            sess.execute_batch("SELECT DATETRUNC(hour, CAST('2020-04-15' AS DATE));")
+                .unwrap_err()
+                .number,
+            9810
+        );
+        let rs_dtr = first_rs(
+            sess.execute_batch(
+                "SELECT DATETRUNC(day, '12:32:42'),
+                        DATETRUNC(hour, CAST('2015-11-30 09:34:56.6574893 +05:30' AS DATETIMEOFFSET));",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs_dtr.rows[0][0].to_display_string(), "1900-01-01 00:00:00");
+        assert!(
+            rs_dtr.rows[0][1]
+                .to_display_string()
+                .ends_with("09:00:00 +05:30")
+        );
+
+        // 8. IF UPDATE outside trigger (Msg 140) & COLUMNS_UPDATED() outside trigger (NULL)
+        assert_eq!(
+            sess.execute_batch("IF UPDATE(x) SELECT 1;").unwrap_err().number,
+            140
+        );
+        let rs_cu = first_rs(sess.execute_batch("SELECT COLUMNS_UPDATED();").unwrap());
+        assert_eq!(rs_cu.rows[0][0], SqlValue::Null);
+
+        // 9. Reject side-effecting DML inside functions (Msg 443), allow @tv
+        assert_eq!(
+            sess.execute_batch(
+                "CREATE FUNCTION dbo.w19_bad_fn() RETURNS INT AS BEGIN UPDATE t SET id = 1 FROM dbo.w19_j AS t; RETURN 0; END;"
+            )
+            .unwrap_err()
+            .number,
+            443
+        );
+        sess.execute_batch(
+            "CREATE FUNCTION dbo.w19_ok_fn() RETURNS INT AS BEGIN
+                 DECLARE @tv TABLE (a INT);
+                 INSERT INTO @tv VALUES (1);
+                 UPDATE t SET a = 2 FROM @tv AS t;
+                 RETURN (SELECT TOP 1 a FROM @tv);
+             END;",
+        )
+        .unwrap();
+        let rs_fn = first_rs(sess.execute_batch("SELECT dbo.w19_ok_fn();").unwrap());
+        assert_eq!(rs_fn.rows[0][0], SqlValue::Int(2));
+
+        // 10. sys.sysdatabases & sys.dm_exec_connections
+        let rs_cat = first_rs(
+            sess.execute_batch(
+                "SELECT (SELECT TOP 1 cmptlevel FROM sys.sysdatabases WHERE name = 'master'),
+                        (SELECT TOP 1 protocol_version FROM sys.dm_exec_connections WHERE session_id = @@SPID);",
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            rs_cat.rows[0],
+            vec![SqlValue::TinyInt(160), SqlValue::Int(1946157060)]
+        );
+    }
 }

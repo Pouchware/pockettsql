@@ -182,6 +182,10 @@ pub struct BindContext<'a> {
     pub last_identity: Option<i64>,
     pub last_catch_error: Option<SqlError>,
     pub force_column_aliases: bool,
+    pub ctes_raw_json: HashMap<String, Vec<bool>>,
+    pub cur_raw_json_cols: HashMap<String, HashMap<String, bool>>,
+    pub outer_raw_json_cols: Vec<HashMap<String, HashMap<String, bool>>>,
+    pub last_subquery_is_raw_json: bool,
 }
 
 impl<'a> BindContext<'a> {
@@ -203,7 +207,46 @@ impl<'a> BindContext<'a> {
             last_identity: vars.last_identity(),
             last_catch_error: vars.last_catch_error().cloned(),
             force_column_aliases: false,
+            ctes_raw_json: HashMap::new(),
+            cur_raw_json_cols: HashMap::new(),
+            outer_raw_json_cols: Vec::new(),
+            last_subquery_is_raw_json: false,
         }
+    }
+
+    pub fn record_raw_json_cols(&mut self, qual: &str, col_names: &[String], flags: &[bool]) {
+        if !flags.iter().any(|&f| f) {
+            return;
+        }
+        let entry = self
+            .cur_raw_json_cols
+            .entry(qual.to_ascii_lowercase())
+            .or_default();
+        for (name, &flag) in col_names.iter().zip(flags.iter()) {
+            if flag && !name.is_empty() {
+                entry.insert(name.to_ascii_lowercase(), true);
+            }
+        }
+    }
+
+    pub fn lookup_raw_json_col(&self, qual: Option<&str>, col: &str) -> bool {
+        let cname = col.to_ascii_lowercase();
+        let qname = qual.map(|q| q.to_ascii_lowercase());
+        let search_map = |m: &HashMap<String, HashMap<String, bool>>| -> bool {
+            if let Some(ref q) = qname {
+                m.get(q)
+                    .and_then(|cols| cols.get(&cname))
+                    .copied()
+                    .unwrap_or(false)
+            } else {
+                m.values()
+                    .any(|cols| cols.get(&cname).copied().unwrap_or(false))
+            }
+        };
+        if search_map(&self.cur_raw_json_cols) {
+            return true;
+        }
+        self.outer_raw_json_cols.iter().rev().any(search_map)
     }
 
     pub fn push_param(&mut self, val: SqlValue) -> usize {
@@ -424,6 +467,7 @@ pub struct BoundQuery {
     pub param_origins: Vec<BoundParamOrigin>,
     pub has_volatile_sysvar: bool,
     pub columns: Vec<ColumnMeta>,
+    pub col_is_raw_json: Vec<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -469,7 +513,7 @@ fn lower_ctes_into_prefix(
             && set_expr_references_name(right, &cte.name)
         {
             any_recursive = true;
-            let (mut lsql, lcols, _, _) = lower_set_expr(left, ctx, &[])?;
+            let (mut lsql, lcols, _, _, lraw) = lower_set_expr(left, ctx, &[])?;
             let cols: Vec<ScopeColumn> = lcols
                 .iter()
                 .enumerate()
@@ -519,14 +563,16 @@ fn lower_ctes_into_prefix(
                     },
                     alias: Some("__pockettsql_depth".into()),
                 });
-                let (rsql, _, _, _) = lower_query_spec(&rq_mod, ctx, &[])?;
+                let (rsql, _, _, _, _) = lower_query_spec(&rq_mod, ctx, &[])?;
                 lsql = format!("SELECT __rec_anc.*, 0 AS \"__pockettsql_depth\" FROM ({lsql}) AS __rec_anc");
                 ctx.ctes.insert(cte.name.to_ascii_lowercase(), cols);
+                ctx.ctes_raw_json.insert(cte.name.to_ascii_lowercase(), lraw);
                 let kw = if *all { "UNION ALL" } else { "UNION" };
                 format!("{lsql} {kw} {rsql}")
             } else {
                 ctx.ctes.insert(cte.name.to_ascii_lowercase(), cols);
-                let (rsql, _, _, _) = lower_set_expr(right, ctx, &[])?;
+                ctx.ctes_raw_json.insert(cte.name.to_ascii_lowercase(), lraw);
+                let (rsql, _, _, _, _) = lower_set_expr(right, ctx, &[])?;
                 let kw = if *all { "UNION ALL" } else { "UNION" };
                 format!("{lsql} {kw} {rsql}")
             }
@@ -550,6 +596,7 @@ fn lower_ctes_into_prefix(
                 })
                 .collect();
             ctx.ctes.insert(cte.name.to_ascii_lowercase(), cols);
+            ctx.ctes_raw_json.insert(cte.name.to_ascii_lowercase(), sub.col_is_raw_json);
             sub.sql
         };
         let col_list = if cte.columns.is_empty() {
@@ -577,7 +624,7 @@ pub fn lower_select_with_ctx(
 
     let prev_consumed = ctx.order_by_consumed_by_group_sets;
     ctx.order_by_consumed_by_group_sets = false;
-    let (body_sql, columns, top_spec_opt, scope_for_order) =
+    let (body_sql, columns, top_spec_opt, scope_for_order, col_is_raw_json) =
         lower_set_expr(&stmt.body, ctx, &stmt.order_by)?;
     let ob_consumed = ctx.order_by_consumed_by_group_sets;
     ctx.order_by_consumed_by_group_sets = prev_consumed;
@@ -716,6 +763,7 @@ pub fn lower_select_with_ctx(
             param_origins: Vec::new(),
             has_volatile_sysvar: false,
             columns,
+            col_is_raw_json,
         });
     }
 
@@ -752,11 +800,12 @@ pub fn lower_select_with_ctx(
         param_origins: Vec::new(),
         has_volatile_sysvar: false,
         columns,
+        col_is_raw_json,
     })
 }
 
 type TopSpec = (String, bool, bool);
-type LowerSetResult = (String, Vec<ColumnMeta>, Option<TopSpec>, Vec<ScopeColumn>);
+type LowerSetResult = (String, Vec<ColumnMeta>, Option<TopSpec>, Vec<ScopeColumn>, Vec<bool>);
 
 fn lower_set_expr(
     set_expr: &SetExpr,
@@ -784,7 +833,13 @@ fn lower_set_expr(
                     computed_sql: None,
                 })
                 .collect();
-            Ok((format!("SELECT * FROM ({})", sub.sql), sub.columns, None, scope))
+            Ok((
+                format!("SELECT * FROM ({})", sub.sql),
+                sub.columns,
+                None,
+                scope,
+                sub.col_is_raw_json,
+            ))
         }
         SetExpr::SetOp {
             op,
@@ -792,8 +847,13 @@ fn lower_set_expr(
             left,
             right,
         } => {
-            let (lsql, mut lcols, _, lscope) = lower_set_expr(left, ctx, &[])?;
-            let (rsql, rcols, _, _) = lower_set_expr(right, ctx, &[])?;
+            let (lsql, mut lcols, _, lscope, lraw) = lower_set_expr(left, ctx, &[])?;
+            let (rsql, rcols, _, _, rraw) = lower_set_expr(right, ctx, &[])?;
+            let out_raw: Vec<bool> = lraw
+                .into_iter()
+                .zip(rraw)
+                .map(|(l, r)| l && r)
+                .collect();
             for (lc, rc) in lcols.iter_mut().zip(rcols.iter()) {
                 lc.sql_type = crate::expr::widen_branch_type(lc.sql_type.clone(), &rc.sql_type);
                 lc.nullable |= rc.nullable;
@@ -848,7 +908,7 @@ fn lower_set_expr(
                     }
                 })
                 .collect();
-            Ok((format!("{lsql} {kw} {rsql}"), lcols, None, out_scope))
+            Ok((format!("{lsql} {kw} {rsql}"), lcols, None, out_scope, out_raw))
         }
     }
 }
@@ -950,6 +1010,7 @@ fn lower_query_spec(
         let mut union_sqls = Vec::with_capacity(sets.len());
         let mut first_cols = Vec::new();
         let mut first_scope = Vec::new();
+        let mut first_raw = Vec::new();
         for (idx, active_set) in sets.iter().enumerate() {
             let prev_gs = ctx.active_grouping_set.replace(active_set.clone());
             let mut sub_q = q.clone();
@@ -978,11 +1039,12 @@ fn lower_query_spec(
                     alias: Some(hname.clone()),
                 });
             }
-            let (s_sql, s_cols, _, _s_scope) = lower_single_query_spec(&sub_q, ctx, &[])?;
+            let (s_sql, s_cols, _, _s_scope, s_raw) = lower_single_query_spec(&sub_q, ctx, &[])?;
             ctx.active_grouping_set = prev_gs;
             let visible_len = s_cols.len().saturating_sub(hidden_ob_aliases.len());
             if idx == 0 {
                 first_cols = s_cols[..visible_len].to_vec();
+                first_raw = s_raw.into_iter().take(visible_len).collect();
                 first_scope = first_cols
                     .iter()
                     .enumerate()
@@ -1073,6 +1135,7 @@ fn lower_query_spec(
                 first_cols,
                 None,
                 first_scope,
+                first_raw.clone(),
             ));
         }
         return Ok((
@@ -1080,6 +1143,7 @@ fn lower_query_spec(
             first_cols,
             None,
             first_scope,
+            first_raw,
         ));
     }
     lower_single_query_spec(q, ctx, outer_order_by)
@@ -1206,6 +1270,7 @@ fn lower_single_query_spec(
     let mut from_parts = Vec::new();
     let mut scope = Vec::new();
     let aliases_start = ctx.table_aliases.len();
+    let saved_cur_raw = std::mem::take(&mut ctx.cur_raw_json_cols);
 
     let query_outer = ctx.outer_scope.clone();
     for tref in &q.from {
@@ -1259,6 +1324,7 @@ fn lower_single_query_spec(
 
     let mut proj_sqls = Vec::new();
     let mut out_cols = Vec::new();
+    let mut out_raw_json = Vec::new();
     let mut anon_counter = 0usize;
 
     for item in &q.projection {
@@ -1280,6 +1346,7 @@ fn lower_single_query_spec(
                     );
                     proj_sqls.push(format!("{ref_sql} AS {}", sqlite_ident(&col.display_name)));
                     let cm = find_col_crypto(col.qualifier.as_deref(), &col.physical_name);
+                    out_raw_json.push(ctx.lookup_raw_json_col(col.qualifier.as_deref(), &col.display_name));
                     out_cols.push(ColumnMeta {
                         name: col.display_name.clone(),
                         sql_type: col.sql_type.clone(),
@@ -1313,6 +1380,7 @@ fn lower_single_query_spec(
                     );
                     proj_sqls.push(format!("{ref_sql} AS {}", sqlite_ident(&col.display_name)));
                     let cm = find_col_crypto(col.qualifier.as_deref(), &col.physical_name);
+                    out_raw_json.push(ctx.lookup_raw_json_col(col.qualifier.as_deref(), &col.display_name));
                     out_cols.push(ColumnMeta {
                         name: col.display_name.clone(),
                         sql_type: col.sql_type.clone(),
@@ -1323,7 +1391,10 @@ fn lower_single_query_spec(
                 }
             }
             SelectItem::Expr { expr, alias } => {
+                ctx.last_subquery_is_raw_json = false;
                 let mut be = lower_expr(expr, ctx, &expr_scope)?;
+                let is_raw = expr_is_raw_json_in_ctx(expr, ctx);
+                out_raw_json.push(is_raw);
                 let cm = match expr {
                     Expr::Ident(id) => {
                         be.sql = apply_ddm_if_needed(be.sql, &local_aliases, None, id, ctx);
@@ -1360,7 +1431,8 @@ fn lower_single_query_spec(
                     }
                 };
                 if col_name.is_empty() {
-                    proj_sqls.push(be.sql.clone());
+                    let sql_alias = format!("column_{}", out_cols.len() + 1);
+                    proj_sqls.push(format!("{} AS {}", be.sql, sqlite_ident(&sql_alias)));
                 } else {
                     proj_sqls.push(format!("{} AS {}", be.sql, sqlite_ident(&col_name)));
                 }
@@ -1498,9 +1570,10 @@ fn lower_single_query_spec(
         }
     }
 
+    ctx.cur_raw_json_cols = saved_cur_raw;
     ctx.window_defs = saved_windows;
     ctx.table_aliases.truncate(aliases_start);
-    Ok((sql, out_cols, top_spec, order_scope))
+    Ok((sql, out_cols, top_spec, order_scope, out_raw_json))
 }
 
 pub(crate) fn lower_for_xml_scalar(
@@ -1588,13 +1661,42 @@ pub(crate) fn lower_for_xml_scalar(
     })
 }
 
+pub fn expr_is_raw_json_in_ctx(e: &Expr, ctx: &BindContext<'_>) -> bool {
+    match e {
+        Expr::FunctionCall { name, .. } => matches!(
+            name.table_name().to_ascii_uppercase().as_str(),
+            "JSON_QUERY" | "JSON_MODIFY" | "JSON_OBJECT" | "JSON_ARRAY"
+        ),
+        Expr::Subquery(sel) => {
+            sel.for_json
+                .as_ref()
+                .is_some_and(|fj| !fj.without_array_wrapper)
+                || ctx.last_subquery_is_raw_json
+        }
+        Expr::Ident(id) => ctx.lookup_raw_json_col(None, id),
+        Expr::CompoundIdent(parts) if !parts.is_empty() => {
+            let cname = parts[parts.len() - 1].as_str();
+            let qual = if parts.len() >= 2 {
+                Some(parts[parts.len() - 2].as_str())
+            } else {
+                None
+            };
+            ctx.lookup_raw_json_col(qual, cname)
+        }
+        _ => false,
+    }
+}
+
 pub fn expr_is_raw_json(e: &Expr) -> bool {
     match e {
         Expr::FunctionCall { name, .. } => matches!(
             name.table_name().to_ascii_uppercase().as_str(),
             "JSON_QUERY" | "JSON_MODIFY" | "JSON_OBJECT" | "JSON_ARRAY"
         ),
-        Expr::Subquery(sel) => sel.for_json.is_some(),
+        Expr::Subquery(sel) => sel
+            .for_json
+            .as_ref()
+            .is_some_and(|fj| !fj.without_array_wrapper),
         _ => false,
     }
 }
@@ -1634,7 +1736,7 @@ pub(crate) fn lower_for_json_scalar(
             "Column expressions and data sources without names or aliases cannot be formatted as JSON text using FOR JSON clause. Add alias to the unnamed column or table.",
         ));
     }
-    let json_flags = select_json_col_flags(sq);
+    let json_flags = &sub.col_is_raw_json;
     let json_esc = |s: &str| {
         let mut out = String::with_capacity(s.len() + 2);
         out.push('"');
@@ -1725,6 +1827,7 @@ pub(crate) fn lower_for_xml_path_scalar(
     let mut from_parts = Vec::new();
     let mut scope = Vec::new();
     let aliases_start = ctx.table_aliases.len();
+    let saved_cur_raw = std::mem::take(&mut ctx.cur_raw_json_cols);
     for tref in &q.from {
         let (part_sql, part_scope) = lower_table_ref(tref, ctx, outer_scope)?;
         from_parts.push(part_sql);
@@ -1770,6 +1873,7 @@ pub(crate) fn lower_for_xml_path_scalar(
         sql.push_str(&format!(" WHERE {}", where_parts.join(" AND ")));
     }
     sql.push(')');
+    ctx.cur_raw_json_cols = saved_cur_raw;
     ctx.table_aliases.truncate(aliases_start);
     Ok(crate::expr::BoundExpr {
         sql,
@@ -1991,6 +2095,11 @@ fn lower_apply_derived(
             .first()
             .cloned()
             .unwrap_or_else(|| "JSON_F52E2B61-18A1-11d1-B105-00805F49916B".into());
+        ctx.record_raw_json_cols(
+            alias,
+            std::slice::from_ref(&cname),
+            &[!fj.without_array_wrapper],
+        );
         let inner_sql = format!("SELECT ({}) AS {}", bx.sql, sqlite_ident(&cname));
         return Ok(wrap_inner_subquery_apply(
             &inner_sql,
@@ -2013,6 +2122,13 @@ fn lower_apply_derived(
             (src_col, c.sql_type.clone(), c.nullable)
         })
         .collect();
+    let dst_names: Vec<String> = sub
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(i, c)| columns.get(i).cloned().unwrap_or_else(|| c.name.clone()))
+        .collect();
+    ctx.record_raw_json_cols(alias, &dst_names, &sub.col_is_raw_json);
     let (sql, mut scope) = wrap_inner_subquery_apply(&sub.sql, &cols, alias, ctx);
     for (sc, dst) in scope.iter_mut().zip(columns.iter()) {
         sc.display_name = dst.clone();
@@ -2385,7 +2501,7 @@ fn lower_table_factor(
                     let qual = alias
                         .clone()
                         .unwrap_or_else(|| name.table_name().to_string());
-                    let scope = cte_cols
+                    let scope: Vec<ScopeColumn> = cte_cols
                         .iter()
                         .map(|c| ScopeColumn {
                             qualifier: Some(qual.clone()),
@@ -2397,6 +2513,11 @@ fn lower_table_factor(
                             computed_sql: None,
                         })
                         .collect();
+                    if let Some(cte_raw) = ctx.ctes_raw_json.get(&key).cloned() {
+                        let cte_names: Vec<String> =
+                            scope.iter().map(|c| c.display_name.clone()).collect();
+                        ctx.record_raw_json_cols(&qual, &cte_names, &cte_raw);
+                    }
                     let sql = format!("{} AS {}", sqlite_ident(name.table_name()), sqlite_ident(&qual));
                     return Ok((sql, scope));
                 }
@@ -2545,6 +2666,13 @@ fn lower_table_factor(
                     ctx.force_column_aliases = prev_force;
                     let sub = sub_res?;
                     let qual = alias.clone().unwrap_or_else(|| tbl.to_string());
+                    let view_col_names: Vec<String> = sub
+                        .columns
+                        .iter()
+                        .enumerate()
+                        .map(|(i, c)| cv.columns.get(i).cloned().unwrap_or_else(|| c.name.clone()))
+                        .collect();
+                    ctx.record_raw_json_cols(&qual, &view_col_names, &sub.col_is_raw_json);
                     let scope = sub
                         .columns
                         .iter()
@@ -2601,6 +2729,11 @@ fn lower_table_factor(
                     .first()
                     .cloned()
                     .unwrap_or_else(|| "JSON_F52E2B61-18A1-11d1-B105-00805F49916B".into());
+                ctx.record_raw_json_cols(
+                    alias,
+                    std::slice::from_ref(&cname),
+                    &[!fj.without_array_wrapper],
+                );
                 let sql = format!(
                     "(SELECT ({}) AS {}) AS {}",
                     bx.sql,
@@ -2624,6 +2757,13 @@ fn lower_table_factor(
             ctx.force_column_aliases = prev_force;
             let sub = sub_res?;
             if !columns.is_empty() {
+                let dst_names: Vec<String> = sub
+                    .columns
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| columns.get(i).cloned().unwrap_or_else(|| c.name.clone()))
+                    .collect();
+                ctx.record_raw_json_cols(alias, &dst_names, &sub.col_is_raw_json);
                 let mut proj_parts = Vec::with_capacity(sub.columns.len());
                 let mut scope = Vec::with_capacity(sub.columns.len());
                 for (i, c) in sub.columns.iter().enumerate() {
@@ -2651,6 +2791,8 @@ fn lower_table_factor(
                 );
                 Ok((sql, scope))
             } else {
+                let col_names: Vec<String> = sub.columns.iter().map(|c| c.name.clone()).collect();
+                ctx.record_raw_json_cols(alias, &col_names, &sub.col_is_raw_json);
                 let scope = sub
                     .columns
                     .iter()

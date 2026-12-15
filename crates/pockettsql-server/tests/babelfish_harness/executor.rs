@@ -216,7 +216,10 @@ fn split_go_batches(input: &str, is_mix: bool) -> Vec<MixOrSqlItem> {
         let low = trimmed.to_ascii_lowercase();
 
         if !in_string && !in_double_quote && !in_bracket && block_comment_depth == 0 {
-            if trimmed == "#" || trimmed.starts_with("# ") {
+            if trimmed == "#"
+                || trimmed.starts_with("# ")
+                || (cur.trim().is_empty() && raw_line.starts_with('#'))
+            {
                 continue;
             }
             if is_mix && (low.starts_with("-- tsql") || low.starts_with("--tsql")) {

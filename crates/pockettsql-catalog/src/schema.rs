@@ -1924,11 +1924,21 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
                COALESCE((SELECT d.database_id FROM __sys_databases_cache d WHERE d.name = tsql_db_name() LIMIT 1), 1) AS database_id,
                1 AS is_user_process;
 
+        DROP VIEW IF EXISTS __view_sys_sysdatabases;
+        CREATE VIEW __view_sys_sysdatabases AS
+        SELECT name, database_id AS dbid, X'01' AS sid, 0 AS mode, 0 AS status,
+               0 AS status2, create_date AS crdate, '1900-01-01 00:00:00.000' AS reserved,
+               0 AS category, compatibility_level AS cmptlevel, '' AS filename, 957 AS version
+        FROM __sys_databases_cache;
+
         DROP VIEW IF EXISTS __view_sys_dm_exec_connections;
         CREATE VIEW __view_sys_dm_exec_connections AS
-        SELECT tsql_spid() AS session_id, tsql_spid() AS connection_id, 'TCP' AS net_transport, 'TDS' AS protocol_type,
+        SELECT tsql_spid() AS session_id, tsql_spid() AS connection_id, 'TCP' AS net_transport, 'TSQL' AS protocol_type,
+               1946157060 AS protocol_version, 4 AS endpoint_id, 'FALSE' AS encrypt_option, 'SQL' AS auth_scheme,
+               0 AS node_affinity, 0 AS num_reads, 0 AS num_writes, CURRENT_TIMESTAMP AS connect_time,
                '127.0.0.1' AS client_net_address, 0 AS client_tcp_port,
-               '127.0.0.1' AS local_net_address, 1434 AS local_tcp_port;
+               '127.0.0.1' AS local_net_address, 1434 AS local_tcp_port,
+               NULL AS most_recent_sql_handle;
 
         DROP VIEW IF EXISTS __view_sys_dm_exec_requests;
         CREATE VIEW __view_sys_dm_exec_requests AS
@@ -4487,7 +4497,7 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
                 sys_col(9, "is_not_trusted", SqlType::Bit, false),
             ],
         )),
-        ("SYS", "DATABASES") | ("SYS", "SYSDATABASES") | ("DBO", "SYSDATABASES") => Some((
+        ("SYS", "DATABASES") => Some((
             "__view_sys_databases",
             vec![
                 sys_col(1, "name", SqlType::NVarChar(Some(128)), false),
@@ -5189,6 +5199,23 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
                 sys_col(32, "is_user_process", SqlType::Bit, false),
             ],
         )),
+        ("SYS", "SYSDATABASES") | ("DBO", "SYSDATABASES") => Some((
+            "__view_sys_sysdatabases",
+            vec![
+                sys_col(1, "name", SqlType::NVarChar(Some(128)), false),
+                sys_col(2, "dbid", SqlType::SmallInt, true),
+                sys_col(3, "sid", SqlType::VarBinary(Some(85)), true),
+                sys_col(4, "mode", SqlType::SmallInt, true),
+                sys_col(5, "status", SqlType::Int, true),
+                sys_col(6, "status2", SqlType::Int, true),
+                sys_col(7, "crdate", SqlType::DateTime, false),
+                sys_col(8, "reserved", SqlType::DateTime, false),
+                sys_col(9, "category", SqlType::Int, true),
+                sys_col(10, "cmptlevel", SqlType::TinyInt, false),
+                sys_col(11, "filename", SqlType::NVarChar(Some(260)), true),
+                sys_col(12, "version", SqlType::SmallInt, true),
+            ],
+        )),
         ("SYS", "DM_EXEC_CONNECTIONS") => Some((
             "__view_sys_dm_exec_connections",
             vec![
@@ -5196,10 +5223,19 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
                 sys_col(2, "connection_id", SqlType::Int, true),
                 sys_col(3, "net_transport", SqlType::NVarChar(Some(40)), false),
                 sys_col(4, "protocol_type", SqlType::NVarChar(Some(40)), true),
-                sys_col(5, "client_net_address", SqlType::VarChar(Some(48)), true),
-                sys_col(6, "client_tcp_port", SqlType::Int, true),
-                sys_col(7, "local_net_address", SqlType::VarChar(Some(48)), true),
-                sys_col(8, "local_tcp_port", SqlType::Int, true),
+                sys_col(5, "protocol_version", SqlType::Int, true),
+                sys_col(6, "endpoint_id", SqlType::Int, true),
+                sys_col(7, "encrypt_option", SqlType::NVarChar(Some(40)), false),
+                sys_col(8, "auth_scheme", SqlType::NVarChar(Some(40)), false),
+                sys_col(9, "node_affinity", SqlType::SmallInt, false),
+                sys_col(10, "num_reads", SqlType::Int, true),
+                sys_col(11, "num_writes", SqlType::Int, true),
+                sys_col(12, "connect_time", SqlType::DateTime, false),
+                sys_col(13, "client_net_address", SqlType::VarChar(Some(48)), true),
+                sys_col(14, "client_tcp_port", SqlType::Int, true),
+                sys_col(15, "local_net_address", SqlType::VarChar(Some(48)), true),
+                sys_col(16, "local_tcp_port", SqlType::Int, true),
+                sys_col(17, "most_recent_sql_handle", SqlType::VarBinary(Some(64)), true),
             ],
         )),
         ("SYS", "DM_EXEC_REQUESTS") => Some((

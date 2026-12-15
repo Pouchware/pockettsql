@@ -100,9 +100,10 @@ enum RawToken {
     #[regex(r"0[xX]", lex_hex)]
     Hex,
 
-    #[regex(r"[0-9]+\.[0-9]+([eE][+-]?[0-9]+)?")]
-    #[regex(r"[0-9]+[eE][+-]?[0-9]+")]
-    #[regex(r"\.[0-9]+([eE][+-]?[0-9]+)?")]
+    #[regex(r"[0-9]+\.[0-9]+([eE][+-]?[0-9]*)?")]
+    #[regex(r"[0-9]+\.[eE][+-]?[0-9]*")]
+    #[regex(r"[0-9]+[eE][+-]?[0-9]*")]
+    #[regex(r"\.[0-9]+([eE][+-]?[0-9]*)?")]
     Float,
 
     #[regex(r"[0-9]+")]
@@ -312,7 +313,13 @@ pub fn tokenize_with_options(input: &str, quoted_identifier: bool) -> Result<Vec
                     let bytes = decode_hex(hex, line)?;
                     TokenKind::HexLit(bytes)
                 }
-                RawToken::Float => TokenKind::FloatLit(slice.to_string()),
+                RawToken::Float => {
+                    let mut s = slice.replace(".e", ".0e").replace(".E", ".0E");
+                    if s.ends_with(['e', 'E', '+', '-']) {
+                        s.push('0');
+                    }
+                    TokenKind::FloatLit(s)
+                }
                 RawToken::Int => TokenKind::IntLit(slice.to_string()),
                 RawToken::Ident => TokenKind::Ident(slice.to_string()),
                 RawToken::ColonColon => TokenKind::ColonColon,

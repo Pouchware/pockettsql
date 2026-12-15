@@ -55,6 +55,14 @@ pub struct SessionRuntimeInfo {
     pub eventdata_xml: Option<String>,
     pub open_symmetric_keys: HashMap<[u8; 16], [u8; 32]>,
     pub current_user_name: String,
+    pub isolation_level: i32,
+    pub lock_timeout_ms: i64,
+    pub deadlock_priority: i8,
+    pub row_count: i64,
+    pub prev_error: i32,
+    pub ansi_null_dflt_on: bool,
+    pub ansi_defaults: bool,
+    pub language: String,
 }
 
 #[derive(Debug, Clone)]
@@ -122,6 +130,14 @@ impl Default for SessionRuntimeInfo {
             eventdata_xml: None,
             open_symmetric_keys: HashMap::new(),
             current_user_name: "dbo".into(),
+            isolation_level: 2,
+            lock_timeout_ms: -1,
+            deadlock_priority: 0,
+            row_count: 0,
+            prev_error: 0,
+            ansi_null_dflt_on: true,
+            ansi_defaults: false,
+            language: "us_english".into(),
         }
     }
 }
@@ -1487,6 +1503,32 @@ pub fn register_sqlite_extensions(
     let rt_spid = Arc::clone(&runtime);
     conn.create_scalar_function("tsql_spid", 0, FunctionFlags::SQLITE_UTF8, move |_ctx| {
         Ok(rt_spid.read().spid as i64)
+    })?;
+    let rt_sess_prop = Arc::clone(&runtime);
+    conn.create_scalar_function("tsql_session_prop", 1, FunctionFlags::SQLITE_UTF8, move |ctx| {
+        let key = value_ref_to_string(ctx.get_raw(0)).trim().to_ascii_lowercase();
+        let rt = rt_sess_prop.read();
+        let val = match key.as_str() {
+            "language" => Value::Text(rt.language.clone()),
+            "date_format" => Value::Text(rt.dateformat.clone()),
+            "date_first" => Value::Integer(rt.datefirst as i64),
+            "text_size" => Value::Integer(rt.textsize),
+            "quoted_identifier" => Value::Integer(i64::from(rt.quoted_identifier)),
+            "arithabort" => Value::Integer(i64::from(rt.arithabort)),
+            "ansi_null_dflt_on" => Value::Integer(i64::from(rt.ansi_null_dflt_on)),
+            "ansi_defaults" => Value::Integer(i64::from(rt.ansi_defaults)),
+            "ansi_warnings" => Value::Integer(i64::from(rt.ansi_warnings)),
+            "ansi_padding" => Value::Integer(i64::from(rt.ansi_padding)),
+            "ansi_nulls" => Value::Integer(i64::from(rt.ansi_nulls)),
+            "concat_null_yields_null" => Value::Integer(i64::from(rt.concat_null_yields_null)),
+            "transaction_isolation_level" => Value::Integer(rt.isolation_level as i64),
+            "lock_timeout" => Value::Integer(rt.lock_timeout_ms),
+            "deadlock_priority" => Value::Integer(rt.deadlock_priority as i64),
+            "row_count" => Value::Integer(rt.row_count),
+            "prev_error" => Value::Integer(rt.prev_error as i64),
+            _ => Value::Null,
+        };
+        Ok(val)
     })?;
     let rt_sc = Arc::clone(&runtime);
     conn.create_scalar_function("tsql_session_context", 1, FunctionFlags::SQLITE_UTF8, move |ctx| {
@@ -4545,17 +4587,30 @@ fn convert_value_with_style_fmt(
             }
             _ => Err("TSQL_ERR_245_16_1:Conversion failed when converting value to data type bit.".into()),
         },
-        "DECIMAL" | "NUMERIC" | "MONEY" => {
-            if base == "MONEY"
-                && let ValueRef::Text(t) = val
-                && std::str::from_utf8(t).unwrap_or("").trim().is_empty()
-            {
-                return Ok(Value::Text("0.0000".into()));
-            }
-            let base_lower = if base == "MONEY" { "money" } else { "numeric" };
-            let d = value_ref_to_decimal(val).map_err(|_| {
-                format!("TSQL_ERR_8114_16_5:Error converting data type nvarchar to {base_lower}.")
-            })?;
+        "DECIMAL" | "NUMERIC" | "MONEY" | "SMALLMONEY" => {
+            let is_sm = base == "SMALLMONEY";
+            let is_money_kind = base == "MONEY" || is_sm;
+            let base_lower = if is_sm {
+                "smallmoney"
+            } else if base == "MONEY" {
+                "money"
+            } else {
+                "numeric"
+            };
+            let d = if is_money_kind && matches!(val, ValueRef::Text(_)) {
+                let s = value_ref_to_string(val);
+                SqlDecimal::parse_money(&s, is_sm).map_err(|e| {
+                    if e.number == 8115 {
+                        format!("TSQL_ERR_8115_16_8:{}", e.message)
+                    } else {
+                        format!("TSQL_ERR_8114_16_5:Error converting data type nvarchar to {base_lower}.")
+                    }
+                })?
+            } else {
+                value_ref_to_decimal(val).map_err(|_| {
+                    format!("TSQL_ERR_8114_16_5:Error converting data type nvarchar to {base_lower}.")
+                })?
+            };
             let target_prec = if base == "MONEY" {
                 Some(19u8)
             } else if base == "SMALLMONEY" {
@@ -4567,7 +4622,7 @@ fn convert_value_with_style_fmt(
                     .and_then(|rest| rest.trim_end_matches(')').split(',').next())
                     .and_then(|s| s.trim().parse::<u8>().ok())
             };
-            let target_scale = if base == "MONEY" || base == "SMALLMONEY" {
+            let target_scale = if is_money_kind {
                 Some(4u8)
             } else {
                 upper
@@ -6827,6 +6882,36 @@ fn register_batch3_udfs(conn: &Connection) -> rusqlite::Result<()> {
             1,
             "Subquery returned more than 1 value. This is not permitted when the subquery follows =, !=, <, <= , >, >= or when the subquery is used as an expression.",
         ))
+    })?;
+    conn.create_scalar_function("tsql_bin_cmp", 2, det, |ctx| {
+        let a = ctx.get_raw(0);
+        let b = ctx.get_raw(1);
+        if matches!(a, ValueRef::Null) || matches!(b, ValueRef::Null) {
+            return Ok(Value::Null);
+        }
+        let ab: &[u8] = match a {
+            ValueRef::Blob(bytes) => bytes,
+            ValueRef::Text(bytes) => bytes,
+            _ => return Ok(Value::Integer(0)),
+        };
+        let bb: &[u8] = match b {
+            ValueRef::Blob(bytes) => bytes,
+            ValueRef::Text(bytes) => bytes,
+            _ => return Ok(Value::Integer(0)),
+        };
+        fn trim_zero(s: &[u8]) -> &[u8] {
+            let mut end = s.len();
+            while end > 0 && s[end - 1] == 0 {
+                end -= 1;
+            }
+            &s[..end]
+        }
+        let ord = trim_zero(ab).cmp(trim_zero(bb));
+        Ok(Value::Integer(match ord {
+            std::cmp::Ordering::Less => -1,
+            std::cmp::Ordering::Equal => 0,
+            std::cmp::Ordering::Greater => 1,
+        }))
     })?;
 
     Ok(())

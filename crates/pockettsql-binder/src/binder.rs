@@ -601,10 +601,56 @@ pub fn lower_select_with_ctx(
                             obs.push(format!("{} {dir}", idx + 1));
                             continue;
                         }
+                    } else if matches!(stmt.body, SetExpr::SetOp { .. })
+                        && let Expr::CompoundIdent(parts) = &o.expr
+                        && let Some(col_name) = parts.last()
+                    {
+                        let qual_opt = if parts.len() >= 2 {
+                            Some(parts[parts.len() - 2].as_str())
+                        } else {
+                            None
+                        };
+                        let found_idx = if let Some(q) = qual_opt {
+                            scope_for_order.iter().position(|sc| {
+                                sc.qualifier
+                                    .as_deref()
+                                    .is_some_and(|sq| sq.eq_ignore_ascii_case(q))
+                                    && sc.display_name.eq_ignore_ascii_case(col_name)
+                            })
+                        } else {
+                            None
+                        }
+                        .or_else(|| {
+                            let mut matches = columns
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, c)| c.name.eq_ignore_ascii_case(col_name));
+                            matches.next().map(|(i, _)| i)
+                        });
+                        if let Some(idx) = found_idx {
+                            obs.push(format!("{} {dir}", idx + 1));
+                            continue;
+                        }
                     }
                     return Err(err);
                 }
             };
+            if matches!(stmt.body, SetExpr::SetOp { .. })
+                && let Expr::CompoundIdent(parts) = &o.expr
+                && let Some(col_name) = parts.last()
+                && parts.len() >= 2
+            {
+                let q = parts[parts.len() - 2].as_str();
+                if let Some(idx) = scope_for_order.iter().position(|sc| {
+                    sc.qualifier
+                        .as_deref()
+                        .is_some_and(|sq| sq.eq_ignore_ascii_case(q))
+                        && sc.display_name.eq_ignore_ascii_case(col_name)
+                }) {
+                    obs.push(format!("{} {dir}", idx + 1));
+                    continue;
+                }
+            }
             let coll = if matches!(be.sql_type, SqlType::DateTimeOffset(_)) {
                 " COLLATE DateTimeOffset_UTC"
             } else if matches!(be.sql_type, SqlType::HierarchyId) {
@@ -731,7 +777,7 @@ fn lower_set_expr(
             left,
             right,
         } => {
-            let (lsql, mut lcols, _, _lscope) = lower_set_expr(left, ctx, &[])?;
+            let (lsql, mut lcols, _, lscope) = lower_set_expr(left, ctx, &[])?;
             let (rsql, rcols, _, _) = lower_set_expr(right, ctx, &[])?;
             for (lc, rc) in lcols.iter_mut().zip(rcols.iter()) {
                 lc.sql_type = crate::expr::widen_branch_type(lc.sql_type.clone(), &rc.sql_type);
@@ -743,16 +789,48 @@ fn lower_set_expr(
                 (SetOp::Intersect, _) => "INTERSECT",
                 (SetOp::Except, _) => "EXCEPT",
             };
+            let mut used = vec![false; lscope.len()];
+            let mut name_counts: HashMap<String, usize> = HashMap::new();
+            for c in &lcols {
+                if !c.name.is_empty() {
+                    *name_counts.entry(c.name.to_ascii_lowercase()).or_insert(0) += 1;
+                }
+            }
             let out_scope: Vec<ScopeColumn> = lcols
                 .iter()
-                .map(|c| ScopeColumn {
-                    qualifier: None,
-                    display_name: c.name.clone(),
-                    physical_name: c.name.clone(),
-                    sql_type: c.sql_type.clone(),
-                    nullable: c.nullable,
-                    is_identity: c.is_identity,
-                    computed_sql: None,
+                .map(|c| {
+                    let matched_qual = lscope.iter().enumerate().find_map(|(si, sc)| {
+                        if !used[si]
+                            && sc.qualifier.is_some()
+                            && (sc.display_name.eq_ignore_ascii_case(&c.name)
+                                || sc.physical_name.eq_ignore_ascii_case(&c.name))
+                        {
+                            used[si] = true;
+                            sc.qualifier.clone()
+                        } else {
+                            None
+                        }
+                    });
+                    let computed_sql = if !c.name.is_empty()
+                        && name_counts
+                            .get(&c.name.to_ascii_lowercase())
+                            .copied()
+                            .unwrap_or(0)
+                            == 1
+                    {
+                        Some(format!("__setop.{}", sqlite_ident(&c.name)))
+                    } else {
+                        None
+                    };
+                    ScopeColumn {
+                        qualifier: matched_qual,
+                        display_name: c.name.clone(),
+                        physical_name: c.name.clone(),
+                        sql_type: c.sql_type.clone(),
+                        nullable: c.nullable,
+                        is_identity: c.is_identity,
+                        computed_sql,
+                    }
                 })
                 .collect();
             Ok((format!("{lsql} {kw} {rsql}"), lcols, None, out_scope))
@@ -1087,7 +1165,12 @@ fn collect_rls_predicates(
                     } else {
                         Expr::Ident(pol.predicate_arg_col.clone())
                     };
-                    subst.insert(first_param.name.to_ascii_lowercase(), arg_expr);
+                    let cast_arg = Expr::Cast {
+                        expr: Box::new(arg_expr),
+                        sql_type: first_param.sql_type.clone(),
+                        is_try: false,
+                    };
+                    subst.insert(first_param.name.to_ascii_lowercase(), cast_arg);
                 }
                 let rewritten = subst_select(query, &subst);
                 let sub = lower_select_with_ctx(&rewritten, ctx)?;
@@ -1708,7 +1791,16 @@ fn lower_table_ref(
                                     .cloned()
                                     .or_else(|| p.default.clone())
                                     .unwrap_or(Expr::Null);
-                                subst.insert(p.name.to_ascii_lowercase(), arg_e);
+                                let bound_arg = if matches!(arg_e, Expr::Null) {
+                                    arg_e
+                                } else {
+                                    Expr::Cast {
+                                        expr: Box::new(arg_e),
+                                        sql_type: p.sql_type.clone(),
+                                        is_try: false,
+                                    }
+                                };
+                                subst.insert(p.name.to_ascii_lowercase(), bound_arg);
                             }
                             let rewritten = subst_select(query, &subst);
                             let qual = alias.clone().unwrap_or_else(|| tbl.to_string());
@@ -3261,7 +3353,16 @@ fn lower_table_factor(
                         let mut subst = HashMap::new();
                         for (i, p) in cf.params.iter().enumerate() {
                             let arg_e = args.get(i).cloned().or_else(|| p.default.clone()).unwrap_or(Expr::Null);
-                            subst.insert(p.name.to_ascii_lowercase(), arg_e);
+                            let bound_arg = if matches!(arg_e, Expr::Null) {
+                                arg_e
+                            } else {
+                                Expr::Cast {
+                                    expr: Box::new(arg_e),
+                                    sql_type: p.sql_type.clone(),
+                                    is_try: false,
+                                }
+                            };
+                            subst.insert(p.name.to_ascii_lowercase(), bound_arg);
                         }
                         let rewritten = subst_select(query, &subst);
                         let sub = lower_select_with_ctx(&rewritten, ctx)?;

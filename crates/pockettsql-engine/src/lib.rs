@@ -4279,4 +4279,111 @@ mod tests {
             241
         );
     }
+
+    #[test]
+    fn wave7_babelfish_tsql_compat() {
+        let inst = Instance::in_memory().unwrap();
+        let engine = Engine::new(inst);
+        let mut sess = engine.open_session("master", "sa").unwrap();
+
+        let first_rs = |outs: Vec<ExecOutput>| {
+            outs.into_iter()
+                .find_map(|o| match o {
+                    ExecOutput::ResultSet(r) => Some(r),
+                    _ => None,
+                })
+                .unwrap()
+        };
+
+        // 1. Money / SmallMoney currency symbols, commas, empty string, and bounds
+        let rs_m = first_rs(
+            sess.execute_batch(
+                "CREATE TABLE dbo.w7_money (a SMALLMONEY, b MONEY);
+                 INSERT INTO dbo.w7_money VALUES ('$10', '$10'), ('-$214,748.3648', '-$922,337,203,685,477.5808'), ('', '1,234.56');
+                 SELECT a, b FROM dbo.w7_money ORDER BY b;",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs_m.rows.len(), 3);
+        assert_eq!(rs_m.rows[0][0].to_display_string(), "-214748.3648");
+        assert_eq!(rs_m.rows[1][1].to_display_string(), "10.0000");
+        assert_eq!(rs_m.rows[2][0].to_display_string(), "0.0000");
+        assert_eq!(rs_m.rows[2][1].to_display_string(), "1234.5600");
+        assert_eq!(
+            sess.execute_batch("SELECT CAST('$922,337,203,685,477.5808' AS MONEY);")
+                .unwrap_err()
+                .number,
+            8115
+        );
+
+        // 2. Inline TVF parameter coercion & truncation
+        let rs_itvf = first_rs(
+            sess.execute_batch(
+                "CREATE FUNCTION dbo.w7_itvf (@arg1 VARCHAR) RETURNS TABLE AS RETURN (SELECT @arg1 AS a);
+                 GO
+                 SELECT * FROM dbo.w7_itvf('babel_1000_varchar');",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs_itvf.rows[0][0], SqlValue::String("b".into()));
+
+        // 3. Binary trailing zero padding equality
+        let rs_bin = first_rs(
+            sess.execute_batch("SELECT 'match' WHERE 0xAE = 0xAE00;")
+                .unwrap(),
+        );
+        assert_eq!(rs_bin.rows.len(), 1);
+        assert_eq!(rs_bin.rows[0][0], SqlValue::String("match".into()));
+
+        // 4. NOT FOR REPLICATION on triggers/constraints & CREATE DATABASE COLLATE
+        sess.execute_batch(
+            "CREATE TABLE dbo.w7_nfr (id INT IDENTITY(1,1) NOT FOR REPLICATION, x INT CHECK NOT FOR REPLICATION (x > 0));
+             GO
+             CREATE TRIGGER dbo.tr_w7_nfr ON dbo.w7_nfr AFTER INSERT NOT FOR REPLICATION AS BEGIN PRINT 'ok'; END;
+             GO
+             CREATE DATABASE w7_db_coll COLLATE SQL_Latin1_General_CP1_CI_AS;",
+        )
+        .unwrap();
+
+        // 5. Implicit EXEC vs invalid syntax
+        assert_eq!(
+            sess.execute_batch("glarg buh").unwrap_err().number,
+            2812
+        );
+        assert!(matches!(
+            sess.execute_batch("SELuCT * FROM dbo.w7_nfr").unwrap_err().number,
+            102 | 156
+        ));
+
+        // 6. UNION ... ORDER BY qualified alias u1.c1
+        let rs_u = first_rs(
+            sess.execute_batch(
+                "CREATE TABLE dbo.w7_u1 (c1 INT); CREATE TABLE dbo.w7_u2 (c1 INT);
+                 INSERT INTO dbo.w7_u1 VALUES (1), (2);
+                 INSERT INTO dbo.w7_u2 VALUES (2), (3);
+                 SELECT * FROM dbo.w7_u1 u1, dbo.w7_u2 u2 WHERE u1.c1 = u2.c1
+                 UNION
+                 SELECT u.c1, u.c1 FROM dbo.w7_u1 u
+                 ORDER BY u1.c1;",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs_u.rows.len(), 2);
+        assert_eq!(rs_u.rows[0][0], SqlValue::Int(1));
+        assert_eq!(rs_u.rows[1][0], SqlValue::Int(2));
+
+        // 7. sys.dm_exec_sessions extended columns + isolation level reflection
+        let rs_dm = first_rs(
+            sess.execute_batch(
+                "SET TRANSACTION ISOLATION LEVEL SNAPSHOT;
+                 SELECT language, date_format, date_first, quoted_identifier, transaction_isolation_level
+                 FROM sys.dm_exec_sessions WHERE session_id = @@SPID;",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs_dm.rows.len(), 1);
+        assert_eq!(rs_dm.rows[0][0], SqlValue::String("us_english".into()));
+        assert_eq!(rs_dm.rows[0][1], SqlValue::String("mdy".into()));
+        assert_eq!(rs_dm.rows[0][4], SqlValue::SmallInt(5));
+    }
 }

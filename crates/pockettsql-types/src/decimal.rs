@@ -85,6 +85,83 @@ impl SqlDecimal {
         Ok(Self { unscaled, scale })
     }
 
+    pub fn parse_money(input: &str, is_smallmoney: bool) -> Result<Self, SqlError> {
+        let s = input.trim();
+        if s.is_empty() {
+            return Ok(Self::zero(4));
+        }
+        let mut saw_sign = false;
+        let mut saw_currency = false;
+        let mut cleaned = String::with_capacity(s.len());
+        let mut saw_digit = false;
+
+        for ch in s.chars() {
+            if !saw_digit && ch.is_whitespace() {
+                continue;
+            }
+            if !saw_digit && !saw_sign && (ch == '-' || ch == '+') {
+                saw_sign = true;
+                cleaned.push(ch);
+                continue;
+            }
+            if !saw_digit
+                && !saw_currency
+                && matches!(ch, '$' | '€' | '£' | '¥' | '¢' | '¤')
+            {
+                saw_currency = true;
+                continue;
+            }
+            if ch == ',' {
+                continue;
+            }
+            if ch.is_ascii_digit() {
+                saw_digit = true;
+            }
+            cleaned.push(ch);
+        }
+
+        if !saw_digit {
+            return Err(SqlError::new(
+                293,
+                16,
+                0,
+                "Cannot convert a char value to money. The char value has incorrect syntax.",
+            ));
+        }
+
+        let parsed = Self::parse(&cleaned).map_err(|e| {
+            if e.number == 8115 {
+                e
+            } else {
+                SqlError::new(
+                    293,
+                    16,
+                    0,
+                    "Cannot convert a char value to money. The char value has incorrect syntax.",
+                )
+            }
+        })?;
+        let d4 = parsed.rescale(4)?;
+        if is_smallmoney {
+            const SM_MIN: i128 = -2_147_483_648;
+            const SM_MAX: i128 = 2_147_483_647;
+            if d4.unscaled < SM_MIN || d4.unscaled > SM_MAX {
+                return Err(SqlError::arithmetic_overflow(
+                    "Arithmetic overflow error converting expression to data type smallmoney.",
+                ));
+            }
+        } else {
+            const M_MIN: i128 = -9_223_372_036_854_775_808;
+            const M_MAX: i128 = 9_223_372_036_854_775_807;
+            if d4.unscaled < M_MIN || d4.unscaled > M_MAX {
+                return Err(SqlError::arithmetic_overflow(
+                    "Arithmetic overflow error converting expression to data type money.",
+                ));
+            }
+        }
+        Ok(d4)
+    }
+
     pub fn rescale(self, target_scale: u8) -> Result<Self, SqlError> {
         if target_scale > Self::MAX_PRECISION {
             return Err(SqlError::arithmetic_overflow("Decimal scale exceeds 38"));

@@ -4974,4 +4974,146 @@ mod tests {
             207
         );
     }
+
+    #[test]
+    fn wave13_babelfish_tsql_compat() {
+        let inst = Instance::in_memory().unwrap();
+        let engine = Engine::new(inst);
+        let mut sess = engine.open_session("master", "sa").unwrap();
+        let first_rs = |out: Vec<ExecOutput>| {
+            out.into_iter()
+                .find_map(|o| match o {
+                    ExecOutput::ResultSet(r) => Some(r),
+                    _ => None,
+                })
+                .unwrap()
+        };
+
+        // 1. Parse/compile errors do NOT honor SET XACT_ABORT ON (transaction stays open)
+        sess.execute_batch(
+            "CREATE TABLE dbo.w13_t (c1 INT);
+             SET XACT_ABORT ON;
+             BEGIN TRAN;",
+        )
+        .unwrap();
+        assert_eq!(
+            sess.execute_batch(
+                "CREATE TRIGGER dbo.w13_tr ON dbo.w13_t FOR UPDATE, UPDATE AS SELECT 1;",
+            )
+            .unwrap_err()
+            .number,
+            1034
+        );
+        let rs_tc = first_rs(sess.execute_batch("SELECT @@TRANCOUNT;").unwrap());
+        assert_eq!(rs_tc.rows[0][0], SqlValue::Int(1));
+        sess.execute_batch("ROLLBACK TRAN; SET XACT_ABORT OFF;").unwrap();
+
+        // 2. master/msdb default ALLOW_SNAPSHOT_ISOLATION = ON; user DB defaults OFF (Msg 3952)
+        sess.execute_batch(
+            "SET TRANSACTION ISOLATION LEVEL SNAPSHOT;
+             BEGIN TRAN;
+             SELECT 1 AS ok;
+             COMMIT TRAN;",
+        )
+        .unwrap();
+        sess.execute_batch(
+            "CREATE DATABASE w13_userdb CONTAINMENT = NONE ON PRIMARY (NAME = 'X') LOG ON (NAME = 'Y') WITH DB_CHAINING OFF;",
+        )
+        .unwrap();
+        let mut user_sess = engine.open_session("w13_userdb", "sa").unwrap();
+        user_sess
+            .execute_batch("SET TRANSACTION ISOLATION LEVEL SNAPSHOT;")
+            .unwrap();
+        assert_eq!(
+            user_sess.execute_batch("BEGIN TRAN;").unwrap_err().number,
+            3952
+        );
+        user_sess
+            .execute_batch(
+                "ALTER DATABASE w13_userdb SET ALLOW_SNAPSHOT_ISOLATION ON;
+                 BEGIN TRAN; SELECT 1 AS ok; COMMIT TRAN;",
+            )
+            .unwrap();
+
+        // 3. ALTER TABLE ... ALTER COLUMN existing-row range checks (Msg 517 / Msg 220)
+        sess.execute_batch(
+            "CREATE TABLE dbo.w13_dt (a DATE);
+             INSERT INTO dbo.w13_dt VALUES ('2000-12-13'), ('0001-01-01'), (NULL);",
+        )
+        .unwrap();
+        assert_eq!(
+            sess.execute_batch("ALTER TABLE dbo.w13_dt ALTER COLUMN a DATETIME;")
+                .unwrap_err()
+                .number,
+            517
+        );
+        sess.execute_batch(
+            "CREATE TABLE dbo.w13_nums (v INT);
+             INSERT INTO dbo.w13_nums VALUES (10), (1000);",
+        )
+        .unwrap();
+        assert_eq!(
+            sess.execute_batch("ALTER TABLE dbo.w13_nums ALTER COLUMN v TINYINT;")
+                .unwrap_err()
+                .number,
+            220
+        );
+
+        // 4. Flexible SQL Server datetime formats & 2049 2-digit year cutoff
+        let rs_dt = first_rs(
+            sess.execute_batch(
+                "SELECT CAST('' AS DATETIME),
+                        CAST('3-2-4' AS DATETIME),
+                        CAST('3   -  12 -   2024' AS DATETIME),
+                        CAST('3.12.24 2:30PM' AS DATETIME),
+                        CAST('01/01/50' AS DATE),
+                        CAST('01/01/49' AS DATE),
+                        CAST('Apr12, 24 14:30' AS DATETIME);",
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            rs_dt.rows[0][0].to_display_string(),
+            "1900-01-01 00:00:00"
+        );
+        assert_eq!(
+            rs_dt.rows[0][1].to_display_string(),
+            "2004-03-02 00:00:00"
+        );
+        assert_eq!(
+            rs_dt.rows[0][2].to_display_string(),
+            "2024-03-12 00:00:00"
+        );
+        assert_eq!(
+            rs_dt.rows[0][3].to_display_string(),
+            "2024-03-12 14:30:00"
+        );
+        assert_eq!(rs_dt.rows[0][4].to_display_string(), "1950-01-01");
+        assert_eq!(rs_dt.rows[0][5].to_display_string(), "2049-01-01");
+        assert_eq!(
+            rs_dt.rows[0][6].to_display_string(),
+            "2024-04-12 14:30:00"
+        );
+
+        // 5. DML OUTPUT expressions & subquery DELETE target + multi-table UPDATE JOIN target
+        let rs_out = first_rs(
+            sess.execute_batch(
+                "CREATE TABLE dbo.w13_o1 (num INT, word VARCHAR(20));
+                 CREATE TABLE dbo.w13_o2 (num INT);
+                 INSERT INTO dbo.w13_o1 OUTPUT inserted.num + 2 VALUES (1, 'one'), (2, 'two');",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs_out.rows[0][0], SqlValue::Int(3));
+        assert_eq!(rs_out.rows[1][0], SqlValue::Int(4));
+        sess.execute_batch(
+            "DELETE dbo.w13_o1
+             OUTPUT deleted.num INTO dbo.w13_o2
+             FROM (SELECT TOP (1) * FROM dbo.w13_o1 ORDER BY num ASC) AS x
+             WHERE dbo.w13_o1.num = x.num;",
+        )
+        .unwrap();
+        let rs_o2 = first_rs(sess.execute_batch("SELECT num FROM dbo.w13_o2;").unwrap());
+        assert_eq!(rs_o2.rows, vec![vec![SqlValue::Int(1)]]);
+    }
 }

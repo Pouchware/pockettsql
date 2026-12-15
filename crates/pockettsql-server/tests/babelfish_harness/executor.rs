@@ -1304,7 +1304,8 @@ fn parse_txt_param(
     let val_str = fields[2].trim();
 
     let (mut sql_type, mut type_decl) = parse_txt_sql_type(type_str);
-    if fields.len() >= 4
+    if ctx.suite_origin.eq_ignore_ascii_case("dotnet")
+        && fields.len() >= 4
         && (type_str.eq_ignore_ascii_case("datetime2")
             || type_str.eq_ignore_ascii_case("time")
             || type_str.eq_ignore_ascii_case("datetimeoffset"))

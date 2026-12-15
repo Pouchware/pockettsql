@@ -1,7 +1,7 @@
-use chrono::Utc;
+use chrono::{Datelike, Utc};
 use pockettsql_catalog::{
-    TableMeta, ensure_schema, find_table, physical_table_name, record_check_constraint,
-    set_temporal_enabled, upsert_temporal_meta,
+    TableMeta, ensure_schema, find_table, parse_datetime_any, physical_table_name,
+    record_check_constraint, set_temporal_enabled, upsert_temporal_meta,
 };
 use pockettsql_parser::{
     AlterTableAction, AlterTableStmt, ColumnDef, CreateIndexStmt, CreateTableStmt, Expr,
@@ -1350,6 +1350,7 @@ pub fn execute_alter_table(conn: &Connection, stmt: &AlterTableStmt) -> Result<(
                         return Err(SqlError::cannot_insert_null(&col.name, table));
                     }
                 }
+                validate_alter_column_existing_rows(conn, &meta.physical_name, &existing.name, &eff_ty)?;
                 let (prec, scale) = ddl_prec_scale(&eff_ty);
                 let is_nullable = match eff_nullable {
                     Some(b) => b,
@@ -2406,4 +2407,90 @@ fn rebuild_sqlite_table(
     let _ = conn.execute_batch("PRAGMA legacy_alter_table = OFF;");
     res?;
     Ok(true)
+}
+
+/// Validate existing non-null column values before changing a column's type in `ALTER TABLE ... ALTER COLUMN`.
+fn validate_alter_column_existing_rows(
+    conn: &Connection,
+    physical_table: &str,
+    col_name: &str,
+    target_ty: &SqlType,
+) -> Result<(), SqlError> {
+    let range: Option<(i64, i64, &'static str)> = match target_ty {
+        SqlType::TinyInt => Some((0, 255, "tinyint")),
+        SqlType::SmallInt => Some((i16::MIN as i64, i16::MAX as i64, "smallint")),
+        SqlType::Int => Some((i32::MIN as i64, i32::MAX as i64, "int")),
+        _ => None,
+    };
+    let is_dt_check = matches!(target_ty, SqlType::DateTime);
+    if range.is_none() && !is_dt_check {
+        return Ok(());
+    }
+
+    let sql = format!(
+        "SELECT {} FROM {} WHERE {} IS NOT NULL",
+        sqlite_ident(col_name),
+        sqlite_ident(physical_table),
+        sqlite_ident(col_name),
+    );
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| SqlError::internal(e.to_string()))?;
+    let mut rows = stmt
+        .query([])
+        .map_err(|e| SqlError::internal(e.to_string()))?;
+
+    while let Some(row) = rows.next().map_err(|e| SqlError::internal(e.to_string()))? {
+        let v = row
+            .get_ref(0)
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        if let Some((lo, hi, tname)) = range {
+            let num_opt: Option<i128> = match v {
+                rusqlite::types::ValueRef::Integer(i) => Some(i as i128),
+                rusqlite::types::ValueRef::Real(f) => {
+                    if f.is_finite() {
+                        Some(f.trunc() as i128)
+                    } else {
+                        None
+                    }
+                }
+                rusqlite::types::ValueRef::Text(b) => {
+                    let s = std::str::from_utf8(b).unwrap_or("").trim();
+                    s.parse::<i128>().ok().or_else(|| {
+                        s.parse::<f64>()
+                            .ok()
+                            .filter(|f| f.is_finite())
+                            .map(|f| f.trunc() as i128)
+                    })
+                }
+                _ => None,
+            };
+            if let Some(n) = num_opt
+                && (n < lo as i128 || n > hi as i128)
+            {
+                return Err(SqlError::new(
+                    220,
+                    16,
+                    1,
+                    format!("Arithmetic overflow error for data type {tname}."),
+                ));
+            }
+        } else if is_dt_check
+            && let rusqlite::types::ValueRef::Text(b) = v
+        {
+            let s = std::str::from_utf8(b).unwrap_or("").trim();
+            if let Some(dt) = parse_datetime_any(s) {
+                let y = dt.year();
+                if !(1753..=9999).contains(&y) {
+                    return Err(SqlError::new(
+                        517,
+                        16,
+                        1,
+                        "Adding a value to a 'datetime' column caused an overflow.",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }

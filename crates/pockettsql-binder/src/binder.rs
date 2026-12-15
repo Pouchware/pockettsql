@@ -15,7 +15,7 @@ use crate::lower::sqlite_table_ref;
 use pockettsql_types::{ColumnCryptoMeta, ColumnMeta, SqlError, SqlType, SqlValue};
 use rusqlite::Connection;
 
-use crate::expr::{BoundExpr, lower_correlated_subquery, lower_expr, normalize_literal_for_column};
+use crate::expr::{lower_correlated_subquery, lower_expr, normalize_literal_for_column};
 use crate::lower::sqlite_ident;
 use crate::subst::subst_select;
 
@@ -3882,7 +3882,7 @@ pub fn bind_insert_with_identity(
             };
             output_into = Some((into_phys, target_col_names));
         }
-        let (ret_sql, ret_cols) = lower_output_clause(out, &cols, &mut ctx)?;
+        let (ret_sql, ret_cols) = lower_output_clause(out, &cols, DmlOutputKind::Insert, Some(stmt.table.table_name()), &mut ctx)?;
         sql.push_str(&format!(" RETURNING {ret_sql}"));
         ret_cols
     } else {
@@ -4118,7 +4118,7 @@ pub fn bind_update(
                 };
                 output_into = Some((into_phys, target_col_names));
             }
-            let (ret_sql, ret_cols) = lower_output_clause(out, &base_meta.columns, &mut ctx)?;
+            let (ret_sql, ret_cols) = lower_output_clause(out, &base_meta.columns, DmlOutputKind::Update, Some(&cte_qual), &mut ctx)?;
             sql.push_str(&format!(" RETURNING {ret_sql}"));
             ret_cols
         } else {
@@ -4258,7 +4258,7 @@ pub fn bind_update(
             }
         }
 
-        let rls_conds = collect_rls_predicates(&[(Some(target_qual), target_meta)], &scope, &mut ctx)?;
+        let rls_conds = collect_rls_predicates(&[(Some(target_qual.clone()), target_meta)], &scope, &mut ctx)?;
 
         let mut sql = format!("{cte_prefix}UPDATE {phys} SET {}", sets.join(", "));
         let rc = ctx.vars.rowcount_limit();
@@ -4308,7 +4308,7 @@ pub fn bind_update(
                 };
                 output_into = Some((into_phys, target_col_names));
             }
-            let (ret_sql, ret_cols) = lower_output_clause(out, &cols, &mut ctx)?;
+            let (ret_sql, ret_cols) = lower_output_clause(out, &cols, DmlOutputKind::Update, Some(&target_qual), &mut ctx)?;
             sql.push_str(&format!(" RETURNING {ret_sql}"));
             ret_cols
         } else {
@@ -4423,7 +4423,7 @@ pub fn bind_update(
             };
             output_into = Some((into_phys, target_col_names));
         }
-        let (ret_sql, ret_cols) = lower_output_clause(out, &target_cols, &mut ctx)?;
+        let (ret_sql, ret_cols) = lower_output_clause(out, &target_cols, DmlOutputKind::Update, Some(&target_qual), &mut ctx)?;
         sql.push_str(&format!(" RETURNING {ret_sql}"));
         ret_cols
     } else {
@@ -4513,7 +4513,7 @@ pub fn bind_delete(
                 };
                 output_into = Some((into_phys, target_col_names));
             }
-            let (ret_sql, ret_cols) = lower_output_clause(out, &base_meta.columns, &mut ctx)?;
+            let (ret_sql, ret_cols) = lower_output_clause(out, &base_meta.columns, DmlOutputKind::Delete, Some(&cte_qual), &mut ctx)?;
             sql.push_str(&format!(" RETURNING {ret_sql}"));
             ret_cols
         } else {
@@ -4603,7 +4603,7 @@ pub fn bind_delete(
             })
             .collect();
 
-        let rls_conds = collect_rls_predicates(&[(Some(target_qual), target_meta)], &scope, &mut ctx)?;
+        let rls_conds = collect_rls_predicates(&[(Some(target_qual.clone()), target_meta)], &scope, &mut ctx)?;
         let mut sql = format!("{cte_prefix}DELETE FROM {phys}");
         let rc = ctx.vars.rowcount_limit();
         if stmt.top.is_some() || rc > 0 {
@@ -4652,7 +4652,7 @@ pub fn bind_delete(
                 };
                 output_into = Some((into_phys, target_col_names));
             }
-            let (ret_sql, ret_cols) = lower_output_clause(out, &cols, &mut ctx)?;
+            let (ret_sql, ret_cols) = lower_output_clause(out, &cols, DmlOutputKind::Delete, Some(&target_qual), &mut ctx)?;
             sql.push_str(&format!(" RETURNING {ret_sql}"));
             ret_cols
         } else {
@@ -4682,6 +4682,24 @@ pub fn bind_delete(
         let (fs, sc) = lower_table_ref(tref, &mut ctx, &[])?;
         from_sqls.push(fs);
         scope.extend(sc);
+    }
+    if !scope.iter().any(|sc| {
+        sc.qualifier
+            .as_deref()
+            .is_some_and(|q| q.eq_ignore_ascii_case(&target_qual))
+    }) {
+        from_sqls.push(format!("{target_phys} AS {}", sqlite_ident(&target_qual)));
+        for c in &target_cols {
+            scope.push(ScopeColumn {
+                qualifier: Some(target_qual.clone()),
+                display_name: c.name.clone(),
+                physical_name: c.name.clone(),
+                sql_type: c.sql_type.clone(),
+                nullable: c.nullable,
+                is_identity: c.is_identity,
+                computed_sql: None,
+            });
+        }
     }
     let local_rls_aliases: Vec<(Option<String>, TableMeta)> = ctx.table_aliases[aliases_start..]
         .iter()
@@ -4727,7 +4745,7 @@ pub fn bind_delete(
             };
             output_into = Some((into_phys, target_col_names));
         }
-        let (ret_sql, ret_cols) = lower_output_clause(out, &target_cols, &mut ctx)?;
+        let (ret_sql, ret_cols) = lower_output_clause(out, &target_cols, DmlOutputKind::Delete, Some(&target_qual), &mut ctx)?;
         sql.push_str(&format!(" RETURNING {ret_sql}"));
         ret_cols
     } else {
@@ -4822,9 +4840,37 @@ fn resolve_multi_table_target(
         }
 
         for j in &tref.joins {
-            let (rs, rsc) = lower_table_factor(&j.right, ctx, &scope)?;
-            scope.extend(rsc);
-            other_froms.push(rs);
+            let mut matched_join_target = false;
+            if found_target.is_none()
+                && let TableFactor::Table { name, alias, .. } = &j.right
+            {
+                let qual = alias.as_deref().unwrap_or(name.table_name());
+                if qual.eq_ignore_ascii_case(tgt_name)
+                    || name.table_name().eq_ignore_ascii_case(tgt_name)
+                {
+                    let (phys, cols, meta_opt) = ctx.resolve_table_or_view(name)?;
+                    let meta = meta_opt.ok_or_else(|| SqlError::invalid_object(&name.display()))?;
+                    ctx.table_aliases.push((qual.to_string(), meta));
+                    for c in &cols {
+                        scope.push(ScopeColumn {
+                            qualifier: Some(qual.to_string()),
+                            display_name: c.name.clone(),
+                            physical_name: c.name.clone(),
+                            sql_type: c.sql_type.clone(),
+                            nullable: c.nullable,
+                            is_identity: c.is_identity,
+                            computed_sql: None,
+                        });
+                    }
+                    found_target = Some((phys, cols, qual.to_string()));
+                    matched_join_target = true;
+                }
+            }
+            if !matched_join_target {
+                let (rs, rsc) = lower_table_factor(&j.right, ctx, &scope)?;
+                scope.extend(rsc);
+                other_froms.push(rs);
+            }
             if let Some(on) = &j.on {
                 let bon = lower_expr(on, ctx, &scope)?;
                 join_conds.push(bon.sql);
@@ -4854,38 +4900,62 @@ fn resolve_multi_table_target(
     Ok((phys, cols, qual, other_froms, join_conds, scope))
 }
 
+#[derive(Clone, Copy)]
+enum DmlOutputKind {
+    Insert,
+    Update,
+    Delete,
+}
+
 fn lower_output_clause(
     out: &OutputClause,
     table_cols: &[ColumnCatalogMeta],
+    kind: DmlOutputKind,
+    target_qual: Option<&str>,
     ctx: &mut BindContext<'_>,
 ) -> Result<(String, Vec<ColumnMeta>), SqlError> {
     let mut ret_parts = Vec::new();
     let mut out_cols = Vec::new();
-    let scope: Vec<ScopeColumn> = table_cols
-        .iter()
-        .flat_map(|c| {
-            vec![
-                ScopeColumn {
-                    qualifier: Some("INSERTED".into()),
-                    display_name: c.name.clone(),
-                    physical_name: c.name.clone(),
-                    sql_type: c.sql_type.clone(),
-                    nullable: c.nullable,
-                    is_identity: c.is_identity,
-                    computed_sql: None,
-                },
-                ScopeColumn {
-                    qualifier: Some("DELETED".into()),
-                    display_name: c.name.clone(),
-                    physical_name: c.name.clone(),
-                    sql_type: c.sql_type.clone(),
-                    nullable: c.nullable,
-                    is_identity: c.is_identity,
-                    computed_sql: None,
-                },
-            ]
-        })
-        .collect();
+    let mut scope: Vec<ScopeColumn> = Vec::with_capacity(table_cols.len() * 2);
+    for c in table_cols {
+        if matches!(kind, DmlOutputKind::Insert | DmlOutputKind::Update) {
+            scope.push(ScopeColumn {
+                qualifier: Some("INSERTED".into()),
+                display_name: c.name.clone(),
+                physical_name: c.name.clone(),
+                sql_type: c.sql_type.clone(),
+                nullable: c.nullable,
+                is_identity: c.is_identity,
+                computed_sql: Some(sqlite_ident(&c.name)),
+            });
+        }
+        if matches!(kind, DmlOutputKind::Delete | DmlOutputKind::Update) {
+            scope.push(ScopeColumn {
+                qualifier: Some("DELETED".into()),
+                display_name: c.name.clone(),
+                physical_name: c.name.clone(),
+                sql_type: c.sql_type.clone(),
+                nullable: c.nullable,
+                is_identity: c.is_identity,
+                computed_sql: Some(sqlite_ident(&c.name)),
+            });
+        }
+        if matches!(kind, DmlOutputKind::Delete)
+            && let Some(tq) = target_qual
+            && !tq.eq_ignore_ascii_case("DELETED")
+            && !tq.eq_ignore_ascii_case("INSERTED")
+        {
+            scope.push(ScopeColumn {
+                qualifier: Some(tq.to_string()),
+                display_name: c.name.clone(),
+                physical_name: c.name.clone(),
+                sql_type: c.sql_type.clone(),
+                nullable: c.nullable,
+                is_identity: c.is_identity,
+                computed_sql: Some(sqlite_ident(&c.name)),
+            });
+        }
+    }
 
     for item in &out.items {
         match item {
@@ -4901,61 +4971,7 @@ fn lower_output_clause(
                 }
             }
             SelectItem::Expr { expr, alias } => {
-                // Strip INSERTED./DELETED. for SQLite RETURNING
-                let mut col_scope = Vec::new();
-                for sc in &scope {
-                    col_scope.push(ScopeColumn {
-                        qualifier: sc.qualifier.clone(),
-                        display_name: sc.display_name.clone(),
-                        physical_name: sc.physical_name.clone(),
-                        sql_type: sc.sql_type.clone(),
-                        nullable: sc.nullable,
-                        is_identity: sc.is_identity,
-                        computed_sql: None,
-                    });
-                }
-                // Lower without qualifier prefix for SQLite RETURNING
-                let no_qual_scope: Vec<ScopeColumn> = table_cols
-                    .iter()
-                    .flat_map(|c| {
-                        vec![
-                            ScopeColumn {
-                                qualifier: Some("INSERTED".into()),
-                                display_name: c.name.clone(),
-                                physical_name: c.name.clone(),
-                                sql_type: c.sql_type.clone(),
-                                nullable: c.nullable,
-                                is_identity: c.is_identity,
-                                computed_sql: None,
-                            },
-                            ScopeColumn {
-                                qualifier: Some("DELETED".into()),
-                                display_name: c.name.clone(),
-                                physical_name: c.name.clone(),
-                                sql_type: c.sql_type.clone(),
-                                nullable: c.nullable,
-                                is_identity: c.is_identity,
-                                computed_sql: None,
-                            },
-                        ]
-                    })
-                    .collect();
-
-                let be = match expr {
-                    Expr::CompoundIdent(parts) if parts.len() == 2 => {
-                        let cname = &parts[1];
-                        let found = table_cols
-                            .iter()
-                            .find(|c| c.name.eq_ignore_ascii_case(cname))
-                            .ok_or_else(|| SqlError::invalid_column(cname))?;
-                        BoundExpr {
-                            sql: sqlite_ident(&found.name),
-                            sql_type: found.sql_type.clone(),
-                            nullable: found.nullable,
-                        }
-                    }
-                    _ => lower_expr(expr, ctx, &no_qual_scope)?,
-                };
+                let be = lower_expr(expr, ctx, &scope)?;
                 let cname = alias.clone().unwrap_or_else(|| match expr {
                     Expr::CompoundIdent(p) => p.last().cloned().unwrap_or_default(),
                     Expr::Ident(s) => s.clone(),

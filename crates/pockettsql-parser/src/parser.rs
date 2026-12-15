@@ -2974,11 +2974,62 @@ impl<'a> Parser<'a> {
                 });
             }
             let name = self.parse_identifier()?;
-            while self.eat_kw("COLLATE") {
-                let _ = self.parse_identifier()?;
-            }
-            if self.eat_kw("CONTAINMENT") && self.eat_tok(&TokenKind::Eq) {
-                let _ = self.parse_identifier()?;
+            loop {
+                if self.eat_kw("CONTAINMENT") {
+                    if self.eat_tok(&TokenKind::Eq) {
+                        let _ = self.parse_identifier()?;
+                    }
+                } else if self.eat_kw("COLLATE") {
+                    let _ = self.parse_identifier()?;
+                } else if self.eat_kw("ON") {
+                    let _ = self.eat_kw("PRIMARY");
+                    loop {
+                        if self.eat_kw("FILEGROUP") {
+                            let _ = self.parse_identifier()?;
+                            while self.eat_kw("CONTAINS") {
+                                let _ = self.parse_identifier()?;
+                            }
+                            let _ = self.eat_kw("DEFAULT");
+                        }
+                        if self.eat_tok(&TokenKind::LParen) {
+                            self.skip_paren_contents()?;
+                        }
+                        if !self.eat_tok(&TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                } else if self.eat_kw("LOG") {
+                    if self.eat_kw("ON") {
+                        loop {
+                            if self.eat_kw("FILEGROUP") {
+                                let _ = self.parse_identifier()?;
+                            }
+                            if self.eat_tok(&TokenKind::LParen) {
+                                self.skip_paren_contents()?;
+                            }
+                            if !self.eat_tok(&TokenKind::Comma) {
+                                break;
+                            }
+                        }
+                    }
+                } else if self.eat_kw("WITH") {
+                    loop {
+                        let _ = self.parse_identifier()?;
+                        if self.eat_tok(&TokenKind::Eq) {
+                            let _ = self.parse_ident_or_string()?;
+                        } else {
+                            let _ = self.eat_kw("ON") || self.eat_kw("OFF");
+                        }
+                        if self.eat_tok(&TokenKind::LParen) {
+                            self.skip_paren_contents()?;
+                        }
+                        if !self.eat_tok(&TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                } else {
+                    break;
+                }
             }
             return Ok(Stmt::CreateDatabase { name });
         }

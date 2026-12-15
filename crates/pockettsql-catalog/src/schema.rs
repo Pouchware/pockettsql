@@ -1042,22 +1042,30 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
 
         DROP VIEW IF EXISTS __view_sys_types;
         CREATE VIEW __view_sys_types AS
-        SELECT name, system_type_id, user_type_id, schema_id, max_length, precision, scale,
-               is_nullable, 0 AS is_user_defined, 0 AS is_table_type
+        SELECT name, system_type_id, user_type_id, schema_id, 1 AS principal_id,
+               max_length, precision, scale,
+               CASE WHEN system_type_id IN (175, 167, 239, 231, 35, 99) THEN 'SQL_Latin1_General_CP1_CI_AS' ELSE NULL END AS collation_name,
+               is_nullable, 0 AS is_user_defined, 0 AS is_assembly_type,
+               0 AS default_object_id, 0 AS rule_object_id, 0 AS is_table_type
         FROM (
             SELECT name, system_type_id, user_type_id, 4 AS schema_id, max_length, precision, scale, is_nullable
             FROM __sys_types
         )
         UNION ALL
         SELECT at.name AS name, at.system_type_id AS system_type_id, at.user_type_id AS user_type_id,
-               at.schema_id AS schema_id, at.max_length AS max_length, at.precision AS precision,
-               at.scale AS scale, at.is_nullable AS is_nullable,
-               1 AS is_user_defined, 0 AS is_table_type
+               at.schema_id AS schema_id, 1 AS principal_id,
+               at.max_length AS max_length, at.precision AS precision, at.scale AS scale,
+               CASE WHEN at.system_type_id IN (175, 167, 239, 231, 35, 99) THEN 'SQL_Latin1_General_CP1_CI_AS' ELSE NULL END AS collation_name,
+               at.is_nullable AS is_nullable, 1 AS is_user_defined, 0 AS is_assembly_type,
+               0 AS default_object_id, 0 AS rule_object_id, 0 AS is_table_type
         FROM __sys_alias_types at
         UNION ALL
         SELECT tt.name AS name, 243 AS system_type_id, tt.type_table_object_id AS user_type_id,
-               tt.schema_id AS schema_id, -1 AS max_length, 0 AS precision, 0 AS scale,
-               0 AS is_nullable, 1 AS is_user_defined, 1 AS is_table_type
+               tt.schema_id AS schema_id, 1 AS principal_id,
+               -1 AS max_length, 0 AS precision, 0 AS scale,
+               NULL AS collation_name,
+               0 AS is_nullable, 1 AS is_user_defined, 0 AS is_assembly_type,
+               0 AS default_object_id, 0 AS rule_object_id, 1 AS is_table_type
         FROM __sys_table_types tt;
 
         DROP VIEW IF EXISTS __view_sys_indexes;
@@ -1447,9 +1455,15 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
 
         DROP VIEW IF EXISTS __view_sys_configurations;
         CREATE VIEW __view_sys_configurations AS
-        SELECT 101 AS configuration_id, 'recovery interval (min)' AS name, 0 AS value, 0 AS value_in_use
+        SELECT 101 AS configuration_id, 'recovery interval (min)' AS name, 0 AS value,
+               0 AS minimum, 32767 AS maximum, 0 AS value_in_use,
+               'Maximum recovery interval in minutes' AS description,
+               1 AS is_dynamic, 1 AS is_advanced
         UNION ALL
-        SELECT 1543, 'max server memory (MB)', 2147483647, 2147483647;
+        SELECT 1543, 'max server memory (MB)', 2147483647,
+               128, 2147483647, 2147483647,
+               'Maximum size of server memory (MB)',
+               1, 1;
 
         DROP VIEW IF EXISTS __view_sys_filegroups;
         CREATE VIEW __view_sys_filegroups AS
@@ -2174,7 +2188,10 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
 
         DROP VIEW IF EXISTS __view_sys_system_sql_modules;
         CREATE VIEW __view_sys_system_sql_modules AS
-        SELECT object_id, definition, 1 AS uses_ansi_nulls, 1 AS uses_quoted_identifier
+        SELECT object_id, definition, 1 AS uses_ansi_nulls, 1 AS uses_quoted_identifier,
+               1 AS is_schema_bound, 1 AS uses_database_collation, 0 AS is_recompiled,
+               0 AS null_on_null_input, CAST(NULL AS INTEGER) AS execute_as_principal_id,
+               0 AS uses_native_compilation
         FROM __sys_modules
         WHERE object_id < 0;
 
@@ -2553,7 +2570,11 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
         CREATE VIEW __view_sys_assembly_types AS
         SELECT name, system_type_id, user_type_id, 4 AS schema_id, 1 AS principal_id,
                max_length, precision, scale, 'SQL_Latin1_General_CP1_CI_AS' AS collation_name,
-               is_nullable, 1 AS is_user_defined, 1 AS is_assembly_type
+               is_nullable, 1 AS is_user_defined, 1 AS is_assembly_type,
+               0 AS default_object_id, 0 AS rule_object_id, 0 AS assembly_id,
+               CAST(NULL AS TEXT) AS assembly_class, 0 AS is_binary_ordered,
+               0 AS is_fixed_length, CAST(NULL AS TEXT) AS prog_id,
+               CAST(NULL AS TEXT) AS assembly_qualified_name, 0 AS is_table_type
         FROM __sys_types WHERE 0 = 1;
 
         DROP VIEW IF EXISTS __view_sys_database_filestream_options;
@@ -4367,12 +4388,17 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
                 sys_col(2, "system_type_id", SqlType::TinyInt, false),
                 sys_col(3, "user_type_id", SqlType::Int, false),
                 sys_col(4, "schema_id", SqlType::Int, false),
-                sys_col(5, "max_length", SqlType::SmallInt, false),
-                sys_col(6, "precision", SqlType::TinyInt, false),
-                sys_col(7, "scale", SqlType::TinyInt, false),
-                sys_col(8, "is_nullable", SqlType::Bit, true),
-                sys_col(9, "is_user_defined", SqlType::Bit, false),
-                sys_col(10, "is_table_type", SqlType::Bit, false),
+                sys_col(5, "principal_id", SqlType::Int, true),
+                sys_col(6, "max_length", SqlType::SmallInt, false),
+                sys_col(7, "precision", SqlType::TinyInt, false),
+                sys_col(8, "scale", SqlType::TinyInt, false),
+                sys_col(9, "collation_name", SqlType::NVarChar(Some(128)), true),
+                sys_col(10, "is_nullable", SqlType::Bit, true),
+                sys_col(11, "is_user_defined", SqlType::Bit, false),
+                sys_col(12, "is_assembly_type", SqlType::Bit, false),
+                sys_col(13, "default_object_id", SqlType::Int, false),
+                sys_col(14, "rule_object_id", SqlType::Int, false),
+                sys_col(15, "is_table_type", SqlType::Bit, false),
             ],
         )),
         ("SYS", "INDEXES") => Some((
@@ -5265,8 +5291,13 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
             vec![
                 sys_col(1, "configuration_id", SqlType::Int, false),
                 sys_col(2, "name", SqlType::NVarChar(Some(128)), false),
-                sys_col(3, "value", SqlType::Int, false),
-                sys_col(4, "value_in_use", SqlType::Int, false),
+                sys_col(3, "value", SqlType::SqlVariant, true),
+                sys_col(4, "minimum", SqlType::SqlVariant, true),
+                sys_col(5, "maximum", SqlType::SqlVariant, true),
+                sys_col(6, "value_in_use", SqlType::SqlVariant, true),
+                sys_col(7, "description", SqlType::NVarChar(Some(255)), false),
+                sys_col(8, "is_dynamic", SqlType::Bit, false),
+                sys_col(9, "is_advanced", SqlType::Bit, false),
             ],
         )),
         ("SYS", "FILEGROUPS") => Some((
@@ -5688,6 +5719,12 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
                 sys_col(2, "definition", SqlType::NVarChar(None), true),
                 sys_col(3, "uses_ansi_nulls", SqlType::Bit, true),
                 sys_col(4, "uses_quoted_identifier", SqlType::Bit, true),
+                sys_col(5, "is_schema_bound", SqlType::Bit, true),
+                sys_col(6, "uses_database_collation", SqlType::Bit, true),
+                sys_col(7, "is_recompiled", SqlType::Bit, true),
+                sys_col(8, "null_on_null_input", SqlType::Bit, true),
+                sys_col(9, "execute_as_principal_id", SqlType::Int, true),
+                sys_col(10, "uses_native_compilation", SqlType::Bit, true),
             ],
         )),
         ("SYS", "XML_SCHEMA_COLLECTIONS") => Some((
@@ -6257,7 +6294,7 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
             "__view_sys_assembly_types",
             vec![
                 sys_col(1, "name", SqlType::NVarChar(Some(128)), false),
-                sys_col(2, "system_type_id", SqlType::Int, false),
+                sys_col(2, "system_type_id", SqlType::TinyInt, false),
                 sys_col(3, "user_type_id", SqlType::Int, false),
                 sys_col(4, "schema_id", SqlType::Int, false),
                 sys_col(5, "principal_id", SqlType::Int, true),
@@ -6265,9 +6302,18 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
                 sys_col(7, "precision", SqlType::TinyInt, false),
                 sys_col(8, "scale", SqlType::TinyInt, false),
                 sys_col(9, "collation_name", SqlType::NVarChar(Some(128)), true),
-                sys_col(10, "is_nullable", SqlType::Bit, false),
+                sys_col(10, "is_nullable", SqlType::Bit, true),
                 sys_col(11, "is_user_defined", SqlType::Bit, false),
                 sys_col(12, "is_assembly_type", SqlType::Bit, false),
+                sys_col(13, "default_object_id", SqlType::Int, false),
+                sys_col(14, "rule_object_id", SqlType::Int, false),
+                sys_col(15, "assembly_id", SqlType::Int, false),
+                sys_col(16, "assembly_class", SqlType::NVarChar(Some(128)), true),
+                sys_col(17, "is_binary_ordered", SqlType::Bit, true),
+                sys_col(18, "is_fixed_length", SqlType::Bit, true),
+                sys_col(19, "prog_id", SqlType::NVarChar(Some(40)), true),
+                sys_col(20, "assembly_qualified_name", SqlType::NVarChar(Some(4000)), true),
+                sys_col(21, "is_table_type", SqlType::Bit, false),
             ],
         )),
         ("SYS", "DATABASE_FILESTREAM_OPTIONS") => Some((

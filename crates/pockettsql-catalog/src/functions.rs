@@ -2849,6 +2849,51 @@ pub fn register_sqlite_extensions(
             let r = rt_dt.read();
             (r.datefirst, r.dateformat.clone())
         };
+        let is_time_only = if let ValueRef::Text(b) = v {
+            let s = std::str::from_utf8(b).unwrap_or("").trim();
+            s.contains(':') && !s.contains('-') && !s.contains('/') && parse_tsql_time_flex(s).is_some()
+        } else {
+            false
+        };
+        if is_time_only {
+            let s = value_ref_to_string(v);
+            let t = parse_tsql_time_flex(&s).unwrap();
+            let trunc_t = match part.as_str() {
+                "hour" | "hh" => NaiveTime::from_hms_opt(t.hour(), 0, 0).unwrap(),
+                "minute" | "mi" | "n" => NaiveTime::from_hms_opt(t.hour(), t.minute(), 0).unwrap(),
+                "second" | "ss" | "s" => NaiveTime::from_hms_opt(t.hour(), t.minute(), t.second()).unwrap(),
+                "millisecond" | "ms" => NaiveTime::from_hms_nano_opt(
+                    t.hour(),
+                    t.minute(),
+                    t.second(),
+                    (t.nanosecond() / 1_000_000) * 1_000_000,
+                )
+                .unwrap_or(t),
+                "microsecond" | "mcs" => NaiveTime::from_hms_nano_opt(
+                    t.hour(),
+                    t.minute(),
+                    t.second(),
+                    (t.nanosecond() / 1_000) * 1_000,
+                )
+                .unwrap_or(t),
+                _ => {
+                    return Err(tsql_udf_err(
+                        9810,
+                        16,
+                        1,
+                        format!("The datepart {part} is not supported by date function datetrunc for data type time."),
+                    ));
+                }
+            };
+            let formatted = if matches!(part.as_str(), "microsecond" | "mcs") {
+                trunc_t.format("%H:%M:%S%.6f").to_string()
+            } else if matches!(part.as_str(), "millisecond" | "ms") {
+                trunc_t.format("%H:%M:%S%.3f").to_string()
+            } else {
+                trunc_t.format("%H:%M:%S").to_string()
+            };
+            return Ok(Value::Text(formatted));
+        }
         let Some((dt, _, _, date_only)) = parse_datetime_val_fmt(v, &dfmt) else {
             let s = value_ref_to_string(v);
             return Err(rusqlite::Error::UserFunctionError(format!("Invalid date '{s}'").into()));
@@ -3111,10 +3156,19 @@ pub fn register_sqlite_extensions(
         Ok(Value::Text(name.into()))
     })?;
 
-    conn.create_scalar_function("tsql_json_modify", 3, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    conn.create_scalar_function("tsql_json_modify", -1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+        if ctx.len() < 3 || ctx.len() > 4 {
+            return Err(tsql_udf_err(
+                174,
+                15,
+                1,
+                "The json_modify function requires 3 arguments.",
+            ));
+        }
         if matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
             return Ok(Value::Null);
         }
+        let is_raw = ctx.len() >= 4 && ctx.get::<i64>(3).unwrap_or(0) != 0;
         let json_str = value_ref_to_string(ctx.get_raw(0));
         let path_raw = value_ref_to_string(ctx.get_raw(1));
         let new_val = match ctx.get_raw(2) {
@@ -3127,7 +3181,7 @@ pub fn register_sqlite_extensions(
             ),
             ValueRef::Text(t) => {
                 let s = std::str::from_utf8(t).unwrap_or("");
-                if (s.starts_with('{') && s.ends_with('}')) || (s.starts_with('[') && s.ends_with(']')) {
+                if is_raw && ((s.starts_with('{') && s.ends_with('}')) || (s.starts_with('[') && s.ends_with(']'))) {
                     serde_json::from_str::<serde_json::Value>(s)
                         .ok()
                         .or_else(|| Some(serde_json::Value::String(s.to_string())))
@@ -4369,6 +4423,11 @@ fn apply_json_modify(
             if append_mode {
                 if let serde_json::Value::Array(arr) = root {
                     arr.push(v);
+                } else if strict_mode {
+                    return Err(
+                        "TSQL_ERR_13610_16_1:Array cannot be found in the specified JSON path."
+                            .into(),
+                    );
                 }
             } else {
                 *root = v;
@@ -4420,25 +4479,92 @@ fn apply_json_modify(
     for seg in &segs[..segs.len() - 1] {
         cur = match seg {
             Seg::Key(k) => match cur {
-                serde_json::Value::Object(map) => map.get_mut(k).ok_or_else(|| "Path missing in JSON_MODIFY".to_string())?,
-                _ => return Ok(()),
+                serde_json::Value::Object(map) => match map.get_mut(k) {
+                    Some(v) => v,
+                    None => {
+                        if strict_mode {
+                            return Err("TSQL_ERR_13608_16_1:Property cannot be found on the specified JSON path.".into());
+                        }
+                        return Ok(());
+                    }
+                },
+                _ => {
+                    if strict_mode {
+                        return Err("TSQL_ERR_13608_16_1:Property cannot be found on the specified JSON path.".into());
+                    }
+                    return Ok(());
+                }
             },
             Seg::Idx(i) => match cur {
-                serde_json::Value::Array(arr) => arr.get_mut(*i).ok_or_else(|| "Index missing in JSON_MODIFY".to_string())?,
-                _ => return Ok(()),
+                serde_json::Value::Array(arr) => match arr.get_mut(*i) {
+                    Some(v) => v,
+                    None => {
+                        if strict_mode {
+                            return Err("TSQL_ERR_13608_16_1:Property cannot be found on the specified JSON path.".into());
+                        }
+                        return Ok(());
+                    }
+                },
+                _ => {
+                    if strict_mode {
+                        return Err("TSQL_ERR_13608_16_1:Property cannot be found on the specified JSON path.".into());
+                    }
+                    return Ok(());
+                }
             },
         };
     }
 
     let last = segs.last().unwrap();
     if append_mode {
-        if let Some(v) = new_val {
-            let target = match last {
-                Seg::Key(k) => cur.as_object_mut().and_then(|m| m.get_mut(k)),
-                Seg::Idx(i) => cur.as_array_mut().and_then(|a| a.get_mut(*i)),
-            };
-            if let Some(serde_json::Value::Array(arr)) = target {
-                arr.push(v);
+        match last {
+            Seg::Key(k) => {
+                let Some(map) = cur.as_object_mut() else {
+                    if strict_mode {
+                        return Err("TSQL_ERR_13610_16_1:Array cannot be found in the specified JSON path.".into());
+                    }
+                    return Ok(());
+                };
+                match map.get_mut(k) {
+                    Some(serde_json::Value::Array(arr)) => {
+                        if let Some(v) = new_val {
+                            arr.push(v);
+                        }
+                    }
+                    Some(_) => {
+                        if strict_mode {
+                            return Err("TSQL_ERR_13610_16_1:Array cannot be found in the specified JSON path.".into());
+                        }
+                    }
+                    None => {
+                        if strict_mode {
+                            return Err("TSQL_ERR_13610_16_1:Array cannot be found in the specified JSON path.".into());
+                        }
+                        if let Some(v) = new_val {
+                            map.insert(k.clone(), serde_json::Value::Array(vec![v]));
+                        }
+                    }
+                }
+            }
+            Seg::Idx(i) => {
+                let Some(arr) = cur.as_array_mut() else {
+                    if strict_mode {
+                        return Err("TSQL_ERR_13610_16_1:Array cannot be found in the specified JSON path.".into());
+                    }
+                    return Ok(());
+                };
+                match arr.get_mut(*i) {
+                    Some(serde_json::Value::Array(inner)) => {
+                        if let Some(v) = new_val {
+                            inner.push(v);
+                        }
+                    }
+                    _ => {
+                        if strict_mode {
+                            return Err("TSQL_ERR_13610_16_1:Array cannot be found in the specified JSON path.".into());
+                        }
+                    }
+                }
             }
         }
         return Ok(());
@@ -4447,6 +4573,9 @@ fn apply_json_modify(
     match last {
         Seg::Key(k) => {
             let Some(map) = cur.as_object_mut() else {
+                if strict_mode {
+                    return Err("TSQL_ERR_13608_16_1:Property cannot be found on the specified JSON path.".into());
+                }
                 return Ok(());
             };
             match new_val {
@@ -4455,7 +4584,7 @@ fn apply_json_modify(
                         if map.contains_key(k) {
                             map.insert(k.clone(), serde_json::Value::Null);
                         } else {
-                            return Err(format!("Strict path '{path_raw}' not found"));
+                            return Err("TSQL_ERR_13608_16_1:Property cannot be found on the specified JSON path.".into());
                         }
                     } else {
                         map.remove(k);
@@ -4463,7 +4592,7 @@ fn apply_json_modify(
                 }
                 Some(v) => {
                     if strict_mode && !map.contains_key(k) {
-                        return Err(format!("Strict path '{path_raw}' not found"));
+                        return Err("TSQL_ERR_13608_16_1:Property cannot be found on the specified JSON path.".into());
                     }
                     map.insert(k.clone(), v);
                 }
@@ -4471,12 +4600,15 @@ fn apply_json_modify(
         }
         Seg::Idx(i) => {
             let Some(arr) = cur.as_array_mut() else {
+                if strict_mode {
+                    return Err("TSQL_ERR_13608_16_1:Property cannot be found on the specified JSON path.".into());
+                }
                 return Ok(());
             };
             if *i < arr.len() {
                 arr[*i] = new_val.unwrap_or(serde_json::Value::Null);
             } else if strict_mode {
-                return Err(format!("Strict index '{path_raw}' out of bounds"));
+                return Err("TSQL_ERR_13608_16_1:Property cannot be found on the specified JSON path.".into());
             }
         }
     }

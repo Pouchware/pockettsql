@@ -1203,7 +1203,18 @@ fn lower_function_call(
             _ => "tsql_datepart",
         };
         let ty = match fn_upper.as_str() {
-            "DATEADD" | "DATETRUNC" => {
+            "DATETRUNC" => match arg_types.last() {
+                Some(
+                    dt_ty @ (SqlType::Date
+                    | SqlType::Time(_)
+                    | SqlType::SmallDateTime
+                    | SqlType::DateTime
+                    | SqlType::DateTime2(_)
+                    | SqlType::DateTimeOffset(_)),
+                ) => dt_ty.clone(),
+                _ => SqlType::DateTime2(3),
+            },
+            "DATEADD" => {
                 if matches!(arg_types.last(), Some(SqlType::Date)) {
                     SqlType::Date
                 } else {
@@ -2437,11 +2448,29 @@ fn lower_function_call(
             sql_type: SqlType::Int,
             nullable: false,
         },
-        "JSON_MODIFY" => BoundExpr {
-            sql: format!("tsql_json_modify({})", arg_sqls.join(", ")),
-            sql_type: SqlType::NVarChar(None),
-            nullable: true,
-        },
+        "JSON_MODIFY" => {
+            let is_raw = matches!(
+                args.get(2),
+                Some(pockettsql_parser::FunctionArg::Expr(Expr::FunctionCall { name, .. }))
+                    if name.table_name().eq_ignore_ascii_case("JSON_QUERY")
+            );
+            let sql = if arg_sqls.len() == 3 {
+                format!(
+                    "tsql_json_modify({}, {}, {}, {})",
+                    arg_sqls[0],
+                    arg_sqls[1],
+                    arg_sqls[2],
+                    if is_raw { 1 } else { 0 }
+                )
+            } else {
+                format!("tsql_json_modify({})", arg_sqls.join(", "))
+            };
+            BoundExpr {
+                sql,
+                sql_type: SqlType::NVarChar(None),
+                nullable: true,
+            }
+        }
         "TYPE_NAME" if !arg_sqls.is_empty() => BoundExpr {
             sql: format!("tsql_type_name({})", arg_sqls[0]),
             sql_type: SqlType::NVarChar(Some(128)),

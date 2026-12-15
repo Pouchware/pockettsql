@@ -1369,6 +1369,8 @@ impl<'a> Parser<'a> {
                                 root = Some(value);
                             }
                             self.expect_tok(&TokenKind::RParen)?;
+                        } else {
+                            root = Some("root".to_string());
                         }
                     } else {
                         break;

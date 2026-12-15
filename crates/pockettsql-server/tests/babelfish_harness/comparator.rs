@@ -706,6 +706,19 @@ fn cells_equivalent_opts(exp: &str, act: &str, allow_empty_as_null: bool) -> boo
     {
         return true;
     }
+    // Multi-object FOR JSON WITHOUT_ARRAY_WRAPPER semantic equality
+    if et.starts_with('{')
+        && et.ends_with('}')
+        && at.starts_with('{')
+        && at.ends_with('}')
+        && let (Ok(ev), Ok(av)) = (
+            serde_json::from_str::<serde_json::Value>(&format!("[{et}]")),
+            serde_json::from_str::<serde_json::Value>(&format!("[{at}]")),
+        )
+        && ev == av
+    {
+        return true;
+    }
     false
 }
 

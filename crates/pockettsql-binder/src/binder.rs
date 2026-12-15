@@ -30,6 +30,9 @@ pub trait SessionVarsView {
     fn resolve_external_table(&self, _db: &str, _schema: &str, _table: &str) -> Option<(String, TableMeta)> {
         None
     }
+    fn attach_external_db(&self, _db: &str) -> Option<String> {
+        None
+    }
     fn get_xml_doc(&self, _handle: i32) -> Option<String> {
         None
     }
@@ -379,6 +382,19 @@ impl<'a> BindContext<'a> {
         }
 
         if let Some((view_name, cols)) = resolve_system_view(schema, table) {
+            if let Some(db) = obj.db_name() {
+                let Some(attach_alias) = self.vars.attach_external_db(db) else {
+                    return Err(SqlError::invalid_object(&obj.display()));
+                };
+                if attach_alias == "main" {
+                    return Ok((sqlite_ident(view_name), cols, None));
+                }
+                return Ok((
+                    format!("{}.{}", sqlite_ident(&attach_alias), sqlite_ident(view_name)),
+                    cols,
+                    None,
+                ));
+            }
             return Ok((sqlite_ident(view_name), cols, None));
         }
 

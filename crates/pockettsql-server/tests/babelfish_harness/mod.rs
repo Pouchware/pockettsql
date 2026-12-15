@@ -283,6 +283,14 @@ pub fn run_all_suites(filter: Option<&str>) -> SuiteRunSummary {
 }
 
 fn execute_work_item(item: &WorkItem, archive: &Arc<ArchiveMap>) -> SuiteResult {
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    static ISO_DIR_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
     let family = match item {
         WorkItem::Standard { family, .. } => *family,
         WorkItem::Isolation { .. } => "isolation",
@@ -293,7 +301,17 @@ fn execute_work_item(item: &WorkItem, archive: &Arc<ArchiveMap>) -> SuiteResult 
     };
 
     let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let instance = match Instance::in_memory() {
+        let (_tmp_guard, instance_res) = match item {
+            WorkItem::Isolation { .. } => {
+                let seq = ISO_DIR_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let dir = std::env::temp_dir()
+                    .join(format!("pockettsql_bf_iso_{}_{seq}", std::process::id()));
+                let _ = std::fs::create_dir_all(&dir);
+                (Some(TempDirGuard(dir.clone())), Instance::open_dir(&dir))
+            }
+            WorkItem::Standard { .. } => (None, Instance::in_memory()),
+        };
+        let instance = match instance_res {
             Ok(inst) => inst,
             Err(e) => {
                 return SuiteResult {

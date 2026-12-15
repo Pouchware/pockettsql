@@ -596,6 +596,7 @@ struct ParsedTxtParam {
     name: String,
     value: SqlValue,
     is_output: bool,
+    tvp: Option<(String, Vec<String>)>,
 }
 
 fn handle_prepst(
@@ -646,6 +647,11 @@ fn handle_prepst(
         }
     }
 
+    if params.iter().any(|p| p.tvp.is_some()) {
+        execute_txt_tvp_prepst(ctx, &raw_sql, &params, show_rc, outcomes);
+        return;
+    }
+
     if params.is_empty() && !raw_sql.contains('?') {
         let items = ctx.active_session_mut().execute_batch_stream(&raw_sql);
         exec_outputs_to_outcomes(Ok(items), show_rc, None, outcomes);
@@ -676,14 +682,17 @@ fn handle_prepst(
     exec_outputs_to_outcomes(res, show_rc, None, outcomes);
 }
 
-fn build_sp_executesql_args(raw_sql: &str, params: &[ParsedTxtParam]) -> (String, String, Vec<RpcParam>) {
-    // Replace `?` placeholders outside quotes/comments with `@p1`, `@p2`, ...
+fn replace_question_marks_with_bf_params(
+    raw_sql: &str,
+    param_count: usize,
+) -> (String, Vec<Option<String>>) {
+    // Replace `?` placeholders outside quotes with `@__bf_p1`, `@__bf_p2`, ...
     let mut translated = String::with_capacity(raw_sql.len() + 32);
     let bytes = raw_sql.as_bytes();
     let mut i = 0;
     let mut q_idx = 0usize;
     let mut in_str = false;
-    let mut pos_names: Vec<Option<String>> = vec![None; params.len()];
+    let mut pos_names: Vec<Option<String>> = vec![None; param_count];
 
     while i < bytes.len() {
         if in_str {
@@ -707,14 +716,11 @@ fn build_sp_executesql_args(raw_sql: &str, params: &[ParsedTxtParam]) -> (String
             continue;
         }
         if bytes[i] == b'?' {
-            let pname = if q_idx < params.len() {
-                let candidate = format!("@__bf_p{}", q_idx + 1);
+            let candidate = format!("@__bf_p{}", q_idx + 1);
+            if q_idx < pos_names.len() {
                 pos_names[q_idx] = Some(candidate.clone());
-                candidate
-            } else {
-                format!("@__bf_p{}", q_idx + 1)
-            };
-            translated.push_str(&pname);
+            }
+            translated.push_str(&candidate);
             q_idx += 1;
             i += 1;
             continue;
@@ -723,6 +729,12 @@ fn build_sp_executesql_args(raw_sql: &str, params: &[ParsedTxtParam]) -> (String
         translated.push(ch);
         i += ch.len_utf8();
     }
+
+    (translated, pos_names)
+}
+
+fn build_sp_executesql_args(raw_sql: &str, params: &[ParsedTxtParam]) -> (String, String, Vec<RpcParam>) {
+    let (translated, pos_names) = replace_question_marks_with_bf_params(raw_sql, params.len());
 
     let mut decls = Vec::with_capacity(params.len());
     let mut rpc_params = Vec::with_capacity(params.len());
@@ -1220,13 +1232,48 @@ fn parse_txt_param(
         ));
     }
     let type_str = fields[0].trim();
-    let name = fields[1].trim().to_string();
-    let val_str = fields[2].trim();
     let is_output = is_callable
         && fields
             .last()
             .map(|s| s.to_ascii_lowercase().contains("out"))
             .unwrap_or(false);
+
+    if type_str.eq_ignore_ascii_case("tvp") {
+        let is_dotnet_4 = fields.len() >= 4
+            && (fields[3].trim().eq_ignore_ascii_case("<null>")
+                || fields[3].trim().to_ascii_lowercase().ends_with(".csv"))
+            && !fields[2].trim().to_ascii_lowercase().ends_with(".csv");
+        let (param_name, tvp_type, csv_spec) = if is_dotnet_4 {
+            (
+                fields[1].trim().to_string(),
+                fields[2].trim().to_string(),
+                fields[3].trim(),
+            )
+        } else {
+            (
+                String::new(),
+                fields[1].trim().to_string(),
+                fields[2].trim(),
+            )
+        };
+        let row_sqls = build_tvp_csv_row_literals(ctx, csv_spec);
+        let pname = if param_name.is_empty() {
+            format!("p{}", idx + 1)
+        } else {
+            param_name
+        };
+        return Ok(ParsedTxtParam {
+            sql_type: SqlType::NVarChar(None),
+            type_decl: format!("{tvp_type} READONLY"),
+            name: pname,
+            value: SqlValue::Null,
+            is_output: false,
+            tvp: Some((tvp_type, row_sqls)),
+        });
+    }
+
+    let name = fields[1].trim().to_string();
+    let val_str = fields[2].trim();
 
     let (sql_type, type_decl) = parse_txt_sql_type(type_str);
     let value = if val_str.eq_ignore_ascii_case("<NULL>") {
@@ -1262,7 +1309,229 @@ fn parse_txt_param(
         name: pname,
         value,
         is_output,
+        tvp: None,
     })
+}
+
+fn find_sql_var_placeholders(sql: &str) -> Vec<String> {
+    let mut vars = Vec::new();
+    let bytes = sql.as_bytes();
+    let mut i = 0usize;
+    let mut in_str = false;
+    while i < bytes.len() {
+        if in_str {
+            if bytes[i] == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'\'' {
+            in_str = true;
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'@' && bytes.get(i + 1) != Some(&b'@') {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            if i > start + 1 {
+                let v = &sql[start..i];
+                if !vars.iter().any(|x: &String| x.eq_ignore_ascii_case(v)) {
+                    vars.push(v.to_string());
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    vars
+}
+
+fn build_tvp_csv_row_literals(ctx: &ExecContext<'_>, csv_spec: &str) -> Vec<String> {
+    if csv_spec.is_empty() || csv_spec.eq_ignore_ascii_case("<null>") {
+        return Vec::new();
+    }
+    let rel = csv_spec.trim().trim_start_matches("./");
+    let stripped_up = rel.trim_start_matches("../");
+    let candidates = [
+        format!("test/{}/{rel}", ctx.suite_origin),
+        format!("test/{}/{stripped_up}", ctx.suite_origin),
+        format!("test/JDBC/{stripped_up}"),
+        format!("test/dotnet/{stripped_up}"),
+        stripped_up.to_string(),
+        rel.to_string(),
+    ];
+    let Some(csv_text) = candidates.iter().find_map(|c| ctx.archive.get(c)) else {
+        return Vec::new();
+    };
+    let mut lines = csv_text.lines().filter(|l| !l.trim().is_empty());
+    let Some(header_line) = lines.next() else {
+        return Vec::new();
+    };
+    let headers: Vec<String> = header_line
+        .split(',')
+        .map(|h| h.trim().to_ascii_lowercase())
+        .collect();
+    let mut rows = Vec::new();
+    for line in lines {
+        let cells: Vec<&str> = line.split(',').collect();
+        let mut rendered = Vec::with_capacity(cells.len());
+        for (ci, raw_cell) in cells.iter().enumerate() {
+            let cell = raw_cell.trim();
+            if cell.eq_ignore_ascii_case("<NULL>") || cell.eq_ignore_ascii_case("NULL") {
+                rendered.push("NULL".to_string());
+                continue;
+            }
+            let h = headers.get(ci).map(String::as_str).unwrap_or("");
+            if h.contains("-varbinary") || h.contains("-binary") || h.contains("-image") {
+                if cell.starts_with("0x") || cell.starts_with("0X") {
+                    rendered.push(cell.to_string());
+                } else {
+                    rendered.push(format!("0x{cell}"));
+                }
+            } else if h.ends_with("-bit") {
+                rendered.push(if cell.eq_ignore_ascii_case("true") || cell == "1" {
+                    "1".to_string()
+                } else {
+                    "0".to_string()
+                });
+            } else if h.ends_with("-int")
+                || h.ends_with("-smallint")
+                || h.ends_with("-bigint")
+                || h.ends_with("-tinyint")
+                || h.ends_with("-float")
+                || h.ends_with("-real")
+                || h.contains("-numeric")
+                || h.contains("-decimal")
+            {
+                rendered.push(cell.to_string());
+            } else {
+                rendered.push(format!("N'{}'", cell.replace('\'', "''")));
+            }
+        }
+        rows.push(format!("({})", rendered.join(", ")));
+    }
+    rows
+}
+
+fn execute_txt_tvp_prepst(
+    ctx: &mut ExecContext<'_>,
+    raw_sql: &str,
+    params: &[ParsedTxtParam],
+    show_rc: bool,
+    outcomes: &mut Vec<Outcome>,
+) {
+    let (rewritten_sql, pos_names) = replace_question_marks_with_bf_params(raw_sql, params.len());
+    let sql_vars = find_sql_var_placeholders(&rewritten_sql);
+    let was_nocount = ctx.active_session_mut().is_nocount();
+    let mut script = String::from("SET NOCOUNT ON;\n");
+    for (idx, p) in params.iter().enumerate() {
+        let var_name = pos_names
+            .get(idx)
+            .and_then(|o| o.clone())
+            .or_else(|| sql_vars.get(idx).cloned())
+            .unwrap_or_else(|| format!("@{}", p.name.trim_start_matches('@')));
+        if let Some((tvp_type, row_sqls)) = &p.tvp {
+            script.push_str(&format!("DECLARE {var_name} {tvp_type};\n"));
+            if !row_sqls.is_empty() {
+                script.push_str(&format!(
+                    "INSERT INTO {var_name} VALUES {};\n",
+                    row_sqls.join(", ")
+                ));
+            }
+        } else {
+            script.push_str(&format!(
+                "DECLARE {var_name} {} = {};\n",
+                p.type_decl,
+                render_txt_sql_val(&p.value)
+            ));
+        }
+    }
+    if !was_nocount {
+        script.push_str("SET NOCOUNT OFF;\n");
+    }
+    let trimmed = rewritten_sql.trim_start();
+    let needs_exec = !trimmed.is_empty()
+        && !trimmed.starts_with(';')
+        && {
+            let lead: String = trimmed
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            !matches!(
+                lead.to_ascii_uppercase().as_str(),
+                "SELECT"
+                    | "INSERT"
+                    | "UPDATE"
+                    | "DELETE"
+                    | "MERGE"
+                    | "EXEC"
+                    | "EXECUTE"
+                    | "DECLARE"
+                    | "SET"
+                    | "WITH"
+                    | "BEGIN"
+                    | "IF"
+                    | "WHILE"
+                    | "CREATE"
+                    | "ALTER"
+                    | "DROP"
+                    | "PRINT"
+                    | "WAITFOR"
+                    | "RETURN"
+                    | "THROW"
+                    | "RAISERROR"
+                    | "TRUNCATE"
+                    | "USE"
+                    | "GRANT"
+                    | "REVOKE"
+                    | "DENY"
+                    | "COMMIT"
+                    | "ROLLBACK"
+                    | "SAVE"
+                    | "OPEN"
+                    | "FETCH"
+                    | "CLOSE"
+                    | "DEALLOCATE"
+                    | "DBCC"
+            )
+        };
+    if needs_exec {
+        script.push_str("EXEC ");
+    }
+    script.push_str(&rewritten_sql);
+    let items = ctx.active_session_mut().execute_batch_stream(&script);
+    exec_outputs_to_outcomes(Ok(items), show_rc, None, outcomes);
+}
+
+fn render_txt_sql_val(v: &SqlValue) -> String {
+    match v {
+        SqlValue::Null => "NULL".into(),
+        SqlValue::Bit(b) => if *b { "1" } else { "0" }.into(),
+        SqlValue::TinyInt(n) => n.to_string(),
+        SqlValue::SmallInt(n) => n.to_string(),
+        SqlValue::Int(n) => n.to_string(),
+        SqlValue::BigInt(n) => n.to_string(),
+        SqlValue::Real(f) => f.to_string(),
+        SqlValue::Float(f) => f.to_string(),
+        SqlValue::Decimal(d) => d.to_string(),
+        SqlValue::Binary(b) => {
+            use std::fmt::Write;
+            let mut s = String::from("0x");
+            for byte in b {
+                let _ = write!(s, "{byte:02X}");
+            }
+            s
+        }
+        other => format!("N'{}'", other.to_display_string().replace('\'', "''")),
+    }
 }
 
 fn parse_txt_sql_type(type_str: &str) -> (SqlType, String) {
@@ -1579,6 +1848,7 @@ pub fn run_isolation_spec(engine: &Arc<Engine>, spec_text: &str) -> Vec<Outcome>
         let mut in_flight: Vec<(String, std::sync::mpsc::Receiver<Vec<Outcome>>)> = Vec::new();
 
         std::thread::scope(|scope| {
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
             for (sid, sdef) in &spec.sessions {
                 let s_setup_clean = sdef.setup.as_ref().and_then(|s| {
                     if let Some(dc) = dummy_ctx.as_mut() {
@@ -1590,10 +1860,12 @@ pub fn run_isolation_spec(engine: &Arc<Engine>, spec_text: &str) -> Vec<Outcome>
                 let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<IsoCmd>();
                 let (res_tx, res_rx) = std::sync::mpsc::channel::<Vec<Outcome>>();
                 let eng = Arc::clone(engine);
+                let rtx = ready_tx.clone();
                 std::thread::Builder::new()
                     .name(format!("iso-{sid}"))
                     .spawn_scoped(scope, move || {
                         let Ok(mut s) = eng.open_session("master", "sa") else {
+                            let _ = rtx.send(());
                             return;
                         };
                         if let Some(clean) = s_setup_clean
@@ -1601,6 +1873,7 @@ pub fn run_isolation_spec(engine: &Arc<Engine>, spec_text: &str) -> Vec<Outcome>
                         {
                             let _ = s.execute_batch(&clean);
                         }
+                        let _ = rtx.send(());
                         while let Ok(cmd) = cmd_rx.recv() {
                             match cmd {
                                 IsoCmd::Run(sql) => {
@@ -1625,6 +1898,10 @@ pub fn run_isolation_spec(engine: &Arc<Engine>, spec_text: &str) -> Vec<Outcome>
                 senders.insert(sid.clone(), cmd_tx);
                 receivers.insert(sid.clone(), res_rx);
             }
+            drop(ready_tx);
+            for _ in 0..spec.sessions.len() {
+                let _ = ready_rx.recv();
+            }
 
             for step_name in perm {
                 let Some((sid, sql)) = spec.steps.get(step_name) else {
@@ -1644,7 +1921,7 @@ pub fn run_isolation_spec(engine: &Arc<Engine>, spec_text: &str) -> Vec<Outcome>
                 if let Some(tx) = senders.get(sid) {
                     let _ = tx.send(IsoCmd::Run(clean));
                     if let Some(rx) = receivers.remove(sid) {
-                        match rx.recv_timeout(std::time::Duration::from_millis(25)) {
+                        match rx.recv_timeout(std::time::Duration::from_millis(120)) {
                             Ok(step_out) => {
                                 outcomes.extend(step_out);
                                 receivers.insert(sid.clone(), rx);
@@ -1657,7 +1934,7 @@ pub fn run_isolation_spec(engine: &Arc<Engine>, spec_text: &str) -> Vec<Outcome>
                     // Drain any previously blocked session that unblocked after this step
                     let mut still_blocked = Vec::new();
                     for (bsid, brx) in in_flight.drain(..) {
-                        match brx.recv_timeout(std::time::Duration::from_millis(10)) {
+                        match brx.recv_timeout(std::time::Duration::from_millis(50)) {
                             Ok(step_out) => {
                                 outcomes.extend(step_out);
                                 receivers.insert(bsid, brx);

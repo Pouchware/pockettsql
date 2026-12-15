@@ -4533,4 +4533,117 @@ mod tests {
         assert_eq!(rs_sp_fn.rows[0][2], SqlValue::String("w8_fn;0".into()));
         assert_eq!(rs_sp_fn.rows[0][7], SqlValue::SmallInt(2));
     }
+
+    #[test]
+    fn wave9_babelfish_tsql_compat() {
+        let inst = Instance::in_memory().unwrap();
+        let engine = Engine::new(inst);
+        let mut sess = engine.open_session("master", "sa").unwrap();
+
+        let first_rs = |outs: Vec<ExecOutput>| {
+            outs.into_iter()
+                .find_map(|o| match o {
+                    ExecOutput::ResultSet(r) => Some(r),
+                    _ => None,
+                })
+                .unwrap()
+        };
+
+        // 1. Cross-DB 3-part system views (BABEL-2349)
+        sess.execute_batch(
+            "CREATE TABLE dbo.w9_t1 (a INT);
+             CREATE INDEX ix_w9_t1 ON dbo.w9_t1(a);
+             CREATE DATABASE w9_db1;",
+        )
+        .unwrap();
+        let rs_local = first_rs(
+            sess.execute_batch("SELECT COUNT(*) FROM sys.sysindexes WHERE id = OBJECT_ID('dbo.w9_t1');")
+                .unwrap(),
+        );
+        assert_eq!(rs_local.rows[0][0], SqlValue::Int(2));
+        let rs_cross = first_rs(
+            sess.execute_batch(
+                "SELECT COUNT(*) FROM w9_db1.sys.sysindexes WHERE id = OBJECT_ID('dbo.w9_t1');",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs_cross.rows[0][0], SqlValue::Int(0));
+        let rs_cross_dbo = first_rs(
+            sess.execute_batch(
+                "SELECT COUNT(*) FROM w9_db1.dbo.sysindexes WHERE id = OBJECT_ID('dbo.w9_t1');",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs_cross_dbo.rows[0][0], SqlValue::Int(0));
+
+        // 2. DATETIME2/DATETIMEOFFSET year-9999 scale clamp & %Y.%m.%d dates
+        let rs_dt = first_rs(
+            sess.execute_batch(
+                "SELECT CAST(CAST('9999-12-31 23:59:59.999999' AS DATETIME2(4)) AS NVARCHAR(40)),
+                        CAST(CAST('1234-12-31 23:59:59.999999' AS DATETIME2(4)) AS NVARCHAR(40)),
+                        CONVERT(DATETIME, '2021.12.30');",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs_dt.rows[0][0], SqlValue::String("9999-12-31 23:59:59.9999".into()));
+        assert_eq!(rs_dt.rows[0][1], SqlValue::String("1235-01-01 00:00:00.0000".into()));
+        assert!(rs_dt.rows[0][2].to_display_string().starts_with("2021-12-30"));
+
+        // 3. CREATE SCHEMA ... AUTHORIZATION & proc/func NULL parameter modifier
+        sess.execute_batch(
+            "CREATE SCHEMA w9_sch AUTHORIZATION guest;
+             GO
+             CREATE SCHEMA AUTHORIZATION w9_auth_sch;
+             GO
+             CREATE PROCEDURE dbo.w9_p (@p INT NULL, @v VARCHAR(10) VARYING NOT NULL = 'x') AS SELECT @p, @v;",
+        )
+        .unwrap();
+
+        // 4. ALTER TABLE ENABLE/DISABLE TRIGGER + Msg 1034 duplicate trigger event
+        sess.execute_batch(
+            "CREATE TRIGGER dbo.tr_w9 ON dbo.w9_t1 AFTER INSERT AS BEGIN SELECT 1; END;
+             GO
+             ALTER TABLE dbo.w9_t1 DISABLE TRIGGER tr_w9;
+             ALTER TABLE dbo.w9_t1 ENABLE TRIGGER ALL;",
+        )
+        .unwrap();
+        assert!(
+            sess.execute_batch("ALTER TABLE dbo.w9_t1 DISABLE TRIGGER NonExisting;")
+                .is_err()
+        );
+        assert_eq!(
+            sess.execute_batch("CREATE TRIGGER dbo.tr_dup ON dbo.w9_t1 FOR UPDATE, UPDATE AS SELECT 1;")
+                .unwrap_err()
+                .number,
+            1034
+        );
+
+        // 5. Sequence validations (11700, 11701, 11703) & negative window frame bound (102)
+        assert_eq!(
+            sess.execute_batch("CREATE SEQUENCE dbo.w9_s0 INCREMENT BY 0;")
+                .unwrap_err()
+                .number,
+            11700
+        );
+        assert_eq!(
+            sess.execute_batch("CREATE SEQUENCE dbo.w9_s1 MINVALUE 10 MAXVALUE 5;")
+                .unwrap_err()
+                .number,
+            11701
+        );
+        assert_eq!(
+            sess.execute_batch("CREATE SEQUENCE dbo.w9_s2 START WITH 20 MINVALUE 1 MAXVALUE 10;")
+                .unwrap_err()
+                .number,
+            11703
+        );
+        assert_eq!(
+            sess.execute_batch(
+                "SELECT SUM(a) OVER (ORDER BY a ROWS BETWEEN -1 PRECEDING AND 1 FOLLOWING) FROM dbo.w9_t1;"
+            )
+            .unwrap_err()
+            .number,
+            102
+        );
+    }
 }

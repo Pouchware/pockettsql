@@ -1694,6 +1694,11 @@ impl Session {
         self.trancount
     }
 
+    /// Return whether `SET NOCOUNT ON` is currently active on this session.
+    pub fn is_nocount(&self) -> bool {
+        self.nocount
+    }
+
     pub fn begin_tx(&mut self) -> Result<(), SqlError> {
         if self.trancount == 0 {
             self.runtime.write().current_tx_id = self.instance.allocate_tx_id();
@@ -4378,12 +4383,13 @@ impl Session {
                                 )?;
                                 if cnt == 0 {
                                     return Err(SqlError::new(
-                                        15151,
+                                        4920,
                                         16,
                                         1,
                                         format!(
-                                            "Cannot find the object '{}' because it does not exist or you do not have permission.",
-                                            t.display()
+                                            "Cannot alter trigger '{}' on table '{}' because it does not exist or you do not have permission.",
+                                            t.display(),
+                                            tbl.display()
                                         ),
                                     ));
                                 }
@@ -4510,6 +4516,17 @@ impl Session {
                 cycle,
                 cache,
             } => {
+                if *increment_by == 0 {
+                    return Err(SqlError::new(
+                        11700,
+                        16,
+                        1,
+                        format!(
+                            "The increment value for sequence object '{}' cannot be zero.",
+                            name.table_name()
+                        ),
+                    ));
+                }
                 if cache.is_some_and(|c| c <= 0) {
                     return Err(SqlError::new(
                         11706,
@@ -4524,7 +4541,47 @@ impl Session {
                 let schema = name.schema_name().unwrap_or("dbo");
                 let min_v = min_value.unwrap_or(i64::MIN);
                 let max_v = max_value.unwrap_or(i64::MAX);
-                let start = start_with.unwrap_or(if *increment_by >= 0 { 1 } else { -1 });
+                if min_v >= max_v {
+                    return Err(SqlError::new(
+                        11701,
+                        16,
+                        1,
+                        format!(
+                            "The minimum value for sequence object '{}' must be less than its maximum value.",
+                            name.table_name()
+                        ),
+                    ));
+                }
+                let range = (max_v as i128 - min_v as i128) as u128;
+                if (*increment_by as i128).unsigned_abs() > range {
+                    return Err(SqlError::new(
+                        11701,
+                        16,
+                        1,
+                        "The absolute value of the increment must be less than or equal to the difference between the minimum and maximum value of the sequence object.",
+                    ));
+                }
+                let start = match start_with {
+                    Some(s) => *s,
+                    None => {
+                        if *increment_by > 0 {
+                            min_value.unwrap_or_else(|| if 1 <= max_v { 1 } else { min_v })
+                        } else {
+                            max_value.unwrap_or_else(|| if -1 >= min_v { -1 } else { max_v })
+                        }
+                    }
+                };
+                if start < min_v || start > max_v {
+                    return Err(SqlError::new(
+                        11703,
+                        16,
+                        1,
+                        format!(
+                            "The start value for sequence object '{}' must be between the minimum and maximum value of the sequence object.",
+                            name.table_name()
+                        ),
+                    ));
+                }
                 let state = SequenceState {
                     current: start,
                     increment: *increment_by,
@@ -4590,6 +4647,17 @@ impl Session {
                 let mut started_b = has_started != 0;
                 let mut cycle_b = is_cyc != 0;
                 if let Some(inc) = increment_by {
+                    if *inc == 0 {
+                        return Err(SqlError::new(
+                            11700,
+                            16,
+                            1,
+                            format!(
+                                "The increment value for sequence object '{}' cannot be zero.",
+                                name.table_name()
+                            ),
+                        ));
+                    }
                     inc_v = *inc;
                 }
                 if let Some(min_opt) = min_value {
@@ -4597,6 +4665,26 @@ impl Session {
                 }
                 if let Some(max_opt) = max_value {
                     max_v = max_opt.unwrap_or(i64::MAX);
+                }
+                if min_v >= max_v {
+                    return Err(SqlError::new(
+                        11701,
+                        16,
+                        1,
+                        format!(
+                            "The minimum value for sequence object '{}' must be less than its maximum value.",
+                            name.table_name()
+                        ),
+                    ));
+                }
+                let range = (max_v as i128 - min_v as i128) as u128;
+                if (inc_v as i128).unsigned_abs() > range {
+                    return Err(SqlError::new(
+                        11701,
+                        16,
+                        1,
+                        "The absolute value of the increment must be less than or equal to the difference between the minimum and maximum value of the sequence object.",
+                    ));
                 }
                 if let Some(c) = cycle {
                     cycle_b = *c;
@@ -12422,6 +12510,13 @@ impl SessionVarsView for Session {
         Some(val)
     }
 
+    fn attach_external_db(&self, db: &str) -> Option<String> {
+        if db.eq_ignore_ascii_case(&self.current_db()) {
+            return Some("main".to_string());
+        }
+        self.attach_external_db_only(db)
+    }
+
     fn resolve_external_table(
         &self,
         db: &str,
@@ -12436,34 +12531,36 @@ impl SessionVarsView for Session {
             }
             return None;
         }
-        let db_key = db.to_ascii_lowercase();
-        let alias = {
-            if let Some(a) = self.attached_dbs.borrow().get(&db_key) {
-                a.clone()
-            } else {
-                let (canonical, dsn) = self.instance.db_attach_spec(db).ok()?;
-                let alias = format!(
-                    "__ext_{}",
-                    canonical
-                        .to_ascii_lowercase()
-                        .chars()
-                        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-                        .collect::<String>()
-                );
-                self.conn
-                    .execute(
-                        &format!("ATTACH DATABASE ?1 AS {}", sqlite_ident(&alias)),
-                        rusqlite::params![dsn],
-                    )
-                    .ok()?;
-                self.attached_dbs.borrow_mut().insert(db_key, alias.clone());
-                alias
-            }
-        };
-
+        let alias = self.attach_external_db_only(db)?;
         let tm = find_table_in_attached_schema(&self.conn, &alias, schema, table)
             .or_else(|| find_table_in_attached_schema(&self.conn, &alias, "dbo", table))?;
         Some((alias, tm))
+    }
+}
+
+impl Session {
+    fn attach_external_db_only(&self, db: &str) -> Option<String> {
+        let db_key = db.to_ascii_lowercase();
+        if let Some(a) = self.attached_dbs.borrow().get(&db_key) {
+            return Some(a.clone());
+        }
+        let (canonical, dsn) = self.instance.db_attach_spec(db).ok()?;
+        let alias = format!(
+            "__ext_{}",
+            canonical
+                .to_ascii_lowercase()
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                .collect::<String>()
+        );
+        self.conn
+            .execute(
+                &format!("ATTACH DATABASE ?1 AS {}", sqlite_ident(&alias)),
+                rusqlite::params![dsn],
+            )
+            .ok()?;
+        self.attached_dbs.borrow_mut().insert(db_key, alias.clone());
+        Some(alias)
     }
 }
 

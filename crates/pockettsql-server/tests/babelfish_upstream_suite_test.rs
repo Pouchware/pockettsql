@@ -85,6 +85,30 @@ fn babelfish_upstream_suites_harness_and_baseline() {
             "no Babelfish suites matched filter={filter:?}"
         );
 
+        if run_full
+            && filter.is_none()
+            && let Some(base) = baseline
+        {
+            let passed_now: HashSet<String> = summary
+                .results
+                .iter()
+                .filter(|r| r.passed)
+                .map(|r| format!("{}/{}", r.family, r.name))
+                .collect();
+            let regressions: Vec<String> = base
+                .passing
+                .iter()
+                .filter(|lbl| !passed_now.contains(*lbl))
+                .cloned()
+                .collect();
+            assert!(
+                regressions.is_empty(),
+                "{} regressions vs verified_passing.json:\n{}",
+                regressions.len(),
+                regressions.join("\n")
+            );
+        }
+
         if write_baseline {
             assert!(
                 filter.is_none(),
@@ -106,27 +130,6 @@ fn babelfish_upstream_suites_harness_and_baseline() {
             };
             let json = serde_json::to_string_pretty(&doc).expect("serialize baseline");
             std::fs::write(&bpath, format!("{json}\n")).expect("write verified_passing.json");
-        } else if run_full && filter.is_none()
-            && let Some(base) = baseline
-        {
-            let passed_now: HashSet<String> = summary
-                .results
-                .iter()
-                .filter(|r| r.passed)
-                .map(|r| format!("{}/{}", r.family, r.name))
-                .collect();
-            let regressions: Vec<String> = base
-                .passing
-                .iter()
-                .filter(|lbl| !passed_now.contains(*lbl))
-                .cloned()
-                .collect();
-            assert!(
-                regressions.is_empty(),
-                "{} regressions vs verified_passing.json:\n{}",
-                regressions.len(),
-                regressions.join("\n")
-            );
         }
 
         if std::env::var("BABELFISH_STRICT").as_deref() == Ok("1") {

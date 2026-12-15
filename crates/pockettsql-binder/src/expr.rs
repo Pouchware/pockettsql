@@ -239,6 +239,7 @@ pub fn lower_expr(
                 matches!(
                     ty,
                     SqlType::DateTime
+                        | SqlType::SmallDateTime
                         | SqlType::DateTime2(_)
                         | SqlType::Date
                         | SqlType::DateTimeOffset(_)
@@ -1155,12 +1156,12 @@ fn lower_function_call(
         let mut ty = b_date.sql_type;
         if let Some(FunctionArg::Expr(orig_e)) = args.get(3) {
             let b_orig = lower_expr(orig_e, ctx, scope)?;
-            if matches!(b_orig.sql_type, SqlType::DateTime2(_) | SqlType::DateTime) {
+            if matches!(b_orig.sql_type, SqlType::DateTime2(_) | SqlType::DateTime | SqlType::SmallDateTime) {
                 ty = b_orig.sql_type;
             }
             db_args.push(b_orig.sql);
         }
-        if !matches!(ty, SqlType::Date | SqlType::DateTime | SqlType::DateTime2(_)) {
+        if !matches!(ty, SqlType::Date | SqlType::DateTime | SqlType::SmallDateTime | SqlType::DateTime2(_)) {
             ty = SqlType::DateTime2(3);
         }
         return Ok(BoundExpr {
@@ -3286,7 +3287,7 @@ fn promote_greatest_type(types: &[SqlType]) -> SqlType {
                 max_p = max_p.max(*precision);
                 max_s = max_s.max(*scale);
             }
-            SqlType::Money => {
+            SqlType::Money | SqlType::SmallMoney => {
                 any_dec = true;
                 max_p = max_p.max(19);
                 max_s = max_s.max(4);
@@ -3963,7 +3964,9 @@ pub(crate) fn widen_branch_type(cur: SqlType, next: &SqlType) -> SqlType {
                 scale: dec_scale(&cur).max(dec_scale(next)),
             };
         }
-        if matches!(cur, SqlType::Money) || matches!(next, SqlType::Money) {
+        if matches!(cur, SqlType::Money | SqlType::SmallMoney)
+            || matches!(next, SqlType::Money | SqlType::SmallMoney)
+        {
             return SqlType::Money;
         }
         return widen_numeric(&cur, next);
@@ -3992,7 +3995,7 @@ fn widen_numeric(a: &SqlType, b: &SqlType) -> SqlType {
 fn dec_scale(ty: &SqlType) -> u8 {
     match ty {
         SqlType::Decimal { scale, .. } => *scale,
-        SqlType::Money => 4,
+        SqlType::Money | SqlType::SmallMoney => 4,
         _ => 0,
     }
 }
@@ -4053,8 +4056,8 @@ pub fn normalize_literal_for_column(
     if target_col.is_decimal()
         && let Expr::String { value, .. } = expr
     {
-        let d = if matches!(target_col, SqlType::Money) {
-            SqlDecimal::parse_money(value, false)?
+        let d = if matches!(target_col, SqlType::Money | SqlType::SmallMoney) {
+            SqlDecimal::parse_money(value, matches!(target_col, SqlType::SmallMoney))?
         } else {
             SqlDecimal::parse(value)?
         };
@@ -4104,6 +4107,7 @@ pub fn normalize_literal_for_column(
         SqlType::Date
             | SqlType::Time(_)
             | SqlType::DateTime
+            | SqlType::SmallDateTime
             | SqlType::DateTime2(_)
             | SqlType::DateTimeOffset(_)
     ) {

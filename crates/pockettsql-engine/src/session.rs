@@ -8721,18 +8721,21 @@ impl Session {
             SqlType::Real => 24,
             SqlType::Float => 53,
             SqlType::Money => 19,
+            SqlType::SmallMoney => 10,
             SqlType::Decimal { precision, .. } => *precision,
             SqlType::Date => 10,
             SqlType::DateTime => 23,
+            SqlType::SmallDateTime => 16,
             SqlType::DateTime2(s) => 19 + if *s > 0 { *s + 1 } else { 0 },
             SqlType::Time(s) => 8 + if *s > 0 { *s + 1 } else { 0 },
             SqlType::DateTimeOffset(s) => 26 + if *s > 0 { *s + 1 } else { 0 },
             _ => 0,
         };
         let scale = match ty {
-            SqlType::Money => 4,
+            SqlType::Money | SqlType::SmallMoney => 4,
             SqlType::Decimal { scale, .. } => *scale,
             SqlType::DateTime => 3,
+            SqlType::SmallDateTime => 0,
             SqlType::DateTime2(s) | SqlType::Time(s) | SqlType::DateTimeOffset(s) => *s,
             _ => 0,
         };
@@ -8740,11 +8743,11 @@ impl Session {
             SqlType::Bit => 104,
             SqlType::TinyInt | SqlType::SmallInt | SqlType::Int | SqlType::BigInt => 38,
             SqlType::Real | SqlType::Float => 109,
-            SqlType::Money => 110,
+            SqlType::Money | SqlType::SmallMoney => 110,
             SqlType::Decimal { .. } => 108,
             SqlType::Date => 40,
             SqlType::Time(_) => 41,
-            SqlType::DateTime => 111,
+            SqlType::DateTime | SqlType::SmallDateTime => 111,
             SqlType::DateTime2(_) => 42,
             SqlType::DateTimeOffset(_) => 43,
             SqlType::UniqueIdentifier => 36,
@@ -14037,16 +14040,25 @@ pub(crate) fn coerce_value(val: SqlValue, target: &SqlType) -> Result<SqlValue, 
                 SqlDecimal::parse(&other.to_display_string())?.rescale(*scale)?,
             )),
         },
-        SqlType::Money => match val {
-            SqlValue::Decimal(d) => Ok(SqlValue::Decimal(d.rescale(4)?)),
-            SqlValue::Int(i) => Ok(SqlValue::Decimal(SqlDecimal::from_i64(i as i64).rescale(4)?)),
-            SqlValue::BigInt(i) => Ok(SqlValue::Decimal(SqlDecimal::from_i64(i).rescale(4)?)),
-            SqlValue::String(s) => Ok(SqlValue::Decimal(SqlDecimal::parse_money(&s, false)?)),
-            other => Ok(SqlValue::Decimal(SqlDecimal::parse_money(
-                &other.to_display_string(),
-                false,
-            )?)),
-        },
+        SqlType::Money | SqlType::SmallMoney => {
+            let is_sm = matches!(target, SqlType::SmallMoney);
+            let dec = match val {
+                SqlValue::Decimal(d) => d.rescale(4)?,
+                SqlValue::Int(i) => SqlDecimal::from_i64(i as i64).rescale(4)?,
+                SqlValue::BigInt(i) => SqlDecimal::from_i64(i).rescale(4)?,
+                SqlValue::String(s) => SqlDecimal::parse_money(&s, is_sm)?,
+                other => SqlDecimal::parse_money(&other.to_display_string(), is_sm)?,
+            };
+            if is_sm && (dec.unscaled < i32::MIN as i128 || dec.unscaled > i32::MAX as i128) {
+                return Err(SqlError::new(
+                    8115,
+                    16,
+                    8,
+                    "Arithmetic overflow error converting expression to data type smallmoney.",
+                ));
+            }
+            Ok(SqlValue::Decimal(dec))
+        }
         SqlType::Float => match val {
             SqlValue::Float(f) => Ok(SqlValue::Float(f)),
             SqlValue::Real(f) => Ok(SqlValue::Float(f as f64)),
@@ -14151,6 +14163,66 @@ pub(crate) fn coerce_value(val: SqlValue, target: &SqlType) -> Result<SqlValue, 
                         .ok_or_else(|| SqlError::conversion_failed(&s, "datetime"))?
                 };
                 pockettsql_catalog::functions::round_sql_datetime(dt)
+                    .map(SqlValue::DateTime2)
+                    .map_err(|msg| {
+                        SqlError::new(
+                            242,
+                            16,
+                            3,
+                            msg.split_once(':').map(|x| x.1).unwrap_or(msg),
+                        )
+                    })
+            }
+            other => Ok(other),
+        },
+        SqlType::SmallDateTime => match val {
+            SqlValue::DateTime2(dt) => pockettsql_catalog::functions::round_smalldatetime(dt)
+                .map(SqlValue::DateTime2)
+                .map_err(|msg| {
+                    SqlError::new(
+                        242,
+                        16,
+                        3,
+                        msg.split_once(':').map(|x| x.1).unwrap_or(msg),
+                    )
+                }),
+            SqlValue::Date(d) => pockettsql_catalog::functions::round_smalldatetime(
+                d.and_hms_opt(0, 0, 0).unwrap(),
+            )
+            .map(SqlValue::DateTime2)
+            .map_err(|msg| {
+                SqlError::new(
+                    242,
+                    16,
+                    3,
+                    msg.split_once(':').map(|x| x.1).unwrap_or(msg),
+                )
+            }),
+            SqlValue::DateTimeOffset { dt, .. } => {
+                pockettsql_catalog::functions::round_smalldatetime(dt)
+                    .map(SqlValue::DateTime2)
+                    .map_err(|msg| {
+                        SqlError::new(
+                            242,
+                            16,
+                            3,
+                            msg.split_once(':').map(|x| x.1).unwrap_or(msg),
+                        )
+                    })
+            }
+            SqlValue::String(s) => {
+                let t = s.trim();
+                let dt = if t.is_empty() {
+                    chrono::NaiveDate::from_ymd_opt(1900, 1, 1)
+                        .unwrap()
+                        .and_hms_opt(0, 0, 0)
+                        .unwrap()
+                } else {
+                    pockettsql_catalog::tz::parse_datetimeoffset_any(t)
+                        .map(|(dt, _)| dt)
+                        .ok_or_else(|| SqlError::conversion_failed(&s, "smalldatetime"))?
+                };
+                pockettsql_catalog::functions::round_smalldatetime(dt)
                     .map(SqlValue::DateTime2)
                     .map_err(|msg| {
                         SqlError::new(
@@ -18388,7 +18460,7 @@ fn bind_fast_rpc_param_raw(
             let s = std::str::from_utf8(&stack_buf[..len]).unwrap_or("0");
             bind_raw_text(stmt, bind_idx, s, true)
         }
-        SqlType::Money => {
+        SqlType::Money | SqlType::SmallMoney => {
             let d = match fv {
                 FastRpcVal::Decimal(d) => d.rescale(4).unwrap_or(d),
                 FastRpcVal::Int(i) => SqlDecimal::from_i64(i)
@@ -18440,7 +18512,7 @@ fn bind_fast_rpc_param_raw(
             FastRpcVal::Str(s) => bind_raw_text(stmt, bind_idx, s, false),
             _ => unsafe { rusqlite::ffi::sqlite3_bind_null(stmt, bind_idx) },
         },
-        SqlType::DateTime | SqlType::DateTime2(_) => match fv {
+        SqlType::DateTime | SqlType::SmallDateTime | SqlType::DateTime2(_) => match fv {
             FastRpcVal::DateTime2(dt) => {
                 let mut cur = std::io::Cursor::new(&mut stack_buf[..]);
                 let _ = write!(cur, "{}", dt.format("%Y-%m-%d %H:%M:%S%.3f"));
@@ -18546,7 +18618,7 @@ fn sqlite_value_ref_to_fast_cell<'a>(
             };
             Ok(FastCellRef::Decimal(dec.rescale(*scale)?))
         }
-        SqlType::Money => {
+        SqlType::Money | SqlType::SmallMoney => {
             let dec = match val {
                 ValueRef::Text(t) => {
                     let s = std::str::from_utf8(t).unwrap_or("0");
@@ -18591,7 +18663,7 @@ fn sqlite_value_ref_to_fast_cell<'a>(
             }
             Ok(FastCellRef::Owned(sqlite_value_to_sql_value(val, expected)?))
         }
-        SqlType::DateTime | SqlType::DateTime2(_) => {
+        SqlType::DateTime | SqlType::SmallDateTime | SqlType::DateTime2(_) => {
             if let ValueRef::Text(t) = val
                 && let Ok(s) = std::str::from_utf8(t)
                 && let Some(dt) = pockettsql_catalog::parse_datetime_any(s)

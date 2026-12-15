@@ -1312,8 +1312,15 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
         DROP VIEW IF EXISTS __view_sys_views;
         CREATE VIEW __view_sys_views AS
         SELECT m.name AS name, m.object_id AS object_id, m.schema_id AS schema_id,
-               0 AS parent_object_id, ('V' COLLATE SQL_Latin1_General_CP1_CI_AS) AS type, 'VIEW' AS type_desc,
-               m.create_date AS create_date, m.modify_date AS modify_date
+               0 AS parent_object_id, NULL AS principal_id,
+               ('V' COLLATE SQL_Latin1_General_CP1_CI_AS) AS type, 'VIEW' AS type_desc,
+               m.create_date AS create_date, m.modify_date AS modify_date,
+               0 AS is_ms_shipped, 0 AS is_published, 0 AS is_schema_published,
+               0 AS is_replicated, 0 AS has_replication_filter, 0 AS has_opaque_metadata,
+               0 AS has_unchecked_assembly_data,
+               CASE WHEN UPPER(COALESCE(m.definition, '')) LIKE '%WITH CHECK OPTION%' THEN 1 ELSE 0 END AS with_check_option,
+               0 AS is_date_correlation_view, 0 AS is_tracked_by_cdc, 0 AS has_snapshot,
+               0 AS ledger_view_type, 'NON_LEDGER_VIEW' AS ledger_view_type_desc, 0 AS is_dropped_ledger_view
         FROM __sys_modules m WHERE m.object_type = 'V';
 
         DROP VIEW IF EXISTS __view_sys_sequences;
@@ -1683,7 +1690,12 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
         DROP VIEW IF EXISTS __view_sys_parameters;
         CREATE VIEW __view_sys_parameters AS
         SELECT object_id, name, parameter_id, system_type_id, system_type_id AS user_type_id,
-               max_length, precision, scale, is_output, has_default_value
+               max_length, precision, scale, is_output, 0 AS is_cursor_ref,
+               has_default_value, 0 AS is_xml_document, NULL AS default_value,
+               0 AS xml_collection_id, 0 AS is_readonly, 1 AS is_nullable,
+               NULL AS encryption_type, NULL AS encryption_type_desc,
+               NULL AS encryption_algorithm_name, NULL AS column_encryption_key_id,
+               NULL AS column_encryption_key_database_name
         FROM __sys_parameters;
 
         DROP VIEW IF EXISTS __view_sys_identity_columns;
@@ -2081,7 +2093,12 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
         DROP VIEW IF EXISTS __view_sys_all_parameters;
         CREATE VIEW __view_sys_all_parameters AS
         SELECT object_id, name, parameter_id, system_type_id, system_type_id AS user_type_id,
-               max_length, precision, scale, is_output, has_default_value
+               max_length, precision, scale, is_output, 0 AS is_cursor_ref,
+               has_default_value, 0 AS is_xml_document, NULL AS default_value,
+               0 AS xml_collection_id, 0 AS is_readonly, 1 AS is_nullable,
+               NULL AS encryption_type, NULL AS encryption_type_desc,
+               NULL AS encryption_algorithm_name, NULL AS column_encryption_key_id,
+               NULL AS column_encryption_key_database_name
         FROM __sys_parameters;
 
         DROP VIEW IF EXISTS __view_sys_system_views;
@@ -3527,6 +3544,7 @@ fn type_prec_scale(ty: &SqlType) -> (i32, i32) {
     match ty {
         SqlType::Decimal { precision, scale } => (*precision as i32, *scale as i32),
         SqlType::Money => (19, 4),
+        SqlType::SmallMoney => (10, 4),
         SqlType::Int => (10, 0),
         SqlType::BigInt => (19, 0),
         SqlType::SmallInt => (5, 0),
@@ -3537,6 +3555,7 @@ fn type_prec_scale(ty: &SqlType) -> (i32, i32) {
         SqlType::Date => (10, 0),
         SqlType::Time(s) => (16, *s as i32),
         SqlType::DateTime => (23, 3),
+        SqlType::SmallDateTime => (16, 0),
         SqlType::DateTime2(s) => (27, *s as i32),
         SqlType::DateTimeOffset(s) => (34, *s as i32),
         _ => (0, 0),
@@ -4441,10 +4460,25 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
                 sys_col(2, "object_id", SqlType::Int, false),
                 sys_col(3, "schema_id", SqlType::Int, false),
                 sys_col(4, "parent_object_id", SqlType::Int, false),
-                sys_col(5, "type", SqlType::Char(2), false),
-                sys_col(6, "type_desc", SqlType::NVarChar(Some(60)), true),
-                sys_col(7, "create_date", SqlType::DateTime, false),
-                sys_col(8, "modify_date", SqlType::DateTime, false),
+                sys_col(5, "principal_id", SqlType::Int, true),
+                sys_col(6, "type", SqlType::Char(2), false),
+                sys_col(7, "type_desc", SqlType::NVarChar(Some(60)), true),
+                sys_col(8, "create_date", SqlType::DateTime, false),
+                sys_col(9, "modify_date", SqlType::DateTime, false),
+                sys_col(10, "is_ms_shipped", SqlType::Bit, false),
+                sys_col(11, "is_published", SqlType::Bit, false),
+                sys_col(12, "is_schema_published", SqlType::Bit, false),
+                sys_col(13, "is_replicated", SqlType::Bit, true),
+                sys_col(14, "has_replication_filter", SqlType::Bit, true),
+                sys_col(15, "has_opaque_metadata", SqlType::Bit, false),
+                sys_col(16, "has_unchecked_assembly_data", SqlType::Bit, false),
+                sys_col(17, "with_check_option", SqlType::Bit, false),
+                sys_col(18, "is_date_correlation_view", SqlType::Bit, false),
+                sys_col(19, "is_tracked_by_cdc", SqlType::Bit, true),
+                sys_col(20, "has_snapshot", SqlType::Bit, true),
+                sys_col(21, "ledger_view_type", SqlType::TinyInt, true),
+                sys_col(22, "ledger_view_type_desc", SqlType::NVarChar(Some(60)), true),
+                sys_col(23, "is_dropped_ledger_view", SqlType::Bit, true),
             ],
         )),
         ("SYS", "SQL_MODULES") | ("SYS", "ALL_SQL_MODULES") => Some((
@@ -4738,7 +4772,18 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
                 sys_col(7, "precision", SqlType::TinyInt, false),
                 sys_col(8, "scale", SqlType::TinyInt, false),
                 sys_col(9, "is_output", SqlType::Bit, false),
-                sys_col(10, "has_default_value", SqlType::Bit, false),
+                sys_col(10, "is_cursor_ref", SqlType::Bit, false),
+                sys_col(11, "has_default_value", SqlType::Bit, false),
+                sys_col(12, "is_xml_document", SqlType::Bit, false),
+                sys_col(13, "default_value", SqlType::SqlVariant, true),
+                sys_col(14, "xml_collection_id", SqlType::Int, false),
+                sys_col(15, "is_readonly", SqlType::Bit, false),
+                sys_col(16, "is_nullable", SqlType::Bit, true),
+                sys_col(17, "encryption_type", SqlType::Int, true),
+                sys_col(18, "encryption_type_desc", SqlType::NVarChar(Some(64)), true),
+                sys_col(19, "encryption_algorithm_name", SqlType::NVarChar(Some(128)), true),
+                sys_col(20, "column_encryption_key_id", SqlType::Int, true),
+                sys_col(21, "column_encryption_key_database_name", SqlType::NVarChar(Some(128)), true),
             ],
         )),
         ("SYS", "IDENTITY_COLUMNS") => Some((
@@ -5478,7 +5523,18 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
                 sys_col(7, "precision", SqlType::TinyInt, false),
                 sys_col(8, "scale", SqlType::TinyInt, false),
                 sys_col(9, "is_output", SqlType::Bit, false),
-                sys_col(10, "has_default_value", SqlType::Bit, false),
+                sys_col(10, "is_cursor_ref", SqlType::Bit, false),
+                sys_col(11, "has_default_value", SqlType::Bit, false),
+                sys_col(12, "is_xml_document", SqlType::Bit, false),
+                sys_col(13, "default_value", SqlType::SqlVariant, true),
+                sys_col(14, "xml_collection_id", SqlType::Int, false),
+                sys_col(15, "is_readonly", SqlType::Bit, false),
+                sys_col(16, "is_nullable", SqlType::Bit, true),
+                sys_col(17, "encryption_type", SqlType::Int, true),
+                sys_col(18, "encryption_type_desc", SqlType::NVarChar(Some(64)), true),
+                sys_col(19, "encryption_algorithm_name", SqlType::NVarChar(Some(128)), true),
+                sys_col(20, "column_encryption_key_id", SqlType::Int, true),
+                sys_col(21, "column_encryption_key_database_name", SqlType::NVarChar(Some(128)), true),
             ],
         )),
         ("SYS", "SYSTEM_VIEWS") => Some((

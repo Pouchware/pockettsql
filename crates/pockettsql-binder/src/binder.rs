@@ -5442,6 +5442,14 @@ fn wrap_dml_len_check(
                 *n
             );
         }
+        SqlType::Decimal { precision, scale } => {
+            return format!("tsql_convert('DECIMAL({precision},{scale})', {expr_sql}, 0, 0)");
+        }
+        SqlType::SmallMoney => return format!("tsql_convert('SMALLMONEY', {expr_sql}, 0, 0)"),
+        SqlType::Money => return format!("tsql_convert('MONEY', {expr_sql}, 0, 0)"),
+        SqlType::SmallDateTime => {
+            return format!("tsql_convert('SMALLDATETIME', {expr_sql}, 0, 0)");
+        }
         SqlType::VarBinary(Some(n)) => {
             let stbl_idx = ctx.push_param(SqlValue::String(format!("{schema_name}.{table_name}")));
             let col_idx = ctx.push_param(SqlValue::String(col_name.to_string()));
@@ -5510,9 +5518,11 @@ fn needs_insert_select_coercion(src: &SqlType, tgt: &SqlType) -> bool {
             | SqlType::Bit
             | SqlType::Decimal { .. }
             | SqlType::Money
+            | SqlType::SmallMoney
             | SqlType::Date
             | SqlType::Time(_)
             | SqlType::DateTime
+            | SqlType::SmallDateTime
             | SqlType::DateTime2(_)
             | SqlType::DateTimeOffset(_)
             | SqlType::VarBinary(_)

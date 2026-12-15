@@ -148,7 +148,7 @@ pub fn sqlite_value_to_sql_value(
             };
             Ok(SqlValue::Decimal(dec.rescale(*scale)?))
         }
-        SqlType::Money => {
+        SqlType::Money | SqlType::SmallMoney => {
             let dec = match val {
                 ValueRef::Text(t) => SqlDecimal::parse(std::str::from_utf8(t).unwrap_or("0"))?,
                 ValueRef::Integer(i) => SqlDecimal::from_i64(i),
@@ -188,7 +188,7 @@ pub fn sqlite_value_to_sql_value(
                 .ok_or_else(|| SqlError::conversion_failed(&s, "date"))?;
             Ok(SqlValue::Date(dt.date()))
         }
-        SqlType::DateTime | SqlType::DateTime2(_) => {
+        SqlType::DateTime | SqlType::SmallDateTime | SqlType::DateTime2(_) => {
             let s = match val {
                 ValueRef::Text(t) => std::str::from_utf8(t).unwrap_or("").to_string(),
                 _ => return Err(SqlError::conversion_failed("value", "datetime2")),

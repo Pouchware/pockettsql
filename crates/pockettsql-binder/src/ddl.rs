@@ -18,6 +18,7 @@ fn ddl_prec_scale(ty: &SqlType) -> (i32, i32) {
     match ty {
         SqlType::Decimal { precision, scale } => (*precision as i32, *scale as i32),
         SqlType::Money => (19, 4),
+        SqlType::SmallMoney => (10, 4),
         SqlType::Int => (10, 0),
         SqlType::BigInt => (19, 0),
         SqlType::SmallInt => (5, 0),
@@ -26,6 +27,7 @@ fn ddl_prec_scale(ty: &SqlType) -> (i32, i32) {
         SqlType::Date => (10, 0),
         SqlType::Time(s) => (16, *s as i32),
         SqlType::DateTime => (23, 3),
+        SqlType::SmallDateTime => (16, 0),
         SqlType::DateTime2(s) => (27, *s as i32),
         SqlType::DateTimeOffset(s) => (34, *s as i32),
         _ => (0, 0),
@@ -926,7 +928,7 @@ fn sql_type_to_sqlite_affinity(ty: &SqlType) -> &'static str {
             "INTEGER"
         }
         SqlType::Real | SqlType::Float => "REAL",
-        SqlType::Decimal { .. } | SqlType::Money => "TEXT COLLATE TSQL_DECIMAL",
+        SqlType::Decimal { .. } | SqlType::Money | SqlType::SmallMoney => "TEXT COLLATE TSQL_DECIMAL",
         SqlType::Char(_) | SqlType::VarChar(_) | SqlType::NChar(_) | SqlType::NVarChar(_) => {
             "TEXT COLLATE SQL_Latin1_General_CP1_CI_AS"
         }
@@ -937,6 +939,7 @@ fn sql_type_to_sqlite_affinity(ty: &SqlType) -> &'static str {
         SqlType::Date
         | SqlType::Time(_)
         | SqlType::DateTime
+        | SqlType::SmallDateTime
         | SqlType::DateTime2(_)
         | SqlType::DateTimeOffset(_)
         | SqlType::Xml
@@ -2422,7 +2425,7 @@ fn validate_alter_column_existing_rows(
         SqlType::Int => Some((i32::MIN as i64, i32::MAX as i64, "int")),
         _ => None,
     };
-    let is_dt_check = matches!(target_ty, SqlType::DateTime);
+    let is_dt_check = matches!(target_ty, SqlType::DateTime | SqlType::SmallDateTime);
     if range.is_none() && !is_dt_check {
         return Ok(());
     }
@@ -2481,12 +2484,22 @@ fn validate_alter_column_existing_rows(
             let s = std::str::from_utf8(b).unwrap_or("").trim();
             if let Some(dt) = parse_datetime_any(s) {
                 let y = dt.year();
-                if !(1753..=9999).contains(&y) {
+                if matches!(target_ty, SqlType::DateTime) && !(1753..=9999).contains(&y) {
                     return Err(SqlError::new(
                         517,
                         16,
                         1,
                         "Adding a value to a 'datetime' column caused an overflow.",
+                    ));
+                }
+                if matches!(target_ty, SqlType::SmallDateTime)
+                    && pockettsql_catalog::functions::round_smalldatetime(dt).is_err()
+                {
+                    return Err(SqlError::new(
+                        517,
+                        16,
+                        1,
+                        "Adding a value to a 'smalldatetime' column caused an overflow.",
                     ));
                 }
             }

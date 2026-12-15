@@ -391,7 +391,7 @@ fn write_type_info_with_collation(buf: &mut Vec<u8>, ty: &SqlType, collation: [u
             buf.push((*precision).clamp(1, 38));
             buf.push((*scale).min(38));
         }
-        SqlType::Money => {
+        SqlType::Money | SqlType::SmallMoney => {
             buf.push(0x6A);
             buf.push(17);
             buf.push(19);
@@ -445,7 +445,7 @@ fn write_type_info_with_collation(buf: &mut Vec<u8>, ty: &SqlType, collation: [u
             buf.push(0x29); // TIMETYPE
             buf.push((*s).min(7));
         }
-        SqlType::DateTime | SqlType::DateTime2(_) => {
+        SqlType::DateTime | SqlType::SmallDateTime | SqlType::DateTime2(_) => {
             buf.push(0x2A); // DATETIME2NTYPE
             buf.push(7);
         }
@@ -627,7 +627,7 @@ pub fn write_type_value_with_max_body(
             buf.push(if d.unscaled >= 0 { 1 } else { 0 });
             buf.extend_from_slice(&d.unscaled.unsigned_abs().to_le_bytes());
         }
-        SqlType::Money => {
+        SqlType::Money | SqlType::SmallMoney => {
             let d = match val {
                 SqlValue::Decimal(d) => d.rescale(4).unwrap_or(*d),
                 other => SqlDecimal::parse(&other.to_display_string())
@@ -722,7 +722,7 @@ pub fn write_type_value_with_max_body(
             buf.push(5);
             buf.extend_from_slice(&ticks.to_le_bytes()[..5]);
         }
-        SqlType::DateTime | SqlType::DateTime2(_) => {
+        SqlType::DateTime | SqlType::SmallDateTime | SqlType::DateTime2(_) => {
             let dt = match val {
                 SqlValue::DateTime2(dt) => *dt,
                 SqlValue::Date(d) => d.and_hms_opt(0, 0, 0).unwrap(),
@@ -830,7 +830,7 @@ fn write_ssvariant_value(buf: &mut Vec<u8>, base_ty: &SqlType, val: &SqlValue) {
             data.push(if d.unscaled >= 0 { 1 } else { 0 });
             data.extend_from_slice(&d.unscaled.unsigned_abs().to_le_bytes());
         }
-        SqlType::Money => {
+        SqlType::Money | SqlType::SmallMoney => {
             base_type_id = 0x6C;
             let d = match val {
                 SqlValue::Decimal(d) => d.rescale(4).unwrap_or(*d),
@@ -869,7 +869,7 @@ fn write_ssvariant_value(buf: &mut Vec<u8>, base_ty: &SqlType, val: &SqlValue) {
             let days = days_since_0001_01_01(d);
             data.extend_from_slice(&days.to_le_bytes()[..3]);
         }
-        SqlType::DateTime | SqlType::DateTime2(_) => {
+        SqlType::DateTime | SqlType::SmallDateTime | SqlType::DateTime2(_) => {
             base_type_id = 0x2A;
             props.push(7);
             let dt = match val {
@@ -1066,7 +1066,7 @@ pub fn encode_fast_cell_with_max_body(
             buf.push(u8::from(d.unscaled >= 0));
             buf.extend_from_slice(&d.unscaled.unsigned_abs().to_le_bytes());
         }
-        SqlType::Money => {
+        SqlType::Money | SqlType::SmallMoney => {
             let d = match cell {
                 FastCellRef::Decimal(d) => d.rescale(4).unwrap_or(d),
                 FastCellRef::Int(i) => SqlDecimal::from_i64(i)
@@ -1163,7 +1163,7 @@ pub fn encode_fast_cell_with_max_body(
             buf.push(5);
             buf.extend_from_slice(&ticks.to_le_bytes()[..5]);
         }
-        SqlType::DateTime | SqlType::DateTime2(_) => {
+        SqlType::DateTime | SqlType::SmallDateTime | SqlType::DateTime2(_) => {
             let dt = match cell {
                 FastCellRef::DateTime2(dt) => dt,
                 FastCellRef::Date(d) => d.and_hms_opt(0, 0, 0).unwrap(),

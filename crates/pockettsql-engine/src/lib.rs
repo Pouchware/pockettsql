@@ -5116,4 +5116,105 @@ mod tests {
         let rs_o2 = first_rs(sess.execute_batch("SELECT num FROM dbo.w13_o2;").unwrap());
         assert_eq!(rs_o2.rows, vec![vec![SqlValue::Int(1)]]);
     }
+
+    #[test]
+    fn wave14_babelfish_tsql_compat() {
+        let inst = Instance::in_memory().unwrap();
+        let engine = Engine::new(inst);
+        let mut sess = engine.open_session("master", "sa").unwrap();
+        let first_rs = |out: Vec<ExecOutput>| {
+            out.into_iter()
+                .find_map(|o| match o {
+                    ExecOutput::ResultSet(r) => Some(r),
+                    _ => None,
+                })
+                .unwrap()
+        };
+
+        // 1. DECIMAL(15,3) INSERT rounding & overflow
+        sess.execute_batch(
+            "CREATE TABLE dbo.w14_num (in4 NUMERIC(24,2), in5 NUMERIC(15,3));
+             INSERT INTO dbo.w14_num VALUES (232.79, 345.2345);",
+        )
+        .unwrap();
+        let rs_num = first_rs(
+            sess.execute_batch("SELECT in5, in4 * in5 FROM dbo.w14_num;")
+                .unwrap(),
+        );
+        assert_eq!(rs_num.rows[0][0].to_display_string(), "345.235");
+        assert_eq!(rs_num.rows[0][1].to_display_string(), "80367.25565");
+        assert_eq!(
+            sess.execute_batch("INSERT INTO dbo.w14_num VALUES (1, 10000000000000);")
+                .unwrap_err()
+                .number,
+            8115
+        );
+
+        // 2. SMALLDATETIME rounding & sys.columns system_type_id = 58
+        sess.execute_batch(
+            "CREATE TABLE dbo.w14_sdt (a SMALLDATETIME, b SMALLMONEY);
+             INSERT INTO dbo.w14_sdt VALUES ('2000-12-13 12:58:23', 214748.3647), ('2000-12-13 12:58:31', -214748.3648);",
+        )
+        .unwrap();
+        let rs_sdt = first_rs(
+            sess.execute_batch("SELECT a, b FROM dbo.w14_sdt ORDER BY a;")
+                .unwrap(),
+        );
+        assert_eq!(
+            rs_sdt.rows[0][0].to_display_string(),
+            "2000-12-13 12:58:00"
+        );
+        assert_eq!(
+            rs_sdt.rows[1][0].to_display_string(),
+            "2000-12-13 12:59:00"
+        );
+        assert_eq!(rs_sdt.rows[0][1].to_display_string(), "214748.3647");
+        assert_eq!(rs_sdt.rows[1][1].to_display_string(), "-214748.3648");
+        assert_eq!(
+            sess.execute_batch("INSERT INTO dbo.w14_sdt VALUES ('2000-01-01', 214748.3648);")
+                .unwrap_err()
+                .number,
+            8115
+        );
+        let rs_ids = first_rs(
+            sess.execute_batch(
+                "SELECT system_type_id FROM sys.columns WHERE object_id = OBJECT_ID('dbo.w14_sdt') ORDER BY column_id;",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs_ids.rows[0][0], SqlValue::TinyInt(58));
+        assert_eq!(rs_ids.rows[1][0], SqlValue::TinyInt(122));
+
+        // 3. sys.views with_check_option & sys.parameters is_cursor_ref/is_readonly + CREATE FUNCTION READONLY
+        sess.execute_batch(
+            "CREATE TABLE dbo.w14_t (x INT);
+             GO
+             CREATE VIEW dbo.w14_v1 AS SELECT x FROM dbo.w14_t WHERE x > 0 WITH CHECK OPTION;
+             GO
+             CREATE VIEW dbo.w14_v2 AS SELECT x FROM dbo.w14_t;
+             GO
+             CREATE TYPE dbo.w14_tvp AS TABLE (x INT);
+             GO
+             CREATE FUNCTION dbo.w14_fn (@p INT = 1, @tvp dbo.w14_tvp READONLY) RETURNS INT AS BEGIN RETURN @p; END;",
+        )
+        .unwrap();
+        let rs_views = first_rs(
+            sess.execute_batch(
+                "SELECT name, with_check_option FROM sys.views WHERE name IN ('w14_v1', 'w14_v2') ORDER BY name;",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs_views.rows[0][1], SqlValue::Bit(true));
+        assert_eq!(rs_views.rows[1][1], SqlValue::Bit(false));
+        let rs_params = first_rs(
+            sess.execute_batch(
+                "SELECT is_cursor_ref, is_readonly, is_nullable FROM sys.all_parameters WHERE object_id = OBJECT_ID('dbo.w14_fn');",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs_params.rows.len(), 2);
+        assert_eq!(rs_params.rows[0][0], SqlValue::Bit(false));
+        assert_eq!(rs_params.rows[0][1], SqlValue::Bit(false));
+        assert_eq!(rs_params.rows[0][2], SqlValue::Bit(true));
+    }
 }

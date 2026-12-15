@@ -2117,6 +2117,16 @@ impl Session {
     }
 
     pub fn execute_rpc(&mut self, call: RpcCall) -> Result<Vec<ExecOutput>, SqlError> {
+        let mut outputs = Vec::new();
+        self.execute_rpc_into(call, &mut outputs)?;
+        finalize_outputs_or_error(outputs)
+    }
+
+    fn execute_rpc_into(
+        &mut self,
+        call: RpcCall,
+        out_vec: &mut Vec<ExecOutput>,
+    ) -> Result<(), SqlError> {
         let started = std::time::Instant::now();
         self.cancel_flag.store(false, Ordering::Release);
         self.metrics.inc_queries_for_session(self.session_id);
@@ -3027,11 +3037,12 @@ impl Session {
                 "Slow RPC execution"
             );
         }
+        out_vec.extend(outputs);
         if let Err(e) = rpc_res {
             self.metrics.record_error(e.number);
             return Err(e);
         }
-        finalize_outputs_or_error(outputs)
+        Ok(())
     }
 
     /// T-SQL variables have batch/routine scope, not block scope: a `DECLARE @x`
@@ -4117,7 +4128,7 @@ impl Session {
                             &cp.raw_sql,
                             cp.or_alter,
                         )?;
-                        let pmeta = params_to_catalog_meta(&cp.params);
+                        let pmeta = params_to_catalog_meta(&s.conn, &cp.params, None);
                         upsert_module_parameters(&s.conn, oid, &pmeta)?;
                         Ok(())
                     },
@@ -4169,7 +4180,11 @@ impl Session {
                             &cf.raw_sql,
                             cf.or_alter,
                         )?;
-                        let pmeta = params_to_catalog_meta(&cf.params);
+                        let ret_ty = match &cf.kind {
+                            FunctionKind::Scalar { return_type, .. } => Some(return_type),
+                            _ => None,
+                        };
+                        let pmeta = params_to_catalog_meta(&s.conn, &cf.params, ret_ty);
                         upsert_module_parameters(&s.conn, oid, &pmeta)?;
                         Ok(())
                     },
@@ -7441,11 +7456,15 @@ impl Session {
 
         let proc_name = exec_stmt.proc_name.display();
         self.cursor_output_handoff.clear();
-        let mut rpc_outputs = self.execute_rpc(RpcCall {
-            proc_name,
-            proc_id: None,
-            params: rpc_params,
-        })?;
+        let mut rpc_outputs = Vec::new();
+        let rpc_res = self.execute_rpc_into(
+            RpcCall {
+                proc_name,
+                proc_id: None,
+                params: rpc_params,
+            },
+            &mut rpc_outputs,
+        );
         let handoff = std::mem::take(&mut self.cursor_output_handoff);
         if !handoff.is_empty() && !cursor_out_targets.is_empty() {
             let mut pos_cur_idx = 0usize;
@@ -7523,6 +7542,27 @@ impl Session {
             }
             _ => true,
         });
+        if let Err(e) = rpc_res {
+            if e.number == 266 {
+                outputs.extend(rpc_outputs);
+                if let Some(rv) = &exec_stmt.return_var {
+                    let key = rv.to_ascii_lowercase();
+                    let ty = self
+                        .vars
+                        .get(&key)
+                        .map(|(t, _)| t.clone())
+                        .unwrap_or(SqlType::Int);
+                    let final_val = match return_val {
+                        Some(v) => coerce_value(v.clone(), &ty).unwrap_or(v),
+                        None => SqlValue::Int(0),
+                    };
+                    self.vars.insert(key, (ty, final_val));
+                }
+            }
+            return Err(e);
+        }
+
+        let mut rpc_outputs = finalize_outputs_or_error(rpc_outputs)?;
         if let Some(rs_spec) = &exec_stmt.result_sets {
             self.apply_result_sets_spec(&mut rpc_outputs, rs_spec)?;
         }
@@ -9147,16 +9187,52 @@ impl Session {
             ColumnMeta::new("max_length", SqlType::SmallInt, false, false),
             ColumnMeta::new("precision", SqlType::TinyInt, false, false),
             ColumnMeta::new("scale", SqlType::TinyInt, false, false),
-            ColumnMeta::new("is_identity_column", SqlType::Bit, false, false),
+            ColumnMeta::new("collation_name", SqlType::NVarChar(Some(128)), true, false),
+            ColumnMeta::new("user_type_id", SqlType::Int, true, false),
+            ColumnMeta::new("user_type_database", SqlType::NVarChar(Some(128)), true, false),
+            ColumnMeta::new("user_type_schema", SqlType::NVarChar(Some(128)), true, false),
+            ColumnMeta::new("user_type_name", SqlType::NVarChar(Some(128)), true, false),
+            ColumnMeta::new(
+                "assembly_qualified_type_name",
+                SqlType::NVarChar(Some(4000)),
+                true,
+                false,
+            ),
+            ColumnMeta::new("xml_collection_id", SqlType::Int, true, false),
+            ColumnMeta::new("xml_collection_database", SqlType::NVarChar(Some(128)), true, false),
+            ColumnMeta::new("xml_collection_schema", SqlType::NVarChar(Some(128)), true, false),
+            ColumnMeta::new("xml_collection_name", SqlType::NVarChar(Some(128)), true, false),
+            ColumnMeta::new("is_xml_document", SqlType::Bit, false, false),
+            ColumnMeta::new("is_case_sensitive", SqlType::Bit, false, false),
+            ColumnMeta::new("is_fixed_length_clr_type", SqlType::Bit, false, false),
+            ColumnMeta::new("source_server", SqlType::NVarChar(Some(128)), true, false),
+            ColumnMeta::new("source_database", SqlType::NVarChar(Some(128)), true, false),
+            ColumnMeta::new("source_schema", SqlType::NVarChar(Some(128)), true, false),
+            ColumnMeta::new("source_table", SqlType::NVarChar(Some(128)), true, false),
+            ColumnMeta::new("source_column", SqlType::NVarChar(Some(128)), true, false),
+            ColumnMeta::new("is_identity_column", SqlType::Bit, true, false),
+            ColumnMeta::new("is_part_of_unique_key", SqlType::Bit, true, false),
+            ColumnMeta::new("is_updateable", SqlType::Bit, true, false),
+            ColumnMeta::new("is_computed_column", SqlType::Bit, true, false),
+            ColumnMeta::new("is_sparse_column_set", SqlType::Bit, true, false),
+            ColumnMeta::new("ordinal_in_order_by_list", SqlType::SmallInt, true, false),
+            ColumnMeta::new("order_by_is_descending", SqlType::Bit, true, false),
+            ColumnMeta::new("order_by_list_length", SqlType::SmallInt, true, false),
+            ColumnMeta::new("tds_type_id", SqlType::Int, true, false),
+            ColumnMeta::new("tds_length", SqlType::Int, true, false),
+            ColumnMeta::new("tds_collation_id", SqlType::Int, true, false),
+            ColumnMeta::new("tds_collation_sort_id", SqlType::TinyInt, true, false),
         ];
 
         let rows = result_cols
             .into_iter()
             .enumerate()
             .map(|(i, c)| {
-                let (prec, scale) = match c.sql_type {
-                    SqlType::Decimal { precision, scale } => (precision, scale),
-                    _ => (0, 0),
+                let (prec, scale) = c.sql_type.catalog_precision_scale();
+                let collation = if c.sql_type.is_string() {
+                    SqlValue::String("SQL_Latin1_General_CP1_CI_AS".into())
+                } else {
+                    SqlValue::Null
                 };
                 vec![
                     SqlValue::Bit(false),
@@ -9172,7 +9248,36 @@ impl Session {
                     SqlValue::SmallInt(c.sql_type.max_length_bytes()),
                     SqlValue::TinyInt(prec),
                     SqlValue::TinyInt(scale),
+                    collation,
+                    SqlValue::Null,
+                    SqlValue::Null,
+                    SqlValue::Null,
+                    SqlValue::Null,
+                    SqlValue::Null,
+                    SqlValue::Null,
+                    SqlValue::Null,
+                    SqlValue::Null,
+                    SqlValue::Null,
+                    SqlValue::Bit(false),
+                    SqlValue::Bit(false),
+                    SqlValue::Bit(false),
+                    SqlValue::Null,
+                    SqlValue::Null,
+                    SqlValue::Null,
+                    SqlValue::Null,
+                    SqlValue::Null,
                     SqlValue::Bit(c.is_identity),
+                    SqlValue::Null,
+                    SqlValue::Null,
+                    SqlValue::Bit(false),
+                    SqlValue::Bit(false),
+                    SqlValue::Null,
+                    SqlValue::Null,
+                    SqlValue::Null,
+                    SqlValue::Null,
+                    SqlValue::Null,
+                    SqlValue::Null,
+                    SqlValue::Null,
                 ]
             })
             .collect();
@@ -10465,6 +10570,7 @@ impl Session {
         self.runtime.write().proc_id = proc_object_id;
         let proc_schema = cp.name.schema_name().unwrap_or("dbo").to_string();
         let prev_chain = self.ownership_chain_schema.replace(proc_schema);
+        let entry_trancount = self.trancount;
         let exec_res = self.exec_stmt_list(&cp.body, outputs);
         self.ownership_chain_schema = prev_chain;
         if exec_res.is_err() && self.error_origin_proc.is_none() {
@@ -10532,6 +10638,17 @@ impl Session {
             sql_type: SqlType::Int,
             value: SqlValue::Int(rc),
         });
+        if self.trancount != entry_trancount {
+            return Err(SqlError::new(
+                266,
+                16,
+                2,
+                format!(
+                    "Transaction count after EXECUTE indicates a mismatching number of BEGIN and COMMIT statements. Previous count = {entry_trancount}, current count = {}.",
+                    self.trancount
+                ),
+            ));
+        }
         Ok(())
     }
 
@@ -15654,35 +15771,67 @@ fn resolve_alias_obj_on_conn(
     Ok(None)
 }
 
-fn params_to_catalog_meta(params: &[ProcParam]) -> Vec<ParamCatalogMeta> {
-    params
-        .iter()
-        .map(|p| {
-            let (sys_id, max_len, prec, scale) = if p.table_type.is_some() {
-                (243, -1, 0, 0)
-            } else {
-                let (pr, sc) = match &p.sql_type {
-                    SqlType::Decimal { precision, scale } => (*precision, *scale),
-                    _ => (0, 0),
-                };
+fn params_to_catalog_meta(
+    conn: &Connection,
+    params: &[ProcParam],
+    scalar_return_type: Option<&SqlType>,
+) -> Vec<ParamCatalogMeta> {
+    let mut out = Vec::with_capacity(params.len() + usize::from(scalar_return_type.is_some()));
+    if let Some(ret_ty) = scalar_return_type {
+        let eff_ty = resolve_sql_type_alias(conn, ret_ty)
+            .map(|(t, _)| t)
+            .unwrap_or_else(|_| ret_ty.clone());
+        let (prec, scale) = eff_ty.catalog_precision_scale();
+        out.push(ParamCatalogMeta {
+            parameter_id: 0,
+            name: String::new(),
+            system_type_id: eff_ty.system_type_id() as i32,
+            max_length: eff_ty.max_length_bytes(),
+            precision: prec,
+            scale,
+            is_output: true,
+            is_readonly: false,
+            has_default_value: false,
+        });
+    }
+    for (idx, p) in params.iter().enumerate() {
+        let (sys_id, max_len, prec, scale) = if let Some(tt_obj) = &p.table_type {
+            if let Ok(Some(alias_ty)) = resolve_alias_obj_on_conn(conn, tt_obj) {
+                let (pr, sc) = alias_ty.catalog_precision_scale();
                 (
-                    p.sql_type.system_type_id() as i32,
-                    p.sql_type.max_length_bytes(),
+                    alias_ty.system_type_id() as i32,
+                    alias_ty.max_length_bytes(),
                     pr,
                     sc,
                 )
-            };
-            ParamCatalogMeta {
-                name: format!("@{}", p.name.trim_start_matches('@')),
-                system_type_id: sys_id,
-                max_length: max_len,
-                precision: prec,
-                scale,
-                is_output: p.is_output,
-                has_default_value: p.default.is_some(),
+            } else {
+                (243, -1, 0, 0)
             }
-        })
-        .collect()
+        } else {
+            let eff_ty = resolve_sql_type_alias(conn, &p.sql_type)
+                .map(|(t, _)| t)
+                .unwrap_or_else(|_| p.sql_type.clone());
+            let (pr, sc) = eff_ty.catalog_precision_scale();
+            (
+                eff_ty.system_type_id() as i32,
+                eff_ty.max_length_bytes(),
+                pr,
+                sc,
+            )
+        };
+        out.push(ParamCatalogMeta {
+            parameter_id: (idx + 1) as i32,
+            name: format!("@{}", p.name.trim_start_matches('@')),
+            system_type_id: sys_id,
+            max_length: max_len,
+            precision: prec,
+            scale,
+            is_output: p.is_output,
+            is_readonly: p.is_readonly,
+            has_default_value: p.default.is_some(),
+        });
+    }
+    out
 }
 
 fn table_type_to_synth_ddl(
@@ -18123,8 +18272,8 @@ fn finalize_outputs_or_error(outputs: Vec<ExecOutput>) -> Result<Vec<ExecOutput>
 fn is_statement_terminating_error(num: i32) -> bool {
     matches!(
         num,
-        515 | 547 | 2601 | 2627 | 3701 | 8115 | 8134 | 8152 | 2628 | 245 | 241 | 242 | 296 | 517
-            | 8114 | 8169 | 544 | 512 | 220
+        266 | 515 | 547 | 2601 | 2627 | 3701 | 8115 | 8134 | 8152 | 2628 | 245 | 241 | 242 | 296
+            | 517 | 8114 | 8169 | 544 | 512 | 220
     )
 }
 

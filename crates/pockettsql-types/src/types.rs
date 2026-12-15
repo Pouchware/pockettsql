@@ -169,6 +169,28 @@ impl SqlType {
         }
     }
 
+    pub fn catalog_precision_scale(&self) -> (u8, u8) {
+        match self {
+            SqlType::Bit => (1, 0),
+            SqlType::TinyInt => (3, 0),
+            SqlType::SmallInt => (5, 0),
+            SqlType::Int | SqlType::Null => (10, 0),
+            SqlType::BigInt => (19, 0),
+            SqlType::Real => (24, 0),
+            SqlType::Float => (53, 0),
+            SqlType::SmallMoney => (10, 4),
+            SqlType::Money => (19, 4),
+            SqlType::Decimal { precision, scale } => (*precision, *scale),
+            SqlType::Date => (10, 0),
+            SqlType::SmallDateTime => (16, 0),
+            SqlType::DateTime => (23, 3),
+            SqlType::Time(s) => (if *s == 0 { 8 } else { 9 + *s }, *s),
+            SqlType::DateTime2(s) => (if *s == 0 { 19 } else { 20 + *s }, *s),
+            SqlType::DateTimeOffset(s) => (if *s == 0 { 26 } else { 27 + *s }, *s),
+            _ => (0, 0),
+        }
+    }
+
     pub fn max_length_bytes(&self) -> i16 {
         match self {
             SqlType::Bit | SqlType::TinyInt => 1,

@@ -22,7 +22,7 @@ fn is_sql_currency_symbol(ch: char) -> bool {
             | '\u{0BF9}'
             | '\u{0E3F}'
             | '\u{17DB}'
-            | '\u{20A0}'..='\u{20CF}'
+            | '\u{20A0}'..='\u{20B5}'
             | '\u{FDFC}'
             | '\u{FE69}'
             | '\u{FF04}'
@@ -116,50 +116,69 @@ impl SqlDecimal {
         }
         let mut saw_sign = false;
         let mut saw_currency = false;
+        let mut saw_dot = false;
         let mut cleaned = String::with_capacity(s.len());
         let mut saw_digit = false;
 
-        for ch in s.chars() {
-            if !saw_digit && ch.is_whitespace() {
-                continue;
-            }
-            if !saw_digit && !saw_sign && (ch == '-' || ch == '+') {
-                saw_sign = true;
-                cleaned.push(ch);
-                continue;
-            }
-            if !saw_digit && !saw_currency && is_sql_currency_symbol(ch) {
-                saw_currency = true;
-                continue;
-            }
-            if ch == ',' {
-                continue;
-            }
-            if ch.is_ascii_digit() {
-                saw_digit = true;
-            }
-            cleaned.push(ch);
-        }
-
-        if !saw_digit {
-            return Err(SqlError::new(
+        let syntax_err = || {
+            SqlError::new(
                 293,
                 16,
                 0,
                 "Cannot convert a char value to money. The char value has incorrect syntax.",
-            ));
+            )
+        };
+
+        for ch in s.chars() {
+            if !saw_digit && !saw_dot && ch.is_whitespace() {
+                continue;
+            }
+            if !saw_digit && !saw_dot && !saw_sign && (ch == '-' || ch == '+') {
+                saw_sign = true;
+                cleaned.push(ch);
+                continue;
+            }
+            if !saw_digit && !saw_dot && !saw_currency && is_sql_currency_symbol(ch) {
+                saw_currency = true;
+                continue;
+            }
+            if ch == 'e' || ch == 'E' {
+                return Err(syntax_err());
+            }
+            if ch == '.' {
+                if saw_dot {
+                    return Err(syntax_err());
+                }
+                saw_dot = true;
+                cleaned.push('.');
+                continue;
+            }
+            if ch == ',' {
+                if saw_dot {
+                    return Err(syntax_err());
+                }
+                continue;
+            }
+            if ch.is_ascii_digit() {
+                saw_digit = true;
+                cleaned.push(ch);
+                continue;
+            }
+            return Err(syntax_err());
+        }
+
+        if !saw_digit {
+            if cleaned.is_empty() || matches!(cleaned.as_str(), "." | "+" | "-" | "+." | "-.") {
+                return Ok(Self::zero(4));
+            }
+            return Err(syntax_err());
         }
 
         let parsed = Self::parse(&cleaned).map_err(|e| {
             if e.number == 8115 {
                 e
             } else {
-                SqlError::new(
-                    293,
-                    16,
-                    0,
-                    "Cannot convert a char value to money. The char value has incorrect syntax.",
-                )
+                syntax_err()
             }
         })?;
         let d4 = parsed.rescale(4)?;

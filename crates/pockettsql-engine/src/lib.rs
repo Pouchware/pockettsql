@@ -5208,13 +5208,165 @@ mod tests {
         assert_eq!(rs_views.rows[1][1], SqlValue::Bit(false));
         let rs_params = first_rs(
             sess.execute_batch(
-                "SELECT is_cursor_ref, is_readonly, is_nullable FROM sys.all_parameters WHERE object_id = OBJECT_ID('dbo.w14_fn');",
+                "SELECT parameter_id, is_cursor_ref, is_readonly, is_nullable FROM sys.all_parameters WHERE object_id = OBJECT_ID('dbo.w14_fn') ORDER BY parameter_id;",
             )
             .unwrap(),
         );
-        assert_eq!(rs_params.rows.len(), 2);
-        assert_eq!(rs_params.rows[0][0], SqlValue::Bit(false));
-        assert_eq!(rs_params.rows[0][1], SqlValue::Bit(false));
-        assert_eq!(rs_params.rows[0][2], SqlValue::Bit(true));
+        assert_eq!(rs_params.rows.len(), 3);
+        assert_eq!(rs_params.rows[0][0], SqlValue::Int(0));
+        assert_eq!(rs_params.rows[1][1], SqlValue::Bit(false));
+        assert_eq!(rs_params.rows[1][2], SqlValue::Bit(false));
+        assert_eq!(rs_params.rows[1][3], SqlValue::Bit(true));
+        assert_eq!(rs_params.rows[2][2], SqlValue::Bit(true));
+    }
+
+    #[test]
+    fn wave15_babelfish_tsql_compat() {
+        let inst = Instance::in_memory().unwrap();
+        let engine = Engine::new(inst);
+        let mut sess = engine.open_session("master", "sa").unwrap();
+        let first_rs = |out: Vec<ExecOutput>| {
+            out.into_iter()
+                .find_map(|o| match o {
+                    ExecOutput::ResultSet(r) => Some(r),
+                    _ => None,
+                })
+                .unwrap()
+        };
+
+        // 1. round_smalldatetime boundary: 29.998 rounds down, 29.999 rounds up
+        let rs_sdt = first_rs(
+            sess.execute_batch(
+                "SELECT CAST('2000-02-28 23:45:29.998' AS SMALLDATETIME),
+                        CAST('2000-02-28 23:45:29.999' AS SMALLDATETIME);",
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            rs_sdt.rows[0][0].to_display_string(),
+            "2000-02-28 23:45:00"
+        );
+        assert_eq!(
+            rs_sdt.rows[0][1].to_display_string(),
+            "2000-02-28 23:46:00"
+        );
+
+        // 2. Inline TVF with CTE + TOP referencing function parameters
+        sess.execute_batch(
+            "CREATE FUNCTION dbo.w15_itvf (@n INT, @needle VARCHAR(20))
+             RETURNS TABLE AS RETURN (
+                 WITH cte AS (SELECT TOP (@n) @needle AS val)
+                 SELECT val FROM cte
+             );",
+        )
+        .unwrap();
+        let rs_itvf = first_rs(
+            sess.execute_batch("SELECT val FROM dbo.w15_itvf(1, 'ok');")
+                .unwrap(),
+        );
+        assert_eq!(rs_itvf.rows, vec![vec![SqlValue::String("ok".into())]]);
+
+        // 3. SQL Server parse_money rules
+        let rs_mon = first_rs(
+            sess.execute_batch(
+                "SELECT CAST('$ ' AS MONEY), CAST('$.' AS MONEY), CAST('$ - .99' AS MONEY);",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs_mon.rows[0][0].to_display_string(), "0.0000");
+        assert_eq!(rs_mon.rows[0][1].to_display_string(), "0.0000");
+        assert_eq!(rs_mon.rows[0][2].to_display_string(), "-0.9900");
+        for bad_sql in [
+            "SELECT CAST('$.  100' AS MONEY);",
+            "SELECT CAST('$1.23E+10' AS MONEY);",
+            "SELECT CAST('₽100' AS MONEY);",
+            "SELECT CAST('₿100' AS MONEY);",
+            "SELECT CAST('₸100' AS MONEY);",
+        ] {
+            assert_eq!(
+                sess.execute_batch(bad_sql).unwrap_err().number,
+                293,
+                "expected Msg 293 for {bad_sql}"
+            );
+        }
+
+        // 4. Stored procedure @@TRANCOUNT mismatch raises Msg 266 without rolling back open txn
+        sess.execute_batch(
+            "CREATE TABLE dbo.w15_tx (v INT);
+             GO
+             CREATE PROCEDURE dbo.w15_begin_only AS
+             BEGIN
+                 BEGIN TRAN;
+                 INSERT INTO dbo.w15_tx VALUES (42);
+             END;",
+        )
+        .unwrap();
+        let tx_out = sess
+            .execute_batch("EXEC dbo.w15_begin_only; SELECT @@TRANCOUNT;")
+            .unwrap();
+        assert!(
+            tx_out
+                .iter()
+                .any(|o| matches!(o, ExecOutput::Error(e) if e.number == 266)),
+            "expected Msg 266 in batch outputs, got {tx_out:?}"
+        );
+        let tc_rs = tx_out
+            .into_iter()
+            .rev()
+            .find_map(|o| match o {
+                ExecOutput::ResultSet(r) => Some(r),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(tc_rs.rows[0][0], SqlValue::Int(1));
+        sess.execute_batch("COMMIT TRAN;").unwrap();
+        let final_tx = first_rs(sess.execute_batch("SELECT v FROM dbo.w15_tx;").unwrap());
+        assert_eq!(final_tx.rows, vec![vec![SqlValue::Int(42)]]);
+
+        // 5. sys.all_parameters metadata + 39-col sp_describe_first_result_set
+        sess.execute_batch(
+            "CREATE TYPE dbo.w15_tvp AS TABLE (id INT);
+             GO
+             CREATE FUNCTION dbo.w15_scal (@a INT, @v VARCHAR(MAX)) RETURNS NUMERIC(10,2) AS BEGIN RETURN 1.5; END;
+             GO
+             CREATE PROCEDURE dbo.w15_proc (@a INT, @t dbo.w15_tvp READONLY) AS SELECT @a;",
+        )
+        .unwrap();
+        let rs_ap = first_rs(
+            sess.execute_batch(
+                "SELECT parameter_id, name, max_length, precision, scale, is_output, is_readonly
+                 FROM sys.all_parameters
+                 WHERE object_id = OBJECT_ID('dbo.w15_scal')
+                 ORDER BY parameter_id;",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs_ap.rows.len(), 3);
+        assert_eq!(rs_ap.rows[0][0], SqlValue::Int(0));
+        assert_eq!(rs_ap.rows[0][3], SqlValue::TinyInt(10));
+        assert_eq!(rs_ap.rows[0][4], SqlValue::TinyInt(2));
+        assert_eq!(rs_ap.rows[0][5], SqlValue::Bit(true));
+        assert_eq!(rs_ap.rows[1][2], SqlValue::SmallInt(4));
+        assert_eq!(rs_ap.rows[1][3], SqlValue::TinyInt(10));
+        assert_eq!(rs_ap.rows[2][2], SqlValue::SmallInt(-1));
+
+        let rs_pp = first_rs(
+            sess.execute_batch(
+                "SELECT parameter_id, is_readonly FROM sys.all_parameters WHERE object_id = OBJECT_ID('dbo.w15_proc') ORDER BY parameter_id;",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs_pp.rows[0][1], SqlValue::Bit(false));
+        assert_eq!(rs_pp.rows[1][1], SqlValue::Bit(true));
+
+        let rs_desc = first_rs(
+            sess.execute_batch(
+                "EXEC sp_describe_first_result_set N'SELECT CAST(1 AS INT) AS a, CAST(''x'' AS NVARCHAR(10)) AS b';",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs_desc.columns.len(), 39);
+        assert_eq!(rs_desc.rows[0][7], SqlValue::TinyInt(10));
+        assert_eq!(rs_desc.rows[1][9], SqlValue::String("SQL_Latin1_General_CP1_CI_AS".into()));
     }
 }

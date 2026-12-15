@@ -1,4 +1,4 @@
-use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, Weekday};
+use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, Timelike, Weekday};
 use rusqlite::Connection;
 use rusqlite::functions::FunctionFlags;
 use rusqlite::types::{Value, ValueRef};
@@ -308,12 +308,68 @@ pub fn parse_datetimeoffset_any(raw: &str) -> Option<(NaiveDateTime, i16)> {
     Some((dt, 0))
 }
 
+pub fn round_dt_to_scale(dt: NaiveDateTime, scale: u32) -> NaiveDateTime {
+    let s = scale.min(7);
+    let ns = dt.time().nanosecond() as u64;
+    let base = dt
+        .date()
+        .and_hms_opt(dt.time().hour(), dt.time().minute(), dt.time().second())
+        .unwrap_or(dt);
+    if s == 0 {
+        return if ns >= 500_000_000 {
+            base.checked_add_signed(Duration::seconds(1)).unwrap_or(dt)
+        } else {
+            base
+        };
+    }
+    let step_ns = 10_u64.pow(9 - s);
+    let max_ticks = 10_u64.pow(s);
+    let ticks = (ns + step_ns / 2) / step_ns;
+    if ticks >= max_ticks {
+        base.checked_add_signed(Duration::seconds(1)).unwrap_or(dt)
+    } else {
+        let new_ns = (ticks * step_ns) as u32;
+        dt.date()
+            .and_hms_nano_opt(dt.time().hour(), dt.time().minute(), dt.time().second(), new_ns)
+            .unwrap_or(dt)
+    }
+}
+
+pub fn format_subsec_fraction(dt: NaiveDateTime, scale: u32) -> (NaiveDateTime, String) {
+    let s = scale.min(7);
+    let rounded = round_dt_to_scale(dt, s);
+    if s == 0 {
+        return (rounded, String::new());
+    }
+    let step_ns = 10_u64.pow(9 - s);
+    let ticks = (rounded.time().nanosecond() as u64) / step_ns;
+    (rounded, format!(".{:0width$}", ticks, width = s as usize))
+}
+
 pub fn format_datetimeoffset(dt: NaiveDateTime, offset_minutes: i16) -> String {
     let sign = if offset_minutes >= 0 { '+' } else { '-' };
     let abs = offset_minutes.abs();
     format!(
         "{} {}{:02}:{:02}",
         dt.format("%Y-%m-%d %H:%M:%S%.3f"),
+        sign,
+        abs / 60,
+        abs % 60
+    )
+}
+
+pub fn format_datetimeoffset_with_scale(
+    dt: NaiveDateTime,
+    offset_minutes: i16,
+    scale: u32,
+) -> String {
+    let (rounded, frac) = format_subsec_fraction(dt, scale);
+    let sign = if offset_minutes >= 0 { '+' } else { '-' };
+    let abs = offset_minutes.abs();
+    format!(
+        "{}{} {}{:02}:{:02}",
+        rounded.format("%Y-%m-%d %H:%M:%S"),
+        frac,
         sign,
         abs / 60,
         abs % 60

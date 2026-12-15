@@ -228,6 +228,19 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
             sid BLOB NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS __sys_server_principals_cache (
+            principal_id INTEGER PRIMARY KEY,
+            name TEXT NOT NULL UNIQUE COLLATE SQL_Latin1_General_CP1_CI_AS,
+            type TEXT NOT NULL DEFAULT 'S',
+            type_desc TEXT NOT NULL DEFAULT 'SQL_LOGIN',
+            is_disabled INTEGER NOT NULL DEFAULT 0,
+            create_date TEXT NULL,
+            modify_date TEXT NULL,
+            default_database_name TEXT NOT NULL DEFAULT 'master',
+            default_language_name TEXT NOT NULL DEFAULT 'us_english',
+            is_fixed_role INTEGER NOT NULL DEFAULT 0
+        );
+
         CREATE TABLE IF NOT EXISTS __sys_server_role_members_cache (
             role_principal_id INTEGER NOT NULL,
             member_principal_id INTEGER NOT NULL,
@@ -1712,13 +1725,35 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
         DROP VIEW IF EXISTS __view_sys_partitions;
         CREATE VIEW __view_sys_partitions AS
         SELECT
-            (4000000 + t.object_id * 10 + COALESCE(i.index_id, 0)) AS partition_id,
+            (4000000 + t.object_id * 10) AS partition_id,
             t.object_id AS object_id,
-            COALESCE(i.index_id, 0) AS index_id,
+            0 AS index_id,
             1 AS partition_number,
-            0 AS rows
+            (4000000 + t.object_id * 10) AS hobt_id,
+            0 AS rows,
+            0 AS filestream_filegroup_id,
+            0 AS data_compression,
+            'NONE' AS data_compression_desc,
+            0 AS xml_compression,
+            'OFF' AS xml_compression_desc
         FROM __sys_tables t
-        LEFT JOIN __sys_indexes i ON i.object_id = t.object_id;
+        WHERE NOT EXISTS (
+            SELECT 1 FROM __sys_indexes i WHERE i.object_id = t.object_id AND i.index_id = 1
+        )
+        UNION ALL
+        SELECT
+            (4000000 + i.object_id * 10 + i.index_id) AS partition_id,
+            i.object_id AS object_id,
+            i.index_id AS index_id,
+            1 AS partition_number,
+            (4000000 + i.object_id * 10 + i.index_id) AS hobt_id,
+            0 AS rows,
+            0 AS filestream_filegroup_id,
+            0 AS data_compression,
+            'NONE' AS data_compression_desc,
+            0 AS xml_compression,
+            'OFF' AS xml_compression_desc
+        FROM __sys_indexes i;
 
         DROP VIEW IF EXISTS __view_sys_allocation_units;
         CREATE VIEW __view_sys_allocation_units AS
@@ -1748,7 +1783,21 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
 
         DROP VIEW IF EXISTS __view_sys_server_principals;
         CREATE VIEW __view_sys_server_principals AS
-        SELECT 'sa' AS name, 1 AS principal_id, 'S' AS type, 'SQL_LOGIN' AS type_desc, 0 AS is_disabled, 'master' AS default_database_name;
+        SELECT
+            name,
+            principal_id,
+            CAST(X'01' AS BLOB) AS sid,
+            type,
+            type_desc,
+            is_disabled,
+            create_date,
+            modify_date,
+            default_database_name,
+            default_language_name,
+            CAST(NULL AS INTEGER) AS credential_id,
+            CAST(1 AS INTEGER) AS owning_principal_id,
+            is_fixed_role
+        FROM __sys_server_principals_cache;
 
         DROP VIEW IF EXISTS __view_sys_servers;
         CREATE VIEW __view_sys_servers AS
@@ -2296,6 +2345,14 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
 
         DROP VIEW IF EXISTS __view_sys_sysindexes;
         CREATE VIEW __view_sys_sysindexes AS
+        SELECT t.object_id AS id, 0 AS status, 0 AS indid, 0 AS minlen,
+               0 AS keycnt, 1 AS groupid, 0 AS dpages, 0 AS reserved,
+               0 AS used, 0 AS rowcnt, 0 AS rowmodctr, CAST(NULL AS TEXT) AS name
+        FROM __sys_tables t
+        WHERE NOT EXISTS (
+            SELECT 1 FROM __sys_indexes i WHERE i.object_id = t.object_id AND i.index_id = 1
+        )
+        UNION ALL
         SELECT object_id AS id, 0 AS status, index_id AS indid, 0 AS minlen,
                1 AS keycnt, 1 AS groupid, 0 AS dpages, 0 AS reserved,
                0 AS used, 0 AS rowcnt, 0 AS rowmodctr, name
@@ -2549,6 +2606,74 @@ pub fn sync_databases_cache(
             let _ = conn.execute_batch("ROLLBACK;");
             Err(e)
         }
+    }
+}
+
+pub fn sync_server_principals_cache(
+    conn: &Connection,
+    rows: &[(i64, String, i64, String, String)],
+) -> Result<(), SqlError> {
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT principal_id, name, is_disabled, default_database_name, COALESCE(create_date, '') FROM __sys_server_principals_cache ORDER BY principal_id",
+    ) && let Ok(existing) = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+        ))
+    }) {
+        let mut cur = Vec::with_capacity(rows.len());
+        let mut ok = true;
+        for row in existing {
+            match row {
+                Ok(r) => cur.push(r),
+                Err(_) => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            let mut want = rows.to_vec();
+            cur.sort();
+            want.sort();
+            if cur == want {
+                return Ok(());
+            }
+        }
+    }
+
+    let managed_tx = conn.is_autocommit();
+    if managed_tx {
+        conn.execute_batch("BEGIN IMMEDIATE;")
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+    }
+    let res = (|| -> Result<(), SqlError> {
+        conn.execute("DELETE FROM __sys_server_principals_cache", [])
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        for (pid, name, is_disabled, default_db, create_date) in rows {
+            conn.execute(
+                "INSERT INTO __sys_server_principals_cache (principal_id, name, type, type_desc, is_disabled, create_date, modify_date, default_database_name, default_language_name, is_fixed_role) VALUES (?1, ?2, 'S', 'SQL_LOGIN', ?3, ?4, ?4, ?5, 'us_english', 0)",
+                params![pid, name, is_disabled, create_date, default_db],
+            )
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        }
+        Ok(())
+    })();
+    if managed_tx {
+        match res {
+            Ok(()) => conn
+                .execute_batch("COMMIT;")
+                .map_err(|e| SqlError::internal(e.to_string())),
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK;");
+                Err(e)
+            }
+        }
+    } else {
+        res
     }
 }
 
@@ -3035,7 +3160,24 @@ pub fn drop_module(
     if if_exists {
         return Ok(());
     }
-    Err(SqlError::invalid_object(&format!("{schema_name}.{name}")))
+    let kind_word = match expected_type {
+        "P" => "procedure",
+        "FN" | "IF" | "TF" => "function",
+        "V" => "view",
+        "TR" => "trigger",
+        _ => "object",
+    };
+    let display = if schema_name.eq_ignore_ascii_case("dbo") {
+        name.to_string()
+    } else {
+        format!("{schema_name}.{name}")
+    };
+    Err(SqlError::new(
+        3701,
+        11,
+        5,
+        format!("Cannot drop the {kind_word} '{display}', because it does not exist or you do not have permission."),
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4666,7 +4808,13 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
                 sys_col(2, "object_id", SqlType::Int, false),
                 sys_col(3, "index_id", SqlType::Int, false),
                 sys_col(4, "partition_number", SqlType::Int, false),
-                sys_col(5, "rows", SqlType::BigInt, true),
+                sys_col(5, "hobt_id", SqlType::BigInt, false),
+                sys_col(6, "rows", SqlType::BigInt, true),
+                sys_col(7, "filestream_filegroup_id", SqlType::SmallInt, false),
+                sys_col(8, "data_compression", SqlType::TinyInt, false),
+                sys_col(9, "data_compression_desc", SqlType::NVarChar(Some(60)), true),
+                sys_col(10, "xml_compression", SqlType::Bit, true),
+                sys_col(11, "xml_compression_desc", SqlType::NVarChar(Some(60)), true),
             ],
         )),
         ("SYS", "ALLOCATION_UNITS") => Some((
@@ -4713,10 +4861,17 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
             vec![
                 sys_col(1, "name", SqlType::NVarChar(Some(128)), false),
                 sys_col(2, "principal_id", SqlType::Int, false),
-                sys_col(3, "type", SqlType::Char(1), false),
-                sys_col(4, "type_desc", SqlType::NVarChar(Some(60)), true),
-                sys_col(5, "is_disabled", SqlType::Bit, true),
-                sys_col(6, "default_database_name", SqlType::NVarChar(Some(128)), true),
+                sys_col(3, "sid", SqlType::VarBinary(Some(85)), true),
+                sys_col(4, "type", SqlType::Char(1), false),
+                sys_col(5, "type_desc", SqlType::NVarChar(Some(60)), true),
+                sys_col(6, "is_disabled", SqlType::Bit, true),
+                sys_col(7, "create_date", SqlType::DateTime, true),
+                sys_col(8, "modify_date", SqlType::DateTime, true),
+                sys_col(9, "default_database_name", SqlType::NVarChar(Some(128)), true),
+                sys_col(10, "default_language_name", SqlType::NVarChar(Some(128)), true),
+                sys_col(11, "credential_id", SqlType::Int, true),
+                sys_col(12, "owning_principal_id", SqlType::Int, true),
+                sys_col(13, "is_fixed_role", SqlType::Bit, false),
             ],
         )),
         ("SYS", "SYSPROCESSES") | ("DBO", "SYSPROCESSES") => Some((

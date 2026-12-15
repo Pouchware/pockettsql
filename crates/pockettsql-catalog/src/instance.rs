@@ -24,7 +24,7 @@ use crate::replication::{ReplicationHook, WalArchiver};
 use crate::schema::{
     ModuleMeta, SecurityPolicyMeta, TableMeta, TemporalMeta, TriggerMeta, ensure_schema,
     initialize_db_catalog, initialize_msdb_agent_tables, sync_databases_cache,
-    sync_linked_logins_cache, sync_servers_cache,
+    sync_linked_logins_cache, sync_server_principals_cache, sync_servers_cache,
 };
 use crate::writer::WriteCoordinator;
 
@@ -767,6 +767,10 @@ impl Instance {
             [],
         );
         let _ = master.execute(
+            "ALTER TABLE __master_logins ADD COLUMN is_disabled INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = master.execute(
             "ALTER TABLE __master_databases ADD COLUMN owner_name TEXT NOT NULL DEFAULT 'sa'",
             [],
         );
@@ -1309,6 +1313,7 @@ impl Instance {
         }
         let dbs = self.list_databases()?;
         sync_databases_cache(conn, &dbs)?;
+        sync_server_principals_cache(conn, &self.server_principal_rows())?;
         self.initialized_dbs.lock().insert(key, target_ver);
         Ok(())
     }
@@ -1330,13 +1335,15 @@ impl Instance {
         }
         let dbs = self.list_databases()?;
         sync_databases_cache(conn, &dbs)?;
+        sync_server_principals_cache(conn, &self.server_principal_rows())?;
         self.initialized_dbs.lock().insert(key, target_ver);
         Ok(target_ver)
     }
 
     pub fn sync_connection_db_cache(&self, conn: &Connection) -> Result<(), SqlError> {
         let dbs = self.list_databases()?;
-        sync_databases_cache(conn, &dbs)
+        sync_databases_cache(conn, &dbs)?;
+        sync_server_principals_cache(conn, &self.server_principal_rows())
     }
 
     pub fn is_database_restoring(&self, db_name: &str) -> bool {
@@ -1752,7 +1759,13 @@ impl Instance {
         Ok(())
     }
 
-    pub fn alter_login(&self, name: &str, password: Option<&str>) -> Result<(), SqlError> {
+    pub fn alter_login(
+        &self,
+        name: &str,
+        password: Option<&str>,
+        enable: Option<bool>,
+        default_database: Option<&str>,
+    ) -> Result<(), SqlError> {
         let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
         let master = self.open_raw_db("master", rt)?;
         let existing: Option<String> = master
@@ -1771,6 +1784,23 @@ impl Instance {
                 .execute(
                     "UPDATE __master_logins SET password = ?1 WHERE name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
                     params![hashed, name],
+                )
+                .map_err(|e| SqlError::internal(e.to_string()))?;
+        }
+        if let Some(en) = enable {
+            let dis: i64 = if en { 0 } else { 1 };
+            master
+                .execute(
+                    "UPDATE __master_logins SET is_disabled = ?1 WHERE name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                    params![dis, name],
+                )
+                .map_err(|e| SqlError::internal(e.to_string()))?;
+        }
+        if let Some(ddb) = default_database {
+            master
+                .execute(
+                    "UPDATE __master_logins SET default_database = ?1 WHERE name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                    params![ddb, name],
                 )
                 .map_err(|e| SqlError::internal(e.to_string()))?;
         }
@@ -1819,10 +1849,47 @@ impl Instance {
     pub fn refresh_principals_cache(&self) {
         let (roles, memberships) = self.server_role_snapshot();
         let logins = self.login_snapshot();
-        let mut w = self.server_principals.write();
-        w.roles = roles;
-        w.memberships = memberships;
-        w.logins = logins;
+        {
+            let mut w = self.server_principals.write();
+            w.roles = roles;
+            w.memberships = memberships;
+            w.logins = logins;
+        }
+        self.db_catalog_version.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn server_principal_rows(&self) -> Vec<(i64, String, i64, String, String)> {
+        let mut out = vec![(
+            1i64,
+            "sa".to_string(),
+            0i64,
+            "master".to_string(),
+            "2003-04-08 09:10:42.287".to_string(),
+        )];
+        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
+        let Ok(master) = self.open_raw_db("master", rt) else {
+            return out;
+        };
+        if let Ok(mut stmt) = master.prepare(
+            "SELECT rowid, name, COALESCE(is_disabled, 0), COALESCE(default_database, 'master'), COALESCE(create_date, '') FROM __master_logins ORDER BY rowid",
+        ) && let Ok(mut rows) = stmt.query([])
+        {
+            while let Ok(Some(r)) = rows.next() {
+                if let (Ok(rid), Ok(name), Ok(dis), Ok(ddb), Ok(cd)) = (
+                    r.get::<_, i64>(0),
+                    r.get::<_, String>(1),
+                    r.get::<_, i64>(2),
+                    r.get::<_, String>(3),
+                    r.get::<_, String>(4),
+                ) {
+                    if name.eq_ignore_ascii_case("sa") {
+                        continue;
+                    }
+                    out.push((rid + 255, name, dis, ddb, cd));
+                }
+            }
+        }
+        out
     }
 
     pub fn allocate_tx_id(&self) -> i64 {

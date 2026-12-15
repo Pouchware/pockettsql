@@ -1,4 +1,4 @@
-use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
+use chrono::{NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 use pockettsql_types::{ExecOutput, ResultSet, SqlError, SqlValue};
 use std::collections::HashSet;
 
@@ -108,6 +108,12 @@ pub fn exec_outputs_to_outcomes(
                         if include_rowcount && !is_select && count > 0 {
                             out.push(Outcome::RowCount(count));
                         }
+                    }
+                    ExecOutput::Error(e) => {
+                        out.push(Outcome::Error {
+                            code: e.number,
+                            message: e.message,
+                        });
                     }
                     ExecOutput::Message(_)
                     | ExecOutput::EnvDbChange { .. }
@@ -652,10 +658,22 @@ fn cells_equivalent_opts(exp: &str, act: &str, allow_empty_as_null: bool) -> boo
         }
     }
     // Date / DateTime formatting parity (JDBC vs dotnet MM/DD/YYYY vs ISO YYYY-MM-DD)
-    if let (Some(edt), Some(adt)) = (parse_datetime_like(et), parse_datetime_like(at))
-        && edt == adt
-    {
-        return true;
+    if let (Some(edt), Some(adt)) = (parse_datetime_like(et), parse_datetime_like(at)) {
+        if edt == adt {
+            return true;
+        }
+        // In .NET SqlDataReader.GetValue().ToString(), fractional sub-seconds are omitted
+        // (e.g. "12/13/2000 12:58:23" for "2000-12-13 12:58:23.123").
+        if allow_empty_as_null
+            && !et.contains('.')
+            && edt.0 == adt.0
+            && edt.2 == adt.2
+            && edt.1.hour() == adt.1.hour()
+            && edt.1.minute() == adt.1.minute()
+            && edt.1.second() == adt.1.second()
+        {
+            return true;
+        }
     }
     // Time formatting parity (trailing fractional zeroes)
     if let (Some(etm), Some(atm)) = (parse_time_like(et), parse_time_like(at))

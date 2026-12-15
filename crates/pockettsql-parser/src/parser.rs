@@ -3257,6 +3257,7 @@ impl<'a> Parser<'a> {
             let mut min_value: Option<i64> = None;
             let mut max_value: Option<i64> = None;
             let mut cycle = false;
+            let mut cache: Option<i64> = None;
             loop {
                 if self.eat_kw("AS") {
                     let _ = self.parse_sql_type()?;
@@ -3272,6 +3273,15 @@ impl<'a> Parser<'a> {
                     max_value = Some(self.parse_i64_lit()?);
                 } else if self.eat_kw("CYCLE") {
                     cycle = true;
+                } else if self.eat_kw("CACHE") {
+                    if matches!(
+                        self.peek().map(|t| &t.kind),
+                        Some(TokenKind::IntLit(_) | TokenKind::Minus)
+                    ) {
+                        cache = Some(self.parse_i64_lit()?);
+                    } else {
+                        cache = None;
+                    }
                 } else if self.eat_kw("NO") {
                     if self.eat_kw("CYCLE") {
                         cycle = false;
@@ -3279,6 +3289,8 @@ impl<'a> Parser<'a> {
                         min_value = None;
                     } else if self.eat_kw("MAXVALUE") {
                         max_value = None;
+                    } else if self.eat_kw("CACHE") {
+                        cache = None;
                     } else {
                         self.advance();
                     }
@@ -3293,6 +3305,7 @@ impl<'a> Parser<'a> {
                 min_value,
                 max_value,
                 cycle,
+                cache,
             });
         }
 
@@ -4792,11 +4805,16 @@ impl<'a> Parser<'a> {
         if self.eat_kw("LOGIN") {
             let name = self.parse_identifier()?;
             let mut password = None;
+            let mut enable = None;
+            let mut default_database = None;
             if self.eat_kw("WITH") {
                 loop {
                     if self.eat_kw("PASSWORD") {
                         self.expect_tok(&TokenKind::Eq)?;
                         password = Some(self.parse_ident_or_string()?);
+                    } else if self.eat_kw("DEFAULT_DATABASE") {
+                        self.expect_tok(&TokenKind::Eq)?;
+                        default_database = Some(self.parse_ident_or_string()?);
                     } else if !self.is_stmt_end() {
                         let _key = self.parse_identifier()?;
                         if self.eat_tok(&TokenKind::Eq) && !self.is_stmt_end() {
@@ -4807,10 +4825,17 @@ impl<'a> Parser<'a> {
                         break;
                     }
                 }
-            } else if self.eat_kw("ENABLE") || self.eat_kw("DISABLE") {
-                // accepted
+            } else if self.eat_kw("ENABLE") {
+                enable = Some(true);
+            } else if self.eat_kw("DISABLE") {
+                enable = Some(false);
             }
-            return Ok(Stmt::AlterLogin { name, password });
+            return Ok(Stmt::AlterLogin {
+                name,
+                password,
+                enable,
+                default_database,
+            });
         }
         if self.eat_kw("AUTHORIZATION") {
             self.expect_kw("ON")?;

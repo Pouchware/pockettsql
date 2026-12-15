@@ -4803,4 +4803,84 @@ mod tests {
         let rs_host = first_rs(sess.execute_batch("SELECT * FROM sys.dm_os_host_info;").unwrap());
         assert_eq!(rs_host.rows[0].len(), 6);
     }
+
+    #[test]
+    fn wave11_babelfish_tsql_compat() {
+        let inst = Instance::in_memory().unwrap();
+        let eng = Engine::new(inst);
+        let mut sess = eng.open_session("master", "sa").unwrap();
+        let first_rs = |out: Vec<ExecOutput>| {
+            out.into_iter()
+                .find_map(|o| match o {
+                    ExecOutput::ResultSet(r) => Some(r),
+                    _ => None,
+                })
+                .unwrap()
+        };
+
+        // 1. PK/UNIQUE WITH (...) ON [PRIMARY] and TEXTIMAGE_ON [PRIMARY]
+        sess.execute_batch(
+            "CREATE TABLE dbo.w11_tbl (
+                 a INT NOT NULL,
+                 b INT NOT NULL,
+                 c NVARCHAR(MAX),
+                 PRIMARY KEY CLUSTERED (a ASC, b ASC) WITH (PAD_INDEX = OFF, ALLOW_ROW_LOCKS = ON) ON [PRIMARY]
+             ) ON [PRIMARY] TEXTIMAGE_ON [PRIMARY];
+             INSERT INTO dbo.w11_tbl VALUES (1, 2, N'ok');",
+        )
+        .unwrap();
+
+        // 2. CREATE LOGIN variants
+        sess.execute_batch(
+            "CREATE LOGIN w11_r1 WITH PASSWORD = 'abc' MUST_CHANGE, CHECK_EXPIRATION = ON;
+             GO
+             CREATE LOGIN w11_r2 WITH PASSWORD = 0x789DEF HASHED MUST_CHANGE, DEFAULT_LANGUAGE = english;
+             GO
+             CREATE LOGIN w11_r3 FROM WINDOWS;
+             GO
+             CREATE LOGIN w11_r4 FROM CERTIFICATE w11_cert;
+             GO
+             CREATE LOGIN w11_r5 WITH PASSWORD = 'xyz', SID = 0x123ABC;",
+        )
+        .unwrap();
+
+        // 3. Unicode SQL Server currency symbols in parse_money
+        let rs_m = first_rs(
+            sess.execute_batch(
+                "SELECT CAST(N'৲10056367,098.23' AS MONEY),
+                        CAST(N'฿1043,79,123' AS MONEY),
+                        CAST(N'₩104320.123' AS MONEY),
+                        CAST(N'￥10032.123' AS MONEY);",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs_m.rows[0][0].to_display_string(), "10056367098.2300");
+        assert_eq!(rs_m.rows[0][1].to_display_string(), "104379123.0000");
+        assert_eq!(rs_m.rows[0][2].to_display_string(), "104320.1230");
+        assert_eq!(rs_m.rows[0][3].to_display_string(), "10032.1230");
+
+        // 4. UNION ORDER BY first-branch alias vs invalid second-branch qualifier (Msg 207)
+        sess.execute_batch(
+            "CREATE TABLE dbo.w11_u1 (c1 INT);
+             CREATE TABLE dbo.w11_u2 (c2 INT);
+             INSERT INTO dbo.w11_u1 VALUES (2);
+             INSERT INTO dbo.w11_u2 VALUES (1);",
+        )
+        .unwrap();
+        let rs_u = first_rs(
+            sess.execute_batch(
+                "SELECT u.c1 FROM dbo.w11_u1 u UNION SELECT c2 FROM dbo.w11_u2 ORDER BY u.c1;",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs_u.rows.len(), 2);
+        assert_eq!(
+            sess.execute_batch(
+                "SELECT c1 FROM dbo.w11_u1 UNION SELECT c2 FROM dbo.w11_u2 ORDER BY w11_u2.c2;",
+            )
+            .unwrap_err()
+            .number,
+            207
+        );
+    }
 }

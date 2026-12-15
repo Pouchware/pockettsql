@@ -634,15 +634,12 @@ pub fn lower_select_with_ctx(
                                     && sc.display_name.eq_ignore_ascii_case(col_name)
                             })
                         } else {
-                            None
-                        }
-                        .or_else(|| {
                             let mut matches = columns
                                 .iter()
                                 .enumerate()
                                 .filter(|(_, c)| c.name.eq_ignore_ascii_case(col_name));
                             matches.next().map(|(i, _)| i)
-                        });
+                        };
                         if let Some(idx) = found_idx {
                             obs.push(format!("{} {dir}", idx + 1));
                             continue;

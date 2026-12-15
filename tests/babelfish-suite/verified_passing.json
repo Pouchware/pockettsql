@@ -1,7 +1,7 @@
 {
   "upstream_commit": "b55c6fb9fb3ae3d3b363f583b3a7a16c76802664",
   "total_suites": 1465,
-  "passed_count": 431,
+  "passed_count": 432,
   "passing": [
     "JDBC/206_1",
     "JDBC/220_1",
@@ -81,6 +81,7 @@
     "JDBC/BABEL-2086",
     "JDBC/BABEL-2086-vu",
     "JDBC/BABEL-2089",
+    "JDBC/BABEL-2117",
     "JDBC/BABEL-2170",
     "JDBC/BABEL-2208",
     "JDBC/BABEL-2208-vu",

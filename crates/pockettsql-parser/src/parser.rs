@@ -6968,6 +6968,17 @@ impl<'a> Parser<'a> {
                                 }));
                             } else if self.eat_tok(&TokenKind::Star) {
                                 args.push(FunctionArg::Star);
+                            } else if self.check_kw("DEFAULT")
+                                && matches!(
+                                    self.peek_n(1),
+                                    Some(Token {
+                                        kind: TokenKind::Comma | TokenKind::RParen,
+                                        ..
+                                    })
+                                )
+                            {
+                                self.advance();
+                                args.push(FunctionArg::Expr(Expr::Default));
                             } else {
                                 args.push(FunctionArg::Expr(self.parse_expr()?));
                             }
@@ -7219,6 +7230,17 @@ impl<'a> Parser<'a> {
                                 }));
                             } else if self.eat_tok(&TokenKind::Star) {
                                 args.push(FunctionArg::Star);
+                            } else if self.check_kw("DEFAULT")
+                                && matches!(
+                                    self.peek_n(1),
+                                    Some(Token {
+                                        kind: TokenKind::Comma | TokenKind::RParen,
+                                        ..
+                                    })
+                                )
+                            {
+                                self.advance();
+                                args.push(FunctionArg::Expr(Expr::Default));
                             } else {
                                 args.push(FunctionArg::Expr(self.parse_expr()?));
                             }
@@ -7743,7 +7765,6 @@ fn is_clause_boundary_kw(s: &str) -> bool {
             | "OUTER"
             | "JOIN"
             | "APPLY"
-            | "OFFSET"
             | "FETCH"
             | "FOR"
             | "OPTION"

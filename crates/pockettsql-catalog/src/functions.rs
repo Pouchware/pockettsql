@@ -1398,6 +1398,21 @@ pub fn register_sqlite_extensions(
         }
         dec_bin_op(v1, v2, |a, b| a.checked_div(b))
     })?;
+    let rt_dmod = Arc::clone(&runtime);
+    conn.create_scalar_function("tsql_dec_mod", 2, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, move |ctx| {
+        let v1 = ctx.get_raw(0);
+        let v2 = ctx.get_raw(1);
+        if matches!(v1, ValueRef::Null) || matches!(v2, ValueRef::Null) {
+            return Ok(Value::Null);
+        }
+        let g = rt_dmod.read();
+        let suppress = g.arithignore || (!g.arithabort && !g.ansi_warnings);
+        drop(g);
+        if suppress && let Ok(d2) = value_ref_to_decimal(v2) && d2.unscaled == 0 {
+            return Ok(Value::Null);
+        }
+        dec_bin_op(v1, v2, |a, b| a.checked_rem(b))
+    })?;
     conn.create_scalar_function("tsql_dec_neg", 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
         let v = ctx.get_raw(0);
         if matches!(v, ValueRef::Null) {

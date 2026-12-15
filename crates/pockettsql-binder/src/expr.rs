@@ -399,6 +399,16 @@ pub fn lower_expr(
                             sql_type: widen_numeric(&l.sql_type, &r.sql_type),
                             nullable,
                         })
+                    } else if l.sql_type.is_decimal() || r.sql_type.is_decimal() {
+                        let scale = dec_scale(&l.sql_type).max(dec_scale(&r.sql_type));
+                        Ok(BoundExpr {
+                            sql: format!("tsql_dec_mod({}, {})", l.sql, r.sql),
+                            sql_type: SqlType::Decimal {
+                                precision: 38,
+                                scale,
+                            },
+                            nullable,
+                        })
                     } else {
                         Ok(BoundExpr {
                             sql: format!("(({}) % ({}))", l.sql, r.sql),

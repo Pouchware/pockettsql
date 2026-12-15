@@ -4883,4 +4883,95 @@ mod tests {
             207
         );
     }
+
+    #[test]
+    fn wave12_babelfish_tsql_compat() {
+        let inst = Instance::in_memory().unwrap();
+        let eng = Engine::new(inst);
+        let mut sess = eng.open_session("master", "sa").unwrap();
+        let first_rs = |out: Vec<ExecOutput>| {
+            out.into_iter()
+                .find_map(|o| match o {
+                    ExecOutput::ResultSet(r) => Some(r),
+                    _ => None,
+                })
+                .unwrap()
+        };
+
+        // 1. 24-column sp_describe_undeclared_parameters with real table column inference
+        sess.execute_batch(
+            "CREATE TABLE dbo.w12_t (id INT, a MONEY, b DATETIME);",
+        )
+        .unwrap();
+        let rs_desc = first_rs(
+            sess.execute_batch(
+                "EXEC sp_describe_undeclared_parameters N'INSERT INTO dbo.w12_t(id, a, b) VALUES (@P1, @P2, @P3)';",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs_desc.columns.len(), 24);
+        assert_eq!(rs_desc.rows.len(), 3);
+        assert_eq!(rs_desc.rows[0][3], SqlValue::String("int".into()));
+        assert_eq!(rs_desc.rows[0][22], SqlValue::Int(38));
+        assert_eq!(rs_desc.rows[1][3], SqlValue::String("money".into()));
+        assert_eq!(rs_desc.rows[1][22], SqlValue::Int(110));
+        assert_eq!(rs_desc.rows[2][3], SqlValue::String("datetime".into()));
+        assert_eq!(rs_desc.rows[2][22], SqlValue::Int(111));
+
+        // 2. Exact decimal/numeric/money modulo (%)
+        let rs_mod = first_rs(
+            sess.execute_batch(
+                "SELECT CAST(23 AS INT) % CAST(10.00 AS NUMERIC(10,2)),
+                        CAST(2.3 AS NUMERIC(20,9)) % CAST(10 AS INT);",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs_mod.rows[0][0].to_display_string(), "3.00");
+        assert_eq!(rs_mod.rows[0][1].to_display_string(), "2.300000000");
+
+        // 3. OFFSET as unquoted column name & alias inside CREATE VIEW
+        sess.execute_batch(
+            "CREATE TABLE dbo.w12_do (offset INT);
+             INSERT INTO dbo.w12_do VALUES (1);
+             GO
+             CREATE VIEW dbo.w12_v AS SELECT do.offset offset FROM dbo.w12_do do WHERE offset = 1;",
+        )
+        .unwrap();
+        let rs_v = first_rs(sess.execute_batch("SELECT offset FROM dbo.w12_v;").unwrap());
+        assert_eq!(rs_v.rows[0][0], SqlValue::Int(1));
+
+        // 4. DEFAULT keyword in scalar UDF arguments
+        sess.execute_batch(
+            "CREATE FUNCTION dbo.w12_add(@a INT, @b INT = 5) RETURNS INT AS BEGIN RETURN @a + @b; END;",
+        )
+        .unwrap();
+        let rs_udf = first_rs(
+            sess.execute_batch("SELECT dbo.w12_add(10, DEFAULT);").unwrap(),
+        );
+        assert_eq!(rs_udf.rows[0][0], SqlValue::Int(15));
+
+        // 5. 3-part qualified ORDER BY on UNION + second-branch rejection
+        sess.execute_batch(
+            "CREATE TABLE dbo.w12_u1 (c1 INT);
+             CREATE TABLE dbo.w12_u2 (c2 INT);
+             INSERT INTO dbo.w12_u1 VALUES (2);
+             INSERT INTO dbo.w12_u2 VALUES (1);",
+        )
+        .unwrap();
+        let rs_u = first_rs(
+            sess.execute_batch(
+                "SELECT c1 FROM dbo.w12_u1 UNION SELECT c2 FROM dbo.w12_u2 ORDER BY dbo.w12_u1.c1;",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs_u.rows.len(), 2);
+        assert_eq!(
+            sess.execute_batch(
+                "SELECT c1 FROM dbo.w12_u1 UNION SELECT c2 FROM dbo.w12_u2 ORDER BY dbo.w12_u2.c2;",
+            )
+            .unwrap_err()
+            .number,
+            207
+        );
+    }
 }

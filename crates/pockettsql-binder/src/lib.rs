@@ -7,7 +7,8 @@ pub mod subst;
 pub use binder::{
     BindContext, BoundParamOrigin, BoundQuery, BoundWrite, EmptySessionVars, ScopeColumn,
     SessionVarsView, bind_delete, bind_insert, bind_insert_with_identity, bind_select, bind_update,
-    describe_undeclared_parameters, infer_param_type_from_expr,
+    describe_undeclared_parameters, describe_undeclared_parameters_with_conn,
+    infer_param_type_from_expr,
 };
 pub use ddl::{
     build_temp_table_ddl, execute_alter_table, execute_create_index,

@@ -128,6 +128,34 @@ fn run_sql_or_mix(
                 if cleaned.trim().is_empty() {
                     continue;
                 }
+                let first_code = cleaned
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with("--"));
+                if first_code
+                    .is_some_and(|l| l.starts_with("prepst#!#") || l.starts_with("storedproc#!#"))
+                {
+                    for raw_line in cleaned.lines() {
+                        let line = raw_line.trim();
+                        if line.is_empty() || line.starts_with('#') || line.starts_with("--") {
+                            continue;
+                        }
+                        if line.starts_with("prepst#!#") {
+                            handle_prepst(ctx, line, show_rc, outcomes);
+                        } else if line.starts_with("storedproc#!#") {
+                            handle_storedproc(ctx, line, show_rc, outcomes);
+                        } else {
+                            let items = ctx.active_session_mut().execute_batch_stream(line);
+                            exec_outputs_to_outcomes(
+                                Ok(items),
+                                show_rc,
+                                ignore_columns.as_ref(),
+                                outcomes,
+                            );
+                        }
+                    }
+                    continue;
+                }
                 if let Some(st_ms) = ctx.statement_timeout_ms
                     && ctx.sessions.len() > 1
                     && cleaned.to_ascii_lowercase().contains("sp_getapplock")
@@ -1275,7 +1303,27 @@ fn parse_txt_param(
     let name = fields[1].trim().to_string();
     let val_str = fields[2].trim();
 
-    let (sql_type, type_decl) = parse_txt_sql_type(type_str);
+    let (mut sql_type, mut type_decl) = parse_txt_sql_type(type_str);
+    let mut dt_scale: Option<u8> = None;
+    if fields.len() >= 4
+        && (type_str.eq_ignore_ascii_case("datetime2")
+            || type_str.eq_ignore_ascii_case("time")
+            || type_str.eq_ignore_ascii_case("datetimeoffset"))
+        && let Ok(s) = fields[3].trim().parse::<u8>()
+        && s <= 7
+    {
+        dt_scale = Some(s);
+        if type_str.eq_ignore_ascii_case("datetime2") {
+            sql_type = SqlType::DateTime2(s);
+            type_decl = format!("DATETIME2({s})");
+        } else if type_str.eq_ignore_ascii_case("time") {
+            sql_type = SqlType::Time(s);
+            type_decl = format!("TIME({s})");
+        } else {
+            sql_type = SqlType::DateTimeOffset(s);
+            type_decl = format!("DATETIMEOFFSET({s})");
+        }
+    }
     let value = if val_str.eq_ignore_ascii_case("<NULL>") {
         SqlValue::Null
     } else if type_str.eq_ignore_ascii_case("text")
@@ -1294,7 +1342,21 @@ fn parse_txt_param(
             SqlValue::String(val_str.to_string())
         }
     } else {
-        parse_txt_value(val_str, &sql_type)?
+        let parsed = parse_txt_value(val_str, &sql_type)?;
+        if let Some(s) = dt_scale {
+            match parsed {
+                SqlValue::DateTime2(dt) => {
+                    SqlValue::DateTime2(pockettsql_catalog::tz::round_dt_to_scale(dt, u32::from(s)))
+                }
+                SqlValue::DateTimeOffset { dt, offset_minutes } => SqlValue::DateTimeOffset {
+                    dt: pockettsql_catalog::tz::round_dt_to_scale(dt, u32::from(s)),
+                    offset_minutes,
+                },
+                other => other,
+            }
+        } else {
+            parsed
+        }
     };
 
     let pname = if name.is_empty() {

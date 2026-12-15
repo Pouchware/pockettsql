@@ -1228,6 +1228,14 @@ impl<'a> Parser<'a> {
                 } else {
                     (None, None)
                 };
+                if self.check_kw("UNION") || self.check_kw("INTERSECT") || self.check_kw("EXCEPT") {
+                    return Err(SqlError::new(
+                        10734,
+                        15,
+                        1,
+                        "Variable assignment is not allowed in a statement containing a top level UNION, INTERSECT or EXCEPT operator.",
+                    ));
+                }
                 return Ok(Stmt::SelectAssign(SelectAssignStmt {
                     ctes,
                     distinct,
@@ -1632,6 +1640,32 @@ impl<'a> Parser<'a> {
         };
 
         let top = self.parse_top_clause()?;
+
+        if matches!(
+            self.peek(),
+            Some(Token {
+                kind: TokenKind::Var(_),
+                ..
+            })
+        ) && matches!(
+            self.peek_n(1),
+            Some(Token {
+                kind: TokenKind::Eq
+                    | TokenKind::PlusEq
+                    | TokenKind::MinusEq
+                    | TokenKind::StarEq
+                    | TokenKind::SlashEq
+                    | TokenKind::PercentEq,
+                ..
+            })
+        ) {
+            return Err(SqlError::new(
+                10734,
+                15,
+                1,
+                "Variable assignment is not allowed in a statement containing a top level UNION, INTERSECT or EXCEPT operator.",
+            ));
+        }
 
         let mut projection = Vec::new();
         loop {
@@ -4378,8 +4412,30 @@ impl<'a> Parser<'a> {
         } else {
             Vec::new()
         };
+        if self.eat_kw("WITH") {
+            loop {
+                let _ = self.parse_identifier()?;
+                if !self.eat_tok(&TokenKind::Comma) {
+                    break;
+                }
+            }
+        }
         self.expect_kw("AS")?;
-        let query = Box::new(self.parse_select()?);
+        let query = if self.eat_kw("WITH") {
+            let ctes = self.parse_cte_list()?;
+            let mut q = self.parse_select()?;
+            if q.ctes.is_empty() {
+                q.ctes = ctes;
+            }
+            Box::new(q)
+        } else {
+            Box::new(self.parse_select()?)
+        };
+        if self.check_kw("WITH") && self.check_kw_at(1, "CHECK") {
+            self.advance();
+            self.expect_kw("CHECK")?;
+            self.expect_kw("OPTION")?;
+        }
         let raw_sql = self.slice_raw(start_tok_idx, self.pos);
         Ok(Stmt::CreateView(CreateViewStmt {
             name,

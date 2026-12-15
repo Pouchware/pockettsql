@@ -624,8 +624,9 @@ fn cells_equivalent_opts(exp: &str, act: &str, allow_empty_as_null: bool) -> boo
     if let (Some(eb), Some(ab)) = (parse_bit_str(et), parse_bit_str(at)) {
         return eb == ab;
     }
-    // Binary/hex aliases (0xAABB == aabb == AABB)
-    if let (Some(eh), Some(ah)) = (normalize_hex_str(et), normalize_hex_str(at))
+    // Binary/hex aliases (0xAABB == aabb == AABB == "") when at least one side has 0x prefix
+    if (et.starts_with("0x") || et.starts_with("0X") || at.starts_with("0x") || at.starts_with("0X"))
+        && let (Some(eh), Some(ah)) = (strip_optional_hex(et), strip_optional_hex(at))
         && eh == ah
     {
         return true;
@@ -705,8 +706,8 @@ fn parse_bit_str(s: &str) -> Option<bool> {
     }
 }
 
-fn normalize_hex_str(s: &str) -> Option<String> {
-    let hex = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X"))?;
+fn strip_optional_hex(s: &str) -> Option<String> {
+    let hex = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
     if !hex.chars().all(|c| c.is_ascii_hexdigit()) {
         return None;
     }

@@ -1468,6 +1468,143 @@ pub fn register_sqlite_extensions(
         Ok(value_ref_to_owned(raw))
     })?;
 
+    conn.create_scalar_function(
+        "tsql_check_int_range",
+        4,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            let raw = ctx.get_raw(0);
+            if matches!(raw, ValueRef::Null) {
+                return Ok(Value::Null);
+            }
+            let min_v = ctx.get::<i64>(1).unwrap_or(i64::MIN);
+            let max_v = ctx.get::<i64>(2).unwrap_or(i64::MAX);
+            let type_name = value_ref_to_string(ctx.get_raw(3));
+            let overflow = || {
+                tsql_udf_err(
+                    220,
+                    16,
+                    2,
+                    format!("Arithmetic overflow error for data type {type_name}."),
+                )
+            };
+            let v = match raw {
+                ValueRef::Integer(i) => i,
+                ValueRef::Real(f) => {
+                    if !f.is_finite() || f.trunc() < (min_v as f64) || f.trunc() > (max_v as f64) {
+                        return Err(overflow());
+                    }
+                    f.trunc() as i64
+                }
+                ValueRef::Text(t) => {
+                    let s = std::str::from_utf8(t).unwrap_or("").trim();
+                    if s.is_empty() {
+                        0
+                    } else if let Ok(i) = s.parse::<i64>() {
+                        i
+                    } else if let Ok(f) = s.parse::<f64>() {
+                        if !f.is_finite() || f.trunc() < (min_v as f64) || f.trunc() > (max_v as f64) {
+                            return Err(overflow());
+                        }
+                        f.trunc() as i64
+                    } else {
+                        return Err(tsql_udf_err(
+                            245,
+                            16,
+                            1,
+                            format!(
+                                "Conversion failed when converting the varchar value '{s}' to data type {type_name}."
+                            ),
+                        ));
+                    }
+                }
+                ValueRef::Blob(b) => {
+                    if b.is_empty() {
+                        0
+                    } else if b.len() == 1 {
+                        b[0] as i64
+                    } else if b.len() <= 4 {
+                        let mut buf = [0u8; 4];
+                        buf[4 - b.len()..].copy_from_slice(b);
+                        i32::from_be_bytes(buf) as i64
+                    } else if b.len() <= 8 {
+                        let mut buf = [0u8; 8];
+                        buf[8 - b.len()..].copy_from_slice(b);
+                        i64::from_be_bytes(buf)
+                    } else {
+                        return Err(overflow());
+                    }
+                }
+                ValueRef::Null => return Ok(Value::Null),
+            };
+            if v < min_v || v > max_v {
+                return Err(overflow());
+            }
+            Ok(Value::Integer(v))
+        },
+    )?;
+
+    conn.create_scalar_function(
+        "tsql_check_bin_len",
+        7,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            let raw = ctx.get_raw(0);
+            if matches!(raw, ValueRef::Null) {
+                return Ok(Value::Null);
+            }
+            let max_len = ctx.get::<i64>(1).unwrap_or(0).max(0) as usize;
+            let is_fixed = ctx.get::<i64>(2).unwrap_or(0) != 0;
+            let db = value_ref_to_string(ctx.get_raw(3));
+            let stbl = value_ref_to_string(ctx.get_raw(4));
+            let col = value_ref_to_string(ctx.get_raw(5));
+            let compat = ctx.get::<i64>(6).unwrap_or(160);
+
+            let (mut bytes, is_int) = match raw {
+                ValueRef::Blob(b) => (b.to_vec(), false),
+                ValueRef::Integer(i) => {
+                    if let Ok(i32_v) = i32::try_from(i) {
+                        (i32_v.to_be_bytes().to_vec(), true)
+                    } else {
+                        (i.to_be_bytes().to_vec(), true)
+                    }
+                }
+                ValueRef::Text(t) => (t.to_vec(), false),
+                ValueRef::Real(f) => (f.to_be_bytes().to_vec(), false),
+                ValueRef::Null => return Ok(Value::Null),
+            };
+
+            if bytes.len() > max_len {
+                if compat >= 150 {
+                    return Err(tsql_udf_err(
+                        2628,
+                        16,
+                        1,
+                        format!(
+                            "String or binary data would be truncated in table '{db}.{stbl}', column '{col}'. Truncated value: ''."
+                        ),
+                    ));
+                }
+                return Err(tsql_udf_err(
+                    8152,
+                    16,
+                    30,
+                    "String or binary data would be truncated.",
+                ));
+            }
+            if is_fixed && bytes.len() < max_len {
+                if is_int {
+                    let mut padded = vec![0u8; max_len - bytes.len()];
+                    padded.extend_from_slice(&bytes);
+                    bytes = padded;
+                } else {
+                    bytes.resize(max_len, 0);
+                }
+            }
+            Ok(Value::Blob(bytes))
+        },
+    )?;
+
     // 7. Runtime / Metadata Context Functions
     let rt_db = Arc::clone(&runtime);
     conn.create_scalar_function("tsql_db_name", 0, FunctionFlags::SQLITE_UTF8, move |_ctx| {

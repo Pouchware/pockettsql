@@ -5156,6 +5156,30 @@ fn wrap_dml_len_check(
     col_name: &str,
     ctx: &mut BindContext<'_>,
 ) -> String {
+    match col_type {
+        SqlType::TinyInt => return format!("tsql_check_int_range({expr_sql}, 0, 255, 'tinyint')"),
+        SqlType::SmallInt => return format!("tsql_check_int_range({expr_sql}, -32768, 32767, 'smallint')"),
+        SqlType::Int => return format!("tsql_check_int_range({expr_sql}, -2147483648, 2147483647, 'int')"),
+        SqlType::Binary(n) => {
+            let stbl_idx = ctx.push_param(SqlValue::String(format!("{schema_name}.{table_name}")));
+            let col_idx = ctx.push_param(SqlValue::String(col_name.to_string()));
+            let compat = ctx.vars.compat_level();
+            return format!(
+                "tsql_check_bin_len({expr_sql}, {}, 1, tsql_db_name(), ?{stbl_idx}, ?{col_idx}, {compat})",
+                *n
+            );
+        }
+        SqlType::VarBinary(Some(n)) => {
+            let stbl_idx = ctx.push_param(SqlValue::String(format!("{schema_name}.{table_name}")));
+            let col_idx = ctx.push_param(SqlValue::String(col_name.to_string()));
+            let compat = ctx.vars.compat_level();
+            return format!(
+                "tsql_check_bin_len({expr_sql}, {}, 0, tsql_db_name(), ?{stbl_idx}, ?{col_idx}, {compat})",
+                *n
+            );
+        }
+        _ => {}
+    }
     let (max_len, fixed_char_len) = match col_type {
         SqlType::Char(n) | SqlType::NChar(n) => (Some(*n as i64), Some(*n as i64)),
         SqlType::VarChar(Some(n)) | SqlType::NVarChar(Some(n)) => (Some(*n as i64), None),

@@ -4646,4 +4646,161 @@ mod tests {
             102
         );
     }
+
+    #[test]
+    fn wave10_babelfish_tsql_compat() {
+        use pockettsql_types::SqlType;
+        let inst = Instance::in_memory().unwrap();
+        let eng = Engine::new(inst);
+        let mut sess = eng.open_session("master", "sa").unwrap();
+        let first_rs = |out: Vec<ExecOutput>| {
+            out.into_iter()
+                .find_map(|o| match o {
+                    ExecOutput::ResultSet(r) => Some(r),
+                    _ => None,
+                })
+                .unwrap()
+        };
+
+        // 1. Non-IDENTITY INT PRIMARY KEY & UDDT NOT NULL reject NULL with Msg 515
+        sess.execute_batch(
+            "CREATE TYPE dbo.w10_nn FROM nchar(10) NOT NULL;
+             CREATE TABLE dbo.w10_pk (c INT PRIMARY KEY, u dbo.w10_nn);",
+        )
+        .unwrap();
+        assert_eq!(
+            sess.execute_batch("INSERT INTO dbo.w10_pk VALUES (NULL, N'ok');")
+                .unwrap_err()
+                .number,
+            515
+        );
+        assert_eq!(
+            sess.execute_batch("INSERT INTO dbo.w10_pk VALUES (1, NULL);")
+                .unwrap_err()
+                .number,
+            515
+        );
+
+        // 2. TINYINT / SMALLINT / INT overflow (Msg 220) on DML and variable coercion
+        sess.execute_batch("CREATE TABLE dbo.w10_ti (a TINYINT, b SMALLINT, c INT);")
+            .unwrap();
+        assert_eq!(
+            sess.execute_batch("INSERT INTO dbo.w10_ti VALUES (256, 1, 1);")
+                .unwrap_err()
+                .number,
+            220
+        );
+        assert_eq!(
+            sess.execute_batch("INSERT INTO dbo.w10_ti VALUES (1, 40000, 1);")
+                .unwrap_err()
+                .number,
+            220
+        );
+        assert_eq!(
+            sess.execute_batch("DECLARE @t TINYINT = 1000;")
+                .unwrap_err()
+                .number,
+            220
+        );
+
+        // 3. BINARY(5) int left-padding, string/blob right-padding, and truncation (Msg 2628)
+        sess.execute_batch(
+            "CREATE TABLE dbo.w10_bin (a BINARY(5), b VARBINARY(5));
+             INSERT INTO dbo.w10_bin VALUES (1234, 0x3132);",
+        )
+        .unwrap();
+        let rs_bin = first_rs(sess.execute_batch("SELECT a, b FROM dbo.w10_bin;").unwrap());
+        assert_eq!(
+            rs_bin.rows[0],
+            vec![
+                SqlValue::Binary(vec![0x00, 0x00, 0x00, 0x04, 0xD2]),
+                SqlValue::Binary(vec![0x31, 0x32]),
+            ]
+        );
+        assert_eq!(
+            sess.execute_batch("INSERT INTO dbo.w10_bin VALUES (0x010203040506, 0x01);")
+                .unwrap_err()
+                .number,
+            2628
+        );
+
+        // 4. UNIQUEIDENTIFIER 36-char truncation
+        sess.execute_batch(
+            "CREATE TABLE dbo.w10_guid (id UNIQUEIDENTIFIER);
+             INSERT INTO dbo.w10_guid VALUES ('51f178a6-53c7-472c-9be1-1c08942342d7thisIsTooLong');",
+        )
+        .unwrap();
+        let rs_guid = first_rs(sess.execute_batch("SELECT id FROM dbo.w10_guid;").unwrap());
+        assert_eq!(
+            rs_guid.rows[0][0].to_display_string(),
+            "51F178A6-53C7-472C-9BE1-1C08942342D7"
+        );
+
+        // 5. DATETIME2(6) sub-millisecond parameter round-trip
+        sess.execute_batch("CREATE TABLE dbo.w10_dt2 (d DATETIME2(6));")
+            .unwrap();
+        sess.execute_rpc(RpcCall {
+            proc_name: "sys.sp_executesql".into(),
+            proc_id: None,
+            params: vec![
+                RpcParam::simple(
+                    Some("@statement".into()),
+                    SqlValue::String("INSERT INTO dbo.w10_dt2 VALUES (@d);".into()),
+                    SqlType::NVarChar(None),
+                    false,
+                ),
+                RpcParam::simple(
+                    Some("@params".into()),
+                    SqlValue::String("@d DATETIME2(6)".into()),
+                    SqlType::NVarChar(None),
+                    false,
+                ),
+                RpcParam::simple(
+                    Some("@d".into()),
+                    SqlValue::DateTime2(
+                        chrono::NaiveDateTime::parse_from_str(
+                            "2016-10-23 12:45:37.123456",
+                            "%Y-%m-%d %H:%M:%S%.f",
+                        )
+                        .unwrap(),
+                    ),
+                    SqlType::DateTime2(6),
+                    false,
+                ),
+            ],
+        })
+        .unwrap();
+        let rs_dt = first_rs(sess.execute_batch("SELECT d FROM dbo.w10_dt2;").unwrap());
+        assert_eq!(
+            rs_dt.rows[0][0].to_display_string(),
+            "2016-10-23 12:45:37.123456"
+        );
+
+        // 6. CREATE VIEW with CTE & WITH CHECK OPTION
+        sess.execute_batch(
+            "CREATE VIEW dbo.w10_view WITH VIEW_METADATA AS WITH c AS (SELECT 42 AS v) SELECT v FROM c;
+             CREATE VIEW dbo.w10_check_v AS SELECT a FROM dbo.w10_ti WHERE a < 10 WITH CHECK OPTION;",
+        )
+        .unwrap();
+        let rs_view = first_rs(sess.execute_batch("SELECT v FROM dbo.w10_view;").unwrap());
+        assert_eq!(rs_view.rows[0][0], SqlValue::Int(42));
+
+        // 7. Variable assignment with UNION/INTERSECT/EXCEPT rejects with Msg 10734
+        assert_eq!(
+            sess.execute_batch("DECLARE @x INT; SELECT @x = 1 UNION ALL SELECT 1;")
+                .unwrap_err()
+                .number,
+            10734
+        );
+        assert_eq!(
+            sess.execute_batch("DECLARE @x INT; SELECT 1 UNION ALL SELECT @x = 2;")
+                .unwrap_err()
+                .number,
+            10734
+        );
+
+        // 8. sys.dm_os_host_info returns 6 columns
+        let rs_host = first_rs(sess.execute_batch("SELECT * FROM sys.dm_os_host_info;").unwrap());
+        assert_eq!(rs_host.rows[0].len(), 6);
+    }
 }

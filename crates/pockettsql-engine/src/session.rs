@@ -9,9 +9,9 @@ use pockettsql_binder::{
     describe_undeclared_parameters, describe_undeclared_parameters_with_conn, execute_alter_table,
     execute_create_index,
     execute_create_index_on_meta, execute_create_schema, execute_create_statistics,
-    execute_create_table, execute_drop_index, execute_drop_index_on_meta, execute_drop_statistics,
-    execute_drop_table, sql_value_to_sqlite_param, sqlite_ident, sqlite_table_ref,
-    sqlite_value_to_sql_value,
+    execute_create_table, execute_drop_index, execute_drop_index_on_meta, execute_drop_schema,
+    execute_drop_statistics, execute_drop_table, sql_value_to_sqlite_param, sqlite_ident,
+    sqlite_table_ref, sqlite_value_to_sql_value,
 };
 use pockettsql_catalog::{
     ColumnCatalogMeta, DbCatalogCache, DbQueryStore, Instance, IsolationLevel, LockKey, LockMode,
@@ -610,6 +610,7 @@ impl Session {
             app_role_cookie: None,
         };
         sess.attach_scalar_udf_hook();
+        sess.sync_runtime_set_options();
         Ok(sess)
     }
 
@@ -3381,9 +3382,9 @@ impl Session {
                     None
                 };
 
-                let mut rs = if let Some(planned_rs) = rs_opt.take() {
+                let (mut rs, bound_json_flags) = if let Some(planned_rs) = rs_opt.take() {
                     self.drop_mstvf_temps(&mstvf_temps);
-                    planned_rs
+                    (planned_rs, None)
                 } else {
                     let rw_sel = pockettsql_planner::rewrite_select(eff_sel);
                     let exec_sel = rw_sel.as_ref().unwrap_or(eff_sel);
@@ -3408,14 +3409,22 @@ impl Session {
                         self.drop_mstvf_temps(&mstvf_temps);
                         return self.emit_showplan(&bound.sql, outputs);
                     }
+                    let b_json_flags = bound.col_is_raw_json.clone();
                     let rs_res = self.run_bound_query(&bound);
                     self.drop_mstvf_temps(&mstvf_temps);
-                    rs_res?
+                    (rs_res?, Some(b_json_flags))
                 };
                 let count = rs.rows.len() as u64;
                 if let Some(fj) = &sel.for_json {
-                    let json_flags = pockettsql_binder::binder::select_json_col_flags(sel);
-                    let json_str = format_resultset_as_json(&rs, fj, &json_flags)?;
+                    let fallback_flags;
+                    let json_flags = match bound_json_flags.as_deref() {
+                        Some(flags) => flags,
+                        None => {
+                            fallback_flags = pockettsql_binder::binder::select_json_col_flags(sel);
+                            &fallback_flags
+                        }
+                    };
+                    let json_str = format_resultset_as_json(&rs, fj, json_flags)?;
                     rs = ResultSet {
                         columns: vec![ColumnMeta::new(
                             "JSON_F52E2B61-18A1-11d1-B105-00805F49916B",
@@ -3936,7 +3945,8 @@ impl Session {
                 });
                 Ok(FlowSignal::None)
             }
-            Stmt::DropSchema { .. } => {
+            Stmt::DropSchema { name, if_exists } => {
+                execute_drop_schema(&self.conn, name, *if_exists)?;
                 outputs.push(ExecOutput::RowCount {
                     count: 0,
                     is_select: false,
@@ -4159,6 +4169,13 @@ impl Session {
                 Ok(FlowSignal::None)
             }
             Stmt::CreateFunction(cf) => {
+                match &cf.kind {
+                    FunctionKind::Scalar { body, .. }
+                    | FunctionKind::MultiStatementTable { body, .. } => {
+                        validate_function_body(body)?;
+                    }
+                    FunctionKind::InlineTable { .. } => {}
+                }
                 let schema = cf.name.schema_name().unwrap_or("dbo");
                 let obj_ty = match &cf.kind {
                     FunctionKind::Scalar { .. } => "FN",
@@ -9962,6 +9979,7 @@ impl Session {
             && !self.quoted_identifier
             && self.implicit_transactions;
         rt.language = self.language.clone();
+        rt.options_bitmask = self.options_bitmask();
     }
 
     fn sync_cursor_status(&self) {
@@ -10579,7 +10597,50 @@ impl Session {
         let proc_schema = cp.name.schema_name().unwrap_or("dbo").to_string();
         let prev_chain = self.ownership_chain_schema.replace(proc_schema);
         let entry_trancount = self.trancount;
+        let saved_set = (
+            self.nocount,
+            self.xact_abort,
+            self.ansi_nulls,
+            self.ansi_warnings,
+            self.ansi_padding,
+            self.arithabort,
+            self.arithignore,
+            self.concat_null_yields_null,
+            self.quoted_identifier,
+            self.implicit_transactions,
+            self.cursor_close_on_commit,
+            self.ansi_null_dflt_on,
+            self.numeric_roundabort,
+            self.datefirst,
+            self.dateformat.clone(),
+            self.language.clone(),
+            self.lock_timeout_ms,
+            self.rowcount_limit,
+            self.textsize,
+        );
         let exec_res = self.exec_stmt_list(&cp.body, outputs);
+        (
+            self.nocount,
+            self.xact_abort,
+            self.ansi_nulls,
+            self.ansi_warnings,
+            self.ansi_padding,
+            self.arithabort,
+            self.arithignore,
+            self.concat_null_yields_null,
+            self.quoted_identifier,
+            self.implicit_transactions,
+            self.cursor_close_on_commit,
+            self.ansi_null_dflt_on,
+            self.numeric_roundabort,
+            self.datefirst,
+            self.dateformat,
+            self.language,
+            self.lock_timeout_ms,
+            self.rowcount_limit,
+            self.textsize,
+        ) = saved_set;
+        self.sync_runtime_set_options();
         self.ownership_chain_schema = prev_chain;
         if exec_res.is_err() && self.error_origin_proc.is_none() {
             self.error_origin_proc = self.proc_stack.last().cloned();
@@ -10961,11 +11022,12 @@ impl Session {
                     .any(|c| c.eq_ignore_ascii_case(&id_col.name))
                 && !inserted_rows.is_empty()
             {
-                let cur_max: Option<i64> = self
+                let agg_fn = if id_col.identity_increment < 0 { "MIN" } else { "MAX" };
+                let cur_hwm: Option<i64> = self
                     .conn
                     .query_row(
                         &format!(
-                            "SELECT MAX({}) FROM {}",
+                            "SELECT {agg_fn}({}) FROM {}",
                             sqlite_ident(&id_col.name),
                             sqlite_ident(&tmeta.physical_name)
                         ),
@@ -10974,15 +11036,18 @@ impl Session {
                     )
                     .ok()
                     .flatten();
-                let seq_max: Option<i64> = self
-                    .conn
-                    .query_row(
-                        "SELECT seq FROM sqlite_sequence WHERE name = ?1",
-                        params![tmeta.physical_name],
-                        |r| r.get(0),
-                    )
-                    .ok();
-                let hwm = match (cur_max, seq_max) {
+                let seq_max: Option<i64> = if id_col.identity_increment > 0 {
+                    self.conn
+                        .query_row(
+                            "SELECT seq FROM sqlite_sequence WHERE name = ?1",
+                            params![tmeta.physical_name],
+                            |r| r.get(0),
+                        )
+                        .ok()
+                } else {
+                    None
+                };
+                let hwm = match (cur_hwm, seq_max) {
                     (Some(a), Some(b)) => Some(a.max(b)),
                     (a, b) => a.or(b),
                 };
@@ -11082,85 +11147,102 @@ impl Session {
         let mut owned_ins: Option<InsertStmt> = None;
         let mut custom_last_id: Option<i64> = None;
         let mut select_ident: Option<(String, i64, i64)> = None;
+        let mut explicit_id_col: Option<(String, String, usize, i64)> = None;
         if let Ok(tmeta) = self.resolve_user_table(&ins.table) {
             let pk_count = tmeta.columns.iter().filter(|c| c.is_primary_key).count();
-            if let Some(id_col) = tmeta.columns.iter().find(|c| c.is_identity)
-                && (!id_col.is_primary_key
+            if let Some((id_pos, id_col)) = tmeta
+                .columns
+                .iter()
+                .enumerate()
+                .find(|(_, c)| c.is_identity)
+            {
+                if ins.columns.iter().any(|c| c.eq_ignore_ascii_case(&id_col.name)) {
+                    explicit_id_col = Some((
+                        tmeta.physical_name.clone(),
+                        id_col.name.clone(),
+                        id_pos,
+                        id_col.identity_increment,
+                    ));
+                } else if !id_col.is_primary_key
                     || pk_count > 1
                     || id_col.identity_seed != 1
-                    || id_col.identity_increment != 1)
-                && !ins.columns.iter().any(|c| c.eq_ignore_ascii_case(&id_col.name))
-            {
-                if !self.tx_staged_ops.is_empty() {
-                    self.materialize_tx_to_sqlite()?;
-                }
-                let cur_max: Option<i64> = self
-                    .conn
-                    .query_row(
-                        &format!(
-                            "SELECT MAX({}) FROM {}",
-                            sqlite_ident(&id_col.name),
-                            sqlite_ident(&tmeta.physical_name)
-                        ),
-                        [],
-                        |r| r.get(0),
-                    )
-                    .ok()
-                    .flatten();
-                let seq_max: Option<i64> = self
-                    .conn
-                    .query_row(
-                        "SELECT seq FROM sqlite_sequence WHERE name = ?1",
-                        params![tmeta.physical_name],
-                        |r| r.get(0),
-                    )
-                    .ok();
-                let hwm = match (cur_max, seq_max) {
-                    (Some(a), Some(b)) => Some(a.max(b)),
-                    (a, b) => a.or(b),
-                };
-                let mut next_val = match hwm {
-                    Some(v) => v + id_col.identity_increment,
-                    None => id_col.identity_seed,
-                };
-                match &ins.source {
-                    pockettsql_parser::InsertSource::Values(_) => {
-                        let mut new_ins = ins.clone();
-                        if new_ins.columns.is_empty() {
-                            new_ins.columns = tmeta
-                                .columns
-                                .iter()
-                                .filter(|c| !c.is_identity && !c.is_computed)
-                                .map(|c| c.name.clone())
-                                .collect();
-                        }
-                        new_ins.columns.push(id_col.name.clone());
-                        if let pockettsql_parser::InsertSource::Values(ref mut new_rows) = new_ins.source {
-                            for r in new_rows.iter_mut() {
-                                r.push(Expr::Int(next_val.to_string()));
-                                custom_last_id = Some(next_val);
-                                next_val += id_col.identity_increment;
+                    || id_col.identity_increment != 1
+                {
+                    if !self.tx_staged_ops.is_empty() {
+                        self.materialize_tx_to_sqlite()?;
+                    }
+                    let agg_fn = if id_col.identity_increment < 0 { "MIN" } else { "MAX" };
+                    let cur_hwm: Option<i64> = self
+                        .conn
+                        .query_row(
+                            &format!(
+                                "SELECT {agg_fn}({}) FROM {}",
+                                sqlite_ident(&id_col.name),
+                                sqlite_ident(&tmeta.physical_name)
+                            ),
+                            [],
+                            |r| r.get(0),
+                        )
+                        .ok()
+                        .flatten();
+                    let seq_max: Option<i64> = if id_col.identity_increment > 0 {
+                        self.conn
+                            .query_row(
+                                "SELECT seq FROM sqlite_sequence WHERE name = ?1",
+                                params![tmeta.physical_name],
+                                |r| r.get(0),
+                            )
+                            .ok()
+                    } else {
+                        None
+                    };
+                    let hwm = match (cur_hwm, seq_max) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        (a, b) => a.or(b),
+                    };
+                    let mut next_val = match hwm {
+                        Some(v) => v + id_col.identity_increment,
+                        None => id_col.identity_seed,
+                    };
+                    match &ins.source {
+                        pockettsql_parser::InsertSource::Values(_) => {
+                            let mut new_ins = ins.clone();
+                            if new_ins.columns.is_empty() {
+                                new_ins.columns = tmeta
+                                    .columns
+                                    .iter()
+                                    .filter(|c| !c.is_identity && !c.is_computed)
+                                    .map(|c| c.name.clone())
+                                    .collect();
                             }
+                            new_ins.columns.push(id_col.name.clone());
+                            if let pockettsql_parser::InsertSource::Values(ref mut new_rows) = new_ins.source {
+                                for r in new_rows.iter_mut() {
+                                    r.push(Expr::Int(next_val.to_string()));
+                                    custom_last_id = Some(next_val);
+                                    next_val += id_col.identity_increment;
+                                }
+                            }
+                            owned_ins = Some(new_ins);
                         }
-                        owned_ins = Some(new_ins);
+                        pockettsql_parser::InsertSource::DefaultValues => {
+                            let mut new_ins = ins.clone();
+                            new_ins.columns = vec![id_col.name.clone()];
+                            new_ins.source = pockettsql_parser::InsertSource::Values(vec![vec![Expr::Int(
+                                next_val.to_string(),
+                            )]]);
+                            custom_last_id = Some(next_val);
+                            owned_ins = Some(new_ins);
+                        }
+                        pockettsql_parser::InsertSource::Select(_) => {
+                            select_ident = Some((
+                                id_col.name.clone(),
+                                next_val,
+                                id_col.identity_increment,
+                            ));
+                        }
+                        pockettsql_parser::InsertSource::Exec(_) => {}
                     }
-                    pockettsql_parser::InsertSource::DefaultValues => {
-                        let mut new_ins = ins.clone();
-                        new_ins.columns = vec![id_col.name.clone()];
-                        new_ins.source = pockettsql_parser::InsertSource::Values(vec![vec![Expr::Int(
-                            next_val.to_string(),
-                        )]]);
-                        custom_last_id = Some(next_val);
-                        owned_ins = Some(new_ins);
-                    }
-                    pockettsql_parser::InsertSource::Select(_) => {
-                        select_ident = Some((
-                            id_col.name.clone(),
-                            next_val,
-                            id_col.identity_increment,
-                        ));
-                    }
-                    pockettsql_parser::InsertSource::Exec(_) => {}
                 }
             }
         }
@@ -11173,6 +11255,36 @@ impl Session {
         let update_explicit_identity = |sess: &mut Self, inserted: Option<&Vec<Vec<SqlValue>>>, meta: Option<&TableMeta>| {
             if let Some(lid) = custom_last_id {
                 sess.last_identity = Some(lid);
+            } else if let Some((phys_name, id_name, id_pos, inc)) = &explicit_id_col {
+                if sess.rowcount > 0 {
+                    let explicit_val = inserted
+                        .and_then(|rows| rows.last())
+                        .and_then(|r| r.get(*id_pos))
+                        .and_then(|v| v.as_i64().ok().flatten())
+                        .or_else(|| {
+                            let last_rid = sess.conn.last_insert_rowid();
+                            sess.conn
+                                .query_row(
+                                    &format!(
+                                        "SELECT {} FROM {} WHERE rowid = ?1",
+                                        sqlite_ident(id_name),
+                                        sqlite_ident(phys_name)
+                                    ),
+                                    params![last_rid],
+                                    |r| r.get::<_, i64>(0),
+                                )
+                                .ok()
+                        });
+                    if let Some(v) = explicit_val {
+                        sess.last_identity = Some(v);
+                        if *inc > 0 {
+                            let _ = sess.conn.execute(
+                                "UPDATE sqlite_sequence SET seq = ?1 WHERE name = ?2 AND seq < ?1",
+                                params![v, phys_name],
+                            );
+                        }
+                    }
+                }
             } else if let Some((id_name, start_v, inc)) = &select_ident {
                 if let Some(rows) = inserted
                     && let Some(m) = meta
@@ -11192,7 +11304,7 @@ impl Session {
         };
         if !bound.output_columns.is_empty() || bound.sql.contains(" RETURNING ") {
             self.run_bound_write(&bound, outputs)?;
-            update_explicit_identity(self, None, None);
+            update_explicit_identity(self, None, Some(&meta));
             return Ok(());
         }
 
@@ -14683,18 +14795,15 @@ fn format_resultset_as_json(
             "Column expressions and data sources without names or aliases cannot be formatted as JSON text using FOR JSON clause. Add alias to the unnamed column or table.",
         ));
     }
-    let mut arr = Vec::with_capacity(rs.rows.len());
+    let mut row_strs = Vec::with_capacity(rs.rows.len());
     for row in &rs.rows {
         let mut obj = serde_json::Map::new();
+        let mut auto_pairs: Vec<(String, serde_json::Value)> = Vec::new();
         for (idx, (col, val)) in rs.columns.iter().zip(row.iter()).enumerate() {
             if val.is_null() && !fj.include_null_values {
                 continue;
             }
-            let key = if col.name.is_empty() {
-                format!("col_{}", idx + 1)
-            } else {
-                col.name.clone()
-            };
+            let key = col.name.clone();
             let jv = if json_flags.get(idx).copied().unwrap_or(false)
                 && let SqlValue::String(s) = val
             {
@@ -14703,35 +14812,47 @@ fn format_resultset_as_json(
             } else {
                 sql_value_to_json(val)
             };
-            if !fj.auto_mode && key.contains('.') {
+            if fj.auto_mode {
+                auto_pairs.push((key, jv));
+            } else if key.contains('.') {
                 insert_nested_json(&mut obj, &key, jv);
             } else {
                 obj.insert(key, jv);
             }
         }
-        arr.push(serde_json::Value::Object(obj));
+        if fj.auto_mode {
+            let mut s = String::from("{");
+            for (i, (k, v)) in auto_pairs.iter().enumerate() {
+                if i > 0 {
+                    s.push(',');
+                }
+                let k_json = serde_json::to_string(k).unwrap_or_else(|_| "\"\"".to_string());
+                s.push_str(&k_json);
+                s.push(':');
+                s.push_str(&v.to_string());
+            }
+            s.push('}');
+            row_strs.push(s);
+        } else {
+            row_strs.push(serde_json::Value::Object(obj).to_string());
+        }
     }
     if fj.without_array_wrapper && fj.root.is_none() {
-        if arr.is_empty() {
+        if row_strs.is_empty() {
             return Ok(String::new());
         }
-        return Ok(arr
-            .iter()
-            .map(serde_json::Value::to_string)
-            .collect::<Vec<_>>()
-            .join(","));
+        return Ok(row_strs.join(","));
     }
-    let body = if fj.without_array_wrapper && arr.len() == 1 {
-        arr.into_iter().next().unwrap()
+    let body_str = if fj.without_array_wrapper && row_strs.len() == 1 {
+        row_strs.into_iter().next().unwrap()
     } else {
-        serde_json::Value::Array(arr)
+        format!("[{}]", row_strs.join(","))
     };
     Ok(if let Some(root_key) = &fj.root {
-        let mut root_obj = serde_json::Map::new();
-        root_obj.insert(root_key.clone(), body);
-        serde_json::Value::Object(root_obj).to_string()
+        let rk = serde_json::to_string(root_key).unwrap_or_else(|_| "\"root\"".to_string());
+        format!("{{{rk}:{body_str}}}")
     } else {
-        body.to_string()
+        body_str
     })
 }
 
@@ -15767,6 +15888,89 @@ impl Session {
     }
 }
 
+fn fn_dml_target_is_table_var(target: &ObjectName, from: &[TableRef]) -> bool {
+    if target.parts.len() == 1 && target.table_name().starts_with('@') {
+        return true;
+    }
+    if target.parts.len() == 1 {
+        let want = target.table_name();
+        for tr in from {
+            let factors = std::iter::once(&tr.factor).chain(tr.joins.iter().map(|j| &j.right));
+            for f in factors {
+                if let TableFactor::Table { name, alias, .. } = f
+                    && alias
+                        .as_deref()
+                        .is_some_and(|a| a.eq_ignore_ascii_case(want))
+                {
+                    return name.parts.len() == 1 && name.table_name().starts_with('@');
+                }
+            }
+        }
+    }
+    false
+}
+
+fn validate_function_stmt(stmt: &Stmt) -> Result<(), SqlError> {
+    let err_443 = |op: &str| {
+        SqlError::new(
+            443,
+            16,
+            15,
+            format!("Invalid use of a side-effecting operator '{op}' within a function."),
+        )
+    };
+    match stmt {
+        Stmt::Insert(ins) => {
+            if matches!(ins.source, pockettsql_parser::InsertSource::Exec(_)) {
+                return Err(err_443("INSERT EXEC"));
+            }
+            if !(ins.table.parts.len() == 1 && ins.table.table_name().starts_with('@')) {
+                return Err(err_443("INSERT"));
+            }
+        }
+        Stmt::Update(upd) => {
+            if !fn_dml_target_is_table_var(&upd.target, &upd.from) {
+                return Err(err_443("UPDATE"));
+            }
+        }
+        Stmt::Delete(del) => {
+            if !fn_dml_target_is_table_var(&del.target, &del.from) {
+                return Err(err_443("DELETE"));
+            }
+        }
+        Stmt::Merge(_) => return Err(err_443("MERGE")),
+        Stmt::TruncateTable { .. } => return Err(err_443("TRUNCATE TABLE")),
+        Stmt::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            validate_function_stmt(then_branch)?;
+            if let Some(el) = else_branch {
+                validate_function_stmt(el)?;
+            }
+        }
+        Stmt::While { body, .. } => validate_function_stmt(body)?,
+        Stmt::BeginEnd(stmts) => validate_function_body(stmts)?,
+        Stmt::TryCatch {
+            try_body,
+            catch_body,
+        } => {
+            validate_function_body(try_body)?;
+            validate_function_body(catch_body)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn validate_function_body(stmts: &[Stmt]) -> Result<(), SqlError> {
+    for s in stmts {
+        validate_function_stmt(s)?;
+    }
+    Ok(())
+}
+
 fn build_columns_updated_entry(
     meta: &TableMeta,
     updated_col_names: &[String],
@@ -16691,6 +16895,26 @@ fn normalize_tv_name(raw: &str) -> String {
     format!("@{t}")
 }
 
+fn resolve_tv_target_key(target: &ObjectName, from: &[TableRef]) -> String {
+    if target.table_name().starts_with('@') {
+        return normalize_tv_name(target.table_name());
+    }
+    let want = target.table_name();
+    for tr in from {
+        let factors = std::iter::once(&tr.factor).chain(tr.joins.iter().map(|j| &j.right));
+        for f in factors {
+            if let TableFactor::Table { name, alias, .. } = f
+                && alias
+                    .as_deref()
+                    .is_some_and(|a| a.eq_ignore_ascii_case(want))
+            {
+                return normalize_tv_name(name.table_name());
+            }
+        }
+    }
+    normalize_tv_name(want)
+}
+
 fn sql_value_to_mstvf_json_cell(val: SqlValue) -> serde_json::Value {
     let hex_str = |bytes: &[u8]| -> String {
         use std::fmt::Write;
@@ -16757,6 +16981,24 @@ impl SessionVarsView for ScalarUdfVm<'_> {
             )),
             "TRANCOUNT" => Some((SqlType::Int, SqlValue::Int(0))),
             "FETCH_STATUS" => Some((SqlType::Int, SqlValue::Int(self.fetch_status))),
+            "OPTIONS" => Some((SqlType::Int, SqlValue::Int(self.runtime.read().options_bitmask))),
+            "DATEFIRST" => Some((
+                SqlType::TinyInt,
+                SqlValue::TinyInt(self.runtime.read().datefirst as u8),
+            )),
+            "LANGUAGE" => Some((
+                SqlType::NVarChar(Some(128)),
+                SqlValue::String(self.runtime.read().language.clone()),
+            )),
+            "LOCK_TIMEOUT" => Some((
+                SqlType::Int,
+                SqlValue::Int(self.runtime.read().lock_timeout_ms as i32),
+            )),
+            "TEXTSIZE" => Some((
+                SqlType::Int,
+                SqlValue::Int(self.runtime.read().textsize as i32),
+            )),
+            "MICROSOFTVERSION" => Some((SqlType::Int, SqlValue::Int(0x1000_03E8_u32 as i32))),
             other => builtin_static_sys_var(other),
         }
     }
@@ -16928,6 +17170,11 @@ impl ScalarUdfVm<'_> {
     }
 
     fn eval_expr(&self, expr: &Expr, expected: Option<&SqlType>) -> Result<SqlValue, SqlError> {
+        let eff_expr = if self.table_vars.is_empty() {
+            expr.clone()
+        } else {
+            rewrite_expr_for_tv(expr, &self.table_vars)
+        };
         let sel = SelectStmt {
             ctes: Vec::new(),
             xml_namespaces: Vec::new(),
@@ -16935,7 +17182,7 @@ impl ScalarUdfVm<'_> {
                 distinct: false,
                 top: None,
                 projection: vec![SelectItem::Expr {
-                    expr: expr.clone(),
+                    expr: eff_expr,
                     alias: None,
                 }],
                 into: None,
@@ -17373,7 +17620,7 @@ impl ScalarUdfVm<'_> {
                 Ok(FlowSignal::None)
             }
             Stmt::Update(upd) => {
-                let tv_key = normalize_tv_name(upd.target.table_name());
+                let tv_key = resolve_tv_target_key(&upd.target, &upd.from);
                 let Some((cols_def, _)) = self.table_vars.get(&tv_key).cloned() else {
                     return Err(SqlError::invalid_object(&upd.target.display()));
                 };
@@ -17456,7 +17703,7 @@ impl ScalarUdfVm<'_> {
                 Ok(FlowSignal::None)
             }
             Stmt::Delete(del) => {
-                let tv_key = normalize_tv_name(del.target.table_name());
+                let tv_key = resolve_tv_target_key(&del.target, &del.from);
                 if !self.table_vars.contains_key(&tv_key) {
                     return Err(SqlError::invalid_object(&del.target.display()));
                 }
@@ -17700,6 +17947,173 @@ fn rewrite_select_for_tv(
     out
 }
 
+fn rewrite_expr_for_tv(
+    e: &Expr,
+    tvs: &HashMap<String, (Vec<ColumnDef>, Vec<Vec<SqlValue>>)>,
+) -> Expr {
+    match e {
+        Expr::Subquery(sq) => Expr::Subquery(Box::new(rewrite_select_for_tv(sq, tvs, None))),
+        Expr::Exists { subquery, negated } => Expr::Exists {
+            subquery: Box::new(rewrite_select_for_tv(subquery, tvs, None)),
+            negated: *negated,
+        },
+        Expr::InSubquery {
+            expr,
+            subquery,
+            negated,
+        } => Expr::InSubquery {
+            expr: Box::new(rewrite_expr_for_tv(expr, tvs)),
+            subquery: Box::new(rewrite_select_for_tv(subquery, tvs, None)),
+            negated: *negated,
+        },
+        Expr::QuantifiedCompare {
+            left,
+            op,
+            quantifier,
+            subquery,
+        } => Expr::QuantifiedCompare {
+            left: Box::new(rewrite_expr_for_tv(left, tvs)),
+            op: *op,
+            quantifier: *quantifier,
+            subquery: Box::new(rewrite_select_for_tv(subquery, tvs, None)),
+        },
+        Expr::Unary { op, expr } => Expr::Unary {
+            op: *op,
+            expr: Box::new(rewrite_expr_for_tv(expr, tvs)),
+        },
+        Expr::BinaryOp { op, left, right } => Expr::BinaryOp {
+            op: *op,
+            left: Box::new(rewrite_expr_for_tv(left, tvs)),
+            right: Box::new(rewrite_expr_for_tv(right, tvs)),
+        },
+        Expr::IsNull { expr, negated } => Expr::IsNull {
+            expr: Box::new(rewrite_expr_for_tv(expr, tvs)),
+            negated: *negated,
+        },
+        Expr::IsDistinctFrom {
+            left,
+            right,
+            negated,
+        } => Expr::IsDistinctFrom {
+            left: Box::new(rewrite_expr_for_tv(left, tvs)),
+            right: Box::new(rewrite_expr_for_tv(right, tvs)),
+            negated: *negated,
+        },
+        Expr::Between {
+            expr,
+            low,
+            high,
+            negated,
+        } => Expr::Between {
+            expr: Box::new(rewrite_expr_for_tv(expr, tvs)),
+            low: Box::new(rewrite_expr_for_tv(low, tvs)),
+            high: Box::new(rewrite_expr_for_tv(high, tvs)),
+            negated: *negated,
+        },
+        Expr::InList {
+            expr,
+            list,
+            negated,
+        } => Expr::InList {
+            expr: Box::new(rewrite_expr_for_tv(expr, tvs)),
+            list: list.iter().map(|x| rewrite_expr_for_tv(x, tvs)).collect(),
+            negated: *negated,
+        },
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+            negated,
+        } => Expr::Like {
+            expr: Box::new(rewrite_expr_for_tv(expr, tvs)),
+            pattern: Box::new(rewrite_expr_for_tv(pattern, tvs)),
+            escape: escape
+                .as_ref()
+                .map(|x| Box::new(rewrite_expr_for_tv(x, tvs))),
+            negated: *negated,
+        },
+        Expr::Cast {
+            expr,
+            sql_type,
+            is_try,
+        } => Expr::Cast {
+            expr: Box::new(rewrite_expr_for_tv(expr, tvs)),
+            sql_type: sql_type.clone(),
+            is_try: *is_try,
+        },
+        Expr::Convert {
+            sql_type,
+            expr,
+            style,
+            is_try,
+        } => Expr::Convert {
+            sql_type: sql_type.clone(),
+            expr: Box::new(rewrite_expr_for_tv(expr, tvs)),
+            style: style
+                .as_ref()
+                .map(|x| Box::new(rewrite_expr_for_tv(x, tvs))),
+            is_try: *is_try,
+        },
+        Expr::Collate { expr, collation } => Expr::Collate {
+            expr: Box::new(rewrite_expr_for_tv(expr, tvs)),
+            collation: collation.clone(),
+        },
+        Expr::Case {
+            operand,
+            when_clauses,
+            else_clause,
+        } => Expr::Case {
+            operand: operand
+                .as_ref()
+                .map(|x| Box::new(rewrite_expr_for_tv(x, tvs))),
+            when_clauses: when_clauses
+                .iter()
+                .map(|(w, t)| (rewrite_expr_for_tv(w, tvs), rewrite_expr_for_tv(t, tvs)))
+                .collect(),
+            else_clause: else_clause
+                .as_ref()
+                .map(|x| Box::new(rewrite_expr_for_tv(x, tvs))),
+        },
+        Expr::FunctionCall {
+            name,
+            distinct,
+            args,
+            within_group,
+            over,
+            ignore_nulls,
+        } => Expr::FunctionCall {
+            name: name.clone(),
+            distinct: *distinct,
+            args: args
+                .iter()
+                .map(|a| match a {
+                    pockettsql_parser::FunctionArg::Expr(ex) => {
+                        pockettsql_parser::FunctionArg::Expr(rewrite_expr_for_tv(ex, tvs))
+                    }
+                    pockettsql_parser::FunctionArg::Star => pockettsql_parser::FunctionArg::Star,
+                })
+                .collect(),
+            within_group: within_group.clone(),
+            over: over.clone(),
+            ignore_nulls: *ignore_nulls,
+        },
+        Expr::MethodCall {
+            target,
+            method,
+            args,
+        } => Expr::MethodCall {
+            target: Box::new(rewrite_expr_for_tv(target, tvs)),
+            method: method.clone(),
+            args: args.iter().map(|a| rewrite_expr_for_tv(a, tvs)).collect(),
+        },
+        Expr::AtTimeZone { expr, tz } => Expr::AtTimeZone {
+            expr: Box::new(rewrite_expr_for_tv(expr, tvs)),
+            tz: Box::new(rewrite_expr_for_tv(tz, tvs)),
+        },
+        _ => e.clone(),
+    }
+}
+
 fn rewrite_set_expr_for_tv(
     se: &SetExpr,
     tvs: &HashMap<String, (Vec<ColumnDef>, Vec<Vec<SqlValue>>)>,
@@ -17708,6 +18122,22 @@ fn rewrite_set_expr_for_tv(
     match se {
         SetExpr::Query(q) => {
             let mut nq = q.clone();
+            nq.projection = q
+                .projection
+                .iter()
+                .map(|item| match item {
+                    SelectItem::Expr { expr, alias } => SelectItem::Expr {
+                        expr: rewrite_expr_for_tv(expr, tvs),
+                        alias: alias.clone(),
+                    },
+                    other => other.clone(),
+                })
+                .collect();
+            nq.where_clause = q
+                .where_clause
+                .as_ref()
+                .map(|w| rewrite_expr_for_tv(w, tvs));
+            nq.having = q.having.as_ref().map(|h| rewrite_expr_for_tv(h, tvs));
             nq.from = q
                 .from
                 .iter()
@@ -17720,7 +18150,7 @@ fn rewrite_set_expr_for_tv(
                             join_type: j.join_type,
                             hint: j.hint,
                             right: rewrite_factor_for_tv(&j.right, tvs, inject_idx_for),
-                            on: j.on.clone(),
+                            on: j.on.as_ref().map(|o| rewrite_expr_for_tv(o, tvs)),
                         })
                         .collect(),
                 })

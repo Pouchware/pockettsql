@@ -420,6 +420,11 @@ fn run_standard_suite(
         let actual = run_step(&mut ctx, &step.input, input_txt, kind);
         let expected = parse_expected_out(exp_txt, format);
         if let Err(m) = compare_outcomes(&expected, &actual, format) {
+            if std::env::var("BABELFISH_DEBUG").as_deref() == Ok("1") {
+                eprintln!("=== DEBUG {family}/{} [{}] ===", suite.name, step.input);
+                eprintln!("EXPECTED ({}): {:?}", expected.len(), expected);
+                eprintln!("ACTUAL ({}): {:?}", actual.len(), actual);
+            }
             return SuiteResult {
                 family,
                 name: suite.name.clone(),

@@ -4892,28 +4892,38 @@ fn parse_datetime_plain(t: &str) -> Option<NaiveDateTime> {
         "%Y-%m-%dT%H:%M:%S%.f",
         "%Y-%m-%d %H:%M:%S",
         "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%d %H:%M",
+        "%Y-%m-%dT%H:%M",
         "%Y-%m-%d",
         "%Y%m%d",
         "%Y/%m/%d %H:%M:%S%.f",
         "%Y/%m/%d %H:%M:%S",
+        "%Y/%m/%d %H:%M",
         "%Y/%m/%d",
         "%Y-%b-%d %H:%M:%S%.f",
         "%Y-%b-%d %H:%M:%S",
+        "%Y-%b-%d %H:%M",
         "%Y-%b-%d",
         "%Y/%b/%d %H:%M:%S%.f",
         "%Y/%b/%d %H:%M:%S",
+        "%Y/%b/%d %H:%M",
         "%Y/%b/%d",
         "%Y-%B-%d",
         "%Y/%B/%d",
         "%d-%b-%Y %H:%M:%S%.f",
         "%d-%b-%Y %H:%M:%S",
+        "%d-%b-%Y %H:%M",
         "%d-%b-%Y",
         "%d/%b/%Y %H:%M:%S%.f",
         "%d/%b/%Y %H:%M:%S",
+        "%d/%b/%Y %H:%M",
         "%d/%b/%Y",
         "%b %d %Y %H:%M:%S%.f",
         "%b %d %Y %H:%M:%S",
+        "%b %d %Y %H:%M",
         "%b %d %Y %I:%M:%S %p",
+        "%b %d %Y %I:%M %p",
+        "%b %d %Y %I:%M%p",
         "%b %d %Y",
         "%B %d %Y",
         "%b %d, %Y",
@@ -4928,7 +4938,7 @@ fn parse_datetime_plain(t: &str) -> Option<NaiveDateTime> {
             return d.and_hms_opt(0, 0, 0);
         }
     }
-    for fmt in ["%H:%M:%S%.f", "%H:%M:%S"] {
+    for fmt in ["%H:%M:%S%.f", "%H:%M:%S", "%H:%M"] {
         if let Ok(tm) = NaiveTime::parse_from_str(t, fmt)
             && let Some(d) = NaiveDate::from_ymd_opt(1900, 1, 1)
         {
@@ -4971,18 +4981,24 @@ fn parse_datetime_plain_with_df(t: &str, dateformat: &str) -> Option<NaiveDateTi
         "dmy" => &[
             "%d/%m/%y %H:%M:%S%.f",
             "%d/%m/%y %H:%M:%S",
+            "%d/%m/%y %H:%M",
             "%d-%m-%y %H:%M:%S%.f",
             "%d-%m-%y %H:%M:%S",
+            "%d-%m-%y %H:%M",
             "%d.%m.%y %H:%M:%S",
+            "%d.%m.%y %H:%M",
             "%d/%m/%y",
             "%d-%m-%y",
             "%d.%m.%y",
             "%d/%m/%Y %H:%M:%S%.f",
             "%d/%m/%Y %H:%M:%S",
+            "%d/%m/%Y %H:%M",
             "%d-%m-%Y %H:%M:%S%.f",
             "%d-%m-%Y %H:%M:%S",
+            "%d-%m-%Y %H:%M",
             "%d.%m.%Y %H:%M:%S%.f",
             "%d.%m.%Y %H:%M:%S",
+            "%d.%m.%Y %H:%M",
             "%d/%m/%Y",
             "%d-%m-%Y",
             "%d.%m.%Y",
@@ -4990,10 +5006,13 @@ fn parse_datetime_plain_with_df(t: &str, dateformat: &str) -> Option<NaiveDateTi
         "ymd" => &[
             "%Y/%m/%d %H:%M:%S%.f",
             "%Y/%m/%d %H:%M:%S",
+            "%Y/%m/%d %H:%M",
             "%Y-%m-%d %H:%M:%S%.f",
             "%Y-%m-%d %H:%M:%S",
+            "%Y-%m-%d %H:%M",
             "%Y.%m.%d %H:%M:%S%.f",
             "%Y.%m.%d %H:%M:%S",
+            "%Y.%m.%d %H:%M",
             "%Y/%m/%d",
             "%Y-%m-%d",
             "%Y.%m.%d",
@@ -5001,10 +5020,13 @@ fn parse_datetime_plain_with_df(t: &str, dateformat: &str) -> Option<NaiveDateTi
         "ydm" => &[
             "%Y/%d/%m %H:%M:%S%.f",
             "%Y/%d/%m %H:%M:%S",
+            "%Y/%d/%m %H:%M",
             "%Y-%d-%m %H:%M:%S%.f",
             "%Y-%d-%m %H:%M:%S",
+            "%Y-%d-%m %H:%M",
             "%Y.%d.%m %H:%M:%S%.f",
             "%Y.%d.%m %H:%M:%S",
+            "%Y.%d.%m %H:%M",
             "%Y/%d/%m",
             "%Y-%d-%m",
             "%Y.%d.%m",
@@ -5012,34 +5034,44 @@ fn parse_datetime_plain_with_df(t: &str, dateformat: &str) -> Option<NaiveDateTi
         "myd" => &[
             "%m/%Y/%d %H:%M:%S%.f",
             "%m/%Y/%d %H:%M:%S",
+            "%m/%Y/%d %H:%M",
             "%m-%Y-%d %H:%M:%S%.f",
             "%m-%Y-%d %H:%M:%S",
+            "%m-%Y-%d %H:%M",
             "%m/%Y/%d",
             "%m-%Y-%d",
         ],
         "dym" => &[
             "%d/%Y/%m %H:%M:%S%.f",
             "%d/%Y/%m %H:%M:%S",
+            "%d/%Y/%m %H:%M",
             "%d-%Y-%m %H:%M:%S%.f",
             "%d-%Y-%m %H:%M:%S",
+            "%d-%Y-%m %H:%M",
             "%d/%Y/%m",
             "%d-%Y-%m",
         ],
         _ => &[
             "%m/%d/%y %H:%M:%S%.f",
             "%m/%d/%y %H:%M:%S",
+            "%m/%d/%y %H:%M",
             "%m-%d-%y %H:%M:%S%.f",
             "%m-%d-%y %H:%M:%S",
+            "%m-%d-%y %H:%M",
             "%m.%d.%y %H:%M:%S",
+            "%m.%d.%y %H:%M",
             "%m/%d/%y",
             "%m-%d-%y",
             "%m.%d.%y",
             "%m/%d/%Y %H:%M:%S%.f",
             "%m/%d/%Y %H:%M:%S",
+            "%m/%d/%Y %H:%M",
             "%m-%d-%Y %H:%M:%S%.f",
             "%m-%d-%Y %H:%M:%S",
+            "%m-%d-%Y %H:%M",
             "%m.%d.%Y %H:%M:%S%.f",
             "%m.%d.%Y %H:%M:%S",
+            "%m.%d.%Y %H:%M",
             "%m/%d/%Y",
             "%m-%d-%Y",
             "%m.%d.%Y",
@@ -6735,6 +6767,66 @@ fn register_batch3_udfs(conn: &Connection) -> rusqlite::Result<()> {
             s.extend(std::iter::repeat_n(' ', target_len - cur));
         }
         Ok(Value::Text(s))
+    })?;
+    conn.create_scalar_function("tsql_top_limit", 1, det, |ctx| {
+        match ctx.get_raw(0) {
+            ValueRef::Null => Err(tsql_udf_err(
+                1060,
+                15,
+                1,
+                "A TOP or FETCH clause contains an invalid value.",
+            )),
+            ValueRef::Integer(n) => {
+                if n < 0 {
+                    Err(tsql_udf_err(
+                        1060,
+                        15,
+                        1,
+                        "A TOP or FETCH clause can not contain a negative number.",
+                    ))
+                } else {
+                    Ok(Value::Integer(n))
+                }
+            }
+            ValueRef::Real(f) => {
+                if !f.is_finite() || f < 0.0 || f.fract() != 0.0 || f > (i64::MAX as f64) {
+                    Err(tsql_udf_err(
+                        1060,
+                        15,
+                        1,
+                        "The number of rows provided for a TOP or FETCH clause must be an integer.",
+                    ))
+                } else {
+                    Ok(Value::Integer(f as i64))
+                }
+            }
+            ValueRef::Text(b) => {
+                let s = std::str::from_utf8(b).unwrap_or("").trim();
+                match s.parse::<i64>() {
+                    Ok(n) if n >= 0 => Ok(Value::Integer(n)),
+                    _ => Err(tsql_udf_err(
+                        1060,
+                        15,
+                        1,
+                        "The number of rows provided for a TOP or FETCH clause must be an integer.",
+                    )),
+                }
+            }
+            ValueRef::Blob(_) => Err(tsql_udf_err(
+                1060,
+                15,
+                1,
+                "The number of rows provided for a TOP or FETCH clause must be an integer.",
+            )),
+        }
+    })?;
+    conn.create_scalar_function("tsql_err_512", 0, det, |_ctx| {
+        Err::<Value, _>(tsql_udf_err(
+            512,
+            16,
+            1,
+            "Subquery returned more than 1 value. This is not permitted when the subquery follows =, !=, <, <= , >, >= or when the subquery is used as an expression.",
+        ))
     })?;
 
     Ok(())

@@ -4175,4 +4175,108 @@ mod tests {
         assert_eq!(rs.rows[0][3], SqlValue::Bit(true));
         assert_eq!(rs.rows[0][4], SqlValue::Bit(true));
     }
+
+    #[test]
+    fn wave6_babelfish_tsql_compat() {
+        let inst = Instance::in_memory().unwrap();
+        let engine = Engine::new(inst);
+        let mut sess = engine.open_session("master", "sa").unwrap();
+
+        let first_rs = |outs: Vec<ExecOutput>| {
+            outs.into_iter()
+                .find_map(|o| match o {
+                    ExecOutput::ResultSet(r) => Some(r),
+                    _ => None,
+                })
+                .unwrap()
+        };
+
+        // 1. Digit-prefixed @var, DECLARE @t AS TABLE (...), INSERT TOP(n)
+        let rs = first_rs(
+            sess.execute_batch(
+                "DECLARE @2551_top_const INT = 2;
+                 DECLARE @2551_tbl_var AS TABLE (a VARCHAR(15));
+                 INSERT INTO @2551_tbl_var VALUES ('a'), ('b'), ('c'), ('d');
+                 INSERT TOP(@2551_top_const) INTO @2551_tbl_var SELECT tbl.a FROM @2551_tbl_var tbl;
+                 SELECT COUNT(*) FROM @2551_tbl_var;",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs.rows[0][0], SqlValue::Int(6));
+
+        // 2. Physical table INSERT TOP(2) INTO t SELECT TOP(3)
+        sess.execute_batch(
+            "CREATE TABLE dbo.w6_t1 (a INT); CREATE TABLE dbo.w6_t2 (a INT);
+             INSERT INTO dbo.w6_t1 VALUES (1),(2),(3),(4);
+             INSERT TOP(2) INTO dbo.w6_t2 SELECT TOP(3) a FROM dbo.w6_t1 ORDER BY a;",
+        )
+        .unwrap();
+        let rs2 = first_rs(
+            sess.execute_batch("SELECT COUNT(*) FROM dbo.w6_t2;")
+                .unwrap(),
+        );
+        assert_eq!(rs2.rows[0][0], SqlValue::Int(2));
+
+        // 3. SELECT TOP (SELECT ...) + validation for NULL / >1 row / >1 col
+        let rs3 = first_rs(
+            sess.execute_batch(
+                "SELECT TOP (SELECT 2) a FROM dbo.w6_t1 ORDER BY a;",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs3.rows.len(), 2);
+        assert!(sess
+            .execute_batch("SELECT TOP (SELECT NULL) a FROM dbo.w6_t1;")
+            .is_err());
+        assert_eq!(
+            sess.execute_batch("SELECT TOP (SELECT a FROM dbo.w6_t1) a FROM dbo.w6_t1;")
+                .unwrap_err()
+                .number,
+            512
+        );
+        assert_eq!(
+            sess.execute_batch("SELECT TOP (SELECT a, a FROM dbo.w6_t1) a FROM dbo.w6_t1;")
+                .unwrap_err()
+                .number,
+            116
+        );
+
+        // 4. INSERT ... SELECT ... INTO rejected
+        assert_eq!(
+            sess.execute_batch("INSERT INTO dbo.w6_t2 SELECT a INTO dbo.w6_t3 FROM dbo.w6_t1;")
+                .unwrap_err()
+                .number,
+            1097
+        );
+
+        // 5. Minute-only HH:MM date strings, named months, and sys.databases extended columns
+        let rs5 = first_rs(
+            sess.execute_batch(
+                "SELECT DATEDIFF(hour, '1986-03-03 00:05', '1986-03-01 08:55'),
+                        DATEADD(month, 1, '2021-Jan-01'),
+                        catalog_collation_type_desc,
+                        state_desc,
+                        recovery_model_desc
+                 FROM sys.databases WHERE name = N'master';",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs5.rows[0][0], SqlValue::Int(-40));
+        match &rs5.rows[0][1] {
+            SqlValue::DateTime2(dt) => assert_eq!(dt.date().to_string(), "2021-02-01"),
+            SqlValue::String(s) => assert!(s.starts_with("2021-02-01"), "unexpected date: {s}"),
+            other => panic!("unexpected date value: {other:?}"),
+        }
+        assert_eq!(rs5.rows[0][2], SqlValue::String("DATABASE_DEFAULT".into()));
+        assert_eq!(rs5.rows[0][3], SqlValue::String("ONLINE".into()));
+        assert_eq!(rs5.rows[0][4], SqlValue::String("FULL".into()));
+
+        // Invalid partial '2021-1' still rejected
+        assert_eq!(
+            sess.execute_batch("SELECT DATEADD(month, 1, '2021-1');")
+                .unwrap_err()
+                .number,
+            241
+        );
+    }
 }

@@ -82,7 +82,7 @@ enum RawToken {
     #[regex(r"@@[\p{L}_][\p{L}0-9_]*")]
     SysVar,
 
-    #[regex(r"@[\p{L}_][\p{L}0-9_]*")]
+    #[regex(r"@[\p{L}_0-9][\p{L}0-9_]*")]
     Var,
 
     #[regex(r"##[\p{L}_][\p{L}0-9_]*")]

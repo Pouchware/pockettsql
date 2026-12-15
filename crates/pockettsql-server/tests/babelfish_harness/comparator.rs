@@ -232,7 +232,20 @@ fn parse_jdbc_out(text: &str) -> Vec<Outcome> {
         if trimmed == "~~START~~" {
             i += 1;
             let mut block = Vec::new();
-            while i < lines.len() && lines[i].trim() != "~~END~~" {
+            let mut interrupted_by_marker = false;
+            while i < lines.len() {
+                let cur = lines[i].trim();
+                if cur == "~~END~~" {
+                    break;
+                }
+                if cur.starts_with("~~ERROR")
+                    || cur.starts_with("~~WARNING")
+                    || cur == "~~START~~"
+                {
+                    interrupted_by_marker = true;
+                    i -= 1;
+                    break;
+                }
                 block.push(lines[i]);
                 i += 1;
             }
@@ -246,16 +259,19 @@ fn parse_jdbc_out(text: &str) -> Vec<Outcome> {
                 } else {
                     1
                 };
-                let type_line = if data_start == 2 { block[1] } else { block[0] };
-                let col_types: Vec<String> =
-                    type_line.split("#!#").map(|s| s.trim().to_string()).collect();
-                let mut rows = Vec::new();
-                for row_line in &block[data_start..] {
-                    let cells: Vec<String> = row_line.split("#!#").map(ToString::to_string).collect();
-                    rows.push(cells);
+                if !interrupted_by_marker || block.len() > data_start {
+                    let type_line = if data_start == 2 { block[1] } else { block[0] };
+                    let col_types: Vec<String> =
+                        type_line.split("#!#").map(|s| s.trim().to_string()).collect();
+                    let mut rows = Vec::new();
+                    for row_line in &block[data_start..] {
+                        let cells: Vec<String> =
+                            row_line.split("#!#").map(ToString::to_string).collect();
+                        rows.push(cells);
+                    }
+                    outcomes.push(Outcome::ResultSet { col_types, rows });
                 }
-                outcomes.push(Outcome::ResultSet { col_types, rows });
-            } else {
+            } else if !interrupted_by_marker {
                 outcomes.push(Outcome::ResultSet {
                     col_types: Vec::new(),
                     rows: Vec::new(),

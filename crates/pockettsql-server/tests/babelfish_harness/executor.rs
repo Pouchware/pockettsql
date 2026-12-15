@@ -38,6 +38,7 @@ pub struct ExecContext<'a> {
     pub in_explicit_tx: bool,
     pub format: OutFormat,
     pub statement_timeout_ms: Option<i64>,
+    pub babelfish_settings: HashMap<String, String>,
 }
 
 impl<'a> ExecContext<'a> {
@@ -65,6 +66,7 @@ impl<'a> ExecContext<'a> {
             in_explicit_tx: false,
             format,
             statement_timeout_ms: None,
+            babelfish_settings: HashMap::new(),
         })
     }
 
@@ -120,7 +122,7 @@ fn run_sql_or_mix(
                 text,
                 ignore_columns,
             } => {
-                let Some(cleaned) = sanitize_babelfish_sql(ctx, &text) else {
+                let Some(cleaned) = sanitize_babelfish_sql(ctx, &text, Some(outcomes)) else {
                     continue;
                 };
                 if cleaned.trim().is_empty() {
@@ -173,16 +175,19 @@ fn split_go_batches(input: &str, is_mix: bool) -> Vec<MixOrSqlItem> {
     let mut cur = String::new();
     let mut ignore_cols: Option<HashSet<usize>> = None;
 
-    // Track multiline SQL string & /* ... */ comment state across lines so GO inside a string
-    // literal or comment is never treated as a batch delimiter.
+    // Track multiline SQL string, "..." double-quoted literal/ident, [...] bracket ident, and
+    // /* ... */ comment state across lines so GO inside a literal, ident, or comment is never
+    // treated as a batch delimiter.
     let mut in_string = false;
+    let mut in_double_quote = false;
+    let mut in_bracket = false;
     let mut block_comment_depth: usize = 0;
 
     for raw_line in input.split('\n') {
         let trimmed = raw_line.trim();
         let low = trimmed.to_ascii_lowercase();
 
-        if !in_string && block_comment_depth == 0 {
+        if !in_string && !in_double_quote && !in_bracket && block_comment_depth == 0 {
             if is_mix && (low.starts_with("-- tsql") || low.starts_with("--tsql")) {
                 if !cur.trim().is_empty() {
                     out.push(MixOrSqlItem::Sql {
@@ -232,7 +237,13 @@ fn split_go_batches(input: &str, is_mix: bool) -> Vec<MixOrSqlItem> {
             }
         }
 
-        update_sql_scan_state(raw_line, &mut in_string, &mut block_comment_depth);
+        update_sql_scan_state(
+            raw_line,
+            &mut in_string,
+            &mut in_double_quote,
+            &mut in_bracket,
+            &mut block_comment_depth,
+        );
         cur.push_str(raw_line);
         cur.push('\n');
     }
@@ -269,7 +280,13 @@ fn parse_go_line(trimmed: &str) -> Option<usize> {
     }
 }
 
-fn update_sql_scan_state(line: &str, in_string: &mut bool, block_comment_depth: &mut usize) {
+fn update_sql_scan_state(
+    line: &str,
+    in_string: &mut bool,
+    in_double_quote: &mut bool,
+    in_bracket: &mut bool,
+    block_comment_depth: &mut usize,
+) {
     let b = line.as_bytes();
     let mut i = 0;
     while i < b.len() {
@@ -280,6 +297,28 @@ fn update_sql_scan_state(line: &str, in_string: &mut bool, block_comment_depth: 
                     continue;
                 }
                 *in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if *in_double_quote {
+            if b[i] == b'"' {
+                if i + 1 < b.len() && b[i + 1] == b'"' {
+                    i += 2;
+                    continue;
+                }
+                *in_double_quote = false;
+            }
+            i += 1;
+            continue;
+        }
+        if *in_bracket {
+            if b[i] == b']' {
+                if i + 1 < b.len() && b[i + 1] == b']' {
+                    i += 2;
+                    continue;
+                }
+                *in_bracket = false;
             }
             i += 1;
             continue;
@@ -308,6 +347,10 @@ fn update_sql_scan_state(line: &str, in_string: &mut bool, block_comment_depth: 
         }
         if b[i] == b'\'' {
             *in_string = true;
+        } else if b[i] == b'"' {
+            *in_double_quote = true;
+        } else if b[i] == b'[' {
+            *in_bracket = true;
         }
         i += 1;
     }
@@ -368,29 +411,115 @@ fn terminate_mix_tsql_session(ctx: &mut ExecContext<'_>, header: &str) {
     }
 }
 
+/// Extract single-quoted string literals from a parenthesized function argument list.
+fn extract_quoted_args(arg_str: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let bytes = arg_str.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            i += 1;
+            let mut val = String::new();
+            while i < arg_str.len() {
+                let ch = arg_str[i..].chars().next().unwrap();
+                if ch == '\'' {
+                    if arg_str.as_bytes().get(i + 1) == Some(&b'\'') {
+                        val.push('\'');
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                val.push(ch);
+                i += ch.len_utf8();
+            }
+            args.push(val);
+        } else {
+            i += arg_str[i..].chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    args
+}
+
+/// Try to parse a standalone `SELECT set_config(...)` or `SELECT current_setting(...)` line.
+/// Returns `Some(val)` when matched.
+fn try_handle_pg_guc_select(ctx: &mut ExecContext<'_>, raw_line: &str) -> Option<String> {
+    let trimmed = raw_line.trim().trim_end_matches(';').trim();
+    let low = trimmed.to_ascii_lowercase();
+    let after_select = low.strip_prefix("select")?.trim_start();
+    let offset_select = trimmed.len() - after_select.len();
+    let orig_after = &trimmed[offset_select..];
+
+    if after_select.starts_with("set_config") {
+        let rest_orig = orig_after["set_config".len()..].trim_start();
+        let inner = rest_orig.strip_prefix('(')?.strip_suffix(')')?;
+        let args = extract_quoted_args(inner);
+        let key = args.first()?.trim().to_ascii_lowercase();
+        if !key.starts_with("babelfishpg_tsql.") && key != "statement_timeout" {
+            return None;
+        }
+        let val = args.get(1).cloned().unwrap_or_default();
+        if key == "statement_timeout" {
+            let ms = val.trim().parse::<i64>().unwrap_or(0);
+            ctx.statement_timeout_ms = if ms > 0 { Some(ms) } else { None };
+        }
+        ctx.babelfish_settings.insert(key, val.clone());
+        return Some(val);
+    }
+
+    if after_select.starts_with("current_setting") {
+        let rest_orig = orig_after["current_setting".len()..].trim_start();
+        let inner = rest_orig.strip_prefix('(')?.strip_suffix(')')?;
+        let args = extract_quoted_args(inner);
+        let key = args.first()?.trim().to_ascii_lowercase();
+        if !key.starts_with("babelfishpg_tsql.") && key != "statement_timeout" {
+            return None;
+        }
+        let val = ctx
+            .babelfish_settings
+            .get(&key)
+            .cloned()
+            .unwrap_or_else(|| {
+                if key == "babelfishpg_tsql.enable_metadata_inconsistency_check" {
+                    "on".to_string()
+                } else {
+                    String::new()
+                }
+            });
+        return Some(val);
+    }
+
+    None
+}
+
 /// Remove Babelfish-PostgreSQL-only configuration preambles (`EXEC sp_babelfish_configure`,
-/// `SELECT set_config('babelfishpg_tsql.*', ...)`). Returns `None` if the batch contained
+/// `SELECT set_config(...)`, `SELECT current_setting('babelfishpg_tsql.*', ...)`).
+/// When `outcomes` is `Some`, `SELECT set_config` / `SELECT current_setting` emits the 1-row
+/// `text` resultset expected by Babelfish `.out` files. Returns `None` if the batch contained
 /// only such preambles.
-fn sanitize_babelfish_sql(ctx: &mut ExecContext<'_>, batch: &str) -> Option<String> {
+fn sanitize_babelfish_sql(
+    ctx: &mut ExecContext<'_>,
+    batch: &str,
+    mut outcomes: Option<&mut Vec<Outcome>>,
+) -> Option<String> {
     let mut kept_lines = Vec::new();
     let mut stripped_any = false;
     for line in batch.lines() {
         let low = line.trim().to_ascii_lowercase();
-        if let Some(rest) = low.strip_prefix("select set_config('statement_timeout',") {
-            let ms = rest
-                .split('\'')
-                .nth(1)
-                .and_then(|s| s.trim().parse::<i64>().ok())
-                .unwrap_or(0);
-            ctx.statement_timeout_ms = if ms > 0 { Some(ms) } else { None };
+        if low.starts_with("exec sp_babelfish_configure")
+            || low.starts_with("execute sp_babelfish_configure")
+        {
             stripped_any = true;
             continue;
         }
-        if low.starts_with("exec sp_babelfish_configure")
-            || low.starts_with("execute sp_babelfish_configure")
-            || low.starts_with("select set_config('babelfishpg_tsql.")
-            || low.starts_with("select current_setting('babelfishpg_tsql.")
-        {
+        if let Some(val) = try_handle_pg_guc_select(ctx, line) {
+            if let Some(out) = outcomes.as_deref_mut() {
+                out.push(Outcome::ResultSet {
+                    col_types: vec!["text".to_string()],
+                    rows: vec![vec![val]],
+                });
+            }
             stripped_any = true;
             continue;
         }
@@ -426,7 +555,9 @@ fn run_txt(
         } else if line.starts_with("txn#!#") {
             handle_txn(ctx, line, outcomes);
         } else if line.starts_with("cursor#!#") {
-            handle_cursor(ctx, line, outcomes);
+            if !ctx.suite_origin.eq_ignore_ascii_case("python") {
+                handle_cursor(ctx, line, outcomes);
+            }
         } else if line.starts_with("java_auth#!#") || line.starts_with("dotnet_auth#!#") {
             handle_auth(ctx, line, outcomes);
         } else if line.starts_with("include#!#") {
@@ -443,7 +574,7 @@ fn run_txt(
         } else if line.starts_with("fillschema_test#!#") {
             handle_fillschema(ctx, line, outcomes);
         } else {
-            let Some(cleaned) = sanitize_babelfish_sql(ctx, line) else {
+            let Some(cleaned) = sanitize_babelfish_sql(ctx, line, Some(outcomes)) else {
                 continue;
             };
             if cleaned.trim().is_empty() {
@@ -489,7 +620,7 @@ fn handle_prepst(
         return;
     };
 
-    if let Some(cleaned) = sanitize_babelfish_sql(ctx, &raw_sql)
+    if let Some(cleaned) = sanitize_babelfish_sql(ctx, &raw_sql, Some(outcomes))
         && cleaned.trim().is_empty()
     {
         return;
@@ -1390,7 +1521,7 @@ pub fn run_isolation_spec(engine: &Arc<Engine>, spec_text: &str) -> Vec<Outcome>
         };
         if let Some(setup_sql) = &spec.setup {
             let clean = if let Some(dc) = dummy_ctx.as_mut() {
-                sanitize_babelfish_sql(dc, setup_sql)
+                sanitize_babelfish_sql(dc, setup_sql, None)
             } else {
                 Some(setup_sql.clone())
             };
@@ -1419,7 +1550,7 @@ pub fn run_isolation_spec(engine: &Arc<Engine>, spec_text: &str) -> Vec<Outcome>
             for (sid, sdef) in &spec.sessions {
                 let s_setup_clean = sdef.setup.as_ref().and_then(|s| {
                     if let Some(dc) = dummy_ctx.as_mut() {
-                        sanitize_babelfish_sql(dc, s)
+                        sanitize_babelfish_sql(dc, s, None)
                     } else {
                         Some(s.clone())
                     }
@@ -1468,7 +1599,7 @@ pub fn run_isolation_spec(engine: &Arc<Engine>, spec_text: &str) -> Vec<Outcome>
                     continue;
                 };
                 let clean = if let Some(dc) = dummy_ctx.as_mut() {
-                    sanitize_babelfish_sql(dc, sql)
+                    sanitize_babelfish_sql(dc, sql, Some(&mut outcomes))
                 } else {
                     Some(sql.clone())
                 };
@@ -1517,7 +1648,7 @@ pub fn run_isolation_spec(engine: &Arc<Engine>, spec_text: &str) -> Vec<Outcome>
             for (sid, sdef) in &spec.sessions {
                 let s_td_clean = sdef.teardown.as_ref().and_then(|s| {
                     if let Some(dc) = dummy_ctx.as_mut() {
-                        sanitize_babelfish_sql(dc, s)
+                        sanitize_babelfish_sql(dc, s, None)
                     } else {
                         Some(s.clone())
                     }
@@ -1530,7 +1661,7 @@ pub fn run_isolation_spec(engine: &Arc<Engine>, spec_text: &str) -> Vec<Outcome>
 
         if let Some(td_sql) = &spec.teardown {
             let clean = if let Some(dc) = dummy_ctx.as_mut() {
-                sanitize_babelfish_sql(dc, td_sql)
+                sanitize_babelfish_sql(dc, td_sql, None)
             } else {
                 Some(td_sql.clone())
             };

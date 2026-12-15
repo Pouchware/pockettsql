@@ -2488,20 +2488,27 @@ fn lower_table_factor(
                     } else {
                         let mut scope = Vec::with_capacity(with_schema.len());
                         for col in with_schema {
+                            if col.as_json
+                                && !matches!(col.sql_type, SqlType::NVarChar(None) | SqlType::Json)
+                            {
+                                return Err(SqlError::new(
+                                    13618,
+                                    16,
+                                    1,
+                                    "AS JSON option can be specified only for column of nvarchar(max) type in WITH clause.",
+                                ));
+                            }
                             let jpath = col
                                 .path
                                 .clone()
                                 .unwrap_or_else(|| format!("$.{}", col.name));
                             let path_idx = ctx.push_param(SqlValue::String(jpath));
-                            let computed_sql = if col.as_json {
-                                format!("tsql_json_query({q_ident}.\"value\", ?{path_idx})")
-                            } else {
-                                let spec_idx =
-                                    ctx.push_param(SqlValue::String(col.sql_type.serialize_spec()));
-                                format!(
-                                    "tsql_convert(?{spec_idx}, json_extract({q_ident}.\"value\", ?{path_idx}), 0, 0)"
-                                )
-                            };
+                            let spec_idx =
+                                ctx.push_param(SqlValue::String(col.sql_type.serialize_spec()));
+                            let as_json_flag = if col.as_json { 1 } else { 0 };
+                            let computed_sql = format!(
+                                "tsql_openjson_col({q_ident}.\"value\", {q_ident}.\"type\", ?{path_idx}, ?{spec_idx}, {as_json_flag})"
+                            );
                             scope.push(ScopeColumn {
                                 qualifier: Some(qual.clone()),
                                 display_name: col.name.clone(),

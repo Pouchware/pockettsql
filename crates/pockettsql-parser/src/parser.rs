@@ -890,7 +890,32 @@ impl<'a> Parser<'a> {
 
     fn parse_sql_type_with_default_len(&mut self, default_len: u16) -> Result<SqlType, SqlError> {
         let name = self.parse_identifier()?;
-        let upper = name.to_ascii_uppercase();
+        let mut upper = name.to_ascii_uppercase();
+        if upper == "DOUBLE" {
+            let _ = self.eat_kw("PRECISION");
+            upper = "FLOAT".to_string();
+        } else if upper == "DEC" {
+            upper = "DECIMAL".to_string();
+        } else if upper == "NATIONAL" {
+            let next = self.parse_identifier()?.to_ascii_uppercase();
+            if next == "CHARACTER" || next == "CHAR" {
+                upper = if self.eat_kw("VARYING") {
+                    "NVARCHAR".to_string()
+                } else {
+                    "NCHAR".to_string()
+                };
+            } else if next == "TEXT" {
+                upper = "NTEXT".to_string();
+            } else {
+                return Err(self.syntax_err(format!("Unsupported type 'NATIONAL {next}'.")));
+            }
+        } else if (upper == "CHARACTER" || upper == "CHAR") && self.eat_kw("VARYING") {
+            upper = "VARCHAR".to_string();
+        } else if upper == "CHARACTER" {
+            upper = "CHAR".to_string();
+        } else if upper == "BINARY" && self.eat_kw("VARYING") {
+            upper = "VARBINARY".to_string();
+        }
 
         if self.eat_tok(&TokenKind::LParen) {
             let ty = match upper.as_str() {

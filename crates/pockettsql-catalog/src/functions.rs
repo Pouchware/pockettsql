@@ -2233,9 +2233,18 @@ pub fn register_sqlite_extensions(
         let json_str = value_ref_to_string(ctx.get_raw(0));
         let path = value_ref_to_string(ctx.get_raw(1));
         let Ok(root) = serde_json::from_str::<serde_json::Value>(&json_str) else {
-            return Ok(Value::Null);
+            return Err(rusqlite::Error::UserFunctionError(
+                "TSQL_ERR_13609_16_1:JSON text is not properly formatted.".into(),
+            ));
         };
-        let Some(target) = resolve_json_path(&root, &path) else {
+        let (target_opt, is_strict) = resolve_json_path_mode(&root, &path)
+            .map_err(|m| rusqlite::Error::UserFunctionError(m.into()))?;
+        let Some(target) = target_opt else {
+            if is_strict {
+                return Err(rusqlite::Error::UserFunctionError(
+                    "TSQL_ERR_13608_16_1:Property cannot be found on the specified JSON path.".into(),
+                ));
+            }
             return Ok(Value::Null);
         };
         match target {
@@ -2243,7 +2252,15 @@ pub fn register_sqlite_extensions(
             serde_json::Value::Bool(b) => Ok(Value::Text(if *b { "true" } else { "false" }.into())),
             serde_json::Value::Number(n) => Ok(Value::Text(n.to_string())),
             serde_json::Value::String(s) => Ok(Value::Text(s.clone())),
-            serde_json::Value::Array(_) | serde_json::Value::Object(_) => Ok(Value::Null),
+            serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
+                if is_strict {
+                    Err(rusqlite::Error::UserFunctionError(
+                        "TSQL_ERR_13607_16_1:JSON path cannot extract a scalar value from object or array.".into(),
+                    ))
+                } else {
+                    Ok(Value::Null)
+                }
+            }
         }
     })?;
 
@@ -2254,16 +2271,33 @@ pub fn register_sqlite_extensions(
         let json_str = value_ref_to_string(ctx.get_raw(0));
         let path = value_ref_to_string(ctx.get_raw(1));
         let Ok(root) = serde_json::from_str::<serde_json::Value>(&json_str) else {
-            return Ok(Value::Null);
+            return Err(rusqlite::Error::UserFunctionError(
+                "TSQL_ERR_13609_16_1:JSON text is not properly formatted.".into(),
+            ));
         };
-        let Some(target) = resolve_json_path(&root, &path) else {
+        let (target_opt, is_strict) = resolve_json_path_mode(&root, &path)
+            .map_err(|m| rusqlite::Error::UserFunctionError(m.into()))?;
+        let Some(target) = target_opt else {
+            if is_strict {
+                return Err(rusqlite::Error::UserFunctionError(
+                    "TSQL_ERR_13608_16_1:Property cannot be found on the specified JSON path.".into(),
+                ));
+            }
             return Ok(Value::Null);
         };
         match target {
             serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
                 Ok(Value::Text(target.to_string()))
             }
-            _ => Ok(Value::Null),
+            _ => {
+                if is_strict {
+                    Err(rusqlite::Error::UserFunctionError(
+                        "TSQL_ERR_13607_16_1:Object or array cannot be found on the specified JSON path.".into(),
+                    ))
+                } else {
+                    Ok(Value::Null)
+                }
+            }
         }
     })?;
 
@@ -2327,20 +2361,37 @@ pub fn register_sqlite_extensions(
         }
         let json_str = value_ref_to_string(ctx.get_raw(0));
         let Ok(root) = serde_json::from_str::<serde_json::Value>(&json_str) else {
-            return Ok(Value::Text("[]".into()));
+            return Err(rusqlite::Error::UserFunctionError(
+                "TSQL_ERR_13609_16_1:JSON text is not properly formatted.".into(),
+            ));
         };
         let target = if ctx.len() >= 2 && !matches!(ctx.get_raw(1), ValueRef::Null) {
             let path = value_ref_to_string(ctx.get_raw(1));
-            match resolve_json_path(&root, &path) {
+            let (found, is_strict) = resolve_json_path_mode(&root, &path)
+                .map_err(|m| rusqlite::Error::UserFunctionError(m.into()))?;
+            match found {
                 Some(v) => v,
+                None if is_strict => {
+                    return Err(rusqlite::Error::UserFunctionError(
+                        "TSQL_ERR_13608_16_1:Property cannot be found on the specified JSON path.".into(),
+                    ));
+                }
                 None => return Ok(Value::Text("[]".into())),
             }
         } else {
             &root
         };
+        let strict_path = ctx.len() >= 2
+            && !matches!(ctx.get_raw(1), ValueRef::Null)
+            && value_ref_to_string(ctx.get_raw(1)).trim().to_ascii_lowercase().starts_with("strict ");
         let out = match target {
             serde_json::Value::Array(_) => target.to_string(),
             serde_json::Value::Object(_) => serde_json::Value::Array(vec![target.clone()]).to_string(),
+            _ if strict_path => {
+                return Err(rusqlite::Error::UserFunctionError(
+                    "TSQL_ERR_13607_16_1:Object or array cannot be found on the specified JSON path.".into(),
+                ));
+            }
             _ => "[]".to_string(),
         };
         Ok(Value::Text(out))
@@ -2352,22 +2403,115 @@ pub fn register_sqlite_extensions(
         }
         let json_str = value_ref_to_string(ctx.get_raw(0));
         let Ok(root) = serde_json::from_str::<serde_json::Value>(&json_str) else {
-            return Ok(Value::Text("[]".into()));
+            return Err(rusqlite::Error::UserFunctionError(
+                "TSQL_ERR_13609_16_1:JSON text is not properly formatted.".into(),
+            ));
         };
         let target = if ctx.len() >= 2 && !matches!(ctx.get_raw(1), ValueRef::Null) {
             let path = value_ref_to_string(ctx.get_raw(1));
-            match resolve_json_path(&root, &path) {
+            let (found, is_strict) = resolve_json_path_mode(&root, &path)
+                .map_err(|m| rusqlite::Error::UserFunctionError(m.into()))?;
+            match found {
                 Some(v) => v,
+                None if is_strict => {
+                    return Err(rusqlite::Error::UserFunctionError(
+                        "TSQL_ERR_13608_16_1:Property cannot be found on the specified JSON path.".into(),
+                    ));
+                }
                 None => return Ok(Value::Text("[]".into())),
             }
         } else {
             &root
         };
+        let strict_path = ctx.len() >= 2
+            && !matches!(ctx.get_raw(1), ValueRef::Null)
+            && value_ref_to_string(ctx.get_raw(1)).trim().to_ascii_lowercase().starts_with("strict ");
         let out = match target {
             serde_json::Value::Array(_) | serde_json::Value::Object(_) => target.to_string(),
+            _ if strict_path => {
+                return Err(rusqlite::Error::UserFunctionError(
+                    "TSQL_ERR_13607_16_1:Object or array cannot be found on the specified JSON path.".into(),
+                ));
+            }
             _ => "[]".to_string(),
         };
         Ok(Value::Text(out))
+    })?;
+
+    let rt_ojcol = Arc::clone(&runtime);
+    conn.create_scalar_function("tsql_openjson_col", 5, FunctionFlags::SQLITE_UTF8, move |ctx| {
+        let raw_val = ctx.get_raw(0);
+        if matches!(raw_val, ValueRef::Null) {
+            return Ok(Value::Null);
+        }
+        let elem_type = value_ref_to_string(ctx.get_raw(1));
+        let path = value_ref_to_string(ctx.get_raw(2));
+        let target_spec = value_ref_to_string(ctx.get_raw(3));
+        let as_json = ctx.get::<i64>(4).unwrap_or(0) != 0;
+
+        let parsed: serde_json::Value = match elem_type.as_str() {
+            "object" | "array" => {
+                let s = value_ref_to_string(raw_val);
+                serde_json::from_str(&s).unwrap_or(serde_json::Value::String(s))
+            }
+            "true" => serde_json::Value::Bool(true),
+            "false" => serde_json::Value::Bool(false),
+            "null" => serde_json::Value::Null,
+            "integer" => match raw_val {
+                ValueRef::Integer(i) => serde_json::Value::Number(i.into()),
+                _ => serde_json::Value::String(value_ref_to_string(raw_val)),
+            },
+            "real" => match raw_val {
+                ValueRef::Real(r) => serde_json::Number::from_f64(r)
+                    .map(serde_json::Value::Number)
+                    .unwrap_or_else(|| serde_json::Value::String(value_ref_to_string(raw_val))),
+                _ => serde_json::Value::String(value_ref_to_string(raw_val)),
+            },
+            _ => serde_json::Value::String(value_ref_to_string(raw_val)),
+        };
+
+        let (found_opt, is_strict) = resolve_json_path_mode(&parsed, &path)
+            .map_err(|m| rusqlite::Error::UserFunctionError(m.into()))?;
+        let Some(target) = found_opt else {
+            if is_strict {
+                return Err(rusqlite::Error::UserFunctionError(
+                    "TSQL_ERR_13608_16_1:Property cannot be found on the specified JSON path.".into(),
+                ));
+            }
+            return Ok(Value::Null);
+        };
+        if as_json {
+            return match target {
+                serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
+                    Ok(Value::Text(target.to_string()))
+                }
+                _ if is_strict => Err(rusqlite::Error::UserFunctionError(
+                    "TSQL_ERR_13607_16_1:Object or array cannot be found on the specified JSON path.".into(),
+                )),
+                _ => Ok(Value::Null),
+            };
+        }
+        let scalar_str: String = match target {
+            serde_json::Value::Null => return Ok(Value::Null),
+            serde_json::Value::Bool(b) => if *b { "true" } else { "false" }.into(),
+            serde_json::Value::Number(n) => n.to_string(),
+            serde_json::Value::String(s) => s.clone(),
+            serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
+                if is_strict {
+                    return Err(rusqlite::Error::UserFunctionError(
+                        "TSQL_ERR_13607_16_1:JSON path cannot extract a scalar value from object or array.".into(),
+                    ));
+                }
+                return Ok(Value::Null);
+            }
+        };
+        let (dfmt, num_ra) = {
+            let guard = rt_ojcol.read();
+            (guard.dateformat.clone(), guard.numeric_roundabort)
+        };
+        let vr = ValueRef::Text(scalar_str.as_bytes());
+        convert_value_with_style_fmt(&target_spec, vr, 0, &dfmt, num_ra)
+            .map_err(|e| rusqlite::Error::UserFunctionError(e.into()))
     })?;
 
     conn.create_scalar_function("tsql_eomonth", -1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
@@ -3936,25 +4080,68 @@ fn apply_json_modify(
     Ok(())
 }
 
-fn resolve_json_path<'a>(mut cur: &'a serde_json::Value, path: &str) -> Option<&'a serde_json::Value> {
-    let trimmed = path.trim();
-    let rest = trimmed.strip_prefix('$').unwrap_or(trimmed);
+fn resolve_json_path<'a>(cur: &'a serde_json::Value, path: &str) -> Option<&'a serde_json::Value> {
+    resolve_json_path_mode(cur, path).ok().and_then(|(v, _)| v)
+}
+
+fn resolve_json_path_mode<'a>(
+    mut cur: &'a serde_json::Value,
+    path: &str,
+) -> Result<(Option<&'a serde_json::Value>, bool), &'static str> {
+    let mut trimmed = path.trim();
+    let mut is_strict = false;
+    let low = trimmed.to_ascii_lowercase();
+    if let Some(after) = low.strip_prefix("strict ") {
+        is_strict = true;
+        trimmed = trimmed[trimmed.len() - after.len()..].trim_start();
+    } else if let Some(after) = low.strip_prefix("lax ") {
+        trimmed = trimmed[trimmed.len() - after.len()..].trim_start();
+    }
+    let Some(rest) = trimmed.strip_prefix('$') else {
+        return Err("TSQL_ERR_13607_16_1:JSON path is not properly formatted.");
+    };
     if rest.is_empty() {
-        return Some(cur);
+        return Ok((Some(cur), is_strict));
     }
     let mut chars = rest.chars().peekable();
     while let Some(&c) = chars.peek() {
         if c == '.' {
             chars.next();
-            let mut key = String::new();
-            while let Some(&nc) = chars.peek() {
-                if nc == '.' || nc == '[' {
-                    break;
-                }
-                key.push(nc);
+            let key = if chars.peek() == Some(&'"') {
                 chars.next();
-            }
-            cur = cur.get(&key)?;
+                let mut k = String::new();
+                let mut closed = false;
+                while let Some(nc) = chars.next() {
+                    if nc == '\\' {
+                        if let Some(esc) = chars.next() {
+                            k.push(esc);
+                        }
+                    } else if nc == '"' {
+                        closed = true;
+                        break;
+                    } else {
+                        k.push(nc);
+                    }
+                }
+                if !closed {
+                    return Err("TSQL_ERR_13607_16_1:JSON path is not properly formatted.");
+                }
+                k
+            } else {
+                let mut k = String::new();
+                while let Some(&nc) = chars.peek() {
+                    if nc == '.' || nc == '[' {
+                        break;
+                    }
+                    k.push(nc);
+                    chars.next();
+                }
+                k
+            };
+            let Some(next_val) = cur.get(&key) else {
+                return Ok((None, is_strict));
+            };
+            cur = next_val;
         } else if c == '[' {
             chars.next();
             let mut idx_str = String::new();
@@ -3965,13 +4152,18 @@ fn resolve_json_path<'a>(mut cur: &'a serde_json::Value, path: &str) -> Option<&
                 }
                 idx_str.push(nc);
             }
-            let idx: usize = idx_str.trim().parse().ok()?;
-            cur = cur.get(idx)?;
+            let Ok(idx) = idx_str.trim().parse::<usize>() else {
+                return Err("TSQL_ERR_13607_16_1:JSON path is not properly formatted.");
+            };
+            let Some(next_val) = cur.get(idx) else {
+                return Ok((None, is_strict));
+            };
+            cur = next_val;
         } else {
-            return None;
+            return Err("TSQL_ERR_13607_16_1:JSON path is not properly formatted.");
         }
     }
-    Some(cur)
+    Ok((Some(cur), is_strict))
 }
 
 fn compare_decimal_collation(a: &str, b: &str) -> std::cmp::Ordering {

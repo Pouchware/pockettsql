@@ -1278,7 +1278,33 @@ fn lower_single_query_spec(
     }
 
     let top_spec = if let Some(top) = &q.top {
-        let limit_sql = lower_expr(&top.expr, ctx, &expr_scope)?.sql;
+        let limit_sql = if let Expr::Subquery(sq) = &*top.expr {
+            let sub = crate::expr::lower_correlated_subquery(sq, ctx, &expr_scope)?;
+            if sub.columns.len() != 1 {
+                return Err(SqlError::new(
+                    116,
+                    16,
+                    1,
+                    "Only one expression can be specified in the select list when the subquery is not introduced with EXISTS.",
+                ));
+            }
+            let raw_sub = format!("({})", sub.sql);
+            let checked = format!(
+                "(CASE WHEN (SELECT COUNT(*) FROM (SELECT 1 FROM {raw_sub} LIMIT 2)) > 1 THEN tsql_err_512() ELSE {raw_sub} END)"
+            );
+            if top.percent || top.with_ties {
+                checked
+            } else {
+                format!("tsql_top_limit({checked})")
+            }
+        } else {
+            let lsql = lower_expr(&top.expr, ctx, &expr_scope)?.sql;
+            if !matches!(&*top.expr, Expr::Int(_)) && !top.percent && !top.with_ties {
+                format!("tsql_top_limit({lsql})")
+            } else {
+                lsql
+            }
+        };
         if top.with_ties && !outer_order_by.is_empty() {
             let mut obs = Vec::new();
             for o in outer_order_by {
@@ -3468,6 +3494,16 @@ fn lower_table_factor(
     }
 }
 
+fn select_body_has_into(body: &SetExpr) -> bool {
+    match body {
+        SetExpr::Query(q) => q.into.is_some(),
+        SetExpr::Parenthesized(s) => select_body_has_into(&s.body),
+        SetExpr::SetOp { left, right, .. } => {
+            select_body_has_into(left) || select_body_has_into(right)
+        }
+    }
+}
+
 pub fn bind_insert(
     stmt: &InsertStmt,
     conn: &Connection,
@@ -3542,8 +3578,6 @@ pub fn bind_insert_with_identity(
             sql.push_str(" DEFAULT VALUES");
         }
         InsertSource::Values(rows) => {
-            sql.push_str(&format!(" ({})", col_names.join(", ")));
-            sql.push_str(" VALUES ");
             let mut row_sqls = Vec::with_capacity(rows.len());
             for row in rows {
                 if row.len() != explicit_col_count {
@@ -3604,9 +3638,36 @@ pub fn bind_insert_with_identity(
                 }
                 row_sqls.push(format!("({})", vals.join(", ")));
             }
-            sql.push_str(&row_sqls.join(", "));
+            if let Some(top) = &stmt.top {
+                let raw_limit = lower_expr(&top.expr, &mut ctx, &[])?.sql;
+                let limit_sql = if top.percent {
+                    format!(
+                        "CAST(ROUND(({} * CAST(({raw_limit}) AS REAL) / 100.0) + 0.499999) AS INTEGER)",
+                        row_sqls.len()
+                    )
+                } else if matches!(&*top.expr, Expr::Int(_)) {
+                    raw_limit
+                } else {
+                    format!("tsql_top_limit({raw_limit})")
+                };
+                sql = format!(
+                    "INSERT INTO {phys} ({}) SELECT * FROM (VALUES {}) LIMIT {limit_sql}",
+                    col_names.join(", "),
+                    row_sqls.join(", ")
+                );
+            } else {
+                sql.push_str(&format!(" ({}) VALUES {}", col_names.join(", "), row_sqls.join(", ")));
+            }
         }
         InsertSource::Select(sel) => {
+            if select_body_has_into(&sel.body) {
+                return Err(SqlError::new(
+                    1097,
+                    15,
+                    1,
+                    "SELECT ... INTO is not allowed here.",
+                ));
+            }
             let prev_force = ctx.force_column_aliases;
             ctx.force_column_aliases = true;
             let sub_res = lower_select_with_ctx(sel, &mut ctx);
@@ -3670,6 +3731,19 @@ pub fn bind_insert_with_identity(
                     sub.sql
                 )
             };
+            if let Some(top) = &stmt.top {
+                let raw_limit = lower_expr(&top.expr, &mut ctx, &[])?.sql;
+                let limit_sql = if top.percent {
+                    format!(
+                        "(SELECT CAST(ROUND((COUNT(*) * CAST(({raw_limit}) AS REAL) / 100.0) + 0.499999) AS INTEGER) FROM ({inner_sel}))"
+                    )
+                } else if matches!(&*top.expr, Expr::Int(_)) {
+                    raw_limit
+                } else {
+                    format!("tsql_top_limit({raw_limit})")
+                };
+                inner_sel = format!("SELECT * FROM ({inner_sel}) LIMIT {limit_sql}");
+            }
             if has_ident && let Some((id_name, start_val, inc)) = explicit_ident {
                 col_names.push(sqlite_ident(id_name));
                 inner_sel = format!(

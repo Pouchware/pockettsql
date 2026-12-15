@@ -1542,7 +1542,11 @@ impl<'a> Parser<'a> {
             return Ok(None);
         }
         let expr = if self.eat_tok(&TokenKind::LParen) {
-            let e = self.parse_expr()?;
+            let e = if self.check_kw("SELECT") || self.check_kw("WITH") {
+                Expr::Subquery(Box::new(self.parse_select()?))
+            } else {
+                self.parse_expr()?
+            };
             self.expect_tok(&TokenKind::RParen)?;
             e
         } else {
@@ -2498,7 +2502,7 @@ impl<'a> Parser<'a> {
 
     fn parse_insert(&mut self) -> Result<InsertStmt, SqlError> {
         self.expect_kw("INSERT")?;
-        let _ = self.parse_top_clause()?;
+        let top = self.parse_top_clause()?;
         let _ = self.eat_kw("INTO");
         let table = self.parse_object_name_or_var()?;
         self.skip_table_hints()?;
@@ -2552,6 +2556,7 @@ impl<'a> Parser<'a> {
 
         Ok(InsertStmt {
             table,
+            top,
             columns,
             output,
             source,
@@ -4064,9 +4069,19 @@ impl<'a> Parser<'a> {
         }
         if self.eat_kw("FUNCTION") {
             let if_exists = self.parse_if_exists()?;
-            let mut names = vec![self.parse_object_name()?];
+            let mut names = vec![{
+                let obj = self.parse_object_name()?;
+                if self.eat_tok(&TokenKind::LParen) {
+                    self.expect_tok(&TokenKind::RParen)?;
+                }
+                obj
+            }];
             while self.eat_tok(&TokenKind::Comma) {
-                names.push(self.parse_object_name()?);
+                let obj = self.parse_object_name()?;
+                if self.eat_tok(&TokenKind::LParen) {
+                    self.expect_tok(&TokenKind::RParen)?;
+                }
+                names.push(obj);
             }
             if names.len() == 1 {
                 return Ok(Stmt::DropFunction {
@@ -5169,7 +5184,8 @@ impl<'a> Parser<'a> {
             });
         }
         if matches!(self.peek(), Some(Token { kind: TokenKind::Var(_), .. }))
-            && self.check_kw_at(1, "TABLE")
+            && (self.check_kw_at(1, "TABLE")
+                || (self.check_kw_at(1, "AS") && self.check_kw_at(2, "TABLE")))
         {
             let name = match self.advance() {
                 Some(Token {
@@ -5178,6 +5194,7 @@ impl<'a> Parser<'a> {
                 }) => v.clone(),
                 _ => unreachable!(),
             };
+            let _ = self.eat_kw("AS");
             self.expect_kw("TABLE")?;
             let (columns, constraints, _) = self.parse_table_body()?;
             return Ok(Stmt::DeclareTable {

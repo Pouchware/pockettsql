@@ -10415,6 +10415,18 @@ impl Session {
                     full_rows.push(vec![SqlValue::Null; io_meta.columns.len()]);
                 }
             }
+            if let Some(top) = &ins.top {
+                let n = self
+                    .eval_expr_typed(&top.expr, Some(&SqlType::BigInt))?
+                    .as_i64()?
+                    .unwrap_or(0);
+                let keep = if top.percent {
+                    ((full_rows.len() as f64) * (n as f64) / 100.0).ceil().max(0.0) as usize
+                } else {
+                    n.max(0) as usize
+                };
+                full_rows.truncate(keep);
+            }
             let count = full_rows.len() as u64;
             self.rowcount = count as i32;
             if !self.nocount {
@@ -10468,6 +10480,18 @@ impl Session {
                         inserted_rows.push(row);
                     }
                 }
+            }
+            if let Some(top) = &ins.top {
+                let n = self
+                    .eval_expr_typed(&top.expr, Some(&SqlType::BigInt))?
+                    .as_i64()?
+                    .unwrap_or(0);
+                let keep = if top.percent {
+                    ((inserted_rows.len() as f64) * (n as f64) / 100.0).ceil().max(0.0) as usize
+                } else {
+                    n.max(0) as usize
+                };
+                inserted_rows.truncate(keep);
             }
             let pre_max_rowid: i64 = if ins.output.is_some() || meta_opt.is_some() {
                 self.conn
@@ -16620,6 +16644,18 @@ impl ScalarUdfVm<'_> {
                             "INSERT ... EXEC inside UDF table variable is not supported.",
                         ));
                     }
+                }
+                if let Some(top) = &ins.top {
+                    let n = self
+                        .eval_expr(&top.expr, Some(&SqlType::BigInt))?
+                        .as_i64()?
+                        .unwrap_or(0);
+                    let keep = if top.percent {
+                        ((appended.len() as f64) * (n as f64) / 100.0).ceil().max(0.0) as usize
+                    } else {
+                        n.max(0) as usize
+                    };
+                    appended.truncate(keep);
                 }
                 self.rowcount = appended.len() as i32;
                 if let Some((_, rows_vec)) = self.table_vars.get_mut(&tv_key) {

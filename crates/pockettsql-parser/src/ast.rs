@@ -1028,6 +1028,7 @@ pub struct OutputClause {
 #[derive(Debug, Clone, PartialEq)]
 pub struct InsertStmt {
     pub table: ObjectName,
+    pub top: Option<TopClause>,
     pub columns: Vec<String>,
     pub output: Option<OutputClause>,
     pub source: InsertSource,

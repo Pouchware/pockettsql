@@ -1120,6 +1120,9 @@ impl<'a> Parser<'a> {
                 span,
                 ..
             }) => {
+                if neg && s == "9223372036854775808" {
+                    return Ok(i64::MIN);
+                }
                 let v = s
                     .parse::<i64>()
                     .map_err(|_| SqlError::syntax("Invalid integer literal.", span.line))?;
@@ -2290,6 +2293,12 @@ impl<'a> Parser<'a> {
                     loop {
                         let col_name = self.parse_identifier()?;
                         let sql_type = self.parse_sql_type_or_alias()?;
+                let _ = self.eat_kw("VARYING");
+                if self.eat_kw("NOT") {
+                    self.expect_kw("NULL")?;
+                } else {
+                    let _ = self.eat_kw("NULL");
+                }
                         let path = if let Some(Token {
                             kind: TokenKind::StringLit { value, .. },
                             ..
@@ -2626,6 +2635,12 @@ impl<'a> Parser<'a> {
                 loop {
                     let col_name = self.parse_identifier()?;
                     let sql_type = self.parse_sql_type_or_alias()?;
+                let _ = self.eat_kw("VARYING");
+                if self.eat_kw("NOT") {
+                    self.expect_kw("NULL")?;
+                } else {
+                    let _ = self.eat_kw("NULL");
+                }
                     if self.eat_kw("COLLATE") {
                         let _ = self.parse_identifier()?;
                     }
@@ -2934,7 +2949,15 @@ impl<'a> Parser<'a> {
             return Ok(Stmt::CreateDatabase { name });
         }
         if !or_alter && self.eat_kw("SCHEMA") {
-            let name = self.parse_identifier()?;
+            let name = if self.eat_kw("AUTHORIZATION") {
+                self.parse_identifier()?
+            } else {
+                let sch = self.parse_identifier()?;
+                if self.eat_kw("AUTHORIZATION") {
+                    let _owner = self.parse_identifier()?;
+                }
+                sch
+            };
             return Ok(Stmt::CreateSchema { name });
         }
         if !or_alter && self.eat_kw("LOGIN") {
@@ -4397,6 +4420,14 @@ impl<'a> Parser<'a> {
                             }
                         }
                     };
+                    if !is_cursor {
+                        let _ = self.eat_kw("VARYING");
+                        if self.eat_kw("NOT") {
+                            self.expect_kw("NULL")?;
+                        } else {
+                            let _ = self.eat_kw("NULL");
+                        }
+                    }
                     let default = if !is_cursor && self.eat_tok(&TokenKind::Eq) {
                         Some(self.parse_expr()?)
                     } else {
@@ -4457,6 +4488,12 @@ impl<'a> Parser<'a> {
                 };
                 let _ = self.eat_kw("AS");
                 let sql_type = self.parse_sql_type_or_alias()?;
+                let _ = self.eat_kw("VARYING");
+                if self.eat_kw("NOT") {
+                    self.expect_kw("NULL")?;
+                } else {
+                    let _ = self.eat_kw("NULL");
+                }
                 let default = if self.eat_tok(&TokenKind::Eq) {
                     Some(self.parse_expr()?)
                 } else {
@@ -4565,13 +4602,43 @@ impl<'a> Parser<'a> {
         }
         let mut events = Vec::new();
         let mut ddl_events = Vec::new();
+        let mut seen_ins = false;
+        let mut seen_upd = false;
+        let mut seen_del = false;
         loop {
             if matches!(scope, TriggerScope::Table(_)) {
                 if self.eat_kw("INSERT") {
+                    if seen_ins {
+                        return Err(SqlError::new(
+                            1034,
+                            15,
+                            1,
+                            "Syntax error: Duplicate specification of the action \"INSERT\" in the trigger declaration.",
+                        ));
+                    }
+                    seen_ins = true;
                     events.push(TriggerEvent::Insert);
                 } else if self.eat_kw("UPDATE") {
+                    if seen_upd {
+                        return Err(SqlError::new(
+                            1034,
+                            15,
+                            1,
+                            "Syntax error: Duplicate specification of the action \"UPDATE\" in the trigger declaration.",
+                        ));
+                    }
+                    seen_upd = true;
                     events.push(TriggerEvent::Update);
                 } else if self.eat_kw("DELETE") {
+                    if seen_del {
+                        return Err(SqlError::new(
+                            1034,
+                            15,
+                            1,
+                            "Syntax error: Duplicate specification of the action \"DELETE\" in the trigger declaration.",
+                        ));
+                    }
+                    seen_del = true;
                     events.push(TriggerEvent::Delete);
                 } else {
                     return Err(self.unexpected());
@@ -5174,6 +5241,22 @@ impl<'a> Parser<'a> {
                 history_table,
             });
         } else if self.eat_kw("ENABLE") {
+            if self.eat_kw("TRIGGER") {
+                let triggers = if self.eat_kw("ALL") {
+                    None
+                } else {
+                    let mut list = vec![self.parse_object_name()?];
+                    while self.eat_tok(&TokenKind::Comma) {
+                        list.push(self.parse_object_name()?);
+                    }
+                    Some(list)
+                };
+                return Ok(Stmt::ToggleTrigger {
+                    enable: true,
+                    triggers,
+                    scope: TriggerScope::Table(name),
+                });
+            }
             self.expect_kw("CHANGE_TRACKING")?;
             let mut track_columns_updated = false;
             if self.eat_kw("WITH") {
@@ -5191,6 +5274,22 @@ impl<'a> Parser<'a> {
                 track_columns_updated,
             });
         } else if self.eat_kw("DISABLE") {
+            if self.eat_kw("TRIGGER") {
+                let triggers = if self.eat_kw("ALL") {
+                    None
+                } else {
+                    let mut list = vec![self.parse_object_name()?];
+                    while self.eat_tok(&TokenKind::Comma) {
+                        list.push(self.parse_object_name()?);
+                    }
+                    Some(list)
+                };
+                return Ok(Stmt::ToggleTrigger {
+                    enable: false,
+                    triggers,
+                    scope: TriggerScope::Table(name),
+                });
+            }
             self.expect_kw("CHANGE_TRACKING")?;
             actions.push(AlterTableAction::DisableChangeTracking);
         } else {
@@ -7056,6 +7155,12 @@ impl<'a> Parser<'a> {
         let frame = if self.check_kw("ROWS") || self.check_kw("RANGE") {
             let start_f = self.pos;
             while !self.is_eof() && !self.check_tok(&TokenKind::RParen) {
+                if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Minus))
+                    && matches!(self.peek_n(1).map(|t| &t.kind), Some(TokenKind::IntLit(_)))
+                {
+                    let line = self.peek().map(|t| t.span.line).unwrap_or(1);
+                    return Err(SqlError::syntax("Incorrect syntax near '-'.", line));
+                }
                 self.advance();
             }
             Some(self.slice_raw(start_f, self.pos))

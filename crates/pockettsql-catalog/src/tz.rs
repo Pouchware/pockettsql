@@ -317,7 +317,9 @@ pub fn round_dt_to_scale(dt: NaiveDateTime, scale: u32) -> NaiveDateTime {
         .unwrap_or(dt);
     if s == 0 {
         return if ns >= 500_000_000 {
-            base.checked_add_signed(Duration::seconds(1)).unwrap_or(dt)
+            base.checked_add_signed(Duration::seconds(1))
+                .filter(|n| n.date().year() <= 9999)
+                .unwrap_or(base)
         } else {
             base
         };
@@ -326,7 +328,16 @@ pub fn round_dt_to_scale(dt: NaiveDateTime, scale: u32) -> NaiveDateTime {
     let max_ticks = 10_u64.pow(s);
     let ticks = (ns + step_ns / 2) / step_ns;
     if ticks >= max_ticks {
-        base.checked_add_signed(Duration::seconds(1)).unwrap_or(dt)
+        if let Some(next) = base
+            .checked_add_signed(Duration::seconds(1))
+            .filter(|n| n.date().year() <= 9999)
+        {
+            return next;
+        }
+        let clamped_ns = ((max_ticks - 1) * step_ns) as u32;
+        dt.date()
+            .and_hms_nano_opt(dt.time().hour(), dt.time().minute(), dt.time().second(), clamped_ns)
+            .unwrap_or(base)
     } else {
         let new_ns = (ticks * step_ns) as u32;
         dt.date()

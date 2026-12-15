@@ -30,12 +30,13 @@ impl Collation {
 pub fn canonical_collation_name(raw: &str) -> Option<&'static str> {
     let clean = raw
         .trim()
-        .trim_matches(|c| c == '[' || c == ']')
+        .trim_matches(|c| c == '[' || c == ']' || c == '"')
         .to_ascii_uppercase();
     match clean.as_str() {
-        "SQL_LATIN1_GENERAL_CP1_CI_AS" | "LATIN1_GENERAL_CI_AS" | "DATABASE_DEFAULT" => {
-            Some("SQL_Latin1_General_CP1_CI_AS")
-        }
+        "SQL_LATIN1_GENERAL_CP1_CI_AS"
+        | "LATIN1_GENERAL_CI_AS"
+        | "DATABASE_DEFAULT"
+        | "DEFAULT" => Some("SQL_Latin1_General_CP1_CI_AS"),
         "SQL_LATIN1_GENERAL_CP1_CI_AI"
         | "LATIN1_GENERAL_CI_AI"
         | "LATIN1_GENERAL_100_CI_AI"
@@ -52,7 +53,9 @@ pub fn canonical_collation_name(raw: &str) -> Option<&'static str> {
         | "TURKISH_BIN"
         | "TURKISH_BIN2"
         | "TURKISH_100_BIN"
-        | "TURKISH_100_BIN2" => Some("Latin1_General_BIN2"),
+        | "TURKISH_100_BIN2"
+        | "C"
+        | "POSIX" => Some("Latin1_General_BIN2"),
         "LATIN1_GENERAL_100_BIN2" | "SQL_LATIN1_GENERAL_CP1_BIN2" | "BIN" | "BIN2" => {
             Some("Latin1_General_100_BIN2")
         }
@@ -62,7 +65,56 @@ pub fn canonical_collation_name(raw: &str) -> Option<&'static str> {
         "TURKISH_CS_AS" | "TURKISH_100_CS_AS" | "SQL_LATIN1_GENERAL_CP1254_CS_AS" => {
             Some("Turkish_CS_AS")
         }
-        _ => None,
+        other => canonical_windows_or_sql_collation(other),
+    }
+}
+
+fn canonical_windows_or_sql_collation(upper: &str) -> Option<&'static str> {
+    if upper.is_empty()
+        || !upper
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return None;
+    }
+    let is_turkish = upper.contains("TURKISH") || upper.contains("_CP1254_");
+    let mut base = upper;
+    loop {
+        let mut changed = false;
+        for suffix in ["_UTF8", "_SC", "_KS", "_WS", "_KI", "_WI"] {
+            if let Some(stripped) = base.strip_suffix(suffix) {
+                base = stripped;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    if base.ends_with("_BIN2") {
+        Some("Latin1_General_100_BIN2")
+    } else if base.ends_with("_BIN") {
+        Some("Latin1_General_BIN2")
+    } else if base.ends_with("_CI_AI") {
+        Some("SQL_Latin1_General_CP1_CI_AI")
+    } else if base.ends_with("_CI_AS") {
+        if is_turkish {
+            Some("Turkish_CI_AS")
+        } else if upper.contains("_UTF8") {
+            Some("Latin1_General_100_CI_AS_UTF8")
+        } else {
+            Some("SQL_Latin1_General_CP1_CI_AS")
+        }
+    } else if base.ends_with("_CS_AS") || base.ends_with("_CS_AI") {
+        if is_turkish {
+            Some("Turkish_CS_AS")
+        } else if upper.starts_with("SQL_") {
+            Some("SQL_Latin1_General_CP1_CS_AS")
+        } else {
+            Some("Latin1_General_CS_AS")
+        }
+    } else {
+        None
     }
 }
 

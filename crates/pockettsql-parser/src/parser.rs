@@ -1,10 +1,14 @@
 use pockettsql_types::{SqlError, SqlType};
 
 use crate::ast::*;
-use crate::lexer::{Token, TokenKind, tokenize};
+use crate::lexer::{Token, TokenKind, tokenize, tokenize_with_options};
 
 pub fn parse_batches(input: &str) -> Result<Vec<Batch>, SqlError> {
-    let tokens = tokenize(input)?;
+    parse_batches_with_options(input, true)
+}
+
+pub fn parse_batches_with_options(input: &str, quoted_identifier: bool) -> Result<Vec<Batch>, SqlError> {
+    let tokens = tokenize_with_options(input, quoted_identifier)?;
     let mut p = Parser::new(input, tokens);
     p.parse_batches()
 }
@@ -868,7 +872,7 @@ impl<'a> Parser<'a> {
         &mut self,
         default_len: u16,
     ) -> Result<SqlType, SqlError> {
-        if self.check_tok_at(1, &TokenKind::Dot) {
+        if self.check_tok_at(1, &TokenKind::Dot) && !self.check_kw("SYS") {
             let obj = self.parse_object_name()?;
             return Ok(SqlType::UserDefined(obj.display()));
         }
@@ -889,7 +893,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_sql_type_with_default_len(&mut self, default_len: u16) -> Result<SqlType, SqlError> {
-        let name = self.parse_identifier()?;
+        let mut name = self.parse_identifier()?;
+        if name.eq_ignore_ascii_case("SYS") && self.eat_tok(&TokenKind::Dot) {
+            name = self.parse_identifier()?;
+        }
         let mut upper = name.to_ascii_uppercase();
         if upper == "DOUBLE" {
             let _ = self.eat_kw("PRECISION");
@@ -2069,8 +2076,19 @@ impl<'a> Parser<'a> {
             });
         }
 
-        let name = self.parse_object_name_or_var()?;
-        if name.parts.len() == 1
+        let (name, force_tvf) = if self.eat_tok(&TokenKind::ColonColon) {
+            let fn_name = self.parse_identifier()?;
+            (
+                ObjectName {
+                    parts: vec!["sys".to_string(), fn_name],
+                },
+                true,
+            )
+        } else {
+            (self.parse_object_name_or_var()?, false)
+        };
+        if !force_tvf
+            && name.parts.len() == 1
             && name.parts[0].starts_with('@')
             && self.eat_tok(&TokenKind::Dot)
         {
@@ -2097,6 +2115,30 @@ impl<'a> Parser<'a> {
                 });
             }
             return Err(self.syntax_err(format!("Unsupported table method '.{method}'.")));
+        }
+        if force_tvf {
+            self.expect_tok(&TokenKind::LParen)?;
+            let mut args = Vec::new();
+            if !self.check_tok(&TokenKind::RParen) {
+                loop {
+                    if self.eat_kw("DEFAULT") {
+                        args.push(Expr::Default);
+                    } else {
+                        args.push(self.parse_expr()?);
+                    }
+                    if !self.eat_tok(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+            }
+            self.expect_tok(&TokenKind::RParen)?;
+            let alias = self.parse_optional_alias(false)?;
+            return Ok(TableFactor::TableFunction {
+                name,
+                args,
+                with_schema: Vec::new(),
+                alias,
+            });
         }
         if self.eat_tok(&TokenKind::LParen) {
             // Check if table-valued function or bare table hint `(NOLOCK)`
@@ -2190,7 +2232,7 @@ impl<'a> Parser<'a> {
                 if !self.check_tok(&TokenKind::RParen) {
                     loop {
                         let col_name = self.parse_identifier()?;
-                        let sql_type = self.parse_sql_type()?;
+                        let sql_type = self.parse_sql_type_or_alias()?;
                         let path = if let Some(Token {
                             kind: TokenKind::StringLit { value, .. },
                             ..
@@ -2525,7 +2567,7 @@ impl<'a> Parser<'a> {
             if !self.check_tok(&TokenKind::RParen) {
                 loop {
                     let col_name = self.parse_identifier()?;
-                    let sql_type = self.parse_sql_type()?;
+                    let sql_type = self.parse_sql_type_or_alias()?;
                     if self.eat_kw("COLLATE") {
                         let _ = self.parse_identifier()?;
                     }
@@ -3045,7 +3087,7 @@ impl<'a> Parser<'a> {
         if !or_alter && self.eat_kw("TYPE") {
             let name = self.parse_object_name()?;
             if self.eat_kw("FROM") {
-                let base_type = self.parse_sql_type()?;
+                let base_type = self.parse_sql_type_or_alias()?;
                 let nullable = if self.eat_kw("NOT") {
                     self.expect_kw("NULL")?;
                     false
@@ -3072,7 +3114,7 @@ impl<'a> Parser<'a> {
             if self.eat_kw("FUNCTION") {
                 let name = self.parse_identifier()?;
                 self.expect_tok(&TokenKind::LParen)?;
-                let input_type = self.parse_sql_type()?;
+                let input_type = self.parse_sql_type_or_alias()?;
                 self.expect_tok(&TokenKind::RParen)?;
                 self.expect_kw("AS")?;
                 self.expect_kw("RANGE")?;
@@ -3487,16 +3529,27 @@ impl<'a> Parser<'a> {
             } else {
                 None
             };
-            if self.eat_kw("WITH") && self.check_tok(&TokenKind::LParen) {
-                self.advance();
-                let mut depth = 1usize;
-                while depth > 0 && !self.is_eof() {
-                    if self.check_tok(&TokenKind::LParen) {
-                        depth += 1;
-                    } else if self.check_tok(&TokenKind::RParen) {
-                        depth -= 1;
+            if self.eat_kw("WITH") {
+                if self.eat_tok(&TokenKind::LParen) {
+                    let mut depth = 1usize;
+                    while depth > 0 && !self.is_eof() {
+                        if self.check_tok(&TokenKind::LParen) {
+                            depth += 1;
+                        } else if self.check_tok(&TokenKind::RParen) {
+                            depth -= 1;
+                        }
+                        self.advance();
                     }
-                    self.advance();
+                } else {
+                    loop {
+                        let _ = self.parse_identifier()?;
+                        if self.eat_tok(&TokenKind::Eq) {
+                            let _ = self.parse_primary()?;
+                        }
+                        if !self.eat_tok(&TokenKind::Comma) {
+                            break;
+                        }
+                    }
                 }
             }
             if self.eat_kw("ON") {
@@ -3959,37 +4012,103 @@ impl<'a> Parser<'a> {
         }
         if self.eat_kw("TABLE") {
             let if_exists = self.parse_if_exists()?;
-            let name = self.parse_object_name()?;
-            return Ok(Stmt::DropTable { name, if_exists });
+            let mut names = vec![self.parse_object_name()?];
+            while self.eat_tok(&TokenKind::Comma) {
+                names.push(self.parse_object_name()?);
+            }
+            if names.len() == 1 {
+                return Ok(Stmt::DropTable {
+                    name: names.pop().expect("len 1"),
+                    if_exists,
+                });
+            }
+            return Ok(Stmt::DropTables { names, if_exists });
         }
         if self.eat_kw("VIEW") {
             let if_exists = self.parse_if_exists()?;
-            let name = self.parse_object_name()?;
-            return Ok(Stmt::DropView { name, if_exists });
+            let mut names = vec![self.parse_object_name()?];
+            while self.eat_tok(&TokenKind::Comma) {
+                names.push(self.parse_object_name()?);
+            }
+            if names.len() == 1 {
+                return Ok(Stmt::DropView {
+                    name: names.pop().expect("len 1"),
+                    if_exists,
+                });
+            }
+            return Ok(Stmt::BeginEnd(
+                names
+                    .into_iter()
+                    .map(|name| Stmt::DropView { name, if_exists })
+                    .collect(),
+            ));
         }
         if self.eat_kw("PROCEDURE") || self.eat_kw("PROC") {
             let if_exists = self.parse_if_exists()?;
-            let name = self.parse_object_name()?;
-            return Ok(Stmt::DropProcedure { name, if_exists });
+            let mut names = vec![self.parse_object_name()?];
+            while self.eat_tok(&TokenKind::Comma) {
+                names.push(self.parse_object_name()?);
+            }
+            if names.len() == 1 {
+                return Ok(Stmt::DropProcedure {
+                    name: names.pop().expect("len 1"),
+                    if_exists,
+                });
+            }
+            return Ok(Stmt::BeginEnd(
+                names
+                    .into_iter()
+                    .map(|name| Stmt::DropProcedure { name, if_exists })
+                    .collect(),
+            ));
         }
         if self.eat_kw("FUNCTION") {
             let if_exists = self.parse_if_exists()?;
-            let name = self.parse_object_name()?;
-            return Ok(Stmt::DropFunction { name, if_exists });
+            let mut names = vec![self.parse_object_name()?];
+            while self.eat_tok(&TokenKind::Comma) {
+                names.push(self.parse_object_name()?);
+            }
+            if names.len() == 1 {
+                return Ok(Stmt::DropFunction {
+                    name: names.pop().expect("len 1"),
+                    if_exists,
+                });
+            }
+            return Ok(Stmt::BeginEnd(
+                names
+                    .into_iter()
+                    .map(|name| Stmt::DropFunction { name, if_exists })
+                    .collect(),
+            ));
         }
         if self.eat_kw("TRIGGER") {
             let if_exists = self.parse_if_exists()?;
-            let name = self.parse_object_name()?;
+            let mut names = vec![self.parse_object_name()?];
+            while self.eat_tok(&TokenKind::Comma) {
+                names.push(self.parse_object_name()?);
+            }
             let scope = if self.eat_kw("ON") {
                 Some(self.parse_trigger_scope()?)
             } else {
                 None
             };
-            return Ok(Stmt::DropTrigger {
-                name,
-                if_exists,
-                scope,
-            });
+            if names.len() == 1 {
+                return Ok(Stmt::DropTrigger {
+                    name: names.pop().expect("len 1"),
+                    if_exists,
+                    scope,
+                });
+            }
+            return Ok(Stmt::BeginEnd(
+                names
+                    .into_iter()
+                    .map(|name| Stmt::DropTrigger {
+                        name,
+                        if_exists,
+                        scope: scope.clone(),
+                    })
+                    .collect(),
+            ));
         }
         if self.eat_kw("SEQUENCE") {
             let if_exists = self.parse_if_exists()?;
@@ -5586,7 +5705,10 @@ impl<'a> Parser<'a> {
 
     fn parse_commit(&mut self) -> Result<Stmt, SqlError> {
         self.expect_kw("COMMIT")?;
-        let _ = self.eat_kw("TRAN") || self.eat_kw("TRANSACTION");
+        let had_tran = self.eat_kw("TRAN") || self.eat_kw("TRANSACTION");
+        if !had_tran && self.eat_kw("WORK") {
+            return Ok(Stmt::CommitTran { name: None });
+        }
         let name = if !self.is_stmt_end() {
             Some(self.parse_identifier()?)
         } else {
@@ -5597,7 +5719,10 @@ impl<'a> Parser<'a> {
 
     fn parse_rollback(&mut self) -> Result<Stmt, SqlError> {
         self.expect_kw("ROLLBACK")?;
-        let _ = self.eat_kw("TRAN") || self.eat_kw("TRANSACTION");
+        let had_tran = self.eat_kw("TRAN") || self.eat_kw("TRANSACTION");
+        if !had_tran && self.eat_kw("WORK") {
+            return Ok(Stmt::RollbackTran { name: None });
+        }
         let name = if !self.is_stmt_end() {
             Some(self.parse_identifier()?)
         } else {
@@ -5676,7 +5801,70 @@ impl<'a> Parser<'a> {
                 } else {
                     None
                 };
-                let value = self.parse_expr()?;
+                let bare_ident = match (
+                    self.peek().map(|t| &t.kind),
+                    self.peek_n(1).map(|t| &t.kind),
+                ) {
+                    (Some(TokenKind::QuotedIdent(s)), next_kind)
+                        if match next_kind {
+                            None
+                            | Some(TokenKind::Comma | TokenKind::Semicolon | TokenKind::RParen) => true,
+                            Some(TokenKind::Ident(nxt)) => {
+                                matches!(
+                                    nxt.to_ascii_uppercase().as_str(),
+                                    "GO" | "END" | "ELSE" | "CATCH" | "OUTPUT" | "OUT"
+                                ) || is_stmt_start_kw(nxt)
+                            }
+                            _ => false,
+                        } =>
+                    {
+                        Some(s.clone())
+                    }
+                    (Some(TokenKind::Ident(ident)), next_kind)
+                        if !matches!(
+                            ident.to_ascii_uppercase().as_str(),
+                            "NULL"
+                                | "TRUE"
+                                | "FALSE"
+                                | "DEFAULT"
+                                | "NOT"
+                                | "CASE"
+                                | "CAST"
+                                | "CONVERT"
+                                | "COALESCE"
+                                | "NULLIF"
+                                | "IIF"
+                                | "CURRENT_TIMESTAMP"
+                                | "CURRENT_USER"
+                                | "SESSION_USER"
+                                | "SYSTEM_USER"
+                                | "USER"
+                        ) && !is_stmt_start_kw(ident)
+                            && match next_kind {
+                                None
+                                | Some(TokenKind::Comma | TokenKind::Semicolon | TokenKind::RParen) => true,
+                                Some(TokenKind::Ident(nxt)) => {
+                                    matches!(
+                                        nxt.to_ascii_uppercase().as_str(),
+                                        "GO" | "END" | "ELSE" | "CATCH" | "OUTPUT" | "OUT"
+                                    ) || is_stmt_start_kw(nxt)
+                                }
+                                _ => false,
+                            } =>
+                    {
+                        Some(ident.clone())
+                    }
+                    _ => None,
+                };
+                let value = if let Some(ident) = bare_ident {
+                    self.advance();
+                    Expr::String {
+                        value: ident,
+                        is_unicode: false,
+                    }
+                } else {
+                    self.parse_expr()?
+                };
                 let is_output = self.eat_kw("OUTPUT") || self.eat_kw("OUT");
                 args.push(ExecArg {
                     name,

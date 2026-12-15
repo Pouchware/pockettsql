@@ -557,6 +557,7 @@ pub(crate) fn stmt_is_ddl_like(stmt: &Stmt) -> bool {
             | Stmt::CreateTable(_)
             | Stmt::AlterTable(_)
             | Stmt::DropTable { .. }
+            | Stmt::DropTables { .. }
             | Stmt::CreateIndex(_)
             | Stmt::DropIndex { .. }
             | Stmt::CreateFullTextCatalog { .. }

@@ -104,5 +104,24 @@ mod tests {
             .query_row("SELECT GROUP_CONCAT(k, ',' ORDER BY k DESC) FROM gc_test", [], |r| r.get(0))
             .unwrap();
         assert_eq!(gc, "c,b,a");
+
+        let f1: String = conn
+            .query_row("SELECT tsql_format('2020-05-10 00:00:00.000', '%d')", [], |r| r.get(0))
+            .unwrap();
+        assert!(!f1.is_empty());
+        let f2: String = conn
+            .query_row("SELECT tsql_format('2020-05-10 00:00:00.000', '100% yyyy-MM-dd')", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(f2, "100% 2020-05-10");
+
+        // Database names containing '#' or '?' must not escape SQLite in-memory URI query params.
+        inst.create_database("db#test?1").unwrap();
+        let rt_special = Arc::new(RwLock::new(SessionRuntimeInfo::new("db#test?1", "sa")));
+        let (c_name, c_conn) = inst.open_database_connection("db#test?1", rt_special).unwrap();
+        assert_eq!(c_name, "db#test?1");
+        let file_list: String = c_conn
+            .query_row("PRAGMA database_list", [], |r| r.get::<_, String>(2))
+            .unwrap();
+        assert!(file_list.is_empty(), "expected pure in-memory db, got file path {file_list}");
     }
 }

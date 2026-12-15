@@ -3607,10 +3607,12 @@ fn cast_sql_value(v: &SqlValue, ty: &SqlType) -> Result<SqlValue, SqlError> {
                 let days = sql_as_i128(v)
                     .or_else(|| sql_as_f64(v).map(|f| f.trunc() as i128))
                     .unwrap_or(0) as i64;
+                let delta = chrono::Duration::try_days(days)
+                    .ok_or_else(|| SqlError::new(517, 16, 1, "Adding a value to a 'date' column caused an overflow."))?;
                 epoch
-                    .checked_add_signed(chrono::Duration::days(days))
+                    .checked_add_signed(delta)
                     .map(SqlValue::Date)
-                    .ok_or_else(|| SqlError::internal("date cast overflow"))
+                    .ok_or_else(|| SqlError::new(517, 16, 1, "Adding a value to a 'date' column caused an overflow."))
             }
             SqlValue::String(s) => {
                 let t = s.trim();
@@ -3642,12 +3644,16 @@ fn cast_sql_value(v: &SqlValue, ty: &SqlType) -> Result<SqlValue, SqlError> {
                     .and_hms_opt(0, 0, 0)
                     .unwrap();
                 let ms = sql_as_f64(v)
-                    .map(|f| (f * 86_400_000.0).round() as i64)
-                    .unwrap_or(0);
+                    .map(|f| f * 86_400_000.0)
+                    .filter(|f| f.is_finite() && *f >= (i64::MIN as f64) && *f <= (i64::MAX as f64))
+                    .map(|f| f.round() as i64)
+                    .ok_or_else(|| SqlError::new(517, 16, 1, "Adding a value to a 'datetime' column caused an overflow."))?;
+                let delta = chrono::Duration::try_milliseconds(ms)
+                    .ok_or_else(|| SqlError::new(517, 16, 1, "Adding a value to a 'datetime' column caused an overflow."))?;
                 epoch
-                    .checked_add_signed(chrono::Duration::milliseconds(ms))
+                    .checked_add_signed(delta)
                     .map(SqlValue::DateTime2)
-                    .ok_or_else(|| SqlError::internal("datetime cast overflow"))
+                    .ok_or_else(|| SqlError::new(517, 16, 1, "Adding a value to a 'datetime' column caused an overflow."))
             }
             SqlValue::String(s) => {
                 let t = s.trim();
@@ -3691,11 +3697,15 @@ fn cast_sql_value(v: &SqlValue, ty: &SqlType) -> Result<SqlValue, SqlError> {
                     .and_hms_opt(0, 0, 0)
                     .unwrap();
                 let ms = sql_as_f64(v)
-                    .map(|f| (f * 86_400_000.0).round() as i64)
-                    .unwrap_or(0);
+                    .map(|f| f * 86_400_000.0)
+                    .filter(|f| f.is_finite() && *f >= (i64::MIN as f64) && *f <= (i64::MAX as f64))
+                    .map(|f| f.round() as i64)
+                    .ok_or_else(|| SqlError::new(517, 16, 1, "Adding a value to a 'datetimeoffset' column caused an overflow."))?;
+                let delta = chrono::Duration::try_milliseconds(ms)
+                    .ok_or_else(|| SqlError::new(517, 16, 1, "Adding a value to a 'datetimeoffset' column caused an overflow."))?;
                 let dt = epoch
-                    .checked_add_signed(chrono::Duration::milliseconds(ms))
-                    .ok_or_else(|| SqlError::internal("datetimeoffset cast overflow"))?;
+                    .checked_add_signed(delta)
+                    .ok_or_else(|| SqlError::new(517, 16, 1, "Adding a value to a 'datetimeoffset' column caused an overflow."))?;
                 Ok(SqlValue::DateTimeOffset {
                     dt,
                     offset_minutes: 0,

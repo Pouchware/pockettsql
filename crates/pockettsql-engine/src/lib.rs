@@ -3901,4 +3901,278 @@ mod tests {
         );
         assert_eq!(rs_after_drop.rows[0][0], SqlValue::Null);
     }
+
+    #[test]
+    fn multi_object_drop_and_var_only_update() {
+        let inst = Instance::in_memory().unwrap();
+        let engine = Engine::new(inst);
+        let mut sess = engine.open_session("master", "sa").unwrap();
+
+        // Multi-object DROP TABLE (with FK order reversal) and IF EXISTS
+        sess.execute_batch(
+            "CREATE TABLE dbo.p1 (id INT PRIMARY KEY);
+             CREATE TABLE dbo.c1 (id INT PRIMARY KEY, pid INT REFERENCES dbo.p1(id));
+             INSERT INTO dbo.p1 VALUES (1);
+             INSERT INTO dbo.c1 VALUES (10, 1);
+             DROP TABLE dbo.p1, dbo.c1;
+             DROP TABLE IF EXISTS dbo.p1, dbo.c1, dbo.nonexistent_tbl;",
+        )
+        .unwrap();
+
+        // Multi-object DROP VIEW / PROCEDURE / FUNCTION
+        sess.execute_batch(
+            "CREATE VIEW dbo.v_a AS SELECT 1 AS a;
+             CREATE VIEW dbo.v_b AS SELECT 2 AS b;
+             DROP VIEW dbo.v_a, dbo.v_b;",
+        )
+        .unwrap();
+        sess.execute_batch(
+            "CREATE PROCEDURE dbo.sp_a AS SELECT 1;
+             CREATE PROC dbo.sp_b AS SELECT 2;
+             DROP PROC dbo.sp_a, dbo.sp_b;",
+        )
+        .unwrap();
+        sess.execute_batch(
+            "CREATE FUNCTION dbo.fn_a() RETURNS INT AS BEGIN RETURN 1; END;
+             CREATE FUNCTION dbo.fn_b() RETURNS INT AS BEGIN RETURN 2; END;
+             DROP FUNCTION dbo.fn_a, dbo.fn_b;",
+        )
+        .unwrap();
+
+        // Var-only UPDATE (empty column assignments, non-empty var_assignments)
+        let outs = sess
+            .execute_batch(
+                "CREATE TABLE dbo.uv (id INT, val NVARCHAR(20));
+                 INSERT INTO dbo.uv VALUES (1, N'hello'), (2, N'world');
+                 DECLARE @x NVARCHAR(20), @rc INT;
+                 UPDATE dbo.uv SET @x = val WHERE id = 2;
+                 SET @rc = @@ROWCOUNT;
+                 SELECT @x, @rc;",
+            )
+            .unwrap();
+        let rs = outs
+            .into_iter()
+            .find_map(|o| match o {
+                ExecOutput::ResultSet(r) => Some(r),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(rs.rows[0][0], SqlValue::String("world".into()));
+        assert_eq!(rs.rows[0][1], SqlValue::Int(1));
+    }
+
+    #[test]
+    fn wave3_babelfish_tsql_compat() {
+        let inst = Instance::in_memory().unwrap();
+        let engine = Engine::new(inst);
+        let mut sess = engine.open_session("master", "sa").unwrap();
+
+        let first_rs = |outs: Vec<ExecOutput>| {
+            outs.into_iter()
+                .find_map(|o| match o {
+                    ExecOutput::ResultSet(r) => Some(r),
+                    _ => None,
+                })
+                .unwrap()
+        };
+
+        // Currency literal + ::fn_helpcollations + ::isnull + USER + database_principals
+        let rs = first_rs(
+            sess.execute_batch(
+                "DECLARE @u NVARCHAR(30); SET @u = USER;
+                 SELECT CONVERT(varchar(20), CAST($23.12 AS MONEY), 2),
+                        (SELECT COUNT(*) FROM ::fn_helpcollations() WHERE [Name] = 'SQL_Latin1_General_CP1_CI_AS'),
+                        (SELECT * FROM ::isnull(NULL, 0)),
+                        USER,
+                        @u,
+                        (SELECT COUNT(*) FROM database_principals WHERE name = 'dbo');",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs.rows[0][0], SqlValue::String("23.12".into()));
+        assert_eq!(rs.rows[0][1], SqlValue::Int(1));
+        assert_eq!(rs.rows[0][2], SqlValue::Int(0));
+        assert_eq!(rs.rows[0][3], SqlValue::String("dbo".into()));
+        assert_eq!(rs.rows[0][4], SqlValue::String("dbo".into()));
+        assert!(matches!(rs.rows[0][5], SqlValue::Int(n) if n >= 1));
+
+        // DEFAULT USER, CREATE INDEX WITH IGNORE_DUP_KEY, CREATE VIEW/PROC AS (SELECT ...)
+        sess.execute_batch(
+            "CREATE TABLE dbo.u_def (id INT, usr VARCHAR(30) NOT NULL DEFAULT USER);
+             INSERT INTO dbo.u_def (id) VALUES (1);
+             CREATE UNIQUE INDEX ix_u_def ON dbo.u_def(id) WITH IGNORE_DUP_KEY;
+             CREATE VIEW dbo.v_paren AS (SELECT 42 AS n);
+             CREATE PROCEDURE dbo.p_paren AS (SELECT usr FROM dbo.u_def);",
+        )
+        .unwrap();
+        let rs_proc = first_rs(sess.execute_batch("EXEC dbo.p_paren;").unwrap());
+        assert_eq!(rs_proc.rows[0][0], SqlValue::String("dbo".into()));
+
+        // Date/DateTime2 empty string + MDY coercion while ISDATE('') == 0
+        let rs_dt = first_rs(
+            sess.execute_batch(
+                "DECLARE @d DATE = '';
+                 DECLARE @d2 DATE = '12/01/1999';
+                 DECLARE @dt DATETIME2 = '01/02/03';
+                 SELECT CAST(@d AS VARCHAR(10)), CAST(@d2 AS VARCHAR(10)), CAST(@dt AS VARCHAR(10)), ISDATE('');",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs_dt.rows[0][0], SqlValue::String("1900-01-01".into()));
+        assert_eq!(rs_dt.rows[0][1], SqlValue::String("1999-12-01".into()));
+        assert_eq!(rs_dt.rows[0][2], SqlValue::String("2003-01-02".into()));
+        assert_eq!(rs_dt.rows[0][3], SqlValue::Int(0));
+
+        // Direct trigger recursion default OFF (2 rows instead of 32)
+        sess.execute_batch(
+            "CREATE TABLE dbo.t_nr (id INT);
+             GO
+             CREATE TRIGGER dbo.tr_nr ON dbo.t_nr AFTER INSERT AS
+             BEGIN
+                 INSERT INTO dbo.t_nr VALUES (2);
+             END;
+             GO
+             INSERT INTO dbo.t_nr VALUES (1);",
+        )
+        .unwrap();
+        let rs_nr = first_rs(sess.execute_batch("SELECT COUNT(*) FROM dbo.t_nr;").unwrap());
+        assert_eq!(rs_nr.rows[0][0], SqlValue::Int(2));
+
+        // @@ERROR persisted across parse error batch
+        assert!(sess.execute_batch("SELuCT * FROM dbo.t_nr;").is_err());
+        let rs_err = first_rs(
+            sess.execute_batch("IF @@ERROR > 0 SELECT 1 ELSE SELECT 0;")
+                .unwrap(),
+        );
+        assert_eq!(rs_err.rows[0][0], SqlValue::Int(1));
+    }
+
+    #[test]
+    fn wave4_babelfish_tsql_compat() {
+        let inst = Instance::in_memory().unwrap();
+        let engine = Engine::new(inst);
+        let mut sess = engine.open_session("master", "sa").unwrap();
+
+        let first_rs = |outs: Vec<ExecOutput>| {
+            outs.into_iter()
+                .find_map(|o| match o {
+                    ExecOutput::ResultSet(r) => Some(r),
+                    _ => None,
+                })
+                .unwrap()
+        };
+
+        // Multi-suffix collation, DATEDIFF dayofyear/y, single-digit tz offset
+        let rs1 = first_rs(
+            sess.execute_batch(
+                "SELECT N'a' COLLATE Latin1_General_CI_AS_KS_WS,
+                        DATEDIFF(dayofyear, '2020-01-01', '2020-01-10'),
+                        DATEDIFF(y, '2020-01-01', '2020-01-10'),
+                        DAY(CAST('1912-10-25 12:24:32 +10:0' AS DATETIMEOFFSET(6)));",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs1.rows[0][0], SqlValue::String("a".into()));
+        assert_eq!(rs1.rows[0][1], SqlValue::Int(9));
+        assert_eq!(rs1.rows[0][2], SqlValue::Int(9));
+        assert_eq!(rs1.rows[0][3], SqlValue::Int(25));
+
+        // QUOTED_IDENTIFIER OFF + EXEC quoted string arg + ROLLBACK TRAN <outer> / WORK
+        sess.execute_batch("SET QUOTED_IDENTIFIER OFF;").unwrap();
+        let rs_qi = first_rs(sess.execute_batch("SELECT \"hello\";").unwrap());
+        assert_eq!(rs_qi.rows[0][0], SqlValue::String("hello".into()));
+        sess.execute_batch("SET QUOTED_IDENTIFIER ON;").unwrap();
+
+        sess.execute_batch(
+            "CREATE PROCEDURE dbo.sp_q (@a INT = 0, @b VARCHAR(10)) AS SELECT @a, @b;",
+        )
+        .unwrap();
+        let rs_q = first_rs(sess.execute_batch("EXEC dbo.sp_q @b = \"abcd\", @a = 3;").unwrap());
+        assert_eq!(rs_q.rows[0][0], SqlValue::Int(3));
+        assert_eq!(rs_q.rows[0][1], SqlValue::String("abcd".into()));
+
+        sess.execute_batch("CREATE TABLE dbo.txw (x INT);").unwrap();
+        let rs_tx = first_rs(
+            sess.execute_batch(
+                "BEGIN TRAN work;
+                 INSERT INTO dbo.txw VALUES (1);
+                 ROLLBACK TRAN work;
+                 BEGIN TRAN;
+                 INSERT INTO dbo.txw VALUES (2);
+                 ROLLBACK WORK;
+                 SELECT @@TRANCOUNT, (SELECT COUNT(*) FROM dbo.txw);",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs_tx.rows[0][0], SqlValue::Int(0));
+        assert_eq!(rs_tx.rows[0][1], SqlValue::Int(0));
+
+        // INSTEAD OF INSERT trigger on table with IDENTITY PRIMARY KEY
+        sess.execute_batch(
+            "CREATE TABLE dbo.iot (c1 INT IDENTITY(1,1) PRIMARY KEY, c2 VARCHAR(20) NOT NULL);
+             INSERT INTO dbo.iot (c2) VALUES ('Joe');
+             GO
+             CREATE TRIGGER dbo.tr_iot ON dbo.iot INSTEAD OF INSERT AS
+             BEGIN
+                 DECLARE @c2 VARCHAR(20);
+                 SELECT @c2 = c2 FROM inserted;
+                 INSERT INTO dbo.iot (c2) VALUES (@c2 + '2');
+             END;
+             GO
+             INSERT INTO dbo.iot (c2) VALUES ('Joe');",
+        )
+        .unwrap();
+        let rs_iot = first_rs(
+            sess.execute_batch("SELECT c2 FROM dbo.iot ORDER BY c1;")
+                .unwrap(),
+        );
+        assert_eq!(rs_iot.rows.len(), 2);
+        assert_eq!(rs_iot.rows[1][0], SqlValue::String("Joe2".into()));
+
+        // sys.database_principals.sid + SUSER_SNAME(sid)
+        sess.execute_batch(
+            "CREATE LOGIN tester WITH PASSWORD = '12121212';
+             CREATE USER test_user FOR LOGIN tester;",
+        )
+        .unwrap();
+        let rs_sid = first_rs(
+            sess.execute_batch(
+                "SELECT SUSER_SNAME(sid) FROM database_principals WHERE name = 'test_user';",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs_sid.rows[0][0], SqlValue::String("tester".into()));
+    }
+
+    #[test]
+    fn wave5_babelfish_tsql_compat() {
+        let inst = Instance::in_memory().unwrap();
+        let engine = Engine::new(inst);
+        let mut sess = engine.open_session("master", "sa").unwrap();
+
+        let first_rs = |outs: Vec<ExecOutput>| {
+            outs.into_iter()
+                .find_map(|o| match o {
+                    ExecOutput::ResultSet(r) => Some(r),
+                    _ => None,
+                })
+                .unwrap()
+        };
+
+        sess.execute_batch("CREATE VIEW dbo.v_mod AS SELECT 1 AS a;")
+            .unwrap();
+        let rs = first_rs(
+            sess.execute_batch(
+                "SELECT NCHAR(0x43), CHAR(0x41), DATENAME(dow, '2020-01-01'),
+                        (SELECT TOP 1 uses_ansi_nulls FROM sys.all_sql_modules),
+                        (SELECT TOP 1 uses_quoted_identifier FROM sys.all_sql_modules);",
+            )
+            .unwrap(),
+        );
+        assert_eq!(rs.rows[0][0], SqlValue::String("C".into()));
+        assert_eq!(rs.rows[0][1], SqlValue::String("A".into()));
+        assert_eq!(rs.rows[0][2], SqlValue::String("Wednesday".into()));
+        assert_eq!(rs.rows[0][3], SqlValue::Bit(true));
+        assert_eq!(rs.rows[0][4], SqlValue::Bit(true));
+    }
 }

@@ -798,6 +798,10 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
             [],
         );
         let _ = conn.execute(
+            "ALTER TABLE __sys_principals ADD COLUMN login_name TEXT NULL",
+            [],
+        );
+        let _ = conn.execute(
             "ALTER TABLE __sys_ct_state ADD COLUMN retention_minutes INTEGER NOT NULL DEFAULT 2880",
             [],
         );
@@ -1278,7 +1282,19 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
 
         DROP VIEW IF EXISTS __view_sys_sql_modules;
         CREATE VIEW __view_sys_sql_modules AS
-        SELECT object_id, definition FROM __sys_modules;
+        SELECT object_id,
+               definition,
+               1 AS uses_ansi_nulls,
+               1 AS uses_quoted_identifier,
+               0 AS is_schema_bound,
+               0 AS uses_database_collation,
+               0 AS is_recompiled,
+               0 AS null_on_null_input,
+               NULL AS execute_as_principal_id,
+               0 AS uses_native_compilation,
+               0 AS inline_type,
+               0 AS is_inlineable
+        FROM __sys_modules;
 
         DROP VIEW IF EXISTS __view_sys_syscomments;
         CREATE VIEW __view_sys_syscomments AS
@@ -1327,7 +1343,8 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
 
         DROP VIEW IF EXISTS __view_sys_database_principals;
         CREATE VIEW __view_sys_database_principals AS
-        SELECT name, principal_id, type, type_desc, default_schema_name, create_date, is_fixed_role
+        SELECT name, principal_id, type, type_desc, default_schema_name, create_date, is_fixed_role,
+               tsql_suser_sid(COALESCE(login_name, CASE WHEN lower(name) = 'dbo' THEN 'sa' ELSE name END)) AS sid
         FROM __sys_principals;
 
         DROP VIEW IF EXISTS __view_sys_database_role_members;
@@ -1700,7 +1717,10 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
 
         DROP VIEW IF EXISTS __view_sys_sysprocesses;
         CREATE VIEW __view_sys_sysprocesses AS
-        SELECT tsql_spid() AS spid, 0 AS blocked, 1 AS dbid, tsql_original_login() AS loginame,
+        SELECT tsql_spid() AS spid, 0 AS blocked,
+               COALESCE((SELECT database_id FROM __sys_databases_cache WHERE name = tsql_db_name() COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1), 1) AS dbid,
+               tsql_original_login() AS loginame,
+               tsql_original_login() AS loginname,
                'sleeping' AS status, 'SELECT' AS cmd, tsql_db_name() AS db_name,
                'pockettsql-client' AS hostname, 'pockettsql-client' AS program_name,
                '' AS nt_domain, '' AS nt_username, '000000000000' AS net_address,
@@ -1729,6 +1749,22 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
         DROP VIEW IF EXISTS __view_sys_fulltext_catalogs;
         CREATE VIEW __view_sys_fulltext_catalogs AS
         SELECT fulltext_catalog_id, name, is_default FROM __sys_fulltext_catalogs;
+
+        DROP VIEW IF EXISTS __view_sys_spt_tablecollations_view;
+        CREATE VIEW __view_sys_spt_tablecollations_view AS
+        SELECT
+            c.object_id AS object_id,
+            o.schema_id AS schema_id,
+            c.column_id AS colid,
+            c.name AS name,
+            tsql_collationproperty(c.collation_name, 'tdscollation') AS tds_collation_28,
+            tsql_collationproperty(c.collation_name, 'tdscollation') AS tds_collation_90,
+            tsql_collationproperty(c.collation_name, 'tdscollation') AS tds_collation_100,
+            c.collation_name AS collation_28,
+            c.collation_name AS collation_90,
+            c.collation_name AS collation_100
+        FROM __sys_columns c
+        INNER JOIN __sys_tables o ON o.object_id = c.object_id;
 
         DROP VIEW IF EXISTS __view_sys_fulltext_indexes;
         CREATE VIEW __view_sys_fulltext_indexes AS
@@ -4136,6 +4172,16 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
             vec![
                 sys_col(1, "object_id", SqlType::Int, false),
                 sys_col(2, "definition", SqlType::NVarChar(None), true),
+                sys_col(3, "uses_ansi_nulls", SqlType::Bit, true),
+                sys_col(4, "uses_quoted_identifier", SqlType::Bit, true),
+                sys_col(5, "is_schema_bound", SqlType::Bit, true),
+                sys_col(6, "uses_database_collation", SqlType::Bit, true),
+                sys_col(7, "is_recompiled", SqlType::Bit, true),
+                sys_col(8, "null_on_null_input", SqlType::Bit, true),
+                sys_col(9, "execute_as_principal_id", SqlType::Int, true),
+                sys_col(10, "uses_native_compilation", SqlType::Bit, true),
+                sys_col(11, "inline_type", SqlType::Bit, true),
+                sys_col(12, "is_inlineable", SqlType::Bit, true),
             ],
         )),
         ("SYS", "SYSCOMMENTS") | ("DBO", "SYSCOMMENTS") => Some((
@@ -4191,6 +4237,9 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
                 sys_col(3, "type", SqlType::Char(1), false),
                 sys_col(4, "type_desc", SqlType::NVarChar(Some(60)), true),
                 sys_col(5, "default_schema_name", SqlType::NVarChar(Some(128)), true),
+                sys_col(6, "create_date", SqlType::DateTime, false),
+                sys_col(7, "is_fixed_role", SqlType::Bit, false),
+                sys_col(8, "sid", SqlType::VarBinary(Some(85)), true),
             ],
         )),
         ("SYS", "SQL_LOGINS") => Some((
@@ -4544,17 +4593,33 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
                 sys_col(2, "blocked", SqlType::SmallInt, false),
                 sys_col(3, "dbid", SqlType::SmallInt, false),
                 sys_col(4, "loginame", SqlType::NVarChar(Some(128)), true),
-                sys_col(5, "status", SqlType::NVarChar(Some(30)), true),
-                sys_col(6, "cmd", SqlType::NVarChar(Some(16)), true),
-                sys_col(7, "db_name", SqlType::NVarChar(Some(128)), true),
-                sys_col(8, "hostname", SqlType::NChar(128), true),
-                sys_col(9, "program_name", SqlType::NChar(128), true),
-                sys_col(10, "nt_domain", SqlType::NChar(128), true),
-                sys_col(11, "nt_username", SqlType::NChar(128), true),
-                sys_col(12, "net_address", SqlType::NChar(12), true),
-                sys_col(13, "net_library", SqlType::NChar(12), true),
-                sys_col(14, "ecid", SqlType::SmallInt, false),
-                sys_col(15, "kpid", SqlType::SmallInt, false),
+                sys_col(5, "loginname", SqlType::NVarChar(Some(128)), true),
+                sys_col(6, "status", SqlType::NVarChar(Some(30)), true),
+                sys_col(7, "cmd", SqlType::NVarChar(Some(16)), true),
+                sys_col(8, "db_name", SqlType::NVarChar(Some(128)), true),
+                sys_col(9, "hostname", SqlType::NChar(128), true),
+                sys_col(10, "program_name", SqlType::NChar(128), true),
+                sys_col(11, "nt_domain", SqlType::NChar(128), true),
+                sys_col(12, "nt_username", SqlType::NChar(128), true),
+                sys_col(13, "net_address", SqlType::NChar(12), true),
+                sys_col(14, "net_library", SqlType::NChar(12), true),
+                sys_col(15, "ecid", SqlType::SmallInt, false),
+                sys_col(16, "kpid", SqlType::SmallInt, false),
+            ],
+        )),
+        ("SYS", "SPT_TABLECOLLATIONS_VIEW") | ("DBO", "SPT_TABLECOLLATIONS_VIEW") => Some((
+            "__view_sys_spt_tablecollations_view",
+            vec![
+                sys_col(1, "object_id", SqlType::Int, false),
+                sys_col(2, "schema_id", SqlType::Int, false),
+                sys_col(3, "colid", SqlType::Int, false),
+                sys_col(4, "name", SqlType::VarChar(Some(128)), false),
+                sys_col(5, "tds_collation_28", SqlType::Binary(5), true),
+                sys_col(6, "tds_collation_90", SqlType::Binary(5), true),
+                sys_col(7, "tds_collation_100", SqlType::Binary(5), true),
+                sys_col(8, "collation_28", SqlType::NVarChar(Some(128)), true),
+                sys_col(9, "collation_90", SqlType::NVarChar(Some(128)), true),
+                sys_col(10, "collation_100", SqlType::NVarChar(Some(128)), true),
             ],
         )),
         ("SYS", "DM_EXEC_SESSIONS") => Some((

@@ -1304,15 +1304,14 @@ fn parse_txt_param(
     let val_str = fields[2].trim();
 
     let (mut sql_type, mut type_decl) = parse_txt_sql_type(type_str);
-    let mut dt_scale: Option<u8> = None;
     if fields.len() >= 4
         && (type_str.eq_ignore_ascii_case("datetime2")
             || type_str.eq_ignore_ascii_case("time")
             || type_str.eq_ignore_ascii_case("datetimeoffset"))
-        && let Ok(s) = fields[3].trim().parse::<u8>()
-        && s <= 7
+        && let Ok(raw_s) = fields[3].trim().parse::<u8>()
+        && raw_s <= 7
     {
-        dt_scale = Some(s);
+        let s = if raw_s == 0 { 7 } else { raw_s };
         if type_str.eq_ignore_ascii_case("datetime2") {
             sql_type = SqlType::DateTime2(s);
             type_decl = format!("DATETIME2({s})");
@@ -1342,21 +1341,7 @@ fn parse_txt_param(
             SqlValue::String(val_str.to_string())
         }
     } else {
-        let parsed = parse_txt_value(val_str, &sql_type)?;
-        if let Some(s) = dt_scale {
-            match parsed {
-                SqlValue::DateTime2(dt) => {
-                    SqlValue::DateTime2(pockettsql_catalog::tz::round_dt_to_scale(dt, u32::from(s)))
-                }
-                SqlValue::DateTimeOffset { dt, offset_minutes } => SqlValue::DateTimeOffset {
-                    dt: pockettsql_catalog::tz::round_dt_to_scale(dt, u32::from(s)),
-                    offset_minutes,
-                },
-                other => other,
-            }
-        } else {
-            parsed
-        }
+        parse_txt_value(val_str, &sql_type)?
     };
 
     let pname = if name.is_empty() {

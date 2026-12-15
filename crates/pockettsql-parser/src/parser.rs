@@ -2996,21 +2996,58 @@ impl<'a> Parser<'a> {
         }
         if !or_alter && self.eat_kw("LOGIN") {
             let name = self.parse_identifier()?;
-            self.expect_kw("WITH")?;
-            self.expect_kw("PASSWORD")?;
-            self.expect_tok(&TokenKind::Eq)?;
-            let password = match self.advance() {
-                Some(Token {
-                    kind: TokenKind::StringLit { value, .. },
-                    ..
-                }) => value.clone(),
-                _ => return Err(self.unexpected()),
-            };
-            while self.eat_tok(&TokenKind::Comma) {
-                let _opt = self.parse_identifier()?;
-                self.expect_tok(&TokenKind::Eq)?;
-                if !self.is_eof() {
-                    self.advance();
+            let mut password = String::new();
+            if self.eat_kw("FROM") {
+                if self.eat_kw("WINDOWS") {
+                    // optional WITH options handled below
+                } else if self.eat_kw("CERTIFICATE") {
+                    let _ = self.parse_identifier()?;
+                } else if self.eat_kw("ASYMMETRIC") {
+                    self.expect_kw("KEY")?;
+                    let _ = self.parse_identifier()?;
+                } else {
+                    return Err(self.unexpected());
+                }
+            }
+            if self.eat_kw("WITH") {
+                loop {
+                    if self.eat_kw("PASSWORD") {
+                        self.expect_tok(&TokenKind::Eq)?;
+                        password = match self.advance() {
+                            Some(Token {
+                                kind: TokenKind::StringLit { value, .. },
+                                ..
+                            }) => value.clone(),
+                            Some(Token {
+                                kind: TokenKind::HexLit(bytes),
+                                ..
+                            }) => format!("0x{}", bytes.iter().map(|b| format!("{b:02X}")).collect::<String>()),
+                            _ => return Err(self.unexpected()),
+                        };
+                        while self.eat_kw("HASHED") || self.eat_kw("MUST_CHANGE") {}
+                    } else if self.eat_kw("SID") {
+                        self.expect_tok(&TokenKind::Eq)?;
+                        match self.advance() {
+                            Some(Token {
+                                kind: TokenKind::HexLit(_) | TokenKind::StringLit { .. } | TokenKind::Ident(_),
+                                ..
+                            }) => {}
+                            _ => return Err(self.unexpected()),
+                        }
+                    } else if self.eat_kw("MUST_CHANGE")
+                        || self.eat_kw("HASHED")
+                        || self.eat_kw("NO_CREDENTIAL")
+                    {
+                        // flag option without `= val`
+                    } else {
+                        let _opt = self.parse_identifier()?;
+                        if self.eat_tok(&TokenKind::Eq) && !self.is_stmt_end() {
+                            self.advance();
+                        }
+                    }
+                    if !self.eat_tok(&TokenKind::Comma) {
+                        break;
+                    }
                 }
             }
             return Ok(Stmt::CreateLogin { name, password });
@@ -3784,6 +3821,12 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
+        if self.eat_kw("TEXTIMAGE_ON") {
+            let _ = self.parse_ident_or_string()?;
+        }
+        if self.eat_kw("FILESTREAM_ON") {
+            let _ = self.parse_ident_or_string()?;
+        }
 
         Ok(CreateTableStmt {
             name,
@@ -3919,6 +3962,7 @@ impl<'a> Parser<'a> {
                         break;
                     }
                     col.is_primary_key = true;
+                    self.skip_index_constraint_tail()?;
                 } else if self.eat_kw("UNIQUE") {
                     let _ = self.eat_kw("CLUSTERED") || self.eat_kw("NONCLUSTERED");
                     if self.check_tok(&TokenKind::LParen) {
@@ -3926,6 +3970,7 @@ impl<'a> Parser<'a> {
                         break;
                     }
                     col.is_unique = true;
+                    self.skip_index_constraint_tail()?;
                 } else if self.eat_kw("FOREIGN") {
                     self.expect_kw("KEY")?;
                     if self.check_tok(&TokenKind::LParen) {
@@ -3957,9 +4002,11 @@ impl<'a> Parser<'a> {
                 self.expect_kw("KEY")?;
                 let _ = self.eat_kw("CLUSTERED") || self.eat_kw("NONCLUSTERED");
                 col.is_primary_key = true;
+                self.skip_index_constraint_tail()?;
             } else if self.eat_kw("UNIQUE") {
                 let _ = self.eat_kw("CLUSTERED") || self.eat_kw("NONCLUSTERED");
                 col.is_unique = true;
+                self.skip_index_constraint_tail()?;
             } else if self.eat_kw("CHECK") {
                 let _ = self.eat_not_for_replication();
                 self.expect_tok(&TokenKind::LParen)?;
@@ -4062,12 +4109,14 @@ impl<'a> Parser<'a> {
             self.expect_tok(&TokenKind::LParen)?;
             let columns = self.parse_index_col_names()?;
             self.expect_tok(&TokenKind::RParen)?;
+            self.skip_index_constraint_tail()?;
             Ok(TableConstraint::PrimaryKey { name, columns })
         } else if self.eat_kw("UNIQUE") {
             let _ = self.eat_kw("CLUSTERED") || self.eat_kw("NONCLUSTERED");
             self.expect_tok(&TokenKind::LParen)?;
             let columns = self.parse_index_col_names()?;
             self.expect_tok(&TokenKind::RParen)?;
+            self.skip_index_constraint_tail()?;
             Ok(TableConstraint::Unique { name, columns })
         } else if self.eat_kw("FOREIGN") {
             self.expect_kw("KEY")?;
@@ -4096,6 +4145,27 @@ impl<'a> Parser<'a> {
         } else {
             Err(self.unexpected())
         }
+    }
+
+    fn skip_index_constraint_tail(&mut self) -> Result<(), SqlError> {
+        if self.eat_kw("WITH") {
+            if self.eat_tok(&TokenKind::LParen) {
+                self.skip_paren_contents()?;
+            } else if self.eat_kw("FILLFACTOR") {
+                self.expect_tok(&TokenKind::Eq)?;
+                let _ = self.advance();
+            }
+        }
+        if self.eat_kw("ON") {
+            let _ = self.parse_ident_or_string()?;
+            if self.eat_tok(&TokenKind::LParen) {
+                self.skip_paren_contents()?;
+            }
+        }
+        if self.eat_kw("FILESTREAM_ON") {
+            let _ = self.parse_ident_or_string()?;
+        }
+        Ok(())
     }
 
     fn parse_index_col_names(&mut self) -> Result<Vec<String>, SqlError> {
@@ -4934,14 +5004,36 @@ impl<'a> Parser<'a> {
                 loop {
                     if self.eat_kw("PASSWORD") {
                         self.expect_tok(&TokenKind::Eq)?;
-                        password = Some(self.parse_ident_or_string()?);
+                        password = match self.advance() {
+                            Some(Token {
+                                kind: TokenKind::StringLit { value, .. },
+                                ..
+                            }) => Some(value.clone()),
+                            Some(Token {
+                                kind: TokenKind::HexLit(bytes),
+                                ..
+                            }) => Some(format!(
+                                "0x{}",
+                                bytes.iter().map(|b| format!("{b:02X}")).collect::<String>()
+                            )),
+                            _ => return Err(self.unexpected()),
+                        };
+                        while self.eat_kw("HASHED") || self.eat_kw("MUST_CHANGE") || self.eat_kw("UNLOCK") {
+                        }
                     } else if self.eat_kw("DEFAULT_DATABASE") {
                         self.expect_tok(&TokenKind::Eq)?;
                         default_database = Some(self.parse_ident_or_string()?);
+                    } else if self.eat_kw("NO") && self.eat_kw("CREDENTIAL") {
+                        // NO CREDENTIAL flag
+                    } else if self.eat_kw("MUST_CHANGE")
+                        || self.eat_kw("HASHED")
+                        || self.eat_kw("UNLOCK")
+                    {
+                        // standalone flag
                     } else if !self.is_stmt_end() {
                         let _key = self.parse_identifier()?;
                         if self.eat_tok(&TokenKind::Eq) && !self.is_stmt_end() {
-                            let _val = self.parse_ident_or_string()?;
+                            let _ = self.advance();
                         }
                     }
                     if !self.eat_tok(&TokenKind::Comma) {

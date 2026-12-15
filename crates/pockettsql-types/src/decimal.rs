@@ -9,6 +9,30 @@ pub struct SqlDecimal {
     pub scale: u8,
 }
 
+fn is_sql_currency_symbol(ch: char) -> bool {
+    matches!(
+        ch,
+        '$' | '¢'
+            | '£'
+            | '¤'
+            | '¥'
+            | '\u{09F2}'
+            | '\u{09F3}'
+            | '\u{0AF1}'
+            | '\u{0BF9}'
+            | '\u{0E3F}'
+            | '\u{17DB}'
+            | '\u{20A0}'..='\u{20CF}'
+            | '\u{FDFC}'
+            | '\u{FE69}'
+            | '\u{FF04}'
+            | '\u{FFE0}'
+            | '\u{FFE1}'
+            | '\u{FFE5}'
+            | '\u{FFE6}'
+    )
+}
+
 impl SqlDecimal {
     pub const MAX_PRECISION: u8 = 38;
 
@@ -104,10 +128,7 @@ impl SqlDecimal {
                 cleaned.push(ch);
                 continue;
             }
-            if !saw_digit
-                && !saw_currency
-                && matches!(ch, '$' | '€' | '£' | '¥' | '¢' | '¤')
-            {
+            if !saw_digit && !saw_currency && is_sql_currency_symbol(ch) {
                 saw_currency = true;
                 continue;
             }

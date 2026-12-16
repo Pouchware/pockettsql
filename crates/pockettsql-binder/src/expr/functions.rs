@@ -410,17 +410,10 @@ pub(super) fn lower_function_call(
         });
     }
 
-    let mut base = match fn_upper.as_str() {
-        "GETDATE" => BoundExpr {
-            sql: "tsql_getdate()".into(),
-            sql_type: SqlType::DateTime2(3),
-            nullable: false,
-        },
-        "GETUTCDATE" => BoundExpr {
-            sql: "tsql_getutcdate()".into(),
-            sql_type: SqlType::DateTime2(3),
-            nullable: false,
-        },
+    let mut base = if let Some(simple) = try_lower_simple_udf(&fn_upper, &arg_sqls) {
+        simple
+    } else {
+        match fn_upper.as_str() {
         "CURRENT_DATE" => {
             if ctx.vars.compat_level() < 170 {
                 return Err(SqlError::new(
@@ -473,36 +466,6 @@ pub(super) fn lower_function_call(
                 nullable: true,
             }
         }
-        "SYSDATETIME" => BoundExpr {
-            sql: "tsql_getdate()".into(),
-            sql_type: SqlType::DateTime2(7),
-            nullable: false,
-        },
-        "SYSUTCDATETIME" => BoundExpr {
-            sql: "tsql_getutcdate()".into(),
-            sql_type: SqlType::DateTime2(7),
-            nullable: false,
-        },
-        "SYSDATETIMEOFFSET" => BoundExpr {
-            sql: "tsql_sysdatetimeoffset()".into(),
-            sql_type: SqlType::DateTimeOffset(7),
-            nullable: false,
-        },
-        "SWITCHOFFSET" => BoundExpr {
-            sql: format!("tsql_switchoffset({})", arg_sqls.join(", ")),
-            sql_type: SqlType::DateTimeOffset(7),
-            nullable: true,
-        },
-        "TODATETIMEOFFSET" => BoundExpr {
-            sql: format!("tsql_todatetimeoffset({})", arg_sqls.join(", ")),
-            sql_type: SqlType::DateTimeOffset(7),
-            nullable: true,
-        },
-        "NEWID" => BoundExpr {
-            sql: "tsql_newid()".into(),
-            sql_type: SqlType::UniqueIdentifier,
-            nullable: false,
-        },
         "DB_NAME" => {
             if let Some(arg0) = arg_sqls.first() {
                 BoundExpr {
@@ -535,55 +498,10 @@ pub(super) fn lower_function_call(
                 }
             }
         }
-        "ORIGINAL_LOGIN" => BoundExpr {
-            sql: "tsql_original_login()".into(),
-            sql_type: SqlType::NVarChar(Some(128)),
-            nullable: false,
-        },
         "SUSER_SNAME" | "SUSER_NAME" => BoundExpr {
             sql: format!("tsql_suser_sname({})", arg_sqls.join(", ")),
             sql_type: SqlType::NVarChar(Some(128)),
             nullable: !arg_sqls.is_empty(),
-        },
-        "SUSER_ID" => BoundExpr {
-            sql: format!("tsql_suser_id({})", arg_sqls.join(", ")),
-            sql_type: SqlType::Int,
-            nullable: true,
-        },
-        "SUSER_SID" => BoundExpr {
-            sql: format!("tsql_suser_sid({})", arg_sqls.join(", ")),
-            sql_type: SqlType::VarBinary(Some(85)),
-            nullable: true,
-        },
-        "CONNECTIONPROPERTY" => BoundExpr {
-            sql: format!("tsql_connectionproperty({})", arg_sqls.join(", ")),
-            sql_type: SqlType::NVarChar(Some(128)),
-            nullable: true,
-        },
-        "SESSIONPROPERTY" => BoundExpr {
-            sql: format!("tsql_sessionproperty({})", arg_sqls.join(", ")),
-            sql_type: SqlType::Int,
-            nullable: true,
-        },
-        "FULLTEXTSERVICEPROPERTY" => BoundExpr {
-            sql: format!("tsql_fulltextserviceproperty({})", arg_sqls.join(", ")),
-            sql_type: SqlType::Int,
-            nullable: true,
-        },
-        "CURRENT_REQUEST_ID" => BoundExpr {
-            sql: "tsql_current_request_id()".into(),
-            sql_type: SqlType::SmallInt,
-            nullable: false,
-        },
-        "CURRENT_TRANSACTION_ID" => BoundExpr {
-            sql: "tsql_current_transaction_id()".into(),
-            sql_type: SqlType::BigInt,
-            nullable: false,
-        },
-        "MIN_ACTIVE_ROWVERSION" => BoundExpr {
-            sql: "(SELECT tsql_rowversion_bytes(COALESCE(val, 0) + 1) FROM __sys_rowversion_seq WHERE id = 1)".into(),
-            sql_type: SqlType::Binary(8),
-            nullable: false,
         },
         "FILEGROUP_NAME" => {
             let fg_id = arg_sqls.first().map(|s| s.as_str()).unwrap_or("NULL");
@@ -634,16 +552,6 @@ pub(super) fn lower_function_call(
                 nullable: true,
             }
         }
-        "SESSION_CONTEXT" => BoundExpr {
-            sql: format!("tsql_session_context({})", arg_sqls.join(", ")),
-            sql_type: SqlType::NVarChar(None),
-            nullable: true,
-        },
-        "CONTEXT_INFO" => BoundExpr {
-            sql: "tsql_context_info()".into(),
-            sql_type: SqlType::VarBinary(Some(128)),
-            nullable: true,
-        },
         "ROWCOUNT_BIG" => {
             let val = match ctx.resolve_sys_var("ROWCOUNT") {
                 Ok((_, SqlValue::Int(i))) => SqlValue::BigInt(i as i64),
@@ -672,89 +580,8 @@ pub(super) fn lower_function_call(
                 nullable: true,
             }
         }
-        "ERROR_NUMBER" => {
-            let val = ctx
-                .last_catch_error
-                .as_ref()
-                .map(|e| SqlValue::Int(e.number))
-                .unwrap_or(SqlValue::Null);
-            let idx = ctx.push_param(val);
-            BoundExpr {
-                sql: format!("?{idx}"),
-                sql_type: SqlType::Int,
-                nullable: true,
-            }
-        }
-        "ERROR_MESSAGE" => {
-            let val = ctx
-                .last_catch_error
-                .as_ref()
-                .map(|e| SqlValue::String(e.message.clone()))
-                .unwrap_or(SqlValue::Null);
-            let idx = ctx.push_param(val);
-            BoundExpr {
-                sql: format!("?{idx}"),
-                sql_type: SqlType::NVarChar(Some(4000)),
-                nullable: true,
-            }
-        }
-        "ERROR_SEVERITY" => {
-            let val = ctx
-                .last_catch_error
-                .as_ref()
-                .map(|e| SqlValue::Int(e.severity as i32))
-                .unwrap_or(SqlValue::Null);
-            let idx = ctx.push_param(val);
-            BoundExpr {
-                sql: format!("?{idx}"),
-                sql_type: SqlType::Int,
-                nullable: true,
-            }
-        }
-        "ERROR_STATE" => {
-            let val = ctx
-                .last_catch_error
-                .as_ref()
-                .map(|e| SqlValue::Int(e.state as i32))
-                .unwrap_or(SqlValue::Null);
-            let idx = ctx.push_param(val);
-            BoundExpr {
-                sql: format!("?{idx}"),
-                sql_type: SqlType::Int,
-                nullable: true,
-            }
-        }
-        "ERROR_PROCEDURE" => {
-            let val = ctx
-                .vars
-                .last_catch_procedure()
-                .map(|s| SqlValue::String(s.to_string()))
-                .unwrap_or(SqlValue::Null);
-            let idx = ctx.push_param(val);
-            BoundExpr {
-                sql: format!("?{idx}"),
-                sql_type: SqlType::NVarChar(Some(128)),
-                nullable: true,
-            }
-        }
-        "ERROR_LINE" => {
-            let val = ctx
-                .last_catch_error
-                .as_ref()
-                .map(|e| SqlValue::Int(e.line.max(1)))
-                .unwrap_or(SqlValue::Null);
-            let idx = ctx.push_param(val);
-            BoundExpr {
-                sql: format!("?{idx}"),
-                sql_type: SqlType::Int,
-                nullable: true,
-            }
-        }
-        "SQUARE" => BoundExpr {
-            sql: format!("tsql_square({})", arg_sqls.join(", ")),
-            sql_type: SqlType::Float,
-            nullable: true,
-        },
+        "ERROR_NUMBER" | "ERROR_MESSAGE" | "ERROR_SEVERITY" | "ERROR_STATE"
+        | "ERROR_PROCEDURE" | "ERROR_LINE" => lower_error_info_fn(&fn_upper, ctx),
         "FORMATMESSAGE" if !arg_sqls.is_empty() => {
             let tmpl_expr = match arg_types.first() {
                 Some(
@@ -835,11 +662,6 @@ pub(super) fn lower_function_call(
             sql_type: SqlType::SmallInt,
             nullable: true,
         },
-        "CRYPT_GEN_RANDOM" if !arg_sqls.is_empty() => BoundExpr {
-            sql: format!("tsql_crypt_gen_random({})", arg_sqls.join(", ")),
-            sql_type: SqlType::VarBinary(Some(8000)),
-            nullable: true,
-        },
         "KEY_GUID" if !arg_sqls.is_empty() => BoundExpr {
             sql: format!(
                 "(SELECT key_guid FROM __sys_symmetric_keys WHERE name = ({}) COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1)",
@@ -862,16 +684,6 @@ pub(super) fn lower_function_call(
                 arg_sqls[0]
             ),
             sql_type: SqlType::Int,
-            nullable: true,
-        },
-        "ENCRYPTBYKEY" if arg_sqls.len() >= 2 => BoundExpr {
-            sql: format!("tsql_encryptbykey({})", arg_sqls.join(", ")),
-            sql_type: SqlType::VarBinary(Some(8000)),
-            nullable: true,
-        },
-        "DECRYPTBYKEY" if !arg_sqls.is_empty() => BoundExpr {
-            sql: format!("tsql_decryptbykey({})", arg_sqls.join(", ")),
-            sql_type: SqlType::VarBinary(Some(8000)),
             nullable: true,
         },
         "SIGNBYCERT" if arg_sqls.len() >= 2 => {
@@ -904,21 +716,6 @@ pub(super) fn lower_function_call(
                 nullable: true,
             }
         }
-        "EVENTDATA" => BoundExpr {
-            sql: "tsql_eventdata()".into(),
-            sql_type: SqlType::Xml,
-            nullable: true,
-        },
-        "TRIGGER_NESTLEVEL" => BoundExpr {
-            sql: format!("tsql_trigger_nestlevel({})", arg_sqls.join(", ")),
-            sql_type: SqlType::Int,
-            nullable: false,
-        },
-        "CURSOR_STATUS" => BoundExpr {
-            sql: format!("tsql_cursor_status({})", arg_sqls.join(", ")),
-            sql_type: SqlType::SmallInt,
-            nullable: true,
-        },
         "ISNULL" => {
             let first_ty = arg_types.first().cloned().unwrap_or(SqlType::Null);
             let raw_coalesce = format!("COALESCE({})", arg_sqls.join(", "));
@@ -975,11 +772,6 @@ pub(super) fn lower_function_call(
             sql_type: arg_types.get(1).cloned().unwrap_or(SqlType::Null),
             nullable: true,
         },
-        "LEN" => BoundExpr {
-            sql: format!("tsql_len({})", arg_sqls.join(", ")),
-            sql_type: SqlType::Int,
-            nullable: true,
-        },
         "DATALENGTH" => {
             let fn_name = if matches!(
                 arg_types.first(),
@@ -995,51 +787,6 @@ pub(super) fn lower_function_call(
                 nullable: true,
             }
         }
-        "LEFT" => BoundExpr {
-            sql: format!("tsql_left({})", arg_sqls.join(", ")),
-            sql_type: SqlType::NVarChar(None),
-            nullable: true,
-        },
-        "RIGHT" => BoundExpr {
-            sql: format!("tsql_right({})", arg_sqls.join(", ")),
-            sql_type: SqlType::NVarChar(None),
-            nullable: true,
-        },
-        "CHARINDEX" => BoundExpr {
-            sql: format!("tsql_charindex({})", arg_sqls.join(", ")),
-            sql_type: SqlType::Int,
-            nullable: true,
-        },
-        "PATINDEX" => BoundExpr {
-            sql: format!("tsql_patindex({})", arg_sqls.join(", ")),
-            sql_type: SqlType::Int,
-            nullable: true,
-        },
-        "STUFF" => BoundExpr {
-            sql: format!("tsql_stuff({})", arg_sqls.join(", ")),
-            sql_type: SqlType::NVarChar(None),
-            nullable: true,
-        },
-        "REPLICATE" => BoundExpr {
-            sql: format!("tsql_replicate({})", arg_sqls.join(", ")),
-            sql_type: SqlType::NVarChar(None),
-            nullable: true,
-        },
-        "SPACE" => BoundExpr {
-            sql: format!("tsql_space({})", arg_sqls.join(", ")),
-            sql_type: SqlType::VarChar(None),
-            nullable: true,
-        },
-        "REVERSE" => BoundExpr {
-            sql: format!("tsql_reverse({})", arg_sqls.join(", ")),
-            sql_type: SqlType::NVarChar(None),
-            nullable: true,
-        },
-        "CONCAT" => BoundExpr {
-            sql: format!("tsql_concat({})", arg_sqls.join(", ")),
-            sql_type: SqlType::NVarChar(None),
-            nullable: false,
-        },
         "SUBSTRING" => {
             if args.len() == 2 && ctx.vars.compat_level() < 170 {
                 return Err(SqlError::new(
@@ -1071,41 +818,6 @@ pub(super) fn lower_function_call(
                 .unwrap_or(SqlType::NVarChar(None)),
             nullable: true,
         },
-        "QUOTENAME" => BoundExpr {
-            sql: format!("tsql_quotename({})", arg_sqls.join(", ")),
-            sql_type: SqlType::NVarChar(Some(258)),
-            nullable: true,
-        },
-        "PARSENAME" => BoundExpr {
-            sql: format!("tsql_parsename({})", arg_sqls.join(", ")),
-            sql_type: SqlType::NVarChar(Some(128)),
-            nullable: true,
-        },
-        "ASCII" => BoundExpr {
-            sql: format!("tsql_ascii({})", arg_sqls.join(", ")),
-            sql_type: SqlType::Int,
-            nullable: true,
-        },
-        "UNICODE" => BoundExpr {
-            sql: format!("tsql_unicode({})", arg_sqls.join(", ")),
-            sql_type: SqlType::Int,
-            nullable: true,
-        },
-        "CHAR" => BoundExpr {
-            sql: format!("tsql_char({})", arg_sqls.join(", ")),
-            sql_type: SqlType::VarChar(Some(1)),
-            nullable: true,
-        },
-        "NCHAR" => BoundExpr {
-            sql: format!("tsql_nchar({})", arg_sqls.join(", ")),
-            sql_type: SqlType::NVarChar(Some(1)),
-            nullable: true,
-        },
-        "CHANGE_TRACKING_CURRENT_VERSION" => BoundExpr {
-            sql: "(SELECT CASE WHEN enabled = 1 THEN current_version ELSE NULL END FROM __sys_ct_state WHERE id = 1)".into(),
-            sql_type: SqlType::BigInt,
-            nullable: true,
-        },
         "CHANGE_TRACKING_MIN_VALID_VERSION" => {
             let oid_sql = arg_sqls.first().map(String::as_str).unwrap_or("0");
             BoundExpr {
@@ -1124,11 +836,6 @@ pub(super) fn lower_function_call(
                 nullable: false,
             }
         }
-        "FN_CDC_GET_MAX_LSN" => BoundExpr {
-            sql: "tsql_cdc_lsn(COALESCE((SELECT lsn_seq FROM __sys_cdc_state WHERE id = 1), 0))".into(),
-            sql_type: SqlType::Binary(10),
-            nullable: false,
-        },
         "UPPER" => {
             let is_tr = args
                 .first()
@@ -1292,16 +999,6 @@ pub(super) fn lower_function_call(
                 nullable: false,
             }
         }
-        "CHECKSUM" => BoundExpr {
-            sql: format!("tsql_checksum({})", arg_sqls.join(", ")),
-            sql_type: SqlType::Int,
-            nullable: false,
-        },
-        "BINARY_CHECKSUM" => BoundExpr {
-            sql: format!("tsql_binary_checksum({})", arg_sqls.join(", ")),
-            sql_type: SqlType::Int,
-            nullable: false,
-        },
         "STRING_ESCAPE" if arg_sqls.len() >= 2 => BoundExpr {
             sql: format!("tsql_string_escape({}, {})", arg_sqls[0], arg_sqls[1]),
             sql_type: SqlType::NVarChar(None),
@@ -1318,16 +1015,6 @@ pub(super) fn lower_function_call(
                 arg_sqls[0], arg_sqls[1], arg_sqls[2], arg_sqls[3]
             ),
             sql_type: SqlType::NVarChar(None),
-            nullable: true,
-        },
-        "ENCRYPTBYPASSPHRASE" if arg_sqls.len() >= 2 => BoundExpr {
-            sql: format!("tsql_encryptbypassphrase({})", arg_sqls.join(", ")),
-            sql_type: SqlType::VarBinary(Some(8000)),
-            nullable: true,
-        },
-        "DECRYPTBYPASSPHRASE" if arg_sqls.len() >= 2 => BoundExpr {
-            sql: format!("tsql_decryptbypassphrase({})", arg_sqls.join(", ")),
-            sql_type: SqlType::VarBinary(Some(8000)),
             nullable: true,
         },
         "COLLATIONPROPERTY" if arg_sqls.len() >= 2 => BoundExpr {
@@ -1473,80 +1160,10 @@ pub(super) fn lower_function_call(
             sql_type: arg_types.first().cloned().unwrap_or(SqlType::Float),
             nullable: true,
         },
-        "SIGN" => BoundExpr {
-            sql: format!("tsql_sign({})", arg_sqls.join(", ")),
-            sql_type: SqlType::Int,
-            nullable: true,
-        },
         "ROUND" => BoundExpr {
             sql: format!("tsql_round({})", arg_sqls.join(", ")),
             sql_type: arg_types.first().cloned().unwrap_or(SqlType::Float),
             nullable: true,
-        },
-        "POWER" => BoundExpr {
-            sql: format!("tsql_power({})", arg_sqls.join(", ")),
-            sql_type: SqlType::Float,
-            nullable: true,
-        },
-        "SQRT" => BoundExpr {
-            sql: format!("tsql_sqrt({})", arg_sqls.join(", ")),
-            sql_type: SqlType::Float,
-            nullable: true,
-        },
-        "LOG" => BoundExpr {
-            sql: format!("tsql_log({})", arg_sqls.join(", ")),
-            sql_type: SqlType::Float,
-            nullable: true,
-        },
-        "LOG10" => BoundExpr {
-            sql: format!("tsql_log10({})", arg_sqls.join(", ")),
-            sql_type: SqlType::Float,
-            nullable: true,
-        },
-        "EXP" => BoundExpr {
-            sql: format!("tsql_exp({})", arg_sqls.join(", ")),
-            sql_type: SqlType::Float,
-            nullable: true,
-        },
-        "DATEFROMPARTS" => BoundExpr {
-            sql: format!("tsql_datefromparts({})", arg_sqls.join(", ")),
-            sql_type: SqlType::Date,
-            nullable: true,
-        },
-        "TIMEFROMPARTS" => BoundExpr {
-            sql: format!("tsql_timefromparts({})", arg_sqls.join(", ")),
-            sql_type: SqlType::Time(7),
-            nullable: true,
-        },
-        "DATETIME2FROMPARTS" => BoundExpr {
-            sql: format!("tsql_datetime2fromparts({})", arg_sqls.join(", ")),
-            sql_type: SqlType::DateTime2(7),
-            nullable: true,
-        },
-        "DATETIMEFROMPARTS" => BoundExpr {
-            sql: format!("tsql_datetimefromparts({})", arg_sqls.join(", ")),
-            sql_type: SqlType::DateTime,
-            nullable: true,
-        },
-        "SMALLDATETIMEFROMPARTS" => BoundExpr {
-            sql: format!("tsql_smalldatetimefromparts({})", arg_sqls.join(", ")),
-            sql_type: SqlType::DateTime,
-            nullable: true,
-        },
-        "DATETIMEOFFSETFROMPARTS" => BoundExpr {
-            sql: format!("tsql_datetimeoffsetfromparts({})", arg_sqls.join(", ")),
-            sql_type: SqlType::DateTimeOffset(7),
-            nullable: true,
-        },
-        "ISDATE" => BoundExpr {
-            sql: format!("tsql_isdate({})", arg_sqls.join(", ")),
-            sql_type: SqlType::Int,
-            nullable: false,
-        },
-        "ISNUMERIC" => BoundExpr {
-            sql: format!("tsql_isnumeric({})", arg_sqls.join(", ")),
-            sql_type: SqlType::Int,
-            nullable: false,
         },
         "XACT_STATE" => {
             let (ty, val) = ctx.resolve_sys_var("XACT_STATE")?;
@@ -1575,21 +1192,6 @@ pub(super) fn lower_function_call(
                 nullable: true,
             }
         }
-        "JSON_VALUE" => BoundExpr {
-            sql: format!("tsql_json_value({})", arg_sqls.join(", ")),
-            sql_type: SqlType::NVarChar(Some(4000)),
-            nullable: true,
-        },
-        "JSON_QUERY" => BoundExpr {
-            sql: format!("tsql_json_query({})", arg_sqls.join(", ")),
-            sql_type: SqlType::NVarChar(None),
-            nullable: true,
-        },
-        "JSON_PATH_EXISTS" => BoundExpr {
-            sql: format!("tsql_json_path_exists({})", arg_sqls.join(", ")),
-            sql_type: SqlType::Int,
-            nullable: true,
-        },
         "GREATEST" | "LEAST" => {
             if ctx.vars.compat_level() < 160 {
                 return Err(SqlError::new(
@@ -1655,31 +1257,6 @@ pub(super) fn lower_function_call(
                 nullable: true,
             }
         }
-        "ISJSON" => BoundExpr {
-            sql: format!("tsql_isjson({})", arg_sqls.join(", ")),
-            sql_type: SqlType::Int,
-            nullable: true,
-        },
-        "FORMAT" => BoundExpr {
-            sql: format!("tsql_format({})", arg_sqls.join(", ")),
-            sql_type: SqlType::NVarChar(Some(4000)),
-            nullable: true,
-        },
-        "EOMONTH" => BoundExpr {
-            sql: format!("tsql_eomonth({})", arg_sqls.join(", ")),
-            sql_type: SqlType::Date,
-            nullable: true,
-        },
-        "SERVERPROPERTY" => BoundExpr {
-            sql: format!("tsql_serverproperty({})", arg_sqls.join(", ")),
-            sql_type: SqlType::NVarChar(Some(256)),
-            nullable: true,
-        },
-        "DATABASEPROPERTYEX" => BoundExpr {
-            sql: format!("tsql_databasepropertyex({})", arg_sqls.join(", ")),
-            sql_type: SqlType::NVarChar(Some(256)),
-            nullable: true,
-        },
         "OBJECTPROPERTY" => {
             let id_e = arg_sqls.first().map(|s| s.as_str()).unwrap_or("NULL");
             let prop_e = arg_sqls.get(1).map(|s| s.as_str()).unwrap_or("''");
@@ -1720,24 +1297,9 @@ pub(super) fn lower_function_call(
                 nullable: true,
             }
         }
-        "NEWSEQUENTIALID" => BoundExpr {
-            sql: "tsql_newid()".into(),
-            sql_type: SqlType::UniqueIdentifier,
-            nullable: false,
-        },
         "HOST_NAME" | "APP_NAME" => BoundExpr {
             sql: "'pockettsql-client'".into(),
             sql_type: SqlType::NVarChar(Some(128)),
-            nullable: false,
-        },
-        "HOST_ID" => BoundExpr {
-            sql: "tsql_host_id()".into(),
-            sql_type: SqlType::Char(10),
-            nullable: false,
-        },
-        "MAX_CONNECTIONS" => BoundExpr {
-            sql: "32767".into(),
-            sql_type: SqlType::Int,
             nullable: false,
         },
         "USER_NAME" => {
@@ -1963,16 +1525,6 @@ pub(super) fn lower_function_call(
             sql_type: SqlType::NVarChar(Some(128)),
             nullable: true,
         },
-        "STR" => BoundExpr {
-            sql: format!("tsql_str({})", arg_sqls.join(", ")),
-            sql_type: SqlType::VarChar(None),
-            nullable: true,
-        },
-        "DIFFERENCE" => BoundExpr {
-            sql: format!("tsql_difference({})", arg_sqls.join(", ")),
-            sql_type: SqlType::Int,
-            nullable: true,
-        },
         "HASHBYTES" if arg_sqls.len() >= 2 => {
             let is_uni = i32::from(matches!(
                 arg_types.get(1),
@@ -1995,11 +1547,6 @@ pub(super) fn lower_function_call(
                 nullable: true,
             }
         }
-        "DECOMPRESS" => BoundExpr {
-            sql: format!("tsql_decompress({})", arg_sqls.join(", ")),
-            sql_type: SqlType::VarBinary(None),
-            nullable: true,
-        },
         "VARP" | "VAR" | "STDEVP" | "STDEV" => {
             let sql_fn = format!("tsql_{}", fn_upper.to_ascii_lowercase());
             BoundExpr {
@@ -2008,11 +1555,6 @@ pub(super) fn lower_function_call(
                 nullable: true,
             }
         }
-        "PI" => BoundExpr {
-            sql: "tsql_pi()".into(),
-            sql_type: SqlType::Float,
-            nullable: false,
-        },
         "SIN" | "COS" | "TAN" | "COT" | "ACOS" | "ASIN" | "ATAN" | "ATN2" | "DEGREES"
         | "RADIANS" => {
             let sql_fn = format!("tsql_{}", fn_upper.to_ascii_lowercase());
@@ -2083,11 +1625,6 @@ pub(super) fn lower_function_call(
             sql_type: SqlType::BigInt,
             nullable: false,
         },
-        "JSON_CONTAINS" => BoundExpr {
-            sql: format!("tsql_json_contains({})", arg_sqls.join(", ")),
-            sql_type: SqlType::Bit,
-            nullable: true,
-        },
         "VECTOR_NORM" => {
             if ctx.vars.compat_level() < 170 {
                 return Err(SqlError::new(
@@ -2148,6 +1685,7 @@ pub(super) fn lower_function_call(
             sql_type: SqlType::NVarChar(None),
             nullable: true,
         },
+        }
     };
 
     if let Some(w) = over {
@@ -2251,3 +1789,153 @@ pub(super) fn promote_greatest_type(types: &[SqlType]) -> SqlType {
         .unwrap_or(SqlType::Int)
 }
 
+
+fn try_lower_simple_udf(fn_upper: &str, arg_sqls: &[String]) -> Option<BoundExpr> {
+    // (tsql_name, min_args, is_fixed_sql, sql_or_udf_name, return_type, nullable)
+    const SPECS: &[(&str, usize, bool, &str, SqlType, bool)] = &[
+        ("GETDATE", 0, true, "tsql_getdate()", SqlType::DateTime2(3), false),
+        ("GETUTCDATE", 0, true, "tsql_getutcdate()", SqlType::DateTime2(3), false),
+        ("SYSDATETIME", 0, true, "tsql_getdate()", SqlType::DateTime2(7), false),
+        ("SYSUTCDATETIME", 0, true, "tsql_getutcdate()", SqlType::DateTime2(7), false),
+        ("SYSDATETIMEOFFSET", 0, true, "tsql_sysdatetimeoffset()", SqlType::DateTimeOffset(7), false),
+        ("SWITCHOFFSET", 0, false, "tsql_switchoffset", SqlType::DateTimeOffset(7), true),
+        ("TODATETIMEOFFSET", 0, false, "tsql_todatetimeoffset", SqlType::DateTimeOffset(7), true),
+        ("NEWID", 0, true, "tsql_newid()", SqlType::UniqueIdentifier, false),
+        ("ORIGINAL_LOGIN", 0, true, "tsql_original_login()", SqlType::NVarChar(Some(128)), false),
+        ("SUSER_ID", 0, false, "tsql_suser_id", SqlType::Int, true),
+        ("SUSER_SID", 0, false, "tsql_suser_sid", SqlType::VarBinary(Some(85)), true),
+        ("CONNECTIONPROPERTY", 0, false, "tsql_connectionproperty", SqlType::NVarChar(Some(128)), true),
+        ("SESSIONPROPERTY", 0, false, "tsql_sessionproperty", SqlType::Int, true),
+        ("FULLTEXTSERVICEPROPERTY", 0, false, "tsql_fulltextserviceproperty", SqlType::Int, true),
+        ("CURRENT_REQUEST_ID", 0, true, "tsql_current_request_id()", SqlType::SmallInt, false),
+        ("CURRENT_TRANSACTION_ID", 0, true, "tsql_current_transaction_id()", SqlType::BigInt, false),
+        ("MIN_ACTIVE_ROWVERSION", 0, true, "(SELECT tsql_rowversion_bytes(COALESCE(val, 0) + 1) FROM __sys_rowversion_seq WHERE id = 1)", SqlType::Binary(8), false),
+        ("SESSION_CONTEXT", 0, false, "tsql_session_context", SqlType::NVarChar(None), true),
+        ("CONTEXT_INFO", 0, true, "tsql_context_info()", SqlType::VarBinary(Some(128)), true),
+        ("SQUARE", 0, false, "tsql_square", SqlType::Float, true),
+        ("CRYPT_GEN_RANDOM", 1, false, "tsql_crypt_gen_random", SqlType::VarBinary(Some(8000)), true),
+        ("ENCRYPTBYKEY", 2, false, "tsql_encryptbykey", SqlType::VarBinary(Some(8000)), true),
+        ("DECRYPTBYKEY", 1, false, "tsql_decryptbykey", SqlType::VarBinary(Some(8000)), true),
+        ("EVENTDATA", 0, true, "tsql_eventdata()", SqlType::Xml, true),
+        ("TRIGGER_NESTLEVEL", 0, false, "tsql_trigger_nestlevel", SqlType::Int, false),
+        ("CURSOR_STATUS", 0, false, "tsql_cursor_status", SqlType::SmallInt, true),
+        ("LEN", 0, false, "tsql_len", SqlType::Int, true),
+        ("LEFT", 0, false, "tsql_left", SqlType::NVarChar(None), true),
+        ("RIGHT", 0, false, "tsql_right", SqlType::NVarChar(None), true),
+        ("CHARINDEX", 0, false, "tsql_charindex", SqlType::Int, true),
+        ("PATINDEX", 0, false, "tsql_patindex", SqlType::Int, true),
+        ("STUFF", 0, false, "tsql_stuff", SqlType::NVarChar(None), true),
+        ("REPLICATE", 0, false, "tsql_replicate", SqlType::NVarChar(None), true),
+        ("SPACE", 0, false, "tsql_space", SqlType::VarChar(None), true),
+        ("REVERSE", 0, false, "tsql_reverse", SqlType::NVarChar(None), true),
+        ("CONCAT", 0, false, "tsql_concat", SqlType::NVarChar(None), false),
+        ("QUOTENAME", 0, false, "tsql_quotename", SqlType::NVarChar(Some(258)), true),
+        ("PARSENAME", 0, false, "tsql_parsename", SqlType::NVarChar(Some(128)), true),
+        ("ASCII", 0, false, "tsql_ascii", SqlType::Int, true),
+        ("UNICODE", 0, false, "tsql_unicode", SqlType::Int, true),
+        ("CHAR", 0, false, "tsql_char", SqlType::VarChar(Some(1)), true),
+        ("NCHAR", 0, false, "tsql_nchar", SqlType::NVarChar(Some(1)), true),
+        ("CHANGE_TRACKING_CURRENT_VERSION", 0, true, "(SELECT CASE WHEN enabled = 1 THEN current_version ELSE NULL END FROM __sys_ct_state WHERE id = 1)", SqlType::BigInt, true),
+        ("FN_CDC_GET_MAX_LSN", 0, true, "tsql_cdc_lsn(COALESCE((SELECT lsn_seq FROM __sys_cdc_state WHERE id = 1), 0))", SqlType::Binary(10), false),
+        ("CHECKSUM", 0, false, "tsql_checksum", SqlType::Int, false),
+        ("BINARY_CHECKSUM", 0, false, "tsql_binary_checksum", SqlType::Int, false),
+        ("ENCRYPTBYPASSPHRASE", 2, false, "tsql_encryptbypassphrase", SqlType::VarBinary(Some(8000)), true),
+        ("DECRYPTBYPASSPHRASE", 2, false, "tsql_decryptbypassphrase", SqlType::VarBinary(Some(8000)), true),
+        ("SIGN", 0, false, "tsql_sign", SqlType::Int, true),
+        ("POWER", 0, false, "tsql_power", SqlType::Float, true),
+        ("SQRT", 0, false, "tsql_sqrt", SqlType::Float, true),
+        ("LOG", 0, false, "tsql_log", SqlType::Float, true),
+        ("LOG10", 0, false, "tsql_log10", SqlType::Float, true),
+        ("EXP", 0, false, "tsql_exp", SqlType::Float, true),
+        ("DATEFROMPARTS", 0, false, "tsql_datefromparts", SqlType::Date, true),
+        ("TIMEFROMPARTS", 0, false, "tsql_timefromparts", SqlType::Time(7), true),
+        ("DATETIME2FROMPARTS", 0, false, "tsql_datetime2fromparts", SqlType::DateTime2(7), true),
+        ("DATETIMEFROMPARTS", 0, false, "tsql_datetimefromparts", SqlType::DateTime, true),
+        ("SMALLDATETIMEFROMPARTS", 0, false, "tsql_smalldatetimefromparts", SqlType::DateTime, true),
+        ("DATETIMEOFFSETFROMPARTS", 0, false, "tsql_datetimeoffsetfromparts", SqlType::DateTimeOffset(7), true),
+        ("ISDATE", 0, false, "tsql_isdate", SqlType::Int, false),
+        ("ISNUMERIC", 0, false, "tsql_isnumeric", SqlType::Int, false),
+        ("JSON_VALUE", 0, false, "tsql_json_value", SqlType::NVarChar(Some(4000)), true),
+        ("JSON_QUERY", 0, false, "tsql_json_query", SqlType::NVarChar(None), true),
+        ("JSON_PATH_EXISTS", 0, false, "tsql_json_path_exists", SqlType::Int, true),
+        ("ISJSON", 0, false, "tsql_isjson", SqlType::Int, true),
+        ("FORMAT", 0, false, "tsql_format", SqlType::NVarChar(Some(4000)), true),
+        ("EOMONTH", 0, false, "tsql_eomonth", SqlType::Date, true),
+        ("SERVERPROPERTY", 0, false, "tsql_serverproperty", SqlType::NVarChar(Some(256)), true),
+        ("DATABASEPROPERTYEX", 0, false, "tsql_databasepropertyex", SqlType::NVarChar(Some(256)), true),
+        ("NEWSEQUENTIALID", 0, true, "tsql_newid()", SqlType::UniqueIdentifier, false),
+        ("HOST_ID", 0, true, "tsql_host_id()", SqlType::Char(10), false),
+        ("MAX_CONNECTIONS", 0, true, "32767", SqlType::Int, false),
+        ("STR", 0, false, "tsql_str", SqlType::VarChar(None), true),
+        ("DIFFERENCE", 0, false, "tsql_difference", SqlType::Int, true),
+        ("DECOMPRESS", 0, false, "tsql_decompress", SqlType::VarBinary(None), true),
+        ("PI", 0, true, "tsql_pi()", SqlType::Float, false),
+        ("JSON_CONTAINS", 0, false, "tsql_json_contains", SqlType::Bit, true),
+    ];
+    let (_, _, is_fixed, target, ty, nullable) = SPECS
+        .iter()
+        .find(|(n, min_a, _, _, _, _)| *n == fn_upper && arg_sqls.len() >= *min_a)?;
+    let sql = if *is_fixed {
+        (*target).to_string()
+    } else {
+        format!("{target}({})", arg_sqls.join(", "))
+    };
+    Some(BoundExpr {
+        sql,
+        sql_type: ty.clone(),
+        nullable: *nullable,
+    })
+}
+
+fn lower_error_info_fn(fn_upper: &str, ctx: &mut BindContext<'_>) -> BoundExpr {
+    let (ty, val) = match fn_upper {
+        "ERROR_NUMBER" => (
+            SqlType::Int,
+            ctx.vars
+                .last_catch_error()
+                .map(|e| SqlValue::Int(e.number))
+                .unwrap_or(SqlValue::Null),
+        ),
+        "ERROR_MESSAGE" => (
+            SqlType::NVarChar(Some(4000)),
+            ctx.vars
+                .last_catch_error()
+                .map(|e| SqlValue::String(e.message.clone()))
+                .unwrap_or(SqlValue::Null),
+        ),
+        "ERROR_SEVERITY" => (
+            SqlType::Int,
+            ctx.vars
+                .last_catch_error()
+                .map(|e| SqlValue::Int(e.severity as i32))
+                .unwrap_or(SqlValue::Null),
+        ),
+        "ERROR_STATE" => (
+            SqlType::Int,
+            ctx.vars
+                .last_catch_error()
+                .map(|e| SqlValue::Int(e.state as i32))
+                .unwrap_or(SqlValue::Null),
+        ),
+        "ERROR_PROCEDURE" => (
+            SqlType::NVarChar(Some(128)),
+            ctx.vars
+                .last_catch_procedure()
+                .map(|p| SqlValue::String(p.to_string()))
+                .unwrap_or(SqlValue::Null),
+        ),
+        _ => (
+            SqlType::Int,
+            ctx.vars
+                .last_catch_error()
+                .map(|e| SqlValue::Int(e.line.max(1)))
+                .unwrap_or(SqlValue::Null),
+        ),
+    };
+    let idx = ctx.push_param(val);
+    BoundExpr {
+        sql: format!("?{idx}"),
+        sql_type: ty,
+        nullable: true,
+    }
+}

@@ -4,6 +4,7 @@ pub mod error;
 pub mod guid;
 pub mod result;
 pub mod types;
+pub mod util;
 pub mod value;
 pub mod version;
 
@@ -16,5 +17,6 @@ pub use error::SqlError;
 pub use guid::{guid_from_bytes_le, guid_to_bytes_le, parse_guid_str, format_guid_upper};
 pub use result::{ColumnCryptoMeta, ColumnMeta, ExecOutput, ResultSet};
 pub use types::SqlType;
+pub use util::{split_top_level_csv, tsql_like_matches, tsql_patindex_pos, xml_escape, xml_escape_text};
 pub use value::SqlValue;
 pub use version::SqlServerVersion;

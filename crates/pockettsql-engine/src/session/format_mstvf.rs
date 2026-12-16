@@ -381,20 +381,7 @@ pub(super) fn first_select_table_name(sel: &SelectStmt) -> &str {
     "Worktable"
 }
 
-pub(super) fn xml_escape_attr(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            _ => out.push(ch),
-        }
-    }
-    out
-}
+pub(super) use pockettsql_types::xml_escape as xml_escape_attr;
 
 pub(super) fn format_raiserror_message(template: &str, args: &[SqlValue]) -> String {
     if args.is_empty() {

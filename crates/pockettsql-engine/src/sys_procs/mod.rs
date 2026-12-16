@@ -31,25 +31,8 @@ pub(super) fn like_to_regex_or_sql(val: &str) -> String {
 }
 
 pub(super) fn sql_like_match(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.to_ascii_lowercase().chars().collect();
-    let t: Vec<char> = text.to_ascii_lowercase().chars().collect();
-    let mut dp = vec![vec![false; t.len() + 1]; p.len() + 1];
-    dp[0][0] = true;
-    for i in 1..=p.len() {
-        if p[i - 1] == '%' {
-            dp[i][0] = dp[i - 1][0];
-        }
-        for j in 1..=t.len() {
-            if p[i - 1] == '%' {
-                dp[i][j] = dp[i - 1][j] || dp[i][j - 1];
-            } else if p[i - 1] == '_' || p[i - 1] == t[j - 1] {
-                dp[i][j] = dp[i - 1][j - 1];
-            }
-        }
-    }
-    dp[p.len()][t.len()]
+    pockettsql_types::tsql_like_matches(text, pattern, None, false)
 }
-
 
 impl Session {
     pub(crate) fn run_sp_help(

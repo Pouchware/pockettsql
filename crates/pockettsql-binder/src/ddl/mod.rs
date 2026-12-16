@@ -23,26 +23,6 @@ pub use alter_index::{
     execute_drop_statistics, validate_table_constraints_in_conn,
 };
 
-pub(super) fn ddl_prec_scale(ty: &SqlType) -> (i32, i32) {
-    match ty {
-        SqlType::Decimal { precision, scale } => (*precision as i32, *scale as i32),
-        SqlType::Money => (19, 4),
-        SqlType::SmallMoney => (10, 4),
-        SqlType::Int => (10, 0),
-        SqlType::BigInt => (19, 0),
-        SqlType::SmallInt => (5, 0),
-        SqlType::TinyInt => (3, 0),
-        SqlType::Bit => (1, 0),
-        SqlType::Date => (10, 0),
-        SqlType::Time(s) => (16, *s as i32),
-        SqlType::DateTime => (23, 3),
-        SqlType::SmallDateTime => (16, 0),
-        SqlType::DateTime2(s) => (27, *s as i32),
-        SqlType::DateTimeOffset(s) => (34, *s as i32),
-        _ => (0, 0),
-    }
-}
-
 pub fn execute_create_schema(conn: &Connection, name: &str) -> Result<(), SqlError> {
     let existing: Option<i64> = conn
         .query_row(
@@ -349,7 +329,7 @@ pub fn execute_create_table(conn: &Connection, stmt: &CreateTableStmt) -> Result
             Some(e) => Some(format!("{e:?}")),
             None => None,
         };
-        let (prec, scale) = ddl_prec_scale(col_ty);
+        let (prec, scale) = col_ty.precision_and_scale();
 
         let (enc_type, enc_type_desc, enc_alg, enc_cek_id) = match &col.encrypted_with {
             Some((cek, etype, alg)) => {

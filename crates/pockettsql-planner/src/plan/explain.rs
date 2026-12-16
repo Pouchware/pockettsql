@@ -304,13 +304,7 @@ pub fn format_plan_text(stmt_text: &str, plan: &PhysicalPlan) -> Vec<String> {
     rows
 }
 
-pub(super) fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
-}
+use pockettsql_types::xml_escape;
 
 pub(super) fn format_node_xml(plan: &PhysicalPlan, next_id: &mut usize, out: &mut String) {
     let node_id = *next_id;

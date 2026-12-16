@@ -379,8 +379,8 @@ impl ClusterNode {
         let peers = cfg.peers.clone();
         let mut coord_shutdown = shutdown_rx;
         tokio::spawn(async move {
-            let mut hb_ticker = tokio::time::interval(Duration::from_millis(75));
-            let base_timeout_ms = 240 + (coord_node.node_id % 4) * 75;
+            let mut hb_ticker = tokio::time::interval(Duration::from_millis(100));
+            let base_timeout_ms = 750 + (coord_node.node_id % 4) * 180;
             loop {
                 tokio::select! {
                     _ = coord_shutdown.changed() => {
@@ -1076,7 +1076,7 @@ async fn handle_rpc_conn(
 
 async fn send_rpc(addr: SocketAddr, line_json: &str, io_timeout_ms: u64) -> Option<Value> {
     let Ok(Ok(mut stream)) =
-        tokio::time::timeout(Duration::from_millis(250), TcpStream::connect(addr)).await
+        tokio::time::timeout(Duration::from_millis(1000), TcpStream::connect(addr)).await
     else {
         return None;
     };

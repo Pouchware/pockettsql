@@ -1,3 +1,4 @@
+use pockettsql_parser::{SelectAssignStmt, SetOptionStmt};
 use super::format_mstvf::*;
 use super::helpers::*;
 use super::*;
@@ -1213,454 +1214,8 @@ impl Session {
                 self.vars.insert(key, (ty, next));
                 Ok(FlowSignal::None)
             }
-            Stmt::SelectAssign(sa) => {
-                let assigned_names: Vec<String> = sa
-                    .assignments
-                    .iter()
-                    .map(|(n, _, _)| n.to_ascii_lowercase())
-                    .collect();
-                let is_self_ref = !sa.from.is_empty()
-                    && sa
-                        .assignments
-                        .iter()
-                        .any(|(_, _, e)| expr_references_any_var(e, &assigned_names));
-                if is_self_ref {
-                    for (var_name, _, _) in &sa.assignments {
-                        if !self.vars.contains_key(&var_name.to_ascii_lowercase()) {
-                            return Err(SqlError::undeclared_variable(&format!("@{var_name}")));
-                        }
-                    }
-                    let mut col_proj: Vec<Expr> = Vec::new();
-                    let rewritten_rhs: Vec<Expr> = sa
-                        .assignments
-                        .iter()
-                        .map(|(_, _, e)| {
-                            extract_col_exprs_for_select_assign(e, &assigned_names, &mut col_proj)
-                        })
-                        .collect();
-                    if col_proj.is_empty() {
-                        col_proj.push(Expr::Int("1".into()));
-                    }
-                    let temp_count = col_proj.len();
-                    let projection: Vec<SelectItem> = col_proj
-                        .into_iter()
-                        .map(|e| SelectItem::Expr {
-                            expr: e,
-                            alias: None,
-                        })
-                        .collect();
-                    let sel = SelectStmt {
-                        ctes: sa.ctes.clone(),
-                        xml_namespaces: Vec::new(),
-                        body: SetExpr::Query(QuerySpec {
-                            distinct: sa.distinct,
-                            top: sa.top.clone(),
-                            projection,
-                            into: None,
-                            from: sa.from.clone(),
-                            where_clause: sa.where_clause.clone(),
-                            group_by: sa.group_by.clone(),
-                            group_by_sets: sa.group_by_sets.clone(),
-                            having: sa.having.clone(),
-                            window_defs: Vec::new(),
-                        }),
-                        order_by: sa.order_by.clone(),
-                        offset: sa.offset.clone(),
-                        fetch: sa.fetch.clone(),
-                        for_json: None,
-                        for_xml: None,
-                        max_recursion: None,
-                        query_hints: Default::default(),
-                    };
-                    let (sel_rewritten, mstvf_temps) = self.materialize_mstvfs_in_select(&sel)?;
-                    let eff_sel = sel_rewritten.as_ref().unwrap_or(&sel);
-                    let bound = bind_select(eff_sel, &self.conn, self);
-                    let rs_res = bound.and_then(|b| self.run_bound_query(&b));
-                    self.drop_mstvf_temps(&mstvf_temps);
-                    let rs = rs_res?;
-                    self.rowcount = rs.rows.len() as i32;
-                    let loop_res: Result<(), SqlError> = (|| {
-                        for row in rs.rows {
-                            for (idx, val) in row.into_iter().enumerate() {
-                                let tk = format!("__sa_{idx}");
-                                self.vars.insert(tk, (val.default_type(), val));
-                            }
-                            for ((var_name, op, _), rw_e) in
-                                sa.assignments.iter().zip(rewritten_rhs.iter())
-                            {
-                                let key = var_name.to_ascii_lowercase();
-                                let Some((ty, cur)) = self.vars.get(&key).cloned() else {
-                                    return Err(SqlError::undeclared_variable(&format!(
-                                        "@{var_name}"
-                                    )));
-                                };
-                                let rhs = self.eval_expr_typed(rw_e, Some(&ty))?;
-                                let next = apply_assign_op(*op, cur, rhs, &ty)?;
-                                self.vars.insert(key, (ty, next));
-                            }
-                        }
-                        Ok(())
-                    })();
-                    for idx in 0..temp_count {
-                        self.vars.remove(&format!("__sa_{idx}"));
-                    }
-                    loop_res?;
-                    return Ok(FlowSignal::None);
-                }
-
-                let projection: Vec<SelectItem> = sa
-                    .assignments
-                    .iter()
-                    .map(|(_, _, e)| SelectItem::Expr {
-                        expr: e.clone(),
-                        alias: None,
-                    })
-                    .collect();
-                let sel = SelectStmt {
-                    ctes: sa.ctes.clone(),
-                    xml_namespaces: Vec::new(),
-                    body: SetExpr::Query(QuerySpec {
-                        distinct: sa.distinct,
-                        top: sa.top.clone(),
-                        projection,
-                        into: None,
-                        from: sa.from.clone(),
-                        where_clause: sa.where_clause.clone(),
-                        group_by: sa.group_by.clone(),
-                        group_by_sets: sa.group_by_sets.clone(),
-                        having: sa.having.clone(),
-                        window_defs: Vec::new(),
-                    }),
-                    order_by: sa.order_by.clone(),
-                    offset: sa.offset.clone(),
-                    fetch: sa.fetch.clone(),
-                    for_json: None,
-                    for_xml: None,
-                    max_recursion: None,
-                    query_hints: Default::default(),
-                };
-                let (sel_rewritten, mstvf_temps) = self.materialize_mstvfs_in_select(&sel)?;
-                let eff_sel = sel_rewritten.as_ref().unwrap_or(&sel);
-                let bound = bind_select(eff_sel, &self.conn, self);
-                let rs_res = bound.and_then(|b| self.run_bound_query(&b));
-                self.drop_mstvf_temps(&mstvf_temps);
-                let rs = rs_res?;
-                self.rowcount = rs.rows.len() as i32;
-                for row in rs.rows {
-                    for ((var_name, op, _), val) in sa.assignments.iter().zip(row.into_iter()) {
-                        let key = var_name.to_ascii_lowercase();
-                        let Some((ty, cur)) = self.vars.get(&key).cloned() else {
-                            return Err(SqlError::undeclared_variable(&format!("@{var_name}")));
-                        };
-                        let coerced = coerce_value(val, &ty)?;
-                        let next = apply_assign_op(*op, cur, coerced, &ty)?;
-                        self.vars.insert(key, (ty, next));
-                    }
-                }
-                Ok(FlowSignal::None)
-            }
-            Stmt::SetOption(opt) => {
-                let on = opt.value.eq_ignore_ascii_case("ON");
-                if opt.option.eq_ignore_ascii_case("NOCOUNT") {
-                    self.nocount = on;
-                } else if opt.option.eq_ignore_ascii_case("XACT_ABORT") {
-                    self.xact_abort = on;
-                } else if opt.option.eq_ignore_ascii_case("FMTONLY") {
-                    self.fmtonly = on;
-                } else if opt.option.eq_ignore_ascii_case("IMPLICIT_TRANSACTIONS") {
-                    self.implicit_transactions = on;
-                } else if opt.option.eq_ignore_ascii_case("ANSI_NULLS") {
-                    self.ansi_nulls = on;
-                    self.sync_runtime_set_options();
-                } else if opt.option.eq_ignore_ascii_case("CONCAT_NULL_YIELDS_NULL") {
-                    self.concat_null_yields_null = on;
-                    self.sync_runtime_set_options();
-                } else if opt.option.eq_ignore_ascii_case("QUOTED_IDENTIFIER") {
-                    self.quoted_identifier = on;
-                    self.sync_runtime_set_options();
-                } else if opt.option.eq_ignore_ascii_case("ARITHABORT") {
-                    self.arithabort = on;
-                    self.sync_runtime_set_options();
-                } else if opt.option.eq_ignore_ascii_case("ARITHIGNORE") {
-                    self.arithignore = on;
-                    self.sync_runtime_set_options();
-                } else if opt.option.eq_ignore_ascii_case("ANSI_WARNINGS") {
-                    self.ansi_warnings = on;
-                    self.sync_runtime_set_options();
-                } else if opt.option.eq_ignore_ascii_case("ANSI_PADDING") {
-                    self.ansi_padding = on;
-                    self.sync_runtime_set_options();
-                } else if opt.option.eq_ignore_ascii_case("ANSI_NULL_DFLT_ON") {
-                    self.ansi_null_dflt_on = on;
-                } else if opt.option.eq_ignore_ascii_case("CURSOR_CLOSE_ON_COMMIT") {
-                    self.cursor_close_on_commit = on;
-                } else if opt.option.eq_ignore_ascii_case("NUMERIC_ROUNDABORT") {
-                    self.numeric_roundabort = on;
-                    self.sync_runtime_set_options();
-                } else if opt.option.eq_ignore_ascii_case("PARSEONLY") {
-                    self.parseonly = on;
-                } else if opt.option.eq_ignore_ascii_case("NOEXEC") {
-                    self.noexec = on;
-                } else if opt.option.eq_ignore_ascii_case("ANSI_DEFAULTS") {
-                    self.ansi_nulls = on;
-                    self.ansi_null_dflt_on = on;
-                    self.ansi_padding = on;
-                    self.ansi_warnings = on;
-                    self.cursor_close_on_commit = on;
-                    self.implicit_transactions = on;
-                    self.quoted_identifier = on;
-                    self.sync_runtime_set_options();
-                } else if opt.option.eq_ignore_ascii_case("ROWCOUNT") {
-                    let n = if let Some(expr) = &opt.value_expr {
-                        let v = self.eval_expr_typed(expr, Some(&SqlType::BigInt))?;
-                        sql_value_as_i64(&v).ok_or_else(|| {
-                            SqlError::syntax("Incorrect syntax near SET ROWCOUNT.", 1)
-                        })?
-                    } else {
-                        opt.value.trim().parse::<i64>().unwrap_or(0)
-                    };
-                    if n < 0 {
-                        return Err(SqlError::new(
-                            195,
-                            15,
-                            10,
-                            "SET ROWCOUNT value must be >= 0.",
-                        ));
-                    }
-                    self.rowcount_limit = n;
-                } else if opt.option.eq_ignore_ascii_case("DATEFIRST") {
-                    let df = if let Some(expr) = &opt.value_expr {
-                        let v = self.eval_expr_typed(expr, Some(&SqlType::Int))?;
-                        sql_value_as_i64(&v).unwrap_or(0) as i32
-                    } else {
-                        opt.value.trim().parse::<i32>().unwrap_or(0)
-                    };
-                    if !(1..=7).contains(&df) {
-                        return Err(SqlError::new(
-                            1091,
-                            16,
-                            1,
-                            format!("Cannot use the DATEFIRST value {df}; must be between 1 and 7."),
-                        ));
-                    }
-                    self.datefirst = df;
-                } else if opt.option.eq_ignore_ascii_case("DATEFORMAT") {
-                    let resolved = if let Some(var_name) = opt.value.strip_prefix('@') {
-                        self.vars
-                            .get(&var_name.to_ascii_lowercase())
-                            .filter(|(_, v)| !v.is_null())
-                            .map(|(_, v)| v.to_display_string())
-                            .unwrap_or_default()
-                    } else {
-                        opt.value.clone()
-                    }
-                    .trim()
-                    .to_ascii_lowercase();
-                    if !matches!(
-                        resolved.as_str(),
-                        "mdy" | "dmy" | "ymd" | "ydm" | "myd" | "dym"
-                    ) {
-                        return Err(SqlError::new(
-                            2931,
-                            16,
-                            1,
-                            format!("The dateformat value '{resolved}' is invalid."),
-                        ));
-                    }
-                    self.dateformat = resolved;
-                } else if opt.option.eq_ignore_ascii_case("CONTEXT_INFO") {
-                    let bytes = if let Some(expr) = &opt.value_expr {
-                        let v = self.eval_expr_typed(expr, Some(&SqlType::VarBinary(Some(128))))?;
-                        match v {
-                            SqlValue::Null => None,
-                            SqlValue::Binary(b) => Some(b.into_iter().take(128).collect()),
-                            other => {
-                                let b = other.to_display_string().into_bytes();
-                                Some(b.into_iter().take(128).collect())
-                            }
-                        }
-                    } else {
-                        None
-                    };
-                    self.context_info = bytes;
-                } else if opt.option.eq_ignore_ascii_case("STATISTICS IO") {
-                    self.stats_io = on;
-                } else if opt.option.eq_ignore_ascii_case("STATISTICS TIME") {
-                    self.stats_time = on;
-                } else if opt.option.eq_ignore_ascii_case("SHOWPLAN_TEXT") {
-                    self.showplan_text = on;
-                } else if opt.option.eq_ignore_ascii_case("SHOWPLAN_XML") {
-                    self.showplan_xml = on;
-                } else if opt.option.eq_ignore_ascii_case("SHOWPLAN_ALL") {
-                    self.showplan_all = on;
-                } else if opt.option.eq_ignore_ascii_case("TEXTSIZE") {
-                    let n = if let Some(expr) = &opt.value_expr {
-                        let v = self.eval_expr_typed(expr, Some(&SqlType::BigInt))?;
-                        sql_value_as_i64(&v).unwrap_or(-1)
-                    } else {
-                        opt.value.trim().parse::<i64>().unwrap_or(-1)
-                    };
-                    self.textsize = if n <= 0 { 2_147_483_647 } else { n.min(2_147_483_647) };
-                    self.sync_runtime_set_options();
-                } else if opt.option.eq_ignore_ascii_case("IDENTITY_INSERT") {
-                    let Some(ref tbl_name) = opt.target_table else {
-                        return Err(SqlError::syntax("SET IDENTITY_INSERT requires a table name.", 1));
-                    };
-                    let tm = self.resolve_user_table(tbl_name).map_err(|_| {
-                        SqlError::new(
-                            1088,
-                            16,
-                            7,
-                            format!(
-                                "Cannot find the object \"{}\" because it does not exist or you do not have permissions.",
-                                tbl_name.display()
-                            ),
-                        )
-                    })?;
-                    if !tm.columns.iter().any(|c| c.is_identity) {
-                        return Err(SqlError::new(
-                            8106,
-                            16,
-                            1,
-                            format!(
-                                "Table '{}' does not have the identity property. Cannot perform SET operation.",
-                                tm.table_name
-                            ),
-                        ));
-                    }
-                    let canon_key = format!(
-                        "{}.{}.{}",
-                        self.current_db_lower,
-                        tm.schema_name.to_ascii_lowercase(),
-                        tm.table_name.to_ascii_lowercase()
-                    );
-                    if on {
-                        if let Some(ref existing) = self.identity_insert_table
-                            && existing != &canon_key
-                        {
-                            return Err(SqlError::new(
-                                8107,
-                                16,
-                                1,
-                                format!(
-                                    "IDENTITY_INSERT is already ON for table '{existing}'. Cannot perform SET operation for table '{canon_key}'."
-                                ),
-                            ));
-                        }
-                        self.identity_insert_table = Some(canon_key);
-                    } else if self.identity_insert_table.as_deref() == Some(canon_key.as_str()) {
-                        self.identity_insert_table = None;
-                    }
-                } else if opt.option.eq_ignore_ascii_case("MAX_CONNECTIONS") {
-                    return Err(SqlError::new(
-                        195,
-                        15,
-                        1,
-                        "'MAX_CONNECTIONS' is not a recognized SET option.",
-                    ));
-                } else if opt.option.eq_ignore_ascii_case("DEADLOCK_PRIORITY") {
-                    let prio: i8 = if let Some(expr) = &opt.value_expr {
-                        match expr {
-                            Expr::Ident(s) => match s.to_ascii_uppercase().as_str() {
-                                "LOW" => -5,
-                                "NORMAL" => 0,
-                                "HIGH" => 5,
-                                _ => {
-                                    return Err(SqlError::new(
-                                        1018,
-                                        15,
-                                        1,
-                                        format!("Incorrect syntax near '{s}'."),
-                                    ));
-                                }
-                            },
-                            _ => {
-                                let v = self.eval_expr_typed(expr, Some(&SqlType::SqlVariant))?;
-                                match v {
-                                    SqlValue::String(s) => match s.trim().to_ascii_uppercase().as_str() {
-                                        "LOW" => -5,
-                                        "NORMAL" => 0,
-                                        "HIGH" => 5,
-                                        other => {
-                                            return Err(SqlError::new(
-                                                1018,
-                                                15,
-                                                1,
-                                                format!("The value '{other}' is not valid for SET DEADLOCK_PRIORITY."),
-                                            ));
-                                        }
-                                    },
-                                    other => {
-                                        let n = sql_value_as_i64(&other).ok_or_else(|| {
-                                            SqlError::new(1018, 15, 1, "Invalid DEADLOCK_PRIORITY value.")
-                                        })?;
-                                        if !(-10..=10).contains(&n) {
-                                            return Err(SqlError::new(
-                                                1018,
-                                                15,
-                                                1,
-                                                "DEADLOCK_PRIORITY integer value must be between -10 and 10.",
-                                            ));
-                                        }
-                                        n as i8
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        match opt.value.trim().to_ascii_uppercase().as_str() {
-                            "LOW" => -5,
-                            "NORMAL" => 0,
-                            "HIGH" => 5,
-                            s => {
-                                let n = s.parse::<i64>().map_err(|_| {
-                                    SqlError::new(1018, 15, 1, "Invalid DEADLOCK_PRIORITY value.")
-                                })?;
-                                if !(-10..=10).contains(&n) {
-                                    return Err(SqlError::new(
-                                        1018,
-                                        15,
-                                        1,
-                                        "DEADLOCK_PRIORITY integer value must be between -10 and 10.",
-                                    ));
-                                }
-                                n as i8
-                            }
-                        }
-                    };
-                    self.deadlock_priority = prio;
-                    self.instance
-                        .lock_manager
-                        .set_session_priority(self.session_id, prio);
-                } else if opt.option.eq_ignore_ascii_case("TRANSACTION ISOLATION LEVEL") {
-                    if let Some(lvl) = IsolationLevel::parse_tsql(&opt.value) {
-                        self.isolation_level = lvl;
-                    }
-                } else if opt.option.eq_ignore_ascii_case("LOCK_TIMEOUT") {
-                    let ms = if let Some(expr) = &opt.value_expr {
-                        let v = self.eval_expr_typed(expr, Some(&SqlType::Int))?;
-                        sql_value_as_i64(&v).unwrap_or(-1)
-                    } else {
-                        opt.value.trim().parse::<i64>().unwrap_or(-1)
-                    };
-                    self.lock_timeout_ms = ms;
-                } else if opt.option.eq_ignore_ascii_case("LANGUAGE") {
-                    let resolved = if let Some(var_name) = opt.value.strip_prefix('@') {
-                        self.vars
-                            .get(&var_name.to_ascii_lowercase())
-                            .filter(|(_, v)| !v.is_null())
-                            .map(|(_, v)| v.to_display_string())
-                            .unwrap_or_default()
-                    } else {
-                        opt.value.clone()
-                    };
-                    if !resolved.trim().is_empty() {
-                        self.language = resolved;
-                    }
-                }
-                self.sync_runtime_set_options();
-                Ok(FlowSignal::None)
-            }
+            Stmt::SelectAssign(sa) => self.exec_select_assign_stmt(sa),
+            Stmt::SetOption(opt) => self.exec_set_option_stmt(opt),
             Stmt::If {
                 condition,
                 then_branch,
@@ -2251,5 +1806,456 @@ impl Session {
         Ok(val.as_bool()?.unwrap_or(false))
     }
 
+
+
+    fn exec_select_assign_stmt(&mut self, sa: &SelectAssignStmt) -> Result<FlowSignal, SqlError> {
+        let assigned_names: Vec<String> = sa
+            .assignments
+            .iter()
+            .map(|(n, _, _)| n.to_ascii_lowercase())
+            .collect();
+        let is_self_ref = !sa.from.is_empty()
+            && sa
+                .assignments
+                .iter()
+                .any(|(_, _, e)| expr_references_any_var(e, &assigned_names));
+        if is_self_ref {
+            for (var_name, _, _) in &sa.assignments {
+                if !self.vars.contains_key(&var_name.to_ascii_lowercase()) {
+                    return Err(SqlError::undeclared_variable(&format!("@{var_name}")));
+                }
+            }
+            let mut col_proj: Vec<Expr> = Vec::new();
+            let rewritten_rhs: Vec<Expr> = sa
+                .assignments
+                .iter()
+                .map(|(_, _, e)| {
+                    extract_col_exprs_for_select_assign(e, &assigned_names, &mut col_proj)
+                })
+                .collect();
+            if col_proj.is_empty() {
+                col_proj.push(Expr::Int("1".into()));
+            }
+            let temp_count = col_proj.len();
+            let projection: Vec<SelectItem> = col_proj
+                .into_iter()
+                .map(|e| SelectItem::Expr {
+                    expr: e,
+                    alias: None,
+                })
+                .collect();
+            let sel = SelectStmt {
+                ctes: sa.ctes.clone(),
+                xml_namespaces: Vec::new(),
+                body: SetExpr::Query(QuerySpec {
+                    distinct: sa.distinct,
+                    top: sa.top.clone(),
+                    projection,
+                    into: None,
+                    from: sa.from.clone(),
+                    where_clause: sa.where_clause.clone(),
+                    group_by: sa.group_by.clone(),
+                    group_by_sets: sa.group_by_sets.clone(),
+                    having: sa.having.clone(),
+                    window_defs: Vec::new(),
+                }),
+                order_by: sa.order_by.clone(),
+                offset: sa.offset.clone(),
+                fetch: sa.fetch.clone(),
+                for_json: None,
+                for_xml: None,
+                max_recursion: None,
+                query_hints: Default::default(),
+            };
+            let (sel_rewritten, mstvf_temps) = self.materialize_mstvfs_in_select(&sel)?;
+            let eff_sel = sel_rewritten.as_ref().unwrap_or(&sel);
+            let bound = bind_select(eff_sel, &self.conn, self);
+            let rs_res = bound.and_then(|b| self.run_bound_query(&b));
+            self.drop_mstvf_temps(&mstvf_temps);
+            let rs = rs_res?;
+            self.rowcount = rs.rows.len() as i32;
+            let loop_res: Result<(), SqlError> = (|| {
+                for row in rs.rows {
+                    for (idx, val) in row.into_iter().enumerate() {
+                        let tk = format!("__sa_{idx}");
+                        self.vars.insert(tk, (val.default_type(), val));
+                    }
+                    for ((var_name, op, _), rw_e) in
+                        sa.assignments.iter().zip(rewritten_rhs.iter())
+                    {
+                        let key = var_name.to_ascii_lowercase();
+                        let Some((ty, cur)) = self.vars.get(&key).cloned() else {
+                            return Err(SqlError::undeclared_variable(&format!(
+                                "@{var_name}"
+                            )));
+                        };
+                        let rhs = self.eval_expr_typed(rw_e, Some(&ty))?;
+                        let next = apply_assign_op(*op, cur, rhs, &ty)?;
+                        self.vars.insert(key, (ty, next));
+                    }
+                }
+                Ok(())
+            })();
+            for idx in 0..temp_count {
+                self.vars.remove(&format!("__sa_{idx}"));
+            }
+            loop_res?;
+            return Ok(FlowSignal::None);
+        }
+
+        let projection: Vec<SelectItem> = sa
+            .assignments
+            .iter()
+            .map(|(_, _, e)| SelectItem::Expr {
+                expr: e.clone(),
+                alias: None,
+            })
+            .collect();
+        let sel = SelectStmt {
+            ctes: sa.ctes.clone(),
+            xml_namespaces: Vec::new(),
+            body: SetExpr::Query(QuerySpec {
+                distinct: sa.distinct,
+                top: sa.top.clone(),
+                projection,
+                into: None,
+                from: sa.from.clone(),
+                where_clause: sa.where_clause.clone(),
+                group_by: sa.group_by.clone(),
+                group_by_sets: sa.group_by_sets.clone(),
+                having: sa.having.clone(),
+                window_defs: Vec::new(),
+            }),
+            order_by: sa.order_by.clone(),
+            offset: sa.offset.clone(),
+            fetch: sa.fetch.clone(),
+            for_json: None,
+            for_xml: None,
+            max_recursion: None,
+            query_hints: Default::default(),
+        };
+        let (sel_rewritten, mstvf_temps) = self.materialize_mstvfs_in_select(&sel)?;
+        let eff_sel = sel_rewritten.as_ref().unwrap_or(&sel);
+        let bound = bind_select(eff_sel, &self.conn, self);
+        let rs_res = bound.and_then(|b| self.run_bound_query(&b));
+        self.drop_mstvf_temps(&mstvf_temps);
+        let rs = rs_res?;
+        self.rowcount = rs.rows.len() as i32;
+        for row in rs.rows {
+            for ((var_name, op, _), val) in sa.assignments.iter().zip(row.into_iter()) {
+                let key = var_name.to_ascii_lowercase();
+                let Some((ty, cur)) = self.vars.get(&key).cloned() else {
+                    return Err(SqlError::undeclared_variable(&format!("@{var_name}")));
+                };
+                let coerced = coerce_value(val, &ty)?;
+                let next = apply_assign_op(*op, cur, coerced, &ty)?;
+                self.vars.insert(key, (ty, next));
+            }
+        }
+        Ok(FlowSignal::None)
+    }
+
+    fn exec_set_option_stmt(&mut self, opt: &SetOptionStmt) -> Result<FlowSignal, SqlError> {
+        let on = opt.value.eq_ignore_ascii_case("ON");
+        if opt.option.eq_ignore_ascii_case("NOCOUNT") {
+            self.nocount = on;
+        } else if opt.option.eq_ignore_ascii_case("XACT_ABORT") {
+            self.xact_abort = on;
+        } else if opt.option.eq_ignore_ascii_case("FMTONLY") {
+            self.fmtonly = on;
+        } else if opt.option.eq_ignore_ascii_case("IMPLICIT_TRANSACTIONS") {
+            self.implicit_transactions = on;
+        } else if opt.option.eq_ignore_ascii_case("ANSI_NULLS") {
+            self.ansi_nulls = on;
+            self.sync_runtime_set_options();
+        } else if opt.option.eq_ignore_ascii_case("CONCAT_NULL_YIELDS_NULL") {
+            self.concat_null_yields_null = on;
+            self.sync_runtime_set_options();
+        } else if opt.option.eq_ignore_ascii_case("QUOTED_IDENTIFIER") {
+            self.quoted_identifier = on;
+            self.sync_runtime_set_options();
+        } else if opt.option.eq_ignore_ascii_case("ARITHABORT") {
+            self.arithabort = on;
+            self.sync_runtime_set_options();
+        } else if opt.option.eq_ignore_ascii_case("ARITHIGNORE") {
+            self.arithignore = on;
+            self.sync_runtime_set_options();
+        } else if opt.option.eq_ignore_ascii_case("ANSI_WARNINGS") {
+            self.ansi_warnings = on;
+            self.sync_runtime_set_options();
+        } else if opt.option.eq_ignore_ascii_case("ANSI_PADDING") {
+            self.ansi_padding = on;
+            self.sync_runtime_set_options();
+        } else if opt.option.eq_ignore_ascii_case("ANSI_NULL_DFLT_ON") {
+            self.ansi_null_dflt_on = on;
+        } else if opt.option.eq_ignore_ascii_case("CURSOR_CLOSE_ON_COMMIT") {
+            self.cursor_close_on_commit = on;
+        } else if opt.option.eq_ignore_ascii_case("NUMERIC_ROUNDABORT") {
+            self.numeric_roundabort = on;
+            self.sync_runtime_set_options();
+        } else if opt.option.eq_ignore_ascii_case("PARSEONLY") {
+            self.parseonly = on;
+        } else if opt.option.eq_ignore_ascii_case("NOEXEC") {
+            self.noexec = on;
+        } else if opt.option.eq_ignore_ascii_case("ANSI_DEFAULTS") {
+            self.ansi_nulls = on;
+            self.ansi_null_dflt_on = on;
+            self.ansi_padding = on;
+            self.ansi_warnings = on;
+            self.cursor_close_on_commit = on;
+            self.implicit_transactions = on;
+            self.quoted_identifier = on;
+            self.sync_runtime_set_options();
+        } else if opt.option.eq_ignore_ascii_case("ROWCOUNT") {
+            let n = if let Some(expr) = &opt.value_expr {
+                let v = self.eval_expr_typed(expr, Some(&SqlType::BigInt))?;
+                sql_value_as_i64(&v).ok_or_else(|| {
+                    SqlError::syntax("Incorrect syntax near SET ROWCOUNT.", 1)
+                })?
+            } else {
+                opt.value.trim().parse::<i64>().unwrap_or(0)
+            };
+            if n < 0 {
+                return Err(SqlError::new(
+                    195,
+                    15,
+                    10,
+                    "SET ROWCOUNT value must be >= 0.",
+                ));
+            }
+            self.rowcount_limit = n;
+        } else if opt.option.eq_ignore_ascii_case("DATEFIRST") {
+            let df = if let Some(expr) = &opt.value_expr {
+                let v = self.eval_expr_typed(expr, Some(&SqlType::Int))?;
+                sql_value_as_i64(&v).unwrap_or(0) as i32
+            } else {
+                opt.value.trim().parse::<i32>().unwrap_or(0)
+            };
+            if !(1..=7).contains(&df) {
+                return Err(SqlError::new(
+                    1091,
+                    16,
+                    1,
+                    format!("Cannot use the DATEFIRST value {df}; must be between 1 and 7."),
+                ));
+            }
+            self.datefirst = df;
+        } else if opt.option.eq_ignore_ascii_case("DATEFORMAT") {
+            let resolved = if let Some(var_name) = opt.value.strip_prefix('@') {
+                self.vars
+                    .get(&var_name.to_ascii_lowercase())
+                    .filter(|(_, v)| !v.is_null())
+                    .map(|(_, v)| v.to_display_string())
+                    .unwrap_or_default()
+            } else {
+                opt.value.clone()
+            }
+            .trim()
+            .to_ascii_lowercase();
+            if !matches!(
+                resolved.as_str(),
+                "mdy" | "dmy" | "ymd" | "ydm" | "myd" | "dym"
+            ) {
+                return Err(SqlError::new(
+                    2931,
+                    16,
+                    1,
+                    format!("The dateformat value '{resolved}' is invalid."),
+                ));
+            }
+            self.dateformat = resolved;
+        } else if opt.option.eq_ignore_ascii_case("CONTEXT_INFO") {
+            let bytes = if let Some(expr) = &opt.value_expr {
+                let v = self.eval_expr_typed(expr, Some(&SqlType::VarBinary(Some(128))))?;
+                match v {
+                    SqlValue::Null => None,
+                    SqlValue::Binary(b) => Some(b.into_iter().take(128).collect()),
+                    other => {
+                        let b = other.to_display_string().into_bytes();
+                        Some(b.into_iter().take(128).collect())
+                    }
+                }
+            } else {
+                None
+            };
+            self.context_info = bytes;
+        } else if opt.option.eq_ignore_ascii_case("STATISTICS IO") {
+            self.stats_io = on;
+        } else if opt.option.eq_ignore_ascii_case("STATISTICS TIME") {
+            self.stats_time = on;
+        } else if opt.option.eq_ignore_ascii_case("SHOWPLAN_TEXT") {
+            self.showplan_text = on;
+        } else if opt.option.eq_ignore_ascii_case("SHOWPLAN_XML") {
+            self.showplan_xml = on;
+        } else if opt.option.eq_ignore_ascii_case("SHOWPLAN_ALL") {
+            self.showplan_all = on;
+        } else if opt.option.eq_ignore_ascii_case("TEXTSIZE") {
+            let n = if let Some(expr) = &opt.value_expr {
+                let v = self.eval_expr_typed(expr, Some(&SqlType::BigInt))?;
+                sql_value_as_i64(&v).unwrap_or(-1)
+            } else {
+                opt.value.trim().parse::<i64>().unwrap_or(-1)
+            };
+            self.textsize = if n <= 0 { 2_147_483_647 } else { n.min(2_147_483_647) };
+            self.sync_runtime_set_options();
+        } else if opt.option.eq_ignore_ascii_case("IDENTITY_INSERT") {
+            let Some(ref tbl_name) = opt.target_table else {
+                return Err(SqlError::syntax("SET IDENTITY_INSERT requires a table name.", 1));
+            };
+            let tm = self.resolve_user_table(tbl_name).map_err(|_| {
+                SqlError::new(
+                    1088,
+                    16,
+                    7,
+                    format!(
+                        "Cannot find the object \"{}\" because it does not exist or you do not have permissions.",
+                        tbl_name.display()
+                    ),
+                )
+            })?;
+            if !tm.columns.iter().any(|c| c.is_identity) {
+                return Err(SqlError::new(
+                    8106,
+                    16,
+                    1,
+                    format!(
+                        "Table '{}' does not have the identity property. Cannot perform SET operation.",
+                        tm.table_name
+                    ),
+                ));
+            }
+            let canon_key = format!(
+                "{}.{}.{}",
+                self.current_db_lower,
+                tm.schema_name.to_ascii_lowercase(),
+                tm.table_name.to_ascii_lowercase()
+            );
+            if on {
+                if let Some(ref existing) = self.identity_insert_table
+                    && existing != &canon_key
+                {
+                    return Err(SqlError::new(
+                        8107,
+                        16,
+                        1,
+                        format!(
+                            "IDENTITY_INSERT is already ON for table '{existing}'. Cannot perform SET operation for table '{canon_key}'."
+                        ),
+                    ));
+                }
+                self.identity_insert_table = Some(canon_key);
+            } else if self.identity_insert_table.as_deref() == Some(canon_key.as_str()) {
+                self.identity_insert_table = None;
+            }
+        } else if opt.option.eq_ignore_ascii_case("MAX_CONNECTIONS") {
+            return Err(SqlError::new(
+                195,
+                15,
+                1,
+                "'MAX_CONNECTIONS' is not a recognized SET option.",
+            ));
+        } else if opt.option.eq_ignore_ascii_case("DEADLOCK_PRIORITY") {
+            let prio: i8 = if let Some(expr) = &opt.value_expr {
+                match expr {
+                    Expr::Ident(s) => match s.to_ascii_uppercase().as_str() {
+                        "LOW" => -5,
+                        "NORMAL" => 0,
+                        "HIGH" => 5,
+                        _ => {
+                            return Err(SqlError::new(
+                                1018,
+                                15,
+                                1,
+                                format!("Incorrect syntax near '{s}'."),
+                            ));
+                        }
+                    },
+                    _ => {
+                        let v = self.eval_expr_typed(expr, Some(&SqlType::SqlVariant))?;
+                        match v {
+                            SqlValue::String(s) => match s.trim().to_ascii_uppercase().as_str() {
+                                "LOW" => -5,
+                                "NORMAL" => 0,
+                                "HIGH" => 5,
+                                other => {
+                                    return Err(SqlError::new(
+                                        1018,
+                                        15,
+                                        1,
+                                        format!("The value '{other}' is not valid for SET DEADLOCK_PRIORITY."),
+                                    ));
+                                }
+                            },
+                            other => {
+                                let n = sql_value_as_i64(&other).ok_or_else(|| {
+                                    SqlError::new(1018, 15, 1, "Invalid DEADLOCK_PRIORITY value.")
+                                })?;
+                                if !(-10..=10).contains(&n) {
+                                    return Err(SqlError::new(
+                                        1018,
+                                        15,
+                                        1,
+                                        "DEADLOCK_PRIORITY integer value must be between -10 and 10.",
+                                    ));
+                                }
+                                n as i8
+                            }
+                        }
+                    }
+                }
+            } else {
+                match opt.value.trim().to_ascii_uppercase().as_str() {
+                    "LOW" => -5,
+                    "NORMAL" => 0,
+                    "HIGH" => 5,
+                    s => {
+                        let n = s.parse::<i64>().map_err(|_| {
+                            SqlError::new(1018, 15, 1, "Invalid DEADLOCK_PRIORITY value.")
+                        })?;
+                        if !(-10..=10).contains(&n) {
+                            return Err(SqlError::new(
+                                1018,
+                                15,
+                                1,
+                                "DEADLOCK_PRIORITY integer value must be between -10 and 10.",
+                            ));
+                        }
+                        n as i8
+                    }
+                }
+            };
+            self.deadlock_priority = prio;
+            self.instance
+                .lock_manager
+                .set_session_priority(self.session_id, prio);
+        } else if opt.option.eq_ignore_ascii_case("TRANSACTION ISOLATION LEVEL") {
+            if let Some(lvl) = IsolationLevel::parse_tsql(&opt.value) {
+                self.isolation_level = lvl;
+            }
+        } else if opt.option.eq_ignore_ascii_case("LOCK_TIMEOUT") {
+            let ms = if let Some(expr) = &opt.value_expr {
+                let v = self.eval_expr_typed(expr, Some(&SqlType::Int))?;
+                sql_value_as_i64(&v).unwrap_or(-1)
+            } else {
+                opt.value.trim().parse::<i64>().unwrap_or(-1)
+            };
+            self.lock_timeout_ms = ms;
+        } else if opt.option.eq_ignore_ascii_case("LANGUAGE") {
+            let resolved = if let Some(var_name) = opt.value.strip_prefix('@') {
+                self.vars
+                    .get(&var_name.to_ascii_lowercase())
+                    .filter(|(_, v)| !v.is_null())
+                    .map(|(_, v)| v.to_display_string())
+                    .unwrap_or_default()
+            } else {
+                opt.value.clone()
+            };
+            if !resolved.trim().is_empty() {
+                self.language = resolved;
+            }
+        }
+        self.sync_runtime_set_options();
+        Ok(FlowSignal::None)
+    }
 
 }

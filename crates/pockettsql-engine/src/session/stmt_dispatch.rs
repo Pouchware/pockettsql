@@ -1,3 +1,4 @@
+use pockettsql_parser::CreateTriggerStmt;
 use super::dml_triggers::is_fk_drop_error;
 use super::format_mstvf::*;
 use super::helpers::*;
@@ -285,161 +286,7 @@ impl Session {
                 Ok(FlowSignal::None)
             }
             Stmt::NoOp => Ok(FlowSignal::None),
-            Stmt::Select(sel) => {
-                self.check_select_permissions(sel)?;
-                self.check_select_disabled_clustered_indexes(sel)?;
-                self.maybe_sync_dynamic_sys_views(sel)?;
-                if let SetExpr::Query(q) = &sel.body
-                    && let Some(dest) = &q.into
-                {
-                    self.exec_select_into(sel, dest, outputs)?;
-                    return Ok(FlowSignal::None);
-                }
-                let (sel_rewritten, mstvf_temps) = self.materialize_mstvfs_in_select(sel)?;
-                let eff_sel = sel_rewritten.as_ref().unwrap_or(sel);
-                self.acquire_select_logical_locks(eff_sel)?;
-
-                let planner_cfg = pockettsql_planner::PlannerConfig {
-                    parallel_db_path: self.instance.parallel_read_db_path(&self.current_db()),
-                    maxdop: eff_sel.query_hints.maxdop.unwrap_or(0) as usize,
-                    trancount: self.trancount,
-                    force_for_showplan: false,
-                    work_mem_bytes: self.metrics.work_mem_bytes.load(Ordering::Relaxed),
-                };
-
-                if !self.fmtonly
-                    && (self.showplan_text || self.showplan_xml || self.showplan_all)
-                    && let Some(plan) = pockettsql_planner::explain_select_plan(
-                        eff_sel,
-                        &self.conn,
-                        self,
-                        planner_cfg.clone(),
-                    )
-                {
-                    self.drop_mstvf_temps(&mstvf_temps);
-                    return self.emit_planner_showplan(eff_sel, &plan, outputs);
-                }
-
-                let mut rs_opt = if !self.fmtonly
-                    && self.tx_staged_ops.is_empty()
-                    && !self.has_nondefault_planner_set_options()
-                {
-                    match pockettsql_planner::try_plan_and_execute(
-                        eff_sel,
-                        &self.conn,
-                        self,
-                        planner_cfg,
-                    ) {
-                        Ok(opt) => opt,
-                        Err(e) => {
-                            self.drop_mstvf_temps(&mstvf_temps);
-                            return Err(e);
-                        }
-                    }
-                } else {
-                    None
-                };
-
-                let (mut rs, bound_json_flags) = if let Some(planned_rs) = rs_opt.take() {
-                    self.drop_mstvf_temps(&mstvf_temps);
-                    (planned_rs, None)
-                } else {
-                    let rw_sel = pockettsql_planner::rewrite_select(eff_sel);
-                    let exec_sel = rw_sel.as_ref().unwrap_or(eff_sel);
-                    let bound = bind_select(exec_sel, &self.conn, self);
-                    let bound = match bound {
-                        Ok(b) => b,
-                        Err(e) => {
-                            self.drop_mstvf_temps(&mstvf_temps);
-                            return Err(e);
-                        }
-                    };
-                    if self.fmtonly {
-                        self.drop_mstvf_temps(&mstvf_temps);
-                        outputs.push(ExecOutput::ResultSet(ResultSet {
-                            columns: bound.columns,
-                            rows: Vec::new(),
-                        }));
-                        self.rowcount = 0;
-                        return Ok(FlowSignal::None);
-                    }
-                    if self.showplan_text || self.showplan_xml || self.showplan_all {
-                        self.drop_mstvf_temps(&mstvf_temps);
-                        return self.emit_showplan(&bound.sql, outputs);
-                    }
-                    let b_json_flags = bound.col_is_raw_json.clone();
-                    let rs_res = self.run_bound_query(&bound);
-                    self.drop_mstvf_temps(&mstvf_temps);
-                    (rs_res?, Some(b_json_flags))
-                };
-                let count = rs.rows.len() as u64;
-                if let Some(fj) = &sel.for_json {
-                    let fallback_flags;
-                    let json_flags = match bound_json_flags.as_deref() {
-                        Some(flags) => flags,
-                        None => {
-                            fallback_flags = pockettsql_binder::binder::select_json_col_flags(sel);
-                            &fallback_flags
-                        }
-                    };
-                    let json_str = format_resultset_as_json(&rs, fj, json_flags)?;
-                    rs = ResultSet {
-                        columns: vec![ColumnMeta::new(
-                            "JSON_F52E2B61-18A1-11d1-B105-00805F49916B",
-                            SqlType::NVarChar(None),
-                            true,
-                            false,
-                        )],
-                        rows: vec![vec![SqlValue::String(json_str)]],
-                    };
-                    self.rowcount = 1;
-                } else if let Some(fx) = &sel.for_xml {
-                    let xml_str = format_resultset_as_xml_for_select(sel, &rs, fx);
-                    rs = ResultSet {
-                        columns: vec![ColumnMeta::new(
-                            "XML_F52E2B61-18A1-11d1-B105-00805F49916B",
-                            SqlType::Xml,
-                            true,
-                            false,
-                        )],
-                        rows: vec![vec![SqlValue::String(xml_str)]],
-                    };
-                    self.rowcount = 1;
-                } else {
-                    if self.textsize < 2_147_483_647 {
-                        let limit = self.textsize.max(0) as usize;
-                        for row in &mut rs.rows {
-                            for cell in row.iter_mut() {
-                                match cell {
-                                    SqlValue::String(s) if s.len() > limit => {
-                                        let mut end = limit;
-                                        while end > 0 && !s.is_char_boundary(end) {
-                                            end -= 1;
-                                        }
-                                        s.truncate(end);
-                                    }
-                                    SqlValue::Binary(b) if b.len() > limit => {
-                                        b.truncate(limit);
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                    }
-                    self.rowcount = count as i32;
-                }
-                outputs.push(ExecOutput::ResultSet(rs));
-                if self.stats_io {
-                    self.emit_stats_io(first_select_table_name(eff_sel), count, outputs);
-                }
-                if !self.nocount {
-                    outputs.push(ExecOutput::RowCount {
-                        count: self.rowcount as u64,
-                        is_select: true,
-                    });
-                }
-                Ok(FlowSignal::None)
-            }
+            Stmt::Select(sel) => self.exec_select_stmt(sel, outputs),
             Stmt::Insert(ins) => {
                 if self.showplan_text || self.showplan_xml || self.showplan_all {
                     let bound = bind_insert(ins, &self.conn, self)?;
@@ -508,82 +355,7 @@ impl Session {
                 });
                 Ok(FlowSignal::None)
             }
-            Stmt::Update(upd) => {
-                if self.showplan_text || self.showplan_xml || self.showplan_all {
-                    let bound = bind_update(upd, &self.conn, self)?;
-                    return self.emit_showplan(&bound.sql, outputs);
-                }
-                let mut target_oid = None;
-                let mut target_meta_opt = None;
-                if !is_temp_or_var_obj(&upd.target) {
-                    let s = upd.target.schema_name().unwrap_or("dbo");
-                    if let Some(tm) = self.find_table_cached(s, upd.target.table_name())? {
-                        self.check_table_clustered_index_enabled(tm.object_id, &upd.target.display())?;
-                        target_oid = Some(tm.object_id);
-                        let db_now = self.current_db();
-                        if !self.is_current_principal_sysadmin() {
-                            crate::security::check_object_permission_with_chain(
-                                &self.conn,
-                                &db_now,
-                                self.current_user_name(),
-                                tm.object_id,
-                                "UPDATE",
-                                self.ownership_chain_schema.as_deref(),
-                            )?;
-                        }
-                        target_meta_opt = Some(tm);
-                    }
-                }
-                let mut pending_var_vals: Option<Vec<(String, SqlType, SqlValue)>> = None;
-                if upd.assignments.is_empty()
-                    && upd.xml_modifies.is_empty()
-                    && !upd.var_assignments.is_empty()
-                {
-                    let (matched_rows, vals) = self.eval_update_var_assignments(upd)?;
-                    self.rowcount = matched_rows as i32;
-                    if matched_rows > 0 {
-                        for (key, ty, val) in vals {
-                            let coerced = coerce_value(val.clone(), &ty).unwrap_or(val);
-                            self.vars.insert(key, (ty, coerced));
-                        }
-                    }
-                    if !self.nocount {
-                        outputs.push(ExecOutput::RowCount {
-                            count: matched_rows as u64,
-                            is_select: false,
-                        });
-                    }
-                    if self.stats_io {
-                        self.emit_stats_io(upd.target.table_name(), matched_rows as u64, outputs);
-                    }
-                    return Ok(FlowSignal::None);
-                }
-                if !upd.var_assignments.is_empty() {
-                    pending_var_vals = Some(self.eval_update_var_assignments(upd)?.1);
-                }
-                let prev_verb = self.current_dml_verb;
-                let prev_oid = self.current_dml_target_oid;
-                self.current_dml_verb = "UPDATE";
-                self.current_dml_target_oid = target_oid;
-                let ck_guard = self.begin_constraint_guard(target_oid, false)?;
-                let mut res = self.exec_update_with_triggers(upd, outputs);
-                res = self.finish_constraint_guard(target_meta_opt.as_ref(), ck_guard, res);
-                self.current_dml_verb = prev_verb;
-                self.current_dml_target_oid = prev_oid;
-                res?;
-                if self.rowcount > 0
-                    && let Some(vals) = pending_var_vals
-                {
-                    for (key, ty, val) in vals {
-                        let coerced = coerce_value(val.clone(), &ty).unwrap_or(val);
-                        self.vars.insert(key, (ty, coerced));
-                    }
-                }
-                if self.stats_io {
-                    self.emit_stats_io(upd.target.table_name(), self.rowcount.max(0) as u64, outputs);
-                }
-                Ok(FlowSignal::None)
-            }
+            Stmt::Update(upd) => self.exec_update_stmt(upd, outputs),
             Stmt::Delete(del) => {
                 if self.showplan_text || self.showplan_xml || self.showplan_all {
                     let bound = bind_delete(del, &self.conn, self)?;
@@ -1198,136 +970,7 @@ impl Session {
                 });
                 Ok(FlowSignal::None)
             }
-            Stmt::CreateTrigger(ct) => {
-                let schema = ct.name.schema_name().unwrap_or("dbo");
-                match &ct.scope {
-                    TriggerScope::Database => {
-                        self.run_with_ddl_trigger(
-                            "CREATE_TRIGGER",
-                            schema,
-                            ct.name.table_name(),
-                            "TRIGGER",
-                            &ct.raw_sql,
-                            outputs,
-                            |s| {
-                                upsert_trigger_with_scope(
-                                    &s.conn,
-                                    schema,
-                                    ct.name.table_name(),
-                                    0,
-                                    0,
-                                    &ct.ddl_events,
-                                    false,
-                                    false,
-                                    false,
-                                    false,
-                                    &ct.raw_sql,
-                                    ct.or_alter,
-                                )?;
-                                Ok(())
-                            },
-                        )?;
-                    }
-                    TriggerScope::AllServer => {
-                        let cur_db = self.current_db();
-                        if cur_db.eq_ignore_ascii_case("master") {
-                            upsert_trigger_with_scope(
-                                &self.conn,
-                                "dbo",
-                                ct.name.table_name(),
-                                0,
-                                100,
-                                &ct.ddl_events,
-                                false,
-                                false,
-                                false,
-                                false,
-                                &ct.raw_sql,
-                                ct.or_alter,
-                            )?;
-                        } else {
-                            let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(
-                                "master",
-                                &self.runtime.read().login_name,
-                            )));
-                            let (_, mconn) =
-                                self.instance.open_database_connection("master", rt)?;
-                            upsert_trigger_with_scope(
-                                &mconn,
-                                "dbo",
-                                ct.name.table_name(),
-                                0,
-                                100,
-                                &ct.ddl_events,
-                                false,
-                                false,
-                                false,
-                                false,
-                                &ct.raw_sql,
-                                ct.or_alter,
-                            )?;
-                        }
-                    }
-                    TriggerScope::Table(_) => {
-                        let parent_oid = match self.resolve_user_table(&ct.table) {
-                            Ok(tm) => tm.object_id,
-                            Err(e) => {
-                                if ct.is_instead_of {
-                                    let vschema = ct.table.schema_name().unwrap_or("dbo");
-                                    let vtbl = ct.table.table_name();
-                                    let vm = find_module(&self.conn, vschema, vtbl, Some("V"))?
-                                        .or_else(|| {
-                                            if ct.table.schema_name().is_none() {
-                                                find_module(&self.conn, "dbo", vtbl, Some("V"))
-                                                    .ok()
-                                                    .flatten()
-                                            } else {
-                                                None
-                                            }
-                                        })
-                                        .ok_or(e)?;
-                                    vm.object_id
-                                } else {
-                                    return Err(e);
-                                }
-                            }
-                        };
-                        let on_ins = ct.events.contains(&TriggerEvent::Insert);
-                        let on_upd = ct.events.contains(&TriggerEvent::Update);
-                        let on_del = ct.events.contains(&TriggerEvent::Delete);
-                        self.run_with_ddl_trigger(
-                            "CREATE_TRIGGER",
-                            schema,
-                            ct.name.table_name(),
-                            "TRIGGER",
-                            &ct.raw_sql,
-                            outputs,
-                            |s| {
-                                upsert_trigger_with_scope(
-                                    &s.conn,
-                                    schema,
-                                    ct.name.table_name(),
-                                    parent_oid,
-                                    1,
-                                    &[],
-                                    on_ins,
-                                    on_upd,
-                                    on_del,
-                                    ct.is_instead_of,
-                                    &ct.raw_sql,
-                                    ct.or_alter,
-                                )?;
-                                Ok(())
-                            },
-                        )?;
-                    }
-                }
-                outputs.push(ExecOutput::RowCount {
-                    count: 0,
-                    is_select: false,
-                });
-                Ok(FlowSignal::None)
-            }
+            Stmt::CreateTrigger(ct) => self.exec_create_trigger_stmt(ct, outputs),
             Stmt::DropTrigger {
                 name,
                 if_exists,
@@ -2069,4 +1712,369 @@ impl Session {
             _ => self.exec_stmt_secondary(stmt, outputs),
         }
     }
+
+    fn exec_select_stmt(&mut self, sel: &SelectStmt, outputs: &mut Vec<ExecOutput>) -> Result<FlowSignal, SqlError> {
+        self.check_select_permissions(sel)?;
+        self.check_select_disabled_clustered_indexes(sel)?;
+        self.maybe_sync_dynamic_sys_views(sel)?;
+        if let SetExpr::Query(q) = &sel.body
+            && let Some(dest) = &q.into
+        {
+            self.exec_select_into(sel, dest, outputs)?;
+            return Ok(FlowSignal::None);
+        }
+        let (sel_rewritten, mstvf_temps) = self.materialize_mstvfs_in_select(sel)?;
+        let eff_sel = sel_rewritten.as_ref().unwrap_or(sel);
+        self.acquire_select_logical_locks(eff_sel)?;
+
+        let planner_cfg = pockettsql_planner::PlannerConfig {
+            parallel_db_path: self.instance.parallel_read_db_path(&self.current_db()),
+            maxdop: eff_sel.query_hints.maxdop.unwrap_or(0) as usize,
+            trancount: self.trancount,
+            force_for_showplan: false,
+            work_mem_bytes: self.metrics.work_mem_bytes.load(Ordering::Relaxed),
+        };
+
+        if !self.fmtonly
+            && (self.showplan_text || self.showplan_xml || self.showplan_all)
+            && let Some(plan) = pockettsql_planner::explain_select_plan(
+                eff_sel,
+                &self.conn,
+                self,
+                planner_cfg.clone(),
+            )
+        {
+            self.drop_mstvf_temps(&mstvf_temps);
+            return self.emit_planner_showplan(eff_sel, &plan, outputs);
+        }
+
+        let mut rs_opt = if !self.fmtonly
+            && self.tx_staged_ops.is_empty()
+            && !self.has_nondefault_planner_set_options()
+        {
+            match pockettsql_planner::try_plan_and_execute(
+                eff_sel,
+                &self.conn,
+                self,
+                planner_cfg,
+            ) {
+                Ok(opt) => opt,
+                Err(e) => {
+                    self.drop_mstvf_temps(&mstvf_temps);
+                    return Err(e);
+                }
+            }
+        } else {
+            None
+        };
+
+        let (mut rs, bound_json_flags) = if let Some(planned_rs) = rs_opt.take() {
+            self.drop_mstvf_temps(&mstvf_temps);
+            (planned_rs, None)
+        } else {
+            let rw_sel = pockettsql_planner::rewrite_select(eff_sel);
+            let exec_sel = rw_sel.as_ref().unwrap_or(eff_sel);
+            let bound = bind_select(exec_sel, &self.conn, self);
+            let bound = match bound {
+                Ok(b) => b,
+                Err(e) => {
+                    self.drop_mstvf_temps(&mstvf_temps);
+                    return Err(e);
+                }
+            };
+            if self.fmtonly {
+                self.drop_mstvf_temps(&mstvf_temps);
+                outputs.push(ExecOutput::ResultSet(ResultSet {
+                    columns: bound.columns,
+                    rows: Vec::new(),
+                }));
+                self.rowcount = 0;
+                return Ok(FlowSignal::None);
+            }
+            if self.showplan_text || self.showplan_xml || self.showplan_all {
+                self.drop_mstvf_temps(&mstvf_temps);
+                return self.emit_showplan(&bound.sql, outputs);
+            }
+            let b_json_flags = bound.col_is_raw_json.clone();
+            let rs_res = self.run_bound_query(&bound);
+            self.drop_mstvf_temps(&mstvf_temps);
+            (rs_res?, Some(b_json_flags))
+        };
+        let count = rs.rows.len() as u64;
+        if let Some(fj) = &sel.for_json {
+            let fallback_flags;
+            let json_flags = match bound_json_flags.as_deref() {
+                Some(flags) => flags,
+                None => {
+                    fallback_flags = pockettsql_binder::binder::select_json_col_flags(sel);
+                    &fallback_flags
+                }
+            };
+            let json_str = format_resultset_as_json(&rs, fj, json_flags)?;
+            rs = ResultSet {
+                columns: vec![ColumnMeta::new(
+                    "JSON_F52E2B61-18A1-11d1-B105-00805F49916B",
+                    SqlType::NVarChar(None),
+                    true,
+                    false,
+                )],
+                rows: vec![vec![SqlValue::String(json_str)]],
+            };
+            self.rowcount = 1;
+        } else if let Some(fx) = &sel.for_xml {
+            let xml_str = format_resultset_as_xml_for_select(sel, &rs, fx);
+            rs = ResultSet {
+                columns: vec![ColumnMeta::new(
+                    "XML_F52E2B61-18A1-11d1-B105-00805F49916B",
+                    SqlType::Xml,
+                    true,
+                    false,
+                )],
+                rows: vec![vec![SqlValue::String(xml_str)]],
+            };
+            self.rowcount = 1;
+        } else {
+            if self.textsize < 2_147_483_647 {
+                let limit = self.textsize.max(0) as usize;
+                for row in &mut rs.rows {
+                    for cell in row.iter_mut() {
+                        match cell {
+                            SqlValue::String(s) if s.len() > limit => {
+                                let mut end = limit;
+                                while end > 0 && !s.is_char_boundary(end) {
+                                    end -= 1;
+                                }
+                                s.truncate(end);
+                            }
+                            SqlValue::Binary(b) if b.len() > limit => {
+                                b.truncate(limit);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            self.rowcount = count as i32;
+        }
+        outputs.push(ExecOutput::ResultSet(rs));
+        if self.stats_io {
+            self.emit_stats_io(first_select_table_name(eff_sel), count, outputs);
+        }
+        if !self.nocount {
+            outputs.push(ExecOutput::RowCount {
+                count: self.rowcount as u64,
+                is_select: true,
+            });
+        }
+        Ok(FlowSignal::None)
+    }
+
+    fn exec_update_stmt(&mut self, upd: &UpdateStmt, outputs: &mut Vec<ExecOutput>) -> Result<FlowSignal, SqlError> {
+        if self.showplan_text || self.showplan_xml || self.showplan_all {
+            let bound = bind_update(upd, &self.conn, self)?;
+            return self.emit_showplan(&bound.sql, outputs);
+        }
+        let mut target_oid = None;
+        let mut target_meta_opt = None;
+        if !is_temp_or_var_obj(&upd.target) {
+            let s = upd.target.schema_name().unwrap_or("dbo");
+            if let Some(tm) = self.find_table_cached(s, upd.target.table_name())? {
+                self.check_table_clustered_index_enabled(tm.object_id, &upd.target.display())?;
+                target_oid = Some(tm.object_id);
+                let db_now = self.current_db();
+                if !self.is_current_principal_sysadmin() {
+                    crate::security::check_object_permission_with_chain(
+                        &self.conn,
+                        &db_now,
+                        self.current_user_name(),
+                        tm.object_id,
+                        "UPDATE",
+                        self.ownership_chain_schema.as_deref(),
+                    )?;
+                }
+                target_meta_opt = Some(tm);
+            }
+        }
+        let mut pending_var_vals: Option<Vec<(String, SqlType, SqlValue)>> = None;
+        if upd.assignments.is_empty()
+            && upd.xml_modifies.is_empty()
+            && !upd.var_assignments.is_empty()
+        {
+            let (matched_rows, vals) = self.eval_update_var_assignments(upd)?;
+            self.rowcount = matched_rows as i32;
+            if matched_rows > 0 {
+                for (key, ty, val) in vals {
+                    let coerced = coerce_value(val.clone(), &ty).unwrap_or(val);
+                    self.vars.insert(key, (ty, coerced));
+                }
+            }
+            if !self.nocount {
+                outputs.push(ExecOutput::RowCount {
+                    count: matched_rows as u64,
+                    is_select: false,
+                });
+            }
+            if self.stats_io {
+                self.emit_stats_io(upd.target.table_name(), matched_rows as u64, outputs);
+            }
+            return Ok(FlowSignal::None);
+        }
+        if !upd.var_assignments.is_empty() {
+            pending_var_vals = Some(self.eval_update_var_assignments(upd)?.1);
+        }
+        let prev_verb = self.current_dml_verb;
+        let prev_oid = self.current_dml_target_oid;
+        self.current_dml_verb = "UPDATE";
+        self.current_dml_target_oid = target_oid;
+        let ck_guard = self.begin_constraint_guard(target_oid, false)?;
+        let mut res = self.exec_update_with_triggers(upd, outputs);
+        res = self.finish_constraint_guard(target_meta_opt.as_ref(), ck_guard, res);
+        self.current_dml_verb = prev_verb;
+        self.current_dml_target_oid = prev_oid;
+        res?;
+        if self.rowcount > 0
+            && let Some(vals) = pending_var_vals
+        {
+            for (key, ty, val) in vals {
+                let coerced = coerce_value(val.clone(), &ty).unwrap_or(val);
+                self.vars.insert(key, (ty, coerced));
+            }
+        }
+        if self.stats_io {
+            self.emit_stats_io(upd.target.table_name(), self.rowcount.max(0) as u64, outputs);
+        }
+        Ok(FlowSignal::None)
+    }
+
+    fn exec_create_trigger_stmt(&mut self, ct: &CreateTriggerStmt, outputs: &mut Vec<ExecOutput>) -> Result<FlowSignal, SqlError> {
+        let schema = ct.name.schema_name().unwrap_or("dbo");
+        match &ct.scope {
+            TriggerScope::Database => {
+                self.run_with_ddl_trigger(
+                    "CREATE_TRIGGER",
+                    schema,
+                    ct.name.table_name(),
+                    "TRIGGER",
+                    &ct.raw_sql,
+                    outputs,
+                    |s| {
+                        upsert_trigger_with_scope(
+                            &s.conn,
+                            schema,
+                            ct.name.table_name(),
+                            0,
+                            0,
+                            &ct.ddl_events,
+                            false,
+                            false,
+                            false,
+                            false,
+                            &ct.raw_sql,
+                            ct.or_alter,
+                        )?;
+                        Ok(())
+                    },
+                )?;
+            }
+            TriggerScope::AllServer => {
+                let cur_db = self.current_db();
+                if cur_db.eq_ignore_ascii_case("master") {
+                    upsert_trigger_with_scope(
+                        &self.conn,
+                        "dbo",
+                        ct.name.table_name(),
+                        0,
+                        100,
+                        &ct.ddl_events,
+                        false,
+                        false,
+                        false,
+                        false,
+                        &ct.raw_sql,
+                        ct.or_alter,
+                    )?;
+                } else {
+                    let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(
+                        "master",
+                        &self.runtime.read().login_name,
+                    )));
+                    let (_, mconn) =
+                        self.instance.open_database_connection("master", rt)?;
+                    upsert_trigger_with_scope(
+                        &mconn,
+                        "dbo",
+                        ct.name.table_name(),
+                        0,
+                        100,
+                        &ct.ddl_events,
+                        false,
+                        false,
+                        false,
+                        false,
+                        &ct.raw_sql,
+                        ct.or_alter,
+                    )?;
+                }
+            }
+            TriggerScope::Table(_) => {
+                let parent_oid = match self.resolve_user_table(&ct.table) {
+                    Ok(tm) => tm.object_id,
+                    Err(e) => {
+                        if ct.is_instead_of {
+                            let vschema = ct.table.schema_name().unwrap_or("dbo");
+                            let vtbl = ct.table.table_name();
+                            let vm = find_module(&self.conn, vschema, vtbl, Some("V"))?
+                                .or_else(|| {
+                                    if ct.table.schema_name().is_none() {
+                                        find_module(&self.conn, "dbo", vtbl, Some("V"))
+                                            .ok()
+                                            .flatten()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .ok_or(e)?;
+                            vm.object_id
+                        } else {
+                            return Err(e);
+                        }
+                    }
+                };
+                let on_ins = ct.events.contains(&TriggerEvent::Insert);
+                let on_upd = ct.events.contains(&TriggerEvent::Update);
+                let on_del = ct.events.contains(&TriggerEvent::Delete);
+                self.run_with_ddl_trigger(
+                    "CREATE_TRIGGER",
+                    schema,
+                    ct.name.table_name(),
+                    "TRIGGER",
+                    &ct.raw_sql,
+                    outputs,
+                    |s| {
+                        upsert_trigger_with_scope(
+                            &s.conn,
+                            schema,
+                            ct.name.table_name(),
+                            parent_oid,
+                            1,
+                            &[],
+                            on_ins,
+                            on_upd,
+                            on_del,
+                            ct.is_instead_of,
+                            &ct.raw_sql,
+                            ct.or_alter,
+                        )?;
+                        Ok(())
+                    },
+                )?;
+            }
+        }
+        outputs.push(ExecOutput::RowCount {
+            count: 0,
+            is_select: false,
+        });
+        Ok(FlowSignal::None)
+    }
+
 }

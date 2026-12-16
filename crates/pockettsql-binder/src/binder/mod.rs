@@ -1,0 +1,496 @@
+use std::collections::{HashMap, HashSet};
+
+use pockettsql_catalog::{
+    ColumnCatalogMeta, ModuleMeta, SecurityPolicyMeta, TableMeta, TemporalMeta, ensure_schema,
+    find_active_rls_policies, find_fulltext_index, find_module, find_synonym, find_table,
+    physical_table_name, resolve_system_view,
+};
+use pockettsql_parser::{
+    BinaryOp, CreateViewStmt, Cte, DeleteStmt, Expr, ForJsonSpec, ForXmlMode, ForXmlSpec,
+    FunctionArg, FunctionKind, InsertSource, InsertStmt, JoinType, ObjectName, OrderByExpr,
+    OutputClause, QuerySpec, SelectItem, SelectStmt, SetExpr, SetOp, Stmt, TableFactor, TableRef,
+    TopClause, UpdateStmt,
+};
+use crate::lower::sqlite_table_ref;
+use pockettsql_types::{ColumnCryptoMeta, ColumnMeta, SqlError, SqlType, SqlValue};
+use rusqlite::Connection;
+
+use crate::expr::{lower_correlated_subquery, lower_expr, normalize_literal_for_column};
+use crate::lower::sqlite_ident;
+use crate::subst::subst_select;
+
+
+mod describe;
+mod dml;
+mod from;
+mod select;
+
+pub use describe::{describe_undeclared_parameters, describe_undeclared_parameters_with_conn, infer_param_type_from_expr};
+pub use dml::{bind_delete, bind_insert, bind_insert_with_identity, bind_update};
+pub use select::{
+    bind_select, expr_is_raw_json, expr_is_raw_json_in_ctx, lower_select_with_ctx, select_json_col_flags,
+};
+pub(crate) use select::{
+    exprs_match_group, lower_for_json_scalar, lower_for_xml_scalar,
+};
+
+pub trait SessionVarsView {
+    fn get_var(&self, name: &str) -> Option<(SqlType, SqlValue)>;
+    fn get_sys_var(&self, name: &str) -> Option<(SqlType, SqlValue)>;
+    fn last_identity(&self) -> Option<i64>;
+    fn last_catch_error(&self) -> Option<&SqlError>;
+    fn find_temp_table(&self, _name: &str) -> Option<TableMeta> {
+        None
+    }
+    fn resolve_external_table(&self, _db: &str, _schema: &str, _table: &str) -> Option<(String, TableMeta)> {
+        None
+    }
+    fn attach_external_db(&self, _db: &str) -> Option<String> {
+        None
+    }
+    fn get_xml_doc(&self, _handle: i32) -> Option<String> {
+        None
+    }
+    fn current_user(&self) -> &str {
+        "dbo"
+    }
+    fn has_unmask(&self) -> bool {
+        true
+    }
+    fn compat_level(&self) -> i32 {
+        160
+    }
+    fn ansi_nulls(&self) -> bool {
+        true
+    }
+    fn concat_null_yields_null(&self) -> bool {
+        true
+    }
+    fn quoted_identifier(&self) -> bool {
+        true
+    }
+    fn arithabort(&self) -> bool {
+        true
+    }
+    fn arithignore(&self) -> bool {
+        false
+    }
+    fn ansi_warnings(&self) -> bool {
+        true
+    }
+    fn datefirst(&self) -> i32 {
+        7
+    }
+    fn dateformat(&self) -> &str {
+        "mdy"
+    }
+    fn rowcount_limit(&self) -> i64 {
+        0
+    }
+    fn last_catch_procedure(&self) -> Option<&str> {
+        None
+    }
+    fn trigger_nestlevel(&self, _obj_id: Option<i64>, _kind: Option<&str>) -> i32 {
+        0
+    }
+    fn current_database(&self) -> String {
+        "master".to_string()
+    }
+    fn cached_database_id(&self) -> Option<u32> {
+        None
+    }
+    fn cached_find_synonym(&self, _schema: &str, _name: &str) -> Option<Option<String>> {
+        None
+    }
+    fn cached_find_table(&self, _schema: &str, _name: &str) -> Option<Option<TableMeta>> {
+        None
+    }
+    fn cached_find_module(
+        &self,
+        _schema: &str,
+        _name: &str,
+        _obj_type: Option<&str>,
+    ) -> Option<Option<ModuleMeta>> {
+        None
+    }
+    fn cached_rls_policies(&self, _object_id: i64) -> Option<Vec<SecurityPolicyMeta>> {
+        None
+    }
+    fn cached_table_crypto_map(&self, _object_id: i64) -> Option<HashMap<String, ColumnCryptoMeta>> {
+        None
+    }
+    fn cached_temporal_meta(&self, _object_id: i64) -> Option<Option<TemporalMeta>> {
+        None
+    }
+}
+
+pub struct EmptySessionVars;
+impl SessionVarsView for EmptySessionVars {
+    fn get_var(&self, _name: &str) -> Option<(SqlType, SqlValue)> {
+        None
+    }
+    fn get_sys_var(&self, name: &str) -> Option<(SqlType, SqlValue)> {
+        match name.to_ascii_uppercase().as_str() {
+            "VERSION" => Some((
+                SqlType::NVarChar(Some(256)),
+                SqlValue::String("Microsoft SQL Server 2022 (pockettsql 0.8) on SQLite".into()),
+            )),
+            "SERVERNAME" => Some((SqlType::NVarChar(Some(128)), SqlValue::String("pockettsql".into()))),
+            "SPID" => Some((SqlType::SmallInt, SqlValue::SmallInt(51))),
+            "ROWCOUNT" => Some((SqlType::Int, SqlValue::Int(0))),
+            "TRANCOUNT" => Some((SqlType::Int, SqlValue::Int(0))),
+            "ERROR" => Some((SqlType::Int, SqlValue::Int(0))),
+            _ => None,
+        }
+    }
+    fn last_identity(&self) -> Option<i64> {
+        None
+    }
+    fn last_catch_error(&self) -> Option<&SqlError> {
+        None
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ScopeColumn {
+    pub qualifier: Option<String>,
+    pub display_name: String,
+    pub physical_name: String,
+    pub sql_type: SqlType,
+    pub nullable: bool,
+    pub is_identity: bool,
+    pub computed_sql: Option<String>,
+}
+
+impl ScopeColumn {
+    pub fn sql_ref(&self) -> String {
+        if let Some(expr) = &self.computed_sql {
+            return expr.clone();
+        }
+        match &self.qualifier {
+            Some(q) => format!("{}.{}", sqlite_ident(q), sqlite_ident(&self.physical_name)),
+            None => sqlite_ident(&self.physical_name),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum BoundParamOrigin {
+    Literal,
+    Var(String),
+}
+
+pub struct BindContext<'a> {
+    pub conn: &'a Connection,
+    pub vars: &'a dyn SessionVarsView,
+    pub default_schema: &'a str,
+    pub params: Vec<SqlValue>,
+    pub param_origins: Vec<BoundParamOrigin>,
+    pub has_volatile_sysvar: bool,
+    pub ctes: HashMap<String, Vec<ScopeColumn>>,
+    pub outer_scope: Vec<ScopeColumn>,
+    pub table_aliases: Vec<(String, TableMeta)>,
+    pub active_rls_objects: Vec<i64>,
+    pub active_grouping_set: Option<Vec<Expr>>,
+    pub window_defs: HashMap<String, pockettsql_parser::WindowSpec>,
+    pub order_by_consumed_by_group_sets: bool,
+    pub last_identity: Option<i64>,
+    pub last_catch_error: Option<SqlError>,
+    pub force_column_aliases: bool,
+    pub ctes_raw_json: HashMap<String, Vec<bool>>,
+    pub cur_raw_json_cols: HashMap<String, HashMap<String, bool>>,
+    pub outer_raw_json_cols: Vec<HashMap<String, HashMap<String, bool>>>,
+    pub last_subquery_is_raw_json: bool,
+}
+
+impl<'a> BindContext<'a> {
+    pub fn new(conn: &'a Connection, vars: &'a dyn SessionVarsView) -> Self {
+        Self {
+            conn,
+            vars,
+            default_schema: "dbo",
+            params: Vec::new(),
+            param_origins: Vec::new(),
+            has_volatile_sysvar: false,
+            ctes: HashMap::new(),
+            outer_scope: Vec::new(),
+            table_aliases: Vec::new(),
+            active_rls_objects: Vec::new(),
+            active_grouping_set: None,
+            window_defs: HashMap::new(),
+            order_by_consumed_by_group_sets: false,
+            last_identity: vars.last_identity(),
+            last_catch_error: vars.last_catch_error().cloned(),
+            force_column_aliases: false,
+            ctes_raw_json: HashMap::new(),
+            cur_raw_json_cols: HashMap::new(),
+            outer_raw_json_cols: Vec::new(),
+            last_subquery_is_raw_json: false,
+        }
+    }
+
+    pub fn record_raw_json_cols(&mut self, qual: &str, col_names: &[String], flags: &[bool]) {
+        if !flags.iter().any(|&f| f) {
+            return;
+        }
+        let entry = self
+            .cur_raw_json_cols
+            .entry(qual.to_ascii_lowercase())
+            .or_default();
+        for (name, &flag) in col_names.iter().zip(flags.iter()) {
+            if flag && !name.is_empty() {
+                entry.insert(name.to_ascii_lowercase(), true);
+            }
+        }
+    }
+
+    pub fn lookup_raw_json_col(&self, qual: Option<&str>, col: &str) -> bool {
+        let cname = col.to_ascii_lowercase();
+        let qname = qual.map(|q| q.to_ascii_lowercase());
+        let search_map = |m: &HashMap<String, HashMap<String, bool>>| -> bool {
+            if let Some(ref q) = qname {
+                m.get(q)
+                    .and_then(|cols| cols.get(&cname))
+                    .copied()
+                    .unwrap_or(false)
+            } else {
+                m.values()
+                    .any(|cols| cols.get(&cname).copied().unwrap_or(false))
+            }
+        };
+        if search_map(&self.cur_raw_json_cols) {
+            return true;
+        }
+        self.outer_raw_json_cols.iter().rev().any(search_map)
+    }
+
+    pub fn push_param(&mut self, val: SqlValue) -> usize {
+        self.params.push(val);
+        self.param_origins.push(BoundParamOrigin::Literal);
+        self.params.len()
+    }
+
+    pub fn push_var_param(&mut self, name: &str, val: SqlValue) -> usize {
+        self.params.push(val);
+        self.param_origins
+            .push(BoundParamOrigin::Var(name.to_ascii_lowercase()));
+        self.params.len()
+    }
+
+    pub fn resolve_var(&self, name: &str) -> Result<(SqlType, SqlValue), SqlError> {
+        self.vars
+            .get_var(name)
+            .ok_or_else(|| SqlError::undeclared_variable(&format!("@{name}")))
+    }
+
+    pub fn resolve_sys_var(&self, name: &str) -> Result<(SqlType, SqlValue), SqlError> {
+        self.vars
+            .get_sys_var(name)
+            .ok_or_else(|| SqlError::syntax(format!("Unknown system variable '@@{name}'."), 1))
+    }
+
+    pub fn find_synonym_cached(&self, schema: &str, name: &str) -> Result<Option<String>, SqlError> {
+        if let Some(cached) = self.vars.cached_find_synonym(schema, name) {
+            return Ok(cached);
+        }
+        find_synonym(self.conn, schema, name)
+    }
+
+    pub fn find_table_cached(&self, schema: &str, name: &str) -> Result<Option<TableMeta>, SqlError> {
+        if let Some(cached) = self.vars.cached_find_table(schema, name) {
+            return Ok(cached);
+        }
+        find_table(self.conn, schema, name)
+    }
+
+    pub fn find_module_cached(
+        &self,
+        schema: &str,
+        name: &str,
+        obj_type: Option<&str>,
+    ) -> Result<Option<ModuleMeta>, SqlError> {
+        if let Some(cached) = self.vars.cached_find_module(schema, name, obj_type) {
+            return Ok(cached);
+        }
+        find_module(self.conn, schema, name, obj_type)
+    }
+
+    pub fn find_rls_cached(&self, object_id: i64) -> Result<Vec<SecurityPolicyMeta>, SqlError> {
+        if let Some(cached) = self.vars.cached_rls_policies(object_id) {
+            return Ok(cached);
+        }
+        find_active_rls_policies(self.conn, object_id)
+    }
+
+    pub fn table_crypto_map_cached(
+        &self,
+        db_id: u32,
+        object_id: i64,
+    ) -> Result<HashMap<String, ColumnCryptoMeta>, SqlError> {
+        if let Some(cached) = self.vars.cached_table_crypto_map(object_id) {
+            return Ok(cached);
+        }
+        pockettsql_catalog::tde::load_table_column_crypto_map(self.conn, db_id, object_id)
+    }
+
+    pub fn find_temporal_meta_cached(
+        &self,
+        object_id: i64,
+    ) -> Result<Option<TemporalMeta>, SqlError> {
+        if let Some(cached) = self.vars.cached_temporal_meta(object_id) {
+            return Ok(cached);
+        }
+        pockettsql_catalog::find_temporal_meta(self.conn, object_id)
+    }
+
+    pub fn resolve_synonym_target(&self, obj: &ObjectName) -> Result<Option<ObjectName>, SqlError> {
+        let mut cur = obj.clone();
+        let mut resolved_any = false;
+        for _ in 0..4 {
+            let tbl = cur.table_name();
+            if cur.db_name().is_some() || tbl.starts_with('#') || tbl.starts_with('@') {
+                break;
+            }
+            let schema = cur.schema_name().unwrap_or(self.default_schema);
+            let target_str = match self.find_synonym_cached(schema, tbl)? {
+                Some(s) => Some(s),
+                None if cur.schema_name().is_none() && !schema.eq_ignore_ascii_case("dbo") => {
+                    self.find_synonym_cached("dbo", tbl)?
+                }
+                None => None,
+            };
+            let Some(ts) = target_str else {
+                break;
+            };
+            let parts: Vec<String> = ts
+                .split('.')
+                .map(|p| {
+                    let t = p.trim();
+                    if t.starts_with('[') && t.ends_with(']') && t.len() >= 2 {
+                        t[1..t.len() - 1].to_string()
+                    } else {
+                        t.to_string()
+                    }
+                })
+                .filter(|s| !s.is_empty())
+                .collect();
+            if parts.is_empty() {
+                break;
+            }
+            cur = ObjectName { parts };
+            resolved_any = true;
+        }
+        Ok(if resolved_any { Some(cur) } else { None })
+    }
+
+    pub fn resolve_table_or_view(
+        &self,
+        obj: &ObjectName,
+    ) -> Result<(String, Vec<ColumnCatalogMeta>, Option<TableMeta>), SqlError> {
+        let resolved_storage;
+        let obj = match self.resolve_synonym_target(obj)? {
+            Some(target) => {
+                resolved_storage = target;
+                &resolved_storage
+            }
+            None => obj,
+        };
+        let table = obj.table_name();
+        let schema = obj.schema_name().unwrap_or(self.default_schema);
+
+        if obj.parts.len() == 1
+            && (table.starts_with('#')
+                || table.starts_with('@')
+                || table.eq_ignore_ascii_case("INSERTED")
+                || table.eq_ignore_ascii_case("DELETED"))
+        {
+            if table.starts_with("##")
+                && let Some((attach_alias, tm)) = self.vars.resolve_external_table("tempdb", "dbo", table)
+            {
+                let cols = tm.columns.clone();
+                let sql_ref = format!("{}.{}", sqlite_ident(&attach_alias), sqlite_ident(&tm.physical_name));
+                return Ok((sql_ref, cols, Some(tm)));
+            }
+            if let Some(tm) = self.vars.find_temp_table(table) {
+                let cols = tm.columns.clone();
+                let sql_ref = sqlite_ident(&tm.physical_name);
+                return Ok((sql_ref, cols, Some(tm)));
+            }
+        }
+
+        if let Some(db) = obj.db_name() {
+            if db.eq_ignore_ascii_case("tempdb") && table.starts_with('#') {
+                if table.starts_with("##")
+                    && let Some((attach_alias, tm)) = self.vars.resolve_external_table("tempdb", "dbo", table)
+                {
+                    let cols = tm.columns.clone();
+                    let sql_ref = format!("{}.{}", sqlite_ident(&attach_alias), sqlite_ident(&tm.physical_name));
+                    return Ok((sql_ref, cols, Some(tm)));
+                }
+                if let Some(tm) = self.vars.find_temp_table(table) {
+                    let cols = tm.columns.clone();
+                    return Ok((sqlite_ident(&tm.physical_name), cols, Some(tm)));
+                }
+            }
+            if let Some((attach_alias, tm)) = self.vars.resolve_external_table(db, schema, table) {
+                let cols = tm.columns.clone();
+                let sql_ref = format!("{}.{}", sqlite_ident(&attach_alias), sqlite_ident(&tm.physical_name));
+                return Ok((sql_ref, cols, Some(tm)));
+            }
+        }
+
+        if let Some((view_name, cols)) = resolve_system_view(schema, table) {
+            if let Some(db) = obj.db_name() {
+                let Some(attach_alias) = self.vars.attach_external_db(db) else {
+                    return Err(SqlError::invalid_object(&obj.display()));
+                };
+                if attach_alias == "main" {
+                    return Ok((sqlite_ident(view_name), cols, None));
+                }
+                return Ok((
+                    format!("{}.{}", sqlite_ident(&attach_alias), sqlite_ident(view_name)),
+                    cols,
+                    None,
+                ));
+            }
+            return Ok((sqlite_ident(view_name), cols, None));
+        }
+
+        if let Some(tm) = self.find_table_cached(schema, table)? {
+            let cols = tm.columns.clone();
+            let sql_ref = sqlite_table_ref(&tm.physical_name);
+            return Ok((sql_ref, cols, Some(tm)));
+        }
+
+        // Fallback: if schema omitted, check dbo
+        if obj.schema_name().is_none()
+            && let Some(tm) = self.find_table_cached("dbo", table)?
+        {
+            let cols = tm.columns.clone();
+            let sql_ref = sqlite_table_ref(&tm.physical_name);
+            return Ok((sql_ref, cols, Some(tm)));
+        }
+
+        Err(SqlError::invalid_object(&obj.display()))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct BoundQuery {
+    pub sql: String,
+    pub params: Vec<SqlValue>,
+    pub param_origins: Vec<BoundParamOrigin>,
+    pub has_volatile_sysvar: bool,
+    pub columns: Vec<ColumnMeta>,
+    pub col_is_raw_json: Vec<bool>,
+}
+
+#[derive(Debug, Clone)]
+pub struct BoundWrite {
+    pub sql: String,
+    pub params: Vec<SqlValue>,
+    pub output_columns: Vec<ColumnMeta>,
+    pub output_into: Option<(String, Vec<String>)>,
+    pub track_identity: bool,
+}
+

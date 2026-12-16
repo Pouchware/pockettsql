@@ -511,7 +511,14 @@ async fn raft_3_node_ha_replication_read_replica_and_failover() {
     drop(new_leader_conn);
 
     let mut surviving_follower = tds_connect_plain(nodes[f2_idx].tds_addr, "HaDb").await;
-    let f2_sel = exec_sql(&mut surviving_follower, "SELECT Val FROM dbo.HaItems ORDER BY Id;").await;
+    let mut f2_sel = Vec::new();
+    for _ in 0..80 {
+        f2_sel = exec_sql(&mut surviving_follower, "SELECT Val FROM dbo.HaItems ORDER BY Id;").await;
+        if extract_errors(&f2_sel).is_empty() && parse_single_int_rows(&f2_sel) == vec![100, 200, 300] {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
     assert_eq!(parse_single_int_rows(&f2_sel), vec![100, 200, 300]);
     drop(surviving_follower);
 

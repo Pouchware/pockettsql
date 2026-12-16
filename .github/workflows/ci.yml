@@ -24,7 +24,7 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Workspace Tests
-        run: cargo test --workspace
+        run: cargo test --workspace -- --test-threads=1
       - name: Build Server & Migrate Binaries
         run: cargo build --bin pockettsql-server --bin pockettsql-migrate
 

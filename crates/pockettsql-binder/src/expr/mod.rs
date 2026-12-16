@@ -1,0 +1,1135 @@
+use std::collections::HashMap;
+
+use pockettsql_catalog::find_fulltext_index;
+use pockettsql_parser::{
+    AssignOp, BinaryOp, Expr, FunctionArg, FunctionKind, ObjectName, Quantifier, Stmt, UnaryOp,
+};
+use pockettsql_types::{SqlDecimal, SqlError, SqlType, SqlValue, parse_guid_str};
+
+use crate::binder::{BindContext, ScopeColumn};
+use crate::lower::{sql_value_to_sqlite_param, sqlite_ident};
+use crate::subst::subst_expr;
+
+mod functions;
+mod helpers;
+
+use functions::*;
+pub use helpers::{
+    lower_comparison_operand, lower_correlated_subquery, normalize_literal_for_column,
+};
+pub(crate) use helpers::widen_branch_type;
+use helpers::*;
+
+#[derive(Debug, Clone)]
+pub struct BoundExpr {
+    pub sql: String,
+    pub sql_type: SqlType,
+    pub nullable: bool,
+}
+
+pub fn lower_expr(
+    expr: &Expr,
+    ctx: &mut BindContext<'_>,
+    scope: &[ScopeColumn],
+) -> Result<BoundExpr, SqlError> {
+    match expr {
+        Expr::Null => Ok(BoundExpr {
+            sql: "NULL".into(),
+            sql_type: SqlType::Null,
+            nullable: true,
+        }),
+        Expr::Bool(b) => {
+            let idx = ctx.push_param(SqlValue::Bit(*b));
+            Ok(BoundExpr {
+                sql: format!("?{idx}"),
+                sql_type: SqlType::Bit,
+                nullable: false,
+            })
+        }
+        Expr::Int(s) => {
+            if let Ok(v) = s.parse::<i32>() {
+                let idx = ctx.push_param(SqlValue::Int(v));
+                Ok(BoundExpr {
+                    sql: format!("?{idx}"),
+                    sql_type: SqlType::Int,
+                    nullable: false,
+                })
+            } else if let Ok(v) = s.parse::<i64>() {
+                let idx = ctx.push_param(SqlValue::BigInt(v));
+                Ok(BoundExpr {
+                    sql: format!("?{idx}"),
+                    sql_type: SqlType::BigInt,
+                    nullable: false,
+                })
+            } else {
+                let d = SqlDecimal::parse(s)?;
+                let idx = ctx.push_param(SqlValue::Decimal(d));
+                Ok(BoundExpr {
+                    sql: format!("?{idx}"),
+                    sql_type: SqlType::Decimal {
+                        precision: 38,
+                        scale: 0,
+                    },
+                    nullable: false,
+                })
+            }
+        }
+        Expr::Float(s) => {
+            if s.contains('e') || s.contains('E') {
+                let f = s
+                    .parse::<f64>()
+                    .map_err(|_| SqlError::conversion_failed(s, "float"))?;
+                let idx = ctx.push_param(SqlValue::Float(f));
+                Ok(BoundExpr {
+                    sql: format!("?{idx}"),
+                    sql_type: SqlType::Float,
+                    nullable: false,
+                })
+            } else {
+                let d = SqlDecimal::parse(s)?;
+                let scale = d.scale;
+                let idx = ctx.push_param(SqlValue::Decimal(d));
+                Ok(BoundExpr {
+                    sql: format!("?{idx}"),
+                    sql_type: SqlType::Decimal {
+                        precision: 38,
+                        scale,
+                    },
+                    nullable: false,
+                })
+            }
+        }
+        Expr::String { value, is_unicode } => {
+            let len = value.chars().count().clamp(1, 4000) as u16;
+            let ty = if *is_unicode {
+                SqlType::NVarChar(Some(len))
+            } else {
+                SqlType::VarChar(Some(len))
+            };
+            let idx = ctx.push_param(SqlValue::String(value.clone()));
+            Ok(BoundExpr {
+                sql: format!("?{idx}"),
+                sql_type: ty,
+                nullable: false,
+            })
+        }
+        Expr::Binary(b) => {
+            let len = b.len().clamp(1, 8000) as u16;
+            let idx = ctx.push_param(SqlValue::Binary(b.clone()));
+            Ok(BoundExpr {
+                sql: format!("?{idx}"),
+                sql_type: SqlType::VarBinary(Some(len)),
+                nullable: false,
+            })
+        }
+        Expr::Var(name) => {
+            let (ty, val) = ctx.resolve_var(name)?;
+            let idx = ctx.push_var_param(name, val);
+            Ok(BoundExpr {
+                sql: format!("?{idx}"),
+                sql_type: ty,
+                nullable: true,
+            })
+        }
+        Expr::SysVar(name) => {
+            ctx.has_volatile_sysvar = true;
+            let (ty, val) = ctx.resolve_sys_var(name)?;
+            let idx = ctx.push_param(val);
+            Ok(BoundExpr {
+                sql: format!("?{idx}"),
+                sql_type: ty,
+                nullable: false,
+            })
+        }
+        Expr::QuotedIdent(name) => {
+            if !ctx.vars.quoted_identifier() {
+                let idx = ctx.push_param(SqlValue::String(name.clone()));
+                Ok(BoundExpr {
+                    sql: format!("?{idx}"),
+                    sql_type: SqlType::VarChar(None),
+                    nullable: false,
+                })
+            } else {
+                lower_ident_expr(name, ctx, scope)
+            }
+        }
+        Expr::Ident(name) => lower_ident_expr(name, ctx, scope),
+        Expr::CompoundIdent(parts) => {
+            let col_name = parts.last().map(|s| s.as_str()).unwrap_or("");
+            if parts.len() == 2 && col_name == "__pockettsql_tgt_rowid" {
+                return Ok(BoundExpr {
+                    sql: format!("{}.rowid", sqlite_ident(&parts[0])),
+                    sql_type: SqlType::BigInt,
+                    nullable: false,
+                });
+            }
+            let qual = if parts.len() >= 2 {
+                Some(parts[parts.len() - 2].as_str())
+            } else {
+                None
+            };
+            match resolve_scope_col(qual, col_name, scope, ctx.outer_scope.len()) {
+                Ok(col) => Ok(BoundExpr {
+                    sql: col.sql_ref(),
+                    sql_type: col.sql_type,
+                    nullable: col.nullable,
+                }),
+                Err(_orig_err)
+                    if parts.len() >= 2
+                        && matches!(
+                            col_name.to_ascii_uppercase().as_str(),
+                            "STX" | "STY" | "LAT" | "LONG" | "STSRID"
+                        ) =>
+                {
+                    let mut prefix = parts[..parts.len() - 1].to_vec();
+                    let tgt_e = if prefix.len() == 1 {
+                        Expr::Ident(prefix.remove(0))
+                    } else {
+                        Expr::CompoundIdent(prefix)
+                    };
+                    let target_be = lower_expr(&tgt_e, ctx, scope)?;
+                    lower_method_call(target_be, col_name, &[], ctx, scope)
+                }
+                Err(e) => Err(e),
+            }
+        }
+        Expr::Unary { op, expr } => {
+            let inner = lower_expr(expr, ctx, scope)?;
+            match op {
+                UnaryOp::Plus => Ok(inner),
+                UnaryOp::Minus => {
+                    if inner.sql_type.is_decimal() {
+                        Ok(BoundExpr {
+                            sql: format!("tsql_dec_neg({})", inner.sql),
+                            sql_type: inner.sql_type,
+                            nullable: inner.nullable,
+                        })
+                    } else {
+                        Ok(BoundExpr {
+                            sql: format!("(-({}))", inner.sql),
+                            sql_type: inner.sql_type,
+                            nullable: inner.nullable,
+                        })
+                    }
+                }
+                UnaryOp::Not => Ok(BoundExpr {
+                    sql: format!("(NOT ({}))", inner.sql),
+                    sql_type: SqlType::Bit,
+                    nullable: inner.nullable,
+                }),
+                UnaryOp::BitNot => Ok(BoundExpr {
+                    sql: format!("(~({}))", inner.sql),
+                    sql_type: inner.sql_type,
+                    nullable: inner.nullable,
+                }),
+            }
+        }
+        Expr::BinaryOp { op, left, right } => {
+            let mut l = lower_expr(left, ctx, scope)?;
+            let mut r = lower_expr(right, ctx, scope)?;
+            let nullable = l.nullable || r.nullable;
+
+            // Normalize string literal compared against UniqueIdentifier
+            if matches!(l.sql_type, SqlType::UniqueIdentifier) && r.sql_type.is_string() {
+                if let Expr::String { value, .. } = right.as_ref()
+                    && let Ok(bytes) = parse_guid_str(value) {
+                        let idx = ctx.push_param(SqlValue::Guid(bytes));
+                        r.sql = format!("?{idx}");
+                        r.sql_type = SqlType::UniqueIdentifier;
+                    }
+            } else if matches!(r.sql_type, SqlType::UniqueIdentifier) && l.sql_type.is_string()
+                && let Expr::String { value, .. } = left.as_ref()
+                    && let Ok(bytes) = parse_guid_str(value) {
+                        let idx = ctx.push_param(SqlValue::Guid(bytes));
+                        l.sql = format!("?{idx}");
+                        l.sql_type = SqlType::UniqueIdentifier;
+                    }
+
+            let is_dt_arith = |ty: &SqlType| {
+                matches!(
+                    ty,
+                    SqlType::DateTime
+                        | SqlType::SmallDateTime
+                        | SqlType::DateTime2(_)
+                        | SqlType::Date
+                        | SqlType::DateTimeOffset(_)
+                        | SqlType::Time(_)
+                )
+            };
+
+            match op {
+                BinaryOp::Add => {
+                    if (is_dt_arith(&l.sql_type)
+                        && (r.sql_type.is_numeric() || is_dt_arith(&r.sql_type)))
+                        || (is_dt_arith(&r.sql_type) && l.sql_type.is_numeric())
+                    {
+                        Ok(BoundExpr {
+                            sql: format!("tsql_date_arith(({}), ({}), 1)", l.sql, r.sql),
+                            sql_type: SqlType::DateTime,
+                            nullable,
+                        })
+                    } else if l.sql_type.is_string() || r.sql_type.is_string() {
+                        let sql = if !ctx.vars.concat_null_yields_null() {
+                            format!(
+                                "(COALESCE(CAST(({}) AS TEXT), '') || COALESCE(CAST(({}) AS TEXT), ''))",
+                                l.sql, r.sql
+                            )
+                        } else {
+                            format!("(({}) || ({}))", l.sql, r.sql)
+                        };
+                        Ok(BoundExpr {
+                            sql,
+                            sql_type: SqlType::NVarChar(None),
+                            nullable,
+                        })
+                    } else if l.sql_type.is_decimal() || r.sql_type.is_decimal() {
+                        let scale = match (&l.sql_type, &r.sql_type) {
+                            (
+                                SqlType::Decimal { scale: s1, .. },
+                                SqlType::Decimal { scale: s2, .. },
+                            ) => (*s1).max(*s2),
+                            (SqlType::Decimal { scale, .. }, _)
+                            | (_, SqlType::Decimal { scale, .. }) => *scale,
+                            _ => 4,
+                        };
+                        Ok(BoundExpr {
+                            sql: format!("tsql_dec_add({}, {})", l.sql, r.sql),
+                            sql_type: SqlType::Decimal {
+                                precision: 38,
+                                scale,
+                            },
+                            nullable,
+                        })
+                    } else {
+                        Ok(BoundExpr {
+                            sql: format!("(({}) + ({}))", l.sql, r.sql),
+                            sql_type: widen_numeric(&l.sql_type, &r.sql_type),
+                            nullable,
+                        })
+                    }
+                }
+                BinaryOp::Concat => {
+                    if ctx.vars.compat_level() < 170 {
+                        return Err(SqlError::syntax("Incorrect syntax near '||'.", 1));
+                    }
+                    Ok(BoundExpr {
+                        sql: format!(
+                            "(CASE WHEN ({a}) IS NULL OR ({b}) IS NULL THEN NULL ELSE CAST(({a}) AS TEXT) || CAST(({b}) AS TEXT) END)",
+                            a = l.sql,
+                            b = r.sql
+                        ),
+                        sql_type: SqlType::NVarChar(None),
+                        nullable: l.nullable || r.nullable,
+                    })
+                }
+                BinaryOp::Sub => {
+                    if is_dt_arith(&l.sql_type)
+                        && (r.sql_type.is_numeric() || is_dt_arith(&r.sql_type))
+                    {
+                        Ok(BoundExpr {
+                            sql: format!("tsql_date_arith(({}), ({}), -1)", l.sql, r.sql),
+                            sql_type: SqlType::DateTime,
+                            nullable,
+                        })
+                    } else if l.sql_type.is_decimal() || r.sql_type.is_decimal() {
+                        let scale = dec_scale(&l.sql_type).max(dec_scale(&r.sql_type));
+                        Ok(BoundExpr {
+                            sql: format!("tsql_dec_sub({}, {})", l.sql, r.sql),
+                            sql_type: SqlType::Decimal {
+                                precision: 38,
+                                scale,
+                            },
+                            nullable,
+                        })
+                    } else {
+                        Ok(BoundExpr {
+                            sql: format!("(({}) - ({}))", l.sql, r.sql),
+                            sql_type: widen_numeric(&l.sql_type, &r.sql_type),
+                            nullable,
+                        })
+                    }
+                }
+                BinaryOp::Mul => {
+                    if l.sql_type.is_decimal() || r.sql_type.is_decimal() {
+                        let scale = (dec_scale(&l.sql_type) + dec_scale(&r.sql_type)).min(38);
+                        Ok(BoundExpr {
+                            sql: format!("tsql_dec_mul({}, {})", l.sql, r.sql),
+                            sql_type: SqlType::Decimal {
+                                precision: 38,
+                                scale,
+                            },
+                            nullable,
+                        })
+                    } else {
+                        Ok(BoundExpr {
+                            sql: format!("(({}) * ({}))", l.sql, r.sql),
+                            sql_type: widen_numeric(&l.sql_type, &r.sql_type),
+                            nullable,
+                        })
+                    }
+                }
+                BinaryOp::Div => {
+                    if l.sql_type.is_decimal() || r.sql_type.is_decimal() {
+                        Ok(BoundExpr {
+                            sql: format!("tsql_dec_div({}, {})", l.sql, r.sql),
+                            sql_type: SqlType::Decimal {
+                                precision: 38,
+                                scale: 6,
+                            },
+                            nullable,
+                        })
+                    } else if l.sql_type.is_integer() && r.sql_type.is_integer() {
+                        Ok(BoundExpr {
+                            sql: format!("tsql_idiv({}, {})", l.sql, r.sql),
+                            sql_type: widen_numeric(&l.sql_type, &r.sql_type),
+                            nullable,
+                        })
+                    } else {
+                        let suppress = ctx.vars.arithignore()
+                            || (!ctx.vars.arithabort() && !ctx.vars.ansi_warnings());
+                        let sql = if suppress {
+                            format!(
+                                "(CASE WHEN CAST(({r}) AS REAL) = 0.0 THEN NULL ELSE (({l}) / ({r})) END)",
+                                l = l.sql,
+                                r = r.sql
+                            )
+                        } else {
+                            format!("(({}) / ({}))", l.sql, r.sql)
+                        };
+                        Ok(BoundExpr {
+                            sql,
+                            sql_type: SqlType::Float,
+                            nullable,
+                        })
+                    }
+                }
+                BinaryOp::Mod => {
+                    if l.sql_type.is_integer() && r.sql_type.is_integer() {
+                        Ok(BoundExpr {
+                            sql: format!("tsql_imod({}, {})", l.sql, r.sql),
+                            sql_type: widen_numeric(&l.sql_type, &r.sql_type),
+                            nullable,
+                        })
+                    } else if l.sql_type.is_decimal() || r.sql_type.is_decimal() {
+                        let scale = dec_scale(&l.sql_type).max(dec_scale(&r.sql_type));
+                        Ok(BoundExpr {
+                            sql: format!("tsql_dec_mod({}, {})", l.sql, r.sql),
+                            sql_type: SqlType::Decimal {
+                                precision: 38,
+                                scale,
+                            },
+                            nullable,
+                        })
+                    } else {
+                        Ok(BoundExpr {
+                            sql: format!("(({}) % ({}))", l.sql, r.sql),
+                            sql_type: widen_numeric(&l.sql_type, &r.sql_type),
+                            nullable,
+                        })
+                    }
+                }
+                BinaryOp::BitAnd => Ok(BoundExpr {
+                    sql: format!("(({}) & ({}))", l.sql, r.sql),
+                    sql_type: widen_numeric(&l.sql_type, &r.sql_type),
+                    nullable,
+                }),
+                BinaryOp::BitOr => Ok(BoundExpr {
+                    sql: format!("(({}) | ({}))", l.sql, r.sql),
+                    sql_type: widen_numeric(&l.sql_type, &r.sql_type),
+                    nullable,
+                }),
+                BinaryOp::BitXor => Ok(BoundExpr {
+                    sql: format!("(((({a}) | ({b})) - (({a}) & ({b}))))", a = l.sql, b = r.sql),
+                    sql_type: widen_numeric(&l.sql_type, &r.sql_type),
+                    nullable,
+                }),
+                BinaryOp::Eq
+                | BinaryOp::Neq
+                | BinaryOp::Lt
+                | BinaryOp::Le
+                | BinaryOp::Gt
+                | BinaryOp::Ge => {
+                    let sym = match op {
+                        BinaryOp::Eq => "=",
+                        BinaryOp::Neq => "<>",
+                        BinaryOp::Lt => "<",
+                        BinaryOp::Le => "<=",
+                        BinaryOp::Gt => ">",
+                        BinaryOp::Ge => ">=",
+                        _ => unreachable!(),
+                    };
+                    let use_ansi_null_off = !ctx.vars.ansi_nulls()
+                        && matches!(op, BinaryOp::Eq | BinaryOp::Neq)
+                        && (matches!(left.as_ref(), Expr::Null | Expr::Var(_))
+                            || matches!(right.as_ref(), Expr::Null | Expr::Var(_)));
+                    let eff_sym = if use_ansi_null_off {
+                        if matches!(op, BinaryOp::Eq) { "IS" } else { "IS NOT" }
+                    } else {
+                        sym
+                    };
+                    let has_explicit_collate = matches!(left.as_ref(), Expr::Collate { .. })
+                        || matches!(right.as_ref(), Expr::Collate { .. });
+                    if l.sql_type == SqlType::SqlVariant {
+                        l.sql = format!("tsql_variant_unwrap({})", l.sql);
+                    }
+                    if r.sql_type == SqlType::SqlVariant {
+                        r.sql = format!("tsql_variant_unwrap({})", r.sql);
+                    }
+                    let sql = if l.sql_type.is_decimal() || r.sql_type.is_decimal() {
+                        if use_ansi_null_off {
+                            let eq_expr = format!(
+                                "((({}) IS NULL AND ({}) IS NULL) OR (tsql_dec_cmp({}, {}) = 0))",
+                                l.sql, r.sql, l.sql, r.sql
+                            );
+                            if matches!(op, BinaryOp::Eq) {
+                                eq_expr
+                            } else {
+                                format!("(NOT {eq_expr})")
+                            }
+                        } else {
+                            format!("(tsql_dec_cmp({}, {}) {} 0)", l.sql, r.sql, sym)
+                        }
+                    } else if matches!(l.sql_type, SqlType::DateTimeOffset(_))
+                        || matches!(r.sql_type, SqlType::DateTimeOffset(_))
+                    {
+                        format!(
+                            "(({}) {} ({}) COLLATE DateTimeOffset_UTC)",
+                            l.sql, eff_sym, r.sql
+                        )
+                    } else if matches!(l.sql_type, SqlType::HierarchyId)
+                        || matches!(r.sql_type, SqlType::HierarchyId)
+                    {
+                        format!(
+                            "(({}) {} ({}) COLLATE TSQL_HIERARCHYID)",
+                            l.sql, eff_sym, r.sql
+                        )
+                    } else if matches!(
+                        l.sql_type,
+                        SqlType::Binary(_) | SqlType::VarBinary(_)
+                    ) && matches!(
+                        r.sql_type,
+                        SqlType::Binary(_) | SqlType::VarBinary(_)
+                    ) {
+                        if use_ansi_null_off {
+                            let eq_expr = format!(
+                                "((({}) IS NULL AND ({}) IS NULL) OR (tsql_bin_cmp({}, {}) = 0))",
+                                l.sql, r.sql, l.sql, r.sql
+                            );
+                            if matches!(op, BinaryOp::Eq) {
+                                eq_expr
+                            } else {
+                                format!("(NOT {eq_expr})")
+                            }
+                        } else {
+                            format!("(tsql_bin_cmp({}, {}) {} 0)", l.sql, r.sql, sym)
+                        }
+                    } else if has_explicit_collate {
+                        format!("(({}) {} ({}))", l.sql, eff_sym, r.sql)
+                    } else if l.sql_type.is_string() && r.sql_type.is_numeric() {
+                        let spec_idx = ctx.push_param(SqlValue::String(r.sql_type.serialize_spec()));
+                        let conv_l = format!("tsql_convert(?{spec_idx}, {}, 0, 0)", l.sql);
+                        format!("(({conv_l}) {eff_sym} ({}))", r.sql)
+                    } else if r.sql_type.is_string() && l.sql_type.is_numeric() {
+                        let spec_idx = ctx.push_param(SqlValue::String(l.sql_type.serialize_spec()));
+                        let conv_r = format!("tsql_convert(?{spec_idx}, {}, 0, 0)", r.sql);
+                        format!("(({}) {eff_sym} ({conv_r}))", l.sql)
+                    } else if l.sql_type.is_string() || r.sql_type.is_string() {
+                        let coll = infer_expr_collation(left, ctx)
+                            .filter(|c| !c.eq_ignore_ascii_case("SQL_Latin1_General_CP1_CI_AS"))
+                            .or_else(|| {
+                                infer_expr_collation(right, ctx)
+                                    .filter(|c| !c.eq_ignore_ascii_case("SQL_Latin1_General_CP1_CI_AS"))
+                            })
+                            .unwrap_or_else(|| "SQL_Latin1_General_CP1_CI_AS".to_string());
+                        format!("(({}) {} ({}) COLLATE {coll})", l.sql, eff_sym, r.sql)
+                    } else {
+                        format!("(({}) {} ({}))", l.sql, eff_sym, r.sql)
+                    };
+                    Ok(BoundExpr {
+                        sql,
+                        sql_type: SqlType::Bit,
+                        nullable,
+                    })
+                }
+                BinaryOp::And => Ok(BoundExpr {
+                    sql: format!("(({}) AND ({}))", l.sql, r.sql),
+                    sql_type: SqlType::Bit,
+                    nullable,
+                }),
+                BinaryOp::Or => Ok(BoundExpr {
+                    sql: format!("(({}) OR ({}))", l.sql, r.sql),
+                    sql_type: SqlType::Bit,
+                    nullable,
+                }),
+            }
+        }
+        Expr::IsNull { expr, negated } => {
+            let inner = lower_expr(expr, ctx, scope)?;
+            let kw = if *negated { "IS NOT NULL" } else { "IS NULL" };
+            Ok(BoundExpr {
+                sql: format!("(({}) {kw})", inner.sql),
+                sql_type: SqlType::Bit,
+                nullable: false,
+            })
+        }
+        Expr::IsDistinctFrom {
+            left,
+            right,
+            negated,
+        } => {
+            if ctx.vars.compat_level() < 160 {
+                return Err(SqlError::syntax("Incorrect syntax near 'DISTINCT'.", 1));
+            }
+            let l = lower_expr(left, ctx, scope)?;
+            let r = lower_expr(right, ctx, scope)?;
+            let sql = if l.sql_type.is_decimal() || r.sql_type.is_decimal() {
+                if *negated {
+                    format!(
+                        "(CASE WHEN ({a}) IS NULL AND ({b}) IS NULL THEN 1 WHEN ({a}) IS NULL OR ({b}) IS NULL THEN 0 WHEN tsql_dec_cmp({a}, {b}) = 0 THEN 1 ELSE 0 END)",
+                        a = l.sql,
+                        b = r.sql
+                    )
+                } else {
+                    format!(
+                        "(CASE WHEN ({a}) IS NULL AND ({b}) IS NULL THEN 0 WHEN ({a}) IS NULL OR ({b}) IS NULL THEN 1 WHEN tsql_dec_cmp({a}, {b}) <> 0 THEN 1 ELSE 0 END)",
+                        a = l.sql,
+                        b = r.sql
+                    )
+                }
+            } else if l.sql_type.is_string() || r.sql_type.is_string() {
+                let coll = infer_expr_collation(left, ctx)
+                    .filter(|c| !c.eq_ignore_ascii_case("SQL_Latin1_General_CP1_CI_AS"))
+                    .or_else(|| {
+                        infer_expr_collation(right, ctx)
+                            .filter(|c| !c.eq_ignore_ascii_case("SQL_Latin1_General_CP1_CI_AS"))
+                    })
+                    .unwrap_or_else(|| "SQL_Latin1_General_CP1_CI_AS".to_string());
+                let op = if *negated { "IS" } else { "IS NOT" };
+                format!("((({}) COLLATE {coll}) {op} (({}) COLLATE {coll}))", l.sql, r.sql)
+            } else {
+                let op = if *negated { "IS" } else { "IS NOT" };
+                format!("(({}) {op} ({}))", l.sql, r.sql)
+            };
+            Ok(BoundExpr {
+                sql,
+                sql_type: SqlType::Bit,
+                nullable: false,
+            })
+        }
+        Expr::JsonObject {
+            pairs,
+            absent_on_null,
+        } => {
+            let mut fn_args = vec![if *absent_on_null { "1" } else { "0" }.to_string()];
+            for (k, v) in pairs {
+                fn_args.push(lower_expr(k, ctx, scope)?.sql);
+                let v_be = lower_expr(v, ctx, scope)?;
+                let is_raw = matches!(v_be.sql_type, SqlType::Json)
+                    || matches!(v, Expr::JsonObject { .. } | Expr::JsonArray { .. })
+                    || matches!(v, Expr::FunctionCall { name, .. } if name.table_name().eq_ignore_ascii_case("JSON_QUERY"));
+                fn_args.push(v_be.sql);
+                fn_args.push(if is_raw { "1" } else { "0" }.to_string());
+            }
+            Ok(BoundExpr {
+                sql: format!("tsql_json_object_typed({})", fn_args.join(", ")),
+                sql_type: SqlType::Json,
+                nullable: false,
+            })
+        }
+        Expr::JsonArray {
+            items,
+            absent_on_null,
+        } => {
+            let mut fn_args = vec![if *absent_on_null { "1" } else { "0" }.to_string()];
+            for item in items {
+                let b = lower_expr(item, ctx, scope)?;
+                let is_raw = matches!(b.sql_type, SqlType::Json)
+                    || matches!(item, Expr::JsonObject { .. } | Expr::JsonArray { .. })
+                    || matches!(item, Expr::FunctionCall { name, .. } if name.table_name().eq_ignore_ascii_case("JSON_QUERY"));
+                fn_args.push(b.sql);
+                fn_args.push(if is_raw { "1" } else { "0" }.to_string());
+            }
+            Ok(BoundExpr {
+                sql: format!("tsql_json_array_typed({})", fn_args.join(", ")),
+                sql_type: SqlType::Json,
+                nullable: false,
+            })
+        }
+        Expr::JsonObjectAgg {
+            key,
+            value,
+            absent_on_null,
+        } => {
+            if ctx.vars.compat_level() < 170 {
+                return Err(SqlError::new(
+                    195,
+                    15,
+                    10,
+                    "'JSON_OBJECTAGG' is not a recognized built-in function name.",
+                ));
+            }
+            let bk = lower_expr(key, ctx, scope)?;
+            let bv = lower_expr(value, ctx, scope)?;
+            let abs = if *absent_on_null { 1 } else { 0 };
+            Ok(BoundExpr {
+                sql: format!(
+                    "tsql_json_objectagg_finalize({abs}, GROUP_CONCAT(tsql_json_agg_pack_kv({}, {}), char(10)))",
+                    bk.sql, bv.sql
+                ),
+                sql_type: SqlType::Json,
+                nullable: true,
+            })
+        }
+        Expr::JsonArrayAgg {
+            value,
+            order_by,
+            absent_on_null,
+        } => {
+            if ctx.vars.compat_level() < 170 {
+                return Err(SqlError::new(
+                    195,
+                    15,
+                    10,
+                    "'JSON_ARRAYAGG' is not a recognized built-in function name.",
+                ));
+            }
+            let bv = lower_expr(value, ctx, scope)?;
+            let ob_clause = if order_by.is_empty() {
+                String::new()
+            } else {
+                let mut o_sqls = Vec::new();
+                for o in order_by {
+                    let bo = lower_expr(&o.expr, ctx, scope)?;
+                    let dir = if o.asc { "ASC" } else { "DESC" };
+                    o_sqls.push(format!("{} {dir}", bo.sql));
+                }
+                format!(" ORDER BY {}", o_sqls.join(", "))
+            };
+            let abs = if *absent_on_null { 1 } else { 0 };
+            Ok(BoundExpr {
+                sql: format!(
+                    "tsql_json_arrayagg_finalize({abs}, GROUP_CONCAT(tsql_json_agg_pack_val({}), char(10){ob_clause}))",
+                    bv.sql
+                ),
+                sql_type: SqlType::Json,
+                nullable: true,
+            })
+        }
+        Expr::InList {
+            expr,
+            list,
+            negated,
+        } => {
+            let lhs = lower_expr(expr, ctx, scope)?;
+            let kw = if *negated { "NOT IN" } else { "IN" };
+            let mut items = Vec::with_capacity(list.len());
+            let coll = infer_expr_collation(expr, ctx)
+                .filter(|c| !c.eq_ignore_ascii_case("SQL_Latin1_General_CP1_CI_AS"))
+                .unwrap_or_else(|| "SQL_Latin1_General_CP1_CI_AS".to_string());
+            for item in list {
+                let b = lower_comparison_operand(item, &lhs.sql_type, ctx, scope)?;
+                if lhs.sql_type.is_string() {
+                    items.push(format!("{} COLLATE {coll}", b.sql));
+                } else {
+                    items.push(b.sql);
+                }
+            }
+            Ok(BoundExpr {
+                sql: format!("(({}) {kw} ({}))", lhs.sql, items.join(", ")),
+                sql_type: SqlType::Bit,
+                nullable: lhs.nullable,
+            })
+        }
+        Expr::InSubquery {
+            expr,
+            subquery,
+            negated,
+        } => {
+            let lhs = lower_expr(expr, ctx, scope)?;
+            let sub = lower_correlated_subquery(subquery, ctx, scope)?;
+            let kw = if *negated { "NOT IN" } else { "IN" };
+            Ok(BoundExpr {
+                sql: format!("(({}) {kw} ({}))", lhs.sql, sub.sql),
+                sql_type: SqlType::Bit,
+                nullable: lhs.nullable,
+            })
+        }
+        Expr::Between {
+            expr,
+            low,
+            high,
+            negated,
+        } => {
+            let v = lower_expr(expr, ctx, scope)?;
+            let lo = lower_comparison_operand(low, &v.sql_type, ctx, scope)?;
+            let hi = lower_comparison_operand(high, &v.sql_type, ctx, scope)?;
+            let kw = if *negated { "NOT BETWEEN" } else { "BETWEEN" };
+            let sql = if v.sql_type.is_decimal() {
+                if *negated {
+                    format!(
+                        "(tsql_dec_cmp({}, {}) < 0 OR tsql_dec_cmp({}, {}) > 0)",
+                        v.sql, lo.sql, v.sql, hi.sql
+                    )
+                } else {
+                    format!(
+                        "(tsql_dec_cmp({}, {}) >= 0 AND tsql_dec_cmp({}, {}) <= 0)",
+                        v.sql, lo.sql, v.sql, hi.sql
+                    )
+                }
+            } else if v.sql_type.is_string() {
+                let coll = infer_expr_collation(expr, ctx)
+                    .filter(|c| !c.eq_ignore_ascii_case("SQL_Latin1_General_CP1_CI_AS"))
+                    .unwrap_or_else(|| "SQL_Latin1_General_CP1_CI_AS".to_string());
+                format!(
+                    "(({}) {kw} ({}) AND ({}) COLLATE {coll})",
+                    v.sql, lo.sql, hi.sql
+                )
+            } else {
+                format!("(({}) {kw} ({}) AND ({}))", v.sql, lo.sql, hi.sql)
+            };
+            Ok(BoundExpr {
+                sql,
+                sql_type: SqlType::Bit,
+                nullable: v.nullable || lo.nullable || hi.nullable,
+            })
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+            negated,
+        } => {
+            let lhs = lower_expr(expr, ctx, scope)?;
+            let pat = lower_expr(pattern, ctx, scope)?;
+            let eq_val = if *negated { "0" } else { "1" };
+            let coll_opt = infer_expr_collation(expr, ctx).or_else(|| infer_expr_collation(pattern, ctx));
+            let is_cs = coll_opt
+                .as_deref()
+                .map(|c| {
+                    let up = c.to_ascii_uppercase();
+                    up.contains("_CS_") || up.ends_with("_BIN") || up.ends_with("_BIN2")
+                })
+                .unwrap_or(false);
+            let call = if is_cs {
+                let esc_sql = if let Some(e) = escape {
+                    lower_expr(e, ctx, scope)?.sql
+                } else {
+                    "NULL".into()
+                };
+                format!("tsql_like_collated({}, {}, {esc_sql}, 1)", lhs.sql, pat.sql)
+            } else if let Some(e) = escape {
+                let be = lower_expr(e, ctx, scope)?;
+                format!("tsql_like({}, {}, {})", lhs.sql, pat.sql, be.sql)
+            } else {
+                format!("tsql_like({}, {})", lhs.sql, pat.sql)
+            };
+            Ok(BoundExpr {
+                sql: format!("({call} = {eq_val})"),
+                sql_type: SqlType::Bit,
+                nullable: lhs.nullable || pat.nullable,
+            })
+        }
+        Expr::QuantifiedCompare {
+            left,
+            op,
+            quantifier,
+            subquery,
+        } => {
+            let lhs = lower_expr(left, ctx, scope)?;
+            let sub = lower_correlated_subquery(subquery, ctx, scope)?;
+            let sym = match op {
+                BinaryOp::Eq => "=",
+                BinaryOp::Neq => "<>",
+                BinaryOp::Lt => "<",
+                BinaryOp::Le => "<=",
+                BinaryOp::Gt => ">",
+                BinaryOp::Ge => ">=",
+                _ => "=",
+            };
+            let rhs_col = sub
+                .columns
+                .first()
+                .map(|c| sqlite_ident(&c.name))
+                .unwrap_or_else(|| "1".to_string());
+            let cmp = if lhs.sql_type.is_decimal() {
+                format!("(tsql_dec_cmp(({}), __q.{rhs_col}) {sym} 0)", lhs.sql)
+            } else if lhs.sql_type.is_string() {
+                format!(
+                    "(({}) {sym} __q.{rhs_col} COLLATE SQL_Latin1_General_CP1_CI_AS)",
+                    lhs.sql
+                )
+            } else {
+                format!("(({}) {sym} __q.{rhs_col})", lhs.sql)
+            };
+            let sql = match quantifier {
+                Quantifier::All => format!(
+                    "(CASE \
+                        WHEN EXISTS (SELECT 1 FROM ({}) AS __q WHERE NOT {cmp}) THEN 0 \
+                        WHEN EXISTS (SELECT 1 FROM ({}) AS __q WHERE {cmp} IS NULL) THEN NULL \
+                        ELSE 1 END)",
+                    sub.sql, sub.sql
+                ),
+                Quantifier::Any => format!(
+                    "(CASE \
+                        WHEN EXISTS (SELECT 1 FROM ({}) AS __q WHERE {cmp}) THEN 1 \
+                        WHEN EXISTS (SELECT 1 FROM ({}) AS __q WHERE {cmp} IS NULL) THEN NULL \
+                        ELSE 0 END)",
+                    sub.sql, sub.sql
+                ),
+            };
+            Ok(BoundExpr {
+                sql,
+                sql_type: SqlType::Bit,
+                nullable: true,
+            })
+        }
+        Expr::Exists { subquery, negated } => {
+            let sub = lower_correlated_subquery(subquery, ctx, scope)?;
+            let kw = if *negated { "NOT EXISTS" } else { "EXISTS" };
+            Ok(BoundExpr {
+                sql: format!("({kw} ({}))", sub.sql),
+                sql_type: SqlType::Bit,
+                nullable: false,
+            })
+        }
+        Expr::Subquery(sq) => {
+            if let Some(fx) = &sq.for_xml {
+                ctx.last_subquery_is_raw_json = false;
+                return crate::binder::lower_for_xml_scalar(sq, fx, ctx, scope);
+            }
+            if let Some(fj) = &sq.for_json {
+                let res = crate::binder::lower_for_json_scalar(sq, fj, ctx, scope)?;
+                ctx.last_subquery_is_raw_json = !fj.without_array_wrapper;
+                return Ok(res);
+            }
+            let sub = lower_correlated_subquery(sq, ctx, scope)?;
+            ctx.last_subquery_is_raw_json =
+                sub.columns.len() == 1 && sub.col_is_raw_json.first().copied().unwrap_or(false);
+            let ty = sub
+                .columns
+                .first()
+                .map(|c| c.sql_type.clone())
+                .unwrap_or(SqlType::Null);
+            Ok(BoundExpr {
+                sql: format!("({})", sub.sql),
+                sql_type: ty,
+                nullable: true,
+            })
+        }
+        Expr::Case {
+            operand,
+            when_clauses,
+            else_clause,
+        } => {
+            let mut parts = vec!["CASE".to_string()];
+            let mut op_ty_opt: Option<SqlType> = None;
+            if let Some(op) = operand {
+                let bop = lower_expr(op, ctx, scope)?;
+                op_ty_opt = Some(bop.sql_type.clone());
+                parts.push(bop.sql);
+            }
+            let mut res_ty = SqlType::Null;
+            for (w, t) in when_clauses {
+                let bw = if let Some(ref op_ty) = op_ty_opt {
+                    lower_comparison_operand(w, op_ty, ctx, scope)?
+                } else {
+                    lower_expr(w, ctx, scope)?
+                };
+                let bt = lower_expr(t, ctx, scope)?;
+                res_ty = widen_branch_type(res_ty, &bt.sql_type);
+                parts.push(format!("WHEN {} THEN {}", bw.sql, bt.sql));
+            }
+            if let Some(el) = else_clause {
+                let bel = lower_expr(el, ctx, scope)?;
+                res_ty = widen_branch_type(res_ty, &bel.sql_type);
+                parts.push(format!("ELSE {}", bel.sql));
+            }
+            parts.push("END".into());
+            Ok(BoundExpr {
+                sql: parts.join(" "),
+                sql_type: res_ty,
+                nullable: true,
+            })
+        }
+        Expr::Cast {
+            expr,
+            sql_type,
+            is_try,
+        } => {
+            let (eff_sql_type, _) = pockettsql_catalog::resolve_sql_type_alias(ctx.conn, sql_type)?;
+            let sql_type = &eff_sql_type;
+            let inner = lower_expr(expr, ctx, scope)?;
+            if *sql_type == SqlType::SqlVariant {
+                let src_spec = ctx.push_param(SqlValue::String(inner.sql_type.serialize_spec()));
+                return Ok(BoundExpr {
+                    sql: format!("tsql_variant_pack(?{src_spec}, {})", inner.sql),
+                    sql_type: SqlType::SqlVariant,
+                    nullable: inner.nullable,
+                });
+            }
+            if matches!(inner.sql_type, SqlType::VarBinary(_) | SqlType::Binary(_)) {
+                match sql_type {
+                    SqlType::NVarChar(_) | SqlType::NChar(_) => {
+                        return Ok(BoundExpr {
+                            sql: format!("tsql_bytes_to_nvarchar({})", inner.sql),
+                            sql_type: sql_type.clone(),
+                            nullable: inner.nullable,
+                        });
+                    }
+                    SqlType::VarChar(_) | SqlType::Char(_) => {
+                        return Ok(BoundExpr {
+                            sql: format!("tsql_bytes_to_varchar({})", inner.sql),
+                            sql_type: sql_type.clone(),
+                            nullable: inner.nullable,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            let inner_sql = if inner.sql_type == SqlType::SqlVariant {
+                format!("tsql_variant_unwrap({})", inner.sql)
+            } else {
+                inner.sql
+            };
+            let spec_idx = ctx.push_param(SqlValue::String(sql_type.serialize_spec()));
+            let try_flag = if *is_try { 1 } else { 0 };
+            Ok(BoundExpr {
+                sql: format!("tsql_convert(?{spec_idx}, {inner_sql}, 0, {try_flag})"),
+                sql_type: sql_type.clone(),
+                nullable: inner.nullable || *is_try,
+            })
+        }
+        Expr::Convert {
+            sql_type,
+            expr,
+            style,
+            is_try,
+        } => {
+            let (eff_sql_type, _) = pockettsql_catalog::resolve_sql_type_alias(ctx.conn, sql_type)?;
+            let sql_type = &eff_sql_type;
+            let inner = lower_expr(expr, ctx, scope)?;
+            if *sql_type == SqlType::SqlVariant {
+                let src_spec = ctx.push_param(SqlValue::String(inner.sql_type.serialize_spec()));
+                return Ok(BoundExpr {
+                    sql: format!("tsql_variant_pack(?{src_spec}, {})", inner.sql),
+                    sql_type: SqlType::SqlVariant,
+                    nullable: inner.nullable,
+                });
+            }
+            let is_style_zero = match style {
+                None => true,
+                Some(e) => matches!(e.as_ref(), Expr::Int(s) if s == "0"),
+            };
+            if is_style_zero && matches!(inner.sql_type, SqlType::VarBinary(_) | SqlType::Binary(_)) {
+                match sql_type {
+                    SqlType::NVarChar(_) | SqlType::NChar(_) => {
+                        return Ok(BoundExpr {
+                            sql: format!("tsql_bytes_to_nvarchar({})", inner.sql),
+                            sql_type: sql_type.clone(),
+                            nullable: inner.nullable,
+                        });
+                    }
+                    SqlType::VarChar(_) | SqlType::Char(_) => {
+                        return Ok(BoundExpr {
+                            sql: format!("tsql_bytes_to_varchar({})", inner.sql),
+                            sql_type: sql_type.clone(),
+                            nullable: inner.nullable,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            let inner_sql = if inner.sql_type == SqlType::SqlVariant {
+                format!("tsql_variant_unwrap({})", inner.sql)
+            } else {
+                inner.sql
+            };
+            let style_sql = match style {
+                Some(s) => lower_expr(s, ctx, scope)?.sql,
+                None => "0".into(),
+            };
+            let spec_idx = ctx.push_param(SqlValue::String(sql_type.serialize_spec()));
+            let try_flag = if *is_try { 1 } else { 0 };
+            Ok(BoundExpr {
+                sql: format!(
+                    "tsql_convert(?{spec_idx}, {inner_sql}, {style_sql}, {try_flag})"
+                ),
+                sql_type: sql_type.clone(),
+                nullable: inner.nullable || *is_try,
+            })
+        }
+        Expr::FunctionCall {
+            name,
+            distinct,
+            args,
+            within_group,
+            over,
+            ignore_nulls,
+        } => lower_function_call(
+            name,
+            *distinct,
+            args,
+            within_group.as_deref(),
+            over.as_ref(),
+            *ignore_nulls,
+            ctx,
+            scope,
+        ),
+        Expr::MethodCall {
+            target,
+            method,
+            args,
+        } => {
+            let target_be = lower_expr(target, ctx, scope)?;
+            lower_method_call(target_be, method, args, ctx, scope)
+        }
+        Expr::StaticMethodCall {
+            type_name,
+            method,
+            args,
+        } => lower_static_method_call(type_name, method, args, ctx, scope),
+        Expr::DollarAction => Ok(BoundExpr {
+            sql: "'$action'".into(),
+            sql_type: SqlType::NVarChar(Some(10)),
+            nullable: false,
+        }),
+        Expr::Default => Ok(BoundExpr {
+            sql: "NULL".into(),
+            sql_type: SqlType::Null,
+            nullable: true,
+        }),
+        Expr::NextValueFor(obj) => {
+            let schema_idx = ctx.push_param(SqlValue::String(
+                obj.schema_name().unwrap_or(ctx.default_schema).to_string(),
+            ));
+            let name_idx = ctx.push_param(SqlValue::String(obj.table_name().to_string()));
+            Ok(BoundExpr {
+                sql: format!("tsql_next_seq(?{schema_idx}, ?{name_idx})"),
+                sql_type: SqlType::BigInt,
+                nullable: false,
+            })
+        }
+        Expr::Collate { expr, collation } => {
+            let be = lower_expr(expr, ctx, scope)?;
+            let canon = pockettsql_types::canonical_collation_name(collation).ok_or_else(|| {
+                SqlError::new(448, 16, 1, format!("Invalid collation '{collation}'."))
+            })?;
+            Ok(BoundExpr {
+                sql: format!("({} COLLATE {canon})", be.sql),
+                sql_type: be.sql_type,
+                nullable: be.nullable,
+            })
+        }
+        Expr::AtTimeZone { expr, tz } => {
+            let inner = lower_expr(expr, ctx, scope)?;
+            let tz_be = lower_expr(tz, ctx, scope)?;
+            let is_dto = i32::from(matches!(inner.sql_type, SqlType::DateTimeOffset(_)));
+            Ok(BoundExpr {
+                sql: format!("tsql_at_time_zone({}, {}, {is_dto})", inner.sql, tz_be.sql),
+                sql_type: SqlType::DateTimeOffset(7),
+                nullable: inner.nullable || tz_be.nullable,
+            })
+        }
+    }
+}
+

@@ -1,0 +1,1428 @@
+use pockettsql_types::{SqlError, SqlType};
+
+use crate::ast::*;
+use crate::lexer::{Token, TokenKind, tokenize, tokenize_with_options};
+
+
+mod alter_tsql;
+mod ddl;
+mod dml;
+mod expr;
+mod select;
+
+pub fn parse_batches(input: &str) -> Result<Vec<Batch>, SqlError> {
+    parse_batches_with_options(input, true)
+}
+
+pub fn parse_batches_with_options(input: &str, quoted_identifier: bool) -> Result<Vec<Batch>, SqlError> {
+    let tokens = tokenize_with_options(input, quoted_identifier)?;
+    let mut p = Parser::new(input, tokens);
+    p.parse_batches()
+}
+
+pub fn parse_batch(input: &str) -> Result<Batch, SqlError> {
+    let tokens = tokenize(input)?;
+    let mut p = Parser::new(input, tokens);
+    let stmts = p.parse_stmt_list(false)?;
+    Ok(Batch { statements: stmts })
+}
+
+type ParsedGroupBy = (Vec<Expr>, Option<Vec<Vec<Expr>>>);
+type QueueActivationOpts = (Option<bool>, Option<ObjectName>, Option<i32>);
+
+struct Parser<'a> {
+    input: &'a str,
+    tokens: Vec<Token>,
+    pos: usize,
+}
+
+impl<'a> Parser<'a> {
+    fn new(input: &'a str, tokens: Vec<Token>) -> Self {
+        Self {
+            input,
+            tokens,
+            pos: 0,
+        }
+    }
+
+    fn is_eof(&self) -> bool {
+        self.pos >= self.tokens.len()
+    }
+
+    fn peek(&self) -> Option<&Token> {
+        self.tokens.get(self.pos)
+    }
+
+    fn peek_n(&self, n: usize) -> Option<&Token> {
+        self.tokens.get(self.pos + n)
+    }
+
+    fn current_line(&self) -> i32 {
+        self.peek()
+            .map(|t| t.span.line)
+            .or_else(|| self.tokens.last().map(|t| t.span.line))
+            .unwrap_or(1)
+    }
+
+    fn slice_raw(&self, start_idx: usize, end_idx: usize) -> String {
+        let start = self
+            .tokens
+            .get(start_idx)
+            .map(|t| t.span.start)
+            .unwrap_or(0);
+        let end = if end_idx > start_idx {
+            self.tokens
+                .get(end_idx - 1)
+                .map(|t| t.span.end)
+                .unwrap_or(self.input.len())
+        } else {
+            start
+        };
+        self.input.get(start..end).unwrap_or("").to_string()
+    }
+
+    fn advance(&mut self) -> Option<&Token> {
+        let tok = self.tokens.get(self.pos)?;
+        self.pos += 1;
+        Some(tok)
+    }
+
+    fn syntax_err(&self, msg: impl Into<String>) -> SqlError {
+        SqlError::syntax(msg, self.current_line())
+    }
+
+    fn unexpected(&self) -> SqlError {
+        match self.peek() {
+            Some(t) => {
+                if is_reserved_tsql_keyword(&t.lexeme) {
+                    SqlError::new(
+                        156,
+                        15,
+                        1,
+                        format!("Incorrect syntax near the keyword '{}'.", t.lexeme),
+                    )
+                    .with_line(t.span.line)
+                } else {
+                    SqlError::syntax(format!("Incorrect syntax near '{}'.", t.lexeme), t.span.line)
+                }
+            }
+            None => {
+                let last_lex = self.tokens.last().map(|t| t.lexeme.as_str()).unwrap_or("");
+                SqlError::syntax(
+                    format!("Incorrect syntax near '{last_lex}'."),
+                    self.current_line(),
+                )
+            }
+        }
+    }
+
+    fn check_kw(&self, kw: &str) -> bool {
+        matches!(self.peek(), Some(Token { kind: TokenKind::Ident(s), .. }) if s.eq_ignore_ascii_case(kw))
+    }
+
+    fn check_kw_at(&self, offset: usize, kw: &str) -> bool {
+        matches!(self.peek_n(offset), Some(Token { kind: TokenKind::Ident(s), .. }) if s.eq_ignore_ascii_case(kw))
+    }
+
+    fn eat_kw(&mut self, kw: &str) -> bool {
+        if self.check_kw(kw) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect_kw(&mut self, kw: &str) -> Result<(), SqlError> {
+        if self.eat_kw(kw) {
+            Ok(())
+        } else {
+            Err(self.unexpected())
+        }
+    }
+
+    fn check_tok(&self, kind: &TokenKind) -> bool {
+        self.peek().map(|t| &t.kind == kind).unwrap_or(false)
+    }
+
+    fn check_tok_at(&self, offset: usize, kind: &TokenKind) -> bool {
+        self.peek_n(offset).map(|t| &t.kind == kind).unwrap_or(false)
+    }
+
+    fn eat_tok(&mut self, kind: &TokenKind) -> bool {
+        if self.check_tok(kind) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect_tok(&mut self, kind: &TokenKind) -> Result<(), SqlError> {
+        if self.eat_tok(kind) {
+            Ok(())
+        } else {
+            Err(self.unexpected())
+        }
+    }
+
+    fn skip_semicolons(&mut self) {
+        while self.eat_tok(&TokenKind::Semicolon) {}
+    }
+
+    fn parse_batches(&mut self) -> Result<Vec<Batch>, SqlError> {
+        let mut batches = Vec::new();
+        loop {
+            self.skip_semicolons();
+            if self.is_eof() {
+                break;
+            }
+            if self.check_kw("GO") {
+                self.advance();
+                if matches!(self.peek(), Some(Token { kind: TokenKind::IntLit(_), .. })) {
+                    self.advance();
+                }
+                continue;
+            }
+            let before = self.pos;
+            let stmts = self.parse_stmt_list(true)?;
+            if stmts.is_empty() && self.pos == before && !self.is_eof() && !self.check_kw("GO") {
+                return Err(self.unexpected());
+            }
+            if !stmts.is_empty() {
+                batches.push(Batch { statements: stmts });
+            }
+            if self.check_kw("GO") {
+                self.advance();
+                if matches!(self.peek(), Some(Token { kind: TokenKind::IntLit(_), .. })) {
+                    self.advance();
+                }
+            }
+        }
+        Ok(batches)
+    }
+
+    fn parse_stmt_list(&mut self, stop_on_go: bool) -> Result<Vec<Stmt>, SqlError> {
+        let mut stmts = Vec::new();
+        loop {
+            self.skip_semicolons();
+            if self.is_eof() {
+                break;
+            }
+            if stop_on_go && self.check_kw("GO") {
+                break;
+            }
+            if self.check_kw("END") && !self.check_kw_at(1, "CONVERSATION")
+                || self.check_kw("CATCH")
+                || self.check_kw("ELSE")
+            {
+                break;
+            }
+            let before = self.pos;
+            stmts.push(self.parse_stmt()?);
+            if self.pos == before {
+                return Err(self.unexpected());
+            }
+        }
+        Ok(stmts)
+    }
+
+    fn parse_stmt(&mut self) -> Result<Stmt, SqlError> {
+        self.skip_semicolons();
+        if self.is_eof() {
+            return Err(self.unexpected());
+        }
+
+        if self.check_kw("WITH") {
+            let (xml_namespaces, ctes) = {
+                self.expect_kw("WITH")?;
+                self.parse_with_prefix()?
+            };
+            if xml_namespaces.is_empty() {
+                if self.check_kw("INSERT") {
+                    let mut ins = self.parse_insert()?;
+                    if let InsertSource::Select(ref mut sel) = ins.source {
+                        let mut combined = ctes;
+                        combined.append(&mut sel.ctes);
+                        sel.ctes = combined;
+                    }
+                    return Ok(Stmt::Insert(ins));
+                }
+                if self.check_kw("UPDATE") {
+                    let mut upd = self.parse_update()?;
+                    upd.ctes = ctes;
+                    return Ok(Stmt::Update(upd));
+                }
+                if self.check_kw("DELETE") {
+                    let mut del = self.parse_delete()?;
+                    del.ctes = ctes;
+                    return Ok(Stmt::Delete(del));
+                }
+                if self.check_kw("SELECT") {
+                    return self.parse_select_or_assign_with_ctes(ctes);
+                }
+            }
+            return Ok(Stmt::Select(
+                self.parse_select_with_ctes_and_ns(ctes, xml_namespaces)?,
+            ));
+        }
+        if self.check_kw("SELECT") {
+            return self.parse_select_or_assign_with_ctes(Vec::new());
+        }
+        if self.check_tok(&TokenKind::LParen) {
+            return Ok(Stmt::Select(self.parse_select()?));
+        }
+        if self.check_kw("INSERT") {
+            if self.check_kw_at(1, "BULK") {
+                return self.parse_insert_bulk();
+            }
+            return Ok(Stmt::Insert(self.parse_insert()?));
+        }
+        if self.check_kw("UPDATE") {
+            if self.check_kw_at(1, "STATISTICS") {
+                return self.parse_update_statistics();
+            }
+            return Ok(Stmt::Update(self.parse_update()?));
+        }
+        if self.check_kw("DELETE") {
+            return Ok(Stmt::Delete(self.parse_delete()?));
+        }
+        if self.check_kw("MERGE") {
+            return Ok(Stmt::Merge(self.parse_merge()?));
+        }
+        if self.check_kw("CREATE") {
+            return self.parse_create();
+        }
+        if self.check_kw("DROP") {
+            return self.parse_drop();
+        }
+        if self.check_kw("ALTER") {
+            return self.parse_alter();
+        }
+        if self.check_kw("USE") {
+            self.advance();
+            let name = self.parse_identifier()?;
+            return Ok(Stmt::UseDatabase { name });
+        }
+        if self.check_kw("DECLARE") {
+            return self.parse_declare();
+        }
+        if self.check_kw("SET") {
+            return self.parse_set();
+        }
+        if self.check_kw("IF") {
+            return self.parse_if();
+        }
+        if self.check_kw("WHILE") {
+            return self.parse_while();
+        }
+        if self.eat_kw("BREAK") {
+            return Ok(Stmt::Break);
+        }
+        if self.eat_kw("CONTINUE") {
+            return Ok(Stmt::Continue);
+        }
+        if self.check_kw("BEGIN") {
+            return self.parse_begin();
+        }
+        if self.check_kw("COMMIT") {
+            return self.parse_commit();
+        }
+        if self.check_kw("ROLLBACK") {
+            return self.parse_rollback();
+        }
+        if self.check_kw("SAVE") {
+            return self.parse_save_tran();
+        }
+        if self.check_kw("GRANT") || self.check_kw("DENY") || self.check_kw("REVOKE") {
+            return self.parse_permission_stmt();
+        }
+        if self.eat_kw("REVERT") {
+            return Ok(Stmt::Revert);
+        }
+        if self.eat_kw("CHECKPOINT") {
+            if !self.is_stmt_end() {
+                let _ = self.parse_expr()?;
+            }
+            return Ok(Stmt::Checkpoint);
+        }
+        if self.check_kw("EXECUTE") && self.check_kw_at(1, "AS") {
+            self.advance(); // EXECUTE
+            self.advance(); // AS
+            if self.eat_kw("CALLER") || self.eat_kw("SELF") || self.eat_kw("OWNER") {
+                return Ok(Stmt::ExecuteAsUser(String::new()));
+            }
+            if self.eat_kw("LOGIN") {
+                self.expect_tok(&TokenKind::Eq)?;
+                let uname = self.parse_ident_or_string()?;
+                return Ok(Stmt::ExecuteAsUser(uname));
+            }
+            self.expect_kw("USER")?;
+            self.expect_tok(&TokenKind::Eq)?;
+            let uname = self.parse_ident_or_string()?;
+            return Ok(Stmt::ExecuteAsUser(uname));
+        }
+        if self.check_kw("EXEC") || self.check_kw("EXECUTE") {
+            return Ok(Stmt::Exec(self.parse_exec()?));
+        }
+        if self.eat_kw("OPEN") {
+            if self.eat_kw("SYMMETRIC") {
+                self.expect_kw("KEY")?;
+                let name = self.parse_identifier()?;
+                self.expect_kw("DECRYPTION")?;
+                self.expect_kw("BY")?;
+                let mut decryptor_cert = None;
+                let mut password = None;
+                if self.eat_kw("CERTIFICATE") {
+                    decryptor_cert = Some(self.parse_identifier()?);
+                    if self.eat_kw("WITH") {
+                        self.expect_kw("PASSWORD")?;
+                        self.expect_tok(&TokenKind::Eq)?;
+                        password = Some(self.parse_ident_or_string()?);
+                    }
+                } else if self.eat_kw("PASSWORD") {
+                    self.expect_tok(&TokenKind::Eq)?;
+                    password = Some(self.parse_ident_or_string()?);
+                } else if self.eat_kw("ASYMMETRIC") || self.eat_kw("SYMMETRIC") {
+                    self.expect_kw("KEY")?;
+                    let _ = self.parse_identifier()?;
+                    if self.eat_kw("WITH") {
+                        self.expect_kw("PASSWORD")?;
+                        self.expect_tok(&TokenKind::Eq)?;
+                        password = Some(self.parse_ident_or_string()?);
+                    }
+                } else {
+                    return Err(self.unexpected());
+                }
+                return Ok(Stmt::OpenSymmetricKey {
+                    name,
+                    decryptor_cert,
+                    password,
+                });
+            }
+            let (name, is_global, is_var) = self.parse_cursor_target()?;
+            return Ok(Stmt::OpenCursor {
+                name,
+                is_global,
+                is_var,
+            });
+        }
+        if self.eat_kw("CLOSE") {
+            if self.eat_kw("SYMMETRIC") {
+                self.expect_kw("KEY")?;
+                let name = self.parse_identifier()?;
+                return Ok(Stmt::CloseSymmetricKey { name: Some(name) });
+            }
+            if self.eat_kw("ALL") {
+                self.expect_kw("SYMMETRIC")?;
+                self.expect_kw("KEYS")?;
+                return Ok(Stmt::CloseSymmetricKey { name: None });
+            }
+            let (name, is_global, is_var) = self.parse_cursor_target()?;
+            return Ok(Stmt::CloseCursor {
+                name,
+                is_global,
+                is_var,
+            });
+        }
+        if self.eat_kw("DEALLOCATE") {
+            let (name, is_global, is_var) = self.parse_cursor_target()?;
+            return Ok(Stmt::DeallocateCursor {
+                name,
+                is_global,
+                is_var,
+            });
+        }
+        if self.eat_kw("FETCH") {
+            let orientation = if self.eat_kw("NEXT") {
+                FetchOrientation::Next
+            } else if self.eat_kw("PRIOR") {
+                FetchOrientation::Prior
+            } else if self.eat_kw("FIRST") {
+                FetchOrientation::First
+            } else if self.eat_kw("LAST") {
+                FetchOrientation::Last
+            } else if self.eat_kw("ABSOLUTE") {
+                FetchOrientation::Absolute(Box::new(self.parse_expr()?))
+            } else if self.eat_kw("RELATIVE") {
+                FetchOrientation::Relative(Box::new(self.parse_expr()?))
+            } else {
+                FetchOrientation::Next
+            };
+            let _ = self.eat_kw("FROM");
+            let (name, is_global, is_var) = self.parse_cursor_target()?;
+            let mut into_vars = Vec::new();
+            if self.eat_kw("INTO") {
+                loop {
+                    match self.advance() {
+                        Some(Token {
+                            kind: TokenKind::Var(v),
+                            ..
+                        }) => into_vars.push(v.clone()),
+                        _ => return Err(self.unexpected()),
+                    }
+                    if !self.eat_tok(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+            }
+            return Ok(Stmt::FetchCursor {
+                orientation,
+                name,
+                is_global,
+                is_var,
+                into_vars,
+            });
+        }
+        if self.eat_kw("BACKUP") {
+            let is_log = if self.eat_kw("LOG") {
+                true
+            } else {
+                self.expect_kw("DATABASE")?;
+                false
+            };
+            let name = self.parse_identifier()?;
+            self.expect_kw("TO")?;
+            self.expect_kw("DISK")?;
+            self.expect_tok(&TokenKind::Eq)?;
+            let disk_path = match self.advance() {
+                Some(Token {
+                    kind: TokenKind::StringLit { value, .. },
+                    ..
+                }) => value.clone(),
+                _ => return Err(self.unexpected()),
+            };
+            while self.eat_kw("WITH") || self.eat_tok(&TokenKind::Comma) {
+                while !self.is_stmt_end() && !self.is_eof() {
+                    self.advance();
+                }
+            }
+            return Ok(if is_log {
+                Stmt::BackupLog { name, disk_path }
+            } else {
+                Stmt::BackupDatabase { name, disk_path }
+            });
+        }
+        if self.eat_kw("RESTORE") {
+            let is_log = if self.eat_kw("LOG") {
+                true
+            } else {
+                self.expect_kw("DATABASE")?;
+                false
+            };
+            let name = self.parse_identifier()?;
+            let disk_path = if self.eat_kw("FROM") {
+                self.expect_kw("DISK")?;
+                self.expect_tok(&TokenKind::Eq)?;
+                match self.advance() {
+                    Some(Token {
+                        kind: TokenKind::StringLit { value, .. },
+                        ..
+                    }) => value.clone(),
+                    _ => return Err(self.unexpected()),
+                }
+            } else {
+                String::new()
+            };
+            let mut replace = false;
+            let mut stop_at = None;
+            let mut recovery = true;
+            if self.eat_kw("WITH") {
+                while !self.is_stmt_end() && !self.is_eof() {
+                    if self.eat_kw("REPLACE") {
+                        replace = true;
+                        let _ = self.eat_tok(&TokenKind::Comma);
+                        continue;
+                    }
+                    if self.eat_kw("NORECOVERY") {
+                        recovery = false;
+                        let _ = self.eat_tok(&TokenKind::Comma);
+                        continue;
+                    }
+                    if self.eat_kw("RECOVERY") {
+                        recovery = true;
+                        let _ = self.eat_tok(&TokenKind::Comma);
+                        continue;
+                    }
+                    if self.eat_kw("STOPAT") {
+                        self.expect_tok(&TokenKind::Eq)?;
+                        let val = match self.advance() {
+                            Some(Token {
+                                kind: TokenKind::StringLit { value, .. },
+                                ..
+                            }) => value.clone(),
+                            _ => return Err(self.unexpected()),
+                        };
+                        stop_at = Some(val);
+                        let _ = self.eat_tok(&TokenKind::Comma);
+                        continue;
+                    }
+                    self.advance();
+                }
+            }
+            return Ok(if is_log {
+                Stmt::RestoreLog {
+                    name,
+                    disk_path,
+                    stop_at,
+                    recovery,
+                }
+            } else {
+                Stmt::RestoreDatabase {
+                    name,
+                    disk_path,
+                    replace,
+                    stop_at,
+                    recovery,
+                }
+            });
+        }
+        if self.eat_kw("RETURN") {
+            let expr = if self.is_stmt_end() {
+                None
+            } else {
+                Some(self.parse_expr()?)
+            };
+            return Ok(Stmt::Return(expr));
+        }
+        if self.eat_kw("PRINT") {
+            return Ok(Stmt::Print(self.parse_expr()?));
+        }
+        if self.eat_kw("THROW") {
+            if self.is_stmt_end() {
+                return Ok(Stmt::Throw(None));
+            }
+            let num = self.parse_expr()?;
+            self.expect_tok(&TokenKind::Comma)?;
+            let msg = self.parse_expr()?;
+            self.expect_tok(&TokenKind::Comma)?;
+            let state = self.parse_expr()?;
+            return Ok(Stmt::Throw(Some((num, msg, state))));
+        }
+        if self.eat_kw("RAISERROR") {
+            self.expect_tok(&TokenKind::LParen)?;
+            let message = self.parse_expr()?;
+            self.expect_tok(&TokenKind::Comma)?;
+            let severity = self.parse_expr()?;
+            self.expect_tok(&TokenKind::Comma)?;
+            let state = self.parse_expr()?;
+            let mut args = Vec::new();
+            while self.eat_tok(&TokenKind::Comma) {
+                args.push(self.parse_expr()?);
+            }
+            self.expect_tok(&TokenKind::RParen)?;
+            return Ok(Stmt::RaisError {
+                message,
+                severity,
+                state,
+                args,
+            });
+        }
+        if self.eat_kw("TRUNCATE") {
+            self.expect_kw("TABLE")?;
+            let name = self.parse_object_name()?;
+            return Ok(Stmt::TruncateTable { name });
+        }
+        if (self.check_kw("ENABLE") || self.check_kw("DISABLE")) && self.check_kw_at(1, "TRIGGER") {
+            let enable = self.eat_kw("ENABLE");
+            if !enable {
+                self.advance();
+            }
+            self.expect_kw("TRIGGER")?;
+            let triggers = if self.eat_kw("ALL") {
+                None
+            } else {
+                let mut list = vec![self.parse_object_name()?];
+                while self.eat_tok(&TokenKind::Comma) {
+                    list.push(self.parse_object_name()?);
+                }
+                Some(list)
+            };
+            self.expect_kw("ON")?;
+            let scope = self.parse_trigger_scope()?;
+            return Ok(Stmt::ToggleTrigger {
+                enable,
+                triggers,
+                scope,
+            });
+        }
+        if self.eat_kw("DBCC") {
+            return self.parse_dbcc();
+        }
+        if self.eat_kw("GOTO") {
+            let label = self.parse_identifier()?;
+            return Ok(Stmt::Goto(label));
+        }
+        if self.eat_kw("WAITFOR") {
+            if self.eat_kw("DELAY") {
+                let expr = self.parse_expr()?;
+                return Ok(Stmt::WaitForDelay(expr));
+            }
+            if self.eat_kw("TIME") {
+                let expr = self.parse_expr()?;
+                return Ok(Stmt::WaitForTime(expr));
+            }
+            if self.eat_tok(&TokenKind::LParen) {
+                let mut stmt = self.parse_receive()?;
+                self.expect_tok(&TokenKind::RParen)?;
+                if self.eat_tok(&TokenKind::Comma) && self.eat_kw("TIMEOUT") {
+                    let t_expr = self.parse_expr()?;
+                    if let Stmt::ReceiveFromQueue { ref mut timeout_ms, .. } = stmt {
+                        *timeout_ms = Some(t_expr);
+                    }
+                }
+                return Ok(stmt);
+            }
+            return Err(self.unexpected());
+        }
+        if self.check_kw("BULK") && self.check_kw_at(1, "INSERT") {
+            return self.parse_bulk_insert();
+        }
+        if self.eat_kw("SEND") {
+            self.expect_kw("ON")?;
+            self.expect_kw("CONVERSATION")?;
+            let handle = self.parse_expr()?;
+            let message_type = if self.eat_kw("MESSAGE") {
+                self.expect_kw("TYPE")?;
+                Some(self.parse_ident_or_string()?)
+            } else {
+                None
+            };
+            let body = if self.eat_tok(&TokenKind::LParen) {
+                let b = self.parse_expr()?;
+                self.expect_tok(&TokenKind::RParen)?;
+                Some(b)
+            } else {
+                None
+            };
+            return Ok(Stmt::SendOnConversation {
+                handle,
+                message_type,
+                body,
+            });
+        }
+        if self.check_kw("RECEIVE") {
+            return self.parse_receive();
+        }
+        if self.check_kw("END") && self.check_kw_at(1, "CONVERSATION") {
+            self.advance(); // END
+            self.advance(); // CONVERSATION
+            let handle = self.parse_expr()?;
+            return Ok(Stmt::EndConversation { handle });
+        }
+        if matches!(
+            self.peek(),
+            Some(Token {
+                kind: TokenKind::Ident(_) | TokenKind::BracketIdent(_),
+                ..
+            })
+        ) && matches!(
+            self.peek_n(1),
+            Some(Token {
+                kind: TokenKind::Colon,
+                ..
+            })
+        )
+        {
+            let label = self.parse_identifier()?;
+            self.advance(); // consume ':'
+            return Ok(Stmt::Label(label));
+        }
+
+        if let Some(Token {
+            kind:
+                TokenKind::Ident(s)
+                | TokenKind::BracketIdent(s)
+                | TokenKind::QuotedIdent(s),
+            ..
+        }) = self.peek().cloned()
+        {
+            let up = s.to_ascii_uppercase();
+            let is_reserved_non_proc = is_stmt_start_kw(&up)
+                || matches!(
+                    up.as_str(),
+                    "END"
+                        | "ELSE"
+                        | "CATCH"
+                        | "WHEN"
+                        | "THEN"
+                        | "GO"
+                        | "FROM"
+                        | "WHERE"
+                        | "GROUP"
+                        | "ORDER"
+                        | "HAVING"
+                        | "UNION"
+                        | "INTERSECT"
+                        | "EXCEPT"
+                        | "JOIN"
+                        | "INNER"
+                        | "LEFT"
+                        | "RIGHT"
+                        | "FULL"
+                        | "CROSS"
+                        | "ON"
+                        | "AS"
+                        | "AND"
+                        | "OR"
+                        | "NOT"
+                        | "NULL"
+                        | "INTO"
+                        | "VALUES"
+                        | "OUTPUT"
+                );
+            if !is_reserved_non_proc {
+                let saved = self.pos;
+                if let Ok(exec_stmt) = self.parse_exec_body(true)
+                    && self.is_stmt_end()
+                {
+                    return Ok(Stmt::Exec(exec_stmt));
+                }
+                self.pos = saved;
+            }
+        }
+
+        Err(self.unexpected())
+    }
+
+    fn is_standalone_go(&self) -> bool {
+        let Some(cur) = self.peek() else {
+            return false;
+        };
+        if !matches!(&cur.kind, TokenKind::Ident(s) if s.eq_ignore_ascii_case("GO")) {
+            return false;
+        }
+        let line_start = self.pos == 0 || self.tokens[self.pos - 1].span.line < cur.span.line;
+        if !line_start {
+            return false;
+        }
+        let after_idx = if matches!(
+            self.peek_n(1),
+            Some(Token {
+                kind: TokenKind::IntLit(_),
+                span,
+                ..
+            }) if span.line == cur.span.line
+        ) {
+            2
+        } else {
+            1
+        };
+        match self.peek_n(after_idx) {
+            None => true,
+            Some(next) => next.span.line > cur.span.line || matches!(next.kind, TokenKind::Semicolon),
+        }
+    }
+
+    fn is_block_begin(&self) -> bool {
+        self.check_kw("BEGIN")
+            && !self.check_kw_at(1, "TRAN")
+            && !self.check_kw_at(1, "TRANSACTION")
+            && !self.check_kw_at(1, "TRY")
+            && !self.check_kw_at(1, "DIALOG")
+    }
+
+    fn skip_module_with_options(&mut self) {
+        if !self.eat_kw("WITH") {
+            return;
+        }
+        while !self.is_eof() {
+            if self.eat_kw("EXECUTE") {
+                if self.eat_kw("AS") && !self.is_eof() {
+                    self.advance(); // CALLER | SELF | OWNER | 'user' | N'user'
+                }
+            } else if self.eat_kw("RETURNS") {
+                if self.eat_kw("NULL") && self.eat_kw("ON") && self.eat_kw("NULL") {
+                    let _ = self.eat_kw("INPUT");
+                }
+            } else if self.eat_kw("CALLED") {
+                if self.eat_kw("ON") && self.eat_kw("NULL") {
+                    let _ = self.eat_kw("INPUT");
+                }
+            } else if self.eat_kw("INLINE") {
+                if self.eat_tok(&TokenKind::Eq) && !self.is_eof() {
+                    self.advance();
+                }
+            } else if self.eat_kw("RECOMPILE")
+                || self.eat_kw("ENCRYPTION")
+                || self.eat_kw("SCHEMABINDING")
+                || self.eat_kw("NATIVE_COMPILATION")
+            {
+            } else {
+                break;
+            }
+            if !self.eat_tok(&TokenKind::Comma) {
+                break;
+            }
+        }
+    }
+
+    fn is_stmt_end(&self) -> bool {
+        if self.is_eof()
+            || self.check_tok(&TokenKind::Semicolon)
+            || self.check_kw("GO")
+            || (self.check_kw("END") && !self.check_kw_at(1, "CONVERSATION"))
+            || self.check_kw("ELSE")
+            || self.check_kw("CATCH")
+        {
+            return true;
+        }
+        if (self.check_kw("ENABLE") || self.check_kw("DISABLE")) && self.check_kw_at(1, "TRIGGER")
+        {
+            return true;
+        }
+        matches!(
+            self.peek(),
+            Some(Token { kind: TokenKind::Ident(s), .. }) if is_stmt_start_kw(s)
+        )
+    }
+
+    fn parse_identifier(&mut self) -> Result<String, SqlError> {
+        match self.advance() {
+            Some(Token {
+                kind:
+                    TokenKind::Ident(s)
+                    | TokenKind::BracketIdent(s)
+                    | TokenKind::QuotedIdent(s)
+                    | TokenKind::TempTable(s)
+                    | TokenKind::GlobalTempTable(s),
+                ..
+            }) => Ok(s.clone()),
+            _ => Err(self.unexpected()),
+        }
+    }
+
+    fn parse_object_name_or_var(&mut self) -> Result<ObjectName, SqlError> {
+        if let Some(Token {
+            kind: TokenKind::Var(v),
+            ..
+        }) = self.peek().cloned()
+        {
+            self.advance();
+            return Ok(ObjectName::single(format!("@{v}")));
+        }
+        self.parse_object_name()
+    }
+
+    fn parse_object_name(&mut self) -> Result<ObjectName, SqlError> {
+        while self.eat_tok(&TokenKind::Dot) {}
+        let mut parts = vec![self.parse_identifier()?];
+        while self.eat_tok(&TokenKind::Dot) {
+            if self.check_tok(&TokenKind::Dot) {
+                // `db..Table` omits schema -> treat missing middle part as "dbo"
+                parts.push("dbo".to_string());
+                self.advance();
+                parts.push(self.parse_identifier()?);
+            } else {
+                parts.push(self.parse_identifier()?);
+            }
+        }
+        Ok(ObjectName { parts })
+    }
+
+    fn parse_sql_type(&mut self) -> Result<SqlType, SqlError> {
+        self.parse_sql_type_with_default_len(1)
+    }
+
+    fn parse_sql_type_or_alias(&mut self) -> Result<SqlType, SqlError> {
+        self.parse_sql_type_or_alias_with_default_len(1)
+    }
+
+    fn parse_sql_type_or_alias_with_default_len(
+        &mut self,
+        default_len: u16,
+    ) -> Result<SqlType, SqlError> {
+        if self.check_tok_at(1, &TokenKind::Dot) && !self.check_kw("SYS") {
+            let obj = self.parse_object_name()?;
+            return Ok(SqlType::UserDefined(obj.display()));
+        }
+        let saved = self.pos;
+        match self.parse_sql_type_with_default_len(default_len) {
+            Ok(ty) => Ok(ty),
+            Err(orig_err) => {
+                self.pos = saved;
+                if let Ok(obj) = self.parse_object_name()
+                    && !self.check_tok(&TokenKind::LParen)
+                {
+                    return Ok(SqlType::UserDefined(obj.display()));
+                }
+                self.pos = saved;
+                Err(orig_err)
+            }
+        }
+    }
+
+    fn parse_sql_type_with_default_len(&mut self, default_len: u16) -> Result<SqlType, SqlError> {
+        let mut name = self.parse_identifier()?;
+        if name.eq_ignore_ascii_case("SYS") && self.eat_tok(&TokenKind::Dot) {
+            name = self.parse_identifier()?;
+        }
+        let mut upper = name.to_ascii_uppercase();
+        if upper == "DOUBLE" {
+            let _ = self.eat_kw("PRECISION");
+            upper = "FLOAT".to_string();
+        } else if upper == "DEC" {
+            upper = "DECIMAL".to_string();
+        } else if upper == "NATIONAL" {
+            let next = self.parse_identifier()?.to_ascii_uppercase();
+            if next == "CHARACTER" || next == "CHAR" {
+                upper = if self.eat_kw("VARYING") {
+                    "NVARCHAR".to_string()
+                } else {
+                    "NCHAR".to_string()
+                };
+            } else if next == "TEXT" {
+                upper = "NTEXT".to_string();
+            } else {
+                return Err(self.syntax_err(format!("Unsupported type 'NATIONAL {next}'.")));
+            }
+        } else if (upper == "CHARACTER" || upper == "CHAR") && self.eat_kw("VARYING") {
+            upper = "VARCHAR".to_string();
+        } else if upper == "CHARACTER" {
+            upper = "CHAR".to_string();
+        } else if upper == "BINARY" && self.eat_kw("VARYING") {
+            upper = "VARBINARY".to_string();
+        }
+
+        if self.eat_tok(&TokenKind::LParen) {
+            let ty = match upper.as_str() {
+                "DECIMAL" | "NUMERIC" => {
+                    let p = self.parse_u8()?;
+                    let s = if self.eat_tok(&TokenKind::Comma) {
+                        self.parse_u8()?
+                    } else {
+                        0
+                    };
+                    SqlType::Decimal {
+                        precision: p,
+                        scale: s,
+                    }
+                }
+                "CHAR" => SqlType::Char(self.parse_bounded_len("char", 8000)?),
+                "VARCHAR" => {
+                    if self.eat_kw("MAX") {
+                        SqlType::VarChar(None)
+                    } else {
+                        SqlType::VarChar(Some(self.parse_bounded_len("varchar", 8000)?))
+                    }
+                }
+                "NCHAR" => SqlType::NChar(self.parse_bounded_len("nchar", 4000)?),
+                "NVARCHAR" => {
+                    if self.eat_kw("MAX") {
+                        SqlType::NVarChar(None)
+                    } else {
+                        SqlType::NVarChar(Some(self.parse_bounded_len("nvarchar", 4000)?))
+                    }
+                }
+                "BINARY" => SqlType::Binary(self.parse_bounded_len("binary", 8000)?),
+                "VARBINARY" => {
+                    if self.eat_kw("MAX") {
+                        SqlType::VarBinary(None)
+                    } else {
+                        SqlType::VarBinary(Some(self.parse_bounded_len("varbinary", 8000)?))
+                    }
+                }
+                "TIME" => SqlType::Time(self.parse_u8()?),
+                "DATETIME2" => SqlType::DateTime2(self.parse_u8()?),
+                "DATETIMEOFFSET" => SqlType::DateTimeOffset(self.parse_u8()?),
+                "FLOAT" => {
+                    let _bits = self.parse_u16()?;
+                    SqlType::Float
+                }
+                "VECTOR" => {
+                    let dims = self.parse_u16()?;
+                    if dims == 0 || dims > 1998 {
+                        return Err(self.syntax_err("VECTOR dimensions must be between 1 and 1998."));
+                    }
+                    SqlType::Vector(dims)
+                }
+                "XML" => {
+                    let _ = self.eat_kw("CONTENT") || self.eat_kw("DOCUMENT");
+                    let _schema = self.parse_object_name()?;
+                    SqlType::Xml
+                }
+                _ => return Err(self.syntax_err(format!("Unsupported type '{name}'."))),
+            };
+            self.expect_tok(&TokenKind::RParen)?;
+            return Ok(ty);
+        }
+
+        Ok(match upper.as_str() {
+            "BIT" => SqlType::Bit,
+            "TINYINT" => SqlType::TinyInt,
+            "SMALLINT" => SqlType::SmallInt,
+            "INT" | "INTEGER" => SqlType::Int,
+            "BIGINT" => SqlType::BigInt,
+            "REAL" => SqlType::Real,
+            "FLOAT" => SqlType::Float,
+            "DECIMAL" | "NUMERIC" => SqlType::Decimal {
+                precision: 18,
+                scale: 0,
+            },
+            "MONEY" => SqlType::Money,
+            "SMALLMONEY" => SqlType::SmallMoney,
+            "CHAR" => SqlType::Char(default_len),
+            "VARCHAR" => SqlType::VarChar(Some(default_len)),
+            "TEXT" => SqlType::VarChar(None),
+            "NCHAR" => SqlType::NChar(default_len),
+            "NVARCHAR" => SqlType::NVarChar(Some(default_len)),
+            "NTEXT" => SqlType::NVarChar(None),
+            "XML" => SqlType::Xml,
+            "JSON" => SqlType::Json,
+            "HIERARCHYID" => SqlType::HierarchyId,
+            "SQL_VARIANT" => SqlType::SqlVariant,
+            "GEOMETRY" => SqlType::Geometry,
+            "GEOGRAPHY" => SqlType::Geography,
+            "BINARY" => SqlType::Binary(default_len),
+            "VARBINARY" => {
+                if default_len == 1 {
+                    SqlType::VarBinary(None)
+                } else {
+                    SqlType::VarBinary(Some(default_len))
+                }
+            }
+            "IMAGE" => SqlType::VarBinary(None),
+            "UNIQUEIDENTIFIER" => SqlType::UniqueIdentifier,
+            "DATE" => SqlType::Date,
+            "TIME" => SqlType::Time(7),
+            "DATETIME" => SqlType::DateTime,
+            "SMALLDATETIME" => SqlType::SmallDateTime,
+            "DATETIME2" => SqlType::DateTime2(7),
+            "DATETIMEOFFSET" => SqlType::DateTimeOffset(7),
+            "ROWVERSION" | "TIMESTAMP" => SqlType::RowVersion,
+            "SYSNAME" => SqlType::NVarChar(Some(128)),
+            _ => return Err(self.syntax_err(format!("Unknown data type '{name}'."))),
+        })
+    }
+
+    fn parse_u8(&mut self) -> Result<u8, SqlError> {
+        match self.advance() {
+            Some(Token {
+                kind: TokenKind::IntLit(s),
+                span,
+                ..
+            }) => s
+                .parse::<u8>()
+                .map_err(|_| SqlError::syntax("Invalid numeric length/scale.", span.line)),
+            _ => Err(self.unexpected()),
+        }
+    }
+
+    fn parse_bounded_len(&mut self, ty_name: &str, max_len: u64) -> Result<u16, SqlError> {
+        match self.advance() {
+            Some(Token {
+                kind: TokenKind::IntLit(s),
+                ..
+            }) => {
+                let n = s.parse::<u64>().unwrap_or(u64::MAX);
+                if n == 0 || n > max_len {
+                    return Err(SqlError::new(
+                        131,
+                        15,
+                        2,
+                        format!(
+                            "The size ({n}) given to the type '{ty_name}' exceeds the maximum allowed for any data type ({max_len})."
+                        ),
+                    ));
+                }
+                Ok(n as u16)
+            }
+            _ => Err(self.unexpected()),
+        }
+    }
+
+    fn parse_u16(&mut self) -> Result<u16, SqlError> {
+        match self.advance() {
+            Some(Token {
+                kind: TokenKind::IntLit(s),
+                span,
+                ..
+            }) => s
+                .parse::<u16>()
+                .map_err(|_| SqlError::syntax("Invalid numeric length.", span.line)),
+            _ => Err(self.unexpected()),
+        }
+    }
+
+    fn parse_i64_lit(&mut self) -> Result<i64, SqlError> {
+        let neg = self.eat_tok(&TokenKind::Minus);
+        match self.advance() {
+            Some(Token {
+                kind: TokenKind::IntLit(s),
+                span,
+                ..
+            }) => {
+                if neg && s == "9223372036854775808" {
+                    return Ok(i64::MIN);
+                }
+                let v = s
+                    .parse::<i64>()
+                    .map_err(|_| SqlError::syntax("Invalid integer literal.", span.line))?;
+                Ok(if neg { -v } else { v })
+            }
+            _ => Err(self.unexpected()),
+        }
+    }
+
+    // ---- Statements ----
+
+
+}
+
+fn is_stmt_start_kw(s: &str) -> bool {
+    matches!(
+        s.to_ascii_uppercase().as_str(),
+        "SELECT"
+            | "INSERT"
+            | "UPDATE"
+            | "DELETE"
+            | "MERGE"
+            | "CREATE"
+            | "DROP"
+            | "ALTER"
+            | "USE"
+            | "DECLARE"
+            | "SET"
+            | "IF"
+            | "WHILE"
+            | "BREAK"
+            | "CONTINUE"
+            | "BEGIN"
+            | "COMMIT"
+            | "ROLLBACK"
+            | "SAVE"
+            | "EXEC"
+            | "EXECUTE"
+            | "RETURN"
+            | "PRINT"
+            | "THROW"
+            | "RAISERROR"
+            | "TRUNCATE"
+            | "DBCC"
+            | "GOTO"
+            | "WAITFOR"
+            | "SEND"
+            | "RECEIVE"
+            | "BULK"
+            | "GRANT"
+            | "DENY"
+            | "REVOKE"
+            | "REVERT"
+            | "CHECKPOINT"
+            | "WITH"
+            | "OPEN"
+            | "CLOSE"
+            | "DEALLOCATE"
+            | "FETCH"
+    )
+}
+
+fn is_reserved_expr_kw(s: &str) -> bool {
+    matches!(
+        s.to_ascii_uppercase().as_str(),
+        "FROM"
+            | "WHERE"
+            | "GROUP"
+            | "HAVING"
+            | "WINDOW"
+            | "ORDER"
+            | "SELECT"
+            | "INSERT"
+            | "UPDATE"
+            | "DELETE"
+            | "MERGE"
+            | "USING"
+            | "MATCHED"
+            | "CREATE"
+            | "DROP"
+            | "ALTER"
+            | "BEGIN"
+            | "END"
+            | "ELSE"
+            | "WHEN"
+            | "THEN"
+            | "AND"
+            | "OR"
+            | "NOT"
+            | "IN"
+            | "BETWEEN"
+            | "LIKE"
+            | "IS"
+            | "AS"
+            | "ON"
+            | "JOIN"
+            | "INNER"
+            | "OUTER"
+            | "CROSS"
+            | "FULL"
+            | "UNION"
+            | "INTERSECT"
+            | "EXCEPT"
+            | "INTO"
+            | "VALUES"
+            | "SET"
+            | "DECLARE"
+            | "IF"
+            | "WHILE"
+            | "RETURN"
+            | "EXEC"
+            | "EXECUTE"
+            | "CATCH"
+            | "TRY"
+            | "THROW"
+            | "PRINT"
+            | "WITH"
+            | "DISTINCT"
+            | "TOP"
+            | "BY"
+            | "ASC"
+            | "DESC"
+    )
+}
+
+fn is_clause_boundary_kw(s: &str) -> bool {
+    matches!(
+        s.to_ascii_uppercase().as_str(),
+        "FROM"
+            | "WHERE"
+            | "GROUP"
+            | "HAVING"
+            | "WINDOW"
+            | "ORDER"
+            | "UNION"
+            | "INTERSECT"
+            | "EXCEPT"
+            | "INTO"
+            | "SET"
+            | "VALUES"
+            | "OUTPUT"
+            | "END"
+            | "ELSE"
+            | "CATCH"
+            | "WHEN"
+            | "THEN"
+            | "ON"
+            | "INNER"
+            | "LEFT"
+            | "RIGHT"
+            | "FULL"
+            | "CROSS"
+            | "OUTER"
+            | "JOIN"
+            | "APPLY"
+            | "FETCH"
+            | "FOR"
+            | "OPTION"
+            | "WITH"
+            | "PIVOT"
+            | "UNPIVOT"
+            | "TABLESAMPLE"
+            | "REPEATABLE"
+            | "BEGIN"
+            | "COMMIT"
+            | "ROLLBACK"
+            | "DECLARE"
+            | "IF"
+            | "WHILE"
+            | "RETURN"
+            | "EXEC"
+            | "EXECUTE"
+            | "PRINT"
+            | "THROW"
+            | "RAISERROR"
+            | "SELECT"
+            | "INSERT"
+            | "UPDATE"
+            | "DELETE"
+            | "MERGE"
+            | "USING"
+            | "MATCHED"
+            | "CREATE"
+            | "DROP"
+            | "ALTER"
+            | "USE"
+            | "OPEN"
+            | "CLOSE"
+            | "DEALLOCATE"
+            | "BREAK"
+            | "CONTINUE"
+            | "WAITFOR"
+            | "SAVE"
+            | "REVERT"
+            | "CHECKPOINT"
+            | "TRUNCATE"
+            | "DBCC"
+            | "GOTO"
+    )
+}
+
+fn is_table_hint_kw(s: &str) -> bool {
+    matches!(
+        s.to_ascii_uppercase().as_str(),
+        "NOLOCK"
+            | "READUNCOMMITTED"
+            | "ROWLOCK"
+            | "UPDLOCK"
+            | "HOLDLOCK"
+            | "XLOCK"
+            | "READPAST"
+            | "PAGLOCK"
+            | "TABLOCK"
+            | "TABLOCKX"
+            | "READCOMMITTED"
+            | "READCOMMITTEDLOCK"
+            | "REPEATABLEREAD"
+            | "SERIALIZABLE"
+            | "SNAPSHOT"
+            | "NOWAIT"
+            | "NOEXPAND"
+            | "KEEPIDENTITY"
+            | "KEEPDEFAULTS"
+            | "IGNORE_CONSTRAINTS"
+            | "IGNORE_TRIGGERS"
+    )
+}
+
+fn is_reserved_tsql_keyword(s: &str) -> bool {
+    is_reserved_expr_kw(s)
+        || matches!(
+            s.to_ascii_uppercase().as_str(),
+            "TABLE"
+                | "INTO"
+                | "VALUES"
+                | "SET"
+                | "BY"
+                | "OR"
+                | "AND"
+                | "IN"
+                | "IS"
+                | "NULL"
+                | "NOT"
+                | "DEFAULT"
+                | "PRIMARY"
+                | "KEY"
+                | "FOREIGN"
+                | "REFERENCES"
+                | "CONSTRAINT"
+                | "CHECK"
+                | "UNIQUE"
+                | "INDEX"
+                | "VIEW"
+                | "PROCEDURE"
+                | "FUNCTION"
+                | "TRIGGER"
+                | "DATABASE"
+                | "SCHEMA"
+                | "CASE"
+                | "WHEN"
+                | "THEN"
+                | "TOP"
+                | "DISTINCT"
+                | "ASC"
+                | "DESC"
+                | "BETWEEN"
+                | "LIKE"
+                | "EXISTS"
+                | "OUTPUT"
+        )
+}

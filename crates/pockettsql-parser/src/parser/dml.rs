@@ -1,0 +1,433 @@
+use super::*;
+
+impl<'a> Parser<'a> {
+    pub(super) fn parse_insert(&mut self) -> Result<InsertStmt, SqlError> {
+        self.expect_kw("INSERT")?;
+        let top = self.parse_top_clause()?;
+        let _ = self.eat_kw("INTO");
+        let table = self.parse_object_name_or_var()?;
+        self.skip_table_hints()?;
+
+        let columns = if self.check_tok(&TokenKind::LParen)
+            && !self.check_kw_at(1, "SELECT")
+            && !self.check_kw_at(1, "WITH")
+        {
+            self.advance();
+            let cols = self.parse_ident_list()?;
+            self.expect_tok(&TokenKind::RParen)?;
+            cols
+        } else {
+            Vec::new()
+        };
+
+        let output = self.parse_output_clause()?;
+
+        let source = if self.eat_kw("VALUES") {
+            let mut rows = Vec::new();
+            loop {
+                self.expect_tok(&TokenKind::LParen)?;
+                let mut row = Vec::new();
+                if !self.check_tok(&TokenKind::RParen) {
+                    loop {
+                        if self.eat_kw("DEFAULT") {
+                            row.push(Expr::Default);
+                        } else {
+                            row.push(self.parse_expr()?);
+                        }
+                        if !self.eat_tok(&TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                }
+                self.expect_tok(&TokenKind::RParen)?;
+                rows.push(row);
+                if !self.eat_tok(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            InsertSource::Values(rows)
+        } else if self.eat_kw("DEFAULT") {
+            self.expect_kw("VALUES")?;
+            InsertSource::DefaultValues
+        } else if self.check_kw("EXEC") || self.check_kw("EXECUTE") {
+            InsertSource::Exec(self.parse_exec()?)
+        } else {
+            InsertSource::Select(Box::new(self.parse_select()?))
+        };
+
+        Ok(InsertStmt {
+            table,
+            top,
+            columns,
+            output,
+            source,
+        })
+    }
+
+    pub(super) fn parse_insert_bulk(&mut self) -> Result<Stmt, SqlError> {
+        self.expect_kw("INSERT")?;
+        self.expect_kw("BULK")?;
+        let table = self.parse_object_name()?;
+        let mut columns = Vec::new();
+        if self.eat_tok(&TokenKind::LParen) {
+            if !self.check_tok(&TokenKind::RParen) {
+                loop {
+                    let col_name = self.parse_identifier()?;
+                    let sql_type = self.parse_sql_type_or_alias()?;
+                let _ = self.eat_kw("VARYING");
+                if self.eat_kw("NOT") {
+                    self.expect_kw("NULL")?;
+                } else {
+                    let _ = self.eat_kw("NULL");
+                }
+                    if self.eat_kw("COLLATE") {
+                        let _ = self.parse_identifier()?;
+                    }
+                    if self.eat_kw("NOT") {
+                        self.expect_kw("NULL")?;
+                    } else {
+                        let _ = self.eat_kw("NULL");
+                    }
+                    columns.push((col_name, sql_type));
+                    if !self.eat_tok(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+            }
+            self.expect_tok(&TokenKind::RParen)?;
+        }
+        let mut keep_identity = false;
+        if self.eat_kw("WITH") && self.eat_tok(&TokenKind::LParen) {
+            while !self.is_eof() && !self.check_tok(&TokenKind::RParen) {
+                if self.check_kw("KEEP_IDENTITY") {
+                    keep_identity = true;
+                }
+                if self.eat_tok(&TokenKind::Comma) {
+                    continue;
+                }
+                self.advance();
+                if self.eat_tok(&TokenKind::Eq) && !self.is_eof() && !self.check_tok(&TokenKind::RParen) {
+                    self.advance();
+                }
+            }
+            self.expect_tok(&TokenKind::RParen)?;
+        }
+        Ok(Stmt::InsertBulk {
+            table,
+            columns,
+            keep_identity,
+        })
+    }
+
+    pub(super) fn parse_update(&mut self) -> Result<UpdateStmt, SqlError> {
+        self.expect_kw("UPDATE")?;
+        let top = self.parse_top_clause()?;
+        let target = self.parse_object_name_or_var()?;
+        self.skip_table_hints()?;
+        self.expect_kw("SET")?;
+
+        let mut assignments = Vec::new();
+        let mut var_assignments = Vec::new();
+        let mut xml_modifies = Vec::new();
+        loop {
+            if let Some(Token {
+                kind: TokenKind::Var(v),
+                ..
+            }) = self.peek().cloned()
+            {
+                self.advance();
+                self.expect_tok(&TokenKind::Eq)?;
+                let val = self.parse_expr()?;
+                var_assignments.push((v, val));
+                if !self.eat_tok(&TokenKind::Comma) {
+                    break;
+                }
+                continue;
+            }
+            // Optional qualifier e.g. `u.Col = ...` or `Col.modify('...')` or `u.Col.modify('...')`
+            let mut col = self.parse_identifier()?;
+            if self.eat_tok(&TokenKind::Dot) {
+                let next = self.parse_identifier()?;
+                if next.eq_ignore_ascii_case("modify") && self.check_tok(&TokenKind::LParen) {
+                    self.expect_tok(&TokenKind::LParen)?;
+                    let dml = self.parse_ident_or_string()?;
+                    self.expect_tok(&TokenKind::RParen)?;
+                    xml_modifies.push((col, dml));
+                    if !self.eat_tok(&TokenKind::Comma) {
+                        break;
+                    }
+                    continue;
+                }
+                col = next;
+                if self.eat_tok(&TokenKind::Dot) {
+                    let m = self.parse_identifier()?;
+                    if m.eq_ignore_ascii_case("modify") && self.check_tok(&TokenKind::LParen) {
+                        self.expect_tok(&TokenKind::LParen)?;
+                        let dml = self.parse_ident_or_string()?;
+                        self.expect_tok(&TokenKind::RParen)?;
+                        xml_modifies.push((col, dml));
+                        if !self.eat_tok(&TokenKind::Comma) {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+            }
+            self.expect_tok(&TokenKind::Eq)?;
+            let val = self.parse_expr()?;
+            assignments.push((col, val));
+            if !self.eat_tok(&TokenKind::Comma) && !self.check_kw("CONSTRAINT") {
+                break;
+            }
+        }
+
+        let output = self.parse_output_clause()?;
+        let from = if self.eat_kw("FROM") {
+            self.parse_from_list()?
+        } else {
+            Vec::new()
+        };
+        let where_clause = if self.eat_kw("WHERE") {
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+
+        Ok(UpdateStmt {
+            ctes: Vec::new(),
+            top,
+            target,
+            alias: None,
+            assignments,
+            var_assignments,
+            xml_modifies,
+            output,
+            from,
+            where_clause,
+        })
+    }
+
+    pub(super) fn parse_delete(&mut self) -> Result<DeleteStmt, SqlError> {
+        self.expect_kw("DELETE")?;
+        let top = self.parse_top_clause()?;
+        let _ = self.eat_kw("FROM");
+        let target = self.parse_object_name_or_var()?;
+        self.skip_table_hints()?;
+        let alias = self.parse_optional_alias(false)?;
+        self.skip_table_hints()?;
+        let output = self.parse_output_clause()?;
+        let from = if self.eat_kw("FROM") {
+            self.parse_from_list()?
+        } else {
+            Vec::new()
+        };
+        let where_clause = if self.eat_kw("WHERE") {
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+
+        Ok(DeleteStmt {
+            ctes: Vec::new(),
+            top,
+            target,
+            alias,
+            output,
+            from,
+            where_clause,
+        })
+    }
+
+    pub(super) fn parse_merge(&mut self) -> Result<MergeStmt, SqlError> {
+        self.expect_kw("MERGE")?;
+        let _ = self.eat_kw("INTO");
+        let target = self.parse_object_name_or_var()?;
+        self.skip_table_hints()?;
+        let target_alias = self.parse_optional_alias(false)?;
+        self.skip_table_hints()?;
+        self.expect_kw("USING")?;
+        let source = self.parse_table_factor()?;
+        self.expect_kw("ON")?;
+        let on = self.parse_expr()?;
+
+        let mut when_clauses = Vec::new();
+        while self.eat_kw("WHEN") {
+            let not_matched = self.eat_kw("NOT");
+            self.expect_kw("MATCHED")?;
+            if not_matched {
+                let by_source = if self.eat_kw("BY") {
+                    if self.eat_kw("SOURCE") {
+                        true
+                    } else {
+                        self.expect_kw("TARGET")?;
+                        false
+                    }
+                } else {
+                    false
+                };
+                let condition = if self.eat_kw("AND") {
+                    Some(self.parse_expr()?)
+                } else {
+                    None
+                };
+                self.expect_kw("THEN")?;
+                if by_source {
+                    let action = self.parse_merge_matched_action()?;
+                    when_clauses.push(MergeWhen::NotMatchedBySource { condition, action });
+                } else {
+                    self.expect_kw("INSERT")?;
+                    let columns = if self.eat_tok(&TokenKind::LParen) {
+                        let cols = self.parse_ident_list()?;
+                        self.expect_tok(&TokenKind::RParen)?;
+                        cols
+                    } else {
+                        Vec::new()
+                    };
+                    self.expect_kw("VALUES")?;
+                    self.expect_tok(&TokenKind::LParen)?;
+                    let mut values = Vec::new();
+                    if !self.check_tok(&TokenKind::RParen) {
+                        loop {
+                            values.push(self.parse_expr()?);
+                            if !self.eat_tok(&TokenKind::Comma) {
+                                break;
+                            }
+                        }
+                    }
+                    self.expect_tok(&TokenKind::RParen)?;
+                    when_clauses.push(MergeWhen::NotMatchedByTarget {
+                        condition,
+                        columns,
+                        values,
+                    });
+                }
+            } else {
+                let condition = if self.eat_kw("AND") {
+                    Some(self.parse_expr()?)
+                } else {
+                    None
+                };
+                self.expect_kw("THEN")?;
+                let action = self.parse_merge_matched_action()?;
+                when_clauses.push(MergeWhen::Matched { condition, action });
+            }
+        }
+
+        if when_clauses.is_empty() {
+            return Err(self.syntax_err("MERGE requires at least one WHEN clause."));
+        }
+
+        let output = self.parse_output_clause()?;
+        Ok(MergeStmt {
+            target,
+            target_alias,
+            source,
+            on,
+            when_clauses,
+            output,
+        })
+    }
+
+    pub(super) fn parse_merge_matched_action(&mut self) -> Result<MergeMatchedAction, SqlError> {
+        if self.eat_kw("DELETE") {
+            return Ok(MergeMatchedAction::Delete);
+        }
+        self.expect_kw("UPDATE")?;
+        self.expect_kw("SET")?;
+        let mut sets = Vec::new();
+        loop {
+            let mut col = self.parse_identifier()?;
+            if self.eat_tok(&TokenKind::Dot) {
+                col = self.parse_identifier()?;
+            }
+            self.expect_tok(&TokenKind::Eq)?;
+            let val = self.parse_expr()?;
+            sets.push((col, val));
+            if !self.eat_tok(&TokenKind::Comma) && !self.check_kw("CONSTRAINT") {
+                break;
+            }
+        }
+        Ok(MergeMatchedAction::Update(sets))
+    }
+
+    // ---- DDL ----
+
+
+    pub(super) fn parse_bulk_insert(&mut self) -> Result<Stmt, SqlError> {
+        self.expect_kw("BULK")?;
+        self.expect_kw("INSERT")?;
+        let table = self.parse_object_name()?;
+        self.expect_kw("FROM")?;
+        let path = match self.advance() {
+            Some(Token {
+                kind: TokenKind::StringLit { value, .. },
+                ..
+            }) => value.clone(),
+            _ => return Err(self.syntax_err("BULK INSERT expects string file path.")),
+        };
+        let mut field_terminator = "\t".to_string();
+        let mut row_terminator = "\n".to_string();
+        let mut first_row = 1usize;
+        let mut last_row = None;
+        let mut keep_nulls = false;
+        if self.eat_kw("WITH") && self.eat_tok(&TokenKind::LParen) {
+            while !self.check_tok(&TokenKind::RParen) && !self.is_eof() {
+                let opt = self.parse_identifier()?.to_ascii_uppercase();
+                match opt.as_str() {
+                    "FIELDTERMINATOR" => {
+                        self.expect_tok(&TokenKind::Eq)?;
+                        if let Some(Token {
+                            kind: TokenKind::StringLit { value, .. },
+                            ..
+                        }) = self.advance()
+                        {
+                            field_terminator = value.replace("\\t", "\t").replace("\\n", "\n");
+                        }
+                    }
+                    "ROWTERMINATOR" => {
+                        self.expect_tok(&TokenKind::Eq)?;
+                        if let Some(Token {
+                            kind: TokenKind::StringLit { value, .. },
+                            ..
+                        }) = self.advance()
+                        {
+                            row_terminator = value
+                                .replace("\\r", "\r")
+                                .replace("\\n", "\n")
+                                .replace("\\t", "\t");
+                        }
+                    }
+                    "FIRSTROW" => {
+                        self.expect_tok(&TokenKind::Eq)?;
+                        first_row = self.parse_i64_lit()?.max(1) as usize;
+                    }
+                    "LASTROW" => {
+                        self.expect_tok(&TokenKind::Eq)?;
+                        last_row = Some(self.parse_i64_lit()?.max(1) as usize);
+                    }
+                    "KEEPNULLS" => {
+                        keep_nulls = true;
+                    }
+                    _ => {
+                        if self.eat_tok(&TokenKind::Eq) {
+                            let _ = self.advance();
+                        }
+                    }
+                }
+                let _ = self.eat_tok(&TokenKind::Comma);
+            }
+            self.expect_tok(&TokenKind::RParen)?;
+        }
+        Ok(Stmt::BulkInsert {
+            table,
+            path,
+            field_terminator,
+            row_terminator,
+            first_row,
+            last_row,
+            keep_nulls,
+        })
+    }
+
+
+}

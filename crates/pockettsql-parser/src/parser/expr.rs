@@ -1,0 +1,1058 @@
+use super::*;
+
+impl<'a> Parser<'a> {
+    pub fn parse_expr(&mut self) -> Result<Expr, SqlError> {
+        self.parse_expr_bp(0)
+    }
+
+    pub(super) fn parse_expr_bp(&mut self, min_bp: u8) -> Result<Expr, SqlError> {
+        let mut lhs = self.parse_prefix()?;
+
+        loop {
+            // Postfix / special SQL predicates
+            if self.check_kw("IS") {
+                if 30 < min_bp {
+                    break;
+                }
+                self.advance();
+                let negated = self.eat_kw("NOT");
+                if self.eat_kw("DISTINCT") {
+                    self.expect_kw("FROM")?;
+                    let rhs = self.parse_expr_bp(31)?;
+                    lhs = Expr::IsDistinctFrom {
+                        left: Box::new(lhs),
+                        right: Box::new(rhs),
+                        negated,
+                    };
+                    continue;
+                }
+                self.expect_kw("NULL")?;
+                lhs = Expr::IsNull {
+                    expr: Box::new(lhs),
+                    negated,
+                };
+                continue;
+            }
+
+            if self.check_kw("NOT") && (self.check_kw_at(1, "IN") || self.check_kw_at(1, "BETWEEN") || self.check_kw_at(1, "LIKE")) {
+                if 30 < min_bp {
+                    break;
+                }
+                self.advance(); // NOT
+                lhs = self.parse_sql_predicate(lhs, true)?;
+                continue;
+            }
+
+            if self.check_kw("IN") || self.check_kw("BETWEEN") || self.check_kw("LIKE") {
+                if 30 < min_bp {
+                    break;
+                }
+                lhs = self.parse_sql_predicate(lhs, false)?;
+                continue;
+            }
+
+            let Some((op, l_bp, r_bp)) = self.peek_infix_op() else {
+                break;
+            };
+            if l_bp < min_bp {
+                break;
+            }
+            self.advance();
+            if matches!(
+                op,
+                BinaryOp::Eq
+                    | BinaryOp::Neq
+                    | BinaryOp::Lt
+                    | BinaryOp::Le
+                    | BinaryOp::Gt
+                    | BinaryOp::Ge
+            ) && (self.check_kw("ALL") || self.check_kw("ANY") || self.check_kw("SOME"))
+                && matches!(self.peek_n(1), Some(Token { kind: TokenKind::LParen, .. }))
+            {
+                let q = if self.eat_kw("ALL") {
+                    Quantifier::All
+                } else {
+                    self.advance(); // ANY or SOME
+                    Quantifier::Any
+                };
+                self.expect_tok(&TokenKind::LParen)?;
+                let subquery = Box::new(self.parse_select()?);
+                self.expect_tok(&TokenKind::RParen)?;
+                lhs = Expr::QuantifiedCompare {
+                    left: Box::new(lhs),
+                    op,
+                    quantifier: q,
+                    subquery,
+                };
+                continue;
+            }
+            let rhs = self.parse_expr_bp(r_bp)?;
+            lhs = Expr::BinaryOp {
+                op,
+                left: Box::new(lhs),
+                right: Box::new(rhs),
+            };
+        }
+
+        Ok(lhs)
+    }
+
+    pub(super) fn parse_sql_predicate(&mut self, lhs: Expr, negated: bool) -> Result<Expr, SqlError> {
+        if self.eat_kw("IN") {
+            self.expect_tok(&TokenKind::LParen)?;
+            if self.check_kw("SELECT") || self.check_kw("WITH") {
+                let subquery = Box::new(self.parse_select()?);
+                self.expect_tok(&TokenKind::RParen)?;
+                return Ok(Expr::InSubquery {
+                    expr: Box::new(lhs),
+                    subquery,
+                    negated,
+                });
+            }
+            let mut list = Vec::new();
+            if !self.check_tok(&TokenKind::RParen) {
+                loop {
+                    list.push(self.parse_expr()?);
+                    if !self.eat_tok(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+            }
+            self.expect_tok(&TokenKind::RParen)?;
+            return Ok(Expr::InList {
+                expr: Box::new(lhs),
+                list,
+                negated,
+            });
+        }
+        if self.eat_kw("BETWEEN") {
+            let low = self.parse_expr_bp(35)?;
+            self.expect_kw("AND")?;
+            let high = self.parse_expr_bp(35)?;
+            return Ok(Expr::Between {
+                expr: Box::new(lhs),
+                low: Box::new(low),
+                high: Box::new(high),
+                negated,
+            });
+        }
+        if self.eat_kw("LIKE") {
+            let pattern = self.parse_expr_bp(35)?;
+            let escape = if self.eat_kw("ESCAPE") {
+                Some(Box::new(self.parse_expr_bp(35)?))
+            } else {
+                None
+            };
+            return Ok(Expr::Like {
+                expr: Box::new(lhs),
+                pattern: Box::new(pattern),
+                escape,
+                negated,
+            });
+        }
+        Err(self.unexpected())
+    }
+
+    pub(super) fn peek_infix_op(&self) -> Option<(BinaryOp, u8, u8)> {
+        if self.check_kw("OR") {
+            return Some((BinaryOp::Or, 10, 11));
+        }
+        if self.check_kw("AND") {
+            return Some((BinaryOp::And, 20, 21));
+        }
+        let tok = self.peek()?;
+        match tok.kind {
+            TokenKind::Eq => Some((BinaryOp::Eq, 30, 31)),
+            TokenKind::Neq => Some((BinaryOp::Neq, 30, 31)),
+            TokenKind::Lt => Some((BinaryOp::Lt, 30, 31)),
+            TokenKind::Le => Some((BinaryOp::Le, 30, 31)),
+            TokenKind::Gt => Some((BinaryOp::Gt, 30, 31)),
+            TokenKind::Ge => Some((BinaryOp::Ge, 30, 31)),
+            TokenKind::Pipe => Some((BinaryOp::BitOr, 40, 41)),
+            TokenKind::PipePipe => Some((BinaryOp::Concat, 50, 51)),
+            TokenKind::Caret => Some((BinaryOp::BitXor, 42, 43)),
+            TokenKind::Amp => Some((BinaryOp::BitAnd, 44, 45)),
+            TokenKind::Plus => Some((BinaryOp::Add, 50, 51)),
+            TokenKind::Minus => Some((BinaryOp::Sub, 50, 51)),
+            TokenKind::Star => Some((BinaryOp::Mul, 60, 61)),
+            TokenKind::Slash => Some((BinaryOp::Div, 60, 61)),
+            TokenKind::Percent => Some((BinaryOp::Mod, 60, 61)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn parse_prefix(&mut self) -> Result<Expr, SqlError> {
+        if self.eat_tok(&TokenKind::Plus) {
+            return Ok(Expr::Unary {
+                op: UnaryOp::Plus,
+                expr: Box::new(self.parse_expr_bp(70)?),
+            });
+        }
+        if self.eat_tok(&TokenKind::Minus) {
+            return Ok(Expr::Unary {
+                op: UnaryOp::Minus,
+                expr: Box::new(self.parse_expr_bp(70)?),
+            });
+        }
+        if self.eat_tok(&TokenKind::Tilde) {
+            return Ok(Expr::Unary {
+                op: UnaryOp::BitNot,
+                expr: Box::new(self.parse_expr_bp(70)?),
+            });
+        }
+        if self.eat_kw("NOT") {
+            if self.eat_kw("EXISTS") {
+                self.expect_tok(&TokenKind::LParen)?;
+                let subquery = Box::new(self.parse_select()?);
+                self.expect_tok(&TokenKind::RParen)?;
+                return Ok(Expr::Exists {
+                    subquery,
+                    negated: true,
+                });
+            }
+            return Ok(Expr::Unary {
+                op: UnaryOp::Not,
+                expr: Box::new(self.parse_expr_bp(25)?),
+            });
+        }
+        self.parse_primary()
+    }
+
+    pub(super) fn parse_paren_expr_list(&mut self) -> Result<Vec<Expr>, SqlError> {
+        self.expect_tok(&TokenKind::LParen)?;
+        let mut args = Vec::new();
+        if !self.check_tok(&TokenKind::RParen) {
+            loop {
+                args.push(self.parse_expr()?);
+                if !self.eat_tok(&TokenKind::Comma) {
+                    break;
+                }
+            }
+        }
+        self.expect_tok(&TokenKind::RParen)?;
+        Ok(args)
+    }
+
+    pub(super) fn parse_primary(&mut self) -> Result<Expr, SqlError> {
+        let mut expr = self.parse_primary_atom()?;
+        loop {
+            if self.eat_tok(&TokenKind::ColonColon) {
+                let method = self.parse_identifier()?;
+                let args = self.parse_paren_expr_list()?;
+                let type_name = match expr {
+                    Expr::Ident(s) => s,
+                    Expr::CompoundIdent(parts) => parts.join("."),
+                    _ => return Err(self.syntax_err("Expected type name before '::'.")),
+                };
+                expr = Expr::StaticMethodCall {
+                    type_name,
+                    method,
+                    args,
+                };
+            } else if self.eat_tok(&TokenKind::Dot) {
+                let method = self.parse_identifier()?;
+                if self.check_tok(&TokenKind::LParen) {
+                    let args = self.parse_paren_expr_list()?;
+                    expr = Expr::MethodCall {
+                        target: Box::new(expr),
+                        method,
+                        args,
+                    };
+                } else {
+                    expr = match expr {
+                        Expr::Ident(s) => Expr::CompoundIdent(vec![s, method]),
+                        Expr::CompoundIdent(mut parts) => {
+                            parts.push(method);
+                            Expr::CompoundIdent(parts)
+                        }
+                        other => Expr::MethodCall {
+                            target: Box::new(other),
+                            method,
+                            args: Vec::new(),
+                        },
+                    };
+                }
+            } else if self.eat_kw("COLLATE") {
+                let collation = self.parse_identifier()?;
+                expr = Expr::Collate {
+                    expr: Box::new(expr),
+                    collation,
+                };
+            } else if self.check_kw("AT") && self.check_kw_at(1, "TIME") && self.check_kw_at(2, "ZONE")
+            {
+                self.advance();
+                self.advance();
+                self.advance();
+                let tz = self.parse_primary_atom()?;
+                expr = Expr::AtTimeZone {
+                    expr: Box::new(expr),
+                    tz: Box::new(tz),
+                };
+            } else {
+                break;
+            }
+        }
+        Ok(expr)
+    }
+
+    pub(super) fn parse_primary_atom(&mut self) -> Result<Expr, SqlError> {
+        if self.eat_kw("NULL") {
+            return Ok(Expr::Null);
+        }
+        if self.eat_kw("TRUE") {
+            return Ok(Expr::Bool(true));
+        }
+        if self.eat_kw("FALSE") {
+            return Ok(Expr::Bool(false));
+        }
+        if self.eat_kw("EXISTS") {
+            self.expect_tok(&TokenKind::LParen)?;
+            let subquery = Box::new(self.parse_select()?);
+            self.expect_tok(&TokenKind::RParen)?;
+            return Ok(Expr::Exists {
+                subquery,
+                negated: false,
+            });
+        }
+        if self.eat_kw("CASE") {
+            return self.parse_case();
+        }
+        if self.check_kw("UPDATE") && self.check_tok_at(1, &TokenKind::LParen) {
+            self.advance();
+            self.expect_tok(&TokenKind::LParen)?;
+            let col_name = self.parse_identifier()?;
+            self.expect_tok(&TokenKind::RParen)?;
+            return Ok(Expr::FunctionCall {
+                name: ObjectName::single("UPDATE"),
+                distinct: false,
+                args: vec![FunctionArg::Expr(Expr::Ident(col_name))],
+                within_group: None,
+                over: None,
+                ignore_nulls: false,
+            });
+        }
+        if self.check_kw("CAST") || self.check_kw("TRY_CAST") || self.check_kw("TRY_PARSE") {
+            let is_try_parse = self.check_kw("TRY_PARSE");
+            let is_try = self.check_kw("TRY_CAST") || is_try_parse;
+            self.advance();
+            self.expect_tok(&TokenKind::LParen)?;
+            let expr = Box::new(self.parse_expr()?);
+            self.expect_kw("AS")?;
+            let sql_type = self.parse_sql_type_or_alias_with_default_len(30)?;
+            if is_try_parse && self.eat_kw("USING") {
+                let _ = self.parse_expr()?;
+            }
+            self.expect_tok(&TokenKind::RParen)?;
+            return Ok(Expr::Cast {
+                expr,
+                sql_type,
+                is_try,
+            });
+        }
+        if self.check_kw("CONVERT") || self.check_kw("TRY_CONVERT") {
+            let is_try = self.check_kw("TRY_CONVERT");
+            self.advance();
+            self.expect_tok(&TokenKind::LParen)?;
+            let sql_type = self.parse_sql_type_or_alias_with_default_len(30)?;
+            self.expect_tok(&TokenKind::Comma)?;
+            let expr = Box::new(self.parse_expr()?);
+            let style = if self.eat_tok(&TokenKind::Comma) {
+                Some(Box::new(self.parse_expr()?))
+            } else {
+                None
+            };
+            self.expect_tok(&TokenKind::RParen)?;
+            return Ok(Expr::Convert {
+                sql_type,
+                expr,
+                style,
+                is_try,
+            });
+        }
+
+        if self.check_kw("NEXT") && self.check_kw_at(1, "VALUE") {
+            self.advance();
+            self.advance();
+            self.expect_kw("FOR")?;
+            let seq = self.parse_object_name()?;
+            return Ok(Expr::NextValueFor(seq));
+        }
+        if self.eat_tok(&TokenKind::LParen) {
+            if self.check_kw("SELECT") || self.check_kw("WITH") {
+                let sq = Box::new(self.parse_select()?);
+                self.expect_tok(&TokenKind::RParen)?;
+                return Ok(Expr::Subquery(sq));
+            }
+            let e = self.parse_expr()?;
+            self.expect_tok(&TokenKind::RParen)?;
+            return Ok(e);
+        }
+
+        match self.peek().cloned() {
+            Some(Token {
+                kind: TokenKind::IntLit(s),
+                ..
+            }) => {
+                self.advance();
+                Ok(Expr::Int(s))
+            }
+            Some(Token {
+                kind: TokenKind::FloatLit(s),
+                ..
+            }) => {
+                self.advance();
+                Ok(Expr::Float(s))
+            }
+            Some(Token {
+                kind: TokenKind::StringLit { value, is_unicode },
+                ..
+            }) => {
+                self.advance();
+                Ok(Expr::String { value, is_unicode })
+            }
+            Some(Token {
+                kind: TokenKind::HexLit(bytes),
+                ..
+            }) => {
+                self.advance();
+                Ok(Expr::Binary(bytes))
+            }
+            Some(Token {
+                kind: TokenKind::Var(v),
+                ..
+            }) => {
+                self.advance();
+                Ok(Expr::Var(v))
+            }
+            Some(Token {
+                kind: TokenKind::SysVar(v),
+                ..
+            }) => {
+                self.advance();
+                Ok(Expr::SysVar(v))
+            }
+            Some(Token {
+                kind: TokenKind::DollarIdent(d),
+                span,
+                ..
+            }) => {
+                if d.eq_ignore_ascii_case("$action") {
+                    self.advance();
+                    Ok(Expr::DollarAction)
+                } else if d.eq_ignore_ascii_case("$partition") {
+                    self.advance();
+                    self.expect_tok(&TokenKind::Dot)?;
+                    let pf = self.parse_identifier()?;
+                    self.expect_tok(&TokenKind::LParen)?;
+                    let arg = self.parse_expr()?;
+                    self.expect_tok(&TokenKind::RParen)?;
+                    Ok(Expr::FunctionCall {
+                        name: ObjectName {
+                            parts: vec!["$PARTITION".into(), pf],
+                        },
+                        distinct: false,
+                        args: vec![FunctionArg::Expr(arg)],
+                        within_group: None,
+                        over: None,
+                        ignore_nulls: false,
+                    })
+                } else {
+                    Err(SqlError::syntax(
+                        format!("Unsupported special identifier '{d}'."),
+                        span.line,
+                    ))
+                }
+            }
+            Some(Token {
+                kind:
+                    TokenKind::Ident(s)
+                    | TokenKind::TempTable(s)
+                    | TokenKind::GlobalTempTable(s),
+                ..
+            }) if !is_reserved_expr_kw(&s) => {
+                let obj = self.parse_object_name()?;
+                if self.eat_tok(&TokenKind::LParen) {
+                    let fn_up = obj.table_name().to_ascii_uppercase();
+                    if obj.parts.len() == 1 && fn_up == "JSON_OBJECT" {
+                        let mut pairs = Vec::new();
+                        let mut absent_on_null = false;
+                        while !self.check_tok(&TokenKind::RParen) && !self.is_eof() {
+                            if self.check_kw("NULL") && self.check_kw_at(1, "ON") {
+                                self.advance();
+                                self.advance();
+                                self.expect_kw("NULL")?;
+                                absent_on_null = false;
+                                break;
+                            }
+                            if self.check_kw("ABSENT") && self.check_kw_at(1, "ON") {
+                                self.advance();
+                                self.advance();
+                                self.expect_kw("NULL")?;
+                                absent_on_null = true;
+                                break;
+                            }
+                            let key = self.parse_expr()?;
+                            self.expect_tok(&TokenKind::Colon)?;
+                            let val = self.parse_expr()?;
+                            pairs.push((key, val));
+                            if !self.eat_tok(&TokenKind::Comma) {
+                                if self.check_kw("NULL") && self.check_kw_at(1, "ON") {
+                                    self.advance();
+                                    self.advance();
+                                    self.expect_kw("NULL")?;
+                                    absent_on_null = false;
+                                } else if self.check_kw("ABSENT") && self.check_kw_at(1, "ON") {
+                                    self.advance();
+                                    self.advance();
+                                    self.expect_kw("NULL")?;
+                                    absent_on_null = true;
+                                }
+                                break;
+                            }
+                        }
+                        self.expect_tok(&TokenKind::RParen)?;
+                        return Ok(Expr::JsonObject {
+                            pairs,
+                            absent_on_null,
+                        });
+                    }
+                    if obj.parts.len() == 1 && fn_up == "JSON_ARRAY" {
+                        let mut items = Vec::new();
+                        let mut absent_on_null = true;
+                        while !self.check_tok(&TokenKind::RParen) && !self.is_eof() {
+                            if self.check_kw("NULL") && self.check_kw_at(1, "ON") {
+                                self.advance();
+                                self.advance();
+                                self.expect_kw("NULL")?;
+                                absent_on_null = false;
+                                break;
+                            }
+                            if self.check_kw("ABSENT") && self.check_kw_at(1, "ON") {
+                                self.advance();
+                                self.advance();
+                                self.expect_kw("NULL")?;
+                                absent_on_null = true;
+                                break;
+                            }
+                            items.push(self.parse_expr()?);
+                            if !self.eat_tok(&TokenKind::Comma) {
+                                if self.check_kw("NULL") && self.check_kw_at(1, "ON") {
+                                    self.advance();
+                                    self.advance();
+                                    self.expect_kw("NULL")?;
+                                    absent_on_null = false;
+                                } else if self.check_kw("ABSENT") && self.check_kw_at(1, "ON") {
+                                    self.advance();
+                                    self.advance();
+                                    self.expect_kw("NULL")?;
+                                    absent_on_null = true;
+                                }
+                                break;
+                            }
+                        }
+                        self.expect_tok(&TokenKind::RParen)?;
+                        return Ok(Expr::JsonArray {
+                            items,
+                            absent_on_null,
+                        });
+                    }
+                    if obj.parts.len() == 1 && fn_up == "JSON_OBJECTAGG" {
+                        let key = Box::new(self.parse_expr()?);
+                        self.expect_tok(&TokenKind::Colon)?;
+                        let value = Box::new(self.parse_expr()?);
+                        let mut absent_on_null = false;
+                        if self.check_kw("NULL") && self.check_kw_at(1, "ON") {
+                            self.advance();
+                            self.advance();
+                            self.expect_kw("NULL")?;
+                            absent_on_null = false;
+                        } else if self.check_kw("ABSENT") && self.check_kw_at(1, "ON") {
+                            self.advance();
+                            self.advance();
+                            self.expect_kw("NULL")?;
+                            absent_on_null = true;
+                        }
+                        self.expect_tok(&TokenKind::RParen)?;
+                        return Ok(Expr::JsonObjectAgg {
+                            key,
+                            value,
+                            absent_on_null,
+                        });
+                    }
+                    if obj.parts.len() == 1 && fn_up == "JSON_ARRAYAGG" {
+                        let value = Box::new(self.parse_expr()?);
+                        let order_by = if self.eat_kw("ORDER") {
+                            self.expect_kw("BY")?;
+                            self.parse_order_by_list()?
+                        } else {
+                            Vec::new()
+                        };
+                        let mut absent_on_null = true;
+                        if self.check_kw("NULL") && self.check_kw_at(1, "ON") {
+                            self.advance();
+                            self.advance();
+                            self.expect_kw("NULL")?;
+                            absent_on_null = false;
+                        } else if self.check_kw("ABSENT") && self.check_kw_at(1, "ON") {
+                            self.advance();
+                            self.advance();
+                            self.expect_kw("NULL")?;
+                            absent_on_null = true;
+                        }
+                        self.expect_tok(&TokenKind::RParen)?;
+                        return Ok(Expr::JsonArrayAgg {
+                            value,
+                            order_by,
+                            absent_on_null,
+                        });
+                    }
+                    let distinct = self.eat_kw("DISTINCT");
+                    let mut args = Vec::new();
+                    if obj.table_name().eq_ignore_ascii_case("TRIM")
+                        && !self.check_tok(&TokenKind::RParen)
+                    {
+                        if self.eat_kw("LEADING") || self.eat_kw("TRAILING") || self.eat_kw("BOTH") {
+                            let chars_expr = if !self.check_kw("FROM") {
+                                Some(self.parse_expr()?)
+                            } else {
+                                None
+                            };
+                            self.expect_kw("FROM")?;
+                            let target_expr = self.parse_expr()?;
+                            args.push(FunctionArg::Expr(target_expr));
+                            if let Some(ce) = chars_expr {
+                                args.push(FunctionArg::Expr(ce));
+                            }
+                        } else {
+                            let first = self.parse_expr()?;
+                            if self.eat_kw("FROM") {
+                                let target = self.parse_expr()?;
+                                args.push(FunctionArg::Expr(target));
+                                args.push(FunctionArg::Expr(first));
+                            } else {
+                                args.push(FunctionArg::Expr(first));
+                                while self.eat_tok(&TokenKind::Comma) {
+                                    args.push(FunctionArg::Expr(self.parse_expr()?));
+                                }
+                            }
+                        }
+                    } else if !self.check_tok(&TokenKind::RParen) {
+                        let fn_up = obj.table_name().to_ascii_uppercase();
+                        loop {
+                            if args.is_empty()
+                                && (fn_up == "CONTAINS" || fn_up == "FREETEXT")
+                                && self.eat_tok(&TokenKind::LParen)
+                            {
+                                let cols = self.parse_ident_list()?;
+                                self.expect_tok(&TokenKind::RParen)?;
+                                args.push(FunctionArg::Expr(Expr::String {
+                                    value: format!("__COLS__:{}", cols.join(",")),
+                                    is_unicode: false,
+                                }));
+                            } else if self.eat_tok(&TokenKind::Star) {
+                                args.push(FunctionArg::Star);
+                            } else if self.check_kw("DEFAULT")
+                                && matches!(
+                                    self.peek_n(1),
+                                    Some(Token {
+                                        kind: TokenKind::Comma | TokenKind::RParen,
+                                        ..
+                                    })
+                                )
+                            {
+                                self.advance();
+                                args.push(FunctionArg::Expr(Expr::Default));
+                            } else {
+                                args.push(FunctionArg::Expr(self.parse_expr()?));
+                            }
+                            if !self.eat_tok(&TokenKind::Comma) {
+                                break;
+                            }
+                        }
+                    }
+                    self.expect_tok(&TokenKind::RParen)?;
+                    let ignore_nulls = if self.eat_kw("IGNORE") {
+                        self.expect_kw("NULLS")?;
+                        true
+                    } else if self.eat_kw("RESPECT") {
+                        self.expect_kw("NULLS")?;
+                        false
+                    } else {
+                        false
+                    };
+                    let within_group = if self.eat_kw("WITHIN") {
+                        self.expect_kw("GROUP")?;
+                        self.expect_tok(&TokenKind::LParen)?;
+                        self.expect_kw("ORDER")?;
+                        self.expect_kw("BY")?;
+                        let ob = self.parse_order_by_list()?;
+                        self.expect_tok(&TokenKind::RParen)?;
+                        Some(ob)
+                    } else {
+                        None
+                    };
+                    let over = if self.eat_kw("OVER") {
+                        if self.check_tok(&TokenKind::LParen) {
+                            Some(self.parse_parenthesized_window_spec()?)
+                        } else {
+                            let wref = self.parse_identifier()?;
+                            Some(WindowSpec {
+                                window_ref: Some(wref),
+                                partition_by: Vec::new(),
+                                order_by: Vec::new(),
+                                frame: None,
+                            })
+                        }
+                    } else {
+                        None
+                    };
+                    return Ok(Expr::FunctionCall {
+                        name: obj,
+                        distinct,
+                        args,
+                        within_group,
+                        over,
+                        ignore_nulls,
+                    });
+                }
+                if obj.parts.len() == 1 {
+                    Ok(Expr::Ident(obj.parts.into_iter().next().unwrap()))
+                } else {
+                    Ok(Expr::CompoundIdent(obj.parts))
+                }
+            }
+            Some(Token {
+                kind: TokenKind::BracketIdent(_) | TokenKind::QuotedIdent(_),
+                ..
+            }) => {
+                let is_quoted_ident = matches!(
+                    self.peek(),
+                    Some(Token {
+                        kind: TokenKind::QuotedIdent(_),
+                        ..
+                    })
+                );
+                let obj = self.parse_object_name()?;
+                if self.eat_tok(&TokenKind::LParen) {
+                    let fn_up = obj.table_name().to_ascii_uppercase();
+                    if obj.parts.len() == 1 && fn_up == "JSON_OBJECT" {
+                        let mut pairs = Vec::new();
+                        let mut absent_on_null = false;
+                        while !self.check_tok(&TokenKind::RParen) && !self.is_eof() {
+                            if self.check_kw("NULL") && self.check_kw_at(1, "ON") {
+                                self.advance();
+                                self.advance();
+                                self.expect_kw("NULL")?;
+                                absent_on_null = false;
+                                break;
+                            }
+                            if self.check_kw("ABSENT") && self.check_kw_at(1, "ON") {
+                                self.advance();
+                                self.advance();
+                                self.expect_kw("NULL")?;
+                                absent_on_null = true;
+                                break;
+                            }
+                            let key = self.parse_expr()?;
+                            self.expect_tok(&TokenKind::Colon)?;
+                            let val = self.parse_expr()?;
+                            pairs.push((key, val));
+                            if !self.eat_tok(&TokenKind::Comma) {
+                                if self.check_kw("NULL") && self.check_kw_at(1, "ON") {
+                                    self.advance();
+                                    self.advance();
+                                    self.expect_kw("NULL")?;
+                                    absent_on_null = false;
+                                } else if self.check_kw("ABSENT") && self.check_kw_at(1, "ON") {
+                                    self.advance();
+                                    self.advance();
+                                    self.expect_kw("NULL")?;
+                                    absent_on_null = true;
+                                }
+                                break;
+                            }
+                        }
+                        self.expect_tok(&TokenKind::RParen)?;
+                        return Ok(Expr::JsonObject {
+                            pairs,
+                            absent_on_null,
+                        });
+                    }
+                    if obj.parts.len() == 1 && fn_up == "JSON_ARRAY" {
+                        let mut items = Vec::new();
+                        let mut absent_on_null = true;
+                        while !self.check_tok(&TokenKind::RParen) && !self.is_eof() {
+                            if self.check_kw("NULL") && self.check_kw_at(1, "ON") {
+                                self.advance();
+                                self.advance();
+                                self.expect_kw("NULL")?;
+                                absent_on_null = false;
+                                break;
+                            }
+                            if self.check_kw("ABSENT") && self.check_kw_at(1, "ON") {
+                                self.advance();
+                                self.advance();
+                                self.expect_kw("NULL")?;
+                                absent_on_null = true;
+                                break;
+                            }
+                            items.push(self.parse_expr()?);
+                            if !self.eat_tok(&TokenKind::Comma) {
+                                if self.check_kw("NULL") && self.check_kw_at(1, "ON") {
+                                    self.advance();
+                                    self.advance();
+                                    self.expect_kw("NULL")?;
+                                    absent_on_null = false;
+                                } else if self.check_kw("ABSENT") && self.check_kw_at(1, "ON") {
+                                    self.advance();
+                                    self.advance();
+                                    self.expect_kw("NULL")?;
+                                    absent_on_null = true;
+                                }
+                                break;
+                            }
+                        }
+                        self.expect_tok(&TokenKind::RParen)?;
+                        return Ok(Expr::JsonArray {
+                            items,
+                            absent_on_null,
+                        });
+                    }
+                    if obj.parts.len() == 1 && fn_up == "JSON_OBJECTAGG" {
+                        let key = Box::new(self.parse_expr()?);
+                        self.expect_tok(&TokenKind::Colon)?;
+                        let value = Box::new(self.parse_expr()?);
+                        let mut absent_on_null = false;
+                        if self.check_kw("NULL") && self.check_kw_at(1, "ON") {
+                            self.advance();
+                            self.advance();
+                            self.expect_kw("NULL")?;
+                            absent_on_null = false;
+                        } else if self.check_kw("ABSENT") && self.check_kw_at(1, "ON") {
+                            self.advance();
+                            self.advance();
+                            self.expect_kw("NULL")?;
+                            absent_on_null = true;
+                        }
+                        self.expect_tok(&TokenKind::RParen)?;
+                        return Ok(Expr::JsonObjectAgg {
+                            key,
+                            value,
+                            absent_on_null,
+                        });
+                    }
+                    if obj.parts.len() == 1 && fn_up == "JSON_ARRAYAGG" {
+                        let value = Box::new(self.parse_expr()?);
+                        let order_by = if self.eat_kw("ORDER") {
+                            self.expect_kw("BY")?;
+                            self.parse_order_by_list()?
+                        } else {
+                            Vec::new()
+                        };
+                        let mut absent_on_null = true;
+                        if self.check_kw("NULL") && self.check_kw_at(1, "ON") {
+                            self.advance();
+                            self.advance();
+                            self.expect_kw("NULL")?;
+                            absent_on_null = false;
+                        } else if self.check_kw("ABSENT") && self.check_kw_at(1, "ON") {
+                            self.advance();
+                            self.advance();
+                            self.expect_kw("NULL")?;
+                            absent_on_null = true;
+                        }
+                        self.expect_tok(&TokenKind::RParen)?;
+                        return Ok(Expr::JsonArrayAgg {
+                            value,
+                            order_by,
+                            absent_on_null,
+                        });
+                    }
+                    let distinct = self.eat_kw("DISTINCT");
+                    let mut args = Vec::new();
+                    if obj.table_name().eq_ignore_ascii_case("TRIM")
+                        && !self.check_tok(&TokenKind::RParen)
+                    {
+                        if self.eat_kw("LEADING") || self.eat_kw("TRAILING") || self.eat_kw("BOTH") {
+                            let chars_expr = if !self.check_kw("FROM") {
+                                Some(self.parse_expr()?)
+                            } else {
+                                None
+                            };
+                            self.expect_kw("FROM")?;
+                            let target_expr = self.parse_expr()?;
+                            args.push(FunctionArg::Expr(target_expr));
+                            if let Some(ce) = chars_expr {
+                                args.push(FunctionArg::Expr(ce));
+                            }
+                        } else {
+                            let first = self.parse_expr()?;
+                            if self.eat_kw("FROM") {
+                                let target = self.parse_expr()?;
+                                args.push(FunctionArg::Expr(target));
+                                args.push(FunctionArg::Expr(first));
+                            } else {
+                                args.push(FunctionArg::Expr(first));
+                                while self.eat_tok(&TokenKind::Comma) {
+                                    args.push(FunctionArg::Expr(self.parse_expr()?));
+                                }
+                            }
+                        }
+                    } else if !self.check_tok(&TokenKind::RParen) {
+                        let fn_up = obj.table_name().to_ascii_uppercase();
+                        loop {
+                            if args.is_empty()
+                                && (fn_up == "CONTAINS" || fn_up == "FREETEXT")
+                                && self.eat_tok(&TokenKind::LParen)
+                            {
+                                let cols = self.parse_ident_list()?;
+                                self.expect_tok(&TokenKind::RParen)?;
+                                args.push(FunctionArg::Expr(Expr::String {
+                                    value: format!("__COLS__:{}", cols.join(",")),
+                                    is_unicode: false,
+                                }));
+                            } else if self.eat_tok(&TokenKind::Star) {
+                                args.push(FunctionArg::Star);
+                            } else if self.check_kw("DEFAULT")
+                                && matches!(
+                                    self.peek_n(1),
+                                    Some(Token {
+                                        kind: TokenKind::Comma | TokenKind::RParen,
+                                        ..
+                                    })
+                                )
+                            {
+                                self.advance();
+                                args.push(FunctionArg::Expr(Expr::Default));
+                            } else {
+                                args.push(FunctionArg::Expr(self.parse_expr()?));
+                            }
+                            if !self.eat_tok(&TokenKind::Comma) {
+                                break;
+                            }
+                        }
+                    }
+                    self.expect_tok(&TokenKind::RParen)?;
+                    let ignore_nulls = if self.eat_kw("IGNORE") {
+                        self.expect_kw("NULLS")?;
+                        true
+                    } else if self.eat_kw("RESPECT") {
+                        self.expect_kw("NULLS")?;
+                        false
+                    } else {
+                        false
+                    };
+                    return Ok(Expr::FunctionCall {
+                        name: obj,
+                        distinct,
+                        args,
+                        within_group: None,
+                        over: None,
+                        ignore_nulls,
+                    });
+                }
+                if obj.parts.len() == 1 {
+                    let s = obj.parts.into_iter().next().unwrap();
+                    if is_quoted_ident {
+                        Ok(Expr::QuotedIdent(s))
+                    } else {
+                        Ok(Expr::Ident(s))
+                    }
+                } else {
+                    Ok(Expr::CompoundIdent(obj.parts))
+                }
+            }
+            _ => Err(self.unexpected()),
+        }
+    }
+
+    pub(super) fn parse_parenthesized_window_spec(&mut self) -> Result<WindowSpec, SqlError> {
+        self.expect_tok(&TokenKind::LParen)?;
+        let window_ref = if !self.check_tok(&TokenKind::RParen)
+            && !self.check_kw("PARTITION")
+            && !self.check_kw("ORDER")
+            && !self.check_kw("ROWS")
+            && !self.check_kw("RANGE")
+            && matches!(
+                self.peek(),
+                Some(Token {
+                    kind: TokenKind::Ident(_)
+                        | TokenKind::BracketIdent(_)
+                        | TokenKind::QuotedIdent(_),
+                    ..
+                })
+            ) {
+            Some(self.parse_identifier()?)
+        } else {
+            None
+        };
+        let partition_by = if self.eat_kw("PARTITION") {
+            self.expect_kw("BY")?;
+            let mut p = Vec::new();
+            loop {
+                p.push(self.parse_expr()?);
+                if !self.eat_tok(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            p
+        } else {
+            Vec::new()
+        };
+        let order_by = if self.eat_kw("ORDER") {
+            self.expect_kw("BY")?;
+            self.parse_order_by_list()?
+        } else {
+            Vec::new()
+        };
+        let frame = if self.check_kw("ROWS") || self.check_kw("RANGE") {
+            let start_f = self.pos;
+            while !self.is_eof() && !self.check_tok(&TokenKind::RParen) {
+                if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Minus))
+                    && matches!(self.peek_n(1).map(|t| &t.kind), Some(TokenKind::IntLit(_)))
+                {
+                    let line = self.peek().map(|t| t.span.line).unwrap_or(1);
+                    return Err(SqlError::syntax("Incorrect syntax near '-'.", line));
+                }
+                self.advance();
+            }
+            Some(self.slice_raw(start_f, self.pos))
+        } else {
+            None
+        };
+        self.expect_tok(&TokenKind::RParen)?;
+        Ok(WindowSpec {
+            window_ref,
+            partition_by,
+            order_by,
+            frame,
+        })
+    }
+
+
+    pub(super) fn parse_case(&mut self) -> Result<Expr, SqlError> {
+        let operand = if self.check_kw("WHEN") {
+            None
+        } else {
+            Some(Box::new(self.parse_expr()?))
+        };
+        let mut when_clauses = Vec::new();
+        while self.eat_kw("WHEN") {
+            let cond = self.parse_expr()?;
+            self.expect_kw("THEN")?;
+            let res = self.parse_expr()?;
+            when_clauses.push((cond, res));
+        }
+        let else_clause = if self.eat_kw("ELSE") {
+            Some(Box::new(self.parse_expr()?))
+        } else {
+            None
+        };
+        self.expect_kw("END")?;
+        Ok(Expr::Case {
+            operand,
+            when_clauses,
+            else_clause,
+        })
+    }
+}

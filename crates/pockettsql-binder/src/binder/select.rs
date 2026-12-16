@@ -1,0 +1,1407 @@
+use super::dml::set_expr_references_name;
+use super::from::lower_table_ref;
+use super::*;
+
+pub fn bind_select(
+    stmt: &SelectStmt,
+    conn: &Connection,
+    vars: &dyn SessionVarsView,
+) -> Result<BoundQuery, SqlError> {
+    let mut ctx = BindContext::new(conn, vars);
+    let mut bound = lower_select_with_ctx(stmt, &mut ctx)?;
+    bound.params = std::mem::take(&mut ctx.params);
+    bound.param_origins = std::mem::take(&mut ctx.param_origins);
+    bound.has_volatile_sysvar = ctx.has_volatile_sysvar;
+    Ok(bound)
+}
+
+pub(super) fn lower_ctes_into_prefix(
+    ctes: &[Cte],
+    max_recursion: Option<u32>,
+    ctx: &mut BindContext<'_>,
+) -> Result<(String, bool), SqlError> {
+    if ctes.is_empty() {
+        return Ok((String::new(), false));
+    }
+    let mut cte_sqls = Vec::with_capacity(ctes.len());
+    let mut any_recursive = false;
+    for cte in ctes {
+        let mut hidden_depth_col = false;
+        let sub_sql = if let SetExpr::SetOp {
+            op: SetOp::Union,
+            all,
+            left,
+            right,
+        } = &cte.query.body
+            && set_expr_references_name(right, &cte.name)
+        {
+            any_recursive = true;
+            let (mut lsql, lcols, _, _, lraw) = lower_set_expr(left, ctx, &[])?;
+            let cols: Vec<ScopeColumn> = lcols
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    let cname = cte.columns.get(i).cloned().unwrap_or_else(|| c.name.clone());
+                    ScopeColumn {
+                        qualifier: None,
+                        display_name: cname.clone(),
+                        physical_name: cname,
+                        sql_type: c.sql_type.clone(),
+                        nullable: c.nullable,
+                        is_identity: c.is_identity,
+                        computed_sql: None,
+                    }
+                })
+                .collect();
+            let max_rec_opt = max_recursion.filter(|&n| n > 0);
+            if let Some(max_rec) = max_rec_opt
+                && let SetExpr::Query(rq) = right.as_ref()
+            {
+                hidden_depth_col = true;
+                let mut cols_with_depth = cols.clone();
+                cols_with_depth.push(ScopeColumn {
+                    qualifier: None,
+                    display_name: "__pockettsql_depth".into(),
+                    physical_name: "__pockettsql_depth".into(),
+                    sql_type: SqlType::Int,
+                    nullable: false,
+                    is_identity: false,
+                    computed_sql: None,
+                });
+                ctx.ctes.insert(cte.name.to_ascii_lowercase(), cols_with_depth);
+                let mut rq_mod = rq.clone();
+                rq_mod.projection.push(SelectItem::Expr {
+                    expr: Expr::FunctionCall {
+                        name: ObjectName {
+                            parts: vec!["tsql_maxrec_step".into()],
+                        },
+                        distinct: false,
+                        args: vec![
+                            FunctionArg::Expr(Expr::Ident("__pockettsql_depth".into())),
+                            FunctionArg::Expr(Expr::Int(max_rec.to_string())),
+                        ],
+                        within_group: None,
+                        over: None,
+                        ignore_nulls: false,
+                    },
+                    alias: Some("__pockettsql_depth".into()),
+                });
+                let (rsql, _, _, _, _) = lower_query_spec(&rq_mod, ctx, &[])?;
+                lsql = format!("SELECT __rec_anc.*, 0 AS \"__pockettsql_depth\" FROM ({lsql}) AS __rec_anc");
+                ctx.ctes.insert(cte.name.to_ascii_lowercase(), cols);
+                ctx.ctes_raw_json.insert(cte.name.to_ascii_lowercase(), lraw);
+                let kw = if *all { "UNION ALL" } else { "UNION" };
+                format!("{lsql} {kw} {rsql}")
+            } else {
+                ctx.ctes.insert(cte.name.to_ascii_lowercase(), cols);
+                ctx.ctes_raw_json.insert(cte.name.to_ascii_lowercase(), lraw);
+                let (rsql, _, _, _, _) = lower_set_expr(right, ctx, &[])?;
+                let kw = if *all { "UNION ALL" } else { "UNION" };
+                format!("{lsql} {kw} {rsql}")
+            }
+        } else {
+            let sub = lower_select_with_ctx(&cte.query, ctx)?;
+            let cols: Vec<ScopeColumn> = sub
+                .columns
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    let cname = cte.columns.get(i).cloned().unwrap_or_else(|| c.name.clone());
+                    ScopeColumn {
+                        qualifier: None,
+                        display_name: cname.clone(),
+                        physical_name: cname,
+                        sql_type: c.sql_type.clone(),
+                        nullable: c.nullable,
+                        is_identity: c.is_identity,
+                        computed_sql: None,
+                    }
+                })
+                .collect();
+            ctx.ctes.insert(cte.name.to_ascii_lowercase(), cols);
+            ctx.ctes_raw_json.insert(cte.name.to_ascii_lowercase(), sub.col_is_raw_json);
+            sub.sql
+        };
+        let col_list = if cte.columns.is_empty() {
+            String::new()
+        } else {
+            let mut quoted: Vec<String> = cte.columns.iter().map(|c| sqlite_ident(c)).collect();
+            if hidden_depth_col {
+                quoted.push(sqlite_ident("__pockettsql_depth"));
+            }
+            format!(" ({})", quoted.join(", "))
+        };
+        cte_sqls.push(format!("{}{col_list} AS ({sub_sql})", sqlite_ident(&cte.name)));
+    }
+    let mut prefix = String::from(if any_recursive { "WITH RECURSIVE " } else { "WITH " });
+    prefix.push_str(&cte_sqls.join(", "));
+    prefix.push(' ');
+    Ok((prefix, any_recursive))
+}
+
+pub fn lower_select_with_ctx(
+    stmt: &SelectStmt,
+    ctx: &mut BindContext<'_>,
+) -> Result<BoundQuery, SqlError> {
+    let (cte_prefix, _) = lower_ctes_into_prefix(&stmt.ctes, stmt.max_recursion, ctx)?;
+
+    let prev_consumed = ctx.order_by_consumed_by_group_sets;
+    ctx.order_by_consumed_by_group_sets = false;
+    let (body_sql, columns, top_spec_opt, scope_for_order, col_is_raw_json) =
+        lower_set_expr(&stmt.body, ctx, &stmt.order_by)?;
+    let ob_consumed = ctx.order_by_consumed_by_group_sets;
+    ctx.order_by_consumed_by_group_sets = prev_consumed;
+
+    let mut sql = cte_prefix;
+    let wrap_setop = matches!(stmt.body, SetExpr::SetOp { .. })
+        && ((!stmt.order_by.is_empty() && !ob_consumed) || stmt.offset.is_some());
+    if wrap_setop {
+        sql.push_str(&format!("SELECT * FROM ({body_sql}) AS __setop"));
+    } else {
+        sql.push_str(&body_sql);
+    }
+
+    let mut order_clause = String::new();
+    if !stmt.order_by.is_empty() && !ob_consumed {
+        let mut obs = Vec::new();
+        for o in &stmt.order_by {
+            if let Expr::Int(n_str) = &o.expr
+                && let Ok(ord) = n_str.parse::<usize>()
+                && ord >= 1
+                && ord <= columns.len()
+            {
+                let dir = if o.asc { "ASC" } else { "DESC" };
+                obs.push(format!("{ord} {dir}"));
+                continue;
+            }
+            let dir = if o.asc { "ASC" } else { "DESC" };
+            let be = match lower_expr(&o.expr, ctx, &scope_for_order) {
+                Ok(be) => be,
+                Err(err) => {
+                    if let Expr::Ident(col_name) = &o.expr {
+                        let mut matches = columns
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, c)| c.name.eq_ignore_ascii_case(col_name));
+                        if let (Some((idx, _)), None) = (matches.next(), matches.next()) {
+                            obs.push(format!("{} {dir}", idx + 1));
+                            continue;
+                        }
+                    } else if matches!(stmt.body, SetExpr::SetOp { .. })
+                        && let Expr::CompoundIdent(parts) = &o.expr
+                        && let Some(col_name) = parts.last()
+                    {
+                        let qual_opt = if parts.len() >= 2 {
+                            Some(parts[parts.len() - 2].as_str())
+                        } else {
+                            None
+                        };
+                        let found_idx = if let Some(q) = qual_opt {
+                            scope_for_order.iter().position(|sc| {
+                                sc.qualifier
+                                    .as_deref()
+                                    .is_some_and(|sq| sq.eq_ignore_ascii_case(q))
+                                    && sc.display_name.eq_ignore_ascii_case(col_name)
+                            })
+                        } else {
+                            let mut matches = columns
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, c)| c.name.eq_ignore_ascii_case(col_name));
+                            matches.next().map(|(i, _)| i)
+                        };
+                        if let Some(idx) = found_idx {
+                            obs.push(format!("{} {dir}", idx + 1));
+                            continue;
+                        }
+                    }
+                    return Err(err);
+                }
+            };
+            if matches!(stmt.body, SetExpr::SetOp { .. })
+                && let Expr::CompoundIdent(parts) = &o.expr
+                && let Some(col_name) = parts.last()
+                && parts.len() >= 2
+            {
+                let q = parts[parts.len() - 2].as_str();
+                if let Some(idx) = scope_for_order.iter().position(|sc| {
+                    sc.qualifier
+                        .as_deref()
+                        .is_some_and(|sq| sq.eq_ignore_ascii_case(q))
+                        && sc.display_name.eq_ignore_ascii_case(col_name)
+                }) {
+                    obs.push(format!("{} {dir}", idx + 1));
+                    continue;
+                }
+            }
+            let coll = if matches!(be.sql_type, SqlType::DateTimeOffset(_)) {
+                " COLLATE DateTimeOffset_UTC"
+            } else if matches!(be.sql_type, SqlType::HierarchyId) {
+                " COLLATE TSQL_HIERARCHYID"
+            } else if be.sql_type.is_string() && !matches!(o.expr, Expr::Collate { .. }) {
+                " COLLATE SQL_Latin1_General_CP1_CI_AS"
+            } else {
+                ""
+            };
+            obs.push(format!("{}{coll} {dir}", be.sql));
+        }
+        order_clause = format!(" ORDER BY {}", obs.join(", "));
+    }
+
+    if let Some((ref top_sql, percent, with_ties)) = top_spec_opt
+        && (with_ties || percent)
+        && stmt.offset.is_none()
+    {
+        let out_select_cols: Vec<String> = columns
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let nm = if c.name.is_empty() {
+                    format!("column_{}", i + 1)
+                } else {
+                    sqlite_ident(&c.name)
+                };
+                format!("__top.{nm}")
+            })
+            .collect();
+        let filter_sql = if percent && with_ties {
+            format!("((__top.\"__pockettsql_top_rnk\" - 1) * 100) < (__top.\"__pockettsql_top_tot\" * ({top_sql})) ORDER BY __top.\"__pockettsql_top_rnk\" ASC")
+        } else if percent {
+            format!("((__top.\"__pockettsql_top_rn\" - 1) * 100) < (__top.\"__pockettsql_top_tot\" * ({top_sql})) ORDER BY __top.\"__pockettsql_top_rn\" ASC")
+        } else {
+            format!("__top.\"__pockettsql_top_rnk\" <= ({top_sql}) ORDER BY __top.\"__pockettsql_top_rnk\" ASC")
+        };
+        let rc_limit = if ctx.vars.rowcount_limit() > 0 {
+            format!(" LIMIT {}", ctx.vars.rowcount_limit())
+        } else {
+            String::new()
+        };
+        let wrapped = format!(
+            "SELECT {} FROM ({sql}) AS __top WHERE {filter_sql}{rc_limit}",
+            out_select_cols.join(", ")
+        );
+        return Ok(BoundQuery {
+            sql: wrapped,
+            params: Vec::new(),
+            param_origins: Vec::new(),
+            has_volatile_sysvar: false,
+            columns,
+            col_is_raw_json,
+        });
+    }
+
+    sql.push_str(&order_clause);
+
+    let rc = ctx.vars.rowcount_limit();
+    if let Some(off) = &stmt.offset {
+        let bo = lower_expr(off, ctx, &scope_for_order)?;
+        if let Some(fet) = &stmt.fetch {
+            let bf = lower_expr(fet, ctx, &scope_for_order)?;
+            if rc > 0 {
+                sql.push_str(&format!(" LIMIT MIN({}, {rc}) OFFSET {}", bf.sql, bo.sql));
+            } else {
+                sql.push_str(&format!(" LIMIT {} OFFSET {}", bf.sql, bo.sql));
+            }
+        } else if rc > 0 {
+            sql.push_str(&format!(" LIMIT {rc} OFFSET {}", bo.sql));
+        } else {
+            sql.push_str(&format!(" LIMIT -1 OFFSET {}", bo.sql));
+        }
+    } else if let Some((top_sql, _, _)) = top_spec_opt {
+        if rc > 0 {
+            sql.push_str(&format!(" LIMIT MIN(CAST(({top_sql}) AS INTEGER), {rc})"));
+        } else {
+            sql.push_str(&format!(" LIMIT {top_sql}"));
+        }
+    } else if rc > 0 {
+        sql.push_str(&format!(" LIMIT {rc}"));
+    }
+
+    Ok(BoundQuery {
+        sql,
+        params: Vec::new(),
+        param_origins: Vec::new(),
+        has_volatile_sysvar: false,
+        columns,
+        col_is_raw_json,
+    })
+}
+
+type TopSpec = (String, bool, bool);
+type LowerSetResult = (String, Vec<ColumnMeta>, Option<TopSpec>, Vec<ScopeColumn>, Vec<bool>);
+
+pub(super) fn lower_set_expr(
+    set_expr: &SetExpr,
+    ctx: &mut BindContext<'_>,
+    outer_order_by: &[OrderByExpr],
+) -> Result<LowerSetResult, SqlError> {
+    match set_expr {
+        SetExpr::Query(q) => lower_query_spec(q, ctx, outer_order_by),
+        SetExpr::Parenthesized(inner) => {
+            let prev_force = ctx.force_column_aliases;
+            ctx.force_column_aliases = true;
+            let sub_res = lower_select_with_ctx(inner, ctx);
+            ctx.force_column_aliases = prev_force;
+            let sub = sub_res?;
+            let scope = sub
+                .columns
+                .iter()
+                .map(|c| ScopeColumn {
+                    qualifier: None,
+                    display_name: c.name.clone(),
+                    physical_name: c.name.clone(),
+                    sql_type: c.sql_type.clone(),
+                    nullable: c.nullable,
+                    is_identity: c.is_identity,
+                    computed_sql: None,
+                })
+                .collect();
+            Ok((
+                format!("SELECT * FROM ({})", sub.sql),
+                sub.columns,
+                None,
+                scope,
+                sub.col_is_raw_json,
+            ))
+        }
+        SetExpr::SetOp {
+            op,
+            all,
+            left,
+            right,
+        } => {
+            let (lsql, mut lcols, _, lscope, lraw) = lower_set_expr(left, ctx, &[])?;
+            let (rsql, rcols, _, _, rraw) = lower_set_expr(right, ctx, &[])?;
+            let out_raw: Vec<bool> = lraw
+                .into_iter()
+                .zip(rraw)
+                .map(|(l, r)| l && r)
+                .collect();
+            for (lc, rc) in lcols.iter_mut().zip(rcols.iter()) {
+                lc.sql_type = crate::expr::widen_branch_type(lc.sql_type.clone(), &rc.sql_type);
+                lc.nullable |= rc.nullable;
+            }
+            let kw = match (op, *all) {
+                (SetOp::Union, true) => "UNION ALL",
+                (SetOp::Union, false) => "UNION",
+                (SetOp::Intersect, _) => "INTERSECT",
+                (SetOp::Except, _) => "EXCEPT",
+            };
+            let mut used = vec![false; lscope.len()];
+            let mut name_counts: HashMap<String, usize> = HashMap::new();
+            for c in &lcols {
+                if !c.name.is_empty() {
+                    *name_counts.entry(c.name.to_ascii_lowercase()).or_insert(0) += 1;
+                }
+            }
+            let out_scope: Vec<ScopeColumn> = lcols
+                .iter()
+                .map(|c| {
+                    let matched_qual = lscope.iter().enumerate().find_map(|(si, sc)| {
+                        if !used[si]
+                            && sc.qualifier.is_some()
+                            && (sc.display_name.eq_ignore_ascii_case(&c.name)
+                                || sc.physical_name.eq_ignore_ascii_case(&c.name))
+                        {
+                            used[si] = true;
+                            sc.qualifier.clone()
+                        } else {
+                            None
+                        }
+                    });
+                    let computed_sql = if !c.name.is_empty()
+                        && name_counts
+                            .get(&c.name.to_ascii_lowercase())
+                            .copied()
+                            .unwrap_or(0)
+                            == 1
+                    {
+                        Some(format!("__setop.{}", sqlite_ident(&c.name)))
+                    } else {
+                        None
+                    };
+                    ScopeColumn {
+                        qualifier: matched_qual,
+                        display_name: c.name.clone(),
+                        physical_name: c.name.clone(),
+                        sql_type: c.sql_type.clone(),
+                        nullable: c.nullable,
+                        is_identity: c.is_identity,
+                        computed_sql,
+                    }
+                })
+                .collect();
+            Ok((format!("{lsql} {kw} {rsql}"), lcols, None, out_scope, out_raw))
+        }
+    }
+}
+
+fn expr_has_grouping(e: &Expr) -> bool {
+    match e {
+        Expr::FunctionCall { name, args, .. } => {
+            let up = name.table_name().to_ascii_uppercase();
+            if up == "GROUPING" || up == "GROUPING_ID" {
+                return true;
+            }
+            args.iter().any(|a| match a {
+                FunctionArg::Expr(sub) => expr_has_grouping(sub),
+                FunctionArg::Star => false,
+            })
+        }
+        Expr::BinaryOp { left, right, .. } => expr_has_grouping(left) || expr_has_grouping(right),
+        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::Convert { expr, .. } | Expr::Collate { expr, .. } => expr_has_grouping(expr),
+        Expr::Case { operand, when_clauses, else_clause } => {
+            operand.as_deref().is_some_and(expr_has_grouping)
+                || when_clauses.iter().any(|(w, t)| expr_has_grouping(w) || expr_has_grouping(t))
+                || else_clause.as_deref().is_some_and(expr_has_grouping)
+        }
+        _ => false,
+    }
+}
+
+fn nullify_inactive_group_expr(expr: &mut Expr, all_groups: &[Expr], active_set: &[Expr]) {
+    if let Expr::FunctionCall { name, .. } = expr {
+        let up = name.table_name().to_ascii_uppercase();
+        if up == "GROUPING" || up == "GROUPING_ID" {
+            return;
+        }
+    }
+    if all_groups.iter().any(|g| exprs_match_group(g, expr))
+        && !active_set.iter().any(|a| exprs_match_group(a, expr))
+    {
+        *expr = Expr::Null;
+        return;
+    }
+    match expr {
+        Expr::BinaryOp { left, right, .. } => {
+            nullify_inactive_group_expr(left, all_groups, active_set);
+            nullify_inactive_group_expr(right, all_groups, active_set);
+        }
+        Expr::Unary { expr: inner, .. }
+        | Expr::Cast { expr: inner, .. }
+        | Expr::Convert { expr: inner, .. }
+        | Expr::Collate { expr: inner, .. } => {
+            nullify_inactive_group_expr(inner, all_groups, active_set);
+        }
+        Expr::IsNull { expr: inner, .. } => {
+            nullify_inactive_group_expr(inner, all_groups, active_set);
+        }
+        Expr::FunctionCall { args, .. } => {
+            for a in args {
+                if let FunctionArg::Expr(sub) = a {
+                    nullify_inactive_group_expr(sub, all_groups, active_set);
+                }
+            }
+        }
+        Expr::Case {
+            operand,
+            when_clauses,
+            else_clause,
+        } => {
+            if let Some(op) = operand {
+                nullify_inactive_group_expr(op, all_groups, active_set);
+            }
+            for (w, t) in when_clauses {
+                nullify_inactive_group_expr(w, all_groups, active_set);
+                nullify_inactive_group_expr(t, all_groups, active_set);
+            }
+            if let Some(el) = else_clause {
+                nullify_inactive_group_expr(el, all_groups, active_set);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn lower_query_spec(
+    q: &QuerySpec,
+    ctx: &mut BindContext<'_>,
+    outer_order_by: &[OrderByExpr],
+) -> Result<LowerSetResult, SqlError> {
+    if let Some(sets) = &q.group_by_sets
+        && !sets.is_empty()
+    {
+        let has_grouping_ob = outer_order_by.iter().any(|o| expr_has_grouping(&o.expr));
+        let mut hidden_ob_aliases: Vec<(usize, String)> = Vec::new();
+        if has_grouping_ob {
+            for (oi, o) in outer_order_by.iter().enumerate() {
+                if expr_has_grouping(&o.expr) {
+                    hidden_ob_aliases.push((oi, format!("__grp_ord_{oi}")));
+                }
+            }
+        }
+        let mut union_sqls = Vec::with_capacity(sets.len());
+        let mut first_cols = Vec::new();
+        let mut first_scope = Vec::new();
+        let mut first_raw = Vec::new();
+        for (idx, active_set) in sets.iter().enumerate() {
+            let prev_gs = ctx.active_grouping_set.replace(active_set.clone());
+            let mut sub_q = q.clone();
+            sub_q.group_by = active_set.clone();
+            sub_q.group_by_sets = None;
+            for item in &mut sub_q.projection {
+                if let SelectItem::Expr { expr, alias } = item {
+                    if alias.is_none()
+                        && q.group_by.iter().any(|g| exprs_match_group(g, expr))
+                        && !active_set.iter().any(|a| exprs_match_group(a, expr))
+                    {
+                        *alias = match expr {
+                            Expr::Ident(id) => Some(id.clone()),
+                            Expr::CompoundIdent(p) => p.last().cloned(),
+                            _ => None,
+                        };
+                    }
+                    nullify_inactive_group_expr(expr, &q.group_by, active_set);
+                }
+            }
+            for (oi, hname) in &hidden_ob_aliases {
+                let mut gexpr = outer_order_by[*oi].expr.clone();
+                nullify_inactive_group_expr(&mut gexpr, &q.group_by, active_set);
+                sub_q.projection.push(SelectItem::Expr {
+                    expr: gexpr,
+                    alias: Some(hname.clone()),
+                });
+            }
+            let (s_sql, s_cols, _, _s_scope, s_raw) = lower_single_query_spec(&sub_q, ctx, &[])?;
+            ctx.active_grouping_set = prev_gs;
+            let visible_len = s_cols.len().saturating_sub(hidden_ob_aliases.len());
+            if idx == 0 {
+                first_cols = s_cols[..visible_len].to_vec();
+                first_raw = s_raw.into_iter().take(visible_len).collect();
+                first_scope = first_cols
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| {
+                        let n = if c.name.is_empty() {
+                            format!("column_{}", i + 1)
+                        } else {
+                            c.name.clone()
+                        };
+                        ScopeColumn {
+                            qualifier: None,
+                            display_name: n.clone(),
+                            physical_name: n,
+                            sql_type: c.sql_type.clone(),
+                            nullable: c.nullable,
+                            is_identity: c.is_identity,
+                            computed_sql: None,
+                        }
+                    })
+                    .collect();
+            } else {
+                for (fc, sc) in first_cols.iter_mut().zip(s_cols[..visible_len].iter()) {
+                    if matches!(fc.sql_type, SqlType::Null) && !matches!(sc.sql_type, SqlType::Null) {
+                        fc.sql_type = sc.sql_type.clone();
+                    }
+                }
+                for (fs, ss) in first_scope.iter_mut().zip(s_cols[..visible_len].iter()) {
+                    if matches!(fs.sql_type, SqlType::Null) && !matches!(ss.sql_type, SqlType::Null) {
+                        fs.sql_type = ss.sql_type.clone();
+                    }
+                }
+            }
+            union_sqls.push(s_sql);
+        }
+        let visible_idents: Vec<String> = first_cols
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let n = if c.name.is_empty() {
+                    format!("column_{}", i + 1)
+                } else {
+                    c.name.clone()
+                };
+                format!("__gs.{}", sqlite_ident(&n))
+            })
+            .collect();
+        if has_grouping_ob {
+            let mut full_scope = first_scope.clone();
+            for sc in &mut full_scope {
+                sc.qualifier = Some("__gs".into());
+            }
+            for (_, hname) in &hidden_ob_aliases {
+                full_scope.push(ScopeColumn {
+                    qualifier: Some("__gs".into()),
+                    display_name: hname.clone(),
+                    physical_name: hname.clone(),
+                    sql_type: SqlType::Int,
+                    nullable: false,
+                    is_identity: false,
+                    computed_sql: None,
+                });
+            }
+            let mut obs = Vec::new();
+            for (oi, o) in outer_order_by.iter().enumerate() {
+                let dir = if o.asc { "ASC" } else { "DESC" };
+                if let Some((_, hname)) = hidden_ob_aliases.iter().find(|(hi, _)| *hi == oi) {
+                    obs.push(format!("__gs.{} {dir}", sqlite_ident(hname)));
+                } else {
+                    let be = lower_expr(&o.expr, ctx, &full_scope)?;
+                    let coll = if matches!(be.sql_type, SqlType::DateTimeOffset(_)) {
+                        " COLLATE DateTimeOffset_UTC"
+                    } else if be.sql_type.is_string() && !matches!(o.expr, Expr::Collate { .. }) {
+                        " COLLATE SQL_Latin1_General_CP1_CI_AS"
+                    } else {
+                        ""
+                    };
+                    obs.push(format!("{}{coll} {dir}", be.sql));
+                }
+            }
+            ctx.order_by_consumed_by_group_sets = true;
+            return Ok((
+                format!(
+                    "SELECT {} FROM ({}) AS __gs ORDER BY {}",
+                    visible_idents.join(", "),
+                    union_sqls.join(" UNION ALL "),
+                    obs.join(", ")
+                ),
+                first_cols,
+                None,
+                first_scope,
+                first_raw.clone(),
+            ));
+        }
+        return Ok((
+            format!("SELECT * FROM ({})", union_sqls.join(" UNION ALL ")),
+            first_cols,
+            None,
+            first_scope,
+            first_raw,
+        ));
+    }
+    lower_single_query_spec(q, ctx, outer_order_by)
+}
+
+pub(crate) fn exprs_match_group(a: &Expr, b: &Expr) -> bool {
+    match (a, b) {
+        (Expr::Ident(x), Expr::Ident(y)) => x.eq_ignore_ascii_case(y),
+        (Expr::CompoundIdent(x), Expr::CompoundIdent(y)) => {
+            x.len() == y.len() && x.iter().zip(y.iter()).all(|(l, r)| l.eq_ignore_ascii_case(r))
+        }
+        (Expr::Ident(x), Expr::CompoundIdent(y)) | (Expr::CompoundIdent(y), Expr::Ident(x)) => y
+            .last()
+            .map(|last| last.eq_ignore_ascii_case(x))
+            .unwrap_or(false),
+        _ => a == b,
+    }
+}
+
+fn find_mask_fn<'a>(
+    aliases: &'a [(String, TableMeta)],
+    qual: Option<&str>,
+    col_name: &str,
+) -> Option<(&'a str, &'a SqlType)> {
+    if let Some(q) = qual {
+        for (a, meta) in aliases {
+            if a.eq_ignore_ascii_case(q)
+                && let Some(c) = meta.columns.iter().find(|c| c.name.eq_ignore_ascii_case(col_name))
+            {
+                return c.masking_function.as_deref().map(|mf| (mf, &c.sql_type));
+            }
+        }
+    } else {
+        for (_, meta) in aliases {
+            if let Some(c) = meta.columns.iter().find(|c| c.name.eq_ignore_ascii_case(col_name))
+                && let Some(mf) = c.masking_function.as_deref()
+            {
+                return Some((mf, &c.sql_type));
+            }
+        }
+    }
+    None
+}
+
+fn apply_ddm_if_needed(
+    raw_sql: String,
+    aliases: &[(String, TableMeta)],
+    qual: Option<&str>,
+    col_name: &str,
+    ctx: &mut BindContext<'_>,
+) -> String {
+    if ctx.vars.has_unmask() {
+        return raw_sql;
+    }
+    if let Some((mf, ty)) = find_mask_fn(aliases, qual, col_name) {
+        let mf_idx = ctx.push_param(SqlValue::String(mf.to_string()));
+        let ty_idx = ctx.push_param(SqlValue::String(ty.serialize_spec()));
+        format!("tsql_mask_value({raw_sql}, ?{mf_idx}, ?{ty_idx})")
+    } else {
+        raw_sql
+    }
+}
+
+pub(super) fn collect_rls_predicates(
+    aliases: &[(Option<String>, TableMeta)],
+    scope: &[ScopeColumn],
+    ctx: &mut BindContext<'_>,
+) -> Result<Vec<String>, SqlError> {
+    let mut conds = Vec::new();
+    for (qual_opt, meta) in aliases {
+        if ctx.active_rls_objects.contains(&meta.object_id) {
+            continue;
+        }
+        let policies = ctx.find_rls_cached(meta.object_id)?;
+        if policies.is_empty() {
+            continue;
+        }
+        ctx.active_rls_objects.push(meta.object_id);
+        let mut next_outer = ctx.outer_scope.clone();
+        next_outer.extend(scope.iter().cloned());
+        let saved_outer = std::mem::replace(&mut ctx.outer_scope, next_outer);
+        for pol in policies {
+            let parts: Vec<&str> = pol.predicate_func.split('.').collect();
+            let (f_schema, f_name) = if parts.len() >= 2 {
+                (parts[parts.len() - 2], parts[parts.len() - 1])
+            } else {
+                ("dbo", parts[0])
+            };
+            if let Some(m) = ctx.find_module_cached(f_schema, f_name, Some("IF"))?
+                && let Ok(batch) = pockettsql_parser::parse_batch(&m.definition)
+                && let Some(Stmt::CreateFunction(cf)) = batch.statements.first()
+                && let FunctionKind::InlineTable { query } = &cf.kind
+            {
+                let mut subst = HashMap::new();
+                if let Some(first_param) = cf.params.first() {
+                    let arg_expr = if let Some(q) = qual_opt {
+                        Expr::CompoundIdent(vec![q.clone(), pol.predicate_arg_col.clone()])
+                    } else {
+                        Expr::Ident(pol.predicate_arg_col.clone())
+                    };
+                    let cast_arg = Expr::Cast {
+                        expr: Box::new(arg_expr),
+                        sql_type: first_param.sql_type.clone(),
+                        is_try: false,
+                    };
+                    subst.insert(first_param.name.to_ascii_lowercase(), cast_arg);
+                }
+                let rewritten = subst_select(query, &subst);
+                let sub = lower_select_with_ctx(&rewritten, ctx)?;
+                conds.push(format!("EXISTS ({})", sub.sql));
+            }
+        }
+        ctx.outer_scope = saved_outer;
+        ctx.active_rls_objects.pop();
+    }
+    Ok(conds)
+}
+
+fn lower_single_query_spec(
+    q: &QuerySpec,
+    ctx: &mut BindContext<'_>,
+    outer_order_by: &[OrderByExpr],
+) -> Result<LowerSetResult, SqlError> {
+    let mut from_parts = Vec::new();
+    let mut scope = Vec::new();
+    let aliases_start = ctx.table_aliases.len();
+    let saved_cur_raw = std::mem::take(&mut ctx.cur_raw_json_cols);
+
+    let query_outer = ctx.outer_scope.clone();
+    for tref in &q.from {
+        let (part_sql, part_scope) = lower_table_ref(tref, ctx, &query_outer)?;
+        from_parts.push(part_sql);
+        scope.extend(part_scope);
+    }
+    let local_aliases: Vec<(String, TableMeta)> = ctx.table_aliases[aliases_start..].to_vec();
+    let mut alias_crypto: HashMap<String, HashMap<String, ColumnCryptoMeta>> = HashMap::new();
+    if !local_aliases.is_empty() {
+        let db_id = ctx
+            .vars
+            .cached_database_id()
+            .unwrap_or_else(|| pockettsql_catalog::tde::lookup_database_id(ctx.conn, &ctx.vars.current_database()));
+        for (alias_name, tmeta) in &local_aliases {
+            if let Ok(cmap) = ctx.table_crypto_map_cached(db_id, tmeta.object_id)
+                && !cmap.is_empty()
+            {
+                alias_crypto.insert(alias_name.to_ascii_lowercase(), cmap);
+            }
+        }
+    }
+    let find_col_crypto = |qual: Option<&str>, phys_col: &str| -> Option<ColumnCryptoMeta> {
+        let key = phys_col.to_ascii_lowercase();
+        if let Some(q) = qual {
+            alias_crypto
+                .get(&q.to_ascii_lowercase())
+                .and_then(|m| m.get(&key))
+                .cloned()
+        } else {
+            for (aname, _) in &local_aliases {
+                if let Some(cm) = alias_crypto
+                    .get(&aname.to_ascii_lowercase())
+                    .and_then(|m| m.get(&key))
+                {
+                    return Some(cm.clone());
+                }
+            }
+            None
+        }
+    };
+
+    let saved_windows = std::mem::take(&mut ctx.window_defs);
+    for nw in &q.window_defs {
+        ctx.window_defs
+            .insert(nw.name.to_ascii_lowercase(), nw.spec.clone());
+    }
+
+    let mut expr_scope = scope.clone();
+    expr_scope.extend(ctx.outer_scope.iter().cloned());
+
+    let mut proj_sqls = Vec::new();
+    let mut out_cols = Vec::new();
+    let mut out_raw_json = Vec::new();
+    let mut anon_counter = 0usize;
+
+    for item in &q.projection {
+        match item {
+            SelectItem::Wildcard => {
+                if scope.is_empty() {
+                    return Err(SqlError::syntax(
+                        "Must specify table to select from.",
+                        1,
+                    ));
+                }
+                for col in &scope {
+                    let ref_sql = apply_ddm_if_needed(
+                        col.sql_ref(),
+                        &local_aliases,
+                        col.qualifier.as_deref(),
+                        &col.physical_name,
+                        ctx,
+                    );
+                    proj_sqls.push(format!("{ref_sql} AS {}", sqlite_ident(&col.display_name)));
+                    let cm = find_col_crypto(col.qualifier.as_deref(), &col.physical_name);
+                    out_raw_json.push(ctx.lookup_raw_json_col(col.qualifier.as_deref(), &col.display_name));
+                    out_cols.push(ColumnMeta {
+                        name: col.display_name.clone(),
+                        sql_type: col.sql_type.clone(),
+                        nullable: col.nullable,
+                        is_identity: col.is_identity,
+                        crypto_meta: cm,
+                    });
+                }
+            }
+            SelectItem::QualifiedWildcard(obj) => {
+                let qname = obj.table_name();
+                let matching: Vec<&ScopeColumn> = scope
+                    .iter()
+                    .filter(|c| {
+                        c.qualifier
+                            .as_deref()
+                            .map(|cq| cq.eq_ignore_ascii_case(qname))
+                            .unwrap_or(false)
+                    })
+                    .collect();
+                if matching.is_empty() {
+                    return Err(SqlError::invalid_object(&obj.display()));
+                }
+                for col in matching {
+                    let ref_sql = apply_ddm_if_needed(
+                        col.sql_ref(),
+                        &local_aliases,
+                        col.qualifier.as_deref(),
+                        &col.physical_name,
+                        ctx,
+                    );
+                    proj_sqls.push(format!("{ref_sql} AS {}", sqlite_ident(&col.display_name)));
+                    let cm = find_col_crypto(col.qualifier.as_deref(), &col.physical_name);
+                    out_raw_json.push(ctx.lookup_raw_json_col(col.qualifier.as_deref(), &col.display_name));
+                    out_cols.push(ColumnMeta {
+                        name: col.display_name.clone(),
+                        sql_type: col.sql_type.clone(),
+                        nullable: col.nullable,
+                        is_identity: col.is_identity,
+                        crypto_meta: cm,
+                    });
+                }
+            }
+            SelectItem::Expr { expr, alias } => {
+                ctx.last_subquery_is_raw_json = false;
+                let mut be = lower_expr(expr, ctx, &expr_scope)?;
+                let is_raw = expr_is_raw_json_in_ctx(expr, ctx);
+                out_raw_json.push(is_raw);
+                let cm = match expr {
+                    Expr::Ident(id) => {
+                        be.sql = apply_ddm_if_needed(be.sql, &local_aliases, None, id, ctx);
+                        find_col_crypto(None, id)
+                    }
+                    Expr::CompoundIdent(parts) if !parts.is_empty() => {
+                        let cname = parts[parts.len() - 1].as_str();
+                        let q = if parts.len() >= 2 {
+                            Some(parts[parts.len() - 2].as_str())
+                        } else {
+                            None
+                        };
+                        be.sql = apply_ddm_if_needed(be.sql, &local_aliases, q, cname, ctx);
+                        find_col_crypto(q, cname)
+                    }
+                    _ => None,
+                };
+                let col_name = if let Some(a) = alias {
+                    a.clone()
+                } else {
+                    match expr {
+                        Expr::Ident(id) => id.clone(),
+                        Expr::CompoundIdent(parts) => {
+                            parts.last().cloned().unwrap_or_default()
+                        }
+                        _ => {
+                            anon_counter += 1;
+                            if anon_counter == 1 && !ctx.force_column_aliases {
+                                String::new()
+                            } else {
+                                format!("column_{anon_counter}")
+                            }
+                        }
+                    }
+                };
+                if col_name.is_empty() {
+                    let sql_alias = format!("column_{}", out_cols.len() + 1);
+                    proj_sqls.push(format!("{} AS {}", be.sql, sqlite_ident(&sql_alias)));
+                } else {
+                    proj_sqls.push(format!("{} AS {}", be.sql, sqlite_ident(&col_name)));
+                }
+                out_cols.push(ColumnMeta {
+                    name: col_name,
+                    sql_type: be.sql_type,
+                    nullable: be.nullable,
+                    is_identity: false,
+                    crypto_meta: cm,
+                });
+            }
+        }
+    }
+
+    let top_spec = if let Some(top) = &q.top {
+        let limit_sql = if let Expr::Subquery(sq) = &*top.expr {
+            let sub = crate::expr::lower_correlated_subquery(sq, ctx, &expr_scope)?;
+            if sub.columns.len() != 1 {
+                return Err(SqlError::new(
+                    116,
+                    16,
+                    1,
+                    "Only one expression can be specified in the select list when the subquery is not introduced with EXISTS.",
+                ));
+            }
+            let raw_sub = format!("({})", sub.sql);
+            let checked = format!(
+                "(CASE WHEN (SELECT COUNT(*) FROM (SELECT 1 FROM {raw_sub} LIMIT 2)) > 1 THEN tsql_err_512() ELSE {raw_sub} END)"
+            );
+            if top.percent || top.with_ties {
+                checked
+            } else {
+                format!("tsql_top_limit({checked})")
+            }
+        } else {
+            let lsql = lower_expr(&top.expr, ctx, &expr_scope)?.sql;
+            if !matches!(&*top.expr, Expr::Int(_)) && !top.percent && !top.with_ties {
+                format!("tsql_top_limit({lsql})")
+            } else {
+                lsql
+            }
+        };
+        if top.with_ties && !outer_order_by.is_empty() {
+            let mut obs = Vec::new();
+            for o in outer_order_by {
+                let bo = lower_expr(&o.expr, ctx, &expr_scope)?;
+                let dir = if o.asc { "ASC" } else { "DESC" };
+                obs.push(format!("{} {dir}", bo.sql));
+            }
+            proj_sqls.push(format!(
+                "RANK() OVER (ORDER BY {}) AS \"__pockettsql_top_rnk\"",
+                obs.join(", ")
+            ));
+            if top.percent {
+                proj_sqls.push("COUNT(*) OVER () AS \"__pockettsql_top_tot\"".to_string());
+            }
+        } else if top.percent {
+            let order_clause = if outer_order_by.is_empty() {
+                String::from("ORDER BY (SELECT 1)")
+            } else {
+                let mut obs = Vec::new();
+                for o in outer_order_by {
+                    let bo = lower_expr(&o.expr, ctx, &expr_scope)?;
+                    let dir = if o.asc { "ASC" } else { "DESC" };
+                    obs.push(format!("{} {dir}", bo.sql));
+                }
+                format!("ORDER BY {}", obs.join(", "))
+            };
+            proj_sqls.push(format!(
+                "ROW_NUMBER() OVER ({order_clause}) AS \"__pockettsql_top_rn\""
+            ));
+            proj_sqls.push("COUNT(*) OVER () AS \"__pockettsql_top_tot\"".to_string());
+        }
+        Some((limit_sql, top.percent, top.with_ties))
+    } else {
+        None
+    };
+
+    let mut sql = String::from("SELECT ");
+    if q.distinct {
+        sql.push_str("DISTINCT ");
+    }
+    sql.push_str(&proj_sqls.join(", "));
+
+    if !from_parts.is_empty() {
+        sql.push_str(" FROM ");
+        sql.push_str(&from_parts.join(", "));
+    }
+
+    let rls_aliases: Vec<(Option<String>, TableMeta)> = local_aliases
+        .iter()
+        .map(|(q, m)| (Some(q.clone()), m.clone()))
+        .collect();
+    let rls_conds = collect_rls_predicates(&rls_aliases, &expr_scope, ctx)?;
+    let mut where_parts = Vec::new();
+    if let Some(w) = &q.where_clause {
+        let bw = lower_expr(w, ctx, &expr_scope)?;
+        where_parts.push(bw.sql);
+    }
+    where_parts.extend(rls_conds);
+    if !where_parts.is_empty() {
+        sql.push_str(&format!(" WHERE {}", where_parts.join(" AND ")));
+    }
+
+    if !q.group_by.is_empty() {
+        let mut gs = Vec::new();
+        for g in &q.group_by {
+            gs.push(lower_expr(g, ctx, &expr_scope)?.sql);
+        }
+        sql.push_str(&format!(" GROUP BY {}", gs.join(", ")));
+    }
+
+    if let Some(h) = &q.having {
+        let bh = lower_expr(h, ctx, &expr_scope)?;
+        sql.push_str(&format!(" HAVING {}", bh.sql));
+    }
+
+    // Scope for ORDER BY includes output aliases too
+    let mut order_scope = scope;
+    for col in &out_cols {
+        if !col.name.is_empty()
+            && !order_scope
+                .iter()
+                .any(|c| c.display_name.eq_ignore_ascii_case(&col.name))
+        {
+            order_scope.push(ScopeColumn {
+                qualifier: None,
+                display_name: col.name.clone(),
+                physical_name: col.name.clone(),
+                sql_type: col.sql_type.clone(),
+                nullable: col.nullable,
+                is_identity: col.is_identity,
+                computed_sql: None,
+            });
+        }
+    }
+
+    ctx.cur_raw_json_cols = saved_cur_raw;
+    ctx.window_defs = saved_windows;
+    ctx.table_aliases.truncate(aliases_start);
+    Ok((sql, out_cols, top_spec, order_scope, out_raw_json))
+}
+
+pub(crate) fn lower_for_xml_scalar(
+    sq: &SelectStmt,
+    fx: &ForXmlSpec,
+    ctx: &mut BindContext<'_>,
+    outer_scope: &[ScopeColumn],
+) -> Result<crate::expr::BoundExpr, SqlError> {
+    if matches!(fx.mode, ForXmlMode::Path(Some(ref p)) if p.is_empty())
+        && let SetExpr::Query(q) = &sq.body
+        && q.projection.len() == 1
+        && fx.root.is_none()
+    {
+        return lower_for_xml_path_scalar(q, &sq.order_by, ctx, outer_scope);
+    }
+
+    let mut inner_sel = sq.clone();
+    inner_sel.for_xml = None;
+    let sub = lower_correlated_subquery(&inner_sel, ctx, outer_scope)?;
+    let row_tag: Option<String> = match &fx.mode {
+        ForXmlMode::Raw(opt) => Some(opt.clone().unwrap_or_else(|| "row".into())),
+        ForXmlMode::Auto | ForXmlMode::Explicit => Some("row".into()),
+        ForXmlMode::Path(None) => Some("row".into()),
+        ForXmlMode::Path(Some(p)) => {
+            if p.is_empty() {
+                None
+            } else {
+                Some(p.clone())
+            }
+        }
+    };
+    let use_elements = matches!(fx.mode, ForXmlMode::Path(_)) || fx.elements;
+    let json_esc = |s: &str| {
+        let mut out = String::with_capacity(s.len() + 2);
+        out.push('"');
+        for ch in s.chars() {
+            match ch {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+        out
+    };
+    let opt_str = |o: Option<&str>| match o {
+        Some(s) => json_esc(s),
+        None => "null".into(),
+    };
+    let cols_json: Vec<String> = sub.columns.iter().map(|c| json_esc(&c.name)).collect();
+    let spec_json = format!(
+        "{{\"row_tag\":{},\"root\":{},\"use_elements\":{},\"xsinil\":{},\"cols\":[{}]}}",
+        opt_str(row_tag.as_deref()),
+        opt_str(fx.root.as_deref()),
+        use_elements,
+        fx.elements_xsinil,
+        cols_json.join(",")
+    );
+    let spec_idx = ctx.push_param(SqlValue::String(spec_json));
+    let arr_args: Vec<String> = sub
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let cname = if c.name.is_empty() {
+                format!("column_{}", i + 1)
+            } else {
+                c.name.clone()
+            };
+            format!("tsql_json_safe(__fx.{})", sqlite_ident(&cname))
+        })
+        .collect();
+    let sql = format!(
+        "tsql_for_xml(?{spec_idx}, COALESCE((SELECT json_group_array(json_array({})) FROM ({}) AS __fx), '[]'))",
+        arr_args.join(", "),
+        sub.sql
+    );
+    Ok(crate::expr::BoundExpr {
+        sql,
+        sql_type: SqlType::Xml,
+        nullable: true,
+    })
+}
+
+pub fn expr_is_raw_json_in_ctx(e: &Expr, ctx: &BindContext<'_>) -> bool {
+    match e {
+        Expr::FunctionCall { name, .. } => matches!(
+            name.table_name().to_ascii_uppercase().as_str(),
+            "JSON_QUERY" | "JSON_MODIFY" | "JSON_OBJECT" | "JSON_ARRAY"
+        ),
+        Expr::Subquery(sel) => {
+            sel.for_json
+                .as_ref()
+                .is_some_and(|fj| !fj.without_array_wrapper)
+                || ctx.last_subquery_is_raw_json
+        }
+        Expr::Ident(id) => ctx.lookup_raw_json_col(None, id),
+        Expr::CompoundIdent(parts) if !parts.is_empty() => {
+            let cname = parts[parts.len() - 1].as_str();
+            let qual = if parts.len() >= 2 {
+                Some(parts[parts.len() - 2].as_str())
+            } else {
+                None
+            };
+            ctx.lookup_raw_json_col(qual, cname)
+        }
+        _ => false,
+    }
+}
+
+pub fn expr_is_raw_json(e: &Expr) -> bool {
+    match e {
+        Expr::FunctionCall { name, .. } => matches!(
+            name.table_name().to_ascii_uppercase().as_str(),
+            "JSON_QUERY" | "JSON_MODIFY" | "JSON_OBJECT" | "JSON_ARRAY"
+        ),
+        Expr::Subquery(sel) => sel
+            .for_json
+            .as_ref()
+            .is_some_and(|fj| !fj.without_array_wrapper),
+        _ => false,
+    }
+}
+
+pub fn select_json_col_flags(sel: &SelectStmt) -> Vec<bool> {
+    if let SetExpr::Query(q) = &sel.body
+        && q.projection
+            .iter()
+            .all(|item| matches!(item, SelectItem::Expr { .. }))
+    {
+        q.projection
+            .iter()
+            .filter_map(|item| match item {
+                SelectItem::Expr { expr, .. } => Some(expr_is_raw_json(expr)),
+                _ => None,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    }
+}
+
+pub(crate) fn lower_for_json_scalar(
+    sq: &SelectStmt,
+    fj: &ForJsonSpec,
+    ctx: &mut BindContext<'_>,
+    outer_scope: &[ScopeColumn],
+) -> Result<crate::expr::BoundExpr, SqlError> {
+    let mut inner_sel = sq.clone();
+    inner_sel.for_json = None;
+    let sub = lower_correlated_subquery(&inner_sel, ctx, outer_scope)?;
+    if !fj.auto_mode && sub.columns.iter().any(|c| c.name.is_empty()) {
+        return Err(SqlError::new(
+            13600,
+            16,
+            1,
+            "Column expressions and data sources without names or aliases cannot be formatted as JSON text using FOR JSON clause. Add alias to the unnamed column or table.",
+        ));
+    }
+    let json_flags = &sub.col_is_raw_json;
+    let json_esc = |s: &str| {
+        let mut out = String::with_capacity(s.len() + 2);
+        out.push('"');
+        for ch in s.chars() {
+            match ch {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+        out
+    };
+    let opt_str = |o: Option<&str>| match o {
+        Some(s) => json_esc(s),
+        None => "null".into(),
+    };
+    let cols_json: Vec<String> = sub
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let kind = if json_flags.get(i).copied().unwrap_or(false) {
+                "json"
+            } else {
+                match &c.sql_type {
+                    SqlType::Bit => "bit",
+                    SqlType::UniqueIdentifier => "guid",
+                    _ => "other",
+                }
+            };
+            format!("{{\"name\":{},\"kind\":\"{kind}\"}}", json_esc(&c.name))
+        })
+        .collect();
+    let arr_args: Vec<String> = sub
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let cname = if c.name.is_empty() {
+                format!("column_{}", i + 1)
+            } else {
+                c.name.clone()
+            };
+            format!("tsql_json_safe(__fj.{})", sqlite_ident(&cname))
+        })
+        .collect();
+    let chunked = arr_args.len() > 80;
+    let row_expr = if !chunked {
+        format!("json_array({})", arr_args.join(", "))
+    } else {
+        let chunk_exprs: Vec<String> = arr_args
+            .chunks(80)
+            .map(|ch| format!("json_array({})", ch.join(", ")))
+            .collect();
+        format!("json_array({})", chunk_exprs.join(", "))
+    };
+    let spec_json = format!(
+        "{{\"auto_mode\":{},\"include_null_values\":{},\"without_array_wrapper\":{},\"root\":{},\"chunked\":{},\"cols\":[{}]}}",
+        fj.auto_mode,
+        fj.include_null_values,
+        fj.without_array_wrapper,
+        opt_str(fj.root.as_deref()),
+        chunked,
+        cols_json.join(",")
+    );
+    let spec_idx = ctx.push_param(SqlValue::String(spec_json));
+    let sql = format!(
+        "tsql_for_json(?{spec_idx}, COALESCE((SELECT json_group_array({row_expr}) FROM ({}) AS __fj), '[]'))",
+        sub.sql
+    );
+    Ok(crate::expr::BoundExpr {
+        sql,
+        sql_type: SqlType::NVarChar(None),
+        nullable: true,
+    })
+}
+
+pub(crate) fn lower_for_xml_path_scalar(
+    q: &QuerySpec,
+    order_by: &[OrderByExpr],
+    ctx: &mut BindContext<'_>,
+    outer_scope: &[ScopeColumn],
+) -> Result<crate::expr::BoundExpr, SqlError> {
+    let mut from_parts = Vec::new();
+    let mut scope = Vec::new();
+    let aliases_start = ctx.table_aliases.len();
+    let saved_cur_raw = std::mem::take(&mut ctx.cur_raw_json_cols);
+    for tref in &q.from {
+        let (part_sql, part_scope) = lower_table_ref(tref, ctx, outer_scope)?;
+        from_parts.push(part_sql);
+        scope.extend(part_scope);
+    }
+    let local_aliases: Vec<(String, TableMeta)> = ctx.table_aliases[aliases_start..].to_vec();
+    let mut expr_scope = scope.clone();
+    expr_scope.extend(outer_scope.iter().cloned());
+    expr_scope.extend(ctx.outer_scope.iter().cloned());
+
+    let val_expr = match q.projection.first() {
+        Some(SelectItem::Expr { expr, .. }) => lower_expr(expr, ctx, &expr_scope)?.sql,
+        _ => "''".into(),
+    };
+    let order_clause = if order_by.is_empty() {
+        String::new()
+    } else {
+        let mut obs = Vec::new();
+        for o in order_by {
+            let bo = lower_expr(&o.expr, ctx, &expr_scope)?;
+            let dir = if o.asc { "ASC" } else { "DESC" };
+            obs.push(format!("{} {dir}", bo.sql));
+        }
+        format!(" ORDER BY {}", obs.join(", "))
+    };
+    let mut sql = format!("(SELECT COALESCE(GROUP_CONCAT(COALESCE(({val_expr}), ''), ''{order_clause}), '')");
+    if !from_parts.is_empty() {
+        sql.push_str(" FROM ");
+        sql.push_str(&from_parts.join(", "));
+    }
+    let rls_aliases: Vec<(Option<String>, TableMeta)> = local_aliases
+        .iter()
+        .map(|(q, m)| (Some(q.clone()), m.clone()))
+        .collect();
+    let rls_conds = collect_rls_predicates(&rls_aliases, &expr_scope, ctx)?;
+    let mut where_parts = Vec::new();
+    if let Some(w) = &q.where_clause {
+        let bw = lower_expr(w, ctx, &expr_scope)?;
+        where_parts.push(bw.sql);
+    }
+    where_parts.extend(rls_conds);
+    if !where_parts.is_empty() {
+        sql.push_str(&format!(" WHERE {}", where_parts.join(" AND ")));
+    }
+    sql.push(')');
+    ctx.cur_raw_json_cols = saved_cur_raw;
+    ctx.table_aliases.truncate(aliases_start);
+    Ok(crate::expr::BoundExpr {
+        sql,
+        sql_type: SqlType::NVarChar(None),
+        nullable: true,
+    })
+}
+

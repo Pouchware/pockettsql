@@ -1,0 +1,1491 @@
+use super::*;
+
+impl<'a> Parser<'a> {
+    pub(super) fn parse_select_or_assign_with_ctes(&mut self, ctes: Vec<Cte>) -> Result<Stmt, SqlError> {
+        let saved_pos = self.pos;
+        if self.eat_kw("SELECT") {
+            let distinct = if self.eat_kw("DISTINCT") {
+                true
+            } else {
+                let _ = self.eat_kw("ALL");
+                false
+            };
+            let top = self.parse_top_clause()?;
+            if matches!(
+                self.peek(),
+                Some(Token {
+                    kind: TokenKind::Var(_),
+                    ..
+                })
+            ) && matches!(
+                self.peek_n(1),
+                Some(Token {
+                    kind:
+                        TokenKind::Eq
+                        | TokenKind::PlusEq
+                        | TokenKind::MinusEq
+                        | TokenKind::StarEq
+                        | TokenKind::SlashEq
+                        | TokenKind::PercentEq,
+                    ..
+                })
+            ) {
+                let mut assignments = Vec::new();
+                loop {
+                    let var_name = match self.advance() {
+                        Some(Token {
+                            kind: TokenKind::Var(v),
+                            ..
+                        }) => v.clone(),
+                        _ => return Err(self.unexpected()),
+                    };
+                    let op = self.parse_assign_op()?;
+                    let expr = self.parse_expr()?;
+                    assignments.push((var_name, op, expr));
+                    if !self.eat_tok(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                let from = if self.eat_kw("FROM") {
+                    self.parse_from_list()?
+                } else {
+                    Vec::new()
+                };
+                let where_clause = if self.eat_kw("WHERE") {
+                    Some(self.parse_expr()?)
+                } else {
+                    None
+                };
+                let (group_by, group_by_sets) = if self.eat_kw("GROUP") {
+                    self.expect_kw("BY")?;
+                    self.parse_group_by()?
+                } else {
+                    (Vec::new(), None)
+                };
+                let having = if self.eat_kw("HAVING") {
+                    Some(self.parse_expr()?)
+                } else {
+                    None
+                };
+                let order_by = if self.eat_kw("ORDER") {
+                    self.expect_kw("BY")?;
+                    self.parse_order_by_list()?
+                } else {
+                    Vec::new()
+                };
+                let (offset, fetch) = if self.eat_kw("OFFSET") {
+                    let off = self.parse_expr()?;
+                    if !self.eat_kw("ROW") {
+                        self.expect_kw("ROWS")?;
+                    }
+                    let fet = if self.eat_kw("FETCH") {
+                        if !self.eat_kw("NEXT") {
+                            self.expect_kw("FIRST")?;
+                        }
+                        let f = self.parse_expr()?;
+                        if !self.eat_kw("ROW") {
+                            self.expect_kw("ROWS")?;
+                        }
+                        self.expect_kw("ONLY")?;
+                        Some(f)
+                    } else {
+                        None
+                    };
+                    (Some(off), fet)
+                } else {
+                    (None, None)
+                };
+                if self.check_kw("UNION") || self.check_kw("INTERSECT") || self.check_kw("EXCEPT") {
+                    return Err(SqlError::new(
+                        10734,
+                        15,
+                        1,
+                        "Variable assignment is not allowed in a statement containing a top level UNION, INTERSECT or EXCEPT operator.",
+                    ));
+                }
+                return Ok(Stmt::SelectAssign(SelectAssignStmt {
+                    ctes,
+                    distinct,
+                    top,
+                    assignments,
+                    from,
+                    where_clause,
+                    group_by,
+                    group_by_sets,
+                    having,
+                    order_by,
+                    offset,
+                    fetch,
+                }));
+            }
+        }
+        self.pos = saved_pos;
+        Ok(Stmt::Select(self.parse_select_with_ctes(ctes)?))
+    }
+
+    pub(super) fn parse_assign_op(&mut self) -> Result<AssignOp, SqlError> {
+        let op = match self.advance().map(|t| &t.kind) {
+            Some(TokenKind::Eq) => AssignOp::Assign,
+            Some(TokenKind::PlusEq) => AssignOp::AddAssign,
+            Some(TokenKind::MinusEq) => AssignOp::SubAssign,
+            Some(TokenKind::StarEq) => AssignOp::MulAssign,
+            Some(TokenKind::SlashEq) => AssignOp::DivAssign,
+            Some(TokenKind::PercentEq) => AssignOp::ModAssign,
+            _ => return Err(self.unexpected()),
+        };
+        Ok(op)
+    }
+
+    pub(super) fn parse_select(&mut self) -> Result<SelectStmt, SqlError> {
+        let (xml_namespaces, ctes) = if self.eat_kw("WITH") {
+            self.parse_with_prefix()?
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        self.parse_select_with_ctes_and_ns(ctes, xml_namespaces)
+    }
+
+    pub(super) fn parse_select_with_ctes(&mut self, ctes: Vec<Cte>) -> Result<SelectStmt, SqlError> {
+        self.parse_select_with_ctes_and_ns(ctes, Vec::new())
+    }
+
+    pub(super) fn parse_select_with_ctes_and_ns(
+        &mut self,
+        ctes: Vec<Cte>,
+        xml_namespaces: Vec<(Option<String>, String)>,
+    ) -> Result<SelectStmt, SqlError> {
+
+        let body = self.parse_set_expr()?;
+        let order_by = if self.eat_kw("ORDER") {
+            self.expect_kw("BY")?;
+            self.parse_order_by_list()?
+        } else {
+            Vec::new()
+        };
+
+        let (offset, fetch) = if self.eat_kw("OFFSET") {
+            let off = self.parse_expr()?;
+            if !self.eat_kw("ROW") {
+                self.expect_kw("ROWS")?;
+            }
+            let fet = if self.eat_kw("FETCH") {
+                if !self.eat_kw("NEXT") {
+                    self.expect_kw("FIRST")?;
+                }
+                let f = self.parse_expr()?;
+                if !self.eat_kw("ROW") {
+                    self.expect_kw("ROWS")?;
+                }
+                self.expect_kw("ONLY")?;
+                Some(f)
+            } else {
+                None
+            };
+            (Some(off), fet)
+        } else {
+            (None, None)
+        };
+
+        let mut for_json = None;
+        let mut for_xml = None;
+        if self.check_kw("FOR") && (self.check_kw_at(1, "JSON") || self.check_kw_at(1, "XML")) {
+            self.advance();
+            if self.eat_kw("JSON") {
+                let auto_mode = if self.eat_kw("AUTO") {
+                    true
+                } else {
+                    self.expect_kw("PATH")?;
+                    false
+                };
+                let mut without_array_wrapper = false;
+                let mut include_null_values = false;
+                let mut root = None;
+                while self.eat_tok(&TokenKind::Comma) {
+                    if self.eat_kw("WITHOUT_ARRAY_WRAPPER") {
+                        without_array_wrapper = true;
+                    } else if self.eat_kw("INCLUDE_NULL_VALUES") {
+                        include_null_values = true;
+                    } else if self.eat_kw("ROOT") {
+                        if self.eat_tok(&TokenKind::LParen) {
+                            if let Expr::String { value, .. } = self.parse_expr()? {
+                                root = Some(value);
+                            }
+                            self.expect_tok(&TokenKind::RParen)?;
+                        } else {
+                            root = Some("root".to_string());
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                if without_array_wrapper && root.is_some() {
+                    return Err(SqlError::new(
+                        13620,
+                        16,
+                        1,
+                        "ROOT option and WITHOUT_ARRAY_WRAPPER option cannot be used together in FOR JSON. Remove one of these options.",
+                    ));
+                }
+                for_json = Some(ForJsonSpec {
+                    auto_mode,
+                    without_array_wrapper,
+                    include_null_values,
+                    root,
+                });
+            } else if self.eat_kw("XML") {
+                let mode = if self.eat_kw("RAW") {
+                    let row_name = if self.eat_tok(&TokenKind::LParen) {
+                        let s = if !self.check_tok(&TokenKind::RParen)
+                            && let Expr::String { value, .. } = self.parse_expr()?
+                        {
+                            Some(value)
+                        } else {
+                            None
+                        };
+                        self.expect_tok(&TokenKind::RParen)?;
+                        s
+                    } else {
+                        None
+                    };
+                    ForXmlMode::Raw(row_name)
+                } else if self.eat_kw("AUTO") {
+                    ForXmlMode::Auto
+                } else if self.eat_kw("EXPLICIT") {
+                    ForXmlMode::Explicit
+                } else {
+                    self.expect_kw("PATH")?;
+                    let row_name = if self.eat_tok(&TokenKind::LParen) {
+                        let s = if !self.check_tok(&TokenKind::RParen)
+                            && let Expr::String { value, .. } = self.parse_expr()?
+                        {
+                            Some(value)
+                        } else {
+                            None
+                        };
+                        self.expect_tok(&TokenKind::RParen)?;
+                        s
+                    } else {
+                        None
+                    };
+                    ForXmlMode::Path(row_name)
+                };
+                let mut root = None;
+                let mut elements = false;
+                let mut elements_xsinil = false;
+                let mut type_directive = false;
+                while self.eat_tok(&TokenKind::Comma) {
+                    if self.eat_kw("TYPE") {
+                        type_directive = true;
+                    } else if self.eat_kw("ELEMENTS") {
+                        elements = true;
+                        if self.eat_kw("XSINIL") {
+                            elements_xsinil = true;
+                        }
+                    } else if self.eat_kw("ROOT") {
+                        if self.eat_tok(&TokenKind::LParen) {
+                            if !self.check_tok(&TokenKind::RParen)
+                                && let Expr::String { value, .. } = self.parse_expr()?
+                            {
+                                root = Some(value);
+                            }
+                            self.expect_tok(&TokenKind::RParen)?;
+                        } else {
+                            root = Some("root".into());
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                for_xml = Some(ForXmlSpec {
+                    mode,
+                    root,
+                    elements,
+                    elements_xsinil,
+                    type_directive,
+                });
+            } else {
+                return Err(self.unexpected());
+            }
+        }
+
+        let mut query_hints = QueryHints::default();
+        let max_recursion = if self.eat_kw("OPTION") {
+            self.expect_tok(&TokenKind::LParen)?;
+            let mut max_rec = None;
+            while !self.check_tok(&TokenKind::RParen) && !self.is_eof() {
+                if self.eat_kw("MAXRECURSION") {
+                    if let Some(Token {
+                        kind: TokenKind::IntLit(s),
+                        ..
+                    }) = self.peek().cloned()
+                    {
+                        self.advance();
+                        max_rec = s.parse::<u32>().ok();
+                    }
+                } else if self.eat_kw("MAXDOP") {
+                    if let Some(Token {
+                        kind: TokenKind::IntLit(s),
+                        ..
+                    }) = self.peek().cloned()
+                    {
+                        self.advance();
+                        query_hints.maxdop = s.parse::<u32>().ok();
+                    }
+                } else if self.check_kw("FORCE") && self.check_kw_at(1, "ORDER") {
+                    self.advance();
+                    self.advance();
+                    query_hints.force_order = true;
+                } else if self.check_kw("HASH") && self.check_kw_at(1, "JOIN") {
+                    self.advance();
+                    self.advance();
+                    query_hints.join_hint = Some(JoinHint::Hash);
+                } else if self.check_kw("MERGE") && self.check_kw_at(1, "JOIN") {
+                    self.advance();
+                    self.advance();
+                    query_hints.join_hint = Some(JoinHint::Merge);
+                } else if self.check_kw("LOOP") && self.check_kw_at(1, "JOIN") {
+                    self.advance();
+                    self.advance();
+                    query_hints.join_hint = Some(JoinHint::Loop);
+                } else {
+                    self.advance();
+                }
+                let _ = self.eat_tok(&TokenKind::Comma);
+            }
+            self.expect_tok(&TokenKind::RParen)?;
+            max_rec
+        } else {
+            None
+        };
+
+        Ok(SelectStmt {
+            ctes,
+            xml_namespaces,
+            body,
+            order_by,
+            offset,
+            fetch,
+            for_json,
+            for_xml,
+            max_recursion,
+            query_hints,
+        })
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub(super) fn parse_with_prefix(
+        &mut self,
+    ) -> Result<(Vec<(Option<String>, String)>, Vec<Cte>), SqlError> {
+        let mut xml_ns = Vec::new();
+        let mut ctes = Vec::new();
+        if self.eat_kw("XMLNAMESPACES") {
+            self.expect_tok(&TokenKind::LParen)?;
+            loop {
+                if self.eat_kw("DEFAULT") {
+                    let uri = match self.advance().map(|t| t.kind.clone()) {
+                        Some(TokenKind::StringLit { value, .. }) => value,
+                        _ => {
+                            return Err(self.syntax_err(
+                                "WITH XMLNAMESPACES DEFAULT requires a string URI literal.",
+                            ));
+                        }
+                    };
+                    xml_ns.push((None, uri));
+                } else {
+                    let uri = match self.advance().map(|t| t.kind.clone()) {
+                        Some(TokenKind::StringLit { value, .. }) => value,
+                        _ => {
+                            return Err(self.syntax_err(
+                                "WITH XMLNAMESPACES requires a string URI literal.",
+                            ));
+                        }
+                    };
+                    self.expect_kw("AS")?;
+                    let prefix = self.parse_identifier()?;
+                    xml_ns.push((Some(prefix), uri));
+                }
+                if !self.eat_tok(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.expect_tok(&TokenKind::RParen)?;
+            if self.eat_tok(&TokenKind::Comma) {
+                ctes = self.parse_cte_list()?;
+            }
+        } else {
+            ctes = self.parse_cte_list()?;
+        }
+        Ok((xml_ns, ctes))
+    }
+
+    pub(super) fn parse_cte_list(&mut self) -> Result<Vec<Cte>, SqlError> {
+        let mut ctes = Vec::new();
+        loop {
+            let name = self.parse_identifier()?;
+            let columns = if self.eat_tok(&TokenKind::LParen) {
+                let cols = self.parse_ident_list()?;
+                self.expect_tok(&TokenKind::RParen)?;
+                cols
+            } else {
+                Vec::new()
+            };
+            self.expect_kw("AS")?;
+            self.expect_tok(&TokenKind::LParen)?;
+            let query = Box::new(self.parse_select()?);
+            self.expect_tok(&TokenKind::RParen)?;
+            ctes.push(Cte {
+                name,
+                columns,
+                query,
+            });
+            if !self.eat_tok(&TokenKind::Comma) && !self.check_kw("CONSTRAINT") {
+                break;
+            }
+        }
+        Ok(ctes)
+    }
+
+    pub(super) fn parse_set_expr(&mut self) -> Result<SetExpr, SqlError> {
+        let mut left = self.parse_set_factor()?;
+        loop {
+            let op = if self.eat_kw("UNION") {
+                SetOp::Union
+            } else if self.eat_kw("INTERSECT") {
+                SetOp::Intersect
+            } else if self.eat_kw("EXCEPT") {
+                SetOp::Except
+            } else {
+                break;
+            };
+            let all = self.eat_kw("ALL");
+            let right = self.parse_set_factor()?;
+            left = SetExpr::SetOp {
+                op,
+                all,
+                left: Box::new(left),
+                right: Box::new(right),
+            };
+        }
+        Ok(left)
+    }
+
+    pub(super) fn parse_set_factor(&mut self) -> Result<SetExpr, SqlError> {
+        if self.eat_tok(&TokenKind::LParen) {
+            let inner = self.parse_select()?;
+            self.expect_tok(&TokenKind::RParen)?;
+            return Ok(SetExpr::Parenthesized(Box::new(inner)));
+        }
+        Ok(SetExpr::Query(self.parse_query_spec()?))
+    }
+
+    pub(super) fn parse_top_clause(&mut self) -> Result<Option<TopClause>, SqlError> {
+        if !self.eat_kw("TOP") {
+            return Ok(None);
+        }
+        let expr = if self.eat_tok(&TokenKind::LParen) {
+            let e = if self.check_kw("SELECT") || self.check_kw("WITH") {
+                Expr::Subquery(Box::new(self.parse_select()?))
+            } else {
+                self.parse_expr()?
+            };
+            self.expect_tok(&TokenKind::RParen)?;
+            e
+        } else {
+            self.parse_primary()?
+        };
+        let percent = self.eat_kw("PERCENT");
+        let with_ties = if self.eat_kw("WITH") {
+            self.expect_kw("TIES")?;
+            true
+        } else {
+            false
+        };
+        Ok(Some(TopClause {
+            expr: Box::new(expr),
+            percent,
+            with_ties,
+        }))
+    }
+
+    pub(super) fn parse_query_spec(&mut self) -> Result<QuerySpec, SqlError> {
+        self.expect_kw("SELECT")?;
+        let distinct = if self.eat_kw("DISTINCT") {
+            true
+        } else {
+            let _ = self.eat_kw("ALL");
+            false
+        };
+
+        let top = self.parse_top_clause()?;
+
+        if matches!(
+            self.peek(),
+            Some(Token {
+                kind: TokenKind::Var(_),
+                ..
+            })
+        ) && matches!(
+            self.peek_n(1),
+            Some(Token {
+                kind: TokenKind::Eq
+                    | TokenKind::PlusEq
+                    | TokenKind::MinusEq
+                    | TokenKind::StarEq
+                    | TokenKind::SlashEq
+                    | TokenKind::PercentEq,
+                ..
+            })
+        ) {
+            return Err(SqlError::new(
+                10734,
+                15,
+                1,
+                "Variable assignment is not allowed in a statement containing a top level UNION, INTERSECT or EXCEPT operator.",
+            ));
+        }
+
+        let mut projection = Vec::new();
+        loop {
+            projection.push(self.parse_select_item()?);
+            if !self.eat_tok(&TokenKind::Comma) && !self.check_kw("CONSTRAINT") {
+                break;
+            }
+        }
+
+        let into = if self.eat_kw("INTO") {
+            Some(self.parse_object_name_or_var()?)
+        } else {
+            None
+        };
+
+        let from = if self.eat_kw("FROM") {
+            self.parse_from_list()?
+        } else {
+            Vec::new()
+        };
+
+        let where_clause = if self.eat_kw("WHERE") {
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+
+        let (group_by, group_by_sets) = if self.eat_kw("GROUP") {
+            self.expect_kw("BY")?;
+            self.parse_group_by()?
+        } else {
+            (Vec::new(), None)
+        };
+
+        let having = if self.eat_kw("HAVING") {
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+
+        let mut window_defs = Vec::new();
+        if self.eat_kw("WINDOW") {
+            loop {
+                let wname = self.parse_identifier()?;
+                self.expect_kw("AS")?;
+                let spec = self.parse_parenthesized_window_spec()?;
+                window_defs.push(NamedWindow { name: wname, spec });
+                if !self.eat_tok(&TokenKind::Comma) {
+                    break;
+                }
+            }
+        }
+
+        Ok(QuerySpec {
+            distinct,
+            top,
+            projection,
+            into,
+            from,
+            where_clause,
+            group_by,
+            group_by_sets,
+            having,
+            window_defs,
+        })
+    }
+
+    pub(super) fn parse_group_by(&mut self) -> Result<ParsedGroupBy, SqlError> {
+        if self.eat_kw("ROLLUP") {
+            self.expect_tok(&TokenKind::LParen)?;
+            let items = self.parse_expr_list()?;
+            self.expect_tok(&TokenKind::RParen)?;
+            let mut sets = Vec::with_capacity(items.len() + 1);
+            for len in (0..=items.len()).rev() {
+                sets.push(items[..len].to_vec());
+            }
+            return Ok((items, Some(sets)));
+        }
+        if self.eat_kw("CUBE") {
+            self.expect_tok(&TokenKind::LParen)?;
+            let items = self.parse_expr_list()?;
+            self.expect_tok(&TokenKind::RParen)?;
+            let n = items.len().min(6);
+            let mut sets = Vec::new();
+            for mask in (0..(1usize << n)).rev() {
+                let mut subset = Vec::new();
+                for (i, item) in items[..n].iter().enumerate() {
+                    if (mask & (1 << i)) != 0 {
+                        subset.push(item.clone());
+                    }
+                }
+                sets.push(subset);
+            }
+            sets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+            return Ok((items, Some(sets)));
+        }
+        if self.eat_kw("GROUPING") && self.eat_kw("SETS") {
+            self.expect_tok(&TokenKind::LParen)?;
+            let mut sets = Vec::new();
+            let mut all_exprs = Vec::new();
+            loop {
+                if self.eat_tok(&TokenKind::LParen) {
+                    if self.eat_tok(&TokenKind::RParen) {
+                        sets.push(Vec::new());
+                    } else {
+                        let subset = self.parse_expr_list()?;
+                        self.expect_tok(&TokenKind::RParen)?;
+                        for e in &subset {
+                            if !all_exprs.contains(e) {
+                                all_exprs.push(e.clone());
+                            }
+                        }
+                        sets.push(subset);
+                    }
+                } else {
+                    let e = self.parse_expr()?;
+                    if !all_exprs.contains(&e) {
+                        all_exprs.push(e.clone());
+                    }
+                    sets.push(vec![e]);
+                }
+                if !self.eat_tok(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.expect_tok(&TokenKind::RParen)?;
+            return Ok((all_exprs, Some(sets)));
+        }
+        let exprs = self.parse_expr_list()?;
+        Ok((exprs, None))
+    }
+
+    pub(super) fn parse_expr_list(&mut self) -> Result<Vec<Expr>, SqlError> {
+        let mut exprs = Vec::new();
+        loop {
+            exprs.push(self.parse_expr()?);
+            if !self.eat_tok(&TokenKind::Comma) && !self.check_kw("CONSTRAINT") {
+                break;
+            }
+        }
+        Ok(exprs)
+    }
+
+    pub(super) fn parse_select_item(&mut self) -> Result<SelectItem, SqlError> {
+        if self.eat_tok(&TokenKind::Star) {
+            return Ok(SelectItem::Wildcard);
+        }
+
+        // Check `alias = expr` or `'alias' = expr`
+        if matches!(
+            self.peek(),
+            Some(Token {
+                kind: TokenKind::Ident(_)
+                    | TokenKind::BracketIdent(_)
+                    | TokenKind::QuotedIdent(_)
+                    | TokenKind::StringLit { .. },
+                ..
+            })
+        ) && matches!(self.peek_n(1), Some(Token { kind: TokenKind::Eq, .. }))
+        {
+            let alias = match self.peek().map(|t| t.kind.clone()) {
+                Some(TokenKind::StringLit { value, .. }) => {
+                    self.advance();
+                    value
+                }
+                _ => self.parse_identifier()?,
+            };
+            self.advance(); // =
+            let expr = self.parse_expr()?;
+            return Ok(SelectItem::Expr {
+                expr,
+                alias: Some(alias),
+            });
+        }
+
+        // Check `tbl.*` or `schema.tbl.*`
+        let checkpoint = self.pos;
+        if let Ok(first) = self.parse_identifier() {
+            let mut parts = vec![first];
+            while self.check_tok(&TokenKind::Dot) {
+                if matches!(self.peek_n(1), Some(Token { kind: TokenKind::Star, .. })) {
+                    self.advance(); // .
+                    self.advance(); // *
+                    return Ok(SelectItem::QualifiedWildcard(ObjectName { parts }));
+                }
+                self.advance(); // .
+                if let Ok(seg) = self.parse_identifier() {
+                    parts.push(seg);
+                } else {
+                    break;
+                }
+            }
+        }
+        self.pos = checkpoint;
+
+        let expr = self.parse_expr()?;
+        if matches!(
+            &expr,
+            Expr::BinaryOp {
+                op: BinaryOp::Eq
+                    | BinaryOp::Neq
+                    | BinaryOp::Lt
+                    | BinaryOp::Le
+                    | BinaryOp::Gt
+                    | BinaryOp::Ge,
+                ..
+            }
+        ) {
+            return Err(SqlError::new(102, 15, 1, "Incorrect syntax near '='."));
+        }
+        let alias = self.parse_optional_alias(true)?;
+        Ok(SelectItem::Expr { expr, alias })
+    }
+
+    pub(super) fn parse_optional_alias(&mut self, allow_string_alias: bool) -> Result<Option<String>, SqlError> {
+        if self.eat_kw("AS") {
+            if allow_string_alias
+                && let Some(Token {
+                    kind: TokenKind::StringLit { value, .. },
+                    ..
+                }) = self.peek().cloned()
+            {
+                self.advance();
+                return Ok(Some(value));
+            }
+            return Ok(Some(self.parse_identifier()?));
+        }
+
+        match self.peek() {
+            Some(Token {
+                kind: TokenKind::BracketIdent(s) | TokenKind::QuotedIdent(s),
+                ..
+            }) => {
+                let s = s.clone();
+                self.advance();
+                Ok(Some(s))
+            }
+            Some(Token {
+                kind: TokenKind::StringLit { value, .. },
+                ..
+            }) if allow_string_alias => {
+                let v = value.clone();
+                self.advance();
+                Ok(Some(v))
+            }
+            Some(Token {
+                kind: TokenKind::Ident(s),
+                ..
+            }) if !(is_clause_boundary_kw(s)
+                || (s.eq_ignore_ascii_case("GO") && self.is_standalone_go())) =>
+            {
+                let s = s.clone();
+                self.advance();
+                Ok(Some(s))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    pub(super) fn parse_join_hint(&mut self) -> Option<JoinHint> {
+        if self.check_kw_at(1, "JOIN") {
+            if self.eat_kw("HASH") {
+                return Some(JoinHint::Hash);
+            }
+            if self.eat_kw("MERGE") {
+                return Some(JoinHint::Merge);
+            }
+            if self.eat_kw("LOOP") {
+                return Some(JoinHint::Loop);
+            }
+        }
+        None
+    }
+
+    pub(super) fn parse_update_statistics(&mut self) -> Result<Stmt, SqlError> {
+        self.expect_kw("UPDATE")?;
+        self.expect_kw("STATISTICS")?;
+        let target = self.parse_object_name()?;
+        if self.eat_tok(&TokenKind::LParen) {
+            while !self.check_tok(&TokenKind::RParen) && !self.is_eof() {
+                self.advance();
+            }
+            let _ = self.eat_tok(&TokenKind::RParen);
+        } else if !self.is_eof()
+            && !self.check_tok(&TokenKind::Semicolon)
+            && !self.check_kw("WITH")
+            && !self.check_kw("GO")
+            && !self.starts_new_stmt_keyword()
+        {
+            self.advance();
+        }
+        if self.eat_kw("WITH") {
+            while !self.is_eof()
+                && !self.check_tok(&TokenKind::Semicolon)
+                && !self.check_kw("GO")
+                && !self.starts_new_stmt_keyword()
+            {
+                self.advance();
+            }
+        }
+        Ok(Stmt::UpdateStatistics { target })
+    }
+
+    pub(super) fn starts_new_stmt_keyword(&self) -> bool {
+        matches!(
+            self.peek().map(|t| &t.kind),
+            Some(TokenKind::Ident(s))
+                if s.eq_ignore_ascii_case("SELECT")
+                    || s.eq_ignore_ascii_case("INSERT")
+                    || s.eq_ignore_ascii_case("UPDATE")
+                    || s.eq_ignore_ascii_case("DELETE")
+                    || s.eq_ignore_ascii_case("CREATE")
+                    || s.eq_ignore_ascii_case("DROP")
+                    || s.eq_ignore_ascii_case("ALTER")
+                    || s.eq_ignore_ascii_case("SET")
+                    || s.eq_ignore_ascii_case("DECLARE")
+                    || s.eq_ignore_ascii_case("BEGIN")
+                    || s.eq_ignore_ascii_case("COMMIT")
+                    || s.eq_ignore_ascii_case("ROLLBACK")
+                    || s.eq_ignore_ascii_case("EXEC")
+                    || s.eq_ignore_ascii_case("EXECUTE")
+                    || s.eq_ignore_ascii_case("WITH")
+                    || s.eq_ignore_ascii_case("IF")
+                    || s.eq_ignore_ascii_case("WHILE")
+                    || s.eq_ignore_ascii_case("RETURN")
+                    || s.eq_ignore_ascii_case("PRINT")
+        )
+    }
+
+    pub(super) fn parse_from_list(&mut self) -> Result<Vec<TableRef>, SqlError> {
+        let mut refs = Vec::new();
+        loop {
+            let factor = self.parse_table_factor()?;
+            let mut joins = Vec::new();
+            loop {
+                let (join_type, hint) = if self.eat_kw("INNER") {
+                    let h = self.parse_join_hint();
+                    self.expect_kw("JOIN")?;
+                    (JoinType::Inner, h)
+                } else if self.eat_kw("LEFT") {
+                    let _ = self.eat_kw("OUTER");
+                    let h = self.parse_join_hint();
+                    self.expect_kw("JOIN")?;
+                    (JoinType::Left, h)
+                } else if self.eat_kw("RIGHT") {
+                    let _ = self.eat_kw("OUTER");
+                    let h = self.parse_join_hint();
+                    self.expect_kw("JOIN")?;
+                    (JoinType::Right, h)
+                } else if self.eat_kw("FULL") {
+                    let _ = self.eat_kw("OUTER");
+                    let h = self.parse_join_hint();
+                    self.expect_kw("JOIN")?;
+                    (JoinType::Full, h)
+                } else if self.eat_kw("CROSS") {
+                    if self.eat_kw("APPLY") {
+                        (JoinType::CrossApply, None)
+                    } else {
+                        self.expect_kw("JOIN")?;
+                        (JoinType::Cross, None)
+                    }
+                } else if self.eat_kw("OUTER") {
+                    self.expect_kw("APPLY")?;
+                    (JoinType::OuterApply, None)
+                } else if let Some(h) = self.parse_join_hint() {
+                    self.expect_kw("JOIN")?;
+                    (JoinType::Inner, Some(h))
+                } else if self.eat_kw("JOIN") {
+                    (JoinType::Inner, None)
+                } else {
+                    break;
+                };
+
+                let right = self.parse_table_factor()?;
+                let on = match join_type {
+                    JoinType::Cross | JoinType::CrossApply | JoinType::OuterApply => None,
+                    _ => {
+                        self.expect_kw("ON")?;
+                        Some(self.parse_expr()?)
+                    }
+                };
+                joins.push(Join {
+                    join_type,
+                    hint,
+                    right,
+                    on,
+                });
+            }
+            refs.push(TableRef { factor, joins });
+            if !self.eat_tok(&TokenKind::Comma) && !self.check_kw("CONSTRAINT") {
+                break;
+            }
+        }
+        Ok(refs)
+    }
+
+    pub(super) fn parse_table_factor(&mut self) -> Result<TableFactor, SqlError> {
+        let mut tf = self.parse_table_factor_inner()?;
+        while self.check_kw("PIVOT") || self.check_kw("UNPIVOT") {
+            if self.eat_kw("PIVOT") {
+                self.expect_tok(&TokenKind::LParen)?;
+                let agg_func = self.parse_identifier()?;
+                self.expect_tok(&TokenKind::LParen)?;
+                let agg_col = self.parse_expr()?;
+                self.expect_tok(&TokenKind::RParen)?;
+                self.expect_kw("FOR")?;
+                let for_col = self.parse_identifier()?;
+                self.expect_kw("IN")?;
+                self.expect_tok(&TokenKind::LParen)?;
+                let mut in_values = Vec::new();
+                loop {
+                    let val_str = match self.peek().cloned() {
+                        Some(Token {
+                            kind: TokenKind::StringLit { value, .. } | TokenKind::IntLit(value),
+                            ..
+                        }) => {
+                            self.advance();
+                            value
+                        }
+                        _ => self.parse_identifier()?,
+                    };
+                    in_values.push(val_str);
+                    if !self.eat_tok(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                self.expect_tok(&TokenKind::RParen)?;
+                self.expect_tok(&TokenKind::RParen)?;
+                let alias = self.parse_optional_alias(false)?;
+                tf = TableFactor::Pivot {
+                    source: Box::new(tf),
+                    agg_func,
+                    agg_col,
+                    for_col,
+                    in_values,
+                    alias,
+                };
+            } else {
+                self.expect_kw("UNPIVOT")?;
+                self.expect_tok(&TokenKind::LParen)?;
+                let val_col = self.parse_identifier()?;
+                self.expect_kw("FOR")?;
+                let for_col = self.parse_identifier()?;
+                self.expect_kw("IN")?;
+                self.expect_tok(&TokenKind::LParen)?;
+                let in_cols = self.parse_ident_list()?;
+                self.expect_tok(&TokenKind::RParen)?;
+                self.expect_tok(&TokenKind::RParen)?;
+                let alias = self.parse_optional_alias(false)?;
+                tf = TableFactor::Unpivot {
+                    source: Box::new(tf),
+                    val_col,
+                    for_col,
+                    in_cols,
+                    alias,
+                };
+            }
+        }
+        Ok(tf)
+    }
+
+    pub(super) fn parse_table_factor_inner(&mut self) -> Result<TableFactor, SqlError> {
+        if self.eat_tok(&TokenKind::LParen) {
+            if self.eat_kw("VALUES") {
+                let mut rows = Vec::new();
+                loop {
+                    self.expect_tok(&TokenKind::LParen)?;
+                    let mut row = Vec::new();
+                    if !self.check_tok(&TokenKind::RParen) {
+                        loop {
+                            row.push(self.parse_expr()?);
+                            if !self.eat_tok(&TokenKind::Comma) {
+                                break;
+                            }
+                        }
+                    }
+                    self.expect_tok(&TokenKind::RParen)?;
+                    rows.push(row);
+                    if !self.eat_tok(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                self.expect_tok(&TokenKind::RParen)?;
+                let alias = self
+                    .parse_optional_alias(false)?
+                    .ok_or_else(|| self.syntax_err("VALUES table requires an alias."))?;
+                let columns = if self.eat_tok(&TokenKind::LParen) {
+                    let cols = self.parse_ident_list()?;
+                    self.expect_tok(&TokenKind::RParen)?;
+                    cols
+                } else {
+                    Vec::new()
+                };
+                return Ok(TableFactor::Values {
+                    rows,
+                    alias,
+                    columns,
+                });
+            }
+            let query = Box::new(self.parse_select()?);
+            self.expect_tok(&TokenKind::RParen)?;
+            let alias = self
+                .parse_optional_alias(false)?
+                .ok_or_else(|| self.syntax_err("Derived table requires an alias."))?;
+            let columns = if self.eat_tok(&TokenKind::LParen) {
+                let cols = self.parse_ident_list()?;
+                self.expect_tok(&TokenKind::RParen)?;
+                cols
+            } else {
+                Vec::new()
+            };
+            return Ok(TableFactor::Derived {
+                query,
+                alias,
+                columns,
+            });
+        }
+
+        let (name, force_tvf) = if self.eat_tok(&TokenKind::ColonColon) {
+            let fn_name = self.parse_identifier()?;
+            (
+                ObjectName {
+                    parts: vec!["sys".to_string(), fn_name],
+                },
+                true,
+            )
+        } else {
+            (self.parse_object_name_or_var()?, false)
+        };
+        if !force_tvf
+            && name.parts.len() == 1
+            && name.parts[0].starts_with('@')
+            && self.eat_tok(&TokenKind::Dot)
+        {
+            let method = self.parse_identifier()?;
+            self.expect_tok(&TokenKind::LParen)?;
+            let xpath = self.parse_expr()?;
+            self.expect_tok(&TokenKind::RParen)?;
+            if method.eq_ignore_ascii_case("nodes") {
+                let alias = self
+                    .parse_optional_alias(false)?
+                    .ok_or_else(|| self.syntax_err("XML .nodes() requires a table alias."))?;
+                let col_alias = if self.eat_tok(&TokenKind::LParen) {
+                    let c = self.parse_identifier()?;
+                    self.expect_tok(&TokenKind::RParen)?;
+                    c
+                } else {
+                    "c".into()
+                };
+                return Ok(TableFactor::XmlNodes {
+                    source: Expr::Var(name.parts[0].trim_start_matches('@').to_string()),
+                    xpath,
+                    alias,
+                    col_alias,
+                });
+            }
+            return Err(self.syntax_err(format!("Unsupported table method '.{method}'.")));
+        }
+        if force_tvf {
+            self.expect_tok(&TokenKind::LParen)?;
+            let mut args = Vec::new();
+            if !self.check_tok(&TokenKind::RParen) {
+                loop {
+                    if self.eat_kw("DEFAULT") {
+                        args.push(Expr::Default);
+                    } else {
+                        args.push(self.parse_expr()?);
+                    }
+                    if !self.eat_tok(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+            }
+            self.expect_tok(&TokenKind::RParen)?;
+            let alias = self.parse_optional_alias(false)?;
+            return Ok(TableFactor::TableFunction {
+                name,
+                args,
+                with_schema: Vec::new(),
+                alias,
+            });
+        }
+        if self.eat_tok(&TokenKind::LParen) {
+            // Check if table-valued function or bare table hint `(NOLOCK)`
+            if self.is_table_hint_kw_at(0) {
+                let mut hints = self.collect_paren_hints()?;
+                hints.extend(self.parse_table_hints()?);
+                return Ok(TableFactor::Table {
+                    name,
+                    system_time: None,
+                    tablesample: None,
+                    hints,
+                    alias: None,
+                });
+            }
+            let fn_up = name.table_name().to_ascii_uppercase();
+            let mut args = Vec::new();
+            if !self.check_tok(&TokenKind::RParen) {
+                if fn_up == "CHANGETABLE" && self.eat_kw("CHANGES") {
+                    let target = self.parse_object_name()?;
+                    self.expect_tok(&TokenKind::Comma)?;
+                    let ver_expr = self.parse_expr()?;
+                    args.push(Expr::String {
+                        value: target.display(),
+                        is_unicode: true,
+                    });
+                    args.push(ver_expr);
+                } else if fn_up == "OPENROWSET" && self.eat_kw("BULK") {
+                    let path_expr = self.parse_expr()?;
+                    self.expect_tok(&TokenKind::Comma)?;
+                    let mode_kw = self.parse_identifier()?;
+                    args.push(path_expr);
+                    args.push(Expr::String {
+                        value: mode_kw.to_ascii_uppercase(),
+                        is_unicode: false,
+                    });
+                } else {
+                    loop {
+                        if (fn_up == "CONTAINSTABLE" || fn_up == "FREETEXTTABLE") && args.len() == 1
+                        {
+                            if self.eat_tok(&TokenKind::Star) {
+                                args.push(Expr::Ident("*".into()));
+                            } else if self.eat_tok(&TokenKind::LParen) {
+                                let cols = self.parse_ident_list()?;
+                                self.expect_tok(&TokenKind::RParen)?;
+                                args.push(Expr::String {
+                                    value: format!("__COLS__:{}", cols.join(",")),
+                                    is_unicode: false,
+                                });
+                            } else {
+                                args.push(self.parse_expr()?);
+                            }
+                        } else if self.eat_kw("DEFAULT") {
+                            args.push(Expr::Default);
+                        } else {
+                            args.push(self.parse_expr()?);
+                        }
+                        if !self.eat_tok(&TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                }
+            }
+            self.expect_tok(&TokenKind::RParen)?;
+            if name.table_name().eq_ignore_ascii_case("nodes") && name.parts.len() >= 2 {
+                let alias = self
+                    .parse_optional_alias(false)?
+                    .ok_or_else(|| self.syntax_err("XML .nodes() requires a table alias."))?;
+                let col_alias = if self.eat_tok(&TokenKind::LParen) {
+                    let c = self.parse_identifier()?;
+                    self.expect_tok(&TokenKind::RParen)?;
+                    c
+                } else {
+                    "c".into()
+                };
+                let src_parts = &name.parts[..name.parts.len() - 1];
+                let source = if src_parts.len() == 1 {
+                    Expr::Ident(src_parts[0].clone())
+                } else {
+                    Expr::CompoundIdent(src_parts.to_vec())
+                };
+                return Ok(TableFactor::XmlNodes {
+                    source,
+                    xpath: args.into_iter().next().unwrap_or(Expr::Null),
+                    alias,
+                    col_alias,
+                });
+            }
+            let with_schema = if self.eat_kw("WITH") {
+                self.expect_tok(&TokenKind::LParen)?;
+                let mut cols = Vec::new();
+                if !self.check_tok(&TokenKind::RParen) {
+                    loop {
+                        let col_name = self.parse_identifier()?;
+                        let sql_type = self.parse_sql_type_or_alias()?;
+                let _ = self.eat_kw("VARYING");
+                if self.eat_kw("NOT") {
+                    self.expect_kw("NULL")?;
+                } else {
+                    let _ = self.eat_kw("NULL");
+                }
+                        let path = if let Some(Token {
+                            kind: TokenKind::StringLit { value, .. },
+                            ..
+                        }) = self.peek().cloned()
+                        {
+                            self.advance();
+                            Some(value)
+                        } else {
+                            None
+                        };
+                        let as_json = if self.eat_kw("AS") {
+                            self.expect_kw("JSON")?;
+                            true
+                        } else {
+                            false
+                        };
+                        cols.push(TableFuncCol {
+                            name: col_name,
+                            sql_type,
+                            path,
+                            as_json,
+                        });
+                        if !self.eat_tok(&TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                }
+                self.expect_tok(&TokenKind::RParen)?;
+                cols
+            } else {
+                Vec::new()
+            };
+            let alias = self.parse_optional_alias(false)?;
+            return Ok(TableFactor::TableFunction {
+                name,
+                args,
+                with_schema,
+                alias,
+            });
+        }
+
+        let system_time = self.parse_optional_system_time()?;
+        let alias = self.parse_optional_alias(false)?;
+        let tablesample = self.parse_optional_tablesample()?;
+        let alias = if alias.is_none() {
+            self.parse_optional_alias(false)?
+        } else {
+            alias
+        };
+        let hints = self.parse_table_hints()?;
+        Ok(TableFactor::Table {
+            name,
+            system_time,
+            tablesample,
+            hints,
+            alias,
+        })
+    }
+
+    pub(super) fn parse_optional_tablesample(&mut self) -> Result<Option<Box<TableSample>>, SqlError> {
+        if !self.eat_kw("TABLESAMPLE") {
+            return Ok(None);
+        }
+        let _ = self.eat_kw("SYSTEM");
+        self.expect_tok(&TokenKind::LParen)?;
+        let expr = self.parse_expr()?;
+        let is_percent = if self.eat_kw("PERCENT") {
+            true
+        } else {
+            self.expect_kw("ROWS")?;
+            false
+        };
+        self.expect_tok(&TokenKind::RParen)?;
+        let repeatable = if self.eat_kw("REPEATABLE") {
+            self.expect_tok(&TokenKind::LParen)?;
+            let seed = self.parse_expr()?;
+            self.expect_tok(&TokenKind::RParen)?;
+            Some(seed)
+        } else {
+            None
+        };
+        Ok(Some(Box::new(TableSample {
+            expr,
+            is_percent,
+            repeatable,
+        })))
+    }
+
+    pub(super) fn parse_optional_system_time(&mut self) -> Result<Option<SystemTimeClause>, SqlError> {
+        if !(self.check_kw("FOR") && self.check_kw_at(1, "SYSTEM_TIME")) {
+            return Ok(None);
+        }
+        self.advance(); // FOR
+        self.advance(); // SYSTEM_TIME
+        if self.eat_kw("ALL") {
+            return Ok(Some(SystemTimeClause::All));
+        }
+        if self.eat_kw("AS") {
+            self.expect_kw("OF")?;
+            let expr = self.parse_expr()?;
+            return Ok(Some(SystemTimeClause::AsOf(expr)));
+        }
+        if self.eat_kw("BETWEEN") {
+            let start = self.parse_expr_no_and()?;
+            self.expect_kw("AND")?;
+            let end = self.parse_expr()?;
+            return Ok(Some(SystemTimeClause::Between(start, end)));
+        }
+        if self.eat_kw("FROM") {
+            let start = self.parse_expr()?;
+            self.expect_kw("TO")?;
+            let end = self.parse_expr()?;
+            return Ok(Some(SystemTimeClause::FromTo(start, end)));
+        }
+        if self.eat_kw("CONTAINED") {
+            self.expect_kw("IN")?;
+            self.expect_tok(&TokenKind::LParen)?;
+            let start = self.parse_expr()?;
+            self.expect_tok(&TokenKind::Comma)?;
+            let end = self.parse_expr()?;
+            self.expect_tok(&TokenKind::RParen)?;
+            return Ok(Some(SystemTimeClause::ContainedIn(start, end)));
+        }
+        Err(self.syntax_err("Invalid FOR SYSTEM_TIME specification."))
+    }
+
+    pub(super) fn parse_expr_no_and(&mut self) -> Result<Expr, SqlError> {
+        let mut lhs = self.parse_primary()?;
+        loop {
+            let op = match self.peek().map(|t| &t.kind) {
+                Some(TokenKind::Star) => Some(BinaryOp::Mul),
+                Some(TokenKind::Slash) => Some(BinaryOp::Div),
+                Some(TokenKind::Percent) => Some(BinaryOp::Mod),
+                Some(TokenKind::Plus) => Some(BinaryOp::Add),
+                Some(TokenKind::Minus) => Some(BinaryOp::Sub),
+                _ => None,
+            };
+            let Some(op) = op else {
+                break;
+            };
+            self.advance();
+            let rhs = self.parse_primary()?;
+            lhs = Expr::BinaryOp {
+                op,
+                left: Box::new(lhs),
+                right: Box::new(rhs),
+            };
+        }
+        Ok(lhs)
+    }
+
+    pub(super) fn skip_table_hints(&mut self) -> Result<(), SqlError> {
+        let _ = self.parse_table_hints()?;
+        Ok(())
+    }
+
+    pub(super) fn is_table_hint_kw_at(&self, offset: usize) -> bool {
+        matches!(
+            self.peek_n(offset),
+            Some(Token { kind: TokenKind::Ident(s), .. }) if is_table_hint_kw(s)
+        )
+    }
+
+    pub(super) fn parse_table_hints(&mut self) -> Result<Vec<String>, SqlError> {
+        if self.check_kw("WITH") && matches!(self.peek_n(1), Some(Token { kind: TokenKind::LParen, .. })) {
+            self.advance(); // WITH
+            self.advance(); // (
+            return self.collect_paren_hints();
+        } else if self.check_tok(&TokenKind::LParen) && self.is_table_hint_kw_at(1) {
+            self.advance(); // (
+            return self.collect_paren_hints();
+        }
+        Ok(Vec::new())
+    }
+
+    pub(super) fn collect_paren_hints(&mut self) -> Result<Vec<String>, SqlError> {
+        let mut hints = Vec::new();
+        let mut depth = 1usize;
+        while depth > 0 {
+            match self.advance() {
+                Some(Token {
+                    kind: TokenKind::LParen,
+                    ..
+                }) => depth += 1,
+                Some(Token {
+                    kind: TokenKind::RParen,
+                    ..
+                }) => depth -= 1,
+                Some(Token {
+                    kind: TokenKind::Ident(id),
+                    ..
+                }) if depth == 1 => hints.push(id.to_ascii_uppercase()),
+                None => return Err(self.syntax_err("Unterminated table hint list.")),
+                _ => {}
+            }
+        }
+        Ok(hints)
+    }
+
+    pub(super) fn skip_paren_contents(&mut self) -> Result<(), SqlError> {
+        let mut depth = 1usize;
+        while depth > 0 {
+            match self.advance() {
+                Some(Token {
+                    kind: TokenKind::LParen,
+                    ..
+                }) => depth += 1,
+                Some(Token {
+                    kind: TokenKind::RParen,
+                    ..
+                }) => depth -= 1,
+                Some(_) => {}
+                None => return Err(self.syntax_err("Unclosed '(' in hint.")),
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn parse_order_by_list(&mut self) -> Result<Vec<OrderByExpr>, SqlError> {
+        let mut items = Vec::new();
+        loop {
+            let expr = self.parse_expr()?;
+            let asc = if self.eat_kw("DESC") {
+                false
+            } else {
+                let _ = self.eat_kw("ASC");
+                true
+            };
+            items.push(OrderByExpr { expr, asc });
+            if !self.eat_tok(&TokenKind::Comma) && !self.check_kw("CONSTRAINT") {
+                break;
+            }
+        }
+        Ok(items)
+    }
+
+    pub(super) fn parse_output_clause(&mut self) -> Result<Option<OutputClause>, SqlError> {
+        if !self.eat_kw("OUTPUT") {
+            return Ok(None);
+        }
+        let mut items = Vec::new();
+        loop {
+            items.push(self.parse_select_item()?);
+            if !self.eat_tok(&TokenKind::Comma) && !self.check_kw("CONSTRAINT") {
+                break;
+            }
+        }
+        let into_table = if self.eat_kw("INTO") {
+            let target = self.parse_object_name_or_var()?;
+            let cols = if self.eat_tok(&TokenKind::LParen) {
+                let c = self.parse_ident_list()?;
+                self.expect_tok(&TokenKind::RParen)?;
+                c
+            } else {
+                Vec::new()
+            };
+            Some((target, cols))
+        } else {
+            None
+        };
+        Ok(Some(OutputClause { items, into_table }))
+    }
+
+
+}

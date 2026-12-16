@@ -729,7 +729,7 @@ impl Session {
                     let rs = rs_res?;
                     for src_row in rs.rows {
                         let mut full = vec![SqlValue::Null; io_meta.columns.len()];
-                        for (col_name, val) in target_cols.iter().zip(src_row.into_iter()) {
+                        for (col_name, val) in target_cols.iter().zip(src_row) {
                             if let Some(pos) = io_meta.columns.iter().position(|c| c.name.eq_ignore_ascii_case(col_name)) {
                                 full[pos] = coerce_value(val, &io_meta.columns[pos].sql_type)?;
                             }
@@ -744,7 +744,7 @@ impl Session {
                         if let ExecOutput::ResultSet(rs) = o {
                             for src_row in rs.rows {
                                 let mut full = vec![SqlValue::Null; io_meta.columns.len()];
-                                for (col_name, val) in target_cols.iter().zip(src_row.into_iter()) {
+                                for (col_name, val) in target_cols.iter().zip(src_row) {
                                     if let Some(pos) = io_meta.columns.iter().position(|c| c.name.eq_ignore_ascii_case(col_name)) {
                                         full[pos] = val;
                                     }

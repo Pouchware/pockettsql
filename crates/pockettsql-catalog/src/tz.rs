@@ -241,10 +241,9 @@ pub fn parse_offset_spec(raw: &str) -> Option<i16> {
     }
     let (sign, rest) = if let Some(r) = t.strip_prefix('+') {
         (1i16, r)
-    } else if let Some(r) = t.strip_prefix('-') {
-        (-1i16, r)
     } else {
-        return None;
+        let r = t.strip_prefix('-')?;
+        (-1i16, r)
     };
     let mut parts = rest.split(':');
     let hh: i16 = parts.next()?.trim().parse().ok()?;

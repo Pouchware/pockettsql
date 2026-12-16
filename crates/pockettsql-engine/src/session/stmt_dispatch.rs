@@ -2051,7 +2051,7 @@ impl Session {
                             rows: vec![row],
                         }));
                     } else {
-                        for (var_name, val) in into_vars.iter().zip(row.into_iter()) {
+                        for (var_name, val) in into_vars.iter().zip(row) {
                             let vkey = var_name.to_ascii_lowercase();
                             if let Some((ty, _)) = self.vars.get(&vkey).cloned() {
                                 let coerced = coerce_value(val, &ty)?;

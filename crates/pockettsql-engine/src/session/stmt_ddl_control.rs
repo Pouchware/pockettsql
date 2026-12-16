@@ -1536,7 +1536,7 @@ impl Session {
         let rs = rs_res?;
         self.rowcount = rs.rows.len() as i32;
         for row in rs.rows {
-            for ((var_name, op, _), val) in sa.assignments.iter().zip(row.into_iter()) {
+            for ((var_name, op, _), val) in sa.assignments.iter().zip(row) {
                 let key = var_name.to_ascii_lowercase();
                 let Some((ty, cur)) = self.vars.get(&key).cloned() else {
                     return Err(SqlError::undeclared_variable(&format!("@{var_name}")));

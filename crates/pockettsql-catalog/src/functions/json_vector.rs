@@ -2224,7 +2224,7 @@ pub(super) fn format_rows_as_json_udf(spec_json: &str, rows_json: &str) -> Resul
         }
         let mut obj = serde_json::Map::new();
         let mut auto_pairs: Vec<(String, serde_json::Value)> = Vec::new();
-        for (idx, (col_spec, cell)) in cols.iter().zip(cells.into_iter()).enumerate() {
+        for (idx, (col_spec, cell)) in cols.iter().zip(cells).enumerate() {
             if cell.is_null() && !include_nulls {
                 continue;
             }

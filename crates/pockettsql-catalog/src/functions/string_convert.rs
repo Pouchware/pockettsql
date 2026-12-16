@@ -7,10 +7,10 @@ pub(super) fn register_string_and_convert_udfs(
     runtime: Arc<RwLock<SessionRuntimeInfo>>,
 ) -> rusqlite::Result<()> {
     // 3. GUID
-    conn.create_scalar_function("tsql_newid", 0, FunctionFlags::SQLITE_UTF8, |_ctx| {
+    reg_fn(conn, "tsql_newid", 0, |_ctx| {
         Ok(Uuid::new_v4().as_bytes().to_vec())
     })?;
-    conn.create_scalar_function("tsql_guid_str", 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_guid_str", 1, |ctx| {
         match ctx.get_raw(0) {
             ValueRef::Null => Ok(Value::Null),
             ValueRef::Blob(b) if b.len() == 16 => {
@@ -26,7 +26,7 @@ pub(super) fn register_string_and_convert_udfs(
     })?;
 
     // 4. String functions (T-SQL semantics!)
-    conn.create_scalar_function("tsql_len", 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_len", 1, |ctx| {
         match ctx.get_raw(0) {
             ValueRef::Null => Ok(Value::Null),
             ValueRef::Text(t) => {
@@ -41,7 +41,7 @@ pub(super) fn register_string_and_convert_udfs(
             }
         }
     })?;
-    conn.create_scalar_function("tsql_datalength", 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_datalength", 1, |ctx| {
         match ctx.get_raw(0) {
             ValueRef::Null => Ok(Value::Null),
             ValueRef::Blob(b) => Ok(Value::Integer(b.len() as i64)),
@@ -53,7 +53,7 @@ pub(super) fn register_string_and_convert_udfs(
             ValueRef::Real(_) => Ok(Value::Integer(8)),
         }
     })?;
-    conn.create_scalar_function("tsql_datalength_ansi", 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_datalength_ansi", 1, |ctx| {
         match ctx.get_raw(0) {
             ValueRef::Null => Ok(Value::Null),
             ValueRef::Blob(b) => Ok(Value::Integer(b.len() as i64)),
@@ -62,7 +62,7 @@ pub(super) fn register_string_and_convert_udfs(
             ValueRef::Real(_) => Ok(Value::Integer(8)),
         }
     })?;
-    conn.create_scalar_function("tsql_substring", -1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_substring", -1, |ctx| {
         if ctx.len() < 2 || ctx.len() > 3 {
             return Err(rusqlite::Error::UserFunctionError("SUBSTRING expects 2 or 3 arguments.".into()));
         }
@@ -91,7 +91,7 @@ pub(super) fn register_string_and_convert_udfs(
         }
         Ok(Value::Text(chars[(lo - 1) as usize..hi as usize].iter().collect()))
     })?;
-    conn.create_scalar_function("tsql_like", -1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_like", -1, |ctx| {
         if ctx.len() < 2 || matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
             return Ok(Value::Null);
         }
@@ -104,7 +104,7 @@ pub(super) fn register_string_and_convert_udfs(
         };
         Ok(Value::Integer(if tsql_like_matches(&s, &pat, esc, false) { 1 } else { 0 }))
     })?;
-    conn.create_scalar_function("tsql_like_collated", 4, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_like_collated", 4, |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
             return Ok(Value::Null);
         }
@@ -118,7 +118,7 @@ pub(super) fn register_string_and_convert_udfs(
         let is_cs = ctx.get::<i64>(3).unwrap_or(0) != 0;
         Ok(Value::Integer(if tsql_like_matches(&s, &pat, esc, is_cs) { 1 } else { 0 }))
     })?;
-    conn.create_scalar_function("tsql_upper", 2, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_upper", 2, |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) {
             return Ok(Value::Null);
         }
@@ -135,7 +135,7 @@ pub(super) fn register_string_and_convert_udfs(
             Ok(Value::Text(s.to_uppercase()))
         }
     })?;
-    conn.create_scalar_function("tsql_lower", 2, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_lower", 2, |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) {
             return Ok(Value::Null);
         }
@@ -152,7 +152,7 @@ pub(super) fn register_string_and_convert_udfs(
             Ok(Value::Text(s.to_lowercase()))
         }
     })?;
-    conn.create_scalar_function("tsql_patindex", 2, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_patindex", 2, |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
             return Ok(Value::Null);
         }
@@ -160,7 +160,7 @@ pub(super) fn register_string_and_convert_udfs(
         let s = value_ref_to_string(ctx.get_raw(1));
         Ok(Value::Integer(tsql_patindex_pos(&pat, &s)))
     })?;
-    conn.create_scalar_function("tsql_replace_ci", 3, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_replace_ci", 3, |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) || matches!(ctx.get_raw(2), ValueRef::Null) {
             return Ok(Value::Null);
         }
@@ -169,7 +169,7 @@ pub(super) fn register_string_and_convert_udfs(
         let to = value_ref_to_string(ctx.get_raw(2));
         Ok(Value::Text(replace_ci(&s, &from, &to)))
     })?;
-    conn.create_scalar_function("tsql_translate", 3, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_translate", 3, |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) || matches!(ctx.get_raw(2), ValueRef::Null) {
             return Ok(Value::Null);
         }
@@ -189,7 +189,7 @@ pub(super) fn register_string_and_convert_udfs(
         }
         Ok(Value::Text(out))
     })?;
-    conn.create_scalar_function("tsql_space", 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_space", 1, |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) {
             return Ok(Value::Null);
         }
@@ -199,7 +199,7 @@ pub(super) fn register_string_and_convert_udfs(
         }
         Ok(Value::Text(" ".repeat((n as usize).min(100_000))))
     })?;
-    conn.create_scalar_function("tsql_quotename", -1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_quotename", -1, |ctx| {
         if ctx.is_empty() || matches!(ctx.get_raw(0), ValueRef::Null) {
             return Ok(Value::Null);
         }
@@ -222,7 +222,7 @@ pub(super) fn register_string_and_convert_udfs(
         let escaped = s.replace(close, &format!("{close}{close}"));
         Ok(Value::Text(format!("{open}{escaped}{close}")))
     })?;
-    conn.create_scalar_function("tsql_parsename", 2, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_parsename", 2, |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
             return Ok(Value::Null);
         }
@@ -239,7 +239,7 @@ pub(super) fn register_string_and_convert_udfs(
         let part = parts[len - idx as usize].trim_matches(|c| c == '[' || c == ']');
         Ok(Value::Text(part.to_string()))
     })?;
-    conn.create_scalar_function("tsql_ascii", 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_ascii", 1, |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) {
             return Ok(Value::Null);
         }
@@ -249,7 +249,7 @@ pub(super) fn register_string_and_convert_udfs(
             None => Ok(Value::Null),
         }
     })?;
-    conn.create_scalar_function("tsql_unicode", 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_unicode", 1, |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) {
             return Ok(Value::Null);
         }
@@ -259,7 +259,7 @@ pub(super) fn register_string_and_convert_udfs(
             None => Ok(Value::Null),
         }
     })?;
-    conn.create_scalar_function("tsql_char", 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_char", 1, |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) {
             return Ok(Value::Null);
         }
@@ -271,7 +271,7 @@ pub(super) fn register_string_and_convert_udfs(
         }
         Ok(Value::Text(((code as u8) as char).to_string()))
     })?;
-    conn.create_scalar_function("tsql_nchar", 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_nchar", 1, |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) {
             return Ok(Value::Null);
         }
@@ -283,7 +283,7 @@ pub(super) fn register_string_and_convert_udfs(
             None => Ok(Value::Null),
         }
     })?;
-    conn.create_scalar_function("tsql_choose", -1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_choose", -1, |ctx| {
         if ctx.is_empty() || matches!(ctx.get_raw(0), ValueRef::Null) {
             return Ok(Value::Null);
         }
@@ -293,7 +293,7 @@ pub(super) fn register_string_and_convert_udfs(
         }
         Ok(Value::from(ctx.get_raw(idx as usize)))
     })?;
-    conn.create_scalar_function("tsql_sign", 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_sign", 1, |ctx| {
         match ctx.get_raw(0) {
             ValueRef::Null => Ok(Value::Null),
             ValueRef::Integer(i) => Ok(Value::Integer(i.signum())),
@@ -306,7 +306,7 @@ pub(super) fn register_string_and_convert_udfs(
             _ => Ok(Value::Null),
         }
     })?;
-    conn.create_scalar_function("tsql_round", -1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_round", -1, |ctx| {
         if ctx.len() < 2 || matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
             return Ok(Value::Null);
         }
@@ -380,13 +380,13 @@ pub(super) fn register_string_and_convert_udfs(
             _ => Ok(Value::Null),
         }
     })?;
-    conn.create_scalar_function("tsql_power", 2, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_power", 2, |ctx| {
         let Some((b, e)) = get_f64_pair(ctx.get_raw(0), ctx.get_raw(1))? else {
             return Ok(Value::Null);
         };
         Ok(Value::Real(b.powf(e)))
     })?;
-    conn.create_scalar_function("tsql_sqrt", 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_sqrt", 1, |ctx| {
         let Some(x) = get_f64_arg(ctx.get_raw(0))? else {
             return Ok(Value::Null);
         };
@@ -395,7 +395,7 @@ pub(super) fn register_string_and_convert_udfs(
         }
         Ok(Value::Real(x.sqrt()))
     })?;
-    conn.create_scalar_function("tsql_log", -1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_log", -1, |ctx| {
         if ctx.is_empty() {
             return Err(rusqlite::Error::UserFunctionError("LOG requires at least 1 arg".into()));
         }
@@ -417,7 +417,7 @@ pub(super) fn register_string_and_convert_udfs(
             Ok(Value::Real(x.ln()))
         }
     })?;
-    conn.create_scalar_function("tsql_log10", 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_log10", 1, |ctx| {
         let Some(x) = get_f64_arg(ctx.get_raw(0))? else {
             return Ok(Value::Null);
         };
@@ -426,7 +426,7 @@ pub(super) fn register_string_and_convert_udfs(
         }
         Ok(Value::Real(x.log10()))
     })?;
-    conn.create_scalar_function("tsql_exp", 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_exp", 1, |ctx| {
         let Some(x) = get_f64_arg(ctx.get_raw(0))? else {
             return Ok(Value::Null);
         };
@@ -466,12 +466,12 @@ pub(super) fn register_string_and_convert_udfs(
     register_ceil_or_floor("CEIL", true)?;
     register_ceil_or_floor("CEILING", true)?;
     register_ceil_or_floor("FLOOR", false)?;
-    conn.create_scalar_function("tsql_raise_err", 2, FunctionFlags::SQLITE_UTF8, |ctx| {
+    reg_fn(conn, "tsql_raise_err", 2, |ctx| {
         let code: i64 = ctx.get(0).unwrap_or(50000);
         let msg = value_ref_to_string(ctx.get_raw(1));
         Err::<Value, _>(rusqlite::Error::UserFunctionError(format!("TSQL_ERR_{code}:{msg}").into()))
     })?;
-    conn.create_scalar_function("tsql_maxrec_step", 2, FunctionFlags::SQLITE_UTF8, |ctx| {
+    reg_fn(conn, "tsql_maxrec_step", 2, |ctx| {
         let depth: i64 = ctx.get(0).unwrap_or(0);
         let limit: i64 = ctx.get(1).unwrap_or(100);
         if depth >= limit {
@@ -481,7 +481,7 @@ pub(super) fn register_string_and_convert_udfs(
         }
         Ok(Value::Integer(depth + 1))
     })?;
-    conn.create_scalar_function("tsql_left", 2, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_left", 2, |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
             return Ok(Value::Null);
         }
@@ -498,7 +498,7 @@ pub(super) fn register_string_and_convert_udfs(
         let out: String = s.chars().take(n as usize).collect();
         Ok(Value::Text(out))
     })?;
-    conn.create_scalar_function("tsql_right", 2, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_right", 2, |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
             return Ok(Value::Null);
         }
@@ -517,7 +517,7 @@ pub(super) fn register_string_and_convert_udfs(
         let out: String = chars[start..].iter().collect();
         Ok(Value::Text(out))
     })?;
-    conn.create_scalar_function("tsql_charindex", -1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_charindex", -1, |ctx| {
         if ctx.len() < 2 || ctx.len() > 3 {
             return Err(rusqlite::Error::UserFunctionError("CHARINDEX expects 2 or 3 args".into()));
         }
@@ -551,7 +551,7 @@ pub(super) fn register_string_and_convert_udfs(
             Ok(Value::Integer(0))
         }
     })?;
-    conn.create_scalar_function("tsql_stuff", 4, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_stuff", 4, |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) || matches!(ctx.get_raw(2), ValueRef::Null) {
             return Ok(Value::Null);
         }
@@ -577,7 +577,7 @@ pub(super) fn register_string_and_convert_udfs(
         out.extend(&chars[end..]);
         Ok(Value::Text(out))
     })?;
-    conn.create_scalar_function("tsql_replicate", 2, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_replicate", 2, |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
             return Ok(Value::Null);
         }
@@ -588,14 +588,14 @@ pub(super) fn register_string_and_convert_udfs(
         }
         Ok(Value::Text(s.repeat((n as usize).min(100_000))))
     })?;
-    conn.create_scalar_function("tsql_reverse", 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_reverse", 1, |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) {
             return Ok(Value::Null);
         }
         let s = value_ref_to_string(ctx.get_raw(0));
         Ok(Value::Text(s.chars().rev().collect()))
     })?;
-    conn.create_scalar_function("tsql_concat", -1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_concat", -1, |ctx| {
         let mut out = String::new();
         for i in 0..ctx.len() {
             let v = ctx.get_raw(i);
@@ -607,7 +607,7 @@ pub(super) fn register_string_and_convert_udfs(
     })?;
 
     // 5. Conditional / Conversion
-    conn.create_scalar_function("tsql_bytes_to_nvarchar", 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_bytes_to_nvarchar", 1, |ctx| {
         match ctx.get_raw(0) {
             ValueRef::Null => Ok(Value::Null),
             ValueRef::Blob(b) => {
@@ -620,14 +620,14 @@ pub(super) fn register_string_and_convert_udfs(
             other => Ok(Value::Text(value_ref_to_string(other))),
         }
     })?;
-    conn.create_scalar_function("tsql_bytes_to_varchar", 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_bytes_to_varchar", 1, |ctx| {
         match ctx.get_raw(0) {
             ValueRef::Null => Ok(Value::Null),
             ValueRef::Blob(b) => Ok(Value::Text(String::from_utf8_lossy(b).into_owned())),
             other => Ok(Value::Text(value_ref_to_string(other))),
         }
     })?;
-    conn.create_scalar_function("tsql_json_safe", 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_json_safe", 1, |ctx| {
         match ctx.get_raw(0) {
             ValueRef::Null => Ok(Value::Null),
             ValueRef::Integer(i) => Ok(Value::Integer(i)),
@@ -636,7 +636,7 @@ pub(super) fn register_string_and_convert_udfs(
             ValueRef::Blob(b) => Ok(Value::Text(format!("{BLOB_JSON_SENTINEL}{}", hex_bytes(b)))),
         }
     })?;
-    conn.create_scalar_function("tsql_json_unbox", 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_json_unbox", 1, |ctx| {
         match ctx.get_raw(0) {
             ValueRef::Null => Ok(Value::Null),
             ValueRef::Integer(i) => Ok(Value::Integer(i)),
@@ -654,13 +654,13 @@ pub(super) fn register_string_and_convert_udfs(
             }
         }
     })?;
-    conn.create_scalar_function("tsql_for_json", 2, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_for_json", 2, |ctx| {
         let spec_s: String = ctx.get(0)?;
         let rows_s: String = ctx.get(1)?;
         format_rows_as_json_udf(&spec_s, &rows_s)
             .map_err(|e| rusqlite::Error::UserFunctionError(e.into()))
     })?;
-    conn.create_scalar_function("tsql_iif", 3, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_iif", 3, |ctx| {
         let cond = match ctx.get_raw(0) {
             ValueRef::Null => false,
             ValueRef::Integer(i) => i != 0,
@@ -672,7 +672,7 @@ pub(super) fn register_string_and_convert_udfs(
         Ok(Value::from(chosen))
     })?;
     let rt_conv = Arc::clone(&runtime);
-    conn.create_scalar_function("tsql_convert", -1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, move |ctx| {
+    reg_det(conn, "tsql_convert", -1, move |ctx| {
         if ctx.len() < 2 {
             return Err(rusqlite::Error::UserFunctionError("tsql_convert requires >= 2 args".into()));
         }
@@ -699,17 +699,17 @@ pub(super) fn register_string_and_convert_udfs(
     })?;
 
     // 6. Exact Decimal UDFs (tsql_dec_div omits DETERMINISTIC so SQLite doesn't hoist div-by-zero out of CASE/IIF)
-    conn.create_scalar_function("tsql_dec_add", 2, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_dec_add", 2, |ctx| {
         dec_bin_op(ctx.get_raw(0), ctx.get_raw(1), |a, b| a.checked_add(b))
     })?;
-    conn.create_scalar_function("tsql_dec_sub", 2, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_dec_sub", 2, |ctx| {
         dec_bin_op(ctx.get_raw(0), ctx.get_raw(1), |a, b| a.checked_sub(b))
     })?;
-    conn.create_scalar_function("tsql_dec_mul", 2, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_dec_mul", 2, |ctx| {
         dec_bin_op(ctx.get_raw(0), ctx.get_raw(1), |a, b| a.checked_mul(b))
     })?;
     let rt_ddiv = Arc::clone(&runtime);
-    conn.create_scalar_function("tsql_dec_div", 2, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, move |ctx| {
+    reg_det(conn, "tsql_dec_div", 2, move |ctx| {
         let v1 = ctx.get_raw(0);
         let v2 = ctx.get_raw(1);
         if matches!(v1, ValueRef::Null) || matches!(v2, ValueRef::Null) {
@@ -724,7 +724,7 @@ pub(super) fn register_string_and_convert_udfs(
         dec_bin_op(v1, v2, |a, b| a.checked_div(b))
     })?;
     let rt_dmod = Arc::clone(&runtime);
-    conn.create_scalar_function("tsql_dec_mod", 2, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, move |ctx| {
+    reg_det(conn, "tsql_dec_mod", 2, move |ctx| {
         let v1 = ctx.get_raw(0);
         let v2 = ctx.get_raw(1);
         if matches!(v1, ValueRef::Null) || matches!(v2, ValueRef::Null) {
@@ -738,7 +738,7 @@ pub(super) fn register_string_and_convert_udfs(
         }
         dec_bin_op(v1, v2, |a, b| a.checked_rem(b))
     })?;
-    conn.create_scalar_function("tsql_dec_neg", 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_dec_neg", 1, |ctx| {
         let v = ctx.get_raw(0);
         if matches!(v, ValueRef::Null) {
             return Ok(Value::Null);
@@ -747,7 +747,7 @@ pub(super) fn register_string_and_convert_udfs(
         let res = d.checked_neg().map_err(|e| rusqlite::Error::UserFunctionError(e.message.into()))?;
         Ok(Value::Text(res.to_string()))
     })?;
-    conn.create_scalar_function("tsql_dec_cmp", 2, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_dec_cmp", 2, |ctx| {
         let v1 = ctx.get_raw(0);
         let v2 = ctx.get_raw(1);
         if matches!(v1, ValueRef::Null) || matches!(v2, ValueRef::Null) {
@@ -764,7 +764,7 @@ pub(super) fn register_string_and_convert_udfs(
     })?;
 
     let rt_imod = Arc::clone(&runtime);
-    conn.create_scalar_function("tsql_imod", 2, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, move |ctx| {
+    reg_det(conn, "tsql_imod", 2, move |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
             return Ok(Value::Null);
         }
@@ -780,7 +780,7 @@ pub(super) fn register_string_and_convert_udfs(
         Ok(Value::Integer(a % b))
     })?;
 
-    conn.create_scalar_function("tsql_check_str_len", 6, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_check_str_len", 6, |ctx| {
         let raw = ctx.get_raw(0);
         if matches!(raw, ValueRef::Null) {
             return Ok(Value::Null);
@@ -808,11 +808,7 @@ pub(super) fn register_string_and_convert_udfs(
         Ok(value_ref_to_owned(raw))
     })?;
 
-    conn.create_scalar_function(
-        "tsql_check_int_range",
-        4,
-        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
-        |ctx| {
+    reg_det(conn, "tsql_check_int_range", 4, |ctx| {
             let raw = ctx.get_raw(0);
             if matches!(raw, ValueRef::Null) {
                 return Ok(Value::Null);
@@ -884,11 +880,7 @@ pub(super) fn register_string_and_convert_udfs(
         },
     )?;
 
-    conn.create_scalar_function(
-        "tsql_check_bin_len",
-        7,
-        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
-        |ctx| {
+    reg_det(conn, "tsql_check_bin_len", 7, |ctx| {
             let raw = ctx.get_raw(0);
             if matches!(raw, ValueRef::Null) {
                 return Ok(Value::Null);

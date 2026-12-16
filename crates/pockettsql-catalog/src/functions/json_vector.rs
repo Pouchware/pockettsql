@@ -7,7 +7,7 @@ pub(super) fn register_json_format_udfs(
     runtime: Arc<RwLock<SessionRuntimeInfo>>,
 ) -> rusqlite::Result<()> {
     // 10. JSON, FORMAT, ROWVERSION, STRING_SPLIT helpers
-    conn.create_scalar_function("tsql_json_value", 2, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_json_value", 2, |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
             return Ok(Value::Null);
         }
@@ -45,7 +45,7 @@ pub(super) fn register_json_format_udfs(
         }
     })?;
 
-    conn.create_scalar_function("tsql_json_query", -1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_json_query", -1, |ctx| {
         if ctx.is_empty() || ctx.len() > 2 {
             return Err(rusqlite::Error::UserFunctionError(
                 "TSQL_ERR_174_15_1:The json_query function requires 1 to 2 arguments.".into(),
@@ -94,7 +94,7 @@ pub(super) fn register_json_format_udfs(
         }
     })?;
 
-    conn.create_scalar_function("tsql_isjson", 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_isjson", 1, |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) {
             return Ok(Value::Null);
         }
@@ -106,7 +106,7 @@ pub(super) fn register_json_format_udfs(
         Ok(Value::Integer(if valid { 1 } else { 0 }))
     })?;
 
-    conn.create_scalar_function("tsql_format", -1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_format", -1, |ctx| {
         if ctx.len() < 2 || matches!(ctx.get_raw(0), ValueRef::Null) {
             return Ok(Value::Null);
         }
@@ -136,12 +136,12 @@ pub(super) fn register_json_format_udfs(
         Ok(Value::Text(val_s))
     })?;
 
-    conn.create_scalar_function("tsql_rowversion_bytes", 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_rowversion_bytes", 1, |ctx| {
         let v: i64 = ctx.get(0)?;
         Ok(Value::Blob((v as u64).to_be_bytes().to_vec()))
     })?;
 
-    conn.create_scalar_function("tsql_split_json", -1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_split_json", -1, |ctx| {
         if ctx.len() < 2 || matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
             return Ok(Value::Text("[]".into()));
         }
@@ -155,7 +155,7 @@ pub(super) fn register_json_format_udfs(
         Ok(Value::Text(serde_json::Value::Array(parts).to_string()))
     })?;
 
-    conn.create_scalar_function("tsql_openjson_iter", -1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_openjson_iter", -1, |ctx| {
         if ctx.is_empty() || matches!(ctx.get_raw(0), ValueRef::Null) {
             return Ok(Value::Text("[]".into()));
         }
@@ -197,7 +197,7 @@ pub(super) fn register_json_format_udfs(
         Ok(Value::Text(out))
     })?;
 
-    conn.create_scalar_function("tsql_openjson_raw", -1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_openjson_raw", -1, |ctx| {
         if ctx.is_empty() || matches!(ctx.get_raw(0), ValueRef::Null) {
             return Ok(Value::Text("[]".into()));
         }
@@ -239,7 +239,7 @@ pub(super) fn register_json_format_udfs(
     })?;
 
     let rt_ojcol = Arc::clone(&runtime);
-    conn.create_scalar_function("tsql_openjson_col", 5, FunctionFlags::SQLITE_UTF8, move |ctx| {
+    reg_fn(conn, "tsql_openjson_col", 5, move |ctx| {
         let raw_val = ctx.get_raw(0);
         if matches!(raw_val, ValueRef::Null) {
             return Ok(Value::Null);
@@ -314,7 +314,7 @@ pub(super) fn register_json_format_udfs(
             .map_err(|e| rusqlite::Error::UserFunctionError(e.into()))
     })?;
 
-    conn.create_scalar_function("tsql_eomonth", -1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_eomonth", -1, |ctx| {
         if ctx.is_empty() || matches!(ctx.get_raw(0), ValueRef::Null) {
             return Ok(Value::Null);
         }
@@ -338,7 +338,7 @@ pub(super) fn register_json_format_udfs(
     })?;
 
     let rt_dt = Arc::clone(&runtime);
-    conn.create_scalar_function("tsql_datetrunc", -1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, move |ctx| {
+    reg_det(conn, "tsql_datetrunc", -1, move |ctx| {
         if ctx.len() < 2
             || matches!(ctx.get_raw(0), ValueRef::Null)
             || matches!(ctx.get_raw(1), ValueRef::Null)
@@ -584,7 +584,7 @@ pub(super) fn register_json_format_udfs(
     })?;
 
     let rt_sp = Arc::clone(&runtime);
-    conn.create_scalar_function("tsql_serverproperty", 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, move |ctx| {
+    reg_det(conn, "tsql_serverproperty", 1, move |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) {
             return Ok(Value::Null);
         }
@@ -616,7 +616,7 @@ pub(super) fn register_json_format_udfs(
     })?;
 
     let rt_dbp = Arc::clone(&runtime);
-    conn.create_scalar_function("tsql_databasepropertyex", 2, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, move |ctx| {
+    reg_det(conn, "tsql_databasepropertyex", 2, move |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
             return Ok(Value::Null);
         }
@@ -637,7 +637,7 @@ pub(super) fn register_json_format_udfs(
         Ok(val)
     })?;
 
-    conn.create_scalar_function("tsql_checksum", -1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_checksum", -1, |ctx| {
         let mut h: u32 = 2_166_136_261;
         for i in 0..ctx.len() {
             match ctx.get_raw(i) {
@@ -668,7 +668,7 @@ pub(super) fn register_json_format_udfs(
         Ok(Value::Integer((h as i32) as i64))
     })?;
 
-    conn.create_scalar_function("tsql_binary_checksum", -1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_binary_checksum", -1, |ctx| {
         let mut h: u32 = 2_166_136_261;
         for i in 0..ctx.len() {
             match ctx.get_raw(i) {
@@ -721,7 +721,7 @@ pub(super) fn register_json_format_udfs(
         ChecksumAgg,
     )?;
 
-    conn.create_scalar_function("tsql_type_name", 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_type_name", 1, |ctx| {
         let Ok(Some(id)) = ctx.get::<Option<i64>>(0) else {
             return Ok(Value::Null);
         };
@@ -760,7 +760,7 @@ pub(super) fn register_json_format_udfs(
         Ok(Value::Text(name.into()))
     })?;
 
-    conn.create_scalar_function("tsql_json_modify", -1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_json_modify", -1, |ctx| {
         if ctx.len() < 3 || ctx.len() > 4 {
             return Err(tsql_udf_err(
                 174,
@@ -803,7 +803,7 @@ pub(super) fn register_json_format_udfs(
         Ok(Value::Text(root.to_string()))
     })?;
 
-    conn.create_scalar_function("tsql_split_json_ord", 2, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_split_json_ord", 2, |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
             return Ok(Value::Text("[]".into()));
         }
@@ -822,7 +822,7 @@ pub(super) fn register_json_format_udfs(
         Ok(Value::Text(serde_json::Value::Array(arr).to_string()))
     })?;
 
-    conn.create_scalar_function("tsql_json_object_typed", -1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_json_object_typed", -1, |ctx| {
         let absent_on_null = ctx.get::<i64>(0).unwrap_or(0) != 0;
         let mut entries: Vec<(String, String)> = Vec::new();
         let mut i = 1;
@@ -865,7 +865,7 @@ pub(super) fn register_json_format_udfs(
         Ok(Value::Text(out))
     })?;
 
-    conn.create_scalar_function("tsql_percentile_eval", 4, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_percentile_eval", 4, |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
             return Ok(Value::Null);
         }
@@ -972,7 +972,7 @@ pub(super) fn register_json_format_udfs(
         })
     })?;
 
-    conn.create_scalar_function("tsql_json_contains", -1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_json_contains", -1, |ctx| {
         if ctx.len() < 2 || matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
             return Ok(Value::Null);
         }
@@ -1000,7 +1000,7 @@ pub(super) fn register_json_format_udfs(
             Ok(Value::Integer(if json_value_contains(&target, &candidate) { 1 } else { 0 }))
     })?;
 
-    conn.create_scalar_function("tsql_vector_norm", 2, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_vector_norm", 2, |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
             return Ok(Value::Null);
         }
@@ -1010,7 +1010,7 @@ pub(super) fn register_json_format_udfs(
         Ok(Value::Real(val))
     })?;
 
-    conn.create_scalar_function("tsql_vector_normalize", 2, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_vector_normalize", 2, |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
             return Ok(Value::Null);
         }
@@ -1025,7 +1025,7 @@ pub(super) fn register_json_format_udfs(
         Ok(Value::Text(serde_json::to_string(&out).unwrap_or_else(|_| "[]".into())))
     })?;
 
-    conn.create_scalar_function("tsql_regexp_matches_json", -1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_regexp_matches_json", -1, |ctx| {
         if ctx.len() < 2 || matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
             return Ok(Value::Text("[]".into()));
         }
@@ -1061,7 +1061,7 @@ pub(super) fn register_json_format_udfs(
         Ok(Value::Text(serde_json::Value::Array(arr).to_string()))
     })?;
 
-    conn.create_scalar_function("tsql_regexp_split_json", -1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_regexp_split_json", -1, |ctx| {
         if ctx.len() < 2 || matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
             return Ok(Value::Text("[]".into()));
         }
@@ -1086,7 +1086,7 @@ pub(super) fn register_json_format_udfs(
         Ok(Value::Text(serde_json::Value::Array(arr).to_string()))
     })?;
 
-    conn.create_scalar_function("tsql_tablesample_keep", 4, FunctionFlags::SQLITE_UTF8, |ctx| {
+    reg_fn(conn, "tsql_tablesample_keep", 4, |ctx| {
         static TS_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let rowid = ctx.get::<i64>(0).unwrap_or(0) as u64;
         let val = match ctx.get_raw(1) {
@@ -1113,7 +1113,7 @@ pub(super) fn register_json_format_udfs(
         }
     })?;
 
-    conn.create_scalar_function("tsql_json_array_typed", -1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_json_array_typed", -1, |ctx| {
         let absent_on_null = ctx.get::<i64>(0).unwrap_or(1) != 0;
         let mut items: Vec<String> = Vec::new();
         let mut i = 1;
@@ -1140,15 +1140,15 @@ pub(super) fn register_json_format_udfs(
         Ok(Value::Text(format!("[{}]", items.join(","))))
     })?;
 
-    conn.create_scalar_function("tsql_greatest", -1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_greatest", -1, |ctx| {
         eval_greatest_or_least(ctx, true)
     })?;
 
-    conn.create_scalar_function("tsql_least", -1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_least", -1, |ctx| {
         eval_greatest_or_least(ctx, false)
     })?;
 
-    conn.create_scalar_function("tsql_date_bucket", -1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_date_bucket", -1, |ctx| {
         if ctx.len() < 3 {
             return Err(rusqlite::Error::UserFunctionError("DATE_BUCKET requires at least 3 arguments.".into()));
         }
@@ -1265,7 +1265,7 @@ pub(super) fn register_json_format_udfs(
         }
     })?;
 
-    conn.create_scalar_function("tsql_json_path_exists", 2, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_json_path_exists", 2, |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
             return Ok(Value::Null);
         }
@@ -1279,7 +1279,7 @@ pub(super) fn register_json_format_udfs(
         Ok(Value::Integer(if resolve_json_path(&root, &path).is_some() { 1 } else { 0 }))
     })?;
 
-    conn.create_scalar_function("tsql_json_object", -1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_json_object", -1, |ctx| {
         let absent_on_null = ctx.get::<i64>(0).unwrap_or(0) != 0;
         let mut map = serde_json::Map::new();
         let mut i = 1;
@@ -1303,7 +1303,7 @@ pub(super) fn register_json_format_udfs(
         Ok(Value::Text(serde_json::Value::Object(map).to_string()))
     })?;
 
-    conn.create_scalar_function("tsql_json_array", -1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_json_array", -1, |ctx| {
         let absent_on_null = ctx.get::<i64>(0).unwrap_or(1) != 0;
         let mut arr = Vec::new();
         for i in 1..ctx.len() {
@@ -1319,7 +1319,7 @@ pub(super) fn register_json_format_udfs(
         Ok(Value::Text(serde_json::Value::Array(arr).to_string()))
     })?;
 
-    conn.create_scalar_function("tsql_json_object_typed", -1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_json_object_typed", -1, |ctx| {
         let absent_on_null = ctx.get::<i64>(0).unwrap_or(0) != 0;
         let mut entries: Vec<(String, String)> = Vec::new();
         let mut i = 1;
@@ -1362,7 +1362,7 @@ pub(super) fn register_json_format_udfs(
         Ok(Value::Text(out))
     })?;
 
-    conn.create_scalar_function("tsql_json_array_typed", -1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_json_array_typed", -1, |ctx| {
         let absent_on_null = ctx.get::<i64>(0).unwrap_or(1) != 0;
         let mut items: Vec<String> = Vec::new();
         let mut i = 1;
@@ -1398,11 +1398,11 @@ pub(super) fn register_sql2025_udfs(
     _runtime: Arc<RwLock<SessionRuntimeInfo>>,
 ) -> rusqlite::Result<()> {
     // 11. SQL Server 2025 functions (CURRENT_DATE, REGEXP_*, JSON/VECTOR, JSON_*AGG)
-    conn.create_scalar_function("tsql_current_date", 0, FunctionFlags::SQLITE_UTF8, |_ctx| {
+    reg_fn(conn, "tsql_current_date", 0, |_ctx| {
         Ok(Value::Text(Utc::now().date_naive().format("%Y-%m-%d").to_string()))
     })?;
 
-    conn.create_scalar_function("tsql_regexp_like", -1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_regexp_like", -1, |ctx| {
         if ctx.len() < 2 || matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
             return Ok(Value::Null);
         }
@@ -1417,7 +1417,7 @@ pub(super) fn register_sql2025_udfs(
         Ok(Value::Integer(if re.is_match(&s) { 1 } else { 0 }))
     })?;
 
-    conn.create_scalar_function("tsql_regexp_replace", -1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_regexp_replace", -1, |ctx| {
         if ctx.len() < 3 || matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) || matches!(ctx.get_raw(2), ValueRef::Null) {
             return Ok(Value::Null);
         }
@@ -1459,7 +1459,7 @@ pub(super) fn register_sql2025_udfs(
         }
     })?;
 
-    conn.create_scalar_function("tsql_regexp_substr", -1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_regexp_substr", -1, |ctx| {
         if ctx.len() < 2 || matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
             return Ok(Value::Null);
         }
@@ -1480,7 +1480,7 @@ pub(super) fn register_sql2025_udfs(
         Ok(Value::Null)
     })?;
 
-    conn.create_scalar_function("tsql_regexp_instr", -1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_regexp_instr", -1, |ctx| {
         if ctx.len() < 2 || matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
             return Ok(Value::Null);
         }
@@ -1507,7 +1507,7 @@ pub(super) fn register_sql2025_udfs(
         Ok(Value::Integer(0))
     })?;
 
-    conn.create_scalar_function("tsql_regexp_count", -1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_regexp_count", -1, |ctx| {
         if ctx.len() < 2 || matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
             return Ok(Value::Null);
         }
@@ -1520,7 +1520,7 @@ pub(super) fn register_sql2025_udfs(
         Ok(Value::Integer(re.find_iter(tail).count() as i64))
     })?;
 
-    conn.create_scalar_function("tsql_json_validate", 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_json_validate", 1, |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) {
             return Ok(Value::Null);
         }
@@ -1533,7 +1533,7 @@ pub(super) fn register_sql2025_udfs(
         Ok(Value::Text(val.to_string()))
     })?;
 
-    conn.create_scalar_function("tsql_vector_cast", 2, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_vector_cast", 2, |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) {
             return Ok(Value::Null);
         }
@@ -1543,7 +1543,7 @@ pub(super) fn register_sql2025_udfs(
         Ok(Value::Text(serde_json::to_string(&v).unwrap_or_else(|_| "[]".into())))
     })?;
 
-    conn.create_scalar_function("tsql_vector_distance", 3, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_vector_distance", 3, |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null)
             || matches!(ctx.get_raw(1), ValueRef::Null)
             || matches!(ctx.get_raw(2), ValueRef::Null)
@@ -1591,12 +1591,12 @@ pub(super) fn register_sql2025_udfs(
         Ok(Value::Real(d))
     })?;
 
-    conn.create_scalar_function("tsql_json_agg_pack_val", 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_json_agg_pack_val", 1, |ctx| {
         let jv = value_ref_to_serde_json(ctx.get_raw(0));
         Ok(Value::Text(serde_json::to_string(&jv).unwrap_or_else(|_| "null".into())))
     })?;
 
-    conn.create_scalar_function("tsql_json_agg_pack_kv", 2, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_json_agg_pack_kv", 2, |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) {
             return Err(rusqlite::Error::UserFunctionError(
                 "TSQL_ERR_13641_16_1:The key name in JSON_OBJECTAGG cannot be NULL.".into(),
@@ -1607,7 +1607,7 @@ pub(super) fn register_sql2025_udfs(
         Ok(Value::Text(serde_json::to_string(&(k, v)).unwrap_or_else(|_| r#"["",null]"#.into())))
     })?;
 
-    conn.create_scalar_function("tsql_json_arrayagg_finalize", 2, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_json_arrayagg_finalize", 2, |ctx| {
         let absent_on_null = ctx.get::<i64>(0).unwrap_or(1) != 0;
         if matches!(ctx.get_raw(1), ValueRef::Null) {
             return Ok(Value::Null);
@@ -1630,7 +1630,7 @@ pub(super) fn register_sql2025_udfs(
         Ok(Value::Text(serde_json::Value::Array(arr).to_string()))
     })?;
 
-    conn.create_scalar_function("tsql_json_object_typed", -1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_json_object_typed", -1, |ctx| {
         let absent_on_null = ctx.get::<i64>(0).unwrap_or(0) != 0;
         let mut entries: Vec<(String, String)> = Vec::new();
         let mut i = 1;
@@ -1673,7 +1673,7 @@ pub(super) fn register_sql2025_udfs(
         Ok(Value::Text(out))
     })?;
 
-    conn.create_scalar_function("tsql_json_array_typed", -1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_json_array_typed", -1, |ctx| {
         let absent_on_null = ctx.get::<i64>(0).unwrap_or(1) != 0;
         let mut items: Vec<String> = Vec::new();
         let mut i = 1;
@@ -1700,7 +1700,7 @@ pub(super) fn register_sql2025_udfs(
         Ok(Value::Text(format!("[{}]", items.join(","))))
     })?;
 
-    conn.create_scalar_function("tsql_json_objectagg_finalize", 2, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_json_objectagg_finalize", 2, |ctx| {
         let absent_on_null = ctx.get::<i64>(0).unwrap_or(0) != 0;
         if matches!(ctx.get_raw(1), ValueRef::Null) {
             return Ok(Value::Null);

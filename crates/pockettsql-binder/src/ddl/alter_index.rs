@@ -46,7 +46,7 @@ pub fn execute_alter_table(conn: &Connection, stmt: &AlterTableStmt) -> Result<(
                 } else {
                     None
                 };
-                let (prec, scale) = ddl_prec_scale(&resolved_ty);
+                let (prec, scale) = &resolved_ty.precision_and_scale();
                 let default_str = match col.default.as_ref() {
                     Some(Expr::NextValueFor(obj)) => Some(format!(
                         "NEXT VALUE FOR {}.{}",
@@ -185,7 +185,7 @@ pub fn execute_alter_table(conn: &Connection, stmt: &AlterTableStmt) -> Result<(
                     }
                 }
                 validate_alter_column_existing_rows(conn, &meta.physical_name, &existing.name, &eff_ty)?;
-                let (prec, scale) = ddl_prec_scale(&eff_ty);
+                let (prec, scale) = &eff_ty.precision_and_scale();
                 let is_nullable = match eff_nullable {
                     Some(b) => b,
                     None => existing.nullable,
@@ -969,60 +969,10 @@ pub fn execute_drop_index_on_meta(
 }
 
 fn split_top_level_csv(body: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let bytes = body.as_bytes();
-    let mut depth = 0i32;
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut in_bracket = false;
-    let mut start = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_single {
-            if b == b'\'' {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                    i += 1;
-                } else {
-                    in_single = false;
-                }
-            }
-        } else if in_double {
-            if b == b'"' {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
-                    i += 1;
-                } else {
-                    in_double = false;
-                }
-            }
-        } else if in_bracket {
-            if b == b']' {
-                in_bracket = false;
-            }
-        } else {
-            match b {
-                b'\'' => in_single = true,
-                b'"' => in_double = true,
-                b'[' => in_bracket = true,
-                b'(' => depth += 1,
-                b')' => depth = (depth - 1).max(0),
-                b',' if depth == 0 => {
-                    let piece = body[start..i].trim();
-                    if !piece.is_empty() {
-                        out.push(piece.to_string());
-                    }
-                    start = i + 1;
-                }
-                _ => {}
-            }
-        }
-        i += 1;
-    }
-    let tail = body[start..].trim();
-    if !tail.is_empty() {
-        out.push(tail.to_string());
-    }
-    out
+    pockettsql_types::split_top_level_csv(body)
+        .into_iter()
+        .map(str::to_string)
+        .collect()
 }
 
 fn is_table_constraint_clause(clause: &str) -> bool {

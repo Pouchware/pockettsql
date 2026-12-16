@@ -1065,47 +1065,5 @@ pub(super) fn eval_scalar_function(
 }
 
 pub(super) fn tsql_like(text: &str, pattern: &str, escape: Option<char>) -> bool {
-    let tc: Vec<char> = text.chars().collect();
-    let pc: Vec<char> = pattern.chars().collect();
-    tsql_like_rec(&tc, &pc, escape)
-}
-
-pub(super) fn tsql_like_rec(t: &[char], p: &[char], esc: Option<char>) -> bool {
-    let mut ti = 0usize;
-    let mut pi = 0usize;
-    let mut star_pi: Option<usize> = None;
-    let mut star_ti = 0usize;
-
-    while ti < t.len() {
-        if pi < p.len() {
-            if esc == Some(p[pi]) && pi + 1 < p.len() {
-                if t[ti] == p[pi + 1] {
-                    ti += 1;
-                    pi += 2;
-                    continue;
-                }
-            } else if p[pi] == '%' {
-                star_pi = Some(pi);
-                pi += 1;
-                star_ti = ti;
-                continue;
-            } else if p[pi] == '_' || p[pi] == t[ti] {
-                ti += 1;
-                pi += 1;
-                continue;
-            }
-        }
-        if let Some(sp) = star_pi {
-            pi = sp + 1;
-            star_ti += 1;
-            ti = star_ti;
-        } else {
-            return false;
-        }
-    }
-
-    while pi < p.len() && p[pi] == '%' {
-        pi += 1;
-    }
-    pi == p.len()
+    pockettsql_types::tsql_like_matches(text, pattern, escape, true)
 }

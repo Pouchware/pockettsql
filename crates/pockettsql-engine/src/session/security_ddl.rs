@@ -1429,11 +1429,7 @@ pub(super) fn ddl_event_matches(configured: &[String], event_type: &str) -> bool
     false
 }
 
-pub(super) fn xml_escape_text(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-}
+use pockettsql_types::xml_escape_text;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_eventdata_xml(

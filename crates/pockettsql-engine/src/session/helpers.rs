@@ -356,38 +356,7 @@ pub(super) fn build_target_select(
     }
 }
 
-pub(super) fn split_top_level_csv(s: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut depth = 0usize;
-    let mut in_sq = false;
-    let mut in_dq = false;
-    let mut start = 0usize;
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\'' && !in_dq {
-            in_sq = !in_sq;
-        } else if b == b'"' && !in_sq {
-            in_dq = !in_dq;
-        } else if !in_sq && !in_dq {
-            match b {
-                b'(' => depth += 1,
-                b')' => depth = depth.saturating_sub(1),
-                b',' if depth == 0 => {
-                    parts.push(s[start..i].trim());
-                    start = i + 1;
-                }
-                _ => {}
-            }
-        }
-        i += 1;
-    }
-    if start <= s.len() {
-        parts.push(s[start..].trim());
-    }
-    parts
-}
+pub(super) use pockettsql_types::split_top_level_csv;
 
 pub(super) fn resolve_expr_hint(expr_sql: &str, params: &[SqlValue]) -> Option<String> {
     let bytes = expr_sql.as_bytes();

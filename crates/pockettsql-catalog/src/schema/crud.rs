@@ -970,28 +970,6 @@ pub struct AliasTypeMeta {
     pub nullable: bool,
 }
 
-fn type_prec_scale(ty: &SqlType) -> (i32, i32) {
-    match ty {
-        SqlType::Decimal { precision, scale } => (*precision as i32, *scale as i32),
-        SqlType::Money => (19, 4),
-        SqlType::SmallMoney => (10, 4),
-        SqlType::Int => (10, 0),
-        SqlType::BigInt => (19, 0),
-        SqlType::SmallInt => (5, 0),
-        SqlType::TinyInt => (3, 0),
-        SqlType::Bit => (1, 0),
-        SqlType::Float => (53, 0),
-        SqlType::Real => (24, 0),
-        SqlType::Date => (10, 0),
-        SqlType::Time(s) => (16, *s as i32),
-        SqlType::DateTime => (23, 3),
-        SqlType::SmallDateTime => (16, 0),
-        SqlType::DateTime2(s) => (27, *s as i32),
-        SqlType::DateTimeOffset(s) => (34, *s as i32),
-        _ => (0, 0),
-    }
-}
-
 pub fn create_alias_type(
     conn: &Connection,
     schema_name: &str,
@@ -1015,7 +993,7 @@ pub fn create_alias_type(
     }
     let sys_id = resolved_base.system_type_id() as i64;
     let max_len = resolved_base.max_length_bytes() as i64;
-    let (prec, scale) = type_prec_scale(&resolved_base);
+    let (prec, scale) = resolved_base.precision_and_scale();
     let base_spec = resolved_base.serialize_spec();
     conn.execute(
         "INSERT INTO __sys_alias_types (schema_id, name, system_type_id, base_type, max_length, precision, scale, is_nullable) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",

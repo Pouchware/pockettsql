@@ -652,109 +652,8 @@ pub(super) fn build_plan_internal(
         raw_join_ons.push(on_conjs);
     }
 
-    // PG 19 `prepjointree.c` #3: Outer Join Strength Reduction
-    // (`LEFT -> INNER`, `RIGHT -> INNER`, `FULL -> LEFT/RIGHT/INNER`, `LEFT -> AntiNullPad`)
-    for _pass in 0..2 {
-        let mut changed_oj = false;
-        for (ji, rj) in raw_joins.iter_mut().enumerate() {
-            let r_idx = rj.right_rel;
-            let lhs_mask = rj.syn_lhs;
-            match rj.join_op {
-                JoinOp::Left => {
-                    if where_conjs
-                        .iter()
-                        .any(|w| expr_is_strict_for_rel(w, r_idx, &rels))
-                    {
-                        rj.join_op = JoinOp::Inner;
-                        changed_oj = true;
-                    } else if let Some(null_pos) = where_conjs.iter().position(|w| {
-                        expr_is_anti_null_check(w, r_idx, &rels)
-                    }) {
-                        let r_alias = &rels[r_idx].alias_lower;
-                        let other_where = where_conjs
-                            .iter()
-                            .enumerate()
-                            .any(|(idx, w)| idx != null_pos && expr_touches_alias_lower(w, r_alias));
-                        let other_joins = raw_join_ons.iter().enumerate().any(|(o_ji, conjs)| {
-                            o_ji != ji && conjs.iter().any(|c| expr_touches_alias_lower(c, r_alias))
-                        });
-                        if !other_where && !other_joins {
-                            rj.join_op = JoinOp::AntiNullPad;
-                            where_conjs.remove(null_pos);
-                            changed_oj = true;
-                        }
-                    }
-                }
-                JoinOp::Right => {
-                    let strict_lhs = (0..rels.len()).any(|li| {
-                        (lhs_mask & (1 << li)) != 0
-                            && where_conjs.iter().any(|w| expr_is_strict_for_rel(w, li, &rels))
-                    });
-                    if strict_lhs {
-                        rj.join_op = JoinOp::Inner;
-                        changed_oj = true;
-                    }
-                }
-                JoinOp::Full => {
-                    let strict_lhs = (0..rels.len()).any(|li| {
-                        (lhs_mask & (1 << li)) != 0
-                            && where_conjs.iter().any(|w| expr_is_strict_for_rel(w, li, &rels))
-                    });
-                    let strict_rhs = where_conjs
-                        .iter()
-                        .any(|w| expr_is_strict_for_rel(w, r_idx, &rels));
-                    match (strict_lhs, strict_rhs) {
-                        (true, true) => {
-                            rj.join_op = JoinOp::Inner;
-                            changed_oj = true;
-                        }
-                        (false, true) => {
-                            rj.join_op = JoinOp::Right;
-                            changed_oj = true;
-                        }
-                        (true, false) => {
-                            rj.join_op = JoinOp::Left;
-                            changed_oj = true;
-                        }
-                        (false, false) => {}
-                    }
-                }
-                _ => {}
-            }
-        }
-        if !changed_oj {
-            break;
-        }
-    }
+    reduce_outer_joins(&mut raw_joins, &raw_join_ons, &mut where_conjs, &rels);
 
-    // Compute nullable relation set after outer-join strength reduction
-    let compute_nullable_rels = |joins: &[RawJoinInput], n_rels: usize| -> HashSet<usize> {
-        let mut nulls = HashSet::new();
-        for j in joins {
-            match j.join_op {
-                JoinOp::Left | JoinOp::AntiNullPad => {
-                    nulls.insert(j.right_rel);
-                }
-                JoinOp::Right => {
-                    for li in 0..n_rels {
-                        if (j.syn_lhs & (1 << li)) != 0 {
-                            nulls.insert(li);
-                        }
-                    }
-                }
-                JoinOp::Full => {
-                    nulls.insert(j.right_rel);
-                    for li in 0..n_rels {
-                        if (j.syn_lhs & (1 << li)) != 0 {
-                            nulls.insert(li);
-                        }
-                    }
-                }
-                JoinOp::Inner | JoinOp::Cross | JoinOp::Semi | JoinOp::Anti => {}
-            }
-        }
-        nulls
-    };
     let mut nullable_rels = compute_nullable_rels(&raw_joins, rels.len());
 
     // PG 19 `clauses.c` #5: `NOT NULL` constant folding (`IS DISTINCT FROM`, `IS NULL`, `COALESCE`)
@@ -1403,156 +1302,16 @@ pub(super) fn build_plan_internal(
         .join_hint
         .or_else(|| join_edges.iter().find_map(|e| e.hint));
 
-    // PG 19 Join Search: unified bitmask DP for n <= 10, deterministic greedy + GEQO for n > 10
-    let root_paths: Vec<PhysicalPlan> = if n == 1 {
-        base_paths.remove(0)
-    } else if !sel.query_hints.force_order && n <= 10 {
-        let mut dp: HashMap<usize, Vec<PhysicalPlan>> = HashMap::new();
-        for (i, p) in base_paths.into_iter().enumerate() {
-            dp.insert(1usize << i, p);
-        }
-
-        for level in 2..=n {
-            for mask in 1usize..(1usize << n) {
-                if mask.count_ones() as usize != level {
-                    continue;
-                }
-                let mut subset_paths: Vec<PhysicalPlan> = Vec::new();
-                let mut connected_found = false;
-                let mut sub = (mask - 1) & mask;
-                let mut splits = Vec::new();
-                while sub > 0 {
-                    let other = mask ^ sub;
-                    if other > 0
-                        && let Some((legal_op, sj_opt)) =
-                            join_is_legal_for_dp(sub, other, &special_joins)
-                    {
-                        let (eq_exprs, eq_pairs, extra_p, eff_op, eff_hint) = match sj_opt {
-                            Some(sji) => {
-                                let sj = &special_joins[sji];
-                                let (ex, pr) = mask_eq_keys(sub, other, &sj.eq_pairs, &rels);
-                                (ex, pr, sj.extra_preds.as_slice(), legal_op, sj.hint.or(global_hint))
-                            }
-                            None => {
-                                let (ex, pr) =
-                                    mask_eq_keys(sub, other, &all_inner_eq_pairs, &rels);
-                                let jop = if pr.is_empty() { JoinOp::Cross } else { JoinOp::Inner };
-                                (ex, pr, [].as_slice(), jop, global_hint)
-                            }
-                        };
-                        if !eq_pairs.is_empty() || sj_opt.is_some() {
-                            connected_found = true;
-                        }
-                        splits.push((sub, other, eq_exprs, eq_pairs, extra_p, eff_op, eff_hint, sj_opt.is_some()));
-                    }
-                    sub = (sub - 1) & mask;
-                }
-
-                for (lm, rm, eq_exprs, eq_pairs, extra_p, jop, eff_hint, is_special) in splits {
-                    if connected_found && eq_pairs.is_empty() && !is_special {
-                        continue;
-                    }
-                    let Some(l_list) = dp.get(&lm) else {
-                        continue;
-                    };
-                    let Some(r_list) = dp.get(&rm) else {
-                        continue;
-                    };
-                    for lp in l_list {
-                        for rp in r_list {
-                            let est_rows = estimate_join_pair_rows(
-                                lp.est_rows(),
-                                rp.est_rows(),
-                                jop,
-                                &eq_pairs,
-                                &rels,
-                            );
-                            for cand in generate_join_candidates(
-                                lp,
-                                rp,
-                                jop,
-                                eff_hint,
-                                &eq_exprs,
-                                &eq_pairs,
-                                extra_p,
-                                est_rows,
-                                &rels,
-                                cfg,
-                            ) {
-                                add_path(&mut subset_paths, cand);
-                            }
-                        }
-                    }
-                }
-                if !subset_paths.is_empty() {
-                    dp.insert(mask, subset_paths);
-                }
-            }
-        }
-        dp.remove(&((1usize << n) - 1))?
-    } else if !sel.query_hints.force_order {
-        geqo_join_search(
-            &base_paths,
-            &special_joins,
-            &all_inner_eq_pairs,
-            global_hint,
-            &rels,
-            cfg,
-        )?
-    } else {
-        // Left-deep ordered plan preserving FORCE ORDER
-        let mut current = base_paths[0].clone();
-        let mut cur_mask = 1usize;
-        for edge in &join_edges {
-            let r_mask = 1usize << edge.right_rel;
-            let r_list = &base_paths[edge.right_rel];
-            let (eq_exprs, eq_pairs) = if matches!(edge.join_op, JoinOp::Inner) {
-                mask_eq_keys(cur_mask, r_mask, &all_inner_eq_pairs, &rels)
-            } else {
-                let exprs = edge
-                    .eq_keys
-                    .iter()
-                    .map(|(ra, ca, rb, cb)| {
-                        (
-                            Expr::CompoundIdent(vec![rels[*ra].alias_lower.clone(), ca.clone()]),
-                            Expr::CompoundIdent(vec![rels[*rb].alias_lower.clone(), cb.clone()]),
-                        )
-                    })
-                    .collect();
-                (exprs, edge.eq_keys.clone())
-            };
-            let eff_hint = edge.hint.or(sel.query_hints.join_hint);
-            let mut next_paths = Vec::new();
-            for lp in &current {
-                for rp in r_list {
-                    let est_rows = estimate_join_pair_rows(
-                        lp.est_rows(),
-                        rp.est_rows(),
-                        edge.join_op,
-                        &eq_pairs,
-                        &rels,
-                    );
-                    for cand in generate_join_candidates(
-                        lp,
-                        rp,
-                        edge.join_op,
-                        eff_hint,
-                        &eq_exprs,
-                        &eq_pairs,
-                        &edge.extra_preds,
-                        est_rows,
-                        &rels,
-                        cfg,
-                    ) {
-                        add_path(&mut next_paths, cand);
-                    }
-                }
-            }
-            cur_mask |= r_mask;
-            current = next_paths;
-        }
-        current
-    };
+    let root_paths = search_join_order(
+        base_paths,
+        &rels,
+        &join_edges,
+        &all_inner_eq_pairs,
+        &special_joins,
+        global_hint,
+        sel.query_hints.force_order,
+        cfg,
+    )?;
 
     // Determine desired ORDER BY pathkeys for sort elision
     let desired_pk: Vec<PathKey> = order_by_can
@@ -1686,13 +1445,314 @@ pub(super) fn build_plan_internal(
     }
     let eff_limit = fetch_val.or(top_limit);
 
+    let best_plan = apply_final_operators(
+        best_plan,
+        q.distinct,
+        &project_items,
+        order_by_can,
+        &desired_pk,
+        can_elide_with_pk,
+        offset_val,
+        eff_limit,
+    );
+    Some((best_plan, rels))
+}
+
+fn compute_nullable_rels(joins: &[RawJoinInput], n_rels: usize) -> HashSet<usize> {
+    let mut nulls = HashSet::new();
+    for j in joins {
+        match j.join_op {
+            JoinOp::Left | JoinOp::AntiNullPad => {
+                nulls.insert(j.right_rel);
+            }
+            JoinOp::Right => {
+                for li in 0..n_rels {
+                    if (j.syn_lhs & (1 << li)) != 0 {
+                        nulls.insert(li);
+                    }
+                }
+            }
+            JoinOp::Full => {
+                nulls.insert(j.right_rel);
+                for li in 0..n_rels {
+                    if (j.syn_lhs & (1 << li)) != 0 {
+                        nulls.insert(li);
+                    }
+                }
+            }
+            JoinOp::Inner | JoinOp::Cross | JoinOp::Semi | JoinOp::Anti => {}
+        }
+    }
+    nulls
+}
+
+fn reduce_outer_joins(
+    raw_joins: &mut [RawJoinInput],
+    raw_join_ons: &[Vec<Expr>],
+    where_conjs: &mut Vec<Expr>,
+    rels: &[RelScanSpec],
+) {
+    // PG 19 `prepjointree.c` #3: Outer Join Strength Reduction
+    // (`LEFT -> INNER`, `RIGHT -> INNER`, `FULL -> LEFT/RIGHT/INNER`, `LEFT -> AntiNullPad`)
+    for _pass in 0..2 {
+        let mut changed_oj = false;
+        for (ji, rj) in raw_joins.iter_mut().enumerate() {
+            let r_idx = rj.right_rel;
+            let lhs_mask = rj.syn_lhs;
+            match rj.join_op {
+                JoinOp::Left => {
+                    if where_conjs
+                        .iter()
+                        .any(|w| expr_is_strict_for_rel(w, r_idx, rels))
+                    {
+                        rj.join_op = JoinOp::Inner;
+                        changed_oj = true;
+                    } else if let Some(null_pos) = where_conjs.iter().position(|w| {
+                        expr_is_anti_null_check(w, r_idx, rels)
+                    }) {
+                        let r_alias = &rels[r_idx].alias_lower;
+                        let other_where = where_conjs
+                            .iter()
+                            .enumerate()
+                            .any(|(idx, w)| idx != null_pos && expr_touches_alias_lower(w, r_alias));
+                        let other_joins = raw_join_ons.iter().enumerate().any(|(o_ji, conjs)| {
+                            o_ji != ji && conjs.iter().any(|c| expr_touches_alias_lower(c, r_alias))
+                        });
+                        if !other_where && !other_joins {
+                            rj.join_op = JoinOp::AntiNullPad;
+                            where_conjs.remove(null_pos);
+                            changed_oj = true;
+                        }
+                    }
+                }
+                JoinOp::Right => {
+                    let strict_lhs = (0..rels.len()).any(|li| {
+                        (lhs_mask & (1 << li)) != 0
+                            && where_conjs.iter().any(|w| expr_is_strict_for_rel(w, li, rels))
+                    });
+                    if strict_lhs {
+                        rj.join_op = JoinOp::Inner;
+                        changed_oj = true;
+                    }
+                }
+                JoinOp::Full => {
+                    let strict_lhs = (0..rels.len()).any(|li| {
+                        (lhs_mask & (1 << li)) != 0
+                            && where_conjs.iter().any(|w| expr_is_strict_for_rel(w, li, rels))
+                    });
+                    let strict_rhs = where_conjs
+                        .iter()
+                        .any(|w| expr_is_strict_for_rel(w, r_idx, rels));
+                    match (strict_lhs, strict_rhs) {
+                        (true, true) => {
+                            rj.join_op = JoinOp::Inner;
+                            changed_oj = true;
+                        }
+                        (false, true) => {
+                            rj.join_op = JoinOp::Right;
+                            changed_oj = true;
+                        }
+                        (true, false) => {
+                            rj.join_op = JoinOp::Left;
+                            changed_oj = true;
+                        }
+                        (false, false) => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !changed_oj {
+            break;
+        }
+    }
+
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_join_order(
+    mut base_paths: Vec<Vec<PhysicalPlan>>,
+    rels: &[RelScanSpec],
+    join_edges: &[JoinEdge],
+    all_inner_eq_pairs: &[(usize, String, usize, String)],
+    special_joins: &[SpecialJoinInfo],
+    global_hint: Option<JoinHint>,
+    force_order: bool,
+    cfg: &PlannerConfig,
+) -> Option<Vec<PhysicalPlan>> {
+    let n = rels.len();
+    // PG 19 Join Search: unified bitmask DP for n <= 10, deterministic greedy + GEQO for n > 10
+    let root_paths: Vec<PhysicalPlan> = if n == 1 {
+        base_paths.remove(0)
+    } else if !force_order && n <= 10 {
+        let mut dp: HashMap<usize, Vec<PhysicalPlan>> = HashMap::new();
+        for (i, p) in base_paths.into_iter().enumerate() {
+            dp.insert(1usize << i, p);
+        }
+
+        for level in 2..=n {
+            for mask in 1usize..(1usize << n) {
+                if mask.count_ones() as usize != level {
+                    continue;
+                }
+                let mut subset_paths: Vec<PhysicalPlan> = Vec::new();
+                let mut connected_found = false;
+                let mut sub = (mask - 1) & mask;
+                let mut splits = Vec::new();
+                while sub > 0 {
+                    let other = mask ^ sub;
+                    if other > 0
+                        && let Some((legal_op, sj_opt)) =
+                            join_is_legal_for_dp(sub, other, special_joins)
+                    {
+                        let (eq_exprs, eq_pairs, extra_p, eff_op, eff_hint) = match sj_opt {
+                            Some(sji) => {
+                                let sj = &special_joins[sji];
+                                let (ex, pr) = mask_eq_keys(sub, other, &sj.eq_pairs, rels);
+                                (ex, pr, sj.extra_preds.as_slice(), legal_op, sj.hint.or(global_hint))
+                            }
+                            None => {
+                                let (ex, pr) =
+                                    mask_eq_keys(sub, other, all_inner_eq_pairs, rels);
+                                let jop = if pr.is_empty() { JoinOp::Cross } else { JoinOp::Inner };
+                                (ex, pr, [].as_slice(), jop, global_hint)
+                            }
+                        };
+                        if !eq_pairs.is_empty() || sj_opt.is_some() {
+                            connected_found = true;
+                        }
+                        splits.push((sub, other, eq_exprs, eq_pairs, extra_p, eff_op, eff_hint, sj_opt.is_some()));
+                    }
+                    sub = (sub - 1) & mask;
+                }
+
+                for (lm, rm, eq_exprs, eq_pairs, extra_p, jop, eff_hint, is_special) in splits {
+                    if connected_found && eq_pairs.is_empty() && !is_special {
+                        continue;
+                    }
+                    let Some(l_list) = dp.get(&lm) else {
+                        continue;
+                    };
+                    let Some(r_list) = dp.get(&rm) else {
+                        continue;
+                    };
+                    for lp in l_list {
+                        for rp in r_list {
+                            let est_rows = estimate_join_pair_rows(
+                                lp.est_rows(),
+                                rp.est_rows(),
+                                jop,
+                                &eq_pairs,
+                                rels,
+                            );
+                            for cand in generate_join_candidates(
+                                lp,
+                                rp,
+                                jop,
+                                eff_hint,
+                                &eq_exprs,
+                                &eq_pairs,
+                                extra_p,
+                                est_rows,
+                                rels,
+                                cfg,
+                            ) {
+                                add_path(&mut subset_paths, cand);
+                            }
+                        }
+                    }
+                }
+                if !subset_paths.is_empty() {
+                    dp.insert(mask, subset_paths);
+                }
+            }
+        }
+        dp.remove(&((1usize << n) - 1))?
+    } else if !force_order {
+        geqo_join_search(
+            &base_paths,
+            special_joins,
+            all_inner_eq_pairs,
+            global_hint,
+            rels,
+            cfg,
+        )?
+    } else {
+        // Left-deep ordered plan preserving FORCE ORDER
+        let mut current = base_paths[0].clone();
+        let mut cur_mask = 1usize;
+        for edge in join_edges {
+            let r_mask = 1usize << edge.right_rel;
+            let r_list = &base_paths[edge.right_rel];
+            let (eq_exprs, eq_pairs) = if matches!(edge.join_op, JoinOp::Inner) {
+                mask_eq_keys(cur_mask, r_mask, all_inner_eq_pairs, rels)
+            } else {
+                let exprs = edge
+                    .eq_keys
+                    .iter()
+                    .map(|(ra, ca, rb, cb)| {
+                        (
+                            Expr::CompoundIdent(vec![rels[*ra].alias_lower.clone(), ca.clone()]),
+                            Expr::CompoundIdent(vec![rels[*rb].alias_lower.clone(), cb.clone()]),
+                        )
+                    })
+                    .collect();
+                (exprs, edge.eq_keys.clone())
+            };
+            let eff_hint = edge.hint.or(global_hint);
+            let mut next_paths = Vec::new();
+            for lp in &current {
+                for rp in r_list {
+                    let est_rows = estimate_join_pair_rows(
+                        lp.est_rows(),
+                        rp.est_rows(),
+                        edge.join_op,
+                        &eq_pairs,
+                        rels,
+                    );
+                    for cand in generate_join_candidates(
+                        lp,
+                        rp,
+                        edge.join_op,
+                        eff_hint,
+                        &eq_exprs,
+                        &eq_pairs,
+                        &edge.extra_preds,
+                        est_rows,
+                        rels,
+                        cfg,
+                    ) {
+                        add_path(&mut next_paths, cand);
+                    }
+                }
+            }
+            cur_mask |= r_mask;
+            current = next_paths;
+        }
+        current
+    };
+
+    Some(root_paths)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_final_operators(
+    mut best_plan: PhysicalPlan,
+    distinct: bool,
+    project_items: &[(Expr, ColumnMeta)],
+    order_by_can: Vec<OrderByExpr>,
+    desired_pk: &[PathKey],
+    can_elide_with_pk: bool,
+    offset_val: usize,
+    eff_limit: Option<usize>,
+) -> PhysicalPlan {
     // Distinct before/after Project
-    if q.distinct {
+    if distinct {
         let c = best_plan.cost();
         let proj_est = best_plan.est_rows();
         best_plan = PhysicalPlan::Project {
             child: Box::new(best_plan),
-            items: project_items.clone(),
+            items: project_items.to_vec(),
             est_rows: proj_est,
             cost: Cost {
                 startup: c.startup,
@@ -1770,9 +1830,9 @@ pub(super) fn build_plan_internal(
         }
     } else {
         // Non-distinct: Sort / IncrementalSort / TopNHeapSort (or elide!) before Project
-        let sort_already_satisfied = can_elide_with_pk && pathkeys_satisfy(best_plan.pathkeys(), &desired_pk);
+        let sort_already_satisfied = can_elide_with_pk && pathkeys_satisfy(best_plan.pathkeys(), desired_pk);
         let presorted_prefix = if can_elide_with_pk {
-            pathkeys_prefix_len(best_plan.pathkeys(), &desired_pk)
+            pathkeys_prefix_len(best_plan.pathkeys(), desired_pk)
         } else {
             0
         };
@@ -1848,7 +1908,7 @@ pub(super) fn build_plan_internal(
         let proj_est = best_plan.est_rows();
         best_plan = PhysicalPlan::Project {
             child: Box::new(best_plan),
-            items: project_items.clone(),
+            items: project_items.to_vec(),
             est_rows: proj_est,
             cost: Cost {
                 startup: c.startup,
@@ -1859,6 +1919,6 @@ pub(super) fn build_plan_internal(
     }
 
     let _ = sqlite_ident;
-    Some((best_plan, rels))
-}
 
+    best_plan
+}

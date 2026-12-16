@@ -1276,11 +1276,11 @@ impl Session {
             exec_sql,
             sqlite_params.to_vec(),
         );
-        self.metrics.group_commit_batches.store(
+        self.metrics.group_commit_batches.fetch_max(
             self.instance.write_coordinator.batches_committed.load(Ordering::Relaxed),
             Ordering::Relaxed,
         );
-        self.metrics.group_commit_ops.store(
+        self.metrics.group_commit_ops.fetch_max(
             self.instance.write_coordinator.ops_committed.load(Ordering::Relaxed),
             Ordering::Relaxed,
         );

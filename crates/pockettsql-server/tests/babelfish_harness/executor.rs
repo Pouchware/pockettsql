@@ -1900,7 +1900,8 @@ pub fn run_isolation_spec(engine: &Arc<Engine>, spec_text: &str) -> Vec<Outcome>
         }
         let mut senders: HashMap<String, std::sync::mpsc::Sender<IsoCmd>> = HashMap::new();
         let mut receivers: HashMap<String, std::sync::mpsc::Receiver<Vec<Outcome>>> = HashMap::new();
-        let mut in_flight: Vec<(String, std::sync::mpsc::Receiver<Vec<Outcome>>)> = Vec::new();
+        let mut in_flight: Vec<(String, std::sync::mpsc::Receiver<Vec<Outcome>>, usize)> =
+            Vec::new();
 
         std::thread::scope(|scope| {
             let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
@@ -1976,36 +1977,46 @@ pub fn run_isolation_spec(engine: &Arc<Engine>, spec_text: &str) -> Vec<Outcome>
                 if let Some(tx) = senders.get(sid) {
                     let _ = tx.send(IsoCmd::Run(clean));
                     if let Some(rx) = receivers.remove(sid) {
-                        match rx.recv_timeout(std::time::Duration::from_millis(120)) {
+                        match rx.recv_timeout(std::time::Duration::from_millis(400)) {
                             Ok(step_out) => {
                                 outcomes.extend(step_out);
                                 receivers.insert(sid.clone(), rx);
                             }
                             Err(_) => {
-                                in_flight.push((sid.clone(), rx));
+                                in_flight.push((sid.clone(), rx, 1));
                             }
                         }
+                    } else if let Some(entry) = in_flight.iter_mut().find(|(bsid, _, _)| bsid == sid)
+                    {
+                        entry.2 += 1;
                     }
                     // Drain any previously blocked session that unblocked after this step
                     let mut still_blocked = Vec::new();
-                    for (bsid, brx) in in_flight.drain(..) {
-                        match brx.recv_timeout(std::time::Duration::from_millis(50)) {
-                            Ok(step_out) => {
-                                outcomes.extend(step_out);
-                                receivers.insert(bsid, brx);
+                    for (bsid, brx, mut pending) in in_flight.drain(..) {
+                        while pending > 0 {
+                            match brx.recv_timeout(std::time::Duration::from_millis(50)) {
+                                Ok(step_out) => {
+                                    outcomes.extend(step_out);
+                                    pending -= 1;
+                                }
+                                Err(_) => break,
                             }
-                            Err(_) => {
-                                still_blocked.push((bsid, brx));
-                            }
+                        }
+                        if pending == 0 {
+                            receivers.insert(bsid, brx);
+                        } else {
+                            still_blocked.push((bsid, brx, pending));
                         }
                     }
                     in_flight = still_blocked;
                 }
             }
 
-            for (_, brx) in in_flight.drain(..) {
-                if let Ok(step_out) = brx.recv_timeout(std::time::Duration::from_secs(12)) {
-                    outcomes.extend(step_out);
+            for (_, brx, pending) in in_flight.drain(..) {
+                for _ in 0..pending {
+                    if let Ok(step_out) = brx.recv_timeout(std::time::Duration::from_secs(12)) {
+                        outcomes.extend(step_out);
+                    }
                 }
             }
 

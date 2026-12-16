@@ -22,12 +22,25 @@ fn find_sqlcmd() -> Option<String> {
     None
 }
 
+/// Detect Go-based `sqlcmd` (v1.x, supports `--version` and `-N disable|true`) vs
+/// classic Windows ODBC `sqlcmd.exe` (where `-N` is a boolean flag with no value).
+fn is_go_sqlcmd(bin: &str) -> bool {
+    Command::new(bin)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sqlcmd_end_to_end_verification() {
     let Some(sqlcmd) = find_sqlcmd() else {
         eprintln!("sqlcmd not found on PATH; skipping real sqlcmd E2E test");
         return;
     };
+    let go_sqlcmd = is_go_sqlcmd(&sqlcmd);
 
     let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
     let (bound, handle) = start_server(addr, ServerStorage::Memory).await.unwrap();
@@ -38,22 +51,13 @@ async fn sqlcmd_end_to_end_verification() {
         let srv = server_arg.clone();
         async move {
             let fut = tokio::task::spawn_blocking(move || {
-                let out = Command::new(&bin)
-                    .args([
-                        "-S",
-                        &srv,
-                        "-U",
-                        "sa",
-                        "-P",
-                        "TestPass123!",
-                        "-N",
-                        "disable",
-                        "-l",
-                        "5",
-                        "-b",
-                        "-Q",
-                        &query,
-                    ])
+                let mut cmd = Command::new(&bin);
+                cmd.args(["-S", &srv, "-U", "sa", "-P", "TestPass123!"]);
+                if go_sqlcmd {
+                    cmd.args(["-N", "disable"]);
+                }
+                let out = cmd
+                    .args(["-l", "5", "-b", "-Q", &query])
                     .stdin(Stdio::null())
                     .output()
                     .expect("failed to execute sqlcmd");
@@ -223,24 +227,15 @@ async fn sqlcmd_v02_tls_and_features_e2e() {
     "#
     .to_string();
 
+    let go_sqlcmd = is_go_sqlcmd(&sqlcmd);
     let fut = tokio::task::spawn_blocking(move || {
-        let out = Command::new(&sqlcmd)
-            .args([
-                "-S",
-                &server_arg,
-                "-U",
-                "sa",
-                "-P",
-                "TestPass123!",
-                "-C",
-                "-N",
-                "true",
-                "-l",
-                "5",
-                "-b",
-                "-Q",
-                &query,
-            ])
+        let mut cmd = Command::new(&sqlcmd);
+        cmd.args(["-S", &server_arg, "-U", "sa", "-P", "TestPass123!", "-C", "-N"]);
+        if go_sqlcmd {
+            cmd.arg("true");
+        }
+        let out = cmd
+            .args(["-l", "5", "-b", "-Q", &query])
             .stdin(Stdio::null())
             .output()
             .expect("failed to execute encrypted sqlcmd");

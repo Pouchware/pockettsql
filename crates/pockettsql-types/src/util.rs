@@ -1,4 +1,9 @@
-//! Shared T-SQL utility helpers (XML escaping, LIKE/PATINDEX matching, CSV splitting).
+//! Shared T-SQL utility helpers (SQLite quoting, XML escaping, LIKE/PATINDEX matching, CSV splitting).
+
+/// Double-quote an identifier for SQLite SQL, escaping embedded `"` as `""`.
+pub fn sqlite_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
 
 /// Escape XML attribute/text characters (`&`, `<`, `>`, `"`, `'`) in a single pass.
 pub fn xml_escape(s: &str) -> String {

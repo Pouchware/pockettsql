@@ -1,11 +1,7 @@
 use rusqlite::{Connection, OptionalExtension, params, types::Value};
 
 use crate::schema::{ensure_schema, find_table};
-use pockettsql_types::{SqlError, SqlType};
-
-fn sqlite_ident(name: &str) -> String {
-    format!("\"{}\"", name.replace('"', "\"\""))
-}
+use pockettsql_types::{SqlError, SqlType, sqlite_ident};
 
 /// Encode a monotonic sequence number as a 10-byte SQL Server style LSN (`[0, 0, seq_be_u64]`).
 pub fn encode_lsn(seq: i64) -> Vec<u8> {

@@ -790,7 +790,7 @@ fn read_i64(buf: &[u8], pos: &mut usize) -> Result<i64, SqlError> {
     Ok(i64::from_le_bytes(b))
 }
 
-fn read_u64(buf: &[u8], pos: &mut usize) -> Result<u64, SqlError> {
+pub(crate) fn read_u64(buf: &[u8], pos: &mut usize) -> Result<u64, SqlError> {
     let b = read_exact::<8>(buf, pos)?;
     Ok(u64::from_le_bytes(b))
 }

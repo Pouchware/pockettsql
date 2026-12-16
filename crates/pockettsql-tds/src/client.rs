@@ -1063,38 +1063,7 @@ fn read_error_token(buf: &[u8], pos: &mut usize) -> Result<SqlError, SqlError> {
     Ok(SqlError::new(err_num, severity, state, msg))
 }
 
-fn read_u8(buf: &[u8], pos: &mut usize) -> Result<u8, SqlError> {
-    if *pos >= buf.len() {
-        return Err(SqlError::internal("Unexpected EOF reading TDS byte."));
-    }
-    let v = buf[*pos];
-    *pos += 1;
-    Ok(v)
-}
-
-fn read_u16(buf: &[u8], pos: &mut usize) -> Result<u16, SqlError> {
-    let s = read_slice(buf, pos, 2)?;
-    Ok(u16::from_le_bytes([s[0], s[1]]))
-}
-
-fn read_u32(buf: &[u8], pos: &mut usize) -> Result<u32, SqlError> {
-    let s = read_slice(buf, pos, 4)?;
-    Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
-}
-
-fn read_u64(buf: &[u8], pos: &mut usize) -> Result<u64, SqlError> {
-    let s = read_slice(buf, pos, 8)?;
-    Ok(u64::from_le_bytes(s.try_into().unwrap()))
-}
-
-fn read_slice<'a>(buf: &'a [u8], pos: &mut usize, len: usize) -> Result<&'a [u8], SqlError> {
-    if *pos + len > buf.len() {
-        return Err(SqlError::internal("Unexpected EOF in TDS stream."));
-    }
-    let s = &buf[*pos..*pos + len];
-    *pos += len;
-    Ok(s)
-}
+use crate::rpc::{read_slice, read_u16, read_u32, read_u64, read_u8};
 
 fn read_b_varchar(buf: &[u8], pos: &mut usize) -> Result<String, SqlError> {
     let cch = read_u8(buf, pos)? as usize;

@@ -3,10 +3,7 @@ use pockettsql_types::{
 };
 use rusqlite::types::Value as SqliteValue;
 
-pub fn sqlite_ident(name: &str) -> String {
-    let escaped = name.replace('"', "\"\"");
-    format!("\"{escaped}\"")
-}
+pub use pockettsql_types::sqlite_ident;
 
 /// Formats a physical table identifier; supports attached filegroup shard names (`fg_alias.bare_phys`).
 pub fn sqlite_table_ref(phys: &str) -> String {

@@ -407,3 +407,34 @@ pub(super) fn tsql_udf_err(
 }
 
 
+
+pub(super) fn reg_det<F, T>(
+    conn: &Connection,
+    name: &str,
+    n_arg: i32,
+    f: F,
+) -> rusqlite::Result<()>
+where
+    F: FnMut(&rusqlite::functions::Context<'_>) -> rusqlite::Result<T> + Send + 'static,
+    T: rusqlite::types::ToSql,
+{
+    conn.create_scalar_function(
+        name,
+        n_arg,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        f,
+    )
+}
+
+pub(super) fn reg_fn<F, T>(
+    conn: &Connection,
+    name: &str,
+    n_arg: i32,
+    f: F,
+) -> rusqlite::Result<()>
+where
+    F: FnMut(&rusqlite::functions::Context<'_>) -> rusqlite::Result<T> + Send + 'static,
+    T: rusqlite::types::ToSql,
+{
+    conn.create_scalar_function(name, n_arg, FunctionFlags::SQLITE_UTF8, f)
+}

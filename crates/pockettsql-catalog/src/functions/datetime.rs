@@ -5,26 +5,14 @@ pub(super) fn register_datetime_udfs(
     runtime: Arc<RwLock<SessionRuntimeInfo>>,
 ) -> rusqlite::Result<()> {
     // 2. Date/Time functions
-    conn.create_scalar_function(
-        "tsql_getdate",
-        0,
-        FunctionFlags::SQLITE_UTF8,
-        |_ctx| Ok(Utc::now().naive_utc().format("%Y-%m-%d %H:%M:%S%.3f").to_string()),
+    reg_fn(conn, "tsql_getdate", 0, |_ctx| Ok(Utc::now().naive_utc().format("%Y-%m-%d %H:%M:%S%.3f").to_string()),
     )?;
-    conn.create_scalar_function(
-        "tsql_getutcdate",
-        0,
-        FunctionFlags::SQLITE_UTF8,
-        |_ctx| Ok(Utc::now().naive_utc().format("%Y-%m-%d %H:%M:%S%.3f").to_string()),
+    reg_fn(conn, "tsql_getutcdate", 0, |_ctx| Ok(Utc::now().naive_utc().format("%Y-%m-%d %H:%M:%S%.3f").to_string()),
     )?;
-    conn.create_scalar_function(
-        "tsql_sysdatetimeoffset",
-        0,
-        FunctionFlags::SQLITE_UTF8,
-        |_ctx| Ok(Utc::now().format("%Y-%m-%d %H:%M:%S%.6f +00:00").to_string()),
+    reg_fn(conn, "tsql_sysdatetimeoffset", 0, |_ctx| Ok(Utc::now().format("%Y-%m-%d %H:%M:%S%.6f +00:00").to_string()),
     )?;
     let rt_dateadd = Arc::clone(&runtime);
-    conn.create_scalar_function("tsql_dateadd", 3, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, move |ctx| {
+    reg_det(conn, "tsql_dateadd", 3, move |ctx| {
         let part: String = ctx.get(0)?;
         let n: i64 = ctx.get(1)?;
         let dt_val = ctx.get_raw(2);
@@ -78,7 +66,7 @@ pub(super) fn register_datetime_udfs(
         }
     })?;
     let rt_datediff = Arc::clone(&runtime);
-    conn.create_scalar_function("tsql_datediff", 3, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, move |ctx| {
+    reg_det(conn, "tsql_datediff", 3, move |ctx| {
         let part: String = ctx.get(0)?;
         let v1 = ctx.get_raw(1);
         let v2 = ctx.get_raw(2);
@@ -108,7 +96,7 @@ pub(super) fn register_datetime_udfs(
         Ok(Value::Integer(diff))
     })?;
     let rt_datediff_big = Arc::clone(&runtime);
-    conn.create_scalar_function("tsql_datediff_big", 3, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, move |ctx| {
+    reg_det(conn, "tsql_datediff_big", 3, move |ctx| {
         let part: String = ctx.get(0)?;
         let v1 = ctx.get_raw(1);
         let v2 = ctx.get_raw(2);
@@ -130,7 +118,7 @@ pub(super) fn register_datetime_udfs(
         Ok(Value::Integer(diff))
     })?;
     let rt_dp = Arc::clone(&runtime);
-    conn.create_scalar_function("tsql_datepart", 2, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, move |ctx| {
+    reg_det(conn, "tsql_datepart", 2, move |ctx| {
         let part: String = ctx.get(0)?;
         let v = ctx.get_raw(1);
         if matches!(v, ValueRef::Null) {
@@ -158,7 +146,7 @@ pub(super) fn register_datetime_udfs(
         Ok(Value::Integer(val))
     })?;
     let rt_dn = Arc::clone(&runtime);
-    conn.create_scalar_function("tsql_datename", 2, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, move |ctx| {
+    reg_det(conn, "tsql_datename", 2, move |ctx| {
         let part: String = ctx.get(0)?;
         let v = ctx.get_raw(1);
         if matches!(v, ValueRef::Null) {
@@ -173,7 +161,7 @@ pub(super) fn register_datetime_udfs(
         })?;
         Ok(Value::Text(val))
     })?;
-    conn.create_scalar_function("tsql_date_arith", 3, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_date_arith", 3, |ctx| {
         let lhs = ctx.get_raw(0);
         let rhs = ctx.get_raw(1);
         if matches!(lhs, ValueRef::Null) || matches!(rhs, ValueRef::Null) {
@@ -239,7 +227,7 @@ pub(super) fn register_datetime_udfs(
         }
         Err(err())
     })?;
-    conn.create_scalar_function("tsql_datefromparts", 3, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_datefromparts", 3, |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) || matches!(ctx.get_raw(2), ValueRef::Null) {
             return Ok(Value::Null);
         }
@@ -255,7 +243,7 @@ pub(super) fn register_datetime_udfs(
         })?;
         Ok(Value::Text(dt.format("%Y-%m-%d").to_string()))
     })?;
-    conn.create_scalar_function("tsql_timefromparts", 5, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_timefromparts", 5, |ctx| {
         for i in 0..5 {
             if matches!(ctx.get_raw(i), ValueRef::Null) {
                 return Ok(Value::Null);
@@ -283,7 +271,7 @@ pub(super) fn register_datetime_udfs(
             Ok(Value::Text(format!("{h:02}:{m:02}:{s:02}.{}", &frac_str[..width])))
         }
     })?;
-    conn.create_scalar_function("tsql_datetime2fromparts", 8, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_datetime2fromparts", 8, |ctx| {
         for i in 0..8 {
             if matches!(ctx.get_raw(i), ValueRef::Null) {
                 return Ok(Value::Null);
@@ -322,7 +310,7 @@ pub(super) fn register_datetime_udfs(
             Ok(Value::Text(format!("{}.{}", dt.format("%Y-%m-%d %H:%M:%S"), &frac_str[..width])))
         }
     })?;
-    conn.create_scalar_function("tsql_datetimefromparts", 7, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_datetimefromparts", 7, |ctx| {
         for i in 0..7 {
             if matches!(ctx.get_raw(i), ValueRef::Null) {
                 return Ok(Value::Null);
@@ -357,7 +345,7 @@ pub(super) fn register_datetime_udfs(
         let dt = NaiveDateTime::new(nd, nt);
         Ok(Value::Text(dt.format("%Y-%m-%d %H:%M:%S%.3f").to_string()))
     })?;
-    conn.create_scalar_function("tsql_smalldatetimefromparts", 5, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_smalldatetimefromparts", 5, |ctx| {
         for i in 0..5 {
             if matches!(ctx.get_raw(i), ValueRef::Null) {
                 return Ok(Value::Null);
@@ -388,7 +376,7 @@ pub(super) fn register_datetime_udfs(
         let dt = NaiveDateTime::new(nd, nt);
         Ok(Value::Text(dt.format("%Y-%m-%d %H:%M:%S").to_string()))
     })?;
-    conn.create_scalar_function("tsql_datetimeoffsetfromparts", 10, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_datetimeoffsetfromparts", 10, |ctx| {
         for i in 0..10 {
             if matches!(ctx.get_raw(i), ValueRef::Null) {
                 return Ok(Value::Null);
@@ -450,7 +438,7 @@ pub(super) fn register_datetime_udfs(
         }
     })?;
     let rt_isdate = Arc::clone(&runtime);
-    conn.create_scalar_function("tsql_isdate", 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, move |ctx| {
+    reg_det(conn, "tsql_isdate", 1, move |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) {
             return Ok(Value::Integer(0));
         }
@@ -458,7 +446,7 @@ pub(super) fn register_datetime_udfs(
         let dfmt = rt_isdate.read().dateformat.clone();
         Ok(Value::Integer(if parse_datetime_with_dateformat(&s, &dfmt).is_some() { 1 } else { 0 }))
     })?;
-    conn.create_scalar_function("tsql_isnumeric", 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_isnumeric", 1, |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) {
             return Ok(Value::Integer(0));
         }

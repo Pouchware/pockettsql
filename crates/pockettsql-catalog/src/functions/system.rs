@@ -8,19 +8,19 @@ pub(super) fn register_system_udfs(
 ) -> rusqlite::Result<()> {
     // 7. Runtime / Metadata Context Functions
     let rt_db = Arc::clone(&runtime);
-    conn.create_scalar_function("tsql_db_name", 0, FunctionFlags::SQLITE_UTF8, move |_ctx| {
+    reg_fn(conn, "tsql_db_name", 0, move |_ctx| {
         Ok(rt_db.read().db_name.clone())
     })?;
     let rt_login1 = Arc::clone(&runtime);
-    conn.create_scalar_function("tsql_original_login", 0, FunctionFlags::SQLITE_UTF8, move |_ctx| {
+    reg_fn(conn, "tsql_original_login", 0, move |_ctx| {
         Ok(rt_login1.read().login_name.clone())
     })?;
     let rt_user = Arc::clone(&runtime);
-    conn.create_scalar_function("tsql_user_name", 0, FunctionFlags::SQLITE_UTF8, move |_ctx| {
+    reg_fn(conn, "tsql_user_name", 0, move |_ctx| {
         Ok(rt_user.read().current_user_name.clone())
     })?;
     let rt_login2 = Arc::clone(&runtime);
-    conn.create_scalar_function("tsql_suser_sname", -1, FunctionFlags::SQLITE_UTF8, move |ctx| {
+    reg_fn(conn, "tsql_suser_sname", -1, move |ctx| {
         let rt = rt_login2.read();
         if ctx.is_empty() {
             return Ok(Value::Text(rt.login_name.clone()));
@@ -39,11 +39,11 @@ pub(super) fn register_system_udfs(
         }
     })?;
     let rt_spid = Arc::clone(&runtime);
-    conn.create_scalar_function("tsql_spid", 0, FunctionFlags::SQLITE_UTF8, move |_ctx| {
+    reg_fn(conn, "tsql_spid", 0, move |_ctx| {
         Ok(rt_spid.read().spid as i64)
     })?;
     let rt_sess_prop = Arc::clone(&runtime);
-    conn.create_scalar_function("tsql_session_prop", 1, FunctionFlags::SQLITE_UTF8, move |ctx| {
+    reg_fn(conn, "tsql_session_prop", 1, move |ctx| {
         let key = value_ref_to_string(ctx.get_raw(0)).trim().to_ascii_lowercase();
         let rt = rt_sess_prop.read();
         let val = match key.as_str() {
@@ -69,7 +69,7 @@ pub(super) fn register_system_udfs(
         Ok(val)
     })?;
     let rt_sc = Arc::clone(&runtime);
-    conn.create_scalar_function("tsql_session_context", 1, FunctionFlags::SQLITE_UTF8, move |ctx| {
+    reg_fn(conn, "tsql_session_context", 1, move |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) {
             return Ok(Value::Null);
         }
@@ -85,23 +85,23 @@ pub(super) fn register_system_udfs(
     // 8. OBJECT_ID lookup against __sys_tables in the current connection
     // Note: in SQLite scalar functions we cannot directly query the same connection without a separate handle or DB,
     // so we handle OBJECT_ID via a correlated scalar subquery lowering in Binder when possible, and register a stub fallback here.
-    conn.create_scalar_function("tsql_object_id", -1, FunctionFlags::SQLITE_UTF8, |_ctx| {
+    reg_fn(conn, "tsql_object_id", -1, |_ctx| {
         Ok(Value::Null)
     })?;
 
     let rt_ci = Arc::clone(&runtime);
-    conn.create_scalar_function("tsql_context_info", 0, FunctionFlags::SQLITE_UTF8, move |_ctx| {
+    reg_fn(conn, "tsql_context_info", 0, move |_ctx| {
         match &rt_ci.read().context_info {
             Some(bytes) => Ok(Value::Blob(bytes.clone())),
             None => Ok(Value::Null),
         }
     })?;
     let rt_hid = Arc::clone(&runtime);
-    conn.create_scalar_function("tsql_host_id", 0, FunctionFlags::SQLITE_UTF8, move |_ctx| {
+    reg_fn(conn, "tsql_host_id", 0, move |_ctx| {
         Ok(Value::Text(rt_hid.read().host_id.clone()))
     })?;
     let rt_tn = Arc::clone(&runtime);
-    conn.create_scalar_function("tsql_trigger_nestlevel", -1, FunctionFlags::SQLITE_UTF8, move |ctx| {
+    reg_fn(conn, "tsql_trigger_nestlevel", -1, move |ctx| {
         let stack = rt_tn.read().trigger_stack.clone();
         let oid_filter: Option<i64> = if !ctx.is_empty() && !matches!(ctx.get_raw(0), ValueRef::Null) {
             Some(ctx.get::<i64>(0)?)
@@ -136,7 +136,7 @@ pub(super) fn register_system_udfs(
     })?;
 
     let rt_cu = Arc::clone(&runtime);
-    conn.create_scalar_function("tsql_columns_updated", 0, FunctionFlags::SQLITE_UTF8, move |_ctx| {
+    reg_fn(conn, "tsql_columns_updated", 0, move |_ctx| {
         let guard = rt_cu.read();
         let Some((mask, _)) = guard.trigger_updated_cols.last() else {
             return Ok(Value::Null);
@@ -144,7 +144,7 @@ pub(super) fn register_system_udfs(
         Ok(Value::Blob(mask.clone()))
     })?;
     let rt_upd = Arc::clone(&runtime);
-    conn.create_scalar_function("tsql_trigger_update_col", 1, FunctionFlags::SQLITE_UTF8, move |ctx| {
+    reg_fn(conn, "tsql_trigger_update_col", 1, move |ctx| {
         let guard = rt_upd.read();
         if guard.trigger_updated_cols.is_empty() {
             return Err(tsql_udf_err(
@@ -165,7 +165,7 @@ pub(super) fn register_system_udfs(
         Ok(Value::Integer(if matched { 1 } else { 0 }))
     })?;
     let rt_cs = Arc::clone(&runtime);
-    conn.create_scalar_function("tsql_cursor_status", 2, FunctionFlags::SQLITE_UTF8, move |ctx| {
+    reg_fn(conn, "tsql_cursor_status", 2, move |ctx| {
         let s_raw = ctx.get_raw(0);
         let n_raw = ctx.get_raw(1);
         if matches!(s_raw, ValueRef::Null) || matches!(n_raw, ValueRef::Null) {
@@ -182,7 +182,7 @@ pub(super) fn register_system_udfs(
         Ok(Value::Integer(status as i64))
     })?;
     let rt_cp = Arc::clone(&runtime);
-    conn.create_scalar_function("tsql_connectionproperty", 1, FunctionFlags::SQLITE_UTF8, move |ctx| {
+    reg_fn(conn, "tsql_connectionproperty", 1, move |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) {
             return Ok(Value::Null);
         }
@@ -199,7 +199,7 @@ pub(super) fn register_system_udfs(
         }
     })?;
     let rt_sp = Arc::clone(&runtime);
-    conn.create_scalar_function("tsql_sessionproperty", 1, FunctionFlags::SQLITE_UTF8, move |ctx| {
+    reg_fn(conn, "tsql_sessionproperty", 1, move |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) {
             return Ok(Value::Null);
         }
@@ -221,7 +221,7 @@ pub(super) fn register_system_udfs(
         })
     })?;
     let rt_sid = Arc::clone(&runtime);
-    conn.create_scalar_function("tsql_suser_id", -1, FunctionFlags::SQLITE_UTF8, move |ctx| {
+    reg_fn(conn, "tsql_suser_id", -1, move |ctx| {
         let rt = rt_sid.read();
         let target = if ctx.is_empty() {
             rt.login_name.to_ascii_lowercase()
@@ -238,7 +238,7 @@ pub(super) fn register_system_udfs(
         }
     })?;
     let rt_ssid = Arc::clone(&runtime);
-    conn.create_scalar_function("tsql_suser_sid", -1, FunctionFlags::SQLITE_UTF8, move |ctx| {
+    reg_fn(conn, "tsql_suser_sid", -1, move |ctx| {
         let rt = rt_ssid.read();
         let target = if ctx.is_empty() {
             rt.login_name.to_ascii_lowercase()
@@ -255,7 +255,7 @@ pub(super) fn register_system_udfs(
         }
     })?;
     let rt_srv = Arc::clone(&runtime);
-    conn.create_scalar_function("tsql_is_srvrolemember", -1, FunctionFlags::SQLITE_UTF8, move |ctx| {
+    reg_fn(conn, "tsql_is_srvrolemember", -1, move |ctx| {
         if ctx.is_empty() || matches!(ctx.get_raw(0), ValueRef::Null) {
             return Ok(Value::Null);
         }
@@ -292,7 +292,7 @@ pub(super) fn register_system_udfs(
             || p.memberships.iter().any(|(r, m)| r == &role && m == &login);
         Ok(Value::Integer(if is_mem { 1 } else { 0 }))
     })?;
-    conn.create_scalar_function("tsql_fulltextserviceproperty", 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |ctx| {
+    reg_det(conn, "tsql_fulltextserviceproperty", 1, |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) {
             return Ok(Value::Null);
         }
@@ -305,14 +305,10 @@ pub(super) fn register_system_udfs(
             _ => Value::Null,
         })
     })?;
-    conn.create_scalar_function("tsql_current_request_id", 0, FunctionFlags::SQLITE_UTF8, |_ctx| {
+    reg_fn(conn, "tsql_current_request_id", 0, |_ctx| {
         Ok(Value::Integer(1))
     })?;
-    conn.create_scalar_function(
-        "tsql_square",
-        1,
-        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
-        |ctx| {
+    reg_det(conn, "tsql_square", 1, |ctx| {
             let v = ctx.get_raw(0);
             let f = match v {
                 ValueRef::Null => return Ok(Value::Null),
@@ -327,11 +323,7 @@ pub(super) fn register_system_udfs(
             Ok(Value::Real(f * f))
         },
     )?;
-    conn.create_scalar_function(
-        "tsql_formatmessage",
-        -1,
-        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
-        |ctx| {
+    reg_det(conn, "tsql_formatmessage", -1, |ctx| {
             if ctx.is_empty() || matches!(ctx.get_raw(0), ValueRef::Null) {
                 return Ok(Value::Null);
             }
@@ -344,14 +336,14 @@ pub(super) fn register_system_udfs(
         },
     )?;
     let rt_evdata = Arc::clone(&runtime);
-    conn.create_scalar_function("tsql_eventdata", 0, FunctionFlags::SQLITE_UTF8, move |_ctx| {
+    reg_fn(conn, "tsql_eventdata", 0, move |_ctx| {
         match &rt_evdata.read().eventdata_xml {
             Some(xml) => Ok(Value::Text(xml.clone())),
             None => Ok(Value::Null),
         }
     })?;
     let rt_appm = Arc::clone(&runtime);
-    conn.create_scalar_function("tsql_applock_mode", 3, FunctionFlags::SQLITE_UTF8, move |ctx| {
+    reg_fn(conn, "tsql_applock_mode", 3, move |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null)
             || matches!(ctx.get_raw(1), ValueRef::Null)
             || matches!(ctx.get_raw(2), ValueRef::Null)
@@ -373,7 +365,7 @@ pub(super) fn register_system_udfs(
         Ok(Value::Text(locks.applock_mode(&g.db_name, &resource, owner).into()))
     })?;
     let rt_appt = Arc::clone(&runtime);
-    conn.create_scalar_function("tsql_applock_test", 4, FunctionFlags::SQLITE_UTF8, move |ctx| {
+    reg_fn(conn, "tsql_applock_test", 4, move |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null)
             || matches!(ctx.get_raw(1), ValueRef::Null)
             || matches!(ctx.get_raw(2), ValueRef::Null)
@@ -401,7 +393,7 @@ pub(super) fn register_system_udfs(
             owner,
         ))))
     })?;
-    conn.create_scalar_function("tsql_crypt_gen_random", -1, FunctionFlags::SQLITE_UTF8, |ctx| {
+    reg_fn(conn, "tsql_crypt_gen_random", -1, |ctx| {
         if ctx.is_empty() || matches!(ctx.get_raw(0), ValueRef::Null) {
             return Ok(Value::Null);
         }
@@ -427,7 +419,7 @@ pub(super) fn register_system_udfs(
         Ok(Value::Blob(buf))
     })?;
     let rt_enc = Arc::clone(&runtime);
-    conn.create_scalar_function("tsql_encryptbykey", -1, FunctionFlags::SQLITE_UTF8, move |ctx| {
+    reg_fn(conn, "tsql_encryptbykey", -1, move |ctx| {
         if ctx.len() < 2 || matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
             return Ok(Value::Null);
         }
@@ -469,7 +461,7 @@ pub(super) fn register_system_udfs(
         Ok(Value::Blob(ct))
     })?;
     let rt_dec = Arc::clone(&runtime);
-    conn.create_scalar_function("tsql_decryptbykey", -1, FunctionFlags::SQLITE_UTF8, move |ctx| {
+    reg_fn(conn, "tsql_decryptbykey", -1, move |ctx| {
         if ctx.is_empty() || matches!(ctx.get_raw(0), ValueRef::Null) {
             return Ok(Value::Null);
         }
@@ -494,7 +486,7 @@ pub(super) fn register_system_udfs(
             None => Ok(Value::Null),
         }
     })?;
-    conn.create_scalar_function("tsql_signbycert", -1, FunctionFlags::SQLITE_UTF8, |ctx| {
+    reg_fn(conn, "tsql_signbycert", -1, |ctx| {
         if ctx.len() < 3
             || matches!(ctx.get_raw(0), ValueRef::Null)
             || matches!(ctx.get_raw(1), ValueRef::Null)
@@ -523,7 +515,7 @@ pub(super) fn register_system_udfs(
             pwd.as_deref(),
         )))
     })?;
-    conn.create_scalar_function("tsql_verifysignedbycert", 4, FunctionFlags::SQLITE_UTF8, |ctx| {
+    reg_fn(conn, "tsql_verifysignedbycert", 4, |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null)
             || matches!(ctx.get_raw(1), ValueRef::Null)
             || matches!(ctx.get_raw(2), ValueRef::Null)
@@ -547,15 +539,11 @@ pub(super) fn register_system_udfs(
         Ok(Value::Integer(if ok { 1 } else { 0 }))
     })?;
     let rt_txid = Arc::clone(&runtime);
-    conn.create_scalar_function("tsql_current_transaction_id", 0, FunctionFlags::SQLITE_UTF8, move |_ctx| {
+    reg_fn(conn, "tsql_current_transaction_id", 0, move |_ctx| {
         Ok(Value::Integer(rt_txid.read().current_tx_id))
     })?;
 
-    conn.create_scalar_function(
-        "tsql_string_escape",
-        2,
-        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
-        |ctx| {
+    reg_det(conn, "tsql_string_escape", 2, |ctx| {
             let v_raw = ctx.get_raw(0);
             let t_raw = ctx.get_raw(1);
             if matches!(v_raw, ValueRef::Null) || matches!(t_raw, ValueRef::Null) {
@@ -588,11 +576,7 @@ pub(super) fn register_system_udfs(
         },
     )?;
 
-    conn.create_scalar_function(
-        "tsql_varbintohexstr",
-        1,
-        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
-        |ctx| {
+    reg_det(conn, "tsql_varbintohexstr", 1, |ctx| {
             let v = ctx.get_raw(0);
             let bytes = match v {
                 ValueRef::Null => return Ok(Value::Null),
@@ -611,11 +595,7 @@ pub(super) fn register_system_udfs(
         },
     )?;
 
-    conn.create_scalar_function(
-        "tsql_varbintohexsubstring",
-        4,
-        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
-        |ctx| {
+    reg_det(conn, "tsql_varbintohexsubstring", 4, |ctx| {
             let f_prefix: i64 = match ctx.get_raw(0) {
                 ValueRef::Null => return Ok(Value::Null),
                 _ => ctx.get(0)?,
@@ -656,7 +636,7 @@ pub(super) fn register_system_udfs(
         },
     )?;
 
-    conn.create_scalar_function("tsql_encryptbypassphrase", -1, FunctionFlags::SQLITE_UTF8, |ctx| {
+    reg_fn(conn, "tsql_encryptbypassphrase", -1, |ctx| {
         if ctx.len() < 2 {
             return Ok(Value::Null);
         }
@@ -697,7 +677,7 @@ pub(super) fn register_system_udfs(
         Ok(Value::Blob(out))
     })?;
 
-    conn.create_scalar_function("tsql_decryptbypassphrase", -1, FunctionFlags::SQLITE_UTF8, |ctx| {
+    reg_fn(conn, "tsql_decryptbypassphrase", -1, |ctx| {
         if ctx.len() < 2 {
             return Ok(Value::Null);
         }
@@ -742,11 +722,7 @@ pub(super) fn register_system_udfs(
         }
     })?;
 
-    conn.create_scalar_function(
-        "tsql_collationproperty",
-        2,
-        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
-        |ctx| {
+    reg_det(conn, "tsql_collationproperty", 2, |ctx| {
             let c_raw = ctx.get_raw(0);
             let p_raw = ctx.get_raw(1);
             if matches!(c_raw, ValueRef::Null) || matches!(p_raw, ValueRef::Null) {
@@ -813,11 +789,7 @@ pub(super) fn register_system_udfs(
         },
     )?;
 
-    conn.create_scalar_function(
-        "tsql_typeproperty",
-        2,
-        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
-        |ctx| {
+    reg_det(conn, "tsql_typeproperty", 2, |ctx| {
             let t_raw = ctx.get_raw(0);
             let p_raw = ctx.get_raw(1);
             if matches!(t_raw, ValueRef::Null) || matches!(p_raw, ValueRef::Null) {
@@ -866,16 +838,12 @@ pub(super) fn register_system_udfs(
         },
     )?;
 
-    conn.create_scalar_function(
-        "tsql_assemblyproperty",
-        2,
-        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
-        |_ctx| Ok(Value::Null),
+    reg_det(conn, "tsql_assemblyproperty", 2, |_ctx| Ok(Value::Null),
     )?;
 
     // 9. Exact integer division guard (omits DETERMINISTIC so SQLite doesn't hoist div-by-zero out of CASE/IIF)
     let rt_idiv = Arc::clone(&runtime);
-    conn.create_scalar_function("tsql_idiv", 2, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, move |ctx| {
+    reg_det(conn, "tsql_idiv", 2, move |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
             return Ok(Value::Null);
         }
@@ -896,11 +864,7 @@ pub(super) fn register_system_udfs(
 }
 
 pub(super) fn register_ddm_udf(conn: &Connection) -> rusqlite::Result<()> {
-    conn.create_scalar_function(
-        "tsql_mask_value",
-        3,
-        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
-        |ctx| {
+    reg_det(conn, "tsql_mask_value", 3, |ctx| {
             let v_raw = ctx.get_raw(0);
             if matches!(v_raw, ValueRef::Null) {
                 return Ok(Value::Null);
@@ -983,11 +947,7 @@ pub(super) fn register_ddm_udf(conn: &Connection) -> rusqlite::Result<()> {
 }
 
 pub(super) fn register_variant_udfs(conn: &Connection) -> rusqlite::Result<()> {
-    conn.create_scalar_function(
-        "tsql_variant_pack",
-        2,
-        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
-        |ctx| {
+    reg_det(conn, "tsql_variant_pack", 2, |ctx| {
             let raw = ctx.get_raw(1);
             if matches!(raw, ValueRef::Null) {
                 return Ok(Value::Null);
@@ -1045,11 +1005,7 @@ pub(super) fn register_variant_udfs(conn: &Connection) -> rusqlite::Result<()> {
         },
     )?;
 
-    conn.create_scalar_function(
-        "tsql_variant_property",
-        2,
-        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
-        |ctx| {
+    reg_det(conn, "tsql_variant_property", 2, |ctx| {
             let v_raw = ctx.get_raw(0);
             let prop_raw = ctx.get_raw(1);
             if matches!(v_raw, ValueRef::Null) || matches!(prop_raw, ValueRef::Null) {
@@ -1118,11 +1074,7 @@ pub(super) fn register_variant_udfs(conn: &Connection) -> rusqlite::Result<()> {
         },
     )?;
 
-    conn.create_scalar_function(
-        "tsql_variant_unwrap",
-        1,
-        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
-        |ctx| {
+    reg_det(conn, "tsql_variant_unwrap", 1, |ctx| {
             let v_raw = ctx.get_raw(0);
             match v_raw {
                 ValueRef::Null => Ok(Value::Null),

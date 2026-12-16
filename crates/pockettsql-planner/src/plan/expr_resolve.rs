@@ -1,0 +1,1017 @@
+use super::*;
+
+pub fn expr_is_supported(expr: &Expr) -> bool {
+    match expr {
+        Expr::Null
+        | Expr::Bool(_)
+        | Expr::Int(_)
+        | Expr::Float(_)
+        | Expr::String { .. }
+        | Expr::Binary(_)
+        | Expr::Var(_)
+        | Expr::SysVar(_)
+        | Expr::Ident(_)
+        | Expr::QuotedIdent(_) => true,
+        Expr::CompoundIdent(parts) => parts.len() <= 3,
+        Expr::Unary { expr, .. }
+        | Expr::IsNull { expr, .. }
+        | Expr::Cast { expr, .. } => expr_is_supported(expr),
+        Expr::Convert { style, .. } if style.is_some() => false,
+        Expr::Convert { expr, .. } => expr_is_supported(expr),
+        Expr::BinaryOp { left, right, .. } | Expr::IsDistinctFrom { left, right, .. } => {
+            expr_is_supported(left) && expr_is_supported(right)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => expr_is_supported(expr) && expr_is_supported(low) && expr_is_supported(high),
+        Expr::InList { expr, list, .. } => {
+            expr_is_supported(expr) && list.iter().all(expr_is_supported)
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            expr_is_supported(expr)
+                && expr_is_supported(pattern)
+                && escape.as_deref().is_none_or(expr_is_supported)
+        }
+        Expr::Case {
+            operand,
+            when_clauses,
+            else_clause,
+        } => {
+            operand.as_deref().is_none_or(expr_is_supported)
+                && when_clauses
+                    .iter()
+                    .all(|(w, t)| expr_is_supported(w) && expr_is_supported(t))
+                && else_clause.as_deref().is_none_or(expr_is_supported)
+        }
+        Expr::FunctionCall {
+            name,
+            args,
+            within_group,
+            over,
+            ..
+        } => {
+            if over.is_some() || within_group.is_some() || name.parts.len() > 1 {
+                return false;
+            }
+            let up = name.table_name().to_ascii_uppercase();
+            let supported = matches!(
+                up.as_str(),
+                "COUNT"
+                    | "COUNT_BIG"
+                    | "SUM"
+                    | "AVG"
+                    | "MIN"
+                    | "MAX"
+                    | "COALESCE"
+                    | "ISNULL"
+                    | "NULLIF"
+                    | "IIF"
+                    | "LEN"
+                    | "DATALENGTH"
+                    | "UPPER"
+                    | "LOWER"
+                    | "TRIM"
+                    | "LTRIM"
+                    | "RTRIM"
+                    | "SUBSTRING"
+                    | "LEFT"
+                    | "RIGHT"
+                    | "REPLACE"
+                    | "CHARINDEX"
+                    | "CONCAT"
+                    | "CONCAT_WS"
+                    | "ABS"
+                    | "ROUND"
+                    | "FLOOR"
+                    | "CEILING"
+                    | "SIGN"
+                    | "POWER"
+                    | "SQRT"
+                    | "YEAR"
+                    | "MONTH"
+                    | "DAY"
+            );
+            supported
+                && args.iter().all(|a| match a {
+                    FunctionArg::Star => up == "COUNT" || up == "COUNT_BIG",
+                    FunctionArg::Expr(e) => expr_is_supported(e),
+                })
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn expr_contains_agg(expr: &Expr) -> bool {
+    match expr {
+        Expr::FunctionCall { name, args, .. } => {
+            let up = name.table_name().to_ascii_uppercase();
+            if matches!(
+                up.as_str(),
+                "COUNT" | "COUNT_BIG" | "SUM" | "AVG" | "MIN" | "MAX"
+            ) {
+                return true;
+            }
+            args.iter().any(|a| match a {
+                FunctionArg::Expr(e) => expr_contains_agg(e),
+                FunctionArg::Star => false,
+            })
+        }
+        Expr::Unary { expr, .. }
+        | Expr::IsNull { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::Convert { expr, .. } => expr_contains_agg(expr),
+        Expr::BinaryOp { left, right, .. } | Expr::IsDistinctFrom { left, right, .. } => {
+            expr_contains_agg(left) || expr_contains_agg(right)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => expr_contains_agg(expr) || expr_contains_agg(low) || expr_contains_agg(high),
+        Expr::InList { expr, list, .. } => {
+            expr_contains_agg(expr) || list.iter().any(expr_contains_agg)
+        }
+        Expr::Case {
+            operand,
+            when_clauses,
+            else_clause,
+        } => {
+            operand.as_deref().is_some_and(expr_contains_agg)
+                || when_clauses
+                    .iter()
+                    .any(|(w, t)| expr_contains_agg(w) || expr_contains_agg(t))
+                || else_clause.as_deref().is_some_and(expr_contains_agg)
+        }
+        _ => false,
+    }
+}
+
+/// Checks if a table factor is an eligible plain base table or a flatten-able simple
+/// single-table derived subquery.
+pub(super) struct ExtractedRel {
+    pub(super) table_meta: TableMeta,
+    pub(super) alias: String,
+    pub(super) col_alias_map: HashMap<String, String>,
+    pub(super) derived_where: Option<Expr>,
+}
+
+pub(super) fn extract_rel_from_factor(
+    factor: &TableFactor,
+    conn: &Connection,
+    vars: &dyn SessionVarsView,
+) -> Option<ExtractedRel> {
+    match factor {
+        TableFactor::Table {
+            name,
+            system_time,
+            tablesample,
+            alias,
+            ..
+        } => {
+            if system_time.is_some() || tablesample.is_some() || name.parts.len() > 2 {
+                return None;
+            }
+            let tbl_name = name.table_name();
+            if tbl_name.starts_with('#') || tbl_name.starts_with('@') {
+                return None;
+            }
+            let schema = name.schema_name().unwrap_or("dbo");
+            let meta = match vars.cached_find_table(schema, tbl_name) {
+                Some(opt) => opt?,
+                None => pockettsql_catalog::find_table(conn, schema, tbl_name).ok()??,
+            };
+            let has_rls = match vars.cached_rls_policies(meta.object_id) {
+                Some(v) => !v.is_empty(),
+                None => !pockettsql_catalog::find_active_rls_policies(conn, meta.object_id)
+                    .unwrap_or_default()
+                    .is_empty(),
+            };
+            let has_crypto = match vars.cached_table_crypto_map(meta.object_id) {
+                Some(m) => !m.is_empty(),
+                None => !pockettsql_catalog::tde::load_table_column_crypto_map(conn, 0, meta.object_id)
+                    .unwrap_or_default()
+                    .is_empty(),
+            };
+            if has_rls || has_crypto {
+                return None;
+            }
+            if !vars.has_unmask() && meta.columns.iter().any(|c| c.masking_function.is_some()) {
+                return None;
+            }
+            if meta.columns.iter().any(|c| {
+                matches!(
+                    c.sql_type,
+                    SqlType::Xml | SqlType::HierarchyId | SqlType::Geography | SqlType::Geometry
+                )
+            }) {
+                return None;
+            }
+            Some(ExtractedRel {
+                alias: alias.clone().unwrap_or_else(|| meta.table_name.clone()),
+                table_meta: meta,
+                col_alias_map: HashMap::new(),
+                derived_where: None,
+            })
+        }
+        TableFactor::Derived {
+            query,
+            alias,
+            columns,
+        } => {
+            if !columns.is_empty()
+                || !query.ctes.is_empty()
+                || !query.order_by.is_empty()
+                || query.offset.is_some()
+                || query.fetch.is_some()
+                || query.for_xml.is_some()
+                || query.for_json.is_some()
+            {
+                return None;
+            }
+            let SetExpr::Query(inner_q) = &query.body else {
+                return None;
+            };
+            if inner_q.distinct
+                || inner_q.top.is_some()
+                || !inner_q.group_by.is_empty()
+                || inner_q.group_by_sets.is_some()
+                || inner_q.having.is_some()
+                || !inner_q.window_defs.is_empty()
+                || inner_q.from.len() != 1
+                || !inner_q.from[0].joins.is_empty()
+            {
+                return None;
+            }
+            if let Some(w) = &inner_q.where_clause
+                && !expr_is_supported(w)
+            {
+                return None;
+            }
+            let inner_ext = extract_rel_from_factor(&inner_q.from[0].factor, conn, vars)?;
+            let mut col_alias_map = HashMap::new();
+            for item in &inner_q.projection {
+                match item {
+                    SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {}
+                    SelectItem::Expr { expr, alias: out_a } => {
+                        let (_, orig_col) = extract_col_ref(expr)?;
+                        let target_col = orig_col.to_ascii_lowercase();
+                        let out_name = out_a.as_deref().unwrap_or(&orig_col).to_ascii_lowercase();
+                        col_alias_map.insert(out_name, target_col);
+                    }
+                }
+            }
+            let inner_alias_lower = inner_ext.alias.to_ascii_lowercase();
+            let rewritten_where = inner_q
+                .where_clause
+                .as_ref()
+                .map(|w| qualify_unqualified_or_rebind_alias(w, &inner_alias_lower, alias, &HashMap::new()));
+            Some(ExtractedRel {
+                table_meta: inner_ext.table_meta,
+                alias: alias.clone(),
+                col_alias_map,
+                derived_where: rewritten_where,
+            })
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn qualify_unqualified_or_rebind_alias(
+    expr: &Expr,
+    old_alias_lower: &str,
+    new_alias: &str,
+    col_map: &HashMap<String, String>,
+) -> Expr {
+    match expr {
+        Expr::Ident(col) | Expr::QuotedIdent(col) => {
+            let mapped = col_map
+                .get(&col.to_ascii_lowercase())
+                .cloned()
+                .unwrap_or_else(|| col.clone());
+            Expr::CompoundIdent(vec![new_alias.to_string(), mapped])
+        }
+        Expr::CompoundIdent(parts) if parts.len() == 2 => {
+            let col = &parts[1];
+            let mapped = col_map
+                .get(&col.to_ascii_lowercase())
+                .cloned()
+                .unwrap_or_else(|| col.clone());
+            if parts[0].eq_ignore_ascii_case(old_alias_lower) {
+                Expr::CompoundIdent(vec![new_alias.to_string(), mapped])
+            } else {
+                Expr::CompoundIdent(vec![parts[0].clone(), mapped])
+            }
+        }
+        Expr::Unary { op, expr } => Expr::Unary {
+            op: *op,
+            expr: Box::new(qualify_unqualified_or_rebind_alias(
+                expr,
+                old_alias_lower,
+                new_alias,
+                col_map,
+            )),
+        },
+        Expr::BinaryOp { op, left, right } => Expr::BinaryOp {
+            op: *op,
+            left: Box::new(qualify_unqualified_or_rebind_alias(
+                left,
+                old_alias_lower,
+                new_alias,
+                col_map,
+            )),
+            right: Box::new(qualify_unqualified_or_rebind_alias(
+                right,
+                old_alias_lower,
+                new_alias,
+                col_map,
+            )),
+        },
+        Expr::IsNull { expr, negated } => Expr::IsNull {
+            expr: Box::new(qualify_unqualified_or_rebind_alias(
+                expr,
+                old_alias_lower,
+                new_alias,
+                col_map,
+            )),
+            negated: *negated,
+        },
+        Expr::Between {
+            expr,
+            low,
+            high,
+            negated,
+        } => Expr::Between {
+            expr: Box::new(qualify_unqualified_or_rebind_alias(
+                expr,
+                old_alias_lower,
+                new_alias,
+                col_map,
+            )),
+            low: Box::new(qualify_unqualified_or_rebind_alias(
+                low,
+                old_alias_lower,
+                new_alias,
+                col_map,
+            )),
+            high: Box::new(qualify_unqualified_or_rebind_alias(
+                high,
+                old_alias_lower,
+                new_alias,
+                col_map,
+            )),
+            negated: *negated,
+        },
+        Expr::InList {
+            expr,
+            list,
+            negated,
+        } => Expr::InList {
+            expr: Box::new(qualify_unqualified_or_rebind_alias(
+                expr,
+                old_alias_lower,
+                new_alias,
+                col_map,
+            )),
+            list: list
+                .iter()
+                .map(|x| qualify_unqualified_or_rebind_alias(x, old_alias_lower, new_alias, col_map))
+                .collect(),
+            negated: *negated,
+        },
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+            negated,
+        } => Expr::Like {
+            expr: Box::new(qualify_unqualified_or_rebind_alias(
+                expr,
+                old_alias_lower,
+                new_alias,
+                col_map,
+            )),
+            pattern: Box::new(qualify_unqualified_or_rebind_alias(
+                pattern,
+                old_alias_lower,
+                new_alias,
+                col_map,
+            )),
+            escape: escape.as_ref().map(|e| {
+                Box::new(qualify_unqualified_or_rebind_alias(
+                    e,
+                    old_alias_lower,
+                    new_alias,
+                    col_map,
+                ))
+            }),
+            negated: *negated,
+        },
+        Expr::Cast {
+            expr,
+            sql_type,
+            is_try,
+        } => Expr::Cast {
+            expr: Box::new(qualify_unqualified_or_rebind_alias(
+                expr,
+                old_alias_lower,
+                new_alias,
+                col_map,
+            )),
+            sql_type: sql_type.clone(),
+            is_try: *is_try,
+        },
+        other => other.clone(),
+    }
+}
+
+/// Canonicalizes column references in `expr` to `CompoundIdent([canonical_alias_lower, physical_col_lower])`
+/// and verifies every column reference resolves unambiguously across `rels`.
+pub(super) fn resolve_and_canonicalize_expr(
+    expr: &Expr,
+    rels: &[RelScanSpec],
+    referenced_cols: &mut [HashSet<String>],
+) -> Option<Expr> {
+    match expr {
+        Expr::Null
+        | Expr::Bool(_)
+        | Expr::Int(_)
+        | Expr::Float(_)
+        | Expr::String { .. }
+        | Expr::Binary(_)
+        | Expr::Var(_)
+        | Expr::SysVar(_) => Some(expr.clone()),
+        Expr::Ident(col) | Expr::QuotedIdent(col) => {
+            let col_low = col.to_ascii_lowercase();
+            let mut found: Option<(usize, String)> = None;
+            for (i, r) in rels.iter().enumerate() {
+                let phys_col = r
+                    .col_alias_map
+                    .get(&col_low)
+                    .map(|s| s.as_str())
+                    .unwrap_or(&col_low);
+                if r.table_meta
+                    .columns
+                    .iter()
+                    .any(|c| c.name.eq_ignore_ascii_case(phys_col))
+                {
+                    if found.is_some() {
+                        // Ambiguous unqualified column
+                        return None;
+                    }
+                    found = Some((i, phys_col.to_string()));
+                }
+            }
+            let (idx, phys_col) = found?;
+            referenced_cols[idx].insert(phys_col.clone());
+            Some(Expr::CompoundIdent(vec![
+                rels[idx].alias_lower.clone(),
+                phys_col,
+            ]))
+        }
+        Expr::CompoundIdent(parts) if parts.len() == 2 || parts.len() == 3 => {
+            let alias_part = if parts.len() == 2 {
+                parts[0].to_ascii_lowercase()
+            } else {
+                parts[1].to_ascii_lowercase()
+            };
+            let col_part = parts.last()?.to_ascii_lowercase();
+            let (idx, phys_col) = rels.iter().enumerate().find_map(|(i, r)| {
+                if r.alias_lower == alias_part || r.table_meta.table_name.eq_ignore_ascii_case(&alias_part) {
+                    let phys = r
+                        .col_alias_map
+                        .get(&col_part)
+                        .map(|s| s.as_str())
+                        .unwrap_or(&col_part);
+                    if r.table_meta
+                        .columns
+                        .iter()
+                        .any(|c| c.name.eq_ignore_ascii_case(phys))
+                    {
+                        return Some((i, phys.to_string()));
+                    }
+                }
+                None
+            })?;
+            referenced_cols[idx].insert(phys_col.clone());
+            Some(Expr::CompoundIdent(vec![
+                rels[idx].alias_lower.clone(),
+                phys_col,
+            ]))
+        }
+        Expr::Unary { op, expr } => Some(Expr::Unary {
+            op: *op,
+            expr: Box::new(resolve_and_canonicalize_expr(expr, rels, referenced_cols)?),
+        }),
+        Expr::BinaryOp { op, left, right } => Some(Expr::BinaryOp {
+            op: *op,
+            left: Box::new(resolve_and_canonicalize_expr(left, rels, referenced_cols)?),
+            right: Box::new(resolve_and_canonicalize_expr(right, rels, referenced_cols)?),
+        }),
+        Expr::IsNull { expr, negated } => Some(Expr::IsNull {
+            expr: Box::new(resolve_and_canonicalize_expr(expr, rels, referenced_cols)?),
+            negated: *negated,
+        }),
+        Expr::IsDistinctFrom {
+            left,
+            right,
+            negated,
+        } => Some(Expr::IsDistinctFrom {
+            left: Box::new(resolve_and_canonicalize_expr(left, rels, referenced_cols)?),
+            right: Box::new(resolve_and_canonicalize_expr(right, rels, referenced_cols)?),
+            negated: *negated,
+        }),
+        Expr::Between {
+            expr,
+            low,
+            high,
+            negated,
+        } => Some(Expr::Between {
+            expr: Box::new(resolve_and_canonicalize_expr(expr, rels, referenced_cols)?),
+            low: Box::new(resolve_and_canonicalize_expr(low, rels, referenced_cols)?),
+            high: Box::new(resolve_and_canonicalize_expr(high, rels, referenced_cols)?),
+            negated: *negated,
+        }),
+        Expr::InList {
+            expr,
+            list,
+            negated,
+        } => Some(Expr::InList {
+            expr: Box::new(resolve_and_canonicalize_expr(expr, rels, referenced_cols)?),
+            list: list
+                .iter()
+                .map(|x| resolve_and_canonicalize_expr(x, rels, referenced_cols))
+                .collect::<Option<Vec<_>>>()?,
+            negated: *negated,
+        }),
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+            negated,
+        } => Some(Expr::Like {
+            expr: Box::new(resolve_and_canonicalize_expr(expr, rels, referenced_cols)?),
+            pattern: Box::new(resolve_and_canonicalize_expr(pattern, rels, referenced_cols)?),
+            escape: match escape {
+                Some(e) => Some(Box::new(resolve_and_canonicalize_expr(
+                    e,
+                    rels,
+                    referenced_cols,
+                )?)),
+                None => None,
+            },
+            negated: *negated,
+        }),
+        Expr::Case {
+            operand,
+            when_clauses,
+            else_clause,
+        } => {
+            let op = match operand {
+                Some(o) => Some(Box::new(resolve_and_canonicalize_expr(
+                    o,
+                    rels,
+                    referenced_cols,
+                )?)),
+                None => None,
+            };
+            let mut wc = Vec::with_capacity(when_clauses.len());
+            for (w, t) in when_clauses {
+                wc.push((
+                    resolve_and_canonicalize_expr(w, rels, referenced_cols)?,
+                    resolve_and_canonicalize_expr(t, rels, referenced_cols)?,
+                ));
+            }
+            let el = match else_clause {
+                Some(e) => Some(Box::new(resolve_and_canonicalize_expr(
+                    e,
+                    rels,
+                    referenced_cols,
+                )?)),
+                None => None,
+            };
+            Some(Expr::Case {
+                operand: op,
+                when_clauses: wc,
+                else_clause: el,
+            })
+        }
+        Expr::Cast {
+            expr,
+            sql_type,
+            is_try,
+        } => Some(Expr::Cast {
+            expr: Box::new(resolve_and_canonicalize_expr(expr, rels, referenced_cols)?),
+            sql_type: sql_type.clone(),
+            is_try: *is_try,
+        }),
+        Expr::Convert {
+            sql_type,
+            expr,
+            style,
+            is_try,
+        } => Some(Expr::Convert {
+            sql_type: sql_type.clone(),
+            expr: Box::new(resolve_and_canonicalize_expr(expr, rels, referenced_cols)?),
+            style: match style {
+                Some(s) => Some(Box::new(resolve_and_canonicalize_expr(
+                    s,
+                    rels,
+                    referenced_cols,
+                )?)),
+                None => None,
+            },
+            is_try: *is_try,
+        }),
+        Expr::FunctionCall {
+            name,
+            distinct,
+            args,
+            within_group,
+            over,
+            ignore_nulls,
+        } => {
+            let mut new_args = Vec::with_capacity(args.len());
+            for a in args {
+                match a {
+                    FunctionArg::Star => new_args.push(FunctionArg::Star),
+                    FunctionArg::Expr(e) => new_args.push(FunctionArg::Expr(
+                        resolve_and_canonicalize_expr(e, rels, referenced_cols)?,
+                    )),
+                }
+            }
+            Some(Expr::FunctionCall {
+                name: name.clone(),
+                distinct: *distinct,
+                args: new_args,
+                within_group: within_group.clone(),
+                over: over.clone(),
+                ignore_nulls: *ignore_nulls,
+            })
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn collect_expr_rel_indices(expr: &Expr, rels: &[RelScanSpec], out: &mut HashSet<usize>) {
+    match expr {
+        Expr::CompoundIdent(parts) if parts.len() == 2 => {
+            if let Some(idx) = rels.iter().position(|r| r.alias_lower == parts[0]) {
+                out.insert(idx);
+            }
+        }
+        Expr::Unary { expr, .. }
+        | Expr::IsNull { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::Convert { expr, .. } => collect_expr_rel_indices(expr, rels, out),
+        Expr::BinaryOp { left, right, .. } | Expr::IsDistinctFrom { left, right, .. } => {
+            collect_expr_rel_indices(left, rels, out);
+            collect_expr_rel_indices(right, rels, out);
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            collect_expr_rel_indices(expr, rels, out);
+            collect_expr_rel_indices(low, rels, out);
+            collect_expr_rel_indices(high, rels, out);
+        }
+        Expr::InList { expr, list, .. } => {
+            collect_expr_rel_indices(expr, rels, out);
+            for x in list {
+                collect_expr_rel_indices(x, rels, out);
+            }
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            collect_expr_rel_indices(expr, rels, out);
+            collect_expr_rel_indices(pattern, rels, out);
+            if let Some(e) = escape {
+                collect_expr_rel_indices(e, rels, out);
+            }
+        }
+        Expr::Case {
+            operand,
+            when_clauses,
+            else_clause,
+        } => {
+            if let Some(o) = operand {
+                collect_expr_rel_indices(o, rels, out);
+            }
+            for (w, t) in when_clauses {
+                collect_expr_rel_indices(w, rels, out);
+                collect_expr_rel_indices(t, rels, out);
+            }
+            if let Some(e) = else_clause {
+                collect_expr_rel_indices(e, rels, out);
+            }
+        }
+        Expr::FunctionCall { args, .. } => {
+            for a in args {
+                if let FunctionArg::Expr(e) = a {
+                    collect_expr_rel_indices(e, rels, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(super) fn is_const_literal(expr: &Expr) -> bool {
+    match expr {
+        Expr::Null | Expr::Bool(_) | Expr::Int(_) | Expr::Float(_) | Expr::String { .. } | Expr::Var(_) => true,
+        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::Convert { expr, .. } => {
+            is_const_literal(expr)
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn infer_expr_type(expr: &Expr, rels: &[RelScanSpec]) -> (SqlType, bool) {
+    match expr {
+        Expr::Null => (SqlType::Int, true),
+        Expr::Bool(_) => (SqlType::Bit, false),
+        Expr::Int(s) => {
+            if s.parse::<i32>().is_ok() {
+                (SqlType::Int, false)
+            } else {
+                (SqlType::BigInt, false)
+            }
+        }
+        Expr::Float(_) => (SqlType::Float, false),
+        Expr::String { is_unicode, .. } => (
+            if *is_unicode {
+                SqlType::NVarChar(None)
+            } else {
+                SqlType::VarChar(None)
+            },
+            false,
+        ),
+        Expr::CompoundIdent(parts) if parts.len() == 2 => {
+            if let Some(r) = rels.iter().find(|r| r.alias_lower == parts[0])
+                && let Some(c) = r
+                    .table_meta
+                    .columns
+                    .iter()
+                    .find(|c| c.name.eq_ignore_ascii_case(&parts[1]))
+            {
+                return (c.sql_type.clone(), c.nullable);
+            }
+            (SqlType::NVarChar(None), true)
+        }
+        Expr::Unary { expr, op } => match op {
+            UnaryOp::Not => (SqlType::Bit, true),
+            _ => infer_expr_type(expr, rels),
+        },
+        Expr::BinaryOp { op, left, right } => match op {
+            BinaryOp::Eq
+            | BinaryOp::Neq
+            | BinaryOp::Lt
+            | BinaryOp::Le
+            | BinaryOp::Gt
+            | BinaryOp::Ge
+            | BinaryOp::And
+            | BinaryOp::Or => (SqlType::Bit, true),
+            BinaryOp::Concat => (SqlType::NVarChar(None), true),
+            _ => {
+                let (lt, ln) = infer_expr_type(left, rels);
+                let (rt, rn) = infer_expr_type(right, rels);
+                let nullable = ln || rn || matches!(op, BinaryOp::Div | BinaryOp::Mod);
+                let ty = if matches!(lt, SqlType::Float | SqlType::Real)
+                    || matches!(rt, SqlType::Float | SqlType::Real)
+                {
+                    SqlType::Float
+                } else if lt.is_decimal() || rt.is_decimal() {
+                    if lt.is_decimal() { lt } else { rt }
+                } else if matches!(lt, SqlType::BigInt) || matches!(rt, SqlType::BigInt) {
+                    SqlType::BigInt
+                } else if lt.is_integer() && rt.is_integer() {
+                    SqlType::Int
+                } else {
+                    lt
+                };
+                (ty, nullable)
+            }
+        },
+        Expr::Cast { sql_type, .. } | Expr::Convert { sql_type, .. } => (sql_type.clone(), true),
+        Expr::FunctionCall { name, args, .. } => {
+            let up = name.table_name().to_ascii_uppercase();
+            match up.as_str() {
+                "COUNT" => (SqlType::Int, false),
+                "COUNT_BIG" => (SqlType::BigInt, false),
+                "SUM" | "MIN" | "MAX" => {
+                    if let Some(FunctionArg::Expr(e)) = args.first() {
+                        let (t, _) = infer_expr_type(e, rels);
+                        (t, true)
+                    } else {
+                        (SqlType::Int, true)
+                    }
+                }
+                "AVG" => {
+                    if let Some(FunctionArg::Expr(e)) = args.first() {
+                        let (t, _) = infer_expr_type(e, rels);
+                        if t.is_integer() {
+                            (t, true)
+                        } else if t.is_decimal() {
+                            (
+                                SqlType::Decimal {
+                                    precision: 38,
+                                    scale: 6,
+                                },
+                                true,
+                            )
+                        } else {
+                            (SqlType::Float, true)
+                        }
+                    } else {
+                        (SqlType::Int, true)
+                    }
+                }
+                "LEN" | "DATALENGTH" | "CHARINDEX" | "YEAR" | "MONTH" | "DAY" | "SIGN" => {
+                    (SqlType::Int, true)
+                }
+                "UPPER" | "LOWER" | "TRIM" | "LTRIM" | "RTRIM" | "SUBSTRING" | "LEFT" | "RIGHT"
+                | "REPLACE" | "CONCAT" | "CONCAT_WS" => (SqlType::NVarChar(None), true),
+                "ABS" | "FLOOR" | "CEILING" | "ROUND" => {
+                    if let Some(FunctionArg::Expr(e)) = args.first() {
+                        infer_expr_type(e, rels)
+                    } else {
+                        (SqlType::Float, true)
+                    }
+                }
+                "POWER" | "SQRT" => (SqlType::Float, true),
+                "COALESCE" | "ISNULL" => {
+                    if let Some(FunctionArg::Expr(e)) = args.first() {
+                        infer_expr_type(e, rels)
+                    } else {
+                        (SqlType::NVarChar(None), true)
+                    }
+                }
+                "IIF" => {
+                    if let Some(FunctionArg::Expr(e)) = args.get(1) {
+                        infer_expr_type(e, rels)
+                    } else {
+                        (SqlType::NVarChar(None), true)
+                    }
+                }
+                _ => (SqlType::NVarChar(None), true),
+            }
+        }
+        Expr::Case {
+            when_clauses,
+            else_clause,
+            ..
+        } => {
+            if let Some((_, t)) = when_clauses.first() {
+                infer_expr_type(t, rels)
+            } else if let Some(e) = else_clause {
+                infer_expr_type(e, rels)
+            } else {
+                (SqlType::NVarChar(None), true)
+            }
+        }
+        _ => (SqlType::NVarChar(None), true),
+    }
+}
+
+/// Replaces aggregate calls inside `expr` with `CompoundIdent([agg_key])` / `Ident(agg_key)`
+/// while registering unique `AggSpec` descriptors.
+pub(super) fn rewrite_expr_with_aggs(
+    expr: &Expr,
+    rels: &[RelScanSpec],
+    group_by_exprs: &[Expr],
+    aggs: &mut Vec<AggSpec>,
+) -> Expr {
+    // Direct GROUP BY expression match (e.g., expression in GROUP BY referenced cleanly)
+    if let Some(g_idx) = group_by_exprs.iter().position(|g| g == expr)
+        && !matches!(expr, Expr::CompoundIdent(_))
+    {
+        return Expr::Ident(format!("__gb_{g_idx}"));
+    }
+
+    match expr {
+        Expr::FunctionCall {
+            name,
+            distinct,
+            args,
+            ..
+        } => {
+            let up = name.table_name().to_ascii_uppercase();
+            let kind_opt = match up.as_str() {
+                "COUNT" | "COUNT_BIG" => match args.first() {
+                    Some(FunctionArg::Star) => Some(AggFuncKind::CountStar),
+                    Some(FunctionArg::Expr(e)) if *distinct => {
+                        Some(AggFuncKind::CountDistinct(e.clone()))
+                    }
+                    Some(FunctionArg::Expr(e)) => Some(AggFuncKind::CountExpr(e.clone())),
+                    None => None,
+                },
+                "SUM" => match args.first() {
+                    Some(FunctionArg::Expr(e)) => Some(AggFuncKind::Sum(e.clone())),
+                    _ => None,
+                },
+                "AVG" => match args.first() {
+                    Some(FunctionArg::Expr(e)) => Some(AggFuncKind::Avg(e.clone())),
+                    _ => None,
+                },
+                "MIN" => match args.first() {
+                    Some(FunctionArg::Expr(e)) => Some(AggFuncKind::Min(e.clone())),
+                    _ => None,
+                },
+                "MAX" => match args.first() {
+                    Some(FunctionArg::Expr(e)) => Some(AggFuncKind::Max(e.clone())),
+                    _ => None,
+                },
+                _ => None,
+            };
+
+            if let Some(kind) = kind_opt {
+                let (mut sql_type, nullable) = infer_expr_type(expr, rels);
+                if up == "COUNT_BIG" {
+                    sql_type = SqlType::BigInt;
+                }
+                if let Some(existing) = aggs
+                    .iter()
+                    .find(|a| a.kind == kind && a.sql_type == sql_type)
+                {
+                    return Expr::Ident(existing.key.clone());
+                }
+                let key = format!("__agg_{}", aggs.len());
+                aggs.push(AggSpec {
+                    key: key.clone(),
+                    kind,
+                    sql_type,
+                    nullable,
+                });
+                return Expr::Ident(key);
+            }
+
+            let new_args = args
+                .iter()
+                .map(|a| match a {
+                    FunctionArg::Star => FunctionArg::Star,
+                    FunctionArg::Expr(e) => {
+                        FunctionArg::Expr(rewrite_expr_with_aggs(e, rels, group_by_exprs, aggs))
+                    }
+                })
+                .collect();
+            Expr::FunctionCall {
+                name: name.clone(),
+                distinct: *distinct,
+                args: new_args,
+                within_group: None,
+                over: None,
+                ignore_nulls: false,
+            }
+        }
+        Expr::Unary { op, expr } => Expr::Unary {
+            op: *op,
+            expr: Box::new(rewrite_expr_with_aggs(expr, rels, group_by_exprs, aggs)),
+        },
+        Expr::BinaryOp { op, left, right } => Expr::BinaryOp {
+            op: *op,
+            left: Box::new(rewrite_expr_with_aggs(left, rels, group_by_exprs, aggs)),
+            right: Box::new(rewrite_expr_with_aggs(right, rels, group_by_exprs, aggs)),
+        },
+        Expr::IsNull { expr, negated } => Expr::IsNull {
+            expr: Box::new(rewrite_expr_with_aggs(expr, rels, group_by_exprs, aggs)),
+            negated: *negated,
+        },
+        Expr::Cast {
+            expr,
+            sql_type,
+            is_try,
+        } => Expr::Cast {
+            expr: Box::new(rewrite_expr_with_aggs(expr, rels, group_by_exprs, aggs)),
+            sql_type: sql_type.clone(),
+            is_try: *is_try,
+        },
+        Expr::Case {
+            operand,
+            when_clauses,
+            else_clause,
+        } => Expr::Case {
+            operand: operand
+                .as_ref()
+                .map(|o| Box::new(rewrite_expr_with_aggs(o, rels, group_by_exprs, aggs))),
+            when_clauses: when_clauses
+                .iter()
+                .map(|(w, t)| {
+                    (
+                        rewrite_expr_with_aggs(w, rels, group_by_exprs, aggs),
+                        rewrite_expr_with_aggs(t, rels, group_by_exprs, aggs),
+                    )
+                })
+                .collect(),
+            else_clause: else_clause
+                .as_ref()
+                .map(|e| Box::new(rewrite_expr_with_aggs(e, rels, group_by_exprs, aggs))),
+        },
+        other => other.clone(),
+    }
+}

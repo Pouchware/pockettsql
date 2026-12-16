@@ -496,7 +496,12 @@ pub fn print_report(summary: &SuiteRunSummary) {
         let entry = clusters.entry(key).or_insert_with(|| (0, Vec::new()));
         entry.0 += 1;
         if entry.1.len() < 4 {
-            entry.1.push(format!("{}/{}: {}", r.family, r.name, &r.detail.chars().take(260).collect::<String>()));
+            entry.1.push(format!(
+                "{}/{}: {}",
+                r.family,
+                r.name,
+                r.detail.chars().take(260).collect::<String>()
+            ));
         }
     }
 
@@ -517,7 +522,7 @@ pub fn print_report(summary: &SuiteRunSummary) {
     }
 
     let mut slowest: Vec<&SuiteResult> = summary.results.iter().collect();
-    slowest.sort_by(|a, b| b.elapsed_ms.cmp(&a.elapsed_ms));
+    slowest.sort_by_key(|r| std::cmp::Reverse(r.elapsed_ms));
     println!("\n=== Top 10 Slowest Suites ===");
     for r in slowest.iter().take(10) {
         println!("  {:6} ms | {}/{} ({})", r.elapsed_ms, r.family, r.name, if r.passed { "PASS" } else { "FAIL" });

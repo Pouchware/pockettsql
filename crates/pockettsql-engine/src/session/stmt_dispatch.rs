@@ -413,126 +413,7 @@ impl Session {
                 });
                 Ok(FlowSignal::None)
             }
-            Stmt::AlterDatabase {
-                name,
-                compatibility_level,
-                allow_snapshot_isolation,
-                read_committed_snapshot,
-                change_tracking,
-                change_tracking_retention_minutes,
-                change_tracking_auto_cleanup,
-                encryption,
-            } => {
-                let target_db = if name.eq_ignore_ascii_case("CURRENT") {
-                    self.current_db()
-                } else {
-                    name.clone()
-                };
-                if let Some(lvl) = compatibility_level {
-                    self.instance.set_database_compat_level(&target_db, *lvl)?;
-                    if target_db.eq_ignore_ascii_case(&self.current_db()) {
-                        self.runtime.write().compat_level = *lvl;
-                    }
-                    let _ = self.instance.sync_connection_db_cache(&self.conn);
-                }
-                if allow_snapshot_isolation.is_some() || read_committed_snapshot.is_some() {
-                    self.instance.set_database_snapshot_options(
-                        &target_db,
-                        *allow_snapshot_isolation,
-                        *read_committed_snapshot,
-                    )?;
-                }
-                if let Some(ct_enabled) = change_tracking {
-                    if target_db.eq_ignore_ascii_case(&self.current_db()) {
-                        pockettsql_catalog::set_database_change_tracking_options(
-                            &self.conn,
-                            *ct_enabled,
-                            *change_tracking_retention_minutes,
-                            *change_tracking_auto_cleanup,
-                        )?;
-                    } else {
-                        let helper_rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(
-                            target_db.as_str(),
-                            &self.runtime.read().login_name,
-                        )));
-                        let (_, target_conn) = self
-                            .instance
-                            .open_database_connection(&target_db, helper_rt)?;
-                        pockettsql_catalog::set_database_change_tracking_options(
-                            &target_conn,
-                            *ct_enabled,
-                            *change_tracking_retention_minutes,
-                            *change_tracking_auto_cleanup,
-                        )?;
-                    }
-                }
-                if let Some(enc_on) = encryption {
-                    let is_curr = target_db.eq_ignore_ascii_case(&self.current_db());
-                    let master_conn = if target_db.eq_ignore_ascii_case("master") {
-                        None
-                    } else {
-                        let helper_rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(
-                            "master",
-                            &self.runtime.read().login_name,
-                        )));
-                        self.instance
-                            .open_database_connection("master", helper_rt)
-                            .ok()
-                            .map(|(_, c)| c)
-                    };
-                    if is_curr {
-                        pockettsql_catalog::tde::set_database_encryption(
-                            &self.conn,
-                            master_conn.as_ref(),
-                            &target_db,
-                            *enc_on,
-                        )?;
-                        drop(master_conn);
-                        // Detach current handle from target_db before live page-level encryption transform.
-                        let helper_rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(
-                            "master",
-                            &self.runtime.read().login_name,
-                        )));
-                        let (_, tmp_master) = self
-                            .instance
-                            .open_database_connection("master", helper_rt)?;
-                        self.fast_stmts.clear();
-                        self.conn = tmp_master;
-                        self.instance
-                            .set_live_database_encryption(&target_db, *enc_on)?;
-                        let (_, reopened) = self
-                            .instance
-                            .open_database_connection(&target_db, Arc::clone(&self.runtime))?;
-                        self.fast_stmts.clear();
-                        self.conn = reopened;
-                        self.attach_scalar_udf_hook();
-                    } else {
-                        {
-                            let helper_rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(
-                                target_db.as_str(),
-                                &self.runtime.read().login_name,
-                            )));
-                            let (_, target_conn) = self
-                                .instance
-                                .open_database_connection(&target_db, helper_rt)?;
-                            pockettsql_catalog::tde::set_database_encryption(
-                                &target_conn,
-                                master_conn.as_ref(),
-                                &target_db,
-                                *enc_on,
-                            )?;
-                        }
-                        drop(master_conn);
-                        self.instance
-                            .set_live_database_encryption(&target_db, *enc_on)?;
-                    }
-                }
-                outputs.push(ExecOutput::RowCount {
-                    count: 0,
-                    is_select: false,
-                });
-                Ok(FlowSignal::None)
-            }
+            Stmt::AlterDatabase { .. } => self.exec_alter_database_stmt(stmt, outputs),
             Stmt::CreateMasterKey { password } => {
                 pockettsql_catalog::tde::create_master_key(&self.conn, password)?;
                 Ok(FlowSignal::None)
@@ -1011,704 +892,10 @@ impl Session {
                 });
                 Ok(FlowSignal::None)
             }
-            Stmt::ToggleTrigger {
-                enable,
-                triggers,
-                scope,
-            } => {
-                let disabled = !*enable;
-                match scope {
-                    TriggerScope::Table(tbl) => {
-                        let tm = self.resolve_user_table(tbl)?;
-                        if let Some(list) = triggers {
-                            for t in list {
-                                let sch = t.schema_name().unwrap_or(&tm.schema_name);
-                                let cnt = set_trigger_disabled(
-                                    &self.conn,
-                                    sch,
-                                    Some(t.table_name()),
-                                    Some(tm.object_id),
-                                    1,
-                                    disabled,
-                                )?;
-                                if cnt == 0 {
-                                    return Err(SqlError::new(
-                                        4920,
-                                        16,
-                                        1,
-                                        format!(
-                                            "Cannot alter trigger '{}' on table '{}' because it does not exist or you do not have permission.",
-                                            t.display(),
-                                            tbl.display()
-                                        ),
-                                    ));
-                                }
-                            }
-                        } else {
-                            let _ = set_trigger_disabled(
-                                &self.conn,
-                                &tm.schema_name,
-                                None,
-                                Some(tm.object_id),
-                                1,
-                                disabled,
-                            )?;
-                        }
-                    }
-                    TriggerScope::Database => {
-                        if let Some(list) = triggers {
-                            for t in list {
-                                let sch = t.schema_name().unwrap_or("dbo");
-                                let cnt = set_trigger_disabled(
-                                    &self.conn,
-                                    sch,
-                                    Some(t.table_name()),
-                                    None,
-                                    0,
-                                    disabled,
-                                )?;
-                                if cnt == 0 {
-                                    return Err(SqlError::new(
-                                        15151,
-                                        16,
-                                        1,
-                                        format!(
-                                            "Cannot find the object '{}' because it does not exist or you do not have permission.",
-                                            t.display()
-                                        ),
-                                    ));
-                                }
-                            }
-                        } else {
-                            let _ =
-                                set_trigger_disabled(&self.conn, "dbo", None, None, 0, disabled)?;
-                        }
-                    }
-                    TriggerScope::AllServer => {
-                        let cur_db = self.current_db();
-                        if cur_db.eq_ignore_ascii_case("master") {
-                            if let Some(list) = triggers {
-                                for t in list {
-                                    let cnt = set_trigger_disabled(
-                                        &self.conn,
-                                        "dbo",
-                                        Some(t.table_name()),
-                                        None,
-                                        100,
-                                        disabled,
-                                    )?;
-                                    if cnt == 0 {
-                                        return Err(SqlError::new(
-                                            15151,
-                                            16,
-                                            1,
-                                            format!(
-                                                "Cannot find the object '{}' because it does not exist or you do not have permission.",
-                                                t.display()
-                                            ),
-                                        ));
-                                    }
-                                }
-                            } else {
-                                let _ = set_trigger_disabled(
-                                    &self.conn, "dbo", None, None, 100, disabled,
-                                )?;
-                            }
-                        } else {
-                            let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(
-                                "master",
-                                &self.runtime.read().login_name,
-                            )));
-                            let (_, mconn) =
-                                self.instance.open_database_connection("master", rt)?;
-                            if let Some(list) = triggers {
-                                for t in list {
-                                    let cnt = set_trigger_disabled(
-                                        &mconn,
-                                        "dbo",
-                                        Some(t.table_name()),
-                                        None,
-                                        100,
-                                        disabled,
-                                    )?;
-                                    if cnt == 0 {
-                                        return Err(SqlError::new(
-                                            15151,
-                                            16,
-                                            1,
-                                            format!(
-                                                "Cannot find the object '{}' because it does not exist or you do not have permission.",
-                                                t.display()
-                                            ),
-                                        ));
-                                    }
-                                }
-                            } else {
-                                let _ = set_trigger_disabled(
-                                    &mconn, "dbo", None, None, 100, disabled,
-                                )?;
-                            }
-                        }
-                    }
-                }
-                outputs.push(ExecOutput::RowCount {
-                    count: 0,
-                    is_select: false,
-                });
-                Ok(FlowSignal::None)
-            }
-            Stmt::CreateSequence {
-                name,
-                start_with,
-                increment_by,
-                min_value,
-                max_value,
-                cycle,
-                cache,
-            } => {
-                if *increment_by == 0 {
-                    return Err(SqlError::new(
-                        11700,
-                        16,
-                        1,
-                        format!(
-                            "The increment value for sequence object '{}' cannot be zero.",
-                            name.table_name()
-                        ),
-                    ));
-                }
-                if cache.is_some_and(|c| c <= 0) {
-                    return Err(SqlError::new(
-                        11706,
-                        16,
-                        1,
-                        format!(
-                            "The cache size for sequence object '{}' must be greater than 0.",
-                            name.table_name()
-                        ),
-                    ));
-                }
-                let schema = name.schema_name().unwrap_or("dbo");
-                let min_v = min_value.unwrap_or(i64::MIN);
-                let max_v = max_value.unwrap_or(i64::MAX);
-                if min_v >= max_v {
-                    return Err(SqlError::new(
-                        11701,
-                        16,
-                        1,
-                        format!(
-                            "The minimum value for sequence object '{}' must be less than its maximum value.",
-                            name.table_name()
-                        ),
-                    ));
-                }
-                let range = (max_v as i128 - min_v as i128) as u128;
-                if (*increment_by as i128).unsigned_abs() > range {
-                    return Err(SqlError::new(
-                        11701,
-                        16,
-                        1,
-                        "The absolute value of the increment must be less than or equal to the difference between the minimum and maximum value of the sequence object.",
-                    ));
-                }
-                let start = match start_with {
-                    Some(s) => *s,
-                    None => {
-                        if *increment_by > 0 {
-                            min_value.unwrap_or_else(|| if 1 <= max_v { 1 } else { min_v })
-                        } else {
-                            max_value.unwrap_or_else(|| if -1 >= min_v { -1 } else { max_v })
-                        }
-                    }
-                };
-                if start < min_v || start > max_v {
-                    return Err(SqlError::new(
-                        11703,
-                        16,
-                        1,
-                        format!(
-                            "The start value for sequence object '{}' must be between the minimum and maximum value of the sequence object.",
-                            name.table_name()
-                        ),
-                    ));
-                }
-                let state = SequenceState {
-                    current: start,
-                    increment: *increment_by,
-                    min_val: min_v,
-                    max_val: max_v,
-                    cycle: *cycle,
-                    started: false,
-                };
-                let db = self.current_db();
-                self.instance
-                    .create_sequence(&db, &self.conn, schema, name.table_name(), state)?;
-                outputs.push(ExecOutput::RowCount {
-                    count: 0,
-                    is_select: false,
-                });
-                Ok(FlowSignal::None)
-            }
-            Stmt::DropSequence { name, if_exists } => {
-                let schema = name.schema_name().unwrap_or("dbo");
-                let db = self.current_db();
-                self.instance.drop_sequence(
-                    &db,
-                    &self.conn,
-                    schema,
-                    name.table_name(),
-                    *if_exists,
-                )?;
-                outputs.push(ExecOutput::RowCount {
-                    count: 0,
-                    is_select: false,
-                });
-                Ok(FlowSignal::None)
-            }
-            Stmt::AlterSequence {
-                name,
-                restart_with,
-                increment_by,
-                min_value,
-                max_value,
-                cycle,
-            } => {
-                let schema = name.schema_name().unwrap_or("dbo");
-                let seq_name = name.table_name();
-                let row: Option<(i64, i64, i64, i64, i64, i64, i64)> = self
-                    .conn
-                    .query_row(
-                        r#"
-                        SELECT sq.object_id, sq.current_value, sq.increment_by, sq.min_value, sq.max_value, sq.is_cycling, sq.has_started
-                        FROM __sys_sequences sq
-                        JOIN __sys_schemas s ON s.schema_id = sq.schema_id
-                        WHERE s.name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS
-                          AND sq.name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS
-                        LIMIT 1
-                        "#,
-                        params![schema, seq_name],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
-                    )
-                    .optional()
-                    .map_err(|e| self.map_sqlite_err(e))?;
-                let Some((oid, mut cur_v, mut inc_v, mut min_v, mut max_v, is_cyc, has_started)) = row else {
-                    return Err(SqlError::invalid_object(&name.display()));
-                };
-                let mut started_b = has_started != 0;
-                let mut cycle_b = is_cyc != 0;
-                if let Some(inc) = increment_by {
-                    if *inc == 0 {
-                        return Err(SqlError::new(
-                            11700,
-                            16,
-                            1,
-                            format!(
-                                "The increment value for sequence object '{}' cannot be zero.",
-                                name.table_name()
-                            ),
-                        ));
-                    }
-                    inc_v = *inc;
-                }
-                if let Some(min_opt) = min_value {
-                    min_v = min_opt.unwrap_or(i64::MIN);
-                }
-                if let Some(max_opt) = max_value {
-                    max_v = max_opt.unwrap_or(i64::MAX);
-                }
-                if min_v >= max_v {
-                    return Err(SqlError::new(
-                        11701,
-                        16,
-                        1,
-                        format!(
-                            "The minimum value for sequence object '{}' must be less than its maximum value.",
-                            name.table_name()
-                        ),
-                    ));
-                }
-                let range = (max_v as i128 - min_v as i128) as u128;
-                if (inc_v as i128).unsigned_abs() > range {
-                    return Err(SqlError::new(
-                        11701,
-                        16,
-                        1,
-                        "The absolute value of the increment must be less than or equal to the difference between the minimum and maximum value of the sequence object.",
-                    ));
-                }
-                if let Some(c) = cycle {
-                    cycle_b = *c;
-                }
-                if let Some(rw_opt) = restart_with {
-                    cur_v = rw_opt.unwrap_or(min_v);
-                    started_b = false;
-                }
-                self.conn
-                    .execute(
-                        "UPDATE __sys_sequences SET current_value = ?1, increment_by = ?2, min_value = ?3, max_value = ?4, is_cycling = ?5, has_started = ?6 WHERE object_id = ?7",
-                        params![cur_v, inc_v, min_v, max_v, i32::from(cycle_b), i32::from(started_b), oid],
-                    )
-                    .map_err(|e| self.map_sqlite_err(e))?;
-                let db = self.current_db();
-                self.instance.update_sequence_cache(
-                    &db,
-                    schema,
-                    seq_name,
-                    Some(SequenceState {
-                        current: cur_v,
-                        increment: inc_v,
-                        min_val: min_v,
-                        max_val: max_v,
-                        cycle: cycle_b,
-                        started: started_b,
-                    }),
-                );
-                outputs.push(ExecOutput::RowCount {
-                    count: 0,
-                    is_select: false,
-                });
-                Ok(FlowSignal::None)
-            }
-            Stmt::AlterSchemaTransfer {
-                target_schema,
-                object,
-            } => {
-                let target_sid: Option<i64> = self
-                    .conn
-                    .query_row(
-                        "SELECT schema_id FROM __sys_schemas WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1",
-                        params![target_schema],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(|e| self.map_sqlite_err(e))?;
-                let Some(target_sid) = target_sid else {
-                    return Err(SqlError::new(
-                        15151,
-                        16,
-                        1,
-                        format!(
-                            "Cannot find the object '{target_schema}', because it does not exist or you do not have permission."
-                        ),
-                    ));
-                };
-                let src_schema = object.schema_name().unwrap_or("dbo");
-                let obj_name = object.table_name();
-                if let Some(tm) = find_table(&self.conn, src_schema, obj_name)? {
-                    if !src_schema.eq_ignore_ascii_case(target_schema)
-                        && find_table(&self.conn, target_schema, obj_name)?.is_some()
-                    {
-                        return Err(SqlError::object_already_exists(&format!(
-                            "{target_schema}.{obj_name}"
-                        )));
-                    }
-                    self.conn
-                        .execute(
-                            "UPDATE __sys_tables SET schema_id = ?1 WHERE object_id = ?2",
-                            params![target_sid, tm.object_id],
-                        )
-                        .map_err(|e| self.map_sqlite_err(e))?;
-                } else if let Some(mm) = find_module(&self.conn, src_schema, obj_name, None)? {
-                    if !src_schema.eq_ignore_ascii_case(target_schema)
-                        && find_module(&self.conn, target_schema, obj_name, None)?.is_some()
-                    {
-                        return Err(SqlError::object_already_exists(&format!(
-                            "{target_schema}.{obj_name}"
-                        )));
-                    }
-                    self.conn
-                        .execute(
-                            "UPDATE __sys_modules SET schema_id = ?1 WHERE object_id = ?2",
-                            params![target_sid, mm.object_id],
-                        )
-                        .map_err(|e| self.map_sqlite_err(e))?;
-                } else {
-                    let seq_row: Option<(i64, i64, i64, i64, i64, i64, i64)> = self
-                        .conn
-                        .query_row(
-                            r#"
-                            SELECT sq.object_id, sq.current_value, sq.increment_by, sq.min_value, sq.max_value, sq.is_cycling, sq.has_started
-                            FROM __sys_sequences sq
-                            JOIN __sys_schemas s ON s.schema_id = sq.schema_id
-                            WHERE s.name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS
-                              AND sq.name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS
-                            LIMIT 1
-                            "#,
-                            params![src_schema, obj_name],
-                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
-                        )
-                        .optional()
-                        .map_err(|e| self.map_sqlite_err(e))?;
-                    let Some((oid, cur_v, inc_v, min_v, max_v, is_cyc, has_st)) = seq_row else {
-                        return Err(SqlError::invalid_object(&object.display()));
-                    };
-                    self.conn
-                        .execute(
-                            "UPDATE __sys_sequences SET schema_id = ?1 WHERE object_id = ?2",
-                            params![target_sid, oid],
-                        )
-                        .map_err(|e| self.map_sqlite_err(e))?;
-                    let db = self.current_db();
-                    self.instance
-                        .update_sequence_cache(&db, src_schema, obj_name, None);
-                    self.instance.update_sequence_cache(
-                        &db,
-                        target_schema,
-                        obj_name,
-                        Some(SequenceState {
-                            current: cur_v,
-                            increment: inc_v,
-                            min_val: min_v,
-                            max_val: max_v,
-                            cycle: is_cyc != 0,
-                            started: has_st != 0,
-                        }),
-                    );
-                }
-                outputs.push(ExecOutput::RowCount {
-                    count: 0,
-                    is_select: false,
-                });
-                Ok(FlowSignal::None)
-            }
-            Stmt::DeclareCursor {
-                name,
-                is_global,
-                scrollable,
-                query,
-            } => {
-                let state = CursorState {
-                    query: query.clone(),
-                    columns: Vec::new(),
-                    rows: Vec::new(),
-                    pos: -1,
-                    is_open: false,
-                    scrollable: *scrollable,
-                };
-                if *is_global {
-                    self.global_cursors.insert(name.to_ascii_lowercase(), state);
-                } else {
-                    self.cursors.insert(name.to_ascii_lowercase(), state);
-                }
-                self.sync_cursor_status();
-                Ok(FlowSignal::None)
-            }
-            Stmt::DeclareCursorVar(var) => {
-                self.cursor_vars.insert(var.to_ascii_lowercase(), None);
-                self.sync_cursor_status();
-                Ok(FlowSignal::None)
-            }
-            Stmt::SetCursorVar {
-                var,
-                scrollable,
-                query,
-                ..
-            } => {
-                let key = var.to_ascii_lowercase();
-                if !self.cursor_vars.contains_key(&key) {
-                    return Err(SqlError::undeclared_variable(&format!("@{var}")));
-                }
-                self.cursor_vars.insert(
-                    key,
-                    Some(CursorState {
-                        query: query.clone(),
-                        columns: Vec::new(),
-                        rows: Vec::new(),
-                        pos: -1,
-                        is_open: false,
-                        scrollable: *scrollable,
-                    }),
-                );
-                self.sync_cursor_status();
-                Ok(FlowSignal::None)
-            }
-            Stmt::OpenCursor {
-                name,
-                is_global,
-                is_var,
-            } => {
-                let key = name.to_ascii_lowercase();
-                let query = if *is_var {
-                    self.cursor_vars
-                        .get(&key)
-                        .ok_or_else(|| SqlError::undeclared_variable(&format!("@{name}")))?
-                        .as_ref()
-                        .map(|c| c.query.clone())
-                        .ok_or_else(|| {
-                            SqlError::new(16950, 16, 2, format!("The variable '@{name}' does not currently have a cursor allocated to it."))
-                        })?
-                } else if *is_global {
-                    self.global_cursors
-                        .get(&key)
-                        .map(|c| c.query.clone())
-                        .ok_or_else(|| SqlError::internal(format!("Cursor '{name}' does not exist.")))?
-                } else {
-                    self.cursors
-                        .get(&key)
-                        .or_else(|| self.global_cursors.get(&key))
-                        .map(|c| c.query.clone())
-                        .ok_or_else(|| SqlError::internal(format!("Cursor '{name}' does not exist.")))?
-                };
-                let (sel_rewritten, mstvf_temps) = self.materialize_mstvfs_in_select(&query)?;
-                let eff_query = sel_rewritten.as_ref().unwrap_or(&query);
-                let bound = bind_select(eff_query, &self.conn, self);
-                let rs_res = bound.and_then(|b| self.run_bound_query(&b));
-                self.drop_mstvf_temps(&mstvf_temps);
-                let rs = rs_res?;
-                let row_cnt = rs.rows.len() as i32;
-                let target_opt = if *is_var {
-                    self.cursor_vars.get_mut(&key).and_then(|o| o.as_mut())
-                } else if *is_global {
-                    self.global_cursors.get_mut(&key)
-                } else if self.cursors.contains_key(&key) {
-                    self.cursors.get_mut(&key)
-                } else {
-                    self.global_cursors.get_mut(&key)
-                };
-                if let Some(c) = target_opt {
-                    c.columns = rs.columns;
-                    c.rows = rs.rows;
-                    c.pos = -1;
-                    c.is_open = true;
-                }
-                self.last_cursor_rows = row_cnt;
-                self.runtime.write().cursor_rows = row_cnt as i64;
-                self.sync_cursor_status();
-                Ok(FlowSignal::None)
-            }
-            Stmt::FetchCursor {
-                orientation,
-                name,
-                is_global,
-                is_var,
-                into_vars,
-            } => {
-                let offset_val: Option<isize> = match orientation {
-                    FetchOrientation::Absolute(e) | FetchOrientation::Relative(e) => {
-                        Some(self.eval_expr_typed(e, Some(&SqlType::BigInt))?.as_i64()?.unwrap_or(0) as isize)
-                    }
-                    _ => None,
-                };
-                let key = name.to_ascii_lowercase();
-                let (row_opt, cols_meta) = {
-                    let c_opt = if *is_var {
-                        self.cursor_vars
-                            .get_mut(&key)
-                            .ok_or_else(|| SqlError::undeclared_variable(&format!("@{name}")))?
-                            .as_mut()
-                    } else if *is_global {
-                        self.global_cursors.get_mut(&key)
-                    } else if self.cursors.contains_key(&key) {
-                        self.cursors.get_mut(&key)
-                    } else {
-                        self.global_cursors.get_mut(&key)
-                    };
-                    let Some(c) = c_opt else {
-                        return Err(SqlError::internal(format!("Cursor '{name}' does not exist.")));
-                    };
-                    if !c.is_open {
-                        return Err(SqlError::internal(format!("Cursor '{name}' is not open.")));
-                    }
-                    if !c.scrollable && !matches!(orientation, FetchOrientation::Next) {
-                        return Err(SqlError::new(
-                            16911,
-                            16,
-                            1,
-                            "fetch: The fetch type cannot be used with forward only cursors.",
-                        ));
-                    }
-                    let len = c.rows.len() as isize;
-                    match orientation {
-                        FetchOrientation::Next => c.pos += 1,
-                        FetchOrientation::Prior => c.pos -= 1,
-                        FetchOrientation::First => c.pos = 0,
-                        FetchOrientation::Last => c.pos = len - 1,
-                        FetchOrientation::Absolute(_) => {
-                            let n = offset_val.unwrap_or(0);
-                            c.pos = if n > 0 {
-                                n - 1
-                            } else if n < 0 {
-                                len + n
-                            } else {
-                                -1
-                            };
-                        }
-                        FetchOrientation::Relative(_) => {
-                            c.pos += offset_val.unwrap_or(0);
-                        }
-                    }
-                    if len == 0 || c.pos < 0 || c.pos >= len {
-                        c.pos = if c.pos < 0 { -1 } else { len };
-                        (None, c.columns.clone())
-                    } else {
-                        (Some(c.rows[c.pos as usize].clone()), c.columns.clone())
-                    }
-                };
-                if let Some(row) = row_opt {
-                    if into_vars.is_empty() {
-                        outputs.push(ExecOutput::ResultSet(ResultSet {
-                            columns: cols_meta,
-                            rows: vec![row],
-                        }));
-                    } else {
-                        for (var_name, val) in into_vars.iter().zip(row.into_iter()) {
-                            let vkey = var_name.to_ascii_lowercase();
-                            if let Some((ty, _)) = self.vars.get(&vkey).cloned() {
-                                let coerced = coerce_value(val, &ty)?;
-                                self.vars.insert(vkey, (ty, coerced));
-                            }
-                        }
-                    }
-                    self.fetch_status = 0;
-                } else {
-                    self.fetch_status = -1;
-                }
-                Ok(FlowSignal::None)
-            }
-            Stmt::CloseCursor {
-                name,
-                is_global,
-                is_var,
-            } => {
-                let key = name.to_ascii_lowercase();
-                let target_opt = if *is_var {
-                    self.cursor_vars.get_mut(&key).and_then(|o| o.as_mut())
-                } else if *is_global {
-                    self.global_cursors.get_mut(&key)
-                } else if self.cursors.contains_key(&key) {
-                    self.cursors.get_mut(&key)
-                } else {
-                    self.global_cursors.get_mut(&key)
-                };
-                if let Some(c) = target_opt {
-                    c.is_open = false;
-                    c.rows.clear();
-                    c.pos = -1;
-                }
-                self.last_cursor_rows = 0;
-                self.runtime.write().cursor_rows = 0;
-                self.sync_cursor_status();
-                Ok(FlowSignal::None)
-            }
-            Stmt::DeallocateCursor {
-                name,
-                is_global,
-                is_var,
-            } => {
-                let key = name.to_ascii_lowercase();
-                if *is_var {
-                    if let Some(slot) = self.cursor_vars.get_mut(&key) {
-                        *slot = None;
-                    }
-                } else if *is_global || self.cursors.remove(&key).is_none() {
-                    self.global_cursors.remove(&key);
-                }
-                self.last_cursor_rows = 0;
-                self.runtime.write().cursor_rows = 0;
-                self.sync_cursor_status();
-                Ok(FlowSignal::None)
-            }
-
+            Stmt::ToggleTrigger { .. } => self.exec_toggle_trigger_stmt(stmt, outputs),
+            Stmt::CreateSequence { .. } | Stmt::DropSequence { .. } | Stmt::AlterSequence { .. } => self.exec_sequence_stmt(stmt, outputs),
+            Stmt::AlterSchemaTransfer { .. } => self.exec_alter_schema_transfer_stmt(stmt, outputs),
+            Stmt::DeclareCursor { .. } | Stmt::DeclareCursorVar(..) | Stmt::SetCursorVar { .. } | Stmt::OpenCursor { .. } | Stmt::FetchCursor { .. } | Stmt::CloseCursor { .. } | Stmt::DeallocateCursor { .. } => self.exec_cursor_stmt(stmt, outputs),
             _ => self.exec_stmt_secondary(stmt, outputs),
         }
     }
@@ -2075,6 +1262,855 @@ impl Session {
             is_select: false,
         });
         Ok(FlowSignal::None)
+    }
+
+
+    fn exec_alter_database_stmt(&mut self, stmt: &Stmt, outputs: &mut Vec<ExecOutput>) -> Result<FlowSignal, SqlError> {
+        match stmt {
+            Stmt::AlterDatabase {
+                name,
+                compatibility_level,
+                allow_snapshot_isolation,
+                read_committed_snapshot,
+                change_tracking,
+                change_tracking_retention_minutes,
+                change_tracking_auto_cleanup,
+                encryption,
+            } => {
+                let target_db = if name.eq_ignore_ascii_case("CURRENT") {
+                    self.current_db()
+                } else {
+                    name.clone()
+                };
+                if let Some(lvl) = compatibility_level {
+                    self.instance.set_database_compat_level(&target_db, *lvl)?;
+                    if target_db.eq_ignore_ascii_case(&self.current_db()) {
+                        self.runtime.write().compat_level = *lvl;
+                    }
+                    let _ = self.instance.sync_connection_db_cache(&self.conn);
+                }
+                if allow_snapshot_isolation.is_some() || read_committed_snapshot.is_some() {
+                    self.instance.set_database_snapshot_options(
+                        &target_db,
+                        *allow_snapshot_isolation,
+                        *read_committed_snapshot,
+                    )?;
+                }
+                if let Some(ct_enabled) = change_tracking {
+                    if target_db.eq_ignore_ascii_case(&self.current_db()) {
+                        pockettsql_catalog::set_database_change_tracking_options(
+                            &self.conn,
+                            *ct_enabled,
+                            *change_tracking_retention_minutes,
+                            *change_tracking_auto_cleanup,
+                        )?;
+                    } else {
+                        let helper_rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(
+                            target_db.as_str(),
+                            &self.runtime.read().login_name,
+                        )));
+                        let (_, target_conn) = self
+                            .instance
+                            .open_database_connection(&target_db, helper_rt)?;
+                        pockettsql_catalog::set_database_change_tracking_options(
+                            &target_conn,
+                            *ct_enabled,
+                            *change_tracking_retention_minutes,
+                            *change_tracking_auto_cleanup,
+                        )?;
+                    }
+                }
+                if let Some(enc_on) = encryption {
+                    let is_curr = target_db.eq_ignore_ascii_case(&self.current_db());
+                    let master_conn = if target_db.eq_ignore_ascii_case("master") {
+                        None
+                    } else {
+                        let helper_rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(
+                            "master",
+                            &self.runtime.read().login_name,
+                        )));
+                        self.instance
+                            .open_database_connection("master", helper_rt)
+                            .ok()
+                            .map(|(_, c)| c)
+                    };
+                    if is_curr {
+                        pockettsql_catalog::tde::set_database_encryption(
+                            &self.conn,
+                            master_conn.as_ref(),
+                            &target_db,
+                            *enc_on,
+                        )?;
+                        drop(master_conn);
+                        // Detach current handle from target_db before live page-level encryption transform.
+                        let helper_rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(
+                            "master",
+                            &self.runtime.read().login_name,
+                        )));
+                        let (_, tmp_master) = self
+                            .instance
+                            .open_database_connection("master", helper_rt)?;
+                        self.fast_stmts.clear();
+                        self.conn = tmp_master;
+                        self.instance
+                            .set_live_database_encryption(&target_db, *enc_on)?;
+                        let (_, reopened) = self
+                            .instance
+                            .open_database_connection(&target_db, Arc::clone(&self.runtime))?;
+                        self.fast_stmts.clear();
+                        self.conn = reopened;
+                        self.attach_scalar_udf_hook();
+                    } else {
+                        {
+                            let helper_rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(
+                                target_db.as_str(),
+                                &self.runtime.read().login_name,
+                            )));
+                            let (_, target_conn) = self
+                                .instance
+                                .open_database_connection(&target_db, helper_rt)?;
+                            pockettsql_catalog::tde::set_database_encryption(
+                                &target_conn,
+                                master_conn.as_ref(),
+                                &target_db,
+                                *enc_on,
+                            )?;
+                        }
+                        drop(master_conn);
+                        self.instance
+                            .set_live_database_encryption(&target_db, *enc_on)?;
+                    }
+                }
+                outputs.push(ExecOutput::RowCount {
+                    count: 0,
+                    is_select: false,
+                });
+                Ok(FlowSignal::None)
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn exec_toggle_trigger_stmt(&mut self, stmt: &Stmt, outputs: &mut Vec<ExecOutput>) -> Result<FlowSignal, SqlError> {
+        match stmt {
+            Stmt::ToggleTrigger {
+                enable,
+                triggers,
+                scope,
+            } => {
+                let disabled = !*enable;
+                match scope {
+                    TriggerScope::Table(tbl) => {
+                        let tm = self.resolve_user_table(tbl)?;
+                        if let Some(list) = triggers {
+                            for t in list {
+                                let sch = t.schema_name().unwrap_or(&tm.schema_name);
+                                let cnt = set_trigger_disabled(
+                                    &self.conn,
+                                    sch,
+                                    Some(t.table_name()),
+                                    Some(tm.object_id),
+                                    1,
+                                    disabled,
+                                )?;
+                                if cnt == 0 {
+                                    return Err(SqlError::new(
+                                        4920,
+                                        16,
+                                        1,
+                                        format!(
+                                            "Cannot alter trigger '{}' on table '{}' because it does not exist or you do not have permission.",
+                                            t.display(),
+                                            tbl.display()
+                                        ),
+                                    ));
+                                }
+                            }
+                        } else {
+                            let _ = set_trigger_disabled(
+                                &self.conn,
+                                &tm.schema_name,
+                                None,
+                                Some(tm.object_id),
+                                1,
+                                disabled,
+                            )?;
+                        }
+                    }
+                    TriggerScope::Database => {
+                        if let Some(list) = triggers {
+                            for t in list {
+                                let sch = t.schema_name().unwrap_or("dbo");
+                                let cnt = set_trigger_disabled(
+                                    &self.conn,
+                                    sch,
+                                    Some(t.table_name()),
+                                    None,
+                                    0,
+                                    disabled,
+                                )?;
+                                if cnt == 0 {
+                                    return Err(SqlError::new(
+                                        15151,
+                                        16,
+                                        1,
+                                        format!(
+                                            "Cannot find the object '{}' because it does not exist or you do not have permission.",
+                                            t.display()
+                                        ),
+                                    ));
+                                }
+                            }
+                        } else {
+                            let _ =
+                                set_trigger_disabled(&self.conn, "dbo", None, None, 0, disabled)?;
+                        }
+                    }
+                    TriggerScope::AllServer => {
+                        let cur_db = self.current_db();
+                        if cur_db.eq_ignore_ascii_case("master") {
+                            if let Some(list) = triggers {
+                                for t in list {
+                                    let cnt = set_trigger_disabled(
+                                        &self.conn,
+                                        "dbo",
+                                        Some(t.table_name()),
+                                        None,
+                                        100,
+                                        disabled,
+                                    )?;
+                                    if cnt == 0 {
+                                        return Err(SqlError::new(
+                                            15151,
+                                            16,
+                                            1,
+                                            format!(
+                                                "Cannot find the object '{}' because it does not exist or you do not have permission.",
+                                                t.display()
+                                            ),
+                                        ));
+                                    }
+                                }
+                            } else {
+                                let _ = set_trigger_disabled(
+                                    &self.conn, "dbo", None, None, 100, disabled,
+                                )?;
+                            }
+                        } else {
+                            let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(
+                                "master",
+                                &self.runtime.read().login_name,
+                            )));
+                            let (_, mconn) =
+                                self.instance.open_database_connection("master", rt)?;
+                            if let Some(list) = triggers {
+                                for t in list {
+                                    let cnt = set_trigger_disabled(
+                                        &mconn,
+                                        "dbo",
+                                        Some(t.table_name()),
+                                        None,
+                                        100,
+                                        disabled,
+                                    )?;
+                                    if cnt == 0 {
+                                        return Err(SqlError::new(
+                                            15151,
+                                            16,
+                                            1,
+                                            format!(
+                                                "Cannot find the object '{}' because it does not exist or you do not have permission.",
+                                                t.display()
+                                            ),
+                                        ));
+                                    }
+                                }
+                            } else {
+                                let _ = set_trigger_disabled(
+                                    &mconn, "dbo", None, None, 100, disabled,
+                                )?;
+                            }
+                        }
+                    }
+                }
+                outputs.push(ExecOutput::RowCount {
+                    count: 0,
+                    is_select: false,
+                });
+                Ok(FlowSignal::None)
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn exec_sequence_stmt(&mut self, stmt: &Stmt, outputs: &mut Vec<ExecOutput>) -> Result<FlowSignal, SqlError> {
+        match stmt {
+            Stmt::CreateSequence {
+                name,
+                start_with,
+                increment_by,
+                min_value,
+                max_value,
+                cycle,
+                cache,
+            } => {
+                if *increment_by == 0 {
+                    return Err(SqlError::new(
+                        11700,
+                        16,
+                        1,
+                        format!(
+                            "The increment value for sequence object '{}' cannot be zero.",
+                            name.table_name()
+                        ),
+                    ));
+                }
+                if cache.is_some_and(|c| c <= 0) {
+                    return Err(SqlError::new(
+                        11706,
+                        16,
+                        1,
+                        format!(
+                            "The cache size for sequence object '{}' must be greater than 0.",
+                            name.table_name()
+                        ),
+                    ));
+                }
+                let schema = name.schema_name().unwrap_or("dbo");
+                let min_v = min_value.unwrap_or(i64::MIN);
+                let max_v = max_value.unwrap_or(i64::MAX);
+                if min_v >= max_v {
+                    return Err(SqlError::new(
+                        11701,
+                        16,
+                        1,
+                        format!(
+                            "The minimum value for sequence object '{}' must be less than its maximum value.",
+                            name.table_name()
+                        ),
+                    ));
+                }
+                let range = (max_v as i128 - min_v as i128) as u128;
+                if (*increment_by as i128).unsigned_abs() > range {
+                    return Err(SqlError::new(
+                        11701,
+                        16,
+                        1,
+                        "The absolute value of the increment must be less than or equal to the difference between the minimum and maximum value of the sequence object.",
+                    ));
+                }
+                let start = match start_with {
+                    Some(s) => *s,
+                    None => {
+                        if *increment_by > 0 {
+                            min_value.unwrap_or_else(|| if 1 <= max_v { 1 } else { min_v })
+                        } else {
+                            max_value.unwrap_or_else(|| if -1 >= min_v { -1 } else { max_v })
+                        }
+                    }
+                };
+                if start < min_v || start > max_v {
+                    return Err(SqlError::new(
+                        11703,
+                        16,
+                        1,
+                        format!(
+                            "The start value for sequence object '{}' must be between the minimum and maximum value of the sequence object.",
+                            name.table_name()
+                        ),
+                    ));
+                }
+                let state = SequenceState {
+                    current: start,
+                    increment: *increment_by,
+                    min_val: min_v,
+                    max_val: max_v,
+                    cycle: *cycle,
+                    started: false,
+                };
+                let db = self.current_db();
+                self.instance
+                    .create_sequence(&db, &self.conn, schema, name.table_name(), state)?;
+                outputs.push(ExecOutput::RowCount {
+                    count: 0,
+                    is_select: false,
+                });
+                Ok(FlowSignal::None)
+            }
+            Stmt::DropSequence { name, if_exists } => {
+                let schema = name.schema_name().unwrap_or("dbo");
+                let db = self.current_db();
+                self.instance.drop_sequence(
+                    &db,
+                    &self.conn,
+                    schema,
+                    name.table_name(),
+                    *if_exists,
+                )?;
+                outputs.push(ExecOutput::RowCount {
+                    count: 0,
+                    is_select: false,
+                });
+                Ok(FlowSignal::None)
+            }
+            Stmt::AlterSequence {
+                name,
+                restart_with,
+                increment_by,
+                min_value,
+                max_value,
+                cycle,
+            } => {
+                let schema = name.schema_name().unwrap_or("dbo");
+                let seq_name = name.table_name();
+                let row: Option<(i64, i64, i64, i64, i64, i64, i64)> = self
+                    .conn
+                    .query_row(
+                        r#"
+                        SELECT sq.object_id, sq.current_value, sq.increment_by, sq.min_value, sq.max_value, sq.is_cycling, sq.has_started
+                        FROM __sys_sequences sq
+                        JOIN __sys_schemas s ON s.schema_id = sq.schema_id
+                        WHERE s.name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS
+                          AND sq.name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS
+                        LIMIT 1
+                        "#,
+                        params![schema, seq_name],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+                    )
+                    .optional()
+                    .map_err(|e| self.map_sqlite_err(e))?;
+                let Some((oid, mut cur_v, mut inc_v, mut min_v, mut max_v, is_cyc, has_started)) = row else {
+                    return Err(SqlError::invalid_object(&name.display()));
+                };
+                let mut started_b = has_started != 0;
+                let mut cycle_b = is_cyc != 0;
+                if let Some(inc) = increment_by {
+                    if *inc == 0 {
+                        return Err(SqlError::new(
+                            11700,
+                            16,
+                            1,
+                            format!(
+                                "The increment value for sequence object '{}' cannot be zero.",
+                                name.table_name()
+                            ),
+                        ));
+                    }
+                    inc_v = *inc;
+                }
+                if let Some(min_opt) = min_value {
+                    min_v = min_opt.unwrap_or(i64::MIN);
+                }
+                if let Some(max_opt) = max_value {
+                    max_v = max_opt.unwrap_or(i64::MAX);
+                }
+                if min_v >= max_v {
+                    return Err(SqlError::new(
+                        11701,
+                        16,
+                        1,
+                        format!(
+                            "The minimum value for sequence object '{}' must be less than its maximum value.",
+                            name.table_name()
+                        ),
+                    ));
+                }
+                let range = (max_v as i128 - min_v as i128) as u128;
+                if (inc_v as i128).unsigned_abs() > range {
+                    return Err(SqlError::new(
+                        11701,
+                        16,
+                        1,
+                        "The absolute value of the increment must be less than or equal to the difference between the minimum and maximum value of the sequence object.",
+                    ));
+                }
+                if let Some(c) = cycle {
+                    cycle_b = *c;
+                }
+                if let Some(rw_opt) = restart_with {
+                    cur_v = rw_opt.unwrap_or(min_v);
+                    started_b = false;
+                }
+                self.conn
+                    .execute(
+                        "UPDATE __sys_sequences SET current_value = ?1, increment_by = ?2, min_value = ?3, max_value = ?4, is_cycling = ?5, has_started = ?6 WHERE object_id = ?7",
+                        params![cur_v, inc_v, min_v, max_v, i32::from(cycle_b), i32::from(started_b), oid],
+                    )
+                    .map_err(|e| self.map_sqlite_err(e))?;
+                let db = self.current_db();
+                self.instance.update_sequence_cache(
+                    &db,
+                    schema,
+                    seq_name,
+                    Some(SequenceState {
+                        current: cur_v,
+                        increment: inc_v,
+                        min_val: min_v,
+                        max_val: max_v,
+                        cycle: cycle_b,
+                        started: started_b,
+                    }),
+                );
+                outputs.push(ExecOutput::RowCount {
+                    count: 0,
+                    is_select: false,
+                });
+                Ok(FlowSignal::None)
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn exec_alter_schema_transfer_stmt(&mut self, stmt: &Stmt, outputs: &mut Vec<ExecOutput>) -> Result<FlowSignal, SqlError> {
+        match stmt {
+            Stmt::AlterSchemaTransfer {
+                target_schema,
+                object,
+            } => {
+                let target_sid: Option<i64> = self
+                    .conn
+                    .query_row(
+                        "SELECT schema_id FROM __sys_schemas WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1",
+                        params![target_schema],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| self.map_sqlite_err(e))?;
+                let Some(target_sid) = target_sid else {
+                    return Err(SqlError::new(
+                        15151,
+                        16,
+                        1,
+                        format!(
+                            "Cannot find the object '{target_schema}', because it does not exist or you do not have permission."
+                        ),
+                    ));
+                };
+                let src_schema = object.schema_name().unwrap_or("dbo");
+                let obj_name = object.table_name();
+                if let Some(tm) = find_table(&self.conn, src_schema, obj_name)? {
+                    if !src_schema.eq_ignore_ascii_case(target_schema)
+                        && find_table(&self.conn, target_schema, obj_name)?.is_some()
+                    {
+                        return Err(SqlError::object_already_exists(&format!(
+                            "{target_schema}.{obj_name}"
+                        )));
+                    }
+                    self.conn
+                        .execute(
+                            "UPDATE __sys_tables SET schema_id = ?1 WHERE object_id = ?2",
+                            params![target_sid, tm.object_id],
+                        )
+                        .map_err(|e| self.map_sqlite_err(e))?;
+                } else if let Some(mm) = find_module(&self.conn, src_schema, obj_name, None)? {
+                    if !src_schema.eq_ignore_ascii_case(target_schema)
+                        && find_module(&self.conn, target_schema, obj_name, None)?.is_some()
+                    {
+                        return Err(SqlError::object_already_exists(&format!(
+                            "{target_schema}.{obj_name}"
+                        )));
+                    }
+                    self.conn
+                        .execute(
+                            "UPDATE __sys_modules SET schema_id = ?1 WHERE object_id = ?2",
+                            params![target_sid, mm.object_id],
+                        )
+                        .map_err(|e| self.map_sqlite_err(e))?;
+                } else {
+                    let seq_row: Option<(i64, i64, i64, i64, i64, i64, i64)> = self
+                        .conn
+                        .query_row(
+                            r#"
+                            SELECT sq.object_id, sq.current_value, sq.increment_by, sq.min_value, sq.max_value, sq.is_cycling, sq.has_started
+                            FROM __sys_sequences sq
+                            JOIN __sys_schemas s ON s.schema_id = sq.schema_id
+                            WHERE s.name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS
+                              AND sq.name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS
+                            LIMIT 1
+                            "#,
+                            params![src_schema, obj_name],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+                        )
+                        .optional()
+                        .map_err(|e| self.map_sqlite_err(e))?;
+                    let Some((oid, cur_v, inc_v, min_v, max_v, is_cyc, has_st)) = seq_row else {
+                        return Err(SqlError::invalid_object(&object.display()));
+                    };
+                    self.conn
+                        .execute(
+                            "UPDATE __sys_sequences SET schema_id = ?1 WHERE object_id = ?2",
+                            params![target_sid, oid],
+                        )
+                        .map_err(|e| self.map_sqlite_err(e))?;
+                    let db = self.current_db();
+                    self.instance
+                        .update_sequence_cache(&db, src_schema, obj_name, None);
+                    self.instance.update_sequence_cache(
+                        &db,
+                        target_schema,
+                        obj_name,
+                        Some(SequenceState {
+                            current: cur_v,
+                            increment: inc_v,
+                            min_val: min_v,
+                            max_val: max_v,
+                            cycle: is_cyc != 0,
+                            started: has_st != 0,
+                        }),
+                    );
+                }
+                outputs.push(ExecOutput::RowCount {
+                    count: 0,
+                    is_select: false,
+                });
+                Ok(FlowSignal::None)
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn exec_cursor_stmt(&mut self, stmt: &Stmt, outputs: &mut Vec<ExecOutput>) -> Result<FlowSignal, SqlError> {
+        match stmt {
+            Stmt::DeclareCursor {
+                name,
+                is_global,
+                scrollable,
+                query,
+            } => {
+                let state = CursorState {
+                    query: query.clone(),
+                    columns: Vec::new(),
+                    rows: Vec::new(),
+                    pos: -1,
+                    is_open: false,
+                    scrollable: *scrollable,
+                };
+                if *is_global {
+                    self.global_cursors.insert(name.to_ascii_lowercase(), state);
+                } else {
+                    self.cursors.insert(name.to_ascii_lowercase(), state);
+                }
+                self.sync_cursor_status();
+                Ok(FlowSignal::None)
+            }
+            Stmt::DeclareCursorVar(var) => {
+                self.cursor_vars.insert(var.to_ascii_lowercase(), None);
+                self.sync_cursor_status();
+                Ok(FlowSignal::None)
+            }
+            Stmt::SetCursorVar {
+                var,
+                scrollable,
+                query,
+                ..
+            } => {
+                let key = var.to_ascii_lowercase();
+                if !self.cursor_vars.contains_key(&key) {
+                    return Err(SqlError::undeclared_variable(&format!("@{var}")));
+                }
+                self.cursor_vars.insert(
+                    key,
+                    Some(CursorState {
+                        query: query.clone(),
+                        columns: Vec::new(),
+                        rows: Vec::new(),
+                        pos: -1,
+                        is_open: false,
+                        scrollable: *scrollable,
+                    }),
+                );
+                self.sync_cursor_status();
+                Ok(FlowSignal::None)
+            }
+            Stmt::OpenCursor {
+                name,
+                is_global,
+                is_var,
+            } => {
+                let key = name.to_ascii_lowercase();
+                let query = if *is_var {
+                    self.cursor_vars
+                        .get(&key)
+                        .ok_or_else(|| SqlError::undeclared_variable(&format!("@{name}")))?
+                        .as_ref()
+                        .map(|c| c.query.clone())
+                        .ok_or_else(|| {
+                            SqlError::new(16950, 16, 2, format!("The variable '@{name}' does not currently have a cursor allocated to it."))
+                        })?
+                } else if *is_global {
+                    self.global_cursors
+                        .get(&key)
+                        .map(|c| c.query.clone())
+                        .ok_or_else(|| SqlError::internal(format!("Cursor '{name}' does not exist.")))?
+                } else {
+                    self.cursors
+                        .get(&key)
+                        .or_else(|| self.global_cursors.get(&key))
+                        .map(|c| c.query.clone())
+                        .ok_or_else(|| SqlError::internal(format!("Cursor '{name}' does not exist.")))?
+                };
+                let (sel_rewritten, mstvf_temps) = self.materialize_mstvfs_in_select(&query)?;
+                let eff_query = sel_rewritten.as_ref().unwrap_or(&query);
+                let bound = bind_select(eff_query, &self.conn, self);
+                let rs_res = bound.and_then(|b| self.run_bound_query(&b));
+                self.drop_mstvf_temps(&mstvf_temps);
+                let rs = rs_res?;
+                let row_cnt = rs.rows.len() as i32;
+                let target_opt = if *is_var {
+                    self.cursor_vars.get_mut(&key).and_then(|o| o.as_mut())
+                } else if *is_global {
+                    self.global_cursors.get_mut(&key)
+                } else if self.cursors.contains_key(&key) {
+                    self.cursors.get_mut(&key)
+                } else {
+                    self.global_cursors.get_mut(&key)
+                };
+                if let Some(c) = target_opt {
+                    c.columns = rs.columns;
+                    c.rows = rs.rows;
+                    c.pos = -1;
+                    c.is_open = true;
+                }
+                self.last_cursor_rows = row_cnt;
+                self.runtime.write().cursor_rows = row_cnt as i64;
+                self.sync_cursor_status();
+                Ok(FlowSignal::None)
+            }
+            Stmt::FetchCursor {
+                orientation,
+                name,
+                is_global,
+                is_var,
+                into_vars,
+            } => {
+                let offset_val: Option<isize> = match orientation {
+                    FetchOrientation::Absolute(e) | FetchOrientation::Relative(e) => {
+                        Some(self.eval_expr_typed(e, Some(&SqlType::BigInt))?.as_i64()?.unwrap_or(0) as isize)
+                    }
+                    _ => None,
+                };
+                let key = name.to_ascii_lowercase();
+                let (row_opt, cols_meta) = {
+                    let c_opt = if *is_var {
+                        self.cursor_vars
+                            .get_mut(&key)
+                            .ok_or_else(|| SqlError::undeclared_variable(&format!("@{name}")))?
+                            .as_mut()
+                    } else if *is_global {
+                        self.global_cursors.get_mut(&key)
+                    } else if self.cursors.contains_key(&key) {
+                        self.cursors.get_mut(&key)
+                    } else {
+                        self.global_cursors.get_mut(&key)
+                    };
+                    let Some(c) = c_opt else {
+                        return Err(SqlError::internal(format!("Cursor '{name}' does not exist.")));
+                    };
+                    if !c.is_open {
+                        return Err(SqlError::internal(format!("Cursor '{name}' is not open.")));
+                    }
+                    if !c.scrollable && !matches!(orientation, FetchOrientation::Next) {
+                        return Err(SqlError::new(
+                            16911,
+                            16,
+                            1,
+                            "fetch: The fetch type cannot be used with forward only cursors.",
+                        ));
+                    }
+                    let len = c.rows.len() as isize;
+                    match orientation {
+                        FetchOrientation::Next => c.pos += 1,
+                        FetchOrientation::Prior => c.pos -= 1,
+                        FetchOrientation::First => c.pos = 0,
+                        FetchOrientation::Last => c.pos = len - 1,
+                        FetchOrientation::Absolute(_) => {
+                            let n = offset_val.unwrap_or(0);
+                            c.pos = if n > 0 {
+                                n - 1
+                            } else if n < 0 {
+                                len + n
+                            } else {
+                                -1
+                            };
+                        }
+                        FetchOrientation::Relative(_) => {
+                            c.pos += offset_val.unwrap_or(0);
+                        }
+                    }
+                    if len == 0 || c.pos < 0 || c.pos >= len {
+                        c.pos = if c.pos < 0 { -1 } else { len };
+                        (None, c.columns.clone())
+                    } else {
+                        (Some(c.rows[c.pos as usize].clone()), c.columns.clone())
+                    }
+                };
+                if let Some(row) = row_opt {
+                    if into_vars.is_empty() {
+                        outputs.push(ExecOutput::ResultSet(ResultSet {
+                            columns: cols_meta,
+                            rows: vec![row],
+                        }));
+                    } else {
+                        for (var_name, val) in into_vars.iter().zip(row.into_iter()) {
+                            let vkey = var_name.to_ascii_lowercase();
+                            if let Some((ty, _)) = self.vars.get(&vkey).cloned() {
+                                let coerced = coerce_value(val, &ty)?;
+                                self.vars.insert(vkey, (ty, coerced));
+                            }
+                        }
+                    }
+                    self.fetch_status = 0;
+                } else {
+                    self.fetch_status = -1;
+                }
+                Ok(FlowSignal::None)
+            }
+            Stmt::CloseCursor {
+                name,
+                is_global,
+                is_var,
+            } => {
+                let key = name.to_ascii_lowercase();
+                let target_opt = if *is_var {
+                    self.cursor_vars.get_mut(&key).and_then(|o| o.as_mut())
+                } else if *is_global {
+                    self.global_cursors.get_mut(&key)
+                } else if self.cursors.contains_key(&key) {
+                    self.cursors.get_mut(&key)
+                } else {
+                    self.global_cursors.get_mut(&key)
+                };
+                if let Some(c) = target_opt {
+                    c.is_open = false;
+                    c.rows.clear();
+                    c.pos = -1;
+                }
+                self.last_cursor_rows = 0;
+                self.runtime.write().cursor_rows = 0;
+                self.sync_cursor_status();
+                Ok(FlowSignal::None)
+            }
+            Stmt::DeallocateCursor {
+                name,
+                is_global,
+                is_var,
+            } => {
+                let key = name.to_ascii_lowercase();
+                if *is_var {
+                    if let Some(slot) = self.cursor_vars.get_mut(&key) {
+                        *slot = None;
+                    }
+                } else if *is_global || self.cursors.remove(&key).is_none() {
+                    self.global_cursors.remove(&key);
+                }
+                self.last_cursor_rows = 0;
+                self.runtime.write().cursor_rows = 0;
+                self.sync_cursor_status();
+                Ok(FlowSignal::None)
+            }
+
+            _ => unreachable!(),
+        }
     }
 
 }

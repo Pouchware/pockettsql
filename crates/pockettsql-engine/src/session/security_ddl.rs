@@ -1,0 +1,1467 @@
+use super::fast_path::collect_table_names_from_set_expr;
+use super::helpers::*;
+use super::*;
+
+impl Session {
+    pub(crate) fn map_sqlite_err(&self, err: rusqlite::Error) -> SqlError {
+        self.map_sqlite_err_inner(err, None)
+    }
+
+    pub(super) fn map_sqlite_err_for_write(
+        &self,
+        err: rusqlite::Error,
+        bound: &pockettsql_binder::BoundWrite,
+    ) -> SqlError {
+        self.map_sqlite_err_inner(err, Some(bound))
+    }
+
+    pub(super) fn map_sqlite_err_inner(
+        &self,
+        err: rusqlite::Error,
+        bound: Option<&pockettsql_binder::BoundWrite>,
+    ) -> SqlError {
+        let msg = err.to_string();
+        if let Some(pos) = msg.find("TSQL_ERR_") {
+            let after = &msg[pos + "TSQL_ERR_".len()..];
+            if let Some((head, rest)) = after.split_once(':') {
+                let parts: Vec<&str> = head.split('_').collect();
+                if let Some(code) = parts.first().and_then(|s| s.parse::<i32>().ok()) {
+                    let sev = parts.get(1).and_then(|s| s.parse::<u8>().ok()).unwrap_or(16);
+                    let state = parts.get(2).and_then(|s| s.parse::<u8>().ok()).unwrap_or(1);
+                    return SqlError::new(code, sev, state, rest.trim());
+                }
+            }
+        }
+        if let Some(pos) = msg.find("no such function:") {
+            let fname = msg[pos + "no such function:".len()..]
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim();
+            return SqlError::new(
+                195,
+                15,
+                10,
+                format!("'{fname}' is not a recognized built-in function name."),
+            );
+        }
+        if let rusqlite::Error::SqliteFailure(f, detail) = &err {
+            if f.code == rusqlite::ErrorCode::OperationInterrupted {
+                return SqlError::new(
+                    0,
+                    11,
+                    0,
+                    "A severe error occurred on the current command. Operation cancelled by user.",
+                );
+            }
+            if f.code == rusqlite::ErrorCode::ConstraintViolation {
+                let d = detail.as_deref().unwrap_or(&msg);
+                let db_now = self.current_db();
+                let verb = self.current_dml_verb;
+                if let Some(after) = d.strip_prefix("NOT NULL constraint failed:") {
+                    let col_ref = after.trim();
+                    let (phys, raw_col) = col_ref.split_once('.').unwrap_or(("", col_ref));
+                    let (schema_name, table_name, col_name) = self
+                        .resolve_physical_col_meta(phys, raw_col)
+                        .unwrap_or_else(|| ("dbo".into(), phys.into(), raw_col.into()));
+                    return SqlError::new(
+                        515,
+                        16,
+                        2,
+                        format!(
+                            "Cannot insert the value NULL into column '{col_name}', table '{db_now}.{schema_name}.{table_name}'; column does not allow nulls. {verb} fails."
+                        ),
+                    );
+                }
+                if let Some(after) = d.strip_prefix("UNIQUE constraint failed:") {
+                    let items: Vec<&str> = after.split(',').map(|s| s.trim()).collect();
+                    let phys = items
+                        .first()
+                        .and_then(|s| s.split_once('.').map(|(p, _)| p))
+                        .unwrap_or("");
+                    let col_names: Vec<String> = items
+                        .iter()
+                        .map(|s| s.split_once('.').map(|(_, c)| c).unwrap_or(s).to_string())
+                        .collect();
+                    if let Some((oid, schema_name, table_name)) = self.resolve_physical_table(phys) {
+                        let cols_joined = col_names.join(",");
+                        let idx_row: Option<(String, i64, i64)> = self
+                            .conn
+                            .query_row(
+                                "SELECT name, is_primary_key, is_unique_constraint FROM __sys_indexes WHERE object_id = ?1 AND is_unique = 1 AND columns_json = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1",
+                                params![oid, cols_joined],
+                                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                            )
+                            .optional()
+                            .ok()
+                            .flatten();
+                        let dup_val = bound
+                            .map(|bw| extract_dup_key_hint(bw, &col_names))
+                            .unwrap_or_default();
+                        if let Some((idx_name, is_pk, is_uq_con)) = idx_row {
+                            if is_pk != 0 {
+                                return SqlError::new(
+                                    2627,
+                                    14,
+                                    1,
+                                    format!(
+                                        "Violation of PRIMARY KEY constraint '{idx_name}'. Cannot insert duplicate key in object '{schema_name}.{table_name}'. The duplicate key value is ({dup_val})."
+                                    ),
+                                );
+                            }
+                            if is_uq_con != 0 {
+                                return SqlError::new(
+                                    2627,
+                                    14,
+                                    1,
+                                    format!(
+                                        "Violation of UNIQUE KEY constraint '{idx_name}'. Cannot insert duplicate key in object '{schema_name}.{table_name}'. The duplicate key value is ({dup_val})."
+                                    ),
+                                );
+                            }
+                            return SqlError::new(
+                                2601,
+                                14,
+                                1,
+                                format!(
+                                    "Cannot insert duplicate key row in object '{schema_name}.{table_name}' with unique index '{idx_name}'. The duplicate key value is ({dup_val})."
+                                ),
+                            );
+                        }
+                    }
+                    return SqlError::unique_violation(format!(
+                        "Violation of PRIMARY KEY or UNIQUE constraint. ({d})"
+                    ));
+                }
+                if let Some(after) = d.strip_prefix("CHECK constraint failed:") {
+                    let ck_raw = after.trim().trim_matches('"');
+                    if let Some((ck_name, schema_name, table_name, col_opt)) =
+                        self.resolve_check_constraint_meta(ck_raw)
+                    {
+                        let col_suffix = match col_opt {
+                            Some(col) if !col.is_empty() => format!(", column '{col}'"),
+                            _ => String::new(),
+                        };
+                        return SqlError::new(
+                            547,
+                            16,
+                            0,
+                            format!(
+                                "The {verb} statement conflicted with the CHECK constraint \"{ck_name}\". The conflict occurred in database \"{db_now}\", table \"{schema_name}.{table_name}\"{col_suffix}."
+                            ),
+                        );
+                    }
+                    return SqlError::new(
+                        547,
+                        16,
+                        0,
+                        format!(
+                            "The {verb} statement conflicted with the CHECK constraint \"{ck_raw}\"."
+                        ),
+                    );
+                }
+                let upper = d.to_ascii_uppercase();
+                if upper.contains("FOREIGN KEY") {
+                    if let Some((fk_name, schema_name, table_name, col_name, is_ref)) =
+                        self.resolve_fk_constraint_meta(verb)
+                    {
+                        let kind = if is_ref { "REFERENCE" } else { "FOREIGN KEY" };
+                        return SqlError::new(
+                            547,
+                            16,
+                            0,
+                            format!(
+                                "The {verb} statement conflicted with the {kind} constraint \"{fk_name}\". The conflict occurred in database \"{db_now}\", table \"{schema_name}.{table_name}\", column '{col_name}'."
+                            ),
+                        );
+                    }
+                    return SqlError::fk_violation(format!(
+                        "The statement conflicted with the FOREIGN KEY constraint. ({d})"
+                    ));
+                }
+            }
+        }
+        SqlError::internal(msg)
+    }
+
+    pub(super) fn resolve_physical_table(&self, phys: &str) -> Option<(i64, String, String)> {
+        self.conn
+            .query_row(
+                "SELECT t.object_id, s.name, t.name FROM __sys_tables t JOIN __sys_schemas s ON s.schema_id = t.schema_id WHERE t.physical_name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1",
+                params![phys],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub(super) fn resolve_physical_col_meta(
+        &self,
+        phys: &str,
+        raw_col: &str,
+    ) -> Option<(String, String, String)> {
+        let (oid, schema_name, table_name) = self.resolve_physical_table(phys)?;
+        let col_name: String = self
+            .conn
+            .query_row(
+                "SELECT name FROM __sys_columns WHERE object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1",
+                params![oid, raw_col],
+                |r| r.get(0),
+            )
+            .ok()
+            .unwrap_or_else(|| raw_col.to_string());
+        Some((schema_name, table_name, col_name))
+    }
+
+    pub(super) fn resolve_check_constraint_meta(
+        &self,
+        ck_raw: &str,
+    ) -> Option<(String, String, String, Option<String>)> {
+        let (ck_name, oid, col_id, ck_def): (String, i64, i64, String) = self
+            .conn
+            .query_row(
+                "SELECT name, parent_object_id, parent_column_id, definition FROM __sys_check_constraints WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1",
+                params![ck_raw],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .or_else(|| {
+                let oid = self.current_dml_target_oid?;
+                self.conn
+                    .query_row(
+                        "SELECT name, parent_object_id, parent_column_id, definition FROM __sys_check_constraints WHERE parent_object_id = ?1 LIMIT 1",
+                        params![oid],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten()
+            })?;
+        let (schema_name, table_name): (String, String) = self
+            .conn
+            .query_row(
+                "SELECT s.name, t.name FROM __sys_tables t JOIN __sys_schemas s ON s.schema_id = t.schema_id WHERE t.object_id = ?1 LIMIT 1",
+                params![oid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok()?;
+        let col_opt = if col_id > 0 {
+            self.conn
+                .query_row(
+                    "SELECT name FROM __sys_columns WHERE object_id = ?1 AND column_id = ?2 LIMIT 1",
+                    params![oid, col_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .ok()
+        } else {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT name FROM __sys_columns WHERE object_id = ?1 ORDER BY column_id")
+                .ok()?;
+            let cols: Vec<String> = stmt
+                .query_map(params![oid], |r| r.get::<_, String>(0))
+                .ok()?
+                .filter_map(|r| r.ok())
+                .collect();
+            let def_low = ck_def.to_ascii_lowercase();
+            let matched: Vec<String> = cols
+                .into_iter()
+                .filter(|c| def_low.contains(&c.to_ascii_lowercase()))
+                .collect();
+            if matched.len() == 1 {
+                Some(matched[0].clone())
+            } else {
+                None
+            }
+        };
+        Some((ck_name, schema_name, table_name, col_opt))
+    }
+
+    pub(super) fn resolve_fk_constraint_meta(
+        &self,
+        verb: &str,
+    ) -> Option<(String, String, String, String, bool)> {
+        let oid = self.current_dml_target_oid?;
+        let is_del = verb.eq_ignore_ascii_case("DELETE");
+        let (fk_name, target_oid, cols_str): (String, i64, String) = if is_del {
+            self.conn
+                .query_row(
+                    "SELECT name, parent_object_id, parent_columns FROM __sys_fks WHERE referenced_object_id = ?1 LIMIT 1",
+                    params![oid],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .ok()?
+        } else {
+            self.conn
+                .query_row(
+                    "SELECT name, referenced_object_id, referenced_columns FROM __sys_fks WHERE parent_object_id = ?1 LIMIT 1",
+                    params![oid],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .ok()?
+        };
+        let (schema_name, table_name): (String, String) = self
+            .conn
+            .query_row(
+                "SELECT s.name, t.name FROM __sys_tables t JOIN __sys_schemas s ON s.schema_id = t.schema_id WHERE t.object_id = ?1 LIMIT 1",
+                params![target_oid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok()?;
+        let first_col = cols_str.split(',').next().unwrap_or("").trim().to_string();
+        Some((fk_name, schema_name, table_name, first_col, is_del))
+    }
+
+    pub(super) fn create_temp_table(
+        &mut self,
+        name: &str,
+        columns: &[ColumnDef],
+        constraints: &[TableConstraint],
+        if_not_exists: bool,
+    ) -> Result<TableMeta, SqlError> {
+        let key = name.to_ascii_lowercase();
+        if let Some(existing) = self.temp_tables.get(&key) {
+            if if_not_exists {
+                return Ok(existing.clone());
+            }
+            return Err(SqlError::object_already_exists(name));
+        }
+
+        self.temp_counter += 1;
+        let clean: String = name
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        let phys = format!("__tmp_{}_{}", self.temp_counter, clean.to_ascii_lowercase());
+        let ddl = build_temp_table_ddl(&phys, columns, constraints, &self.conn)?;
+        self.conn
+            .execute_batch(&ddl)
+            .map_err(|e| self.map_sqlite_err(e))?;
+
+        let mut pk_cols: Vec<String> = Vec::new();
+        for c in constraints {
+            if let TableConstraint::PrimaryKey { columns: pkc, .. } = c {
+                for pc in pkc {
+                    pk_cols.push(pc.to_ascii_lowercase());
+                }
+            }
+        }
+        for col in columns {
+            if col.is_primary_key && !pk_cols.contains(&col.name.to_ascii_lowercase()) {
+                pk_cols.push(col.name.to_ascii_lowercase());
+            }
+        }
+
+        let cols_meta: Vec<ColumnCatalogMeta> = columns
+            .iter()
+            .enumerate()
+            .map(|(i, col)| {
+                let (eff_ty, alias_null) = resolve_sql_type_alias(&self.conn, &col.sql_type)
+                    .unwrap_or_else(|_| (col.sql_type.clone(), None));
+                let eff_nullable = col.nullable.or(alias_null);
+                let is_pk = col.is_primary_key || pk_cols.contains(&col.name.to_ascii_lowercase());
+                let col_collation = if eff_ty.is_string() {
+                    Some(
+                        col.collation
+                            .as_deref()
+                            .and_then(pockettsql_types::canonical_collation_name)
+                            .unwrap_or("SQL_Latin1_General_CP1_CI_AS")
+                            .to_string(),
+                    )
+                } else {
+                    None
+                };
+                ColumnCatalogMeta {
+                    column_id: (i + 1) as i32,
+                    name: col.name.clone(),
+                    sql_type: eff_ty,
+                    nullable: eff_nullable.unwrap_or(!is_pk),
+                    is_identity: col.identity.is_some(),
+                    identity_seed: col.identity.map(|x| x.0).unwrap_or(1),
+                    identity_increment: col.identity.map(|x| x.1).unwrap_or(1),
+                    is_primary_key: is_pk,
+                    is_computed: col.computed_expr.is_some(),
+                    default_expr: None,
+                    collation_name: col_collation,
+                    masking_function: col.masking_function.clone(),
+                }
+            })
+            .collect();
+
+        let meta = TableMeta {
+            object_id: -(self.temp_counter as i64),
+            schema_id: 1,
+            schema_name: "tempdb".into(),
+            table_name: name.to_string(),
+            physical_name: phys,
+            filegroup: "PRIMARY".into(),
+            columns: cols_meta,
+        };
+        self.temp_tables.insert(key, meta.clone());
+        Ok(meta)
+    }
+
+    pub(super) fn drop_single_table(
+        &mut self,
+        name: &ObjectName,
+        if_exists: bool,
+        outputs: &mut Vec<ExecOutput>,
+    ) -> Result<(), SqlError> {
+        let tbl = name.table_name();
+        if name.parts.len() == 1 && tbl.starts_with("##") {
+            let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(
+                "tempdb",
+                &self.runtime.read().login_name,
+            )));
+            let (_, tconn) = self.instance.open_database_connection("tempdb", rt)?;
+            execute_drop_table(&tconn, name, if_exists)
+        } else if name.parts.len() == 1 && tbl.starts_with('#') {
+            self.drop_temp_table(tbl, if_exists)
+        } else {
+            let sch = name.schema_name().unwrap_or("dbo").to_string();
+            let obj = tbl.to_string();
+            let cmd_txt = format!("DROP TABLE {}", name.display());
+            self.run_with_ddl_trigger(
+                "DROP_TABLE",
+                &sch,
+                &obj,
+                "TABLE",
+                &cmd_txt,
+                outputs,
+                |s| execute_drop_table(&s.conn, name, if_exists),
+            )
+        }
+    }
+
+    pub(super) fn drop_temp_table(&mut self, name: &str, if_exists: bool) -> Result<(), SqlError> {
+        let key = name.to_ascii_lowercase();
+        if let Some(meta) = self.temp_tables.remove(&key) {
+            self.conn
+                .execute_batch(&format!(
+                    "DROP TABLE IF EXISTS {}",
+                    sqlite_ident(&meta.physical_name)
+                ))
+                .map_err(|e| self.map_sqlite_err(e))?;
+            Ok(())
+        } else if if_exists {
+            Ok(())
+        } else {
+            Err(SqlError::invalid_object(name))
+        }
+    }
+
+    pub(super) fn cleanup_table_vars(&mut self) {
+        let at_keys: Vec<String> = self
+            .temp_tables
+            .keys()
+            .filter(|k| k.starts_with('@'))
+            .cloned()
+            .collect();
+        for k in at_keys {
+            if let Some(meta) = self.temp_tables.remove(&k) {
+                let _ = self.conn.execute_batch(&format!(
+                    "DROP TABLE IF EXISTS {}",
+                    sqlite_ident(&meta.physical_name)
+                ));
+            }
+        }
+    }
+
+    pub(super) fn sync_runtime_set_options(&self) {
+        let mut rt = self.runtime.write();
+        rt.datefirst = self.datefirst;
+        rt.dateformat = self.dateformat.clone();
+        rt.arithabort = self.arithabort;
+        rt.arithignore = self.arithignore;
+        rt.ansi_warnings = self.ansi_warnings;
+        rt.ansi_nulls = self.ansi_nulls;
+        rt.ansi_padding = self.ansi_padding;
+        rt.concat_null_yields_null = self.concat_null_yields_null;
+        rt.quoted_identifier = self.quoted_identifier;
+        rt.numeric_roundabort = self.numeric_roundabort;
+        rt.textsize = self.textsize;
+        rt.context_info = self.context_info.clone();
+        rt.isolation_level = match self.isolation_level {
+            IsolationLevel::ReadUncommitted => 1,
+            IsolationLevel::ReadCommitted | IsolationLevel::ReadCommittedSnapshot => 2,
+            IsolationLevel::RepeatableRead => 3,
+            IsolationLevel::Serializable => 4,
+            IsolationLevel::Snapshot => 5,
+        };
+        rt.lock_timeout_ms = self.lock_timeout_ms;
+        rt.deadlock_priority = self.deadlock_priority;
+        rt.row_count = self.rowcount as i64;
+        rt.prev_error = self.last_error;
+        rt.ansi_null_dflt_on = self.ansi_null_dflt_on;
+        rt.ansi_defaults = self.ansi_warnings
+            && self.ansi_nulls
+            && self.ansi_padding
+            && self.ansi_null_dflt_on
+            && !self.quoted_identifier
+            && self.implicit_transactions;
+        rt.language = self.language.clone();
+        rt.options_bitmask = self.options_bitmask();
+    }
+
+    pub(super) fn sync_cursor_status(&self) {
+        let mut map = HashMap::new();
+        for (name, c) in &self.cursors {
+            let code = if !c.is_open {
+                -1
+            } else if c.rows.is_empty() {
+                0
+            } else {
+                1
+            };
+            map.insert(("local".to_string(), name.clone()), code);
+        }
+        for (name, c) in &self.global_cursors {
+            let code = if !c.is_open {
+                -1
+            } else if c.rows.is_empty() {
+                0
+            } else {
+                1
+            };
+            map.insert(("global".to_string(), name.clone()), code);
+        }
+        for (name, opt_c) in &self.cursor_vars {
+            let code = match opt_c {
+                None => -2,
+                Some(c) if !c.is_open => -1,
+                Some(c) if c.rows.is_empty() => 0,
+                Some(_) => 1,
+            };
+            map.insert(("variable".to_string(), format!("@{name}")), code);
+            map.insert(("variable".to_string(), name.clone()), code);
+        }
+        self.runtime.write().cursor_status = map;
+    }
+
+    pub(super) fn has_nondefault_planner_set_options(&self) -> bool {
+        !self.ansi_nulls
+            || !self.concat_null_yields_null
+            || !self.quoted_identifier
+            || !self.arithabort
+            || self.arithignore
+            || !self.ansi_warnings
+            || self.rowcount_limit > 0
+    }
+
+    pub(super) fn options_bitmask(&self) -> i32 {
+        let mut mask = 0i32;
+        if self.implicit_transactions {
+            mask |= 2;
+        }
+        if self.cursor_close_on_commit {
+            mask |= 4;
+        }
+        if self.ansi_warnings {
+            mask |= 8;
+        }
+        if self.ansi_padding {
+            mask |= 16;
+        }
+        if self.ansi_nulls {
+            mask |= 32;
+        }
+        if self.arithabort {
+            mask |= 64;
+        }
+        if self.arithignore {
+            mask |= 128;
+        }
+        if self.quoted_identifier {
+            mask |= 256;
+        }
+        if self.nocount {
+            mask |= 512;
+        }
+        if self.ansi_null_dflt_on {
+            mask |= 1024;
+        }
+        if self.concat_null_yields_null {
+            mask |= 4096;
+        }
+        if self.numeric_roundabort {
+            mask |= 8192;
+        }
+        if self.xact_abort {
+            mask |= 16384;
+        }
+        mask
+    }
+
+    pub(super) fn snapshot_table_vars(&self) -> Vec<TableVarSnapshot> {
+        let mut out = Vec::new();
+        for (k, meta) in &self.temp_tables {
+            if !k.starts_with('@') {
+                continue;
+            }
+            let phys = &meta.physical_name;
+            let Ok(ddl) = self.conn.query_row(
+                "SELECT sql FROM sqlite_temp_master WHERE type='table' AND name = ?1",
+                rusqlite::params![phys],
+                |r| r.get::<_, String>(0),
+            ) else {
+                continue;
+            };
+            let mut idx_ddls = Vec::new();
+            if let Ok(mut istmt) = self.conn.prepare(
+                "SELECT sql FROM sqlite_temp_master WHERE type='index' AND tbl_name = ?1 AND sql IS NOT NULL",
+            ) && let Ok(mut irows) = istmt.query(rusqlite::params![phys])
+            {
+                while let Ok(Some(r)) = irows.next() {
+                    if let Ok(s) = r.get::<_, String>(0) {
+                        idx_ddls.push(s);
+                    }
+                }
+            }
+            let mut saved_rows = Vec::new();
+            let sel_sql = format!("SELECT * FROM {}", sqlite_ident(phys));
+            if let Ok(mut qstmt) = self.conn.prepare(&sel_sql) {
+                let ncols = qstmt.column_count();
+                if let Ok(mut qrows) = qstmt.query([]) {
+                    while let Ok(Some(r)) = qrows.next() {
+                        let mut vals = Vec::with_capacity(ncols);
+                        for i in 0..ncols {
+                            vals.push(r.get::<_, rusqlite::types::Value>(i).unwrap_or(rusqlite::types::Value::Null));
+                        }
+                        saved_rows.push(vals);
+                    }
+                }
+            }
+            out.push((phys.clone(), ddl, idx_ddls, saved_rows));
+        }
+        out
+    }
+
+    pub(super) fn restore_table_vars(&self, snap: Vec<TableVarSnapshot>) {
+        for (phys, ddl, idx_ddls, rows) in snap {
+            let _ = self
+                .conn
+                .execute_batch(&format!("DROP TABLE IF EXISTS {}", sqlite_ident(&phys)));
+            if self.conn.execute_batch(&ddl).is_err() {
+                continue;
+            }
+            for idx_sql in idx_ddls {
+                let _ = self.conn.execute_batch(&idx_sql);
+            }
+            if let Some(first) = rows.first()
+                && !first.is_empty()
+            {
+                let placeholders: Vec<String> = (1..=first.len()).map(|i| format!("?{i}")).collect();
+                let ins_sql = format!(
+                    "INSERT INTO {} VALUES ({})",
+                    sqlite_ident(&phys),
+                    placeholders.join(", ")
+                );
+                if let Ok(mut stmt) = self.conn.prepare(&ins_sql) {
+                    for row in rows {
+                        let _ = stmt.execute(rusqlite::params_from_iter(row.iter()));
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn prune_rolled_back_temp_tables(&mut self) {
+        let stale: Vec<String> = self
+            .temp_tables
+            .iter()
+            .filter(|(k, meta)| {
+                !k.starts_with('@')
+                    && self
+                        .conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM sqlite_temp_master WHERE type='table' AND name = ?1",
+                            rusqlite::params![&meta.physical_name],
+                            |r| r.get::<_, i64>(0),
+                        )
+                        .unwrap_or(0)
+                        == 0
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in stale {
+            self.temp_tables.remove(&k);
+        }
+    }
+
+
+    #[inline(never)]
+    pub(super) fn exec_crypto_or_approle_stmt(
+        &mut self,
+        stmt: &Stmt,
+        outputs: &mut Vec<ExecOutput>,
+    ) -> Result<FlowSignal, SqlError> {
+        match stmt {
+            Stmt::CreateSymmetricKey {
+                name,
+                algorithm,
+                encryptor_cert,
+                password,
+            } => {
+                pockettsql_catalog::tde::create_symmetric_key(
+                    &self.conn,
+                    name,
+                    algorithm,
+                    encryptor_cert.as_deref(),
+                    password.as_deref(),
+                )?;
+                Ok(FlowSignal::None)
+            }
+            Stmt::OpenSymmetricKey {
+                name,
+                decryptor_cert,
+                password,
+            } => {
+                let (guid, key) = pockettsql_catalog::tde::open_symmetric_key(
+                    &self.conn,
+                    name,
+                    decryptor_cert.as_deref(),
+                    password.as_deref(),
+                )?;
+                self.runtime.write().open_symmetric_keys.insert(guid, key);
+                Ok(FlowSignal::None)
+            }
+            Stmt::CloseSymmetricKey { name } => {
+                match name {
+                    None => self.runtime.write().open_symmetric_keys.clear(),
+                    Some(kname) => {
+                        let guid_opt: Option<Vec<u8>> = self
+                            .conn
+                            .query_row(
+                                "SELECT key_guid FROM __sys_symmetric_keys WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                                params![kname],
+                                |r| r.get(0),
+                            )
+                            .optional()
+                            .map_err(|e| self.map_sqlite_err(e))?;
+                        if let Some(gv) = guid_opt
+                            && gv.len() == 16
+                        {
+                            let mut g = [0u8; 16];
+                            g.copy_from_slice(&gv);
+                            self.runtime.write().open_symmetric_keys.remove(&g);
+                        }
+                    }
+                }
+                Ok(FlowSignal::None)
+            }
+            Stmt::DropSymmetricKey { name, if_exists } => {
+                let guid_opt: Option<Vec<u8>> = self
+                    .conn
+                    .query_row(
+                        "SELECT key_guid FROM __sys_symmetric_keys WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                        params![name],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| self.map_sqlite_err(e))?;
+                pockettsql_catalog::tde::drop_symmetric_key(&self.conn, name, *if_exists)?;
+                if let Some(gv) = guid_opt
+                    && gv.len() == 16
+                {
+                    let mut g = [0u8; 16];
+                    g.copy_from_slice(&gv);
+                    self.runtime.write().open_symmetric_keys.remove(&g);
+                }
+                Ok(FlowSignal::None)
+            }
+            Stmt::CreateAsymmetricKey {
+                name,
+                algorithm,
+                password,
+            } => {
+                pockettsql_catalog::tde::create_asymmetric_key(
+                    &self.conn,
+                    name,
+                    algorithm,
+                    password.as_deref(),
+                )?;
+                Ok(FlowSignal::None)
+            }
+            Stmt::DropAsymmetricKey { name, if_exists } => {
+                pockettsql_catalog::tde::drop_asymmetric_key(&self.conn, name, *if_exists)?;
+                Ok(FlowSignal::None)
+            }
+            Stmt::CreateApplicationRole {
+                name,
+                password,
+                default_schema,
+            } => {
+                crate::security::check_security_admin(
+                    &self.conn,
+                    self.current_user_name(),
+                    self.is_current_principal_sysadmin(),
+                )?;
+                crate::security::exec_create_application_role(
+                    &self.conn,
+                    name,
+                    password,
+                    default_schema.as_deref(),
+                )?;
+                outputs.push(ExecOutput::RowCount {
+                    count: 0,
+                    is_select: false,
+                });
+                Ok(FlowSignal::None)
+            }
+            Stmt::AlterApplicationRole {
+                name,
+                new_name,
+                password,
+                default_schema,
+            } => {
+                crate::security::check_security_admin(
+                    &self.conn,
+                    self.current_user_name(),
+                    self.is_current_principal_sysadmin(),
+                )?;
+                crate::security::exec_alter_application_role(
+                    &self.conn,
+                    name,
+                    new_name.as_deref(),
+                    password.as_deref(),
+                    default_schema.as_deref(),
+                )?;
+                outputs.push(ExecOutput::RowCount {
+                    count: 0,
+                    is_select: false,
+                });
+                Ok(FlowSignal::None)
+            }
+            Stmt::DropApplicationRole { name, if_exists } => {
+                crate::security::check_security_admin(
+                    &self.conn,
+                    self.current_user_name(),
+                    self.is_current_principal_sysadmin(),
+                )?;
+                crate::security::exec_drop_application_role(&self.conn, name, *if_exists)?;
+                outputs.push(ExecOutput::RowCount {
+                    count: 0,
+                    is_select: false,
+                });
+                Ok(FlowSignal::None)
+            }
+            _ => Ok(FlowSignal::None),
+        }
+    }
+
+    pub(crate) fn current_user_name(&self) -> &str {
+        self.user_stack.last().map(|s| s.as_str()).unwrap_or("dbo")
+    }
+
+    pub(super) fn collect_xml_vars(&self) -> HashMap<String, String> {
+        self.vars
+            .iter()
+            .filter(|(_, (_, v))| !v.is_null())
+            .map(|(k, (_, v))| (k.clone(), v.to_display_string()))
+            .collect()
+    }
+
+    pub(super) fn check_select_permissions(&self, sel: &SelectStmt) -> Result<(), SqlError> {
+        if self.is_current_principal_sysadmin() {
+            return Ok(());
+        }
+        let user = self.current_user_name();
+        if user.eq_ignore_ascii_case("dbo") || user.eq_ignore_ascii_case("sa") {
+            return Ok(());
+        }
+        let mut cte_names: Vec<String> = sel
+            .ctes
+            .iter()
+            .map(|c| c.name.to_ascii_lowercase())
+            .collect();
+        for c in &sel.ctes {
+            self.check_select_permissions_inner(&c.query, user, &cte_names)?;
+        }
+        self.check_set_expr_permissions(&sel.body, user, &mut cte_names)
+    }
+
+    pub(super) fn check_select_permissions_inner(
+        &self,
+        sel: &SelectStmt,
+        user: &str,
+        outer_ctes: &[String],
+    ) -> Result<(), SqlError> {
+        let mut cte_names = outer_ctes.to_vec();
+        for c in &sel.ctes {
+            cte_names.push(c.name.to_ascii_lowercase());
+            self.check_select_permissions_inner(&c.query, user, &cte_names)?;
+        }
+        self.check_set_expr_permissions(&sel.body, user, &mut cte_names)
+    }
+
+    pub(super) fn check_set_expr_permissions(
+        &self,
+        se: &SetExpr,
+        user: &str,
+        cte_names: &mut Vec<String>,
+    ) -> Result<(), SqlError> {
+        match se {
+            SetExpr::Query(q) => {
+                for tref in &q.from {
+                    self.check_table_factor_permissions(&tref.factor, user, cte_names)?;
+                    for j in &tref.joins {
+                        self.check_table_factor_permissions(&j.right, user, cte_names)?;
+                    }
+                }
+                Ok(())
+            }
+            SetExpr::SetOp { left, right, .. } => {
+                self.check_set_expr_permissions(left, user, cte_names)?;
+                self.check_set_expr_permissions(right, user, cte_names)
+            }
+            SetExpr::Parenthesized(inner) => self.check_select_permissions_inner(inner, user, cte_names),
+        }
+    }
+
+    pub(super) fn check_table_factor_permissions(
+        &self,
+        tf: &TableFactor,
+        user: &str,
+        cte_names: &[String],
+    ) -> Result<(), SqlError> {
+        match tf {
+            TableFactor::Table { name, .. } => {
+                if is_temp_or_var_obj(name)
+                    || (name.schema_name().is_none()
+                        && cte_names.contains(&name.table_name().to_ascii_lowercase()))
+                {
+                    return Ok(());
+                }
+                let schema = name.schema_name().unwrap_or("dbo");
+                if schema.eq_ignore_ascii_case("sys")
+                    || schema.eq_ignore_ascii_case("INFORMATION_SCHEMA")
+                {
+                    return Ok(());
+                }
+                if let Some(tm) = find_table(&self.conn, schema, name.table_name())? {
+                    let db_now = self.current_db();
+                    crate::security::check_object_permission_with_chain(
+                        &self.conn,
+                        &db_now,
+                        user,
+                        tm.object_id,
+                        "SELECT",
+                        self.ownership_chain_schema.as_deref(),
+                    )?;
+                }
+                Ok(())
+            }
+            TableFactor::Derived { query, .. } => {
+                self.check_select_permissions_inner(query, user, cte_names)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    pub(super) fn has_any_disabled_clustered_cached(&self) -> bool {
+        if self.tx_had_ddl {
+            return self
+                .conn
+                .prepare_cached(
+                    "SELECT 1 FROM __sys_indexes WHERE index_id = 1 AND is_disabled = 1 LIMIT 1",
+                )
+                .and_then(|mut s| s.exists([]))
+                .unwrap_or(false);
+        }
+        let cur_ver = self.db_schema_ver.load(Ordering::Acquire);
+        self.catalog_cache.sync_ver(cur_ver);
+        {
+            let guard = self.catalog_cache.inner.read();
+            if let Some(flag) = guard.has_any_disabled_clustered {
+                return flag;
+            }
+        }
+        let val = self
+            .conn
+            .prepare_cached(
+                "SELECT 1 FROM __sys_indexes WHERE index_id = 1 AND is_disabled = 1 LIMIT 1",
+            )
+            .and_then(|mut s| s.exists([]))
+            .unwrap_or(false);
+        let mut guard = self.catalog_cache.inner.write();
+        if guard.schema_ver == cur_ver {
+            guard.has_any_disabled_clustered = Some(val);
+        }
+        val
+    }
+
+    pub(super) fn has_disabled_clustered_index(&self, object_id: i64) -> bool {
+        if !self.has_any_disabled_clustered_cached() {
+            return false;
+        }
+        self.conn
+            .prepare_cached(
+                "SELECT 1 FROM __sys_indexes WHERE object_id = ?1 AND index_id = 1 AND is_disabled = 1 LIMIT 1",
+            )
+            .and_then(|mut s| s.exists(params![object_id]))
+            .unwrap_or(false)
+    }
+
+    pub(super) fn check_table_clustered_index_enabled(
+        &self,
+        object_id: i64,
+        display_name: &str,
+    ) -> Result<(), SqlError> {
+        if !self.has_any_disabled_clustered_cached() {
+            return Ok(());
+        }
+        let disabled_idx: Option<String> = self
+            .conn
+            .prepare_cached(
+                "SELECT name FROM __sys_indexes WHERE object_id = ?1 AND index_id = 1 AND is_disabled = 1 LIMIT 1",
+            )
+            .map_err(|e| SqlError::internal(e.to_string()))?
+            .query_row(params![object_id], |r| r.get(0))
+            .optional()
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        if let Some(idx_name) = disabled_idx {
+            return Err(SqlError::new(
+                8655,
+                16,
+                1,
+                format!(
+                    "The query processor is unable to produce a plan because the index '{idx_name}' on table or view '{display_name}' is disabled."
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_select_disabled_clustered_indexes(&self, sel: &SelectStmt) -> Result<(), SqlError> {
+        if !self.has_any_disabled_clustered_cached() {
+            return Ok(());
+        }
+        let mut tables: Vec<&ObjectName> = Vec::new();
+        collect_table_names_from_set_expr(&sel.body, &mut tables);
+        for cte in &sel.ctes {
+            collect_table_names_from_set_expr(&cte.query.body, &mut tables);
+        }
+        for name in tables {
+            if is_temp_or_var_obj(name) {
+                continue;
+            }
+            let schema = name.schema_name().unwrap_or("dbo");
+            if let Some(tm) = self.find_table_cached(schema, name.table_name())? {
+                self.check_table_clustered_index_enabled(tm.object_id, &name.display())?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn exec_alter_index(
+        &self,
+        index_name: Option<&str>,
+        table: &ObjectName,
+        action: AlterIndexAction,
+    ) -> Result<(), SqlError> {
+        let tm = self.resolve_user_table(table)?;
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT index_id, name, is_unique, is_disabled, columns_json, filter_definition FROM __sys_indexes WHERE object_id = ?1 ORDER BY index_id",
+            )
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        let all_idxs: Vec<(i64, String, bool, bool, String, Option<String>)> = stmt
+            .query_map(params![tm.object_id], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)? != 0,
+                    r.get::<_, i64>(3)? != 0,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                ))
+            })
+            .map_err(|e| SqlError::internal(e.to_string()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        drop(stmt);
+
+        let matching: Vec<_> = all_idxs
+            .into_iter()
+            .filter(|(_, nm, _, _, _, _)| match index_name {
+                Some(target) => nm.eq_ignore_ascii_case(target),
+                None => true,
+            })
+            .collect();
+        if index_name.is_some() && matching.is_empty() {
+            return Err(SqlError::new(
+                1088,
+                16,
+                1,
+                format!(
+                    "Cannot find the index '{}' because it does not exist or you do not have permission.",
+                    index_name.unwrap_or("")
+                ),
+            ));
+        }
+
+        for (idx_id, nm, is_unique, is_disabled, cols_json, filter_def) in matching {
+            let idx_phys = format!("{}__{}", tm.physical_name, nm.to_ascii_lowercase());
+            let (idx_qual, tbl_bare) = match tm.physical_name.split_once('.') {
+                Some((sch_alias, bare)) => (
+                    format!("{}.{}", sqlite_ident(sch_alias), sqlite_ident(&idx_phys)),
+                    sqlite_ident(bare),
+                ),
+                None => (sqlite_ident(&idx_phys), sqlite_ident(&tm.physical_name)),
+            };
+            match action {
+                AlterIndexAction::Disable => {
+                    self.conn
+                        .execute(
+                            "UPDATE __sys_indexes SET is_disabled = 1 WHERE object_id = ?1 AND index_id = ?2",
+                            params![tm.object_id, idx_id],
+                        )
+                        .map_err(|e| SqlError::internal(e.to_string()))?;
+                    if idx_id > 1 {
+                        self.conn
+                            .execute_batch(&format!("DROP INDEX IF EXISTS {idx_qual}"))
+                            .map_err(|e| SqlError::internal(e.to_string()))?;
+                    }
+                }
+                AlterIndexAction::Rebuild => {
+                    if idx_id > 1 {
+                        self.conn
+                            .execute_batch(&format!("DROP INDEX IF EXISTS {idx_qual}"))
+                            .map_err(|e| SqlError::internal(e.to_string()))?;
+                        let mut ic_stmt = self
+                            .conn
+                            .prepare(
+                                r#"
+                                SELECT c.name, ic.is_descending_key, ic.is_included_column
+                                FROM __sys_index_columns ic
+                                JOIN __sys_columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
+                                WHERE ic.object_id = ?1 AND ic.index_id = ?2
+                                ORDER BY ic.is_included_column ASC, ic.key_ordinal ASC, ic.index_column_id ASC
+                                "#,
+                            )
+                            .map_err(|e| SqlError::internal(e.to_string()))?;
+                        let ic_cols: Vec<(String, bool, bool)> = ic_stmt
+                            .query_map(params![tm.object_id, idx_id], |r| {
+                                Ok((
+                                    r.get::<_, String>(0)?,
+                                    r.get::<_, i64>(1)? != 0,
+                                    r.get::<_, i64>(2)? != 0,
+                                ))
+                            })
+                            .map_err(|e| SqlError::internal(e.to_string()))?
+                            .collect::<Result<Vec<_>, _>>()
+                            .map_err(|e| SqlError::internal(e.to_string()))?;
+                        let mut col_exprs: Vec<String> = Vec::new();
+                        if !ic_cols.is_empty() {
+                            let mut key_names = Vec::new();
+                            for (cname, is_desc, is_inc) in ic_cols {
+                                if !is_inc {
+                                    let dir = if is_desc { "DESC" } else { "ASC" };
+                                    col_exprs.push(format!("{} {dir}", sqlite_ident(&cname)));
+                                    key_names.push(cname);
+                                } else if !is_unique
+                                    && !key_names.iter().any(|k| k.eq_ignore_ascii_case(&cname))
+                                {
+                                    col_exprs.push(format!("{} ASC", sqlite_ident(&cname)));
+                                }
+                            }
+                        } else {
+                            let parsed_cols: Vec<String> = if cols_json.trim().starts_with('[') {
+                                serde_json::from_str(&cols_json).unwrap_or_default()
+                            } else {
+                                cols_json
+                                    .split(',')
+                                    .map(|s| s.trim().to_string())
+                                    .filter(|s| !s.is_empty())
+                                    .collect()
+                            };
+                            for cname in parsed_cols {
+                                col_exprs.push(format!("{} ASC", sqlite_ident(&cname)));
+                            }
+                        }
+                        if !col_exprs.is_empty() {
+                            let uniq = if is_unique { "UNIQUE " } else { "" };
+                            let where_sql = filter_def
+                                .as_deref()
+                                .filter(|w| !w.trim().is_empty())
+                                .map(|w| format!(" WHERE {w}"))
+                                .unwrap_or_default();
+                            let sql = format!(
+                                "CREATE {uniq}INDEX {idx_qual} ON {tbl_bare} ({}){where_sql}",
+                                col_exprs.join(", ")
+                            );
+                            if let Err(e) = self.conn.execute_batch(&sql) {
+                                if matches!(
+                                    e,
+                                    rusqlite::Error::SqliteFailure(
+                                        rusqlite::ffi::Error {
+                                            code: rusqlite::ErrorCode::ConstraintViolation,
+                                            ..
+                                        },
+                                        _
+                                    )
+                                ) {
+                                    return Err(SqlError::new(
+                                        1505,
+                                        16,
+                                        1,
+                                        format!(
+                                            "The CREATE UNIQUE INDEX statement terminated because a duplicate key was found for the object name '{}' and the index name '{nm}'.",
+                                            table.display()
+                                        ),
+                                    ));
+                                }
+                                return Err(self.map_sqlite_err(e));
+                            }
+                        }
+                    }
+                    self.conn
+                        .execute(
+                            "UPDATE __sys_indexes SET is_disabled = 0 WHERE object_id = ?1 AND index_id = ?2",
+                            params![tm.object_id, idx_id],
+                        )
+                        .map_err(|e| SqlError::internal(e.to_string()))?;
+                }
+                AlterIndexAction::Reorganize => {
+                    if is_disabled && index_name.is_some() {
+                        return Err(SqlError::new(
+                            2552,
+                            16,
+                            1,
+                            format!(
+                                "The index '{nm}' on table '{}' cannot be reorganized because it is disabled.",
+                                table.display()
+                            ),
+                        ));
+                    }
+                    let _ = self.conn.execute_batch("PRAGMA optimize;");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_with_ddl_trigger<F>(
+        &mut self,
+        event_type: &str,
+        schema_name: &str,
+        object_name: &str,
+        object_type: &str,
+        tsql_cmd: &str,
+        outputs: &mut Vec<ExecOutput>,
+        ddl_op: F,
+    ) -> Result<(), SqlError>
+    where
+        F: FnOnce(&mut Self) -> Result<(), SqlError>,
+    {
+        if self.in_ddl_trigger {
+            return ddl_op(self);
+        }
+        let db_trigs = find_ddl_triggers(&self.conn, 0)?;
+        let srv_trigs = {
+            let cur_db = self.current_db();
+            if cur_db.eq_ignore_ascii_case("master") {
+                find_ddl_triggers(&self.conn, 100)?
+            } else {
+                let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(
+                    "master",
+                    &self.runtime.read().login_name,
+                )));
+                let (_, mconn) = self.instance.open_database_connection("master", rt)?;
+                find_ddl_triggers(&mconn, 100)?
+            }
+        };
+        let matching: Vec<_> = db_trigs
+            .into_iter()
+            .chain(srv_trigs)
+            .filter(|t| !t.is_disabled && ddl_event_matches(&t.ddl_events, event_type))
+            .collect();
+        if matching.is_empty() {
+            return ddl_op(self);
+        }
+
+        let sp_name = format!("__ddl_trig_sp_{}", self.trigger_depth);
+        self.conn
+            .execute_batch(&format!("SAVEPOINT \"{sp_name}\""))
+            .map_err(|e| self.map_sqlite_err(e))?;
+
+        if let Err(e) = ddl_op(self) {
+            let _ = self.conn.execute_batch(&format!(
+                "ROLLBACK TO SAVEPOINT \"{sp_name}\"; RELEASE SAVEPOINT \"{sp_name}\";"
+            ));
+            return Err(e);
+        }
+
+        let xml = build_eventdata_xml(
+            event_type,
+            schema_name,
+            object_name,
+            object_type,
+            tsql_cmd,
+            self.session_id as u32,
+            &self.current_db(),
+            &self.runtime.read().login_name,
+            self.current_user_name(),
+        );
+        let prev_in_ddl = self.in_ddl_trigger;
+        let prev_rb = self.ddl_trigger_rolled_back;
+        let prev_eventdata = self.runtime.read().eventdata_xml.clone();
+        self.runtime.write().eventdata_xml = Some(xml);
+        self.in_ddl_trigger = true;
+        self.ddl_trigger_rolled_back = false;
+        self.trigger_depth += 1;
+        self.nestlevel += 1;
+
+        let mut trig_res: Result<(), SqlError> = Ok(());
+        for trig in matching {
+            if let Ok(parsed) = parse_batch(&trig.definition)
+                && let Some(Stmt::CreateTrigger(ct)) = parsed.statements.first()
+            {
+                for st in &ct.body {
+                    match self.exec_stmt(st, outputs) {
+                        Ok(FlowSignal::Return(_)) | Ok(FlowSignal::None) => {}
+                        Ok(_) => {}
+                        Err(err) => {
+                            trig_res = Err(err);
+                            break;
+                        }
+                    }
+                    if self.ddl_trigger_rolled_back {
+                        break;
+                    }
+                }
+            }
+            if trig_res.is_err() || self.ddl_trigger_rolled_back {
+                break;
+            }
+        }
+
+        self.trigger_depth -= 1;
+        self.nestlevel -= 1;
+        self.in_ddl_trigger = prev_in_ddl;
+        let was_rb = self.ddl_trigger_rolled_back;
+        self.ddl_trigger_rolled_back = prev_rb;
+        self.runtime.write().eventdata_xml = prev_eventdata;
+
+        if was_rb || trig_res.is_err() {
+            let _ = self.conn.execute_batch(&format!(
+                "ROLLBACK TO SAVEPOINT \"{sp_name}\"; RELEASE SAVEPOINT \"{sp_name}\";"
+            ));
+            self.invalidate_db_schema();
+            return match trig_res {
+                Err(e) => Err(e),
+                Ok(()) => Err(SqlError::new(
+                    3609,
+                    16,
+                    1,
+                    "The transaction ended in the trigger. The batch has been aborted.",
+                )),
+            };
+        }
+
+        self.conn
+            .execute_batch(&format!("RELEASE SAVEPOINT \"{sp_name}\""))
+            .map_err(|e| self.map_sqlite_err(e))?;
+        Ok(())
+    }
+}
+
+
+pub(super) fn ddl_event_matches(configured: &[String], event_type: &str) -> bool {
+    let ev = event_type.to_ascii_uppercase();
+    for raw in configured {
+        let g = raw.trim().to_ascii_uppercase();
+        if g == ev || g == "DDL_EVENTS" || g == "DDL_DATABASE_LEVEL_EVENTS" || g == "DDL_SERVER_LEVEL_EVENTS" {
+            return true;
+        }
+        let matched = match g.as_str() {
+            "DDL_TABLE_VIEW_EVENTS" => matches!(
+                ev.as_str(),
+                "CREATE_TABLE"
+                    | "ALTER_TABLE"
+                    | "DROP_TABLE"
+                    | "CREATE_VIEW"
+                    | "ALTER_VIEW"
+                    | "DROP_VIEW"
+            ),
+            "DDL_TABLE_EVENTS" => {
+                matches!(ev.as_str(), "CREATE_TABLE" | "ALTER_TABLE" | "DROP_TABLE")
+            }
+            "DDL_VIEW_EVENTS" => matches!(ev.as_str(), "CREATE_VIEW" | "ALTER_VIEW" | "DROP_VIEW"),
+            "DDL_INDEX_EVENTS" => {
+                matches!(ev.as_str(), "CREATE_INDEX" | "ALTER_INDEX" | "DROP_INDEX")
+            }
+            "DDL_PROCEDURE_EVENTS" => matches!(
+                ev.as_str(),
+                "CREATE_PROCEDURE" | "ALTER_PROCEDURE" | "DROP_PROCEDURE"
+            ),
+            "DDL_FUNCTION_EVENTS" => matches!(
+                ev.as_str(),
+                "CREATE_FUNCTION" | "ALTER_FUNCTION" | "DROP_FUNCTION"
+            ),
+            "DDL_TRIGGER_EVENTS" => matches!(
+                ev.as_str(),
+                "CREATE_TRIGGER" | "ALTER_TRIGGER" | "DROP_TRIGGER"
+            ),
+            "DDL_PROGRAMMING_EVENTS" => matches!(
+                ev.as_str(),
+                "CREATE_PROCEDURE"
+                    | "ALTER_PROCEDURE"
+                    | "DROP_PROCEDURE"
+                    | "CREATE_FUNCTION"
+                    | "ALTER_FUNCTION"
+                    | "DROP_FUNCTION"
+                    | "CREATE_TRIGGER"
+                    | "ALTER_TRIGGER"
+                    | "DROP_TRIGGER"
+            ),
+            _ => false,
+        };
+        if matched {
+            return true;
+        }
+    }
+    false
+}
+
+pub(super) fn xml_escape_text(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_eventdata_xml(
+    event_type: &str,
+    schema_name: &str,
+    object_name: &str,
+    object_type: &str,
+    tsql_cmd: &str,
+    spid: u32,
+    db_name: &str,
+    login_name: &str,
+    user_name: &str,
+) -> String {
+    let post_time = chrono::Utc::now()
+        .naive_utc()
+        .format("%Y-%m-%dT%H:%M:%S%.3f")
+        .to_string();
+    format!(
+        "<EVENT_INSTANCE><EventType>{}</EventType><PostTime>{}</PostTime><SPID>{}</SPID><ServerName>pockettsql</ServerName><LoginName>{}</LoginName><UserName>{}</UserName><DatabaseName>{}</DatabaseName><SchemaName>{}</SchemaName><ObjectName>{}</ObjectName><ObjectType>{}</ObjectType><TSQLCommand><SetOptions ANSI_NULLS=\"ON\" /><CommandText>{}</CommandText></TSQLCommand></EVENT_INSTANCE>",
+        xml_escape_text(event_type),
+        post_time,
+        spid,
+        xml_escape_text(login_name),
+        xml_escape_text(user_name),
+        xml_escape_text(db_name),
+        xml_escape_text(schema_name),
+        xml_escape_text(object_name),
+        xml_escape_text(object_type),
+        xml_escape_text(tsql_cmd),
+    )
+}

@@ -1,0 +1,2255 @@
+use super::format_mstvf::*;
+use super::helpers::*;
+use super::*;
+
+impl Session {
+    pub(super) fn exec_stmt_secondary(
+        &mut self,
+        stmt: &Stmt,
+        outputs: &mut Vec<ExecOutput>,
+    ) -> Result<FlowSignal, SqlError> {
+        match stmt {
+            Stmt::BackupDatabase { name, disk_path } => {
+                self.instance.backup_database(name, disk_path)?;
+                outputs.push(ExecOutput::Message(format!(
+                    "Processed database '{name}' backup to '{disk_path}'."
+                )));
+                Ok(FlowSignal::None)
+            }
+            Stmt::BackupLog { name, disk_path } => {
+                let entries = self.instance.backup_log(name, disk_path)?;
+                outputs.push(ExecOutput::Message(format!(
+                    "BACKUP LOG successfully processed {entries} log record(s) for database '{name}' to '{disk_path}'."
+                )));
+                Ok(FlowSignal::None)
+            }
+            Stmt::RestoreDatabase {
+                name,
+                disk_path,
+                replace,
+                stop_at,
+                recovery,
+            } => {
+                let canonical = self
+                    .instance
+                    .resolve_database_name(name)?
+                    .unwrap_or_else(|| name.clone());
+                if disk_path.is_empty() && *recovery {
+                    self.instance.set_database_restoring(&canonical, false);
+                    outputs.push(ExecOutput::Message(format!(
+                        "RESTORE DATABASE successfully recovered database '{name}'."
+                    )));
+                    return Ok(FlowSignal::None);
+                }
+                let backup_ts_ms = self
+                    .instance
+                    .restore_database_with_ts(name, disk_path, *replace)?;
+                let canonical = self
+                    .instance
+                    .resolve_database_name(name)?
+                    .unwrap_or(canonical);
+                if let Some(stop_str) = stop_at {
+                    let stop_ms = pockettsql_catalog::parse_stop_at_utc_ms(stop_str)?;
+                    let entries = self
+                        .instance
+                        .wal_archiver()
+                        .entries_between(&canonical, backup_ts_ms, stop_ms)?;
+                    if !entries.is_empty() {
+                        let mut replay = Self::new_replay_session(
+                            Arc::clone(&self.instance),
+                            &canonical,
+                            Arc::clone(&self.metrics),
+                            Arc::clone(&self.parse_cache),
+                        )?;
+                        for entry in entries {
+                            replay.execute_batch(&entry.sql)?;
+                        }
+                    }
+                }
+                self.instance.set_database_restoring(&canonical, !*recovery);
+                if *recovery && self.current_db().eq_ignore_ascii_case(&canonical) {
+                    let (_, new_conn) = self
+                        .instance
+                        .open_database_connection(&canonical, Arc::clone(&self.runtime))?;
+                    self.fast_stmts.clear();
+                    self.conn = new_conn;
+                    self.attach_scalar_udf_hook();
+                    self.refresh_db_schema_handle(&canonical);
+                }
+                outputs.push(ExecOutput::Message(format!(
+                    "RESTORE DATABASE successfully processed database '{name}' from '{disk_path}'."
+                )));
+                Ok(FlowSignal::None)
+            }
+            Stmt::RestoreLog {
+                name,
+                disk_path,
+                stop_at,
+                recovery,
+            } => {
+                let canonical = self
+                    .instance
+                    .resolve_database_name(name)?
+                    .unwrap_or_else(|| name.clone());
+                let stop_ms = match stop_at {
+                    Some(s) => Some(pockettsql_catalog::parse_stop_at_utc_ms(s)?),
+                    None => None,
+                };
+                let entries = self
+                    .instance
+                    .read_log_backup(&canonical, disk_path, stop_ms)?;
+                if !entries.is_empty() {
+                    let mut replay = Self::new_replay_session(
+                        Arc::clone(&self.instance),
+                        &canonical,
+                        Arc::clone(&self.metrics),
+                        Arc::clone(&self.parse_cache),
+                    )?;
+                    for entry in entries {
+                        replay.execute_batch(&entry.sql)?;
+                    }
+                }
+                if *recovery {
+                    self.instance.set_database_restoring(&canonical, false);
+                    if self.current_db().eq_ignore_ascii_case(&canonical) {
+                        let (_, new_conn) = self
+                            .instance
+                            .open_database_connection(&canonical, Arc::clone(&self.runtime))?;
+                        self.fast_stmts.clear();
+                        self.conn = new_conn;
+                        self.attach_scalar_udf_hook();
+                        self.refresh_db_schema_handle(&canonical);
+                    }
+                }
+                outputs.push(ExecOutput::Message(format!(
+                    "RESTORE LOG successfully processed database '{name}' from '{disk_path}'."
+                )));
+                Ok(FlowSignal::None)
+            }
+            Stmt::Merge(m) => {
+                let target_oid = if !is_temp_or_var_obj(&m.target) {
+                    let s = m.target.schema_name().unwrap_or("dbo");
+                    find_table(&self.conn, s, m.target.table_name())?.map(|t| t.object_id)
+                } else {
+                    None
+                };
+                let prev_verb = self.current_dml_verb;
+                let prev_oid = self.current_dml_target_oid;
+                self.current_dml_verb = "MERGE";
+                self.current_dml_target_oid = target_oid;
+                let res = crate::merge::execute_merge(self, m, outputs);
+                self.current_dml_verb = prev_verb;
+                self.current_dml_target_oid = prev_oid;
+                res?;
+                Ok(FlowSignal::None)
+            }
+            Stmt::AlterTable(at) => {
+                let sch = at.name.schema_name().unwrap_or("dbo");
+                let cmd_txt = format!("ALTER TABLE {}", at.name.display());
+                self.run_with_ddl_trigger(
+                    "ALTER_TABLE",
+                    sch,
+                    at.name.table_name(),
+                    "TABLE",
+                    &cmd_txt,
+                    outputs,
+                    |s| execute_alter_table(&s.conn, at),
+                )?;
+                outputs.push(ExecOutput::RowCount {
+                    count: 0,
+                    is_select: false,
+                });
+                Ok(FlowSignal::None)
+            }
+            Stmt::CreateIndex(ci) => {
+                let tbl = ci.table.table_name();
+                if tbl.starts_with("##") {
+                    let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(
+                        "tempdb",
+                        &self.runtime.read().login_name,
+                    )));
+                    let (_, tconn) = self.instance.open_database_connection("tempdb", rt)?;
+                    execute_create_index(&tconn, ci)?;
+                } else if tbl.starts_with('#') {
+                    let meta = self
+                        .find_temp_table(tbl)
+                        .ok_or_else(|| SqlError::invalid_object(&ci.table.display()))?;
+                    execute_create_index_on_meta(&self.conn, &meta, ci, false)?;
+                } else {
+                    let sch = ci.table.schema_name().unwrap_or("dbo");
+                    let cmd_txt = format!("CREATE INDEX {} ON {}", ci.name, ci.table.display());
+                    self.run_with_ddl_trigger(
+                        "CREATE_INDEX",
+                        sch,
+                        &ci.name,
+                        "INDEX",
+                        &cmd_txt,
+                        outputs,
+                        |s| execute_create_index(&s.conn, ci),
+                    )?;
+                }
+                outputs.push(ExecOutput::RowCount {
+                    count: 0,
+                    is_select: false,
+                });
+                Ok(FlowSignal::None)
+            }
+            Stmt::DropIndex {
+                name,
+                table,
+                if_exists,
+            } => {
+                if let Some(tbl_obj) = table {
+                    let tbl = tbl_obj.table_name();
+                    if tbl.starts_with("##") {
+                        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(
+                            "tempdb",
+                            &self.runtime.read().login_name,
+                        )));
+                        let (_, tconn) = self.instance.open_database_connection("tempdb", rt)?;
+                        execute_drop_index(&tconn, name, Some(tbl_obj), *if_exists)?;
+                    } else if tbl.starts_with('#') {
+                        if let Some(meta) = self.find_temp_table(tbl) {
+                            execute_drop_index_on_meta(&self.conn, &meta, name, false)?;
+                        } else if !*if_exists {
+                            return Err(SqlError::new(
+                                3701,
+                                11,
+                                7,
+                                format!(
+                                    "Cannot drop the index '{name}', because it does not exist or you do not have permission."
+                                ),
+                            ));
+                        }
+                    } else {
+                        let sch = tbl_obj.schema_name().unwrap_or("dbo");
+                        let cmd_txt = format!("DROP INDEX {name} ON {}", tbl_obj.display());
+                        self.run_with_ddl_trigger(
+                            "DROP_INDEX",
+                            sch,
+                            name,
+                            "INDEX",
+                            &cmd_txt,
+                            outputs,
+                            |s| execute_drop_index(&s.conn, name, Some(tbl_obj), *if_exists),
+                        )?;
+                    }
+                } else {
+                    execute_drop_index(&self.conn, name, None, *if_exists)?;
+                }
+                outputs.push(ExecOutput::RowCount {
+                    count: 0,
+                    is_select: false,
+                });
+                Ok(FlowSignal::None)
+            }
+            Stmt::AlterIndex {
+                index_name,
+                table,
+                action,
+            } => {
+                let sch = table.schema_name().unwrap_or("dbo").to_string();
+                let target_nm = index_name.clone().unwrap_or_else(|| "ALL".to_string());
+                let cmd_txt = format!("ALTER INDEX {target_nm} ON {}", table.display());
+                self.run_with_ddl_trigger(
+                    "ALTER_INDEX",
+                    &sch,
+                    &target_nm,
+                    "INDEX",
+                    &cmd_txt,
+                    outputs,
+                    |s| s.exec_alter_index(index_name.as_deref(), table, *action),
+                )?;
+                outputs.push(ExecOutput::RowCount {
+                    count: 0,
+                    is_select: false,
+                });
+                Ok(FlowSignal::None)
+            }
+            Stmt::CreateFullTextCatalog { name, is_default } => {
+                create_fulltext_catalog(&self.conn, name, *is_default)?;
+                outputs.push(ExecOutput::RowCount {
+                    count: 0,
+                    is_select: false,
+                });
+                Ok(FlowSignal::None)
+            }
+            Stmt::DropFullTextCatalog { name } => {
+                drop_fulltext_catalog(&self.conn, name)?;
+                outputs.push(ExecOutput::RowCount {
+                    count: 0,
+                    is_select: false,
+                });
+                Ok(FlowSignal::None)
+            }
+            Stmt::CreateFullTextIndex {
+                table,
+                columns,
+                key_index: _,
+                catalog,
+            } => {
+                let tm = self.resolve_user_table(table)?;
+                let idx_cols: Vec<String> = if columns.is_empty() {
+                    tm.columns
+                        .iter()
+                        .filter(|c| c.sql_type.is_string())
+                        .map(|c| c.name.clone())
+                        .collect()
+                } else {
+                    columns.clone()
+                };
+                if idx_cols.is_empty() {
+                    return Err(SqlError::syntax(
+                        "Full-text index requires at least one character column.",
+                        1,
+                    ));
+                }
+                let fts_name = format!("__fts_{}", tm.object_id);
+                let fts_ident = sqlite_ident(&fts_name);
+                let phys_ident = sqlite_ident(&tm.physical_name);
+                let cols_sql: Vec<String> = idx_cols.iter().map(|c| sqlite_ident(c)).collect();
+                let new_cols_sql: Vec<String> = idx_cols
+                    .iter()
+                    .map(|c| format!("new.{}", sqlite_ident(c)))
+                    .collect();
+                let old_cols_sql: Vec<String> = idx_cols
+                    .iter()
+                    .map(|c| format!("old.{}", sqlite_ident(c)))
+                    .collect();
+                let cols_joined = cols_sql.join(", ");
+                let sql = format!(
+                    r#"
+                    DROP TRIGGER IF EXISTS "{fts_name}_ai";
+                    DROP TRIGGER IF EXISTS "{fts_name}_ad";
+                    DROP TRIGGER IF EXISTS "{fts_name}_au";
+                    DROP TABLE IF EXISTS {fts_ident};
+                    CREATE VIRTUAL TABLE {fts_ident} USING fts5({cols_joined}, content='{phys}', content_rowid='rowid');
+                    INSERT INTO {fts_ident}(rowid, {cols_joined}) SELECT rowid, {cols_joined} FROM {phys_ident};
+                    CREATE TRIGGER "{fts_name}_ai" AFTER INSERT ON {phys_ident} BEGIN
+                        INSERT INTO {fts_ident}(rowid, {cols_joined}) VALUES (new.rowid, {new_vals});
+                    END;
+                    CREATE TRIGGER "{fts_name}_ad" AFTER DELETE ON {phys_ident} BEGIN
+                        INSERT INTO {fts_ident}({fts_ident}, rowid, {cols_joined}) VALUES ('delete', old.rowid, {old_vals});
+                    END;
+                    CREATE TRIGGER "{fts_name}_au" AFTER UPDATE ON {phys_ident} BEGIN
+                        INSERT INTO {fts_ident}({fts_ident}, rowid, {cols_joined}) VALUES ('delete', old.rowid, {old_vals});
+                        INSERT INTO {fts_ident}(rowid, {cols_joined}) VALUES (new.rowid, {new_vals});
+                    END;
+                    "#,
+                    phys = tm.physical_name.replace('\'', "''"),
+                    new_vals = new_cols_sql.join(", "),
+                    old_vals = old_cols_sql.join(", "),
+                );
+                self.conn
+                    .execute_batch(&sql)
+                    .map_err(|e| self.map_sqlite_err(e))?;
+                create_fulltext_index_meta(
+                    &self.conn,
+                    tm.object_id,
+                    1,
+                    catalog.as_deref(),
+                    &idx_cols,
+                    &fts_name,
+                )?;
+                outputs.push(ExecOutput::RowCount {
+                    count: 0,
+                    is_select: false,
+                });
+                Ok(FlowSignal::None)
+            }
+            Stmt::DropFullTextIndex { table } => {
+                let tm = self.resolve_user_table(table)?;
+                if let Some(ft) = find_fulltext_index(&self.conn, tm.object_id)? {
+                    let fts = &ft.fts_table_name;
+                    let _ = self.conn.execute_batch(&format!(
+                        r#"
+                        DROP TRIGGER IF EXISTS "{fts}_ai";
+                        DROP TRIGGER IF EXISTS "{fts}_ad";
+                        DROP TRIGGER IF EXISTS "{fts}_au";
+                        DROP TABLE IF EXISTS "{}";
+                        "#,
+                        fts.replace('"', "\"\"")
+                    ));
+                    drop_fulltext_index_meta(&self.conn, tm.object_id)?;
+                }
+                outputs.push(ExecOutput::RowCount {
+                    count: 0,
+                    is_select: false,
+                });
+                Ok(FlowSignal::None)
+            }
+            Stmt::CreateSpatialIndex {
+                name,
+                table,
+                column,
+            } => {
+                self.exec_create_spatial_index(name, table, column)?;
+                outputs.push(ExecOutput::RowCount {
+                    count: 0,
+                    is_select: false,
+                });
+                Ok(FlowSignal::None)
+            }
+            Stmt::CreateMessageType { name, validation } => {
+                self.exec_create_message_type(name, validation)?;
+                Ok(FlowSignal::None)
+            }
+            Stmt::DropMessageType { name } => {
+                self.exec_drop_message_type(name)?;
+                Ok(FlowSignal::None)
+            }
+            Stmt::CreateContract { name, .. } => {
+                self.exec_create_contract(name)?;
+                Ok(FlowSignal::None)
+            }
+            Stmt::DropContract { name } => {
+                self.exec_drop_contract(name)?;
+                Ok(FlowSignal::None)
+            }
+            Stmt::CreateQueue {
+                name,
+                activation_status,
+                activation_proc,
+                max_readers,
+            } => {
+                self.exec_create_queue(
+                    name,
+                    *activation_status,
+                    activation_proc.as_ref(),
+                    *max_readers,
+                )?;
+                Ok(FlowSignal::None)
+            }
+            Stmt::AlterQueue {
+                name,
+                activation_status,
+                activation_proc,
+                max_readers,
+            } => {
+                self.exec_alter_queue(
+                    name,
+                    *activation_status,
+                    activation_proc.as_ref(),
+                    *max_readers,
+                )?;
+                Ok(FlowSignal::None)
+            }
+            Stmt::DropQueue { name } => {
+                self.exec_drop_queue(name)?;
+                Ok(FlowSignal::None)
+            }
+            Stmt::CreateUser { name, login } => {
+                crate::security::check_access_admin(
+                    &self.conn,
+                    self.current_user_name(),
+                    self.is_current_principal_sysadmin(),
+                )?;
+                crate::security::exec_create_user(&self.conn, name, login.as_deref())?;
+                outputs.push(ExecOutput::RowCount { count: 0, is_select: false });
+                Ok(FlowSignal::None)
+            }
+            Stmt::DropUser { name, if_exists } => {
+                crate::security::check_access_admin(
+                    &self.conn,
+                    self.current_user_name(),
+                    self.is_current_principal_sysadmin(),
+                )?;
+                crate::security::exec_drop_user(&self.conn, name, *if_exists)?;
+                outputs.push(ExecOutput::RowCount { count: 0, is_select: false });
+                Ok(FlowSignal::None)
+            }
+            Stmt::AlterUser {
+                name,
+                new_name,
+                default_schema,
+            } => {
+                crate::security::check_access_admin(
+                    &self.conn,
+                    self.current_user_name(),
+                    self.is_current_principal_sysadmin(),
+                )?;
+                crate::security::exec_alter_user(
+                    &self.conn,
+                    name,
+                    new_name.as_deref(),
+                    default_schema.as_ref().map(|o| o.as_deref()),
+                )?;
+                outputs.push(ExecOutput::RowCount { count: 0, is_select: false });
+                Ok(FlowSignal::None)
+            }
+            Stmt::CreateRole { name } => {
+                crate::security::check_security_admin(
+                    &self.conn,
+                    self.current_user_name(),
+                    self.is_current_principal_sysadmin(),
+                )?;
+                crate::security::exec_create_role(&self.conn, name)?;
+                outputs.push(ExecOutput::RowCount { count: 0, is_select: false });
+                Ok(FlowSignal::None)
+            }
+            Stmt::DropRole { name, if_exists } => {
+                crate::security::check_security_admin(
+                    &self.conn,
+                    self.current_user_name(),
+                    self.is_current_principal_sysadmin(),
+                )?;
+                crate::security::exec_drop_role(&self.conn, name, *if_exists)?;
+                outputs.push(ExecOutput::RowCount { count: 0, is_select: false });
+                Ok(FlowSignal::None)
+            }
+            Stmt::AlterRole { role, add, member } => {
+                crate::security::check_security_admin(
+                    &self.conn,
+                    self.current_user_name(),
+                    self.is_current_principal_sysadmin(),
+                )?;
+                crate::security::exec_alter_role(&self.conn, role, *add, member)?;
+                outputs.push(ExecOutput::RowCount { count: 0, is_select: false });
+                Ok(FlowSignal::None)
+            }
+            Stmt::CreateApplicationRole { .. }
+            | Stmt::AlterApplicationRole { .. }
+            | Stmt::DropApplicationRole { .. } => self.exec_crypto_or_approle_stmt(stmt, outputs),
+            Stmt::CreateServerRole {
+                name,
+                authorization,
+            } => {
+                if !self.is_current_principal_sysadmin() {
+                    return Err(SqlError::new(
+                        15247,
+                        16,
+                        1,
+                        "User does not have permission to perform this action.",
+                    ));
+                }
+                self.instance
+                    .create_server_role(name, authorization.as_deref())?;
+                self.sync_server_principals_runtime();
+                outputs.push(ExecOutput::RowCount { count: 0, is_select: false });
+                Ok(FlowSignal::None)
+            }
+            Stmt::DropServerRole { name, if_exists } => {
+                if !self.is_current_principal_sysadmin() {
+                    return Err(SqlError::new(
+                        15247,
+                        16,
+                        1,
+                        "User does not have permission to perform this action.",
+                    ));
+                }
+                self.instance.drop_server_role(name, *if_exists)?;
+                self.sync_server_principals_runtime();
+                outputs.push(ExecOutput::RowCount { count: 0, is_select: false });
+                Ok(FlowSignal::None)
+            }
+            Stmt::AlterServerRole { role, add, member } => {
+                if !self.is_current_principal_sysadmin() {
+                    return Err(SqlError::new(
+                        15247,
+                        16,
+                        1,
+                        "User does not have permission to perform this action.",
+                    ));
+                }
+                self.instance
+                    .alter_server_role_member(role, *add, member)?;
+                self.sync_server_principals_runtime();
+                outputs.push(ExecOutput::RowCount { count: 0, is_select: false });
+                Ok(FlowSignal::None)
+            }
+            Stmt::PermissionStmt {
+                kind,
+                permissions,
+                target,
+                principal,
+            } => {
+                crate::security::check_security_admin(
+                    &self.conn,
+                    self.current_user_name(),
+                    self.is_current_principal_sysadmin(),
+                )?;
+                if let Err(err) = crate::security::exec_permission_stmt(
+                    &self.conn,
+                    kind,
+                    permissions,
+                    target.as_ref(),
+                    principal,
+                ) && !(err.number == 15151
+                    && target.is_none()
+                    && self.instance.login_exists(principal))
+                {
+                    return Err(err);
+                }
+                outputs.push(ExecOutput::RowCount { count: 0, is_select: false });
+                Ok(FlowSignal::None)
+            }
+            Stmt::ExecuteAsUser(user) => {
+                if user.is_empty() {
+                    outputs.push(ExecOutput::RowCount {
+                        count: 0,
+                        is_select: false,
+                    });
+                    return Ok(FlowSignal::None);
+                }
+                if !crate::security::user_exists(&self.conn, user)? {
+                    return Err(SqlError::new(
+                        15517,
+                        16,
+                        1,
+                        format!(
+                            "Cannot execute as the database principal because the principal \"{user}\" does not exist, this type of principal cannot be impersonated, or you do not have permission."
+                        ),
+                    ));
+                }
+                self.user_stack.push(user.clone());
+                self.sync_runtime_user();
+                outputs.push(ExecOutput::RowCount { count: 0, is_select: false });
+                Ok(FlowSignal::None)
+            }
+            Stmt::Revert => {
+                self.user_stack.pop();
+                self.sync_runtime_user();
+                outputs.push(ExecOutput::RowCount { count: 0, is_select: false });
+                Ok(FlowSignal::None)
+            }
+            Stmt::Checkpoint => {
+                let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+                if !self.nocount {
+                    outputs.push(ExecOutput::RowCount { count: 0, is_select: false });
+                }
+                Ok(FlowSignal::None)
+            }
+            Stmt::CreateSecurityPolicy {
+                name,
+                predicate_func,
+                predicate_arg_col,
+                target,
+                enabled,
+            } => {
+                crate::security::exec_create_security_policy(
+                    &self.conn,
+                    name,
+                    predicate_func,
+                    predicate_arg_col,
+                    target,
+                    *enabled,
+                )?;
+                outputs.push(ExecOutput::RowCount { count: 0, is_select: false });
+                Ok(FlowSignal::None)
+            }
+            Stmt::DropSecurityPolicy { name, if_exists } => {
+                crate::security::exec_drop_security_policy(&self.conn, name, *if_exists)?;
+                outputs.push(ExecOutput::RowCount { count: 0, is_select: false });
+                Ok(FlowSignal::None)
+            }
+            Stmt::XmlModifyVar { var, dml } => {
+                let key = var.to_ascii_lowercase();
+                let Some((ty, cur)) = self.vars.get(&key).cloned() else {
+                    return Err(SqlError::undeclared_variable(&format!("@{var}")));
+                };
+                if !cur.is_null() {
+                    let vars_map = self.collect_xml_vars();
+                    let next_xml = pockettsql_catalog::xml::xml_modify(
+                        &cur.to_display_string(),
+                        dml,
+                        &vars_map,
+                    )
+                    .map_err(|e| SqlError::internal(format!("XML modify error: {e}")))?;
+                    self.vars.insert(key, (ty, SqlValue::String(next_xml)));
+                }
+                Ok(FlowSignal::None)
+            }
+            Stmt::CreateService {
+                name,
+                queue,
+                contracts,
+            } => {
+                self.exec_create_service(name, queue, contracts)?;
+                Ok(FlowSignal::None)
+            }
+            Stmt::DropService { name } => {
+                self.exec_drop_service(name)?;
+                Ok(FlowSignal::None)
+            }
+            Stmt::BeginDialog {
+                handle_var,
+                from_service,
+                to_service,
+                contract,
+            } => {
+                self.exec_begin_dialog(
+                    handle_var,
+                    from_service,
+                    to_service,
+                    contract.as_deref(),
+                )?;
+                Ok(FlowSignal::None)
+            }
+            Stmt::SendOnConversation {
+                handle,
+                message_type,
+                body,
+            } => {
+                self.exec_send_on_conversation(handle, message_type.as_deref(), body.as_ref())?;
+                Ok(FlowSignal::None)
+            }
+            Stmt::ReceiveFromQueue {
+                top,
+                items,
+                queue,
+                into_table,
+                timeout_ms,
+            } => {
+                self.exec_receive_from_queue(
+                    top.as_ref(),
+                    items,
+                    queue,
+                    into_table.as_deref(),
+                    timeout_ms.as_ref(),
+                    outputs,
+                )?;
+                Ok(FlowSignal::None)
+            }
+            Stmt::EndConversation { handle } => {
+                self.exec_end_conversation(handle)?;
+                Ok(FlowSignal::None)
+            }
+            Stmt::CreateTypeTable {
+                name,
+                columns,
+                constraints,
+            } => {
+                let schema = name.schema_name().unwrap_or("dbo");
+                let ddl = table_type_to_synth_ddl(&self.conn, columns, constraints)?;
+                let json = serde_json::json!({ "ddl": ddl }).to_string();
+                create_table_type(&self.conn, schema, name.table_name(), &json)?;
+                outputs.push(ExecOutput::RowCount {
+                    count: 0,
+                    is_select: false,
+                });
+                Ok(FlowSignal::None)
+            }
+            Stmt::CreateTypeAlias {
+                name,
+                base_type,
+                nullable,
+            } => {
+                let schema = name.schema_name().unwrap_or("dbo");
+                create_alias_type(&self.conn, schema, name.table_name(), base_type, *nullable)?;
+                outputs.push(ExecOutput::RowCount {
+                    count: 0,
+                    is_select: false,
+                });
+                Ok(FlowSignal::None)
+            }
+            Stmt::DropType { name, if_exists } => {
+                let schema = name.schema_name().unwrap_or("dbo");
+                let tname = name.table_name();
+                if !drop_alias_type(&self.conn, schema, tname)? {
+                    drop_table_type(&self.conn, schema, tname, *if_exists)?;
+                }
+                outputs.push(ExecOutput::RowCount {
+                    count: 0,
+                    is_select: false,
+                });
+                Ok(FlowSignal::None)
+            }
+            Stmt::CreateSynonym { name, target } => {
+                let schema = name.schema_name().unwrap_or("dbo");
+                create_synonym(&self.conn, schema, name.table_name(), &target.display())?;
+                outputs.push(ExecOutput::RowCount {
+                    count: 0,
+                    is_select: false,
+                });
+                Ok(FlowSignal::None)
+            }
+            Stmt::DropSynonym { name, if_exists } => {
+                let schema = name.schema_name().unwrap_or("dbo");
+                drop_synonym(&self.conn, schema, name.table_name(), *if_exists)?;
+                outputs.push(ExecOutput::RowCount {
+                    count: 0,
+                    is_select: false,
+                });
+                Ok(FlowSignal::None)
+            }
+            Stmt::CreatePartitionFunction {
+                name,
+                input_type,
+                range_right,
+                values,
+            } => {
+                let mut evals: Vec<(Option<f64>, String)> = Vec::with_capacity(values.len());
+                for ve in values {
+                    let v = self.eval_expr_typed(ve, Some(input_type))?;
+                    let num = match &v {
+                        SqlValue::TinyInt(u) => Some(*u as f64),
+                        SqlValue::SmallInt(s) => Some(*s as f64),
+                        SqlValue::Int(i) => Some(*i as f64),
+                        SqlValue::BigInt(b) => Some(*b as f64),
+                        SqlValue::Real(f) => Some(*f as f64),
+                        SqlValue::Float(f) => Some(*f),
+                        SqlValue::Decimal(d) => d.to_string().parse::<f64>().ok(),
+                        _ => None,
+                    };
+                    evals.push((num, v.to_display_string()));
+                }
+                evals.sort_by(|a, b| match (a.0, b.0) {
+                    (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal),
+                    _ => a.1.cmp(&b.1),
+                });
+                let fanout = (evals.len() + 1) as i32;
+                let right_flag = i32::from(*range_right);
+                self.conn
+                    .execute(
+                        "INSERT INTO __sys_partition_functions (name, type_name, boundary_value_on_right, fanout) VALUES (?1, ?2, ?3, ?4)",
+                        params![name, input_type.sql_server_name(), right_flag, fanout],
+                    )
+                    .map_err(|e| self.map_sqlite_err(e))?;
+                let fid = self.conn.last_insert_rowid();
+                for (idx, (num, txt)) in evals.into_iter().enumerate() {
+                    self.conn
+                        .execute(
+                            "INSERT INTO __sys_partition_range_values (function_id, boundary_id, value_num, value_text) VALUES (?1, ?2, ?3, ?4)",
+                            params![fid, (idx + 1) as i32, num, txt],
+                        )
+                        .map_err(|e| self.map_sqlite_err(e))?;
+                }
+                Ok(FlowSignal::None)
+            }
+            Stmt::DropPartitionFunction { name } => {
+                let fid_opt: Option<i64> = self
+                    .conn
+                    .query_row(
+                        "SELECT function_id FROM __sys_partition_functions WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1",
+                        params![name],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| self.map_sqlite_err(e))?;
+                if let Some(fid) = fid_opt {
+                    self.conn
+                        .execute(
+                            "DELETE FROM __sys_partition_range_values WHERE function_id = ?1",
+                            params![fid],
+                        )
+                        .map_err(|e| self.map_sqlite_err(e))?;
+                    self.conn
+                        .execute(
+                            "DELETE FROM __sys_partition_functions WHERE function_id = ?1",
+                            params![fid],
+                        )
+                        .map_err(|e| self.map_sqlite_err(e))?;
+                }
+                Ok(FlowSignal::None)
+            }
+            Stmt::CreatePartitionScheme {
+                name,
+                function_name,
+                filegroups,
+            } => {
+                let fid: i64 = self
+                    .conn
+                    .query_row(
+                        "SELECT function_id FROM __sys_partition_functions WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1",
+                        params![function_name],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| self.map_sqlite_err(e))?
+                    .ok_or_else(|| SqlError::invalid_object(function_name))?;
+                let fg_json = serde_json::to_string(filegroups).unwrap_or_else(|_| "[]".into());
+                self.conn
+                    .execute(
+                        "INSERT INTO __sys_partition_schemes (name, function_id, filegroups_json) VALUES (?1, ?2, ?3)",
+                        params![name, fid, fg_json],
+                    )
+                    .map_err(|e| self.map_sqlite_err(e))?;
+                Ok(FlowSignal::None)
+            }
+            Stmt::DropPartitionScheme { name } => {
+                self.conn
+                    .execute(
+                        "DELETE FROM __sys_partition_schemes WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                        params![name],
+                    )
+                    .map_err(|e| self.map_sqlite_err(e))?;
+                Ok(FlowSignal::None)
+            }
+            Stmt::AlterPartitionFunction {
+                name,
+                split_value,
+                merge_value,
+            } => {
+                let pf: Option<(i64, String, i32)> = self
+                    .conn
+                    .query_row(
+                        "SELECT function_id, type_name, boundary_value_on_right FROM __sys_partition_functions WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1",
+                        params![name],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()
+                    .map_err(|e| self.map_sqlite_err(e))?;
+                let Some((fid, _ty_name, _)) = pf else {
+                    return Err(SqlError::invalid_object(name));
+                };
+                let mut cur_rows: Vec<(Option<f64>, String)> = {
+                    let mut st = self
+                        .conn
+                        .prepare(
+                            "SELECT value_num, value_text FROM __sys_partition_range_values WHERE function_id = ?1 ORDER BY boundary_id",
+                        )
+                        .map_err(|e| SqlError::internal(e.to_string()))?;
+                    st.query_map(params![fid], |r| Ok((r.get(0)?, r.get(1)?)))
+                        .map_err(|e| SqlError::internal(e.to_string()))?
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|e| SqlError::internal(e.to_string()))?
+                };
+                let eval_num_txt = |v: &SqlValue| -> (Option<f64>, String) {
+                    let num = match v {
+                        SqlValue::TinyInt(u) => Some(*u as f64),
+                        SqlValue::SmallInt(s) => Some(*s as f64),
+                        SqlValue::Int(i) => Some(*i as f64),
+                        SqlValue::BigInt(b) => Some(*b as f64),
+                        SqlValue::Real(f) => Some(*f as f64),
+                        SqlValue::Float(f) => Some(*f),
+                        SqlValue::Decimal(d) => d.to_string().parse::<f64>().ok(),
+                        _ => None,
+                    };
+                    (num, v.to_display_string())
+                };
+                if let Some(se) = split_value {
+                    let v = self.eval_expr_typed(se, None)?;
+                    let (num, txt) = eval_num_txt(&v);
+                    if cur_rows.iter().any(|(_, t)| t.eq_ignore_ascii_case(&txt)) {
+                        return Err(SqlError::new(
+                            7727,
+                            16,
+                            1,
+                            format!("Cannot alter partition function '{name}' because boundary value '{txt}' already exists."),
+                        ));
+                    }
+                    cur_rows.push((num, txt));
+                }
+                if let Some(me) = merge_value {
+                    let v = self.eval_expr_typed(me, None)?;
+                    let (_num, txt) = eval_num_txt(&v);
+                    let before = cur_rows.len();
+                    cur_rows.retain(|(_, t)| !t.eq_ignore_ascii_case(&txt));
+                    if cur_rows.len() == before {
+                        return Err(SqlError::new(
+                            7717,
+                            16,
+                            1,
+                            format!("Boundary value '{txt}' does not exist in partition function '{name}'."),
+                        ));
+                    }
+                }
+                cur_rows.sort_by(|a, b| match (a.0, b.0) {
+                    (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal),
+                    _ => a.1.cmp(&b.1),
+                });
+                self.conn
+                    .execute(
+                        "DELETE FROM __sys_partition_range_values WHERE function_id = ?1",
+                        params![fid],
+                    )
+                    .map_err(|e| self.map_sqlite_err(e))?;
+                for (idx, (num, txt)) in cur_rows.iter().enumerate() {
+                    self.conn
+                        .execute(
+                            "INSERT INTO __sys_partition_range_values (function_id, boundary_id, value_num, value_text) VALUES (?1, ?2, ?3, ?4)",
+                            params![fid, (idx + 1) as i32, num, txt],
+                        )
+                        .map_err(|e| self.map_sqlite_err(e))?;
+                }
+                let fanout = (cur_rows.len() + 1) as i32;
+                self.conn
+                    .execute(
+                        "UPDATE __sys_partition_functions SET fanout = ?1 WHERE function_id = ?2",
+                        params![fanout, fid],
+                    )
+                    .map_err(|e| self.map_sqlite_err(e))?;
+                Ok(FlowSignal::None)
+            }
+            Stmt::AlterPartitionScheme { name, next_used } => {
+                let cur_json: Option<String> = self
+                    .conn
+                    .query_row(
+                        "SELECT filegroups_json FROM __sys_partition_schemes WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1",
+                        params![name],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| self.map_sqlite_err(e))?;
+                let Some(raw) = cur_json else {
+                    return Err(SqlError::invalid_object(name));
+                };
+                if let Some(fg) = next_used {
+                    let mut list: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
+                    list.push(fg.clone());
+                    let next = serde_json::to_string(&list).unwrap_or_else(|_| "[]".into());
+                    self.conn
+                        .execute(
+                            "UPDATE __sys_partition_schemes SET filegroups_json = ?1 WHERE name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                            params![next, name],
+                        )
+                        .map_err(|e| self.map_sqlite_err(e))?;
+                }
+                Ok(FlowSignal::None)
+            }
+            Stmt::TruncateTable { name } => {
+                let tm = self.resolve_user_table(name)?;
+                let fk_ref: Option<i64> = self
+                    .conn
+                    .query_row(
+                        "SELECT 1 FROM __sys_fks WHERE referenced_object_id = ?1 AND parent_object_id != ?1 LIMIT 1",
+                        params![tm.object_id],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| self.map_sqlite_err(e))?;
+                if fk_ref.is_some() {
+                    return Err(SqlError::new(
+                        4712,
+                        16,
+                        1,
+                        format!(
+                            "Cannot truncate table '{}' because it is being referenced by a FOREIGN KEY constraint.",
+                            name.display()
+                        ),
+                    ));
+                }
+                self.conn
+                    .execute(&format!("DELETE FROM {}", sqlite_ident(&tm.physical_name)), [])
+                    .map_err(|e| self.map_sqlite_err(e))?;
+                let _ = self.conn.execute(
+                    "DELETE FROM sqlite_sequence WHERE name = ?1",
+                    params![tm.physical_name],
+                );
+                self.rowcount = 0;
+                outputs.push(ExecOutput::RowCount {
+                    count: 0,
+                    is_select: false,
+                });
+                Ok(FlowSignal::None)
+            }
+            Stmt::DbccCheckIdent {
+                table,
+                reseed,
+                noreseed,
+            } => {
+                let tm = self.resolve_user_table(table)?;
+                let cur_seq: Option<i64> = self
+                    .conn
+                    .query_row(
+                        "SELECT seq FROM sqlite_sequence WHERE name = ?1",
+                        params![tm.physical_name],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| self.map_sqlite_err(e))?;
+                let mut cur_val = cur_seq.unwrap_or(0);
+                if let Some(new_val) = reseed {
+                    let exists: Option<String> = self
+                        .conn
+                        .query_row(
+                            "SELECT name FROM sqlite_sequence WHERE name = ?1",
+                            params![tm.physical_name],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .map_err(|e| self.map_sqlite_err(e))?;
+                    if exists.is_some() {
+                        self.conn
+                            .execute(
+                                "UPDATE sqlite_sequence SET seq = ?1 WHERE name = ?2",
+                                params![new_val, tm.physical_name],
+                            )
+                            .map_err(|e| self.map_sqlite_err(e))?;
+                    } else {
+                        self.conn
+                            .execute(
+                                "INSERT INTO sqlite_sequence (name, seq) VALUES (?1, ?2)",
+                                params![tm.physical_name, new_val],
+                            )
+                            .map_err(|e| self.map_sqlite_err(e))?;
+                    }
+                    cur_val = *new_val;
+                } else if !noreseed
+                    && let Some(id_col) = tm.columns.iter().find(|c| c.is_identity)
+                {
+                    let max_id: Option<i64> = self
+                        .conn
+                        .query_row(
+                            &format!(
+                                "SELECT MAX({}) FROM {}",
+                                sqlite_ident(&id_col.name),
+                                sqlite_ident(&tm.physical_name)
+                            ),
+                            [],
+                            |r| r.get(0),
+                        )
+                        .ok()
+                        .flatten();
+                    if let Some(m) = max_id {
+                        cur_val = m;
+                    }
+                }
+                outputs.push(ExecOutput::Message(format!(
+                    "Checking identity information: current identity value '{cur_val}'."
+                )));
+                Ok(FlowSignal::None)
+            }
+            Stmt::Dbcc(dbcc_stmt) => {
+                self.exec_dbcc(dbcc_stmt, outputs)?;
+                Ok(FlowSignal::None)
+            }
+            Stmt::BulkInsert {
+                table,
+                path,
+                field_terminator,
+                row_terminator,
+                first_row,
+                last_row,
+                keep_nulls,
+            } => {
+                self.exec_bulk_insert_file(
+                    table,
+                    path,
+                    field_terminator,
+                    row_terminator,
+                    *first_row,
+                    *last_row,
+                    *keep_nulls,
+                    outputs,
+                )?;
+                Ok(FlowSignal::None)
+            }
+            Stmt::Label(_) => Ok(FlowSignal::None),
+            Stmt::Goto(label) => Ok(FlowSignal::Goto(label.clone())),
+            Stmt::WaitForDelay(expr) => {
+                let s = self.eval_expr_typed(expr, None)?.to_display_string();
+                let ms = parse_waitfor_delay_ms(&s);
+                let mut elapsed = 0u64;
+                while elapsed < ms {
+                    if self.cancel_flag.load(Ordering::Relaxed) {
+                        return Err(SqlError::new(
+                            0,
+                            11,
+                            0,
+                            "A severe error occurred on the current command. Operation cancelled by user.",
+                        ));
+                    }
+                    let step = (ms - elapsed).min(20);
+                    std::thread::sleep(std::time::Duration::from_millis(step));
+                    elapsed += step;
+                }
+                Ok(FlowSignal::None)
+            }
+            Stmt::WaitForTime(expr) => {
+                let s = self.eval_expr_typed(expr, None)?.to_display_string();
+                let ms = compute_waitfor_time_ms(&s)?;
+                let mut elapsed = 0u64;
+                while elapsed < ms {
+                    if self.cancel_flag.load(Ordering::Relaxed) {
+                        return Err(SqlError::new(
+                            0,
+                            11,
+                            0,
+                            "A severe error occurred on the current command. Operation cancelled by user.",
+                        ));
+                    }
+                    let step = (ms - elapsed).min(20);
+                    std::thread::sleep(std::time::Duration::from_millis(step));
+                    elapsed += step;
+                }
+                Ok(FlowSignal::None)
+            }
+            Stmt::DeclareTable {
+                name,
+                columns,
+                constraints,
+            } => {
+                let full_name = if name.starts_with('@') {
+                    name.clone()
+                } else {
+                    format!("@{name}")
+                };
+                self.create_temp_table(&full_name, columns, constraints, false)?;
+                Ok(FlowSignal::None)
+            }
+            Stmt::Declare(decls) => {
+                for d in decls {
+                    if let Some(tt_obj) = &d.table_type {
+                        if let Some(base_ty) = self.resolve_alias_obj(tt_obj)? {
+                            let val = if let Some(expr) = &d.init {
+                                self.eval_expr_typed(expr, Some(&base_ty))?
+                            } else {
+                                SqlValue::Null
+                            };
+                            self.vars.insert(d.name.to_ascii_lowercase(), (base_ty, val));
+                        } else {
+                            self.create_var_from_table_type(&d.name, tt_obj)?;
+                        }
+                    } else {
+                        let (eff_ty, _) = resolve_sql_type_alias(&self.conn, &d.sql_type)?;
+                        let val = if let Some(expr) = &d.init {
+                            self.eval_expr_typed(expr, Some(&eff_ty))?
+                        } else {
+                            SqlValue::Null
+                        };
+                        self.vars.insert(d.name.to_ascii_lowercase(), (eff_ty, val));
+                    }
+                }
+                Ok(FlowSignal::None)
+            }
+            Stmt::SetVar { name, op, value } => {
+                let key = name.to_ascii_lowercase();
+                let Some((ty, cur)) = self.vars.get(&key).cloned() else {
+                    return Err(SqlError::undeclared_variable(&format!("@{name}")));
+                };
+                let rhs = self.eval_expr_typed(value, Some(&ty))?;
+                let next = apply_assign_op(*op, cur, rhs, &ty)?;
+                self.vars.insert(key, (ty, next));
+                Ok(FlowSignal::None)
+            }
+            Stmt::SelectAssign(sa) => {
+                let assigned_names: Vec<String> = sa
+                    .assignments
+                    .iter()
+                    .map(|(n, _, _)| n.to_ascii_lowercase())
+                    .collect();
+                let is_self_ref = !sa.from.is_empty()
+                    && sa
+                        .assignments
+                        .iter()
+                        .any(|(_, _, e)| expr_references_any_var(e, &assigned_names));
+                if is_self_ref {
+                    for (var_name, _, _) in &sa.assignments {
+                        if !self.vars.contains_key(&var_name.to_ascii_lowercase()) {
+                            return Err(SqlError::undeclared_variable(&format!("@{var_name}")));
+                        }
+                    }
+                    let mut col_proj: Vec<Expr> = Vec::new();
+                    let rewritten_rhs: Vec<Expr> = sa
+                        .assignments
+                        .iter()
+                        .map(|(_, _, e)| {
+                            extract_col_exprs_for_select_assign(e, &assigned_names, &mut col_proj)
+                        })
+                        .collect();
+                    if col_proj.is_empty() {
+                        col_proj.push(Expr::Int("1".into()));
+                    }
+                    let temp_count = col_proj.len();
+                    let projection: Vec<SelectItem> = col_proj
+                        .into_iter()
+                        .map(|e| SelectItem::Expr {
+                            expr: e,
+                            alias: None,
+                        })
+                        .collect();
+                    let sel = SelectStmt {
+                        ctes: sa.ctes.clone(),
+                        xml_namespaces: Vec::new(),
+                        body: SetExpr::Query(QuerySpec {
+                            distinct: sa.distinct,
+                            top: sa.top.clone(),
+                            projection,
+                            into: None,
+                            from: sa.from.clone(),
+                            where_clause: sa.where_clause.clone(),
+                            group_by: sa.group_by.clone(),
+                            group_by_sets: sa.group_by_sets.clone(),
+                            having: sa.having.clone(),
+                            window_defs: Vec::new(),
+                        }),
+                        order_by: sa.order_by.clone(),
+                        offset: sa.offset.clone(),
+                        fetch: sa.fetch.clone(),
+                        for_json: None,
+                        for_xml: None,
+                        max_recursion: None,
+                        query_hints: Default::default(),
+                    };
+                    let (sel_rewritten, mstvf_temps) = self.materialize_mstvfs_in_select(&sel)?;
+                    let eff_sel = sel_rewritten.as_ref().unwrap_or(&sel);
+                    let bound = bind_select(eff_sel, &self.conn, self);
+                    let rs_res = bound.and_then(|b| self.run_bound_query(&b));
+                    self.drop_mstvf_temps(&mstvf_temps);
+                    let rs = rs_res?;
+                    self.rowcount = rs.rows.len() as i32;
+                    let loop_res: Result<(), SqlError> = (|| {
+                        for row in rs.rows {
+                            for (idx, val) in row.into_iter().enumerate() {
+                                let tk = format!("__sa_{idx}");
+                                self.vars.insert(tk, (val.default_type(), val));
+                            }
+                            for ((var_name, op, _), rw_e) in
+                                sa.assignments.iter().zip(rewritten_rhs.iter())
+                            {
+                                let key = var_name.to_ascii_lowercase();
+                                let Some((ty, cur)) = self.vars.get(&key).cloned() else {
+                                    return Err(SqlError::undeclared_variable(&format!(
+                                        "@{var_name}"
+                                    )));
+                                };
+                                let rhs = self.eval_expr_typed(rw_e, Some(&ty))?;
+                                let next = apply_assign_op(*op, cur, rhs, &ty)?;
+                                self.vars.insert(key, (ty, next));
+                            }
+                        }
+                        Ok(())
+                    })();
+                    for idx in 0..temp_count {
+                        self.vars.remove(&format!("__sa_{idx}"));
+                    }
+                    loop_res?;
+                    return Ok(FlowSignal::None);
+                }
+
+                let projection: Vec<SelectItem> = sa
+                    .assignments
+                    .iter()
+                    .map(|(_, _, e)| SelectItem::Expr {
+                        expr: e.clone(),
+                        alias: None,
+                    })
+                    .collect();
+                let sel = SelectStmt {
+                    ctes: sa.ctes.clone(),
+                    xml_namespaces: Vec::new(),
+                    body: SetExpr::Query(QuerySpec {
+                        distinct: sa.distinct,
+                        top: sa.top.clone(),
+                        projection,
+                        into: None,
+                        from: sa.from.clone(),
+                        where_clause: sa.where_clause.clone(),
+                        group_by: sa.group_by.clone(),
+                        group_by_sets: sa.group_by_sets.clone(),
+                        having: sa.having.clone(),
+                        window_defs: Vec::new(),
+                    }),
+                    order_by: sa.order_by.clone(),
+                    offset: sa.offset.clone(),
+                    fetch: sa.fetch.clone(),
+                    for_json: None,
+                    for_xml: None,
+                    max_recursion: None,
+                    query_hints: Default::default(),
+                };
+                let (sel_rewritten, mstvf_temps) = self.materialize_mstvfs_in_select(&sel)?;
+                let eff_sel = sel_rewritten.as_ref().unwrap_or(&sel);
+                let bound = bind_select(eff_sel, &self.conn, self);
+                let rs_res = bound.and_then(|b| self.run_bound_query(&b));
+                self.drop_mstvf_temps(&mstvf_temps);
+                let rs = rs_res?;
+                self.rowcount = rs.rows.len() as i32;
+                for row in rs.rows {
+                    for ((var_name, op, _), val) in sa.assignments.iter().zip(row.into_iter()) {
+                        let key = var_name.to_ascii_lowercase();
+                        let Some((ty, cur)) = self.vars.get(&key).cloned() else {
+                            return Err(SqlError::undeclared_variable(&format!("@{var_name}")));
+                        };
+                        let coerced = coerce_value(val, &ty)?;
+                        let next = apply_assign_op(*op, cur, coerced, &ty)?;
+                        self.vars.insert(key, (ty, next));
+                    }
+                }
+                Ok(FlowSignal::None)
+            }
+            Stmt::SetOption(opt) => {
+                let on = opt.value.eq_ignore_ascii_case("ON");
+                if opt.option.eq_ignore_ascii_case("NOCOUNT") {
+                    self.nocount = on;
+                } else if opt.option.eq_ignore_ascii_case("XACT_ABORT") {
+                    self.xact_abort = on;
+                } else if opt.option.eq_ignore_ascii_case("FMTONLY") {
+                    self.fmtonly = on;
+                } else if opt.option.eq_ignore_ascii_case("IMPLICIT_TRANSACTIONS") {
+                    self.implicit_transactions = on;
+                } else if opt.option.eq_ignore_ascii_case("ANSI_NULLS") {
+                    self.ansi_nulls = on;
+                    self.sync_runtime_set_options();
+                } else if opt.option.eq_ignore_ascii_case("CONCAT_NULL_YIELDS_NULL") {
+                    self.concat_null_yields_null = on;
+                    self.sync_runtime_set_options();
+                } else if opt.option.eq_ignore_ascii_case("QUOTED_IDENTIFIER") {
+                    self.quoted_identifier = on;
+                    self.sync_runtime_set_options();
+                } else if opt.option.eq_ignore_ascii_case("ARITHABORT") {
+                    self.arithabort = on;
+                    self.sync_runtime_set_options();
+                } else if opt.option.eq_ignore_ascii_case("ARITHIGNORE") {
+                    self.arithignore = on;
+                    self.sync_runtime_set_options();
+                } else if opt.option.eq_ignore_ascii_case("ANSI_WARNINGS") {
+                    self.ansi_warnings = on;
+                    self.sync_runtime_set_options();
+                } else if opt.option.eq_ignore_ascii_case("ANSI_PADDING") {
+                    self.ansi_padding = on;
+                    self.sync_runtime_set_options();
+                } else if opt.option.eq_ignore_ascii_case("ANSI_NULL_DFLT_ON") {
+                    self.ansi_null_dflt_on = on;
+                } else if opt.option.eq_ignore_ascii_case("CURSOR_CLOSE_ON_COMMIT") {
+                    self.cursor_close_on_commit = on;
+                } else if opt.option.eq_ignore_ascii_case("NUMERIC_ROUNDABORT") {
+                    self.numeric_roundabort = on;
+                    self.sync_runtime_set_options();
+                } else if opt.option.eq_ignore_ascii_case("PARSEONLY") {
+                    self.parseonly = on;
+                } else if opt.option.eq_ignore_ascii_case("NOEXEC") {
+                    self.noexec = on;
+                } else if opt.option.eq_ignore_ascii_case("ANSI_DEFAULTS") {
+                    self.ansi_nulls = on;
+                    self.ansi_null_dflt_on = on;
+                    self.ansi_padding = on;
+                    self.ansi_warnings = on;
+                    self.cursor_close_on_commit = on;
+                    self.implicit_transactions = on;
+                    self.quoted_identifier = on;
+                    self.sync_runtime_set_options();
+                } else if opt.option.eq_ignore_ascii_case("ROWCOUNT") {
+                    let n = if let Some(expr) = &opt.value_expr {
+                        let v = self.eval_expr_typed(expr, Some(&SqlType::BigInt))?;
+                        sql_value_as_i64(&v).ok_or_else(|| {
+                            SqlError::syntax("Incorrect syntax near SET ROWCOUNT.", 1)
+                        })?
+                    } else {
+                        opt.value.trim().parse::<i64>().unwrap_or(0)
+                    };
+                    if n < 0 {
+                        return Err(SqlError::new(
+                            195,
+                            15,
+                            10,
+                            "SET ROWCOUNT value must be >= 0.",
+                        ));
+                    }
+                    self.rowcount_limit = n;
+                } else if opt.option.eq_ignore_ascii_case("DATEFIRST") {
+                    let df = if let Some(expr) = &opt.value_expr {
+                        let v = self.eval_expr_typed(expr, Some(&SqlType::Int))?;
+                        sql_value_as_i64(&v).unwrap_or(0) as i32
+                    } else {
+                        opt.value.trim().parse::<i32>().unwrap_or(0)
+                    };
+                    if !(1..=7).contains(&df) {
+                        return Err(SqlError::new(
+                            1091,
+                            16,
+                            1,
+                            format!("Cannot use the DATEFIRST value {df}; must be between 1 and 7."),
+                        ));
+                    }
+                    self.datefirst = df;
+                } else if opt.option.eq_ignore_ascii_case("DATEFORMAT") {
+                    let resolved = if let Some(var_name) = opt.value.strip_prefix('@') {
+                        self.vars
+                            .get(&var_name.to_ascii_lowercase())
+                            .filter(|(_, v)| !v.is_null())
+                            .map(|(_, v)| v.to_display_string())
+                            .unwrap_or_default()
+                    } else {
+                        opt.value.clone()
+                    }
+                    .trim()
+                    .to_ascii_lowercase();
+                    if !matches!(
+                        resolved.as_str(),
+                        "mdy" | "dmy" | "ymd" | "ydm" | "myd" | "dym"
+                    ) {
+                        return Err(SqlError::new(
+                            2931,
+                            16,
+                            1,
+                            format!("The dateformat value '{resolved}' is invalid."),
+                        ));
+                    }
+                    self.dateformat = resolved;
+                } else if opt.option.eq_ignore_ascii_case("CONTEXT_INFO") {
+                    let bytes = if let Some(expr) = &opt.value_expr {
+                        let v = self.eval_expr_typed(expr, Some(&SqlType::VarBinary(Some(128))))?;
+                        match v {
+                            SqlValue::Null => None,
+                            SqlValue::Binary(b) => Some(b.into_iter().take(128).collect()),
+                            other => {
+                                let b = other.to_display_string().into_bytes();
+                                Some(b.into_iter().take(128).collect())
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    self.context_info = bytes;
+                } else if opt.option.eq_ignore_ascii_case("STATISTICS IO") {
+                    self.stats_io = on;
+                } else if opt.option.eq_ignore_ascii_case("STATISTICS TIME") {
+                    self.stats_time = on;
+                } else if opt.option.eq_ignore_ascii_case("SHOWPLAN_TEXT") {
+                    self.showplan_text = on;
+                } else if opt.option.eq_ignore_ascii_case("SHOWPLAN_XML") {
+                    self.showplan_xml = on;
+                } else if opt.option.eq_ignore_ascii_case("SHOWPLAN_ALL") {
+                    self.showplan_all = on;
+                } else if opt.option.eq_ignore_ascii_case("TEXTSIZE") {
+                    let n = if let Some(expr) = &opt.value_expr {
+                        let v = self.eval_expr_typed(expr, Some(&SqlType::BigInt))?;
+                        sql_value_as_i64(&v).unwrap_or(-1)
+                    } else {
+                        opt.value.trim().parse::<i64>().unwrap_or(-1)
+                    };
+                    self.textsize = if n <= 0 { 2_147_483_647 } else { n.min(2_147_483_647) };
+                    self.sync_runtime_set_options();
+                } else if opt.option.eq_ignore_ascii_case("IDENTITY_INSERT") {
+                    let Some(ref tbl_name) = opt.target_table else {
+                        return Err(SqlError::syntax("SET IDENTITY_INSERT requires a table name.", 1));
+                    };
+                    let tm = self.resolve_user_table(tbl_name).map_err(|_| {
+                        SqlError::new(
+                            1088,
+                            16,
+                            7,
+                            format!(
+                                "Cannot find the object \"{}\" because it does not exist or you do not have permissions.",
+                                tbl_name.display()
+                            ),
+                        )
+                    })?;
+                    if !tm.columns.iter().any(|c| c.is_identity) {
+                        return Err(SqlError::new(
+                            8106,
+                            16,
+                            1,
+                            format!(
+                                "Table '{}' does not have the identity property. Cannot perform SET operation.",
+                                tm.table_name
+                            ),
+                        ));
+                    }
+                    let canon_key = format!(
+                        "{}.{}.{}",
+                        self.current_db_lower,
+                        tm.schema_name.to_ascii_lowercase(),
+                        tm.table_name.to_ascii_lowercase()
+                    );
+                    if on {
+                        if let Some(ref existing) = self.identity_insert_table
+                            && existing != &canon_key
+                        {
+                            return Err(SqlError::new(
+                                8107,
+                                16,
+                                1,
+                                format!(
+                                    "IDENTITY_INSERT is already ON for table '{existing}'. Cannot perform SET operation for table '{canon_key}'."
+                                ),
+                            ));
+                        }
+                        self.identity_insert_table = Some(canon_key);
+                    } else if self.identity_insert_table.as_deref() == Some(canon_key.as_str()) {
+                        self.identity_insert_table = None;
+                    }
+                } else if opt.option.eq_ignore_ascii_case("MAX_CONNECTIONS") {
+                    return Err(SqlError::new(
+                        195,
+                        15,
+                        1,
+                        "'MAX_CONNECTIONS' is not a recognized SET option.",
+                    ));
+                } else if opt.option.eq_ignore_ascii_case("DEADLOCK_PRIORITY") {
+                    let prio: i8 = if let Some(expr) = &opt.value_expr {
+                        match expr {
+                            Expr::Ident(s) => match s.to_ascii_uppercase().as_str() {
+                                "LOW" => -5,
+                                "NORMAL" => 0,
+                                "HIGH" => 5,
+                                _ => {
+                                    return Err(SqlError::new(
+                                        1018,
+                                        15,
+                                        1,
+                                        format!("Incorrect syntax near '{s}'."),
+                                    ));
+                                }
+                            },
+                            _ => {
+                                let v = self.eval_expr_typed(expr, Some(&SqlType::SqlVariant))?;
+                                match v {
+                                    SqlValue::String(s) => match s.trim().to_ascii_uppercase().as_str() {
+                                        "LOW" => -5,
+                                        "NORMAL" => 0,
+                                        "HIGH" => 5,
+                                        other => {
+                                            return Err(SqlError::new(
+                                                1018,
+                                                15,
+                                                1,
+                                                format!("The value '{other}' is not valid for SET DEADLOCK_PRIORITY."),
+                                            ));
+                                        }
+                                    },
+                                    other => {
+                                        let n = sql_value_as_i64(&other).ok_or_else(|| {
+                                            SqlError::new(1018, 15, 1, "Invalid DEADLOCK_PRIORITY value.")
+                                        })?;
+                                        if !(-10..=10).contains(&n) {
+                                            return Err(SqlError::new(
+                                                1018,
+                                                15,
+                                                1,
+                                                "DEADLOCK_PRIORITY integer value must be between -10 and 10.",
+                                            ));
+                                        }
+                                        n as i8
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        match opt.value.trim().to_ascii_uppercase().as_str() {
+                            "LOW" => -5,
+                            "NORMAL" => 0,
+                            "HIGH" => 5,
+                            s => {
+                                let n = s.parse::<i64>().map_err(|_| {
+                                    SqlError::new(1018, 15, 1, "Invalid DEADLOCK_PRIORITY value.")
+                                })?;
+                                if !(-10..=10).contains(&n) {
+                                    return Err(SqlError::new(
+                                        1018,
+                                        15,
+                                        1,
+                                        "DEADLOCK_PRIORITY integer value must be between -10 and 10.",
+                                    ));
+                                }
+                                n as i8
+                            }
+                        }
+                    };
+                    self.deadlock_priority = prio;
+                    self.instance
+                        .lock_manager
+                        .set_session_priority(self.session_id, prio);
+                } else if opt.option.eq_ignore_ascii_case("TRANSACTION ISOLATION LEVEL") {
+                    if let Some(lvl) = IsolationLevel::parse_tsql(&opt.value) {
+                        self.isolation_level = lvl;
+                    }
+                } else if opt.option.eq_ignore_ascii_case("LOCK_TIMEOUT") {
+                    let ms = if let Some(expr) = &opt.value_expr {
+                        let v = self.eval_expr_typed(expr, Some(&SqlType::Int))?;
+                        sql_value_as_i64(&v).unwrap_or(-1)
+                    } else {
+                        opt.value.trim().parse::<i64>().unwrap_or(-1)
+                    };
+                    self.lock_timeout_ms = ms;
+                } else if opt.option.eq_ignore_ascii_case("LANGUAGE") {
+                    let resolved = if let Some(var_name) = opt.value.strip_prefix('@') {
+                        self.vars
+                            .get(&var_name.to_ascii_lowercase())
+                            .filter(|(_, v)| !v.is_null())
+                            .map(|(_, v)| v.to_display_string())
+                            .unwrap_or_default()
+                    } else {
+                        opt.value.clone()
+                    };
+                    if !resolved.trim().is_empty() {
+                        self.language = resolved;
+                    }
+                }
+                self.sync_runtime_set_options();
+                Ok(FlowSignal::None)
+            }
+            Stmt::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                if self.eval_condition(condition)? {
+                    self.exec_stmt(then_branch, outputs)
+                } else if let Some(el) = else_branch {
+                    self.exec_stmt(el, outputs)
+                } else {
+                    Ok(FlowSignal::None)
+                }
+            }
+            Stmt::While { condition, body } => {
+                let mut iter_count = 0usize;
+                while self.eval_condition(condition)? {
+                    iter_count += 1;
+                    if iter_count > 1_000_000 {
+                        return Err(SqlError::internal("WHILE loop iteration limit exceeded."));
+                    }
+                    match self.exec_stmt(body, outputs)? {
+                        FlowSignal::None | FlowSignal::Continue => continue,
+                        FlowSignal::Break => break,
+                        sig @ (FlowSignal::Return(_) | FlowSignal::Goto(_)) => return Ok(sig),
+                    }
+                }
+                Ok(FlowSignal::None)
+            }
+            Stmt::Break => Ok(FlowSignal::Break),
+            Stmt::Continue => Ok(FlowSignal::Continue),
+            Stmt::BeginEnd(stmts) => self.exec_stmt_list(stmts, outputs),
+            Stmt::TryCatch {
+                try_body,
+                catch_body,
+            } => {
+                self.error_origin_proc = None;
+                self.try_depth += 1;
+                let try_res = self.exec_stmt_list(try_body, outputs);
+                self.try_depth -= 1;
+                match try_res {
+                    Ok(sig) => {
+                        self.error_origin_proc = None;
+                        Ok(sig)
+                    }
+                    Err(err) => {
+                        self.last_error = err.number;
+                        if self.xact_abort && self.trancount > 0 {
+                            self.xact_uncommittable = true;
+                        }
+                        let caught_proc = self
+                            .error_origin_proc
+                            .take()
+                            .or_else(|| self.proc_stack.last().cloned());
+                        let prev = self.last_catch_error.replace(err);
+                        let prev_proc = std::mem::replace(&mut self.last_catch_procedure, caught_proc);
+                        let res = self.exec_stmt_list(catch_body, outputs);
+                        self.last_catch_error = prev;
+                        self.last_catch_procedure = prev_proc;
+                        res
+                    }
+                }
+            }
+            Stmt::BeginTran { name } => {
+                if self.trancount == 0 {
+                    self.outer_tx_name = name.clone();
+                }
+                self.begin_tx()?;
+                Ok(FlowSignal::None)
+            }
+            Stmt::CommitTran { .. } => {
+                self.commit_tx()?;
+                Ok(FlowSignal::None)
+            }
+            Stmt::RollbackTran { name } => {
+                if self.in_ddl_trigger && name.is_none() {
+                    self.ddl_trigger_rolled_back = true;
+                    return Err(SqlError::new(
+                        3609,
+                        16,
+                        1,
+                        "The transaction ended in the trigger. The batch has been aborted.",
+                    ));
+                }
+                self.rollback_tx(name.as_deref())?;
+                Ok(FlowSignal::None)
+            }
+            Stmt::SaveTran { name } => {
+                self.save_tx(name)?;
+                Ok(FlowSignal::None)
+            }
+            Stmt::Exec(exec_stmt) => {
+                self.run_exec_stmt(exec_stmt, outputs)?;
+                Ok(FlowSignal::None)
+            }
+            Stmt::Return(expr) => {
+                let val = match expr {
+                    Some(e) => Some(self.eval_expr_typed(e, Some(&SqlType::Int))?),
+                    None => None,
+                };
+                Ok(FlowSignal::Return(val))
+            }
+            Stmt::Print(expr) => {
+                let val = self.eval_expr_typed(expr, None)?;
+                outputs.push(ExecOutput::Message(val.to_display_string()));
+                Ok(FlowSignal::None)
+            }
+            Stmt::Throw(args) => {
+                if let Some((num_e, msg_e, state_e)) = args {
+                    let num = self
+                        .eval_expr_typed(num_e, Some(&SqlType::Int))?
+                        .as_i64()?
+                        .unwrap_or(50000) as i32;
+                    let msg = self
+                        .eval_expr_typed(msg_e, None)?
+                        .to_display_string();
+                    let state = self
+                        .eval_expr_typed(state_e, Some(&SqlType::Int))?
+                        .as_i64()?
+                        .unwrap_or(1) as u8;
+                    Err(SqlError::user_error(num, 16, state, msg))
+                } else if let Some(err) = self.last_catch_error.clone() {
+                    Err(err)
+                } else {
+                    Err(SqlError::syntax("THROW outside CATCH block requires arguments.", 1))
+                }
+            }
+            Stmt::RaisError {
+                message,
+                severity,
+                state,
+                args,
+            } => {
+                let raw_val = self.eval_expr_typed(message, None)?;
+                let (err_num, is_msg_id, raw_msg) = match &raw_val {
+                    SqlValue::TinyInt(n) => (*n as i32, true, String::new()),
+                    SqlValue::SmallInt(n) => (*n as i32, true, String::new()),
+                    SqlValue::Int(n) => (*n, true, String::new()),
+                    SqlValue::BigInt(n) => (*n as i32, true, String::new()),
+                    _ => (50000, false, raw_val.to_display_string()),
+                };
+                let mut eval_args = Vec::with_capacity(args.len());
+                for a in args {
+                    eval_args.push(self.eval_expr_typed(a, None)?);
+                }
+                let (def_sev_opt, msg) = if is_msg_id {
+                    if let Some((def_sev, tmpl)) = self.instance.lookup_custom_message(err_num) {
+                        (Some(def_sev), format_raiserror_message(&tmpl, &eval_args))
+                    } else if err_num > 50000 {
+                        return Err(SqlError::new(
+                            18054,
+                            16,
+                            1,
+                            format!(
+                                "Error {err_num} was raised, but no message with that error number was found in sys.messages."
+                            ),
+                        ));
+                    } else if eval_args.is_empty() {
+                        (None, format!("Error {err_num}"))
+                    } else {
+                        let arg_strs: Vec<String> =
+                            eval_args.iter().map(|v| v.to_display_string()).collect();
+                        (None, format!("Error {err_num}: {}", arg_strs.join(", ")))
+                    }
+                } else {
+                    (None, format_raiserror_message(&raw_msg, &eval_args))
+                };
+                let sev_i64 = self
+                    .eval_expr_typed(severity, Some(&SqlType::Int))?
+                    .as_i64()?
+                    .unwrap_or(16);
+                let sev = if sev_i64 < 0 {
+                    def_sev_opt.unwrap_or(16).clamp(0, 25) as u8
+                } else {
+                    sev_i64.clamp(0, 25) as u8
+                };
+                let st_i64 = self
+                    .eval_expr_typed(state, Some(&SqlType::Int))?
+                    .as_i64()?
+                    .unwrap_or(1);
+                let st = if st_i64 < 0 {
+                    1
+                } else {
+                    st_i64.clamp(0, 255) as u8
+                };
+                if sev >= 11 {
+                    Err(SqlError::user_error(err_num, sev, st, msg))
+                } else {
+                    outputs.push(ExecOutput::Message(msg));
+                    Ok(FlowSignal::None)
+                }
+            }
+
+            _ => unreachable!("handled in exec_stmt_inner"),
+        }
+    }
+
+    pub(super) fn run_bound_query(&mut self, bound: &pockettsql_binder::BoundQuery) -> Result<ResultSet, SqlError> {
+        if !self.tx_staged_ops.is_empty() {
+            self.materialize_tx_to_sqlite()?;
+        }
+        let mut stmt = self
+            .conn
+            .prepare_cached(&bound.sql)
+            .map_err(|e| self.map_sqlite_err(e))?;
+        self.param_scratch.clear();
+        for p in &bound.params {
+            self.param_scratch.push(sql_value_to_sqlite_param(p));
+        }
+
+        let mut rows_iter = stmt
+            .query(rusqlite::params_from_iter(self.param_scratch.iter()))
+            .map_err(|e| self.map_sqlite_err(e))?;
+
+        let mut rows = Vec::new();
+        while let Some(row) = rows_iter.next().map_err(|e| self.map_sqlite_err(e))? {
+            let mut vals = Vec::with_capacity(bound.columns.len());
+            for (idx, col) in bound.columns.iter().enumerate() {
+                let raw = row.get_ref(idx).map_err(|e| self.map_sqlite_err(e))?;
+                let extract_ty = if col.crypto_meta.is_some() {
+                    &SqlType::VarBinary(Some(8000))
+                } else {
+                    &col.sql_type
+                };
+                vals.push(sqlite_value_to_sql_value(raw, extract_ty)?);
+            }
+            rows.push(vals);
+        }
+
+        Ok(ResultSet {
+            columns: bound.columns.clone(),
+            rows,
+        })
+    }
+
+    pub(super) fn run_bound_write(
+        &mut self,
+        bound: &pockettsql_binder::BoundWrite,
+        outputs: &mut Vec<ExecOutput>,
+    ) -> Result<(), SqlError> {
+        let sqlite_params: Vec<rusqlite::types::Value> = bound
+            .params
+            .iter()
+            .map(sql_value_to_sqlite_param)
+            .collect();
+
+        if !bound.output_columns.is_empty() {
+            if !self.tx_staged_ops.is_empty() {
+                self.materialize_tx_to_sqlite()?;
+            }
+            let mut stmt = self
+                .conn
+                .prepare_cached(&bound.sql)
+                .map_err(|e| self.map_sqlite_err(e))?;
+            let mut rows_iter = stmt
+                .query(rusqlite::params_from_iter(sqlite_params.iter()))
+                .map_err(|e| self.map_sqlite_err(e))?;
+
+            let mut rows = Vec::new();
+            while let Some(row) = rows_iter.next().map_err(|e| self.map_sqlite_err(e))? {
+                let mut vals = Vec::with_capacity(bound.output_columns.len());
+                for (idx, col) in bound.output_columns.iter().enumerate() {
+                    let raw = row.get_ref(idx).map_err(|e| self.map_sqlite_err(e))?;
+                    let extract_ty = if col.crypto_meta.is_some() {
+                        &SqlType::VarBinary(Some(8000))
+                    } else {
+                        &col.sql_type
+                    };
+                    vals.push(sqlite_value_to_sql_value(raw, extract_ty)?);
+                }
+                rows.push(vals);
+            }
+            let count = rows.len() as u64;
+            self.rowcount = count as i32;
+            if bound.track_identity {
+                self.last_identity = Some(self.conn.last_insert_rowid());
+            }
+            if let Some((into_phys, into_cols)) = &bound.output_into {
+                self.insert_rows_into_physical(into_phys, into_cols, &rows)?;
+            } else {
+                outputs.push(ExecOutput::ResultSet(ResultSet {
+                    columns: bound.output_columns.clone(),
+                    rows,
+                }));
+            }
+            if !self.nocount {
+                outputs.push(ExecOutput::RowCount {
+                    count,
+                    is_select: false,
+                });
+            }
+        } else {
+            let (affected, lid_opt) = if let Some(coord_res) =
+                self.try_execute_via_write_coordinator(bound, &sqlite_params)
+            {
+                let res = coord_res?;
+                if let Some(oid) = self.current_dml_target_oid {
+                    let db_now = self.current_db();
+                    self.instance
+                        .snapshot_manager
+                        .record_commit(&db_now, &[(oid, "__table__".into())]);
+                }
+                res
+            } else {
+                self.acquire_write_logical_locks_and_check_snapshot(bound, &sqlite_params)?;
+                if let Some((oid, phys)) = self.can_stage_tx_write(bound) {
+                    let count_affected = self.try_count_staged_affected(&phys, bound, &sqlite_params)?;
+                    self.tx_staged_ops.push(StagedTxOp::Write(StagedWrite {
+                        target_oid: oid,
+                        bound: bound.clone(),
+                        params: sqlite_params,
+                    }));
+                    self.tx_has_writes = true;
+                    self.rowcount = count_affected as i32;
+                    if !self.nocount {
+                        outputs.push(ExecOutput::RowCount {
+                            count: count_affected as u64,
+                            is_select: false,
+                        });
+                    }
+                    return Ok(());
+                }
+                if self.trancount > 0 && !self.tx_sqlite_active {
+                    self.materialize_tx_to_sqlite()?;
+                }
+                let mut exec_res = if self.trancount > 0
+                    && !self.tx_has_writes
+                    && self.isolation_level != IsolationLevel::Snapshot
+                {
+                    // Single non-blocking attempt to upgrade DEFERRED -> write; on busy/snapshot conflict,
+                    // roll back the empty read snapshot immediately and acquire BEGIN IMMEDIATE.
+                    self.conn
+                        .prepare_cached(&bound.sql)
+                        .and_then(|mut s| s.execute(rusqlite::params_from_iter(sqlite_params.iter())))
+                } else {
+                    retry_busy(|| {
+                        self.conn
+                            .prepare_cached(&bound.sql)
+                            .and_then(|mut s| s.execute(rusqlite::params_from_iter(sqlite_params.iter())))
+                    })
+                };
+                if let Err(rusqlite::Error::SqliteFailure(f, _)) = &exec_res
+                    && self.trancount > 0
+                    && !self.tx_has_writes
+                    && self.isolation_level != IsolationLevel::Snapshot
+                    && (f.code == rusqlite::ErrorCode::DatabaseBusy
+                        || f.code == rusqlite::ErrorCode::DatabaseLocked)
+                {
+                    let _ = self.conn.execute_batch("ROLLBACK;");
+                    retry_busy(|| self.conn.execute_batch("BEGIN IMMEDIATE;"))
+                        .map_err(|e| self.map_sqlite_err(e))?;
+                    self.tx_sqlite_active = true;
+                    exec_res = retry_busy(|| {
+                        self.conn
+                            .prepare_cached(&bound.sql)
+                            .and_then(|mut s| s.execute(rusqlite::params_from_iter(sqlite_params.iter())))
+                    });
+                }
+                let n = exec_res.map_err(|e| self.map_sqlite_err_for_write(e, bound))?;
+                if self.trancount > 0 {
+                    self.tx_has_writes = true;
+                } else if let Some(oid) = self.current_dml_target_oid {
+                    let db_now = self.current_db();
+                    self.instance
+                        .snapshot_manager
+                        .record_commit(&db_now, &[(oid, "__table__".into())]);
+                }
+                let lid = if bound.track_identity {
+                    Some(self.conn.last_insert_rowid())
+                } else {
+                    None
+                };
+                (n, lid)
+            };
+            self.rowcount = affected as i32;
+            if let Some(lid) = lid_opt {
+                self.last_identity = Some(lid);
+            }
+            if !self.nocount {
+                outputs.push(ExecOutput::RowCount {
+                    count: affected as u64,
+                    is_select: false,
+                });
+            }
+        }
+
+        Ok(())
+    }
+
+    pub(super) fn try_execute_via_write_coordinator(
+        &self,
+        bound: &pockettsql_binder::BoundWrite,
+        sqlite_params: &[rusqlite::types::Value],
+    ) -> Option<Result<(usize, Option<i64>), SqlError>> {
+        if self.trancount != 0
+            || self.trigger_depth > 0
+            || self.identity_insert_table.is_some()
+            || !bound.output_columns.is_empty()
+            || bound.sql.contains(" RETURNING ")
+            || self.instance.storage_config().group_commit_window_us == 0
+        {
+            return None;
+        }
+        let oid = self.current_dml_target_oid?;
+        // Skip writes that reference temp tables, attached cross-DB tables, stateful sequences, or session vars.
+        if bound.sql.contains("\"__temp_")
+            || bound.sql.contains("\"__tmp_")
+            || bound.sql.contains("\"#")
+            || bound.sql.contains("\"__db_")
+            || bound.sql.contains("tsql_next_seq")
+            || bound.sql.contains("tsql_get_var")
+        {
+            return None;
+        }
+        let (phys, filegroup): (String, String) = self
+            .conn
+            .query_row(
+                "SELECT physical_name, COALESCE(filegroup, 'PRIMARY') FROM __sys_tables WHERE object_id = ?1 LIMIT 1",
+                params![oid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok()?;
+        let bare_phys = phys.split_once('.').map(|(_, b)| b).unwrap_or(&phys);
+        let has_sqlite_triggers: i64 = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND LOWER(tbl_name) = LOWER(?1))",
+                params![bare_phys],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if has_sqlite_triggers != 0 {
+            return None;
+        }
+        let has_fks: i64 = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM __sys_fks WHERE parent_object_id = ?1 OR referenced_object_id = ?1)",
+                params![oid],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if has_fks != 0 {
+            return None;
+        }
+
+        let cur_db = self.current_db();
+        let (allow_snap, _) = self.instance.snapshot_manager.db_flags(&cur_db);
+        if allow_snap && !bound.sql.starts_with("INSERT ") {
+            return None;
+        }
+        let (alias, shard_path) = self.instance.shard_db_spec(&cur_db, &filegroup)?;
+        let exec_sql = if alias != "main" {
+            let prefix = format!("{}.", sqlite_ident(&alias));
+            bound.sql.replace(&prefix, "")
+        } else {
+            bound.sql.clone()
+        };
+        let coord = Arc::clone(&self.instance.write_coordinator);
+        let res = coord.execute_on_shard(
+            &cur_db,
+            &filegroup,
+            shard_path,
+            self.instance.storage_config(),
+            exec_sql,
+            sqlite_params.to_vec(),
+        );
+        self.metrics.group_commit_batches.store(
+            self.instance.write_coordinator.batches_committed.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.metrics.group_commit_ops.store(
+            self.instance.write_coordinator.ops_committed.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        Some(match res {
+            Ok(Ok((affected, lid))) => Ok((affected, bound.track_identity.then_some(lid))),
+            Ok(Err(sqlite_err)) => Err(self.map_sqlite_err_for_write(sqlite_err, bound)),
+            Err(sql_err) => Err(sql_err),
+        })
+    }
+
+    pub(crate) fn eval_expr_typed(
+        &self,
+        expr: &Expr,
+        expected: Option<&SqlType>,
+    ) -> Result<SqlValue, SqlError> {
+        let sel = SelectStmt {
+            ctes: Vec::new(),
+            xml_namespaces: Vec::new(),
+            body: SetExpr::Query(QuerySpec {
+                distinct: false,
+                top: None,
+                projection: vec![SelectItem::Expr {
+                    expr: expr.clone(),
+                    alias: None,
+                }],
+                into: None,
+                from: Vec::new(),
+                where_clause: None,
+                group_by: Vec::new(),
+                group_by_sets: None,
+                having: None,
+                window_defs: Vec::new(),
+            }),
+            order_by: Vec::new(),
+            offset: None,
+            fetch: None,
+            for_json: None,
+            for_xml: None,
+            max_recursion: None,
+            query_hints: Default::default(),
+        };
+        self.maybe_sync_dynamic_sys_views(&sel)?;
+        let bound = bind_select(&sel, &self.conn, self)?;
+        let mut stmt = self
+            .conn
+            .prepare_cached(&bound.sql)
+            .map_err(|e| self.map_sqlite_err(e))?;
+        let sqlite_params: Vec<rusqlite::types::Value> = bound
+            .params
+            .iter()
+            .map(sql_value_to_sqlite_param)
+            .collect();
+        let mut rows = stmt
+            .query(rusqlite::params_from_iter(sqlite_params.iter()))
+            .map_err(|e| self.map_sqlite_err(e))?;
+        let Some(row) = rows.next().map_err(|e| self.map_sqlite_err(e))? else {
+            return Ok(SqlValue::Null);
+        };
+        let raw = row.get_ref(0).map_err(|e| self.map_sqlite_err(e))?;
+        if matches!(expected, Some(SqlType::SqlVariant))
+            && !matches!(bound.columns[0].sql_type, SqlType::SqlVariant | SqlType::Null)
+        {
+            let v = sqlite_value_to_sql_value(raw, &bound.columns[0].sql_type)?;
+            return Ok(SqlValue::Variant {
+                base_type: Box::new(bound.columns[0].sql_type.clone()),
+                value: Box::new(v),
+            });
+        }
+        let target_ty = expected.unwrap_or(&bound.columns[0].sql_type);
+        if self.numeric_roundabort
+            && let Some(SqlType::Decimal { precision, scale }) = expected
+        {
+            let orig_str = match raw {
+                rusqlite::types::ValueRef::Text(t) => Some(std::str::from_utf8(t).unwrap_or("").trim().to_string()),
+                rusqlite::types::ValueRef::Real(f) => Some(format!("{f}")),
+                rusqlite::types::ValueRef::Integer(i) => Some(i.to_string()),
+                _ => None,
+            };
+            if let Some(s) = orig_str
+                && let Ok(orig) = SqlDecimal::parse(&s)
+            {
+                let res = orig.rescale(*scale)?;
+                let int_digits = res
+                    .unscaled
+                    .abs()
+                    .checked_div(10_i128.pow(*scale as u32))
+                    .unwrap_or(0);
+                let max_int = 10_i128
+                    .checked_pow((precision.saturating_sub(*scale)) as u32)
+                    .unwrap_or(i128::MAX);
+                if int_digits >= max_int
+                    || (*scale < orig.scale
+                        && res.rescale(orig.scale).map(|r| r.unscaled != orig.unscaled).unwrap_or(true))
+                {
+                    return Err(SqlError::new(
+                        8115,
+                        16,
+                        8,
+                        "Arithmetic overflow error converting expression to data type numeric.",
+                    ));
+                }
+            }
+        }
+        if let Some(exp @ (SqlType::TinyInt | SqlType::SmallInt | SqlType::Int)) = expected {
+            let decoded = match raw {
+                rusqlite::types::ValueRef::Null => SqlValue::Null,
+                rusqlite::types::ValueRef::Integer(i) => SqlValue::BigInt(i),
+                _ => sqlite_value_to_sql_value(raw, &bound.columns[0].sql_type)?,
+            };
+            return coerce_value(decoded, exp);
+        }
+        sqlite_value_to_sql_value(raw, target_ty)
+    }
+
+    pub(super) fn eval_condition(&self, cond: &Expr) -> Result<bool, SqlError> {
+        let val = self.eval_expr_typed(cond, Some(&SqlType::Bit))?;
+        Ok(val.as_bool()?.unwrap_or(false))
+    }
+
+
+}

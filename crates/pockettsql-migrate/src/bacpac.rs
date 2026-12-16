@@ -895,8 +895,8 @@ pub fn parse_bacpac_model(db_name: &str, model_xml: &str) -> Result<MigratedData
 
 pub fn decode_utf16le_bytes(bytes: &[u8]) -> String {
     let mut units = Vec::with_capacity(bytes.len() / 2);
-    for ch in bytes.chunks_exact(2) {
-        units.push(u16::from_le_bytes([ch[0], ch[1]]));
+    for ch in bytes.as_chunks::<2>().0 {
+        units.push(u16::from_le_bytes(*ch));
     }
     String::from_utf16_lossy(&units)
 }

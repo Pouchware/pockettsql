@@ -1401,8 +1401,10 @@ fn execute_tds_request(
                         return None;
                     }
                     let units: Vec<u16> = slice[1..1 + byte_len]
-                        .chunks_exact(2)
-                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|c| u16::from_le_bytes(*c))
                         .collect();
                     Some(String::from_utf16_lossy(&units))
                 };

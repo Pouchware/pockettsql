@@ -229,16 +229,25 @@ async fn sqlcmd_v02_tls_and_features_e2e() {
 
     let go_sqlcmd = is_go_sqlcmd(&sqlcmd);
     let fut = tokio::task::spawn_blocking(move || {
+        // Write query to a temp .sql file and pass `-i` so Windows CreateProcess
+        // command-line quoting never mangles embedded JSON double-quotes.
+        let sql_path = std::env::temp_dir().join(format!(
+            "pockettsql_sqlcmd_v02_{}.sql",
+            std::process::id()
+        ));
+        std::fs::write(&sql_path, &query).expect("write temp sqlcmd script");
         let mut cmd = Command::new(&sqlcmd);
         cmd.args(["-S", &server_arg, "-U", "sa", "-P", "TestPass123!", "-C", "-N"]);
         if go_sqlcmd {
             cmd.arg("true");
         }
         let out = cmd
-            .args(["-l", "5", "-b", "-Q", &query])
+            .args(["-l", "5", "-b", "-i"])
+            .arg(&sql_path)
             .stdin(Stdio::null())
             .output()
             .expect("failed to execute encrypted sqlcmd");
+        let _ = std::fs::remove_file(&sql_path);
         let stdout = String::from_utf8_lossy(&out.stdout).to_string();
         let stderr = String::from_utf8_lossy(&out.stderr).to_string();
         assert!(

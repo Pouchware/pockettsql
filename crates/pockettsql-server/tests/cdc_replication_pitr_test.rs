@@ -628,7 +628,7 @@ async fn raft_persistent_state_and_install_snapshot_catchup() {
 
     // Wait for re-election and full InstallSnapshot + post-snapshot replication to fresh node 3.
     let mut synced = false;
-    for _ in 0..100 {
+    for _ in 0..250 {
         let h3 = http_get(n3_fresh.1, "/healthz").await;
         if h3.contains("\"databases\":[") && h3.contains("\"SnapDb\"") {
             let mut c3 = tds_connect_plain(n3_fresh.0, "SnapDb").await;

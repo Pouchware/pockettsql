@@ -334,8 +334,12 @@ fn babelfish_wave4_sps_catalog_views_and_for_xml_auto_explicit() {
         )
         .unwrap(),
     );
-    for idx in 0..rs_views.columns.len() {
-        let val = rs_views.rows[0][idx].as_i64().unwrap().unwrap();
+    for (idx, cell) in rs_views.rows[0]
+        .iter()
+        .enumerate()
+        .take(rs_views.columns.len())
+    {
+        let val = cell.as_i64().unwrap().unwrap();
         // ROUTINE_COLUMNS, TABLE_PRIVILEGES, sysmembers, system_sql_modules, DOMAIN_CONSTRAINTS can be 0;
         // populated ones are strictly >= 1.
         if matches!(idx, 0 | 1 | 2 | 3 | 4 | 5 | 6 | 8 | 9 | 10 | 11 | 12 | 14 | 15 | 16 | 17 | 18 | 22 | 23 | 24) {

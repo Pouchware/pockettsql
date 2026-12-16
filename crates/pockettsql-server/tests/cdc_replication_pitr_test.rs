@@ -457,12 +457,20 @@ async fn raft_3_node_ha_replication_read_replica_and_failover() {
     drop(leader_conn);
 
     // 2. Verify BOTH followers allow read-only SELECT seeing replicated data, and reject writes with Msg 3906.
+    // Note: Raft commits on quorum (2/3); the remaining follower catches up asynchronously on the next heartbeat.
     for (i, n) in nodes.iter().enumerate() {
         if i == l_idx {
             continue;
         }
         let mut f_conn = tds_connect_plain(n.tds_addr, "HaDb").await;
-        let sel_resp = exec_sql(&mut f_conn, "SELECT Val FROM dbo.HaItems ORDER BY Id;").await;
+        let mut sel_resp = Vec::new();
+        for _ in 0..80 {
+            sel_resp = exec_sql(&mut f_conn, "SELECT Val FROM dbo.HaItems ORDER BY Id;").await;
+            if extract_errors(&sel_resp).is_empty() && parse_single_int_rows(&sel_resp) == vec![100, 200] {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
         assert!(extract_errors(&sel_resp).is_empty(), "follower read error: {:?}", extract_errors(&sel_resp));
         assert_eq!(parse_single_int_rows(&sel_resp), vec![100, 200], "node {} did not see replicated rows", n.id);
 

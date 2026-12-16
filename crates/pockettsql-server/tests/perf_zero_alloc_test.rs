@@ -238,6 +238,11 @@ fn get_process_rss_bytes() -> usize {
     pages * 4096
 }
 
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn get_process_rss_bytes() -> usize {
+    0
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn zero_alloc_steady_state_tds_select_and_sp_executesql() {
     let _serial_guard = PERF_TEST_MUTEX.lock().await;

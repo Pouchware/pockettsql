@@ -29,12 +29,16 @@ pub fn generate_self_signed_tls_config() -> Result<Arc<ServerConfig>, io::Error>
     ));
 
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = ServerConfig::builder_with_provider(provider)
+    let mut config = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| io::Error::other(format!("rustls versions: {e}")))?
         .with_no_client_auth()
         .with_single_cert(vec![cert_der], key_der)
         .map_err(|e| io::Error::other(format!("rustls cert: {e}")))?;
+    // MS-TDS 7.4 switches out of PreLogin TLS framing immediately on Client Finished;
+    // suppress post-handshake TLS 1.3 NewSessionTicket records that could be framed
+    // in PreLogin while the client has already entered raw TLS passthrough.
+    config.send_tls13_tickets = 0;
 
     Ok(Arc::new(config))
 }
@@ -53,12 +57,13 @@ pub fn load_tls_config_from_pem(cert_pem: &str, key_pem: &str) -> Result<Arc<Ser
     let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(kp.serialize_der()));
 
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = ServerConfig::builder_with_provider(provider)
+    let mut config = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| io::Error::other(format!("rustls versions: {e}")))?
         .with_no_client_auth()
         .with_single_cert(certs, key_der)
         .map_err(|e| io::Error::other(format!("rustls cert: {e}")))?;
+    config.send_tls13_tickets = 0;
     Ok(Arc::new(config))
 }
 

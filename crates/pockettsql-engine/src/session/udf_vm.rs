@@ -905,7 +905,7 @@ impl ScalarUdfVm<'_> {
                 let rs = self.run_query(&sel)?;
                 self.rowcount = rs.rows.len() as i32;
                 for row in rs.rows {
-                    for ((var_name, op, _), val) in sa.assignments.iter().zip(row.into_iter()) {
+                    for ((var_name, op, _), val) in sa.assignments.iter().zip(row) {
                         let key = var_name.to_ascii_lowercase();
                         let Some((ty, cur)) = self.vars.get(&key).cloned() else {
                             return Err(SqlError::undeclared_variable(&format!("@{var_name}")));
@@ -1028,7 +1028,7 @@ impl ScalarUdfVm<'_> {
                         let rs = self.run_query(sel)?;
                         for rrow in rs.rows {
                             let mut full = vec![SqlValue::Null; cols_def.len()];
-                            for (&ci, val) in col_indices.iter().zip(rrow.into_iter()) {
+                            for (&ci, val) in col_indices.iter().zip(rrow) {
                                 full[ci] = coerce_value(val, &cols_def[ci].sql_type)?;
                             }
                             appended.push(full);
@@ -1286,7 +1286,7 @@ impl ScalarUdfVm<'_> {
                 };
                 if let Some(vals) = fetched {
                     self.fetch_status = 0;
-                    for (vname, val) in into_vars.iter().zip(vals.into_iter()) {
+                    for (vname, val) in into_vars.iter().zip(vals) {
                         let vkey = vname.to_ascii_lowercase();
                         if let Some((ty, _)) = self.vars.get(&vkey).cloned() {
                             let coerced = coerce_value(val, &ty)?;

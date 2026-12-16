@@ -397,7 +397,7 @@ pub(super) fn exec_parallel_hash_agg(
                         }
                         std::collections::hash_map::Entry::Occupied(mut occ) => {
                             let target_accs = &mut occ.get_mut().1;
-                            for (dst, src) in target_accs.iter_mut().zip(accs.into_iter()) {
+                            for (dst, src) in target_accs.iter_mut().zip(accs) {
                                 dst.merge(src);
                             }
                         }

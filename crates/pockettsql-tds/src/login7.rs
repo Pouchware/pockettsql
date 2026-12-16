@@ -102,32 +102,31 @@ fn parse_feature_ext(payload: &[u8]) -> (bool, Option<String>, bool) {
             0x04 => {
                 column_encryption = true;
             }
-            0x02 => {
-                if !feat_data.is_empty() {
-                    let b_opts = feat_data[0];
-                    if feat_data.len() >= 5 {
-                        let cb_tok = u32::from_le_bytes([
-                            feat_data[1],
-                            feat_data[2],
-                            feat_data[3],
-                            feat_data[4],
-                        ]) as usize;
-                        if cb_tok > 0 {
-                            let raw = &feat_data[5..5 + cb_tok.min(feat_data.len() - 5)];
-                            let tok = if raw.len() >= 2 && raw.len().is_multiple_of(2) && raw[1] == 0
-                            {
-                                decode_utf16le(raw)
-                            } else {
-                                String::from_utf8_lossy(raw).into_owned()
-                            };
-                            if !tok.is_empty() {
-                                fedauth_token = Some(tok);
-                            }
+            0x02 if !feat_data.is_empty() => {
+                let b_opts = feat_data[0];
+                if feat_data.len() >= 5 {
+                    let cb_tok = u32::from_le_bytes([
+                        feat_data[1],
+                        feat_data[2],
+                        feat_data[3],
+                        feat_data[4],
+                    ]) as usize;
+                    if cb_tok > 0 {
+                        let raw = &feat_data[5..5 + cb_tok.min(feat_data.len() - 5)];
+                        let tok = if raw.len() >= 2 && raw.len().is_multiple_of(2) && raw[1] == 0 {
+                            decode_utf16le(raw)
+                        } else {
+                            String::from_utf8_lossy(raw).into_owned()
+                        };
+                        if !tok.is_empty() {
+                            fedauth_token = Some(tok);
                         }
                     }
-                    if fedauth_token.is_none() && (b_opts == 0x01 || (b_opts & 0x06) == 0x04 || feat_data.len() == 1) {
-                        fedauth_two_step = true;
-                    }
+                }
+                if fedauth_token.is_none()
+                    && (b_opts == 0x01 || (b_opts & 0x06) == 0x04 || feat_data.len() == 1)
+                {
+                    fedauth_two_step = true;
                 }
             }
             _ => {}

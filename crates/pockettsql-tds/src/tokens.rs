@@ -1038,7 +1038,7 @@ pub fn encode_fast_cell_with_max_body(
             let f = match cell {
                 FastCellRef::Float(f) => f as f32,
                 FastCellRef::Int(i) => i as f32,
-                FastCellRef::Bit(b) => if b { 1.0 } else { 0.0 },
+                FastCellRef::Bit(true) => 1.0,
                 _ => 0.0,
             };
             buf.push(4);
@@ -1048,7 +1048,7 @@ pub fn encode_fast_cell_with_max_body(
             let f = match cell {
                 FastCellRef::Float(f) => f,
                 FastCellRef::Int(i) => i as f64,
-                FastCellRef::Bit(b) => if b { 1.0 } else { 0.0 },
+                FastCellRef::Bit(true) => 1.0,
                 _ => 0.0,
             };
             buf.push(8);

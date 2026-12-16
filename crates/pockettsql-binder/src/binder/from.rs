@@ -1050,98 +1050,7 @@ fn lower_table_function(
         .clone()
         .unwrap_or_else(|| name.table_name().to_string());
     match fn_upper.as_str() {
-        "OPENJSON" => {
-            if ctx.vars.compat_level() < 130 {
-                return Err(SqlError::invalid_object("OPENJSON"));
-            }
-            if args.is_empty() {
-                return Err(SqlError::syntax("OPENJSON requires at least 1 argument.", 1));
-            }
-            let mut lowered_args = Vec::with_capacity(args.len());
-            for a in args {
-                lowered_args.push(lower_expr(a, ctx, outer_scope)?.sql);
-            }
-            let q_ident = sqlite_ident(&qual);
-            if with_schema.is_empty() {
-                let sql = format!(
-                    "json_each(tsql_openjson_raw({})) AS {q_ident}",
-                    lowered_args.join(", "),
-                );
-                let scope = vec![
-                    ScopeColumn {
-                        qualifier: Some(qual.clone()),
-                        display_name: "key".into(),
-                        physical_name: "key".into(),
-                        sql_type: SqlType::NVarChar(Some(4000)),
-                        nullable: true,
-                        is_identity: false,
-                        computed_sql: Some(format!("CAST({q_ident}.\"key\" AS TEXT)")),
-                    },
-                    ScopeColumn {
-                        qualifier: Some(qual.clone()),
-                        display_name: "value".into(),
-                        physical_name: "value".into(),
-                        sql_type: SqlType::NVarChar(None),
-                        nullable: true,
-                        is_identity: false,
-                        computed_sql: Some(format!(
-                            "CASE {q_ident}.\"type\" WHEN 'true' THEN 'true' WHEN 'false' THEN 'false' ELSE CAST({q_ident}.\"value\" AS TEXT) END"
-                        )),
-                    },
-                    ScopeColumn {
-                        qualifier: Some(qual),
-                        display_name: "type".into(),
-                        physical_name: "type".into(),
-                        sql_type: SqlType::TinyInt,
-                        nullable: false,
-                        is_identity: false,
-                        computed_sql: Some(format!(
-                            "CASE {q_ident}.\"type\" WHEN 'null' THEN 0 WHEN 'text' THEN 1 WHEN 'integer' THEN 2 WHEN 'real' THEN 2 WHEN 'true' THEN 3 WHEN 'false' THEN 3 WHEN 'array' THEN 4 WHEN 'object' THEN 5 ELSE 1 END"
-                        )),
-                    },
-                ];
-                Ok((sql, scope))
-            } else {
-                let mut scope = Vec::with_capacity(with_schema.len());
-                for col in with_schema {
-                    if col.as_json
-                        && !matches!(col.sql_type, SqlType::NVarChar(None) | SqlType::Json)
-                    {
-                        return Err(SqlError::new(
-                            13618,
-                            16,
-                            1,
-                            "AS JSON option can be specified only for column of nvarchar(max) type in WITH clause.",
-                        ));
-                    }
-                    let jpath = col
-                        .path
-                        .clone()
-                        .unwrap_or_else(|| format!("$.{}", col.name));
-                    let path_idx = ctx.push_param(SqlValue::String(jpath));
-                    let spec_idx =
-                        ctx.push_param(SqlValue::String(col.sql_type.serialize_spec()));
-                    let as_json_flag = if col.as_json { 1 } else { 0 };
-                    let computed_sql = format!(
-                        "tsql_openjson_col({q_ident}.\"value\", {q_ident}.\"type\", ?{path_idx}, ?{spec_idx}, {as_json_flag})"
-                    );
-                    scope.push(ScopeColumn {
-                        qualifier: Some(qual.clone()),
-                        display_name: col.name.clone(),
-                        physical_name: col.name.clone(),
-                        sql_type: col.sql_type.clone(),
-                        nullable: true,
-                        is_identity: false,
-                        computed_sql: Some(computed_sql),
-                    });
-                }
-                let sql = format!(
-                    "json_each(tsql_openjson_iter({})) AS {q_ident}",
-                    lowered_args.join(", "),
-                );
-                Ok((sql, scope))
-            }
-        }
+        "OPENJSON" => lower_openjson_tvf(args, with_schema, &qual, ctx, outer_scope),
         "STRING_SPLIT" => {
             if args.len() < 2 {
                 return Err(SqlError::syntax(
@@ -1178,7 +1087,7 @@ fn lower_table_function(
                     computed_sql: Some(format!("CAST({q_ident}.\"value\" AS TEXT)")),
                 },
                 ScopeColumn {
-                    qualifier: Some(qual),
+                    qualifier: Some(qual.to_string()),
                     display_name: "ordinal".into(),
                     physical_name: "ordinal".into(),
                     sql_type: SqlType::BigInt,
@@ -1193,7 +1102,7 @@ fn lower_table_function(
             let q_ident = sqlite_ident(&qual);
             let sql = format!("(SELECT 32767 AS max_connections) AS {q_ident}");
             let scope = vec![ScopeColumn {
-                qualifier: Some(qual),
+                qualifier: Some(qual.to_string()),
                 display_name: "max_connections".into(),
                 physical_name: "max_connections".into(),
                 sql_type: SqlType::Int,
@@ -1260,7 +1169,7 @@ fn lower_table_function(
                     computed_sql: Some(format!("json_extract({q_ident}.\"value\", '$.match_value')")),
                 },
                 ScopeColumn {
-                    qualifier: Some(qual),
+                    qualifier: Some(qual.to_string()),
                     display_name: "substring_matches".into(),
                     physical_name: "substring_matches".into(),
                     sql_type: SqlType::NVarChar(None),
@@ -1301,7 +1210,7 @@ fn lower_table_function(
                     computed_sql: Some(format!("json_extract({q_ident}.\"value\", '$.value')")),
                 },
                 ScopeColumn {
-                    qualifier: Some(qual),
+                    qualifier: Some(qual.to_string()),
                     display_name: "ordinal".into(),
                     physical_name: "ordinal".into(),
                     sql_type: SqlType::BigInt,
@@ -1376,7 +1285,7 @@ fn lower_table_function(
                 )
             };
             let scope = vec![ScopeColumn {
-                qualifier: Some(qual),
+                qualifier: Some(qual.to_string()),
                 display_name: "value".into(),
                 physical_name: "value".into(),
                 sql_type: val_ty,
@@ -1464,7 +1373,7 @@ fn lower_table_function(
                     computed_sql: None,
                 },
                 ScopeColumn {
-                    qualifier: Some(qual),
+                    qualifier: Some(qual.to_string()),
                     display_name: "RANK".into(),
                     physical_name: "RANK".into(),
                     sql_type: SqlType::Int,
@@ -1537,108 +1446,7 @@ fn lower_table_function(
             }
             Ok((sql, scope))
         }
-        "CHANGETABLE" => {
-            if args.len() < 2 {
-                return Err(SqlError::syntax("CHANGETABLE requires (CHANGES table, sync_version).", 1));
-            }
-            let tbl_display = match &args[0] {
-                Expr::String { value, .. } => value.clone(),
-                _ => return Err(SqlError::syntax("Invalid CHANGETABLE table argument.", 1)),
-            };
-            let (sch, tbl_name) = match tbl_display.rsplit_once('.') {
-                Some((s, t)) => (s.trim_matches(|c| c == '[' || c == ']'), t.trim_matches(|c| c == '[' || c == ']')),
-                None => ("dbo", tbl_display.trim_matches(|c| c == '[' || c == ']')),
-            };
-            let meta = ctx
-                .find_table_cached(sch, tbl_name)?
-                .ok_or_else(|| SqlError::invalid_object(&tbl_display))?;
-            let oid = meta.object_id;
-            let ver_be = lower_expr(&args[1], ctx, outer_scope)?;
-            let pk_cols: Vec<_> = meta.columns.iter().filter(|c| c.is_primary_key).collect();
-            let mut pk_selects = Vec::with_capacity(pk_cols.len());
-            let mut scope = vec![
-                ScopeColumn {
-                    qualifier: Some(qual.clone()),
-                    display_name: "SYS_CHANGE_VERSION".into(),
-                    physical_name: "SYS_CHANGE_VERSION".into(),
-                    sql_type: SqlType::BigInt,
-                    nullable: false,
-                    is_identity: false,
-                    computed_sql: None,
-                },
-                ScopeColumn {
-                    qualifier: Some(qual.clone()),
-                    display_name: "SYS_CHANGE_CREATION_VERSION".into(),
-                    physical_name: "SYS_CHANGE_CREATION_VERSION".into(),
-                    sql_type: SqlType::BigInt,
-                    nullable: true,
-                    is_identity: false,
-                    computed_sql: None,
-                },
-                ScopeColumn {
-                    qualifier: Some(qual.clone()),
-                    display_name: "SYS_CHANGE_OPERATION".into(),
-                    physical_name: "SYS_CHANGE_OPERATION".into(),
-                    sql_type: SqlType::Char(1),
-                    nullable: false,
-                    is_identity: false,
-                    computed_sql: None,
-                },
-                ScopeColumn {
-                    qualifier: Some(qual.clone()),
-                    display_name: "SYS_CHANGE_COLUMNS".into(),
-                    physical_name: "SYS_CHANGE_COLUMNS".into(),
-                    sql_type: SqlType::VarBinary(Some(4100)),
-                    nullable: true,
-                    is_identity: false,
-                    computed_sql: None,
-                },
-                ScopeColumn {
-                    qualifier: Some(qual.clone()),
-                    display_name: "SYS_CHANGE_CONTEXT".into(),
-                    physical_name: "SYS_CHANGE_CONTEXT".into(),
-                    sql_type: SqlType::VarBinary(Some(128)),
-                    nullable: true,
-                    is_identity: false,
-                    computed_sql: None,
-                },
-            ];
-            for c in &pk_cols {
-                let esc_key = c.name.replace('\'', "''");
-                let c_ident = sqlite_ident(&c.name);
-                pk_selects.push(format!(", json_extract(c.pk_json, '$.{esc_key}') AS {c_ident}"));
-                scope.push(ScopeColumn {
-                    qualifier: Some(qual.clone()),
-                    display_name: c.name.clone(),
-                    physical_name: c.name.clone(),
-                    sql_type: c.sql_type.clone(),
-                    nullable: false,
-                    is_identity: false,
-                    computed_sql: None,
-                });
-            }
-            let ver_sql = &ver_be.sql;
-            let q_ident = sqlite_ident(&qual);
-            let sql = format!(
-                "(SELECT \
-                    MAX(c.change_version) AS \"SYS_CHANGE_VERSION\", \
-                    MAX(c.creation_version) AS \"SYS_CHANGE_CREATION_VERSION\", \
-                    CASE \
-                        WHEN MAX(CASE WHEN c.operation = 'D' THEN c.change_seq ELSE -1 END) >= MAX(c.change_seq) THEN 'D' \
-                        WHEN MAX(CASE WHEN c.operation = 'I' THEN 1 ELSE 0 END) = 1 THEN 'I' \
-                        ELSE 'U' \
-                    END AS \"SYS_CHANGE_OPERATION\", \
-                    CAST((SELECT c2.changed_cols FROM __sys_ct_changes c2 WHERE c2.object_id = {oid} AND c2.pk_json = c.pk_json AND ({ver_sql} IS NULL OR c2.change_version > ({ver_sql})) ORDER BY c2.change_seq DESC LIMIT 1) AS BLOB) AS \"SYS_CHANGE_COLUMNS\", \
-                    CAST(NULL AS BLOB) AS \"SYS_CHANGE_CONTEXT\" \
-                    {} \
-                  FROM __sys_ct_changes c \
-                  WHERE c.object_id = {oid} AND ({ver_sql} IS NULL OR c.change_version > ({ver_sql})) \
-                  GROUP BY c.pk_json \
-                  ORDER BY MAX(c.change_seq) ASC) AS {q_ident}",
-                pk_selects.join("")
-            );
-            Ok((sql, scope))
-        }
+        "CHANGETABLE" => lower_changetable_tvf(args, &qual, ctx, outer_scope),
         s if s.starts_with("FN_CDC_GET_ALL_CHANGES_") => {
             if args.len() < 3 {
                 return Err(SqlError::syntax(
@@ -1990,3 +1798,200 @@ pub(super) fn select_body_has_into(body: &SetExpr) -> bool {
     }
 }
 
+
+fn lower_openjson_tvf(args: &[Expr], with_schema: &[TableFuncCol], qual: &str, ctx: &mut BindContext<'_>, outer_scope: &[ScopeColumn]) -> Result<(String, Vec<ScopeColumn>), SqlError> {
+    if ctx.vars.compat_level() < 130 {
+        return Err(SqlError::invalid_object("OPENJSON"));
+    }
+    if args.is_empty() {
+        return Err(SqlError::syntax("OPENJSON requires at least 1 argument.", 1));
+    }
+    let mut lowered_args = Vec::with_capacity(args.len());
+    for a in args {
+        lowered_args.push(lower_expr(a, ctx, outer_scope)?.sql);
+    }
+    let q_ident = sqlite_ident(qual);
+    if with_schema.is_empty() {
+        let sql = format!(
+            "json_each(tsql_openjson_raw({})) AS {q_ident}",
+            lowered_args.join(", "),
+        );
+        let scope = vec![
+            ScopeColumn {
+                qualifier: Some(qual.to_string()),
+                display_name: "key".into(),
+                physical_name: "key".into(),
+                sql_type: SqlType::NVarChar(Some(4000)),
+                nullable: true,
+                is_identity: false,
+                computed_sql: Some(format!("CAST({q_ident}.\"key\" AS TEXT)")),
+            },
+            ScopeColumn {
+                qualifier: Some(qual.to_string()),
+                display_name: "value".into(),
+                physical_name: "value".into(),
+                sql_type: SqlType::NVarChar(None),
+                nullable: true,
+                is_identity: false,
+                computed_sql: Some(format!(
+                    "CASE {q_ident}.\"type\" WHEN 'true' THEN 'true' WHEN 'false' THEN 'false' ELSE CAST({q_ident}.\"value\" AS TEXT) END"
+                )),
+            },
+            ScopeColumn {
+                qualifier: Some(qual.to_string()),
+                display_name: "type".into(),
+                physical_name: "type".into(),
+                sql_type: SqlType::TinyInt,
+                nullable: false,
+                is_identity: false,
+                computed_sql: Some(format!(
+                    "CASE {q_ident}.\"type\" WHEN 'null' THEN 0 WHEN 'text' THEN 1 WHEN 'integer' THEN 2 WHEN 'real' THEN 2 WHEN 'true' THEN 3 WHEN 'false' THEN 3 WHEN 'array' THEN 4 WHEN 'object' THEN 5 ELSE 1 END"
+                )),
+            },
+        ];
+        Ok((sql, scope))
+    } else {
+        let mut scope = Vec::with_capacity(with_schema.len());
+        for col in with_schema {
+            if col.as_json
+                && !matches!(col.sql_type, SqlType::NVarChar(None) | SqlType::Json)
+            {
+                return Err(SqlError::new(
+                    13618,
+                    16,
+                    1,
+                    "AS JSON option can be specified only for column of nvarchar(max) type in WITH clause.",
+                ));
+            }
+            let jpath = col
+                .path
+                .clone()
+                .unwrap_or_else(|| format!("$.{}", col.name));
+            let path_idx = ctx.push_param(SqlValue::String(jpath));
+            let spec_idx =
+                ctx.push_param(SqlValue::String(col.sql_type.serialize_spec()));
+            let as_json_flag = if col.as_json { 1 } else { 0 };
+            let computed_sql = format!(
+                "tsql_openjson_col({q_ident}.\"value\", {q_ident}.\"type\", ?{path_idx}, ?{spec_idx}, {as_json_flag})"
+            );
+            scope.push(ScopeColumn {
+                qualifier: Some(qual.to_string()),
+                display_name: col.name.clone(),
+                physical_name: col.name.clone(),
+                sql_type: col.sql_type.clone(),
+                nullable: true,
+                is_identity: false,
+                computed_sql: Some(computed_sql),
+            });
+        }
+        let sql = format!(
+            "json_each(tsql_openjson_iter({})) AS {q_ident}",
+            lowered_args.join(", "),
+        );
+        Ok((sql, scope))
+    }
+}
+
+
+fn lower_changetable_tvf(args: &[Expr], qual: &str, ctx: &mut BindContext<'_>, outer_scope: &[ScopeColumn]) -> Result<(String, Vec<ScopeColumn>), SqlError> {
+    if args.len() < 2 {
+        return Err(SqlError::syntax("CHANGETABLE requires (CHANGES table, sync_version).", 1));
+    }
+    let tbl_display = match &args[0] {
+        Expr::String { value, .. } => value.clone(),
+        _ => return Err(SqlError::syntax("Invalid CHANGETABLE table argument.", 1)),
+    };
+    let (sch, tbl_name) = match tbl_display.rsplit_once('.') {
+        Some((s, t)) => (s.trim_matches(|c| c == '[' || c == ']'), t.trim_matches(|c| c == '[' || c == ']')),
+        None => ("dbo", tbl_display.trim_matches(|c| c == '[' || c == ']')),
+    };
+    let meta = ctx
+        .find_table_cached(sch, tbl_name)?
+        .ok_or_else(|| SqlError::invalid_object(&tbl_display))?;
+    let oid = meta.object_id;
+    let ver_be = lower_expr(&args[1], ctx, outer_scope)?;
+    let pk_cols: Vec<_> = meta.columns.iter().filter(|c| c.is_primary_key).collect();
+    let mut pk_selects = Vec::with_capacity(pk_cols.len());
+    let mut scope = vec![
+        ScopeColumn {
+            qualifier: Some(qual.to_string()),
+            display_name: "SYS_CHANGE_VERSION".into(),
+            physical_name: "SYS_CHANGE_VERSION".into(),
+            sql_type: SqlType::BigInt,
+            nullable: false,
+            is_identity: false,
+            computed_sql: None,
+        },
+        ScopeColumn {
+            qualifier: Some(qual.to_string()),
+            display_name: "SYS_CHANGE_CREATION_VERSION".into(),
+            physical_name: "SYS_CHANGE_CREATION_VERSION".into(),
+            sql_type: SqlType::BigInt,
+            nullable: true,
+            is_identity: false,
+            computed_sql: None,
+        },
+        ScopeColumn {
+            qualifier: Some(qual.to_string()),
+            display_name: "SYS_CHANGE_OPERATION".into(),
+            physical_name: "SYS_CHANGE_OPERATION".into(),
+            sql_type: SqlType::Char(1),
+            nullable: false,
+            is_identity: false,
+            computed_sql: None,
+        },
+        ScopeColumn {
+            qualifier: Some(qual.to_string()),
+            display_name: "SYS_CHANGE_COLUMNS".into(),
+            physical_name: "SYS_CHANGE_COLUMNS".into(),
+            sql_type: SqlType::VarBinary(Some(4100)),
+            nullable: true,
+            is_identity: false,
+            computed_sql: None,
+        },
+        ScopeColumn {
+            qualifier: Some(qual.to_string()),
+            display_name: "SYS_CHANGE_CONTEXT".into(),
+            physical_name: "SYS_CHANGE_CONTEXT".into(),
+            sql_type: SqlType::VarBinary(Some(128)),
+            nullable: true,
+            is_identity: false,
+            computed_sql: None,
+        },
+    ];
+    for c in &pk_cols {
+        let esc_key = c.name.replace('\'', "''");
+        let c_ident = sqlite_ident(&c.name);
+        pk_selects.push(format!(", json_extract(c.pk_json, '$.{esc_key}') AS {c_ident}"));
+        scope.push(ScopeColumn {
+            qualifier: Some(qual.to_string()),
+            display_name: c.name.clone(),
+            physical_name: c.name.clone(),
+            sql_type: c.sql_type.clone(),
+            nullable: false,
+            is_identity: false,
+            computed_sql: None,
+        });
+    }
+    let ver_sql = &ver_be.sql;
+    let q_ident = sqlite_ident(qual);
+    let sql = format!(
+        "(SELECT \
+            MAX(c.change_version) AS \"SYS_CHANGE_VERSION\", \
+            MAX(c.creation_version) AS \"SYS_CHANGE_CREATION_VERSION\", \
+            CASE \
+                WHEN MAX(CASE WHEN c.operation = 'D' THEN c.change_seq ELSE -1 END) >= MAX(c.change_seq) THEN 'D' \
+                WHEN MAX(CASE WHEN c.operation = 'I' THEN 1 ELSE 0 END) = 1 THEN 'I' \
+                ELSE 'U' \
+            END AS \"SYS_CHANGE_OPERATION\", \
+            CAST((SELECT c2.changed_cols FROM __sys_ct_changes c2 WHERE c2.object_id = {oid} AND c2.pk_json = c.pk_json AND ({ver_sql} IS NULL OR c2.change_version > ({ver_sql})) ORDER BY c2.change_seq DESC LIMIT 1) AS BLOB) AS \"SYS_CHANGE_COLUMNS\", \
+            CAST(NULL AS BLOB) AS \"SYS_CHANGE_CONTEXT\" \
+            {} \
+          FROM __sys_ct_changes c \
+          WHERE c.object_id = {oid} AND ({ver_sql} IS NULL OR c.change_version > ({ver_sql})) \
+          GROUP BY c.pk_json \
+          ORDER BY MAX(c.change_seq) ASC) AS {q_ident}",
+        pk_selects.join("")
+    );
+    Ok((sql, scope))
+}

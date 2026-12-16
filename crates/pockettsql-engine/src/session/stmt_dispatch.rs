@@ -1,0 +1,2072 @@
+use super::dml_triggers::is_fk_drop_error;
+use super::format_mstvf::*;
+use super::helpers::*;
+use super::*;
+
+impl Session {
+    /// T-SQL variables have batch/routine scope, not block scope: a `DECLARE @x`
+    /// inside an unexecuted `IF`/`ELSE`/`WHILE`/`TRY` branch still defines `@x`
+    /// with value `NULL` across the batch/module (without overwriting parameters).
+    pub(super) fn hoist_declares(&mut self, stmts: &[Stmt]) {
+        for s in stmts {
+            match s {
+                Stmt::Declare(decls) => {
+                    for d in decls {
+                        if let Some(tt_obj) = &d.table_type {
+                            if let Some(base_ty) = resolve_alias_obj_on_conn(&self.conn, tt_obj).ok().flatten() {
+                                self.vars
+                                    .entry(d.name.to_ascii_lowercase())
+                                    .or_insert_with(|| (base_ty, SqlValue::Null));
+                            }
+                        } else {
+                            let base_ty = resolve_sql_type_alias(&self.conn, &d.sql_type)
+                                .map(|(t, _)| t)
+                                .unwrap_or_else(|_| d.sql_type.clone());
+                            self.vars
+                                .entry(d.name.to_ascii_lowercase())
+                                .or_insert_with(|| (base_ty, SqlValue::Null));
+                        }
+                    }
+                }
+                Stmt::BeginEnd(inner) => self.hoist_declares(inner),
+                Stmt::If {
+                    then_branch,
+                    else_branch,
+                    ..
+                } => {
+                    self.hoist_declares(std::slice::from_ref(then_branch.as_ref()));
+                    if let Some(eb) = else_branch {
+                        self.hoist_declares(std::slice::from_ref(eb.as_ref()));
+                    }
+                }
+                Stmt::While { body, .. } => {
+                    self.hoist_declares(std::slice::from_ref(body.as_ref()));
+                }
+                Stmt::TryCatch {
+                    try_body,
+                    catch_body,
+                } => {
+                    self.hoist_declares(try_body);
+                    self.hoist_declares(catch_body);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub(super) fn exec_stmt_list(
+        &mut self,
+        stmts: &[Stmt],
+        outputs: &mut Vec<ExecOutput>,
+    ) -> Result<FlowSignal, SqlError> {
+        let mut pc = 0usize;
+        while pc < stmts.len() {
+            let cur_stmt = &stmts[pc];
+            let sig = match self.exec_stmt(cur_stmt, outputs) {
+                Ok(s) => s,
+                Err(e) => {
+                    self.last_error = e.number;
+                    self.metrics.record_error(e.number);
+                    if self.try_depth == 0
+                        && !self.xact_abort
+                        && is_statement_terminating_error(e.number)
+                    {
+                        outputs.push(ExecOutput::Error(e));
+                        pc += 1;
+                        continue;
+                    }
+                    return Err(e);
+                }
+            };
+            if !matches!(
+                cur_stmt,
+                Stmt::Declare(_)
+                    | Stmt::DeclareTable { .. }
+                    | Stmt::NoOp
+                    | Stmt::Label(_)
+                    | Stmt::If { .. }
+                    | Stmt::While { .. }
+                    | Stmt::BeginEnd(_)
+                    | Stmt::TryCatch { .. }
+            ) {
+                self.last_error = 0;
+            }
+            match sig {
+                FlowSignal::None => {
+                    pc += 1;
+                }
+                FlowSignal::Goto(target) => {
+                    if let Some(pos) = stmts
+                        .iter()
+                        .position(|st| matches!(st, Stmt::Label(l) if l.eq_ignore_ascii_case(&target)))
+                    {
+                        pc = pos + 1;
+                    } else {
+                        return Ok(FlowSignal::Goto(target));
+                    }
+                }
+                sig => return Ok(sig),
+            }
+        }
+        Ok(FlowSignal::None)
+    }
+
+    pub(super) fn exec_stmt(
+        &mut self,
+        stmt: &Stmt,
+        outputs: &mut Vec<ExecOutput>,
+    ) -> Result<FlowSignal, SqlError> {
+        let is_local_temp = match stmt {
+            Stmt::CreateTable(ct) => {
+                ct.name.parts.len() == 1
+                    && ct.name.table_name().starts_with('#')
+                    && !ct.name.table_name().starts_with("##")
+            }
+            Stmt::DropTable { name, .. } => {
+                name.parts.len() == 1
+                    && name.table_name().starts_with('#')
+                    && !name.table_name().starts_with("##")
+            }
+            Stmt::DropTables { names, .. } => names.iter().all(|name| {
+                name.parts.len() == 1
+                    && name.table_name().starts_with('#')
+                    && !name.table_name().starts_with("##")
+            }),
+            _ => false,
+        };
+        if is_object_ddl_stmt(stmt) && !is_local_temp && !self.is_current_principal_sysadmin() {
+            crate::security::check_ddl_permission(
+                &self.conn,
+                &self.current_db(),
+                self.current_user_name(),
+            )?;
+        }
+        if self.trancount == 0 {
+            self.runtime.write().current_tx_id = self.instance.allocate_tx_id();
+        }
+        let res = self.exec_stmt_inner(stmt, outputs);
+        if res.is_ok() && stmt_is_ddl_like(stmt) && !is_local_temp {
+            self.invalidate_db_schema();
+        }
+        res
+    }
+
+    pub(super) fn exec_stmt_inner(
+        &mut self,
+        stmt: &Stmt,
+        outputs: &mut Vec<ExecOutput>,
+    ) -> Result<FlowSignal, SqlError> {
+        if self.cancel_flag.load(Ordering::Relaxed) {
+            return Err(SqlError::new(
+                0,
+                11,
+                0,
+                "A severe error occurred on the current command. Operation cancelled by user.",
+            ));
+        }
+        if self.parseonly {
+            let is_parseonly_off = matches!(
+                stmt,
+                Stmt::SetOption(opt)
+                    if opt.option.eq_ignore_ascii_case("PARSEONLY")
+                        && opt.value.eq_ignore_ascii_case("OFF")
+            );
+            if !is_parseonly_off {
+                return Ok(FlowSignal::None);
+            }
+        }
+        if self.noexec {
+            let is_noexec_off = matches!(
+                stmt,
+                Stmt::SetOption(opt)
+                    if opt.option.eq_ignore_ascii_case("NOEXEC")
+                        && opt.value.eq_ignore_ascii_case("OFF")
+            );
+            if !is_noexec_off {
+                return Ok(FlowSignal::None);
+            }
+        }
+        if self.showplan_all
+            && !matches!(
+                stmt,
+                Stmt::Select(_)
+                    | Stmt::Insert(_)
+                    | Stmt::Update(_)
+                    | Stmt::Delete(_)
+                    | Stmt::SetOption(_)
+            )
+        {
+            return Ok(FlowSignal::None);
+        }
+        if self.implicit_transactions && self.trancount == 0 && stmt_starts_implicit_tx(stmt) {
+            self.begin_tx()?;
+        }
+        if self.trancount > 0
+            && !self.tx_sqlite_active
+            && !matches!(
+                stmt,
+                Stmt::Select(_)
+                    | Stmt::Insert(_)
+                    | Stmt::Update(_)
+                    | Stmt::Delete(_)
+                    | Stmt::BeginTran { .. }
+                    | Stmt::CommitTran { .. }
+                    | Stmt::RollbackTran { .. }
+                    | Stmt::SaveTran { .. }
+                    | Stmt::WaitForDelay(_)
+                    | Stmt::WaitForTime(_)
+                    | Stmt::SetOption(_)
+                    | Stmt::SetVar { .. }
+                    | Stmt::SelectAssign(_)
+                    | Stmt::Declare(_)
+                    | Stmt::DeclareTable { .. }
+                    | Stmt::Print(_)
+                    | Stmt::If { .. }
+                    | Stmt::While { .. }
+                    | Stmt::BeginEnd(_)
+                    | Stmt::TryCatch { .. }
+                    | Stmt::Return(_)
+                    | Stmt::Break
+                    | Stmt::Continue
+                    | Stmt::Goto(_)
+                    | Stmt::Label(_)
+                    | Stmt::Throw(_)
+                    | Stmt::RaisError { .. }
+                    | Stmt::NoOp
+            )
+        {
+            self.materialize_tx_to_sqlite()?;
+        }
+        match stmt {
+            Stmt::UpdateStatistics { target } => {
+                let meta = self.resolve_user_table(target)?;
+                pockettsql_planner::update_table_statistics(&self.conn, &meta)?;
+                self.rowcount = 0;
+                if !self.nocount {
+                    outputs.push(ExecOutput::RowCount {
+                        count: 0,
+                        is_select: false,
+                    });
+                }
+                Ok(FlowSignal::None)
+            }
+            Stmt::CreateStatistics {
+                name,
+                table,
+                columns,
+                where_clause,
+            } => {
+                let meta = execute_create_statistics(
+                    &self.conn,
+                    name,
+                    table,
+                    columns,
+                    where_clause.as_ref(),
+                )?;
+                let _ = pockettsql_planner::update_table_statistics(&self.conn, &meta);
+                self.rowcount = 0;
+                if !self.nocount {
+                    outputs.push(ExecOutput::RowCount {
+                        count: 0,
+                        is_select: false,
+                    });
+                }
+                Ok(FlowSignal::None)
+            }
+            Stmt::DropStatistics { targets } => {
+                execute_drop_statistics(&self.conn, targets)?;
+                self.rowcount = 0;
+                if !self.nocount {
+                    outputs.push(ExecOutput::RowCount {
+                        count: 0,
+                        is_select: false,
+                    });
+                }
+                Ok(FlowSignal::None)
+            }
+            Stmt::NoOp => Ok(FlowSignal::None),
+            Stmt::Select(sel) => {
+                self.check_select_permissions(sel)?;
+                self.check_select_disabled_clustered_indexes(sel)?;
+                self.maybe_sync_dynamic_sys_views(sel)?;
+                if let SetExpr::Query(q) = &sel.body
+                    && let Some(dest) = &q.into
+                {
+                    self.exec_select_into(sel, dest, outputs)?;
+                    return Ok(FlowSignal::None);
+                }
+                let (sel_rewritten, mstvf_temps) = self.materialize_mstvfs_in_select(sel)?;
+                let eff_sel = sel_rewritten.as_ref().unwrap_or(sel);
+                self.acquire_select_logical_locks(eff_sel)?;
+
+                let planner_cfg = pockettsql_planner::PlannerConfig {
+                    parallel_db_path: self.instance.parallel_read_db_path(&self.current_db()),
+                    maxdop: eff_sel.query_hints.maxdop.unwrap_or(0) as usize,
+                    trancount: self.trancount,
+                    force_for_showplan: false,
+                    work_mem_bytes: self.metrics.work_mem_bytes.load(Ordering::Relaxed),
+                };
+
+                if !self.fmtonly
+                    && (self.showplan_text || self.showplan_xml || self.showplan_all)
+                    && let Some(plan) = pockettsql_planner::explain_select_plan(
+                        eff_sel,
+                        &self.conn,
+                        self,
+                        planner_cfg.clone(),
+                    )
+                {
+                    self.drop_mstvf_temps(&mstvf_temps);
+                    return self.emit_planner_showplan(eff_sel, &plan, outputs);
+                }
+
+                let mut rs_opt = if !self.fmtonly
+                    && self.tx_staged_ops.is_empty()
+                    && !self.has_nondefault_planner_set_options()
+                {
+                    match pockettsql_planner::try_plan_and_execute(
+                        eff_sel,
+                        &self.conn,
+                        self,
+                        planner_cfg,
+                    ) {
+                        Ok(opt) => opt,
+                        Err(e) => {
+                            self.drop_mstvf_temps(&mstvf_temps);
+                            return Err(e);
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                let (mut rs, bound_json_flags) = if let Some(planned_rs) = rs_opt.take() {
+                    self.drop_mstvf_temps(&mstvf_temps);
+                    (planned_rs, None)
+                } else {
+                    let rw_sel = pockettsql_planner::rewrite_select(eff_sel);
+                    let exec_sel = rw_sel.as_ref().unwrap_or(eff_sel);
+                    let bound = bind_select(exec_sel, &self.conn, self);
+                    let bound = match bound {
+                        Ok(b) => b,
+                        Err(e) => {
+                            self.drop_mstvf_temps(&mstvf_temps);
+                            return Err(e);
+                        }
+                    };
+                    if self.fmtonly {
+                        self.drop_mstvf_temps(&mstvf_temps);
+                        outputs.push(ExecOutput::ResultSet(ResultSet {
+                            columns: bound.columns,
+                            rows: Vec::new(),
+                        }));
+                        self.rowcount = 0;
+                        return Ok(FlowSignal::None);
+                    }
+                    if self.showplan_text || self.showplan_xml || self.showplan_all {
+                        self.drop_mstvf_temps(&mstvf_temps);
+                        return self.emit_showplan(&bound.sql, outputs);
+                    }
+                    let b_json_flags = bound.col_is_raw_json.clone();
+                    let rs_res = self.run_bound_query(&bound);
+                    self.drop_mstvf_temps(&mstvf_temps);
+                    (rs_res?, Some(b_json_flags))
+                };
+                let count = rs.rows.len() as u64;
+                if let Some(fj) = &sel.for_json {
+                    let fallback_flags;
+                    let json_flags = match bound_json_flags.as_deref() {
+                        Some(flags) => flags,
+                        None => {
+                            fallback_flags = pockettsql_binder::binder::select_json_col_flags(sel);
+                            &fallback_flags
+                        }
+                    };
+                    let json_str = format_resultset_as_json(&rs, fj, json_flags)?;
+                    rs = ResultSet {
+                        columns: vec![ColumnMeta::new(
+                            "JSON_F52E2B61-18A1-11d1-B105-00805F49916B",
+                            SqlType::NVarChar(None),
+                            true,
+                            false,
+                        )],
+                        rows: vec![vec![SqlValue::String(json_str)]],
+                    };
+                    self.rowcount = 1;
+                } else if let Some(fx) = &sel.for_xml {
+                    let xml_str = format_resultset_as_xml_for_select(sel, &rs, fx);
+                    rs = ResultSet {
+                        columns: vec![ColumnMeta::new(
+                            "XML_F52E2B61-18A1-11d1-B105-00805F49916B",
+                            SqlType::Xml,
+                            true,
+                            false,
+                        )],
+                        rows: vec![vec![SqlValue::String(xml_str)]],
+                    };
+                    self.rowcount = 1;
+                } else {
+                    if self.textsize < 2_147_483_647 {
+                        let limit = self.textsize.max(0) as usize;
+                        for row in &mut rs.rows {
+                            for cell in row.iter_mut() {
+                                match cell {
+                                    SqlValue::String(s) if s.len() > limit => {
+                                        let mut end = limit;
+                                        while end > 0 && !s.is_char_boundary(end) {
+                                            end -= 1;
+                                        }
+                                        s.truncate(end);
+                                    }
+                                    SqlValue::Binary(b) if b.len() > limit => {
+                                        b.truncate(limit);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    self.rowcount = count as i32;
+                }
+                outputs.push(ExecOutput::ResultSet(rs));
+                if self.stats_io {
+                    self.emit_stats_io(first_select_table_name(eff_sel), count, outputs);
+                }
+                if !self.nocount {
+                    outputs.push(ExecOutput::RowCount {
+                        count: self.rowcount as u64,
+                        is_select: true,
+                    });
+                }
+                Ok(FlowSignal::None)
+            }
+            Stmt::Insert(ins) => {
+                if self.showplan_text || self.showplan_xml || self.showplan_all {
+                    let bound = bind_insert(ins, &self.conn, self)?;
+                    return self.emit_showplan(&bound.sql, outputs);
+                }
+                let mut target_oid = None;
+                let mut target_meta_opt = None;
+                if !is_temp_or_var_obj(&ins.table) {
+                    let s = ins.table.schema_name().unwrap_or("dbo");
+                    if let Some(tm) = self.find_table_cached(s, ins.table.table_name())? {
+                        self.check_table_clustered_index_enabled(tm.object_id, &ins.table.display())?;
+                        target_oid = Some(tm.object_id);
+                        let db_now = self.current_db();
+                        if !self.is_current_principal_sysadmin() {
+                            crate::security::check_object_permission_with_chain(
+                                &self.conn,
+                                &db_now,
+                                self.current_user_name(),
+                                tm.object_id,
+                                "INSERT",
+                                self.ownership_chain_schema.as_deref(),
+                            )?;
+                        }
+                        target_meta_opt = Some(tm);
+                    }
+                }
+                if let pockettsql_parser::InsertSource::Select(sel) = &ins.source {
+                    self.check_select_permissions(sel)?;
+                }
+                let prev_verb = self.current_dml_verb;
+                let prev_oid = self.current_dml_target_oid;
+                self.current_dml_verb = "INSERT";
+                self.current_dml_target_oid = target_oid;
+                let ck_guard = self.begin_constraint_guard(target_oid, false)?;
+                let mut res = self.exec_insert_with_triggers(ins, outputs);
+                res = self.finish_constraint_guard(target_meta_opt.as_ref(), ck_guard, res);
+                self.current_dml_verb = prev_verb;
+                self.current_dml_target_oid = prev_oid;
+                res?;
+                if self.stats_io {
+                    self.emit_stats_io(ins.table.table_name(), self.rowcount.max(0) as u64, outputs);
+                }
+                Ok(FlowSignal::None)
+            }
+            Stmt::InsertBulk {
+                table,
+                columns,
+                keep_identity,
+            } => {
+                let schema = table.schema_name().unwrap_or("dbo").to_string();
+                let tname = table.table_name().to_string();
+                let is_temp = tname.starts_with('#') && !tname.starts_with("##");
+                if is_temp {
+                    if !self.temp_tables.contains_key(&tname.to_ascii_lowercase()) {
+                        return Err(SqlError::invalid_object(&table.display()));
+                    }
+                } else if find_table(&self.conn, &schema, &tname)?.is_none() {
+                    return Err(SqlError::invalid_object(&table.display()));
+                }
+                self.pending_bulk = Some(PendingBulkInsert {
+                    table_schema: schema,
+                    table_name: tname,
+                    columns: columns.iter().map(|(c, _)| c.clone()).collect(),
+                    keep_identity: *keep_identity,
+                    is_temp,
+                });
+                Ok(FlowSignal::None)
+            }
+            Stmt::Update(upd) => {
+                if self.showplan_text || self.showplan_xml || self.showplan_all {
+                    let bound = bind_update(upd, &self.conn, self)?;
+                    return self.emit_showplan(&bound.sql, outputs);
+                }
+                let mut target_oid = None;
+                let mut target_meta_opt = None;
+                if !is_temp_or_var_obj(&upd.target) {
+                    let s = upd.target.schema_name().unwrap_or("dbo");
+                    if let Some(tm) = self.find_table_cached(s, upd.target.table_name())? {
+                        self.check_table_clustered_index_enabled(tm.object_id, &upd.target.display())?;
+                        target_oid = Some(tm.object_id);
+                        let db_now = self.current_db();
+                        if !self.is_current_principal_sysadmin() {
+                            crate::security::check_object_permission_with_chain(
+                                &self.conn,
+                                &db_now,
+                                self.current_user_name(),
+                                tm.object_id,
+                                "UPDATE",
+                                self.ownership_chain_schema.as_deref(),
+                            )?;
+                        }
+                        target_meta_opt = Some(tm);
+                    }
+                }
+                let mut pending_var_vals: Option<Vec<(String, SqlType, SqlValue)>> = None;
+                if upd.assignments.is_empty()
+                    && upd.xml_modifies.is_empty()
+                    && !upd.var_assignments.is_empty()
+                {
+                    let (matched_rows, vals) = self.eval_update_var_assignments(upd)?;
+                    self.rowcount = matched_rows as i32;
+                    if matched_rows > 0 {
+                        for (key, ty, val) in vals {
+                            let coerced = coerce_value(val.clone(), &ty).unwrap_or(val);
+                            self.vars.insert(key, (ty, coerced));
+                        }
+                    }
+                    if !self.nocount {
+                        outputs.push(ExecOutput::RowCount {
+                            count: matched_rows as u64,
+                            is_select: false,
+                        });
+                    }
+                    if self.stats_io {
+                        self.emit_stats_io(upd.target.table_name(), matched_rows as u64, outputs);
+                    }
+                    return Ok(FlowSignal::None);
+                }
+                if !upd.var_assignments.is_empty() {
+                    pending_var_vals = Some(self.eval_update_var_assignments(upd)?.1);
+                }
+                let prev_verb = self.current_dml_verb;
+                let prev_oid = self.current_dml_target_oid;
+                self.current_dml_verb = "UPDATE";
+                self.current_dml_target_oid = target_oid;
+                let ck_guard = self.begin_constraint_guard(target_oid, false)?;
+                let mut res = self.exec_update_with_triggers(upd, outputs);
+                res = self.finish_constraint_guard(target_meta_opt.as_ref(), ck_guard, res);
+                self.current_dml_verb = prev_verb;
+                self.current_dml_target_oid = prev_oid;
+                res?;
+                if self.rowcount > 0
+                    && let Some(vals) = pending_var_vals
+                {
+                    for (key, ty, val) in vals {
+                        let coerced = coerce_value(val.clone(), &ty).unwrap_or(val);
+                        self.vars.insert(key, (ty, coerced));
+                    }
+                }
+                if self.stats_io {
+                    self.emit_stats_io(upd.target.table_name(), self.rowcount.max(0) as u64, outputs);
+                }
+                Ok(FlowSignal::None)
+            }
+            Stmt::Delete(del) => {
+                if self.showplan_text || self.showplan_xml || self.showplan_all {
+                    let bound = bind_delete(del, &self.conn, self)?;
+                    return self.emit_showplan(&bound.sql, outputs);
+                }
+                let mut target_oid = None;
+                if !is_temp_or_var_obj(&del.target) {
+                    let s = del.target.schema_name().unwrap_or("dbo");
+                    if let Some(tm) = self.find_table_cached(s, del.target.table_name())? {
+                        self.check_table_clustered_index_enabled(tm.object_id, &del.target.display())?;
+                        target_oid = Some(tm.object_id);
+                        let db_now = self.current_db();
+                        if !self.is_current_principal_sysadmin() {
+                            crate::security::check_object_permission_with_chain(
+                                &self.conn,
+                                &db_now,
+                                self.current_user_name(),
+                                tm.object_id,
+                                "DELETE",
+                                self.ownership_chain_schema.as_deref(),
+                            )?;
+                        }
+                    }
+                }
+                let prev_verb = self.current_dml_verb;
+                let prev_oid = self.current_dml_target_oid;
+                self.current_dml_verb = "DELETE";
+                self.current_dml_target_oid = target_oid;
+                let ck_guard = self.begin_constraint_guard(target_oid, true)?;
+                let mut res = self.exec_delete_with_triggers(del, outputs);
+                res = self.finish_constraint_guard(None, ck_guard, res);
+                self.current_dml_verb = prev_verb;
+                self.current_dml_target_oid = prev_oid;
+                res?;
+                if self.stats_io {
+                    self.emit_stats_io(del.target.table_name(), self.rowcount.max(0) as u64, outputs);
+                }
+                Ok(FlowSignal::None)
+            }
+            Stmt::CreateDatabase { name } => {
+                self.instance.create_database(name)?;
+                let _ = self.instance.sync_connection_db_cache(&self.conn);
+                outputs.push(ExecOutput::RowCount {
+                    count: 0,
+                    is_select: false,
+                });
+                Ok(FlowSignal::None)
+            }
+            Stmt::DropDatabase { name, if_exists } => {
+                self.instance.drop_database(name, *if_exists)?;
+                let _ = self.instance.sync_connection_db_cache(&self.conn);
+                outputs.push(ExecOutput::RowCount {
+                    count: 0,
+                    is_select: false,
+                });
+                Ok(FlowSignal::None)
+            }
+            Stmt::AlterDatabase {
+                name,
+                compatibility_level,
+                allow_snapshot_isolation,
+                read_committed_snapshot,
+                change_tracking,
+                change_tracking_retention_minutes,
+                change_tracking_auto_cleanup,
+                encryption,
+            } => {
+                let target_db = if name.eq_ignore_ascii_case("CURRENT") {
+                    self.current_db()
+                } else {
+                    name.clone()
+                };
+                if let Some(lvl) = compatibility_level {
+                    self.instance.set_database_compat_level(&target_db, *lvl)?;
+                    if target_db.eq_ignore_ascii_case(&self.current_db()) {
+                        self.runtime.write().compat_level = *lvl;
+                    }
+                    let _ = self.instance.sync_connection_db_cache(&self.conn);
+                }
+                if allow_snapshot_isolation.is_some() || read_committed_snapshot.is_some() {
+                    self.instance.set_database_snapshot_options(
+                        &target_db,
+                        *allow_snapshot_isolation,
+                        *read_committed_snapshot,
+                    )?;
+                }
+                if let Some(ct_enabled) = change_tracking {
+                    if target_db.eq_ignore_ascii_case(&self.current_db()) {
+                        pockettsql_catalog::set_database_change_tracking_options(
+                            &self.conn,
+                            *ct_enabled,
+                            *change_tracking_retention_minutes,
+                            *change_tracking_auto_cleanup,
+                        )?;
+                    } else {
+                        let helper_rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(
+                            target_db.as_str(),
+                            &self.runtime.read().login_name,
+                        )));
+                        let (_, target_conn) = self
+                            .instance
+                            .open_database_connection(&target_db, helper_rt)?;
+                        pockettsql_catalog::set_database_change_tracking_options(
+                            &target_conn,
+                            *ct_enabled,
+                            *change_tracking_retention_minutes,
+                            *change_tracking_auto_cleanup,
+                        )?;
+                    }
+                }
+                if let Some(enc_on) = encryption {
+                    let is_curr = target_db.eq_ignore_ascii_case(&self.current_db());
+                    let master_conn = if target_db.eq_ignore_ascii_case("master") {
+                        None
+                    } else {
+                        let helper_rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(
+                            "master",
+                            &self.runtime.read().login_name,
+                        )));
+                        self.instance
+                            .open_database_connection("master", helper_rt)
+                            .ok()
+                            .map(|(_, c)| c)
+                    };
+                    if is_curr {
+                        pockettsql_catalog::tde::set_database_encryption(
+                            &self.conn,
+                            master_conn.as_ref(),
+                            &target_db,
+                            *enc_on,
+                        )?;
+                        drop(master_conn);
+                        // Detach current handle from target_db before live page-level encryption transform.
+                        let helper_rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(
+                            "master",
+                            &self.runtime.read().login_name,
+                        )));
+                        let (_, tmp_master) = self
+                            .instance
+                            .open_database_connection("master", helper_rt)?;
+                        self.fast_stmts.clear();
+                        self.conn = tmp_master;
+                        self.instance
+                            .set_live_database_encryption(&target_db, *enc_on)?;
+                        let (_, reopened) = self
+                            .instance
+                            .open_database_connection(&target_db, Arc::clone(&self.runtime))?;
+                        self.fast_stmts.clear();
+                        self.conn = reopened;
+                        self.attach_scalar_udf_hook();
+                    } else {
+                        {
+                            let helper_rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(
+                                target_db.as_str(),
+                                &self.runtime.read().login_name,
+                            )));
+                            let (_, target_conn) = self
+                                .instance
+                                .open_database_connection(&target_db, helper_rt)?;
+                            pockettsql_catalog::tde::set_database_encryption(
+                                &target_conn,
+                                master_conn.as_ref(),
+                                &target_db,
+                                *enc_on,
+                            )?;
+                        }
+                        drop(master_conn);
+                        self.instance
+                            .set_live_database_encryption(&target_db, *enc_on)?;
+                    }
+                }
+                outputs.push(ExecOutput::RowCount {
+                    count: 0,
+                    is_select: false,
+                });
+                Ok(FlowSignal::None)
+            }
+            Stmt::CreateMasterKey { password } => {
+                pockettsql_catalog::tde::create_master_key(&self.conn, password)?;
+                Ok(FlowSignal::None)
+            }
+            Stmt::CreateCertificate { name, subject } => {
+                pockettsql_catalog::tde::create_certificate(&self.conn, name, subject)?;
+                Ok(FlowSignal::None)
+            }
+            Stmt::CreateSymmetricKey { .. }
+            | Stmt::OpenSymmetricKey { .. }
+            | Stmt::CloseSymmetricKey { .. }
+            | Stmt::DropSymmetricKey { .. }
+            | Stmt::CreateAsymmetricKey { .. }
+            | Stmt::DropAsymmetricKey { .. } => self.exec_crypto_or_approle_stmt(stmt, outputs),
+            Stmt::CreateDatabaseEncryptionKey {
+                algorithm,
+                encryptor_cert,
+            } => {
+                let db_now = self.current_db();
+                let db_id = self
+                    .instance
+                    .list_databases()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|(_, n, _, _)| n.eq_ignore_ascii_case(&db_now))
+                    .map(|(id, _, _, _)| id)
+                    .unwrap_or(1);
+                let master_conn = if db_now.eq_ignore_ascii_case("master") {
+                    None
+                } else {
+                    let helper_rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(
+                        "master",
+                        &self.runtime.read().login_name,
+                    )));
+                    self.instance
+                        .open_database_connection("master", helper_rt)
+                        .ok()
+                        .map(|(_, c)| c)
+                };
+                pockettsql_catalog::tde::create_database_encryption_key(
+                    &self.conn,
+                    master_conn.as_ref(),
+                    &db_now,
+                    db_id,
+                    algorithm,
+                    encryptor_cert,
+                )?;
+                Ok(FlowSignal::None)
+            }
+            Stmt::DropDatabaseEncryptionKey => {
+                let db_now = self.current_db();
+                let master_conn = if db_now.eq_ignore_ascii_case("master") {
+                    None
+                } else {
+                    let helper_rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(
+                        "master",
+                        &self.runtime.read().login_name,
+                    )));
+                    self.instance
+                        .open_database_connection("master", helper_rt)
+                        .ok()
+                        .map(|(_, c)| c)
+                };
+                pockettsql_catalog::tde::drop_database_encryption_key(
+                    &self.conn,
+                    master_conn.as_ref(),
+                    &db_now,
+                )?;
+                Ok(FlowSignal::None)
+            }
+            Stmt::CreateColumnMasterKey {
+                name,
+                provider,
+                key_path,
+            } => {
+                pockettsql_catalog::tde::create_column_master_key(
+                    &self.conn, name, provider, key_path,
+                )?;
+                Ok(FlowSignal::None)
+            }
+            Stmt::DropColumnMasterKey { name } => {
+                pockettsql_catalog::tde::drop_column_master_key(&self.conn, name)?;
+                Ok(FlowSignal::None)
+            }
+            Stmt::CreateColumnEncryptionKey {
+                name,
+                cmk_name,
+                algorithm,
+                encrypted_value,
+            } => {
+                pockettsql_catalog::tde::create_column_encryption_key(
+                    &self.conn,
+                    name,
+                    cmk_name,
+                    algorithm,
+                    encrypted_value,
+                )?;
+                Ok(FlowSignal::None)
+            }
+            Stmt::DropColumnEncryptionKey { name } => {
+                pockettsql_catalog::tde::drop_column_encryption_key(&self.conn, name)?;
+                Ok(FlowSignal::None)
+            }
+            Stmt::UseDatabase { name } => {
+                let old_db = self.current_db();
+                let (canonical, conn) = self
+                    .instance
+                    .open_database_connection(name, Arc::clone(&self.runtime))?;
+                let db_compat = self
+                    .instance
+                    .get_database_compat_level(&canonical)
+                    .unwrap_or_else(|_| self.instance.sql_version().default_compat_level());
+                self.runtime.write().compat_level = db_compat;
+                self.fast_stmts.clear();
+                self.conn = conn;
+                self.attach_scalar_udf_hook();
+                self.trancount = 0;
+                self.temp_tables.clear();
+                self.prepared.clear();
+                self.attached_dbs.borrow_mut().clear();
+                self.user_stack.clear();
+                self.app_role_cookie = None;
+                {
+                    let mut rt = self.runtime.write();
+                    rt.open_symmetric_keys.clear();
+                    rt.current_user_name = "dbo".into();
+                }
+                self.refresh_db_schema_handle(&canonical);
+                outputs.push(ExecOutput::EnvDbChange {
+                    old_db,
+                    new_db: canonical,
+                });
+                Ok(FlowSignal::None)
+            }
+            Stmt::CreateSchema { name } => {
+                execute_create_schema(&self.conn, name)?;
+                outputs.push(ExecOutput::RowCount {
+                    count: 0,
+                    is_select: false,
+                });
+                Ok(FlowSignal::None)
+            }
+            Stmt::DropSchema { name, if_exists } => {
+                execute_drop_schema(&self.conn, name, *if_exists)?;
+                outputs.push(ExecOutput::RowCount {
+                    count: 0,
+                    is_select: false,
+                });
+                Ok(FlowSignal::None)
+            }
+            Stmt::CreateLogin { name, password } => {
+                self.instance.create_login(name, password)?;
+                self.sync_server_principals_runtime();
+                outputs.push(ExecOutput::RowCount {
+                    count: 0,
+                    is_select: false,
+                });
+                Ok(FlowSignal::None)
+            }
+            Stmt::AlterLogin {
+                name,
+                password,
+                enable,
+                default_database,
+            } => {
+                self.instance.alter_login(
+                    name,
+                    password.as_deref(),
+                    *enable,
+                    default_database.as_deref(),
+                )?;
+                self.sync_server_principals_runtime();
+                outputs.push(ExecOutput::RowCount {
+                    count: 0,
+                    is_select: false,
+                });
+                Ok(FlowSignal::None)
+            }
+            Stmt::AlterAuthorization { .. } => {
+                outputs.push(ExecOutput::RowCount {
+                    count: 0,
+                    is_select: false,
+                });
+                Ok(FlowSignal::None)
+            }
+            Stmt::DropLogin { name, if_exists } => {
+                self.instance.drop_login(name, *if_exists)?;
+                self.sync_server_principals_runtime();
+                outputs.push(ExecOutput::RowCount {
+                    count: 0,
+                    is_select: false,
+                });
+                Ok(FlowSignal::None)
+            }
+            Stmt::CreateTable(ct) => {
+                let tbl = ct.name.table_name();
+                if ct.name.parts.len() == 1 && tbl.starts_with("##") {
+                    let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(
+                        "tempdb",
+                        &self.runtime.read().login_name,
+                    )));
+                    let (_, tconn) = self.instance.open_database_connection("tempdb", rt)?;
+                    execute_create_table(&tconn, ct)?;
+                } else if ct.name.parts.len() == 1 && tbl.starts_with('#') {
+                    self.create_temp_table(tbl, &ct.columns, &ct.constraints, false)?;
+                } else {
+                    let sch = ct.name.schema_name().unwrap_or("dbo").to_string();
+                    let obj = tbl.to_string();
+                    let cmd_txt = format!("CREATE TABLE {}", ct.name.display());
+                    self.run_with_ddl_trigger(
+                        "CREATE_TABLE",
+                        &sch,
+                        &obj,
+                        "TABLE",
+                        &cmd_txt,
+                        outputs,
+                        |s| {
+                            if let Some(fg) = &ct.filegroup {
+                                let cur_db = s.current_db();
+                                s.instance.ensure_filegroup_attached(&cur_db, &s.conn, fg)?;
+                            }
+                            execute_create_table(&s.conn, ct)?;
+                            Ok(())
+                        },
+                    )?;
+                }
+                outputs.push(ExecOutput::RowCount {
+                    count: 0,
+                    is_select: false,
+                });
+                Ok(FlowSignal::None)
+            }
+            Stmt::DropTable { name, if_exists } => {
+                self.drop_single_table(name, *if_exists, outputs)?;
+                outputs.push(ExecOutput::RowCount {
+                    count: 0,
+                    is_select: false,
+                });
+                Ok(FlowSignal::None)
+            }
+            Stmt::DropTables { names, if_exists } => {
+                let mut pending: Vec<&ObjectName> = names.iter().collect();
+                while !pending.is_empty() {
+                    let mut next_pending = Vec::new();
+                    let mut dropped_any = false;
+                    let mut first_fk_err: Option<SqlError> = None;
+                    for name in &pending {
+                        match self.drop_single_table(name, *if_exists, outputs) {
+                            Ok(()) => dropped_any = true,
+                            Err(e) if is_fk_drop_error(&e) && pending.len() > 1 => {
+                                if first_fk_err.is_none() {
+                                    first_fk_err = Some(e);
+                                }
+                                next_pending.push(*name);
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    if !dropped_any {
+                        if let Some(e) = first_fk_err {
+                            return Err(e);
+                        }
+                        break;
+                    }
+                    pending = next_pending;
+                }
+                outputs.push(ExecOutput::RowCount {
+                    count: 0,
+                    is_select: false,
+                });
+                Ok(FlowSignal::None)
+            }
+            Stmt::CreateView(cv) => {
+                let _ = bind_select(&cv.query, &self.conn, self)?;
+                let schema = cv.name.schema_name().unwrap_or("dbo");
+                self.run_with_ddl_trigger(
+                    "CREATE_VIEW",
+                    schema,
+                    cv.name.table_name(),
+                    "VIEW",
+                    &cv.raw_sql,
+                    outputs,
+                    |s| {
+                        upsert_module(
+                            &s.conn,
+                            schema,
+                            cv.name.table_name(),
+                            "V",
+                            &cv.raw_sql,
+                            cv.or_alter,
+                        )?;
+                        Ok(())
+                    },
+                )?;
+                outputs.push(ExecOutput::RowCount {
+                    count: 0,
+                    is_select: false,
+                });
+                Ok(FlowSignal::None)
+            }
+            Stmt::DropView { name, if_exists } => {
+                let schema = name.schema_name().unwrap_or("dbo");
+                let cmd_txt = format!("DROP VIEW {}", name.display());
+                self.run_with_ddl_trigger(
+                    "DROP_VIEW",
+                    schema,
+                    name.table_name(),
+                    "VIEW",
+                    &cmd_txt,
+                    outputs,
+                    |s| drop_module(&s.conn, schema, name.table_name(), "V", *if_exists),
+                )?;
+                outputs.push(ExecOutput::RowCount {
+                    count: 0,
+                    is_select: false,
+                });
+                Ok(FlowSignal::None)
+            }
+            Stmt::CreateProcedure(cp) => {
+                let schema = cp.name.schema_name().unwrap_or("dbo");
+                self.run_with_ddl_trigger(
+                    "CREATE_PROCEDURE",
+                    schema,
+                    cp.name.table_name(),
+                    "PROCEDURE",
+                    &cp.raw_sql,
+                    outputs,
+                    |s| {
+                        let oid = upsert_module(
+                            &s.conn,
+                            schema,
+                            cp.name.table_name(),
+                            "P",
+                            &cp.raw_sql,
+                            cp.or_alter,
+                        )?;
+                        let pmeta = params_to_catalog_meta(&s.conn, &cp.params, None);
+                        upsert_module_parameters(&s.conn, oid, &pmeta)?;
+                        Ok(())
+                    },
+                )?;
+                outputs.push(ExecOutput::RowCount {
+                    count: 0,
+                    is_select: false,
+                });
+                Ok(FlowSignal::None)
+            }
+            Stmt::DropProcedure { name, if_exists } => {
+                let schema = name.schema_name().unwrap_or("dbo");
+                let cmd_txt = format!("DROP PROCEDURE {}", name.display());
+                self.run_with_ddl_trigger(
+                    "DROP_PROCEDURE",
+                    schema,
+                    name.table_name(),
+                    "PROCEDURE",
+                    &cmd_txt,
+                    outputs,
+                    |s| drop_module(&s.conn, schema, name.table_name(), "P", *if_exists),
+                )?;
+                outputs.push(ExecOutput::RowCount {
+                    count: 0,
+                    is_select: false,
+                });
+                Ok(FlowSignal::None)
+            }
+            Stmt::CreateFunction(cf) => {
+                match &cf.kind {
+                    FunctionKind::Scalar { body, .. }
+                    | FunctionKind::MultiStatementTable { body, .. } => {
+                        validate_function_body(body)?;
+                    }
+                    FunctionKind::InlineTable { .. } => {}
+                }
+                let schema = cf.name.schema_name().unwrap_or("dbo");
+                let obj_ty = match &cf.kind {
+                    FunctionKind::Scalar { .. } => "FN",
+                    FunctionKind::InlineTable { .. } => "IF",
+                    FunctionKind::MultiStatementTable { .. } => "TF",
+                };
+                self.run_with_ddl_trigger(
+                    "CREATE_FUNCTION",
+                    schema,
+                    cf.name.table_name(),
+                    "FUNCTION",
+                    &cf.raw_sql,
+                    outputs,
+                    |s| {
+                        let oid = upsert_module(
+                            &s.conn,
+                            schema,
+                            cf.name.table_name(),
+                            obj_ty,
+                            &cf.raw_sql,
+                            cf.or_alter,
+                        )?;
+                        let ret_ty = match &cf.kind {
+                            FunctionKind::Scalar { return_type, .. } => Some(return_type),
+                            _ => None,
+                        };
+                        let pmeta = params_to_catalog_meta(&s.conn, &cf.params, ret_ty);
+                        upsert_module_parameters(&s.conn, oid, &pmeta)?;
+                        Ok(())
+                    },
+                )?;
+                outputs.push(ExecOutput::RowCount {
+                    count: 0,
+                    is_select: false,
+                });
+                Ok(FlowSignal::None)
+            }
+            Stmt::DropFunction { name, if_exists } => {
+                let schema = name.schema_name().unwrap_or("dbo");
+                let tbl = name.table_name();
+                let cmd_txt = format!("DROP FUNCTION {}", name.display());
+                self.run_with_ddl_trigger(
+                    "DROP_FUNCTION",
+                    schema,
+                    tbl,
+                    "FUNCTION",
+                    &cmd_txt,
+                    outputs,
+                    |s| {
+                        if find_module(&s.conn, schema, tbl, Some("FN"))?.is_some() {
+                            drop_module(&s.conn, schema, tbl, "FN", *if_exists)
+                        } else if find_module(&s.conn, schema, tbl, Some("IF"))?.is_some() {
+                            drop_module(&s.conn, schema, tbl, "IF", *if_exists)
+                        } else {
+                            drop_module(&s.conn, schema, tbl, "TF", *if_exists)
+                        }
+                    },
+                )?;
+                outputs.push(ExecOutput::RowCount {
+                    count: 0,
+                    is_select: false,
+                });
+                Ok(FlowSignal::None)
+            }
+            Stmt::CreateTrigger(ct) => {
+                let schema = ct.name.schema_name().unwrap_or("dbo");
+                match &ct.scope {
+                    TriggerScope::Database => {
+                        self.run_with_ddl_trigger(
+                            "CREATE_TRIGGER",
+                            schema,
+                            ct.name.table_name(),
+                            "TRIGGER",
+                            &ct.raw_sql,
+                            outputs,
+                            |s| {
+                                upsert_trigger_with_scope(
+                                    &s.conn,
+                                    schema,
+                                    ct.name.table_name(),
+                                    0,
+                                    0,
+                                    &ct.ddl_events,
+                                    false,
+                                    false,
+                                    false,
+                                    false,
+                                    &ct.raw_sql,
+                                    ct.or_alter,
+                                )?;
+                                Ok(())
+                            },
+                        )?;
+                    }
+                    TriggerScope::AllServer => {
+                        let cur_db = self.current_db();
+                        if cur_db.eq_ignore_ascii_case("master") {
+                            upsert_trigger_with_scope(
+                                &self.conn,
+                                "dbo",
+                                ct.name.table_name(),
+                                0,
+                                100,
+                                &ct.ddl_events,
+                                false,
+                                false,
+                                false,
+                                false,
+                                &ct.raw_sql,
+                                ct.or_alter,
+                            )?;
+                        } else {
+                            let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(
+                                "master",
+                                &self.runtime.read().login_name,
+                            )));
+                            let (_, mconn) =
+                                self.instance.open_database_connection("master", rt)?;
+                            upsert_trigger_with_scope(
+                                &mconn,
+                                "dbo",
+                                ct.name.table_name(),
+                                0,
+                                100,
+                                &ct.ddl_events,
+                                false,
+                                false,
+                                false,
+                                false,
+                                &ct.raw_sql,
+                                ct.or_alter,
+                            )?;
+                        }
+                    }
+                    TriggerScope::Table(_) => {
+                        let parent_oid = match self.resolve_user_table(&ct.table) {
+                            Ok(tm) => tm.object_id,
+                            Err(e) => {
+                                if ct.is_instead_of {
+                                    let vschema = ct.table.schema_name().unwrap_or("dbo");
+                                    let vtbl = ct.table.table_name();
+                                    let vm = find_module(&self.conn, vschema, vtbl, Some("V"))?
+                                        .or_else(|| {
+                                            if ct.table.schema_name().is_none() {
+                                                find_module(&self.conn, "dbo", vtbl, Some("V"))
+                                                    .ok()
+                                                    .flatten()
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                        .ok_or(e)?;
+                                    vm.object_id
+                                } else {
+                                    return Err(e);
+                                }
+                            }
+                        };
+                        let on_ins = ct.events.contains(&TriggerEvent::Insert);
+                        let on_upd = ct.events.contains(&TriggerEvent::Update);
+                        let on_del = ct.events.contains(&TriggerEvent::Delete);
+                        self.run_with_ddl_trigger(
+                            "CREATE_TRIGGER",
+                            schema,
+                            ct.name.table_name(),
+                            "TRIGGER",
+                            &ct.raw_sql,
+                            outputs,
+                            |s| {
+                                upsert_trigger_with_scope(
+                                    &s.conn,
+                                    schema,
+                                    ct.name.table_name(),
+                                    parent_oid,
+                                    1,
+                                    &[],
+                                    on_ins,
+                                    on_upd,
+                                    on_del,
+                                    ct.is_instead_of,
+                                    &ct.raw_sql,
+                                    ct.or_alter,
+                                )?;
+                                Ok(())
+                            },
+                        )?;
+                    }
+                }
+                outputs.push(ExecOutput::RowCount {
+                    count: 0,
+                    is_select: false,
+                });
+                Ok(FlowSignal::None)
+            }
+            Stmt::DropTrigger {
+                name,
+                if_exists,
+                scope,
+            } => {
+                let schema = name.schema_name().unwrap_or("dbo");
+                match scope {
+                    Some(TriggerScope::AllServer) => {
+                        let cur_db = self.current_db();
+                        if cur_db.eq_ignore_ascii_case("master") {
+                            drop_trigger(&self.conn, "dbo", name.table_name(), *if_exists)?;
+                        } else {
+                            let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(
+                                "master",
+                                &self.runtime.read().login_name,
+                            )));
+                            let (_, mconn) =
+                                self.instance.open_database_connection("master", rt)?;
+                            drop_trigger(&mconn, "dbo", name.table_name(), *if_exists)?;
+                        }
+                    }
+                    _ => {
+                        let cmd_txt = format!("DROP TRIGGER {}", name.display());
+                        self.run_with_ddl_trigger(
+                            "DROP_TRIGGER",
+                            schema,
+                            name.table_name(),
+                            "TRIGGER",
+                            &cmd_txt,
+                            outputs,
+                            |s| drop_trigger(&s.conn, schema, name.table_name(), *if_exists),
+                        )?;
+                    }
+                }
+                outputs.push(ExecOutput::RowCount {
+                    count: 0,
+                    is_select: false,
+                });
+                Ok(FlowSignal::None)
+            }
+            Stmt::ToggleTrigger {
+                enable,
+                triggers,
+                scope,
+            } => {
+                let disabled = !*enable;
+                match scope {
+                    TriggerScope::Table(tbl) => {
+                        let tm = self.resolve_user_table(tbl)?;
+                        if let Some(list) = triggers {
+                            for t in list {
+                                let sch = t.schema_name().unwrap_or(&tm.schema_name);
+                                let cnt = set_trigger_disabled(
+                                    &self.conn,
+                                    sch,
+                                    Some(t.table_name()),
+                                    Some(tm.object_id),
+                                    1,
+                                    disabled,
+                                )?;
+                                if cnt == 0 {
+                                    return Err(SqlError::new(
+                                        4920,
+                                        16,
+                                        1,
+                                        format!(
+                                            "Cannot alter trigger '{}' on table '{}' because it does not exist or you do not have permission.",
+                                            t.display(),
+                                            tbl.display()
+                                        ),
+                                    ));
+                                }
+                            }
+                        } else {
+                            let _ = set_trigger_disabled(
+                                &self.conn,
+                                &tm.schema_name,
+                                None,
+                                Some(tm.object_id),
+                                1,
+                                disabled,
+                            )?;
+                        }
+                    }
+                    TriggerScope::Database => {
+                        if let Some(list) = triggers {
+                            for t in list {
+                                let sch = t.schema_name().unwrap_or("dbo");
+                                let cnt = set_trigger_disabled(
+                                    &self.conn,
+                                    sch,
+                                    Some(t.table_name()),
+                                    None,
+                                    0,
+                                    disabled,
+                                )?;
+                                if cnt == 0 {
+                                    return Err(SqlError::new(
+                                        15151,
+                                        16,
+                                        1,
+                                        format!(
+                                            "Cannot find the object '{}' because it does not exist or you do not have permission.",
+                                            t.display()
+                                        ),
+                                    ));
+                                }
+                            }
+                        } else {
+                            let _ =
+                                set_trigger_disabled(&self.conn, "dbo", None, None, 0, disabled)?;
+                        }
+                    }
+                    TriggerScope::AllServer => {
+                        let cur_db = self.current_db();
+                        if cur_db.eq_ignore_ascii_case("master") {
+                            if let Some(list) = triggers {
+                                for t in list {
+                                    let cnt = set_trigger_disabled(
+                                        &self.conn,
+                                        "dbo",
+                                        Some(t.table_name()),
+                                        None,
+                                        100,
+                                        disabled,
+                                    )?;
+                                    if cnt == 0 {
+                                        return Err(SqlError::new(
+                                            15151,
+                                            16,
+                                            1,
+                                            format!(
+                                                "Cannot find the object '{}' because it does not exist or you do not have permission.",
+                                                t.display()
+                                            ),
+                                        ));
+                                    }
+                                }
+                            } else {
+                                let _ = set_trigger_disabled(
+                                    &self.conn, "dbo", None, None, 100, disabled,
+                                )?;
+                            }
+                        } else {
+                            let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(
+                                "master",
+                                &self.runtime.read().login_name,
+                            )));
+                            let (_, mconn) =
+                                self.instance.open_database_connection("master", rt)?;
+                            if let Some(list) = triggers {
+                                for t in list {
+                                    let cnt = set_trigger_disabled(
+                                        &mconn,
+                                        "dbo",
+                                        Some(t.table_name()),
+                                        None,
+                                        100,
+                                        disabled,
+                                    )?;
+                                    if cnt == 0 {
+                                        return Err(SqlError::new(
+                                            15151,
+                                            16,
+                                            1,
+                                            format!(
+                                                "Cannot find the object '{}' because it does not exist or you do not have permission.",
+                                                t.display()
+                                            ),
+                                        ));
+                                    }
+                                }
+                            } else {
+                                let _ = set_trigger_disabled(
+                                    &mconn, "dbo", None, None, 100, disabled,
+                                )?;
+                            }
+                        }
+                    }
+                }
+                outputs.push(ExecOutput::RowCount {
+                    count: 0,
+                    is_select: false,
+                });
+                Ok(FlowSignal::None)
+            }
+            Stmt::CreateSequence {
+                name,
+                start_with,
+                increment_by,
+                min_value,
+                max_value,
+                cycle,
+                cache,
+            } => {
+                if *increment_by == 0 {
+                    return Err(SqlError::new(
+                        11700,
+                        16,
+                        1,
+                        format!(
+                            "The increment value for sequence object '{}' cannot be zero.",
+                            name.table_name()
+                        ),
+                    ));
+                }
+                if cache.is_some_and(|c| c <= 0) {
+                    return Err(SqlError::new(
+                        11706,
+                        16,
+                        1,
+                        format!(
+                            "The cache size for sequence object '{}' must be greater than 0.",
+                            name.table_name()
+                        ),
+                    ));
+                }
+                let schema = name.schema_name().unwrap_or("dbo");
+                let min_v = min_value.unwrap_or(i64::MIN);
+                let max_v = max_value.unwrap_or(i64::MAX);
+                if min_v >= max_v {
+                    return Err(SqlError::new(
+                        11701,
+                        16,
+                        1,
+                        format!(
+                            "The minimum value for sequence object '{}' must be less than its maximum value.",
+                            name.table_name()
+                        ),
+                    ));
+                }
+                let range = (max_v as i128 - min_v as i128) as u128;
+                if (*increment_by as i128).unsigned_abs() > range {
+                    return Err(SqlError::new(
+                        11701,
+                        16,
+                        1,
+                        "The absolute value of the increment must be less than or equal to the difference between the minimum and maximum value of the sequence object.",
+                    ));
+                }
+                let start = match start_with {
+                    Some(s) => *s,
+                    None => {
+                        if *increment_by > 0 {
+                            min_value.unwrap_or_else(|| if 1 <= max_v { 1 } else { min_v })
+                        } else {
+                            max_value.unwrap_or_else(|| if -1 >= min_v { -1 } else { max_v })
+                        }
+                    }
+                };
+                if start < min_v || start > max_v {
+                    return Err(SqlError::new(
+                        11703,
+                        16,
+                        1,
+                        format!(
+                            "The start value for sequence object '{}' must be between the minimum and maximum value of the sequence object.",
+                            name.table_name()
+                        ),
+                    ));
+                }
+                let state = SequenceState {
+                    current: start,
+                    increment: *increment_by,
+                    min_val: min_v,
+                    max_val: max_v,
+                    cycle: *cycle,
+                    started: false,
+                };
+                let db = self.current_db();
+                self.instance
+                    .create_sequence(&db, &self.conn, schema, name.table_name(), state)?;
+                outputs.push(ExecOutput::RowCount {
+                    count: 0,
+                    is_select: false,
+                });
+                Ok(FlowSignal::None)
+            }
+            Stmt::DropSequence { name, if_exists } => {
+                let schema = name.schema_name().unwrap_or("dbo");
+                let db = self.current_db();
+                self.instance.drop_sequence(
+                    &db,
+                    &self.conn,
+                    schema,
+                    name.table_name(),
+                    *if_exists,
+                )?;
+                outputs.push(ExecOutput::RowCount {
+                    count: 0,
+                    is_select: false,
+                });
+                Ok(FlowSignal::None)
+            }
+            Stmt::AlterSequence {
+                name,
+                restart_with,
+                increment_by,
+                min_value,
+                max_value,
+                cycle,
+            } => {
+                let schema = name.schema_name().unwrap_or("dbo");
+                let seq_name = name.table_name();
+                let row: Option<(i64, i64, i64, i64, i64, i64, i64)> = self
+                    .conn
+                    .query_row(
+                        r#"
+                        SELECT sq.object_id, sq.current_value, sq.increment_by, sq.min_value, sq.max_value, sq.is_cycling, sq.has_started
+                        FROM __sys_sequences sq
+                        JOIN __sys_schemas s ON s.schema_id = sq.schema_id
+                        WHERE s.name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS
+                          AND sq.name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS
+                        LIMIT 1
+                        "#,
+                        params![schema, seq_name],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+                    )
+                    .optional()
+                    .map_err(|e| self.map_sqlite_err(e))?;
+                let Some((oid, mut cur_v, mut inc_v, mut min_v, mut max_v, is_cyc, has_started)) = row else {
+                    return Err(SqlError::invalid_object(&name.display()));
+                };
+                let mut started_b = has_started != 0;
+                let mut cycle_b = is_cyc != 0;
+                if let Some(inc) = increment_by {
+                    if *inc == 0 {
+                        return Err(SqlError::new(
+                            11700,
+                            16,
+                            1,
+                            format!(
+                                "The increment value for sequence object '{}' cannot be zero.",
+                                name.table_name()
+                            ),
+                        ));
+                    }
+                    inc_v = *inc;
+                }
+                if let Some(min_opt) = min_value {
+                    min_v = min_opt.unwrap_or(i64::MIN);
+                }
+                if let Some(max_opt) = max_value {
+                    max_v = max_opt.unwrap_or(i64::MAX);
+                }
+                if min_v >= max_v {
+                    return Err(SqlError::new(
+                        11701,
+                        16,
+                        1,
+                        format!(
+                            "The minimum value for sequence object '{}' must be less than its maximum value.",
+                            name.table_name()
+                        ),
+                    ));
+                }
+                let range = (max_v as i128 - min_v as i128) as u128;
+                if (inc_v as i128).unsigned_abs() > range {
+                    return Err(SqlError::new(
+                        11701,
+                        16,
+                        1,
+                        "The absolute value of the increment must be less than or equal to the difference between the minimum and maximum value of the sequence object.",
+                    ));
+                }
+                if let Some(c) = cycle {
+                    cycle_b = *c;
+                }
+                if let Some(rw_opt) = restart_with {
+                    cur_v = rw_opt.unwrap_or(min_v);
+                    started_b = false;
+                }
+                self.conn
+                    .execute(
+                        "UPDATE __sys_sequences SET current_value = ?1, increment_by = ?2, min_value = ?3, max_value = ?4, is_cycling = ?5, has_started = ?6 WHERE object_id = ?7",
+                        params![cur_v, inc_v, min_v, max_v, i32::from(cycle_b), i32::from(started_b), oid],
+                    )
+                    .map_err(|e| self.map_sqlite_err(e))?;
+                let db = self.current_db();
+                self.instance.update_sequence_cache(
+                    &db,
+                    schema,
+                    seq_name,
+                    Some(SequenceState {
+                        current: cur_v,
+                        increment: inc_v,
+                        min_val: min_v,
+                        max_val: max_v,
+                        cycle: cycle_b,
+                        started: started_b,
+                    }),
+                );
+                outputs.push(ExecOutput::RowCount {
+                    count: 0,
+                    is_select: false,
+                });
+                Ok(FlowSignal::None)
+            }
+            Stmt::AlterSchemaTransfer {
+                target_schema,
+                object,
+            } => {
+                let target_sid: Option<i64> = self
+                    .conn
+                    .query_row(
+                        "SELECT schema_id FROM __sys_schemas WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1",
+                        params![target_schema],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| self.map_sqlite_err(e))?;
+                let Some(target_sid) = target_sid else {
+                    return Err(SqlError::new(
+                        15151,
+                        16,
+                        1,
+                        format!(
+                            "Cannot find the object '{target_schema}', because it does not exist or you do not have permission."
+                        ),
+                    ));
+                };
+                let src_schema = object.schema_name().unwrap_or("dbo");
+                let obj_name = object.table_name();
+                if let Some(tm) = find_table(&self.conn, src_schema, obj_name)? {
+                    if !src_schema.eq_ignore_ascii_case(target_schema)
+                        && find_table(&self.conn, target_schema, obj_name)?.is_some()
+                    {
+                        return Err(SqlError::object_already_exists(&format!(
+                            "{target_schema}.{obj_name}"
+                        )));
+                    }
+                    self.conn
+                        .execute(
+                            "UPDATE __sys_tables SET schema_id = ?1 WHERE object_id = ?2",
+                            params![target_sid, tm.object_id],
+                        )
+                        .map_err(|e| self.map_sqlite_err(e))?;
+                } else if let Some(mm) = find_module(&self.conn, src_schema, obj_name, None)? {
+                    if !src_schema.eq_ignore_ascii_case(target_schema)
+                        && find_module(&self.conn, target_schema, obj_name, None)?.is_some()
+                    {
+                        return Err(SqlError::object_already_exists(&format!(
+                            "{target_schema}.{obj_name}"
+                        )));
+                    }
+                    self.conn
+                        .execute(
+                            "UPDATE __sys_modules SET schema_id = ?1 WHERE object_id = ?2",
+                            params![target_sid, mm.object_id],
+                        )
+                        .map_err(|e| self.map_sqlite_err(e))?;
+                } else {
+                    let seq_row: Option<(i64, i64, i64, i64, i64, i64, i64)> = self
+                        .conn
+                        .query_row(
+                            r#"
+                            SELECT sq.object_id, sq.current_value, sq.increment_by, sq.min_value, sq.max_value, sq.is_cycling, sq.has_started
+                            FROM __sys_sequences sq
+                            JOIN __sys_schemas s ON s.schema_id = sq.schema_id
+                            WHERE s.name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS
+                              AND sq.name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS
+                            LIMIT 1
+                            "#,
+                            params![src_schema, obj_name],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+                        )
+                        .optional()
+                        .map_err(|e| self.map_sqlite_err(e))?;
+                    let Some((oid, cur_v, inc_v, min_v, max_v, is_cyc, has_st)) = seq_row else {
+                        return Err(SqlError::invalid_object(&object.display()));
+                    };
+                    self.conn
+                        .execute(
+                            "UPDATE __sys_sequences SET schema_id = ?1 WHERE object_id = ?2",
+                            params![target_sid, oid],
+                        )
+                        .map_err(|e| self.map_sqlite_err(e))?;
+                    let db = self.current_db();
+                    self.instance
+                        .update_sequence_cache(&db, src_schema, obj_name, None);
+                    self.instance.update_sequence_cache(
+                        &db,
+                        target_schema,
+                        obj_name,
+                        Some(SequenceState {
+                            current: cur_v,
+                            increment: inc_v,
+                            min_val: min_v,
+                            max_val: max_v,
+                            cycle: is_cyc != 0,
+                            started: has_st != 0,
+                        }),
+                    );
+                }
+                outputs.push(ExecOutput::RowCount {
+                    count: 0,
+                    is_select: false,
+                });
+                Ok(FlowSignal::None)
+            }
+            Stmt::DeclareCursor {
+                name,
+                is_global,
+                scrollable,
+                query,
+            } => {
+                let state = CursorState {
+                    query: query.clone(),
+                    columns: Vec::new(),
+                    rows: Vec::new(),
+                    pos: -1,
+                    is_open: false,
+                    scrollable: *scrollable,
+                };
+                if *is_global {
+                    self.global_cursors.insert(name.to_ascii_lowercase(), state);
+                } else {
+                    self.cursors.insert(name.to_ascii_lowercase(), state);
+                }
+                self.sync_cursor_status();
+                Ok(FlowSignal::None)
+            }
+            Stmt::DeclareCursorVar(var) => {
+                self.cursor_vars.insert(var.to_ascii_lowercase(), None);
+                self.sync_cursor_status();
+                Ok(FlowSignal::None)
+            }
+            Stmt::SetCursorVar {
+                var,
+                scrollable,
+                query,
+                ..
+            } => {
+                let key = var.to_ascii_lowercase();
+                if !self.cursor_vars.contains_key(&key) {
+                    return Err(SqlError::undeclared_variable(&format!("@{var}")));
+                }
+                self.cursor_vars.insert(
+                    key,
+                    Some(CursorState {
+                        query: query.clone(),
+                        columns: Vec::new(),
+                        rows: Vec::new(),
+                        pos: -1,
+                        is_open: false,
+                        scrollable: *scrollable,
+                    }),
+                );
+                self.sync_cursor_status();
+                Ok(FlowSignal::None)
+            }
+            Stmt::OpenCursor {
+                name,
+                is_global,
+                is_var,
+            } => {
+                let key = name.to_ascii_lowercase();
+                let query = if *is_var {
+                    self.cursor_vars
+                        .get(&key)
+                        .ok_or_else(|| SqlError::undeclared_variable(&format!("@{name}")))?
+                        .as_ref()
+                        .map(|c| c.query.clone())
+                        .ok_or_else(|| {
+                            SqlError::new(16950, 16, 2, format!("The variable '@{name}' does not currently have a cursor allocated to it."))
+                        })?
+                } else if *is_global {
+                    self.global_cursors
+                        .get(&key)
+                        .map(|c| c.query.clone())
+                        .ok_or_else(|| SqlError::internal(format!("Cursor '{name}' does not exist.")))?
+                } else {
+                    self.cursors
+                        .get(&key)
+                        .or_else(|| self.global_cursors.get(&key))
+                        .map(|c| c.query.clone())
+                        .ok_or_else(|| SqlError::internal(format!("Cursor '{name}' does not exist.")))?
+                };
+                let (sel_rewritten, mstvf_temps) = self.materialize_mstvfs_in_select(&query)?;
+                let eff_query = sel_rewritten.as_ref().unwrap_or(&query);
+                let bound = bind_select(eff_query, &self.conn, self);
+                let rs_res = bound.and_then(|b| self.run_bound_query(&b));
+                self.drop_mstvf_temps(&mstvf_temps);
+                let rs = rs_res?;
+                let row_cnt = rs.rows.len() as i32;
+                let target_opt = if *is_var {
+                    self.cursor_vars.get_mut(&key).and_then(|o| o.as_mut())
+                } else if *is_global {
+                    self.global_cursors.get_mut(&key)
+                } else if self.cursors.contains_key(&key) {
+                    self.cursors.get_mut(&key)
+                } else {
+                    self.global_cursors.get_mut(&key)
+                };
+                if let Some(c) = target_opt {
+                    c.columns = rs.columns;
+                    c.rows = rs.rows;
+                    c.pos = -1;
+                    c.is_open = true;
+                }
+                self.last_cursor_rows = row_cnt;
+                self.runtime.write().cursor_rows = row_cnt as i64;
+                self.sync_cursor_status();
+                Ok(FlowSignal::None)
+            }
+            Stmt::FetchCursor {
+                orientation,
+                name,
+                is_global,
+                is_var,
+                into_vars,
+            } => {
+                let offset_val: Option<isize> = match orientation {
+                    FetchOrientation::Absolute(e) | FetchOrientation::Relative(e) => {
+                        Some(self.eval_expr_typed(e, Some(&SqlType::BigInt))?.as_i64()?.unwrap_or(0) as isize)
+                    }
+                    _ => None,
+                };
+                let key = name.to_ascii_lowercase();
+                let (row_opt, cols_meta) = {
+                    let c_opt = if *is_var {
+                        self.cursor_vars
+                            .get_mut(&key)
+                            .ok_or_else(|| SqlError::undeclared_variable(&format!("@{name}")))?
+                            .as_mut()
+                    } else if *is_global {
+                        self.global_cursors.get_mut(&key)
+                    } else if self.cursors.contains_key(&key) {
+                        self.cursors.get_mut(&key)
+                    } else {
+                        self.global_cursors.get_mut(&key)
+                    };
+                    let Some(c) = c_opt else {
+                        return Err(SqlError::internal(format!("Cursor '{name}' does not exist.")));
+                    };
+                    if !c.is_open {
+                        return Err(SqlError::internal(format!("Cursor '{name}' is not open.")));
+                    }
+                    if !c.scrollable && !matches!(orientation, FetchOrientation::Next) {
+                        return Err(SqlError::new(
+                            16911,
+                            16,
+                            1,
+                            "fetch: The fetch type cannot be used with forward only cursors.",
+                        ));
+                    }
+                    let len = c.rows.len() as isize;
+                    match orientation {
+                        FetchOrientation::Next => c.pos += 1,
+                        FetchOrientation::Prior => c.pos -= 1,
+                        FetchOrientation::First => c.pos = 0,
+                        FetchOrientation::Last => c.pos = len - 1,
+                        FetchOrientation::Absolute(_) => {
+                            let n = offset_val.unwrap_or(0);
+                            c.pos = if n > 0 {
+                                n - 1
+                            } else if n < 0 {
+                                len + n
+                            } else {
+                                -1
+                            };
+                        }
+                        FetchOrientation::Relative(_) => {
+                            c.pos += offset_val.unwrap_or(0);
+                        }
+                    }
+                    if len == 0 || c.pos < 0 || c.pos >= len {
+                        c.pos = if c.pos < 0 { -1 } else { len };
+                        (None, c.columns.clone())
+                    } else {
+                        (Some(c.rows[c.pos as usize].clone()), c.columns.clone())
+                    }
+                };
+                if let Some(row) = row_opt {
+                    if into_vars.is_empty() {
+                        outputs.push(ExecOutput::ResultSet(ResultSet {
+                            columns: cols_meta,
+                            rows: vec![row],
+                        }));
+                    } else {
+                        for (var_name, val) in into_vars.iter().zip(row.into_iter()) {
+                            let vkey = var_name.to_ascii_lowercase();
+                            if let Some((ty, _)) = self.vars.get(&vkey).cloned() {
+                                let coerced = coerce_value(val, &ty)?;
+                                self.vars.insert(vkey, (ty, coerced));
+                            }
+                        }
+                    }
+                    self.fetch_status = 0;
+                } else {
+                    self.fetch_status = -1;
+                }
+                Ok(FlowSignal::None)
+            }
+            Stmt::CloseCursor {
+                name,
+                is_global,
+                is_var,
+            } => {
+                let key = name.to_ascii_lowercase();
+                let target_opt = if *is_var {
+                    self.cursor_vars.get_mut(&key).and_then(|o| o.as_mut())
+                } else if *is_global {
+                    self.global_cursors.get_mut(&key)
+                } else if self.cursors.contains_key(&key) {
+                    self.cursors.get_mut(&key)
+                } else {
+                    self.global_cursors.get_mut(&key)
+                };
+                if let Some(c) = target_opt {
+                    c.is_open = false;
+                    c.rows.clear();
+                    c.pos = -1;
+                }
+                self.last_cursor_rows = 0;
+                self.runtime.write().cursor_rows = 0;
+                self.sync_cursor_status();
+                Ok(FlowSignal::None)
+            }
+            Stmt::DeallocateCursor {
+                name,
+                is_global,
+                is_var,
+            } => {
+                let key = name.to_ascii_lowercase();
+                if *is_var {
+                    if let Some(slot) = self.cursor_vars.get_mut(&key) {
+                        *slot = None;
+                    }
+                } else if *is_global || self.cursors.remove(&key).is_none() {
+                    self.global_cursors.remove(&key);
+                }
+                self.last_cursor_rows = 0;
+                self.runtime.write().cursor_rows = 0;
+                self.sync_cursor_status();
+                Ok(FlowSignal::None)
+            }
+
+            _ => self.exec_stmt_secondary(stmt, outputs),
+        }
+    }
+}

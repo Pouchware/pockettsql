@@ -1,0 +1,1480 @@
+use super::format_mstvf::*;
+use super::helpers::*;
+use super::*;
+
+impl Session {
+    pub fn execute_rpc(&mut self, call: RpcCall) -> Result<Vec<ExecOutput>, SqlError> {
+        let mut outputs = Vec::new();
+        self.execute_rpc_into(call, &mut outputs)?;
+        finalize_outputs_or_error(outputs)
+    }
+
+    pub(super) fn execute_rpc_into(
+        &mut self,
+        call: RpcCall,
+        out_vec: &mut Vec<ExecOutput>,
+    ) -> Result<(), SqlError> {
+        let started = std::time::Instant::now();
+        self.cancel_flag.store(false, Ordering::Release);
+        self.metrics.inc_queries_for_session(self.session_id);
+        self.maybe_sync_db_cache();
+        self.last_input_sql.clear();
+        self.last_input_sql.push_str(&call.proc_name);
+        let name_upper = match call.proc_id {
+            Some(1) => "SP_CURSOR".to_string(),
+            Some(2) => "SP_CURSOROPEN".to_string(),
+            Some(3) => "SP_CURSORPREPARE".to_string(),
+            Some(4) => "SP_CURSOREXECUTE".to_string(),
+            Some(5) => "SP_CURSORPREPEXEC".to_string(),
+            Some(6) => "SP_CURSORUNPREPARE".to_string(),
+            Some(7) => "SP_CURSORFETCH".to_string(),
+            Some(8) => "SP_CURSOROPTION".to_string(),
+            Some(9) => "SP_CURSORCLOSE".to_string(),
+            Some(10) => "SP_EXECUTESQL".to_string(),
+            Some(11) => "SP_PREPARE".to_string(),
+            Some(12) => "SP_EXECUTE".to_string(),
+            Some(13) => "SP_PREPEXEC".to_string(),
+            Some(14) => "SP_PREPEXEC".to_string(),
+            Some(15) => "SP_UNPREPARE".to_string(),
+            _ => {
+                let parts: Vec<String> = call
+                    .proc_name
+                    .split('.')
+                    .map(|p| p.trim().trim_matches(|c| c == '[' || c == ']').to_ascii_uppercase())
+                    .collect();
+                match parts.as_slice() {
+                    [proc] => proc.clone(),
+                    [sch, proc] if sch == "SYS" || sch == "DBO" => proc.clone(),
+                    [_db, sch, proc]
+                        if (sch == "SYS" || sch == "DBO")
+                            && (proc.starts_with("SP_") || proc.starts_with("XP_")) =>
+                    {
+                        proc.clone()
+                    }
+                    _ => call.proc_name.to_ascii_uppercase(),
+                }
+            }
+        };
+
+        let mut outputs = Vec::new();
+        let rpc_res: Result<(), SqlError> = (|| {
+            match name_upper.as_str() {
+                "XP_REGREAD" | "DBO.XP_REGREAD" | "MASTER.DBO.XP_REGREAD" => {
+                    let val_name = find_param(&call.params, "value_name", 2)
+                        .or_else(|| call.params.get(2))
+                        .map(|p| p.value.to_display_string())
+                        .unwrap_or_default();
+                    let out_name = call
+                        .params
+                        .iter()
+                        .find(|p| p.is_output)
+                        .and_then(|p| p.name.clone())
+                        .unwrap_or_else(|| "@value".into());
+                    let reg_val = if val_name.eq_ignore_ascii_case("TimeZoneKeyName") {
+                        SqlValue::String("UTC".into())
+                    } else {
+                        SqlValue::Null
+                    };
+                    outputs.push(ExecOutput::ReturnValue {
+                        name: out_name,
+                        sql_type: SqlType::VarChar(Some(255)),
+                        value: reg_val,
+                    });
+                    outputs.push(ExecOutput::ReturnValue {
+                        name: "RETURN_VALUE".into(),
+                        sql_type: SqlType::Int,
+                        value: SqlValue::Int(0),
+                    });
+                }
+                "SP_EXECUTESQL" | "DBO.SP_EXECUTESQL" => {
+                    self.run_sp_executesql_rpc(&call.params, &mut outputs)?;
+                }
+                "SP_PREPARE" | "DBO.SP_PREPARE" => {
+                    self.run_sp_prepare(&call.params, &mut outputs)?;
+                }
+                "SP_EXECUTE" | "DBO.SP_EXECUTE" => {
+                    self.run_sp_execute(&call.params, &mut outputs)?;
+                }
+                "SP_PREPEXEC" | "DBO.SP_PREPEXEC" => {
+                    self.run_sp_prepexec(&call.params, &mut outputs)?;
+                }
+                "SP_UNPREPARE" | "DBO.SP_UNPREPARE" => {
+                    self.run_sp_unprepare(&call.params)?;
+                }
+                "SP_CURSOROPEN" | "DBO.SP_CURSOROPEN" | "SYS.SP_CURSOROPEN" => {
+                    self.run_sp_cursoropen(&call.params, false, &mut outputs)?;
+                }
+                "SP_CURSORPREPEXEC" | "DBO.SP_CURSORPREPEXEC" | "SYS.SP_CURSORPREPEXEC" => {
+                    self.run_sp_cursoropen(&call.params, true, &mut outputs)?;
+                }
+                "SP_CURSORFETCH" | "DBO.SP_CURSORFETCH" | "SYS.SP_CURSORFETCH" => {
+                    self.run_sp_cursorfetch(&call.params, &mut outputs)?;
+                }
+                "SP_CURSOROPTION" | "DBO.SP_CURSOROPTION" | "SYS.SP_CURSOROPTION" => {
+                    outputs.push(ExecOutput::ReturnValue {
+                        name: "RETURN_VALUE".into(),
+                        sql_type: SqlType::Int,
+                        value: SqlValue::Int(0),
+                    });
+                }
+                "SP_CURSORCLOSE" | "DBO.SP_CURSORCLOSE" | "SYS.SP_CURSORCLOSE" => {
+                    self.run_sp_cursorclose(&call.params, &mut outputs)?;
+                }
+                "SP_CURSORPREPARE" | "DBO.SP_CURSORPREPARE" | "SYS.SP_CURSORPREPARE" => {
+                    self.run_sp_cursorprepare(&call.params, &mut outputs)?;
+                }
+                "SP_CURSOREXECUTE" | "DBO.SP_CURSOREXECUTE" | "SYS.SP_CURSOREXECUTE" => {
+                    self.run_sp_cursorexecute(&call.params, &mut outputs)?;
+                }
+                "SP_CURSORUNPREPARE" | "DBO.SP_CURSORUNPREPARE" | "SYS.SP_CURSORUNPREPARE" => {
+                    self.run_sp_cursorunprepare(&call.params, &mut outputs)?;
+                }
+                "SP_CURSOR" | "DBO.SP_CURSOR" | "SYS.SP_CURSOR" => {
+                    self.run_sp_cursor(&call.params, &mut outputs)?;
+                }
+                "SP_CURSOR_LIST" | "DBO.SP_CURSOR_LIST" | "SYS.SP_CURSOR_LIST" => {
+                    self.run_sp_cursor_list(&call.params, &mut outputs)?;
+                }
+                "SP_DESCRIBE_CURSOR" | "DBO.SP_DESCRIBE_CURSOR" | "SYS.SP_DESCRIBE_CURSOR" => {
+                    self.run_sp_describe_cursor(&call.params, &mut outputs)?;
+                }
+                "SP_RESET_CONNECTION" | "DBO.SP_RESET_CONNECTION" | "SYS.SP_RESET_CONNECTION" => {
+                    let _ = self.reset_connection(false)?;
+                    outputs.push(ExecOutput::ReturnValue {
+                        name: "RETURN_VALUE".into(),
+                        sql_type: SqlType::Int,
+                        value: SqlValue::Int(0),
+                    });
+                }
+                "SP_SET_SESSION_CONTEXT" | "DBO.SP_SET_SESSION_CONTEXT" | "SYS.SP_SET_SESSION_CONTEXT" => {
+                    self.run_sp_set_session_context(&call.params)?;
+                }
+                "SP_GETAPPLOCK" | "DBO.SP_GETAPPLOCK" => {
+                    let rc = self.run_sp_getapplock(&call.params)?;
+                    outputs.push(ExecOutput::ReturnValue {
+                        name: "RETURN_VALUE".into(),
+                        sql_type: SqlType::Int,
+                        value: SqlValue::Int(rc),
+                    });
+                }
+                "SP_RELEASEAPPLOCK" | "DBO.SP_RELEASEAPPLOCK" => {
+                    let rc = self.run_sp_releaseapplock(&call.params)?;
+                    outputs.push(ExecOutput::ReturnValue {
+                        name: "RETURN_VALUE".into(),
+                        sql_type: SqlType::Int,
+                        value: SqlValue::Int(rc),
+                    });
+                }
+                "SP_DESCRIBE_UNDECLARED_PARAMETERS" | "SYS.SP_DESCRIBE_UNDECLARED_PARAMETERS" => {
+                    self.run_sp_describe_undeclared_parameters(&call.params, &mut outputs)?;
+                }
+                "SP_DESCRIBE_PARAMETER_ENCRYPTION"
+                | "DBO.SP_DESCRIBE_PARAMETER_ENCRYPTION"
+                | "SYS.SP_DESCRIBE_PARAMETER_ENCRYPTION" => {
+                    self.run_sp_describe_parameter_encryption(&call.params, &mut outputs)?;
+                }
+                "SP_DESCRIBE_FIRST_RESULT_SET" | "SYS.SP_DESCRIBE_FIRST_RESULT_SET" => {
+                    self.run_sp_describe_first_result_set(&call.params, &mut outputs)?;
+                }
+                "SP_TABLECOLLATIONS_100"
+                | "DBO.SP_TABLECOLLATIONS_100"
+                | "SYS.SP_TABLECOLLATIONS_100"
+                | "SP_TABLECOLLATIONS"
+                | "DBO.SP_TABLECOLLATIONS"
+                | "SYS.SP_TABLECOLLATIONS" => {
+                    self.run_sp_tablecollations(&call.params, &mut outputs)?;
+                }
+                "SP_RENAME" | "DBO.SP_RENAME" | "SYS.SP_RENAME" => {
+                    self.run_sp_rename(&call.params)?;
+                    self.invalidate_db_schema();
+                }
+                "SP_ADDTYPE" | "DBO.SP_ADDTYPE" | "SYS.SP_ADDTYPE" => {
+                    let tname_raw = find_param(&call.params, "typename", 0)
+                        .ok_or_else(|| SqlError::syntax("sp_addtype requires @typename.", 1))?
+                        .value
+                        .to_display_string();
+                    let phystype = find_param(&call.params, "phystype", 1)
+                        .ok_or_else(|| SqlError::syntax("sp_addtype requires @phystype.", 1))?
+                        .value
+                        .to_display_string();
+                    let nulltype = find_param(&call.params, "nulltype", 2)
+                        .map(|p| p.value.to_display_string())
+                        .unwrap_or_else(|| "NULL".into());
+                    let nullable = !nulltype.trim().eq_ignore_ascii_case("NOT NULL")
+                        && !nulltype.trim().eq_ignore_ascii_case("NONULL");
+                    let parsed = parse_batch(&format!("DECLARE @_x {phystype};"))?;
+                    let base_ty = match parsed.statements.first() {
+                        Some(Stmt::Declare(decls)) => decls[0].sql_type.clone(),
+                        _ => return Err(SqlError::syntax(format!("Invalid @phystype '{phystype}'."), 1)),
+                    };
+                    let (sc, tn) = split_two_part_name(&tname_raw);
+                    create_alias_type(&self.conn, sc.unwrap_or("dbo"), tn, &base_ty, nullable)?;
+                    self.invalidate_db_schema();
+                }
+                "SP_DROPTYPE" | "DBO.SP_DROPTYPE" | "SYS.SP_DROPTYPE" => {
+                    let tname_raw = find_param(&call.params, "typename", 0)
+                        .ok_or_else(|| SqlError::syntax("sp_droptype requires @typename.", 1))?
+                        .value
+                        .to_display_string();
+                    let (sc, tn) = split_two_part_name(&tname_raw);
+                    let schema = sc.unwrap_or("dbo");
+                    if !drop_alias_type(&self.conn, schema, tn)? {
+                        return Err(SqlError::invalid_object(&tname_raw));
+                    }
+                    self.invalidate_db_schema();
+                }
+                "SP_HELP" | "DBO.SP_HELP" | "SYS.SP_HELP" => {
+                    self.run_sp_help(&call.params, &mut outputs)?;
+                }
+                "SP_HELPTEXT" | "DBO.SP_HELPTEXT" | "SYS.SP_HELPTEXT" => {
+                    self.run_sp_helptext(&call.params, &mut outputs)?;
+                }
+                "SP_ADDROLEMEMBER" | "DBO.SP_ADDROLEMEMBER" | "SYS.SP_ADDROLEMEMBER" => {
+                    crate::security::check_security_admin(
+                        &self.conn,
+                        self.current_user_name(),
+                        self.is_current_principal_sysadmin(),
+                    )?;
+                    let role = find_param(&call.params, "rolename", 0)
+                        .ok_or_else(|| SqlError::syntax("sp_addrolemember requires @rolename.", 1))?
+                        .value
+                        .to_display_string();
+                    let member = find_param(&call.params, "membername", 1)
+                        .ok_or_else(|| SqlError::syntax("sp_addrolemember requires @membername.", 1))?
+                        .value
+                        .to_display_string();
+                    crate::security::exec_alter_role(&self.conn, &role, true, &member)?;
+                }
+                "SP_DROPROLEMEMBER" | "DBO.SP_DROPROLEMEMBER" | "SYS.SP_DROPROLEMEMBER" => {
+                    crate::security::check_security_admin(
+                        &self.conn,
+                        self.current_user_name(),
+                        self.is_current_principal_sysadmin(),
+                    )?;
+                    let role = find_param(&call.params, "rolename", 0)
+                        .ok_or_else(|| SqlError::syntax("sp_droprolemember requires @rolename.", 1))?
+                        .value
+                        .to_display_string();
+                    let member = find_param(&call.params, "membername", 1)
+                        .ok_or_else(|| SqlError::syntax("sp_droprolemember requires @membername.", 1))?
+                        .value
+                        .to_display_string();
+                    crate::security::exec_alter_role(&self.conn, &role, false, &member)?;
+                }
+                "SP_ADDSRVROLEMEMBER" | "DBO.SP_ADDSRVROLEMEMBER" | "SYS.SP_ADDSRVROLEMEMBER" => {
+                    if !self.is_current_principal_sysadmin() {
+                        return Err(SqlError::new(
+                            15247,
+                            16,
+                            1,
+                            "User does not have permission to perform this action.",
+                        ));
+                    }
+                    let member = find_param(&call.params, "loginame", 0)
+                        .ok_or_else(|| SqlError::syntax("sp_addsrvrolemember requires @loginame.", 1))?
+                        .value
+                        .to_display_string();
+                    let role = find_param(&call.params, "rolename", 1)
+                        .ok_or_else(|| SqlError::syntax("sp_addsrvrolemember requires @rolename.", 1))?
+                        .value
+                        .to_display_string();
+                    self.instance.alter_server_role_member(&role, true, &member)?;
+                    self.sync_server_principals_runtime();
+                }
+                "SP_DROPSRVROLEMEMBER" | "DBO.SP_DROPSRVROLEMEMBER" | "SYS.SP_DROPSRVROLEMEMBER" => {
+                    if !self.is_current_principal_sysadmin() {
+                        return Err(SqlError::new(
+                            15247,
+                            16,
+                            1,
+                            "User does not have permission to perform this action.",
+                        ));
+                    }
+                    let member = find_param(&call.params, "loginame", 0)
+                        .ok_or_else(|| SqlError::syntax("sp_dropsrvrolemember requires @loginame.", 1))?
+                        .value
+                        .to_display_string();
+                    let role = find_param(&call.params, "rolename", 1)
+                        .ok_or_else(|| SqlError::syntax("sp_dropsrvrolemember requires @rolename.", 1))?
+                        .value
+                        .to_display_string();
+                    self.instance.alter_server_role_member(&role, false, &member)?;
+                    self.sync_server_principals_runtime();
+                }
+                "SP_TABLES" | "DBO.SP_TABLES" | "SYS.SP_TABLES" => {
+                    self.run_sp_tables(&call.params, &mut outputs)?;
+                }
+                "SP_COLUMNS" | "DBO.SP_COLUMNS" | "SYS.SP_COLUMNS" => {
+                    self.run_sp_columns(&call.params, &mut outputs)?;
+                }
+                "SP_PKEYS" | "DBO.SP_PKEYS" | "SYS.SP_PKEYS" => {
+                    self.run_sp_pkeys(&call.params, &mut outputs)?;
+                }
+                "SP_FKEYS" | "DBO.SP_FKEYS" | "SYS.SP_FKEYS" => {
+                    self.run_sp_fkeys(&call.params, &mut outputs)?;
+                }
+                "SP_DATATYPE_INFO" | "DBO.SP_DATATYPE_INFO" | "SYS.SP_DATATYPE_INFO" => {
+                    self.run_sp_datatype_info(&call.params, &mut outputs)?;
+                }
+                "SP_SERVER_INFO" | "DBO.SP_SERVER_INFO" | "SYS.SP_SERVER_INFO" => {
+                    self.run_sp_server_info(&call.params, &mut outputs)?;
+                }
+                "SP_STATISTICS" | "DBO.SP_STATISTICS" | "SYS.SP_STATISTICS" => {
+                    self.run_sp_statistics(&call.params, &mut outputs)?;
+                }
+                "SP_SPECIAL_COLUMNS" | "DBO.SP_SPECIAL_COLUMNS" | "SYS.SP_SPECIAL_COLUMNS" => {
+                    self.run_sp_special_columns(&call.params, &mut outputs)?;
+                }
+                "SP_STORED_PROCEDURES" | "DBO.SP_STORED_PROCEDURES" | "SYS.SP_STORED_PROCEDURES" => {
+                    self.run_sp_stored_procedures(&call.params, &mut outputs)?;
+                }
+                "SP_SPROC_COLUMNS" | "DBO.SP_SPROC_COLUMNS" | "SYS.SP_SPROC_COLUMNS" => {
+                    self.run_sp_sproc_columns(&call.params, &mut outputs)?;
+                }
+                "SP_LOCK" | "DBO.SP_LOCK" | "SYS.SP_LOCK" => {
+                    self.run_sp_lock(&call.params, &mut outputs)?;
+                }
+                "SP_HELPDB" | "DBO.SP_HELPDB" | "SYS.SP_HELPDB" => {
+                    self.run_sp_helpdb(&call.params, &mut outputs)?;
+                }
+                "SP_HELPINDEX" | "DBO.SP_HELPINDEX" | "SYS.SP_HELPINDEX" => {
+                    self.run_sp_helpindex(&call.params, &mut outputs)?;
+                }
+                "SP_HELPCONSTRAINT" | "DBO.SP_HELPCONSTRAINT" | "SYS.SP_HELPCONSTRAINT" => {
+                    self.run_sp_helpconstraint(&call.params, &mut outputs)?;
+                }
+                "SP_HELPFILE" | "DBO.SP_HELPFILE" | "SYS.SP_HELPFILE" => {
+                    self.run_sp_helpfile(&call.params, &mut outputs)?;
+                }
+                "SP_DATABASES" | "DBO.SP_DATABASES" | "SYS.SP_DATABASES" => {
+                    self.run_sp_databases(&call.params, &mut outputs)?;
+                }
+                "SP_COLUMNS_100" | "DBO.SP_COLUMNS_100" | "SYS.SP_COLUMNS_100" => {
+                    self.run_sp_columns(&call.params, &mut outputs)?;
+                }
+                "SP_SPROC_COLUMNS_100" | "DBO.SP_SPROC_COLUMNS_100" | "SYS.SP_SPROC_COLUMNS_100" => {
+                    self.run_sp_sproc_columns(&call.params, &mut outputs)?;
+                }
+                "SP_TABLES_INFO_90_ROWSET" | "DBO.SP_TABLES_INFO_90_ROWSET" | "SYS.SP_TABLES_INFO_90_ROWSET" => {
+                    self.run_sp_tables_info_90_rowset(&call.params, &mut outputs)?;
+                }
+                "SP_COLUMN_PRIVILEGES" | "DBO.SP_COLUMN_PRIVILEGES" | "SYS.SP_COLUMN_PRIVILEGES" => {
+                    self.run_sp_column_privileges(&call.params, &mut outputs)?;
+                }
+                "SP_TABLE_PRIVILEGES" | "DBO.SP_TABLE_PRIVILEGES" | "SYS.SP_TABLE_PRIVILEGES" => {
+                    self.run_sp_table_privileges(&call.params, &mut outputs)?;
+                }
+                "SP_REFRESHSQLMODULE" | "DBO.SP_REFRESHSQLMODULE" | "SYS.SP_REFRESHSQLMODULE" => {
+                    self.run_sp_refreshsqlmodule(&call.params, &mut outputs)?;
+                }
+                "SP_HELPROLE" | "DBO.SP_HELPROLE" | "SYS.SP_HELPROLE" => {
+                    self.run_sp_helprole(&call.params, &mut outputs)?;
+                }
+                "SP_HELPROLEMEMBER" | "DBO.SP_HELPROLEMEMBER" | "SYS.SP_HELPROLEMEMBER" => {
+                    self.run_sp_helprolemember(&call.params, &mut outputs)?;
+                }
+                "SP_HELPUSER" | "DBO.SP_HELPUSER" | "SYS.SP_HELPUSER" => {
+                    self.run_sp_helpuser(&call.params, &mut outputs)?;
+                }
+                "SP_ADDUSER" | "DBO.SP_ADDUSER" | "SYS.SP_ADDUSER" | "SP_GRANTDBACCESS" | "DBO.SP_GRANTDBACCESS" | "SYS.SP_GRANTDBACCESS" => {
+                    crate::security::check_access_admin(
+                        &self.conn,
+                        self.current_user_name(),
+                        self.is_current_principal_sysadmin(),
+                    )?;
+                    let login = find_param(&call.params, "loginame", 0)
+                        .ok_or_else(|| SqlError::syntax("sp_adduser requires @loginame.", 1))?
+                        .value
+                        .to_display_string();
+                    let name_in_db = find_param(&call.params, "name_in_db", 1)
+                        .filter(|p| !p.value.is_null())
+                        .map(|p| p.value.to_display_string())
+                        .unwrap_or_else(|| login.clone());
+                    let grp = find_param(&call.params, "grpname", 2)
+                        .filter(|p| !p.value.is_null())
+                        .map(|p| p.value.to_display_string());
+                    crate::security::exec_create_user(&self.conn, &name_in_db, Some(&login))?;
+                    if let Some(role) = grp {
+                        crate::security::exec_alter_role(&self.conn, &role, true, &name_in_db)?;
+                    }
+                }
+                "SP_DROPUSER" | "DBO.SP_DROPUSER" | "SYS.SP_DROPUSER" | "SP_REVOKEDBACCESS" | "DBO.SP_REVOKEDBACCESS" | "SYS.SP_REVOKEDBACCESS" => {
+                    crate::security::check_access_admin(
+                        &self.conn,
+                        self.current_user_name(),
+                        self.is_current_principal_sysadmin(),
+                    )?;
+                    let uname = find_param(&call.params, "name_in_db", 0)
+                        .ok_or_else(|| SqlError::syntax("sp_dropuser requires @name_in_db.", 1))?
+                        .value
+                        .to_display_string();
+                    crate::security::exec_drop_user(&self.conn, &uname, false)?;
+                }
+                "SP_ADDROLE" | "DBO.SP_ADDROLE" | "SYS.SP_ADDROLE" => {
+                    crate::security::check_security_admin(
+                        &self.conn,
+                        self.current_user_name(),
+                        self.is_current_principal_sysadmin(),
+                    )?;
+                    let role = find_param(&call.params, "rolename", 0)
+                        .ok_or_else(|| SqlError::syntax("sp_addrole requires @rolename.", 1))?
+                        .value
+                        .to_display_string();
+                    crate::security::exec_create_role(&self.conn, &role)?;
+                }
+                "SP_DROPROLE" | "DBO.SP_DROPROLE" | "SYS.SP_DROPROLE" => {
+                    crate::security::check_security_admin(
+                        &self.conn,
+                        self.current_user_name(),
+                        self.is_current_principal_sysadmin(),
+                    )?;
+                    let role = find_param(&call.params, "rolename", 0)
+                        .ok_or_else(|| SqlError::syntax("sp_droprole requires @rolename.", 1))?
+                        .value
+                        .to_display_string();
+                    crate::security::exec_drop_role(&self.conn, &role, false)?;
+                }
+                "SP_DEFAULTDB" | "DBO.SP_DEFAULTDB" | "SYS.SP_DEFAULTDB" => {
+                    if !self.is_current_principal_sysadmin() {
+                        return Err(SqlError::new(
+                            15247,
+                            16,
+                            1,
+                            "User does not have permission to perform this action.",
+                        ));
+                    }
+                    let login = find_param(&call.params, "loginame", 0)
+                        .ok_or_else(|| SqlError::syntax("sp_defaultdb requires @loginame.", 1))?
+                        .value
+                        .to_display_string();
+                    let db = find_param(&call.params, "defdb", 1)
+                        .ok_or_else(|| SqlError::syntax("sp_defaultdb requires @defdb.", 1))?
+                        .value
+                        .to_display_string();
+                    self.instance.set_login_default_db(&login, &db)?;
+                }
+                "SP_PASSWORD" | "DBO.SP_PASSWORD" | "SYS.SP_PASSWORD" => {
+                    let old_pw = find_param(&call.params, "old", 0)
+                        .filter(|p| !p.value.is_null())
+                        .map(|p| p.value.to_display_string());
+                    let new_pw = find_param(&call.params, "new", 1)
+                        .ok_or_else(|| SqlError::syntax("sp_password requires @new.", 1))?
+                        .value
+                        .to_display_string();
+                    let target = find_param(&call.params, "loginame", 2)
+                        .filter(|p| !p.value.is_null())
+                        .map(|p| p.value.to_display_string())
+                        .unwrap_or_else(|| self.runtime.read().login_name.clone());
+                    let cur_login = self.runtime.read().login_name.clone();
+                    if !self.is_current_principal_sysadmin() {
+                        if !target.eq_ignore_ascii_case(&cur_login) {
+                            return Err(SqlError::new(
+                                15247,
+                                16,
+                                1,
+                                "User does not have permission to perform this action.",
+                            ));
+                        }
+                        self.instance
+                            .verify_login(&target, old_pw.as_deref().unwrap_or(""))?;
+                    }
+                    self.instance.alter_login(&target, Some(&new_pw), None, None)?;
+                }
+                "SP_CONFIGURE" | "DBO.SP_CONFIGURE" | "SYS.SP_CONFIGURE" => {
+                    self.run_sp_configure(&call.params, &mut outputs)?;
+                }
+                "SP_ADDMESSAGE" | "DBO.SP_ADDMESSAGE" | "SYS.SP_ADDMESSAGE" => {
+                    if !self.is_current_principal_sysadmin() {
+                        return Err(SqlError::new(
+                            15247,
+                            16,
+                            1,
+                            "User does not have permission to perform this action.",
+                        ));
+                    }
+                    let msgnum = find_param(&call.params, "msgnum", 0)
+                        .and_then(|p| p.value.as_i64().ok().flatten())
+                        .ok_or_else(|| SqlError::syntax("sp_addmessage requires @msgnum.", 1))?
+                        as i32;
+                    let severity = find_param(&call.params, "severity", 1)
+                        .and_then(|p| p.value.as_i64().ok().flatten())
+                        .unwrap_or(16) as i32;
+                    let msgtext = find_param(&call.params, "msgtext", 2)
+                        .ok_or_else(|| SqlError::syntax("sp_addmessage requires @msgtext.", 1))?
+                        .value
+                        .to_display_string();
+                    let with_log = find_param(&call.params, "with_log", 4)
+                        .filter(|p| !p.value.is_null())
+                        .is_some_and(|p| p.value.to_display_string().eq_ignore_ascii_case("true"));
+                    let replace = find_param(&call.params, "replace", 5)
+                        .filter(|p| !p.value.is_null())
+                        .is_some_and(|p| {
+                            p.value
+                                .to_display_string()
+                                .eq_ignore_ascii_case("replace")
+                        });
+                    self.instance
+                        .add_custom_message(msgnum, severity, &msgtext, 1033, with_log, replace)?;
+                }
+                "SP_DROPMESSAGE" | "DBO.SP_DROPMESSAGE" | "SYS.SP_DROPMESSAGE" => {
+                    if !self.is_current_principal_sysadmin() {
+                        return Err(SqlError::new(
+                            15247,
+                            16,
+                            1,
+                            "User does not have permission to perform this action.",
+                        ));
+                    }
+                    let msgnum = find_param(&call.params, "msgnum", 0)
+                        .and_then(|p| p.value.as_i64().ok().flatten())
+                        .ok_or_else(|| SqlError::syntax("sp_dropmessage requires @msgnum.", 1))?
+                        as i32;
+                    self.instance.drop_custom_message(msgnum)?;
+                }
+                "SP_TABLEOPTION" | "DBO.SP_TABLEOPTION" | "SYS.SP_TABLEOPTION" => {
+                    self.run_sp_tableoption(&call.params, &mut outputs)?;
+                }
+                "SP_SPACEUSED" | "DBO.SP_SPACEUSED" | "SYS.SP_SPACEUSED" => {
+                    self.run_sp_spaceused(&call.params, &mut outputs)?;
+                }
+                "SP_WHO" | "DBO.SP_WHO" | "SYS.SP_WHO" => {
+                    self.run_sp_who(&call.params, false, &mut outputs)?;
+                }
+                "SP_WHO2" | "DBO.SP_WHO2" | "SYS.SP_WHO2" => {
+                    self.run_sp_who(&call.params, true, &mut outputs)?;
+                }
+                "SP_ADDEXTENDEDPROPERTY" | "DBO.SP_ADDEXTENDEDPROPERTY" | "SYS.SP_ADDEXTENDEDPROPERTY" => {
+                    self.run_sp_extendedproperty(&call.params, "ADD")?;
+                }
+                "SP_UPDATEEXTENDEDPROPERTY" | "DBO.SP_UPDATEEXTENDEDPROPERTY" | "SYS.SP_UPDATEEXTENDEDPROPERTY" => {
+                    self.run_sp_extendedproperty(&call.params, "UPDATE")?;
+                }
+                "SP_DROPEXTENDEDPROPERTY" | "DBO.SP_DROPEXTENDEDPROPERTY" | "SYS.SP_DROPEXTENDEDPROPERTY" => {
+                    self.run_sp_extendedproperty(&call.params, "DROP")?;
+                }
+                "SP_REFRESHVIEW" | "DBO.SP_REFRESHVIEW" | "SYS.SP_REFRESHVIEW" => {
+                    self.run_sp_refreshview(&call.params)?;
+                }
+                "SP_ADDLINKEDSERVER"
+                | "DBO.SP_ADDLINKEDSERVER"
+                | "SYS.SP_ADDLINKEDSERVER" => {
+                    let srv = find_param(&call.params, "server", 0)
+                        .ok_or_else(|| SqlError::syntax("sp_addlinkedserver requires @server.", 1))?
+                        .value
+                        .to_display_string();
+                    let product = find_param(&call.params, "srvproduct", 1)
+                        .map(|p| p.value.to_display_string())
+                        .unwrap_or_default();
+                    let provider = find_param(&call.params, "provider", 2)
+                        .map(|p| p.value.to_display_string())
+                        .unwrap_or_else(|| "SQLNCLI".into());
+                    let datasrc = find_param(&call.params, "datasrc", 3)
+                        .map(|p| p.value.to_display_string())
+                        .unwrap_or_else(|| srv.clone());
+                    let catalog = find_param(&call.params, "catalog", 6).and_then(|p| {
+                        if p.value.is_null() {
+                            None
+                        } else {
+                            Some(p.value.to_display_string())
+                        }
+                    });
+                    self.instance.add_linked_server(
+                        &srv,
+                        &product,
+                        &provider,
+                        &datasrc,
+                        catalog.as_deref(),
+                    )?;
+                    let _ = self.instance.sync_connection_servers_cache(&self.conn);
+                    self.invalidate_db_schema();
+                }
+                "SP_ADDLINKEDSRVLOGIN"
+                | "DBO.SP_ADDLINKEDSRVLOGIN"
+                | "SYS.SP_ADDLINKEDSRVLOGIN" => {
+                    let srv = find_param(&call.params, "rmtsrvname", 0)
+                        .ok_or_else(|| SqlError::syntax("sp_addlinkedsrvlogin requires @rmtsrvname.", 1))?
+                        .value
+                        .to_display_string();
+                    let rmt_user = find_param(&call.params, "rmtuser", 3).and_then(|p| {
+                        if p.value.is_null() {
+                            None
+                        } else {
+                            Some(p.value.to_display_string())
+                        }
+                    });
+                    let rmt_pw = find_param(&call.params, "rmtpassword", 4).and_then(|p| {
+                        if p.value.is_null() {
+                            None
+                        } else {
+                            Some(p.value.to_display_string())
+                        }
+                    });
+                    self.instance.set_linked_server_login(
+                        &srv,
+                        rmt_user.as_deref(),
+                        rmt_pw.as_deref(),
+                    )?;
+                    let _ = self.instance.sync_connection_servers_cache(&self.conn);
+                }
+                "SP_DROPSERVER" | "DBO.SP_DROPSERVER" | "SYS.SP_DROPSERVER" => {
+                    let srv = find_param(&call.params, "server", 0)
+                        .ok_or_else(|| SqlError::syntax("sp_dropserver requires @server.", 1))?
+                        .value
+                        .to_display_string();
+                    self.instance.drop_linked_server(&srv)?;
+                    let _ = self.instance.sync_connection_servers_cache(&self.conn);
+                    self.invalidate_db_schema();
+                }
+                "SP_RECOMPILE" | "DBO.SP_RECOMPILE" | "SYS.SP_RECOMPILE" => {
+                    self.run_sp_recompile(&call.params, &mut outputs)?;
+                }
+                "SP_DEPENDS" | "DBO.SP_DEPENDS" | "SYS.SP_DEPENDS" => {
+                    self.run_sp_depends(&call.params, &mut outputs)?;
+                }
+                "SP_XML_PREPAREDOCUMENT"
+                | "DBO.SP_XML_PREPAREDOCUMENT"
+                | "SYS.SP_XML_PREPAREDOCUMENT" => {
+                    self.run_sp_xml_preparedocument(&call.params, &mut outputs)?;
+                }
+                "SP_XML_REMOVEDOCUMENT"
+                | "DBO.SP_XML_REMOVEDOCUMENT"
+                | "SYS.SP_XML_REMOVEDOCUMENT" => {
+                    self.run_sp_xml_removedocument(&call.params)?;
+                }
+                "SP_ADD_JOB" | "DBO.SP_ADD_JOB" | "MSDB.DBO.SP_ADD_JOB" => {
+                    self.run_sp_add_job(&call.params, &mut outputs)?;
+                }
+                "SP_ADD_JOBSTEP" | "DBO.SP_ADD_JOBSTEP" | "MSDB.DBO.SP_ADD_JOBSTEP" => {
+                    self.run_sp_add_jobstep(&call.params)?;
+                }
+                "SP_ADD_SCHEDULE" | "DBO.SP_ADD_SCHEDULE" | "MSDB.DBO.SP_ADD_SCHEDULE" => {
+                    self.run_sp_add_schedule(&call.params, &mut outputs)?;
+                }
+                "SP_ATTACH_SCHEDULE"
+                | "DBO.SP_ATTACH_SCHEDULE"
+                | "MSDB.DBO.SP_ATTACH_SCHEDULE" => {
+                    self.run_sp_attach_schedule(&call.params)?;
+                }
+                "SP_START_JOB" | "DBO.SP_START_JOB" | "MSDB.DBO.SP_START_JOB" => {
+                    self.run_sp_start_job(&call.params, &mut outputs)?;
+                }
+                "SP_DELETE_JOB" | "DBO.SP_DELETE_JOB" | "MSDB.DBO.SP_DELETE_JOB" => {
+                    self.run_sp_delete_job(&call.params)?;
+                }
+                "SP_HELP_JOB" | "DBO.SP_HELP_JOB" | "MSDB.DBO.SP_HELP_JOB" => {
+                    self.run_sp_help_job(&call.params, &mut outputs)?;
+                }
+                "SP_CDC_ENABLE_DB" | "SYS.SP_CDC_ENABLE_DB" | "DBO.SP_CDC_ENABLE_DB" => {
+                    pockettsql_catalog::cdc_enable_db(&self.conn)?;
+                    self.invalidate_db_schema();
+                }
+                "SP_CDC_DISABLE_DB" | "SYS.SP_CDC_DISABLE_DB" | "DBO.SP_CDC_DISABLE_DB" => {
+                    pockettsql_catalog::cdc_disable_db(&self.conn)?;
+                    self.invalidate_db_schema();
+                }
+                "SP_CDC_SCAN" | "SYS.SP_CDC_SCAN" | "DBO.SP_CDC_SCAN" => {}
+                "SP_CDC_ENABLE_TABLE"
+                | "SYS.SP_CDC_ENABLE_TABLE"
+                | "DBO.SP_CDC_ENABLE_TABLE" => {
+                    let schema = find_param(&call.params, "source_schema", 0)
+                        .map(|p| p.value.to_display_string())
+                        .unwrap_or_else(|| "dbo".into());
+                    let table = find_param(&call.params, "source_name", 1)
+                        .ok_or_else(|| SqlError::syntax("sp_cdc_enable_table requires @source_name.", 1))?
+                        .value
+                        .to_display_string();
+                    let role = find_param(&call.params, "role_name", 2)
+                        .map(|p| {
+                            if p.value.is_null() {
+                                String::new()
+                            } else {
+                                p.value.to_display_string()
+                            }
+                        })
+                        .unwrap_or_default();
+                    let capture_instance = find_param(&call.params, "capture_instance", 3)
+                        .and_then(|p| {
+                            if p.value.is_null() {
+                                None
+                            } else {
+                                Some(p.value.to_display_string())
+                            }
+                        });
+                    let supports_net_changes = find_param(&call.params, "supports_net_changes", 4)
+                        .and_then(|p| p.value.as_i64().ok().flatten())
+                        .map(|v| v != 0)
+                        .unwrap_or(false);
+                    pockettsql_catalog::cdc_enable_table(
+                        &self.conn,
+                        &schema,
+                        &table,
+                        &role,
+                        capture_instance.as_deref(),
+                        supports_net_changes,
+                    )?;
+                    self.invalidate_db_schema();
+                }
+                "SP_CDC_DISABLE_TABLE"
+                | "SYS.SP_CDC_DISABLE_TABLE"
+                | "DBO.SP_CDC_DISABLE_TABLE" => {
+                    let schema = find_param(&call.params, "source_schema", 0)
+                        .map(|p| p.value.to_display_string())
+                        .unwrap_or_else(|| "dbo".into());
+                    let table = find_param(&call.params, "source_name", 1)
+                        .ok_or_else(|| SqlError::syntax("sp_cdc_disable_table requires @source_name.", 1))?
+                        .value
+                        .to_display_string();
+                    let ci = find_param(&call.params, "capture_instance", 2)
+                        .map(|p| p.value.to_display_string())
+                        .unwrap_or_else(|| format!("{schema}_{table}"));
+                    pockettsql_catalog::cdc_disable_table(&self.conn, &schema, &table, &ci)?;
+                    self.invalidate_db_schema();
+                }
+                "SP_CDC_CHANGE_JOB"
+                | "SYS.SP_CDC_CHANGE_JOB"
+                | "DBO.SP_CDC_CHANGE_JOB" => {
+                    if let Some(ret_mins) = find_param(&call.params, "retention", 1)
+                        .and_then(|p| p.value.as_i64().ok().flatten())
+                    {
+                        pockettsql_catalog::cdc_set_retention_minutes(&self.conn, ret_mins)?;
+                    }
+                    let now_ms = chrono::Utc::now().timestamp_millis();
+                    let _ = pockettsql_catalog::prune_expired_retention(&self.conn, now_ms);
+                }
+                "SP_CDC_CLEANUP_CHANGE_TABLE"
+                | "SYS.SP_CDC_CLEANUP_CHANGE_TABLE"
+                | "DBO.SP_CDC_CLEANUP_CHANGE_TABLE" => {
+                    let now_ms = chrono::Utc::now().timestamp_millis();
+                    let _ = pockettsql_catalog::prune_expired_retention(&self.conn, now_ms)?;
+                }
+                "SP_UPDATESTATS" | "DBO.SP_UPDATESTATS" | "SYS.SP_UPDATESTATS" => {
+                    self.run_sp_updatestats(&call.params, &mut outputs)?;
+                }
+                "SP_CREATESTATS" | "DBO.SP_CREATESTATS" | "SYS.SP_CREATESTATS" => {
+                    self.run_sp_createstats(&call.params, &mut outputs)?;
+                }
+                "SP_MSFOREACHTABLE" | "DBO.SP_MSFOREACHTABLE" | "SYS.SP_MSFOREACHTABLE" => {
+                    self.run_sp_msforeachtable(&call.params, &mut outputs)?;
+                }
+                "SP_MSFOREACHDB" | "DBO.SP_MSFOREACHDB" | "SYS.SP_MSFOREACHDB" => {
+                    self.run_sp_msforeachdb(&call.params, &mut outputs)?;
+                }
+                "SP_CHANGEDBOWNER" | "DBO.SP_CHANGEDBOWNER" | "SYS.SP_CHANGEDBOWNER" => {
+                    self.run_sp_changedbowner(&call.params)?;
+                }
+                "SP_RENAMEDB" | "DBO.SP_RENAMEDB" | "SYS.SP_RENAMEDB" => {
+                    self.run_sp_renamedb(&call.params, &mut outputs)?;
+                }
+                "SP_HELPDBFIXEDROLE" | "DBO.SP_HELPDBFIXEDROLE" | "SYS.SP_HELPDBFIXEDROLE" => {
+                    self.run_sp_helpdbfixedrole(&call.params, &mut outputs)?;
+                }
+                "SP_HELPLOGINS" | "DBO.SP_HELPLOGINS" | "SYS.SP_HELPLOGINS" => {
+                    self.run_sp_helplogins(&call.params, &mut outputs)?;
+                }
+                "SP_HELPSRVROLEMEMBER"
+                | "DBO.SP_HELPSRVROLEMEMBER"
+                | "SYS.SP_HELPSRVROLEMEMBER" => {
+                    self.run_sp_helpsrvrolemember(&call.params, &mut outputs)?;
+                }
+                "SP_LINKEDSERVERS" | "DBO.SP_LINKEDSERVERS" | "SYS.SP_LINKEDSERVERS" => {
+                    self.run_sp_linkedservers(&mut outputs)?;
+                }
+                "SP_HELPSERVER" | "DBO.SP_HELPSERVER" | "SYS.SP_HELPSERVER" => {
+                    self.run_sp_helpserver(&call.params, &mut outputs)?;
+                }
+                "SP_SERVEROPTION" | "DBO.SP_SERVEROPTION" | "SYS.SP_SERVEROPTION" => {
+                    self.run_sp_serveroption(&call.params)?;
+                }
+                "SP_HELPLINKEDSRVLOGIN"
+                | "DBO.SP_HELPLINKEDSRVLOGIN"
+                | "SYS.SP_HELPLINKEDSRVLOGIN" => {
+                    self.run_sp_helplinkedsrvlogin(&call.params, &mut outputs)?;
+                }
+                "SP_DROPLINKEDSRVLOGIN"
+                | "DBO.SP_DROPLINKEDSRVLOGIN"
+                | "SYS.SP_DROPLINKEDSRVLOGIN" => {
+                    self.run_sp_droplinkedsrvlogin(&call.params)?;
+                }
+                "SP_TESTLINKEDSERVER"
+                | "DBO.SP_TESTLINKEDSERVER"
+                | "SYS.SP_TESTLINKEDSERVER" => {
+                    self.run_sp_testlinkedserver(&call.params)?;
+                }
+                "SP_SETAPPROLE" | "DBO.SP_SETAPPROLE" | "SYS.SP_SETAPPROLE" => {
+                    self.run_sp_setapprole(&call.params, &mut outputs)?;
+                }
+                "SP_UNSETAPPROLE" | "DBO.SP_UNSETAPPROLE" | "SYS.SP_UNSETAPPROLE" => {
+                    self.run_sp_unsetapprole(&call.params)?;
+                }
+                "SP_DATATYPE_INFO_100"
+                | "DBO.SP_DATATYPE_INFO_100"
+                | "SYS.SP_DATATYPE_INFO_100" => {
+                    self.run_sp_datatype_info_100(&call.params, &mut outputs)?;
+                }
+                "SP_SPECIAL_COLUMNS_100"
+                | "DBO.SP_SPECIAL_COLUMNS_100"
+                | "SYS.SP_SPECIAL_COLUMNS_100" => {
+                    self.run_sp_special_columns_100(&call.params, &mut outputs)?;
+                }
+                "SP_STATISTICS_100" | "DBO.SP_STATISTICS_100" | "SYS.SP_STATISTICS_100" => {
+                    self.run_sp_statistics_100(&call.params, &mut outputs)?;
+                }
+                "SP_COLUMNS_MANAGED" | "DBO.SP_COLUMNS_MANAGED" | "SYS.SP_COLUMNS_MANAGED" => {
+                    self.run_sp_columns_managed(&call.params, &mut outputs)?;
+                }
+                "SP_PROCEDURE_PARAMS_100_MANAGED"
+                | "DBO.SP_PROCEDURE_PARAMS_100_MANAGED"
+                | "SYS.SP_PROCEDURE_PARAMS_100_MANAGED" => {
+                    self.run_sp_procedure_params_100_managed(&call.params, &mut outputs)?;
+                }
+                "SP_ENUM_OLEDB_PROVIDERS"
+                | "DBO.SP_ENUM_OLEDB_PROVIDERS"
+                | "SYS.SP_ENUM_OLEDB_PROVIDERS" => {
+                    self.run_sp_enum_oledb_providers(&mut outputs)?;
+                }
+                "SP_OLEDB_RO_USRNAME"
+                | "DBO.SP_OLEDB_RO_USRNAME"
+                | "SYS.SP_OLEDB_RO_USRNAME" => {
+                    self.run_sp_oledb_ro_usrname(&mut outputs)?;
+                }
+                "XP_INSTANCE_REGREAD"
+                | "DBO.XP_INSTANCE_REGREAD"
+                | "SYS.XP_INSTANCE_REGREAD"
+                | "MASTER.DBO.XP_INSTANCE_REGREAD" => {
+                    self.run_xp_instance_regread(&call.params, &mut outputs)?;
+                }
+                "XP_QV" | "DBO.XP_QV" | "SYS.XP_QV" | "MASTER.DBO.XP_QV" => {
+                    self.run_xp_qv(&mut outputs)?;
+                }
+                _other => {
+                    let (schema_opt, proc_name) = split_two_part_name(&call.proc_name);
+                    let schema = schema_opt.unwrap_or("dbo");
+                    let mod_opt = self.find_module_cached(schema, proc_name, Some("P"))?.or_else(|| {
+                        if schema_opt.is_none() {
+                            self.find_module_cached("dbo", proc_name, Some("P"))
+                                .ok()
+                                .flatten()
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(m) = mod_opt {
+                        let db_now = self.current_db();
+                        if !self.is_current_principal_sysadmin() {
+                            crate::security::check_object_permission_with_chain(
+                                &self.conn,
+                                &db_now,
+                                self.current_user_name(),
+                                m.object_id,
+                                "EXECUTE",
+                                self.ownership_chain_schema.as_deref(),
+                            )?;
+                        }
+                        self.run_user_procedure(&m.definition, &call.params, m.object_id, &mut outputs)?;
+                    } else if let Some(fn_mod) = self
+                        .find_module_cached(schema, proc_name, Some("FN"))?
+                        .or_else(|| {
+                            if schema_opt.is_none() {
+                                self.find_module_cached("dbo", proc_name, Some("FN"))
+                                    .ok()
+                                    .flatten()
+                            } else {
+                                None
+                            }
+                        })
+                    {
+                        let db_now = self.current_db();
+                        if !self.is_current_principal_sysadmin() {
+                            crate::security::check_object_permission_with_chain(
+                                &self.conn,
+                                &db_now,
+                                self.current_user_name(),
+                                fn_mod.object_id,
+                                "EXECUTE",
+                                self.ownership_chain_schema.as_deref(),
+                            )?;
+                        }
+                        self.exec_scalar_udf_as_proc(
+                            &fn_mod.definition,
+                            fn_mod.object_id,
+                            &call.params,
+                            &mut outputs,
+                        )?;
+                    } else {
+                        return Err(SqlError::new(
+                            2812,
+                            16,
+                            62,
+                            format!("Could not find stored procedure '{}'.", call.proc_name),
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        })();
+        let elapsed_us = started.elapsed().as_micros() as u64;
+        if self
+            .metrics
+            .record_query_duration_for_session(self.session_id, elapsed_us)
+        {
+            tracing::warn!(
+                spid = self.session_id,
+                elapsed_ms = elapsed_us / 1000,
+                rpc = %name_upper,
+                "Slow RPC execution"
+            );
+        }
+        out_vec.extend(outputs);
+        if let Err(e) = rpc_res {
+            self.metrics.record_error(e.number);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+
+    pub(super) fn run_exec_stmt(
+        &mut self,
+        exec_stmt: &ExecStmt,
+        outputs: &mut Vec<ExecOutput>,
+    ) -> Result<(), SqlError> {
+        if let Some(srv_name) = &exec_stmt.at_server {
+            let cfg = self.instance.get_linked_server(srv_name)?.ok_or_else(|| {
+                SqlError::new(
+                    7202,
+                    11,
+                    2,
+                    format!(
+                        "Could not find server '{srv_name}' in sys.servers. Verify that the correct server name was specified."
+                    ),
+                )
+            })?;
+            let sql_template = exec_stmt
+                .args
+                .first()
+                .map(|a| self.eval_expr_typed(&a.value, None))
+                .transpose()?
+                .map(|v| v.to_display_string())
+                .unwrap_or_default();
+            let mut param_vals = Vec::with_capacity(exec_stmt.args.len().saturating_sub(1));
+            for arg in exec_stmt.args.iter().skip(1) {
+                param_vals.push(self.eval_expr_typed(&arg.value, None)?);
+            }
+            let rendered = render_positional_placeholders(&sql_template, &param_vals);
+            let is_local = cfg.data_source.is_empty()
+                || cfg.data_source.eq_ignore_ascii_case("localhost")
+                || cfg.data_source.eq_ignore_ascii_case("127.0.0.1")
+                || cfg.data_source.eq_ignore_ascii_case("(local)")
+                || self
+                    .instance
+                    .resolve_database_name(&cfg.data_source)
+                    .ok()
+                    .flatten()
+                    .is_some();
+            if is_local {
+                let prev_db = self.current_db();
+                let target_db = cfg
+                    .catalog
+                    .clone()
+                    .filter(|c| !c.is_empty())
+                    .or_else(|| {
+                        if !cfg.data_source.is_empty()
+                            && !cfg.data_source.eq_ignore_ascii_case("localhost")
+                            && !cfg.data_source.eq_ignore_ascii_case("127.0.0.1")
+                            && !cfg.data_source.eq_ignore_ascii_case("(local)")
+                        {
+                            Some(cfg.data_source.clone())
+                        } else {
+                            None
+                        }
+                    });
+                if let Some(ref tdb) = target_db
+                    && !tdb.eq_ignore_ascii_case(&prev_db)
+                {
+                    self.execute_batch(&format!("USE [{}]", tdb.replace(']', "]]")))?;
+                }
+                let exec_res = self.execute_batch(&rendered);
+                if target_db.is_some() && !self.current_db().eq_ignore_ascii_case(&prev_db) {
+                    let _ = self.execute_batch(&format!("USE [{}]", prev_db.replace(']', "]]")));
+                }
+                outputs.extend(exec_res?);
+            } else {
+                let client = self.instance.linked_server_client().ok_or_else(|| {
+                    SqlError::internal("No LinkedServerClient configured on server instance.")
+                })?;
+                let rs = client.execute_query(&cfg, &rendered)?;
+                self.rowcount = rs.rows.len() as i32;
+                outputs.push(ExecOutput::ResultSet(rs));
+            }
+            return Ok(());
+        }
+        let mut rpc_params = Vec::with_capacity(exec_stmt.args.len());
+        let mut caller_var_refs: Vec<(usize, String)> = Vec::new();
+        let mut cursor_out_targets: Vec<(Option<String>, usize, String)> = Vec::new();
+        for (idx, arg) in exec_stmt.args.iter().enumerate() {
+            if let Expr::Var(v) = &arg.value {
+                let vkey = v.to_ascii_lowercase();
+                if self.cursor_vars.contains_key(&vkey) {
+                    if arg.is_output {
+                        cursor_out_targets.push((
+                            arg.name.as_ref().map(|n| n.trim_start_matches('@').to_ascii_lowercase()),
+                            idx,
+                            vkey,
+                        ));
+                    }
+                    rpc_params.push(RpcParam::simple(
+                        arg.name.clone().map(|n| format!("@{n}")),
+                        SqlValue::Null,
+                        SqlType::NVarChar(None),
+                        arg.is_output,
+                    ));
+                    continue;
+                }
+                let tv_key = format!("@{vkey}");
+                if let Some(tm) = self.temp_tables.get(&tv_key).cloned() {
+                    let rows = self.read_all_table_rows(&tm)?;
+                    let cols = tm
+                        .columns
+                        .iter()
+                        .map(|c| (c.name.clone(), c.sql_type.clone()))
+                        .collect();
+                    rpc_params.push(RpcParam {
+                        name: arg.name.clone().map(|n| format!("@{n}")),
+                        value: SqlValue::Null,
+                        sql_type: SqlType::NVarChar(None),
+                        is_output: false,
+                        is_encrypted: false,
+                        tvp_type: Some(tm.table_name.clone()),
+                        tvp_cols: cols,
+                        tvp_rows: Some(rows),
+                    });
+                    continue;
+                }
+            }
+            let val = self.eval_expr_typed(&arg.value, None)?;
+            if arg.is_output
+                && let Expr::Var(v) = &arg.value {
+                    caller_var_refs.push((idx, v.clone()));
+                }
+            let sql_type = val.default_type();
+            rpc_params.push(RpcParam::simple(
+                arg.name.clone().map(|n| format!("@{n}")),
+                val,
+                sql_type,
+                arg.is_output,
+            ));
+        }
+
+        let proc_name = exec_stmt.proc_name.display();
+        self.cursor_output_handoff.clear();
+        let mut rpc_outputs = Vec::new();
+        let rpc_res = self.execute_rpc_into(
+            RpcCall {
+                proc_name,
+                proc_id: None,
+                params: rpc_params,
+            },
+            &mut rpc_outputs,
+        );
+        let handoff = std::mem::take(&mut self.cursor_output_handoff);
+        if !handoff.is_empty() && !cursor_out_targets.is_empty() {
+            let mut pos_cur_idx = 0usize;
+            for (param_key, cur_state) in handoff {
+                let pclean = param_key.trim_start_matches('@');
+                let target_vkey = cursor_out_targets
+                    .iter()
+                    .find(|(aname, _, _)| aname.as_deref() == Some(pclean))
+                    .map(|(_, _, vk)| vk.clone())
+                    .or_else(|| {
+                        let res = cursor_out_targets
+                            .iter()
+                            .filter(|(aname, _, _)| aname.is_none())
+                            .nth(pos_cur_idx)
+                            .map(|(_, _, vk)| vk.clone());
+                        if res.is_some() {
+                            pos_cur_idx += 1;
+                        }
+                        res
+                    });
+                if let Some(vk) = target_vkey {
+                    self.cursor_vars.insert(vk, Some(cur_state));
+                }
+            }
+            self.sync_cursor_status();
+        }
+
+        let mut return_val: Option<SqlValue> = None;
+        let mut positional_out_idx = 0usize;
+        rpc_outputs.retain(|o| match o {
+            ExecOutput::ReturnValue { name, value, .. } => {
+                if name == "RETURN_VALUE" {
+                    return_val = Some(value.clone());
+                    false
+                } else {
+                    let ret_clean = name.trim_start_matches('@');
+                    let named_caller = exec_stmt.args.iter().find_map(|arg| {
+                        if arg.is_output
+                            && arg
+                                .name
+                                .as_deref()
+                                .map(|n| n.eq_ignore_ascii_case(ret_clean))
+                                .unwrap_or(false)
+                            && let Expr::Var(v) = &arg.value
+                        {
+                            Some(v.as_str())
+                        } else {
+                            None
+                        }
+                    });
+                    let caller_var_name: Option<String> = if let Some(v) = named_caller {
+                        Some(v.to_string())
+                    } else {
+                        let pos_vars: Vec<&str> = caller_var_refs
+                            .iter()
+                            .filter(|(idx, _)| exec_stmt.args[*idx].name.is_none())
+                            .map(|(_, v)| v.as_str())
+                            .collect();
+                        if let Some(v) = pos_vars.get(positional_out_idx) {
+                            positional_out_idx += 1;
+                            Some((*v).to_string())
+                        } else {
+                            Some(ret_clean.to_string())
+                        }
+                    };
+                    if let Some(cv) = caller_var_name {
+                        let key = cv.to_ascii_lowercase();
+                        if let Some((ty, _)) = self.vars.get(&key).cloned() {
+                            let coerced = coerce_value(value.clone(), &ty).unwrap_or_else(|_| value.clone());
+                            self.vars.insert(key, (ty, coerced));
+                        }
+                    }
+                    false
+                }
+            }
+            _ => true,
+        });
+        if let Err(e) = rpc_res {
+            if e.number == 266 {
+                outputs.extend(rpc_outputs);
+                if let Some(rv) = &exec_stmt.return_var {
+                    let key = rv.to_ascii_lowercase();
+                    let ty = self
+                        .vars
+                        .get(&key)
+                        .map(|(t, _)| t.clone())
+                        .unwrap_or(SqlType::Int);
+                    let final_val = match return_val {
+                        Some(v) => coerce_value(v.clone(), &ty).unwrap_or(v),
+                        None => SqlValue::Int(0),
+                    };
+                    self.vars.insert(key, (ty, final_val));
+                }
+            }
+            return Err(e);
+        }
+
+        let mut rpc_outputs = finalize_outputs_or_error(rpc_outputs)?;
+        if let Some(rs_spec) = &exec_stmt.result_sets {
+            self.apply_result_sets_spec(&mut rpc_outputs, rs_spec)?;
+        }
+        outputs.extend(rpc_outputs);
+
+        if let Some(rv) = &exec_stmt.return_var {
+            let key = rv.to_ascii_lowercase();
+            let ty = self
+                .vars
+                .get(&key)
+                .map(|(t, _)| t.clone())
+                .unwrap_or(SqlType::Int);
+            let final_val = match return_val {
+                Some(v) => coerce_value(v.clone(), &ty).unwrap_or(v),
+                None => SqlValue::Int(0),
+            };
+            self.vars.insert(key, (ty, final_val));
+        }
+
+        Ok(())
+    }
+
+    pub(super) fn run_sp_executesql_rpc(
+        &mut self,
+        params: &[RpcParam],
+        outputs: &mut Vec<ExecOutput>,
+    ) -> Result<(), SqlError> {
+        let Some(stmt_param) = params.first() else {
+            return Err(SqlError::syntax("sp_executesql requires @statement.", 1));
+        };
+        let stmt_sql = stmt_param.value.to_display_string();
+
+        let parsed = self.parse_cached(&stmt_sql)?;
+        let batches = &parsed.batches;
+        let has_write = parsed.has_write;
+        if has_write
+            && !self.in_execute_batch
+            && !self.replication_suppressed
+            && let Some(hook) = self.instance.replication_hook()
+            && !hook.is_leader()
+        {
+            return Err(SqlError::new(
+                3906,
+                16,
+                1,
+                format!(
+                    "Failed to update database \"{}\" because the database is read-only.",
+                    self.current_db()
+                ),
+            ));
+        }
+
+        let needs_wal_sql = has_write
+            && !self.in_execute_batch
+            && ((!self.archiving_suppressed && self.instance.has_wal_archiver())
+                || (!self.replication_suppressed && self.instance.has_replication_hook()));
+
+        let mut child_vars = HashMap::new();
+        let mut decl_inits: Vec<String> = Vec::new();
+        let mut output_names: Vec<(String, Option<String>)> = Vec::new();
+
+        if let Some(pdef_param) = params.get(1)
+            && !pdef_param.value.is_null()
+        {
+            let pdef_str = pdef_param.value.to_display_string();
+            let pdef_trimmed = pdef_str.trim();
+            if !pdef_trimmed.is_empty() {
+                let decls = self.parse_pdef_shared(pdef_trimmed)?;
+                if !decls.is_empty() {
+                    child_vars.reserve(decls.len());
+                    for (i, d) in decls.iter().enumerate() {
+                        let provided = params
+                            .iter()
+                            .skip(2)
+                            .find(|p| {
+                                p.name
+                                    .as_deref()
+                                    .map(|n| n.trim_start_matches('@').eq_ignore_ascii_case(&d.name_lower))
+                                    .unwrap_or(false)
+                            })
+                            .or_else(|| params.get(2 + i));
+
+                        let (var_type, val) = match provided {
+                            Some(p)
+                                if p.is_encrypted
+                                    || (matches!(&p.value, SqlValue::Binary(_))
+                                        && !matches!(
+                                            &d.sql_type,
+                                            SqlType::Binary(_)
+                                                | SqlType::VarBinary(_)
+                                                | SqlType::RowVersion
+                                        )) =>
+                            {
+                                (SqlType::VarBinary(Some(8000)), p.value.clone())
+                            }
+                            Some(p) => (
+                                d.sql_type.clone(),
+                                coerce_value(p.value.clone(), &d.sql_type)?,
+                            ),
+                            None => (d.sql_type.clone(), SqlValue::Null),
+                        };
+                        if provided.map(|p| p.is_output).unwrap_or(false) {
+                            output_names.push((
+                                d.orig_name.to_string(),
+                                provided.and_then(|p| p.name.clone()),
+                            ));
+                        }
+                        if needs_wal_sql {
+                            let clean_name = d.orig_name.trim_start_matches('@');
+                            decl_inits.push(format!(
+                                "DECLARE @{clean_name} {} = {};",
+                                var_type.serialize_spec(),
+                                render_tsql_literal(&val)
+                            ));
+                        }
+                        child_vars.insert(
+                            d.name_lower.to_string(),
+                            (var_type, val),
+                        );
+                    }
+                }
+            }
+        }
+
+        if contains_ascii_ignore_case(&stmt_sql, "query_store") && !parsed.has_ddl {
+            let _ = self.flush_query_store_for_current_db();
+        }
+
+        let db_at_start = self.current_db();
+        let saved_vars = std::mem::replace(&mut self.vars, child_vars);
+        let saved_chain = self.ownership_chain_schema.take();
+        let mut last_res = Ok(FlowSignal::None);
+        for b in batches.iter() {
+            self.hoist_declares(&b.statements);
+            last_res = self.exec_stmt_list(&b.statements, outputs);
+            if last_res.is_err() {
+                break;
+            }
+        }
+        self.ownership_chain_schema = saved_chain;
+        let final_child_vars = std::mem::replace(&mut self.vars, saved_vars);
+
+        last_res?;
+
+        if has_write
+            && !self.in_execute_batch
+            && (!self.archiving_suppressed || !self.replication_suppressed)
+        {
+            let replay_sql = if decl_inits.is_empty() {
+                stmt_sql.clone()
+            } else {
+                format!("{}\n{stmt_sql}", decl_inits.join("\n"))
+            };
+            if self.trancount > 0 {
+                self.pending_wal_batches.push((db_at_start, replay_sql));
+            } else {
+                self.publish_write(&db_at_start, &replay_sql)?;
+            }
+        }
+
+        for (local_name, out_name) in output_names {
+            if let Some((ty, val)) = final_child_vars.get(&local_name.to_ascii_lowercase()) {
+                outputs.push(ExecOutput::ReturnValue {
+                    name: out_name.unwrap_or_else(|| format!("@{local_name}")),
+                    sql_type: ty.clone(),
+                    value: val.clone(),
+                });
+            }
+        }
+
+        Ok(())
+    }
+
+    pub(super) fn run_sp_prepare(
+        &mut self,
+        params: &[RpcParam],
+        outputs: &mut Vec<ExecOutput>,
+    ) -> Result<(), SqlError> {
+        // sp_prepare(@handle OUTPUT, @params, @stmt [, @options])
+        let pdef = params
+            .get(1)
+            .filter(|p| !p.value.is_null())
+            .map(|p| p.value.to_display_string())
+            .unwrap_or_default();
+        let stmt_sql = params
+            .get(2)
+            .ok_or_else(|| SqlError::syntax("sp_prepare requires @stmt.", 1))?
+            .value
+            .to_display_string();
+        let _ = parse_batch(&stmt_sql)?;
+        let handle = self.next_prep_handle;
+        self.next_prep_handle += 1;
+        self.prepared.insert(handle, (pdef, stmt_sql));
+        let out_name = params
+            .first()
+            .and_then(|p| p.name.clone())
+            .unwrap_or_else(|| "@handle".into());
+        outputs.push(ExecOutput::ReturnValue {
+            name: out_name,
+            sql_type: SqlType::Int,
+            value: SqlValue::Int(handle),
+        });
+        Ok(())
+    }
+
+    pub(super) fn run_sp_execute(
+        &mut self,
+        params: &[RpcParam],
+        outputs: &mut Vec<ExecOutput>,
+    ) -> Result<(), SqlError> {
+        let handle = params
+            .first()
+            .and_then(|p| p.value.as_i64().ok().flatten())
+            .ok_or_else(|| SqlError::syntax("sp_execute requires handle.", 1))?
+            as i32;
+        let (pdef, stmt_sql) = self
+            .prepared
+            .get(&handle)
+            .cloned()
+            .ok_or_else(|| SqlError::internal(format!("Prepared handle {handle} not found.")))?;
+        let mut synth = vec![
+            RpcParam::simple(
+                Some("@statement".into()),
+                SqlValue::String(stmt_sql),
+                SqlType::NVarChar(None),
+                false,
+            ),
+            RpcParam::simple(
+                Some("@params".into()),
+                if pdef.is_empty() {
+                    SqlValue::Null
+                } else {
+                    SqlValue::String(pdef)
+                },
+                SqlType::NVarChar(None),
+                false,
+            ),
+        ];
+        synth.extend(params.iter().skip(1).cloned());
+        self.run_sp_executesql_rpc(&synth, outputs)
+    }
+
+    pub(super) fn run_sp_prepexec(
+        &mut self,
+        params: &[RpcParam],
+        outputs: &mut Vec<ExecOutput>,
+    ) -> Result<(), SqlError> {
+        let pdef = params
+            .get(1)
+            .filter(|p| !p.value.is_null())
+            .map(|p| p.value.to_display_string())
+            .unwrap_or_default();
+        let stmt_sql = params
+            .get(2)
+            .ok_or_else(|| SqlError::syntax("sp_prepexec requires @stmt.", 1))?
+            .value
+            .to_display_string();
+        let handle = self.next_prep_handle;
+        self.next_prep_handle += 1;
+        self.prepared.insert(handle, (pdef.clone(), stmt_sql.clone()));
+        let mut synth = vec![
+            RpcParam::simple(
+                Some("@statement".into()),
+                SqlValue::String(stmt_sql),
+                SqlType::NVarChar(None),
+                false,
+            ),
+            RpcParam::simple(
+                Some("@params".into()),
+                if pdef.is_empty() {
+                    SqlValue::Null
+                } else {
+                    SqlValue::String(pdef)
+                },
+                SqlType::NVarChar(None),
+                false,
+            ),
+        ];
+        synth.extend(params.iter().skip(3).cloned());
+        self.run_sp_executesql_rpc(&synth, outputs)?;
+        let out_name = params
+            .first()
+            .and_then(|p| p.name.clone())
+            .unwrap_or_else(|| "@handle".into());
+        outputs.push(ExecOutput::ReturnValue {
+            name: out_name,
+            sql_type: SqlType::Int,
+            value: SqlValue::Int(handle),
+        });
+        Ok(())
+    }
+
+    pub(super) fn run_sp_unprepare(&mut self, params: &[RpcParam]) -> Result<(), SqlError> {
+        if let Some(handle) = params
+            .first()
+            .and_then(|p| p.value.as_i64().ok().flatten())
+        {
+            self.prepared.remove(&(handle as i32));
+        }
+        Ok(())
+    }
+
+
+}

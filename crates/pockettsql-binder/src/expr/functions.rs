@@ -1,3 +1,4 @@
+use pockettsql_parser::{OrderByExpr, WindowSpec};
 use super::*;
 
 #[allow(clippy::too_many_arguments)]
@@ -72,72 +73,7 @@ pub(super) fn lower_function_call(
         "DATEADD" | "DATEDIFF" | "DATEDIFF_BIG" | "DATEPART" | "DATETRUNC" | "DATENAME"
     ) && !args.is_empty()
     {
-        let part_str = match &args[0] {
-            FunctionArg::Expr(Expr::Ident(s)) => s.clone(),
-            FunctionArg::Expr(Expr::String { value, .. }) => value.clone(),
-            _ => return Err(SqlError::syntax("Invalid datepart argument.", 1)),
-        };
-        let part_idx = ctx.push_param(SqlValue::String(part_str));
-        let mut lowered_args = vec![format!("?{part_idx}")];
-        let mut arg_types = Vec::new();
-        for arg in &args[1..] {
-            match arg {
-                FunctionArg::Expr(e) => {
-                    let b = lower_expr(e, ctx, scope)?;
-                    arg_types.push(b.sql_type.clone());
-                    lowered_args.push(b.sql);
-                }
-                FunctionArg::Star => lowered_args.push("*".into()),
-            }
-        }
-        if fn_upper == "DATETRUNC" {
-            let type_tag = match arg_types.last() {
-                Some(SqlType::Date) => "date",
-                Some(SqlType::Time(_)) => "time",
-                Some(SqlType::SmallDateTime) => "smalldatetime",
-                Some(SqlType::DateTime) => "datetime",
-                Some(SqlType::DateTimeOffset(_)) => "datetimeoffset",
-                _ => "datetime2",
-            };
-            let tag_idx = ctx.push_param(SqlValue::String(type_tag.to_string()));
-            lowered_args.push(format!("?{tag_idx}"));
-        }
-        let sql_fn = match fn_upper.as_str() {
-            "DATEADD" => "tsql_dateadd",
-            "DATEDIFF" => "tsql_datediff",
-            "DATEDIFF_BIG" => "tsql_datediff_big",
-            "DATETRUNC" => "tsql_datetrunc",
-            "DATENAME" => "tsql_datename",
-            _ => "tsql_datepart",
-        };
-        let ty = match fn_upper.as_str() {
-            "DATETRUNC" => match arg_types.last() {
-                Some(
-                    dt_ty @ (SqlType::Date
-                    | SqlType::Time(_)
-                    | SqlType::SmallDateTime
-                    | SqlType::DateTime
-                    | SqlType::DateTime2(_)
-                    | SqlType::DateTimeOffset(_)),
-                ) => dt_ty.clone(),
-                _ => SqlType::DateTime2(3),
-            },
-            "DATEADD" => {
-                if matches!(arg_types.last(), Some(SqlType::Date)) {
-                    SqlType::Date
-                } else {
-                    SqlType::DateTime2(3)
-                }
-            }
-            "DATEDIFF_BIG" => SqlType::BigInt,
-            "DATENAME" => SqlType::NVarChar(Some(64)),
-            _ => SqlType::Int,
-        };
-        return Ok(BoundExpr {
-            sql: format!("{sql_fn}({})", lowered_args.join(", ")),
-            sql_type: ty,
-            nullable: true,
-        });
+        return lower_datepart_fn(&fn_upper, args, ctx, scope);
     }
 
     // Special OBJECT_ID(N'dbo.Users' [, N'U'])
@@ -361,53 +297,7 @@ pub(super) fn lower_function_call(
         fn_upper.as_str(),
         "PERCENTILE_CONT" | "PERCENTILE_DISC" | "APPROX_PERCENTILE_CONT" | "APPROX_PERCENTILE_DISC"
     ) {
-        let wg = within_group.ok_or_else(|| {
-            SqlError::syntax(
-                format!("{fn_upper} requires a WITHIN GROUP (ORDER BY ...) clause."),
-                1,
-            )
-        })?;
-        let first_ob = wg.first().ok_or_else(|| {
-            SqlError::syntax(format!("{fn_upper} requires ORDER BY expression."), 1)
-        })?;
-        let p_sql = arg_sqls.first().ok_or_else(|| {
-            SqlError::syntax(format!("{fn_upper} requires a percentile argument."), 1)
-        })?;
-        let val_be = lower_expr(&first_ob.expr, ctx, scope)?;
-        let is_desc = i32::from(!first_ob.asc);
-        let is_cont = i32::from(fn_upper.ends_with("_CONT"));
-        let agg_expr = format!("json_group_array({})", val_be.sql);
-        let over_clause = if let Some(w) = over {
-            let resolved_w = if let Some(ref_name) = &w.window_ref {
-                ctx.window_defs
-                    .get(&ref_name.to_ascii_lowercase())
-                    .cloned()
-                    .unwrap_or_else(|| w.clone())
-            } else {
-                w.clone()
-            };
-            let mut parts = Vec::new();
-            if !resolved_w.partition_by.is_empty() {
-                let mut ps = Vec::new();
-                for p in &resolved_w.partition_by {
-                    ps.push(lower_expr(p, ctx, scope)?.sql);
-                }
-                parts.push(format!("PARTITION BY {}", ps.join(", ")));
-            }
-            format!(" OVER ({})", parts.join(" "))
-        } else {
-            String::new()
-        };
-        let ret_ty = if is_cont != 0 {
-            SqlType::Float
-        } else {
-            val_be.sql_type
-        };
-        return Ok(BoundExpr {
-            sql: format!("tsql_percentile_eval({agg_expr}{over_clause}, {p_sql}, {is_desc}, {is_cont})"),
-            sql_type: ret_ty,
-            nullable: true,
-        });
+        return lower_percentile_fn(&fn_upper, &arg_sqls, within_group, over, ctx, scope);
     }
 
     let mut base = if let Some(simple) = try_lower_simple_udf(&fn_upper, &arg_sqls) {
@@ -1938,4 +1828,135 @@ fn lower_error_info_fn(fn_upper: &str, ctx: &mut BindContext<'_>) -> BoundExpr {
         sql_type: ty,
         nullable: true,
     }
+}
+
+fn lower_datepart_fn(
+    fn_upper: &str,
+    args: &[FunctionArg],
+    ctx: &mut BindContext<'_>,
+    scope: &[ScopeColumn],
+) -> Result<BoundExpr, SqlError> {
+    let part_str = match &args[0] {
+        FunctionArg::Expr(Expr::Ident(s)) => s.clone(),
+        FunctionArg::Expr(Expr::String { value, .. }) => value.clone(),
+        _ => return Err(SqlError::syntax("Invalid datepart argument.", 1)),
+    };
+    let part_idx = ctx.push_param(SqlValue::String(part_str));
+    let mut lowered_args = vec![format!("?{part_idx}")];
+    let mut arg_types = Vec::new();
+    for arg in &args[1..] {
+        match arg {
+            FunctionArg::Expr(e) => {
+                let b = lower_expr(e, ctx, scope)?;
+                arg_types.push(b.sql_type.clone());
+                lowered_args.push(b.sql);
+            }
+            FunctionArg::Star => lowered_args.push("*".into()),
+        }
+    }
+    if fn_upper == "DATETRUNC" {
+        let type_tag = match arg_types.last() {
+            Some(SqlType::Date) => "date",
+            Some(SqlType::Time(_)) => "time",
+            Some(SqlType::SmallDateTime) => "smalldatetime",
+            Some(SqlType::DateTime) => "datetime",
+            Some(SqlType::DateTimeOffset(_)) => "datetimeoffset",
+            _ => "datetime2",
+        };
+        let tag_idx = ctx.push_param(SqlValue::String(type_tag.to_string()));
+        lowered_args.push(format!("?{tag_idx}"));
+    }
+    let sql_fn = match fn_upper {
+        "DATEADD" => "tsql_dateadd",
+        "DATEDIFF" => "tsql_datediff",
+        "DATEDIFF_BIG" => "tsql_datediff_big",
+        "DATETRUNC" => "tsql_datetrunc",
+        "DATENAME" => "tsql_datename",
+        _ => "tsql_datepart",
+    };
+    let ty = match fn_upper {
+        "DATETRUNC" => match arg_types.last() {
+            Some(
+                dt_ty @ (SqlType::Date
+                | SqlType::Time(_)
+                | SqlType::SmallDateTime
+                | SqlType::DateTime
+                | SqlType::DateTime2(_)
+                | SqlType::DateTimeOffset(_)),
+            ) => dt_ty.clone(),
+            _ => SqlType::DateTime2(3),
+        },
+        "DATEADD" => {
+            if matches!(arg_types.last(), Some(SqlType::Date)) {
+                SqlType::Date
+            } else {
+                SqlType::DateTime2(3)
+            }
+        }
+        "DATEDIFF_BIG" => SqlType::BigInt,
+        "DATENAME" => SqlType::NVarChar(Some(64)),
+        _ => SqlType::Int,
+    };
+    Ok(BoundExpr {
+        sql: format!("{sql_fn}({})", lowered_args.join(", ")),
+        sql_type: ty,
+        nullable: true,
+    })
+}
+
+fn lower_percentile_fn(
+    fn_upper: &str,
+    arg_sqls: &[String],
+    within_group: Option<&[OrderByExpr]>,
+    over: Option<&WindowSpec>,
+    ctx: &mut BindContext<'_>,
+    scope: &[ScopeColumn],
+) -> Result<BoundExpr, SqlError> {
+    let wg = within_group.ok_or_else(|| {
+        SqlError::syntax(
+            format!("{fn_upper} requires a WITHIN GROUP (ORDER BY ...) clause."),
+            1,
+        )
+    })?;
+    let first_ob = wg.first().ok_or_else(|| {
+        SqlError::syntax(format!("{fn_upper} requires ORDER BY expression."), 1)
+    })?;
+    let p_sql = arg_sqls.first().ok_or_else(|| {
+        SqlError::syntax(format!("{fn_upper} requires a percentile argument."), 1)
+    })?;
+    let val_be = lower_expr(&first_ob.expr, ctx, scope)?;
+    let is_desc = i32::from(!first_ob.asc);
+    let is_cont = i32::from(fn_upper.ends_with("_CONT"));
+    let agg_expr = format!("json_group_array({})", val_be.sql);
+    let over_clause = if let Some(w) = over {
+        let resolved_w = if let Some(ref_name) = &w.window_ref {
+            ctx.window_defs
+                .get(&ref_name.to_ascii_lowercase())
+                .cloned()
+                .unwrap_or_else(|| w.clone())
+        } else {
+            w.clone()
+        };
+        let mut parts = Vec::new();
+        if !resolved_w.partition_by.is_empty() {
+            let mut ps = Vec::new();
+            for p in &resolved_w.partition_by {
+                ps.push(lower_expr(p, ctx, scope)?.sql);
+            }
+            parts.push(format!("PARTITION BY {}", ps.join(", ")));
+        }
+        format!(" OVER ({})", parts.join(" "))
+    } else {
+        String::new()
+    };
+    let ret_ty = if is_cont != 0 {
+        SqlType::Float
+    } else {
+        val_be.sql_type
+    };
+    Ok(BoundExpr {
+        sql: format!("tsql_percentile_eval({agg_expr}{over_clause}, {p_sql}, {is_desc}, {is_cont})"),
+        sql_type: ret_ty,
+        nullable: true,
+    })
 }

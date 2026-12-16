@@ -1,0 +1,125 @@
+use chrono::Utc;
+use pockettsql_types::{SqlError, SqlType};
+use rusqlite::{Connection, OptionalExtension, params};
+
+
+mod crud;
+mod tables_ddl;
+mod views_meta;
+mod views_sql;
+
+pub use crud::*;
+pub use tables_ddl::initialize_msdb_agent_tables;
+pub use views_meta::resolve_system_view;
+
+#[derive(Debug, Clone)]
+pub struct ModuleMeta {
+    pub object_id: i64,
+    pub schema_id: i64,
+    pub schema_name: String,
+    pub name: String,
+    pub object_type: String,
+    pub definition: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct TriggerMeta {
+    pub object_id: i64,
+    pub schema_name: String,
+    pub name: String,
+    pub parent_object_id: i64,
+    pub on_insert: bool,
+    pub on_update: bool,
+    pub on_delete: bool,
+    pub is_instead_of: bool,
+    pub is_disabled: bool,
+    pub parent_class: i32,
+    pub ddl_events: Vec<String>,
+    pub definition: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ParamCatalogMeta {
+    pub parameter_id: i32,
+    pub name: String,
+    pub system_type_id: i32,
+    pub max_length: i16,
+    pub precision: u8,
+    pub scale: u8,
+    pub is_output: bool,
+    pub is_readonly: bool,
+    pub has_default_value: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct FullTextIndexMeta {
+    pub object_id: i64,
+    pub unique_index_id: i32,
+    pub fulltext_catalog_id: i64,
+    pub columns: Vec<String>,
+    pub fts_table_name: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct TableMeta {
+    pub object_id: i64,
+    pub schema_id: i64,
+    pub schema_name: String,
+    pub table_name: String,
+    pub physical_name: String,
+    pub filegroup: String,
+    pub columns: Vec<ColumnCatalogMeta>,
+}
+
+#[derive(Debug, Clone)]
+pub struct IndexMeta {
+    pub object_id: i64,
+    pub index_id: i64,
+    pub name: String,
+    pub is_unique: bool,
+    pub is_primary_key: bool,
+    pub columns: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ColumnCatalogMeta {
+    pub column_id: i32,
+    pub name: String,
+    pub sql_type: SqlType,
+    pub nullable: bool,
+    pub is_identity: bool,
+    pub identity_seed: i64,
+    pub identity_increment: i64,
+    pub is_primary_key: bool,
+    pub is_computed: bool,
+    pub default_expr: Option<String>,
+    pub collation_name: Option<String>,
+    pub masking_function: Option<String>,
+}
+
+pub fn physical_table_name(schema: &str, table: &str) -> String {
+    format!("{}__{}", schema.to_ascii_lowercase(), table.to_ascii_lowercase())
+}
+
+
+pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
+    conn.execute_batch("BEGIN IMMEDIATE;")
+        .map_err(|e| SqlError::internal(format!("Failed to begin catalog init: {e}")))?;
+    let res = (|| -> Result<(), SqlError> {
+        tables_ddl::create_catalog_tables(conn)?;
+        views_sql::create_catalog_views(conn)?;
+        tables_ddl::seed_sys_types(conn)?;
+        tables_ddl::seed_time_zones(conn)?;
+        tables_ddl::seed_principals(conn)?;
+        Ok(())
+    })();
+    match res {
+        Ok(()) => conn
+            .execute_batch("COMMIT;")
+            .map_err(|e| SqlError::internal(format!("Failed to commit catalog init: {e}"))),
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(e)
+        }
+    }
+}

@@ -1,0 +1,741 @@
+use super::*;
+
+impl Instance {
+    pub fn get_database_compat_level(&self, name: &str) -> Result<i32, SqlError> {
+        let dbs = self.list_databases()?;
+        dbs.into_iter()
+            .find(|(_, n, _, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, _, _, c)| c)
+            .ok_or_else(|| SqlError::database_not_found(name))
+    }
+
+    pub fn set_database_compat_level(&self, name: &str, level: i32) -> Result<(), SqlError> {
+        if !matches!(level, 100 | 110 | 120 | 130 | 140 | 150 | 160 | 170) {
+            return Err(SqlError::new(
+                15048,
+                16,
+                1,
+                "Valid values of the database compatibility level are 100, 110, 120, 130, 140, 150, 160, or 170.",
+            ));
+        }
+        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
+        let master = self.open_raw_db("master", rt)?;
+        let updated = master
+            .execute(
+                "UPDATE __master_databases SET compatibility_level = ?1 WHERE name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                params![level, name],
+            )
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        if updated == 0 {
+            return Err(SqlError::database_not_found(name));
+        }
+        let ver = self.db_catalog_version.fetch_add(1, Ordering::AcqRel) + 1;
+        let dbs = self.list_databases_from(&master)?;
+        sync_databases_cache(&master, &dbs)?;
+        self.initialized_dbs.lock().insert("master".to_string(), ver);
+        self.bump_db_schema_version(name);
+        Ok(())
+    }
+
+    pub fn set_database_snapshot_options(
+        &self,
+        name: &str,
+        allow_snapshot: Option<bool>,
+        rcsi: Option<bool>,
+    ) -> Result<(), SqlError> {
+        let canonical = self
+            .resolve_database_name(name)?
+            .ok_or_else(|| SqlError::database_not_found(name))?;
+        self.snapshot_manager
+            .set_db_flags(&canonical, allow_snapshot, rcsi);
+        Ok(())
+    }
+
+    pub fn create_database(&self, name: &str) -> Result<(), SqlError> {
+        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
+        let master = self.open_raw_db("master", rt)?;
+        let existing: Option<String> = master
+            .query_row(
+                "SELECT name FROM __master_databases WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                params![name],
+                |r| r.get(0),
+            )
+            .ok();
+        if existing.is_some() {
+            return Err(SqlError::database_already_exists(name));
+        }
+
+        let now = Utc::now().naive_utc().format("%Y-%m-%d %H:%M:%S%.3f").to_string();
+        let def_compat = self.sql_version().default_compat_level();
+        master
+            .execute(
+                "INSERT INTO __master_databases (name, create_date, compatibility_level) VALUES (?1, ?2, ?3)",
+                params![name, now, def_compat],
+            )
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+
+        // Initialize the new database's catalog
+        let _guard = self.catalog_lock.lock();
+        let db_rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(name, "sa")));
+        let conn = self.open_raw_db(name, db_rt)?;
+        if matches!(self.mode, StorageMode::Directory(_)) {
+            conn.execute_batch("PRAGMA journal_mode = WAL;")
+                .map_err(|e| SqlError::internal(e.to_string()))?;
+        }
+        initialize_db_catalog(&conn)?;
+        let ver = self.db_catalog_version.fetch_add(1, Ordering::AcqRel) + 1;
+        let dbs = self.list_databases_from(&master)?;
+        sync_databases_cache(&conn, &dbs)?;
+        sync_databases_cache(&master, &dbs)?;
+        let mut init_map = self.initialized_dbs.lock();
+        init_map.insert(name.to_ascii_lowercase(), ver);
+        init_map.insert("master".to_string(), ver);
+        drop(init_map);
+        conn.close().map_err(|(_, e)| {
+            SqlError::internal(format!("create_database failed closing conn for '{name}': {e}"))
+        })?;
+        Ok(())
+    }
+
+    pub fn drop_database(&self, name: &str, if_exists: bool) -> Result<(), SqlError> {
+        if matches!(
+            name.to_ascii_lowercase().as_str(),
+            "master" | "tempdb" | "model" | "msdb"
+        ) {
+            return Err(SqlError::internal(format!(
+                "Cannot drop system database '{name}'."
+            )));
+        }
+        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
+        let master = self.open_raw_db("master", rt)?;
+        let deleted = master
+            .execute(
+                "DELETE FROM __master_databases WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                params![name],
+            )
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+
+        if deleted == 0 {
+            if if_exists {
+                return Ok(());
+            }
+            return Err(SqlError::database_not_found(name));
+        }
+
+        let key = name.to_ascii_lowercase();
+        self.write_coordinator.close_db(name);
+        self.clear_query_store(name);
+        self.db_catalog_caches.write().remove(&key);
+        self.db_schema_versions.write().remove(&key);
+        self.bump_db_schema_version(name);
+        let _guard = self.catalog_lock.lock();
+        self.initialized_dbs.lock().remove(&key);
+        match &self.mode {
+            StorageMode::Memory { .. } => {
+                self.mem_anchors.lock().remove(&key);
+            }
+            StorageMode::Directory(dir) => {
+                let safe = sanitize_db_filename(&key);
+                for ext in ["db", "db-wal", "db-shm"] {
+                    let p = dir.join(format!("{safe}.{ext}"));
+                    if ext == "db" {
+                        crate::aes_vfs::unregister_encrypted_db_path(&p);
+                    }
+                    remove_file_retry(&p);
+                }
+                if let Ok(entries) = fs::read_dir(dir) {
+                    let fg_prefix = format!("{safe}__fg_");
+                    for entry in entries.flatten() {
+                        if let Some(fname) = entry.file_name().to_str()
+                            && fname.starts_with(&fg_prefix)
+                        {
+                            crate::aes_vfs::unregister_encrypted_db_path(&entry.path());
+                            remove_file_retry(&entry.path());
+                        }
+                    }
+                }
+            }
+        }
+        let ver = self.db_catalog_version.fetch_add(1, Ordering::AcqRel) + 1;
+        let dbs = self.list_databases_from(&master)?;
+        sync_databases_cache(&master, &dbs)?;
+        self.initialized_dbs.lock().insert("master".to_string(), ver);
+        self.bump_db_schema_version(name);
+        Ok(())
+    }
+
+    pub fn set_database_owner(&self, db_name: &str, owner: &str) -> Result<(), SqlError> {
+        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
+        let master = self.open_raw_db("master", rt)?;
+        let changed = master
+            .execute(
+                "UPDATE __master_databases SET owner_name = ?1 WHERE name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                params![owner, db_name],
+            )
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        if changed == 0 {
+            return Err(SqlError::database_not_found(db_name));
+        }
+        Ok(())
+    }
+
+    pub fn rename_database(&self, old_name: &str, new_name: &str) -> Result<(), SqlError> {
+        if matches!(
+            old_name.to_ascii_lowercase().as_str(),
+            "master" | "tempdb" | "model" | "msdb"
+        ) {
+            return Err(SqlError::new(
+                15051,
+                16,
+                1,
+                format!("Cannot rename system database '{old_name}'."),
+            ));
+        }
+        if new_name.trim().is_empty() {
+            return Err(SqlError::syntax("Invalid new database name.", 1));
+        }
+        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
+        let master = self.open_raw_db("master", rt)?;
+        let exists_old: Option<String> = master
+            .query_row(
+                "SELECT name FROM __master_databases WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                params![old_name],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        let Some(canonical_old) = exists_old else {
+            return Err(SqlError::database_not_found(old_name));
+        };
+        let exists_new: Option<String> = master
+            .query_row(
+                "SELECT name FROM __master_databases WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                params![new_name],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        if exists_new.is_some() {
+            return Err(SqlError::new(
+                1801,
+                16,
+                3,
+                format!("Database '{new_name}' already exists."),
+            ));
+        }
+
+        let old_key = canonical_old.to_ascii_lowercase();
+        let new_key = new_name.to_ascii_lowercase();
+        self.write_coordinator.close_db(&canonical_old);
+        self.clear_query_store(&canonical_old);
+        self.db_catalog_caches.write().remove(&old_key);
+        self.db_schema_versions.write().remove(&old_key);
+        let _guard = self.catalog_lock.lock();
+        self.initialized_dbs.lock().remove(&old_key);
+
+        match &self.mode {
+            StorageMode::Memory { .. } => {
+                let mut anchors = self.mem_anchors.lock();
+                if let Some(conn) = anchors.remove(&old_key) {
+                    anchors.insert(new_key, conn);
+                }
+            }
+            StorageMode::Directory(dir) => {
+                let old_safe = sanitize_db_filename(&old_key);
+                let new_safe = sanitize_db_filename(&new_key);
+                for ext in ["db", "db-wal", "db-shm"] {
+                    let src = dir.join(format!("{old_safe}.{ext}"));
+                    let dst = dir.join(format!("{new_safe}.{ext}"));
+                    if src.exists() {
+                        let _ = fs::rename(&src, &dst);
+                    }
+                }
+            }
+        }
+
+        master
+            .execute(
+                "UPDATE __master_databases SET name = ?1 WHERE name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                params![new_name, canonical_old],
+            )
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        let dbs = self.list_databases_from(&master)?;
+        sync_databases_cache(&master, &dbs)?;
+        self.db_catalog_version.fetch_add(1, Ordering::Release);
+        self.bump_db_schema_version(new_name);
+        Ok(())
+    }
+
+    fn ensure_db_initialized(&self, canonical: &str, conn: &Connection) -> Result<(), SqlError> {
+        let key = canonical.to_ascii_lowercase();
+        let target_ver = self.db_catalog_version.load(Ordering::Acquire);
+        if self.initialized_dbs.lock().get(&key).copied() == Some(target_ver) {
+            return Ok(());
+        }
+        let _guard = self.catalog_lock.lock();
+        let target_ver = self.db_catalog_version.load(Ordering::Acquire);
+        let prev = self.initialized_dbs.lock().get(&key).copied();
+        if prev == Some(target_ver) {
+            return Ok(());
+        }
+        if prev.is_none() {
+            if matches!(self.mode, StorageMode::Directory(_)) {
+                conn.execute_batch("PRAGMA journal_mode = WAL;")
+                    .map_err(|e| SqlError::internal(e.to_string()))?;
+            }
+            initialize_db_catalog(conn)?;
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT s.name, q.name, q.current_value, q.increment_by, q.min_value, q.max_value, q.is_cycling, q.has_started FROM __sys_sequences q JOIN __sys_schemas s ON s.schema_id = q.schema_id",
+            ) && let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    SequenceState {
+                        current: r.get(2)?,
+                        increment: r.get(3)?,
+                        min_val: r.get::<_, Option<i64>>(4)?.unwrap_or(i64::MIN),
+                        max_val: r.get::<_, Option<i64>>(5)?.unwrap_or(i64::MAX),
+                        cycle: r.get::<_, i64>(6)? != 0,
+                        started: r.get::<_, i64>(7)? != 0,
+                    },
+                ))
+            }) {
+                let mut guard = self.sequences.lock();
+                for (sname, qname, st) in rows.flatten() {
+                    guard.insert(
+                        (
+                            key.clone(),
+                            sname.to_ascii_lowercase(),
+                            qname.to_ascii_lowercase(),
+                        ),
+                        st,
+                    );
+                }
+            }
+        }
+        let dbs = self.list_databases()?;
+        sync_databases_cache(conn, &dbs)?;
+        sync_server_principals_cache(conn, &self.server_principal_rows())?;
+        self.initialized_dbs.lock().insert(key, target_ver);
+        Ok(())
+    }
+
+    pub fn db_catalog_version(&self) -> u64 {
+        self.db_catalog_version.load(Ordering::Acquire)
+    }
+
+    pub fn sync_db_cache_if_stale(&self, canonical: &str, conn: &Connection) -> Result<u64, SqlError> {
+        let key = canonical.to_ascii_lowercase();
+        let target_ver = self.db_catalog_version.load(Ordering::Acquire);
+        if self.initialized_dbs.lock().get(&key).copied() == Some(target_ver) {
+            return Ok(target_ver);
+        }
+        let _guard = self.catalog_lock.lock();
+        let target_ver = self.db_catalog_version.load(Ordering::Acquire);
+        if self.initialized_dbs.lock().get(&key).copied() == Some(target_ver) {
+            return Ok(target_ver);
+        }
+        let dbs = self.list_databases()?;
+        sync_databases_cache(conn, &dbs)?;
+        sync_server_principals_cache(conn, &self.server_principal_rows())?;
+        self.initialized_dbs.lock().insert(key, target_ver);
+        Ok(target_ver)
+    }
+
+    pub fn sync_connection_db_cache(&self, conn: &Connection) -> Result<(), SqlError> {
+        let dbs = self.list_databases()?;
+        sync_databases_cache(conn, &dbs)?;
+        sync_server_principals_cache(conn, &self.server_principal_rows())
+    }
+
+    pub fn is_database_restoring(&self, db_name: &str) -> bool {
+        self.restoring_dbs
+            .read()
+            .contains(&db_name.to_ascii_lowercase())
+    }
+
+    pub fn set_database_restoring(&self, db_name: &str, restoring: bool) {
+        let key = db_name.to_ascii_lowercase();
+        let mut guard = self.restoring_dbs.write();
+        if restoring {
+            guard.insert(key);
+        } else {
+            guard.remove(&key);
+        }
+    }
+
+    pub fn open_database_connection(
+        &self,
+        db_name: &str,
+        runtime: Arc<RwLock<SessionRuntimeInfo>>,
+    ) -> Result<(String, Connection), SqlError> {
+        self.open_database_connection_inner(db_name, runtime, false)
+    }
+
+    pub fn open_database_connection_bypass_restoring(
+        &self,
+        db_name: &str,
+        runtime: Arc<RwLock<SessionRuntimeInfo>>,
+    ) -> Result<(String, Connection), SqlError> {
+        self.open_database_connection_inner(db_name, runtime, true)
+    }
+
+    fn open_database_connection_inner(
+        &self,
+        db_name: &str,
+        runtime: Arc<RwLock<SessionRuntimeInfo>>,
+        bypass_restoring: bool,
+    ) -> Result<(String, Connection), SqlError> {
+        let dbs = self.list_databases()?;
+        let (_, canonical, _, compat) = dbs
+            .into_iter()
+            .find(|(_, n, _, _)| n.eq_ignore_ascii_case(db_name))
+            .ok_or_else(|| SqlError::database_not_found(db_name))?;
+        if !bypass_restoring && self.is_database_restoring(&canonical) {
+            return Err(SqlError::new(
+                927,
+                14,
+                2,
+                format!("Database '{canonical}' cannot be opened. It is in the middle of a restore."),
+            ));
+        }
+        {
+            let mut rt_w = runtime.write();
+            rt_w.db_name = canonical.clone();
+            rt_w.server_version = self.sql_version();
+            rt_w.compat_level = compat;
+        }
+        let conn = self.open_raw_db(&canonical, runtime)?;
+        self.ensure_db_initialized(&canonical, &conn)?;
+        self.attach_existing_filegroups(&canonical, &conn)?;
+        let _ = self.sync_connection_servers_cache(&conn);
+        Ok((canonical, conn))
+    }
+
+    pub fn set_linked_server_client(&self, client: Option<Arc<dyn LinkedServerClient>>) {
+        *self.linked_server_client.write() = client;
+    }
+
+    pub fn linked_server_client(&self) -> Option<Arc<dyn LinkedServerClient>> {
+        self.linked_server_client.read().clone()
+    }
+
+    pub fn add_linked_server(
+        &self,
+        name: &str,
+        product: &str,
+        provider: &str,
+        data_source: &str,
+        catalog: Option<&str>,
+    ) -> Result<(), SqlError> {
+        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
+        let master = self.open_raw_db("master", rt)?;
+        master
+            .execute(
+                "INSERT OR REPLACE INTO __master_linked_servers (name, product, provider, data_source, catalog) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![name, product, provider, data_source, catalog],
+            )
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn set_linked_server_login(
+        &self,
+        server_name: &str,
+        rmt_user: Option<&str>,
+        rmt_password: Option<&str>,
+    ) -> Result<(), SqlError> {
+        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
+        let master = self.open_raw_db("master", rt)?;
+        let changed = master
+            .execute(
+                "UPDATE __master_linked_servers SET rmt_user = ?1, rmt_password = ?2 WHERE name = ?3 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                params![rmt_user, rmt_password, server_name],
+            )
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        if changed == 0 {
+            return Err(SqlError::new(
+                15015,
+                16,
+                1,
+                format!("The server '{server_name}' does not exist."),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn drop_linked_server(&self, server_name: &str) -> Result<(), SqlError> {
+        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
+        let master = self.open_raw_db("master", rt)?;
+        let changed = master
+            .execute(
+                "DELETE FROM __master_linked_servers WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                params![server_name],
+            )
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        if changed == 0 {
+            return Err(SqlError::new(
+                15015,
+                16,
+                1,
+                format!("The server '{server_name}' does not exist."),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn drop_linked_server_login(&self, server_name: &str) -> Result<(), SqlError> {
+        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
+        let master = self.open_raw_db("master", rt)?;
+        let changed = master
+            .execute(
+                "UPDATE __master_linked_servers SET rmt_user = NULL, rmt_password = NULL WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                params![server_name],
+            )
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        if changed == 0 {
+            return Err(SqlError::new(
+                15015,
+                16,
+                1,
+                format!("The server '{server_name}' does not exist."),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn set_linked_server_option(
+        &self,
+        server_name: &str,
+        opt_name: &str,
+        opt_value: bool,
+    ) -> Result<(), SqlError> {
+        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
+        let master = self.open_raw_db("master", rt)?;
+        let cur_json: Option<String> = master
+            .query_row(
+                "SELECT COALESCE(options_json, '{}') FROM __master_linked_servers WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1",
+                params![server_name],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        let Some(raw) = cur_json else {
+            return Err(SqlError::new(
+                15015,
+                16,
+                1,
+                format!("The server '{server_name}' does not exist."),
+            ));
+        };
+        let mut map: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&raw).unwrap_or_default();
+        map.insert(
+            opt_name.trim().to_ascii_lowercase(),
+            serde_json::Value::Bool(opt_value),
+        );
+        let next = serde_json::Value::Object(map).to_string();
+        master
+            .execute(
+                "UPDATE __master_linked_servers SET options_json = ?1 WHERE name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                params![next, server_name],
+            )
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn get_linked_server(&self, server_name: &str) -> Result<Option<LinkedServerConfig>, SqlError> {
+        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
+        let master = self.open_raw_db("master", rt)?;
+        master
+            .query_row(
+                "SELECT server_id, name, product, provider, data_source, catalog, rmt_user, rmt_password FROM __master_linked_servers WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1",
+                params![server_name],
+                |r| {
+                    Ok(LinkedServerConfig {
+                        server_id: r.get(0)?,
+                        name: r.get(1)?,
+                        product: r.get(2)?,
+                        provider: r.get(3)?,
+                        data_source: r.get(4)?,
+                        catalog: r.get(5)?,
+                        rmt_user: r.get(6)?,
+                        rmt_password: r.get(7)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| SqlError::internal(e.to_string()))
+    }
+
+    pub fn list_linked_servers(&self) -> Result<Vec<LinkedServerConfig>, SqlError> {
+        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
+        let master = self.open_raw_db("master", rt)?;
+        let mut st = master
+            .prepare("SELECT server_id, name, product, provider, data_source, catalog, rmt_user, rmt_password FROM __master_linked_servers ORDER BY server_id")
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        let mut rows = st.query([]).map_err(|e| SqlError::internal(e.to_string()))?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next().map_err(|e| SqlError::internal(e.to_string()))? {
+            out.push(LinkedServerConfig {
+                server_id: r.get(0).map_err(|e| SqlError::internal(e.to_string()))?,
+                name: r.get(1).map_err(|e| SqlError::internal(e.to_string()))?,
+                product: r.get(2).map_err(|e| SqlError::internal(e.to_string()))?,
+                provider: r.get(3).map_err(|e| SqlError::internal(e.to_string()))?,
+                data_source: r.get(4).map_err(|e| SqlError::internal(e.to_string()))?,
+                catalog: r.get(5).map_err(|e| SqlError::internal(e.to_string()))?,
+                rmt_user: r.get(6).map_err(|e| SqlError::internal(e.to_string()))?,
+                rmt_password: r.get(7).map_err(|e| SqlError::internal(e.to_string()))?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn sync_connection_servers_cache(&self, conn: &Connection) -> Result<(), SqlError> {
+        let mut rows = vec![(
+            0i64,
+            "pockettsql".to_string(),
+            "SQL Server".to_string(),
+            "SQLNCLI".to_string(),
+            "localhost".to_string(),
+            None,
+            false,
+        )];
+        let linked = self.list_linked_servers()?;
+        let login_rows: Vec<(i64, i64, bool, Option<String>)> = linked
+            .iter()
+            .map(|srv| (srv.server_id, 0i64, srv.rmt_user.is_none(), srv.rmt_user.clone()))
+            .collect();
+        for srv in linked {
+            rows.push((
+                srv.server_id,
+                srv.name,
+                srv.product,
+                srv.provider,
+                srv.data_source,
+                srv.catalog,
+                true,
+            ));
+        }
+        sync_servers_cache(conn, &rows)?;
+        sync_linked_logins_cache(conn, &login_rows)
+    }
+
+    pub fn shard_db_spec(&self, db_name: &str, filegroup: &str) -> Option<(String, PathBuf)> {
+        let StorageMode::Directory(dir) = &self.mode else {
+            return None;
+        };
+        let safe_db = sanitize_db_filename(&db_name.to_ascii_lowercase());
+        if filegroup.eq_ignore_ascii_case("PRIMARY") || filegroup.trim().is_empty() {
+            Some(("main".to_string(), dir.join(format!("{safe_db}.db"))))
+        } else {
+            let safe_fg = sanitize_db_filename(&filegroup.to_ascii_lowercase());
+            Some((
+                format!("fg_{safe_fg}"),
+                dir.join(format!("{safe_db}__fg_{safe_fg}.db")),
+            ))
+        }
+    }
+
+    pub fn ensure_filegroup_attached(
+        &self,
+        db_name: &str,
+        conn: &Connection,
+        filegroup: &str,
+    ) -> Result<Option<String>, SqlError> {
+        if filegroup.eq_ignore_ascii_case("PRIMARY") || filegroup.trim().is_empty() {
+            return Ok(None);
+        }
+        let Some((alias, path)) = self.shard_db_spec(db_name, filegroup) else {
+            return Ok(None);
+        };
+        let mut already = false;
+        if let Ok(mut st) = conn.prepare("PRAGMA database_list")
+            && let Ok(rows) = st.query_map([], |r| r.get::<_, String>(1))
+        {
+            for n in rows.flatten() {
+                if n.eq_ignore_ascii_case(&alias) {
+                    already = true;
+                    break;
+                }
+            }
+        }
+        if !already {
+            let main_encrypted = self.is_user_db_marked_tde(db_name).unwrap_or(false);
+            if main_encrypted
+                && let Some(mk) = self.tde_master_key()
+            {
+                let aes_key = crate::tde::derive_key_256(&mk);
+                crate::aes_vfs::ensure_aes_vfs_registered();
+                crate::aes_vfs::register_encrypted_db_path(&path, aes_key);
+                if let Ok(shard_conn) = Connection::open_with_flags_and_vfs(
+                    &path,
+                    OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
+                    crate::aes_vfs::AES_VFS_NAME,
+                ) {
+                    let _ = shard_conn.execute_batch("PRAGMA journal_mode = WAL;");
+                }
+            } else if let Ok(shard_conn) = Connection::open(&path) {
+                let _ = shard_conn.execute_batch("PRAGMA journal_mode = WAL;");
+            }
+            let escaped = path.to_string_lossy().replace('\'', "''");
+            let alias_esc = alias.replace('"', "\"\"");
+            conn.execute_batch(&format!("ATTACH DATABASE '{escaped}' AS \"{alias_esc}\""))
+                .map_err(|e| SqlError::internal(format!("Failed to attach filegroup '{filegroup}': {e}")))?;
+        }
+        Ok(Some(alias))
+    }
+
+    fn attach_existing_filegroups(&self, db_name: &str, conn: &Connection) -> Result<(), SqlError> {
+        if !matches!(self.mode, StorageMode::Directory(_)) {
+            return Ok(());
+        }
+        let mut stmt = conn
+            .prepare("SELECT DISTINCT filegroup FROM __sys_tables WHERE LOWER(filegroup) != 'primary'")
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        let fgs: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| SqlError::internal(e.to_string()))?
+            .flatten()
+            .collect();
+        drop(stmt);
+        for fg in fgs {
+            self.ensure_filegroup_attached(db_name, conn, &fg)?;
+        }
+        Ok(())
+    }
+
+    pub fn db_attach_spec(&self, db_name: &str) -> Result<(String, String), SqlError> {
+        let canonical = self
+            .resolve_database_name(db_name)?
+            .ok_or_else(|| SqlError::database_not_found(db_name))?;
+        let key = canonical.to_ascii_lowercase();
+        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(canonical.clone(), "sa")));
+        let conn = self.open_raw_db(&canonical, rt)?;
+        self.ensure_db_initialized(&canonical, &conn)?;
+        drop(conn);
+        let dsn = match &self.mode {
+            StorageMode::Memory { instance_tag } => memory_db_uri(instance_tag, &key),
+            StorageMode::Directory(dir) => {
+                let safe = sanitize_db_filename(&key);
+                dir.join(format!("{safe}.db")).to_string_lossy().into_owned()
+            }
+        };
+        Ok((canonical, dsn))
+    }
+
+    pub fn parallel_read_db_path(&self, db_name: &str) -> Option<PathBuf> {
+        let StorageMode::Directory(dir) = &self.mode else {
+            return None;
+        };
+        let key = db_name.to_ascii_lowercase();
+        let safe = sanitize_db_filename(&key);
+        let path = dir.join(format!("{safe}.db"));
+        if crate::aes_vfs::is_registered_encrypted_path(&path) || !path.exists() {
+            return None;
+        }
+        Some(path)
+    }
+
+
+}

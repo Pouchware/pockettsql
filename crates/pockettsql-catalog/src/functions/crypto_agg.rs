@@ -1,0 +1,815 @@
+use super::string_convert::compute_soundex;
+use super::*;
+
+pub(super) fn compute_md5(data: &[u8]) -> [u8; 16] {
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+        5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+        4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    const K: [u32; 64] = [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+        0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+        0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+        0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+        0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+        0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+        0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+    ];
+    let mut msg = data.to_vec();
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_le_bytes());
+    let (mut a0, mut b0, mut c0, mut d0) = (0x67452301u32, 0xefcdab89u32, 0x98badcfeu32, 0x10325476u32);
+    for chunk in msg.chunks_exact(64) {
+        let mut m = [0u32; 16];
+        for (i, w) in m.iter_mut().enumerate() {
+            *w = u32::from_le_bytes([chunk[4 * i], chunk[4 * i + 1], chunk[4 * i + 2], chunk[4 * i + 3]]);
+        }
+        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        for i in 0..64 {
+            let (f, g) = match i {
+                0..=15 => ((b & c) | ((!b) & d), i),
+                16..=31 => ((d & b) | ((!d) & c), (5 * i + 1) % 16),
+                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | (!d)), (7 * i) % 16),
+            };
+            let temp = d;
+            d = c;
+            c = b;
+            let sum = a.wrapping_add(f).wrapping_add(K[i]).wrapping_add(m[g]);
+            b = b.wrapping_add(sum.rotate_left(S[i]));
+            a = temp;
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+    let mut out = [0u8; 16];
+    out[0..4].copy_from_slice(&a0.to_le_bytes());
+    out[4..8].copy_from_slice(&b0.to_le_bytes());
+    out[8..12].copy_from_slice(&c0.to_le_bytes());
+    out[12..16].copy_from_slice(&d0.to_le_bytes());
+    out
+}
+
+pub(super) fn compute_sha1(data: &[u8]) -> [u8; 20] {
+    let mut msg = data.to_vec();
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    let mut h = [0x67452301u32, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0];
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([chunk[4 * i], chunk[4 * i + 1], chunk[4 * i + 2], chunk[4 * i + 3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = h;
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5a827999),
+                20..=39 => (b ^ c ^ d, 0x6ed9eba1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1bbcdc),
+                _ => (b ^ c ^ d, 0xca62c1d6),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+    let mut out = [0u8; 20];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+pub(super) fn gzip_compress_stored(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() + 24);
+    // RFC 1952 header: ID1, ID2, CM=8 (DEFLATE), FLG=0, MTIME=0, XFL=0, OS=11 (NTFS)
+    out.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0x0b]);
+    if data.is_empty() {
+        out.extend_from_slice(&[0x01, 0x00, 0x00, 0xff, 0xff]);
+    } else {
+        let chunks: Vec<&[u8]> = data.chunks(65535).collect();
+        for (idx, chunk) in chunks.iter().enumerate() {
+            let is_last = idx + 1 == chunks.len();
+            let len = chunk.len() as u16;
+            let nlen = !len;
+            out.push(if is_last { 0x01 } else { 0x00 });
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&nlen.to_le_bytes());
+            out.extend_from_slice(chunk);
+        }
+    }
+    out.extend_from_slice(&crc32_ieee(data).to_le_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out
+}
+
+struct BitReader<'a> {
+    data: &'a [u8],
+    byte_pos: usize,
+    bit_pos: u8,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(data: &'a [u8], byte_pos: usize) -> Self {
+        Self {
+            data,
+            byte_pos,
+            bit_pos: 0,
+        }
+    }
+
+    fn read_bit(&mut self) -> Result<u32, String> {
+        if self.byte_pos >= self.data.len() {
+            return Err("Unexpected EOF in deflate stream".into());
+        }
+        let bit = ((self.data[self.byte_pos] >> self.bit_pos) & 1) as u32;
+        self.bit_pos += 1;
+        if self.bit_pos == 8 {
+            self.bit_pos = 0;
+            self.byte_pos += 1;
+        }
+        Ok(bit)
+    }
+
+    fn read_bits(&mut self, count: u8) -> Result<u32, String> {
+        let mut val = 0u32;
+        for i in 0..count {
+            val |= self.read_bit()? << i;
+        }
+        Ok(val)
+    }
+
+    fn align_byte(&mut self) {
+        if self.bit_pos > 0 {
+            self.bit_pos = 0;
+            self.byte_pos += 1;
+        }
+    }
+
+    fn read_u16_aligned(&mut self) -> Result<u16, String> {
+        if self.byte_pos + 2 > self.data.len() {
+            return Err("Unexpected EOF reading stored block header".into());
+        }
+        let v = u16::from_le_bytes([self.data[self.byte_pos], self.data[self.byte_pos + 1]]);
+        self.byte_pos += 2;
+        Ok(v)
+    }
+}
+
+struct HuffTree {
+    counts: [u16; 16],
+    symbols: Vec<u16>,
+}
+
+impl HuffTree {
+    fn from_lengths(lengths: &[u8]) -> Self {
+        let mut counts = [0u16; 16];
+        for &l in lengths {
+            if l > 0 && (l as usize) < 16 {
+                counts[l as usize] += 1;
+            }
+        }
+        let mut offs = [0u16; 16];
+        let mut sum = 0u16;
+        for bits in 1..16 {
+            offs[bits] = sum;
+            sum += counts[bits];
+        }
+        let mut symbols = vec![0u16; sum as usize];
+        for (sym, &len) in lengths.iter().enumerate() {
+            if len > 0 && (len as usize) < 16 {
+                let idx = offs[len as usize] as usize;
+                offs[len as usize] += 1;
+                symbols[idx] = sym as u16;
+            }
+        }
+        Self { counts, symbols }
+    }
+
+    fn decode(&self, br: &mut BitReader<'_>) -> Result<u16, String> {
+        let mut code = 0i32;
+        let mut first = 0i32;
+        let mut index = 0i32;
+        for len in 1..16 {
+            code |= br.read_bit()? as i32;
+            let count = self.counts[len] as i32;
+            if code - count < first {
+                return Ok(self.symbols[(index + (code - first)) as usize]);
+            }
+            index += count;
+            first += count;
+            first <<= 1;
+            code <<= 1;
+        }
+        Err("Invalid Huffman code in deflate stream".into())
+    }
+}
+
+fn inflate_deflate(data: &[u8], start_pos: usize) -> Result<Vec<u8>, String> {
+    const LEN_BASE: [u16; 29] = [
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
+        131, 163, 195, 227, 258,
+    ];
+    const LEN_EXTRA: [u8; 29] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+    ];
+    const DIST_BASE: [u16; 30] = [
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+        2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+    ];
+    const DIST_EXTRA: [u8; 30] = [
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
+        13, 13,
+    ];
+    const CL_ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+
+    let mut br = BitReader::new(data, start_pos);
+    let mut out = Vec::new();
+    loop {
+        let bfinal = br.read_bit()?;
+        let btype = br.read_bits(2)?;
+        if btype == 0 {
+            br.align_byte();
+            let len = br.read_u16_aligned()? as usize;
+            let _nlen = br.read_u16_aligned()?;
+            if br.byte_pos + len > data.len() {
+                return Err("Truncated stored deflate block".into());
+            }
+            out.extend_from_slice(&data[br.byte_pos..br.byte_pos + len]);
+            br.byte_pos += len;
+        } else if btype == 1 || btype == 2 {
+            let (lit_tree, dist_tree) = if btype == 1 {
+                let mut ll = [0u8; 288];
+                ll[0..=143].fill(8);
+                ll[144..=255].fill(9);
+                ll[256..=279].fill(7);
+                ll[280..=287].fill(8);
+                let dl = [5u8; 32];
+                (HuffTree::from_lengths(&ll), HuffTree::from_lengths(&dl))
+            } else {
+                let hlit = br.read_bits(5)? as usize + 257;
+                let hdist = br.read_bits(5)? as usize + 1;
+                let hclen = br.read_bits(4)? as usize + 4;
+                let mut cl_lens = [0u8; 19];
+                for i in 0..hclen {
+                    cl_lens[CL_ORDER[i]] = br.read_bits(3)? as u8;
+                }
+                let cl_tree = HuffTree::from_lengths(&cl_lens);
+                let total = hlit + hdist;
+                let mut all_lens = Vec::with_capacity(total);
+                while all_lens.len() < total {
+                    let sym = cl_tree.decode(&mut br)?;
+                    match sym {
+                        0..=15 => all_lens.push(sym as u8),
+                        16 => {
+                            let rep = br.read_bits(2)? as usize + 3;
+                            let prev = *all_lens.last().unwrap_or(&0);
+                            all_lens.resize(all_lens.len() + rep, prev);
+                        }
+                        17 => {
+                            let rep = br.read_bits(3)? as usize + 3;
+                            all_lens.resize(all_lens.len() + rep, 0);
+                        }
+                        18 => {
+                            let rep = br.read_bits(7)? as usize + 11;
+                            all_lens.resize(all_lens.len() + rep, 0);
+                        }
+                        _ => return Err("Invalid code length symbol".into()),
+                    }
+                }
+                (
+                    HuffTree::from_lengths(&all_lens[..hlit]),
+                    HuffTree::from_lengths(&all_lens[hlit..hlit + hdist]),
+                )
+            };
+            loop {
+                let sym = lit_tree.decode(&mut br)?;
+                match sym {
+                    0..=255 => out.push(sym as u8),
+                    256 => break,
+                    257..=285 => {
+                        let idx = (sym - 257) as usize;
+                        let length = LEN_BASE[idx] as usize + br.read_bits(LEN_EXTRA[idx])? as usize;
+                        let d_sym = dist_tree.decode(&mut br)? as usize;
+                        if d_sym >= 30 {
+                            return Err("Invalid distance symbol".into());
+                        }
+                        let dist = DIST_BASE[d_sym] as usize + br.read_bits(DIST_EXTRA[d_sym])? as usize;
+                        if dist == 0 || dist > out.len() {
+                            return Err("Invalid back-reference distance".into());
+                        }
+                        for _ in 0..length {
+                            let b = out[out.len() - dist];
+                            out.push(b);
+                        }
+                    }
+                    _ => return Err("Invalid literal/length symbol".into()),
+                }
+            }
+        } else {
+            return Err("Invalid deflate block type".into());
+        }
+        if bfinal != 0 {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+pub(super) fn gzip_decompress(data: &[u8]) -> Result<Vec<u8>, String> {
+    if data.len() < 18 || data[0] != 0x1f || data[1] != 0x8b || data[2] != 0x08 {
+        return Err("Invalid gzip header".into());
+    }
+    let flg = data[3];
+    let mut pos = 10usize;
+    if flg & 0x04 != 0 {
+        if pos + 2 > data.len() {
+            return Err("Truncated FEXTRA".into());
+        }
+        let xlen = u16::from_le_bytes([data[pos], data[pos + 1]]) as usize;
+        pos += 2 + xlen;
+    }
+    if flg & 0x08 != 0 {
+        while pos < data.len() && data[pos] != 0 {
+            pos += 1;
+        }
+        pos += 1;
+    }
+    if flg & 0x10 != 0 {
+        while pos < data.len() && data[pos] != 0 {
+            pos += 1;
+        }
+        pos += 1;
+    }
+    if flg & 0x02 != 0 {
+        pos += 2;
+    }
+    if pos >= data.len() {
+        return Err("Truncated gzip header".into());
+    }
+    inflate_deflate(data, pos)
+}
+
+struct VarianceState {
+    count: u64,
+    mean: f64,
+    m2: f64,
+}
+
+impl Default for VarianceState {
+    fn default() -> Self {
+        Self {
+            count: 0,
+            mean: 0.0,
+            m2: 0.0,
+        }
+    }
+}
+
+struct VarianceAgg {
+    population: bool,
+    stddev: bool,
+}
+
+impl Aggregate<VarianceState, Option<f64>> for VarianceAgg {
+    fn init(&self, _ctx: &mut FnContext<'_>) -> rusqlite::Result<VarianceState> {
+        Ok(VarianceState::default())
+    }
+
+    fn step(&self, ctx: &mut FnContext<'_>, acc: &mut VarianceState) -> rusqlite::Result<()> {
+        let raw = ctx.get_raw(0);
+        if matches!(raw, ValueRef::Null) {
+            return Ok(());
+        }
+        let x = match raw {
+            ValueRef::Integer(i) => i as f64,
+            ValueRef::Real(f) => f,
+            ValueRef::Text(t) => std::str::from_utf8(t)
+                .unwrap_or("")
+                .trim()
+                .parse::<f64>()
+                .unwrap_or(0.0),
+            _ => return Ok(()),
+        };
+        acc.count += 1;
+        let delta = x - acc.mean;
+        acc.mean += delta / (acc.count as f64);
+        let delta2 = x - acc.mean;
+        acc.m2 += delta * delta2;
+        Ok(())
+    }
+
+    fn finalize(&self, _ctx: &mut FnContext<'_>, acc: Option<VarianceState>) -> rusqlite::Result<Option<f64>> {
+        let Some(st) = acc else {
+            return Ok(None);
+        };
+        if st.count == 0 || (!self.population && st.count < 2) {
+            return Ok(None);
+        }
+        let denom = if self.population {
+            st.count as f64
+        } else {
+            (st.count - 1) as f64
+        };
+        let var = st.m2 / denom;
+        Ok(Some(if self.stddev { var.sqrt() } else { var }))
+    }
+}
+
+struct IgnoreNullsWindow {
+    take_first: bool,
+}
+
+impl Aggregate<VecDeque<Value>, Value> for IgnoreNullsWindow {
+    fn init(&self, _ctx: &mut FnContext<'_>) -> rusqlite::Result<VecDeque<Value>> {
+        Ok(VecDeque::new())
+    }
+
+    fn step(&self, ctx: &mut FnContext<'_>, acc: &mut VecDeque<Value>) -> rusqlite::Result<()> {
+        acc.push_back(value_ref_to_owned(ctx.get_raw(0)));
+        Ok(())
+    }
+
+    fn finalize(&self, _ctx: &mut FnContext<'_>, acc: Option<VecDeque<Value>>) -> rusqlite::Result<Value> {
+        let Some(q) = acc else {
+            return Ok(Value::Null);
+        };
+        if self.take_first {
+            Ok(q.into_iter().find(|v| !matches!(v, Value::Null)).unwrap_or(Value::Null))
+        } else {
+            Ok(q.into_iter().rfind(|v| !matches!(v, Value::Null)).unwrap_or(Value::Null))
+        }
+    }
+}
+
+impl WindowAggregate<VecDeque<Value>, Value> for IgnoreNullsWindow {
+    fn value(&self, acc: Option<&mut VecDeque<Value>>) -> rusqlite::Result<Value> {
+        let Some(q) = acc else {
+            return Ok(Value::Null);
+        };
+        if self.take_first {
+            Ok(q.iter().find(|v| !matches!(v, Value::Null)).cloned().unwrap_or(Value::Null))
+        } else {
+            Ok(q.iter().rfind(|v| !matches!(v, Value::Null)).cloned().unwrap_or(Value::Null))
+        }
+    }
+
+    fn inverse(&self, _ctx: &mut FnContext<'_>, acc: &mut VecDeque<Value>) -> rusqlite::Result<()> {
+        acc.pop_front();
+        Ok(())
+    }
+}
+
+fn value_as_f64(raw: ValueRef<'_>) -> Option<f64> {
+    match raw {
+        ValueRef::Null => None,
+        ValueRef::Integer(i) => Some(i as f64),
+        ValueRef::Real(f) => Some(f),
+        ValueRef::Text(t) => std::str::from_utf8(t).ok()?.trim().parse::<f64>().ok(),
+        _ => None,
+    }
+}
+
+fn value_as_i64(raw: ValueRef<'_>) -> Option<i64> {
+    match raw {
+        ValueRef::Null => None,
+        ValueRef::Integer(i) => Some(i),
+        ValueRef::Real(f) => Some(f as i64),
+        ValueRef::Text(t) => std::str::from_utf8(t).ok()?.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+pub(super) fn register_batch3_udfs(conn: &Connection) -> rusqlite::Result<()> {
+    let det = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
+
+    conn.create_scalar_function("tsql_str", -1, det, |ctx| {
+        if ctx.is_empty() || matches!(ctx.get_raw(0), ValueRef::Null) {
+            return Ok(Value::Null);
+        }
+        let Some(num) = value_as_f64(ctx.get_raw(0)) else {
+            return Ok(Value::Null);
+        };
+        let len = if ctx.len() >= 2 {
+            value_as_i64(ctx.get_raw(1)).unwrap_or(10).max(0) as usize
+        } else {
+            10
+        };
+        let dec = if ctx.len() >= 3 {
+            value_as_i64(ctx.get_raw(2)).unwrap_or(0).clamp(0, 16) as usize
+        } else {
+            0
+        };
+        if len == 0 {
+            return Ok(Value::Null);
+        }
+        let formatted = format!("{num:.dec$}");
+        if formatted.len() > len {
+            let int_part = formatted.split('.').next().unwrap_or("");
+            if int_part.len() > len {
+                return Ok(Value::Text("*".repeat(len)));
+            }
+            let avail_dec = len.saturating_sub(int_part.len() + 1);
+            let s2 = if avail_dec > 0 && formatted.contains('.') {
+                format!("{num:.avail_dec$}")
+            } else {
+                int_part.to_string()
+            };
+            return Ok(Value::Text(format!("{s2:>len$}")));
+        }
+        Ok(Value::Text(format!("{formatted:>len$}")))
+    })?;
+
+    conn.create_scalar_function("tsql_difference", 2, det, |ctx| {
+        if matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
+            return Ok(Value::Null);
+        }
+        let s1 = compute_soundex(&value_ref_to_string(ctx.get_raw(0)));
+        let s2 = compute_soundex(&value_ref_to_string(ctx.get_raw(1)));
+        let matches = s1.bytes().zip(s2.bytes()).filter(|(a, b)| a == b).count() as i64;
+        Ok(Value::Integer(matches))
+    })?;
+
+    conn.create_scalar_function("tsql_hashbytes", -1, det, |ctx| {
+        if ctx.len() < 2 || matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
+            return Ok(Value::Null);
+        }
+        let algo = value_ref_to_string(ctx.get_raw(0)).trim().to_ascii_uppercase();
+        let is_uni = ctx.len() >= 3 && ctx.get::<i64>(2).unwrap_or(0) != 0;
+        let bytes: Vec<u8> = match ctx.get_raw(1) {
+            ValueRef::Blob(b) => b.to_vec(),
+            other => {
+                let s = value_ref_to_string(other);
+                if is_uni {
+                    s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect()
+                } else {
+                    s.into_bytes()
+                }
+            }
+        };
+        let digest: Vec<u8> = match algo.as_str() {
+            "SHA2_256" => Sha256::digest(&bytes).to_vec(),
+            "SHA2_512" => Sha512::digest(&bytes).to_vec(),
+            "SHA1" | "SHA" => compute_sha1(&bytes).to_vec(),
+            "MD5" => compute_md5(&bytes).to_vec(),
+            other => {
+                return Err(tsql_udf_err(
+                    8116,
+                    16,
+                    1,
+                    format!("Argument data type varchar is invalid for argument 1 of hashbytes function ('{other}')."),
+                ));
+            }
+        };
+        Ok(Value::Blob(digest))
+    })?;
+
+    conn.create_scalar_function("tsql_compress", -1, det, |ctx| {
+        if ctx.is_empty() || matches!(ctx.get_raw(0), ValueRef::Null) {
+            return Ok(Value::Null);
+        }
+        let is_uni = ctx.len() >= 2 && ctx.get::<i64>(1).unwrap_or(0) != 0;
+        let bytes: Vec<u8> = match ctx.get_raw(0) {
+            ValueRef::Blob(b) => b.to_vec(),
+            other => {
+                let s = value_ref_to_string(other);
+                if is_uni {
+                    s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect()
+                } else {
+                    s.into_bytes()
+                }
+            }
+        };
+        Ok(Value::Blob(gzip_compress_stored(&bytes)))
+    })?;
+
+    conn.create_scalar_function("tsql_decompress", 1, det, |ctx| {
+        let raw = ctx.get_raw(0);
+        if matches!(raw, ValueRef::Null) {
+            return Ok(Value::Null);
+        }
+        let ValueRef::Blob(b) = raw else {
+            return Err(tsql_udf_err(529, 16, 2, "Explicit conversion from data type varchar to varbinary(max) is not allowed."));
+        };
+        let out = gzip_decompress(b).map_err(|e| tsql_udf_err(532, 16, 1, e))?;
+        Ok(Value::Blob(out))
+    })?;
+
+    conn.create_aggregate_function("tsql_varp", 1, det, VarianceAgg { population: true, stddev: false })?;
+    conn.create_aggregate_function("tsql_var", 1, det, VarianceAgg { population: false, stddev: false })?;
+    conn.create_aggregate_function("tsql_stdevp", 1, det, VarianceAgg { population: true, stddev: true })?;
+    conn.create_aggregate_function("tsql_stdev", 1, det, VarianceAgg { population: false, stddev: true })?;
+
+    conn.create_window_function("tsql_first_non_null", 1, det, IgnoreNullsWindow { take_first: true })?;
+    conn.create_window_function("tsql_last_non_null", 1, det, IgnoreNullsWindow { take_first: false })?;
+
+    conn.create_scalar_function("tsql_pi", 0, det, |_ctx| Ok(Value::Real(std::f64::consts::PI)))?;
+    conn.create_scalar_function("tsql_sin", 1, det, |ctx| Ok(value_as_f64(ctx.get_raw(0)).map(|x| Value::Real(x.sin())).unwrap_or(Value::Null)))?;
+    conn.create_scalar_function("tsql_cos", 1, det, |ctx| Ok(value_as_f64(ctx.get_raw(0)).map(|x| Value::Real(x.cos())).unwrap_or(Value::Null)))?;
+    conn.create_scalar_function("tsql_tan", 1, det, |ctx| Ok(value_as_f64(ctx.get_raw(0)).map(|x| Value::Real(x.tan())).unwrap_or(Value::Null)))?;
+    conn.create_scalar_function("tsql_cot", 1, det, |ctx| Ok(value_as_f64(ctx.get_raw(0)).map(|x| Value::Real(1.0 / x.tan())).unwrap_or(Value::Null)))?;
+    conn.create_scalar_function("tsql_acos", 1, det, |ctx| Ok(value_as_f64(ctx.get_raw(0)).map(|x| Value::Real(x.acos())).unwrap_or(Value::Null)))?;
+    conn.create_scalar_function("tsql_asin", 1, det, |ctx| Ok(value_as_f64(ctx.get_raw(0)).map(|x| Value::Real(x.asin())).unwrap_or(Value::Null)))?;
+    conn.create_scalar_function("tsql_atan", 1, det, |ctx| Ok(value_as_f64(ctx.get_raw(0)).map(|x| Value::Real(x.atan())).unwrap_or(Value::Null)))?;
+    conn.create_scalar_function("tsql_atn2", 2, det, |ctx| {
+        match (value_as_f64(ctx.get_raw(0)), value_as_f64(ctx.get_raw(1))) {
+            (Some(y), Some(x)) => Ok(Value::Real(y.atan2(x))),
+            _ => Ok(Value::Null),
+        }
+    })?;
+    conn.create_scalar_function("tsql_degrees", 1, det, |ctx| {
+        Ok(value_as_f64(ctx.get_raw(0)).map(|x| Value::Real(x.to_degrees())).unwrap_or(Value::Null))
+    })?;
+    conn.create_scalar_function("tsql_radians", 1, det, |ctx| {
+        Ok(value_as_f64(ctx.get_raw(0)).map(|x| Value::Real(x.to_radians())).unwrap_or(Value::Null))
+    })?;
+
+    conn.create_scalar_function("tsql_left_shift", 2, det, |ctx| {
+        match (value_as_i64(ctx.get_raw(0)), value_as_i64(ctx.get_raw(1))) {
+            (Some(v), Some(n)) => Ok(Value::Integer(if n < 0 { v.wrapping_shr((-n) as u32) } else { v.wrapping_shl(n as u32) })),
+            _ => Ok(Value::Null),
+        }
+    })?;
+    conn.create_scalar_function("tsql_right_shift", 2, det, |ctx| {
+        match (value_as_i64(ctx.get_raw(0)), value_as_i64(ctx.get_raw(1))) {
+            (Some(v), Some(n)) => Ok(Value::Integer(if n < 0 { v.wrapping_shl((-n) as u32) } else { v.wrapping_shr(n as u32) })),
+            _ => Ok(Value::Null),
+        }
+    })?;
+    conn.create_scalar_function("tsql_get_bit", 2, det, |ctx| {
+        match (value_as_i64(ctx.get_raw(0)), value_as_i64(ctx.get_raw(1))) {
+            (Some(v), Some(off)) if (0..64).contains(&off) => Ok(Value::Integer((v >> off) & 1)),
+            _ => Ok(Value::Null),
+        }
+    })?;
+    conn.create_scalar_function("tsql_set_bit", -1, det, |ctx| {
+        if ctx.len() < 2 {
+            return Ok(Value::Null);
+        }
+        let Some(v) = value_as_i64(ctx.get_raw(0)) else {
+            return Ok(Value::Null);
+        };
+        let Some(off) = value_as_i64(ctx.get_raw(1)) else {
+            return Ok(Value::Null);
+        };
+        if !(0..64).contains(&off) {
+            return Ok(Value::Null);
+        }
+        let bit_val = if ctx.len() >= 3 {
+            value_as_i64(ctx.get_raw(2)).unwrap_or(1)
+        } else {
+            1
+        };
+        let res = if bit_val != 0 { v | (1i64 << off) } else { v & !(1i64 << off) };
+        Ok(Value::Integer(res))
+    })?;
+    conn.create_scalar_function("tsql_bit_count", 1, det, |ctx| {
+        Ok(value_as_i64(ctx.get_raw(0)).map(|v| Value::Integer(v.count_ones() as i64)).unwrap_or(Value::Null))
+    })?;
+    conn.create_scalar_function("tsql_pad_char", 2, det, |ctx| {
+        let raw = ctx.get_raw(0);
+        if matches!(raw, ValueRef::Null) {
+            return Ok(Value::Null);
+        }
+        let target_len = value_as_i64(ctx.get_raw(1)).unwrap_or(0).max(0) as usize;
+        let mut s = value_ref_to_string(raw);
+        let cur = s.chars().count();
+        if cur < target_len {
+            s.extend(std::iter::repeat_n(' ', target_len - cur));
+        }
+        Ok(Value::Text(s))
+    })?;
+    conn.create_scalar_function("tsql_top_limit", 1, det, |ctx| {
+        match ctx.get_raw(0) {
+            ValueRef::Null => Err(tsql_udf_err(
+                1060,
+                15,
+                1,
+                "A TOP or FETCH clause contains an invalid value.",
+            )),
+            ValueRef::Integer(n) => {
+                if n < 0 {
+                    Err(tsql_udf_err(
+                        1060,
+                        15,
+                        1,
+                        "A TOP or FETCH clause can not contain a negative number.",
+                    ))
+                } else {
+                    Ok(Value::Integer(n))
+                }
+            }
+            ValueRef::Real(f) => {
+                if !f.is_finite() || f < 0.0 || f.fract() != 0.0 || f > (i64::MAX as f64) {
+                    Err(tsql_udf_err(
+                        1060,
+                        15,
+                        1,
+                        "The number of rows provided for a TOP or FETCH clause must be an integer.",
+                    ))
+                } else {
+                    Ok(Value::Integer(f as i64))
+                }
+            }
+            ValueRef::Text(b) => {
+                let s = std::str::from_utf8(b).unwrap_or("").trim();
+                match s.parse::<i64>() {
+                    Ok(n) if n >= 0 => Ok(Value::Integer(n)),
+                    _ => Err(tsql_udf_err(
+                        1060,
+                        15,
+                        1,
+                        "The number of rows provided for a TOP or FETCH clause must be an integer.",
+                    )),
+                }
+            }
+            ValueRef::Blob(_) => Err(tsql_udf_err(
+                1060,
+                15,
+                1,
+                "The number of rows provided for a TOP or FETCH clause must be an integer.",
+            )),
+        }
+    })?;
+    conn.create_scalar_function("tsql_err_512", 0, det, |_ctx| {
+        Err::<Value, _>(tsql_udf_err(
+            512,
+            16,
+            1,
+            "Subquery returned more than 1 value. This is not permitted when the subquery follows =, !=, <, <= , >, >= or when the subquery is used as an expression.",
+        ))
+    })?;
+    conn.create_scalar_function("tsql_bin_cmp", 2, det, |ctx| {
+        let a = ctx.get_raw(0);
+        let b = ctx.get_raw(1);
+        if matches!(a, ValueRef::Null) || matches!(b, ValueRef::Null) {
+            return Ok(Value::Null);
+        }
+        let ab: &[u8] = match a {
+            ValueRef::Blob(bytes) => bytes,
+            ValueRef::Text(bytes) => bytes,
+            _ => return Ok(Value::Integer(0)),
+        };
+        let bb: &[u8] = match b {
+            ValueRef::Blob(bytes) => bytes,
+            ValueRef::Text(bytes) => bytes,
+            _ => return Ok(Value::Integer(0)),
+        };
+        fn trim_zero(s: &[u8]) -> &[u8] {
+            let mut end = s.len();
+            while end > 0 && s[end - 1] == 0 {
+                end -= 1;
+            }
+            &s[..end]
+        }
+        let ord = trim_zero(ab).cmp(trim_zero(bb));
+        Ok(Value::Integer(match ord {
+            std::cmp::Ordering::Less => -1,
+            std::cmp::Ordering::Equal => 0,
+            std::cmp::Ordering::Greater => 1,
+        }))
+    })?;
+
+    Ok(())
+}

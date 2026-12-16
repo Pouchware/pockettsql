@@ -1,0 +1,409 @@
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+
+use aes_gcm::{
+    Aes256Gcm, Nonce,
+    aead::{Aead, KeyInit, Payload},
+};
+use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, Timelike, Utc};
+use pockettsql_types::{
+    SqlDecimal, SqlServerVersion, SqlType, SqlValue, compare_bin2, compare_ci_ai, compare_ci_as,
+    compare_cs_as, compare_turkish_ci_as, compare_turkish_cs_as, format_guid_upper, parse_guid_str,
+    trim_trailing_spaces,
+};
+use parking_lot::RwLock;
+use rusqlite::Connection;
+use rusqlite::functions::{Aggregate, Context as FnContext, FunctionFlags, WindowAggregate};
+use rusqlite::types::{Type, Value, ValueRef};
+use sha2::{Digest, Sha256, Sha512};
+use uuid::Uuid;
+
+
+mod crypto_agg;
+mod datetime;
+mod json_vector;
+mod string_convert;
+mod system;
+
+pub use datetime::{parse_datetime_any, parse_datetime_with_dateformat, round_smalldatetime, round_sql_datetime};
+
+#[derive(Debug, Clone)]
+pub struct SessionRuntimeInfo {
+    pub db_name: String,
+    pub login_name: String,
+    pub spid: u64,
+    pub session_context: HashMap<String, String>,
+    pub server_version: SqlServerVersion,
+    pub compat_level: i32,
+    pub datefirst: i32,
+    pub dateformat: String,
+    pub arithabort: bool,
+    pub arithignore: bool,
+    pub ansi_warnings: bool,
+    pub context_info: Option<Vec<u8>>,
+    pub last_catch_procedure: Option<String>,
+    pub trigger_nestlevel: i32,
+    pub trigger_stack: Vec<(i64, bool)>,
+    pub trigger_updated_cols: Vec<(Vec<u8>, Vec<String>)>,
+    pub host_id: String,
+    pub proc_id: i64,
+    pub cursor_rows: i64,
+    pub textsize: i64,
+    pub numeric_roundabort: bool,
+    pub cursor_status: HashMap<(String, String), i32>,
+    pub client_net_address: String,
+    pub local_net_address: String,
+    pub local_tcp_port: i32,
+    pub current_tx_id: i64,
+    pub ansi_nulls: bool,
+    pub ansi_padding: bool,
+    pub concat_null_yields_null: bool,
+    pub quoted_identifier: bool,
+    pub principals: Arc<RwLock<ServerPrincipalsSnapshot>>,
+    pub app_locks: Option<Arc<crate::AppLockRegistry>>,
+    pub eventdata_xml: Option<String>,
+    pub open_symmetric_keys: HashMap<[u8; 16], [u8; 32]>,
+    pub current_user_name: String,
+    pub isolation_level: i32,
+    pub lock_timeout_ms: i64,
+    pub deadlock_priority: i8,
+    pub row_count: i64,
+    pub prev_error: i32,
+    pub ansi_null_dflt_on: bool,
+    pub ansi_defaults: bool,
+    pub language: String,
+    pub options_bitmask: i32,
+}
+
+#[derive(Debug, Clone)]
+pub struct ServerPrincipalsSnapshot {
+    pub roles: Vec<String>,
+    pub memberships: Vec<(String, String)>,
+    pub logins: Vec<(i32, String, Vec<u8>)>,
+}
+
+impl Default for ServerPrincipalsSnapshot {
+    fn default() -> Self {
+        Self {
+            roles: vec![
+                "public".into(),
+                "sysadmin".into(),
+                "securityadmin".into(),
+                "serveradmin".into(),
+                "setupadmin".into(),
+                "processadmin".into(),
+                "diskadmin".into(),
+                "dbcreator".into(),
+                "bulkadmin".into(),
+            ],
+            memberships: vec![("sysadmin".into(), "sa".into())],
+            logins: vec![(1, "sa".into(), vec![0x01])],
+        }
+    }
+}
+
+impl Default for SessionRuntimeInfo {
+    fn default() -> Self {
+        Self {
+            db_name: "master".into(),
+            login_name: "sa".into(),
+            spid: 51,
+            session_context: HashMap::new(),
+            server_version: SqlServerVersion::Sql2022,
+            compat_level: 160,
+            datefirst: 7,
+            dateformat: "mdy".into(),
+            arithabort: true,
+            arithignore: false,
+            ansi_warnings: true,
+            context_info: None,
+            last_catch_procedure: None,
+            trigger_nestlevel: 0,
+            trigger_stack: Vec::new(),
+            trigger_updated_cols: Vec::new(),
+            host_id: std::process::id().to_string(),
+            proc_id: 0,
+            cursor_rows: 0,
+            textsize: 2_147_483_647,
+            numeric_roundabort: false,
+            cursor_status: HashMap::new(),
+            client_net_address: "127.0.0.1".into(),
+            local_net_address: "127.0.0.1".into(),
+            local_tcp_port: 1433,
+            current_tx_id: 100,
+            ansi_nulls: true,
+            ansi_padding: true,
+            concat_null_yields_null: true,
+            quoted_identifier: true,
+            principals: Arc::new(RwLock::new(ServerPrincipalsSnapshot::default())),
+            app_locks: None,
+            eventdata_xml: None,
+            open_symmetric_keys: HashMap::new(),
+            current_user_name: "dbo".into(),
+            isolation_level: 2,
+            lock_timeout_ms: -1,
+            deadlock_priority: 0,
+            row_count: 0,
+            prev_error: 0,
+            ansi_null_dflt_on: true,
+            ansi_defaults: false,
+            language: "us_english".into(),
+            options_bitmask: 8 | 16 | 32 | 64 | 256 | 1024 | 4096,
+        }
+    }
+}
+
+impl SessionRuntimeInfo {
+    pub fn new(db_name: impl Into<String>, login_name: impl Into<String>) -> Self {
+        Self {
+            db_name: db_name.into(),
+            login_name: login_name.into(),
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SequenceState {
+    pub current: i64,
+    pub increment: i64,
+    pub min_val: i64,
+    pub max_val: i64,
+    pub cycle: bool,
+    pub started: bool,
+}
+
+impl SequenceState {
+    pub fn next_val(&mut self) -> Result<i64, String> {
+        if !self.started {
+            self.started = true;
+            return Ok(self.current);
+        }
+        let next = self.current.checked_add(self.increment);
+        let in_bounds = match next {
+            Some(v) => v >= self.min_val && v <= self.max_val,
+            None => false,
+        };
+        if in_bounds {
+            self.current = next.unwrap();
+            Ok(self.current)
+        } else if self.cycle {
+            self.current = if self.increment >= 0 {
+                self.min_val
+            } else {
+                self.max_val
+            };
+            Ok(self.current)
+        } else {
+            Err("The sequence object has reached its minimum or maximum value.".into())
+        }
+    }
+}
+
+pub fn register_sqlite_extensions(
+    conn: &Connection,
+    runtime: Arc<RwLock<SessionRuntimeInfo>>,
+) -> rusqlite::Result<()> {
+    // 1. Collations
+    conn.create_collation("SQL_Latin1_General_CP1_CI_AS", compare_ci_as)?;
+    conn.create_collation("SQL_Latin1_General_CP1_CI_AI", compare_ci_ai)?;
+    conn.create_collation("Latin1_General_CI_AI", compare_ci_ai)?;
+    conn.create_collation("Latin1_General_100_CI_AI", compare_ci_ai)?;
+    conn.create_collation("Latin1_General_100_CI_AI_UTF8", compare_ci_ai)?;
+    conn.create_collation("Latin1_General_CI_AS", compare_ci_as)?;
+    conn.create_collation("Latin1_General_100_CI_AS_UTF8", compare_ci_as)?;
+    conn.create_collation("DATABASE_DEFAULT", compare_ci_as)?;
+    conn.create_collation("SQL_Latin1_General_CP1_CS_AS", compare_cs_as)?;
+    conn.create_collation("Latin1_General_CS_AS", compare_cs_as)?;
+    conn.create_collation("Latin1_General_BIN2", compare_bin2)?;
+    conn.create_collation("Latin1_General_100_BIN2", compare_bin2)?;
+    conn.create_collation("Turkish_CI_AS", compare_turkish_ci_as)?;
+    conn.create_collation("Turkish_CS_AS", compare_turkish_cs_as)?;
+    conn.create_collation("TSQL_DECIMAL", compare_decimal_collation)?;
+    conn.create_collation("DateTimeOffset_UTC", |a, b| {
+        match (
+            crate::tz::parse_datetimeoffset_any(a),
+            crate::tz::parse_datetimeoffset_any(b),
+        ) {
+            (Some((da, oa)), Some((db, ob))) => {
+                let ua = da - chrono::Duration::minutes(oa as i64);
+                let ub = db - chrono::Duration::minutes(ob as i64);
+                ua.cmp(&ub)
+            }
+            _ => a.cmp(b),
+        }
+    })?;
+
+
+    datetime::register_datetime_udfs(conn, Arc::clone(&runtime))?;
+    string_convert::register_string_and_convert_udfs(conn, Arc::clone(&runtime))?;
+    system::register_system_udfs(conn, Arc::clone(&runtime))?;
+    json_vector::register_json_format_udfs(conn, Arc::clone(&runtime))?;
+    json_vector::register_sql2025_udfs(conn, Arc::clone(&runtime))?;
+
+    crate::fts::register_fts_udfs(conn)?;
+    crate::xml::register_xml_udfs(conn)?;
+    crate::hierarchy::register_hierarchy_udfs(conn)?;
+    crate::spatial::register_spatial_udfs(conn)?;
+    crate::spatial::register_spatial_ops_udfs(conn)?;
+    crate::tz::register_timezone_udfs(conn)?;
+    system::register_variant_udfs(conn)?;
+    system::register_ddm_udf(conn)?;
+    crate::cdc_ct::register_ct_cdc_functions(conn)?;
+
+    Ok(())
+}
+
+pub(super) fn compare_decimal_collation(a: &str, b: &str) -> std::cmp::Ordering {
+    match (SqlDecimal::parse(a), SqlDecimal::parse(b)) {
+        (Ok(da), Ok(db)) => da.cmp(&db),
+        _ => a.cmp(b),
+    }
+}
+
+pub(super) fn value_ref_to_string(v: ValueRef<'_>) -> String {
+    match v {
+        ValueRef::Null => String::new(),
+        ValueRef::Integer(i) => i.to_string(),
+        ValueRef::Real(f) => f.to_string(),
+        ValueRef::Text(t) => String::from_utf8_lossy(t).into_owned(),
+        ValueRef::Blob(b) => {
+            if b.len() == 16 {
+                let arr: [u8; 16] = b.try_into().unwrap();
+                format_guid_upper(&arr)
+            } else {
+                format!("0x{}", hex_bytes(b))
+            }
+        }
+    }
+}
+
+pub(super) fn value_ref_raw_bytes(v: ValueRef<'_>) -> Vec<u8> {
+    match v {
+        ValueRef::Null => Vec::new(),
+        ValueRef::Integer(i) => i.to_le_bytes().to_vec(),
+        ValueRef::Real(f) => f.to_le_bytes().to_vec(),
+        ValueRef::Text(t) => t.to_vec(),
+        ValueRef::Blob(b) => b.to_vec(),
+    }
+}
+
+pub(crate) const BLOB_JSON_SENTINEL: &str = "__POCKETTSQL_BLOB_HEX_V1__:";
+
+pub(crate) fn decode_hex_bytes(hex: &str) -> Option<Vec<u8>> {
+    let trimmed = hex.trim();
+    if !trimmed.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(trimmed.len() / 2);
+    for i in (0..trimmed.len()).step_by(2) {
+        let byte = u8::from_str_radix(&trimmed[i..i + 2], 16).ok()?;
+        out.push(byte);
+    }
+    Some(out)
+}
+
+pub(crate) fn decode_json_safe_display(s: &str) -> String {
+    if let Some(hex) = s.strip_prefix(BLOB_JSON_SENTINEL)
+        && let Some(bytes) = decode_hex_bytes(hex)
+    {
+        return value_ref_to_string(ValueRef::Blob(&bytes));
+    }
+    s.to_string()
+}
+
+pub(super) fn hex_bytes(b: &[u8]) -> String {
+    let mut s = String::with_capacity(b.len() * 2);
+    for byte in b {
+        use std::fmt::Write;
+        let _ = write!(&mut s, "{byte:02X}");
+    }
+    s
+}
+
+pub(super) fn value_ref_to_decimal(v: ValueRef<'_>) -> rusqlite::Result<SqlDecimal> {
+    match v {
+        ValueRef::Integer(i) => Ok(SqlDecimal::from_i64(i)),
+        ValueRef::Real(f) => SqlDecimal::parse(&f.to_string())
+            .map_err(|e| rusqlite::Error::UserFunctionError(e.message.into())),
+        ValueRef::Text(t) => {
+            let s = std::str::from_utf8(t).unwrap_or("");
+            SqlDecimal::parse(s).map_err(|e| rusqlite::Error::UserFunctionError(e.message.into()))
+        }
+        _ => Err(rusqlite::Error::InvalidColumnType(0, "decimal".into(), Type::Text)),
+    }
+}
+
+pub(super) fn dec_bin_op<F>(v1: ValueRef<'_>, v2: ValueRef<'_>, f: F) -> rusqlite::Result<Value>
+where
+    F: FnOnce(SqlDecimal, SqlDecimal) -> Result<SqlDecimal, pockettsql_types::SqlError>,
+{
+    if matches!(v1, ValueRef::Null) || matches!(v2, ValueRef::Null) {
+        return Ok(Value::Null);
+    }
+    let d1 = value_ref_to_decimal(v1)?;
+    let d2 = value_ref_to_decimal(v2)?;
+    let res = f(d1, d2).map_err(|e| {
+        rusqlite::Error::UserFunctionError(format!("TSQL_ERR_{}:{}", e.number, e.message).into())
+    })?;
+    Ok(Value::Text(res.to_string()))
+}
+
+pub(super) fn get_f64_arg(v: ValueRef<'_>) -> rusqlite::Result<Option<f64>> {
+    match v {
+        ValueRef::Null => Ok(None),
+        ValueRef::Integer(i) => Ok(Some(i as f64)),
+        ValueRef::Real(f) => Ok(Some(f)),
+        ValueRef::Text(t) => {
+            let s = std::str::from_utf8(t).unwrap_or("").trim();
+            let f = s.parse::<f64>().map_err(|_| {
+                rusqlite::Error::UserFunctionError(format!("Invalid float '{s}'").into())
+            })?;
+            Ok(Some(f))
+        }
+        _ => Ok(None),
+    }
+}
+
+pub(super) fn get_f64_pair(v1: ValueRef<'_>, v2: ValueRef<'_>) -> rusqlite::Result<Option<(f64, f64)>> {
+    let Some(a) = get_f64_arg(v1)? else {
+        return Ok(None);
+    };
+    let Some(b) = get_f64_arg(v2)? else {
+        return Ok(None);
+    };
+    Ok(Some((a, b)))
+}
+
+pub(super) fn value_ref_to_serde_json(v: ValueRef<'_>) -> serde_json::Value {
+    match v {
+        ValueRef::Null => serde_json::Value::Null,
+        ValueRef::Integer(i) => serde_json::json!(i),
+        ValueRef::Real(f) => serde_json::Number::from_f64(f)
+            .map(serde_json::Value::Number)
+            .unwrap_or(serde_json::Value::Null),
+        ValueRef::Text(t) => serde_json::Value::String(String::from_utf8_lossy(t).into_owned()),
+        ValueRef::Blob(_) => serde_json::Value::String(value_ref_to_string(v)),
+    }
+}
+
+pub(super) fn value_ref_to_owned(v: ValueRef<'_>) -> Value {
+    match v {
+        ValueRef::Null => Value::Null,
+        ValueRef::Integer(i) => Value::Integer(i),
+        ValueRef::Real(f) => Value::Real(f),
+        ValueRef::Text(t) => Value::Text(String::from_utf8_lossy(t).into_owned()),
+        ValueRef::Blob(b) => Value::Blob(b.to_vec()),
+    }
+}
+
+pub(super) fn tsql_udf_err(
+    number: i32,
+    severity: u8,
+    state: u8,
+    msg: impl std::fmt::Display,
+) -> rusqlite::Error {
+    rusqlite::Error::UserFunctionError(format!("TSQL_ERR_{number}_{severity}_{state}:{msg}").into())
+}
+
+

@@ -1,0 +1,648 @@
+CREATE TABLE IF NOT EXISTS __sys_schemas (
+    schema_id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE COLLATE SQL_Latin1_General_CP1_CI_AS
+);
+INSERT OR IGNORE INTO __sys_schemas (schema_id, name) VALUES
+    (1, 'dbo'),
+    (3, 'INFORMATION_SCHEMA'),
+    (4, 'sys');
+
+CREATE TABLE IF NOT EXISTS __sys_tables (
+    object_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    schema_id INTEGER NOT NULL,
+    name TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
+    physical_name TEXT NOT NULL UNIQUE,
+    create_date TEXT NOT NULL,
+    modify_date TEXT NOT NULL,
+    is_user_table INTEGER NOT NULL DEFAULT 1,
+    filegroup TEXT NOT NULL DEFAULT 'PRIMARY',
+    UNIQUE(schema_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS __sys_columns (
+    object_id INTEGER NOT NULL,
+    column_id INTEGER NOT NULL,
+    name TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
+    type_spec TEXT NOT NULL,
+    system_type_id INTEGER NOT NULL,
+    max_length INTEGER NOT NULL,
+    precision INTEGER NOT NULL,
+    scale INTEGER NOT NULL,
+    is_nullable INTEGER NOT NULL,
+    is_identity INTEGER NOT NULL DEFAULT 0,
+    identity_seed INTEGER NOT NULL DEFAULT 1,
+    identity_increment INTEGER NOT NULL DEFAULT 1,
+    is_primary_key INTEGER NOT NULL DEFAULT 0,
+    is_computed INTEGER NOT NULL DEFAULT 0,
+    default_expr TEXT NULL,
+    collation_name TEXT NULL,
+    PRIMARY KEY (object_id, column_id)
+);
+
+CREATE TABLE IF NOT EXISTS __sys_indexes (
+    object_id INTEGER NOT NULL,
+    index_id INTEGER NOT NULL,
+    name TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
+    is_unique INTEGER NOT NULL DEFAULT 0,
+    is_primary_key INTEGER NOT NULL DEFAULT 0,
+    is_unique_constraint INTEGER NOT NULL DEFAULT 0,
+    has_filter INTEGER NOT NULL DEFAULT 0,
+    filter_definition TEXT NULL,
+    is_disabled INTEGER NOT NULL DEFAULT 0,
+    columns_json TEXT NOT NULL,
+    PRIMARY KEY (object_id, index_id)
+);
+
+CREATE TABLE IF NOT EXISTS __sys_user_stats (
+    object_id INTEGER NOT NULL,
+    stats_id INTEGER NOT NULL,
+    name TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
+    columns_json TEXT NOT NULL,
+    filter_definition TEXT NULL,
+    PRIMARY KEY (object_id, stats_id)
+);
+
+CREATE TABLE IF NOT EXISTS __sys_fks (
+    object_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
+    parent_object_id INTEGER NOT NULL,
+    referenced_object_id INTEGER NOT NULL,
+    parent_columns TEXT NOT NULL,
+    referenced_columns TEXT NOT NULL,
+    delete_referential_action INTEGER NOT NULL DEFAULT 0,
+    update_referential_action INTEGER NOT NULL DEFAULT 0,
+    is_disabled INTEGER NOT NULL DEFAULT 0,
+    is_not_trusted INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS __sys_types (
+    name TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
+    system_type_id INTEGER NOT NULL,
+    user_type_id INTEGER NOT NULL PRIMARY KEY,
+    max_length INTEGER NOT NULL,
+    precision INTEGER NOT NULL,
+    scale INTEGER NOT NULL,
+    is_nullable INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS __sys_databases_cache (
+    database_id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE COLLATE SQL_Latin1_General_CP1_CI_AS,
+    create_date TEXT NOT NULL,
+    compatibility_level INTEGER NOT NULL DEFAULT 160
+);
+
+CREATE TABLE IF NOT EXISTS __sys_servers_cache (
+    server_id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE COLLATE SQL_Latin1_General_CP1_CI_AS,
+    product TEXT NOT NULL DEFAULT '',
+    provider TEXT NOT NULL DEFAULT 'SQLNCLI',
+    data_source TEXT NULL,
+    catalog TEXT NULL,
+    is_linked INTEGER NOT NULL DEFAULT 0,
+    is_data_access_enabled INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS __sys_messages_cache (
+    message_id INTEGER PRIMARY KEY,
+    language_id INTEGER NOT NULL DEFAULT 1033,
+    severity INTEGER NOT NULL DEFAULT 16,
+    is_event_logged INTEGER NOT NULL DEFAULT 0,
+    text TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS __sys_configs_cache (
+    configuration_id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE COLLATE SQL_Latin1_General_CP1_CI_AS,
+    value INTEGER NOT NULL,
+    minimum INTEGER NOT NULL,
+    maximum INTEGER NOT NULL,
+    value_in_use INTEGER NOT NULL,
+    description TEXT NOT NULL,
+    is_dynamic INTEGER NOT NULL DEFAULT 1,
+    is_advanced INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS __sys_syslogins_cache (
+    principal_id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
+    dbname TEXT NOT NULL DEFAULT 'master',
+    create_date TEXT NOT NULL,
+    sid BLOB NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS __sys_server_principals_cache (
+    principal_id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE COLLATE SQL_Latin1_General_CP1_CI_AS,
+    type TEXT NOT NULL DEFAULT 'S',
+    type_desc TEXT NOT NULL DEFAULT 'SQL_LOGIN',
+    is_disabled INTEGER NOT NULL DEFAULT 0,
+    create_date TEXT NULL,
+    modify_date TEXT NULL,
+    default_database_name TEXT NOT NULL DEFAULT 'master',
+    default_language_name TEXT NOT NULL DEFAULT 'us_english',
+    is_fixed_role INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS __sys_server_role_members_cache (
+    role_principal_id INTEGER NOT NULL,
+    member_principal_id INTEGER NOT NULL,
+    PRIMARY KEY (role_principal_id, member_principal_id)
+);
+
+CREATE TABLE IF NOT EXISTS __sys_dm_tran_locks_cache (
+    resource_type TEXT NOT NULL,
+    resource_database_id INTEGER NOT NULL,
+    resource_associated_entity_id INTEGER NOT NULL,
+    resource_description TEXT NOT NULL DEFAULT '',
+    request_mode TEXT NOT NULL,
+    request_type TEXT NOT NULL DEFAULT 'LOCK',
+    request_status TEXT NOT NULL DEFAULT 'GRANT',
+    request_session_id INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS __sys_dm_hadr_replica_states_cache (
+    database_id INTEGER PRIMARY KEY,
+    is_local INTEGER NOT NULL DEFAULT 1,
+    synchronization_state INTEGER NOT NULL DEFAULT 2,
+    synchronization_state_desc TEXT NOT NULL DEFAULT 'SYNCHRONIZED',
+    synchronization_health INTEGER NOT NULL DEFAULT 2,
+    synchronization_health_desc TEXT NOT NULL DEFAULT 'HEALTHY',
+    is_primary_replica INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS __sys_modules (
+    object_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    schema_id INTEGER NOT NULL,
+    name TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
+    object_type TEXT NOT NULL,
+    definition TEXT NOT NULL,
+    create_date TEXT NOT NULL,
+    modify_date TEXT NOT NULL,
+    UNIQUE(schema_id, name)
+);
+INSERT OR IGNORE INTO sqlite_sequence (name, seq) VALUES ('__sys_modules', 1000000);
+
+CREATE TABLE IF NOT EXISTS __sys_index_columns (
+    object_id INTEGER NOT NULL,
+    index_id INTEGER NOT NULL,
+    index_column_id INTEGER NOT NULL,
+    column_id INTEGER NOT NULL,
+    key_ordinal INTEGER NOT NULL,
+    is_descending_key INTEGER NOT NULL DEFAULT 0,
+    is_included_column INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (object_id, index_id, index_column_id)
+);
+
+CREATE TABLE IF NOT EXISTS __sys_fk_columns (
+    constraint_object_id INTEGER NOT NULL,
+    constraint_column_id INTEGER NOT NULL,
+    parent_object_id INTEGER NOT NULL,
+    parent_column_id INTEGER NOT NULL,
+    referenced_object_id INTEGER NOT NULL,
+    referenced_column_id INTEGER NOT NULL,
+    PRIMARY KEY (constraint_object_id, constraint_column_id)
+);
+
+CREATE TABLE IF NOT EXISTS __sys_rowversion_seq (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    val INTEGER NOT NULL DEFAULT 0
+);
+INSERT OR IGNORE INTO __sys_rowversion_seq (id, val) VALUES (1, 0);
+
+CREATE TABLE IF NOT EXISTS __sys_triggers (
+    object_id INTEGER PRIMARY KEY,
+    parent_object_id INTEGER NOT NULL,
+    on_insert INTEGER NOT NULL DEFAULT 0,
+    on_update INTEGER NOT NULL DEFAULT 0,
+    on_delete INTEGER NOT NULL DEFAULT 0,
+    is_instead_of INTEGER NOT NULL DEFAULT 0,
+    is_disabled INTEGER NOT NULL DEFAULT 0,
+    parent_class INTEGER NOT NULL DEFAULT 1,
+    ddl_events TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS __sys_sequences (
+    object_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    schema_id INTEGER NOT NULL,
+    name TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
+    current_value INTEGER NOT NULL,
+    increment_by INTEGER NOT NULL DEFAULT 1,
+    min_value INTEGER NULL,
+    max_value INTEGER NULL,
+    is_cycling INTEGER NOT NULL DEFAULT 0,
+    has_started INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(schema_id, name)
+);
+INSERT OR IGNORE INTO sqlite_sequence (name, seq) VALUES ('__sys_sequences', 2000000);
+
+CREATE TABLE IF NOT EXISTS __sys_check_constraints (
+    object_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    parent_object_id INTEGER NOT NULL,
+    parent_column_id INTEGER NOT NULL DEFAULT 0,
+    name TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
+    definition TEXT NOT NULL,
+    is_disabled INTEGER NOT NULL DEFAULT 0,
+    is_not_trusted INTEGER NOT NULL DEFAULT 0
+);
+INSERT OR IGNORE INTO sqlite_sequence (name, seq) VALUES ('__sys_check_constraints', 3000000);
+
+CREATE TABLE IF NOT EXISTS __sys_partition_functions (
+    function_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE COLLATE SQL_Latin1_General_CP1_CI_AS,
+    type_name TEXT NOT NULL,
+    boundary_value_on_right INTEGER NOT NULL DEFAULT 0,
+    fanout INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS __sys_partition_range_values (
+    function_id INTEGER NOT NULL,
+    boundary_id INTEGER NOT NULL,
+    value_num REAL NULL,
+    value_text TEXT NOT NULL,
+    PRIMARY KEY (function_id, boundary_id)
+);
+
+CREATE TABLE IF NOT EXISTS __sys_partition_schemes (
+    data_space_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE COLLATE SQL_Latin1_General_CP1_CI_AS,
+    function_id INTEGER NOT NULL,
+    filegroups_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS __sys_parameters (
+    object_id INTEGER NOT NULL,
+    parameter_id INTEGER NOT NULL,
+    name TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
+    system_type_id INTEGER NOT NULL,
+    max_length INTEGER NOT NULL,
+    precision INTEGER NOT NULL,
+    scale INTEGER NOT NULL,
+    is_output INTEGER NOT NULL DEFAULT 0,
+    is_readonly INTEGER NOT NULL DEFAULT 0,
+    has_default_value INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (object_id, parameter_id)
+);
+
+CREATE TABLE IF NOT EXISTS __sys_table_types (
+    type_table_object_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    schema_id INTEGER NOT NULL,
+    name TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
+    columns_json TEXT NOT NULL,
+    UNIQUE(schema_id, name)
+);
+INSERT OR IGNORE INTO sqlite_sequence (name, seq) VALUES ('__sys_table_types', 4000000);
+
+CREATE TABLE IF NOT EXISTS __sys_alias_types (
+    user_type_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    schema_id INTEGER NOT NULL,
+    name TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
+    system_type_id INTEGER NOT NULL,
+    base_type TEXT NOT NULL,
+    max_length INTEGER NOT NULL,
+    precision INTEGER NOT NULL,
+    scale INTEGER NOT NULL,
+    is_nullable INTEGER NOT NULL DEFAULT 1,
+    UNIQUE(schema_id, name)
+);
+INSERT OR IGNORE INTO sqlite_sequence (name, seq) VALUES ('__sys_alias_types', 256);
+
+CREATE TABLE IF NOT EXISTS __sys_synonyms (
+    object_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    schema_id INTEGER NOT NULL,
+    name TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
+    base_object_name TEXT NOT NULL,
+    create_date TEXT NOT NULL,
+    modify_date TEXT NOT NULL,
+    UNIQUE(schema_id, name)
+);
+INSERT OR IGNORE INTO sqlite_sequence (name, seq) VALUES ('__sys_synonyms', 5000000);
+
+CREATE TABLE IF NOT EXISTS __sys_extended_properties (
+    class INTEGER NOT NULL DEFAULT 0,
+    class_desc TEXT NOT NULL DEFAULT 'DATABASE',
+    major_id INTEGER NOT NULL DEFAULT 0,
+    minor_id INTEGER NOT NULL DEFAULT 0,
+    name TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
+    value TEXT NULL,
+    PRIMARY KEY (class, major_id, minor_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS __sys_fulltext_catalogs (
+    fulltext_catalog_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE COLLATE SQL_Latin1_General_CP1_CI_AS,
+    is_default INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS __sys_fulltext_indexes (
+    object_id INTEGER PRIMARY KEY,
+    unique_index_id INTEGER NOT NULL DEFAULT 1,
+    fulltext_catalog_id INTEGER NOT NULL DEFAULT 1,
+    columns_json TEXT NOT NULL,
+    fts_table_name TEXT NOT NULL,
+    is_enabled INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS __sys_ct_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    enabled INTEGER NOT NULL DEFAULT 0,
+    current_version INTEGER NOT NULL DEFAULT 0,
+    min_valid_version INTEGER NOT NULL DEFAULT 0,
+    retention_hours INTEGER NOT NULL DEFAULT 48
+);
+
+CREATE TABLE IF NOT EXISTS __sys_table_stats (
+    object_id INTEGER PRIMARY KEY,
+    row_count INTEGER NOT NULL,
+    page_count INTEGER NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS __sys_column_stats (
+    object_id INTEGER NOT NULL,
+    column_name TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
+    null_frac REAL NOT NULL,
+    ndv INTEGER NOT NULL,
+    correlation REAL NOT NULL DEFAULT 0.0,
+    min_val TEXT,
+    max_val TEXT,
+    mcv_json TEXT,
+    histogram_json TEXT,
+    PRIMARY KEY (object_id, column_name)
+);
+INSERT OR IGNORE INTO __sys_ct_state (id, enabled, current_version, min_valid_version) VALUES (1, 0, 0, 0);
+
+CREATE TABLE IF NOT EXISTS __sys_ct_tables (
+    object_id INTEGER PRIMARY KEY,
+    schema_name TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
+    table_name TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
+    track_columns_updated INTEGER NOT NULL DEFAULT 0,
+    min_valid_version INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS __sys_ct_changes (
+    change_seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    change_version INTEGER NOT NULL,
+    object_id INTEGER NOT NULL,
+    operation TEXT NOT NULL,
+    pk_json TEXT NOT NULL,
+    changed_cols TEXT NULL,
+    creation_version INTEGER NULL
+);
+
+CREATE TABLE IF NOT EXISTS __sys_cdc_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    enabled INTEGER NOT NULL DEFAULT 0,
+    lsn_seq INTEGER NOT NULL DEFAULT 0
+);
+INSERT OR IGNORE INTO __sys_cdc_state (id, enabled, lsn_seq) VALUES (1, 0, 0);
+
+CREATE TABLE IF NOT EXISTS __sys_cdc_tables (
+    capture_instance TEXT PRIMARY KEY COLLATE SQL_Latin1_General_CP1_CI_AS,
+    source_object_id INTEGER NOT NULL,
+    source_schema TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
+    source_table TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
+    role_name TEXT NOT NULL DEFAULT '',
+    ct_table_phys TEXT NOT NULL,
+    ct_object_id INTEGER NOT NULL,
+    start_lsn BLOB NOT NULL,
+    supports_net_changes INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS __sys_backup_meta (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    backup_ts_utc_ms INTEGER NOT NULL DEFAULT 0
+);
+INSERT OR IGNORE INTO __sys_backup_meta (id, backup_ts_utc_ms) VALUES (1, 0);
+
+CREATE TABLE IF NOT EXISTS __sys_master_keys (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    key_hash TEXT NOT NULL,
+    create_date TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS __sys_certificates (
+    certificate_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE COLLATE SQL_Latin1_General_CP1_CI_AS,
+    subject TEXT NOT NULL,
+    thumbprint BLOB NOT NULL,
+    create_date TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS __sys_symmetric_keys (
+    symmetric_key_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE COLLATE SQL_Latin1_General_CP1_CI_AS,
+    key_guid BLOB NOT NULL,
+    key_algorithm TEXT NOT NULL,
+    key_length INTEGER NOT NULL,
+    encryptor_cert TEXT NULL,
+    key_material BLOB NOT NULL,
+    create_date TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS __sys_asymmetric_keys (
+    asymmetric_key_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE COLLATE SQL_Latin1_General_CP1_CI_AS,
+    key_algorithm TEXT NOT NULL,
+    key_length INTEGER NOT NULL,
+    algorithm_desc TEXT NOT NULL,
+    thumbprint BLOB NOT NULL,
+    public_key BLOB NOT NULL,
+    private_key BLOB NOT NULL,
+    pvt_key_encryption_type TEXT NOT NULL,
+    create_date TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS __sys_app_roles (
+    principal_id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE COLLATE SQL_Latin1_General_CP1_CI_AS,
+    password_hash TEXT NOT NULL,
+    default_schema_name TEXT NULL,
+    create_date TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS __sys_linked_logins_cache (
+    server_id INTEGER NOT NULL,
+    local_principal_id INTEGER NOT NULL DEFAULT 0,
+    uses_self_credential INTEGER NOT NULL DEFAULT 0,
+    remote_name TEXT NULL,
+    modify_date TEXT NULL,
+    PRIMARY KEY (server_id, local_principal_id)
+);
+
+CREATE TABLE IF NOT EXISTS __sys_column_domains (
+    object_id INTEGER NOT NULL,
+    column_id INTEGER NOT NULL,
+    domain_schema TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
+    domain_name TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
+    PRIMARY KEY (object_id, column_id)
+);
+
+CREATE TABLE IF NOT EXISTS __sys_tde_keys (
+    database_id INTEGER PRIMARY KEY,
+    database_name TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
+    encryption_state INTEGER NOT NULL DEFAULT 1,
+    key_algorithm TEXT NOT NULL DEFAULT 'AES',
+    key_length INTEGER NOT NULL DEFAULT 256,
+    encryptor_name TEXT NOT NULL,
+    wrapped_dek BLOB NOT NULL,
+    create_date TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS __sys_column_master_keys (
+    column_master_key_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE COLLATE SQL_Latin1_General_CP1_CI_AS,
+    key_store_provider_name TEXT NOT NULL,
+    key_path TEXT NOT NULL,
+    create_date TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS __sys_column_encryption_keys (
+    column_encryption_key_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE COLLATE SQL_Latin1_General_CP1_CI_AS,
+    create_date TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS __sys_column_encryption_key_values (
+    column_encryption_key_id INTEGER NOT NULL,
+    column_master_key_id INTEGER NOT NULL,
+    encrypted_value BLOB NOT NULL,
+    encryption_algorithm_name TEXT NOT NULL,
+    PRIMARY KEY (column_encryption_key_id, column_master_key_id)
+);
+
+CREATE TABLE IF NOT EXISTS __sys_service_message_types (
+    message_type_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE COLLATE SQL_Latin1_General_CP1_CI_AS,
+    validation TEXT NOT NULL DEFAULT 'NONE'
+);
+
+CREATE TABLE IF NOT EXISTS __sys_service_contracts (
+    service_contract_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE COLLATE SQL_Latin1_General_CP1_CI_AS
+);
+
+CREATE TABLE IF NOT EXISTS __sys_service_queues (
+    object_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    schema_id INTEGER NOT NULL,
+    name TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
+    physical_name TEXT NOT NULL UNIQUE,
+    is_receive_enabled INTEGER NOT NULL DEFAULT 1,
+    is_enqueue_enabled INTEGER NOT NULL DEFAULT 1,
+    UNIQUE(schema_id, name)
+);
+INSERT OR IGNORE INTO sqlite_sequence (name, seq) VALUES ('__sys_service_queues', 6000000);
+
+CREATE TABLE IF NOT EXISTS __sys_services (
+    service_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE COLLATE SQL_Latin1_General_CP1_CI_AS,
+    service_queue_id INTEGER NOT NULL,
+    contracts_json TEXT NOT NULL DEFAULT '[]'
+);
+
+CREATE TABLE IF NOT EXISTS __sys_broker_conversations (
+    conversation_handle BLOB PRIMARY KEY,
+    from_service TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
+    to_service TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
+    service_contract_name TEXT NOT NULL DEFAULT 'DEFAULT' COLLATE SQL_Latin1_General_CP1_CI_AS,
+    state TEXT NOT NULL DEFAULT 'CO',
+    next_seq INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS __sys_broker_messages (
+    message_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    queue_object_id INTEGER NOT NULL,
+    conversation_handle BLOB NOT NULL,
+    message_type_name TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
+    message_body BLOB NULL,
+    service_name TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
+    service_contract_name TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
+    message_sequence_number INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS __sys_time_zone_info (
+    name TEXT PRIMARY KEY COLLATE SQL_Latin1_General_CP1_CI_AS,
+    current_utc_offset TEXT NOT NULL,
+    is_currently_dst INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS __sys_temporal_tables (
+    object_id INTEGER PRIMARY KEY,
+    start_col TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
+    end_col TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
+    history_object_id INTEGER NOT NULL,
+    history_physical_name TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS __sys_principals (
+    principal_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE COLLATE SQL_Latin1_General_CP1_CI_AS,
+    type TEXT NOT NULL,
+    type_desc TEXT NOT NULL,
+    default_schema_name TEXT NULL DEFAULT 'dbo',
+    create_date TEXT NOT NULL,
+    is_fixed_role INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS __sys_role_members (
+    role_principal_id INTEGER NOT NULL,
+    member_principal_id INTEGER NOT NULL,
+    PRIMARY KEY (role_principal_id, member_principal_id)
+);
+
+CREATE TABLE IF NOT EXISTS __sys_permissions (
+    class_desc TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
+    major_id INTEGER NOT NULL,
+    grantee_principal_id INTEGER NOT NULL,
+    permission_name TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
+    state TEXT NOT NULL,
+    PRIMARY KEY (class_desc, major_id, grantee_principal_id, permission_name)
+);
+
+CREATE TABLE IF NOT EXISTS __sys_security_policies (
+    object_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    schema_id INTEGER NOT NULL,
+    name TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
+    predicate_func TEXT NOT NULL,
+    predicate_arg_col TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
+    target_object_id INTEGER NOT NULL,
+    is_enabled INTEGER NOT NULL DEFAULT 1,
+    UNIQUE(schema_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS __sys_query_store_query_text (
+    query_text_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    query_sql_text TEXT NOT NULL UNIQUE
+);
+
+CREATE TABLE IF NOT EXISTS __sys_query_store_query (
+    query_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    query_text_id INTEGER NOT NULL,
+    object_id INTEGER NOT NULL DEFAULT 0,
+    count_compiles INTEGER NOT NULL DEFAULT 1,
+    last_execution_time TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS __sys_query_store_plan (
+    plan_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    query_id INTEGER NOT NULL,
+    query_plan TEXT NOT NULL,
+    is_forced_plan INTEGER NOT NULL DEFAULT 0,
+    last_execution_time TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS __sys_query_store_runtime_stats (
+    runtime_stats_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    plan_id INTEGER NOT NULL,
+    count_executions INTEGER NOT NULL DEFAULT 1,
+    avg_duration REAL NOT NULL DEFAULT 0,
+    last_duration REAL NOT NULL DEFAULT 0,
+    avg_logical_io_reads REAL NOT NULL DEFAULT 0,
+    last_execution_time TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS __sys_cdc_lsn_time_mapping (
+    lsn BLOB PRIMARY KEY,
+    created_at_utc_ms INTEGER NOT NULL
+);

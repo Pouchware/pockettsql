@@ -382,7 +382,7 @@ fn decode_hex(hex: &str, line: i32) -> Result<Vec<u8>, SqlError> {
     };
     let mut out = Vec::with_capacity(src.len() / 2);
     let bytes = src.as_bytes();
-    for chunk in bytes.chunks_exact(2) {
+    for chunk in bytes.as_chunks::<2>().0 {
         let s = std::str::from_utf8(chunk)
             .map_err(|_| SqlError::syntax("Invalid hex literal.", line))?;
         let val = u8::from_str_radix(s, 16)

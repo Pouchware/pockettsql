@@ -175,9 +175,9 @@ pub fn deobfuscate_password(bytes: &[u8]) -> String {
 
 #[inline]
 pub fn append_utf16le_into(bytes: &[u8], out: &mut String) {
-    let pairs = bytes.chunks_exact(2);
+    let pairs = bytes.as_chunks::<2>().0;
     let mut is_ascii = true;
-    for chunk in pairs.clone() {
+    for chunk in pairs {
         if chunk[1] != 0 || chunk[0] >= 0x80 {
             is_ascii = false;
             break;
@@ -192,7 +192,7 @@ pub fn append_utf16le_into(bytes: &[u8], out: &mut String) {
         return;
     }
     out.reserve(bytes.len());
-    for r in std::char::decode_utf16(pairs.map(|c| u16::from_le_bytes([c[0], c[1]]))) {
+    for r in std::char::decode_utf16(pairs.iter().map(|c| u16::from_le_bytes(*c))) {
         out.push(r.unwrap_or(char::REPLACEMENT_CHARACTER));
     }
 }

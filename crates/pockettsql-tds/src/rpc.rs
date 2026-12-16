@@ -909,7 +909,7 @@ fn utf16le_eq_ascii_ci(bytes: &[u8], ascii_target: &[u8]) -> bool {
     if bytes.len() != ascii_target.len() * 2 {
         return false;
     }
-    for (c, &expected) in bytes.chunks_exact(2).zip(ascii_target.iter()) {
+    for (c, &expected) in bytes.as_chunks::<2>().0.iter().zip(ascii_target.iter()) {
         if c[1] != 0 || !c[0].eq_ignore_ascii_case(&expected) {
             return false;
         }

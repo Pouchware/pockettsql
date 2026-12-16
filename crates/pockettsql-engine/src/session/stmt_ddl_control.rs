@@ -10,123 +10,7 @@ impl Session {
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<FlowSignal, SqlError> {
         match stmt {
-            Stmt::BackupDatabase { name, disk_path } => {
-                self.instance.backup_database(name, disk_path)?;
-                outputs.push(ExecOutput::Message(format!(
-                    "Processed database '{name}' backup to '{disk_path}'."
-                )));
-                Ok(FlowSignal::None)
-            }
-            Stmt::BackupLog { name, disk_path } => {
-                let entries = self.instance.backup_log(name, disk_path)?;
-                outputs.push(ExecOutput::Message(format!(
-                    "BACKUP LOG successfully processed {entries} log record(s) for database '{name}' to '{disk_path}'."
-                )));
-                Ok(FlowSignal::None)
-            }
-            Stmt::RestoreDatabase {
-                name,
-                disk_path,
-                replace,
-                stop_at,
-                recovery,
-            } => {
-                let canonical = self
-                    .instance
-                    .resolve_database_name(name)?
-                    .unwrap_or_else(|| name.clone());
-                if disk_path.is_empty() && *recovery {
-                    self.instance.set_database_restoring(&canonical, false);
-                    outputs.push(ExecOutput::Message(format!(
-                        "RESTORE DATABASE successfully recovered database '{name}'."
-                    )));
-                    return Ok(FlowSignal::None);
-                }
-                let backup_ts_ms = self
-                    .instance
-                    .restore_database_with_ts(name, disk_path, *replace)?;
-                let canonical = self
-                    .instance
-                    .resolve_database_name(name)?
-                    .unwrap_or(canonical);
-                if let Some(stop_str) = stop_at {
-                    let stop_ms = pockettsql_catalog::parse_stop_at_utc_ms(stop_str)?;
-                    let entries = self
-                        .instance
-                        .wal_archiver()
-                        .entries_between(&canonical, backup_ts_ms, stop_ms)?;
-                    if !entries.is_empty() {
-                        let mut replay = Self::new_replay_session(
-                            Arc::clone(&self.instance),
-                            &canonical,
-                            Arc::clone(&self.metrics),
-                            Arc::clone(&self.parse_cache),
-                        )?;
-                        for entry in entries {
-                            replay.execute_batch(&entry.sql)?;
-                        }
-                    }
-                }
-                self.instance.set_database_restoring(&canonical, !*recovery);
-                if *recovery && self.current_db().eq_ignore_ascii_case(&canonical) {
-                    let (_, new_conn) = self
-                        .instance
-                        .open_database_connection(&canonical, Arc::clone(&self.runtime))?;
-                    self.fast_stmts.clear();
-                    self.conn = new_conn;
-                    self.attach_scalar_udf_hook();
-                    self.refresh_db_schema_handle(&canonical);
-                }
-                outputs.push(ExecOutput::Message(format!(
-                    "RESTORE DATABASE successfully processed database '{name}' from '{disk_path}'."
-                )));
-                Ok(FlowSignal::None)
-            }
-            Stmt::RestoreLog {
-                name,
-                disk_path,
-                stop_at,
-                recovery,
-            } => {
-                let canonical = self
-                    .instance
-                    .resolve_database_name(name)?
-                    .unwrap_or_else(|| name.clone());
-                let stop_ms = match stop_at {
-                    Some(s) => Some(pockettsql_catalog::parse_stop_at_utc_ms(s)?),
-                    None => None,
-                };
-                let entries = self
-                    .instance
-                    .read_log_backup(&canonical, disk_path, stop_ms)?;
-                if !entries.is_empty() {
-                    let mut replay = Self::new_replay_session(
-                        Arc::clone(&self.instance),
-                        &canonical,
-                        Arc::clone(&self.metrics),
-                        Arc::clone(&self.parse_cache),
-                    )?;
-                    for entry in entries {
-                        replay.execute_batch(&entry.sql)?;
-                    }
-                }
-                if *recovery {
-                    self.instance.set_database_restoring(&canonical, false);
-                    if self.current_db().eq_ignore_ascii_case(&canonical) {
-                        let (_, new_conn) = self
-                            .instance
-                            .open_database_connection(&canonical, Arc::clone(&self.runtime))?;
-                        self.fast_stmts.clear();
-                        self.conn = new_conn;
-                        self.attach_scalar_udf_hook();
-                        self.refresh_db_schema_handle(&canonical);
-                    }
-                }
-                outputs.push(ExecOutput::Message(format!(
-                    "RESTORE LOG successfully processed database '{name}' from '{disk_path}'."
-                )));
-                Ok(FlowSignal::None)
-            }
+            Stmt::BackupDatabase { .. } | Stmt::BackupLog { .. } | Stmt::RestoreDatabase { .. } | Stmt::RestoreLog { .. } => self.exec_backup_restore_stmt(stmt, outputs),
             Stmt::Merge(m) => {
                 let target_oid = if !is_temp_or_var_obj(&m.target) {
                     let s = m.target.schema_name().unwrap_or("dbo");
@@ -773,231 +657,7 @@ impl Session {
                 });
                 Ok(FlowSignal::None)
             }
-            Stmt::CreatePartitionFunction {
-                name,
-                input_type,
-                range_right,
-                values,
-            } => {
-                let mut evals: Vec<(Option<f64>, String)> = Vec::with_capacity(values.len());
-                for ve in values {
-                    let v = self.eval_expr_typed(ve, Some(input_type))?;
-                    let num = match &v {
-                        SqlValue::TinyInt(u) => Some(*u as f64),
-                        SqlValue::SmallInt(s) => Some(*s as f64),
-                        SqlValue::Int(i) => Some(*i as f64),
-                        SqlValue::BigInt(b) => Some(*b as f64),
-                        SqlValue::Real(f) => Some(*f as f64),
-                        SqlValue::Float(f) => Some(*f),
-                        SqlValue::Decimal(d) => d.to_string().parse::<f64>().ok(),
-                        _ => None,
-                    };
-                    evals.push((num, v.to_display_string()));
-                }
-                evals.sort_by(|a, b| match (a.0, b.0) {
-                    (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal),
-                    _ => a.1.cmp(&b.1),
-                });
-                let fanout = (evals.len() + 1) as i32;
-                let right_flag = i32::from(*range_right);
-                self.conn
-                    .execute(
-                        "INSERT INTO __sys_partition_functions (name, type_name, boundary_value_on_right, fanout) VALUES (?1, ?2, ?3, ?4)",
-                        params![name, input_type.sql_server_name(), right_flag, fanout],
-                    )
-                    .map_err(|e| self.map_sqlite_err(e))?;
-                let fid = self.conn.last_insert_rowid();
-                for (idx, (num, txt)) in evals.into_iter().enumerate() {
-                    self.conn
-                        .execute(
-                            "INSERT INTO __sys_partition_range_values (function_id, boundary_id, value_num, value_text) VALUES (?1, ?2, ?3, ?4)",
-                            params![fid, (idx + 1) as i32, num, txt],
-                        )
-                        .map_err(|e| self.map_sqlite_err(e))?;
-                }
-                Ok(FlowSignal::None)
-            }
-            Stmt::DropPartitionFunction { name } => {
-                let fid_opt: Option<i64> = self
-                    .conn
-                    .query_row(
-                        "SELECT function_id FROM __sys_partition_functions WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1",
-                        params![name],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(|e| self.map_sqlite_err(e))?;
-                if let Some(fid) = fid_opt {
-                    self.conn
-                        .execute(
-                            "DELETE FROM __sys_partition_range_values WHERE function_id = ?1",
-                            params![fid],
-                        )
-                        .map_err(|e| self.map_sqlite_err(e))?;
-                    self.conn
-                        .execute(
-                            "DELETE FROM __sys_partition_functions WHERE function_id = ?1",
-                            params![fid],
-                        )
-                        .map_err(|e| self.map_sqlite_err(e))?;
-                }
-                Ok(FlowSignal::None)
-            }
-            Stmt::CreatePartitionScheme {
-                name,
-                function_name,
-                filegroups,
-            } => {
-                let fid: i64 = self
-                    .conn
-                    .query_row(
-                        "SELECT function_id FROM __sys_partition_functions WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1",
-                        params![function_name],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(|e| self.map_sqlite_err(e))?
-                    .ok_or_else(|| SqlError::invalid_object(function_name))?;
-                let fg_json = serde_json::to_string(filegroups).unwrap_or_else(|_| "[]".into());
-                self.conn
-                    .execute(
-                        "INSERT INTO __sys_partition_schemes (name, function_id, filegroups_json) VALUES (?1, ?2, ?3)",
-                        params![name, fid, fg_json],
-                    )
-                    .map_err(|e| self.map_sqlite_err(e))?;
-                Ok(FlowSignal::None)
-            }
-            Stmt::DropPartitionScheme { name } => {
-                self.conn
-                    .execute(
-                        "DELETE FROM __sys_partition_schemes WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS",
-                        params![name],
-                    )
-                    .map_err(|e| self.map_sqlite_err(e))?;
-                Ok(FlowSignal::None)
-            }
-            Stmt::AlterPartitionFunction {
-                name,
-                split_value,
-                merge_value,
-            } => {
-                let pf: Option<(i64, String, i32)> = self
-                    .conn
-                    .query_row(
-                        "SELECT function_id, type_name, boundary_value_on_right FROM __sys_partition_functions WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1",
-                        params![name],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                    )
-                    .optional()
-                    .map_err(|e| self.map_sqlite_err(e))?;
-                let Some((fid, _ty_name, _)) = pf else {
-                    return Err(SqlError::invalid_object(name));
-                };
-                let mut cur_rows: Vec<(Option<f64>, String)> = {
-                    let mut st = self
-                        .conn
-                        .prepare(
-                            "SELECT value_num, value_text FROM __sys_partition_range_values WHERE function_id = ?1 ORDER BY boundary_id",
-                        )
-                        .map_err(|e| SqlError::internal(e.to_string()))?;
-                    st.query_map(params![fid], |r| Ok((r.get(0)?, r.get(1)?)))
-                        .map_err(|e| SqlError::internal(e.to_string()))?
-                        .collect::<Result<Vec<_>, _>>()
-                        .map_err(|e| SqlError::internal(e.to_string()))?
-                };
-                let eval_num_txt = |v: &SqlValue| -> (Option<f64>, String) {
-                    let num = match v {
-                        SqlValue::TinyInt(u) => Some(*u as f64),
-                        SqlValue::SmallInt(s) => Some(*s as f64),
-                        SqlValue::Int(i) => Some(*i as f64),
-                        SqlValue::BigInt(b) => Some(*b as f64),
-                        SqlValue::Real(f) => Some(*f as f64),
-                        SqlValue::Float(f) => Some(*f),
-                        SqlValue::Decimal(d) => d.to_string().parse::<f64>().ok(),
-                        _ => None,
-                    };
-                    (num, v.to_display_string())
-                };
-                if let Some(se) = split_value {
-                    let v = self.eval_expr_typed(se, None)?;
-                    let (num, txt) = eval_num_txt(&v);
-                    if cur_rows.iter().any(|(_, t)| t.eq_ignore_ascii_case(&txt)) {
-                        return Err(SqlError::new(
-                            7727,
-                            16,
-                            1,
-                            format!("Cannot alter partition function '{name}' because boundary value '{txt}' already exists."),
-                        ));
-                    }
-                    cur_rows.push((num, txt));
-                }
-                if let Some(me) = merge_value {
-                    let v = self.eval_expr_typed(me, None)?;
-                    let (_num, txt) = eval_num_txt(&v);
-                    let before = cur_rows.len();
-                    cur_rows.retain(|(_, t)| !t.eq_ignore_ascii_case(&txt));
-                    if cur_rows.len() == before {
-                        return Err(SqlError::new(
-                            7717,
-                            16,
-                            1,
-                            format!("Boundary value '{txt}' does not exist in partition function '{name}'."),
-                        ));
-                    }
-                }
-                cur_rows.sort_by(|a, b| match (a.0, b.0) {
-                    (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal),
-                    _ => a.1.cmp(&b.1),
-                });
-                self.conn
-                    .execute(
-                        "DELETE FROM __sys_partition_range_values WHERE function_id = ?1",
-                        params![fid],
-                    )
-                    .map_err(|e| self.map_sqlite_err(e))?;
-                for (idx, (num, txt)) in cur_rows.iter().enumerate() {
-                    self.conn
-                        .execute(
-                            "INSERT INTO __sys_partition_range_values (function_id, boundary_id, value_num, value_text) VALUES (?1, ?2, ?3, ?4)",
-                            params![fid, (idx + 1) as i32, num, txt],
-                        )
-                        .map_err(|e| self.map_sqlite_err(e))?;
-                }
-                let fanout = (cur_rows.len() + 1) as i32;
-                self.conn
-                    .execute(
-                        "UPDATE __sys_partition_functions SET fanout = ?1 WHERE function_id = ?2",
-                        params![fanout, fid],
-                    )
-                    .map_err(|e| self.map_sqlite_err(e))?;
-                Ok(FlowSignal::None)
-            }
-            Stmt::AlterPartitionScheme { name, next_used } => {
-                let cur_json: Option<String> = self
-                    .conn
-                    .query_row(
-                        "SELECT filegroups_json FROM __sys_partition_schemes WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1",
-                        params![name],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(|e| self.map_sqlite_err(e))?;
-                let Some(raw) = cur_json else {
-                    return Err(SqlError::invalid_object(name));
-                };
-                if let Some(fg) = next_used {
-                    let mut list: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
-                    list.push(fg.clone());
-                    let next = serde_json::to_string(&list).unwrap_or_else(|_| "[]".into());
-                    self.conn
-                        .execute(
-                            "UPDATE __sys_partition_schemes SET filegroups_json = ?1 WHERE name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
-                            params![next, name],
-                        )
-                        .map_err(|e| self.map_sqlite_err(e))?;
-                }
-                Ok(FlowSignal::None)
-            }
+            Stmt::CreatePartitionFunction { .. } | Stmt::DropPartitionFunction { .. } | Stmt::CreatePartitionScheme { .. } | Stmt::DropPartitionScheme { .. } | Stmt::AlterPartitionFunction { .. } | Stmt::AlterPartitionScheme { .. } => self.exec_partition_stmt(stmt),
             Stmt::TruncateTable { name } => {
                 let tm = self.resolve_user_table(name)?;
                 let fk_ref: Option<i64> = self
@@ -1034,73 +694,7 @@ impl Session {
                 });
                 Ok(FlowSignal::None)
             }
-            Stmt::DbccCheckIdent {
-                table,
-                reseed,
-                noreseed,
-            } => {
-                let tm = self.resolve_user_table(table)?;
-                let cur_seq: Option<i64> = self
-                    .conn
-                    .query_row(
-                        "SELECT seq FROM sqlite_sequence WHERE name = ?1",
-                        params![tm.physical_name],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(|e| self.map_sqlite_err(e))?;
-                let mut cur_val = cur_seq.unwrap_or(0);
-                if let Some(new_val) = reseed {
-                    let exists: Option<String> = self
-                        .conn
-                        .query_row(
-                            "SELECT name FROM sqlite_sequence WHERE name = ?1",
-                            params![tm.physical_name],
-                            |r| r.get(0),
-                        )
-                        .optional()
-                        .map_err(|e| self.map_sqlite_err(e))?;
-                    if exists.is_some() {
-                        self.conn
-                            .execute(
-                                "UPDATE sqlite_sequence SET seq = ?1 WHERE name = ?2",
-                                params![new_val, tm.physical_name],
-                            )
-                            .map_err(|e| self.map_sqlite_err(e))?;
-                    } else {
-                        self.conn
-                            .execute(
-                                "INSERT INTO sqlite_sequence (name, seq) VALUES (?1, ?2)",
-                                params![tm.physical_name, new_val],
-                            )
-                            .map_err(|e| self.map_sqlite_err(e))?;
-                    }
-                    cur_val = *new_val;
-                } else if !noreseed
-                    && let Some(id_col) = tm.columns.iter().find(|c| c.is_identity)
-                {
-                    let max_id: Option<i64> = self
-                        .conn
-                        .query_row(
-                            &format!(
-                                "SELECT MAX({}) FROM {}",
-                                sqlite_ident(&id_col.name),
-                                sqlite_ident(&tm.physical_name)
-                            ),
-                            [],
-                            |r| r.get(0),
-                        )
-                        .ok()
-                        .flatten();
-                    if let Some(m) = max_id {
-                        cur_val = m;
-                    }
-                }
-                outputs.push(ExecOutput::Message(format!(
-                    "Checking identity information: current identity value '{cur_val}'."
-                )));
-                Ok(FlowSignal::None)
-            }
+            Stmt::DbccCheckIdent { .. } => self.exec_dbcc_checkident_stmt(stmt, outputs),
             Stmt::Dbcc(dbcc_stmt) => {
                 self.exec_dbcc(dbcc_stmt, outputs)?;
                 Ok(FlowSignal::None)
@@ -2256,6 +1850,434 @@ impl Session {
         }
         self.sync_runtime_set_options();
         Ok(FlowSignal::None)
+    }
+
+
+    fn exec_backup_restore_stmt(&mut self, stmt: &Stmt, outputs: &mut Vec<ExecOutput>) -> Result<FlowSignal, SqlError> {
+        match stmt {
+            Stmt::BackupDatabase { name, disk_path } => {
+                self.instance.backup_database(name, disk_path)?;
+                outputs.push(ExecOutput::Message(format!(
+                    "Processed database '{name}' backup to '{disk_path}'."
+                )));
+                Ok(FlowSignal::None)
+            }
+            Stmt::BackupLog { name, disk_path } => {
+                let entries = self.instance.backup_log(name, disk_path)?;
+                outputs.push(ExecOutput::Message(format!(
+                    "BACKUP LOG successfully processed {entries} log record(s) for database '{name}' to '{disk_path}'."
+                )));
+                Ok(FlowSignal::None)
+            }
+            Stmt::RestoreDatabase {
+                name,
+                disk_path,
+                replace,
+                stop_at,
+                recovery,
+            } => {
+                let canonical = self
+                    .instance
+                    .resolve_database_name(name)?
+                    .unwrap_or_else(|| name.clone());
+                if disk_path.is_empty() && *recovery {
+                    self.instance.set_database_restoring(&canonical, false);
+                    outputs.push(ExecOutput::Message(format!(
+                        "RESTORE DATABASE successfully recovered database '{name}'."
+                    )));
+                    return Ok(FlowSignal::None);
+                }
+                let backup_ts_ms = self
+                    .instance
+                    .restore_database_with_ts(name, disk_path, *replace)?;
+                let canonical = self
+                    .instance
+                    .resolve_database_name(name)?
+                    .unwrap_or(canonical);
+                if let Some(stop_str) = stop_at {
+                    let stop_ms = pockettsql_catalog::parse_stop_at_utc_ms(stop_str)?;
+                    let entries = self
+                        .instance
+                        .wal_archiver()
+                        .entries_between(&canonical, backup_ts_ms, stop_ms)?;
+                    if !entries.is_empty() {
+                        let mut replay = Self::new_replay_session(
+                            Arc::clone(&self.instance),
+                            &canonical,
+                            Arc::clone(&self.metrics),
+                            Arc::clone(&self.parse_cache),
+                        )?;
+                        for entry in entries {
+                            replay.execute_batch(&entry.sql)?;
+                        }
+                    }
+                }
+                self.instance.set_database_restoring(&canonical, !*recovery);
+                if *recovery && self.current_db().eq_ignore_ascii_case(&canonical) {
+                    let (_, new_conn) = self
+                        .instance
+                        .open_database_connection(&canonical, Arc::clone(&self.runtime))?;
+                    self.fast_stmts.clear();
+                    self.conn = new_conn;
+                    self.attach_scalar_udf_hook();
+                    self.refresh_db_schema_handle(&canonical);
+                }
+                outputs.push(ExecOutput::Message(format!(
+                    "RESTORE DATABASE successfully processed database '{name}' from '{disk_path}'."
+                )));
+                Ok(FlowSignal::None)
+            }
+            Stmt::RestoreLog {
+                name,
+                disk_path,
+                stop_at,
+                recovery,
+            } => {
+                let canonical = self
+                    .instance
+                    .resolve_database_name(name)?
+                    .unwrap_or_else(|| name.clone());
+                let stop_ms = match stop_at {
+                    Some(s) => Some(pockettsql_catalog::parse_stop_at_utc_ms(s)?),
+                    None => None,
+                };
+                let entries = self
+                    .instance
+                    .read_log_backup(&canonical, disk_path, stop_ms)?;
+                if !entries.is_empty() {
+                    let mut replay = Self::new_replay_session(
+                        Arc::clone(&self.instance),
+                        &canonical,
+                        Arc::clone(&self.metrics),
+                        Arc::clone(&self.parse_cache),
+                    )?;
+                    for entry in entries {
+                        replay.execute_batch(&entry.sql)?;
+                    }
+                }
+                if *recovery {
+                    self.instance.set_database_restoring(&canonical, false);
+                    if self.current_db().eq_ignore_ascii_case(&canonical) {
+                        let (_, new_conn) = self
+                            .instance
+                            .open_database_connection(&canonical, Arc::clone(&self.runtime))?;
+                        self.fast_stmts.clear();
+                        self.conn = new_conn;
+                        self.attach_scalar_udf_hook();
+                        self.refresh_db_schema_handle(&canonical);
+                    }
+                }
+                outputs.push(ExecOutput::Message(format!(
+                    "RESTORE LOG successfully processed database '{name}' from '{disk_path}'."
+                )));
+                Ok(FlowSignal::None)
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn exec_partition_stmt(&mut self, stmt: &Stmt) -> Result<FlowSignal, SqlError> {
+        match stmt {
+            Stmt::CreatePartitionFunction {
+                name,
+                input_type,
+                range_right,
+                values,
+            } => {
+                let mut evals: Vec<(Option<f64>, String)> = Vec::with_capacity(values.len());
+                for ve in values {
+                    let v = self.eval_expr_typed(ve, Some(input_type))?;
+                    let num = match &v {
+                        SqlValue::TinyInt(u) => Some(*u as f64),
+                        SqlValue::SmallInt(s) => Some(*s as f64),
+                        SqlValue::Int(i) => Some(*i as f64),
+                        SqlValue::BigInt(b) => Some(*b as f64),
+                        SqlValue::Real(f) => Some(*f as f64),
+                        SqlValue::Float(f) => Some(*f),
+                        SqlValue::Decimal(d) => d.to_string().parse::<f64>().ok(),
+                        _ => None,
+                    };
+                    evals.push((num, v.to_display_string()));
+                }
+                evals.sort_by(|a, b| match (a.0, b.0) {
+                    (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal),
+                    _ => a.1.cmp(&b.1),
+                });
+                let fanout = (evals.len() + 1) as i32;
+                let right_flag = i32::from(*range_right);
+                self.conn
+                    .execute(
+                        "INSERT INTO __sys_partition_functions (name, type_name, boundary_value_on_right, fanout) VALUES (?1, ?2, ?3, ?4)",
+                        params![name, input_type.sql_server_name(), right_flag, fanout],
+                    )
+                    .map_err(|e| self.map_sqlite_err(e))?;
+                let fid = self.conn.last_insert_rowid();
+                for (idx, (num, txt)) in evals.into_iter().enumerate() {
+                    self.conn
+                        .execute(
+                            "INSERT INTO __sys_partition_range_values (function_id, boundary_id, value_num, value_text) VALUES (?1, ?2, ?3, ?4)",
+                            params![fid, (idx + 1) as i32, num, txt],
+                        )
+                        .map_err(|e| self.map_sqlite_err(e))?;
+                }
+                Ok(FlowSignal::None)
+            }
+            Stmt::DropPartitionFunction { name } => {
+                let fid_opt: Option<i64> = self
+                    .conn
+                    .query_row(
+                        "SELECT function_id FROM __sys_partition_functions WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1",
+                        params![name],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| self.map_sqlite_err(e))?;
+                if let Some(fid) = fid_opt {
+                    self.conn
+                        .execute(
+                            "DELETE FROM __sys_partition_range_values WHERE function_id = ?1",
+                            params![fid],
+                        )
+                        .map_err(|e| self.map_sqlite_err(e))?;
+                    self.conn
+                        .execute(
+                            "DELETE FROM __sys_partition_functions WHERE function_id = ?1",
+                            params![fid],
+                        )
+                        .map_err(|e| self.map_sqlite_err(e))?;
+                }
+                Ok(FlowSignal::None)
+            }
+            Stmt::CreatePartitionScheme {
+                name,
+                function_name,
+                filegroups,
+            } => {
+                let fid: i64 = self
+                    .conn
+                    .query_row(
+                        "SELECT function_id FROM __sys_partition_functions WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1",
+                        params![function_name],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| self.map_sqlite_err(e))?
+                    .ok_or_else(|| SqlError::invalid_object(function_name))?;
+                let fg_json = serde_json::to_string(filegroups).unwrap_or_else(|_| "[]".into());
+                self.conn
+                    .execute(
+                        "INSERT INTO __sys_partition_schemes (name, function_id, filegroups_json) VALUES (?1, ?2, ?3)",
+                        params![name, fid, fg_json],
+                    )
+                    .map_err(|e| self.map_sqlite_err(e))?;
+                Ok(FlowSignal::None)
+            }
+            Stmt::DropPartitionScheme { name } => {
+                self.conn
+                    .execute(
+                        "DELETE FROM __sys_partition_schemes WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                        params![name],
+                    )
+                    .map_err(|e| self.map_sqlite_err(e))?;
+                Ok(FlowSignal::None)
+            }
+            Stmt::AlterPartitionFunction {
+                name,
+                split_value,
+                merge_value,
+            } => {
+                let pf: Option<(i64, String, i32)> = self
+                    .conn
+                    .query_row(
+                        "SELECT function_id, type_name, boundary_value_on_right FROM __sys_partition_functions WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1",
+                        params![name],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()
+                    .map_err(|e| self.map_sqlite_err(e))?;
+                let Some((fid, _ty_name, _)) = pf else {
+                    return Err(SqlError::invalid_object(name));
+                };
+                let mut cur_rows: Vec<(Option<f64>, String)> = {
+                    let mut st = self
+                        .conn
+                        .prepare(
+                            "SELECT value_num, value_text FROM __sys_partition_range_values WHERE function_id = ?1 ORDER BY boundary_id",
+                        )
+                        .map_err(|e| SqlError::internal(e.to_string()))?;
+                    st.query_map(params![fid], |r| Ok((r.get(0)?, r.get(1)?)))
+                        .map_err(|e| SqlError::internal(e.to_string()))?
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|e| SqlError::internal(e.to_string()))?
+                };
+                let eval_num_txt = |v: &SqlValue| -> (Option<f64>, String) {
+                    let num = match v {
+                        SqlValue::TinyInt(u) => Some(*u as f64),
+                        SqlValue::SmallInt(s) => Some(*s as f64),
+                        SqlValue::Int(i) => Some(*i as f64),
+                        SqlValue::BigInt(b) => Some(*b as f64),
+                        SqlValue::Real(f) => Some(*f as f64),
+                        SqlValue::Float(f) => Some(*f),
+                        SqlValue::Decimal(d) => d.to_string().parse::<f64>().ok(),
+                        _ => None,
+                    };
+                    (num, v.to_display_string())
+                };
+                if let Some(se) = split_value {
+                    let v = self.eval_expr_typed(se, None)?;
+                    let (num, txt) = eval_num_txt(&v);
+                    if cur_rows.iter().any(|(_, t)| t.eq_ignore_ascii_case(&txt)) {
+                        return Err(SqlError::new(
+                            7727,
+                            16,
+                            1,
+                            format!("Cannot alter partition function '{name}' because boundary value '{txt}' already exists."),
+                        ));
+                    }
+                    cur_rows.push((num, txt));
+                }
+                if let Some(me) = merge_value {
+                    let v = self.eval_expr_typed(me, None)?;
+                    let (_num, txt) = eval_num_txt(&v);
+                    let before = cur_rows.len();
+                    cur_rows.retain(|(_, t)| !t.eq_ignore_ascii_case(&txt));
+                    if cur_rows.len() == before {
+                        return Err(SqlError::new(
+                            7717,
+                            16,
+                            1,
+                            format!("Boundary value '{txt}' does not exist in partition function '{name}'."),
+                        ));
+                    }
+                }
+                cur_rows.sort_by(|a, b| match (a.0, b.0) {
+                    (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal),
+                    _ => a.1.cmp(&b.1),
+                });
+                self.conn
+                    .execute(
+                        "DELETE FROM __sys_partition_range_values WHERE function_id = ?1",
+                        params![fid],
+                    )
+                    .map_err(|e| self.map_sqlite_err(e))?;
+                for (idx, (num, txt)) in cur_rows.iter().enumerate() {
+                    self.conn
+                        .execute(
+                            "INSERT INTO __sys_partition_range_values (function_id, boundary_id, value_num, value_text) VALUES (?1, ?2, ?3, ?4)",
+                            params![fid, (idx + 1) as i32, num, txt],
+                        )
+                        .map_err(|e| self.map_sqlite_err(e))?;
+                }
+                let fanout = (cur_rows.len() + 1) as i32;
+                self.conn
+                    .execute(
+                        "UPDATE __sys_partition_functions SET fanout = ?1 WHERE function_id = ?2",
+                        params![fanout, fid],
+                    )
+                    .map_err(|e| self.map_sqlite_err(e))?;
+                Ok(FlowSignal::None)
+            }
+            Stmt::AlterPartitionScheme { name, next_used } => {
+                let cur_json: Option<String> = self
+                    .conn
+                    .query_row(
+                        "SELECT filegroups_json FROM __sys_partition_schemes WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1",
+                        params![name],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| self.map_sqlite_err(e))?;
+                let Some(raw) = cur_json else {
+                    return Err(SqlError::invalid_object(name));
+                };
+                if let Some(fg) = next_used {
+                    let mut list: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
+                    list.push(fg.clone());
+                    let next = serde_json::to_string(&list).unwrap_or_else(|_| "[]".into());
+                    self.conn
+                        .execute(
+                            "UPDATE __sys_partition_schemes SET filegroups_json = ?1 WHERE name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                            params![next, name],
+                        )
+                        .map_err(|e| self.map_sqlite_err(e))?;
+                }
+                Ok(FlowSignal::None)
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn exec_dbcc_checkident_stmt(&mut self, stmt: &Stmt, outputs: &mut Vec<ExecOutput>) -> Result<FlowSignal, SqlError> {
+        match stmt {
+            Stmt::DbccCheckIdent {
+                table,
+                reseed,
+                noreseed,
+            } => {
+                let tm = self.resolve_user_table(table)?;
+                let cur_seq: Option<i64> = self
+                    .conn
+                    .query_row(
+                        "SELECT seq FROM sqlite_sequence WHERE name = ?1",
+                        params![tm.physical_name],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| self.map_sqlite_err(e))?;
+                let mut cur_val = cur_seq.unwrap_or(0);
+                if let Some(new_val) = reseed {
+                    let exists: Option<String> = self
+                        .conn
+                        .query_row(
+                            "SELECT name FROM sqlite_sequence WHERE name = ?1",
+                            params![tm.physical_name],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .map_err(|e| self.map_sqlite_err(e))?;
+                    if exists.is_some() {
+                        self.conn
+                            .execute(
+                                "UPDATE sqlite_sequence SET seq = ?1 WHERE name = ?2",
+                                params![new_val, tm.physical_name],
+                            )
+                            .map_err(|e| self.map_sqlite_err(e))?;
+                    } else {
+                        self.conn
+                            .execute(
+                                "INSERT INTO sqlite_sequence (name, seq) VALUES (?1, ?2)",
+                                params![tm.physical_name, new_val],
+                            )
+                            .map_err(|e| self.map_sqlite_err(e))?;
+                    }
+                    cur_val = *new_val;
+                } else if !noreseed
+                    && let Some(id_col) = tm.columns.iter().find(|c| c.is_identity)
+                {
+                    let max_id: Option<i64> = self
+                        .conn
+                        .query_row(
+                            &format!(
+                                "SELECT MAX({}) FROM {}",
+                                sqlite_ident(&id_col.name),
+                                sqlite_ident(&tm.physical_name)
+                            ),
+                            [],
+                            |r| r.get(0),
+                        )
+                        .ok()
+                        .flatten();
+                    if let Some(m) = max_id {
+                        cur_val = m;
+                    }
+                }
+                outputs.push(ExecOutput::Message(format!(
+                    "Checking identity information: current identity value '{cur_val}'."
+                )));
+                Ok(FlowSignal::None)
+            }
+            _ => unreachable!(),
+        }
     }
 
 }

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use pockettsql_catalog::{Instance, SessionRuntimeInfo};
+use pockettsql_catalog::{Instance, QueryStoreEntry, SessionRuntimeInfo};
 use pockettsql_parser::{Batch, Expr, SelectStmt, SetExpr, Stmt, TableFactor, parse_batches};
 use pockettsql_types::{ColumnMeta, SqlError, SqlType};
 use parking_lot::{Mutex, RwLock};
@@ -83,6 +83,13 @@ impl EngineMetrics {
         self.shards[(session_id as usize) & 15]
             .total_queries
             .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn inc_queries_by_for_session(&self, session_id: u64, delta: u64) {
+        self.shards[(session_id as usize) & 15]
+            .total_queries
+            .fetch_add(delta, Ordering::Relaxed);
     }
 
     #[inline]
@@ -240,30 +247,54 @@ pub struct ParsedBatchEntry {
     pub is_fast_inline: bool,
 }
 
-#[derive(Default)]
+const CACHE_SHARDS: usize = 16;
+
+#[inline]
+fn fnv1a_str(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.as_bytes() {
+        h = (h ^ (*b as u64)).wrapping_mul(0x1000_0000_01b3);
+    }
+    h
+}
+
 pub struct SharedParseCache {
-    pub map: RwLock<HashMap<Arc<str>, ParsedBatchEntry>>,
+    shards: [RwLock<HashMap<Arc<str>, ParsedBatchEntry>>; CACHE_SHARDS],
     pub epoch: AtomicU64,
 }
 
+impl Default for SharedParseCache {
+    fn default() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| RwLock::new(HashMap::new())),
+            epoch: AtomicU64::new(0),
+        }
+    }
+}
+
 impl SharedParseCache {
+    #[inline]
+    fn shard_for(&self, sql: &str) -> &RwLock<HashMap<Arc<str>, ParsedBatchEntry>> {
+        &self.shards[(fnv1a_str(sql) as usize) & (CACHE_SHARDS - 1)]
+    }
+
     pub fn get(&self, sql: &str) -> Option<ParsedBatchEntry> {
-        self.map.read().get(sql).cloned()
+        self.shard_for(sql).read().get(sql).cloned()
     }
 
     pub fn get_keyed(&self, sql: &str) -> Option<(Arc<str>, ParsedBatchEntry)> {
-        let g = self.map.read();
+        let g = self.shard_for(sql).read();
         g.get_key_value(sql)
             .map(|(k, v)| (Arc::clone(k), v.clone()))
     }
 
     pub fn insert(&self, sql: &str, entry: ParsedBatchEntry) -> Arc<str> {
         let key: Arc<str> = Arc::from(sql);
-        let mut guard = self.map.write();
+        let mut guard = self.shard_for(sql).write();
         if let Some((existing_k, _)) = guard.get_key_value(sql) {
             return Arc::clone(existing_k);
         }
-        if guard.len() >= 1024 {
+        if guard.len() >= 256 {
             guard.clear();
         }
         guard.insert(Arc::clone(&key), entry);
@@ -271,7 +302,9 @@ impl SharedParseCache {
     }
 
     pub fn clear(&self) {
-        self.map.write().clear();
+        for shard in &self.shards {
+            shard.write().clear();
+        }
         self.epoch.fetch_add(1, Ordering::Release);
     }
 
@@ -289,26 +322,42 @@ pub struct CachedVarDecl {
     pub sql_type: SqlType,
 }
 
-#[derive(Default)]
+type PdefCacheShard = RwLock<HashMap<Box<str>, Arc<[CachedVarDecl]>>>;
+
 pub struct SharedPdefCache {
-    pub map: RwLock<HashMap<Box<str>, Arc<[CachedVarDecl]>>>,
+    shards: [PdefCacheShard; CACHE_SHARDS],
+}
+
+impl Default for SharedPdefCache {
+    fn default() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| RwLock::new(HashMap::new())),
+        }
+    }
 }
 
 impl SharedPdefCache {
+    #[inline]
+    fn shard_for(&self, pdef: &str) -> &RwLock<HashMap<Box<str>, Arc<[CachedVarDecl]>>> {
+        &self.shards[(fnv1a_str(pdef) as usize) & (CACHE_SHARDS - 1)]
+    }
+
     pub fn get(&self, pdef: &str) -> Option<Arc<[CachedVarDecl]>> {
-        self.map.read().get(pdef).cloned()
+        self.shard_for(pdef).read().get(pdef).cloned()
     }
 
     pub fn insert(&self, pdef: &str, decls: Arc<[CachedVarDecl]>) {
-        let mut guard = self.map.write();
-        if guard.len() >= 512 {
+        let mut guard = self.shard_for(pdef).write();
+        if guard.len() >= 64 {
             guard.clear();
         }
         guard.insert(Box::from(pdef), decls);
     }
 
     pub fn clear(&self) {
-        self.map.write().clear();
+        for shard in &self.shards {
+            shard.write().clear();
+        }
     }
 }
 
@@ -317,16 +366,50 @@ pub enum CompiledParamSlot {
     Literal(rusqlite::types::Value),
     RpcVar {
         var_lower: Box<str>,
+        var_with_at: Box<str>,
         param_pos: usize,
         sql_type: SqlType,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FastColKind {
+    Int,
+    Bit,
+    Float,
+    Text,
+    Blob,
+    Other,
+}
+
+impl FastColKind {
+    #[inline]
+    pub fn from_sql_type(ty: &SqlType) -> Self {
+        match ty {
+            SqlType::TinyInt | SqlType::SmallInt | SqlType::Int | SqlType::BigInt | SqlType::Null => {
+                Self::Int
+            }
+            SqlType::Bit => Self::Bit,
+            SqlType::Real | SqlType::Float => Self::Float,
+            SqlType::Char(_)
+            | SqlType::VarChar(_)
+            | SqlType::NChar(_)
+            | SqlType::NVarChar(_) => Self::Text,
+            SqlType::Binary(_) | SqlType::VarBinary(_) | SqlType::RowVersion => Self::Blob,
+            _ => Self::Other,
+        }
+    }
 }
 
 #[derive(Debug)]
 pub struct CompiledSelectPlan {
     pub sqlite_sql: Box<str>,
     pub columns: Box<[ColumnMeta]>,
+    pub col_kinds: Box<[FastColKind]>,
     pub slots: Box<[CompiledParamSlot]>,
+    pub qs_entry: Option<Arc<QueryStoreEntry>>,
+    pub colmeta_wire: std::sync::OnceLock<Box<[u8]>>,
+    pub colmeta_ce_wire: std::sync::OnceLock<Box<[u8]>>,
 }
 
 struct PlanBucketEntry {
@@ -337,10 +420,30 @@ struct PlanBucketEntry {
     plan: Arc<CompiledSelectPlan>,
 }
 
-#[derive(Default)]
-pub struct SharedPlanCache {
+struct PlanCacheShard {
     buckets: RwLock<HashMap<u64, Vec<PlanBucketEntry>>>,
     count: AtomicUsize,
+}
+
+impl Default for PlanCacheShard {
+    fn default() -> Self {
+        Self {
+            buckets: RwLock::new(HashMap::new()),
+            count: AtomicUsize::new(0),
+        }
+    }
+}
+
+pub struct SharedPlanCache {
+    shards: [PlanCacheShard; CACHE_SHARDS],
+}
+
+impl Default for SharedPlanCache {
+    fn default() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| PlanCacheShard::default()),
+        }
+    }
 }
 
 #[inline]
@@ -372,7 +475,8 @@ impl SharedPlanCache {
         sql: &str,
         pdef: &str,
     ) -> Option<PlanCacheHit> {
-        let g = self.buckets.read();
+        let shard = &self.shards[(hash as usize) & (CACHE_SHARDS - 1)];
+        let g = shard.buckets.read();
         let list = g.get(&hash)?;
         list.iter()
             .find(|e| {
@@ -400,13 +504,14 @@ impl SharedPlanCache {
         pdef: &str,
         plan: Arc<CompiledSelectPlan>,
     ) -> PlanCacheHit {
+        let shard = &self.shards[(hash as usize) & (CACHE_SHARDS - 1)];
         let db_k: Arc<str> = Arc::from(db_lower);
         let sql_k: Arc<str> = Arc::from(sql);
         let pdef_k: Arc<str> = Arc::from(pdef);
-        let mut g = self.buckets.write();
-        if self.count.load(Ordering::Relaxed) >= 1024 {
+        let mut g = shard.buckets.write();
+        if shard.count.load(Ordering::Relaxed) >= 256 {
             g.clear();
-            self.count.store(0, Ordering::Relaxed);
+            shard.count.store(0, Ordering::Relaxed);
         }
         let list = g.entry(hash).or_default();
         if let Some(existing) = list.iter().find(|e| {
@@ -429,13 +534,15 @@ impl SharedPlanCache {
             pdef: Arc::clone(&pdef_k),
             plan: Arc::clone(&plan),
         });
-        self.count.fetch_add(1, Ordering::Relaxed);
+        shard.count.fetch_add(1, Ordering::Relaxed);
         (db_k, sql_k, pdef_k, plan)
     }
 
     pub fn clear(&self) {
-        self.buckets.write().clear();
-        self.count.store(0, Ordering::Relaxed);
+        for shard in &self.shards {
+            shard.buckets.write().clear();
+            shard.count.store(0, Ordering::Relaxed);
+        }
     }
 }
 

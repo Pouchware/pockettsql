@@ -58,3 +58,6 @@ pockettsql-engine = { path = "crates/pockettsql-engine" }
 pockettsql-tds = { path = "crates/pockettsql-tds" }
 pockettsql-server = { path = "crates/pockettsql-server" }
 pockettsql-migrate = { path = "crates/pockettsql-migrate" }
+
+[profile.release]
+lto = "thin"

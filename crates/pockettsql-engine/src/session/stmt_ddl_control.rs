@@ -1285,7 +1285,10 @@ impl Session {
             Ordering::AcqRel,
         );
         Some(match res {
-            Ok(Ok((affected, lid))) => Ok((affected, bound.track_identity.then_some(lid))),
+            Ok(Ok((affected, lid))) => {
+                self.db_write_epoch.fetch_add(1, Ordering::Release);
+                Ok((affected, bound.track_identity.then_some(lid)))
+            }
             Ok(Err(sqlite_err)) => Err(self.map_sqlite_err_for_write(sqlite_err, bound)),
             Err(sql_err) => Err(sql_err),
         })

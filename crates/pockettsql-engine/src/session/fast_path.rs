@@ -37,7 +37,6 @@ impl Session {
         client_ce: bool,
         sink: &mut S,
     ) -> Result<Option<u64>, SqlError> {
-        let _ = client_ce;
         let pdef_trimmed = pdef.trim();
         if self.fmtonly
             || self.noexec
@@ -57,186 +56,343 @@ impl Session {
             || self.isolation_level != IsolationLevel::ReadCommitted
             || !self.user_stack.is_empty()
             || (pdef_trimmed.is_empty() && !self.vars.is_empty())
-            || contains_ascii_ignore_case(pdef_trimmed, "out")
             || sql.len() > 8192
             || pdef.len() > 2048
-            || contains_ascii_ignore_case(sql, "query_store")
-            || contains_ascii_ignore_case(sql, "__sys_")
-            || contains_ascii_ignore_case(sql, "sys.")
-            || contains_ascii_ignore_case(sql, "formatmessage")
         {
             return Ok(None);
         }
 
-        let started = std::time::Instant::now();
-        self.cancel_flag.store(false, Ordering::Release);
+        if pdef_trimmed.is_empty() && rpc_args.is_empty() {
+            let mut exec_args = [("", FastRpcVal::Null); 16];
+            if let Some((stmt_sql, pdef_sql, n_args)) =
+                try_scan_sql_batch_sp_executesql(sql, &mut exec_args)
+            {
+                let pdef_sub = pdef_sql.trim();
+                if pdef_sub.len() <= 2048 {
+                    return self.execute_compiled_select_inner(
+                        stmt_sql,
+                        pdef_sub,
+                        &exec_args[..n_args],
+                        client_ce,
+                        sink,
+                    );
+                }
+                return Ok(None);
+            }
+
+            let mut norm_sql = std::mem::take(&mut self.fast_norm_sql);
+            let mut norm_pdef = std::mem::take(&mut self.fast_norm_pdef);
+            let mut sp_args = [("", FastRpcVal::Null); 8];
+            let n_sp = try_simple_parameterize(sql, &mut norm_sql, &mut norm_pdef, &mut sp_args);
+            if n_sp > 0 {
+                let res = self.execute_compiled_select_inner(
+                    &norm_sql,
+                    &norm_pdef,
+                    &sp_args[..n_sp],
+                    client_ce,
+                    sink,
+                );
+                if norm_sql.capacity() > 4096 {
+                    norm_sql = String::new();
+                }
+                if norm_pdef.capacity() > 1024 {
+                    norm_pdef = String::new();
+                }
+                self.fast_norm_sql = norm_sql;
+                self.fast_norm_pdef = norm_pdef;
+                return res;
+            }
+            self.fast_norm_sql = norm_sql;
+            self.fast_norm_pdef = norm_pdef;
+        }
+
+        self.execute_compiled_select_inner(sql, pdef_trimmed, rpc_args, client_ce, sink)
+    }
+
+    fn execute_compiled_select_inner<S: CompiledRowSink>(
+        &mut self,
+        sql: &str,
+        pdef_trimmed: &str,
+        rpc_args: &[(&str, FastRpcVal<'_>)],
+        client_ce: bool,
+        sink: &mut S,
+    ) -> Result<Option<u64>, SqlError> {
+        let seq = self.fast_exec_seq;
+        self.fast_exec_seq = seq.wrapping_add(1);
+        let sample_timing = (seq & 15) == 0 || self.slow_threshold_enabled;
+        let started = if sample_timing {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
+        if self.cancel_flag.load(Ordering::Relaxed) {
+            self.cancel_flag.store(false, Ordering::Release);
+        }
         self.maybe_sync_db_cache();
 
-        let cur_ver = self.db_schema_ver.load(Ordering::Acquire);
-        let key_hash = hash_plan_key(&self.current_db_lower, cur_ver, sql, pdef_trimmed);
+        let cur_ver = self.db_schema_ver.load(Ordering::Relaxed);
 
-        let plan = if let Some((_, _, _, _, _, hit)) = self.local_plan_l1.iter().find(|e| {
-            e.0 == key_hash
-                && e.1 == cur_ver
-                && *e.2 == *self.current_db_lower
-                && &*e.3 == sql
-                && &*e.4 == pdef_trimmed
-        }) {
-            Arc::clone(hit)
-        } else if let Some((db_k, sql_k, pdef_k, hit)) =
-            self.plan_cache
-                .get(key_hash, &self.current_db_lower, cur_ver, sql, pdef_trimmed)
+        // Fast L1 hit without hashing or Arc refcount traffic when matching the MRU entry.
+        let l1_idx = if let Some(e0) = self.local_plan_l1.first()
+            && e0.schema_ver == cur_ver
+            && &*e0.sql == sql
+            && &*e0.pdef == pdef_trimmed
+            && *e0.db_lower == *self.current_db_lower
         {
-            if self.local_plan_l1.len() >= 8 {
-                self.local_plan_l1.remove(0);
-            }
-            self.local_plan_l1.push((
-                key_hash,
-                cur_ver,
-                db_k,
-                sql_k,
-                pdef_k,
-                Arc::clone(&hit),
-            ));
-            hit
+            0
         } else {
-            let entry = self.parse_cached(sql)?;
-            if entry.has_write || entry.has_ddl {
-                return Ok(None);
-            }
-            let batches = entry.batches;
-            if batches.len() != 1 || batches[0].statements.len() != 1 {
-                return Ok(None);
-            }
-            let Stmt::Select(sel) = &batches[0].statements[0] else {
-                return Ok(None);
-            };
-            if !select_is_compiled_cacheable(sel) {
-                return Ok(None);
-            }
-            if self.select_has_rls_ddm_crypto_or_temporal(sel)? {
-                return Ok(None);
-            }
-
-            let pdef_decls = if pdef_trimmed.is_empty() {
-                None
+            let key_hash = hash_plan_key(&self.current_db_lower, cur_ver, sql, pdef_trimmed);
+            if let Some(pos) = self.local_plan_l1.iter().position(|e| {
+                e.hash == key_hash
+                    && e.schema_ver == cur_ver
+                    && *e.db_lower == *self.current_db_lower
+                    && &*e.sql == sql
+                    && &*e.pdef == pdef_trimmed
+            }) {
+                self.local_plan_l1.swap(0, pos);
+                0
+            } else if let Some((db_k, sql_k, pdef_k, hit)) =
+                self.plan_cache
+                    .get(key_hash, &self.current_db_lower, cur_ver, sql, pdef_trimmed)
+            {
+                if self.local_plan_l1.len() >= 16 {
+                    self.local_plan_l1.pop();
+                }
+                self.local_plan_l1.push(LocalPlanL1Entry {
+                    hash: key_hash,
+                    schema_ver: cur_ver,
+                    db_lower: db_k,
+                    sql: sql_k,
+                    pdef: pdef_k,
+                    plan: hit,
+                    stmt_gen: 0,
+                    raw_stmt: std::ptr::null_mut(),
+                });
+                let last = self.local_plan_l1.len() - 1;
+                self.local_plan_l1.swap(0, last);
+                0
             } else {
-                Some(self.parse_pdef_shared(pdef_trimmed)?)
-            };
-
-            let mut dummy_vars = HashMap::new();
-            if let Some(decls) = &pdef_decls {
-                dummy_vars.reserve(decls.len());
-                for (i, d) in decls.iter().enumerate() {
-                    let fv = find_fast_rpc_arg(rpc_args, &d.name_lower, Some(i));
-                    let sv = fast_rpc_val_to_sql_value(fv, &d.sql_type)?;
-                    dummy_vars.insert(d.name_lower.to_string(), (d.sql_type.clone(), sv));
-                }
-            }
-            let saved_vars = std::mem::replace(&mut self.vars, dummy_vars);
-
-            let bind_attempt = (|| -> Result<Option<Arc<CompiledSelectPlan>>, SqlError> {
-                let (sel_rw, mstvf_temps) = self.materialize_mstvfs_in_select(sel)?;
-                if sel_rw.is_some() {
-                    self.drop_mstvf_temps(&mstvf_temps);
-                    return Ok(None);
-                }
-                let planner_cfg = pockettsql_planner::PlannerConfig {
-                    parallel_db_path: self.instance.parallel_read_db_path(&self.current_db_cached),
-                    maxdop: sel.query_hints.maxdop.unwrap_or(0) as usize,
-                    trancount: 0,
-                    force_for_showplan: false,
-                    work_mem_bytes: self.metrics.work_mem_bytes.load(Ordering::Relaxed),
-                };
-                if pockettsql_planner::will_intercept_select(sel, &self.conn, self, planner_cfg) {
-                    return Ok(None);
-                }
-                let rw_sel = pockettsql_planner::rewrite_select(sel);
-                let exec_sel = rw_sel.as_ref().unwrap_or(sel);
-                let bound = bind_select(exec_sel, &self.conn, self)?;
-                if bound.has_volatile_sysvar
-                    || bound.params.len() > 64
-                    || bound.columns.iter().any(|c| c.crypto_meta.is_some())
+                if contains_ascii_ignore_case(pdef_trimmed, "out")
+                    || contains_ascii_ignore_case(sql, "query_store")
+                    || contains_ascii_ignore_case(sql, "__sys_")
+                    || contains_ascii_ignore_case(sql, "sys.")
+                    || contains_ascii_ignore_case(sql, "formatmessage")
                 {
                     return Ok(None);
                 }
-                let mut slots = Vec::with_capacity(bound.params.len());
-                for (val, origin) in bound.params.iter().zip(bound.param_origins.iter()) {
-                    match origin {
-                        BoundParamOrigin::Literal => {
-                            slots.push(CompiledParamSlot::Literal(sql_value_to_sqlite_param(val)));
-                        }
-                        BoundParamOrigin::Var(var_lower) => {
-                            let Some((param_pos, sql_type)) = pdef_decls.as_ref().and_then(|decls| {
-                                decls
-                                    .iter()
-                                    .enumerate()
-                                    .find(|(_, d)| &*d.name_lower == var_lower.as_str())
-                                    .map(|(i, d)| (i, d.sql_type.clone()))
-                            }) else {
-                                return Ok(None);
-                            };
-                            slots.push(CompiledParamSlot::RpcVar {
-                                var_lower: Box::from(var_lower.as_str()),
-                                param_pos,
-                                sql_type,
-                            });
-                        }
+                let entry = self.parse_cached(sql)?;
+                if entry.has_write || entry.has_ddl {
+                    return Ok(None);
+                }
+                let batches = entry.batches;
+                if batches.len() != 1 || batches[0].statements.len() != 1 {
+                    return Ok(None);
+                }
+                let Stmt::Select(sel) = &batches[0].statements[0] else {
+                    return Ok(None);
+                };
+                if !select_is_compiled_cacheable(sel) {
+                    return Ok(None);
+                }
+                if self.select_has_rls_ddm_crypto_or_temporal(sel)? {
+                    return Ok(None);
+                }
+
+                let pdef_decls = if pdef_trimmed.is_empty() {
+                    None
+                } else {
+                    Some(self.parse_pdef_shared(pdef_trimmed)?)
+                };
+
+                let mut dummy_vars = HashMap::new();
+                if let Some(decls) = &pdef_decls {
+                    dummy_vars.reserve(decls.len());
+                    for (i, d) in decls.iter().enumerate() {
+                        let fv = find_fast_rpc_arg(rpc_args, &d.name_lower, Some(i));
+                        let sv = fast_rpc_val_to_sql_value(fv, &d.sql_type)?;
+                        dummy_vars.insert(d.name_lower.to_string(), (d.sql_type.clone(), sv));
                     }
                 }
-                Ok(Some(Arc::new(CompiledSelectPlan {
-                    sqlite_sql: Box::from(bound.sql.as_str()),
-                    columns: bound.columns.into_boxed_slice(),
-                    slots: slots.into_boxed_slice(),
-                })))
-            })();
+                let saved_vars = std::mem::replace(&mut self.vars, dummy_vars);
 
-            self.vars = saved_vars;
-            let Some(built) = bind_attempt? else {
-                return Ok(None);
-            };
-            let (db_k, sql_k, pdef_k, cached) = self.plan_cache.insert(
-                key_hash,
-                &self.current_db_lower,
-                cur_ver,
-                sql,
-                pdef_trimmed,
-                built,
-            );
-            if self.local_plan_l1.len() >= 8 {
-                self.local_plan_l1.remove(0);
+                let bind_attempt = (|| -> Result<Option<Arc<CompiledSelectPlan>>, SqlError> {
+                    let (sel_rw, mstvf_temps) = self.materialize_mstvfs_in_select(sel)?;
+                    if sel_rw.is_some() {
+                        self.drop_mstvf_temps(&mstvf_temps);
+                        return Ok(None);
+                    }
+                    let planner_cfg = pockettsql_planner::PlannerConfig {
+                        parallel_db_path: self.instance.parallel_read_db_path(&self.current_db_cached),
+                        maxdop: sel.query_hints.maxdop.unwrap_or(0) as usize,
+                        trancount: 0,
+                        force_for_showplan: false,
+                        work_mem_bytes: self.metrics.work_mem_bytes.load(Ordering::Relaxed),
+                    };
+                    if pockettsql_planner::will_intercept_select(sel, &self.conn, self, planner_cfg) {
+                        return Ok(None);
+                    }
+                    let rw_sel = pockettsql_planner::rewrite_select(sel);
+                    let exec_sel = rw_sel.as_ref().unwrap_or(sel);
+                    let bound = bind_select(exec_sel, &self.conn, self)?;
+                    if bound.has_volatile_sysvar
+                        || bound.params.len() > 64
+                        || bound.columns.iter().any(|c| c.crypto_meta.is_some())
+                    {
+                        return Ok(None);
+                    }
+                    let mut slots = Vec::with_capacity(bound.params.len());
+                    for (val, origin) in bound.params.iter().zip(bound.param_origins.iter()) {
+                        match origin {
+                            BoundParamOrigin::Literal => {
+                                slots.push(CompiledParamSlot::Literal(sql_value_to_sqlite_param(val)));
+                            }
+                            BoundParamOrigin::Var(var_lower) => {
+                                let Some((param_pos, sql_type)) = pdef_decls.as_ref().and_then(|decls| {
+                                    decls
+                                        .iter()
+                                        .enumerate()
+                                        .find(|(_, d)| &*d.name_lower == var_lower.as_str())
+                                        .map(|(i, d)| (i, d.sql_type.clone()))
+                                }) else {
+                                    return Ok(None);
+                                };
+                                slots.push(CompiledParamSlot::RpcVar {
+                                    var_lower: Box::from(var_lower.as_str()),
+                                    var_with_at: Box::from(format!("@{var_lower}")),
+                                    param_pos,
+                                    sql_type,
+                                });
+                            }
+                        }
+                    }
+                    let col_kinds: Box<[FastColKind]> = bound
+                        .columns
+                        .iter()
+                        .map(|c| FastColKind::from_sql_type(&c.sql_type))
+                        .collect();
+                    Ok(Some(Arc::new(CompiledSelectPlan {
+                        sqlite_sql: Box::from(bound.sql.as_str()),
+                        columns: bound.columns.into_boxed_slice(),
+                        col_kinds,
+                        slots: slots.into_boxed_slice(),
+                        qs_entry: self.query_store.get_or_create_entry(sql),
+                        colmeta_wire: std::sync::OnceLock::new(),
+                        colmeta_ce_wire: std::sync::OnceLock::new(),
+                    })))
+                })();
+
+                self.vars = saved_vars;
+                let Some(built) = bind_attempt? else {
+                    return Ok(None);
+                };
+                let (db_k, sql_k, pdef_k, cached) = self.plan_cache.insert(
+                    key_hash,
+                    &self.current_db_lower,
+                    cur_ver,
+                    sql,
+                    pdef_trimmed,
+                    built,
+                );
+                if self.local_plan_l1.len() >= 16 {
+                    self.local_plan_l1.pop();
+                }
+                self.local_plan_l1.push(LocalPlanL1Entry {
+                    hash: key_hash,
+                    schema_ver: cur_ver,
+                    db_lower: db_k,
+                    sql: sql_k,
+                    pdef: pdef_k,
+                    plan: cached,
+                    stmt_gen: 0,
+                    raw_stmt: std::ptr::null_mut(),
+                });
+                let last = self.local_plan_l1.len() - 1;
+                self.local_plan_l1.swap(0, last);
+                0
             }
-            self.local_plan_l1
-                .push((key_hash, cur_ver, db_k, sql_k, pdef_k, Arc::clone(&cached)));
-            cached
         };
 
-        let raw_stmt = self
-            .fast_stmts
-            .get_or_prepare(&self.conn, &plan, cur_ver)
-            .map_err(|e| self.map_sqlite_err(e))?;
-        let guard = FastStmtGuard(raw_stmt);
+        let cur_stmt_gen = self.fast_stmts.generation;
+        let raw_stmt = {
+            let entry = &mut self.local_plan_l1[l1_idx];
+            if entry.stmt_gen == cur_stmt_gen && !entry.raw_stmt.is_null() {
+                entry.raw_stmt
+            } else {
+                let s = match self.fast_stmts.get_or_prepare(&self.conn, &entry.plan, cur_ver) {
+                    Ok(s) => s,
+                    Err(e) => return Err(self.map_sqlite_err(e)),
+                };
+                entry.stmt_gen = self.fast_stmts.generation;
+                entry.raw_stmt = s;
+                s
+            }
+        };
+        // Epoch-validated WAL read snapshot: skips per-SELECT fcntl/shm read-mark locks
+        // while no writes have committed to this DB (linearizable via db_write_epoch).
+        if self.read_snap_allowed {
+            let cur_ep = self.db_write_epoch.load(Ordering::Acquire);
+            if self.read_snap_active && (self.read_snap_epoch != cur_ep || self.read_snap_ops >= 4096) {
+                self.release_read_snapshot();
+            }
+            if !self.read_snap_active {
+                let rc = unsafe {
+                    rusqlite::ffi::sqlite3_exec(
+                        self.conn.handle(),
+                        c"BEGIN DEFERRED;".as_ptr(),
+                        None,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    )
+                };
+                if rc == rusqlite::ffi::SQLITE_OK {
+                    self.read_snap_active = true;
+                    self.read_snap_epoch = cur_ep;
+                    self.read_snap_ops = 0;
+                }
+            }
+            self.read_snap_ops += 1;
+        }
+
+        let plan = &self.local_plan_l1[l1_idx].plan;
+        let mut guard = FastStmtGuard(raw_stmt, false);
 
         for (slot_idx, slot) in plan.slots.iter().enumerate() {
             let bind_idx = (slot_idx + 1) as std::ffi::c_int;
             let rc = match slot {
-                CompiledParamSlot::Literal(v) => bind_raw_sqlite_value(raw_stmt, bind_idx, v),
+                CompiledParamSlot::Literal(v) => {
+                    if matches!(v, rusqlite::types::Value::Text(_) | rusqlite::types::Value::Blob(_)) {
+                        guard.1 = true;
+                    }
+                    bind_raw_sqlite_value(raw_stmt, bind_idx, v)
+                }
                 CompiledParamSlot::RpcVar {
                     var_lower,
+                    var_with_at,
                     param_pos,
                     sql_type,
                 } => {
-                    let fv = find_fast_rpc_arg(rpc_args, var_lower, Some(*param_pos));
+                    let fv = find_fast_rpc_arg_exact(rpc_args, var_with_at, var_lower, *param_pos);
+                    if matches!(fv, FastRpcVal::Str(_) | FastRpcVal::Bin(_)) {
+                        guard.1 = true;
+                    }
                     bind_fast_rpc_param_raw(raw_stmt, bind_idx, fv, sql_type)
                 }
             };
             if rc != rusqlite::ffi::SQLITE_OK {
+                guard.1 = true;
                 drop(guard);
                 return Err(self.map_sqlite_err(raw_sqlite_error(&self.conn, rc)));
             }
         }
 
-        sink.on_columns(&plan.columns);
+        let colmeta_slot = if client_ce {
+            &plan.colmeta_ce_wire
+        } else {
+            &plan.colmeta_wire
+        };
+        sink.on_columns_cached(&plan.columns, colmeta_slot);
+        let cols = &plan.columns;
+        let kinds = &plan.col_kinds;
         let mut row_count = 0u64;
         loop {
             let rc = unsafe { rusqlite::ffi::sqlite3_step(raw_stmt) };
@@ -245,9 +401,10 @@ impl Session {
                     return Ok(None);
                 }
                 sink.on_row_start();
-                for (cidx, col) in plan.columns.iter().enumerate() {
-                    let raw = unsafe { raw_col_value_ref(raw_stmt, cidx as std::ffi::c_int) };
-                    let cell = sqlite_value_ref_to_fast_cell(raw, &col.sql_type)?;
+                for cidx in 0..cols.len() {
+                    let col = &cols[cidx];
+                    let cell =
+                        unsafe { read_fast_cell_direct(raw_stmt, cidx as std::ffi::c_int, kinds[cidx], &col.sql_type)? };
                     sink.on_cell(col, cell);
                 }
                 row_count += 1;
@@ -261,12 +418,28 @@ impl Session {
         drop(guard);
 
         self.rowcount = row_count as i32;
-        self.metrics.inc_queries_for_session(self.session_id);
-        let elapsed_us = started.elapsed().as_micros() as u64;
-        let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
-        self.query_store.record_fast(sql, elapsed_us, now_ms);
-        self.metrics
-            .record_query_duration_for_session(self.session_id, elapsed_us);
+        if let Some(started_at) = started {
+            let batch_count = self.pending_fast_queries + 1;
+            self.pending_fast_queries = 0;
+            let elapsed_us = started_at.elapsed().as_micros() as u64;
+            self.metrics
+                .inc_queries_by_for_session(self.session_id, batch_count);
+            if let Some(ref qs) = self.local_plan_l1[l1_idx].plan.qs_entry {
+                let now_ms = self.query_store.epoch_ms_from(started_at);
+                self.query_store.record_entry_batch_for_session(
+                    qs,
+                    self.session_id,
+                    batch_count,
+                    elapsed_us.saturating_mul(batch_count),
+                    elapsed_us,
+                    now_ms,
+                );
+            }
+            self.metrics
+                .record_query_duration_for_session(self.session_id, elapsed_us);
+        } else {
+            self.pending_fast_queries += 1;
+        }
         Ok(Some(row_count))
     }
 
@@ -373,21 +546,38 @@ pub(super) fn collect_table_names_from_factor<'a>(f: &'a TableFactor, out: &mut 
     }
 }
 
+#[inline(always)]
+fn find_fast_rpc_arg_exact<'a>(
+    args: &[(&str, FastRpcVal<'a>)],
+    var_with_at: &str,
+    var_lower: &str,
+    pos: usize,
+) -> FastRpcVal<'a> {
+    if let Some((n, v)) = args.get(pos)
+        && (*n == var_with_at || n.is_empty() || *n == var_lower)
+    {
+        return *v;
+    }
+    find_fast_rpc_arg(args, var_lower, Some(pos))
+}
+
 #[inline]
 pub(super) fn find_fast_rpc_arg<'a>(
     args: &[(&str, FastRpcVal<'a>)],
     var_lower: &str,
     pos_opt: Option<usize>,
 ) -> FastRpcVal<'a> {
+    if let Some(pos) = pos_opt
+        && let Some((n, v)) = args.get(pos)
+        && (n.is_empty()
+            || *n == var_lower
+            || n.trim_start_matches('@').eq_ignore_ascii_case(var_lower))
+    {
+        return *v;
+    }
     if let Some((_, v)) = args.iter().find(|(n, _)| {
         !n.is_empty() && n.trim_start_matches('@').eq_ignore_ascii_case(var_lower)
     }) {
-        return *v;
-    }
-    if let Some(pos) = pos_opt
-        && let Some((n, v)) = args.get(pos)
-        && n.is_empty()
-    {
         return *v;
     }
     FastRpcVal::Null
@@ -677,6 +867,55 @@ pub(super) fn bind_fast_rpc_param_raw(
     }
 }
 
+#[inline(always)]
+unsafe fn read_fast_cell_direct<'a>(
+    raw_stmt: *mut rusqlite::ffi::sqlite3_stmt,
+    col_idx: std::ffi::c_int,
+    kind: FastColKind,
+    expected: &SqlType,
+) -> Result<FastCellRef<'a>, SqlError> {
+    use rusqlite::ffi;
+    let col_ty = unsafe { ffi::sqlite3_column_type(raw_stmt, col_idx) };
+    if col_ty == ffi::SQLITE_NULL {
+        return Ok(FastCellRef::Null);
+    }
+    match kind {
+        FastColKind::Int if col_ty == ffi::SQLITE_INTEGER => {
+            Ok(FastCellRef::Int(unsafe { ffi::sqlite3_column_int64(raw_stmt, col_idx) }))
+        }
+        FastColKind::Text if col_ty == ffi::SQLITE_TEXT => {
+            let ptr = unsafe { ffi::sqlite3_column_text(raw_stmt, col_idx) };
+            let len = unsafe { ffi::sqlite3_column_bytes(raw_stmt, col_idx) }.max(0) as usize;
+            if ptr.is_null() || len == 0 {
+                Ok(FastCellRef::Str(""))
+            } else {
+                let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+                // SAFETY: SQLite's UTF-8 database encoding stores valid UTF-8 for SQLITE_TEXT.
+                Ok(FastCellRef::Str(unsafe { std::str::from_utf8_unchecked(slice) }))
+            }
+        }
+        FastColKind::Bit if col_ty == ffi::SQLITE_INTEGER => {
+            Ok(FastCellRef::Bit(unsafe { ffi::sqlite3_column_int64(raw_stmt, col_idx) } != 0))
+        }
+        FastColKind::Float if col_ty == ffi::SQLITE_FLOAT => {
+            Ok(FastCellRef::Float(unsafe { ffi::sqlite3_column_double(raw_stmt, col_idx) }))
+        }
+        FastColKind::Blob if col_ty == ffi::SQLITE_BLOB => {
+            let ptr = unsafe { ffi::sqlite3_column_blob(raw_stmt, col_idx) } as *const u8;
+            let len = unsafe { ffi::sqlite3_column_bytes(raw_stmt, col_idx) }.max(0) as usize;
+            if ptr.is_null() || len == 0 {
+                Ok(FastCellRef::Bin(&[]))
+            } else {
+                Ok(FastCellRef::Bin(unsafe { std::slice::from_raw_parts(ptr, len) }))
+            }
+        }
+        _ => {
+            let raw = unsafe { raw_col_value_ref(raw_stmt, col_idx) };
+            sqlite_value_ref_to_fast_cell(raw, expected)
+        }
+    }
+}
+
 #[inline]
 pub(super) fn sqlite_value_ref_to_fast_cell<'a>(
     val: rusqlite::types::ValueRef<'a>,
@@ -813,4 +1052,474 @@ pub(super) fn builtin_static_sys_var(upper: &str) -> Option<(SqlType, SqlValue)>
         "TOTAL_WRITE" => Some((SqlType::Int, SqlValue::Int(0))),
         _ => None,
     }
+}
+
+#[inline]
+fn skip_ws(b: &[u8], mut i: usize) -> usize {
+    while i < b.len() && b[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+#[inline]
+fn is_ident_byte(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c == b'#'
+}
+
+#[inline]
+fn match_kw_ci(b: &[u8], i: usize, kw: &[u8]) -> Option<usize> {
+    let end = i + kw.len();
+    if end > b.len() {
+        return None;
+    }
+    if !b[i..end].eq_ignore_ascii_case(kw) {
+        return None;
+    }
+    if end < b.len() && is_ident_byte(b[end]) {
+        return None;
+    }
+    Some(end)
+}
+
+/// Parses a single-quoted SQL string (`N'...'` or `'...'`) with NO escaped `''` inside.
+/// Returns `(inner_str, next_pos)` with zero allocations.
+#[inline]
+fn parse_simple_quoted(sql: &str, mut i: usize) -> Option<(&str, usize)> {
+    let b = sql.as_bytes();
+    if i < b.len() && (b[i] == b'N' || b[i] == b'n') && i + 1 < b.len() && b[i + 1] == b'\'' {
+        i += 1;
+    }
+    if i >= b.len() || b[i] != b'\'' {
+        return None;
+    }
+    let start = i + 1;
+    i = start;
+    while i < b.len() {
+        if b[i] == b'\'' {
+            if i + 1 < b.len() && b[i + 1] == b'\'' {
+                // Escaped quote — bail to full parser.
+                return None;
+            }
+            return Some((&sql[start..i], i + 1));
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Zero-copy scanner for single-statement `SqlBatch` calls of the form:
+/// `EXEC[UTE] [sys.|dbo.]sp_executesql N'<stmt>', N'<pdef>', [@name =] <literal> [, ...][;]`
+fn try_scan_sql_batch_sp_executesql<'a>(
+    sql: &'a str,
+    out_args: &mut [(&'a str, FastRpcVal<'a>); 16],
+) -> Option<(&'a str, &'a str, usize)> {
+    let b = sql.as_bytes();
+    let mut i = skip_ws(b, 0);
+    if i >= b.len() {
+        return None;
+    }
+    // Quick first-byte reject ('E' / 'e')
+    if b[i] != b'E' && b[i] != b'e' {
+        return None;
+    }
+    i = match_kw_ci(b, i, b"EXECUTE").or_else(|| match_kw_ci(b, i, b"EXEC"))?;
+    i = skip_ws(b, i);
+
+    // Optional schema prefix `sys.` or `dbo.`
+    if let Some(after_schema) = match_kw_ci(b, i, b"sys").or_else(|| match_kw_ci(b, i, b"dbo")) {
+        let j = skip_ws(b, after_schema);
+        if j < b.len() && b[j] == b'.' {
+            i = skip_ws(b, j + 1);
+        }
+    }
+    i = match_kw_ci(b, i, b"sp_executesql")?;
+    i = skip_ws(b, i);
+
+    // Optional `@stmt =`
+    if i < b.len() && b[i] == b'@' {
+        let mut k = i + 1;
+        while k < b.len() && is_ident_byte(b[k]) {
+            k += 1;
+        }
+        if !sql[i..k].eq_ignore_ascii_case("@stmt")
+            && !sql[i..k].eq_ignore_ascii_case("@statement")
+        {
+            return None;
+        }
+        let eq = skip_ws(b, k);
+        if eq >= b.len() || b[eq] != b'=' {
+            return None;
+        }
+        i = skip_ws(b, eq + 1);
+    }
+
+    let (stmt_sql, next) = parse_simple_quoted(sql, i)?;
+    i = skip_ws(b, next);
+
+    // No params case: `EXEC sp_executesql N'SELECT ...'[;]`
+    if i >= b.len() {
+        return Some((stmt_sql, "", 0));
+    }
+    if b[i] == b';' {
+        i = skip_ws(b, i + 1);
+        return (i >= b.len()).then_some((stmt_sql, "", 0));
+    }
+    if b[i] != b',' {
+        return None;
+    }
+    i = skip_ws(b, i + 1);
+
+    // Optional `@params =`
+    if i < b.len() && b[i] == b'@' {
+        let mut k = i + 1;
+        while k < b.len() && is_ident_byte(b[k]) {
+            k += 1;
+        }
+        if !sql[i..k].eq_ignore_ascii_case("@params") {
+            return None;
+        }
+        let eq = skip_ws(b, k);
+        if eq >= b.len() || b[eq] != b'=' {
+            return None;
+        }
+        i = skip_ws(b, eq + 1);
+    }
+
+    let (pdef_sql, next) = parse_simple_quoted(sql, i)?;
+    i = skip_ws(b, next);
+
+    let mut n_args = 0usize;
+    while i < b.len() {
+        if b[i] == b';' {
+            i = skip_ws(b, i + 1);
+            return (i >= b.len()).then_some((stmt_sql, pdef_sql, n_args));
+        }
+        if b[i] != b',' || n_args >= out_args.len() {
+            return None;
+        }
+        i = skip_ws(b, i + 1);
+
+        // Optional `@name =`
+        let mut name = "";
+        if i < b.len() && b[i] == b'@' {
+            let start_name = i;
+            let mut k = i + 1;
+            while k < b.len() && is_ident_byte(b[k]) {
+                k += 1;
+            }
+            let eq = skip_ws(b, k);
+            if eq < b.len() && b[eq] == b'=' {
+                name = &sql[start_name..k];
+                i = skip_ws(b, eq + 1);
+            } else {
+                // Variable value — bail to full parser.
+                return None;
+            }
+        }
+
+        // Parse literal value: NULL | integer | N'...' | '...'
+        let val = if let Some(after_null) = match_kw_ci(b, i, b"NULL") {
+            i = after_null;
+            FastRpcVal::Null
+        } else if let Some((s, next_i)) = parse_simple_quoted(sql, i) {
+            i = next_i;
+            FastRpcVal::Str(s)
+        } else {
+            let num_start = i;
+            if i < b.len() && (b[i] == b'-' || b[i] == b'+') {
+                i += 1;
+            }
+            let dig_start = i;
+            while i < b.len() && b[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i == dig_start {
+                return None;
+            }
+            // Reject floats / expressions like `1.5` or `1 + 2`
+            if i < b.len() && (b[i] == b'.' || b[i] == b'e' || b[i] == b'E' || is_ident_byte(b[i])) {
+                return None;
+            }
+            let v: i64 = sql[num_start..i].parse().ok()?;
+            FastRpcVal::Int(v)
+        };
+
+        out_args[n_args] = (name, val);
+        n_args += 1;
+        i = skip_ws(b, i);
+        // Reject trailing OUT/OUTPUT or arithmetic operators
+        if i < b.len() && b[i] != b',' && b[i] != b';' {
+            return None;
+        }
+    }
+
+    Some((stmt_sql, pdef_sql, n_args))
+}
+
+const SP_PARAM_NAMES: [&str; 8] = [
+    "@__sp0", "@__sp1", "@__sp2", "@__sp3", "@__sp4", "@__sp5", "@__sp6", "@__sp7",
+];
+
+#[inline]
+fn is_safe_literal_terminator(b: &[u8], i: usize) -> bool {
+    let j = skip_ws(b, i);
+    if j >= b.len() {
+        return true;
+    }
+    match b[j] {
+        b';' | b')' => true,
+        _ => {
+            match_kw_ci(b, j, b"AND").is_some()
+                || match_kw_ci(b, j, b"OR").is_some()
+                || match_kw_ci(b, j, b"ORDER").is_some()
+                || match_kw_ci(b, j, b"GROUP").is_some()
+                || match_kw_ci(b, j, b"HAVING").is_some()
+                || match_kw_ci(b, j, b"OPTION").is_some()
+                || match_kw_ci(b, j, b"FOR").is_some()
+        }
+    }
+}
+
+/// Zero-allocation SQL Server Simple Parameterization for ad-hoc single-statement `SELECT`s.
+/// Normalizes safe integer and `N'...'` comparison literals inside top-level `WHERE` clauses
+/// into `@__sp0..@__sp7` so all distinct literal values share one compiled plan & prepared stmt.
+fn try_simple_parameterize<'a>(
+    sql: &'a str,
+    norm_sql: &mut String,
+    norm_pdef: &mut String,
+    out_args: &mut [(&'static str, FastRpcVal<'a>); 8],
+) -> usize {
+    let b = sql.as_bytes();
+    if b.len() > 4096 {
+        return 0;
+    }
+    let mut i = skip_ws(b, 0);
+    if i >= b.len() || (b[i] != b'S' && b[i] != b's') {
+        return 0;
+    }
+    let Some(after_sel) = match_kw_ci(b, i, b"SELECT") else {
+        return 0;
+    };
+    i = after_sel;
+
+    let mut paren_depth = 0u32;
+    let mut in_where = false;
+    let mut after_cmp = false;
+    let mut count = 0usize;
+    let mut last_copied = 0usize;
+
+    while i < b.len() {
+        let c = b[i];
+        // Bail on SQL comments (`--` or `/*`)
+        if (c == b'-' && i + 1 < b.len() && b[i + 1] == b'-')
+            || (c == b'/' && i + 1 < b.len() && b[i + 1] == b'*')
+        {
+            return 0;
+        }
+
+        // Skip bracketed identifiers `[...]`
+        if c == b'[' {
+            i += 1;
+            while i < b.len() && b[i] != b']' {
+                i += 1;
+            }
+            if i < b.len() {
+                i += 1;
+            }
+            after_cmp = false;
+            continue;
+        }
+
+        // Skip quoted strings `'...'` (outside parameterizable `N'...'`)
+        if c == b'\'' {
+            i += 1;
+            while i < b.len() {
+                if b[i] == b'\'' {
+                    if i + 1 < b.len() && b[i + 1] == b'\'' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            after_cmp = false;
+            continue;
+        }
+
+        // Skip double-quoted identifiers `"..."`
+        if c == b'"' {
+            i += 1;
+            while i < b.len() && b[i] != b'"' {
+                i += 1;
+            }
+            if i < b.len() {
+                i += 1;
+            }
+            after_cmp = false;
+            continue;
+        }
+
+        if c == b';' {
+            let tail = skip_ws(b, i + 1);
+            if tail < b.len() {
+                // Multi-statement batch — bail.
+                return 0;
+            }
+            break;
+        }
+
+        if c == b'(' {
+            paren_depth += 1;
+            after_cmp = false;
+            i += 1;
+            continue;
+        }
+        if c == b')' {
+            paren_depth = paren_depth.saturating_sub(1);
+            after_cmp = false;
+            i += 1;
+            continue;
+        }
+
+        if c.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+
+        if in_where && paren_depth == 0 {
+            if after_cmp && count < out_args.len() {
+                // 1) Integer literal: `-?\d+`
+                if c.is_ascii_digit()
+                    || (c == b'-' && i + 1 < b.len() && b[i + 1].is_ascii_digit())
+                {
+                    let lit_start = i;
+                    let mut j = if c == b'-' { i + 1 } else { i };
+                    while j < b.len() && b[j].is_ascii_digit() {
+                        j += 1;
+                    }
+                    let bad_suffix = j < b.len()
+                        && (b[j] == b'.'
+                            || b[j] == b'e'
+                            || b[j] == b'E'
+                            || is_ident_byte(b[j]));
+                    if !bad_suffix
+                        && is_safe_literal_terminator(b, j)
+                        && let Ok(v) = sql[lit_start..j].parse::<i64>()
+                    {
+                        if count == 0 {
+                            norm_sql.clear();
+                            norm_pdef.clear();
+                        } else {
+                            norm_pdef.push_str(", ");
+                        }
+                        norm_sql.push_str(&sql[last_copied..lit_start]);
+                        let pname = SP_PARAM_NAMES[count];
+                        norm_sql.push_str(pname);
+                        norm_pdef.push_str(pname);
+                        if i32::try_from(v).is_ok() {
+                            norm_pdef.push_str(" INT");
+                        } else {
+                            norm_pdef.push_str(" BIGINT");
+                        }
+                        out_args[count] = (pname, FastRpcVal::Int(v));
+                        count += 1;
+                        last_copied = j;
+                        i = j;
+                        after_cmp = false;
+                        continue;
+                    }
+                    i = j;
+                    after_cmp = false;
+                    continue;
+                }
+
+                // 2) Unicode string literal: `N'...'` (no escaped `''`)
+                if (c == b'N' || c == b'n')
+                    && i + 1 < b.len()
+                    && b[i + 1] == b'\''
+                    && let Some((inner, j)) = parse_simple_quoted(sql, i)
+                    && is_safe_literal_terminator(b, j)
+                {
+                    if count == 0 {
+                        norm_sql.clear();
+                        norm_pdef.clear();
+                    } else {
+                        norm_pdef.push_str(", ");
+                    }
+                    norm_sql.push_str(&sql[last_copied..i]);
+                    let pname = SP_PARAM_NAMES[count];
+                    norm_sql.push_str(pname);
+                    norm_pdef.push_str(pname);
+                    norm_pdef.push_str(" NVARCHAR(4000)");
+                    out_args[count] = (pname, FastRpcVal::Str(inner));
+                    count += 1;
+                    last_copied = j;
+                    i = j;
+                    after_cmp = false;
+                    continue;
+                }
+            }
+
+            // Comparison operators: `=`, `<>`, `!=`, `<`, `<=`, `>`, `>=`
+            if c == b'=' {
+                after_cmp = true;
+                i += 1;
+                continue;
+            }
+            if c == b'!' && i + 1 < b.len() && b[i + 1] == b'=' {
+                after_cmp = true;
+                i += 2;
+                continue;
+            }
+            if c == b'<' || c == b'>' {
+                after_cmp = true;
+                if i + 1 < b.len() && (b[i + 1] == b'=' || (c == b'<' && b[i + 1] == b'>')) {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+        }
+
+        // Identifiers / keywords
+        if c.is_ascii_alphabetic() || c == b'_' || c == b'@' {
+            let start = i;
+            i += 1;
+            while i < b.len() && is_ident_byte(b[i]) {
+                i += 1;
+            }
+            after_cmp = false;
+            if paren_depth == 0 {
+                let word = &b[start..i];
+                if !in_where {
+                    if word.eq_ignore_ascii_case(b"WHERE") {
+                        in_where = true;
+                    }
+                } else if word.eq_ignore_ascii_case(b"GROUP")
+                    || word.eq_ignore_ascii_case(b"ORDER")
+                    || word.eq_ignore_ascii_case(b"HAVING")
+                    || word.eq_ignore_ascii_case(b"UNION")
+                    || word.eq_ignore_ascii_case(b"EXCEPT")
+                    || word.eq_ignore_ascii_case(b"INTERSECT")
+                    || word.eq_ignore_ascii_case(b"OPTION")
+                    || word.eq_ignore_ascii_case(b"FOR")
+                {
+                    in_where = false;
+                }
+            }
+            continue;
+        }
+
+        after_cmp = false;
+        i += 1;
+    }
+
+    if count > 0 {
+        norm_sql.push_str(&sql[last_copied..]);
+    }
+    count
 }

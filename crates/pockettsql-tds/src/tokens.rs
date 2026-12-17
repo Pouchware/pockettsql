@@ -64,6 +64,21 @@ pub fn write_us_varchar(buf: &mut Vec<u8>, s: &str) {
 }
 
 #[inline]
+fn push_ascii_as_utf16le(buf: &mut Vec<u8>, bytes: &[u8]) {
+    let n = bytes.len();
+    buf.reserve(n * 2);
+    let base = buf.len();
+    // SAFETY: We just reserved `n * 2` bytes and write every byte in `base..base + n * 2`.
+    unsafe {
+        let dst = buf.as_mut_ptr().add(base);
+        for (i, &b) in bytes.iter().enumerate() {
+            dst.add(i * 2).write(b);
+            dst.add(i * 2 + 1).write(0);
+        }
+        buf.set_len(base + n * 2);
+    }
+}
+
 fn write_str_utf16le_varlen(buf: &mut Vec<u8>, s: &str, max_bytes: usize) {
     let len_pos = buf.len();
     buf.extend_from_slice(&0_u16.to_le_bytes());
@@ -71,11 +86,7 @@ fn write_str_utf16le_varlen(buf: &mut Vec<u8>, s: &str, max_bytes: usize) {
     let mut written_bytes = 0usize;
     if s.is_ascii() {
         let take = s.len().min(max_cch);
-        buf.reserve(take * 2);
-        for &b in &s.as_bytes()[..take] {
-            buf.push(b);
-            buf.push(0);
-        }
+        push_ascii_as_utf16le(buf, &s.as_bytes()[..take]);
         written_bytes = take * 2;
     } else {
         for u in s.encode_utf16() {
@@ -110,11 +121,7 @@ fn write_str_utf16le_plp_aligned(buf: &mut Vec<u8>, s: &str, max_body: usize) {
             let take_chars = (raw.len() - off).min((max_chunk_bytes / 2).max(1));
             let chunk_bytes = (take_chars * 2) as u32;
             buf.extend_from_slice(&chunk_bytes.to_le_bytes());
-            buf.reserve(chunk_bytes as usize);
-            for &b in &raw[off..off + take_chars] {
-                buf.push(b);
-                buf.push(0);
-            }
+            push_ascii_as_utf16le(buf, &raw[off..off + take_chars]);
             off += take_chars;
         }
         buf.extend_from_slice(&0_u32.to_le_bytes());

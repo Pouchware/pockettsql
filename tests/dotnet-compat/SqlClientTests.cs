@@ -500,7 +500,7 @@ public sealed class SqlClientTests(PocketTSQLServerFixture fx)
 
         try
         {
-            var strictCs = $"Server=127.0.0.1,{port};HostNameInCertificate=localhost;Database=master;User Id=sa;Password=StrongTds8Pass!2026;Encrypt=Strict;ServerCertificate={certPath};Pooling=False;Connect Timeout=10;";
+            var strictCs = $"Server=localhost,{port};Database=master;User Id=sa;Password=StrongTds8Pass!2026;Encrypt=Strict;ServerCertificate={certPath};Pooling=False;Connect Timeout=10;";
             var deadline = DateTime.UtcNow.AddSeconds(15);
             Exception? lastErr = null;
             var connected = false;

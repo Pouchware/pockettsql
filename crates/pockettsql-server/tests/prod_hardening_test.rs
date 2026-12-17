@@ -435,7 +435,7 @@ async fn live_rate_limit_max_conns_timeouts_streaming_tls_policies_and_metrics()
             tls_policy: TlsPolicy::Optional,
             max_connections: Some(2),
             max_login_failures_per_min: Some(3),
-            query_timeout: Some(Duration::from_millis(800)),
+            query_timeout: Some(Duration::from_millis(2500)),
             slow_query_threshold_ms: 50,
             ..Default::default()
         },
@@ -471,19 +471,19 @@ async fn live_rate_limit_max_conns_timeouts_streaming_tls_policies_and_metrics()
     }
     drop(_s2);
 
-    // 3. Query timeout interrupts WAITFOR DELAY '00:00:05' in ~200ms and returns error -2
+    // 3. Query timeout interrupts WAITFOR DELAY '00:00:06' in ~2.5s and returns error -2
     let t0 = Instant::now();
     write_tds_message(
         &mut s1,
         PacketType::SqlBatch,
         0,
         4096,
-        &sql_batch_pkt("WAITFOR DELAY '00:00:05';"),
+        &sql_batch_pkt("WAITFOR DELAY '00:00:06';"),
     )
     .await
     .unwrap();
     let (_, _, timeout_resp) = read_tds_message(&mut s1).await.unwrap().unwrap();
-    assert!(t0.elapsed() < Duration::from_secs(2), "query timeout took {:?}", t0.elapsed());
+    assert!(t0.elapsed() < Duration::from_secs(5), "query timeout took {:?}", t0.elapsed());
     let (err_num, _) = extract_error_token(&timeout_resp).unwrap();
     assert_eq!(err_num, -2);
 

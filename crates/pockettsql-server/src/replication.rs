@@ -380,7 +380,7 @@ impl ClusterNode {
         let mut coord_shutdown = shutdown_rx;
         tokio::spawn(async move {
             let mut hb_ticker = tokio::time::interval(Duration::from_millis(100));
-            let base_timeout_ms = 750 + (coord_node.node_id % 4) * 180;
+            let base_timeout_ms = 1500 + (coord_node.node_id % 4) * 300;
             loop {
                 tokio::select! {
                     _ = coord_shutdown.changed() => {

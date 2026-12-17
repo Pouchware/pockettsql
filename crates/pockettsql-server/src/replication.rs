@@ -690,7 +690,7 @@ impl ClusterNode {
                         addr,
                         s.snapshot_index,
                         s.snapshot_index,
-                        5000,
+                        10_000,
                         json!({
                             "type": "InstallSnapshot",
                             "term": s.current_term,

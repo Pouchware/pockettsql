@@ -292,6 +292,57 @@ impl Drop for ActiveConnGuard {
     }
 }
 
+thread_local! {
+    static DEDICATED_IO_SHARD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks the current OS thread as a dedicated per-core TDS I/O shard so inline fast-path
+/// execution is enabled even on `current_thread` Tokio runtimes.
+pub fn set_dedicated_io_shard(enabled: bool) {
+    DEDICATED_IO_SHARD.with(|c| c.set(enabled));
+}
+
+#[inline]
+async fn write_tabular_fast(
+    stream: &mut TdsStream,
+    spid: u16,
+    max_packet_size: usize,
+    payload: &[u8],
+    pkt_scratch: &mut Vec<u8>,
+) -> std::io::Result<()> {
+    let max_body = max_packet_size.saturating_sub(PacketHeader::SIZE).max(512);
+    if !payload.is_empty() && payload.len() <= max_body {
+        let hdr_bytes = PacketHeader {
+            packet_type: PacketType::TabularResult,
+            status: 0x01,
+            length: (PacketHeader::SIZE + payload.len()) as u16,
+            spid,
+            packet_id: 1,
+            window: 0,
+        }
+        .to_bytes();
+        let total = PacketHeader::SIZE + payload.len();
+        let bufs = [
+            std::io::IoSlice::new(&hdr_bytes),
+            std::io::IoSlice::new(payload),
+        ];
+        if let Some(Ok(n)) = stream.try_write_vectored_plain(&bufs)
+            && n == total
+        {
+            return Ok(());
+        }
+    }
+    write_tds_message_buf(
+        stream,
+        PacketType::TabularResult,
+        spid,
+        max_packet_size,
+        payload,
+        pkt_scratch,
+    )
+    .await
+}
+
 pub async fn handle_connection(
     tcp: TcpStream,
     engine: Arc<Engine>,
@@ -646,8 +697,9 @@ pub async fn handle_connection_with_limits(
     let mut pkt_scratch = Vec::with_capacity(4096);
     let mut rpc_scratch = RpcFastScratch::with_default_cap();
     let max_msg_bytes = limits.max_message_bytes;
-    let allow_inline_runtime = tokio::runtime::Handle::current().runtime_flavor()
-        == tokio::runtime::RuntimeFlavor::MultiThread;
+    let allow_inline_runtime = DEDICATED_IO_SHARD.with(|c| c.get())
+        || tokio::runtime::Handle::current().runtime_flavor()
+            == tokio::runtime::RuntimeFlavor::MultiThread;
 
     let metrics_ref = Arc::clone(engine.metrics());
     loop {
@@ -729,9 +781,8 @@ pub async fn handle_connection_with_limits(
                     Ok(Some(row_count)) => {
                         read_buf.advance(pkt_len);
                         encode_done(&mut resp_buf, 0xFD, 0x0010, 0x00C1, row_count);
-                        write_tds_message_buf(
+                        write_tabular_fast(
                             &mut stream,
-                            PacketType::TabularResult,
                             spid,
                             max_packet_size,
                             &resp_buf,
@@ -784,9 +835,8 @@ pub async fn handle_connection_with_limits(
                             read_buf.advance(pkt_len);
                             encode_done(&mut resp_buf, 0xFF, 0x0011, 0x00C1, row_count);
                             encode_done(&mut resp_buf, 0xFE, 0x0000, 0x00E0, 0);
-                            write_tds_message_buf(
+                            write_tabular_fast(
                                 &mut stream,
-                                PacketType::TabularResult,
                                 spid,
                                 max_packet_size,
                                 &resp_buf,

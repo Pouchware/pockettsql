@@ -399,6 +399,16 @@ impl AsyncRead for TdsStream {
     }
 }
 
+impl TdsStream {
+    #[inline]
+    pub fn try_write_vectored_plain(&self, bufs: &[io::IoSlice<'_>]) -> Option<io::Result<usize>> {
+        match self {
+            TdsStream::Plain(s) => Some(s.try_write_vectored(bufs)),
+            _ => None,
+        }
+    }
+}
+
 impl AsyncWrite for TdsStream {
     fn poll_write(
         self: Pin<&mut Self>,

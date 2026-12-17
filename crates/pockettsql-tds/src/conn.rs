@@ -3,7 +3,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bytes::BytesMut;
+use bytes::{Buf, BytesMut};
 use pockettsql_engine::{CompiledRowSink, Engine, FastCellRef, FastRpcVal, Session};
 use pockettsql_types::{ColumnMeta, ExecOutput, SqlError};
 use parking_lot::Mutex;
@@ -15,9 +15,9 @@ use crate::bulk::parse_bulk_load_payload;
 use crate::fedauth::{FedAuthConfig, validate_fedauth_jwt_async};
 use crate::login7::{decode_utf16le, decode_utf16le_into, parse_login7};
 use crate::packet::{
-    DEFAULT_MAX_TDS_MESSAGE_BYTES, PacketHeader, PacketType, TdsStreamWriter,
-    read_tds_message_into, read_tds_message_limited, skip_all_headers, write_tds_message,
-    write_tds_message_buf,
+    DEFAULT_MAX_TDS_MESSAGE_BYTES, PacketHeader, PacketType, TdsMsgSpan, TdsStreamWriter,
+    read_tds_message_into, read_tds_message_limited, read_tds_message_span, skip_all_headers,
+    write_tds_message, write_tds_message_buf,
 };
 use crate::prelogin::{
     ENCRYPT_ON, build_prelogin_response_with, negotiate_encryption_with_policy, parse_prelogin,
@@ -651,18 +651,25 @@ pub async fn handle_connection_with_limits(
 
     let metrics_ref = Arc::clone(engine.metrics());
     loop {
-        shrink_connection_buffers(
-            &mut read_buf,
-            &mut payload_scratch,
-            &mut sql_scratch,
-            &mut resp_buf,
-            &mut pkt_scratch,
-            &mut rpc_scratch,
-        );
-        let next_msg = if let Some(idle) = limits.idle_timeout {
+        if read_buf.capacity() > 64 * 1024
+            || payload_scratch.capacity() > 64 * 1024
+            || resp_buf.capacity() > 64 * 1024
+            || pkt_scratch.capacity() > 64 * 1024
+            || sql_scratch.capacity() > 16 * 1024
+        {
+            shrink_connection_buffers(
+                &mut read_buf,
+                &mut payload_scratch,
+                &mut sql_scratch,
+                &mut resp_buf,
+                &mut pkt_scratch,
+                &mut rpc_scratch,
+            );
+        }
+        let next_span = if let Some(idle) = limits.idle_timeout {
             match tokio::time::timeout(
                 idle,
-                read_tds_message_into(&mut stream, &mut read_buf, max_msg_bytes, &mut payload_scratch),
+                read_tds_message_span(&mut stream, &mut read_buf, max_msg_bytes, &mut payload_scratch),
             )
             .await
             {
@@ -673,11 +680,20 @@ pub async fn handle_connection_with_limits(
                 }
             }
         } else {
-            read_tds_message_into(&mut stream, &mut read_buf, max_msg_bytes, &mut payload_scratch).await?
+            read_tds_message_span(&mut stream, &mut read_buf, max_msg_bytes, &mut payload_scratch).await?
         };
 
-        let Some((pkt_type, pkt_status)) = next_msg else {
+        let Some(span) = next_span else {
             break;
+        };
+
+        let (pkt_type, pkt_status, inline_pkt_len) = match span {
+            TdsMsgSpan::Inline {
+                pkt_type,
+                status,
+                pkt_len,
+            } => (pkt_type, status, Some(pkt_len)),
+            TdsMsgSpan::Assembled { pkt_type, status } => (pkt_type, status, None),
         };
 
         let spid = session.session_id as u16;
@@ -689,6 +705,122 @@ pub async fn handle_connection_with_limits(
             && session.trancount() == 0
             && !session.has_replication_hook()
             && can_reset;
+
+        // Fast zero-copy single-packet dispatch for SqlBatch & Rpc before falling back to payload_scratch.
+        if let Some(pkt_len) = inline_pkt_len {
+            if can_base_inline && (pkt_status & 0x18) == 0 && pkt_type == PacketType::SqlBatch {
+                let body = skip_all_headers(&read_buf[PacketHeader::SIZE..pkt_len]);
+                decode_utf16le_into(body, &mut sql_scratch);
+                resp_buf.clear();
+                let mut sink = TdsDirectRowSink {
+                    buf: &mut resp_buf,
+                    client_ce,
+                    max_body,
+                    rows: 0,
+                    aborted: false,
+                };
+                match session.execute_compiled_select_streaming(
+                    &sql_scratch,
+                    "",
+                    &[],
+                    client_ce,
+                    &mut sink,
+                ) {
+                    Ok(Some(row_count)) => {
+                        read_buf.advance(pkt_len);
+                        encode_done(&mut resp_buf, 0xFD, 0x0010, 0x00C1, row_count);
+                        write_tds_message_buf(
+                            &mut stream,
+                            PacketType::TabularResult,
+                            spid,
+                            max_packet_size,
+                            &resp_buf,
+                            &mut pkt_scratch,
+                        )
+                        .await?;
+                        continue;
+                    }
+                    Ok(None) => {
+                        resp_buf.clear();
+                    }
+                    Err(err) => {
+                        read_buf.advance(pkt_len);
+                        resp_buf.clear();
+                        encode_error(&mut resp_buf, &err);
+                        encode_done(&mut resp_buf, 0xFD, 0x0002, 0x0000, 0);
+                        write_tds_message_buf(
+                            &mut stream,
+                            PacketType::TabularResult,
+                            spid,
+                            max_packet_size,
+                            &resp_buf,
+                            &mut pkt_scratch,
+                        )
+                        .await?;
+                        continue;
+                    }
+                }
+            } else if can_base_inline && (pkt_status & 0x18) == 0 && pkt_type == PacketType::Rpc {
+                let body = skip_all_headers(&read_buf[PacketHeader::SIZE..pkt_len]);
+                if let Some(fast_exec) = try_parse_sp_executesql_fast(body, &mut rpc_scratch) {
+                    let mut stack_args = [("", FastRpcVal::Null); 32];
+                    let n_args = fast_exec.fill_args(&mut stack_args);
+                    resp_buf.clear();
+                    let mut sink = TdsDirectRowSink {
+                        buf: &mut resp_buf,
+                        client_ce,
+                        max_body,
+                        rows: 0,
+                        aborted: false,
+                    };
+                    match session.execute_compiled_select_streaming(
+                        fast_exec.stmt_sql,
+                        fast_exec.pdef_sql,
+                        &stack_args[..n_args],
+                        client_ce,
+                        &mut sink,
+                    ) {
+                        Ok(Some(row_count)) => {
+                            read_buf.advance(pkt_len);
+                            encode_done(&mut resp_buf, 0xFF, 0x0011, 0x00C1, row_count);
+                            encode_done(&mut resp_buf, 0xFE, 0x0000, 0x00E0, 0);
+                            write_tds_message_buf(
+                                &mut stream,
+                                PacketType::TabularResult,
+                                spid,
+                                max_packet_size,
+                                &resp_buf,
+                                &mut pkt_scratch,
+                            )
+                            .await?;
+                            continue;
+                        }
+                        Ok(None) => {
+                            resp_buf.clear();
+                        }
+                        Err(err) => {
+                            read_buf.advance(pkt_len);
+                            resp_buf.clear();
+                            encode_error(&mut resp_buf, &err);
+                            encode_done(&mut resp_buf, 0xFE, 0x0002, 0x00E0, 0);
+                            write_tds_message_buf(
+                                &mut stream,
+                                PacketType::TabularResult,
+                                spid,
+                                max_packet_size,
+                                &resp_buf,
+                                &mut pkt_scratch,
+                            )
+                            .await?;
+                            continue;
+                        }
+                    }
+                }
+            }
+            payload_scratch.clear();
+            payload_scratch.extend_from_slice(&read_buf[PacketHeader::SIZE..pkt_len]);
+            read_buf.advance(pkt_len);
+        }
 
         match pkt_type {
             PacketType::SqlBatch => {

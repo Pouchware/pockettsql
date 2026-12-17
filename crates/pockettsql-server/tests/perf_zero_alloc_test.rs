@@ -649,9 +649,90 @@ async fn high_concurrency_flat_rss_and_throughput() {
         elapsed.as_secs_f64()
     );
 
-    drop(done_clients);
+    // Wave 3: Pure OLTP 64-conn (no 196 KiB BigPayloads) to isolate OLTP TCP throughput
+    let pure_start = Instant::now();
+    let mut pure_set = tokio::task::JoinSet::new();
+    for (idx, mut client) in done_clients.into_iter().enumerate() {
+        pure_set.spawn(async move {
+            for i in 0..LOAD_PER_CONN {
+                let id = ((idx * 53 + i) % 5000) + 1;
+                let sql = format!("SELECT Id, Val, Payload FROM dbo.BenchItems WHERE Id = {id}");
+                let rs = client.query(&sql).await.unwrap();
+                debug_assert_eq!(rs.rows.len(), 1);
+            }
+            client
+        });
+    }
+    let mut done_pure = Vec::with_capacity(CONNS);
+    while let Some(res) = pure_set.join_next().await {
+        done_pure.push(res.unwrap());
+    }
+    let pure_elapsed = pure_start.elapsed();
+    let pure_qps = total_queries as f64 / pure_elapsed.as_secs_f64();
+    println!(
+        "[perf_zero_alloc_test] 64-conn PURE-OLTP TCP: queries={total_queries}, elapsed={:.3}s, qps={pure_qps:.1}",
+        pure_elapsed.as_secs_f64()
+    );
+
+    drop(done_pure);
     let _ = shutdown_tx.send(true);
     let _ = srv_handle.await;
+
+    // Raw TCP 64-conn loopback echo ceiling on this exact 8-thread Tokio runtime
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = listener.local_addr().unwrap();
+        let accept_task = tokio::spawn(async move {
+            let mut tasks = Vec::new();
+            for _ in 0..CONNS {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let _ = s.set_nodelay(true);
+                tasks.push(tokio::spawn(async move {
+                    let mut buf = [0u8; 256];
+                    loop {
+                        let n = match s.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => n,
+                        };
+                        if s.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                }));
+            }
+            tasks
+        });
+        let mut echo_clients = Vec::with_capacity(CONNS);
+        for _ in 0..CONNS {
+            let s = tokio::net::TcpStream::connect(echo_addr).await.unwrap();
+            let _ = s.set_nodelay(true);
+            echo_clients.push(s);
+        }
+        let _srv_tasks = accept_task.await.unwrap();
+        let echo_start = Instant::now();
+        let mut echo_set = tokio::task::JoinSet::new();
+        for mut s in echo_clients {
+            echo_set.spawn(async move {
+                let req = [0x41u8; 140];
+                let mut resp = [0u8; 140];
+                for _ in 0..LOAD_PER_CONN {
+                    s.write_all(&req).await.unwrap();
+                    s.read_exact(&mut resp).await.unwrap();
+                }
+            });
+        }
+        while let Some(r) = echo_set.join_next().await {
+            r.unwrap();
+        }
+        let echo_elapsed = echo_start.elapsed();
+        let echo_qps = total_queries as f64 / echo_elapsed.as_secs_f64();
+        println!(
+            "[perf_zero_alloc_test] 64-conn RAW-TCP-ECHO ceiling: queries={total_queries}, elapsed={:.3}s, qps={echo_qps:.1} (pockettsql pure-OLTP = {:.1}% of raw TCP echo!)",
+            echo_elapsed.as_secs_f64(),
+            (pure_qps / echo_qps) * 100.0,
+        );
+    }
 
     assert!(
         rss_after_warmup > 0 && rss_after_load > 0,

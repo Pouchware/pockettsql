@@ -279,10 +279,7 @@ fn writer_loop(
         }
 
         if !batch.is_empty() {
-            let n_ops = batch.len() as u64;
-            execute_group_commit_batch(&mut conn, batch);
-            coord.batches_committed.fetch_add(1, Ordering::Relaxed);
-            coord.ops_committed.fetch_add(n_ops, Ordering::Relaxed);
+            execute_group_commit_batch(&mut conn, batch, &coord);
         }
 
         if let Some(ack) = shutdown_ack {
@@ -295,7 +292,12 @@ fn writer_loop(
 
 type WriteResult = Result<(usize, i64), rusqlite::Error>;
 
-fn execute_group_commit_batch(conn: &mut Connection, batch: Vec<WriteRequest>) {
+fn execute_group_commit_batch(
+    conn: &mut Connection,
+    batch: Vec<WriteRequest>,
+    coord: &WriteCoordinator,
+) {
+    let n_ops = batch.len() as u64;
     if let Err(e) = conn.execute_batch("BEGIN IMMEDIATE;") {
         let msg = e.to_string();
         for req in batch {
@@ -333,6 +335,8 @@ fn execute_group_commit_batch(conn: &mut Connection, batch: Vec<WriteRequest>) {
 
     match conn.execute_batch("COMMIT;") {
         Ok(()) => {
+            coord.batches_committed.fetch_add(1, Ordering::Release);
+            coord.ops_committed.fetch_add(n_ops, Ordering::Release);
             for (reply, res) in outcomes {
                 let _ = reply.send(res);
             }

@@ -175,23 +175,30 @@ pub fn deobfuscate_password(bytes: &[u8]) -> String {
 #[inline]
 pub fn append_utf16le_into(bytes: &[u8], out: &mut String) {
     let pairs = bytes.as_chunks::<2>().0;
-    let mut is_ascii = true;
-    for chunk in pairs {
-        if chunk[1] != 0 || chunk[0] >= 0x80 {
-            is_ascii = false;
-            break;
+    out.reserve(pairs.len());
+    let vec = unsafe { out.as_mut_vec() };
+    let base = vec.len();
+    let mut i = 0usize;
+    // Fast single-pass ASCII path (no per-byte capacity checks).
+    unsafe {
+        let dst = vec.as_mut_ptr().add(base);
+        while i < pairs.len() {
+            let lo = pairs[i][0];
+            let hi = pairs[i][1];
+            if (hi | (lo & 0x80)) != 0 {
+                break;
+            }
+            dst.add(i).write(lo);
+            i += 1;
         }
+        vec.set_len(base + i);
     }
-    if is_ascii {
-        out.reserve(bytes.len() / 2);
-        let vec = unsafe { out.as_mut_vec() };
-        for chunk in pairs {
-            vec.push(chunk[0]);
-        }
+    if i == pairs.len() {
         return;
     }
-    out.reserve(bytes.len());
-    for r in std::char::decode_utf16(pairs.iter().map(|c| u16::from_le_bytes(*c))) {
+    let rem = &pairs[i..];
+    out.reserve(rem.len() * 3);
+    for r in std::char::decode_utf16(rem.iter().map(|c| u16::from_le_bytes(*c))) {
         out.push(r.unwrap_or(char::REPLACEMENT_CHARACTER));
     }
 }

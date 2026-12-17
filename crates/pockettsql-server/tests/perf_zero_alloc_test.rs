@@ -120,6 +120,20 @@ impl CompiledRowSink for TestTdsSink<'_> {
     }
 
     #[inline]
+    fn on_columns_cached(
+        &mut self,
+        cols: &[ColumnMeta],
+        wire_cache: &std::sync::OnceLock<Box<[u8]>>,
+    ) {
+        let bytes = wire_cache.get_or_init(|| {
+            let mut tmp = Vec::with_capacity(cols.len() * 32 + 16);
+            encode_colmetadata_ext(&mut tmp, cols, self.client_ce);
+            tmp.into_boxed_slice()
+        });
+        self.buf.extend_from_slice(bytes);
+    }
+
+    #[inline]
     fn on_row_start(&mut self) {
         self.buf.push(0xD1);
         self.rows += 1;
@@ -647,5 +661,221 @@ async fn high_concurrency_flat_rss_and_throughput() {
         rss_delta_bytes < 12 * 1024 * 1024,
         "Expected RSS growth across 64 concurrent connections < 12 MiB, got {} bytes",
         rss_delta_bytes
+    );
+}
+
+struct NullBenchSink {
+    rows: u64,
+    checksum: u64,
+}
+
+impl CompiledRowSink for NullBenchSink {
+    #[inline]
+    fn on_columns(&mut self, _cols: &[ColumnMeta]) {}
+    #[inline]
+    fn on_columns_cached(
+        &mut self,
+        _cols: &[ColumnMeta],
+        _wire_cache: &std::sync::OnceLock<Box<[u8]>>,
+    ) {}
+    #[inline]
+    fn on_row_start(&mut self) {
+        self.rows += 1;
+    }
+    #[inline]
+    fn on_cell(&mut self, _col: &ColumnMeta, cell: FastCellRef<'_>) {
+        match cell {
+            FastCellRef::Int(v) => self.checksum = self.checksum.wrapping_add(v as u64),
+            FastCellRef::Str(s) => self.checksum = self.checksum.wrapping_add(s.len() as u64),
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn raw_sqlite_vs_pockettsql_engine_qps() {
+    let _serial_guard = PERF_TEST_MUTEX.lock().await;
+    let dir = TempDirGuard::new("pockettsql_vs_raw");
+    let instance = Arc::new(Instance::open_dir(&dir.0).unwrap());
+    let engine = Arc::new(Engine::new(Arc::clone(&instance)));
+
+    {
+        let mut setup = engine.open_session("master", "sa").unwrap();
+        setup
+            .execute_batch(
+                "CREATE TABLE dbo.BenchItems (
+                    Id INT PRIMARY KEY,
+                    Val INT NOT NULL,
+                    Payload NVARCHAR(200) NOT NULL
+                );
+                ;WITH N AS (
+                    SELECT 1 AS n
+                    UNION ALL
+                    SELECT n + 1 FROM N WHERE n < 5000
+                )
+                INSERT INTO dbo.BenchItems (Id, Val, Payload)
+                SELECT n, n * 7, CONCAT(N'item_', CAST(n AS NVARCHAR(16)))
+                FROM N
+                OPTION (MAXRECURSION 5000);",
+            )
+            .unwrap();
+    }
+
+    let db_path = dir.0.join("master.db");
+    const ITERS_1T: usize = 50_000;
+    const THREADS: usize = 8;
+    const ITERS_MT: usize = 25_000;
+
+    // 1) Raw rusqlite (1 thread, prepared stmt, reading all 3 columns)
+    let raw_1t_qps = {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let _ = conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA cache_size = -16000; PRAGMA temp_store = MEMORY;");
+        let mut stmt = conn
+            .prepare_cached("SELECT \"Id\", \"Val\", \"Payload\" FROM \"dbo__BenchItems\" WHERE \"Id\" = ?1")
+            .unwrap();
+        let mut checksum = 0u64;
+        let t0 = Instant::now();
+        for i in 0..ITERS_1T {
+            let id = ((i % 5000) + 1) as i64;
+            let mut rows = stmt.query([id]).unwrap();
+            while let Some(r) = rows.next().unwrap() {
+                let c0: i64 = r.get_unwrap(0);
+                let c1: i64 = r.get_unwrap(1);
+                let c2 = r.get_ref_unwrap(2).as_str().unwrap().len() as u64;
+                checksum = checksum.wrapping_add(c0 as u64 + c1 as u64 + c2);
+            }
+        }
+        let dt = t0.elapsed();
+        assert!(checksum > 0);
+        ITERS_1T as f64 / dt.as_secs_f64()
+    };
+
+    // 2) pockettsql Engine RPC (1 thread, parameterized sp_executesql)
+    let pockettsql_rpc_1t_qps = {
+        let mut sess = engine.open_session("master", "sa").unwrap();
+        let stmt_sql = "SELECT Id, Val, Payload FROM dbo.BenchItems WHERE Id = @id";
+        let pdef_sql = "@id INT";
+        let mut sink = NullBenchSink { rows: 0, checksum: 0 };
+        for i in 0..16 {
+            let args = [("@id", FastRpcVal::Int((i % 5000 + 1) as i64))];
+            let r = sess.execute_compiled_select_streaming(stmt_sql, pdef_sql, &args, false, &mut sink).unwrap();
+            assert_eq!(r, Some(1));
+        }
+        sink.rows = 0;
+        let t0 = Instant::now();
+        for i in 0..ITERS_1T {
+            let id = ((i % 5000) + 1) as i64;
+            let args = [("@id", FastRpcVal::Int(id))];
+            let r = sess.execute_compiled_select_streaming(stmt_sql, pdef_sql, &args, false, &mut sink).unwrap();
+            debug_assert_eq!(r, Some(1));
+        }
+        let dt = t0.elapsed();
+        assert_eq!(sink.rows, ITERS_1T as u64);
+        assert!(sink.checksum > 0);
+        ITERS_1T as f64 / dt.as_secs_f64()
+    };
+
+    // 3) pockettsql Engine Ad-hoc SqlBatch (1 thread, Simple Parameterization)
+    let pockettsql_adhoc_1t_qps = {
+        let mut sess = engine.open_session("master", "sa").unwrap();
+        let queries: Vec<String> = (1..=5000)
+            .map(|id| format!("SELECT Id, Val, Payload FROM dbo.BenchItems WHERE Id = {id}"))
+            .collect();
+        let mut sink = NullBenchSink { rows: 0, checksum: 0 };
+        for q in &queries[..16] {
+            let r = sess.execute_compiled_select_streaming(q, "", &[], false, &mut sink).unwrap();
+            assert_eq!(r, Some(1));
+        }
+        sink.rows = 0;
+        let t0 = Instant::now();
+        for i in 0..ITERS_1T {
+            let q = &queries[i % 5000];
+            let r = sess.execute_compiled_select_streaming(q, "", &[], false, &mut sink).unwrap();
+            debug_assert_eq!(r, Some(1));
+        }
+        let dt = t0.elapsed();
+        assert_eq!(sink.rows, ITERS_1T as u64);
+        ITERS_1T as f64 / dt.as_secs_f64()
+    };
+
+    // 4) Raw rusqlite (8 threads parallel)
+    let raw_8t_qps = {
+        let t0 = Instant::now();
+        let mut handles = Vec::with_capacity(THREADS);
+        for tid in 0..THREADS {
+            let p = db_path.clone();
+            handles.push(std::thread::spawn(move || {
+                let conn = rusqlite::Connection::open(&p).unwrap();
+                let _ = conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA cache_size = -16000; PRAGMA temp_store = MEMORY;");
+                let mut stmt = conn
+                    .prepare_cached("SELECT \"Id\", \"Val\", \"Payload\" FROM \"dbo__BenchItems\" WHERE \"Id\" = ?1")
+                    .unwrap();
+                let mut checksum = 0u64;
+                for i in 0..ITERS_MT {
+                    let id = (((tid * 53 + i) % 5000) + 1) as i64;
+                    let mut rows = stmt.query([id]).unwrap();
+                    while let Some(r) = rows.next().unwrap() {
+                        let c0: i64 = r.get_unwrap(0);
+                        let c1: i64 = r.get_unwrap(1);
+                        let c2 = r.get_ref_unwrap(2).as_str().unwrap().len() as u64;
+                        checksum = checksum.wrapping_add(c0 as u64 + c1 as u64 + c2);
+                    }
+                }
+                checksum
+            }));
+        }
+        for h in handles {
+            assert!(h.join().unwrap() > 0);
+        }
+        (THREADS * ITERS_MT) as f64 / t0.elapsed().as_secs_f64()
+    };
+
+    // 5) pockettsql Engine RPC (8 threads parallel)
+    let pockettsql_rpc_8t_qps = {
+        let mut sessions: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let mut s = engine.open_session("master", "sa").unwrap();
+                let mut sink = NullBenchSink { rows: 0, checksum: 0 };
+                let args = [("@id", FastRpcVal::Int(1))];
+                let _ = s.execute_compiled_select_streaming(
+                    "SELECT Id, Val, Payload FROM dbo.BenchItems WHERE Id = @id",
+                    "@id INT",
+                    &args,
+                    false,
+                    &mut sink,
+                );
+                s
+            })
+            .collect();
+        let t0 = Instant::now();
+        let mut handles = Vec::with_capacity(THREADS);
+        for (tid, mut sess) in sessions.drain(..).enumerate() {
+            handles.push(std::thread::spawn(move || {
+                let stmt_sql = "SELECT Id, Val, Payload FROM dbo.BenchItems WHERE Id = @id";
+                let pdef_sql = "@id INT";
+                let mut sink = NullBenchSink { rows: 0, checksum: 0 };
+                for i in 0..ITERS_MT {
+                    let id = (((tid * 53 + i) % 5000) + 1) as i64;
+                    let args = [("@id", FastRpcVal::Int(id))];
+                    let r = sess.execute_compiled_select_streaming(stmt_sql, pdef_sql, &args, false, &mut sink).unwrap();
+                    debug_assert_eq!(r, Some(1));
+                }
+                sink.checksum
+            }));
+        }
+        for h in handles {
+            assert!(h.join().unwrap() > 0);
+        }
+        (THREADS * ITERS_MT) as f64 / t0.elapsed().as_secs_f64()
+    };
+
+    println!(
+        "[raw_vs_pockettsql] 1T: raw_sqlite={raw_1t_qps:.0} QPS | pockettsql_rpc={pockettsql_rpc_1t_qps:.0} QPS ({:.1}%) | pockettsql_adhoc={pockettsql_adhoc_1t_qps:.0} QPS ({:.1}%)",
+        (pockettsql_rpc_1t_qps / raw_1t_qps) * 100.0,
+        (pockettsql_adhoc_1t_qps / raw_1t_qps) * 100.0,
+    );
+    println!(
+        "[raw_vs_pockettsql] 8T: raw_sqlite={raw_8t_qps:.0} QPS | pockettsql_rpc={pockettsql_rpc_8t_qps:.0} QPS ({:.1}%)",
+        (pockettsql_rpc_8t_qps / raw_8t_qps) * 100.0,
     );
 }

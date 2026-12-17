@@ -697,6 +697,7 @@ pub async fn handle_connection_with_limits(
                     decode_utf16le_into(body, &mut sql_scratch);
                     if (pkt_status & 0x18) == 0 {
                         resp_buf.clear();
+                        resp_buf.extend_from_slice(&[0u8; PacketHeader::SIZE]);
                         let mut sink = TdsDirectRowSink {
                             buf: &mut resp_buf,
                             client_ce,
@@ -713,12 +714,11 @@ pub async fn handle_connection_with_limits(
                         ) {
                             Ok(Some(row_count)) => {
                                 encode_done(&mut resp_buf, 0xFD, 0x0010, 0x00C1, row_count);
-                                write_tds_message_buf(
+                                write_tds_tabular_inplace(
                                     &mut stream,
-                                    PacketType::TabularResult,
                                     spid,
                                     max_packet_size,
-                                    &resp_buf,
+                                    &mut resp_buf,
                                     &mut pkt_scratch,
                                 )
                                 .await?;
@@ -834,6 +834,7 @@ pub async fn handle_connection_with_limits(
                         let mut stack_args = [("", FastRpcVal::Null); 32];
                         let n_args = fast_exec.fill_args(&mut stack_args);
                         resp_buf.clear();
+                        resp_buf.extend_from_slice(&[0u8; PacketHeader::SIZE]);
                         let mut sink = TdsDirectRowSink {
                             buf: &mut resp_buf,
                             client_ce,
@@ -851,12 +852,11 @@ pub async fn handle_connection_with_limits(
                             Ok(Some(row_count)) => {
                                 encode_done(&mut resp_buf, 0xFF, 0x0011, 0x00C1, row_count);
                                 encode_done(&mut resp_buf, 0xFE, 0x0000, 0x00E0, 0);
-                                write_tds_message_buf(
+                                write_tds_tabular_inplace(
                                     &mut stream,
-                                    PacketType::TabularResult,
                                     spid,
                                     max_packet_size,
-                                    &resp_buf,
+                                    &mut resp_buf,
                                     &mut pkt_scratch,
                                 )
                                 .await?;
@@ -1100,6 +1100,40 @@ fn execute_tds_request_outcome(
     }
 }
 
+#[inline]
+async fn write_tds_tabular_inplace<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut W,
+    spid: u16,
+    max_packet_size: usize,
+    resp_buf: &mut [u8],
+    pkt_scratch: &mut Vec<u8>,
+) -> std::io::Result<()> {
+    if resp_buf.len() <= max_packet_size {
+        use tokio::io::AsyncWriteExt;
+        let hdr = PacketHeader {
+            packet_type: PacketType::TabularResult,
+            status: 0x01,
+            length: resp_buf.len() as u16,
+            spid,
+            packet_id: 1,
+            window: 0,
+        };
+        resp_buf[..PacketHeader::SIZE].copy_from_slice(&hdr.to_bytes());
+        writer.write_all(resp_buf).await?;
+        writer.flush().await?;
+        return Ok(());
+    }
+    write_tds_message_buf(
+        writer,
+        PacketType::TabularResult,
+        spid,
+        max_packet_size,
+        &resp_buf[PacketHeader::SIZE..],
+        pkt_scratch,
+    )
+    .await
+}
+
 struct TdsDirectRowSink<'a> {
     buf: &'a mut Vec<u8>,
     client_ce: bool,
@@ -1112,6 +1146,20 @@ impl CompiledRowSink for TdsDirectRowSink<'_> {
     #[inline]
     fn on_columns(&mut self, cols: &[ColumnMeta]) {
         encode_colmetadata_ext(self.buf, cols, self.client_ce);
+    }
+
+    #[inline]
+    fn on_columns_cached(
+        &mut self,
+        cols: &[ColumnMeta],
+        wire_cache: &std::sync::OnceLock<Box<[u8]>>,
+    ) {
+        let bytes = wire_cache.get_or_init(|| {
+            let mut tmp = Vec::with_capacity(cols.len() * 32 + 16);
+            encode_colmetadata_ext(&mut tmp, cols, self.client_ce);
+            tmp.into_boxed_slice()
+        });
+        self.buf.extend_from_slice(bytes);
     }
 
     #[inline]

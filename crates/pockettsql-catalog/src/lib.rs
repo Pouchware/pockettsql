@@ -29,6 +29,7 @@ pub use functions::{
 };
 pub use instance::{
     DbCatalogCache, DbQueryStore, FileIoPolicy, Instance, LinkedServerClient, LinkedServerConfig,
+    QueryStoreEntry,
     StorageConfig, StorageMode, SyncMode,
 };
 pub use locks::{IsolationLevel, LockKey, LockManager, LockMode, SnapshotManager};

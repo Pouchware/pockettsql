@@ -100,59 +100,142 @@ pub trait LinkedServerClient: Send + Sync {
 
 pub type SequenceRegistry = Arc<Mutex<HashMap<(String, String, String), SequenceState>>>;
 
+#[repr(align(64))]
+#[derive(Debug, Default)]
+struct QueryStoreShard {
+    count_executions: AtomicU64,
+    total_duration_us: AtomicU64,
+    last_duration_us: AtomicU64,
+    last_exec_epoch_ms: AtomicU64,
+}
+
+#[derive(Debug)]
 pub struct QueryStoreEntry {
-    pub count_executions: AtomicU64,
-    pub total_duration_us: AtomicU64,
-    pub last_duration_us: AtomicU64,
-    pub last_exec_epoch_ms: AtomicU64,
+    shards: [QueryStoreShard; 8],
     pub dirty: AtomicBool,
 }
 
 impl QueryStoreEntry {
     fn new(elapsed_us: u64, now_epoch_ms: u64) -> Self {
+        let entry = Self::new_empty();
+        entry.shards[0].count_executions.store(1, Ordering::Relaxed);
+        entry.shards[0]
+            .total_duration_us
+            .store(elapsed_us, Ordering::Relaxed);
+        entry.shards[0]
+            .last_duration_us
+            .store(elapsed_us, Ordering::Relaxed);
+        entry.shards[0]
+            .last_exec_epoch_ms
+            .store(now_epoch_ms, Ordering::Relaxed);
+        entry.dirty.store(true, Ordering::Release);
+        entry
+    }
+
+    fn new_empty() -> Self {
         Self {
-            count_executions: AtomicU64::new(1),
-            total_duration_us: AtomicU64::new(elapsed_us),
-            last_duration_us: AtomicU64::new(elapsed_us),
-            last_exec_epoch_ms: AtomicU64::new(now_epoch_ms),
-            dirty: AtomicBool::new(true),
+            shards: std::array::from_fn(|_| QueryStoreShard::default()),
+            dirty: AtomicBool::new(false),
         }
+    }
+
+    pub fn snapshot(&self) -> (u64, u64, u64, u64) {
+        let mut count = 0u64;
+        let mut total_us = 0u64;
+        let mut last_us = 0u64;
+        let mut last_ms = 0u64;
+        for s in &self.shards {
+            count += s.count_executions.load(Ordering::Relaxed);
+            total_us += s.total_duration_us.load(Ordering::Relaxed);
+            let ms = s.last_exec_epoch_ms.load(Ordering::Relaxed);
+            if ms >= last_ms {
+                last_ms = ms;
+                last_us = s.last_duration_us.load(Ordering::Relaxed);
+            }
+        }
+        (count, total_us, last_us, last_ms)
     }
 }
 
 pub struct DbQueryStore {
     pub entries: RwLock<HashMap<String, Arc<QueryStoreEntry>>>,
     pub has_dirty: AtomicBool,
+    started_at: std::time::Instant,
+    started_epoch_ms: u64,
 }
 
 impl Default for DbQueryStore {
     fn default() -> Self {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
         Self {
             entries: RwLock::new(HashMap::new()),
             has_dirty: AtomicBool::new(false),
+            started_at: std::time::Instant::now(),
+            started_epoch_ms: now_ms,
         }
     }
 }
 
 impl DbQueryStore {
+    #[inline]
+    pub fn epoch_ms_from(&self, instant: std::time::Instant) -> u64 {
+        self.started_epoch_ms
+            .saturating_add(instant.saturating_duration_since(self.started_at).as_millis() as u64)
+    }
+
+    #[inline]
+    pub fn record_entry_for_session(
+        &self,
+        entry: &QueryStoreEntry,
+        session_id: u64,
+        elapsed_us: u64,
+        now_epoch_ms: u64,
+    ) {
+        let s = &entry.shards[(session_id as usize) & 7];
+        s.count_executions.fetch_add(1, Ordering::Relaxed);
+        s.total_duration_us.fetch_add(elapsed_us, Ordering::Relaxed);
+        s.last_duration_us.store(elapsed_us, Ordering::Relaxed);
+        s.last_exec_epoch_ms.store(now_epoch_ms, Ordering::Relaxed);
+        if !entry.dirty.load(Ordering::Relaxed) {
+            entry.dirty.store(true, Ordering::Release);
+        }
+        if !self.has_dirty.load(Ordering::Relaxed) {
+            self.has_dirty.store(true, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    pub fn record_entry(&self, entry: &QueryStoreEntry, elapsed_us: u64, now_epoch_ms: u64) {
+        self.record_entry_for_session(entry, 0, elapsed_us, now_epoch_ms);
+    }
+
+    pub fn get_or_create_entry(&self, sql: &str) -> Option<Arc<QueryStoreEntry>> {
+        if let Some(entry) = self.entries.read().get(sql) {
+            return Some(Arc::clone(entry));
+        }
+        let mut entries = self.entries.write();
+        if let Some(entry) = entries.get(sql) {
+            return Some(Arc::clone(entry));
+        }
+        if entries.len() >= 4096 {
+            return None;
+        }
+        let entry = Arc::new(QueryStoreEntry::new_empty());
+        entries.insert(sql.to_string(), Arc::clone(&entry));
+        Some(entry)
+    }
+
     pub fn record_fast(&self, sql: &str, elapsed_us: u64, now_epoch_ms: u64) {
         if let Some(entry) = self.entries.read().get(sql) {
-            entry.count_executions.fetch_add(1, Ordering::Relaxed);
-            entry.total_duration_us.fetch_add(elapsed_us, Ordering::Relaxed);
-            entry.last_duration_us.store(elapsed_us, Ordering::Relaxed);
-            entry.last_exec_epoch_ms.store(now_epoch_ms, Ordering::Relaxed);
-            entry.dirty.store(true, Ordering::Release);
-            self.has_dirty.store(true, Ordering::Release);
+            self.record_entry(entry, elapsed_us, now_epoch_ms);
             return;
         }
         let mut entries = self.entries.write();
         if let Some(entry) = entries.get(sql) {
-            entry.count_executions.fetch_add(1, Ordering::Relaxed);
-            entry.total_duration_us.fetch_add(elapsed_us, Ordering::Relaxed);
-            entry.last_duration_us.store(elapsed_us, Ordering::Relaxed);
-            entry.last_exec_epoch_ms.store(now_epoch_ms, Ordering::Relaxed);
-            entry.dirty.store(true, Ordering::Release);
-            self.has_dirty.store(true, Ordering::Release);
+            self.record_entry(entry, elapsed_us, now_epoch_ms);
             return;
         }
         if entries.len() >= 4096 {
@@ -162,7 +245,9 @@ impl DbQueryStore {
             sql.to_string(),
             Arc::new(QueryStoreEntry::new(elapsed_us, now_epoch_ms)),
         );
-        self.has_dirty.store(true, Ordering::Release);
+        if !self.has_dirty.load(Ordering::Relaxed) {
+            self.has_dirty.store(true, Ordering::Release);
+        }
     }
 }
 
@@ -591,13 +676,8 @@ impl Instance {
         let entries = store.entries.read();
         for (sql, entry) in entries.iter() {
             if entry.dirty.swap(false, Ordering::AcqRel) {
-                out.push((
-                    sql.clone(),
-                    entry.count_executions.load(Ordering::Relaxed),
-                    entry.total_duration_us.load(Ordering::Relaxed),
-                    entry.last_duration_us.load(Ordering::Relaxed),
-                    entry.last_exec_epoch_ms.load(Ordering::Relaxed),
-                ));
+                let (cnt, tot_us, last_us, last_ms) = entry.snapshot();
+                out.push((sql.clone(), cnt, tot_us, last_us, last_ms));
             }
         }
         out

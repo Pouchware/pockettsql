@@ -180,6 +180,8 @@ pub struct Session {
     pdef_cache: Arc<SharedPdefCache>,
     plan_cache: Arc<SharedPlanCache>,
     local_plan_l1: Vec<LocalPlanL1Entry>,
+    fast_norm_sql: String,
+    fast_norm_pdef: String,
     db_schema_ver: Arc<AtomicU64>,
     tx_had_ddl: bool,
     catalog_cache: Arc<DbCatalogCache>,
@@ -289,7 +291,9 @@ impl FastStmtCache {
         schema_ver: u64,
     ) -> Result<*mut rusqlite::ffi::sqlite3_stmt, rusqlite::Error> {
         for entry in &self.entries {
-            if entry.schema_ver == schema_ver && Arc::ptr_eq(&entry.plan, plan) {
+            if entry.schema_ver == schema_ver
+                && (Arc::ptr_eq(&entry.plan, plan) || entry.plan.sqlite_sql == plan.sqlite_sql)
+            {
                 return Ok(entry.stmt);
             }
         }
@@ -351,14 +355,17 @@ impl Drop for FastStmtCache {
     }
 }
 
-pub(super) struct FastStmtGuard(*mut rusqlite::ffi::sqlite3_stmt);
+pub(super) struct FastStmtGuard(pub(super) *mut rusqlite::ffi::sqlite3_stmt, pub(super) bool);
 
 impl Drop for FastStmtGuard {
+    #[inline]
     fn drop(&mut self) {
         if !self.0.is_null() {
             unsafe {
                 rusqlite::ffi::sqlite3_reset(self.0);
-                rusqlite::ffi::sqlite3_clear_bindings(self.0);
+                if self.1 {
+                    rusqlite::ffi::sqlite3_clear_bindings(self.0);
+                }
             }
         }
     }
@@ -571,7 +578,9 @@ impl Session {
             local_parse_cache: RefCell::new((0, Vec::with_capacity(16))),
             pdef_cache,
             plan_cache,
-            local_plan_l1: Vec::with_capacity(8),
+            local_plan_l1: Vec::with_capacity(16),
+            fast_norm_sql: String::new(),
+            fast_norm_pdef: String::new(),
             db_schema_ver,
             tx_had_ddl: false,
             catalog_cache,

@@ -476,6 +476,8 @@ public sealed class SqlClientTests(PocketTSQLServerFixture fx)
         var exeName = OperatingSystem.IsWindows() ? "pockettsql-server.exe" : "pockettsql-server";
         var binPath = Path.Combine(repoRoot, "target", "debug", exeName);
 
+        var srvOut = new System.Text.StringBuilder();
+        var srvErr = new System.Text.StringBuilder();
         using var proc = new Process
         {
             StartInfo = new ProcessStartInfo
@@ -489,7 +491,12 @@ public sealed class SqlClientTests(PocketTSQLServerFixture fx)
                 CreateNoWindow = true,
             }
         };
+        proc.StartInfo.Environment["RUST_LOG"] = "pockettsql_tds=debug,pockettsql_server=info";
+        proc.OutputDataReceived += (_, e) => { if (e.Data is not null) lock (srvOut) srvOut.AppendLine(e.Data); };
+        proc.ErrorDataReceived += (_, e) => { if (e.Data is not null) lock (srvErr) srvErr.AppendLine(e.Data); };
         proc.Start();
+        proc.BeginOutputReadLine();
+        proc.BeginErrorReadLine();
 
         try
         {
@@ -517,7 +524,9 @@ public sealed class SqlClientTests(PocketTSQLServerFixture fx)
                     await Task.Delay(100);
                 }
             }
-            Assert.True(connected, $"Failed TDS 8.0 Encrypt=Strict connection: {lastErr}");
+            string logs;
+            lock (srvOut) lock (srvErr) { logs = $"EXITED={proc.HasExited}\nSTDOUT:\n{srvOut}\nSTDERR:\n{srvErr}"; }
+            Assert.True(connected, $"Failed TDS 8.0 Encrypt=Strict connection: {lastErr}\n--- SERVER LOGS ---\n{logs}");
 
             // Plaintext TDS 7.4 connection must be rejected when --require-tds8 is active
             var plainCs = $"Server=127.0.0.1,{port};Database=master;User Id=sa;Password=StrongTds8Pass!2026;Encrypt=False;TrustServerCertificate=True;Pooling=False;Connect Timeout=3;";

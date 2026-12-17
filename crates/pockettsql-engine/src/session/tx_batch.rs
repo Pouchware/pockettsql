@@ -4,6 +4,7 @@ use super::*;
 
 impl Session {
     pub fn reset_connection(&mut self, skip_tran: bool) -> Result<Option<(String, String)>, SqlError> {
+        self.release_read_snapshot();
         if !skip_tran {
             if self.trancount > 0 {
                 let _ = self.rollback_tx(None);
@@ -147,6 +148,7 @@ impl Session {
         wire_col_names: &[String],
         rows: Vec<Vec<SqlValue>>,
     ) -> Result<u64, SqlError> {
+        self.release_read_snapshot();
         if !self.in_execute_batch
             && !self.replication_suppressed
             && let Some(hook) = self.instance.replication_hook()
@@ -541,7 +543,11 @@ impl Session {
     }
 
     pub fn execute_batch(&mut self, sql: &str) -> Result<Vec<ExecOutput>, SqlError> {
+        self.release_read_snapshot();
         let (outputs, fatal_err) = self.execute_batch_core(sql);
+        if self.trancount == 0 && !self.tx_sqlite_active {
+            self.db_write_epoch.fetch_add(1, Ordering::Release);
+        }
         if let Some(err) = fatal_err {
             return Err(err);
         }
@@ -549,7 +555,12 @@ impl Session {
     }
 
     pub fn execute_batch_stream(&mut self, sql: &str) -> Vec<ExecOutput> {
-        self.execute_batch_core(sql).0
+        self.release_read_snapshot();
+        let out = self.execute_batch_core(sql).0;
+        if self.trancount == 0 && !self.tx_sqlite_active {
+            self.db_write_epoch.fetch_add(1, Ordering::Release);
+        }
+        out
     }
 
     pub(super) fn execute_batch_core(&mut self, sql: &str) -> (Vec<ExecOutput>, Option<SqlError>) {

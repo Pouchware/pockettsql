@@ -86,6 +86,13 @@ impl EngineMetrics {
     }
 
     #[inline]
+    pub fn inc_queries_by_for_session(&self, session_id: u64, delta: u64) {
+        self.shards[(session_id as usize) & 15]
+            .total_queries
+            .fetch_add(delta, Ordering::Relaxed);
+    }
+
+    #[inline]
     pub fn record_query_duration_for_session(&self, session_id: u64, us: u64) -> bool {
         let shard = &self.shards[(session_id as usize) & 15];
         shard.total_query_duration_us.fetch_add(us, Ordering::Relaxed);
@@ -359,15 +366,46 @@ pub enum CompiledParamSlot {
     Literal(rusqlite::types::Value),
     RpcVar {
         var_lower: Box<str>,
+        var_with_at: Box<str>,
         param_pos: usize,
         sql_type: SqlType,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FastColKind {
+    Int,
+    Bit,
+    Float,
+    Text,
+    Blob,
+    Other,
+}
+
+impl FastColKind {
+    #[inline]
+    pub fn from_sql_type(ty: &SqlType) -> Self {
+        match ty {
+            SqlType::TinyInt | SqlType::SmallInt | SqlType::Int | SqlType::BigInt | SqlType::Null => {
+                Self::Int
+            }
+            SqlType::Bit => Self::Bit,
+            SqlType::Real | SqlType::Float => Self::Float,
+            SqlType::Char(_)
+            | SqlType::VarChar(_)
+            | SqlType::NChar(_)
+            | SqlType::NVarChar(_) => Self::Text,
+            SqlType::Binary(_) | SqlType::VarBinary(_) | SqlType::RowVersion => Self::Blob,
+            _ => Self::Other,
+        }
+    }
 }
 
 #[derive(Debug)]
 pub struct CompiledSelectPlan {
     pub sqlite_sql: Box<str>,
     pub columns: Box<[ColumnMeta]>,
+    pub col_kinds: Box<[FastColKind]>,
     pub slots: Box<[CompiledParamSlot]>,
     pub qs_entry: Option<Arc<QueryStoreEntry>>,
     pub colmeta_wire: std::sync::OnceLock<Box<[u8]>>,

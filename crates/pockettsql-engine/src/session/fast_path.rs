@@ -56,7 +56,6 @@ impl Session {
             || self.isolation_level != IsolationLevel::ReadCommitted
             || !self.user_stack.is_empty()
             || (pdef_trimmed.is_empty() && !self.vars.is_empty())
-            || contains_ascii_ignore_case(pdef_trimmed, "out")
             || sql.len() > 8192
             || pdef.len() > 2048
         {
@@ -69,7 +68,7 @@ impl Session {
                 try_scan_sql_batch_sp_executesql(sql, &mut exec_args)
             {
                 let pdef_sub = pdef_sql.trim();
-                if !contains_ascii_ignore_case(pdef_sub, "out") && pdef_sub.len() <= 2048 {
+                if pdef_sub.len() <= 2048 {
                     return self.execute_compiled_select_inner(
                         stmt_sql,
                         pdef_sub,
@@ -118,30 +117,37 @@ impl Session {
         client_ce: bool,
         sink: &mut S,
     ) -> Result<Option<u64>, SqlError> {
-        let started = std::time::Instant::now();
+        let seq = self.fast_exec_seq;
+        self.fast_exec_seq = seq.wrapping_add(1);
+        let sample_timing = (seq & 15) == 0 || self.slow_threshold_enabled;
+        let started = if sample_timing {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
         if self.cancel_flag.load(Ordering::Relaxed) {
             self.cancel_flag.store(false, Ordering::Release);
         }
         self.maybe_sync_db_cache();
 
-        let cur_ver = self.db_schema_ver.load(Ordering::Acquire);
+        let cur_ver = self.db_schema_ver.load(Ordering::Relaxed);
 
         // Fast L1 hit without hashing or Arc refcount traffic when matching the MRU entry.
         let l1_idx = if let Some(e0) = self.local_plan_l1.first()
-            && e0.1 == cur_ver
-            && &*e0.3 == sql
-            && &*e0.4 == pdef_trimmed
-            && *e0.2 == *self.current_db_lower
+            && e0.schema_ver == cur_ver
+            && &*e0.sql == sql
+            && &*e0.pdef == pdef_trimmed
+            && *e0.db_lower == *self.current_db_lower
         {
             0
         } else {
             let key_hash = hash_plan_key(&self.current_db_lower, cur_ver, sql, pdef_trimmed);
             if let Some(pos) = self.local_plan_l1.iter().position(|e| {
-                e.0 == key_hash
-                    && e.1 == cur_ver
-                    && *e.2 == *self.current_db_lower
-                    && &*e.3 == sql
-                    && &*e.4 == pdef_trimmed
+                e.hash == key_hash
+                    && e.schema_ver == cur_ver
+                    && *e.db_lower == *self.current_db_lower
+                    && &*e.sql == sql
+                    && &*e.pdef == pdef_trimmed
             }) {
                 self.local_plan_l1.swap(0, pos);
                 0
@@ -152,19 +158,22 @@ impl Session {
                 if self.local_plan_l1.len() >= 16 {
                     self.local_plan_l1.pop();
                 }
-                self.local_plan_l1.push((
-                    key_hash,
-                    cur_ver,
-                    db_k,
-                    sql_k,
-                    pdef_k,
-                    hit,
-                ));
+                self.local_plan_l1.push(LocalPlanL1Entry {
+                    hash: key_hash,
+                    schema_ver: cur_ver,
+                    db_lower: db_k,
+                    sql: sql_k,
+                    pdef: pdef_k,
+                    plan: hit,
+                    stmt_gen: 0,
+                    raw_stmt: std::ptr::null_mut(),
+                });
                 let last = self.local_plan_l1.len() - 1;
                 self.local_plan_l1.swap(0, last);
                 0
             } else {
-                if contains_ascii_ignore_case(sql, "query_store")
+                if contains_ascii_ignore_case(pdef_trimmed, "out")
+                    || contains_ascii_ignore_case(sql, "query_store")
                     || contains_ascii_ignore_case(sql, "__sys_")
                     || contains_ascii_ignore_case(sql, "sys.")
                     || contains_ascii_ignore_case(sql, "formatmessage")
@@ -249,15 +258,22 @@ impl Session {
                                 };
                                 slots.push(CompiledParamSlot::RpcVar {
                                     var_lower: Box::from(var_lower.as_str()),
+                                    var_with_at: Box::from(format!("@{var_lower}")),
                                     param_pos,
                                     sql_type,
                                 });
                             }
                         }
                     }
+                    let col_kinds: Box<[FastColKind]> = bound
+                        .columns
+                        .iter()
+                        .map(|c| FastColKind::from_sql_type(&c.sql_type))
+                        .collect();
                     Ok(Some(Arc::new(CompiledSelectPlan {
                         sqlite_sql: Box::from(bound.sql.as_str()),
                         columns: bound.columns.into_boxed_slice(),
+                        col_kinds,
                         slots: slots.into_boxed_slice(),
                         qs_entry: self.query_store.get_or_create_entry(sql),
                         colmeta_wire: std::sync::OnceLock::new(),
@@ -280,19 +296,64 @@ impl Session {
                 if self.local_plan_l1.len() >= 16 {
                     self.local_plan_l1.pop();
                 }
-                self.local_plan_l1
-                    .push((key_hash, cur_ver, db_k, sql_k, pdef_k, cached));
+                self.local_plan_l1.push(LocalPlanL1Entry {
+                    hash: key_hash,
+                    schema_ver: cur_ver,
+                    db_lower: db_k,
+                    sql: sql_k,
+                    pdef: pdef_k,
+                    plan: cached,
+                    stmt_gen: 0,
+                    raw_stmt: std::ptr::null_mut(),
+                });
                 let last = self.local_plan_l1.len() - 1;
                 self.local_plan_l1.swap(0, last);
                 0
             }
         };
 
-        let plan = &self.local_plan_l1[l1_idx].5;
-        let raw_stmt = match self.fast_stmts.get_or_prepare(&self.conn, plan, cur_ver) {
-            Ok(s) => s,
-            Err(e) => return Err(self.map_sqlite_err(e)),
+        let cur_stmt_gen = self.fast_stmts.generation;
+        let raw_stmt = {
+            let entry = &mut self.local_plan_l1[l1_idx];
+            if entry.stmt_gen == cur_stmt_gen && !entry.raw_stmt.is_null() {
+                entry.raw_stmt
+            } else {
+                let s = match self.fast_stmts.get_or_prepare(&self.conn, &entry.plan, cur_ver) {
+                    Ok(s) => s,
+                    Err(e) => return Err(self.map_sqlite_err(e)),
+                };
+                entry.stmt_gen = self.fast_stmts.generation;
+                entry.raw_stmt = s;
+                s
+            }
         };
+        // Epoch-validated WAL read snapshot: skips per-SELECT fcntl/shm read-mark locks
+        // while no writes have committed to this DB (linearizable via db_write_epoch).
+        if self.read_snap_allowed {
+            let cur_ep = self.db_write_epoch.load(Ordering::Acquire);
+            if self.read_snap_active && (self.read_snap_epoch != cur_ep || self.read_snap_ops >= 4096) {
+                self.release_read_snapshot();
+            }
+            if !self.read_snap_active {
+                let rc = unsafe {
+                    rusqlite::ffi::sqlite3_exec(
+                        self.conn.handle(),
+                        c"BEGIN DEFERRED;".as_ptr(),
+                        None,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    )
+                };
+                if rc == rusqlite::ffi::SQLITE_OK {
+                    self.read_snap_active = true;
+                    self.read_snap_epoch = cur_ep;
+                    self.read_snap_ops = 0;
+                }
+            }
+            self.read_snap_ops += 1;
+        }
+
+        let plan = &self.local_plan_l1[l1_idx].plan;
         let mut guard = FastStmtGuard(raw_stmt, false);
 
         for (slot_idx, slot) in plan.slots.iter().enumerate() {
@@ -306,10 +367,11 @@ impl Session {
                 }
                 CompiledParamSlot::RpcVar {
                     var_lower,
+                    var_with_at,
                     param_pos,
                     sql_type,
                 } => {
-                    let fv = find_fast_rpc_arg(rpc_args, var_lower, Some(*param_pos));
+                    let fv = find_fast_rpc_arg_exact(rpc_args, var_with_at, var_lower, *param_pos);
                     if matches!(fv, FastRpcVal::Str(_) | FastRpcVal::Bin(_)) {
                         guard.1 = true;
                     }
@@ -329,6 +391,8 @@ impl Session {
             &plan.colmeta_wire
         };
         sink.on_columns_cached(&plan.columns, colmeta_slot);
+        let cols = &plan.columns;
+        let kinds = &plan.col_kinds;
         let mut row_count = 0u64;
         loop {
             let rc = unsafe { rusqlite::ffi::sqlite3_step(raw_stmt) };
@@ -337,9 +401,10 @@ impl Session {
                     return Ok(None);
                 }
                 sink.on_row_start();
-                for (cidx, col) in plan.columns.iter().enumerate() {
-                    let raw = unsafe { raw_col_value_ref(raw_stmt, cidx as std::ffi::c_int) };
-                    let cell = sqlite_value_ref_to_fast_cell(raw, &col.sql_type)?;
+                for cidx in 0..cols.len() {
+                    let col = &cols[cidx];
+                    let cell =
+                        unsafe { read_fast_cell_direct(raw_stmt, cidx as std::ffi::c_int, kinds[cidx], &col.sql_type)? };
                     sink.on_cell(col, cell);
                 }
                 row_count += 1;
@@ -353,15 +418,28 @@ impl Session {
         drop(guard);
 
         self.rowcount = row_count as i32;
-        self.metrics.inc_queries_for_session(self.session_id);
-        let elapsed_us = started.elapsed().as_micros() as u64;
-        if let Some(ref qs) = self.local_plan_l1[l1_idx].5.qs_entry {
-            let now_ms = self.query_store.epoch_ms_from(started);
-            self.query_store
-                .record_entry_for_session(qs, self.session_id, elapsed_us, now_ms);
+        if let Some(started_at) = started {
+            let batch_count = self.pending_fast_queries + 1;
+            self.pending_fast_queries = 0;
+            let elapsed_us = started_at.elapsed().as_micros() as u64;
+            self.metrics
+                .inc_queries_by_for_session(self.session_id, batch_count);
+            if let Some(ref qs) = self.local_plan_l1[l1_idx].plan.qs_entry {
+                let now_ms = self.query_store.epoch_ms_from(started_at);
+                self.query_store.record_entry_batch_for_session(
+                    qs,
+                    self.session_id,
+                    batch_count,
+                    elapsed_us.saturating_mul(batch_count),
+                    elapsed_us,
+                    now_ms,
+                );
+            }
+            self.metrics
+                .record_query_duration_for_session(self.session_id, elapsed_us);
+        } else {
+            self.pending_fast_queries += 1;
         }
-        self.metrics
-            .record_query_duration_for_session(self.session_id, elapsed_us);
         Ok(Some(row_count))
     }
 
@@ -466,6 +544,21 @@ pub(super) fn collect_table_names_from_factor<'a>(f: &'a TableFactor, out: &mut 
         TableFactor::Derived { query, .. } => collect_table_names_from_set_expr(&query.body, out),
         _ => {}
     }
+}
+
+#[inline(always)]
+fn find_fast_rpc_arg_exact<'a>(
+    args: &[(&str, FastRpcVal<'a>)],
+    var_with_at: &str,
+    var_lower: &str,
+    pos: usize,
+) -> FastRpcVal<'a> {
+    if let Some((n, v)) = args.get(pos)
+        && (*n == var_with_at || n.is_empty() || *n == var_lower)
+    {
+        return *v;
+    }
+    find_fast_rpc_arg(args, var_lower, Some(pos))
 }
 
 #[inline]
@@ -771,6 +864,55 @@ pub(super) fn bind_fast_rpc_param_raw(
             FastRpcVal::Bin(b) => bind_raw_blob(stmt, bind_idx, b, false),
             _ => unsafe { rusqlite::ffi::sqlite3_bind_null(stmt, bind_idx) },
         },
+    }
+}
+
+#[inline(always)]
+unsafe fn read_fast_cell_direct<'a>(
+    raw_stmt: *mut rusqlite::ffi::sqlite3_stmt,
+    col_idx: std::ffi::c_int,
+    kind: FastColKind,
+    expected: &SqlType,
+) -> Result<FastCellRef<'a>, SqlError> {
+    use rusqlite::ffi;
+    let col_ty = unsafe { ffi::sqlite3_column_type(raw_stmt, col_idx) };
+    if col_ty == ffi::SQLITE_NULL {
+        return Ok(FastCellRef::Null);
+    }
+    match kind {
+        FastColKind::Int if col_ty == ffi::SQLITE_INTEGER => {
+            Ok(FastCellRef::Int(unsafe { ffi::sqlite3_column_int64(raw_stmt, col_idx) }))
+        }
+        FastColKind::Text if col_ty == ffi::SQLITE_TEXT => {
+            let ptr = unsafe { ffi::sqlite3_column_text(raw_stmt, col_idx) };
+            let len = unsafe { ffi::sqlite3_column_bytes(raw_stmt, col_idx) }.max(0) as usize;
+            if ptr.is_null() || len == 0 {
+                Ok(FastCellRef::Str(""))
+            } else {
+                let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+                // SAFETY: SQLite's UTF-8 database encoding stores valid UTF-8 for SQLITE_TEXT.
+                Ok(FastCellRef::Str(unsafe { std::str::from_utf8_unchecked(slice) }))
+            }
+        }
+        FastColKind::Bit if col_ty == ffi::SQLITE_INTEGER => {
+            Ok(FastCellRef::Bit(unsafe { ffi::sqlite3_column_int64(raw_stmt, col_idx) } != 0))
+        }
+        FastColKind::Float if col_ty == ffi::SQLITE_FLOAT => {
+            Ok(FastCellRef::Float(unsafe { ffi::sqlite3_column_double(raw_stmt, col_idx) }))
+        }
+        FastColKind::Blob if col_ty == ffi::SQLITE_BLOB => {
+            let ptr = unsafe { ffi::sqlite3_column_blob(raw_stmt, col_idx) } as *const u8;
+            let len = unsafe { ffi::sqlite3_column_bytes(raw_stmt, col_idx) }.max(0) as usize;
+            if ptr.is_null() || len == 0 {
+                Ok(FastCellRef::Bin(&[]))
+            } else {
+                Ok(FastCellRef::Bin(unsafe { std::slice::from_raw_parts(ptr, len) }))
+            }
+        }
+        _ => {
+            let raw = unsafe { raw_col_value_ref(raw_stmt, col_idx) };
+            sqlite_value_ref_to_fast_cell(raw, expected)
+        }
     }
 }
 

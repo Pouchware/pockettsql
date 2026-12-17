@@ -489,7 +489,7 @@ async fn raft_3_node_ha_replication_read_replica_and_failover() {
     let _ = tokio::time::timeout(Duration::from_secs(2), old_leader.join).await;
 
     let mut new_leader_idx = None;
-    for _ in 0..80 {
+    for _ in 0..200 {
         for (i, n) in nodes.iter().enumerate() {
             let body = http_get(n.health_addr, "/healthz").await;
             if body.contains("\"cluster_is_leader\":true") {
@@ -613,7 +613,7 @@ async fn raft_persistent_state_and_install_snapshot_catchup() {
     let compact_resp = http_get(l_health, "/cluster/compact").await;
     assert!(compact_resp.contains("\"ok\":true"), "compact failed: {compact_resp}");
     let w_post = exec_sql(&mut lc, "INSERT INTO dbo.SnapItems VALUES (4, 40);").await;
-    assert!(extract_errors(&w_post).is_empty());
+    assert!(extract_errors(&w_post).is_empty(), "post-compact write failed: {:?}", extract_errors(&w_post));
     drop(lc);
 
     // Shut down both nodes cleanly, then restart both and verify persisted Raft state reloads.

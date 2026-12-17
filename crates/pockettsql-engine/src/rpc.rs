@@ -36,6 +36,14 @@ pub enum FastCellRef<'a> {
 
 pub trait CompiledRowSink {
     fn on_columns(&mut self, cols: &[ColumnMeta]);
+    #[inline]
+    fn on_columns_cached(
+        &mut self,
+        cols: &[ColumnMeta],
+        _wire_cache: &std::sync::OnceLock<Box<[u8]>>,
+    ) {
+        self.on_columns(cols);
+    }
     fn on_row_start(&mut self);
     fn on_cell(&mut self, col: &ColumnMeta, cell: FastCellRef<'_>);
     fn should_abort(&self) -> bool {

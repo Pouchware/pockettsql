@@ -288,6 +288,7 @@ impl TdsClient {
             .await
             .map_err(|_| SqlError::internal(format!("TDS connection timeout to '{addr}'.")))?
             .map_err(|e| SqlError::internal(format!("TDS connection failed to '{addr}': {e}")))?;
+        let _ = tcp.set_nodelay(true);
 
         let mut stream = if cfg.encrypt == TdsEncryptMode::Strict {
             TdsClientStream::connect_direct_tls(

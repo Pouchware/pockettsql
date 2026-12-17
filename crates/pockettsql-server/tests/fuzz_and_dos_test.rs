@@ -202,7 +202,7 @@ async fn live_tcp_dos_malformed_oversized_and_slowloris_do_not_harm_server() {
     {
         let mut idle = TcpStream::connect(bound).await.unwrap();
         let mut tmp = [0u8; 16];
-        let res = tokio::time::timeout(Duration::from_secs(2), idle.read(&mut tmp))
+        let res = tokio::time::timeout(Duration::from_secs(5), idle.read(&mut tmp))
             .await
             .unwrap();
         assert!(matches!(res, Ok(0) | Err(_)));

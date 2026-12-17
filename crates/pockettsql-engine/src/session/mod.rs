@@ -40,7 +40,7 @@ use parking_lot::RwLock;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::engine::{
-    CachedVarDecl, CompiledParamSlot, CompiledSelectPlan, EngineMetrics, ParseCache,
+    CachedVarDecl, CompiledParamSlot, CompiledSelectPlan, EngineMetrics, FastColKind, ParseCache,
     ParsedBatchEntry, SharedParseCache, SharedPdefCache, SharedPlanCache,
     build_parsed_batch_entry, hash_plan_key, stmt_is_ddl_like,
 };
@@ -127,7 +127,20 @@ pub(super) fn hash_str_fnv64(s: &str) -> u64 {
 }
 
 pub(super) type LocalParseCache = RefCell<(u64, Vec<(u64, Arc<str>, ParsedBatchEntry)>)>;
-pub(super) type LocalPlanL1Entry = (u64, u64, Arc<str>, Arc<str>, Arc<str>, Arc<CompiledSelectPlan>);
+pub(super) struct LocalPlanL1Entry {
+    pub hash: u64,
+    pub schema_ver: u64,
+    pub db_lower: Arc<str>,
+    pub sql: Arc<str>,
+    pub pdef: Arc<str>,
+    pub plan: Arc<CompiledSelectPlan>,
+    pub stmt_gen: u64,
+    pub raw_stmt: *mut rusqlite::ffi::sqlite3_stmt,
+}
+
+// SAFETY: Owned exclusively by single-threaded `!Sync` `Session` alongside `FastStmtCache`,
+// and `raw_stmt` is only dereferenced when `stmt_gen == fast_stmts.generation`.
+unsafe impl Send for LocalPlanL1Entry {}
 
 pub struct Session {
     pub session_id: u64,
@@ -182,7 +195,15 @@ pub struct Session {
     local_plan_l1: Vec<LocalPlanL1Entry>,
     fast_norm_sql: String,
     fast_norm_pdef: String,
+    fast_exec_seq: u64,
+    pending_fast_queries: u64,
+    slow_threshold_enabled: bool,
     db_schema_ver: Arc<AtomicU64>,
+    db_write_epoch: Arc<AtomicU64>,
+    read_snap_allowed: bool,
+    read_snap_active: bool,
+    read_snap_epoch: u64,
+    read_snap_ops: u32,
     tx_had_ddl: bool,
     catalog_cache: Arc<DbCatalogCache>,
     current_db_cached: String,
@@ -262,6 +283,7 @@ pub(super) struct FastStmtEntry {
 
 pub(super) struct FastStmtCache {
     entries: Vec<FastStmtEntry>,
+    pub(super) generation: u64,
 }
 
 // SAFETY: Owned exclusively by a single `!Sync` `Session` (same guarantee as `rusqlite::StatementCache`).
@@ -271,10 +293,12 @@ impl FastStmtCache {
     fn new() -> Self {
         Self {
             entries: Vec::with_capacity(8),
+            generation: 1,
         }
     }
 
     fn clear(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
         for entry in self.entries.drain(..) {
             if !entry.stmt.is_null() {
                 unsafe {
@@ -298,10 +322,12 @@ impl FastStmtCache {
             }
         }
         // Evict stale-schema entries first if schema version bumped, else FIFO at capacity.
+        let mut evicted_any = false;
         let mut idx = 0;
         while idx < self.entries.len() {
             if self.entries[idx].schema_ver != schema_ver {
                 let old = self.entries.swap_remove(idx);
+                evicted_any = true;
                 if !old.stmt.is_null() {
                     unsafe {
                         rusqlite::ffi::sqlite3_finalize(old.stmt);
@@ -313,11 +339,15 @@ impl FastStmtCache {
         }
         if self.entries.len() >= MAX_FAST_STMTS {
             let evicted = self.entries.remove(0);
+            evicted_any = true;
             if !evicted.stmt.is_null() {
                 unsafe {
                     rusqlite::ffi::sqlite3_finalize(evicted.stmt);
                 }
             }
+        }
+        if evicted_any {
+            self.generation = self.generation.wrapping_add(1);
         }
         let sql = &plan.sqlite_sql;
         let sql_len = i32::try_from(sql.len()).unwrap_or(i32::MAX);
@@ -523,6 +553,9 @@ impl Session {
             .unwrap_or_else(|_| instance.sql_version().default_compat_level());
         runtime.write().compat_level = db_compat;
         let db_schema_ver = instance.db_schema_version_handle(&canonical);
+        let db_write_epoch = instance.db_write_epoch_handle(&canonical);
+        let read_snap_allowed = instance.is_directory_mode();
+        let slow_threshold_enabled = metrics.slow_query_threshold_ms.load(Ordering::Relaxed) > 0;
         let catalog_cache = instance.db_catalog_cache(&canonical);
         let query_store = instance.query_store_handle(&canonical);
         let current_db_cached = canonical.clone();
@@ -581,7 +614,15 @@ impl Session {
             local_plan_l1: Vec::with_capacity(16),
             fast_norm_sql: String::new(),
             fast_norm_pdef: String::new(),
+            fast_exec_seq: 0,
+            pending_fast_queries: 0,
+            slow_threshold_enabled,
             db_schema_ver,
+            db_write_epoch,
+            read_snap_allowed,
+            read_snap_active: false,
+            read_snap_epoch: 0,
+            read_snap_ops: 0,
             tx_had_ddl: false,
             catalog_cache,
             current_db_cached,
@@ -869,9 +910,11 @@ impl Session {
     }
 
     pub(super) fn refresh_db_schema_handle(&mut self, db_name: &str) {
+        self.release_read_snapshot();
         let handle = self.instance.db_schema_version_handle(db_name);
         let ver = handle.load(Ordering::Acquire);
         self.db_schema_ver = handle;
+        self.db_write_epoch = self.instance.db_write_epoch_handle(db_name);
         self.tx_had_ddl = false;
         self.current_db_cached = db_name.to_string();
         self.current_db_lower = db_name.to_ascii_lowercase();
@@ -882,7 +925,30 @@ impl Session {
         self.synced_db_catalog_ver = self.instance.db_catalog_version();
     }
 
+    #[inline]
+    pub fn has_read_snapshot(&self) -> bool {
+        self.read_snap_active
+    }
+
+    #[inline]
+    pub fn release_read_snapshot(&mut self) {
+        if self.read_snap_active {
+            self.read_snap_active = false;
+            self.read_snap_ops = 0;
+            unsafe {
+                rusqlite::ffi::sqlite3_exec(
+                    self.conn.handle(),
+                    c"COMMIT;".as_ptr(),
+                    None,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                );
+            }
+        }
+    }
+
     pub fn shrink_idle_memory(&mut self) {
+        self.release_read_snapshot();
         self.fast_stmts.clear();
         let _ = self.conn.execute_batch("PRAGMA shrink_memory;");
         if self.param_scratch.capacity() > 64 {
@@ -1555,6 +1621,12 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        self.release_read_snapshot();
+        if self.pending_fast_queries > 0 {
+            self.metrics
+                .inc_queries_by_for_session(self.session_id, self.pending_fast_queries);
+            self.pending_fast_queries = 0;
+        }
         if self.trancount > 0 || self.tx_sqlite_active || !self.conn.is_autocommit() {
             let _ = self.conn.execute_batch("ROLLBACK");
             self.tx_sqlite_active = false;

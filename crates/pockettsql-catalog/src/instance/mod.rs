@@ -194,10 +194,23 @@ impl DbQueryStore {
         elapsed_us: u64,
         now_epoch_ms: u64,
     ) {
+        self.record_entry_batch_for_session(entry, session_id, 1, elapsed_us, elapsed_us, now_epoch_ms);
+    }
+
+    #[inline]
+    pub fn record_entry_batch_for_session(
+        &self,
+        entry: &QueryStoreEntry,
+        session_id: u64,
+        count: u64,
+        total_elapsed_us: u64,
+        last_elapsed_us: u64,
+        now_epoch_ms: u64,
+    ) {
         let s = &entry.shards[(session_id as usize) & 7];
-        s.count_executions.fetch_add(1, Ordering::Relaxed);
-        s.total_duration_us.fetch_add(elapsed_us, Ordering::Relaxed);
-        s.last_duration_us.store(elapsed_us, Ordering::Relaxed);
+        s.count_executions.fetch_add(count, Ordering::Relaxed);
+        s.total_duration_us.fetch_add(total_elapsed_us, Ordering::Relaxed);
+        s.last_duration_us.store(last_elapsed_us, Ordering::Relaxed);
         s.last_exec_epoch_ms.store(now_epoch_ms, Ordering::Relaxed);
         if !entry.dirty.load(Ordering::Relaxed) {
             entry.dirty.store(true, Ordering::Release);
@@ -325,6 +338,7 @@ pub struct Instance {
     initialized_dbs: Mutex<HashMap<String, u64>>,
     db_catalog_version: AtomicU64,
     db_schema_versions: RwLock<HashMap<String, Arc<AtomicU64>>>,
+    db_write_epochs: RwLock<HashMap<String, Arc<AtomicU64>>>,
     db_catalog_caches: RwLock<HashMap<String, Arc<DbCatalogCache>>>,
     query_stores: RwLock<HashMap<String, Arc<DbQueryStore>>>,
     has_wal_archiver_flag: AtomicBool,
@@ -349,8 +363,20 @@ pub struct Instance {
     server_principals: Arc<RwLock<ServerPrincipalsSnapshot>>,
 }
 
+fn init_sqlite_global_perf_config() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| unsafe {
+        // Disable SQLite's global memstatus mutex (SQLITE_MUTEX_STATIC_MEM) for multi-core scaling.
+        let _ = rusqlite::ffi::sqlite3_config(
+            rusqlite::ffi::SQLITE_CONFIG_MEMSTATUS,
+            0 as std::ffi::c_int,
+        );
+    });
+}
+
 impl Instance {
     pub fn in_memory() -> Result<Arc<Self>, SqlError> {
+        init_sqlite_global_perf_config();
         let tag = Uuid::new_v4().simple().to_string();
         let inst = Arc::new(Self {
             mode: StorageMode::Memory { instance_tag: tag },
@@ -359,6 +385,7 @@ impl Instance {
             initialized_dbs: Mutex::new(HashMap::new()),
             db_catalog_version: AtomicU64::new(1),
             db_schema_versions: RwLock::new(HashMap::new()),
+            db_write_epochs: RwLock::new(HashMap::new()),
             db_catalog_caches: RwLock::new(HashMap::new()),
             query_stores: RwLock::new(HashMap::new()),
             has_wal_archiver_flag: AtomicBool::new(false),
@@ -388,6 +415,7 @@ impl Instance {
     }
 
     pub fn open_dir(dir: impl AsRef<Path>) -> Result<Arc<Self>, SqlError> {
+        init_sqlite_global_perf_config();
         let path = dir.as_ref().to_path_buf();
         fs::create_dir_all(&path)
             .map_err(|e| SqlError::internal(format!("Cannot create data directory: {e}")))?;
@@ -398,6 +426,7 @@ impl Instance {
             initialized_dbs: Mutex::new(HashMap::new()),
             db_catalog_version: AtomicU64::new(1),
             db_schema_versions: RwLock::new(HashMap::new()),
+            db_write_epochs: RwLock::new(HashMap::new()),
             db_catalog_caches: RwLock::new(HashMap::new()),
             query_stores: RwLock::new(HashMap::new()),
             has_wal_archiver_flag: AtomicBool::new(false),
@@ -621,6 +650,39 @@ impl Instance {
     pub fn bump_db_schema_version(&self, db_name: &str) {
         let h = self.db_schema_version_handle(db_name);
         h.fetch_add(1, Ordering::Release);
+        self.bump_db_write_epoch(db_name);
+    }
+
+    pub fn db_write_epoch_handle(&self, db_name: &str) -> Arc<AtomicU64> {
+        let key = db_name.to_ascii_lowercase();
+        if let Some(h) = self.db_write_epochs.read().get(&key) {
+            return Arc::clone(h);
+        }
+        let mut guard = self.db_write_epochs.write();
+        Arc::clone(
+            guard
+                .entry(key)
+                .or_insert_with(|| Arc::new(AtomicU64::new(1))),
+        )
+    }
+
+    #[inline]
+    pub fn bump_db_write_epoch(&self, db_name: &str) {
+        let key = db_name.to_ascii_lowercase();
+        if let Some(h) = self.db_write_epochs.read().get(&key) {
+            h.fetch_add(1, Ordering::Release);
+            return;
+        }
+        let mut guard = self.db_write_epochs.write();
+        guard
+            .entry(key)
+            .or_insert_with(|| Arc::new(AtomicU64::new(1)))
+            .fetch_add(1, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn is_directory_mode(&self) -> bool {
+        matches!(self.mode, StorageMode::Directory(_))
     }
 
     pub fn db_catalog_cache(&self, db_name: &str) -> Arc<DbCatalogCache> {

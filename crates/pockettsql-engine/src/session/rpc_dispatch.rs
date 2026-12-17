@@ -4,8 +4,13 @@ use super::*;
 
 impl Session {
     pub fn execute_rpc(&mut self, call: RpcCall) -> Result<Vec<ExecOutput>, SqlError> {
+        self.release_read_snapshot();
         let mut outputs = Vec::new();
-        self.execute_rpc_into(call, &mut outputs)?;
+        let res = self.execute_rpc_into(call, &mut outputs);
+        if self.trancount == 0 && !self.tx_sqlite_active {
+            self.db_write_epoch.fetch_add(1, Ordering::Release);
+        }
+        res?;
         finalize_outputs_or_error(outputs)
     }
 

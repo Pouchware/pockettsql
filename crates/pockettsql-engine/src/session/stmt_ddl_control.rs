@@ -1277,12 +1277,12 @@ impl Session {
             sqlite_params.to_vec(),
         );
         self.metrics.group_commit_batches.fetch_max(
-            self.instance.write_coordinator.batches_committed.load(Ordering::Relaxed),
-            Ordering::Relaxed,
+            self.instance.write_coordinator.batches_committed.load(Ordering::Acquire),
+            Ordering::AcqRel,
         );
         self.metrics.group_commit_ops.fetch_max(
-            self.instance.write_coordinator.ops_committed.load(Ordering::Relaxed),
-            Ordering::Relaxed,
+            self.instance.write_coordinator.ops_committed.load(Ordering::Acquire),
+            Ordering::AcqRel,
         );
         Some(match res {
             Ok(Ok((affected, lid))) => Ok((affected, bound.track_identity.then_some(lid))),

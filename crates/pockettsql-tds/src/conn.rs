@@ -316,7 +316,6 @@ pub async fn handle_connection_with_limits(
     let handshake_res = tokio::time::timeout(limits.handshake_timeout, async {
         let mut peek = [0u8; 1];
         let peeked = tcp.peek(&mut peek).await.unwrap_or(0);
-        debug!(peeked, first_byte = peek[0], "Initial TCP peek");
         let mut is_tds8 = false;
         let mut stream = if peeked == 1 && peek[0] == 0x16 {
             if let Some(cfg) = tls_config.as_ref() {

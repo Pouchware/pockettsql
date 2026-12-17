@@ -462,6 +462,13 @@ async fn raft_3_node_ha_replication_read_replica_and_failover() {
         if i == l_idx {
             continue;
         }
+        for _ in 0..80 {
+            let h = http_get(n.health_addr, "/healthz").await;
+            if h.contains("\"HaDb\"") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
         let mut f_conn = tds_connect_plain(n.tds_addr, "HaDb").await;
         let mut sel_resp = Vec::new();
         for _ in 0..80 {

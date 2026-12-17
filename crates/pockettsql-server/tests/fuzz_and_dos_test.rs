@@ -146,7 +146,7 @@ async fn live_tcp_dos_malformed_oversized_and_slowloris_do_not_harm_server() {
         addr,
         storage: ServerStorage::Memory,
         max_message_bytes: 64 * 1024,
-        handshake_timeout: Duration::from_millis(150),
+        handshake_timeout: Duration::from_millis(600),
         ..Default::default()
     })
     .await

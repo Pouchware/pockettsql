@@ -1,8 +1,9 @@
-# PocketTSQL
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="brand/v2/banner-dark.png">
+  <img alt="PocketTSQL — We taught SQLite to speak T-SQL." src="brand/v2/banner-light.png" width="100%">
+</picture>
 
-**Run T-SQL locally with your existing SQL Server drivers.**
-
-PocketTSQL is a Rust database engine backed by SQLite. Start an in-memory server for an integration test, keep a development database on disk, or embed the engine in a Rust application. You can run all three without installing SQL Server or Docker.
+PocketTSQL is a Rust database engine that runs T-SQL against SQLite. Connect with your existing SQL Server drivers, or embed the engine in a Rust application. No SQL Server or Docker installation required.
 
 [Quick start](#quick-start) · [Compatibility](#compatibility) · [Migration](#migration) · [Architecture](ARCHITECTURE.md) · [Testing](docs/testing.md)
 

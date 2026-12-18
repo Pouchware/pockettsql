@@ -22,7 +22,7 @@ use crate::packet::{
 use crate::prelogin::{
     ENCRYPT_ON, build_prelogin_response_with, negotiate_encryption_with_policy, parse_prelogin,
 };
-use crate::rpc::{RpcFastScratch, parse_rpc, try_parse_sp_executesql_fast};
+use crate::rpc::{RpcFastScratch, parse_rpc, try_parse_sp_executesql_or_execute_fast};
 use crate::smp::{SMP_ACK, SMP_DATA, SMP_FIN, SMP_SYN, SmpHeader, read_smp_frame, write_smp_frame};
 use crate::tls::TdsStream;
 use crate::tokens::{
@@ -902,7 +902,11 @@ pub async fn handle_connection_with_limits(
                 }
             } else if can_base_inline && pkt_type == PacketType::Rpc {
                 let body = skip_all_headers(&read_buf[PacketHeader::SIZE..pkt_len]);
-                if let Some(fast_exec) = try_parse_sp_executesql_fast(body, &mut rpc_scratch) {
+                if let Some(fast_exec) = try_parse_sp_executesql_or_execute_fast(
+                    body,
+                    &mut rpc_scratch,
+                    |h, s, p| session.lookup_prepared_into(h, s, p),
+                ) {
                     let mut stack_args = [("", FastRpcVal::Null); 32];
                     let n_args = fast_exec.fill_args(&mut stack_args);
                     resp_buf.clear();
@@ -1195,7 +1199,11 @@ pub async fn handle_connection_with_limits(
                 if can_base_inline {
                     let body = skip_all_headers(&payload_scratch);
                     if (pkt_status & 0x18) == 0
-                        && let Some(fast_exec) = try_parse_sp_executesql_fast(body, &mut rpc_scratch)
+                        && let Some(fast_exec) = try_parse_sp_executesql_or_execute_fast(
+                            body,
+                            &mut rpc_scratch,
+                            |h, s, p| session.lookup_prepared_into(h, s, p),
+                        )
                     {
                         let mut stack_args = [("", FastRpcVal::Null); 32];
                         let n_args = fast_exec.fill_args(&mut stack_args);

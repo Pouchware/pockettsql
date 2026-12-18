@@ -944,6 +944,7 @@ impl Session {
                             self.instance.storage_config(),
                             Arc::clone(&plan.shard_sql),
                             pockettsql_catalog::WriteParams::from_vec(v),
+                            Some(Arc::clone(&self.db_write_epoch)),
                         )?
                     }
                 }
@@ -953,6 +954,7 @@ impl Session {
                     &plan.filegroup,
                     plan.shard_path.clone().unwrap(),
                     self.instance.storage_config(),
+                    Some(Arc::clone(&self.db_write_epoch)),
                 )?;
                 let _ = plan.shard_handle.set(handle.clone());
                 handle.submit_async(Arc::clone(&plan.shard_sql), write_params)?
@@ -1072,23 +1074,10 @@ impl Session {
         qs_entry: Option<Arc<pockettsql_catalog::QueryStoreEntry>>,
         started: Option<std::time::Instant>,
     ) -> Result<(u64, u16), SqlError> {
-        self.metrics.group_commit_batches.fetch_max(
-            self.instance
-                .write_coordinator
-                .batches_committed
-                .load(Ordering::Acquire),
-            Ordering::AcqRel,
-        );
-        self.metrics.group_commit_ops.fetch_max(
-            self.instance
-                .write_coordinator
-                .ops_committed
-                .load(Ordering::Acquire),
-            Ordering::AcqRel,
-        );
+        // `WriteCoordinator` already updates `batches_committed`, `ops_committed`, and
+        // `db_write_epoch` once per committed WAL batch (avoiding 64x cache-line RMWs here).
         match res {
             Ok(Ok((affected, lid))) => {
-                self.db_write_epoch.fetch_add(1, Ordering::Release);
                 self.rowcount = affected as i32;
                 if track_identity && affected > 0 {
                     self.set_last_identity(lid);

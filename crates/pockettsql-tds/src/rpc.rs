@@ -1186,19 +1186,37 @@ pub fn try_parse_sp_executesql_fast<'a>(
     payload: &'a [u8],
     scratch: &'a mut RpcFastScratch,
 ) -> Option<FastSpExec<'a>> {
+    try_parse_sp_executesql_or_execute_fast(payload, scratch, |_, _, _| false)
+}
+
+/// Zero-allocation parser for `sp_executesql` (ProcID 10) and `sp_execute` (ProcID 12).
+/// For `sp_execute`, `lookup_prepared(handle, stmt_out, pdef_out)` populates the scratch
+/// statement/parameter buffers directly from the session's prepared statement map.
+pub fn try_parse_sp_executesql_or_execute_fast<'a, F>(
+    payload: &'a [u8],
+    scratch: &'a mut RpcFastScratch,
+    lookup_prepared: F,
+) -> Option<FastSpExec<'a>>
+where
+    F: FnOnce(i32, &mut String, &mut String) -> bool,
+{
     if payload.len() < 6 {
         return None;
     }
     let mut pos = 0usize;
     let name_len = u16::from_le_bytes([payload[0], payload[1]]);
     pos += 2;
-    if name_len == 0xFFFF {
+    let is_sp_execute = if name_len == 0xFFFF {
         if pos + 2 > payload.len() {
             return None;
         }
         let pid = u16::from_le_bytes([payload[pos], payload[pos + 1]]);
         pos += 2;
-        if pid != 10 {
+        if pid == 10 {
+            false
+        } else if pid == 12 {
+            true
+        } else {
             return None;
         }
     } else {
@@ -1208,12 +1226,18 @@ pub fn try_parse_sp_executesql_fast<'a>(
         }
         let pname = &payload[pos..pos + byte_len];
         pos += byte_len;
-        if !utf16le_eq_ascii_ci(pname, b"sp_executesql")
-            && !utf16le_eq_ascii_ci(pname, b"dbo.sp_executesql")
+        if utf16le_eq_ascii_ci(pname, b"sp_executesql")
+            || utf16le_eq_ascii_ci(pname, b"dbo.sp_executesql")
         {
+            false
+        } else if utf16le_eq_ascii_ci(pname, b"sp_execute")
+            || utf16le_eq_ascii_ci(pname, b"dbo.sp_execute")
+        {
+            true
+        } else {
             return None;
         }
-    }
+    };
 
     if pos + 2 > payload.len() {
         return None;
@@ -1227,6 +1251,7 @@ pub fn try_parse_sp_executesql_fast<'a>(
     scratch.args.clear();
 
     let mut param_ordinal = 0usize;
+    let mut prepared_handle: Option<i32> = None;
     while pos < payload.len() {
         let pname_len = payload[pos] as usize;
         pos += 1;
@@ -1253,7 +1278,22 @@ pub fn try_parse_sp_executesql_fast<'a>(
 
         let wire = parse_tds_type_info(payload, &mut pos).ok()?;
 
-        if param_ordinal == 0 {
+        if is_sp_execute {
+            if param_ordinal == 0 {
+                scratch.name_arena.truncate(name_start);
+                match parse_fast_scalar_param(payload, &mut pos, &wire, &mut scratch.str_arena)? {
+                    FastRpcSlot::Int(h) => prepared_handle = i32::try_from(h).ok(),
+                    _ => return None,
+                }
+            } else {
+                if scratch.args.len() >= 32 {
+                    return None;
+                }
+                let slot =
+                    parse_fast_scalar_param(payload, &mut pos, &wire, &mut scratch.str_arena)?;
+                scratch.args.push((name_start, name_str_len, slot));
+            }
+        } else if param_ordinal == 0 {
             // @stmt
             if !matches!(wire.type_id, 0xE7 | 0xEF | 0xA7 | 0xAF) {
                 return None;
@@ -1296,6 +1336,13 @@ pub fn try_parse_sp_executesql_fast<'a>(
         }
 
         param_ordinal += 1;
+    }
+
+    if is_sp_execute {
+        let h = prepared_handle?;
+        if !lookup_prepared(h, &mut scratch.stmt_sql, &mut scratch.pdef_sql) {
+            return None;
+        }
     }
 
     if param_ordinal == 0 || scratch.stmt_sql.is_empty() {

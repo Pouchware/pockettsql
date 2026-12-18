@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 clap = { workspace = true }
+mimalloc = { workspace = true }
 pockettsql-catalog = { workspace = true }
 pockettsql-engine = { workspace = true }
 pockettsql-tds = { workspace = true }

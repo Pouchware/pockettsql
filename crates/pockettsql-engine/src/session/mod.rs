@@ -1068,6 +1068,24 @@ impl Session {
     }
 
     #[inline]
+    pub fn lookup_prepared_into(
+        &self,
+        handle: i32,
+        stmt_out: &mut String,
+        pdef_out: &mut String,
+    ) -> bool {
+        if let Some((pdef, sql)) = self.prepared.get(&handle) {
+            stmt_out.clear();
+            stmt_out.push_str(sql);
+            pdef_out.clear();
+            pdef_out.push_str(pdef);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
     pub fn can_reset_connection_inline(&self, skip_tran: bool) -> bool {
         self.temp_tables.is_empty()
             && (skip_tran || self.current_db_cached.eq_ignore_ascii_case(&self.initial_db))

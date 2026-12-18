@@ -28,6 +28,7 @@ clap = { version = "4", features = ["derive"] }
 ctr = "0.9"
 jsonwebtoken = "9"
 logos = "0.15"
+mimalloc = { version = "0.1", default-features = false }
 parking_lot = "0.12"
 rcgen = "0.13"
 regex = "1"
@@ -57,7 +58,6 @@ pockettsql-planner = { path = "crates/pockettsql-planner" }
 pockettsql-engine = { path = "crates/pockettsql-engine" }
 pockettsql-tds = { path = "crates/pockettsql-tds" }
 pockettsql-server = { path = "crates/pockettsql-server" }
-pockettsql-migrate = { path = "crates/pockettsql-migrate" }
 
 [profile.release]
 lto = "thin"

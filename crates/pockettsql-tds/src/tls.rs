@@ -399,6 +399,16 @@ impl AsyncRead for TdsStream {
     }
 }
 
+impl TdsStream {
+    #[inline]
+    pub fn try_write_vectored_plain(&self, bufs: &[io::IoSlice<'_>]) -> Option<io::Result<usize>> {
+        match self {
+            TdsStream::Plain(s) => Some(s.try_write_vectored(bufs)),
+            _ => None,
+        }
+    }
+}
+
 impl AsyncWrite for TdsStream {
     fn poll_write(
         self: Pin<&mut Self>,
@@ -409,6 +419,26 @@ impl AsyncWrite for TdsStream {
             TdsStream::Plain(s) => Pin::new(s).poll_write(cx, buf),
             TdsStream::Tls(s) => Pin::new(s).poll_write(cx, buf),
             TdsStream::DirectTls(s) => Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            TdsStream::Plain(s) => Pin::new(s).poll_write_vectored(cx, bufs),
+            TdsStream::Tls(s) => Pin::new(s).poll_write_vectored(cx, bufs),
+            TdsStream::DirectTls(s) => Pin::new(s).poll_write_vectored(cx, bufs),
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        match self {
+            TdsStream::Plain(s) => s.is_write_vectored(),
+            TdsStream::Tls(s) => s.is_write_vectored(),
+            TdsStream::DirectTls(s) => s.is_write_vectored(),
         }
     }
 
@@ -676,6 +706,26 @@ impl AsyncWrite for TdsClientStream {
             TdsClientStream::Plain(s) => Pin::new(s).poll_write(cx, buf),
             TdsClientStream::Tds74Tls(s) => Pin::new(s).poll_write(cx, buf),
             TdsClientStream::DirectTls(s) => Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            TdsClientStream::Plain(s) => Pin::new(s).poll_write_vectored(cx, bufs),
+            TdsClientStream::Tds74Tls(s) => Pin::new(s).poll_write_vectored(cx, bufs),
+            TdsClientStream::DirectTls(s) => Pin::new(s).poll_write_vectored(cx, bufs),
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        match self {
+            TdsClientStream::Plain(s) => s.is_write_vectored(),
+            TdsClientStream::Tds74Tls(s) => s.is_write_vectored(),
+            TdsClientStream::DirectTls(s) => s.is_write_vectored(),
         }
     }
 

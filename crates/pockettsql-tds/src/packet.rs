@@ -159,6 +159,72 @@ pub async fn read_tds_message_from_buf<R: AsyncRead + Unpin>(
 }
 
 /// Zero-allocation cancellation-safe TDS message reader operating on reusable `buf` and `payload_out`.
+pub enum TdsMsgSpan {
+    /// Single-packet message residing in `read_buf[PacketHeader::SIZE..pkt_len]`.
+    /// Caller must call `read_buf.advance(pkt_len)` after consuming the slice.
+    Inline {
+        pkt_type: PacketType,
+        status: u8,
+        pkt_len: usize,
+    },
+    /// Multi-packet message already assembled into `payload_out` (`read_buf` already advanced).
+    Assembled {
+        pkt_type: PacketType,
+        status: u8,
+    },
+}
+
+/// Zero-copy fast variant of `read_tds_message_into`: for single-packet messages (the 99.9%
+/// OLTP case), avoids copying the payload into `payload_out` and lets the caller borrow
+/// `&buf[PacketHeader::SIZE..pkt_len]` directly.
+pub async fn read_tds_message_span<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    buf: &mut BytesMut,
+    max_bytes: usize,
+    payload_out: &mut Vec<u8>,
+) -> std::io::Result<Option<TdsMsgSpan>> {
+    loop {
+        if buf.len() >= PacketHeader::SIZE {
+            let hdr_arr: [u8; 8] = buf[..PacketHeader::SIZE]
+                .try_into()
+                .expect("slice len checked");
+            let hdr = PacketHeader::from_bytes(&hdr_arr)?;
+            let pkt_len = hdr.length as usize;
+            let body_len = pkt_len - PacketHeader::SIZE;
+            if body_len > max_bytes {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("TDS message exceeds maximum allowed size ({max_bytes} bytes)"),
+                ));
+            }
+            if (hdr.status & 0x01) != 0 && buf.len() >= pkt_len {
+                return Ok(Some(TdsMsgSpan::Inline {
+                    pkt_type: hdr.packet_type,
+                    status: hdr.status,
+                    pkt_len,
+                }));
+            }
+            if (hdr.status & 0x01) == 0 {
+                // Multi-packet message — delegate to full assembler.
+                return Ok(read_tds_message_into(reader, buf, max_bytes, payload_out)
+                    .await?
+                    .map(|(pkt_type, status)| TdsMsgSpan::Assembled { pkt_type, status }));
+            }
+        }
+
+        let n = reader.read_buf(buf).await?;
+        if n == 0 {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "Unexpected EOF reading incomplete TDS packet",
+            ));
+        }
+    }
+}
+
 pub async fn read_tds_message_into<R: AsyncRead + Unpin>(
     reader: &mut R,
     buf: &mut BytesMut,
@@ -425,35 +491,86 @@ pub async fn write_tds_message_buf<W: AsyncWrite + Unpin>(
             packet_id: 1,
             window: 0,
         };
+        let hdr_bytes = hdr.to_bytes();
+        let total_len = PacketHeader::SIZE + payload.len();
+        if writer.is_write_vectored() {
+            let bufs = [
+                std::io::IoSlice::new(&hdr_bytes),
+                std::io::IoSlice::new(payload),
+            ];
+            let written = writer.write_vectored(&bufs).await?;
+            if written == total_len {
+                writer.flush().await?;
+                return Ok(());
+            }
+            if written == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "write_vectored returned 0 bytes",
+                ));
+            }
+            if written < PacketHeader::SIZE {
+                writer.write_all(&hdr_bytes[written..]).await?;
+                writer.write_all(payload).await?;
+            } else {
+                writer.write_all(&payload[written - PacketHeader::SIZE..]).await?;
+            }
+            writer.flush().await?;
+            return Ok(());
+        }
         pkt_buf.clear();
-        pkt_buf.reserve(PacketHeader::SIZE + payload.len());
-        pkt_buf.extend_from_slice(&hdr.to_bytes());
+        pkt_buf.reserve(total_len);
+        pkt_buf.extend_from_slice(&hdr_bytes);
         pkt_buf.extend_from_slice(payload);
         writer.write_all(pkt_buf).await?;
         writer.flush().await?;
         return Ok(());
     }
 
+    // Multi-packet write: batch up to 16 packets (~64 KiB) per write_all syscall.
+    const MAX_BATCH_BYTES: usize = 64 * 1024;
     let mut offset = 0usize;
     let mut pkt_idx = 0usize;
     while offset < payload.len() {
-        let end = (offset + max_body).min(payload.len());
-        let is_last = end == payload.len();
-        let chunk = &payload[offset..end];
-        let hdr = PacketHeader {
-            packet_type,
-            status: if is_last { 0x01 } else { 0x00 },
-            length: (PacketHeader::SIZE + chunk.len()) as u16,
-            spid,
-            packet_id: ((pkt_idx % 255) + 1) as u8,
-            window: 0,
-        };
         pkt_buf.clear();
-        pkt_buf.extend_from_slice(&hdr.to_bytes());
-        pkt_buf.extend_from_slice(chunk);
+        while offset < payload.len() && pkt_buf.len() + max_packet_size <= MAX_BATCH_BYTES {
+            let end = (offset + max_body).min(payload.len());
+            let is_last = end == payload.len();
+            let chunk = &payload[offset..end];
+            let hdr = PacketHeader {
+                packet_type,
+                status: if is_last { 0x01 } else { 0x00 },
+                length: (PacketHeader::SIZE + chunk.len()) as u16,
+                spid,
+                packet_id: ((pkt_idx % 255) + 1) as u8,
+                window: 0,
+            };
+            pkt_buf.extend_from_slice(&hdr.to_bytes());
+            pkt_buf.extend_from_slice(chunk);
+            offset = end;
+            pkt_idx += 1;
+            if pkt_buf.is_empty() {
+                break;
+            }
+        }
+        if pkt_buf.is_empty() && offset < payload.len() {
+            let end = (offset + max_body).min(payload.len());
+            let is_last = end == payload.len();
+            let chunk = &payload[offset..end];
+            let hdr = PacketHeader {
+                packet_type,
+                status: if is_last { 0x01 } else { 0x00 },
+                length: (PacketHeader::SIZE + chunk.len()) as u16,
+                spid,
+                packet_id: ((pkt_idx % 255) + 1) as u8,
+                window: 0,
+            };
+            pkt_buf.extend_from_slice(&hdr.to_bytes());
+            pkt_buf.extend_from_slice(chunk);
+            offset = end;
+            pkt_idx += 1;
+        }
         writer.write_all(pkt_buf).await?;
-        offset = end;
-        pkt_idx += 1;
     }
     writer.flush().await
 }

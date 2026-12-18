@@ -278,6 +278,8 @@ pub fn bind_insert_with_identity(
     Ok(BoundWrite {
         sql,
         params: ctx.params,
+        param_origins: ctx.param_origins,
+        has_volatile_sysvar: ctx.has_volatile_sysvar,
         output_columns,
         output_into,
         track_identity,
@@ -511,6 +513,8 @@ pub fn bind_update(
         return Ok(BoundWrite {
             sql,
             params: ctx.params,
+        param_origins: ctx.param_origins,
+        has_volatile_sysvar: ctx.has_volatile_sysvar,
             output_columns,
             output_into,
             track_identity: false,
@@ -588,6 +592,8 @@ pub fn bind_update(
             return Ok(BoundWrite {
                 sql,
                 params: ctx.params,
+        param_origins: ctx.param_origins,
+        has_volatile_sysvar: ctx.has_volatile_sysvar,
                 output_columns: Vec::new(),
                 output_into: None,
                 track_identity: false,
@@ -702,6 +708,8 @@ pub fn bind_update(
         return Ok(BoundWrite {
             sql,
             params: ctx.params,
+        param_origins: ctx.param_origins,
+        has_volatile_sysvar: ctx.has_volatile_sysvar,
             output_columns,
             output_into,
             track_identity: false,
@@ -817,6 +825,8 @@ pub fn bind_update(
     Ok(BoundWrite {
         sql,
         params: ctx.params,
+        param_origins: ctx.param_origins,
+        has_volatile_sysvar: ctx.has_volatile_sysvar,
         output_columns,
         output_into,
         track_identity: false,
@@ -906,6 +916,8 @@ pub fn bind_delete(
         return Ok(BoundWrite {
             sql,
             params: ctx.params,
+        param_origins: ctx.param_origins,
+        has_volatile_sysvar: ctx.has_volatile_sysvar,
             output_columns,
             output_into,
             track_identity: false,
@@ -959,6 +971,8 @@ pub fn bind_delete(
             return Ok(BoundWrite {
                 sql,
                 params: ctx.params,
+        param_origins: ctx.param_origins,
+        has_volatile_sysvar: ctx.has_volatile_sysvar,
                 output_columns: Vec::new(),
                 output_into: None,
                 track_identity: false,
@@ -1046,6 +1060,8 @@ pub fn bind_delete(
         return Ok(BoundWrite {
             sql,
             params: ctx.params,
+        param_origins: ctx.param_origins,
+        has_volatile_sysvar: ctx.has_volatile_sysvar,
             output_columns,
             output_into,
             track_identity: false,
@@ -1139,6 +1155,8 @@ pub fn bind_delete(
     Ok(BoundWrite {
         sql,
         params: ctx.params,
+        param_origins: ctx.param_origins,
+        has_volatile_sysvar: ctx.has_volatile_sysvar,
         output_columns,
         output_into,
         track_identity: false,

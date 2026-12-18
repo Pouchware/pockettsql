@@ -129,6 +129,7 @@ impl Session {
                 let ver = self.db_schema_ver.load(Ordering::Acquire);
                 self.catalog_cache.clear(ver);
                 self.local_plan_l1.clear();
+            self.local_write_l1.clear();
             }
         }
         if !skip_tran {
@@ -387,6 +388,7 @@ impl Session {
                 let ver = self.db_schema_ver.load(Ordering::Acquire);
                 self.catalog_cache.clear(ver);
                 self.local_plan_l1.clear();
+            self.local_write_l1.clear();
             }
             if !self.pending_wal_batches.is_empty() {
                 let mut pending = std::mem::take(&mut self.pending_wal_batches);
@@ -522,6 +524,7 @@ impl Session {
             let ver = self.db_schema_ver.load(Ordering::Acquire);
             self.catalog_cache.clear(ver);
             self.local_plan_l1.clear();
+            self.local_write_l1.clear();
         }
         self.instance
             .app_locks

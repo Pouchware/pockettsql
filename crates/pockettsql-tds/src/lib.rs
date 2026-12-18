@@ -13,7 +13,7 @@ pub mod tokens;
 pub use client::{TdsClient, TdsClientConfig, TdsEncryptMode, tds_query_plain};
 pub use conn::{
     ConnectionLimits, LoginRateLimiter, TlsPolicy, handle_connection,
-    handle_connection_with_limits,
+    handle_connection_with_limits, set_dedicated_io_shard,
 };
 pub use fedauth::FedAuthConfig;
 pub use packet::{DEFAULT_MAX_TDS_MESSAGE_BYTES, PacketHeader, PacketType, read_tds_message_limited};

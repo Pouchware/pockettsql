@@ -330,9 +330,93 @@ pub async fn start_server_with_shutdown(
     };
     let shutdown_timeout = opts.shutdown_timeout;
 
+    // Thread-per-core sharded I/O worker pool: each worker owns an independent
+    // `current_thread` Tokio reactor (kqueue/epoll/IOCP) so connections stay pinned
+    // to a single core with zero reactor lock contention or work-stealing bounce.
+    type ShardJob = (
+        std::net::TcpStream,
+        SocketAddr,
+        Option<tokio::sync::OwnedSemaphorePermit>,
+        ConnectionLimits,
+    );
+    let num_shards = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(2, 8);
+    let mut shard_txs: Vec<tokio::sync::mpsc::UnboundedSender<ShardJob>> =
+        Vec::with_capacity(num_shards);
+    let mut shard_threads: Vec<std::thread::JoinHandle<()>> = Vec::with_capacity(num_shards);
+    for shard_idx in 0..num_shards {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ShardJob>();
+        shard_txs.push(tx);
+        let shard_eng = Arc::clone(&engine);
+        let shard_tls = Arc::clone(&tls_config);
+        let jh = std::thread::Builder::new()
+            .name(format!("pockettsql-io-{shard_idx}"))
+            .spawn(move || {
+                pockettsql_tds::set_dedicated_io_shard(true);
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("build pockettsql I/O shard runtime");
+                let local = tokio::task::LocalSet::new();
+                rt.block_on(local.run_until(async move {
+                    while let Some((std_stream, peer, permit, conn_limits)) = rx.recv().await {
+                        let _ = std_stream.set_nonblocking(true);
+                        let Ok(stream) = TcpStream::from_std(std_stream) else {
+                            drop(permit);
+                            continue;
+                        };
+                        let eng = Arc::clone(&shard_eng);
+                        let tls = Some(Arc::clone(&shard_tls));
+                        tokio::task::spawn_local(async move {
+                            let _permit = permit;
+                            if let Err(e) =
+                                handle_connection_with_limits(stream, eng, tls, conn_limits).await
+                                && e.kind() != std::io::ErrorKind::UnexpectedEof
+                                && e.kind() != std::io::ErrorKind::ConnectionReset
+                            {
+                                error!(%peer, error = %e, "Connection error");
+                            }
+                        });
+                    }
+                }));
+            })?;
+        shard_threads.push(jh);
+    }
+
     let handle = tokio::spawn(async move {
         let _keep_health = health_task;
         let _keep_checkpoint = checkpoint_task;
+        let _keep_mmap_promote = if instance.is_directory_mode() {
+            let mp_inst = Arc::clone(&instance);
+            let mp_stop = Arc::clone(&shutting_down);
+            Some(tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(Duration::from_secs(2));
+                ticker.tick().await;
+                let mut last_epochs: std::collections::HashMap<String, u64> =
+                    std::collections::HashMap::new();
+                loop {
+                    ticker.tick().await;
+                    if mp_stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let inst = Arc::clone(&mp_inst);
+                    let mut epochs = std::mem::take(&mut last_epochs);
+                    if let Ok(updated) = tokio::task::spawn_blocking(move || {
+                        let _ = inst.passive_checkpoint_dirty_dbs(&mut epochs);
+                        epochs
+                    })
+                    .await
+                    {
+                        last_epochs = updated;
+                    }
+                }
+            }))
+        } else {
+            None
+        };
+        let mut next_shard = 0usize;
         loop {
             tokio::select! {
                 _ = shutdown_rx.changed() => {
@@ -360,19 +444,18 @@ pub async fn start_server_with_shutdown(
                                 },
                                 None => None,
                             };
-                            let eng = Arc::clone(&engine);
-                            let tls = Some(Arc::clone(&tls_config));
                             let mut conn_limits = base_limits.clone();
                             conn_limits.peer_ip = Some(peer.ip());
-                            tokio::spawn(async move {
-                                let _permit = permit;
-                                if let Err(e) = handle_connection_with_limits(stream, eng, tls, conn_limits).await
-                                    && e.kind() != std::io::ErrorKind::UnexpectedEof
-                                    && e.kind() != std::io::ErrorKind::ConnectionReset
-                                {
-                                    error!(%peer, error = %e, "Connection error");
-                                }
-                            });
+                            if let Ok(std_stream) = stream.into_std() {
+                                let idx = next_shard % shard_txs.len();
+                                next_shard = next_shard.wrapping_add(1);
+                                let _ = shard_txs[idx].send((
+                                    std_stream,
+                                    peer,
+                                    permit,
+                                    conn_limits,
+                                ));
+                            }
                         }
                         Err(e) => {
                             error!(error = %e, "Accept failed");
@@ -390,6 +473,13 @@ pub async fn start_server_with_shutdown(
         {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        drop(shard_txs);
+        let _ = tokio::task::spawn_blocking(move || {
+            for jh in shard_threads {
+                let _ = jh.join();
+            }
+        })
+        .await;
         let cp_inst = Arc::clone(&instance);
         let _ = tokio::task::spawn_blocking(move || cp_inst.checkpoint_all_dbs()).await;
     });

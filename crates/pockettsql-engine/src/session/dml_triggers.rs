@@ -1657,9 +1657,11 @@ impl Session {
             DbccStmt::FreeProcCache { no_infomsgs } => {
                 self.parse_cache.clear();
                 self.plan_cache.clear();
+                self.write_plan_cache.clear();
                 self.pdef_cache.clear();
                 self.fast_stmts.clear();
                 self.local_plan_l1.clear();
+                self.local_write_l1.clear();
                 self.local_parse_cache.borrow_mut().1.clear();
                 if !*no_infomsgs {
                     outputs.push(ExecOutput::Message(

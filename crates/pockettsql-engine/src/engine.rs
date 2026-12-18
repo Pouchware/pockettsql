@@ -546,6 +546,137 @@ impl SharedPlanCache {
     }
 }
 
+#[derive(Debug)]
+pub struct CompiledWritePlan {
+    pub sqlite_sql: Box<str>,
+    pub shard_sql: Arc<str>,
+    pub slots: Box<[CompiledParamSlot]>,
+    pub track_identity: bool,
+    pub filegroup: Arc<str>,
+    pub shard_path: Option<std::path::PathBuf>,
+    pub shard_handle: std::sync::OnceLock<pockettsql_catalog::ShardWriterHandle>,
+    pub allow_write_coordinator: bool,
+    pub tds_cur_cmd: u16,
+    pub qs_entry: Option<Arc<QueryStoreEntry>>,
+}
+
+struct WritePlanBucketEntry {
+    db_lower: Arc<str>,
+    schema_ver: u64,
+    sql: Arc<str>,
+    pdef: Arc<str>,
+    plan: Arc<CompiledWritePlan>,
+}
+
+struct WritePlanCacheShard {
+    buckets: RwLock<HashMap<u64, Vec<WritePlanBucketEntry>>>,
+    count: AtomicUsize,
+}
+
+impl Default for WritePlanCacheShard {
+    fn default() -> Self {
+        Self {
+            buckets: RwLock::new(HashMap::new()),
+            count: AtomicUsize::new(0),
+        }
+    }
+}
+
+pub struct SharedWritePlanCache {
+    shards: [WritePlanCacheShard; CACHE_SHARDS],
+}
+
+impl Default for SharedWritePlanCache {
+    fn default() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| WritePlanCacheShard::default()),
+        }
+    }
+}
+
+pub type WritePlanCacheHit = (Arc<str>, Arc<str>, Arc<str>, Arc<CompiledWritePlan>);
+
+impl SharedWritePlanCache {
+    #[inline]
+    pub fn get(
+        &self,
+        hash: u64,
+        db_lower: &str,
+        schema_ver: u64,
+        sql: &str,
+        pdef: &str,
+    ) -> Option<WritePlanCacheHit> {
+        let shard = &self.shards[(hash as usize) & (CACHE_SHARDS - 1)];
+        let g = shard.buckets.read();
+        let list = g.get(&hash)?;
+        list.iter()
+            .find(|e| {
+                e.schema_ver == schema_ver
+                    && &*e.db_lower == db_lower
+                    && &*e.sql == sql
+                    && &*e.pdef == pdef
+            })
+            .map(|e| {
+                (
+                    Arc::clone(&e.db_lower),
+                    Arc::clone(&e.sql),
+                    Arc::clone(&e.pdef),
+                    Arc::clone(&e.plan),
+                )
+            })
+    }
+
+    pub fn insert(
+        &self,
+        hash: u64,
+        db_lower: &str,
+        schema_ver: u64,
+        sql: &str,
+        pdef: &str,
+        plan: Arc<CompiledWritePlan>,
+    ) -> WritePlanCacheHit {
+        let shard = &self.shards[(hash as usize) & (CACHE_SHARDS - 1)];
+        let db_k: Arc<str> = Arc::from(db_lower);
+        let sql_k: Arc<str> = Arc::from(sql);
+        let pdef_k: Arc<str> = Arc::from(pdef);
+        let mut g = shard.buckets.write();
+        if shard.count.load(Ordering::Relaxed) >= 256 {
+            g.clear();
+            shard.count.store(0, Ordering::Relaxed);
+        }
+        let list = g.entry(hash).or_default();
+        if let Some(existing) = list.iter().find(|e| {
+            e.schema_ver == schema_ver
+                && &*e.db_lower == db_lower
+                && &*e.sql == sql
+                && &*e.pdef == pdef
+        }) {
+            return (
+                Arc::clone(&existing.db_lower),
+                Arc::clone(&existing.sql),
+                Arc::clone(&existing.pdef),
+                Arc::clone(&existing.plan),
+            );
+        }
+        list.push(WritePlanBucketEntry {
+            db_lower: Arc::clone(&db_k),
+            schema_ver,
+            sql: Arc::clone(&sql_k),
+            pdef: Arc::clone(&pdef_k),
+            plan: Arc::clone(&plan),
+        });
+        shard.count.fetch_add(1, Ordering::Relaxed);
+        (db_k, sql_k, pdef_k, plan)
+    }
+
+    pub fn clear(&self) {
+        for shard in &self.shards {
+            shard.buckets.write().clear();
+            shard.count.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
 pub(crate) fn stmt_contains_write(stmt: &Stmt) -> bool {
     match stmt {
         Stmt::Select(_)
@@ -795,6 +926,7 @@ pub struct Engine {
     parse_cache: ParseCache,
     pdef_cache: Arc<SharedPdefCache>,
     plan_cache: Arc<SharedPlanCache>,
+    write_plan_cache: Arc<SharedWritePlanCache>,
     agent_last_runs: Mutex<HashMap<Vec<u8>, Instant>>,
 }
 
@@ -821,6 +953,7 @@ impl Engine {
             parse_cache: Arc::new(SharedParseCache::default()),
             pdef_cache: Arc::new(SharedPdefCache::default()),
             plan_cache: Arc::new(SharedPlanCache::default()),
+            write_plan_cache: Arc::new(SharedWritePlanCache::default()),
             agent_last_runs: Mutex::new(HashMap::new()),
         })
     }
@@ -869,6 +1002,7 @@ impl Engine {
             Arc::clone(&self.parse_cache),
             Arc::clone(&self.pdef_cache),
             Arc::clone(&self.plan_cache),
+            Arc::clone(&self.write_plan_cache),
         )
     }
 

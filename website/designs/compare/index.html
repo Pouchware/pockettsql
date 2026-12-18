@@ -125,8 +125,8 @@
   <header>
     <strong>PocketTSQL</strong>
     <nav>
-      <button>V1 · Friendly</button><button>V2 · Premium</button
-      ><button>V3 · Engineering</button>
+      <button>V2 · Yeni</button><button>V1 · Friendly</button
+      ><button>V2 · Premium</button><button>V3 · Engineering</button>
     </nav>
     <div class="modes">
       <button>Tekli</button><button>Telefon</button><button>Yan yana</button
@@ -135,7 +135,7 @@
   </header>
   <main></main>
   <script>
-    const paths = ["/", "/v2/", "/v3/"],
+    const paths = ["/", "/v1/", "/v2/", "/v3/"],
       nav = [...document.querySelectorAll("nav button")],
       modes = [...document.querySelectorAll(".modes button")],
       main = document.querySelector("main");
@@ -154,7 +154,7 @@
       main.append(panel);
       return panel;
     });
-    let selected = 1,
+    let selected = 0,
       mode = window.innerWidth > 950 ? 2 : 0;
     function resize() {
       panels.forEach((panel) => {
@@ -172,7 +172,7 @@
       panels.forEach((panel, i) => {
         panel.hidden = mode !== 2 && selected !== i;
         nav[i].setAttribute("aria-pressed", mode !== 2 && selected === i);
-        modes[i].setAttribute("aria-pressed", mode === i);
+        modes[i]?.setAttribute("aria-pressed", mode === i);
       });
       document.querySelector(".modes a").href = paths[selected];
       resize();

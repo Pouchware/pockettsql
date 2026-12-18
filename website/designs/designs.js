@@ -8,9 +8,20 @@ function update() {
       (counts[i] * 100) / Math.max(...counts) + "%";
   });
 }
-picker.onchange = update;
-update();
-if (document.body.classList.contains("v2")) {
+if (picker) {
+  picker.onchange = update;
+  update();
+}
+if (document.body.classList.contains("refined")) {
+  const root = document.documentElement;
+  document.querySelector(".theme").onclick = () => {
+    const next = root.dataset.theme === "light" ? "dark" : "light";
+    root.dataset.theme = next;
+    try {
+      localStorage.setItem("pt-theme", next);
+    } catch {}
+  };
+} else if (document.body.classList.contains("v2")) {
   const btn = document.createElement("button");
   function apply(light) {
     document.body.classList.toggle("light", light);

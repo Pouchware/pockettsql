@@ -75,22 +75,21 @@ docker run --rm -p 127.0.0.1:14333:1433 -e MSSQL_SA_PASSWORD='LocalDemo42!' \
 
 ## Performance vs. SQL Server 2022 in Docker
 
-Measured head-to-head on **Linux x86_64** (GCP `n2-standard-8` Spot VM, 8 vCPU Intel Xeon @ 2.80 GHz, 31 GiB RAM, `pd-ssd`, Ubuntu 24.04.5 LTS) using the same official Microsoft driver (`go-mssqldb v1.8.0`, 64-connection pre-warmed pool) against PocketTSQL (release, disk-backed WAL `--data-dir`) and `mcr.microsoft.com/mssql/server:2022-latest` with `--network=host` (zero Docker NAT overhead):
+Measured head-to-head on **Linux x86_64** (GCP `n2-standard-8`, 8 vCPU Intel Xeon @ 2.80 GHz, 31 GiB RAM, `pd-ssd`, Ubuntu 24.04.5 LTS) using the same official Microsoft driver (`go-mssqldb v1.8.0`), **1,000,000 rows + secondary index**, **`10s` warmup + `3 × 60s` repeated runs** per workload, strict per-commit `fsync` (`--synchronous full`) on PocketTSQL vs. `mcr.microsoft.com/mssql/server:2022-latest` with `--network=host` (zero Docker NAT overhead):
 
-| Metric / Workload | PocketTSQL (`WAL normal`) | PocketTSQL (`WAL full`) | SQL Server 2022 (`--network=host`) |
+| Metric / Workload (1M rows, median of 3 × 60s runs) | PocketTSQL (`WAL full`, strict fsync) | SQL Server 2022 (`--network=host`) | Comparison |
 | --- | ---: | ---: | ---: |
-| **Artifact size** | **24.0 MiB** binary | **24.0 MiB** binary | **2.2 GB** Docker image |
-| **Cold start to first `SELECT 1`** | **171.5 ms** | **160.0 ms** | **5,334.8 ms** (5.3 s) |
-| **Idle / post-load memory** | **46.8 MiB** / **223.0 MiB** RSS | **46.7 MiB** / **223.9 MiB** RSS | **847.5 MiB** / **906.5 MiB** |
-| **1-conn Point `SELECT` (ad-hoc)** | **13,592 QPS** (p50 `70 µs`) | **12,273 QPS** (p50 `78 µs`) | **3,106 QPS** (p50 `335 µs`) |
-| **1-conn Point `SELECT` (`sp_executesql`)** | **14,284 QPS** (p50 `68 µs`) | **14,075 QPS** (p50 `68 µs`) | **3,979 QPS** (p50 `253 µs`) |
-| **1-conn `INSERT` (autocommit)** | **6,360 QPS** (p50 `135 µs`) | **643 QPS** (p50 `1.52 ms`) | **619 QPS** (p50 `1.59 ms`) |
-| **16-conn Concurrent `SELECT`** | **86,164 QPS** (p50 `129 µs`) | **89,090 QPS** (p50 `121 µs`) | **22,749 QPS** (p50 `657 µs`) |
-| **64-conn Concurrent `SELECT`** | **91,359 QPS** (p50 `287 µs`, p99 `4.26 ms`) | **98,014 QPS** (p50 `258 µs`, p99 `3.94 ms`) | **26,030 QPS** (p50 `2.25 ms`, p99 `6.88 ms`) |
-| **16-conn Concurrent `UPDATE`** | **54,654 QPS** (p50 `238 µs`, p99 `844 µs`) | **6,331 QPS** (p50 `2.47 ms`, p99 `3.64 ms`) | **6,443 QPS** (p50 `2.42 ms`, p99 `4.40 ms`) |
-| **64-conn Concurrent `UPDATE`** | **58,837 QPS** (p50 `546 µs`, p99 `14.76 ms`) | **22,770 QPS** (p50 `2.67 ms`, p99 `6.06 ms`) | **12,947 QPS** (p50 `4.44 ms`, p99 `11.66 ms`) |
+| **Artifact size** | **24.0 MiB** native binary | **2.2 GB** Docker image | **92x smaller** |
+| **Cold start to first `SELECT 1`** | **116.2 ms** | **4,151.7 ms** (4.2 s) | **36x faster** |
+| **Idle memory** | **46.9 MiB** RSS | **846.6 MiB** container RAM | **18x less RAM** |
+| **1M-row + secondary index seed** | **21.64 s** | **85.90 s** | **4.0x faster** |
+| **64-conn 80/20 Mixed OLTP** *(~5.8M ops)* | **32,939 QPS** (p99 `5.99 ms`, p99.9 `12.02 ms`) | **29,356 QPS** (p99 `8.58 ms`, p99.9 `22.83 ms`) | **1.12x QPS, 1.9x lower p99.9** |
+| **64-conn Point `SELECT`** *(~26.3M ops)* | **146,584 QPS** (p50 `203 µs`, p99.9 `5.08 ms`) | **36,750 QPS** (p50 `1.68 ms`, p99.9 `6.17 ms`) | **4.0x QPS, 8.3x lower p50** |
+| **16-conn Index Range `SELECT` (10 rows)** *(~17.7M ops)* | **98,544 QPS** (p99 `887 µs`, p99.9 `1.96 ms`) | **24,061 QPS** (p99 `1.38 ms`, p99.9 `2.28 ms`) | **4.1x QPS** |
+| **64-conn Concurrent `UPDATE` (100% writes)** | **7,146 QPS** (p50 `3.05 ms`, p99 `99.76 ms`) | **14,169 QPS** (p50 `3.38 ms`, p99 `30.26 ms`) | **SQL Server 2.0x** |
+| **1M-row Full-Table `GROUP BY`** *(5 runs median)* | **180.94 ms** | **34.27 ms** | **SQL Server 5.3x** |
 
-PocketTSQL leads across the OLTP suite—including **31–33x** faster cold start, **4.1x** lower post-load RAM (`223 MiB` vs `907 MiB`), **3.8x** higher 64-connection `SELECT` throughput (`98.0k` vs `26.0k QPS`), and **1.8x** higher 64-connection `UPDATE` throughput even under strict per-commit `fsync` (`22.8k` vs `12.9k QPS`, with **1.9x** lower p99 latency)—while SQL Server remains stronger for multi-million-row Columnstore analytics, long-running multi-writer explicit transactions, and native enterprise features. See the [performance guide](docs/performance.md) for full p50/p99 numbers, macOS Apple Silicon results, internal Rust zero-allocation benchmarks (up to **102.3k** 64-conn `UPDATE` QPS), and reproduction commands using [`tests/go-compat/cmd/bench/main.go`](tests/go-compat/cmd/bench/main.go).
+PocketTSQL excels at startup (**36x**), bulk load (**4.0x**), high-concurrency point/range reads (**4.0x–4.1x**), and realistic **80/20 mixed OLTP** (**+12% QPS, 1.9x tighter p99.9** even with strict `fsync`). SQL Server 2022 wins on **100% write-heavy single-DB updates** (**2.0x**) and **parallel full-table analytical scans** (**5.3x**). See the [performance guide](docs/performance.md) for full run-by-run min–max variance, p50/p95/p99/p99.9 tables, macOS Apple Silicon results, internal Rust zero-allocation benchmarks, and exact reproduction commands using [`tests/go-compat/cmd/bench/main.go`](tests/go-compat/cmd/bench/main.go).
 
 ## Compatibility
 

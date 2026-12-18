@@ -146,8 +146,11 @@ pub fn sqlite_value_to_sql_value(
             Ok(SqlValue::Decimal(dec.rescale(*scale)?))
         }
         SqlType::Money | SqlType::SmallMoney => {
+            let is_sm = matches!(expected, SqlType::SmallMoney);
             let dec = match val {
-                ValueRef::Text(t) => SqlDecimal::parse(std::str::from_utf8(t).unwrap_or("0"))?,
+                ValueRef::Text(t) => {
+                    SqlDecimal::parse_money(std::str::from_utf8(t).unwrap_or("0"), is_sm)?
+                }
                 ValueRef::Integer(i) => SqlDecimal::from_i64(i),
                 ValueRef::Real(f) => SqlDecimal::parse(&f.to_string())?,
                 _ => SqlDecimal::zero(4),

@@ -918,22 +918,47 @@ impl Session {
             }
             Stmt::Throw(args) => {
                 if let Some((num_e, msg_e, state_e)) = args {
-                    let num = self
-                        .eval_expr_typed(num_e, Some(&SqlType::Int))?
+                    let num_i64 = self
+                        .eval_expr_typed(num_e, Some(&SqlType::BigInt))?
                         .as_i64()?
-                        .unwrap_or(50000) as i32;
+                        .unwrap_or(50000);
+                    if !(50_000..=2_147_483_647).contains(&num_i64) {
+                        return Err(SqlError::new(
+                            35100,
+                            16,
+                            1,
+                            format!(
+                                "Error number {num_i64} in the THROW statement is outside the valid range. Specify an error number in the valid range of 50000 to 2147483647."
+                            ),
+                        ));
+                    }
                     let msg = self
                         .eval_expr_typed(msg_e, None)?
                         .to_display_string();
-                    let state = self
+                    let state_i64 = self
                         .eval_expr_typed(state_e, Some(&SqlType::Int))?
                         .as_i64()?
-                        .unwrap_or(1) as u8;
-                    Err(SqlError::user_error(num, 16, state, msg))
+                        .unwrap_or(1);
+                    if !(0..=255).contains(&state_i64) {
+                        return Err(SqlError::new(
+                            35101,
+                            16,
+                            1,
+                            format!(
+                                "Error state {state_i64} in the THROW statement is outside the valid range. Specify an error state in the valid range of 0 to 255."
+                            ),
+                        ));
+                    }
+                    Err(SqlError::user_error(num_i64 as i32, 16, state_i64 as u8, msg))
                 } else if let Some(err) = self.last_catch_error.clone() {
                     Err(err)
                 } else {
-                    Err(SqlError::syntax("THROW outside CATCH block requires arguments.", 1))
+                    Err(SqlError::new(
+                        10704,
+                        15,
+                        1,
+                        "THROW statement without arguments is only allowed inside CATCH block.",
+                    ))
                 }
             }
             Stmt::RaisError {
@@ -2219,7 +2244,27 @@ impl Session {
                 reseed,
                 noreseed,
             } => {
-                let tm = self.resolve_user_table(table)?;
+                let resolved_obj = if table.parts.len() == 1
+                    && let Some(var_name) = table.parts[0].strip_prefix('@')
+                {
+                    let val = self
+                        .vars
+                        .get(&var_name.to_ascii_lowercase())
+                        .map(|(_, v)| v.to_display_string())
+                        .unwrap_or_default();
+                    let parts: Vec<String> = val
+                        .split('.')
+                        .map(|p| p.trim().trim_matches(|c| c == '[' || c == ']' || c == '"').to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if parts.is_empty() {
+                        return Err(SqlError::invalid_object(&val));
+                    }
+                    ObjectName { parts }
+                } else {
+                    table.clone()
+                };
+                let tm = self.resolve_user_table(&resolved_obj)?;
                 let cur_seq: Option<i64> = self
                     .conn
                     .query_row(

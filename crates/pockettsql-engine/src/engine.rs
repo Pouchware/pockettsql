@@ -320,6 +320,7 @@ pub struct CachedVarDecl {
     pub orig_name: Box<str>,
     pub name_lower: Box<str>,
     pub sql_type: SqlType,
+    pub default_init: Option<pockettsql_parser::Expr>,
 }
 
 type PdefCacheShard = RwLock<HashMap<Box<str>, Arc<[CachedVarDecl]>>>;

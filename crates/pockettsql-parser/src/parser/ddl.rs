@@ -27,6 +27,17 @@ impl<'a> Parser<'a> {
                     encryptor_cert,
                 });
             }
+            if self.eat_kw("SCOPED") {
+                while !self.is_eof()
+                    && !self.check_tok(&TokenKind::Semicolon)
+                    && !self.check_kw("GO")
+                    && !self.check_kw("END")
+                    && !self.check_kw("ELSE")
+                {
+                    self.advance();
+                }
+                return Ok(Stmt::NoOp);
+            }
             let name = self.parse_identifier()?;
             loop {
                 if self.eat_kw("CONTAINMENT") {
@@ -156,6 +167,28 @@ impl<'a> Parser<'a> {
                 }
             }
             return Ok(Stmt::CreateLogin { name, password });
+        }
+        if !or_alter && self.eat_kw("CREDENTIAL") {
+            while !self.is_eof()
+                && !self.check_tok(&TokenKind::Semicolon)
+                && !self.check_kw("GO")
+                && !self.check_kw("END")
+                && !self.check_kw("ELSE")
+            {
+                self.advance();
+            }
+            return Ok(Stmt::NoOp);
+        }
+        if !or_alter && self.eat_kw("XML") {
+            while !self.is_eof()
+                && !self.check_tok(&TokenKind::Semicolon)
+                && !self.check_kw("GO")
+                && !self.check_kw("END")
+                && !self.check_kw("ELSE")
+            {
+                self.advance();
+            }
+            return Ok(Stmt::NoOp);
         }
         if !or_alter && self.eat_kw("MASTER") {
             self.expect_kw("KEY")?;
@@ -819,7 +852,10 @@ impl<'a> Parser<'a> {
                 } else {
                     loop {
                         let _ = self.parse_identifier()?;
-                        if self.eat_tok(&TokenKind::Eq) {
+                        if self.eat_tok(&TokenKind::Eq)
+                            && !self.eat_kw("ON")
+                            && !self.eat_kw("OFF")
+                        {
                             let _ = self.parse_primary()?;
                         }
                         if !self.eat_tok(&TokenKind::Comma) {
@@ -830,6 +866,10 @@ impl<'a> Parser<'a> {
             }
             if self.eat_kw("ON") {
                 let _ = self.parse_identifier()?;
+                if self.eat_tok(&TokenKind::LParen) {
+                    let _ = self.parse_identifier()?;
+                    let _ = self.eat_tok(&TokenKind::RParen);
+                }
             }
             return Ok(Stmt::CreateIndex(CreateIndexStmt {
                 name,
@@ -1312,9 +1352,31 @@ impl<'a> Parser<'a> {
                 self.expect_kw("KEY")?;
                 return Ok(Stmt::DropDatabaseEncryptionKey);
             }
+            if self.eat_kw("SCOPED") {
+                while !self.is_eof()
+                    && !self.check_tok(&TokenKind::Semicolon)
+                    && !self.check_kw("GO")
+                    && !self.check_kw("END")
+                    && !self.check_kw("ELSE")
+                {
+                    self.advance();
+                }
+                return Ok(Stmt::NoOp);
+            }
             let if_exists = self.parse_if_exists()?;
             let name = self.parse_identifier()?;
             return Ok(Stmt::DropDatabase { name, if_exists });
+        }
+        if self.eat_kw("MASTER") || self.eat_kw("CERTIFICATE") || self.eat_kw("CREDENTIAL") || self.eat_kw("XML") {
+            while !self.is_eof()
+                && !self.check_tok(&TokenKind::Semicolon)
+                && !self.check_kw("GO")
+                && !self.check_kw("END")
+                && !self.check_kw("ELSE")
+            {
+                self.advance();
+            }
+            return Ok(Stmt::NoOp);
         }
         if self.eat_kw("COLUMN") {
             if self.eat_kw("MASTER") {

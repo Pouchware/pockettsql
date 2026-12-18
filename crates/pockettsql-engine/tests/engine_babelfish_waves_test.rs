@@ -2039,3 +2039,138 @@ fn wave20_babelfish_100_compat() {
     assert!(matches!(rs_views.rows[0][4], SqlValue::Int(n) if n >= 1));
     assert!(matches!(rs_views.rows[0][7], SqlValue::Int(3)));
 }
+
+#[test]
+fn wave21_babelfish_full_parity() {
+    let inst = Instance::in_memory().unwrap();
+    let engine = Engine::new(inst);
+    let mut sess = engine.open_session("master", "sa").unwrap();
+    let first_rs = |out: Vec<ExecOutput>| {
+        out.into_iter()
+            .find_map(|o| match o {
+                ExecOutput::ResultSet(r) => Some(r),
+                _ => None,
+            })
+            .unwrap()
+    };
+
+    // 1. UPDATE col.WRITE(expr, offset, len): replace, insert, delete, append (offset NULL)
+    sess.execute_batch(
+        "CREATE TABLE dbo.w21_doc (id INT PRIMARY KEY, body NVARCHAR(MAX));
+         INSERT INTO dbo.w21_doc VALUES (1, N'Hello World');
+         UPDATE dbo.w21_doc SET body.WRITE(N'Rust', 6, 5) WHERE id = 1;",
+    )
+    .unwrap();
+    let rs1 = first_rs(sess.execute_batch("SELECT body FROM dbo.w21_doc WHERE id = 1;").unwrap());
+    assert_eq!(rs1.rows[0][0], SqlValue::String("Hello Rust".into()));
+
+    sess.execute_batch("UPDATE dbo.w21_doc SET body.WRITE(N'!', NULL, 0) WHERE id = 1;")
+        .unwrap();
+    let rs2 = first_rs(sess.execute_batch("SELECT body FROM dbo.w21_doc WHERE id = 1;").unwrap());
+    assert_eq!(rs2.rows[0][0], SqlValue::String("Hello Rust!".into()));
+
+    // 2. DBCC CHECKIDENT(@var, ...)
+    sess.execute_batch(
+        "CREATE TABLE dbo.w21_id (id INT IDENTITY(1,1) PRIMARY KEY, v INT);
+         INSERT INTO dbo.w21_id (v) VALUES (10);
+         DECLARE @tbl SYSNAME = 'dbo.w21_id';
+         DBCC CHECKIDENT(@tbl, RESEED, 100);
+         INSERT INTO dbo.w21_id (v) VALUES (20);",
+    )
+    .unwrap();
+    let rs_id = first_rs(
+        sess.execute_batch("SELECT MAX(id) FROM dbo.w21_id;")
+            .unwrap(),
+    );
+    assert_eq!(rs_id.rows[0][0], SqlValue::Int(101));
+
+    // 3. P1/P2 DDL: ALTER DATABASE SCOPED CONFIGURATION, CREDENTIAL, MASTER KEY, XML, unparenthesized CREATE INDEX WITH PAD_INDEX = ON
+    sess.execute_batch(
+        "ALTER DATABASE SCOPED CONFIGURATION SET MAXDOP = 4;
+         CREATE CREDENTIAL w21_cred WITH IDENTITY = 'sa', SECRET = 'secret';
+         ALTER CREDENTIAL w21_cred WITH IDENTITY = 'sa', SECRET = 'secret2';
+         DROP CREDENTIAL w21_cred;
+         CREATE DATABASE SCOPED CREDENTIAL w21_dsc WITH IDENTITY = 'sa';
+         DROP DATABASE SCOPED CREDENTIAL w21_dsc;
+         OPEN MASTER KEY DECRYPTION BY PASSWORD = 'pwd';
+         CLOSE MASTER KEY;
+         CREATE TABLE dbo.w21_ix (a INT NOT NULL);
+         CREATE UNIQUE INDEX ix_w21 ON dbo.w21_ix(a) WITH PAD_INDEX = ON;",
+    )
+    .unwrap();
+
+    // 4. AFTER trigger emits ResultSet BEFORE outer DML RowCount
+    sess.execute_batch(
+        "CREATE TABLE dbo.w21_tr (id INT);
+         CREATE TRIGGER dbo.trg_w21 ON dbo.w21_tr AFTER INSERT AS BEGIN SELECT 'from_trigger'; END;",
+    )
+    .unwrap();
+    let outs = sess
+        .execute_batch("INSERT INTO dbo.w21_tr VALUES (1);")
+        .unwrap();
+    assert!(
+        matches!(outs.first(), Some(ExecOutput::ResultSet(_))),
+        "expected trigger ResultSet before DML RowCount, got: {outs:?}"
+    );
+    assert!(
+        matches!(outs.last(), Some(ExecOutput::RowCount { count: 1, .. })),
+        "expected DML RowCount(1) after trigger ResultSet, got: {outs:?}"
+    );
+
+    // 5. sp_executesql Msg 8178 on missing required param + default value support
+    let err_missing = sess
+        .execute_batch("EXEC sp_executesql N'SELECT @x', N'@x INT';")
+        .unwrap_err();
+    assert_eq!(err_missing.number, 8178);
+
+    let rs_def = first_rs(
+        sess.execute_batch("EXEC sp_executesql N'SELECT @x', N'@x INT = 42';")
+            .unwrap(),
+    );
+    assert_eq!(rs_def.rows[0][0], SqlValue::Int(42));
+
+    // 6. MONEY/SMALLMONEY '$' parsing + ATN2(0,0)/ACOS(2) Msg 3623 + THROW range validation (35100/35101/10704)
+    let rs_money = first_rs(
+        sess.execute_batch(
+            "SELECT CAST('$2.5' AS MONEY), CAST('$3.5' AS SMALLMONEY), ATN2(CAST('$2.5' AS MONEY), CAST('$3.5' AS MONEY));",
+        )
+        .unwrap(),
+    );
+    assert_eq!(rs_money.columns.len(), 3);
+    assert_eq!(
+        sess.execute_batch("SELECT ATN2(0, 0);").unwrap_err().number,
+        3623
+    );
+    assert_eq!(
+        sess.execute_batch("SELECT ACOS(2.0);").unwrap_err().number,
+        3623
+    );
+    assert_eq!(
+        sess.execute_batch("THROW 100, 'too low', 1;").unwrap_err().number,
+        35100
+    );
+    assert_eq!(
+        sess.execute_batch("THROW 51000, 'bad state', 300;").unwrap_err().number,
+        35101
+    );
+    assert_eq!(
+        sess.execute_batch("THROW;").unwrap_err().number,
+        10704
+    );
+
+    // 7. Expanded P0/P1/P2 catalog view columns
+    let rs_cat = first_rs(
+        sess.execute_batch(
+            "SELECT (SELECT COUNT(*) FROM sys.index_columns WHERE key_ordinal >= 0 AND partition_ordinal = 0),
+                    (SELECT COUNT(*) FROM sys.key_constraints WHERE is_system_named >= 0),
+                    (SELECT COUNT(*) FROM sys.procedures WHERE is_auto_executed = 0),
+                    (SELECT COUNT(*) FROM sys.triggers WHERE is_not_for_replication = 0),
+                    (SELECT COUNT(*) FROM sys.database_principals WHERE is_fixed_role >= 0),
+                    (SELECT COUNT(*) FROM sys.dm_exec_sessions WHERE is_user_process = 1),
+                    (SELECT COUNT(*) FROM sys.syscolumns WHERE iscomputed >= 0 AND isoutparam = 0),
+                    (SELECT COUNT(*) FROM sys.sysprocesses WHERE open_tran >= 0);",
+        )
+        .unwrap(),
+    );
+    assert_eq!(rs_cat.columns.len(), 8);
+}

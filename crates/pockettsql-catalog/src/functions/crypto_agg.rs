@@ -732,13 +732,51 @@ pub(super) fn register_batch3_udfs(conn: &Connection) -> rusqlite::Result<()> {
     conn.create_scalar_function("tsql_sin", 1, det, |ctx| Ok(value_as_f64(ctx.get_raw(0)).map(|x| Value::Real(x.sin())).unwrap_or(Value::Null)))?;
     conn.create_scalar_function("tsql_cos", 1, det, |ctx| Ok(value_as_f64(ctx.get_raw(0)).map(|x| Value::Real(x.cos())).unwrap_or(Value::Null)))?;
     conn.create_scalar_function("tsql_tan", 1, det, |ctx| Ok(value_as_f64(ctx.get_raw(0)).map(|x| Value::Real(x.tan())).unwrap_or(Value::Null)))?;
-    conn.create_scalar_function("tsql_cot", 1, det, |ctx| Ok(value_as_f64(ctx.get_raw(0)).map(|x| Value::Real(1.0 / x.tan())).unwrap_or(Value::Null)))?;
-    conn.create_scalar_function("tsql_acos", 1, det, |ctx| Ok(value_as_f64(ctx.get_raw(0)).map(|x| Value::Real(x.acos())).unwrap_or(Value::Null)))?;
-    conn.create_scalar_function("tsql_asin", 1, det, |ctx| Ok(value_as_f64(ctx.get_raw(0)).map(|x| Value::Real(x.asin())).unwrap_or(Value::Null)))?;
+    conn.create_scalar_function("tsql_cot", 1, det, |ctx| {
+        let Some(x) = value_as_f64(ctx.get_raw(0)) else {
+            return Ok(Value::Null);
+        };
+        let t = x.tan();
+        if t == 0.0 || !t.is_finite() {
+            return Err(rusqlite::Error::UserFunctionError(
+                "TSQL_ERR_3623_16_1:An invalid floating point operation occurred.".into(),
+            ));
+        }
+        Ok(Value::Real(1.0 / t))
+    })?;
+    conn.create_scalar_function("tsql_acos", 1, det, |ctx| {
+        let Some(x) = value_as_f64(ctx.get_raw(0)) else {
+            return Ok(Value::Null);
+        };
+        if !(-1.0..=1.0).contains(&x) {
+            return Err(rusqlite::Error::UserFunctionError(
+                "TSQL_ERR_3623_16_1:An invalid floating point operation occurred.".into(),
+            ));
+        }
+        Ok(Value::Real(x.acos()))
+    })?;
+    conn.create_scalar_function("tsql_asin", 1, det, |ctx| {
+        let Some(x) = value_as_f64(ctx.get_raw(0)) else {
+            return Ok(Value::Null);
+        };
+        if !(-1.0..=1.0).contains(&x) {
+            return Err(rusqlite::Error::UserFunctionError(
+                "TSQL_ERR_3623_16_1:An invalid floating point operation occurred.".into(),
+            ));
+        }
+        Ok(Value::Real(x.asin()))
+    })?;
     conn.create_scalar_function("tsql_atan", 1, det, |ctx| Ok(value_as_f64(ctx.get_raw(0)).map(|x| Value::Real(x.atan())).unwrap_or(Value::Null)))?;
     conn.create_scalar_function("tsql_atn2", 2, det, |ctx| {
         match (value_as_f64(ctx.get_raw(0)), value_as_f64(ctx.get_raw(1))) {
-            (Some(y), Some(x)) => Ok(Value::Real(y.atan2(x))),
+            (Some(y), Some(x)) => {
+                if y == 0.0 && x == 0.0 {
+                    return Err(rusqlite::Error::UserFunctionError(
+                        "TSQL_ERR_3623_16_1:An invalid floating point operation occurred.".into(),
+                    ));
+                }
+                Ok(Value::Real(y.atan2(x)))
+            }
             _ => Ok(Value::Null),
         }
     })?;

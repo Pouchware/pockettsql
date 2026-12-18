@@ -1365,9 +1365,13 @@ impl Session {
         }
 
         let cur_db = self.current_db();
-        let (allow_snap, _) = self.instance.snapshot_manager.db_flags(&cur_db);
-        if allow_snap && !bound.sql.starts_with("INSERT ") {
-            return None;
+        if !bound.sql.starts_with("INSERT ")
+            && self.instance.snapshot_manager.has_snapshot_activity()
+        {
+            let (allow_snap, _) = self.instance.snapshot_manager.db_flags(&cur_db);
+            if allow_snap {
+                return None;
+            }
         }
         let (alias, shard_path) = self.instance.shard_db_spec(&cur_db, &filegroup)?;
         let exec_sql = if alias != "main" {

@@ -785,7 +785,6 @@ impl Session {
                         }
                     }
 
-                    let (allow_snap, _) = self.instance.snapshot_manager.db_flags(&cur_db);
                     let shard_spec = self.instance.shard_db_spec(&cur_db, &filegroup);
                     let (shard_sql, shard_path, allow_write_coordinator) =
                         if let Some((alias, path)) = shard_spec {
@@ -795,8 +794,7 @@ impl Session {
                             } else {
                                 bound.sql.clone()
                             };
-                            let allow_wc = has_fks == 0 && !(allow_snap && tds_cur_cmd != 0x00C3);
-                            (Arc::from(exec_sql), Some(path), allow_wc)
+                            (Arc::from(exec_sql), Some(path), has_fks == 0)
                         } else {
                             (Arc::from(bound.sql.as_str()), None, false)
                         };
@@ -856,7 +854,9 @@ impl Session {
             && plan_ref.shard_path.is_some()
             && self.instance.storage_config().group_commit_window_us > 0
             && (self.metrics.active_connections.load(Ordering::Relaxed) > 1
-                || &*plan_ref.filegroup != "PRIMARY");
+                || &*plan_ref.filegroup != "PRIMARY")
+            && !(plan_ref.tds_cur_cmd != 0x00C3
+                && self.instance.snapshot_manager.has_snapshot_activity());
 
         if use_write_coordinator {
             let plan = Arc::clone(plan_ref);

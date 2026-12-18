@@ -4,8 +4,9 @@
   "type": "module",
   "scripts": {
     "build": "node build.mjs",
-    "dev": "npm run build && node serve.mjs",
-    "test": "npm run build && node check.mjs"
+    "dev": "npm run preview && node serve.mjs",
+    "test": "npm run preview && node check.mjs",
+    "preview": "node build.mjs --preview"
   },
   "dependencies": {
     "@fontsource-variable/plus-jakarta-sans": "^5.3.1",

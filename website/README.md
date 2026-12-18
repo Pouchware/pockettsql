@@ -21,3 +21,7 @@ Open http://127.0.0.1:4173. Run `npm run build` after edits to refresh the stati
 Run `npm test` with Google Chrome installed. Alternatively install Playwright Chromium with `npx playwright install chromium` and run `CHROME_CHANNEL=chromium npm test`.
 
 Build from a full checkout with `npm ci && npm run build` in `website/`. Serve only `website/dist/` at the site root on a static host supporting directory indexes. Canonical URLs use https://pockettsql.com. The preview server binds to loopback and is for local development only.
+
+## Landing page design review
+
+Run `npm run dev` and open `/compare/` to switch between the original home page, `/v2/` and `/v3/`. These pages share the documentation, examples and benchmark data. Run `npm run preview` to refresh them after edits. The production build excludes the comparison UI and both alternative pages.

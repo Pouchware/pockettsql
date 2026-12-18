@@ -1,42 +1,23 @@
 const panel = document.querySelector(".perf");
 if (panel) {
   const ops = [...panel.querySelectorAll(".switches button")];
-  const scenarios = [...panel.querySelectorAll(".scenarios button")];
   const bars = panel.querySelectorAll(".numbers>div");
-  function show(row) {
-    const op = row.dataset.op;
-    ops.forEach((btn) =>
-      btn.setAttribute("aria-pressed", btn.textContent === op),
-    );
-    scenarios.forEach((btn) => {
-      btn.hidden = btn.dataset.op !== op;
-      btn.setAttribute("aria-pressed", btn === row);
-    });
-    const values = row.dataset.values.split("|");
-    const counts = values.map((value) => Number(value.replaceAll(",", "")));
-    bars.forEach((bar, i) => {
-      bar.querySelector("strong").firstChild.textContent = values[i] + " ";
-      bar.querySelector(".track div").style.width =
-        (100 * counts[i]) / Math.max(...counts) + "%";
-    });
-  }
-  ops.forEach(
-    (button) =>
-      (button.onclick = () => {
-        const choices = scenarios.filter(
-          (row) => row.dataset.op === button.textContent,
-        );
-        const active = scenarios.find(
-          (btn) => btn.getAttribute("aria-pressed") === "true",
-        );
-        const clients = active.textContent.split(" ")[0];
-        show(
-          choices.find((btn) => btn.textContent.split(" ")[0] === clients) ||
-            choices.at(-1),
-        );
-      }),
-  );
-  scenarios.forEach((button) => (button.onclick = () => show(button)));
+  for (const op of ops)
+    op.onclick = () => {
+      for (const btn of ops) btn.setAttribute("aria-pressed", btn === op);
+      const { unit, context, values } = op.dataset;
+      const labels = values.split("|");
+      const counts = labels.map((v) => Number(v.replaceAll(",", "")));
+      panel.querySelector(".conditions span").textContent = context;
+      panel.querySelector(".conditions span:last-child").textContent =
+        unit === "ms" ? "Lower is better ↓" : "Higher is better ↑";
+      bars.forEach((bar, i) => {
+        bar.querySelector("strong").firstChild.textContent = labels[i] + " ";
+        bar.querySelector("strong small").textContent = unit;
+        bar.querySelector(".track div").style.width =
+          (100 * counts[i]) / Math.max(...counts) + "%";
+      });
+    };
   panel.querySelectorAll('[role="group"]').forEach(
     (group) =>
       (group.onkeydown = (event) => {

@@ -194,7 +194,7 @@ for (const [i, page] of pages.entries()) {
     )
     .join("");
   layout(
-    `<main class="wrap docs"><details class="mobile"><summary>All guides</summary>${side}</details><aside>${side}</aside><article><div class="eyebrow">${page.group}</div><h1>${page.title}</h1>${page.slug === "benchmarks" ? html.replace('<div class="table">', benchmark(page.md, true) + '<div class="table">') : html}<div class="next">${adjacent}</div></article><aside class="toc">${toc.length ? "<b>On this page</b>" : ""}${toc.join("")}<a class="source" href="${repo}">${icon("github")} Source code</a></aside></main>`,
+    `<main class="wrap docs"><details class="mobile"><summary>All guides</summary>${side}</details><aside>${side}</aside><article><div class="eyebrow">${page.group}</div><h1>${page.title}</h1>${page.slug === "benchmarks" ? html.replace('<div class="table">', benchmark(page.md) + '<div class="table">') : html}<div class="next">${adjacent}</div></article><aside class="toc">${toc.length ? "<b>On this page</b>" : ""}${toc.join("")}<a class="source" href="${repo}">${icon("github")} Source code</a></aside></main>`,
     page,
   );
 }
@@ -218,9 +218,9 @@ write(
 );
 const stats = [
   ["package", "24", "MiB", "Server binary"],
-  ["timer", "160", "ms", "Cold start"],
-  ["zap", "98k", "QPS", "Point reads"],
-  ["memory-stick", "47", "MiB", "Idle memory"],
+  ["timer", "104", "ms", "Cold start"],
+  ["zap", "148k", "QPS", "Point reads"],
+  ["memory-stick", "45.4", "MiB", "Idle RSS"],
 ];
 const examples = [
   ["Start server", "bash", readme.match(/MSSQL_SA_PASSWORD=.*\\\n.*/)[0]],
@@ -259,10 +259,10 @@ if (preview)
 <div class="art"><svg class="orbit" viewBox="0 0 500 480" aria-hidden="true"><circle cx="251" cy="246" r="192" fill="#ffe5bf"/><ellipse cx="254" cy="426" rx="146" ry="12" fill="#e6ac6c" opacity=".45"/><path d="M33 330Q-14 273 84 227C188 173 60 130 48 178S215 257 409 135Q494 83 454 60" fill="none" stroke="#df9754" stroke-width="2" stroke-dasharray="6 7"/><g fill="#ff832e"><path id="spark" d="M0 -19Q1 0 15 0Q0 2 0 19Q-2 1 -15 0Q-1 -2 0 -19" transform="translate(404 190)"/><path d="M87 91l5 14 13 5-13 4-5 14-4-14-13-4 13-5Z"/></g></svg><img src="/assets/premium.svg" alt="Joey the kangaroo carrying a database in his pouch"><span class="chip one">${icon("terminal")}</span><span class="chip two">${icon("database")}</span></div>
 </div></section>
 <div class="wrap"><section class="stats">${stats.map(([ic, v, u, t]) => `<div>${icon(ic)}<div><strong>${v} <small>${u}</small></strong><span>${t}</span></div></div>`).join("")}</section>
-<div class="context">Linux x86_64 · WAL full · 64 connections for reads <a href="${bench}">View benchmarks ${icon("arrow-up-right")}</a></div>
+<div class="context">Linux x86_64 · WAL full · 1M rows · 64 clients for point reads <a href="${bench}">View benchmarks ${icon("arrow-up-right")}</a></div>
 <section class="demo"><div><div class="eyebrow">${icon("terminal")} Quick start</div><h2>Your first query.</h2><p>From the repository root, start the server in memory. Connect from a second terminal with Go sqlcmd, then run the query.</p><a class="link" href="${docs}">Read the setup guide ${icon("arrow-right")}</a></div><div class="terminal"><div class="tabs">${examples.map(([name], i) => `<button aria-pressed="${!i}">${i + 1}. ${name}</button>`).join("")}</div>${examples.map(([, lang, val], i) => `<div class="sample" ${i ? "hidden" : ""}>${code(val, lang)}</div>`).join("")}</div></section>
 <section class="use"><h2>Where PocketTSQL fits</h2><div class="cards">${cards.map(([ic, title, body, slug]) => `<a href="/docs/${slug}/">${icon(ic)}<h3>${title} ${icon("arrow-up-right")}</h3><p>${body}</p></a>`).join("")}</div></section>
-<section class="speed"><img src="/assets/developer.svg" alt=""><div><h2>Turns out, it speaks pretty fast.</h2><p>98,014 point reads per second on a 1,000-row dataset with 64 connections. See how writes, latency and memory compare with SQL Server 2022.</p><a class="link" href="${bench}">Explore the results ${icon("arrow-right")}</a></div></section>
+<section class="speed"><img src="/assets/developer.svg" alt=""><div><h2>Turns out, it speaks pretty fast.</h2><p>148,104 point reads per second on a 1,000,000-row dataset with 64 connections. See how writes, latency and memory compare with SQL Server 2022.</p><a class="link" href="${bench}">Explore the results ${icon("arrow-right")}</a></div></section>
 </div></main>`,
     null,
     "v1",

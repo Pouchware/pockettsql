@@ -694,8 +694,7 @@ h2 {
   box-shadow: 0 10px 38px #0000000a;
 }
 .switches,
-.scenarios,
-.scenarios > div,
+.conditions,
 .numbers > div {
   display: flex;
   align-items: center;
@@ -735,7 +734,7 @@ h2 {
   background: var(--line);
   box-shadow: 0 1px 4px #0002;
 }
-.scenarios {
+.conditions {
   margin: 17px 0 0;
   padding-bottom: 17px;
   border-bottom: 1px solid var(--line);
@@ -743,21 +742,6 @@ h2 {
   flex-wrap: wrap;
   color: var(--muted);
   font-size: 13px;
-}
-.scenarios > div {
-  flex-wrap: wrap;
-}
-.scenarios button {
-  padding: 0 11px;
-  min-width: 38px;
-  min-height: 32px;
-  font-size: 12px;
-  border: 1px solid var(--line);
-}
-.scenarios button[aria-pressed="true"] {
-  color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 11%, transparent);
-  border-color: color-mix(in srgb, var(--accent) 65%, transparent);
 }
 .numbers > div {
   --series: #ff883e;
@@ -820,18 +804,6 @@ h2 {
   .switches button {
     font-size: 11px;
   }
-  .scenarios {
-    display: block;
-  }
-  .scenarios > div {
-    margin-top: 10px;
-  }
-  .scenarios button {
-    padding: 0 7px;
-    font-size: 11px;
-    min-width: 31px;
-    flex: auto;
-  }
   .numbers strong {
     font-size: 15px;
   }
@@ -856,12 +828,19 @@ h2 {
     font-size: 10px;
   }
 }
-@container (max-width:310px) {
-  .scenarios > div {
-    display: grid;
-    grid-template-columns: 1fr 1.45fr;
+
+.perf .switches {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+}
+.conditions {
+  font: 12px Plex;
+}
+@container (max-width:350px) {
+  .perf .switches {
+    grid-template-columns: repeat(2, 1fr);
   }
-  .scenarios button {
-    padding: 0 4px;
+  .conditions {
+    font-size: 11px;
   }
 }

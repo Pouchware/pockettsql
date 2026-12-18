@@ -1,43 +1,45 @@
-These are short point-query and write tests on a small dataset. Use them to estimate development workloads, then measure your own queries and data.
+PocketTSQL completed about **59.3 million operations** with zero reported errors or timeouts in the sustained test. Both engines ran on the same Linux VM against one million rows with a secondary index.
 
 ## Results
 
-Throughput in operations per second. Each row uses the same Microsoft Go driver for both servers. Higher is better.
+Higher throughput (QPS) is better. For elapsed time (ms), lower is better.
 
-| Workload | WAL normal | WAL full | SQL Server 2022 |
-| --- | ---: | ---: | ---: |
-| SELECT · 1 client, ad hoc | 13,592 | 12,273 | 3,106 |
-| SELECT · 1 client, parameterized | 14,284 | 14,075 | 3,979 |
-| INSERT · 1 client | 6,360 | 643 | 619 |
-| SELECT · 16 clients | 86,164 | 89,090 | 22,749 |
-| SELECT · 64 clients | 91,359 | 98,014 | 26,030 |
-| UPDATE · 16 clients | 54,654 | 6,331 | 6,443 |
-| UPDATE · 64 clients | 58,837 | 22,770 | 12,947 |
-| GROUP BY · 1 client | 1,399 | 1,394 | 802 |
+| Workload | Conditions | PocketTSQL | SQL Server 2022 | Unit |
+| --- | --- | ---: | ---: | --- |
+| Point SELECT | 64 clients | 148,104 | 37,644 | QPS |
+| Range SELECT | 16 clients · 10 rows | 99,309 | 24,098 | QPS |
+| Mixed OLTP | 64 clients · 80% reads | 64,164 | 30,570 | QPS |
+| UPDATE | 64 clients · 100% writes | 18,432 | 13,686 | QPS |
+| GROUP BY | 1M rows · 5 runs | 26.68 | 28.14 | ms |
+| Cold start | First successful `SELECT 1` | 104 | 4,402 | ms |
 
-PocketTSQL uses SQLite WAL on disk. Compare the **full** column for per-commit synchronization. At 16 concurrent writers, SQL Server narrowly leads that configuration. The default **normal** mode trades some durability for throughput.
+The throughput figures are medians of three 60-second runs after a 10-second warmup. GROUP BY is the median of five full-table queries after the write workload. Cold start measures readiness separately.
 
-## Latency and memory
+## Latency
 
-| Metric | PocketTSQL full | SQL Server 2022 |
+All values below are in milliseconds. Each cell shows **p50 / p99 / p99.9**.
+
+| Workload | PocketTSQL | SQL Server 2022 |
 | --- | ---: | ---: |
-| First successful SELECT 1 | 160 ms | 5,334.8 ms |
-| Idle memory | 46.7 MiB | 847.5 MiB |
-| After workload | 223.9 MiB | 906.5 MiB |
-| 64-client SELECT p50 | 258 µs | 2.25 ms |
-| 64-client SELECT p99 | 3.94 ms | 6.88 ms |
-| 64-client UPDATE p99 | 6.06 ms | 11.66 ms |
+| Point SELECT | 0.199 / 3.38 / 5.13 | 1.63 / 3.41 / 6.40 |
+| Range SELECT | 0.111 / 0.892 / 2.33 | 0.628 / 1.36 / 2.45 |
+| Mixed OLTP | 0.226 / 4.99 / 6.22 | 1.44 / 8.05 / 20.25 |
+| UPDATE | 3.42 / 4.24 / 21.44 | 3.38 / 33.53 / 83.57 |
 
-Memory is process RSS for PocketTSQL and container usage for SQL Server. Those measurements cover different scopes. The 24 MiB figure on the home page describes the compiled Linux server binary.
+SQL Server had a slightly lower median write latency. PocketTSQL had a lower p99 write latency and handled more updates per second.
+
+## Footprint and setup
+
+The Linux server binary was 24 MiB. At idle PocketTSQL used 45.4 MiB of resident memory (VmRSS), including 29.9 MiB of anonymous memory. SQL Server reported 845.9 MiB of container memory. These measurements cover different scopes. Loading one million rows and building the index took 20.00 seconds on PocketTSQL and 83.16 seconds on SQL Server.
 
 ## Methodology
 
-- GCP n2-standard-8, Linux x86_64, 8 vCPUs, 31 GiB RAM and SSD storage.
-- Native PocketTSQL release build and SQL Server 2022 in Docker with host networking.
+- GCP n2-standard-8, Ubuntu 24.04, 8 x86_64 vCPUs, 31 GiB RAM and SSD storage.
+- Native PocketTSQL release with disk-backed WAL and `--synchronous full`. SQL Server 2022 in Docker with host networking.
 - Microsoft go-mssqldb 1.8.0 over loopback TCP, encryption disabled, 64 prewarmed connections.
-- 1,000 seeded rows and 200 warmup queries. Concurrent tests run 10,000 point reads or 4,000 disjoint updates. The aggregate uses 2,000 rows after inserts.
+- One million accounts with a primary key on `id` and a secondary index on `customer_id`.
 
-These bursts do not measure sustained load, large scans or contention on a single row. The results are from [the recorded Linux run](https://github.com/PocketTSQL/pockettsql/blob/204285d/docs/performance.md).
+These results describe this dataset and hardware. Test your own transaction patterns before extrapolating. See the [recorded run and variance](https://github.com/PocketTSQL/pockettsql/blob/d91d316/docs/performance.md).
 
 ## Reproduce the run
 
@@ -53,7 +55,7 @@ MSSQL_SA_PASSWORD='BenchPass123!' ./target/release/pockettsql-server \
 Once the server is listening, run the driver in a second terminal.
 
 ```bash
-/tmp/pockettsql-bench --port 14398 --password 'BenchPass123!' --label "PocketTSQL (WAL full)"
+/tmp/pockettsql-bench --mode sustained --rows 1000000 --runs 3 --duration 60s --warmup 10s --port 14398 --password 'BenchPass123!' --label "PocketTSQL (WAL full)"
 ```
 
 See the [benchmark guide](https://github.com/PocketTSQL/pockettsql/blob/main/docs/performance.md) for the Docker comparison and other platforms.

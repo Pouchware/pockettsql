@@ -466,6 +466,17 @@ h2 {
   padding: 0;
   font: 500 13px/1 Plex, monospace;
 }
+@media (min-width: 901px) {
+  #search kbd {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+  }
+}
+#search kbd svg {
+  width: 15px;
+  height: 15px;
+}
 .refined .actions svg:not(.lucide-arrow-up-right) {
   width: 18px;
   height: 18px;

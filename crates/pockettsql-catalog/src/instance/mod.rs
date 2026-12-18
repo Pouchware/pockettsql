@@ -58,7 +58,7 @@ impl Default for StorageConfig {
     fn default() -> Self {
         Self {
             synchronous: SyncMode::Normal,
-            cache_size_kb: -1024,
+            cache_size_kb: -128,
             wal_autocheckpoint: 1000,
             group_commit_window_us: 1000,
         }
@@ -226,6 +226,9 @@ impl DbQueryStore {
     }
 
     pub fn get_or_create_entry(&self, sql: &str) -> Option<Arc<QueryStoreEntry>> {
+        if sql.len() > 2048 {
+            return None;
+        }
         if let Some(entry) = self.entries.read().get(sql) {
             return Some(Arc::clone(entry));
         }
@@ -233,7 +236,7 @@ impl DbQueryStore {
         if let Some(entry) = entries.get(sql) {
             return Some(Arc::clone(entry));
         }
-        if entries.len() >= 4096 {
+        if entries.len() >= 1024 {
             return None;
         }
         let entry = Arc::new(QueryStoreEntry::new_empty());
@@ -242,6 +245,9 @@ impl DbQueryStore {
     }
 
     pub fn record_fast(&self, sql: &str, elapsed_us: u64, now_epoch_ms: u64) {
+        if sql.len() > 2048 {
+            return;
+        }
         if let Some(entry) = self.entries.read().get(sql) {
             self.record_entry(entry, elapsed_us, now_epoch_ms);
             return;
@@ -251,7 +257,7 @@ impl DbQueryStore {
             self.record_entry(entry, elapsed_us, now_epoch_ms);
             return;
         }
-        if entries.len() >= 4096 {
+        if entries.len() >= 1024 {
             return;
         }
         entries.insert(
@@ -1071,10 +1077,13 @@ impl Instance {
                     SyncMode::Full => "FULL",
                     SyncMode::Normal => "NORMAL",
                 };
+                // Cap per-connection `mmap_size` to 2 MiB: keeps hot B-tree root/interior pages
+                // (and small databases) lock-free in mmap for 10M+ QPS multi-thread reads while
+                // bounding N-connection VMA RSS (avoiding N x 256 MiB = multi-GiB RSS inflation).
                 let mmap_pragma = if use_aes {
                     ""
                 } else {
-                    " PRAGMA mmap_size = 268435456;"
+                    " PRAGMA mmap_size = 2097152;"
                 };
                 let pragmas = format!(
                     "PRAGMA synchronous = {sync_kw}; PRAGMA cache_size = {}; PRAGMA wal_autocheckpoint = {}; PRAGMA temp_store = MEMORY;{mmap_pragma}",
@@ -1086,7 +1095,7 @@ impl Instance {
             }
         };
 
-        conn.set_prepared_statement_cache_capacity(64);
+        conn.set_prepared_statement_cache_capacity(32);
 
         register_sqlite_extensions(&conn, Arc::clone(&runtime))
             .map_err(|e| SqlError::internal(format!("Failed to register SQLite extensions: {e}")))?;

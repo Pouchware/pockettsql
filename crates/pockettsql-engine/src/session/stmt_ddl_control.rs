@@ -1243,21 +1243,24 @@ impl Session {
                 if self.trancount > 0 && !self.tx_sqlite_active {
                     self.materialize_tx_to_sqlite()?;
                 }
+                let exec_write = |conn: &rusqlite::Connection| {
+                    if bound.sql.len() > 4096 {
+                        conn.prepare(&bound.sql)
+                            .and_then(|mut s| s.execute(rusqlite::params_from_iter(sqlite_params.iter())))
+                    } else {
+                        conn.prepare_cached(&bound.sql)
+                            .and_then(|mut s| s.execute(rusqlite::params_from_iter(sqlite_params.iter())))
+                    }
+                };
                 let mut exec_res = if self.trancount > 0
                     && !self.tx_has_writes
                     && self.isolation_level != IsolationLevel::Snapshot
                 {
                     // Single non-blocking attempt to upgrade DEFERRED -> write; on busy/snapshot conflict,
                     // roll back the empty read snapshot immediately and acquire BEGIN IMMEDIATE.
-                    self.conn
-                        .prepare_cached(&bound.sql)
-                        .and_then(|mut s| s.execute(rusqlite::params_from_iter(sqlite_params.iter())))
+                    exec_write(&self.conn)
                 } else {
-                    retry_busy(|| {
-                        self.conn
-                            .prepare_cached(&bound.sql)
-                            .and_then(|mut s| s.execute(rusqlite::params_from_iter(sqlite_params.iter())))
-                    })
+                    retry_busy(|| exec_write(&self.conn))
                 };
                 if let Err(rusqlite::Error::SqliteFailure(f, _)) = &exec_res
                     && self.trancount > 0
@@ -1270,11 +1273,7 @@ impl Session {
                     retry_busy(|| self.conn.execute_batch("BEGIN IMMEDIATE;"))
                         .map_err(|e| self.map_sqlite_err(e))?;
                     self.tx_sqlite_active = true;
-                    exec_res = retry_busy(|| {
-                        self.conn
-                            .prepare_cached(&bound.sql)
-                            .and_then(|mut s| s.execute(rusqlite::params_from_iter(sqlite_params.iter())))
-                    });
+                    exec_res = retry_busy(|| exec_write(&self.conn));
                 }
                 let n = exec_res.map_err(|e| self.map_sqlite_err_for_write(e, bound))?;
                 if self.trancount > 0 {

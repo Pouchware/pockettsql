@@ -94,12 +94,13 @@ export function buildDesigns({
    .join("")}</div>`;
     const intro = `<div class="intro"><div class="kicker">${tech ? "01 / DATABASE ENGINE" : "<i></i> Built in Rust &nbsp; / &nbsp; Powered by SQLite"}</div>
  <h1>We taught SQLite<br>to speak <em>T-SQL.</em></h1>
+ ${refined ? '<p class="tagline">Turns out, it speaks very fast.</p>' : ''}
  <p>${refined ? "Run T‑SQL locally with your SQL Server drivers. Start a lightweight server for tests or embed the engine in Rust." : "Run T‑SQL locally with your existing SQL Server drivers. Embed the engine in Rust or start a server without Docker."}</p>
  <div class="cta"><a class="primary" href="${docs}">Get started ${icon("arrow-right")}</a><a class="secondary" href="${repo}">${icon("github")} View on GitHub</a></div>
  ${tech ? '<a class="arch" href="/docs/architecture/">Explore the architecture →</a>' : ""}</div>`;
     const metrics = `<div class="readouts">${stats.map(([ic, v, u, t]) => `<div>${refined ? icon(ic) : ""}<strong>${v}<small> ${u}</small></strong><span>${t}</span></div>`).join("")}</div>
  <div class="caption">Linux x86_64 · WAL full · 1M rows · 64 clients for point reads <a href="${bench}">Benchmark details ↗</a></div>`;
-    const perf = `<section class="split"><div><div class="kicker">${tech ? "03 / " : ""}Benchmarks</div><h2>Turns out, it speaks pretty fast.</h2><p>One million rows. About 59.3 million operations. Zero errors or timeouts. Compare both engines on the same Linux VM with the same Microsoft Go driver.</p><a class="link" href="${bench}">Results and methodology ${icon("arrow-right")}</a></div>${chart}</section>`;
+    const perf = `<section class="split"><div><div class="kicker">${tech ? "03 / " : ""}Benchmarks</div><h2>${refined ? "Small footprint. Serious performance." : "Turns out, it speaks pretty fast."}</h2><p>One million rows. About 59.3 million operations. Zero errors or timeouts. Compare both engines on the same Linux VM with the same Microsoft Go driver.</p><a class="link" href="${bench}">Results and methodology ${icon("arrow-right")}</a></div>${chart}</section>`;
     const use = `<section class="modes"><div class="kicker">${tech ? "04 / " : ""}Use cases</div><h2>Where PocketTSQL fits</h2><div class="cards">${cards.map(([ic, t, b, s]) => `<a href="/docs/${s}/">${icon(ic)}<h3>${t} ${icon("arrow-up-right")}</h3><p>${b}</p></a>`).join("")}</div></section>`;
     layout(
       `<main><section class="headline">${tech ? "" : wave()}<div class="wrap hero-grid">${intro}${tech ? stack() : terminal}</div></section>

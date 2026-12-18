@@ -587,6 +587,9 @@ impl<'a> Parser<'a> {
                     fk_constraint_name: None,
                     check_constraint_name: None,
                 };
+                if self.eat_kw("COLLATE") {
+                    col.collation = Some(self.parse_identifier()?);
+                }
                 if self.eat_kw("NOT") {
                     self.expect_kw("NULL")?;
                     col.nullable = Some(false);
@@ -597,6 +600,7 @@ impl<'a> Parser<'a> {
             }
         } else if self.eat_kw("DROP") {
             if self.eat_kw("COLUMN") {
+                let _ = self.parse_if_exists()?;
                 loop {
                     actions.push(AlterTableAction::DropColumn(self.parse_identifier()?));
                     if !self.eat_tok(&TokenKind::Comma) {
@@ -604,35 +608,55 @@ impl<'a> Parser<'a> {
                     }
                 }
             } else if self.eat_kw("CONSTRAINT") {
-                actions.push(AlterTableAction::DropConstraint(self.parse_identifier()?));
+                let _ = self.parse_if_exists()?;
+                loop {
+                    actions.push(AlterTableAction::DropConstraint(self.parse_identifier()?));
+                    if !self.eat_tok(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+            } else if self.eat_kw("PERIOD") {
+                self.expect_kw("FOR")?;
+                self.expect_kw("SYSTEM_TIME")?;
             } else {
                 return Err(self.unexpected());
             }
         } else if self.eat_kw("SET") {
             self.expect_tok(&TokenKind::LParen)?;
-            self.expect_kw("SYSTEM_VERSIONING")?;
-            self.expect_tok(&TokenKind::Eq)?;
-            let enabled = self.eat_kw("ON");
-            if !enabled {
-                self.expect_kw("OFF")?;
-            }
-            let mut history_table = None;
-            if self.eat_tok(&TokenKind::LParen) {
-                while !self.check_tok(&TokenKind::RParen) && !self.is_eof() {
-                    if self.eat_kw("HISTORY_TABLE") {
-                        self.expect_tok(&TokenKind::Eq)?;
-                        history_table = Some(self.parse_object_name()?);
-                    } else {
-                        self.advance();
+            if self.eat_kw("SYSTEM_VERSIONING") {
+                self.expect_tok(&TokenKind::Eq)?;
+                let enabled = self.eat_kw("ON");
+                if !enabled {
+                    self.expect_kw("OFF")?;
+                }
+                let mut history_table = None;
+                if self.eat_tok(&TokenKind::LParen) {
+                    while !self.check_tok(&TokenKind::RParen) && !self.is_eof() {
+                        if self.eat_kw("HISTORY_TABLE") {
+                            self.expect_tok(&TokenKind::Eq)?;
+                            history_table = Some(self.parse_object_name()?);
+                        } else {
+                            self.advance();
+                        }
                     }
+                    self.expect_tok(&TokenKind::RParen)?;
                 }
                 self.expect_tok(&TokenKind::RParen)?;
+                actions.push(AlterTableAction::SetSystemVersioning {
+                    enabled,
+                    history_table,
+                });
+            } else {
+                let mut depth = 1usize;
+                while depth > 0 && !self.is_eof() {
+                    if self.check_tok(&TokenKind::LParen) {
+                        depth += 1;
+                    } else if self.check_tok(&TokenKind::RParen) {
+                        depth -= 1;
+                    }
+                    self.advance();
+                }
             }
-            self.expect_tok(&TokenKind::RParen)?;
-            actions.push(AlterTableAction::SetSystemVersioning {
-                enabled,
-                history_table,
-            });
         } else if self.eat_kw("ENABLE") {
             if self.eat_kw("TRIGGER") {
                 let triggers = if self.eat_kw("ALL") {

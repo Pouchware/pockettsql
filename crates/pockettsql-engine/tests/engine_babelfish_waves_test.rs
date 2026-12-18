@@ -2395,3 +2395,132 @@ fn wave23_p1_tsql_wire_parity() {
         .unwrap_err();
     assert_eq!(err_trunc_tv.number, 102);
 }
+
+#[test]
+fn wave24_p2_catalog_sps_tsql() {
+    let inst = Instance::in_memory().unwrap();
+    let engine = Engine::new(inst);
+    let mut sess = engine.open_session("master", "sa").unwrap();
+    let first_rs = |out: Vec<ExecOutput>| {
+        out.into_iter()
+            .find_map(|o| match o {
+                ExecOutput::ResultSet(r) => Some(r),
+                _ => None,
+            })
+            .unwrap()
+    };
+
+    // 1. P2 Parser & DDL: NEXT VALUE FOR ... OVER, ALTER TABLE DROP COLUMN/CONSTRAINT IF EXISTS, SET (LOCK_ESCALATION), WITH cte MERGE
+    sess.execute_batch(
+        "CREATE SEQUENCE dbo.p2_seq START WITH 10 INCREMENT BY 5;
+         CREATE TABLE dbo.p2_t (id INT PRIMARY KEY, name VARCHAR(20), extra INT);
+         ALTER TABLE dbo.p2_t ALTER COLUMN name VARCHAR(50) COLLATE SQL_Latin1_General_CP1_CI_AS NULL;
+         ALTER TABLE dbo.p2_t DROP COLUMN IF EXISTS extra;
+         ALTER TABLE dbo.p2_t SET (LOCK_ESCALATION = TABLE);
+         INSERT INTO dbo.p2_t VALUES (1, 'a'), (2, 'b');
+         CREATE TRIGGER dbo.trg_p2 ON dbo.p2_t AFTER INSERT AS BEGIN RETURN; END;",
+    )
+    .unwrap();
+    let rs_seq = first_rs(
+        sess.execute_batch(
+            "SELECT NEXT VALUE FOR dbo.p2_seq OVER (ORDER BY id) AS n FROM dbo.p2_t ORDER BY id;",
+        )
+        .unwrap(),
+    );
+    assert_eq!(rs_seq.rows.len(), 2);
+    assert_eq!(rs_seq.rows[0][0], SqlValue::BigInt(10));
+    assert_eq!(rs_seq.rows[1][0], SqlValue::BigInt(15));
+
+    // 2. All 25 new P2 catalog views & DMVs
+    let views = [
+        "sys.periods",
+        "sys.database_scoped_configurations",
+        "sys.dm_exec_query_stats",
+        "sys.dm_exec_procedure_stats",
+        "sys.dm_exec_cached_plans",
+        "sys.dm_exec_cursors",
+        "sys.dm_tran_active_transactions",
+        "sys.dm_tran_session_transactions",
+        "sys.dm_tran_database_transactions",
+        "sys.dm_tran_current_transaction",
+        "sys.dm_os_wait_stats",
+        "sys.dm_os_performance_counters",
+        "sys.dm_db_file_space_usage",
+        "sys.openkeys",
+        "sys.database_scoped_credentials",
+        "sys.sensitivity_classifications",
+        "sys.server_triggers",
+        "sys.sysaltfiles",
+        "sys.sysfiles",
+        "sys.sysfilegroups",
+        "sys.sysindexkeys",
+        "sys.sysconstraints",
+        "sys.sysdepends",
+        "sys.sysservers",
+        "sys.syslockinfo",
+    ];
+    for v in views {
+        let rs = first_rs(
+            sess.execute_batch(&format!("SELECT COUNT(*) FROM {v};"))
+                .unwrap_or_else(|e| panic!("P2 catalog view {v} failed: {e}")),
+        );
+        assert_eq!(rs.rows.len(), 1, "view {v}");
+    }
+
+    // 3. All 13 new P2 system SPs
+    let rs_trig = first_rs(sess.execute_batch("EXEC sp_helptrigger 'dbo.p2_t';").unwrap());
+    assert_eq!(rs_trig.rows.len(), 1);
+    assert_eq!(rs_trig.rows[0][0], SqlValue::String("trg_p2".into()));
+
+    let rs_fg = first_rs(sess.execute_batch("EXEC sp_helpfilegroup;").unwrap());
+    assert_eq!(rs_fg.rows[0][0], SqlValue::String("PRIMARY".into()));
+
+    let rs_sr = first_rs(sess.execute_batch("EXEC sp_helpsrvrole;").unwrap());
+    assert_eq!(rs_sr.rows.len(), 9);
+
+    let rs_lang = first_rs(sess.execute_batch("EXEC sp_helplanguage 'us_english';").unwrap());
+    assert_eq!(rs_lang.rows.len(), 1);
+
+    let rs_msver = first_rs(sess.execute_batch("EXEC xp_msver;").unwrap());
+    assert!(rs_msver.rows.len() >= 5);
+
+    sess.execute_batch(
+        "EXEC sp_helpstats 'dbo.p2_t';
+         EXEC sp_dbcmptlevel 'master';
+         EXEC sp_validname 'valid_ident_1';
+         EXEC sp_settriggerorder 'dbo.trg_p2', 'First', 'INSERT';
+         EXEC sp_addlogin 'p2_legacy_login', 'Secret!123';
+         EXEC sp_droplogin 'p2_legacy_login';
+         EXEC sp_query_store_flush_db;",
+    )
+    .unwrap();
+
+    // sp_sequence_get_range with real OUTPUT variables
+    let rs_range = first_rs(
+        sess.execute_batch(
+            "DECLARE @f BIGINT, @l BIGINT;
+             EXEC sp_sequence_get_range @sequence_name = N'dbo.p2_seq', @range_size = 3, @range_first_value = @f OUTPUT, @range_last_value = @l OUTPUT;
+             SELECT @f, @l;",
+        )
+        .unwrap(),
+    );
+    assert_eq!(rs_range.rows[0][0], SqlValue::BigInt(20));
+    assert_eq!(rs_range.rows[0][1], SqlValue::BigInt(30));
+
+    // 4. Enhanced FORMAT() + FILE_ID + USER_SID + CHANGE_TRACKING_IS_COLUMN_IN_MASK
+    let rs_fmt = first_rs(
+        sess.execute_batch(
+            "SELECT FORMAT(CAST('2025-03-09 14:05:07' AS DATETIME), 'd'),
+                    FORMAT(CAST('2025-03-09 14:05:07' AS DATETIME), 's'),
+                    FORMAT(CAST('2025-03-09 14:05:07' AS DATETIME), 'yyyy-MMM-dd'),
+                    FILE_ID('PRIMARY'),
+                    CHANGE_TRACKING_IS_COLUMN_IN_MASK(1, 0x01);",
+        )
+        .unwrap(),
+    );
+    assert_eq!(rs_fmt.rows[0][0], SqlValue::String("03/09/2025".into()));
+    assert_eq!(rs_fmt.rows[0][1], SqlValue::String("2025-03-09T14:05:07".into()));
+    assert_eq!(rs_fmt.rows[0][2], SqlValue::String("2025-Mar-09".into()));
+    assert_eq!(rs_fmt.rows[0][3], SqlValue::SmallInt(1));
+    assert_eq!(rs_fmt.rows[0][4], SqlValue::Bit(true));
+}

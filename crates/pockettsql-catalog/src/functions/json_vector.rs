@@ -161,14 +161,36 @@ pub(super) fn register_json_format_udfs(
             return Ok(Value::Text(formatted));
         }
         if let Some((dt, _, _, _)) = parse_datetime_val(val) {
-            let escaped = fmt.replace('%', "%%");
-            let chrono_fmt = escaped
-                .replace("yyyy", "%Y")
-                .replace("MM", "%m")
-                .replace("dd", "%d")
-                .replace("HH", "%H")
-                .replace("mm", "%M")
-                .replace("ss", "%S");
+            let chrono_fmt = match fmt.as_str() {
+                "d" => "%m/%d/%Y".to_string(),
+                "D" => "%A, %B %e, %Y".to_string(),
+                "t" => "%l:%M %p".to_string(),
+                "T" => "%l:%M:%S %p".to_string(),
+                "f" => "%A, %B %e, %Y %l:%M %p".to_string(),
+                "F" => "%A, %B %e, %Y %l:%M:%S %p".to_string(),
+                "g" => "%m/%d/%Y %l:%M %p".to_string(),
+                "G" => "%m/%d/%Y %l:%M:%S %p".to_string(),
+                "s" => "%Y-%m-%dT%H:%M:%S".to_string(),
+                "o" | "O" => "%Y-%m-%dT%H:%M:%S%.7f".to_string(),
+                "u" => "%Y-%m-%d %H:%M:%SZ".to_string(),
+                "y" | "Y" => "%B %Y".to_string(),
+                _ => fmt
+                    .replace('%', "%%")
+                    .replace("yyyy", "%Y")
+                    .replace("yy", "%y")
+                    .replace("MMMM", "%B")
+                    .replace("MMM", "%b")
+                    .replace("MM", "%m")
+                    .replace("dddd", "%A")
+                    .replace("ddd", "%a")
+                    .replace("dd", "%d")
+                    .replace("HH", "%H")
+                    .replace("hh", "%I")
+                    .replace("mm", "%M")
+                    .replace("ss", "%S")
+                    .replace("fff", "%3f")
+                    .replace("tt", "%p"),
+            };
             let mut out = String::new();
             if std::fmt::Write::write_fmt(&mut out, format_args!("{}", dt.format(&chrono_fmt)))
                 .is_ok()

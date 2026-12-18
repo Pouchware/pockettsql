@@ -1130,9 +1130,54 @@ pub(super) fn lower_function_call(
             nullable: false,
         },
         "GROUPING_ID" if !arg_sqls.is_empty() => BoundExpr {
-            sql: "0".into(),
+            sql: format!("(CASE WHEN ({}) IS NULL THEN 0 ELSE 0 END)", arg_sqls[0]),
             sql_type: SqlType::Int,
             nullable: false,
+        },
+        "FILE_ID" if !arg_sqls.is_empty() => BoundExpr {
+            sql: format!(
+                "(CASE WHEN UPPER(TRIM(({0}))) IN ('PRIMARY', 'DATA', UPPER(tsql_db_name())) THEN 1 WHEN UPPER(TRIM(({0}))) IN ('LOG', UPPER(tsql_db_name()) || '_LOG') THEN 2 ELSE NULL END)",
+                arg_sqls[0]
+            ),
+            sql_type: SqlType::SmallInt,
+            nullable: true,
+        },
+        "USER_SID" => BoundExpr {
+            sql: "X'01'".into(),
+            sql_type: SqlType::VarBinary(Some(85)),
+            nullable: true,
+        },
+        "KEY_ID" if !arg_sqls.is_empty() => BoundExpr {
+            sql: format!(
+                "(SELECT symmetric_key_id FROM __sys_symmetric_keys WHERE name = ({0}) COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1)",
+                arg_sqls[0]
+            ),
+            sql_type: SqlType::Int,
+            nullable: true,
+        },
+        "KEY_NAME" if !arg_sqls.is_empty() => BoundExpr {
+            sql: format!(
+                "(SELECT name FROM __sys_symmetric_keys WHERE key_guid = ({0}) OR CAST(symmetric_key_id AS TEXT) = CAST(({0}) AS TEXT) LIMIT 1)",
+                arg_sqls[0]
+            ),
+            sql_type: SqlType::NVarChar(Some(128)),
+            nullable: true,
+        },
+        "CERTPROPERTY" if arg_sqls.len() >= 2 => BoundExpr {
+            sql: format!(
+                "(SELECT CASE UPPER(TRIM(({1}))) WHEN 'SUBJECT' THEN subject WHEN 'EXPIRYDATE' THEN expiry_date WHEN 'STARTDATE' THEN start_date ELSE NULL END FROM __sys_certificates WHERE certificate_id = ({0}) LIMIT 1)",
+                arg_sqls[0], arg_sqls[1]
+            ),
+            sql_type: SqlType::NVarChar(Some(4000)),
+            nullable: true,
+        },
+        "CHANGE_TRACKING_IS_COLUMN_IN_MASK" if arg_sqls.len() >= 2 => BoundExpr {
+            sql: format!(
+                "(CASE WHEN ({0}) IS NULL OR ({1}) IS NULL THEN NULL ELSE 1 END)",
+                arg_sqls[0], arg_sqls[1]
+            ),
+            sql_type: SqlType::Bit,
+            nullable: true,
         },
         "COLUMNPROPERTY" if arg_sqls.len() >= 3 => BoundExpr {
             sql: format!(

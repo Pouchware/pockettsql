@@ -165,9 +165,9 @@ impl<'a> Parser<'a> {
             TokenKind::Eq => Some((BinaryOp::Eq, 30, 31)),
             TokenKind::Neq => Some((BinaryOp::Neq, 30, 31)),
             TokenKind::Lt => Some((BinaryOp::Lt, 30, 31)),
-            TokenKind::Le => Some((BinaryOp::Le, 30, 31)),
+            TokenKind::Le | TokenKind::BangGt => Some((BinaryOp::Le, 30, 31)),
             TokenKind::Gt => Some((BinaryOp::Gt, 30, 31)),
-            TokenKind::Ge => Some((BinaryOp::Ge, 30, 31)),
+            TokenKind::Ge | TokenKind::BangLt => Some((BinaryOp::Ge, 30, 31)),
             TokenKind::Pipe => Some((BinaryOp::BitOr, 40, 41)),
             TokenKind::PipePipe => Some((BinaryOp::Concat, 50, 51)),
             TokenKind::Caret => Some((BinaryOp::BitXor, 42, 43)),
@@ -331,15 +331,19 @@ impl<'a> Parser<'a> {
                 ignore_nulls: false,
             });
         }
-        if self.check_kw("CAST") || self.check_kw("TRY_CAST") || self.check_kw("TRY_PARSE") {
-            let is_try_parse = self.check_kw("TRY_PARSE");
-            let is_try = self.check_kw("TRY_CAST") || is_try_parse;
+        if self.check_kw("CAST")
+            || self.check_kw("TRY_CAST")
+            || self.check_kw("PARSE")
+            || self.check_kw("TRY_PARSE")
+        {
+            let is_parse = self.check_kw("PARSE") || self.check_kw("TRY_PARSE");
+            let is_try = self.check_kw("TRY_CAST") || self.check_kw("TRY_PARSE");
             self.advance();
             self.expect_tok(&TokenKind::LParen)?;
             let expr = Box::new(self.parse_expr()?);
             self.expect_kw("AS")?;
             let sql_type = self.parse_sql_type_or_alias_with_default_len(30)?;
-            if is_try_parse && self.eat_kw("USING") {
+            if is_parse && self.eat_kw("USING") {
                 let _ = self.parse_expr()?;
             }
             self.expect_tok(&TokenKind::RParen)?;
@@ -942,12 +946,38 @@ impl<'a> Parser<'a> {
                     } else {
                         false
                     };
+                    let within_group = if self.eat_kw("WITHIN") {
+                        self.expect_kw("GROUP")?;
+                        self.expect_tok(&TokenKind::LParen)?;
+                        self.expect_kw("ORDER")?;
+                        self.expect_kw("BY")?;
+                        let ob = self.parse_order_by_list()?;
+                        self.expect_tok(&TokenKind::RParen)?;
+                        Some(ob)
+                    } else {
+                        None
+                    };
+                    let over = if self.eat_kw("OVER") {
+                        if self.check_tok(&TokenKind::LParen) {
+                            Some(self.parse_parenthesized_window_spec()?)
+                        } else {
+                            let wname = self.parse_identifier()?;
+                            Some(WindowSpec {
+                                window_ref: Some(wname),
+                                partition_by: Vec::new(),
+                                order_by: Vec::new(),
+                                frame: None,
+                            })
+                        }
+                    } else {
+                        None
+                    };
                     return Ok(Expr::FunctionCall {
                         name: obj,
                         distinct,
                         args,
-                        within_group: None,
-                        over: None,
+                        within_group,
+                        over,
                         ignore_nulls,
                     });
                 }

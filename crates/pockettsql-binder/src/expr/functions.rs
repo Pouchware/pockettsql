@@ -14,6 +14,33 @@ pub(super) fn lower_function_call(
 ) -> Result<BoundExpr, SqlError> {
     let fn_upper = name.table_name().to_ascii_uppercase();
 
+    if fn_upper == "ISJSON" && !args.is_empty() {
+        let e0 = match &args[0] {
+            FunctionArg::Expr(e) => lower_expr(e, ctx, scope)?,
+            FunctionArg::Star => return Err(SqlError::syntax("Invalid ISJSON argument.", 1)),
+        };
+        let sql = if args.len() >= 2 {
+            match &args[1] {
+                FunctionArg::Expr(Expr::Ident(kind_id)) => {
+                    let k_idx = ctx.push_param(SqlValue::String(kind_id.to_ascii_uppercase()));
+                    format!("tsql_isjson({}, ?{k_idx})", e0.sql)
+                }
+                FunctionArg::Expr(e) => {
+                    let e1 = lower_expr(e, ctx, scope)?;
+                    format!("tsql_isjson({}, {})", e0.sql, e1.sql)
+                }
+                FunctionArg::Star => return Err(SqlError::syntax("Invalid ISJSON argument.", 1)),
+            }
+        } else {
+            format!("tsql_isjson({})", e0.sql)
+        };
+        return Ok(BoundExpr {
+            sql,
+            sql_type: SqlType::Int,
+            nullable: true,
+        });
+    }
+
     // Special datepart first-arg handling for DATEADD / DATEDIFF / DATEPART / DATETRUNC / DATENAME / DATE_BUCKET
     if fn_upper == "DATE_BUCKET" && !args.is_empty() {
         if ctx.vars.compat_level() < 160 {
@@ -1063,10 +1090,13 @@ pub(super) fn lower_function_call(
         "DATABASE_PRINCIPAL_ID" => {
             let sql = if let Some(arg) = arg_sqls.first() {
                 format!(
-                    "(CASE LOWER(TRIM(({arg}))) WHEN 'dbo' THEN 1 WHEN 'guest' THEN 2 WHEN 'public' THEN 0 WHEN 'db_owner' THEN 16384 ELSE 1 END)"
+                    "COALESCE((SELECT principal_id FROM __sys_principals WHERE name = TRIM(({arg})) COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1), CASE LOWER(TRIM(({arg}))) WHEN 'dbo' THEN 1 WHEN 'guest' THEN 2 WHEN 'public' THEN 0 WHEN 'db_owner' THEN 16384 ELSE NULL END)"
                 )
             } else {
-                "1".to_string()
+                let u_idx = ctx.push_param(SqlValue::String(ctx.vars.current_user().to_string()));
+                format!(
+                    "COALESCE((SELECT principal_id FROM __sys_principals WHERE name = ?{u_idx} COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1), 1)"
+                )
             };
             BoundExpr {
                 sql,
@@ -1074,6 +1104,36 @@ pub(super) fn lower_function_call(
                 nullable: true,
             }
         }
+        "BASE64_ENCODE" if !arg_sqls.is_empty() => BoundExpr {
+            sql: format!("tsql_base64_encode({})", arg_sqls.join(", ")),
+            sql_type: SqlType::VarChar(None),
+            nullable: true,
+        },
+        "BASE64_DECODE" if !arg_sqls.is_empty() => BoundExpr {
+            sql: format!("tsql_base64_decode({})", arg_sqls[0]),
+            sql_type: SqlType::VarBinary(None),
+            nullable: true,
+        },
+        "CURRENT_TIMEZONE" => BoundExpr {
+            sql: "'(UTC+00:00) Coordinated Universal Time'".into(),
+            sql_type: SqlType::NVarChar(Some(128)),
+            nullable: false,
+        },
+        "CURRENT_TIMEZONE_ID" => BoundExpr {
+            sql: "'UTC'".into(),
+            sql_type: SqlType::NVarChar(Some(128)),
+            nullable: false,
+        },
+        "ORIGINAL_DB_NAME" => BoundExpr {
+            sql: "tsql_db_name()".into(),
+            sql_type: SqlType::NVarChar(Some(128)),
+            nullable: false,
+        },
+        "GROUPING_ID" if !arg_sqls.is_empty() => BoundExpr {
+            sql: "0".into(),
+            sql_type: SqlType::Int,
+            nullable: false,
+        },
         "COLUMNPROPERTY" if arg_sqls.len() >= 3 => BoundExpr {
             sql: format!(
                 "(SELECT CASE UPPER(({2})) WHEN 'ALLOWSNULL' THEN c.is_nullable WHEN 'ISIDENTITY' THEN c.is_identity WHEN 'ISCOMPUTED' THEN c.is_computed WHEN 'CHARMAXLEN' THEN CASE WHEN c.max_length IN (-1, 0) THEN c.max_length WHEN c.system_type_id IN (231, 239) THEN c.max_length / 2 ELSE c.max_length END ELSE NULL END FROM __sys_columns c WHERE c.object_id = ({0}) AND c.name = ({1}) COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1)",

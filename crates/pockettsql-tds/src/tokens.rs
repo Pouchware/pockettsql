@@ -697,11 +697,11 @@ pub fn write_type_value_with_max_body(
             buf.push(3);
             buf.extend_from_slice(&days.to_le_bytes()[..3]);
         }
-        SqlType::Time(_) => {
+        SqlType::Time(s) => {
             let t = match val {
                 SqlValue::DateTime2(dt) => dt.time(),
-                SqlValue::String(s) => {
-                    let trimmed = s.trim();
+                SqlValue::String(st) => {
+                    let trimmed = st.trim();
                     chrono::NaiveTime::parse_from_str(trimmed, "%H:%M:%S%.f")
                         .or_else(|_| chrono::NaiveTime::parse_from_str(trimmed, "%H:%M:%S"))
                         .or_else(|_| {
@@ -718,9 +718,15 @@ pub fn write_type_value_with_max_body(
                 }
                 _ => chrono::NaiveTime::from_hms_opt(0, 0, 0).unwrap(),
             };
-            let ticks = ticks_100ns_in_day(t);
-            buf.push(5);
-            buf.extend_from_slice(&ticks.to_le_bytes()[..5]);
+            let scale = (*s).min(7);
+            let nbytes: usize = match scale {
+                0..=2 => 3,
+                3..=4 => 4,
+                _ => 5,
+            };
+            let ticks = ticks_100ns_in_day(t) / 10_u64.pow(7 - scale as u32);
+            buf.push(nbytes as u8);
+            buf.extend_from_slice(&ticks.to_le_bytes()[..nbytes]);
         }
         SqlType::DateTime | SqlType::SmallDateTime | SqlType::DateTime2(_) => {
             let dt = match val {
@@ -960,6 +966,7 @@ pub fn encode_fast_cell_with_max_body(
                 | SqlType::Geography
                 | SqlType::Json
                 | SqlType::Vector(_)
+                | SqlType::UserDefined(_)
         );
         match ty {
             SqlType::Char(_)
@@ -1153,15 +1160,21 @@ pub fn encode_fast_cell_with_max_body(
             buf.push(3);
             buf.extend_from_slice(&days.to_le_bytes()[..3]);
         }
-        SqlType::Time(_) => {
+        SqlType::Time(s) => {
             let t = match cell {
                 FastCellRef::Time(t) => t,
                 FastCellRef::DateTime2(dt) => dt.time(),
                 _ => chrono::NaiveTime::from_hms_opt(0, 0, 0).unwrap(),
             };
-            let ticks = ticks_100ns_in_day(t);
-            buf.push(5);
-            buf.extend_from_slice(&ticks.to_le_bytes()[..5]);
+            let scale = (*s).min(7);
+            let nbytes: usize = match scale {
+                0..=2 => 3,
+                3..=4 => 4,
+                _ => 5,
+            };
+            let ticks = ticks_100ns_in_day(t) / 10_u64.pow(7 - scale as u32);
+            buf.push(nbytes as u8);
+            buf.extend_from_slice(&ticks.to_le_bytes()[..nbytes]);
         }
         SqlType::DateTime | SqlType::SmallDateTime | SqlType::DateTime2(_) => {
             let dt = match cell {
@@ -1198,7 +1211,34 @@ pub fn encode_fast_cell_with_max_body(
             buf.extend_from_slice(&offset.to_le_bytes());
         }
         SqlType::SqlVariant => {
-            buf.extend_from_slice(&0_u32.to_le_bytes());
+            match cell {
+                FastCellRef::Int(i) => {
+                    let v = SqlValue::BigInt(i);
+                    write_type_value_with_max_body(buf, ty, &v, max_body);
+                }
+                FastCellRef::Float(f) => {
+                    let v = SqlValue::Float(f);
+                    write_type_value_with_max_body(buf, ty, &v, max_body);
+                }
+                FastCellRef::Str(s) => {
+                    let v = match SqlValue::decode_variant_json(s) {
+                        Some((bt, iv)) => SqlValue::Variant {
+                            base_type: Box::new(bt),
+                            value: Box::new(iv),
+                        },
+                        None => SqlValue::String(s.to_string()),
+                    };
+                    write_type_value_with_max_body(buf, ty, &v, max_body);
+                }
+                FastCellRef::Bin(b) => {
+                    let v = SqlValue::Binary(b.to_vec());
+                    write_type_value_with_max_body(buf, ty, &v, max_body);
+                }
+                FastCellRef::Owned(v) => {
+                    write_type_value_with_max_body(buf, ty, &v, max_body);
+                }
+                _ => buf.extend_from_slice(&0_u32.to_le_bytes()),
+            }
         }
     }
 }

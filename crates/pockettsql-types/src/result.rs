@@ -22,7 +22,7 @@ pub struct ColumnMeta {
     pub sql_type: SqlType,
     pub nullable: bool,
     pub is_identity: bool,
-    pub crypto_meta: Option<ColumnCryptoMeta>,
+    pub crypto_meta: Option<Box<ColumnCryptoMeta>>,
 }
 
 impl ColumnMeta {

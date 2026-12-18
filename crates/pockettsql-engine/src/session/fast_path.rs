@@ -888,8 +888,8 @@ impl Session {
 
         if use_write_coordinator {
             let plan = Arc::clone(plan_ref);
-            let write_params = if plan.slots.len() <= 8 {
-                let mut arr: [rusqlite::types::Value; 8] =
+            let write_params = if plan.slots.len() <= 4 {
+                let mut arr: [rusqlite::types::Value; 4] =
                     std::array::from_fn(|_| rusqlite::types::Value::Null);
                 for (dst, slot) in arr.iter_mut().zip(plan.slots.iter()) {
                     *dst = match slot {

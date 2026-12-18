@@ -33,7 +33,7 @@ pub enum SqlType {
     SqlVariant,
     Geometry,
     Geography,
-    UserDefined(String),
+    UserDefined(Box<String>),
     Null,
 }
 
@@ -366,7 +366,7 @@ impl SqlType {
             return Some(SqlType::Vector(inner.trim().parse().ok()?));
         }
         if let Some(inner) = s.trim().strip_prefix("USERDEFINED(").and_then(|r| r.strip_suffix(')')) {
-            return Some(SqlType::UserDefined(inner.trim().to_string()));
+            return Some(SqlType::UserDefined(Box::new(inner.trim().to_string())));
         }
         match upper.as_str() {
             "BIT" => Some(SqlType::Bit),

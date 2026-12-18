@@ -998,7 +998,7 @@ impl<'a> Parser<'a> {
     ) -> Result<SqlType, SqlError> {
         if self.check_tok_at(1, &TokenKind::Dot) && !self.check_kw("SYS") {
             let obj = self.parse_object_name()?;
-            return Ok(SqlType::UserDefined(obj.display()));
+            return Ok(SqlType::UserDefined(Box::new(obj.display())));
         }
         let saved = self.pos;
         match self.parse_sql_type_with_default_len(default_len) {
@@ -1008,7 +1008,7 @@ impl<'a> Parser<'a> {
                 if let Ok(obj) = self.parse_object_name()
                     && !self.check_tok(&TokenKind::LParen)
                 {
-                    return Ok(SqlType::UserDefined(obj.display()));
+                    return Ok(SqlType::UserDefined(Box::new(obj.display())));
                 }
                 self.pos = saved;
                 Err(orig_err)

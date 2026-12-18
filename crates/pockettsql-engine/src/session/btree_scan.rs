@@ -10,7 +10,7 @@
 use std::path::Path;
 
 #[cfg(unix)]
-use std::collections::HashMap;
+use ahash::AHashMap as HashMap;
 #[cfg(unix)]
 use std::fs::File;
 #[cfg(unix)]

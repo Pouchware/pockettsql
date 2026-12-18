@@ -4,6 +4,18 @@ use super::*;
 
 impl Session {
     pub fn reset_connection(&mut self, skip_tran: bool) -> Result<Option<(String, String)>, SqlError> {
+        // Fast path for warm connection pools (go-mssqldb, SqlClient, tedious):
+        // when no session state was dirtied since creation or the previous reset,
+        // skip global lock-manager mutexes, RwLock writes, heap string allocations,
+        // prepared-statement invalidation, and PRAGMA shrink_memory.
+        if self.reset_clean && self.trancount == 0 && !self.tx_sqlite_active {
+            self.rowcount = 0;
+            self.last_identity = None;
+            self.scope_identity = None;
+            self.last_error = 0;
+            self.maybe_sync_db_cache();
+            return Ok(None);
+        }
         self.release_read_snapshot();
         if !skip_tran {
             if self.trancount > 0 {
@@ -127,6 +139,7 @@ impl Session {
             self.tx_sqlite_active = false;
             self.tx_staged_ops.clear();
             self.refresh_db_schema_handle(&canonical);
+            self.reset_clean = true;
             return Ok(Some((cur, canonical)));
         }
         if !skip_tran {
@@ -141,11 +154,9 @@ impl Session {
                 let ver = self.db_schema_ver.load(Ordering::Acquire);
                 self.catalog_cache.clear(ver);
                 self.local_plan_l1.clear();
-            self.local_write_l1.clear();
+                self.local_write_l1.clear();
             }
-        }
-        if !skip_tran {
-            self.shrink_idle_memory();
+            self.reset_clean = true;
         }
         self.maybe_sync_db_cache();
         Ok(None)
@@ -161,6 +172,7 @@ impl Session {
         wire_col_names: &[String],
         rows: Vec<Vec<SqlValue>>,
     ) -> Result<u64, SqlError> {
+        self.reset_clean = false;
         self.release_read_snapshot();
         if !self.in_execute_batch
             && !self.replication_suppressed
@@ -579,6 +591,7 @@ impl Session {
     }
 
     pub fn execute_batch(&mut self, sql: &str) -> Result<Vec<ExecOutput>, SqlError> {
+        self.reset_clean = false;
         self.release_read_snapshot();
         let (outputs, fatal_err) = self.execute_batch_core(sql);
         if self.trancount == 0 && !self.tx_sqlite_active {
@@ -591,6 +604,7 @@ impl Session {
     }
 
     pub fn execute_batch_stream(&mut self, sql: &str) -> Vec<ExecOutput> {
+        self.reset_clean = false;
         self.release_read_snapshot();
         let out = self.execute_batch_core(sql).0;
         if self.trancount == 0 && !self.tx_sqlite_active {

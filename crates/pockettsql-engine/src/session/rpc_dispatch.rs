@@ -4,6 +4,7 @@ use super::*;
 
 impl Session {
     pub fn execute_rpc(&mut self, call: RpcCall) -> Result<Vec<ExecOutput>, SqlError> {
+        self.reset_clean = false;
         self.release_read_snapshot();
         let mut outputs = Vec::new();
         let res = self.execute_rpc_into(call, &mut outputs);

@@ -34,7 +34,7 @@ pub use instance::{
 };
 pub use locks::{IsolationLevel, LockKey, LockManager, LockMode, SnapshotManager};
 pub use replication::{ReplicationHook, WalArchiver, WalEntry, parse_stop_at_utc_ms};
-pub use writer::WriteCoordinator;
+pub use writer::{PendingWriteOp, ShardWriterHandle, WriteCoordinator, WriteParams};
 pub use schema::{
     AliasTypeMeta, ColumnCatalogMeta, FullTextIndexMeta, IndexMeta, ModuleMeta, ParamCatalogMeta,
     SecurityPolicyMeta, TableMeta, TemporalMeta, TriggerMeta, create_alias_type,

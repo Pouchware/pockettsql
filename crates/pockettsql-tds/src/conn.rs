@@ -793,6 +793,84 @@ pub async fn handle_connection_with_limits(
                     }
                     Ok(None) => {
                         resp_buf.clear();
+                        match session.execute_compiled_dml_fast(&sql_scratch, "", &[]) {
+                            Ok(Some(pockettsql_engine::CompiledDmlOutcome::Done {
+                                row_count,
+                                cur_cmd,
+                            })) => {
+                                read_buf.advance(pkt_len);
+                                let (st, cnt) = if session.is_nocount() {
+                                    (0x0000, 0)
+                                } else {
+                                    (0x0010, row_count)
+                                };
+                                encode_done(&mut resp_buf, 0xFD, st, cur_cmd, cnt);
+                                write_tabular_fast(
+                                    &mut stream,
+                                    spid,
+                                    max_packet_size,
+                                    &resp_buf,
+                                    &mut pkt_scratch,
+                                )
+                                .await?;
+                                continue;
+                            }
+                            Ok(Some(pockettsql_engine::CompiledDmlOutcome::Pending {
+                                op,
+                                cur_cmd,
+                                track_identity,
+                                qs_entry,
+                                started,
+                            })) => {
+                                read_buf.advance(pkt_len);
+                                let op_res = op.await;
+                                match session.finish_pending_compiled_dml(
+                                    op_res,
+                                    cur_cmd,
+                                    track_identity,
+                                    qs_entry,
+                                    started,
+                                ) {
+                                    Ok((row_count, cur_cmd)) => {
+                                        let (st, cnt) = if session.is_nocount() {
+                                            (0x0000, 0)
+                                        } else {
+                                            (0x0010, row_count)
+                                        };
+                                        encode_done(&mut resp_buf, 0xFD, st, cur_cmd, cnt);
+                                    }
+                                    Err(err) => {
+                                        encode_error(&mut resp_buf, &err);
+                                        encode_done(&mut resp_buf, 0xFD, 0x0002, 0x0000, 0);
+                                    }
+                                }
+                                write_tabular_fast(
+                                    &mut stream,
+                                    spid,
+                                    max_packet_size,
+                                    &resp_buf,
+                                    &mut pkt_scratch,
+                                )
+                                .await?;
+                                continue;
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                read_buf.advance(pkt_len);
+                                resp_buf.clear();
+                                encode_error(&mut resp_buf, &err);
+                                encode_done(&mut resp_buf, 0xFD, 0x0002, 0x0000, 0);
+                                write_tabular_fast(
+                                    &mut stream,
+                                    spid,
+                                    max_packet_size,
+                                    &resp_buf,
+                                    &mut pkt_scratch,
+                                )
+                                .await?;
+                                continue;
+                            }
+                        }
                     }
                     Err(err) => {
                         read_buf.advance(pkt_len);
@@ -847,6 +925,90 @@ pub async fn handle_connection_with_limits(
                         }
                         Ok(None) => {
                             resp_buf.clear();
+                            match session.execute_compiled_dml_fast(
+                                fast_exec.stmt_sql,
+                                fast_exec.pdef_sql,
+                                &stack_args[..n_args],
+                            ) {
+                                Ok(Some(pockettsql_engine::CompiledDmlOutcome::Done {
+                                    row_count,
+                                    cur_cmd,
+                                })) => {
+                                    read_buf.advance(pkt_len);
+                                    if !session.is_nocount() {
+                                        encode_done(&mut resp_buf, 0xFF, 0x0011, cur_cmd, row_count);
+                                    }
+                                    encode_done(&mut resp_buf, 0xFE, 0x0000, 0x00E0, 0);
+                                    write_tabular_fast(
+                                        &mut stream,
+                                        spid,
+                                        max_packet_size,
+                                        &resp_buf,
+                                        &mut pkt_scratch,
+                                    )
+                                    .await?;
+                                    continue;
+                                }
+                                Ok(Some(pockettsql_engine::CompiledDmlOutcome::Pending {
+                                    op,
+                                    cur_cmd,
+                                    track_identity,
+                                    qs_entry,
+                                    started,
+                                })) => {
+                                    read_buf.advance(pkt_len);
+                                    let op_res = op.await;
+                                    match session.finish_pending_compiled_dml(
+                                        op_res,
+                                        cur_cmd,
+                                        track_identity,
+                                        qs_entry,
+                                        started,
+                                    ) {
+                                        Ok((row_count, cur_cmd)) => {
+                                            if !session.is_nocount() {
+                                                encode_done(
+                                                    &mut resp_buf,
+                                                    0xFF,
+                                                    0x0011,
+                                                    cur_cmd,
+                                                    row_count,
+                                                );
+                                            }
+                                            encode_done(&mut resp_buf, 0xFE, 0x0000, 0x00E0, 0);
+                                        }
+                                        Err(err) => {
+                                            encode_error(&mut resp_buf, &err);
+                                            encode_done(&mut resp_buf, 0xFE, 0x0002, 0x00E0, 0);
+                                        }
+                                    }
+                                    write_tabular_fast(
+                                        &mut stream,
+                                        spid,
+                                        max_packet_size,
+                                        &resp_buf,
+                                        &mut pkt_scratch,
+                                    )
+                                    .await?;
+                                    continue;
+                                }
+                                Ok(None) => {}
+                                Err(err) => {
+                                    read_buf.advance(pkt_len);
+                                    resp_buf.clear();
+                                    encode_error(&mut resp_buf, &err);
+                                    encode_done(&mut resp_buf, 0xFE, 0x0002, 0x00E0, 0);
+                                    write_tabular_fast(
+                                        &mut stream,
+                                        spid,
+                                        max_packet_size,
+                                        &resp_buf,
+                                        &mut pkt_scratch,
+                                    )
+                                    .await?;
+                                    continue;
+                                }
+                            }
                         }
                         Err(err) => {
                             read_buf.advance(pkt_len);

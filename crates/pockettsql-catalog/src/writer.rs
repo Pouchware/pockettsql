@@ -19,12 +19,13 @@ use crate::instance::{StorageConfig, SyncMode};
 pub type ShardKey = (String, String);
 type WriteResult = Result<(usize, i64), rusqlite::Error>;
 
-/// Inline storage for up to 8 SQLite parameters (zero heap allocation for common OLTP DML).
+/// Inline storage for up to 4 SQLite parameters (zero heap allocation for common OLTP DML,
+/// while keeping `WriteRequest` compact in `WriteCoordinator` group-commit batches).
 #[allow(clippy::large_enum_variant)]
 pub enum WriteParams {
     Inline {
         len: u8,
-        arr: [SqliteValue; 8],
+        arr: [SqliteValue; 4],
     },
     Heap(Vec<SqliteValue>),
 }
@@ -32,9 +33,9 @@ pub enum WriteParams {
 impl WriteParams {
     #[inline]
     pub fn from_vec(mut v: Vec<SqliteValue>) -> Self {
-        if v.len() <= 8 {
+        if v.len() <= 4 {
             let len = v.len() as u8;
-            let mut arr: [SqliteValue; 8] = std::array::from_fn(|_| SqliteValue::Null);
+            let mut arr: [SqliteValue; 4] = std::array::from_fn(|_| SqliteValue::Null);
             for (dst, src) in arr.iter_mut().zip(v.drain(..)) {
                 *dst = src;
             }

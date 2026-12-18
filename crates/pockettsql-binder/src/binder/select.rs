@@ -875,7 +875,7 @@ fn lower_single_query_spec(
                         sql_type: col.sql_type.clone(),
                         nullable: col.nullable,
                         is_identity: col.is_identity,
-                        crypto_meta: cm,
+                        crypto_meta: cm.map(Box::new),
                     });
                 }
             }
@@ -909,7 +909,7 @@ fn lower_single_query_spec(
                         sql_type: col.sql_type.clone(),
                         nullable: col.nullable,
                         is_identity: col.is_identity,
-                        crypto_meta: cm,
+                        crypto_meta: cm.map(Box::new),
                     });
                 }
             }
@@ -964,7 +964,7 @@ fn lower_single_query_spec(
                     sql_type: be.sql_type,
                     nullable: be.nullable,
                     is_identity: false,
-                    crypto_meta: cm,
+                    crypto_meta: cm.map(Box::new),
                 });
             }
         }

@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+ahash = { workspace = true }
 chrono = { workspace = true }
 pockettsql-binder = { workspace = true }
 pockettsql-catalog = { workspace = true }

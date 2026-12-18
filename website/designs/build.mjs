@@ -1,3 +1,4 @@
+import {benchmark} from "./benchmark.mjs";
 import { copyFileSync, readFileSync, mkdirSync } from "node:fs";
 
 function wave() {
@@ -76,19 +77,7 @@ export function buildDesigns({
   }
   for (const file of ["designs.css", "designs.js"])
     copyFileSync("designs/" + file, "dist/" + file);
-  const workloads = readFileSync("content/benchmarks.md", "utf8")
-    .split("\n")
-    .filter((line) => /^\| (SELECT|INSERT|UPDATE|GROUP BY)/.test(line))
-    .map((line) =>
-      line
-        .split("|")
-        .slice(1, -1)
-        .map((cell) => cell.trim()),
-    );
-  const initial = workloads.find(([name]) => name === "SELECT · 64 clients");
-  const scores = initial.slice(2).map((x) => Number(x.replaceAll(",", "")));
-  const chart = `<div class="perf"><label>Workload <select aria-label="Benchmark workload">${workloads.map(([label, , full, sql], i) => `<option data-full="${full}" data-sql="${sql}" ${label === initial[0] ? "selected" : ""}>${label}</option>`).join("")}</select></label>
- <div class="numbers" aria-live="polite">${["PocketTSQL · WAL full", "SQL Server 2022 · Docker"].map((label, i) => `<div><span>${label}</span><strong>${initial[i + 2]} QPS</strong><div class="track"><div style="width:${(100 * scores[i]) / Math.max(...scores)}%"></div></div></div>`).join("")}</div></div>`;
+  const chart=benchmark(readFileSync("content/benchmarks.md","utf8"))
   for (const key of preview ? ["home", "v2", "v3"] : ["home"]) {
     const refined = key === "home";
     const tech = key === "v3";

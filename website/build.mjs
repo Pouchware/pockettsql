@@ -1,3 +1,4 @@
+import { benchmark } from "./designs/benchmark.mjs";
 import {
   readFileSync as read,
   writeFileSync as write,
@@ -193,7 +194,7 @@ for (const [i, page] of pages.entries()) {
     )
     .join("");
   layout(
-    `<main class="wrap docs"><details class="mobile"><summary>All guides</summary>${side}</details><aside>${side}</aside><article><div class="eyebrow">${page.group}</div><h1>${page.title}</h1>${html}<div class="next">${adjacent}</div></article><aside class="toc">${toc.length ? "<b>On this page</b>" : ""}${toc.join("")}<a class="source" href="${repo}">${icon("github")} Source code</a></aside></main>`,
+    `<main class="wrap docs"><details class="mobile"><summary>All guides</summary>${side}</details><aside>${side}</aside><article><div class="eyebrow">${page.group}</div><h1>${page.title}</h1>${page.slug === "benchmarks" ? html.replace('<div class="table">', benchmark(page.md, true) + '<div class="table">') : html}<div class="next">${adjacent}</div></article><aside class="toc">${toc.length ? "<b>On this page</b>" : ""}${toc.join("")}<a class="source" href="${repo}">${icon("github")} Source code</a></aside></main>`,
     page,
   );
 }

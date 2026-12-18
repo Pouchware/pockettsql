@@ -68,10 +68,10 @@ PocketTSQL's built-in Rust release suite ([`crates/pockettsql-server/tests/perf_
 | Benchmark | Measured Result | Notes |
 | --- | --- | --- |
 | **Steady-state TDS `SELECT` & `sp_executesql`** (2,000 queries) | **`alloc_count = 0`, `alloc_bytes = 0`** | Zero heap allocations on compiled read path |
-| **64-connection RSS stability** (32,000 queries) | **+2.0 MiB RSS delta** | Flat memory under concurrency (`< 12 MiB` CI gate) |
-| **1-thread in-process `SELECT`** | **2.21M QPS** | `229%` of raw SQLite autocommit |
+| **64-connection RSS stability** (32,000 queries) | **+176 KiB RSS delta** | Flat memory under concurrency (`< 12 MiB` CI gate) |
+| **1-thread in-process `SELECT`** | **2.24M QPS** | `230.5%` of raw SQLite autocommit |
 | **8-thread concurrent `SELECT`** | **10.33M QPS** | `72%` of raw SQLite snapshot ceiling |
-| **64-connection Pure-OLTP TCP `SELECT`** | **136.6k QPS** | `86.1%` of raw TCP echo ceiling |
+| **64-connection Pure-OLTP TCP `SELECT`** | **137.7k QPS** | `82.3%` of raw TCP echo ceiling |
 | **64-connection TLS (`Encrypt=Require`) `SELECT`** | **138.9k QPS** | Full TLS 1.3 + MS-TDS framing |
 | **64-connection concurrent `UPDATE`** | **102.3k QPS** | Natural Group Commit over SQLite WAL |
 

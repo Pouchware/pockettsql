@@ -3622,23 +3622,26 @@ mod parallel_gb_tests {
         eprintln!("PAR_PLAN={:?}", par.as_ref().map(|p| (&p.table_ident, &p.partial_sql, p.raw_int_scan.as_ref().map(|r| &r.scan_sql))));
         assert!(par.is_some(), "parallel plan was None for bound_sql={}", bound.sql);
         assert!(par.as_ref().unwrap().raw_int_scan.is_some(), "raw_int_scan was None");
-        // Verify direct B-tree leaf scanner itself succeeds (does not silently fall back).
-        let entry = sess.parse_cached(sql).unwrap();
-        let Stmt::Select(sel) = &entry.batches[0].statements[0] else {
-            panic!("not select");
-        };
-        let bound = bind_select(sel, &sess.conn, &sess).unwrap();
-        let par = build_parallel_group_by_plan(sel, &bound.sql, &bound.columns, true).unwrap();
-        let raw = par.raw_int_scan.as_ref().unwrap();
-        let db_path = sess.instance.parallel_read_db_path("master").unwrap();
-        let direct = super::btree_scan::try_direct_btree_parallel_int_scan(
-            &sess.conn,
-            &db_path,
-            &par.table_ident,
-            raw,
-            4,
-        );
-        assert!(direct.is_some(), "direct B-tree scan returned None and fell back!");
+        // Verify direct B-tree leaf scanner itself succeeds on Unix (Windows uses VDBE fallback).
+        #[cfg(unix)]
+        {
+            let entry = sess.parse_cached(sql).unwrap();
+            let Stmt::Select(sel) = &entry.batches[0].statements[0] else {
+                panic!("not select");
+            };
+            let bound = bind_select(sel, &sess.conn, &sess).unwrap();
+            let par = build_parallel_group_by_plan(sel, &bound.sql, &bound.columns, true).unwrap();
+            let raw = par.raw_int_scan.as_ref().unwrap();
+            let db_path = sess.instance.parallel_read_db_path("master").unwrap();
+            let direct = super::btree_scan::try_direct_btree_parallel_int_scan(
+                &sess.conn,
+                &db_path,
+                &par.table_ident,
+                raw,
+                4,
+            );
+            assert!(direct.is_some(), "direct B-tree scan returned None and fell back!");
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3741,23 +3744,26 @@ mod parallel_gb_tests {
             vec![Some(60_000), Some(exp_tot_sum), Some(3), Some(60_000 * 3)]
         );
 
-        // Verify direct B-tree leaf scanner itself succeeds (does not silently fall back).
-        let entry = sess.parse_cached(sql).unwrap();
-        let Stmt::Select(sel) = &entry.batches[0].statements[0] else {
-            panic!("not select");
-        };
-        let bound = bind_select(sel, &sess.conn, &sess).unwrap();
-        let par = build_parallel_group_by_plan(sel, &bound.sql, &bound.columns, true).unwrap();
-        let raw = par.raw_int_scan.as_ref().unwrap();
-        let db_path = sess.instance.parallel_read_db_path("master").unwrap();
-        let direct = super::btree_scan::try_direct_btree_parallel_int_scan(
-            &sess.conn,
-            &db_path,
-            &par.table_ident,
-            raw,
-            4,
-        );
-        assert!(direct.is_some(), "direct B-tree scan returned None and fell back!");
+        // Verify direct B-tree leaf scanner itself succeeds on Unix (Windows uses VDBE fallback).
+        #[cfg(unix)]
+        {
+            let entry = sess.parse_cached(sql).unwrap();
+            let Stmt::Select(sel) = &entry.batches[0].statements[0] else {
+                panic!("not select");
+            };
+            let bound = bind_select(sel, &sess.conn, &sess).unwrap();
+            let par = build_parallel_group_by_plan(sel, &bound.sql, &bound.columns, true).unwrap();
+            let raw = par.raw_int_scan.as_ref().unwrap();
+            let db_path = sess.instance.parallel_read_db_path("master").unwrap();
+            let direct = super::btree_scan::try_direct_btree_parallel_int_scan(
+                &sess.conn,
+                &db_path,
+                &par.table_ident,
+                raw,
+                4,
+            );
+            assert!(direct.is_some(), "direct B-tree scan returned None and fell back!");
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

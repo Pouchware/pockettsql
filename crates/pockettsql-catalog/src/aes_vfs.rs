@@ -107,6 +107,10 @@ pub fn is_registered_encrypted_path(db_path: &Path) -> bool {
     key_registry().read().contains_key(&norm)
 }
 
+pub fn has_registered_encrypted_paths() -> bool {
+    !key_registry().read().is_empty()
+}
+
 fn apply_ctr(key: &[u8; 32], iv: &[u8; 16], offset: u64, data: &mut [u8]) {
     let mut cipher = Aes256Ctr::new(key.into(), iv.into());
     cipher.seek(offset);

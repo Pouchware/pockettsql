@@ -19,7 +19,7 @@ try {
     if (r.status() >= 400) errors.push(r.url());
   });
   const docs = await fetch(origin + "/search.json").then((r) => r.json());
-  const routes = ["/", "/v2/", "/v3/", ...docs.map((d) => d.url)];
+  const routes = ["/", "/v1/", "/v2/", "/v3/", ...docs.map((d) => d.url)];
   for (const url of routes) {
     await page.goto(origin + url);
     await page.evaluate(() => document.fonts.ready);
@@ -46,7 +46,7 @@ try {
         );
     }
   }
-  for (const variant of ["/v2/", "/v3/"]) {
+  for (const variant of ["/", "/v2/", "/v3/"]) {
     await page.goto(origin + variant);
     await page.selectOption(".perf select", { index: 5 });
     assert.match(await page.locator(".numbers").innerText(), /6,443 QPS/);
@@ -60,9 +60,17 @@ try {
       assert(await page.locator("body.light").count());
     }
   }
+  await page.goto(origin);
+  await page.locator(".theme").click();
+  await page.locator(".layer-link").nth(1).click();
+  await page.waitForURL("**/docs/architecture/");
+  assert.equal(await page.locator("html").getAttribute("data-theme"), "light");
+  await page.locator(".theme").click();
+  await page.goto(origin);
+  assert.equal(await page.locator("html").getAttribute("data-theme"), "dark");
   await page.goto(origin + "/compare/");
   await page.getByText("Yan yana").click();
-  assert.equal(await page.locator("iframe:visible").count(), 3);
+  assert.equal(await page.locator("iframe:visible").count(), 4);
   await page.getByText("V3 · Engineering", { exact: true }).first().click();
   await page.getByText("Telefon").click();
   assert.equal(await page.locator("iframe:visible").count(), 1);
@@ -70,7 +78,7 @@ try {
   await page.click("#menu");
   assert(await page.isVisible("nav"));
   await page.click("#menu");
-  await page.getByText("3. Query").click();
+  await page.getByText("Query", { exact: true }).click();
   await page.locator(".copy:visible").click();
   assert.match(
     await page.evaluate(() => navigator.clipboard.readText()),

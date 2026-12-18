@@ -11,7 +11,7 @@ Open http://127.0.0.1:4173. Run `npm run build` after edits to refresh the stati
 
 ## Editing
 
-- Edit the landing page and the guide list in `build.mjs`.
+- Edit the landing page and the guide list in `build.mjs` and `designs/build.mjs`.
 - Quick start, migration and compatibility use the root README. Architecture and testing draw from `ARCHITECTURE.md` and `docs/testing.md`.
 - Other guides live in `content/`. The benchmark chart reads the results table. Update the landing page stats and benchmark text together when a new reference run is chosen.
 - Public links target the GitHub repository. Source links require repository access until launch.
@@ -24,4 +24,4 @@ Build from a full checkout with `npm ci && npm run build` in `website/`. Serve o
 
 ## Landing page design review
 
-Run `npm run dev` and open `/compare/` to switch between the original home page, `/v2/` and `/v3/`. These pages share the documentation, examples and benchmark data. Run `npm run preview` to refresh them after edits. The production build excludes the comparison UI and both alternative pages.
+Run `npm run dev` and open `/compare/` to switch between the current landing page and earlier designs at `/v1/`, `/v2/` and `/v3/`. These pages share the documentation, examples and benchmark data. Run `npm run preview` to refresh them after edits. The production build excludes the comparison UI and all three previous designs.

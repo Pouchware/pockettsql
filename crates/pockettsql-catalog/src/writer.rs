@@ -233,6 +233,16 @@ pub struct WriteCoordinator {
     pub ops_committed: AtomicU64,
 }
 
+impl std::fmt::Debug for WriteCoordinator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WriteCoordinator")
+            .field("window_us", &self.window_us.load(Ordering::Relaxed))
+            .field("batches_committed", &self.batches_committed.load(Ordering::Relaxed))
+            .field("ops_committed", &self.ops_committed.load(Ordering::Relaxed))
+            .finish()
+    }
+}
+
 impl Default for WriteCoordinator {
     fn default() -> Self {
         Self::new()
@@ -263,6 +273,7 @@ impl WriteCoordinator {
         shard_name: &str,
         db_path: PathBuf,
         storage_cfg: StorageConfig,
+        write_epoch: Option<Arc<AtomicU64>>,
     ) -> Result<ShardWriterHandle, SqlError> {
         let key: ShardKey = (db_name.to_ascii_lowercase(), shard_name.to_ascii_lowercase());
         {
@@ -297,7 +308,15 @@ impl WriteCoordinator {
         let join = thread::Builder::new()
             .name(format!("pockettsql-writer-{}-{}", key.0, key.1))
             .spawn(move || {
-                writer_loop(coord, db_clone, db_path, storage_cfg, queue_loop, inflight_loop);
+                writer_loop(
+                    coord,
+                    db_clone,
+                    db_path,
+                    storage_cfg,
+                    queue_loop,
+                    inflight_loop,
+                    write_epoch,
+                );
             })
             .map_err(|e| SqlError::internal(format!("Failed to spawn writer thread: {e}")))?;
         guard.insert(
@@ -322,7 +341,7 @@ impl WriteCoordinator {
         sql: String,
         params: Vec<SqliteValue>,
     ) -> Result<WriteResult, SqlError> {
-        let handle = self.get_or_spawn_handle(db_name, shard_name, db_path, storage_cfg)?;
+        let handle = self.get_or_spawn_handle(db_name, shard_name, db_path, storage_cfg, None)?;
 
         handle.inflight.fetch_add(1, Ordering::Relaxed);
         let _inflight_guard = InflightGuard(Arc::clone(&handle.inflight));
@@ -355,6 +374,7 @@ impl WriteCoordinator {
 
     /// Non-blocking async submission for sharded Tokio `LocalSet` workers so sibling connections
     /// on the same I/O thread coalesce into the same group-commit batch while awaiting completion.
+    #[allow(clippy::too_many_arguments)]
     pub fn submit_on_shard_async(
         self: &Arc<Self>,
         db_name: &str,
@@ -363,8 +383,10 @@ impl WriteCoordinator {
         storage_cfg: StorageConfig,
         sql: Arc<str>,
         params: WriteParams,
+        write_epoch: Option<Arc<AtomicU64>>,
     ) -> Result<PendingWriteOp, SqlError> {
-        let handle = self.get_or_spawn_handle(db_name, shard_name, db_path, storage_cfg)?;
+        let handle =
+            self.get_or_spawn_handle(db_name, shard_name, db_path, storage_cfg, write_epoch)?;
         handle.submit_async(sql, params)
     }
 
@@ -628,6 +650,7 @@ fn writer_loop(
     storage_cfg: StorageConfig,
     queue: Arc<SharedQueue>,
     inflight: Arc<AtomicUsize>,
+    write_epoch: Option<Arc<AtomicU64>>,
 ) {
     let Ok(mut conn) = open_writer_conn(&db_name, &db_path, storage_cfg) else {
         let mut g = queue.state.lock();
@@ -669,7 +692,14 @@ fn writer_loop(
         }
 
         if !batch.is_empty() {
-            execute_group_commit_batch(&mut conn, &mut stmt_cache, &mut batch, &mut outcomes, &coord);
+            execute_group_commit_batch(
+                &mut conn,
+                &mut stmt_cache,
+                &mut batch,
+                &mut outcomes,
+                &coord,
+                write_epoch.as_deref(),
+            );
         }
 
         if let Some(ack) = shutdown_ack {
@@ -688,12 +718,18 @@ fn execute_group_commit_batch(
     batch: &mut Vec<WriteRequest>,
     outcomes: &mut Vec<(WriteReply, WriteResult)>,
     coord: &WriteCoordinator,
+    write_epoch: Option<&AtomicU64>,
 ) {
     let n_ops = batch.len() as u64;
     // Fast single-op path: SQLite auto-commit is already atomic — skip BEGIN/COMMIT.
     if batch.len() == 1 {
         let req = batch.pop().unwrap();
         let exec_res = exec_raw_write_stmt(conn, stmt_cache, &req.sql, req.params.as_slice());
+        if exec_res.is_ok()
+            && let Some(ep) = write_epoch
+        {
+            ep.fetch_add(1, Ordering::Release);
+        }
         coord.batches_committed.fetch_add(1, Ordering::Release);
         coord.ops_committed.fetch_add(1, Ordering::Release);
         req.reply.send(exec_res);
@@ -720,6 +756,9 @@ fn execute_group_commit_batch(
     }
 
     if conn.execute_batch("COMMIT;").is_ok() {
+        if let Some(ep) = write_epoch {
+            ep.fetch_add(1, Ordering::Release);
+        }
         coord.batches_committed.fetch_add(1, Ordering::Release);
         coord.ops_committed.fetch_add(n_ops, Ordering::Release);
         for (reply, res) in outcomes.drain(..) {

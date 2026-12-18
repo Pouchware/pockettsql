@@ -39,6 +39,7 @@ pub struct EngineMetrics {
     pub wal_checkpoints: AtomicU64,
     pub group_commit_batches: AtomicU64,
     pub group_commit_ops: AtomicU64,
+    write_coordinator: std::sync::OnceLock<Arc<pockettsql_catalog::WriteCoordinator>>,
     /// Cumulative Prometheus histogram buckets (le = 1ms, 5ms, 25ms, 100ms, 500ms, 2s, +Inf).
     pub latency_buckets_ms: [AtomicU64; 7],
     shards: [QueryMetricsShard; 16],
@@ -66,6 +67,7 @@ impl Default for EngineMetrics {
             wal_checkpoints: AtomicU64::new(0),
             group_commit_batches: AtomicU64::new(0),
             group_commit_ops: AtomicU64::new(0),
+            write_coordinator: std::sync::OnceLock::new(),
             latency_buckets_ms: std::array::from_fn(|_| AtomicU64::new(0)),
             shards: std::array::from_fn(|_| QueryMetricsShard::default()),
             error_counts: Mutex::new(HashMap::new()),
@@ -154,8 +156,18 @@ impl EngineMetrics {
         let retries = self.busy_retries.load(Ordering::Relaxed);
         let bulk = self.bulk_rows_inserted.load(Ordering::Relaxed);
         let checkpoints = self.wal_checkpoints.load(Ordering::Relaxed);
-        let gc_batches = self.group_commit_batches.load(Ordering::Relaxed);
-        let gc_ops = self.group_commit_ops.load(Ordering::Relaxed);
+        let (wc_batches, wc_ops) = self
+            .write_coordinator
+            .get()
+            .map(|wc| {
+                (
+                    wc.batches_committed.load(Ordering::Acquire),
+                    wc.ops_committed.load(Ordering::Acquire),
+                )
+            })
+            .unwrap_or((0, 0));
+        let gc_batches = self.group_commit_batches.load(Ordering::Relaxed).max(wc_batches);
+        let gc_ops = self.group_commit_ops.load(Ordering::Relaxed).max(wc_ops);
         let dur_secs = (dur_us as f64) / 1_000_000.0;
 
         let mut out = format!(
@@ -947,10 +959,14 @@ impl Drop for AgentSchedulerGuard {
 
 impl Engine {
     pub fn new(instance: Arc<Instance>) -> Arc<Self> {
+        let metrics = Arc::new(EngineMetrics::default());
+        let _ = metrics
+            .write_coordinator
+            .set(Arc::clone(&instance.write_coordinator));
         Arc::new(Self {
             instance,
             next_session_id: AtomicU64::new(51),
-            metrics: Arc::new(EngineMetrics::default()),
+            metrics,
             parse_cache: Arc::new(SharedParseCache::default()),
             pdef_cache: Arc::new(SharedPdefCache::default()),
             plan_cache: Arc::new(SharedPlanCache::default()),

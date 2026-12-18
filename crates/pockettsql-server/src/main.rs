@@ -2,6 +2,9 @@ use std::fmt as std_fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use clap::Parser;
 use pockettsql_catalog::{FileIoPolicy, StorageConfig, SyncMode};
 use pockettsql_server::{

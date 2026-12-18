@@ -665,8 +665,6 @@ fn writer_loop(
     let mut stmt_cache = WriterStmtCache::new();
     let mut batch: Vec<WriteRequest> = Vec::with_capacity(256);
     let mut outcomes: Vec<(WriteReply, WriteResult)> = Vec::with_capacity(256);
-    let mut ops_since_ckpt: u64 = 0;
-    let mut last_ckpt = std::time::Instant::now();
 
     loop {
         batch.clear();
@@ -698,7 +696,6 @@ fn writer_loop(
         }
 
         if !batch.is_empty() {
-            let batch_ops = batch.len() as u64;
             execute_group_commit_batch(
                 &mut conn,
                 &mut stmt_cache,
@@ -707,25 +704,6 @@ fn writer_loop(
                 &coord,
                 write_epoch.as_deref(),
             );
-            ops_since_ckpt = ops_since_ckpt.saturating_add(batch_ops);
-            if ops_since_ckpt >= 16_000
-                || (ops_since_ckpt >= 2_000
-                    && last_ckpt.elapsed() >= std::time::Duration::from_millis(500))
-            {
-                let mut log_frames: std::ffi::c_int = 0;
-                let mut ckpt_frames: std::ffi::c_int = 0;
-                unsafe {
-                    rusqlite::ffi::sqlite3_wal_checkpoint_v2(
-                        conn.handle(),
-                        std::ptr::null(),
-                        rusqlite::ffi::SQLITE_CHECKPOINT_PASSIVE,
-                        &mut log_frames,
-                        &mut ckpt_frames,
-                    );
-                }
-                ops_since_ckpt = 0;
-                last_ckpt = std::time::Instant::now();
-            }
         }
 
         if let Some(ack) = shutdown_ack {

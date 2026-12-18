@@ -426,6 +426,8 @@ pub enum ParallelAggOp {
 #[derive(Debug)]
 pub struct ParallelRawIntScan {
     pub scan_sql: Box<str>,
+    /// Ordered deduplicated column names projected by `scan_sql` (for direct B-tree leaf scan).
+    pub scan_cols: Box<[Box<str>]>,
     /// Index of the single integer GROUP BY key column in `scan_sql` (or `None` for ungrouped agg).
     pub key_scan_col: Option<usize>,
     /// For each output column: `(op, Option<scan_col_idx>)`. `COUNT(*)` has `None`.

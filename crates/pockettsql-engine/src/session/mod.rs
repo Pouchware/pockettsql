@@ -47,6 +47,7 @@ use crate::engine::{
 use crate::rpc::{CompiledRowSink, FastCellRef, FastRpcVal, RpcCall, RpcParam};
 
 mod dml_triggers;
+mod btree_scan;
 mod fast_path;
 mod format_mstvf;
 mod helpers;

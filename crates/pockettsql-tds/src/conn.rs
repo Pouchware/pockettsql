@@ -760,10 +760,21 @@ pub async fn handle_connection_with_limits(
 
         // Fast zero-copy single-packet dispatch for SqlBatch & Rpc before falling back to payload_scratch.
         if let Some(pkt_len) = inline_pkt_len {
-            if can_base_inline && (pkt_status & 0x18) == 0 && pkt_type == PacketType::SqlBatch {
+            if can_base_inline && pkt_type == PacketType::SqlBatch {
                 let body = skip_all_headers(&read_buf[PacketHeader::SIZE..pkt_len]);
                 decode_utf16le_into(body, &mut sql_scratch);
                 resp_buf.clear();
+                let reset_prefix_len = if (pkt_status & 0x18) != 0 {
+                    encode_envchange_bytes(&mut resp_buf, 18, &[], &[]);
+                    if let Ok(Some((old_db, new_db))) =
+                        session.reset_connection((pkt_status & 0x10) != 0)
+                    {
+                        encode_envchange_str(&mut resp_buf, 1, &new_db, &old_db);
+                    }
+                    resp_buf.len()
+                } else {
+                    0
+                };
                 let mut sink = TdsDirectRowSink {
                     buf: &mut resp_buf,
                     client_ce,
@@ -792,7 +803,7 @@ pub async fn handle_connection_with_limits(
                         continue;
                     }
                     Ok(None) => {
-                        resp_buf.clear();
+                        resp_buf.truncate(reset_prefix_len);
                         match session.execute_compiled_dml_fast(&sql_scratch, "", &[]) {
                             Ok(Some(pockettsql_engine::CompiledDmlOutcome::Done {
                                 row_count,
@@ -857,7 +868,7 @@ pub async fn handle_connection_with_limits(
                             Ok(None) => {}
                             Err(err) => {
                                 read_buf.advance(pkt_len);
-                                resp_buf.clear();
+                                resp_buf.truncate(reset_prefix_len);
                                 encode_error(&mut resp_buf, &err);
                                 encode_done(&mut resp_buf, 0xFD, 0x0002, 0x0000, 0);
                                 write_tabular_fast(
@@ -874,7 +885,7 @@ pub async fn handle_connection_with_limits(
                     }
                     Err(err) => {
                         read_buf.advance(pkt_len);
-                        resp_buf.clear();
+                        resp_buf.truncate(reset_prefix_len);
                         encode_error(&mut resp_buf, &err);
                         encode_done(&mut resp_buf, 0xFD, 0x0002, 0x0000, 0);
                         write_tds_message_buf(
@@ -889,12 +900,23 @@ pub async fn handle_connection_with_limits(
                         continue;
                     }
                 }
-            } else if can_base_inline && (pkt_status & 0x18) == 0 && pkt_type == PacketType::Rpc {
+            } else if can_base_inline && pkt_type == PacketType::Rpc {
                 let body = skip_all_headers(&read_buf[PacketHeader::SIZE..pkt_len]);
                 if let Some(fast_exec) = try_parse_sp_executesql_fast(body, &mut rpc_scratch) {
                     let mut stack_args = [("", FastRpcVal::Null); 32];
                     let n_args = fast_exec.fill_args(&mut stack_args);
                     resp_buf.clear();
+                    let reset_prefix_len = if (pkt_status & 0x18) != 0 {
+                        encode_envchange_bytes(&mut resp_buf, 18, &[], &[]);
+                        if let Ok(Some((old_db, new_db))) =
+                            session.reset_connection((pkt_status & 0x10) != 0)
+                        {
+                            encode_envchange_str(&mut resp_buf, 1, &new_db, &old_db);
+                        }
+                        resp_buf.len()
+                    } else {
+                        0
+                    };
                     let mut sink = TdsDirectRowSink {
                         buf: &mut resp_buf,
                         client_ce,
@@ -924,7 +946,7 @@ pub async fn handle_connection_with_limits(
                             continue;
                         }
                         Ok(None) => {
-                            resp_buf.clear();
+                            resp_buf.truncate(reset_prefix_len);
                             match session.execute_compiled_dml_fast(
                                 fast_exec.stmt_sql,
                                 fast_exec.pdef_sql,
@@ -995,7 +1017,7 @@ pub async fn handle_connection_with_limits(
                                 Ok(None) => {}
                                 Err(err) => {
                                     read_buf.advance(pkt_len);
-                                    resp_buf.clear();
+                                    resp_buf.truncate(reset_prefix_len);
                                     encode_error(&mut resp_buf, &err);
                                     encode_done(&mut resp_buf, 0xFE, 0x0002, 0x00E0, 0);
                                     write_tabular_fast(
@@ -1012,7 +1034,7 @@ pub async fn handle_connection_with_limits(
                         }
                         Err(err) => {
                             read_buf.advance(pkt_len);
-                            resp_buf.clear();
+                            resp_buf.truncate(reset_prefix_len);
                             encode_error(&mut resp_buf, &err);
                             encode_done(&mut resp_buf, 0xFE, 0x0002, 0x00E0, 0);
                             write_tds_message_buf(

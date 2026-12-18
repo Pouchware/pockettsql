@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="tr">
+  <meta charset="utf-8" /><meta name="robots" content="noindex" /><meta
+    name="viewport"
+    content="width=device-width,initial-scale=1"
+  /><title>PocketTSQL • Tasarım karşılaştırması</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: 0;
+      background: #dde1e6;
+      color: #172435;
+      font: 14px system-ui;
+      height: 100dvh;
+      display: flex;
+      flex-direction: column;
+    }
+    header,
+    nav,
+    .modes,
+    footer {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      justify-content: center;
+    }
+    header {
+      background: #fff;
+      border-bottom: 1px solid #dfe4e8;
+      justify-content: space-between;
+      padding: 10px 2%;
+    }
+    button,
+    a {
+      font: 600 13px system-ui;
+      text-decoration: none;
+      color: inherit;
+      padding: 9px 12px;
+      border: 0;
+      border-radius: 6px;
+      background: #eef1f4;
+      cursor: pointer;
+    }
+    button[aria-pressed="true"] {
+      background: #112335;
+      color: white;
+    }
+    button:hover,
+    a:hover {
+      box-shadow: inset 0 0 0 1px #fb853d;
+    }
+    main {
+      display: flex;
+      flex: 1;
+      min-height: 0;
+      justify-content: center;
+    }
+    section {
+      min-width: 0;
+      width: 100%;
+      overflow: hidden;
+      background: white;
+      display: flex;
+      flex-direction: column;
+    }
+    section[hidden],
+    footer {
+      display: none;
+    }
+    main.phone,
+    main.grid {
+      padding: 12px;
+      gap: 10px;
+    }
+    .phone section {
+      max-width: 390px;
+      border-radius: 15px;
+    }
+    .grid footer {
+      display: flex;
+      padding: 8px;
+      background: #fff;
+      justify-content: space-between;
+    }
+    .grid footer a {
+      font-size: 12px;
+      padding: 4px 9px;
+    }
+    .frame {
+      flex: 1;
+      min-height: 0;
+      overflow: hidden;
+    }
+    iframe {
+      border: 0;
+      display: block;
+      width: 100%;
+      height: 100%;
+      transform-origin: top left;
+    }
+    @media (max-width: 950px) {
+      header {
+        justify-content: center;
+      }
+      strong {
+        display: none;
+      }
+      button,
+      a {
+        font-size: 12px;
+        padding: 6px;
+      }
+      .grid {
+        flex-direction: column;
+      }
+      .grid footer {
+        padding: 3px 7px;
+        font-size: 11px;
+      }
+    }
+  </style>
+  <header>
+    <strong>PocketTSQL</strong>
+    <nav>
+      <button>V1 · Friendly</button><button>V2 · Premium</button
+      ><button>V3 · Engineering</button>
+    </nav>
+    <div class="modes">
+      <button>Tekli</button><button>Telefon</button><button>Yan yana</button
+      ><a target="_blank" rel="noopener">Yeni sekme ↗</a>
+    </div>
+  </header>
+  <main></main>
+  <script>
+    const paths = ["/", "/v2/", "/v3/"],
+      nav = [...document.querySelectorAll("nav button")],
+      modes = [...document.querySelectorAll(".modes button")],
+      main = document.querySelector("main");
+    const panels = paths.map((url, i) => {
+      const panel = document.createElement("section");
+      panel.innerHTML =
+        "<footer>" +
+        nav[i].textContent +
+        '<a href="' +
+        url +
+        '" target="_blank" rel="noopener">Aç ↗</a></footer><div class="frame"><iframe title="' +
+        nav[i].textContent +
+        '" src="' +
+        url +
+        '"></iframe></div>';
+      main.append(panel);
+      return panel;
+    });
+    let selected = 1,
+      mode = window.innerWidth > 950 ? 2 : 0;
+    function resize() {
+      panels.forEach((panel) => {
+        const frame = panel.querySelector("iframe"),
+          box = frame.parentElement;
+        if (!box.clientWidth) return;
+        const scale = mode === 2 ? box.clientWidth / 1350 : 1;
+        frame.style.transform = "scale(" + scale + ")";
+        frame.style.width = box.clientWidth / scale + "px";
+        frame.style.height = box.clientHeight / scale + "px";
+      });
+    }
+    function render() {
+      main.className = ["single", "phone", "grid"][mode];
+      panels.forEach((panel, i) => {
+        panel.hidden = mode !== 2 && selected !== i;
+        nav[i].setAttribute("aria-pressed", mode !== 2 && selected === i);
+        modes[i].setAttribute("aria-pressed", mode === i);
+      });
+      document.querySelector(".modes a").href = paths[selected];
+      resize();
+    }
+    nav.forEach(
+      (btn, i) =>
+        (btn.onclick = () => {
+          selected = i;
+          if (mode === 2) mode = 0;
+          render();
+        }),
+    );
+    modes.forEach(
+      (btn, i) =>
+        (btn.onclick = () => {
+          mode = i;
+          render();
+        }),
+    );
+    window.onresize = resize;
+    render();
+  </script>
+</html>

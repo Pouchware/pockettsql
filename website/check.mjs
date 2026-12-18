@@ -19,7 +19,7 @@ try {
     if (r.status() >= 400) errors.push(r.url());
   });
   const docs = await fetch(origin + "/search.json").then((r) => r.json());
-  const routes = ["/", ...docs.map((d) => d.url)];
+  const routes = ["/", "/v2/", "/v3/", ...docs.map((d) => d.url)];
   for (const url of routes) {
     await page.goto(origin + url);
     await page.evaluate(() => document.fonts.ready);
@@ -46,6 +46,26 @@ try {
         );
     }
   }
+  for (const variant of ["/v2/", "/v3/"]) {
+    await page.goto(origin + variant);
+    await page.selectOption(".perf select", { index: 5 });
+    assert.match(await page.locator(".numbers").innerText(), /6,443 QPS/);
+    await page.locator(".tabs button").nth(1).click();
+    assert.match(
+      await page.locator(".sample:visible").innerText(),
+      /SQLCMDPASSWORD/,
+    );
+    if (variant === "/v2/") {
+      await page.locator(".theme").click();
+      assert(await page.locator("body.light").count());
+    }
+  }
+  await page.goto(origin + "/compare/");
+  await page.getByText("Yan yana").click();
+  assert.equal(await page.locator("iframe:visible").count(), 3);
+  await page.getByText("V3 · Engineering", { exact: true }).first().click();
+  await page.getByText("Telefon").click();
+  assert.equal(await page.locator("iframe:visible").count(), 1);
   await page.goto(origin);
   await page.click("#menu");
   assert(await page.isVisible("nav"));

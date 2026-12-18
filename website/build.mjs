@@ -135,19 +135,19 @@ const logo = `<a class="brand" href="/"><img width="40" height="40" src="/assets
 const nav = `<a href="${docs}">Documentation</a><a href="${bench}">Benchmarks</a><a href="/docs/compatibility/">Compatibility</a>`;
 const gh = `<a class="github" href="${repo}">${icon("github")} GitHub ${icon("arrow-up-right")}</a>`;
 const search = `<dialog><div class="searchbox">${icon("search")}<input aria-label="Search documentation" placeholder="Search the docs…" type="search"><button aria-label="Close search" id="close">${icon("x")}</button></div><div id="results"></div></dialog>`;
-function layout(body, page) {
+function layout(body, page, design) {
   const title = page
     ? page.title + " · PocketTSQL Docs"
     : "PocketTSQL — We taught SQLite to speak T-SQL.";
-  const dir = "dist" + (page?.url || "/");
+  const dir = "dist" + (design ? "/" + design + "/" : page?.url || "/");
   mkdirSync(dir, { recursive: true });
   write(
     dir + "index.html",
     `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title}</title>
 <meta name="description" content="${page ? page.title + " for PocketTSQL. " : ""}Run T-SQL on SQLite with your SQL Server drivers or embed the engine in Rust.">
 <link rel="canonical" href="https://pockettsql.com${page?.url || "/"}"><meta property="og:title" content="${title}"><meta property="og:image" content="https://pockettsql.com/assets/social.png"><meta name="twitter:card" content="summary_large_image">
-<link rel="icon" href="/assets/icon.svg"><link rel="stylesheet" href="/style.css"><script defer src="/site.js"></script></head>
-<body><header><div class="wrap bar">${logo}<nav id="nav">${nav}</nav><div class="actions"><button id="search" aria-label="Search documentation">${icon("search")}<kbd>⌘ K</kbd></button>${gh}<button id="menu" aria-label="Toggle navigation" aria-expanded="false">${icon("menu")}</button></div></div></header>
+<link rel="icon" href="/assets/icon.svg"><link rel="stylesheet" href="/style.css">${design ? '<meta name="robots" content="noindex"><link rel="stylesheet" href="/designs.css"><script defer src="/designs.js"></script>' : ""}<script defer src="/site.js"></script></head>
+<body class="${design || ""}"><header><div class="wrap bar">${logo}<nav id="nav">${nav}</nav><div class="actions"><button id="search" aria-label="Search documentation">${icon("search")}<kbd>⌘ K</kbd></button>${gh}<button id="menu" aria-label="Toggle navigation" aria-expanded="false">${icon("menu")}</button></div></div></header>
 ${body}
 <footer><div class="wrap bar">${logo}<span>MIT / Apache-2.0</span><a href="${docs}">Docs</a>${gh}</div></footer>${search}</body></html>`,
   );
@@ -253,3 +253,18 @@ layout(`<main>
 <section class="use"><h2>Where PocketTSQL fits</h2><div class="cards">${cards.map(([ic, title, body, slug]) => `<a href="/docs/${slug}/">${icon(ic)}<h3>${title} ${icon("arrow-up-right")}</h3><p>${body}</p></a>`).join("")}</div></section>
 <section class="speed"><img src="/assets/developer.svg" alt=""><div><h2>Turns out, it speaks pretty fast.</h2><p>98,014 point reads per second on a 1,000-row dataset with 64 connections. See how writes, latency and memory compare with SQL Server 2022.</p><a class="link" href="${bench}">Explore the results ${icon("arrow-right")}</a></div></section>
 </div></main>`);
+
+if (process.argv.includes("--preview")) {
+  const { buildDesigns } = await import("./designs/build.mjs");
+  buildDesigns({
+    layout,
+    icon,
+    code,
+    examples,
+    stats,
+    cards,
+    repo,
+    docs,
+    bench,
+  });
+}

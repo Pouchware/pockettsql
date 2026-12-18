@@ -75,18 +75,22 @@ docker run --rm -p 127.0.0.1:14333:1433 -e MSSQL_SA_PASSWORD='LocalDemo42!' \
 
 ## Performance vs. SQL Server in Docker
 
-PocketTSQL starts in milliseconds and runs natively on macOS (Apple Silicon & Intel), Linux, and Windows without a container runtime or SQL Server's 2 GB minimum RAM floor.
+Measured head-to-head on **Apple M3 Pro (11 cores, 36 GB RAM, macOS 27.2.1 arm64)** using the same official Microsoft driver (`go-mssqldb v1.8.0`) against PocketTSQL (release, disk-backed WAL `--data-dir`) and native ARM64 Azure SQL Edge in Docker (`mcr.microsoft.com/azure-sql-edge:latest`, Docker `29.8.2`):
 
-| Characteristic | PocketTSQL | SQL Server in Docker (`2022-latest`) |
-| --- | --- | --- |
-| **Cold start to first query** | **< 50 ms** | **15–45 s** |
-| **Memory footprint** | **~15–25 MB** idle (**+2.0–2.5 MiB** at 64 conns) | **2 GB minimum** (~700 MB–1.5 GB idle RSS) |
-| **Artifact size** | Single ~20 MB native binary | ~1.5 GB Linux x86_64 image |
-| **64-conn TCP / TLS SELECT** | **128k–137k QPS** (`0` steady-state heap allocs) | Higher per-query latency over container bridge |
-| **64-conn concurrent UPDATE** | **41k–44k QPS** (Natural Group Commit) | Multi-writer row/page locking |
-| **Best fit** | CI/CD, local dev, edge/embedded, DB-per-tenant | Heavy single-DB multi-writer OLTP, Columnstore analytics |
+| Metric / Workload | PocketTSQL (`--data-dir`) | Azure SQL Edge (Docker ARM64) | Ratio |
+| --- | ---: | ---: | ---: |
+| **Artifact size** | **19.4 MiB** native binary | **2.52 GB** Docker image | **133x smaller** |
+| **Cold start to first `SELECT 1`** | **26.7 ms** | **11,320.2 ms** (11.3 s) | **424x faster** |
+| **Idle / post-load memory** | **22.4 MiB** / **84.5 MiB** RSS | **398.7 MiB** / **463.1 MiB** | **5.5–17.8x less RAM** |
+| **1-conn Point `SELECT` (ad-hoc)** | **16,620 QPS** (p50 `60 µs`) | **2,435 QPS** (p50 `325 µs`) | **6.8x** |
+| **1-conn Point `SELECT` (`sp_executesql`)** | **15,990 QPS** (p50 `59 µs`) | **4,872 QPS** (p50 `201 µs`) | **3.3x** |
+| **1-conn `INSERT` (autocommit)** | **5,723 QPS** (p50 `171 µs`) | **669 QPS** (p50 `1.35 ms`) | **8.6x** |
+| **16-conn Concurrent `SELECT`** | **59,463 QPS** (p50 `204 µs`) | **22,043 QPS** (p50 `631 µs`) | **2.7x** |
+| **64-conn Concurrent `SELECT`** | **41,338 QPS** (p50 `774 µs`) | **9,785 QPS** (p50 `1.44 ms`) | **4.2x** |
+| **16-conn Concurrent `UPDATE`** | **15,454 QPS** (p50 `198 µs`) | **2,674 QPS** (p50 `5.06 ms`) | **5.8x** |
+| **64-conn Concurrent `UPDATE`** | **10,718 QPS** (p50 `366 µs`) | **6,562 QPS** (p50 `7.40 ms`) | **1.6x** |
 
-See the [performance guide](docs/performance.md) for full benchmark numbers (up to **2.21M QPS** 1T / **10.51M QPS** 8T in-process), honest trade-offs, and reproduction commands.
+See the [performance guide](docs/performance.md) for full p50/p99 latency numbers, durability/tail-latency trade-offs, internal Rust zero-allocation benchmarks (up to **2.21M QPS** 1T / **10.51M QPS** 8T in-process), and exact reproduction commands using [`tests/go-compat/cmd/bench/main.go`](tests/go-compat/cmd/bench/main.go).
 
 ## Compatibility
 

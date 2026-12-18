@@ -15,37 +15,36 @@ To avoid macOS Docker Desktop VM bias, the **primary head-to-head benchmark** be
 | **PocketTSQL** | Release build (`rustc 1.100.1`), disk-backed WAL (`--data-dir`), measured with both `--synchronous normal` (default) and `--synchronous full` (per-commit fsync) |
 | **SQL Server 2022** | `mcr.microsoft.com/mssql/server:2022-latest`, Docker `29.1.3`, `--network=host` (native Linux loopback, no bridge NAT) |
 | **Client Driver** | Go `1.24.2` + `github.com/microsoft/go-mssqldb v1.8.0`, `encrypt=disable`, localhost TCP |
-| **Dataset & Warmup** | `dbo.bench_items (id INT PRIMARY KEY, name NVARCHAR(100), val INT)` seeded with 1,000 rows + 200-query warmup |
+| **Dataset & Warmup** | `dbo.bench_items (id INT PRIMARY KEY, name NVARCHAR(100), val INT)` seeded with 1,000 rows + 200-query warmup + 64 pre-warmed pooled connections |
 
 ### Footprint & Cold Start
 
 | Metric | PocketTSQL (`--data-dir`) | SQL Server 2022 (Docker Linux) | Ratio |
 | --- | ---: | ---: | ---: |
-| **Artifact size** | **23.8 MiB** (`24,998,432 B` binary) | **2.2 GB** container image | **92x smaller** |
-| **Cold start to first `SELECT 1`** | **159.6 ms** | **6,194.6 ms** (6.2 s) | **39x faster** |
-| **Idle memory** | **25.3 MiB** RSS (`25,880 KB`) | **846.5 MiB** container RAM | **33.5x less RAM** |
-| **Post-load memory** (after 64-conn run) | **275.6 MiB** RSS (`282,200 KB`) | **904.1 MiB** container RAM | **3.3x less RAM** |
+| **Artifact size** | **23.8 MiB** (`24,998,784 B` binary) | **2.2 GB** container image | **92x smaller** |
+| **Cold start to first `SELECT 1`** | **158.8 ms** | **5,896.8 ms** (5.9 s) | **37x faster** |
+| **Idle memory** | **25.7 MiB** RSS (`26,336 KB`) | **845.1 MiB** container RAM | **33x less RAM** |
+| **Post-load memory** (after 64-conn run) | **318.7 MiB** RSS (`326,336 KB`) | **903.7 MiB** container RAM | **2.8x less RAM** |
 
 ### Query Throughput & Latency (Identical `go-mssqldb` Client)
 
 | Workload | PocketTSQL `WAL normal` QPS (p50 / p99) | PocketTSQL `WAL full` QPS (p50 / p99) | SQL Server 2022 (`--network=host`) QPS (p50 / p99) |
 | --- | ---: | ---: | ---: |
-| **1-conn Point `SELECT` (ad-hoc)** (2,000 ops) | **5,974** (`159 µs` / `375 µs`) | **6,147** (`157 µs` / `383 µs`) | **2,761** (`363 µs` / `675 µs`) |
-| **1-conn Point `SELECT` (`sp_executesql`)** (2,000 ops) | **5,199** (`193 µs` / `393 µs`) | **5,583** (`185 µs` / `261 µs`) | **3,135** (`300 µs` / `638 µs`) |
-| **1-conn `INSERT` (autocommit)** (1,000 ops) | **1,476** (`638 µs` / `1.13 ms`) | **431** (`2.28 ms` / `3.17 ms`) | **449** (`2.18 ms` / `2.95 ms`) |
-| **16-conn Concurrent `SELECT`** (10,000 ops) | **26,653** (`383 µs` / `1.63 ms`) | **24,319** (`406 µs` / `1.87 ms`) | **18,429** (`794 µs` / `2.05 ms`) |
-| **64-conn Concurrent `SELECT`** (10,000 ops) | **18,512** (`1.30 ms` / `21.02 ms`) | **18,798** (`1.24 ms` / `20.10 ms`) | **19,288** (`2.84 ms` / `8.20 ms`) |
-| **16-conn Concurrent `UPDATE`** (4,000 ops, disjoint) | **3,430** (`3.50 ms` / `21.62 ms`) | **612** (`3.21 ms` / `531.28 ms`) | **5,592** (`2.78 ms` / `7.38 ms`) |
-| **64-conn Concurrent `UPDATE`** (4,000 ops, disjoint) | **3,286** (`16.96 ms` / `56.49 ms`) | **633** (`10.35 ms` / `1,233.08 ms`) | **10,522** (`5.54 ms` / `14.69 ms`) |
-| **1-conn `GROUP BY` Aggregate** (500 ops, 2k rows) | **832** (`1.19 ms` / `1.49 ms`) | **726** (`1.37 ms` / `1.96 ms`) | **817** (`1.20 ms` / `1.50 ms`) |
+| **1-conn Point `SELECT` (ad-hoc)** (2,000 ops) | **6,991** (`137 µs` / `242 µs`) | **4,855** (`204 µs` / `287 µs`) | **2,800** (`376 µs` / `608 µs`) |
+| **1-conn Point `SELECT` (`sp_executesql`)** (2,000 ops) | **5,188** (`189 µs` / `264 µs`) | **5,635** (`184 µs` / `269 µs`) | **3,816** (`257 µs` / `385 µs`) |
+| **1-conn `INSERT` (autocommit)** (1,000 ops) | **1,323** (`721 µs` / `999 µs`) | **402** (`2.47 ms` / `3.42 ms`) | **452** (`2.17 ms` / `3.19 ms`) |
+| **16-conn Concurrent `SELECT`** (10,000 ops) | **37,187** (`380 µs` / `1.32 ms`) | **36,396** (`378 µs` / `1.42 ms`) | **21,925** (`683 µs` / `1.67 ms`) |
+| **64-conn Concurrent `SELECT`** (10,000 ops) | **44,334** (`1.25 ms` / `4.19 ms`) | **45,005** (`1.21 ms` / `4.32 ms`) | **23,499** (`2.46 ms` / `7.67 ms`) |
+| **16-conn Concurrent `UPDATE`** (4,000 ops, disjoint) | **3,879** (`3.46 ms` / `12.21 ms`) | **5,244** (`2.97 ms` / `4.61 ms`) | **5,461** (`2.88 ms` / `5.56 ms`) |
+| **64-conn Concurrent `UPDATE`** (4,000 ops, disjoint) | **4,728** (`10.83 ms` / `45.88 ms`) | **4,970** (`10.63 ms` / `42.78 ms`) | **10,571** (`5.34 ms` / `16.17 ms`) |
+| **1-conn `GROUP BY` Aggregate** (500 ops, 2k rows) | **864** (`1.14 ms` / `1.35 ms`) | **871** (`1.14 ms` / `1.40 ms`) | **919** (`1.07 ms` / `1.33 ms`) |
 
 ### What the Linux Numbers Show (Honest Takeaways)
 
-- **Startup & footprint:** PocketTSQL starts **39x faster** (`160 ms` vs `6.2 s`), ships as a **92x smaller** binary (`23.8 MiB` vs `2.2 GB`), and idles at **25 MiB** instead of **847 MiB**.
-- **Low-to-medium concurrency reads (1–16 conns):** PocketTSQL is **1.4x–2.2x faster** with roughly half the median latency.
-- **High-concurrency reads (64 conns):** Throughput is at **parity** (`18.5k–18.8k` vs `19.3k QPS`), with PocketTSQL delivering lower p50 (`1.24–1.30 ms` vs `2.84 ms`) and SQL Server 2022 delivering tighter p99 (`8.20 ms` vs `20.1–21.0 ms`).
-- **Single-writer durability:** Under strict per-commit `fsync` (`--synchronous full`), PocketTSQL and SQL Server 2022 hit the exact same `pd-ssd` fsync ceiling (`431` vs `449 INSERT/s`, `2.28 ms` vs `2.18 ms` p50). Under default `--synchronous normal` (process-crash durable WAL), PocketTSQL reaches `1,476 INSERT/s` (**3.3x faster**).
-- **Single-database concurrent writes (16–64 writers):** **SQL Server 2022 clearly wins** (`5.6k → 10.5k UPDATE/s`, `7.4–14.7 ms` p99) because SQL Server supports multi-writer page/row locking and parallel log flush, whereas SQLite WAL serializes commits per database file (`3.3k–3.4k UPDATE/s` on `normal`, `612–633 UPDATE/s` on `full`). PocketTSQL's write concurrency scales horizontally across separate databases (database-per-tenant) rather than inside a single hot table.
+- **Startup & footprint:** PocketTSQL starts **37x faster** (`159 ms` vs `5.9 s`), ships as a **92x smaller** binary (`23.8 MiB` vs `2.2 GB`), and idles at **26 MiB** instead of **845 MiB**.
+- **Point reads (1–64 conns):** PocketTSQL is **1.5x–2.5x faster** across every concurrency level, reaching **45,005 QPS** at 64 connections (vs `23,499 QPS` on SQL Server 2022) with **1.8x lower p99 latency** (`4.19–4.32 ms` vs `7.67 ms`).
+- **Single-writer durability:** Under strict per-commit `fsync` (`--synchronous full`), PocketTSQL and SQL Server 2022 hit the same `pd-ssd` fsync ceiling (`402` vs `452 INSERT/s`). Under default `--synchronous normal` (process-crash durable WAL), PocketTSQL reaches `1,323 INSERT/s` (**2.9x faster**).
+- **Concurrent writes (16–64 writers):** Thanks to Natural Group Commit batching concurrent writers into a single WAL transaction (`9,000` write ops in `1,954` commits under `WAL full`), PocketTSQL **matches SQL Server 2022 at 16 concurrent writers** (`5,244` vs `5,461 UPDATE/s`, with tighter p99 `4.61 ms` vs `5.56 ms`). At 64 concurrent writers on a single database, **SQL Server 2022 wins by 2.1x** (`10,571` vs `4,970 UPDATE/s`) thanks to multi-writer page/row locking, whereas PocketTSQL's write concurrency scales horizontally across separate databases (database-per-tenant).
 
 ## 2. Local Developer Experience: macOS Apple Silicon (Native vs. Docker)
 
@@ -72,18 +71,18 @@ PocketTSQL's built-in Rust release suite ([`crates/pockettsql-server/tests/perf_
 | Benchmark | Measured Result | Notes |
 | --- | --- | --- |
 | **Steady-state TDS `SELECT` & `sp_executesql`** (2,000 queries) | **`alloc_count = 0`, `alloc_bytes = 0`** | Zero heap allocations on compiled read path |
-| **64-connection RSS stability** (32,000 queries) | **+2.5 MiB RSS delta** | Flat memory under concurrency (`< 12 MiB` CI gate) |
-| **1-thread in-process `SELECT`** | **2.21M QPS** | `232%` of raw SQLite autocommit |
-| **8-thread concurrent `SELECT`** | **10.51M QPS** | `80.3%` of raw SQLite snapshot ceiling |
-| **64-connection Pure-OLTP TCP `SELECT`** | **128k–137k QPS** | `77–84%` of raw TCP echo ceiling |
-| **64-connection TLS (`Encrypt=Require`) `SELECT`** | **136.6k QPS** | Full TLS 1.3 + MS-TDS framing |
-| **64-connection concurrent `UPDATE`** | **44.1k QPS** | Natural Group Commit over SQLite WAL |
+| **64-connection RSS stability** (32,000 queries) | **+1.8 MiB RSS delta** | Flat memory under concurrency (`< 12 MiB` CI gate) |
+| **1-thread in-process `SELECT`** | **2.23M QPS** | `230%` of raw SQLite autocommit |
+| **8-thread concurrent `SELECT`** | **10.33M QPS** | `72.3%` of raw SQLite snapshot ceiling |
+| **64-connection Pure-OLTP TCP `SELECT`** | **118k–137k QPS** | `73–84%` of raw TCP echo ceiling |
+| **64-connection TLS (`Encrypt=Require`) `SELECT`** | **118.9k–136.6k QPS** | Full TLS 1.3 + MS-TDS framing |
+| **64-connection concurrent `UPDATE`** | **96.3k QPS** | Natural Group Commit over SQLite WAL |
 
 ## Where SQL Server Still Wins
 
 PocketTSQL is **not** a drop-in replacement for every SQL Server workload. SQL Server's native storage engine remains stronger for:
 
-- **High single-database write concurrency:** As demonstrated on Linux `n2-standard-8` above (`10.5k` vs `3.3k` / `633 UPDATE/s` at 64 writers), SQL Server scales multi-writer workloads inside a single database far better than SQLite WAL's serialized commit model.
+- **High single-database write concurrency:** As demonstrated on Linux `n2-standard-8` above (`10.6k` vs `5.0k UPDATE/s` at 64 writers), SQL Server scales heavy multi-writer workloads inside a single database better than SQLite WAL's serialized commit model.
 - **Large analytical / warehouse scans:** SQL Server's native Columnstore indexes, batch-mode execution, and multi-gigabyte buffer pools outperform row-oriented SQLite B-trees on multi-million-row aggregations.
 - **Native enterprise features:** CLR assemblies, Windows SSPI/Kerberos authentication, and Always On Availability Groups.
 

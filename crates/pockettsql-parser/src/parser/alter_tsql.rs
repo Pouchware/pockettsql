@@ -46,6 +46,8 @@ impl<'a> Parser<'a> {
                         max_value = Some(None);
                     } else if self.eat_kw("CYCLE") {
                         cycle = Some(false);
+                    } else if self.eat_kw("CACHE") {
+                        // NO CACHE accepted
                     } else {
                         return Err(self.unexpected());
                     }

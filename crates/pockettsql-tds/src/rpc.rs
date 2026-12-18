@@ -330,7 +330,8 @@ pub fn parse_tds_type_info(buf: &[u8], pos: &mut usize) -> Result<TdsWireType, S
             if schema_present != 0 {
                 let _ = read_b_varchar(buf, pos)?;
                 let _ = read_b_varchar(buf, pos)?;
-                let _ = read_u16(buf, pos)?;
+                let cch = read_u16(buf, pos)? as usize;
+                let _ = read_slice(buf, pos, cch * 2)?;
             }
             Ok(TdsWireType { type_id, max_len: 0xFFFF, precision: 0, scale: 0, is_plp: true, sql_type: SqlType::Xml })
         }
@@ -714,6 +715,68 @@ fn decode_ssvariant(base_id: u8, props: &[u8], data: &[u8]) -> Result<SqlValue, 
         0x28 if data.len() >= 3 => {
             let days = u32::from_le_bytes([data[0], data[1], data[2], 0]);
             (SqlType::Date, SqlValue::Date(date_from_days_0001(days)?))
+        }
+        0x29 if !data.is_empty() => {
+            let scale = props.first().copied().unwrap_or(7).min(7);
+            let t = time_from_ticks(data, scale);
+            let dt = chrono::NaiveDate::from_ymd_opt(1900, 1, 1)
+                .unwrap()
+                .and_time(t);
+            (SqlType::Time(scale), SqlValue::DateTime2(dt))
+        }
+        0x2A if data.len() >= 6 => {
+            let scale = props.first().copied().unwrap_or(7).min(7);
+            let tlen = data.len() - 3;
+            let t = time_from_ticks(&data[..tlen], scale);
+            let days = u32::from_le_bytes([data[tlen], data[tlen + 1], data[tlen + 2], 0]);
+            let d = date_from_days_0001(days)?;
+            (SqlType::DateTime2(scale), SqlValue::DateTime2(d.and_time(t)))
+        }
+        0x2B if data.len() >= 8 => {
+            let scale = props.first().copied().unwrap_or(7).min(7);
+            let tlen = data.len() - 5;
+            let t = time_from_ticks(&data[..tlen], scale);
+            let days = u32::from_le_bytes([data[tlen], data[tlen + 1], data[tlen + 2], 0]);
+            let d = date_from_days_0001(days)?;
+            let offset_minutes = i16::from_le_bytes([data[tlen + 3], data[tlen + 4]]);
+            (
+                SqlType::DateTimeOffset(scale),
+                SqlValue::DateTimeOffset {
+                    dt: d.and_time(t),
+                    offset_minutes,
+                },
+            )
+        }
+        0x3A if data.len() >= 4 => {
+            let days = u16::from_le_bytes([data[0], data[1]]) as i64;
+            let mins = u16::from_le_bytes([data[2], data[3]]) as i64;
+            let base = chrono::NaiveDate::from_ymd_opt(1900, 1, 1)
+                .unwrap()
+                .and_hms_opt(0, 0, 0)
+                .unwrap();
+            let dt = base + chrono::Duration::days(days) + chrono::Duration::minutes(mins);
+            (SqlType::SmallDateTime, SqlValue::DateTime2(dt))
+        }
+        0x3D if data.len() >= 8 => {
+            let days = i32::from_le_bytes([data[0], data[1], data[2], data[3]]) as i64;
+            let ticks300 = u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as i64;
+            let ms = (ticks300 * 1000 + 150) / 300;
+            let base = chrono::NaiveDate::from_ymd_opt(1900, 1, 1)
+                .unwrap()
+                .and_hms_opt(0, 0, 0)
+                .unwrap();
+            let dt = base + chrono::Duration::days(days) + chrono::Duration::milliseconds(ms);
+            (SqlType::DateTime, SqlValue::DateTime2(dt))
+        }
+        0x3C if data.len() >= 8 => {
+            let hi = i32::from_le_bytes([data[0], data[1], data[2], data[3]]) as i64;
+            let lo = u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as i64;
+            let raw = (hi << 32) | lo;
+            (SqlType::Money, SqlValue::Decimal(SqlDecimal::new(raw as i128, 4)?))
+        }
+        0x7A if data.len() >= 4 => {
+            let raw = i32::from_le_bytes([data[0], data[1], data[2], data[3]]) as i128;
+            (SqlType::SmallMoney, SqlValue::Decimal(SqlDecimal::new(raw, 4)?))
         }
         _ => {
             let s = decode_utf16le(data);

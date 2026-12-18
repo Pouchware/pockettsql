@@ -17,6 +17,15 @@ impl Session {
                 .app_locks
                 .release_all_for_owner(LockOwner::Transaction(self.session_id));
             self.instance.lock_manager.release_all(self.session_id);
+            if self.cursor_close_on_commit {
+                for cs in self.cursors.values_mut() {
+                    cs.is_open = false;
+                }
+                for cs in self.global_cursors.values_mut() {
+                    cs.is_open = false;
+                }
+                self.sync_cursor_status();
+            }
             self.outer_tx_name = None;
         }
         let temp_keys: Vec<String> = self.temp_tables.keys().cloned().collect();
@@ -32,6 +41,7 @@ impl Session {
         self.prepared.clear();
         self.rowcount = 0;
         self.last_identity = None;
+        self.scope_identity = None;
         self.last_error = 0;
         self.try_depth = 0;
         self.nocount = false;
@@ -87,6 +97,8 @@ impl Session {
         self.ansi_padding = true;
         self.ansi_null_dflt_on = true;
         self.cursor_close_on_commit = false;
+        self.isolation_level = IsolationLevel::ReadCommitted;
+        self.lock_timeout_ms = -1;
         self.numeric_roundabort = false;
         self.parseonly = false;
         self.context_info = None;
@@ -174,8 +186,17 @@ impl Session {
                 .cloned()
                 .ok_or_else(|| SqlError::invalid_object(&pending.table_name))?
         } else {
-            find_table(&self.conn, &pending.table_schema, &pending.table_name)?
-                .ok_or_else(|| SqlError::invalid_object(&pending.table_name))?
+            let t = find_table(&self.conn, &pending.table_schema, &pending.table_name)?
+                .ok_or_else(|| SqlError::invalid_object(&pending.table_name))?;
+            if !self.is_current_principal_sysadmin() {
+                let db = self.current_db();
+                let usr = self.current_user_name().to_string();
+                let chain = self.ownership_chain_schema.as_deref();
+                crate::security::check_object_permission_with_chain(
+                    &self.conn, &db, &usr, t.object_id, "INSERT", chain,
+                )?;
+            }
+            t
         };
 
         let target_cols: Vec<String> = if !pending.columns.is_empty() {
@@ -270,6 +291,9 @@ impl Session {
                     .bulk_rows_inserted
                     .fetch_add(count, Ordering::Relaxed);
                 self.rowcount = count as i32;
+                if count > 0 && tm.columns.iter().any(|c| c.is_identity) {
+                    self.set_last_identity(self.conn.last_insert_rowid());
+                }
                 Ok(count)
             }
             Err(e) => {
@@ -379,6 +403,15 @@ impl Session {
                 .app_locks
                 .release_all_for_owner(LockOwner::Transaction(self.session_id));
             self.instance.lock_manager.release_all(self.session_id);
+            if self.cursor_close_on_commit {
+                for cs in self.cursors.values_mut() {
+                    cs.is_open = false;
+                }
+                for cs in self.global_cursors.values_mut() {
+                    cs.is_open = false;
+                }
+                self.sync_cursor_status();
+            }
             if self.tx_had_ddl {
                 self.tx_had_ddl = false;
                 let db_now = self.current_db();

@@ -77,9 +77,19 @@ impl SqlDecimal {
             return Err(SqlError::conversion_failed(input, "decimal"));
         }
 
-        let (int_part, frac_part) = match rest.split_once('.') {
+        let (mantissa_str, exp_val): (&str, i32) = if let Some(ei) = rest.find(['e', 'E']) {
+            let exp_s = &rest[ei + 1..];
+            let exp: i32 = exp_s
+                .parse()
+                .map_err(|_| SqlError::conversion_failed(input, "decimal"))?;
+            (&rest[..ei], exp)
+        } else {
+            (rest, 0)
+        };
+
+        let (int_part, frac_part) = match mantissa_str.split_once('.') {
             Some((a, b)) => (a, b),
-            None => (rest, ""),
+            None => (mantissa_str, ""),
         };
 
         if int_part.is_empty() && frac_part.is_empty() {
@@ -94,7 +104,6 @@ impl SqlDecimal {
             return Err(SqlError::conversion_failed(input, "decimal"));
         }
 
-        let scale = frac_part.len() as u8;
         let mut mag: i128 = 0;
         for &b in int_part.as_bytes().iter().chain(frac_part.as_bytes()) {
             let d = (b - b'0') as i128;
@@ -105,6 +114,24 @@ impl SqlDecimal {
                     SqlError::arithmetic_overflow(format!("Decimal overflow: {input}"))
                 })?;
         }
+        let mut adj_scale: i32 = frac_part.len() as i32 - exp_val;
+        if adj_scale < 0 {
+            let mul_zeros = (-adj_scale) as u32;
+            if mul_zeros > Self::MAX_PRECISION as u32 {
+                return Err(SqlError::arithmetic_overflow(format!(
+                    "Decimal overflow: {input}"
+                )));
+            }
+            for _ in 0..mul_zeros {
+                mag = mag.checked_mul(10).ok_or_else(|| {
+                    SqlError::arithmetic_overflow(format!("Decimal overflow: {input}"))
+                })?;
+            }
+            adj_scale = 0;
+        } else if adj_scale > Self::MAX_PRECISION as i32 {
+            return Err(SqlError::conversion_failed(input, "decimal"));
+        }
+        let scale = adj_scale as u8;
         let unscaled = if neg { -mag } else { mag };
         Ok(Self { unscaled, scale })
     }

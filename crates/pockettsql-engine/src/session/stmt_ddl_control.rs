@@ -14,7 +14,22 @@ impl Session {
             Stmt::Merge(m) => {
                 let target_oid = if !is_temp_or_var_obj(&m.target) {
                     let s = m.target.schema_name().unwrap_or("dbo");
-                    find_table(&self.conn, s, m.target.table_name())?.map(|t| t.object_id)
+                    if let Some(tm) = find_table(&self.conn, s, m.target.table_name())? {
+                        if !self.is_current_principal_sysadmin() {
+                            let db = self.current_db();
+                            let usr = self.current_user_name().to_string();
+                            let chain = self.ownership_chain_schema.as_deref();
+                            crate::security::check_object_permission_with_chain(
+                                &self.conn, &db, &usr, tm.object_id, "INSERT", chain,
+                            )?;
+                            crate::security::check_object_permission_with_chain(
+                                &self.conn, &db, &usr, tm.object_id, "UPDATE", chain,
+                            )?;
+                        }
+                        Some(tm.object_id)
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 };
@@ -486,6 +501,22 @@ impl Session {
                         ),
                     ));
                 }
+                let caller = self.current_user_name();
+                let can_impersonate = (self.user_stack.is_empty()
+                    && (self.is_sysadmin_login || self.is_current_principal_sysadmin()))
+                    || caller.eq_ignore_ascii_case("dbo")
+                    || caller.eq_ignore_ascii_case(user)
+                    || crate::security::has_impersonate_permission(&self.conn, caller, user);
+                if !can_impersonate {
+                    return Err(SqlError::new(
+                        15517,
+                        16,
+                        1,
+                        format!(
+                            "Cannot execute as the database principal because the principal \"{user}\" does not exist, this type of principal cannot be impersonated, or you do not have permission."
+                        ),
+                    ));
+                }
                 self.user_stack.push(user.clone());
                 self.sync_runtime_user();
                 outputs.push(ExecOutput::RowCount { count: 0, is_select: false });
@@ -659,6 +690,17 @@ impl Session {
             }
             Stmt::CreatePartitionFunction { .. } | Stmt::DropPartitionFunction { .. } | Stmt::CreatePartitionScheme { .. } | Stmt::DropPartitionScheme { .. } | Stmt::AlterPartitionFunction { .. } | Stmt::AlterPartitionScheme { .. } => self.exec_partition_stmt(stmt),
             Stmt::TruncateTable { name } => {
+                if name.parts.len() == 1 && name.table_name().starts_with('@') {
+                    return Err(SqlError::new(
+                        4701,
+                        16,
+                        1,
+                        format!(
+                            "Cannot find the object \"{}\" because it does not exist or you do not have permissions.",
+                            name.display()
+                        ),
+                    ));
+                }
                 let tm = self.resolve_user_table(name)?;
                 let fk_ref: Option<i64> = self
                     .conn
@@ -856,7 +898,13 @@ impl Session {
                     }
                     Err(err) => {
                         self.last_error = err.number;
-                        if self.xact_abort && self.trancount > 0 {
+                        let was_raiserror = self.last_error_was_raiserror;
+                        self.last_error_was_raiserror = false;
+                        if self.xact_abort
+                            && self.trancount > 0
+                            && !was_raiserror
+                            && !ignore_xact_abort_error(err.number)
+                        {
                             self.xact_uncommittable = true;
                         }
                         let caught_proc = self
@@ -873,13 +921,20 @@ impl Session {
                 }
             }
             Stmt::BeginTran { name } => {
+                let resolved = match name {
+                    Some(n) => Some(self.resolve_tran_name(n)?),
+                    None => None,
+                };
                 if self.trancount == 0 {
-                    self.outer_tx_name = name.clone();
+                    self.outer_tx_name = resolved;
                 }
                 self.begin_tx()?;
                 Ok(FlowSignal::None)
             }
-            Stmt::CommitTran { .. } => {
+            Stmt::CommitTran { name } => {
+                if let Some(n) = name {
+                    let _ = self.resolve_tran_name(n)?;
+                }
                 self.commit_tx()?;
                 Ok(FlowSignal::None)
             }
@@ -893,11 +948,16 @@ impl Session {
                         "The transaction ended in the trigger. The batch has been aborted.",
                     ));
                 }
-                self.rollback_tx(name.as_deref())?;
+                let resolved = match name {
+                    Some(n) => Some(self.resolve_tran_name(n)?),
+                    None => None,
+                };
+                self.rollback_tx(resolved.as_deref())?;
                 Ok(FlowSignal::None)
             }
             Stmt::SaveTran { name } => {
-                self.save_tx(name)?;
+                let resolved = self.resolve_tran_name(name)?;
+                self.save_tx(&resolved)?;
                 Ok(FlowSignal::None)
             }
             Stmt::Exec(exec_stmt) => {
@@ -1020,6 +1080,7 @@ impl Session {
                     st_i64.clamp(0, 255) as u8
                 };
                 if sev >= 11 {
+                    self.last_error_was_raiserror = true;
                     Err(SqlError::user_error(err_num, sev, st, msg))
                 } else {
                     outputs.push(ExecOutput::Message(msg));
@@ -1029,6 +1090,27 @@ impl Session {
 
             _ => unreachable!("handled in exec_stmt_inner"),
         }
+    }
+
+    fn resolve_tran_name(&self, raw: &str) -> Result<String, SqlError> {
+        if let Some(var_name) = raw.strip_prefix('@') {
+            let key = var_name.to_ascii_lowercase();
+            let Some((_, val)) = self.vars.get(&key) else {
+                return Err(SqlError::undeclared_variable(raw));
+            };
+            let s = val.to_display_string();
+            return Ok(s.trim().chars().take(32).collect());
+        }
+        if raw.chars().count() > 32 {
+            let prefix: String = raw.chars().take(32).collect();
+            return Err(SqlError::new(
+                103,
+                15,
+                4,
+                format!("The identifier that starts with '{prefix}' is too long. Maximum length is 32."),
+            ));
+        }
+        Ok(raw.to_string())
     }
 
     pub(super) fn run_bound_query(&mut self, bound: &pockettsql_binder::BoundQuery) -> Result<ResultSet, SqlError> {
@@ -1109,7 +1191,9 @@ impl Session {
             let count = rows.len() as u64;
             self.rowcount = count as i32;
             if bound.track_identity {
-                self.last_identity = Some(self.conn.last_insert_rowid());
+                let lid = self.conn.last_insert_rowid();
+                self.last_identity = Some(lid);
+                self.scope_identity = Some(lid);
             }
             if let Some((into_phys, into_cols)) = &bound.output_into {
                 self.insert_rows_into_physical(into_phys, into_cols, &rows)?;
@@ -1210,7 +1294,7 @@ impl Session {
             };
             self.rowcount = affected as i32;
             if let Some(lid) = lid_opt {
-                self.last_identity = Some(lid);
+                self.set_last_identity(lid);
             }
             if !self.nocount {
                 outputs.push(ExecOutput::RowCount {

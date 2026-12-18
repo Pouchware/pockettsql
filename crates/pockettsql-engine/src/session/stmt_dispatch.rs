@@ -146,11 +146,62 @@ impl Session {
             }),
             _ => false,
         };
+        self.last_error_was_raiserror = false;
+        if self.xact_uncommittable {
+            let writes_log = matches!(
+                stmt,
+                Stmt::Insert(_)
+                    | Stmt::Update(_)
+                    | Stmt::Delete(_)
+                    | Stmt::Merge(_)
+                    | Stmt::TruncateTable { .. }
+                    | Stmt::BulkInsert { .. }
+                    | Stmt::SaveTran { .. }
+                    | Stmt::CreateTable(_)
+                    | Stmt::DropTable { .. }
+                    | Stmt::DropTables { .. }
+                    | Stmt::AlterTable(_)
+                    | Stmt::CreateIndex(_)
+                    | Stmt::DropIndex { .. }
+                    | Stmt::AlterIndex { .. }
+                    | Stmt::CreateView(_)
+                    | Stmt::DropView { .. }
+                    | Stmt::CreateProcedure(_)
+                    | Stmt::DropProcedure { .. }
+                    | Stmt::CreateFunction(_)
+                    | Stmt::DropFunction { .. }
+                    | Stmt::CreateTrigger(_)
+                    | Stmt::DropTrigger { .. }
+                    | Stmt::CreateSchema { .. }
+                    | Stmt::DropSchema { .. }
+                    | Stmt::CreateSequence { .. }
+                    | Stmt::AlterSequence { .. }
+                    | Stmt::DropSequence { .. }
+            ) || matches!(stmt, Stmt::Select(s) if matches!(&s.body, SetExpr::Query(q) if q.into.is_some()));
+            if writes_log {
+                return Err(SqlError::new(
+                    3930,
+                    16,
+                    1,
+                    "The current transaction cannot be committed and cannot support operations that write to the log file. Roll back the transaction.",
+                ));
+            }
+        }
         if is_object_ddl_stmt(stmt) && !is_local_temp && !self.is_current_principal_sysadmin() {
+            let req_perm = match stmt {
+                Stmt::CreateTable(_) => Some("CREATE TABLE"),
+                Stmt::CreateView(_) => Some("CREATE VIEW"),
+                Stmt::CreateProcedure(_) => Some("CREATE PROCEDURE"),
+                Stmt::CreateFunction(_) => Some("CREATE FUNCTION"),
+                Stmt::CreateSchema { .. } => Some("CREATE SCHEMA"),
+                Stmt::CreateSynonym { .. } => Some("CREATE SYNONYM"),
+                _ => Some("ALTER"),
+            };
             crate::security::check_ddl_permission(
                 &self.conn,
                 &self.current_db(),
                 self.current_user_name(),
+                req_perm,
             )?;
         }
         if self.trancount == 0 {
@@ -530,6 +581,13 @@ impl Session {
             }
             Stmt::UseDatabase { name } => {
                 let old_db = self.current_db();
+                if name.eq_ignore_ascii_case(&old_db) {
+                    outputs.push(ExecOutput::EnvDbChange {
+                        old_db: old_db.clone(),
+                        new_db: old_db,
+                    });
+                    return Ok(FlowSignal::None);
+                }
                 let (canonical, conn) = self
                     .instance
                     .open_database_connection(name, Arc::clone(&self.runtime))?;

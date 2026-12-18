@@ -188,7 +188,11 @@ impl<'a> Parser<'a> {
 
         let mut for_json = None;
         let mut for_xml = None;
-        if self.check_kw("FOR") && (self.check_kw_at(1, "JSON") || self.check_kw_at(1, "XML")) {
+        if self.check_kw("FOR")
+            && (self.check_kw_at(1, "JSON")
+                || self.check_kw_at(1, "XML")
+                || self.check_kw_at(1, "BROWSE"))
+        {
             self.advance();
             if self.eat_kw("JSON") {
                 let auto_mode = if self.eat_kw("AUTO") {
@@ -280,6 +284,19 @@ impl<'a> Parser<'a> {
                         elements = true;
                         if self.eat_kw("XSINIL") {
                             elements_xsinil = true;
+                        } else {
+                            let _ = self.eat_kw("ABSENT");
+                        }
+                    } else if self.eat_kw("BINARY") {
+                        let _ = self.eat_kw("BASE64");
+                    } else if self.eat_kw("XMLDATA") {
+                        // accepted legacy FOR XML directive
+                    } else if self.eat_kw("XMLSCHEMA") {
+                        if self.eat_tok(&TokenKind::LParen) {
+                            if !self.check_tok(&TokenKind::RParen) {
+                                let _ = self.parse_expr()?;
+                            }
+                            self.expect_tok(&TokenKind::RParen)?;
                         }
                     } else if self.eat_kw("ROOT") {
                         if self.eat_tok(&TokenKind::LParen) {
@@ -303,6 +320,8 @@ impl<'a> Parser<'a> {
                     elements_xsinil,
                     type_directive,
                 });
+            } else if self.eat_kw("BROWSE") {
+                // SELECT ... FOR BROWSE accepted
             } else {
                 return Err(self.unexpected());
             }
@@ -347,6 +366,16 @@ impl<'a> Parser<'a> {
                     self.advance();
                     self.advance();
                     query_hints.join_hint = Some(JoinHint::Loop);
+                } else if self.eat_tok(&TokenKind::LParen) {
+                    let mut depth = 1usize;
+                    while depth > 0 && !self.is_eof() {
+                        if self.check_tok(&TokenKind::LParen) {
+                            depth += 1;
+                        } else if self.check_tok(&TokenKind::RParen) {
+                            depth -= 1;
+                        }
+                        self.advance();
+                    }
                 } else {
                     self.advance();
                 }

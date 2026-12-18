@@ -1,7 +1,7 @@
 {
   "upstream_commit": "b55c6fb9fb3ae3d3b363f583b3a7a16c76802664",
   "total_suites": 1465,
-  "passed_count": 524,
+  "passed_count": 526,
   "passing": [
     "JDBC/1034_1",
     "JDBC/1051_1",
@@ -382,6 +382,7 @@
     "JDBC/nullableDatetime",
     "JDBC/objectproperty-dep-vu",
     "JDBC/orderby-vu",
+    "JDBC/output_into_fires_trigger",
     "JDBC/ownership_chaining-vu",
     "JDBC/print_null-vu",
     "JDBC/proc_ownership_chaining-vu",
@@ -464,6 +465,7 @@
     "JDBC/sys-triggers-vu",
     "JDBC/sys-types-dep-vu",
     "JDBC/sys-userid-dep-vu",
+    "JDBC/sys-userid-vu",
     "JDBC/sys-views",
     "JDBC/sys-views-dep-vu",
     "JDBC/sys-xml_indexes",

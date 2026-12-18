@@ -79,18 +79,18 @@ Measured head-to-head on **Linux x86_64** (GCP `n2-standard-8` Spot VM, 8 vCPU I
 
 | Metric / Workload | PocketTSQL (`WAL normal`) | PocketTSQL (`WAL full`) | SQL Server 2022 (`--network=host`) |
 | --- | ---: | ---: | ---: |
-| **Artifact size** | **23.8 MiB** binary | **23.8 MiB** binary | **2.2 GB** Docker image |
-| **Cold start to first `SELECT 1`** | **160.0 ms** | **159.9 ms** | **6,099.3 ms** (6.1 s) |
-| **Idle / post-load memory** | **25.4 MiB** / **325.9 MiB** RSS | **25.6 MiB** / **330.5 MiB** RSS | **846.9 MiB** / **904.4 MiB** |
-| **1-conn Point `SELECT` (ad-hoc)** | **12,095 QPS** (p50 `78 µs`) | **11,359 QPS** (p50 `82 µs`) | **2,301 QPS** (p50 `436 µs`) |
-| **1-conn Point `SELECT` (`sp_executesql`)** | **11,294 QPS** (p50 `81 µs`) | **10,384 QPS** (p50 `89 µs`) | **2,942 QPS** (p50 `318 µs`) |
-| **1-conn `INSERT` (autocommit)** | **5,309 QPS** (p50 `163 µs`) | **570 QPS** (p50 `1.74 ms`) | **462 QPS** (p50 `2.12 ms`) |
-| **16-conn Concurrent `SELECT`** | **76,030 QPS** (p50 `145 µs`) | **75,332 QPS** (p50 `145 µs`) | **18,495 QPS** (p50 `809 µs`) |
-| **64-conn Concurrent `SELECT`** | **77,769 QPS** (p50 `350 µs`, p99 `4.90 ms`) | **78,937 QPS** (p50 `372 µs`, p99 `4.71 ms`) | **19,666 QPS** (p50 `3.03 ms`, p99 `7.38 ms`) |
-| **16-conn Concurrent `UPDATE`** | **48,189 QPS** (p50 `269 µs`, p99 `985 µs`) | **5,605 QPS** (p50 `2.71 ms`, p99 `3.93 ms`) | **5,485 QPS** (p50 `2.83 ms`, p99 `5.50 ms`) |
-| **64-conn Concurrent `UPDATE`** | **55,710 QPS** (p50 `647 µs`, p99 `12.39 ms`) | **20,316 QPS** (p50 `3.04 ms`, p99 `5.49 ms`) | **9,384 QPS** (p50 `6.20 ms`, p99 `16.06 ms`) |
+| **Artifact size** | **24.0 MiB** binary | **24.0 MiB** binary | **2.2 GB** Docker image |
+| **Cold start to first `SELECT 1`** | **171.5 ms** | **160.0 ms** | **5,334.8 ms** (5.3 s) |
+| **Idle / post-load memory** | **46.8 MiB** / **223.0 MiB** RSS | **46.7 MiB** / **223.9 MiB** RSS | **847.5 MiB** / **906.5 MiB** |
+| **1-conn Point `SELECT` (ad-hoc)** | **13,592 QPS** (p50 `70 µs`) | **12,273 QPS** (p50 `78 µs`) | **3,106 QPS** (p50 `335 µs`) |
+| **1-conn Point `SELECT` (`sp_executesql`)** | **14,284 QPS** (p50 `68 µs`) | **14,075 QPS** (p50 `68 µs`) | **3,979 QPS** (p50 `253 µs`) |
+| **1-conn `INSERT` (autocommit)** | **6,360 QPS** (p50 `135 µs`) | **643 QPS** (p50 `1.52 ms`) | **619 QPS** (p50 `1.59 ms`) |
+| **16-conn Concurrent `SELECT`** | **86,164 QPS** (p50 `129 µs`) | **89,090 QPS** (p50 `121 µs`) | **22,749 QPS** (p50 `657 µs`) |
+| **64-conn Concurrent `SELECT`** | **91,359 QPS** (p50 `287 µs`, p99 `4.26 ms`) | **98,014 QPS** (p50 `258 µs`, p99 `3.94 ms`) | **26,030 QPS** (p50 `2.25 ms`, p99 `6.88 ms`) |
+| **16-conn Concurrent `UPDATE`** | **54,654 QPS** (p50 `238 µs`, p99 `844 µs`) | **6,331 QPS** (p50 `2.47 ms`, p99 `3.64 ms`) | **6,443 QPS** (p50 `2.42 ms`, p99 `4.40 ms`) |
+| **64-conn Concurrent `UPDATE`** | **58,837 QPS** (p50 `546 µs`, p99 `14.76 ms`) | **22,770 QPS** (p50 `2.67 ms`, p99 `6.06 ms`) | **12,947 QPS** (p50 `4.44 ms`, p99 `11.66 ms`) |
 
-PocketTSQL leads on every OLTP workload measured here—including **38x** faster cold start, **33x** less idle RAM, **4.0x** higher 64-connection `SELECT` throughput (`78.9k` vs `19.7k QPS`), and **2.2x** higher 64-connection `UPDATE` throughput even under strict per-commit `fsync` (`20.3k` vs `9.4k QPS`, with **2.9x** lower p99 latency)—while SQL Server remains stronger for multi-million-row Columnstore analytics, heavy long-running multi-writer transactions, and native enterprise features. See the [performance guide](docs/performance.md) for full p50/p99 numbers, macOS Apple Silicon results, internal Rust zero-allocation benchmarks (up to **96.6k** 64-conn `UPDATE` QPS), and reproduction commands using [`tests/go-compat/cmd/bench/main.go`](tests/go-compat/cmd/bench/main.go).
+PocketTSQL leads across the OLTP suite—including **31–33x** faster cold start, **4.1x** lower post-load RAM (`223 MiB` vs `907 MiB`), **3.8x** higher 64-connection `SELECT` throughput (`98.0k` vs `26.0k QPS`), and **1.8x** higher 64-connection `UPDATE` throughput even under strict per-commit `fsync` (`22.8k` vs `12.9k QPS`, with **1.9x** lower p99 latency)—while SQL Server remains stronger for multi-million-row Columnstore analytics, long-running multi-writer explicit transactions, and native enterprise features. See the [performance guide](docs/performance.md) for full p50/p99 numbers, macOS Apple Silicon results, internal Rust zero-allocation benchmarks (up to **102.3k** 64-conn `UPDATE` QPS), and reproduction commands using [`tests/go-compat/cmd/bench/main.go`](tests/go-compat/cmd/bench/main.go).
 
 ## Compatibility
 

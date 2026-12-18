@@ -682,19 +682,6 @@ fn writer_loop(
     }
 }
 
-#[inline]
-fn exec_cstr(conn: &Connection, sql: &std::ffi::CStr) -> std::ffi::c_int {
-    unsafe {
-        rusqlite::ffi::sqlite3_exec(
-            conn.handle(),
-            sql.as_ptr(),
-            None,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        )
-    }
-}
-
 fn execute_group_commit_batch(
     conn: &mut Connection,
     stmt_cache: &mut WriterStmtCache,
@@ -713,7 +700,7 @@ fn execute_group_commit_batch(
         return;
     }
 
-    if exec_cstr(conn, c"BEGIN IMMEDIATE;") != rusqlite::ffi::SQLITE_OK {
+    if conn.execute_batch("BEGIN IMMEDIATE;").is_err() {
         let msg = "BEGIN IMMEDIATE failed (SQLITE_BUSY)".to_string();
         for req in batch.drain(..) {
             req.reply.send(Err(rusqlite::Error::SqliteFailure(
@@ -732,14 +719,14 @@ fn execute_group_commit_batch(
         outcomes.push((req.reply, exec_res));
     }
 
-    if exec_cstr(conn, c"COMMIT;") == rusqlite::ffi::SQLITE_OK {
+    if conn.execute_batch("COMMIT;").is_ok() {
         coord.batches_committed.fetch_add(1, Ordering::Release);
         coord.ops_committed.fetch_add(n_ops, Ordering::Release);
         for (reply, res) in outcomes.drain(..) {
             reply.send(res);
         }
     } else {
-        let _ = exec_cstr(conn, c"ROLLBACK;");
+        let _ = conn.execute_batch("ROLLBACK;");
         let msg = "COMMIT failed".to_string();
         for (reply, res) in outcomes.drain(..) {
             match res {

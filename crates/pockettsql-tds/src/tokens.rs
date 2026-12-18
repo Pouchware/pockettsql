@@ -65,17 +65,10 @@ pub fn write_us_varchar(buf: &mut Vec<u8>, s: &str) {
 
 #[inline]
 fn push_ascii_as_utf16le(buf: &mut Vec<u8>, bytes: &[u8]) {
-    let n = bytes.len();
-    buf.reserve(n * 2);
     let base = buf.len();
-    // SAFETY: We just reserved `n * 2` bytes and write every byte in `base..base + n * 2`.
-    unsafe {
-        let dst = buf.as_mut_ptr().add(base);
-        for (i, &b) in bytes.iter().enumerate() {
-            dst.add(i * 2).write(b);
-            dst.add(i * 2 + 1).write(0);
-        }
-        buf.set_len(base + n * 2);
+    buf.resize(base + bytes.len() * 2, 0);
+    for (dst, &b) in buf[base..].chunks_exact_mut(2).zip(bytes) {
+        dst[0] = b;
     }
 }
 

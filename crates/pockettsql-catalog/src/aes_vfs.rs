@@ -257,6 +257,11 @@ pub fn ensure_aes_vfs_registered() {
 }
 
 #[inline]
+fn ffi_guard<F: FnOnce() -> c_int>(fallback: c_int, f: F) -> c_int {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(fallback)
+}
+
+#[inline]
 unsafe fn base_vfs(p_vfs: *mut ffi::sqlite3_vfs) -> *mut ffi::sqlite3_vfs {
     unsafe { (*p_vfs).pAppData as *mut ffi::sqlite3_vfs }
 }
@@ -268,13 +273,15 @@ unsafe extern "C" fn aes_open(
     flags: c_int,
     p_out_flags: *mut c_int,
 ) -> c_int {
-    unsafe {
+    ffi_guard(ffi::SQLITE_ERROR, || unsafe {
         let base = base_vfs(p_vfs);
         let Some(open_fn) = (*base).xOpen else {
             return ffi::SQLITE_ERROR;
         };
         let inner_sz = ((*base).szOsFile as usize).max(std::mem::size_of::<ffi::sqlite3_file>());
-        let layout = Layout::from_size_align(inner_sz, 16).unwrap();
+        let Ok(layout) = Layout::from_size_align(inner_sz, 16) else {
+            return ffi::SQLITE_NOMEM;
+        };
         let inner = alloc_zeroed(layout) as *mut ffi::sqlite3_file;
         if inner.is_null() {
             return ffi::SQLITE_NOMEM;
@@ -308,11 +315,11 @@ unsafe extern "C" fn aes_open(
         af.key = key;
         af.iv = iv;
         rc
-    }
+    })
 }
 
 unsafe extern "C" fn aes_close(p_file: *mut ffi::sqlite3_file) -> c_int {
-    unsafe {
+    ffi_guard(ffi::SQLITE_IOERR_CLOSE, || unsafe {
         let af = &mut *(p_file as *mut AesFile);
         let mut rc = ffi::SQLITE_OK;
         if !af.inner.is_null() {
@@ -321,13 +328,14 @@ unsafe extern "C" fn aes_close(p_file: *mut ffi::sqlite3_file) -> c_int {
             {
                 rc = f(af.inner);
             }
-            let layout = Layout::from_size_align(af.inner_sz, 16).unwrap();
-            dealloc(af.inner as *mut u8, layout);
+            if let Ok(layout) = Layout::from_size_align(af.inner_sz, 16) {
+                dealloc(af.inner as *mut u8, layout);
+            }
             af.inner = ptr::null_mut();
         }
         af.base.pMethods = ptr::null();
         rc
-    }
+    })
 }
 
 unsafe extern "C" fn aes_read(
@@ -336,7 +344,7 @@ unsafe extern "C" fn aes_read(
     i_amt: c_int,
     i_ofst: ffi::sqlite3_int64,
 ) -> c_int {
-    unsafe {
+    ffi_guard(ffi::SQLITE_IOERR_READ, || unsafe {
         let af = &*(p_file as *mut AesFile);
         let m = &*(*af.inner).pMethods;
         let mut file_sz: ffi::sqlite3_int64 = 0;
@@ -362,7 +370,7 @@ unsafe extern "C" fn aes_read(
             }
         }
         rc
-    }
+    })
 }
 
 unsafe extern "C" fn aes_write(
@@ -371,7 +379,7 @@ unsafe extern "C" fn aes_write(
     i_amt: c_int,
     i_ofst: ffi::sqlite3_int64,
 ) -> c_int {
-    unsafe {
+    ffi_guard(ffi::SQLITE_IOERR_WRITE, || unsafe {
         let af = &*(p_file as *mut AesFile);
         let Some(write_fn) = (*(*af.inner).pMethods).xWrite else {
             return ffi::SQLITE_IOERR_WRITE;
@@ -383,7 +391,7 @@ unsafe extern "C" fn aes_write(
         let mut enc = plain.to_vec();
         apply_ctr(&af.key, &af.iv, i_ofst as u64, &mut enc);
         write_fn(af.inner, enc.as_ptr() as *const c_void, i_amt, i_ofst)
-    }
+    })
 }
 
 unsafe extern "C" fn aes_truncate(p_file: *mut ffi::sqlite3_file, size: ffi::sqlite3_int64) -> c_int {

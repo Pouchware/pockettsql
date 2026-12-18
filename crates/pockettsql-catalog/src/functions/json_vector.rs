@@ -760,6 +760,72 @@ pub(super) fn register_json_format_udfs(
         Ok(Value::Text(name.into()))
     })?;
 
+    reg_det(conn, "tsql_type_id", 1, |ctx| {
+        if matches!(ctx.get_raw(0), ValueRef::Null) {
+            return Ok(Value::Null);
+        }
+        let raw = value_ref_to_string(ctx.get_raw(0));
+        let clean = raw
+            .trim()
+            .rsplit('.')
+            .next()
+            .unwrap_or("")
+            .trim_matches(|c| c == '[' || c == ']' || c == '"')
+            .to_ascii_lowercase();
+        let id: i64 = match clean.as_str() {
+            "image" => 34,
+            "text" => 35,
+            "uniqueidentifier" => 36,
+            "date" => 40,
+            "time" => 41,
+            "datetime2" => 42,
+            "datetimeoffset" => 43,
+            "tinyint" => 48,
+            "smallint" => 52,
+            "int" | "integer" => 56,
+            "smalldatetime" => 58,
+            "real" => 59,
+            "money" => 60,
+            "datetime" => 61,
+            "float" => 62,
+            "sql_variant" => 98,
+            "ntext" => 99,
+            "bit" => 104,
+            "decimal" | "dec" => 106,
+            "numeric" => 108,
+            "smallmoney" => 122,
+            "bigint" => 127,
+            "hierarchyid" => 128,
+            "geometry" => 129,
+            "geography" => 130,
+            "varbinary" => 165,
+            "varchar" => 167,
+            "binary" => 173,
+            "char" => 175,
+            "timestamp" | "rowversion" => 189,
+            "nvarchar" => 231,
+            "nchar" => 239,
+            "xml" => 241,
+            "sysname" => 256,
+            _ => return Ok(Value::Null),
+        };
+        Ok(Value::Integer(id))
+    })?;
+
+    reg_det(conn, "tsql_sid_binary", 1, |ctx| {
+        if matches!(ctx.get_raw(0), ValueRef::Null) {
+            return Ok(Value::Null);
+        }
+        let s = value_ref_to_string(ctx.get_raw(0));
+        if s.eq_ignore_ascii_case("sa") || s.eq_ignore_ascii_case("dbo") {
+            return Ok(Value::Blob(vec![0x01]));
+        }
+        let mut h = Sha256::new();
+        h.update(s.to_ascii_lowercase().as_bytes());
+        let d = h.finalize();
+        Ok(Value::Blob(d[..16].to_vec()))
+    })?;
+
     reg_det(conn, "tsql_json_modify", -1, |ctx| {
         if ctx.len() < 3 || ctx.len() > 4 {
             return Err(tsql_udf_err(

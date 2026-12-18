@@ -441,6 +441,19 @@ impl SessionVarsView for ScalarUdfVm<'_> {
                 SqlValue::Int(self.runtime.read().textsize as i32),
             )),
             "MICROSOFTVERSION" => Some((SqlType::Int, SqlValue::Int(0x1000_03E8_u32 as i32))),
+            "VERSION" => Some((
+                SqlType::NVarChar(Some(300)),
+                SqlValue::String(
+                    "Microsoft SQL Server 2022 (RTM) - 16.0.1000.6 (X64)\n\tCopyright (C) 2022 Microsoft Corporation\n\tpockettsql SQL Server Compatible Engine".into(),
+                ),
+            )),
+            "SERVERNAME" => Some((
+                SqlType::NVarChar(Some(128)),
+                SqlValue::String("pockettsql".into()),
+            )),
+            "DBTS" => Some((SqlType::Binary(8), SqlValue::Binary(vec![0, 0, 0, 0, 0, 0, 0, 1]))),
+            "CURSOR_ROWS" => Some((SqlType::Int, SqlValue::Int(0))),
+            "IDENTITY" => Some((SqlType::BigInt, SqlValue::Null)),
             other => builtin_static_sys_var(other),
         }
     }

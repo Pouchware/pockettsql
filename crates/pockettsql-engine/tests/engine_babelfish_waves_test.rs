@@ -1918,3 +1918,124 @@ fn wave19_babelfish_tsql_compat() {
         vec![SqlValue::TinyInt(160), SqlValue::Int(1946157060)]
     );
 }
+
+#[test]
+fn wave20_babelfish_100_compat() {
+    let inst = Instance::in_memory().unwrap();
+    let engine = Engine::new(inst);
+    let mut sess = engine.open_session("master", "sa").unwrap();
+    let first_rs = |out: Vec<ExecOutput>| {
+        out.into_iter()
+            .find_map(|o| match o {
+                ExecOutput::ResultSet(r) => Some(r),
+                _ => None,
+            })
+            .unwrap()
+    };
+
+    // 1. Built-in functions: CONCAT_WS, SOUNDEX, RAND, TYPE_ID, FILE_*, ROLE_ID, SID_BINARY, PWDENCRYPT/PWDCOMPARE
+    let rs_fn = first_rs(
+        sess.execute_batch(
+            "SELECT CONCAT_WS('-', 'a', NULL, 'b', 'c'),
+                    SOUNDEX('Smith'),
+                    TYPE_ID('int'),
+                    TYPE_ID('nvarchar'),
+                    FILE_NAME(1),
+                    FILE_IDEX('PRIMARY'),
+                    FILEPROPERTY('PRIMARY', 'IsPrimaryFile'),
+                    FILEGROUPPROPERTY('PRIMARY', 'IsDefault'),
+                    GETANSINULL('master'),
+                    ROLE_ID('db_owner'),
+                    DEFAULT_DOMAIN(),
+                    PERMISSIONS(),
+                    FULLTEXTCATALOGPROPERTY('ft', 'AccentSensitivity'),
+                    PWDCOMPARE('Secret!1', PWDENCRYPT('Secret!1')),
+                    PWDCOMPARE('Wrong', PWDENCRYPT('Secret!1'));",
+        )
+        .unwrap(),
+    );
+    assert_eq!(rs_fn.rows[0][0], SqlValue::String("a-b-c".into()));
+    assert_eq!(rs_fn.rows[0][1], SqlValue::String("S530".into()));
+    assert_eq!(rs_fn.rows[0][2], SqlValue::Int(56));
+    assert_eq!(rs_fn.rows[0][3], SqlValue::Int(231));
+    assert_eq!(rs_fn.rows[0][4], SqlValue::String("PRIMARY".into()));
+    assert_eq!(rs_fn.rows[0][5], SqlValue::Int(1));
+    assert_eq!(rs_fn.rows[0][6], SqlValue::Int(1));
+    assert_eq!(rs_fn.rows[0][7], SqlValue::Int(1));
+    assert_eq!(rs_fn.rows[0][8], SqlValue::Int(1));
+    assert_eq!(rs_fn.rows[0][9], SqlValue::Int(16384));
+    assert_eq!(rs_fn.rows[0][10], SqlValue::String("POCKETTSQL".into()));
+    assert_eq!(rs_fn.rows[0][12], SqlValue::Int(1));
+    assert_eq!(rs_fn.rows[0][13], SqlValue::Int(1));
+    assert_eq!(rs_fn.rows[0][14], SqlValue::Int(0));
+
+    let rs_rand = first_rs(sess.execute_batch("SELECT RAND(42), RAND(42), SID_BINARY('sa');").unwrap());
+    assert_eq!(rs_rand.rows[0][0], rs_rand.rows[0][1]);
+    assert_eq!(rs_rand.rows[0][2], SqlValue::Binary(vec![0x01]));
+
+    // 2. Parser & procedural T-SQL: RAISERROR WITH NOWAIT/LOG, SET TRAN ISOLATION LEVEL,
+    //    SET STATISTICS IO, TIME, SET ANSI_NULL_DFLT_OFF, TRAN @var + WITH MARK, RECONFIGURE, DBCC, implicit timestamp col
+    sess.execute_batch(
+        "SET TRAN ISOLATION LEVEL READ COMMITTED;
+         SET STATISTICS IO, TIME OFF;
+         SET ANSI_NULL_DFLT_OFF ON;
+         SET ANSI_NULL_DFLT_OFF OFF;
+         RECONFIGURE WITH OVERRIDE;
+         DBCC CHECKDB;
+         DBCC TRACEON(1222, -1) WITH NO_INFOMSGS;
+         DBCC TRACEOFF(1222, -1);
+         DECLARE @tn SYSNAME = 't_mark';
+         BEGIN TRAN @tn WITH MARK 'wave20';
+         SAVE TRAN @tn;
+         COMMIT TRAN @tn WITH (DELAYED_DURABILITY = OFF);
+         CREATE TABLE dbo.w20_ts (id INT PRIMARY KEY, timestamp);
+         INSERT INTO dbo.w20_ts (id) VALUES (1);
+         TRUNCATE TABLE dbo.w20_ts WITH (PARTITIONS (1));",
+    )
+    .unwrap();
+
+    // RAISERROR WITH NOWAIT
+    let out_re = sess
+        .execute_batch("RAISERROR('hello nowait', 10, 1) WITH NOWAIT, LOG;")
+        .unwrap();
+    assert!(out_re.iter().any(|o| matches!(o, ExecOutput::Message(m) if m.contains("hello nowait"))));
+
+    // 3. ScalarUdfVm @@VERSION & @@SERVERNAME
+    sess.execute_batch(
+        "CREATE FUNCTION dbo.w20_srv() RETURNS NVARCHAR(128) AS BEGIN RETURN @@SERVERNAME; END;",
+    )
+    .unwrap();
+    let rs_udf = first_rs(sess.execute_batch("SELECT dbo.w20_srv();").unwrap());
+    assert_eq!(rs_udf.rows[0][0], SqlValue::String("pockettsql".into()));
+
+    // 4. Babelfish err_handler.c transaction-abort semantics:
+    //    - Error 11700 (CREATE SEQUENCE INCREMENT BY 0) aborts & rolls back tx even with XACT_ABORT OFF
+    sess.execute_batch("BEGIN TRAN;").unwrap();
+    let _ = sess.execute_batch("CREATE SEQUENCE dbo.w20_bad_seq START WITH 1 INCREMENT BY 0;");
+    let rs_tc = first_rs(sess.execute_batch("SELECT @@TRANCOUNT;").unwrap());
+    assert_eq!(rs_tc.rows[0][0], SqlValue::Int(0));
+
+    //    - Error 3701 (ignore_xact_abort_error) does NOT roll back tx even with XACT_ABORT ON
+    sess.execute_batch("SET XACT_ABORT ON; BEGIN TRAN;").unwrap();
+    let _ = sess.execute_batch("DROP PROCEDURE dbo.w20_no_such_proc;");
+    let rs_tc2 = first_rs(sess.execute_batch("SELECT @@TRANCOUNT; ROLLBACK TRAN; SET XACT_ABORT OFF;").unwrap());
+    assert_eq!(rs_tc2.rows[0][0], SqlValue::Int(1));
+
+    // 5. Expanded P0 catalog view columns & newly added Babelfish views
+    let rs_views = first_rs(
+        sess.execute_batch(
+            "SELECT (SELECT COUNT(*) FROM sys.tables WHERE lock_escalation_desc = 'TABLE' AND temporal_type_desc = 'NON_TEMPORAL_TABLE'),
+                    (SELECT COUNT(*) FROM sys.columns WHERE is_ansi_padded = 1 AND is_hidden = 0 AND generated_always_type = 0),
+                    (SELECT COUNT(*) FROM sys.indexes WHERE allow_row_locks = 1 AND data_space_id = 1),
+                    (SELECT COUNT(*) FROM sys.databases WHERE is_in_standby = 0 AND source_database_id IS NULL),
+                    (SELECT COUNT(*) FROM sys.sp_databases_view),
+                    (SELECT COUNT(*) FROM sys.sp_tables_view),
+                    (SELECT COUNT(*) FROM sys.spt_columns_view_managed),
+                    (SELECT COUNT(*) FROM dbo.syspolicy_configuration);",
+        )
+        .unwrap(),
+    );
+    assert_eq!(rs_views.columns.len(), 8);
+    assert!(matches!(rs_views.rows[0][4], SqlValue::Int(n) if n >= 1));
+    assert!(matches!(rs_views.rows[0][7], SqlValue::Int(3)));
+}

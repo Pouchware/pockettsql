@@ -849,16 +849,46 @@ impl<'a> Parser<'a> {
             }));
         }
         if option.eq_ignore_ascii_case("STATISTICS") {
-            let kind = self.parse_identifier()?;
+            let mut kinds = vec![self.parse_identifier()?.to_ascii_uppercase()];
+            while self.eat_tok(&TokenKind::Comma) {
+                kinds.push(self.parse_identifier()?.to_ascii_uppercase());
+            }
+            let val = self.parse_identifier()?;
+            if kinds.len() == 1 {
+                return Ok(Stmt::SetOption(SetOptionStmt {
+                    option: format!("STATISTICS {}", kinds[0]),
+                    value: val,
+                    value_expr: None,
+                    target_table: None,
+                }));
+            }
+            let stmts = kinds
+                .into_iter()
+                .map(|k| {
+                    Stmt::SetOption(SetOptionStmt {
+                        option: format!("STATISTICS {k}"),
+                        value: val.clone(),
+                        value_expr: None,
+                        target_table: None,
+                    })
+                })
+                .collect();
+            return Ok(Stmt::BeginEnd(stmts));
+        }
+        if option.eq_ignore_ascii_case("OFFSETS") {
+            let _first = self.parse_identifier()?;
+            while self.eat_tok(&TokenKind::Comma) {
+                let _ = self.parse_identifier()?;
+            }
             let val = self.parse_identifier()?;
             return Ok(Stmt::SetOption(SetOptionStmt {
-                option: format!("STATISTICS {}", kind.to_ascii_uppercase()),
+                option: "OFFSETS".into(),
                 value: val,
                 value_expr: None,
                 target_table: None,
             }));
         }
-        if option.eq_ignore_ascii_case("TRANSACTION") {
+        if option.eq_ignore_ascii_case("TRANSACTION") || option.eq_ignore_ascii_case("TRAN") {
             self.expect_kw("ISOLATION")?;
             self.expect_kw("LEVEL")?;
             let mut parts = Vec::new();
@@ -1168,6 +1198,32 @@ impl<'a> Parser<'a> {
                 self.expect_tok(&TokenKind::RParen)?;
                 Ok(Stmt::Dbcc(DbccStmt::ShrinkFile { file, target_size }))
             }
+            "CHECKDB" | "CHECKTABLE" | "CHECKCONSTRAINTS" | "CHECKFILEGROUP" | "TRACEON"
+            | "TRACEOFF" | "TRACESTATUS" | "SQLPERF" | "DBREINDEX" | "UPDATEUSAGE"
+            | "FREESESSIONCACHE" | "FREESYSTEMCACHE" | "CLEANTABLE" | "HELP" | "INDEXDEFRAG"
+            | "PROCCACHE" | "SHOWCONTIG" | "SHRINKLOG" | "OUTPUTBUFFER" | "CLONEDATABASE" => {
+                if self.eat_tok(&TokenKind::LParen) {
+                    let mut depth = 1usize;
+                    while depth > 0 && self.peek().is_some() {
+                        if self.eat_tok(&TokenKind::LParen) {
+                            depth += 1;
+                        } else if self.eat_tok(&TokenKind::RParen) {
+                            depth -= 1;
+                        } else {
+                            self.advance();
+                        }
+                    }
+                }
+                if self.eat_kw("WITH") {
+                    loop {
+                        let _ = self.parse_identifier()?;
+                        if !self.eat_tok(&TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                }
+                Ok(Stmt::NoOp)
+            }
             _ => Err(self.syntax_err(format!("Unsupported DBCC command: DBCC {cmd}"))),
         }
     }
@@ -1200,10 +1256,29 @@ impl<'a> Parser<'a> {
         self.expect_kw("BEGIN")?;
         if self.eat_kw("TRAN") || self.eat_kw("TRANSACTION") {
             let name = if !self.is_stmt_end() && !self.check_kw("WITH") {
-                Some(self.parse_identifier()?)
+                if let Some(Token {
+                    kind: TokenKind::Var(v),
+                    ..
+                }) = self.peek().cloned()
+                {
+                    self.advance();
+                    Some(format!("@{v}"))
+                } else {
+                    Some(self.parse_identifier()?)
+                }
             } else {
                 None
             };
+            if self.eat_kw("WITH") {
+                let _ = self.eat_kw("MARK");
+                if let Some(Token {
+                    kind: TokenKind::StringLit { .. },
+                    ..
+                }) = self.peek()
+                {
+                    self.advance();
+                }
+            }
             return Ok(Stmt::BeginTran { name });
         }
         if self.eat_kw("DIALOG") {
@@ -1270,11 +1345,32 @@ impl<'a> Parser<'a> {
         if !had_tran && self.eat_kw("WORK") {
             return Ok(Stmt::CommitTran { name: None });
         }
-        let name = if !self.is_stmt_end() {
-            Some(self.parse_identifier()?)
+        let name = if !self.is_stmt_end() && !self.check_kw("WITH") {
+            if let Some(Token {
+                kind: TokenKind::Var(v),
+                ..
+            }) = self.peek().cloned()
+            {
+                self.advance();
+                Some(format!("@{v}"))
+            } else {
+                Some(self.parse_identifier()?)
+            }
         } else {
             None
         };
+        if self.eat_kw("WITH") && self.eat_tok(&TokenKind::LParen) {
+            let mut depth = 1usize;
+            while depth > 0 && self.peek().is_some() {
+                if self.eat_tok(&TokenKind::LParen) {
+                    depth += 1;
+                } else if self.eat_tok(&TokenKind::RParen) {
+                    depth -= 1;
+                } else {
+                    self.advance();
+                }
+            }
+        }
         Ok(Stmt::CommitTran { name })
     }
 
@@ -1285,7 +1381,16 @@ impl<'a> Parser<'a> {
             return Ok(Stmt::RollbackTran { name: None });
         }
         let name = if !self.is_stmt_end() {
-            Some(self.parse_identifier()?)
+            if let Some(Token {
+                kind: TokenKind::Var(v),
+                ..
+            }) = self.peek().cloned()
+            {
+                self.advance();
+                Some(format!("@{v}"))
+            } else {
+                Some(self.parse_identifier()?)
+            }
         } else {
             None
         };
@@ -1295,7 +1400,16 @@ impl<'a> Parser<'a> {
     pub(super) fn parse_save_tran(&mut self) -> Result<Stmt, SqlError> {
         self.expect_kw("SAVE")?;
         let _ = self.eat_kw("TRAN") || self.eat_kw("TRANSACTION");
-        let name = self.parse_identifier()?;
+        let name = if let Some(Token {
+            kind: TokenKind::Var(v),
+            ..
+        }) = self.peek().cloned()
+        {
+            self.advance();
+            format!("@{v}")
+        } else {
+            self.parse_identifier()?
+        };
         Ok(Stmt::SaveTran { name })
     }
 

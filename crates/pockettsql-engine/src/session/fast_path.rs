@@ -2679,18 +2679,21 @@ fn build_parallel_raw_int_scan(
         }
     }
 
-    let select_list = if scan_cols.is_empty() {
-        "1".to_string()
-    } else {
-        scan_cols
-            .iter()
-            .map(|c| format!("\"{}\"", c.replace('"', "\"\"")))
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    let scan_sql = format!("SELECT {select_list} FROM {table_ident} WHERE rowid >= ?1 AND rowid <= ?2");
+    let arg_list = scan_cols
+        .iter()
+        .map(|c| format!("\"{}\"", c.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let scan_sql = format!(
+        "SELECT __pql_raw_agg({arg_list}) FROM {table_ident} WHERE rowid >= ?1 AND rowid <= ?2"
+    );
+    let scan_cols_boxed: Box<[Box<str>]> = scan_cols
+        .into_iter()
+        .map(|s| Box::from(s.as_str()))
+        .collect();
     Some(ParallelRawIntScan {
         scan_sql: Box::from(scan_sql),
+        scan_cols: scan_cols_boxed,
         key_scan_col,
         out_specs: out_specs.into_boxed_slice(),
     })
@@ -2830,9 +2833,9 @@ fn build_parallel_group_by_plan(
 }
 
 #[derive(Clone, Copy)]
-struct RawIntAcc {
-    val: i64,
-    has_val: bool,
+pub(super) struct RawIntAcc {
+    pub(super) val: i64,
+    pub(super) has_val: bool,
 }
 
 impl RawIntAcc {
@@ -2889,7 +2892,9 @@ impl RawIntAcc {
     }
 }
 
-fn empty_raw_accs(out_specs: &[(crate::engine::ParallelAggOp, Option<usize>)]) -> [RawIntAcc; 8] {
+pub(super) fn empty_raw_accs(
+    out_specs: &[(crate::engine::ParallelAggOp, Option<usize>)],
+) -> [RawIntAcc; 8] {
     let mut accs = [RawIntAcc {
         val: 0,
         has_val: false,
@@ -2898,6 +2903,156 @@ fn empty_raw_accs(out_specs: &[(crate::engine::ParallelAggOp, Option<usize>)]) -
         accs[i] = RawIntAcc::empty(op);
     }
     accs
+}
+
+struct WorkerRawAggState {
+    key_col: Option<usize>,
+    out_specs: [(crate::engine::ParallelAggOp, Option<usize>); 8],
+    n_out: usize,
+    small: Vec<(Option<i64>, [RawIntAcc; 8])>,
+    big: Option<HashMap<Option<i64>, [RawIntAcc; 8]>>,
+    ungrouped: [RawIntAcc; 8],
+    had_any_row: bool,
+    aborted: bool,
+}
+
+unsafe extern "C" fn pql_raw_agg_step(
+    ctx: *mut rusqlite::ffi::sqlite3_context,
+    argc: std::ffi::c_int,
+    argv: *mut *mut rusqlite::ffi::sqlite3_value,
+) {
+    use crate::engine::ParallelAggOp;
+    use rusqlite::ffi;
+
+    unsafe {
+        let st = &mut *(ffi::sqlite3_user_data(ctx) as *mut WorkerRawAggState);
+        if st.aborted {
+            return;
+        }
+        st.had_any_row = true;
+        let argc_u = argc as usize;
+
+        let accs: &mut [RawIntAcc; 8] = if let Some(kc) = st.key_col {
+            if kc >= argc_u {
+                st.aborted = true;
+                return;
+            }
+            let kv = *argv.add(kc);
+            let kty = ffi::sqlite3_value_type(kv);
+            let key = if kty == ffi::SQLITE_INTEGER {
+                Some(ffi::sqlite3_value_int64(kv))
+            } else if kty == ffi::SQLITE_NULL {
+                None
+            } else {
+                st.aborted = true;
+                return;
+            };
+            if let Some(ref mut map) = st.big {
+                map.entry(key)
+                    .or_insert_with(|| empty_raw_accs(&st.out_specs[..st.n_out]))
+            } else if let Some(pos) = st.small.iter().position(|(k, _)| *k == key) {
+                &mut st.small[pos].1
+            } else if st.small.len() < 32 {
+                st.small
+                    .push((key, empty_raw_accs(&st.out_specs[..st.n_out])));
+                let idx = st.small.len() - 1;
+                &mut st.small[idx].1
+            } else {
+                let mut map: HashMap<Option<i64>, [RawIntAcc; 8]> = HashMap::with_capacity(64);
+                for (k, v) in st.small.drain(..) {
+                    map.insert(k, v);
+                }
+                st.big = Some(map);
+                st.big
+                    .as_mut()
+                    .unwrap()
+                    .entry(key)
+                    .or_insert_with(|| empty_raw_accs(&st.out_specs[..st.n_out]))
+            }
+        } else {
+            &mut st.ungrouped
+        };
+
+        for (acc, &(op, col_opt)) in accs.iter_mut().zip(st.out_specs.iter()).take(st.n_out) {
+            match op {
+                ParallelAggOp::GroupKey => {}
+                ParallelAggOp::Count => match col_opt {
+                    None => {
+                        acc.val += 1;
+                    }
+                    Some(ci) => {
+                        if ci >= argc_u {
+                            st.aborted = true;
+                            return;
+                        }
+                        if ffi::sqlite3_value_type(*argv.add(ci)) != ffi::SQLITE_NULL {
+                            acc.val += 1;
+                        }
+                    }
+                },
+                ParallelAggOp::Sum => {
+                    let ci = col_opt.unwrap();
+                    if ci >= argc_u {
+                        st.aborted = true;
+                        return;
+                    }
+                    let val = *argv.add(ci);
+                    let ty = ffi::sqlite3_value_type(val);
+                    if ty == ffi::SQLITE_INTEGER {
+                        acc.val = acc.val.wrapping_add(ffi::sqlite3_value_int64(val));
+                        acc.has_val = true;
+                    } else if ty != ffi::SQLITE_NULL {
+                        st.aborted = true;
+                        return;
+                    }
+                }
+                ParallelAggOp::Min => {
+                    let ci = col_opt.unwrap();
+                    if ci >= argc_u {
+                        st.aborted = true;
+                        return;
+                    }
+                    let val = *argv.add(ci);
+                    let ty = ffi::sqlite3_value_type(val);
+                    if ty == ffi::SQLITE_INTEGER {
+                        let v = ffi::sqlite3_value_int64(val);
+                        if !acc.has_val || v < acc.val {
+                            acc.val = v;
+                            acc.has_val = true;
+                        }
+                    } else if ty != ffi::SQLITE_NULL {
+                        st.aborted = true;
+                        return;
+                    }
+                }
+                ParallelAggOp::Max => {
+                    let ci = col_opt.unwrap();
+                    if ci >= argc_u {
+                        st.aborted = true;
+                        return;
+                    }
+                    let val = *argv.add(ci);
+                    let ty = ffi::sqlite3_value_type(val);
+                    if ty == ffi::SQLITE_INTEGER {
+                        let v = ffi::sqlite3_value_int64(val);
+                        if !acc.has_val || v > acc.val {
+                            acc.val = v;
+                            acc.has_val = true;
+                        }
+                    } else if ty != ffi::SQLITE_NULL {
+                        st.aborted = true;
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+unsafe extern "C" fn pql_raw_agg_final(ctx: *mut rusqlite::ffi::sqlite3_context) {
+    unsafe {
+        rusqlite::ffi::sqlite3_result_null(ctx);
+    }
 }
 
 fn try_exec_parallel_raw_int_scan<S: CompiledRowSink>(
@@ -2915,12 +3070,14 @@ fn try_exec_parallel_raw_int_scan<S: CompiledRowSink>(
     let (min_id, max_id) = range;
     let workers = work_conns.len();
     let scan_sql = &*raw.scan_sql;
-    let key_col = raw.key_scan_col.map(|c| c as std::ffi::c_int);
+    let key_col = raw.key_scan_col;
     let out_specs = &*raw.out_specs;
     let n_out = out_specs.len();
+    let mut specs_arr = [(ParallelAggOp::GroupKey, None); 8];
+    specs_arr[..n_out].copy_from_slice(out_specs);
     // Dynamic work-stealing chunk size: eliminates stragglers on heterogeneous cores
     // (e.g. P+E cores) and cloud vCPU preemption while keeping per-chunk bind overhead < 0.05%.
-    const CHUNK_ROWS: i64 = 16_384;
+    const CHUNK_ROWS: i64 = 32_768;
     let next_rowid = std::sync::atomic::AtomicI64::new(min_id);
 
     type WorkerGroups = Vec<(Option<i64>, [RawIntAcc; 8])>;
@@ -2942,10 +3099,60 @@ fn try_exec_parallel_raw_int_scan<S: CompiledRowSink>(
                             }
                         }
                     }
+                    struct UnregisterFn(*mut ffi::sqlite3);
+                    impl Drop for UnregisterFn {
+                        fn drop(&mut self) {
+                            unsafe {
+                                ffi::sqlite3_create_function_v2(
+                                    self.0,
+                                    c"__pql_raw_agg".as_ptr(),
+                                    -1,
+                                    ffi::SQLITE_UTF8 | ffi::SQLITE_DETERMINISTIC,
+                                    std::ptr::null_mut(),
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                );
+                            }
+                        }
+                    }
+
+                    let mut state = Box::new(WorkerRawAggState {
+                        key_col,
+                        out_specs: specs_arr,
+                        n_out,
+                        small: Vec::with_capacity(16),
+                        big: None,
+                        ungrouped: empty_raw_accs(&specs_arr[..n_out]),
+                        had_any_row: false,
+                        aborted: false,
+                    });
+
+                    let db_handle = unsafe { conn.handle() };
+                    let reg_rc = unsafe {
+                        ffi::sqlite3_create_function_v2(
+                            db_handle,
+                            c"__pql_raw_agg".as_ptr(),
+                            -1,
+                            ffi::SQLITE_UTF8 | ffi::SQLITE_DETERMINISTIC,
+                            (&mut *state as *mut WorkerRawAggState).cast::<std::ffi::c_void>(),
+                            None,
+                            Some(pql_raw_agg_step),
+                            Some(pql_raw_agg_final),
+                            None,
+                        )
+                    };
+                    if reg_rc != ffi::SQLITE_OK {
+                        return None;
+                    }
+                    // Drop order: `_stmt_guard` drops first, then `_unreg`, then `state`.
+                    let _unreg = UnregisterFn(db_handle);
+
                     let mut raw_stmt: *mut ffi::sqlite3_stmt = std::ptr::null_mut();
                     let prep_rc = unsafe {
                         ffi::sqlite3_prepare_v2(
-                            conn.handle(),
+                            db_handle,
                             scan_sql.as_ptr().cast::<std::ffi::c_char>(),
                             scan_sql.len() as std::ffi::c_int,
                             &mut raw_stmt,
@@ -2956,10 +3163,6 @@ fn try_exec_parallel_raw_int_scan<S: CompiledRowSink>(
                         return None;
                     }
                     let _stmt_guard = OwnedStmt(raw_stmt);
-                    let mut small: Vec<(Option<i64>, [RawIntAcc; 8])> = Vec::with_capacity(16);
-                    let mut big: Option<HashMap<Option<i64>, [RawIntAcc; 8]>> = None;
-                    let mut ungrouped = empty_raw_accs(out_specs);
-                    let mut had_any_row = false;
 
                     loop {
                         let lo = next_ref.fetch_add(CHUNK_ROWS, Ordering::Relaxed);
@@ -2974,120 +3177,29 @@ fn try_exec_parallel_raw_int_scan<S: CompiledRowSink>(
                             {
                                 return None;
                             }
-                            loop {
-                                let rc = ffi::sqlite3_step(raw_stmt);
-                                if rc == ffi::SQLITE_ROW {
-                                    had_any_row = true;
-                                    let accs: &mut [RawIntAcc; 8] = if let Some(kc) = key_col {
-                                        let kty = ffi::sqlite3_column_type(raw_stmt, kc);
-                                        let key = if kty == ffi::SQLITE_INTEGER {
-                                            Some(ffi::sqlite3_column_int64(raw_stmt, kc))
-                                        } else if kty == ffi::SQLITE_NULL {
-                                            None
-                                        } else {
-                                            return None;
-                                        };
-                                        if let Some(ref mut map) = big {
-                                            map.entry(key)
-                                                .or_insert_with(|| empty_raw_accs(out_specs))
-                                        } else if let Some(pos) =
-                                            small.iter().position(|(k, _)| *k == key)
-                                        {
-                                            &mut small[pos].1
-                                        } else if small.len() < 32 {
-                                            small.push((key, empty_raw_accs(out_specs)));
-                                            let idx = small.len() - 1;
-                                            &mut small[idx].1
-                                        } else {
-                                            let mut map: HashMap<Option<i64>, [RawIntAcc; 8]> =
-                                                HashMap::with_capacity(64);
-                                            for (k, v) in small.drain(..) {
-                                                map.insert(k, v);
-                                            }
-                                            big = Some(map);
-                                            big.as_mut()
-                                                .unwrap()
-                                                .entry(key)
-                                                .or_insert_with(|| empty_raw_accs(out_specs))
-                                        }
-                                    } else {
-                                        &mut ungrouped
-                                    };
-
-                                    for i in 0..n_out {
-                                        let (op, col_opt) = out_specs[i];
-                                        match op {
-                                            ParallelAggOp::GroupKey => {}
-                                            ParallelAggOp::Count => match col_opt {
-                                                None => {
-                                                    accs[i].val += 1;
-                                                }
-                                                Some(ci) => {
-                                                    if ffi::sqlite3_column_type(
-                                                        raw_stmt,
-                                                        ci as std::ffi::c_int,
-                                                    ) != ffi::SQLITE_NULL
-                                                    {
-                                                        accs[i].val += 1;
-                                                    }
-                                                }
-                                            },
-                                            ParallelAggOp::Sum => {
-                                                let ci = col_opt.unwrap() as std::ffi::c_int;
-                                                let ty = ffi::sqlite3_column_type(raw_stmt, ci);
-                                                if ty == ffi::SQLITE_INTEGER {
-                                                    let v = ffi::sqlite3_column_int64(raw_stmt, ci);
-                                                    accs[i].val = accs[i].val.wrapping_add(v);
-                                                    accs[i].has_val = true;
-                                                } else if ty != ffi::SQLITE_NULL {
-                                                    return None;
-                                                }
-                                            }
-                                            ParallelAggOp::Min => {
-                                                let ci = col_opt.unwrap() as std::ffi::c_int;
-                                                let ty = ffi::sqlite3_column_type(raw_stmt, ci);
-                                                if ty == ffi::SQLITE_INTEGER {
-                                                    let v = ffi::sqlite3_column_int64(raw_stmt, ci);
-                                                    if !accs[i].has_val || v < accs[i].val {
-                                                        accs[i].val = v;
-                                                        accs[i].has_val = true;
-                                                    }
-                                                } else if ty != ffi::SQLITE_NULL {
-                                                    return None;
-                                                }
-                                            }
-                                            ParallelAggOp::Max => {
-                                                let ci = col_opt.unwrap() as std::ffi::c_int;
-                                                let ty = ffi::sqlite3_column_type(raw_stmt, ci);
-                                                if ty == ffi::SQLITE_INTEGER {
-                                                    let v = ffi::sqlite3_column_int64(raw_stmt, ci);
-                                                    if !accs[i].has_val || v > accs[i].val {
-                                                        accs[i].val = v;
-                                                        accs[i].has_val = true;
-                                                    }
-                                                } else if ty != ffi::SQLITE_NULL {
-                                                    return None;
-                                                }
-                                            }
-                                        }
-                                    }
-                                } else if rc == ffi::SQLITE_DONE {
-                                    break;
-                                } else {
-                                    return None;
-                                }
+                            // Single `sqlite3_step` stays inside SQLite's tight C VDBE loop for all
+                            // 32,768 rows in this chunk without exiting per row.
+                            let rc = ffi::sqlite3_step(raw_stmt);
+                            if rc != ffi::SQLITE_ROW && rc != ffi::SQLITE_DONE {
+                                return None;
+                            }
+                            if state.aborted {
+                                return None;
                             }
                         }
                     }
 
+                    drop(_stmt_guard);
+                    drop(_unreg);
+
                     if key_col.is_some() {
-                        if let Some(map) = big {
+                        if let Some(map) = state.big {
                             Some(map.into_iter().collect())
                         } else {
-                            Some(small)
+                            Some(state.small)
                         }
-                    } else if had_any_row {
-                        Some(vec![(None, ungrouped)])
+                    } else if state.had_any_row {
+                        Some(vec![(None, state.ungrouped)])
                     } else {
                         Some(Vec::new())
                     }
@@ -3116,6 +3228,22 @@ fn try_exec_parallel_raw_int_scan<S: CompiledRowSink>(
     if !ok {
         return None;
     }
+    Some(emit_raw_int_groups(
+        plan, par, raw, all_groups, client_ce, sink,
+    ))
+}
+
+fn emit_raw_int_groups<S: CompiledRowSink>(
+    plan: &CompiledSelectPlan,
+    par: &crate::engine::ParallelGroupByPlan,
+    raw: &crate::engine::ParallelRawIntScan,
+    all_groups: Vec<(Option<i64>, [RawIntAcc; 8])>,
+    client_ce: bool,
+    sink: &mut S,
+) -> u64 {
+    use crate::engine::ParallelAggOp;
+    let out_specs = &*raw.out_specs;
+    let n_out = out_specs.len();
 
     let final_rows: Vec<(Option<i64>, [RawIntAcc; 8])> = if par.has_group_by {
         let mut merged: Vec<(Option<i64>, [RawIntAcc; 8])> = Vec::with_capacity(16);
@@ -3189,7 +3317,7 @@ fn try_exec_parallel_raw_int_scan<S: CompiledRowSink>(
         }
         emitted += 1;
     }
-    Some(emitted)
+    emitted
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -3274,8 +3402,12 @@ impl Session {
             return Ok(None);
         }
 
-        // O(1) B-tree seek for rowid range bounds (~5 us).
-        let bounds_sql = format!("SELECT MIN(rowid), MAX(rowid) FROM {}", par.table_ident);
+        // Two scalar subqueries trigger SQLite's O(1) B-tree edge-seek optimization (~10 us);
+        // a single `SELECT MIN(rowid), MAX(rowid)` disables the optimization and full-scans!
+        let bounds_sql = format!(
+            "SELECT (SELECT MIN(rowid) FROM {t}), (SELECT MAX(rowid) FROM {t})",
+            t = par.table_ident
+        );
         let bounds: Result<(Option<i64>, Option<i64>), _> =
             self.conn.query_row(&bounds_sql, [], |r| Ok((r.get(0)?, r.get(1)?)));
         let Ok((Some(min_id), Some(max_id))) = bounds else {
@@ -3284,6 +3416,22 @@ impl Session {
         let span = max_id.saturating_sub(min_id);
         if span < 50_000 {
             return Ok(None);
+        }
+
+        // Fastest path: direct zero-unsafe parallel SQLite B-tree leaf scanner (bypasses VDBE
+        // bytecode completely while holding a WAL-consistent BEGIN DEFERRED snapshot).
+        if let Some(ref raw) = par.raw_int_scan {
+            self.release_read_snapshot();
+            if let Some(all_groups) = super::btree_scan::try_direct_btree_parallel_int_scan(
+                &self.conn,
+                &db_path,
+                &par.table_ident,
+                raw,
+                workers,
+            ) {
+                let emitted = emit_raw_int_groups(plan, par, raw, all_groups, client_ce, sink);
+                return Ok(Some(emitted));
+            }
         }
 
         // Reuse or lazily open `workers` read-only mmap connections for lock-free parallel scans.
@@ -3474,6 +3622,24 @@ mod parallel_gb_tests {
         eprintln!("PAR_PLAN={:?}", par.as_ref().map(|p| (&p.table_ident, &p.partial_sql, p.raw_int_scan.as_ref().map(|r| &r.scan_sql))));
         assert!(par.is_some(), "parallel plan was None for bound_sql={}", bound.sql);
         assert!(par.as_ref().unwrap().raw_int_scan.is_some(), "raw_int_scan was None");
+        // Verify direct B-tree leaf scanner itself succeeds (does not silently fall back).
+        let entry = sess.parse_cached(sql).unwrap();
+        let Stmt::Select(sel) = &entry.batches[0].statements[0] else {
+            panic!("not select");
+        };
+        let bound = bind_select(sel, &sess.conn, &sess).unwrap();
+        let par = build_parallel_group_by_plan(sel, &bound.sql, &bound.columns, true).unwrap();
+        let raw = par.raw_int_scan.as_ref().unwrap();
+        let db_path = sess.instance.parallel_read_db_path("master").unwrap();
+        let direct = super::btree_scan::try_direct_btree_parallel_int_scan(
+            &sess.conn,
+            &db_path,
+            &par.table_ident,
+            raw,
+            4,
+        );
+        assert!(direct.is_some(), "direct B-tree scan returned None and fell back!");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3574,6 +3740,24 @@ mod parallel_gb_tests {
             sink2.rows[0],
             vec![Some(60_000), Some(exp_tot_sum), Some(3), Some(60_000 * 3)]
         );
+
+        // Verify direct B-tree leaf scanner itself succeeds (does not silently fall back).
+        let entry = sess.parse_cached(sql).unwrap();
+        let Stmt::Select(sel) = &entry.batches[0].statements[0] else {
+            panic!("not select");
+        };
+        let bound = bind_select(sel, &sess.conn, &sess).unwrap();
+        let par = build_parallel_group_by_plan(sel, &bound.sql, &bound.columns, true).unwrap();
+        let raw = par.raw_int_scan.as_ref().unwrap();
+        let db_path = sess.instance.parallel_read_db_path("master").unwrap();
+        let direct = super::btree_scan::try_direct_btree_parallel_int_scan(
+            &sess.conn,
+            &db_path,
+            &par.table_ident,
+            raw,
+            4,
+        );
+        assert!(direct.is_some(), "direct B-tree scan returned None and fell back!");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

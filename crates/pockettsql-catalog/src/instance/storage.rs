@@ -346,10 +346,17 @@ impl Instance {
         if dirty.is_empty() {
             return 0;
         }
+        let StorageMode::Directory(dir) = &self.mode else {
+            return 0;
+        };
         let mut count = 0usize;
         for (name, epoch) in dirty {
-            let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(name.clone(), "sa")));
-            if let Ok(conn) = self.open_raw_db(&name, rt)
+            let path = dir.join(format!("{}.db", name.to_ascii_lowercase()));
+            if !path.exists() {
+                continue;
+            }
+            if let Ok(conn) = Connection::open(&path)
+                && conn.execute_batch("PRAGMA busy_timeout = 0;").is_ok()
                 && let Ok((busy, log_frames, checkpointed)) = conn.query_row(
                     "PRAGMA wal_checkpoint(PASSIVE);",
                     [],

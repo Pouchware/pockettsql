@@ -197,6 +197,8 @@ pub async fn start_server_with_shutdown(
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(interval);
             ticker.tick().await;
+            let mut last_epochs: std::collections::HashMap<String, u64> =
+                std::collections::HashMap::new();
             loop {
                 ticker.tick().await;
                 if cp_stop.load(Ordering::Relaxed) {
@@ -204,15 +206,23 @@ pub async fn start_server_with_shutdown(
                 }
                 let inst = Arc::clone(&cp_inst);
                 let eng = Arc::clone(&cp_eng);
-                let _ = tokio::task::spawn_blocking(move || {
-                    let count = inst.checkpoint_all_dbs();
+                let mut epochs = std::mem::take(&mut last_epochs);
+                if let Ok(updated) = tokio::task::spawn_blocking(move || {
+                    // Use non-blocking PASSIVE checkpoint while serving live traffic;
+                    // destructive `checkpoint_all_dbs()` (shutdown_all + TRUNCATE) runs
+                    // only on graceful server shutdown after active connections drain.
+                    let count = inst.passive_checkpoint_dirty_dbs(&mut epochs);
                     if count > 0 {
                         eng.metrics()
                             .wal_checkpoints
                             .fetch_add(count as u64, Ordering::Relaxed);
                     }
+                    epochs
                 })
-                .await;
+                .await
+                {
+                    last_epochs = updated;
+                }
             }
         })
     });

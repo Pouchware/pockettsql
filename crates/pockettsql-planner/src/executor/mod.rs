@@ -930,7 +930,7 @@ pub(super) fn exec_parallel_scan(
                         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
                     )
                     .map_err(|e| SqlError::internal(format!("parallel read open failed: {e}")))?;
-                    let _ = rconn.execute_batch("PRAGMA mmap_size = 268435456; PRAGMA temp_store = MEMORY;");
+                    let _ = rconn.execute_batch("PRAGMA mmap_size = 0; PRAGMA temp_store = MEMORY;");
                     let mut p = Vec::with_capacity(2 + extra_ref.len());
                     p.push(rusqlite::types::Value::Integer(lo));
                     p.push(rusqlite::types::Value::Integer(hi));

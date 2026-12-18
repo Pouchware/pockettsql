@@ -84,7 +84,7 @@ struct Cli {
     #[arg(long, default_value = "normal")]
     synchronous: String,
 
-    #[arg(long, default_value_t = -1024)]
+    #[arg(long, default_value_t = -128)]
     cache_size_kb: i64,
 
     #[arg(long, default_value_t = 1000)]

@@ -49,11 +49,7 @@ try {
   for (const variant of ["/", "/v2/", "/v3/"]) {
     await page.goto(origin + variant);
     await page.locator(".switches").getByText("UPDATE").click();
-    await page
-      .locator(".scenarios")
-      .getByRole("button", { name: "16", exact: true })
-      .click();
-    assert.match(await page.locator(".numbers").innerText(), /6,443 QPS/);
+    assert.match(await page.locator(".numbers").innerText(), /13,686 QPS/);
     await page.locator(".tabs button").nth(1).click();
     assert.match(
       await page.locator(".sample:visible").innerText(),
@@ -100,11 +96,8 @@ try {
   await page.locator('.mobile a[href="/docs/benchmarks/"]').click();
   await page.waitForURL("**/docs/benchmarks/");
   await page.locator(".switches").getByText("UPDATE").click();
-  await page
-    .locator(".scenarios")
-    .getByRole("button", { name: "64", exact: true })
-    .press("ArrowLeft");
-  assert.match(await page.locator(".numbers").innerText(), /6,443 QPS/);
+  await page.locator(".switches").getByText("UPDATE").press("ArrowLeft");
+  assert.match(await page.locator(".numbers").innerText(), /64,164 QPS/);
   const data = await page
     .locator("article table")
     .first()
@@ -114,33 +107,23 @@ try {
     );
   for (const path of ["/", "/docs/benchmarks/"]) {
     await page.goto(origin + path);
-    const seen = new Set();
-    for (const op of await page.locator(".switches button").all()) {
-      await op.click();
-      for (const btn of await page.locator(".scenarios button:visible").all()) {
-        await btn.click();
-        const key =
-          (await op.textContent()) + " · " + (await btn.textContent());
-        const row = data.find(
-          ([name]) =>
-            name.replace(/ clients?/, "").replace(", ", " · ") === key,
-        );
-        seen.add(key);
-        const displayed = await page
-          .locator(".numbers strong")
-          .allTextContents();
-        assert.deepEqual(
-          displayed,
-          row.slice(-displayed.length).map((n) => n + " QPS"),
-        );
-        assert(
-          await page
-            .locator(".perf")
-            .evaluate((el) => el.scrollWidth <= el.clientWidth),
-        );
-      }
+    assert.equal(data.length, 6);
+    for (const [name, context, a, b, unit] of data) {
+      await page.locator(".switches").getByText(name, { exact: true }).click();
+      assert.deepEqual(
+        await page.locator(".numbers strong").allTextContents(),
+        [a + " " + unit, b + " " + unit],
+      );
+      assert.equal(
+        await page.locator(".conditions span").first().textContent(),
+        context,
+      );
+      assert(
+        await page
+          .locator(".perf")
+          .evaluate((el) => el.scrollWidth <= el.clientWidth),
+      );
     }
-    assert.equal(seen.size, data.length);
   }
   assert.deepEqual(errors, []);
   console.log(

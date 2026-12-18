@@ -81,7 +81,7 @@ Measured head-to-head on **Linux x86_64** (GCP `n2-standard-8`, 8 vCPU Intel Xeo
 | --- | ---: | ---: | ---: |
 | **Artifact size** | **24.0 MiB** native binary | **2.2 GB** Docker image | **92x smaller** |
 | **Cold start to first `SELECT 1`** | **116.2 ms** | **4,151.7 ms** (4.2 s) | **36x faster** |
-| **Idle memory** | **46.9 MiB** RSS | **846.6 MiB** container RAM | **18x less RAM** |
+| **Idle / 64-conn 1M-row heap RAM** | **41.3 MiB** idle / **85.1 MiB** `RssAnon` | **846.6 MiB** / **4.75 GiB** container RAM | **18–57x less RAM** |
 | **1M-row + secondary index seed** | **21.64 s** | **85.90 s** | **4.0x faster** |
 | **64-conn 80/20 Mixed OLTP** *(~5.8M ops)* | **32,939 QPS** (p99 `5.99 ms`, p99.9 `12.02 ms`) | **29,356 QPS** (p99 `8.58 ms`, p99.9 `22.83 ms`) | **1.12x QPS, 1.9x lower p99.9** |
 | **64-conn Point `SELECT`** *(~26.3M ops)* | **146,584 QPS** (p50 `203 µs`, p99.9 `5.08 ms`) | **36,750 QPS** (p50 `1.68 ms`, p99.9 `6.17 ms`) | **4.0x QPS, 8.3x lower p50** |

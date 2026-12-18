@@ -184,12 +184,35 @@ func main() {
 		log.Fatalf("commit seed tx: %v", err)
 	}
 
-	// Warmup (200 point selects)
+	// Warmup (200 point selects + pre-open all 64 pooled connections for steady-state measurements)
 	for i := 1; i <= 200; i++ {
 		var id, val int
 		var name string
 		if err := db.QueryRowContext(ctx, "SELECT id, name, val FROM dbo.bench_items WHERE id = @p1", (i%1000)+1).Scan(&id, &name, &val); err != nil {
 			log.Fatalf("warmup: %v", err)
+		}
+	}
+	{
+		var wg sync.WaitGroup
+		conns := make([]*sql.Conn, 64)
+		for i := 0; i < 64; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				c, err := db.Conn(ctx)
+				if err != nil {
+					log.Fatalf("prewarm conn %d: %v", idx, err)
+				}
+				var one int
+				if err := c.QueryRowContext(ctx, "SELECT 1").Scan(&one); err != nil {
+					log.Fatalf("prewarm ping %d: %v", idx, err)
+				}
+				conns[idx] = c
+			}(i)
+		}
+		wg.Wait()
+		for _, c := range conns {
+			_ = c.Close()
 		}
 	}
 

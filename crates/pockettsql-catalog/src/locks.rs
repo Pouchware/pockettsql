@@ -342,6 +342,11 @@ impl LockManager {
 pub struct SnapshotManager {
     commit_seq: AtomicU64,
     any_snapshot_enabled: AtomicBool,
+    /// Set to `true` only once a session actually starts a snapshot/RCSI transaction via
+    /// `begin_snapshot`. While `false`, autocommit `UPDATE`/`DELETE` statements can safely use
+    /// the batched `WriteCoordinator` (Natural Group Commit) without bypassing it on `master`/
+    /// `msdb` (which default to `ALLOW_SNAPSHOT_ISOLATION = ON`).
+    snapshot_tx_used: AtomicBool,
     db_commit_versions: Mutex<HashMap<String, u64>>,
     row_versions: Mutex<HashMap<(String, i64, String), u64>>,
     db_flags: Mutex<HashMap<String, (bool, bool)>>,
@@ -358,10 +363,17 @@ impl SnapshotManager {
         Self {
             commit_seq: AtomicU64::new(1),
             any_snapshot_enabled: AtomicBool::new(false),
+            snapshot_tx_used: AtomicBool::new(false),
             db_commit_versions: Mutex::new(HashMap::new()),
             row_versions: Mutex::new(HashMap::new()),
             db_flags: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Returns `true` if any session has started a snapshot/RCSI transaction in this instance.
+    #[inline]
+    pub fn has_snapshot_activity(&self) -> bool {
+        self.snapshot_tx_used.load(Ordering::Relaxed)
     }
 
     pub fn set_db_flags(&self, db: &str, allow_snapshot: Option<bool>, rcsi: Option<bool>) {
@@ -396,6 +408,7 @@ impl SnapshotManager {
 
     pub fn begin_snapshot(&self, db: &str) -> u64 {
         self.any_snapshot_enabled.store(true, Ordering::Release);
+        self.snapshot_tx_used.store(true, Ordering::Release);
         let key = db.to_ascii_lowercase();
         *self
             .db_commit_versions

@@ -183,6 +183,53 @@ async fn group_commit_and_filegroup_sharding_e2e() {
     let ops_count: u64 = ops_line.split_whitespace().nth(1).unwrap().parse().unwrap();
     assert!(ops_count >= 40, "expected >=40 group commit ops, got {ops_count}");
 
+    // Regression: autocommit UPDATEs on `master` (where ALLOW_SNAPSHOT_ISOLATION defaults ON,
+    // but no snapshot transaction has been started) must still use WriteCoordinator group commit.
+    let mut admin2 = tds_connect_plain(addr, "master").await;
+    let setup_upd = exec_sql(
+        &mut admin2,
+        "USE master;
+         CREATE TABLE dbo.MasterGcUpd (Id INT PRIMARY KEY, Val INT NOT NULL);
+         INSERT INTO dbo.MasterGcUpd VALUES (1, 0), (2, 0), (3, 0), (4, 0);",
+    )
+    .await;
+    assert!(extract_errors(&setup_upd).is_empty(), "{:?}", extract_errors(&setup_upd));
+    // Keep `admin2` open during the worker loop so `active_connections > 1` remains true
+    // even as the final worker finishes its last UPDATE.
+
+    let mut upd_tasks = Vec::new();
+    for worker in 1..=4 {
+        upd_tasks.push(tokio::spawn(async move {
+            let mut c = tds_connect_plain(addr, "master").await;
+            for iter in 1..=10 {
+                let res = exec_sql(
+                    &mut c,
+                    &format!("UPDATE dbo.MasterGcUpd SET Val = {iter} WHERE Id = {worker};"),
+                )
+                .await;
+                assert!(extract_errors(&res).is_empty(), "{:?}", extract_errors(&res));
+            }
+        }));
+    }
+    for t in upd_tasks {
+        t.await.unwrap();
+    }
+
+    let metrics_after = http_get(health_addr, "/metrics").await;
+    let ops_after: u64 = metrics_after
+        .lines()
+        .find(|l| l.starts_with("pockettsql_group_commit_ops_total "))
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        ops_after >= ops_count + 40,
+        "expected master UPDATEs to use WriteCoordinator (+40 ops), before={ops_count}, after={ops_after}"
+    );
+
     let _ = shutdown_tx.send(true);
     let _ = handle.await;
     let _ = std::fs::remove_dir_all(&dir);

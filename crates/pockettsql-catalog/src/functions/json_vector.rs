@@ -2473,7 +2473,7 @@ fn base64_decode_str(input: &str) -> Option<Vec<u8>> {
         return None;
     }
     let mut out = Vec::with_capacity((vals.len() / 4) * 3);
-    for chunk in vals.chunks_exact(4) {
+    for chunk in vals.as_chunks::<4>().0 {
         if chunk[0] == 0xFF || chunk[1] == 0xFF {
             return None;
         }

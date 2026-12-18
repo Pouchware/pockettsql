@@ -185,6 +185,14 @@ try {
   await press("g", 0);
   await page.keyboard.press("i");
   assert(await page.locator("dialog input:focus").count());
+  await page.fill("dialog input", "sql");
+  await press("Escape", 0);
+  assert.equal(await page.inputValue("dialog input"), "sql");
+  await press("j", 1);
+  await page.keyboard.press("Escape");
+  await page.waitForSelector("dialog", { state: "hidden" });
+  await page.keyboard.press("/");
+  await page.fill("dialog input", "zzz-no-match");
   await page.keyboard.press("Escape");
   await page.waitForSelector("dialog", { state: "hidden" });
   await page.locator("summary").click();

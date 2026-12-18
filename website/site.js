@@ -101,6 +101,14 @@ document.addEventListener("keydown", async (e) => {
     return;
   }
   if (!dialog.open) return;
+  if (plain && key === "Escape") {
+    e.preventDefault();
+    if (e.repeat) return;
+    const first = results.querySelector("a");
+    if (e.target === input && first) first.focus();
+    else dialog.close();
+    return;
+  }
   const onResult = e.target.matches("#results a");
   const previousG = lastG;
   lastG = null;

@@ -288,6 +288,11 @@ pub struct Session {
     ddl_trigger_rolled_back: bool,
     outer_tx_name: Option<String>,
     pub(crate) app_role_cookie: Option<(String, Vec<u8>)>,
+    /// True when the session holds only default resettable state (no SET option changes,
+    /// temp tables, cursors, variables, locks, transactions, or DB switches since creation
+    /// or the last `reset_connection`). Compiled OLTP fast-path queries preserve this flag,
+    /// making pooled-connection `TDS_STATUS_RESETCONNECTION` O(1) with zero locks/allocs.
+    reset_clean: bool,
 }
 
 pub(super) type TableVarSnapshot = (String, String, Vec<String>, Vec<Vec<rusqlite::types::Value>>);
@@ -763,6 +768,7 @@ impl Session {
             ddl_trigger_rolled_back: false,
             outer_tx_name: None,
             app_role_cookie: None,
+            reset_clean: true,
         };
         sess.attach_scalar_udf_hook();
         sess.sync_runtime_set_options();

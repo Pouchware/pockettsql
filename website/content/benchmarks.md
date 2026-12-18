@@ -30,7 +30,7 @@ SQL Server had a slightly lower median write latency. PocketTSQL had a lower p99
 
 ## Footprint and setup
 
-The Linux server binary was 24 MiB. At idle PocketTSQL used 45.4 MiB of resident memory (VmRSS), including 29.9 MiB of anonymous memory. SQL Server reported 845.9 MiB of container memory. These measurements cover different scopes. Loading one million rows and building the index took 20.00 seconds on PocketTSQL and 83.16 seconds on SQL Server.
+The Linux server binary was 24 MiB. At idle PocketTSQL used 27.2 MiB of resident memory (VmRSS), including 13.0 MiB of anonymous heap (RssAnon) across 4 threads (72.0 MiB RssAnon under 1M-row 64-connection load; 202.8 MiB immediately after 3 minutes of 100% write saturation). SQL Server reported 845.9 MiB of idle container memory and 4.77 GiB under load. These measurements cover different scopes. Loading one million rows and building the index took 20.00 seconds on PocketTSQL and 83.16 seconds on SQL Server.
 
 ## Methodology
 

@@ -250,7 +250,7 @@ const stats = [
   ["package", "24", "MiB", "Server binary"],
   ["timer", "104", "ms", "Cold start"],
   ["zap", "148k", "QPS", "Point reads"],
-  ["memory-stick", "45.4", "MiB", "Idle RSS"],
+  ["memory-stick", "27.2", "MiB", "Idle RSS"],
 ];
 const examples = [
   ["Start server", "bash", readme.match(/MSSQL_SA_PASSWORD=.*\\\n.*/)[0]],

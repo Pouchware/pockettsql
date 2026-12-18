@@ -81,7 +81,7 @@ Measured head-to-head on the **same Linux x86_64 VM** (GCP `n2-standard-8`, 8 vC
 | --- | ---: | ---: | ---: |
 | **Artifact size** | **24.0 MiB** native binary | **2.2 GB** Docker image | **92x smaller** |
 | **Cold start to first `SELECT 1`** | **104 ms** | **4,402 ms** (4.4 s) | **42x faster** |
-| **Idle / post-1M-64-conn heap RAM** | **29.9 MiB** idle / **202.8 MiB** `RssAnon` | **845.9 MiB** / **4.77 GiB** container RAM | **24–28x less RAM** |
+| **Idle / post-1M-64-conn heap RAM** | **13.0 MiB** idle (`27.2 MiB` `VmRSS`) / **72–203 MiB** `RssAnon` | **845.9 MiB** / **4.77 GiB** container RAM | **24–65x less RAM** |
 | **1M-row + secondary index seed** | **20.00 s** | **83.16 s** | **4.2x faster** |
 | **64-conn 80/20 Mixed OLTP** *(~11.6M ops)* | **64,164 QPS** (p50 `226 µs`, p99 `4.99 ms`, p99.9 `6.22 ms`) | **30,570 QPS** (p50 `1.44 ms`, p99 `8.05 ms`, p99.9 `20.25 ms`) | **2.1x QPS, 3.3x lower p99.9** |
 | **64-conn Point `SELECT`** *(~26.6M ops)* | **148,104 QPS** (p50 `199 µs`, p99 `3.38 ms`, p99.9 `5.13 ms`) | **37,644 QPS** (p50 `1.63 ms`, p99 `3.41 ms`, p99.9 `6.40 ms`) | **3.9x QPS, 8.2x lower p50** |

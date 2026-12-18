@@ -1894,6 +1894,7 @@ impl<'a> Parser<'a> {
             TriggerScope::Database => ObjectName::single("DATABASE"),
             TriggerScope::AllServer => ObjectName::single("ALL SERVER"),
         };
+        self.skip_module_with_options();
         let mut is_instead_of = false;
         if self.eat_kw("AFTER") || self.eat_kw("FOR") {
             // accepted

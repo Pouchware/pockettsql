@@ -199,9 +199,21 @@ impl SqlType {
             SqlType::BigInt | SqlType::Float | SqlType::Money | SqlType::DateTime | SqlType::RowVersion => 8,
             SqlType::UniqueIdentifier => 16,
             SqlType::Date => 3,
-            SqlType::Time(_) => 5,
-            SqlType::DateTime2(_) => 8,
-            SqlType::DateTimeOffset(_) => 10,
+            SqlType::Time(s) => match (*s).min(7) {
+                0..=2 => 3,
+                3..=4 => 4,
+                _ => 5,
+            },
+            SqlType::DateTime2(s) => match (*s).min(7) {
+                0..=2 => 6,
+                3..=4 => 7,
+                _ => 8,
+            },
+            SqlType::DateTimeOffset(s) => match (*s).min(7) {
+                0..=2 => 8,
+                3..=4 => 9,
+                _ => 10,
+            },
             SqlType::Decimal { precision, .. } => {
                 if *precision <= 9 {
                     5

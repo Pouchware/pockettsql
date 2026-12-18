@@ -94,16 +94,60 @@ pub(super) fn register_json_format_udfs(
         }
     })?;
 
-    reg_det(conn, "tsql_isjson", 1, |ctx| {
+    reg_det(conn, "tsql_isjson", -1, |ctx| {
+        if ctx.is_empty() || matches!(ctx.get_raw(0), ValueRef::Null) {
+            return Ok(Value::Null);
+        }
+        let s = value_ref_to_string(ctx.get_raw(0));
+        let kind = if ctx.len() >= 2 {
+            value_ref_to_string(ctx.get_raw(1)).trim().to_ascii_uppercase()
+        } else {
+            String::new()
+        };
+        let valid = match serde_json::from_str::<serde_json::Value>(&s) {
+            Ok(v) => match kind.as_str() {
+                "VALUE" => true,
+                "ARRAY" => matches!(v, serde_json::Value::Array(_)),
+                "OBJECT" => matches!(v, serde_json::Value::Object(_)),
+                "SCALAR" => matches!(
+                    v,
+                    serde_json::Value::Null
+                        | serde_json::Value::Bool(_)
+                        | serde_json::Value::Number(_)
+                        | serde_json::Value::String(_)
+                ),
+                _ => matches!(v, serde_json::Value::Object(_) | serde_json::Value::Array(_)),
+            },
+            Err(_) => false,
+        };
+        Ok(Value::Integer(if valid { 1 } else { 0 }))
+    })?;
+
+    reg_det(conn, "tsql_base64_encode", -1, |ctx| {
+        if ctx.is_empty() || matches!(ctx.get_raw(0), ValueRef::Null) {
+            return Ok(Value::Null);
+        }
+        let bytes: Vec<u8> = match ctx.get_raw(0) {
+            ValueRef::Blob(b) => b.to_vec(),
+            ValueRef::Text(t) => t.to_vec(),
+            other => value_ref_to_string(other).into_bytes(),
+        };
+        let url_safe = ctx.len() >= 2 && matches!(ctx.get_raw(1), ValueRef::Integer(n) if n != 0);
+        let encoded = base64_encode_bytes(&bytes, url_safe);
+        Ok(Value::Text(encoded))
+    })?;
+
+    reg_det(conn, "tsql_base64_decode", 1, |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) {
             return Ok(Value::Null);
         }
         let s = value_ref_to_string(ctx.get_raw(0));
-        let valid = matches!(
-            serde_json::from_str::<serde_json::Value>(&s),
-            Ok(serde_json::Value::Object(_) | serde_json::Value::Array(_))
-        );
-        Ok(Value::Integer(if valid { 1 } else { 0 }))
+        match base64_decode_str(&s) {
+            Some(bytes) => Ok(Value::Blob(bytes)),
+            None => Err(rusqlite::Error::UserFunctionError(
+                "TSQL_ERR_9803_16_1:Invalid data for type \"Base64\".".into(),
+            )),
+        }
     })?;
 
     reg_det(conn, "tsql_format", -1, |ctx| {
@@ -2377,5 +2421,73 @@ pub(super) fn format_rows_as_json_udf(spec_json: &str, rows_json: &str) -> Resul
         return Ok(Value::Text(row_strs.join(",")));
     }
     Ok(Value::Text(format!("[{}]", row_strs.join(","))))
+}
+
+fn base64_encode_bytes(input: &[u8], url_safe: bool) -> String {
+    const STD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let tbl = if url_safe { URL } else { STD };
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(tbl[((n >> 18) & 63) as usize] as char);
+        out.push(tbl[((n >> 12) & 63) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(tbl[((n >> 6) & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(tbl[(n & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn base64_decode_str(input: &str) -> Option<Vec<u8>> {
+    let mut vals = Vec::with_capacity(input.len());
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            vals.push(0xFFu8);
+            continue;
+        }
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return None,
+        };
+        vals.push(v);
+    }
+    if !vals.len().is_multiple_of(4) {
+        return None;
+    }
+    let mut out = Vec::with_capacity((vals.len() / 4) * 3);
+    for chunk in vals.chunks_exact(4) {
+        if chunk[0] == 0xFF || chunk[1] == 0xFF {
+            return None;
+        }
+        let n0 = (chunk[0] as u32) << 18 | (chunk[1] as u32) << 12;
+        out.push((n0 >> 16) as u8);
+        if chunk[2] != 0xFF {
+            let n1 = n0 | ((chunk[2] as u32) << 6);
+            out.push(((n1 >> 8) & 0xFF) as u8);
+            if chunk[3] != 0xFF {
+                let n2 = n1 | (chunk[3] as u32);
+                out.push((n2 & 0xFF) as u8);
+            }
+        }
+    }
+    Some(out)
 }
 

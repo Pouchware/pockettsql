@@ -474,8 +474,8 @@ pub async fn handle_connection_with_limits(
 
         let req = parse_login7(&login_payload)?;
         let client_ce = req.column_encryption;
-        // Negotiate max packet size to 4096 so multi-packet TDS responses fit cleanly within TLS records.
-        max_packet_size = req.packet_size.clamp(512, 4096);
+        // Negotiate max packet size per MS-TDS (512..=32767).
+        max_packet_size = req.packet_size.clamp(512, 32767);
         let db_req = if req.database.is_empty() {
             "master"
         } else {

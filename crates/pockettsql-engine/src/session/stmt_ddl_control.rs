@@ -690,6 +690,17 @@ impl Session {
             }
             Stmt::CreatePartitionFunction { .. } | Stmt::DropPartitionFunction { .. } | Stmt::CreatePartitionScheme { .. } | Stmt::DropPartitionScheme { .. } | Stmt::AlterPartitionFunction { .. } | Stmt::AlterPartitionScheme { .. } => self.exec_partition_stmt(stmt),
             Stmt::TruncateTable { name } => {
+                if name.parts.len() == 1 && name.table_name().starts_with('@') {
+                    return Err(SqlError::new(
+                        4701,
+                        16,
+                        1,
+                        format!(
+                            "Cannot find the object \"{}\" because it does not exist or you do not have permissions.",
+                            name.display()
+                        ),
+                    ));
+                }
                 let tm = self.resolve_user_table(name)?;
                 let fk_ref: Option<i64> = self
                     .conn
@@ -910,13 +921,20 @@ impl Session {
                 }
             }
             Stmt::BeginTran { name } => {
+                let resolved = match name {
+                    Some(n) => Some(self.resolve_tran_name(n)?),
+                    None => None,
+                };
                 if self.trancount == 0 {
-                    self.outer_tx_name = name.clone();
+                    self.outer_tx_name = resolved;
                 }
                 self.begin_tx()?;
                 Ok(FlowSignal::None)
             }
-            Stmt::CommitTran { .. } => {
+            Stmt::CommitTran { name } => {
+                if let Some(n) = name {
+                    let _ = self.resolve_tran_name(n)?;
+                }
                 self.commit_tx()?;
                 Ok(FlowSignal::None)
             }
@@ -930,11 +948,16 @@ impl Session {
                         "The transaction ended in the trigger. The batch has been aborted.",
                     ));
                 }
-                self.rollback_tx(name.as_deref())?;
+                let resolved = match name {
+                    Some(n) => Some(self.resolve_tran_name(n)?),
+                    None => None,
+                };
+                self.rollback_tx(resolved.as_deref())?;
                 Ok(FlowSignal::None)
             }
             Stmt::SaveTran { name } => {
-                self.save_tx(name)?;
+                let resolved = self.resolve_tran_name(name)?;
+                self.save_tx(&resolved)?;
                 Ok(FlowSignal::None)
             }
             Stmt::Exec(exec_stmt) => {
@@ -1067,6 +1090,27 @@ impl Session {
 
             _ => unreachable!("handled in exec_stmt_inner"),
         }
+    }
+
+    fn resolve_tran_name(&self, raw: &str) -> Result<String, SqlError> {
+        if let Some(var_name) = raw.strip_prefix('@') {
+            let key = var_name.to_ascii_lowercase();
+            let Some((_, val)) = self.vars.get(&key) else {
+                return Err(SqlError::undeclared_variable(raw));
+            };
+            let s = val.to_display_string();
+            return Ok(s.trim().chars().take(32).collect());
+        }
+        if raw.chars().count() > 32 {
+            let prefix: String = raw.chars().take(32).collect();
+            return Err(SqlError::new(
+                103,
+                15,
+                4,
+                format!("The identifier that starts with '{prefix}' is too long. Maximum length is 32."),
+            ));
+        }
+        Ok(raw.to_string())
     }
 
     pub(super) fn run_bound_query(&mut self, bound: &pockettsql_binder::BoundQuery) -> Result<ResultSet, SqlError> {

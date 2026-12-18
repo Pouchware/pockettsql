@@ -46,11 +46,16 @@ pub enum TokenKind {
     Le,
     Gt,
     Ge,
+    BangLt,
+    BangGt,
     PlusEq,
     MinusEq,
     StarEq,
     SlashEq,
     PercentEq,
+    AmpEq,
+    PipeEq,
+    CaretEq,
     Amp,
     Pipe,
     PipePipe,
@@ -120,6 +125,10 @@ enum RawToken {
     NeqAngle,
     #[token("!=")]
     NeqBang,
+    #[token("!<")]
+    BangLt,
+    #[token("!>")]
+    BangGt,
     #[token("<=")]
     Le,
     #[token(">=")]
@@ -134,6 +143,12 @@ enum RawToken {
     SlashEq,
     #[token("%=")]
     PercentEq,
+    #[token("&=")]
+    AmpEq,
+    #[token("|=")]
+    PipeEq,
+    #[token("^=")]
+    CaretEq,
     #[token("(")]
     LParen,
     #[token(")")]
@@ -327,11 +342,16 @@ pub fn tokenize_with_options(input: &str, quoted_identifier: bool) -> Result<Vec
                 RawToken::NeqAngle | RawToken::NeqBang => TokenKind::Neq,
                 RawToken::Le => TokenKind::Le,
                 RawToken::Ge => TokenKind::Ge,
+                RawToken::BangLt => TokenKind::BangLt,
+                RawToken::BangGt => TokenKind::BangGt,
                 RawToken::PlusEq => TokenKind::PlusEq,
                 RawToken::MinusEq => TokenKind::MinusEq,
                 RawToken::StarEq => TokenKind::StarEq,
                 RawToken::SlashEq => TokenKind::SlashEq,
                 RawToken::PercentEq => TokenKind::PercentEq,
+                RawToken::AmpEq => TokenKind::AmpEq,
+                RawToken::PipeEq => TokenKind::PipeEq,
+                RawToken::CaretEq => TokenKind::CaretEq,
                 RawToken::LParen => TokenKind::LParen,
                 RawToken::RParen => TokenKind::RParen,
                 RawToken::Comma => TokenKind::Comma,

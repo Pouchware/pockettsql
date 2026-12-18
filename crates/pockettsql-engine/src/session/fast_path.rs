@@ -1566,8 +1566,7 @@ unsafe fn read_fast_cell_direct<'a>(
                 Ok(FastCellRef::Str(""))
             } else {
                 let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
-                // SAFETY: SQLite's UTF-8 database encoding stores valid UTF-8 for SQLITE_TEXT.
-                Ok(FastCellRef::Str(unsafe { std::str::from_utf8_unchecked(slice) }))
+                Ok(FastCellRef::Str(std::str::from_utf8(slice).unwrap_or("")))
             }
         }
         FastColKind::Bit if col_ty == ffi::SQLITE_INTEGER => {

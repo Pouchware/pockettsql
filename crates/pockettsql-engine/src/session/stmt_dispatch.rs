@@ -68,13 +68,24 @@ impl Session {
                 Err(e) => {
                     self.last_error = e.number;
                     self.metrics.record_error(e.number);
+                    let is_dml = matches!(
+                        cur_stmt,
+                        Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Merge(_)
+                    );
+                    let is_raiserror = matches!(cur_stmt, Stmt::RaisError { .. });
                     if self.try_depth == 0
-                        && !self.xact_abort
-                        && is_statement_terminating_error(e.number)
+                        && (!self.xact_abort || ignore_xact_abort_error(e.number))
+                        && (is_raiserror || is_statement_terminating_error(e.number, is_dml))
                     {
                         outputs.push(ExecOutput::Error(e));
                         pc += 1;
                         continue;
+                    }
+                    if self.try_depth == 0
+                        && self.trancount > 0
+                        && is_batch_txn_aborting_error(e.number, is_dml)
+                    {
+                        let _ = self.rollback_tx(None);
                     }
                     return Err(e);
                 }

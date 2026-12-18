@@ -611,6 +611,14 @@ impl<'a> Parser<'a> {
                 args.push(self.parse_expr()?);
             }
             self.expect_tok(&TokenKind::RParen)?;
+            if self.eat_kw("WITH") {
+                loop {
+                    let _opt = self.parse_identifier()?;
+                    if !self.eat_tok(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+            }
             return Ok(Stmt::RaisError {
                 message,
                 severity,
@@ -618,9 +626,48 @@ impl<'a> Parser<'a> {
                 args,
             });
         }
+        if self.eat_kw("RECONFIGURE") {
+            if self.eat_kw("WITH") {
+                let _ = self.eat_kw("OVERRIDE");
+            }
+            return Ok(Stmt::NoOp);
+        }
+        if self.eat_kw("KILL") {
+            let _ = self.parse_expr()?;
+            if self.eat_kw("WITH") {
+                let _ = self.eat_kw("STATUSONLY");
+            }
+            return Ok(Stmt::NoOp);
+        }
+        if self.eat_kw("SETUSER") {
+            if let Some(Token {
+                kind: TokenKind::StringLit { value, .. },
+                ..
+            }) = self.peek().cloned()
+            {
+                self.advance();
+                if self.eat_kw("WITH") {
+                    let _ = self.eat_kw("NORESET");
+                }
+                return Ok(Stmt::ExecuteAsUser(value));
+            }
+            return Ok(Stmt::Revert);
+        }
         if self.eat_kw("TRUNCATE") {
             self.expect_kw("TABLE")?;
             let name = self.parse_object_name()?;
+            if self.eat_kw("WITH") && self.eat_tok(&TokenKind::LParen) {
+                let mut depth = 1usize;
+                while depth > 0 && self.peek().is_some() {
+                    if self.eat_tok(&TokenKind::LParen) {
+                        depth += 1;
+                    } else if self.eat_tok(&TokenKind::RParen) {
+                        depth -= 1;
+                    } else {
+                        self.advance();
+                    }
+                }
+            }
             return Ok(Stmt::TruncateTable { name });
         }
         if (self.check_kw("ENABLE") || self.check_kw("DISABLE")) && self.check_kw_at(1, "TRIGGER") {

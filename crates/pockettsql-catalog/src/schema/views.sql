@@ -7,13 +7,40 @@ CREATE VIEW __view_sys_tables AS
 SELECT
     t.name AS name,
     t.object_id AS object_id,
+    CAST(NULL AS INTEGER) AS principal_id,
     t.schema_id AS schema_id,
     0 AS parent_object_id,
     ('U' COLLATE SQL_Latin1_General_CP1_CI_AS) AS type,
     'USER_TABLE' AS type_desc,
     t.create_date AS create_date,
     t.modify_date AS modify_date,
-    0 AS is_ms_shipped
+    0 AS is_ms_shipped,
+    0 AS is_published,
+    0 AS is_schema_published,
+    0 AS lob_data_space_id,
+    CAST(NULL AS INTEGER) AS filestream_data_space_id,
+    COALESCE((SELECT MAX(c.column_id) FROM __sys_columns c WHERE c.object_id = t.object_id), 0) AS max_column_id_used,
+    0 AS lock_on_bulk_load,
+    1 AS uses_ansi_nulls,
+    0 AS is_replicated,
+    0 AS has_replication_filter,
+    0 AS is_merge_published,
+    0 AS is_sync_tran_subscribed,
+    0 AS has_unchecked_assembly_data,
+    0 AS text_in_row_limit,
+    0 AS large_value_types_out_of_row,
+    0 AS is_tracked_by_cdc,
+    0 AS lock_escalation,
+    'TABLE' AS lock_escalation_desc,
+    0 AS is_filetable,
+    0 AS durability,
+    'SCHEMA_AND_DATA' AS durability_desc,
+    0 AS is_memory_optimized,
+    0 AS temporal_type,
+    'NON_TEMPORAL_TABLE' AS temporal_type_desc,
+    CAST(NULL AS INTEGER) AS history_table_id,
+    0 AS is_remote_data_archive_enabled,
+    0 AS is_external
 FROM __sys_tables t
 WHERE t.is_user_table = 1;
 
@@ -22,18 +49,22 @@ CREATE VIEW __view_sys_objects AS
 SELECT
     t.name AS name,
     t.object_id AS object_id,
+    CAST(NULL AS INTEGER) AS principal_id,
     t.schema_id AS schema_id,
     0 AS parent_object_id,
     ('U' COLLATE SQL_Latin1_General_CP1_CI_AS) AS type,
     'USER_TABLE' AS type_desc,
     t.create_date AS create_date,
     t.modify_date AS modify_date,
-    0 AS is_ms_shipped
+    0 AS is_ms_shipped,
+    0 AS is_published,
+    0 AS is_schema_published
 FROM __sys_tables t
 UNION ALL
 SELECT
     m.name AS name,
     m.object_id AS object_id,
+    CAST(NULL AS INTEGER) AS principal_id,
     m.schema_id AS schema_id,
     COALESCE(tr.parent_object_id, 0) AS parent_object_id,
     (CASE m.object_type
@@ -54,46 +85,57 @@ SELECT
     END AS type_desc,
     m.create_date AS create_date,
     m.modify_date AS modify_date,
-    0 AS is_ms_shipped
+    0 AS is_ms_shipped,
+    0 AS is_published,
+    0 AS is_schema_published
 FROM __sys_modules m
 LEFT JOIN __sys_triggers tr ON tr.object_id = m.object_id
 UNION ALL
 SELECT
     cc.name AS name,
     cc.object_id AS object_id,
+    CAST(NULL AS INTEGER) AS principal_id,
     t.schema_id AS schema_id,
     cc.parent_object_id AS parent_object_id,
     ('C' COLLATE SQL_Latin1_General_CP1_CI_AS) AS type,
     'CHECK_CONSTRAINT' AS type_desc,
     t.create_date AS create_date,
     t.modify_date AS modify_date,
-    0 AS is_ms_shipped
+    0 AS is_ms_shipped,
+    0 AS is_published,
+    0 AS is_schema_published
 FROM __sys_check_constraints cc
 JOIN __sys_tables t ON t.object_id = cc.parent_object_id
 UNION ALL
 SELECT
     f.name AS name,
     f.object_id AS object_id,
+    CAST(NULL AS INTEGER) AS principal_id,
     t.schema_id AS schema_id,
     f.parent_object_id AS parent_object_id,
     ('F' COLLATE SQL_Latin1_General_CP1_CI_AS) AS type,
     'FOREIGN_KEY_CONSTRAINT' AS type_desc,
     t.create_date AS create_date,
     t.modify_date AS modify_date,
-    0 AS is_ms_shipped
+    0 AS is_ms_shipped,
+    0 AS is_published,
+    0 AS is_schema_published
 FROM __sys_fks f
 JOIN __sys_tables t ON t.object_id = f.parent_object_id
 UNION ALL
 SELECT
     i.name AS name,
     (1500000 + i.object_id * 100 + i.index_id) AS object_id,
+    CAST(NULL AS INTEGER) AS principal_id,
     t.schema_id AS schema_id,
     i.object_id AS parent_object_id,
     ((CASE WHEN i.is_primary_key = 1 THEN 'PK' ELSE 'UQ' END) COLLATE SQL_Latin1_General_CP1_CI_AS) AS type,
     CASE WHEN i.is_primary_key = 1 THEN 'PRIMARY_KEY_CONSTRAINT' ELSE 'UNIQUE_CONSTRAINT' END AS type_desc,
     t.create_date AS create_date,
     t.modify_date AS modify_date,
-    0 AS is_ms_shipped
+    0 AS is_ms_shipped,
+    0 AS is_published,
+    0 AS is_schema_published
 FROM __sys_indexes i
 JOIN __sys_tables t ON t.object_id = i.object_id
 WHERE i.is_primary_key = 1 OR i.is_unique = 1
@@ -101,13 +143,16 @@ UNION ALL
 SELECT
     ('DF_' || t.name || '_' || c.name) AS name,
     (2000000 + c.object_id * 1000 + c.column_id) AS object_id,
+    CAST(NULL AS INTEGER) AS principal_id,
     t.schema_id AS schema_id,
     c.object_id AS parent_object_id,
     ('D' COLLATE SQL_Latin1_General_CP1_CI_AS) AS type,
     'DEFAULT_CONSTRAINT' AS type_desc,
     t.create_date AS create_date,
     t.modify_date AS modify_date,
-    0 AS is_ms_shipped
+    0 AS is_ms_shipped,
+    0 AS is_published,
+    0 AS is_schema_published
 FROM __sys_columns c
 JOIN __sys_tables t ON t.object_id = c.object_id
 WHERE c.default_expr IS NOT NULL
@@ -115,37 +160,46 @@ UNION ALL
 SELECT
     s.name AS name,
     s.object_id AS object_id,
+    CAST(NULL AS INTEGER) AS principal_id,
     s.schema_id AS schema_id,
     0 AS parent_object_id,
     ('SO' COLLATE SQL_Latin1_General_CP1_CI_AS) AS type,
     'SEQUENCE_OBJECT' AS type_desc,
     '' AS create_date,
     '' AS modify_date,
-    0 AS is_ms_shipped
+    0 AS is_ms_shipped,
+    0 AS is_published,
+    0 AS is_schema_published
 FROM __sys_sequences s
 UNION ALL
 SELECT
     sy.name AS name,
     sy.object_id AS object_id,
+    CAST(NULL AS INTEGER) AS principal_id,
     sy.schema_id AS schema_id,
     0 AS parent_object_id,
     ('SN' COLLATE SQL_Latin1_General_CP1_CI_AS) AS type,
     'SYNONYM' AS type_desc,
     sy.create_date AS create_date,
     sy.modify_date AS modify_date,
-    0 AS is_ms_shipped
+    0 AS is_ms_shipped,
+    0 AS is_published,
+    0 AS is_schema_published
 FROM __sys_synonyms sy
 UNION ALL
 SELECT
     sq.name AS name,
     sq.object_id AS object_id,
+    CAST(NULL AS INTEGER) AS principal_id,
     sq.schema_id AS schema_id,
     0 AS parent_object_id,
     ('SQ' COLLATE SQL_Latin1_General_CP1_CI_AS) AS type,
     'SERVICE_QUEUE' AS type_desc,
     '' AS create_date,
     '' AS modify_date,
-    0 AS is_ms_shipped
+    0 AS is_ms_shipped,
+    0 AS is_published,
+    0 AS is_schema_published
 FROM __sys_service_queues sq;
 
 DROP VIEW IF EXISTS __view_sys_columns;
@@ -161,13 +215,32 @@ SELECT
     c.scale AS scale,
     c.collation_name AS collation_name,
     c.is_nullable AS is_nullable,
+    1 AS is_ansi_padded,
+    0 AS is_rowguidcol,
     c.is_identity AS is_identity,
     c.is_computed AS is_computed,
+    0 AS is_filestream,
+    0 AS is_replicated,
+    0 AS is_non_sql_subscribed,
+    0 AS is_merge_published,
+    0 AS is_dts_replicated,
+    0 AS is_xml_document,
+    0 AS xml_collection_id,
     CASE WHEN c.is_computed = 0 AND c.default_expr IS NOT NULL THEN (2000000 + c.object_id * 1000 + c.column_id) ELSE 0 END AS default_object_id,
+    0 AS rule_object_id,
+    0 AS is_sparse,
+    0 AS is_column_set,
+    0 AS generated_always_type,
+    'NOT_APPLICABLE' AS generated_always_type_desc,
     c.encryption_type AS encryption_type,
     c.encryption_type_desc AS encryption_type_desc,
     c.encryption_algorithm_name AS encryption_algorithm_name,
-    c.column_encryption_key_id AS column_encryption_key_id
+    c.column_encryption_key_id AS column_encryption_key_id,
+    CAST(NULL AS TEXT) AS column_encryption_key_database_name,
+    0 AS is_hidden,
+    CASE WHEN c.masking_function IS NOT NULL THEN 1 ELSE 0 END AS is_masked,
+    CAST(NULL AS INTEGER) AS graph_type,
+    CAST(NULL AS TEXT) AS graph_type_desc
 FROM __sys_columns c;
 
 DROP VIEW IF EXISTS __view_sys_types;
@@ -203,36 +276,74 @@ CREATE VIEW __view_sys_indexes AS
 SELECT object_id, name, index_id,
        CASE WHEN is_primary_key = 1 THEN 1 ELSE 2 END AS type,
        CASE WHEN is_primary_key = 1 THEN 'CLUSTERED' ELSE 'NONCLUSTERED' END AS type_desc,
-       is_unique, is_primary_key,
+       is_unique,
+       1 AS data_space_id,
+       0 AS ignore_dup_key,
+       is_primary_key,
        CASE WHEN is_unique = 1 AND is_primary_key = 0 THEN 1 ELSE 0 END AS is_unique_constraint,
-       has_filter, filter_definition, is_disabled
+       0 AS fill_factor,
+       0 AS is_padded,
+       is_disabled,
+       0 AS is_hypothetical,
+       1 AS allow_row_locks,
+       1 AS allow_page_locks,
+       has_filter,
+       filter_definition,
+       0 AS auto_created
 FROM __sys_indexes;
 
 DROP VIEW IF EXISTS __view_sys_stats;
 CREATE VIEW __view_sys_stats AS
 SELECT object_id, name, index_id AS stats_id,
-       0 AS auto_created, 0 AS user_created, 0 AS no_recompute
+       0 AS auto_created, 0 AS user_created, 0 AS no_recompute,
+       has_filter, filter_definition,
+       0 AS is_temporary, 0 AS is_incremental, 0 AS has_persisted_sample,
+       0 AS stats_generation_method, 'NO_METHOD' AS stats_generation_method_desc
 FROM __sys_indexes
 UNION ALL
 SELECT object_id, name, stats_id,
-       0 AS auto_created, 1 AS user_created, 0 AS no_recompute
+       0 AS auto_created, 1 AS user_created, 0 AS no_recompute,
+       0 AS has_filter, CAST(NULL AS TEXT) AS filter_definition,
+       0 AS is_temporary, 0 AS is_incremental, 0 AS has_persisted_sample,
+       0 AS stats_generation_method, 'NO_METHOD' AS stats_generation_method_desc
 FROM __sys_user_stats;
 
 DROP VIEW IF EXISTS __view_sys_foreign_keys;
 CREATE VIEW __view_sys_foreign_keys AS
-SELECT name, object_id, parent_object_id, referenced_object_id,
-       delete_referential_action, update_referential_action,
-       COALESCE((SELECT t.schema_id FROM __sys_tables t WHERE t.object_id = __sys_fks.parent_object_id LIMIT 1), 1) AS schema_id,
-       is_disabled, is_not_trusted
-FROM __sys_fks;
+SELECT f.name AS name,
+       f.object_id AS object_id,
+       CAST(NULL AS INTEGER) AS principal_id,
+       COALESCE(t.schema_id, 1) AS schema_id,
+       f.parent_object_id AS parent_object_id,
+       ('F' COLLATE SQL_Latin1_General_CP1_CI_AS) AS type,
+       'FOREIGN_KEY_CONSTRAINT' AS type_desc,
+       COALESCE(t.create_date, '2026-01-01 00:00:00') AS create_date,
+       COALESCE(t.modify_date, '2026-01-01 00:00:00') AS modify_date,
+       0 AS is_ms_shipped,
+       0 AS is_published,
+       0 AS is_schema_published,
+       f.referenced_object_id AS referenced_object_id,
+       1 AS key_index_id,
+       f.is_disabled AS is_disabled,
+       0 AS is_not_for_replication,
+       f.is_not_trusted AS is_not_trusted,
+       f.delete_referential_action AS delete_referential_action,
+       CASE f.delete_referential_action WHEN 1 THEN 'CASCADE' WHEN 2 THEN 'SET_NULL' WHEN 3 THEN 'SET_DEFAULT' ELSE 'NO_ACTION' END AS delete_referential_action_desc,
+       f.update_referential_action AS update_referential_action,
+       CASE f.update_referential_action WHEN 1 THEN 'CASCADE' WHEN 2 THEN 'SET_NULL' WHEN 3 THEN 'SET_DEFAULT' ELSE 'NO_ACTION' END AS update_referential_action_desc,
+       0 AS is_system_named
+FROM __sys_fks f
+LEFT JOIN __sys_tables t ON t.object_id = f.parent_object_id;
 
 DROP VIEW IF EXISTS __view_sys_databases;
 CREATE VIEW __view_sys_databases AS
-SELECT name, database_id, create_date, 'SQL_Latin1_General_CP1_CI_AS' AS collation_name,
+SELECT name, database_id, CAST(NULL AS INTEGER) AS source_database_id,
+       create_date, 'SQL_Latin1_General_CP1_CI_AS' AS collation_name,
        compatibility_level, X'01' AS owner_sid,
        0 AS user_access, 'MULTI_USER' AS user_access_desc,
        0 AS is_read_only, 0 AS is_auto_close_on, 0 AS is_auto_shrink_on,
        0 AS state, 'ONLINE' AS state_desc,
+       0 AS is_in_standby,
        0 AS is_cleanly_shutdown, 0 AS is_supplemental_logging_enabled,
        0 AS snapshot_isolation_state, 'OFF' AS snapshot_isolation_state_desc,
        0 AS is_read_committed_snapshot_on,
@@ -1791,4 +1902,73 @@ SELECT 0 AS object_id, 0 AS index_id, 0 AS path_id, '' AS path, '' AS name,
        0 AS path_type, '' AS path_type_desc, 0 AS xml_component_id,
        '' AS xquery_type_description, 0 AS is_xquery_type_inferred,
        0 AS xquery_max_length, 0 AS is_xquery_max_length_inferred, 0 AS is_node
+WHERE 0 = 1;
+
+DROP VIEW IF EXISTS __view_sys_sp_databases_view;
+CREATE VIEW __view_sys_sp_databases_view AS
+SELECT name AS DATABASE_NAME, 1024 AS DATABASE_SIZE, CAST(NULL AS TEXT) AS REMARKS
+FROM __sys_databases_cache;
+
+DROP VIEW IF EXISTS __view_sys_sp_tables_view;
+CREATE VIEW __view_sys_sp_tables_view AS
+SELECT tsql_db_name() AS TABLE_QUALIFIER,
+       s.name AS TABLE_OWNER,
+       t.name AS TABLE_NAME,
+       'TABLE' AS TABLE_TYPE,
+       CAST(NULL AS TEXT) AS REMARKS
+FROM __sys_tables t
+JOIN __sys_schemas s ON s.schema_id = t.schema_id
+WHERE t.is_user_table = 1
+UNION ALL
+SELECT tsql_db_name() AS TABLE_QUALIFIER,
+       s.name AS TABLE_OWNER,
+       m.name AS TABLE_NAME,
+       'VIEW' AS TABLE_TYPE,
+       CAST(NULL AS TEXT) AS REMARKS
+FROM __sys_modules m
+JOIN __sys_schemas s ON s.schema_id = m.schema_id
+WHERE m.object_type = 'V';
+
+DROP VIEW IF EXISTS __view_sys_spt_columns_view_managed;
+CREATE VIEW __view_sys_spt_columns_view_managed AS
+SELECT tsql_db_name() AS TABLE_CATALOG,
+       s.name AS TABLE_SCHEMA,
+       t.name AS TABLE_NAME,
+       c.name AS COLUMN_NAME,
+       c.column_id AS ORDINAL_POSITION,
+       c.default_expr AS COLUMN_DEFAULT,
+       CASE WHEN c.is_nullable = 1 THEN 'YES' ELSE 'NO' END AS IS_NULLABLE,
+       tsql_type_name(c.system_type_id) AS DATA_TYPE,
+       CASE WHEN c.system_type_id IN (167, 175, 231, 239) THEN c.max_length ELSE NULL END AS CHARACTER_MAXIMUM_LENGTH,
+       CASE WHEN c.system_type_id IN (167, 175, 231, 239) THEN c.max_length ELSE NULL END AS CHARACTER_OCTET_LENGTH,
+       c.precision AS NUMERIC_PRECISION,
+       10 AS NUMERIC_PRECISION_RADIX,
+       c.scale AS NUMERIC_SCALE,
+       CAST(NULL AS INTEGER) AS DATETIME_PRECISION,
+       CAST(NULL AS TEXT) AS CHARACTER_SET_CATALOG,
+       CAST(NULL AS TEXT) AS CHARACTER_SET_SCHEMA,
+       'UNICODE' AS CHARACTER_SET_NAME,
+       CAST(NULL AS TEXT) AS COLLATION_CATALOG,
+       c.collation_name AS COLLATION_NAME,
+       CAST(NULL AS TEXT) AS DOMAIN_CATALOG,
+       CAST(NULL AS TEXT) AS DOMAIN_SCHEMA,
+       CAST(NULL AS TEXT) AS DOMAIN_NAME,
+       0 AS IS_SPARSE,
+       0 AS IS_COLUMN_SET,
+       0 AS IS_FILESTREAM
+FROM __sys_columns c
+JOIN __sys_tables t ON t.object_id = c.object_id
+JOIN __sys_schemas s ON s.schema_id = t.schema_id
+WHERE t.is_user_table = 1;
+
+DROP VIEW IF EXISTS __view_msdb_syspolicy_configuration;
+CREATE VIEW __view_msdb_syspolicy_configuration AS
+SELECT 'Enabled' AS name, 0 AS current_value
+UNION ALL SELECT 'HistoryRetentionInDays', 0
+UNION ALL SELECT 'LogOnSuccess', 0;
+
+DROP VIEW IF EXISTS __view_msdb_syspolicy_system_health_state;
+CREATE VIEW __view_msdb_syspolicy_system_health_state AS
+SELECT 0 AS health_state_id, 0 AS policy_id, CAST(NULL AS TEXT) AS last_run_date,
+       '' AS target_query_expression_with_id, '' AS target_query_expression, 0 AS result
 WHERE 0 = 1;

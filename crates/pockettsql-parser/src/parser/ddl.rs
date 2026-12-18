@@ -983,7 +983,17 @@ impl<'a> Parser<'a> {
                 check_constraint_name: None,
             });
         }
-        let sql_type = self.parse_sql_type_or_alias()?;
+        let sql_type = if name.eq_ignore_ascii_case("TIMESTAMP")
+            && (matches!(
+                self.peek().map(|t| &t.kind),
+                Some(TokenKind::Comma | TokenKind::RParen)
+            ) || self.check_kw("NULL")
+                || self.check_kw("NOT"))
+        {
+            SqlType::RowVersion
+        } else {
+            self.parse_sql_type_or_alias()?
+        };
         let mut col = ColumnDef {
             name,
             sql_type,

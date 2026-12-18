@@ -962,6 +962,88 @@ pub(super) fn lower_function_call(
             sql_type: SqlType::NVarChar(Some(128)),
             nullable: true,
         },
+        "TYPE_ID" if !arg_sqls.is_empty() => BoundExpr {
+            sql: format!(
+                "COALESCE((SELECT user_type_id FROM __sys_types WHERE LOWER(name) = LOWER(TRIM(({0}), '[]\" ')) LIMIT 1), tsql_type_id({0}))",
+                arg_sqls[0]
+            ),
+            sql_type: SqlType::Int,
+            nullable: true,
+        },
+        "FILE_NAME" if !arg_sqls.is_empty() => BoundExpr {
+            sql: format!(
+                "(CASE CAST(({0}) AS INTEGER) WHEN 1 THEN 'PRIMARY' WHEN 2 THEN 'LOG' ELSE NULL END)",
+                arg_sqls[0]
+            ),
+            sql_type: SqlType::NVarChar(Some(128)),
+            nullable: true,
+        },
+        "FILE_IDEX" if !arg_sqls.is_empty() => BoundExpr {
+            sql: format!(
+                "(CASE LOWER(TRIM(({0}))) WHEN 'primary' THEN 1 WHEN 'log' THEN 2 ELSE NULL END)",
+                arg_sqls[0]
+            ),
+            sql_type: SqlType::Int,
+            nullable: true,
+        },
+        "FILEPROPERTY" if arg_sqls.len() >= 2 => BoundExpr {
+            sql: format!(
+                "(CASE WHEN ({0}) IS NULL THEN NULL ELSE CASE LOWER(TRIM(({1}))) WHEN 'isprimaryfile' THEN 1 WHEN 'islogfile' THEN 0 WHEN 'isreadonly' THEN 0 WHEN 'spaceused' THEN 128 ELSE 0 END END)",
+                arg_sqls[0], arg_sqls[1]
+            ),
+            sql_type: SqlType::Int,
+            nullable: true,
+        },
+        "FILEGROUPPROPERTY" if arg_sqls.len() >= 2 => BoundExpr {
+            sql: format!(
+                "(CASE LOWER(TRIM(({1}))) WHEN 'isdefault' THEN CASE WHEN LOWER(TRIM(({0}))) = 'primary' THEN 1 ELSE 0 END WHEN 'isreadonly' THEN 0 WHEN 'isuserdefinedfg' THEN 0 ELSE NULL END)",
+                arg_sqls[0], arg_sqls[1]
+            ),
+            sql_type: SqlType::Int,
+            nullable: true,
+        },
+        "GETANSINULL" => BoundExpr {
+            sql: "1".into(),
+            sql_type: SqlType::Int,
+            nullable: false,
+        },
+        "ROLE_ID" => {
+            let sql = if let Some(arg) = arg_sqls.first() {
+                format!(
+                    "(CASE LOWER(TRIM(({arg}))) WHEN 'public' THEN 0 WHEN 'db_owner' THEN 16384 WHEN 'db_accessadmin' THEN 16385 WHEN 'db_securityadmin' THEN 16386 WHEN 'db_ddladmin' THEN 16387 WHEN 'db_backupoperator' THEN 16389 WHEN 'db_datareader' THEN 16390 WHEN 'db_datawriter' THEN 16391 WHEN 'db_denydatareader' THEN 16392 WHEN 'db_denydatawriter' THEN 16393 ELSE (SELECT principal_id FROM __view_sys_database_principals WHERE type = 'R' AND LOWER(name) = LOWER(TRIM(({arg}))) LIMIT 1) END)"
+                )
+            } else {
+                "0".into()
+            };
+            BoundExpr {
+                sql,
+                sql_type: SqlType::Int,
+                nullable: true,
+            }
+        }
+        "DEFAULT_DOMAIN" => BoundExpr {
+            sql: "'POCKETTSQL'".into(),
+            sql_type: SqlType::NVarChar(Some(128)),
+            nullable: false,
+        },
+        "PERMISSIONS" => BoundExpr {
+            sql: "2147483647".into(),
+            sql_type: SqlType::Int,
+            nullable: false,
+        },
+        "FULLTEXTCATALOGPROPERTY" if arg_sqls.len() >= 2 => BoundExpr {
+            sql: format!(
+                "(CASE WHEN ({0}) IS NULL THEN NULL ELSE CASE LOWER(TRIM(({1}))) WHEN 'populatestatus' THEN 0 WHEN 'itemcount' THEN 0 WHEN 'indexsize' THEN 0 WHEN 'uniquekeycount' THEN 0 WHEN 'accentsensitivity' THEN 1 ELSE NULL END END)",
+                arg_sqls[0], arg_sqls[1]
+            ),
+            sql_type: SqlType::Int,
+            nullable: true,
+        },
+        "FN_SYSPOLICY_IS_AUTOMATION_ENABLED" => BoundExpr {
+            sql: "0".into(),
+            sql_type: SqlType::Int,
+            nullable: false,
+        },
         "OBJECT_DEFINITION" if !arg_sqls.is_empty() => BoundExpr {
             sql: format!(
                 "(SELECT definition FROM __sys_modules WHERE object_id = ({}) LIMIT 1)",
@@ -1719,6 +1801,12 @@ fn try_lower_simple_udf(fn_upper: &str, arg_sqls: &[String]) -> Option<BoundExpr
         ("SPACE", 0, false, "tsql_space", SqlType::VarChar(None), true),
         ("REVERSE", 0, false, "tsql_reverse", SqlType::NVarChar(None), true),
         ("CONCAT", 0, false, "tsql_concat", SqlType::NVarChar(None), false),
+        ("CONCAT_WS", 0, false, "tsql_concat_ws", SqlType::NVarChar(None), false),
+        ("SOUNDEX", 0, false, "tsql_soundex", SqlType::VarChar(Some(4)), true),
+        ("RAND", 0, false, "tsql_rand", SqlType::Float, true),
+        ("SID_BINARY", 0, false, "tsql_sid_binary", SqlType::VarBinary(Some(85)), true),
+        ("PWDENCRYPT", 0, false, "tsql_pwdencrypt", SqlType::VarBinary(Some(128)), true),
+        ("PWDCOMPARE", 0, false, "tsql_pwdcompare", SqlType::Int, false),
         ("QUOTENAME", 0, false, "tsql_quotename", SqlType::NVarChar(Some(258)), true),
         ("PARSENAME", 0, false, "tsql_parsename", SqlType::NVarChar(Some(128)), true),
         ("ASCII", 0, false, "tsql_ascii", SqlType::Int, true),

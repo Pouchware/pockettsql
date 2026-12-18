@@ -605,6 +605,30 @@ pub(super) fn register_string_and_convert_udfs(
         }
         Ok(Value::Text(out))
     })?;
+    reg_det(conn, "tsql_concat_ws", -1, |ctx| {
+        if ctx.len() < 2 {
+            return Ok(Value::Text(String::new()));
+        }
+        let sep_raw = ctx.get_raw(0);
+        let sep = if matches!(sep_raw, ValueRef::Null) {
+            String::new()
+        } else {
+            value_ref_to_string(sep_raw)
+        };
+        let mut out = String::new();
+        let mut first = true;
+        for i in 1..ctx.len() {
+            let v = ctx.get_raw(i);
+            if !matches!(v, ValueRef::Null) {
+                if !first {
+                    out.push_str(&sep);
+                }
+                first = false;
+                out.push_str(&value_ref_to_string(v));
+            }
+        }
+        Ok(Value::Text(out))
+    })?;
 
     // 5. Conditional / Conversion
     reg_det(conn, "tsql_bytes_to_nvarchar", 1, |ctx| {

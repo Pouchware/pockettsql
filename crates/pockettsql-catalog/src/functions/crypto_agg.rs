@@ -571,6 +571,90 @@ pub(super) fn register_batch3_udfs(conn: &Connection) -> rusqlite::Result<()> {
         Ok(Value::Integer(matches))
     })?;
 
+    conn.create_scalar_function("tsql_soundex", 1, det, |ctx| {
+        if matches!(ctx.get_raw(0), ValueRef::Null) {
+            return Ok(Value::Null);
+        }
+        Ok(Value::Text(compute_soundex(&value_ref_to_string(
+            ctx.get_raw(0),
+        ))))
+    })?;
+
+    let rand_state = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9E37_79B9_7F4A_7C15),
+    ));
+    let rand_state_fn = std::sync::Arc::clone(&rand_state);
+    conn.create_scalar_function("tsql_rand", -1, FunctionFlags::SQLITE_UTF8, move |ctx| {
+        let mut s = if !ctx.is_empty() {
+            match ctx.get_raw(0) {
+                ValueRef::Null => return Ok(Value::Null),
+                ValueRef::Integer(seed) => (seed as u64).wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407),
+                ValueRef::Real(f) => ((f as i64) as u64).wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407),
+                other => {
+                    let seed = value_ref_to_string(other).trim().parse::<i64>().unwrap_or(1);
+                    (seed as u64).wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+                }
+            }
+        } else {
+            rand_state_fn.load(std::sync::atomic::Ordering::Relaxed)
+        };
+        // xorshift64*
+        if s == 0 {
+            s = 0x9E37_79B9_7F4A_7C15;
+        }
+        s ^= s >> 12;
+        s ^= s << 25;
+        s ^= s >> 27;
+        rand_state_fn.store(s, std::sync::atomic::Ordering::Relaxed);
+        let out = s.wrapping_mul(0x2545_F491_4F6C_DD1D);
+        let frac = ((out >> 11) as f64) / ((1u64 << 53) as f64);
+        Ok(Value::Real(frac))
+    })?;
+
+    conn.create_scalar_function("tsql_pwdencrypt", 1, det, |ctx| {
+        if matches!(ctx.get_raw(0), ValueRef::Null) {
+            return Ok(Value::Null);
+        }
+        let pwd = value_ref_to_string(ctx.get_raw(0));
+        let mut hasher = Sha512::new();
+        hasher.update(b"\x02\x00");
+        for u in pwd.encode_utf16() {
+            hasher.update(u.to_le_bytes());
+        }
+        let digest = hasher.finalize();
+        let mut out = Vec::with_capacity(6 + digest.len());
+        out.extend_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        out.extend_from_slice(&digest);
+        Ok(Value::Blob(out))
+    })?;
+
+    conn.create_scalar_function("tsql_pwdcompare", -1, det, |ctx| {
+        if ctx.len() < 2
+            || matches!(ctx.get_raw(0), ValueRef::Null)
+            || matches!(ctx.get_raw(1), ValueRef::Null)
+        {
+            return Ok(Value::Integer(0));
+        }
+        let pwd = value_ref_to_string(ctx.get_raw(0));
+        let hash_bytes: Vec<u8> = match ctx.get_raw(1) {
+            ValueRef::Blob(b) => b.to_vec(),
+            other => value_ref_to_string(other).into_bytes(),
+        };
+        let mut hasher = Sha512::new();
+        hasher.update(b"\x02\x00");
+        for u in pwd.encode_utf16() {
+            hasher.update(u.to_le_bytes());
+        }
+        let digest = hasher.finalize();
+        let mut expected = Vec::with_capacity(6 + digest.len());
+        expected.extend_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        expected.extend_from_slice(&digest);
+        Ok(Value::Integer(i64::from(hash_bytes == expected)))
+    })?;
+
     conn.create_scalar_function("tsql_hashbytes", -1, det, |ctx| {
         if ctx.len() < 2 || matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
             return Ok(Value::Null);

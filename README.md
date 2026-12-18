@@ -81,19 +81,19 @@ PocketTSQL cannot execute CLR assemblies or perform native Windows SSPI authenti
 Start with a compatibility report for your schema. Replace `schema.sql` with the path to your script or DacFx `.bacpac` file.
 
 ```bash
-cargo run -p pockettsql-migrate -- assess --input schema.sql --format text
+cargo run -p pockettsql-migrate -- assess --input "schema.sql" --format text
 ```
 
 To preview an offline import without writing database files, run a dry run.
 
 ```bash
-cargo run -p pockettsql-migrate -- bacpac --input AppDb.bacpac --dry-run
+cargo run -p pockettsql-migrate -- bacpac --input "AppDb.bacpac" --dry-run
 ```
 
 To import into a new directory and verify row counts, run the following command. Start the server with `--data-dir ./imported` to open the imported database.
 
 ```bash
-cargo run -p pockettsql-migrate -- bacpac --input AppDb.bacpac \
+cargo run -p pockettsql-migrate -- bacpac --input "AppDb.bacpac" \
   --db AppDb --data-dir ./imported --verify
 ```
 

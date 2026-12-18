@@ -718,153 +718,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pockettsql-binder"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "pockettsql-catalog",
- "pockettsql-parser",
- "pockettsql-types",
- "rusqlite",
-]
-
-[[package]]
-name = "pockettsql-catalog"
-version = "0.1.0"
-dependencies = [
- "aes",
- "aes-gcm",
- "argon2",
- "chrono",
- "ctr",
- "pockettsql-types",
- "parking_lot",
- "regex",
- "rusqlite",
- "serde_json",
- "sha2",
- "subtle",
- "uuid",
-]
-
-[[package]]
-name = "pockettsql-engine"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "pockettsql-binder",
- "pockettsql-catalog",
- "pockettsql-parser",
- "pockettsql-planner",
- "pockettsql-types",
- "parking_lot",
- "rusqlite",
- "serde_json",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "pockettsql-migrate"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "clap",
- "pockettsql-catalog",
- "pockettsql-engine",
- "pockettsql-parser",
- "pockettsql-server",
- "pockettsql-tds",
- "pockettsql-types",
- "roxmltree",
- "rusqlite",
- "serde",
- "serde_json",
- "tokio",
- "uuid",
- "zip",
-]
-
-[[package]]
-name = "pockettsql-parser"
-version = "0.1.0"
-dependencies = [
- "logos",
- "pockettsql-types",
-]
-
-[[package]]
-name = "pockettsql-planner"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "pockettsql-binder",
- "pockettsql-catalog",
- "pockettsql-parser",
- "pockettsql-types",
- "parking_lot",
- "rusqlite",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "pockettsql-server"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "clap",
- "jsonwebtoken",
- "pockettsql-catalog",
- "pockettsql-engine",
- "pockettsql-parser",
- "pockettsql-tds",
- "pockettsql-types",
- "parking_lot",
- "rusqlite",
- "rustls",
- "serde",
- "serde_json",
- "tokio",
- "tokio-rustls",
- "tracing",
- "tracing-subscriber",
- "zip",
-]
-
-[[package]]
-name = "pockettsql-tds"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "chrono",
- "jsonwebtoken",
- "pockettsql-engine",
- "pockettsql-types",
- "parking_lot",
- "rcgen",
- "ring",
- "rustls",
- "rustls-native-certs",
- "serde",
- "serde_json",
- "tokio",
- "tokio-rustls",
- "tracing",
- "uuid",
- "webpki-roots 0.26.11",
-]
-
-[[package]]
-name = "pockettsql-types"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "thiserror",
- "uuid",
-]
-
-[[package]]
 name = "nu-ansi-term"
 version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -986,6 +839,153 @@ name = "pkg-config"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
+
+[[package]]
+name = "pockettsql-binder"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "pockettsql-catalog",
+ "pockettsql-parser",
+ "pockettsql-types",
+ "rusqlite",
+]
+
+[[package]]
+name = "pockettsql-catalog"
+version = "0.1.0"
+dependencies = [
+ "aes",
+ "aes-gcm",
+ "argon2",
+ "chrono",
+ "ctr",
+ "parking_lot",
+ "pockettsql-types",
+ "regex",
+ "rusqlite",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "uuid",
+]
+
+[[package]]
+name = "pockettsql-engine"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "parking_lot",
+ "pockettsql-binder",
+ "pockettsql-catalog",
+ "pockettsql-parser",
+ "pockettsql-planner",
+ "pockettsql-types",
+ "rusqlite",
+ "serde_json",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "pockettsql-migrate"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "clap",
+ "pockettsql-catalog",
+ "pockettsql-engine",
+ "pockettsql-parser",
+ "pockettsql-server",
+ "pockettsql-tds",
+ "pockettsql-types",
+ "roxmltree",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
+ "zip",
+]
+
+[[package]]
+name = "pockettsql-parser"
+version = "0.1.0"
+dependencies = [
+ "logos",
+ "pockettsql-types",
+]
+
+[[package]]
+name = "pockettsql-planner"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "parking_lot",
+ "pockettsql-binder",
+ "pockettsql-catalog",
+ "pockettsql-parser",
+ "pockettsql-types",
+ "rusqlite",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "pockettsql-server"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "clap",
+ "jsonwebtoken",
+ "parking_lot",
+ "pockettsql-catalog",
+ "pockettsql-engine",
+ "pockettsql-parser",
+ "pockettsql-tds",
+ "pockettsql-types",
+ "rusqlite",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "tracing-subscriber",
+ "zip",
+]
+
+[[package]]
+name = "pockettsql-tds"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "chrono",
+ "jsonwebtoken",
+ "parking_lot",
+ "pockettsql-engine",
+ "pockettsql-types",
+ "rcgen",
+ "ring",
+ "rustls",
+ "rustls-native-certs",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "uuid",
+ "webpki-roots 0.26.11",
+]
+
+[[package]]
+name = "pockettsql-types"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "thiserror",
+ "uuid",
+]
 
 [[package]]
 name = "polyval"

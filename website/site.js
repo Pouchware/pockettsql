@@ -104,39 +104,3 @@ document.addEventListener("keydown", async (e) => {
   }
 });
 if (!navigator.platform.includes("Mac")) $("kbd").textContent = "Ctrl K";
-
-// Read the visible comparison table so the chart never uses a second dataset.
-const table = document.querySelector("article .table table");
-if (location.pathname === "/docs/benchmarks/" && table) {
-  const rows = Array.from(table.tBodies[0].rows);
-  const chart = document.createElement("section");
-  chart.className = "chart";
-  chart.innerHTML =
-    '<label>Compare throughput<select></select></label><div aria-live="polite"></div>';
-  const select = chart.querySelector("select");
-  rows.forEach((row, i) => select.add(new Option(row.cells[0].textContent, i)));
-  select.selectedIndex = 4;
-  const bars = chart.querySelector("div");
-  function draw() {
-    const cells = [...rows[select.selectedIndex].cells].slice(1);
-    const counts = cells.map((c) => Number(c.textContent.replaceAll(",", "")));
-    bars.replaceChildren();
-    cells.forEach((cell, i) => {
-      const row = document.createElement("div");
-      const name = document.createElement("span");
-      name.textContent =
-        (i < 2 ? "PocketTSQL · " : "") +
-        table.tHead.rows[0].cells[i + 1].textContent;
-      const count = document.createElement("strong");
-      count.textContent = cell.textContent + " QPS";
-      const meter = document.createElement("div");
-      meter.className = "meter";
-      meter.style.width = (100 * counts[i]) / Math.max(...counts) + "%";
-      row.append(name, count, meter);
-      bars.append(row);
-    });
-  }
-  select.onchange = draw;
-  draw();
-  table.parentNode.before(chart);
-}

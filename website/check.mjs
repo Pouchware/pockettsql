@@ -48,7 +48,11 @@ try {
   }
   for (const variant of ["/", "/v2/", "/v3/"]) {
     await page.goto(origin + variant);
-    await page.selectOption(".perf select", { index: 5 });
+    await page.locator(".switches").getByText("UPDATE").click();
+    await page
+      .locator(".scenarios")
+      .getByRole("button", { name: "16", exact: true })
+      .click();
     assert.match(await page.locator(".numbers").innerText(), /6,443 QPS/);
     await page.locator(".tabs button").nth(1).click();
     assert.match(
@@ -95,8 +99,49 @@ try {
   await page.locator("summary").click();
   await page.locator('.mobile a[href="/docs/benchmarks/"]').click();
   await page.waitForURL("**/docs/benchmarks/");
-  await page.selectOption(".chart select", "5");
-  assert.match(await page.locator(".chart").innerText(), /6,443 QPS/);
+  await page.locator(".switches").getByText("UPDATE").click();
+  await page
+    .locator(".scenarios")
+    .getByRole("button", { name: "64", exact: true })
+    .press("ArrowLeft");
+  assert.match(await page.locator(".numbers").innerText(), /6,443 QPS/);
+  const data = await page
+    .locator("article table")
+    .first()
+    .locator("tbody tr")
+    .evaluateAll((rows) =>
+      rows.map((r) => [...r.cells].map((c) => c.textContent)),
+    );
+  for (const path of ["/", "/docs/benchmarks/"]) {
+    await page.goto(origin + path);
+    const seen = new Set();
+    for (const op of await page.locator(".switches button").all()) {
+      await op.click();
+      for (const btn of await page.locator(".scenarios button:visible").all()) {
+        await btn.click();
+        const key =
+          (await op.textContent()) + " · " + (await btn.textContent());
+        const row = data.find(
+          ([name]) =>
+            name.replace(/ clients?/, "").replace(", ", " · ") === key,
+        );
+        seen.add(key);
+        const displayed = await page
+          .locator(".numbers strong")
+          .allTextContents();
+        assert.deepEqual(
+          displayed,
+          row.slice(-displayed.length).map((n) => n + " QPS"),
+        );
+        assert(
+          await page
+            .locator(".perf")
+            .evaluate((el) => el.scrollWidth <= el.clientWidth),
+        );
+      }
+    }
+    assert.equal(seen.size, data.length);
+  }
   assert.deepEqual(errors, []);
   console.log(
     routes.length +

@@ -20,8 +20,74 @@ try {
   });
   const docs = await fetch(origin + "/search.json").then((r) => r.json());
   const routes = ["/", "/v1/", "/v2/", "/v3/", ...docs.map((d) => d.url)];
+  const domain = "https://pockettsql.com";
+  const robots = await fetch(origin + "/robots.txt").then((r) => r.text());
+  assert(robots.includes("Sitemap: " + domain + "/sitemap.xml"));
+  const sitemap = await fetch(origin + "/sitemap.xml").then((r) => r.text());
+  const live = ["/", ...docs.map((d) => d.url)];
+  assert.deepEqual(
+    [...sitemap.matchAll(/<loc>(.*?)<\/loc>/g)].map((m) => m[1]).sort(),
+    live.map((path) => domain + path).sort(),
+  );
+  const titles = new Set(),
+    descriptions = new Set();
+  const slow = await browser.newPage({ viewport: { width: 768, height: 960 } });
+  await slow.addInitScript(() => {
+    window.shift = 0;
+    new PerformanceObserver((list) => {
+      for (const entry of list.getEntries())
+        if (!entry.hadRecentInput) window.shift += entry.value;
+    }).observe({ type: "layout-shift", buffered: true });
+  });
+  await slow.route("**/*.woff2", async (route) => {
+    await new Promise((resolve) => setTimeout(resolve, 450));
+    await route.continue();
+  });
+  for (const path of ["/", "/docs/quick-start/", "/docs/benchmarks/"]) {
+    await slow.goto(origin + path);
+    await slow.evaluate(() => document.fonts.ready);
+    await slow.waitForTimeout(200);
+    assert(
+      await slow.evaluate(() => window.shift < 0.01),
+      path + " shifted with delayed fonts",
+    );
+  }
+  await slow.close();
   for (const url of routes) {
     await page.goto(origin + url);
+    if (live.includes(url)) {
+      assert.equal(
+        await page.locator('link[rel="canonical"]').getAttribute("href"),
+        domain + url,
+      );
+      const schema = JSON.parse(
+        await page.locator('script[type="application/ld+json"]').textContent(),
+      );
+      assert(
+        schema["@graph"].some(
+          (node) =>
+            node.url === domain + url &&
+            node["@type"] === (url === "/" ? "WebPage" : "TechArticle"),
+        ),
+      );
+      const title = await page.title(),
+        description = await page
+          .locator('meta[name="description"]')
+          .getAttribute("content");
+      assert(
+        title &&
+          description &&
+          !titles.has(title) &&
+          !descriptions.has(description),
+        url,
+      );
+      titles.add(title);
+      descriptions.add(description);
+    } else
+      assert.equal(
+        await page.locator('meta[name="robots"]').getAttribute("content"),
+        "noindex",
+      );
     await page.evaluate(() => document.fonts.ready);
     for (const width of [1440, 975, 768, 390, 320]) {
       await page.setViewportSize({ width, height: 860 });

@@ -1,3 +1,6 @@
+import { seo, origin } from "./seo.mjs";
+import { createHash } from "node:crypto";
+import { transformSync } from "esbuild";
 import { benchmark } from "./designs/benchmark.mjs";
 import {
   readFileSync as read,
@@ -20,7 +23,22 @@ const icon = (name) =>
       );
 rmSync("dist", { recursive: true, force: true });
 mkdirSync("dist/assets", { recursive: true });
-for (const f of ["style.css", "site.js"]) copy(f, "dist/" + f);
+const assets = {};
+function asset(name, bytes) {
+  const hash = createHash("sha256").update(bytes).digest("hex").slice(0, 14);
+  assets[name] = "/static/" + hash + "-" + name;
+  write("dist" + assets[name], bytes);
+}
+mkdirSync("dist/static");
+write(
+  "dist/robots.txt",
+  `User-agent: *\nAllow: /\n\nSitemap: ${origin}/sitemap.xml\n`,
+);
+write(
+  "dist/_headers",
+  "/static/*\n  Cache-Control: public, max-age=31536000, immutable\n",
+);
+asset("icon.svg", read("../brand/v2/icon.svg"));
 for (const f of ["icon.svg", "premium.svg", "developer.svg", "social.png"])
   copy("../brand/v2/" + f, "dist/assets/" + f);
 for (const [pkg, file, alias] of [
@@ -36,9 +54,9 @@ for (const [pkg, file, alias] of [
     "serif",
   ],
 ]) {
-  copy(
-    "node_modules/" + pkg + "/files/" + file + ".woff2",
-    "dist/assets/" + alias + ".woff2",
+  asset(
+    alias + ".woff2",
+    read("node_modules/" + pkg + "/files/" + file + ".woff2"),
   );
   copy(
     "node_modules/" + pkg + "/LICENSE",
@@ -50,6 +68,21 @@ for (const pkg of ["lucide-static", "@primer/octicons"])
     "node_modules/" + pkg + "/LICENSE",
     "dist/assets/" + pkg.split("/").pop() + "-license.txt",
   );
+for (const file of [
+  "style.css",
+  "site.js",
+  "designs/designs.css",
+  "designs/designs.js",
+]) {
+  const source = text(file).replace(
+    /\/assets\/([a-z]+\.woff2)/g,
+    (_, key) => assets[key],
+  );
+  asset(
+    file.split("/").pop(),
+    transformSync(source, { loader: file.split(".").pop(), minify: true }).code,
+  );
+}
 const readme = text("../README.md");
 function extract(start, end) {
   const s = readme
@@ -132,10 +165,10 @@ marked.use({
 });
 const docs = pages[0].url,
   bench = pages[6].url;
-const logo = `<a class="brand" href="/"><img width="40" height="40" src="/assets/icon.svg" alt="">Pocket<span>TSQL</span></a>`;
+const logo = `<a class="brand" href="/"><img width="40" height="40" src="${assets["icon.svg"]}" alt="">Pocket<span>TSQL</span></a>`;
 const nav = `<a href="${docs}">Documentation</a><a href="${bench}">Benchmarks</a><a href="/docs/compatibility/">Compatibility</a>`;
 const gh = `<a class="github" href="${repo}">${icon("github")} GitHub ${icon("arrow-up-right")}</a>`;
-const search = `<dialog><div class="searchbox">${icon("search")}<input aria-label="Search documentation" placeholder="Search the docs…" type="search"><button aria-label="Close search" id="close">${icon("x")}</button></div><div id="results"></div></dialog>`;
+const search = `<dialog aria-label="Search documentation"><div class="searchbox">${icon("search")}<input aria-label="Search documentation" placeholder="Search the docs…" type="search"><button aria-label="Close search" id="close">${icon("x")}</button></div><div id="results"></div></dialog>`;
 const preview = process.argv.includes("--preview");
 function layout(body, page, design) {
   const current = !design || design === "home";
@@ -143,21 +176,18 @@ function layout(body, page, design) {
   const themeControl = current
     ? `<button class="theme" aria-label="Toggle color scheme">${icon("sun")}${icon("moon")}</button>`
     : "";
-  const title = page
-    ? page.title + " · PocketTSQL Docs"
-    : "PocketTSQL — We taught SQLite to speak T-SQL.";
   const dir = "dist" + (!current ? "/" + design + "/" : page?.url || "/");
   mkdirSync(dir, { recursive: true });
   write(
     dir + "index.html",
-    `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title}</title>
-<meta name="description" content="${page ? page.title + " for PocketTSQL. " : ""}Run T-SQL on SQLite with your SQL Server drivers or embed the engine in Rust.">
-<link rel="canonical" href="https://pockettsql.com${page?.url || "/"}"><meta property="og:title" content="${title}"><meta property="og:image" content="https://pockettsql.com/assets/social.png"><meta name="twitter:card" content="summary_large_image">
-<link rel="icon" href="/assets/icon.svg"><link rel="stylesheet" href="/style.css">${!current ? '<meta name="robots" content="noindex">' : ""}
-${current || alternate ? '<link rel="stylesheet" href="/designs.css"><script defer src="/designs.js"></script>' : ""}
-${current ? '<script>try{document.documentElement.dataset.theme=localStorage.getItem("pt-theme")||"dark"}catch{}</script>' : ""}<script defer src="/site.js"></script></head>
-<body class="${current ? "v2 refined" : design}"><header><div class="wrap bar">${logo}<nav id="nav">${nav}</nav><div class="actions">${themeControl}<button id="search" aria-label="Search documentation">${icon("search")}<kbd>⌘ K</kbd></button>${gh}<button id="menu" aria-label="Toggle navigation" aria-expanded="false">${icon("menu")}</button></div></div></header>
-${body}
+    `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+${seo(page)}
+${["jakarta", "mono", ...(!page ? ["serif"] : [])].map((n) => `<link rel="preload" as="font" type="font/woff2" href="${assets[n + ".woff2"]}" crossorigin>`).join("")}
+<link rel="icon" href="${assets["icon.svg"]}"><link rel="stylesheet" href="${assets["style.css"]}">${!current ? '<meta name="robots" content="noindex">' : ""}
+${current || alternate ? `<link rel="stylesheet" href="${assets["designs.css"]}"><script defer src="${assets["designs.js"]}"></script>` : ""}
+${current ? '<script>try{document.documentElement.dataset.theme=localStorage.getItem("pt-theme")||"dark"}catch{}</script>' : ""}<script defer src="${assets["site.js"]}"></script></head>
+<body class="${current ? "v2 refined" : design}"><a class="skip" href="#main">Skip to content</a><header><div class="wrap bar">${logo}<nav id="nav">${nav}</nav><div class="actions">${themeControl}<button id="search"><span class="sr-only">Search documentation</span>${icon("search")}<kbd>⌘ K</kbd></button>${gh}<button id="menu" aria-label="Toggle navigation" aria-expanded="false">${icon("menu")}</button></div></div></header>
+${body.replace("<main", '<main id="main" tabindex="-1"')}
 <footer><div class="wrap bar">${logo}<span>MIT / Apache-2.0</span><a href="${docs}">Docs</a>${gh}</div></footer>${search}</body></html>`,
   );
 }
@@ -210,7 +240,7 @@ write(
 mkdirSync("dist/docs", { recursive: true });
 write(
   "dist/docs/index.html",
-  '<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="0;url=' +
+  '<!doctype html><html lang="en"><title>PocketTSQL Docs</title><link rel="canonical" href="https://pockettsql.com/docs/quick-start/"><meta charset="utf-8"><meta http-equiv="refresh" content="0;url=' +
     docs +
     '"><a href="' +
     docs +

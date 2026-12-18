@@ -7,15 +7,18 @@
 //! overflow into needed columns, concurrent `-shm` header transition) cleanly returns `None`
 //! so the caller falls back to the VDBE `__pql_raw_agg` path.
 
-use std::collections::HashMap;
-use std::fs::File;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+#[cfg(unix)]
+use std::collections::HashMap;
+#[cfg(unix)]
+use std::fs::File;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 #[cfg(unix)]
 use std::os::unix::io::AsRawFd;
+#[cfg(unix)]
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 #[cfg(unix)]
 use std::sync::{Arc, OnceLock};
 
@@ -102,11 +105,16 @@ impl Drop for ReadOnlyMmap {
     }
 }
 
-use crate::engine::{ParallelAggOp, ParallelRawIntScan};
+#[cfg(unix)]
+use crate::engine::ParallelAggOp;
+use crate::engine::ParallelRawIntScan;
 
-use super::fast_path::{RawIntAcc, empty_raw_accs};
+#[cfg(unix)]
+use super::fast_path::empty_raw_accs;
+use super::fast_path::RawIntAcc;
 
 /// Decode a SQLite variable-length integer (1..=9 bytes).
+#[cfg(unix)]
 #[inline(always)]
 fn read_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
     let p = *pos;
@@ -140,6 +148,7 @@ fn read_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
     Some(val)
 }
 
+#[cfg(unix)]
 #[inline(always)]
 fn serial_type_len(st: u64) -> usize {
     match st {
@@ -156,6 +165,7 @@ fn serial_type_len(st: u64) -> usize {
     }
 }
 
+#[cfg(unix)]
 #[inline(always)]
 fn decode_int_serial(buf: &[u8], off: usize, st: u64) -> Option<Option<i64>> {
     match st {
@@ -350,6 +360,7 @@ fn build_wal_overlay(db_path: &Path, page_size: usize) -> Option<WalOverlay> {
 }
 
 /// Physical column mapping for a `ParallelRawIntScan` table.
+#[cfg(unix)]
 struct TableScanLayout {
     root_page: u32,
     page_size: usize,
@@ -358,6 +369,7 @@ struct TableScanLayout {
     max_phys_col: usize,
 }
 
+#[cfg(unix)]
 fn resolve_table_scan_layout(
     conn: &rusqlite::Connection,
     table_ident: &str,

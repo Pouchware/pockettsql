@@ -5,7 +5,7 @@
 
 PocketTSQL is a Rust database engine that runs T-SQL against SQLite. Connect with your existing SQL Server drivers, or embed the engine in a Rust application. No SQL Server or Docker installation required.
 
-[Quick start](#quick-start) · [Compatibility](#compatibility) · [Migration](#migration) · [Architecture](ARCHITECTURE.md) · [Testing](docs/testing.md)
+[Quick start](#quick-start) · [Performance](#performance-vs-sql-server-in-docker) · [Compatibility](#compatibility) · [Migration](#migration) · [Architecture](ARCHITECTURE.md) · [Testing](docs/testing.md)
 
 ## Quick start
 
@@ -14,7 +14,7 @@ You’ll need a current stable Rust toolchain and the Go version of Microsoft’
 ### 1. Start a temporary database
 
 ```console
-git clone https://github.com/ilyasakin/pockettsql.git
+git clone https://github.com/PocketTSQL/pockettsql.git
 cd pockettsql
 MSSQL_SA_PASSWORD='LocalDemo42!' cargo run --locked -p pockettsql-server -- \
   --memory --host 127.0.0.1 --port 14333
@@ -72,6 +72,21 @@ docker build -t pockettsql .
 docker run --rm -p 127.0.0.1:14333:1433 -e MSSQL_SA_PASSWORD='LocalDemo42!' \
   pockettsql --host 0.0.0.0 --port 1433 --memory --health-port 8080
 ```
+
+## Performance vs. SQL Server in Docker
+
+PocketTSQL starts in milliseconds and runs natively on macOS (Apple Silicon & Intel), Linux, and Windows without a container runtime or SQL Server's 2 GB minimum RAM floor.
+
+| Characteristic | PocketTSQL | SQL Server in Docker (`2022-latest`) |
+| --- | --- | --- |
+| **Cold start to first query** | **< 50 ms** | **15–45 s** |
+| **Memory footprint** | **~15–25 MB** idle (**+2.0–2.5 MiB** at 64 conns) | **2 GB minimum** (~700 MB–1.5 GB idle RSS) |
+| **Artifact size** | Single ~20 MB native binary | ~1.5 GB Linux x86_64 image |
+| **64-conn TCP / TLS SELECT** | **128k–137k QPS** (`0` steady-state heap allocs) | Higher per-query latency over container bridge |
+| **64-conn concurrent UPDATE** | **41k–44k QPS** (Natural Group Commit) | Multi-writer row/page locking |
+| **Best fit** | CI/CD, local dev, edge/embedded, DB-per-tenant | Heavy single-DB multi-writer OLTP, Columnstore analytics |
+
+See the [performance guide](docs/performance.md) for full benchmark numbers (up to **2.21M QPS** 1T / **10.51M QPS** 8T in-process), honest trade-offs, and reproduction commands.
 
 ## Compatibility
 

@@ -216,7 +216,9 @@ where
     }
 }
 
-#[tokio::main]
+// Client connections run on dedicated per-core I/O shard threads; `main` only drives
+// the accept loop, optional health endpoint, and periodic checkpoint timer.
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     if let Some(url) = cli.healthcheck.as_deref() {

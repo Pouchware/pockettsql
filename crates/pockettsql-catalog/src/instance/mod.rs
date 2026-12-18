@@ -463,8 +463,16 @@ impl Instance {
     }
 
     pub fn set_tde_master_key(&self, key: Option<String>) {
-        *self.tde_master_key.write() = key.filter(|s| !s.is_empty());
-        self.sync_tde_vfs_registry();
+        let cleaned = key.filter(|s| !s.is_empty());
+        let changed = {
+            let mut w = self.tde_master_key.write();
+            let diff = *w != cleaned;
+            *w = cleaned;
+            diff
+        };
+        if changed {
+            self.sync_tde_vfs_registry();
+        }
     }
 
     pub fn sync_tde_vfs_registry(&self) {
@@ -472,6 +480,9 @@ impl Instance {
             return;
         };
         let key_opt = self.tde_master_key().map(|mk| crate::tde::derive_key_256(&mk));
+        if key_opt.is_none() && !crate::aes_vfs::has_registered_encrypted_paths() {
+            return;
+        }
         let dummy_rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
         let Ok(master) = self.open_raw_db("master", dummy_rt) else {
             return;
@@ -824,6 +835,9 @@ impl Instance {
     }
 
     pub fn set_sql_version(&self, version: SqlServerVersion) {
+        if *self.server_version.read() == version {
+            return;
+        }
         *self.server_version.write() = version;
         let def_compat = version.default_compat_level();
         if let Ok(master) = self.open_raw_db("master", Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")))) {
@@ -848,6 +862,10 @@ impl Instance {
                 .execute_batch("PRAGMA journal_mode = WAL;")
                 .map_err(|e| SqlError::internal(e.to_string()))?;
         }
+        master
+            .execute_batch("BEGIN IMMEDIATE;")
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        let master_init_res: Result<(), SqlError> = (|| {
         master
             .execute_batch(
                 r#"
@@ -988,7 +1006,20 @@ impl Instance {
                 .map_err(|e| SqlError::internal(e.to_string()))?;
         }
 
-        // Ensure master's own catalog tables exist
+        Ok(())
+        })();
+        match master_init_res {
+            Ok(()) => {
+                master
+                    .execute_batch("COMMIT;")
+                    .map_err(|e| SqlError::internal(e.to_string()))?;
+            }
+            Err(e) => {
+                let _ = master.execute_batch("ROLLBACK;");
+                return Err(e);
+            }
+        }
+        // Ensure master's own catalog tables exist (runs its own transaction).
         initialize_db_catalog(&master)?;
         let dbs = self.list_databases_from(&master)?;
         sync_databases_cache(&master, &dbs)?;

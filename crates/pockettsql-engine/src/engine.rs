@@ -1152,8 +1152,11 @@ impl Engine {
         let eng = Arc::clone(self);
         let handle = std::thread::spawn(move || {
             while !stop_flag.load(Ordering::Relaxed) {
-                let _ = eng.run_due_agent_jobs();
                 std::thread::sleep(Duration::from_millis(250));
+                if stop_flag.load(Ordering::Relaxed) {
+                    break;
+                }
+                let _ = eng.run_due_agent_jobs();
             }
         });
         AgentSchedulerGuard {

@@ -175,7 +175,7 @@ pub async fn start_server_with_shutdown(
         .slow_query_threshold_ms
         .store(opts.slow_query_threshold_ms, Ordering::Relaxed);
     engine.set_work_mem_bytes(opts.work_mem_bytes);
-    let _agent_guard = engine.spawn_agent_scheduler();
+    let agent_guard = engine.spawn_agent_scheduler();
     let listener = TcpListener::bind(opts.addr).await?;
     let local_addr = listener.local_addr()?;
     info!(%local_addr, sql_version = ?opts.sql_version, tls_policy = ?opts.tls_policy, "pockettsql TDS server listening");
@@ -353,51 +353,14 @@ pub async fn start_server_with_shutdown(
         .map(|n| n.get())
         .unwrap_or(4)
         .clamp(2, 8);
-    let mut shard_txs: Vec<tokio::sync::mpsc::UnboundedSender<ShardJob>> =
-        Vec::with_capacity(num_shards);
+    let mut shard_txs: Vec<Option<tokio::sync::mpsc::UnboundedSender<ShardJob>>> =
+        vec![None; num_shards];
     let mut shard_threads: Vec<std::thread::JoinHandle<()>> = Vec::with_capacity(num_shards);
-    for shard_idx in 0..num_shards {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ShardJob>();
-        shard_txs.push(tx);
-        let shard_eng = Arc::clone(&engine);
-        let shard_tls = Arc::clone(&tls_config);
-        let jh = std::thread::Builder::new()
-            .name(format!("pockettsql-io-{shard_idx}"))
-            .spawn(move || {
-                pockettsql_tds::set_dedicated_io_shard(true);
-                pockettsql_engine::set_shard_conn_pool_enabled(true);
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .expect("build pockettsql I/O shard runtime");
-                let local = tokio::task::LocalSet::new();
-                rt.block_on(local.run_until(async move {
-                    while let Some((std_stream, peer, permit, conn_limits)) = rx.recv().await {
-                        let _ = std_stream.set_nonblocking(true);
-                        let Ok(stream) = TcpStream::from_std(std_stream) else {
-                            drop(permit);
-                            continue;
-                        };
-                        let eng = Arc::clone(&shard_eng);
-                        let tls = Some(Arc::clone(&shard_tls));
-                        tokio::task::spawn_local(async move {
-                            let _permit = permit;
-                            if let Err(e) =
-                                handle_connection_with_limits(stream, eng, tls, conn_limits).await
-                                && e.kind() != std::io::ErrorKind::UnexpectedEof
-                                && e.kind() != std::io::ErrorKind::ConnectionReset
-                            {
-                                error!(%peer, error = %e, "Connection error");
-                            }
-                        });
-                    }
-                }));
-                pockettsql_engine::clear_shard_conn_pool();
-            })?;
-        shard_threads.push(jh);
-    }
+    let shard_eng_base = Arc::clone(&engine);
+    let shard_tls_base = Arc::clone(&tls_config);
 
     let handle = tokio::spawn(async move {
+        let _keep_agent = agent_guard;
         let _keep_health = health_task;
         let _keep_checkpoint = checkpoint_task;
         let _keep_mmap_promote = if instance.is_directory_mode() {
@@ -461,7 +424,54 @@ pub async fn start_server_with_shutdown(
                             if let Ok(std_stream) = stream.into_std() {
                                 let idx = next_shard % shard_txs.len();
                                 next_shard = next_shard.wrapping_add(1);
-                                let _ = shard_txs[idx].send((
+                                let tx = shard_txs[idx].get_or_insert_with(|| {
+                                    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ShardJob>();
+                                    let shard_eng = Arc::clone(&shard_eng_base);
+                                    let shard_tls = Arc::clone(&shard_tls_base);
+                                    if let Ok(jh) = std::thread::Builder::new()
+                                        .name(format!("pockettsql-io-{idx}"))
+                                        .spawn(move || {
+                                            pockettsql_tds::set_dedicated_io_shard(true);
+                                            pockettsql_engine::set_shard_conn_pool_enabled(true);
+                                            let rt = tokio::runtime::Builder::new_current_thread()
+                                                .enable_all()
+                                                .build()
+                                                .expect("build pockettsql I/O shard runtime");
+                                            let local = tokio::task::LocalSet::new();
+                                            rt.block_on(local.run_until(async move {
+                                                while let Some((std_stream, peer, permit, conn_limits)) = rx.recv().await {
+                                                    let _ = std_stream.set_nonblocking(true);
+                                                    let Ok(stream) = TcpStream::from_std(std_stream) else {
+                                                        drop(permit);
+                                                        continue;
+                                                    };
+                                                    let eng = Arc::clone(&shard_eng);
+                                                    let tls = Some(Arc::clone(&shard_tls));
+                                                    tokio::task::spawn_local(async move {
+                                                        let _permit = permit;
+                                                        if let Err(e) = handle_connection_with_limits(
+                                                            stream,
+                                                            eng,
+                                                            tls,
+                                                            conn_limits,
+                                                        )
+                                                        .await
+                                                            && e.kind() != std::io::ErrorKind::UnexpectedEof
+                                                            && e.kind() != std::io::ErrorKind::ConnectionReset
+                                                        {
+                                                            error!(%peer, error = %e, "Connection error");
+                                                        }
+                                                    });
+                                                }
+                                            }));
+                                            pockettsql_engine::clear_shard_conn_pool();
+                                        })
+                                    {
+                                        shard_threads.push(jh);
+                                    }
+                                    tx
+                                });
+                                let _ = tx.send((
                                     std_stream,
                                     peer,
                                     permit,

@@ -60,16 +60,17 @@ function filter() {
     results.textContent = "No matching guides. Try “server” or “Rust”.";
 }
 $("#search").onclick = async () => {
-  dialog.showModal();
+  if (!dialog.open) dialog.showModal();
   input.focus();
   input.select();
   try {
     if (!index) {
-      pending = fetch("/search.json").then((r) => r.json());
+      pending ??= fetch("/search.json").then((r) => r.json());
       index = await pending;
     }
     filter();
   } catch {
+    pending = undefined;
     results.textContent =
       "Search unavailable. Open Documentation to browse all guides.";
   }
@@ -81,26 +82,63 @@ $("#close").onclick = () => dialog.close();
 dialog.onclick = (e) => {
   if (e.target === dialog) dialog.close();
 };
+let lastG = null;
+dialog.addEventListener("close", () => {
+  lastG = null;
+});
 document.addEventListener("keydown", async (e) => {
-  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+  if (e.defaultPrevented || e.isComposing || e.altKey) return;
+  const editing =
+    e.target.isContentEditable || e.target.matches("input, textarea, select");
+  const plain = !e.ctrlKey && !e.metaKey;
+  const key = e.key;
+  if (
+    ((e.ctrlKey || e.metaKey) && key.toLowerCase() === "k") ||
+    (!dialog.open && plain && key === "/" && !editing)
+  ) {
     e.preventDefault();
     $("#search").click();
+    return;
   }
   if (!dialog.open) return;
-  if (e.target === input && e.key === "Enter") {
+  const onResult = e.target.matches("#results a");
+  const previousG = lastG;
+  lastG = null;
+  if (onResult && plain && (key === "/" || key === "i")) {
     e.preventDefault();
-    if (!index) await pending?.catch(() => {});
-    if (dialog.open) results.querySelector("a")?.click();
+    input.focus();
+    if (key === "/") input.select();
+    return;
   }
-  if (["ArrowDown", "ArrowUp"].includes(e.key)) {
-    e.preventDefault();
-    const links = [input, ...all("#results a")];
-    links[
-      (links.indexOf(document.activeElement) +
-        (e.key === "ArrowDown" ? 1 : -1) +
-        links.length) %
-        links.length
-    ].focus();
+  const ctrl = e.ctrlKey && !e.metaKey && !e.shiftKey;
+  const next =
+    (ctrl && key === "n") ||
+    (plain && (key === "ArrowDown" || (onResult && key === "j")));
+  const prev =
+    (ctrl && key === "p") ||
+    (plain && (key === "ArrowUp" || (onResult && key === "k")));
+  const jump = onResult && plain && (key === "g" || key === "G");
+  const openFirst = e.target === input && plain && key === "Enter";
+  if (!next && !prev && !jump && !openFirst) return;
+  e.preventDefault();
+  if (!index) await pending?.catch(() => {});
+  if (!dialog.open) return;
+  const links = all("#results a");
+  if (!links.length) return;
+  if (openFirst) return links[0].click();
+  if (jump) {
+    if (key === "G" || e.shiftKey) return links.at(-1).focus();
+    if (previousG !== null && e.timeStamp - previousG < 700) links[0].focus();
+    else lastG = e.timeStamp;
+    return;
   }
+  const current = links.indexOf(document.activeElement);
+  const position =
+    current < 0
+      ? next
+        ? 0
+        : links.length - 1
+      : (current + (next ? 1 : -1) + links.length) % links.length;
+  links[position].focus();
 });
 if (!navigator.platform.includes("Mac")) $("kbd").textContent = "Ctrl K";

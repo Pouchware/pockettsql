@@ -158,6 +158,35 @@ try {
   await page.fill("dialog input", "bacpac");
   await page.keyboard.press("Enter");
   await page.waitForURL("**/docs/migration/");
+  await page.keyboard.press("/");
+  await page.keyboard.type("jkg");
+  assert.equal(await page.inputValue("dialog input"), "jkg");
+  await page.fill("dialog input", "");
+  await page.waitForSelector("#results a");
+  const press = async (key, expected) => {
+    await page.keyboard.press(key);
+    assert.equal(
+      await page.evaluate(() =>
+        [...document.querySelectorAll("#results a")].indexOf(
+          document.activeElement,
+        ),
+      ),
+      expected,
+      key,
+    );
+  };
+  await press("Control+n", 0);
+  await press("j", 1);
+  await press("k", 0);
+  await press("Control+p", docs.length - 1);
+  await press("ArrowDown", 0);
+  await press("Shift+g", docs.length - 1);
+  await press("g", docs.length - 1);
+  await press("g", 0);
+  await page.keyboard.press("i");
+  assert(await page.locator("dialog input:focus").count());
+  await page.keyboard.press("Escape");
+  await page.waitForSelector("dialog", { state: "hidden" });
   await page.locator("summary").click();
   await page.locator('.mobile a[href="/docs/benchmarks/"]').click();
   await page.waitForURL("**/docs/benchmarks/");

@@ -176,22 +176,29 @@ pub fn deobfuscate_password(bytes: &[u8]) -> String {
 pub fn append_utf16le_into(bytes: &[u8], out: &mut String) {
     let pairs = bytes.as_chunks::<2>().0;
     out.reserve(pairs.len());
-    let vec = unsafe { out.as_mut_vec() };
-    let base = vec.len();
+    // Fast safe single-pass ASCII path using a 256-byte stack chunk buffer (0 allocations, 0 unsafe).
+    let mut stack = [0u8; 256];
     let mut i = 0usize;
-    // Fast single-pass ASCII path (no per-byte capacity checks).
-    unsafe {
-        let dst = vec.as_mut_ptr().add(base);
-        while i < pairs.len() {
+    while i < pairs.len() {
+        let mut n = 0usize;
+        while i < pairs.len() && n < stack.len() {
             let lo = pairs[i][0];
             let hi = pairs[i][1];
             if (hi | (lo & 0x80)) != 0 {
                 break;
             }
-            dst.add(i).write(lo);
+            stack[n] = lo;
+            n += 1;
             i += 1;
         }
-        vec.set_len(base + i);
+        if n > 0
+            && let Ok(s) = std::str::from_utf8(&stack[..n])
+        {
+            out.push_str(s);
+        }
+        if n < stack.len() {
+            break;
+        }
     }
     if i == pairs.len() {
         return;

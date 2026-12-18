@@ -274,13 +274,9 @@ fn build_sql_batch_into(sql: &str, out: &mut Vec<u8>) {
     if sql.is_ascii() {
         let bytes = sql.as_bytes();
         let base = out.len();
-        unsafe {
-            let dst = out.as_mut_ptr().add(base);
-            for (i, &b) in bytes.iter().enumerate() {
-                dst.add(i * 2).write(b);
-                dst.add(i * 2 + 1).write(0);
-            }
-            out.set_len(base + bytes.len() * 2);
+        out.resize(base + bytes.len() * 2, 0);
+        for (dst, &b) in out[base..].chunks_exact_mut(2).zip(bytes) {
+            dst[0] = b;
         }
     } else {
         for u in sql.encode_utf16() {

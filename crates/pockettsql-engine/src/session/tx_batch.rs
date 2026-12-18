@@ -577,7 +577,14 @@ impl Session {
             Ok(b) => b,
             Err(e) => {
                 self.last_error = e.number;
-                // Parse/compile errors do NOT honor SET XACT_ABORT ON in SQL Server
+                // Parse/compile errors do NOT honor SET XACT_ABORT ON in SQL Server,
+                // except for the specific compilation error codes in Babelfish `err_handler.c`.
+                if self.xact_abort
+                    && self.trancount > 0
+                    && is_xact_abort_txn_compilation_error(e.number)
+                {
+                    let _ = self.rollback_tx(None);
+                }
                 self.metrics.record_error(e.number);
                 self.metrics
                     .record_query_duration_for_session(self.session_id, started.elapsed().as_micros() as u64);
@@ -639,7 +646,10 @@ impl Session {
                 Err(e) => {
                     self.in_execute_batch = prev_in_batch;
                     self.last_error = e.number;
-                    if self.xact_abort && self.trancount > 0 {
+                    if self.trancount > 0
+                        && ((self.xact_abort && !ignore_xact_abort_error(e.number))
+                            || is_batch_txn_aborting_error(e.number, false))
+                    {
                         let _ = self.rollback_tx(None);
                     }
                     self.metrics.record_error(e.number);

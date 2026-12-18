@@ -275,7 +275,7 @@ fn build_sql_batch_into(sql: &str, out: &mut Vec<u8>) {
         let bytes = sql.as_bytes();
         let base = out.len();
         out.resize(base + bytes.len() * 2, 0);
-        for (dst, &b) in out[base..].chunks_exact_mut(2).zip(bytes) {
+        for (dst, &b) in out[base..].as_chunks_mut::<2>().0.iter_mut().zip(bytes) {
             dst[0] = b;
         }
     } else {

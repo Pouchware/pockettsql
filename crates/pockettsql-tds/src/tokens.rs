@@ -67,7 +67,7 @@ pub fn write_us_varchar(buf: &mut Vec<u8>, s: &str) {
 fn push_ascii_as_utf16le(buf: &mut Vec<u8>, bytes: &[u8]) {
     let base = buf.len();
     buf.resize(base + bytes.len() * 2, 0);
-    for (dst, &b) in buf[base..].chunks_exact_mut(2).zip(bytes) {
+    for (dst, &b) in buf[base..].as_chunks_mut::<2>().0.iter_mut().zip(bytes) {
         dst[0] = b;
     }
 }

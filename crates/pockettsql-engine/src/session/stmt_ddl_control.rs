@@ -1585,6 +1585,8 @@ impl Session {
             self.sync_runtime_set_options();
         } else if opt.option.eq_ignore_ascii_case("ANSI_NULL_DFLT_ON") {
             self.ansi_null_dflt_on = on;
+        } else if opt.option.eq_ignore_ascii_case("ANSI_NULL_DFLT_OFF") {
+            self.ansi_null_dflt_on = !on;
         } else if opt.option.eq_ignore_ascii_case("CURSOR_CLOSE_ON_COMMIT") {
             self.cursor_close_on_commit = on;
         } else if opt.option.eq_ignore_ascii_case("NUMERIC_ROUNDABORT") {

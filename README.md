@@ -73,24 +73,24 @@ docker run --rm -p 127.0.0.1:14333:1433 -e MSSQL_SA_PASSWORD='LocalDemo42!' \
   pockettsql --host 0.0.0.0 --port 1433 --memory --health-port 8080
 ```
 
-## Performance vs. SQL Server in Docker
+## Performance vs. SQL Server 2022 in Docker
 
-Measured head-to-head on **Apple M3 Pro (11 cores, 36 GB RAM, macOS 27.2.1 arm64)** using the same official Microsoft driver (`go-mssqldb v1.8.0`) against PocketTSQL (release, disk-backed WAL `--data-dir`) and native ARM64 Azure SQL Edge in Docker (`mcr.microsoft.com/azure-sql-edge:latest`, Docker `29.8.2`):
+Measured head-to-head on **Linux x86_64** (GCP `n2-standard-8` Spot VM, 8 vCPU Intel Xeon @ 2.80 GHz, 31 GiB RAM, `pd-ssd`, Ubuntu 24.04.5 LTS) using the same official Microsoft driver (`go-mssqldb v1.8.0`) against PocketTSQL (release, disk-backed WAL `--data-dir`) and `mcr.microsoft.com/mssql/server:2022-latest` with `--network=host` (zero Docker NAT overhead):
 
-| Metric / Workload | PocketTSQL (`--data-dir`) | Azure SQL Edge (Docker ARM64) | Ratio |
+| Metric / Workload | PocketTSQL (`WAL normal`) | PocketTSQL (`WAL full`) | SQL Server 2022 (`--network=host`) |
 | --- | ---: | ---: | ---: |
-| **Artifact size** | **19.4 MiB** native binary | **2.52 GB** Docker image | **133x smaller** |
-| **Cold start to first `SELECT 1`** | **26.7 ms** | **11,320.2 ms** (11.3 s) | **424x faster** |
-| **Idle / post-load memory** | **22.4 MiB** / **84.5 MiB** RSS | **398.7 MiB** / **463.1 MiB** | **5.5–17.8x less RAM** |
-| **1-conn Point `SELECT` (ad-hoc)** | **16,620 QPS** (p50 `60 µs`) | **2,435 QPS** (p50 `325 µs`) | **6.8x** |
-| **1-conn Point `SELECT` (`sp_executesql`)** | **15,990 QPS** (p50 `59 µs`) | **4,872 QPS** (p50 `201 µs`) | **3.3x** |
-| **1-conn `INSERT` (autocommit)** | **5,723 QPS** (p50 `171 µs`) | **669 QPS** (p50 `1.35 ms`) | **8.6x** |
-| **16-conn Concurrent `SELECT`** | **59,463 QPS** (p50 `204 µs`) | **22,043 QPS** (p50 `631 µs`) | **2.7x** |
-| **64-conn Concurrent `SELECT`** | **41,338 QPS** (p50 `774 µs`) | **9,785 QPS** (p50 `1.44 ms`) | **4.2x** |
-| **16-conn Concurrent `UPDATE`** | **15,454 QPS** (p50 `198 µs`) | **2,674 QPS** (p50 `5.06 ms`) | **5.8x** |
-| **64-conn Concurrent `UPDATE`** | **10,718 QPS** (p50 `366 µs`) | **6,562 QPS** (p50 `7.40 ms`) | **1.6x** |
+| **Artifact size** | **23.8 MiB** binary | **23.8 MiB** binary | **2.2 GB** Docker image |
+| **Cold start to first `SELECT 1`** | **159.6 ms** | **160.7 ms** | **6,194.6 ms** (6.2 s) |
+| **Idle / post-load memory** | **25.3 MiB** / **275.6 MiB** RSS | **25.5 MiB** / **275.5 MiB** RSS | **846.5 MiB** / **904.1 MiB** |
+| **1-conn Point `SELECT` (ad-hoc)** | **5,974 QPS** (p50 `159 µs`) | **6,147 QPS** (p50 `157 µs`) | **2,761 QPS** (p50 `363 µs`) |
+| **1-conn Point `SELECT` (`sp_executesql`)** | **5,199 QPS** (p50 `193 µs`) | **5,583 QPS** (p50 `185 µs`) | **3,135 QPS** (p50 `300 µs`) |
+| **1-conn `INSERT` (autocommit)** | **1,476 QPS** (p50 `638 µs`) | **431 QPS** (p50 `2.28 ms`) | **449 QPS** (p50 `2.18 ms`) |
+| **16-conn Concurrent `SELECT`** | **26,653 QPS** (p50 `383 µs`) | **24,319 QPS** (p50 `406 µs`) | **18,429 QPS** (p50 `794 µs`) |
+| **64-conn Concurrent `SELECT`** | **18,512 QPS** (p50 `1.30 ms`) | **18,798 QPS** (p50 `1.24 ms`) | **19,288 QPS** (p50 `2.84 ms`) |
+| **16-conn Concurrent `UPDATE`** | **3,430 QPS** (p50 `3.50 ms`) | **612 QPS** (p50 `3.21 ms`) | **5,592 QPS** (p50 `2.78 ms`) |
+| **64-conn Concurrent `UPDATE`** | **3,286 QPS** (p50 `16.96 ms`) | **633 QPS** (p50 `10.35 ms`) | **10,522 QPS** (p50 `5.54 ms`) |
 
-See the [performance guide](docs/performance.md) for full p50/p99 latency numbers, durability/tail-latency trade-offs, internal Rust zero-allocation benchmarks (up to **2.21M QPS** 1T / **10.51M QPS** 8T in-process), and exact reproduction commands using [`tests/go-compat/cmd/bench/main.go`](tests/go-compat/cmd/bench/main.go).
+PocketTSQL wins on startup (**39x**), footprint (**92x** smaller, **33x** less idle RAM), and 1–16 connection point reads (**1.4x–2.2x**). SQL Server 2022 wins on high-concurrency single-database writes (`16–64` concurrent `UPDATE`s) and tighter 64-connection p99 tail latency. See the [performance guide](docs/performance.md) for full p50/p99 latency numbers, macOS Apple Silicon native vs. Docker results, internal Rust zero-allocation benchmarks, and reproduction commands using [`tests/go-compat/cmd/bench/main.go`](tests/go-compat/cmd/bench/main.go).
 
 ## Compatibility
 

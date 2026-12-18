@@ -325,6 +325,40 @@ impl Instance {
         count
     }
 
+    /// Epoch-gated non-blocking `PASSIVE` WAL checkpoint for Directory databases whose write epoch
+    /// advanced since `last_epochs`. Promotes hot WAL pages into the lock-free `mmap` main `.db`
+    /// B-tree without shutting down `WriteCoordinator` or stalling active readers/writers.
+    pub fn passive_checkpoint_dirty_dbs(&self, last_epochs: &mut HashMap<String, u64>) -> usize {
+        if !matches!(self.mode, StorageMode::Directory(_)) {
+            return 0;
+        }
+        let dirty: Vec<(String, u64)> = {
+            let guard = self.db_write_epochs.read();
+            guard
+                .iter()
+                .filter_map(|(k, v)| {
+                    let cur = v.load(Ordering::Acquire);
+                    let prev = last_epochs.get(k).copied().unwrap_or(0);
+                    (cur > prev).then(|| (k.clone(), cur))
+                })
+                .collect()
+        };
+        if dirty.is_empty() {
+            return 0;
+        }
+        let mut count = 0usize;
+        for (name, epoch) in dirty {
+            let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(name.clone(), "sa")));
+            if let Ok(conn) = self.open_raw_db(&name, rt)
+                && conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);").is_ok()
+            {
+                last_epochs.insert(name, epoch);
+                count += 1;
+            }
+        }
+        count
+    }
+
     pub fn total_disk_bytes(&self) -> u64 {
         let StorageMode::Directory(dir) = &self.mode else {
             return 0;

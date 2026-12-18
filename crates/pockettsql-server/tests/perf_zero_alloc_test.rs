@@ -999,3 +999,227 @@ async fn raw_sqlite_vs_pockettsql_engine_qps() {
         (pockettsql_rpc_8t_qps / raw_8t_tx_qps) * 100.0,
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn write_qps_and_tls_64conn_benchmark() {
+    let _serial_guard = PERF_TEST_MUTEX.lock().await;
+    let dir = TempDirGuard::new("pockettsql_write_tls");
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let (addr, _health, srv_handle) = start_server_with_shutdown(
+        ServerOptions {
+            storage: ServerStorage::Directory(dir.0.clone()),
+            sa_password: Some("PerfPass!2026".to_string()),
+            tls_policy: TlsPolicy::Optional,
+            ..Default::default()
+        },
+        shutdown_rx,
+    )
+    .await
+    .unwrap();
+
+    let plain_cfg = TdsClientConfig {
+        host: "127.0.0.1".to_string(),
+        port: addr.port(),
+        user: "sa".to_string(),
+        password: "PerfPass!2026".to_string(),
+        database: "master".to_string(),
+        encrypt: TdsEncryptMode::Disable,
+        trust_server_certificate: true,
+        connect_timeout: Duration::from_secs(15),
+        query_timeout: Duration::from_secs(60),
+        ..Default::default()
+    };
+
+    {
+        let mut setup = TdsClient::connect(plain_cfg.clone()).await.unwrap();
+        setup
+            .query(
+                "CREATE TABLE dbo.WriteBench (
+                    Id INT PRIMARY KEY,
+                    Val INT NOT NULL,
+                    Tag NVARCHAR(64) NOT NULL
+                );
+                CREATE TABLE dbo.TlsBench (
+                    Id INT PRIMARY KEY,
+                    Val INT NOT NULL,
+                    Payload NVARCHAR(100) NOT NULL
+                );
+                ;WITH N AS (
+                    SELECT 1 AS n UNION ALL SELECT n + 1 FROM N WHERE n < 2000
+                )
+                INSERT INTO dbo.TlsBench (Id, Val, Payload)
+                SELECT n, n * 3, CONCAT(N'tls_', CAST(n AS NVARCHAR(16))) FROM N
+                OPTION (MAXRECURSION 2000);
+                CHECKPOINT;",
+            )
+            .await
+            .unwrap();
+    }
+
+    // 1) 1-conn sequential INSERT QPS (2,000 rows)
+    const W1_ITERS: usize = 2000;
+    let w1_qps = {
+        let mut c = TdsClient::connect(plain_cfg.clone()).await.unwrap();
+        let t0 = Instant::now();
+        for i in 1..=W1_ITERS {
+            let sql = format!("INSERT INTO dbo.WriteBench (Id, Val, Tag) VALUES ({i}, {}, N't{i}')", i * 10);
+            c.query(&sql).await.unwrap();
+        }
+        W1_ITERS as f64 / t0.elapsed().as_secs_f64()
+    };
+
+    // 2) 64-conn concurrent UPDATE QPS (64 * 200 = 12,800 updates via WriteCoordinator group commit)
+    const W64_CONNS: usize = 64;
+    const W64_ITERS: usize = 200;
+    let w64_qps = {
+        let mut clients = Vec::with_capacity(W64_CONNS);
+        for _ in 0..W64_CONNS {
+            clients.push(TdsClient::connect(plain_cfg.clone()).await.unwrap());
+        }
+        // Brief warmup so all 64 connections have L1 compiled write plan & writer handle cached.
+        let mut wset = tokio::task::JoinSet::new();
+        for (idx, mut c) in clients.into_iter().enumerate() {
+            wset.spawn(async move {
+                for i in 0..5 {
+                    let id = ((idx * 31 + i) % W1_ITERS) + 1;
+                    let sql = format!("UPDATE dbo.WriteBench SET Val = {} WHERE Id = {id}", i);
+                    c.query(&sql).await.unwrap();
+                }
+                c
+            });
+        }
+        let mut warm = Vec::with_capacity(W64_CONNS);
+        while let Some(r) = wset.join_next().await {
+            warm.push(r.unwrap());
+        }
+        let t0 = Instant::now();
+        let mut set = tokio::task::JoinSet::new();
+        for (idx, mut c) in warm.into_iter().enumerate() {
+            set.spawn(async move {
+                for i in 0..W64_ITERS {
+                    let id = ((idx * 31 + i) % W1_ITERS) + 1;
+                    let val = (idx * 1000 + i) as i32;
+                    let sql = format!("UPDATE dbo.WriteBench SET Val = {val} WHERE Id = {id}");
+                    c.query(&sql).await.unwrap();
+                }
+            });
+        }
+        while let Some(r) = set.join_next().await {
+            r.unwrap();
+        }
+        (W64_CONNS * W64_ITERS) as f64 / t0.elapsed().as_secs_f64()
+    };
+
+    // 3) Raw SQLite WAL vs pockettsql Engine in-process 1-conn auto-commit INSERT (same NORMAL sync, 2,000 rows)
+    let (raw_w1_qps, inproc_w1_qps) = {
+        let raw_dir = TempDirGuard::new("pockettsql_raw_write");
+        let conn = rusqlite::Connection::open(raw_dir.0.join("raw.db")).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY;
+             CREATE TABLE WriteBench (Id INTEGER PRIMARY KEY, Val INTEGER NOT NULL, Tag TEXT NOT NULL);",
+        )
+        .unwrap();
+        let mut stmt = conn
+            .prepare_cached("INSERT INTO WriteBench (Id, Val, Tag) VALUES (?1, ?2, ?3)")
+            .unwrap();
+        let t0 = Instant::now();
+        for i in 1..=W1_ITERS {
+            stmt.execute(rusqlite::params![i as i64, (i * 10) as i64, format!("t{i}")])
+                .unwrap();
+        }
+        let raw_qps = W1_ITERS as f64 / t0.elapsed().as_secs_f64();
+
+        let eng_dir = TempDirGuard::new("pockettsql_inproc_write");
+        let inst = Arc::new(Instance::open_dir(&eng_dir.0).unwrap());
+        let eng = Engine::new(Arc::clone(&inst));
+        let mut sess = eng.open_session("master", "sa").unwrap();
+        sess.execute_batch(
+            "CREATE TABLE dbo.WriteBench (Id INT PRIMARY KEY, Val INT NOT NULL, Tag NVARCHAR(64) NOT NULL);",
+        )
+        .unwrap();
+        // Warm up 1st insert so compiled write plan is cached
+        let _ = sess
+            .execute_compiled_dml_fast(
+                "INSERT INTO dbo.WriteBench (Id, Val, Tag) VALUES (0, 0, N't0')",
+                "",
+                &[],
+            )
+            .unwrap();
+        let t1 = Instant::now();
+        for i in 1..=W1_ITERS {
+            let tag = format!("t{i}");
+            let args = [
+                ("@p0", FastRpcVal::Int(i as i64)),
+                ("@p1", FastRpcVal::Int((i * 10) as i64)),
+                ("@p2", FastRpcVal::Str(&tag)),
+            ];
+            let out = sess
+                .execute_compiled_dml_fast(
+                    "INSERT INTO dbo.WriteBench (Id, Val, Tag) VALUES (@p0, @p1, @p2)",
+                    "@p0 INT, @p1 INT, @p2 NVARCHAR(64)",
+                    &args,
+                )
+                .unwrap();
+            assert!(out.is_some());
+        }
+        let inproc_qps = W1_ITERS as f64 / t1.elapsed().as_secs_f64();
+        (raw_qps, inproc_qps)
+    };
+
+    // 4) 64-conn TLS (Encrypt=Require, TDS 7.4 TLS) Pure-OLTP SELECT QPS (64 * 250 = 16,000 queries)
+    const TLS_CONNS: usize = 64;
+    const TLS_ITERS: usize = 250;
+    let tls_cfg = TdsClientConfig {
+        encrypt: TdsEncryptMode::Require,
+        ..plain_cfg.clone()
+    };
+    let tls_64_qps = {
+        let mut clients = Vec::with_capacity(TLS_CONNS);
+        for _ in 0..TLS_CONNS {
+            clients.push(TdsClient::connect(tls_cfg.clone()).await.unwrap());
+        }
+        // Warmup
+        let mut wset = tokio::task::JoinSet::new();
+        for (idx, mut c) in clients.into_iter().enumerate() {
+            wset.spawn(async move {
+                for i in 0..20 {
+                    let id = ((idx * 17 + i) % 2000) + 1;
+                    let sql = format!("SELECT Id, Val, Payload FROM dbo.TlsBench WHERE Id = {id}");
+                    let rs = c.query(&sql).await.unwrap();
+                    debug_assert_eq!(rs.rows.len(), 1);
+                }
+                c
+            });
+        }
+        let mut warm = Vec::with_capacity(TLS_CONNS);
+        while let Some(r) = wset.join_next().await {
+            warm.push(r.unwrap());
+        }
+        let t0 = Instant::now();
+        let mut set = tokio::task::JoinSet::new();
+        for (idx, mut c) in warm.into_iter().enumerate() {
+            set.spawn(async move {
+                for i in 0..TLS_ITERS {
+                    let id = ((idx * 17 + i) % 2000) + 1;
+                    let sql = format!("SELECT Id, Val, Payload FROM dbo.TlsBench WHERE Id = {id}");
+                    let rs = c.query(&sql).await.unwrap();
+                    debug_assert_eq!(rs.rows.len(), 1);
+                }
+            });
+        }
+        while let Some(r) = set.join_next().await {
+            r.unwrap();
+        }
+        (TLS_CONNS * TLS_ITERS) as f64 / t0.elapsed().as_secs_f64()
+    };
+
+    println!(
+        "[write_and_tls_bench] 1-conn INSERT: raw_sqlite={raw_w1_qps:.0} QPS | pockettsql_inproc={inproc_w1_qps:.0} QPS ({:.1}%) | pockettsql_tcp={w1_qps:.0} QPS",
+        (inproc_w1_qps / raw_w1_qps) * 100.0
+    );
+    println!("[write_and_tls_bench] 64-conn UPDATE (group commit): pockettsql={w64_qps:.0} QPS");
+    println!("[write_and_tls_bench] 64-conn TLS (Encrypt=Require) SELECT: pockettsql={tls_64_qps:.0} QPS");
+
+    let _ = shutdown_tx.send(true);
+    let _ = srv_handle.await;
+}

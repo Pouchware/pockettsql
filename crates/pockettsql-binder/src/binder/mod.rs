@@ -489,6 +489,8 @@ pub struct BoundQuery {
 pub struct BoundWrite {
     pub sql: String,
     pub params: Vec<SqlValue>,
+    pub param_origins: Vec<BoundParamOrigin>,
+    pub has_volatile_sysvar: bool,
     pub output_columns: Vec<ColumnMeta>,
     pub output_into: Option<(String, Vec<String>)>,
     pub track_identity: bool,

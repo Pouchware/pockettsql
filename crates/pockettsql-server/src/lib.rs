@@ -388,6 +388,34 @@ pub async fn start_server_with_shutdown(
     let handle = tokio::spawn(async move {
         let _keep_health = health_task;
         let _keep_checkpoint = checkpoint_task;
+        let _keep_mmap_promote = if instance.is_directory_mode() {
+            let mp_inst = Arc::clone(&instance);
+            let mp_stop = Arc::clone(&shutting_down);
+            Some(tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(Duration::from_secs(2));
+                ticker.tick().await;
+                let mut last_epochs: std::collections::HashMap<String, u64> =
+                    std::collections::HashMap::new();
+                loop {
+                    ticker.tick().await;
+                    if mp_stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let inst = Arc::clone(&mp_inst);
+                    let mut epochs = std::mem::take(&mut last_epochs);
+                    if let Ok(updated) = tokio::task::spawn_blocking(move || {
+                        let _ = inst.passive_checkpoint_dirty_dbs(&mut epochs);
+                        epochs
+                    })
+                    .await
+                    {
+                        last_epochs = updated;
+                    }
+                }
+            }))
+        } else {
+            None
+        };
         let mut next_shard = 0usize;
         loop {
             tokio::select! {

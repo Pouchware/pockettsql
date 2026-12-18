@@ -12,7 +12,7 @@ You’ll need a current stable Rust toolchain and the Go version of Microsoft’
 
 ### 1. Start a temporary database
 
-```sh
+```bash
 git clone https://github.com/ilyasakin/pockettsql.git
 cd pockettsql
 MSSQL_SA_PASSWORD='LocalDemo42!' cargo run --locked -p pockettsql-server -- \
@@ -25,7 +25,7 @@ Wait for the server to report that it is listening, then leave this terminal ope
 
 In another terminal, create a table variable and pick the highest score.
 
-```sh
+```bash
 SQLCMDPASSWORD='LocalDemo42!' sqlcmd -S 127.0.0.1,14333 -U sa -N disable -Q "
 DECLARE @scores TABLE (player NVARCHAR(20), points INT);
 INSERT INTO @scores VALUES (N'Ada', 42), (N'Lin', 57);
@@ -60,7 +60,7 @@ The demo password and unencrypted connection are for loopback testing only. Use 
 
 Prefer Docker? Build the [image](Dockerfile) from the repository root. Stop the quick-start server first to free port 14333.
 
-```sh
+```bash
 docker build -t pockettsql .
 docker run --rm -p 127.0.0.1:14333:1433 -e MSSQL_SA_PASSWORD='LocalDemo42!' \
   pockettsql --host 0.0.0.0 --port 1433 --memory --health-port 8080
@@ -80,19 +80,19 @@ PocketTSQL cannot execute CLR assemblies or perform native Windows SSPI authenti
 
 Start with a compatibility report for your schema. Replace `schema.sql` with the path to your script or DacFx `.bacpac` file.
 
-```sh
+```bash
 cargo run -p pockettsql-migrate -- assess --input schema.sql --format text
 ```
 
 To preview an offline import without writing database files, run a dry run.
 
-```sh
+```bash
 cargo run -p pockettsql-migrate -- bacpac --input AppDb.bacpac --dry-run
 ```
 
 To import into a new directory and verify row counts, run the following command. Start the server with `--data-dir ./imported` to open the imported database.
 
-```sh
+```bash
 cargo run -p pockettsql-migrate -- bacpac --input AppDb.bacpac \
   --db AppDb --data-dir ./imported --verify
 ```

@@ -844,3 +844,11 @@ h2 {
     font-size: 11px;
   }
 }
+.refined .intro h1 {
+  margin-bottom: 12px;
+}
+.refined .intro .tagline {
+  font: italic clamp(21px, 2vw, 28px) / 1.3 SerifDisplay, serif;
+  color: var(--accent);
+  margin-bottom: 20px;
+}

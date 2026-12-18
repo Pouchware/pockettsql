@@ -366,6 +366,15 @@ impl<'a> Parser<'a> {
             return Ok(Stmt::Exec(self.parse_exec()?));
         }
         if self.eat_kw("OPEN") {
+            if self.eat_kw("MASTER") {
+                self.expect_kw("KEY")?;
+                self.expect_kw("DECRYPTION")?;
+                self.expect_kw("BY")?;
+                self.expect_kw("PASSWORD")?;
+                self.expect_tok(&TokenKind::Eq)?;
+                let _ = self.parse_ident_or_string()?;
+                return Ok(Stmt::NoOp);
+            }
             if self.eat_kw("SYMMETRIC") {
                 self.expect_kw("KEY")?;
                 let name = self.parse_identifier()?;
@@ -408,6 +417,10 @@ impl<'a> Parser<'a> {
             });
         }
         if self.eat_kw("CLOSE") {
+            if self.eat_kw("MASTER") {
+                self.expect_kw("KEY")?;
+                return Ok(Stmt::NoOp);
+            }
             if self.eat_kw("SYMMETRIC") {
                 self.expect_kw("KEY")?;
                 let name = self.parse_identifier()?;

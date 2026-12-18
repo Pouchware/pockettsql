@@ -1278,7 +1278,22 @@ impl Session {
                                 d.sql_type.clone(),
                                 coerce_value(p.value.clone(), &d.sql_type)?,
                             ),
-                            None => (d.sql_type.clone(), SqlValue::Null),
+                            None => {
+                                if let Some(def_expr) = &d.default_init {
+                                    let dv = self.eval_expr_typed(def_expr, Some(&d.sql_type))?;
+                                    (d.sql_type.clone(), dv)
+                                } else {
+                                    let clean_name = d.orig_name.trim_start_matches('@');
+                                    return Err(SqlError::new(
+                                        8178,
+                                        16,
+                                        1,
+                                        format!(
+                                            "The parameterized query '({pdef_trimmed}){stmt_sql}' expects the parameter '@{clean_name}', which was not supplied."
+                                        ),
+                                    ));
+                                }
+                            }
                         };
                         if provided.map(|p| p.is_output).unwrap_or(false) {
                             output_names.push((

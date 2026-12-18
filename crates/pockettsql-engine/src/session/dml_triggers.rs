@@ -1177,13 +1177,14 @@ impl Session {
             self.last_identity = Some(self.conn.last_insert_rowid());
         }
         update_explicit_identity(self, Some(&inserted_rows), Some(&meta));
+        self.fire_triggers_for_event(&meta, TriggerEvent::Insert, &inserted_rows, &[], outputs)?;
         if !self.nocount {
             outputs.push(ExecOutput::RowCount {
                 count,
                 is_select: false,
             });
         }
-        self.fire_triggers_for_event(&meta, TriggerEvent::Insert, &inserted_rows, &[], outputs)
+        Ok(())
     }
 
     pub(super) fn exec_update_with_triggers(
@@ -1381,12 +1382,6 @@ impl Session {
 
         let count = inserted_rows.len() as u64;
         self.rowcount = count as i32;
-        if !self.nocount {
-            outputs.push(ExecOutput::RowCount {
-                count,
-                is_select: false,
-            });
-        }
         let mut updated_col_names: Vec<String> = upd
             .assignments
             .iter()
@@ -1404,6 +1399,12 @@ impl Session {
                 &updated_col_names,
                 outputs,
             )?;
+        }
+        if !self.nocount {
+            outputs.push(ExecOutput::RowCount {
+                count,
+                is_select: false,
+            });
         }
         Ok(())
     }
@@ -1460,13 +1461,14 @@ impl Session {
         };
         let count = deleted_rows.len() as u64;
         self.rowcount = count as i32;
+        self.fire_triggers_for_event(&meta, TriggerEvent::Delete, &[], &deleted_rows, outputs)?;
         if !self.nocount {
             outputs.push(ExecOutput::RowCount {
                 count,
                 is_select: false,
             });
         }
-        self.fire_triggers_for_event(&meta, TriggerEvent::Delete, &[], &deleted_rows, outputs)
+        Ok(())
     }
 
     pub(super) fn fire_triggers_for_event(

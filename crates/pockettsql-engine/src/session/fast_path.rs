@@ -13,6 +13,7 @@ impl Session {
                     orig_name: Box::from(vd.name.as_str()),
                     name_lower: Box::from(vd.name.to_ascii_lowercase().as_str()),
                     sql_type: vd.sql_type.clone(),
+                    default_init: vd.init.clone(),
                 })
                 .collect()
         } else {
@@ -56,6 +57,7 @@ impl Session {
             || self.isolation_level != IsolationLevel::ReadCommitted
             || !self.user_stack.is_empty()
             || (pdef_trimmed.is_empty() && !self.vars.is_empty())
+            || (!pdef_trimmed.is_empty() && rpc_args.is_empty())
             || sql.len() > 8192
             || pdef.len() > 2048
         {
@@ -478,6 +480,7 @@ impl Session {
             || self.instance.has_wal_archiver()
             || self.instance.has_replication_hook()
             || (pdef_trimmed.is_empty() && !self.vars.is_empty())
+            || (!pdef_trimmed.is_empty() && rpc_args.is_empty())
             || sql.len() > 8192
             || pdef.len() > 2048
         {

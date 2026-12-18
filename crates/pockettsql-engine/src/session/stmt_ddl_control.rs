@@ -2035,7 +2035,7 @@ impl Session {
                         .instance
                         .open_database_connection(&canonical, Arc::clone(&self.runtime))?;
                     self.fast_stmts.clear();
-                    self.conn = new_conn;
+                    self.conn.replace(new_conn);
                     self.attach_scalar_udf_hook();
                     self.refresh_db_schema_handle(&canonical);
                 }
@@ -2079,7 +2079,7 @@ impl Session {
                             .instance
                             .open_database_connection(&canonical, Arc::clone(&self.runtime))?;
                         self.fast_stmts.clear();
-                        self.conn = new_conn;
+                        self.conn.replace(new_conn);
                         self.attach_scalar_udf_hook();
                         self.refresh_db_schema_handle(&canonical);
                     }

@@ -8,5 +8,7 @@ pub mod sys_procs;
 
 pub use engine::{CompiledSelectPlan, CompiledWritePlan, Engine, EngineMetrics};
 pub use rpc::{CompiledRowSink, FastCellRef, FastRpcVal, RpcCall, RpcParam};
-pub use session::{CompiledDmlOutcome, Session};
+pub use session::{
+    CompiledDmlOutcome, Session, clear_shard_conn_pool, set_shard_conn_pool_enabled,
+};
 

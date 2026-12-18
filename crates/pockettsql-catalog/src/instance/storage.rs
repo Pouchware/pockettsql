@@ -350,10 +350,18 @@ impl Instance {
         for (name, epoch) in dirty {
             let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(name.clone(), "sa")));
             if let Ok(conn) = self.open_raw_db(&name, rt)
-                && conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);").is_ok()
+                && let Ok((busy, log_frames, checkpointed)) = conn.query_row(
+                    "PRAGMA wal_checkpoint(PASSIVE);",
+                    [],
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
+                )
             {
-                last_epochs.insert(name, epoch);
-                count += 1;
+                if busy == 0 && checkpointed >= log_frames {
+                    last_epochs.insert(name, epoch);
+                }
+                if checkpointed > 0 {
+                    count += 1;
+                }
             }
         }
         count

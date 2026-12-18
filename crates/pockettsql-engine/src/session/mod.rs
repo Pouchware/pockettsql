@@ -246,6 +246,30 @@ pub fn clear_shard_conn_pool() {
     SHARD_CONN_POOL.with(|p| p.borrow_mut().clear());
 }
 
+/// Release any open `BEGIN DEFERRED` WAL read snapshots held by idle connections in this
+/// I/O shard's thread-local pool so background `PRAGMA wal_checkpoint(PASSIVE)` is never
+/// pinned behind a stale reader snapshot from an earlier read workload.
+#[inline]
+pub fn release_shard_read_snapshots() {
+    SHARD_CONN_POOL.with(|p| {
+        let mut v = p.borrow_mut();
+        for e in v.iter_mut() {
+            if e.read_snapshot_active {
+                e.read_snapshot_active = false;
+                let _ = unsafe {
+                    rusqlite::ffi::sqlite3_exec(
+                        e.conn.handle(),
+                        c"COMMIT;".as_ptr(),
+                        None,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    )
+                };
+            }
+        }
+    });
+}
+
 #[inline]
 fn is_shard_conn_pool_enabled() -> bool {
     SHARD_CONN_POOL_ENABLED.with(|c| c.get())
@@ -969,6 +993,11 @@ impl Session {
             || !self.attached_dbs.borrow().is_empty()
         {
             return;
+        }
+        if self.read_snap_active
+            && self.read_snap_epoch != self.db_write_epoch.load(Ordering::Acquire)
+        {
+            self.release_read_snapshot();
         }
         let Some(raw_conn) = self.conn.take() else {
             return;

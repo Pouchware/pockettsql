@@ -472,9 +472,13 @@ fn open_writer_conn(
     } else {
         " PRAGMA mmap_size = 268435456;"
     };
+    // Disable synchronous `wal_autocheckpoint` on the dedicated single-writer thread:
+    // under sustained 1M-row random UPDATEs, a synchronous 1000-page autocheckpoint stalls
+    // the writer for ~80-95ms every 1000 dirty pages. Background non-blocking PASSIVE
+    // checkpoints in the server keep WAL bounded without blocking group-commit batches.
     let pragmas = format!(
-        "PRAGMA journal_mode = WAL; PRAGMA synchronous = {sync_kw}; PRAGMA cache_size = {}; PRAGMA wal_autocheckpoint = {}; PRAGMA temp_store = MEMORY; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 15000;{mmap_pragma}",
-        sc.cache_size_kb, sc.wal_autocheckpoint
+        "PRAGMA journal_mode = WAL; PRAGMA synchronous = {sync_kw}; PRAGMA cache_size = {}; PRAGMA wal_autocheckpoint = 0; PRAGMA temp_store = MEMORY; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 15000;{mmap_pragma}",
+        sc.cache_size_kb
     );
     conn.execute_batch(&pragmas)?;
     conn.set_prepared_statement_cache_capacity(128);
@@ -661,6 +665,8 @@ fn writer_loop(
     let mut stmt_cache = WriterStmtCache::new();
     let mut batch: Vec<WriteRequest> = Vec::with_capacity(256);
     let mut outcomes: Vec<(WriteReply, WriteResult)> = Vec::with_capacity(256);
+    let mut ops_since_ckpt: u64 = 0;
+    let mut last_ckpt = std::time::Instant::now();
 
     loop {
         batch.clear();
@@ -692,6 +698,7 @@ fn writer_loop(
         }
 
         if !batch.is_empty() {
+            let batch_ops = batch.len() as u64;
             execute_group_commit_batch(
                 &mut conn,
                 &mut stmt_cache,
@@ -700,6 +707,25 @@ fn writer_loop(
                 &coord,
                 write_epoch.as_deref(),
             );
+            ops_since_ckpt = ops_since_ckpt.saturating_add(batch_ops);
+            if ops_since_ckpt >= 16_000
+                || (ops_since_ckpt >= 2_000
+                    && last_ckpt.elapsed() >= std::time::Duration::from_millis(500))
+            {
+                let mut log_frames: std::ffi::c_int = 0;
+                let mut ckpt_frames: std::ffi::c_int = 0;
+                unsafe {
+                    rusqlite::ffi::sqlite3_wal_checkpoint_v2(
+                        conn.handle(),
+                        std::ptr::null(),
+                        rusqlite::ffi::SQLITE_CHECKPOINT_PASSIVE,
+                        &mut log_frames,
+                        &mut ckpt_frames,
+                    );
+                }
+                ops_since_ckpt = 0;
+                last_ckpt = std::time::Instant::now();
+            }
         }
 
         if let Some(ack) = shutdown_ack {

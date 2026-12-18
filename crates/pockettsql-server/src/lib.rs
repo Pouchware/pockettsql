@@ -404,7 +404,7 @@ pub async fn start_server_with_shutdown(
             let mp_inst = Arc::clone(&instance);
             let mp_stop = Arc::clone(&shutting_down);
             Some(tokio::spawn(async move {
-                let mut ticker = tokio::time::interval(Duration::from_secs(2));
+                let mut ticker = tokio::time::interval(Duration::from_millis(500));
                 ticker.tick().await;
                 let mut last_epochs: std::collections::HashMap<String, u64> =
                     std::collections::HashMap::new();

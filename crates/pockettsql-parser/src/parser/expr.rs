@@ -379,6 +379,17 @@ impl<'a> Parser<'a> {
             self.advance();
             self.expect_kw("FOR")?;
             let seq = self.parse_object_name()?;
+            if self.eat_kw("OVER") && self.eat_tok(&TokenKind::LParen) {
+                let mut depth = 1usize;
+                while depth > 0 && !self.is_eof() {
+                    if self.check_tok(&TokenKind::LParen) {
+                        depth += 1;
+                    } else if self.check_tok(&TokenKind::RParen) {
+                        depth -= 1;
+                    }
+                    self.advance();
+                }
+            }
             return Ok(Expr::NextValueFor(seq));
         }
         if self.eat_tok(&TokenKind::LParen) {

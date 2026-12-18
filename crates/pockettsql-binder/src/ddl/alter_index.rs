@@ -165,6 +165,17 @@ pub fn execute_alter_table(conn: &Connection, stmt: &AlterTableStmt) -> Result<(
                 else {
                     return Err(SqlError::invalid_column(&col.name));
                 };
+                if let Some(ref coll) = col.collation
+                    && !coll.eq_ignore_ascii_case("DATABASE_DEFAULT")
+                    && pockettsql_types::canonical_collation_name(coll).is_none()
+                {
+                    return Err(SqlError::new(
+                        448,
+                        16,
+                        1,
+                        format!("Invalid collation '{coll}'."),
+                    ));
+                }
                 let (eff_ty, alias_nullable) =
                     pockettsql_catalog::resolve_sql_type_alias(conn, &col.sql_type)?;
                 let eff_nullable = col.nullable.or(alias_nullable);

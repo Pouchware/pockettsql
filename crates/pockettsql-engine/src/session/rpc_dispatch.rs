@@ -851,6 +851,49 @@ impl Session {
                 "XP_QV" | "DBO.XP_QV" | "SYS.XP_QV" | "MASTER.DBO.XP_QV" => {
                     self.run_xp_qv(&mut outputs)?;
                 }
+                "SP_HELPTRIGGER" | "DBO.SP_HELPTRIGGER" | "SYS.SP_HELPTRIGGER" => {
+                    self.run_sp_helptrigger(&call.params, &mut outputs)?;
+                }
+                "SP_HELPSTATS" | "DBO.SP_HELPSTATS" | "SYS.SP_HELPSTATS" => {
+                    self.run_sp_helpstats(&call.params, &mut outputs)?;
+                }
+                "SP_HELPFILEGROUP" | "DBO.SP_HELPFILEGROUP" | "SYS.SP_HELPFILEGROUP" => {
+                    self.run_sp_helpfilegroup(&mut outputs)?;
+                }
+                "SP_HELPSRVROLE" | "DBO.SP_HELPSRVROLE" | "SYS.SP_HELPSRVROLE" => {
+                    self.run_sp_helpsrvrole(&mut outputs)?;
+                }
+                "SP_HELPLANGUAGE" | "DBO.SP_HELPLANGUAGE" | "SYS.SP_HELPLANGUAGE" => {
+                    self.run_sp_helplanguage(&call.params, &mut outputs)?;
+                }
+                "SP_DBCMPTLEVEL" | "DBO.SP_DBCMPTLEVEL" | "SYS.SP_DBCMPTLEVEL" => {
+                    self.run_sp_dbcmptlevel(&call.params, &mut outputs)?;
+                }
+                "SP_VALIDNAME" | "DBO.SP_VALIDNAME" | "SYS.SP_VALIDNAME" => {
+                    self.run_sp_validname(&call.params)?;
+                }
+                "SP_SEQUENCE_GET_RANGE"
+                | "DBO.SP_SEQUENCE_GET_RANGE"
+                | "SYS.SP_SEQUENCE_GET_RANGE" => {
+                    self.run_sp_sequence_get_range(&call.params, &mut outputs)?;
+                }
+                "SP_SETTRIGGERORDER" | "DBO.SP_SETTRIGGERORDER" | "SYS.SP_SETTRIGGERORDER" => {
+                    self.run_sp_settriggerorder(&call.params)?;
+                }
+                "SP_ADDLOGIN" | "DBO.SP_ADDLOGIN" | "SYS.SP_ADDLOGIN" => {
+                    self.run_sp_addlogin(&call.params)?;
+                }
+                "SP_DROPLOGIN" | "DBO.SP_DROPLOGIN" | "SYS.SP_DROPLOGIN" => {
+                    self.run_sp_droplogin(&call.params)?;
+                }
+                "SP_QUERY_STORE_FLUSH_DB"
+                | "DBO.SP_QUERY_STORE_FLUSH_DB"
+                | "SYS.SP_QUERY_STORE_FLUSH_DB" => {
+                    let _ = self.flush_query_store_for_current_db();
+                }
+                "XP_MSVER" | "DBO.XP_MSVER" | "SYS.XP_MSVER" | "MASTER.DBO.XP_MSVER" => {
+                    self.run_xp_msver(&mut outputs)?;
+                }
                 _other => {
                     let (schema_opt, proc_name) = split_two_part_name(&call.proc_name);
                     let schema = schema_opt.unwrap_or("dbo");

@@ -539,8 +539,8 @@ JOIN __sys_schemas s ON s.schema_id = t.schema_id;
 
 DROP VIEW IF EXISTS __view_sys_index_columns;
 CREATE VIEW __view_sys_index_columns AS
-SELECT object_id, index_id, index_column_id, column_id, key_ordinal, is_descending_key,
-       is_included_column
+SELECT object_id, index_id, index_column_id, column_id, key_ordinal,
+       0 AS partition_ordinal, is_descending_key, is_included_column
 FROM __sys_index_columns;
 
 DROP VIEW IF EXISTS __view_sys_foreign_key_columns;
@@ -554,20 +554,32 @@ CREATE VIEW __view_sys_default_constraints AS
 SELECT
     ('DF_' || t.name || '_' || c.name) AS name,
     (2000000 + c.object_id * 1000 + c.column_id) AS object_id,
+    CAST(NULL AS INTEGER) AS principal_id,
     t.schema_id AS schema_id,
     c.object_id AS parent_object_id,
+    ('D' COLLATE SQL_Latin1_General_CP1_CI_AS) AS type,
+    'DEFAULT_CONSTRAINT' AS type_desc,
+    t.create_date AS create_date,
+    t.modify_date AS modify_date,
+    0 AS is_ms_shipped,
+    0 AS is_published,
+    0 AS is_schema_published,
     c.column_id AS parent_column_id,
-    c.default_expr AS definition
+    c.default_expr AS definition,
+    0 AS is_system_named
 FROM __sys_columns c
 JOIN __sys_tables t ON t.object_id = c.object_id
 WHERE c.is_computed = 0 AND c.default_expr IS NOT NULL;
 
 DROP VIEW IF EXISTS __view_sys_procedures;
 CREATE VIEW __view_sys_procedures AS
-SELECT m.name AS name, m.object_id AS object_id, m.schema_id AS schema_id,
-       0 AS parent_object_id, ('P' COLLATE SQL_Latin1_General_CP1_CI_AS) AS type, 'SQL_STORED_PROCEDURE' AS type_desc,
+SELECT m.name AS name, m.object_id AS object_id, CAST(NULL AS INTEGER) AS principal_id,
+       m.schema_id AS schema_id, 0 AS parent_object_id,
+       ('P' COLLATE SQL_Latin1_General_CP1_CI_AS) AS type, 'SQL_STORED_PROCEDURE' AS type_desc,
        m.create_date AS create_date, m.modify_date AS modify_date,
-       0 AS is_ms_shipped
+       0 AS is_ms_shipped, 0 AS is_published, 0 AS is_schema_published,
+       0 AS is_auto_executed, 0 AS is_execution_replicated,
+       0 AS is_repl_serializable_only, 0 AS skips_repl_constraints
 FROM __sys_modules m WHERE m.object_type = 'P';
 
 DROP VIEW IF EXISTS __view_sys_views;
@@ -589,16 +601,30 @@ CREATE VIEW __view_sys_sequences AS
 SELECT
     s.name AS name,
     s.object_id AS object_id,
+    CAST(NULL AS INTEGER) AS principal_id,
     s.schema_id AS schema_id,
     0 AS parent_object_id,
     ('SO' COLLATE SQL_Latin1_General_CP1_CI_AS) AS type,
     'SEQUENCE_OBJECT' AS type_desc,
+    '2026-01-01 00:00:00' AS create_date,
+    '2026-01-01 00:00:00' AS modify_date,
+    0 AS is_ms_shipped,
+    0 AS is_published,
+    0 AS is_schema_published,
     s.current_value AS start_value,
     s.increment_by AS increment,
     s.min_value AS minimum_value,
     s.max_value AS maximum_value,
     s.is_cycling AS is_cycling,
-    s.current_value AS current_value
+    0 AS is_cached,
+    CAST(NULL AS INTEGER) AS cache_size,
+    127 AS system_type_id,
+    127 AS user_type_id,
+    19 AS precision,
+    0 AS scale,
+    s.current_value AS current_value,
+    0 AS is_exhausted,
+    s.current_value AS last_used_value
 FROM __sys_sequences s;
 
 DROP VIEW IF EXISTS __view_sys_sql_modules;
@@ -664,8 +690,14 @@ FROM __view_sys_objects o;
 
 DROP VIEW IF EXISTS __view_sys_database_principals;
 CREATE VIEW __view_sys_database_principals AS
-SELECT name, principal_id, type, type_desc, default_schema_name, create_date, is_fixed_role,
-       tsql_suser_sid(COALESCE(login_name, CASE WHEN lower(name) = 'dbo' THEN 'sa' ELSE name END)) AS sid
+SELECT name, principal_id, type, type_desc, default_schema_name, create_date,
+       create_date AS modify_date,
+       CAST(1 AS INTEGER) AS owning_principal_id,
+       tsql_suser_sid(COALESCE(login_name, CASE WHEN lower(name) = 'dbo' THEN 'sa' ELSE name END)) AS sid,
+       is_fixed_role,
+       1 AS authentication_type, 'INSTANCE' AS authentication_type_desc,
+       'us_english' AS default_language_name, 1033 AS default_language_lcid,
+       0 AS allow_encrypted_value_modifications
 FROM __sys_principals;
 
 DROP VIEW IF EXISTS __view_sys_database_role_members;
@@ -674,7 +706,12 @@ SELECT role_principal_id, member_principal_id FROM __sys_role_members;
 
 DROP VIEW IF EXISTS __view_sys_database_permissions;
 CREATE VIEW __view_sys_database_permissions AS
-SELECT class_desc, major_id, grantee_principal_id, permission_name, state
+SELECT CASE class_desc WHEN 'DATABASE' THEN 0 WHEN 'OBJECT_OR_COLUMN' THEN 1 WHEN 'SCHEMA' THEN 3 ELSE 0 END AS class,
+       class_desc, major_id, 0 AS minor_id, grantee_principal_id,
+       1 AS grantor_principal_id,
+       SUBSTR(permission_name, 1, 4) AS type,
+       permission_name, state,
+       CASE state WHEN 'G' THEN 'GRANT' WHEN 'W' THEN 'GRANT_WITH_GRANT_OPTION' WHEN 'D' THEN 'DENY' ELSE 'REVOKE' END AS state_desc
 FROM __sys_permissions;
 
 DROP VIEW IF EXISTS __view_sys_security_policies;
@@ -715,7 +752,12 @@ FROM (SELECT DISTINCT filegroup AS fg_name FROM __sys_tables WHERE LOWER(filegro
 
 DROP VIEW IF EXISTS __view_sys_sql_logins;
 CREATE VIEW __view_sys_sql_logins AS
-SELECT 'sa' AS name, 1 AS principal_id, 0 AS is_disabled, 'master' AS default_database_name;
+SELECT 'sa' AS name, 1 AS principal_id, CAST(X'01' AS BLOB) AS sid,
+       'S' AS type, 'SQL_LOGIN' AS type_desc, 0 AS is_disabled,
+       '2026-01-01 00:00:00' AS create_date, '2026-01-01 00:00:00' AS modify_date,
+       'master' AS default_database_name, 'us_english' AS default_language_name,
+       CAST(NULL AS INTEGER) AS credential_id, 0 AS is_policy_checked,
+       0 AS is_expiration_checked, CAST(NULL AS BLOB) AS password_hash;
 
 DROP VIEW IF EXISTS __view_info_table_constraints;
 CREATE VIEW __view_info_table_constraints AS
@@ -797,7 +839,48 @@ SELECT
     s.name AS ROUTINE_SCHEMA,
     m.name AS ROUTINE_NAME,
     CASE WHEN m.object_type = 'P' THEN 'PROCEDURE' ELSE 'FUNCTION' END AS ROUTINE_TYPE,
+    CAST(NULL AS TEXT) AS MODULE_CATALOG,
+    CAST(NULL AS TEXT) AS MODULE_SCHEMA,
+    CAST(NULL AS TEXT) AS MODULE_NAME,
+    CAST(NULL AS TEXT) AS UDT_CATALOG,
+    CAST(NULL AS TEXT) AS UDT_SCHEMA,
+    CAST(NULL AS TEXT) AS UDT_NAME,
+    CAST(NULL AS TEXT) AS DATA_TYPE,
+    CAST(NULL AS INTEGER) AS CHARACTER_MAXIMUM_LENGTH,
+    CAST(NULL AS INTEGER) AS CHARACTER_OCTET_LENGTH,
+    CAST(NULL AS TEXT) AS COLLATION_CATALOG,
+    CAST(NULL AS TEXT) AS COLLATION_SCHEMA,
+    CAST(NULL AS TEXT) AS COLLATION_NAME,
+    CAST(NULL AS TEXT) AS CHARACTER_SET_CATALOG,
+    CAST(NULL AS TEXT) AS CHARACTER_SET_SCHEMA,
+    CAST(NULL AS TEXT) AS CHARACTER_SET_NAME,
+    CAST(NULL AS INTEGER) AS NUMERIC_PRECISION,
+    CAST(NULL AS INTEGER) AS NUMERIC_PRECISION_RADIX,
+    CAST(NULL AS INTEGER) AS NUMERIC_SCALE,
+    CAST(NULL AS INTEGER) AS DATETIME_PRECISION,
+    CAST(NULL AS TEXT) AS INTERVAL_TYPE,
+    CAST(NULL AS INTEGER) AS INTERVAL_PRECISION,
+    CAST(NULL AS TEXT) AS TYPE_UDT_CATALOG,
+    CAST(NULL AS TEXT) AS TYPE_UDT_SCHEMA,
+    CAST(NULL AS TEXT) AS TYPE_UDT_NAME,
+    CAST(NULL AS TEXT) AS SCOPE_CATALOG,
+    CAST(NULL AS TEXT) AS SCOPE_SCHEMA,
+    CAST(NULL AS TEXT) AS SCOPE_NAME,
+    CAST(NULL AS INTEGER) AS MAXIMUM_CARDINALITY,
+    CAST(NULL AS TEXT) AS DTD_IDENTIFIER,
+    'SQL' AS ROUTINE_BODY,
     m.definition AS ROUTINE_DEFINITION,
+    CAST(NULL AS TEXT) AS EXTERNAL_NAME,
+    CAST(NULL AS TEXT) AS EXTERNAL_LANGUAGE,
+    CAST(NULL AS TEXT) AS PARAMETER_STYLE,
+    'NO' AS IS_DETERMINISTIC,
+    'MODIFIES' AS SQL_DATA_ACCESS,
+    'NO' AS IS_NULL_CALL,
+    CAST(NULL AS TEXT) AS SQL_PATH,
+    'YES' AS SCHEMA_LEVEL_ROUTINE,
+    0 AS MAX_DYNAMIC_RESULT_SETS,
+    'NO' AS IS_USER_DEFINED_CAST,
+    'NO' AS IS_IMPLICITLY_INVOCABLE,
     m.create_date AS CREATED,
     m.modify_date AS LAST_ALTERED
 FROM __sys_modules m
@@ -940,11 +1023,18 @@ CREATE VIEW __view_sys_key_constraints AS
 SELECT
     i.name AS name,
     (1500000 + i.object_id * 100 + i.index_id) AS object_id,
+    CAST(NULL AS INTEGER) AS principal_id,
     t.schema_id AS schema_id,
     i.object_id AS parent_object_id,
     (CASE WHEN i.is_primary_key = 1 THEN 'PK' ELSE 'UQ' END) AS type,
     CASE WHEN i.is_primary_key = 1 THEN 'PRIMARY_KEY_CONSTRAINT' ELSE 'UNIQUE_CONSTRAINT' END AS type_desc,
-    i.index_id AS unique_index_id
+    t.create_date AS create_date,
+    t.modify_date AS modify_date,
+    0 AS is_ms_shipped,
+    0 AS is_published,
+    0 AS is_schema_published,
+    i.index_id AS unique_index_id,
+    0 AS is_system_named
 FROM __sys_indexes i
 JOIN __sys_tables t ON t.object_id = i.object_id
 WHERE i.is_primary_key = 1 OR i.is_unique = 1;
@@ -954,12 +1044,23 @@ CREATE VIEW __view_sys_check_constraints AS
 SELECT
     cc.name AS name,
     cc.object_id AS object_id,
+    CAST(NULL AS INTEGER) AS principal_id,
     t.schema_id AS schema_id,
     cc.parent_object_id AS parent_object_id,
+    ('C' COLLATE SQL_Latin1_General_CP1_CI_AS) AS type,
+    'CHECK_CONSTRAINT' AS type_desc,
+    t.create_date AS create_date,
+    t.modify_date AS modify_date,
+    0 AS is_ms_shipped,
+    0 AS is_published,
+    0 AS is_schema_published,
+    cc.is_disabled AS is_disabled,
+    0 AS is_not_for_replication,
+    cc.is_not_trusted AS is_not_trusted,
     cc.parent_column_id AS parent_column_id,
     cc.definition AS definition,
-    cc.is_disabled AS is_disabled,
-    cc.is_not_trusted AS is_not_trusted
+    1 AS uses_database_collation,
+    0 AS is_system_named
 FROM __sys_check_constraints cc
 JOIN __sys_tables t ON t.object_id = cc.parent_object_id;
 
@@ -990,20 +1091,31 @@ SELECT
     tr.parent_object_id AS parent_id,
     ('TR' COLLATE SQL_Latin1_General_CP1_CI_AS) AS type,
     'SQL_TRIGGER' AS type_desc,
-    tr.is_instead_of AS is_instead_of_trigger,
-    tr.is_disabled AS is_disabled,
     m.create_date AS create_date,
-    m.modify_date AS modify_date
+    m.modify_date AS modify_date,
+    0 AS is_ms_shipped,
+    tr.is_disabled AS is_disabled,
+    0 AS is_not_for_replication,
+    tr.is_instead_of AS is_instead_of_trigger
 FROM __sys_triggers tr
 JOIN __sys_modules m ON m.object_id = tr.object_id;
 
 DROP VIEW IF EXISTS __view_sys_trigger_events;
 CREATE VIEW __view_sys_trigger_events AS
-SELECT tr.object_id AS object_id, 1 AS type, 'INSERT' AS type_desc FROM __sys_triggers tr WHERE tr.on_insert = 1
+SELECT tr.object_id AS object_id, 1 AS type, 'INSERT' AS type_desc,
+       0 AS is_first, 0 AS is_last, CAST(NULL AS INTEGER) AS event_group_type,
+       CAST(NULL AS TEXT) AS event_group_type_desc, 1 AS is_trigger_event
+FROM __sys_triggers tr WHERE tr.on_insert = 1
 UNION ALL
-SELECT tr.object_id AS object_id, 2 AS type, 'UPDATE' AS type_desc FROM __sys_triggers tr WHERE tr.on_update = 1
+SELECT tr.object_id AS object_id, 2 AS type, 'UPDATE' AS type_desc,
+       0 AS is_first, 0 AS is_last, CAST(NULL AS INTEGER) AS event_group_type,
+       CAST(NULL AS TEXT) AS event_group_type_desc, 1 AS is_trigger_event
+FROM __sys_triggers tr WHERE tr.on_update = 1
 UNION ALL
-SELECT tr.object_id AS object_id, 3 AS type, 'DELETE' AS type_desc FROM __sys_triggers tr WHERE tr.on_delete = 1;
+SELECT tr.object_id AS object_id, 3 AS type, 'DELETE' AS type_desc,
+       0 AS is_first, 0 AS is_last, CAST(NULL AS INTEGER) AS event_group_type,
+       CAST(NULL AS TEXT) AS event_group_type_desc, 1 AS is_trigger_event
+FROM __sys_triggers tr WHERE tr.on_delete = 1;
 
 DROP VIEW IF EXISTS __view_sys_parameters;
 CREATE VIEW __view_sys_parameters AS
@@ -1021,8 +1133,21 @@ CREATE VIEW __view_sys_identity_columns AS
 SELECT c.object_id AS object_id, c.name AS name, c.column_id AS column_id,
        c.system_type_id AS system_type_id, c.system_type_id AS user_type_id,
        c.max_length AS max_length, c.precision AS precision, c.scale AS scale,
+       c.collation_name AS collation_name, c.is_nullable AS is_nullable,
+       1 AS is_ansi_padded, 0 AS is_rowguidcol, c.is_identity AS is_identity,
+       c.is_computed AS is_computed, 0 AS is_filestream, 0 AS is_replicated,
+       0 AS is_non_sql_subscribed, 0 AS is_merge_published, 0 AS is_dts_replicated,
+       0 AS is_xml_document, 0 AS xml_collection_id, 0 AS default_object_id,
+       0 AS rule_object_id, 0 AS is_sparse, 0 AS is_column_set,
+       0 AS generated_always_type, 'NOT_APPLICABLE' AS generated_always_type_desc,
+       c.encryption_type AS encryption_type, c.encryption_type_desc AS encryption_type_desc,
+       c.encryption_algorithm_name AS encryption_algorithm_name,
+       c.column_encryption_key_id AS column_encryption_key_id,
+       CAST(NULL AS TEXT) AS column_encryption_key_database_name,
+       0 AS is_hidden, CASE WHEN c.masking_function IS NOT NULL THEN 1 ELSE 0 END AS is_masked,
        c.identity_seed AS seed_value, c.identity_increment AS increment_value,
-       COALESCE((SELECT sq.seq FROM sqlite_sequence sq JOIN __sys_tables t ON t.physical_name = sq.name WHERE t.object_id = c.object_id), NULL) AS last_value
+       COALESCE((SELECT sq.seq FROM sqlite_sequence sq JOIN __sys_tables t ON t.physical_name = sq.name WHERE t.object_id = c.object_id), NULL) AS last_value,
+       0 AS is_not_for_replication
 FROM __sys_columns c
 WHERE c.is_identity = 1;
 
@@ -1030,21 +1155,42 @@ DROP VIEW IF EXISTS __view_sys_computed_columns;
 CREATE VIEW __view_sys_computed_columns AS
 SELECT c.object_id AS object_id, c.name AS name, c.column_id AS column_id,
        c.system_type_id AS system_type_id, c.system_type_id AS user_type_id,
-       c.default_expr AS definition, 0 AS is_persisted
+       c.max_length AS max_length, c.precision AS precision, c.scale AS scale,
+       c.collation_name AS collation_name, c.is_nullable AS is_nullable,
+       1 AS is_ansi_padded, 0 AS is_rowguidcol, c.is_identity AS is_identity,
+       c.is_computed AS is_computed, 0 AS is_filestream, 0 AS is_replicated,
+       0 AS is_non_sql_subscribed, 0 AS is_merge_published, 0 AS is_dts_replicated,
+       0 AS is_xml_document, 0 AS xml_collection_id, 0 AS default_object_id,
+       0 AS rule_object_id, 0 AS is_sparse, 0 AS is_column_set,
+       0 AS generated_always_type, 'NOT_APPLICABLE' AS generated_always_type_desc,
+       c.encryption_type AS encryption_type, c.encryption_type_desc AS encryption_type_desc,
+       c.encryption_algorithm_name AS encryption_algorithm_name,
+       c.column_encryption_key_id AS column_encryption_key_id,
+       CAST(NULL AS TEXT) AS column_encryption_key_database_name,
+       0 AS is_hidden, CASE WHEN c.masking_function IS NOT NULL THEN 1 ELSE 0 END AS is_masked,
+       CAST(NULL AS INTEGER) AS graph_type, CAST(NULL AS TEXT) AS graph_type_desc,
+       c.default_expr AS definition, 1 AS uses_database_collation, 0 AS is_persisted
 FROM __sys_columns c
 WHERE c.is_computed = 1;
 
 DROP VIEW IF EXISTS __view_sys_table_types;
 CREATE VIEW __view_sys_table_types AS
 SELECT name, 243 AS system_type_id, type_table_object_id AS user_type_id,
-       schema_id, type_table_object_id, 1 AS is_user_defined, 1 AS is_table_type
+       schema_id, CAST(NULL AS INTEGER) AS principal_id,
+       -1 AS max_length, 0 AS precision, 0 AS scale,
+       CAST(NULL AS TEXT) AS collation_name, 0 AS is_nullable,
+       1 AS is_user_defined, 0 AS is_assembly_type,
+       0 AS default_object_id, 0 AS rule_object_id,
+       1 AS is_table_type, type_table_object_id, 0 AS is_memory_optimized
 FROM __sys_table_types;
 
 DROP VIEW IF EXISTS __view_sys_synonyms;
 CREATE VIEW __view_sys_synonyms AS
-SELECT name, object_id, schema_id, 0 AS parent_object_id,
+SELECT name, object_id, CAST(NULL AS INTEGER) AS principal_id,
+       schema_id, 0 AS parent_object_id,
        ('SN' COLLATE SQL_Latin1_General_CP1_CI_AS) AS type, 'SYNONYM' AS type_desc,
-       base_object_name, create_date, modify_date
+       create_date, modify_date, 0 AS is_ms_shipped, 0 AS is_published, 0 AS is_schema_published,
+       base_object_name
 FROM __sys_synonyms;
 
 DROP VIEW IF EXISTS __view_sys_extended_properties;
@@ -1099,16 +1245,42 @@ FROM __view_sys_partitions p;
 
 DROP VIEW IF EXISTS __view_sys_database_files;
 CREATE VIEW __view_sys_database_files AS
-SELECT 1 AS file_id, 0 AS type, 'ROWS' AS type_desc, tsql_db_name() AS name,
-       (tsql_db_name() || '.db') AS physical_name, 0 AS state, 'ONLINE' AS state_desc, 1024 AS size
+SELECT 1 AS file_id, CAST(NULL AS TEXT) AS file_guid, 0 AS type, 'ROWS' AS type_desc,
+       1 AS data_space_id, tsql_db_name() AS name, (tsql_db_name() || '.db') AS physical_name,
+       0 AS state, 'ONLINE' AS state_desc, 1024 AS size, -1 AS max_size, 128 AS growth,
+       0 AS is_media_read_only, 0 AS is_read_only, 0 AS is_sparse, 0 AS is_percent_growth,
+       0 AS is_name_reserved, CAST(NULL AS TEXT) AS create_lsn, CAST(NULL AS TEXT) AS drop_lsn,
+       CAST(NULL AS TEXT) AS read_only_lsn, CAST(NULL AS TEXT) AS read_write_lsn,
+       CAST(NULL AS TEXT) AS differential_base_lsn, CAST(NULL AS TEXT) AS differential_base_guid,
+       CAST(NULL AS TEXT) AS differential_base_time, CAST(NULL AS TEXT) AS redo_start_lsn,
+       CAST(NULL AS TEXT) AS redo_start_fork_guid, CAST(NULL AS TEXT) AS redo_target_lsn,
+       CAST(NULL AS TEXT) AS redo_target_fork_guid, CAST(NULL AS TEXT) AS backup_lsn
 UNION ALL
-SELECT 2 AS file_id, 1 AS type, 'LOG' AS type_desc, (tsql_db_name() || '_log') AS name,
-       (tsql_db_name() || '.db-wal') AS physical_name, 0 AS state, 'ONLINE' AS state_desc, 256 AS size;
+SELECT 2 AS file_id, CAST(NULL AS TEXT) AS file_guid, 1 AS type, 'LOG' AS type_desc,
+       0 AS data_space_id, (tsql_db_name() || '_log') AS name, (tsql_db_name() || '.db-wal') AS physical_name,
+       0 AS state, 'ONLINE' AS state_desc, 256 AS size, -1 AS max_size, 128 AS growth,
+       0 AS is_media_read_only, 0 AS is_read_only, 0 AS is_sparse, 0 AS is_percent_growth,
+       0 AS is_name_reserved, CAST(NULL AS TEXT) AS create_lsn, CAST(NULL AS TEXT) AS drop_lsn,
+       CAST(NULL AS TEXT) AS read_only_lsn, CAST(NULL AS TEXT) AS read_write_lsn,
+       CAST(NULL AS TEXT) AS differential_base_lsn, CAST(NULL AS TEXT) AS differential_base_guid,
+       CAST(NULL AS TEXT) AS differential_base_time, CAST(NULL AS TEXT) AS redo_start_lsn,
+       CAST(NULL AS TEXT) AS redo_start_fork_guid, CAST(NULL AS TEXT) AS redo_target_lsn,
+       CAST(NULL AS TEXT) AS redo_target_fork_guid, CAST(NULL AS TEXT) AS backup_lsn;
 
 DROP VIEW IF EXISTS __view_sys_master_files;
 CREATE VIEW __view_sys_master_files AS
-SELECT d.database_id AS database_id, 1 AS file_id, 0 AS type, 'ROWS' AS type_desc,
-       d.name AS name, (d.name || '.db') AS physical_name, 0 AS state, 'ONLINE' AS state_desc, 1024 AS size
+SELECT d.database_id AS database_id, 1 AS file_id, CAST(NULL AS TEXT) AS file_guid,
+       0 AS type, 'ROWS' AS type_desc, 1 AS data_space_id,
+       d.name AS name, (d.name || '.db') AS physical_name, 0 AS state, 'ONLINE' AS state_desc,
+       1024 AS size, -1 AS max_size, 128 AS growth,
+       0 AS is_media_read_only, 0 AS is_read_only, 0 AS is_sparse, 0 AS is_percent_growth,
+       0 AS is_name_reserved, CAST(NULL AS TEXT) AS create_lsn, CAST(NULL AS TEXT) AS drop_lsn,
+       CAST(NULL AS TEXT) AS read_only_lsn, CAST(NULL AS TEXT) AS read_write_lsn,
+       CAST(NULL AS TEXT) AS differential_base_lsn, CAST(NULL AS TEXT) AS differential_base_guid,
+       CAST(NULL AS TEXT) AS differential_base_time, CAST(NULL AS TEXT) AS redo_start_lsn,
+       CAST(NULL AS TEXT) AS redo_start_fork_guid, CAST(NULL AS TEXT) AS redo_target_lsn,
+       CAST(NULL AS TEXT) AS redo_target_fork_guid, CAST(NULL AS TEXT) AS backup_lsn,
+       CAST(NULL AS INTEGER) AS credential_id
 FROM __sys_databases_cache d;
 
 DROP VIEW IF EXISTS __view_sys_server_principals;
@@ -1131,7 +1303,14 @@ FROM __sys_server_principals_cache;
 
 DROP VIEW IF EXISTS __view_sys_servers;
 CREATE VIEW __view_sys_servers AS
-SELECT server_id, name, product, provider, data_source, catalog, is_linked, is_data_access_enabled
+SELECT server_id, name, product, provider, data_source, CAST(NULL AS TEXT) AS location,
+       CAST(NULL AS TEXT) AS provider_string, catalog, 0 AS connect_timeout, 0 AS query_timeout,
+       is_linked, 0 AS is_remote_login_enabled, 0 AS is_rpc_out_enabled, is_data_access_enabled,
+       0 AS is_collation_compatible, 1 AS uses_remote_collation,
+       CAST(NULL AS TEXT) AS collation_name, 0 AS lazy_schema_validation,
+       0 AS is_system, 0 AS is_publisher, 0 AS is_subscriber, 0 AS is_distributor,
+       0 AS is_nonsql_subscriber, 0 AS is_remote_proc_transaction_promotion_enabled,
+       '2026-01-01 00:00:00' AS modify_date, 0 AS is_rda_server
 FROM __sys_servers_cache;
 
 DROP VIEW IF EXISTS __view_sys_sysprocesses;
@@ -1144,7 +1323,13 @@ SELECT tsql_spid() AS spid, 0 AS blocked,
        'pockettsql-client' AS hostname, 'pockettsql-client' AS program_name,
        '' AS nt_domain, '' AS nt_username, '000000000000' AS net_address,
        'TCP/IP' AS net_library, 0 AS ecid, 0 AS kpid,
-       tsql_host_id() AS hostprocess;
+       tsql_host_id() AS hostprocess,
+       CAST(X'0000' AS BLOB) AS waittype, 0 AS waittime, '' AS lastwaittype,
+       '' AS waitresource, 1 AS uid, 0 AS cpu, 0 AS physical_io, 0 AS memusage,
+       CURRENT_TIMESTAMP AS login_time, CURRENT_TIMESTAMP AS last_batch,
+       0 AS open_tran, CAST(X'01' AS BLOB) AS sid,
+       CAST(X'00' AS BLOB) AS context_info, CAST(X'00' AS BLOB) AS sql_handle,
+       0 AS stmt_start, 0 AS stmt_end, 0 AS request_id;
 
 DROP VIEW IF EXISTS __view_sys_dm_exec_sessions;
 CREATE VIEW __view_sys_dm_exec_sessions AS
@@ -1163,7 +1348,13 @@ SELECT tsql_spid() AS session_id, tsql_original_login() AS login_name, 'pocketts
        tsql_original_login() AS original_login_name, '' AS nt_domain, '' AS nt_user_name,
        CURRENT_TIMESTAMP AS login_time, CAST(tsql_host_id() AS INTEGER) AS host_process_id,
        COALESCE((SELECT d.database_id FROM __sys_databases_cache d WHERE d.name = tsql_db_name() LIMIT 1), 1) AS database_id,
-       1 AS is_user_process;
+       1 AS is_user_process,
+       CAST(X'01' AS BLOB) AS security_id, CAST(NULL AS BLOB) AS context_info,
+       0 AS cpu_time, 1 AS memory_usage, 0 AS total_scheduled_time, 0 AS total_elapsed_time,
+       4 AS endpoint_id, CURRENT_TIMESTAMP AS last_request_start_time, CURRENT_TIMESTAMP AS last_request_end_time,
+       0 AS reads, 0 AS writes, 0 AS logical_reads, CAST(X'01' AS BLOB) AS original_security_id,
+       CURRENT_TIMESTAMP AS last_successful_logon, CAST(NULL AS TEXT) AS last_unsuccessful_logon,
+       0 AS unsuccessful_logons, 2 AS group_id, 1 AS authenticating_database_id, 0 AS open_transaction_count;
 
 DROP VIEW IF EXISTS __view_sys_sysdatabases;
 CREATE VIEW __view_sys_sysdatabases AS
@@ -1174,11 +1365,14 @@ FROM __sys_databases_cache;
 
 DROP VIEW IF EXISTS __view_sys_dm_exec_connections;
 CREATE VIEW __view_sys_dm_exec_connections AS
-SELECT tsql_spid() AS session_id, tsql_spid() AS connection_id, 'TCP' AS net_transport, 'TSQL' AS protocol_type,
+SELECT tsql_spid() AS session_id, tsql_spid() AS most_recent_session_id,
+       tsql_spid() AS connection_id, 'TCP' AS net_transport, 'TSQL' AS protocol_type,
        1946157060 AS protocol_version, 4 AS endpoint_id, 'FALSE' AS encrypt_option, 'SQL' AS auth_scheme,
        0 AS node_affinity, 0 AS num_reads, 0 AS num_writes, CURRENT_TIMESTAMP AS connect_time,
+       CURRENT_TIMESTAMP AS last_read, CURRENT_TIMESTAMP AS last_write, 4096 AS net_packet_size,
        '127.0.0.1' AS client_net_address, 0 AS client_tcp_port,
        '127.0.0.1' AS local_net_address, 1434 AS local_tcp_port,
+       CAST(NULL AS INTEGER) AS parent_connection_id,
        NULL AS most_recent_sql_handle;
 
 DROP VIEW IF EXISTS __view_sys_dm_exec_requests;
@@ -1402,9 +1596,13 @@ SELECT principal_id AS uid,
        0 AS roles,
        create_date AS createdate,
        create_date AS updatedate,
-       CASE WHEN type = 'R' THEN 1 ELSE 0 END AS islogin,
+       CASE WHEN type = 'R' THEN 0 ELSE 1 END AS islogin,
        CASE WHEN type = 'R' THEN 1 ELSE 0 END AS issqlrole,
-       CASE WHEN type = 'S' THEN 1 ELSE 0 END AS issqluser
+       CASE WHEN type = 'S' THEN 1 ELSE 0 END AS issqluser,
+       0 AS altuid, CAST(NULL AS BLOB) AS password,
+       principal_id AS gid, '' AS environ,
+       1 AS hasdbaccess, 0 AS isntname, 0 AS isntgroup, 0 AS isntuser,
+       0 AS isaliased, 0 AS isapprole
 FROM __sys_principals;
 
 DROP VIEW IF EXISTS __view_sys_syslogins;
@@ -1419,7 +1617,10 @@ SELECT sid, 0 AS status, create_date AS createdate, create_date AS updatedate,
        CASE WHEN name = 'sa' COLLATE SQL_Latin1_General_CP1_CI_AS THEN 1 ELSE 0 END AS diskadmin,
        CASE WHEN name = 'sa' COLLATE SQL_Latin1_General_CP1_CI_AS THEN 1 ELSE 0 END AS dbcreator,
        CASE WHEN name = 'sa' COLLATE SQL_Latin1_General_CP1_CI_AS THEN 1 ELSE 0 END AS bulkadmin,
-       name AS loginname
+       name AS loginname,
+       create_date AS accdate, 0 AS totcpu, 0 AS totio, 0 AS spacelimit,
+       0 AS timelimit, 0 AS resultlimit, CAST(NULL AS TEXT) AS password,
+       0 AS denylogin, 1 AS hasaccess, 0 AS isntname, 0 AS isntgroup, 0 AS isntuser
 FROM __sys_syslogins_cache;
 
 DROP VIEW IF EXISTS __view_sys_sysmembers;
@@ -1429,7 +1630,7 @@ FROM __sys_role_members;
 
 DROP VIEW IF EXISTS __view_sys_server_permissions;
 CREATE VIEW __view_sys_server_permissions AS
-SELECT 'SERVER' AS class_desc, 0 AS major_id, 0 AS minor_id,
+SELECT 100 AS class, 'SERVER' AS class_desc, 0 AS major_id, 0 AS minor_id,
        1 AS grantee_principal_id, 1 AS grantor_principal_id,
        'COSQ' AS type, 'CONNECT SQL' AS permission_name, 'G' AS state, 'GRANT' AS state_desc;
 
@@ -1485,8 +1686,22 @@ FROM __sys_dm_tran_locks_cache;
 
 DROP VIEW IF EXISTS __view_sys_dm_os_sys_info;
 CREATE VIEW __view_sys_dm_os_sys_info AS
-SELECT 4 AS cpu_count, 1 AS hyperthread_ratio, 8388608 AS physical_memory_kb,
-       8388608 AS virtual_memory_kb, 4 AS max_workers_count, 1 AS scheduler_count;
+SELECT 0 AS cpu_ticks, 0 AS ms_ticks, 4 AS cpu_count, 1 AS hyperthread_ratio,
+       8388608 AS physical_memory_kb, 8388608 AS virtual_memory_kb,
+       1048576 AS committed_kb, 8388608 AS committed_target_kb, 8388608 AS visible_target_kb,
+       2097152 AS stack_size_in_bytes, 4 AS os_quantum, 0 AS os_error_mode,
+       32 AS os_priority_class, 4 AS max_workers_count, 1 AS scheduler_count,
+       1 AS scheduler_total_count, 0 AS deadlock_monitor_serial_number,
+       0 AS sqlserver_start_time_ms_ticks, CURRENT_TIMESTAMP AS sqlserver_start_time,
+       2 AS affinity_type, 'AUTO' AS affinity_type_desc,
+       0 AS process_kernel_time_ms, 0 AS process_user_time_ms,
+       0 AS time_source, 'QUERY_PERFORMANCE_COUNTER' AS time_source_desc,
+       0 AS virtual_machine_type, 'NONE' AS virtual_machine_type_desc,
+       0 AS softnuma_configuration, 'OFF' AS softnuma_configuration_desc,
+       CAST(NULL AS TEXT) AS process_physical_affinity,
+       1 AS sql_memory_model, 'CONVENTIONAL' AS sql_memory_model_desc,
+       1 AS socket_count, 4 AS cores_per_socket, 1 AS numa_node_count,
+       0 AS container_type, 'NONE' AS container_type_desc;
 
 DROP VIEW IF EXISTS __view_sys_dm_os_host_info;
 CREATE VIEW __view_sys_dm_os_host_info AS
@@ -1591,7 +1806,10 @@ SELECT
     CAST(seq.min_value AS TEXT) AS MINIMUM_VALUE,
     CAST(seq.max_value AS TEXT) AS MAXIMUM_VALUE,
     CAST(seq.increment_by AS TEXT) AS INCREMENT,
-    seq.is_cycling AS CYCLE_OPTION
+    seq.is_cycling AS CYCLE_OPTION,
+    'bigint' AS DECLARED_DATA_TYPE,
+    19 AS DECLARED_NUMERIC_PRECISION,
+    0 AS DECLARED_NUMERIC_SCALE
 FROM __sys_sequences seq
 JOIN __sys_schemas s ON s.schema_id = seq.schema_id;
 
@@ -1712,7 +1930,14 @@ SELECT c.name AS name, c.object_id AS id, c.system_type_id AS xtype,
        0 AS typestat, c.system_type_id AS xusertype, c.max_length AS length,
        c.precision AS xprec, c.scale AS xscale, c.column_id AS colid,
        0 AS xoffset, 0 AS colstat, 0 AS cdefault, 0 AS domain,
-       c.column_id AS colorder, c.is_nullable AS isnullable
+       c.column_id AS colorder, c.is_nullable AS isnullable,
+       0 AS number, CAST(NULL AS BLOB) AS autoval, 0 AS offset,
+       0 AS collationid, 0 AS language, 0 AS status,
+       c.system_type_id AS type, c.system_type_id AS usertype,
+       CAST(NULL AS TEXT) AS printfmt, c.precision AS prec, c.scale AS scale,
+       c.is_computed AS iscomputed, 0 AS isoutparam,
+       c.collation_name AS collation,
+       CAST(NULL AS INTEGER) AS tdscollation
 FROM __sys_columns c;
 
 DROP VIEW IF EXISTS __view_sys_sysforeignkeys;
@@ -1726,7 +1951,13 @@ DROP VIEW IF EXISTS __view_sys_sysindexes;
 CREATE VIEW __view_sys_sysindexes AS
 SELECT t.object_id AS id, 0 AS status, 0 AS indid, 0 AS minlen,
        0 AS keycnt, 1 AS groupid, 0 AS dpages, 0 AS reserved,
-       0 AS used, 0 AS rowcnt, 0 AS rowmodctr, CAST(NULL AS TEXT) AS name
+       0 AS used, 0 AS rowcnt, 0 AS rowmodctr, CAST(NULL AS TEXT) AS name,
+       CAST(NULL AS BLOB) AS first, 0 AS root, 0 AS distribution,
+       0 AS reserved3, 0 AS reserved4, 0 AS xmaxlen, 0 AS maxirow,
+       0 AS OrigFillFactor, 0 AS StatVersion, 0 AS reserved2,
+       CAST(NULL AS BLOB) AS FirstIAM, 0 AS impid, 0 AS lockflags,
+       0 AS pgmodctr, CAST(NULL AS BLOB) AS keys,
+       CAST(NULL AS BLOB) AS statblob, 0 AS maxlen, 0 AS rows
 FROM __sys_tables t
 WHERE NOT EXISTS (
     SELECT 1 FROM __sys_indexes i WHERE i.object_id = t.object_id AND i.index_id = 1
@@ -1734,7 +1965,13 @@ WHERE NOT EXISTS (
 UNION ALL
 SELECT object_id AS id, 0 AS status, index_id AS indid, 0 AS minlen,
        1 AS keycnt, 1 AS groupid, 0 AS dpages, 0 AS reserved,
-       0 AS used, 0 AS rowcnt, 0 AS rowmodctr, name
+       0 AS used, 0 AS rowcnt, 0 AS rowmodctr, name,
+       CAST(NULL AS BLOB) AS first, 0 AS root, 0 AS distribution,
+       0 AS reserved3, 0 AS reserved4, 0 AS xmaxlen, 0 AS maxirow,
+       0 AS OrigFillFactor, 0 AS StatVersion, 0 AS reserved2,
+       CAST(NULL AS BLOB) AS FirstIAM, 0 AS impid, 0 AS lockflags,
+       0 AS pgmodctr, CAST(NULL AS BLOB) AS keys,
+       CAST(NULL AS BLOB) AS statblob, 0 AS maxlen, 0 AS rows
 FROM __sys_indexes;
 
 DROP VIEW IF EXISTS __view_sys_systypes;
@@ -1742,7 +1979,11 @@ CREATE VIEW __view_sys_systypes AS
 SELECT name, system_type_id AS xtype, CASE WHEN is_nullable = 1 THEN 0 ELSE 1 END AS status,
        user_type_id AS xusertype, max_length AS length, precision AS xprec,
        scale AS xscale, 0 AS tdefault, 0 AS domain, 4 AS uid,
-       user_type_id AS usertype, is_nullable AS allownulls, system_type_id AS type
+       user_type_id AS usertype, is_nullable AS allownulls, system_type_id AS type,
+       0 AS reserved,
+       CASE WHEN system_type_id IN (167, 175, 231, 239, 35, 99) THEN 'SQL_Latin1_General_CP1_CI_AS' ELSE NULL END AS collation,
+       0 AS variable, 0 AS prec, scale AS scale,
+       CAST(NULL AS TEXT) AS printfmt, 0 AS collationid
 FROM __sys_types;
 
 DROP VIEW IF EXISTS __view_sys_syscharsets;

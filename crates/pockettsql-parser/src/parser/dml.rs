@@ -158,6 +158,21 @@ impl<'a> Parser<'a> {
                     }
                     continue;
                 }
+                if next.eq_ignore_ascii_case("WRITE") && self.check_tok(&TokenKind::LParen) {
+                    self.expect_tok(&TokenKind::LParen)?;
+                    let expr_val = self.parse_expr()?;
+                    self.expect_tok(&TokenKind::Comma)?;
+                    let offset_val = self.parse_expr()?;
+                    self.expect_tok(&TokenKind::Comma)?;
+                    let len_val = self.parse_expr()?;
+                    self.expect_tok(&TokenKind::RParen)?;
+                    let desugared = Self::desugar_col_write(&col, expr_val, offset_val, len_val);
+                    assignments.push((col, desugared));
+                    if !self.eat_tok(&TokenKind::Comma) {
+                        break;
+                    }
+                    continue;
+                }
                 col = next;
                 if self.eat_tok(&TokenKind::Dot) {
                     let m = self.parse_identifier()?;
@@ -166,6 +181,21 @@ impl<'a> Parser<'a> {
                         let dml = self.parse_ident_or_string()?;
                         self.expect_tok(&TokenKind::RParen)?;
                         xml_modifies.push((col, dml));
+                        if !self.eat_tok(&TokenKind::Comma) {
+                            break;
+                        }
+                        continue;
+                    }
+                    if m.eq_ignore_ascii_case("WRITE") && self.check_tok(&TokenKind::LParen) {
+                        self.expect_tok(&TokenKind::LParen)?;
+                        let expr_val = self.parse_expr()?;
+                        self.expect_tok(&TokenKind::Comma)?;
+                        let offset_val = self.parse_expr()?;
+                        self.expect_tok(&TokenKind::Comma)?;
+                        let len_val = self.parse_expr()?;
+                        self.expect_tok(&TokenKind::RParen)?;
+                        let desugared = Self::desugar_col_write(&col, expr_val, offset_val, len_val);
+                        assignments.push((col, desugared));
                         if !self.eat_tok(&TokenKind::Comma) {
                             break;
                         }
@@ -429,5 +459,67 @@ impl<'a> Parser<'a> {
         })
     }
 
-
+    fn desugar_col_write(col: &str, expr_val: Expr, offset_val: Expr, len_val: Expr) -> Expr {
+        let col_ident = Expr::Ident(col.to_string());
+        let empty_str = Expr::String {
+            value: String::new(),
+            is_unicode: true,
+        };
+        let fn_call = |name: &str, args: Vec<Expr>| Expr::FunctionCall {
+            name: ObjectName {
+                parts: vec![name.to_string()],
+            },
+            distinct: false,
+            args: args.into_iter().map(FunctionArg::Expr).collect(),
+            over: None,
+            within_group: None,
+            ignore_nulls: false,
+        };
+        let append_expr = Expr::BinaryOp {
+            left: Box::new(fn_call("COALESCE", vec![col_ident.clone(), empty_str.clone()])),
+            op: BinaryOp::Add,
+            right: Box::new(fn_call("COALESCE", vec![expr_val.clone(), empty_str])),
+        };
+        let trunc_expr = fn_call("LEFT", vec![col_ident.clone(), offset_val.clone()]);
+        let one_based_offset = Expr::BinaryOp {
+            left: Box::new(offset_val.clone()),
+            op: BinaryOp::Add,
+            right: Box::new(Expr::Int("1".into())),
+        };
+        let effective_len = fn_call(
+            "COALESCE",
+            vec![
+                len_val,
+                Expr::BinaryOp {
+                    left: Box::new(fn_call("LEN", vec![col_ident.clone()])),
+                    op: BinaryOp::Sub,
+                    right: Box::new(offset_val.clone()),
+                },
+            ],
+        );
+        let stuff_expr = fn_call(
+            "STUFF",
+            vec![col_ident, one_based_offset, effective_len, expr_val.clone()],
+        );
+        Expr::Case {
+            operand: None,
+            when_clauses: vec![
+                (
+                    Expr::IsNull {
+                        expr: Box::new(offset_val),
+                        negated: false,
+                    },
+                    append_expr,
+                ),
+                (
+                    Expr::IsNull {
+                        expr: Box::new(expr_val),
+                        negated: false,
+                    },
+                    trunc_expr,
+                ),
+            ],
+            else_clause: Some(Box::new(stuff_expr)),
+        }
+    }
 }

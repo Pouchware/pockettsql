@@ -282,6 +282,17 @@ impl<'a> Parser<'a> {
             return Ok(Stmt::AlterAuthorization { target, principal });
         }
         if self.eat_kw("DATABASE") {
+            if self.eat_kw("SCOPED") {
+                while !self.is_eof()
+                    && !self.check_tok(&TokenKind::Semicolon)
+                    && !self.check_kw("GO")
+                    && !self.check_kw("END")
+                    && !self.check_kw("ELSE")
+                {
+                    self.advance();
+                }
+                return Ok(Stmt::NoOp);
+            }
             let name = self.parse_identifier()?;
             let mut compatibility_level = None;
             let mut allow_snapshot_isolation = None;
@@ -372,6 +383,36 @@ impl<'a> Parser<'a> {
                     change_tracking_auto_cleanup,
                     encryption,
                 });
+            }
+            return Ok(Stmt::NoOp);
+        }
+        if self.eat_kw("SECURITY") {
+            self.expect_kw("POLICY")?;
+            while !self.is_eof()
+                && !self.check_tok(&TokenKind::Semicolon)
+                && !self.check_kw("GO")
+                && !self.check_kw("END")
+                && !self.check_kw("ELSE")
+            {
+                self.advance();
+            }
+            return Ok(Stmt::NoOp);
+        }
+        if self.eat_kw("MASTER")
+            || self.eat_kw("CERTIFICATE")
+            || self.eat_kw("SYMMETRIC")
+            || self.eat_kw("ASYMMETRIC")
+            || self.eat_kw("CREDENTIAL")
+            || self.eat_kw("FULLTEXT")
+            || self.eat_kw("XML")
+        {
+            while !self.is_eof()
+                && !self.check_tok(&TokenKind::Semicolon)
+                && !self.check_kw("GO")
+                && !self.check_kw("END")
+                && !self.check_kw("ELSE")
+            {
+                self.advance();
             }
             return Ok(Stmt::NoOp);
         }
@@ -1017,6 +1058,15 @@ impl<'a> Parser<'a> {
                 return Err(self.syntax_err("Invalid object name in DBCC statement."));
             }
             Ok(ObjectName { parts })
+        } else if let Some(Token {
+            kind: TokenKind::Var(v),
+            ..
+        }) = self.peek().cloned()
+        {
+            self.advance();
+            Ok(ObjectName {
+                parts: vec![format!("@{v}")],
+            })
         } else {
             self.parse_object_name()
         }

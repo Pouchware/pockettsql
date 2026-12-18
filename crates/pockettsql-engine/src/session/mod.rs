@@ -179,7 +179,9 @@ pub struct Session {
     pub(crate) rowcount: i32,
     trancount: i32,
     last_identity: Option<i64>,
+    scope_identity: Option<i64>,
     last_error: i32,
+    last_error_was_raiserror: bool,
     try_depth: usize,
     pub(crate) nocount: bool,
     last_catch_error: Option<SqlError>,
@@ -652,7 +654,9 @@ impl Session {
             rowcount: 0,
             trancount: 0,
             last_identity: None,
+            scope_identity: None,
             last_error: 0,
+            last_error_was_raiserror: false,
             try_depth: 0,
             nocount: false,
             last_catch_error: None,
@@ -1207,6 +1211,7 @@ impl Session {
 
     pub(crate) fn set_last_identity(&mut self, id: i64) {
         self.last_identity = Some(id);
+        self.scope_identity = Some(id);
     }
 
     pub(crate) fn run_bound_query_pub(
@@ -1421,8 +1426,10 @@ impl SessionVarsView for Session {
         }
     }
 
+    #[allow(clippy::misnamed_getters)]
     fn last_identity(&self) -> Option<i64> {
-        self.last_identity
+        // Used by binder's SCOPE_IDENTITY(); @@IDENTITY reads self.last_identity directly.
+        self.scope_identity
     }
 
     fn last_catch_error(&self) -> Option<&SqlError> {

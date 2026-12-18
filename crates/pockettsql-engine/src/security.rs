@@ -490,10 +490,41 @@ pub(crate) fn check_object_permission_with_chain(
     ))
 }
 
+pub(crate) fn has_impersonate_permission(conn: &Connection, caller: &str, target: &str) -> bool {
+    let principals = collect_principal_and_roles(conn, caller);
+    if principals
+        .iter()
+        .any(|(_, r)| r.eq_ignore_ascii_case("db_owner"))
+    {
+        return true;
+    }
+    let target_pid: Option<i64> = conn
+        .query_row(
+            "SELECT principal_id FROM __sys_principals WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS",
+            params![target],
+            |r| r.get(0),
+        )
+        .ok();
+    for (pid, _) in &principals {
+        let granted: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM __sys_permissions WHERE grantee_principal_id = ?1 AND state = 'G' AND permission_name IN ('IMPERSONATE', 'CONTROL') AND (major_id = 0 OR major_id = ?2))",
+                params![pid, target_pid.unwrap_or(-1)],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if granted {
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) fn check_ddl_permission(
     conn: &Connection,
     db_name: &str,
     user: &str,
+    required_perm: Option<&str>,
 ) -> Result<(), SqlError> {
     if user.eq_ignore_ascii_case("dbo") || user.eq_ignore_ascii_case("sa") {
         return Ok(());
@@ -504,11 +535,12 @@ pub(crate) fn check_ddl_permission(
     }) {
         return Ok(());
     }
+    let perm_needed = required_perm.unwrap_or("ALTER");
     for (pid, _) in &principals {
         let has_perm: bool = conn
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM __sys_permissions WHERE grantee_principal_id = ?1 AND state = 'G' AND major_id = 0 AND permission_name IN ('CONTROL', 'CREATE TABLE', 'CREATE VIEW', 'CREATE PROCEDURE', 'CREATE FUNCTION', 'ALTER'))",
-                params![pid],
+                "SELECT EXISTS(SELECT 1 FROM __sys_permissions WHERE grantee_principal_id = ?1 AND state = 'G' AND major_id = 0 AND permission_name IN ('CONTROL', 'ALTER', ?2))",
+                params![pid, perm_needed],
                 |r| r.get(0),
             )
             .unwrap_or(false);
@@ -520,7 +552,7 @@ pub(crate) fn check_ddl_permission(
         262,
         14,
         1,
-        format!("CREATE/ALTER/DROP permission denied in database '{db_name}'."),
+        format!("{perm_needed} permission denied in database '{db_name}'."),
     ))
 }
 

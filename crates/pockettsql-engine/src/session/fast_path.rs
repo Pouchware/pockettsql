@@ -1033,7 +1033,7 @@ impl Session {
         self.db_write_epoch.fetch_add(1, Ordering::Release);
         self.rowcount = affected as i32;
         if track_identity && affected > 0 {
-            self.last_identity = Some(self.conn.last_insert_rowid());
+            self.set_last_identity(self.conn.last_insert_rowid());
         }
         if let Some(started_at) = started {
             let batch_count = self.pending_fast_queries + 1;
@@ -1091,7 +1091,7 @@ impl Session {
                 self.db_write_epoch.fetch_add(1, Ordering::Release);
                 self.rowcount = affected as i32;
                 if track_identity && affected > 0 {
-                    self.last_identity = Some(lid);
+                    self.set_last_identity(lid);
                 }
                 if let Some(started_at) = started {
                     let batch_count = self.pending_fast_queries + 1;

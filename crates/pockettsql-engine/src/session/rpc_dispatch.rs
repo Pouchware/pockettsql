@@ -1324,6 +1324,7 @@ impl Session {
 
         let db_at_start = self.current_db();
         let saved_vars = std::mem::replace(&mut self.vars, child_vars);
+        let saved_scope_id = self.scope_identity.take();
         let saved_chain = self.ownership_chain_schema.take();
         let mut last_res = Ok(FlowSignal::None);
         for b in batches.iter() {
@@ -1334,6 +1335,7 @@ impl Session {
             }
         }
         self.ownership_chain_schema = saved_chain;
+        self.scope_identity = saved_scope_id;
         let final_child_vars = std::mem::replace(&mut self.vars, saved_vars);
 
         last_res?;

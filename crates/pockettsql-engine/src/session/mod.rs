@@ -40,9 +40,9 @@ use parking_lot::RwLock;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::engine::{
-    CachedVarDecl, CompiledParamSlot, CompiledSelectPlan, EngineMetrics, FastColKind, ParseCache,
-    ParsedBatchEntry, SharedParseCache, SharedPdefCache, SharedPlanCache,
-    build_parsed_batch_entry, hash_plan_key, stmt_is_ddl_like,
+    CachedVarDecl, CompiledParamSlot, CompiledSelectPlan, CompiledWritePlan, EngineMetrics,
+    FastColKind, ParseCache, ParsedBatchEntry, SharedParseCache, SharedPdefCache, SharedPlanCache,
+    SharedWritePlanCache, build_parsed_batch_entry, hash_plan_key, stmt_is_ddl_like,
 };
 use crate::rpc::{CompiledRowSink, FastCellRef, FastRpcVal, RpcCall, RpcParam};
 
@@ -142,6 +142,33 @@ pub(super) struct LocalPlanL1Entry {
 // and `raw_stmt` is only dereferenced when `stmt_gen == fast_stmts.generation`.
 unsafe impl Send for LocalPlanL1Entry {}
 
+pub(super) struct LocalWriteL1Entry {
+    pub hash: u64,
+    pub schema_ver: u64,
+    pub db_lower: Arc<str>,
+    pub sql: Arc<str>,
+    pub pdef: Arc<str>,
+    pub plan: Arc<CompiledWritePlan>,
+    pub stmt_gen: u64,
+    pub raw_stmt: *mut rusqlite::ffi::sqlite3_stmt,
+}
+
+unsafe impl Send for LocalWriteL1Entry {}
+
+pub enum CompiledDmlOutcome {
+    Done {
+        row_count: u64,
+        cur_cmd: u16,
+    },
+    Pending {
+        op: pockettsql_catalog::PendingWriteOp,
+        cur_cmd: u16,
+        track_identity: bool,
+        qs_entry: Option<Arc<pockettsql_catalog::QueryStoreEntry>>,
+        started: Option<std::time::Instant>,
+    },
+}
+
 pub struct Session {
     pub session_id: u64,
     pub(crate) instance: Arc<Instance>,
@@ -187,12 +214,15 @@ pub struct Session {
     fetch_status: i32,
     proc_id_stack: Vec<i64>,
     pub(crate) user_stack: Vec<String>,
+    is_sysadmin_login: bool,
     metrics: Arc<EngineMetrics>,
     parse_cache: ParseCache,
     local_parse_cache: LocalParseCache,
     pdef_cache: Arc<SharedPdefCache>,
     plan_cache: Arc<SharedPlanCache>,
     local_plan_l1: Vec<LocalPlanL1Entry>,
+    write_plan_cache: Arc<SharedWritePlanCache>,
+    local_write_l1: Vec<LocalWriteL1Entry>,
     fast_norm_sql: String,
     fast_norm_pdef: String,
     fast_exec_seq: u64,
@@ -275,8 +305,23 @@ pub(super) enum StagedTxOp {
 
 pub(super) const MAX_FAST_STMTS: usize = 32;
 
+pub(super) enum FastStmtPlan {
+    Select(Arc<CompiledSelectPlan>),
+    Write(Arc<CompiledWritePlan>),
+}
+
+impl FastStmtPlan {
+    #[inline]
+    fn sqlite_sql(&self) -> &str {
+        match self {
+            Self::Select(p) => &p.sqlite_sql,
+            Self::Write(p) => &p.sqlite_sql,
+        }
+    }
+}
+
 pub(super) struct FastStmtEntry {
-    plan: Arc<CompiledSelectPlan>,
+    plan: FastStmtPlan,
     schema_ver: u64,
     stmt: *mut rusqlite::ffi::sqlite3_stmt,
 }
@@ -316,11 +361,42 @@ impl FastStmtCache {
     ) -> Result<*mut rusqlite::ffi::sqlite3_stmt, rusqlite::Error> {
         for entry in &self.entries {
             if entry.schema_ver == schema_ver
-                && (Arc::ptr_eq(&entry.plan, plan) || entry.plan.sqlite_sql == plan.sqlite_sql)
+                && match &entry.plan {
+                    FastStmtPlan::Select(p) => Arc::ptr_eq(p, plan) || p.sqlite_sql == plan.sqlite_sql,
+                    FastStmtPlan::Write(_) => false,
+                }
             {
                 return Ok(entry.stmt);
             }
         }
+        self.prepare_and_insert(conn, FastStmtPlan::Select(Arc::clone(plan)), schema_ver)
+    }
+
+    fn get_or_prepare_write(
+        &mut self,
+        conn: &Connection,
+        plan: &Arc<CompiledWritePlan>,
+        schema_ver: u64,
+    ) -> Result<*mut rusqlite::ffi::sqlite3_stmt, rusqlite::Error> {
+        for entry in &self.entries {
+            if entry.schema_ver == schema_ver
+                && match &entry.plan {
+                    FastStmtPlan::Write(p) => Arc::ptr_eq(p, plan) || p.sqlite_sql == plan.sqlite_sql,
+                    FastStmtPlan::Select(_) => false,
+                }
+            {
+                return Ok(entry.stmt);
+            }
+        }
+        self.prepare_and_insert(conn, FastStmtPlan::Write(Arc::clone(plan)), schema_ver)
+    }
+
+    fn prepare_and_insert(
+        &mut self,
+        conn: &Connection,
+        plan: FastStmtPlan,
+        schema_ver: u64,
+    ) -> Result<*mut rusqlite::ffi::sqlite3_stmt, rusqlite::Error> {
         // Evict stale-schema entries first if schema version bumped, else FIFO at capacity.
         let mut evicted_any = false;
         let mut idx = 0;
@@ -349,7 +425,7 @@ impl FastStmtCache {
         if evicted_any {
             self.generation = self.generation.wrapping_add(1);
         }
-        let sql = &plan.sqlite_sql;
+        let sql = plan.sqlite_sql();
         let sql_len = i32::try_from(sql.len()).unwrap_or(i32::MAX);
         let mut raw_stmt: *mut rusqlite::ffi::sqlite3_stmt = std::ptr::null_mut();
         let rc = unsafe {
@@ -371,7 +447,7 @@ impl FastStmtCache {
             return Err(raw_sqlite_error(conn, rc));
         }
         self.entries.push(FastStmtEntry {
-            plan: Arc::clone(plan),
+            plan,
             schema_ver,
             stmt: raw_stmt,
         });
@@ -466,6 +542,7 @@ impl Session {
             Arc::new(SharedParseCache::default()),
             Arc::new(SharedPdefCache::default()),
             Arc::new(SharedPlanCache::default()),
+            Arc::new(SharedWritePlanCache::default()),
         )
     }
 
@@ -479,6 +556,7 @@ impl Session {
         parse_cache: ParseCache,
         pdef_cache: Arc<SharedPdefCache>,
         plan_cache: Arc<SharedPlanCache>,
+        write_plan_cache: Arc<SharedWritePlanCache>,
     ) -> Result<Self, SqlError> {
         Self::new_with_shared_inner(
             instance,
@@ -489,6 +567,7 @@ impl Session {
             parse_cache,
             pdef_cache,
             plan_cache,
+            write_plan_cache,
             false,
         )
     }
@@ -508,6 +587,7 @@ impl Session {
             parse_cache,
             Arc::new(SharedPdefCache::default()),
             Arc::new(SharedPlanCache::default()),
+            Arc::new(SharedWritePlanCache::default()),
             true,
         )?;
         s.set_replay_mode(true);
@@ -524,6 +604,7 @@ impl Session {
         parse_cache: ParseCache,
         pdef_cache: Arc<SharedPdefCache>,
         plan_cache: Arc<SharedPlanCache>,
+        write_plan_cache: Arc<SharedWritePlanCache>,
         bypass_restoring: bool,
     ) -> Result<Self, SqlError> {
         let initial_db = if db_name.trim().is_empty() {
@@ -531,14 +612,14 @@ impl Session {
         } else {
             db_name.trim()
         };
-        let mut rt_info = SessionRuntimeInfo::new(
-            initial_db,
-            if login_name.trim().is_empty() {
-                "sa"
-            } else {
-                login_name.trim()
-            },
-        );
+        let login_trimmed = if login_name.trim().is_empty() {
+            "sa"
+        } else {
+            login_name.trim()
+        };
+        let is_sysadmin_login = login_trimmed.eq_ignore_ascii_case("sa")
+            || login_trimmed.eq_ignore_ascii_case("dbo");
+        let mut rt_info = SessionRuntimeInfo::new(initial_db, login_trimmed);
         rt_info.spid = session_id;
         rt_info.principals = instance.shared_principals();
         rt_info.app_locks = Some(Arc::clone(&instance.app_locks));
@@ -606,12 +687,15 @@ impl Session {
             fetch_status: -1,
             proc_id_stack: Vec::new(),
             user_stack: Vec::new(),
+            is_sysadmin_login,
             metrics,
             parse_cache,
             local_parse_cache: RefCell::new((0, Vec::with_capacity(16))),
             pdef_cache,
             plan_cache,
             local_plan_l1: Vec::with_capacity(16),
+            write_plan_cache,
+            local_write_l1: Vec::with_capacity(16),
             fast_norm_sql: String::new(),
             fast_norm_pdef: String::new(),
             fast_exec_seq: 0,
@@ -783,6 +867,7 @@ impl Session {
         self.pdef_cache.clear();
         self.local_parse_cache.borrow_mut().1.clear();
         self.local_plan_l1.clear();
+        self.local_write_l1.clear();
         if self.trancount == 0 {
             let cur_db = self.current_db_cached.clone();
             self.instance.bump_db_schema_version(&cur_db);
@@ -922,6 +1007,7 @@ impl Session {
         self.catalog_cache.sync_ver(ver);
         self.query_store = self.instance.query_store_handle(db_name);
         self.local_plan_l1.clear();
+        self.local_write_l1.clear();
         self.synced_db_catalog_ver = self.instance.db_catalog_version();
     }
 

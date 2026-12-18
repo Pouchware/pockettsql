@@ -6,7 +6,8 @@ use tokio::net::TcpStream;
 
 use crate::login7::decode_utf16le;
 use crate::packet::{
-    DEFAULT_MAX_TDS_MESSAGE_BYTES, PacketType, read_tds_message_limited, write_tds_message,
+    DEFAULT_MAX_TDS_MESSAGE_BYTES, PacketType, read_tds_message_into, read_tds_message_limited,
+    write_tds_message, write_tds_message_buf,
 };
 use crate::prelogin::{ENCRYPT_NOT_SUP, ENCRYPT_OFF, ENCRYPT_ON, ENCRYPT_REQ, parse_prelogin};
 use crate::tls::TdsClientStream;
@@ -261,24 +262,41 @@ fn build_login7(user: &str, password: &str, db: &str, app_name: &str) -> Vec<u8>
     fixed
 }
 
-fn build_sql_batch(sql: &str) -> Vec<u8> {
+fn build_sql_batch_into(sql: &str, out: &mut Vec<u8>) {
     // MS-TDS 7.2+ ALL_HEADERS: TotalLength (22) + TransactionDescriptor header (18 bytes, Type=0x0002)
-    let mut payload = Vec::with_capacity(22 + sql.len() * 2);
-    payload.extend_from_slice(&22_u32.to_le_bytes());
-    payload.extend_from_slice(&18_u32.to_le_bytes()); // HeaderLength
-    payload.extend_from_slice(&2_u16.to_le_bytes()); // HeaderType: TransactionDescriptor / MARS
-    payload.extend_from_slice(&0_u64.to_le_bytes()); // TransactionDescriptor
-    payload.extend_from_slice(&1_u32.to_le_bytes()); // OutstandingRequestCount
-    for u in sql.encode_utf16() {
-        payload.extend_from_slice(&u.to_le_bytes());
+    out.clear();
+    out.reserve(22 + sql.len() * 2);
+    out.extend_from_slice(&22_u32.to_le_bytes());
+    out.extend_from_slice(&18_u32.to_le_bytes()); // HeaderLength
+    out.extend_from_slice(&2_u16.to_le_bytes()); // HeaderType: TransactionDescriptor / MARS
+    out.extend_from_slice(&0_u64.to_le_bytes()); // TransactionDescriptor
+    out.extend_from_slice(&1_u32.to_le_bytes()); // OutstandingRequestCount
+    if sql.is_ascii() {
+        let bytes = sql.as_bytes();
+        let base = out.len();
+        unsafe {
+            let dst = out.as_mut_ptr().add(base);
+            for (i, &b) in bytes.iter().enumerate() {
+                dst.add(i * 2).write(b);
+                dst.add(i * 2 + 1).write(0);
+            }
+            out.set_len(base + bytes.len() * 2);
+        }
+    } else {
+        for u in sql.encode_utf16() {
+            out.extend_from_slice(&u.to_le_bytes());
+        }
     }
-    payload
 }
 
 pub struct TdsClient {
     stream: TdsClientStream,
     cfg: TdsClientConfig,
     packet_id: u8,
+    read_buf: bytes::BytesMut,
+    payload_buf: Vec<u8>,
+    send_buf: Vec<u8>,
+    pkt_buf: Vec<u8>,
 }
 
 impl TdsClient {
@@ -368,6 +386,10 @@ impl TdsClient {
             stream,
             cfg,
             packet_id: 1,
+            read_buf: bytes::BytesMut::with_capacity(8 * 1024),
+            payload_buf: Vec::with_capacity(4096),
+            send_buf: Vec::with_capacity(512),
+            pkt_buf: Vec::with_capacity(4096),
         })
     }
 
@@ -387,23 +409,42 @@ impl TdsClient {
     }
 
     pub async fn query_all(&mut self, sql: &str) -> Result<Vec<ResultSet>, SqlError> {
-        let batch_pkt = build_sql_batch(sql);
+        build_sql_batch_into(sql, &mut self.send_buf);
         let _ = self.packet_id;
         self.packet_id = self.packet_id.wrapping_add(1).max(1);
-        write_tds_message(&mut self.stream, PacketType::SqlBatch, 0, 4096, &batch_pkt)
-            .await
-            .map_err(|e| SqlError::internal(format!("TDS SQL_BATCH send failed: {e}")))?;
-
-        let (_, _, query_resp) = tokio::time::timeout(
-            self.cfg.query_timeout,
-            read_tds_message_limited(&mut self.stream, self.cfg.max_message_bytes),
+        write_tds_message_buf(
+            &mut self.stream,
+            PacketType::SqlBatch,
+            0,
+            4096,
+            &self.send_buf,
+            &mut self.pkt_buf,
         )
         .await
-        .map_err(|_| SqlError::internal("TDS query timed out."))?
-        .map_err(|e| SqlError::internal(format!("TDS query read failed: {e}")))?
-        .ok_or_else(|| SqlError::internal("Server closed connection during query."))?;
+        .map_err(|e| SqlError::internal(format!("TDS SQL_BATCH send failed: {e}")))?;
 
-        parse_query_responses(&query_resp)
+        let read_fut = read_tds_message_into(
+            &mut self.stream,
+            &mut self.read_buf,
+            self.cfg.max_message_bytes,
+            &mut self.payload_buf,
+        );
+        let got = tokio::time::timeout(self.cfg.query_timeout, read_fut)
+            .await
+            .map_err(|_| SqlError::internal("TDS query timed out."))?
+            .map_err(|e| SqlError::internal(format!("TDS query read failed: {e}")))?;
+        if got.is_none() {
+            return Err(SqlError::internal("Server closed connection during query."));
+        }
+
+        let res = parse_query_responses(&self.payload_buf);
+        if self.payload_buf.capacity() > 64 * 1024 {
+            self.payload_buf = Vec::with_capacity(4096);
+        }
+        if self.read_buf.is_empty() && self.read_buf.capacity() > 64 * 1024 {
+            self.read_buf = bytes::BytesMut::with_capacity(8 * 1024);
+        }
+        res
     }
 }
 

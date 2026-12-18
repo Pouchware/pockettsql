@@ -1,33 +1,219 @@
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
+use std::sync::mpsc::{self, SyncSender};
+use std::task::{Context, Poll, Waker};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use pockettsql_types::SqlError;
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex, RwLock};
 use rusqlite::{Connection, types::Value as SqliteValue};
 
 use crate::functions::{SessionRuntimeInfo, register_sqlite_extensions};
 use crate::instance::{StorageConfig, SyncMode};
 
 pub type ShardKey = (String, String);
+type WriteResult = Result<(usize, i64), rusqlite::Error>;
 
-struct WriteRequest {
-    sql: String,
-    params: Vec<SqliteValue>,
-    reply: SyncSender<Result<(usize, i64), rusqlite::Error>>,
+/// Inline storage for up to 8 SQLite parameters (zero heap allocation for common OLTP DML).
+#[allow(clippy::large_enum_variant)]
+pub enum WriteParams {
+    Inline {
+        len: u8,
+        arr: [SqliteValue; 8],
+    },
+    Heap(Vec<SqliteValue>),
 }
 
-enum WorkerCmd {
-    Exec(WriteRequest),
-    Shutdown(SyncSender<()>),
+impl WriteParams {
+    #[inline]
+    pub fn from_vec(mut v: Vec<SqliteValue>) -> Self {
+        if v.len() <= 8 {
+            let len = v.len() as u8;
+            let mut arr: [SqliteValue; 8] = std::array::from_fn(|_| SqliteValue::Null);
+            for (dst, src) in arr.iter_mut().zip(v.drain(..)) {
+                *dst = src;
+            }
+            Self::Inline { len, arr }
+        } else {
+            Self::Heap(v)
+        }
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[SqliteValue] {
+        match self {
+            Self::Inline { len, arr } => &arr[..*len as usize],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
+struct AsyncWriteState {
+    res: Option<WriteResult>,
+    waker: Option<Waker>,
+    closed: bool,
+}
+
+struct AsyncWriteReply {
+    state: Arc<Mutex<AsyncWriteState>>,
+    sent: bool,
+}
+
+impl AsyncWriteReply {
+    #[inline]
+    fn send(mut self, res: WriteResult) {
+        self.sent = true;
+        let waker = {
+            let mut g = self.state.lock();
+            g.res = Some(res);
+            g.waker.take()
+        };
+        if let Some(w) = waker {
+            w.wake();
+        }
+    }
+}
+
+impl Drop for AsyncWriteReply {
+    fn drop(&mut self) {
+        if !self.sent {
+            let waker = {
+                let mut g = self.state.lock();
+                g.closed = true;
+                g.waker.take()
+            };
+            if let Some(w) = waker {
+                w.wake();
+            }
+        }
+    }
+}
+
+pub struct PendingWriteOp {
+    state: Arc<Mutex<AsyncWriteState>>,
+    _inflight: InflightGuard,
+}
+
+impl Future for PendingWriteOp {
+    type Output = Result<WriteResult, SqlError>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut g = self.state.lock();
+        if let Some(res) = g.res.take() {
+            return Poll::Ready(Ok(res));
+        }
+        if g.closed {
+            return Poll::Ready(Err(SqlError::internal(
+                "Writer worker dropped reply channel.",
+            )));
+        }
+        match &mut g.waker {
+            Some(existing) if existing.will_wake(cx.waker()) => {}
+            slot => *slot = Some(cx.waker().clone()),
+        }
+        Poll::Pending
+    }
+}
+
+enum WriteReply {
+    Sync(SyncSender<WriteResult>),
+    Async(AsyncWriteReply),
+}
+
+impl WriteReply {
+    #[inline]
+    fn send(self, res: WriteResult) {
+        match self {
+            Self::Sync(tx) => {
+                let _ = tx.send(res);
+            }
+            Self::Async(tx) => tx.send(res),
+        }
+    }
+}
+
+struct WriteRequest {
+    sql: Arc<str>,
+    params: WriteParams,
+    reply: WriteReply,
+}
+
+struct QueueState {
+    pending: Vec<WriteRequest>,
+    shutdown: Option<SyncSender<()>>,
+    closed: bool,
+}
+
+struct SharedQueue {
+    state: Mutex<QueueState>,
+    cv: Condvar,
+}
+
+/// Cached direct handle to a shard's dedicated single-writer thread.
+/// Eliminates map lookups, string lowercasing, and PathBuf cloning on the DML hot path.
+#[derive(Clone)]
+pub struct ShardWriterHandle {
+    queue: Arc<SharedQueue>,
+    inflight: Arc<AtomicUsize>,
+}
+
+impl std::fmt::Debug for ShardWriterHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShardWriterHandle")
+            .field("inflight", &self.inflight.load(Ordering::Relaxed))
+            .finish()
+    }
+}
+
+impl ShardWriterHandle {
+    /// Non-blocking async submission directly into the shard's group-commit queue.
+    #[inline]
+    pub fn submit_async(
+        &self,
+        sql: Arc<str>,
+        params: WriteParams,
+    ) -> Result<PendingWriteOp, SqlError> {
+        self.inflight.fetch_add(1, Ordering::Relaxed);
+        let inflight_guard = InflightGuard(Arc::clone(&self.inflight));
+
+        let state = Arc::new(Mutex::new(AsyncWriteState {
+            res: None,
+            waker: None,
+            closed: false,
+        }));
+        let req = WriteRequest {
+            sql,
+            params,
+            reply: WriteReply::Async(AsyncWriteReply {
+                state: Arc::clone(&state),
+                sent: false,
+            }),
+        };
+        {
+            let mut g = self.queue.state.lock();
+            if g.closed || g.shutdown.is_some() {
+                return Err(SqlError::internal("Database writer worker is closed."));
+            }
+            let was_empty = g.pending.is_empty();
+            g.pending.push(req);
+            if was_empty {
+                self.queue.cv.notify_one();
+            }
+        }
+        Ok(PendingWriteOp {
+            state,
+            _inflight: inflight_guard,
+        })
+    }
 }
 
 struct WorkerHandle {
-    tx: Sender<WorkerCmd>,
+    queue: Arc<SharedQueue>,
     inflight: Arc<AtomicUsize>,
     join: Option<JoinHandle<()>>,
 }
@@ -41,7 +227,7 @@ impl Drop for InflightGuard {
 }
 
 pub struct WriteCoordinator {
-    workers: Mutex<HashMap<ShardKey, WorkerHandle>>,
+    workers: RwLock<HashMap<ShardKey, WorkerHandle>>,
     window_us: AtomicU64,
     pub batches_committed: AtomicU64,
     pub ops_committed: AtomicU64,
@@ -56,7 +242,7 @@ impl Default for WriteCoordinator {
 impl WriteCoordinator {
     pub fn new() -> Self {
         Self {
-            workers: Mutex::new(HashMap::new()),
+            workers: RwLock::new(HashMap::new()),
             window_us: AtomicU64::new(1000),
             batches_committed: AtomicU64::new(0),
             ops_committed: AtomicU64::new(0),
@@ -71,8 +257,62 @@ impl WriteCoordinator {
         self.window_us.load(Ordering::Relaxed)
     }
 
+    pub fn get_or_spawn_handle(
+        self: &Arc<Self>,
+        db_name: &str,
+        shard_name: &str,
+        db_path: PathBuf,
+        storage_cfg: StorageConfig,
+    ) -> Result<ShardWriterHandle, SqlError> {
+        let key: ShardKey = (db_name.to_ascii_lowercase(), shard_name.to_ascii_lowercase());
+        {
+            let guard = self.workers.read();
+            if let Some(h) = guard.get(&key) {
+                return Ok(ShardWriterHandle {
+                    queue: Arc::clone(&h.queue),
+                    inflight: Arc::clone(&h.inflight),
+                });
+            }
+        }
+        let mut guard = self.workers.write();
+        if let Some(h) = guard.get(&key) {
+            return Ok(ShardWriterHandle {
+                queue: Arc::clone(&h.queue),
+                inflight: Arc::clone(&h.inflight),
+            });
+        }
+        let queue = Arc::new(SharedQueue {
+            state: Mutex::new(QueueState {
+                pending: Vec::with_capacity(256),
+                shutdown: None,
+                closed: false,
+            }),
+            cv: Condvar::new(),
+        });
+        let coord = Arc::clone(self);
+        let inflight = Arc::new(AtomicUsize::new(0));
+        let inflight_loop = Arc::clone(&inflight);
+        let queue_loop = Arc::clone(&queue);
+        let db_clone = db_name.to_string();
+        let join = thread::Builder::new()
+            .name(format!("pockettsql-writer-{}-{}", key.0, key.1))
+            .spawn(move || {
+                writer_loop(coord, db_clone, db_path, storage_cfg, queue_loop, inflight_loop);
+            })
+            .map_err(|e| SqlError::internal(format!("Failed to spawn writer thread: {e}")))?;
+        guard.insert(
+            key,
+            WorkerHandle {
+                queue: Arc::clone(&queue),
+                inflight: Arc::clone(&inflight),
+                join: Some(join),
+            },
+        );
+        Ok(ShardWriterHandle { queue, inflight })
+    }
+
     /// Submits a write SQL statement to the dedicated single-writer thread for `(db_key, shard_key)`
-    /// with group commit batching.
+    /// with group commit batching (blocking caller).
     pub fn execute_on_shard(
         self: &Arc<Self>,
         db_name: &str,
@@ -81,49 +321,31 @@ impl WriteCoordinator {
         storage_cfg: StorageConfig,
         sql: String,
         params: Vec<SqliteValue>,
-    ) -> Result<Result<(usize, i64), rusqlite::Error>, SqlError> {
-        let key: ShardKey = (db_name.to_ascii_lowercase(), shard_name.to_ascii_lowercase());
-        let (tx, inflight) = {
-            let mut guard = self.workers.lock();
-            if let Some(h) = guard.get(&key) {
-                (h.tx.clone(), Arc::clone(&h.inflight))
-            } else {
-                let (tx, rx) = mpsc::channel::<WorkerCmd>();
-                let coord = Arc::clone(self);
-                let inflight = Arc::new(AtomicUsize::new(0));
-                let inflight_loop = Arc::clone(&inflight);
-                let db_clone = db_name.to_string();
-                let join = thread::Builder::new()
-                    .name(format!("pockettsql-writer-{}-{}", key.0, key.1))
-                    .spawn(move || {
-                        writer_loop(coord, db_clone, db_path, storage_cfg, rx, inflight_loop);
-                    })
-                    .map_err(|e| SqlError::internal(format!("Failed to spawn writer thread: {e}")))?;
-                guard.insert(
-                    key.clone(),
-                    WorkerHandle {
-                        tx: tx.clone(),
-                        inflight: Arc::clone(&inflight),
-                        join: Some(join),
-                    },
-                );
-                (tx, inflight)
-            }
-        };
+    ) -> Result<WriteResult, SqlError> {
+        let handle = self.get_or_spawn_handle(db_name, shard_name, db_path, storage_cfg)?;
 
-        inflight.fetch_add(1, Ordering::Relaxed);
-        let _inflight_guard = InflightGuard(inflight);
+        handle.inflight.fetch_add(1, Ordering::Relaxed);
+        let _inflight_guard = InflightGuard(Arc::clone(&handle.inflight));
 
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let req = WriteRequest {
-            sql,
-            params,
-            reply: reply_tx,
+            sql: Arc::from(sql),
+            params: WriteParams::from_vec(params),
+            reply: WriteReply::Sync(reply_tx),
         };
-        if tx.send(WorkerCmd::Exec(req)).is_err() {
-            // Worker exited (e.g. DB dropped); evict stale handle cleanly.
-            self.workers.lock().remove(&key);
-            return Err(SqlError::internal("Database writer worker is closed."));
+        {
+            let mut g = handle.queue.state.lock();
+            if g.closed || g.shutdown.is_some() {
+                let key = (db_name.to_ascii_lowercase(), shard_name.to_ascii_lowercase());
+                drop(g);
+                self.workers.write().remove(&key);
+                return Err(SqlError::internal("Database writer worker is closed."));
+            }
+            let was_empty = g.pending.is_empty();
+            g.pending.push(req);
+            if was_empty {
+                handle.queue.cv.notify_one();
+            }
         }
         match reply_rx.recv() {
             Ok(res) => Ok(res),
@@ -131,10 +353,25 @@ impl WriteCoordinator {
         }
     }
 
+    /// Non-blocking async submission for sharded Tokio `LocalSet` workers so sibling connections
+    /// on the same I/O thread coalesce into the same group-commit batch while awaiting completion.
+    pub fn submit_on_shard_async(
+        self: &Arc<Self>,
+        db_name: &str,
+        shard_name: &str,
+        db_path: PathBuf,
+        storage_cfg: StorageConfig,
+        sql: Arc<str>,
+        params: WriteParams,
+    ) -> Result<PendingWriteOp, SqlError> {
+        let handle = self.get_or_spawn_handle(db_name, shard_name, db_path, storage_cfg)?;
+        handle.submit_async(sql, params)
+    }
+
     pub fn close_db(&self, db_name: &str) {
         let target = db_name.to_ascii_lowercase();
         let handles: Vec<WorkerHandle> = {
-            let mut guard = self.workers.lock();
+            let mut guard = self.workers.write();
             let keys: Vec<ShardKey> = guard
                 .keys()
                 .filter(|(d, _)| *d == target)
@@ -150,7 +387,11 @@ impl WriteCoordinator {
         };
         for mut h in handles {
             let (tx, rx) = mpsc::sync_channel(1);
-            let _ = h.tx.send(WorkerCmd::Shutdown(tx));
+            {
+                let mut g = h.queue.state.lock();
+                g.shutdown = Some(tx);
+                h.queue.cv.notify_one();
+            }
             let _ = rx.recv_timeout(Duration::from_secs(5));
             if let Some(j) = h.join.take() {
                 let _ = j.join();
@@ -160,12 +401,16 @@ impl WriteCoordinator {
 
     pub fn shutdown_all(&self) {
         let handles: Vec<WorkerHandle> = {
-            let mut guard = self.workers.lock();
+            let mut guard = self.workers.write();
             guard.drain().map(|(_, h)| h).collect()
         };
         for mut h in handles {
             let (tx, rx) = mpsc::sync_channel(1);
-            let _ = h.tx.send(WorkerCmd::Shutdown(tx));
+            {
+                let mut g = h.queue.state.lock();
+                g.shutdown = Some(tx);
+                h.queue.cv.notify_one();
+            }
             let _ = rx.recv_timeout(Duration::from_secs(5));
             if let Some(j) = h.join.take() {
                 let _ = j.join();
@@ -218,90 +463,260 @@ fn open_writer_conn(
     Ok(conn)
 }
 
+struct WriterStmtCache {
+    entries: Vec<(Arc<str>, *mut rusqlite::ffi::sqlite3_stmt)>,
+}
+
+impl WriterStmtCache {
+    fn new() -> Self {
+        Self {
+            entries: Vec::with_capacity(16),
+        }
+    }
+
+    #[inline]
+    fn get_or_prepare(
+        &mut self,
+        conn: &Connection,
+        sql: &Arc<str>,
+    ) -> Result<*mut rusqlite::ffi::sqlite3_stmt, rusqlite::Error> {
+        if let Some(first) = self.entries.first()
+            && (Arc::ptr_eq(&first.0, sql) || *first.0 == **sql)
+        {
+            return Ok(first.1);
+        }
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|(k, _)| Arc::ptr_eq(k, sql) || **k == **sql)
+        {
+            self.entries.swap(0, pos);
+            return Ok(self.entries[0].1);
+        }
+        if self.entries.len() >= 32 {
+            let (_, old) = self.entries.pop().unwrap();
+            if !old.is_null() {
+                unsafe {
+                    rusqlite::ffi::sqlite3_finalize(old);
+                }
+            }
+        }
+        let mut raw_stmt: *mut rusqlite::ffi::sqlite3_stmt = std::ptr::null_mut();
+        let rc = unsafe {
+            rusqlite::ffi::sqlite3_prepare_v3(
+                conn.handle(),
+                sql.as_ptr().cast::<std::ffi::c_char>(),
+                i32::try_from(sql.len()).unwrap_or(i32::MAX),
+                rusqlite::ffi::SQLITE_PREPARE_PERSISTENT,
+                &mut raw_stmt,
+                std::ptr::null_mut(),
+            )
+        };
+        if rc != rusqlite::ffi::SQLITE_OK || raw_stmt.is_null() {
+            if !raw_stmt.is_null() {
+                unsafe {
+                    rusqlite::ffi::sqlite3_finalize(raw_stmt);
+                }
+            }
+            return Err(writer_raw_err(conn, rc));
+        }
+        self.entries.push((Arc::clone(sql), raw_stmt));
+        let last = self.entries.len() - 1;
+        self.entries.swap(0, last);
+        Ok(raw_stmt)
+    }
+
+    fn clear(&mut self) {
+        for (_, stmt) in self.entries.drain(..) {
+            if !stmt.is_null() {
+                unsafe {
+                    rusqlite::ffi::sqlite3_finalize(stmt);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for WriterStmtCache {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+fn writer_raw_err(conn: &Connection, rc: std::ffi::c_int) -> rusqlite::Error {
+    let msg = unsafe {
+        let p = rusqlite::ffi::sqlite3_errmsg(conn.handle());
+        if p.is_null() {
+            None
+        } else {
+            Some(std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned())
+        }
+    };
+    rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rc), msg)
+}
+
+#[inline]
+fn exec_raw_write_stmt(
+    conn: &Connection,
+    cache: &mut WriterStmtCache,
+    sql: &Arc<str>,
+    params: &[SqliteValue],
+) -> WriteResult {
+    use rusqlite::ffi;
+    let raw_stmt = cache.get_or_prepare(conn, sql)?;
+    let mut needs_clear = false;
+    for (idx, val) in params.iter().enumerate() {
+        let bind_idx = (idx + 1) as std::ffi::c_int;
+        let rc = match val {
+            SqliteValue::Null => unsafe { ffi::sqlite3_bind_null(raw_stmt, bind_idx) },
+            SqliteValue::Integer(i) => unsafe { ffi::sqlite3_bind_int64(raw_stmt, bind_idx, *i) },
+            SqliteValue::Real(f) => unsafe { ffi::sqlite3_bind_double(raw_stmt, bind_idx, *f) },
+            SqliteValue::Text(s) => {
+                needs_clear = true;
+                unsafe {
+                    ffi::sqlite3_bind_text(
+                        raw_stmt,
+                        bind_idx,
+                        s.as_ptr().cast::<std::ffi::c_char>(),
+                        i32::try_from(s.len()).unwrap_or(i32::MAX),
+                        ffi::SQLITE_STATIC(),
+                    )
+                }
+            }
+            SqliteValue::Blob(b) => {
+                needs_clear = true;
+                unsafe {
+                    ffi::sqlite3_bind_blob(
+                        raw_stmt,
+                        bind_idx,
+                        b.as_ptr().cast::<std::ffi::c_void>(),
+                        i32::try_from(b.len()).unwrap_or(i32::MAX),
+                        ffi::SQLITE_STATIC(),
+                    )
+                }
+            }
+        };
+        if rc != ffi::SQLITE_OK {
+            unsafe {
+                ffi::sqlite3_reset(raw_stmt);
+                ffi::sqlite3_clear_bindings(raw_stmt);
+            }
+            return Err(writer_raw_err(conn, rc));
+        }
+    }
+    let step_rc = unsafe { ffi::sqlite3_step(raw_stmt) };
+    let res = if step_rc == ffi::SQLITE_DONE || step_rc == ffi::SQLITE_ROW {
+        let affected = unsafe { ffi::sqlite3_changes64(conn.handle()) }.max(0) as usize;
+        let lid = conn.last_insert_rowid();
+        Ok((affected, lid))
+    } else {
+        Err(writer_raw_err(conn, step_rc))
+    };
+    unsafe {
+        ffi::sqlite3_reset(raw_stmt);
+        if needs_clear {
+            ffi::sqlite3_clear_bindings(raw_stmt);
+        }
+    }
+    res
+}
+
 fn writer_loop(
     coord: Arc<WriteCoordinator>,
     db_name: String,
     db_path: PathBuf,
     storage_cfg: StorageConfig,
-    rx: Receiver<WorkerCmd>,
+    queue: Arc<SharedQueue>,
     inflight: Arc<AtomicUsize>,
 ) {
     let Ok(mut conn) = open_writer_conn(&db_name, &db_path, storage_cfg) else {
+        let mut g = queue.state.lock();
+        g.closed = true;
         return;
     };
 
-    while let Ok(first) = rx.recv() {
-        let mut batch: Vec<WriteRequest> = Vec::with_capacity(128);
-        let mut shutdown_ack: Option<SyncSender<()>> = None;
+    let mut stmt_cache = WriterStmtCache::new();
+    let mut batch: Vec<WriteRequest> = Vec::with_capacity(256);
+    let mut outcomes: Vec<(WriteReply, WriteResult)> = Vec::with_capacity(256);
 
-        match first {
-            WorkerCmd::Exec(req) => batch.push(req),
-            WorkerCmd::Shutdown(ack) => {
-                shutdown_ack = Some(ack);
+    loop {
+        batch.clear();
+        let shutdown_ack: Option<SyncSender<()>>;
+        {
+            let mut g = queue.state.lock();
+            while g.pending.is_empty() && g.shutdown.is_none() {
+                queue.cv.wait(&mut g);
             }
+            std::mem::swap(&mut batch, &mut g.pending);
+            shutdown_ack = g.shutdown.take();
         }
 
-        if shutdown_ack.is_none() {
-            // Drain immediately queued requests first.
-            while batch.len() < 128 {
-                match rx.try_recv() {
-                    Ok(WorkerCmd::Exec(req)) => batch.push(req),
-                    Ok(WorkerCmd::Shutdown(ack)) => {
-                        shutdown_ack = Some(ack);
+        if shutdown_ack.is_none() && !batch.is_empty() {
+            // Natural group commit (PostgreSQL/RocksDB style): when the previous commit was running,
+            // concurrent writers already queued in `g.pending` and were swapped in O(1) above.
+            // Avoid OS timer sleeps (`Condvar::wait_for` oversleeps 500-1000µs on macOS); only do a
+            // brief yield if we grabbed a single op while sibling writers are already in flight.
+            if coord.window_us() > 0 && batch.len() == 1 && inflight.load(Ordering::Relaxed) > 1 {
+                for _ in 0..2 {
+                    thread::yield_now();
+                    let mut g = queue.state.lock();
+                    if !g.pending.is_empty() {
+                        batch.append(&mut g.pending);
                         break;
-                    }
-                    Err(_) => break,
-                }
-            }
-            // Adaptive group commit: only wait for sibling writers when multiple writers are active.
-            let win_us = coord.window_us();
-            if shutdown_ack.is_none()
-                && win_us > 0
-                && batch.len() < 128
-                && (inflight.load(Ordering::Relaxed) > 1 || batch.len() > 1)
-            {
-                let deadline = Instant::now() + Duration::from_micros(win_us);
-                while batch.len() < 128 {
-                    let now = Instant::now();
-                    if now >= deadline {
-                        break;
-                    }
-                    match rx.recv_timeout(deadline - now) {
-                        Ok(WorkerCmd::Exec(req)) => batch.push(req),
-                        Ok(WorkerCmd::Shutdown(ack)) => {
-                            shutdown_ack = Some(ack);
-                            break;
-                        }
-                        Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => break,
                     }
                 }
             }
         }
 
         if !batch.is_empty() {
-            execute_group_commit_batch(&mut conn, batch, &coord);
+            execute_group_commit_batch(&mut conn, &mut stmt_cache, &mut batch, &mut outcomes, &coord);
         }
 
         if let Some(ack) = shutdown_ack {
+            stmt_cache.clear();
             let _ = conn.close();
+            queue.state.lock().closed = true;
             let _ = ack.send(());
             break;
         }
     }
 }
 
-type WriteResult = Result<(usize, i64), rusqlite::Error>;
+#[inline]
+fn exec_cstr(conn: &Connection, sql: &std::ffi::CStr) -> std::ffi::c_int {
+    unsafe {
+        rusqlite::ffi::sqlite3_exec(
+            conn.handle(),
+            sql.as_ptr(),
+            None,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    }
+}
 
 fn execute_group_commit_batch(
     conn: &mut Connection,
-    batch: Vec<WriteRequest>,
+    stmt_cache: &mut WriterStmtCache,
+    batch: &mut Vec<WriteRequest>,
+    outcomes: &mut Vec<(WriteReply, WriteResult)>,
     coord: &WriteCoordinator,
 ) {
     let n_ops = batch.len() as u64;
-    if let Err(e) = conn.execute_batch("BEGIN IMMEDIATE;") {
-        let msg = e.to_string();
-        for req in batch {
-            let _ = req.reply.send(Err(rusqlite::Error::SqliteFailure(
+    // Fast single-op path: SQLite auto-commit is already atomic — skip BEGIN/COMMIT.
+    if batch.len() == 1 {
+        let req = batch.pop().unwrap();
+        let exec_res = exec_raw_write_stmt(conn, stmt_cache, &req.sql, req.params.as_slice());
+        coord.batches_committed.fetch_add(1, Ordering::Release);
+        coord.ops_committed.fetch_add(1, Ordering::Release);
+        req.reply.send(exec_res);
+        return;
+    }
+
+    if exec_cstr(conn, c"BEGIN IMMEDIATE;") != rusqlite::ffi::SQLITE_OK {
+        let msg = "BEGIN IMMEDIATE failed (SQLITE_BUSY)".to_string();
+        for req in batch.drain(..) {
+            req.reply.send(Err(rusqlite::Error::SqliteFailure(
                 rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
                 Some(msg.clone()),
             )));
@@ -309,49 +724,30 @@ fn execute_group_commit_batch(
         return;
     }
 
-    let mut outcomes: Vec<(SyncSender<WriteResult>, WriteResult)> = Vec::with_capacity(batch.len());
-
-    for (i, req) in batch.into_iter().enumerate() {
-        let sp_name = format!("gc_{i}");
-        if let Err(e) = conn.execute_batch(&format!("SAVEPOINT {sp_name};")) {
-            outcomes.push((req.reply, Err(e)));
-            continue;
-        }
-        let exec_res = conn
-            .prepare_cached(&req.sql)
-            .and_then(|mut stmt| stmt.execute(rusqlite::params_from_iter(req.params.iter())))
-            .map(|affected| (affected, conn.last_insert_rowid()));
-        match exec_res {
-            Ok(val) => {
-                let _ = conn.execute_batch(&format!("RELEASE {sp_name};"));
-                outcomes.push((req.reply, Ok(val)));
-            }
-            Err(err) => {
-                let _ = conn.execute_batch(&format!("ROLLBACK TO {sp_name}; RELEASE {sp_name};"));
-                outcomes.push((req.reply, Err(err)));
-            }
-        }
+    outcomes.clear();
+    // SQLite's default ON CONFLICT ABORT rolls back only the failing statement while keeping
+    // the enclosing transaction active — no per-op SAVEPOINT/RELEASE overhead needed.
+    for req in batch.drain(..) {
+        let exec_res = exec_raw_write_stmt(conn, stmt_cache, &req.sql, req.params.as_slice());
+        outcomes.push((req.reply, exec_res));
     }
 
-    match conn.execute_batch("COMMIT;") {
-        Ok(()) => {
-            coord.batches_committed.fetch_add(1, Ordering::Release);
-            coord.ops_committed.fetch_add(n_ops, Ordering::Release);
-            for (reply, res) in outcomes {
-                let _ = reply.send(res);
-            }
+    if exec_cstr(conn, c"COMMIT;") == rusqlite::ffi::SQLITE_OK {
+        coord.batches_committed.fetch_add(1, Ordering::Release);
+        coord.ops_committed.fetch_add(n_ops, Ordering::Release);
+        for (reply, res) in outcomes.drain(..) {
+            reply.send(res);
         }
-        Err(e) => {
-            let _ = conn.execute_batch("ROLLBACK;");
-            let msg = e.to_string();
-            for (reply, res) in outcomes {
-                let _ = match res {
-                    Err(orig) => reply.send(Err(orig)),
-                    Ok(_) => reply.send(Err(rusqlite::Error::SqliteFailure(
-                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR),
-                        Some(msg.clone()),
-                    ))),
-                };
+    } else {
+        let _ = exec_cstr(conn, c"ROLLBACK;");
+        let msg = "COMMIT failed".to_string();
+        for (reply, res) in outcomes.drain(..) {
+            match res {
+                Err(orig) => reply.send(Err(orig)),
+                Ok(_) => reply.send(Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR),
+                    Some(msg.clone()),
+                ))),
             }
         }
     }

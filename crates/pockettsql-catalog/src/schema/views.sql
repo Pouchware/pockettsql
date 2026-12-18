@@ -2213,3 +2213,172 @@ CREATE VIEW __view_msdb_syspolicy_system_health_state AS
 SELECT 0 AS health_state_id, 0 AS policy_id, CAST(NULL AS TEXT) AS last_run_date,
        '' AS target_query_expression_with_id, '' AS target_query_expression, 0 AS result
 WHERE 0 = 1;
+
+-- P2 High-Value Catalog Views, DMVs & Legacy Views (v0.82)
+DROP VIEW IF EXISTS __view_sys_periods;
+CREATE VIEW __view_sys_periods AS
+SELECT 'SYSTEM_TIME' AS name, 1 AS period_type, 'SYSTEM_TIME' AS period_type_desc,
+       0 AS object_id, 0 AS start_column_id, 0 AS end_column_id
+WHERE 0 = 1;
+
+DROP VIEW IF EXISTS __view_sys_database_scoped_configurations;
+CREATE VIEW __view_sys_database_scoped_configurations AS
+SELECT 1 AS configuration_id, 'MAXDOP' AS name, '0' AS value, CAST(NULL AS TEXT) AS value_for_secondary, 1 AS is_value_default
+UNION ALL SELECT 2, 'LEGACY_CARDINALITY_ESTIMATION', '0', NULL, 1
+UNION ALL SELECT 3, 'PARAMETER_SNIFFING', '1', NULL, 1
+UNION ALL SELECT 4, 'QUERY_OPTIMIZER_HOTFIXES', '0', NULL, 1
+UNION ALL SELECT 5, 'IDENTITY_CACHE', '1', NULL, 1;
+
+DROP VIEW IF EXISTS __view_sys_dm_exec_query_stats;
+CREATE VIEW __view_sys_dm_exec_query_stats AS
+SELECT CAST(X'00' AS BLOB) AS sql_handle, 0 AS statement_start_offset, -1 AS statement_end_offset,
+       0 AS plan_generation_num, CAST(X'00' AS BLOB) AS plan_handle,
+       CURRENT_TIMESTAMP AS creation_time, CURRENT_TIMESTAMP AS last_execution_time,
+       0 AS execution_count, 0 AS total_worker_time, 0 AS last_worker_time,
+       0 AS total_elapsed_time, 0 AS last_elapsed_time, 0 AS total_logical_reads,
+       0 AS total_logical_writes, 0 AS total_rows
+WHERE 0 = 1;
+
+DROP VIEW IF EXISTS __view_sys_dm_exec_procedure_stats;
+CREATE VIEW __view_sys_dm_exec_procedure_stats AS
+SELECT 1 AS database_id, object_id, 'P ' AS type, 'SQL_STORED_PROCEDURE' AS type_desc,
+       CAST(X'00' AS BLOB) AS sql_handle, CAST(X'00' AS BLOB) AS plan_handle,
+       CURRENT_TIMESTAMP AS cached_time, CURRENT_TIMESTAMP AS last_execution_time,
+       0 AS execution_count, 0 AS total_worker_time, 0 AS total_elapsed_time
+FROM __sys_modules WHERE type = 'P';
+
+DROP VIEW IF EXISTS __view_sys_dm_exec_cached_plans;
+CREATE VIEW __view_sys_dm_exec_cached_plans AS
+SELECT 0 AS bucketid, 1 AS refcounts, 1 AS usecounts, 8192 AS size_in_bytes,
+       'Compiled Plan' AS cacheobjtype, 'Adhoc' AS objtype, CAST(X'00' AS BLOB) AS plan_handle
+WHERE 0 = 1;
+
+DROP VIEW IF EXISTS __view_sys_dm_exec_cursors;
+CREATE VIEW __view_sys_dm_exec_cursors AS
+SELECT tsql_spid() AS session_id, 0 AS cursor_id, '' AS name, '' AS properties,
+       CURRENT_TIMESTAMP AS creation_time, 0 AS is_open, 0 AS worker_time, 0 AS reads, 0 AS writes
+WHERE 0 = 1;
+
+DROP VIEW IF EXISTS __view_sys_dm_tran_active_transactions;
+CREATE VIEW __view_sys_dm_tran_active_transactions AS
+SELECT tsql_current_transaction_id() AS transaction_id, 'user_transaction' AS name,
+       CURRENT_TIMESTAMP AS transaction_begin_time, 1 AS transaction_type,
+       2 AS transaction_state, 0 AS dtc_state;
+
+DROP VIEW IF EXISTS __view_sys_dm_tran_session_transactions;
+CREATE VIEW __view_sys_dm_tran_session_transactions AS
+SELECT tsql_spid() AS session_id, tsql_current_transaction_id() AS transaction_id,
+       CAST(X'0100000000000000' AS BLOB) AS transaction_descriptor,
+       0 AS enlist_count, 1 AS is_user_transaction, 1 AS is_local, 0 AS is_enlisted, 0 AS is_bound,
+       0 AS open_transaction_count;
+
+DROP VIEW IF EXISTS __view_sys_dm_tran_database_transactions;
+CREATE VIEW __view_sys_dm_tran_database_transactions AS
+SELECT tsql_current_transaction_id() AS transaction_id,
+       COALESCE((SELECT database_id FROM __sys_databases_cache WHERE name = tsql_db_name() COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1), 1) AS database_id,
+       CURRENT_TIMESTAMP AS database_transaction_begin_time, 1 AS database_transaction_type,
+       4 AS database_transaction_state, 0 AS database_transaction_log_record_count,
+       0 AS database_transaction_log_bytes_used;
+
+DROP VIEW IF EXISTS __view_sys_dm_tran_current_transaction;
+CREATE VIEW __view_sys_dm_tran_current_transaction AS
+SELECT tsql_current_transaction_id() AS transaction_id, 0 AS transaction_sequence_num,
+       0 AS transaction_is_snapshot, 0 AS first_snapshot_sequence_num,
+       0 AS last_transaction_sequence_num, 0 AS first_useful_sequence_num;
+
+DROP VIEW IF EXISTS __view_sys_dm_os_wait_stats;
+CREATE VIEW __view_sys_dm_os_wait_stats AS
+SELECT 'MISCELLANEOUS' AS wait_type, 0 AS waiting_tasks_count, 0 AS wait_time_ms,
+       0 AS max_wait_time_ms, 0 AS signal_wait_time_ms;
+
+DROP VIEW IF EXISTS __view_sys_dm_os_performance_counters;
+CREATE VIEW __view_sys_dm_os_performance_counters AS
+SELECT 'SQLServer:SQL Statistics' AS object_name, 'Batch Requests/sec' AS counter_name,
+       '' AS instance_name, 0 AS cntr_value, 272696576 AS cntr_type;
+
+DROP VIEW IF EXISTS __view_sys_dm_db_file_space_usage;
+CREATE VIEW __view_sys_dm_db_file_space_usage AS
+SELECT COALESCE((SELECT database_id FROM __sys_databases_cache WHERE name = tsql_db_name() COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1), 1) AS database_id,
+       1 AS file_id, 1 AS filegroup_id, 1024 AS total_page_count, 128 AS allocated_extent_page_count,
+       896 AS unallocated_extent_page_count, 0 AS version_store_reserved_page_count,
+       128 AS user_object_reserved_page_count, 0 AS internal_object_reserved_page_count,
+       0 AS mixed_extent_page_count;
+
+DROP VIEW IF EXISTS __view_sys_openkeys;
+CREATE VIEW __view_sys_openkeys AS
+SELECT 1 AS database_id, tsql_db_name() AS database_name, 0 AS key_id, '' AS key_name,
+       '' AS key_guid, CURRENT_TIMESTAMP AS opened_date, 0 AS status
+WHERE 0 = 1;
+
+DROP VIEW IF EXISTS __view_sys_database_scoped_credentials;
+CREATE VIEW __view_sys_database_scoped_credentials AS
+SELECT '' AS name, 0 AS principal_id, 0 AS credential_id, '' AS credential_identity,
+       CURRENT_TIMESTAMP AS create_date, CURRENT_TIMESTAMP AS modify_date,
+       '' AS target_type, 0 AS target_id
+WHERE 0 = 1;
+
+DROP VIEW IF EXISTS __view_sys_sensitivity_classifications;
+CREATE VIEW __view_sys_sensitivity_classifications AS
+SELECT 1 AS class, 'OBJECT_OR_COLUMN' AS class_desc, 0 AS major_id, 0 AS minor_id,
+       '' AS label, '' AS label_id, '' AS information_type, '' AS information_type_id,
+       0 AS rank, 'NONE' AS rank_desc
+WHERE 0 = 1;
+
+DROP VIEW IF EXISTS __view_sys_server_triggers;
+CREATE VIEW __view_sys_server_triggers AS
+SELECT '' AS name, 0 AS object_id, 100 AS parent_class, 'SERVER' AS parent_class_desc,
+       0 AS parent_id, 'TR' AS type, 'SQL_TRIGGER' AS type_desc,
+       CURRENT_TIMESTAMP AS create_date, CURRENT_TIMESTAMP AS modify_date,
+       0 AS is_ms_shipped, 0 AS is_disabled
+WHERE 0 = 1;
+
+DROP VIEW IF EXISTS __view_sys_sysaltfiles;
+CREATE VIEW __view_sys_sysaltfiles AS
+SELECT 1 AS fileid, 1 AS groupid, 1024 AS size, -1 AS maxsize, 10 AS growth, 2 AS status,
+       0 AS perf, database_id AS dbid, name, name || '.db' AS filename
+FROM __sys_databases_cache;
+
+DROP VIEW IF EXISTS __view_sys_sysfiles;
+CREATE VIEW __view_sys_sysfiles AS
+SELECT 1 AS fileid, 1 AS groupid, 1024 AS size, -1 AS maxsize, 10 AS growth, 2 AS status,
+       0 AS perf, tsql_db_name() AS name, tsql_db_name() || '.db' AS filename;
+
+DROP VIEW IF EXISTS __view_sys_sysfilegroups;
+CREATE VIEW __view_sys_sysfilegroups AS
+SELECT 1 AS groupid, 1 AS allocpolicy, 16 AS status, 'PRIMARY' AS groupname;
+
+DROP VIEW IF EXISTS __view_sys_sysindexkeys;
+CREATE VIEW __view_sys_sysindexkeys AS
+SELECT ic.object_id AS id, ic.index_id AS indid, ic.column_id AS colid, ic.key_ordinal AS keyno
+FROM __sys_index_columns ic;
+
+DROP VIEW IF EXISTS __view_sys_sysconstraints;
+CREATE VIEW __view_sys_sysconstraints AS
+SELECT object_id AS constid, parent_object_id AS id, 0 AS colid, 0 AS spare1,
+       1 AS status, 0 AS actions, 0 AS error
+FROM __sys_fks;
+
+DROP VIEW IF EXISTS __view_sys_sysdepends;
+CREATE VIEW __view_sys_sysdepends AS
+SELECT 0 AS id, 0 AS depid, 0 AS depnumber, 0 AS depdbid, 0 AS depsiteid,
+       0 AS status, 0 AS selall, 0 AS resultobj, 0 AS readobj
+WHERE 0 = 1;
+
+DROP VIEW IF EXISTS __view_sys_sysservers;
+CREATE VIEW __view_sys_sysservers AS
+SELECT 0 AS srvid, 1089 AS srvstatus, 'pockettsql' AS srvname, 'SQL Server' AS srvproduct,
+       'SQLNCLI' AS providername, 'pockettsql' AS datasource, '' AS location,
+       '' AS providerstring, CURRENT_TIMESTAMP AS schemadate, 0 AS topologyx, 0 AS topologyy,
+       '' AS catalog, 'pockettsql' AS srvcollation, 0 AS connecttimeout, 0 AS querytimeout,
+       'pockettsql' AS srvnetname, 1 AS isremote, 1 AS rpc, 0 AS pub, 0 AS sub, 0 AS dist,
+       0 AS dpub, 1 AS rpcout, 1 AS dataaccess, 0 AS collationcompatible, 0 AS system,
+       1 AS useremotecollation, 0 AS lazyschemavalidation, '' AS collation;
+
+DROP VIEW IF EXISTS __view_sys_syslockinfo;
+CREATE VIEW __view_sys_syslockinfo AS
+SELECT CAST(X'00' AS BLOB) AS rsc_text, CAST(X'00' AS BLOB) AS rsc_bin, 0 AS rsc_valblk,
+       1 AS rsc_dbid, 0 AS rsc_indid, 0 AS rsc_objid, 0 AS rsc_type, 0 AS rsc_flag,
+       0 AS req_mode, 0 AS req_status, 0 AS req_refcnt, 0 AS req_crypterrefcnt,
+       0 AS req_lifetime, tsql_spid() AS req_spid, 0 AS req_ecid, 0 AS req_ownertype,
+       0 AS req_transactionID, 0 AS req_transactionUOW
+WHERE 0 = 1;

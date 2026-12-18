@@ -1170,6 +1170,139 @@ pub fn resolve_system_view(schema: &str, name: &str) -> Option<(&'static str, Ve
             ("target_query_expression_with_id", NVMAX, true), ("target_query_expression", NVMAX, true),
             ("result", BIT, false),
         ])),
+        ("SYS", "PERIODS") => Some(view("__view_sys_periods", &[
+            ("name", NV128, false), ("period_type", TINYINT, false), ("period_type_desc", NV60, true),
+            ("object_id", INT, false), ("start_column_id", INT, false), ("end_column_id", INT, false),
+        ])),
+        ("SYS", "DATABASE_SCOPED_CONFIGURATIONS") => Some(view("__view_sys_database_scoped_configurations", &[
+            ("configuration_id", INT, false), ("name", NV60, false), ("value", NV128, true),
+            ("value_for_secondary", NV128, true), ("is_value_default", BIT, false),
+        ])),
+        ("SYS", "DM_EXEC_QUERY_STATS") => Some(view("__view_sys_dm_exec_query_stats", &[
+            ("sql_handle", VB85, false), ("statement_start_offset", INT, false), ("statement_end_offset", INT, false),
+            ("plan_generation_num", BIGINT, false), ("plan_handle", VB85, false),
+            ("creation_time", DT, true), ("last_execution_time", DT, true), ("execution_count", BIGINT, false),
+            ("total_worker_time", BIGINT, false), ("last_worker_time", BIGINT, false),
+            ("total_elapsed_time", BIGINT, false), ("last_elapsed_time", BIGINT, false),
+            ("total_logical_reads", BIGINT, false), ("total_logical_writes", BIGINT, false),
+            ("total_rows", BIGINT, false),
+        ])),
+        ("SYS", "DM_EXEC_PROCEDURE_STATS") => Some(view("__view_sys_dm_exec_procedure_stats", &[
+            ("database_id", INT, false), ("object_id", INT, false), ("type", SqlType::Char(2), true),
+            ("type_desc", NV60, true), ("sql_handle", VB85, false), ("plan_handle", VB85, false),
+            ("cached_time", DT, true), ("last_execution_time", DT, true), ("execution_count", BIGINT, false),
+            ("total_worker_time", BIGINT, false), ("total_elapsed_time", BIGINT, false),
+        ])),
+        ("SYS", "DM_EXEC_CACHED_PLANS") => Some(view("__view_sys_dm_exec_cached_plans", &[
+            ("bucketid", INT, false), ("refcounts", INT, false), ("usecounts", INT, false),
+            ("size_in_bytes", INT, false), ("cacheobjtype", NV60, false), ("objtype", NV60, false),
+            ("plan_handle", VB85, false),
+        ])),
+        ("SYS", "DM_EXEC_CURSORS") => Some(view("__view_sys_dm_exec_cursors", &[
+            ("session_id", SMALLINT, false), ("cursor_id", INT, false), ("name", NV256, true),
+            ("properties", NV256, true), ("creation_time", DT, true), ("is_open", BIT, false),
+            ("worker_time", BIGINT, false), ("reads", BIGINT, false), ("writes", BIGINT, false),
+        ])),
+        ("SYS", "DM_TRAN_ACTIVE_TRANSACTIONS") => Some(view("__view_sys_dm_tran_active_transactions", &[
+            ("transaction_id", BIGINT, false), ("name", NV64, false), ("transaction_begin_time", DT, false),
+            ("transaction_type", INT, false), ("transaction_state", INT, false), ("dtc_state", INT, false),
+        ])),
+        ("SYS", "DM_TRAN_SESSION_TRANSACTIONS") => Some(view("__view_sys_dm_tran_session_transactions", &[
+            ("session_id", INT, false), ("transaction_id", BIGINT, false), ("transaction_descriptor", VB85, false),
+            ("enlist_count", INT, false), ("is_user_transaction", BIT, false), ("is_local", BIT, false),
+            ("is_enlisted", BIT, false), ("is_bound", BIT, false), ("open_transaction_count", INT, false),
+        ])),
+        ("SYS", "DM_TRAN_DATABASE_TRANSACTIONS") => Some(view("__view_sys_dm_tran_database_transactions", &[
+            ("transaction_id", BIGINT, false), ("database_id", INT, false),
+            ("database_transaction_begin_time", DT, true), ("database_transaction_type", INT, false),
+            ("database_transaction_state", INT, false), ("database_transaction_log_record_count", BIGINT, false),
+            ("database_transaction_log_bytes_used", BIGINT, false),
+        ])),
+        ("SYS", "DM_TRAN_CURRENT_TRANSACTION") => Some(view("__view_sys_dm_tran_current_transaction", &[
+            ("transaction_id", BIGINT, false), ("transaction_sequence_num", BIGINT, false),
+            ("transaction_is_snapshot", BIT, false), ("first_snapshot_sequence_num", BIGINT, true),
+            ("last_transaction_sequence_num", BIGINT, true), ("first_useful_sequence_num", BIGINT, true),
+        ])),
+        ("SYS", "DM_OS_WAIT_STATS") => Some(view("__view_sys_dm_os_wait_stats", &[
+            ("wait_type", NV60, false), ("waiting_tasks_count", BIGINT, false), ("wait_time_ms", BIGINT, false),
+            ("max_wait_time_ms", BIGINT, false), ("signal_wait_time_ms", BIGINT, false),
+        ])),
+        ("SYS", "DM_OS_PERFORMANCE_COUNTERS") => Some(view("__view_sys_dm_os_performance_counters", &[
+            ("object_name", NV128, false), ("counter_name", NV128, false), ("instance_name", NV128, true),
+            ("cntr_value", BIGINT, false), ("cntr_type", INT, false),
+        ])),
+        ("SYS", "DM_DB_FILE_SPACE_USAGE") => Some(view("__view_sys_dm_db_file_space_usage", &[
+            ("database_id", INT, false), ("file_id", SMALLINT, false), ("filegroup_id", SMALLINT, false),
+            ("total_page_count", BIGINT, false), ("allocated_extent_page_count", BIGINT, false),
+            ("unallocated_extent_page_count", BIGINT, false), ("version_store_reserved_page_count", BIGINT, false),
+            ("user_object_reserved_page_count", BIGINT, false), ("internal_object_reserved_page_count", BIGINT, false),
+            ("mixed_extent_page_count", BIGINT, false),
+        ])),
+        ("SYS", "OPENKEYS") => Some(view("__view_sys_openkeys", &[
+            ("database_id", INT, false), ("database_name", NV128, false), ("key_id", INT, false),
+            ("key_name", NV128, false), ("key_guid", NV64, true), ("opened_date", DT, false), ("status", SMALLINT, false),
+        ])),
+        ("SYS", "DATABASE_SCOPED_CREDENTIALS") => Some(view("__view_sys_database_scoped_credentials", &[
+            ("name", NV128, false), ("principal_id", INT, false), ("credential_id", INT, false),
+            ("credential_identity", NV4000, true), ("create_date", DT, false), ("modify_date", DT, false),
+            ("target_type", NV128, true), ("target_id", INT, true),
+        ])),
+        ("SYS", "SENSITIVITY_CLASSIFICATIONS") => Some(view("__view_sys_sensitivity_classifications", &[
+            ("class", INT, false), ("class_desc", NV60, false), ("major_id", INT, false), ("minor_id", INT, false),
+            ("label", NV128, true), ("label_id", NV64, true), ("information_type", NV128, true),
+            ("information_type_id", NV64, true), ("rank", INT, true), ("rank_desc", NV60, true),
+        ])),
+        ("SYS", "SERVER_TRIGGERS") => Some(view("__view_sys_server_triggers", &[
+            ("name", NV128, false), ("object_id", INT, false), ("parent_class", TINYINT, false),
+            ("parent_class_desc", NV60, true), ("parent_id", INT, false), ("type", SqlType::Char(2), false),
+            ("type_desc", NV60, true), ("create_date", DT, false), ("modify_date", DT, false),
+            ("is_ms_shipped", BIT, false), ("is_disabled", BIT, false),
+        ])),
+        ("SYS", "SYSALTFILES") | ("DBO", "SYSALTFILES") => Some(view("__view_sys_sysaltfiles", &[
+            ("fileid", SMALLINT, false), ("groupid", SMALLINT, false), ("size", INT, false),
+            ("maxsize", INT, false), ("growth", INT, false), ("status", INT, false), ("perf", INT, false),
+            ("dbid", SMALLINT, false), ("name", NV128, false), ("filename", NV260, false),
+        ])),
+        ("SYS", "SYSFILES") | ("DBO", "SYSFILES") => Some(view("__view_sys_sysfiles", &[
+            ("fileid", SMALLINT, false), ("groupid", SMALLINT, false), ("size", INT, false),
+            ("maxsize", INT, false), ("growth", INT, false), ("status", INT, false), ("perf", INT, false),
+            ("name", NV128, false), ("filename", NV260, false),
+        ])),
+        ("SYS", "SYSFILEGROUPS") | ("DBO", "SYSFILEGROUPS") => Some(view("__view_sys_sysfilegroups", &[
+            ("groupid", SMALLINT, false), ("allocpolicy", SMALLINT, false), ("status", INT, false),
+            ("groupname", NV128, false),
+        ])),
+        ("SYS", "SYSINDEXKEYS") | ("DBO", "SYSINDEXKEYS") => Some(view("__view_sys_sysindexkeys", &[
+            ("id", INT, false), ("indid", SMALLINT, false), ("colid", SMALLINT, false), ("keyno", SMALLINT, false),
+        ])),
+        ("SYS", "SYSCONSTRAINTS") | ("DBO", "SYSCONSTRAINTS") => Some(view("__view_sys_sysconstraints", &[
+            ("constid", INT, false), ("id", INT, false), ("colid", SMALLINT, false), ("spare1", TINYINT, false),
+            ("status", INT, false), ("actions", INT, false), ("error", INT, false),
+        ])),
+        ("SYS", "SYSDEPENDS") | ("DBO", "SYSDEPENDS") => Some(view("__view_sys_sysdepends", &[
+            ("id", INT, false), ("depid", INT, false), ("depnumber", SMALLINT, false), ("depdbid", SMALLINT, false),
+            ("depsiteid", SMALLINT, false), ("status", SMALLINT, false), ("selall", BIT, false),
+            ("resultobj", BIT, false), ("readobj", BIT, false),
+        ])),
+        ("SYS", "SYSSERVERS") | ("DBO", "SYSSERVERS") => Some(view("__view_sys_sysservers", &[
+            ("srvid", SMALLINT, false), ("srvstatus", SMALLINT, false), ("srvname", NV128, false),
+            ("srvproduct", NV128, false), ("providername", NV128, false), ("datasource", NV4000, true),
+            ("location", NV4000, true), ("providerstring", NV4000, true), ("schemadate", DT, false),
+            ("topologyx", INT, false), ("topologyy", INT, false), ("catalog", NV128, true),
+            ("srvcollation", NV128, true), ("connecttimeout", INT, false), ("querytimeout", INT, false),
+            ("srvnetname", NV128, true), ("isremote", BIT, false), ("rpc", BIT, false), ("pub", BIT, false),
+            ("sub", BIT, false), ("dist", BIT, false), ("dpub", BIT, false), ("rpcout", BIT, false),
+            ("dataaccess", BIT, false), ("collationcompatible", BIT, false), ("system", BIT, false),
+            ("useremotecollation", BIT, false), ("lazyschemavalidation", BIT, false), ("collation", NV128, true),
+        ])),
+        ("SYS", "SYSLOCKINFO") | ("DBO", "SYSLOCKINFO") => Some(view("__view_sys_syslockinfo", &[
+            ("rsc_text", VB85, true), ("rsc_bin", VB85, true), ("rsc_valblk", INT, false),
+            ("rsc_dbid", SMALLINT, false), ("rsc_indid", SMALLINT, false), ("rsc_objid", INT, false),
+            ("rsc_type", TINYINT, false), ("rsc_flag", TINYINT, false), ("req_mode", TINYINT, false),
+            ("req_status", TINYINT, false), ("req_refcnt", SMALLINT, false), ("req_crypterrefcnt", SMALLINT, false),
+            ("req_lifetime", INT, false), ("req_spid", INT, false), ("req_ecid", INT, false),
+            ("req_ownertype", SMALLINT, false), ("req_transactionID", BIGINT, false), ("req_transactionUOW", NV64, true),
+        ])),
         _ => None,
     }
 }

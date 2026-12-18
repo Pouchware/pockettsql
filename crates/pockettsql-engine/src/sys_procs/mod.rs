@@ -15,6 +15,7 @@ use crate::session::{Session, find_param, split_two_part_name};
 
 
 mod catalog_admin;
+mod p2_procs;
 mod security_linked;
 
 pub(super) fn col(name: &str, sql_type: SqlType, nullable: bool) -> ColumnMeta {

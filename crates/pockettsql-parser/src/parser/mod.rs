@@ -258,6 +258,10 @@ impl<'a> Parser<'a> {
                     del.ctes = ctes;
                     return Ok(Stmt::Delete(del));
                 }
+                if self.check_kw("MERGE") {
+                    let m = self.parse_merge()?;
+                    return Ok(Stmt::Merge(m));
+                }
                 if self.check_kw("SELECT") {
                     return self.parse_select_or_assign_with_ctes(ctes);
                 }

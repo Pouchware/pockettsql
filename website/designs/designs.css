@@ -440,15 +440,64 @@ h2 {
   background: color-mix(in srgb, var(--paper) 95%, transparent);
   backdrop-filter: blur(12px);
 }
-.refined .theme {
-  display: grid;
-  place-items: center;
-  width: 32px;
-  height: 32px;
-  border-radius: 7px;
+.refined .actions {
+  gap: 8px;
 }
-.theme:hover {
-  background: var(--line);
+.refined .actions > :is(button, .github) {
+  height: 40px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  justify-content: center;
+  align-items: center;
+  gap: 8px;
+}
+.refined .theme,
+.refined #menu {
+  width: 40px;
+  line-height: 0;
+}
+.refined #search,
+.refined .actions .github {
+  padding: 0 12px;
+}
+.refined #search kbd {
+  min-width: 0;
+  border: none;
+  padding: 0;
+  font: 500 13px/1 Plex, monospace;
+}
+.refined .actions svg:not(.lucide-arrow-up-right) {
+  width: 18px;
+  height: 18px;
+}
+.refined .actions > :is(button, .github):hover {
+  background: var(--surface);
+  border-color: var(--muted);
+  color: var(--accent);
+}
+@media (max-width: 900px) {
+  .refined #search {
+    width: 40px;
+    padding: 0;
+  }
+  .refined #menu,
+  .refined .theme {
+    display: grid;
+    place-items: center;
+  }
+}
+@media (max-width: 380px) {
+  .refined header .bar {
+    gap: 8px;
+  }
+  .refined header .brand {
+    font-size: 17px;
+  }
+  .refined header .brand img {
+    width: 29px;
+    height: 29px;
+    margin-right: 4px;
+  }
 }
 .theme .lucide-moon,
 [data-theme="light"] .theme .lucide-sun {
@@ -672,9 +721,6 @@ h2 {
   }
   .refined .readouts > div {
     padding: 17px;
-  }
-  .refined .actions {
-    gap: 10px;
   }
 }
 .perf {

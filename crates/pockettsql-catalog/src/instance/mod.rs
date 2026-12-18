@@ -1077,13 +1077,10 @@ impl Instance {
                     SyncMode::Full => "FULL",
                     SyncMode::Normal => "NORMAL",
                 };
-                // Cap per-connection `mmap_size` to 2 MiB: keeps hot B-tree root/interior pages
-                // (and small databases) lock-free in mmap for 10M+ QPS multi-thread reads while
-                // bounding N-connection VMA RSS (avoiding N x 256 MiB = multi-GiB RSS inflation).
                 let mmap_pragma = if use_aes {
                     ""
                 } else {
-                    " PRAGMA mmap_size = 2097152;"
+                    " PRAGMA mmap_size = 268435456;"
                 };
                 let pragmas = format!(
                     "PRAGMA synchronous = {sync_kw}; PRAGMA cache_size = {}; PRAGMA wal_autocheckpoint = {}; PRAGMA temp_store = MEMORY;{mmap_pragma}",

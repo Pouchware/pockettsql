@@ -467,8 +467,13 @@ fn open_writer_conn(
         SyncMode::Full => "FULL",
         SyncMode::Normal => "NORMAL",
     };
+    let mmap_pragma = if is_aes {
+        ""
+    } else {
+        " PRAGMA mmap_size = 268435456;"
+    };
     let pragmas = format!(
-        "PRAGMA journal_mode = WAL; PRAGMA synchronous = {sync_kw}; PRAGMA cache_size = {}; PRAGMA wal_autocheckpoint = {}; PRAGMA temp_store = MEMORY; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 15000; PRAGMA mmap_size = 0;",
+        "PRAGMA journal_mode = WAL; PRAGMA synchronous = {sync_kw}; PRAGMA cache_size = {}; PRAGMA wal_autocheckpoint = {}; PRAGMA temp_store = MEMORY; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 15000;{mmap_pragma}",
         sc.cache_size_kb, sc.wal_autocheckpoint
     );
     conn.execute_batch(&pragmas)?;

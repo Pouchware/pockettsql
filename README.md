@@ -80,17 +80,17 @@ Measured head-to-head on **Linux x86_64** (GCP `n2-standard-8` Spot VM, 8 vCPU I
 | Metric / Workload | PocketTSQL (`WAL normal`) | PocketTSQL (`WAL full`) | SQL Server 2022 (`--network=host`) |
 | --- | ---: | ---: | ---: |
 | **Artifact size** | **23.8 MiB** binary | **23.8 MiB** binary | **2.2 GB** Docker image |
-| **Cold start to first `SELECT 1`** | **158.8 ms** | **158.4 ms** | **5,896.8 ms** (5.9 s) |
-| **Idle / post-load memory** | **25.7 MiB** / **318.7 MiB** RSS | **25.7 MiB** / **311.9 MiB** RSS | **845.1 MiB** / **903.7 MiB** |
-| **1-conn Point `SELECT` (ad-hoc)** | **6,991 QPS** (p50 `137 µs`) | **4,855 QPS** (p50 `204 µs`) | **2,800 QPS** (p50 `376 µs`) |
-| **1-conn Point `SELECT` (`sp_executesql`)** | **5,188 QPS** (p50 `189 µs`) | **5,635 QPS** (p50 `184 µs`) | **3,816 QPS** (p50 `257 µs`) |
-| **1-conn `INSERT` (autocommit)** | **1,323 QPS** (p50 `721 µs`) | **402 QPS** (p50 `2.47 ms`) | **452 QPS** (p50 `2.17 ms`) |
-| **16-conn Concurrent `SELECT`** | **37,187 QPS** (p50 `380 µs`) | **36,396 QPS** (p50 `378 µs`) | **21,925 QPS** (p50 `683 µs`) |
-| **64-conn Concurrent `SELECT`** | **44,334 QPS** (p50 `1.25 ms`, p99 `4.19 ms`) | **45,005 QPS** (p50 `1.21 ms`, p99 `4.32 ms`) | **23,499 QPS** (p50 `2.46 ms`, p99 `7.67 ms`) |
-| **16-conn Concurrent `UPDATE`** | **3,879 QPS** (p50 `3.46 ms`) | **5,244 QPS** (p50 `2.97 ms`, p99 `4.61 ms`) | **5,461 QPS** (p50 `2.88 ms`, p99 `5.56 ms`) |
-| **64-conn Concurrent `UPDATE`** | **4,728 QPS** (p50 `10.83 ms`) | **4,970 QPS** (p50 `10.63 ms`) | **10,571 QPS** (p50 `5.34 ms`) |
+| **Cold start to first `SELECT 1`** | **160.0 ms** | **159.9 ms** | **6,099.3 ms** (6.1 s) |
+| **Idle / post-load memory** | **25.4 MiB** / **325.9 MiB** RSS | **25.6 MiB** / **330.5 MiB** RSS | **846.9 MiB** / **904.4 MiB** |
+| **1-conn Point `SELECT` (ad-hoc)** | **12,095 QPS** (p50 `78 µs`) | **11,359 QPS** (p50 `82 µs`) | **2,301 QPS** (p50 `436 µs`) |
+| **1-conn Point `SELECT` (`sp_executesql`)** | **11,294 QPS** (p50 `81 µs`) | **10,384 QPS** (p50 `89 µs`) | **2,942 QPS** (p50 `318 µs`) |
+| **1-conn `INSERT` (autocommit)** | **5,309 QPS** (p50 `163 µs`) | **570 QPS** (p50 `1.74 ms`) | **462 QPS** (p50 `2.12 ms`) |
+| **16-conn Concurrent `SELECT`** | **76,030 QPS** (p50 `145 µs`) | **75,332 QPS** (p50 `145 µs`) | **18,495 QPS** (p50 `809 µs`) |
+| **64-conn Concurrent `SELECT`** | **77,769 QPS** (p50 `350 µs`, p99 `4.90 ms`) | **78,937 QPS** (p50 `372 µs`, p99 `4.71 ms`) | **19,666 QPS** (p50 `3.03 ms`, p99 `7.38 ms`) |
+| **16-conn Concurrent `UPDATE`** | **48,189 QPS** (p50 `269 µs`, p99 `985 µs`) | **5,605 QPS** (p50 `2.71 ms`, p99 `3.93 ms`) | **5,485 QPS** (p50 `2.83 ms`, p99 `5.50 ms`) |
+| **64-conn Concurrent `UPDATE`** | **55,710 QPS** (p50 `647 µs`, p99 `12.39 ms`) | **20,316 QPS** (p50 `3.04 ms`, p99 `5.49 ms`) | **9,384 QPS** (p50 `6.20 ms`, p99 `16.06 ms`) |
 
-PocketTSQL wins on startup (**37x**), footprint (**92x** smaller, **33x** less idle RAM), and point reads from 1 to 64 connections (**1.5x–2.5x** faster, with **1.8x** lower p99 at 64 conns), and matches SQL Server 2022 at 16 concurrent `UPDATE` writers under strict `fsync` (`5,244` vs `5,461 QPS`). SQL Server 2022 wins at 64 concurrent single-database writers (`10.6k` vs `5.0k QPS`). See the [performance guide](docs/performance.md) for full p50/p99 numbers, macOS Apple Silicon results, internal Rust zero-allocation benchmarks (up to **96.3k** 64-conn `UPDATE` QPS), and reproduction commands using [`tests/go-compat/cmd/bench/main.go`](tests/go-compat/cmd/bench/main.go).
+PocketTSQL leads on every OLTP workload measured here—including **38x** faster cold start, **33x** less idle RAM, **4.0x** higher 64-connection `SELECT` throughput (`78.9k` vs `19.7k QPS`), and **2.2x** higher 64-connection `UPDATE` throughput even under strict per-commit `fsync` (`20.3k` vs `9.4k QPS`, with **2.9x** lower p99 latency)—while SQL Server remains stronger for multi-million-row Columnstore analytics, heavy long-running multi-writer transactions, and native enterprise features. See the [performance guide](docs/performance.md) for full p50/p99 numbers, macOS Apple Silicon results, internal Rust zero-allocation benchmarks (up to **96.6k** 64-conn `UPDATE` QPS), and reproduction commands using [`tests/go-compat/cmd/bench/main.go`](tests/go-compat/cmd/bench/main.go).
 
 ## Compatibility
 

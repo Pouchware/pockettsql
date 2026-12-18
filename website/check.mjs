@@ -1,0 +1,80 @@
+import { chromium } from "playwright";
+import assert from "node:assert/strict";
+import { once } from "node:events";
+process.env.PORT = "0";
+const { server } = await import("./serve.mjs");
+await once(server, "listening");
+const origin = "http://127.0.0.1:" + server.address().port;
+const browser = await chromium.launch({
+  channel: process.env.CHROME_CHANNEL || "chrome",
+});
+try {
+  const page = await browser.newPage({
+    permissions: ["clipboard-read", "clipboard-write"],
+  });
+  page.setDefaultTimeout(5000);
+  const errors = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+  page.on("response", (r) => {
+    if (r.status() >= 400) errors.push(r.url());
+  });
+  const docs = await fetch(origin + "/search.json").then((r) => r.json());
+  const routes = ["/", ...docs.map((d) => d.url)];
+  for (const url of routes) {
+    await page.goto(origin + url);
+    await page.evaluate(() => document.fonts.ready);
+    for (const width of [1440, 975, 768, 390, 320]) {
+      await page.setViewportSize({ width, height: 860 });
+      assert(
+        await page.evaluate(
+          () => document.documentElement.scrollWidth <= innerWidth,
+        ),
+        url + " overflow " + width,
+      );
+    }
+    for (const href of await page
+      .locator("a")
+      .evaluateAll((links) => links.map((a) => a.getAttribute("href")))) {
+      if (href.startsWith("/")) assert(routes.includes(href), url + href);
+      if (href.startsWith("#"))
+        assert(
+          await page.evaluate(
+            (h) => !!document.getElementById(h.slice(1)),
+            href,
+          ),
+          href,
+        );
+    }
+  }
+  await page.goto(origin);
+  await page.click("#menu");
+  assert(await page.isVisible("nav"));
+  await page.click("#menu");
+  await page.getByText("3. Query").click();
+  await page.locator(".copy:visible").click();
+  assert.match(
+    await page.evaluate(() => navigator.clipboard.readText()),
+    /DECLARE @scores/,
+  );
+  await page.route("**/search.json", async (route) => {
+    await new Promise((resolve) => setTimeout(resolve, 180));
+    await route.continue();
+  });
+  await page.keyboard.press("Control+k");
+  await page.fill("dialog input", "bacpac");
+  await page.keyboard.press("Enter");
+  await page.waitForURL("**/docs/migration/");
+  await page.locator("summary").click();
+  await page.locator('.mobile a[href="/docs/benchmarks/"]').click();
+  await page.waitForURL("**/docs/benchmarks/");
+  await page.selectOption(".chart select", "5");
+  assert.match(await page.locator(".chart").innerText(), /6,443 QPS/);
+  assert.deepEqual(errors, []);
+  console.log(
+    routes.length +
+      " pages passed across 5 viewport sizes. Navigation, copy and search passed.",
+  );
+} finally {
+  await browser.close();
+  server.close();
+}

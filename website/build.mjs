@@ -1,0 +1,255 @@
+import {
+  readFileSync as read,
+  writeFileSync as write,
+  copyFileSync as copy,
+  mkdirSync,
+  rmSync,
+} from "node:fs";
+import { marked } from "marked";
+import hljs from "highlight.js";
+import octicons from "@primer/octicons";
+const text = (f) => read(f, "utf8");
+const repo = "https://github.com/PocketTSQL/pockettsql";
+const icon = (name) =>
+  name === "github"
+    ? octicons["mark-github"].toSVG()
+    : text("node_modules/lucide-static/icons/" + name + ".svg").replace(
+        "<svg",
+        '<svg aria-hidden="true"',
+      );
+rmSync("dist", { recursive: true, force: true });
+mkdirSync("dist/assets", { recursive: true });
+for (const f of ["style.css", "site.js"]) copy(f, "dist/" + f);
+for (const f of ["icon.svg", "premium.svg", "developer.svg", "social.png"])
+  copy("../brand/v2/" + f, "dist/assets/" + f);
+for (const [pkg, file, alias] of [
+  [
+    "@fontsource-variable/plus-jakarta-sans",
+    "plus-jakarta-sans-latin-wght-normal",
+    "jakarta",
+  ],
+  ["@fontsource/ibm-plex-mono", "ibm-plex-mono-latin-400-normal", "mono"],
+  [
+    "@fontsource/dm-serif-display",
+    "dm-serif-display-latin-400-italic",
+    "serif",
+  ],
+]) {
+  copy(
+    "node_modules/" + pkg + "/files/" + file + ".woff2",
+    "dist/assets/" + alias + ".woff2",
+  );
+  copy(
+    "node_modules/" + pkg + "/LICENSE",
+    "dist/assets/" + alias + "-license.txt",
+  );
+}
+for (const pkg of ["lucide-static", "@primer/octicons"])
+  copy(
+    "node_modules/" + pkg + "/LICENSE",
+    "dist/assets/" + pkg.split("/").pop() + "-license.txt",
+  );
+const readme = text("../README.md");
+function extract(start, end) {
+  const s = readme
+    .split("\n## " + start + "\n")[1]
+    ?.split("\n## " + end + "\n")[0];
+  if (!s) throw Error(start);
+  return s.trim();
+}
+const pages = [
+  [
+    "quick-start",
+    "Quick start",
+    "Get started",
+    extract("Quick start", "Choose how to run").replaceAll("### ", "## "),
+  ],
+  ["server", "Server configuration", "Get started"],
+  ["clients", "Connect a client", "Get started"],
+  ["embedded", "Embed in Rust", "Guides"],
+  [
+    "migration",
+    "Migrate a database",
+    "Guides",
+    extract("Migration", "Development"),
+  ],
+  [
+    "compatibility",
+    "SQL Server compatibility",
+    "Reference",
+    extract("Compatibility", "Migration")
+      .replace("docs/testing.md", "/docs/testing/")
+      .replaceAll("](tests/", "](" + repo + "/tree/main/tests/")
+      .replace("- **T-SQL**", "## Language and storage\n\n- **T-SQL**")
+      .replace("PocketTSQL cannot", "## Limits\n\nPocketTSQL cannot"),
+  ],
+  ["benchmarks", "Benchmarks", "Reference"],
+  [
+    "architecture",
+    "Architecture",
+    "Reference",
+    text("../ARCHITECTURE.md")
+      .split("## Compatibility Roadmap")[0]
+      .replace(
+        "# Architecture",
+        "Follow a statement from a client connection to SQLite storage.",
+      ),
+  ],
+  [
+    "testing",
+    "Testing",
+    "Reference",
+    text("../docs/testing.md")
+      .replace("# Testing PocketTSQL", "")
+      .replace(
+        "../.github/workflows/ci.yml",
+        repo + "/blob/main/.github/workflows/ci.yml",
+      ),
+  ],
+].map(([slug, title, group, md]) => ({
+  slug,
+  title,
+  group,
+  md: md || text("content/" + slug + ".md"),
+  url: "/docs/" + slug + "/",
+}));
+const code = (value, lang = "text") =>
+  `<div class="code"><div class="codebar"><span>${lang === "console" ? "Terminal" : lang}</span><button class="copy" aria-label="Copy code">${icon("copy")}<span>Copy</span></button></div><pre><code>${hljs.highlight(value, { language: lang === "console" ? "bash" : lang }).value}</code></pre></div>`;
+marked.use({
+  renderer: {
+    code({ text, lang }) {
+      return code(text, lang || "text");
+    },
+    table(t) {
+      return (
+        '<div class="table">' +
+        Object.getPrototypeOf(this).table.call(this, t) +
+        "</div>"
+      );
+    },
+  },
+});
+const docs = pages[0].url,
+  bench = pages[6].url;
+const logo = `<a class="brand" href="/"><img width="40" height="40" src="/assets/icon.svg" alt="">Pocket<span>TSQL</span></a>`;
+const nav = `<a href="${docs}">Documentation</a><a href="${bench}">Benchmarks</a><a href="/docs/compatibility/">Compatibility</a>`;
+const gh = `<a class="github" href="${repo}">${icon("github")} GitHub ${icon("arrow-up-right")}</a>`;
+const search = `<dialog><div class="searchbox">${icon("search")}<input aria-label="Search documentation" placeholder="Search the docs…" type="search"><button aria-label="Close search" id="close">${icon("x")}</button></div><div id="results"></div></dialog>`;
+function layout(body, page) {
+  const title = page
+    ? page.title + " · PocketTSQL Docs"
+    : "PocketTSQL — We taught SQLite to speak T-SQL.";
+  const dir = "dist" + (page?.url || "/");
+  mkdirSync(dir, { recursive: true });
+  write(
+    dir + "index.html",
+    `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title}</title>
+<meta name="description" content="${page ? page.title + " for PocketTSQL. " : ""}Run T-SQL on SQLite with your SQL Server drivers or embed the engine in Rust.">
+<link rel="canonical" href="https://pockettsql.com${page?.url || "/"}"><meta property="og:title" content="${title}"><meta property="og:image" content="https://pockettsql.com/assets/social.png"><meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="/assets/icon.svg"><link rel="stylesheet" href="/style.css"><script defer src="/site.js"></script></head>
+<body><header><div class="wrap bar">${logo}<nav id="nav">${nav}</nav><div class="actions"><button id="search" aria-label="Search documentation">${icon("search")}<kbd>⌘ K</kbd></button>${gh}<button id="menu" aria-label="Toggle navigation" aria-expanded="false">${icon("menu")}</button></div></div></header>
+${body}
+<footer><div class="wrap bar">${logo}<span>MIT / Apache-2.0</span><a href="${docs}">Docs</a>${gh}</div></footer>${search}</body></html>`,
+  );
+}
+const searchIndex = [];
+for (const [i, page] of pages.entries()) {
+  const toc = [];
+  const html = marked.parse(page.md).replace(/<h2>(.*?)<\/h2>/g, (_, title) => {
+    const id = title
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/-$/, "");
+    toc.push(`<a href="#${id}">${title}</a>`);
+    return `<h2 id="${id}">${title}</h2>`;
+  });
+  searchIndex.push({
+    title: page.title,
+    url: page.url,
+    body: page.md.replace(/[\n#*`]/g, " "),
+  });
+  const side = pages
+    .map(
+      (item, j) =>
+        (pages[j - 1]?.group !== item.group
+          ? "<b>" + item.group + "</b>"
+          : "") +
+        `<a ${item === page ? 'aria-current="page"' : ""} href="${item.url}">${item.title}</a>`,
+    )
+    .join("");
+  const adjacent = [pages[i - 1], pages[i + 1]]
+    .map((p, j) =>
+      p
+        ? `<a href="${p.url}">${j ? "Next →" : "← Previous"}<strong>${p.title}</strong></a>`
+        : "<span></span>",
+    )
+    .join("");
+  layout(
+    `<main class="wrap docs"><details class="mobile"><summary>All guides</summary>${side}</details><aside>${side}</aside><article><div class="eyebrow">${page.group}</div><h1>${page.title}</h1>${html}<div class="next">${adjacent}</div></article><aside class="toc">${toc.length ? "<b>On this page</b>" : ""}${toc.join("")}<a class="source" href="${repo}">${icon("github")} Source code</a></aside></main>`,
+    page,
+  );
+}
+write("dist/search.json", JSON.stringify(searchIndex));
+write(
+  "dist/sitemap.xml",
+  '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">' +
+    ["/", ...pages.map((p) => p.url)]
+      .map((u) => "<url><loc>https://pockettsql.com" + u + "</loc></url>")
+      .join("") +
+    "</urlset>",
+);
+mkdirSync("dist/docs", { recursive: true });
+write(
+  "dist/docs/index.html",
+  '<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="0;url=' +
+    docs +
+    '"><a href="' +
+    docs +
+    '">Quick start</a>',
+);
+const stats = [
+  ["package", "24", "MiB", "Server binary"],
+  ["timer", "160", "ms", "Cold start"],
+  ["zap", "98k", "QPS", "Point reads"],
+  ["memory-stick", "47", "MiB", "Idle memory"],
+];
+const examples = [
+  ["Start server", "bash", readme.match(/MSSQL_SA_PASSWORD=.*\\\n.*/)[0]],
+  ["Connect", "bash", readme.match(/SQLCMDPASSWORD=.*/)[0]],
+  ["Query", "sql", readme.split("```sql\n")[1].split("```")[0].trim()],
+];
+const cards = [
+  [
+    "terminal",
+    "Local development",
+    "Use your usual SQL Server client. Keep the database on disk between sessions.",
+    "clients",
+  ],
+  [
+    "flask-conical",
+    "Integration tests",
+    "Start a clean database in memory for each test run. Stop the process to discard it.",
+    "server",
+  ],
+  [
+    "braces",
+    "Embedded Rust",
+    "Run T-SQL in your application process without opening a TCP port.",
+    "embedded",
+  ],
+];
+layout(`<main>
+<section class="hero"><div class="wrap lead"><div class="pitch">
+<div class="eyebrow"><i></i> SQLite-backed · Built in Rust</div>
+<h1>We taught SQLite<br>to speak <em>T-SQL.<svg viewBox="0 0 240 16" aria-hidden="true"><path d="M3 13 Q86 -4 234 9 Q244 12 232 13 Q104 6 3 16Z"/></svg></em></h1>
+<p>Run T‑SQL locally with your existing SQL Server drivers. Embed the engine in Rust or start a server without Docker.</p>
+<div class="cta"><a class="primary" href="${docs}">Get started ${icon("arrow-right")}</a><a class="secondary" href="${repo}">${icon("github")} View on GitHub</a></div>
+</div>
+<div class="art"><svg class="orbit" viewBox="0 0 500 480" aria-hidden="true"><circle cx="251" cy="246" r="192" fill="#ffe5bf"/><ellipse cx="254" cy="426" rx="146" ry="12" fill="#e6ac6c" opacity=".45"/><path d="M33 330Q-14 273 84 227C188 173 60 130 48 178S215 257 409 135Q494 83 454 60" fill="none" stroke="#df9754" stroke-width="2" stroke-dasharray="6 7"/><g fill="#ff832e"><path id="spark" d="M0 -19Q1 0 15 0Q0 2 0 19Q-2 1 -15 0Q-1 -2 0 -19" transform="translate(404 190)"/><path d="M87 91l5 14 13 5-13 4-5 14-4-14-13-4 13-5Z"/></g></svg><img src="/assets/premium.svg" alt="Joey the kangaroo carrying a database in his pouch"><span class="chip one">${icon("terminal")}</span><span class="chip two">${icon("database")}</span></div>
+</div></section>
+<div class="wrap"><section class="stats">${stats.map(([ic, v, u, t]) => `<div>${icon(ic)}<div><strong>${v} <small>${u}</small></strong><span>${t}</span></div></div>`).join("")}</section>
+<div class="context">Linux x86_64 · WAL full · 64 connections for reads <a href="${bench}">View benchmarks ${icon("arrow-up-right")}</a></div>
+<section class="demo"><div><div class="eyebrow">${icon("terminal")} Quick start</div><h2>Your first query.</h2><p>From the repository root, start the server in memory. Connect from a second terminal with Go sqlcmd, then run the query.</p><a class="link" href="${docs}">Read the setup guide ${icon("arrow-right")}</a></div><div class="terminal"><div class="tabs">${examples.map(([name], i) => `<button aria-pressed="${!i}">${i + 1}. ${name}</button>`).join("")}</div>${examples.map(([, lang, val], i) => `<div class="sample" ${i ? "hidden" : ""}>${code(val, lang)}</div>`).join("")}</div></section>
+<section class="use"><h2>Where PocketTSQL fits</h2><div class="cards">${cards.map(([ic, title, body, slug]) => `<a href="/docs/${slug}/">${icon(ic)}<h3>${title} ${icon("arrow-up-right")}</h3><p>${body}</p></a>`).join("")}</div></section>
+<section class="speed"><img src="/assets/developer.svg" alt=""><div><h2>Turns out, it speaks pretty fast.</h2><p>98,014 point reads per second on a 1,000-row dataset with 64 connections. See how writes, latency and memory compare with SQL Server 2022.</p><a class="link" href="${bench}">Explore the results ${icon("arrow-right")}</a></div></section>
+</div></main>`);

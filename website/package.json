@@ -1,0 +1,23 @@
+{
+  "name": "pockettsql-website",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs",
+    "dev": "npm run build && node serve.mjs",
+    "test": "npm run build && node check.mjs"
+  },
+  "dependencies": {
+    "@fontsource-variable/plus-jakarta-sans": "^5.3.1",
+    "@fontsource/dm-serif-display": "^5.3.1",
+    "@fontsource/ibm-plex-mono": "^5.3.2",
+    "@primer/octicons": "^19.44.0",
+    "highlight.js": "^11.13.0",
+    "lucide-static": "^1.94.0",
+    "marked": "^18.4.2"
+  },
+  "devDependencies": {
+    "playwright": "^1.66.1",
+    "prettier": "^3.10.3"
+  }
+}

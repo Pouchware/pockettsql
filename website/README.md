@@ -1,0 +1,23 @@
+# PocketTSQL website
+
+Run from this directory with Node.js 24 and npm.
+
+```sh
+npm ci
+npm run dev
+```
+
+Open http://127.0.0.1:4173. Run `npm run build` after edits to refresh the static files. Override `PORT` to use another local port.
+
+## Editing
+
+- Edit the landing page and the guide list in `build.mjs`.
+- Quick start, migration and compatibility use the root README. Architecture and testing draw from `ARCHITECTURE.md` and `docs/testing.md`.
+- Other guides live in `content/`. The benchmark chart reads the results table. Update the landing page stats and benchmark text together when a new reference run is chosen.
+- Public links target the GitHub repository. Source links require repository access until launch.
+
+## Test and publish
+
+Run `npm test` with Google Chrome installed. Alternatively install Playwright Chromium with `npx playwright install chromium` and run `CHROME_CHANNEL=chromium npm test`.
+
+Build from a full checkout with `npm ci && npm run build` in `website/`. Serve only `website/dist/` at the site root on a static host supporting directory indexes. Canonical URLs use https://pockettsql.com. The preview server binds to loopback and is for local development only.

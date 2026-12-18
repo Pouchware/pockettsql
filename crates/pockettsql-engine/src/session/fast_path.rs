@@ -227,18 +227,24 @@ impl Session {
                         self.drop_mstvf_temps(&mstvf_temps);
                         return Ok(None);
                     }
-                    let planner_cfg = pockettsql_planner::PlannerConfig {
-                        parallel_db_path: self.instance.parallel_read_db_path(&self.current_db_cached),
-                        maxdop: sel.query_hints.maxdop.unwrap_or(0) as usize,
-                        trancount: 0,
-                        force_for_showplan: false,
-                        work_mem_bytes: self.metrics.work_mem_bytes.load(Ordering::Relaxed),
-                    };
-                    if pockettsql_planner::will_intercept_select(sel, &self.conn, self, planner_cfg) {
-                        return Ok(None);
-                    }
                     let rw_sel = pockettsql_planner::rewrite_select(sel);
                     let exec_sel = rw_sel.as_ref().unwrap_or(sel);
+                    let eligible_parallel_gb = select_is_parallel_group_by_candidate(exec_sel);
+                    if !eligible_parallel_gb {
+                        let planner_cfg = pockettsql_planner::PlannerConfig {
+                            parallel_db_path: self
+                                .instance
+                                .parallel_read_db_path(&self.current_db_cached),
+                            maxdop: sel.query_hints.maxdop.unwrap_or(0) as usize,
+                            trancount: 0,
+                            force_for_showplan: false,
+                            work_mem_bytes: self.metrics.work_mem_bytes.load(Ordering::Relaxed),
+                        };
+                        if pockettsql_planner::will_intercept_select(sel, &self.conn, self, planner_cfg)
+                        {
+                            return Ok(None);
+                        }
+                    }
                     let bound = bind_select(exec_sel, &self.conn, self)?;
                     if bound.has_volatile_sysvar
                         || bound.params.len() > 64
@@ -276,6 +282,12 @@ impl Session {
                         .iter()
                         .map(|c| FastColKind::from_sql_type(&c.sql_type))
                         .collect();
+                    let parallel_agg = build_parallel_group_by_plan(
+                        exec_sel,
+                        &bound.sql,
+                        &bound.columns,
+                        bound.params.is_empty(),
+                    );
                     Ok(Some(Arc::new(CompiledSelectPlan {
                         sqlite_sql: Box::from(bound.sql.as_str()),
                         columns: bound.columns.into_boxed_slice(),
@@ -284,6 +296,7 @@ impl Session {
                         qs_entry: self.query_store.get_or_create_entry(sql),
                         colmeta_wire: std::sync::OnceLock::new(),
                         colmeta_ce_wire: std::sync::OnceLock::new(),
+                        parallel_agg,
                     })))
                 })();
 
@@ -317,6 +330,21 @@ impl Session {
                 0
             }
         };
+
+        if self.read_snap_allowed
+            && self.trancount == 0
+            && !self.tx_sqlite_active
+            && self.local_plan_l1[l1_idx].plan.parallel_agg.is_some()
+        {
+            let plan = Arc::clone(&self.local_plan_l1[l1_idx].plan);
+            if let Some(ref par) = plan.parallel_agg
+                && let Some(row_count) =
+                    self.try_exec_parallel_group_by(&plan, par, client_ce, sink)?
+            {
+                self.rowcount = row_count.min(i32::MAX as u64) as i32;
+                return Ok(Some(row_count));
+            }
+        }
 
         let cur_stmt_gen = self.fast_stmts.generation;
         let raw_stmt = {
@@ -1076,6 +1104,7 @@ impl Session {
     ) -> Result<(u64, u16), SqlError> {
         // `WriteCoordinator` already updates `batches_committed`, `ops_committed`, and
         // `db_write_epoch` once per committed WAL batch (avoiding 64x cache-line RMWs here).
+        release_shard_read_snapshots();
         match res {
             Ok(Ok((affected, lid))) => {
                 self.rowcount = affected as i32;
@@ -2497,4 +2526,1055 @@ fn try_simple_parameterize_dml<'a>(
         norm_sql.push_str(&sql[last_copied..]);
     }
     count
+}
+
+fn select_is_parallel_group_by_candidate(sel: &SelectStmt) -> bool {
+    if !sel.ctes.is_empty()
+        || !sel.order_by.is_empty()
+        || sel.offset.is_some()
+        || sel.fetch.is_some()
+        || sel.for_json.is_some()
+        || sel.for_xml.is_some()
+    {
+        return false;
+    }
+    let SetExpr::Query(q) = &sel.body else {
+        return false;
+    };
+    if q.distinct
+        || q.top.is_some()
+        || q.into.is_some()
+        || q.having.is_some()
+        || q.where_clause.is_some()
+        || q.group_by_sets.is_some()
+        || q.from.len() != 1
+        || !q.from[0].joins.is_empty()
+        || !matches!(q.from[0].factor, TableFactor::Table { .. })
+    {
+        return false;
+    }
+    let mut agg_count = 0usize;
+    for item in &q.projection {
+        let SelectItem::Expr { expr, .. } = item else {
+            return false;
+        };
+        match expr {
+            Expr::FunctionCall {
+                name,
+                args,
+                distinct,
+                over,
+                within_group,
+                ..
+            } if !*distinct && over.is_none() && within_group.is_none() && args.len() <= 1 => {
+                let fname = name.table_name();
+                if fname.eq_ignore_ascii_case("COUNT")
+                    || fname.eq_ignore_ascii_case("COUNT_BIG")
+                    || fname.eq_ignore_ascii_case("SUM")
+                    || fname.eq_ignore_ascii_case("MIN")
+                    || fname.eq_ignore_ascii_case("MAX")
+                {
+                    agg_count += 1;
+                } else {
+                    return false;
+                }
+            }
+            _ => {
+                if q.group_by.is_empty() || !q.group_by.iter().any(|g| g == expr) {
+                    return false;
+                }
+            }
+        }
+    }
+    agg_count > 0
+}
+
+fn extract_simple_col_name(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::Ident(s) | Expr::QuotedIdent(s) => Some(s.as_str()),
+        Expr::CompoundIdent(parts) if parts.len() == 2 => Some(parts[1].as_str()),
+        Expr::Cast {
+            expr,
+            sql_type,
+            is_try: false,
+        } if sql_type.is_integer() || matches!(sql_type, SqlType::Bit) => {
+            extract_simple_col_name(expr)
+        }
+        _ => None,
+    }
+}
+
+fn build_parallel_raw_int_scan(
+    q: &pockettsql_parser::QuerySpec,
+    table_ident: &str,
+    ops: &[crate::engine::ParallelAggOp],
+    bound_columns: &[ColumnMeta],
+) -> Option<crate::engine::ParallelRawIntScan> {
+    use crate::engine::{ParallelAggOp, ParallelRawIntScan};
+    use pockettsql_parser::FunctionArg;
+
+    if q.group_by.len() > 1 || ops.len() > 8 || ops.len() != bound_columns.len() {
+        return None;
+    }
+    if !bound_columns
+        .iter()
+        .all(|c| c.sql_type.is_integer() || matches!(c.sql_type, SqlType::Bit))
+    {
+        return None;
+    }
+
+    let mut scan_cols: Vec<String> = Vec::new();
+    let mut intern_col = |name: &str| -> usize {
+        if let Some(pos) = scan_cols.iter().position(|c| c.eq_ignore_ascii_case(name)) {
+            pos
+        } else {
+            let pos = scan_cols.len();
+            scan_cols.push(name.to_string());
+            pos
+        }
+    };
+
+    let key_scan_col = if q.group_by.len() == 1 {
+        let col = extract_simple_col_name(&q.group_by[0])?;
+        Some(intern_col(col))
+    } else {
+        None
+    };
+
+    let mut out_specs: Vec<(ParallelAggOp, Option<usize>)> = Vec::with_capacity(ops.len());
+    for (item, &op) in q.projection.iter().zip(ops.iter()) {
+        let SelectItem::Expr { expr, .. } = item else {
+            return None;
+        };
+        match op {
+            ParallelAggOp::GroupKey => {
+                out_specs.push((ParallelAggOp::GroupKey, key_scan_col));
+            }
+            ParallelAggOp::Count => {
+                let Expr::FunctionCall { args, .. } = expr else {
+                    return None;
+                };
+                match args.first() {
+                    None
+                    | Some(FunctionArg::Star)
+                    | Some(FunctionArg::Expr(Expr::Int(_))) => {
+                        out_specs.push((ParallelAggOp::Count, None));
+                    }
+                    Some(FunctionArg::Expr(arg_e)) => {
+                        let col = extract_simple_col_name(arg_e)?;
+                        out_specs.push((ParallelAggOp::Count, Some(intern_col(col))));
+                    }
+                }
+            }
+            ParallelAggOp::Sum | ParallelAggOp::Min | ParallelAggOp::Max => {
+                let Expr::FunctionCall { args, .. } = expr else {
+                    return None;
+                };
+                let Some(FunctionArg::Expr(arg_e)) = args.first() else {
+                    return None;
+                };
+                let col = extract_simple_col_name(arg_e)?;
+                out_specs.push((op, Some(intern_col(col))));
+            }
+        }
+    }
+
+    let select_list = if scan_cols.is_empty() {
+        "1".to_string()
+    } else {
+        scan_cols
+            .iter()
+            .map(|c| format!("\"{}\"", c.replace('"', "\"\"")))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let scan_sql = format!("SELECT {select_list} FROM {table_ident} WHERE rowid >= ?1 AND rowid <= ?2");
+    Some(ParallelRawIntScan {
+        scan_sql: Box::from(scan_sql),
+        key_scan_col,
+        out_specs: out_specs.into_boxed_slice(),
+    })
+}
+
+fn build_parallel_group_by_plan(
+    sel: &SelectStmt,
+    bound_sql: &str,
+    bound_columns: &[ColumnMeta],
+    params_empty: bool,
+) -> Option<Box<crate::engine::ParallelGroupByPlan>> {
+    use crate::engine::{ParallelAggOp, ParallelGroupByPlan};
+
+    if !params_empty
+        || !sel.ctes.is_empty()
+        || !sel.order_by.is_empty()
+        || sel.offset.is_some()
+        || sel.fetch.is_some()
+        || sel.for_json.is_some()
+        || sel.for_xml.is_some()
+    {
+        return None;
+    }
+    let SetExpr::Query(q) = &sel.body else {
+        return None;
+    };
+    if q.distinct
+        || q.top.is_some()
+        || q.into.is_some()
+        || q.having.is_some()
+        || q.where_clause.is_some()
+        || q.group_by_sets.is_some()
+        || q.from.len() != 1
+    {
+        return None;
+    }
+    let from = &q.from[0];
+    if !from.joins.is_empty() {
+        return None;
+    }
+    if !matches!(from.factor, TableFactor::Table { .. }) {
+        return None;
+    }
+
+    let mut ops = Vec::with_capacity(q.projection.len());
+    let mut agg_count = 0usize;
+    for item in &q.projection {
+        let SelectItem::Expr { expr, .. } = item else {
+            return None;
+        };
+        match expr {
+            Expr::FunctionCall {
+                name,
+                args,
+                distinct,
+                over,
+                within_group,
+                ..
+            } if !*distinct
+                && over.is_none()
+                && within_group.is_none()
+                && args.len() <= 1 =>
+            {
+                let fname = name.table_name();
+                if fname.eq_ignore_ascii_case("COUNT") || fname.eq_ignore_ascii_case("COUNT_BIG") {
+                    ops.push(ParallelAggOp::Count);
+                    agg_count += 1;
+                } else if fname.eq_ignore_ascii_case("SUM") {
+                    ops.push(ParallelAggOp::Sum);
+                    agg_count += 1;
+                } else if fname.eq_ignore_ascii_case("MIN") {
+                    ops.push(ParallelAggOp::Min);
+                    agg_count += 1;
+                } else if fname.eq_ignore_ascii_case("MAX") {
+                    ops.push(ParallelAggOp::Max);
+                    agg_count += 1;
+                } else {
+                    return None;
+                }
+            }
+            _ => {
+                if !q.group_by.is_empty() && q.group_by.iter().any(|g| g == expr) {
+                    ops.push(ParallelAggOp::GroupKey);
+                } else {
+                    return None;
+                }
+            }
+        }
+    }
+    if agg_count == 0 {
+        return None;
+    }
+
+    // Extract the bound physical table identifier after ` FROM ` (allow optional `"main".`
+    // prefix; reject attached DBs or temp tables).
+    let from_pos = bound_sql.find(" FROM ")?;
+    let mut after_from = &bound_sql[from_pos + 6..];
+    if let Some(rest) = after_from.strip_prefix("\"main\".") {
+        after_from = rest;
+    }
+    if !after_from.starts_with('"') {
+        return None;
+    }
+    let end_quote = after_from[1..].find('"')? + 2;
+    let table_ident = &after_from[..end_quote];
+    if table_ident.contains("__temp_")
+        || table_ident.contains("__tmp_")
+        || table_ident.contains('#')
+        || table_ident.contains("__db_")
+        || after_from[end_quote..].starts_with('.')
+    {
+        return None;
+    }
+
+    let has_group_by = !q.group_by.is_empty();
+    let partial_sql = if has_group_by {
+        let gb_pos = bound_sql.find(" GROUP BY ")?;
+        format!(
+            "{} WHERE rowid >= ?1 AND rowid <= ?2{}",
+            &bound_sql[..gb_pos],
+            &bound_sql[gb_pos..]
+        )
+    } else {
+        format!("{bound_sql} WHERE rowid >= ?1 AND rowid <= ?2")
+    };
+
+    let raw_int_scan = build_parallel_raw_int_scan(q, table_ident, &ops, bound_columns);
+
+    Some(Box::new(ParallelGroupByPlan {
+        table_ident: Box::from(table_ident),
+        partial_sql: Box::from(partial_sql),
+        ops: ops.into_boxed_slice(),
+        has_group_by,
+        raw_int_scan,
+        ro_conns: parking_lot::Mutex::new(Vec::new()),
+    }))
+}
+
+#[derive(Clone, Copy)]
+struct RawIntAcc {
+    val: i64,
+    has_val: bool,
+}
+
+impl RawIntAcc {
+    #[inline]
+    fn empty(op: crate::engine::ParallelAggOp) -> Self {
+        match op {
+            crate::engine::ParallelAggOp::Count => Self {
+                val: 0,
+                has_val: true,
+            },
+            crate::engine::ParallelAggOp::Sum => Self {
+                val: 0,
+                has_val: false,
+            },
+            crate::engine::ParallelAggOp::Min => Self {
+                val: i64::MAX,
+                has_val: false,
+            },
+            crate::engine::ParallelAggOp::Max => Self {
+                val: i64::MIN,
+                has_val: false,
+            },
+            crate::engine::ParallelAggOp::GroupKey => Self {
+                val: 0,
+                has_val: false,
+            },
+        }
+    }
+
+    #[inline]
+    fn merge(&mut self, op: crate::engine::ParallelAggOp, other: Self) {
+        if !other.has_val {
+            return;
+        }
+        match op {
+            crate::engine::ParallelAggOp::Count | crate::engine::ParallelAggOp::Sum => {
+                self.val = self.val.wrapping_add(other.val);
+                self.has_val = true;
+            }
+            crate::engine::ParallelAggOp::Min => {
+                if !self.has_val || other.val < self.val {
+                    self.val = other.val;
+                    self.has_val = true;
+                }
+            }
+            crate::engine::ParallelAggOp::Max => {
+                if !self.has_val || other.val > self.val {
+                    self.val = other.val;
+                    self.has_val = true;
+                }
+            }
+            crate::engine::ParallelAggOp::GroupKey => {}
+        }
+    }
+}
+
+fn empty_raw_accs(out_specs: &[(crate::engine::ParallelAggOp, Option<usize>)]) -> [RawIntAcc; 8] {
+    let mut accs = [RawIntAcc {
+        val: 0,
+        has_val: false,
+    }; 8];
+    for (i, &(op, _)) in out_specs.iter().enumerate() {
+        accs[i] = RawIntAcc::empty(op);
+    }
+    accs
+}
+
+fn try_exec_parallel_raw_int_scan<S: CompiledRowSink>(
+    plan: &CompiledSelectPlan,
+    par: &crate::engine::ParallelGroupByPlan,
+    raw: &crate::engine::ParallelRawIntScan,
+    mut work_conns: Vec<rusqlite::Connection>,
+    range: (i64, i64),
+    client_ce: bool,
+    sink: &mut S,
+) -> Option<u64> {
+    use crate::engine::ParallelAggOp;
+    use rusqlite::ffi;
+
+    let (min_id, max_id) = range;
+    let workers = work_conns.len();
+    let scan_sql = &*raw.scan_sql;
+    let key_col = raw.key_scan_col.map(|c| c as std::ffi::c_int);
+    let out_specs = &*raw.out_specs;
+    let n_out = out_specs.len();
+    // Dynamic work-stealing chunk size: eliminates stragglers on heterogeneous cores
+    // (e.g. P+E cores) and cloud vCPU preemption while keeping per-chunk bind overhead < 0.05%.
+    const CHUNK_ROWS: i64 = 16_384;
+    let next_rowid = std::sync::atomic::AtomicI64::new(min_id);
+
+    type WorkerGroups = Vec<(Option<i64>, [RawIntAcc; 8])>;
+    type RawWorkerOut = (rusqlite::Connection, Option<WorkerGroups>);
+
+    let worker_results: Vec<RawWorkerOut> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(workers);
+        for conn in work_conns.drain(..) {
+            let next_ref = &next_rowid;
+            handles.push(s.spawn(move || {
+                let res = (|| -> Option<WorkerGroups> {
+                    struct OwnedStmt(*mut ffi::sqlite3_stmt);
+                    impl Drop for OwnedStmt {
+                        fn drop(&mut self) {
+                            if !self.0.is_null() {
+                                unsafe {
+                                    ffi::sqlite3_finalize(self.0);
+                                }
+                            }
+                        }
+                    }
+                    let mut raw_stmt: *mut ffi::sqlite3_stmt = std::ptr::null_mut();
+                    let prep_rc = unsafe {
+                        ffi::sqlite3_prepare_v2(
+                            conn.handle(),
+                            scan_sql.as_ptr().cast::<std::ffi::c_char>(),
+                            scan_sql.len() as std::ffi::c_int,
+                            &mut raw_stmt,
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    if prep_rc != ffi::SQLITE_OK || raw_stmt.is_null() {
+                        return None;
+                    }
+                    let _stmt_guard = OwnedStmt(raw_stmt);
+                    let mut small: Vec<(Option<i64>, [RawIntAcc; 8])> = Vec::with_capacity(16);
+                    let mut big: Option<HashMap<Option<i64>, [RawIntAcc; 8]>> = None;
+                    let mut ungrouped = empty_raw_accs(out_specs);
+                    let mut had_any_row = false;
+
+                    loop {
+                        let lo = next_ref.fetch_add(CHUNK_ROWS, Ordering::Relaxed);
+                        if lo > max_id {
+                            break;
+                        }
+                        let hi = lo.saturating_add(CHUNK_ROWS - 1).min(max_id);
+                        unsafe {
+                            ffi::sqlite3_reset(raw_stmt);
+                            if ffi::sqlite3_bind_int64(raw_stmt, 1, lo) != ffi::SQLITE_OK
+                                || ffi::sqlite3_bind_int64(raw_stmt, 2, hi) != ffi::SQLITE_OK
+                            {
+                                return None;
+                            }
+                            loop {
+                                let rc = ffi::sqlite3_step(raw_stmt);
+                                if rc == ffi::SQLITE_ROW {
+                                    had_any_row = true;
+                                    let accs: &mut [RawIntAcc; 8] = if let Some(kc) = key_col {
+                                        let kty = ffi::sqlite3_column_type(raw_stmt, kc);
+                                        let key = if kty == ffi::SQLITE_INTEGER {
+                                            Some(ffi::sqlite3_column_int64(raw_stmt, kc))
+                                        } else if kty == ffi::SQLITE_NULL {
+                                            None
+                                        } else {
+                                            return None;
+                                        };
+                                        if let Some(ref mut map) = big {
+                                            map.entry(key)
+                                                .or_insert_with(|| empty_raw_accs(out_specs))
+                                        } else if let Some(pos) =
+                                            small.iter().position(|(k, _)| *k == key)
+                                        {
+                                            &mut small[pos].1
+                                        } else if small.len() < 32 {
+                                            small.push((key, empty_raw_accs(out_specs)));
+                                            let idx = small.len() - 1;
+                                            &mut small[idx].1
+                                        } else {
+                                            let mut map: HashMap<Option<i64>, [RawIntAcc; 8]> =
+                                                HashMap::with_capacity(64);
+                                            for (k, v) in small.drain(..) {
+                                                map.insert(k, v);
+                                            }
+                                            big = Some(map);
+                                            big.as_mut()
+                                                .unwrap()
+                                                .entry(key)
+                                                .or_insert_with(|| empty_raw_accs(out_specs))
+                                        }
+                                    } else {
+                                        &mut ungrouped
+                                    };
+
+                                    for i in 0..n_out {
+                                        let (op, col_opt) = out_specs[i];
+                                        match op {
+                                            ParallelAggOp::GroupKey => {}
+                                            ParallelAggOp::Count => match col_opt {
+                                                None => {
+                                                    accs[i].val += 1;
+                                                }
+                                                Some(ci) => {
+                                                    if ffi::sqlite3_column_type(
+                                                        raw_stmt,
+                                                        ci as std::ffi::c_int,
+                                                    ) != ffi::SQLITE_NULL
+                                                    {
+                                                        accs[i].val += 1;
+                                                    }
+                                                }
+                                            },
+                                            ParallelAggOp::Sum => {
+                                                let ci = col_opt.unwrap() as std::ffi::c_int;
+                                                let ty = ffi::sqlite3_column_type(raw_stmt, ci);
+                                                if ty == ffi::SQLITE_INTEGER {
+                                                    let v = ffi::sqlite3_column_int64(raw_stmt, ci);
+                                                    accs[i].val = accs[i].val.wrapping_add(v);
+                                                    accs[i].has_val = true;
+                                                } else if ty != ffi::SQLITE_NULL {
+                                                    return None;
+                                                }
+                                            }
+                                            ParallelAggOp::Min => {
+                                                let ci = col_opt.unwrap() as std::ffi::c_int;
+                                                let ty = ffi::sqlite3_column_type(raw_stmt, ci);
+                                                if ty == ffi::SQLITE_INTEGER {
+                                                    let v = ffi::sqlite3_column_int64(raw_stmt, ci);
+                                                    if !accs[i].has_val || v < accs[i].val {
+                                                        accs[i].val = v;
+                                                        accs[i].has_val = true;
+                                                    }
+                                                } else if ty != ffi::SQLITE_NULL {
+                                                    return None;
+                                                }
+                                            }
+                                            ParallelAggOp::Max => {
+                                                let ci = col_opt.unwrap() as std::ffi::c_int;
+                                                let ty = ffi::sqlite3_column_type(raw_stmt, ci);
+                                                if ty == ffi::SQLITE_INTEGER {
+                                                    let v = ffi::sqlite3_column_int64(raw_stmt, ci);
+                                                    if !accs[i].has_val || v > accs[i].val {
+                                                        accs[i].val = v;
+                                                        accs[i].has_val = true;
+                                                    }
+                                                } else if ty != ffi::SQLITE_NULL {
+                                                    return None;
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else if rc == ffi::SQLITE_DONE {
+                                    break;
+                                } else {
+                                    return None;
+                                }
+                            }
+                        }
+                    }
+
+                    if key_col.is_some() {
+                        if let Some(map) = big {
+                            Some(map.into_iter().collect())
+                        } else {
+                            Some(small)
+                        }
+                    } else if had_any_row {
+                        Some(vec![(None, ungrouped)])
+                    } else {
+                        Some(Vec::new())
+                    }
+                })();
+                (conn, res)
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("parallel raw int scan worker panicked"))
+            .collect()
+    });
+
+    let mut all_groups: Vec<(Option<i64>, [RawIntAcc; 8])> = Vec::new();
+    let mut ok = true;
+    {
+        let mut pool = par.ro_conns.lock();
+        for (conn, res) in worker_results {
+            pool.push(conn);
+            match res {
+                Some(g) => all_groups.extend(g),
+                None => ok = false,
+            }
+        }
+    }
+    if !ok {
+        return None;
+    }
+
+    let final_rows: Vec<(Option<i64>, [RawIntAcc; 8])> = if par.has_group_by {
+        let mut merged: Vec<(Option<i64>, [RawIntAcc; 8])> = Vec::with_capacity(16);
+        let mut merged_big: Option<HashMap<Option<i64>, [RawIntAcc; 8]>> = None;
+        for (k, accs) in all_groups {
+            if let Some(ref mut map) = merged_big {
+                if let Some(existing) = map.get_mut(&k) {
+                    for i in 0..n_out {
+                        existing[i].merge(out_specs[i].0, accs[i]);
+                    }
+                } else {
+                    map.insert(k, accs);
+                }
+            } else if let Some(pos) = merged.iter().position(|(ek, _)| *ek == k) {
+                let existing = &mut merged[pos].1;
+                for i in 0..n_out {
+                    existing[i].merge(out_specs[i].0, accs[i]);
+                }
+            } else if merged.len() < 64 {
+                merged.push((k, accs));
+            } else {
+                let mut map: HashMap<Option<i64>, [RawIntAcc; 8]> = HashMap::with_capacity(128);
+                for (ek, ev) in merged.drain(..) {
+                    map.insert(ek, ev);
+                }
+                map.insert(k, accs);
+                merged_big = Some(map);
+            }
+        }
+        if let Some(map) = merged_big {
+            map.into_iter().collect()
+        } else {
+            merged
+        }
+    } else {
+        let mut acc = empty_raw_accs(out_specs);
+        for (_, w_accs) in all_groups {
+            for i in 0..n_out {
+                acc[i].merge(out_specs[i].0, w_accs[i]);
+            }
+        }
+        vec![(None, acc)]
+    };
+
+    let wire_cache = if client_ce {
+        &plan.colmeta_ce_wire
+    } else {
+        &plan.colmeta_wire
+    };
+    sink.on_columns_cached(&plan.columns, wire_cache);
+    let mut emitted = 0u64;
+    for (key, accs) in final_rows {
+        sink.on_row_start();
+        for i in 0..n_out {
+            let col = &plan.columns[i];
+            let cell = match out_specs[i].0 {
+                ParallelAggOp::GroupKey => match key {
+                    Some(v) => FastCellRef::Int(v),
+                    None => FastCellRef::Null,
+                },
+                ParallelAggOp::Count => FastCellRef::Int(accs[i].val),
+                ParallelAggOp::Sum | ParallelAggOp::Min | ParallelAggOp::Max => {
+                    if accs[i].has_val {
+                        FastCellRef::Int(accs[i].val)
+                    } else {
+                        FastCellRef::Null
+                    }
+                }
+            };
+            sink.on_cell(col, cell);
+        }
+        emitted += 1;
+    }
+    Some(emitted)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum ParGroupKeyVal {
+    Null,
+    Int(i64),
+    FloatBits(u64),
+    Text(String),
+    Blob(Vec<u8>),
+}
+
+impl ParGroupKeyVal {
+    fn from_sqlite(v: &rusqlite::types::Value) -> Self {
+        match v {
+            rusqlite::types::Value::Null => Self::Null,
+            rusqlite::types::Value::Integer(i) => Self::Int(*i),
+            rusqlite::types::Value::Real(f) => Self::FloatBits(f.to_bits()),
+            rusqlite::types::Value::Text(s) => Self::Text(s.clone()),
+            rusqlite::types::Value::Blob(b) => Self::Blob(b.clone()),
+        }
+    }
+}
+
+fn merge_sqlite_agg(
+    op: crate::engine::ParallelAggOp,
+    acc: &mut rusqlite::types::Value,
+    val: rusqlite::types::Value,
+) {
+    use crate::engine::ParallelAggOp;
+    use rusqlite::types::Value;
+    match op {
+        ParallelAggOp::GroupKey => {}
+        ParallelAggOp::Count | ParallelAggOp::Sum => match (&*acc, val) {
+            (_, Value::Null) => {}
+            (Value::Null, v) => *acc = v,
+            (Value::Integer(a), Value::Integer(b)) => *acc = Value::Integer(a.wrapping_add(b)),
+            (Value::Real(a), Value::Real(b)) => *acc = Value::Real(a + b),
+            (Value::Integer(a), Value::Real(b)) => *acc = Value::Real(*a as f64 + b),
+            (Value::Real(a), Value::Integer(b)) => *acc = Value::Real(a + b as f64),
+            _ => {}
+        },
+        ParallelAggOp::Min => match (&*acc, val) {
+            (_, Value::Null) => {}
+            (Value::Null, v) => *acc = v,
+            (Value::Integer(a), Value::Integer(b)) if b < *a => *acc = Value::Integer(b),
+            (Value::Real(a), Value::Real(b)) if b < *a => *acc = Value::Real(b),
+            (Value::Text(a), Value::Text(b)) if b < *a => *acc = Value::Text(b),
+            (Value::Blob(a), Value::Blob(b)) if b < *a => *acc = Value::Blob(b),
+            _ => {}
+        },
+        ParallelAggOp::Max => match (&*acc, val) {
+            (_, Value::Null) => {}
+            (Value::Null, v) => *acc = v,
+            (Value::Integer(a), Value::Integer(b)) if b > *a => *acc = Value::Integer(b),
+            (Value::Real(a), Value::Real(b)) if b > *a => *acc = Value::Real(b),
+            (Value::Text(a), Value::Text(b)) if b > *a => *acc = Value::Text(b),
+            (Value::Blob(a), Value::Blob(b)) if b > *a => *acc = Value::Blob(b),
+            _ => {}
+        },
+    }
+}
+
+impl Session {
+    fn try_exec_parallel_group_by<S: CompiledRowSink>(
+        &mut self,
+        plan: &CompiledSelectPlan,
+        par: &crate::engine::ParallelGroupByPlan,
+        client_ce: bool,
+        sink: &mut S,
+    ) -> Result<Option<u64>, SqlError> {
+        use crate::engine::ParallelAggOp;
+        use rusqlite::types::Value;
+
+        let Some(db_path) = self.instance.parallel_read_db_path(&self.current_db_cached) else {
+            return Ok(None);
+        };
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(2, 8);
+        if workers < 2 {
+            return Ok(None);
+        }
+
+        // O(1) B-tree seek for rowid range bounds (~5 us).
+        let bounds_sql = format!("SELECT MIN(rowid), MAX(rowid) FROM {}", par.table_ident);
+        let bounds: Result<(Option<i64>, Option<i64>), _> =
+            self.conn.query_row(&bounds_sql, [], |r| Ok((r.get(0)?, r.get(1)?)));
+        let Ok((Some(min_id), Some(max_id))) = bounds else {
+            return Ok(None);
+        };
+        let span = max_id.saturating_sub(min_id);
+        if span < 50_000 {
+            return Ok(None);
+        }
+
+        // Reuse or lazily open `workers` read-only mmap connections for lock-free parallel scans.
+        let mut conns: Vec<rusqlite::Connection> = {
+            let mut g = par.ro_conns.lock();
+            std::mem::take(&mut *g)
+        };
+        while conns.len() < workers {
+            let Ok(c) = rusqlite::Connection::open_with_flags(
+                &db_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            ) else {
+                par.ro_conns.lock().extend(conns);
+                return Ok(None);
+            };
+            let _ = c.execute_batch(
+                "PRAGMA query_only = ON; PRAGMA mmap_size = 268435456; PRAGMA cache_size = -2048; PRAGMA temp_store = MEMORY;",
+            );
+            let _ = pockettsql_catalog::register_sqlite_extensions(&c, Arc::clone(&self.runtime));
+            conns.push(c);
+        }
+        let mut work_conns: Vec<rusqlite::Connection> = conns.drain(..workers).collect();
+        if !conns.is_empty() {
+            par.ro_conns.lock().extend(conns);
+        }
+
+        if let Some(ref raw) = par.raw_int_scan {
+            if let Some(emitted) = try_exec_parallel_raw_int_scan(
+                plan,
+                par,
+                raw,
+                work_conns,
+                (min_id, max_id),
+                client_ce,
+                sink,
+            ) {
+                return Ok(Some(emitted));
+            }
+            return Ok(None);
+        }
+
+        let ncols = plan.columns.len();
+        let partial_sql = &*par.partial_sql;
+        let step = (span / workers as i64).max(1);
+
+        type ParWorkerOut = (rusqlite::Connection, Result<Vec<Vec<Value>>, rusqlite::Error>);
+        let worker_results: Vec<ParWorkerOut> =
+            std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(workers);
+                for (w, conn) in work_conns.drain(..).enumerate() {
+                    let lo = min_id + (w as i64) * step;
+                    let hi = if w + 1 == workers {
+                        max_id
+                    } else {
+                        min_id + ((w + 1) as i64) * step - 1
+                    };
+                    handles.push(s.spawn(move || {
+                        let res = (|| -> Result<Vec<Vec<Value>>, rusqlite::Error> {
+                            let mut stmt = conn.prepare_cached(partial_sql)?;
+                            let mut rows = stmt.query(rusqlite::params![lo, hi])?;
+                            let mut out = Vec::new();
+                            while let Some(r) = rows.next()? {
+                                let mut row = Vec::with_capacity(ncols);
+                                for c in 0..ncols {
+                                    row.push(Value::from(r.get_ref(c)?));
+                                }
+                                out.push(row);
+                            }
+                            Ok(out)
+                        })();
+                        (conn, res)
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("parallel group-by worker panicked"))
+                    .collect()
+            });
+
+        let mut merged_partials = Vec::new();
+        let mut any_err = None;
+        {
+            let mut pool = par.ro_conns.lock();
+            for (conn, res) in worker_results {
+                pool.push(conn);
+                match res {
+                    Ok(rows) => merged_partials.extend(rows),
+                    Err(e) if any_err.is_none() => any_err = Some(e),
+                    Err(_) => {}
+                }
+            }
+        }
+        if any_err.is_some() {
+            return Ok(None);
+        }
+
+        // Merge partial aggregates from all workers.
+        let mut final_rows: Vec<Vec<Value>> = if par.has_group_by {
+            let mut map: HashMap<Vec<ParGroupKeyVal>, usize> = HashMap::new();
+            let mut rows_out: Vec<Vec<Value>> = Vec::new();
+            for row in merged_partials {
+                let mut key = Vec::new();
+                for (i, op) in par.ops.iter().enumerate() {
+                    if *op == ParallelAggOp::GroupKey {
+                        key.push(ParGroupKeyVal::from_sqlite(&row[i]));
+                    }
+                }
+                if let Some(&idx) = map.get(&key) {
+                    let acc = &mut rows_out[idx];
+                    for (i, op) in par.ops.iter().enumerate() {
+                        merge_sqlite_agg(*op, &mut acc[i], row[i].clone());
+                    }
+                } else {
+                    map.insert(key, rows_out.len());
+                    rows_out.push(row);
+                }
+            }
+            rows_out
+        } else {
+            let mut acc: Option<Vec<Value>> = None;
+            for row in merged_partials {
+                if let Some(ref mut a) = acc {
+                    for (i, op) in par.ops.iter().enumerate() {
+                        merge_sqlite_agg(*op, &mut a[i], row[i].clone());
+                    }
+                } else {
+                    acc = Some(row);
+                }
+            }
+            acc.into_iter().collect()
+        };
+
+        let wire_cache = if client_ce {
+            &plan.colmeta_ce_wire
+        } else {
+            &plan.colmeta_wire
+        };
+        sink.on_columns_cached(&plan.columns, wire_cache);
+        let mut emitted = 0u64;
+        for row in final_rows.drain(..) {
+            sink.on_row_start();
+            for (i, val) in row.iter().enumerate() {
+                let col = &plan.columns[i];
+                let cell = match val {
+                    Value::Null => FastCellRef::Null,
+                    Value::Integer(n) => FastCellRef::Int(*n),
+                    Value::Real(f) => FastCellRef::Float(*f),
+                    Value::Text(s) => FastCellRef::Str(s.as_str()),
+                    Value::Blob(b) => FastCellRef::Bin(b.as_slice()),
+                };
+                sink.on_cell(col, cell);
+            }
+            emitted += 1;
+        }
+        Ok(Some(emitted))
+    }
+}
+
+#[cfg(test)]
+mod parallel_gb_tests {
+    use super::*;
+
+    #[test]
+    fn parallel_group_by_plan_builds_for_status_count_sum() {
+        let dir = std::env::temp_dir().join(format!("pql_pgb_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let inst = pockettsql_catalog::Instance::open_dir(&dir).unwrap();
+        let eng = crate::Engine::new(inst);
+        let mut sess = eng.open_session("master", "sa").unwrap();
+        sess.execute_batch(
+            "CREATE TABLE dbo.bench_accounts (id INT NOT NULL PRIMARY KEY, customer_id INT NOT NULL, balance INT NOT NULL, status INT NOT NULL, payload NVARCHAR(100) NOT NULL);",
+        )
+        .unwrap();
+        let sql = "SELECT status, COUNT(*) AS cnt, SUM(CAST(balance AS BIGINT)) AS total FROM dbo.bench_accounts GROUP BY status";
+        let entry = sess.parse_cached(sql).unwrap();
+        let Stmt::Select(sel) = &entry.batches[0].statements[0] else {
+            panic!("not select");
+        };
+        assert!(select_is_parallel_group_by_candidate(sel), "not candidate");
+        let bound = bind_select(sel, &sess.conn, &sess).unwrap();
+        eprintln!("BOUND_SQL={}", bound.sql);
+        let par = build_parallel_group_by_plan(
+            sel,
+            &bound.sql,
+            &bound.columns,
+            bound.params.is_empty(),
+        );
+        eprintln!("PAR_PLAN={:?}", par.as_ref().map(|p| (&p.table_ident, &p.partial_sql, p.raw_int_scan.as_ref().map(|r| &r.scan_sql))));
+        assert!(par.is_some(), "parallel plan was None for bound_sql={}", bound.sql);
+        assert!(par.as_ref().unwrap().raw_int_scan.is_some(), "raw_int_scan was None");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parallel_raw_int_scan_matches_exact_aggregates_with_nulls() {
+        struct CollectSink {
+            rows: Vec<Vec<Option<i64>>>,
+        }
+        impl CompiledRowSink for CollectSink {
+            fn on_columns(&mut self, _cols: &[ColumnMeta]) {}
+            fn on_columns_cached(
+                &mut self,
+                _columns: &[ColumnMeta],
+                _wire_cache: &std::sync::OnceLock<Box<[u8]>>,
+            ) {
+            }
+            fn on_row_start(&mut self) {
+                self.rows.push(Vec::new());
+            }
+            fn on_cell(&mut self, _col: &ColumnMeta, val: FastCellRef<'_>) {
+                let v = match val {
+                    FastCellRef::Null => None,
+                    FastCellRef::Int(n) => Some(n),
+                    _ => panic!("unexpected non-int cell"),
+                };
+                self.rows.last_mut().unwrap().push(v);
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("pql_pgb_exec_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let inst = pockettsql_catalog::Instance::open_dir(&dir).unwrap();
+        let eng = crate::Engine::new(inst);
+        let mut sess = eng.open_session("master", "sa").unwrap();
+        sess.execute_batch(
+            "CREATE TABLE dbo.par_test (id INT NOT NULL PRIMARY KEY, status INT NULL, balance INT NULL);",
+        )
+        .unwrap();
+
+        // Populate 60,000 rows directly in SQLite so we cross the 50,000 rowid threshold fast.
+        {
+            let tx = sess.conn.unchecked_transaction().unwrap();
+            let mut stmt = tx
+                .prepare("INSERT INTO dbo__par_test (id, status, balance) VALUES (?1, ?2, ?3)")
+                .unwrap();
+            for i in 1..=60_000i64 {
+                let status: Option<i64> = if i % 10 == 0 { None } else { Some(i % 5) };
+                let balance: Option<i64> = if i % 7 == 0 { None } else { Some(i * 3) };
+                stmt.execute(rusqlite::params![i, status, balance]).unwrap();
+            }
+            drop(stmt);
+            tx.commit().unwrap();
+        }
+
+        let sql = "SELECT status, COUNT(*) AS cnt, COUNT(balance) AS non_null_cnt, SUM(CAST(balance AS BIGINT)) AS total, MIN(balance) AS mn, MAX(balance) AS mx FROM dbo.par_test GROUP BY status";
+        let mut sink = CollectSink { rows: Vec::new() };
+        let rc = sess
+            .execute_compiled_select_streaming(sql, "", &[], false, &mut sink)
+            .unwrap();
+        assert!(rc.is_some(), "expected parallel fast path to handle query");
+
+        // Compute exact reference in Rust.
+        let mut expected: HashMap<Option<i64>, (i64, i64, i64, i64, i64)> = HashMap::new();
+        for i in 1..=60_000i64 {
+            let status = if i % 10 == 0 { None } else { Some(i % 5) };
+            let balance = if i % 7 == 0 { None } else { Some(i * 3) };
+            let e = expected
+                .entry(status)
+                .or_insert((0, 0, 0, i64::MAX, i64::MIN));
+            e.0 += 1;
+            if let Some(b) = balance {
+                e.1 += 1;
+                e.2 += b;
+                e.3 = e.3.min(b);
+                e.4 = e.4.max(b);
+            }
+        }
+        assert_eq!(sink.rows.len(), expected.len());
+        for row in &sink.rows {
+            let key = row[0];
+            let exp = expected.get(&key).expect("unexpected group key");
+            assert_eq!(row[1], Some(exp.0), "COUNT(*) mismatch for key={key:?}");
+            assert_eq!(row[2], Some(exp.1), "COUNT(balance) mismatch for key={key:?}");
+            assert_eq!(row[3], Some(exp.2), "SUM mismatch for key={key:?}");
+            assert_eq!(row[4], Some(exp.3), "MIN mismatch for key={key:?}");
+            assert_eq!(row[5], Some(exp.4), "MAX mismatch for key={key:?}");
+        }
+
+        // Also test ungrouped aggregation.
+        let sql_ungrouped = "SELECT COUNT(*), SUM(CAST(balance AS BIGINT)), MIN(balance), MAX(balance) FROM dbo.par_test";
+        let mut sink2 = CollectSink { rows: Vec::new() };
+        let rc2 = sess
+            .execute_compiled_select_streaming(sql_ungrouped, "", &[], false, &mut sink2)
+            .unwrap();
+        assert_eq!(rc2, Some(1));
+        let exp_tot_sum: i64 = (1..=60_000i64).filter(|i| i % 7 != 0).map(|i| i * 3).sum();
+        assert_eq!(
+            sink2.rows[0],
+            vec![Some(60_000), Some(exp_tot_sum), Some(3), Some(60_000 * 3)]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

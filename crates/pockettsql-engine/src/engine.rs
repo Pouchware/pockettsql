@@ -414,6 +414,34 @@ impl FastColKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParallelAggOp {
+    GroupKey,
+    Count,
+    Sum,
+    Min,
+    Max,
+}
+
+#[derive(Debug)]
+pub struct ParallelRawIntScan {
+    pub scan_sql: Box<str>,
+    /// Index of the single integer GROUP BY key column in `scan_sql` (or `None` for ungrouped agg).
+    pub key_scan_col: Option<usize>,
+    /// For each output column: `(op, Option<scan_col_idx>)`. `COUNT(*)` has `None`.
+    pub out_specs: Box<[(ParallelAggOp, Option<usize>)]>,
+}
+
+#[derive(Debug)]
+pub struct ParallelGroupByPlan {
+    pub table_ident: Box<str>,
+    pub partial_sql: Box<str>,
+    pub ops: Box<[ParallelAggOp]>,
+    pub has_group_by: bool,
+    pub raw_int_scan: Option<ParallelRawIntScan>,
+    pub ro_conns: parking_lot::Mutex<Vec<rusqlite::Connection>>,
+}
+
 #[derive(Debug)]
 pub struct CompiledSelectPlan {
     pub sqlite_sql: Box<str>,
@@ -423,6 +451,7 @@ pub struct CompiledSelectPlan {
     pub qs_entry: Option<Arc<QueryStoreEntry>>,
     pub colmeta_wire: std::sync::OnceLock<Box<[u8]>>,
     pub colmeta_ce_wire: std::sync::OnceLock<Box<[u8]>>,
+    pub parallel_agg: Option<Box<ParallelGroupByPlan>>,
 }
 
 struct PlanBucketEntry {

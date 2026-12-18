@@ -986,6 +986,30 @@ pub fn lower_expr(
                     _ => {}
                 }
             }
+            let is_widening_int = matches!(
+                (&inner.sql_type, sql_type),
+                (
+                    SqlType::Bit
+                        | SqlType::TinyInt
+                        | SqlType::SmallInt
+                        | SqlType::Int
+                        | SqlType::BigInt,
+                    SqlType::BigInt,
+                ) | (
+                    SqlType::Bit | SqlType::TinyInt | SqlType::SmallInt | SqlType::Int,
+                    SqlType::Int,
+                ) | (
+                    SqlType::Bit | SqlType::TinyInt | SqlType::SmallInt,
+                    SqlType::SmallInt,
+                ) | (SqlType::Bit | SqlType::TinyInt, SqlType::TinyInt)
+            );
+            if is_widening_int {
+                return Ok(BoundExpr {
+                    sql: inner.sql,
+                    sql_type: sql_type.clone(),
+                    nullable: inner.nullable,
+                });
+            }
             let inner_sql = if inner.sql_type == SqlType::SqlVariant {
                 format!("tsql_variant_unwrap({})", inner.sql)
             } else {

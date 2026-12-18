@@ -168,7 +168,7 @@ const docs = pages[0].url,
 const logo = `<a class="brand" href="/"><img width="40" height="40" src="${assets["icon.svg"]}" alt="">Pocket<span>TSQL</span></a>`;
 const nav = `<a href="${docs}">Documentation</a><a href="${bench}">Benchmarks</a><a href="/docs/compatibility/">Compatibility</a>`;
 const gh = `<a class="github" href="${repo}">${icon("github")} GitHub ${icon("arrow-up-right")}</a>`;
-const search = `<dialog aria-label="Search documentation"><div class="searchbox">${icon("search")}<input aria-label="Search documentation" placeholder="Search the docs…" type="search"><button aria-label="Close search" id="close">${icon("x")}</button></div><div id="results"></div><div class="search-hints"><span class="typing">↓ ↑ or Ctrl+N / Ctrl+P · Browse</span><span class="browsing">j k · Move &nbsp; gg G · First / last &nbsp; i · Edit</span><span>↵ Open &nbsp; Esc Close</span></div></dialog>`;
+const search = `<dialog aria-label="Search documentation"><div class="searchbox">${icon("search")}<input aria-label="Search documentation" placeholder="Search the docs…" type="search"><button aria-label="Close search" id="close">${icon("x")}</button></div><div id="results"></div><div class="search-hints"><span class="typing">Esc · Browse &nbsp; ↓ ↑ or Ctrl+N / Ctrl+P</span><span class="browsing">j k · Move &nbsp; gg G · First / last &nbsp; i · Edit</span><span>↵ Open<span class="browsing"> &nbsp; Esc Close</span></span></div></dialog>`;
 const preview = process.argv.includes("--preview");
 function layout(body, page, design) {
   const current = !design || design === "home";

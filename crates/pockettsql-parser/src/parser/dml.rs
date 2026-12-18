@@ -203,8 +203,40 @@ impl<'a> Parser<'a> {
                     }
                 }
             }
-            self.expect_tok(&TokenKind::Eq)?;
-            let val = self.parse_expr()?;
+            let compound_op = if self.eat_tok(&TokenKind::PlusEq) {
+                Some(BinaryOp::Add)
+            } else if self.eat_tok(&TokenKind::MinusEq) {
+                Some(BinaryOp::Sub)
+            } else if self.eat_tok(&TokenKind::StarEq) {
+                Some(BinaryOp::Mul)
+            } else if self.eat_tok(&TokenKind::SlashEq) {
+                Some(BinaryOp::Div)
+            } else if self.eat_tok(&TokenKind::PercentEq) {
+                Some(BinaryOp::Mod)
+            } else if self.eat_tok(&TokenKind::AmpEq) {
+                Some(BinaryOp::BitAnd)
+            } else if self.eat_tok(&TokenKind::PipeEq) {
+                Some(BinaryOp::BitOr)
+            } else if self.eat_tok(&TokenKind::CaretEq) {
+                Some(BinaryOp::BitXor)
+            } else {
+                self.expect_tok(&TokenKind::Eq)?;
+                None
+            };
+            let rhs = if compound_op.is_none() && self.eat_kw("DEFAULT") {
+                Expr::Default
+            } else {
+                self.parse_expr()?
+            };
+            let val = if let Some(op) = compound_op {
+                Expr::BinaryOp {
+                    left: Box::new(Expr::Ident(col.clone())),
+                    op,
+                    right: Box::new(rhs),
+                }
+            } else {
+                rhs
+            };
             assignments.push((col, val));
             if !self.eat_tok(&TokenKind::Comma) && !self.check_kw("CONSTRAINT") {
                 break;
@@ -222,6 +254,7 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
+        self.skip_dml_option_clause();
 
         Ok(UpdateStmt {
             ctes: Vec::new(),
@@ -256,6 +289,7 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
+        self.skip_dml_option_clause();
 
         Ok(DeleteStmt {
             ctes: Vec::new(),
@@ -270,6 +304,7 @@ impl<'a> Parser<'a> {
 
     pub(super) fn parse_merge(&mut self) -> Result<MergeStmt, SqlError> {
         self.expect_kw("MERGE")?;
+        let _ = self.parse_top_clause()?;
         let _ = self.eat_kw("INTO");
         let target = self.parse_object_name_or_var()?;
         self.skip_table_hints()?;
@@ -348,6 +383,7 @@ impl<'a> Parser<'a> {
         }
 
         let output = self.parse_output_clause()?;
+        self.skip_dml_option_clause();
         Ok(MergeStmt {
             target,
             target_alias,
@@ -356,6 +392,20 @@ impl<'a> Parser<'a> {
             when_clauses,
             output,
         })
+    }
+
+    pub(super) fn skip_dml_option_clause(&mut self) {
+        if self.eat_kw("OPTION") && self.eat_tok(&TokenKind::LParen) {
+            let mut depth = 1usize;
+            while depth > 0 && !self.is_eof() {
+                if self.check_tok(&TokenKind::LParen) {
+                    depth += 1;
+                } else if self.check_tok(&TokenKind::RParen) {
+                    depth -= 1;
+                }
+                self.advance();
+            }
+        }
     }
 
     pub(super) fn parse_merge_matched_action(&mut self) -> Result<MergeMatchedAction, SqlError> {

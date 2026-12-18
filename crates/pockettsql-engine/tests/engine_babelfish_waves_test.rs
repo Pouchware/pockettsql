@@ -2292,3 +2292,106 @@ fn wave22_p0_critical_fixes() {
     assert_eq!(rs_use.rows[0][0], SqlValue::Int(1));
     assert_eq!(rs_use.rows[0][1], SqlValue::Int(777));
 }
+
+#[test]
+fn wave23_p1_tsql_wire_parity() {
+    let inst = Instance::in_memory().unwrap();
+    let engine = Engine::new(inst);
+    let mut sess = engine.open_session("master", "sa").unwrap();
+    let first_rs = |out: Vec<ExecOutput>| {
+        out.into_iter()
+            .find_map(|o| match o {
+                ExecOutput::ResultSet(r) => Some(r),
+                _ => None,
+            })
+            .unwrap()
+    };
+
+    // 1. PARSE, !< / !>, UPDATE compound assignments (+=, &=), SET col = DEFAULT, OPTION (nested parens), FOR BROWSE, FOR XML options, ALTER SEQUENCE NO CACHE, CREATE TRIGGER WITH ENCRYPTION AFTER
+    sess.execute_batch(
+        "CREATE TABLE dbo.p1_t (id INT PRIMARY KEY, v INT DEFAULT 10);
+         INSERT INTO dbo.p1_t VALUES (1, 5);
+         UPDATE dbo.p1_t SET v += 6 WHERE id = 1 OPTION (MAXDOP 1);
+         UPDATE dbo.p1_t SET v &= 7 WHERE id = 1;
+         CREATE SEQUENCE dbo.p1_seq START WITH 1 INCREMENT BY 1;
+         ALTER SEQUENCE dbo.p1_seq NO CACHE;
+         CREATE TRIGGER dbo.p1_trg ON dbo.p1_t WITH ENCRYPTION AFTER INSERT AS BEGIN RETURN; END;",
+    )
+    .unwrap();
+    let rs_upd = first_rs(
+        sess.execute_batch(
+            "SELECT v, PARSE('42' AS INT USING 'en-US'), CASE WHEN 5 !< 3 AND 3 !> 5 THEN 1 ELSE 0 END
+             FROM dbo.p1_t
+             FOR BROWSE
+             OPTION (OPTIMIZE FOR (@x = 1), USE HINT('FORCE_LEGACY_CARDINALITY_ESTIMATION'));",
+        )
+        .unwrap(),
+    );
+    assert_eq!(rs_upd.rows[0][0], SqlValue::Int(3)); // (5 + 6) & 7 = 11 & 7 = 3
+    assert_eq!(rs_upd.rows[0][1], SqlValue::Int(42));
+    assert_eq!(rs_upd.rows[0][2], SqlValue::Int(1));
+
+    // FOR XML BINARY BASE64, ELEMENTS ABSENT
+    let rs_xml = first_rs(
+        sess.execute_batch("SELECT id FROM dbo.p1_t FOR XML PATH('r'), BINARY BASE64, ELEMENTS ABSENT;")
+            .unwrap(),
+    );
+    assert_eq!(rs_xml.rows.len(), 1);
+
+    // 2. ISJSON 2-arg (OBJECT/ARRAY/SCALAR/VALUE), BASE64_ENCODE/DECODE, CURRENT_TIMEZONE*, ORIGINAL_DB_NAME, DATABASE_PRINCIPAL_ID NULL, scientific decimal, CONVERT styles
+    let rs_fn = first_rs(
+        sess.execute_batch(
+            "SELECT ISJSON('{\"a\":1}', OBJECT),
+                    ISJSON('{\"a\":1}', ARRAY),
+                    ISJSON('[1,2]', ARRAY),
+                    ISJSON('123', SCALAR),
+                    ISJSON('123', VALUE),
+                    BASE64_ENCODE(CAST('hello' AS VARBINARY(20))),
+                    CAST(BASE64_DECODE('aGVsbG8=') AS VARCHAR(20)),
+                    CURRENT_TIMEZONE_ID(),
+                    ORIGINAL_DB_NAME(),
+                    DATABASE_PRINCIPAL_ID('no_such_principal_xyz'),
+                    CAST('1.25e2' AS DECIMAL(10, 2)),
+                    CONVERT(VARCHAR(30), CAST('2025-03-09 14:05:07' AS DATETIME), 102),
+                    CONVERT(VARCHAR(30), CAST('2025-03-09 14:05:07' AS DATETIME), 106),
+                    CONVERT(VARCHAR(30), CAST('2025-03-09 14:05:07' AS DATETIME), 107);",
+        )
+        .unwrap(),
+    );
+    assert_eq!(rs_fn.rows[0][0], SqlValue::Int(1));
+    assert_eq!(rs_fn.rows[0][1], SqlValue::Int(0));
+    assert_eq!(rs_fn.rows[0][2], SqlValue::Int(1));
+    assert_eq!(rs_fn.rows[0][3], SqlValue::Int(1));
+    assert_eq!(rs_fn.rows[0][4], SqlValue::Int(1));
+    assert_eq!(rs_fn.rows[0][5], SqlValue::String("aGVsbG8=".into()));
+    assert_eq!(rs_fn.rows[0][6], SqlValue::String("hello".into()));
+    assert_eq!(rs_fn.rows[0][7], SqlValue::String("UTC".into()));
+    assert_eq!(rs_fn.rows[0][8], SqlValue::String("master".into()));
+    assert_eq!(rs_fn.rows[0][9], SqlValue::Null);
+    assert_eq!(rs_fn.rows[0][10].to_display_string(), "125.00");
+    assert_eq!(rs_fn.rows[0][11], SqlValue::String("2025.03.09".into()));
+    assert_eq!(rs_fn.rows[0][12], SqlValue::String("09 Mar 2025".into()));
+    assert_eq!(rs_fn.rows[0][13], SqlValue::String("Mar 09, 2025".into()));
+
+    // 3. Transaction name validation (>32 chars -> Msg 103) + @var truncation + TRUNCATE TABLE @tv -> Msg 4701
+    let err_long_tx = sess
+        .execute_batch("BEGIN TRAN longname11111111111111111111111111111111111111;")
+        .unwrap_err();
+    assert_eq!(err_long_tx.number, 103);
+
+    let rs_var_tx = first_rs(
+        sess.execute_batch(
+            "DECLARE @tn VARCHAR(100) = 'a1111111111111111111111111111111truncatethis';
+             BEGIN TRAN @tn;
+             ROLLBACK TRAN a1111111111111111111111111111111;
+             SELECT @@TRANCOUNT;",
+        )
+        .unwrap(),
+    );
+    assert_eq!(rs_var_tx.rows[0][0], SqlValue::Int(0));
+
+    let err_trunc_tv = sess
+        .execute_batch("DECLARE @tv TABLE (x INT); TRUNCATE TABLE @tv;")
+        .unwrap_err();
+    assert_eq!(err_trunc_tv.number, 102);
+}

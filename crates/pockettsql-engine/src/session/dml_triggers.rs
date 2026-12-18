@@ -433,6 +433,7 @@ impl Session {
         self.runtime.write().proc_id = proc_object_id;
         let proc_schema = cp.name.schema_name().unwrap_or("dbo").to_string();
         let prev_chain = self.ownership_chain_schema.replace(proc_schema);
+        let prev_scope_id = self.scope_identity.take();
         let entry_trancount = self.trancount;
         let saved_set = (
             self.nocount,
@@ -503,6 +504,7 @@ impl Session {
             self.temp_tables.insert(k, tm);
         }
         std::mem::swap(&mut self.vars, &mut proc_vars);
+        self.scope_identity = prev_scope_id;
 
         let sig = exec_res?;
         if let FlowSignal::Goto(label) = sig {
@@ -907,8 +909,8 @@ impl Session {
                         _ => SqlValue::Int(id_v as i32),
                     });
                 }
-                if last_id.is_some() {
-                    self.last_identity = last_id;
+                if let Some(id) = last_id {
+                    self.set_last_identity(id);
                 }
             }
             self.insert_rows_into_physical(&tmeta.physical_name, &exec_target_cols, &inserted_rows)?;
@@ -1091,7 +1093,7 @@ impl Session {
         let bound = bind_insert_with_identity(eff_ins, &self.conn, self, sel_ident_ref)?;
         let update_explicit_identity = |sess: &mut Self, inserted: Option<&Vec<Vec<SqlValue>>>, meta: Option<&TableMeta>| {
             if let Some(lid) = custom_last_id {
-                sess.last_identity = Some(lid);
+                sess.set_last_identity(lid);
             } else if let Some((phys_name, id_name, id_pos, inc)) = &explicit_id_col {
                 if sess.rowcount > 0 {
                     let explicit_val = inserted
@@ -1113,7 +1115,7 @@ impl Session {
                                 .ok()
                         });
                     if let Some(v) = explicit_val {
-                        sess.last_identity = Some(v);
+                        sess.set_last_identity(v);
                         if *inc > 0 {
                             let _ = sess.conn.execute(
                                 "UPDATE sqlite_sequence SET seq = ?1 WHERE name = ?2 AND seq < ?1",
@@ -1128,9 +1130,9 @@ impl Session {
                     && let Some(idx) = m.columns.iter().position(|c| c.name.eq_ignore_ascii_case(id_name))
                     && let Some(last_v) = rows.last().and_then(|r| r.get(idx)).and_then(|v| v.as_i64().ok().flatten())
                 {
-                    sess.last_identity = Some(last_v);
+                    sess.set_last_identity(last_v);
                 } else if sess.rowcount > 0 {
-                    sess.last_identity = Some(*start_v + (sess.rowcount as i64 - 1) * *inc);
+                    sess.set_last_identity(*start_v + (sess.rowcount as i64 - 1) * *inc);
                 }
             }
         };
@@ -1140,8 +1142,20 @@ impl Session {
             return Ok(());
         };
         if !bound.output_columns.is_empty() || bound.sql.contains(" RETURNING ") {
+            if bound.output_into.is_none() {
+                return Err(SqlError::new(
+                    334,
+                    16,
+                    1,
+                    format!(
+                        "The target table '{}' of the DML statement cannot have any enabled triggers if the statement contains an OUTPUT clause without INTO clause.",
+                        meta.table_name
+                    ),
+                ));
+            }
             self.run_bound_write(&bound, outputs)?;
             update_explicit_identity(self, None, Some(&meta));
+            self.fire_triggers_for_event(&meta, TriggerEvent::Insert, &[], &[], outputs)?;
             return Ok(());
         }
 
@@ -1174,7 +1188,7 @@ impl Session {
         let count = inserted_rows.len() as u64;
         self.rowcount = count as i32;
         if bound.track_identity {
-            self.last_identity = Some(self.conn.last_insert_rowid());
+            self.set_last_identity(self.conn.last_insert_rowid());
         }
         update_explicit_identity(self, Some(&inserted_rows), Some(&meta));
         self.fire_triggers_for_event(&meta, TriggerEvent::Insert, &inserted_rows, &[], outputs)?;
@@ -1430,7 +1444,20 @@ impl Session {
             return self.run_bound_write(&bound, outputs);
         };
         if !bound.output_columns.is_empty() || bound.sql.contains(" RETURNING ") {
-            return self.run_bound_write(&bound, outputs);
+            if bound.output_into.is_none() {
+                return Err(SqlError::new(
+                    334,
+                    16,
+                    1,
+                    format!(
+                        "The target table '{}' of the DML statement cannot have any enabled triggers if the statement contains an OUTPUT clause without INTO clause.",
+                        meta.table_name
+                    ),
+                ));
+            }
+            self.run_bound_write(&bound, outputs)?;
+            self.fire_triggers_for_event(&meta, TriggerEvent::Delete, &[], &[], outputs)?;
+            return Ok(());
         }
 
         let col_list: Vec<String> = meta.columns.iter().map(|c| sqlite_ident(&c.name)).collect();
@@ -1573,6 +1600,7 @@ impl Session {
 
         let mut trig_vars = HashMap::new();
         std::mem::swap(&mut self.vars, &mut trig_vars);
+        let prev_scope_id = self.scope_identity.take();
         self.trigger_depth += 1;
         self.nestlevel += 1;
 
@@ -1638,6 +1666,7 @@ impl Session {
 
         self.nestlevel -= 1;
         self.trigger_depth -= 1;
+        self.scope_identity = prev_scope_id;
         std::mem::swap(&mut self.vars, &mut trig_vars);
         let _ = self.drop_temp_table("inserted", true);
         let _ = self.drop_temp_table("deleted", true);

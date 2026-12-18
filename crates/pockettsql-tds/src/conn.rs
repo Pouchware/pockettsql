@@ -1905,6 +1905,7 @@ async fn handle_mars_connection(
     max_packet_size: usize,
     client_ce: bool,
 ) -> std::io::Result<()> {
+    const MAX_MARS_MSG_BYTES: usize = 64 * 1024 * 1024;
     let mut session = Some(session);
     let mut sids: HashMap<u16, MarsSidState> = HashMap::new();
 
@@ -1969,6 +1970,14 @@ async fn handle_mars_connection(
             };
             st.seq_in = hdr.seqnum;
             st.peer_wndw = st.peer_wndw.max(hdr.wndw);
+            if st.in_buf.len().saturating_add(payload.len()) > MAX_MARS_MSG_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "MARS SMP buffer exceeded max_message_bytes ({MAX_MARS_MSG_BYTES})"
+                    ),
+                ));
+            }
             st.in_buf.extend_from_slice(&payload);
 
             while st.in_buf.len() >= PacketHeader::SIZE {
@@ -1989,6 +1998,15 @@ async fn handle_mars_connection(
                 if st.tds_type.is_none() {
                     st.tds_type = Some(tds_hdr.packet_type);
                     st.tds_status = tds_hdr.status;
+                }
+                if st.tds_payload.len().saturating_add(raw_pkt.len() - 8) > MAX_MARS_MSG_BYTES
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "MARS TDS payload exceeded max_message_bytes ({MAX_MARS_MSG_BYTES})"
+                        ),
+                    ));
                 }
                 st.tds_payload.extend_from_slice(&raw_pkt[8..]);
 

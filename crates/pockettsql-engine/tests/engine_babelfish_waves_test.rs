@@ -2174,3 +2174,121 @@ fn wave21_babelfish_full_parity() {
     );
     assert_eq!(rs_cat.columns.len(), 8);
 }
+
+#[test]
+fn wave22_p0_critical_fixes() {
+    let inst = Instance::in_memory().unwrap();
+    let engine = Engine::new(inst);
+    let mut sess = engine.open_session("master", "sa").unwrap();
+    let first_rs = |out: Vec<ExecOutput>| {
+        out.into_iter()
+            .find_map(|o| match o {
+                ExecOutput::ResultSet(r) => Some(r),
+                _ => None,
+            })
+            .unwrap()
+    };
+
+    // 1. SCOPE_IDENTITY() vs @@IDENTITY across trigger scope
+    sess.execute_batch(
+        "CREATE TABLE dbo.p0_main (id INT IDENTITY(1,1) PRIMARY KEY, v INT);
+         CREATE TABLE dbo.p0_audit (aid INT IDENTITY(100,1) PRIMARY KEY, ref_id INT);
+         CREATE TRIGGER dbo.trg_p0_audit ON dbo.p0_main AFTER INSERT AS
+         BEGIN
+             INSERT INTO dbo.p0_audit (ref_id) SELECT id FROM inserted;
+         END;
+         INSERT INTO dbo.p0_main (v) VALUES (42);",
+    )
+    .unwrap();
+    let rs_id = first_rs(
+        sess.execute_batch("SELECT SCOPE_IDENTITY(), @@IDENTITY;")
+            .unwrap(),
+    );
+    assert_eq!(rs_id.rows[0][0].as_i64().unwrap(), Some(1));
+    assert_eq!(rs_id.rows[0][1].as_i64().unwrap(), Some(100));
+
+    // 2. INSERT ... OUTPUT without INTO on table with AFTER trigger -> Msg 334
+    let err_out = sess
+        .execute_batch("INSERT INTO dbo.p0_main (v) OUTPUT inserted.id VALUES (99);")
+        .unwrap_err();
+    assert_eq!(err_out.number, 334);
+
+    // 3. XACT_STATE() = -1 blocks writes in CATCH (Msg 3930), while RAISERROR under XACT_ABORT ON does NOT doom tx
+    let rs_xact = first_rs(
+        sess.execute_batch(
+            "CREATE TABLE dbo.p0_tx (id INT PRIMARY KEY);
+             SET XACT_ABORT ON;
+             BEGIN TRY
+                 BEGIN TRAN;
+                 INSERT INTO dbo.p0_tx VALUES (1);
+                 SELECT 1/0;
+                 COMMIT TRAN;
+             END TRY
+             BEGIN CATCH
+                 DECLARE @xs INT = XACT_STATE();
+                 DECLARE @err3930 INT = 0;
+                 BEGIN TRY
+                     INSERT INTO dbo.p0_tx VALUES (2);
+                 END TRY
+                 BEGIN CATCH
+                     SET @err3930 = ERROR_NUMBER();
+                 END CATCH
+                 IF XACT_STATE() <> 0 ROLLBACK TRAN;
+                 SELECT @xs, @err3930;
+             END CATCH
+             SET XACT_ABORT OFF;",
+        )
+        .unwrap(),
+    );
+    assert_eq!(rs_xact.rows[0][0], SqlValue::Int(-1));
+    assert_eq!(rs_xact.rows[0][1], SqlValue::Int(3930));
+
+    // RAISERROR under XACT_ABORT ON keeps XACT_STATE() = 1
+    let rs_re = first_rs(
+        sess.execute_batch(
+            "SET XACT_ABORT ON;
+             BEGIN TRY
+                 BEGIN TRAN;
+                 RAISERROR('soft err', 16, 1);
+             END TRY
+             BEGIN CATCH
+                 DECLARE @xs2 INT = XACT_STATE();
+                 IF @@TRANCOUNT > 0 ROLLBACK TRAN;
+                 SELECT @xs2;
+             END CATCH
+             SET XACT_ABORT OFF;",
+        )
+        .unwrap(),
+    );
+    assert_eq!(rs_re.rows[0][0], SqlValue::Int(1));
+
+    // 4. EXECUTE AS USER enforces IMPERSONATE permission (lowpriv cannot impersonate dbo -> Msg 15517)
+    sess.execute_batch("CREATE USER p0_lowpriv WITHOUT LOGIN;").unwrap();
+    sess.execute_batch("EXECUTE AS USER = 'p0_lowpriv';").unwrap();
+    let err_imp = sess
+        .execute_batch("EXECUTE AS USER = 'dbo';")
+        .unwrap_err();
+    assert_eq!(err_imp.number, 15517);
+    // Specific DDL permission: GRANT CREATE VIEW does NOT allow DROP TABLE
+    sess.execute_batch("REVERT;").unwrap();
+    sess.execute_batch("GRANT CREATE VIEW TO p0_lowpriv;").unwrap();
+    sess.execute_batch("EXECUTE AS USER = 'p0_lowpriv';").unwrap();
+    let err_ddl = sess.execute_batch("DROP TABLE dbo.p0_tx;").unwrap_err();
+    assert_eq!(err_ddl.number, 262);
+    sess.execute_batch("REVERT;").unwrap();
+
+    // 5. USE <same db> preserves active transaction and #temp tables
+    let rs_use = first_rs(
+        sess.execute_batch(
+            "BEGIN TRAN;
+             CREATE TABLE #p0_tmp (x INT);
+             INSERT INTO #p0_tmp VALUES (777);
+             USE master;
+             SELECT @@TRANCOUNT, (SELECT x FROM #p0_tmp);
+             ROLLBACK TRAN;",
+        )
+        .unwrap(),
+    );
+    assert_eq!(rs_use.rows[0][0], SqlValue::Int(1));
+    assert_eq!(rs_use.rows[0][1], SqlValue::Int(777));
+}

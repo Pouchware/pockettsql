@@ -169,12 +169,98 @@ pub enum CompiledDmlOutcome {
     },
 }
 
+pub(crate) struct SessionConn(Option<Connection>);
+
+impl SessionConn {
+    #[inline]
+    pub(crate) fn new(conn: Connection) -> Self {
+        Self(Some(conn))
+    }
+
+    #[inline]
+    pub(crate) fn detached() -> Self {
+        Self(None)
+    }
+
+    #[inline]
+    pub(crate) fn is_attached(&self) -> bool {
+        self.0.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn take(&mut self) -> Option<Connection> {
+        self.0.take()
+    }
+
+    #[inline]
+    pub(crate) fn replace(&mut self, conn: Connection) {
+        self.0 = Some(conn);
+    }
+}
+
+impl std::ops::Deref for SessionConn {
+    type Target = Connection;
+
+    #[inline]
+    fn deref(&self) -> &Connection {
+        self.0.as_ref().expect("Session SQLite connection is detached")
+    }
+}
+
+impl std::ops::DerefMut for SessionConn {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Connection {
+        self.0.as_mut().expect("Session SQLite connection is detached")
+    }
+}
+
+struct ShardPooledConn {
+    instance_ptr: usize,
+    canonical_db: Arc<str>,
+    db_lower: Arc<str>,
+    login_lower: Arc<str>,
+    conn: Connection,
+    fast_stmts: FastStmtCache,
+    read_snapshot_active: bool,
+    read_snapshot_epoch: u64,
+    runtime: Arc<RwLock<SessionRuntimeInfo>>,
+    synced_db_catalog_ver: u64,
+}
+
+const MAX_SHARD_POOL_CONNS: usize = 4;
+
+thread_local! {
+    static SHARD_CONN_POOL_ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SHARD_CONN_POOL: RefCell<Vec<ShardPooledConn>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Enable or disable thread-local SQLite connection sharing on dedicated single-threaded
+/// `LocalSet` I/O shard workers. When enabled, all clean pooled sessions on the same shard
+/// share a single SQLite `Connection` (+ `FastStmtCache` + WAL read snapshot) with zero locks.
+pub fn set_shard_conn_pool_enabled(enabled: bool) {
+    SHARD_CONN_POOL_ENABLED.with(|c| c.set(enabled));
+}
+
+/// Drop all pooled SQLite connections owned by the current I/O shard thread (called on shutdown).
+pub fn clear_shard_conn_pool() {
+    SHARD_CONN_POOL.with(|p| p.borrow_mut().clear());
+}
+
+#[inline]
+fn is_shard_conn_pool_enabled() -> bool {
+    SHARD_CONN_POOL_ENABLED.with(|c| c.get())
+}
+
+static NEXT_FAST_STMT_CONN_ID: AtomicU64 = AtomicU64::new(1);
+
 pub struct Session {
     pub session_id: u64,
     pub(crate) instance: Arc<Instance>,
     pub(crate) runtime: Arc<RwLock<SessionRuntimeInfo>>,
     fast_stmts: FastStmtCache,
-    pub(crate) conn: Connection,
+    pub(crate) conn: SessionConn,
+    login_lower: Arc<str>,
+    pooled_db_keys: Option<(Arc<str>, Arc<str>)>,
     pub(crate) vars: HashMap<String, (SqlType, SqlValue)>,
     pub(crate) rowcount: i32,
     trancount: i32,
@@ -343,14 +429,24 @@ unsafe impl Send for FastStmtCache {}
 
 impl FastStmtCache {
     fn new() -> Self {
+        let uid = NEXT_FAST_STMT_CONN_ID.fetch_add(1, Ordering::Relaxed);
         Self {
             entries: Vec::with_capacity(8),
-            generation: 1,
+            generation: (uid << 32) | 1,
+        }
+    }
+
+    fn new_empty() -> Self {
+        Self {
+            entries: Vec::new(),
+            generation: 0,
         }
     }
 
     fn clear(&mut self) {
-        self.generation = self.generation.wrapping_add(1);
+        let prefix = self.generation & !0xFFFF_FFFFu64;
+        let low = (self.generation as u32).wrapping_add(1).max(1) as u64;
+        self.generation = prefix | low;
         for entry in self.entries.drain(..) {
             if !entry.stmt.is_null() {
                 unsafe {
@@ -631,11 +727,48 @@ impl Session {
         rt_info.principals = instance.shared_principals();
         rt_info.app_locks = Some(Arc::clone(&instance.app_locks));
         let runtime = Arc::new(RwLock::new(rt_info));
-        let (canonical, conn) = if bypass_restoring {
-            instance.open_database_connection_bypass_restoring(initial_db, Arc::clone(&runtime))?
+        let login_lower: Arc<str> = Arc::from(login_trimmed.to_ascii_lowercase());
+        let inst_ptr = Arc::as_ptr(&instance) as usize;
+        let req_db_lower = initial_db.to_ascii_lowercase();
+        let pooled_hit_canonical = if !bypass_restoring
+            && is_shard_conn_pool_enabled()
+            && instance.is_directory_mode()
+        {
+            SHARD_CONN_POOL.with(|pool| {
+                pool.borrow()
+                    .iter()
+                    .find(|e| {
+                        e.instance_ptr == inst_ptr
+                            && &*e.db_lower == req_db_lower.as_str()
+                            && e.login_lower == login_lower
+                    })
+                    .map(|e| (Arc::clone(&e.canonical_db), Arc::clone(&e.db_lower)))
+            })
         } else {
-            instance.open_database_connection(initial_db, Arc::clone(&runtime))?
+            None
         };
+
+        let (canonical, conn, fast_stmts, is_detached, pooled_db_keys) =
+            if let Some((canon_arc, lower_arc)) = pooled_hit_canonical {
+                (
+                    canon_arc.to_string(),
+                    SessionConn::detached(),
+                    FastStmtCache::new_empty(),
+                    true,
+                    Some((canon_arc, lower_arc)),
+                )
+            } else {
+                let (canon, raw_conn) = if bypass_restoring {
+                    instance.open_database_connection_bypass_restoring(
+                        initial_db,
+                        Arc::clone(&runtime),
+                    )?
+                } else {
+                    instance.open_database_connection(initial_db, Arc::clone(&runtime))?
+                };
+                let keys = (Arc::from(canon.as_str()), Arc::from(canon.to_ascii_lowercase()));
+                (canon, SessionConn::new(raw_conn), FastStmtCache::new(), false, Some(keys))
+            };
         let db_compat = instance
             .get_database_compat_level(&canonical)
             .unwrap_or_else(|_| instance.sql_version().default_compat_level());
@@ -653,8 +786,10 @@ impl Session {
             session_id,
             instance,
             runtime,
-            fast_stmts: FastStmtCache::new(),
+            fast_stmts,
             conn,
+            login_lower,
+            pooled_db_keys,
             vars: HashMap::new(),
             rowcount: 0,
             trancount: 0,
@@ -770,9 +905,115 @@ impl Session {
             app_role_cookie: None,
             reset_clean: true,
         };
-        sess.attach_scalar_udf_hook();
-        sess.sync_runtime_set_options();
+        if !is_detached {
+            sess.attach_scalar_udf_hook();
+            sess.sync_runtime_set_options();
+        }
         Ok(sess)
+    }
+
+    /// Ensure this session has an attached SQLite `Connection`, borrowing one from the
+    /// thread-local I/O shard pool in O(1) (zero locks, zero allocations) when available.
+    #[inline]
+    pub fn attach_shard_conn(&mut self) -> Result<(), SqlError> {
+        if self.conn.is_attached() {
+            return Ok(());
+        }
+        let inst_ptr = Arc::as_ptr(&self.instance) as usize;
+        let pooled = SHARD_CONN_POOL.with(|pool| {
+            let mut v = pool.borrow_mut();
+            let pos = v.iter().position(|e| {
+                e.instance_ptr == inst_ptr
+                    && &*e.db_lower == self.current_db_lower.as_str()
+                    && e.login_lower == self.login_lower
+            })?;
+            Some(v.swap_remove(pos))
+        });
+        if let Some(p) = pooled
+            && p.synced_db_catalog_ver == self.instance.db_catalog_version()
+        {
+            self.conn.replace(p.conn);
+            self.fast_stmts = p.fast_stmts;
+            self.read_snap_active = p.read_snapshot_active;
+            self.read_snap_epoch = p.read_snapshot_epoch;
+            self.runtime = p.runtime;
+            self.synced_db_catalog_ver = p.synced_db_catalog_ver;
+            self.pooled_db_keys = Some((p.canonical_db, p.db_lower));
+            return Ok(());
+        }
+        let (_canon, raw_conn) = self
+            .instance
+            .open_database_connection(&self.current_db_cached, Arc::clone(&self.runtime))?;
+        self.conn.replace(raw_conn);
+        self.fast_stmts = FastStmtCache::new();
+        self.read_snap_active = false;
+        self.read_snap_epoch = 0;
+        self.synced_db_catalog_ver = self.instance.db_catalog_version();
+        self.attach_scalar_udf_hook();
+        self.sync_runtime_set_options();
+        Ok(())
+    }
+
+    /// Return this session's SQLite `Connection` (+ `FastStmtCache` + WAL read snapshot) to the
+    /// thread-local I/O shard pool while the session is idle or awaiting I/O / group-commit.
+    /// Sessions holding open transactions, temp tables, attached DBs, or dirty state keep their
+    /// dedicated connection until reset.
+    #[inline]
+    pub fn detach_shard_conn_if_clean(&mut self) {
+        if !self.conn.is_attached()
+            || !self.reset_clean
+            || !self.read_snap_allowed
+            || self.trancount != 0
+            || self.tx_sqlite_active
+            || !self.temp_tables.is_empty()
+            || !self.attached_dbs.borrow().is_empty()
+        {
+            return;
+        }
+        let Some(raw_conn) = self.conn.take() else {
+            return;
+        };
+        let fast_stmts = std::mem::replace(&mut self.fast_stmts, FastStmtCache::new_empty());
+        let read_snapshot_active = self.read_snap_active;
+        let read_snapshot_epoch = self.read_snap_epoch;
+        self.read_snap_active = false;
+        self.read_snap_epoch = 0;
+        let inst_ptr = Arc::as_ptr(&self.instance) as usize;
+        let (canonical_db, db_lower) = match self.pooled_db_keys.take() {
+            Some((c, l)) if &*l == self.current_db_lower.as_str() => (c, l),
+            _ => (
+                Arc::from(self.current_db_cached.as_str()),
+                Arc::from(self.current_db_lower.as_str()),
+            ),
+        };
+        let entry = ShardPooledConn {
+            instance_ptr: inst_ptr,
+            canonical_db,
+            db_lower,
+            login_lower: Arc::clone(&self.login_lower),
+            conn: raw_conn,
+            fast_stmts,
+            read_snapshot_active,
+            read_snapshot_epoch,
+            runtime: Arc::clone(&self.runtime),
+            synced_db_catalog_ver: self.synced_db_catalog_ver,
+        };
+        SHARD_CONN_POOL.with(|pool| {
+            let mut v = pool.borrow_mut();
+            // Keep at most 1 idle pooled connection per (instance, db, login) and cap total
+            // shard pool entries to MAX_SHARD_POOL_CONNS so memory stays strictly bounded.
+            let already_has = v.iter().any(|e| {
+                e.instance_ptr == entry.instance_ptr
+                    && e.db_lower == entry.db_lower
+                    && e.login_lower == entry.login_lower
+            });
+            if !already_has {
+                if v.len() >= MAX_SHARD_POOL_CONNS {
+                    v.remove(0);
+                }
+                v.push(entry);
+            }
+        });
     }
 
     pub fn set_network_endpoints(&self, local_ip: String, local_port: i32, client_ip: String) {
@@ -1738,15 +1979,25 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        self.release_read_snapshot();
         if self.pending_fast_queries > 0 {
             self.metrics
                 .inc_queries_by_for_session(self.session_id, self.pending_fast_queries);
             self.pending_fast_queries = 0;
         }
-        if self.trancount > 0 || self.tx_sqlite_active || !self.conn.is_autocommit() {
-            let _ = self.conn.execute_batch("ROLLBACK");
-            self.tx_sqlite_active = false;
+        if self.conn.is_attached() {
+            if is_shard_conn_pool_enabled()
+                && self.reset_clean
+                && self.trancount == 0
+                && !self.tx_sqlite_active
+            {
+                self.detach_shard_conn_if_clean();
+            } else {
+                self.release_read_snapshot();
+                if self.trancount > 0 || self.tx_sqlite_active || !self.conn.is_autocommit() {
+                    let _ = self.conn.execute_batch("ROLLBACK");
+                    self.tx_sqlite_active = false;
+                }
+            }
         }
         self.instance
             .app_locks

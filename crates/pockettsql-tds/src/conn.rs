@@ -686,6 +686,10 @@ pub async fn handle_connection_with_limits(
     };
 
     if mars_enabled {
+        let mut session = session;
+        if let Err(err) = session.attach_shard_conn() {
+            return Err(std::io::Error::other(err.message));
+        }
         return handle_mars_connection(stream, session, max_packet_size, client_ce).await;
     }
 
@@ -697,12 +701,16 @@ pub async fn handle_connection_with_limits(
     let mut pkt_scratch = Vec::with_capacity(4096);
     let mut rpc_scratch = RpcFastScratch::with_default_cap();
     let max_msg_bytes = limits.max_message_bytes;
-    let allow_inline_runtime = DEDICATED_IO_SHARD.with(|c| c.get())
+    let is_io_shard = DEDICATED_IO_SHARD.with(|c| c.get());
+    let allow_inline_runtime = is_io_shard
         || tokio::runtime::Handle::current().runtime_flavor()
             == tokio::runtime::RuntimeFlavor::MultiThread;
 
     let metrics_ref = Arc::clone(engine.metrics());
     loop {
+        if is_io_shard {
+            session.detach_shard_conn_if_clean();
+        }
         if read_buf.capacity() > 64 * 1024
             || payload_scratch.capacity() > 64 * 1024
             || resp_buf.capacity() > 64 * 1024
@@ -738,6 +746,21 @@ pub async fn handle_connection_with_limits(
         let Some(span) = next_span else {
             break;
         };
+
+        if is_io_shard && let Err(err) = session.attach_shard_conn() {
+            resp_buf.clear();
+            encode_error(&mut resp_buf, &err);
+            encode_done(&mut resp_buf, 0xFD, 0x0002, 0x0000, 0);
+            write_tabular_fast(
+                &mut stream,
+                session.session_id as u16,
+                max_packet_size,
+                &resp_buf,
+                &mut pkt_scratch,
+            )
+            .await?;
+            continue;
+        }
 
         let (pkt_type, pkt_status, inline_pkt_len) = match span {
             TdsMsgSpan::Inline {
@@ -834,6 +857,9 @@ pub async fn handle_connection_with_limits(
                                 started,
                             })) => {
                                 read_buf.advance(pkt_len);
+                                if is_io_shard {
+                                    session.detach_shard_conn_if_clean();
+                                }
                                 let op_res = op.await;
                                 match session.finish_pending_compiled_dml(
                                     op_res,
@@ -983,6 +1009,9 @@ pub async fn handle_connection_with_limits(
                                     started,
                                 })) => {
                                     read_buf.advance(pkt_len);
+                                    if is_io_shard {
+                                        session.detach_shard_conn_if_clean();
+                                    }
                                     let op_res = op.await;
                                     match session.finish_pending_compiled_dml(
                                         op_res,

@@ -597,7 +597,7 @@ impl Session {
                     .unwrap_or_else(|_| self.instance.sql_version().default_compat_level());
                 self.runtime.write().compat_level = db_compat;
                 self.fast_stmts.clear();
-                self.conn = conn;
+                self.conn.replace(conn);
                 self.attach_scalar_udf_hook();
                 self.trancount = 0;
                 self.temp_tables.clear();
@@ -1420,14 +1420,14 @@ impl Session {
                             .instance
                             .open_database_connection("master", helper_rt)?;
                         self.fast_stmts.clear();
-                        self.conn = tmp_master;
+                        self.conn.replace(tmp_master);
                         self.instance
                             .set_live_database_encryption(&target_db, *enc_on)?;
                         let (_, reopened) = self
                             .instance
                             .open_database_connection(&target_db, Arc::clone(&self.runtime))?;
                         self.fast_stmts.clear();
-                        self.conn = reopened;
+                        self.conn.replace(reopened);
                         self.attach_scalar_udf_hook();
                     } else {
                         {

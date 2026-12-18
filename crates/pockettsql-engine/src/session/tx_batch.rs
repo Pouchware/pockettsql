@@ -133,7 +133,7 @@ impl Session {
                 .instance
                 .open_database_connection(&self.initial_db, Arc::clone(&self.runtime))?;
             self.fast_stmts.clear();
-            self.conn = conn;
+            self.conn.replace(conn);
             self.attach_scalar_udf_hook();
             self.trancount = 0;
             self.tx_sqlite_active = false;

@@ -365,6 +365,7 @@ pub async fn start_server_with_shutdown(
             .name(format!("pockettsql-io-{shard_idx}"))
             .spawn(move || {
                 pockettsql_tds::set_dedicated_io_shard(true);
+                pockettsql_engine::set_shard_conn_pool_enabled(true);
                 let rt = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
@@ -391,6 +392,7 @@ pub async fn start_server_with_shutdown(
                         });
                     }
                 }));
+                pockettsql_engine::clear_shard_conn_pool();
             })?;
         shard_threads.push(jh);
     }

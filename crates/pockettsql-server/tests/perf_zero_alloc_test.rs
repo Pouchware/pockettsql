@@ -797,7 +797,8 @@ async fn raw_sqlite_vs_pockettsql_engine_qps() {
                 INSERT INTO dbo.BenchItems (Id, Val, Payload)
                 SELECT n, n * 7, CONCAT(N'item_', CAST(n AS NVARCHAR(16)))
                 FROM N
-                OPTION (MAXRECURSION 5000);",
+                OPTION (MAXRECURSION 5000);
+                CHECKPOINT;",
             )
             .unwrap();
     }
@@ -911,6 +912,44 @@ async fn raw_sqlite_vs_pockettsql_engine_qps() {
         (THREADS * ITERS_MT) as f64 / t0.elapsed().as_secs_f64()
     };
 
+    // 4b) Raw rusqlite (8 threads parallel inside BEGIN DEFERRED + mmap_size)
+    let raw_8t_tx_qps = {
+        let mut conns: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let conn = rusqlite::Connection::open(&db_path).unwrap();
+                let _ = conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA cache_size = -16000; PRAGMA temp_store = MEMORY; PRAGMA mmap_size = 268435456;");
+                conn
+            })
+            .collect();
+        let t0 = Instant::now();
+        let mut handles = Vec::with_capacity(THREADS);
+        for (tid, conn) in conns.drain(..).enumerate() {
+            handles.push(std::thread::spawn(move || {
+                conn.execute_batch("BEGIN DEFERRED;").unwrap();
+                let mut stmt = conn
+                    .prepare_cached("SELECT \"Id\", \"Val\", \"Payload\" FROM \"dbo__BenchItems\" WHERE \"Id\" = ?1")
+                    .unwrap();
+                let mut checksum = 0u64;
+                for i in 0..ITERS_MT {
+                    let id = (((tid * 53 + i) % 5000) + 1) as i64;
+                    let mut rows = stmt.query([id]).unwrap();
+                    while let Some(r) = rows.next().unwrap() {
+                        let c0: i64 = r.get_unwrap(0);
+                        let c1: i64 = r.get_unwrap(1);
+                        let c2 = r.get_ref_unwrap(2).as_str().unwrap().len() as u64;
+                        checksum = checksum.wrapping_add(c0 as u64 + c1 as u64 + c2);
+                    }
+                }
+                let _ = conn.execute_batch("COMMIT;");
+                checksum
+            }));
+        }
+        for h in handles {
+            assert!(h.join().unwrap() > 0);
+        }
+        (THREADS * ITERS_MT) as f64 / t0.elapsed().as_secs_f64()
+    };
+
     // 5) pockettsql Engine RPC (8 threads parallel)
     let pockettsql_rpc_8t_qps = {
         let mut sessions: Vec<_> = (0..THREADS)
@@ -956,7 +995,7 @@ async fn raw_sqlite_vs_pockettsql_engine_qps() {
         (pockettsql_adhoc_1t_qps / raw_1t_qps) * 100.0,
     );
     println!(
-        "[raw_vs_pockettsql] 8T: raw_sqlite={raw_8t_qps:.0} QPS | pockettsql_rpc={pockettsql_rpc_8t_qps:.0} QPS ({:.1}%)",
-        (pockettsql_rpc_8t_qps / raw_8t_qps) * 100.0,
+        "[raw_vs_pockettsql] 8T: raw_sqlite_autocommit={raw_8t_qps:.0} QPS | raw_sqlite_snap={raw_8t_tx_qps:.0} QPS | pockettsql_rpc={pockettsql_rpc_8t_qps:.0} QPS ({:.1}% of snap)",
+        (pockettsql_rpc_8t_qps / raw_8t_tx_qps) * 100.0,
     );
 }

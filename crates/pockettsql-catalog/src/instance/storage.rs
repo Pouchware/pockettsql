@@ -349,10 +349,15 @@ impl Instance {
         let StorageMode::Directory(dir) = &self.mode else {
             return 0;
         };
+        // Skip this tick if a DDL / TDE / backup-restore operation holds `catalog_lock`
+        // so background PASSIVE checkpoints never race with `PRAGMA journal_mode = DELETE`.
+        let Some(_cat_guard) = self.catalog_lock.try_lock() else {
+            return 0;
+        };
         let mut count = 0usize;
         for (name, epoch) in dirty {
             let path = dir.join(format!("{}.db", name.to_ascii_lowercase()));
-            if !path.exists() {
+            if !path.exists() || crate::aes_vfs::is_registered_encrypted_path(&path) {
                 continue;
             }
             if let Ok(conn) = Connection::open(&path)

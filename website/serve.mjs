@@ -1,3 +1,4 @@
+import { gzipSync } from "node:zlib";
 import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
 import { extname, resolve, sep } from "node:path";
@@ -21,10 +22,18 @@ export const server = createServer(async (req, res) => {
     );
     if (!file.startsWith(resolve("dist") + sep)) throw Error();
     const data = await readFile(file);
+    const compress =
+      /\bgzip\b/.test(req.headers["accept-encoding"] || "") &&
+      /\.(html|css|js|json|svg|txt|xml)$/.test(file);
     res.writeHead(200, {
+      Vary: "Accept-Encoding",
+      ...(compress ? { "Content-Encoding": "gzip" } : {}),
+      "Cache-Control": path.startsWith("/static/")
+        ? "public, max-age=31536000, immutable"
+        : "no-cache",
       "Content-Type": types[extname(file)] || "text/plain",
     });
-    res.end(data);
+    res.end(compress ? gzipSync(data) : data);
   } catch (e) {
     if (e.code === "EISDIR") {
       res.writeHead(302, {

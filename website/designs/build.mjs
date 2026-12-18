@@ -1,4 +1,4 @@
-import {benchmark} from "./benchmark.mjs";
+import { benchmark } from "./benchmark.mjs";
 import { copyFileSync, readFileSync, mkdirSync } from "node:fs";
 
 function wave() {
@@ -75,9 +75,7 @@ export function buildDesigns({
     mkdirSync("dist/compare", { recursive: true });
     copyFileSync("designs/compare/index.html", "dist/compare/index.html");
   }
-  for (const file of ["designs.css", "designs.js"])
-    copyFileSync("designs/" + file, "dist/" + file);
-  const chart=benchmark(readFileSync("content/benchmarks.md","utf8"))
+  const chart = benchmark(readFileSync("content/benchmarks.md", "utf8"));
   for (const key of preview ? ["home", "v2", "v3"] : ["home"]) {
     const refined = key === "home";
     const tech = key === "v3";
@@ -94,8 +92,8 @@ export function buildDesigns({
    .join("")}</div>`;
     const intro = `<div class="intro"><div class="kicker">${tech ? "01 / DATABASE ENGINE" : "<i></i> Built in Rust &nbsp; / &nbsp; Powered by SQLite"}</div>
  <h1>We taught SQLite<br>to speak <em>T-SQL.</em></h1>
- ${refined ? '<p class="tagline">Turns out, it speaks very fast.</p>' : ''}
- <p>${refined ? "Run T‑SQL locally with your SQL Server drivers. Start a lightweight server for tests or embed the engine in Rust." : "Run T‑SQL locally with your existing SQL Server drivers. Embed the engine in Rust or start a server without Docker."}</p>
+ ${refined ? '<p class="tagline">Turns out, it speaks very fast.</p>' : ""}
+ <p>${refined ? "Run T‑SQL locally without installing SQL Server or Docker. Use your existing SQL Server drivers or embed the engine in Rust." : "Run T‑SQL locally with your existing SQL Server drivers. Embed the engine in Rust or start a server without Docker."}</p>
  <div class="cta"><a class="primary" href="${docs}">Get started ${icon("arrow-right")}</a><a class="secondary" href="${repo}">${icon("github")} View on GitHub</a></div>
  ${tech ? '<a class="arch" href="/docs/architecture/">Explore the architecture →</a>' : ""}</div>`;
     const metrics = `<div class="readouts">${stats.map(([ic, v, u, t]) => `<div>${refined ? icon(ic) : ""}<strong>${v}<small> ${u}</small></strong><span>${t}</span></div>`).join("")}</div>

@@ -25,3 +25,11 @@ Build from a full checkout with `npm ci && npm run build` in `website/`. Serve o
 ## Landing page design review
 
 Run `npm run dev` and open `/compare/` to switch between the current landing page and earlier designs at `/v1/`, `/v2/` and `/v3/`. These pages share the documentation, examples and benchmark data. Run `npm run preview` to refresh them after edits. The production build excludes the comparison UI and all three previous designs.
+
+## Search and loading checks
+
+Edit page titles and descriptions in `seo.mjs`. The build generates JSON-LD, canonical links, `robots.txt` and `sitemap.xml`. Tests check the sitemap against the published routes and simulate delayed font downloads on three pages.
+
+Enable compression on the host. The generated `_headers` sets a one-year immutable cache for fingerprinted files under `/static/`. Configure the same rule manually if the host ignores this file. Allow HTML to revalidate.
+
+After the production site serves the generated sitemap over HTTPS, submit https://pockettsql.com/sitemap.xml in the verified Search Console property.

@@ -2,18 +2,18 @@
   font-family: Jakarta;
   src: url(/assets/jakarta.woff2);
   font-weight: 200 800;
-  font-display: swap;
+  font-display: optional;
 }
 @font-face {
   font-family: Plex;
   src: url(/assets/mono.woff2);
-  font-display: swap;
+  font-display: optional;
 }
 @font-face {
   font-family: SerifDisplay;
   src: url(/assets/serif.woff2);
   font-style: italic;
-  font-display: swap;
+  font-display: optional;
 }
 :root {
   --ink: #0a213c;
@@ -914,4 +914,36 @@ input {
     font-size: 12px;
     padding: 0 8px;
   }
+}
+
+.skip {
+  position: fixed;
+  left: 12px;
+  top: 10px;
+  padding: 8px 16px;
+  z-index: 10;
+  background: var(--paper);
+  transform: translateY(-180%);
+}
+.skip:focus {
+  transform: none;
+}
+:focus-visible {
+  outline: 2px solid var(--accent, #df6814);
+  outline-offset: 3px;
+}
+#search kbd {
+  min-width: 63px;
+  text-align: center;
+}
+.searchbox input:focus-visible {
+  outline-offset: 2px;
+}
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }

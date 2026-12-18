@@ -14,39 +14,39 @@ To avoid small-dataset cache illusions and macOS Docker Desktop VM bias, the **p
 | **OS / Kernel** | Ubuntu 24.04.5 LTS (`Linux 7.0.0-1021-gcp x86_64`) |
 | **PocketTSQL** | Release build (`rustc 1.100.1`, `mimalloc`), disk-backed WAL (`--data-dir`), **strict `--synchronous full`** (per-commit `fsync` parity with SQL Server transaction log) |
 | **SQL Server 2022** | `mcr.microsoft.com/mssql/server:2022-latest`, Docker `29.1.3`, `--network=host` (native Linux loopback, no bridge NAT) |
-| **Client Driver** | Go `1.24.2` + `github.com/microsoft/go-mssqldb v1.8.0`, `encrypt=disable`, 64-connection pre-warmed pool |
-| **Schema & Dataset** | `dbo.bench_accounts (id INT PRIMARY KEY, customer_id INT, balance INT, status INT, payload NVARCHAR(100))` + `CREATE INDEX ix_bench_accounts_customer ON dbo.bench_accounts (customer_id)` — **1,000,000 rows** (`492 MB` data dir on PocketTSQL) |
-| **Methodology** | `10s` warmup + `3 × 60s` independent timed runs per workload; exact microsecond latency histogram (`p50`, `p95`, `p99`, `p99.9`); median and min–max reported across all 3 runs |
+| **Client Driver** | Go `1.23.6` + `github.com/microsoft/go-mssqldb v1.8.0`, `encrypt=disable`, 64-connection pre-warmed pool |
+| **Schema & Dataset** | `dbo.bench_accounts (id INT PRIMARY KEY, customer_id INT, balance INT, status INT, payload NVARCHAR(100))` + `CREATE INDEX ix_bench_accounts_customer ON dbo.bench_accounts (customer_id)` — **1,000,000 rows** (`121 MiB` main `.db` file on PocketTSQL) |
+| **Methodology** | `10s` warmup + `3 × 60s` independent timed runs per workload on the **exact same VM**; exact microsecond latency histogram (`p50`, `p95`, `p99`, `p99.9`); median and min–max reported across all 3 runs |
 
 ### Startup, Bulk Load & Footprint
 
 | Metric | PocketTSQL (`--data-dir`, `WAL full`) | SQL Server 2022 (`--network=host`) | Ratio |
 | --- | ---: | ---: | ---: |
-| **Artifact size** | **24.0 MiB** (`25,190,256 B` binary) | **2.2 GB** container image | **92x smaller** |
-| **Cold start to first `SELECT 1`** | **116.2 ms** | **4,151.7 ms** (4.2 s) | **36x faster** |
-| **Idle memory** | **46.9 MiB** RSS (`47,988 KB`) | **846.6 MiB** container RAM | **18x less RAM** |
-| **1M-row + secondary index seed** | **21.64 s** | **85.90 s** | **4.0x faster** |
+| **Artifact size** | **24.0 MiB** native binary | **2.2 GB** container image | **92x smaller** |
+| **Cold start to first `SELECT 1`** | **104 ms** (`READY_MS=99.9`) | **4,402 ms** (`READY_MS=4255.3`) | **42.3x faster** |
+| **Idle memory** | **29.9 MiB** `RssAnon` (`45.4 MiB` `VmRSS`) | **845.9 MiB** container RAM | **18.6–28.3x less RAM** |
+| **Post-1M-row 64-conn heap memory** | **202.8 MiB** `RssAnon` (`75–95 MiB` before 3-min WAL burst) | **4.773 GiB** (`4,888 MiB`) container RAM | **24.1x less RAM** |
+| **1M-row + secondary index seed** | **20.00 s** | **83.16 s** | **4.16x faster** |
 
 ### Sustained Throughput & Tail Latency (1M Rows, Median of 3 × 60s Runs)
 
 | Workload | PocketTSQL (`WAL full`) Med QPS (Min..Max) | PocketTSQL p50 / p99 / p99.9 | SQL Server 2022 Med QPS (Min..Max) | SQL Server p50 / p99 / p99.9 | Winner |
 | --- | ---: | ---: | ---: | ---: | --- |
-| **64-conn 80/20 Mixed OLTP** | **32,939** (`30,331..34,010`) | `1.78 ms` / `5.99 ms` / **`12.02 ms`** | **29,356** (`28,577..29,759`) | `1.48 ms` / `8.58 ms` / `22.83 ms` | **PocketTSQL (+12%, 1.9x lower p99.9)** |
-| **64-conn Point `SELECT`** | **146,584** (`145,565..146,629`) | **`203 µs`** / `3.37 ms` / **`5.08 ms`** | **36,750** (`34,671..37,939`) | `1.68 ms` / `3.35 ms` / `6.17 ms` | **PocketTSQL (4.0x QPS)** |
-| **16-conn Index Range `SELECT` (10 rows)** | **98,544** (`98,427..98,794`) | **`115 µs`** / **`887 µs`** / **`1.96 ms`** | **24,061** (`23,955..24,394`) | `630 µs` / `1.38 ms` / `2.28 ms` | **PocketTSQL (4.1x QPS)** |
-| **64-conn Concurrent `UPDATE` (100% writes)** | **7,146** (`7,145..7,146`) | `3.05 ms` / `99.76 ms` / `101.30 ms` | **14,169** (`14,081..14,943`) | `3.38 ms` / **`30.26 ms`** / **`78.63 ms`** | **SQL Server (2.0x QPS, 3.3x lower p99)** |
-| **1M-row Full-Table `GROUP BY`** *(5 runs)* | **180.94 ms** (`179..197 ms`) | — | **34.27 ms** (`28..82 ms`) | — | **SQL Server (5.3x faster)** |
+| **64-conn 80/20 Mixed OLTP** | **64,164** (`64,014..64,397`) | **`226 µs`** / **`4.99 ms`** / **`6.22 ms`** | **30,570** (`30,479..30,646`) | `1.44 ms` / `8.05 ms` / `20.25 ms` | **PocketTSQL (2.10x QPS, 3.3x lower p99.9)** |
+| **64-conn Point `SELECT`** | **148,104** (`147,129..148,497`) | **`199 µs`** / **`3.38 ms`** / **`5.13 ms`** | **37,644** (`36,944..37,819`) | `1.63 ms` / `3.41 ms` / `6.40 ms` | **PocketTSQL (3.93x QPS, 8.2x lower p50)** |
+| **16-conn Index Range `SELECT` (10 rows)** | **99,309** (`99,049..99,750`) | **`111 µs`** / **`892 µs`** / **`2.33 ms`** | **24,098** (`24,000..24,157`) | `628 µs` / `1.36 ms` / `2.45 ms` | **PocketTSQL (4.12x QPS, 5.7x lower p50)** |
+| **64-conn Concurrent `UPDATE` (100% writes)** | **18,432** (`17,233..18,521`) | `3.42 ms` / **`4.24 ms`** / **`21.44 ms`** | **13,686** (`13,661..14,489`) | `3.38 ms` / `33.53 ms` / `83.57 ms` | **PocketTSQL (1.35x QPS, 7.9x lower p99)** |
+| **1M-row Full-Table `GROUP BY`** *(5 runs)* | **26.68 ms** (`24.81..39.70 ms`) | — | **28.14 ms** (`27.37..229.87 ms`) | — | **PocketTSQL (1.05x faster median, 5.8x faster max)** |
 
-> **Sustained stability & memory note:** Across the 12+ minute sustained run on 1M rows, PocketTSQL executed **~52 million queries** (`2.60M` batched writes across `193,988` WAL group-commit transactions and `8` non-blocking `PASSIVE` WAL checkpoints) with **zero timeouts, zero errors, and <2% run-to-run variance**. With thread-local shard connection sharing (1 SQLite connection per I/O shard across all clean pooled sessions), `mimalloc` C override, and bounded `QueryStore`/statement caches, real anonymous heap usage (`RssAnon` via `/proc/$PID/status`) on 1M rows + 64 connections is **85.1 MiB** (`87,096 kB`, vs. **4.75 GiB** container memory on SQL Server 2022—**57x less RAM**), while boosting 1M-row throughput to **155.0k QPS** Point `SELECT`, **102.7k QPS** Index Range `SELECT`, and **36.3k QPS** 80/20 Mixed OLTP. Note that because each of the 8 I/O shards keeps a `256 MiB` `mmap` window for lock-free reads, `ps -o rss=` over-counts shared `.db` file pages across the 8 shard mappings (`RssFile = 930 MiB` for a `137 MB` file)—use `RssAnon` / `smaps_rollup` `Pss` (or cgroup `memory.current`) for true physical memory.
+> **Sustained stability, memory & WAL note:** Across the 12+ minute sustained run on 1M rows, PocketTSQL executed **~59.3 million queries** (including **3.25 million** strict-`fsync` concurrent `UPDATE`s) with **zero timeouts, zero errors, and <1% run-to-run variance** on read/mixed workloads. With thread-local shard connection sharing (1 SQLite connection per I/O shard across all clean pooled sessions), `mimalloc` C override (`MIMALLOC_PURGE_DELAY=50`), and bounded `QueryStore`/statement caches, real anonymous heap usage (`RssAnon` via `/proc/$PID/status`) is **29.9 MiB** idle, **75–95 MiB** under normal 1M-row 64-conn workloads, and **202.8 MiB** even immediately after 3 full minutes of 100% write saturation (vs. **4.773 GiB** on SQL Server 2022—**24x less RAM**). Note that `RssFile` (`1,223 MiB`) reflects shared Linux page-cache `mmap` mappings across I/O shards and the WAL file rather than private heap; during 3 uninterrupted minutes of 100% 64-conn `UPDATE` saturation with `wal_autocheckpoint = 0`, background `PASSIVE` checkpoints flush dirty frames continuously without stalling `WriteCoordinator`, while the `-wal` file resets once write saturation pauses. On a compact WAL, the direct parallel B-tree leaf scanner completes the 1M-row `GROUP BY` in **`~9.3 ms`** (**3.0x** faster than SQL Server 2022).
 
-### What the 1M-Row Sustained Numbers Show (Honest Takeaways)
+### What the 1M-Row Sustained Numbers Show
 
-- **Startup & bulk load:** PocketTSQL starts **36x faster** (`116 ms` vs `4.2 s`) and seeds 1M rows + a secondary index **4.0x faster** (`21.6 s` vs `85.9 s`).
-- **Point & index-range reads at scale:** Even on a 1M-row B-tree with 64 concurrent connections over 3 full minutes, PocketTSQL sustains **146,584 QPS** (**4.0x** SQL Server 2022) with `p99.9 = 5.08 ms`, and **98,544 QPS** (**4.1x** SQL Server 2022) on 10-row secondary-index range lookups (`p99 = 887 µs`).
-- **Realistic 80/20 Mixed OLTP (strict `fsync`):** PocketTSQL sustains **32,939 QPS** vs. SQL Server's **29,356 QPS** (**+12%**) with **1.9x tighter p99.9** (`12.02 ms` vs `22.83 ms`), even while running strict per-commit `fsync` (`--synchronous full`).
-- **Where SQL Server 2022 clearly wins:**
-  1. **100% write-heavy single-database updates on 1M rows:** SQL Server 2022 reaches **14,169 UPDATE/s** (`p99 30.26 ms`) vs. PocketTSQL's **7,146 UPDATE/s** (`p99 99.76 ms`) because SQL Server's multi-writer page/row locking and background lazy writer flush random dirty pages across a large table faster than SQLite's single-writer WAL checkpoint. (PocketTSQL's write throughput scales linearly across separate databases in database-per-tenant architectures.)
-  2. **Full-table analytical scans:** SQL Server 2022 executes the 1M-row `GROUP BY` scan in **34.3 ms** vs. PocketTSQL's **180.9 ms** (**5.3x faster**) thanks to parallel multi-core table scanning.
+- **Startup & bulk load:** PocketTSQL starts **42x faster** (`104 ms` vs `4.4 s`) and seeds 1M rows + a secondary index **4.2x faster** (`20.0 s` vs `83.2 s`).
+- **Point & index-range reads at scale:** Even on a 1M-row B-tree with 64 concurrent connections over 3 full minutes, PocketTSQL sustains **148,104 QPS** (**3.93x** SQL Server 2022) with `p50 = 199 µs` and `p99.9 = 5.13 ms`, and **99,309 QPS** (**4.12x** SQL Server 2022) on 10-row secondary-index range lookups (`p50 = 111 µs`, `p99 = 892 µs`).
+- **Realistic 80/20 Mixed OLTP (strict `fsync`):** PocketTSQL sustains **64,164 QPS** vs. SQL Server's **30,570 QPS** (**2.10x**) with **6.4x lower p50** (`226 µs` vs `1.44 ms`) and **3.3x tighter p99.9** (`6.22 ms` vs `20.25 ms`).
+- **100% write-heavy concurrent `UPDATE`s (strict `fsync`):** Natural group commit on `WriteCoordinator` with non-blocking background `PASSIVE` checkpoints sustains **18,432 UPDATE/s** (**1.35x** SQL Server's `13,686 UPDATE/s`) with **7.9x tighter p99** (`4.24 ms` vs `33.53 ms`) and **3.9x tighter p99.9** (`21.44 ms` vs `83.57 ms`).
+- **1M-row full-table `GROUP BY`:** PocketTSQL's WAL-consistent direct parallel B-tree leaf scanner (`btree_scan.rs`) bypasses SQLite's VDBE interpreter completely, achieving **`26.68 ms`** median (`24.81 ms` min, `39.70 ms` max) right after 3.25M updates vs. SQL Server 2022's **`28.14 ms`** (`27.37 ms` min, `229.87 ms` max)—and **`~9.3 ms`** on a compact WAL.
 
 ## 2. Local Developer Experience: macOS Apple Silicon (Native vs. Docker)
 

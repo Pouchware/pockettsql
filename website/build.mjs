@@ -186,7 +186,7 @@ ${["jakarta", "mono", ...(!page ? ["serif"] : [])].map((n) => `<link rel="preloa
 <link rel="icon" href="${assets["icon.svg"]}"><link rel="stylesheet" href="${assets["style.css"]}">${!current ? '<meta name="robots" content="noindex">' : ""}
 ${current || alternate ? `<link rel="stylesheet" href="${assets["designs.css"]}"><script defer src="${assets["designs.js"]}"></script>` : ""}
 ${current ? '<script>try{document.documentElement.dataset.theme=localStorage.getItem("pt-theme")||"dark"}catch{}</script>' : ""}<script defer src="${assets["site.js"]}"></script></head>
-<body class="${current ? "v2 refined" : design}"><a class="skip" href="#main">Skip to content</a><header><div class="wrap bar">${logo}<nav id="nav">${nav}</nav><div class="actions">${themeControl}<button id="search"><span class="sr-only">Search documentation</span>${icon("search")}<kbd>⌘ K</kbd></button>${gh}<button id="menu" aria-label="Toggle navigation" aria-expanded="false">${icon("menu")}</button></div></div></header>
+<body class="${current ? "v2 refined" : design}"><a class="skip" href="#main">Skip to content</a><header><div class="wrap bar">${logo}<nav id="nav">${nav}</nav><div class="actions">${themeControl}<button id="search"><span class="sr-only">Search documentation</span>${icon("search")}<kbd><span class="sr-only">Command </span>${icon("command")}K</kbd></button>${gh}<button id="menu" aria-label="Toggle navigation" aria-expanded="false">${icon("menu")}</button></div></div></header>
 ${body.replace("<main", '<main id="main" tabindex="-1"')}
 <footer><div class="wrap bar">${logo}<span>MIT / Apache-2.0</span><a href="${docs}">Docs</a>${gh}</div></footer>${search}</body></html>`,
   );

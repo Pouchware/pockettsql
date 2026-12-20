@@ -139,4 +139,52 @@ public sealed partial class TypedOracleTests
         events.Add(JsonSerializer.Serialize(new { price = Cell(groups,0), count = Cell(groups,1) }));
         Assert.False(await groups.ReadAsync());
     }
+
+    private static async Task AlterWidthAndDate(SqlConnection conn, List<string> events)
+    {
+        await Execute(conn, """
+            CREATE TABLE dbo.Measurements(id INT PRIMARY KEY, label NVARCHAR(20) NULL,
+                payload VARBINARY(8) NULL, measured NVARCHAR(20) NULL);
+            INSERT dbo.Measurements VALUES (1,N'😀X',0x010203,N'20240229'), (2,NULL,NULL,N'xx');
+            """);
+        async Task CaptureRows(bool converted)
+        {
+            await using var cmd = new SqlCommand(
+                "SELECT label,payload,measured FROM dbo.Measurements ORDER BY id", conn);
+            await using var reader = await cmd.ExecuteReaderAsync();
+            var schema = reader.GetColumnSchema().Select(c => new {
+                c.ColumnName, c.DataTypeName, c.ColumnSize, c.AllowDBNull
+            }).ToArray();
+            events.Add(JsonSerializer.Serialize(schema));
+            Assert.True(await reader.ReadAsync());
+            Assert.Equal(converted ? "😀X " : "😀X", reader.GetString(0));
+            Assert.Equal(converted ? "01020300" : "010203", Cell(reader,1));
+            if (converted) Assert.Equal(new DateTime(2024,2,29), reader.GetDateTime(2));
+            else Assert.Equal("20240229",reader.GetString(2));
+            events.Add(JsonSerializer.Serialize(new[] { Cell(reader,0), Cell(reader,1), Cell(reader,2) }));
+            if (!converted)
+            {
+                Assert.True(await reader.ReadAsync());
+                Assert.True(reader.IsDBNull(0));
+                Assert.True(reader.IsDBNull(1));
+                Assert.Equal("xx", reader.GetString(2));
+            }
+            Assert.False(await reader.ReadAsync());
+        }
+        foreach (var spec in new[] { "label NVARCHAR(2)", "measured DATE" })
+        {
+            var error = await Assert.ThrowsAsync<SqlException>(() =>
+                Execute(conn, $"ALTER TABLE dbo.Measurements ALTER COLUMN {spec} NULL"));
+            events.Add(JsonSerializer.Serialize(error.Errors.Cast<SqlError>()
+                .Select(e => new { e.Number, e.Class, e.State })));
+            await CaptureRows(false);
+        }
+        await Execute(conn, """
+            DELETE FROM dbo.Measurements WHERE id=2;
+            ALTER TABLE dbo.Measurements ALTER COLUMN label NCHAR(4) NULL;
+            ALTER TABLE dbo.Measurements ALTER COLUMN payload BINARY(4) NULL;
+            ALTER TABLE dbo.Measurements ALTER COLUMN measured DATE NULL;
+            """);
+        await CaptureRows(true);
+    }
 }

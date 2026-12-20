@@ -437,15 +437,25 @@ pub(super) fn lower_set_expr(
                 .collect();
             for (lc, rc) in lcols.iter_mut().zip(rcols.iter()) {
                 lc.sql_type = crate::expr::widen_branch_type(lc.sql_type.clone(), &rc.sql_type);
-                lc.nullable |= rc.nullable;
+                if *op == SetOp::Union {
+                    lc.nullable |= rc.nullable;
+                }
             }
             let lsql = normalize_set_operand(lsql, &left_cols, &lcols);
             let rsql = normalize_set_operand(rsql, &rcols, &lcols);
+            // SQLite evaluates compound operators left-to-right. Keep
+            // right-hand compound expressions intact through translation.
+            let rsql = if matches!(right.as_ref(), SetExpr::SetOp { .. }) {
+                format!("SELECT * FROM ({rsql})")
+            } else {
+                rsql
+            };
             let kw = match (op, *all) {
                 (SetOp::Union, true) => "UNION ALL",
                 (SetOp::Union, false) => "UNION",
-                (SetOp::Intersect, _) => "INTERSECT",
-                (SetOp::Except, _) => "EXCEPT",
+                (SetOp::Intersect, false) => "INTERSECT",
+                (SetOp::Except, false) => "EXCEPT",
+                (_, true) => return Err(SqlError::syntax("Incorrect syntax near 'ALL'.", 1)),
             };
             let mut used = vec![false; lscope.len()];
             let mut name_counts: HashMap<String, usize> = HashMap::new();

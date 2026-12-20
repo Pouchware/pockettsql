@@ -1,6 +1,17 @@
 use super::Scenario;
 
-pub fn scenarios() -> Vec<Scenario> {
+pub fn scenarios(profile: pockettsql_types::SqlServerVersion) -> Vec<Scenario> {
+    // Independent fixture values, never call the implementation under test.
+    // https://learn.microsoft.com/sql/t-sql/functions/serverproperty-transact-sql
+    use pockettsql_types::SqlServerVersion::*;
+    let (major, edition) = match profile {
+        Sql2016 => ("13", "3"),
+        Sql2017 => ("14", "3"),
+        Sql2019 => ("15", "3"),
+        Sql2022 => ("16", "3"),
+        Sql2025 => ("17", "3"),
+        AzureSql => ("12", "5"),
+    };
     vec![
         Scenario {
             name: "tooling_serverproperty_major_edition_collation",
@@ -12,8 +23,8 @@ pub fn scenarios() -> Vec<Scenario> {
                            CAST(SERVERPROPERTY('ComparisonStyle') AS INT),
                            CAST(SERVERPROPERTY('SqlSortOrder') AS INT)",
             expected_rows: vec![vec![
-                "16",
-                "3",
+                major,
+                edition,
                 "SQL_Latin1_General_CP1_CI_AS",
                 "872468488",
                 "196609",

@@ -820,11 +820,20 @@ fn create_index_inner(
             _ => return Err(SqlError::syntax("Invalid index column.", 1)),
         };
         let dir = if o.asc { "ASC" } else { "DESC" };
-        cols.push(format!("{} {dir}", sqlite_ident(&name)));
+        // Existing databases may predate typed column collations. Index
+        // creation must still validate the comparison key of the catalog type.
+        let key = meta.columns.iter().find(|c| c.name.eq_ignore_ascii_case(&name))
+            .ok_or_else(|| SqlError::invalid_column(&name))?;
+        let expr = crate::expr::BoundExpr {
+            sql: sqlite_ident(&name),
+            sql_type: key.sql_type.clone(),
+            nullable: key.nullable,
+        }.with_key_collation();
+        cols.push(format!("{} {dir}", expr.sql));
         col_names.push(name);
     }
 
-    for key in col_names.iter().chain(&stmt.included_columns) {
+    for key in &stmt.included_columns {
         if !meta.columns.iter().any(|c| c.name.eq_ignore_ascii_case(key)) {
             return Err(SqlError::invalid_column(key));
         }

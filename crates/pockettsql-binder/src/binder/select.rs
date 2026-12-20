@@ -365,9 +365,7 @@ fn lower_select(
                     continue;
                 }
             }
-            let coll = if matches!(be.sql_type, SqlType::DateTimeOffset(_)) {
-                " COLLATE DateTimeOffset_UTC"
-            } else if matches!(be.sql_type, SqlType::HierarchyId) {
+            let coll = if matches!(be.sql_type, SqlType::HierarchyId) {
                 " COLLATE TSQL_HIERARCHYID"
             } else if be.sql_type.is_string() && !matches!(o.expr, Expr::Collate { .. }) {
                 " COLLATE SQL_Latin1_General_CP1_CI_AS"
@@ -498,8 +496,12 @@ fn normalize_set_operand(sql: String, source: &[ColumnMeta], output: &[ColumnMet
     }
     let aliases = (0..source.len()).map(|i| format!("__c{i}")).collect::<Vec<_>>();
     let projection = source.iter().zip(output).zip(&aliases).map(|((src, dst), alias)| {
-        let value = crate::expr::branch_sql(alias.clone(), &src.sql_type, &dst.sql_type);
-        format!("{value} AS {}", sqlite_ident(&dst.name))
+        let value = crate::expr::BoundExpr {
+            sql: crate::expr::branch_sql(alias.clone(), &src.sql_type, &dst.sql_type),
+            sql_type: dst.sql_type.clone(),
+            nullable: src.nullable,
+        }.with_key_collation();
+        format!("{} AS {}", value.sql, sqlite_ident(&dst.name))
     }).collect::<Vec<_>>();
     format!("SELECT {} FROM (WITH __pql_operand({}) AS ({sql}) SELECT * FROM __pql_operand)",
         projection.join(", "), aliases.join(", "))
@@ -843,9 +845,7 @@ fn lower_query_spec(
                     obs.push(format!("__gs.{} {dir}", sqlite_ident(hname)));
                 } else {
                     let be = lower_expr(&o.expr, ctx, &full_scope)?;
-                    let coll = if matches!(be.sql_type, SqlType::DateTimeOffset(_)) {
-                        " COLLATE DateTimeOffset_UTC"
-                    } else if be.sql_type.is_string() && !matches!(o.expr, Expr::Collate { .. }) {
+                    let coll = if be.sql_type.is_string() && !matches!(o.expr, Expr::Collate { .. }) {
                         " COLLATE SQL_Latin1_General_CP1_CI_AS"
                     } else {
                         ""

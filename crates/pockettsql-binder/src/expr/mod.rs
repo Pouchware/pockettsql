@@ -38,11 +38,13 @@ impl BoundExpr {
         }
     }
 
-    /// Computed decimals have no column declaration from which SQLite could
-    /// inherit numeric ordering. Attach it where a value becomes a key.
+    /// Computed keys cannot inherit comparison semantics from a declaration.
+    /// Collation preserves the original value, including its time zone offset.
     pub(crate) fn with_key_collation(mut self) -> Self {
         if self.sql_type.is_decimal() {
             self.sql = format!("({}) COLLATE TSQL_DECIMAL", self.sql);
+        } else if matches!(self.sql_type, SqlType::DateTimeOffset(_)) {
+            self.sql = format!("({}) COLLATE DateTimeOffset_UTC", self.sql);
         }
         self
     }

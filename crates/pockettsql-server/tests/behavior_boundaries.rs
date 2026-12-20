@@ -2266,3 +2266,29 @@ fn json_path_contract_modify_preserves_unrelated_tokens_and_duplicate_members() 
     ];
     assert_eq!(rs.rows, [expected.into_iter().map(|s| SqlValue::String(s.into())).collect::<Vec<_>>()]);
 }
+
+#[test]
+fn utc_unique_keys_survive_reopen_and_reject_equivalent_offsets() {
+    let dir = std::env::temp_dir().join(format!("pql_utc_{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    {
+        let engine = Engine::new(Instance::open_dir(&dir).unwrap());
+        let mut s = engine.open_session("master", "sa").unwrap();
+        s.execute_batch(
+            "CREATE TABLE DeviceLog(id INT PRIMARY KEY, device INT, stamp DATETIMEOFFSET(7) NOT NULL);
+             CREATE UNIQUE INDEX clock_key ON DeviceLog(device,stamp DESC);
+             INSERT DeviceLog VALUES(1,5,'2024-01-01T00:00:00+02:00'),(2,5,'2023-12-31T22:00:00.0000001+00:00');"
+        ).unwrap();
+    }
+    {
+        let engine = Engine::new(Instance::open_dir(&dir).unwrap());
+        let mut s = engine.open_session("master", "sa").unwrap();
+        let err = s.execute_batch("INSERT DeviceLog VALUES(3,5,'2023-12-31T22:00:00+00:00')").unwrap_err();
+        assert_eq!(err.number,2601);
+        s.execute_batch("INSERT DeviceLog VALUES(3,6,'2023-12-31T22:00:00+00:00')").unwrap();
+        let out = s.execute_batch("SELECT id FROM DeviceLog WHERE device=5 ORDER BY stamp DESC").unwrap();
+        let ExecOutput::ResultSet(rs) = &out[0] else { panic!("missing rows") };
+        assert_eq!(rs.rows,[vec![SqlValue::Int(2)],vec![SqlValue::Int(1)]]);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

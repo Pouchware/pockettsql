@@ -3,6 +3,12 @@ use super::Scenario;
 pub fn scenarios() -> Vec<Scenario> {
     vec![
         Scenario {
+            name: "collation_turkish_case_mapping",
+            setup: "",
+            query: "SELECT UPPER(N'i' COLLATE Turkish_CI_AS), LOWER(N'I' COLLATE Turkish_CI_AS)",
+            expected_rows: vec![vec!["İ", "ı"]],
+        },
+        Scenario {
             name: "collation_turkish_ci_as_i_dot",
             setup: "",
             query: "SELECT CASE WHEN N'istanbul' COLLATE Turkish_CI_AS = N'İSTANBUL' COLLATE Turkish_CI_AS THEN 1 ELSE 0 END,

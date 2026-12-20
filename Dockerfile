@@ -13,6 +13,7 @@ RUN apt-get update \
     && chown -R pockettsql:pockettsql /data /backups /bulk
 COPY --from=builder /app/target/release/pockettsql-server /usr/local/bin/pockettsql-server
 COPY --from=builder /app/target/release/pockettsql-migrate /usr/local/bin/pockettsql-migrate
+COPY LICENSE-MIT LICENSE-APACHE /usr/share/doc/pockettsql/
 USER pockettsql
 EXPOSE 1433 8080
 HEALTHCHECK --interval=10s --timeout=3s --retries=3 CMD ["pockettsql-server", "--healthcheck", "http://127.0.0.1:8080/healthz"]

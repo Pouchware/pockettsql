@@ -43,14 +43,14 @@ jobs:
         shell: bash
         run: |
           mkdir -p dist
-          cp target/release/pockettsql-server target/release/pockettsql-migrate README.md ARCHITECTURE.md dist/
+          cp target/release/pockettsql-server target/release/pockettsql-migrate README.md ARCHITECTURE.md LICENSE-MIT LICENSE-APACHE dist/
           tar -czf "${{ matrix.archive }}" -C dist .
       - name: Package Windows archive
         if: ${{ matrix.is_windows }}
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item target/release/pockettsql-server.exe, target/release/pockettsql-migrate.exe, README.md, ARCHITECTURE.md -Destination dist/
+          Copy-Item target/release/pockettsql-server.exe, target/release/pockettsql-migrate.exe, README.md, ARCHITECTURE.md, LICENSE-MIT, LICENSE-APACHE -Destination dist/
           Compress-Archive -Path dist\* -DestinationPath "${{ matrix.archive }}" -Force
       - uses: actions/upload-artifact@v4
         with:

@@ -99,4 +99,53 @@ public sealed partial class TypedOracleTests
         }
         Assert.Equal(before,await Report());
     }
+
+    [Theory]
+    [InlineData(971)]
+    [InlineData(2521)]
+    [InlineData(5843)]
+    public async Task MidnightConversions(int seed)
+    {
+        var rng = new Random(seed);
+        DateTime[] dates = [DateTime.MinValue, new(1900,2,28),new(2000,2,29),DateTime.MaxValue.Date,
+            .. Enumerable.Range(0,12).Select(_=>DateTime.MinValue.AddDays(rng.Next(3652059)))];
+        var projections = Enumerable.Range(0,8).Select(scale=>$"CAST(@d AS DATETIME2({scale})) AS dt{scale}");
+        var sql = "SELECT "+string.Join(", ",projections)+
+            ", CASE WHEN @d=@stamp THEN 1 ELSE 0 END AS same_time";
+        async Task<string[]> Check(SqlConnection connection)
+        {
+            await using var cmd = new SqlCommand(sql,connection);
+            var date = cmd.Parameters.Add("@d",System.Data.SqlDbType.Date);
+            var stamp = cmd.Parameters.Add("@stamp",System.Data.SqlDbType.DateTime2);
+            stamp.Scale = 7;
+            var result = new List<string>();
+            foreach (var day in dates)
+            foreach (int ticks in new[] {0,1})
+            {
+                date.Value = day;
+                stamp.Value = day.AddTicks(ticks);
+                await using var reader = await cmd.ExecuteReaderAsync();
+                var columns = reader.GetColumnSchema();
+                Assert.True(await reader.ReadAsync());
+                for (int scale=0;scale<=7;scale++)
+                {
+                    Assert.Equal("datetime2",columns[scale].DataTypeName);
+                    Assert.Equal(scale,columns[scale].NumericScale);
+                    Assert.Equal(day,reader.GetDateTime(scale));
+                }
+                Assert.Equal(1-ticks,reader.GetInt32(8));
+                result.Add(JsonSerializer.Serialize(Enumerable.Range(0,9).Select(i=>Cell(reader,i))));
+                Assert.False(await reader.ReadAsync());
+            }
+            return result.ToArray();
+        }
+        await using var local = new SqlConnection(fx.ConnectionString(encrypt:false,pooling:false));
+        await local.OpenAsync();
+        var actual = await Check(local);
+        if (ReferenceConnection() is not string cs) return;
+        await using var reference = new SqlConnection(cs);
+        await reference.OpenAsync();
+        await VerifyReference(reference);
+        Assert.Equal(await Check(reference),actual);
+    }
 }

@@ -24,9 +24,7 @@ public sealed class PocketTSQLServerFixture : IAsyncLifetime
 
         Port = GetFreeTcpPort();
         var repoRoot = FindRepoRoot();
-        var exeName = OperatingSystem.IsWindows() ? "pockettsql-server.exe" : "pockettsql-server";
-        var target = Environment.GetEnvironmentVariable("CARGO_TARGET_DIR") ?? "target";
-        var binPath = Path.Combine(repoRoot, target, "debug", exeName);
+        var binPath = ServerPath(repoRoot);
         var profile = Environment.GetEnvironmentVariable("MSSQL_ORACLE_VERSION");
         var profileArg = profile switch {
             null or "" => "",
@@ -99,6 +97,13 @@ public sealed class PocketTSQLServerFixture : IAsyncLifetime
         using var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
         return ((IPEndPoint)listener.LocalEndpoint).Port;
+    }
+
+    internal static string ServerPath(string repoRoot)
+    {
+        var target = Environment.GetEnvironmentVariable("CARGO_TARGET_DIR") ?? "target";
+        var exeName = OperatingSystem.IsWindows() ? "pockettsql-server.exe" : "pockettsql-server";
+        return Path.Combine(repoRoot, target, "debug", exeName);
     }
 
     internal static string FindRepoRoot()

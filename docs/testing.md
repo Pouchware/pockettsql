@@ -91,9 +91,9 @@ on a table without triggers. Verify multi-row failures, custom increments,
 and concurrent allocation during rollback against your SQL Server target.
 The disconnect test drops an engine session. It does not simulate a process crash.
 
-## Typed driver comparison and shift reports
+## Typed driver comparisons, shift reports and reconciliation
 
-The SQL files under `crates/pockettsql-server/tests/corpus/workloads/`
+The OEE files under `crates/pockettsql-server/tests/corpus/workloads/`
 clip machine stops to half-open shift boundaries. The report compares each
 stop to the maximum prior end, so nested intervals do not double-count
 lost production. A shift with no units has NULL quality. The OEE column
@@ -108,6 +108,15 @@ cargo build --locked --bin pockettsql-server
 The Rust campaign runs three independent seeds and checks occupancy against
 a per-second bitmap. Its failure output includes the seed, trial, pass and
 reduced interval set. This test uses local PocketTSQL only.
+
+The typed ledger workload rolls back a posting pair to an explicit savepoint
+after an inner COMMIT. It checks transaction state, account balances and
+the net total. The decimal campaign runs seeds 6781, 9067 and 12347 across
+12 datasets each. Each dataset is ordered by alias, ordinal and expression.
+The local model checks ordered rows, duplicate tie breaks, extrema and rank.
+With a reference, it also compares typed cells and metadata. A mismatch
+prints the seed, trial, query shape and row-reduced SQL. Execution errors
+are not yet reduced.
 
 For a live SqlClient comparison, set `MSSQL_ORACLE_TYPED_ADDR` to a disposable
 SQL Server endpoint such as `127.0.0.1,11434`, supply `MSSQL_ORACLE_PASSWORD`

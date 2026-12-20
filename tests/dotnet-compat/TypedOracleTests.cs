@@ -101,15 +101,7 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
         var db = "TypedOracle_" + Guid.NewGuid().ToString("N");
         await using var master = new SqlConnection(connection);
         await master.OpenAsync();
-        if (reference)
-        {
-            await using var version = new SqlCommand("SELECT CAST(SERVERPROPERTY('ProductMajorVersion') AS INT)", master);
-            var expected = Environment.GetEnvironmentVariable("MSSQL_ORACLE_VERSION") switch
-            {
-                "2022" => 16, "2025" => 17, _ => throw new InvalidOperationException("Set MSSQL_ORACLE_VERSION")
-            };
-            Assert.Equal(expected, (int)(await version.ExecuteScalarAsync())!);
-        }
+        if (reference) await VerifyReference(master);
         await Execute(master, $"CREATE DATABASE [{db}]");
         try
         {
@@ -122,6 +114,17 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
         {
             await Execute(master, $"DROP DATABASE [{db}]");
         }
+    }
+
+    private static async Task VerifyReference(SqlConnection conn)
+    {
+        await using var version = new SqlCommand("SELECT CAST(SERVERPROPERTY('ProductMajorVersion') AS INT)", conn);
+        int expected = Environment.GetEnvironmentVariable("MSSQL_ORACLE_VERSION") switch
+        {
+            "2016" => 13, "2017" => 14, "2019" => 15, "2022" => 16, "2025" => 17,
+            _ => throw new InvalidOperationException("Specify the SQL Server reference release. Azure requires a separate database fixture.")
+        };
+        Assert.Equal(expected, (int)(await version.ExecuteScalarAsync())!);
     }
 
     private string? ReferenceConnection()

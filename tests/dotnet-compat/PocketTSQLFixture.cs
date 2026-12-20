@@ -28,7 +28,7 @@ public sealed class PocketTSQLServerFixture : IAsyncLifetime
         var profile = Environment.GetEnvironmentVariable("MSSQL_ORACLE_VERSION");
         var profileArg = profile switch {
             null or "" => "",
-            "2022" or "2025" => $" --sql-version {profile}",
+            "2016" or "2017" or "2019" or "2022" or "2025" or "azure" => $" --sql-version {profile}",
             _ => throw new ArgumentException("Unknown oracle profile.")
         };
         if (!File.Exists(binPath))

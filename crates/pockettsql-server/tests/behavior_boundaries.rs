@@ -197,3 +197,21 @@ fn aggregate_overflow_reports_8115() {
         assert_eq!(s.execute_batch(&sql).unwrap_err().number, 8115, "{sql}");
     }
 }
+
+#[test]
+fn integer_results_never_wrap_before_an_outer_expression() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    for (expr, code) in [
+        ("CAST(200 AS TINYINT) + CAST(200 AS TINYINT)", 220),
+        ("CAST(1 AS TINYINT) - CAST(2 AS TINYINT)", 220),
+        ("CAST(30000 AS SMALLINT) * CAST(2 AS SMALLINT)", 220),
+        ("-CAST(-32768 AS SMALLINT)", 220),
+        ("ABS(CAST(-2147483648 AS INT))", 8115),
+        ("POWER(2,31)", 8115),
+        ("ROUND(748.58,-3)", 8115),
+    ] {
+        let sql = format!("SELECT CAST(({expr}) AS BIGINT)");
+        assert_eq!(s.execute_batch(&sql).unwrap_err().number, code, "{sql}");
+    }
+}

@@ -3,6 +3,12 @@ use super::Scenario;
 pub fn scenarios() -> Vec<Scenario> {
     vec![
         Scenario {
+            name: "numeric_small_integer_promotions",
+            setup: "",
+            query: "SELECT ABS(CAST(-32768 AS SMALLINT)), ROUND(CAST(255 AS TINYINT),-1), ROUND(CAST(32767 AS SMALLINT),-1), -CAST(255 AS TINYINT), ~CAST(1 AS TINYINT), POWER(2,-1), DATALENGTH(-CAST(1 AS TINYINT)), DATALENGTH(CEILING(CAST(1 AS TINYINT))), DATALENGTH(FLOOR(CAST(1 AS SMALLINT)))",
+            expected_rows: vec![vec!["32768","260","32770","-255","254","0","2","4","4"]],
+        },
+        Scenario {
             name: "numeric_comparison_precedence",
             setup: "",
             query: "SELECT NULLIF(1,'1'), NULLIF('01',1), NULLIF('02',1), NULLIF('a' COLLATE SQL_Latin1_General_CP1_CI_AS,'A'), NULLIF('a','a '), NULLIF('1','01'); SELECT CASE WHEN 1 IN ('1','2') THEN 1 ELSE 0 END, CASE WHEN '02' IN (1,2) THEN 1 ELSE 0 END, CASE WHEN 2 BETWEEN '1' AND '3' THEN 1 ELSE 0 END, CASE '01' WHEN 1 THEN 1 ELSE 0 END",

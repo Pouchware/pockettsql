@@ -2196,16 +2196,18 @@ fn wave22_p0_critical_fixes() {
          CREATE TRIGGER dbo.trg_p0_audit ON dbo.p0_main AFTER INSERT AS
          BEGIN
              INSERT INTO dbo.p0_audit (ref_id) SELECT id FROM inserted;
-         END;
-         INSERT INTO dbo.p0_main (v) VALUES (42);",
+         END;",
     )
     .unwrap();
     let rs_id = first_rs(
-        sess.execute_batch("SELECT SCOPE_IDENTITY(), @@IDENTITY;")
+        sess.execute_batch("INSERT INTO dbo.p0_main (v) VALUES (42); SELECT SCOPE_IDENTITY(), @@IDENTITY;")
             .unwrap(),
     );
     assert_eq!(rs_id.rows[0][0].as_i64().unwrap(), Some(1));
     assert_eq!(rs_id.rows[0][1].as_i64().unwrap(), Some(100));
+    let next_batch = first_rs(sess.execute_batch("SELECT SCOPE_IDENTITY(), @@IDENTITY;").unwrap());
+    assert_eq!(next_batch.rows[0][0], SqlValue::Null);
+    assert_eq!(next_batch.rows[0][1].as_i64().unwrap(), Some(100));
 
     // 2. INSERT ... OUTPUT without INTO on table with AFTER trigger -> Msg 334
     let err_out = sess

@@ -17,30 +17,14 @@ public sealed class RaftHaTests
         return ((IPEndPoint)l.LocalEndpoint).Port;
     }
 
-    private static string FindRepoRoot()
-    {
-        var dir = new DirectoryInfo(AppContext.BaseDirectory);
-        while (dir is not null)
-        {
-            if (File.Exists(Path.Combine(dir.FullName, "Cargo.toml")) &&
-                Directory.Exists(Path.Combine(dir.FullName, "crates")))
-            {
-                return dir.FullName;
-            }
-            dir = dir.Parent;
-        }
-        return Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
-    }
-
     private static string ConnStr(int port, string db = "master")
         => $"Server=127.0.0.1,{port};Database={db};User Id=sa;Password=HaTest!2026;Encrypt=false;TrustServerCertificate=True;Pooling=false;Connect Timeout=10;";
 
     [Fact]
     public async Task ThreeNode_Raft_Cluster_Replicates_SqlClient_And_Dapper_Rpc_Writes_And_Fails_Over()
     {
-        var repoRoot = FindRepoRoot();
-        var exeName = OperatingSystem.IsWindows() ? "pockettsql-server.exe" : "pockettsql-server";
-        var binPath = Path.Combine(repoRoot, "target", "debug", exeName);
+        var repoRoot = PocketTSQLServerFixture.FindRepoRoot();
+        var binPath = PocketTSQLServerFixture.ServerPath(repoRoot);
         if (!File.Exists(binPath))
         {
             throw new InvalidOperationException($"pockettsql-server binary missing at {binPath}");

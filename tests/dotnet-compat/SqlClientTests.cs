@@ -467,14 +467,8 @@ public sealed class SqlClientTests(PocketTSQLServerFixture fx)
             port = ((IPEndPoint)l.LocalEndpoint).Port;
         }
 
-        var dir = new DirectoryInfo(AppContext.BaseDirectory);
-        while (dir is not null && !(File.Exists(Path.Combine(dir.FullName, "Cargo.toml")) && Directory.Exists(Path.Combine(dir.FullName, "crates"))))
-        {
-            dir = dir.Parent;
-        }
-        var repoRoot = dir?.FullName ?? Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
-        var exeName = OperatingSystem.IsWindows() ? "pockettsql-server.exe" : "pockettsql-server";
-        var binPath = Path.Combine(repoRoot, "target", "debug", exeName);
+        var repoRoot = PocketTSQLServerFixture.FindRepoRoot();
+        var binPath = PocketTSQLServerFixture.ServerPath(repoRoot);
 
         var srvOut = new System.Text.StringBuilder();
         var srvErr = new System.Text.StringBuilder();

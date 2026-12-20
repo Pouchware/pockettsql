@@ -270,3 +270,28 @@ and recovery across filegroups still require verification.
 At ef81ec8, locked workspace tests ran serially with 239 passed, zero failed,
 zero ignored. Workspace Clippy passed with all targets and warnings denied.
 The SQL Server comparison harness ran locally without reference credentials.
+
+### Foreign key binding and migration dependencies
+
+Persist the eligible referenced index ID at constraint creation. Match key
+ordinals without INCLUDE columns. Use this binding for catalog reads, driver
+metadata and destructive DDL checks. A legacy binding without a unique
+answer stays unresolved and conservatively blocks unique index removal.
+Legacy incorrect column IDs still need reconciliation. Compare selection
+among duplicate eligible keys, reversed columns, disabled indexes, driver
+nullability and non-primary key names with live SQL Server. Rejecting
+DISABLE on referenced keys is a limitation.
+
+Preflight live source models and distinct destination paths before opening
+targets. Install parent constraints before dependent constraints because
+rebuilding an already referenced table could affect its children. Cycles
+including self references remain unsupported by this migration strategy.
+Live disabled or untrusted definitions are rejected where checked. Audit
+BACPAC flags separately. Sources must remain stable between inspection and
+copy. Destination replacement is not atomic across databases.
+
+Local checks include a three-table reverse dependency chain after reopen,
+failed writes with error 547, duplicate targets and disabled source checks.
+The SqlClient capture includes key_metadata.sql for composite keys, cascade
+and nullable survivors. All 16 local TypedOracleTests passed at 71fc031.
+Live SQL Server 2022 and 2025 comparisons remain pending.

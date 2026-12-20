@@ -8,7 +8,12 @@ import (
 )
 
 func TestRollbackWatermark(t *testing.T) {
-	db, stop := startTestServer(t)
+	t.Run("memory", func(t *testing.T) { checkRollbackWatermark(t, "--memory") })
+	t.Run("directory", func(t *testing.T) { checkRollbackWatermark(t, "--data-dir", t.TempDir()) })
+}
+
+func checkRollbackWatermark(t *testing.T, storage ...string) {
+	db, stop := startServerWithStorage(t, storage...)
 	defer stop()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()

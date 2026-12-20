@@ -27,6 +27,10 @@ func getFreePort(t testing.TB) int {
 }
 
 func startTestServer(t testing.TB) (*sql.DB, func()) {
+	return startServerWithStorage(t, "--memory")
+}
+
+func startServerWithStorage(t testing.TB, storage ...string) (*sql.DB, func()) {
 	t.Helper()
 	repoRoot, err := filepath.Abs("../..")
 	if err != nil {
@@ -45,7 +49,8 @@ func startTestServer(t testing.TB) (*sql.DB, func()) {
 	}
 	binPath := filepath.Join(target, "debug", binName)
 	port := getFreePort(t)
-	cmd := exec.Command(binPath, "--host", "127.0.0.1", "--port", fmt.Sprintf("%d", port), "--memory")
+	args := []string{"--host", "127.0.0.1", "--port", fmt.Sprintf("%d", port)}
+	cmd := exec.Command(binPath, append(args, storage...)...)
 	cmd.Dir = repoRoot
 	cmd.Env = append(os.Environ(), "MSSQL_SA_PASSWORD=TestPass123!")
 	if err := cmd.Start(); err != nil {

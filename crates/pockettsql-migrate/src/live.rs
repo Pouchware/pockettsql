@@ -878,14 +878,21 @@ async fn verify_live_table(
             let tgt_outs = sess.execute_batch(&format!(
                 "SELECT {proj} FROM {tname} ORDER BY {order_by};"
             ))?;
-            if let Some(tgt_rs) = first_rs(&tgt_outs) {
+            let tgt_rs = first_rs(&tgt_outs)
+                .ok_or_else(|| SqlError::internal("Missing verification result set."))?;
+            if src_rs.rows.len() != expected_source_rows || tgt_rs.rows.len() != target_rows {
+                sample_mismatch = Some(format!(
+                    "verification row count changed: source={}, target={}",
+                    src_rs.rows.len(), tgt_rs.rows.len()
+                ));
+            } else {
                 for (ri, (sr, tr)) in src_rs.rows.iter().zip(tgt_rs.rows.iter()).enumerate() {
-                    if sr.len() != tr.len() {
+                    if sr.len() != loadable.len() || tr.len() != loadable.len() {
                         sample_mismatch = Some(format!("column count mismatch at row {ri}"));
                         break;
                     }
                     for (ci, (sv, tv)) in sr.iter().zip(tr.iter()).enumerate() {
-                        if !values_equivalent(sv, tv) {
+                        if !values_equivalent(&loadable[ci].type_name, sv, tv) {
                             sample_mismatch = Some(format!(
                                 "value mismatch at row {ri} col '{}': source={} target={}",
                                 loadable[ci].name,
@@ -928,11 +935,12 @@ fn parse_naive_time_str(s: &str) -> Option<chrono::NaiveTime> {
         .or_else(|| parse_naive_dt_str(t).map(|dt| dt.time()))
 }
 
-fn time_within_1ms(t1: chrono::NaiveTime, t2: chrono::NaiveTime) -> bool {
-    let epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
-    let d1 = epoch.and_time(t1).and_utc().timestamp_micros();
-    let d2 = epoch.and_time(t2).and_utc().timestamp_micros();
-    (d1 - d2).abs() <= 1000
+fn clock_value(v: &SqlValue) -> Option<chrono::NaiveTime> {
+    match v {
+        SqlValue::DateTime2(dt) => Some(dt.time()),
+        SqlValue::String(text) => parse_naive_time_str(text),
+        _ => None,
+    }
 }
 
 fn trim_decimal_str(s: &str) -> String {
@@ -949,25 +957,20 @@ fn trim_decimal_str(s: &str) -> String {
     }
 }
 
-fn values_equivalent(a: &SqlValue, b: &SqlValue) -> bool {
-    let epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
+fn values_equivalent(sql_type: &str, a: &SqlValue, b: &SqlValue) -> bool {
+    if a.is_null() || b.is_null() {
+        return a.is_null() && b.is_null();
+    }
+    // TIME has no date. A date carrier used by a driver must not affect
+    // equality, and must never erase a date from a DATETIME2 comparison.
+    if sql_type.eq_ignore_ascii_case("time") {
+        return clock_value(a).zip(clock_value(b)).is_some_and(|(x,y)| x == y);
+    }
     match (a, b) {
-        (SqlValue::Null, SqlValue::Null) => true,
-        (SqlValue::Float(x), SqlValue::Float(y)) => (x - y).abs() <= 1e-6 * x.abs().max(1.0),
-        (SqlValue::Real(x), SqlValue::Real(y)) => (x - y).abs() <= 1e-4 * x.abs().max(1.0),
-        (SqlValue::DateTime2(x), SqlValue::DateTime2(y)) => {
-            (x.and_utc().timestamp_micros() - y.and_utc().timestamp_micros()).abs() <= 1000
-        }
+        (SqlValue::Float(x), SqlValue::Float(y)) => x.to_bits() == y.to_bits(),
+        (SqlValue::Real(x), SqlValue::Real(y)) => x.to_bits() == y.to_bits(),
         (SqlValue::DateTime2(dt), SqlValue::String(s))
-        | (SqlValue::String(s), SqlValue::DateTime2(dt)) => {
-            if let Some(other) = parse_naive_dt_str(s) {
-                (dt.and_utc().timestamp_micros() - other.and_utc().timestamp_micros()).abs() <= 1000
-            } else if dt.date() == epoch {
-                parse_naive_time_str(s).is_some_and(|t| time_within_1ms(dt.time(), t))
-            } else {
-                false
-            }
-        }
+        | (SqlValue::String(s), SqlValue::DateTime2(dt)) => parse_naive_dt_str(s) == Some(*dt),
         (
             SqlValue::DateTimeOffset {
                 dt: d1,
@@ -978,7 +981,7 @@ fn values_equivalent(a: &SqlValue, b: &SqlValue) -> bool {
                 offset_minutes: o2,
             },
         ) => {
-            o1 == o2 && (d1.and_utc().timestamp_micros() - d2.and_utc().timestamp_micros()).abs() <= 1000
+            o1 == o2 && d1 == d2
         }
         (SqlValue::DateTimeOffset { dt, offset_minutes }, SqlValue::String(s))
         | (SqlValue::String(s), SqlValue::DateTimeOffset { dt, offset_minutes }) => {
@@ -989,7 +992,7 @@ fn values_equivalent(a: &SqlValue, b: &SqlValue) -> bool {
                 .or_else(|_| chrono::DateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S %z"));
             parsed.is_ok_and(|dto| {
                 (*offset_minutes as i32) == dto.offset().local_minus_utc() / 60
-                    && (dt.and_utc().timestamp_micros() - dto.naive_local().and_utc().timestamp_micros()).abs() <= 1000
+                    && *dt == dto.naive_local()
             })
         }
         (SqlValue::Date(d), SqlValue::String(s))
@@ -1000,18 +1003,23 @@ fn values_equivalent(a: &SqlValue, b: &SqlValue) -> bool {
         | (SqlValue::String(s), SqlValue::Decimal(d)) => {
             trim_decimal_str(&d.to_string()) == trim_decimal_str(s)
         }
-        (SqlValue::String(s1), SqlValue::String(s2)) => {
-            if s1 == s2 || s1.trim_end() == s2.trim_end() {
-                return true;
-            }
-            if let (Some(d1), Some(d2)) = (parse_naive_dt_str(s1), parse_naive_dt_str(s2)) {
-                return (d1.and_utc().timestamp_micros() - d2.and_utc().timestamp_micros()).abs() <= 1000;
-            }
-            if let (Some(t1), Some(t2)) = (parse_naive_time_str(s1), parse_naive_time_str(s2)) {
-                return time_within_1ms(t1, t2);
-            }
-            false
-        }
-        _ => a == b || a.to_display_string() == b.to_display_string(),
+        _ => a == b,
+    }
+}
+
+#[cfg(test)]
+mod verification_tests {
+    use super::*;
+
+    #[test]
+    fn time_carriers_do_not_mask_date_precision_text_or_null_differences() {
+        let dt = chrono::NaiveDate::from_ymd_opt(1900,1,1).unwrap().and_hms_nano_opt(1,2,3,100).unwrap();
+        let v = SqlValue::DateTime2(dt);
+        let t = SqlValue::String("01:02:03.0000001".into());
+        assert!(values_equivalent("time", &v, &t));
+        assert!(!values_equivalent("datetime2", &v, &t));
+        assert!(!values_equivalent("time", &v, &SqlValue::String("01:02:03".into())));
+        assert!(!values_equivalent("varchar", &t, &SqlValue::String("01:02:03.0000001 ".into())));
+        assert!(!values_equivalent("varchar", &SqlValue::Null, &SqlValue::String("NULL".into())));
     }
 }

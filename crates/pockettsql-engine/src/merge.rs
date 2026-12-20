@@ -46,6 +46,26 @@ pub fn execute_merge(
     execute_merge_inner(sess, m, tgt_meta, &tgt_alias, &src_alias, &src_cols, &src_rows, outputs)
 }
 
+struct TransitionRows {
+    event: TriggerEvent,
+    inserted: Vec<Vec<SqlValue>>,
+    deleted: Vec<Vec<SqlValue>>,
+}
+
+impl TransitionRows {
+    fn columns(&self, m: &MergeStmt, target: &TableMeta) -> Vec<String> {
+        match self.event {
+            TriggerEvent::Insert => target.columns.iter().map(|c| c.name.clone()).collect(),
+            TriggerEvent::Delete => Vec::new(),
+            TriggerEvent::Update => m.when_clauses.iter().filter_map(|clause| match clause {
+                MergeWhen::Matched { action: MergeMatchedAction::Update(sets), .. }
+                | MergeWhen::NotMatchedBySource { action: MergeMatchedAction::Update(sets), .. } => Some(sets),
+                _ => None,
+            }).flatten().map(|(name, _)| name.clone()).collect(),
+        }
+    }
+}
+
 enum PendingMerge<'a> {
     Existing {
         rowid: i64,
@@ -72,6 +92,9 @@ fn execute_merge_inner(
     src_rows: &[Vec<SqlValue>],
     outputs: &mut Vec<ExecOutput>,
 ) -> Result<(), SqlError> {
+    let direct_output = m.output.as_ref().is_some_and(|o| o.into_table.is_none());
+    let mut transitions: Vec<_> = sess.merge_trigger_events(tgt_meta, action_events(m), direct_output)?
+        .into_iter().map(|event| TransitionRows { event, inserted: Vec::new(), deleted: Vec::new() }).collect();
     let key = tgt_meta.storage_rowid()?;
     let mut matched_rowids: HashSet<i64> = HashSet::new();
     let mut out_rows: Vec<Vec<SqlValue>> = Vec::new();
@@ -245,12 +268,12 @@ fn execute_merge_inner(
     let affected = i32::try_from(pending.len()).map_err(|_| SqlError::arithmetic_overflow("MERGE row count exceeds INT."))?;
     let pending_count = pending.len() as u64;
     for change in pending {
-        let (verb, old, new, source) = match change {
+        let (event, old, new, source) = match change {
             PendingMerge::Existing { rowid, old, action, source } => match action {
                 MergeMatchedAction::Update(sets) => {
                     let new = apply_merge_update(sess, tgt_meta, tgt_alias, rowid, &old,
                         src_alias, src_cols, source, sets)?;
-                    ("UPDATE", Some(old), Some(new), source)
+                    (TriggerEvent::Update, Some(old), Some(new), source)
                 }
                 MergeMatchedAction::Delete => {
                     let changed = sess.conn().execute(
@@ -260,17 +283,26 @@ fn execute_merge_inner(
                     if changed != 1 {
                         return Err(SqlError::internal("MERGE delete target changed during execution."));
                     }
-                    ("DELETE", Some(old), None, source)
+                    (TriggerEvent::Delete, Some(old), None, source)
                 }
             },
             PendingMerge::Insert { columns, values, source } => {
                 let (_, new) = apply_merge_insert(sess, tgt_meta, src_alias, src_cols, source, columns, values)?;
-                ("INSERT", None, Some(new), source)
+                (TriggerEvent::Insert, None, Some(new), source)
             }
         };
         if let Some(out) = &m.output {
+            let verb = match event {
+                TriggerEvent::Insert => "INSERT",
+                TriggerEvent::Update => "UPDATE",
+                TriggerEvent::Delete => "DELETE",
+            };
             out_rows.push(build_merge_output_row(out, verb, tgt_meta, old.as_deref(), new.as_deref(),
                 src_alias, src_cols, source)?);
+        }
+        if let Some(rows) = transitions.iter_mut().find(|t| t.event == event) {
+            rows.deleted.extend(old);
+            rows.inserted.extend(new);
         }
     }
     sess.set_rowcount(affected);
@@ -290,6 +322,14 @@ fn execute_merge_inner(
             }));
         }
     }
+    // Even an action with no rows has an AFTER event. Its transition
+    // tables are empty, but @@ROWCOUNT reflects the entire statement.
+    for rows in transitions {
+        sess.set_rowcount(affected);
+        sess.fire_triggers_for_event_with_cols(tgt_meta, rows.event, &rows.inserted,
+            &rows.deleted, &rows.columns(m, tgt_meta), outputs)?;
+    }
+    sess.set_rowcount(affected);
     outputs.push(ExecOutput::RowCount {
         count: pending_count,
         is_select: false,

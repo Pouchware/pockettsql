@@ -58,6 +58,34 @@ pub fn sql_value_to_sqlite_param(val: &SqlValue) -> SqliteValue {
     }
 }
 
+/// Numeric storage boundary shared by buffered rows, compiled reads and
+/// parallel results. SQLite storage class alone does not establish SQL width.
+#[inline]
+pub fn decode_numeric(val: rusqlite::types::ValueRef<'_>, ty: &SqlType) -> Result<SqlValue, SqlError> {
+    use rusqlite::types::ValueRef;
+    let value = match val {
+        ValueRef::Null => return Ok(SqlValue::Null),
+        ValueRef::Integer(i) if ty.is_integer() || *ty == SqlType::Null =>
+            return ty.checked_integer(i),
+        ValueRef::Integer(i) => SqlValue::BigInt(i),
+        ValueRef::Real(f) => SqlValue::Float(f),
+        ValueRef::Text(bytes) => {
+            let s = std::str::from_utf8(bytes)
+                .map_err(|_| SqlError::conversion_failed("invalid UTF-8", ty.sql_server_name()))?;
+            if ty.is_decimal() {
+                let d = match ty {
+                    SqlType::Decimal { .. } => SqlDecimal::parse(s)?,
+                    _ => SqlDecimal::parse_money(s, *ty == SqlType::SmallMoney)?,
+                };
+                return ty.checked_decimal(d).map(SqlValue::Decimal);
+            }
+            SqlValue::String(s.into())
+        }
+        ValueRef::Blob(_) => return Err(SqlError::conversion_failed("binary storage", ty.sql_server_name())),
+    };
+    value.coerce_numeric(ty)
+}
+
 pub fn sqlite_value_to_sql_value(
     val: rusqlite::types::ValueRef<'_>,
     expected: &SqlType,
@@ -68,106 +96,9 @@ pub fn sqlite_value_to_sql_value(
     }
 
     match expected {
-        SqlType::Bit => match val {
-            ValueRef::Integer(i) => Ok(SqlValue::Bit(i != 0)),
-            ValueRef::Real(f) => Ok(SqlValue::Bit(f != 0.0)),
-            ValueRef::Text(t) => {
-                let s = std::str::from_utf8(t).unwrap_or("");
-                Ok(SqlValue::Bit(
-                    s == "1" || s.eq_ignore_ascii_case("true"),
-                ))
-            }
-            _ => Ok(SqlValue::Bit(false)),
-        },
-        SqlType::TinyInt => match val {
-            ValueRef::Integer(i) => u8::try_from(i).map(SqlValue::TinyInt)
-                .map_err(|_| SqlError::arithmetic_overflow("Arithmetic overflow converting to tinyint.")),
-            ValueRef::Real(f) if (u8::MIN as f64..=u8::MAX as f64).contains(&f.trunc()) =>
-                Ok(SqlValue::TinyInt(f as u8)),
-            ValueRef::Real(_) => Err(SqlError::arithmetic_overflow("Arithmetic overflow converting to tinyint.")),
-            ValueRef::Text(t) => {
-                let s = std::str::from_utf8(t).unwrap_or("0").trim();
-                Ok(SqlValue::TinyInt(s.parse().unwrap_or(0)))
-            }
-            _ => Ok(SqlValue::TinyInt(0)),
-        },
-        SqlType::SmallInt => match val {
-            ValueRef::Integer(i) => i16::try_from(i).map(SqlValue::SmallInt)
-                .map_err(|_| SqlError::arithmetic_overflow("Arithmetic overflow converting to smallint.")),
-            ValueRef::Real(f) if (i16::MIN as f64..=i16::MAX as f64).contains(&f.trunc()) =>
-                Ok(SqlValue::SmallInt(f as i16)),
-            ValueRef::Real(_) => Err(SqlError::arithmetic_overflow("Arithmetic overflow converting to smallint.")),
-            ValueRef::Text(t) => {
-                let s = std::str::from_utf8(t).unwrap_or("0").trim();
-                Ok(SqlValue::SmallInt(s.parse().unwrap_or(0)))
-            }
-            _ => Ok(SqlValue::SmallInt(0)),
-        },
-        SqlType::Int if matches!(val, ValueRef::Integer(i) if i32::try_from(i).is_err())
-            || matches!(val, ValueRef::Real(f) if !(i32::MIN as f64..=i32::MAX as f64).contains(&f.trunc())) =>
-        {
-            Err(SqlError::arithmetic_overflow("Arithmetic overflow error converting expression to data type int."))
-        }
-        SqlType::Int | SqlType::Null => match val {
-            ValueRef::Integer(i) => Ok(SqlValue::Int(i as i32)),
-            ValueRef::Real(f) => Ok(SqlValue::Int(f as i32)),
-            ValueRef::Text(t) => {
-                let s = std::str::from_utf8(t).unwrap_or("0").trim();
-                Ok(SqlValue::Int(s.parse().unwrap_or(0)))
-            }
-            _ => Ok(SqlValue::Int(0)),
-        },
-        SqlType::BigInt => match val {
-            ValueRef::Integer(i) => Ok(SqlValue::BigInt(i)),
-            ValueRef::Real(f) => Ok(SqlValue::BigInt(f as i64)),
-            ValueRef::Text(t) => {
-                let s = std::str::from_utf8(t).unwrap_or("0").trim();
-                Ok(SqlValue::BigInt(s.parse().unwrap_or(0)))
-            }
-            _ => Ok(SqlValue::BigInt(0)),
-        },
-        SqlType::Real => match val {
-            ValueRef::Real(f) => Ok(SqlValue::Real(f as f32)),
-            ValueRef::Integer(i) => Ok(SqlValue::Real(i as f32)),
-            ValueRef::Text(t) => {
-                let s = std::str::from_utf8(t).unwrap_or("0").trim();
-                Ok(SqlValue::Real(s.parse().unwrap_or(0.0)))
-            }
-            _ => Ok(SqlValue::Real(0.0)),
-        },
-        SqlType::Float => match val {
-            ValueRef::Real(f) => Ok(SqlValue::Float(f)),
-            ValueRef::Integer(i) => Ok(SqlValue::Float(i as f64)),
-            ValueRef::Text(t) => {
-                let s = std::str::from_utf8(t).unwrap_or("0").trim();
-                Ok(SqlValue::Float(s.parse().unwrap_or(0.0)))
-            }
-            _ => Ok(SqlValue::Float(0.0)),
-        },
-        SqlType::Decimal { scale, .. } => {
-            let dec = match val {
-                ValueRef::Text(t) => {
-                    let s = std::str::from_utf8(t).unwrap_or("0");
-                    SqlDecimal::parse(s)?
-                }
-                ValueRef::Integer(i) => SqlDecimal::from_i64(i),
-                ValueRef::Real(f) => SqlDecimal::parse(&f.to_string())?,
-                _ => SqlDecimal::zero(*scale),
-            };
-            Ok(SqlValue::Decimal(dec.rescale(*scale)?))
-        }
-        SqlType::Money | SqlType::SmallMoney => {
-            let is_sm = matches!(expected, SqlType::SmallMoney);
-            let dec = match val {
-                ValueRef::Text(t) => {
-                    SqlDecimal::parse_money(std::str::from_utf8(t).unwrap_or("0"), is_sm)?
-                }
-                ValueRef::Integer(i) => SqlDecimal::from_i64(i),
-                ValueRef::Real(f) => SqlDecimal::parse(&f.to_string())?,
-                _ => SqlDecimal::zero(4),
-            };
-            Ok(SqlValue::Decimal(dec.rescale(4)?))
-        }
+        SqlType::Bit | SqlType::TinyInt | SqlType::SmallInt | SqlType::Int | SqlType::BigInt
+        | SqlType::Null | SqlType::Float | SqlType::Real | SqlType::Decimal { .. }
+        | SqlType::Money | SqlType::SmallMoney => decode_numeric(val, expected),
         SqlType::UniqueIdentifier => match val {
             ValueRef::Blob(b) if b.len() == 16 => {
                 let arr: [u8; 16] = b.try_into().unwrap();

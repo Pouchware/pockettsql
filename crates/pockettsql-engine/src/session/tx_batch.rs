@@ -1321,7 +1321,9 @@ impl Session {
     }
 
     pub(super) fn can_stage_tx_write(&self, bound: &pockettsql_binder::BoundWrite) -> Option<(i64, String)> {
-        if self.trancount <= 0
+        // Counting matching rows cannot validate runtime assignments.
+        if !bound.assignments_fit || bound.has_volatile_sysvar
+            || self.trancount <= 0
             || self.tx_sqlite_active
             || self.trigger_depth > 0
             || !bound.output_columns.is_empty()
@@ -1347,6 +1349,16 @@ impl Session {
             return None;
         }
         if !find_triggers_for_table(&self.conn, oid).ok()?.is_empty() {
+            return None;
+        }
+        // Constraints can fail even when every literal fits its column.
+        let constrained: bool = self.conn.query_row(
+            "SELECT instr(upper(sql), 'CHECK') > 0 OR EXISTS (
+                SELECT 1 FROM pragma_index_list(?1) WHERE [unique] AND origin <> 'pk'
+             ) FROM sqlite_master WHERE type='table' AND name=?1",
+            params![&phys], |row| row.get(0)
+        ).ok()?;
+        if constrained {
             return None;
         }
         let has_sqlite_trig: bool = self

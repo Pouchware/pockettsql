@@ -254,3 +254,21 @@ fn unicode_column_capacity_counts_utf16_units() {
     let out = s.execute_batch("SELECT v,f FROM Widths").unwrap();
     assert!(out.iter().any(|o|matches!(o,ExecOutput::ResultSet(r) if r.rows==vec![vec![SqlValue::String("😀".into()),SqlValue::String("😀 ".into())]])), "{out:?}");
 }
+
+#[test]
+fn transaction_checks_writes_at_statement_time() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE Timely(i TINYINT); INSERT Timely VALUES(7);
+        CREATE TABLE UniqueValue(i INT UNIQUE); INSERT UniqueValue VALUES(1)").unwrap();
+    for (stmt, expected) in [
+        ("INSERT Timely VALUES(500)", 220),
+        ("UPDATE Timely SET i=500", 220),
+        ("UPDATE Timely SET i=i+500", 220),
+        ("INSERT UniqueValue VALUES(1)", 2627),
+    ] {
+        s.execute_batch("BEGIN TRAN").unwrap();
+        assert_eq!(s.execute_batch(stmt).unwrap_err().number, expected, "{stmt}");
+        s.execute_batch("ROLLBACK").unwrap();
+    }
+}

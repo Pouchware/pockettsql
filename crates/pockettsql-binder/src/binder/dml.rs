@@ -2,6 +2,11 @@ use super::from::{lower_table_factor, lower_table_ref, select_body_has_into};
 use super::select::{collect_rls_predicates, lower_ctes_into_prefix};
 use super::*;
 
+fn fits_literal(expr: &Expr, column: &ColumnCatalogMeta) -> bool {
+    !column.is_identity && !column.is_primary_key && !column.is_computed
+        && matches!(expr, Expr::Int(s) if s.parse::<i64>().is_ok_and(|v| column.sql_type.accepts_integer_storage(v)))
+}
+
 pub fn bind_insert(
     stmt: &InsertStmt,
     conn: &Connection,
@@ -291,6 +296,10 @@ pub fn bind_insert_with_identity(
         has_volatile_sysvar: ctx.has_volatile_sysvar,
         output_columns,
         output_into,
+        assignments_fit: enc_cols.is_empty() && temporal_opt.is_none() && stmt.columns.is_empty()
+            && target_cols.len() == cols.len()
+            && matches!(&stmt.source, InsertSource::Values(rows) if rows.iter().all(|r|
+                r.iter().zip(&target_cols).all(|(e,c)| fits_literal(e,c)))),
         track_identity,
     })
 }
@@ -526,6 +535,7 @@ pub fn bind_update(
         has_volatile_sysvar: ctx.has_volatile_sysvar,
             output_columns,
             output_into,
+            assignments_fit: false,
             track_identity: false,
         });
     }
@@ -605,6 +615,7 @@ pub fn bind_update(
         has_volatile_sysvar: ctx.has_volatile_sysvar,
                 output_columns: Vec::new(),
                 output_into: None,
+                assignments_fit: false,
                 track_identity: false,
             });
         }
@@ -721,6 +732,8 @@ pub fn bind_update(
         has_volatile_sysvar: ctx.has_volatile_sysvar,
             output_columns,
             output_into,
+            assignments_fit: enc_cols.is_empty() && stmt.assignments.iter().all(|(name,e)|
+                cols.iter().any(|c| c.name.eq_ignore_ascii_case(name) && fits_literal(e,c))),
             track_identity: false,
         });
     }
@@ -838,6 +851,7 @@ pub fn bind_update(
         has_volatile_sysvar: ctx.has_volatile_sysvar,
         output_columns,
         output_into,
+        assignments_fit: false,
         track_identity: false,
     })
 }
@@ -929,6 +943,7 @@ pub fn bind_delete(
         has_volatile_sysvar: ctx.has_volatile_sysvar,
             output_columns,
             output_into,
+            assignments_fit: false,
             track_identity: false,
         });
     }
@@ -984,6 +999,7 @@ pub fn bind_delete(
         has_volatile_sysvar: ctx.has_volatile_sysvar,
                 output_columns: Vec::new(),
                 output_into: None,
+                assignments_fit: false,
                 track_identity: false,
             });
         }
@@ -1073,6 +1089,7 @@ pub fn bind_delete(
         has_volatile_sysvar: ctx.has_volatile_sysvar,
             output_columns,
             output_into,
+            assignments_fit: false,
             track_identity: false,
         });
     }
@@ -1168,6 +1185,7 @@ pub fn bind_delete(
         has_volatile_sysvar: ctx.has_volatile_sysvar,
         output_columns,
         output_into,
+        assignments_fit: false,
         track_identity: false,
     })
 }

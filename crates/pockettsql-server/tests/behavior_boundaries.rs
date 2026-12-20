@@ -1291,3 +1291,45 @@ fn instead_of_insert_binds_transition_rows_before_trigger_execution() {
     let out = s.execute_batch("INSERT Feed(label,n) VALUES(N'ok',2); SELECT n,label FROM Seen").unwrap();
     assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(r) if r.rows==[vec![SqlValue::Int(2),SqlValue::String("ok".into())]])), "{out:?}");
 }
+
+#[test]
+fn output_destinations_require_insert_permission_for_every_action() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE Src(k INT); CREATE TABLE Sink(k INT);
+        INSERT Src VALUES(1); CREATE USER output_writer WITHOUT LOGIN;
+        GRANT SELECT ON Src TO output_writer; GRANT INSERT ON Src TO output_writer;
+        GRANT DELETE ON Src TO output_writer; GRANT UPDATE ON Src TO output_writer;
+        EXECUTE AS USER='output_writer'").unwrap();
+    for sql in [
+        "INSERT Src OUTPUT inserted.k INTO Sink VALUES(2)",
+        "UPDATE Src SET k=3 OUTPUT deleted.k INTO Sink",
+        "DELETE Src OUTPUT deleted.k INTO Sink",
+        "DELETE Src OUTPUT deleted.k INTO Sink WHERE k=999",
+        "MERGE Src AS t USING (VALUES(1)) AS s(k) ON t.k=s.k WHEN MATCHED THEN DELETE OUTPUT deleted.k INTO Sink;",
+    ] {
+        assert_eq!(s.execute_batch(sql).expect_err(sql).number,229,"{sql}");
+    }
+    let out = s.execute_batch("REVERT; GRANT INSERT ON Sink TO output_writer; EXECUTE AS USER='output_writer';
+        UPDATE Src SET k=4 OUTPUT deleted.k INTO Sink; REVERT;
+        SELECT k FROM Sink UNION ALL SELECT k FROM Src ORDER BY k").unwrap();
+    assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(r) if r.rows==[vec![SqlValue::Int(1)],vec![SqlValue::Int(4)]])), "{out:?}");
+}
+
+#[test]
+fn output_rejects_ineligible_destinations_even_without_matches() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE Src(k INT); CREATE TABLE ParentK(k INT PRIMARY KEY);
+        CREATE TABLE ChildK(k INT, CONSTRAINT FKOutput FOREIGN KEY(k) REFERENCES ParentK(k));
+        CREATE TABLE CheckedK(k INT, CONSTRAINT CKOutput CHECK(k>0));
+        CREATE TABLE TriggerK(k INT);").unwrap();
+    s.execute_batch("CREATE VIEW SinkView AS SELECT k FROM TriggerK").unwrap();
+    s.execute_batch("CREATE TRIGGER SinkLog ON TriggerK AFTER UPDATE AS BEGIN SELECT 1; END").unwrap();
+    for (dest, number) in [("SinkView",330),("TriggerK",331),("ParentK",332),("ChildK",332),("CheckedK",333)] {
+        let sql = format!("DELETE Src OUTPUT deleted.k INTO {dest} WHERE k=999");
+        let err = s.execute_batch(&sql).expect_err(&sql);
+        assert_eq!(err.number,number,"{dest}: {err:?}");
+    }
+    s.execute_batch("DISABLE TRIGGER SinkLog ON TriggerK; INSERT Src OUTPUT inserted.k INTO TriggerK VALUES(4)").unwrap();
+}

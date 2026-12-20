@@ -35,6 +35,9 @@ pub(crate) use select::{
 };
 
 pub trait SessionVarsView {
+    fn check_output_destination(&self, _name: &ObjectName, _target: &TableMeta) -> Result<(), SqlError> {
+        Ok(())
+    }
     fn get_var(&self, name: &str) -> Option<(SqlType, SqlValue)>;
     fn get_sys_var(&self, name: &str) -> Option<(SqlType, SqlValue)>;
     fn last_identity(&self) -> Option<i64>;

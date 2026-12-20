@@ -402,7 +402,7 @@ impl Session {
                     column_id: (i + 1) as i32,
                     name: col.name.clone(),
                     sql_type: eff_ty,
-                    nullable: eff_nullable.unwrap_or(!is_pk),
+                    nullable: col.identity.is_none() && eff_nullable.unwrap_or(!is_pk),
                     is_identity: col.identity.is_some(),
                     identity_seed: col.identity.map(|x| x.0).unwrap_or(1),
                     identity_increment: col.identity.map(|x| x.1).unwrap_or(1),

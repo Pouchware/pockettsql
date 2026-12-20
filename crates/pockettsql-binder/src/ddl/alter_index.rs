@@ -22,6 +22,36 @@ pub fn atomic_ddl(conn: &Connection, operation: impl FnOnce() -> Result<(), SqlE
     result
 }
 
+// SQLite requires a constant default to add a nonnullable column to a
+// populated table. Replace the placeholder inside the DDL savepoint, then
+// start ordinary allocation from the final range, not the physical rowid.
+fn backfill_identity(conn: &Connection, table: &TableMeta) -> Result<(), SqlError> {
+    let id = table.custom_identity().ok_or_else(|| SqlError::internal("Missing added identity."))?;
+    let physical = sqlite_table_ref(&table.physical_name);
+    let count: i64 = conn.query_row(&format!("SELECT COUNT(*) FROM {physical}"), [], |r| r.get(0))
+        .map_err(storage_error)?;
+    if count > 0 {
+        let range = pockettsql_types::IdentityRange {
+            ty: id.sql_type.clone(), base: id.identity_seed,
+            increment: id.identity_increment, started: false,
+        };
+        range.at(0)?;
+        range.at(count-1)?;
+        let key = table.storage_rowid()?;
+        let column = sqlite_ident(&id.name);
+        let written = conn.execute(&format!(
+            "WITH numbered(pk,ordinal) AS MATERIALIZED (
+                SELECT {key},ROW_NUMBER() OVER (ORDER BY {key})-1 FROM {physical}
+            ) UPDATE {physical} AS dst SET {column}=tsql_identity_at(?1,?2,?3,0,numbered.ordinal)
+              FROM numbered WHERE dst.{key}=numbered.pk"
+        ), params![id.sql_type.serialize_spec(), id.identity_seed, id.identity_increment]).map_err(storage_error)?;
+        if i64::try_from(written) != Ok(count) {
+            return Err(SqlError::internal("Incomplete identity backfill."));
+        }
+    }
+    pockettsql_catalog::schema::install_identity_state(conn, table)
+}
+
 fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt) -> Result<(), SqlError> {
     let schema = stmt.name.schema_name().unwrap_or("dbo");
     let table = stmt.name.table_name();
@@ -55,7 +85,15 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt) -> Result<(), Sql
                 if col.is_unique || col.is_primary_key {
                     return Err(SqlError::internal("Adding a key inline with a new column is unsupported."));
                 }
-                let (col_sql, resolved_ty, resolved_nullable) = build_column_sql_with_scope_named(
+                if col.identity.is_some() {
+                    validate_identity_count(table, 1 + meta.columns.iter().filter(|c| c.is_identity).count())?;
+                    if col.default.is_some() || col.computed_expr.is_some()
+                        || pockettsql_catalog::find_temporal_meta(conn, meta.object_id)?.is_some_and(|t| t.enabled)
+                    {
+                        return Err(SqlError::internal("Cannot backfill IDENTITY with DEFAULT, computed expression or system versioning."));
+                    }
+                }
+                let (mut col_sql, resolved_ty, resolved_nullable) = build_column_sql_with_scope_named(
                     col,
                     false,
                     false,
@@ -63,6 +101,9 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt) -> Result<(), Sql
                     &scope_cols,
                     Some(&meta.physical_name),
                 )?;
+                if col.identity.is_some() {
+                    col_sql.push_str(" DEFAULT 0");
+                }
                 conn.execute_batch(&format!(
                     "ALTER TABLE {} ADD COLUMN {col_sql}",
                     sqlite_ident(&meta.physical_name)
@@ -113,7 +154,7 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt) -> Result<(), Sql
                         precision, scale, is_nullable, is_identity, identity_seed, identity_increment,
                         is_primary_key, is_computed, default_expr, collation_name, masking_function,
                         encryption_type, encryption_type_desc, encryption_algorithm_name, column_encryption_key_id
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, 1, 1, 0, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?18, ?19, ?20, 0, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
                     "#,
                     params![
                         meta.object_id,
@@ -131,8 +172,11 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt) -> Result<(), Sql
                         col.masking_function,
                         enc_type,
                         enc_type_desc,
-                enc_alg,
+                        enc_alg,
                         enc_cek_id,
+                        col.identity.is_some(),
+                        col.identity.map_or(1, |v| v.0),
+                        col.identity.map_or(1, |v| v.1),
                     ],
                 )
                 .map_err(|e| SqlError::internal(e.to_string()))?;
@@ -166,14 +210,17 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt) -> Result<(), Sql
                     display_name: col.name.clone(),
                     physical_name: col.name.clone(),
                     sql_type: resolved_ty,
-                    nullable: col.nullable.unwrap_or(true),
-                    is_identity: false,
+                    nullable: resolved_nullable.unwrap_or(true),
+                    is_identity: col.identity.is_some(),
                     computed_sql: None,
                 });
                 // Bind against the post-ADD schema within the same savepoint.
                 // Later actions can also reference columns added in this statement.
                 meta = find_table(conn, schema, table)?
                     .ok_or_else(|| SqlError::invalid_object(&stmt.name.display()))?;
+                if col.identity.is_some() {
+                    backfill_identity(conn, &meta)?;
+                }
                 if let Some(expr) = &col.check_expr {
                     let check = TableConstraint::Check {
                         name: Some(column_check_name(table, col)),
@@ -208,6 +255,11 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt) -> Result<(), Sql
                 ).map_err(storage_error)?;
                 if dependent {
                     return Err(SqlError::new(4922, 16, 1, format!("Objects depend on column '{cname}'.")));
+                }
+                if scope_cols[pos].is_identity {
+                    let oid = meta.object_id;
+                    conn.execute_batch(&format!("DROP TRIGGER IF EXISTS main.__pql_identity_{oid}")).map_err(storage_error)?;
+                    conn.execute("DELETE FROM main.__sys_identity_state WHERE object_id=?1", [oid]).map_err(storage_error)?;
                 }
                 if scope_cols[pos].sql_type == SqlType::RowVersion {
                     pockettsql_catalog::schema::remove_rowversion(conn, &meta.physical_name, &scope_cols[pos].display_name)?;
@@ -245,7 +297,15 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt) -> Result<(), Sql
                 }
                 let (eff_ty, alias_nullable) =
                     pockettsql_catalog::resolve_sql_type_alias(conn, &col.sql_type)?;
-                let eff_nullable = col.nullable.or(alias_nullable);
+                if col.identity.is_some() {
+                    return Err(SqlError::syntax("ALTER COLUMN cannot add the IDENTITY property.", 1));
+                }
+                let eff_nullable = if existing.is_identity {
+                    validate_identity_type(&eff_ty, &col.name, col.nullable, table)?;
+                    Some(false)
+                } else {
+                    col.nullable.or(alias_nullable)
+                };
                 if eff_nullable == Some(false) {
                     let has_null: i64 = conn
                         .query_row(

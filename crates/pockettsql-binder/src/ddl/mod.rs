@@ -174,6 +174,7 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
         return Err(SqlError::object_already_exists(table_name));
     }
 
+    validate_identity_count(table_name, stmt.columns.iter().filter(|c| c.identity.is_some()).count())?;
     validate_rowversion_count(stmt.columns.iter().map(|col| &col.sql_type))?;
     // Reject duplicate column names in CREATE TABLE (Msg 2705)
     let mut seen_cols: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -752,6 +753,7 @@ pub fn build_temp_table_ddl(
     constraints: &[TableConstraint],
     conn: &Connection,
 ) -> Result<String, SqlError> {
+    validate_identity_count(phys, columns.iter().filter(|c| c.identity.is_some()).count())?;
     validate_rowversion_count(columns.iter().map(|col| &col.sql_type))?;
     let (table_pk_cols, _) = primary_key(columns, constraints)?;
     let single_pk = table_pk_cols.len() == 1;
@@ -919,6 +921,27 @@ pub(super) fn ref_action_code(act: ReferentialAction) -> i32 {
     }
 }
 
+fn validate_identity_count(table: &str, count: usize) -> Result<(), SqlError> {
+    if count > 1 {
+        return Err(SqlError::new(2744, 16, 1, format!(
+            "Multiple identity columns specified for table '{table}'. Only one identity column per table is allowed."
+        )));
+    }
+    Ok(())
+}
+
+fn validate_identity_type(ty: &SqlType, column: &str, nullable: Option<bool>, table: &str) -> Result<(), SqlError> {
+    if !matches!(ty, SqlType::TinyInt | SqlType::SmallInt | SqlType::Int | SqlType::BigInt | SqlType::Decimal { scale: 0, .. }) {
+        return Err(SqlError::new(2749, 16, 1, format!("Invalid data type for identity column '{column}'.")));
+    }
+    if nullable == Some(true) {
+        return Err(SqlError::new(8147, 16, 1, format!(
+            "Could not create IDENTITY attribute on nullable column '{column}', table '{table}'."
+        )));
+    }
+    Ok(())
+}
+
 fn validate_rowversion_count<'a>(columns: impl Iterator<Item = &'a SqlType>) -> Result<(), SqlError> {
     if columns.filter(|ty| **ty == SqlType::RowVersion).nth(1).is_some() {
         return Err(SqlError::new(2738, 16, 1, "A table can only have one timestamp column."));
@@ -950,7 +973,15 @@ pub(super) fn build_column_sql_with_scope_named(
     }
 
     let (eff_ty, alias_nullable) = pockettsql_catalog::resolve_sql_type_alias(conn, &col.sql_type)?;
-    let eff_nullable = col.nullable.or(alias_nullable);
+    let eff_nullable = if col.identity.is_some() {
+        validate_identity_type(&eff_ty, &col.name, col.nullable, table_name_opt.unwrap_or("temporary table"))?;
+        if col.encrypted_with.is_some() {
+            return Err(SqlError::new(2749, 16, 1, "An identity column cannot be encrypted."));
+        }
+        Some(false)
+    } else {
+        col.nullable.or(alias_nullable)
+    };
 
     let mut parts = vec![sqlite_ident(&col.name)];
 

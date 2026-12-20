@@ -3,6 +3,18 @@ use super::Scenario;
 pub fn scenarios() -> Vec<Scenario> {
     vec![
         Scenario {
+            name: "deep_decimal_literal_precision",
+            setup: "",
+            query: "SELECT 1.00 / 3.00, 2.00 / 3.0000",
+            expected_rows: vec![vec!["0.333333", "0.66666667"]],
+        },
+        Scenario {
+            name: "deep_decimal_division_scale",
+            setup: "",
+            query: "SELECT CAST(1 AS DECIMAL(6,2))/CAST(3 AS DECIMAL(6,2)), CAST(-2 AS DECIMAL(6,2))/CAST(3 AS DECIMAL(6,2)), CAST(2 AS DECIMAL(38,2))/CAST(3 AS DECIMAL(38,2))",
+            expected_rows: vec![vec!["0.333333333", "-0.666666667", "0.666667"]],
+        },
+        Scenario {
             name: "deep_three_valued_logic_nulls",
             setup: "",
             query: "SELECT CASE WHEN NULL = NULL THEN 1 ELSE 0 END,
@@ -79,7 +91,7 @@ pub fn scenarios() -> Vec<Scenario> {
             name: "deep_division_rounding_and_modulo",
             setup: "",
             query: "SELECT 7 / 2, 7 % 2, -7 / 2, CAST(7 AS DECIMAL(10,2)) / 2",
-            expected_rows: vec![vec!["3", "1", "-3", "3.500000"]],
+            expected_rows: vec![vec!["3", "1", "-3", "3.5000000000000"]],
         },
         Scenario {
             name: "deep_case_short_circuit_no_div_zero",

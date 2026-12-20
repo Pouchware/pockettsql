@@ -124,11 +124,14 @@ pub fn lower_expr(
             } else {
                 let d = SqlDecimal::parse(s)?;
                 let scale = d.scale;
+                // Decimal constants use the smallest precision that preserves trailing zeros.
+                let digits = d.unscaled.unsigned_abs().checked_ilog10().unwrap_or(0) + 1;
+                let precision = scale.max(digits as u8).min(38);
                 let idx = ctx.push_param(SqlValue::Decimal(d));
                 Ok(BoundExpr {
                     sql: format!("?{idx}"),
                     sql_type: SqlType::Decimal {
-                        precision: 38,
+                        precision,
                         scale,
                     },
                     nullable: false,
@@ -417,12 +420,14 @@ pub fn lower_expr(
                 }
                 BinaryOp::Div => {
                     if l.sql_type.is_decimal() || r.sql_type.is_decimal() {
+                        let (p1, s1) = l.sql_type.precision_and_scale();
+                        let (p2, s2) = r.sql_type.precision_and_scale();
+                        let integral = p1 - s1 + s2;
+                        let scale = (s1 + p2 + 1).max(6).min((38 - integral).max(6)) as u8;
+                        let precision = (integral + i32::from(scale)).min(38) as u8;
                         Ok(BoundExpr {
-                            sql: format!("tsql_dec_div({}, {})", l.sql, r.sql),
-                            sql_type: SqlType::Decimal {
-                                precision: 38,
-                                scale: 6,
-                            },
+                            sql: format!("tsql_dec_div({}, {}, {precision}, {scale})", l.sql, r.sql),
+                            sql_type: SqlType::Decimal { precision, scale },
                             nullable,
                         })
                     } else if l.sql_type.is_integer() && r.sql_type.is_integer() {

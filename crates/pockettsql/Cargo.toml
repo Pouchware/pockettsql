@@ -1,0 +1,15 @@
+[package]
+name = "pockettsql"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+description = "An embedded T-SQL database for Rust, backed by SQLite"
+include = ["src/**", "Cargo.toml", "README.md"]
+
+[dependencies]
+pockettsql-catalog.workspace = true
+pockettsql-engine.workspace = true
+pockettsql-types.workspace = true

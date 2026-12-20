@@ -1,7 +1,7 @@
 export const origin = "https://pockettsql.com";
 const metadata = {
   "docker": ["Build a local T-SQL database with Docker", "Build the PocketTSQL image, bind it to loopback, check readiness and run a T-SQL query against an isolated in-memory database."],
-  "rust": ["Use PocketTSQL from a Rust workspace", "Add the engine and catalog as local Cargo dependencies. Run embedded T-SQL without a server and learn when to use a separate TDS process."],
+  "rust": ["Use PocketTSQL from a Rust workspace", "Add PocketTSQL as a local Cargo dependency. Run embedded T-SQL without a server and learn when to use a separate TDS process."],
   "github-actions": ["Run T-SQL integration tests in GitHub Actions", "Use a Linux runner to build PocketTSQL, wait for a local server and test a SQL Server client without pulling a SQL Server container."],
   "dotnet": ["Test EF Core with a local T-SQL database", "Keep the EF Core SQL Server provider, connect to PocketTSQL on loopback and run a parameterized query in a .NET 10 console project."],
   "nodejs": ["Query PocketTSQL with Node.js and mssql", "Create a connection pool with mssql, bind a typed parameter, verify the result and close the pool during local Node.js tests."],

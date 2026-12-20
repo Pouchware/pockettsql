@@ -272,3 +272,15 @@ fn transaction_checks_writes_at_statement_time() {
         s.execute_batch("ROLLBACK").unwrap();
     }
 }
+
+#[test]
+fn nested_commit_preserves_explicit_savepoints() {
+    for table in ["Marks(v INT)", "Marks(v INT PRIMARY KEY)"] {
+        let engine = Engine::new(Instance::in_memory().unwrap());
+        let mut s = engine.open_session("master", "sa").unwrap();
+        s.execute_batch(&format!("CREATE TABLE {table}; BEGIN TRAN; INSERT Marks VALUES(1); BEGIN TRAN; SAVE TRAN sp_1; INSERT Marks VALUES(2); COMMIT; ROLLBACK TRAN sp_1; COMMIT")).unwrap();
+        let out = s.execute_batch("SELECT v FROM Marks").unwrap();
+        assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(r)
+            if r.rows == vec![vec![SqlValue::Int(1)]])), "{table} {out:?}");
+    }
+}

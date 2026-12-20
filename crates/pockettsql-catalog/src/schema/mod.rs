@@ -98,7 +98,24 @@ pub struct ColumnCatalogMeta {
 }
 
 pub fn physical_table_name(schema: &str, table: &str) -> String {
-    format!("{}__{}", schema.to_ascii_lowercase(), table.to_ascii_lowercase())
+    let schema = schema.to_ascii_lowercase();
+    let table = table.to_ascii_lowercase();
+    // A dot separates attached databases and "__" separates schema from
+    // table in legacy names. Escape ambiguous pairs into a disjoint space
+    // with neither delimiter. Existing catalogs keep their stored names.
+    if schema.contains('.') || table.contains('.') || schema.contains("__") || schema.ends_with('_') {
+        use std::fmt::Write;
+        let mut name = String::from("pql");
+        for component in [&schema, &table] {
+            name.push('$');
+            for byte in component.bytes() {
+                write!(name, "{byte:02x}").expect("format into String");
+            }
+        }
+        name
+    } else {
+        format!("{schema}__{table}")
+    }
 }
 
 

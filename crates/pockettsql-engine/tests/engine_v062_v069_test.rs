@@ -628,10 +628,20 @@ fn v067_uddt_temp_bulk_insert_exec_output_and_columns_updated() {
              Code INT NOT NULL,
              Name NVARCHAR(40) NOT NULL
          );
-         CREATE TABLE #CapOut (NewId INT, NewName NVARCHAR(40));
-         INSERT INTO dbo.DestV067 (Code, Name)
-         OUTPUT INSERTED.Id, INSERTED.Name INTO #CapOut (NewId, NewName)
-         EXEC dbo.usp_GenItems @n = 7;",
+         CREATE TABLE #CapOut (NewId INT, NewName NVARCHAR(40));",
+    ).unwrap();
+    for clause in ["OUTPUT INSERTED.Id", "OUTPUT INSERTED.Id, INSERTED.Name INTO #CapOut (NewId, NewName)"] {
+        let error = sess.execute_batch(&format!(
+            "INSERT INTO dbo.DestV067 (Code, Name) {clause} EXEC dbo.usp_GenItems @n = 7;"
+        )).unwrap_err();
+        assert_eq!(error.number, 483);
+    }
+    for table in ["dbo.DestV067", "#CapOut"] {
+        assert!(first_rs(sess.execute_batch(&format!("SELECT * FROM {table}")).unwrap()).rows.is_empty());
+    }
+    sess.execute_batch(
+        "INSERT INTO dbo.DestV067 (Code, Name) EXEC dbo.usp_GenItems @n = 7;
+         INSERT #CapOut (NewId, NewName) SELECT Id, Name FROM dbo.DestV067;",
     )
     .unwrap();
     let rs_cap = first_rs(sess.execute_batch("SELECT NewId, NewName FROM #CapOut;").unwrap());

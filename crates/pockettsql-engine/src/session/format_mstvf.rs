@@ -1242,20 +1242,6 @@ impl Session {
         resolve_alias_obj_on_conn(&self.conn, obj)
     }
 
-    pub(super) fn emit_output_rows_for_insert(
-        &mut self,
-        out: &pockettsql_parser::OutputClause,
-        cols: &[pockettsql_catalog::ColumnCatalogMeta],
-        inserted_rows: &[Vec<SqlValue>],
-        outputs: &mut Vec<ExecOutput>,
-    ) -> Result<(), SqlError> {
-        let mut projection = crate::transition_output::TransitionOutput::bind(self, out, cols, false, None)?;
-        for row in inserted_rows {
-            projection.push(self, Some(row), None, None)?;
-        }
-        projection.finish(self, outputs)
-    }
-
     pub(super) fn apply_result_sets_spec(
         &self,
         rpc_outputs: &mut [ExecOutput],

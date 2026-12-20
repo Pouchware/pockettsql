@@ -387,6 +387,23 @@ impl Session {
                 res = self.finish_constraint_guard(target_meta_opt.as_ref(), ck_guard, res);
                 self.current_dml_verb = prev_verb;
                 self.current_dml_target_oid = prev_oid;
+                // SQLite cancels the AUTOINCREMENT update on a unique violation.
+                // A single VALUES row with an implicit identity consumed one number.
+                // Do not guess how far a multi-row statement or trigger got.
+                if res.as_ref().is_err_and(|e| matches!(e.number, 2601 | 2627))
+                    && matches!(&ins.source, pockettsql_parser::InsertSource::Values(rows) if rows.len() == 1)
+                    && let Some(tm) = target_meta_opt.as_ref()
+                    && let Some(id) = tm.columns.iter().find(|c| c.is_identity && c.is_primary_key)
+                    && id.identity_seed == 1 && id.identity_increment == 1
+                    && !ins.columns.iter().any(|name| name.eq_ignore_ascii_case(&id.name))
+                    && self.identity_insert_table.is_none()
+                    && find_triggers_for_table(&self.conn, tm.object_id)?.is_empty()
+                {
+                    retry_busy(|| self.conn.execute(
+                        "UPDATE main.sqlite_sequence SET seq = seq + 1 WHERE name = ?1 AND seq < 9223372036854775807",
+                        params![tm.physical_name],
+                    )).map_err(|e| self.map_sqlite_err(e))?;
+                }
                 res?;
                 if self.stats_io {
                     self.emit_stats_io(ins.table.table_name(), self.rowcount.max(0) as u64, outputs);

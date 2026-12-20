@@ -770,6 +770,14 @@ impl Session {
                         Stmt::Delete(del) => bind_delete(del, &self.conn, self)?,
                         _ => return Ok(None),
                     };
+                    // A duplicate secondary key must consume the generated identity.
+                    // The dispatcher knows the target and whether the value was implicit.
+                    if bound.track_identity && self.conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM __sys_indexes WHERE object_id = ?1 AND is_unique = 1 AND is_primary_key = 0)",
+                        params![tm.object_id], |r| r.get::<_, bool>(0),
+                    ).map_err(|e| self.map_sqlite_err(e))? {
+                        return Ok(None);
+                    }
                     if bound.has_volatile_sysvar
                         || bound.params.len() > 64
                         || !bound.output_columns.is_empty()

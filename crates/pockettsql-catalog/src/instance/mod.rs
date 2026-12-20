@@ -548,7 +548,8 @@ impl Instance {
                 params![db_name],
                 |r| r.get(0),
             )
-            .ok();
+            .optional()
+            .map_err(|e| SqlError::internal(format!("Cannot read encryption state: {e}")))?;
         Ok(flag == Some(1))
     }
 
@@ -604,27 +605,18 @@ impl Instance {
                     Connection::open(p)
                 }
                 .map_err(|e| SqlError::internal(format!("TDE flush open failed: {e}")))?;
-                cur_conn
-                    .busy_timeout(Duration::from_millis(15000))
-                    .map_err(|e| SqlError::internal(format!("TDE busy_timeout failed: {e}")))?;
-                let cp_busy: i64 = cur_conn
-                    .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
-                    .map_err(|e| SqlError::internal(format!("TDE wal_checkpoint failed: {e}")))?;
-                if cp_busy != 0 {
-                    return Err(SqlError::internal(format!(
-                        "TDE wal_checkpoint returned busy={cp_busy} for '{}'",
-                        p.display()
-                    )));
-                }
-                let jm: String = cur_conn
-                    .query_row("PRAGMA journal_mode = DELETE", [], |r| r.get(0))
-                    .map_err(|e| SqlError::internal(format!("TDE journal_mode=DELETE failed: {e}")))?;
-                let _ = jm;
+                prepare_journal_transition(&cur_conn, Duration::from_secs(15))?;
             }
-            for ext in ["-wal", "-shm", "-journal"] {
-                if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
-                    let aux = p.with_file_name(format!("{fname}{ext}"));
-                    remove_file_retry(&aux);
+            // SQLite owns all sidecars. Never unlink a live WAL or rollback
+            // journal manually when another connection may still own it.
+            for suffix in ["-wal", "-journal"] {
+                let mut path = p.as_os_str().to_owned();
+                path.push(suffix);
+                match fs::metadata(path) {
+                    Ok(meta) if meta.len() > 0 => return Err(SqlError::internal("Unexpected nonempty journal after checkpoint.")),
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound =>
+                        return Err(SqlError::internal(format!("Journal inspection failed: {e}"))),
+                    _ => {}
                 }
             }
             crate::aes_vfs::transform_file_ctr(p, &key_bytes, "db")?;
@@ -1342,6 +1334,41 @@ fn resolve_sandboxed_path(
     }
 }
 
+/// SQLite can return BUSY immediately for a journal-mode lock upgrade
+/// without invoking the busy handler. Restart the entire checkpoint step,
+/// bounded by one deadline. No file transformation has started here.
+fn prepare_journal_transition(conn: &Connection, timeout: Duration) -> Result<(), SqlError> {
+    let deadline = std::time::Instant::now() + timeout;
+    let mut delay = Duration::from_millis(2);
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        conn.busy_timeout(remaining.min(Duration::from_millis(250)))
+            .map_err(|e| SqlError::internal(format!("TDE busy_timeout failed: {e}")))?;
+        let transition = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get::<_,i64>(0))
+            .and_then(|busy| {
+                if busy != 0 {
+                    return Ok(false);
+                }
+                conn.query_row("PRAGMA journal_mode = DELETE", [], |r| {
+                    Ok(r.get::<_,String>(0)?.eq_ignore_ascii_case("delete"))
+                })
+            });
+        match transition {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(e) if matches!(e.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)) => {}
+            Err(e) => return Err(SqlError::internal(format!("TDE journal transition failed: {e}"))),
+        }
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Err(SqlError::internal("TDE requires exclusive access to switch out of WAL mode."));
+        }
+        std::thread::sleep(delay.min(left));
+        delay = (delay * 2).min(Duration::from_millis(100));
+    }
+}
+
 fn remove_file_retry(p: &Path) {
     #[cfg(not(windows))]
     {
@@ -1386,4 +1413,35 @@ fn sanitize_db_filename(name: &str) -> String {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod journal_transition_tests {
+    use super::*;
+
+    #[test]
+    fn pinned_reader_prevents_transition_until_its_connection_closes() {
+        let dir = std::env::temp_dir().join(format!("pql_journal_{}", Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("data.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE data(k INTEGER); INSERT INTO data VALUES(1);").unwrap();
+        let reader = Connection::open(&path).unwrap();
+        reader.execute_batch("BEGIN; SELECT * FROM data;").unwrap();
+        conn.execute_batch("INSERT INTO data VALUES(2)").unwrap();
+        assert!(prepare_journal_transition(&conn, Duration::from_millis(20)).is_err());
+        assert_eq!(reader.query_row("SELECT COUNT(*) FROM data", [], |r| r.get::<_,i64>(0)).unwrap(), 1);
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            drop(reader);
+        });
+        prepare_journal_transition(&conn, Duration::from_secs(3)).unwrap();
+        release.join().unwrap();
+        drop(conn);
+        let reopened = Connection::open(&path).unwrap();
+        assert_eq!(reopened.query_row("PRAGMA journal_mode", [], |r| r.get::<_,String>(0)).unwrap(), "delete");
+        assert_eq!(reopened.query_row("SELECT SUM(k) FROM data", [], |r| r.get::<_,i64>(0)).unwrap(), 3);
+        drop(reopened);
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

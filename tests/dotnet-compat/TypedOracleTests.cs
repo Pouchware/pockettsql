@@ -7,7 +7,7 @@ using Xunit.Abstractions;
 namespace DotnetCompat;
 
 [Collection("PocketTSQL")]
-public sealed class TypedOracleTests(PocketTSQLServerFixture fx, ITestOutputHelper log)
+public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOutputHelper log)
 {
     private static string Workload(string file) => File.ReadAllText(Path.Combine(
         PocketTSQLServerFixture.FindRepoRoot(), "crates", "pockettsql-server", "tests",
@@ -124,24 +124,29 @@ public sealed class TypedOracleTests(PocketTSQLServerFixture fx, ITestOutputHelp
         }
     }
 
-    [Fact]
-    public async Task OrderedWorkloads()
+    private string? ReferenceConnection()
     {
-        var actual = await Run(fx.ConnectionString(encrypt:false,pooling:false), false);
         var address = Environment.GetEnvironmentVariable("MSSQL_ORACLE_TYPED_ADDR");
         if (string.IsNullOrEmpty(address))
         {
             Assert.NotEqual("1", Environment.GetEnvironmentVariable("MSSQL_ORACLE_REQUIRED"));
             log.WriteLine("Local driver checks only. No live reference.");
+            return null;
         }
-        else
+        return new SqlConnectionStringBuilder {
+            DataSource = address, UserID = "sa", InitialCatalog = "master", Pooling = false,
+            Password = Environment.GetEnvironmentVariable("MSSQL_ORACLE_PASSWORD") ?? throw new InvalidOperationException("Missing oracle password"),
+            TrustServerCertificate = true
+        }.ConnectionString;
+    }
+
+    [Fact]
+    public async Task OrderedWorkloads()
+    {
+        var actual = await Run(fx.ConnectionString(encrypt:false,pooling:false), false);
+        if (ReferenceConnection() is string reference)
         {
-            var builder = new SqlConnectionStringBuilder {
-                DataSource = address, UserID = "sa", InitialCatalog = "master", Pooling = false,
-                Password = Environment.GetEnvironmentVariable("MSSQL_ORACLE_PASSWORD") ?? throw new InvalidOperationException("Missing oracle password"),
-                TrustServerCertificate = true
-            };
-            var expected = await Run(builder.ConnectionString,true);
+            var expected = await Run(reference,true);
             if (!expected.SequenceEqual(actual))
             {
                 for (var i = 0; i < Math.Max(expected.Count, actual.Count); i++)

@@ -912,7 +912,7 @@ impl Session {
             .collect()
     }
 
-    pub(super) fn check_select_permissions(&self, sel: &SelectStmt) -> Result<(), SqlError> {
+    pub(crate) fn check_select_permissions(&self, sel: &SelectStmt) -> Result<(), SqlError> {
         if self.is_current_principal_sysadmin() {
             return Ok(());
         }

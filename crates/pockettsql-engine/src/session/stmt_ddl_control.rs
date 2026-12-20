@@ -12,33 +12,30 @@ impl Session {
         match stmt {
             Stmt::BackupDatabase { .. } | Stmt::BackupLog { .. } | Stmt::RestoreDatabase { .. } | Stmt::RestoreLog { .. } => self.exec_backup_restore_stmt(stmt, outputs),
             Stmt::Merge(m) => {
-                let target_oid = if !is_temp_or_var_obj(&m.target) {
-                    let s = m.target.schema_name().unwrap_or("dbo");
-                    if let Some(tm) = find_table(&self.conn, s, m.target.table_name())? {
-                        if !self.is_current_principal_sysadmin() {
-                            let db = self.current_db();
-                            let usr = self.current_user_name().to_string();
-                            let chain = self.ownership_chain_schema.as_deref();
+                let target = self.resolve_user_table(&m.target)?;
+                let target_oid = (!is_temp_or_var_obj(&m.target)).then_some(target.object_id);
+                if let Some(oid) = target_oid {
+                    self.check_table_clustered_index_enabled(oid, &m.target.display())?;
+                    if !self.is_current_principal_sysadmin() {
+                        for event in crate::merge::action_events(m) {
+                            let permission = match event {
+                                TriggerEvent::Insert => "INSERT",
+                                TriggerEvent::Update => "UPDATE",
+                                TriggerEvent::Delete => "DELETE",
+                            };
                             crate::security::check_object_permission_with_chain(
-                                &self.conn, &db, &usr, tm.object_id, "INSERT", chain,
-                            )?;
-                            crate::security::check_object_permission_with_chain(
-                                &self.conn, &db, &usr, tm.object_id, "UPDATE", chain,
+                                &self.conn, &self.current_db(), self.current_user_name(), oid,
+                                permission, self.ownership_chain_schema.as_deref(),
                             )?;
                         }
-                        Some(tm.object_id)
-                    } else {
-                        None
                     }
-                } else {
-                    None
-                };
+                }
                 let prev_verb = self.current_dml_verb;
                 let prev_oid = self.current_dml_target_oid;
                 self.current_dml_verb = "MERGE";
                 self.current_dml_target_oid = target_oid;
-                let res = self.with_write_scope(true, outputs, |session, out| {
-                    crate::merge::execute_merge(session, m, out)
+                let res = self.with_constraint_guard(Some(&target), true, outputs, |session, out| {
+                    crate::merge::execute_merge(session, m, &target, out)
                 });
                 self.current_dml_verb = prev_verb;
                 self.current_dml_target_oid = prev_oid;

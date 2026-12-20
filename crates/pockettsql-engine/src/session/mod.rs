@@ -1174,7 +1174,7 @@ impl Session {
             return self.with_write_scope(multi_step, outputs, execute);
         };
         let delete = self.current_dml_verb == "DELETE";
-        let update = self.current_dml_verb == "UPDATE";
+        let update = matches!(self.current_dml_verb, "UPDATE" | "MERGE");
         let (disable_check, disable_fk): (bool, bool) = self.conn.query_row(
             "SELECT NOT ?2 AND EXISTS(SELECT 1 FROM __sys_check_constraints WHERE parent_object_id=?1 AND is_disabled=1),
                 EXISTS(SELECT 1 FROM __sys_fks WHERE is_disabled=1 AND

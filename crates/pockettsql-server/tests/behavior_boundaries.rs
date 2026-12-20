@@ -1672,3 +1672,36 @@ fn compound_select_into_is_a_transactional_schema_write() {
     }
     s.execute_batch("SELECT 1 AS k INTO #LocalCopy UNION ALL SELECT 2; SELECT k FROM #LocalCopy").unwrap();
 }
+
+#[test]
+fn set_operators_keep_precedence_multiplicity_and_left_nullability() {
+    use SqlValue::Int as I;
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    let out = s.execute_batch("SELECT 1 AS k UNION ALL SELECT 1 INTERSECT SELECT 1;
+        SELECT 1 AS k EXCEPT SELECT 2 INTERSECT SELECT 2;
+        SELECT 1 AS k UNION SELECT 2 EXCEPT SELECT 1;
+        SELECT 1 AS k UNION ALL (SELECT 2 INTERSECT SELECT 3);
+        SELECT 1 AS k INTO MixedSets UNION ALL SELECT 2 INTERSECT SELECT 3;
+        SELECT k FROM MixedSets;
+        CREATE TABLE SetSource(a INT NOT NULL,b INT NULL);
+        INSERT SetSource VALUES(1,NULL);
+        SELECT a FROM SetSource EXCEPT SELECT b FROM SetSource;
+        SELECT a FROM SetSource INTERSECT SELECT b FROM SetSource;
+        SELECT a FROM SetSource UNION ALL SELECT b FROM SetSource").unwrap();
+    let sets: Vec<_> = out.into_iter().filter_map(|o| match o {
+        ExecOutput::ResultSet(r) => Some(r), _ => None,
+    }).collect();
+    assert_eq!(sets.len(), 8);
+    assert_eq!(sets[0].rows, [vec![I(1)], vec![I(1)]]);
+    for (i,k) in [(1,1),(2,2),(3,1),(4,1),(5,1)] {
+        assert_eq!(sets[i].rows, [vec![I(k)]], "set {i}");
+    }
+    assert!(sets[6].rows.is_empty());
+    assert!(!sets[5].columns[0].nullable);
+    assert!(!sets[6].columns[0].nullable);
+    assert!(sets[7].columns[0].nullable);
+    for invalid in ["SELECT 1 EXCEPT ALL SELECT 1","SELECT 1 INTERSECT ALL SELECT 1"] {
+        assert_eq!(s.execute_batch(invalid).expect_err(invalid).number,102);
+    }
+}

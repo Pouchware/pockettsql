@@ -433,19 +433,29 @@ impl<'a> Parser<'a> {
     }
 
     pub(super) fn parse_set_expr(&mut self) -> Result<SetExpr, SqlError> {
-        let mut left = self.parse_set_factor()?;
+        self.parse_set_level(false)
+    }
+
+    // INTERSECT binds more tightly than UNION and EXCEPT. Operators
+    // within each level associate from left to right.
+    fn parse_set_level(&mut self, intersection: bool) -> Result<SetExpr, SqlError> {
+        let operand = |p: &mut Self| if intersection { p.parse_set_factor() } else { p.parse_set_level(true) };
+        let mut left = operand(self)?;
         loop {
-            let op = if self.eat_kw("UNION") {
-                SetOp::Union
-            } else if self.eat_kw("INTERSECT") {
+            let op = if intersection && self.eat_kw("INTERSECT") {
                 SetOp::Intersect
-            } else if self.eat_kw("EXCEPT") {
+            } else if !intersection && self.eat_kw("UNION") {
+                SetOp::Union
+            } else if !intersection && self.eat_kw("EXCEPT") {
                 SetOp::Except
             } else {
                 break;
             };
             let all = self.eat_kw("ALL");
-            let right = self.parse_set_factor()?;
+            if all && op != SetOp::Union {
+                return Err(self.syntax_err("Incorrect syntax near 'ALL'."));
+            }
+            let right = operand(self)?;
             if right.into_target().is_some() {
                 return Err(self.syntax_err("INTO is only allowed in the first SELECT of a compound query."));
             }

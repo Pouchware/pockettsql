@@ -30,16 +30,8 @@ impl Session {
         if msg == "integer overflow" {
             return SqlError::arithmetic_overflow("Arithmetic overflow in integer aggregate.");
         }
-        if let Some(pos) = msg.find("TSQL_ERR_") {
-            let after = &msg[pos + "TSQL_ERR_".len()..];
-            if let Some((head, rest)) = after.split_once(':') {
-                let parts: Vec<&str> = head.split('_').collect();
-                if let Some(code) = parts.first().and_then(|s| s.parse::<i32>().ok()) {
-                    let sev = parts.get(1).and_then(|s| s.parse::<u8>().ok()).unwrap_or(16);
-                    let state = parts.get(2).and_then(|s| s.parse::<u8>().ok()).unwrap_or(1);
-                    return SqlError::new(code, sev, state, rest.trim());
-                }
-            }
+        if let Some(error) = SqlError::from_storage_function(&msg) {
+            return error;
         }
         if let Some(pos) = msg.find("no such function:") {
             let fname = msg[pos + "no such function:".len()..]

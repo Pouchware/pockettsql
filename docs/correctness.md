@@ -648,3 +648,10 @@ five directory-backed 5,000-row updates with Rust tests active, gave
 medians of 8.72 ms plain and 24.11 ms stamped. This compares the full
 trigger and allocation path against an unstamped table. It does not
 isolate the incremental cost of reserving ranges.
+
+Go TestStampSchedules uses seeds 1907, 4513 and 8821 with 120 steps
+each. The model restores visible values and tokens on rollback without
+rewinding the highest observed allocation. Each step checks every row
+and its eight-byte stamp in key order. Seed 4513 disables idle connections
+to exercise disconnects. The others allow pool reuse. Three repeated
+runs passed. This is local state-machine evidence, not a live oracle.

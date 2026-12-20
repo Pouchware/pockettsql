@@ -2132,3 +2132,31 @@ fn apply_transport_null_extension_depends_on_join_kind() {
         }
     }
 }
+
+#[test]
+fn render_transport_preserves_text_binary_and_decimal_tokens_at_every_depth() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    let body = "SELECT CAST(12345678901234567890.123456789 AS DECIMAL(38,9)) AS [a.v],
+        0x0001FF AS b, CAST(12.3456 AS MONEY) AS m, N'__POCKETTSQL_BLOB_HEX_V1__:4142' AS t FOR JSON PATH";
+    let json = r#"[{"a":{"v":12345678901234567890.123456789},"b":"AAH/","m":"12.3456","t":"__POCKETTSQL_BLOB_HEX_V1__:4142"}]"#;
+    for (sql, expected) in [
+        (body.to_owned(), json.to_owned()),
+        (format!("SELECT ({body}) AS j"), json.to_owned()),
+        (format!("SELECT ({body}) AS j FOR JSON PATH"), format!(r#"[{{"j":{json}}}]"#)),
+        ("SELECT (SELECT N'__POCKETTSQL_BLOB_HEX_V1__:4142' AS t FOR XML PATH('r')) AS x".into(),
+            "<r><t>__POCKETTSQL_BLOB_HEX_V1__:4142</t></r>".into()),
+    ] {
+        let out = s.execute_batch(&sql).unwrap();
+        let rs = out.iter().find_map(|o| match o {
+            ExecOutput::ResultSet(r) => Some(r), _ => None,
+        }).unwrap();
+        assert_eq!(rs.rows, [vec![SqlValue::String(expected)]], "{sql}");
+    }
+    for sql in [
+        "SELECT 1 AS a,2 AS [a.b] FOR JSON PATH",
+        "SELECT (SELECT 1 AS [a.b],2 AS a FOR JSON PATH) AS j",
+    ] {
+        assert_eq!(s.execute_batch(sql).expect_err(sql).number, 13601, "{sql}");
+    }
+}

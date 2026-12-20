@@ -1,4 +1,5 @@
 pub mod apply;
+pub mod for_json;
 mod exact_agg;
 mod stamps;
 use std::collections::{HashMap, VecDeque};
@@ -307,15 +308,6 @@ pub(crate) fn decode_hex_bytes(hex: &str) -> Option<Vec<u8>> {
         out.push(byte);
     }
     Some(out)
-}
-
-pub(crate) fn decode_json_safe_display(s: &str) -> String {
-    if let Some(hex) = s.strip_prefix(BLOB_JSON_SENTINEL)
-        && let Some(bytes) = decode_hex_bytes(hex)
-    {
-        return value_ref_to_string(ValueRef::Blob(&bytes));
-    }
-    s.to_string()
 }
 
 pub(super) fn hex_bytes(b: &[u8]) -> String {

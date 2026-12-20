@@ -7,7 +7,7 @@ mod crud;
 mod identity;
 mod rowversion;
 pub use rowversion::{advance_rowversion, install_rowversion, remove_rowversion};
-pub use identity::install_identity_state;
+pub use identity::{identity_state_table, install_identity_state};
 mod tables_ddl;
 mod views_meta;
 mod views_sql;

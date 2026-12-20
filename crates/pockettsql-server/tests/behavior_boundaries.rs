@@ -1705,3 +1705,33 @@ fn set_operators_keep_precedence_multiplicity_and_left_nullability() {
         assert_eq!(s.execute_batch(invalid).expect_err(invalid).number,102);
     }
 }
+
+#[test]
+fn select_into_identity_tracks_direct_columns_without_copying_constraints() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE IdSource(k INT IDENTITY(10,3) PRIMARY KEY, v INT);
+        INSERT IdSource(v) VALUES(2),(3),(4)").unwrap();
+    for (target,projection,predicate,next) in [
+        ("NamedCopy","a.v,a.k AS n","",19),
+        ("StarCopy","a.*","WHERE a.v<4",16),
+        ("EmptyCopy","*","WHERE 1=0",10),
+        ("#LocalIds","a.v,a.k AS n","",19),
+    ] {
+        let key = if projection.contains("AS n") { "n" } else { "k" };
+        let out=s.execute_batch(&format!("SELECT {projection} INTO {target} FROM IdSource a {predicate};
+            INSERT {target}(v) OUTPUT inserted.{key} VALUES(5)")).unwrap_or_else(|e| panic!("{target}: {e:?}"));
+        let rows = out.into_iter().find_map(|o| match o { ExecOutput::ResultSet(r)=>Some(r.rows), _=>None }).unwrap();
+        assert_eq!(rows, [vec![SqlValue::Int(next)]], "{target}");
+    }
+    for (name,source) in [
+        ("Repeated","SELECT k AS n,k AS m INTO Repeated FROM IdSource"),
+        ("Calculated","SELECT k+1 AS n INTO Calculated FROM IdSource"),
+        ("Joined","SELECT a.k AS n INTO Joined FROM IdSource a JOIN IdSource b ON a.k=b.k"),
+        ("Combined","SELECT k AS n INTO Combined FROM IdSource UNION ALL SELECT 9"),
+    ] {
+        s.execute_batch(source).unwrap();
+        let values = if name=="Repeated" { "(7,7)" } else { "(7)" };
+        s.execute_batch(&format!("INSERT {name} VALUES{values}")).unwrap();
+    }
+}

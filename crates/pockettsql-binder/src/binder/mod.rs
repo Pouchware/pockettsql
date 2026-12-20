@@ -28,7 +28,7 @@ mod select;
 pub use describe::{describe_undeclared_parameters, describe_undeclared_parameters_with_conn, infer_param_type_from_expr};
 pub use dml::{bind_row_transition, bind_insert_transition, validate_insert_output, validate_write_columns, bind_output_into, bind_row_insert, bind_delete, bind_insert, bind_insert_with_identity, checked_assignment, bind_update};
 pub use select::{
-    bind_select, collect_rls_predicates, expr_is_raw_json, expr_is_raw_json_in_ctx, lower_select_with_ctx, select_json_col_flags,
+    bind_select, bind_select_into, CopiedIdentity, collect_rls_predicates, expr_is_raw_json, expr_is_raw_json_in_ctx, lower_select_with_ctx, select_json_col_flags,
 };
 pub(crate) use select::{
     exprs_match_group, lower_for_json_scalar, lower_for_xml_scalar,
@@ -191,6 +191,7 @@ pub struct BindContext<'a> {
     pub vars: &'a dyn SessionVarsView,
     pub default_schema: &'a str,
     pub output_object: Option<i64>,
+    copied_identity: Option<CopiedIdentity>,
     output_read_checked: Option<i64>,
     pub merge_action_slot: Option<usize>,
     pub params: Vec<SqlValue>,
@@ -219,6 +220,7 @@ impl<'a> BindContext<'a> {
             vars,
             default_schema: "dbo",
             output_object: None,
+            copied_identity: None,
             output_read_checked: None,
             merge_action_slot: None,
             params: Vec::new(),

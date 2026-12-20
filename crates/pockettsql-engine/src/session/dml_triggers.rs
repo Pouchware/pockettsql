@@ -701,6 +701,20 @@ impl Session {
         }
     }
 
+    fn limit_insert_rows(&mut self, ins: &InsertStmt, rows: &mut Vec<Vec<SqlValue>>) -> Result<(), SqlError> {
+        let total = i64::try_from(rows.len()).map_err(|_| SqlError::internal("Too many rows."))?;
+        let mut keep = total;
+        if let Some(top) = &ins.top {
+            let value = self.eval_expr_typed(&top.expr, None)?;
+            keep = value.top_count(top.percent.then_some(total))?;
+        }
+        if self.rowcount_limit > 0 {
+            keep = keep.min(self.rowcount_limit);
+        }
+        rows.truncate(usize::try_from(keep).map_err(|_| SqlError::internal("Invalid TOP count."))?);
+        Ok(())
+    }
+
     pub(super) fn exec_insert_with_triggers(
         &mut self,
         ins: &InsertStmt,
@@ -778,13 +792,7 @@ impl Session {
                     full_rows.push(vec![SqlValue::Null; io_meta.columns.len()]);
                 }
             }
-            if let Some(top) = &ins.top {
-                let value = self.eval_expr_typed(&top.expr, None)?;
-                let total = i64::try_from(full_rows.len()).map_err(|_| SqlError::internal("Too many rows."))?;
-                let keep = usize::try_from(value.top_count(top.percent.then_some(total))?)
-                    .map_err(|_| SqlError::internal("Invalid TOP count."))?;
-                full_rows.truncate(keep);
-            }
+            self.limit_insert_rows(ins, &mut full_rows)?;
             let count = full_rows.len() as u64;
             self.rowcount = count as i32;
             if !self.nocount {
@@ -839,13 +847,7 @@ impl Session {
                     }
                 }
             }
-            if let Some(top) = &ins.top {
-                let value = self.eval_expr_typed(&top.expr, None)?;
-                let total = i64::try_from(inserted_rows.len()).map_err(|_| SqlError::internal("Too many rows."))?;
-                let keep = usize::try_from(value.top_count(top.percent.then_some(total))?)
-                    .map_err(|_| SqlError::internal("Invalid TOP count."))?;
-                inserted_rows.truncate(keep);
-            }
+            self.limit_insert_rows(ins, &mut inserted_rows)?;
             let pre_max_rowid: i64 = if ins.output.is_some() || meta_opt.is_some() {
                 self.conn
                     .query_row(

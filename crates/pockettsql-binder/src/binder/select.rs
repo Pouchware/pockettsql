@@ -8,7 +8,7 @@ pub fn bind_select(
     vars: &dyn SessionVarsView,
 ) -> Result<BoundQuery, SqlError> {
     let mut ctx = BindContext::new(conn, vars);
-    let mut bound = lower_select_with_ctx(stmt, &mut ctx)?;
+    let mut bound = lower_select(stmt, &mut ctx, vars.rowcount_limit())?;
     bound.params = std::mem::take(&mut ctx.params);
     bound.param_origins = std::mem::take(&mut ctx.param_origins);
     bound.has_volatile_sysvar = ctx.has_volatile_sysvar;
@@ -143,6 +143,16 @@ pub fn lower_select_with_ctx(
     stmt: &SelectStmt,
     ctx: &mut BindContext<'_>,
 ) -> Result<BoundQuery, SqlError> {
+    // A nested relation is not a statement result. Limiting it changes
+    // aggregates, joins and the denominator of an outer TOP PERCENT.
+    lower_select(stmt, ctx, 0)
+}
+
+fn lower_select(
+    stmt: &SelectStmt,
+    ctx: &mut BindContext<'_>,
+    rc: i64,
+) -> Result<BoundQuery, SqlError> {
     let (cte_prefix, _) = lower_ctes_into_prefix(&stmt.ctes, stmt.max_recursion, ctx)?;
 
     let prev_consumed = ctx.order_by_consumed_by_group_sets;
@@ -271,8 +281,8 @@ pub fn lower_select_with_ctx(
         } else {
             format!("__top.\"__pockettsql_top_rnk\" <= tsql_top_limit({top_sql}) ORDER BY __top.\"__pockettsql_top_rnk\" ASC")
         };
-        let rc_limit = if ctx.vars.rowcount_limit() > 0 {
-            format!(" LIMIT {}", ctx.vars.rowcount_limit())
+        let rc_limit = if rc > 0 {
+            format!(" LIMIT {rc}")
         } else {
             String::new()
         };
@@ -292,7 +302,6 @@ pub fn lower_select_with_ctx(
 
     sql.push_str(&order_clause);
 
-    let rc = ctx.vars.rowcount_limit();
     if let Some(off) = &stmt.offset {
         let bo = lower_expr(off, ctx, &scope_for_order)?;
         if let Some(fet) = &stmt.fetch {

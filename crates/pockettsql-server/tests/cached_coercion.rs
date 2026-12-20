@@ -87,3 +87,18 @@ fn bounded_values_have_identical_lengths_on_reuse() {
     }
     assert_eq!(sink.0, [6, 2, 2, 6, 2, 2, 4, 2, 2, 0, 0, 0]);
 }
+
+#[test]
+fn cached_writes_cannot_bypass_session_rowcount() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE Cap(v INT); INSERT Cap VALUES(1),(2),(3)").unwrap();
+    let sql = "UPDATE Cap SET v=@v";
+    let args = [("@v", FastRpcVal::Int(4))];
+    assert!(s.execute_compiled_dml_fast(sql, "@v INT", &args).unwrap().is_some());
+    s.execute_batch("SET ROWCOUNT 1").unwrap();
+    assert!(s.execute_compiled_dml_fast(sql, "@v INT", &args).unwrap().is_none());
+    let out = s.execute_batch("UPDATE Cap SET v=5; SET ROWCOUNT 0; SELECT COUNT(*) FROM Cap WHERE v=5").unwrap();
+    assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(rs) if rs.rows == vec![vec![SqlValue::Int(1)]])));
+    assert!(s.execute_compiled_dml_fast(sql, "@v INT", &args).unwrap().is_some());
+}

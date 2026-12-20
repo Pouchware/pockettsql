@@ -883,3 +883,40 @@ fn invalid_top_never_turns_into_an_unbounded_write() {
     let out = s.execute_batch("DELETE TOP (0.000001) PERCENT FROM LimitTarget; SELECT COUNT(*) FROM LimitTarget").unwrap();
     assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(rs) if rs.rows==vec![vec![SqlValue::Int(2)]])), "{out:?}");
 }
+
+#[test]
+fn rowcount_limits_statement_results_without_truncating_nested_relations() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    let out = s.execute_batch("CREATE TABLE SourceRows(v INT);
+        INSERT SourceRows VALUES(1),(2),(3),(4),(5),(6);
+        CREATE TABLE Limited(id INT IDENTITY(10,2), v INT);
+        SET ROWCOUNT 2;
+        SELECT COUNT(*) FROM (SELECT v FROM SourceRows) AS q;
+        WITH Items AS (SELECT v FROM SourceRows) SELECT SUM(v) FROM Items;
+        INSERT TOP (50) PERCENT Limited(v) SELECT v FROM SourceRows;
+        SELECT CAST(SCOPE_IDENTITY() AS INT);
+        INSERT Limited(v) VALUES(7),(8),(9);
+        SELECT CAST(SCOPE_IDENTITY() AS INT);
+        INSERT TOP (1) Limited(v) VALUES(10),(11),(12);
+        SET ROWCOUNT 0;
+        SELECT COUNT(*) FROM Limited;").unwrap();
+    let values: Vec<_> = out.iter().filter_map(|o| match o {
+        ExecOutput::ResultSet(rs) => Some(rs.rows[0][0].clone()),
+        _ => None,
+    }).collect();
+    assert_eq!(values, [6,21,12,16,5].map(SqlValue::Int));
+}
+
+#[test]
+fn limited_default_values_preserve_declared_defaults_and_rowid_names() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    let out = s.execute_batch("CREATE TABLE DefaultsOnly(id INT IDENTITY PRIMARY KEY,
+            rowid INT DEFAULT 17, v INT DEFAULT 42);
+        INSERT TOP (0) DefaultsOnly DEFAULT VALUES;
+        INSERT TOP (50) PERCENT DefaultsOnly DEFAULT VALUES;
+        SELECT id,rowid,v FROM DefaultsOnly").unwrap();
+    assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(rs) if
+        rs.rows == vec![vec![SqlValue::Int(1),SqlValue::Int(17),SqlValue::Int(42)]])), "{out:?}");
+}

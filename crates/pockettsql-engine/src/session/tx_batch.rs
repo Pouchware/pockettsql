@@ -1196,7 +1196,8 @@ impl Session {
                 params![oid],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .ok();
+            .optional()
+            .map_err(|e| self.map_sqlite_err(e))?;
         let Some((tname, phys)) = meta_info else {
             return Ok(Vec::new());
         };
@@ -1212,14 +1213,17 @@ impl Session {
                 sqlite_table_ref(&phys),
                 rewritten_where
             );
-            if let Ok(mut st) = self.conn.prepare(&probe_sql)
-                && let Ok(mut rows) = st.query(rusqlite::params_from_iter(probe_params.iter()))
-            {
-                while let Ok(Some(r)) = rows.next() {
-                    if let Ok(rid) = r.get::<_, i64>(0) {
-                        target_row_keys.push(rid.to_string());
-                    }
-                }
+            // The lock probe is an optimization. If it cannot enumerate
+            // every row, discard the entire prefix and lock the table.
+            let probe = || -> rusqlite::Result<Vec<String>> {
+                let mut st = self.conn.prepare(&probe_sql)?;
+                let rows = st.query_map(rusqlite::params_from_iter(probe_params.iter()), |r| {
+                    r.get::<_, i64>(0).map(|rid| rid.to_string())
+                })?;
+                rows.collect()
+            };
+            if let Ok(keys) = probe() {
+                target_row_keys = keys;
             }
         }
         if target_row_keys.is_empty() {
@@ -1227,7 +1231,7 @@ impl Session {
         }
 
         if self.isolation_level == IsolationLevel::Snapshot
-            && let Some(snap_ver) = self.tx_snapshot_ver
+            && let Some(snap_ver) = &self.tx_snapshot_ver
         {
             for rk in &target_row_keys {
                 self.instance.snapshot_manager.check_write_conflict(

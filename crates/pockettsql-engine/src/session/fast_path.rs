@@ -517,6 +517,7 @@ impl Session {
             || self.implicit_transactions
             || self.lock_timeout_ms >= 0
             || self.instance.lock_manager.has_holders()
+            || self.instance.snapshot_manager.has_snapshot_activity()
             || self.trancount != 0
             || self.tx_had_ddl
             || !self.tx_staged_ops.is_empty()

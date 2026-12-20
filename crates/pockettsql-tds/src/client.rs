@@ -202,7 +202,6 @@ struct WireCol {
     meta: ColumnMeta,
     type_id: u8,
     kind: WireColKind,
-    scale: u8,
 }
 
 fn parse_data_source(ds: &str) -> String {
@@ -619,7 +618,6 @@ fn read_colmetadata(buf: &[u8], pos: &mut usize) -> Result<Vec<WireCol>, SqlErro
         let nullable = (flags & 0x0001) != 0;
         let is_identity = (flags & 0x0010) != 0;
         let type_id = read_u8(buf, pos)?;
-        let mut scale_val = 7u8;
         let mut utf8 = false;
         let (sql_type, kind) = match type_id {
             0x30 => (SqlType::TinyInt, WireColKind::Fixed(1)),
@@ -659,13 +657,13 @@ fn read_colmetadata(buf: &[u8], pos: &mut usize) -> Result<Vec<WireCol>, SqlErro
             0x6F => {
                 let mlen = read_u8(buf, pos)?;
                 let scale = if mlen <= 4 { 0 } else { 3 };
+                crate::temporal::width(scale)?;
                 (SqlType::DateTime2(scale), WireColKind::Var1Byte) // DATETIMN
             }
             0x6A | 0x6C => {
                 let _mlen = read_u8(buf, pos)?;
                 let precision = read_u8(buf, pos)?;
                 let scale = read_u8(buf, pos)?;
-                scale_val = scale;
                 (SqlType::Decimal { precision, scale }, WireColKind::Var1Byte)
             }
             0x24 => {
@@ -675,17 +673,17 @@ fn read_colmetadata(buf: &[u8], pos: &mut usize) -> Result<Vec<WireCol>, SqlErro
             0x28 => (SqlType::Date, WireColKind::Var1Byte),
             0x29 => {
                 let scale = read_u8(buf, pos)?;
-                scale_val = scale;
+                crate::temporal::width(scale)?;
                 (SqlType::Time(scale), WireColKind::Var1Byte)
             }
             0x2A => {
                 let scale = read_u8(buf, pos)?;
-                scale_val = scale;
+                crate::temporal::width(scale)?;
                 (SqlType::DateTime2(scale), WireColKind::Var1Byte)
             }
             0x2B => {
                 let scale = read_u8(buf, pos)?;
-                scale_val = scale;
+                crate::temporal::width(scale)?;
                 (SqlType::DateTimeOffset(scale), WireColKind::Var1Byte)
             }
             0xE7 | 0xEF => {
@@ -775,7 +773,6 @@ fn read_colmetadata(buf: &[u8], pos: &mut usize) -> Result<Vec<WireCol>, SqlErro
             meta: ColumnMeta::new(col_name, sql_type, nullable, is_identity),
             type_id,
             kind,
-            scale: scale_val,
         });
     }
     Ok(cols)
@@ -789,28 +786,11 @@ fn read_col_value(buf: &[u8], pos: &mut usize, wc: &WireCol) -> Result<SqlValue,
             return Ok(SqlValue::Null);
         }
         let payload = read_slice(buf, pos, total)?;
-        if payload.len() < 2 {
-            return Ok(SqlValue::Null);
+        if payload.len() < 2 || usize::from(payload[1]) > payload.len() - 2 {
+            return Err(SqlError::syntax("Invalid SQL_VARIANT payload.", 1));
         }
-        let base_type = payload[0];
-        let prop_len = payload[1] as usize;
-        let data = &payload[2 + prop_len.min(payload.len() - 2)..];
-        let ty = match base_type {
-            0x30 => SqlType::TinyInt,
-            0x32 => SqlType::Bit,
-            0x34 => SqlType::SmallInt,
-            0x38 => SqlType::Int,
-            0x7F => SqlType::BigInt,
-            0x3B => SqlType::Real,
-            0x3E => SqlType::Float,
-            0x24 => SqlType::UniqueIdentifier,
-            0x28 => SqlType::Date,
-            0xE7 | 0xEF => SqlType::NVarChar(None),
-            0xA7 | 0xAF => SqlType::VarChar(None),
-            0xA5 | 0xAD => SqlType::VarBinary(None),
-            _ => SqlType::VarBinary(None),
-        };
-        return decode_typed_bytes(&ty, base_type, 7, false, data);
+        let (props, data) = payload[2..].split_at(usize::from(payload[1]));
+        return crate::rpc::decode_ssvariant(payload[0], props, data);
     }
 
     let raw: Option<&[u8]> = match wc.kind {
@@ -843,7 +823,7 @@ fn read_col_value(buf: &[u8], pos: &mut usize, wc: &WireCol) -> Result<SqlValue,
                 if is_unicode {
                     return Ok(SqlValue::String(decode_utf16le(slice)));
                 }
-                return decode_typed_bytes(&wc.meta.sql_type, wc.type_id, wc.scale, wc.utf8, slice);
+                return decode_typed_bytes(&wc.meta.sql_type, wc.type_id, wc.utf8, slice);
             }
         }
         WireColKind::Plp => {
@@ -860,28 +840,18 @@ fn read_col_value(buf: &[u8], pos: &mut usize, wc: &WireCol) -> Result<SqlValue,
                 let slice = read_slice(buf, pos, chunk_len)?;
                 acc.extend_from_slice(slice);
             }
-            return decode_typed_bytes(&wc.meta.sql_type, wc.type_id, wc.scale, wc.utf8, &acc);
+            return decode_typed_bytes(&wc.meta.sql_type, wc.type_id, wc.utf8, &acc);
         }
     };
     match raw {
         None => Ok(SqlValue::Null),
-        Some(bytes) => decode_typed_bytes(&wc.meta.sql_type, wc.type_id, wc.scale, wc.utf8, bytes),
+        Some(bytes) => decode_typed_bytes(&wc.meta.sql_type, wc.type_id, wc.utf8, bytes),
     }
-}
-
-fn time_ticks_to_100ns(bytes: &[u8], scale: u8) -> u64 {
-    let mut tbuf = [0u8; 8];
-    let clen = bytes.len().min(5);
-    tbuf[..clen].copy_from_slice(&bytes[..clen]);
-    let raw = u64::from_le_bytes(tbuf);
-    let mul = 10_u64.pow(7_u32.saturating_sub(scale.min(7) as u32));
-    raw.saturating_mul(mul)
 }
 
 fn decode_typed_bytes(
     ty: &SqlType,
     type_id: u8,
-    scale: u8,
     utf8: bool,
     bytes: &[u8],
 ) -> Result<SqlValue, SqlError> {
@@ -980,69 +950,8 @@ fn decode_typed_bytes(
             }
         }
         SqlType::VarBinary(_) | SqlType::Binary(_) => Ok(SqlValue::Binary(bytes.to_vec())),
-        SqlType::Date => {
-            let days = u32::from_le_bytes([
-                bytes.first().copied().unwrap_or(0),
-                bytes.get(1).copied().unwrap_or(0),
-                bytes.get(2).copied().unwrap_or(0),
-                0,
-            ]);
-            let base = NaiveDate::from_ymd_opt(1, 1, 1).unwrap();
-            let d = base + chrono::Duration::days(days as i64);
-            Ok(SqlValue::Date(d))
-        }
-        SqlType::Time(_) => {
-            let ticks = time_ticks_to_100ns(bytes, scale);
-            let secs = (ticks / 10_000_000) as u32;
-            let nanos = ((ticks % 10_000_000) * 100) as u32;
-            let t = NaiveTime::from_num_seconds_from_midnight_opt(secs, nanos)
-                .unwrap_or_else(|| NaiveTime::from_hms_opt(0, 0, 0).unwrap());
-            let d = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
-            Ok(SqlValue::DateTime2(d.and_time(t)))
-        }
-        SqlType::DateTime2(_) => {
-            let tlen = bytes.len().saturating_sub(3);
-            let ticks = time_ticks_to_100ns(&bytes[..tlen], scale);
-            let d_off = tlen;
-            let days = if bytes.len() >= d_off + 3 {
-                u32::from_le_bytes([bytes[d_off], bytes[d_off + 1], bytes[d_off + 2], 0])
-            } else {
-                0
-            };
-            let base = NaiveDate::from_ymd_opt(1, 1, 1).unwrap();
-            let d = base + chrono::Duration::days(days as i64);
-            let secs = (ticks / 10_000_000) as u32;
-            let nanos = ((ticks % 10_000_000) * 100) as u32;
-            let t = NaiveTime::from_num_seconds_from_midnight_opt(secs, nanos)
-                .unwrap_or_else(|| NaiveTime::from_hms_opt(0, 0, 0).unwrap());
-            Ok(SqlValue::DateTime2(d.and_time(t)))
-        }
-        SqlType::DateTimeOffset(_) => {
-            let tlen = bytes.len().saturating_sub(5);
-            let ticks = time_ticks_to_100ns(&bytes[..tlen], scale);
-            let d_off = tlen;
-            let days = if bytes.len() >= d_off + 3 {
-                u32::from_le_bytes([bytes[d_off], bytes[d_off + 1], bytes[d_off + 2], 0])
-            } else {
-                0
-            };
-            let off_i = d_off + 3;
-            let off = if bytes.len() >= off_i + 2 {
-                i16::from_le_bytes([bytes[off_i], bytes[off_i + 1]])
-            } else {
-                0
-            };
-            let base = NaiveDate::from_ymd_opt(1, 1, 1).unwrap();
-            let d = base + chrono::Duration::days(days as i64);
-            let secs = (ticks / 10_000_000) as u32;
-            let nanos = ((ticks % 10_000_000) * 100) as u32;
-            let t = NaiveTime::from_num_seconds_from_midnight_opt(secs, nanos)
-                .unwrap_or_else(|| NaiveTime::from_hms_opt(0, 0, 0).unwrap());
-            Ok(SqlValue::DateTimeOffset {
-                dt: d.and_time(t),
-                offset_minutes: off,
-            })
-        }
+        SqlType::Date | SqlType::Time(_) | SqlType::DateTime2(_) | SqlType::DateTimeOffset(_) =>
+            crate::temporal::decode(ty, bytes),
         _ => Ok(SqlValue::String(decode_utf16le(bytes))),
     }
 }

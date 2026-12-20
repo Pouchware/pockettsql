@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use chrono::Timelike;
+use chrono::Datelike;
 use pockettsql_engine::FastCellRef;
 use pockettsql_types::{
     ColumnCryptoMeta, ColumnMeta, SqlError, SqlType, SqlValue, guid_to_bytes_le,
@@ -447,14 +447,9 @@ fn write_type_info_with_collation(buf: &mut Vec<u8>, ty: &SqlType, collation: [u
             buf.push(0x29); // TIMETYPE
             buf.push((*s).min(7));
         }
-        SqlType::DateTime | SqlType::SmallDateTime | SqlType::DateTime2(_) => {
-            buf.push(0x2A); // DATETIME2NTYPE
-            buf.push(7);
-        }
-        SqlType::DateTimeOffset(_) => {
-            buf.push(0x2B); // DATETIMEOFFSETNTYPE
-            buf.push(7);
-        }
+        SqlType::DateTime | SqlType::SmallDateTime => buf.extend_from_slice(&[0x2A, 7]),
+        SqlType::DateTime2(s) => buf.extend_from_slice(&[0x2A, *s]),
+        SqlType::DateTimeOffset(s) => buf.extend_from_slice(&[0x2B, *s]),
         SqlType::Xml => {
             buf.push(0xF1); // XMLTYPE
             buf.push(0x00); // SchemaPresent = 0
@@ -600,17 +595,8 @@ fn write_binary(buf: &mut Vec<u8>, ty: &SqlType, raw: &[u8], max_body: usize) ->
 }
 
 fn write_time(buf: &mut Vec<u8>, ty: &SqlType, t: chrono::NaiveTime) -> Result<(), SqlError> {
-    let SqlType::Time(s) = ty else { return Err(SqlError::internal("Expected TIME type.")); };
-    let scale = (*s).min(7);
-    let nbytes: usize = match scale {
-        0..=2 => 3,
-        3..=4 => 4,
-        _ => 5,
-    };
-    let ticks = ticks_100ns_in_day(t) / 10_u64.pow(7 - scale as u32);
-    buf.push(nbytes as u8);
-    buf.extend_from_slice(&ticks.to_le_bytes()[..nbytes]);
-    Ok(())
+    let dt = chrono::NaiveDate::from_ymd_opt(1900, 1, 1).unwrap().and_time(t);
+    crate::temporal::encode(buf, ty, dt, 0, false)
 }
 
 pub fn write_type_value(buf: &mut Vec<u8>, ty: &SqlType, val: &SqlValue) -> Result<(), SqlError> {
@@ -713,7 +699,7 @@ pub fn write_type_value_with_max_body(
                 SqlValue::DateTime2(dt) => dt.date(),
                 _ => return Err(SqlError::internal("Invalid DATE cell.")),
             };
-            let days = days_since_0001_01_01(d);
+            let days = days_since_0001_01_01(d)?;
             buf.push(3);
             buf.extend_from_slice(&days.to_le_bytes()[..3]);
         }
@@ -746,11 +732,7 @@ pub fn write_type_value_with_max_body(
                 SqlValue::Date(d) => d.and_hms_opt(0, 0, 0).unwrap(),
                 _ => return Err(SqlError::internal("Invalid datetime cell.")),
             };
-            let days = days_since_0001_01_01(dt.date());
-            let ticks = ticks_100ns_in_day(dt.time());
-            buf.push(8);
-            buf.extend_from_slice(&ticks.to_le_bytes()[..5]);
-            buf.extend_from_slice(&days.to_le_bytes()[..3]);
+            crate::temporal::encode(buf, ty, dt, 0, false)?;
         }
         SqlType::DateTimeOffset(_) => {
             let (dt, offset) = match val {
@@ -758,12 +740,7 @@ pub fn write_type_value_with_max_body(
                 SqlValue::DateTime2(dt) => (*dt, 0),
                 _ => return Err(SqlError::internal("Invalid datetimeoffset cell.")),
             };
-            let days = days_since_0001_01_01(dt.date());
-            let ticks = ticks_100ns_in_day(dt.time());
-            buf.push(10);
-            buf.extend_from_slice(&ticks.to_le_bytes()[..5]);
-            buf.extend_from_slice(&days.to_le_bytes()[..3]);
-            buf.extend_from_slice(&offset.to_le_bytes());
+            crate::temporal::encode(buf, ty, dt, offset, false)?;
         }
         SqlType::SqlVariant => {
             let (base_ty, inner_val): (SqlType, &SqlValue) = match val {
@@ -817,21 +794,26 @@ fn write_ssvariant_value(buf: &mut Vec<u8>, base_ty: &SqlType, val: &SqlValue) -
                 SqlValue::DateTime2(dt) => dt.date(),
                 _ => return Err(SqlError::internal("Invalid DATE cell.")),
             };
-            let days = days_since_0001_01_01(d);
+            let days = days_since_0001_01_01(d)?;
             data.extend_from_slice(&days.to_le_bytes()[..3]);
         }
-        SqlType::DateTime | SqlType::SmallDateTime | SqlType::DateTime2(_) => {
-            base_type_id = 0x2A;
-            props.push(7);
-            let dt = match val {
-                SqlValue::DateTime2(dt) => *dt,
-                SqlValue::Date(d) => d.and_hms_opt(0, 0, 0).unwrap(),
-                _ => return Err(SqlError::internal("Invalid datetime cell.")),
+        SqlType::Time(_) | SqlType::DateTime | SqlType::SmallDateTime
+        | SqlType::DateTime2(_) | SqlType::DateTimeOffset(_) => {
+            let (id, scale) = match base_ty {
+                SqlType::Time(s) => (0x29, *s),
+                SqlType::DateTimeOffset(s) => (0x2B, *s),
+                SqlType::DateTime2(s) => (0x2A, *s),
+                _ => (0x2A, 7),
             };
-            let days = days_since_0001_01_01(dt.date());
-            let ticks = ticks_100ns_in_day(dt.time());
-            data.extend_from_slice(&ticks.to_le_bytes()[..5]);
-            data.extend_from_slice(&days.to_le_bytes()[..3]);
+            base_type_id = id;
+            props.push(scale);
+            let (dt, offset) = match val {
+                SqlValue::DateTime2(dt) => (*dt, 0),
+                SqlValue::Date(d) => (d.and_hms_opt(0, 0, 0).unwrap(), 0),
+                SqlValue::DateTimeOffset { dt, offset_minutes } => (*dt, *offset_minutes),
+                _ => return Err(SqlError::internal("Invalid temporal variant.")),
+            };
+            crate::temporal::encode(&mut data, base_ty, dt, offset, true)?;
         }
         _ => {
             base_type_id = 0xE7;
@@ -877,15 +859,11 @@ pub fn write_plp_bytes_aligned(buf: &mut Vec<u8>, raw: &[u8], max_body: usize) {
     buf.extend_from_slice(&0_u32.to_le_bytes()); // PLP terminator
 }
 
-fn days_since_0001_01_01(d: chrono::NaiveDate) -> u32 {
-    let epoch = chrono::NaiveDate::from_ymd_opt(1, 1, 1).unwrap();
-    (d - epoch).num_days().max(0) as u32
-}
-
-fn ticks_100ns_in_day(t: chrono::NaiveTime) -> u64 {
-    let secs = t.num_seconds_from_midnight() as u64;
-    let nanos = t.nanosecond() as u64;
-    secs * 10_000_000 + (nanos / 100)
+fn days_since_0001_01_01(d: chrono::NaiveDate) -> Result<u32, SqlError> {
+    if !(1..=9999).contains(&d.year()) {
+        return Err(SqlError::conversion_failed(&d.to_string(), "date"));
+    }
+    Ok((d.num_days_from_ce() - 1) as u32)
 }
 
 /// Borrow SQLite text and binary directly. Stack values share the normal

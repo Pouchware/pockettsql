@@ -1,3 +1,4 @@
+mod temporal;
 mod ansi;
 pub mod bulk;
 pub mod client;

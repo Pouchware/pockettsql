@@ -1190,7 +1190,7 @@ impl Session {
             }
             let count = rows.len() as u64;
             self.rowcount = count as i32;
-            if bound.track_identity {
+            if bound.track_identity && count > 0 {
                 let lid = self.conn.last_insert_rowid();
                 self.last_identity = Some(lid);
                 self.scope_identity = Some(lid);
@@ -1284,7 +1284,7 @@ impl Session {
                         .snapshot_manager
                         .record_commit(&db_now, &[(oid, "__table__".into())]);
                 }
-                let lid = if bound.track_identity {
+                let lid = if bound.track_identity && n > 0 {
                     Some(self.conn.last_insert_rowid())
                 } else {
                     None
@@ -1399,7 +1399,7 @@ impl Session {
         Some(match res {
             Ok(Ok((affected, lid))) => {
                 self.db_write_epoch.fetch_add(1, Ordering::Release);
-                Ok((affected, bound.track_identity.then_some(lid)))
+                Ok((affected, (bound.track_identity && affected > 0).then_some(lid)))
             }
             Ok(Err(sqlite_err)) => Err(self.map_sqlite_err_for_write(sqlite_err, bound)),
             Err(sql_err) => Err(sql_err),

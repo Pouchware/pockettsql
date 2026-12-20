@@ -1420,11 +1420,20 @@ pub(super) fn bind_fast_rpc_param_raw(
 }
 
 #[inline]
-fn checked_integer_cell(value: i64, expected: &SqlType) -> Result<FastCellRef<'static>, SqlError> {
-    if matches!(expected, SqlType::Int) && i32::try_from(value).is_err() {
-        return Err(SqlError::arithmetic_overflow("Arithmetic overflow error converting expression to data type int."));
-    }
-    Ok(FastCellRef::Int(value))
+fn numeric_cell(val: rusqlite::types::ValueRef<'_>, expected: &SqlType) -> Result<FastCellRef<'static>, SqlError> {
+    use pockettsql_binder::lower::decode_numeric;
+    Ok(match decode_numeric(val, expected)? {
+        SqlValue::Null => FastCellRef::Null,
+        SqlValue::Bit(v) => FastCellRef::Bit(v),
+        SqlValue::TinyInt(v) => FastCellRef::Int(i64::from(v)),
+        SqlValue::SmallInt(v) => FastCellRef::Int(i64::from(v)),
+        SqlValue::Int(v) => FastCellRef::Int(i64::from(v)),
+        SqlValue::BigInt(v) => FastCellRef::Int(v),
+        SqlValue::Float(v) => FastCellRef::Float(v),
+        SqlValue::Real(v) => FastCellRef::Float(f64::from(v)),
+        SqlValue::Decimal(d) => FastCellRef::Decimal(d),
+        v => FastCellRef::Owned(v),
+    })
 }
 
 #[inline(always)]
@@ -1441,7 +1450,7 @@ unsafe fn read_fast_cell_direct<'a>(
     }
     match kind {
         FastColKind::Int if col_ty == ffi::SQLITE_INTEGER => {
-            checked_integer_cell(unsafe { ffi::sqlite3_column_int64(raw_stmt, col_idx) }, expected)
+            numeric_cell(rusqlite::types::ValueRef::Integer(unsafe { ffi::sqlite3_column_int64(raw_stmt, col_idx) }), expected)
         }
         FastColKind::Text if col_ty == ffi::SQLITE_TEXT => {
             let ptr = unsafe { ffi::sqlite3_column_text(raw_stmt, col_idx) };
@@ -1452,12 +1461,6 @@ unsafe fn read_fast_cell_direct<'a>(
                 let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
                 Ok(FastCellRef::Str(std::str::from_utf8(slice).unwrap_or("")))
             }
-        }
-        FastColKind::Bit if col_ty == ffi::SQLITE_INTEGER => {
-            Ok(FastCellRef::Bit(unsafe { ffi::sqlite3_column_int64(raw_stmt, col_idx) } != 0))
-        }
-        FastColKind::Float if col_ty == ffi::SQLITE_FLOAT => {
-            Ok(FastCellRef::Float(unsafe { ffi::sqlite3_column_double(raw_stmt, col_idx) }))
         }
         FastColKind::Blob if col_ty == ffi::SQLITE_BLOB => {
             let ptr = unsafe { ffi::sqlite3_column_blob(raw_stmt, col_idx) } as *const u8;
@@ -1486,57 +1489,7 @@ pub(super) fn sqlite_value_ref_to_fast_cell<'a>(
         return Ok(FastCellRef::Null);
     }
     match expected {
-        SqlType::Bit => match val {
-            ValueRef::Integer(i) => Ok(FastCellRef::Bit(i != 0)),
-            ValueRef::Real(f) => Ok(FastCellRef::Bit(f != 0.0)),
-            ValueRef::Text(t) => {
-                let s = std::str::from_utf8(t).unwrap_or("");
-                Ok(FastCellRef::Bit(s == "1" || s.eq_ignore_ascii_case("true")))
-            }
-            _ => Ok(FastCellRef::Bit(false)),
-        },
-        SqlType::TinyInt | SqlType::SmallInt | SqlType::Int | SqlType::BigInt | SqlType::Null => {
-            match val {
-                ValueRef::Integer(i) => checked_integer_cell(i, expected),
-                ValueRef::Real(f) => checked_integer_cell(f as i64, expected),
-                ValueRef::Text(t) => {
-                    let s = std::str::from_utf8(t).unwrap_or("0").trim();
-                    checked_integer_cell(s.parse().unwrap_or(0), expected)
-                }
-                _ => Ok(FastCellRef::Int(0)),
-            }
-        }
-        SqlType::Real | SqlType::Float => match val {
-            ValueRef::Real(f) => Ok(FastCellRef::Float(f)),
-            ValueRef::Integer(i) => Ok(FastCellRef::Float(i as f64)),
-            ValueRef::Text(t) => {
-                let s = std::str::from_utf8(t).unwrap_or("0").trim();
-                Ok(FastCellRef::Float(s.parse().unwrap_or(0.0)))
-            }
-            _ => Ok(FastCellRef::Float(0.0)),
-        },
-        SqlType::Decimal { scale, .. } => {
-            let dec = match val {
-                ValueRef::Text(t) => {
-                    let s = std::str::from_utf8(t).unwrap_or("0");
-                    SqlDecimal::parse(s)?
-                }
-                ValueRef::Integer(i) => SqlDecimal::from_i64(i),
-                _ => return Ok(FastCellRef::Owned(sqlite_value_to_sql_value(val, expected)?)),
-            };
-            Ok(FastCellRef::Decimal(dec.rescale(*scale)?))
-        }
-        SqlType::Money | SqlType::SmallMoney => {
-            let dec = match val {
-                ValueRef::Text(t) => {
-                    let s = std::str::from_utf8(t).unwrap_or("0");
-                    SqlDecimal::parse_money(s, false)?
-                }
-                ValueRef::Integer(i) => SqlDecimal::from_i64(i),
-                _ => return Ok(FastCellRef::Owned(sqlite_value_to_sql_value(val, expected)?)),
-            };
-            Ok(FastCellRef::Decimal(dec.rescale(4)?))
-        }
+        ty if ty.is_numeric() || *ty == SqlType::Null => numeric_cell(val, ty),
         SqlType::UniqueIdentifier => match val {
             ValueRef::Blob(b) if b.len() == 16 => {
                 let arr: [u8; 16] = b.try_into().unwrap();
@@ -3629,5 +3582,29 @@ mod parallel_gb_tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod numeric_path_tests {
+    use super::*;
+    use rusqlite::types::ValueRef;
+
+    #[test]
+    fn buffered_and_streamed_reject_the_same_invalid_cells() {
+        for (cell, ty) in [
+            (ValueRef::Integer(256), SqlType::TinyInt),
+            (ValueRef::Integer(-32769), SqlType::SmallInt),
+            (ValueRef::Real(9223372036854775808.0), SqlType::BigInt),
+            (ValueRef::Text(b"unknown"), SqlType::Int),
+            (ValueRef::Text(b"12.995"), SqlType::Decimal { precision: 3, scale: 2 }),
+            (ValueRef::Text(b"214748.3648"), SqlType::SmallMoney),
+            (ValueRef::Blob(&[0xff]), SqlType::Int),
+            (ValueRef::Text(b"nan"), SqlType::Float),
+        ] {
+            let buffered = sqlite_value_to_sql_value(cell, &ty).unwrap_err();
+            let streamed = sqlite_value_ref_to_fast_cell(cell, &ty).unwrap_err();
+            assert_eq!(buffered.number, streamed.number, "{ty:?}");
+        }
     }
 }

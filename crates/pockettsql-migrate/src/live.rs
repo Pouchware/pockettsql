@@ -90,19 +90,24 @@ pub async fn migrate_live(opts: &LiveMigrateOptions) -> Result<MigrationReport, 
         ));
     }
 
-    if opts.dry_run {
-        let mut results = Vec::with_capacity(target_dbs.len());
-        for db_name in &target_dbs {
-            let mut extracted = extract_live_database(&mut client, db_name).await?;
-            if let Some(target_name) = resolve_target_db_name(&opts.rename_dbs, db_name) {
-                extracted.name = target_name;
-            }
-            results.push(validate_dry_run(&extracted));
+    let mut models = Vec::with_capacity(target_dbs.len());
+    let mut targets = HashSet::new();
+    for db_name in &target_dbs {
+        let mut extracted = extract_live_database(&mut client, db_name).await?;
+        if let Some(target_name) = resolve_target_db_name(&opts.rename_dbs, db_name) {
+            extracted.name = target_name;
         }
+        if !targets.insert(extracted.name.to_ascii_lowercase()) {
+            return Err(SqlError::internal(format!("Multiple sources map to target '{}'.", extracted.name)));
+        }
+        crate::loader::foreign_key_order(&extracted)?;
+        models.push(extracted);
+    }
+    if opts.dry_run {
         return Ok(MigrationReport {
             mode: "live".to_string(),
             dry_run: true,
-            databases: results,
+            databases: models.iter().map(validate_dry_run).collect(),
         });
     }
 
@@ -111,11 +116,8 @@ pub async fn migrate_live(opts: &LiveMigrateOptions) -> Result<MigrationReport, 
     let mut results = Vec::with_capacity(target_dbs.len());
     let batch_sz = opts.batch_size.max(1);
 
-    for db_name in &target_dbs {
-        let mut extracted = extract_live_database(&mut client, db_name).await?;
-        if let Some(target_name) = resolve_target_db_name(&opts.rename_dbs, db_name) {
-            extracted.name = target_name;
-        }
+    for (db_name, extracted) in target_dbs.iter().zip(models) {
+        client.use_database(db_name).await?;
         let mut sess = create_target_database(&engine, &extracted, opts.replace)?;
 
         let mut warnings = extracted.warnings.clone();
@@ -227,6 +229,17 @@ fn val_as_i64(v: &SqlValue) -> Option<i64> {
         SqlValue::String(s) => s.trim().parse::<i64>().ok(),
         _ => None,
     }
+}
+
+fn require_enforced(row: &[SqlValue], name_index: usize, range: std::ops::Range<usize>) -> Result<(), SqlError> {
+    let name = row.get(name_index).ok_or_else(|| SqlError::internal("Missing constraint name."))?;
+    let flags = row.get(range).ok_or_else(|| SqlError::internal("Missing enforcement metadata."))?;
+    if flags.iter().any(|v| !matches!(v, SqlValue::Bit(false) | SqlValue::Int(0) | SqlValue::TinyInt(0))) {
+        return Err(SqlError::internal(format!(
+            "Cannot preserve disabled or untrusted metadata for '{}'.", val_as_str(name)
+        )));
+    }
+    Ok(())
 }
 
 fn val_as_bool(v: &SqlValue) -> bool {
@@ -518,12 +531,13 @@ pub async fn extract_live_database(
     // Check constraints
     {
         let ck_rs = client.query(
-            "SELECT parent_object_id, name, definition FROM sys.check_constraints;",
+            "SELECT parent_object_id, name, definition, is_disabled, is_not_trusted FROM sys.check_constraints;",
         ).await?;
         for r in ck_rs.rows {
             if let Some(oid) = r.first().and_then(val_as_i64)
                 && let Some(&ti) = tbl_by_oid.get(&oid)
             {
+                require_enforced(&r, 1, 3..5)?;
                 tables[ti].check_constraints.push(CheckConstraintDef {
                     name: val_as_str(&r[1]),
                     definition: val_as_str(&r[2]),
@@ -534,7 +548,7 @@ pub async fn extract_live_database(
 
     // A missing filter can turn a filtered unique index into a different constraint.
     let idx_rs = client.query(
-        "SELECT i.object_id, i.index_id, i.name, i.type, i.is_unique, i.is_primary_key, i.is_unique_constraint, i.filter_definition, i.has_filter
+        "SELECT i.object_id, i.index_id, i.name, i.type, i.is_unique, i.is_primary_key, i.is_unique_constraint, i.filter_definition, i.has_filter, i.is_disabled
          FROM sys.indexes i
          JOIN sys.tables t ON t.object_id = i.object_id
          WHERE t.is_ms_shipped = 0 AND i.index_id > 0 AND i.name IS NOT NULL
@@ -581,6 +595,7 @@ pub async fn extract_live_database(
             continue;
         };
         let iid = r.get(1).and_then(val_as_i64).unwrap_or(0);
+        require_enforced(&r, 2, 9..10)?;
         let name = val_as_str(&r[2]);
         let idx_type = r.get(3).and_then(val_as_i64).unwrap_or(2);
         let is_unique = r.get(4).is_some_and(val_as_bool);
@@ -624,7 +639,7 @@ pub async fn extract_live_database(
     let fk_rs = client
         .query(
             "SELECT fk.object_id, fk.name, fk.parent_object_id, fk.referenced_object_id,
-                    fk.delete_referential_action, fk.update_referential_action
+                    fk.delete_referential_action, fk.update_referential_action, fk.is_disabled, fk.is_not_trusted
              FROM sys.foreign_keys fk
              ORDER BY fk.object_id;",
         )
@@ -660,6 +675,7 @@ pub async fn extract_live_database(
         let Some(fk_oid) = r.first().and_then(val_as_i64) else {
             continue;
         };
+        require_enforced(&r, 1, 6..8)?;
         let fk_name = val_as_str(&r[1]);
         let p_oid = r.get(2).and_then(val_as_i64).unwrap_or(0);
         let r_oid = r.get(3).and_then(val_as_i64).unwrap_or(0);

@@ -82,6 +82,7 @@ pub fn migrate_bacpac(opts: &BacpacMigrateOptions) -> Result<MigrationReport, Sq
         });
 
     let migrated = parse_bacpac_model(&db_name, &model_xml)?;
+    crate::loader::foreign_key_order(&migrated)?;
 
     let mut bcp_map = HashMap::new();
     for t in &migrated.tables {

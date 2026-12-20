@@ -953,3 +953,44 @@ fn archive_preflight_rejects_unmapped_ambiguous_or_truncated_input_before_replac
         }
     }
 }
+
+#[tokio::test]
+async fn migration_orders_foreign_keys_and_preflights_before_replacement() {
+    let dir = TempDirGuard::new("pql_fk_order");
+    let (addr, _, server) = start_server_with_options(ServerOptions {
+        addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        storage: ServerStorage::Directory(dir.path().join("source")),
+        ..Default::default()
+    }).await.unwrap();
+    let source = format!("Server=127.0.0.1,{};User Id=sa;Password=;Encrypt=Disable", addr.port());
+    let mut client = TdsClient::connect(TdsClientConfig::parse(&source).unwrap()).await.unwrap();
+    for sql in [
+        "CREATE DATABASE Chain", "USE Chain",
+        "CREATE TABLE Z(id INT PRIMARY KEY)",
+        "CREATE TABLE M(id INT PRIMARY KEY, z INT REFERENCES Z(id))",
+        "CREATE TABLE A(id INT PRIMARY KEY, m INT REFERENCES M(id))",
+        "INSERT Z VALUES(1)", "INSERT M VALUES(2,1)", "INSERT A VALUES(3,2)",
+    ] {
+        client.query(sql).await.unwrap();
+    }
+    let mut opts = LiveMigrateOptions {
+        source, databases: vec!["Chain".into()], data_dir: dir.path().join("target"),
+        replace: true, verify: true, ..Default::default()
+    };
+    migrate_live(&opts).await.unwrap();
+    {
+        let engine = Engine::new(Instance::open_dir(&opts.data_dir).unwrap());
+        let mut session = engine.open_session("Chain", "sa").unwrap();
+        for sql in ["DELETE FROM Z", "DELETE FROM M", "INSERT A VALUES(7,42)"] {
+            assert_eq!(session.execute_batch(sql).expect_err(sql).number, 547);
+        }
+    }
+    opts.data_dir = dir.path().join("untouched");
+    opts.databases.push("Chain".into());
+    assert!(migrate_live(&opts).await.unwrap_err().to_string().contains("Multiple sources"));
+    opts.databases.pop();
+    client.query("ALTER TABLE A NOCHECK CONSTRAINT ALL").await.unwrap();
+    assert!(migrate_live(&opts).await.unwrap_err().to_string().contains("disabled or untrusted"));
+    assert!(!opts.data_dir.exists());
+    server.abort();
+}

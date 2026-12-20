@@ -10,6 +10,22 @@ fn ident(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))
 }
 
+// Only remove triggers owned by this table. Trigger names are schema-wide.
+pub fn remove_rowversion(conn: &Connection, phys: &str, column: &str) -> Result<(), SqlError> {
+    for suffix in ["ins", "upd"] {
+        let name = format!("__rv_{suffix}_{phys}_{column}");
+        let owned: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM main.sqlite_master WHERE type='trigger' AND name=?1 AND tbl_name=?2)",
+            [&name, phys], |r| r.get(0),
+        ).map_err(storage)?;
+        if owned {
+            conn.execute_batch(&format!("DROP TRIGGER main.{}", ident(&name)))
+                .map_err(storage)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn install_rowversion(
     conn: &Connection,
     phys: &str,

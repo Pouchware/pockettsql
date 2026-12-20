@@ -1,0 +1,48 @@
+name: Compare PocketTSQL with SQL Server 2022 and 2025
+on:
+  workflow_dispatch:
+    inputs:
+      accept_eula:
+        description: I accept the Microsoft SQL Server Developer license terms for these runs
+        required: true
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: inputs.accept_eula
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tests/go-compat/go.mod
+          cache-dependency-path: tests/go-compat/go.sum
+      - name: Record host and tools
+        run: |
+          {
+            git rev-parse HEAD
+            date -u
+            uname -smr
+            lscpu
+            free -h
+            df -h .
+            rustc -Vv
+            go version
+            docker --version
+          } > environment.txt
+      - name: Run all three engines sequentially
+        shell: bash
+        env:
+          ACCEPT_EULA: Y
+        run: ./scripts/benchmark.sh --compare 2>&1 | tee benchmark.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: comparison-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            environment.txt
+            benchmark.log

@@ -30,9 +30,9 @@ run() {
   "$dir/bench" --wait-ready --port "$1" --password "$MSSQL_SA_PASSWORD" --timeout 120
   "$dir/bench" "${opts[@]}" --port "$1" --password "$MSSQL_SA_PASSWORD" --label "$2"
 }
-"$server" --data-dir "$dir/db" --host 127.0.0.1 --port 14398 --synchronous full >"$dir/server.log" 2>&1 &
+"$server" --data-dir "$dir/db" --host 127.0.0.1 --port 14398 --sql-version 2022 --synchronous full >"$dir/server.log" 2>&1 &
 pid=$!
-run 14398 'PocketTSQL native (WAL full)'
+run 14398 'PocketTSQL native (WAL full, 2022 profile)'
 kill "$pid"; wait "$pid" || true
 unset pid
 if [[ "${1:-}" == --compare ]]; then

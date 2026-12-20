@@ -3,6 +3,7 @@ package compat_test
 import (
 	"bytes"
 	"context"
+	"os"
 	"testing"
 	"time"
 )
@@ -59,10 +60,21 @@ func checkRollbackWatermark(t *testing.T, storage ...string) {
 // Restart only after confirmed rollback. Killing a server with an uncommitted
 // allocation is a separate schedule and has different durability requirements.
 func TestRollbackWatermarkRestart(t *testing.T) {
+	checkRestart(t, false)
+}
+
+func TestInFlightWatermarkCrash(t *testing.T) {
+	if os.Getenv("POCKETTSQL_CRASH_PROBE") != "1" {
+		t.Skip("opt-in in-flight allocation crash probe, see docs/correctness.md")
+	}
+	checkRestart(t, true)
+}
+
+func checkRestart(t *testing.T, crash bool) {
 	dir := t.TempDir()
 	var original, aborted []byte
 	func() {
-		db, stop := startServerWithStorage(t, "--data-dir", dir)
+		db, stop, process := launchTestServer(t, "--data-dir", dir)
 		defer stop()
 		ctx := context.Background()
 		conn, err := db.Conn(ctx)
@@ -81,6 +93,12 @@ func TestRollbackWatermarkRestart(t *testing.T) {
 		}
 		if err := conn.QueryRowContext(ctx, "UPDATE StampRestart SET k=2 OUTPUT inserted.rv").Scan(&aborted); err != nil {
 			t.Fatal(err)
+		}
+		if crash {
+			if err := process.Kill(); err != nil {
+				t.Fatal(err)
+			}
+			return
 		}
 		if _, err := conn.ExecContext(ctx, "ROLLBACK TRAN"); err != nil {
 			t.Fatal(err)

@@ -31,6 +31,11 @@ func startTestServer(t testing.TB) (*sql.DB, func()) {
 }
 
 func startServerWithStorage(t testing.TB, storage ...string) (*sql.DB, func()) {
+	db, stop, _ := launchTestServer(t, storage...)
+	return db, stop
+}
+
+func launchTestServer(t testing.TB, storage ...string) (*sql.DB, func(), *os.Process) {
 	t.Helper()
 	repoRoot, err := filepath.Abs("../..")
 	if err != nil {
@@ -86,7 +91,7 @@ func startServerWithStorage(t testing.TB, storage ...string) (*sql.DB, func()) {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 	}
-	return db, cleanup
+	return db, cleanup, cmd.Process
 }
 
 func TestGoMssqlCompat(t *testing.T) {

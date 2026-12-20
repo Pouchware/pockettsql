@@ -42,6 +42,11 @@ pub fn install_rowversion(
     } else {
         ("main", "__sys_rowversion_seq")
     };
+    let next = if temporary {
+        "val+1"
+    } else {
+        "tsql_next_stamp(val,(SELECT domain FROM __sys_rowversion_domain WHERE id=1))"
+    };
     // The UPDATE which stores the stamp must not allocate another one.
     for (suffix, event, guard) in [
         ("ins", "INSERT", String::new()),
@@ -51,7 +56,7 @@ pub fn install_rowversion(
         let trigger = ident(&name);
         let body = format!("AFTER {event} ON {table}{guard}
             BEGIN
-                UPDATE {counter} SET val=val+1 WHERE id=1 AND val<9223372036854775807;
+                UPDATE {counter} SET val={next} WHERE id=1 AND val<9223372036854775807;
                 SELECT CASE WHEN changes()<>1 THEN RAISE(ABORT,'ROWVERSION counter unavailable or exhausted') END;
                 UPDATE {table} SET {field}=tsql_rowversion_bytes((SELECT val FROM {counter} WHERE id=1))
                 WHERE {key}=NEW.{key};

@@ -111,6 +111,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - run: python3 -B distribution/test_setup.py
       - run: cargo test --locked --workspace -- --test-threads=1
       - run: cargo package --locked --workspace
 

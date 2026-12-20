@@ -1,3 +1,15 @@
+## Install the release tools
+
+After the first public release, use this step in an existing job to add both executables to the runner's PATH. The action checks the archive against the release's SHA256SUMS before extracting it. It does not start a database. Use Linux x64 or ARM64, macOS ARM64, or Windows x64 on GitHub-hosted runners.
+
+```yaml
+steps:
+  - uses: Pouchware/pockettsql@v0.1.0
+  - run: pockettsql-server --version
+```
+
+For a source build before publication, use the workflow below.
+
 The example runs the existing [Go driver suite](https://github.com/Pouchware/pockettsql/tree/main/tests/go-compat) on a Linux runner. Each job builds its own binary. The test fixture picks a port, launches the server and waits for a connection.
 
 ## Run the suite in a fork

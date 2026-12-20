@@ -216,3 +216,23 @@ fn integer_results_never_wrap_before_an_outer_expression() {
         assert_eq!(s.execute_batch(&sql).unwrap_err().number, code, "{sql}");
     }
 }
+
+#[test]
+fn rejected_assignments_leave_no_partial_rows() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE Dest(t TINYINT, b BIGINT); CREATE TABLE Names(v VARCHAR(10)); INSERT Dest VALUES (7,8)").unwrap();
+    for (stmt, number) in [
+        ("INSERT Dest SELECT 1,2 UNION ALL SELECT 500,3", 220),
+        ("INSERT Dest SELECT 500 AS x, 3 AS x", 220),
+        ("INSERT Dest VALUES (1, 'bad')", 245),
+        ("UPDATE Dest SET b='bad'", 245),
+        ("INSERT Names VALUES ('bad'),(2)", 245),
+    ] {
+        assert_eq!(s.execute_batch(stmt).unwrap_err().number, number, "{stmt}");
+        let out = s
+            .execute_batch("SELECT t,b,(SELECT COUNT(*) FROM Names) FROM Dest")
+            .unwrap();
+        assert!(out.iter().any(|o|matches!(o,ExecOutput::ResultSet(r) if r.rows==vec![vec![SqlValue::TinyInt(7),SqlValue::BigInt(8),SqlValue::Int(0)]])), "{stmt} {out:?}");
+    }
+}

@@ -76,7 +76,14 @@ pub fn bind_insert_with_identity(
             sql.push_str(" DEFAULT VALUES");
         }
         InsertSource::Values(rows) => {
-            let mut row_sqls = Vec::with_capacity(rows.len());
+            // Infer the VALUES relation before converting to the destination.
+            // DEFAULT and encrypted fields already belong to the target domain.
+            enum Field {
+                Ready(String),
+                Typed(crate::expr::BoundExpr),
+            }
+            let mut common = vec![SqlType::Null; explicit_col_count];
+            let mut fields = Vec::with_capacity(rows.len());
             for row in rows {
                 if row.len() != explicit_col_count {
                     return Err(SqlError::new(
@@ -87,7 +94,7 @@ pub fn bind_insert_with_identity(
                     ));
                 }
                 let mut vals = Vec::with_capacity(target_cols.len());
-                for (expr, col) in row.iter().zip(target_cols[..explicit_col_count].iter()) {
+                for (i, (expr, col)) in row.iter().zip(&target_cols).enumerate() {
                     if matches!(expr, Expr::Default) {
                         if let Some(def) = &col.default_expr {
                             if let Some(seq_ref) = def.strip_prefix("NEXT VALUE FOR ") {
@@ -96,31 +103,43 @@ pub fn bind_insert_with_identity(
                                 let n = parts.next().unwrap_or(seq_ref).to_string();
                                 let si = ctx.push_param(SqlValue::String(s));
                                 let ni = ctx.push_param(SqlValue::String(n));
-                                vals.push(format!("tsql_next_seq(?{si}, ?{ni})"));
+                                vals.push(Field::Ready(format!("tsql_next_seq(?{si}, ?{ni})")));
                             } else if let Some(raw_sql) = def.strip_prefix("__SQL__:") {
-                                vals.push(raw_sql.to_string());
+                                vals.push(Field::Ready(raw_sql.to_string()));
                             } else {
-                                vals.push("NULL".into());
+                                vals.push(Field::Ready("NULL".into()));
                             }
                         } else {
-                            vals.push("NULL".into());
+                            vals.push(Field::Ready("NULL".into()));
                         }
                     } else {
                         let is_enc = enc_cols.contains_key(&col.name.to_ascii_lowercase());
                         if is_enc {
                             let be = lower_expr(expr, &mut ctx, &[])?;
-                            vals.push(be.sql);
+                            vals.push(Field::Ready(be.sql));
                         } else {
                             let be = normalize_literal_for_column(expr, &col.sql_type, &mut ctx, &[])?;
-                            let checked_sql = wrap_dml_len_check(
-                                be.sql,
-                                &col.sql_type,
+                            common[i] = crate::expr::widen_branch_type(common[i].clone(), &be.sql_type);
+                            vals.push(Field::Typed(be));
+                        }
+                    }
+                }
+                fields.push(vals);
+            }
+            let mut row_sqls = Vec::with_capacity(rows.len());
+            for row in fields {
+                let mut vals = Vec::with_capacity(target_cols.len());
+                for ((field, col), ty) in row.into_iter().zip(&target_cols).zip(&common) {
+                    match field {
+                        Field::Ready(raw) => vals.push(raw),
+                        Field::Typed(mut be) => {
+                            be.sql = crate::expr::branch_sql(be.sql, &be.sql_type, ty);
+                            be.sql_type = ty.clone();
+                            vals.push(checked_assignment(
+                                be, &col.sql_type,
                                 stmt.table.schema_name().unwrap_or("dbo"),
-                                stmt.table.table_name(),
-                                &col.name,
-                                &mut ctx,
-                            );
-                            vals.push(checked_sql);
+                                stmt.table.table_name(), &col.name, &mut ctx,
+                            ));
                         }
                     }
                 }
@@ -172,29 +191,27 @@ pub fn bind_insert_with_identity(
             ctx.force_column_aliases = prev_force;
             let sub = sub_res?;
 
-            let mut seen_names = HashSet::new();
-            let can_project_cols = sub.columns.len() == explicit_col_count
-                && sub.columns.iter().all(|c| {
-                    !c.name.is_empty() && seen_names.insert(c.name.to_ascii_lowercase())
-                });
-            let coerced_cols: Option<Vec<String>> = if can_project_cols {
-                let mut need_wrap = false;
-                let mut proj = Vec::with_capacity(explicit_col_count);
-                for (src_col, tgt_col) in sub.columns.iter().zip(target_cols[..explicit_col_count].iter()) {
-                    let src_ref = format!("__ins_sub.{}", sqlite_ident(&src_col.name));
-                    let is_enc = enc_cols.contains_key(&tgt_col.name.to_ascii_lowercase());
-                    if !is_enc && needs_insert_select_coercion(&src_col.sql_type, &tgt_col.sql_type) {
-                        need_wrap = true;
-                        let spec_idx = ctx.push_param(SqlValue::String(tgt_col.sql_type.serialize_spec()));
-                        proj.push(format!("tsql_convert(?{spec_idx}, {src_ref}, 0, 0)"));
-                    } else {
-                        proj.push(src_ref);
-                    }
+            if sub.columns.len() != explicit_col_count {
+                return Err(SqlError::new(213, 16, 1, "Column name or number of supplied values does not match table definition."));
+            }
+            // Positional aliases handle duplicate and unnamed source columns.
+            let aliases = (0..explicit_col_count).map(|i| format!("__src{i}")).collect::<Vec<_>>();
+            let mut proj = Vec::with_capacity(target_cols.len());
+            for ((src, tgt), name) in sub.columns.iter().zip(&target_cols).zip(&aliases) {
+                if enc_cols.contains_key(&tgt.name.to_ascii_lowercase()) {
+                    proj.push(name.clone());
+                    continue;
                 }
-                if need_wrap { Some(proj) } else { None }
-            } else {
-                None
-            };
+                let value = crate::expr::BoundExpr {
+                    sql: name.clone(),
+                    sql_type: src.sql_type.clone(),
+                    nullable: src.nullable,
+                };
+                proj.push(checked_assignment(
+                    value, &tgt.sql_type, stmt.table.schema_name().unwrap_or("dbo"),
+                    stmt.table.table_name(), &tgt.name, &mut ctx,
+                ));
+            }
 
             let mut def_exprs = Vec::new();
             for od in &omitted_defaults {
@@ -216,19 +233,11 @@ pub fn bind_insert_with_identity(
                 })
                 .unwrap_or(false);
 
-            let mut inner_sel = if let Some(proj) = coerced_cols {
-                let mut all_exprs = proj;
-                all_exprs.extend(def_exprs);
-                format!("SELECT {} FROM ({}) AS __ins_sub", all_exprs.join(", "), sub.sql)
-            } else if def_exprs.is_empty() {
-                sub.sql
-            } else {
-                format!(
-                    "SELECT __ins_sub.*, {} FROM ({}) AS __ins_sub",
-                    def_exprs.join(", "),
-                    sub.sql
-                )
-            };
+            proj.extend(def_exprs);
+            let mut inner_sel = format!(
+                "SELECT {} FROM (WITH __pql_insert({}) AS ({}) SELECT * FROM __pql_insert)",
+                proj.join(", "), aliases.join(", "), sub.sql
+            );
             if let Some(top) = &stmt.top {
                 let raw_limit = lower_expr(&top.expr, &mut ctx, &[])?.sql;
                 let limit_sql = if top.percent {
@@ -470,8 +479,8 @@ pub fn bind_update(
             let cmeta = resolve_base_col_for_alias(cte_q, col_name, &base_meta, &target_cte.columns)
                 .ok_or_else(|| SqlError::invalid_column(col_name))?;
             let be = normalize_literal_for_column(expr, &cmeta.sql_type, &mut ctx, &scope)?;
-            let checked_sql = wrap_dml_len_check(
-                be.sql,
+            let checked_sql = checked_assignment(
+                be,
                 &cmeta.sql_type,
                 "dbo",
                 &base_meta.table_name,
@@ -566,8 +575,8 @@ pub fn bind_update(
                 let cmeta = resolve_base_col_for_alias(vq, col_name, &base_meta, &cv.columns)
                     .ok_or_else(|| SqlError::invalid_column(col_name))?;
                 let be = normalize_literal_for_column(expr, &cmeta.sql_type, &mut ctx, &scope)?;
-                let checked_sql = wrap_dml_len_check(
-                    be.sql,
+                let checked_sql = checked_assignment(
+                    be,
                     &cmeta.sql_type,
                     "dbo",
                     &base_meta.table_name,
@@ -636,8 +645,8 @@ pub fn bind_update(
                 sets.push(format!("{} = {}", sqlite_ident(&cmeta.name), be.sql));
             } else {
                 let be = normalize_literal_for_column(expr, &cmeta.sql_type, &mut ctx, &scope)?;
-                let checked_sql = wrap_dml_len_check(
-                    be.sql,
+                let checked_sql = checked_assignment(
+                    be,
                     &cmeta.sql_type,
                     stmt.target.schema_name().unwrap_or("dbo"),
                     stmt.target.table_name(),
@@ -733,8 +742,8 @@ pub fn bind_update(
             .find(|c| c.name.eq_ignore_ascii_case(col_name))
             .ok_or_else(|| SqlError::invalid_column(col_name))?;
         let be = normalize_literal_for_column(expr, &cmeta.sql_type, &mut ctx, &scope)?;
-        let checked_sql = wrap_dml_len_check(
-            be.sql,
+        let checked_sql = checked_assignment(
+            be,
             &cmeta.sql_type,
             stmt.target.schema_name().unwrap_or("dbo"),
             stmt.target.table_name(),
@@ -1394,18 +1403,24 @@ fn lower_output_clause(
     Ok((ret_parts.join(", "), out_cols))
 }
 
-fn wrap_dml_len_check(
-    expr_sql: String,
+fn checked_assignment(
+    input: crate::expr::BoundExpr,
     col_type: &SqlType,
     schema_name: &str,
     table_name: &str,
     col_name: &str,
     ctx: &mut BindContext<'_>,
 ) -> String {
+    let expr_sql = input.sql;
+    let source = &input.sql_type;
+    if col_type.is_numeric() || (col_type.is_datetime() && source != col_type)
+        || (*col_type == SqlType::UniqueIdentifier && source != col_type)
+    {
+        let spec = col_type.serialize_spec();
+        let hint = crate::expr::conversion_source(source, col_type);
+        return format!("tsql_convert('{spec}', {expr_sql}, 0, 0{hint})");
+    }
     match col_type {
-        SqlType::TinyInt => return format!("tsql_check_int_range({expr_sql}, 0, 255, 'tinyint')"),
-        SqlType::SmallInt => return format!("tsql_check_int_range({expr_sql}, -32768, 32767, 'smallint')"),
-        SqlType::Int => return format!("tsql_check_int_range({expr_sql}, -2147483648, 2147483647, 'int')"),
         SqlType::Binary(n) => {
             let stbl_idx = ctx.push_param(SqlValue::String(format!("{schema_name}.{table_name}")));
             let col_idx = ctx.push_param(SqlValue::String(col_name.to_string()));
@@ -1414,14 +1429,6 @@ fn wrap_dml_len_check(
                 "tsql_check_bin_len({expr_sql}, {}, 1, tsql_db_name(), ?{stbl_idx}, ?{col_idx}, {compat})",
                 *n
             );
-        }
-        SqlType::Decimal { precision, scale } => {
-            return format!("tsql_convert('DECIMAL({precision},{scale})', {expr_sql}, 0, 0)");
-        }
-        SqlType::SmallMoney => return format!("tsql_convert('SMALLMONEY', {expr_sql}, 0, 0)"),
-        SqlType::Money => return format!("tsql_convert('MONEY', {expr_sql}, 0, 0)"),
-        SqlType::SmallDateTime => {
-            return format!("tsql_convert('SMALLDATETIME', {expr_sql}, 0, 0)");
         }
         SqlType::VarBinary(Some(n)) => {
             let stbl_idx = ctx.push_param(SqlValue::String(format!("{schema_name}.{table_name}")));
@@ -1479,26 +1486,4 @@ pub(super) fn set_expr_references_name(se: &SetExpr, target: &str) -> bool {
         }
         SetExpr::Parenthesized(s) => set_expr_references_name(&s.body, target),
     }
-}
-
-fn needs_insert_select_coercion(src: &SqlType, tgt: &SqlType) -> bool {
-    if src == tgt || matches!(src, SqlType::Null) {
-        return false;
-    }
-    matches!(
-        tgt,
-        SqlType::UniqueIdentifier
-            | SqlType::Bit
-            | SqlType::Decimal { .. }
-            | SqlType::Money
-            | SqlType::SmallMoney
-            | SqlType::Date
-            | SqlType::Time(_)
-            | SqlType::DateTime
-            | SqlType::SmallDateTime
-            | SqlType::DateTime2(_)
-            | SqlType::DateTimeOffset(_)
-            | SqlType::VarBinary(_)
-            | SqlType::Binary(_)
-    )
 }

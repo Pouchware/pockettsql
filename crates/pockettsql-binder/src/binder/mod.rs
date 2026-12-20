@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use pockettsql_catalog::{
     ColumnCatalogMeta, ModuleMeta, SecurityPolicyMeta, TableMeta, TemporalMeta, ensure_schema,

@@ -61,13 +61,58 @@ The demo password and unencrypted connection are for loopback testing only. Use 
 
 ## Choose how to run
 
+### Install from a package
+
+**Coming with v0.1.0.** Until the packages are published, use the [source quick start](#quick-start) or [build the Docker image](#build-with-docker). These POSIX examples use the same temporary login and port as the quick start. Choose one, then [run the query](#2-run-a-t-sql-query).
+
+<!-- packages: pending -->
+
+#### Docker
+
+```bash
+docker run --rm -p 127.0.0.1:14333:1433 \
+  -e MSSQL_SA_PASSWORD='LocalDemo42!' \
+  pouchware/pockettsql:0.1.0 \
+  --host 0.0.0.0 --memory --port 1433 --health-port 8080
+```
+
+#### Cargo
+
+```bash
+cargo install pockettsql-server --locked --version 0.1.0
+MSSQL_SA_PASSWORD='LocalDemo42!' pockettsql-server \
+  --memory --host 127.0.0.1 --port 14333
+```
+
+#### NuGet
+
+Requires the .NET 10 SDK and the global tools directory on PATH.
+
+```bash
+dotnet tool install --global PocketTSQL --version 0.1.0
+MSSQL_SA_PASSWORD='LocalDemo42!' pockettsql \
+  --memory --host 127.0.0.1 --port 14333
+```
+
+#### Homebrew
+
+```bash
+brew install pouchware/tap/pockettsql
+MSSQL_SA_PASSWORD='LocalDemo42!' pockettsql-server \
+  --memory --host 127.0.0.1 --port 14333
+```
+
+### Storage and embedding
+
 | Use case | How to start |
 | --- | --- |
 | Isolated test run | Start a fresh server with `--memory` for each run. |
 | Local development | Replace `--memory` with `--data-dir ./data`. Restart with the same directory to reopen your databases. |
 | Embedded Rust application | Create an `Instance`, open an engine session, and execute batches in-process. See the [Rust integration test](crates/pockettsql-engine/tests/engine_core_test.rs). |
 
-Prefer Docker? Build the [image](Dockerfile) from the repository root. Stop the quick-start server first to free port 14333.
+### Build with Docker
+
+Build the [image](Dockerfile) from the repository root. Stop the quick-start server first to free port 14333.
 
 ```console
 docker build -t pockettsql .

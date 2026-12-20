@@ -881,6 +881,92 @@ fn babelfish_odbc_catalog_sps_and_api_cursors() {
         SqlValue::Int(999)
     );
 
+    let positioned = |op, table: &str, amount: Option<i64>| {
+        let mut params = vec![
+            RpcParam::simple(None, SqlValue::Int(cur_h), SqlType::Int, false),
+            RpcParam::simple(None, SqlValue::Int(op), SqlType::Int, false),
+            RpcParam::simple(None, SqlValue::Int(2), SqlType::Int, false),
+            RpcParam::simple(
+                None,
+                SqlValue::String(table.into()),
+                SqlType::NVarChar(None),
+                false,
+            ),
+        ];
+        if let Some(amount) = amount {
+            params.push(RpcParam::simple(
+                Some("@Amount".into()),
+                SqlValue::BigInt(amount),
+                SqlType::BigInt,
+                false,
+            ));
+        }
+        RpcCall {
+            proc_name: String::new(),
+            proc_id: Some(1),
+            params,
+        }
+    };
+    assert_eq!(
+        sess.execute_rpc(positioned(1, "dbo.Orders", Some(2147483648)))
+            .unwrap_err()
+            .number,
+        8115
+    );
+    assert_eq!(
+        sess.execute_rpc(positioned(1, "dbo.Customers", Some(1)))
+            .unwrap_err()
+            .number,
+        208
+    );
+    for op in [16, 33, 34, 1024] {
+        assert_eq!(
+            sess.execute_rpc(positioned(op, "dbo.Orders", None))
+                .unwrap_err()
+                .number,
+            50000
+        );
+    }
+    assert_eq!(
+        scalar_val(&mut sess, "SELECT Amount FROM dbo.Orders WHERE OrdId=20"),
+        SqlValue::Int(999)
+    );
+    sess.execute_batch("UPDATE dbo.Orders SET Amount=123 WHERE OrdId=20")
+        .unwrap();
+    assert_eq!(
+        sess.execute_rpc(positioned(2, "dbo.Orders", None))
+            .unwrap_err()
+            .number,
+        16934
+    );
+    assert_eq!(
+        scalar_val(&mut sess, "SELECT Amount FROM dbo.Orders WHERE OrdId=20"),
+        SqlValue::Int(123)
+    );
+    sess.execute_batch("UPDATE dbo.Orders SET Amount=999 WHERE OrdId=20")
+        .unwrap();
+    sess.execute_rpc(positioned(2, "dbo.Orders", None)).unwrap();
+    assert_eq!(
+        scalar_val(&mut sess, "SELECT COUNT(*) FROM dbo.Orders WHERE OrdId=20"),
+        SqlValue::Int(0)
+    );
+
+    let mut insert = positioned(4, "dbo.Orders", Some(888));
+    insert.params.push(RpcParam::simple(
+        Some("@OrdId".into()),
+        SqlValue::Int(40),
+        SqlType::Int,
+        false,
+    ));
+    sess.execute_rpc(insert).unwrap();
+    assert_eq!(
+        scalar_val(&mut sess, "SELECT Amount FROM dbo.Orders WHERE OrdId=40"),
+        SqlValue::Int(888)
+    );
+    let mut invalid = positioned(1, "dbo.Orders", Some(1));
+    invalid.params[0].value = SqlValue::BigInt(i64::from(cur_h) + (1_i64 << 32));
+    assert_eq!(sess.execute_rpc(invalid).unwrap_err().number, 8115);
+
     // Close + Unprepare
     sess.execute_rpc(RpcCall {
         proc_name: String::new(),

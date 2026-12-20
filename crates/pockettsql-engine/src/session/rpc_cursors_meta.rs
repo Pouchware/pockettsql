@@ -2,6 +2,28 @@ use super::format_mstvf::*;
 use super::helpers::*;
 use super::*;
 
+// Nested execution can deliver SQL errors as protocol events even when
+// dispatch itself succeeds. Never install cursor state from a failed batch.
+fn cursor_result(events: Vec<ExecOutput>) -> Result<ResultSet, SqlError> {
+    let mut result = None;
+    for event in events {
+        match event {
+            ExecOutput::Error(err) => return Err(err),
+            ExecOutput::ResultSet(rs) if result.is_none() => result = Some(rs),
+            _ => {}
+        }
+    }
+    result.ok_or_else(|| SqlError::new(16945, 16, 1, "The cursor was not declared."))
+}
+
+fn cursor_int(params: &[RpcParam], name: &str, pos: usize, default: Option<i32>) -> Result<i32, SqlError> {
+    let Some(p) = find_param(params, name, pos) else {
+        return default.ok_or_else(|| SqlError::syntax(format!("Missing @{name}."), 1));
+    };
+    let v = p.value.as_i64()?.ok_or_else(|| SqlError::syntax(format!("NULL @{name}."), 1))?;
+    i32::try_from(v).map_err(|_| SqlError::arithmetic_overflow("int"))
+}
+
 impl Session {
     pub(super) fn run_sp_cursoropen(
         &mut self,
@@ -54,17 +76,8 @@ impl Session {
             query_out = self.execute_batch(&stmt_sql)?;
         }
 
-        let rs = query_out
-            .into_iter()
-            .find_map(|o| match o {
-                ExecOutput::ResultSet(rs) => Some(rs),
-                _ => None,
-            })
-            .unwrap_or_else(|| ResultSet {
-                columns: Vec::new(),
-                rows: Vec::new(),
-            });
-        let total_rows = rs.rows.len() as i32;
+        let rs = cursor_result(query_out)?;
+        let total_rows = i32::try_from(rs.rows.len()).map_err(|_| SqlError::arithmetic_overflow("int"))?;
         let cursor_handle = self.next_api_cursor_handle;
         self.next_api_cursor_handle += 1;
         self.api_cursors.insert(
@@ -126,20 +139,11 @@ impl Session {
         params: &[RpcParam],
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
-        let cursor_handle = find_param(params, "cursor", 0)
-            .and_then(|p| p.value.as_i64().ok().flatten())
-            .ok_or_else(|| SqlError::syntax("sp_cursorfetch requires @cursor.", 1))?
-            as i32;
-        let fetchtype = find_param(params, "fetchtype", 1)
-            .and_then(|p| p.value.as_i64().ok().flatten())
-            .unwrap_or(2);
-        let rownum = find_param(params, "rownum", 2)
-            .and_then(|p| p.value.as_i64().ok().flatten())
-            .unwrap_or(1);
-        let nrows = find_param(params, "nrows", 3)
-            .and_then(|p| p.value.as_i64().ok().flatten())
-            .unwrap_or(1)
-            .max(0) as usize;
+        let cursor_handle = cursor_int(params,"cursor",0,None)?;
+        let fetchtype = cursor_int(params,"fetchtype",1,Some(2))?;
+        let rownum = i64::from(cursor_int(params,"rownum",2,Some(1))?);
+        let nrows = usize::try_from(cursor_int(params,"nrows",3,Some(1))?)
+            .map_err(|_| SqlError::syntax("Negative cursor fetch count.",1))?;
 
         let Some(st) = self.api_cursors.get_mut(&cursor_handle) else {
             return Err(SqlError::new(
@@ -187,12 +191,13 @@ impl Session {
                 let e = s.saturating_add(nrows).min(total);
                 (s, e, e)
             }
-            _ => {
-                // NEXT (2) or default
+            2 => {
+                // NEXT
                 let s = st.pos.min(total);
                 let e = s.saturating_add(nrows).min(total);
                 (s, e, e)
             }
+            _ => return Err(SqlError::new(50000,16,1,"Unsupported sp_cursorfetch operation.")),
         };
         st.last_start = start;
         st.pos = next_pos;
@@ -218,10 +223,9 @@ impl Session {
         params: &[RpcParam],
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
-        if let Some(handle) = find_param(params, "cursor", 0)
-            .and_then(|p| p.value.as_i64().ok().flatten())
-        {
-            self.api_cursors.remove(&(handle as i32));
+        let handle = cursor_int(params,"cursor",0,None)?;
+        if self.api_cursors.remove(&handle).is_none() {
+            return Err(SqlError::new(16943,16,1,"Cursor handle does not exist."));
         }
         outputs.push(ExecOutput::ReturnValue {
             name: "RETURN_VALUE".into(),
@@ -272,10 +276,7 @@ impl Session {
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
         // sp_cursorexecute(@prepared_handle, @cursor OUT [, @scrollopt [, @ccopt [, @rowcount OUT [, @p...]]]])
-        let prep_handle = find_param(params, "prepared_handle", 0)
-            .and_then(|p| p.value.as_i64().ok().flatten())
-            .ok_or_else(|| SqlError::syntax("sp_cursorexecute requires @prepared_handle.", 1))?
-            as i32;
+        let prep_handle = cursor_int(params,"prepared_handle",0,None)?;
         let (pdef, stmt_sql) = self
             .api_prepared_cursors
             .get(&prep_handle)
@@ -311,17 +312,8 @@ impl Session {
         } else {
             query_out = self.execute_batch(&stmt_sql)?;
         }
-        let rs = query_out
-            .into_iter()
-            .find_map(|o| match o {
-                ExecOutput::ResultSet(rs) => Some(rs),
-                _ => None,
-            })
-            .unwrap_or_else(|| ResultSet {
-                columns: Vec::new(),
-                rows: Vec::new(),
-            });
-        let total_rows = rs.rows.len() as i32;
+        let rs = cursor_result(query_out)?;
+        let total_rows = i32::try_from(rs.rows.len()).map_err(|_| SqlError::arithmetic_overflow("int"))?;
         let cursor_handle = self.next_api_cursor_handle;
         self.next_api_cursor_handle += 1;
         self.api_cursors.insert(
@@ -365,10 +357,9 @@ impl Session {
         params: &[RpcParam],
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
-        if let Some(handle) = find_param(params, "prepared_handle", 0)
-            .and_then(|p| p.value.as_i64().ok().flatten())
-        {
-            self.api_prepared_cursors.remove(&(handle as i32));
+        let handle = cursor_int(params,"prepared_handle",0,None)?;
+        if self.api_prepared_cursors.remove(&handle).is_none() {
+            return Err(SqlError::new(16943,16,1,"Cursor handle does not exist."));
         }
         outputs.push(ExecOutput::ReturnValue {
             name: "RETURN_VALUE".into(),
@@ -384,204 +375,197 @@ impl Session {
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
         // sp_cursor(@cursor, @optype, @rownum, @table [, col_values...])
-        let cursor_handle = find_param(params, "cursor", 0)
-            .and_then(|p| p.value.as_i64().ok().flatten())
-            .ok_or_else(|| SqlError::syntax("sp_cursor requires @cursor.", 1))?
-            as i32;
-        let optype = find_param(params, "optype", 1)
-            .and_then(|p| p.value.as_i64().ok().flatten())
-            .ok_or_else(|| SqlError::syntax("sp_cursor requires @optype.", 1))?;
-        let rownum = find_param(params, "rownum", 2)
-            .and_then(|p| p.value.as_i64().ok().flatten())
-            .unwrap_or(1)
-            .max(1) as usize;
+        let cursor_handle = cursor_int(params, "cursor", 0, None)?;
+        let optype = cursor_int(params, "optype", 1, None)?;
+        let rownum = usize::try_from(cursor_int(params, "rownum", 2, Some(1))?)
+            .map_err(|_| SqlError::syntax("Invalid cursor row.", 1))?;
         let table_arg = find_param(params, "table", 3)
             .filter(|p| !p.value.is_null())
             .map(|p| p.value.to_display_string());
 
-        let (stmt_sql, cur_cols, cur_rows) = {
-            let Some(st) = self.api_cursors.get(&cursor_handle) else {
-                return Err(SqlError::new(
-                    16943,
-                    16,
-                    1,
-                    format!(
-                        "Could not complete cursor operation because handle {cursor_handle} does not exist."
-                    ),
-                ));
-            };
-            (st.stmt_sql.clone(), st.columns.clone(), st.rows.clone())
+        let unsupported = || {
+            SqlError::new(
+                50000,
+                16,
+                1,
+                "Unsupported sp_cursor operation or cursor shape. Positioned writes require a single base table and a projected primary key.",
+            )
         };
-
-        let resolve_target = || -> Result<TableMeta, SqlError> {
-            if let Some(tname) = &table_arg {
-                let clean = tname.replace(['[', ']'], "");
-                let (s_opt, n) = split_two_part_name(&clean);
-                if let Some(tm) = find_table(&self.conn, s_opt.unwrap_or("dbo"), n)? {
-                    return Ok(tm);
-                }
-            }
-            if let Ok(b) = parse_batch(&stmt_sql)
-                && let Some(Stmt::Select(sel)) = b.statements.first()
-                && let SetExpr::Query(q) = &sel.body
-                && let Some(tref) = q.from.first()
-                && let pockettsql_parser::TableFactor::Table { name, .. } = &tref.factor
-                && let Some(tm) = find_table(
-                    &self.conn,
-                    name.schema_name().unwrap_or("dbo"),
-                    name.table_name(),
-                )?
-            {
-                return Ok(tm);
-            }
-            Err(SqlError::invalid_object(
-                table_arg.as_deref().unwrap_or("cursor_target"),
-            ))
+        let stale = || {
+            SqlError::new(
+                16934,
+                16,
+                1,
+                "Optimistic concurrency check failed or row is out of range.",
+            )
         };
-
+        let st = self.api_cursors.get(&cursor_handle).ok_or_else(|| {
+            SqlError::new(
+                16943,
+                16,
+                1,
+                format!("Could not complete cursor operation because handle {cursor_handle} does not exist."),
+            )
+        })?;
+        let row_idx = if optype == 4 {
+            0
+        } else {
+            rownum.checked_sub(1).ok_or_else(unsupported)?
+        };
         match optype {
-            // 1 = UPDATE, 2 = DELETE, 4 = INSERT, 33 = REFRESH
-            1 | 2 => {
-                let tm = resolve_target()?;
-                let row_idx = rownum - 1;
-                let Some(existing_row) = cur_rows.get(row_idx) else {
-                    return Err(SqlError::new(
-                        16934,
-                        16,
-                        1,
-                        "Optimistic concurrency check failed or row is out of range.",
-                    ));
+            1 | 2 | 4 => {
+                // Use the same parameterized DML pipeline as a client write. A
+                // projected row alone is not a unique locator for duplicate data.
+                let batch = parse_batch(&st.stmt_sql)?;
+                let [Stmt::Select(select)] = batch.statements.as_slice() else {
+                    return Err(unsupported());
                 };
-                let mut where_parts = Vec::new();
-                let mut sql_params: Vec<rusqlite::types::Value> = Vec::new();
-                let mut p_idx = 1usize;
-                for (i, c) in cur_cols.iter().enumerate() {
-                    if let Some(val) = existing_row.get(i) {
-                        where_parts.push(format!("{} IS ?{p_idx}", sqlite_ident(&c.name)));
-                        sql_params.push(sql_value_to_sqlite_param(val));
-                        p_idx += 1;
-                    }
+                let SetExpr::Query(q) = &select.body else {
+                    return Err(unsupported());
+                };
+                let [source] = q.from.as_slice() else {
+                    return Err(unsupported());
+                };
+                let pockettsql_parser::TableFactor::Table { name, .. } = &source.factor else {
+                    return Err(unsupported());
+                };
+                use pockettsql_parser::SelectItem;
+                if !select.ctes.is_empty()
+                    || !source.joins.is_empty()
+                    || name.parts.len() > 2
+                    || q.projection.iter().any(|item| {
+                        !matches!(
+                            item,
+                            SelectItem::Wildcard
+                                | SelectItem::QualifiedWildcard(_)
+                                | SelectItem::Expr {
+                                    expr: Expr::Ident(_) | Expr::CompoundIdent(_),
+                                    alias: None
+                                }
+                        )
+                    })
+                {
+                    return Err(unsupported());
                 }
-                if optype == 1 {
-                    let mut set_parts = Vec::new();
-                    let mut new_row = existing_row.clone();
-                    for (vi, vp) in params.iter().skip(4).enumerate() {
-                        let cname = vp
-                            .name
-                            .as_deref()
-                            .map(|s| s.trim_start_matches('@').to_string())
-                            .or_else(|| cur_cols.get(vi).map(|c| c.name.clone()))
-                            .unwrap_or_else(|| format!("col_{}", vi + 1));
-                        set_parts.push(format!("{} = ?{p_idx}", sqlite_ident(&cname)));
-                        sql_params.push(sql_value_to_sqlite_param(&vp.value));
-                        p_idx += 1;
-                        if let Some(pos) = cur_cols
-                            .iter()
-                            .position(|c| c.name.eq_ignore_ascii_case(&cname))
-                        {
-                            new_row[pos] = vp.value.clone();
-                        }
-                    }
-                    if !set_parts.is_empty() && !where_parts.is_empty() {
-                        let sql = format!(
-                            "UPDATE {} SET {} WHERE rowid IN (SELECT rowid FROM {} WHERE {} LIMIT 1)",
-                            sqlite_ident(&tm.physical_name),
-                            set_parts.join(", "),
-                            sqlite_ident(&tm.physical_name),
-                            where_parts.join(" AND ")
-                        );
-                        self.conn
-                            .execute(&sql, rusqlite::params_from_iter(sql_params.iter()))
-                            .map_err(|e| self.map_sqlite_err(e))?;
-                        if let Some(st) = self.api_cursors.get_mut(&cursor_handle)
-                            && let Some(slot) = st.rows.get_mut(row_idx)
-                        {
-                            *slot = new_row;
-                        }
-                    }
-                } else if !where_parts.is_empty() {
-                    let sql = format!(
-                        "DELETE FROM {} WHERE rowid IN (SELECT rowid FROM {} WHERE {} LIMIT 1)",
-                        sqlite_ident(&tm.physical_name),
-                        sqlite_ident(&tm.physical_name),
-                        where_parts.join(" AND ")
-                    );
-                    self.conn
-                        .execute(&sql, rusqlite::params_from_iter(sql_params.iter()))
-                        .map_err(|e| self.map_sqlite_err(e))?;
-                    if let Some(st) = self.api_cursors.get_mut(&cursor_handle)
-                        && row_idx < st.rows.len()
+                let tm = find_table(&self.conn, name.schema_name().unwrap_or("dbo"), name.table_name())?
+                    .ok_or_else(|| SqlError::invalid_object(&name.display()))?;
+                if let Some(arg) = table_arg.filter(|a| !a.is_empty()) {
+                    let clean = arg.replace(['[', ']'], "");
+                    let (schema, table) = split_two_part_name(&clean);
+                    if !table.eq_ignore_ascii_case(&tm.table_name)
+                        || schema.is_some_and(|s| !s.eq_ignore_ascii_case(&tm.schema_name))
                     {
-                        st.rows.remove(row_idx);
+                        return Err(SqlError::invalid_object(&arg));
                     }
                 }
-            }
-            4 => {
-                // INSERT
-                let tm = resolve_target()?;
-                let mut col_names = Vec::new();
-                let mut col_vals = Vec::new();
-                for (vi, vp) in params.iter().skip(4).enumerate() {
-                    let cname = vp
+                let cols = &st.columns;
+                let keys: Vec<_> = tm.columns.iter().filter(|c| c.is_primary_key).collect();
+                if keys.is_empty()
+                    || keys
+                        .iter()
+                        .any(|k| !cols.iter().any(|c| c.name.eq_ignore_ascii_case(&k.name)))
+                {
+                    return Err(unsupported());
+                }
+                let quote = |s: &str| format!("[{}]", s.replace(']', "]]"));
+                let table = format!("{}.{}", quote(&tm.schema_name), quote(&tm.table_name));
+                let mut args = Vec::new();
+                let mut defs = Vec::new();
+                let mut param = |ty: &SqlType, v: &SqlValue| {
+                    let key = format!("@cursor_arg_{}", args.len());
+                    defs.push(format!("{key} {}", ty.serialize_spec()));
+                    args.push(RpcParam::simple(Some(key.clone()), v.clone(), ty.clone(), false));
+                    key
+                };
+                let mut predicates = Vec::new();
+                if optype != 4 {
+                    let old = st.rows.get(row_idx).ok_or_else(stale)?;
+                    if old.len() != cols.len() {
+                        return Err(unsupported());
+                    }
+                    for (c, v) in cols.iter().zip(old) {
+                        let key = quote(&c.name);
+                        predicates.push(if v.is_null() {
+                            format!("{key} IS NULL")
+                        } else {
+                            format!("{key} = {}", param(&c.sql_type, v))
+                        });
+                    }
+                }
+                let mut names = Vec::new();
+                let mut vals = Vec::new();
+                for (i, p) in params.iter().skip(4).enumerate() {
+                    let col = p
                         .name
                         .as_deref()
-                        .map(|s| s.trim_start_matches('@').to_string())
-                        .or_else(|| tm.columns.get(vi).map(|c| c.name.clone()))
-                        .ok_or_else(|| SqlError::syntax("Column ordinal out of range in sp_cursor INSERT.", 1))?;
-                    col_names.push(cname);
-                    col_vals.push(vp.value.clone());
-                }
-                if !col_names.is_empty() {
-                    let cols_sql: Vec<String> = col_names.iter().map(|c| sqlite_ident(c)).collect();
-                    let phs: Vec<String> = (1..=col_vals.len()).map(|i| format!("?{i}")).collect();
-                    let sql = format!(
-                        "INSERT INTO {} ({}) VALUES ({})",
-                        sqlite_ident(&tm.physical_name),
-                        cols_sql.join(", "),
-                        phs.join(", ")
-                    );
-                    let p_vec: Vec<rusqlite::types::Value> =
-                        col_vals.iter().map(sql_value_to_sqlite_param).collect();
-                    self.conn
-                        .execute(&sql, rusqlite::params_from_iter(p_vec.iter()))
-                        .map_err(|e| self.map_sqlite_err(e))?;
-                    if let Some(st) = self.api_cursors.get_mut(&cursor_handle) {
-                        let new_row: Vec<SqlValue> = st
-                            .columns
-                            .iter()
-                            .map(|c| {
-                                col_names
-                                    .iter()
-                                    .position(|cn| cn.eq_ignore_ascii_case(&c.name))
-                                    .map(|idx| col_vals[idx].clone())
-                                    .unwrap_or(SqlValue::Null)
-                            })
-                            .collect();
-                        st.rows.push(new_row);
+                        .filter(|n| !n.is_empty())
+                        .map(|n| n.trim_start_matches('@'))
+                        .or_else(|| cols.get(i).map(|c| c.name.as_str()))
+                        .ok_or_else(unsupported)?;
+                    if !tm.columns.iter().any(|c| c.name.eq_ignore_ascii_case(col)) {
+                        return Err(SqlError::invalid_column(col));
                     }
+                    names.push(quote(col));
+                    vals.push(param(&p.sql_type, &p.value));
+                }
+                if (optype == 2) != names.is_empty() {
+                    return Err(unsupported());
+                }
+                let image = if optype == 2 { "deleted" } else { "inserted" };
+                let output = cols
+                    .iter()
+                    .map(|c| format!("{image}.{}", quote(&c.name)))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let predicate = predicates.join(" AND ");
+                let sql = match optype {
+                    1 => {
+                        let sets = names
+                            .iter()
+                            .zip(&vals)
+                            .map(|(a, b)| format!("{a}={b}"))
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        format!("UPDATE {table} SET {sets} OUTPUT {output} WHERE {predicate}")
+                    }
+                    2 => format!("DELETE FROM {table} OUTPUT {output} WHERE {predicate}"),
+                    _ => format!(
+                        "INSERT INTO {table} ({}) OUTPUT {output} VALUES ({})",
+                        names.join(","),
+                        vals.join(",")
+                    ),
+                };
+                let mut call = vec![
+                    RpcParam::simple(None, SqlValue::String(sql), SqlType::NVarChar(None), false),
+                    RpcParam::simple(
+                        None,
+                        SqlValue::String(defs.join(",")),
+                        SqlType::NVarChar(None),
+                        false,
+                    ),
+                ];
+                call.extend(args);
+                let mut out = Vec::new();
+                self.run_sp_executesql_rpc(&call, &mut out)?;
+                let mut rows = cursor_result(out)?.rows;
+                if rows.len() != 1 {
+                    return Err(stale());
+                }
+                let row = rows.remove(0);
+                let st = self.api_cursors.get_mut(&cursor_handle).ok_or_else(stale)?;
+                match optype {
+                    1 => st.rows[row_idx] = row,
+                    2 => {
+                        st.rows.remove(row_idx);
+                    }
+                    _ => st.rows.push(row),
                 }
             }
-            33 => {
-                // REFRESH
-                if let Ok(outs) = self.execute_batch(&stmt_sql)
-                    && let Some(rs) = outs.into_iter().find_map(|o| match o {
-                        ExecOutput::ResultSet(r) => Some(r),
-                        _ => None,
-                    })
-                    && let Some(st) = self.api_cursors.get_mut(&cursor_handle)
-                {
-                    st.columns = rs.columns;
-                    st.rows = rs.rows;
-                }
+            32 if row_idx < st.rows.len() => {
+                self.api_cursors.get_mut(&cursor_handle).ok_or_else(stale)?.pos = row_idx;
             }
-            _ => {
-                // 16 (SETPOSITION) / 34 (LOCK) / no-op
-                if let Some(st) = self.api_cursors.get_mut(&cursor_handle)
-                    && optype == 16
-                {
-                    st.pos = (rownum - 1).min(st.rows.len());
-                }
-            }
+            32 => return Err(stale()),
+            _ => return Err(unsupported()),
         }
         outputs.push(ExecOutput::ReturnValue {
             name: "RETURN_VALUE".into(),

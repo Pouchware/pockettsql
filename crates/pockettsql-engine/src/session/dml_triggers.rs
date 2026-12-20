@@ -848,10 +848,11 @@ impl Session {
                 }
             }
             self.limit_insert_rows(ins, &mut inserted_rows)?;
+            let key = tmeta.storage_rowid()?;
             let pre_max_rowid: i64 = if ins.output.is_some() || meta_opt.is_some() {
                 self.conn
                     .query_row(
-                        &format!("SELECT COALESCE(MAX(rowid), 0) FROM {}", sqlite_ident(&tmeta.physical_name)),
+                        &format!("SELECT COALESCE(MAX({key}), 0) FROM {}", sqlite_ident(&tmeta.physical_name)),
                         [],
                         |r| r.get(0),
                     )
@@ -891,7 +892,7 @@ impl Session {
             let full_rows = if (ins.output.is_some() || meta_opt.is_some()) && count > 0 {
                 let all_col_sql: Vec<String> = tmeta.columns.iter().map(|c| sqlite_ident(&c.name)).collect();
                 let qsql = format!(
-                    "SELECT {} FROM {} WHERE rowid > ?1 ORDER BY rowid ASC",
+                    "SELECT {} FROM {} WHERE {key} > ?1 ORDER BY {key} ASC",
                     all_col_sql.join(", "),
                     sqlite_ident(&tmeta.physical_name)
                 );
@@ -953,7 +954,7 @@ impl Session {
         }
 
         let mut generated_identity = None;
-        let mut explicit_id_col: Option<(String, String, usize)> = None;
+        let mut explicit_id_col: Option<(String, String, usize, &'static str)> = None;
         if let Ok(tmeta) = self.resolve_user_table(&ins.table)
             && let Some((id_pos, id_col)) = tmeta
             .columns
@@ -966,6 +967,7 @@ impl Session {
                     tmeta.physical_name.clone(),
                     id_col.name.clone(),
                     id_pos,
+                    tmeta.storage_rowid()?,
                 ));
             } else if tmeta.custom_identity().is_some() {
                 if !self.tx_staged_ops.is_empty() {
@@ -978,7 +980,7 @@ impl Session {
         let identity = generated_identity.as_ref().map(|(name, range)| (name.as_str(), range));
         let bound = bind_insert_with_identity(ins, &self.conn, self, identity)?;
         let update_explicit_identity = |sess: &mut Self, inserted: Option<&Vec<Vec<SqlValue>>>, meta: Option<&TableMeta>| -> Result<(), SqlError> {
-            if let Some((phys_name, id_name, id_pos)) = &explicit_id_col {
+            if let Some((phys_name, id_name, id_pos, key)) = &explicit_id_col {
                 if sess.rowcount > 0 {
                     let explicit_val = inserted
                         .and_then(|rows| rows.last())
@@ -989,7 +991,7 @@ impl Session {
                             sess.conn
                                 .query_row(
                                     &format!(
-                                        "SELECT {} FROM {} WHERE rowid = ?1",
+                                        "SELECT {} FROM {} WHERE {key} = ?1",
                                         sqlite_ident(id_name),
                                         sqlite_ident(phys_name)
                                     ),
@@ -1087,6 +1089,7 @@ impl Session {
     ) -> Result<(), SqlError> {
         if !upd.xml_modifies.is_empty() {
             let tm = self.resolve_user_table(&upd.target)?;
+            let key = tm.storage_rowid()?;
             let probe_del = DeleteStmt {
                 ctes: Vec::new(),
                 top: upd.top.clone(),
@@ -1099,7 +1102,7 @@ impl Session {
             let bound = bind_delete(&probe_del, &self.conn, self)?;
             let sel_sql = bound
                 .sql
-                .replacen("DELETE FROM ", "SELECT rowid FROM ", 1);
+                .replacen("DELETE FROM ", &format!("SELECT {key} FROM "), 1);
             let sqlite_params: Vec<rusqlite::types::Value> = bound
                 .params
                 .iter()
@@ -1132,7 +1135,7 @@ impl Session {
                         .conn
                         .query_row(
                             &format!(
-                                "SELECT {} FROM {} WHERE rowid = ?1",
+                                "SELECT {} FROM {} WHERE {key} = ?1",
                                 sqlite_ident(&cmeta.name),
                                 sqlite_ident(&tm.physical_name)
                             ),
@@ -1149,7 +1152,7 @@ impl Session {
                         self.conn
                             .execute(
                                 &format!(
-                                    "UPDATE {} SET {} = ?1 WHERE rowid = ?2",
+                                    "UPDATE {} SET {} = ?1 WHERE {key} = ?2",
                                     sqlite_ident(&tm.physical_name),
                                     sqlite_ident(&cmeta.name)
                                 ),
@@ -1208,10 +1211,11 @@ impl Session {
         };
 
         let col_list: Vec<String> = meta.columns.iter().map(|c| sqlite_ident(&c.name)).collect();
+        let key = meta.storage_rowid()?;
         let mut pre_rows: HashMap<i64, Vec<SqlValue>> = HashMap::new();
         {
             let snap_sql = format!(
-                "SELECT rowid, {} FROM {}",
+                "SELECT {key}, {} FROM {}",
                 col_list.join(", "),
                 sqlite_ident(&meta.physical_name)
             );
@@ -1228,7 +1232,7 @@ impl Session {
             }
         }
 
-        let sql_with_ret = format!("{} RETURNING rowid, {}", bound_no_out.sql, col_list.join(", "));
+        let sql_with_ret = format!("{} RETURNING {key}, {}", bound_no_out.sql, col_list.join(", "));
         let sqlite_params: Vec<rusqlite::types::Value> = bound_no_out
             .params
             .iter()

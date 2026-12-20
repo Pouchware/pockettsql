@@ -143,3 +143,23 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
         }
     }
 }
+
+/// A declared column can hide any of SQLite's three names for its storage
+/// key. Never substitute a user's (possibly nonunique) column for that key.
+pub fn storage_rowid<'a>(names: impl IntoIterator<Item = &'a str>) -> Result<&'static str, SqlError> {
+    let aliases = ["rowid", "_rowid_", "oid"];
+    let mut hidden = [false; 3];
+    for name in names {
+        for (slot, alias) in hidden.iter_mut().zip(aliases) {
+            *slot |= name.eq_ignore_ascii_case(alias);
+        }
+    }
+    aliases.into_iter().zip(hidden).find_map(|(alias, used)| (!used).then_some(alias))
+        .ok_or_else(|| SqlError::internal("All physical row identifier aliases are shadowed."))
+}
+
+impl TableMeta {
+    pub fn storage_rowid(&self) -> Result<&'static str, SqlError> {
+        storage_rowid(self.columns.iter().map(|c| c.name.as_str()))
+    }
+}

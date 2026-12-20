@@ -11,6 +11,18 @@ pub struct SqlError {
 }
 
 impl SqlError {
+    /// Decode the error envelope emitted by T-SQL storage functions, including
+    /// the legacy number-only form. The message may contain further colons.
+    pub fn from_storage_function(message: &str) -> Option<Self> {
+        let (_, payload) = message.split_once("TSQL_ERR_")?;
+        let (header, body) = payload.split_once(':')?;
+        let mut fields = header.split('_');
+        let number = fields.next()?.parse().ok()?;
+        let severity = fields.next().and_then(|s| s.parse().ok()).unwrap_or(16);
+        let state = fields.next().and_then(|s| s.parse().ok()).unwrap_or(1);
+        Some(Self::new(number, severity, state, body.trim()))
+    }
+
     pub fn new(number: i32, severity: u8, state: u8, message: impl Into<String>) -> Self {
         Self {
             number,

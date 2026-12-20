@@ -5,7 +5,8 @@ pub fn execute_alter_table(conn: &Connection, stmt: &AlterTableStmt) -> Result<(
 }
 
 fn storage_error(e: rusqlite::Error) -> SqlError {
-    SqlError::internal(e.to_string())
+    let msg = e.to_string();
+    SqlError::from_storage_function(&msg).unwrap_or_else(|| SqlError::internal(msg))
 }
 
 /// Physical DDL and catalog rows must commit as one statement, including

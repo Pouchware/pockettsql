@@ -45,12 +45,14 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
     {
         var events = new List<string>();
         void Record(object entry) => events.Add(JsonSerializer.Serialize(entry));
+        var purchases = new List<(int Part, int Needed, int Stock, int Missing, decimal? Cost)>();
         var balances = new List<(int Account, int Entry, decimal Amount, decimal Balance)>();
         var changed = await Execute(conn, Workload("oee_setup.sql"));
         Record(new { changed });
         foreach (string sql in new[] {
             Workload("oee.sql"),
             Workload("ledger.sql"),
+            Workload("bom.sql"),
             "SELECT CAST(NULL AS NVARCHAR(5)) AS N, N'NULL' AS T, N'x  ' AS P, 0x00FF AS B; SELECT 1 AS I UNION ALL SELECT 1",
             "BEGIN TRAN; UPDATE ShiftPlan SET GoodUnits=0 WHERE ShiftId=1; SELECT @@TRANCOUNT AS Depth, GoodUnits FROM ShiftPlan WHERE ShiftId=1; ROLLBACK; SELECT @@TRANCOUNT AS Depth, GoodUnits FROM ShiftPlan WHERE ShiftId=1",
             "SELECT CAST(2147483647 AS INT) + 1 AS OverflowValue",
@@ -73,6 +75,9 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
                     {
                         var row = Enumerable.Range(0, reader.FieldCount).Select(i => Cell(reader,i)).ToArray();
                         Record(new { row });
+                        if (reader.FieldCount == 5 && reader.GetName(4) == "PurchaseCost")
+                            purchases.Add((reader.GetInt32(0), reader.GetInt32(1), reader.GetInt32(2),
+                                reader.GetInt32(3), reader.IsDBNull(4) ? null : reader.GetSqlDecimal(4).Value));
                         if (reader.FieldCount == 4 && reader.GetName(3) == "Balance")
                             balances.Add((reader.GetInt32(0), reader.GetInt32(1),
                                 reader.GetSqlDecimal(2).Value, reader.GetSqlDecimal(3).Value));
@@ -93,6 +98,9 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
             (7, 10, 125.125m, 125.125m), (7, 14, -25.125m, 100m),
             (8, 11, -125.125m, -125.125m), (8, 15, 25.125m, -100m)
         }, balances);
+        Assert.Equal(new (int,int,int,int,decimal?)[] {
+            (4,48,41,7,7.875m), (5,9,12,0,0m), (6,9,0,9,null), (8,54,8,46,0.575m)
+        }, purchases);
         return events;
     }
 

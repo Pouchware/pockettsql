@@ -942,3 +942,46 @@ fn invalid_pagination_does_not_write_the_entire_source() {
         SELECT v FROM SinkPage").unwrap();
     assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(rs) if rs.rows == vec![vec![SqlValue::Int(2)]])), "{out:?}");
 }
+
+#[test]
+fn write_limits_use_unique_physical_keys_when_rowid_is_a_user_column() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE Shadowed(id INT PRIMARY KEY, RowID INT, _rowid_ INT, v INT);
+        INSERT Shadowed VALUES (1,7,8,10),(2,7,8,20),(3,7,8,30),(4,7,8,40);
+        CREATE TABLE Repeated(k INT); INSERT Repeated VALUES(1),(1),(1),(2),(3),(4);").unwrap();
+    for (sql, expected) in [
+        ("UPDATE TOP (1) Shadowed SET v=0; SELECT COUNT(*) FROM Shadowed WHERE v=0",1),
+        ("UPDATE TOP (50) PERCENT s SET v=-1 FROM Shadowed s JOIN Repeated r ON r.k=s.id;
+          SELECT COUNT(*) FROM Shadowed WHERE v=-1",2),
+        ("DELETE TOP (2) s FROM Shadowed s JOIN Repeated r ON r.k=s.id; SELECT COUNT(*) FROM Shadowed",2),
+        ("DELETE TOP (1) Shadowed; SELECT COUNT(*) FROM Shadowed",1),
+    ] {
+        let out = s.execute_batch(sql).unwrap();
+        assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(rs)
+            if rs.rows==vec![vec![SqlValue::Int(expected)]])), "{sql}: {out:?}");
+    }
+    s.execute_batch("CREATE TABLE Hidden(rowid INT,_rowid_ INT,oid INT); INSERT Hidden VALUES(1,1,1)").unwrap();
+    assert!(s.execute_batch("DELETE TOP (1) Hidden").is_err());
+    let out = s.execute_batch("SELECT COUNT(*) FROM Hidden").unwrap();
+    assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(rs) if rs.rows==vec![vec![SqlValue::Int(1)]])));
+}
+
+#[test]
+fn derived_write_limits_and_rowversion_ignore_user_rowid_values() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE ShadowRv(rowid INT, v INT, stamp ROWVERSION);
+        INSERT ShadowRv(rowid,v) VALUES(7,1),(7,2),(7,3);
+        CREATE VIEW Editable AS SELECT rowid,v FROM ShadowRv;").unwrap();
+    for (sql, expected) in [
+        ("SELECT COUNT(DISTINCT stamp) FROM ShadowRv", 3),
+        ("WITH eligible AS (SELECT rowid,v FROM ShadowRv) UPDATE TOP (1) eligible SET v=9;
+          SELECT COUNT(*) FROM ShadowRv WHERE v=9",1),
+        ("DELETE TOP (1) FROM Editable; SELECT COUNT(*) FROM ShadowRv",2),
+    ] {
+        let out = s.execute_batch(sql).unwrap();
+        assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(rs)
+            if rs.rows==vec![vec![SqlValue::Int(expected)]])), "{sql}: {out:?}");
+    }
+}

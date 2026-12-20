@@ -539,7 +539,8 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt) -> Result<(), S
     // Auto-increment ROWVERSION / TIMESTAMP triggers
     for col in &stmt.columns {
         if matches!(col.sql_type, SqlType::RowVersion) {
-            create_rowversion_triggers(conn, &phys, &col.name)?;
+            let key = pockettsql_catalog::schema::storage_rowid(stmt.columns.iter().map(|c| c.name.as_str()))?;
+            create_rowversion_triggers(conn, &phys, &col.name, key)?;
         }
     }
 
@@ -657,6 +658,7 @@ pub(super) fn create_temporal_triggers(
     let t_q = sqlite_ident(phys);
     let h_q = sqlite_ident(hist_phys);
     let start_q = sqlite_ident(start_col);
+    let key = pockettsql_catalog::schema::storage_rowid(cols.iter().map(|c| c.name.as_str()))?;
     let col_names: Vec<String> = cols
         .iter()
         .filter(|c| c.computed_expr.is_none())
@@ -686,7 +688,7 @@ pub(super) fn create_temporal_triggers(
         WHEN EXISTS (SELECT 1 FROM __sys_temporal_tables WHERE object_id = {object_id} AND enabled = 1)
         BEGIN
             INSERT INTO {h_q} ({cols_csv}) VALUES ({old_csv});
-            UPDATE {t_q} SET {start_q} = tsql_getutcdate() WHERE rowid = NEW.rowid;
+            UPDATE {t_q} SET {start_q} = tsql_getutcdate() WHERE {key} = NEW.{key};
         END;
         CREATE TRIGGER {trig_del} AFTER DELETE ON {t_q}
         WHEN EXISTS (SELECT 1 FROM __sys_temporal_tables WHERE object_id = {object_id} AND enabled = 1)
@@ -875,6 +877,7 @@ pub(super) fn create_rowversion_triggers(
     conn: &Connection,
     phys: &str,
     col_name: &str,
+    key: &str,
 ) -> Result<(), SqlError> {
     let t_quoted = sqlite_ident(phys);
     let c_quoted = sqlite_ident(col_name);
@@ -888,7 +891,7 @@ pub(super) fn create_rowversion_triggers(
             UPDATE __sys_rowversion_seq SET val = val + 1 WHERE id = 1;
             UPDATE {t_quoted}
             SET {c_quoted} = tsql_rowversion_bytes((SELECT val FROM __sys_rowversion_seq WHERE id = 1))
-            WHERE rowid = NEW.rowid;
+            WHERE {key} = NEW.{key};
         END;
 
         DROP TRIGGER IF EXISTS {upd_trig};
@@ -897,7 +900,7 @@ pub(super) fn create_rowversion_triggers(
             UPDATE __sys_rowversion_seq SET val = val + 1 WHERE id = 1;
             UPDATE {t_quoted}
             SET {c_quoted} = tsql_rowversion_bytes((SELECT val FROM __sys_rowversion_seq WHERE id = 1))
-            WHERE rowid = NEW.rowid;
+            WHERE {key} = NEW.{key};
         END;
         "#
     ))

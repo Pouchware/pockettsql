@@ -46,6 +46,12 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt) -> Result<(), Sql
     for action in &stmt.actions {
         match action {
             AlterTableAction::AddColumn(col) => {
+                if meta.storage_rowid().is_ok_and(|alias| alias.eq_ignore_ascii_case(&col.name))
+                    && conn.query_row("SELECT EXISTS(SELECT 1 FROM main.sqlite_master WHERE type='trigger' AND tbl_name=?1)",
+                        [&meta.physical_name], |r| r.get::<_, bool>(0)).map_err(storage_error)?
+                {
+                    return Err(SqlError::internal("Cannot hide a physical row identifier used by existing triggers."));
+                }
                 if col.is_unique || col.is_primary_key {
                     return Err(SqlError::internal("Adding a key inline with a new column is unsupported."));
                 }
@@ -143,7 +149,9 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt) -> Result<(), Sql
                     .map_err(|e| SqlError::internal(e.to_string()))?;
                 }
                 if matches!(col.sql_type, SqlType::RowVersion) {
-                    create_rowversion_triggers(conn, &meta.physical_name, &col.name)?;
+                    let key = pockettsql_catalog::schema::storage_rowid(meta.columns.iter()
+                        .map(|c| c.name.as_str()).chain(std::iter::once(col.name.as_str())))?;
+                    create_rowversion_triggers(conn, &meta.physical_name, &col.name, key)?;
                 }
                 scope_cols.push(ScopeColumn {
                     qualifier: None,

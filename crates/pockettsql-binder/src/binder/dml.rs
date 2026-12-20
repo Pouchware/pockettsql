@@ -119,9 +119,7 @@ pub fn bind_insert_with_identity(
             if stmt.top.is_some() {
                 // SQLite DEFAULT VALUES has no LIMIT. Supplying NULL to an
                 // unshadowed rowid alias keeps every declared default intact.
-                let alias = ["rowid", "_rowid_", "oid"].into_iter()
-                    .find(|a| !cols.iter().any(|c| c.name.eq_ignore_ascii_case(a)))
-                    .ok_or_else(|| SqlError::internal("No rowid alias for limited DEFAULT VALUES."))?;
+                let alias = meta.storage_rowid()?;
                 if let Some(limit) = insert_limit(stmt, &mut ctx, Some(1))? {
                     sql.push_str(&format!(" ({alias}) SELECT NULL LIMIT {limit}"));
                 }
@@ -441,6 +439,32 @@ fn resolve_base_col_for_alias<'a>(
     base_meta.columns.iter().find(|c| c.name.eq_ignore_ascii_case(target_col))
 }
 
+fn derived_update_filter(
+    stmt: &UpdateStmt,
+    base: &TableMeta,
+    alias: &str,
+    from: &str,
+    scope: &[ScopeColumn],
+    ctx: &mut BindContext<'_>,
+) -> Result<String, SqlError> {
+    let key = base.storage_rowid()?;
+    let source_key = format!("{}.__tgt_rowid", sqlite_ident(alias));
+    let predicate = stmt.where_clause.as_ref().map(|w| lower_expr(w, ctx, scope)).transpose()?;
+    let mut filter = format!("__tgt.{key} = {source_key}");
+    if stmt.top.is_some() || ctx.vars.rowcount_limit() > 0 {
+        let mut source = format!("SELECT DISTINCT {source_key} FROM {from}");
+        if let Some(p) = &predicate {
+            source.push_str(&format!(" WHERE {}", p.sql));
+        }
+        let targets = limit_targets(source, stmt.top.as_ref(), ctx)?;
+        filter.push_str(&format!(" AND {source_key} IN ({targets})"));
+    }
+    if let Some(p) = predicate {
+        filter.push_str(&format!(" AND ({})", p.sql));
+    }
+    Ok(filter)
+}
+
 pub fn bind_update(
     stmt: &UpdateStmt,
     conn: &Connection,
@@ -521,18 +545,11 @@ pub fn bind_update(
             );
             sets.push(format!("{} = {}", sqlite_ident(&cmeta.name), checked_sql));
         }
-        let mut where_parts = vec![format!(
-            "\"__tgt\".rowid = {}.\"__tgt_rowid\"",
-            sqlite_ident(&cte_qual)
-        )];
-        if let Some(w) = &stmt.where_clause {
-            where_parts.push(lower_expr(w, &mut ctx, &scope)?.sql);
-        }
+        let from = from_list.join(", ");
+        let filter = derived_update_filter(stmt, &base_meta, &cte_qual, &from, &scope, &mut ctx)?;
         let mut sql = format!(
-            "{cte_prefix}UPDATE {base_phys} AS \"__tgt\" SET {} FROM {} WHERE {}",
-            sets.join(", "),
-            from_list.join(", "),
-            where_parts.join(" AND ")
+            "{cte_prefix}UPDATE {base_phys} AS \"__tgt\" SET {} FROM {from} WHERE {filter}",
+            sets.join(", ")
         );
         let mut output_into = None;
         let output_columns = if let Some(out) = &stmt.output {
@@ -612,18 +629,11 @@ pub fn bind_update(
                 );
                 sets.push(format!("{} = {}", sqlite_ident(&cmeta.name), checked_sql));
             }
-            let mut where_parts = vec![format!(
-                "\"__tgt\".rowid = {}.\"__tgt_rowid\"",
-                sqlite_ident(&view_qual)
-            )];
-            if let Some(w) = &stmt.where_clause {
-                where_parts.push(lower_expr(w, &mut ctx, &scope)?.sql);
-            }
+            let from = from_list.join(", ");
+            let filter = derived_update_filter(stmt, &base_meta, &view_qual, &from, &scope, &mut ctx)?;
             let sql = format!(
-                "{cte_prefix}UPDATE {base_phys} AS \"__tgt\" SET {} FROM {} WHERE {}",
-                sets.join(", "),
-                from_list.join(", "),
-                where_parts.join(" AND ")
+                "{cte_prefix}UPDATE {base_phys} AS \"__tgt\" SET {} FROM {from} WHERE {filter}",
+                sets.join(", ")
             );
             return Ok(BoundWrite {
                 sql,
@@ -690,7 +700,8 @@ pub fn bind_update(
         let mut sql = format!("{cte_prefix}UPDATE {phys} SET {}", sets.join(", "));
         let rc = ctx.vars.rowcount_limit();
         if stmt.top.is_some() || rc > 0 {
-            let mut sub = format!("SELECT rowid FROM {phys}");
+            let key = pockettsql_catalog::schema::storage_rowid(cols.iter().map(|c| c.name.as_str()))?;
+            let mut sub = format!("SELECT {key} FROM {phys}");
             let mut sub_where = Vec::new();
             if let Some(w) = &stmt.where_clause {
                 let bw = lower_expr(w, &mut ctx, &scope)?;
@@ -700,18 +711,8 @@ pub fn bind_update(
             if !sub_where.is_empty() {
                 sub.push_str(&format!(" WHERE {}", sub_where.join(" AND ")));
             }
-            let eff_limit = if let Some(top) = &stmt.top {
-                let top_limit = lower_dml_top_limit(top, &phys, None, stmt.where_clause.as_ref(), &mut ctx, &scope)?;
-                if rc > 0 {
-                    format!("MIN({top_limit}, {rc})")
-                } else {
-                    top_limit
-                }
-            } else {
-                rc.to_string()
-            };
-            sub.push_str(&format!(" LIMIT {eff_limit}"));
-            sql.push_str(&format!(" WHERE rowid IN ({sub})"));
+            let sub = limit_targets(sub, stmt.top.as_ref(), &mut ctx)?;
+            sql.push_str(&format!(" WHERE {key} IN ({sub})"));
         } else {
             let mut w_parts = Vec::new();
             if let Some(w) = &stmt.where_clause {
@@ -799,42 +800,15 @@ pub fn bind_update(
         if !other_from_sqls.is_empty() {
             sub_from.push_str(&format!(", {}", other_from_sqls.join(", ")));
         }
-        // Re-lower join/where cleanly after main WHERE if needed
-        let mut sub_conds = Vec::new();
-        for tref in &stmt.from {
-            for j in &tref.joins {
-                if let Some(on) = &j.on {
-                    sub_conds.push(lower_expr(on, &mut ctx, &scope)?.sql);
-                }
-            }
+        let key = pockettsql_catalog::schema::storage_rowid(target_cols.iter().map(|c| c.name.as_str()))?;
+        let target = format!("{}.{key}", sqlite_ident(&target_qual));
+        let mut sub = format!("SELECT DISTINCT {target} FROM {sub_from}");
+        if !where_parts.is_empty() {
+            sub.push_str(&format!(" WHERE {}", where_parts.join(" AND ")));
         }
-        if let Some(w) = &stmt.where_clause {
-            sub_conds.push(lower_expr(w, &mut ctx, &scope)?.sql);
-        }
-        let sub_where = if sub_conds.is_empty() {
-            String::new()
-        } else {
-            format!(" WHERE {}", sub_conds.join(" AND "))
-        };
-        let eff_limit = if let Some(top) = &stmt.top {
-            let top_limit = lower_dml_top_limit(top, &target_phys, Some(&sub_from), stmt.where_clause.as_ref(), &mut ctx, &scope)?;
-            if rc > 0 {
-                format!("MIN({top_limit}, {rc})")
-            } else {
-                top_limit
-            }
-        } else {
-            rc.to_string()
-        };
-        let sub = format!(
-            "SELECT {}.rowid FROM {sub_from}{sub_where} LIMIT {eff_limit}",
-            sqlite_ident(&target_qual)
-        );
-        if where_parts.is_empty() {
-            sql.push_str(&format!(" WHERE {}.rowid IN ({sub})", sqlite_ident(&target_qual)));
-        } else {
-            sql.push_str(&format!(" AND {}.rowid IN ({sub})", sqlite_ident(&target_qual)));
-        }
+        let sub = limit_targets(sub, stmt.top.as_ref(), &mut ctx)?;
+        sql.push_str(if where_parts.is_empty() { " WHERE " } else { " AND " });
+        sql.push_str(&format!("{target} IN ({sub})"));
     }
 
     let mut output_into = None;
@@ -919,11 +893,13 @@ pub fn bind_delete(
             sub_from.push(fs);
             scope.extend(sc);
         }
-        let mut sub = format!("SELECT {}.\"__tgt_rowid\" FROM {}", sqlite_ident(&cte_qual), sub_from.join(", "));
+        let mut sub = format!("SELECT DISTINCT {}.\"__tgt_rowid\" FROM {}", sqlite_ident(&cte_qual), sub_from.join(", "));
         if let Some(w) = &stmt.where_clause {
             sub.push_str(&format!(" WHERE {}", lower_expr(w, &mut ctx, &scope)?.sql));
         }
-        let mut sql = format!("{cte_prefix}DELETE FROM {base_phys} WHERE rowid IN ({sub})");
+        let key = base_meta.storage_rowid()?;
+        let sub = limit_targets(sub, stmt.top.as_ref(), &mut ctx)?;
+        let mut sql = format!("{cte_prefix}DELETE FROM {base_phys} WHERE {key} IN ({sub})");
         let mut output_into = None;
         let output_columns = if let Some(out) = &stmt.output {
             let (ret_sql, ret_cols) = lower_output_clause(out, &base_meta.columns, DmlOutputKind::Delete, Some(&cte_qual), &mut ctx)?;
@@ -956,7 +932,7 @@ pub fn bind_delete(
         && vq.from[0].joins.is_empty()
     {
         let candidates = extract_table_candidates(&vq.from, &mut ctx);
-        if let Some((base_phys, _, base_qual)) = candidates.into_iter().next() {
+        if let Some((base_phys, base_meta, base_qual)) = candidates.into_iter().next() {
             let view_sel = inject_tgt_rowid_into_select(&cv.query, &base_qual)?;
             let view_bound = lower_select_with_ctx(&view_sel, &mut ctx)?;
             let view_qual = stmt
@@ -986,11 +962,13 @@ pub fn bind_delete(
                 sub_from.push(fs);
                 scope.extend(sc);
             }
-            let mut sub = format!("SELECT {}.\"__tgt_rowid\" FROM {}", sqlite_ident(&view_qual), sub_from.join(", "));
+            let mut sub = format!("SELECT DISTINCT {}.\"__tgt_rowid\" FROM {}", sqlite_ident(&view_qual), sub_from.join(", "));
             if let Some(w) = &stmt.where_clause {
                 sub.push_str(&format!(" WHERE {}", lower_expr(w, &mut ctx, &scope)?.sql));
             }
-            let sql = format!("{cte_prefix}DELETE FROM {base_phys} WHERE rowid IN ({sub})");
+            let key = base_meta.storage_rowid()?;
+            let sub = limit_targets(sub, stmt.top.as_ref(), &mut ctx)?;
+            let sql = format!("{cte_prefix}DELETE FROM {base_phys} WHERE {key} IN ({sub})");
             return Ok(BoundWrite {
                 sql,
                 params: ctx.params,
@@ -1029,7 +1007,8 @@ pub fn bind_delete(
         let mut sql = format!("{cte_prefix}DELETE FROM {phys}");
         let rc = ctx.vars.rowcount_limit();
         if stmt.top.is_some() || rc > 0 {
-            let mut sub = format!("SELECT rowid FROM {phys}");
+            let key = pockettsql_catalog::schema::storage_rowid(cols.iter().map(|c| c.name.as_str()))?;
+            let mut sub = format!("SELECT {key} FROM {phys}");
             let mut sub_where = Vec::new();
             if let Some(w) = &stmt.where_clause {
                 let bw = lower_expr(w, &mut ctx, &scope)?;
@@ -1039,18 +1018,8 @@ pub fn bind_delete(
             if !sub_where.is_empty() {
                 sub.push_str(&format!(" WHERE {}", sub_where.join(" AND ")));
             }
-            let eff_limit = if let Some(top) = &stmt.top {
-                let top_limit = lower_dml_top_limit(top, &phys, None, stmt.where_clause.as_ref(), &mut ctx, &scope)?;
-                if rc > 0 {
-                    format!("MIN({top_limit}, {rc})")
-                } else {
-                    top_limit
-                }
-            } else {
-                rc.to_string()
-            };
-            sub.push_str(&format!(" LIMIT {eff_limit}"));
-            sql.push_str(&format!(" WHERE rowid IN ({sub})"));
+            let sub = limit_targets(sub, stmt.top.as_ref(), &mut ctx)?;
+            sql.push_str(&format!(" WHERE {key} IN ({sub})"));
         } else {
             let mut w_parts = Vec::new();
             if let Some(w) = &stmt.where_clause {
@@ -1125,8 +1094,9 @@ pub fn bind_delete(
         .map(|(q, m)| (Some(q.clone()), m.clone()))
         .collect();
     ctx.table_aliases.truncate(aliases_start);
+    let key = pockettsql_catalog::schema::storage_rowid(target_cols.iter().map(|c| c.name.as_str()))?;
     let mut sub = format!(
-        "SELECT {}.rowid FROM {}",
+        "SELECT DISTINCT {}.{key} FROM {}",
         sqlite_ident(&target_qual),
         from_sqls.join(", ")
     );
@@ -1139,20 +1109,8 @@ pub fn bind_delete(
     if !sub_where.is_empty() {
         sub.push_str(&format!(" WHERE {}", sub_where.join(" AND ")));
     }
-    let rc = ctx.vars.rowcount_limit();
-    if let Some(top) = &stmt.top {
-        let sub_from = from_sqls.join(", ");
-        let top_limit = lower_dml_top_limit(top, &target_phys, Some(&sub_from), stmt.where_clause.as_ref(), &mut ctx, &scope)?;
-        if rc > 0 {
-            sub.push_str(&format!(" LIMIT MIN({top_limit}, {rc})"));
-        } else {
-            sub.push_str(&format!(" LIMIT {top_limit}"));
-        }
-    } else if rc > 0 {
-        sub.push_str(&format!(" LIMIT {rc}"));
-    }
-
-    let mut sql = format!("{cte_prefix}DELETE FROM {target_phys} WHERE rowid IN ({sub})");
+    let sub = limit_targets(sub, stmt.top.as_ref(), &mut ctx)?;
+    let mut sql = format!("{cte_prefix}DELETE FROM {target_phys} WHERE {key} IN ({sub})");
     let mut output_into = None;
     let output_columns = if let Some(out) = &stmt.output {
         let (ret_sql, ret_cols) = lower_output_clause(out, &target_cols, DmlOutputKind::Delete, Some(&target_qual), &mut ctx)?;
@@ -1177,29 +1135,22 @@ pub fn bind_delete(
     })
 }
 
-fn lower_dml_top_limit(
-    top: &TopClause,
-    phys: &str,
-    from_override: Option<&str>,
-    where_clause: Option<&Expr>,
-    ctx: &mut BindContext<'_>,
-    scope: &[ScopeColumn],
-) -> Result<String, SqlError> {
-    let top_be = lower_expr(&top.expr, ctx, scope)?;
-    if !top.percent {
-        return Ok(format!("tsql_top_limit({})", top_be.sql));
-    }
-    let from_sql = from_override.unwrap_or(phys);
-    let where_2 = if let Some(w) = where_clause {
-        let bw = lower_expr(w, ctx, scope)?;
-        format!(" WHERE {}", bw.sql)
-    } else {
-        String::new()
+// Count and limit the same eligible target keys, after joins, security
+// predicates and deduplication. Never rebind a predicate just to count it.
+fn limit_targets(source: String, top: Option<&TopClause>, ctx: &mut BindContext<'_>) -> Result<String, SqlError> {
+    let rc = ctx.vars.rowcount_limit();
+    let Some(top) = top else {
+        return Ok(if rc > 0 { format!("{source} LIMIT {rc}") } else { source });
     };
-    Ok(format!(
-        "(SELECT tsql_top_limit({}, COUNT(*)) FROM {from_sql}{where_2})",
-        top_be.sql
-    ))
+    let raw = lower_expr(&top.expr, ctx, &[])?.sql;
+    let (source, limit) = if top.percent {
+        (format!("WITH __pql_keys(k) AS MATERIALIZED ({source}) SELECT k FROM __pql_keys"),
+         format!("(SELECT tsql_top_limit({raw}, COUNT(*)) FROM __pql_keys)"))
+    } else {
+        (source, format!("tsql_top_limit({raw})"))
+    };
+    let limit = if rc > 0 { format!("MIN({limit}, {rc})") } else { limit };
+    Ok(format!("{source} LIMIT {limit}"))
 }
 
 type MultiTargetResolved = (

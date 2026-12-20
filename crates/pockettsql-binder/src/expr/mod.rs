@@ -259,8 +259,11 @@ pub fn lower_expr(
         Expr::CompoundIdent(parts) => {
             let col_name = parts.last().map(|s| s.as_str()).unwrap_or("");
             if parts.len() == 2 && col_name == "__pockettsql_tgt_rowid" {
+                let key = pockettsql_catalog::schema::storage_rowid(scope.iter()
+                    .filter(|c| c.qualifier.as_deref().is_some_and(|q| q.eq_ignore_ascii_case(&parts[0])))
+                    .map(|c| c.physical_name.as_str()))?;
                 return Ok(BoundExpr {
-                    sql: format!("{}.rowid", sqlite_ident(&parts[0])),
+                    sql: format!("{}.{key}", sqlite_ident(&parts[0])),
                     sql_type: SqlType::BigInt,
                     nullable: false,
                 });

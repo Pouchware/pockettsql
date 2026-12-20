@@ -11,6 +11,17 @@ use crate::model::{
     TableMigrationSummary,
 };
 
+pub(crate) fn identity_integer(value: &SqlValue) -> Result<i64, SqlError> {
+    match value {
+        SqlValue::TinyInt(n) => Some(i64::from(*n)),
+        SqlValue::SmallInt(n) => Some(i64::from(*n)),
+        SqlValue::Int(n) => Some(i64::from(*n)),
+        SqlValue::BigInt(n) => Some(*n),
+        SqlValue::Decimal(d) if d.scale == 0 => i64::try_from(d.unscaled).ok(),
+        _ => None,
+    }.ok_or_else(|| SqlError::internal("Expected an exact identity value within BIGINT range."))
+}
+
 pub fn first_rs(outputs: &[ExecOutput]) -> Option<&ResultSet> {
     outputs.iter().find_map(|o| match o {
         ExecOutput::ResultSet(rs) => Some(rs),
@@ -240,19 +251,12 @@ pub fn load_table_rows_batch(
     let id_col_idx = loadable_cols.iter().position(|c| c.is_identity);
 
     if let Some(idx) = id_col_idx {
-        for r in rows {
-            if let Some(v) = r.get(idx) {
-                let n = match v {
-                    SqlValue::BigInt(x) => Some(*x),
-                    SqlValue::Int(x) => Some(*x as i64),
-                    SqlValue::SmallInt(x) => Some(*x as i64),
-                    SqlValue::TinyInt(x) => Some(*x as i64),
-                    _ => None,
-                };
-                if let Some(n) = n {
-                    next_identity = Some(next_identity.map_or(n, |prev| prev.max(n)));
-                }
-            }
+        let descending = loadable_cols[idx].identity_increment < 0;
+        for row in rows {
+            let value = identity_integer(&row[idx])?;
+            next_identity = Some(next_identity.map_or(value, |prev| {
+                if descending { prev.min(value) } else { prev.max(value) }
+            }));
         }
     }
 
@@ -323,19 +327,16 @@ pub fn finalize_target_database(
         if let Some(id_col) = t.columns.iter().find(|c| c.is_identity) {
             let loaded_max = table_max_ids.get(ti).copied().flatten();
             let orig_last = id_col.identity_last_value;
-            let reseed = match (loaded_max, orig_last) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                (Some(a), None) => Some(a),
-                (None, Some(b)) => Some(b),
-                (None, None) => None,
-            };
+            // A source can have deleted rows or an intentional reseed.
+            // Infer from the data only if the source did not supply a counter.
+            let reseed = orig_last.or(loaded_max);
             if let Some(val) = reseed {
                 let qn = format!(
                     "{}.{}",
                     escape_sql_str(&t.schema),
                     escape_sql_str(&t.name)
                 );
-                let _ = sess.execute_batch(&format!("DBCC CHECKIDENT ('{qn}', RESEED, {val});"));
+                sess.execute_batch(&format!("DBCC CHECKIDENT ('{qn}', RESEED, {val});"))?;
             }
         }
     }

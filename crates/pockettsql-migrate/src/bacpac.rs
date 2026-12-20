@@ -344,13 +344,13 @@ fn annotation_by_type_name<'a>(
     None
 }
 
-fn parse_column_from_element(col_el: Node<'_, '_>, col_name: String) -> ColumnDef {
+fn parse_column_from_element(col_el: Node<'_, '_>, col_name: String) -> Result<ColumnDef, SqlError> {
     let elem_type = col_el.attribute("Type").unwrap_or("");
     if elem_type == "SqlComputedColumn" {
         let def = child_prop(col_el, "ExpressionScript");
         let is_persisted = child_prop(col_el, "IsPersisted")
             .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-        return ColumnDef {
+        return Ok(ColumnDef {
             name: col_name,
             type_name: "int".to_string(),
             max_length: 0,
@@ -369,7 +369,7 @@ fn parse_column_from_element(col_el: Node<'_, '_>, col_name: String) -> ColumnDe
             default_name: None,
             collation_name: None,
             masking_function: None,
-        };
+        });
     }
 
     let nullable = child_prop(col_el, "IsNullable")
@@ -378,14 +378,14 @@ fn parse_column_from_element(col_el: Node<'_, '_>, col_name: String) -> ColumnDe
     let is_identity = child_prop(col_el, "IsIdentity")
         .is_some_and(|v| v.eq_ignore_ascii_case("true"));
     let identity_seed = child_prop(col_el, "IdentitySeed")
-        .and_then(|s| s.parse::<i64>().ok())
+        .map(|s| s.parse::<i64>().map_err(|_| SqlError::internal("Invalid BACPAC identity value."))).transpose()?
         .unwrap_or(1);
     let identity_increment = child_prop(col_el, "IdentityIncrement")
-        .and_then(|s| s.parse::<i64>().ok())
+        .map(|s| s.parse::<i64>().map_err(|_| SqlError::internal("Invalid BACPAC identity value."))).transpose()?
         .unwrap_or(1);
     let identity_last_value =
         annotation_by_type_name(col_el, "OnlinePropertyAnnotation", "[LastValue]", "Value")
-            .and_then(|s| s.parse::<i64>().ok());
+            .map(|s| s.parse::<i64>().map_err(|_| SqlError::internal("Invalid BACPAC identity value."))).transpose()?;
     let collation_name = child_prop(col_el, "Collation");
     let masking_function = child_prop(col_el, "MaskingFunction");
 
@@ -439,7 +439,7 @@ fn parse_column_from_element(col_el: Node<'_, '_>, col_name: String) -> ColumnDe
         max_length = 1;
     }
 
-    ColumnDef {
+    Ok(ColumnDef {
         name: col_name,
         type_name,
         max_length,
@@ -458,7 +458,7 @@ fn parse_column_from_element(col_el: Node<'_, '_>, col_name: String) -> ColumnDe
         default_name: None,
         collation_name,
         masking_function,
-    }
+    })
 }
 
 fn parse_indexed_columns(node: Node<'_, '_>) -> Vec<IndexColumnDef> {
@@ -570,7 +570,7 @@ pub fn parse_bacpac_model(db_name: &str, model_xml: &str) -> Result<MigratedData
                                     if let Some(cn) = cel.attribute("Name") {
                                         let cparts = split_dac_parts(cn);
                                         if let Some(col_name) = cparts.last() {
-                                            cols.push(parse_column_from_element(cel, col_name.clone()));
+                                            cols.push(parse_column_from_element(cel, col_name.clone())?);
                                         }
                                     }
                                 }
@@ -648,7 +648,7 @@ pub fn parse_bacpac_model(db_name: &str, model_xml: &str) -> Result<MigratedData
                                     if let Some(cn) = cel.attribute("Name") {
                                         let cparts = split_dac_parts(cn);
                                         if let Some(col_name) = cparts.last() {
-                                            cols.push(parse_column_from_element(cel, col_name.clone()));
+                                            cols.push(parse_column_from_element(cel, col_name.clone())?);
                                         }
                                     }
                                 }
@@ -1163,7 +1163,7 @@ mod tests {
 
     fn column(ty: &str) -> ColumnDef {
         let doc = roxmltree::Document::parse("<Element/>").unwrap();
-        let mut col = parse_column_from_element(doc.root_element(), "v".into());
+        let mut col = parse_column_from_element(doc.root_element(), "v".into()).unwrap();
         col.type_name = ty.into();
         col
     }

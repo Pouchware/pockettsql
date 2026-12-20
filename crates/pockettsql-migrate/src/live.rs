@@ -506,6 +506,17 @@ pub async fn extract_live_database(
         } else {
             raw_len
         };
+        let is_identity = r.get(9).is_some_and(val_as_bool);
+        let (identity_seed, identity_increment, identity_last_value) = if is_identity {
+            let fields = r.get(11..14).ok_or_else(|| SqlError::internal("Missing identity metadata."))?;
+            let last = match &fields[2] {
+                SqlValue::Null => None,
+                v => Some(crate::loader::identity_integer(v)?),
+            };
+            (crate::loader::identity_integer(&fields[0])?, crate::loader::identity_integer(&fields[1])?, last)
+        } else {
+            (1, 1, None)
+        };
         tables[ti].columns.push(ColumnDef {
             name: col_name,
             type_name,
@@ -514,11 +525,11 @@ pub async fn extract_live_database(
             scale: r.get(6).and_then(val_as_i64).unwrap_or(0) as u8,
             is_max,
             nullable: r.get(8).is_some_and(val_as_bool),
-            is_identity: r.get(9).is_some_and(val_as_bool),
+            is_identity,
             is_computed: r.get(10).is_some_and(val_as_bool),
-            identity_seed: r.get(11).and_then(val_as_i64).unwrap_or(1),
-            identity_increment: r.get(12).and_then(val_as_i64).unwrap_or(1),
-            identity_last_value: r.get(13).and_then(val_as_i64),
+            identity_seed,
+            identity_increment,
+            identity_last_value,
             computed_definition: r.get(14).and_then(val_as_opt_str),
             is_persisted: r.get(15).is_some_and(val_as_bool),
             default_name: r.get(16).and_then(val_as_opt_str),

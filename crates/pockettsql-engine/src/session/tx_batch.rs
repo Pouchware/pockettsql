@@ -1161,26 +1161,26 @@ impl Session {
                         max_recursion: None,
                         query_hints: Default::default(),
                     };
-                    if let Ok(b) = bind_select(&rowid_sel, &self.conn, self)
+                    if let Ok(key) = tm.storage_rowid()
+                        && let Ok(b) = bind_select(&rowid_sel, &self.conn, self)
                         && let Some(from_idx) = b.sql.find(" FROM ")
                     {
-                        let probe_sql = format!("SELECT rowid{}", &b.sql[from_idx..]);
+                        let probe_sql = format!("SELECT {key}{}", &b.sql[from_idx..]);
                         let sqlite_params: Vec<rusqlite::types::Value> =
                             b.params.iter().map(sql_value_to_sqlite_param).collect();
-                        if let Ok(mut st) = self.conn.prepare(&probe_sql)
-                            && let Ok(mut rows) =
-                                st.query(rusqlite::params_from_iter(sqlite_params.iter()))
-                        {
-                            while let Ok(Some(r)) = rows.next() {
-                                if let Ok(rid) = r.get::<_, i64>(0) {
-                                    self.instance.lock_manager.acquire(
-                                        self.session_id,
-                                        LockKey::row(&db_now, tm.object_id, rid.to_string()),
-                                        lock_mode,
-                                        self.lock_timeout_ms,
-                                    )?;
-                                    row_locked = true;
-                                }
+                        let probe = || -> rusqlite::Result<Vec<i64>> {
+                            let mut st = self.conn.prepare(&probe_sql)?;
+                            st.query_map(rusqlite::params_from_iter(sqlite_params.iter()), |r| r.get(0))?.collect()
+                        };
+                        if let Ok(ids) = probe() {
+                            for rid in ids {
+                                self.instance.lock_manager.acquire(
+                                    self.session_id,
+                                    LockKey::row(&db_now, tm.object_id, rid.to_string()),
+                                    lock_mode,
+                                    self.lock_timeout_ms,
+                                )?;
+                                row_locked = true;
                             }
                         }
                     }
@@ -1196,6 +1196,15 @@ impl Session {
             }
         }
         Ok(())
+    }
+
+    fn storage_key_for_lock(&self, oid: i64) -> Result<&'static str, SqlError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT name FROM __sys_columns WHERE object_id=?1 AND lower(name) IN ('rowid','_rowid_','oid')"
+        ).map_err(|e| self.map_sqlite_err(e))?;
+        let names = stmt.query_map([oid], |r| r.get::<_,String>(0))
+            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>()).map_err(|e| self.map_sqlite_err(e))?;
+        pockettsql_catalog::schema::storage_rowid(names.iter().map(String::as_str))
     }
 
     pub(super) fn acquire_write_logical_locks_and_check_snapshot(
@@ -1223,11 +1232,12 @@ impl Session {
         let mut target_row_keys: Vec<String> = Vec::new();
         if let Some(where_idx) = bound.sql.find(" WHERE ")
             && (bound.sql.starts_with("UPDATE ") || bound.sql.starts_with("DELETE FROM "))
+            && let Ok(key) = self.storage_key_for_lock(oid)
         {
             let where_part = &bound.sql[where_idx..];
             let (rewritten_where, probe_params) = remap_sqlite_numbered_params(where_part, sqlite_params);
             let probe_sql = format!(
-                "SELECT rowid FROM {}{}",
+                "SELECT {key} FROM {}{}",
                 sqlite_table_ref(&phys),
                 rewritten_where
             );

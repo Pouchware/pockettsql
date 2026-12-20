@@ -475,10 +475,11 @@ pub(super) fn lower_fulltext_predicate(
             None => format!("{match_udf}({})", search_be.sql),
         };
         let fts_ident = sqlite_ident(&ft_meta.fts_table_name);
+        let key = tmeta.storage_rowid()?;
         let rowid_ref = if ctx.table_aliases.len() > 1 || qual_opt.is_some() {
-            format!("{}.rowid", sqlite_ident(&alias_name))
+            format!("{}.{key}", sqlite_ident(&alias_name))
         } else {
-            "rowid".to_string()
+            key.to_string()
         };
         return Ok(BoundExpr {
             sql: format!(

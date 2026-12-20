@@ -204,6 +204,7 @@ impl Session {
                         1,
                     ));
                 }
+                let key = tm.storage_rowid()?;
                 let fts_name = format!("__fts_{}", tm.object_id);
                 let fts_ident = sqlite_ident(&fts_name);
                 let phys_ident = sqlite_ident(&tm.physical_name);
@@ -223,17 +224,17 @@ impl Session {
                     DROP TRIGGER IF EXISTS "{fts_name}_ad";
                     DROP TRIGGER IF EXISTS "{fts_name}_au";
                     DROP TABLE IF EXISTS {fts_ident};
-                    CREATE VIRTUAL TABLE {fts_ident} USING fts5({cols_joined}, content='{phys}', content_rowid='rowid');
-                    INSERT INTO {fts_ident}(rowid, {cols_joined}) SELECT rowid, {cols_joined} FROM {phys_ident};
+                    CREATE VIRTUAL TABLE {fts_ident} USING fts5({cols_joined}, content='{phys}', content_rowid='{key}');
+                    INSERT INTO {fts_ident}(rowid, {cols_joined}) SELECT {key}, {cols_joined} FROM {phys_ident};
                     CREATE TRIGGER "{fts_name}_ai" AFTER INSERT ON {phys_ident} BEGIN
-                        INSERT INTO {fts_ident}(rowid, {cols_joined}) VALUES (new.rowid, {new_vals});
+                        INSERT INTO {fts_ident}(rowid, {cols_joined}) VALUES (new.{key}, {new_vals});
                     END;
                     CREATE TRIGGER "{fts_name}_ad" AFTER DELETE ON {phys_ident} BEGIN
-                        INSERT INTO {fts_ident}({fts_ident}, rowid, {cols_joined}) VALUES ('delete', old.rowid, {old_vals});
+                        INSERT INTO {fts_ident}({fts_ident}, rowid, {cols_joined}) VALUES ('delete', old.{key}, {old_vals});
                     END;
                     CREATE TRIGGER "{fts_name}_au" AFTER UPDATE ON {phys_ident} BEGIN
-                        INSERT INTO {fts_ident}({fts_ident}, rowid, {cols_joined}) VALUES ('delete', old.rowid, {old_vals});
-                        INSERT INTO {fts_ident}(rowid, {cols_joined}) VALUES (new.rowid, {new_vals});
+                        INSERT INTO {fts_ident}({fts_ident}, rowid, {cols_joined}) VALUES ('delete', old.{key}, {old_vals});
+                        INSERT INTO {fts_ident}(rowid, {cols_joined}) VALUES (new.{key}, {new_vals});
                     END;
                     "#,
                     phys = tm.physical_name.replace('\'', "''"),

@@ -69,6 +69,7 @@ fn execute_merge_inner(
     src_rows: &[Vec<SqlValue>],
     outputs: &mut Vec<ExecOutput>,
 ) -> Result<(), SqlError> {
+    let key = tgt_meta.storage_rowid()?;
     let mut matched_rowids: HashSet<i64> = HashSet::new();
     let mut out_rows: Vec<Vec<SqlValue>> = Vec::new();
     let mut total_affected: u64 = 0;
@@ -112,7 +113,7 @@ fn execute_merge_inner(
             .collect();
 
         let match_sql = format!(
-            "WITH {src_cte_sql} SELECT {}.rowid, {} FROM {} AS {} INNER JOIN {} ON ({on_sql})",
+            "WITH {src_cte_sql} SELECT {}.{key}, {} FROM {} AS {} INNER JOIN {} ON ({on_sql})",
             sqlite_ident(tgt_alias),
             tgt_col_list.join(", "),
             sqlite_ident(&tgt_meta.physical_name),
@@ -172,7 +173,7 @@ fn execute_merge_inner(
                                 sess.conn()
                                     .execute(
                                         &format!(
-                                            "DELETE FROM {} WHERE rowid = ?1",
+                                            "DELETE FROM {} WHERE {key} = ?1",
                                             sqlite_ident(&tgt_meta.physical_name)
                                         ),
                                         rusqlite::params![rowid],
@@ -260,7 +261,7 @@ fn execute_merge_inner(
             .map(|c| sqlite_ident(&c.name))
             .collect();
         let all_sql = format!(
-            "SELECT rowid, {} FROM {}",
+            "SELECT {key}, {} FROM {}",
             tgt_col_list.join(", "),
             sqlite_ident(&tgt_meta.physical_name)
         );
@@ -317,7 +318,7 @@ fn execute_merge_inner(
                             sess.conn()
                                 .execute(
                                     &format!(
-                                        "DELETE FROM {} WHERE rowid = ?1",
+                                        "DELETE FROM {} WHERE {key} = ?1",
                                         sqlite_ident(&tgt_meta.physical_name)
                                     ),
                                     rusqlite::params![rowid],
@@ -547,6 +548,7 @@ fn apply_merge_update(
     src_vals: &[SqlValue],
     sets: &[(String, Expr)],
 ) -> Result<Vec<SqlValue>, SqlError> {
+    let key = tgt_meta.storage_rowid()?;
     let (src_cte, mut params, mut scope) = build_single_source_row_cte(src_alias, src_cols, src_vals);
     let (tgt_cte, tparams, tscope) = build_row_cte(tgt_alias, &tgt_meta.columns, old_vals, params.len());
     params.extend(tparams);
@@ -609,7 +611,7 @@ fn apply_merge_update(
     upd_params.push(rusqlite::types::Value::Integer(rowid));
 
     let upd_sql = format!(
-        "UPDATE {} SET {} WHERE rowid = ?{}",
+        "UPDATE {} SET {} WHERE {key} = ?{}",
         sqlite_ident(&tgt_meta.physical_name),
         set_sqls.join(", "),
         upd_params.len()
@@ -625,7 +627,7 @@ fn apply_merge_update(
         .map(|c| sqlite_ident(&c.name))
         .collect();
     let read_sql = format!(
-        "SELECT rowid, {} FROM {} WHERE rowid = ?1",
+        "SELECT {key}, {} FROM {} WHERE {key} = ?1",
         tgt_col_list.join(", "),
         sqlite_ident(&tgt_meta.physical_name)
     );
@@ -646,6 +648,7 @@ fn apply_merge_insert(
     columns: &[String],
     values: &[Expr],
 ) -> Result<(i64, Vec<SqlValue>), SqlError> {
+    let key = tgt_meta.storage_rowid()?;
     let target_cols: Vec<_> = if columns.is_empty() {
         tgt_meta
             .columns
@@ -729,7 +732,7 @@ fn apply_merge_insert(
         .map(|c| sqlite_ident(&c.name))
         .collect();
     let read_sql = format!(
-        "SELECT rowid, {} FROM {} WHERE rowid = ?1",
+        "SELECT {key}, {} FROM {} WHERE {key} = ?1",
         tgt_col_list.join(", "),
         sqlite_ident(&tgt_meta.physical_name)
     );

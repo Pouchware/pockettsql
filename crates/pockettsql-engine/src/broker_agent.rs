@@ -54,6 +54,7 @@ impl Session {
         column: &str,
     ) -> Result<(), SqlError> {
         let tm = self.resolve_user_table(table)?;
+        let key = tm.storage_rowid()?;
         let clean_col = column.replace(['"', '\''], "");
         let rtree_name = format!(
             "__rtree_{}_{}",
@@ -72,20 +73,20 @@ impl Session {
             DROP TABLE IF EXISTS {rtree_ident};
             CREATE VIRTUAL TABLE {rtree_ident} USING rtree(id, minX, maxX, minY, maxY);
             INSERT OR REPLACE INTO {rtree_ident} (id, minX, maxX, minY, maxY)
-            SELECT rowid, tsql_geom_minx({col_ident}), tsql_geom_maxx({col_ident}),
+            SELECT {key}, tsql_geom_minx({col_ident}), tsql_geom_maxx({col_ident}),
                    tsql_geom_miny({col_ident}), tsql_geom_maxy({col_ident})
             FROM {phys_ident};
             CREATE TRIGGER "{rtree_name}_ai" AFTER INSERT ON {phys_ident} BEGIN
                 INSERT OR REPLACE INTO {rtree_ident} (id, minX, maxX, minY, maxY)
-                VALUES (new.rowid, tsql_geom_minx(new.{col_ident}), tsql_geom_maxx(new.{col_ident}),
+                VALUES (new.{key}, tsql_geom_minx(new.{col_ident}), tsql_geom_maxx(new.{col_ident}),
                         tsql_geom_miny(new.{col_ident}), tsql_geom_maxy(new.{col_ident}));
             END;
             CREATE TRIGGER "{rtree_name}_ad" AFTER DELETE ON {phys_ident} BEGIN
-                DELETE FROM {rtree_ident} WHERE id = old.rowid;
+                DELETE FROM {rtree_ident} WHERE id = old.{key};
             END;
             CREATE TRIGGER "{rtree_name}_au" AFTER UPDATE ON {phys_ident} BEGIN
                 INSERT OR REPLACE INTO {rtree_ident} (id, minX, maxX, minY, maxY)
-                VALUES (new.rowid, tsql_geom_minx(new.{col_ident}), tsql_geom_maxx(new.{col_ident}),
+                VALUES (new.{key}, tsql_geom_minx(new.{col_ident}), tsql_geom_maxx(new.{col_ident}),
                         tsql_geom_miny(new.{col_ident}), tsql_geom_maxy(new.{col_ident}));
             END;
             "#,

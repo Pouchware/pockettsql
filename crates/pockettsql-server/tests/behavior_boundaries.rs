@@ -1384,3 +1384,25 @@ fn output_reads_require_select_on_referenced_images_only() {
         REVERT; SELECT k FROM ProtectedRows UNION ALL SELECT v FROM CaptureRows ORDER BY k").unwrap();
     assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(r) if r.rows==[vec![SqlValue::Int(7)],vec![SqlValue::Int(10)],vec![SqlValue::Int(20)]])), "{out:?}");
 }
+
+#[test]
+fn captured_rows_share_the_destination_identity_counter() {
+    use SqlValue::Int as I;
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE SourceK(k INT);
+        CREATE TABLE SinkK(seq INT IDENTITY(10,3), k INT, label NVARCHAR(4));
+        INSERT SourceK OUTPUT inserted.k,N'ins' INTO SinkK VALUES(1),(2);
+        UPDATE SourceK SET k=5 OUTPUT deleted.k,N'upd' INTO SinkK(k,label) WHERE k=1;
+        DELETE SourceK OUTPUT deleted.k,N'del' INTO SinkK(k,label) WHERE k=2;
+        MERGE SourceK AS t USING (VALUES(5)) AS s(k) ON t.k=s.k
+            WHEN MATCHED THEN UPDATE SET k=6 OUTPUT inserted.k,N'mrg' INTO SinkK(k,label);
+        INSERT SinkK(k,label) VALUES(7,N'dir');").unwrap();
+    let out = s.execute_batch("SELECT seq FROM SinkK ORDER BY seq").unwrap();
+    let expected: Vec<_> = [10,13,16,19,22,25].into_iter().map(|v| vec![I(v)]).collect();
+    assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(r) if r.rows==expected)), "{out:?}");
+    s.execute_batch("CREATE TABLE Bounded(seq TINYINT IDENTITY(255,1),k INT)").unwrap();
+    assert_eq!(s.execute_batch("INSERT SourceK OUTPUT inserted.k INTO Bounded VALUES(8),(9)").unwrap_err().number,8115);
+    let out = s.execute_batch("SELECT k FROM SourceK UNION ALL SELECT k FROM Bounded").unwrap();
+    assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(r) if r.rows==[vec![I(6)]])), "{out:?}");
+}

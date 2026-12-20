@@ -1478,12 +1478,18 @@ impl Session {
         target: &pockettsql_binder::binder::BoundOutputInto,
         rows: &[Vec<SqlValue>],
     ) -> Result<(), SqlError> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let range = target.generated_identity.as_ref()
+            .map(|(oid, id)| self.identity_range(*oid, id)).transpose()?;
         let mut stmt = self.conn.prepare(&target.sql).map_err(|e| self.map_sqlite_err(e))?;
-        for row in rows {
+        for (offset, row) in (0_i64..).zip(rows) {
             if row.len() != target.width {
                 return Err(SqlError::internal("Unexpected OUTPUT row width."));
             }
-            let values = row.iter().chain(&target.diagnostics).map(sql_value_to_sqlite_param);
+            let generated = range.as_ref().map(|r| r.at(offset).map(SqlValue::BigInt)).transpose()?;
+            let values = row.iter().chain(&target.diagnostics).chain(&generated).map(sql_value_to_sqlite_param);
             stmt.execute(rusqlite::params_from_iter(values)).map_err(|e| self.map_sqlite_err(e))?;
         }
         Ok(())

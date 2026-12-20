@@ -697,7 +697,7 @@ fn apply_merge_insert(
     if let Some(id) = tgt_meta.custom_identity()
         && !target_cols.iter().any(|&i| tgt_meta.columns[i].is_identity)
     {
-        let value = sess.identity_range(tgt_meta, id)?.at(0)?;
+        let value = sess.identity_range(tgt_meta.object_id, id)?.at(0)?;
         col_names.push(sqlite_ident(&id.name));
         ins_vals.push(SqlValue::BigInt(value));
     }

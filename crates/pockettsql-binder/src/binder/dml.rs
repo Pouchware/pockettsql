@@ -1543,14 +1543,15 @@ pub fn bind_output_into(
     let dest = synonym.as_ref().unwrap_or(obj);
     let view_error = || SqlError::new(330, 15, 1,
         format!("OUTPUT INTO target '{}' cannot be a view or common table expression.", obj.display()));
-    let (phys, columns, meta) = match ctx.resolve_table_or_view(dest) {
+    let (phys, _, meta) = match ctx.resolve_table_or_view(dest) {
         Ok(resolved) => resolved,
         Err(e) if e.number == 208 && ctx.find_module_cached(dest.schema_name().unwrap_or("dbo"),
             dest.table_name(), Some("V"))?.is_some() => return Err(view_error()),
         Err(e) => return Err(e),
     };
-    vars.check_output_destination(dest, &meta.ok_or_else(view_error)?)?;
-    bind_row_assignment(obj, names, source, &columns, Some(&phys), ctx)
+    let meta = meta.ok_or_else(view_error)?;
+    vars.check_output_destination(dest, &meta)?;
+    bind_row_assignment(obj, names, source, &meta, Some(&phys), ctx)
 }
 
 pub fn bind_row_insert(
@@ -1562,21 +1563,23 @@ pub fn bind_row_insert(
 ) -> Result<BoundOutputInto, SqlError> {
     validate_write_columns(names.iter())?;
     let ctx = BindContext::new(conn, vars);
-    let (phys, columns, _) = ctx.resolve_table_or_view(obj)?;
-    bind_row_assignment(obj, names, source, &columns, Some(&phys), ctx)
+    let (phys, _, meta) = ctx.resolve_table_or_view(obj)?;
+    let meta = meta.ok_or_else(|| SqlError::invalid_object(&obj.display()))?;
+    bind_row_assignment(obj, names, source, &meta, Some(&phys), ctx)
 }
 
 pub fn bind_row_transition(
     stmt: &InsertStmt, meta: &TableMeta, source: &[ColumnMeta], conn: &Connection, vars: &dyn SessionVarsView,
 ) -> Result<BoundOutputInto, SqlError> {
     validate_write_columns(stmt.columns.iter())?;
-    bind_row_assignment(&stmt.table, &stmt.columns, source, &meta.columns, None, BindContext::new(conn, vars))
+    bind_row_assignment(&stmt.table, &stmt.columns, source, meta, None, BindContext::new(conn, vars))
 }
 
 fn bind_row_assignment(
-    obj: &ObjectName, names: &[String], source: &[ColumnMeta], columns: &[ColumnCatalogMeta],
+    obj: &ObjectName, names: &[String], source: &[ColumnMeta], meta: &TableMeta,
     physical: Option<&str>, mut ctx: BindContext<'_>,
 ) -> Result<BoundOutputInto, SqlError> {
+    let columns = &meta.columns;
     let targets: Vec<_> = if names.is_empty() {
         columns.iter().filter(|c| !c.is_computed && !c.is_identity && c.sql_type != SqlType::RowVersion).collect()
     } else {
@@ -1600,6 +1603,18 @@ fn bind_row_assignment(
         values.push(checked_assignment(expr, &col.sql_type, obj.schema_name().unwrap_or("dbo"),
             obj.table_name(), &col.name, &mut ctx));
     }
+    let generated_identity = physical.and_then(|_| meta.custom_identity())
+        .filter(|_| !targets.iter().any(|col| col.is_identity))
+        .map(|id| (meta.object_id, Box::new(id.clone())));
+    // Generated values follow all diagnostics so source and length-check
+    // parameters keep their original positions.
+    if let Some((_, id)) = &generated_identity {
+        fields.push(sqlite_ident(&id.name));
+        let value = crate::expr::BoundExpr {
+            sql: format!("?{}", ctx.params.len() + 1), sql_type: SqlType::BigInt, nullable: false,
+        };
+        values.push(checked_assignment(value, &id.sql_type, &meta.schema_name, &meta.table_name, &id.name, &mut ctx));
+    }
     let sql = if let Some(phys) = physical {
         format!("INSERT INTO {phys} ({}) VALUES ({})", fields.join(", "), values.join(", "))
     } else {
@@ -1610,6 +1625,7 @@ fn bind_row_assignment(
         format!("SELECT {}", projection.join(", "))
     };
     Ok(BoundOutputInto {
+        generated_identity,
         sql,
         width,
         diagnostics: ctx.params.split_off(width),

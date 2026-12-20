@@ -194,6 +194,22 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
 
     private static async Task OutputAssignments(SqlConnection conn, List<string> events)
     {
+        await Execute(conn, @"CREATE TABLE OutputKeys(n INT);
+            CREATE TABLE CapturedKeys(seq INT IDENTITY(10,3), n INT, label NVARCHAR(4));
+            INSERT OutputKeys OUTPUT inserted.n,N'ins' INTO CapturedKeys VALUES(1),(2);
+            UPDATE OutputKeys SET n=5 OUTPUT deleted.n,N'upd' INTO CapturedKeys(n,label) WHERE n=1;
+            DELETE OutputKeys OUTPUT deleted.n,N'del' INTO CapturedKeys(n,label) WHERE n=2;
+            MERGE OutputKeys AS t USING (VALUES(5)) AS s(n) ON t.n=s.n
+                WHEN MATCHED THEN UPDATE SET n=6 OUTPUT inserted.n,N'mrg' INTO CapturedKeys(n,label);
+            INSERT CapturedKeys(n,label) VALUES(7,N'dir');");
+        // OUTPUT does not guarantee the order of source rows inside a statement.
+        await using (var keys = new SqlCommand("SELECT seq,label FROM CapturedKeys ORDER BY seq", conn))
+        await using (var reader = await keys.ExecuteReaderAsync())
+        {
+            var actual = new List<(int, string)>();
+            while (await reader.ReadAsync()) actual.Add((reader.GetInt32(0), reader.GetString(1)));
+            Assert.Equal(new[] { (10,"ins"), (13,"ins"), (16,"upd"), (19,"del"), (22,"mrg"), (25,"dir") }, actual);
+        }
         await Execute(conn, "CREATE TABLE #SourceValues(v INT)");
         await Execute(conn, "CREATE TABLE #AuditValues(v TINYINT)");
         const string insert = "INSERT INTO #SourceValues OUTPUT inserted.v INTO #AuditValues(v) VALUES";

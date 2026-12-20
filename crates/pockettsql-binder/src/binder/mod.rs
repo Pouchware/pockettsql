@@ -513,6 +513,8 @@ pub struct BoundQuery {
 
 #[derive(Debug, Clone)]
 pub struct BoundOutputInto {
+    /// Counter metadata only. The range is acquired inside the statement's write scope.
+    pub generated_identity: Option<(i64, Box<ColumnCatalogMeta>)>,
     pub sql: String,
     pub width: usize,
     pub diagnostics: Vec<SqlValue>,

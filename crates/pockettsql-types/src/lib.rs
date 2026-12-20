@@ -17,7 +17,7 @@ pub use collation::{
 };
 pub use decimal::SqlDecimal;
 pub use error::SqlError;
-pub use guid::{guid_from_bytes_le, guid_to_bytes_le, parse_guid_str, format_guid_upper};
+pub use guid::{guid_order_key, guid_from_order_key, guid_from_bytes_le, guid_to_bytes_le, parse_guid_str, format_guid_upper};
 pub use result::{ColumnCryptoMeta, ColumnMeta, ExecOutput, ResultSet};
 pub use types::SqlType;
 pub use util::{

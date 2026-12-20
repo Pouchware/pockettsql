@@ -35,6 +35,22 @@ pub fn format_guid_upper(be: &[u8; 16]) -> String {
         .to_string()
 }
 
+/// SqlGuid compares the final six bytes first, then the preceding two,
+/// then the three little-endian fields. Storage uses canonical UUID bytes.
+const GUID_ORDER: [usize; 16] = [10, 11, 12, 13, 14, 15, 8, 9, 7, 6, 5, 4, 3, 2, 1, 0];
+
+pub fn guid_order_key(bytes: [u8; 16]) -> [u8; 16] {
+    GUID_ORDER.map(|i| bytes[i])
+}
+
+pub fn guid_from_order_key(key: [u8; 16]) -> [u8; 16] {
+    let mut bytes = [0; 16];
+    for (i, b) in GUID_ORDER.into_iter().zip(key) {
+        bytes[i] = b;
+    }
+    bytes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

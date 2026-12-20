@@ -28,6 +28,16 @@ pub struct BoundExpr {
 }
 
 impl BoundExpr {
+    /// Ordering keys are not projected values. Keep the two paths separate
+    /// because a GUID key has a different byte layout from the stored UUID.
+    pub(crate) fn into_order_sql(self) -> String {
+        if self.sql_type == SqlType::UniqueIdentifier {
+            format!("tsql_guid_key({})", self.sql)
+        } else {
+            self.with_key_collation().sql
+        }
+    }
+
     /// Computed decimals have no column declaration from which SQLite could
     /// inherit numeric ordering. Attach it where a value becomes a key.
     pub(crate) fn with_key_collation(mut self) -> Self {
@@ -49,7 +59,17 @@ fn checked_integer(sql: String, ty: &SqlType) -> String {
 
 // Simple CASE, IN and BETWEEN compare several values with one common type.
 // Put the collation on the left: SQLite ignores collations on IN-list items.
+fn normalize_guid_operands(values: &mut [BoundExpr]) {
+    if values.iter().any(|v| v.sql_type == SqlType::UniqueIdentifier) {
+        for v in values.iter_mut().filter(|v| v.sql_type.is_string()) {
+            v.sql = format!("tsql_convert('UNIQUEIDENTIFIER', {}, 0, 0)", v.sql);
+            v.sql_type = SqlType::UniqueIdentifier;
+        }
+    }
+}
+
 fn comparison_keys(values: &mut [BoundExpr], collation: Option<String>) {
+    normalize_guid_operands(values);
     if let Some(ty) = values.iter().map(|v| &v.sql_type)
         .filter(|t| t.is_numeric())
         .max_by_key(|t| (matches!(t, SqlType::Float | SqlType::Real), t.is_decimal(), t.max_length_bytes(), **t != SqlType::Bit))
@@ -620,7 +640,14 @@ fn lower_with_origin(
                     if r.sql_type == SqlType::SqlVariant {
                         r.sql = format!("tsql_variant_unwrap({})", r.sql);
                     }
-                    let sql = if l.sql_type.is_decimal() || r.sql_type.is_decimal() {
+                    let mut operands = [l, r];
+                    normalize_guid_operands(&mut operands);
+                    let [l, r] = operands;
+                    let sql = if matches!(op, BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge)
+                        && l.sql_type == SqlType::UniqueIdentifier && r.sql_type == SqlType::UniqueIdentifier
+                    {
+                        format!("({} {sym} {})", l.clone().into_order_sql(), r.clone().into_order_sql())
+                    } else if l.sql_type.is_decimal() || r.sql_type.is_decimal() {
                         if use_ansi_null_off {
                             let eq_expr = format!(
                                 "((({}) IS NULL AND ({}) IS NULL) OR (tsql_dec_cmp({}, {}) = 0))",
@@ -922,11 +949,12 @@ fn lower_with_origin(
             comparison_keys(&mut keys, infer_expr_collation(expr, ctx));
             let [v, lo, hi] = keys;
             let kw = if *negated { "NOT BETWEEN" } else { "BETWEEN" };
-            let sql = format!("(({}) {kw} ({}) AND ({}))", v.sql, lo.sql, hi.sql);
+            let nullable = v.nullable || lo.nullable || hi.nullable;
+            let sql = format!("(({}) {kw} ({}) AND ({}))", v.into_order_sql(), lo.into_order_sql(), hi.into_order_sql());
             Ok(BoundExpr {
                 sql,
                 sql_type: SqlType::Bit,
-                nullable: v.nullable || lo.nullable || hi.nullable,
+                nullable,
             })
         }
         Expr::Like {

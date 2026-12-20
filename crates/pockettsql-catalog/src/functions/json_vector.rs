@@ -376,7 +376,7 @@ pub(super) fn register_json_format_udfs(
             (guard.dateformat.clone(), guard.numeric_roundabort)
         };
         let vr = ValueRef::Text(scalar_str.as_bytes());
-        convert_value_with_style_fmt(&target_spec, vr, 0, &dfmt, num_ra)
+        convert_value_with_style_fmt(&target_spec, vr, 0, &dfmt, num_ra, "")
             .map_err(|e| rusqlite::Error::UserFunctionError(e.into()))
     })?;
 

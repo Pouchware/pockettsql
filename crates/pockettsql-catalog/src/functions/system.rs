@@ -856,6 +856,20 @@ pub(super) fn register_system_udfs(
         }
     })?;
 
+    // SQLite promotes overflowing integer arithmetic to REAL. Converting that
+    // back to i64 would silently clamp the result at an endpoint.
+    let options = Arc::clone(&runtime);
+    reg_det(conn, "tsql_checked_bigint", 1, move |ctx| {
+        if matches!(ctx.get_raw(0), ValueRef::Real(_)) {
+            let g = options.read();
+            if !g.arithabort && !g.ansi_warnings {
+                return Ok(Value::Null);
+            }
+            return Err(tsql_udf_err(8115, 16, 2, "Arithmetic overflow error converting expression to data type bigint."));
+        }
+        ctx.get::<Value>(0)
+    })?;
+
     // 9. Exact integer division guard
     let rt_idiv = Arc::clone(&runtime);
     reg_det(conn, "tsql_idiv", 2, move |ctx| {

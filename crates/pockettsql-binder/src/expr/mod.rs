@@ -27,6 +27,18 @@ pub struct BoundExpr {
     pub nullable: bool,
 }
 
+// SQLite stores exact decimals as text. Preserve the distinction at integer casts.
+fn conversion_source(source: &SqlType, target: &SqlType) -> &'static str {
+    if !target.is_integer() {
+        return "";
+    }
+    match source {
+        SqlType::Decimal { .. } => ", 'decimal'",
+        ty if ty.is_string() => ", 'text'",
+        _ => "",
+    }
+}
+
 pub fn lower_expr(
     expr: &Expr,
     ctx: &mut BindContext<'_>,
@@ -257,10 +269,24 @@ pub fn lower_expr(
                 )
             };
 
+            // Integer precedence wins over character strings, even for +.
+            if matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod) {
+                let mut convert = |text: &mut BoundExpr, ty: &SqlType| {
+                    if text.sql_type.is_string() && ty.is_integer() && *ty != SqlType::Bit {
+                        let idx = ctx.push_param(SqlValue::String(ty.serialize_spec()));
+                        text.sql = format!("tsql_convert(?{idx}, {}, 0, 0, 'text')", text.sql);
+                        text.sql_type = ty.clone();
+                    }
+                };
+                convert(&mut l, &r.sql_type);
+                convert(&mut r, &l.sql_type);
+            }
             let arithmetic = |sql: String| {
                 let sql_type = widen_numeric(&l.sql_type, &r.sql_type);
                 let sql = if sql_type == SqlType::Int && l.sql_type.is_integer() && r.sql_type.is_integer() {
                     format!("tsql_checked_int({sql})")
+                } else if sql_type == SqlType::BigInt && l.sql_type.is_integer() && r.sql_type.is_integer() {
+                    format!("tsql_checked_bigint({sql})")
                 } else {
                     sql
                 };
@@ -1010,8 +1036,9 @@ pub fn lower_expr(
             };
             let spec_idx = ctx.push_param(SqlValue::String(sql_type.serialize_spec()));
             let try_flag = if *is_try { 1 } else { 0 };
+            let source = conversion_source(&inner.sql_type, sql_type);
             Ok(BoundExpr {
-                sql: format!("tsql_convert(?{spec_idx}, {inner_sql}, 0, {try_flag})"),
+                sql: format!("tsql_convert(?{spec_idx}, {inner_sql}, 0, {try_flag}{source})"),
                 sql_type: sql_type.clone(),
                 nullable: inner.nullable || *is_try,
             })
@@ -1067,9 +1094,10 @@ pub fn lower_expr(
             };
             let spec_idx = ctx.push_param(SqlValue::String(sql_type.serialize_spec()));
             let try_flag = if *is_try { 1 } else { 0 };
+            let source = conversion_source(&inner.sql_type, sql_type);
             Ok(BoundExpr {
                 sql: format!(
-                    "tsql_convert(?{spec_idx}, {inner_sql}, {style_sql}, {try_flag})"
+                    "tsql_convert(?{spec_idx}, {inner_sql}, {style_sql}, {try_flag}{source})"
                 ),
                 sql_type: sql_type.clone(),
                 nullable: inner.nullable || *is_try,

@@ -1173,6 +1173,12 @@ impl Session {
                 ),
                 None => (sqlite_ident(&idx_phys), sqlite_ident(&tm.physical_name)),
             };
+            if is_unique && matches!(action, AlterIndexAction::Disable) {
+                pockettsql_catalog::schema::require_unreferenced_key(&self.conn, tm.object_id, &nm)?;
+                if constraint {
+                    return Err(SqlError::internal("Disabling a UNIQUE constraint index is unsupported."));
+                }
+            }
             if is_unique && !constraint && idx_id > 1 && matches!(action, AlterIndexAction::Disable | AlterIndexAction::Rebuild) {
                 pockettsql_binder::ddl::remove_null_guard(&self.conn, &tm, &nm, false)?;
             }

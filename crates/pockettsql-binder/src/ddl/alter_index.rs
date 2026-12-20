@@ -333,6 +333,9 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt) -> Result<(), Sql
                     if *if_exists { continue; }
                     return Err(SqlError::new(3728, 16, 1, format!("'{cname}' is not a constraint.")));
                 };
+                if matches!(kind.as_str(), "PK" | "UQ") {
+                    pockettsql_catalog::schema::require_unreferenced_key(conn, meta.object_id, cname)?;
+                }
                 if kind == "PK" || kind == "D" {
                     return Err(SqlError::internal("Dropping primary key or default constraints is unsupported."));
                 }
@@ -1004,6 +1007,7 @@ fn drop_index_inner(
         if protected {
             return Err(SqlError::new(3723, 16, 1, format!("Index '{name}' enforces a constraint.")));
         }
+        pockettsql_catalog::schema::require_unreferenced_key(conn, meta.object_id, name)?;
     }
     let idx_phys = format!("{}__{}", meta.physical_name, name.to_ascii_lowercase());
     let idx_drop = match meta.physical_name.split_once('.') {

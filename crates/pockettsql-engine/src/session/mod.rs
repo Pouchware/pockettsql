@@ -1161,120 +1161,75 @@ impl Session {
         }
     }
 
-    pub(super) fn begin_constraint_guard(
+    // SQLite switches FK and CHECK enforcement per connection. Only suspend
+    // enforcement for a single isolated target and restore it before returning.
+    pub(super) fn with_constraint_guard(
         &mut self,
-        target_oid: Option<i64>,
-        is_delete: bool,
-    ) -> Result<Option<(bool, bool, bool)>, SqlError> {
-        let Some(oid) = target_oid else {
-            return Ok(None);
-        };
-        let dis_ck: bool = self
-            .conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM __sys_check_constraints WHERE parent_object_id = ?1 AND is_disabled = 1)",
-                params![oid],
-                |r| r.get(0),
-            )
-            .unwrap_or(false);
-        let dis_fk: bool = if is_delete {
-            self.conn
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM __sys_fks WHERE referenced_object_id = ?1 AND is_disabled = 1)",
-                    params![oid],
-                    |r| r.get(0),
-                )
-                .unwrap_or(false)
-        } else {
-            self.conn
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM __sys_fks WHERE parent_object_id = ?1 AND is_disabled = 1)",
-                    params![oid],
-                    |r| r.get(0),
-                )
-                .unwrap_or(false)
-        };
-        if !dis_ck && !dis_fk {
-            return Ok(None);
-        }
-        let has_enabled: bool = !is_delete
-            && (self
-                .conn
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM __sys_check_constraints WHERE parent_object_id = ?1 AND is_disabled = 0)",
-                    params![oid],
-                    |r| r.get(0),
-                )
-                .unwrap_or(false)
-                || self
-                    .conn
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM __sys_fks WHERE parent_object_id = ?1 AND is_disabled = 0)",
-                        params![oid],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or(false));
-        let toggled_fk = dis_fk && !self.tx_sqlite_active;
-        if toggled_fk {
-            let _ = self.conn.execute_batch("PRAGMA foreign_keys = OFF;");
-        }
-        if dis_ck {
-            let _ = self.conn.execute_batch("PRAGMA ignore_check_constraints = ON;");
-        }
-        if self.trancount > 0
-            && !self.tx_sqlite_active
-            && let Err(e) = self.materialize_tx_to_sqlite()
-        {
-            if dis_ck {
-                let _ = self.conn.execute_batch("PRAGMA ignore_check_constraints = OFF;");
-            }
-            if toggled_fk && !self.tx_sqlite_active {
-                let _ = self.conn.execute_batch("PRAGMA foreign_keys = ON;");
-            }
-            return Err(e);
-        }
-        let _ = self.conn.execute_batch("SAVEPOINT __pockettsql_ck;");
-        Ok(Some((dis_ck, toggled_fk, has_enabled)))
-    }
-
-    pub(super) fn finish_constraint_guard(
-        &self,
-        target_meta: Option<&TableMeta>,
-        guard: Option<(bool, bool, bool)>,
-        res: Result<(), SqlError>,
+        target: Option<&TableMeta>,
+        multi_step: bool,
+        outputs: &mut Vec<ExecOutput>,
+        execute: impl FnOnce(&mut Self, &mut Vec<ExecOutput>) -> Result<(), SqlError>,
     ) -> Result<(), SqlError> {
-        let Some((dis_ck, toggled_fk, validate_enabled)) = guard else {
-            return res;
+        let Some(oid) = self.current_dml_target_oid else {
+            return self.with_write_scope(multi_step, outputs, execute);
         };
-        if dis_ck {
-            let _ = self.conn.execute_batch("PRAGMA ignore_check_constraints = OFF;");
+        let delete = self.current_dml_verb == "DELETE";
+        let update = self.current_dml_verb == "UPDATE";
+        let (disable_check, disable_fk): (bool, bool) = self.conn.query_row(
+            "SELECT NOT ?2 AND EXISTS(SELECT 1 FROM __sys_check_constraints WHERE parent_object_id=?1 AND is_disabled=1),
+                EXISTS(SELECT 1 FROM __sys_fks WHERE is_disabled=1 AND
+                ((NOT ?2 AND parent_object_id=?1) OR ((?2 OR ?3) AND referenced_object_id=?1)))",
+            params![oid, delete, update], |r| Ok((r.get(0)?, r.get(1)?))
+        ).map_err(|e| self.map_sqlite_err(e))?;
+        if !disable_check && !disable_fk {
+            return self.with_write_scope(multi_step, outputs, execute);
         }
-        let final_res = match res {
-            Ok(()) => {
-                if validate_enabled && let Some(tm) = target_meta {
-                    pockettsql_binder::validate_table_constraints_in_conn(
-                        &self.conn,
-                        tm,
-                        None,
-                        true,
-                    )
-                } else {
-                    Ok(())
-                }
+        let (enabled_check, enabled_fk, incoming): (bool, bool, bool) = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM __sys_check_constraints WHERE parent_object_id=?1 AND is_disabled=0),
+             EXISTS(SELECT 1 FROM __sys_fks WHERE parent_object_id=?1 AND is_disabled=0),
+             EXISTS(SELECT 1 FROM __sys_fks WHERE referenced_object_id=?1 AND is_disabled=0)",
+            [oid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        ).map_err(|e| self.map_sqlite_err(e))?;
+        if multi_step || !self.triggers_for_table_cached(oid)?.is_empty()
+            || (disable_fk && (self.trancount != 0 || !self.conn.is_autocommit()))
+            || ((delete || update) && incoming)
+        {
+            return Err(SqlError::internal("Cannot safely suspend selected constraints for this write."));
+        }
+        if self.trancount != 0 && !self.tx_sqlite_active {
+            self.materialize_tx_to_sqlite()?;
+        }
+        let verify = !delete && ((disable_check && enabled_check) || (disable_fk && enabled_fk));
+        let start = outputs.len();
+        let result = (|| {
+            if disable_fk {
+                self.conn.pragma_update(None, "foreign_keys", false).map_err(|e| self.map_sqlite_err(e))?;
             }
-            Err(e) => Err(e),
-        };
-        if final_res.is_err() {
-            let _ = self.conn.execute_batch(
-                "ROLLBACK TO SAVEPOINT __pockettsql_ck; RELEASE SAVEPOINT __pockettsql_ck;",
-            );
-        } else {
-            let _ = self.conn.execute_batch("RELEASE SAVEPOINT __pockettsql_ck;");
+            if disable_check {
+                self.conn.pragma_update(None, "ignore_check_constraints", true).map_err(|e| self.map_sqlite_err(e))?;
+            }
+            self.conn.execute_batch("SAVEPOINT __pockettsql_ck").map_err(|e| self.map_sqlite_err(e))?;
+            let result = self.with_write_scope(multi_step, outputs, execute)
+                .and_then(|()| {
+                    if verify {
+                        let meta = target.ok_or_else(|| SqlError::internal("Missing constraint target."))?;
+                        pockettsql_binder::validate_table_constraints_in_conn(&self.conn, meta, None, true)?;
+                    }
+                    self.conn.execute_batch("RELEASE __pockettsql_ck").map_err(|e| self.map_sqlite_err(e))
+                });
+            if result.is_err() && !self.conn.is_autocommit() {
+                self.conn.execute_batch("ROLLBACK TO __pockettsql_ck; RELEASE __pockettsql_ck")
+                    .map_err(|e| self.map_sqlite_err(e))?;
+            }
+            result
+        })();
+        if result.is_err() {
+            outputs.truncate(start);
         }
-        if !self.tx_sqlite_active && toggled_fk {
-            let _ = self.conn.execute_batch("PRAGMA foreign_keys = ON;");
-        }
-        final_res
+        let restore_fk = disable_fk.then(|| self.conn.pragma_update(None, "foreign_keys", true)).transpose();
+        let restore_check = disable_check.then(|| self.conn.pragma_update(None, "ignore_check_constraints", false)).transpose();
+        restore_fk.and(restore_check).map_err(|e| self.map_sqlite_err(e))?;
+        result
     }
 
     pub(super) fn refresh_db_schema_handle(&mut self, db_name: &str) {

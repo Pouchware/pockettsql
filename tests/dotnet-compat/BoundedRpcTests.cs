@@ -1,3 +1,4 @@
+using System.Data.Common;
 using System.Data;
 using Microsoft.Data.SqlClient;
 using Xunit;
@@ -45,6 +46,24 @@ public sealed partial class TypedOracleTests
         }
         Assert.False(await reader.ReadAsync());
         return result;
+    }
+
+    [Fact]
+    public async Task LiteralAndFixedWidths()
+    {
+        await using var conn = new SqlConnection(fx.ConnectionString(encrypt:false,pooling:false));
+        await conn.OpenAsync();
+        string longValue = new string('a',3999) + "😀";
+        await using var cmd = new SqlCommand($"SELECT N'😀' AS pair, CAST(N'ab' AS NCHAR(4)) AS fixedtext, CAST(0x1234 AS BINARY(2)) AS bytesval, N'{longValue}' AS wide",conn);
+        await using var reader = await cmd.ExecuteReaderAsync();
+        Assert.True(await reader.ReadAsync());
+        Assert.Equal(2,reader.GetColumnSchema()[0].ColumnSize);
+        Assert.Equal("nchar",reader.GetDataTypeName(1));
+        Assert.Equal("binary",reader.GetDataTypeName(2));
+        Assert.Equal("😀",reader.GetString(0));
+        Assert.Equal("ab  ",reader.GetString(1));
+        Assert.Equal(new byte[] { 0x12,0x34 },reader.GetFieldValue<byte[]>(2));
+        Assert.Equal(longValue,reader.GetString(3));
     }
 
     [Theory]

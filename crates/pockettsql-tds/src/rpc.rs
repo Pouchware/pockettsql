@@ -250,6 +250,8 @@ pub fn parse_tds_type_info(buf: &[u8], pos: &mut usize) -> Result<TdsWireType, S
             let is_plp = max_len == 0xFFFF;
             let sql_type = if is_plp {
                 SqlType::NVarChar(None)
+            } else if type_id == 0xEF {
+                SqlType::NChar((max_len / 2).max(1))
             } else {
                 SqlType::NVarChar(Some((max_len / 2).max(1)))
             };
@@ -268,6 +270,8 @@ pub fn parse_tds_type_info(buf: &[u8], pos: &mut usize) -> Result<TdsWireType, S
             let is_plp = max_len == 0xFFFF;
             let sql_type = if is_plp {
                 SqlType::VarChar(None)
+            } else if type_id == 0xAF {
+                SqlType::Char(max_len.max(1))
             } else {
                 SqlType::VarChar(Some(max_len.max(1)))
             };
@@ -285,6 +289,8 @@ pub fn parse_tds_type_info(buf: &[u8], pos: &mut usize) -> Result<TdsWireType, S
             let is_plp = max_len == 0xFFFF;
             let sql_type = if is_plp {
                 SqlType::VarBinary(None)
+            } else if type_id == 0xAD {
+                SqlType::Binary(max_len.max(1))
             } else {
                 SqlType::VarBinary(Some(max_len.max(1)))
             };

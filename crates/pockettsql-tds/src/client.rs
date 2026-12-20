@@ -692,6 +692,8 @@ fn read_colmetadata(buf: &[u8], pos: &mut usize) -> Result<Vec<WireCol>, SqlErro
                 *pos = pos.saturating_add(5).min(buf.len());
                 if mlen == 0xFFFF {
                     (SqlType::NVarChar(None), WireColKind::Plp)
+                } else if type_id == 0xEF {
+                    (SqlType::NChar(mlen / 2), WireColKind::Var2Byte)
                 } else {
                     (SqlType::NVarChar(Some(mlen / 2)), WireColKind::Var2Byte)
                 }
@@ -701,6 +703,8 @@ fn read_colmetadata(buf: &[u8], pos: &mut usize) -> Result<Vec<WireCol>, SqlErro
                 *pos = pos.saturating_add(5).min(buf.len());
                 if mlen == 0xFFFF {
                     (SqlType::VarChar(None), WireColKind::Plp)
+                } else if type_id == 0xAF {
+                    (SqlType::Char(mlen), WireColKind::Var2Byte)
                 } else {
                     (SqlType::VarChar(Some(mlen)), WireColKind::Var2Byte)
                 }
@@ -709,6 +713,8 @@ fn read_colmetadata(buf: &[u8], pos: &mut usize) -> Result<Vec<WireCol>, SqlErro
                 let mlen = read_u16(buf, pos)?;
                 if mlen == 0xFFFF {
                     (SqlType::VarBinary(None), WireColKind::Plp)
+                } else if type_id == 0xAD {
+                    (SqlType::Binary(mlen), WireColKind::Var2Byte)
                 } else {
                     (SqlType::VarBinary(Some(mlen)), WireColKind::Var2Byte)
                 }
@@ -1014,15 +1020,15 @@ fn decode_typed_bytes(
             }
             Ok(SqlValue::Guid(uuid::Uuid::from_bytes_le(arr).into_bytes()))
         }
-        SqlType::NVarChar(_) | SqlType::Xml => Ok(SqlValue::String(decode_utf16le(bytes))),
-        SqlType::VarChar(_) => {
+        SqlType::NVarChar(_) | SqlType::NChar(_) | SqlType::Xml => Ok(SqlValue::String(decode_utf16le(bytes))),
+        SqlType::VarChar(_) | SqlType::Char(_) => {
             if matches!(type_id, 0xE7 | 0xEF | 0x63) {
                 Ok(SqlValue::String(decode_utf16le(bytes)))
             } else {
                 Ok(SqlValue::String(decode_varchar_bytes(bytes)))
             }
         }
-        SqlType::VarBinary(_) => Ok(SqlValue::Binary(bytes.to_vec())),
+        SqlType::VarBinary(_) | SqlType::Binary(_) => Ok(SqlValue::Binary(bytes.to_vec())),
         SqlType::Date => {
             let days = u32::from_le_bytes([
                 bytes.first().copied().unwrap_or(0),

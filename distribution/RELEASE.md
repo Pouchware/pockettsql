@@ -60,3 +60,20 @@ Run `npm test && npm run build` in website and deploy the updated site.
 Smoke-test the root action from a separate workflow using the release tag
 on each supported runner. Listing the action on Marketplace is a separate
 publication step.
+
+## Before enabling publication
+
+After the repository becomes public, review existing tag rules and install
+the administrator-only release tag ruleset once with
+`gh api --method POST repos/Pouchware/pockettsql/rulesets --input distribution/tag-rules.json`.
+Verify the actor is the repository administrator role before enabling releases.
+
+Use `python3 distribution/publish_crates.py` without flags to inspect missing
+versions. The crates job skips exact checksum matches on retry. If an existing
+archive differs or is yanked the job stops. Investigate before any further push.
+The release contains a source SPDX inventory. Verify a downloaded archive with
+`gh attestation verify FILE --repo Pouchware/pockettsql`.
+
+The macOS binary requires Developer ID signing and notarization for distribution
+under Gatekeeper. Check the downloaded executable with `spctl -a -vv -t execute FILE`.
+Until a signed build passes, recommend a local source build on macOS.

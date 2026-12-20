@@ -67,6 +67,7 @@ CREATE TABLE IF NOT EXISTS __sys_fks (
     name TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,
     parent_object_id INTEGER NOT NULL,
     referenced_object_id INTEGER NOT NULL,
+    key_index_id INTEGER,
     parent_columns TEXT NOT NULL,
     referenced_columns TEXT NOT NULL,
     delete_referential_action INTEGER NOT NULL DEFAULT 0,

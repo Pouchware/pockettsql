@@ -37,6 +37,53 @@ pub(super) fn create_catalog_tables(conn: &Connection) -> Result<(), SqlError> {
     for ddl in MIGRATIONS {
         let _ = conn.execute(ddl, []);
     }
+    let has_binding: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('__sys_fks') WHERE name='key_index_id')",
+        [], |row| row.get(0),
+    ).map_err(|e| SqlError::internal(e.to_string()))?;
+    if !has_binding {
+        conn.execute("ALTER TABLE __sys_fks ADD COLUMN key_index_id INTEGER", [])
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+        // Old databases did not store which index was selected. Only
+        // reconstruct unambiguous relationships. Never guess a primary key.
+        bind_foreign_key_index(conn, None)?;
+    }
+    Ok(())
+}
+
+/// Match the ordered key, excluding INCLUDE columns, filtered indexes and
+/// disabled indexes. Bind once so later DDL cannot silently reassign the FK.
+pub fn bind_foreign_key_index(conn: &Connection, id: Option<i64>) -> Result<(), SqlError> {
+    let changed = conn.execute(
+        "UPDATE __sys_fks AS f SET key_index_id = (
+            SELECT CASE WHEN ?1 IS NOT NULL OR COUNT(*)=1 THEN MIN(i.index_id) END
+            FROM __sys_indexes i
+            WHERE i.object_id=f.referenced_object_id AND i.is_unique=1
+              AND i.is_disabled=0 AND i.has_filter=0 AND i.filter_definition IS NULL
+              AND EXISTS(SELECT 1 FROM __sys_fk_columns c WHERE c.constraint_object_id=f.object_id)
+              AND (SELECT COUNT(*) FROM __sys_index_columns k
+                   WHERE k.object_id=i.object_id AND k.index_id=i.index_id AND k.is_included_column=0)
+                = (SELECT COUNT(*) FROM __sys_fk_columns c WHERE c.constraint_object_id=f.object_id)
+              AND NOT EXISTS(
+                  SELECT 1 FROM __sys_fk_columns c
+                  WHERE c.constraint_object_id=f.object_id AND NOT EXISTS(
+                      SELECT 1 FROM __sys_index_columns k
+                      WHERE k.object_id=i.object_id AND k.index_id=i.index_id
+                        AND k.is_included_column=0 AND k.key_ordinal=c.constraint_column_id
+                        AND k.column_id=c.referenced_column_id))
+        ) WHERE (?1 IS NULL OR f.object_id=?1) AND f.key_index_id IS NULL",
+        [id],
+    ).map_err(|e| SqlError::internal(e.to_string()))?;
+    if let Some(id) = id {
+        let bound: bool = conn.query_row(
+            "SELECT key_index_id IS NOT NULL FROM __sys_fks WHERE object_id=?1",
+            [id], |r| r.get(0)
+        ).map_err(|e| SqlError::internal(e.to_string()))?;
+        if changed != 1 || !bound {
+            return Err(SqlError::new(1776, 16, 1,
+                "No primary or candidate key matches the referenced column list."));
+        }
+    }
     Ok(())
 }
 

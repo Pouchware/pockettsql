@@ -323,7 +323,7 @@ SELECT f.name AS name,
        0 AS is_published,
        0 AS is_schema_published,
        f.referenced_object_id AS referenced_object_id,
-       1 AS key_index_id,
+       f.key_index_id AS key_index_id,
        f.is_disabled AS is_disabled,
        0 AS is_not_for_replication,
        f.is_not_trusted AS is_not_trusted,
@@ -908,7 +908,7 @@ SELECT
     f.name AS CONSTRAINT_NAME,
     tsql_db_name() AS UNIQUE_CONSTRAINT_CATALOG,
     sr.name AS UNIQUE_CONSTRAINT_SCHEMA,
-    COALESCE(ri.name, 'PK_' || tr.name) AS UNIQUE_CONSTRAINT_NAME,
+    ri.name AS UNIQUE_CONSTRAINT_NAME,
     'SIMPLE' AS MATCH_OPTION,
     CASE f.update_referential_action WHEN 1 THEN 'CASCADE' WHEN 2 THEN 'SET NULL' WHEN 3 THEN 'SET DEFAULT' ELSE 'NO ACTION' END AS UPDATE_RULE,
     CASE f.delete_referential_action WHEN 1 THEN 'CASCADE' WHEN 2 THEN 'SET NULL' WHEN 3 THEN 'SET DEFAULT' ELSE 'NO ACTION' END AS DELETE_RULE
@@ -917,7 +917,7 @@ JOIN __sys_tables tp ON tp.object_id = f.parent_object_id
 JOIN __sys_schemas sp ON sp.schema_id = tp.schema_id
 JOIN __sys_tables tr ON tr.object_id = f.referenced_object_id
 JOIN __sys_schemas sr ON sr.schema_id = tr.schema_id
-LEFT JOIN __sys_indexes ri ON ri.object_id = tr.object_id AND ri.is_primary_key = 1;
+LEFT JOIN __sys_indexes ri ON ri.object_id = tr.object_id AND ri.index_id = f.key_index_id;
 
 DROP VIEW IF EXISTS __view_info_check_constraints;
 CREATE VIEW __view_info_check_constraints AS

@@ -627,24 +627,8 @@ pub(super) fn register_string_and_convert_udfs(
             ValueRef::Blob(b) => Ok(Value::Text(format!("{BLOB_JSON_SENTINEL}{}", hex_bytes(b)))),
         }
     })?;
-    reg_det(conn, "tsql_json_unbox", 1, |ctx| {
-        match ctx.get_raw(0) {
-            ValueRef::Null => Ok(Value::Null),
-            ValueRef::Integer(i) => Ok(Value::Integer(i)),
-            ValueRef::Real(f) => Ok(Value::Real(f)),
-            ValueRef::Blob(b) => Ok(Value::Blob(b.to_vec())),
-            ValueRef::Text(t) => {
-                let s = String::from_utf8_lossy(t);
-                if let Some(hex) = s.strip_prefix(BLOB_JSON_SENTINEL)
-                    && let Some(bytes) = decode_hex_bytes(hex)
-                {
-                    Ok(Value::Blob(bytes))
-                } else {
-                    Ok(Value::Text(s.into_owned()))
-                }
-            }
-        }
-    })?;
+    reg_det(conn, "tsql_apply_pack", 1, |ctx| apply::encode(ctx.get_raw(0)))?;
+    reg_det(conn, "tsql_apply_unpack", 1, |ctx| apply::decode(ctx.get_raw(0)))?;
     reg_det(conn, "tsql_for_json", 2, |ctx| {
         let spec_s: String = ctx.get(0)?;
         let rows_s: String = ctx.get(1)?;

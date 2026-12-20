@@ -2080,3 +2080,55 @@ fn projection_scope_invalid_view_schema_cannot_replace_an_existing_module() {
             if rs.rows == [vec![SqlValue::Int(1), SqlValue::Int(10)]])));
     }
 }
+
+#[test]
+fn apply_transport_is_lossless_across_values_derived_and_function_rows() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE Transport(k INT NOT NULL); INSERT Transport VALUES(1),(2)").unwrap();
+    let fields = "N'__POCKETTSQL_BLOB_HEX_V1__:4142', CAST(0x0001FF AS VARBINARY(3)),
+        CAST(9007199254740993 AS BIGINT), CAST(1.0000000000000002 AS FLOAT), N'a'+NCHAR(0)+N'😀'";
+    s.execute_batch(&format!("CREATE FUNCTION dbo.Packed() RETURNS @r TABLE(
+        t NVARCHAR(100), b VARBINARY(3), n BIGINT, f FLOAT, u NVARCHAR(30))
+        AS BEGIN INSERT @r VALUES({fields}); RETURN; END")).unwrap();
+    for source in [
+        format!("(VALUES({fields})) x(t,b,n,f,u)"),
+        format!("(SELECT {fields}) x(t,b,n,f,u)"),
+        "dbo.Packed() x".to_string(),
+    ] {
+        let sql = format!("SELECT x.* FROM Transport a CROSS APPLY {source} WHERE a.k=1");
+        let out = s.execute_batch(&sql).unwrap();
+        let rs = out.iter().find_map(|o| match o {
+            ExecOutput::ResultSet(r) => Some(r), _ => None,
+        }).unwrap();
+        assert_eq!(rs.rows, [vec![
+            SqlValue::String("__POCKETTSQL_BLOB_HEX_V1__:4142".into()),
+            SqlValue::Binary(vec![0,1,255]), SqlValue::BigInt(9007199254740993),
+            SqlValue::Float(1.0000000000000002), SqlValue::String("a\0😀".into()),
+        ]], "{source}");
+    }
+}
+
+#[test]
+fn apply_transport_null_extension_depends_on_join_kind() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE ApplyKeys(k INT NOT NULL); INSERT ApplyKeys VALUES(1),(2)").unwrap();
+    for (join, expected) in [("CROSS", false), ("OUTER", true)] {
+        for source in ["(SELECT a.k AS v WHERE a.k=1) x", "(VALUES(a.k)) x(v)"] {
+            let sql = format!("SELECT x.v FROM ApplyKeys a {join} APPLY {source} ORDER BY a.k");
+            let out = s.execute_batch(&sql).unwrap();
+            let rs = out.iter().find_map(|o| match o {
+                ExecOutput::ResultSet(r) => Some(r), _ => None,
+            }).unwrap();
+            assert_eq!(rs.columns[0].nullable, expected, "{sql}");
+            let mut rows = vec![vec![SqlValue::Int(1)]];
+            if source.starts_with("(VALUES") {
+                rows.push(vec![SqlValue::Int(2)]);
+            } else if expected {
+                rows.push(vec![SqlValue::Null]);
+            }
+            assert_eq!(rs.rows, rows, "{sql}");
+        }
+    }
+}

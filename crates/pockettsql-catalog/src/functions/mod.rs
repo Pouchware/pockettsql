@@ -1,3 +1,4 @@
+pub mod apply;
 mod exact_agg;
 mod stamps;
 use std::collections::{HashMap, VecDeque};
@@ -297,7 +298,7 @@ pub(crate) const BLOB_JSON_SENTINEL: &str = "__POCKETTSQL_BLOB_HEX_V1__:";
 
 pub(crate) fn decode_hex_bytes(hex: &str) -> Option<Vec<u8>> {
     let trimmed = hex.trim();
-    if !trimmed.len().is_multiple_of(2) {
+    if !trimmed.is_ascii() || !trimmed.len().is_multiple_of(2) {
         return None;
     }
     let mut out = Vec::with_capacity(trimmed.len() / 2);

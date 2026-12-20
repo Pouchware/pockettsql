@@ -716,7 +716,8 @@ pub(super) fn register_string_and_convert_udfs(
             let guard = rt_conv.read();
             (guard.dateformat.clone(), guard.numeric_roundabort)
         };
-        match convert_value_with_style_fmt(&target, val, style, &dfmt, num_ra) {
+        let source = if ctx.len() > 4 { ctx.get::<String>(4)? } else { String::new() };
+        match convert_value_with_style_fmt(&target, val, style, &dfmt, num_ra, &source) {
             Ok(v) => Ok(v),
             Err(_) if is_try => Ok(Value::Null),
             Err(e) => Err(rusqlite::Error::UserFunctionError(e.into())),
@@ -972,6 +973,7 @@ pub(super) fn convert_value_with_style_fmt(
     style: i64,
     dateformat: &str,
     numeric_roundabort: bool,
+    source: &str,
 ) -> Result<Value, String> {
     let upper = target.trim().to_ascii_uppercase();
     let base = upper.split('(').next().unwrap_or(&upper).trim();
@@ -1128,6 +1130,9 @@ pub(super) fn convert_value_with_style_fmt(
             };
             match val {
                 ValueRef::Integer(i) => check_int_range(i),
+                ValueRef::Real(f) if !(-9223372036854775808.0..9223372036854775808.0).contains(&f) => {
+                    Err(format!("TSQL_ERR_8115_16_2:Arithmetic overflow error converting expression to data type {base_lower}."))
+                }
                 ValueRef::Real(f) => check_int_range(f as i64),
                 ValueRef::Blob(b) => {
                     let mut padded = [0u8; 8];
@@ -1141,9 +1146,16 @@ pub(super) fn convert_value_with_style_fmt(
                         check_int_range(0)
                     } else if let Ok(i) = s.parse::<i64>() {
                         check_int_range(i)
-                    } else if let Ok(d) = SqlDecimal::parse(s) {
-                        let r = d.rescale(0).map_err(|e| format!("TSQL_ERR_245_16_1:{}", e.message))?;
-                        check_int_range(r.unscaled as i64)
+                    } else if source != "text" && let Ok(d) = SqlDecimal::parse(s) {
+                        let whole = if source == "decimal" {
+                            d.unscaled / 10_i128.pow(u32::from(d.scale))
+                        } else {
+                            d.rescale(0).map_err(|e| format!("TSQL_ERR_245_16_1:{}", e.message))?.unscaled
+                        };
+                        let i = i64::try_from(whole).map_err(|_| format!(
+                            "TSQL_ERR_8115_16_2:Arithmetic overflow error converting expression to data type {base_lower}."
+                        ))?;
+                        check_int_range(i)
                     } else {
                         Err(format!(
                             "TSQL_ERR_245_16_1:Conversion failed when converting the nvarchar value '{s}' to data type {base_lower}."
@@ -1156,15 +1168,23 @@ pub(super) fn convert_value_with_style_fmt(
             }
         }
         "BIT" => match val {
+            ValueRef::Real(f) => Ok(Value::Integer(i64::from(f != 0.0))),
             ValueRef::Integer(i) => Ok(Value::Integer(if i != 0 { 1 } else { 0 })),
             ValueRef::Text(t) => {
                 let s = std::str::from_utf8(t).unwrap_or("").trim();
                 match s.to_ascii_uppercase().as_str() {
                     "1" | "TRUE" => Ok(Value::Integer(1)),
                     "0" | "FALSE" | "" => Ok(Value::Integer(0)),
-                    _ => Err(format!(
-                        "TSQL_ERR_245_16_1:Conversion failed when converting the nvarchar value '{s}' to data type bit."
-                    )),
+                    _ => {
+                        let nonzero = if source == "decimal" {
+                            SqlDecimal::parse(s).ok().map(|d| d.unscaled != 0)
+                        } else {
+                            s.parse::<i64>().ok().map(|i| i != 0)
+                        };
+                        nonzero.map(|v| Value::Integer(i64::from(v))).ok_or_else(|| format!(
+                            "TSQL_ERR_245_16_1:Conversion failed when converting the nvarchar value '{s}' to data type bit."
+                        ))
+                    }
                 }
             }
             _ => Err("TSQL_ERR_245_16_1:Conversion failed when converting value to data type bit.".into()),
@@ -1298,6 +1318,8 @@ pub(super) fn convert_value_with_style_fmt(
                 let cur_len = s.chars().count();
                 if cur_len > n {
                     s = s.chars().take(n).collect();
+                } else if matches!(base, "CHAR" | "NCHAR") && n <= 8000 {
+                    s.extend(std::iter::repeat_n(' ', n - cur_len));
                 }
             }
             Ok(Value::Text(s))

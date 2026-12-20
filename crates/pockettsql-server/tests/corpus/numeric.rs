@@ -3,6 +3,42 @@ use super::Scenario;
 pub fn scenarios() -> Vec<Scenario> {
     vec![
         Scenario {
+            name: "coercion_integer_precedence",
+            setup: "",
+            query: "SELECT 1 + '2', N'12' + 3, '1' + '2', 2 * '7', '8' - 1, '7' / 2;",
+            expected_rows: vec![vec!["3", "15", "12", "14", "7", "3"]],
+        },
+        Scenario {
+            name: "coercion_invalid_numeric_addition",
+            setup: "",
+            query: "BEGIN TRY SELECT 1 + 'oops'; END TRY BEGIN CATCH SELECT ERROR_NUMBER(); END CATCH;",
+            expected_rows: vec![vec!["245"]],
+        },
+        Scenario {
+            name: "coercion_text_decimal_money",
+            setup: "",
+            query: "SELECT TRY_CAST('1.2' AS INT), TRY_CONVERT(INT, 1.9), CAST(-1.9 AS INT), CAST(CAST(1.9 AS MONEY) AS INT), TRY_CAST('9223372036854775808' AS BIGINT);",
+            expected_rows: vec![vec!["NULL", "1", "-1", "2", "NULL"]],
+        },
+        Scenario {
+            name: "coercion_bit_numeric_inputs",
+            setup: "",
+            query: "SELECT CAST(0.01 AS BIT), CAST(-0.01 AS BIT), CAST(0.00 AS BIT), TRY_CONVERT(BIT, '2'), CAST(1.2E0 AS BIT);",
+            expected_rows: vec![vec!["1", "1", "0", "1", "1"]],
+        },
+        Scenario {
+            name: "coercion_fixed_width_padding",
+            setup: "",
+            query: "SELECT DATALENGTH(CAST('ab' AS CHAR(5))), DATALENGTH(CONVERT(NCHAR(5),N'ab')), LEN(CAST('ab' AS CHAR(5))), DATALENGTH(CAST('ab' AS VARCHAR(5)));",
+            expected_rows: vec![vec!["5", "10", "2", "2"]],
+        },
+        Scenario {
+            name: "coercion_bigint_overflow",
+            setup: "",
+            query: "DECLARE @n BIGINT = 9223372036854775807; BEGIN TRY SELECT @n + 1; END TRY BEGIN CATCH SELECT ERROR_NUMBER(); END CATCH;",
+            expected_rows: vec![vec!["8115"]],
+        },
+        Scenario {
             name: "numeric_int_div_and_mod_negative_signs",
             setup: "",
             query: "SELECT -7 / 2 AS D1, 7 / -2 AS D2, -7 / -2 AS D3, -7 % 2 AS M1, 7 % -2 AS M2, -7 % -2 AS M3;",

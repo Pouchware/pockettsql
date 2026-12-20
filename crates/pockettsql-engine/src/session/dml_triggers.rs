@@ -1,3 +1,4 @@
+use crate::transition_output::TransitionOutput;
 use super::udf_vm::bind_and_run_udf;
 use super::format_mstvf::*;
 use super::helpers::*;
@@ -741,6 +742,7 @@ impl Session {
             return self.exec_insert_with_triggers_inner(ins, outputs);
         };
         pockettsql_binder::binder::validate_write_columns(ins.columns.iter())?;
+        let projection = TransitionOutput::for_trigger(self, ins.output.as_ref(), &meta, TriggerEvent::Insert)?;
         let rows = if let pockettsql_parser::InsertSource::Exec(ex) = &ins.source {
             let mut produced = Vec::new();
             self.run_exec_stmt(ex, &mut produced)?;
@@ -774,6 +776,9 @@ impl Session {
         self.rowcount = i32::try_from(rows.len()).map_err(|_| SqlError::arithmetic_overflow("INSERT row count exceeds INT."))?;
         if !self.nocount {
             outputs.push(ExecOutput::RowCount { count: rows.len() as u64, is_select: false });
+        }
+        if let Some(out) = projection {
+            out.emit(self, &rows, &[], outputs)?;
         }
         self.run_trigger_list(&meta, triggers, &rows, &[], true, outputs)
     }
@@ -925,7 +930,16 @@ impl Session {
         }
 
         let identity = generated_identity.as_ref().map(|(name, range)| (name.as_str(), range));
-        let bound = bind_insert_with_identity(ins, &self.conn, self, identity)?;
+        let mut plain;
+        let (projection, input) = if let Some(meta) = &meta_opt && ins.output.is_some() {
+            let projection = TransitionOutput::for_trigger(self, ins.output.as_ref(), meta, TriggerEvent::Insert)?;
+            plain = ins.clone();
+            plain.output = None;
+            (projection, &plain)
+        } else {
+            (None, ins)
+        };
+        let bound = bind_insert_with_identity(input, &self.conn, self, identity)?;
         let update_explicit_identity = |sess: &mut Self, inserted: Option<&Vec<Vec<SqlValue>>>, meta: Option<&TableMeta>| -> Result<(), SqlError> {
             if let Some((phys_name, id_name, id_pos, key)) = &explicit_id_col {
                 if sess.rowcount > 0 {
@@ -969,24 +983,6 @@ impl Session {
             update_explicit_identity(self, None, None)?;
             return Ok(());
         };
-        if !bound.output_columns.is_empty() || bound.sql.contains(" RETURNING ") {
-            if bound.output_into.is_none() {
-                return Err(SqlError::new(
-                    334,
-                    16,
-                    1,
-                    format!(
-                        "The target table '{}' of the DML statement cannot have any enabled triggers if the statement contains an OUTPUT clause without INTO clause.",
-                        meta.table_name
-                    ),
-                ));
-            }
-            self.run_bound_write(&bound, outputs)?;
-            update_explicit_identity(self, None, Some(&meta))?;
-            self.fire_triggers_for_event(&meta, TriggerEvent::Insert, &[], &[], outputs)?;
-            return Ok(());
-        }
-
         let col_list: Vec<String> = meta.columns.iter().map(|c| sqlite_ident(&c.name)).collect();
         let sql_with_ret = format!("{} RETURNING {}", bound.sql, col_list.join(", "));
         let sqlite_params: Vec<rusqlite::types::Value> = bound
@@ -1019,6 +1015,9 @@ impl Session {
             self.set_last_identity(self.conn.last_insert_rowid());
         }
         update_explicit_identity(self, Some(&inserted_rows), Some(&meta))?;
+        if let Some(out) = projection {
+            out.emit(self, &inserted_rows, &[], outputs)?;
+        }
         self.fire_triggers_for_event(&meta, TriggerEvent::Insert, &inserted_rows, &[], outputs)?;
         if !self.nocount {
             outputs.push(ExecOutput::RowCount {
@@ -1127,16 +1126,25 @@ impl Session {
         }
         if let Some((io_meta, io_trigs)) = self.resolve_instead_of_target(&upd.target, TriggerEvent::Update)? {
             pockettsql_binder::binder::validate_write_columns(upd.assignments.iter().map(|(name, _)| name))?;
-            let del_sel = build_target_select(&upd.target, upd.alias.as_deref(), &upd.from, &upd.where_clause, upd.top.as_ref(), &io_meta.columns, None);
-            let ins_sel = build_target_select(&upd.target, upd.alias.as_deref(), &upd.from, &upd.where_clause, upd.top.as_ref(), &io_meta.columns, Some(&upd.assignments));
-            let del_rs = self.run_bound_query(&bind_select(&del_sel, &self.conn, self)?)?;
-            let ins_rs = self.run_bound_query(&bind_select(&ins_sel, &self.conn, self)?)?;
-            let count = ins_rs.rows.len() as u64;
-            self.rowcount = count as i32;
+            let projection = TransitionOutput::for_trigger(self, upd.output.as_ref(), &io_meta, TriggerEvent::Update)?;
+            let mut images = build_target_select(&upd.target, upd.alias.as_deref(), &upd.from, &upd.where_clause, upd.top.as_ref(), &io_meta.columns, None);
+            let changed = build_target_select(&upd.target, upd.alias.as_deref(), &upd.from, &upd.where_clause, upd.top.as_ref(), &io_meta.columns, Some(&upd.assignments));
+            let (SetExpr::Query(before), SetExpr::Query(after)) = (&mut images.body, changed.body) else {
+                return Err(SqlError::internal("Missing UPDATE transition projection."));
+            };
+            // Both row images must use the same match, including TOP and volatile filters.
+            before.projection.extend(after.projection);
+            let mut deleted = self.run_bound_query(&bind_select(&images, &self.conn, self)?)?.rows;
+            let inserted: Vec<_> = deleted.iter_mut().map(|row| row.split_off(io_meta.columns.len())).collect();
+            if let Some(out) = projection {
+                out.emit(self, &inserted, &deleted, outputs)?;
+            }
+            let count = inserted.len() as u64;
+            self.rowcount = i32::try_from(count).map_err(|_| SqlError::arithmetic_overflow("UPDATE row count exceeds INT."))?;
             if !self.nocount {
                 outputs.push(ExecOutput::RowCount { count, is_select: false });
             }
-            return self.run_trigger_list(&io_meta, io_trigs, &ins_rs.rows, &del_rs.rows, true, outputs);
+            return self.run_trigger_list(&io_meta, io_trigs, &inserted, &deleted, true, outputs);
         }
         let meta_opt = self.has_active_triggers(&upd.target, TriggerEvent::Update)?;
         if upd.output.is_none() && meta_opt.is_none() {
@@ -1152,9 +1160,13 @@ impl Session {
         let mut upd_no_out = upd.clone();
         upd_no_out.output = None;
         let bound_no_out = bind_update(&upd_no_out, &self.conn, self)?;
-        let output = upd.output.as_ref().map(|out| crate::transition_output::TransitionOutput::bind(
-            self, out, &meta.columns, None,
-        )).transpose()?;
+        let output = if has_triggers {
+            TransitionOutput::for_trigger(self, upd.output.as_ref(), &meta, TriggerEvent::Update)?
+        } else {
+            upd.output.as_ref().map(|out| TransitionOutput::bind(
+                self, out, &meta.columns, None, Some(TriggerEvent::Update),
+            )).transpose()?
+        };
 
         let col_list: Vec<String> = meta.columns.iter().map(|c| sqlite_ident(&c.name)).collect();
         let key = meta.storage_rowid()?;
@@ -1208,14 +1220,11 @@ impl Session {
             }
         }
 
-        if let Some(mut out) = output {
+        if let Some(out) = output {
             if inserted_rows.len() != deleted_rows.len() {
                 return Err(SqlError::internal("Missing UPDATE transition row."));
             }
-            for (new, old) in inserted_rows.iter().zip(&deleted_rows) {
-                out.push(self, Some(new), Some(old), None)?;
-            }
-            out.finish(self, outputs)?;
+            out.emit(self, &inserted_rows, &deleted_rows, outputs)?;
         }
 
         let count = inserted_rows.len() as u64;
@@ -1253,8 +1262,12 @@ impl Session {
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
         if let Some((io_meta, io_trigs)) = self.resolve_instead_of_target(&del.target, TriggerEvent::Delete)? {
+            let projection = TransitionOutput::for_trigger(self, del.output.as_ref(), &io_meta, TriggerEvent::Delete)?;
             let del_sel = build_target_select(&del.target, del.alias.as_deref(), &del.from, &del.where_clause, del.top.as_ref(), &io_meta.columns, None);
             let del_rs = self.run_bound_query(&bind_select(&del_sel, &self.conn, self)?)?;
+            if let Some(out) = projection {
+                out.emit(self, &[], &del_rs.rows, outputs)?;
+            }
             let count = del_rs.rows.len() as u64;
             self.rowcount = count as i32;
             if !self.nocount {
@@ -1263,27 +1276,14 @@ impl Session {
             return self.run_trigger_list(&io_meta, io_trigs, &[], &del_rs.rows, true, outputs);
         }
         let meta_opt = self.has_active_triggers(&del.target, TriggerEvent::Delete)?;
-        let bound = bind_delete(del, &self.conn, self)?;
         let Some(meta) = meta_opt else {
+            let bound = bind_delete(del, &self.conn, self)?;
             return self.run_bound_write(&bound, outputs);
         };
-        if !bound.output_columns.is_empty() || bound.sql.contains(" RETURNING ") {
-            if bound.output_into.is_none() {
-                return Err(SqlError::new(
-                    334,
-                    16,
-                    1,
-                    format!(
-                        "The target table '{}' of the DML statement cannot have any enabled triggers if the statement contains an OUTPUT clause without INTO clause.",
-                        meta.table_name
-                    ),
-                ));
-            }
-            self.run_bound_write(&bound, outputs)?;
-            self.fire_triggers_for_event(&meta, TriggerEvent::Delete, &[], &[], outputs)?;
-            return Ok(());
-        }
-
+        let projection = TransitionOutput::for_trigger(self, del.output.as_ref(), &meta, TriggerEvent::Delete)?;
+        let mut plain = del.clone();
+        plain.output = None;
+        let bound = bind_delete(&plain, &self.conn, self)?;
         let col_list: Vec<String> = meta.columns.iter().map(|c| sqlite_ident(&c.name)).collect();
         let sql_with_ret = format!("{} RETURNING {}", bound.sql, col_list.join(", "));
         let sqlite_params: Vec<rusqlite::types::Value> = bound
@@ -1312,6 +1312,9 @@ impl Session {
         };
         let count = deleted_rows.len() as u64;
         self.rowcount = count as i32;
+        if let Some(out) = projection {
+            out.emit(self, &[], &deleted_rows, outputs)?;
+        }
         self.fire_triggers_for_event(&meta, TriggerEvent::Delete, &[], &deleted_rows, outputs)?;
         if !self.nocount {
             outputs.push(ExecOutput::RowCount {

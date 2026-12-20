@@ -6,6 +6,7 @@ use pockettsql_binder::{
     BindContext, ScopeColumn, lower_expr, sql_value_to_sqlite_param, sqlite_value_to_sql_value,
 };
 use pockettsql_catalog::ColumnCatalogMeta;
+use pockettsql_parser::TriggerEvent;
 use pockettsql_parser::{Expr, OutputClause, SelectItem};
 use pockettsql_types::{ColumnMeta, ExecOutput, ResultSet, SqlError, SqlValue};
 
@@ -24,6 +25,7 @@ impl TransitionOutput {
         out: &OutputClause,
         target: &[ColumnCatalogMeta],
         source: Option<(&str, &[ColumnMeta])>,
+        event: Option<TriggerEvent>,
     ) -> Result<Self, SqlError> {
         let mut ctx = BindContext::new(session.conn(), session);
         ctx.in_output = true;
@@ -31,6 +33,10 @@ impl TransitionOutput {
         let mut add =
             |qualifier: &str, name: &str, ty: &pockettsql_types::SqlType, nullable, is_identity| {
                 let slot = ctx.push_param(SqlValue::Null);
+                // Keep slot offsets stable for the absent image without exposing it to name resolution.
+                if qualifier.is_empty() {
+                    return;
+                }
                 scope.push(ScopeColumn {
                     qualifier: Some(qualifier.to_owned()),
                     display_name: name.to_owned(),
@@ -41,10 +47,13 @@ impl TransitionOutput {
                     computed_sql: Some(format!("?{slot}")),
                 });
             };
-        for alias in ["inserted", "deleted"] {
+        for (alias, hidden) in [
+            ("inserted", event == Some(TriggerEvent::Delete)),
+            ("deleted", event == Some(TriggerEvent::Insert)),
+        ] {
             for c in target {
                 add(
-                    alias,
+                    if hidden { "" } else { alias },
                     &c.name,
                     &c.sql_type,
                     source.is_some() || c.nullable,
@@ -77,6 +86,7 @@ impl TransitionOutput {
                 SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {
                     let alias = match item {
                         SelectItem::QualifiedWildcard(q) => q.table_name(),
+                        _ if event == Some(TriggerEvent::Delete) => "deleted",
                         _ => "inserted",
                     };
                     let before = columns.len();
@@ -122,6 +132,47 @@ impl TransitionOutput {
             width: target.len(),
             rows: Vec::new(),
         })
+    }
+
+    pub(crate) fn for_trigger(
+        session: &Session,
+        output: Option<&OutputClause>,
+        meta: &pockettsql_catalog::TableMeta,
+        event: TriggerEvent,
+    ) -> Result<Option<Self>, SqlError> {
+        let Some(out) = output else {
+            return Ok(None);
+        };
+        if out.into_table.is_none() {
+            return Err(SqlError::new(
+                334,
+                16,
+                1,
+                format!(
+                    "The target table '{}' cannot have enabled triggers with OUTPUT without INTO.",
+                    meta.table_name
+                ),
+            ));
+        }
+        Self::bind(session, out, &meta.columns, None, Some(event)).map(Some)
+    }
+
+    pub(crate) fn emit(
+        mut self,
+        session: &Session,
+        inserted: &[Vec<SqlValue>],
+        deleted: &[Vec<SqlValue>],
+        outputs: &mut Vec<ExecOutput>,
+    ) -> Result<(), SqlError> {
+        for i in 0..inserted.len().max(deleted.len()) {
+            self.push(
+                session,
+                inserted.get(i).map(Vec::as_slice),
+                deleted.get(i).map(Vec::as_slice),
+                None,
+            )?;
+        }
+        self.finish(session, outputs)
     }
 
     pub(crate) fn push(

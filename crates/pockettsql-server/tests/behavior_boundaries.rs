@@ -1333,3 +1333,31 @@ fn output_rejects_ineligible_destinations_even_without_matches() {
     }
     s.execute_batch("DISABLE TRIGGER SinkLog ON TriggerK; INSERT Src OUTPUT inserted.k INTO TriggerK VALUES(4)").unwrap();
 }
+
+#[test]
+fn trigger_and_output_share_transition_rows_for_every_write() {
+    use SqlValue::Int as I;
+    for timing in ["AFTER","INSTEAD OF"] {
+        let engine = Engine::new(Instance::in_memory().unwrap());
+        let mut s = engine.open_session("master", "sa").unwrap();
+        s.execute_batch("CREATE TABLE Src(k INT); INSERT Src VALUES(1),(2);
+            CREATE TABLE Captured(k INT); CREATE TABLE Seen(k INT)").unwrap();
+        s.execute_batch(&format!("CREATE TRIGGER capture_write ON Src {timing} INSERT,UPDATE,DELETE AS BEGIN
+            INSERT Seen SELECT k FROM inserted; INSERT Seen SELECT -k FROM deleted; END")).unwrap();
+        for sql in [
+            "INSERT Src OUTPUT inserted.k VALUES(8)",
+            "UPDATE Src SET k=20 OUTPUT deleted.k",
+            "DELETE Src OUTPUT deleted.k",
+        ] {
+            assert_eq!(s.execute_batch(sql).expect_err(sql).number,334,"{timing}: {sql}");
+        }
+        let out = s.execute_batch("INSERT Src OUTPUT inserted.k INTO Captured VALUES(3),(4);
+            UPDATE Src SET k=k+10 OUTPUT inserted.k-deleted.k INTO Captured WHERE k=1;
+            DELETE Src OUTPUT -deleted.k INTO Captured WHERE k=2;
+            SELECT k FROM Captured ORDER BY k; SELECT k FROM Seen ORDER BY k").unwrap();
+        for values in [vec![-2,3,4,10],vec![-2,-1,3,4,11]] {
+            let expected: Vec<_> = values.into_iter().map(|v| vec![I(v)]).collect();
+            assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(r) if r.rows==expected)), "{timing}: {out:?}");
+        }
+    }
+}

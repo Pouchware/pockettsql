@@ -715,3 +715,21 @@ only its surviving counters. Preserve local temp stamps and identity
 positions when their tables survive. The directory fixture passed three
 repeats after the change. The embedded test combines three independent
 generators and verifies both full and named rollback.
+
+### Adding an identity to populated storage
+
+Reject multiple, nullable and nonintegral identities when binding DDL.
+Implicit non-nullability applies even without a primary key. Before this
+change, ALTER ADD did not persist the generator and duplicate projections
+could accept NULL after losing identity. Backfill via a materialized list
+of physical keys and checked ordinal arithmetic. Validate both ends of
+the range before assigning rows. Publish catalog state, storage and the
+next counter together. Dropping a non-key identity removes its trigger
+and counter inside the same DDL savepoint. The physical default used
+during SQLite ADD is a placeholder. Verify bulk loaders that bypass
+ordinary INSERT binding, old catalogs, temporal tables and filegroups.
+
+Local Go BenchmarkIdentityBackfill on an M3 Pro, directory storage,
+debug build with concurrent Rust tests, averaged 29.4 ms for 10,000
+rows and 133.5 ms for 50,000 rows across three timed ALTERs per size.
+The benchmark checks distinct count and endpoints after each ALTER.

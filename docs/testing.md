@@ -40,6 +40,7 @@ SQL Server 2022 (160) and 2025 (170). A missing log is not evidence of parity.
 MSSQL_ORACLE_VERSION=2022 MSSQL_ORACLE_COMPAT=160 cargo test -p pockettsql-server --test differential_oracle -- --nocapture
 MSSQL_ORACLE_VERSION=2025 MSSQL_ORACLE_COMPAT=170 cargo test -p pockettsql-server --test differential_oracle -- --nocapture
 cargo test -p pockettsql-server --test behavior_boundaries
+cargo test -p pockettsql-server --test scalar_matrix
 ```
 
 Scenarios outside the selected compatibility range are skipped. Results
@@ -47,6 +48,15 @@ compare flattened, trimmed display strings in row order. They cannot
 distinguish SQL NULL from the literal string NULL or verify result-set
 boundaries, type metadata, transaction timing or concurrent lock behavior.
 The error suite compares error number, severity, state and English message.
+
+## Scalar boundary sweeps
+
+`scalar_matrix` checks all 1,000 millisecond inputs within one second of
+`DATETIME`, decimal and temporal storage widths, binary integer casts,
+integer averages, mixed string/integer comparisons and substring ranges.
+It also inspects the result column types and actual NULL values of aggregates
+over an empty table. The matrix runs in the local engine. It does not use
+a TDS client or a live reference server.
 
 ## Check identity allocation after rollback
 

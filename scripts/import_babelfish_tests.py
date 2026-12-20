@@ -14,6 +14,7 @@ from __future__ import annotations
 import glob
 import json
 import os
+import shutil
 import subprocess
 import sys
 import zipfile
@@ -99,6 +100,12 @@ def main() -> int:
         subprocess.check_output(["git", "-C", src_root, "rev-parse", "HEAD"], text=True)
         .strip()
     )
+
+    # Keep redistribution notices alongside the fixtures from the same checkout.
+    notices_dir = os.path.join(out_dir, "upstream")
+    os.makedirs(notices_dir, exist_ok=True)
+    for name in ("LICENSE.Apache2", "LICENSE.PostgreSQL", "NOTICE", "THIRD-PARTY-LICENSES.txt"):
+        shutil.copyfile(os.path.join(src_root, name), os.path.join(notices_dir, name))
 
     # Parse jdbc_schedule ignores
     ignored: set[str] = set()

@@ -132,4 +132,6 @@ For a direct connection to a running SQL Server instance, see `cargo run -p pock
 
 ## License
 
-Dual-licensed under MIT or Apache-2.0, at your option.
+PocketTSQL is available under the [MIT License](LICENSE-MIT) or the [Apache License 2.0](LICENSE-APACHE), at your option.
+
+The [Babelfish test fixtures](tests/babelfish-suite/manifest.json) come from [babelfish_extensions](https://github.com/babelfish-for-postgresql/babelfish_extensions). Their [upstream licenses and notices](tests/babelfish-suite/upstream) are included separately.

@@ -20,6 +20,22 @@ public sealed partial class TypedOracleTests
 
         static async Task Check(SqlConnection conn)
         {
+            await using (var legacy = new SqlCommand("""
+                SELECT CAST('1899-12-31T23:59:59.997' AS datetime) AS d,
+                       CAST('2079-06-06T23:59:00' AS smalldatetime) AS sd,
+                       CAST('2024-02-29T23:59:29.999' AS smalldatetime) AS rollover,
+                       CAST('2024-02-29T12:00:00.007' AS datetime) AS rounded
+                """, conn))
+            await using (var rows = await legacy.ExecuteReaderAsync())
+            {
+                Assert.True(await rows.ReadAsync());
+                Assert.Equal("datetime", rows.GetDataTypeName(0));
+                Assert.Equal("smalldatetime", rows.GetDataTypeName(1));
+                Assert.Equal(new DateTime(1899,12,31,23,59,59,997), rows.GetDateTime(0));
+                Assert.Equal(new DateTime(2079,6,6,23,59,0), rows.GetDateTime(1));
+                Assert.Equal(new DateTime(2024,3,1), rows.GetDateTime(2));
+                Assert.Equal(new DateTime(2024,2,29,12,0,0,7), rows.GetDateTime(3));
+            }
             await using var rpc = new SqlCommand("SELECT @dto AS dto", conn);
             var parameter = rpc.Parameters.Add("@dto", System.Data.SqlDbType.DateTimeOffset);
             parameter.Scale = 7;

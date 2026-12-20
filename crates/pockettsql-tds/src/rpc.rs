@@ -1,4 +1,4 @@
-use chrono::{Duration, NaiveDate, NaiveDateTime};
+use chrono::{NaiveDate, NaiveDateTime};
 use pockettsql_engine::{FastRpcVal, RpcCall, RpcParam};
 use pockettsql_types::{SqlDecimal, SqlError, SqlType, SqlValue, guid_from_bytes_le};
 
@@ -337,9 +337,15 @@ pub fn parse_tds_type_info(buf: &[u8], pos: &mut usize) -> Result<TdsWireType, S
             let max_len = u32::from(crate::temporal::width(scale)? + suffix);
             Ok(TdsWireType { utf8: false, type_id, max_len, precision, scale, is_plp: false, sql_type })
         }
-        0x6F => {
-            let max_len = read_u8(buf, pos)? as u32;
-            Ok(TdsWireType { utf8: false, type_id, max_len, precision: 23, scale: 3, is_plp: false, sql_type: SqlType::DateTime })
+        0x3A | 0x3D | 0x6F => {
+            let width = match type_id {
+                0x3A => 4,
+                0x3D => 8,
+                _ => read_u8(buf, pos)?,
+            };
+            let sql_type = crate::temporal::legacy_type(width)?;
+            let (precision, scale) = if width == 4 { (16, 0) } else { (23, 3) };
+            Ok(TdsWireType { utf8: false, type_id, max_len: width.into(), precision, scale, is_plp: false, sql_type })
         }
         0xF1 => {
             let schema_present = read_u8(buf, pos)?;
@@ -536,38 +542,14 @@ pub fn read_tds_type_value(
             };
             decode_money(&wire.sql_type, read_slice(buf, pos, len)?)
         }
-        0x28..=0x2B => {
-            let len = read_u8(buf, pos)?;
+        0x28..=0x2B | 0x6F | 0x3A | 0x3D => {
+            let len = match wire.type_id {
+                0x3A => 4,
+                0x3D => 8,
+                _ => read_u8(buf, pos)?,
+            };
             if len == 0 { return Ok(SqlValue::Null); }
             crate::temporal::decode(&wire.sql_type, read_slice(buf, pos, usize::from(len))?)
-        }
-        0x6F => {
-            let val_len = read_u8(buf, pos)?;
-            if val_len == 0 {
-                return Ok(SqlValue::Null);
-            }
-            if val_len == 4 {
-                let days = read_u16(buf, pos)? as i64;
-                let mins = read_u16(buf, pos)? as i64;
-                let base = NaiveDate::from_ymd_opt(1900, 1, 1)
-                    .unwrap()
-                    .and_hms_opt(0, 0, 0)
-                    .unwrap();
-                Ok(SqlValue::DateTime2(
-                    base + Duration::days(days) + Duration::minutes(mins),
-                ))
-            } else {
-                let days = read_i32(buf, pos)? as i64;
-                let ticks_300 = read_u32(buf, pos)? as i64;
-                let ms = (ticks_300 * 10) / 3;
-                let base = NaiveDate::from_ymd_opt(1900, 1, 1)
-                    .unwrap()
-                    .and_hms_opt(0, 0, 0)
-                    .unwrap();
-                Ok(SqlValue::DateTime2(
-                    base + Duration::days(days) + Duration::milliseconds(ms),
-                ))
-            }
         }
         0xF1 => match read_plp(buf, pos)? {
             None => Ok(SqlValue::Null),
@@ -684,26 +666,10 @@ pub(crate) fn decode_ssvariant(base_id: u8, props: &[u8], data: &[u8]) -> Result
             let value = crate::temporal::decode(&ty, data)?;
             (ty, value)
         }
-        0x3A if data.len() >= 4 => {
-            let days = u16::from_le_bytes([data[0], data[1]]) as i64;
-            let mins = u16::from_le_bytes([data[2], data[3]]) as i64;
-            let base = chrono::NaiveDate::from_ymd_opt(1900, 1, 1)
-                .unwrap()
-                .and_hms_opt(0, 0, 0)
-                .unwrap();
-            let dt = base + chrono::Duration::days(days) + chrono::Duration::minutes(mins);
-            (SqlType::SmallDateTime, SqlValue::DateTime2(dt))
-        }
-        0x3D if data.len() >= 8 => {
-            let days = i32::from_le_bytes([data[0], data[1], data[2], data[3]]) as i64;
-            let ticks300 = u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as i64;
-            let ms = (ticks300 * 1000 + 150) / 300;
-            let base = chrono::NaiveDate::from_ymd_opt(1900, 1, 1)
-                .unwrap()
-                .and_hms_opt(0, 0, 0)
-                .unwrap();
-            let dt = base + chrono::Duration::days(days) + chrono::Duration::milliseconds(ms);
-            (SqlType::DateTime, SqlValue::DateTime2(dt))
+        0x3A | 0x3D => {
+            let ty = if base_id == 0x3A { SqlType::SmallDateTime } else { SqlType::DateTime };
+            let value = crate::temporal::decode(&ty, data)?;
+            (ty, value)
         }
         0x3C => (SqlType::Money, decode_money(&SqlType::Money, data)?),
         0x7A => (SqlType::SmallMoney, decode_money(&SqlType::SmallMoney, data)?),

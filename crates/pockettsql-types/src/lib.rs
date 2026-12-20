@@ -1,3 +1,4 @@
+pub mod temporal;
 mod numeric;
 pub mod collation;
 pub mod decimal;

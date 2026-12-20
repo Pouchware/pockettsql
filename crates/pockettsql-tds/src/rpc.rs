@@ -202,29 +202,16 @@ pub fn parse_tds_type_info(buf: &[u8], pos: &mut usize) -> Result<TdsWireType, S
     *pos += 1;
 
     match type_id {
-        0x26 => {
-            let max_len = read_u8(buf, pos)? as u32;
-            let sql_type = match max_len {
-                1 => SqlType::TinyInt,
-                2 => SqlType::SmallInt,
-                4 => SqlType::Int,
-                _ => SqlType::BigInt,
-            };
-            Ok(TdsWireType { utf8: false, type_id, max_len, precision: 0, scale: 0, is_plp: false, sql_type })
-        }
-        0x68 => {
-            let max_len = read_u8(buf, pos)? as u32;
-            Ok(TdsWireType { utf8: false, type_id, max_len, precision: 0, scale: 0, is_plp: false, sql_type: SqlType::Bit })
-        }
-        0x6D => {
-            let max_len = read_u8(buf, pos)? as u32;
-            let sql_type = if max_len == 4 { SqlType::Real } else { SqlType::Float };
-            Ok(TdsWireType { utf8: false, type_id, max_len, precision: 0, scale: 0, is_plp: false, sql_type })
+        0x26 | 0x68 | 0x6D | 0x24 => {
+            let max_len = read_u8(buf, pos)?;
+            let sql_type = scalar_type(type_id, max_len)?;
+            Ok(TdsWireType { utf8: false, type_id, max_len: max_len.into(), precision: 0, scale: 0, is_plp: false, sql_type })
         }
         0x6A | 0x6C => {
             let max_len = read_u8(buf, pos)? as u32;
             let precision = read_u8(buf, pos)?;
             let scale = read_u8(buf, pos)?;
+            check_decimal_info(precision, scale, max_len)?;
             Ok(TdsWireType {
                 utf8: false,
                 type_id,
@@ -235,18 +222,7 @@ pub fn parse_tds_type_info(buf: &[u8], pos: &mut usize) -> Result<TdsWireType, S
                 sql_type: SqlType::Decimal { precision, scale },
             })
         }
-        0x24 => {
-            let max_len = read_u8(buf, pos)? as u32;
-            Ok(TdsWireType {
-                utf8: false,
-                type_id,
-                max_len,
-                precision: 0,
-                scale: 0,
-                is_plp: false,
-                sql_type: SqlType::UniqueIdentifier,
-            })
-        }
+
         0xE7 | 0xEF => {
             let max_len = read_u16(buf, pos)?;
             let _collation = read_slice(buf, pos, 5)?;
@@ -412,64 +388,13 @@ pub fn read_tds_type_value(
     wire: &TdsWireType,
 ) -> Result<SqlValue, SqlError> {
     match wire.type_id {
-        0x26 => {
-            let val_len = read_u8(buf, pos)?;
-            if val_len == 0 {
-                return Ok(SqlValue::Null);
+        0x26 | 0x68 | 0x6D | 0x6A | 0x6C | 0x24 => {
+            let len = read_u8(buf, pos)?;
+            if len == 0 { return Ok(SqlValue::Null); }
+            if u32::from(len) > wire.max_len {
+                return Err(SqlError::syntax("Cell exceeds TDS metadata width.", 1));
             }
-            match val_len {
-                1 => Ok(SqlValue::TinyInt(read_u8(buf, pos)?)),
-                2 => Ok(SqlValue::SmallInt(read_i16(buf, pos)?)),
-                4 => Ok(SqlValue::Int(read_i32(buf, pos)?)),
-                8 => Ok(SqlValue::BigInt(read_i64(buf, pos)?)),
-                _ => Err(SqlError::syntax("Unsupported INTN length.", 1)),
-            }
-        }
-        0x68 => {
-            let val_len = read_u8(buf, pos)?;
-            if val_len == 0 {
-                Ok(SqlValue::Null)
-            } else {
-                Ok(SqlValue::Bit(read_u8(buf, pos)? != 0))
-            }
-        }
-        0x6D => {
-            let val_len = read_u8(buf, pos)?;
-            if val_len == 0 {
-                return Ok(SqlValue::Null);
-            }
-            if val_len == 4 {
-                let b = read_exact::<4>(buf, pos)?;
-                Ok(SqlValue::Real(f32::from_le_bytes(b)))
-            } else {
-                let b = read_exact::<8>(buf, pos)?;
-                Ok(SqlValue::Float(f64::from_le_bytes(b)))
-            }
-        }
-        0x6A | 0x6C => {
-            let val_len = read_u8(buf, pos)?;
-            if val_len == 0 {
-                return Ok(SqlValue::Null);
-            }
-            let sign = read_u8(buf, pos)?;
-            let mag_len = (val_len - 1) as usize;
-            let mut mag_bytes = [0u8; 16];
-            if *pos + mag_len > buf.len() || mag_len > 16 {
-                return Err(SqlError::syntax("Invalid DECIMALN payload.", 1));
-            }
-            mag_bytes[..mag_len].copy_from_slice(&buf[*pos..*pos + mag_len]);
-            *pos += mag_len;
-            let mag = u128::from_le_bytes(mag_bytes) as i128;
-            let signed = if sign == 0 { -mag } else { mag };
-            Ok(SqlValue::Decimal(SqlDecimal::new(signed, wire.scale)?))
-        }
-        0x24 => {
-            let val_len = read_u8(buf, pos)?;
-            if val_len == 0 {
-                return Ok(SqlValue::Null);
-            }
-            let b = read_exact::<16>(buf, pos)?;
-            Ok(SqlValue::Guid(guid_from_bytes_le(b)))
+            decode_exact(&wire.sql_type, read_slice(buf, pos, usize::from(len))?)
         }
         0xE7 | 0xEF => {
             if wire.is_plp {
@@ -519,18 +444,8 @@ pub fn read_tds_type_value(
                 }
             }
         }
-        0x30 => Ok(SqlValue::TinyInt(read_u8(buf, pos)?)),
-        0x32 => Ok(SqlValue::Bit(read_u8(buf, pos)? != 0)),
-        0x34 => Ok(SqlValue::SmallInt(read_i16(buf, pos)?)),
-        0x38 => Ok(SqlValue::Int(read_i32(buf, pos)?)),
-        0x7F => Ok(SqlValue::BigInt(read_i64(buf, pos)?)),
-        0x3B => {
-            let b = read_exact::<4>(buf, pos)?;
-            Ok(SqlValue::Real(f32::from_le_bytes(b)))
-        }
-        0x3E => {
-            let b = read_exact::<8>(buf, pos)?;
-            Ok(SqlValue::Float(f64::from_le_bytes(b)))
+        0x30 | 0x32 | 0x34 | 0x38 | 0x7F | 0x3B | 0x3E => {
+            decode_exact(&wire.sql_type, read_slice(buf, pos, wire.max_len as usize)?)
         }
         0x6E | 0x3C | 0x7A => {
             let len = if wire.type_id == 0x6E {
@@ -563,7 +478,8 @@ pub fn read_tds_type_value(
             let base_id = read_u8(buf, pos)?;
             let prop_len = read_u8(buf, pos)? as usize;
             let props = read_slice(buf, pos, prop_len)?;
-            let data_len = total_len.saturating_sub(2 + prop_len);
+            let data_len = total_len.checked_sub(2 + prop_len)
+                .ok_or_else(|| SqlError::syntax("Invalid SQL_VARIANT length.", 1))?;
             let data = read_slice(buf, pos, data_len)?;
             decode_ssvariant(base_id, props, data)
         }
@@ -603,46 +519,20 @@ pub fn read_tds_type_value(
 
 pub(crate) fn decode_ssvariant(base_id: u8, props: &[u8], data: &[u8]) -> Result<SqlValue, SqlError> {
     let (bt, val) = match base_id {
-        0x32 => (SqlType::Bit, SqlValue::Bit(data.first().copied().unwrap_or(0) != 0)),
-        0x30 => (SqlType::TinyInt, SqlValue::TinyInt(data.first().copied().unwrap_or(0))),
-        0x34 if data.len() >= 2 => (
-            SqlType::SmallInt,
-            SqlValue::SmallInt(i16::from_le_bytes([data[0], data[1]])),
-        ),
-        0x38 if data.len() >= 4 => (
-            SqlType::Int,
-            SqlValue::Int(i32::from_le_bytes([data[0], data[1], data[2], data[3]])),
-        ),
-        0x7F if data.len() >= 8 => (
-            SqlType::BigInt,
-            SqlValue::BigInt(i64::from_le_bytes(data[..8].try_into().unwrap())),
-        ),
-        0x3B if data.len() >= 4 => (
-            SqlType::Real,
-            SqlValue::Real(f32::from_le_bytes(data[..4].try_into().unwrap())),
-        ),
-        0x3E if data.len() >= 8 => (
-            SqlType::Float,
-            SqlValue::Float(f64::from_le_bytes(data[..8].try_into().unwrap())),
-        ),
-        0x6A | 0x6C if props.len() >= 2 && !data.is_empty() => {
-            let p = props[0];
-            let s = props[1];
-            let pos_sign = data[0] == 1;
-            let mut raw16 = [0u8; 16];
-            let copy_len = (data.len() - 1).min(16);
-            raw16[..copy_len].copy_from_slice(&data[1..1 + copy_len]);
-            let mag = u128::from_le_bytes(raw16) as i128;
-            let signed = if pos_sign { mag } else { -mag };
-            (
-                SqlType::Decimal { precision: p, scale: s },
-                SqlValue::Decimal(SqlDecimal::new(signed, s)?),
-            )
+        0x30 | 0x32 | 0x34 | 0x38 | 0x7F | 0x3B | 0x3E => {
+            let ty = parse_tds_type_info(&[base_id], &mut 0)?.sql_type;
+            let value = decode_exact(&ty, data)?;
+            (ty, value)
         }
-        0x24 if data.len() == 16 => (
-            SqlType::UniqueIdentifier,
-            SqlValue::Guid(guid_from_bytes_le(data.try_into().unwrap())),
-        ),
+        0x6A | 0x6C => {
+            let [precision, scale] = props else {
+                return Err(SqlError::syntax("Invalid decimal variant properties.", 1));
+            };
+            let ty = SqlType::Decimal { precision: *precision, scale: *scale };
+            let value = decode_exact(&ty, data)?;
+            (ty, value)
+        }
+        0x24 => (SqlType::UniqueIdentifier, decode_exact(&SqlType::UniqueIdentifier, data)?),
         0xE7 | 0xEF => {
             let s = decode_utf16le(data);
             (SqlType::NVarChar(Some(s.chars().count().clamp(1, 4000) as u16)), SqlValue::String(s))
@@ -715,24 +605,9 @@ pub(crate) fn read_u16(buf: &[u8], pos: &mut usize) -> Result<u16, SqlError> {
     Ok(u16::from_le_bytes(b))
 }
 
-fn read_i16(buf: &[u8], pos: &mut usize) -> Result<i16, SqlError> {
-    let b = read_exact::<2>(buf, pos)?;
-    Ok(i16::from_le_bytes(b))
-}
-
-fn read_i32(buf: &[u8], pos: &mut usize) -> Result<i32, SqlError> {
-    let b = read_exact::<4>(buf, pos)?;
-    Ok(i32::from_le_bytes(b))
-}
-
 pub(crate) fn read_u32(buf: &[u8], pos: &mut usize) -> Result<u32, SqlError> {
     let b = read_exact::<4>(buf, pos)?;
     Ok(u32::from_le_bytes(b))
-}
-
-fn read_i64(buf: &[u8], pos: &mut usize) -> Result<i64, SqlError> {
-    let b = read_exact::<8>(buf, pos)?;
-    Ok(i64::from_le_bytes(b))
 }
 
 pub(crate) fn read_u64(buf: &[u8], pos: &mut usize) -> Result<u64, SqlError> {
@@ -897,76 +772,20 @@ fn parse_fast_scalar_param(
     str_arena: &mut String,
 ) -> Option<FastRpcSlot> {
     match wire.type_id {
-        0x26 => {
-            let vlen = read_u8(buf, pos).ok()?;
-            match vlen {
-                0 => Some(FastRpcSlot::Null),
-                1 => Some(FastRpcSlot::Int(read_u8(buf, pos).ok()? as i64)),
-                2 => Some(FastRpcSlot::Int(read_i16(buf, pos).ok()? as i64)),
-                4 => Some(FastRpcSlot::Int(read_i32(buf, pos).ok()? as i64)),
-                8 => Some(FastRpcSlot::Int(read_i64(buf, pos).ok()?)),
-                _ => None,
-            }
-        }
-        0x30 => Some(FastRpcSlot::Int(read_u8(buf, pos).ok()? as i64)),
-        0x32 => Some(FastRpcSlot::Bit(read_u8(buf, pos).ok()? != 0)),
-        0x34 => Some(FastRpcSlot::Int(read_i16(buf, pos).ok()? as i64)),
-        0x38 => Some(FastRpcSlot::Int(read_i32(buf, pos).ok()? as i64)),
-        0x7F => Some(FastRpcSlot::Int(read_i64(buf, pos).ok()?)),
-        0x3B => {
-            let b = read_exact::<4>(buf, pos).ok()?;
-            Some(FastRpcSlot::Float(f32::from_le_bytes(b) as f64))
-        }
-        0x3E => {
-            let b = read_exact::<8>(buf, pos).ok()?;
-            Some(FastRpcSlot::Float(f64::from_le_bytes(b)))
-        }
-        0x68 => {
-            let vlen = read_u8(buf, pos).ok()?;
-            if vlen == 0 {
-                Some(FastRpcSlot::Null)
-            } else {
-                Some(FastRpcSlot::Bit(read_u8(buf, pos).ok()? != 0))
-            }
-        }
-        0x6D => {
-            let vlen = read_u8(buf, pos).ok()?;
-            if vlen == 0 {
-                Some(FastRpcSlot::Null)
-            } else if vlen == 4 {
-                let b = read_exact::<4>(buf, pos).ok()?;
-                Some(FastRpcSlot::Float(f32::from_le_bytes(b) as f64))
-            } else {
-                let b = read_exact::<8>(buf, pos).ok()?;
-                Some(FastRpcSlot::Float(f64::from_le_bytes(b)))
-            }
-        }
-        0x6A | 0x6C => {
-            let vlen = read_u8(buf, pos).ok()?;
-            if vlen == 0 {
-                return Some(FastRpcSlot::Null);
-            }
-            let sign = read_u8(buf, pos).ok()?;
-            let mag_len = (vlen - 1) as usize;
-            if *pos + mag_len > buf.len() || mag_len > 16 {
-                return None;
-            }
-            let mut mag_bytes = [0u8; 16];
-            mag_bytes[..mag_len].copy_from_slice(&buf[*pos..*pos + mag_len]);
-            *pos += mag_len;
-            let mag = u128::from_le_bytes(mag_bytes) as i128;
-            let signed = if sign == 0 { -mag } else { mag };
-            let dec = SqlDecimal::new(signed, wire.scale).ok()?;
-            Some(FastRpcSlot::Decimal(dec))
-        }
-        0x24 => {
-            let vlen = read_u8(buf, pos).ok()?;
-            if vlen == 0 {
-                return Some(FastRpcSlot::Null);
-            }
-            let b = read_exact::<16>(buf, pos).ok()?;
-            Some(FastRpcSlot::Guid(guid_from_bytes_le(b)))
-        }
+        0x30 | 0x32 | 0x34 | 0x38 | 0x7F | 0x3B | 0x3E
+        | 0x26 | 0x68 | 0x6D | 0x6A | 0x6C | 0x24 => match read_tds_type_value(buf, pos, wire).ok()? {
+            SqlValue::TinyInt(v) => Some(FastRpcSlot::Int(v.into())),
+            SqlValue::SmallInt(v) => Some(FastRpcSlot::Int(v.into())),
+            SqlValue::Int(v) => Some(FastRpcSlot::Int(v.into())),
+            SqlValue::BigInt(v) => Some(FastRpcSlot::Int(v)),
+            SqlValue::Real(v) => Some(FastRpcSlot::Float(v.into())),
+            SqlValue::Float(v) => Some(FastRpcSlot::Float(v)),
+            SqlValue::Bit(v) => Some(FastRpcSlot::Bit(v)),
+            SqlValue::Null => Some(FastRpcSlot::Null),
+            SqlValue::Decimal(dec) => Some(FastRpcSlot::Decimal(dec)),
+            SqlValue::Guid(g) => Some(FastRpcSlot::Guid(g)),
+            _ => None,
+        },
         0xE7 | 0xEF => {
             let slice = if wire.is_plp {
                 match skip_plp_single_or_slices(buf, pos)? {
@@ -1271,6 +1090,54 @@ mod tests {
     }
 }
 
+pub(crate) fn scalar_type(id: u8, width: u8) -> Result<SqlType, SqlError> {
+    match (id, width) {
+        (0x26, 1) => Ok(SqlType::TinyInt),
+        (0x26, 2) => Ok(SqlType::SmallInt),
+        (0x26, 4) => Ok(SqlType::Int),
+        (0x26, 8) => Ok(SqlType::BigInt),
+        (0x68, 1) => Ok(SqlType::Bit),
+        (0x6D, 4) => Ok(SqlType::Real),
+        (0x6D, 8) => Ok(SqlType::Float),
+        (0x24, 16) => Ok(SqlType::UniqueIdentifier),
+        _ => Err(SqlError::syntax("Invalid TDS scalar type width.", 1)),
+    }
+}
+
+pub(crate) fn check_decimal_info(precision: u8, scale: u8, len: u32) -> Result<(), SqlError> {
+    if !(1..=38).contains(&precision) || scale > precision || !matches!(len, 5 | 9 | 13 | 17) {
+        return Err(SqlError::syntax("Invalid decimal type information.", 1));
+    }
+    Ok(())
+}
+
+// TDS stores an unsigned magnitude and a separate sign. Casting the
+// magnitude to i128 first could reverse its sign or overflow on negation.
+pub(crate) fn decode_exact(ty: &SqlType, bytes: &[u8]) -> Result<SqlValue, SqlError> {
+    let invalid = || SqlError::syntax("Invalid TDS scalar payload.", 1);
+    let (precision, scale) = match *ty {
+        SqlType::Decimal { precision, scale } => (precision, scale),
+        SqlType::UniqueIdentifier => return Ok(SqlValue::Guid(guid_from_bytes_le(bytes.try_into().map_err(|_| invalid())?))),
+        SqlType::Bit if bytes.len() == 1 => return Ok(SqlValue::Bit(bytes[0] != 0)),
+        SqlType::TinyInt if bytes.len() == 1 => return Ok(SqlValue::TinyInt(bytes[0])),
+        SqlType::SmallInt => return Ok(SqlValue::SmallInt(i16::from_le_bytes(bytes.try_into().map_err(|_| invalid())?))),
+        SqlType::Int => return Ok(SqlValue::Int(i32::from_le_bytes(bytes.try_into().map_err(|_| invalid())?))),
+        SqlType::BigInt => return Ok(SqlValue::BigInt(i64::from_le_bytes(bytes.try_into().map_err(|_| invalid())?))),
+        SqlType::Real => return Ok(SqlValue::Real(f32::from_le_bytes(bytes.try_into().map_err(|_| invalid())?))),
+        SqlType::Float => return Ok(SqlValue::Float(f64::from_le_bytes(bytes.try_into().map_err(|_| invalid())?))),
+        _ => return Err(invalid()),
+    };
+    check_decimal_info(precision, scale, u32::try_from(bytes.len()).map_err(|_| invalid())?)?;
+    let (&sign, data) = bytes.split_first().ok_or_else(invalid)?;
+    if sign > 1 { return Err(invalid()); }
+    let mut raw = [0; 16];
+    raw[..data.len()].copy_from_slice(data);
+    let mag = i128::try_from(u128::from_le_bytes(raw))
+        .map_err(|_| SqlError::arithmetic_overflow("decimal"))?;
+    let d = SqlDecimal::new(if sign == 0 { -mag } else { mag }, scale)?;
+    Ok(SqlValue::Decimal(ty.checked_decimal(d)?))
+}
+
 pub(crate) fn money_type(width: u8) -> Result<SqlType, SqlError> {
     match width {
         4 => Ok(SqlType::SmallMoney),
@@ -1310,5 +1177,49 @@ mod money_tests {
         let mut buf = Vec::new();
         assert!(crate::tokens::write_type_value(&mut buf, &SqlType::TinyInt, &SqlValue::Int(256)).is_err());
         assert!(buf.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod scalar_wire_tests {
+    use super::*;
+
+    #[test]
+    fn signed_decimal_boundaries_are_identical_in_fast_and_regular_rpc() {
+        for (precision, len) in [(9, 5), (19, 9), (28, 13), (38, 17)] {
+            let wire = parse_tds_type_info(&[0x6A, len, precision, 4], &mut 0).unwrap();
+            let limit = 10u128.pow(precision.into());
+            for sign in [0, 1, 2] {
+                for magnitude in [0, limit - 1, limit, 1u128 << (8 * (len - 1) - 1)] {
+                    let mut packet = vec![len, sign];
+                    packet.extend_from_slice(&magnitude.to_le_bytes()[..usize::from(len - 1)]);
+                    let regular = read_tds_type_value(&packet, &mut 0, &wire);
+                    let fast = parse_fast_scalar_param(&packet, &mut 0, &wire, &mut String::new());
+                    let variant = decode_ssvariant(0x6C, &[precision, 4], &packet[1..]);
+                    if magnitude >= limit || sign > 1 {
+                        assert!(regular.is_err() && fast.is_none() && variant.is_err());
+                    } else {
+                        let n = i128::try_from(magnitude).unwrap();
+                        let d = SqlDecimal::new(if sign == 0 { -n } else { n }, 4).unwrap();
+                        assert_eq!(regular.unwrap(), SqlValue::Decimal(d));
+                        assert!(matches!(fast, Some(FastRpcSlot::Decimal(value)) if value == d));
+                        assert!(matches!(variant.unwrap(), SqlValue::Variant { value, .. } if *value == SqlValue::Decimal(d)));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn refuse_malformed_scalar_widths_and_metadata() {
+        for info in [[0x6A, 17, 39, 0], [0x6C, 5, 2, 3], [0x6C, 13, 0, 0]] {
+            assert!(parse_tds_type_info(&info, &mut 0).is_err());
+        }
+        for info in [[0x24, 16], [0x26, 4], [0x6D, 8], [0x68, 1]] {
+            let wire = parse_tds_type_info(&info, &mut 0).unwrap();
+            let raw = [3, 1, 2, 3, 0, 0, 0, 0, 0];
+            assert!(read_tds_type_value(&raw, &mut 0, &wire).is_err());
+            assert!(parse_fast_scalar_param(&raw, &mut 0, &wire, &mut String::new()).is_none());
+        }
     }
 }

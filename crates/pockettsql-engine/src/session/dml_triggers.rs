@@ -12,6 +12,11 @@ fn handles_event(t: &TriggerMeta, event: TriggerEvent) -> bool {
     }
 }
 
+struct TransitionImages {
+    inserted: Vec<Vec<SqlValue>>,
+    deleted: Vec<Vec<SqlValue>>,
+}
+
 impl Session {
     pub(crate) fn identity_range(&self, object_id: i64, col: &ColumnCatalogMeta) -> Result<pockettsql_types::IdentityRange, SqlError> {
         // Acquire the writer before reading the counter. The statement
@@ -1111,62 +1116,9 @@ impl Session {
             )).transpose()?
         };
 
-        let col_list: Vec<String> = meta.columns.iter().map(|c| sqlite_ident(&c.name)).collect();
-        let key = meta.storage_rowid()?;
-        let mut pre_rows: HashMap<i64, Vec<SqlValue>> = HashMap::new();
-        {
-            let snap_sql = format!(
-                "SELECT {key}, {} FROM {}",
-                col_list.join(", "),
-                sqlite_ident(&meta.physical_name)
-            );
-            let mut stmt = self.conn.prepare(&snap_sql).map_err(|e| self.map_sqlite_err(e))?;
-            let mut rows_iter = stmt.query([]).map_err(|e| self.map_sqlite_err(e))?;
-            while let Some(row) = rows_iter.next().map_err(|e| self.map_sqlite_err(e))? {
-                let rowid: i64 = row.get(0).map_err(|e| self.map_sqlite_err(e))?;
-                let mut vals = Vec::with_capacity(meta.columns.len());
-                for (i, c) in meta.columns.iter().enumerate() {
-                    let raw = row.get_ref(i + 1).map_err(|e| self.map_sqlite_err(e))?;
-                    vals.push(sqlite_value_to_sql_value(raw, &c.sql_type)?);
-                }
-                pre_rows.insert(rowid, vals);
-            }
-        }
-
-        let sql_with_ret = format!("{} RETURNING {key}, {}", bound_no_out.sql, col_list.join(", "));
-        let sqlite_params: Vec<rusqlite::types::Value> = bound_no_out
-            .params
-            .iter()
-            .map(sql_value_to_sqlite_param)
-            .collect();
-        let mut inserted_rows = Vec::new();
-        let mut deleted_rows = Vec::new();
-        {
-            let mut stmt = self
-                .conn
-                .prepare(&sql_with_ret)
-                .map_err(|e| self.map_sqlite_err(e))?;
-            let mut rows_iter = stmt
-                .query(rusqlite::params_from_iter(sqlite_params.iter()))
-                .map_err(|e| self.map_sqlite_err(e))?;
-            while let Some(row) = rows_iter.next().map_err(|e| self.map_sqlite_err(e))? {
-                let rowid: i64 = row.get(0).map_err(|e| self.map_sqlite_err(e))?;
-                let mut vals = Vec::with_capacity(meta.columns.len());
-                for (i, c) in meta.columns.iter().enumerate() {
-                    let raw = row.get_ref(i + 1).map_err(|e| self.map_sqlite_err(e))?;
-                    vals.push(sqlite_value_to_sql_value(raw, &c.sql_type)?);
-                }
-                inserted_rows.push(vals);
-                if let Some(old) = pre_rows.remove(&rowid) {
-                    deleted_rows.push(old);
-                }
-            }
-        }
-
+        let images = self.update_images(&meta, &bound_no_out)?;
+        let TransitionImages { inserted: inserted_rows, deleted: deleted_rows } = images;
         if let Some(out) = output {
-            if inserted_rows.len() != deleted_rows.len() {
-                return Err(SqlError::internal("Missing UPDATE transition row."));
-            }
             out.emit(self, &inserted_rows, &deleted_rows, outputs)?;
         }
 
@@ -1197,6 +1149,70 @@ impl Session {
             });
         }
         Ok(())
+    }
+
+    // The statement write scope owns this connection-local capture. On an
+    // error its rollback removes both temporary objects and the base writes.
+    fn update_images(
+        &self, meta: &TableMeta, bound: &pockettsql_binder::BoundWrite,
+    ) -> Result<TransitionImages, SqlError> {
+        let key = meta.storage_rowid()?;
+        let table = sqlite_table_ref(&meta.physical_name);
+        let capture = format!("__pql_old_{}", uuid::Uuid::new_v4().simple());
+        let columns = (0..meta.columns.len()).map(|i| format!("c{i}")).collect::<Vec<_>>().join(", ");
+        let before = meta.columns.iter().map(|c| format!("OLD.{}", sqlite_ident(&c.name))).collect::<Vec<_>>().join(", ");
+        // Internal writes (notably rowversion maintenance) can touch the same
+        // row again. Retain the first before-image and select only direct keys.
+        self.conn.execute_batch(&format!(
+            "CREATE TEMP TABLE {capture}(rid INTEGER PRIMARY KEY, {columns});
+             CREATE TEMP TRIGGER {capture}_tr BEFORE UPDATE ON {table}
+             BEGIN
+                 INSERT INTO {capture} VALUES(NEW.{key}, {before}) ON CONFLICT(rid) DO NOTHING;
+             END;"
+        )).map_err(|e| self.map_sqlite_err(e))?;
+        let mut direct = HashSet::new();
+        {
+            let sql = format!("{} RETURNING {key}", bound.sql);
+            let mut stmt = self.conn.prepare(&sql).map_err(|e| self.map_sqlite_err(e))?;
+            let args = bound.params.iter().map(sql_value_to_sqlite_param);
+            let mut rows = stmt.query(rusqlite::params_from_iter(args)).map_err(|e| self.map_sqlite_err(e))?;
+            while let Some(row) = rows.next().map_err(|e| self.map_sqlite_err_for_write(e, bound))? {
+                let id: i64 = row.get(0).map_err(|e| self.map_sqlite_err(e))?;
+                if !direct.insert(id) {
+                    return Err(SqlError::internal("Duplicate UPDATE transition key."));
+                }
+            }
+        }
+        let mut inserted = Vec::with_capacity(direct.len());
+        let mut deleted = Vec::with_capacity(direct.len());
+        if !direct.is_empty() {
+            // Read the stored post-image after internal storage triggers,
+            // before SQL Server AFTER triggers. Drive lookups from the delta.
+            let after = meta.columns.iter().map(|c| format!("t.{}", sqlite_ident(&c.name))).collect::<Vec<_>>().join(", ");
+            let sql = format!("SELECT d.*, {after} FROM temp.{capture} d CROSS JOIN {table} t WHERE t.{key}=d.rid");
+            let mut stmt = self.conn.prepare(&sql).map_err(|e| self.map_sqlite_err(e))?;
+            let mut rows = stmt.query([]).map_err(|e| self.map_sqlite_err(e))?;
+            while let Some(row) = rows.next().map_err(|e| self.map_sqlite_err(e))? {
+                let id: i64 = row.get(0).map_err(|e| self.map_sqlite_err(e))?;
+                if !direct.remove(&id) {
+                    continue;
+                }
+                let image = |start: usize| -> Result<Vec<SqlValue>, SqlError> {
+                    meta.columns.iter().enumerate().map(|(i, c)| {
+                        let raw = row.get_ref(start + i).map_err(|e| self.map_sqlite_err(e))?;
+                        sqlite_value_to_sql_value(raw, &c.sql_type)
+                    }).collect()
+                };
+                deleted.push(image(1)?);
+                inserted.push(image(1 + meta.columns.len())?);
+            }
+        }
+        self.conn.execute_batch(&format!("DROP TRIGGER temp.{capture}_tr; DROP TABLE temp.{capture};"))
+            .map_err(|e| self.map_sqlite_err(e))?;
+        if !direct.is_empty() {
+            return Err(SqlError::internal("Missing UPDATE transition row."));
+        }
+        Ok(TransitionImages { inserted, deleted })
     }
 
     pub(super) fn exec_delete_with_triggers(

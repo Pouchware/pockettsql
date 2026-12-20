@@ -1444,3 +1444,27 @@ fn hidden_returning_obeys_outer_transactions_and_named_savepoints() {
     let out = s.execute_batch("ROLLBACK; SELECT COUNT(*) FROM ImportIds").unwrap();
     assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(r) if r.rows==[vec![I(0)]])), "{out:?}");
 }
+
+#[test]
+fn update_images_pair_the_original_and_final_stored_rowversion() {
+    use SqlValue::Int as I;
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    let out = s.execute_batch("CREATE TABLE Versions(rowid INT, k INT PRIMARY KEY, stamp ROWVERSION);
+        INSERT Versions(rowid,k) VALUES(7,1),(7,2),(7,3);
+        SELECT stamp FROM Versions WHERE k=2;
+        UPDATE Versions SET rowid=8 OUTPUT deleted.rowid,inserted.rowid,deleted.stamp,inserted.stamp WHERE k=2;
+        SELECT stamp FROM Versions WHERE k=2;").unwrap();
+    let sets: Vec<_> = out.iter().filter_map(|o| match o { ExecOutput::ResultSet(r) => Some(&r.rows), _ => None }).collect();
+    assert_eq!(sets.len(),3);
+    assert_ne!(sets[0],sets[2]);
+    assert_eq!(*sets[1],vec![vec![I(7),I(8),sets[0][0][0].clone(),sets[2][0][0].clone()]]);
+    s.execute_batch("BEGIN TRAN; SAVE TRAN before_failure;").unwrap();
+    assert!(s.execute_batch("UPDATE Versions SET k=1 OUTPUT deleted.k WHERE k=2").is_err());
+    let out = s.execute_batch("ROLLBACK TRAN before_failure;
+        UPDATE Versions SET rowid=9 OUTPUT inserted.k,deleted.rowid WHERE k=2;
+        ROLLBACK; SELECT rowid FROM Versions WHERE k=2;").unwrap();
+    for row in [vec![I(2),I(8)],vec![I(8)]] {
+        assert!(out.iter().any(|o| matches!(o,ExecOutput::ResultSet(r) if r.rows==[row.clone()])), "{out:?}");
+    }
+}

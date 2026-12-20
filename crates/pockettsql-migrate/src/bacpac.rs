@@ -102,7 +102,7 @@ pub fn migrate_bacpac(opts: &BacpacMigrateOptions) -> Result<MigrationReport, Sq
 
     let mut table_max_ids = Vec::with_capacity(migrated.tables.len());
     let mut table_summaries = Vec::with_capacity(migrated.tables.len());
-    let batch_sz = opts.batch_size.max(100);
+    let batch_sz = opts.batch_size.max(1);
 
     for t in &migrated.tables {
         let key = format!("{}.{}", t.schema, t.name).to_ascii_lowercase();
@@ -893,21 +893,31 @@ pub fn parse_bacpac_model(db_name: &str, model_xml: &str) -> Result<MigratedData
     })
 }
 
-pub fn decode_utf16le_bytes(bytes: &[u8]) -> String {
-    let mut units = Vec::with_capacity(bytes.len() / 2);
-    for ch in bytes.as_chunks::<2>().0 {
-        units.push(u16::from_le_bytes(*ch));
+pub fn decode_utf16le_bytes(bytes: &[u8]) -> Result<String, SqlError> {
+    let (pairs, tail) = bytes.as_chunks::<2>();
+    if !tail.is_empty() {
+        return Err(SqlError::internal("Odd UTF-16 byte count in BCP field."));
     }
-    String::from_utf16_lossy(&units)
+    char::decode_utf16(pairs.iter().copied().map(u16::from_le_bytes))
+        .collect::<Result<String, _>>()
+        .map_err(|_| SqlError::internal("Unpaired UTF-16 surrogate in BCP field."))
 }
 
 pub fn decode_bcp_rows(raw: &[u8], cols: &[&ColumnDef]) -> Result<Vec<Vec<SqlValue>>, SqlError> {
+    if cols.is_empty() && !raw.is_empty() {
+        return Err(SqlError::internal("BCP payload has no loadable columns."));
+    }
     let mut pos = 0usize;
     let mut rows = Vec::new();
     while pos < raw.len() {
         let mut row = Vec::with_capacity(cols.len());
         for col in cols {
-            row.push(read_bcp_col(raw, &mut pos, col)?);
+            let start = pos;
+            let value = read_bcp_col(raw, &mut pos, col)?;
+            if pos <= start || (!col.nullable && value.is_null()) {
+                return Err(SqlError::internal(format!("Invalid BCP field '{}' at offset {start}.", col.name)));
+            }
+            row.push(value);
         }
         rows.push(row);
     }
@@ -915,7 +925,7 @@ pub fn decode_bcp_rows(raw: &[u8], cols: &[&ColumnDef]) -> Result<Vec<Vec<SqlVal
 }
 
 fn read_bcp_slice<'a>(buf: &'a [u8], pos: &mut usize, len: usize) -> Result<&'a [u8], SqlError> {
-    if *pos + len > buf.len() {
+    if len > buf.len().saturating_sub(*pos) {
         return Err(SqlError::internal(format!(
             "Unexpected EOF in .BCP stream at offset {} (needed {len}, len {})",
             *pos,
@@ -925,6 +935,17 @@ fn read_bcp_slice<'a>(buf: &'a [u8], pos: &mut usize, len: usize) -> Result<&'a 
     let out = &buf[*pos..*pos + len];
     *pos += len;
     Ok(out)
+}
+
+fn read_prefixed_field<'a>(buf: &'a [u8], pos: &mut usize, width: usize) -> Result<Option<&'a [u8]>, SqlError> {
+    let n = read_bcp_slice(buf, pos, 1)?[0];
+    if n == 0xff {
+        return Ok(None);
+    }
+    if usize::from(n) != width {
+        return Err(SqlError::internal(format!("Invalid BCP width {n}, expected {width}.")));
+    }
+    read_bcp_slice(buf, pos, width).map(Some)
 }
 
 fn read_bcp_col(buf: &[u8], pos: &mut usize, col: &ColumnDef) -> Result<SqlValue, SqlError> {
@@ -941,55 +962,42 @@ fn read_bcp_col(buf: &[u8], pos: &mut usize, col: &ColumnDef) -> Result<SqlValue
         if len == u64::MAX {
             return Ok(SqlValue::Null);
         }
-        let data = read_bcp_slice(buf, pos, len as usize)?;
+        let size = usize::try_from(len).map_err(|_| SqlError::internal("BCP field too large."))?;
+        let data = read_bcp_slice(buf, pos, size)?;
         if matches!(ty.as_str(), "varbinary" | "image") {
             return Ok(SqlValue::Binary(data.to_vec()));
         }
-        return Ok(SqlValue::String(decode_utf16le_bytes(data)));
+        return Ok(SqlValue::String(decode_utf16le_bytes(data)?));
     }
 
     // 2. Always 1-byte length prefix (even when NOT NULL) for bit, decimal, numeric, uniqueidentifier
-    match ty.as_str() {
-        "bit" => {
-            let l = read_bcp_slice(buf, pos, 1)?[0];
-            if l == 0xFF {
-                return Ok(SqlValue::Null);
+    let prefixed_width = match ty.as_str() {
+        "bit" => Some(1),
+        "decimal" | "numeric" => Some(19),
+        "uniqueidentifier" => Some(16),
+        _ => None,
+    };
+    if let Some(width) = prefixed_width {
+        let Some(b) = read_prefixed_field(buf, pos, width)? else {
+            return Ok(SqlValue::Null);
+        };
+        return match ty.as_str() {
+            "bit" if b[0] <= 1 => Ok(SqlValue::Bit(b[0] == 1)),
+            "bit" => Err(SqlError::internal("Invalid BCP bit.")),
+            "uniqueidentifier" => Ok(SqlValue::Guid(uuid::Uuid::from_bytes_le(b.try_into().unwrap()).into_bytes())),
+            _ => {
+                let (precision, scale, sign) = (b[0], b[1], b[2]);
+                let magnitude = u128::from_le_bytes(b[3..].try_into().unwrap());
+                if !(1..=38).contains(&precision) || scale > precision || sign > 1
+                    || precision != col.precision || scale != col.scale
+                    || magnitude >= 10u128.pow(precision.into())
+                {
+                    return Err(SqlError::internal("Invalid or incompatible BCP decimal."));
+                }
+                let n = i128::try_from(magnitude).map_err(|_| SqlError::internal("BCP decimal overflow."))?;
+                Ok(SqlValue::Decimal(SqlDecimal::new(if sign == 0 { -n } else { n }, scale)?))
             }
-            let b = read_bcp_slice(buf, pos, l as usize)?;
-            return Ok(SqlValue::Bit(b.first().copied().unwrap_or(0) != 0));
-        }
-        "decimal" | "numeric" => {
-            let l = read_bcp_slice(buf, pos, 1)?[0];
-            if l == 0xFF {
-                return Ok(SqlValue::Null);
-            }
-            let b = read_bcp_slice(buf, pos, l as usize)?;
-            let scale = if b.len() >= 2 { b[1] } else { col.scale };
-            let sign = if b.len() >= 3 { b[2] } else { 1 };
-            let mut mag = [0u8; 16];
-            if b.len() > 3 {
-                let copy_len = (b.len() - 3).min(16);
-                mag[..copy_len].copy_from_slice(&b[3..3 + copy_len]);
-            }
-            let mut v = i128::from_le_bytes(mag);
-            if sign == 0 {
-                v = -v;
-            }
-            return Ok(SqlValue::Decimal(SqlDecimal::new(v, scale)?));
-        }
-        "uniqueidentifier" => {
-            let l = read_bcp_slice(buf, pos, 1)?[0];
-            if l == 0xFF {
-                return Ok(SqlValue::Null);
-            }
-            let b = read_bcp_slice(buf, pos, l as usize)?;
-            let mut arr = [0u8; 16];
-            if b.len() >= 16 {
-                arr.copy_from_slice(&b[..16]);
-            }
-            return Ok(SqlValue::Guid(uuid::Uuid::from_bytes_le(arr).into_bytes()));
-        }
-        _ => {}
+        };
     }
 
     // 3. Always 2-byte u16 length prefix for varchar, nvarchar, binary, varbinary (non-MAX)
@@ -1002,7 +1010,7 @@ fn read_bcp_col(buf: &[u8], pos: &mut usize, col: &ColumnDef) -> Result<SqlValue
                 return Ok(SqlValue::Null);
             }
             let data = read_bcp_slice(buf, pos, len as usize)?;
-            return Ok(SqlValue::String(decode_utf16le_bytes(data)));
+            return Ok(SqlValue::String(decode_utf16le_bytes(data)?));
         }
         "char" | "nchar" => {
             let byte_len = if col.nullable {
@@ -1016,7 +1024,7 @@ fn read_bcp_col(buf: &[u8], pos: &mut usize, col: &ColumnDef) -> Result<SqlValue
                 (col.max_length.max(1) as usize) * 2
             };
             let data = read_bcp_slice(buf, pos, byte_len)?;
-            return Ok(SqlValue::String(decode_utf16le_bytes(data)));
+            return Ok(SqlValue::String(decode_utf16le_bytes(data)?));
         }
         "binary" | "varbinary" => {
             let lb = read_bcp_slice(buf, pos, 2)?;
@@ -1040,14 +1048,13 @@ fn read_bcp_col(buf: &[u8], pos: &mut usize, col: &ColumnDef) -> Result<SqlValue
         "date" => 3,
         "time" => 5,
         "datetimeoffset" => 10,
-        _ => 4,
+        _ => return Err(SqlError::internal(format!("Unsupported BCP type '{ty}'."))),
     };
     let slice = if col.nullable {
-        let l = read_bcp_slice(buf, pos, 1)?[0];
-        if l == 0xFF {
+        let Some(data) = read_prefixed_field(buf, pos, fixed_len)? else {
             return Ok(SqlValue::Null);
-        }
-        read_bcp_slice(buf, pos, l as usize)?
+        };
+        data
     } else {
         read_bcp_slice(buf, pos, fixed_len)?
     };
@@ -1148,5 +1155,62 @@ fn read_bcp_col(buf: &[u8], pos: &mut usize, col: &ColumnDef) -> Result<SqlValue
             })
         }
         _ => Ok(SqlValue::Binary(slice.to_vec())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn column(ty: &str) -> ColumnDef {
+        let doc = roxmltree::Document::parse("<Element/>").unwrap();
+        let mut col = parse_column_from_element(doc.root_element(), "v".into());
+        col.type_name = ty.into();
+        col
+    }
+
+    #[test]
+    fn rejects_malformed_frames_and_text() {
+        assert!(decode_bcp_rows(&[1], &[]).is_err());
+        for (ty, width) in [("bit", 1), ("int", 4), ("uniqueidentifier", 16), ("numeric", 19)] {
+            let col = column(ty);
+            for n in 0..255u8 {
+                if n != width {
+                    let mut raw = vec![0; usize::from(n) + 1];
+                    raw[0] = n;
+                    assert!(decode_bcp_rows(&raw, &[&col]).is_err(), "{ty} {n}");
+                }
+            }
+            assert_eq!(decode_bcp_rows(&[255], &[&col]).unwrap(), vec![vec![SqlValue::Null]]);
+            let mut required = col;
+            required.nullable = false;
+            assert!(decode_bcp_rows(&[255], &[&required]).is_err());
+        }
+        assert!(decode_bcp_rows(&[1, 2], &[&column("bit")]).is_err());
+        assert!(decode_bcp_rows(&[1, 0, 65], &[&column("nvarchar")]).is_err());
+        assert!(decode_bcp_rows(&[2, 0, 0, 216], &[&column("nvarchar")]).is_err());
+        let bytes = (u64::MAX - 1).to_le_bytes();
+        assert!(decode_bcp_rows(&bytes, &[&column("image")]).is_err());
+    }
+
+    #[test]
+    fn decimal_checks_sign_metadata_and_unsigned_magnitude_before_conversion() {
+        let mut col = column("decimal");
+        col.precision = 38;
+        col.scale = 2;
+        let decode = |p, s, sign, mag: u128| {
+            let mut raw = vec![19, p, s, sign];
+            raw.extend_from_slice(&mag.to_le_bytes());
+            decode_bcp_rows(&raw, &[&col])
+        };
+        let limit = 10u128.pow(38);
+        assert_eq!(decode(38,2,0,limit-1).unwrap()[0][0],
+            SqlValue::Decimal(SqlDecimal::new(1 - 10i128.pow(38), 2).unwrap()));
+        for mag in [limit, 1 << 127, u128::MAX] {
+            assert!(decode(38,2,0,mag).is_err());
+        }
+        assert!(decode(38,2,2,0).is_err());
+        assert!(decode(37,2,1,0).is_err());
+        assert!(decode(38,3,1,0).is_err());
     }
 }

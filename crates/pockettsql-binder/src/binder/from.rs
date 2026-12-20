@@ -826,13 +826,14 @@ fn lower_table_source(
                 } else {
                     col_list.join(", ")
                 };
+                let key = pockettsql_catalog::schema::storage_rowid(cols.iter().map(|c| c.name.as_str()))?;
                 let sub_sql = if ts.is_percent {
                     format!(
-                        "(SELECT {col_csv} FROM {phys} WHERE tsql_tablesample_keep(rowid, {val_sql}, 1, {seed_sql}) = 1)"
+                        "(SELECT {col_csv} FROM {phys} WHERE tsql_tablesample_keep({key}, {val_sql}, 1, {seed_sql}) = 1)"
                     )
                 } else {
                     format!(
-                        "(SELECT {col_csv} FROM {phys} ORDER BY tsql_tablesample_keep(rowid, 0, 0, {seed_sql}), rowid LIMIT CAST(({val_sql}) AS INTEGER))"
+                        "(SELECT {col_csv} FROM {phys} ORDER BY tsql_tablesample_keep({key}, 0, 0, {seed_sql}), {key} LIMIT CAST(({val_sql}) AS INTEGER))"
                     )
                 };
                 format!("{sub_sql} AS {}", sqlite_ident(&qual))
@@ -1373,9 +1374,10 @@ fn lower_table_function(
             let fts_ident = sqlite_ident(&ft_meta.fts_table_name);
             let phys_ident = sqlite_ident(&meta.physical_name);
             let pk_ident = sqlite_ident(&pk_col.name);
+            let key = meta.storage_rowid()?;
             let q_ident = sqlite_ident(&qual);
             let sql = format!(
-                "(SELECT t.{pk_ident} AS \"KEY\", CAST(ROUND(-bm25({fts_ident}) * 100.0) AS INTEGER) AS \"RANK\" FROM {fts_ident} JOIN {phys_ident} AS t ON t.rowid = {fts_ident}.rowid WHERE {fts_ident} MATCH {match_expr} ORDER BY bm25({fts_ident}) ASC{limit_clause}) AS {q_ident}"
+                "(SELECT t.{pk_ident} AS \"KEY\", CAST(ROUND(-bm25({fts_ident}) * 100.0) AS INTEGER) AS \"RANK\" FROM {fts_ident} JOIN {phys_ident} AS t ON t.{key} = {fts_ident}.rowid WHERE {fts_ident} MATCH {match_expr} ORDER BY bm25({fts_ident}) ASC{limit_clause}) AS {q_ident}"
             );
             let scope = vec![
                 ScopeColumn {

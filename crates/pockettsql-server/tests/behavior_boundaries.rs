@@ -985,3 +985,23 @@ fn derived_write_limits_and_rowversion_ignore_user_rowid_values() {
             if rs.rows==vec![vec![SqlValue::Int(expected)]])), "{sql}: {out:?}");
     }
 }
+
+#[test]
+fn merge_and_fulltext_use_the_physical_key_for_shadowed_tables() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE Docs(id INT CONSTRAINT pk_docs PRIMARY KEY, rowid INT, body NVARCHAR(40));
+        INSERT Docs VALUES(1,8,N'apple'),(2,8,N'pear'),(3,8,N'plum');
+        CREATE FULLTEXT CATALOG FtDocs;
+        CREATE FULLTEXT INDEX ON Docs(body) KEY INDEX pk_docs ON FtDocs;
+        MERGE Docs AS t USING (VALUES(1,N'orange')) AS s(id,body) ON t.id=s.id
+        WHEN MATCHED THEN UPDATE SET body=s.body;
+        MERGE Docs AS t USING (VALUES(2)) AS s(id) ON t.id=s.id WHEN MATCHED THEN DELETE;").unwrap();
+    let out = s.execute_batch("SELECT id FROM Docs WHERE CONTAINS(body,N'orange');
+        SELECT id FROM Docs WHERE CONTAINS(body,N'plum')").unwrap();
+    let ids: Vec<_> = out.iter().filter_map(|o| match o {
+        ExecOutput::ResultSet(rs) => Some(rs.rows.clone()),
+        _ => None,
+    }).collect();
+    assert_eq!(ids, [vec![vec![SqlValue::Int(1)]],vec![vec![SqlValue::Int(3)]]]);
+}

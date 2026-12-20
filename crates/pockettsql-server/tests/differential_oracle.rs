@@ -7,8 +7,40 @@ use pockettsql_catalog::Instance;
 use pockettsql_engine::Engine;
 use pockettsql_types::{ExecOutput, SqlServerVersion};
 
+fn compatibility(version: &SqlServerVersion) -> i32 {
+    match std::env::var("MSSQL_ORACLE_COMPAT") {
+        Ok(value) => value.parse().expect("MSSQL_ORACLE_COMPAT must be numeric"),
+        Err(_) => version.default_compat_level(),
+    }
+}
+
+fn oracle_credentials() -> Option<(String, String)> {
+    match (std::env::var("MSSQL_ORACLE_ADDR"), std::env::var("MSSQL_ORACLE_PASSWORD")) {
+        (Ok(addr), Ok(password)) if !addr.is_empty() && !password.is_empty() => Some((addr, password)),
+        (Err(_), Err(_)) if std::env::var_os("MSSQL_ORACLE_REQUIRED").is_none() => None,
+        _ => panic!("Live comparisons require MSSQL_ORACLE_ADDR and MSSQL_ORACLE_PASSWORD"),
+    }
+}
+
+fn database_name(prefix: &str, idx: usize) -> String {
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    format!("{prefix}_{}_{nonce}_{idx}", std::process::id())
+}
+
 fn oracle_scenarios() -> Vec<Scenario> {
     let mut all = vec![
+        Scenario {
+            name: "boundary_duplicate_null_unique",
+            setup: "CREATE TABLE UniqueNull (v INT NULL UNIQUE); INSERT INTO UniqueNull VALUES (NULL);",
+            query: "BEGIN TRY INSERT INTO UniqueNull VALUES (NULL); END TRY BEGIN CATCH SELECT ERROR_NUMBER(); END CATCH; SELECT COUNT(*) FROM UniqueNull;",
+            expected_rows: vec![vec!["2627"], vec!["1"]],
+        },
+        Scenario {
+            name: "boundary_integer_overflow",
+            setup: "",
+            query: "DECLARE @x INT = 2147483647; BEGIN TRY SELECT @x + 1; END TRY BEGIN CATCH SELECT ERROR_NUMBER(); END CATCH;",
+            expected_rows: vec![vec!["8115"]],
+        },
         Scenario {
             name: "exact_decimal_arithmetic",
             setup: "",
@@ -166,17 +198,13 @@ fn oracle_scenarios() -> Vec<Scenario> {
 fn differential_oracle_local_and_optional_sqlserver() {
     let ver_str = std::env::var("MSSQL_ORACLE_VERSION").unwrap_or_else(|_| "2022".to_string());
     let sql_ver = SqlServerVersion::parse_profile(&ver_str).expect("valid MSSQL_ORACLE_VERSION");
-    let target_compat: i32 = std::env::var("MSSQL_ORACLE_COMPAT")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or_else(|| sql_ver.default_compat_level());
-
+    let target_compat = compatibility(&sql_ver);
     let inst = Instance::in_memory().unwrap();
     inst.set_sql_version(sql_ver);
     let engine = Engine::new(inst);
 
-    let oracle_addr = std::env::var("MSSQL_ORACLE_ADDR").ok();
-    let oracle_pass = std::env::var("MSSQL_ORACLE_PASSWORD").ok();
+    let oracle = oracle_credentials();
+    let mode = if oracle.is_some() { "live SQL Server" } else { "local fixtures only" };
     let filter = std::env::var("ORACLE_FILTER").ok();
 
     let scenarios = corpus_scenarios_with_base();
@@ -196,7 +224,7 @@ fn differential_oracle_local_and_optional_sqlserver() {
         }
 
         let mut sess = engine.open_session("master", "sa").unwrap();
-        let db = format!("OracleDb_{idx}");
+        let db = database_name("OracleDb", idx);
         if let Err(e) = sess.execute_batch(&format!(
             "CREATE DATABASE {db}; GO ALTER DATABASE {db} SET COMPATIBILITY_LEVEL = {target_compat}; GO USE {db};"
         )) {
@@ -261,9 +289,9 @@ fn differential_oracle_local_and_optional_sqlserver() {
         }
 
         // Optional differential comparison against real SQL Server if MSSQL_ORACLE_ADDR is configured
-        if let (Some(addr), Some(pass)) = (&oracle_addr, &oracle_pass) {
+        if let Some((addr, pass)) = &oracle {
             let full_sql = format!(
-                "IF DB_ID(N'{db}') IS NOT NULL BEGIN ALTER DATABASE [{db}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [{db}]; END\nGO\nCREATE DATABASE [{db}];\nGO\nALTER DATABASE [{db}] SET COMPATIBILITY_LEVEL = {target_compat};\nGO\nUSE [{db}];\nGO\nSET NOCOUNT ON;\nGO\n{}\nGO\nPRINT '__ORACLE_BEGIN__';\nGO\n{}\nGO\nPRINT '__ORACLE_END__';\nGO\nUSE master;\nIF DB_ID(N'{db}') IS NOT NULL BEGIN ALTER DATABASE [{db}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [{db}]; END\nGO\n",
+                "CREATE DATABASE [{db}];\nGO\nALTER DATABASE [{db}] SET COMPATIBILITY_LEVEL = {target_compat};\nGO\nUSE [{db}];\nGO\nSET NOCOUNT ON;\nGO\n{}\nGO\nPRINT '__ORACLE_BEGIN__';\nGO\n{}\nGO\nPRINT '__ORACLE_END__';\nGO\nUSE master;\nIF DB_ID(N'{db}') IS NOT NULL BEGIN ALTER DATABASE [{db}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [{db}]; END\nGO\n",
                 sc.setup, sc.query
             );
             let sql_path = std::env::temp_dir().join(format!(
@@ -277,20 +305,17 @@ fn differential_oracle_local_and_optional_sqlserver() {
                     addr,
                     "-U",
                     "sa",
-                    "-P",
-                    pass,
                     "-C",
                     "-b",
-                    "-m",
-                    "1",
                     "-h",
                     "-1",
                     "-W",
                     "-s",
-                    "|",
+                    "\x1f",
                     "-i",
                     sql_path.to_str().unwrap(),
                 ])
+                .env("SQLCMDPASSWORD", pass)
                 .stdin(Stdio::null())
                 .output()
                 .expect("failed to invoke sqlcmd against MSSQL_ORACLE_ADDR");
@@ -309,6 +334,14 @@ fn differential_oracle_local_and_optional_sqlserver() {
                 continue;
             }
             let stdout = String::from_utf8_lossy(&res.stdout);
+            let Some((_, tail)) = stdout.split_once("__ORACLE_BEGIN__") else {
+                failures.push(format!("[MISSING-BEGIN] {}", sc.name));
+                continue;
+            };
+            if !tail.contains("__ORACLE_END__") {
+                failures.push(format!("[MISSING-END] {}", sc.name));
+                continue;
+            }
             let mut in_query = false;
             let oracle_rows: Vec<Vec<String>> = stdout
                 .lines()
@@ -333,7 +366,7 @@ fn differential_oracle_local_and_optional_sqlserver() {
                     {
                         return None;
                     }
-                    Some(l.split('|').map(|c| c.trim().to_string()).collect())
+                    Some(l.split('\x1f').map(|c| c.trim().to_string()).collect())
                 })
                 .collect();
             if actual != oracle_rows {
@@ -350,8 +383,9 @@ fn differential_oracle_local_and_optional_sqlserver() {
         println!("PASS {}", sc.name);
     }
 
+    assert!(passed + failures.len() > 0, "No scenarios matched this filter and compatibility level");
     println!(
-        "Oracle summary (SQL {ver_str}, compat {target_compat}): {passed} passed, {skipped} skipped, {} failed (total ran: {})",
+        "Oracle summary [{mode}] (SQL {ver_str}, compat {target_compat}): {passed} passed, {skipped} skipped, {} failed (total ran: {})",
         failures.len(),
         passed + failures.len()
     );
@@ -478,14 +512,15 @@ fn top_level_compile_and_syntax_error_parity() {
         },
     ];
 
-    let oracle_addr = std::env::var("MSSQL_ORACLE_ADDR").ok();
-    let oracle_pass = std::env::var("MSSQL_ORACLE_PASSWORD").ok();
+    let oracle = oracle_credentials();
+    let mode = if oracle.is_some() { "live SQL Server" } else { "local fixtures only" };
     let mut failures = Vec::new();
 
+    let target_compat = compatibility(&sql_ver);
     for (idx, c) in cases.iter().enumerate() {
         let mut sess = engine.open_session("master", "sa").unwrap();
-        let db = format!("ErrTopDb_{idx}");
-        sess.execute_batch(&format!("CREATE DATABASE {db}; GO USE {db};"))
+        let db = database_name("ErrTopDb", idx);
+        sess.execute_batch(&format!("CREATE DATABASE {db}; GO ALTER DATABASE {db} SET COMPATIBILITY_LEVEL = {target_compat}; GO USE {db};"))
             .unwrap();
         if !c.setup.is_empty() {
             sess.execute_batch(c.setup).unwrap();
@@ -515,9 +550,9 @@ fn top_level_compile_and_syntax_error_parity() {
             continue;
         }
 
-        if let (Some(addr), Some(pass)) = (&oracle_addr, &oracle_pass) {
+        if let Some((addr, pass)) = &oracle {
             let full_sql = format!(
-                "IF DB_ID(N'{db}') IS NOT NULL BEGIN ALTER DATABASE [{db}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [{db}]; END\nGO\nCREATE DATABASE [{db}];\nGO\nUSE [{db}];\nGO\n{}\nGO\n{}\nGO\nUSE master;\nIF DB_ID(N'{db}') IS NOT NULL BEGIN ALTER DATABASE [{db}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [{db}]; END\nGO\n",
+                "CREATE DATABASE [{db}];\nGO\nALTER DATABASE [{db}] SET COMPATIBILITY_LEVEL = {target_compat};\nGO\nUSE [{db}];\nGO\n{}\nGO\n{}\nGO\nUSE master;\nIF DB_ID(N'{db}') IS NOT NULL BEGIN ALTER DATABASE [{db}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [{db}]; END\nGO\n",
                 c.setup, c.bad_sql
             );
             let sql_path = std::env::temp_dir().join(format!(
@@ -526,11 +561,16 @@ fn top_level_compile_and_syntax_error_parity() {
             ));
             std::fs::write(&sql_path, &full_sql).unwrap();
             let res = Command::new("sqlcmd")
-                .args(["-S", addr, "-U", "sa", "-P", pass, "-C", "-i", sql_path.to_str().unwrap()])
+                .args(["-S", addr, "-U", "sa", "-C", "-i", sql_path.to_str().unwrap()])
+                .env("SQLCMDPASSWORD", pass)
                 .stdin(Stdio::null())
                 .output()
                 .expect("sqlcmd failed");
             let _ = std::fs::remove_file(&sql_path);
+            if !res.status.success() {
+                failures.push(format!("[{}] sqlcmd exited with {}", c.name, res.status));
+                continue;
+            }
             let combined = format!(
                 "{}\n{}",
                 String::from_utf8_lossy(&res.stdout),
@@ -576,6 +616,7 @@ fn top_level_compile_and_syntax_error_parity() {
         }
     }
 
+    println!("Error summary [{mode}] (SQL {ver_str}, compat {target_compat}): {} cases, {} failed", cases.len(), failures.len());
     assert!(
         failures.is_empty(),
         "Top-level error parity failures ({}):\n{}",

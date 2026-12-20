@@ -111,7 +111,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Start SQL Server Oracle (${{ matrix.version }})
         run: |
-          docker run -d --name sql-oracle -e ACCEPT_EULA=Y -e MSSQL_SA_PASSWORD='Oracle!Password2026' -e MSSQL_PID=Developer -p 11433:1433 ${{ matrix.image }}
+          docker run -d --name sql-oracle -e ACCEPT_EULA=Y -e MSSQL_SA_PASSWORD='Oracle!Password2026' -e MSSQL_PID=Developer ${{ matrix.image }}
           for i in $(seq 1 45); do
             if docker exec sql-oracle /opt/mssql-tools18/bin/sqlcmd -S localhost -C -U sa -P 'Oracle!Password2026' -Q "SELECT 1" >/dev/null 2>&1; then
               exit 0
@@ -121,11 +121,22 @@ jobs:
           exit 1
       - name: Run Differential Oracle (${{ matrix.version }})
         env:
-          MSSQL_ORACLE_ADDR: 127.0.0.1,11433
+          MSSQL_ORACLE_REQUIRED: '1'
+          MSSQL_ORACLE_ADDR: localhost
           MSSQL_ORACLE_PASSWORD: Oracle!Password2026
           MSSQL_ORACLE_VERSION: ${{ matrix.version }}
           MSSQL_ORACLE_COMPAT: ${{ matrix.compat }}
-        run: cargo test -p pockettsql-server --test differential_oracle -- --nocapture
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/oracle"
+          ln -s "$PWD/scripts/oracle-sqlcmd" "$RUNNER_TEMP/oracle/sqlcmd"
+          export PATH="$RUNNER_TEMP/oracle:$PATH"
+          cargo test --locked -p pockettsql-server --test differential_oracle -- --nocapture 2>&1 | tee oracle.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: oracle-${{ matrix.version }}-${{ github.run_attempt }}
+          path: oracle.log
       - name: Cleanup Oracle Container
         if: always()
         run: docker rm -f sql-oracle || true

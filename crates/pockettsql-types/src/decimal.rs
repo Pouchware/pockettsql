@@ -356,29 +356,60 @@ impl SqlDecimal {
     }
 
     pub fn checked_div(self, rhs: Self) -> Result<Self, SqlError> {
+        self.checked_div_to(rhs, 38, self.scale.clamp(6, 18))
+    }
+
+    pub fn checked_div_to(self, rhs: Self, precision: u8, scale: u8) -> Result<Self, SqlError> {
         if rhs.unscaled == 0 {
             return Err(SqlError::divide_by_zero());
         }
-        // SQL Server keeps at least scale 6 for division when possible
-        let target_scale = self.scale.clamp(6, 18);
-        let shift = target_scale as i32 + rhs.scale as i32 - self.scale as i32;
-        let scaled_num = if shift >= 0 {
-            let factor = 10_i128
-                .checked_pow(shift as u32)
-                .ok_or_else(|| SqlError::arithmetic_overflow("Decimal division overflow"))?;
-            self.unscaled
-                .checked_mul(factor)
-                .ok_or_else(|| SqlError::arithmetic_overflow("Decimal division overflow"))?
+        let overflow = || SqlError::arithmetic_overflow("Decimal division overflow");
+        if !(1..=38).contains(&precision) || scale > precision || self.scale > 38 || rhs.scale > 38 {
+            return Err(overflow());
+        }
+        let n = self.unscaled.unsigned_abs();
+        let d = rhs.unscaled.unsigned_abs();
+        let shift = i32::from(scale) + i32::from(rhs.scale) - i32::from(self.scale);
+        let mut q = n / d;
+        let mut rem = n % d;
+        // Generate only the digits we need. Scaling the entire numerator
+        // first can overflow even for two identical 38-digit operands.
+        let round_up = if shift < 0 {
+            let factor = 10_u128.pow(shift.unsigned_abs());
+            let up = q % factor >= factor / 2;
+            q /= factor;
+            up
         } else {
-            let factor = 10_i128
-                .checked_pow((-shift) as u32)
-                .ok_or_else(|| SqlError::arithmetic_overflow("Decimal division overflow"))?;
-            self.unscaled / factor
+            for _ in 0..shift {
+                let digit = if let Some(t) = rem.checked_mul(10) {
+                    rem = t % d;
+                    t / d
+                } else {
+                    // Accumulate 10 * rem modulo d without exceeding u128.
+                    let add = rem;
+                    rem = 0;
+                    let mut digit = 0;
+                    for _ in 0..10 {
+                        if rem >= d - add {
+                            rem -= d - add;
+                            digit += 1;
+                        } else {
+                            rem += add;
+                        }
+                    }
+                    digit
+                };
+                q = q.checked_mul(10).and_then(|v| v.checked_add(digit)).ok_or_else(overflow)?;
+            }
+            rem >= d - rem
         };
-        Ok(Self {
-            unscaled: scaled_num / rhs.unscaled,
-            scale: target_scale,
-        })
+        q = q.checked_add(u128::from(round_up)).ok_or_else(overflow)?;
+        if q >= 10_u128.pow(precision.into()) {
+            return Err(overflow());
+        }
+        let magnitude = q as i128;
+        let negative = (self.unscaled < 0) != (rhs.unscaled < 0);
+        Ok(Self { unscaled: if negative { -magnitude } else { magnitude }, scale })
     }
 
     pub fn checked_rem(self, rhs: Self) -> Result<Self, SqlError> {
@@ -506,6 +537,18 @@ mod tests {
             .checked_div(SqlDecimal::parse("3").unwrap())
             .unwrap();
         assert_eq!(div.to_string(), "0.333333");
+    }
+
+    #[test]
+    fn division_rounding_and_limits() {
+        let dec = |s: &str| SqlDecimal::parse(s).unwrap();
+        let max = dec(&"9".repeat(38));
+        assert_eq!(max.checked_div_to(max, 38, 6).unwrap().to_string(), "1.000000");
+        assert_eq!(dec(&"8".repeat(38)).checked_div_to(max, 38, 6).unwrap().to_string(), "0.888889");
+        assert_eq!(dec("-1.235").checked_div_to(dec("1"), 4, 2).unwrap().to_string(), "-1.24");
+        assert_eq!(dec("1").checked_div_to(dec("-8"), 3, 2).unwrap().to_string(), "-0.13");
+        assert_eq!(dec("9.995").checked_div_to(dec("1"), 3, 2).unwrap_err().number, 8115);
+        assert_eq!(max.checked_div_to(dec("0"), 38, 6).unwrap_err().number, 8134);
     }
 
     #[test]

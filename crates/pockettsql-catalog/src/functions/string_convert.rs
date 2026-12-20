@@ -735,7 +735,13 @@ pub(super) fn register_string_and_convert_udfs(
         dec_bin_op(ctx.get_raw(0), ctx.get_raw(1), |a, b| a.checked_mul(b))
     })?;
     let rt_ddiv = Arc::clone(&runtime);
-    reg_det(conn, "tsql_dec_div", 2, move |ctx| {
+    reg_det(conn, "tsql_dec_div", -1, move |ctx| {
+        // Persisted views may still use the original two-argument form.
+        let result_type = match ctx.len() {
+            2 => None,
+            4 => Some((ctx.get::<u8>(2)?, ctx.get::<u8>(3)?)),
+            _ => return Err(rusqlite::Error::InvalidParameterCount(ctx.len(), 4)),
+        };
         let v1 = ctx.get_raw(0);
         let v2 = ctx.get_raw(1);
         if matches!(v1, ValueRef::Null) || matches!(v2, ValueRef::Null) {
@@ -747,7 +753,10 @@ pub(super) fn register_string_and_convert_udfs(
         if suppress && let Ok(d2) = value_ref_to_decimal(v2) && d2.unscaled == 0 {
             return Ok(Value::Null);
         }
-        dec_bin_op(v1, v2, |a, b| a.checked_div(b))
+        dec_bin_op(v1, v2, |a, b| match result_type {
+            Some((p, s)) => a.checked_div_to(b, p, s),
+            None => a.checked_div(b),
+        })
     })?;
     let rt_dmod = Arc::clone(&runtime);
     reg_det(conn, "tsql_dec_mod", 2, move |ctx| {

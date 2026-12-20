@@ -3,7 +3,8 @@ use super::*;
 impl TableMeta {
     pub fn custom_identity(&self) -> Option<&ColumnCatalogMeta> {
         let id = self.columns.iter().find(|c| c.is_identity)?;
-        let native = id.is_primary_key
+        let native = self.object_id >= 0
+            && id.is_primary_key
             && id.identity_seed == 1
             && id.identity_increment == 1
             && id.sql_type.is_integer()

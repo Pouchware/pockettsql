@@ -1735,3 +1735,24 @@ fn select_into_identity_tracks_direct_columns_without_copying_constraints() {
         s.execute_batch(&format!("INSERT {name} VALUES{values}")).unwrap();
     }
 }
+
+#[test]
+fn select_into_identity_local_counters_survive_dml_rollback_and_reset() {
+    use SqlValue::Int as I;
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    let out = s.execute_batch("CREATE TABLE DescIds(k INT IDENTITY(20,-3), v INT);
+        INSERT DescIds(v) VALUES(1),(2);
+        SELECT * INTO #TempIds FROM DescIds;
+        BEGIN TRAN; INSERT #TempIds(v) OUTPUT inserted.k VALUES(3); ROLLBACK;
+        INSERT #TempIds(v) OUTPUT inserted.k VALUES(4);
+        DBCC CHECKIDENT ('#TempIds', RESEED, 100);
+        INSERT #TempIds(v) OUTPUT inserted.k VALUES(5);
+        TRUNCATE TABLE #TempIds;
+        INSERT #TempIds(v) OUTPUT inserted.k VALUES(6);
+        INSERT DescIds(v) OUTPUT inserted.k VALUES(7)").unwrap();
+    let rows: Vec<_> = out.into_iter().filter_map(|o| match o {
+        ExecOutput::ResultSet(r) => Some(r.rows), _ => None,
+    }).collect();
+    assert_eq!(rows, [14,11,97,20,14].map(|n| vec![vec![I(n)]]));
+}

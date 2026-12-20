@@ -725,10 +725,15 @@ impl Session {
                 pockettsql_binder::ddl::atomic_ddl(&self.conn, || {
                     self.conn.execute(&format!("DELETE FROM {}", sqlite_ident(&tm.physical_name)), [])
                         .map_err(|e| self.map_sqlite_err(e))?;
-                    self.conn.execute("DELETE FROM sqlite_sequence WHERE name = ?1", [&tm.physical_name])
-                        .map_err(|e| self.map_sqlite_err(e))?;
-                    self.conn.execute("UPDATE main.__sys_identity_state SET last_value=NULL WHERE object_id=?1",
-                        [tm.object_id]).map_err(|e| self.map_sqlite_err(e))?;
+                    if tm.custom_identity().is_some() {
+                        let state = pockettsql_catalog::schema::identity_state_table(tm.object_id);
+                        self.conn.execute(&format!("UPDATE {state} SET last_value=NULL WHERE object_id=?1"),
+                            [tm.object_id]).map_err(|e| self.map_sqlite_err(e))?;
+                    }
+                    if tm.object_id >= 0 {
+                        self.conn.execute("DELETE FROM main.sqlite_sequence WHERE name = ?1", [&tm.physical_name])
+                            .map_err(|e| self.map_sqlite_err(e))?;
+                    }
                     Ok(())
                 })?;
                 self.rowcount = 0;
@@ -2405,8 +2410,9 @@ impl Session {
                     return Err(SqlError::new(7997, 16, 1, "Table does not contain an identity column."));
                 }
                 let custom = tm.custom_identity().is_some();
+                let state = pockettsql_catalog::schema::identity_state_table(tm.object_id);
                 let cur_seq: Option<i64> = if custom {
-                    self.conn.query_row("SELECT last_value FROM main.__sys_identity_state WHERE object_id=?1",
+                    self.conn.query_row(&format!("SELECT last_value FROM {state} WHERE object_id=?1"),
                         [tm.object_id], |r| r.get(0)).map_err(|e| self.map_sqlite_err(e))?
                 } else {
                     self.conn.query_row("SELECT MAX(seq) FROM main.sqlite_sequence WHERE name=?1",
@@ -2416,7 +2422,7 @@ impl Session {
                 if let Some(new_val) = reseed {
                     if custom {
                         let changed = self.conn.execute(
-                            "UPDATE main.__sys_identity_state SET last_value=?1 WHERE object_id=?2",
+                            &format!("UPDATE {state} SET last_value=?1 WHERE object_id=?2"),
                             params![new_val, tm.object_id]).map_err(|e| self.map_sqlite_err(e))?;
                         if changed != 1 {
                             return Err(SqlError::internal("Missing custom identity counter."));

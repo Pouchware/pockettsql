@@ -90,3 +90,35 @@ The duplicate key case covers an implicit identity and a secondary unique key
 on a table without triggers. Verify multi-row failures, custom increments,
 and concurrent allocation during rollback against your SQL Server target.
 The disconnect test drops an engine session. It does not simulate a process crash.
+
+## Typed driver comparison and shift reports
+
+The SQL files under `crates/pockettsql-server/tests/corpus/workloads/`
+clip machine stops to half-open shift boundaries. The report compares each
+stop to the maximum prior end, so nested intervals do not double-count
+lost production. A shift with no units has NULL quality. The OEE column
+uses ideal seconds for good units divided by planned seconds.
+
+```bash
+cargo test --locked -p pockettsql-server --test oee_campaign
+cargo build --locked --bin pockettsql-server
+(cd tests/dotnet-compat && dotnet test DotnetCompat.csproj --filter FullyQualifiedName~TypedOracleTests)
+```
+
+The Rust campaign runs three independent seeds and checks occupancy against
+a per-second bitmap. Its failure output includes the seed, trial, pass and
+reduced interval set. This test uses local PocketTSQL only.
+
+For a live SqlClient comparison, set `MSSQL_ORACLE_TYPED_ADDR` to a disposable
+SQL Server endpoint such as `127.0.0.1,11434`, supply `MSSQL_ORACLE_PASSWORD`
+through the environment, select `MSSQL_ORACLE_VERSION` (2022 or 2025) and
+set `MSSQL_ORACLE_REQUIRED=1`. The test connects as sa, verifies the reference
+major version and creates a randomly named database on each server. It
+drops both test databases after use. The default local run asserts driver
+behavior only. The scheduled matrix requires a reference.
+
+The typed test compares ordered result events, result-set boundaries, actual
+NULLs, strings including trailing spaces, decimal limbs, column metadata,
+affected rows, rollback effects and a selected error. These checks cover
+the included workloads only. The larger sqlcmd corpus still uses display
+strings. Keep both reports when investigating regressions.

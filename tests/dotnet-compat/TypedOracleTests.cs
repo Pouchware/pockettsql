@@ -1,0 +1,148 @@
+using System.Data.Common;
+using System.Text.Json;
+using Microsoft.Data.SqlClient;
+using Xunit;
+using Xunit.Abstractions;
+
+namespace DotnetCompat;
+
+[Collection("PocketTSQL")]
+public sealed class TypedOracleTests(PocketTSQLServerFixture fx, ITestOutputHelper log)
+{
+    private static string Workload(string file) => File.ReadAllText(Path.Combine(
+        PocketTSQLServerFixture.FindRepoRoot(), "crates", "pockettsql-server", "tests",
+        "corpus", "workloads", file));
+
+    // Do not route exact SQL numerics through CLR decimal (only 28-29 digits).
+    private static object? Cell(SqlDataReader reader, int i)
+    {
+        if (reader.IsDBNull(i)) return null;
+        if (reader.GetDataTypeName(i) is "decimal" or "numeric")
+        {
+            var n = reader.GetSqlDecimal(i);
+            return new { n.IsPositive, n.Scale, n.Data };
+        }
+        return reader.GetValue(i) switch
+        {
+            float x => BitConverter.SingleToInt32Bits(x),
+            double x => BitConverter.DoubleToInt64Bits(x),
+            DateTime dt => dt.Ticks,
+            DateTimeOffset dto => new { dto.Ticks, Offset = dto.Offset.Ticks },
+            TimeSpan ts => ts.Ticks,
+            byte[] bytes => Convert.ToHexString(bytes),
+            var value => value
+        };
+    }
+
+    private static async Task<int> Execute(SqlConnection conn, string sql)
+    {
+        await using var cmd = new SqlCommand(sql, conn);
+        return await cmd.ExecuteNonQueryAsync();
+    }
+
+    // Only ordered or singleton queries enter this exact-order comparison.
+    private static async Task<List<string>> Capture(SqlConnection conn)
+    {
+        var events = new List<string>();
+        void Record(object entry) => events.Add(JsonSerializer.Serialize(entry));
+        var changed = await Execute(conn, Workload("oee_setup.sql"));
+        Record(new { changed });
+        foreach (string sql in new[] {
+            Workload("oee.sql"),
+            "SELECT CAST(NULL AS NVARCHAR(5)) AS N, N'NULL' AS T, N'x  ' AS P, 0x00FF AS B; SELECT 1 AS I UNION ALL SELECT 1",
+            "BEGIN TRAN; UPDATE ShiftPlan SET GoodUnits=0 WHERE ShiftId=1; SELECT @@TRANCOUNT AS Depth, GoodUnits FROM ShiftPlan WHERE ShiftId=1; ROLLBACK; SELECT @@TRANCOUNT AS Depth, GoodUnits FROM ShiftPlan WHERE ShiftId=1",
+            "SELECT CAST(2147483647 AS INT) + 1 AS OverflowValue",
+            "SELECT ShiftId, TotalUnits, GoodUnits FROM ShiftPlan ORDER BY ShiftId"
+        })
+        {
+            await using var cmd = new SqlCommand(sql, conn);
+            try
+            {
+                await using var reader = await cmd.ExecuteReaderAsync();
+                do
+                {
+                    if (reader.FieldCount == 0) continue;
+                    var columns = reader.GetColumnSchema().Select(c => new {
+                        c.ColumnName, c.DataTypeName, c.ColumnSize, c.NumericPrecision,
+                        c.NumericScale, c.AllowDBNull
+                    }).ToArray();
+                    Record(new { columns });
+                    while (await reader.ReadAsync())
+                    {
+                        var row = Enumerable.Range(0, reader.FieldCount).Select(i => Cell(reader,i)).ToArray();
+                        Record(new { row });
+                    }
+                    Record(new { end = true });
+                } while (await reader.NextResultAsync());
+                Record(new { reader.RecordsAffected });
+            }
+            catch (SqlException e) when (e.Number == 8115 && sql.Contains("OverflowValue"))
+            {
+                foreach (SqlError error in e.Errors)
+                    Record(new { error.Number, error.Class, error.State, error.Message });
+            }
+        }
+        return events;
+    }
+
+    private static async Task<List<string>> Run(string connection, bool reference)
+    {
+        var db = "TypedOracle_" + Guid.NewGuid().ToString("N");
+        await using var master = new SqlConnection(connection);
+        await master.OpenAsync();
+        if (reference)
+        {
+            await using var version = new SqlCommand("SELECT CAST(SERVERPROPERTY('ProductMajorVersion') AS INT)", master);
+            var expected = Environment.GetEnvironmentVariable("MSSQL_ORACLE_VERSION") switch
+            {
+                "2022" => 16, "2025" => 17, _ => throw new InvalidOperationException("Set MSSQL_ORACLE_VERSION")
+            };
+            Assert.Equal(expected, (int)(await version.ExecuteScalarAsync())!);
+        }
+        await Execute(master, $"CREATE DATABASE [{db}]");
+        try
+        {
+            var settings = new SqlConnectionStringBuilder(connection) { InitialCatalog = db, Pooling = false };
+            await using var conn = new SqlConnection(settings.ConnectionString);
+            await conn.OpenAsync();
+            return await Capture(conn);
+        }
+        finally
+        {
+            await Execute(master, $"DROP DATABASE [{db}]");
+        }
+    }
+
+    [Fact]
+    public async Task OrderedWorkloads()
+    {
+        var actual = await Run(fx.ConnectionString(encrypt:false,pooling:false), false);
+        var address = Environment.GetEnvironmentVariable("MSSQL_ORACLE_TYPED_ADDR");
+        if (string.IsNullOrEmpty(address))
+        {
+            Assert.NotEqual("1", Environment.GetEnvironmentVariable("MSSQL_ORACLE_REQUIRED"));
+            log.WriteLine("Local driver checks only. No live reference.");
+        }
+        else
+        {
+            var builder = new SqlConnectionStringBuilder {
+                DataSource = address, UserID = "sa", InitialCatalog = "master", Pooling = false,
+                Password = Environment.GetEnvironmentVariable("MSSQL_ORACLE_PASSWORD") ?? throw new InvalidOperationException("Missing oracle password"),
+                TrustServerCertificate = true
+            };
+            var expected = await Run(builder.ConnectionString,true);
+            if (!expected.SequenceEqual(actual))
+            {
+                for (var i = 0; i < Math.Max(expected.Count, actual.Count); i++)
+                    if (expected.ElementAtOrDefault(i) != actual.ElementAtOrDefault(i))
+                        log.WriteLine($"Event {i}\nSQL Server {expected.ElementAtOrDefault(i)}\nPocketTSQL {actual.ElementAtOrDefault(i)}");
+            }
+            Assert.Equal(expected, actual);
+        }
+        Assert.Contains(actual, e => e.Contains("[null,\"NULL\",\"x  \",\"00FF\"]"));
+        Assert.Contains(actual, e => e.Contains("\"Number\":8115"));
+        Assert.Contains(actual, e => e.StartsWith("{\"row\":[1,28800,4200,24600,"));
+        Assert.Contains("{\"row\":[0,351]}",actual);
+        Assert.Equal(2,actual.Count(e => e == "{\"row\":[1]}"));
+    }
+}

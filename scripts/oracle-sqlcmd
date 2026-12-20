@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Only used in the SQL Server matrix job. No host port or host sqlcmd needed.
+# Only used in the SQL Server matrix job. SqlClient uses a separate loopback port.
 set -euo pipefail
 args=()
 while (( $# )); do

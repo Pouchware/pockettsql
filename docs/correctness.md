@@ -534,3 +534,28 @@ Sampled peak server RSS was 68368 and 86288 KiB. A single matching row
 on 50k took 145 ms versus 102 ms for plain UPDATE. These include client
 startup and sampling delays and are not release benchmarks. Profile
 the full UPDATE preimage scan and per-row projection on isolated hardware.
+
+### Transition images and generated tokens
+
+Capture UPDATE preimages with a statement-scoped storage trigger and
+read completed images by physical key inside the write scope. Prepare
+the projection once per batch. SQLite RETURNING runs before AFTER
+triggers, so stamped INSERTs also need a keyed lookup before publishing
+OUTPUT, inserted or procedure results. Snapshot tables retain their
+source tokens. Declared temporary tables use a separate local counter.
+Backfill newly added columns in the DDL savepoint. Reopening a database
+upgrades the trigger definitions without invalidating client tokens.
+
+Warm Go TDS debug benchmark on Apple M3 Pro, three iterations per case.
+At 10k and 50k rows a single captured UPDATE went from 10.58 and
+48.54 ms to 0.74 and 0.97 ms respectively. Whole-table capture went
+from 102.87 and 567.08 ms to 105.84 and 557.35 ms. Baseline activity
+included concurrent tests. These measurements suggest a substantial
+point-update improvement and no clear bulk change. Repeat on release
+builds under controlled load.
+
+Open checks include counter reuse after rollback, tempdb-wide allocation
+across sessions, old databases containing duplicate zero tokens, very
+wide transition projections, and stamped SELECT INTO. The SqlClient
+oracle compares eight-byte tokens within each database, including
+unchanged rows and no-op updates. Live 2022 and 2025 runs remain pending.

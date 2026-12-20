@@ -872,7 +872,10 @@ pub(super) fn exec_parallel_scan(
     };
 
     let phys_q = sqlite_ident(&rel.table_meta.physical_name);
-    let bounds_sql = format!("SELECT MIN(_rowid_), MAX(_rowid_) FROM {phys_q}");
+    let Ok(key) = rel.table_meta.storage_rowid() else {
+        return exec_seq_scan(rel, &[], conn, vars, dyn_range);
+    };
+    let bounds_sql = format!("SELECT MIN({key}), MAX({key}) FROM {phys_q}");
     let Ok((Some(min_id), Some(max_id))) = conn.query_row(&bounds_sql, [], |r| {
         Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<i64>>(1)?))
     }) else {
@@ -880,12 +883,12 @@ pub(super) fn exec_parallel_scan(
         return exec_seq_scan(rel, &[], conn, vars, dyn_range);
     };
 
-    let span = (max_id - min_id + 1).max(0);
+    let span = i128::from(max_id) - i128::from(min_id) + 1;
     if span < 512 || workers <= 1 {
         return exec_seq_scan(rel, &[], conn, vars, dyn_range);
     }
 
-    let n_threads = workers.min((span as usize) / 256).max(1);
+    let n_threads = workers.min(usize::try_from(span / 256).unwrap_or(usize::MAX)).max(1);
     if n_threads <= 1 {
         return exec_seq_scan(rel, &[], conn, vars, dyn_range);
     }
@@ -902,19 +905,24 @@ pub(super) fn exec_parallel_scan(
         format!(" AND {}", extra_where.join(" AND "))
     };
     let sql = format!(
-        "SELECT {} FROM {phys_q} WHERE _rowid_ >= ?1 AND _rowid_ <= ?2{extra_sql}",
+        "SELECT {} FROM {phys_q} WHERE {key} >= ?1 AND {key} <= ?2{extra_sql}",
         cols_sql.join(", ")
     );
     let schema = RowSchema::from_vec(rel.row_schema());
 
-    let chunk_size = (span + n_threads as i64 - 1) / n_threads as i64;
+    // A signed rowid range can contain 2^64 entries. Compute endpoints
+    // before narrowing so a final chunk ending at i64::MAX cannot wrap.
+    let chunk_size = (span + n_threads as i128 - 1) / n_threads as i128;
     let mut ranges = Vec::with_capacity(n_threads);
     for t in 0..n_threads {
-        let lo = min_id + (t as i64) * chunk_size;
-        if lo > max_id {
+        let lo = i128::from(min_id) + (t as i128) * chunk_size;
+        if lo > i128::from(max_id) {
             break;
         }
-        let hi = (lo + chunk_size - 1).min(max_id);
+        let hi = (lo + chunk_size - 1).min(i128::from(max_id));
+        let (Ok(lo), Ok(hi)) = (i64::try_from(lo), i64::try_from(hi)) else {
+            return exec_seq_scan(rel, &[], conn, vars, dyn_range);
+        };
         ranges.push((lo, hi));
     }
 

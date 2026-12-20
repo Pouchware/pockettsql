@@ -300,7 +300,7 @@ impl Session {
                         .map(|c| FastColKind::from_sql_type(&c.sql_type))
                         .collect();
                     let parallel_agg = build_parallel_group_by_plan(
-                        exec_sel,
+                        &self.conn, exec_sel,
                         &bound.sql,
                         &bound.columns,
                         bound.params.is_empty(),
@@ -2549,6 +2549,7 @@ fn build_parallel_raw_int_scan(
 }
 
 fn build_parallel_group_by_plan(
+    conn: &rusqlite::Connection,
     sel: &SelectStmt,
     bound_sql: &str,
     bound_columns: &[ColumnMeta],
@@ -2664,6 +2665,13 @@ fn build_parallel_group_by_plan(
         return None;
     }
 
+    // The worker partition predicates and bounds use the physical rowid.
+    // A user-defined rowid can contain duplicates, NULLs or non-integers.
+    let TableFactor::Table { name, .. } = &from.factor else { return None; };
+    let meta = find_table(conn, name.schema_name().unwrap_or("dbo"), name.table_name()).ok()??;
+    if meta.storage_rowid().ok()? != "rowid" || sqlite_ident(&meta.physical_name) != table_ident {
+        return None;
+    }
     let has_group_by = !q.group_by.is_empty();
     let partial_sql = if has_group_by {
         let gb_pos = bound_sql.find(" GROUP BY ")?;
@@ -3493,7 +3501,7 @@ mod parallel_gb_tests {
             let entry = sess.parse_cached(sql).unwrap();
             let Stmt::Select(sel) = &entry.batches[0].statements[0] else { panic!() };
             let bound = bind_select(sel, &sess.conn, &sess).unwrap();
-            assert!(build_parallel_group_by_plan(sel, &bound.sql, &bound.columns, true).is_none(), "{sql}");
+            assert!(build_parallel_group_by_plan(&sess.conn, sel, &bound.sql, &bound.columns, true).is_none(), "{sql}");
         }
         use crate::engine::ParallelAggOp::Sum;
         use rusqlite::types::Value;
@@ -3523,7 +3531,7 @@ mod parallel_gb_tests {
         let bound = bind_select(sel, &sess.conn, &sess).unwrap();
         eprintln!("BOUND_SQL={}", bound.sql);
         let par = build_parallel_group_by_plan(
-            sel,
+            &sess.conn, sel,
             &bound.sql,
             &bound.columns,
             bound.params.is_empty(),
@@ -3539,7 +3547,7 @@ mod parallel_gb_tests {
                 panic!("not select");
             };
             let bound = bind_select(sel, &sess.conn, &sess).unwrap();
-            let par = build_parallel_group_by_plan(sel, &bound.sql, &bound.columns, true).unwrap();
+            let par = build_parallel_group_by_plan(&sess.conn, sel, &bound.sql, &bound.columns, true).unwrap();
             let raw = par.raw_int_scan.as_ref().unwrap();
             let db_path = sess.instance.parallel_read_db_path("master").unwrap();
             let direct = super::btree_scan::try_direct_btree_parallel_int_scan(
@@ -3671,7 +3679,7 @@ mod parallel_gb_tests {
                 panic!("not select");
             };
             let bound = bind_select(sel, &sess.conn, &sess).unwrap();
-            let par = build_parallel_group_by_plan(sel, &bound.sql, &bound.columns, true).unwrap();
+            let par = build_parallel_group_by_plan(&sess.conn, sel, &bound.sql, &bound.columns, true).unwrap();
             let raw = par.raw_int_scan.as_ref().unwrap();
             let db_path = sess.instance.parallel_read_db_path("master").unwrap();
             let direct = super::btree_scan::try_direct_btree_parallel_int_scan(

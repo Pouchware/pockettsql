@@ -43,6 +43,28 @@ public sealed partial class TypedOracleTests
                 await Execute(conn, create);
                 await Execute(conn, insert);
             }
+            foreach (var conn in installed)
+                await Execute(conn, $"CREATE VIEW Projected(a,b) AS SELECT k AS z,hidden AS z FROM {table}");
+            foreach (var (definition, code) in new[] {
+                ("Projected AS SELECT k AS z,hidden AS z", 4506),
+                ("Projected(a,a) AS SELECT k,hidden", 4506),
+                ("Projected AS SELECT k+1", 4511),
+                ("Projected(a,b) AS SELECT k", 4502)
+            })
+            {
+                var sql = $"CREATE OR ALTER VIEW {definition} FROM {table}";
+                const string check = "SELECT b FROM Projected ORDER BY a";
+                var err = await Assert.ThrowsAsync<SqlException>(() => Execute(local, sql));
+                Assert.Equal(code, err.Number);
+                var preserved = await ReadProjection(local, check);
+                Assert.Equal("10,20,30,40,50,60,70,80,90", preserved.Values);
+                if (reference != null)
+                {
+                    var expected = await Assert.ThrowsAsync<SqlException>(() => Execute(reference, sql));
+                    Assert.Equal((expected.Number, expected.Class, expected.State), (err.Number, err.Class, err.State));
+                    Assert.Equal(await ReadProjection(reference, check), preserved);
+                }
+            }
             foreach (var (source, code) in new[] {
                 ($"{table} a CROSS JOIN {table} a", 1011),
                 ($"{table}, {table} AS {table}", 1012),

@@ -3,6 +3,12 @@ use super::Scenario;
 pub fn scenarios() -> Vec<Scenario> {
     vec![
         Scenario {
+            name: "joins_group_null_keys",
+            setup: "CREATE TABLE G(v INT NULL); INSERT G VALUES(NULL),(1),(NULL),(1);",
+            query: "SELECT v, COUNT(*), COUNT(v), SUM(v), AVG(v) FROM G GROUP BY v ORDER BY v; SELECT COUNT(*) FROM G a JOIN G b ON a.v=b.v; SELECT COUNT(*) FROM G a LEFT JOIN G b ON a.v=b.v;",
+            expected_rows: vec![vec!["NULL", "2", "0", "NULL", "NULL"], vec!["1", "2", "2", "2", "1"], vec!["4"], vec!["6"]],
+        },
+        Scenario {
             name: "joins_inner_left_right_full_cross",
             setup: "CREATE TABLE JA (Id INT PRIMARY KEY, Name NVARCHAR(10)); CREATE TABLE JB (Id INT PRIMARY KEY, Val INT); INSERT INTO JA VALUES (1, N'a'), (2, N'b'); INSERT INTO JB VALUES (2, 20), (3, 30);",
             query: "SELECT COALESCE(a.Id, -1) AS AId, COALESCE(b.Id, -1) AS BId FROM JA a FULL OUTER JOIN JB b ON a.Id = b.Id ORDER BY AId, BId; SELECT a.Id, b.Id FROM JA a RIGHT JOIN JB b ON a.Id = b.Id ORDER BY b.Id; SELECT COUNT(*) FROM JA CROSS JOIN JB;",

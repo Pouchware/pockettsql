@@ -733,6 +733,15 @@ pub fn execute_create_index_on_meta(
     record_catalog: bool,
 ) -> Result<(), SqlError> {
 
+    atomic_ddl(conn, || create_index_inner(conn, meta, stmt, record_catalog))
+}
+
+fn create_index_inner(
+    conn: &Connection,
+    meta: &TableMeta,
+    stmt: &CreateIndexStmt,
+    record_catalog: bool,
+) -> Result<(), SqlError> {
     let mut cols = Vec::with_capacity(stmt.columns.len());
     let mut col_names = Vec::with_capacity(stmt.columns.len());
     for o in &stmt.columns {
@@ -746,6 +755,11 @@ pub fn execute_create_index_on_meta(
         col_names.push(name);
     }
 
+    for key in col_names.iter().chain(&stmt.included_columns) {
+        if !meta.columns.iter().any(|c| c.name.eq_ignore_ascii_case(key)) {
+            return Err(SqlError::invalid_column(key));
+        }
+    }
     let mut sqlite_cols = cols.clone();
     if !stmt.unique {
         for inc in &stmt.included_columns {
@@ -786,22 +800,24 @@ pub fn execute_create_index_on_meta(
         "CREATE {uniq}INDEX {idx_qual} ON {tbl_bare} ({}){where_sql}",
         sqlite_cols.join(", ")
     ))
-    .map_err(|e| SqlError::internal(e.to_string()))?;
-
-    if !record_catalog {
-        return Ok(());
-    }
+    .map_err(|e| {
+        if e.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation) {
+            SqlError::new(1505, 16, 1, format!("Duplicate key found while creating unique index '{}'.", stmt.name))
+        } else {
+            storage_error(e)
+        }
+    })?;
 
     let has_filter = if stmt.where_clause.is_some() { 1i32 } else { 0i32 };
     let filter_def = stmt
         .where_clause
         .as_ref()
         .map(|_| where_sql.trim_start_matches(" WHERE ").to_string());
-    if stmt.unique
-        && let Err(e) = create_null_guard(conn, meta, &stmt.name, &col_names, filter_def.as_deref(), false)
-    {
-        let _ = conn.execute_batch(&format!("DROP INDEX {idx_qual}"));
-        return Err(e);
+    if stmt.unique {
+        create_null_guard(conn, meta, &stmt.name, &col_names, filter_def.as_deref(), false)?;
+    }
+    if !record_catalog {
+        return Ok(());
     }
     let next_idx: i32 = conn
         .query_row(
@@ -809,7 +825,7 @@ pub fn execute_create_index_on_meta(
             params![meta.object_id],
             |r| r.get(0),
         )
-        .unwrap_or(2);
+        .map_err(storage_error)?;
     conn.execute(
         "INSERT INTO __sys_indexes (object_id, index_id, name, is_unique, is_primary_key, is_unique_constraint, has_filter, filter_definition, is_disabled, columns_json) VALUES (?1, ?2, ?3, ?4, 0, 0, ?5, ?6, 0, ?7)",
         params![
@@ -989,6 +1005,24 @@ pub fn execute_drop_index_on_meta(
     name: &str,
     record_catalog: bool,
 ) -> Result<(), SqlError> {
+    atomic_ddl(conn, || drop_index_inner(conn, meta, name, record_catalog))
+}
+
+fn drop_index_inner(
+    conn: &Connection,
+    meta: &TableMeta,
+    name: &str,
+    record_catalog: bool,
+) -> Result<(), SqlError> {
+    if record_catalog {
+        let protected: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM __sys_indexes WHERE object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS AND (is_primary_key = 1 OR is_unique_constraint = 1))",
+            params![meta.object_id, name], |r| r.get(0)
+        ).map_err(storage_error)?;
+        if protected {
+            return Err(SqlError::new(3723, 16, 1, format!("Index '{name}' enforces a constraint.")));
+        }
+    }
     let idx_phys = format!("{}__{}", meta.physical_name, name.to_ascii_lowercase());
     let idx_drop = match meta.physical_name.split_once('.') {
         Some((schema_alias, _)) => {
@@ -998,10 +1032,10 @@ pub fn execute_drop_index_on_meta(
     };
     conn.execute_batch(&format!("DROP INDEX IF EXISTS {idx_drop}"))
         .map_err(|e| SqlError::internal(e.to_string()))?;
+    remove_null_guard(conn, meta, name, false)?;
     if !record_catalog {
         return Ok(());
     }
-    remove_null_guard(conn, meta, name, false)?;
     conn.execute(
         "DELETE FROM __sys_index_columns WHERE object_id = ?1 AND index_id IN (SELECT index_id FROM __sys_indexes WHERE object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS)",
         params![meta.object_id, name],

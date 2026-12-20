@@ -6,7 +6,7 @@ fn qualified(meta: &TableMeta, name: &str, constraint: bool) -> String {
     let schema = meta
         .physical_name
         .split_once('.')
-        .map_or("main", |(s, _)| s);
+        .map_or(if meta.object_id < 0 { "temp" } else { "main" }, |(s, _)| s);
     let prefix = if constraint { "__uq_null" } else { "__ix_null" };
     let index = format!("{prefix}_{}_{}", meta.object_id, name.to_ascii_lowercase());
     format!("{}.{}", sqlite_ident(schema), sqlite_ident(&index))

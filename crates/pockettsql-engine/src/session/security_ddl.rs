@@ -352,10 +352,6 @@ impl Session {
             .collect();
         let phys = format!("__tmp_{}_{}", self.temp_counter, clean.to_ascii_lowercase());
         let ddl = build_temp_table_ddl(&phys, columns, constraints, &self.conn)?;
-        self.conn
-            .execute_batch(&ddl)
-            .map_err(|e| self.map_sqlite_err(e))?;
-
         let mut pk_cols: Vec<String> = Vec::new();
         for c in constraints {
             if let TableConstraint::PrimaryKey { columns: pkc, .. } = c {
@@ -415,6 +411,24 @@ impl Session {
             filegroup: "PRIMARY".into(),
             columns: cols_meta,
         };
+        pockettsql_binder::ddl::atomic_ddl(&self.conn, || {
+            self.conn.execute_batch(&ddl).map_err(|e| self.map_sqlite_err(e))?;
+            for (i, col) in columns.iter().enumerate() {
+                if col.is_unique && !col.is_primary_key {
+                    pockettsql_binder::ddl::create_null_guard(
+                        &self.conn, &meta, &format!("col_{i}"), std::slice::from_ref(&col.name), None, true,
+                    )?;
+                }
+            }
+            for (i, constraint) in constraints.iter().enumerate() {
+                if let TableConstraint::Unique { columns, .. } = constraint {
+                    pockettsql_binder::ddl::create_null_guard(
+                        &self.conn, &meta, &format!("key_{i}"), columns, None, true,
+                    )?;
+                }
+            }
+            Ok(())
+        })?;
         if key.starts_with('#') {
             self.runtime.write().temp_object_ids.insert(key.clone(), -next);
         }
@@ -1091,6 +1105,17 @@ impl Session {
     }
 
     pub(super) fn exec_alter_index(
+        &self,
+        index_name: Option<&str>,
+        table: &ObjectName,
+        action: AlterIndexAction,
+    ) -> Result<(), SqlError> {
+        pockettsql_binder::ddl::atomic_ddl(&self.conn, || {
+            self.alter_index_inner(index_name, table, action)
+        })
+    }
+
+    fn alter_index_inner(
         &self,
         index_name: Option<&str>,
         table: &ObjectName,

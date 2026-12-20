@@ -7,6 +7,22 @@ fn fits_literal(expr: &Expr, column: &ColumnCatalogMeta) -> bool {
         && matches!(expr, Expr::Int(s) if s.parse::<i64>().is_ok_and(|v| column.sql_type.accepts_integer_storage(v)))
 }
 
+// Allocate from the final source relation, after TOP and before RETURNING.
+// Generating in the AST would also consume values for discarded source rows.
+fn project_identity(
+    source: String,
+    columns: &mut Vec<String>,
+    identity: Option<(&str, &pockettsql_types::IdentityRange)>,
+) -> String {
+    let Some((name, range)) = identity else { return source; };
+    let fields = if columns.is_empty() { "" } else { "__id_sub.*, " };
+    columns.push(sqlite_ident(name));
+    format!(
+        "SELECT {fields}tsql_identity_at('{}', {}, {}, {}, ROW_NUMBER() OVER () - 1) FROM ({source}) AS __id_sub",
+        range.ty.serialize_spec().replace(char::from(39), "''"), range.base, range.increment, i32::from(range.started)
+    )
+}
+
 pub fn bind_insert(
     stmt: &InsertStmt,
     conn: &Connection,
@@ -30,7 +46,8 @@ pub fn bind_insert_with_identity(
     let enc_cols = ctx.table_crypto_map_cached(0, meta.object_id).unwrap_or_default();
 
     let mut omitted_defaults: Vec<Result<(String, String), String>> = Vec::new();
-    let target_cols: Vec<ColumnCatalogMeta> = if stmt.columns.is_empty() {
+    let generated_default = explicit_ident.is_some() && matches!(stmt.source, InsertSource::DefaultValues);
+    let target_cols: Vec<ColumnCatalogMeta> = if stmt.columns.is_empty() && !generated_default {
         cols.iter()
             .filter(|c| {
                 !c.is_identity
@@ -76,7 +93,9 @@ pub fn bind_insert_with_identity(
     let mut col_names: Vec<String> = target_cols.iter().map(|c| sqlite_ident(&c.name)).collect();
 
     let mut sql = format!("INSERT INTO {phys}");
-    match &stmt.source {
+    let empty_row = generated_default.then(|| InsertSource::Values(vec![Vec::new()]));
+    let source = empty_row.as_ref().unwrap_or(&stmt.source);
+    match source {
         InsertSource::DefaultValues => {
             sql.push_str(" DEFAULT VALUES");
         }
@@ -158,6 +177,10 @@ pub fn bind_insert_with_identity(
                         Err(raw_sql) => vals.push(raw_sql.clone()),
                     }
                 }
+                if generated_default && vals.is_empty() {
+                    // One row with no user-supplied fields. The projection drops this sentinel.
+                    vals.push("NULL".into());
+                }
                 row_sqls.push(format!("({})", vals.join(", ")));
             }
             if let Some(top) = &stmt.top {
@@ -172,11 +195,13 @@ pub fn bind_insert_with_identity(
                 } else {
                     format!("tsql_top_limit({raw_limit})")
                 };
-                sql = format!(
-                    "INSERT INTO {phys} ({}) SELECT * FROM (VALUES {}) LIMIT {limit_sql}",
-                    col_names.join(", "),
-                    row_sqls.join(", ")
-                );
+                let limited = format!("SELECT * FROM (VALUES {}) LIMIT {limit_sql}", row_sqls.join(", "));
+                let projected = project_identity(limited, &mut col_names, explicit_ident);
+                sql.push_str(&format!(" ({}) {projected}", col_names.join(", ")));
+            } else if explicit_ident.is_some() {
+                let values = format!("VALUES {}", row_sqls.join(", "));
+                let projected = project_identity(values, &mut col_names, explicit_ident);
+                sql.push_str(&format!(" ({}) {projected}", col_names.join(", ")));
             } else {
                 sql.push_str(&format!(" ({}) VALUES {}", col_names.join(", "), row_sqls.join(", ")));
             }
@@ -230,14 +255,6 @@ pub fn bind_insert_with_identity(
                 }
             }
 
-            let has_ident = explicit_ident
-                .map(|(id_name, _)| {
-                    !col_names
-                        .iter()
-                        .any(|cn| cn.trim_matches('"').eq_ignore_ascii_case(id_name))
-                })
-                .unwrap_or(false);
-
             proj.extend(def_exprs);
             let mut inner_sel = format!(
                 "SELECT {} FROM (WITH __pql_insert({}) AS ({}) SELECT * FROM __pql_insert)",
@@ -256,13 +273,7 @@ pub fn bind_insert_with_identity(
                 };
                 inner_sel = format!("SELECT * FROM ({inner_sel}) LIMIT {limit_sql}");
             }
-            if has_ident && let Some((id_name, range)) = explicit_ident {
-                col_names.push(sqlite_ident(id_name));
-                inner_sel = format!(
-                    "SELECT __id_sub.*, tsql_identity_at('{}', {}, {}, {}, ROW_NUMBER() OVER () - 1) FROM ({inner_sel}) AS __id_sub",
-                    range.ty.serialize_spec().replace(char::from(39), "''"), range.base, range.increment, i32::from(range.started)
-                );
-            }
+            let inner_sel = project_identity(inner_sel, &mut col_names, explicit_ident);
             sql.push_str(&format!(" ({}) {inner_sel}", col_names.join(", ")));
         }
         InsertSource::Exec(_) => {

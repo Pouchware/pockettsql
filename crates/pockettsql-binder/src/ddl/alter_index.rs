@@ -1134,13 +1134,6 @@ fn drop_index_inner(
     Ok(())
 }
 
-fn split_top_level_csv(body: &str) -> Vec<String> {
-    pockettsql_types::split_top_level_csv(body)
-        .into_iter()
-        .map(str::to_string)
-        .collect()
-}
-
 fn ensure_column_independent(conn: &Connection, object_id: i64, cname: &str) -> Result<(), SqlError> {
     let dependent: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM __sys_columns c
@@ -1275,7 +1268,9 @@ impl ColumnRewrite<'_> {
             .map_err(|_| SqlError::new(8152, 16, 30, "String or binary data would be truncated."))?;
         Ok(SqlValue::String(assigned.into_owned()))
     }
+}
 
+impl pockettsql_catalog::schema::TableCopy for ColumnRewrite<'_> {
     fn copy_rows(&self, conn: &Connection, original: &str, staging: &str, columns: &[String], projection: &str) -> Result<(), SqlError> {
         let pos = columns.iter().position(|c| c.eq_ignore_ascii_case(self.name))
             .ok_or_else(|| SqlError::internal("Cannot convert a generated column."))?;
@@ -1317,22 +1312,7 @@ fn rebuild_sqlite_table(
     rewrite: Option<ColumnRewrite<'_>>,
     keep_clause: impl Fn(&str) -> bool,
 ) -> Result<bool, SqlError> {
-    let (db_prefix, bare_phys) = match phys.split_once('.') {
-        Some((s, b)) => (s, b),
-        None => ("main", phys),
-    };
-    let db_master = format!("{}.sqlite_master", sqlite_ident(db_prefix));
-    let create_sql: String = conn.query_row(
-        &format!("SELECT sql FROM {db_master} WHERE type = 'table' AND name = ?1 COLLATE NOCASE"),
-        [bare_phys], |r| r.get(0)
-    ).map_err(storage_error)?;
-    let open_p = create_sql.find('(').ok_or_else(|| SqlError::internal("Missing table definition."))?;
-    let close_p = create_sql.rfind(')').filter(|n| *n > open_p)
-        .ok_or_else(|| SqlError::internal("Malformed table definition."))?;
-    if !create_sql[close_p + 1..].trim().is_empty() {
-        return Err(SqlError::internal("Cannot safely rebuild a table with storage options."));
-    }
-    let clauses = split_top_level_csv(&create_sql[open_p + 1..close_p]);
+    let clauses = pockettsql_catalog::schema::table_clauses(conn, phys)?;
     let mut kept: Vec<String> = clauses
         .iter()
         .filter(|c| keep_clause(c))
@@ -1374,66 +1354,10 @@ fn rebuild_sqlite_table(
         return Err(SqlError::internal("Ambiguous physical constraint name."));
     }
 
-    // SQLite DROP TABLE can fire cascading deletes even with deferred FKs.
-    // Do not rebuild a referenced table until that operation is safe.
-    let referenced: bool = conn.query_row(
-        &format!("SELECT EXISTS(SELECT 1 FROM {db_master} t JOIN pragma_foreign_key_list(t.name, ?1) fk
-                  WHERE t.type = 'table' AND fk.\"table\" = ?2 COLLATE NOCASE)"),
-        params![db_prefix, bare_phys], |r| r.get(0)
-    ).map_err(storage_error)?;
-    if referenced || db_prefix != "main" {
-        return Err(SqlError::internal("Cannot safely rebuild a referenced or attached table."));
-    }
-    let mut objects = conn.prepare(&format!(
-        "SELECT sql FROM {db_master} WHERE type IN ('index','trigger') AND tbl_name = ?1 COLLATE NOCASE AND sql IS NOT NULL ORDER BY rowid"
-    )).map_err(storage_error)?;
-    let definitions = objects.query_map([bare_phys], |r| r.get::<_, String>(0))
-        .map_err(storage_error)?.collect::<Result<Vec<_>, _>>().map_err(storage_error)?;
-    // table_xinfo column five is PK ordinal. Only the hidden flag excludes
-    // generated columns from the INSERT projection.
-    let mut info = conn.prepare("SELECT name FROM pragma_table_xinfo(?1, ?2) WHERE hidden = 0 ORDER BY cid")
-        .map_err(storage_error)?;
-    let mut columns = info.query_map(params![bare_phys,db_prefix], |r| r.get::<_,String>(0))
-        .map_err(storage_error)?.collect::<Result<Vec<_>, _>>().map_err(storage_error)?;
-    if columns.is_empty() {
-        return Err(SqlError::internal("No writable columns for table rebuild."));
-    }
-    // Keep hidden row identifiers stable across gaps left by DELETE. For an
-    // INTEGER PRIMARY KEY both bindings carry the identical row identifier.
-    let rowid = ["_rowid_", "rowid", "oid"].into_iter()
-        .find(|alias| !columns.iter().any(|c| c.eq_ignore_ascii_case(alias)))
-        .ok_or_else(|| SqlError::internal("No unshadowed row identifier for table rebuild."))?;
-    columns.push(rowid.to_owned());
-    let projection = columns.iter().map(|c| sqlite_ident(c)).collect::<Vec<_>>().join(", ");
-    let high_water: Option<i64> = conn.query_row(
-        "SELECT MAX(seq) FROM main.sqlite_sequence WHERE name=?1", [bare_phys], |r| r.get(0)
-    ).map_err(storage_error)?;
-    let nonce: String = conn.query_row("SELECT hex(randomblob(16))", [], |r| r.get(0)).map_err(storage_error)?;
-    let staging = format!("main.{}", sqlite_ident(&format!("__pql_rebuild_{nonce}")));
-    let original = format!("main.{}", sqlite_ident(bare_phys));
-    let legacy: bool = conn.query_row("PRAGMA legacy_alter_table", [], |r| r.get(0)).map_err(storage_error)?;
-    conn.execute_batch("PRAGMA legacy_alter_table = ON").map_err(storage_error)?;
-    let result = (|| {
-        conn.execute_batch(&format!("CREATE TABLE {staging} ({})", kept.join(", "))).map_err(storage_error)?;
-        if let Some(edit) = &rewrite {
-            edit.copy_rows(conn, &original, &staging, &columns, &projection)?;
-        } else {
-            conn.execute_batch(&format!("INSERT INTO {staging} ({projection}) SELECT {projection} FROM {original}"))
-                .map_err(storage_error)?;
-        }
-        conn.execute_batch(&format!("DROP TABLE {original}; ALTER TABLE {staging} RENAME TO {};", sqlite_ident(bare_phys)))
-            .map_err(storage_error)?;
-        if let Some(seq) = high_water {
-            conn.execute("UPDATE main.sqlite_sequence SET seq=max(seq,?1) WHERE name=?2",
-                params![seq,bare_phys]).map_err(storage_error)?;
-        }
-        for sql in definitions {
-            conn.execute_batch(&sql).map_err(storage_error)?;
-        }
-        Ok(true)
-    })();
-    conn.pragma_update(None, "legacy_alter_table", legacy).map_err(storage_error)?;
-    result
+    pockettsql_catalog::schema::rebuild_table(
+        conn, phys, &kept, rewrite.as_ref().map(|edit| edit as &dyn pockettsql_catalog::schema::TableCopy),
+    )?;
+    Ok(true)
 }
 
 /// Validate existing non-null column values before changing a column's type in `ALTER TABLE ... ALTER COLUMN`.

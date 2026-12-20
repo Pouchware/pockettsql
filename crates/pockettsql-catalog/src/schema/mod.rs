@@ -4,6 +4,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 
 mod crud;
+mod rebuild;
+pub use rebuild::{TableCopy, rebuild_table, table_clauses};
 mod identity;
 mod rowversion;
 pub use rowversion::{advance_rowversion, install_rowversion, remove_rowversion};

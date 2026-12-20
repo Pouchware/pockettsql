@@ -65,10 +65,10 @@ export function seo(page) {
     {
       "@type": "Organization",
       "@id": org,
-      name: "PocketTSQL",
+      name: "Pouchware",
       url: origin + "/",
       logo: origin + "/assets/icon.svg",
-      sameAs: ["https://github.com/PocketTSQL"],
+      sameAs: ["https://github.com/Pouchware"],
     },
     {
       "@type": "WebSite",

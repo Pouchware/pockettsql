@@ -13,7 +13,7 @@ import { marked } from "marked";
 import hljs from "highlight.js";
 import octicons from "@primer/octicons";
 const text = (f) => read(f, "utf8");
-const repo = "https://github.com/PocketTSQL/pockettsql";
+const repo = "https://github.com/Pouchware/pockettsql";
 const icon = (name) =>
   name === "github"
     ? octicons["mark-github"].toSVG()

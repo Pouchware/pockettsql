@@ -11,12 +11,12 @@
 
 ## Quick start
 
-Install [stable Rust](https://rustup.rs/) and [Microsoft’s Go version of `sqlcmd`](https://github.com/microsoft/go-sqlcmd#installation). The examples use a POSIX shell. To use Docker instead of Rust, clone the repository below, then follow the [Docker instructions](https://github.com/PocketTSQL/pockettsql#choose-how-to-run) before running the query.
+Install [stable Rust](https://rustup.rs/) and [Microsoft’s Go version of `sqlcmd`](https://github.com/microsoft/go-sqlcmd#installation). The examples use a POSIX shell. To use Docker instead of Rust, clone the repository below, then follow the [Docker instructions](https://github.com/Pouchware/pockettsql#choose-how-to-run) before running the query.
 
 ### 1. Start a temporary database
 
 ```console
-git clone https://github.com/PocketTSQL/pockettsql.git
+git clone https://github.com/Pouchware/pockettsql.git
 cd pockettsql
 MSSQL_SA_PASSWORD='LocalDemo42!' cargo run --locked -p pockettsql-server -- \
   --memory --host 127.0.0.1 --port 14333
@@ -130,7 +130,7 @@ For a direct connection to a running SQL Server instance, see `cargo run -p pock
 
 ## Development
 
-Found a difference in query results? [Report a compatibility issue](https://github.com/PocketTSQL/pockettsql/issues/new?template=compatibility.yml) with a minimal batch. For a code change, start with [Contributing](CONTRIBUTING.md). Please [report security issues privately](SECURITY.md).
+Found a difference in query results? [Report a compatibility issue](https://github.com/Pouchware/pockettsql/issues/new?template=compatibility.yml) with a minimal batch. For a code change, start with [Contributing](CONTRIBUTING.md). Please [report security issues privately](SECURITY.md).
 
 - [Architecture](ARCHITECTURE.md) covers the path from a TDS request to SQLite storage.
 - [Testing](docs/testing.md) lists the Rust, driver, SQL Server, and Babelfish test commands.

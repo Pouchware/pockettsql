@@ -3,7 +3,7 @@ description: Report a crash, installation problem or unexpected behavior.
 body:
   - type: markdown
     attributes:
-      value: "Remove secrets and customer data. Report security issues [privately](https://github.com/PocketTSQL/pockettsql/blob/main/SECURITY.md)."
+      value: "Remove secrets and customer data. Report security issues [privately](https://github.com/Pouchware/pockettsql/blob/main/SECURITY.md)."
   - type: input
     id: environment
     attributes:

@@ -1010,37 +1010,28 @@ fn lower_with_origin(
                 BinaryOp::Ge => ">=",
                 _ => "=",
             };
-            let rhs_col = sub
-                .columns
-                .first()
-                .map(|c| sqlite_ident(&c.name))
-                .unwrap_or_else(|| "1".to_string());
-            let cmp = if lhs.sql_type.is_decimal() {
-                format!("(tsql_dec_cmp(({}), __q.{rhs_col}) {sym} 0)", lhs.sql)
-            } else if lhs.sql_type.is_string() {
-                format!(
-                    "(({}) {sym} __q.{rhs_col} COLLATE SQL_Latin1_General_CP1_CI_AS)",
-                    lhs.sql
-                )
-            } else {
-                format!("(({}) {sym} __q.{rhs_col})", lhs.sql)
+            let [column] = sub.columns.as_slice() else {
+                return Err(SqlError::new(116, 16, 1, "Only one expression can be specified in the select list when the subquery is not introduced with EXISTS."));
             };
-            let sql = match quantifier {
-                Quantifier::All => format!(
-                    "(CASE \
-                        WHEN EXISTS (SELECT 1 FROM ({}) AS __q WHERE NOT {cmp}) THEN 0 \
-                        WHEN EXISTS (SELECT 1 FROM ({}) AS __q WHERE {cmp} IS NULL) THEN NULL \
-                        ELSE 1 END)",
-                    sub.sql, sub.sql
-                ),
-                Quantifier::Any => format!(
-                    "(CASE \
-                        WHEN EXISTS (SELECT 1 FROM ({}) AS __q WHERE {cmp}) THEN 1 \
-                        WHEN EXISTS (SELECT 1 FROM ({}) AS __q WHERE {cmp} IS NULL) THEN NULL \
-                        ELSE 0 END)",
-                    sub.sql, sub.sql
-                ),
+            let rhs = BoundExpr {
+                sql: "__quantified.__item".into(),
+                sql_type: column.sql_type.clone(),
+                nullable: column.nullable,
             };
+            let mut keys = [lhs, rhs];
+            comparison_keys(&mut keys, infer_expr_collation(left, ctx));
+            let [a, b] = keys;
+            let (lhs, rhs) = (a.into_order_sql(), b.into_order_sql());
+            // FALSE < UNKNOWN < TRUE. Reduce once, retaining empty-set identities
+            // without repeating correlated subqueries or volatile expressions.
+            let (aggregate, empty) = match quantifier {
+                Quantifier::All => ("MIN", 2),
+                Quantifier::Any => ("MAX", 0),
+            };
+            let sql = format!(
+                "(WITH __quantified(__item) AS ({}) SELECT CASE COALESCE({aggregate}(COALESCE(2 * (({lhs}) {sym} ({rhs})), 1)), {empty}) WHEN 0 THEN 0 WHEN 2 THEN 1 ELSE NULL END FROM __quantified)",
+                sub.sql
+            );
             Ok(BoundExpr {
                 sql,
                 sql_type: SqlType::Bit,

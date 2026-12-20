@@ -13,11 +13,11 @@ pub(super) struct JoinEdge {
 
 pub(super) fn eval_const_usize(expr: &Expr, vars: &dyn SessionVarsView) -> Option<usize> {
     match expr {
-        Expr::Int(s) => s.parse::<usize>().ok(),
+        Expr::Int(s) => usize::try_from(s.parse::<i64>().ok()?).ok(),
         Expr::Var(v) => match vars.get_var(v)?.1 {
-            SqlValue::Int(i) if i >= 0 => Some(i as usize),
-            SqlValue::BigInt(i) if i >= 0 => Some(i as usize),
-            SqlValue::SmallInt(i) if i >= 0 => Some(i as usize),
+            SqlValue::Int(i) => usize::try_from(i).ok(),
+            SqlValue::BigInt(i) => usize::try_from(i).ok(),
+            SqlValue::SmallInt(i) => usize::try_from(i).ok(),
             SqlValue::TinyInt(i) => Some(i as usize),
             _ => None,
         },

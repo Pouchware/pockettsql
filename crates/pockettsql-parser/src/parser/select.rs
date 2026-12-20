@@ -73,28 +73,7 @@ impl<'a> Parser<'a> {
                 } else {
                     Vec::new()
                 };
-                let (offset, fetch) = if self.eat_kw("OFFSET") {
-                    let off = self.parse_expr()?;
-                    if !self.eat_kw("ROW") {
-                        self.expect_kw("ROWS")?;
-                    }
-                    let fet = if self.eat_kw("FETCH") {
-                        if !self.eat_kw("NEXT") {
-                            self.expect_kw("FIRST")?;
-                        }
-                        let f = self.parse_expr()?;
-                        if !self.eat_kw("ROW") {
-                            self.expect_kw("ROWS")?;
-                        }
-                        self.expect_kw("ONLY")?;
-                        Some(f)
-                    } else {
-                        None
-                    };
-                    (Some(off), fet)
-                } else {
-                    (None, None)
-                };
+                let (offset, fetch) = self.parse_pagination(!order_by.is_empty(), top.is_some())?;
                 if self.check_kw("UNION") || self.check_kw("INTERSECT") || self.check_kw("EXCEPT") {
                     return Err(SqlError::new(
                         10734,
@@ -163,28 +142,8 @@ impl<'a> Parser<'a> {
             Vec::new()
         };
 
-        let (offset, fetch) = if self.eat_kw("OFFSET") {
-            let off = self.parse_expr()?;
-            if !self.eat_kw("ROW") {
-                self.expect_kw("ROWS")?;
-            }
-            let fet = if self.eat_kw("FETCH") {
-                if !self.eat_kw("NEXT") {
-                    self.expect_kw("FIRST")?;
-                }
-                let f = self.parse_expr()?;
-                if !self.eat_kw("ROW") {
-                    self.expect_kw("ROWS")?;
-                }
-                self.expect_kw("ONLY")?;
-                Some(f)
-            } else {
-                None
-            };
-            (Some(off), fet)
-        } else {
-            (None, None)
-        };
+        let has_top = matches!(&body, SetExpr::Query(q) if q.top.is_some());
+        let (offset, fetch) = self.parse_pagination(!order_by.is_empty(), has_top)?;
 
         let mut for_json = None;
         let mut for_xml = None;
@@ -505,6 +464,34 @@ impl<'a> Parser<'a> {
             return Ok(SetExpr::Parenthesized(Box::new(inner)));
         }
         Ok(SetExpr::Query(self.parse_query_spec()?))
+    }
+
+    fn parse_pagination(&mut self, ordered: bool, has_top: bool) -> Result<(Option<Expr>, Option<Expr>), SqlError> {
+        if !self.eat_kw("OFFSET") {
+            return Ok((None, None));
+        }
+        if !ordered {
+            return Err(self.syntax_err("Incorrect syntax near 'OFFSET'."));
+        }
+        if has_top {
+            return Err(SqlError::new(10741, 15, 1, "A TOP can not be used in the same query or sub-query as a OFFSET."));
+        }
+        let offset = self.parse_expr()?;
+        if !self.eat_kw("ROW") {
+            self.expect_kw("ROWS")?;
+        }
+        if !self.eat_kw("FETCH") {
+            return Ok((Some(offset), None));
+        }
+        if !self.eat_kw("NEXT") {
+            self.expect_kw("FIRST")?;
+        }
+        let count = self.parse_expr()?;
+        if !self.eat_kw("ROW") {
+            self.expect_kw("ROWS")?;
+        }
+        self.expect_kw("ONLY")?;
+        Ok((Some(offset), Some(count)))
     }
 
     pub(super) fn parse_top_clause(&mut self) -> Result<Option<TopClause>, SqlError> {

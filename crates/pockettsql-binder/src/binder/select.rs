@@ -303,19 +303,20 @@ fn lower_select(
     sql.push_str(&order_clause);
 
     if let Some(off) = &stmt.offset {
-        let bo = lower_expr(off, ctx, &scope_for_order)?;
-        if let Some(fet) = &stmt.fetch {
-            let bf = lower_expr(fet, ctx, &scope_for_order)?;
+        let offset = lower_expr(off, ctx, &[])?.sql;
+        let limit = if let Some(fet) = &stmt.fetch {
+            let fetch = lower_expr(fet, ctx, &[])?.sql;
             if rc > 0 {
-                sql.push_str(&format!(" LIMIT MIN({}, {rc}) OFFSET {}", bf.sql, bo.sql));
+                format!("MIN(tsql_fetch({fetch}), {rc})")
             } else {
-                sql.push_str(&format!(" LIMIT {} OFFSET {}", bf.sql, bo.sql));
+                format!("tsql_fetch({fetch})")
             }
         } else if rc > 0 {
-            sql.push_str(&format!(" LIMIT {rc} OFFSET {}", bo.sql));
+            rc.to_string()
         } else {
-            sql.push_str(&format!(" LIMIT -1 OFFSET {}", bo.sql));
-        }
+            "-1".to_string()
+        };
+        sql.push_str(&format!(" LIMIT {limit} OFFSET tsql_offset({offset})"));
     } else if let Some((top_sql, _, _)) = top_spec_opt {
         if rc > 0 {
             sql.push_str(&format!(" LIMIT MIN(CAST(({top_sql}) AS INTEGER), {rc})"));

@@ -175,3 +175,40 @@ fn substring_boundaries() {
     }
     check(cases);
 }
+
+#[test]
+fn aggregate_types_survive_empty_inputs() {
+    use pockettsql_types::{SqlType, SqlValue};
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut session = engine.open_session("master", "sa").unwrap();
+    let outputs = session.execute_batch(
+        "CREATE TABLE EmptyAgg(t TINYINT, s SMALLINT, b BIGINT, d DECIMAL(12,2), h DECIMAL(18,9));
+         SELECT SUM(t), AVG(s), AVG(b), SUM(d), AVG(d), AVG(h) FROM EmptyAgg",
+    ).unwrap();
+    let rs = outputs
+        .iter()
+        .find_map(|o| match o {
+            ExecOutput::ResultSet(rs) => Some(rs),
+            _ => None,
+        })
+        .unwrap();
+    let decimal = |scale| SqlType::Decimal {
+        precision: 38,
+        scale,
+    };
+    assert_eq!(
+        rs.columns
+            .iter()
+            .map(|c| c.sql_type.clone())
+            .collect::<Vec<_>>(),
+        [
+            SqlType::Int,
+            SqlType::Int,
+            SqlType::BigInt,
+            decimal(2),
+            decimal(6),
+            decimal(9)
+        ]
+    );
+    assert_eq!(rs.rows, vec![vec![SqlValue::Null; 6]]);
+}

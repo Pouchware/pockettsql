@@ -163,6 +163,26 @@ impl SqlType {
         )
     }
 
+    /// Common type for two temporal values, or a temporal value and
+    /// character input. Scale is part of the type, independent of order.
+    pub fn common_temporal(&self, other: &Self) -> Option<Self> {
+        use SqlType::*;
+        if self.is_string() && other.is_datetime() { return Some(other.clone()); }
+        if self.is_datetime() && other.is_string() { return Some(self.clone()); }
+        if !self.is_datetime() || !other.is_datetime() { return None; }
+        Some(match (self, other) {
+            (DateTimeOffset(a), DateTimeOffset(b)) => DateTimeOffset(*a.max(b)),
+            (DateTimeOffset(s), _) | (_, DateTimeOffset(s)) => DateTimeOffset(*s),
+            (DateTime2(a), DateTime2(b)) => DateTime2(*a.max(b)),
+            (DateTime2(s), _) | (_, DateTime2(s)) => DateTime2(*s),
+            (DateTime, _) | (_, DateTime) => DateTime,
+            (SmallDateTime, _) | (_, SmallDateTime) => SmallDateTime,
+            (Date, Date) => Date,
+            (Time(a), Time(b)) => Time(*a.max(b)),
+            _ => return None,
+        })
+    }
+
     pub fn is_datetime(&self) -> bool {
         matches!(
             self,

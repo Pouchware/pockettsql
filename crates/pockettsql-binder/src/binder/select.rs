@@ -486,9 +486,12 @@ fn lower_set_operand(expr: &SetExpr, ctx: &mut BindContext<'_>) -> Result<LowerS
 // The outer projection restores the first operand's public column names.
 fn normalize_set_operand(sql: String, source: &[ColumnMeta], output: &[ColumnMeta]) -> String {
     let needs_conversion = source.iter().zip(output).any(|(src, dst)| {
-        src.sql_type != dst.sql_type && dst.sql_type.is_numeric()
-            && (src.sql_type.is_string() || src.sql_type.is_numeric())
-            && !(src.sql_type.is_integer() && dst.sql_type.is_integer())
+        src.sql_type != dst.sql_type && (
+            dst.sql_type.common_temporal(&src.sql_type).is_some()
+            || (dst.sql_type.is_numeric()
+                && (src.sql_type.is_string() || src.sql_type.is_numeric())
+                && !(src.sql_type.is_integer() && dst.sql_type.is_integer()))
+        )
     });
     if !needs_conversion {
         return sql;

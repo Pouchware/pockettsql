@@ -149,38 +149,42 @@ fn contains_utf16(payload: &[u8], needle: &str) -> bool {
     payload.windows(enc.len()).any(|w| w == enc.as_slice())
 }
 
-fn parse_single_int_rows(payload: &[u8]) -> Vec<i32> {
-    let mut is_intn = false;
-    if let Some(mpos) = payload.iter().position(|&b| b == 0x81) {
-        is_intn = payload.get(mpos + 9) == Some(&0x26) || payload.get(mpos + 11) == Some(&0x26);
-    }
+fn parse_single_int_rows(payload: &[u8], column_encryption: bool) -> Vec<i32> {
     let mut vals = Vec::new();
-    let mut i = payload.iter().position(|&b| b == 0x81).unwrap_or(0);
+    let mut i = 0;
     while i < payload.len() {
-        if payload[i] == 0xD1 {
-            if is_intn {
-                if i + 5 < payload.len() && payload[i + 1] == 4 {
-                    vals.push(i32::from_le_bytes([
-                        payload[i + 2],
-                        payload[i + 3],
-                        payload[i + 4],
-                        payload[i + 5],
-                    ]));
-                    i += 6;
-                    continue;
+        match payload[i] {
+            0xfd..=0xff => i += 13, // DONE, DONEPROC, DONEINPROC
+            0x81 => {
+                assert_eq!(&payload[i+1..i+3], &[1, 0]);
+                i += 3; // token, count
+                if column_encryption {
+                    assert_eq!(&payload[i..i+2], &[0, 0]);
+                    i += 2; // empty CEK table when negotiated
                 }
-            } else if i + 4 < payload.len() {
-                vals.push(i32::from_le_bytes([
-                    payload[i + 1],
-                    payload[i + 2],
-                    payload[i + 3],
-                    payload[i + 4],
-                ]));
-                i += 5;
-                continue;
+                i += 6; // user type, flags
+                let intn = payload[i] == 0x26;
+                if intn {
+                    assert_eq!(payload[i+1], 4);
+                    i += 2;
+                } else {
+                    assert_eq!(payload[i], 0x38);
+                    i += 1;
+                }
+                i += 1 + 2 * usize::from(payload[i]);
+                while payload.get(i) == Some(&0xd1) {
+                    i += 1;
+                    if intn {
+                        assert_eq!(payload[i], 4);
+                        i += 1;
+                    }
+                    vals.push(i32::from_le_bytes(payload[i..i+4].try_into().unwrap()));
+                    i += 4;
+                }
             }
+            0xab | 0xe3 => i += 3 + usize::from(u16::from_le_bytes([payload[i+1], payload[i+2]])),
+            token => panic!("unexpected TDS token {token:#x} at {i}"),
         }
-        i += 1;
     }
     vals
 }
@@ -246,7 +250,7 @@ async fn tde_aes256_gcm_backup_and_restore_e2e() {
         "SELECT encryption_state FROM sys.dm_database_encryption_keys WHERE database_name = N'AppSec';",
     )
     .await;
-    assert_eq!(parse_single_int_rows(&dm_resp), vec![3]);
+    assert_eq!(parse_single_int_rows(&dm_resp, false), vec![3]);
     let dek_bytes = std::fs::read(&enc_bak).unwrap();
     assert!(dek_bytes.starts_with(b"MSQLTDE1"), "expected AES-256-GCM MSQLTDE1 header");
     drop(sa);
@@ -310,7 +314,7 @@ async fn tde_aes256_gcm_backup_and_restore_e2e() {
     )
     .await;
     assert!(extract_errors(&ok_restore).is_empty(), "{:?}", extract_errors(&ok_restore));
-    assert_eq!(parse_single_int_rows(&ok_restore), vec![7777]);
+    assert_eq!(parse_single_int_rows(&ok_restore, false), vec![7777]);
 
     drop(sc);
     let _ = stx_c.send(true);
@@ -402,7 +406,7 @@ async fn always_encrypted_and_entra_fedauth_jwt_e2e() {
     )
     .await;
     assert!(extract_errors(&ae_ddl).is_empty(), "Always Encrypted error: {:?}", extract_errors(&ae_ddl));
-    assert_eq!(parse_single_int_rows(&ae_ddl), vec![1, 1, 1]);
+    assert_eq!(parse_single_int_rows(&ae_ddl, true), vec![1, 1, 1]);
     drop(s_jwt);
 
     // 3. Expired, wrong-audience, and tampered-signature JWTs are rejected with Msg 18456.
@@ -503,7 +507,7 @@ async fn tde_live_aes256_vfs_ciphertext_on_disk_and_restart() {
     );
     let resp = exec_sql(&mut c1, &setup).await;
     assert!(extract_errors(&resp).is_empty(), "setup err: {:?}", extract_errors(&resp));
-    assert_eq!(parse_single_int_rows(&resp), vec![2]);
+    assert_eq!(parse_single_int_rows(&resp, false), vec![2]);
     drop(c1);
     let _ = stx1.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(3), h1).await;

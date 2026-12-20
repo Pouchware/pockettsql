@@ -236,3 +236,21 @@ fn rejected_assignments_leave_no_partial_rows() {
         assert!(out.iter().any(|o|matches!(o,ExecOutput::ResultSet(r) if r.rows==vec![vec![SqlValue::TinyInt(7),SqlValue::BigInt(8),SqlValue::Int(0)]])), "{stmt} {out:?}");
     }
 }
+
+#[test]
+fn unicode_column_capacity_counts_utf16_units() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch(
+        "CREATE TABLE Widths(v NVARCHAR(2), f NCHAR(3)); INSERT Widths VALUES(N'😀',N'😀')",
+    )
+    .unwrap();
+    assert_eq!(
+        s.execute_batch("INSERT Widths VALUES(N'😀a', NULL)")
+            .unwrap_err()
+            .number,
+        2628
+    );
+    let out = s.execute_batch("SELECT v,f FROM Widths").unwrap();
+    assert!(out.iter().any(|o|matches!(o,ExecOutput::ResultSet(r) if r.rows==vec![vec![SqlValue::String("😀".into()),SqlValue::String("😀 ".into())]])), "{out:?}");
+}

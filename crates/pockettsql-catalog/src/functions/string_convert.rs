@@ -784,20 +784,28 @@ pub(super) fn register_string_and_convert_udfs(
         Ok(Value::Integer(a % b))
     })?;
 
-    reg_det(conn, "tsql_check_str_len", 6, |ctx| {
+    reg_det(conn, "tsql_check_str_len", 8, |ctx| {
         let raw = ctx.get_raw(0);
         if matches!(raw, ValueRef::Null) {
             return Ok(Value::Null);
         }
         let s = value_ref_to_string(raw);
-        let max_len = ctx.get::<i64>(1).unwrap_or(0).max(0) as usize;
-        if s.chars().count() > max_len {
+        let limit = ctx.get::<u16>(1)?;
+        let unicode = ctx.get::<bool>(6)?;
+        let fixed = ctx.get::<bool>(7)?;
+        let max_len = usize::from(limit);
+        let prefix = if unicode {
+            SqlType::NVarChar(Some(limit)).variable_text_prefix(&s).expect("bounded NVARCHAR")
+        } else {
+            &s[..s.char_indices().nth(max_len).map_or(s.len(), |(i, _)| i)]
+        };
+        if !s[prefix.len()..].trim_matches(' ').is_empty() {
             let db = value_ref_to_string(ctx.get_raw(2));
             let stbl = value_ref_to_string(ctx.get_raw(3));
             let col = value_ref_to_string(ctx.get_raw(4));
             let compat = ctx.get::<i64>(5).unwrap_or(160);
             if compat >= 150 {
-                let trunc: String = s.chars().take(max_len).collect();
+                let trunc = prefix;
                 return Err(tsql_udf_err(
                     2628,
                     16,
@@ -808,6 +816,15 @@ pub(super) fn register_string_and_convert_udfs(
                 ));
             }
             return Err(tsql_udf_err(8152, 16, 30, "String or binary data would be truncated."));
+        }
+        if fixed {
+            let used = if unicode { prefix.encode_utf16().count() } else { prefix.chars().count() };
+            let mut padded = prefix.to_owned();
+            padded.extend(std::iter::repeat_n(' ', max_len - used));
+            return Ok(Value::Text(padded));
+        }
+        if prefix.len() != s.len() {
+            return Ok(Value::Text(prefix.to_owned()));
         }
         Ok(value_ref_to_owned(raw))
     })?;

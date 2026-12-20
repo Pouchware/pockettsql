@@ -3,6 +3,12 @@ use super::Scenario;
 pub fn scenarios() -> Vec<Scenario> {
     vec![
         Scenario {
+            name: "numeric_exact_unary_functions",
+            setup: "CREATE TABLE UnaryNumbers(d DECIMAL(30,8)); INSERT UnaryNumbers VALUES(-123456789012345.12345678);",
+            query: "SELECT ABS(d), CAST(FLOOR(d) AS BIGINT), CAST(CEILING(d) AS BIGINT), ROUND(d,256), ROUND(d,-100), ROUND(d,2,1), ROUND(CAST(123 AS BIGINT),-100) FROM UnaryNumbers",
+            expected_rows: vec![vec!["123456789012345.12345678","-123456789012346","-123456789012345","-123456789012345.12345678","0.00000000","-123456789012345.12000000","0"]],
+        },
+        Scenario {
             name: "numeric_small_integer_promotions",
             setup: "",
             query: "SELECT ABS(CAST(-32768 AS SMALLINT)), ROUND(CAST(255 AS TINYINT),-1), ROUND(CAST(32767 AS SMALLINT),-1), -CAST(255 AS TINYINT), ~CAST(1 AS TINYINT), POWER(2,-1), DATALENGTH(-CAST(1 AS TINYINT)), DATALENGTH(CEILING(CAST(1 AS TINYINT))), DATALENGTH(FLOOR(CAST(1 AS SMALLINT)))",

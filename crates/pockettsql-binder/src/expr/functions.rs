@@ -1199,6 +1199,9 @@ pub(super) fn lower_function_call(
             let args = arg_sqls.join(", ");
             let sql = match fn_upper.as_str() {
                 "CEILING" | "FLOOR" if input.is_integer() => args,
+                "CEILING" if input.is_decimal() => format!("tsql_dec_ceil({args})"),
+                "FLOOR" if input.is_decimal() => format!("tsql_dec_floor({args})"),
+                "ABS" if input.is_decimal() => format!("tsql_dec_abs({args})"),
                 "CEILING" => format!("CEIL({args})"),
                 "ROUND" => format!("tsql_round({args})"),
                 "POWER" => format!("tsql_power({args})"),

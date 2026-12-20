@@ -7,18 +7,35 @@ use pockettsql_binder::{
 use pockettsql_catalog::TableMeta;
 use pockettsql_parser::{
     Expr, MergeMatchedAction, MergeStmt, MergeWhen, OutputClause, QuerySpec, SelectItem,
-    SelectStmt, SetExpr, TableFactor, TableRef,
+    SelectStmt, SetExpr, TableFactor, TableRef, TriggerEvent,
 };
 use pockettsql_types::{ColumnMeta, ExecOutput, ResultSet, SqlError, SqlType, SqlValue};
 
 use crate::session::Session;
 
+pub(crate) fn action_events(m: &MergeStmt) -> Vec<TriggerEvent> {
+    let mut events = Vec::with_capacity(3);
+    for clause in &m.when_clauses {
+        let event = match clause {
+            MergeWhen::Matched { action, .. } | MergeWhen::NotMatchedBySource { action, .. } => match action {
+                MergeMatchedAction::Update(_) => TriggerEvent::Update,
+                MergeMatchedAction::Delete => TriggerEvent::Delete,
+            },
+            MergeWhen::NotMatchedByTarget { .. } => TriggerEvent::Insert,
+        };
+        if !events.contains(&event) {
+            events.push(event);
+        }
+    }
+    events
+}
+
 pub fn execute_merge(
     sess: &mut Session,
     m: &MergeStmt,
+    tgt_meta: &TableMeta,
     outputs: &mut Vec<ExecOutput>,
 ) -> Result<(), SqlError> {
-    let tgt_meta = sess.resolve_user_table(&m.target)?;
     let tgt_alias = m
         .target_alias
         .clone()
@@ -26,7 +43,7 @@ pub fn execute_merge(
 
     // The dispatcher establishes the statement savepoint before source reads.
     let (src_alias, src_cols, src_rows) = materialize_merge_source(sess, &m.source)?;
-    execute_merge_inner(sess, m, &tgt_meta, &tgt_alias, &src_alias, &src_cols, &src_rows, outputs)
+    execute_merge_inner(sess, m, tgt_meta, &tgt_alias, &src_alias, &src_cols, &src_rows, outputs)
 }
 
 enum PendingMerge<'a> {
@@ -69,31 +86,38 @@ fn execute_merge_inner(
         out_cols_spec = Some(describe_merge_output(out, tgt_meta, src_alias, src_cols));
     }
 
+    let target_scope: Vec<ScopeColumn> = tgt_meta
+        .columns
+        .iter()
+        .map(|c| ScopeColumn {
+            qualifier: Some(tgt_alias.to_string()),
+            display_name: c.name.clone(),
+            physical_name: c.name.clone(),
+            sql_type: c.sql_type.clone(),
+            nullable: c.nullable,
+            is_identity: c.is_identity,
+            computed_sql: None,
+        })
+        .collect();
+    // Use the same target policy for the match and anti-join. Filtering
+    // only the former would expose excluded rows to NOT MATCHED BY SOURCE.
+    let policies = [(Some(tgt_alias.to_owned()), tgt_meta.clone())];
     for srow in src_rows {
         let (src_cte_sql, mut src_params, src_scope) =
             build_single_source_row_cte(src_alias, src_cols, srow);
 
-        let mut tgt_scope: Vec<ScopeColumn> = tgt_meta
-            .columns
-            .iter()
-            .map(|c| ScopeColumn {
-                qualifier: Some(tgt_alias.to_string()),
-                display_name: c.name.clone(),
-                physical_name: c.name.clone(),
-                sql_type: c.sql_type.clone(),
-                nullable: c.nullable,
-                is_identity: c.is_identity,
-                computed_sql: None,
-            })
-            .collect();
-        tgt_scope.extend(src_scope.clone());
+        let mut tgt_scope = target_scope.clone();
+        tgt_scope.extend(src_scope);
 
         let on_sql = {
             let mut ctx = BindContext::new(sess.conn(), sess);
             ctx.params = src_params;
             let b_on = lower_expr(&m.on, &mut ctx, &tgt_scope)?;
+            let mut predicates = pockettsql_binder::binder::collect_rls_predicates(
+                &policies, &target_scope, &mut ctx)?;
+            predicates.push(format!("({})", b_on.sql));
             src_params = ctx.params;
-            b_on.sql
+            predicates.join(" AND ")
         };
 
         let tgt_col_list: Vec<String> = tgt_meta
@@ -181,12 +205,16 @@ fn execute_merge_inner(
             .iter()
             .map(|c| sqlite_ident(&c.name))
             .collect();
-        let all_sql = format!(
-            "SELECT {key}, {} FROM {}",
-            tgt_col_list.join(", "),
-            sqlite_ident(&tgt_meta.physical_name)
+        let mut filter = BindContext::new(sess.conn(), sess);
+        let predicates = pockettsql_binder::binder::collect_rls_predicates(&policies, &target_scope, &mut filter)?;
+        let mut all_sql = format!(
+            "SELECT {key}, {} FROM {} AS {}",
+            tgt_col_list.join(", "), sqlite_ident(&tgt_meta.physical_name), sqlite_ident(tgt_alias)
         );
-        let all_rows = query_target_rows(sess, &all_sql, &[], tgt_meta)?;
+        if !predicates.is_empty() {
+            all_sql.push_str(&format!(" WHERE {}", predicates.join(" AND ")));
+        }
+        let all_rows = query_target_rows(sess, &all_sql, &filter.params, tgt_meta)?;
         for (rowid, old_vals) in all_rows {
             if matched_rowids.contains(&rowid) {
                 continue;
@@ -316,6 +344,7 @@ fn materialize_merge_source(
         max_recursion: None,
         query_hints: Default::default(),
     };
+    sess.check_select_permissions(&sel)?;
     let bound = bind_select(&sel, sess.conn(), sess)?;
     let rs = sess.run_bound_query_pub(&bound)?;
     Ok((alias, rs.columns, rs.rows))

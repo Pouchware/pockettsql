@@ -1055,3 +1055,49 @@ fn merge_assignments_share_identity_capacity_and_transaction_boundaries() {
     assert_eq!(results, [vec![vec![SqlValue::Int(16)]],
         vec![vec![SqlValue::Int(10),SqlValue::Int(1),SqlValue::String("ok".into())]]]);
 }
+
+#[test]
+fn merge_checks_source_and_only_the_declared_target_actions() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE MergeInput(k INT);
+        CREATE TABLE MergeOutput(k INT, v INT);
+        INSERT MergeInput VALUES(1); INSERT MergeOutput VALUES(1,10);
+        CREATE USER merge_writer WITHOUT LOGIN;
+        GRANT SELECT ON MergeOutput TO merge_writer;
+        GRANT UPDATE ON MergeOutput TO merge_writer;
+        EXECUTE AS USER='merge_writer'").unwrap();
+    let update = "MERGE MergeOutput AS t USING MergeInput AS s ON t.k=s.k WHEN MATCHED THEN UPDATE SET v=20;";
+    assert_eq!(s.execute_batch(update).unwrap_err().number, 229);
+    s.execute_batch("REVERT; GRANT SELECT ON MergeInput TO merge_writer; EXECUTE AS USER='merge_writer'").unwrap();
+    s.execute_batch(update).unwrap();
+    s.execute_batch("REVERT; GRANT INSERT ON MergeOutput TO merge_writer; EXECUTE AS USER='merge_writer'").unwrap();
+    for sql in [
+        "MERGE MergeOutput AS t USING MergeInput AS s ON t.k=s.k WHEN MATCHED THEN DELETE;",
+        "MERGE MergeOutput AS t USING MergeInput AS s ON t.k=s.k WHEN NOT MATCHED BY SOURCE THEN DELETE;",
+    ] {
+        assert_eq!(s.execute_batch(sql).expect_err(sql).number, 229);
+    }
+    let out = s.execute_batch("REVERT; SELECT v FROM MergeOutput").unwrap();
+    assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(r) if r.rows==vec![vec![SqlValue::Int(20)]])));
+}
+
+#[test]
+fn merge_filters_both_matched_and_source_missing_target_rows() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE PolicyTarget(k INT, tenant INT, v INT);
+        INSERT PolicyTarget VALUES(1,1,10),(2,1,20),(1,2,30),(2,2,40);
+        GO
+        CREATE FUNCTION dbo.visible_tenant(@t INT) RETURNS TABLE WITH SCHEMABINDING
+        AS RETURN SELECT 1 AS allowed WHERE @t=1;
+        GO
+        CREATE SECURITY POLICY dbo.OnlyFirst ADD FILTER PREDICATE dbo.visible_tenant(tenant)
+          ON dbo.PolicyTarget WITH (STATE=ON);").unwrap();
+    s.execute_batch("MERGE PolicyTarget AS t USING (VALUES(1)) AS s(k) ON t.k=s.k
+        WHEN MATCHED THEN UPDATE SET v=99
+        WHEN NOT MATCHED BY SOURCE THEN DELETE;").unwrap();
+    let out = s.execute_batch("DROP SECURITY POLICY dbo.OnlyFirst; SELECT v FROM PolicyTarget ORDER BY v").unwrap();
+    let expected: Vec<_> = [30,40,99].into_iter().map(|v| vec![SqlValue::Int(v)]).collect();
+    assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(r) if r.rows==expected)), "{out:?}");
+}

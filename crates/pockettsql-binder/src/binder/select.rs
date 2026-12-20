@@ -790,7 +790,7 @@ fn apply_ddm_if_needed(
     }
 }
 
-pub(super) fn collect_rls_predicates(
+pub fn collect_rls_predicates(
     aliases: &[(Option<String>, TableMeta)],
     scope: &[ScopeColumn],
     ctx: &mut BindContext<'_>,
@@ -837,6 +837,8 @@ pub(super) fn collect_rls_predicates(
                 let rewritten = subst_select(query, &subst);
                 let sub = lower_select_with_ctx(&rewritten, ctx)?;
                 conds.push(format!("EXISTS ({})", sub.sql));
+            } else {
+                return Err(SqlError::internal(format!("Cannot resolve active security predicate '{}'.", pol.predicate_func)));
             }
         }
         ctx.outer_scope = saved_outer;

@@ -1201,11 +1201,9 @@ impl Session {
         let mut upd_no_out = upd.clone();
         upd_no_out.output = None;
         let bound_no_out = bind_update(&upd_no_out, &self.conn, self)?;
-        let bound_with_out = if upd.output.is_some() {
-            Some(bind_update(upd, &self.conn, self)?)
-        } else {
-            None
-        };
+        let output = upd.output.as_ref().map(|out| crate::transition_output::TransitionOutput::bind(
+            self, out, &meta.columns, true, None,
+        )).transpose()?;
 
         let col_list: Vec<String> = meta.columns.iter().map(|c| sqlite_ident(&c.name)).collect();
         let key = meta.storage_rowid()?;
@@ -1259,19 +1257,14 @@ impl Session {
             }
         }
 
-        if let (Some(out), Some(bo)) = (&upd.output, &bound_with_out) {
-            let mut out_rows = Vec::with_capacity(inserted_rows.len());
-            for (new_r, old_r) in inserted_rows.iter().zip(deleted_rows.iter()) {
-                out_rows.push(build_update_output_row(out, &meta.columns, old_r, new_r));
+        if let Some(mut out) = output {
+            if inserted_rows.len() != deleted_rows.len() {
+                return Err(SqlError::internal("Missing UPDATE transition row."));
             }
-            if let Some(target) = &bo.output_into {
-                self.insert_output_rows(target, &out_rows)?;
-            } else {
-                outputs.push(ExecOutput::ResultSet(ResultSet {
-                    columns: bo.output_columns.clone(),
-                    rows: out_rows,
-                }));
+            for (new, old) in inserted_rows.iter().zip(&deleted_rows) {
+                out.push(self, Some(new), Some(old), None)?;
             }
+            out.finish(self, outputs)?;
         }
 
         let count = inserted_rows.len() as u64;

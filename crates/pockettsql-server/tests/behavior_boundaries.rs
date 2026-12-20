@@ -1193,3 +1193,29 @@ fn duplicate_write_targets_fail_before_any_rows_are_changed() {
     let out = s.execute_batch("SELECT v FROM W UNION ALL SELECT v FROM LogW").unwrap();
     assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(r) if r.rows==[vec![SqlValue::Int(10)]])), "{out:?}");
 }
+
+#[test]
+fn transition_expressions_share_typed_output_and_rollback() {
+    use SqlValue::{Int as I, String as S};
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE Stock(k INT PRIMARY KEY,qty INT); INSERT Stock VALUES(1,10);
+        CREATE TABLE Deltas(delta TINYINT)").unwrap();
+    let out = s.execute_batch("UPDATE Stock SET qty=13 OUTPUT inserted.qty-deleted.qty AS Delta,
+        CASE WHEN inserted.qty>deleted.qty THEN 'up' ELSE 'down' END AS Direction;").unwrap();
+    assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(r) if r.rows==[vec![I(3),S("up".into())]]
+        && r.columns[0].sql_type==pockettsql_types::SqlType::Int)), "{out:?}");
+    let sql = "MERGE Stock AS t USING (VALUES(1,16,5)) AS s(k,n,w) ON s.k=t.k WHEN MATCHED THEN UPDATE SET qty=s.n";
+    let out = s.execute_batch(&format!("{sql} OUTPUT s.*, (inserted.qty-deleted.qty)*s.w AS Weighted,
+        CASE WHEN $action='UPDATE' THEN UPPER($action) ELSE 'other' END AS Kind;")).unwrap();
+    assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(r) if r.rows==[vec![I(1),I(16),I(5),I(15),S("UPDATE".into())]]
+        && r.columns.len()==5 && r.columns[2].name=="w" && r.columns[3].sql_type==pockettsql_types::SqlType::Int)), "{out:?}");
+    let sql = sql.replace("1,16,5","1,300,5");
+    let direct = s.execute_batch("INSERT Deltas VALUES(300)").unwrap_err();
+    assert_eq!(direct.number, 220);
+    let via_output = s.execute_batch(&format!("{sql} OUTPUT inserted.qty INTO Deltas;")).unwrap_err();
+    assert_eq!(via_output.number, direct.number);
+    assert_eq!(s.execute_batch("UPDATE Stock SET qty=17 OUTPUT inserted.qty+2147483647").unwrap_err().number,8115);
+    let out = s.execute_batch("SELECT qty FROM Stock UNION ALL SELECT delta FROM Deltas").unwrap();
+    assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(r) if r.rows==[vec![I(16)]])), "{out:?}");
+}

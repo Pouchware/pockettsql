@@ -1225,7 +1225,7 @@ pub fn lower_expr(
             args,
         } => lower_static_method_call(type_name, method, args, ctx, scope),
         Expr::DollarAction => Ok(BoundExpr {
-            sql: "'$action'".into(),
+            sql: format!("?{}", ctx.merge_action_slot.ok_or_else(|| SqlError::invalid_column("$action"))?),
             sql_type: SqlType::NVarChar(Some(10)),
             nullable: false,
         }),

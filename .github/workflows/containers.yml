@@ -1,5 +1,16 @@
 name: Container image
 on:
+  workflow_call:
+    inputs:
+      publish:
+        required: true
+        type: boolean
+      dockerhub:
+        required: true
+        type: boolean
+    secrets:
+      DOCKERHUB_TOKEN:
+        required: false
   workflow_dispatch:
     inputs:
       publish:

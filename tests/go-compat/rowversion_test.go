@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -60,17 +61,15 @@ func checkRollbackWatermark(t *testing.T, storage ...string) {
 // Restart only after confirmed rollback. Killing a server with an uncommitted
 // allocation is a separate schedule and has different durability requirements.
 func TestRollbackWatermarkRestart(t *testing.T) {
-	checkRestart(t, false)
+	checkRestart(t, false, false)
 }
 
 func TestInFlightWatermarkCrash(t *testing.T) {
-	if os.Getenv("POCKETTSQL_CRASH_PROBE") != "1" {
-		t.Skip("opt-in in-flight allocation crash probe, see docs/correctness.md")
-	}
-	checkRestart(t, true)
+	t.Run("single", func(t *testing.T) { checkRestart(t, true, false) })
+	t.Run("multipleRanges", func(t *testing.T) { checkRestart(t, true, true) })
 }
 
-func checkRestart(t *testing.T, crash bool) {
+func checkRestart(t *testing.T, crash, multiple bool) {
 	dir := t.TempDir()
 	var original, aborted []byte
 	func() {
@@ -94,6 +93,23 @@ func checkRestart(t *testing.T, crash bool) {
 		if err := conn.QueryRowContext(ctx, "UPDATE StampRestart SET k=2 OUTPUT inserted.rv").Scan(&aborted); err != nil {
 			t.Fatal(err)
 		}
+		if multiple {
+			// Expose tokens from a second reservation inside the same
+			// uncommitted transaction, then lose the entire transaction.
+			if _, err := conn.ExecContext(ctx, `CREATE TABLE D(d INT);
+                INSERT D VALUES(0),(1),(2),(3),(4),(5),(6),(7),(8),(9);
+                INSERT StampRestart(k) SELECT TOP (5000) 10+a.d+10*b.d+100*c.d+1000*d.d
+                FROM D a CROSS JOIN D b CROSS JOIN D c CROSS JOIN D d`); err != nil {
+				t.Fatal(err)
+			}
+			var rows int
+			if err := conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM StampRestart").Scan(&rows); err != nil || rows != 5001 {
+				t.Fatalf("inside transaction rows %d error %v", rows, err)
+			}
+			if err := conn.QueryRowContext(ctx, "SELECT @@DBTS").Scan(&aborted); err != nil {
+				t.Fatal(err)
+			}
+		}
 		if crash {
 			if err := process.Kill(); err != nil {
 				t.Fatal(err)
@@ -106,6 +122,10 @@ func checkRestart(t *testing.T, crash bool) {
 	}()
 	db, stop := startServerWithStorage(t, "--data-dir", dir)
 	defer stop()
+	var count int
+	if err := db.QueryRow("SELECT COUNT(*) FROM StampRestart").Scan(&count); err != nil || count != 1 {
+		t.Fatalf("after restart rows %d error %v", count, err)
+	}
 	var restored, next []byte
 	if err := db.QueryRow("SELECT rv FROM StampRestart WHERE k=1").Scan(&restored); err != nil {
 		t.Fatal(err)
@@ -114,7 +134,33 @@ func checkRestart(t *testing.T, crash bool) {
 		t.Fatal(err)
 	}
 	if len(original) != 8 || len(aborted) != 8 || len(next) != 8 || !bytes.Equal(original, restored) ||
-		bytes.Equal(original, aborted) || bytes.Equal(next, aborted) || bytes.Equal(next, original) {
+		bytes.Equal(original, aborted) || bytes.Compare(next, aborted) <= 0 || bytes.Equal(next, original) {
 		t.Fatalf("original %x aborted %x restored %x next %x", original, aborted, restored, next)
+	}
+}
+
+func TestUnavailableWatermarkStorage(t *testing.T) {
+	dir := t.TempDir()
+	db, stop := startServerWithStorage(t, "--data-dir", dir)
+	defer stop()
+	if _, err := db.Exec("CREATE TABLE StampFailure(k INT,rv ROWVERSION)"); err != nil {
+		t.Fatal(err)
+	}
+	blocked := filepath.Join(dir, ".pockettsql-rowversions.sqlite")
+	if err := os.Mkdir(blocked, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("INSERT StampFailure(k) VALUES(1)"); err == nil {
+		t.Fatal("write succeeded without durable reservation")
+	}
+	var count int
+	if err := db.QueryRow("SELECT COUNT(*) FROM StampFailure").Scan(&count); err != nil || count != 0 {
+		t.Fatalf("count %d error %v", count, err)
+	}
+	if err := os.Remove(blocked); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("INSERT StampFailure(k) VALUES(2)"); err != nil {
+		t.Fatal(err)
 	}
 }

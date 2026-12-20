@@ -556,3 +556,24 @@ fn foreign_keys_bind_real_column_ids_and_primary_key_order() {
         s.execute_batch(sql).expect_err(sql);
     }
 }
+
+#[test]
+fn added_constraints_govern_future_writes_and_cascades() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE Orders (id INT PRIMARY KEY);
+        CREATE TABLE Lines (id INT PRIMARY KEY, order_id INT, qty INT);
+        INSERT Orders VALUES(7); INSERT Lines VALUES (11,7,-1);
+        ALTER TABLE Lines WITH NOCHECK ADD CONSTRAINT positive CHECK (qty > 0);
+        INSERT Lines VALUES(12,7,NULL);").unwrap();
+    assert_eq!(s.execute_batch("INSERT Lines VALUES(13,7,-2)").unwrap_err().number, 547);
+    s.execute_batch("UPDATE Lines SET qty=2 WHERE id=11;
+        ALTER TABLE Lines ADD CONSTRAINT parent_order FOREIGN KEY(order_id) REFERENCES Orders(id) ON DELETE CASCADE;").unwrap();
+    for sql in ["INSERT Lines VALUES(13,8,2)", "UPDATE Lines SET order_id=8", "UPDATE Lines SET qty=0"] {
+        assert_eq!(s.execute_batch(sql).expect_err(sql).number, 547, "{sql}");
+    }
+    let out = s.execute_batch("DELETE FROM Orders; SELECT COUNT(*) FROM Lines;").unwrap();
+    assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(rs) if rs.rows[0][0] == SqlValue::Int(0))));
+    s.execute_batch("ALTER TABLE Lines DROP CONSTRAINT parent_order;
+        ALTER TABLE Lines DROP CONSTRAINT positive; INSERT Lines VALUES(13,8,-2);").unwrap();
+}

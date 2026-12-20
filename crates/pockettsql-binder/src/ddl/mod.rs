@@ -208,9 +208,19 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt) -> Result<(), S
         resolved_col_nullables.push(inferred_nullable);
     }
 
-    // Give inline UNIQUE declarations a named physical table clause so
+    // Give inline declarations a named physical table clause so
     // constraint removal can address just that key, including after reopen.
     for col in &stmt.columns {
+        if let Some(fk) = &col.references {
+            let columns = std::slice::from_ref(&col.name);
+            let name = foreign_key_name(table_name, col.fk_constraint_name.as_deref(), columns, fk);
+            col_defs_sql.push(foreign_key_clause(conn, &name, columns, fk)?);
+        }
+        if let Some(check) = &col.check_expr {
+            let name = column_check_name(table_name, col);
+            let sql = lower_ddl_expr(check, conn, &table_col_scope)?;
+            col_defs_sql.push(format!("CONSTRAINT {} CHECK ({sql})", sqlite_ident(&name)));
+        }
         if col.is_unique && !col.is_primary_key {
             let name = col.uq_constraint_name.clone().unwrap_or_else(|| format!("UQ_{table_name}_{}", col.name));
             col_defs_sql.push(format!("CONSTRAINT {} UNIQUE ({})", sqlite_ident(&name), sqlite_ident(&col.name)));
@@ -258,7 +268,8 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt) -> Result<(), S
                 columns,
                 references,
             } => {
-                let fk_sql = foreign_key_clause(conn, name.as_deref(), columns, references)?;
+                let name = foreign_key_name(table_name, name.as_deref(), columns, references);
+                let fk_sql = foreign_key_clause(conn, &name, columns, references)?;
                 col_defs_sql.push(fk_sql);
             }
             TableConstraint::Check { name, expr } => {
@@ -492,10 +503,7 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt) -> Result<(), S
     for (idx, col) in stmt.columns.iter().enumerate() {
         if let Some(ck) = &col.check_expr {
             let ck_sql = lower_ddl_expr(ck, conn, &table_col_scope)?;
-            let ck_name = col
-                .check_constraint_name
-                .clone()
-                .unwrap_or_else(|| format!("CK_{}_{}", table_name, col.name));
+            let ck_name = column_check_name(table_name, col);
             record_check_constraint(conn, object_id, (idx + 1) as i32, &ck_name, &format!("({ck_sql})"))?;
         }
     }
@@ -754,15 +762,26 @@ fn foreign_target(
     Ok((target, names))
 }
 
+fn column_check_name(table: &str, col: &ColumnDef) -> String {
+    col.check_constraint_name.clone().unwrap_or_else(|| format!("CK_{table}_{}", col.name))
+}
+
+fn foreign_key_name(table: &str, name: Option<&str>, columns: &[String], fk: &pockettsql_parser::ForeignKeyRef) -> String {
+    name.map(str::to_owned).unwrap_or_else(|| {
+        let first = columns.first().map(String::as_str).unwrap_or("Id");
+        format!("FK_{table}_{}_{first}", fk.table.table_name())
+    })
+}
+
 fn foreign_key_clause(
     conn: &Connection,
-    name: Option<&str>,
+    name: &str,
     columns: &[String],
     fk: &pockettsql_parser::ForeignKeyRef,
 ) -> Result<String, SqlError> {
     let (target, keys) = foreign_target(conn, fk, columns.len())?;
     let quote = |cols: &[String]| cols.iter().map(|c| sqlite_ident(c)).collect::<Vec<_>>().join(", ");
-    let prefix = name.map(|n| format!("CONSTRAINT {} ", sqlite_ident(n))).unwrap_or_default();
+    let prefix = format!("CONSTRAINT {} ", sqlite_ident(name));
     let mut sql = format!("{prefix}FOREIGN KEY ({}) REFERENCES {} ({})",
         quote(columns), sqlite_ident(&target.physical_name), quote(&keys));
     if let Some(act) = fk.on_delete {
@@ -782,16 +801,8 @@ pub(super) fn record_fk_metadata(
     parent_cols: &[String],
     fk: &pockettsql_parser::ForeignKeyRef,
 ) -> Result<(), SqlError> {
-    let ref_table = fk.table.table_name();
     let (ref_meta, ref_col_names) = foreign_target(conn, fk, parent_cols.len())?;
-    let fk_name = fk_name_opt.map(|s| s.to_string()).unwrap_or_else(|| {
-        format!(
-            "FK_{}_{}_{}",
-            table_name,
-            ref_table,
-            parent_cols.first().map(|s| s.as_str()).unwrap_or("Id")
-        )
-    });
+    let fk_name = foreign_key_name(table_name, fk_name_opt, parent_cols, fk);
     let del_act = fk.on_delete.map(ref_action_code).unwrap_or(0);
     let upd_act = fk.on_update.map(ref_action_code).unwrap_or(0);
     conn.execute(
@@ -960,7 +971,7 @@ pub(super) fn build_column_sql_with_scope_named(
     } else if matches!(eff_ty, SqlType::RowVersion) {
         parts.push("DEFAULT X'0000000000000000'".into());
     }
-    if let Some(fk) = &col.references {
+    if table_name_opt.is_none() && let Some(fk) = &col.references {
         let (ref_meta, names) = foreign_target(conn, fk, 1)?;
         let ref_col = &names[0];
         let mut fk_sql = format!(
@@ -976,14 +987,9 @@ pub(super) fn build_column_sql_with_scope_named(
         }
         parts.push(fk_sql);
     }
-    if let Some(ck) = &col.check_expr {
+    if table_name_opt.is_none() && let Some(ck) = &col.check_expr {
         let ck_sql = lower_ddl_expr(ck, conn, table_scope)?;
-        if let Some(tname) = table_name_opt {
-            let ckn = format!("CK_{tname}_{}", col.name);
-            parts.push(format!("CONSTRAINT {} CHECK ({ck_sql})", sqlite_ident(&ckn)));
-        } else {
-            parts.push(format!("CHECK ({ck_sql})"));
-        }
+        parts.push(format!("CHECK ({ck_sql})"));
     }
 
     Ok((parts.join(" "), eff_ty, eff_nullable))

@@ -210,6 +210,7 @@ fn integer_results_never_wrap_before_an_outer_expression() {
         ("ABS(CAST(-2147483648 AS INT))", 8115),
         ("POWER(2,31)", 8115),
         ("ROUND(748.58,-3)", 8115),
+        ("ROUND(CAST(9223372036854775807 AS BIGINT),-1)", 8115),
     ] {
         let sql = format!("SELECT CAST(({expr}) AS BIGINT)");
         assert_eq!(s.execute_batch(&sql).unwrap_err().number, code, "{sql}");

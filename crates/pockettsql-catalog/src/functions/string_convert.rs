@@ -306,6 +306,25 @@ pub(super) fn register_string_and_convert_udfs(
             _ => Ok(Value::Null),
         }
     })?;
+    // SQLite ABS, FLOOR and CEIL convert textual decimals to double.
+    for op in ["tsql_dec_abs", "tsql_dec_floor", "tsql_dec_ceil"] {
+        reg_det(conn, op, 1, move |ctx| {
+            if matches!(ctx.get_raw(0), ValueRef::Null) {
+                return Ok(Value::Null);
+            }
+            let mut d = value_ref_to_decimal(ctx.get_raw(0))?;
+            if op == "tsql_dec_abs" {
+                d.unscaled = d.unscaled.checked_abs().ok_or_else(round_overflow)?;
+            } else {
+                let factor = 10_i128.pow(u32::from(d.scale));
+                let q = d.unscaled.div_euclid(factor);
+                let up = op == "tsql_dec_ceil" && d.unscaled.rem_euclid(factor) != 0;
+                d.unscaled = q + i128::from(up);
+                d.scale = 0;
+            }
+            Ok(Value::Text(d.to_string()))
+        })?;
+    }
     reg_det(conn, "tsql_round", -1, |ctx| {
         if ctx.len() < 2 || matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
             return Ok(Value::Null);
@@ -314,63 +333,13 @@ pub(super) fn register_string_and_convert_udfs(
         let trunc = ctx.len() >= 3 && !matches!(ctx.get_raw(2), ValueRef::Null) && ctx.get::<i64>(2).unwrap_or(0) != 0;
         match ctx.get_raw(0) {
             ValueRef::Integer(i) => {
-                if digits >= 0 {
-                    Ok(Value::Integer(i))
-                } else {
-                    let factor = 10_i64.saturating_pow((-digits) as u32);
-                    let res = if trunc {
-                        (i / factor) * factor
-                    } else {
-                        let rem = i % factor;
-                        let half = factor / 2;
-                        let base = (i / factor) * factor;
-                        if rem.abs() >= half {
-                            base + if i >= 0 { factor } else { -factor }
-                        } else {
-                            base
-                        }
-                    };
-                    Ok(Value::Integer(res))
-                }
+                let rounded = round_exact(SqlDecimal::from_i64(i), digits, trunc)?;
+                Ok(Value::Integer(i64::try_from(rounded.unscaled).map_err(|_| round_overflow())?))
             }
             ValueRef::Text(t) => {
                 let s = std::str::from_utf8(t).unwrap_or("").trim();
                 if let Ok(d) = SqlDecimal::parse(s) {
-                    let orig_scale = d.scale;
-                    let rounded = if digits >= 0 {
-                        let target_scale = (digits as u8).min(orig_scale);
-                        let diff = orig_scale - target_scale;
-                        if diff == 0 {
-                            d
-                        } else {
-                            let factor = 10_i128.pow(diff as u32);
-                            let q = d.unscaled / factor;
-                            let r = (d.unscaled % factor).abs();
-                            let adj_q = if !trunc && r * 2 >= factor {
-                                q + if d.unscaled >= 0 { 1 } else { -1 }
-                            } else {
-                                q
-                            };
-                            SqlDecimal {
-                                unscaled: adj_q * factor,
-                                scale: orig_scale,
-                            }
-                        }
-                    } else {
-                        let factor = 10_i128.pow(orig_scale as u32 + (-digits) as u32);
-                        let q = d.unscaled / factor;
-                        let r = (d.unscaled % factor).abs();
-                        let adj_q = if !trunc && r * 2 >= factor {
-                            q + if d.unscaled >= 0 { 1 } else { -1 }
-                        } else {
-                            q
-                        };
-                        SqlDecimal {
-                            unscaled: adj_q * factor,
-                            scale: orig_scale,
-                        }
-                    };
-                    Ok(Value::Text(rounded.to_string()))
+                    Ok(Value::Text(round_exact(d, digits, trunc)?.to_string()))
                 } else {
                     let f: f64 = s.parse().map_err(|_| rusqlite::Error::UserFunctionError("Invalid number in ROUND".into()))?;
                     Ok(Value::Real(round_f64(f, digits, trunc)))
@@ -1712,6 +1681,28 @@ pub(super) fn replace_ci(haystack: &str, from: &str, to: &str) -> String {
         }
     }
     out
+}
+
+fn round_overflow() -> rusqlite::Error {
+    tsql_udf_err(8115, 16, 2, "Arithmetic overflow in numeric expression.")
+}
+
+fn round_exact(mut d: SqlDecimal, digits: i64, truncate: bool) -> rusqlite::Result<SqlDecimal> {
+    let places = i64::from(d.scale).saturating_sub(digits);
+    if places <= 0 {
+        return Ok(d);
+    }
+    // No significant digit survives beyond the 38-digit SQL precision limit.
+    if places > 38 {
+        return Ok(SqlDecimal::zero(d.scale));
+    }
+    let factor = 10_i128.pow(places as u32);
+    let mut q = d.unscaled / factor;
+    if !truncate && (d.unscaled % factor).abs() >= factor / 2 {
+        q += d.unscaled.signum();
+    }
+    d.unscaled = q.checked_mul(factor).ok_or_else(round_overflow)?;
+    Ok(d)
 }
 
 pub(super) fn round_f64(f: f64, digits: i64, trunc: bool) -> f64 {

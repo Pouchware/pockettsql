@@ -212,3 +212,45 @@ fn aggregate_types_survive_empty_inputs() {
     );
     assert_eq!(rs.rows, vec![vec![SqlValue::Null; 6]]);
 }
+
+#[test]
+fn every_tinyint_promotes_and_complements_at_the_right_width() {
+    let mut cases = vec![];
+    for n in 0..=255 {
+        let value = format!("CAST({n} AS TINYINT)");
+        for (expr, expected) in [
+            (format!("-{value}"), -n),
+            (format!("~{value} + 0"), 255 - n),
+            (format!("ROUND({value},-1)"), ((n + 5) / 10) * 10),
+            (format!("POWER({value},2)"), n * n),
+        ] {
+            cases.push((expr, expected.to_string()));
+        }
+    }
+    check(cases);
+}
+
+#[test]
+fn round_exact_extreme_lengths() {
+    let mut cases = vec![];
+    for n in [-125, -101, -50, -1, 0, 1, 50, 101, 125] {
+        for digits in [-1000, -39, -38, -20, -5, -2, -1, 0, 1, 2, 3, 255, 256, 1024] {
+            for truncate in [0, 1] {
+                let factor = 10_i32.pow((2_i32 - digits).clamp(0, 5) as u32);
+                let rounded = if truncate == 1 {
+                    n / factor * factor
+                } else {
+                    ((n as f64 / factor as f64).round() as i32) * factor
+                };
+                cases.push((
+                    format!(
+                        "ROUND(CAST({:.2} AS DECIMAL(12,2)),{digits},{truncate})",
+                        n as f64 / 100.0
+                    ),
+                    format!("{:.2}", rounded as f64 / 100.0),
+                ));
+            }
+        }
+    }
+    check(cases);
+}

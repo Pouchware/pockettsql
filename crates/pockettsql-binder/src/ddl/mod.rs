@@ -20,7 +20,7 @@ mod nullable_keys;
 pub use nullable_keys::{create_null_guard, remove_null_guard};
 
 pub use alter_index::{
-    execute_alter_table, execute_create_index, execute_create_index_on_meta,
+    atomic_ddl, execute_alter_table, execute_create_index, execute_create_index_on_meta,
     execute_create_statistics, execute_drop_index, execute_drop_index_on_meta,
     execute_drop_statistics, validate_table_constraints_in_conn,
 };
@@ -720,9 +720,19 @@ pub fn build_temp_table_ddl(
             .any(|p| p.eq_ignore_ascii_case(&col.name));
         parts.push(build_column_sql(col, is_pk_col && single_pk, conn)?);
     }
-    if table_pk_cols.len() > 1 {
+    let inline_pk = single_pk && columns.iter().any(|c| {
+        c.name.eq_ignore_ascii_case(&table_pk_cols[0])
+            && (c.is_primary_key || (c.identity.is_some() && c.sql_type.is_integer()))
+    });
+    if !table_pk_cols.is_empty() && !inline_pk {
         let cols: Vec<String> = table_pk_cols.iter().map(|c| sqlite_ident(c)).collect();
         parts.push(format!("PRIMARY KEY ({})", cols.join(", ")));
+    }
+    for constraint in constraints {
+        if let TableConstraint::Unique { columns, .. } = constraint {
+            let keys: Vec<_> = columns.iter().map(|c| sqlite_ident(c)).collect();
+            parts.push(format!("UNIQUE ({})", keys.join(", ")));
+        }
     }
     Ok(format!(
         "CREATE TEMP TABLE {} ({})",

@@ -460,3 +460,35 @@ fn schema_changes_preserve_rows_keys_and_caller_transaction() {
     assert_eq!(s.execute_batch("ALTER TABLE R DROP COLUMN missing").unwrap_err().number, 4924);
     assert_eq!(s.execute_batch("INSERT R VALUES(121,4,10)").unwrap_err().number, 2601);
 }
+
+#[test]
+fn unique_keys_cover_temp_storage_and_failed_rebuilds() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    for table in ["#temp", "@local"] {
+        let ddl = if table == "#temp" { "CREATE TABLE #temp" } else { "DECLARE @local TABLE" };
+        for (keys, vals) in [
+            ("a INT UNIQUE", "NULL"),
+            ("a INT,b INT, UNIQUE(a,b)", "NULL,1"),
+            ("a INT,b INT, UNIQUE(a,b)", "2,3"),
+            ("a INT, PRIMARY KEY(a)", "1"),
+        ] {
+            let sql = format!("{ddl} ({keys}); INSERT {table} VALUES ({vals}); INSERT {table} VALUES ({vals});");
+            assert_eq!(s.execute_batch(&sql).expect_err(&sql).number, 2627, "{sql}");
+            if table == "#temp" {
+                s.execute_batch("DROP TABLE #temp").unwrap();
+            }
+        }
+    }
+    s.execute_batch("CREATE TABLE #i (a INT); CREATE UNIQUE INDEX ix ON #i(a); INSERT #i VALUES(NULL);").unwrap();
+    assert_eq!(s.execute_batch("INSERT #i VALUES(NULL)").unwrap_err().number, 2601);
+    s.execute_batch("DROP INDEX ix ON #i; INSERT #i VALUES(NULL);").unwrap();
+
+    s.execute_batch("CREATE TABLE rebuilds (a INT); CREATE UNIQUE INDEX ix ON rebuilds(a);
+        ALTER INDEX ix ON rebuilds DISABLE; INSERT rebuilds VALUES (NULL),(NULL);").unwrap();
+    assert_eq!(s.execute_batch("ALTER INDEX ix ON rebuilds REBUILD").unwrap_err().number, 1505);
+    // A failed rebuild must not leave the ordinary unique index active.
+    s.execute_batch("INSERT rebuilds VALUES (7),(7); DELETE FROM rebuilds;
+        ALTER INDEX ix ON rebuilds REBUILD; INSERT rebuilds VALUES (NULL);").unwrap();
+    assert_eq!(s.execute_batch("INSERT rebuilds VALUES(NULL)").unwrap_err().number, 2601);
+}

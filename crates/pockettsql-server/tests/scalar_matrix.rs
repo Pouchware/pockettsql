@@ -133,3 +133,45 @@ fn integer_average_truncates_toward_zero() {
     }
     check(cases);
 }
+
+#[test]
+fn integer_character_comparison_keys() {
+    let mut cases = Vec::new();
+    for a in [-100, -12, -1, 0, 1, 2, 11, 100] {
+        for b in [-100, -12, -1, 0, 1, 2, 11, 100] {
+            let literal = format!("'{a:05}'");
+            let equal = i32::from(a == b).to_string();
+            for predicate in [
+                format!("{literal} IN ({b}, NULL)"),
+                format!("{b} IN ({literal})"),
+                format!("{literal} BETWEEN {b} AND {b}"),
+                format!("NULLIF({literal},{b}) IS NULL"),
+                format!("{b} IN (SELECT {literal})"),
+            ] {
+                cases.push((
+                    format!("CASE WHEN {predicate} THEN 1 ELSE 0 END"),
+                    equal.clone(),
+                ));
+            }
+            cases.push((format!("CASE {literal} WHEN {b} THEN 1 ELSE 0 END"), equal));
+        }
+    }
+    check(cases);
+}
+
+#[test]
+fn substring_boundaries() {
+    let mut cases = Vec::new();
+    for start in -4..=9 {
+        for len in 0..=10 {
+            let expected = "abcdef"
+                .chars()
+                .enumerate()
+                .filter(|(idx, _)| (start..start + len).contains(&(*idx as i32 + 1)))
+                .map(|(_, c)| c)
+                .collect();
+            cases.push((format!("SUBSTRING('abcdef',{start},{len})"), expected));
+        }
+    }
+    check(cases);
+}

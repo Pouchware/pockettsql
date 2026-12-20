@@ -331,6 +331,23 @@ pub(super) fn lower_function_call(
         simple
     } else {
         match fn_upper.as_str() {
+        "NULLIF" if arg_sqls.len() == 2 => {
+            let coll = args.iter().find_map(|a| match a {
+                FunctionArg::Expr(e) => infer_expr_collation(e, ctx),
+                _ => None,
+            });
+            let mut keys = arg_sqls.iter().zip(&arg_types).map(|(sql, ty)| BoundExpr {
+                sql: sql.clone(), sql_type: ty.clone(), nullable: true,
+            }).collect::<Vec<_>>();
+            comparison_keys(&mut keys, coll);
+            // Return the original value, preserving leading zeros and the first type.
+            let sql = if keys[0].sql_type != arg_types[0] || arg_types.iter().any(SqlType::is_decimal) {
+                format!("CASE WHEN ({}) = ({}) THEN NULL ELSE {} END", keys[0].sql, keys[1].sql, arg_sqls[0])
+            } else {
+                format!("NULLIF({}, {})", keys[0].sql, keys[1].sql)
+            };
+            BoundExpr { sql, sql_type: arg_types[0].clone(), nullable: true }
+        }
         "CURRENT_DATE" => {
             if ctx.vars.compat_level() < 170 {
                 return Err(SqlError::new(

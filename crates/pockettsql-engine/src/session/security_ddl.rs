@@ -463,6 +463,9 @@ impl Session {
                     sqlite_ident(&meta.physical_name)
                 ))
                 .map_err(|e| self.map_sqlite_err(e))?;
+            if self.tx_sqlite_active && key.starts_with('#') {
+                self.dropped_temps.insert(meta.physical_name.clone(), meta.clone());
+            }
             self.temp_tables.remove(&key);
             if key.starts_with('#') {
                 self.runtime.write().temp_object_ids.remove(&key);
@@ -690,28 +693,36 @@ impl Session {
         }
     }
 
-    pub(super) fn prune_rolled_back_temp_tables(&mut self) {
-        let stale: Vec<String> = self
-            .temp_tables
-            .iter()
-            .filter(|(k, meta)| {
-                !k.starts_with('@')
-                    && self
-                        .conn
-                        .query_row(
-                            "SELECT COUNT(*) FROM sqlite_temp_master WHERE type='table' AND name = ?1",
-                            rusqlite::params![&meta.physical_name],
-                            |r| r.get::<_, i64>(0),
-                        )
-                        .unwrap_or(0)
-                        == 0
-            })
-            .map(|(k, _)| k.clone())
-            .collect();
-        for k in stale {
-            self.temp_tables.remove(&k);
-            self.runtime.write().temp_object_ids.remove(&k);
+    /// SQLite restores temporary storage on ROLLBACK TO as well as ROLLBACK.
+    /// Match by physical identity because a new table may reuse the same name.
+    pub(super) fn reconcile_temp_tables(&mut self) -> Result<(), SqlError> {
+        if self.dropped_temps.is_empty() && self.temp_tables.is_empty() {
+            return Ok(());
         }
+        let physical = {
+            let mut stmt = self.conn.prepare("SELECT name FROM sqlite_temp_master WHERE type='table'")
+                .map_err(|e| self.map_sqlite_err(e))?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))
+                .map_err(|e| self.map_sqlite_err(e))?;
+            rows.collect::<rusqlite::Result<std::collections::HashSet<_>>>()
+                .map_err(|e| self.map_sqlite_err(e))?
+        };
+        self.temp_tables.retain(|key, meta| key.starts_with('@') || physical.contains(&meta.physical_name));
+        for (phys, meta) in &self.dropped_temps {
+            if physical.contains(phys) {
+                self.temp_tables.insert(meta.table_name.to_ascii_lowercase(), meta.clone());
+            }
+        }
+        let mut rt = self.runtime.write();
+        rt.temp_object_ids.clear();
+        for (name, meta) in &self.temp_tables {
+            if name.starts_with('#') {
+                let id = i32::try_from(meta.object_id)
+                    .map_err(|_| SqlError::arithmetic_overflow("temporary object id"))?;
+                rt.temp_object_ids.insert(name.clone(), id);
+            }
+        }
+        Ok(())
     }
 
 

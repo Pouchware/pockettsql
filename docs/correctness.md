@@ -733,3 +733,31 @@ Local Go BenchmarkIdentityBackfill on an M3 Pro, directory storage,
 debug build with concurrent Rust tests, averaged 29.4 ms for 10,000
 rows and 133.5 ms for 50,000 rows across three timed ALTERs per size.
 The benchmark checks distinct count and endpoints after each ALTER.
+
+### Projection provenance and TDS row layout
+
+Derive identity flags from resolved references before aliases and computed
+expressions obscure their origin. Preserve null extension in the binder
+and the native planner before reducing joins. The optimizer still needs
+the original table constraints for its base scans. A native CASE can
+return a branch directly only if the inferred representations agree.
+Route heterogeneous or explicitly NULL arms through the binder. Include
+an omitted ELSE and nullable later arms when deriving nullability.
+
+A TDS result column's declared nullability determines both the flag and
+the choice of fixed or length-prefixed encoding for legacy scalar types.
+Both result sinks use the same decision. A NULL for a fixed-width field
+is a contract violation. Parameter and variant framing remain separate.
+Local SqlClient checks cover matched and unmatched outer joins across
+11 fixed-width types and ALTER ADD IDENTITY. The migration tests exercise
+nullable catalog fields. Verify live server metadata for these scenarios,
+including views, nested joins, CASE, and computed expressions. Audit
+other planner paths for identity propagation and null-producing expressions.
+
+Go BenchmarkIntegerLayout reads 10,000 INT and BIGINT pairs on a warmed
+connection, checking every key and an integer outside exact binary64 range.
+Three local debug runs of ten reads on M3 Pro during the workspace suite
+gave medians of 10.50 ms for NOT NULL and 10.52 ms for nullable columns.
+These timings include client decoding and do not establish a speedup.
+The bounded RPC streaming tests still measured zero Rust allocations for
+1,000 warmed calls including the test with a preallocated TDS output buffer.

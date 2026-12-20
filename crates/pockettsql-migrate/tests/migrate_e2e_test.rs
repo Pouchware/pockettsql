@@ -161,6 +161,16 @@ async fn seed_live_source_server(port: u16) {
 
     client.query("CREATE DATABASE HrDb;").await.unwrap();
     client.query("USE HrDb;").await.unwrap();
+    client.query("CREATE TABLE dbo.Events (Id INT PRIMARY KEY, Kind INT);").await.unwrap();
+    client.query("CREATE TABLE dbo.Samples (Kind INT, Note NVARCHAR(8));").await.unwrap();
+    for start in (0..2003).step_by(250) {
+        let ids = start..(start + 250).min(2003);
+        let events = ids.clone().map(|i| format!("({i},{})", i%7)).collect::<Vec<_>>().join(",");
+        let samples = ids.map(|i| format!("({},{})", i%7, if i%3 == 0 {"NULL"} else {"N'NULL'"}))
+            .collect::<Vec<_>>().join(",");
+        client.query(&format!("INSERT INTO dbo.Events VALUES {events};")).await.unwrap();
+        client.query(&format!("INSERT INTO dbo.Samples VALUES {samples};")).await.unwrap();
+    }
     client
         .query("CREATE TABLE dbo.Employees (EmpId INT PRIMARY KEY, FullName NVARCHAR(80) NOT NULL);")
         .await
@@ -321,6 +331,9 @@ async fn live_tds_migration_all_encrypt_modes_and_features() {
                 db.warnings
             );
             for tbl in &db.tables {
+                if matches!(tbl.name.as_str(), "Events" | "Samples") {
+                    assert_eq!(tbl.rows_loaded, 2003);
+                }
                 let ver = tbl.verification.as_ref().unwrap();
                 assert!(
                     ver.rows_matched,

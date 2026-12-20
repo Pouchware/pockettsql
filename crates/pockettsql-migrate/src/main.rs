@@ -63,7 +63,7 @@ enum Command {
         #[arg(long, default_value_t = false)]
         dry_run: bool,
 
-        /// Verify row counts and sampled row values after loading.
+        /// Verify row counts and all projected row values after loading.
         #[arg(long, default_value_t = false)]
         verify: bool,
 
@@ -209,7 +209,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let rep = rt.block_on(migrate_live(&opts)).map_err(|e| {
                 std::io::Error::other(format!("Migration failed [{}]: {}", e.number, e.message))
             })?;
-            print_report(&rep, json);
+            report_result(&rep, json)?;
             return Ok(());
         }
         Command::Bacpac {
@@ -236,7 +236,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let rep = migrate_bacpac(&opts).map_err(|e| {
                 std::io::Error::other(format!("BACPAC import failed [{}]: {}", e.number, e.message))
             })?;
-            print_report(&rep, json);
+            report_result(&rep, json)?;
         }
         Command::Assess {
             input,
@@ -325,4 +325,13 @@ fn print_report(rep: &pockettsql_migrate::MigrationReport, json: bool) {
             eprintln!("    WARNING [{}] {}: {}", w.category, w.object_name, w.message);
         }
     }
+}
+
+fn report_result(rep: &pockettsql_migrate::MigrationReport, json: bool) -> std::io::Result<()> {
+    print_report(rep, json);
+    if rep.databases.iter().flat_map(|db| &db.tables)
+        .any(|t| t.verification.as_ref().is_some_and(|v| !v.rows_matched)) {
+        return Err(std::io::Error::other("Migration verification failed."));
+    }
+    Ok(())
 }

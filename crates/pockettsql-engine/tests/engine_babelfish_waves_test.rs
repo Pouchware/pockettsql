@@ -2554,3 +2554,55 @@ fn failed_integer_alter_preserves_catalog_and_original_rows() {
         ]);
     }
 }
+
+#[test]
+fn integer_alter_checks_dependencies_and_changes_physical_order() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut session = engine.open_session("master", "sa").unwrap();
+    session.execute_batch(
+        "CREATE TABLE dbo.alter_keys (id INT PRIMARY KEY, v NVARCHAR(40) NULL);
+         CREATE UNIQUE INDEX ix_alter_keys ON dbo.alter_keys(v);
+         INSERT INTO dbo.alter_keys VALUES (1, N'02'), (2, N'2'), (3, N'10');"
+    ).unwrap();
+    let alter = "ALTER TABLE dbo.alter_keys ALTER COLUMN v BIGINT NULL;";
+    assert_eq!(session.execute_batch(alter).unwrap_err().number, 4922);
+    let output = session.execute_batch("SELECT v FROM dbo.alter_keys ORDER BY id").unwrap();
+    let ExecOutput::ResultSet(rs) = &output[0] else { panic!("missing rows") };
+    assert_eq!(rs.rows[0][0], SqlValue::String("02".into()));
+    session.execute_batch("DROP INDEX ix_alter_keys ON dbo.alter_keys; DELETE FROM dbo.alter_keys WHERE id=2").unwrap();
+    session.execute_batch(alter).unwrap();
+    session.execute_batch("INSERT INTO dbo.alter_keys VALUES (4, 3), (5, NULL)").unwrap();
+    let output = session.execute_batch("SELECT v FROM dbo.alter_keys ORDER BY v").unwrap();
+    let ExecOutput::ResultSet(rs) = &output[0] else { panic!("missing rows") };
+    assert_eq!(rs.rows, [
+        vec![SqlValue::Null], vec![SqlValue::BigInt(2)],
+        vec![SqlValue::BigInt(3)], vec![SqlValue::BigInt(10)],
+    ]);
+    assert!(session.execute_batch("INSERT INTO dbo.alter_keys VALUES (4, 2)").is_err());
+}
+
+#[test]
+fn integer_rewrite_preserves_exact_values_and_outer_rollback() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut session = engine.open_session("master", "sa").unwrap();
+    session.execute_batch(
+        "CREATE TABLE dbo.rewrite_numbers (id INT IDENTITY(1,1) PRIMARY KEY, v NVARCHAR(40));
+         INSERT INTO dbo.rewrite_numbers(v) VALUES (N'09007199254740993'), (N'2'), (N'3');
+         DELETE FROM dbo.rewrite_numbers WHERE id=3;
+         BEGIN TRANSACTION;"
+    ).unwrap();
+    let alter = "ALTER TABLE dbo.rewrite_numbers ALTER COLUMN v BIGINT NULL;";
+    session.execute_batch(alter).unwrap();
+    let output = session.execute_batch("SELECT v FROM dbo.rewrite_numbers ORDER BY id").unwrap();
+    let ExecOutput::ResultSet(rs) = &output[0] else { panic!("missing rows") };
+    assert_eq!(rs.rows[0][0], SqlValue::BigInt(9_007_199_254_740_993));
+    session.execute_batch("ROLLBACK TRANSACTION").unwrap();
+    let output = session.execute_batch("SELECT v FROM dbo.rewrite_numbers ORDER BY id").unwrap();
+    let ExecOutput::ResultSet(rs) = &output[0] else { panic!("missing rows") };
+    assert_eq!(rs.rows[0][0], SqlValue::String("09007199254740993".into()));
+    session.execute_batch(alter).unwrap();
+    session.execute_batch("INSERT INTO dbo.rewrite_numbers(v) VALUES (4)").unwrap();
+    let output = session.execute_batch("SELECT id FROM dbo.rewrite_numbers ORDER BY id").unwrap();
+    let ExecOutput::ResultSet(rs) = &output[0] else { panic!("missing rows") };
+    assert_eq!(rs.rows[2][0], SqlValue::Int(4));
+}

@@ -244,18 +244,7 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt) -> Result<(), Sql
                     return Err(SqlError::new(4924, 16, 1, format!("Column '{cname}' does not exist in table '{table}'.")));
                 };
                 // Never strip a constraint or index to make DROP COLUMN succeed.
-                let dependent: bool = conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM __sys_columns c
-                     WHERE c.object_id = ?1 AND c.name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS AND (
-                       EXISTS(SELECT 1 FROM __sys_index_columns i WHERE i.object_id = c.object_id AND i.column_id = c.column_id)
-                       OR EXISTS(SELECT 1 FROM __sys_fk_columns f WHERE
-                         (f.parent_object_id = c.object_id AND f.parent_column_id = c.column_id)
-                         OR (f.referenced_object_id = c.object_id AND f.referenced_column_id = c.column_id))))",
-                    params![meta.object_id, cname], |r| r.get(0)
-                ).map_err(storage_error)?;
-                if dependent {
-                    return Err(SqlError::new(4922, 16, 1, format!("Objects depend on column '{cname}'.")));
-                }
+                ensure_column_independent(conn, meta.object_id, cname)?;
                 if scope_cols[pos].is_identity {
                     let oid = meta.object_id;
                     conn.execute_batch(&format!("DROP TRIGGER IF EXISTS main.__pql_identity_{oid}")).map_err(storage_error)?;
@@ -322,9 +311,18 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt) -> Result<(), Sql
                         return Err(SqlError::cannot_insert_null(&col.name, table));
                     }
                 }
-                validate_alter_column_existing_rows(
-                    conn, &meta.physical_name, &existing.name, &existing.sql_type, &eff_ty,
-                )?;
+                if eff_ty.is_integer() && eff_ty != SqlType::Bit && !existing.sql_type.is_integer() {
+                    ensure_column_independent(conn, meta.object_id, &existing.name)?;
+                    let edit = IntegerRewrite {
+                        name: &existing.name, source: &existing.sql_type, target: &eff_ty,
+                        nullable: eff_nullable.unwrap_or(existing.nullable),
+                    };
+                    rebuild_sqlite_table(conn, &meta.physical_name, None, Some(edit), |_| true)?;
+                } else {
+                    validate_alter_column_existing_rows(
+                        conn, &meta.physical_name, &existing.name, &existing.sql_type, &eff_ty,
+                    )?;
+                }
                 let (prec, scale) = &eff_ty.precision_and_scale();
                 let is_nullable = match eff_nullable {
                     Some(b) => b,
@@ -458,7 +456,7 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt) -> Result<(), Sql
                     // Column lists cannot identify a legacy FK uniquely. Never
                     // remove catalog rows without removing the exact clause.
                     let prefix = format!("CONSTRAINT {} ", sqlite_ident(cname)).to_ascii_uppercase();
-                    if !rebuild_sqlite_table(conn, &meta.physical_name, None, |clause| {
+                    if !rebuild_sqlite_table(conn, &meta.physical_name, None, None, |clause| {
                         !clause.trim_start().to_ascii_uppercase().starts_with(&prefix)
                     })? {
                         return Err(SqlError::internal("Cannot safely identify the physical constraint."));
@@ -602,7 +600,7 @@ fn execute_add_constraint(
                 )
                 .map_err(|e| SqlError::internal(e.to_string()))?;
             }
-            rebuild_sqlite_table(conn, &meta.physical_name, Some(clause), |_| true)?;
+            rebuild_sqlite_table(conn, &meta.physical_name, Some(clause), None, |_| true)?;
         }
         TableConstraint::Check { name, expr } => {
             let col_scope: Vec<ScopeColumn> = meta
@@ -638,7 +636,7 @@ fn execute_add_constraint(
             if !with_check {
                 conn.pragma_update(None, "ignore_check_constraints", true).map_err(storage_error)?;
             }
-            let result = rebuild_sqlite_table(conn, &meta.physical_name, Some(clause), |_| true);
+            let result = rebuild_sqlite_table(conn, &meta.physical_name, Some(clause), None, |_| true);
             if !with_check {
                 conn.pragma_update(None, "ignore_check_constraints", ignore).map_err(storage_error)?;
             }
@@ -1126,10 +1124,58 @@ fn split_top_level_csv(body: &str) -> Vec<String> {
         .collect()
 }
 
+fn ensure_column_independent(conn: &Connection, object_id: i64, cname: &str) -> Result<(), SqlError> {
+    let dependent: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM __sys_columns c
+         WHERE c.object_id = ?1 AND c.name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS AND (
+           EXISTS(SELECT 1 FROM __sys_index_columns i WHERE i.object_id = c.object_id AND i.column_id = c.column_id)
+           OR EXISTS(SELECT 1 FROM __sys_fk_columns f WHERE
+             (f.parent_object_id = c.object_id AND f.parent_column_id = c.column_id)
+             OR (f.referenced_object_id = c.object_id AND f.referenced_column_id = c.column_id))))",
+        params![object_id, cname], |r| r.get(0)
+    ).map_err(storage_error)?;
+    if dependent {
+        return Err(SqlError::new(4922, 16, 1, format!("Objects depend on column '{cname}'.")));
+    }
+    Ok(())
+}
+
+struct IntegerRewrite<'a> {
+    name: &'a str,
+    source: &'a SqlType,
+    target: &'a SqlType,
+    nullable: bool,
+}
+
+impl IntegerRewrite<'_> {
+    fn copy_rows(&self, conn: &Connection, original: &str, staging: &str, columns: &[String], projection: &str) -> Result<(), SqlError> {
+        let pos = columns.iter().position(|c| c.eq_ignore_ascii_case(self.name))
+            .ok_or_else(|| SqlError::internal("Cannot convert a generated column."))?;
+        let markers = vec!["?"; columns.len()].join(", ");
+        let mut read = conn.prepare(&format!("SELECT {projection} FROM {original}")).map_err(storage_error)?;
+        let mut write = conn.prepare(&format!("INSERT INTO {staging} ({projection}) VALUES ({markers})")).map_err(storage_error)?;
+        let mut rows = read.query([]).map_err(storage_error)?;
+        while let Some(row) = rows.next().map_err(storage_error)? {
+            for i in 0..columns.len() {
+                let raw = row.get_ref(i).map_err(storage_error)?;
+                if i == pos {
+                    let value = crate::lower::sqlite_value_to_sql_value(raw, self.source)?.coerce_numeric(self.target)?;
+                    write.raw_bind_parameter(i + 1, crate::lower::sql_value_to_sqlite_param(&value)).map_err(storage_error)?;
+                } else {
+                    write.raw_bind_parameter(i + 1, rusqlite::types::ToSqlOutput::Borrowed(raw)).map_err(storage_error)?;
+                }
+            }
+            write.raw_execute().map_err(storage_error)?;
+        }
+        Ok(())
+    }
+}
+
 fn rebuild_sqlite_table(
     conn: &Connection,
     phys: &str,
     addition: Option<String>,
+    rewrite: Option<IntegerRewrite<'_>>,
     keep_clause: impl Fn(&str) -> bool,
 ) -> Result<bool, SqlError> {
     let (db_prefix, bare_phys) = match phys.split_once('.') {
@@ -1144,13 +1190,33 @@ fn rebuild_sqlite_table(
     let open_p = create_sql.find('(').ok_or_else(|| SqlError::internal("Missing table definition."))?;
     let close_p = create_sql.rfind(')').filter(|n| *n > open_p)
         .ok_or_else(|| SqlError::internal("Malformed table definition."))?;
+    if !create_sql[close_p + 1..].trim().is_empty() {
+        return Err(SqlError::internal("Cannot safely rebuild a table with storage options."));
+    }
     let clauses = split_top_level_csv(&create_sql[open_p + 1..close_p]);
     let mut kept: Vec<String> = clauses
         .iter()
         .filter(|c| keep_clause(c))
         .cloned()
         .collect();
-    if let Some(clause) = addition {
+    if let Some(edit) = &rewrite {
+        let name = sqlite_ident(edit.name);
+        let clause = kept.iter_mut().find(|c| c.trim_start().starts_with(&name))
+            .ok_or_else(|| SqlError::internal("Missing physical column definition."))?;
+        let mut words = clause.trim_start()[name.len()..].split_whitespace();
+        let affinity = words.next();
+        if !matches!(affinity, Some("TEXT" | "REAL" | "BLOB")) {
+            return Err(SqlError::internal("Unsupported source column definition."));
+        }
+        if affinity == Some("TEXT") && words.clone().next() == Some("COLLATE") {
+            words.next();
+            words.next();
+        }
+        if !matches!(words.collect::<Vec<_>>().as_slice(), [] | ["NOT", "NULL"]) {
+            return Err(SqlError::internal("Cannot safely rewrite a constrained column."));
+        }
+        *clause = format!("{name} INT{}", if edit.nullable { "" } else { " NOT NULL" });
+    } else if let Some(clause) = addition {
         kept.push(clause);
     } else if kept.len() == clauses.len() || kept.is_empty() {
         return Ok(false);
@@ -1179,11 +1245,17 @@ fn rebuild_sqlite_table(
     // generated columns from the INSERT projection.
     let mut info = conn.prepare("SELECT name FROM pragma_table_xinfo(?1, ?2) WHERE hidden = 0 ORDER BY cid")
         .map_err(storage_error)?;
-    let columns = info.query_map(params![bare_phys,db_prefix], |r| r.get::<_,String>(0))
+    let mut columns = info.query_map(params![bare_phys,db_prefix], |r| r.get::<_,String>(0))
         .map_err(storage_error)?.collect::<Result<Vec<_>, _>>().map_err(storage_error)?;
     if columns.is_empty() {
         return Err(SqlError::internal("No writable columns for table rebuild."));
     }
+    // Keep hidden row identifiers stable across gaps left by DELETE. For an
+    // INTEGER PRIMARY KEY both bindings carry the identical row identifier.
+    let rowid = ["_rowid_", "rowid", "oid"].into_iter()
+        .find(|alias| !columns.iter().any(|c| c.eq_ignore_ascii_case(alias)))
+        .ok_or_else(|| SqlError::internal("No unshadowed row identifier for table rebuild."))?;
+    columns.push(rowid.to_owned());
     let projection = columns.iter().map(|c| sqlite_ident(c)).collect::<Vec<_>>().join(", ");
     let high_water: Option<i64> = conn.query_row(
         "SELECT MAX(seq) FROM main.sqlite_sequence WHERE name=?1", [bare_phys], |r| r.get(0)
@@ -1194,11 +1266,15 @@ fn rebuild_sqlite_table(
     let legacy: bool = conn.query_row("PRAGMA legacy_alter_table", [], |r| r.get(0)).map_err(storage_error)?;
     conn.execute_batch("PRAGMA legacy_alter_table = ON").map_err(storage_error)?;
     let result = (|| {
-        conn.execute_batch(&format!(
-            "CREATE TABLE {staging} ({}); INSERT INTO {staging} ({projection}) SELECT {projection} FROM {original};
-             DROP TABLE {original}; ALTER TABLE {staging} RENAME TO {};",
-            kept.join(", "), sqlite_ident(bare_phys)
-        )).map_err(storage_error)?;
+        conn.execute_batch(&format!("CREATE TABLE {staging} ({})", kept.join(", "))).map_err(storage_error)?;
+        if let Some(edit) = &rewrite {
+            edit.copy_rows(conn, &original, &staging, &columns, &projection)?;
+        } else {
+            conn.execute_batch(&format!("INSERT INTO {staging} ({projection}) SELECT {projection} FROM {original}"))
+                .map_err(storage_error)?;
+        }
+        conn.execute_batch(&format!("DROP TABLE {original}; ALTER TABLE {staging} RENAME TO {};", sqlite_ident(bare_phys)))
+            .map_err(storage_error)?;
         if let Some(seq) = high_water {
             conn.execute("UPDATE main.sqlite_sequence SET seq=max(seq,?1) WHERE name=?2",
                 params![seq,bare_phys]).map_err(storage_error)?;

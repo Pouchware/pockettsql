@@ -663,3 +663,29 @@ fn referenced_index_identity_survives_reopen_and_blocks_destructive_ddl() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn driver_key_metadata_uses_ordinals_owner_and_odbc_rules() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE SCHEMA sales; CREATE TABLE P(a INT,b INT,c INT CONSTRAINT uc UNIQUE,
+        CONSTRAINT pk_rev PRIMARY KEY(b,a));
+        CREATE TABLE C(x INT REFERENCES P(c) ON DELETE CASCADE);
+        CREATE TABLE sales.C(x INT REFERENCES P(c) ON UPDATE CASCADE);").unwrap();
+    let mut fetch = |sql: &str| s.execute_batch(sql).unwrap().into_iter().find_map(|o| match o {
+        ExecOutput::ResultSet(rs) => Some(rs.rows),
+        _ => None,
+    }).unwrap();
+    let pk = fetch("EXEC sp_pkeys @table_name=N'P'");
+    assert_eq!(pk.len(), 2);
+    assert_eq!(pk[0][3], SqlValue::String("b".into()));
+    assert_eq!(pk[1][3], SqlValue::String("a".into()));
+    for (owner, update, delete) in [("dbo",1,0), ("sales",0,1)] {
+        let fk = fetch(&format!("EXEC sp_fkeys @fktable_name=N'C', @fktable_owner=N'{owner}'"));
+        assert_eq!(fk.len(), 1);
+        assert_eq!(fk[0][5], SqlValue::String(owner.into()));
+        assert_eq!(fk[0][9], SqlValue::SmallInt(update));
+        assert_eq!(fk[0][10], SqlValue::SmallInt(delete));
+        assert_eq!(fk[0][12], SqlValue::String("uc".into()));
+    }
+}

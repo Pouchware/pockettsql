@@ -516,27 +516,23 @@ impl Session {
 
         let mut rows = Vec::new();
         if let Some(tm) = find_table(&self.conn, &owner, &tbl_raw)? {
-            let pk_name: String = self
-                .conn
-                .query_row(
-                    "SELECT name FROM __sys_indexes WHERE object_id = ?1 AND is_primary_key = 1 LIMIT 1",
-                    params![tm.object_id],
-                    |r| r.get(0),
-                )
-                .unwrap_or_else(|_| format!("PK_{}", tm.table_name));
-            let mut seq = 1i16;
-            for c in &tm.columns {
-                if c.is_primary_key {
-                    rows.push(vec![
-                        SqlValue::String(db.clone()),
-                        SqlValue::String(tm.schema_name.clone()),
-                        SqlValue::String(tm.table_name.clone()),
-                        SqlValue::String(c.name.clone()),
-                        SqlValue::SmallInt(seq),
-                        SqlValue::String(pk_name.clone()),
-                    ]);
-                    seq += 1;
-                }
+            let mut stmt = self.conn.prepare(
+                "SELECT c.name, k.key_ordinal, i.name FROM __sys_indexes i
+                 JOIN __sys_index_columns k ON k.object_id=i.object_id AND k.index_id=i.index_id
+                 JOIN __sys_columns c ON c.object_id=k.object_id AND c.column_id=k.column_id
+                 WHERE i.object_id=?1 AND i.is_primary_key=1 AND k.is_included_column=0
+                 ORDER BY k.key_ordinal"
+            ).map_err(|e| self.map_sqlite_err(e))?;
+            let keys = stmt.query_map([tm.object_id], |r| Ok(vec![
+                SqlValue::String(db.clone()),
+                SqlValue::String(tm.schema_name.clone()),
+                SqlValue::String(tm.table_name.clone()),
+                SqlValue::String(r.get(0)?),
+                SqlValue::SmallInt(r.get(1)?),
+                SqlValue::String(r.get(2)?),
+            ])).map_err(|e| self.map_sqlite_err(e))?;
+            for key in keys {
+                rows.push(key.map_err(|e| self.map_sqlite_err(e))?);
             }
         }
         outputs.push(ExecOutput::ResultSet(ResultSet {
@@ -559,7 +555,16 @@ impl Session {
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
         let pk_tbl = s_opt(find_param(params, "pktable_name", 0));
+        let pk_owner = s_opt(find_param(params, "pktable_owner", 1));
         let fk_tbl = s_opt(find_param(params, "fktable_name", 3));
+        let fk_owner = s_opt(find_param(params, "fktable_owner", 4));
+        // sp_fkeys uses ODBC rule codes, unlike sys.foreign_keys.
+        let rule = |code: i16| match code {
+            0 => Ok(SqlValue::SmallInt(1)),
+            1 => Ok(SqlValue::SmallInt(0)),
+            2 | 3 => Ok(SqlValue::SmallInt(code)),
+            _ => Err(SqlError::internal("Invalid referential action in catalog.")),
+        };
         let db = self.current_db();
 
         let mut stmt = self
@@ -569,7 +574,7 @@ impl Session {
                 SELECT s_pk.name, t_pk.name, c_pk.name,
                        s_fk.name, t_fk.name, c_fk.name,
                        fc.constraint_column_id, f.update_referential_action, f.delete_referential_action,
-                       f.name, COALESCE(pk_i.name, 'PK_' || t_pk.name)
+                       f.name, pk_i.name
                 FROM __sys_fks f
                 JOIN __sys_fk_columns fc ON fc.constraint_object_id = f.object_id
                 JOIN __sys_tables t_pk ON t_pk.object_id = f.referenced_object_id
@@ -578,8 +583,8 @@ impl Session {
                 JOIN __sys_tables t_fk ON t_fk.object_id = f.parent_object_id
                 JOIN __sys_schemas s_fk ON s_fk.schema_id = t_fk.schema_id
                 JOIN __sys_columns c_fk ON c_fk.object_id = f.parent_object_id AND c_fk.column_id = fc.parent_column_id
-                LEFT JOIN __sys_indexes pk_i ON pk_i.object_id = t_pk.object_id AND pk_i.is_primary_key = 1
-                ORDER BY t_fk.name, fc.constraint_column_id
+                LEFT JOIN __sys_indexes pk_i ON pk_i.object_id = t_pk.object_id AND pk_i.index_id = f.key_index_id
+                ORDER BY s_fk.name, t_fk.name, fc.constraint_column_id, f.name
                 "#,
             )
             .map_err(|e| self.map_sqlite_err(e))?;
@@ -592,12 +597,17 @@ impl Session {
             let fk_s: String = r.get(3).map_err(|e| self.map_sqlite_err(e))?;
             let fk_t: String = r.get(4).map_err(|e| self.map_sqlite_err(e))?;
             let fk_c: String = r.get(5).map_err(|e| self.map_sqlite_err(e))?;
-            let seq: i32 = r.get(6).map_err(|e| self.map_sqlite_err(e))?;
-            let upd: i32 = r.get(7).map_err(|e| self.map_sqlite_err(e))?;
-            let del: i32 = r.get(8).map_err(|e| self.map_sqlite_err(e))?;
+            let seq: i16 = r.get(6).map_err(|e| self.map_sqlite_err(e))?;
+            let upd: i16 = r.get(7).map_err(|e| self.map_sqlite_err(e))?;
+            let del: i16 = r.get(8).map_err(|e| self.map_sqlite_err(e))?;
             let fk_name: String = r.get(9).map_err(|e| self.map_sqlite_err(e))?;
-            let pk_name: String = r.get(10).map_err(|e| self.map_sqlite_err(e))?;
+            let pk_name: Option<String> = r.get(10).map_err(|e| self.map_sqlite_err(e))?;
 
+            if pk_owner.as_ref().is_some_and(|owner| !owner.eq_ignore_ascii_case(&pk_s))
+                || fk_owner.as_ref().is_some_and(|owner| !owner.eq_ignore_ascii_case(&fk_s))
+            {
+                continue;
+            }
             if let Some(p) = &pk_tbl
                 && !p.eq_ignore_ascii_case(&pk_t)
             {
@@ -617,11 +627,11 @@ impl Session {
                 SqlValue::String(fk_s),
                 SqlValue::String(fk_t),
                 SqlValue::String(fk_c),
-                SqlValue::SmallInt(seq as i16),
-                SqlValue::SmallInt(upd as i16),
-                SqlValue::SmallInt(del as i16),
+                SqlValue::SmallInt(seq),
+                rule(upd)?,
+                rule(del)?,
                 SqlValue::String(fk_name),
-                SqlValue::String(pk_name),
+                pk_name.map_or(SqlValue::Null, SqlValue::String),
                 SqlValue::SmallInt(7),
             ]);
         }
@@ -1289,8 +1299,10 @@ impl Session {
                     SELECT c.name, c.system_type_id, tp.name, c.max_length, c.precision, c.scale
                     FROM __sys_columns c
                     LEFT JOIN __sys_types tp ON tp.system_type_id = c.system_type_id AND tp.user_type_id = c.system_type_id
-                    WHERE c.object_id = ?1 AND c.is_primary_key = 1
-                    ORDER BY c.column_id
+                    JOIN __sys_indexes i ON i.object_id = c.object_id AND i.is_primary_key = 1
+                    JOIN __sys_index_columns k ON k.object_id = c.object_id AND k.index_id = i.index_id AND k.column_id = c.column_id
+                    WHERE c.object_id = ?1 AND k.is_included_column = 0
+                    ORDER BY k.key_ordinal
                     "#,
                 )
                 .map_err(|e| self.map_sqlite_err(e))?;

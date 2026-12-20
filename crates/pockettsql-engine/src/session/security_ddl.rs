@@ -430,6 +430,7 @@ impl Session {
             // SELECT INTO tables start generating them after the initial copy.
             if let Some(rows) = initial_rows {
                 pockettsql_binder::ddl::populate_new_table(&self.conn, &meta.physical_name, columns, rows)?;
+                pockettsql_catalog::schema::install_identity_state(&self.conn, &meta)?;
             }
             for (i, col) in columns.iter().enumerate() {
                 if let Some(rows) = initial_rows && col.sql_type == SqlType::RowVersion {

@@ -71,8 +71,10 @@ impl Session {
     pub(crate) fn identity_range(&self, object_id: i64, col: &ColumnCatalogMeta) -> Result<pockettsql_types::IdentityRange, SqlError> {
         // Acquire the writer before reading the counter. The statement
         // savepoint holds it until the physical insert advances the counter.
+        let state = pockettsql_catalog::schema::identity_state_table(object_id);
+        let sql = format!("UPDATE {state} SET last_value=last_value WHERE object_id=?1 RETURNING last_value");
         let last: Option<i64> = retry_busy(|| self.conn.query_row(
-            "UPDATE main.__sys_identity_state SET last_value=last_value WHERE object_id=?1 RETURNING last_value",
+            &sql,
             [object_id], |r| r.get(0),
         )).map_err(|e| self.map_sqlite_err(e))?;
         Ok(pockettsql_types::IdentityRange {
@@ -90,7 +92,7 @@ impl Session {
         dest: &ObjectName,
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
-        let bound = bind_select(sel, &self.conn, self)?;
+        let (bound, copied) = pockettsql_binder::binder::bind_select_into(sel, &self.conn, self)?;
         let rs = self.run_bound_query(&bound)?;
 
         let mut col_defs = Vec::with_capacity(bound.columns.len());
@@ -100,11 +102,12 @@ impl Session {
             } else {
                 c.name.clone()
             };
+            let identity = copied.filter(|id| id.ordinal == i).map(|id| (id.seed, id.increment));
             col_defs.push(ColumnDef {
                 name: cname,
                 sql_type: c.sql_type.clone(),
-                nullable: Some(c.nullable),
-                identity: None,
+                nullable: Some(identity.is_none() && c.nullable),
+                identity,
                 default: None,
                 is_primary_key: false,
                 is_unique: false,

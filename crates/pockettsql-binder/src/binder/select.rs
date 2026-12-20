@@ -7,12 +7,31 @@ pub fn bind_select(
     conn: &Connection,
     vars: &dyn SessionVarsView,
 ) -> Result<BoundQuery, SqlError> {
+    bind_select_into(stmt, conn, vars).map(|(bound, _)| bound)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct CopiedIdentity {
+    pub ordinal: usize,
+    pub seed: i64,
+    pub increment: i64,
+}
+
+pub fn bind_select_into(
+    stmt: &SelectStmt,
+    conn: &Connection,
+    vars: &dyn SessionVarsView,
+) -> Result<(BoundQuery, Option<CopiedIdentity>), SqlError> {
     let mut ctx = BindContext::new(conn, vars);
     let mut bound = lower_select(stmt, &mut ctx, vars.rowcount_limit())?;
     bound.params = std::mem::take(&mut ctx.params);
     bound.param_origins = std::mem::take(&mut ctx.param_origins);
     bound.has_volatile_sysvar = ctx.has_volatile_sysvar;
-    Ok(bound)
+    let copied = match &stmt.body {
+        SetExpr::Query(q) if q.into.is_some() => ctx.copied_identity,
+        _ => None,
+    };
+    Ok((bound, copied))
 }
 
 pub(super) fn lower_ctes_into_prefix(
@@ -583,6 +602,38 @@ fn nullify_inactive_group_expr(expr: &mut Expr, all_groups: &[Expr], active_set:
     }
 }
 
+// Use bound source names and projection positions, never output aliases.
+// An expression or a repeated direct projection cannot become a generator.
+fn copied_identity(q: &QuerySpec, aliases: &[(String, TableMeta)], scope: &[ScopeColumn]) -> Option<CopiedIdentity> {
+    let [source] = q.from.as_slice() else { return None };
+    let TableFactor::Table { name, .. } = &source.factor else { return None };
+    if !source.joins.is_empty() || name.parts.len() > 3 { return None; }
+    let [(_, table)] = aliases else { return None };
+    let id = table.columns.iter().find(|c| c.is_identity)?;
+    let mut result = None;
+    let mut offset = 0;
+    for item in &q.projection {
+        let (direct, width) = match item {
+            SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) =>
+                (scope.iter().position(|c| c.is_identity), scope.len()),
+            SelectItem::Expr { expr, .. } => {
+                let name = match expr {
+                    Expr::Ident(n) => Some(n),
+                    Expr::CompoundIdent(parts) => parts.last(),
+                    _ => None,
+                };
+                (name.filter(|n| n.eq_ignore_ascii_case(&id.name)).map(|_| 0), 1)
+            }
+        };
+        if let Some(i) = direct {
+            if result.is_some() { return None; }
+            result = Some(CopiedIdentity { ordinal: offset+i, seed: id.identity_seed, increment: id.identity_increment });
+        }
+        offset += width;
+    }
+    result
+}
+
 fn lower_query_spec(
     q: &QuerySpec,
     ctx: &mut BindContext<'_>,
@@ -1045,6 +1096,10 @@ fn lower_single_query_spec(
                 });
             }
         }
+    }
+
+    if q.into.is_some() {
+        ctx.copied_identity = copied_identity(q, &local_aliases, &scope);
     }
 
     let top_spec = if let Some(top) = &q.top {

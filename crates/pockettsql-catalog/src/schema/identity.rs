@@ -12,6 +12,15 @@ impl TableMeta {
     }
 }
 
+/// Negative object IDs belong to connection-private temporary storage.
+pub fn identity_state_table(oid: i64) -> &'static str {
+    if oid < 0 {
+        "temp.__pql_temp_identity_state"
+    } else {
+        "main.__sys_identity_state"
+    }
+}
+
 pub fn install_identity_state(conn: &Connection, table: &TableMeta) -> Result<(), SqlError> {
     let Some(id) = table.custom_identity() else {
         return Ok(());
@@ -22,6 +31,9 @@ pub fn install_identity_state(conn: &Connection, table: &TableMeta) -> Result<()
         ));
     }
     let oid = table.object_id;
+    let (schema, state) = identity_state_table(oid)
+        .split_once('.')
+        .expect("qualified counter table");
     let quote = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
     let col = quote(&id.name);
     let phys = quote(&table.physical_name);
@@ -33,9 +45,11 @@ pub fn install_identity_state(conn: &Connection, table: &TableMeta) -> Result<()
     let err = |e: rusqlite::Error| SqlError::internal(e.to_string());
     // On upgrade only surviving rows and a positive SQLite sequence can be recovered.
     let current = conn
-        .query_row(&format!("SELECT {agg}({col}) FROM main.{phys}"), [], |r| {
-            r.get::<_, rusqlite::types::Value>(0)
-        })
+        .query_row(
+            &format!("SELECT {agg}({col}) FROM {schema}.{phys}"),
+            [],
+            |r| r.get::<_, rusqlite::types::Value>(0),
+        )
         .map_err(err)?;
     let mut last = match current {
         rusqlite::types::Value::Null => None,
@@ -46,7 +60,7 @@ pub fn install_identity_state(conn: &Connection, table: &TableMeta) -> Result<()
         ),
         _ => return Err(SqlError::internal("Invalid stored identity.")),
     };
-    if id.identity_increment > 0 {
+    if oid >= 0 && id.identity_increment > 0 {
         let seq: Option<i64> = conn
             .query_row(
                 "SELECT MAX(seq) FROM main.sqlite_sequence WHERE name=?1",
@@ -56,17 +70,34 @@ pub fn install_identity_state(conn: &Connection, table: &TableMeta) -> Result<()
             .map_err(err)?;
         last = last.max(seq);
     }
-    conn.execute(
-        "INSERT INTO main.__sys_identity_state(object_id,last_value) VALUES(?1,?2)",
-        params![oid, last],
-    )
-    .map_err(err)?;
+    if oid < 0 {
+        conn.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS __pql_temp_identity_state(
+            object_id INTEGER PRIMARY KEY, physical_name TEXT NOT NULL,
+            last_value INTEGER CHECK(last_value IS NULL OR typeof(last_value)='integer'),
+            increment INTEGER NOT NULL);
+            DELETE FROM temp.__pql_temp_identity_state WHERE NOT EXISTS(
+                SELECT 1 FROM temp.sqlite_master WHERE type='table' AND name=physical_name);",
+        )
+        .map_err(err)?;
+        conn.execute(
+            "INSERT INTO temp.__pql_temp_identity_state VALUES(?1,?2,?3,?4)",
+            params![oid, table.physical_name, last, id.identity_increment],
+        )
+        .map_err(err)?;
+    } else {
+        conn.execute(
+            "INSERT INTO main.__sys_identity_state(object_id,last_value) VALUES(?1,?2)",
+            params![oid, last],
+        )
+        .map_err(err)?;
+    }
     // Record every physical insert, including explicit identities and bulk loads.
     // Rebuilds copy rows before reinstalling triggers, preserving deleted gaps.
     conn.execute_batch(&format!(
-        "CREATE TRIGGER main.__pql_identity_{oid} AFTER INSERT ON {phys}
+        "CREATE TRIGGER {schema}.\"__pql_identity_{oid}\" AFTER INSERT ON {phys}
          BEGIN
-            UPDATE __sys_identity_state SET last_value=NEW.{col}
+            UPDATE {state} SET last_value=NEW.{col}
              WHERE object_id={oid} AND (last_value IS NULL OR NEW.{col} {op} last_value);
          END;"
     ))

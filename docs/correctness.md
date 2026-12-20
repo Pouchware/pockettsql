@@ -93,8 +93,8 @@ local regression results. See [test commands](testing.md).
   lazy staging for ordinary eligible assignments.
 - Bind OUTPUT INTO as a separate assignment with its own parameters. Reuse
   normal conversion and width checks. A failing later row must unwind both
-  tables. Audit remaining raw physical writes, including INSERT EXEC result
-  assignment and table-valued function materialization.
+  tables. Audit remaining raw physical writes, including table-valued function
+  materialization. INSERT EXEC now uses typed assignment (see below).
 - Share checked numeric TDS conversion across rows, fast cells, variants and
   output parameters. Send money widths explicitly. Rust callers of the
   fallible row and value encoders must handle errors. Verify variant
@@ -453,3 +453,32 @@ Local tests cover short and wide lists, case variants and empty matches.
 The check uses the binder's ASCII case-insensitive identifiers. View
 aliases resolving to one column, case-sensitive catalogs and live
 error precedence remain unverified.
+
+### Transition expressions and materialized assignments
+
+UPDATE returned two NULL cells for subtraction and CASE. MERGE used a
+different partial interpreter and inferred source wildcards from target
+columns. Both now lower expressions once over parameterized row images.
+MERGE binds its action as NVARCHAR(10) and checks OUTPUT INTO conversions.
+Local tests verify values, source wildcard width, overflow rollback and
+empty-match rejection of aggregates. Capture single-row outputs in
+transition_output.sql so the oracle does not depend on DML row order.
+
+[SQL Server OUTPUT restrictions](https://learn.microsoft.com/en-us/sql/t-sql/queries/output-clause-transact-sql?view=sql-server-ver17)
+exclude aggregate functions and INSERT EXEC. The v0.67 scenario now
+checks error 483 and unchanged tables before running a valid INSERT EXEC.
+See [engine errors 158 and 483](https://learn.microsoft.com/en-us/sql/relational-databases/errors-events/database-engine-events-and-errors-0-to-999?view=sql-server-ver17).
+Subquery and window diagnostics, UDF restrictions, nullability, trigger
+restrictions, output destination permissions and large projection costs
+still require reference testing.
+
+INSERT EXEC used to truncate or pad procedure results when generating
+identities. Check every result shape, including empty results, before
+writing. Use RETURNING for actual trigger rows in place of a rowid range.
+Physical and INSTEAD OF inserts share VALUES and SELECT lowering. Stored
+procedure results and OUTPUT INTO use checked assignments for each
+source schema. Local tests cover rollback of a prior result and a
+procedure side effect, overflow, width checks and reordered columns.
+TypedOracleTests records procedure errors and checks persisted values.
+Pending live verification includes identity gaps after failure, TOP
+evaluation order, nested procedures, default columns and view triggers.

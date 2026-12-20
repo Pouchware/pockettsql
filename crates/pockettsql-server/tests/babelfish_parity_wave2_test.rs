@@ -2,7 +2,7 @@
 //!
 //! Exercises all Wave 1–4 capabilities over both `Engine`/`Session` and live MS-TDS wire protocol
 //! (ephemeral `127.0.0.1:0` server):
-//! - Scalar UDDTs, live `PacketType::BulkLoad` into `#temp`, `INSERT ... EXEC ... OUTPUT`,
+//! - Scalar UDDTs, live `PacketType::BulkLoad` into `#temp`, `INSERT ... EXEC`,
 //!   `EXEC ... WITH RESULT SETS`, trigger `UPDATE(col)` / `COLUMNS_UPDATED()`
 //! - Scrollable/local/global/variable/`CURSOR VARYING OUTPUT` cursors, `CURSOR_STATUS`,
 //!   `@@CURSOR_ROWS`, `@@PROCID`/`@@DBTS`/`@@TEXTSIZE`/`@@MAX_PRECISION`/`@@SERVICENAME`,

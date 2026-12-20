@@ -634,3 +634,17 @@ with the database on rename. Database-only backups retain committed
 values but do not include reservations. Cross-directory restore, loss
 of the allocation file, concurrent independent server processes,
 temporary counters and exact @@DBTS visibility need separate validation.
+
+The directory Go suite additionally checks a backup followed by writes,
+sp_renamedb and WITH REPLACE in the original directory. The restored row
+retains its backed-up token and the next write exceeds all previously
+issued tokens. Two live server processes also alternated twelve committed
+updates against one database, each observing the prior writer's value.
+Both schedules passed three runs. Alternation exercises stale leases,
+not simultaneous cross-process rollback or crash.
+
+Local debug Go BenchmarkStampUpdates on Apple M3 Pro, three runs of
+five directory-backed 5,000-row updates with Rust tests active, gave
+medians of 8.72 ms plain and 24.11 ms stamped. This compares the full
+trigger and allocation path against an unstamped table. It does not
+isolate the incremental cost of reserving ranges.

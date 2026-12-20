@@ -2,8 +2,11 @@ use super::format_mstvf::*;
 use super::helpers::*;
 use super::*;
 
-// Increment zero denotes SQLite-managed AUTOINCREMENT.
-type IdentitySnapshot = Vec<(i64, String, i64, i64)>;
+struct AllocationSnapshot {
+    rowversion: i64,
+    // Increment zero denotes SQLite-managed AUTOINCREMENT.
+    identities: Vec<(i64, String, i64, i64)>,
+}
 
 impl Session {
     pub fn reset_connection(&mut self, skip_tran: bool) -> Result<Option<(String, String)>, SqlError> {
@@ -467,9 +470,9 @@ impl Session {
 
     // AUTOINCREMENT is transactional in SQLite. SQL Server keeps allocated
     // identity numbers even when the corresponding rows are rolled back.
-    fn identity_counters(&self) -> rusqlite::Result<IdentitySnapshot> {
+    fn allocation_counters(&self) -> rusqlite::Result<Option<AllocationSnapshot>> {
         if self.conn.transaction_state(Some("main"))? != rusqlite::TransactionState::Write {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         let mut stmt = self.conn.prepare_cached(
             "SELECT t.object_id, t.physical_name, sq.seq, 0
@@ -485,14 +488,25 @@ impl Session {
              JOIN __sys_columns c ON c.object_id=t.object_id AND c.is_identity=1
              WHERE i.last_value IS NOT NULL",
         )?;
-        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?.collect()
+        let identities = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let rowversion = self.conn.query_row("SELECT val FROM main.__sys_rowversion_seq WHERE id=1", [], |r| r.get(0))?;
+        Ok(Some(AllocationSnapshot { rowversion, identities }))
     }
 
-    fn retain_identity_counters(
+    fn retain_allocation_counters(
         &self,
-        counters: rusqlite::Result<IdentitySnapshot>,
+        counters: rusqlite::Result<Option<AllocationSnapshot>>,
     ) -> Result<(), SqlError> {
-        for (oid, name, seq, increment) in counters.map_err(|e| self.map_sqlite_err(e))? {
+        let Some(snapshot) = counters.map_err(|e| self.map_sqlite_err(e))? else { return Ok(()); };
+        // OUTPUT may already have exposed an aborted token. Never lower a newer watermark.
+        if snapshot.rowversion > 0 {
+            retry_busy(|| self.conn.execute(
+                "UPDATE main.__sys_rowversion_seq SET val=?1 WHERE id=1 AND val<?1",
+                [snapshot.rowversion],
+            )).map_err(|e| self.map_sqlite_err(e))?;
+        }
+        for (oid, name, seq, increment) in snapshot.identities {
             if increment != 0 {
                 retry_busy(|| self.conn.execute(
                     "UPDATE main.__sys_identity_state SET last_value=?3
@@ -529,7 +543,7 @@ impl Session {
         if let Some(sp) = savepoint {
             if self.tx_sqlite_active {
                 let tv_snap = self.snapshot_table_vars();
-                let counters = self.identity_counters();
+                let counters = self.allocation_counters();
                 let escaped = sp.replace('"', "\"\"");
                 match self
                     .conn
@@ -538,7 +552,7 @@ impl Session {
                     Ok(()) => {
                         self.restore_table_vars(tv_snap);
                         self.reconcile_temp_tables()?;
-                        return self.retain_identity_counters(counters);
+                        return self.retain_allocation_counters(counters);
                     }
                     Err(e) if e.to_string().to_ascii_lowercase().contains("no such savepoint") => {
                         if self
@@ -581,14 +595,14 @@ impl Session {
         }
         let mut retained = Ok(());
         if self.tx_sqlite_active {
-            let counters = self.identity_counters();
+            let counters = self.allocation_counters();
             let tv_snap = self.snapshot_table_vars();
             self.conn.execute_batch("ROLLBACK").map_err(|e| self.map_sqlite_err(e))?;
             self.tx_sqlite_active = false;
             let _ = self.conn.execute_batch("PRAGMA foreign_keys = ON;");
             self.restore_table_vars(tv_snap);
             let reconciled = self.reconcile_temp_tables();
-            retained = reconciled.and(self.retain_identity_counters(counters));
+            retained = reconciled.and(self.retain_allocation_counters(counters));
         }
         self.trancount = 0;
         self.outer_tx_name = None;

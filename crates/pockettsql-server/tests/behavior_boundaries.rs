@@ -1576,3 +1576,28 @@ fn rowversion_triggers_follow_key_shadowing_and_column_replacement() {
     assert_ne!(sets[1][1], sets[2][1]);
     assert_eq!(sets[3], [vec![SqlValue::Int(2)]]);
 }
+
+#[test]
+fn rollback_restores_rows_without_recycling_observed_tokens() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE Watermarks(k INT, rv ROWVERSION);
+        INSERT Watermarks(k) VALUES(1)").unwrap();
+    for rollback in ["ROLLBACK", "ROLLBACK TRAN pointA; COMMIT"] {
+        let out = s.execute_batch(&format!("SELECT rv FROM Watermarks;
+            BEGIN TRAN; SAVE TRAN pointA;
+            UPDATE Watermarks SET k=k OUTPUT inserted.rv;
+            {rollback};
+            SELECT rv FROM Watermarks;
+            UPDATE Watermarks SET k=k OUTPUT inserted.rv;
+            SELECT rv FROM Watermarks")).unwrap();
+        let tokens: Vec<_> = out.into_iter().filter_map(|o| match o {
+            ExecOutput::ResultSet(r) => Some(r.rows[0][0].clone()), _ => None,
+        }).collect();
+        assert_eq!(tokens.len(), 5);
+        assert_eq!(tokens[0], tokens[2]);
+        assert_ne!(tokens[0], tokens[1]);
+        assert_ne!(tokens[1], tokens[3]);
+        assert_eq!(tokens[3], tokens[4]);
+    }
+}

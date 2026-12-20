@@ -1965,6 +1965,8 @@ fn derived_projection_scope_never_exposes_hidden_columns_or_loses_filters() {
         INSERT ScopeData VALUES(1,10),(2,20)").unwrap();
     for sql in [
         "SELECT d.hidden FROM (SELECT k FROM ScopeData) d",
+        "SELECT d.hidden FROM (SELECT k FROM ScopeData) d JOIN ScopeData b ON d.k=b.k",
+        "SELECT d.k FROM (SELECT k AS x FROM ScopeData) d JOIN ScopeData b ON d.x=b.k",
         "SELECT d.k FROM (SELECT k AS x FROM ScopeData) d",
         "SELECT d.k FROM (SELECT k,missing FROM ScopeData) d",
     ] {
@@ -1972,6 +1974,8 @@ fn derived_projection_scope_never_exposes_hidden_columns_or_loses_filters() {
     }
     for sql in [
         "SELECT d.* FROM (SELECT k AS x FROM ScopeData WHERE hidden=20) d",
+        "SELECT d.x FROM (SELECT k AS x FROM ScopeData WHERE hidden=20) d JOIN ScopeData b ON d.x=b.k",
+        "SELECT d.* FROM (SELECT k AS x FROM ScopeData WHERE hidden=20) d JOIN ScopeData b ON d.x=b.k",
         "SELECT d.x FROM (SELECT a.k AS x FROM (SELECT k FROM ScopeData WHERE k=2) a) d",
         "SELECT d.x FROM (SELECT k AS x FROM ScopeData WHERE hidden=20) d",
     ] {
@@ -2005,4 +2009,19 @@ fn projection_scope_rejects_duplicate_exposed_names_before_join_rewriting() {
         (SELECT 1 FROM Exposed a WHERE a.k=2) ORDER BY a.k").unwrap();
     assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(rs)
         if rs.rows == [vec![SqlValue::Int(1)], vec![SqlValue::Int(2)]])));
+}
+
+#[test]
+fn projection_scope_pushdown_preserves_ambiguity_and_wildcard_ownership() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE PushKeys(k INT, tag INT);
+        INSERT PushKeys VALUES(1,10),(2,20)").unwrap();
+    let sql = "SELECT d.k FROM (SELECT k FROM PushKeys) d
+        JOIN PushKeys b ON d.k=b.k WHERE k=1";
+    assert_eq!(s.execute_batch(sql).expect_err(sql).number, 209);
+    let out = s.execute_batch("SELECT d.k FROM
+        (SELECT a.* FROM PushKeys a JOIN PushKeys b ON a.k=b.k) d WHERE d.k=1").unwrap();
+    assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(rs)
+        if rs.rows == [vec![SqlValue::Int(1)]])));
 }

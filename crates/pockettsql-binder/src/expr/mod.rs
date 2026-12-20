@@ -257,6 +257,15 @@ pub fn lower_expr(
                 )
             };
 
+            let arithmetic = |sql: String| {
+                let sql_type = widen_numeric(&l.sql_type, &r.sql_type);
+                let sql = if sql_type == SqlType::Int && l.sql_type.is_integer() && r.sql_type.is_integer() {
+                    format!("tsql_checked_int({sql})")
+                } else {
+                    sql
+                };
+                Ok(BoundExpr { sql, sql_type, nullable })
+            };
             match op {
                 BinaryOp::Add => {
                     if (is_dt_arith(&l.sql_type)
@@ -301,11 +310,7 @@ pub fn lower_expr(
                             nullable,
                         })
                     } else {
-                        Ok(BoundExpr {
-                            sql: format!("(({}) + ({}))", l.sql, r.sql),
-                            sql_type: widen_numeric(&l.sql_type, &r.sql_type),
-                            nullable,
-                        })
+                        arithmetic(format!("(({}) + ({}))", l.sql, r.sql))
                     }
                 }
                 BinaryOp::Concat => {
@@ -342,11 +347,7 @@ pub fn lower_expr(
                             nullable,
                         })
                     } else {
-                        Ok(BoundExpr {
-                            sql: format!("(({}) - ({}))", l.sql, r.sql),
-                            sql_type: widen_numeric(&l.sql_type, &r.sql_type),
-                            nullable,
-                        })
+                        arithmetic(format!("(({}) - ({}))", l.sql, r.sql))
                     }
                 }
                 BinaryOp::Mul => {
@@ -361,11 +362,7 @@ pub fn lower_expr(
                             nullable,
                         })
                     } else {
-                        Ok(BoundExpr {
-                            sql: format!("(({}) * ({}))", l.sql, r.sql),
-                            sql_type: widen_numeric(&l.sql_type, &r.sql_type),
-                            nullable,
-                        })
+                        arithmetic(format!("(({}) * ({}))", l.sql, r.sql))
                     }
                 }
                 BinaryOp::Div => {
@@ -379,11 +376,7 @@ pub fn lower_expr(
                             nullable,
                         })
                     } else if l.sql_type.is_integer() && r.sql_type.is_integer() {
-                        Ok(BoundExpr {
-                            sql: format!("tsql_idiv({}, {})", l.sql, r.sql),
-                            sql_type: widen_numeric(&l.sql_type, &r.sql_type),
-                            nullable,
-                        })
+                        arithmetic(format!("tsql_idiv({}, {})", l.sql, r.sql))
                     } else {
                         let suppress = ctx.vars.arithignore()
                             || (!ctx.vars.arithabort() && !ctx.vars.ansi_warnings());

@@ -18,6 +18,8 @@ fn unique_nulls_and_integer_overflow() {
             ("UPDATE C SET y='a' WHERE y='b'", 2627),
             ("SELECT 2147483647 + 1", 8115),
             ("SELECT 50000 * 50000", 8115),
+            ("SELECT (2147483647 + 1) - 1", 8115),
+            ("SELECT (-2147483647 - 1) / (-1)", 8115),
         ] {
             let error = s.execute_batch(sql).expect_err(sql);
             assert_eq!(error.number, code, "{profile}: {sql} {error:?}");

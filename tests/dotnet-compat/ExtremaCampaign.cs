@@ -93,3 +93,40 @@ public sealed partial class TypedOracleTests
         }
     }
 }
+
+public sealed partial class TypedOracleTests
+{
+    [Fact]
+    public async Task ExtremaDecimalScale()
+    {
+        const string sql = """
+            SELECT GREATEST(CAST(1.1 AS DECIMAL(38,1)), CAST(2.22 AS DECIMAL(38,2))) AS hi,
+                   LEAST(CAST(1.11 AS DECIMAL(38,2)), CAST(1.2 AS DECIMAL(38,1))) AS lo,
+                   GREATEST(CAST(1 AS MONEY), CAST(2.2 AS DECIMAL(20,1))) AS money_result
+            """;
+        static async Task<string> Check(SqlConnection conn)
+        {
+            await using var cmd = new SqlCommand(sql,conn);
+            await using var reader = await cmd.ExecuteReaderAsync();
+            Assert.True(await reader.ReadAsync());
+            Assert.Equal(2.22m,reader.GetDecimal(0));
+            Assert.Equal(1.11m,reader.GetDecimal(1));
+            var schema = reader.GetColumnSchema().Select(c=>new {
+                c.ColumnName,c.DataTypeName,c.NumericPrecision,c.NumericScale
+            }).ToArray();
+            Assert.Equal(2,schema[0].NumericScale);
+            Assert.Equal(2,schema[1].NumericScale);
+            Assert.Equal(1,schema[2].NumericScale);
+            return JsonSerializer.Serialize(new {schema, values=Enumerable.Range(0,3).Select(i=>Cell(reader,i))});
+        }
+        await using var local = new SqlConnection(fx.ConnectionString(encrypt:false,pooling:false));
+        await local.OpenAsync();
+        var actual = await Check(local);
+        if (ReferenceConnection() is not string cs) return;
+        await using var reference = new SqlConnection(cs);
+        await reference.OpenAsync();
+        await VerifyReference(reference);
+        if (Environment.GetEnvironmentVariable("MSSQL_ORACLE_VERSION") is "2022" or "2025")
+            Assert.Equal(await Check(reference),actual);
+    }
+}

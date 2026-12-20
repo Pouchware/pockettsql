@@ -2830,3 +2830,19 @@ fn extrema_compare_by_declared_type_without_guessing_from_contents() {
     ]);
     assert_eq!(session.execute_batch("SELECT LEAST(2,'bad')").unwrap_err().number,245);
 }
+
+#[test]
+fn extrema_preserve_decimal_scale_at_the_precision_cap() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut session = engine.open_session("master", "sa").unwrap();
+    let output = session.execute_batch(
+        "SELECT GREATEST(CAST(1.1 AS DECIMAL(38,1)),CAST(2.22 AS DECIMAL(38,2))),
+                LEAST(CAST(1.11 AS DECIMAL(38,2)),CAST(1.2 AS DECIMAL(38,1))),
+                GREATEST(CAST(1.11 AS DECIMAL(38,2)),CAST(1.1 AS DECIMAL(38,1)),CAST(1.112 AS DECIMAL(38,3)))"
+    ).unwrap();
+    let ExecOutput::ResultSet(rs) = &output[0] else { panic!("missing rows") };
+    for (idx, (scale,value)) in [(2,"2.22"),(2,"1.11"),(3,"1.112")].into_iter().enumerate() {
+        assert_eq!(rs.columns[idx].sql_type, pockettsql_types::SqlType::Decimal {precision:38,scale});
+        assert_eq!(rs.rows[0][idx].to_display_string(),value);
+    }
+}

@@ -388,7 +388,11 @@ impl Session {
                 let prev_oid = self.current_dml_target_oid;
                 self.current_dml_verb = "INSERT";
                 self.current_dml_target_oid = target_oid;
-                let allocate = target_meta_opt.as_ref().is_some_and(|t| t.custom_identity().is_some());
+                let allocate = target_meta_opt.as_ref().is_some_and(|t| t.custom_identity().is_some())
+                    || ins.table.db_name().is_some()
+                    || ins.table.table_name().starts_with("##")
+                    || self.temp_tables.get(&ins.table.table_name().to_ascii_lowercase())
+                        .is_some_and(|t| t.custom_identity().is_some());
                 let res = self.with_constraint_guard(target_meta_opt.as_ref(), allocate || ins.output.is_some() || matches!(&ins.source, pockettsql_parser::InsertSource::Exec(_)), outputs, |session, out| {
                     session.exec_insert_with_triggers(ins, out)
                 });

@@ -1756,3 +1756,40 @@ fn select_into_identity_local_counters_survive_dml_rollback_and_reset() {
     }).collect();
     assert_eq!(rows, [14,11,97,20,14].map(|n| vec![vec![I(n)]]));
 }
+
+#[test]
+fn select_into_identity_global_uses_tempdb_even_when_object_ids_overlap() {
+    use SqlValue::Int as I;
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE LocalSeed(k INT IDENTITY(10,3),v INT);
+        INSERT LocalSeed(v) VALUES(1),(2);
+        SELECT * INTO ##SharedSeed FROM LocalSeed;
+        SELECT * INTO #PrivateSeed FROM LocalSeed").unwrap();
+    let mut peer = engine.open_session("master","sa").unwrap();
+    for (session, table, expected) in [
+        (&mut s,"##SharedSeed",16),
+        (&mut peer,"tempdb.dbo.##SharedSeed",19),
+    ] {
+        let out = session.execute_batch(&format!("INSERT {table}(v) OUTPUT inserted.k VALUES(8)")).unwrap();
+        assert!(out.iter().any(|o| matches!(o,ExecOutput::ResultSet(r) if r.rows==[vec![I(expected)]])));
+    }
+    let out = s.execute_batch("INSERT ##SharedSeed(v) OUTPUT inserted.k VALUES(9);
+        INSERT LocalSeed(v) OUTPUT inserted.k VALUES(5)").unwrap();
+    let rows: Vec<_> = out.into_iter().filter_map(|o| match o {
+        ExecOutput::ResultSet(r) => Some(r.rows), _ => None,
+    }).collect();
+    assert_eq!(rows,[vec![vec![I(22)]],vec![vec![I(16)]]]);
+    for target in ["#PrivateSeed","##SharedSeed"] {
+        assert_eq!(s.execute_batch(&format!("INSERT {target}(k,v) VALUES(42,2)")).unwrap_err().number,544);
+    }
+    s.execute_batch("SET IDENTITY_INSERT ##SharedSeed ON;
+        INSERT ##SharedSeed(k,v) VALUES(52,8);
+        SET IDENTITY_INSERT ##SharedSeed OFF").unwrap();
+    let after = peer.execute_batch("INSERT ##SharedSeed(v) OUTPUT inserted.k VALUES(8)").unwrap();
+    assert!(after.iter().any(|o| matches!(o, ExecOutput::ResultSet(r) if r.rows == [vec![I(55)]])));
+    s.execute_batch("CREATE DATABASE NoTarget").unwrap();
+    assert_eq!(s.execute_batch("INSERT NoTarget.dbo.LocalSeed(v) VALUES(99)").unwrap_err().number,208);
+    let out=s.execute_batch("SELECT COUNT(*) FROM LocalSeed").unwrap();
+    assert!(out.iter().any(|o| matches!(o,ExecOutput::ResultSet(r) if r.rows==[vec![I(3)]])));
+}

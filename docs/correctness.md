@@ -39,8 +39,39 @@ local regression results. See [test commands](testing.md).
    under concurrent commits and probe extreme rowids.
 6. Use UTF-16 units for bounded Unicode parameters, column capacity and
    NCHAR padding. ANSI code pages and session-specific truncation remain open.
-7. Never infer INSERT success from a tuple count. Deferred UPDATE still
-   needs assignment validation and replay failures need atomic cleanup.
+7. Defer writes only with proof of literal assignment safety and eligible
+   table constraints. Replay the complete queue in a fresh transaction.
+   Roll back failed replay before retrying and preserve logical depth.
+   Nested BEGIN changes depth only. Explicit savepoints survive inner COMMIT.
+8. Attach decimal collation to computed keys before sorting, grouping or
+   ranking. Compare MIN and MAX with the same ordering as the window.
+9. Publish encryption state after the storage operation succeeds. A failed
+   change must not route subsequent user SQL to master. Local fault injection
+   checks both catalog copies and the existing connection after error 33111.
+   A separate intermittent journal mode lock during a backup test remains
+   unexplained. Three subsequent backup and restart runs passed. Investigate
+   filegroup atomicity, busy readers, pooled handles and reopen failures.
+10. Positioned RPC writes use parameterized DML and OUTPUT. Update the cursor
+    image only after checking nested errors and affected rows. Cursor write
+    coverage is partial. It requires simple base-table projections with the
+    primary key. Unsupported shapes, LOCK, REFRESH and combined operations
+    raise PocketTSQL error 50000. A stale image raises 16934. Verify live
+    fetch-buffer-relative positioning, cursor visibility after rollback and
+    trigger behavior before expanding these claims.
+
+## Advertised feature review
+
+| Feature | Classification | Evidence and gaps |
+| --- | --- | --- |
+| TDS 7.4 and 8.0 | Partially compatible | Client suites exercise login, RPC and typed rows. Check ANSI code pages, precision and nullability with live servers. |
+| Procedures, triggers, TVPs, JSON, XML and windows | Partially compatible | Local fixtures and composed reports. Missing randomized cross-feature and live metadata comparisons. |
+| Identity allocation | Partially compatible | Explicit rollback, disconnect and competing writers covered in selected configurations. Check recovery, custom seeds, increments and bulk paths. |
+| Nullable unique keys | Partially compatible | Covered on newly created tables. Older schemas require recreation. |
+| SQL Server profiles and Azure | Implemented but unverified against live targets | Version-specific fixtures run locally. Azure requires a dedicated reference harness. |
+| Columnstore and memory-optimized storage | Known divergent | SQLite B-trees back accepted declarations. Native storage semantics are unsupported. |
+| CLR and native Windows SSPI | Unsupported | No execution support claimed. |
+| Server cursor operations | Partially compatible | See decision 10. |
+| Live storage configuration | Partially compatible | File-backed restore tests cover selected transitions. Crash-safe multi-file switching remains open. |
 
 ## Local measurements
 

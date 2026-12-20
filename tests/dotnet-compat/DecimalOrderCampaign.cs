@@ -56,7 +56,11 @@ public sealed partial class TypedOracleTests
         await using var local = new SqlConnection(fx.ConnectionString(encrypt:false, pooling:false));
         await local.OpenAsync();
         await using var reference = ReferenceConnection() is string cs ? new SqlConnection(cs) : null;
-        if (reference != null) await reference.OpenAsync();
+        if (reference != null)
+        {
+            await reference.OpenAsync();
+            await VerifyReference(reference);
+        }
         for (int trial = 0; trial < 12; trial++)
         {
             int precision = new[] { 12, 19, 38 }[trial % 3];

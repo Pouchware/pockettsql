@@ -154,6 +154,38 @@ jobs:
           name: release
           path: out/assets/
 
+  candidates:
+    if: github.event_name == 'workflow_dispatch'
+    needs: [check, build]
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: pockettsql-*
+          path: out/assets
+          merge-multiple: true
+      - name: Build and install package candidates locally
+        run: |
+          python3 distribution/stage.py out "$VERSION"
+          python3 distribution/clients.py out "$VERSION"
+          python3 -m venv out/venv
+          out/venv/bin/pip install --no-index out/clients/*.whl
+          npm install --ignore-scripts --no-audit --prefix out/js out/clients/*.tgz
+          for cli in out/venv/bin/pockettsql out/js/node_modules/.bin/pockettsql; do
+            test "$("$cli" --version)" = "pockettsql-server $VERSION"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package-candidates
+          path: |
+            out/clients/*.whl
+            out/clients/*.tgz
+            out/clients/*.json
+            out/clients/chocolatey/
+
   publish:
     needs: [check, stage, verify]
     if: needs.check.outputs.publish == 'true'

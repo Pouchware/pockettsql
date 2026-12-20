@@ -862,7 +862,7 @@ pub fn register_xml_udfs(conn: &Connection) -> rusqlite::Result<()> {
                         .map(|v| match v {
                             serde_json::Value::Null => None,
                             serde_json::Value::String(s) => {
-                                Some(crate::functions::decode_json_safe_display(&s))
+                                Some(s)
                             }
                             serde_json::Value::Number(n) => Some(n.to_string()),
                             serde_json::Value::Bool(b) => Some(if b { "1" } else { "0" }.to_string()),

@@ -2280,28 +2280,6 @@ fn compute_vector_norm(v: &[f32], norm_ty: &str) -> rusqlite::Result<f64> {
     }
 }
 
-fn insert_nested_json_path(
-    root: &mut serde_json::Map<String, serde_json::Value>,
-    dotted_key: &str,
-    val: serde_json::Value,
-) {
-    let mut parts = dotted_key.split('.').peekable();
-    let mut cur = root;
-    while let Some(part) = parts.next() {
-        if parts.peek().is_none() {
-            cur.insert(part.to_string(), val);
-            return;
-        }
-        let entry = cur
-            .entry(part.to_string())
-            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-        if !entry.is_object() {
-            *entry = serde_json::Value::Object(serde_json::Map::new());
-        }
-        cur = entry.as_object_mut().unwrap();
-    }
-}
-
 pub(super) fn format_rows_as_json_udf(spec_json: &str, rows_json: &str) -> Result<Value, String> {
     let spec: serde_json::Value =
         serde_json::from_str(spec_json).map_err(|e| format!("invalid FOR JSON spec: {e}"))?;
@@ -2334,7 +2312,7 @@ pub(super) fn format_rows_as_json_udf(spec_json: &str, rows_json: &str) -> Resul
 
     let mut row_strs = Vec::with_capacity(rows.len());
     for row_val in rows {
-        let mut cells: Vec<serde_json::Value> = if chunked {
+        let cells: Vec<serde_json::Value> = if chunked {
             let chunks = row_val
                 .as_array()
                 .ok_or_else(|| "expected chunk array row".to_string())?;
@@ -2351,11 +2329,10 @@ pub(super) fn format_rows_as_json_udf(spec_json: &str, rows_json: &str) -> Resul
                 .ok_or_else(|| "expected array row".to_string())?
                 .clone()
         };
-        if cells.len() < cols.len() {
-            cells.resize(cols.len(), serde_json::Value::Null);
+        if cells.len() != cols.len() {
+            return Err("FOR JSON row width differs from projection".into());
         }
-        let mut obj = serde_json::Map::new();
-        let mut auto_pairs: Vec<(String, serde_json::Value)> = Vec::new();
+        let mut row = for_json::Row::default();
         for (idx, (col_spec, cell)) in cols.iter().zip(cells).enumerate() {
             if cell.is_null() && !include_nulls {
                 continue;
@@ -2375,55 +2352,11 @@ pub(super) fn format_rows_as_json_udf(spec_json: &str, rows_json: &str) -> Resul
                 .get("kind")
                 .and_then(|v| v.as_str())
                 .unwrap_or("other");
-            let jv = match cell {
-                serde_json::Value::Null => serde_json::Value::Null,
-                serde_json::Value::Number(ref n) if kind == "bit" => {
-                    let b = n
-                        .as_i64()
-                        .map(|i| i != 0)
-                        .or_else(|| n.as_f64().map(|f| f != 0.0))
-                        .unwrap_or(false);
-                    serde_json::Value::Bool(b)
-                }
-                serde_json::Value::String(ref s) if kind == "json" => {
-                    let txt = if s.starts_with(BLOB_JSON_SENTINEL) {
-                        decode_json_safe_display(s)
-                    } else {
-                        s.clone()
-                    };
-                    serde_json::from_str::<serde_json::Value>(&txt)
-                        .unwrap_or(serde_json::Value::String(txt))
-                }
-                serde_json::Value::String(ref s) if s.starts_with(BLOB_JSON_SENTINEL) => {
-                    let disp = decode_json_safe_display(s);
-                    serde_json::Value::String(disp)
-                }
-                other => other,
-            };
-            if auto_mode {
-                auto_pairs.push((key, jv));
-            } else if key.contains('.') {
-                insert_nested_json_path(&mut obj, &key, jv);
-            } else {
-                obj.insert(key, jv);
-            }
+            let value = for_json::Cell::from_nested(cell, kind)?;
+            row.insert(&key, value, auto_mode)
+                .map_err(|e| format!("TSQL_ERR_{}_{}_{}:{}", e.number, e.severity, e.state, e.message))?;
         }
-        if auto_mode {
-            let mut s = String::from("{");
-            for (i, (k, v)) in auto_pairs.iter().enumerate() {
-                if i > 0 {
-                    s.push(',');
-                }
-                let k_json = serde_json::to_string(k).unwrap_or_else(|_| "\"\"".to_string());
-                s.push_str(&k_json);
-                s.push(':');
-                s.push_str(&v.to_string());
-            }
-            s.push('}');
-            row_strs.push(s);
-        } else {
-            row_strs.push(serde_json::Value::Object(obj).to_string());
-        }
+        row_strs.push(row.render());
     }
 
     if let Some(root_key) = root_opt {
@@ -2445,7 +2378,7 @@ pub(super) fn format_rows_as_json_udf(spec_json: &str, rows_json: &str) -> Resul
     Ok(Value::Text(format!("[{}]", row_strs.join(","))))
 }
 
-fn base64_encode_bytes(input: &[u8], url_safe: bool) -> String {
+pub(super) fn base64_encode_bytes(input: &[u8], url_safe: bool) -> String {
     const STD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     const URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let tbl = if url_safe { URL } else { STD };

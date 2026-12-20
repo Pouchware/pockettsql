@@ -1359,7 +1359,7 @@ pub(crate) fn lower_for_xml_scalar(
             } else {
                 c.name.clone()
             };
-            format!("tsql_json_safe(__fx.{})", sqlite_ident(&cname))
+            format!("tsql_display_cell(__fx.{})", sqlite_ident(&cname))
         })
         .collect();
     let sql = format!(
@@ -1481,6 +1481,8 @@ pub(crate) fn lower_for_json_scalar(
                 match &c.sql_type {
                     SqlType::Bit => "bit",
                     SqlType::UniqueIdentifier => "guid",
+                    SqlType::Money | SqlType::SmallMoney => "money",
+                    SqlType::Decimal { .. } => "decimal",
                     _ => "other",
                 }
             };
@@ -1497,7 +1499,12 @@ pub(crate) fn lower_for_json_scalar(
             } else {
                 c.name.clone()
             };
-            format!("tsql_json_safe(__fj.{})", sqlite_ident(&cname))
+            let col = sqlite_ident(&cname);
+            match c.sql_type {
+                SqlType::VarBinary(_) | SqlType::Binary(_) | SqlType::RowVersion =>
+                    format!("tsql_base64_encode(__fj.{col})"),
+                _ => format!("tsql_display_cell(__fj.{col})"),
+            }
         })
         .collect();
     let chunked = arr_args.len() > 80;

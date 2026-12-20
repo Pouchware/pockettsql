@@ -907,45 +907,19 @@ pub(super) fn format_resultset_as_json(
     }
     let mut row_strs = Vec::with_capacity(rs.rows.len());
     for row in &rs.rows {
-        let mut obj = serde_json::Map::new();
-        let mut auto_pairs: Vec<(String, serde_json::Value)> = Vec::new();
+        use pockettsql_catalog::functions::for_json::{Cell, Row};
+        if row.len() != rs.columns.len() {
+            return Err(SqlError::internal("FOR JSON row width differs from projection."));
+        }
+        let mut object = Row::default();
         for (idx, (col, val)) in rs.columns.iter().zip(row.iter()).enumerate() {
             if val.is_null() && !fj.include_null_values {
                 continue;
             }
-            let key = col.name.clone();
-            let jv = if json_flags.get(idx).copied().unwrap_or(false)
-                && let SqlValue::String(s) = val
-            {
-                serde_json::from_str::<serde_json::Value>(s)
-                    .unwrap_or_else(|_| sql_value_to_json(val))
-            } else {
-                sql_value_to_json(val)
-            };
-            if fj.auto_mode {
-                auto_pairs.push((key, jv));
-            } else if key.contains('.') {
-                insert_nested_json(&mut obj, &key, jv);
-            } else {
-                obj.insert(key, jv);
-            }
+            let cell = Cell::from_sql(val, &col.sql_type, json_flags.get(idx).copied().unwrap_or(false))?;
+            object.insert(&col.name, cell, fj.auto_mode)?;
         }
-        if fj.auto_mode {
-            let mut s = String::from("{");
-            for (i, (k, v)) in auto_pairs.iter().enumerate() {
-                if i > 0 {
-                    s.push(',');
-                }
-                let k_json = serde_json::to_string(k).unwrap_or_else(|_| "\"\"".to_string());
-                s.push_str(&k_json);
-                s.push(':');
-                s.push_str(&v.to_string());
-            }
-            s.push('}');
-            row_strs.push(s);
-        } else {
-            row_strs.push(serde_json::Value::Object(obj).to_string());
-        }
+        row_strs.push(object.render());
     }
     if fj.without_array_wrapper && fj.root.is_none() {
         if row_strs.is_empty() {
@@ -1135,53 +1109,6 @@ pub(super) fn format_resultset_as_xml_with_ns(
         fx.elements_xsinil,
         xml_namespaces,
     )
-}
-
-pub(super) fn insert_nested_json(
-    root: &mut serde_json::Map<String, serde_json::Value>,
-    dotted_key: &str,
-    val: serde_json::Value,
-) {
-    let mut parts = dotted_key.split('.').peekable();
-    let mut cur = root;
-    while let Some(part) = parts.next() {
-        if parts.peek().is_none() {
-            cur.insert(part.to_string(), val);
-            return;
-        }
-        let entry = cur
-            .entry(part.to_string())
-            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-        if !entry.is_object() {
-            *entry = serde_json::Value::Object(serde_json::Map::new());
-        }
-        cur = entry.as_object_mut().unwrap();
-    }
-}
-
-pub(super) fn sql_value_to_json(val: &SqlValue) -> serde_json::Value {
-    match val {
-        SqlValue::Null => serde_json::Value::Null,
-        SqlValue::Bit(b) => serde_json::Value::Bool(*b),
-        SqlValue::TinyInt(v) => serde_json::Value::Number((*v).into()),
-        SqlValue::SmallInt(v) => serde_json::Value::Number((*v).into()),
-        SqlValue::Int(v) => serde_json::Value::Number((*v).into()),
-        SqlValue::BigInt(v) => serde_json::Value::Number((*v).into()),
-        SqlValue::Real(f) => serde_json::Number::from_f64(*f as f64)
-            .map(serde_json::Value::Number)
-            .unwrap_or(serde_json::Value::Null),
-        SqlValue::Float(f) => serde_json::Number::from_f64(*f)
-            .map(serde_json::Value::Number)
-            .unwrap_or(serde_json::Value::Null),
-        SqlValue::Decimal(d) => {
-            if let Ok(n) = serde_json::from_str::<serde_json::Number>(&d.to_string()) {
-                serde_json::Value::Number(n)
-            } else {
-                serde_json::Value::String(d.to_string())
-            }
-        }
-        _ => serde_json::Value::String(val.to_display_string()),
-    }
 }
 
 pub(super) fn retry_busy<T, F>(mut op: F) -> Result<T, rusqlite::Error>

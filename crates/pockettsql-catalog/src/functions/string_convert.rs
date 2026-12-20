@@ -618,6 +618,17 @@ pub(super) fn register_string_and_convert_udfs(
             other => Ok(Value::Text(value_ref_to_string(other))),
         }
     })?;
+    reg_det(conn, "tsql_display_cell", 1, |ctx| {
+        let v = ctx.get_raw(0);
+        match v {
+            ValueRef::Blob(_) => Ok(Value::Text(value_ref_to_string(v))),
+            ValueRef::Text(t) => std::str::from_utf8(t).map(|s| Value::Text(s.to_owned()))
+                .map_err(|e| rusqlite::Error::UserFunctionError(e.into())),
+            ValueRef::Null => Ok(Value::Null),
+            ValueRef::Integer(i) => Ok(Value::Integer(i)),
+            ValueRef::Real(f) => Ok(Value::Real(f)),
+        }
+    })?;
     reg_det(conn, "tsql_json_safe", 1, |ctx| {
         match ctx.get_raw(0) {
             ValueRef::Null => Ok(Value::Null),

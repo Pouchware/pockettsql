@@ -125,5 +125,35 @@ local regression results. See [test commands](testing.md).
   failed reset must prevent dispatch of the associated request. The inline
   path closes the connection on failure. Buffered dispatch sends an error.
 - Checked TDS encoders reject invalid GUID and temporal representations and
-  overlong binary payloads. Legacy datetime metadata, fractional scales,
-  variant properties and RPC return status remain open.
+  overlong binary payloads. Live temporal comparisons, variant properties and RPC return status remain open.
+
+## Temporal, scalar and catalog audit
+
+| Behavior | Classification | Evidence and next check |
+| --- | --- | --- |
+| TIME, DATETIME2, DATETIMEOFFSET | Partially compatible | Local SqlClient checks every scale, four offsets, NULL and following column alignment. Verify rounding before storage and year overflow against live servers. |
+| DATETIME, SMALLDATETIME | Partially compatible | Native wire types, pre-1900 dates, minute maximum, rollover and fractional tick tests. Check conversion from higher precision inputs at half ticks. |
+| Decimal RPC | Partially compatible | 42 signed boundary values through SqlClient and malformed wire tests. Check errors and TVP precision against live servers. |
+| Migration verification | Partially compatible | Exact time-of-day, date, offset, text and float checks for tables up to 2,000 rows. Larger tables currently receive count checks only. Audit BACPAC temporal scales and nullable field widths separately. |
+| OBJECT_ID, PARSENAME | Partially compatible | Local schema, escaped delimiters, prepared temp lookups and type filters. Other database catalogs, global temporary tables, metadata visibility, non-dbo defaults and collation profiles need verification. |
+| Temporary DDL rollback | Partially compatible | DROP, recreate, savepoint rollback, full rollback and commit checked on a single connection. Check ALTER, disconnect, nested procedure scope and reset failures. |
+
+### Decisions
+
+- TDS date/time layout depends on the declared type and scale. Keep UTC
+  wire fields separate from local DATETIMEOFFSET fields. Ordinary RPC,
+  fast RPC, client reads and variants share checked decoding. Reject invalid
+  lengths, offsets and ticks before constructing a value. The legacy types
+  reuse the engine's rounding rules and retain their native wire types.
+- Decode unsigned decimal magnitude before applying the sign. An out-of-range
+  magnitude must fail before conversion to a signed representation. Validate
+  decimal metadata, sign and target precision in the shared scalar reader.
+- Resolve OBJECT_ID at execution, including prepared statements. Preserve
+  quoted name boundaries. A table name containing a dot used to be parsed
+  as an attached database reference. Schema and table pairs could also share
+  the same physical name. New ambiguous names use a distinct encoded
+  namespace. Existing catalogs continue using their stored physical names.
+- On rollback, identify temporary tables by physical storage identity.
+  A name can be dropped and reused with a different schema in the same
+  transaction. Retain dropped metadata until the outer transaction ends
+  and reconcile it against SQLite's restored temporary tables.

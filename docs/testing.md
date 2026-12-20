@@ -160,3 +160,15 @@ The independent scope campaign runs 32 query trees per seed and removes
 layers while retaining the failure category. Replay a reported seed by
 running the corresponding NestedScopeCampaign theory case. The local
 integer model checks values. Only the live run compares SQL Server metadata.
+
+### Temporal, numeric and catalog checks
+
+`TemporalWireScales` checks declared scales 0 through 7 and DATETIMEOFFSET
+parameters crossing date boundaries. `DecimalRpcBoundaries` uses SqlDecimal
+limbs, sign and scale for 42 signed extremes at seven precisions.
+`OrderedWorkloads` creates distinct tables with potentially colliding
+physical names. It prepares a temporary object lookup, drops and recreates
+the table, rolls back to a savepoint and then rolls back the transaction.
+It checks identity within each session because two servers may choose
+different object IDs. The optional Microsoft reference run uses an isolated
+database for these DDL cases.

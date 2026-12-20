@@ -20,8 +20,8 @@ pub(super) fn expand_select_items(
                 }
                 for (i, r) in visible_rels.iter().enumerate() {
                     for c in &r.table_meta.columns {
-                        if c.is_computed {
-                            continue;
+                        if !r.col_alias_map.is_empty() {
+                            return None;
                         }
                         let col_low = c.name.to_ascii_lowercase();
                         referenced_cols[i].insert(col_low.clone());
@@ -41,10 +41,10 @@ pub(super) fn expand_select_items(
                 let (i, r) = visible_rels
                     .iter()
                     .enumerate()
-                    .find(|(_, r)| r.alias_lower == q || r.table_meta.table_name.eq_ignore_ascii_case(&q))?;
+                    .find(|(_, r)| r.alias_lower == q)?;
                 for c in &r.table_meta.columns {
-                    if c.is_computed {
-                        continue;
+                    if !r.col_alias_map.is_empty() {
+                        return None;
                     }
                     let col_low = c.name.to_ascii_lowercase();
                     referenced_cols[i].insert(col_low.clone());
@@ -57,7 +57,13 @@ pub(super) fn expand_select_items(
             }
             SelectItem::Expr { expr, alias } => {
                 let can_expr = resolve_and_canonicalize_expr(expr, rels, referenced_cols)?;
-                let (ty, nullable) = infer_expr_type(&can_expr, rels);
+                let (ty, nullable, identity) = match projection_origin(&can_expr, rels) {
+                    Some((r, c)) => (c.sql_type.clone(), r.null_extended || c.nullable, c.is_identity),
+                    None => {
+                        let (ty, nullable) = infer_expr_type(&can_expr, rels);
+                        (ty, nullable, false)
+                    }
+                };
                 let out_name = alias.clone().unwrap_or_else(|| match expr {
                     Expr::Ident(c) => c.clone(),
                     Expr::CompoundIdent(p) => p.last().cloned().unwrap_or_default(),
@@ -68,7 +74,7 @@ pub(super) fn expand_select_items(
                 } else {
                     can_expr
                 };
-                items.push((eval_expr, ColumnMeta::new(out_name, ty, nullable, false)));
+                items.push((eval_expr, ColumnMeta::new(out_name, ty, nullable, identity)));
             }
         }
     }

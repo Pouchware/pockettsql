@@ -88,6 +88,7 @@ pub(super) fn build_plan_internal(
         matches!(t.factor, TableFactor::Derived { .. })
             || t.joins.iter().any(|j| matches!(j.right, TableFactor::Derived { .. }))
     });
+    if has_derived && has_sublinks { return None; }
     let has_agg = !q.group_by.is_empty()
         || q.having.is_some()
         || q.projection.iter().any(|item| match item {
@@ -276,6 +277,7 @@ pub(super) fn build_plan_internal(
                 if !expr_is_supported(inner_proj) || expr_contains_agg(inner_proj) {
                     return None;
                 }
+                if matches!(sq.from[0].factor, TableFactor::Derived { .. }) { return None; }
                 let ext_sub = extract_rel_from_factor(&sq.from[0].factor, conn, vars)?;
                 let orig_sub_alias = ext_sub.alias.to_ascii_lowercase();
                 let sub_idx = rels.len();
@@ -399,6 +401,7 @@ pub(super) fn build_plan_internal(
                 {
                     return None;
                 }
+                if matches!(sq.from[0].factor, TableFactor::Derived { .. }) { return None; }
                 let ext_sub = extract_rel_from_factor(&sq.from[0].factor, conn, vars)?;
                 let orig_sub_alias = ext_sub.alias.to_ascii_lowercase();
                 let sub_idx = rels.len();
@@ -529,12 +532,14 @@ pub(super) fn build_plan_internal(
 
     // Rebind derived inner WHERE clauses onto rel.base_filters
     for (rel_idx, dw) in derived_wheres {
+        // WHERE binds to the input relation, before projection aliases exist.
+        let projection = std::mem::take(&mut rels[rel_idx].col_alias_map);
         let can = resolve_and_canonicalize_expr(
             &dw,
             &rels[rel_idx..=rel_idx],
             &mut referenced_cols[rel_idx..=rel_idx],
-        )
-        .or_else(|| resolve_and_canonicalize_expr(&dw, &rels, &mut referenced_cols))?;
+        )?;
+        rels[rel_idx].col_alias_map = projection;
         split_conjuncts(&can, &mut rels[rel_idx].base_filters);
     }
 

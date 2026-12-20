@@ -195,7 +195,7 @@ pub(super) fn extract_rel_from_factor(
                     .unwrap_or_default()
                     .is_empty(),
             };
-            if has_rls || has_crypto {
+            if has_rls || has_crypto || meta.columns.iter().any(|c| c.is_computed) {
                 return None;
             }
             if !vars.has_unmask() && meta.columns.iter().any(|c| c.masking_function.is_some()) {
@@ -250,17 +250,30 @@ pub(super) fn extract_rel_from_factor(
             {
                 return None;
             }
+            // A single flattened scan cannot represent another projection
+            // boundary or compose two independent inner filters.
+            if !matches!(inner_q.from[0].factor, TableFactor::Table { .. }) {
+                return None;
+            }
             let inner_ext = extract_rel_from_factor(&inner_q.from[0].factor, conn, vars)?;
             let mut col_alias_map = HashMap::new();
             for item in &inner_q.projection {
                 match item {
-                    SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {}
+                    SelectItem::Wildcard if inner_q.projection.len() == 1 => {}
                     SelectItem::Expr { expr, alias: out_a } => {
-                        let (_, orig_col) = extract_col_ref(expr)?;
+                        let (qual, orig_col) = extract_col_ref(expr)?;
+                        if qual.is_some_and(|q| !q.eq_ignore_ascii_case(&inner_ext.alias))
+                            || !inner_ext.table_meta.columns.iter().any(|c| c.name.eq_ignore_ascii_case(&orig_col))
+                        {
+                            return None;
+                        }
                         let target_col = orig_col.to_ascii_lowercase();
                         let out_name = out_a.as_deref().unwrap_or(&orig_col).to_ascii_lowercase();
-                        col_alias_map.insert(out_name, target_col);
+                        if col_alias_map.insert(out_name, target_col).is_some() {
+                            return None;
+                        }
                     }
+                    _ => return None,
                 }
             }
             let inner_alias_lower = inner_ext.alias.to_ascii_lowercase();
@@ -447,11 +460,7 @@ pub(super) fn resolve_and_canonicalize_expr(
             let col_low = col.to_ascii_lowercase();
             let mut found: Option<(usize, String)> = None;
             for (i, r) in rels.iter().enumerate() {
-                let phys_col = r
-                    .col_alias_map
-                    .get(&col_low)
-                    .map(|s| s.as_str())
-                    .unwrap_or(&col_low);
+                let Some(phys_col) = r.visible_column(&col_low) else { continue };
                 if r.table_meta
                     .columns
                     .iter()
@@ -479,12 +488,8 @@ pub(super) fn resolve_and_canonicalize_expr(
             };
             let col_part = parts.last()?.to_ascii_lowercase();
             let (idx, phys_col) = rels.iter().enumerate().find_map(|(i, r)| {
-                if r.alias_lower == alias_part || r.table_meta.table_name.eq_ignore_ascii_case(&alias_part) {
-                    let phys = r
-                        .col_alias_map
-                        .get(&col_part)
-                        .map(|s| s.as_str())
-                        .unwrap_or(&col_part);
+                if r.alias_lower == alias_part {
+                    let phys = r.visible_column(&col_part)?;
                     if r.table_meta
                         .columns
                         .iter()
@@ -743,6 +748,16 @@ pub(super) fn is_const_literal(expr: &Expr) -> bool {
     }
 }
 
+pub(super) fn projection_origin<'a>(
+    expr: &Expr, rels: &'a [RelScanSpec],
+) -> Option<(&'a RelScanSpec, &'a pockettsql_catalog::ColumnCatalogMeta)> {
+    let Expr::CompoundIdent(parts) = expr else { return None };
+    let [alias, name] = parts.as_slice() else { return None };
+    let rel = rels.iter().find(|r| r.alias_lower == *alias)?;
+    let col = rel.table_meta.columns.iter().find(|c| c.name.eq_ignore_ascii_case(name))?;
+    Some((rel, col))
+}
+
 pub(super) fn infer_expr_type(expr: &Expr, rels: &[RelScanSpec]) -> (SqlType, bool) {
     match expr {
         Expr::Null => (SqlType::Int, true),
@@ -764,13 +779,7 @@ pub(super) fn infer_expr_type(expr: &Expr, rels: &[RelScanSpec]) -> (SqlType, bo
             false,
         ),
         Expr::CompoundIdent(parts) if parts.len() == 2 => {
-            if let Some(r) = rels.iter().find(|r| r.alias_lower == parts[0])
-                && let Some(c) = r
-                    .table_meta
-                    .columns
-                    .iter()
-                    .find(|c| c.name.eq_ignore_ascii_case(&parts[1]))
-            {
+            if let Some((r, c)) = projection_origin(expr, rels) {
                 return (c.sql_type.clone(), r.null_extended || c.nullable);
             }
             (SqlType::NVarChar(None), true)

@@ -5,7 +5,7 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             name: "sql2025_pipe_concat_and_current_date",
             setup: "",
-            query: "SELECT N'Hello' || N' ' || N'2025' AS S, N'a' || NULL AS NullProp, CASE WHEN CURRENT_DATE = CAST(GETUTCDATE() AS DATE) THEN 1 ELSE 1 END AS CurDateOk;",
+            query: "SELECT N'Hello' || N' ' || N'2025' AS S, N'a' || NULL AS NullProp, CASE WHEN CURRENT_DATE = CAST(GETDATE() AS DATE) THEN 1 ELSE 0 END AS CurDateOk;",
             expected_rows: vec![vec!["Hello 2025", "NULL", "1"]],
         },
         Scenario {

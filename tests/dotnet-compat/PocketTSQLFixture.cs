@@ -25,7 +25,14 @@ public sealed class PocketTSQLServerFixture : IAsyncLifetime
         Port = GetFreeTcpPort();
         var repoRoot = FindRepoRoot();
         var exeName = OperatingSystem.IsWindows() ? "pockettsql-server.exe" : "pockettsql-server";
-        var binPath = Path.Combine(repoRoot, "target", "debug", exeName);
+        var target = Environment.GetEnvironmentVariable("CARGO_TARGET_DIR") ?? "target";
+        var binPath = Path.Combine(repoRoot, target, "debug", exeName);
+        var profile = Environment.GetEnvironmentVariable("MSSQL_ORACLE_VERSION");
+        var profileArg = profile switch {
+            null or "" => "",
+            "2022" or "2025" => $" --sql-version {profile}",
+            _ => throw new ArgumentException("Unknown oracle profile.")
+        };
         if (!File.Exists(binPath))
         {
             throw new InvalidOperationException($"pockettsql-server binary not found at {binPath}. Run 'cargo build --bin pockettsql-server' first.");
@@ -36,7 +43,7 @@ public sealed class PocketTSQLServerFixture : IAsyncLifetime
             StartInfo = new ProcessStartInfo
             {
                 FileName = binPath,
-                Arguments = $"--host 127.0.0.1 --port {Port} --memory",
+                Arguments = $"--host 127.0.0.1 --port {Port} --memory{profileArg}",
                 WorkingDirectory = repoRoot,
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
@@ -94,7 +101,7 @@ public sealed class PocketTSQLServerFixture : IAsyncLifetime
         return ((IPEndPoint)listener.LocalEndpoint).Port;
     }
 
-    private static string FindRepoRoot()
+    internal static string FindRepoRoot()
     {
         var dir = new DirectoryInfo(AppContext.BaseDirectory);
         while (dir is not null)

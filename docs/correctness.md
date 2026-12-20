@@ -684,3 +684,34 @@ The shift review workload checks 288 occupancy variants, plus exact
 ordered rows and metadata through the SqlClient oracle. Local success
 does not establish SQL Server parity for mixed collations or numeric
 types, or guarantee parity of recursive CTEs.
+
+### Identity inheritance and catalog ownership
+
+Direct projections from one bound base table carry identity ordinal,
+seed and increment into CREATE. Wildcards and aliases use source
+positions. Reject inheritance for joins, set operations, computed
+projections, duplicate direct projections and remote sources. The
+[SQL Server SELECT INTO rules](https://learn.microsoft.com/en-us/sql/t-sql/queries/select-into-clause-transact-sql?view=sql-server-ver17)
+motivate this split. Destination values initialize an independent counter
+after the row copy, without transferring the primary key. The SqlClient
+oracle records the first generated value for filtered, empty, renamed
+and local temporary copies. Live confirmation remains pending.
+
+An INSERT target must retain its catalog. A bare object ID can select a
+completely unrelated identity counter in main. Global temp inserts into
+a copy of IDENTITY(10,3) produced 16 twice when the source and tempdb
+object IDs matched. The binder now retains the resolved storage alias,
+and a missing external target cannot fall through to a same-named local
+table. A local temporary table uses session-private state. Test explicit
+INSERT, identity override, truncation, reseeding, independent sessions
+and rollback separately. Derived-table, CTE and view identity lineage,
+temporary IDENT_CURRENT, explicit IDENTITY() projections and exact
+metadata parity remain open.
+
+Rollback also has to record the owning catalog. The two-client directory
+fixture previously reused global ID 31 after rollback instead of advancing
+to 38. Snapshot each writable attached catalog before rollback and restore
+only its surviving counters. Preserve local temp stamps and identity
+positions when their tables survive. The directory fixture passed three
+repeats after the change. The embedded test combines three independent
+generators and verifies both full and named rollback.

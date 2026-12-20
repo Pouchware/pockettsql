@@ -3,6 +3,7 @@ use super::helpers::*;
 use super::*;
 
 struct AllocationSnapshot {
+    schema: String,
     rowversion: i64,
     // Increment zero denotes SQLite-managed AUTOINCREMENT.
     identities: Vec<(i64, String, i64, i64)>,
@@ -470,49 +471,73 @@ impl Session {
 
     // AUTOINCREMENT is transactional in SQLite. SQL Server keeps allocated
     // identity numbers even when the corresponding rows are rolled back.
-    fn allocation_counters(&self) -> rusqlite::Result<Option<AllocationSnapshot>> {
-        let has_temp = self.temp_tables.values().chain(self.dropped_temps.values())
-            .any(|table| table.custom_identity().is_some());
-        if !has_temp && self.conn.transaction_state(Some("main"))? != rusqlite::TransactionState::Write {
-            return Ok(None);
+    fn allocation_counters(&self) -> rusqlite::Result<Vec<AllocationSnapshot>> {
+        let mut snapshots = Vec::new();
+        let attached = self.attached_dbs.borrow();
+        for alias in std::iter::once("main").chain(attached.values().map(String::as_str)) {
+            if self.conn.transaction_state(Some(alias))? != rusqlite::TransactionState::Write {
+                continue;
+            }
+            let schema = sqlite_ident(alias);
+            let mut stmt = self.conn.prepare_cached(&format!(
+                "SELECT t.object_id, t.physical_name, sq.seq, 0
+                 FROM {schema}.sqlite_sequence sq
+                 JOIN {schema}.__sys_tables t ON t.physical_name = sq.name
+                 JOIN {schema}.__sys_columns c ON c.object_id = t.object_id
+                 WHERE t.is_user_table = 1 AND c.is_identity = 1
+                   AND c.identity_increment > 0 AND sq.seq IS NOT NULL
+                   AND NOT EXISTS(SELECT 1 FROM {schema}.__sys_identity_state i WHERE i.object_id=t.object_id)
+                 UNION ALL
+                 SELECT t.object_id,t.physical_name,i.last_value,c.identity_increment
+                 FROM {schema}.__sys_identity_state i JOIN {schema}.__sys_tables t ON t.object_id=i.object_id
+                 JOIN {schema}.__sys_columns c ON c.object_id=t.object_id AND c.is_identity=1
+                 WHERE i.last_value IS NOT NULL"
+            ))?;
+            let identities = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let rowversion = self.conn.query_row(
+                &format!("SELECT val FROM {schema}.__sys_rowversion_seq WHERE id=1"), [], |r| r.get(0))?;
+            snapshots.push(AllocationSnapshot { schema, rowversion, identities });
         }
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT t.object_id, t.physical_name, sq.seq, 0
-             FROM main.sqlite_sequence sq
-             JOIN main.__sys_tables t ON t.physical_name = sq.name
-             JOIN main.__sys_columns c ON c.object_id = t.object_id
-             WHERE t.is_user_table = 1 AND c.is_identity = 1
-               AND c.identity_increment > 0 AND sq.seq IS NOT NULL
-               AND NOT EXISTS(SELECT 1 FROM __sys_identity_state i WHERE i.object_id=t.object_id)
-             UNION ALL
-             SELECT t.object_id,t.physical_name,i.last_value,c.identity_increment
-             FROM __sys_identity_state i JOIN __sys_tables t ON t.object_id=i.object_id
-             JOIN __sys_columns c ON c.object_id=t.object_id AND c.is_identity=1
-             WHERE i.last_value IS NOT NULL",
-        )?;
-        let mut identities = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        if has_temp {
-            let mut temp = self.conn.prepare_cached(
-                "SELECT object_id,physical_name,last_value,increment FROM temp.__pql_temp_identity_state WHERE last_value IS NOT NULL"
-            )?;
-            for row in temp.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))? {
-                identities.push(row?);
+        if !self.temp_tables.is_empty() || !self.dropped_temps.is_empty() {
+            let mut identities = Vec::new();
+            if self.has_temp_storage("__pql_temp_identity_state")? {
+                let mut temp = self.conn.prepare_cached(
+                    "SELECT object_id,physical_name,last_value,increment FROM temp.__pql_temp_identity_state WHERE last_value IS NOT NULL"
+                )?;
+                for row in temp.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))? {
+                    identities.push(row?);
+                }
+            }
+            let rowversion = if self.has_temp_storage("__pql_temp_stamps")? {
+                self.conn.query_row("SELECT val FROM temp.__pql_temp_stamps WHERE id=1", [], |r| r.get(0))?
+            } else { 0 };
+            if rowversion > 0 || !identities.is_empty() {
+                snapshots.push(AllocationSnapshot { schema: "temp".into(), rowversion, identities });
             }
         }
-        let rowversion = self.conn.query_row("SELECT val FROM main.__sys_rowversion_seq WHERE id=1", [], |r| r.get(0))?;
-        Ok(Some(AllocationSnapshot { rowversion, identities }))
+        Ok(snapshots)
     }
 
-    fn retain_allocation_counters(
-        &self,
-        counters: rusqlite::Result<Option<AllocationSnapshot>>,
-    ) -> Result<(), SqlError> {
-        let Some(snapshot) = counters.map_err(|e| self.map_sqlite_err(e))? else { return Ok(()); };
+    fn has_temp_storage(&self, name: &str) -> rusqlite::Result<bool> {
+        self.conn.query_row("SELECT EXISTS(SELECT 1 FROM temp.sqlite_master WHERE type='table' AND name=?1)",
+            [name], |r| r.get(0))
+    }
+
+    fn retain_allocation_counters(&self, counters: Vec<AllocationSnapshot>) -> Result<(), SqlError> {
+        for snapshot in counters {
+            self.retain_catalog_counters(snapshot)?;
+        }
+        Ok(())
+    }
+
+    fn retain_catalog_counters(&self, snapshot: AllocationSnapshot) -> Result<(), SqlError> {
+        let schema = snapshot.schema;
         // OUTPUT may already have exposed an aborted token. Never lower a newer watermark.
-        if snapshot.rowversion > 0 {
+        if snapshot.rowversion > 0 && (schema != "temp" || self.has_temp_storage("__pql_temp_stamps").map_err(|e| self.map_sqlite_err(e))?) {
+            let table = if schema == "temp" { "temp.__pql_temp_stamps".into() } else { format!("{schema}.__sys_rowversion_seq") };
             retry_busy(|| self.conn.execute(
-                "UPDATE main.__sys_rowversion_seq SET val=?1 WHERE id=1 AND val<?1",
+                &format!("UPDATE {table} SET val=?1 WHERE id=1 AND val<?1"),
                 [snapshot.rowversion],
             )).map_err(|e| self.map_sqlite_err(e))?;
         }
@@ -520,8 +545,7 @@ impl Session {
             if oid < 0 {
                 // The table and the counter itself can both disappear on
                 // rollback of a declaration. Never resurrect either object.
-                if self.conn.query_row("SELECT EXISTS(SELECT 1 FROM temp.sqlite_master WHERE type='table' AND name=?1)",
-                    [&name], |r| r.get::<_,bool>(0)).map_err(|e| self.map_sqlite_err(e))? {
+                if self.has_temp_storage(&name).map_err(|e| self.map_sqlite_err(e))? {
                     self.conn.execute(
                         "UPDATE temp.__pql_temp_identity_state SET last_value=?3
                          WHERE object_id=?1 AND physical_name=?2 AND
@@ -533,10 +557,10 @@ impl Session {
             }
             if increment != 0 {
                 retry_busy(|| self.conn.execute(
-                    "UPDATE main.__sys_identity_state SET last_value=?3
-                     WHERE object_id=?1 AND EXISTS(SELECT 1 FROM main.__sys_tables
+                    &format!("UPDATE {schema}.__sys_identity_state SET last_value=?3
+                     WHERE object_id=?1 AND EXISTS(SELECT 1 FROM {schema}.__sys_tables
                        WHERE object_id=?1 AND physical_name=?2)
-                     AND (last_value IS NULL OR (?4>0 AND last_value<?3) OR (?4<0 AND last_value>?3))",
+                     AND (last_value IS NULL OR (?4>0 AND last_value<?3) OR (?4<0 AND last_value>?3))"),
                     params![oid, name, seq, increment],
                 )).map_err(|e| self.map_sqlite_err(e))?;
                 continue;
@@ -544,11 +568,11 @@ impl Session {
             // Do not resurrect rolled-back tables or lower a newer counter.
             // sqlite_sequence.name is not UNIQUE, so reuse the rowid if present.
             retry_busy(|| self.conn.execute(
-                "INSERT OR REPLACE INTO main.sqlite_sequence(rowid, name, seq)
-                 SELECT sq.rowid, t.physical_name, ?3 FROM main.__sys_tables t
-                 LEFT JOIN main.sqlite_sequence sq ON sq.name = t.physical_name
+                &format!("INSERT OR REPLACE INTO {schema}.sqlite_sequence(rowid, name, seq)
+                 SELECT sq.rowid, t.physical_name, ?3 FROM {schema}.__sys_tables t
+                 LEFT JOIN {schema}.sqlite_sequence sq ON sq.name = t.physical_name
                  WHERE t.object_id = ?1 AND t.physical_name = ?2
-                   AND (sq.seq IS NULL OR sq.seq < ?3)",
+                   AND (sq.seq IS NULL OR sq.seq < ?3)"),
                 params![oid, name, seq],
             )).map_err(|e| self.map_sqlite_err(e))?;
         }
@@ -559,11 +583,12 @@ impl Session {
     // both durable. Only the counter writes after ROLLBACK TO may commit.
     fn rollback_storage(&self) -> Result<(), SqlError> {
         let result = (|| {
-            let Some(snapshot) = self.allocation_counters().map_err(|e| self.map_sqlite_err(e))? else {
+            let snapshot = self.allocation_counters().map_err(|e| self.map_sqlite_err(e))?;
+            if snapshot.is_empty() {
                 return self.conn.execute_batch("ROLLBACK").map_err(|e| self.map_sqlite_err(e));
             };
             self.conn.execute_batch("ROLLBACK TO __pql_tx_root").map_err(|e| self.map_sqlite_err(e))?;
-            self.retain_allocation_counters(Ok(Some(snapshot)))?;
+            self.retain_allocation_counters(snapshot)?;
             retry_busy(|| self.conn.execute_batch("COMMIT")).map_err(|e| self.map_sqlite_err(e))
         })();
         if result.is_err() && !self.conn.is_autocommit() {
@@ -593,7 +618,7 @@ impl Session {
         if let Some(sp) = savepoint {
             if self.tx_sqlite_active {
                 let tv_snap = self.snapshot_table_vars();
-                let counters = self.allocation_counters();
+                let counters = self.allocation_counters().map_err(|e| self.map_sqlite_err(e))?;
                 let escaped = sp.replace('"', "\"\"");
                 match self
                     .conn

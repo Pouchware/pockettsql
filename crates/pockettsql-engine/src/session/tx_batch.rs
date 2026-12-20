@@ -19,10 +19,10 @@ impl Session {
         self.release_read_snapshot();
         if !skip_tran {
             if self.trancount > 0 {
-                let _ = self.rollback_tx(None);
+                self.rollback_tx(None)?;
             }
             if self.tx_sqlite_active || !self.conn.is_autocommit() {
-                let _ = self.conn.execute_batch("ROLLBACK");
+                self.conn.execute_batch("ROLLBACK").map_err(|e| self.map_sqlite_err(e))?;
                 self.tx_sqlite_active = false;
             }
             self.instance
@@ -322,27 +322,18 @@ impl Session {
         if self.trancount == 0 {
             self.runtime.write().current_tx_id = self.instance.allocate_tx_id();
             let db_now = self.current_db();
-            if self.isolation_level == IsolationLevel::Snapshot {
-                let (allow_snap, _) = self.instance.snapshot_manager.db_flags(&db_now);
-                if !allow_snap {
-                    return Err(SqlError::new(
-                        3952,
-                        16,
-                        1,
-                        format!(
-                            "Snapshot isolation transaction failed accessing database '{db_now}' because snapshot isolation is not allowed in this database. Use ALTER DATABASE to allow snapshot isolation."
-                        ),
-                    ));
-                }
-                self.tx_snapshot_ver = Some(self.instance.snapshot_manager.begin_snapshot(&db_now));
-            } else {
-                let (_, rcsi) = self.instance.snapshot_manager.db_flags(&db_now);
-                if self.isolation_level == IsolationLevel::ReadCommitted && rcsi {
-                    self.tx_snapshot_ver = Some(self.instance.snapshot_manager.begin_snapshot(&db_now));
-                } else {
-                    self.tx_snapshot_ver = None;
-                }
+            let (allow_snapshot, rcsi) = self.instance.snapshot_manager.db_flags(&db_now);
+            if self.isolation_level == IsolationLevel::Snapshot && !allow_snapshot {
+                return Err(SqlError::new(
+                    3952, 16, 1,
+                    format!("Snapshot isolation transaction failed accessing database '{db_now}' because snapshot isolation is not allowed in this database. Use ALTER DATABASE to allow snapshot isolation."),
+                ));
             }
+            // Keep ownership local until BEGIN succeeds. An error must not
+            // pin version history for the lifetime of a pooled connection.
+            let snapshot = (self.isolation_level == IsolationLevel::Snapshot
+                || (self.isolation_level == IsolationLevel::ReadCommitted && rcsi))
+                .then(|| self.instance.snapshot_manager.begin_snapshot(&db_now));
             self.tx_has_writes = false;
             self.tx_touched_rows.clear();
             self.tx_staged_ops.clear();
@@ -356,6 +347,7 @@ impl Session {
             } else {
                 self.tx_sqlite_active = false;
             }
+            self.tx_snapshot_ver = snapshot;
         }
         // Nested BEGIN changes depth only. Synthetic SQLite savepoints
         // collide with user names and RELEASE destroys later SAVE TRAN marks.
@@ -1662,6 +1654,25 @@ pub(super) fn count_insert_values_tuples(values_tail: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_begin_and_pool_reset_release_snapshot_history() {
+        let engine = crate::Engine::new(pockettsql_catalog::Instance::in_memory().unwrap());
+        let mut s = engine.open_session("master", "sa").unwrap();
+        s.isolation_level = IsolationLevel::Snapshot;
+        s.conn.execute_batch("BEGIN").unwrap();
+        assert!(s.begin_tx().is_err());
+        assert!(!s.instance.snapshot_manager.has_snapshot_activity());
+        s.conn.execute_batch("ROLLBACK").unwrap();
+        s.begin_tx().unwrap();
+        assert!(s.instance.snapshot_manager.has_snapshot_activity());
+        assert!(s.execute_batch("USE msdb").is_err());
+        assert_eq!(s.current_db(), "master");
+        assert_eq!(s.trancount(), 1);
+        s.reset_connection(false).unwrap();
+        assert!(!s.instance.snapshot_manager.has_snapshot_activity());
+        assert_eq!(s.trancount(), 0);
+    }
 
     #[test]
     fn replay_failure_cannot_commit_a_prefix_on_retry() {

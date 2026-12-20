@@ -788,12 +788,8 @@ pub async fn handle_connection_with_limits(
                 decode_utf16le_into(body, &mut sql_scratch);
                 resp_buf.clear();
                 let reset_prefix_len = if (pkt_status & 0x18) != 0 {
-                    encode_envchange_bytes(&mut resp_buf, 18, &[], &[]);
-                    if let Ok(Some((old_db, new_db))) =
-                        session.reset_connection((pkt_status & 0x10) != 0)
-                    {
-                        encode_envchange_str(&mut resp_buf, 1, &new_db, &old_db);
-                    }
+                    reset_for_request(&mut session, pkt_status, &mut resp_buf)
+                        .map_err(|e| std::io::Error::other(e.to_string()))?;
                     resp_buf.len()
                 } else {
                     0
@@ -937,12 +933,8 @@ pub async fn handle_connection_with_limits(
                     let n_args = fast_exec.fill_args(&mut stack_args);
                     resp_buf.clear();
                     let reset_prefix_len = if (pkt_status & 0x18) != 0 {
-                        encode_envchange_bytes(&mut resp_buf, 18, &[], &[]);
-                        if let Ok(Some((old_db, new_db))) =
-                            session.reset_connection((pkt_status & 0x10) != 0)
-                        {
-                            encode_envchange_str(&mut resp_buf, 1, &new_db, &old_db);
-                        }
+                        reset_for_request(&mut session, pkt_status, &mut resp_buf)
+                            .map_err(|e| std::io::Error::other(e.to_string()))?;
                         resp_buf.len()
                     } else {
                         0
@@ -1147,12 +1139,8 @@ pub async fn handle_connection_with_limits(
                         debug!(spid = session.session_id, sql = %sql_scratch, "TDS SQL_BATCH (inline)");
                         resp_buf.clear();
                         if (pkt_status & 0x18) != 0 {
-                            encode_envchange_bytes(&mut resp_buf, 18, &[], &[]);
-                            if let Ok(Some((old_db, new_db))) =
-                                session.reset_connection((pkt_status & 0x10) != 0)
-                            {
-                                encode_envchange_str(&mut resp_buf, 1, &new_db, &old_db);
-                            }
+                            reset_for_request(&mut session, pkt_status, &mut resp_buf)
+                                .map_err(|e| std::io::Error::other(e.to_string()))?;
                         }
                         match session.execute_batch(&sql_scratch) {
                             Ok(outputs) => {
@@ -1303,12 +1291,8 @@ pub async fn handle_connection_with_limits(
                             );
                             resp_buf.clear();
                             if (pkt_status & 0x18) != 0 {
-                                encode_envchange_bytes(&mut resp_buf, 18, &[], &[]);
-                                if let Ok(Some((old_db, new_db))) =
-                                    session.reset_connection((pkt_status & 0x10) != 0)
-                                {
-                                    encode_envchange_str(&mut resp_buf, 1, &new_db, &old_db);
-                                }
+                                reset_for_request(&mut session, pkt_status, &mut resp_buf)
+                                    .map_err(|e| std::io::Error::other(e.to_string()))?;
                             }
                             match session.execute_rpc(call) {
                                 Ok(outputs) => {
@@ -1753,6 +1737,15 @@ async fn write_outputs_streamed_with_bufs<W: tokio::io::AsyncWrite + Unpin>(
     sw.finish().await
 }
 
+fn reset_for_request(session: &mut Session, status: u8, buf: &mut Vec<u8>) -> Result<(), SqlError> {
+    let change = session.reset_connection(status & 0x10 != 0)?;
+    encode_envchange_bytes(buf, 18, &[], &[]);
+    if let Some((old_db, new_db)) = change {
+        encode_envchange_str(buf, 1, &new_db, &old_db);
+    }
+    Ok(())
+}
+
 fn execute_tds_request(
     s: &mut Session,
     pkt_type: PacketType,
@@ -1762,14 +1755,16 @@ fn execute_tds_request(
     max_body: usize,
 ) -> Vec<u8> {
     let mut resp = Vec::new();
+    if pkt_status & 0x18 != 0
+        && matches!(pkt_type, PacketType::Rpc | PacketType::SqlBatch | PacketType::TransactionManager)
+        && let Err(err) = reset_for_request(s, pkt_status, &mut resp)
+    {
+        encode_error(&mut resp, &err);
+        encode_done(&mut resp, if pkt_type == PacketType::Rpc { 0xFE } else { 0xFD }, 0x0002, 0, 0);
+        return resp;
+    }
     match pkt_type {
         PacketType::SqlBatch => {
-            if (pkt_status & 0x18) != 0 {
-                encode_envchange_bytes(&mut resp, 18, &[], &[]);
-                if let Ok(Some((old_db, new_db))) = s.reset_connection((pkt_status & 0x10) != 0) {
-                    encode_envchange_str(&mut resp, 1, &new_db, &old_db);
-                }
-            }
             let body = skip_all_headers(&payload);
             let sql = decode_utf16le(body);
             debug!(spid = s.session_id, sql = %sql, "TDS SQL_BATCH");
@@ -1777,12 +1772,6 @@ fn execute_tds_request(
             encode_outputs(&mut resp, &outputs, false, client_ce, max_body);
         }
         PacketType::Rpc => {
-            if (pkt_status & 0x18) != 0 {
-                encode_envchange_bytes(&mut resp, 18, &[], &[]);
-                if let Ok(Some((old_db, new_db))) = s.reset_connection((pkt_status & 0x10) != 0) {
-                    encode_envchange_str(&mut resp, 1, &new_db, &old_db);
-                }
-            }
             let body = skip_all_headers(&payload);
             match parse_rpc(body) {
                 Ok(call) => {
@@ -1817,12 +1806,6 @@ fn execute_tds_request(
             }
         },
         PacketType::TransactionManager => {
-            if (pkt_status & 0x18) != 0 {
-                encode_envchange_bytes(&mut resp, 18, &[], &[]);
-                if let Ok(Some((old_db, new_db))) = s.reset_connection((pkt_status & 0x10) != 0) {
-                    encode_envchange_str(&mut resp, 1, &new_db, &old_db);
-                }
-            }
             let body = skip_all_headers(&payload);
             if body.len() >= 2 {
                 let req_type = u16::from_le_bytes([body[0], body[1]]);

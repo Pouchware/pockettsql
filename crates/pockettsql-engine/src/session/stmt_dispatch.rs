@@ -609,6 +609,10 @@ impl Session {
                     });
                     return Ok(FlowSignal::None);
                 }
+                if self.trancount > 0 || self.tx_sqlite_active {
+                    return Err(SqlError::new(50000, 16, 1,
+                        "Switching databases inside a transaction is not supported by PocketTSQL."));
+                }
                 let (canonical, conn) = self
                     .instance
                     .open_database_connection(name, Arc::clone(&self.runtime))?;

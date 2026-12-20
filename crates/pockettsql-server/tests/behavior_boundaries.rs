@@ -1005,3 +1005,22 @@ fn merge_and_fulltext_use_the_physical_key_for_shadowed_tables() {
     }).collect();
     assert_eq!(ids, [vec![vec![SqlValue::Int(1)]],vec![vec![SqlValue::Int(3)]]]);
 }
+
+#[test]
+fn merge_matches_against_the_original_target_and_rejects_repeated_actions() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE Reconcile(k INT,v INT); INSERT Reconcile VALUES(1,10)").unwrap();
+    for action in ["UPDATE SET v=s.v", "DELETE"] {
+        let sql = format!("MERGE Reconcile AS t USING (VALUES(1,20),(1,30)) AS s(k,v)
+            ON t.k=s.k WHEN MATCHED THEN {action};");
+        assert_eq!(s.execute_batch(&sql).expect_err(&sql).number, 8672);
+    }
+    let out = s.execute_batch("MERGE Reconcile AS t USING (VALUES(1,20),(2,30),(2,40)) AS s(k,v)
+        ON t.k=s.k WHEN MATCHED THEN UPDATE SET k=2,v=t.v+s.v
+        WHEN NOT MATCHED THEN INSERT(k,v) VALUES(s.k,s.v)
+        WHEN NOT MATCHED BY SOURCE THEN DELETE;
+        SELECT k,v FROM Reconcile ORDER BY v;").unwrap();
+    let expected: Vec<_> = [30,30,40].into_iter().map(|v| vec![SqlValue::Int(2),SqlValue::Int(v)]).collect();
+    assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(rs) if rs.rows==expected)), "{out:?}");
+}

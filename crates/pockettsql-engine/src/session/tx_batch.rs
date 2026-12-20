@@ -385,21 +385,22 @@ impl Session {
                 "The current transaction cannot be committed and cannot support operations that write to the log file. Roll back the transaction.",
             ));
         }
-        self.trancount -= 1;
-        if self.trancount == 0 {
-            if !self.tx_sqlite_active
-                && !self.tx_staged_ops.is_empty()
-                && let Err(e) = self.materialize_tx_to_sqlite()
-            {
-                self.trancount += 1;
-                return Err(e);
+        if self.trancount == 1 {
+            if !self.tx_sqlite_active && !self.tx_staged_ops.is_empty() {
+                self.materialize_tx_to_sqlite()?;
             }
             if self.tx_sqlite_active {
-                retry_busy_cancellable(&self.cancel_flag, || self.conn.execute_batch("COMMIT"))
-                    .map_err(|e| self.map_sqlite_err(e))?;
+                if let Err(err) = retry_busy_cancellable(&self.cancel_flag, || self.conn.execute_batch("COMMIT")) {
+                    if self.conn.is_autocommit() {
+                        self.tx_sqlite_active = false;
+                        self.xact_uncommittable = true;
+                    }
+                    return Err(self.map_sqlite_err(err));
+                }
                 self.tx_sqlite_active = false;
                 let _ = self.conn.execute_batch("PRAGMA foreign_keys = ON;");
             }
+            self.trancount = 0;
             if self.tx_has_writes || !self.tx_touched_rows.is_empty() {
                 let db_now = self.current_db();
                 self.instance
@@ -444,10 +445,11 @@ impl Session {
             }
         } else if self.tx_sqlite_active {
             self.conn
-                .execute_batch(&format!("RELEASE SAVEPOINT sp_{}", self.trancount))
+                .execute_batch(&format!("RELEASE SAVEPOINT sp_{}", self.trancount - 1))
                 .map_err(|e| self.map_sqlite_err(e))?;
+            self.trancount -= 1;
         } else {
-            let sp_name = format!("sp_{}", self.trancount);
+            let sp_name = format!("sp_{}", self.trancount - 1);
             if let Some(pos) = self
                 .tx_staged_ops
                 .iter()
@@ -455,6 +457,7 @@ impl Session {
             {
                 self.tx_staged_ops.remove(pos);
             }
+            self.trancount -= 1;
         }
         Ok(())
     }
@@ -1281,13 +1284,28 @@ impl Session {
         if self.tx_sqlite_active {
             return Ok(());
         }
-        let ops = std::mem::take(&mut self.tx_staged_ops);
-        if let Err(e) = retry_busy_cancellable(&self.cancel_flag, || self.conn.execute_batch("BEGIN IMMEDIATE;")) {
-            self.tx_staged_ops = ops;
-            return Err(self.map_sqlite_err(e));
-        }
+        retry_busy_cancellable(&self.cancel_flag, || self.conn.execute_batch("BEGIN IMMEDIATE;"))
+            .map_err(|e| self.map_sqlite_err(e))?;
         self.tx_sqlite_active = true;
-        for op in ops {
+        // The SQLite transaction is fresh. On replay failure discard the entire
+        // prefix and keep the original queue, including named savepoints.
+        if let Err(error) = self.replay_staged_ops() {
+            if !self.conn.is_autocommit()
+                && let Err(cleanup) = self.conn.execute_batch("ROLLBACK")
+            {
+                self.xact_uncommittable = true;
+                self.tx_sqlite_active = !self.conn.is_autocommit();
+                return Err(self.map_sqlite_err(cleanup));
+            }
+            self.tx_sqlite_active = false;
+            return Err(error);
+        }
+        self.tx_staged_ops.clear();
+        Ok(())
+    }
+
+    fn replay_staged_ops(&self) -> Result<(), SqlError> {
+        for op in &self.tx_staged_ops {
             match op {
                 StagedTxOp::Savepoint(name) => {
                     let escaped = name.replace('"', "\"\"");
@@ -1296,24 +1314,9 @@ impl Session {
                         .map_err(|e| self.map_sqlite_err(e))?;
                 }
                 StagedTxOp::Write(w) => {
-                    self.conn
-                        .execute_batch("SAVEPOINT __stage_step")
-                        .map_err(|e| self.map_sqlite_err(e))?;
-                    let res = retry_busy_cancellable(&self.cancel_flag, || {
-                        self.conn
-                            .execute(&w.bound.sql, rusqlite::params_from_iter(w.params.iter()))
-                    });
-                    match res {
-                        Ok(_) => {
-                            let _ = self.conn.execute_batch("RELEASE SAVEPOINT __stage_step");
-                        }
-                        Err(e) => {
-                            let _ = self
-                                .conn
-                                .execute_batch("ROLLBACK TO SAVEPOINT __stage_step; RELEASE SAVEPOINT __stage_step");
-                            return Err(self.map_sqlite_err_for_write(e, &w.bound));
-                        }
-                    }
+                    retry_busy_cancellable(&self.cancel_flag, || {
+                        self.conn.execute(&w.bound.sql, rusqlite::params_from_iter(w.params.iter()))
+                    }).map_err(|e| self.map_sqlite_err_for_write(e, &w.bound))?;
                 }
             }
         }
@@ -1610,4 +1613,29 @@ pub(super) fn count_insert_values_tuples(values_tail: &str) -> usize {
         i += 1;
     }
     tuples.max(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replay_failure_cannot_commit_a_prefix_on_retry() {
+        let engine = crate::Engine::new(pockettsql_catalog::Instance::in_memory().unwrap());
+        let mut s = engine.open_session("master", "sa").unwrap();
+        s.execute_batch("CREATE TABLE Replay(v INT); BEGIN TRAN; INSERT Replay VALUES(1); INSERT Replay VALUES(2)").unwrap();
+        assert_eq!(s.tx_staged_ops.len(), 2);
+        let StagedTxOp::Write(second) = &mut s.tx_staged_ops[1] else { panic!() };
+        let original = std::mem::replace(&mut second.bound.sql, "INSERT INTO missing VALUES(2)".into());
+        assert!(s.commit_tx().is_err());
+        assert_eq!(s.trancount, 1);
+        assert!(s.conn.is_autocommit());
+        assert!(s.commit_tx().is_err());
+        let StagedTxOp::Write(second) = &mut s.tx_staged_ops[1] else { panic!() };
+        second.bound.sql = original;
+        s.commit_tx().unwrap();
+        let out = s.execute_batch("SELECT v FROM Replay ORDER BY v").unwrap();
+        assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(r)
+            if r.rows == vec![vec![SqlValue::Int(1)], vec![SqlValue::Int(2)]])));
+    }
 }

@@ -1518,7 +1518,28 @@ pub(super) fn set_expr_references_name(se: &SetExpr, target: &str) -> bool {
 
 // Materialized rows from OUTPUT INTO and INSERT EXEC use a separate parameter
 // namespace so diagnostics cannot shift placeholders in the source statement.
-pub use bind_row_insert as bind_output_into;
+pub fn bind_output_into(
+    obj: &ObjectName,
+    names: &[String],
+    source: &[ColumnMeta],
+    conn: &Connection,
+    vars: &dyn SessionVarsView,
+) -> Result<BoundOutputInto, SqlError> {
+    validate_write_columns(names.iter())?;
+    let ctx = BindContext::new(conn, vars);
+    let synonym = ctx.resolve_synonym_target(obj)?;
+    let dest = synonym.as_ref().unwrap_or(obj);
+    let view_error = || SqlError::new(330, 15, 1,
+        format!("OUTPUT INTO target '{}' cannot be a view or common table expression.", obj.display()));
+    let (phys, columns, meta) = match ctx.resolve_table_or_view(dest) {
+        Ok(resolved) => resolved,
+        Err(e) if e.number == 208 && ctx.find_module_cached(dest.schema_name().unwrap_or("dbo"),
+            dest.table_name(), Some("V"))?.is_some() => return Err(view_error()),
+        Err(e) => return Err(e),
+    };
+    vars.check_output_destination(dest, &meta.ok_or_else(view_error)?)?;
+    bind_row_assignment(obj, names, source, &columns, Some(&phys), ctx)
+}
 
 pub fn bind_row_insert(
     obj: &ObjectName,

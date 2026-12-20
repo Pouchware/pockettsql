@@ -1599,6 +1599,43 @@ impl Session {
 }
 
 impl SessionVarsView for Session {
+    fn check_output_destination(&self, name: &ObjectName, target: &TableMeta) -> Result<(), SqlError> {
+        if !name.table_name().starts_with("##")
+            && (name.parts.len() == 1 || name.db_name().is_some_and(|db| db.eq_ignore_ascii_case("tempdb")))
+            && self.temp_tables.get(&name.table_name().to_ascii_lowercase())
+                .is_some_and(|local| local.physical_name == target.physical_name && local.object_id == target.object_id)
+        {
+            return Ok(());
+        }
+        if name.db_name().is_some_and(|db| !db.eq_ignore_ascii_case(&self.current_db_cached))
+            || name.table_name().starts_with("##")
+        {
+            return Err(SqlError::internal("OUTPUT INTO across database catalogs is unsupported."));
+        }
+        let oid = target.object_id;
+        let display = name.display();
+        self.check_table_clustered_index_enabled(oid, &display)?;
+        if !self.is_current_principal_sysadmin() {
+            crate::security::check_object_permission_with_chain(&self.conn, &self.current_db_cached,
+                self.current_user_name(), oid, "INSERT", self.ownership_chain_schema.as_deref())?;
+        }
+        if self.triggers_for_table_cached(oid)?.iter().any(|t| !t.is_disabled) {
+            return Err(SqlError::new(331, 15, 1, format!("OUTPUT INTO target '{display}' has enabled triggers.")));
+        }
+        let (fk, check): (bool, bool) = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM __sys_fks WHERE parent_object_id=?1 OR referenced_object_id=?1),
+                    EXISTS(SELECT 1 FROM __sys_check_constraints WHERE parent_object_id=?1 AND is_disabled=0)",
+            [oid], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).map_err(|e| self.map_sqlite_err(e))?;
+        if fk {
+            return Err(SqlError::new(332, 15, 1, format!("OUTPUT INTO target '{display}' participates in a foreign key relationship.")));
+        }
+        if check {
+            return Err(SqlError::new(333, 15, 1, format!("OUTPUT INTO target '{display}' has an enabled check constraint.")));
+        }
+        Ok(())
+    }
+
     fn get_var(&self, name: &str) -> Option<(SqlType, SqlValue)> {
         self.vars.get(&name.to_ascii_lowercase()).cloned()
     }

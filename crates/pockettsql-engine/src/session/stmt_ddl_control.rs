@@ -1158,6 +1158,15 @@ impl Session {
         bound: &pockettsql_binder::BoundWrite,
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
+        self.run_bound_write_capturing_identity(bound, outputs, None)
+    }
+
+    pub(super) fn run_bound_write_capturing_identity(
+        &mut self,
+        bound: &pockettsql_binder::BoundWrite,
+        outputs: &mut Vec<ExecOutput>,
+        explicit: Option<&ColumnCatalogMeta>,
+    ) -> Result<(), SqlError> {
         let sqlite_params: Vec<rusqlite::types::Value> = bound
             .params
             .iter()
@@ -1181,17 +1190,34 @@ impl Session {
         } else {
             Vec::new()
         };
-        if !bound.output_columns.is_empty() {
+        if !bound.output_columns.is_empty() || explicit.is_some() {
+            // An OUTPUT destination can replace last_insert_rowid. Capture
+            // the actual source identity as a private RETURNING column.
+            let sql = explicit.map(|id| {
+                let separator = if bound.output_columns.is_empty() { " RETURNING " } else { ", " };
+                format!("{}{separator}{}", bound.sql, sqlite_ident(&id.name))
+            });
+            let mut identity = None;
             let mut stmt = self
                 .conn
-                .prepare_cached(&bound.sql)
+                .prepare_cached(sql.as_deref().unwrap_or(&bound.sql))
                 .map_err(|e| self.map_sqlite_err(e))?;
             let mut rows_iter = stmt
                 .query(rusqlite::params_from_iter(sqlite_params.iter()))
                 .map_err(|e| self.map_sqlite_err(e))?;
 
             let mut rows = Vec::new();
+            let mut count = 0u64;
             while let Some(row) = rows_iter.next().map_err(|e| self.map_sqlite_err(e))? {
+                count += 1;
+                if let Some(id) = explicit {
+                    let raw = row.get_ref(bound.output_columns.len()).map_err(|e| self.map_sqlite_err(e))?;
+                    identity = Some(sqlite_value_to_sql_value(raw, &id.sql_type)?.as_i64()?
+                        .ok_or_else(|| SqlError::internal("Missing explicit identity."))?);
+                    if bound.output_columns.is_empty() {
+                        continue;
+                    }
+                }
                 let mut vals = Vec::with_capacity(bound.output_columns.len());
                 for (idx, col) in bound.output_columns.iter().enumerate() {
                     let raw = row.get_ref(idx).map_err(|e| self.map_sqlite_err(e))?;
@@ -1204,16 +1230,15 @@ impl Session {
                 }
                 rows.push(vals);
             }
-            let count = rows.len() as u64;
-            self.rowcount = count as i32;
+            self.rowcount = i32::try_from(count).map_err(|_| SqlError::arithmetic_overflow("Write row count exceeds INT."))?;
             if bound.track_identity && count > 0 {
-                let lid = self.conn.last_insert_rowid();
+                let lid = identity.unwrap_or_else(|| self.conn.last_insert_rowid());
                 self.last_identity = Some(lid);
                 self.scope_identity = Some(lid);
             }
             if let Some(target) = &bound.output_into {
                 self.insert_output_rows(target, &rows)?;
-            } else {
+            } else if !bound.output_columns.is_empty() {
                 outputs.push(ExecOutput::ResultSet(ResultSet {
                     columns: bound.output_columns.clone(),
                     rows,

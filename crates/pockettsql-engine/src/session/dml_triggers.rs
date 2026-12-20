@@ -893,21 +893,12 @@ impl Session {
         }
 
         let mut generated_identity = None;
-        let mut explicit_id_col: Option<(String, String, usize, &'static str)> = None;
+        let mut explicit_id_col = None;
         if let Ok(tmeta) = self.resolve_user_table(&ins.table)
-            && let Some((id_pos, id_col)) = tmeta
-            .columns
-            .iter()
-            .enumerate()
-            .find(|(_, c)| c.is_identity)
+            && let Some(id_col) = tmeta.columns.iter().find(|c| c.is_identity)
         {
             if ins.columns.iter().any(|c| c.eq_ignore_ascii_case(&id_col.name)) {
-                explicit_id_col = Some((
-                    tmeta.physical_name.clone(),
-                    id_col.name.clone(),
-                    id_pos,
-                    tmeta.storage_rowid()?,
-                ));
+                explicit_id_col = Some(id_col.clone());
             } else if tmeta.custom_identity().is_some() {
                 if !self.tx_staged_ops.is_empty() {
                     self.materialize_tx_to_sqlite()?;
@@ -927,47 +918,11 @@ impl Session {
             (None, ins)
         };
         let bound = bind_insert_with_identity(input, &self.conn, self, identity)?;
-        let update_explicit_identity = |sess: &mut Self, inserted: Option<&Vec<Vec<SqlValue>>>, meta: Option<&TableMeta>| -> Result<(), SqlError> {
-            if let Some((phys_name, id_name, id_pos, key)) = &explicit_id_col {
-                if sess.rowcount > 0 {
-                    let explicit_val = inserted
-                        .and_then(|rows| rows.last())
-                        .and_then(|r| r.get(*id_pos))
-                        .and_then(|v| v.as_i64().ok().flatten())
-                        .or_else(|| {
-                            let last_rid = sess.conn.last_insert_rowid();
-                            sess.conn
-                                .query_row(
-                                    &format!(
-                                        "SELECT {} FROM {} WHERE {key} = ?1",
-                                        sqlite_ident(id_name),
-                                        sqlite_ident(phys_name)
-                                    ),
-                                    params![last_rid],
-                                    |r| r.get::<_, i64>(0),
-                                )
-                                .ok()
-                        });
-                    if let Some(v) = explicit_val {
-                        sess.set_last_identity(v);
-                    }
-                }
-            } else if let Some((id_name, range)) = &generated_identity {
-                if let Some(rows) = inserted
-                    && let Some(m) = meta
-                    && let Some(idx) = m.columns.iter().position(|c| c.name.eq_ignore_ascii_case(id_name))
-                    && let Some(last_v) = rows.last().and_then(|r| r.get(idx)).and_then(|v| v.as_i64().ok().flatten())
-                {
-                    sess.set_last_identity(last_v);
-                } else if sess.rowcount > 0 {
-                    sess.set_last_identity(range.at(i64::from(sess.rowcount) - 1)?);
-                }
-            }
-            Ok(())
-        };
         let Some(meta) = meta_opt else {
-            self.run_bound_write(&bound, outputs)?;
-            update_explicit_identity(self, None, None)?;
+            self.run_bound_write_capturing_identity(&bound, outputs, explicit_id_col.as_ref())?;
+            if let Some((_, range)) = &generated_identity && self.rowcount > 0 {
+                self.set_last_identity(range.at(i64::from(self.rowcount) - 1)?);
+            }
             return Ok(());
         };
         let col_list: Vec<String> = meta.columns.iter().map(|c| sqlite_ident(&c.name)).collect();
@@ -998,10 +953,11 @@ impl Session {
         };
         let count = inserted_rows.len() as u64;
         self.rowcount = count as i32;
-        if bound.track_identity && count > 0 {
-            self.set_last_identity(self.conn.last_insert_rowid());
+        if let Some(row) = inserted_rows.last()
+            && let Some(pos) = meta.columns.iter().position(|c| c.is_identity)
+        {
+            self.set_last_identity(row[pos].as_i64()?.ok_or_else(|| SqlError::internal("Missing inserted identity."))?);
         }
-        update_explicit_identity(self, Some(&inserted_rows), Some(&meta))?;
         if let Some(out) = projection {
             out.emit(self, &inserted_rows, &[], outputs)?;
         }

@@ -500,3 +500,20 @@ of INSTEAD OF UPDATE. Local cases cover both trigger timings and all
 three verbs. SqlClient records denied operations and the final contents
 of the modified, capture and trigger log tables. Live comparison pending.
 Audit temp constraints, CTE/view writes, alias resolution and contention.
+
+### Identities across OUTPUT INTO
+
+A custom IDENTITY(10,3) capture column stored NULL for every output row.
+Bind counter metadata with materialized inserts, then acquire the range
+inside the statement write guard, after source evaluation. Generate one
+checked identity per captured row. INSERT EXEC shares that assignment
+layout. Refuse explicit capture identities with IDENTITY_INSERT off.
+
+A separate SQLCMD case returned physical rowid 1 for an explicit source
+identity of 88 when a destination insert replaced the connection rowid.
+Capture the source identity as a private RETURNING field and keep it
+out of public rows and metadata. Local scope and connection results
+are both 88. TypedOracleTests records both values for comparison with
+live SQL Server. Identity order between rows in one capture is not
+assumed. Pending checks include failed-statement gaps, nested triggers,
+temporary destinations, rollback schedules and concurrent writers.

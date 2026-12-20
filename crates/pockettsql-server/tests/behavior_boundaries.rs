@@ -1406,3 +1406,24 @@ fn captured_rows_share_the_destination_identity_counter() {
     let out = s.execute_batch("SELECT k FROM SourceK UNION ALL SELECT k FROM Bounded").unwrap();
     assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(r) if r.rows==[vec![I(6)]])), "{out:?}");
 }
+
+#[test]
+fn explicit_identity_is_captured_before_output_destination_writes() {
+    use SqlValue::Int as I;
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    let out = s.execute_batch("CREATE TABLE Z(id INT IDENTITY(50,5),v INT);
+        CREATE TABLE Y(id INT IDENTITY(10,3),v INT);
+        INSERT Y(v) VALUES(7),(9);
+        SET IDENTITY_INSERT Z ON;
+        INSERT Z(id,v) OUTPUT inserted.id INTO Y(v) VALUES(88,8);
+        SELECT CAST(SCOPE_IDENTITY() AS INT),CAST(@@IDENTITY AS INT);
+        SET IDENTITY_INSERT Z OFF;").unwrap();
+    assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(r) if r.rows==[vec![I(88),I(88)]])), "{out:?}");
+    let err = s.execute_batch("INSERT Z(v) OUTPUT inserted.v,inserted.id INTO Y(id,v) VALUES(1000)").unwrap_err();
+    assert_eq!(err.number,544);
+    let out = s.execute_batch("SELECT id,v FROM Y WHERE v=88; SELECT id,v FROM Z").unwrap();
+    for row in [vec![I(16),I(88)],vec![I(88),I(8)]] {
+        assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(r) if r.rows==[row.clone()])), "{out:?}");
+    }
+}

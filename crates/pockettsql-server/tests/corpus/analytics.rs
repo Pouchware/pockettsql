@@ -2,6 +2,18 @@ use super::Scenario;
 
 pub fn scenarios() -> Vec<Scenario> {
     vec![
+        // The first shift loses 5 + 60 + 5 minutes. The nested interval
+        // must not hide the earlier interval's end when clipping event 4.
+        Scenario {
+            name: "manufacturing_shift_oee",
+            setup: include_str!("workloads/oee_setup.sql"),
+            query: include_str!("workloads/oee.sql"),
+            expected_rows: vec![
+                vec!["1", "28800", "4200", "24600", "0.854167", "0.900000", "0.951220", "0.731250"],
+                vec!["2", "28800", "1200", "27600", "0.958333", "0.000000", "NULL", "0.000000"],
+                vec!["3", "900", "0", "900", "1.000000", "1.000000", "1.000000", "1.000000"],
+            ],
+        },
         Scenario {
             name: "analytics_aggregates_null_and_integer_avg",
             setup: "CREATE TABLE ANums (Grp INT, V INT NULL); INSERT INTO ANums VALUES (1, 1), (1, 2), (1, NULL), (2, 10), (2, 10);",

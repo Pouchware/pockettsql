@@ -156,3 +156,44 @@ impl IdentityRange {
         )))
     }
 }
+
+impl SqlValue {
+    /// Validate before handing a row limit to SQLite, where negative LIMIT
+    /// means unlimited. A supplied cardinality denotes TOP PERCENT.
+    pub fn top_count(&self, cardinality: Option<i64>) -> Result<i64, SqlError> {
+        let invalid = || SqlError::new(1014, 15, 1, "A TOP or FETCH clause contains an invalid value.");
+        let non_integer = || SqlError::new(1060, 15, 1, "The TOP or FETCH row count must be an integer.");
+        if self.is_null() {
+            return Err(invalid());
+        }
+        if let Some(total) = cardinality {
+            let percent = match self {
+                Self::Real(f) => f64::from(*f),
+                Self::Float(f) => *f,
+                Self::Decimal(d) => d.to_f64(),
+                Self::String(s) => s.trim().parse::<f64>().map_err(|_| invalid())?,
+                _ => self.as_i64()?.ok_or_else(invalid)? as f64,
+            };
+            if total < 0 || !(0.0..=100.0).contains(&percent) {
+                return Err(invalid());
+            }
+            if percent == 100.0 || total == 0 {
+                return Ok(total);
+            }
+            if percent.fract() == 0.0 {
+                let n = i128::from(total) * i128::from(truncate_float(percent)?);
+                return i64::try_from((n + 99) / 100).map_err(|_| invalid());
+            }
+            return truncate_float((total as f64 * percent / 100.0).ceil()).map(|n| n.min(total));
+        }
+        let count = match self {
+            Self::Float(f) if f.fract() != 0.0 => return Err(non_integer()),
+            Self::Real(f) if f.fract() != 0.0 => return Err(non_integer()),
+            Self::Decimal(d) if d.unscaled % 10_i128.checked_pow(u32::from(d.scale)).ok_or_else(non_integer)? != 0 =>
+                return Err(non_integer()),
+            Self::String(s) => s.trim().parse::<i64>().map_err(|_| non_integer())?,
+            _ => self.as_i64()?.ok_or_else(invalid)?,
+        };
+        if count < 0 { Err(invalid()) } else { Ok(count) }
+    }
+}

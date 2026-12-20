@@ -187,7 +187,7 @@ pub fn bind_insert_with_identity(
                 let raw_limit = lower_expr(&top.expr, &mut ctx, &[])?.sql;
                 let limit_sql = if top.percent {
                     format!(
-                        "CAST(ROUND(({} * CAST(({raw_limit}) AS REAL) / 100.0) + 0.499999) AS INTEGER)",
+                        "tsql_top_limit({raw_limit}, {})",
                         row_sqls.len()
                     )
                 } else if matches!(&*top.expr, Expr::Int(_)) {
@@ -264,7 +264,7 @@ pub fn bind_insert_with_identity(
                 let raw_limit = lower_expr(&top.expr, &mut ctx, &[])?.sql;
                 let limit_sql = if top.percent {
                     format!(
-                        "(SELECT CAST(ROUND((COUNT(*) * CAST(({raw_limit}) AS REAL) / 100.0) + 0.499999) AS INTEGER) FROM ({inner_sel}))"
+                        "(SELECT tsql_top_limit({raw_limit}, COUNT(*)) FROM ({inner_sel}))"
                     )
                 } else if matches!(&*top.expr, Expr::Int(_)) {
                     raw_limit
@@ -1170,7 +1170,7 @@ fn lower_dml_top_limit(
 ) -> Result<String, SqlError> {
     let top_be = lower_expr(&top.expr, ctx, scope)?;
     if !top.percent {
-        return Ok(format!("CAST(({}) AS INTEGER)", top_be.sql));
+        return Ok(format!("tsql_top_limit({})", top_be.sql));
     }
     let from_sql = from_override.unwrap_or(phys);
     let where_2 = if let Some(w) = where_clause {
@@ -1180,7 +1180,7 @@ fn lower_dml_top_limit(
         String::new()
     };
     Ok(format!(
-        "(SELECT CAST(ROUND((COUNT(*) * CAST(({}) AS REAL) / 100.0) + 0.499999) AS INTEGER) FROM {from_sql}{where_2})",
+        "(SELECT tsql_top_limit({}, COUNT(*)) FROM {from_sql}{where_2})",
         top_be.sql
     ))
 }

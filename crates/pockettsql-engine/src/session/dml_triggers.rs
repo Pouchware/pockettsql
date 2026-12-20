@@ -779,15 +779,10 @@ impl Session {
                 }
             }
             if let Some(top) = &ins.top {
-                let n = self
-                    .eval_expr_typed(&top.expr, Some(&SqlType::BigInt))?
-                    .as_i64()?
-                    .unwrap_or(0);
-                let keep = if top.percent {
-                    ((full_rows.len() as f64) * (n as f64) / 100.0).ceil().max(0.0) as usize
-                } else {
-                    n.max(0) as usize
-                };
+                let value = self.eval_expr_typed(&top.expr, None)?;
+                let total = i64::try_from(full_rows.len()).map_err(|_| SqlError::internal("Too many rows."))?;
+                let keep = usize::try_from(value.top_count(top.percent.then_some(total))?)
+                    .map_err(|_| SqlError::internal("Invalid TOP count."))?;
                 full_rows.truncate(keep);
             }
             let count = full_rows.len() as u64;
@@ -845,15 +840,10 @@ impl Session {
                 }
             }
             if let Some(top) = &ins.top {
-                let n = self
-                    .eval_expr_typed(&top.expr, Some(&SqlType::BigInt))?
-                    .as_i64()?
-                    .unwrap_or(0);
-                let keep = if top.percent {
-                    ((inserted_rows.len() as f64) * (n as f64) / 100.0).ceil().max(0.0) as usize
-                } else {
-                    n.max(0) as usize
-                };
+                let value = self.eval_expr_typed(&top.expr, None)?;
+                let total = i64::try_from(inserted_rows.len()).map_err(|_| SqlError::internal("Too many rows."))?;
+                let keep = usize::try_from(value.top_count(top.percent.then_some(total))?)
+                    .map_err(|_| SqlError::internal("Invalid TOP count."))?;
                 inserted_rows.truncate(keep);
             }
             let pre_max_rowid: i64 = if ins.output.is_some() || meta_opt.is_some() {

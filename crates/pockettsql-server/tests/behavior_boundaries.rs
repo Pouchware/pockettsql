@@ -853,3 +853,25 @@ fn identity_follows_insert_top_cardinality_and_preserves_defaults() {
         if r.rows == vec![vec![SqlValue::Int(42)]])), "{out:?}");
     assert_eq!(s.execute_batch("INSERT TopKeys DEFAULT VALUES").unwrap_err().number, 8115);
 }
+
+#[test]
+fn invalid_top_never_turns_into_an_unbounded_write() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE LimitTarget(v INT); INSERT LimitTarget VALUES(1),(2),(3)").unwrap();
+    for sql in [
+        "UPDATE TOP (-1) LimitTarget SET v=0",
+        "DECLARE @n INT=-1; DELETE TOP (@n) FROM LimitTarget",
+        "DELETE TOP (101) PERCENT FROM LimitTarget",
+        "UPDATE TOP (-0.1) PERCENT LimitTarget SET v=0",
+        "INSERT TOP (101) PERCENT LimitTarget(v) VALUES(4)",
+        "SELECT TOP (-1) PERCENT v FROM LimitTarget",
+    ] {
+        assert_eq!(s.execute_batch(sql).expect_err(sql).number, 1014, "{sql}");
+    }
+    let out = s.execute_batch("SELECT v FROM LimitTarget ORDER BY v").unwrap();
+    let expected: Vec<_> = (1..=3).map(|i| vec![SqlValue::Int(i)]).collect();
+    assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(rs) if rs.rows==expected)), "{out:?}");
+    let out = s.execute_batch("DELETE TOP (0.000001) PERCENT FROM LimitTarget; SELECT COUNT(*) FROM LimitTarget").unwrap();
+    assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(rs) if rs.rows==vec![vec![SqlValue::Int(2)]])), "{out:?}");
+}

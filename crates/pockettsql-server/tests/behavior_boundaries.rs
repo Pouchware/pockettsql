@@ -709,3 +709,25 @@ fn dropping_inline_constraints_preserves_other_rules_on_the_same_column() {
         ALTER TABLE ChildRules DROP CONSTRAINT FK_ChildRules_P2_x;
         INSERT ChildRules VALUES(3);").unwrap();
 }
+
+#[test]
+fn added_column_constraints_bind_after_column_creation_and_rollback_together() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE RootKeys(id INT PRIMARY KEY);
+        INSERT RootKeys VALUES(-1),(1);
+        CREATE TABLE Leaves(id INT);
+        INSERT Leaves VALUES(10);").unwrap();
+    assert!(s.execute_batch("ALTER TABLE Leaves ADD x INT CONSTRAINT good_x CHECK(x>0)
+        CONSTRAINT bad_parent REFERENCES MissingKeys(id)").is_err());
+    s.execute_batch("ALTER TABLE Leaves ADD x INT CONSTRAINT good_x CHECK(x>0)
+        CONSTRAINT parent_x REFERENCES RootKeys(id);
+        UPDATE Leaves SET x=1;").unwrap();
+    for value in [-1, 2] {
+        assert_eq!(s.execute_batch(&format!("UPDATE Leaves SET x={value}")).unwrap_err().number, 547);
+    }
+    s.execute_batch("ALTER TABLE Leaves DROP CONSTRAINT good_x;
+        UPDATE Leaves SET x=-1;
+        ALTER TABLE Leaves DROP CONSTRAINT parent_x;
+        UPDATE Leaves SET x=2;").unwrap();
+}

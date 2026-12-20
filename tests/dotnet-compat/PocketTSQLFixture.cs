@@ -14,9 +14,19 @@ public sealed class PocketTSQLServerFixture : IAsyncLifetime
     public string ConnectionString(string db = "master", bool encrypt = true, bool pooling = true)
         => $"Server=127.0.0.1,{Port};Database={db};User Id=sa;Password=TestPass123!;Encrypt={encrypt};TrustServerCertificate=True;Pooling={pooling};Connect Timeout=10;";
 
-    public async Task InitializeAsync()
+    public Task InitializeAsync() => StartAsync(null);
+
+    internal async Task CrashAsync()
     {
-        if (int.TryParse(Environment.GetEnvironmentVariable("POCKETTSQL_TEST_PORT"), out var envPort) && envPort > 0)
+        if (_proc == null || _proc.HasExited)
+            throw new InvalidOperationException("Expected a running, fixture-owned server.");
+        _proc.Kill();
+        await _proc.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(15));
+    }
+
+    internal async Task StartAsync(string? directory)
+    {
+        if (directory == null && int.TryParse(Environment.GetEnvironmentVariable("POCKETTSQL_TEST_PORT"), out var envPort) && envPort > 0)
         {
             Port = envPort;
             return;
@@ -41,7 +51,7 @@ public sealed class PocketTSQLServerFixture : IAsyncLifetime
             StartInfo = new ProcessStartInfo
             {
                 FileName = binPath,
-                Arguments = $"--host 127.0.0.1 --port {Port} --memory{profileArg}",
+                Arguments = $"--host 127.0.0.1 --port {Port}{profileArg}",
                 WorkingDirectory = repoRoot,
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
@@ -49,6 +59,9 @@ public sealed class PocketTSQLServerFixture : IAsyncLifetime
                 CreateNoWindow = true,
             }
         };
+        _proc.StartInfo.Arguments += directory == null
+            ? " --memory"
+            : $" --data-dir \"{directory}\" --synchronous full";
         _proc.Start();
 
         var deadline = DateTime.UtcNow.AddSeconds(15);

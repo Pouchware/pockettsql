@@ -13,3 +13,5 @@ pub use model::{
     DatabaseMigrationResult, MigratedDatabase, MigrationReport, MigrationWarning,
     TableMigrationSummary, VerifyTableResult,
 };
+
+mod verification;

@@ -1,3 +1,6 @@
+use crate::verification::{build_select_projection, mismatch};
+use crate::ddl_emit::qualified_name;
+use crate::loader::first_rs;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
@@ -111,6 +114,9 @@ pub fn migrate_bacpac(opts: &BacpacMigrateOptions) -> Result<MigrationReport, Sq
         let mut total_rows = 0usize;
         let mut max_id: Option<i64> = None;
 
+        // Archive members need not follow key order. Retain decoded rows
+        // only for explicit verification and compare the entire multiset.
+        let mut expected = Vec::new();
         for bcp_entry in bcp_files {
             let mut raw = Vec::new();
             {
@@ -122,24 +128,38 @@ pub fn migrate_bacpac(opts: &BacpacMigrateOptions) -> Result<MigrationReport, Sq
                 })?;
             }
             let decoded = decode_bcp_rows(&raw, &loadable)?;
+            drop(raw);
             total_rows += decoded.len();
             for chunk in decoded.chunks(batch_sz) {
                 load_table_rows_batch(&mut sess, t, &loadable, chunk, &mut max_id)?;
+            }
+            if opts.verify {
+                expected.extend(decoded);
             }
         }
 
         table_max_ids.push(max_id);
         let verification = if opts.verify {
             let tgt_cnt = query_target_table_count(&mut sess, &t.schema, &t.name)?;
+            let sample_mismatch = if tgt_cnt != total_rows {
+                Some(format!("source={total_rows} target={tgt_cnt}"))
+            } else if total_rows == 0 {
+                None
+            } else {
+                let sql = format!("SELECT {} FROM {};",
+                    build_select_projection(&loadable), qualified_name(&t.schema, &t.name));
+                let outputs = sess.execute_batch(&sql)?;
+                let target = first_rs(&outputs)
+                    .ok_or_else(|| SqlError::internal("Missing BCP verification result set."))?;
+                let types: Vec<_> = loadable.iter().map(|c| c.type_name.to_ascii_lowercase()).collect();
+                mismatch(&types, &expected, &target.rows, false)?
+                    .map(|i| format!("BCP value or multiplicity mismatch at target row {}", i+1))
+            };
             Some(VerifyTableResult {
                 source_rows: total_rows,
                 target_rows: tgt_cnt,
-                rows_matched: tgt_cnt == total_rows,
-                sample_mismatch: if tgt_cnt == total_rows {
-                    None
-                } else {
-                    Some(format!("source={total_rows} target={tgt_cnt}"))
-                },
+                rows_matched: sample_mismatch.is_none(),
+                sample_mismatch,
             })
         } else {
             None

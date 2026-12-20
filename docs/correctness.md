@@ -134,7 +134,7 @@ local regression results. See [test commands](testing.md).
 | TIME, DATETIME2, DATETIMEOFFSET | Partially compatible | Local SqlClient checks every scale, four offsets, NULL and following column alignment. Verify rounding before storage and year overflow against live servers. |
 | DATETIME, SMALLDATETIME | Partially compatible | Native wire types, pre-1900 dates, minute maximum, rollover and fractional tick tests. Check conversion from higher precision inputs at half ticks. |
 | Decimal RPC | Partially compatible | 42 signed boundary values through SqlClient and malformed wire tests. Check errors and TVP precision against live servers. |
-| Migration verification | Partially compatible | Live verification checks every projected row using typed comparisons. BACPAC checks counts only. Audit BACPAC temporal scales and nullable field widths separately. |
+| Migration verification | Partially compatible | Live verification checks every projected row using typed comparisons. BACPAC compares decoded values and multiplicities. Validate framing against independently exported DacFx archives. |
 | OBJECT_ID, PARSENAME | Partially compatible | Local schema, escaped delimiters, prepared temp lookups and type filters. Other database catalogs, global temporary tables, metadata visibility, non-dbo defaults and collation profiles need verification. |
 | Temporary DDL rollback | Partially compatible | DROP, recreate, savepoint rollback, full rollback and commit checked on a single connection. Check ALTER, disconnect, nested procedure scope and reset failures. |
 
@@ -168,7 +168,8 @@ Without a primary key, one query reads the whole relation to avoid paging
 across ties. Verification compares duplicate counts independently of order.
 Allow memory for both results and the comparison map. The source response
 must fit the TDS client message limit. Computed columns and rowversion are
-excluded, and spatial text projections cannot certify spatial reference IDs.
+excluded. Non-null geometry, geography and sql_variant imports fail explicitly
+until reference IDs, extra ordinates and variant metadata can be preserved.
 
 A failed target batch rolls back its own inserts. Earlier committed batches
 remain. Treat a failed import as incomplete. The CLI exits unsuccessfully
@@ -176,3 +177,21 @@ on verification mismatch. Local loopback coverage includes 2,003 keyed
 and 2,003 unkeyed rows in each of three encryption modes. A separate test
 mutates the final row without changing cardinality. SQL Server 2022 and
 2025 source runs, concurrent source changes and restart recovery remain open.
+
+### Offline archive boundaries
+
+BCP decoding rejects incomplete fields, invalid lengths, nulls in required
+columns, malformed UTF-16, invalid temporal ranges and inconsistent decimal
+headers. The public Rust helpers `decode_utf16le_bytes` and
+`format_sql_literal` now return `Result`. Update callers to propagate errors.
+The local archive fixtures use a 19-byte decimal payload and five bytes of
+100 ns ticks for TIME(3). The decoder retains the existing local wall clock
+interpretation for BCP datetimeoffset. TDS supplies UTC. Verify these
+assumptions with real exports at all scales and across offset day boundaries.
+
+BCP verification keeps decoded rows for one table, queries the target and
+compares typed multisets across all archive members. Plan memory for both
+row sets and the count map. This catches changes after decoding but cannot
+detect a consistently misdecoded archive, missing input files, or an error
+in the source model. A successful local comparison does not certify DacFx
+or SQL Server interoperability.

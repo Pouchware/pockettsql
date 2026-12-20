@@ -2,6 +2,28 @@ use super::from::{lower_table_factor, lower_table_ref, select_body_has_into};
 use super::select::{collect_rls_predicates, lower_ctes_into_prefix};
 use super::*;
 
+/// SQLite silently chooses between duplicate targets. Reject them at
+/// binding even when a predicate, TOP or MERGE branch selects no rows.
+pub fn validate_write_columns<'a>(names: impl ExactSizeIterator<Item = &'a String> + Clone) -> Result<(), SqlError> {
+    let duplicate = |name: &str| SqlError::new(264, 16, 1,
+        format!("Column '{name}' is specified more than once in the same assignment list."));
+    if names.len() <= 8 {
+        for (i, name) in names.clone().enumerate().skip(1) {
+            if names.clone().take(i).any(|prior| prior.eq_ignore_ascii_case(name)) {
+                return Err(duplicate(name));
+            }
+        }
+    } else {
+        let mut seen = std::collections::HashSet::with_capacity(names.len());
+        for name in names {
+            if !seen.insert(name.to_ascii_lowercase()) {
+                return Err(duplicate(name));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn fits_literal(expr: &Expr, column: &ColumnCatalogMeta) -> bool {
     !column.is_identity && !column.is_primary_key && !column.is_computed
         && matches!(expr, Expr::Int(s) if s.parse::<i64>().is_ok_and(|v| column.sql_type.accepts_integer_storage(v)))
@@ -56,6 +78,7 @@ pub fn bind_insert_with_identity(
     vars: &dyn SessionVarsView,
     explicit_ident: Option<(&str, &pockettsql_types::IdentityRange)>,
 ) -> Result<BoundWrite, SqlError> {
+    validate_write_columns(stmt.columns.iter())?;
     let mut ctx = BindContext::new(conn, vars);
     let (phys, cols, meta_opt) = ctx.resolve_table_or_view(&stmt.table)?;
     let meta = meta_opt
@@ -470,6 +493,7 @@ pub fn bind_update(
     conn: &Connection,
     vars: &dyn SessionVarsView,
 ) -> Result<BoundWrite, SqlError> {
+    validate_write_columns(stmt.assignments.iter().map(|(name, _)| name))?;
     let mut ctx = BindContext::new(conn, vars);
 
     // Check if target is a CTE in `stmt.ctes`
@@ -1451,6 +1475,7 @@ pub fn bind_output_into(
     conn: &Connection,
     vars: &dyn SessionVarsView,
 ) -> Result<BoundOutputInto, SqlError> {
+    validate_write_columns(names.iter())?;
     let mut ctx = BindContext::new(conn, vars);
     let (phys, columns, _) = ctx.resolve_table_or_view(obj)?;
     let targets: Vec<_> = if names.is_empty() {

@@ -1166,3 +1166,30 @@ fn merge_assignment_subqueries_read_the_pre_write_target() {
         assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(r) if r.rows==expected)), "{source}: {out:?}");
     }
 }
+
+#[test]
+fn duplicate_write_targets_fail_before_any_rows_are_changed() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE W(k INT,v INT,a INT,b INT,c INT,d INT,e INT,f INT); INSERT W(k,v) VALUES(1,10); CREATE TABLE LogW(v INT);").unwrap();
+    for sql in [
+        "UPDATE W SET v=20,V=30 WHERE k=99",
+        "UPDATE W SET v=20,V=30",
+        "INSERT W(k,v,V) VALUES(2,20,30)",
+        "INSERT W(k,v,V) SELECT 2,20,30",
+        "INSERT W(k,v,a,b,c,d,e,f,V) VALUES(2,20,1,2,3,4,5,6,30)",
+        "MERGE W AS t USING (VALUES(99)) AS s(k) ON t.k=s.k WHEN MATCHED THEN UPDATE SET v=20,V=30;",
+        "MERGE W AS t USING (VALUES(1)) AS s(k) ON t.k=s.k WHEN NOT MATCHED THEN INSERT(k,v,V) VALUES(2,20,30);",
+        "MERGE W AS t USING (VALUES(1)) AS s(k) ON t.k=s.k WHEN NOT MATCHED BY SOURCE THEN UPDATE SET v=20,V=30;",
+        "UPDATE W SET v=20 OUTPUT inserted.k,inserted.v INTO LogW(v,V)",
+    ] {
+        let err = s.execute_batch(sql).expect_err(sql);
+        assert_eq!(err.number,264,"{sql}: {err:?}");
+    }
+    s.execute_batch("CREATE TRIGGER intercept ON W INSTEAD OF INSERT, UPDATE AS BEGIN INSERT LogW VALUES(99); END").unwrap();
+    for sql in ["INSERT W(k,v,V) VALUES(2,20,30)", "UPDATE W SET v=20,V=30"] {
+        assert_eq!(s.execute_batch(sql).expect_err(sql).number, 264);
+    }
+    let out = s.execute_batch("SELECT v FROM W UNION ALL SELECT v FROM LogW").unwrap();
+    assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(r) if r.rows==[vec![SqlValue::Int(10)]])), "{out:?}");
+}

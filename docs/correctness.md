@@ -441,3 +441,15 @@ Two reversed source orders now yield 31, 32, 33. The typed SqlClient
 workload covers insert-first ordering. Verify live acceptance and output
 on 2022/2025. Prepared values increase peak memory with affected rows
 and assignment width. Measure spill needs and identity/error ordering.
+
+### Repeated assignment targets
+
+Validate explicit column lists before handing assignments to SQLite.
+The same rule applies to each MERGE clause independently, including
+unselected actions, to OUTPUT INTO, and to trigger and INSERT EXEC
+paths that bypass normal write binding. Error 264 follows Microsoft's
+[engine error catalog](https://learn.microsoft.com/en-us/sql/relational-databases/errors-events/database-engine-events-and-errors-0-to-999?view=sql-server-ver17).
+Local tests cover short and wide lists, case variants and empty matches.
+The check uses the binder's ASCII case-insensitive identifiers. View
+aliases resolving to one column, case-sensitive catalogs and live
+error precedence remain unverified.

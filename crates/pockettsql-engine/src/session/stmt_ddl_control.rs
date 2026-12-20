@@ -37,7 +37,9 @@ impl Session {
                 let prev_oid = self.current_dml_target_oid;
                 self.current_dml_verb = "MERGE";
                 self.current_dml_target_oid = target_oid;
-                let res = crate::merge::execute_merge(self, m, outputs);
+                let res = self.with_write_scope(true, outputs, |session, out| {
+                    crate::merge::execute_merge(session, m, out)
+                });
                 self.current_dml_verb = prev_verb;
                 self.current_dml_target_oid = prev_oid;
                 res?;

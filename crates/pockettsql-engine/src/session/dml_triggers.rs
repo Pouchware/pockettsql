@@ -4,7 +4,7 @@ use super::helpers::*;
 use super::*;
 
 impl Session {
-    fn identity_range(&self, table: &TableMeta, col: &ColumnCatalogMeta) -> Result<pockettsql_types::IdentityRange, SqlError> {
+    pub(crate) fn identity_range(&self, table: &TableMeta, col: &ColumnCatalogMeta) -> Result<pockettsql_types::IdentityRange, SqlError> {
         // Acquire the writer before reading the counter. The statement
         // savepoint holds it until the physical insert advances the counter.
         let last: Option<i64> = retry_busy(|| self.conn.query_row(
@@ -818,11 +818,32 @@ impl Session {
         ins_res
     }
 
+    pub(crate) fn validate_identity_insert(&self, table: &TableMeta, columns: &[String]) -> Result<(), SqlError> {
+        if let Some(id) = table.columns.iter().find(|c| c.is_identity)
+            && columns.iter().any(|name| name.eq_ignore_ascii_case(&id.name))
+        {
+            let key = format!("{}.{}.{}", self.current_db_lower,
+                table.schema_name.to_ascii_lowercase(), table.table_name.to_ascii_lowercase());
+            if self.identity_insert_table.as_deref() != Some(key.as_str()) {
+                return Err(SqlError::new(544, 16, 1, format!(
+                    "Cannot insert explicit value for identity column in table '{}' when IDENTITY_INSERT is set to OFF.",
+                    table.table_name
+                )));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn exec_insert_with_triggers_inner(
         &mut self,
         ins: &InsertStmt,
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
+        if !is_temp_or_var_obj(&ins.table) && !ins.columns.is_empty()
+            && let Ok(table) = self.resolve_user_table(&ins.table)
+        {
+            self.validate_identity_insert(&table, &ins.columns)?;
+        }
         let meta_opt = self.has_active_triggers(&ins.table, TriggerEvent::Insert)?;
 
         if let pockettsql_parser::InsertSource::Exec(exec_stmt) = &ins.source {
@@ -925,32 +946,6 @@ impl Session {
                 self.fire_triggers_for_event_with_cols(&meta, TriggerEvent::Insert, &full_rows, &[], &all_cols, outputs)?;
             }
             return Ok(());
-        }
-
-        // Enforce per-table SET IDENTITY_INSERT ON/OFF when an INSERT explicitly lists an IDENTITY column.
-        if !is_temp_or_var_obj(&ins.table)
-            && !ins.columns.is_empty()
-            && let Ok(tmeta) = self.resolve_user_table(&ins.table)
-            && let Some(id_col) = tmeta.columns.iter().find(|c| c.is_identity)
-            && ins.columns.iter().any(|c| c.eq_ignore_ascii_case(&id_col.name))
-        {
-            let canon_key = format!(
-                "{}.{}.{}",
-                self.current_db_lower,
-                tmeta.schema_name.to_ascii_lowercase(),
-                tmeta.table_name.to_ascii_lowercase()
-            );
-            if self.identity_insert_table.as_deref() != Some(canon_key.as_str()) {
-                return Err(SqlError::new(
-                    544,
-                    16,
-                    1,
-                    format!(
-                        "Cannot insert explicit value for identity column in table '{}' when IDENTITY_INSERT is set to OFF.",
-                        tmeta.table_name
-                    ),
-                ));
-            }
         }
 
         let mut generated_identity = None;

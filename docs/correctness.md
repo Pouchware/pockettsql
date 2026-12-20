@@ -83,3 +83,27 @@ local regression results. See [test commands](testing.md).
 - After numeric assignment checks, local fixtures passed 700 cases at
   compatibility 160 (6 skipped) and 705 at 170 (1 skipped). These runs
   preceded the Unicode and transaction changes. Live verification is pending.
+
+## Decision log — statement boundaries and typed transport
+
+- A first write through a trigger could commit its base row before the trigger
+  started the underlying transaction. The reproducer changed 10 to 20 and
+  rolled back. Only the audit row disappeared. Enter a statement savepoint
+  before trigger, OUTPUT, XML modification and INSERT EXEC paths. Preserve
+  lazy staging for ordinary eligible assignments.
+- Bind OUTPUT INTO as a separate assignment with its own parameters. Reuse
+  normal conversion and width checks. A failing later row must unwind both
+  tables. Audit remaining raw physical writes, including INSERT EXEC result
+  assignment and table-valued function materialization.
+- Share checked numeric TDS conversion across rows, fast cells, variants and
+  output parameters. Send money widths explicitly. Rust callers of the
+  fallible row and value encoders must handle errors. Verify variant
+  precision, temporal and GUID fallbacks, and return status conversion next.
+- Bounded RPC INSERT used 11,000 Rust allocations (737,000 bytes) per 1,000
+  warmed calls before deferred diagnostic formatting and borrowed arguments.
+  The measured fitting workload now uses zero. This excludes SQLite.
+- Local tests exercise exclusive writer contention, process termination and
+  WAL reopening, and isolated per-instance sessions. Still open are read
+  isolation during contention, lock admission races, cancellation, schema
+  invalidation, and multi-file crash recovery. Verify ANSI code pages beyond
+  CP1252 and best-fit mappings independently. All live profiles remain pending.

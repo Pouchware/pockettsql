@@ -2176,3 +2176,49 @@ fn render_transport_uses_projection_order_and_escapes_json_paths_and_values() {
         assert_eq!(rs.rows, [vec![SqlValue::String(expected.into())]], "{sql}");
     }
 }
+
+#[test]
+fn json_path_contract_preserves_lexemes_key_order_and_first_matching_member() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    let sql = r#"SELECT
+        JSON_VALUE(N'{"k":12345678901234567890.1234567890,"k":3}', '$.k'),
+        JSON_VALUE(N'{"a.b":[0,{"k":1.2300e+03}]}', '$."a.b"[1].k'),
+        JSON_QUERY(N'{"a":[ { "z": 1.000, "a": 2 } ]}', '$.a[0]'),
+        JSON_VALUE(JSON_MODIFY(N'{"a.b":1}', '$."a.b"', 42), '$."a.b"'),
+        JSON_VALUE(N'{"key":1,"Key":2}', '$.Key')"#;
+    let out = s.execute_batch(sql).unwrap();
+    let rs = out.iter().find_map(|o| match o {
+        ExecOutput::ResultSet(r) => Some(r), _ => None,
+    }).unwrap();
+    assert_eq!(rs.rows, [vec![
+        SqlValue::String("12345678901234567890.1234567890".into()),
+        SqlValue::String("1.2300e+03".into()),
+        SqlValue::String(r#"{ "z": 1.000, "a": 2 }"#.into()),
+        SqlValue::String("42".into()), SqlValue::String("2".into()),
+    ]]);
+}
+
+#[test]
+fn json_path_contract_validates_missing_suffixes_and_utf16_scalar_capacity() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    for (sql, code) in [
+        ("SELECT JSON_VALUE('{}','$.missing[0')",13607),
+        ("SELECT JSON_VALUE('[1]','$[0')",13607),
+        ("SELECT JSON_VALUE('{}','$.')",13607),
+        ("SELECT JSON_VALUE('{}','strict $.k')",13608),
+        ("SELECT JSON_VALUE('{}','strict $')",13623),
+        ("SELECT JSON_QUERY('[1]','strict $[0]')",13624),
+        ("SELECT JSON_MODIFY('[1]', '$[0', 9)",13607),
+    ] {
+        assert_eq!(s.execute_batch(sql).expect_err(sql).number,code,"{sql}");
+    }
+    let at = "😀".repeat(2000);
+    let sql = format!(r#"SELECT JSON_VALUE(N'["{at}"]','$[0]'),JSON_VALUE(N'["{at}x"]','$[0]')"#);
+    let out = s.execute_batch(&sql).unwrap();
+    assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(rs)
+        if rs.rows == [vec![SqlValue::String(at.clone()), SqlValue::Null]])));
+    let sql = format!(r#"SELECT JSON_VALUE(N'["{at}x"]','strict $[0]')"#);
+    assert_eq!(s.execute_batch(&sql).unwrap_err().number,13625);
+}

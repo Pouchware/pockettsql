@@ -25,6 +25,7 @@ use uuid::Uuid;
 
 mod crypto_agg;
 mod datetime;
+mod json_path;
 mod json_vector;
 mod string_convert;
 mod system;

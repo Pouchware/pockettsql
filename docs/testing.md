@@ -138,3 +138,25 @@ OUTPUT INTO overflow and table state, nested ledger transfers, recursive
 BOM inventory, and JSON order allocation against XML receipts. The local
 crash fixture kills only its own temporary server and reopens its WAL.
 Runs without an external connection establish local regression coverage only.
+
+## Bounded RPC allocation and wire checks
+
+Run the tests serially because allocation measurement includes the Rust
+allocator in the test process.
+
+```bash
+cargo test --locked -p pockettsql-server --test perf_zero_alloc_test bounded_rpc -- --nocapture --test-threads=1
+```
+
+Each case warms the compiled plan 16 times, then measures 1,000 calls.
+The row encoder test alternates full, short and empty parameters and checks
+the ROW token and all three length-prefixed payloads, including embedded
+zeroes and 50 supplementary characters in NVARCHAR(100). The write test
+reads all 1,016 rows after measurement. These counters exclude SQLite's
+allocator, network transport, client allocations and cold preparation.
+
+The SqlClient rebinding test adds 72 seeded rows per preparation mode.
+The independent scope campaign runs 32 query trees per seed and removes
+layers while retaining the failure category. Replay a reported seed by
+running the corresponding NestedScopeCampaign theory case. The local
+integer model checks values. Only the live run compares SQL Server metadata.

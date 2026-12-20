@@ -1865,6 +1865,22 @@ fn extrema_type(types: &[SqlType]) -> Result<SqlType, SqlError> {
             _ => return Err(SqlError::internal("Unsupported mixed GREATEST or LEAST argument types.")),
         };
     }
+    // Unlike UNION, extrema keep the highest-precedence operand scale.
+    // Recompute from the full list so an intermediate precision cap cannot
+    // discard fractional digits or let MONEY impose its scale on DECIMAL.
+    if matches!(ty, SqlType::Decimal { .. }) {
+        let scale = types.iter().filter_map(|t| match t {
+            SqlType::Decimal { scale, .. } => Some(*scale),
+            _ => None,
+        }).max().unwrap_or(0);
+        let whole = types.iter().filter(|t| t.is_numeric()).map(|t| {
+            let (p, s) = t.precision_and_scale();
+            p - s
+        }).max().unwrap_or(0);
+        let precision = u8::try_from((whole + i32::from(scale)).min(38))
+            .map_err(|_| SqlError::internal("Invalid decimal precision for extrema."))?;
+        return Ok(SqlType::Decimal { precision, scale });
+    }
     if ty == SqlType::Null { return Ok(SqlType::Int); }
     if ty.is_numeric() || ty.is_string() || ty.is_binary() || ty.is_datetime() || ty == SqlType::UniqueIdentifier {
         return Ok(ty);

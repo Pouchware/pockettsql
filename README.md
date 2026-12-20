@@ -185,7 +185,7 @@ For a direct connection to a running SQL Server instance, see `cargo run -p pock
 
 ## Development
 
-Found a difference in query results? [Report a compatibility issue](https://github.com/Pouchware/pockettsql/issues/new?template=compatibility.yml) with a minimal batch. For a code change, start with [Contributing](CONTRIBUTING.md) · [Discussions](https://github.com/Pouchware/pockettsql/discussions). Please [report security issues privately](SECURITY.md).
+Found a difference in query results? [Report a compatibility issue](https://github.com/Pouchware/pockettsql/issues/new?template=compatibility.yml) with a minimal batch. For a code change, start with [Contributing](CONTRIBUTING.md). Please [report security issues privately](SECURITY.md).
 
 - [Architecture](ARCHITECTURE.md) covers the path from a TDS request to SQLite storage.
 - [Testing](docs/testing.md) lists the Rust, driver, SQL Server, and Babelfish test commands.

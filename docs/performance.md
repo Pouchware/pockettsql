@@ -122,3 +122,13 @@ docker rm -f pockettsql-bench-sql
 CARGO_INCREMENTAL=0 cargo test --release -p pockettsql-server \
   --test perf_zero_alloc_test -- --test-threads=1 --nocapture
 ```
+
+## New comparisons
+
+Use the manual **Compare PocketTSQL with SQL Server 2022 and 2025** workflow
+to collect a separate run on a GitHub-hosted Linux x86_64 runner. Review the
+license terms before opting in. Download the environment and raw log artifact,
+including failed attempts. Shared runners can vary in available CPU, storage
+and memory. Keep those results separate from the historical GCP measurements.
+Use one run's complete three-engine table for a comparison. Do not combine the
+fastest individual results across hosts or commits.

@@ -700,8 +700,8 @@ impl Session {
         }
     }
 
-    fn limit_insert_rows(&mut self, ins: &InsertStmt, rows: &mut Vec<Vec<SqlValue>>) -> Result<(), SqlError> {
-        let total = i64::try_from(rows.len()).map_err(|_| SqlError::internal("Too many rows."))?;
+    fn insert_row_limit(&mut self, ins: &InsertStmt, len: usize) -> Result<usize, SqlError> {
+        let total = i64::try_from(len).map_err(|_| SqlError::internal("Too many rows."))?;
         let mut keep = total;
         if let Some(top) = &ins.top {
             let value = self.eval_expr_typed(&top.expr, None)?;
@@ -710,8 +710,7 @@ impl Session {
         if self.rowcount_limit > 0 {
             keep = keep.min(self.rowcount_limit);
         }
-        rows.truncate(usize::try_from(keep).map_err(|_| SqlError::internal("Invalid TOP count."))?);
-        Ok(())
+        Ok(len.min(usize::try_from(keep).map_err(|_| SqlError::internal("Invalid TOP count."))?))
     }
 
     pub(super) fn exec_insert_with_triggers(
@@ -793,7 +792,7 @@ impl Session {
                     full_rows.push(vec![SqlValue::Null; io_meta.columns.len()]);
                 }
             }
-            self.limit_insert_rows(ins, &mut full_rows)?;
+            full_rows.truncate(self.insert_row_limit(ins, full_rows.len())?);
             let count = full_rows.len() as u64;
             self.rowcount = count as i32;
             if !self.nocount {
@@ -849,91 +848,85 @@ impl Session {
 
         if let pockettsql_parser::InsertSource::Exec(exec_stmt) = &ins.source {
             pockettsql_binder::binder::validate_write_columns(ins.columns.iter())?;
-            let mut proc_outputs = Vec::new();
-            self.run_exec_stmt(exec_stmt, &mut proc_outputs)?;
             let tmeta = self.resolve_user_table(&ins.table)?;
-            let target_cols: Vec<String> = if ins.columns.is_empty() {
-                tmeta
-                    .columns
-                    .iter()
-                    .filter(|c| !c.is_identity && !c.is_computed)
-                    .map(|c| c.name.clone())
-                    .collect()
+            let mut names = if ins.columns.is_empty() {
+                tmeta.columns.iter().filter(|c| !c.is_identity && !c.is_computed && c.sql_type != SqlType::RowVersion)
+                    .map(|c| c.name.clone()).collect()
             } else {
                 ins.columns.clone()
             };
-            let mut inserted_rows = Vec::new();
-            for o in proc_outputs {
-                if let ExecOutput::ResultSet(rs) = o {
-                    for row in rs.rows {
-                        inserted_rows.push(row);
+            let generated = tmeta.custom_identity().filter(|id| !names.iter().any(|n| n.eq_ignore_ascii_case(&id.name)));
+            if let Some(id) = generated {
+                names.push(id.name.clone());
+            }
+            let mut proc_outputs = Vec::new();
+            self.run_exec_stmt(exec_stmt, &mut proc_outputs)?;
+            let mut batches = Vec::new();
+            let mut total = 0usize;
+            for output in proc_outputs {
+                let ExecOutput::ResultSet(mut rs) = output else { continue; };
+                if rs.rows.iter().any(|row| row.len() != rs.columns.len()) {
+                    return Err(SqlError::internal("INSERT EXEC received inconsistent result metadata."));
+                }
+                if let Some(id) = generated {
+                    rs.columns.push(ColumnMeta::new(id.name.clone(), SqlType::BigInt, false, false));
+                }
+                // Bind each result independently, even an empty one. Later result
+                // sets may have the same width but different conversion rules.
+                let target = pockettsql_binder::binder::bind_row_insert(
+                    &ins.table, &names, &rs.columns, &self.conn, self)?;
+                total = total.checked_add(rs.rows.len()).ok_or_else(|| SqlError::internal("Too many rows."))?;
+                batches.push((target, rs.rows));
+            }
+            let keep = self.insert_row_limit(ins, total)?;
+            let count = u64::try_from(keep).map_err(|_| SqlError::internal("Too many rows."))?;
+            let rowcount = i32::try_from(keep).map_err(|_| SqlError::arithmetic_overflow("INSERT EXEC row count exceeds INT."))?;
+            let range = generated.filter(|_| keep > 0).map(|id| self.identity_range(&tmeta, id)).transpose()?;
+            let identity = tmeta.columns.iter().position(|c| c.is_identity);
+            let mut last_id = None;
+            let mut full_rows = Vec::new();
+            let mut written = 0i64;
+            let returning = if meta_opt.is_some() {
+                tmeta.columns.iter().map(|c| sqlite_ident(&c.name)).collect::<Vec<_>>().join(", ")
+            } else if let Some(pos) = identity {
+                sqlite_ident(&tmeta.columns[pos].name)
+            } else {
+                "1".into()
+            };
+            for (target, rows) in batches {
+                let sql = format!("{} RETURNING {returning}", target.sql);
+                let mut stmt = self.conn.prepare(&sql).map_err(|e| self.map_sqlite_err(e))?;
+                for mut row in rows {
+                    if written == i64::from(rowcount) { break; }
+                    if let Some(range) = &range {
+                        row.push(SqlValue::BigInt(range.at(written)?));
                     }
+                    let args = row.iter().chain(&target.diagnostics).map(sql_value_to_sqlite_param);
+                    let mut result = stmt.query(rusqlite::params_from_iter(args)).map_err(|e| self.map_sqlite_err(e))?;
+                    let inserted = result.next().map_err(|e| self.map_sqlite_err(e))?
+                        .ok_or_else(|| SqlError::internal("Missing INSERT EXEC row."))?;
+                    if let Some(pos) = identity {
+                        let raw = inserted.get_ref(if meta_opt.is_some() { pos } else { 0 }).map_err(|e| self.map_sqlite_err(e))?;
+                        last_id = sqlite_value_to_sql_value(raw, &tmeta.columns[pos].sql_type)?.as_i64()?;
+                    }
+                    if meta_opt.is_some() {
+                        let mut values = Vec::with_capacity(tmeta.columns.len());
+                        for (index, col) in tmeta.columns.iter().enumerate() {
+                            let raw = inserted.get_ref(index).map_err(|e| self.map_sqlite_err(e))?;
+                            values.push(sqlite_value_to_sql_value(raw, &col.sql_type)?);
+                        }
+                        full_rows.push(values);
+                    }
+                    if result.next().map_err(|e| self.map_sqlite_err(e))?.is_some() {
+                        return Err(SqlError::internal("Unexpected extra INSERT EXEC row."));
+                    }
+                    written += 1;
                 }
             }
-            self.limit_insert_rows(ins, &mut inserted_rows)?;
-            let key = tmeta.storage_rowid()?;
-            let pre_max_rowid: i64 = if meta_opt.is_some() {
-                self.conn
-                    .query_row(
-                        &format!("SELECT COALESCE(MAX({key}), 0) FROM {}", sqlite_ident(&tmeta.physical_name)),
-                        [],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or(0)
-            } else {
-                0
-            };
-            let mut exec_target_cols = target_cols;
-            if let Some(id_col) = tmeta.custom_identity()
-                && !exec_target_cols
-                    .iter()
-                    .any(|c| c.eq_ignore_ascii_case(&id_col.name))
-                && !inserted_rows.is_empty()
-            {
-                let range = self.identity_range(&tmeta, id_col)?;
-                exec_target_cols.push(id_col.name.clone());
-                let mut last_id = None;
-                for (offset, row) in (0_i64..).zip(&mut inserted_rows) {
-                    let id_v = range.at(offset)?;
-                    last_id = Some(id_v);
-                    while row.len() < exec_target_cols.len() - 1 {
-                        row.push(SqlValue::Null);
-                    }
-                    row.truncate(exec_target_cols.len() - 1);
-                    row.push(match id_col.sql_type {
-                        SqlType::Decimal { .. } => SqlValue::BigInt(id_v),
-                        _ => id_col.sql_type.checked_integer(id_v)?,
-                    });
-                }
-                if let Some(id) = last_id {
-                    self.set_last_identity(id);
-                }
+            if let Some(id) = last_id {
+                self.set_last_identity(id);
             }
-            self.insert_rows_into_physical(&tmeta.physical_name, &exec_target_cols, &inserted_rows)?;
-            let count = inserted_rows.len() as u64;
-            self.rowcount = count as i32;
-            let full_rows = if meta_opt.is_some() && count > 0 {
-                let all_col_sql: Vec<String> = tmeta.columns.iter().map(|c| sqlite_ident(&c.name)).collect();
-                let qsql = format!(
-                    "SELECT {} FROM {} WHERE {key} > ?1 ORDER BY {key} ASC",
-                    all_col_sql.join(", "),
-                    sqlite_ident(&tmeta.physical_name)
-                );
-                let mut stmt = self.conn.prepare(&qsql).map_err(|e| self.map_sqlite_err(e))?;
-                let mut rows_iter = stmt.query(params![pre_max_rowid]).map_err(|e| self.map_sqlite_err(e))?;
-                let mut out_full = Vec::with_capacity(inserted_rows.len());
-                while let Some(r) = rows_iter.next().map_err(|e| self.map_sqlite_err(e))? {
-                    let mut vals = Vec::with_capacity(tmeta.columns.len());
-                    for (ci, cm) in tmeta.columns.iter().enumerate() {
-                        let raw = r.get_ref(ci).map_err(|e| self.map_sqlite_err(e))?;
-                        vals.push(sqlite_value_to_sql_value(raw, &cm.sql_type)?);
-                    }
-                    out_full.push(vals);
-                }
-                out_full
-            } else {
-                inserted_rows
-            };
+            self.rowcount = rowcount;
             if !self.nocount {
                 outputs.push(ExecOutput::RowCount {
                     count,

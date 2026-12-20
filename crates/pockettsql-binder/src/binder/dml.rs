@@ -1477,9 +1477,11 @@ pub(super) fn set_expr_references_name(se: &SetExpr, target: &str) -> bool {
     }
 }
 
-// OUTPUT INTO is a second assignment. Its statement has a separate parameter
-// namespace so diagnostics cannot shift placeholders in the source write.
-pub fn bind_output_into(
+// Materialized rows from OUTPUT INTO and INSERT EXEC use a separate parameter
+// namespace so diagnostics cannot shift placeholders in the source statement.
+pub use bind_row_insert as bind_output_into;
+
+pub fn bind_row_insert(
     obj: &ObjectName,
     names: &[String],
     source: &[ColumnMeta],

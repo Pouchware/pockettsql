@@ -100,9 +100,9 @@ async fn sqlcmd_end_to_end_verification() {
         OUTPUT INSERTED.Id, INSERTED.Name
         VALUES (NEWID(), N'ilyas', 123.45, 1);
 
-        SELECT TOP 10 Id, ExternalId, Name, Balance, Active
-        FROM Users
-        WHERE Name = N'ILYAS   '
+        SELECT Id, ExternalId, Name, Balance, Active
+        FROM (SELECT TOP 10 Id, ExternalId, Name, Balance, Active
+              FROM Users WHERE Name = N'ILYAS   ' ORDER BY Id) AS page
         ORDER BY Id
         OFFSET 0 ROWS FETCH NEXT 5 ROWS ONLY;
 

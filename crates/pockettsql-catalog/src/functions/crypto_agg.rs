@@ -895,14 +895,7 @@ pub(super) fn register_batch3_udfs(conn: &Connection) -> rusqlite::Result<()> {
             ValueRef::Text(bytes) => bytes,
             _ => return Ok(Value::Integer(0)),
         };
-        fn trim_zero(s: &[u8]) -> &[u8] {
-            let mut end = s.len();
-            while end > 0 && s[end - 1] == 0 {
-                end -= 1;
-            }
-            &s[..end]
-        }
-        let ord = trim_zero(ab).cmp(trim_zero(bb));
+        let ord = compare_binary(ab, bb);
         Ok(Value::Integer(match ord {
             std::cmp::Ordering::Less => -1,
             std::cmp::Ordering::Equal => 0,
@@ -911,4 +904,15 @@ pub(super) fn register_batch3_udfs(conn: &Connection) -> rusqlite::Result<()> {
     })?;
 
     Ok(())
+}
+
+pub(super) fn compare_binary(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    fn trim_zero(s: &[u8]) -> &[u8] {
+        let mut end = s.len();
+        while end > 0 && s[end - 1] == 0 {
+            end -= 1;
+        }
+        &s[..end]
+    }
+    trim_zero(a).cmp(trim_zero(b))
 }

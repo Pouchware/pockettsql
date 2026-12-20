@@ -1085,11 +1085,11 @@ pub(super) fn register_json_format_udfs(
         Ok(Value::Text(format!("[{}]", items.join(","))))
     })?;
 
-    reg_det(conn, "tsql_greatest", -1, |ctx| {
+    reg_det(conn, "tsql_typed_greatest", -1, |ctx| {
         eval_greatest_or_least(ctx, true)
     })?;
 
-    reg_det(conn, "tsql_least", -1, |ctx| {
+    reg_det(conn, "tsql_typed_least", -1, |ctx| {
         eval_greatest_or_least(ctx, false)
     })?;
 

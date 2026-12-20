@@ -2806,3 +2806,27 @@ fn rank_keys_and_quantified_comparisons_respect_types_and_unknown() {
     }
     assert_eq!(session.execute_batch("SELECT 1 WHERE 1=ANY (SELECT id,n FROM dbo.quantities)").unwrap_err().number,116);
 }
+
+#[test]
+fn extrema_compare_by_declared_type_without_guessing_from_contents() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut session = engine.open_session("master", "sa").unwrap();
+    let output = session.execute_batch(
+        "SELECT GREATEST('10','2'), LEAST('10','2'), GREATEST('10',2),
+                GREATEST(0x0102,0xFF), LEAST(0xFF,0x0102), GREATEST(NULL,NULL),
+                GREATEST('a' COLLATE Latin1_General_BIN2,'Z'),
+                LEAST(CAST('FFFFFFFF-0000-0000-0000-000000000000' AS UNIQUEIDENTIFIER),
+                      CAST('00000000-0000-0000-0000-000000000001' AS UNIQUEIDENTIFIER)),
+                GREATEST(CAST('FFFFFFFF-0000-0000-0000-000000000000' AS UNIQUEIDENTIFIER),
+                         CAST('00000000-0000-0000-0000-000000000001' AS UNIQUEIDENTIFIER))"
+    ).unwrap();
+    let ExecOutput::ResultSet(rs) = &output[0] else { panic!("missing rows") };
+    assert_eq!(rs.rows[0], vec![
+        SqlValue::String("2".into()), SqlValue::String("10".into()), SqlValue::Int(10),
+        SqlValue::Binary(vec![255]), SqlValue::Binary(vec![1,2]), SqlValue::Null,
+        SqlValue::String("a".into()),
+        SqlValue::Guid(pockettsql_types::parse_guid_str("ffffffff-0000-0000-0000-000000000000").unwrap()),
+        SqlValue::Guid(pockettsql_types::parse_guid_str("00000000-0000-0000-0000-000000000001").unwrap()),
+    ]);
+    assert_eq!(session.execute_batch("SELECT LEAST(2,'bad')").unwrap_err().number,245);
+}

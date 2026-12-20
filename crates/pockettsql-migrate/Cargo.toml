@@ -3,6 +3,11 @@ name = "pockettsql-migrate"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+description = "Assess T-SQL schemas and import SQL Server data into PocketTSQL"
+include = ["src/**", "Cargo.toml", "README.md"]
 
 [[bin]]
 name = "pockettsql-migrate"

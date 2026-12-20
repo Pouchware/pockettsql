@@ -3,6 +3,11 @@ name = "pockettsql-server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+description = "Run a local T-SQL database for SQL Server clients and integration tests without Docker"
+include = ["src/**", "Cargo.toml", "README.md"]
 
 [dependencies]
 clap = { workspace = true }

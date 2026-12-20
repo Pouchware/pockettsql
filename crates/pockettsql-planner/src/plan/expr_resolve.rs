@@ -592,6 +592,17 @@ pub(super) fn resolve_and_canonicalize_expr(
                 )?)),
                 None => None,
             };
+            // The native evaluator returns the chosen arm directly. Only
+            // use it when every arm already has the same representation.
+            // The binder handles mixed-type conversions and typed NULLs.
+            let mut arms = wc.iter().map(|(_, t)| t).chain(el.as_deref());
+            let first = arms.next()?;
+            let ty = infer_expr_type(first, rels).0;
+            if matches!(first, Expr::Null) || arms.any(|arm| {
+                matches!(arm, Expr::Null) || infer_expr_type(arm, rels).0 != ty
+            }) {
+                return None;
+            }
             Some(Expr::Case {
                 operand: op,
                 when_clauses: wc,
@@ -867,13 +878,10 @@ pub(super) fn infer_expr_type(expr: &Expr, rels: &[RelScanSpec]) -> (SqlType, bo
             else_clause,
             ..
         } => {
-            if let Some((_, t)) = when_clauses.first() {
-                infer_expr_type(t, rels)
-            } else if let Some(e) = else_clause {
-                infer_expr_type(e, rels)
-            } else {
-                (SqlType::NVarChar(None), true)
-            }
+            let mut arms = when_clauses.iter().map(|(_, t)| t).chain(else_clause.as_deref())
+                .map(|arm| infer_expr_type(arm, rels));
+            let (ty, nullable) = arms.next().unwrap_or((SqlType::Int, true));
+            (ty, else_clause.is_none() || nullable || arms.any(|(_, n)| n))
         }
         _ => (SqlType::NVarChar(None), true),
     }

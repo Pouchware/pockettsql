@@ -1914,3 +1914,28 @@ fn outer_join_nullability_follows_preserved_sides() {
         }
     }
 }
+
+#[test]
+fn case_projection_accounts_for_missing_nullable_and_wider_arms() {
+    use pockettsql_types::SqlType;
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE Arms(k INT NOT NULL, v INT NULL);
+        INSERT Arms VALUES(1,4),(2,NULL)").unwrap();
+    for (arm, ty, second) in [
+        ("", SqlType::Int, SqlValue::Null),
+        ("ELSE v", SqlType::Int, SqlValue::Null),
+        ("ELSE CAST(2147483648 AS BIGINT)", SqlType::BigInt, SqlValue::BigInt(2147483648)),
+    ] {
+        let sql = format!("SELECT CASE WHEN k=1 THEN k {arm} END AS x FROM Arms ORDER BY k");
+        let out = s.execute_batch(&sql).unwrap();
+        let rs = out.iter().find_map(|o| match o {
+            ExecOutput::ResultSet(r) => Some(r), _ => None,
+        }).unwrap();
+        assert_eq!(rs.columns[0].sql_type, ty);
+        assert_eq!(rs.rows[1][0], second);
+        if second == SqlValue::Null {
+            assert!(rs.columns[0].nullable);
+        }
+    }
+}

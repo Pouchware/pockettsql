@@ -330,6 +330,47 @@ pub fn lower_select_with_ctx(
 type TopSpec = (String, bool, bool);
 type LowerSetResult = (String, Vec<ColumnMeta>, Option<TopSpec>, Vec<ScopeColumn>, Vec<bool>);
 
+// TOP belongs to the operand that owns it. Lower that operand as a complete
+// SELECT so PERCENT, ties and a plain LIMIT share the standalone implementation.
+fn lower_set_operand(expr: &SetExpr, ctx: &mut BindContext<'_>) -> Result<LowerSetResult, SqlError> {
+    if matches!(expr, SetExpr::Query(q) if q.top.is_some()) {
+        let select = SelectStmt {
+            body: expr.clone(),
+            ctes: Vec::new(),
+            xml_namespaces: Vec::new(),
+            order_by: Vec::new(),
+            offset: None,
+            fetch: None,
+            for_json: None,
+            for_xml: None,
+            max_recursion: None,
+            query_hints: Default::default(),
+        };
+        return lower_set_expr(&SetExpr::Parenthesized(Box::new(select)), ctx, &[]);
+    }
+    lower_set_expr(expr, ctx, &[])
+}
+
+// A positional CTE avoids relying on unique or even named input expressions.
+// The outer projection restores the first operand's public column names.
+fn normalize_set_operand(sql: String, source: &[ColumnMeta], output: &[ColumnMeta]) -> String {
+    let needs_conversion = source.iter().zip(output).any(|(src, dst)| {
+        src.sql_type != dst.sql_type && dst.sql_type.is_numeric()
+            && (src.sql_type.is_string() || src.sql_type.is_numeric())
+            && !(src.sql_type.is_integer() && dst.sql_type.is_integer())
+    });
+    if !needs_conversion {
+        return sql;
+    }
+    let aliases = (0..source.len()).map(|i| format!("__c{i}")).collect::<Vec<_>>();
+    let projection = source.iter().zip(output).zip(&aliases).map(|((src, dst), alias)| {
+        let value = crate::expr::branch_sql(alias.clone(), &src.sql_type, &dst.sql_type);
+        format!("{value} AS {}", sqlite_ident(&dst.name))
+    }).collect::<Vec<_>>();
+    format!("SELECT {} FROM (WITH __pql_operand({}) AS ({sql}) SELECT * FROM __pql_operand)",
+        projection.join(", "), aliases.join(", "))
+}
+
 pub(super) fn lower_set_expr(
     set_expr: &SetExpr,
     ctx: &mut BindContext<'_>,
@@ -370,8 +411,12 @@ pub(super) fn lower_set_expr(
             left,
             right,
         } => {
-            let (lsql, mut lcols, _, lscope, lraw) = lower_set_expr(left, ctx, &[])?;
-            let (rsql, rcols, _, _, rraw) = lower_set_expr(right, ctx, &[])?;
+            let (lsql, left_cols, _, lscope, lraw) = lower_set_operand(left, ctx)?;
+            let (rsql, rcols, _, _, rraw) = lower_set_operand(right, ctx)?;
+            if left_cols.len() != rcols.len() {
+                return Err(SqlError::new(205, 16, 1, "All queries combined using a UNION, INTERSECT or EXCEPT operator must have an equal number of expressions in their target lists."));
+            }
+            let mut lcols = left_cols.clone();
             let out_raw: Vec<bool> = lraw
                 .into_iter()
                 .zip(rraw)
@@ -381,6 +426,8 @@ pub(super) fn lower_set_expr(
                 lc.sql_type = crate::expr::widen_branch_type(lc.sql_type.clone(), &rc.sql_type);
                 lc.nullable |= rc.nullable;
             }
+            let lsql = normalize_set_operand(lsql, &left_cols, &lcols);
+            let rsql = normalize_set_operand(rsql, &rcols, &lcols);
             let kw = match (op, *all) {
                 (SetOp::Union, true) => "UNION ALL",
                 (SetOp::Union, false) => "UNION",
@@ -916,6 +963,11 @@ fn lower_single_query_spec(
             SelectItem::Expr { expr, alias } => {
                 ctx.last_subquery_is_raw_json = false;
                 let mut be = lower_expr(expr, ctx, &expr_scope)?;
+                // Without a declared collation SQLite compares literal projections
+                // bytewise during duplicate elimination and set membership.
+                if matches!(expr, Expr::String { .. }) {
+                    be.sql.push_str(" COLLATE SQL_Latin1_General_CP1_CI_AS");
+                }
                 let is_raw = expr_is_raw_json_in_ctx(expr, ctx);
                 out_raw_json.push(is_raw);
                 let cm = match expr {

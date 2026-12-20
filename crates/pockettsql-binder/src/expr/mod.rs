@@ -85,6 +85,23 @@ fn conversion_source(source: &SqlType, target: &SqlType) -> &'static str {
     }
 }
 
+/// Normalize before set membership, aggregation or ordering. Changing only
+/// output metadata is too late for SQLite to compare mixed storage classes.
+pub(crate) fn branch_sql(sql: String, source: &SqlType, target: &SqlType) -> String {
+    if source == target || *source == SqlType::Null {
+        return sql;
+    }
+    if target.is_numeric() && (source.is_numeric() || source.is_string()) {
+        if target.is_integer() && source.is_integer() {
+            return sql;
+        }
+        let spec = target.serialize_spec();
+        let hint = conversion_source(source, target);
+        return format!("tsql_convert('{spec}', {sql}, 0, 0{hint})");
+    }
+    sql
+}
+
 // Convert only the selected value. Wrapping the complete expression preserves
 // CASE/COALESCE short-circuiting, including conversion failures in unused arms.
 fn conditional_result(
@@ -93,13 +110,7 @@ fn conditional_result(
     types: &[SqlType],
     nullable: bool,
 ) -> BoundExpr {
-    let ty = types.iter().fold(SqlType::Null, |cur, next| {
-        if cur.is_string() && next.is_integer() {
-            next.clone()
-        } else {
-            widen_branch_type(cur, next)
-        }
-    });
+    let ty = types.iter().fold(SqlType::Null, widen_branch_type);
     let sql = if ty.is_integer() && types.iter().any(SqlType::is_string) {
         let idx = ctx.push_param(SqlValue::String(ty.serialize_spec()));
         format!("tsql_convert(?{idx}, {sql}, 0, 0, 'text')")

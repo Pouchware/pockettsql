@@ -719,88 +719,6 @@ impl Session {
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
         pockettsql_binder::binder::validate_insert_output(ins)?;
-        if let Some((io_meta, io_trigs)) = self.resolve_instead_of_target(&ins.table, TriggerEvent::Insert)? {
-            pockettsql_binder::binder::validate_write_columns(ins.columns.iter())?;
-            let canon_key = format!(
-                "{}.{}.{}",
-                self.current_db_lower,
-                io_meta.schema_name.to_ascii_lowercase(),
-                io_meta.table_name.to_ascii_lowercase()
-            );
-            let allow_id = self.identity_insert_table.as_deref() == Some(canon_key.as_str());
-            let target_cols: Vec<String> = if ins.columns.is_empty() {
-                io_meta
-                    .columns
-                    .iter()
-                    .filter(|c| {
-                        !c.is_computed
-                            && !matches!(c.sql_type, SqlType::RowVersion)
-                            && (!c.is_identity || allow_id)
-                    })
-                    .map(|c| c.name.clone())
-                    .collect()
-            } else {
-                ins.columns.clone()
-            };
-            let mut full_rows: Vec<Vec<SqlValue>> = Vec::new();
-            match &ins.source {
-                pockettsql_parser::InsertSource::Values(rows) => {
-                    for row_exprs in rows {
-                        let mut full = vec![SqlValue::Null; io_meta.columns.len()];
-                        for (col_name, expr) in target_cols.iter().zip(row_exprs.iter()) {
-                            if let Some(pos) = io_meta.columns.iter().position(|c| c.name.eq_ignore_ascii_case(col_name)) {
-                                full[pos] = self.eval_expr_typed(expr, Some(&io_meta.columns[pos].sql_type))?;
-                            }
-                        }
-                        full_rows.push(full);
-                    }
-                }
-                pockettsql_parser::InsertSource::Select(sel) => {
-                    let (rw, temps) = self.materialize_mstvfs_in_select(sel)?;
-                    let eff = rw.as_ref().unwrap_or(sel);
-                    let rs_res = bind_select(eff, &self.conn, self).and_then(|b| self.run_bound_query(&b));
-                    self.drop_mstvf_temps(&temps);
-                    let rs = rs_res?;
-                    for src_row in rs.rows {
-                        let mut full = vec![SqlValue::Null; io_meta.columns.len()];
-                        for (col_name, val) in target_cols.iter().zip(src_row) {
-                            if let Some(pos) = io_meta.columns.iter().position(|c| c.name.eq_ignore_ascii_case(col_name)) {
-                                full[pos] = coerce_value(val, &io_meta.columns[pos].sql_type)?;
-                            }
-                        }
-                        full_rows.push(full);
-                    }
-                }
-                pockettsql_parser::InsertSource::Exec(ex) => {
-                    let mut p_out = Vec::new();
-                    self.run_exec_stmt(ex, &mut p_out)?;
-                    for o in p_out {
-                        if let ExecOutput::ResultSet(rs) = o {
-                            for src_row in rs.rows {
-                                let mut full = vec![SqlValue::Null; io_meta.columns.len()];
-                                for (col_name, val) in target_cols.iter().zip(src_row) {
-                                    if let Some(pos) = io_meta.columns.iter().position(|c| c.name.eq_ignore_ascii_case(col_name)) {
-                                        full[pos] = val;
-                                    }
-                                }
-                                full_rows.push(full);
-                            }
-                        }
-                    }
-                }
-                pockettsql_parser::InsertSource::DefaultValues => {
-                    full_rows.push(vec![SqlValue::Null; io_meta.columns.len()]);
-                }
-            }
-            full_rows.truncate(self.insert_row_limit(ins, full_rows.len())?);
-            let count = full_rows.len() as u64;
-            self.rowcount = count as i32;
-            if !self.nocount {
-                outputs.push(ExecOutput::RowCount { count, is_select: false });
-            }
-            return self.run_trigger_list(&io_meta, io_trigs, &full_rows, &[], true, outputs);
-        }
-
         let mut owned_sel_ins: Option<InsertStmt> = None;
         let mut mstvf_temps_ins = Vec::new();
         if let pockettsql_parser::InsertSource::Select(sel) = &ins.source {
@@ -813,9 +731,51 @@ impl Session {
             }
         }
         let ins = owned_sel_ins.as_ref().unwrap_or(ins);
-        let ins_res = self.exec_insert_with_triggers_inner(ins, outputs);
+        let ins_res = self.dispatch_insert_source(ins, outputs);
         self.drop_mstvf_temps(&mstvf_temps_ins);
         ins_res
+    }
+
+    fn dispatch_insert_source(&mut self, ins: &InsertStmt, outputs: &mut Vec<ExecOutput>) -> Result<(), SqlError> {
+        let Some((meta, triggers)) = self.resolve_instead_of_target(&ins.table, TriggerEvent::Insert)? else {
+            return self.exec_insert_with_triggers_inner(ins, outputs);
+        };
+        pockettsql_binder::binder::validate_write_columns(ins.columns.iter())?;
+        let rows = if let pockettsql_parser::InsertSource::Exec(ex) = &ins.source {
+            let mut produced = Vec::new();
+            self.run_exec_stmt(ex, &mut produced)?;
+            let mut rows = Vec::new();
+            for output in produced {
+                let ExecOutput::ResultSet(rs) = output else { continue; };
+                let bound = pockettsql_binder::binder::bind_row_transition(ins, &meta, &rs.columns, &self.conn, self)?;
+                let mut stmt = self.conn.prepare(&bound.sql).map_err(|e| self.map_sqlite_err(e))?;
+                for row in rs.rows {
+                    if row.len() != bound.width {
+                        return Err(SqlError::internal("Inconsistent INSERT EXEC transition width."));
+                    }
+                    let args = row.iter().chain(&bound.diagnostics).map(sql_value_to_sqlite_param);
+                    let mut result = stmt.query(rusqlite::params_from_iter(args)).map_err(|e| self.map_sqlite_err(e))?;
+                    let image = result.next().map_err(|e| self.map_sqlite_err(e))?
+                        .ok_or_else(|| SqlError::internal("Missing INSERT EXEC transition row."))?;
+                    let mut values = Vec::with_capacity(meta.columns.len());
+                    for (i, col) in meta.columns.iter().enumerate() {
+                        let raw = image.get_ref(i).map_err(|e| self.map_sqlite_err(e))?;
+                        values.push(sqlite_value_to_sql_value(raw, &col.sql_type)?);
+                    }
+                    rows.push(values);
+                }
+            }
+            rows.truncate(self.insert_row_limit(ins, rows.len())?);
+            rows
+        } else {
+            let source = pockettsql_binder::binder::bind_insert_transition(ins, &meta, &self.conn, self)?;
+            self.run_bound_query(&source)?.rows
+        };
+        self.rowcount = i32::try_from(rows.len()).map_err(|_| SqlError::arithmetic_overflow("INSERT row count exceeds INT."))?;
+        if !self.nocount {
+            outputs.push(ExecOutput::RowCount { count: rows.len() as u64, is_select: false });
+        }
+        self.run_trigger_list(&meta, triggers, &rows, &[], true, outputs)
     }
 
     pub(crate) fn validate_identity_insert(&self, table: &TableMeta, columns: &[String]) -> Result<(), SqlError> {

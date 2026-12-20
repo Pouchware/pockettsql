@@ -1267,3 +1267,27 @@ fn insert_exec_checks_every_result_shape_and_assignment() {
                         vec![SqlValue::TinyInt(2),SqlValue::String("two".into())]];
     assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(r) if r.rows==expected)), "{out:?}");
 }
+
+#[test]
+fn instead_of_insert_binds_transition_rows_before_trigger_execution() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE Feed(n TINYINT, label NVARCHAR(3)); CREATE TABLE Seen(n INT,label NVARCHAR(30))").unwrap();
+    s.execute_batch("CREATE TRIGGER capture_feed ON Feed INSTEAD OF INSERT AS BEGIN INSERT Seen SELECT n,label FROM inserted; END").unwrap();
+    s.execute_batch("CREATE PROCEDURE feedwide AS BEGIN SELECT 1,N'ok',3; END").unwrap();
+    s.execute_batch("CREATE PROCEDURE feedover AS BEGIN SELECT 300,N'ok'; END").unwrap();
+    for (sql, number) in [
+        ("INSERT Feed VALUES(1,N'ok',3)",213),
+        ("INSERT Feed(n,label) SELECT 2",213),
+        ("INSERT Feed(n,bad) SELECT 1,2 WHERE 1=0",207),
+        ("INSERT Feed VALUES(300,N'ok')",220),
+        ("INSERT Feed SELECT 1,N'long'",2628),
+        ("INSERT Feed EXEC feedwide",213),
+        ("INSERT Feed EXEC feedover",220),
+    ] {
+        let err = s.execute_batch(sql).expect_err(sql);
+        assert_eq!(err.number, number, "{sql}: {err:?}");
+    }
+    let out = s.execute_batch("INSERT Feed(label,n) VALUES(N'ok',2); SELECT n,label FROM Seen").unwrap();
+    assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(r) if r.rows==[vec![SqlValue::Int(2),SqlValue::String("ok".into())]])), "{out:?}");
+}

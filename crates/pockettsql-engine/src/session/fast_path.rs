@@ -1564,6 +1564,14 @@ pub(super) fn bind_fast_rpc_param_raw(
     }
 }
 
+#[inline]
+fn checked_integer_cell(value: i64, expected: &SqlType) -> Result<FastCellRef<'static>, SqlError> {
+    if matches!(expected, SqlType::Int) && i32::try_from(value).is_err() {
+        return Err(SqlError::arithmetic_overflow("Arithmetic overflow error converting expression to data type int."));
+    }
+    Ok(FastCellRef::Int(value))
+}
+
 #[inline(always)]
 unsafe fn read_fast_cell_direct<'a>(
     raw_stmt: *mut rusqlite::ffi::sqlite3_stmt,
@@ -1578,7 +1586,7 @@ unsafe fn read_fast_cell_direct<'a>(
     }
     match kind {
         FastColKind::Int if col_ty == ffi::SQLITE_INTEGER => {
-            Ok(FastCellRef::Int(unsafe { ffi::sqlite3_column_int64(raw_stmt, col_idx) }))
+            checked_integer_cell(unsafe { ffi::sqlite3_column_int64(raw_stmt, col_idx) }, expected)
         }
         FastColKind::Text if col_ty == ffi::SQLITE_TEXT => {
             let ptr = unsafe { ffi::sqlite3_column_text(raw_stmt, col_idx) };
@@ -1634,11 +1642,11 @@ pub(super) fn sqlite_value_ref_to_fast_cell<'a>(
         },
         SqlType::TinyInt | SqlType::SmallInt | SqlType::Int | SqlType::BigInt | SqlType::Null => {
             match val {
-                ValueRef::Integer(i) => Ok(FastCellRef::Int(i)),
-                ValueRef::Real(f) => Ok(FastCellRef::Int(f as i64)),
+                ValueRef::Integer(i) => checked_integer_cell(i, expected),
+                ValueRef::Real(f) => checked_integer_cell(f as i64, expected),
                 ValueRef::Text(t) => {
                     let s = std::str::from_utf8(t).unwrap_or("0").trim();
-                    Ok(FastCellRef::Int(s.parse().unwrap_or(0)))
+                    checked_integer_cell(s.parse().unwrap_or(0), expected)
                 }
                 _ => Ok(FastCellRef::Int(0)),
             }

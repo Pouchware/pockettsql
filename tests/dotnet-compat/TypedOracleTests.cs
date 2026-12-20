@@ -56,6 +56,8 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
             Workload("bom.sql"),
             Workload("fulfillment.sql"),
             Workload("key_metadata.sql"),
+            Workload("identity_limits.sql"),
+            "SELECT CAST(SCOPE_IDENTITY() AS INT) AS NewBatchIdentity, CAST(@@IDENTITY AS INT) AS ConnectionIdentity",
             "SELECT CAST(NULL AS NVARCHAR(5)) AS N, N'NULL' AS T, N'x  ' AS P, 0x00FF AS B; SELECT 1 AS I UNION ALL SELECT 1",
             "BEGIN TRAN; UPDATE ShiftPlan SET GoodUnits=0 WHERE ShiftId=1; SELECT @@TRANCOUNT AS Depth, GoodUnits FROM ShiftPlan WHERE ShiftId=1; ROLLBACK; SELECT @@TRANCOUNT AS Depth, GoodUnits FROM ShiftPlan WHERE ShiftId=1",
             "SELECT CAST(2147483647 AS INT) + 1 AS OverflowValue",
@@ -294,6 +296,10 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
         Assert.Contains(actual, e => e.Contains("[null,\"NULL\",\"x  \",\"00FF\"]"));
         Assert.Contains(actual, e => e.Contains("\"Number\":8115"));
         Assert.Contains(actual, e => e.StartsWith("{\"row\":[1,28800,4200,24600,"));
+        Assert.Equal(2, actual.Count(entry => entry == "{\"row\":[20,20]}"));
+        Assert.Contains("{\"row\":[11,40,8]}", actual);
+        Assert.Contains("{\"row\":[8,40,8]}", actual);
+        Assert.Contains("{\"row\":[null,8]}", actual);
         Assert.Contains("{\"row\":[\"FK_KeyChild\",\"IX_KeyParent\",1,3,3]}", actual);
         Assert.Contains("{\"row\":[\"FK_KeyChild\",\"IX_KeyParent\",2,2,2]}", actual);
         Assert.Contains("{\"row\":[12,null,30]}", actual);

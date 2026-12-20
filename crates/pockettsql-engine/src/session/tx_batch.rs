@@ -705,12 +705,16 @@ impl Session {
         self.in_execute_batch = true;
         let mut outputs = Vec::new();
         for batch in batches.iter() {
+            // SCOPE_IDENTITY follows local variables across a batch boundary.
+            // @@IDENTITY remains connection-scoped, including nested batches.
+            let parent_identity = self.scope_identity.take();
             let mut batch_vars = HashMap::new();
             std::mem::swap(&mut self.vars, &mut batch_vars);
             self.hoist_declares(&batch.statements);
             let res = self.exec_stmt_list(&batch.statements, &mut outputs);
             self.cleanup_table_vars();
             self.vars = batch_vars;
+            self.scope_identity = if prev_in_batch { parent_identity } else { None };
             match res {
                 Ok(FlowSignal::Goto(label)) => {
                     self.in_execute_batch = prev_in_batch;

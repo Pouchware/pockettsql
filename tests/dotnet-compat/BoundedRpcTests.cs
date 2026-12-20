@@ -7,6 +7,33 @@ namespace DotnetCompat;
 
 public sealed partial class TypedOracleTests
 {
+    // Exercise reuse of one prepared statement across byte and UTF-16
+    // boundaries. Never hand SqlClient an input that it must truncate.
+    private static IEnumerable<(string? Unicode, string? Ansi, byte[]? Bytes)> BoundaryRows()
+    {
+        foreach (int seed in new[] { 9781, 20531, 99173 })
+        {
+            var random = new Random(seed);
+            foreach (int width in new[] { 100, 1, 99, 0, 2, 98, 50, 100 })
+            {
+                var text = new System.Text.StringBuilder();
+                while (text.Length < width)
+                {
+                    var token = random.Next(6) switch {
+                        0 => "😀", 1 => "ç", 2 => "漢", 3 => "e\u0301", 4 => " ", _ => "a"
+                    };
+                    text.Append(token.Length <= width - text.Length ? token : "x");
+                }
+                byte[] bytes = new byte[width];
+                random.NextBytes(bytes);
+                string ansi = new(Enumerable.Range(0, width).Select(_ => (char)random.Next(32,127)).ToArray());
+                yield return (text.ToString(), ansi, bytes);
+                yield return (null, ansi, null);
+                yield return (text.ToString(), null, bytes);
+            }
+        }
+    }
+
     private static async Task<List<string>> BoundedParameters(SqlConnection conn, bool prepare)
     {
         await Execute(conn, "CREATE TABLE #BoundedRpc(id INT PRIMARY KEY, n NVARCHAR(100), v VARCHAR(100), b VARBINARY(100))");
@@ -23,7 +50,7 @@ public sealed partial class TypedOracleTests
             ("İğüşöç  ","tail  ",new byte[] {255,0,127,0}),
             ("a\0b","a\0b",new byte[] {0}),
             ("€","café € Ã©",new byte[] {0x80,0xe9})
-        };
+        }.Concat(BoundaryRows()).ToArray();
         for (int i=0; i<rows.Length; i++)
         {
             id.Value = i;

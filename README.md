@@ -122,6 +122,8 @@ docker run --rm -p 127.0.0.1:14333:1433 -e MSSQL_SA_PASSWORD='LocalDemo42!' \
 
 ## Performance vs. SQL Server 2022 in Docker
 
+This test compares native PocketTSQL with SQL Server 2022 in Docker on the same Linux VM. We did not benchmark managed services such as Azure SQL Database, Azure SQL Managed Instance or Amazon RDS for SQL Server. These numbers cannot predict performance on those services or isolate the cost of Docker.
+
 With 64 clients, PocketTSQL served **148,104 point reads per second** versus **37,644** for SQL Server 2022 in Docker. The gap varied by workload. For concurrent updates the same setup measured **18,432** versus **13,686** operations per second.
 
 Both engines ran on the same Linux x86_64 VM (GCP `n2-standard-8`, 8 vCPU Intel Xeon @ 2.80 GHz, 31 GiB RAM, `pd-ssd`, Ubuntu 24.04.5 LTS). The client used `go-mssqldb v1.8.0` with one million rows and a secondary index. Throughput tests used a 10-second warmup and three 60-second runs. PocketTSQL used WAL with `--synchronous full`. SQL Server used `mcr.microsoft.com/mssql/server:2022-latest` with host networking.
@@ -136,7 +138,7 @@ Both engines ran on the same Linux x86_64 VM (GCP `n2-standard-8`, 8 vCPU Intel 
 | **64-conn Point `SELECT`** *(~26.6M ops)* | **148,104 QPS** (p50 `199 µs`, p99 `3.38 ms`, p99.9 `5.13 ms`) | **37,644 QPS** (p50 `1.63 ms`, p99 `3.41 ms`, p99.9 `6.40 ms`) | **3.9x QPS, 8.2x lower p50** |
 | **16-conn Index Range `SELECT` (10 rows)** *(~17.9M ops)* | **99,309 QPS** (p50 `111 µs`, p99 `892 µs`, p99.9 `2.33 ms`) | **24,098 QPS** (p50 `628 µs`, p99 `1.36 ms`, p99.9 `2.45 ms`) | **4.1x QPS, 5.7x lower p50** |
 | **64-conn Concurrent `UPDATE` (100% writes)** *(~3.25M ops)* | **18,432 QPS** (p50 `3.42 ms`, p99 `4.24 ms`, p99.9 `21.44 ms`) | **13,686 QPS** (p50 `3.38 ms`, p99 `33.53 ms`, p99.9 `83.57 ms`) | **1.35x QPS, 7.9x lower p99** |
-| **1M-row Full-Table `GROUP BY`** *(5 runs median)* | **26.68 ms** (`min 24.81 ms`, `max 39.70 ms`) | **28.14 ms** (`min 27.37 ms`, `max 229.87 ms`) | **1.05x faster median, 5.8x faster max** |
+| **1M-row Full-Table `GROUP BY`** *(5 runs median)* | **26.68 ms** (`min 24.81 ms`, `max 39.70 ms`) | **28.14 ms** (`min 27.37 ms`, `max 229.87 ms`) | **1.05x median speedup** |
 
 The memory figures compare process and container metrics, which account for memory differently. The [performance guide](docs/performance.md) includes run-to-run variation, latency percentiles and reproduction commands for the [Go benchmark](tests/go-compat/cmd/bench/main.go).
 

@@ -41,8 +41,8 @@ const metadata = {
     "Check T-SQL features, TDS versions, SQL Server profiles and the storage and authentication differences to consider before testing your application.",
   ],
   benchmarks: [
-    "PocketTSQL vs SQL Server 2022 benchmarks",
-    "Compare throughput, p99 latency, startup time and memory on Linux. Explore one million rows with a secondary index and reproduce the sustained tests.",
+    "PocketTSQL vs SQL Server 2022 in Docker",
+    "Compare native PocketTSQL and SQL Server 2022 in Docker on one Linux VM. Reproduce the tests for throughput, latency, startup time and memory.",
   ],
   architecture: [
     "How the SQLite-backed T-SQL engine works",

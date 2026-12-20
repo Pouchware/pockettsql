@@ -1108,6 +1108,8 @@ pub struct ColumnDef {
     pub encrypted_with: Option<(String, String, String)>,
     pub fk_constraint_name: Option<String>,
     pub check_constraint_name: Option<String>,
+    pub pk_constraint_name: Option<String>,
+    pub uq_constraint_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

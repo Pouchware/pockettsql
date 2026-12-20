@@ -1021,6 +1021,8 @@ impl<'a> Parser<'a> {
                 encrypted_with: None,
                 fk_constraint_name: None,
                 check_constraint_name: None,
+                pk_constraint_name: None,
+                uq_constraint_name: None,
             });
         }
         let sql_type = if name.eq_ignore_ascii_case("TIMESTAMP")
@@ -1053,6 +1055,8 @@ impl<'a> Parser<'a> {
             encrypted_with: None,
             fk_constraint_name: None,
             check_constraint_name: None,
+            pk_constraint_name: None,
+            uq_constraint_name: None,
         };
 
         loop {
@@ -1116,6 +1120,7 @@ impl<'a> Parser<'a> {
                         break;
                     }
                     col.is_primary_key = true;
+                    col.pk_constraint_name = Some(cname);
                     self.skip_index_constraint_tail()?;
                 } else if self.eat_kw("UNIQUE") {
                     let _ = self.eat_kw("CLUSTERED") || self.eat_kw("NONCLUSTERED");
@@ -1124,6 +1129,7 @@ impl<'a> Parser<'a> {
                         break;
                     }
                     col.is_unique = true;
+                    col.uq_constraint_name = Some(cname);
                     self.skip_index_constraint_tail()?;
                 } else if self.eat_kw("FOREIGN") {
                     self.expect_kw("KEY")?;

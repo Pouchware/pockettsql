@@ -561,7 +561,7 @@ impl Session {
         let mut rows: Vec<Vec<SqlValue>> = Vec::new();
         // Primary key & unique constraints
         if let Ok(mut stmt) = self.conn.prepare(
-            "SELECT index_id, name, is_primary_key, is_unique FROM __sys_indexes WHERE object_id = ?1 AND (is_primary_key = 1 OR is_unique = 1)",
+            "SELECT index_id, name, is_primary_key, is_unique_constraint FROM __sys_indexes WHERE object_id = ?1 AND (is_primary_key = 1 OR is_unique_constraint = 1)",
         ) && let Ok(mut idx_rows) = stmt.query(params![tm.object_id])
         {
             while let Ok(Some(r)) = idx_rows.next() {

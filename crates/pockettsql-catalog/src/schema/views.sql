@@ -138,7 +138,7 @@ SELECT
     0 AS is_schema_published
 FROM __sys_indexes i
 JOIN __sys_tables t ON t.object_id = i.object_id
-WHERE i.is_primary_key = 1 OR i.is_unique = 1
+WHERE i.is_primary_key = 1 OR i.is_unique_constraint = 1
 UNION ALL
 SELECT
     ('DF_' || t.name || '_' || c.name) AS name,
@@ -280,7 +280,7 @@ SELECT object_id, name, index_id,
        1 AS data_space_id,
        0 AS ignore_dup_key,
        is_primary_key,
-       CASE WHEN is_unique = 1 AND is_primary_key = 0 THEN 1 ELSE 0 END AS is_unique_constraint,
+       is_unique_constraint,
        0 AS fill_factor,
        0 AS is_padded,
        is_disabled,
@@ -774,7 +774,7 @@ SELECT
 FROM __sys_indexes i
 JOIN __sys_tables t ON t.object_id = i.object_id
 JOIN __sys_schemas s ON s.schema_id = t.schema_id
-WHERE i.is_primary_key = 1 OR i.is_unique = 1
+WHERE i.is_primary_key = 1 OR i.is_unique_constraint = 1
 UNION ALL
 SELECT
     tsql_db_name() AS CONSTRAINT_CATALOG,
@@ -806,7 +806,7 @@ JOIN __sys_indexes i ON i.object_id = ic.object_id AND i.index_id = ic.index_id
 JOIN __sys_tables t ON t.object_id = ic.object_id
 JOIN __sys_schemas s ON s.schema_id = t.schema_id
 JOIN __sys_columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
-WHERE i.is_primary_key = 1 OR i.is_unique = 1
+WHERE i.is_primary_key = 1 OR i.is_unique_constraint = 1
 UNION ALL
 SELECT
     tsql_db_name() AS CONSTRAINT_CATALOG,
@@ -1037,7 +1037,7 @@ SELECT
     0 AS is_system_named
 FROM __sys_indexes i
 JOIN __sys_tables t ON t.object_id = i.object_id
-WHERE i.is_primary_key = 1 OR i.is_unique = 1;
+WHERE i.is_primary_key = 1 OR i.is_unique_constraint = 1;
 
 DROP VIEW IF EXISTS __view_sys_check_constraints;
 CREATE VIEW __view_sys_check_constraints AS

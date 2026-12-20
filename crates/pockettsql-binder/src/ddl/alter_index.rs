@@ -296,6 +296,7 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt) -> Result<(), Sql
                 } else {
                     col.nullable.or(alias_nullable)
                 };
+                let conversion = ColumnConversion::bind(&existing.name, &existing.sql_type, &eff_ty)?;
                 if eff_nullable == Some(false) {
                     let has_null: i64 = conn
                         .query_row(
@@ -323,6 +324,7 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt) -> Result<(), Sql
                 if rewrite {
                     ensure_column_independent(conn, meta.object_id, &existing.name)?;
                     let edit = ColumnRewrite {
+                        conversion,
                         name: &existing.name, source: &existing.sql_type, target: &eff_ty,
                         collation: col.collation.as_deref().and_then(canonical_collation_name),
                         nullable: eff_nullable.unwrap_or(existing.nullable),
@@ -1146,7 +1148,62 @@ fn ensure_column_independent(conn: &Connection, object_id: i64, cname: &str) -> 
     Ok(())
 }
 
+/// Resolve conversion legality from catalog types before scanning for NULLs
+/// or choosing a metadata-only change. No data-dependent type dispatch.
+#[derive(Clone, Copy, PartialEq)]
+enum ColumnConversion {
+    Preserve,
+    Numeric,
+    Text,
+    Binary,
+    StorageFunction,
+}
+
+impl ColumnConversion {
+    fn bind(name: &str, source: &SqlType, target: &SqlType) -> Result<Self, SqlError> {
+        use SqlType::*;
+        if *source == RowVersion {
+            return Err(SqlError::new(4928, 16, 1,
+                format!("Cannot alter column '{name}' because it is 'timestamp'.")));
+        }
+        if *target == RowVersion {
+            return Err(SqlError::new(4927, 16, 1,
+                format!("Cannot alter column '{name}' to be data type timestamp.")));
+        }
+        if source == target {
+            return Ok(Self::Preserve);
+        }
+        if target.is_numeric() && (source.is_numeric() || source.is_string()) {
+            return Ok(Self::Numeric);
+        }
+        if target.is_string() && (source.is_string() || source.is_integer()
+            || matches!(source, UniqueIdentifier | Decimal { .. })) {
+            return Ok(Self::Text);
+        }
+        if source.is_binary() && target.is_binary() {
+            return Ok(Self::Binary);
+        }
+        if (*target == UniqueIdentifier && source.is_string())
+            || (target.is_datetime() && (source.is_string() || source.is_datetime())
+                && !matches!((source, target), (Date, Time(_)) | (Time(_), Date))) {
+            return Ok(Self::StorageFunction);
+        }
+        let incompatible = |a: &SqlType, b: &SqlType| {
+            (a.is_numeric() && matches!(b, UniqueIdentifier | Date | Time(_) | DateTime2(_) | DateTimeOffset(_)))
+                || matches!((a, b), (Date, Time(_)))
+        };
+        let from = source.sql_server_name();
+        let to = target.sql_server_name();
+        if incompatible(source, target) || incompatible(target, source) {
+            return Err(SqlError::new(206, 16, 2,
+                format!("Operand type clash: {from} is incompatible with {to}")));
+        }
+        Err(SqlError::internal(format!("Unsupported ALTER COLUMN conversion from {from} to {to}.")))
+    }
+}
+
 struct ColumnRewrite<'a> {
+    conversion: ColumnConversion,
     name: &'a str,
     source: &'a SqlType,
     collation: Option<&'static str>,
@@ -1175,10 +1232,10 @@ impl ColumnRewrite<'_> {
         if value.is_null() {
             return Ok(value);
         }
-        if self.target.is_numeric() {
+        if self.conversion == ColumnConversion::Numeric {
             return value.coerce_numeric(self.target);
         }
-        if self.target.is_binary() && self.source.is_binary()
+        if self.conversion == ColumnConversion::Binary
             && let SqlValue::Binary(mut bytes) = value
         {
             let limit = match self.target {
@@ -1194,8 +1251,8 @@ impl ColumnRewrite<'_> {
             }
             return Ok(SqlValue::Binary(bytes));
         }
-        if !self.source.is_string() && !self.source.is_integer() {
-            return Err(SqlError::internal("Unsupported source for text column rewrite."));
+        if self.conversion != ColumnConversion::Text {
+            return Err(SqlError::internal("Unexpected storage class during column conversion."));
         }
         let text = value.to_display_string();
         let (width, fixed) = match self.target {
@@ -1213,13 +1270,10 @@ impl ColumnRewrite<'_> {
     fn copy_rows(&self, conn: &Connection, original: &str, staging: &str, columns: &[String], projection: &str) -> Result<(), SqlError> {
         let pos = columns.iter().position(|c| c.eq_ignore_ascii_case(self.name))
             .ok_or_else(|| SqlError::internal("Cannot convert a generated column."))?;
-        let temporal = self.target.is_datetime() && self.source != self.target;
+        let via_function = self.conversion == ColumnConversion::StorageFunction;
         let mut markers = vec!["?"; columns.len()];
         let conversion;
-        if temporal {
-            if !(self.source.is_string() || self.source.is_datetime()) {
-                return Err(SqlError::internal("Unsupported source for temporal column rewrite."));
-            }
+        if via_function {
             // Reuse DML conversion including the session DATEFORMAT and target precision.
             conversion = format!("tsql_convert('{}', ?, 0, 0)", self.target.serialize_spec());
             markers[pos] = &conversion;
@@ -1231,10 +1285,10 @@ impl ColumnRewrite<'_> {
         while let Some(row) = rows.next().map_err(storage_error)? {
             for i in 0..columns.len() {
                 let raw = row.get_ref(i).map_err(storage_error)?;
-                if i == pos && temporal && let rusqlite::types::ValueRef::Text(text) = raw {
+                if i == pos && via_function && let rusqlite::types::ValueRef::Text(text) = raw {
                     crate::lower::storage_text(text, self.target)?;
                 }
-                if i == pos && !temporal && self.source != self.target {
+                if i == pos && !via_function && self.conversion != ColumnConversion::Preserve {
                     let value = self.convert(raw)?;
                     write.raw_bind_parameter(i + 1, crate::lower::sql_value_to_sqlite_param(&value)).map_err(storage_error)?;
                 } else {

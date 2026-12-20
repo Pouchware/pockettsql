@@ -2687,3 +2687,52 @@ fn alter_width_and_temporal_conversion_validate_existing_rows() {
     let ExecOutput::ResultSet(rs) = &output[0] else { panic!("missing rows") };
     assert_eq!(rs.rows, [vec![SqlValue::Int(8), SqlValue::Binary(vec![1,2,3,0]), SqlValue::Int(29)]]);
 }
+
+#[test]
+fn alter_type_legality_precedes_row_inspection() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut session = engine.open_session("master", "sa").unwrap();
+    session.execute_batch(
+        "CREATE TABLE dbo.type_gate(id INT PRIMARY KEY, n INT NULL, rv ROWVERSION);"
+    ).unwrap();
+    for insert in ["", "INSERT dbo.type_gate(id,n) VALUES (1,NULL)", "INSERT dbo.type_gate(id,n) VALUES (2,9)"] {
+        if !insert.is_empty() {
+            session.execute_batch(insert).unwrap();
+        }
+        for (spec, number) in [
+            ("n UNIQUEIDENTIFIER NULL", 206), ("n DATE NULL", 206),
+            ("n ROWVERSION", 4927), ("rv VARBINARY(8)", 4928),
+        ] {
+            let sql = format!("ALTER TABLE dbo.type_gate ALTER COLUMN {spec}");
+            let error = session.execute_batch(&sql).unwrap_err();
+            assert_eq!(error.number, number, "{sql}");
+        }
+    }
+    let output = session.execute_batch("SELECT n,rv FROM dbo.type_gate ORDER BY id").unwrap();
+    let ExecOutput::ResultSet(rs) = &output[0] else { panic!("missing rows") };
+    assert_eq!(rs.rows[0][0], SqlValue::Null);
+    assert_eq!(rs.rows[1][0], SqlValue::Int(9));
+    assert_ne!(rs.rows[0][1], rs.rows[1][1]);
+}
+
+#[test]
+fn guid_alter_validates_rows_and_round_trips_canonical_text() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut session = engine.open_session("master", "sa").unwrap();
+    session.execute_batch(
+        "CREATE TABLE dbo.guid_gate(id INT PRIMARY KEY, v NVARCHAR(40) NULL);
+         INSERT dbo.guid_gate VALUES (1,'01234567-89ab-cdef-0123-456789abcdef'),(2,'bad'),(3,NULL);"
+    ).unwrap();
+    let alter = "ALTER TABLE dbo.guid_gate ALTER COLUMN v UNIQUEIDENTIFIER NULL";
+    assert_eq!(session.execute_batch(alter).unwrap_err().number, 8169);
+    session.execute_batch("DELETE dbo.guid_gate WHERE id=2").unwrap();
+    session.execute_batch(alter).unwrap();
+    let output = session.execute_batch("SELECT v FROM dbo.guid_gate ORDER BY id").unwrap();
+    let ExecOutput::ResultSet(rs) = &output[0] else { panic!("missing rows") };
+    assert!(matches!(rs.rows[0][0], SqlValue::Guid(_)));
+    session.execute_batch("ALTER TABLE dbo.guid_gate ALTER COLUMN v VARCHAR(36) NULL").unwrap();
+    let output = session.execute_batch("SELECT v FROM dbo.guid_gate ORDER BY id").unwrap();
+    let ExecOutput::ResultSet(rs) = &output[0] else { panic!("missing rows") };
+    assert_eq!(rs.rows[0][0], SqlValue::String("01234567-89AB-CDEF-0123-456789ABCDEF".into()));
+    assert_eq!(rs.rows[1][0], SqlValue::Null);
+}

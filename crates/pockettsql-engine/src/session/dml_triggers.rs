@@ -4,6 +4,36 @@ use super::helpers::*;
 use super::*;
 
 impl Session {
+    fn identity_range(&self, table: &TableMeta, col: &ColumnCatalogMeta) -> Result<pockettsql_types::IdentityRange, SqlError> {
+        let aggregate = if col.identity_increment < 0 { "MIN" } else { "MAX" };
+        let current = self.conn.query_row(
+            &format!("SELECT {aggregate}({}) FROM {}", sqlite_ident(&col.name), sqlite_ident(&table.physical_name)),
+            [], |r| r.get::<_, rusqlite::types::Value>(0),
+        ).map_err(|e| self.map_sqlite_err(e))?;
+        let current = match current {
+            rusqlite::types::Value::Null => None,
+            rusqlite::types::Value::Integer(n) => Some(n),
+            rusqlite::types::Value::Text(text) if col.sql_type.is_decimal() => Some(
+                text.parse::<i64>().map_err(|_| SqlError::new(8115, 16, 1, "Decimal identity exceeds BIGINT storage."))?
+            ),
+            _ => return Err(SqlError::internal("Invalid stored identity representation.")),
+        };
+        let counter: Option<i64> = if col.identity_increment > 0 {
+            self.conn.query_row("SELECT MAX(seq) FROM sqlite_sequence WHERE name = ?1",
+                params![table.physical_name], |r| r.get(0)).map_err(|e| self.map_sqlite_err(e))?
+        } else {
+            None
+        };
+        let last = current.max(counter);
+        Ok(pockettsql_types::IdentityRange {
+            ty: col.sql_type.clone(),
+            base: last.unwrap_or(col.identity_seed),
+            increment: col.identity_increment,
+            started: last.is_some(),
+        })
+    }
+
+
     pub(super) fn exec_select_into(
         &mut self,
         sel: &SelectStmt,
@@ -863,52 +893,19 @@ impl Session {
                     .any(|c| c.eq_ignore_ascii_case(&id_col.name))
                 && !inserted_rows.is_empty()
             {
-                let agg_fn = if id_col.identity_increment < 0 { "MIN" } else { "MAX" };
-                let cur_hwm: Option<i64> = self
-                    .conn
-                    .query_row(
-                        &format!(
-                            "SELECT {agg_fn}({}) FROM {}",
-                            sqlite_ident(&id_col.name),
-                            sqlite_ident(&tmeta.physical_name)
-                        ),
-                        [],
-                        |r| r.get(0),
-                    )
-                    .ok()
-                    .flatten();
-                let seq_max: Option<i64> = if id_col.identity_increment > 0 {
-                    self.conn
-                        .query_row(
-                            "SELECT seq FROM sqlite_sequence WHERE name = ?1",
-                            params![tmeta.physical_name],
-                            |r| r.get(0),
-                        )
-                        .ok()
-                } else {
-                    None
-                };
-                let hwm = match (cur_hwm, seq_max) {
-                    (Some(a), Some(b)) => Some(a.max(b)),
-                    (a, b) => a.or(b),
-                };
-                let mut next_val = match hwm {
-                    Some(v) => v + id_col.identity_increment,
-                    None => id_col.identity_seed,
-                };
+                let range = self.identity_range(&tmeta, id_col)?;
                 exec_target_cols.push(id_col.name.clone());
                 let mut last_id = None;
-                for row in &mut inserted_rows {
-                    let id_v = next_val;
-                    next_val += id_col.identity_increment;
+                for (offset, row) in (0_i64..).zip(&mut inserted_rows) {
+                    let id_v = range.at(offset)?;
                     last_id = Some(id_v);
                     while row.len() < exec_target_cols.len() - 1 {
                         row.push(SqlValue::Null);
                     }
                     row.truncate(exec_target_cols.len() - 1);
                     row.push(match id_col.sql_type {
-                        pockettsql_types::SqlType::BigInt => SqlValue::BigInt(id_v),
-                        _ => SqlValue::Int(id_v as i32),
+                        SqlType::Decimal { .. } => SqlValue::BigInt(id_v),
+                        _ => id_col.sql_type.checked_integer(id_v)?,
                     });
                 }
                 if let Some(id) = last_id {
@@ -987,7 +984,7 @@ impl Session {
         // - custom IDENTITY(seed, increment) != (1, 1)
         let mut owned_ins: Option<InsertStmt> = None;
         let mut custom_last_id: Option<i64> = None;
-        let mut select_ident: Option<(String, i64, i64)> = None;
+        let mut select_ident: Option<(String, pockettsql_types::IdentityRange)> = None;
         let mut explicit_id_col: Option<(String, String, usize, i64)> = None;
         if let Ok(tmeta) = self.resolve_user_table(&ins.table) {
             let pk_count = tmeta.columns.iter().filter(|c| c.is_primary_key).count();
@@ -1012,39 +1009,7 @@ impl Session {
                     if !self.tx_staged_ops.is_empty() {
                         self.materialize_tx_to_sqlite()?;
                     }
-                    let agg_fn = if id_col.identity_increment < 0 { "MIN" } else { "MAX" };
-                    let cur_hwm: Option<i64> = self
-                        .conn
-                        .query_row(
-                            &format!(
-                                "SELECT {agg_fn}({}) FROM {}",
-                                sqlite_ident(&id_col.name),
-                                sqlite_ident(&tmeta.physical_name)
-                            ),
-                            [],
-                            |r| r.get(0),
-                        )
-                        .ok()
-                        .flatten();
-                    let seq_max: Option<i64> = if id_col.identity_increment > 0 {
-                        self.conn
-                            .query_row(
-                                "SELECT seq FROM sqlite_sequence WHERE name = ?1",
-                                params![tmeta.physical_name],
-                                |r| r.get(0),
-                            )
-                            .ok()
-                    } else {
-                        None
-                    };
-                    let hwm = match (cur_hwm, seq_max) {
-                        (Some(a), Some(b)) => Some(a.max(b)),
-                        (a, b) => a.or(b),
-                    };
-                    let mut next_val = match hwm {
-                        Some(v) => v + id_col.identity_increment,
-                        None => id_col.identity_seed,
-                    };
+                    let range = self.identity_range(&tmeta, id_col)?;
                     match &ins.source {
                         pockettsql_parser::InsertSource::Values(_) => {
                             let mut new_ins = ins.clone();
@@ -1058,16 +1023,17 @@ impl Session {
                             }
                             new_ins.columns.push(id_col.name.clone());
                             if let pockettsql_parser::InsertSource::Values(ref mut new_rows) = new_ins.source {
-                                for r in new_rows.iter_mut() {
+                                for (offset, r) in (0_i64..).zip(new_rows.iter_mut()) {
+                                    let next_val = range.at(offset)?;
                                     r.push(Expr::Int(next_val.to_string()));
                                     custom_last_id = Some(next_val);
-                                    next_val += id_col.identity_increment;
                                 }
                             }
                             owned_ins = Some(new_ins);
                         }
                         pockettsql_parser::InsertSource::DefaultValues => {
                             let mut new_ins = ins.clone();
+                            let next_val = range.at(0)?;
                             new_ins.columns = vec![id_col.name.clone()];
                             new_ins.source = pockettsql_parser::InsertSource::Values(vec![vec![Expr::Int(
                                 next_val.to_string(),
@@ -1076,11 +1042,7 @@ impl Session {
                             owned_ins = Some(new_ins);
                         }
                         pockettsql_parser::InsertSource::Select(_) => {
-                            select_ident = Some((
-                                id_col.name.clone(),
-                                next_val,
-                                id_col.identity_increment,
-                            ));
+                            select_ident = Some((id_col.name.clone(), range));
                         }
                         pockettsql_parser::InsertSource::Exec(_) => {}
                     }
@@ -1091,9 +1053,9 @@ impl Session {
         let eff_ins = owned_ins.as_ref().unwrap_or(ins);
         let sel_ident_ref = select_ident
             .as_ref()
-            .map(|(n, s, i)| (n.as_str(), *s, *i));
+            .map(|(n, range)| (n.as_str(), range));
         let bound = bind_insert_with_identity(eff_ins, &self.conn, self, sel_ident_ref)?;
-        let update_explicit_identity = |sess: &mut Self, inserted: Option<&Vec<Vec<SqlValue>>>, meta: Option<&TableMeta>| {
+        let update_explicit_identity = |sess: &mut Self, inserted: Option<&Vec<Vec<SqlValue>>>, meta: Option<&TableMeta>| -> Result<(), SqlError> {
             if let Some(lid) = custom_last_id {
                 sess.set_last_identity(lid);
             } else if let Some((phys_name, id_name, id_pos, inc)) = &explicit_id_col {
@@ -1126,7 +1088,7 @@ impl Session {
                         }
                     }
                 }
-            } else if let Some((id_name, start_v, inc)) = &select_ident {
+            } else if let Some((id_name, range)) = &select_ident {
                 if let Some(rows) = inserted
                     && let Some(m) = meta
                     && let Some(idx) = m.columns.iter().position(|c| c.name.eq_ignore_ascii_case(id_name))
@@ -1134,13 +1096,14 @@ impl Session {
                 {
                     sess.set_last_identity(last_v);
                 } else if sess.rowcount > 0 {
-                    sess.set_last_identity(*start_v + (sess.rowcount as i64 - 1) * *inc);
+                    sess.set_last_identity(range.at(i64::from(sess.rowcount) - 1)?);
                 }
             }
+            Ok(())
         };
         let Some(meta) = meta_opt else {
             self.run_bound_write(&bound, outputs)?;
-            update_explicit_identity(self, None, None);
+            update_explicit_identity(self, None, None)?;
             return Ok(());
         };
         if !bound.output_columns.is_empty() || bound.sql.contains(" RETURNING ") {
@@ -1156,7 +1119,7 @@ impl Session {
                 ));
             }
             self.run_bound_write(&bound, outputs)?;
-            update_explicit_identity(self, None, Some(&meta));
+            update_explicit_identity(self, None, Some(&meta))?;
             self.fire_triggers_for_event(&meta, TriggerEvent::Insert, &[], &[], outputs)?;
             return Ok(());
         }
@@ -1192,7 +1155,7 @@ impl Session {
         if bound.track_identity && count > 0 {
             self.set_last_identity(self.conn.last_insert_rowid());
         }
-        update_explicit_identity(self, Some(&inserted_rows), Some(&meta));
+        update_explicit_identity(self, Some(&inserted_rows), Some(&meta))?;
         self.fire_triggers_for_event(&meta, TriggerEvent::Insert, &inserted_rows, &[], outputs)?;
         if !self.nocount {
             outputs.push(ExecOutput::RowCount {

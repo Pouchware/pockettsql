@@ -1,5 +1,6 @@
 pub mod temporal;
 mod numeric;
+pub use numeric::IdentityRange;
 pub mod collation;
 pub mod decimal;
 pub mod error;

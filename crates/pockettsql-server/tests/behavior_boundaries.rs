@@ -731,3 +731,32 @@ fn added_column_constraints_bind_after_column_creation_and_rollback_together() {
         ALTER TABLE Leaves DROP CONSTRAINT parent_x;
         UPDATE Leaves SET x=2;").unwrap();
 }
+
+#[test]
+fn custom_identity_checks_only_allocated_rows_in_every_source() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE LastId(id BIGINT IDENTITY(9223372036854775806,1) PRIMARY KEY, v INT);
+        INSERT LastId(v) VALUES(1),(2);
+        INSERT LastId(v) SELECT v FROM LastId WHERE 1=0;").unwrap();
+    for source in ["DEFAULT VALUES", "(v) VALUES(3)", "(v) SELECT v FROM LastId"] {
+        let sql = format!("INSERT LastId {source}");
+        assert_eq!(s.execute_batch(&sql).expect_err(&sql).number, 8115, "{sql}");
+    }
+    s.execute_batch("CREATE TABLE DescendingId(id SMALLINT IDENTITY(-32767,-1), v INT);
+        INSERT DescendingId(v) VALUES(1),(2);").unwrap();
+    assert_eq!(s.execute_batch("INSERT DescendingId(v) SELECT 3").unwrap_err().number, 8115);
+    s.execute_batch("CREATE TABLE ExactId(id DECIMAL(3,0) IDENTITY(997,2), v INT);
+        INSERT ExactId(v) VALUES(1);
+        INSERT ExactId(v) SELECT 2;").unwrap();
+    assert_eq!(s.execute_batch("INSERT ExactId DEFAULT VALUES").unwrap_err().number, 8115);
+    s.execute_batch("CREATE TABLE NarrowId(id TINYINT IDENTITY(254,1), v INT);
+        CREATE TABLE TwoRows(v INT);
+        INSERT TwoRows VALUES(1),(2);").unwrap();
+    for source in ["VALUES(1),(2),(3)", "SELECT v FROM TwoRows UNION ALL SELECT 3"] {
+        let sql = format!("INSERT NarrowId(v) {source}");
+        assert_eq!(s.execute_batch(&sql).expect_err(&sql).number, 8115, "{sql}");
+    }
+    s.execute_batch("INSERT NarrowId(v) SELECT v FROM TwoRows").unwrap();
+    assert_eq!(s.execute_batch("INSERT NarrowId DEFAULT VALUES").unwrap_err().number, 8115);
+}

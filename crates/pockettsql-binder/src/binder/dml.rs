@@ -19,7 +19,7 @@ pub fn bind_insert_with_identity(
     stmt: &InsertStmt,
     conn: &Connection,
     vars: &dyn SessionVarsView,
-    explicit_ident: Option<(&str, i64, i64)>,
+    explicit_ident: Option<(&str, &pockettsql_types::IdentityRange)>,
 ) -> Result<BoundWrite, SqlError> {
     let mut ctx = BindContext::new(conn, vars);
     let (phys, cols, meta_opt) = ctx.resolve_table_or_view(&stmt.table)?;
@@ -231,7 +231,7 @@ pub fn bind_insert_with_identity(
             }
 
             let has_ident = explicit_ident
-                .map(|(id_name, _, _)| {
+                .map(|(id_name, _)| {
                     !col_names
                         .iter()
                         .any(|cn| cn.trim_matches('"').eq_ignore_ascii_case(id_name))
@@ -256,10 +256,11 @@ pub fn bind_insert_with_identity(
                 };
                 inner_sel = format!("SELECT * FROM ({inner_sel}) LIMIT {limit_sql}");
             }
-            if has_ident && let Some((id_name, start_val, inc)) = explicit_ident {
+            if has_ident && let Some((id_name, range)) = explicit_ident {
                 col_names.push(sqlite_ident(id_name));
                 inner_sel = format!(
-                    "SELECT __id_sub.*, ({start_val} + (ROW_NUMBER() OVER () - 1) * {inc}) FROM ({inner_sel}) AS __id_sub"
+                    "SELECT __id_sub.*, tsql_identity_at('{}', {}, {}, {}, ROW_NUMBER() OVER () - 1) FROM ({inner_sel}) AS __id_sub",
+                    range.ty.serialize_spec().replace(char::from(39), "''"), range.base, range.increment, i32::from(range.started)
                 );
             }
             sql.push_str(&format!(" ({}) {inner_sel}", col_names.join(", ")));

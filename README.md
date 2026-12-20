@@ -5,7 +5,7 @@
 
 **PocketTSQL runs T-SQL on SQLite.** Keep your SQL Server driver and start an in-memory database for each test run, persist data locally, or embed the engine in Rust. You can run it without installing SQL Server or Docker.
 
-[Quick start](#quick-start) · [Documentation](https://pockettsql.com/docs/) · [Compatibility](#compatibility) · [Benchmarks](#performance-vs-sql-server-2022-in-docker) · [Migration](#migration) · [Contributing](CONTRIBUTING.md)
+[Quick start](#quick-start) · [Documentation](https://pockettsql.com/docs/) · [Compatibility](#compatibility) · [Benchmarks](#performance-vs-sql-server-2022-in-docker) · [Migration](#migration) · [Contributing](CONTRIBUTING.md) · [Discussions](https://github.com/Pouchware/pockettsql/discussions)
 
 > **Development preview.** Start with local development and integration tests. Before relying on a workload, compare its behavior with SQL Server and verify backup and restore on a copy of your data. See [known differences](#compatibility) and [security guidance](SECURITY.md).
 
@@ -146,6 +146,14 @@ The memory figures compare process and container metrics, which account for memo
 
 PocketTSQL speaks TDS 7.4 and 8.0, the wire protocol used by SQL Server clients. The repository includes client tests for [.NET](tests/dotnet-compat), [Node.js](tests/node-compat), and [Go](tests/go-compat).
 
+| Area | Coverage | What to verify |
+| --- | --- | --- |
+| SQL Server drivers | Tested | .NET, Node.js and Go suites cover common client operations. |
+| T-SQL | Partial | Test your procedures, triggers, JSON, XML and window queries. |
+| SQL Server 2016–2025 and Azure profiles | Partial | Profiles affect SQL behavior. They do not reproduce a deployment. |
+| Columnstore and memory-optimized tables | Syntax only | Storage uses SQLite B-trees. |
+| CLR assemblies and native Windows SSPI | Unsupported | Use SQL Server for these workloads. |
+
 - **T-SQL** includes stored procedures, triggers, table-valued parameters, window functions, and JSON and XML queries.
 - **Version profiles** select SQL Server behavior with `--sql-version`. Choose `2016`, `2017`, `2019`, `2022`, `2025`, or `azure`. Each database also has a compatibility level.
 - **Storage** uses SQLite B-trees. Queries, locking, and performance can differ from SQL Server. Columnstore and memory-optimized table declarations do not provide SQL Server’s native storage engines.
@@ -177,7 +185,7 @@ For a direct connection to a running SQL Server instance, see `cargo run -p pock
 
 ## Development
 
-Found a difference in query results? [Report a compatibility issue](https://github.com/Pouchware/pockettsql/issues/new?template=compatibility.yml) with a minimal batch. For a code change, start with [Contributing](CONTRIBUTING.md). Please [report security issues privately](SECURITY.md).
+Found a difference in query results? [Report a compatibility issue](https://github.com/Pouchware/pockettsql/issues/new?template=compatibility.yml) with a minimal batch. For a code change, start with [Contributing](CONTRIBUTING.md) · [Discussions](https://github.com/Pouchware/pockettsql/discussions). Please [report security issues privately](SECURITY.md).
 
 - [Architecture](ARCHITECTURE.md) covers the path from a TDS request to SQLite storage.
 - [Testing](docs/testing.md) lists the Rust, driver, SQL Server, and Babelfish test commands.

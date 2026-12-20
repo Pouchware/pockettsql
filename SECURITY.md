@@ -2,8 +2,7 @@
 
 Please keep suspected vulnerabilities out of public issues and pull requests.
 Use the **Report a vulnerability** button on [GitHub Security](https://github.com/Pouchware/pockettsql/security) if available.
-If the button is missing, email the maintainer privately using the address
-in the `From` header of [this maintainer commit](https://github.com/Pouchware/pockettsql/commit/513586d4bd9fd0f22596c5df6ace49be686e8698.patch).
+If the button is missing, email [security@pouchware.com](mailto:security@pouchware.com).
 Use `[PocketTSQL security]` in the subject line.
 
 Include the affected commit or release, operating system, relevant server options,

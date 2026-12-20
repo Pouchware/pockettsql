@@ -1075,3 +1075,16 @@ A pinned reader in DELETE journal mode forces a busy cache COMMIT.
 The previous snapshot survives, another connection can acquire the writer
 lock and a retry publishes the new cache. Injected I/O failures during
 rollback remain pending. This is local storage evidence only.
+
+### Group commit and automatic rollback
+
+A three-request reproduction with a four-page SQLite quota returned three
+errors but persisted request three. FULL ended the transaction on request
+two. The writer now checks transaction ownership after each step, stops
+before the next request if SQLite rolled back, and retires the connection
+if transaction cleanup leaves it open. A statement-local ABORT still lets
+independent siblings commit. Only successful committed operations count
+towards write metrics and epoch advancement. Local tests exercise FULL,
+ROLLBACK, ABORT, a deferred foreign key failure and retry. Pending work
+includes physical I/O failures, partial statement effects under FAIL,
+and end-to-end TDS error mapping.

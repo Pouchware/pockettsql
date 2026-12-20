@@ -1,0 +1,126 @@
+use super::*;
+
+fn run(
+    db: &mut Connection,
+    coord: &WriteCoordinator,
+    epoch: &AtomicU64,
+    sql: &[&str],
+) -> Vec<WriteResult> {
+    let mut batch = Vec::new();
+    let mut replies = Vec::new();
+    for statement in sql {
+        let (tx, rx) = mpsc::sync_channel(1);
+        batch.push(WriteRequest {
+            sql: Arc::from(*statement),
+            params: WriteParams::from_vec(vec![]),
+            reply: WriteReply::Sync(tx),
+        });
+        replies.push(rx);
+    }
+    execute_group_commit_batch(
+        db,
+        &mut WriterStmtCache::new(),
+        &mut batch,
+        &mut Vec::new(),
+        coord,
+        Some(epoch),
+    );
+    replies.into_iter().map(|rx| rx.recv().unwrap()).collect()
+}
+
+#[test]
+fn automatic_rollback_never_leaks_tail_writes() {
+    use rusqlite::ErrorCode::{ConstraintViolation, DiskFull};
+    for (failure, expected) in [
+        ("INSERT INTO t VALUES(2,zeroblob(1000000))", DiskFull),
+        ("INSERT OR ROLLBACK INTO t VALUES(1,NULL)", ConstraintViolation),
+    ] {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch("PRAGMA page_size=4096; CREATE TABLE t(id INTEGER PRIMARY KEY, b BLOB); PRAGMA max_page_count=4;").unwrap();
+        let coord = WriteCoordinator::new();
+        let epoch = AtomicU64::new(0);
+        let results = run(
+            &mut db,
+            &coord,
+            &epoch,
+            &[
+                "INSERT INTO t VALUES(1,NULL)",
+                failure,
+                "INSERT INTO t VALUES(3,NULL)",
+            ],
+        );
+        assert!(results.iter().all(Result::is_err));
+        assert_eq!(results[1].as_ref().unwrap_err().sqlite_error_code(), Some(expected));
+        assert!(db.is_autocommit());
+        let count: i64 = db
+            .query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+        assert_eq!(epoch.load(Ordering::Acquire), 0);
+        assert_eq!(coord.ops_committed.load(Ordering::Acquire), 0);
+        assert!(run(&mut db, &coord, &epoch, &["INSERT INTO t VALUES(3,NULL)"])[0].is_ok());
+    }
+}
+
+#[test]
+fn statement_abort_keeps_siblings_and_counts_only_durable_successes() {
+    let mut db = Connection::open_in_memory().unwrap();
+    db.execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY);")
+        .unwrap();
+    let coord = WriteCoordinator::new();
+    let epoch = AtomicU64::new(0);
+    let insert = "INSERT INTO t VALUES(1)";
+    let results = run(
+        &mut db,
+        &coord,
+        &epoch,
+        &[insert, insert, "INSERT INTO t VALUES(2)"],
+    );
+    assert!(matches!(
+        results.as_slice(),
+        [Ok((1, 1)), Err(_), Ok((1, 2))]
+    ));
+    for failed in [&[insert][..], &[insert, insert][..]] {
+        assert!(
+            run(&mut db, &coord, &epoch, failed)
+                .iter()
+                .all(Result::is_err)
+        );
+    }
+    assert_eq!(epoch.load(Ordering::Acquire), 1);
+    assert_eq!(coord.ops_committed.load(Ordering::Acquire), 2);
+    assert_eq!(coord.batches_committed.load(Ordering::Acquire), 1);
+    let count: i64 = db
+        .query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 2);
+}
+
+#[test]
+fn deferred_batch_failure_rolls_back_and_releases_writer() {
+    let mut db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "PRAGMA foreign_keys=ON; CREATE TABLE p(id INTEGER PRIMARY KEY);
+        CREATE TABLE c(id INTEGER REFERENCES p(id) DEFERRABLE INITIALLY DEFERRED)",
+    )
+    .unwrap();
+    let coord = WriteCoordinator::new();
+    let epoch = AtomicU64::new(0);
+    let results = run(
+        &mut db,
+        &coord,
+        &epoch,
+        &["INSERT INTO p VALUES(1)", "INSERT INTO c VALUES(2)"],
+    );
+    assert!(results.iter().all(Result::is_err));
+    assert_eq!(epoch.load(Ordering::Acquire), 0);
+    assert!(db.is_autocommit());
+    let results = run(
+        &mut db,
+        &coord,
+        &epoch,
+        &["INSERT INTO p VALUES(1)", "INSERT INTO c VALUES(1)"],
+    );
+    assert!(results.iter().all(Result::is_ok));
+    assert_eq!(coord.ops_committed.load(Ordering::Acquire), 2);
+}

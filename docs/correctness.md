@@ -295,3 +295,16 @@ failed writes with error 547, duplicate targets and disabled source checks.
 The SqlClient capture includes key_metadata.sql for composite keys, cascade
 and nullable survivors. All 16 local TypedOracleTests passed at 71fc031.
 Live SQL Server 2022 and 2025 comparisons remain pending.
+
+### Constraint identity across DDL paths
+
+Permanent CREATE emits named table clauses for column CHECK and foreign
+keys using the same names as catalog registration. ALTER ADD COLUMN refreshes
+the binding scope and installs those rules through ADD CONSTRAINT under the
+same schema savepoint. DROP requires an identifiable physical clause or
+backing unique index. Matching only local column names could remove another
+relationship on the same columns. Legacy unnamed or embedded physical clauses
+now fail explicitly when they cannot be safely isolated. A migration for
+those tables and live error and metadata comparisons are still pending.
+Local tests cover selective drops, constraint enforcement after rebuild and
+retrying a failed constrained column addition with the same names.

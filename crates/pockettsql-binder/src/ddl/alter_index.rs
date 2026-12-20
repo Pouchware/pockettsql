@@ -25,7 +25,7 @@ pub fn atomic_ddl(conn: &Connection, operation: impl FnOnce() -> Result<(), SqlE
 fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt) -> Result<(), SqlError> {
     let schema = stmt.name.schema_name().unwrap_or("dbo");
     let table = stmt.name.table_name();
-    let meta = find_table(conn, schema, table)?
+    let mut meta = find_table(conn, schema, table)?
         .ok_or_else(|| SqlError::invalid_object(&stmt.name.display()))?;
     let mut next_col_id = meta.columns.iter().map(|c| c.column_id).max().unwrap_or(0) + 1;
 
@@ -46,8 +46,8 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt) -> Result<(), Sql
     for action in &stmt.actions {
         match action {
             AlterTableAction::AddColumn(col) => {
-                if col.is_unique || col.is_primary_key || col.references.is_some() || col.check_expr.is_some() {
-                    return Err(SqlError::internal("Adding a key or CHECK inline with a new column is unsupported."));
+                if col.is_unique || col.is_primary_key {
+                    return Err(SqlError::internal("Adding a key inline with a new column is unsupported."));
                 }
                 let (col_sql, resolved_ty, resolved_nullable) = build_column_sql_with_scope_named(
                     col,
@@ -154,6 +154,25 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt) -> Result<(), Sql
                     is_identity: false,
                     computed_sql: None,
                 });
+                // Bind against the post-ADD schema within the same savepoint.
+                // Later actions can also reference columns added in this statement.
+                meta = find_table(conn, schema, table)?
+                    .ok_or_else(|| SqlError::invalid_object(&stmt.name.display()))?;
+                if let Some(expr) = &col.check_expr {
+                    let check = TableConstraint::Check {
+                        name: Some(column_check_name(table, col)),
+                        expr: expr.clone(),
+                    };
+                    execute_add_constraint(conn, table, &meta, &check, true, next_col_id)?;
+                }
+                if let Some(references) = &col.references {
+                    let fk = TableConstraint::ForeignKey {
+                        name: col.fk_constraint_name.clone(),
+                        columns: vec![col.name.clone()],
+                        references: references.clone(),
+                    };
+                    execute_add_constraint(conn, table, &meta, &fk, true, 0)?;
+                }
                 next_col_id += 1;
             }
             AlterTableAction::DropColumn { name: cname, if_exists } => {
@@ -249,13 +268,13 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt) -> Result<(), Sql
                 .map_err(|e| SqlError::internal(e.to_string()))?;
             }
             AlterTableAction::AddConstraint(constraint) => {
-                execute_add_constraint(conn, table, &meta, constraint, true)?;
+                execute_add_constraint(conn, table, &meta, constraint, true, 0)?;
             }
             AlterTableAction::AddConstraintWithCheck {
                 constraint,
                 with_check,
             } => {
-                execute_add_constraint(conn, table, &meta, constraint, *with_check)?;
+                execute_add_constraint(conn, table, &meta, constraint, *with_check, 0)?;
             }
             AlterTableAction::ToggleConstraint {
                 with_check,
@@ -430,6 +449,7 @@ fn execute_add_constraint(
     meta: &TableMeta,
     constraint: &TableConstraint,
     with_check: bool,
+    check_column_id: i32,
 ) -> Result<(), SqlError> {
     match constraint {
         TableConstraint::Unique { name, columns } => {
@@ -517,7 +537,7 @@ fn execute_add_constraint(
                 .collect();
             let ck_sql = lower_ddl_expr(expr, conn, &col_scope)?;
             let ck_name = name.clone().unwrap_or_else(|| format!("CK_{table}"));
-            record_check_constraint(conn, meta.object_id, 0, &ck_name, &format!("({ck_sql})"))?;
+            record_check_constraint(conn, meta.object_id, check_column_id, &ck_name, &format!("({ck_sql})"))?;
             if with_check {
                 validate_table_constraints_in_conn(conn, meta, Some(&ck_name), false)?;
             } else {

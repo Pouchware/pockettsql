@@ -961,6 +961,9 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
+        if refs.len() > 1 || !refs[0].joins.is_empty() {
+            validate_exposed_names(&refs)?;
+        }
         Ok(refs)
     }
 
@@ -1513,4 +1516,34 @@ impl<'a> Parser<'a> {
     }
 
 
+}
+
+// Each FROM list introduces its own namespace. A nested SELECT may shadow
+// an outer alias, but a join and a comma share the same scope.
+fn validate_exposed_names(refs: &[TableRef]) -> Result<(), SqlError> {
+    let mut seen = std::collections::HashMap::new();
+    for factor in refs.iter().flat_map(|r| {
+        std::iter::once(&r.factor).chain(r.joins.iter().map(|j| &j.right))
+    }) {
+        let (name, explicit) = match factor {
+            TableFactor::Table { alias: None, name, .. } => (name.table_name(), false),
+            TableFactor::Table { alias: Some(a), .. }
+            | TableFactor::TableFunction { alias: Some(a), .. }
+            | TableFactor::Derived { alias: a, .. }
+            | TableFactor::Values { alias: a, .. }
+            | TableFactor::XmlNodes { alias: a, .. }
+            | TableFactor::Pivot { alias: Some(a), .. }
+            | TableFactor::Unpivot { alias: Some(a), .. } => (a.as_str(), true),
+            _ => continue,
+        };
+        if let Some(previous) = seen.insert(name.to_ascii_lowercase(), explicit) {
+            let (number, message) = match (previous, explicit) {
+                (true, true) => (1011, format!("The correlation name '{name}' is specified multiple times in a FROM clause.")),
+                (false, false) => (1013, format!("The objects \"{name}\" and \"{name}\" in the FROM clause have the same exposed names. Use correlation names to distinguish them.")),
+                _ => (1012, format!("The correlation name '{name}' has the same exposed name as table '{name}'.")),
+            };
+            return Err(SqlError::new(number, 15, 1, message));
+        }
+    }
+    Ok(())
 }

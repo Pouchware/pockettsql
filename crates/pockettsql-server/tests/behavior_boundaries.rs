@@ -1984,3 +1984,25 @@ fn derived_projection_scope_never_exposes_hidden_columns_or_loses_filters() {
         assert_eq!(rs.rows, [vec![SqlValue::Int(2)]], "{sql}");
     }
 }
+
+#[test]
+fn projection_scope_rejects_duplicate_exposed_names_before_join_rewriting() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE Exposed(k INT); INSERT Exposed VALUES(1),(2)").unwrap();
+    for (from, number) in [
+        ("Exposed a JOIN Exposed A ON a.k=A.k", 1011),
+        ("Exposed a, (SELECT 1 AS k) a", 1011),
+        ("Exposed, Exposed AS Exposed", 1012),
+        ("Exposed AS Exposed, Exposed", 1012),
+        ("Exposed CROSS JOIN Exposed", 1013),
+    ] {
+        let sql = format!("SELECT * FROM {from}");
+        let err = s.execute_batch(&sql).expect_err(&sql);
+        assert_eq!((err.number, err.severity), (number, 15), "{sql}");
+    }
+    let out = s.execute_batch("SELECT a.k FROM Exposed a WHERE EXISTS
+        (SELECT 1 FROM Exposed a WHERE a.k=2) ORDER BY a.k").unwrap();
+    assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(rs)
+        if rs.rows == [vec![SqlValue::Int(1)], vec![SqlValue::Int(2)]])));
+}

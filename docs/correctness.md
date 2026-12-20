@@ -202,3 +202,19 @@ conversion before opening the destination. Replacement therefore reads the
 members twice. This assumes an unchanged archive. It does not provide an
 atomic database swap. DDL, constraints or I/O failures during loading can
 still leave an incomplete replacement. Keep a backup until verification.
+
+### Index and constraint identity
+
+Use the persisted constraint flag in sys.indexes, sys.key_constraints,
+sys.objects, INFORMATION_SCHEMA and sp_helpconstraint. A filtered unique
+index is an index, so its predicate must survive migration. Inline primary
+and unique names are retained by the parser and binder for new tables.
+Previously discarded names cannot be recovered from the catalog alone.
+
+The local differential fixture checks five views. The live loopback test
+imports a filtered unique index, accepts an out-of-filter duplicate and
+rejects an in-filter duplicate. Query errors for index predicates, checks,
+table types, sequences and synonyms abort extraction. Failure to create a
+unique index or foreign key aborts loading even without strict module mode.
+Still verify metadata visibility with restricted source credentials and
+disabled or untrusted constraints against SQL Server.

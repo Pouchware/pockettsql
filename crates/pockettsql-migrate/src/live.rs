@@ -323,17 +323,15 @@ pub async fn extract_live_database(
 
     // Table types
     let mut table_types = Vec::new();
-    if let Some(tt_rs) = try_query(
-        client,
-        "SELECT s.name, tt.name, c.name, tp.name, c.max_length, c.precision, c.scale, c.is_nullable
-         FROM sys.table_types tt
-         JOIN sys.schemas s ON s.schema_id = tt.schema_id
-         JOIN sys.columns c ON c.object_id = tt.type_table_object_id
-         JOIN sys.types tp ON tp.user_type_id = c.user_type_id
-         ORDER BY s.name, tt.name, c.column_id;",
-    )
-    .await
     {
+        let tt_rs = client.query(
+            "SELECT s.name, tt.name, c.name, tp.name, c.max_length, c.precision, c.scale, c.is_nullable
+             FROM sys.table_types tt
+             JOIN sys.schemas s ON s.schema_id = tt.schema_id
+             JOIN sys.columns c ON c.object_id = tt.type_table_object_id
+             JOIN sys.types tp ON tp.user_type_id = c.user_type_id
+             ORDER BY s.name, tt.name, c.column_id;",
+        ).await?;
         let mut tt_map: HashMap<(String, String), Vec<ColumnDef>> = HashMap::new();
         let mut tt_order: Vec<(String, String)> = Vec::new();
         for r in tt_rs.rows {
@@ -385,15 +383,13 @@ pub async fn extract_live_database(
 
     // Sequences
     let mut sequences = Vec::new();
-    if let Some(seq_rs) = try_query(
-        client,
-        "SELECT s.name, q.name, CAST(q.start_value AS BIGINT), CAST(q.increment AS BIGINT), CAST(q.current_value AS BIGINT)
-         FROM sys.sequences q
-         JOIN sys.schemas s ON s.schema_id = q.schema_id
-         ORDER BY s.name, q.name;",
-    )
-    .await
     {
+        let seq_rs = client.query(
+            "SELECT s.name, q.name, CAST(q.start_value AS BIGINT), CAST(q.increment AS BIGINT), CAST(q.current_value AS BIGINT)
+             FROM sys.sequences q
+             JOIN sys.schemas s ON s.schema_id = q.schema_id
+             ORDER BY s.name, q.name;",
+        ).await?;
         for r in seq_rs.rows {
             sequences.push(SequenceDef {
                 schema: val_as_str(&r[0]),
@@ -408,15 +404,13 @@ pub async fn extract_live_database(
 
     // Synonyms
     let mut synonyms = Vec::new();
-    if let Some(syn_rs) = try_query(
-        client,
-        "SELECT s.name, sy.name, sy.base_object_name
-         FROM sys.synonyms sy
-         JOIN sys.schemas s ON s.schema_id = sy.schema_id
-         ORDER BY s.name, sy.name;",
-    )
-    .await
     {
+        let syn_rs = client.query(
+            "SELECT s.name, sy.name, sy.base_object_name
+             FROM sys.synonyms sy
+             JOIN sys.schemas s ON s.schema_id = sy.schema_id
+             ORDER BY s.name, sy.name;",
+        ).await?;
         for r in syn_rs.rows {
             synonyms.push(SynonymDef {
                 schema: val_as_str(&r[0]),
@@ -522,12 +516,10 @@ pub async fn extract_live_database(
     }
 
     // Check constraints
-    if let Some(ck_rs) = try_query(
-        client,
-        "SELECT parent_object_id, name, definition FROM sys.check_constraints;",
-    )
-    .await
     {
+        let ck_rs = client.query(
+            "SELECT parent_object_id, name, definition FROM sys.check_constraints;",
+        ).await?;
         for r in ck_rs.rows {
             if let Some(oid) = r.first().and_then(val_as_i64)
                 && let Some(&ti) = tbl_by_oid.get(&oid)
@@ -540,30 +532,14 @@ pub async fn extract_live_database(
         }
     }
 
-    // Indexes + Index Columns (with optional filter_definition & is_included_column on full SQL Server)
-    let full_idx_rs = try_query(
-        client,
-        "SELECT i.object_id, i.index_id, i.name, i.type, i.is_unique, i.is_primary_key, i.is_unique_constraint, i.filter_definition
+    // A missing filter can turn a filtered unique index into a different constraint.
+    let idx_rs = client.query(
+        "SELECT i.object_id, i.index_id, i.name, i.type, i.is_unique, i.is_primary_key, i.is_unique_constraint, i.filter_definition, i.has_filter
          FROM sys.indexes i
          JOIN sys.tables t ON t.object_id = i.object_id
          WHERE t.is_ms_shipped = 0 AND i.index_id > 0 AND i.name IS NOT NULL
          ORDER BY i.object_id, i.index_id;",
-    )
-    .await;
-    let idx_rs = match full_idx_rs {
-        Some(rs) => rs,
-        None => {
-            client
-                .query(
-                    "SELECT i.object_id, i.index_id, i.name, i.type, i.is_unique, i.is_primary_key, i.is_unique_constraint, NULL
-                     FROM sys.indexes i
-                     JOIN sys.tables t ON t.object_id = i.object_id
-                     WHERE t.is_ms_shipped = 0 AND i.index_id > 0 AND i.name IS NOT NULL
-                     ORDER BY i.object_id, i.index_id;",
-                )
-                .await?
-        }
-    };
+    ).await?;
 
     let ic_rs = client
         .query(
@@ -619,7 +595,14 @@ pub async fn extract_live_database(
             });
             continue;
         }
-        let (cols, inc) = ic_map.remove(&(oid, iid)).unwrap_or_default();
+        if r.get(8).is_some_and(val_as_bool)
+            && filter_definition.as_deref().is_none_or(|s| s.trim().is_empty())
+        {
+            return Err(SqlError::internal(format!("Missing predicate for filtered index '{name}'.")));
+        }
+        let (cols, inc) = ic_map.remove(&(oid, iid))
+            .filter(|(keys, _)| !keys.is_empty())
+            .ok_or_else(|| SqlError::internal(format!("Missing index key for '{name}'.")))?;
         if is_pk {
             tables[ti].primary_key = Some(PrimaryKeyDef { name, columns: cols });
         } else if is_uq_constraint {
@@ -669,6 +652,8 @@ pub async fn extract_live_database(
             let entry = fk_cols_map.entry(fk_oid).or_default();
             entry.0.push(pc.clone());
             entry.1.push(rc.clone());
+        } else if tbl_by_oid.contains_key(&p_oid) {
+            return Err(SqlError::internal("Missing foreign key column metadata."));
         }
     }
     for r in fk_rs.rows {
@@ -695,7 +680,8 @@ pub async fn extract_live_database(
         if let (Some(&pi), Some(&ri)) = (tbl_by_oid.get(&p_oid), tbl_by_oid.get(&r_oid)) {
             let ref_schema = tables[ri].schema.clone();
             let ref_table = tables[ri].name.clone();
-            let (columns, ref_columns) = fk_cols_map.remove(&fk_oid).unwrap_or_default();
+            let (columns, ref_columns) = fk_cols_map.remove(&fk_oid)
+                .ok_or_else(|| SqlError::internal(format!("Missing columns for foreign key '{fk_name}'.")))?;
             tables[pi].foreign_keys.push(ForeignKeyDef {
                 name: fk_name,
                 columns,
@@ -705,6 +691,8 @@ pub async fn extract_live_database(
                 delete_action: del_act,
                 update_action: upd_act,
             });
+        } else if tbl_by_oid.contains_key(&p_oid) {
+            return Err(SqlError::internal(format!("Missing referenced table for '{fk_name}'.")));
         }
     }
 

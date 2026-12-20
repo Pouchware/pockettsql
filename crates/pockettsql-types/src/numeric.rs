@@ -129,3 +129,30 @@ pub(crate) fn truncate_float(f: f64) -> Result<i64, SqlError> {
         Err(overflow(&SqlType::BigInt))
     }
 }
+
+/// A statement-local sequence. Offset zero denotes the seed on a fresh
+/// table. On a populated table the first allocation is one increment later.
+#[derive(Clone, Debug)]
+pub struct IdentityRange {
+    pub ty: SqlType,
+    pub base: i64,
+    pub increment: i64,
+    pub started: bool,
+}
+
+impl IdentityRange {
+    pub fn at(&self, offset: i64) -> Result<i64, SqlError> {
+        if offset < 0 {
+            return Err(SqlError::internal("Negative identity row offset."));
+        }
+        // The difference between two valid BIGINTs may exceed i64.
+        let steps = i128::from(offset) + i128::from(self.started);
+        let wide = i128::from(self.base) + steps * i128::from(self.increment);
+        i64::try_from(wide).ok().filter(|&v| {
+            self.ty.accepts_integer_storage(v) || matches!(self.ty, SqlType::Decimal { precision, scale: 0 }
+                if precision >= 19 || wide.abs() < 10_i128.pow(u32::from(precision)))
+        }).ok_or_else(|| SqlError::new(8115, 16, 1, format!(
+            "Arithmetic overflow error converting IDENTITY to data type {}.", self.ty.sql_server_name()
+        )))
+    }
+}

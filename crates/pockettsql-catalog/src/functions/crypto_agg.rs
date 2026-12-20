@@ -838,6 +838,17 @@ pub(super) fn register_batch3_udfs(conn: &Connection) -> rusqlite::Result<()> {
     conn.create_scalar_function("tsql_bit_count", 1, det, |ctx| {
         Ok(value_as_i64(ctx.get_raw(0)).map(|v| Value::Integer(v.count_ones() as i64)).unwrap_or(Value::Null))
     })?;
+    conn.create_scalar_function("tsql_identity_at", 5, det, |ctx| {
+        let spec = ctx.get::<String>(0)?;
+        let range = pockettsql_types::IdentityRange {
+            ty: pockettsql_types::SqlType::deserialize_spec(&spec)
+                .ok_or_else(|| tsql_udf_err(8115, 16, 1, "Invalid identity type."))?,
+            base: ctx.get(1)?,
+            increment: ctx.get(2)?,
+            started: ctx.get(3)?,
+        };
+        range.at(ctx.get(4)?).map_err(|e| tsql_udf_err(e.number, e.severity, e.state, e.message))
+    })?;
     conn.create_scalar_function("tsql_top_limit", 1, det, |ctx| {
         match ctx.get_raw(0) {
             ValueRef::Null => Err(tsql_udf_err(

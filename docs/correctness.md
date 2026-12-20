@@ -308,3 +308,18 @@ now fail explicitly when they cannot be safely isolated. A migration for
 those tables and live error and metadata comparisons are still pending.
 Local tests cover selective drops, constraint enforcement after rebuild and
 retrying a failed constrained column addition with the same names.
+
+### Identity arithmetic
+
+Custom IDENTITY generation for VALUES, DEFAULT VALUES, SELECT and INSERT
+EXEC uses a statement-local range. Only requested offsets are evaluated.
+Widen before multiplication and addition, then check the declared target
+and the engine's i64 storage limit. The SELECT projection calls the same
+checked implementation instead of SQLite arithmetic. Tests exercise BIGINT
+exhaustion, empty input, descending SMALLINT, DECIMAL(3,0) and TINYINT.
+Live comparison of error state, consumed gaps and side effects is pending.
+
+This does not establish durable allocation. Custom non-key and descending
+identities still depend on surviving rows. Verify deletion, rollback,
+concurrent writers, explicit inserts, migration reseeds, native rowid paths
+and custom IDENTITY with TOP. Decimal identity outside i64 remains unsupported.

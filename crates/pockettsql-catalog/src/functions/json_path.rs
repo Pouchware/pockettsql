@@ -1,0 +1,142 @@
+//! Bind the complete path before traversal, including the suffix after
+//! a missing member. Scalar reads retain the original numeric lexeme.
+use super::json_vector::strip_json_path_kw;
+use rusqlite::types::Value;
+use serde::Deserializer;
+use serde::de::{MapAccess, SeqAccess, Visitor};
+use serde_json::value::RawValue;
+use std::fmt;
+
+pub(super) enum Seg {
+    Key(String),
+    Idx(usize),
+}
+
+const BAD_PATH: &str = "TSQL_ERR_13607_16_1:JSON path is not properly formatted.";
+const BAD_JSON: &str = "TSQL_ERR_13609_16_1:JSON text is not properly formatted.";
+
+pub(super) fn parse(path: &str) -> Result<(Vec<Seg>, bool), &'static str> {
+    let path = path.trim();
+    let strict = strip_json_path_kw(path, "strict");
+    let path = strict
+        .or_else(|| strip_json_path_kw(path, "lax"))
+        .unwrap_or(path);
+    let mut rest = path.strip_prefix('$').ok_or(BAD_PATH)?;
+    let mut steps = Vec::new();
+    while !rest.is_empty() {
+        if let Some(key) = rest.strip_prefix('.') {
+            if key.starts_with('"') {
+                let mut iter = serde_json::Deserializer::from_str(key).into_iter::<String>();
+                let name = iter.next().ok_or(BAD_PATH)?.map_err(|_| BAD_PATH)?;
+                steps.push(Seg::Key(name));
+                rest = &key[iter.byte_offset()..];
+            } else {
+                let end = key.find(['.', '[']).unwrap_or(key.len());
+                let name = &key[..end];
+                if name.is_empty()
+                    || name
+                        .chars()
+                        .any(|c| c.is_whitespace() || matches!(c, '"' | ']'))
+                {
+                    return Err(BAD_PATH);
+                }
+                steps.push(Seg::Key(name.to_owned()));
+                rest = &key[end..];
+            }
+        } else if let Some(index) = rest.strip_prefix('[') {
+            let (digits, tail) = index.split_once(']').ok_or(BAD_PATH)?;
+            let digits = digits.trim();
+            if !digits.bytes().all(|c| c.is_ascii_digit()) {
+                return Err(BAD_PATH);
+            }
+            steps.push(Seg::Idx(digits.parse().map_err(|_| BAD_PATH)?));
+            rest = tail;
+        } else {
+            return Err(BAD_PATH);
+        }
+    }
+    Ok((steps, strict.is_some()))
+}
+
+// Deserialize one level only. Object lookup must select the first match,
+// while a general-purpose JSON map would overwrite it with the last one.
+impl<'de> Visitor<'de> for &Seg {
+    type Value = Option<&'de RawValue>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON array or object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut found = None;
+        while let Some((name, value)) = map.next_entry::<String, &'de RawValue>()? {
+            if found.is_none() && matches!(self, Seg::Key(k) if *k == name) {
+                found = Some(value);
+            }
+        }
+        Ok(found)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut found = None;
+        let mut i = 0;
+        while let Some(value) = seq.next_element::<&'de RawValue>()? {
+            if matches!(self, Seg::Idx(index) if *index == i) {
+                found = Some(value);
+            }
+            i += 1;
+        }
+        Ok(found)
+    }
+}
+
+pub(super) fn read(json: &str, path: &str, scalar: bool) -> Result<Value, &'static str> {
+    let (steps, strict) = parse(path)?;
+    let mut raw = serde_json::from_str::<&RawValue>(json)
+        .map_err(|_| BAD_JSON)?
+        .get();
+    for step in &steps {
+        let mut de = serde_json::Deserializer::from_str(raw);
+        let next = match (raw.as_bytes().first(), step) {
+            (Some(b'{'), Seg::Key(_)) => de.deserialize_map(step).map_err(|_| BAD_JSON)?,
+            (Some(b'['), Seg::Idx(_)) => de.deserialize_seq(step).map_err(|_| BAD_JSON)?,
+            _ => None,
+        };
+        let Some(next) = next else {
+            return if strict {
+                Err("TSQL_ERR_13608_16_1:Property cannot be found on the specified JSON path.")
+            } else {
+                Ok(Value::Null)
+            };
+        };
+        raw = next.get();
+    }
+    let container = raw.starts_with(['{', '[']);
+    if container == scalar {
+        return match (strict, scalar) {
+            (false, _) => Ok(Value::Null),
+            (true, true) => {
+                Err("TSQL_ERR_13623_16_1:Scalar value cannot be found in the specified JSON path.")
+            }
+            (true, false) => Err(
+                "TSQL_ERR_13624_16_1:Object or array cannot be found in the specified JSON path.",
+            ),
+        };
+    }
+    if raw == "null" {
+        return Ok(Value::Null);
+    }
+    let text = if raw.starts_with('"') {
+        serde_json::from_str::<String>(raw).map_err(|_| BAD_JSON)?
+    } else {
+        raw.to_owned()
+    };
+    if scalar && text.len() > 4000 && text.encode_utf16().count() > 4000 {
+        return if strict {
+            Err("TSQL_ERR_13625_16_1:String value in the specified JSON path would be truncated.")
+        } else {
+            Ok(Value::Null)
+        };
+    }
+    Ok(Value::Text(text))
+}

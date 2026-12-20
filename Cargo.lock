@@ -52,6 +52,7 @@ dependencies = [
  "cfg-if",
  "getrandom 0.4.4",
  "once_cell",
+ "serde",
  "version_check",
  "zerocopy",
 ]
@@ -892,6 +893,7 @@ dependencies = [
 name = "pockettsql-engine"
 version = "0.1.0"
 dependencies = [
+ "ahash",
  "chrono",
  "parking_lot",
  "pockettsql-binder",
@@ -938,6 +940,7 @@ dependencies = [
 name = "pockettsql-planner"
 version = "0.1.0"
 dependencies = [
+ "ahash",
  "chrono",
  "parking_lot",
  "pockettsql-binder",

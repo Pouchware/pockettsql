@@ -1147,7 +1147,15 @@ pub(super) fn convert_value_with_style_fmt(
                     let mut padded = [0u8; 8];
                     let take = b.len().min(8);
                     padded[8 - take..].copy_from_slice(&b[b.len() - take..]);
-                    check_int_range(i64::from_be_bytes(padded))
+                    // Binary conversion interprets the low target-width bits,
+                    // unlike a range-checked numeric cast. Short inputs zero-extend.
+                    let bits = i64::from_be_bytes(padded);
+                    Ok(Value::Integer(match base_lower {
+                        "tinyint" => i64::from(bits as u8),
+                        "smallint" => i64::from(bits as i16),
+                        "int" => i64::from(bits as i32),
+                        _ => bits,
+                    }))
                 }
                 ValueRef::Text(t) => {
                     let s = std::str::from_utf8(t).unwrap_or("").trim();
@@ -1543,21 +1551,47 @@ pub(super) fn convert_value_with_style_fmt(
             let vec = parse_vector_f32(&s, dims).map_err(|e| e.to_string())?;
             Ok(Value::Text(serde_json::to_string(&vec).unwrap_or_else(|_| "[]".into())))
         }
-        "VARBINARY" | "BINARY" | "IMAGE" | "ROWVERSION" | "TIMESTAMP" => match val {
-            ValueRef::Blob(b) => Ok(Value::Blob(b.to_vec())),
-            ValueRef::Text(t) => {
-                let s = std::str::from_utf8(t).unwrap_or("");
-                if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X"))
-                    && let Some(bytes) = decode_hex_bytes(hex)
-                {
-                    Ok(Value::Blob(bytes))
-                } else {
-                    Ok(Value::Blob(t.to_vec()))
+        "BINARY" | "VARBINARY" | "IMAGE" | "ROWVERSION" | "TIMESTAMP" => {
+            let width = upper.split_once('(')
+                .and_then(|(_, n)| n.trim_end_matches(')').trim().parse::<usize>().ok())
+                .filter(|n| *n <= 8000);
+            let mut bytes = match val {
+                ValueRef::Blob(b) => b.to_vec(),
+                ValueRef::Text(t) if matches!(style, 1 | 2) => {
+                    let invalid = || "TSQL_ERR_8114_16_5:Error converting data type varchar to varbinary.".to_string();
+                    let text = std::str::from_utf8(t).map_err(|_| invalid())?;
+                    let hex = if style == 1 {
+                        text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")).ok_or_else(invalid)?
+                    } else {
+                        text
+                    };
+                    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Err(invalid());
+                    }
+                    decode_hex_bytes(hex).ok_or_else(invalid)?
+                }
+                ValueRef::Text(t) if source == "unicode" => String::from_utf8_lossy(t)
+                    .encode_utf16().flat_map(u16::to_le_bytes).collect(),
+                ValueRef::Text(t) => t.to_vec(),
+                ValueRef::Integer(i) => {
+                    // Integer conversions keep the low bytes and pad on the left.
+                    let size = match source { "byte" => 1, "smallint" => 2, "int" => 4, _ => 8 };
+                    let len = width.unwrap_or(size);
+                    let keep = size.min(len);
+                    let mut out = vec![0; if base == "BINARY" { len - keep } else { 0 }];
+                    out.extend_from_slice(&i.to_be_bytes()[8 - keep..]);
+                    return Ok(Value::Blob(out));
+                }
+                _ => value_ref_to_string(val).into_bytes(),
+            };
+            if let Some(n) = width {
+                bytes.truncate(n);
+                if base == "BINARY" {
+                    bytes.resize(n, 0);
                 }
             }
-            ValueRef::Integer(i) => Ok(Value::Blob(i.to_be_bytes().to_vec())),
-            _ => Ok(Value::Blob(value_ref_to_string(val).into_bytes())),
-        },
+            Ok(Value::Blob(bytes))
+        }
         _ => Ok(Value::Text(value_ref_to_string(val))),
     }
 }

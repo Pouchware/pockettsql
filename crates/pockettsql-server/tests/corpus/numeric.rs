@@ -3,6 +3,24 @@ use super::Scenario;
 pub fn scenarios() -> Vec<Scenario> {
     vec![
         Scenario {
+            name: "numeric_datalength_fixed_types",
+            setup: "",
+            query: "SELECT DATALENGTH(CAST(1 AS tinyint)),DATALENGTH(CAST(1 AS bigint)),DATALENGTH(CAST(1 AS decimal(6,2))), DATALENGTH(CAST('2020-01-01' AS date)),DATALENGTH(CAST(NULL AS bigint)), DATALENGTH(SUM(CAST(1 AS decimal(6,2))))",
+            expected_rows: vec![vec!["1","8","5","3","NULL","17"]],
+        },
+        Scenario {
+            name: "numeric_binary_width_and_style",
+            setup: "",
+            query: "SELECT CONVERT(VARCHAR(20), CAST('abc' AS BINARY(5)),2), CONVERT(VARCHAR(20),CAST(N'A' AS VARBINARY(5)),2), CONVERT(VARCHAR(20),CAST(258 AS BINARY(1)),2),CONVERT(VARCHAR(20),CAST(258 AS VARBINARY(8)),2), CONVERT(VARCHAR(20), CONVERT(BINARY(4),'0x41FF',1),2), CONVERT(VARCHAR(20),CONVERT(VARBINARY(3),'41424344',2),2), TRY_CONVERT(VARBINARY(8),'bad',2), TRY_CONVERT(VARBINARY(8),'0xFF',2)",
+            expected_rows: vec![vec!["6162630000","4100","02","00000102","41FF0000","414243","NULL","NULL"]],
+        },
+        Scenario {
+            name: "numeric_binary_signed_roundtrip",
+            setup: "",
+            query: "SELECT CAST(0x0102 AS int),CAST(0xFF AS int),CAST(0xFFFFFFFF AS int), CAST(CAST(-123 AS BINARY(2)) AS SMALLINT), CAST(0xFFFF AS TINYINT)",
+            expected_rows: vec![vec!["258","255","-1","-123","255"]],
+        },
+        Scenario {
             name: "numeric_wide_exact_aggregates",
             setup: "CREATE TABLE WideAgg(n DECIMAL(30,8), v BIGINT, t TINYINT, s SMALLINT); INSERT WideAgg VALUES(123456789012345.12345678,9007199254740993,200,30000),(123456789012345.12345680,9007199254740993,200,30000);",
             query: "SELECT SUM(n), AVG(n), AVG(v), SUM(t), SUM(s) FROM WideAgg",

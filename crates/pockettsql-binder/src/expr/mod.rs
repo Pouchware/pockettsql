@@ -29,6 +29,15 @@ pub struct BoundExpr {
 
 // SQLite stores exact decimals as text. Preserve the distinction at integer casts.
 fn conversion_source(source: &SqlType, target: &SqlType) -> &'static str {
+    if matches!(target, SqlType::Binary(_) | SqlType::VarBinary(_)) {
+        return match source {
+            SqlType::NChar(_) | SqlType::NVarChar(_) => ", 'unicode'",
+            SqlType::TinyInt | SqlType::Bit => ", 'byte'",
+            SqlType::SmallInt => ", 'smallint'",
+            SqlType::Int => ", 'int'",
+            _ => "",
+        };
+    }
     if !target.is_integer() {
         return "";
     }

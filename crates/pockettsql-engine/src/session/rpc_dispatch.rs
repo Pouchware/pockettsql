@@ -1372,6 +1372,7 @@ impl Session {
         let saved_chain = self.ownership_chain_schema.take();
         let mut last_res = Ok(FlowSignal::None);
         for b in batches.iter() {
+            self.scope_identity = None;
             self.hoist_declares(&b.statements);
             last_res = self.exec_stmt_list(&b.statements, outputs);
             if last_res.is_err() {

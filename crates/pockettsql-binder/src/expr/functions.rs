@@ -497,6 +497,7 @@ pub(super) fn lower_function_call(
             }
         }
         "SCOPE_IDENTITY" => {
+            ctx.has_volatile_sysvar = true;
             let val = match ctx.last_identity {
                 Some(id) => SqlValue::BigInt(id),
                 None => SqlValue::Null,

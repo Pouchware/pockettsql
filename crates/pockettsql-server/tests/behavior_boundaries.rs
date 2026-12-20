@@ -1239,3 +1239,31 @@ fn output_rejects_non_scalar_work_before_mutation() {
     let out = s.execute_batch("SELECT v FROM Totals").unwrap();
     assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(r) if r.rows==[vec![SqlValue::Int(2)]])), "{out:?}");
 }
+
+#[test]
+fn insert_exec_checks_every_result_shape_and_assignment() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE ImportRows(id INT IDENTITY(10,3), n TINYINT, label NVARCHAR(3));
+        CREATE TABLE Calls(v INT)").unwrap();
+    for (name, query, error) in [
+        ("WideRows", "SELECT 2,N'ok',4",213),
+        ("ShortRows", "SELECT 2",213),
+        ("EmptyWide", "SELECT 2,N'ok',4 WHERE 1=0",213),
+        ("OverRows", "SELECT 300,N'ok'",220),
+        ("LongRows", "SELECT 2,N'long'",2628),
+    ] {
+        s.execute_batch(&format!("CREATE PROCEDURE {name} AS BEGIN INSERT Calls VALUES(1);
+            SELECT 1,N'ok'; {query}; END")).unwrap();
+        let sql = format!("INSERT ImportRows(n,label) EXEC {name}");
+        let err = s.execute_batch(&sql).expect_err(&sql);
+        assert_eq!(err.number,error,"{name}: {err:?}");
+        let out = s.execute_batch("SELECT id FROM ImportRows UNION ALL SELECT v FROM Calls").unwrap();
+        assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(r) if r.rows.is_empty())), "{out:?}");
+    }
+    s.execute_batch("CREATE PROCEDURE ValidRows AS BEGIN SELECT 1,N'one'; SELECT '2',N'two'; END").unwrap();
+    let out = s.execute_batch("INSERT ImportRows(n,label) EXEC ValidRows; SELECT n,label FROM ImportRows ORDER BY id").unwrap();
+    let expected = vec![vec![SqlValue::TinyInt(1),SqlValue::String("one".into())],
+                        vec![SqlValue::TinyInt(2),SqlValue::String("two".into())]];
+    assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(r) if r.rows==expected)), "{out:?}");
+}

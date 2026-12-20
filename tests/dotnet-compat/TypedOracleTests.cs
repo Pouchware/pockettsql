@@ -210,6 +210,20 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
             while (await reader.ReadAsync()) actual.Add((reader.GetInt32(0), reader.GetString(1)));
             Assert.Equal(new[] { (10,"ins"), (13,"ins"), (16,"upd"), (19,"del"), (22,"mrg"), (25,"dir") }, actual);
         }
+        await using (var explicitIdentity = new SqlCommand(@"CREATE TABLE ExplicitKeys(id INT IDENTITY(50,5), v INT);
+            SET IDENTITY_INSERT ExplicitKeys ON;
+            INSERT ExplicitKeys(id,v) OUTPUT inserted.id,N'exp' INTO CapturedKeys(n,label) VALUES(88,8);
+            SELECT CAST(SCOPE_IDENTITY() AS INT),CAST(@@IDENTITY AS INT);
+            SET IDENTITY_INSERT ExplicitKeys OFF;", conn))
+        await using (var result = await explicitIdentity.ExecuteReaderAsync())
+        {
+            Assert.True(await result.ReadAsync());
+            events.Add(JsonSerializer.Serialize(new {
+                scopeIdentity = result.IsDBNull(0) ? (int?)null : result.GetInt32(0),
+                connectionIdentity = result.IsDBNull(1) ? (int?)null : result.GetInt32(1)
+            }));
+            Assert.False(await result.NextResultAsync());
+        }
         await Execute(conn, "CREATE TABLE #SourceValues(v INT)");
         await Execute(conn, "CREATE TABLE #AuditValues(v TINYINT)");
         const string insert = "INSERT INTO #SourceValues OUTPUT inserted.v INTO #AuditValues(v) VALUES";

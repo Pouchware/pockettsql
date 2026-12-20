@@ -1550,7 +1550,7 @@ pub fn bind_output_into(
         Err(e) => return Err(e),
     };
     let meta = meta.ok_or_else(view_error)?;
-    vars.check_output_destination(dest, &meta)?;
+    vars.check_output_destination(dest, &meta, names)?;
     bind_row_assignment(obj, names, source, &meta, Some(&phys), ctx)
 }
 

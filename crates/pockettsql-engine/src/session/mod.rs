@@ -1613,7 +1613,7 @@ impl SessionVarsView for Session {
             self.current_user_name(), object_id, "SELECT", self.ownership_chain_schema.as_deref())
     }
 
-    fn check_output_destination(&self, name: &ObjectName, target: &TableMeta) -> Result<(), SqlError> {
+    fn check_output_destination(&self, name: &ObjectName, target: &TableMeta, names: &[String]) -> Result<(), SqlError> {
         if !name.table_name().starts_with("##")
             && (name.parts.len() == 1 || name.db_name().is_some_and(|db| db.eq_ignore_ascii_case("tempdb")))
             && self.temp_tables.get(&name.table_name().to_ascii_lowercase())
@@ -1628,6 +1628,7 @@ impl SessionVarsView for Session {
         }
         let oid = target.object_id;
         let display = name.display();
+        self.validate_identity_insert(target, names)?;
         self.check_table_clustered_index_enabled(oid, &display)?;
         if !self.is_current_principal_sysadmin() {
             crate::security::check_object_permission_with_chain(&self.conn, &self.current_db_cached,

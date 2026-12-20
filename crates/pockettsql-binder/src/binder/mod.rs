@@ -38,7 +38,7 @@ pub trait SessionVarsView {
     fn check_output_read(&self, _object_id: i64) -> Result<(), SqlError> {
         Ok(())
     }
-    fn check_output_destination(&self, _name: &ObjectName, _target: &TableMeta) -> Result<(), SqlError> {
+    fn check_output_destination(&self, _name: &ObjectName, _target: &TableMeta, _names: &[String]) -> Result<(), SqlError> {
         Ok(())
     }
     fn get_var(&self, name: &str) -> Option<(SqlType, SqlValue)>;

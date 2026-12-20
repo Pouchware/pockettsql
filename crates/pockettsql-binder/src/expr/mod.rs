@@ -27,6 +27,15 @@ pub struct BoundExpr {
     pub nullable: bool,
 }
 
+fn checked_integer(sql: String, ty: &SqlType) -> String {
+    match ty {
+        SqlType::TinyInt | SqlType::SmallInt => format!("tsql_convert('{}', {sql}, 0, 0)", ty.serialize_spec()),
+        SqlType::Int => format!("tsql_checked_int({sql})"),
+        SqlType::BigInt => format!("tsql_checked_bigint({sql})"),
+        _ => sql,
+    }
+}
+
 // Simple CASE, IN and BETWEEN compare several values with one common type.
 // Put the collation on the left: SQLite ignores collations on IN-list items.
 fn comparison_keys(values: &mut [BoundExpr], collation: Option<String>) {
@@ -281,9 +290,13 @@ pub fn lower_expr(
                             nullable: inner.nullable,
                         })
                     } else {
+                        let ty = match inner.sql_type {
+                            SqlType::TinyInt => SqlType::SmallInt,
+                            ty => ty,
+                        };
                         Ok(BoundExpr {
-                            sql: format!("(-({}))", inner.sql),
-                            sql_type: inner.sql_type,
+                            sql: checked_integer(format!("(-({}))", inner.sql), &ty),
+                            sql_type: ty,
                             nullable: inner.nullable,
                         })
                     }
@@ -294,7 +307,11 @@ pub fn lower_expr(
                     nullable: inner.nullable,
                 }),
                 UnaryOp::BitNot => Ok(BoundExpr {
-                    sql: format!("(~({}))", inner.sql),
+                    sql: match inner.sql_type {
+                        SqlType::TinyInt => format!("((~({})) & 255)", inner.sql),
+                        SqlType::Bit => format!("((~({})) & 1)", inner.sql),
+                        _ => format!("(~({}))", inner.sql),
+                    },
                     sql_type: inner.sql_type,
                     nullable: inner.nullable,
                 }),
@@ -347,10 +364,8 @@ pub fn lower_expr(
             }
             let arithmetic = |sql: String| {
                 let sql_type = widen_numeric(&l.sql_type, &r.sql_type);
-                let sql = if sql_type == SqlType::Int && l.sql_type.is_integer() && r.sql_type.is_integer() {
-                    format!("tsql_checked_int({sql})")
-                } else if sql_type == SqlType::BigInt && l.sql_type.is_integer() && r.sql_type.is_integer() {
-                    format!("tsql_checked_bigint({sql})")
+                let sql = if l.sql_type.is_integer() && r.sql_type.is_integer() {
+                    checked_integer(sql, &sql_type)
                 } else {
                     sql
                 };

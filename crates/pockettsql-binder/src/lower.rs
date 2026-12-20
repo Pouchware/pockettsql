@@ -80,8 +80,11 @@ pub fn sqlite_value_to_sql_value(
             _ => Ok(SqlValue::Bit(false)),
         },
         SqlType::TinyInt => match val {
-            ValueRef::Integer(i) => Ok(SqlValue::TinyInt(i as u8)),
-            ValueRef::Real(f) => Ok(SqlValue::TinyInt(f as u8)),
+            ValueRef::Integer(i) => u8::try_from(i).map(SqlValue::TinyInt)
+                .map_err(|_| SqlError::arithmetic_overflow("Arithmetic overflow converting to tinyint.")),
+            ValueRef::Real(f) if (u8::MIN as f64..=u8::MAX as f64).contains(&f.trunc()) =>
+                Ok(SqlValue::TinyInt(f as u8)),
+            ValueRef::Real(_) => Err(SqlError::arithmetic_overflow("Arithmetic overflow converting to tinyint.")),
             ValueRef::Text(t) => {
                 let s = std::str::from_utf8(t).unwrap_or("0").trim();
                 Ok(SqlValue::TinyInt(s.parse().unwrap_or(0)))
@@ -89,8 +92,11 @@ pub fn sqlite_value_to_sql_value(
             _ => Ok(SqlValue::TinyInt(0)),
         },
         SqlType::SmallInt => match val {
-            ValueRef::Integer(i) => Ok(SqlValue::SmallInt(i as i16)),
-            ValueRef::Real(f) => Ok(SqlValue::SmallInt(f as i16)),
+            ValueRef::Integer(i) => i16::try_from(i).map(SqlValue::SmallInt)
+                .map_err(|_| SqlError::arithmetic_overflow("Arithmetic overflow converting to smallint.")),
+            ValueRef::Real(f) if (i16::MIN as f64..=i16::MAX as f64).contains(&f.trunc()) =>
+                Ok(SqlValue::SmallInt(f as i16)),
+            ValueRef::Real(_) => Err(SqlError::arithmetic_overflow("Arithmetic overflow converting to smallint.")),
             ValueRef::Text(t) => {
                 let s = std::str::from_utf8(t).unwrap_or("0").trim();
                 Ok(SqlValue::SmallInt(s.parse().unwrap_or(0)))

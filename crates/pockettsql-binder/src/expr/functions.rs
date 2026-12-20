@@ -1182,46 +1182,36 @@ pub(super) fn lower_function_call(
             sql_type: arg_types.first().cloned().unwrap_or(SqlType::NVarChar(None)),
             nullable: true,
         },
-        "CEILING" => {
-            let ret_ty = match arg_types.first() {
-                Some(SqlType::Decimal { precision, .. }) => SqlType::Decimal {
-                    precision: *precision,
-                    scale: 0,
-                },
-                Some(other) => other.clone(),
-                None => SqlType::Float,
+        "CEILING" | "FLOOR" | "ABS" | "ROUND" | "POWER" => {
+            let input = arg_types.first().cloned().unwrap_or(SqlType::Float);
+            let ty = match (&input, fn_upper.as_str()) {
+                (SqlType::TinyInt | SqlType::SmallInt, _) => SqlType::Int,
+                (SqlType::Bit | SqlType::Real, _) => SqlType::Float,
+                (SqlType::SmallMoney, _) => SqlType::Money,
+                (SqlType::Decimal { precision, .. }, "CEILING" | "FLOOR") =>
+                    SqlType::Decimal { precision: *precision, scale: 0 },
+                (SqlType::Decimal { scale, .. }, "ABS" | "POWER") =>
+                    SqlType::Decimal { precision: 38, scale: *scale },
+                (SqlType::Int | SqlType::BigInt | SqlType::Money, "POWER") => input.clone(),
+                (_, "POWER") => SqlType::Float,
+                _ => input.clone(),
             };
-            BoundExpr {
-                sql: format!("CEIL({})", arg_sqls.join(", ")),
-                sql_type: ret_ty,
-                nullable: true,
-            }
-        }
-        "FLOOR" => {
-            let ret_ty = match arg_types.first() {
-                Some(SqlType::Decimal { precision, .. }) => SqlType::Decimal {
-                    precision: *precision,
-                    scale: 0,
-                },
-                Some(other) => other.clone(),
-                None => SqlType::Float,
+            let args = arg_sqls.join(", ");
+            let sql = match fn_upper.as_str() {
+                "CEILING" | "FLOOR" if input.is_integer() => args,
+                "CEILING" => format!("CEIL({args})"),
+                "ROUND" => format!("tsql_round({args})"),
+                "POWER" => format!("tsql_power({args})"),
+                _ => format!("{fn_upper}({args})"),
             };
-            BoundExpr {
-                sql: format!("FLOOR({})", arg_sqls.join(", ")),
-                sql_type: ret_ty,
-                nullable: true,
-            }
+            let sql = if (fn_upper == "POWER" && ty != SqlType::Float)
+                || (fn_upper == "ROUND" && matches!(ty, SqlType::Decimal { .. })) {
+                format!("tsql_convert('{}', {sql}, 0, 0)", ty.serialize_spec())
+            } else {
+                checked_integer(sql, &ty)
+            };
+            BoundExpr { sql, sql_type: ty, nullable: true }
         }
-        "ABS" => BoundExpr {
-            sql: format!("{fn_upper}({})", arg_sqls.join(", ")),
-            sql_type: arg_types.first().cloned().unwrap_or(SqlType::Float),
-            nullable: true,
-        },
-        "ROUND" => BoundExpr {
-            sql: format!("tsql_round({})", arg_sqls.join(", ")),
-            sql_type: arg_types.first().cloned().unwrap_or(SqlType::Float),
-            nullable: true,
-        },
         "XACT_STATE" => {
             let (ty, val) = ctx.resolve_sys_var("XACT_STATE")?;
             let idx = ctx.push_param(val);
@@ -1900,7 +1890,6 @@ fn try_lower_simple_udf(fn_upper: &str, arg_sqls: &[String]) -> Option<BoundExpr
         ("ENCRYPTBYPASSPHRASE", 2, false, "tsql_encryptbypassphrase", SqlType::VarBinary(Some(8000)), true),
         ("DECRYPTBYPASSPHRASE", 2, false, "tsql_decryptbypassphrase", SqlType::VarBinary(Some(8000)), true),
         ("SIGN", 0, false, "tsql_sign", SqlType::Int, true),
-        ("POWER", 0, false, "tsql_power", SqlType::Float, true),
         ("SQRT", 0, false, "tsql_sqrt", SqlType::Float, true),
         ("LOG", 0, false, "tsql_log", SqlType::Float, true),
         ("LOG10", 0, false, "tsql_log10", SqlType::Float, true),

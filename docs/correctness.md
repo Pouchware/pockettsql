@@ -992,3 +992,36 @@ records exact metadata. A failing case reduces by deleting argument tuples.
 Earlier persisted SQL that invokes untyped extrema functions may require
 rebuilding the definition. Verify generated columns and expression indexes
 from old releases before advertising upgrade compatibility.
+
+### Temporal promotion and scalar extrema
+
+Resolve mixed temporal operands before evaluating comparisons, CASE,
+COALESCE, set operators and scalar extrema. Follow the documented
+[type precedence](https://learn.microsoft.com/en-us/sql/t-sql/data-types/data-type-precedence-transact-sql?view=sql-server-ver17).
+The previous first-operand choice lost the clock in DATE/DATETIME2 CASE
+expressions and let UNION emit two copies of midnight. Quantifier seeds
+4373, 4567 and 11351 exercised 2,592 correlated integer truth values
+with six operators, both quantifiers, empty inputs, duplicates and NULLs.
+SqlClient checks the OEE report before, between and after three timestamp
+precision changes within one transaction and after rollback. The second
+shift includes two ten-minute intervals starting at 06:00 and 13:50.
+
+For [GREATEST and LEAST](https://learn.microsoft.com/en-us/sql/t-sql/functions/logical-functions-greatest-transact-sql?view=sql-server-ver17),
+retain the largest scale among operands of highest precedence. Applying
+UNION scale reduction to DECIMAL(38,1) and DECIMAL(38,2) previously
+rounded a winning 2.22 to 2.2. Verify result precision, integer capacity
+and overflow behavior with live endpoints, including mixed MONEY inputs.
+
+At 7d9eccf the DATE-to-DATETIME2 shortcut requires a typed DATE, style
+zero, a canonical calendar-valid date and a supported scale. Otherwise
+the general converter remains authoritative. SqlClient seeds 971, 2521
+and 5843 cover 96 RPC calls with all eight scales and a one-tick offset.
+The 1,000-row Go debug benchmark measured a median implicit comparison
+time of 4.23 ms before and 0.82 ms after (M3 Pro, three runs of ten).
+The same-type control measured 0.19 and 0.18 ms. Each read requires 500
+matches. Repeat in release mode under controlled load.
+
+Pending checks include DATE versus TIME incompatibility, implicit legacy
+DATETIME tick conversion, offset normalization in set operations, mixed
+temporal strings under session DATEFORMAT, and temporal predicates on
+indexed columns. Local observations do not establish live parity.

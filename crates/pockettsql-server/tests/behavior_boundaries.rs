@@ -1793,3 +1793,34 @@ fn select_into_identity_global_uses_tempdb_even_when_object_ids_overlap() {
     let out=s.execute_batch("SELECT COUNT(*) FROM LocalSeed").unwrap();
     assert!(out.iter().any(|o| matches!(o,ExecOutput::ResultSet(r) if r.rows==[vec![I(3)]])));
 }
+
+#[test]
+fn allocation_watermarks_are_retained_per_catalog() {
+    use SqlValue::Int as I;
+    for end in ["ROLLBACK TRAN", "ROLLBACK TRAN beforeIds; COMMIT"] {
+        let engine = Engine::new(Instance::in_memory().unwrap());
+        let mut s = engine.open_session("master", "sa").unwrap();
+        s.execute_batch("CREATE TABLE LocalNumbers(k INT IDENTITY(7,2),v INT);
+            CREATE TABLE ##GlobalNumbers(k INT IDENTITY(100,10),v INT);
+            CREATE TABLE #LocalNumbers(k INT IDENTITY(40,-3),v INT,rv ROWVERSION)").unwrap();
+        let out = s.execute_batch(&format!("BEGIN TRAN; SAVE TRAN beforeIds;
+            INSERT LocalNumbers(v) OUTPUT inserted.k VALUES(1);
+            INSERT ##GlobalNumbers(v) OUTPUT inserted.k VALUES(1);
+            INSERT #LocalNumbers(v) OUTPUT inserted.k,inserted.rv VALUES(1);
+            {end};
+            INSERT LocalNumbers(v) OUTPUT inserted.k VALUES(2);
+            INSERT ##GlobalNumbers(v) OUTPUT inserted.k VALUES(2);
+            INSERT #LocalNumbers(v) OUTPUT inserted.k,inserted.rv VALUES(2);
+            SELECT COUNT(*) FROM ##GlobalNumbers;
+            SELECT COUNT(*) FROM #LocalNumbers;
+            SELECT COUNT(*) FROM LocalNumbers")).unwrap();
+        let rows: Vec<_> = out.into_iter().filter_map(|o| match o {
+            ExecOutput::ResultSet(r)=>Some(r.rows), _=>None,
+        }).collect();
+        assert_eq!(rows.len(), 9);
+        for (set, n) in rows.iter().zip([7,100,40,9,110,37,1,1,1]) {
+            assert_eq!(set[0][0], I(n), "{end} {rows:?}");
+        }
+        assert_ne!(rows[2][0][1], rows[5][0][1]);
+    }
+}

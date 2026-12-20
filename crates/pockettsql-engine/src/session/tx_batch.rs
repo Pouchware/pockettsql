@@ -471,7 +471,9 @@ impl Session {
     // AUTOINCREMENT is transactional in SQLite. SQL Server keeps allocated
     // identity numbers even when the corresponding rows are rolled back.
     fn allocation_counters(&self) -> rusqlite::Result<Option<AllocationSnapshot>> {
-        if self.conn.transaction_state(Some("main"))? != rusqlite::TransactionState::Write {
+        let has_temp = self.temp_tables.values().chain(self.dropped_temps.values())
+            .any(|table| table.custom_identity().is_some());
+        if !has_temp && self.conn.transaction_state(Some("main"))? != rusqlite::TransactionState::Write {
             return Ok(None);
         }
         let mut stmt = self.conn.prepare_cached(
@@ -488,8 +490,16 @@ impl Session {
              JOIN __sys_columns c ON c.object_id=t.object_id AND c.is_identity=1
              WHERE i.last_value IS NOT NULL",
         )?;
-        let identities = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?
+        let mut identities = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        if has_temp {
+            let mut temp = self.conn.prepare_cached(
+                "SELECT object_id,physical_name,last_value,increment FROM temp.__pql_temp_identity_state WHERE last_value IS NOT NULL"
+            )?;
+            for row in temp.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))? {
+                identities.push(row?);
+            }
+        }
         let rowversion = self.conn.query_row("SELECT val FROM main.__sys_rowversion_seq WHERE id=1", [], |r| r.get(0))?;
         Ok(Some(AllocationSnapshot { rowversion, identities }))
     }
@@ -507,6 +517,20 @@ impl Session {
             )).map_err(|e| self.map_sqlite_err(e))?;
         }
         for (oid, name, seq, increment) in snapshot.identities {
+            if oid < 0 {
+                // The table and the counter itself can both disappear on
+                // rollback of a declaration. Never resurrect either object.
+                if self.conn.query_row("SELECT EXISTS(SELECT 1 FROM temp.sqlite_master WHERE type='table' AND name=?1)",
+                    [&name], |r| r.get::<_,bool>(0)).map_err(|e| self.map_sqlite_err(e))? {
+                    self.conn.execute(
+                        "UPDATE temp.__pql_temp_identity_state SET last_value=?3
+                         WHERE object_id=?1 AND physical_name=?2 AND
+                         (last_value IS NULL OR (increment>0 AND last_value<?3) OR (increment<0 AND last_value>?3))",
+                        params![oid,name,seq],
+                    ).map_err(|e| self.map_sqlite_err(e))?;
+                }
+                continue;
+            }
             if increment != 0 {
                 retry_busy(|| self.conn.execute(
                     "UPDATE main.__sys_identity_state SET last_value=?3

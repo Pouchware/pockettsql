@@ -92,10 +92,17 @@ impl<'de> Visitor<'de> for &Seg {
 
 fn lookup<'a>(json: &'a str, path: &str) -> Result<(Option<&'a str>, bool), &'static str> {
     let (steps, strict) = parse(path)?;
+    Ok((locate(json, &steps, strict)?, strict))
+}
+
+const MISSING: &str = "TSQL_ERR_13608_16_1:Property cannot be found on the specified JSON path.";
+const NO_ARRAY: &str = "TSQL_ERR_13610_16_1:Array cannot be found in the specified JSON path.";
+
+fn locate<'a>(json: &'a str, steps: &[Seg], strict: bool) -> Result<Option<&'a str>, &'static str> {
     let mut raw = serde_json::from_str::<&RawValue>(json)
         .map_err(|_| BAD_JSON)?
         .get();
-    for step in &steps {
+    for step in steps {
         let mut de = serde_json::Deserializer::from_str(raw);
         let next = match (raw.as_bytes().first(), step) {
             (Some(b'{'), Seg::Key(_)) => de.deserialize_map(step).map_err(|_| BAD_JSON)?,
@@ -103,15 +110,11 @@ fn lookup<'a>(json: &'a str, path: &str) -> Result<(Option<&'a str>, bool), &'st
             _ => None,
         };
         let Some(next) = next else {
-            return if strict {
-                Err("TSQL_ERR_13608_16_1:Property cannot be found on the specified JSON path.")
-            } else {
-                Ok((None, strict))
-            };
+            return if strict { Err(MISSING) } else { Ok(None) };
         };
         raw = next.get();
     }
-    Ok((Some(raw), strict))
+    Ok(Some(raw))
 }
 
 pub(super) fn read(
@@ -219,4 +222,90 @@ pub(super) fn open(json: &str, path: &str, typed: bool) -> Result<String, &'stat
         rows.push((key, value, kind));
     }
     serde_json::to_string(&rows).map_err(|_| BAD_JSON)
+}
+
+// The borrowed target is a slice of the validated document. Replace that
+// span only. Never serialize the rest of the document through a JSON map.
+fn substitute(input: &str, span: &str, replacement: &str) -> Result<String, &'static str> {
+    let start = span
+        .as_ptr()
+        .addr()
+        .checked_sub(input.as_ptr().addr())
+        .ok_or(BAD_JSON)?;
+    let end = start.checked_add(span.len()).ok_or(BAD_JSON)?;
+    if input.get(start..end) != Some(span) {
+        return Err(BAD_JSON);
+    }
+    Ok([&input[..start], replacement, &input[end..]].concat())
+}
+
+fn append_to(input: &str, container: &str, field: &str) -> Result<String, &'static str> {
+    let tail = &container[container.len() - 1..];
+    let comma = if container[1..container.len() - 1].trim().is_empty() {
+        ""
+    } else {
+        ","
+    };
+    substitute(input, tail, &format!("{comma}{field}{tail}"))
+}
+
+pub(super) fn modify(input: &str, path: &str, value: Option<&str>) -> Result<String, &'static str> {
+    let append = strip_json_path_kw(path.trim(), "append");
+    let (steps, strict) = parse(append.unwrap_or(path))?;
+    let new = value.unwrap_or("null");
+    let target = locate(input, &steps, false)?;
+    if append.is_some() {
+        if let Some(array) = target.filter(|s| s.starts_with('[')) {
+            return append_to(input, array, new);
+        }
+        if strict {
+            return Err(NO_ARRAY);
+        }
+        if target.is_some() {
+            return Ok(input.into());
+        }
+    } else if let Some(old) = target {
+        if value.is_some() || strict || matches!(steps.last(), Some(Seg::Idx(_))) {
+            return substitute(input, old, new);
+        }
+    } else if strict {
+        return Err(MISSING);
+    }
+    let Some((Seg::Key(key), parent_steps)) = steps.split_last() else {
+        return Ok(input.into());
+    };
+    let Some(object) = locate(input, parent_steps, false)?.filter(|s| s.starts_with('{')) else {
+        return Ok(input.into());
+    };
+    if append.is_some() || value.is_some() {
+        let body = if append.is_some() {
+            format!("[{new}]")
+        } else {
+            new.into()
+        };
+        return append_to(
+            input,
+            object,
+            &format!("{}:{body}", super::for_json::quoted(key)),
+        );
+    }
+    if target.is_none() {
+        return Ok(input.into());
+    }
+
+    // Deleting a property also removes its separator. Only the first
+    // occurrence is addressed, and other values retain their exact tokens.
+    let members = serde_json::Deserializer::from_str(object)
+        .deserialize_map(Members)
+        .map_err(|_| BAD_JSON)?;
+    let mut deleted = false;
+    let mut kept = Vec::with_capacity(members.len());
+    for (name, raw) in members {
+        if !deleted && name == *key {
+            deleted = true;
+        } else {
+            kept.push(format!("{}:{}", super::for_json::quoted(&name), raw.get()));
+        }
+    }
+    substitute(input, object, &format!("{{{}}}", kept.join(",")))
 }

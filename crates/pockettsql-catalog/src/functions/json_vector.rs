@@ -725,35 +725,27 @@ pub(super) fn register_json_format_udfs(
         if matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
             return Ok(Value::Null);
         }
-        let is_raw = ctx.len() >= 4 && ctx.get::<i64>(3).unwrap_or(0) != 0;
-        let json_str = value_ref_to_string(ctx.get_raw(0));
-        let path_raw = value_ref_to_string(ctx.get_raw(1));
-        let new_val = match ctx.get_raw(2) {
+        let kind = if ctx.len() == 4 { ctx.get::<String>(3)? } else { String::new() };
+        let input = ctx.get::<String>(0)?;
+        let path = ctx.get::<String>(1)?;
+        let replacement = match ctx.get_raw(2) {
             ValueRef::Null => None,
-            ValueRef::Integer(i) => Some(serde_json::Value::Number(i.into())),
-            ValueRef::Real(f) => Some(
-                serde_json::Number::from_f64(f)
-                    .map(serde_json::Value::Number)
-                    .unwrap_or(serde_json::Value::Null),
-            ),
+            ValueRef::Integer(i) if kind == "bit" => Some((i != 0).to_string()),
+            ValueRef::Integer(i) => Some(i.to_string()),
+            ValueRef::Real(f) if f.is_finite() => Some(f.to_string()),
+            ValueRef::Real(_) => return Err(tsql_udf_err(8115, 16, 1, "Invalid JSON number.")),
             ValueRef::Text(t) => {
-                let s = std::str::from_utf8(t).unwrap_or("");
-                if is_raw && !s.is_empty() {
-                    serde_json::from_str::<serde_json::Value>(s)
-                        .ok()
-                        .or_else(|| Some(serde_json::Value::String(s.to_string())))
-                } else {
-                    Some(serde_json::Value::String(s.to_string()))
-                }
+                let s = std::str::from_utf8(t).map_err(|e| rusqlite::Error::UserFunctionError(e.into()))?;
+                Some(match kind.as_str() {
+                    "decimal" => SqlDecimal::parse(s).map_err(|e| rusqlite::Error::UserFunctionError(e.into()))?.to_string(),
+                    "json" if serde_json::from_str::<&serde_json::value::RawValue>(s).is_ok() => s.to_owned(),
+                    _ => for_json::quoted(s),
+                })
             }
-            ValueRef::Blob(_) => Some(serde_json::Value::String(value_ref_to_string(ctx.get_raw(2)))),
+            ValueRef::Blob(_) => Some(for_json::quoted(&value_ref_to_string(ctx.get_raw(2)))),
         };
-        let mut root = serde_json::from_str::<serde_json::Value>(&json_str).map_err(|_| {
-            tsql_udf_err(13609, 16, 4, "JSON text is not properly formatted. Unexpected character is found.")
-        })?;
-        apply_json_modify(&mut root, &path_raw, new_val)
-            .map_err(|e| rusqlite::Error::UserFunctionError(e.into()))?;
-        Ok(Value::Text(root.to_string()))
+        json_path::modify(&input, &path, replacement.as_deref())
+            .map(Value::Text).map_err(|e| rusqlite::Error::UserFunctionError(e.into()))
     })?;
 
     reg_det(conn, "tsql_split_json_ord", 2, |ctx| {
@@ -1692,185 +1684,6 @@ pub(super) fn strip_json_path_kw<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
     } else {
         None
     }
-}
-
-fn apply_json_modify(
-    root: &mut serde_json::Value,
-    path_raw: &str,
-    new_val: Option<serde_json::Value>,
-) -> Result<(), String> {
-    let trimmed = path_raw.trim();
-    let (append_mode, after_append) = if let Some(rest) = strip_json_path_kw(trimmed, "append") {
-        (true, rest)
-    } else {
-        (false, trimmed)
-    };
-    let (strict_mode, path_only) = if let Some(rest) = strip_json_path_kw(after_append, "strict") {
-        (true, rest)
-    } else if let Some(rest) = strip_json_path_kw(after_append, "lax") {
-        (false, rest)
-    } else {
-        (false, after_append)
-    };
-    let Some(rest) = path_only.strip_prefix('$') else {
-        return Err("TSQL_ERR_13607_16_3:JSON path is not properly formatted.".into());
-    };
-    if rest.is_empty() {
-        if let Some(v) = new_val {
-            if append_mode {
-                if let serde_json::Value::Array(arr) = root {
-                    arr.push(v);
-                } else if strict_mode {
-                    return Err(
-                        "TSQL_ERR_13610_16_1:Array cannot be found in the specified JSON path."
-                            .into(),
-                    );
-                }
-            } else {
-                *root = v;
-            }
-        }
-        return Ok(());
-    }
-
-    use json_path::Seg;
-    let (segs, _) = json_path::parse(path_only)?;
-
-    let mut cur = root;
-    for seg in &segs[..segs.len() - 1] {
-        cur = match seg {
-            Seg::Key(k) => match cur {
-                serde_json::Value::Object(map) => match map.get_mut(k) {
-                    Some(v) => v,
-                    None => {
-                        if strict_mode {
-                            return Err("TSQL_ERR_13608_16_1:Property cannot be found on the specified JSON path.".into());
-                        }
-                        return Ok(());
-                    }
-                },
-                _ => {
-                    if strict_mode {
-                        return Err("TSQL_ERR_13608_16_1:Property cannot be found on the specified JSON path.".into());
-                    }
-                    return Ok(());
-                }
-            },
-            Seg::Idx(i) => match cur {
-                serde_json::Value::Array(arr) => match arr.get_mut(*i) {
-                    Some(v) => v,
-                    None => {
-                        if strict_mode {
-                            return Err("TSQL_ERR_13608_16_1:Property cannot be found on the specified JSON path.".into());
-                        }
-                        return Ok(());
-                    }
-                },
-                _ => {
-                    if strict_mode {
-                        return Err("TSQL_ERR_13608_16_1:Property cannot be found on the specified JSON path.".into());
-                    }
-                    return Ok(());
-                }
-            },
-        };
-    }
-
-    let last = segs.last().unwrap();
-    if append_mode {
-        match last {
-            Seg::Key(k) => {
-                let Some(map) = cur.as_object_mut() else {
-                    if strict_mode {
-                        return Err("TSQL_ERR_13610_16_1:Array cannot be found in the specified JSON path.".into());
-                    }
-                    return Ok(());
-                };
-                match map.get_mut(k) {
-                    Some(serde_json::Value::Array(arr)) => {
-                        arr.push(new_val.unwrap_or(serde_json::Value::Null));
-                    }
-                    Some(_) => {
-                        if strict_mode {
-                            return Err("TSQL_ERR_13610_16_1:Array cannot be found in the specified JSON path.".into());
-                        }
-                    }
-                    None => {
-                        if strict_mode {
-                            return Err("TSQL_ERR_13610_16_1:Array cannot be found in the specified JSON path.".into());
-                        }
-                        map.insert(
-                            k.clone(),
-                            serde_json::Value::Array(vec![new_val.unwrap_or(serde_json::Value::Null)]),
-                        );
-                    }
-                }
-            }
-            Seg::Idx(i) => {
-                let Some(arr) = cur.as_array_mut() else {
-                    if strict_mode {
-                        return Err("TSQL_ERR_13610_16_1:Array cannot be found in the specified JSON path.".into());
-                    }
-                    return Ok(());
-                };
-                match arr.get_mut(*i) {
-                    Some(serde_json::Value::Array(inner)) => {
-                        inner.push(new_val.unwrap_or(serde_json::Value::Null));
-                    }
-                    _ => {
-                        if strict_mode {
-                            return Err("TSQL_ERR_13610_16_1:Array cannot be found in the specified JSON path.".into());
-                        }
-                    }
-                }
-            }
-        }
-        return Ok(());
-    }
-
-    match last {
-        Seg::Key(k) => {
-            let Some(map) = cur.as_object_mut() else {
-                if strict_mode {
-                    return Err("TSQL_ERR_13608_16_1:Property cannot be found on the specified JSON path.".into());
-                }
-                return Ok(());
-            };
-            match new_val {
-                None => {
-                    if strict_mode {
-                        if map.contains_key(k) {
-                            map.insert(k.clone(), serde_json::Value::Null);
-                        } else {
-                            return Err("TSQL_ERR_13608_16_1:Property cannot be found on the specified JSON path.".into());
-                        }
-                    } else {
-                        map.remove(k);
-                    }
-                }
-                Some(v) => {
-                    if strict_mode && !map.contains_key(k) {
-                        return Err("TSQL_ERR_13608_16_1:Property cannot be found on the specified JSON path.".into());
-                    }
-                    map.insert(k.clone(), v);
-                }
-            }
-        }
-        Seg::Idx(i) => {
-            let Some(arr) = cur.as_array_mut() else {
-                if strict_mode {
-                    return Err("TSQL_ERR_13608_16_1:Property cannot be found on the specified JSON path.".into());
-                }
-                return Ok(());
-            };
-            if *i < arr.len() {
-                arr[*i] = new_val.unwrap_or(serde_json::Value::Null);
-            } else if strict_mode {
-                return Err("TSQL_ERR_13608_16_1:Property cannot be found on the specified JSON path.".into());
-            }
-        }
-    }
-    Ok(())
 }
 
 fn resolve_json_path<'a>(cur: &'a serde_json::Value, path: &str) -> Option<&'a serde_json::Value> {

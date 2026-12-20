@@ -1473,22 +1473,7 @@ impl Session {
         self.run_bound_query(bound)
     }
 
-    pub(crate) fn insert_rows_into_object(
-        &self,
-        dest: &ObjectName,
-        into_cols: &[String],
-        rows: &[Vec<SqlValue>],
-    ) -> Result<(), SqlError> {
-        let meta = self.resolve_user_table(dest)?;
-        let target_cols: Vec<String> = if into_cols.is_empty() {
-            meta.columns.iter().map(|c| c.name.clone()).collect()
-        } else {
-            into_cols.to_vec()
-        };
-        self.insert_rows_into_physical(&meta.physical_name, &target_cols, rows)
-    }
-
-    fn insert_output_rows(
+    pub(crate) fn insert_output_rows(
         &self,
         target: &pockettsql_binder::binder::BoundOutputInto,
         rows: &[Vec<SqlValue>],

@@ -809,58 +809,6 @@ pub(super) fn apply_assign_op(
     coerce_value(SqlValue::BigInt(out), ty)
 }
 
-pub(super) fn build_update_output_row(
-    out: &pockettsql_parser::OutputClause,
-    cols: &[pockettsql_catalog::ColumnCatalogMeta],
-    old_row: &[SqlValue],
-    new_row: &[SqlValue],
-) -> Vec<SqlValue> {
-    let mut row = Vec::new();
-    for item in &out.items {
-        match item {
-            pockettsql_parser::SelectItem::Wildcard => {
-                row.extend(new_row.iter().cloned());
-            }
-            pockettsql_parser::SelectItem::QualifiedWildcard(q) => {
-                if q.table_name().eq_ignore_ascii_case("DELETED") {
-                    row.extend(old_row.iter().cloned());
-                } else {
-                    row.extend(new_row.iter().cloned());
-                }
-            }
-            pockettsql_parser::SelectItem::Expr { expr, .. } => match expr {
-                Expr::CompoundIdent(parts) if parts.len() >= 2 => {
-                    let qual = &parts[parts.len() - 2];
-                    let cname = &parts[parts.len() - 1];
-                    let idx = cols
-                        .iter()
-                        .position(|c| c.name.eq_ignore_ascii_case(cname));
-                    let val = idx
-                        .and_then(|i| {
-                            if qual.eq_ignore_ascii_case("DELETED") {
-                                old_row.get(i).cloned()
-                            } else {
-                                new_row.get(i).cloned()
-                            }
-                        })
-                        .unwrap_or(SqlValue::Null);
-                    row.push(val);
-                }
-                Expr::Ident(cname) => {
-                    let idx = cols
-                        .iter()
-                        .position(|c| c.name.eq_ignore_ascii_case(cname));
-                    row.push(idx.and_then(|i| new_row.get(i).cloned()).unwrap_or(SqlValue::Null));
-                }
-                Expr::Int(s) => row.push(s.parse::<i32>().map(SqlValue::Int).unwrap_or(SqlValue::Null)),
-                Expr::String { value, .. } => row.push(SqlValue::String(value.clone())),
-                _ => row.push(SqlValue::Null),
-            },
-        }
-    }
-    row
-}
-
 pub(crate) fn split_two_part_name(raw: &str) -> (Option<&str>, &str) {
     let parts: Vec<&str> = raw
         .split('.')
@@ -1301,60 +1249,11 @@ impl Session {
         inserted_rows: &[Vec<SqlValue>],
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
-        let mut out_columns = Vec::new();
-        for item in &out.items {
-            match item {
-                SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {
-                    for c in cols {
-                        out_columns.push(ColumnMeta::new(
-                            c.name.clone(),
-                            c.sql_type.clone(),
-                            c.nullable,
-                            c.is_identity,
-                        ));
-                    }
-                }
-                SelectItem::Expr { expr, alias } => {
-                    let (cname, cty) = match expr {
-                        Expr::CompoundIdent(parts) if parts.len() >= 2 => {
-                            let cname = parts.last().cloned().unwrap_or_default();
-                            let found = cols.iter().find(|c| c.name.eq_ignore_ascii_case(&cname));
-                            (
-                                alias.clone().unwrap_or(cname),
-                                found.map(|c| c.sql_type.clone()).unwrap_or(SqlType::NVarChar(None)),
-                            )
-                        }
-                        Expr::Ident(c) => {
-                            let found = cols.iter().find(|col| col.name.eq_ignore_ascii_case(c));
-                            (
-                                alias.clone().unwrap_or_else(|| c.clone()),
-                                found.map(|col| col.sql_type.clone()).unwrap_or(SqlType::NVarChar(None)),
-                            )
-                        }
-                        Expr::Int(_) => (alias.clone().unwrap_or_default(), SqlType::Int),
-                        _ => (alias.clone().unwrap_or_default(), SqlType::NVarChar(None)),
-                    };
-                    out_columns.push(ColumnMeta::new(cname, cty, true, false));
-                }
-            }
+        let mut projection = crate::transition_output::TransitionOutput::bind(self, out, cols, false, None)?;
+        for row in inserted_rows {
+            projection.push(self, Some(row), None, None)?;
         }
-        let empty: Vec<SqlValue> = Vec::new();
-        let out_rows: Vec<Vec<SqlValue>> = inserted_rows
-            .iter()
-            .map(|r| build_update_output_row(out, cols, &empty, r))
-            .collect();
-        if let Some((into_obj, into_cols)) = &out.into_table {
-            let target = pockettsql_binder::binder::bind_output_into(
-                into_obj, into_cols, &out_columns, &self.conn, self,
-            )?;
-            self.insert_output_rows(&target, &out_rows)?;
-        } else {
-            outputs.push(ExecOutput::ResultSet(ResultSet {
-                columns: out_columns,
-                rows: out_rows,
-            }));
-        }
-        Ok(())
+        projection.finish(self, outputs)
     }
 
     pub(super) fn apply_result_sets_spec(

@@ -1,0 +1,209 @@
+//! Evaluate OUTPUT over materialized transition rows using the ordinary
+//! expression binder. Row images are parameters, never reads of the live table.
+use crate::Session;
+use pockettsql_binder::binder::{BoundOutputInto, bind_output_into};
+use pockettsql_binder::{
+    BindContext, ScopeColumn, lower_expr, sql_value_to_sqlite_param, sqlite_value_to_sql_value,
+};
+use pockettsql_catalog::ColumnCatalogMeta;
+use pockettsql_parser::{Expr, OutputClause, SelectItem};
+use pockettsql_types::{ColumnMeta, ExecOutput, ResultSet, SqlError, SqlValue};
+
+pub(crate) struct TransitionOutput {
+    sql: String,
+    constants: Vec<SqlValue>,
+    width: usize,
+    columns: Vec<ColumnMeta>,
+    into: Option<BoundOutputInto>,
+    rows: Vec<Vec<SqlValue>>,
+}
+
+impl TransitionOutput {
+    pub(crate) fn bind(
+        session: &Session,
+        out: &OutputClause,
+        target: &[ColumnCatalogMeta],
+        include_deleted: bool,
+        source: Option<(&str, &[ColumnMeta])>,
+    ) -> Result<Self, SqlError> {
+        let mut ctx = BindContext::new(session.conn(), session);
+        let mut scope = Vec::new();
+        let mut add =
+            |qualifier: &str, name: &str, ty: &pockettsql_types::SqlType, nullable, is_identity| {
+                let slot = ctx.push_param(SqlValue::Null);
+                scope.push(ScopeColumn {
+                    qualifier: Some(qualifier.to_owned()),
+                    display_name: name.to_owned(),
+                    physical_name: name.to_owned(),
+                    sql_type: ty.clone(),
+                    nullable,
+                    is_identity,
+                    computed_sql: Some(format!("?{slot}")),
+                });
+            };
+        for alias in ["inserted", "deleted"]
+            .into_iter()
+            .take(1 + usize::from(include_deleted))
+        {
+            for c in target {
+                add(
+                    alias,
+                    &c.name,
+                    &c.sql_type,
+                    source.is_some() || c.nullable,
+                    c.is_identity,
+                );
+            }
+        }
+        if let Some((alias, cols)) = source {
+            for c in cols {
+                add(alias, &c.name, &c.sql_type, true, c.is_identity);
+            }
+            ctx.merge_action_slot = Some(ctx.push_param(SqlValue::Null));
+        }
+        let fixed = ctx.params.len();
+        let mut projections = Vec::new();
+        let mut columns = Vec::new();
+        for item in &out.items {
+            match item {
+                SelectItem::Expr { expr, alias } => {
+                    let bound = lower_expr(expr, &mut ctx, &scope)?;
+                    let name = alias.clone().unwrap_or_else(|| match expr {
+                        Expr::CompoundIdent(parts) => parts.last().cloned().unwrap_or_default(),
+                        Expr::Ident(name) => name.clone(),
+                        Expr::DollarAction => "$action".into(),
+                        _ => String::new(),
+                    });
+                    projections.push(bound.sql);
+                    columns.push(ColumnMeta::new(name, bound.sql_type, bound.nullable, false));
+                }
+                SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {
+                    let alias = match item {
+                        SelectItem::QualifiedWildcard(q) => q.table_name(),
+                        _ => "inserted",
+                    };
+                    let before = columns.len();
+                    for c in scope.iter().filter(|c| {
+                        c.qualifier
+                            .as_deref()
+                            .is_some_and(|q| q.eq_ignore_ascii_case(alias))
+                    }) {
+                        projections.push(c.sql_ref());
+                        columns.push(ColumnMeta::new(
+                            c.display_name.clone(),
+                            c.sql_type.clone(),
+                            c.nullable,
+                            c.is_identity,
+                        ));
+                    }
+                    if before == columns.len() {
+                        return Err(SqlError::new(
+                            4104,
+                            16,
+                            1,
+                            format!("Cannot bind '{alias}.*'."),
+                        ));
+                    }
+                }
+            }
+        }
+        let into = out
+            .into_table
+            .as_ref()
+            .map(|(obj, names)| bind_output_into(obj, names, &columns, session.conn(), session))
+            .transpose()?;
+        let sql = format!("SELECT {}", projections.join(", "));
+        session
+            .conn()
+            .prepare_cached(&sql)
+            .map_err(|e| session.map_err(e))?;
+        Ok(Self {
+            sql,
+            columns,
+            into,
+            constants: ctx.params.split_off(fixed),
+            width: target.len(),
+            rows: Vec::new(),
+        })
+    }
+
+    pub(crate) fn push(
+        &mut self,
+        session: &Session,
+        new: Option<&[SqlValue]>,
+        old: Option<&[SqlValue]>,
+        source: Option<(&[SqlValue], &str)>,
+    ) -> Result<(), SqlError> {
+        let mut stmt = session
+            .conn()
+            .prepare_cached(&self.sql)
+            .map_err(|e| session.map_err(e))?;
+        let mut slot = 1;
+        let mut bind = |value: &SqlValue| -> Result<(), SqlError> {
+            // SQLite omits trailing unused parameters and leaves holes between numbered ones.
+            if slot <= stmt.parameter_count() && stmt.parameter_name(slot).is_some() {
+                stmt.raw_bind_parameter(slot, sql_value_to_sqlite_param(value))
+                    .map_err(|e| session.map_err(e))?;
+            }
+            slot += 1;
+            Ok(())
+        };
+        for image in [
+            Some(new),
+            (source.is_some() || old.is_some()).then_some(old),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Some(values) = image {
+                if values.len() != self.width {
+                    return Err(SqlError::internal("Invalid OUTPUT transition width."));
+                }
+                for value in values {
+                    bind(value)?;
+                }
+            } else {
+                for _ in 0..self.width {
+                    bind(&SqlValue::Null)?;
+                }
+            }
+        }
+        if let Some((values, action)) = source {
+            for value in values {
+                bind(value)?;
+            }
+            bind(&SqlValue::String(action.to_owned()))?;
+        }
+        for value in &self.constants {
+            bind(value)?;
+        }
+        let mut rows = stmt.raw_query();
+        let row = rows
+            .next()
+            .map_err(|e| session.map_err(e))?
+            .ok_or_else(|| SqlError::internal("Missing OUTPUT row."))?;
+        let mut result = Vec::with_capacity(self.columns.len());
+        for (i, col) in self.columns.iter().enumerate() {
+            let raw = row.get_ref(i).map_err(|e| session.map_err(e))?;
+            result.push(sqlite_value_to_sql_value(raw, &col.sql_type)?);
+        }
+        self.rows.push(result);
+        Ok(())
+    }
+
+    pub(crate) fn finish(
+        self,
+        session: &Session,
+        outputs: &mut Vec<ExecOutput>,
+    ) -> Result<(), SqlError> {
+        if let Some(target) = self.into {
+            session.insert_output_rows(&target, &self.rows)
+        } else {
+            outputs.push(ExecOutput::ResultSet(ResultSet {
+                columns: self.columns,
+                rows: self.rows,
+            }));
+            Ok(())
+        }
+    }
+}

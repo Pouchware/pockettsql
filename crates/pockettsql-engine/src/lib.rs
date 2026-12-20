@@ -1,6 +1,7 @@
 pub mod broker_agent;
 pub mod engine;
 pub mod merge;
+mod transition_output;
 pub mod rpc;
 pub mod security;
 pub mod session;

@@ -431,3 +431,13 @@ of trigger firing order. SQL Server 2022/2025 comparisons remain pending,
 including permission combinations, policy block predicates, nested
 triggers and error state. Verify subqueries in action expressions against
 a stable pre-write snapshot before claiming general MERGE compatibility.
+
+### MERGE assignment visibility
+
+A local target SUM of 30 plus each source key produced 31, 53, 87 as
+successive actions observed earlier writes. Evaluate typed assignments
+after matching and before mutating the target, including INSERT expressions.
+Two reversed source orders now yield 31, 32, 33. The typed SqlClient
+workload covers insert-first ordering. Verify live acceptance and output
+on 2022/2025. Prepared values increase peak memory with affected rows
+and assignment width. Measure spill needs and identity/error ordering.

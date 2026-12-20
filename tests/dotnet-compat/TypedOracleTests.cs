@@ -315,6 +315,9 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
         Assert.Contains(actual, e => e.Contains("[null,\"NULL\",\"x  \",\"00FF\"]"));
         Assert.Contains(actual, e => e.Contains("\"Number\":8115"));
         Assert.Contains(actual, e => e.StartsWith("{\"row\":[1,28800,4200,24600,"));
+        Assert.Contains("{\"row\":[1,31]}", actual);
+        Assert.Contains("{\"row\":[2,32]}", actual);
+        Assert.Contains("{\"row\":[3,33]}", actual);
         Assert.Contains("{\"row\":[2,30,2]}", actual);
         Assert.Contains("{\"row\":[2,40,1]}", actual);
         Assert.Contains("{\"row\":[16,1]}", actual);

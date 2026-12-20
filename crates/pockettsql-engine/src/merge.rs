@@ -267,28 +267,45 @@ fn execute_merge_inner(
 
     let affected = i32::try_from(pending.len()).map_err(|_| SqlError::arithmetic_overflow("MERGE row count exceeds INT."))?;
     let pending_count = pending.len() as u64;
+    // Freeze all assignments before the first write. A scalar subquery can
+    // read the target indirectly (e.g. through a view), even on INSERT.
+    let mut writes = Vec::with_capacity(pending.len());
     for change in pending {
-        let (event, old, new, source) = match change {
-            PendingMerge::Existing { rowid, old, action, source } => match action {
-                MergeMatchedAction::Update(sets) => {
-                    let new = apply_merge_update(sess, tgt_meta, tgt_alias, rowid, &old,
-                        src_alias, src_cols, source, sets)?;
-                    (TriggerEvent::Update, Some(old), Some(new), source)
-                }
-                MergeMatchedAction::Delete => {
-                    let changed = sess.conn().execute(
-                        &format!("DELETE FROM {} WHERE {key} = ?1", sqlite_ident(&tgt_meta.physical_name)),
-                        [rowid],
-                    ).map_err(|e| sess.map_err(e))?;
-                    if changed != 1 {
-                        return Err(SqlError::internal("MERGE delete target changed during execution."));
-                    }
-                    (TriggerEvent::Delete, Some(old), None, source)
-                }
-            },
+        let (write, source) = match change {
+            PendingMerge::Existing { rowid, old, action, source } => {
+                let update = match action {
+                    MergeMatchedAction::Update(sets) => Some(evaluate_merge_update(
+                        sess, tgt_meta, tgt_alias, &old, src_alias, src_cols, source, sets)?),
+                    MergeMatchedAction::Delete => None,
+                };
+                (MergeWrite::Existing { rowid, old, update }, source)
+            }
             PendingMerge::Insert { columns, values, source } => {
-                let (_, new) = apply_merge_insert(sess, tgt_meta, src_alias, src_cols, source, columns, values)?;
-                (TriggerEvent::Insert, None, Some(new), source)
+                let assignment = evaluate_merge_insert(sess, tgt_meta, src_alias, src_cols, source, columns, values)?;
+                (MergeWrite::Insert(assignment), source)
+            }
+        };
+        writes.push((write, source));
+    }
+    for (write, source) in writes {
+        let (event, old, new) = match write {
+            MergeWrite::Existing { rowid, old, update: Some(assignment) } => {
+                let new = apply_merge_update(sess, tgt_meta, rowid, assignment)?;
+                (TriggerEvent::Update, Some(old), Some(new))
+            }
+            MergeWrite::Existing { rowid, old, update: None } => {
+                let changed = sess.conn().execute(
+                    &format!("DELETE FROM {} WHERE {key} = ?1", sqlite_ident(&tgt_meta.physical_name)),
+                    [rowid],
+                ).map_err(|e| sess.map_err(e))?;
+                if changed != 1 {
+                    return Err(SqlError::internal("MERGE delete target changed during execution."));
+                }
+                (TriggerEvent::Delete, Some(old), None)
+            }
+            MergeWrite::Insert(assignment) => {
+                let (_, new) = apply_merge_insert(sess, tgt_meta, assignment)?;
+                (TriggerEvent::Insert, None, Some(new))
             }
         };
         if let Some(out) = &m.output {
@@ -505,18 +522,16 @@ fn eval_merge_condition(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn apply_merge_update(
+fn evaluate_merge_update(
     sess: &Session,
     tgt_meta: &TableMeta,
     tgt_alias: &str,
-    rowid: i64,
     old_vals: &[SqlValue],
     src_alias: &str,
     src_cols: &[ColumnMeta],
     src_vals: &[SqlValue],
     sets: &[(String, Expr)],
-) -> Result<Vec<SqlValue>, SqlError> {
-    let key = tgt_meta.storage_rowid()?;
+) -> Result<MergeAssignment, SqlError> {
     let (src_cte, mut params, mut scope) = build_single_source_row_cte(src_alias, src_cols, src_vals);
     let (tgt_cte, tparams, tscope) = build_row_cte(tgt_alias, &tgt_meta.columns, old_vals, params.len());
     params.extend(tparams);
@@ -549,28 +564,40 @@ fn apply_merge_update(
         sqlite_ident(src_alias),
         sqlite_ident(tgt_alias)
     );
-    let sqlite_params: Vec<rusqlite::types::Value> =
-        ctx.params.iter().map(sql_value_to_sqlite_param).collect();
-    let new_col_vals: Vec<SqlValue> = {
-        let mut stmt = sess.conn().prepare(&eval_sql).map_err(|e| sess.map_err(e))?;
-        let mut rows = stmt
-            .query(rusqlite::params_from_iter(sqlite_params.iter()))
-            .map_err(|e| sess.map_err(e))?;
-        let row = rows
-            .next()
-            .map_err(|e| sess.map_err(e))?
-            .ok_or_else(|| SqlError::internal("MERGE update eval returned no row"))?;
-        let mut vals = Vec::with_capacity(target_col_indices.len());
-        for (i, &cidx) in target_col_indices.iter().enumerate() {
-            let raw = row.get_ref(i).map_err(|e| sess.map_err(e))?;
-            vals.push(sqlite_value_to_sql_value(
-                raw,
-                &tgt_meta.columns[cidx].sql_type,
-            )?);
-        }
-        vals
-    };
+    evaluate_assignment(sess, tgt_meta, &eval_sql, &ctx.params, target_col_indices)
+}
 
+struct MergeAssignment {
+    columns: Vec<usize>,
+    values: Vec<SqlValue>,
+}
+
+enum MergeWrite {
+    Existing { rowid: i64, old: Vec<SqlValue>, update: Option<MergeAssignment> },
+    Insert(MergeAssignment),
+}
+
+fn evaluate_assignment(
+    sess: &Session, target: &TableMeta, sql: &str, params: &[SqlValue], columns: Vec<usize>,
+) -> Result<MergeAssignment, SqlError> {
+    let mut stmt = sess.conn().prepare(sql).map_err(|e| sess.map_err(e))?;
+    let mut rows = stmt.query(rusqlite::params_from_iter(params.iter().map(sql_value_to_sqlite_param)))
+        .map_err(|e| sess.map_err(e))?;
+    let row = rows.next().map_err(|e| sess.map_err(e))?
+        .ok_or_else(|| SqlError::internal("MERGE assignment returned no row."))?;
+    let mut values = Vec::with_capacity(columns.len());
+    for (i, &index) in columns.iter().enumerate() {
+        let raw = row.get_ref(i).map_err(|e| sess.map_err(e))?;
+        values.push(sqlite_value_to_sql_value(raw, &target.columns[index].sql_type)?);
+    }
+    Ok(MergeAssignment { columns, values })
+}
+
+fn apply_merge_update(
+    sess: &Session, tgt_meta: &TableMeta, rowid: i64, assignment: MergeAssignment,
+) -> Result<Vec<SqlValue>, SqlError> {
+    let key = tgt_meta.storage_rowid()?;
+    let MergeAssignment { columns: target_col_indices, values: new_col_vals } = assignment;
     let mut set_sqls = Vec::with_capacity(target_col_indices.len());
     let mut upd_params = Vec::with_capacity(target_col_indices.len() + 1);
     for (i, &cidx) in target_col_indices.iter().enumerate() {
@@ -609,7 +636,7 @@ fn apply_merge_update(
         .ok_or_else(|| SqlError::internal("MERGE update target disappeared."))
 }
 
-fn apply_merge_insert(
+fn evaluate_merge_insert(
     sess: &mut Session,
     tgt_meta: &TableMeta,
     src_alias: &str,
@@ -617,15 +644,15 @@ fn apply_merge_insert(
     src_vals: &[SqlValue],
     columns: &[String],
     values: &[Expr],
-) -> Result<(i64, Vec<SqlValue>), SqlError> {
-    let key = tgt_meta.storage_rowid()?;
+) -> Result<MergeAssignment, SqlError> {
     sess.validate_identity_insert(tgt_meta, columns)?;
     let target_cols: Vec<_> = if columns.is_empty() {
         tgt_meta
             .columns
             .iter()
-            .filter(|c| !c.is_identity && !c.is_computed && c.sql_type != SqlType::RowVersion)
-            .cloned()
+            .enumerate()
+            .filter(|(_, c)| !c.is_identity && !c.is_computed && c.sql_type != SqlType::RowVersion)
+            .map(|(i, _)| i)
             .collect()
     } else {
         let mut out = Vec::with_capacity(columns.len());
@@ -633,9 +660,9 @@ fn apply_merge_insert(
             let found = tgt_meta
                 .columns
                 .iter()
-                .find(|c| c.name.eq_ignore_ascii_case(cname))
+                .position(|c| c.name.eq_ignore_ascii_case(cname))
                 .ok_or_else(|| SqlError::invalid_column(cname))?;
-            out.push(found.clone());
+            out.push(found);
         }
         out
     };
@@ -651,7 +678,8 @@ fn apply_merge_insert(
     let mut ctx = BindContext::new(sess.conn(), sess);
     ctx.params = params;
     let mut eval_proj = Vec::with_capacity(values.len());
-    for (v, col) in values.iter().zip(&target_cols) {
+    for (v, &index) in values.iter().zip(&target_cols) {
+        let col = &tgt_meta.columns[index];
         let be = lower_expr(v, &mut ctx, &scope)?;
         eval_proj.push(checked_assignment(be, &col.sql_type, &tgt_meta.schema_name,
             &tgt_meta.table_name, &col.name, &mut ctx));
@@ -662,28 +690,17 @@ fn apply_merge_insert(
         eval_proj.join(", "),
         sqlite_ident(src_alias)
     );
-    let sqlite_params: Vec<rusqlite::types::Value> =
-        ctx.params.iter().map(sql_value_to_sqlite_param).collect();
-    let mut ins_vals: Vec<SqlValue> = {
-        let mut stmt = sess.conn().prepare(&eval_sql).map_err(|e| sess.map_err(e))?;
-        let mut rows = stmt
-            .query(rusqlite::params_from_iter(sqlite_params.iter()))
-            .map_err(|e| sess.map_err(e))?;
-        let row = rows
-            .next()
-            .map_err(|e| sess.map_err(e))?
-            .ok_or_else(|| SqlError::internal("MERGE insert eval returned no row"))?;
-        let mut vals = Vec::with_capacity(target_cols.len());
-        for (i, col) in target_cols.iter().enumerate() {
-            let raw = row.get_ref(i).map_err(|e| sess.map_err(e))?;
-            vals.push(sqlite_value_to_sql_value(raw, &col.sql_type)?);
-        }
-        vals
-    };
+    evaluate_assignment(sess, tgt_meta, &eval_sql, &ctx.params, target_cols)
+}
 
-    let mut col_names: Vec<String> = target_cols.iter().map(|c| sqlite_ident(&c.name)).collect();
+fn apply_merge_insert(
+    sess: &mut Session, tgt_meta: &TableMeta, assignment: MergeAssignment,
+) -> Result<(i64, Vec<SqlValue>), SqlError> {
+    let key = tgt_meta.storage_rowid()?;
+    let MergeAssignment { columns: target_cols, values: mut ins_vals } = assignment;
+    let mut col_names: Vec<String> = target_cols.iter().map(|&i| sqlite_ident(&tgt_meta.columns[i].name)).collect();
     if let Some(id) = tgt_meta.custom_identity()
-        && !target_cols.iter().any(|c| c.is_identity)
+        && !target_cols.iter().any(|&i| tgt_meta.columns[i].is_identity)
     {
         let value = sess.identity_range(tgt_meta, id)?.at(0)?;
         col_names.push(sqlite_ident(&id.name));

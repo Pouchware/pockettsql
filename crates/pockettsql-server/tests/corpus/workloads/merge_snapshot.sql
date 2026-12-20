@@ -16,3 +16,10 @@ WHEN NOT MATCHED THEN INSERT(BatchId) VALUES(s.BatchId);
 SELECT CAST(SCOPE_IDENTITY() AS INT) AS LastTicket, @@TRANCOUNT AS Depth;
 ROLLBACK TRANSACTION;
 SELECT Ticket,BatchId,Label FROM MergeTickets ORDER BY Ticket;
+
+CREATE TABLE AssignmentStock(k INT PRIMARY KEY, qty INT);
+INSERT AssignmentStock VALUES(1,10),(2,20);
+MERGE AssignmentStock AS t USING (VALUES (3),(2),(1)) AS s(k) ON t.k=s.k
+WHEN MATCHED THEN UPDATE SET qty=(SELECT SUM(x.qty) FROM AssignmentStock AS x)+s.k
+WHEN NOT MATCHED THEN INSERT(k,qty) VALUES(s.k,(SELECT SUM(x.qty) FROM AssignmentStock AS x)+s.k);
+SELECT k,qty FROM AssignmentStock ORDER BY k;

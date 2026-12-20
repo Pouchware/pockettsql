@@ -85,7 +85,7 @@ pub fn migrate_bacpac(opts: &BacpacMigrateOptions) -> Result<MigrationReport, Sq
         let entry = archive
             .by_index(i)
             .map_err(|e| SqlError::internal(format!("Failed scanning ZIP index {i}: {e}")))?;
-        let name = entry.name().to_string();
+        let name = entry.name().map_err(|e| SqlError::internal(format!("Invalid ZIP entry {i}: {e}")))?.into_owned();
         if let Some(rest) = name.strip_prefix("Data/")
             && rest.to_ascii_lowercase().ends_with(".bcp")
             && let Some((dir, _file)) = rest.split_once('/')

@@ -65,7 +65,7 @@ pub(super) fn register_scalar_udf_hook(
             let fn_name: String = ctx.get(1)?;
             let mut raw_args = Vec::with_capacity(ctx.len() - 2);
             for i in 2..ctx.len() {
-                raw_args.push(rusqlite::types::Value::from(ctx.get_raw(i)));
+                raw_args.push(ctx.get::<rusqlite::types::Value>(i)?);
             }
             // SAFETY: `ConnectionRef` is non-owning and stays strictly on the current
             // thread for the duration of this synchronous SQLite scalar UDF callback.
@@ -104,7 +104,7 @@ pub(super) fn register_scalar_udf_hook(
             let fn_name: String = ctx.get(1)?;
             let mut raw_args = Vec::with_capacity(ctx.len() - 2);
             for i in 2..ctx.len() {
-                raw_args.push(rusqlite::types::Value::from(ctx.get_raw(i)));
+                raw_args.push(ctx.get::<rusqlite::types::Value>(i)?);
             }
             // SAFETY: `ConnectionRef` is non-owning and stays strictly on the current
             // thread for the duration of this synchronous SQLite scalar UDF callback.

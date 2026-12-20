@@ -3496,7 +3496,7 @@ impl Session {
                             while let Some(r) = rows.next()? {
                                 let mut row = Vec::with_capacity(ncols);
                                 for c in 0..ncols {
-                                    row.push(Value::from(r.get_ref(c)?));
+                                    row.push(r.get::<_, Value>(c)?);
                                 }
                                 out.push(row);
                             }

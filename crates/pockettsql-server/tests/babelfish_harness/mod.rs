@@ -105,7 +105,7 @@ pub fn load_manifest_and_archive() -> (Manifest, Arc<ArchiveMap>) {
         buf.clear();
         entry.read_to_end(&mut buf).expect("read zip entry");
         let text = String::from_utf8_lossy(&buf).into_owned();
-        map.insert(entry.name().to_string(), text);
+        map.insert(entry.name().expect("zip entry name").into_owned(), text);
     }
 
     (manifest, Arc::new(map))

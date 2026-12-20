@@ -288,6 +288,40 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
             INSERT UnionSeed VALUES(1)");
     }
 
+    private static async Task OuterJoinLayout(SqlConnection conn, List<string> events)
+    {
+        await Execute(conn, @"CREATE TABLE WireWidths(k INT NOT NULL, t TINYINT NOT NULL,
+            b BIT NOT NULL, s SMALLINT NOT NULL, n BIGINT NOT NULL, r REAL NOT NULL,
+            f FLOAT NOT NULL, m MONEY NOT NULL, sm SMALLMONEY NOT NULL,
+            d DATETIME NOT NULL, sd SMALLDATETIME NOT NULL);
+            INSERT WireWidths VALUES(7,255,1,-123,-9007199254740993,1.5,-2.5,
+                -1234567.1250,123.1250,'2024-02-29T12:34:56','2024-02-29T12:34:00')");
+        object[] expected = { 7, (byte)255, true, (short)-123, -9007199254740993L,
+            1.5f, -2.5d, -1234567.1250m, 123.1250m,
+            new DateTime(2024,2,29,12,34,56), new DateTime(2024,2,29,12,34,0) };
+        foreach (int offset in new[] { 0, 1 })
+        {
+            await using var cmd = new SqlCommand($@"SELECT a.*, b.* FROM WireWidths a
+                LEFT JOIN WireWidths b ON a.k=b.k+{offset}", conn);
+            await using var reader = await cmd.ExecuteReaderAsync();
+            var schema = reader.GetColumnSchema();
+            Assert.Equal(2 * expected.Length, schema.Count);
+            Assert.True(await reader.ReadAsync());
+            for (int i = 0; i < schema.Count; i++)
+            {
+                var col = schema[i];
+                bool right = i >= expected.Length;
+                Assert.Equal(right, col.AllowDBNull);
+                object value = reader.GetValue(i);
+                Assert.Equal(right && offset != 0 ? DBNull.Value : expected[i % expected.Length], value);
+                events.Add(JsonSerializer.Serialize(new {
+                    offset, i, col.ColumnName, col.DataTypeName, col.AllowDBNull, value
+                }));
+            }
+            Assert.False(await reader.ReadAsync());
+        }
+    }
+
     private static async Task AddedIdentity(SqlConnection conn, List<string> events)
     {
         await Execute(conn, @"CREATE TABLE AddSeed(v INT);
@@ -493,6 +527,7 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
             await CheckRowVersions(conn, events);
             await CopyIdentity(conn, events);
             await AddedIdentity(conn, events);
+            await OuterJoinLayout(conn, events);
             await OutputAccess(conn, events);
             await ProcedureAssignments(conn, events);
             await CatalogScope(conn);

@@ -1261,29 +1261,33 @@ impl Session {
         Ok(target_row_keys.into_iter().map(|rk| (oid, rk)).collect())
     }
 
-    /// OUTPUT may use SQLite RETURNING or collect old and new rows for
-    /// triggers. Both routes must own the same statement boundary.
+    /// Multi-step writes can mutate storage before entering run_bound_write.
+    /// Establish the boundary before the first mutation, including trigger DML.
     pub(super) fn with_write_scope(
         &mut self,
-        has_output: bool,
+        multi_step: bool,
         outputs: &mut Vec<ExecOutput>,
         execute: impl FnOnce(&mut Self, &mut Vec<ExecOutput>) -> Result<(), SqlError>,
     ) -> Result<(), SqlError> {
-        if !has_output {
+        let needs_scope = multi_step || match self.current_dml_target_oid {
+            Some(oid) if oid > 0 => !self.triggers_for_table_cached(oid)?.is_empty(),
+            _ => false,
+        };
+        if !needs_scope {
             return execute(self, outputs);
         }
         if self.trancount > 0 && !self.tx_sqlite_active {
             self.materialize_tx_to_sqlite()?;
         }
-        self.conn.execute_batch("SAVEPOINT __pql_output").map_err(|e| self.map_sqlite_err(e))?;
+        self.conn.execute_batch("SAVEPOINT __pql_statement").map_err(|e| self.map_sqlite_err(e))?;
         let start = outputs.len();
         let result = execute(self, outputs).and_then(|()| {
-            self.conn.execute_batch("RELEASE __pql_output").map_err(|e| self.map_sqlite_err(e))
+            self.conn.execute_batch("RELEASE __pql_statement").map_err(|e| self.map_sqlite_err(e))
         });
         if result.is_err() {
             outputs.truncate(start);
             if !self.conn.is_autocommit()
-                && let Err(e) = self.conn.execute_batch("ROLLBACK TO __pql_output; RELEASE __pql_output")
+                && let Err(e) = self.conn.execute_batch("ROLLBACK TO __pql_statement; RELEASE __pql_statement")
             {
                 self.xact_uncommittable = self.trancount > 0;
                 return Err(self.map_sqlite_err(e));

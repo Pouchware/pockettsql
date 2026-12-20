@@ -112,6 +112,41 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
         return events;
     }
 
+    private static async Task TriggerAtomicity(SqlConnection conn)
+    {
+        await Execute(conn, "CREATE TABLE TriggerSource(id INT PRIMARY KEY, v INT)");
+        await Execute(conn, "INSERT INTO TriggerSource VALUES(1,10)");
+        await Execute(conn, "CREATE TABLE TriggerAudit(v INT)");
+        await Execute(conn, "CREATE TRIGGER LogMutation ON TriggerSource AFTER INSERT, UPDATE, DELETE AS INSERT INTO TriggerAudit VALUES(1)");
+        foreach (var mutation in new[] {
+            "UPDATE TriggerSource SET v=20 WHERE id=1",
+            "DELETE FROM TriggerSource WHERE id=1",
+            "INSERT INTO TriggerSource VALUES(2,30)"
+        })
+        {
+            await Execute(conn, "BEGIN TRAN");
+            try
+            {
+                await Execute(conn, mutation);
+                await using var count = new SqlCommand("SELECT COUNT(*) FROM TriggerAudit", conn);
+                Assert.Equal(1, await count.ExecuteScalarAsync());
+            }
+            finally
+            {
+                await Execute(conn, "ROLLBACK");
+            }
+            await using var check = new SqlCommand("SELECT id,v FROM TriggerSource; SELECT COUNT(*) FROM TriggerAudit", conn);
+            await using var rows = await check.ExecuteReaderAsync();
+            Assert.True(await rows.ReadAsync());
+            Assert.Equal(1, rows.GetInt32(0));
+            Assert.Equal(10, rows.GetInt32(1));
+            Assert.False(await rows.ReadAsync());
+            Assert.True(await rows.NextResultAsync());
+            Assert.True(await rows.ReadAsync());
+            Assert.Equal(0, rows.GetInt32(0));
+        }
+    }
+
     private static async Task<List<string>> Run(string connection, bool reference)
     {
         var db = "TypedOracle_" + Guid.NewGuid().ToString("N");
@@ -125,6 +160,7 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
             await using var conn = new SqlConnection(settings.ConnectionString);
             await conn.OpenAsync();
             var events = await Capture(conn);
+            await TriggerAtomicity(conn);
             await using var contender = new SqlConnection(settings.ConnectionString);
             await contender.OpenAsync();
             await ContendedWrite(conn,contender,events);

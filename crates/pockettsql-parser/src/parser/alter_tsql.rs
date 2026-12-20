@@ -610,9 +610,9 @@ impl<'a> Parser<'a> {
                     }
                 }
             } else if self.eat_kw("CONSTRAINT") {
-                let _ = self.parse_if_exists()?;
+                let if_exists = self.parse_if_exists()?;
                 loop {
-                    actions.push(AlterTableAction::DropConstraint(self.parse_identifier()?));
+                    actions.push(AlterTableAction::DropConstraint { name: self.parse_identifier()?, if_exists });
                     if !self.eat_tok(&TokenKind::Comma) {
                         break;
                     }

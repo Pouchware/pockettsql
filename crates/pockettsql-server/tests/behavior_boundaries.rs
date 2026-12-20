@@ -510,3 +510,24 @@ fn composite_primary_keys_reject_null_in_each_component() {
     assert_eq!(s.execute_batch("CREATE TABLE BadPK(a INT PRIMARY KEY, b INT PRIMARY KEY)").unwrap_err().number, 1779);
     s.execute_batch("CREATE TABLE BadPK(a INT PRIMARY KEY)").unwrap();
 }
+
+#[test]
+fn index_and_constraint_names_are_not_interchangeable() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE Kinds (id INT PRIMARY KEY, a INT CONSTRAINT uq_a UNIQUE, b INT);
+        CREATE UNIQUE INDEX ix_b ON Kinds(b); INSERT Kinds VALUES (1,2,3);").unwrap();
+    for (sql, code) in [
+        ("ALTER TABLE Kinds DROP CONSTRAINT ix_b", 3728),
+        ("DROP INDEX uq_a ON Kinds", 3723),
+        ("DROP INDEX missing ON Kinds", 3701),
+        ("INSERT Kinds VALUES (2,2,4)", 2627),
+        ("INSERT Kinds VALUES (2,4,3)", 2601),
+    ] {
+        assert_eq!(s.execute_batch(sql).expect_err(sql).number, code, "{sql}");
+    }
+    s.execute_batch("DROP INDEX IF EXISTS missing ON Kinds;
+        ALTER TABLE Kinds DROP CONSTRAINT IF EXISTS missing;
+        ALTER TABLE Kinds DROP CONSTRAINT uq_a; INSERT Kinds VALUES (2,2,4);").unwrap();
+    assert_eq!(s.execute_batch("INSERT Kinds VALUES(3,5,3)").unwrap_err().number, 2601);
+}

@@ -46,6 +46,9 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt) -> Result<(), Sql
     for action in &stmt.actions {
         match action {
             AlterTableAction::AddColumn(col) => {
+                if col.is_unique || col.is_primary_key {
+                    return Err(SqlError::internal("Adding a key inline with a new column is unsupported."));
+                }
                 let (col_sql, resolved_ty, resolved_nullable) = build_column_sql_with_scope_named(
                     col,
                     false,
@@ -319,57 +322,67 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt) -> Result<(), Sql
                     }
                 }
             }
-            AlterTableAction::DropConstraint(cname) => {
-                let idx_phys = format!("{}__{}", meta.physical_name, cname.to_ascii_lowercase());
-                let _ = conn.execute_batch(&format!("DROP INDEX IF EXISTS {}", sqlite_ident(&idx_phys)));
-
-                remove_null_guard(conn, &meta, cname, true)?;
+            AlterTableAction::DropConstraint { name: cname, if_exists } => {
+                use rusqlite::OptionalExtension;
+                let kind: Option<String> = conn.query_row(
+                    "SELECT type FROM __view_sys_objects WHERE parent_object_id = ?1
+                     AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS AND type IN ('PK','UQ','C','F','D')",
+                    params![meta.object_id, cname], |r| r.get(0)
+                ).optional().map_err(storage_error)?;
+                let Some(kind) = kind else {
+                    if *if_exists { continue; }
+                    return Err(SqlError::new(3728, 16, 1, format!("'{cname}' is not a constraint.")));
+                };
+                if kind == "PK" || kind == "D" {
+                    return Err(SqlError::internal("Dropping primary key or default constraints is unsupported."));
+                }
+                let mut dropped_index = false;
+                if kind == "UQ" {
+                    let idx_phys = format!("{}__{}", meta.physical_name, cname.to_ascii_lowercase());
+                    dropped_index = conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM main.sqlite_master WHERE type='index' AND name=?1 COLLATE NOCASE AND tbl_name=?2 COLLATE NOCASE)",
+                        params![idx_phys, meta.physical_name], |r| r.get(0)
+                    ).map_err(storage_error)?;
+                    if dropped_index {
+                        conn.execute_batch(&format!("DROP INDEX main.{}", sqlite_ident(&idx_phys))).map_err(storage_error)?;
+                    }
+                    remove_null_guard(conn, &meta, cname, true)?;
+                }
 
                 // Collect local column names for any matching FK constraint so we can strip
                 // physical SQLite FOREIGN KEY (...) clauses even when unnamed in sqlite_master.
-                let mut fk_cols: Vec<String> = Vec::new();
-                if let Ok(mut fk_stmt) = conn.prepare(
+                let mut fk_stmt = conn.prepare(
                     "SELECT c.name
                      FROM __sys_fks f
                      JOIN __sys_fk_columns fc ON fc.constraint_object_id = f.object_id
                      JOIN __sys_columns c ON c.object_id = f.parent_object_id AND c.column_id = fc.parent_column_id
                      WHERE f.parent_object_id = ?1 AND f.name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS
                      ORDER BY fc.constraint_column_id",
-                ) && let Ok(rows) = fk_stmt.query_map(params![meta.object_id, cname], |r| r.get::<_, String>(0))
-                {
-                    for col in rows.flatten() {
-                        fk_cols.push(col);
-                    }
-                }
-                let _ = rebuild_sqlite_table_dropping_constraint(
+                ).map_err(storage_error)?;
+                let fk_cols = fk_stmt.query_map(params![meta.object_id, cname], |r| r.get::<_, String>(0))
+                    .map_err(storage_error)?.collect::<Result<Vec<_>, _>>().map_err(storage_error)?;
+                let rebuilt = rebuild_sqlite_table_dropping_constraint(
                     conn,
                     &meta.physical_name,
                     cname,
                     &fk_cols,
                 )?;
 
-                // Clear matching default constraint metadata on columns (`DF_<table>_<col>`).
-                for col in &meta.columns {
-                    let auto_df = format!("DF_{}_{}", meta.table_name, col.name);
-                    if cname.eq_ignore_ascii_case(&auto_df) {
-                        conn.execute(
-                            "UPDATE __sys_columns SET default_expr = NULL WHERE object_id = ?1 AND column_id = ?2",
-                            params![meta.object_id, col.column_id],
-                        )
-                        .map_err(|e| SqlError::internal(e.to_string()))?;
-                    }
+                if kind == "UQ" && !dropped_index && !rebuilt {
+                    return Err(SqlError::internal("Cannot safely remove an unnamed physical UNIQUE key."));
                 }
-
-                conn.execute(
-                    "DELETE FROM __sys_index_columns WHERE object_id = ?1 AND index_id IN (SELECT index_id FROM __sys_indexes WHERE object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS)",
-                    params![meta.object_id, cname],
-                )
-                .map_err(|e| SqlError::internal(e.to_string()))?;
-                conn.execute(
-                    "DELETE FROM __sys_indexes WHERE object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
-                    params![meta.object_id, cname],
-                )
-                .map_err(|e| SqlError::internal(e.to_string()))?;
+                if kind == "UQ" {
+                    conn.execute(
+                        "DELETE FROM __sys_index_columns WHERE object_id = ?1 AND index_id IN (SELECT index_id FROM __sys_indexes WHERE object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS)",
+                        params![meta.object_id, cname],
+                    )
+                    .map_err(|e| SqlError::internal(e.to_string()))?;
+                    conn.execute(
+                        "DELETE FROM __sys_indexes WHERE object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                        params![meta.object_id, cname],
+                    )
+                    .map_err(|e| SqlError::internal(e.to_string()))?;
+                }
                 conn.execute(
                     "DELETE FROM __sys_fk_columns WHERE constraint_object_id IN (SELECT object_id FROM __sys_fks WHERE parent_object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS)",
                     params![meta.object_id, cname],
@@ -494,19 +507,7 @@ fn execute_add_constraint(
                 references,
             )?;
             if with_check {
-                if let Err(e) =
-                    validate_table_constraints_in_conn(conn, meta, Some(&fk_name), false)
-                {
-                    let _ = conn.execute(
-                        "DELETE FROM __sys_fk_columns WHERE constraint_object_id IN (SELECT object_id FROM __sys_fks WHERE parent_object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS)",
-                        params![meta.object_id, fk_name],
-                    );
-                    let _ = conn.execute(
-                        "DELETE FROM __sys_fks WHERE parent_object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
-                        params![meta.object_id, fk_name],
-                    );
-                    return Err(e);
-                }
+                validate_table_constraints_in_conn(conn, meta, Some(&fk_name), false)?;
             } else {
                 conn.execute(
                     "UPDATE __sys_fks SET is_not_trusted = 1 WHERE parent_object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
@@ -533,15 +534,7 @@ fn execute_add_constraint(
             let ck_name = name.clone().unwrap_or_else(|| format!("CK_{table}"));
             record_check_constraint(conn, meta.object_id, 0, &ck_name, &format!("({ck_sql})"))?;
             if with_check {
-                if let Err(e) =
-                    validate_table_constraints_in_conn(conn, meta, Some(&ck_name), false)
-                {
-                    let _ = conn.execute(
-                        "DELETE FROM __sys_check_constraints WHERE parent_object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
-                        params![meta.object_id, ck_name],
-                    );
-                    return Err(e);
-                }
+                validate_table_constraints_in_conn(conn, meta, Some(&ck_name), false)?;
             } else {
                 conn.execute(
                     "UPDATE __sys_check_constraints SET is_not_trusted = 1 WHERE parent_object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
@@ -550,7 +543,7 @@ fn execute_add_constraint(
                 .map_err(|e| SqlError::internal(e.to_string()))?;
             }
         }
-        TableConstraint::PrimaryKey { .. } => {}
+        TableConstraint::PrimaryKey { .. } => return Err(SqlError::internal("Adding a primary key to an existing table is unsupported.")),
         TableConstraint::Default { column, expr, .. } => {
             let def_sql = lower_ddl_expr(expr, conn, &[])?;
             let tagged = format!("__SQL__:{def_sql}");
@@ -984,7 +977,13 @@ pub fn execute_drop_index(
     if let Some(tbl) = table {
         let schema = tbl.schema_name().unwrap_or("dbo");
         if let Some(meta) = find_table(conn, schema, tbl.table_name())? {
-            return execute_drop_index_on_meta(conn, &meta, name, true);
+            let exists: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM __sys_indexes WHERE object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS)",
+                params![meta.object_id, name], |r| r.get(0)
+            ).map_err(storage_error)?;
+            if exists {
+                return execute_drop_index_on_meta(conn, &meta, name, true);
+            }
         }
     }
     if if_exists {
@@ -1066,10 +1065,8 @@ fn clause_matches_dropped_constraint(clause: &str, cname: &str, fk_cols: &[Strin
     if up.starts_with(&cname_prefix) {
         return true;
     }
-    if !fk_cols.is_empty()
-        && let Some(fk_pos) = up.find("FOREIGN KEY")
-    {
-        let after_fk = &clause.trim_start()[fk_pos + "FOREIGN KEY".len()..];
+    if !fk_cols.is_empty() && up.starts_with("FOREIGN KEY") {
+        let after_fk = &clause.trim_start()["FOREIGN KEY".len()..];
         let trimmed = after_fk.trim_start();
         if let Some(rest) = trimmed.strip_prefix('(')
             && let Some(end) = rest.find(')')

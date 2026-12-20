@@ -1166,7 +1166,7 @@ pub enum AlterTableAction {
     AlterColumn(ColumnDef),
     DropColumn { name: String, if_exists: bool },
     AddConstraint(TableConstraint),
-    DropConstraint(String),
+    DropConstraint { name: String, if_exists: bool },
     SetSystemVersioning {
         enabled: bool,
         history_table: Option<ObjectName>,

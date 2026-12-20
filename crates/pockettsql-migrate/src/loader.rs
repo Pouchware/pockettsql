@@ -97,11 +97,52 @@ pub fn validate_dry_run(db: &MigratedDatabase) -> DatabaseMigrationResult {
     }
 }
 
+// ALTER adds physical constraints by rebuilding the referencing table.
+// Finish every parent's outgoing keys before any child can reference it.
+pub(crate) fn foreign_key_order(db: &MigratedDatabase) -> Result<Vec<&TableDef>, SqlError> {
+    let key = |schema: &str, name: &str| (schema.to_ascii_lowercase(), name.to_ascii_lowercase());
+    let mut ids = std::collections::HashMap::new();
+    for (i, t) in db.tables.iter().enumerate() {
+        if ids.insert(key(&t.schema, &t.name), i).is_some() {
+            return Err(SqlError::internal("Ambiguous target table identity."));
+        }
+    }
+    let mut children = vec![Vec::new(); db.tables.len()];
+    let mut pending = vec![0usize; db.tables.len()];
+    let mut ready = std::collections::VecDeque::new();
+    for (i, t) in db.tables.iter().enumerate() {
+        for fk in &t.foreign_keys {
+            let parent = ids.get(&key(&fk.ref_schema, &fk.ref_table))
+                .ok_or_else(|| SqlError::internal(format!("Missing referenced table for '{}'.", fk.name)))?;
+            children[*parent].push(i);
+            pending[i] += 1;
+        }
+        if pending[i] == 0 {
+            ready.push_back(i);
+        }
+    }
+    let mut order = Vec::with_capacity(db.tables.len());
+    while let Some(i) = ready.pop_front() {
+        order.push(&db.tables[i]);
+        for &child in &children[i] {
+            pending[child] -= 1;
+            if pending[child] == 0 {
+                ready.push_back(child);
+            }
+        }
+    }
+    if order.len() != db.tables.len() {
+        return Err(SqlError::internal("Cyclic foreign key migration requires a coordinated table rebuild and is unsupported."));
+    }
+    Ok(order)
+}
+
 pub fn create_target_database(
     engine: &Engine,
     db: &MigratedDatabase,
     replace: bool,
 ) -> Result<Session, SqlError> {
+    foreign_key_order(db)?;
     let mut master = engine.open_session("master", "sa")?;
     let db_b = bracket_ident(&db.name);
     let db_esc = escape_sql_str(&db.name);
@@ -320,7 +361,7 @@ pub fn finalize_target_database(
     }
 
     // 3. Foreign keys
-    for t in &db.tables {
+    for t in foreign_key_order(db)? {
         for fk in &t.foreign_keys {
             let ddl = emit_add_fk(&t.schema, &t.name, fk);
             sess.execute_batch(&ddl)?;

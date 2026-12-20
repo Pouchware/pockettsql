@@ -1492,3 +1492,26 @@ fn insert_outputs_and_trigger_images_include_stored_rowversions() {
     assert_eq!(sets[0],sets[1]);
     assert_eq!(&sets[0][..2],sets[2]);
 }
+
+#[test]
+fn generated_columns_reject_explicit_writes_before_row_selection() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE GeneratedK(id INT IDENTITY(1,1) PRIMARY KEY,k INT,rv ROWVERSION NOT NULL,twice AS k*2);
+        INSERT GeneratedK(k,rv) VALUES(1,DEFAULT); CREATE TABLE OtherK(k INT)").unwrap();
+    for (sql, n) in [
+        ("INSERT GeneratedK(k,rv) VALUES(2,0x01)",273),
+        ("INSERT GeneratedK(k,rv) SELECT 2,0x01 WHERE 1=0",273),
+        ("INSERT OtherK OUTPUT inserted.k INTO GeneratedK(rv) VALUES(1)",273),
+        ("UPDATE GeneratedK SET rv=0x01 WHERE k=99",272),
+        ("UPDATE GeneratedK SET id=2 WHERE k=99",8102),
+        ("UPDATE GeneratedK SET twice=3",271),
+        ("MERGE GeneratedK AS t USING (VALUES(99)) AS s(k) ON t.k=s.k WHEN MATCHED THEN UPDATE SET rv=0x01;",272),
+        ("MERGE GeneratedK AS t USING (VALUES(1)) AS s(k) ON t.k=s.k WHEN NOT MATCHED THEN INSERT(k,rv) VALUES(2,0x01);",273),
+    ] {
+        let err = s.execute_batch(sql).expect_err(sql);
+        assert_eq!(err.number,n,"{sql}: {err:?}");
+    }
+    let out = s.execute_batch("SELECT k FROM GeneratedK UNION ALL SELECT k FROM OtherK").unwrap();
+    assert!(out.iter().any(|o| matches!(o,ExecOutput::ResultSet(r) if r.rows==[vec![SqlValue::Int(1)]])), "{out:?}");
+}

@@ -39,10 +39,22 @@ pub fn execute_merge(
     use pockettsql_binder::binder::validate_write_columns;
     for clause in &m.when_clauses {
         match clause {
-            MergeWhen::NotMatchedByTarget { columns, .. } => validate_write_columns(columns.iter())?,
+            MergeWhen::NotMatchedByTarget { columns, values, .. } => {
+                validate_write_columns(columns.iter())?;
+                sess.validate_identity_insert(tgt_meta, columns)?;
+                for (name, expr) in columns.iter().zip(values) {
+                    let col = tgt_meta.columns.iter().find(|c| c.name.eq_ignore_ascii_case(name))
+                        .ok_or_else(|| SqlError::invalid_column(name))?;
+                    col.validate_insert_value(matches!(expr, Expr::Default))?;
+                }
+            }
             MergeWhen::Matched { action, .. } | MergeWhen::NotMatchedBySource { action, .. } => {
                 if let MergeMatchedAction::Update(sets) = action {
                     validate_write_columns(sets.iter().map(|(name, _)| name))?;
+                    for (name, _) in sets {
+                        tgt_meta.columns.iter().find(|c| c.name.eq_ignore_ascii_case(name))
+                            .ok_or_else(|| SqlError::invalid_column(name))?.validate_update()?;
+                    }
                 }
             }
         }
@@ -544,9 +556,6 @@ fn evaluate_merge_update(
             .position(|c| c.name.eq_ignore_ascii_case(col_name))
             .ok_or_else(|| SqlError::invalid_column(col_name))?;
         let col = &tgt_meta.columns[cidx];
-        if col.is_identity {
-            return Err(SqlError::new(8102, 16, 1, format!("Cannot update identity column '{}'.", col.name)));
-        }
         let be = lower_expr(expr, &mut ctx, &scope)?;
         eval_proj.push(checked_assignment(be, &col.sql_type, &tgt_meta.schema_name,
             &tgt_meta.table_name, &col.name, &mut ctx));
@@ -640,7 +649,6 @@ fn evaluate_merge_insert(
     columns: &[String],
     values: &[Expr],
 ) -> Result<MergeAssignment, SqlError> {
-    sess.validate_identity_insert(tgt_meta, columns)?;
     let target_cols: Vec<_> = if columns.is_empty() {
         tgt_meta
             .columns
@@ -675,6 +683,10 @@ fn evaluate_merge_insert(
     let mut eval_proj = Vec::with_capacity(values.len());
     for (v, &index) in values.iter().zip(&target_cols) {
         let col = &tgt_meta.columns[index];
+        if col.sql_type == SqlType::RowVersion && matches!(v, Expr::Default) {
+            eval_proj.push("zeroblob(8)".into());
+            continue;
+        }
         let be = lower_expr(v, &mut ctx, &scope)?;
         eval_proj.push(checked_assignment(be, &col.sql_type, &tgt_meta.schema_name,
             &tgt_meta.table_name, &col.name, &mut ctx));

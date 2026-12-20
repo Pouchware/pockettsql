@@ -896,6 +896,7 @@ pub(super) fn create_rowversion_triggers(
 
         DROP TRIGGER IF EXISTS {upd_trig};
         CREATE TRIGGER {upd_trig} AFTER UPDATE ON {t_quoted}
+        WHEN OLD.{c_quoted} IS NEW.{c_quoted}
         BEGIN
             UPDATE __sys_rowversion_seq SET val = val + 1 WHERE id = 1;
             UPDATE {t_quoted}

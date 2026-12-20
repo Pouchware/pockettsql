@@ -223,7 +223,10 @@ fn lower_insert_source(
                 }
                 let mut vals = Vec::with_capacity(target_cols.len());
                 for (i, (expr, col)) in row.iter().zip(&target_cols).enumerate() {
-                    if matches!(expr, Expr::Default) {
+                    col.validate_insert_value(matches!(expr, Expr::Default))?;
+                    if col.sql_type == SqlType::RowVersion {
+                        vals.push(Field::Ready("zeroblob(8)".into()));
+                    } else if matches!(expr, Expr::Default) {
                         if let Some(def) = &col.default_expr {
                             if let Some(seq_ref) = def.strip_prefix("NEXT VALUE FOR ") {
                                 let mut parts = seq_ref.splitn(2, '.');
@@ -316,6 +319,7 @@ fn lower_insert_source(
             let aliases = (0..explicit_col_count).map(|i| format!("__src{i}")).collect::<Vec<_>>();
             let mut proj = Vec::with_capacity(target_cols.len());
             for ((src, tgt), name) in sub.columns.iter().zip(&target_cols).zip(&aliases) {
+                tgt.validate_insert_value(false)?;
                 if enc_cols.contains_key(&tgt.name.to_ascii_lowercase()) {
                     proj.push(name.clone());
                     continue;
@@ -605,6 +609,7 @@ pub fn bind_update(
         for (col_name, expr) in &stmt.assignments {
             let cmeta = resolve_base_col_for_alias(cte_q, col_name, &base_meta, &target_cte.columns)
                 .ok_or_else(|| SqlError::invalid_column(col_name))?;
+            cmeta.validate_update()?;
             let be = normalize_literal_for_column(expr, &cmeta.sql_type, &mut ctx, &scope)?;
             let checked_sql = checked_assignment(
                 be,
@@ -689,6 +694,7 @@ pub fn bind_update(
             for (col_name, expr) in &stmt.assignments {
                 let cmeta = resolve_base_col_for_alias(vq, col_name, &base_meta, &cv.columns)
                     .ok_or_else(|| SqlError::invalid_column(col_name))?;
+                cmeta.validate_update()?;
                 let be = normalize_literal_for_column(expr, &cmeta.sql_type, &mut ctx, &scope)?;
                 let checked_sql = checked_assignment(
                     be,
@@ -749,6 +755,7 @@ pub fn bind_update(
                 .iter()
                 .find(|c| c.name.eq_ignore_ascii_case(col_name))
                 .ok_or_else(|| SqlError::invalid_column(col_name))?;
+            cmeta.validate_update()?;
             if enc_cols.contains_key(&cmeta.name.to_ascii_lowercase()) {
                 let be = lower_expr(expr, &mut ctx, &scope)?;
                 sets.push(format!("{} = {}", sqlite_ident(&cmeta.name), be.sql));
@@ -838,6 +845,7 @@ pub fn bind_update(
             .iter()
             .find(|c| c.name.eq_ignore_ascii_case(col_name))
             .ok_or_else(|| SqlError::invalid_column(col_name))?;
+        cmeta.validate_update()?;
         let be = normalize_literal_for_column(expr, &cmeta.sql_type, &mut ctx, &scope)?;
         let checked_sql = checked_assignment(
             be,
@@ -1594,6 +1602,7 @@ fn bind_row_assignment(
     let mut values = Vec::with_capacity(width);
     let mut fields = Vec::with_capacity(width);
     for (i, (col, src)) in targets.iter().zip(source).enumerate() {
+        col.validate_insert_value(false)?;
         fields.push(sqlite_ident(&col.name));
         let expr = crate::expr::BoundExpr {
             sql: format!("?{}", i + 1),

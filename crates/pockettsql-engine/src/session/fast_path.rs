@@ -515,6 +515,8 @@ impl Session {
             || self.parseonly
             || self.numeric_roundabort
             || self.implicit_transactions
+            || self.lock_timeout_ms >= 0
+            || self.instance.lock_manager.has_holders()
             || self.trancount != 0
             || self.tx_had_ddl
             || !self.tx_staged_ops.is_empty()

@@ -94,6 +94,35 @@ struct LockState {
 }
 
 impl LockState {
+    // A table request overlaps every row. A row request overlaps only the
+    // same row and its enclosing table. Use the same test after a timeout.
+    fn blockers(&self, tx_id: u64, key: &LockKey, mode: LockMode) -> Vec<u64> {
+        let mut owners = Vec::new();
+        let mut visit = |bucket: &HashMap<u64, LockMode>| {
+            for (&owner, &held) in bucket {
+                if owner != tx_id && !LockMode::compatible(held, mode) {
+                    owners.push(owner);
+                }
+            }
+        };
+        if key.row_key.is_some() {
+            if let Some(bucket) = self.holders.get(key) {
+                visit(bucket);
+            }
+            if let Some(bucket) = self.holders.get(&LockKey::table(&key.db, key.table_oid)) {
+                visit(bucket);
+            }
+        } else {
+            for (held, bucket) in &self.holders {
+                if held.table_oid == key.table_oid && held.db == key.db {
+                    visit(bucket);
+                }
+            }
+        }
+        owners
+    }
+
+
     fn deadlock_cycle_participants(&self, requester: u64, blockers: &[u64]) -> Option<Vec<u64>> {
         // BFS from blockers to see if `requester` is reachable; reconstruct cycle participants.
         let mut parent: HashMap<u64, u64> = HashMap::new();
@@ -148,6 +177,7 @@ impl LockState {
 }
 
 pub struct LockManager {
+    occupied: AtomicBool,
     state: Mutex<LockState>,
     cv: Condvar,
 }
@@ -161,9 +191,14 @@ impl Default for LockManager {
 impl LockManager {
     pub fn new() -> Self {
         Self {
+            occupied: AtomicBool::new(false),
             state: Mutex::new(LockState::default()),
             cv: Condvar::new(),
         }
+    }
+
+    pub fn has_holders(&self) -> bool {
+        self.occupied.load(Ordering::Acquire)
     }
 
     pub fn set_session_priority(&self, session_id: u64, priority: i8) {
@@ -203,19 +238,7 @@ impl LockManager {
                     ),
                 ));
             }
-            let blockers: Vec<u64> = st
-                .holders
-                .get(&key)
-                .map(|m| {
-                    m.iter()
-                        .filter(|&(&owner, &held_mode)| {
-                            owner != tx_id && !LockMode::compatible(held_mode, mode)
-                        })
-                        .map(|(&owner, _)| owner)
-                        .collect()
-                })
-                .unwrap_or_default();
-
+            let blockers = st.blockers(tx_id, &key, mode);
             if blockers.is_empty() {
                 st.wait_for.remove(&tx_id);
                 let bucket = st.holders.entry(key).or_default();
@@ -224,6 +247,7 @@ impl LockManager {
                     .map(|&cur| LockMode::strengthen(cur, mode))
                     .unwrap_or(mode);
                 bucket.insert(tx_id, new_mode);
+                self.occupied.store(true, Ordering::Release);
                 return Ok(());
             }
 
@@ -272,15 +296,7 @@ impl LockManager {
                             ),
                         ));
                     }
-                    let still_blocked = st
-                        .holders
-                        .get(&key)
-                        .map(|m| {
-                            m.iter()
-                                .any(|(&owner, &held)| owner != tx_id && !LockMode::compatible(held, mode))
-                        })
-                        .unwrap_or(false);
-                    if still_blocked {
+                    if !st.blockers(tx_id, &key, mode).is_empty() {
                         st.wait_for.remove(&tx_id);
                         return Err(SqlError::new(
                             1222,
@@ -306,6 +322,7 @@ impl LockManager {
             }
             !bucket.is_empty()
         });
+        self.occupied.store(!st.holders.is_empty(), Ordering::Release);
         for edge_set in st.wait_for.values_mut() {
             if edge_set.remove(&tx_id) {
                 changed = true;

@@ -258,37 +258,7 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt) -> Result<(), S
                 columns,
                 references,
             } => {
-                let ref_schema = references.table.schema_name().unwrap_or("dbo");
-                let ref_table = references.table.table_name();
-                let ref_meta = find_table(conn, ref_schema, ref_table)?
-                    .ok_or_else(|| SqlError::invalid_object(&references.table.display()))?;
-                let local_cols: Vec<String> = columns.iter().map(|c| sqlite_ident(c)).collect();
-                let ref_cols: Vec<String> = if references.columns.is_empty() {
-                    ref_meta
-                        .columns
-                        .iter()
-                        .filter(|c| c.is_primary_key)
-                        .map(|c| sqlite_ident(&c.name))
-                        .collect()
-                } else {
-                    references.columns.iter().map(|c| sqlite_ident(c)).collect()
-                };
-                let mut fk_sql = String::new();
-                if let Some(fk_name) = name {
-                    fk_sql.push_str(&format!("CONSTRAINT {} ", sqlite_ident(fk_name)));
-                }
-                fk_sql.push_str(&format!(
-                    "FOREIGN KEY ({}) REFERENCES {} ({})",
-                    local_cols.join(", "),
-                    sqlite_ident(&ref_meta.physical_name),
-                    ref_cols.join(", ")
-                ));
-                if let Some(act) = references.on_delete {
-                    fk_sql.push_str(&format!(" ON DELETE {}", ref_action_sql(act)));
-                }
-                if let Some(act) = references.on_update {
-                    fk_sql.push_str(&format!(" ON UPDATE {}", ref_action_sql(act)));
-                }
+                let fk_sql = foreign_key_clause(conn, name.as_deref(), columns, references)?;
                 col_defs_sql.push(fk_sql);
             }
             TableConstraint::Check { name, expr } => {
@@ -512,7 +482,6 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt) -> Result<(), S
                 conn,
                 object_id,
                 table_name,
-                &stmt.columns,
                 col.fk_constraint_name.as_deref(),
                 std::slice::from_ref(&col.name),
                 fk,
@@ -542,7 +511,6 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt) -> Result<(), S
                     conn,
                     object_id,
                     table_name,
-                    &stmt.columns,
                     name.as_deref(),
                     columns,
                     references,
@@ -754,30 +722,68 @@ pub fn build_temp_table_ddl(
     ))
 }
 
+fn foreign_target(
+    conn: &Connection,
+    fk: &pockettsql_parser::ForeignKeyRef,
+    arity: usize,
+) -> Result<(TableMeta, Vec<String>), SqlError> {
+    let schema = fk.table.schema_name().unwrap_or("dbo");
+    let target = find_table(conn, schema, fk.table.table_name())?
+        .ok_or_else(|| SqlError::invalid_object(&fk.table.display()))?;
+    let names = if fk.columns.is_empty() {
+        let mut stmt = conn.prepare(
+            "SELECT c.name FROM __sys_indexes i JOIN __sys_index_columns k
+             ON k.object_id=i.object_id AND k.index_id=i.index_id
+             JOIN __sys_columns c ON c.object_id=k.object_id AND c.column_id=k.column_id
+             WHERE i.object_id=?1 AND i.is_primary_key=1 ORDER BY k.key_ordinal"
+        ).map_err(|e| SqlError::internal(e.to_string()))?;
+        stmt.query_map([target.object_id], |row| row.get::<_,String>(0))
+            .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+            .map_err(|e| SqlError::internal(e.to_string()))?
+    } else {
+        fk.columns.clone()
+    };
+    if names.is_empty() || names.len() != arity {
+        return Err(SqlError::new(1774, 16, 1, "Foreign key column count does not match referenced key."));
+    }
+    for name in &names {
+        if !target.columns.iter().any(|c| c.name.eq_ignore_ascii_case(name)) {
+            return Err(SqlError::invalid_column(name));
+        }
+    }
+    Ok((target, names))
+}
+
+fn foreign_key_clause(
+    conn: &Connection,
+    name: Option<&str>,
+    columns: &[String],
+    fk: &pockettsql_parser::ForeignKeyRef,
+) -> Result<String, SqlError> {
+    let (target, keys) = foreign_target(conn, fk, columns.len())?;
+    let quote = |cols: &[String]| cols.iter().map(|c| sqlite_ident(c)).collect::<Vec<_>>().join(", ");
+    let prefix = name.map(|n| format!("CONSTRAINT {} ", sqlite_ident(n))).unwrap_or_default();
+    let mut sql = format!("{prefix}FOREIGN KEY ({}) REFERENCES {} ({})",
+        quote(columns), sqlite_ident(&target.physical_name), quote(&keys));
+    if let Some(act) = fk.on_delete {
+        sql.push_str(&format!(" ON DELETE {}", ref_action_sql(act)));
+    }
+    if let Some(act) = fk.on_update {
+        sql.push_str(&format!(" ON UPDATE {}", ref_action_sql(act)));
+    }
+    Ok(sql)
+}
+
 pub(super) fn record_fk_metadata(
     conn: &Connection,
     parent_object_id: i64,
     table_name: &str,
-    parent_cols_def: &[ColumnDef],
     fk_name_opt: Option<&str>,
     parent_cols: &[String],
     fk: &pockettsql_parser::ForeignKeyRef,
 ) -> Result<(), SqlError> {
-    let ref_schema = fk.table.schema_name().unwrap_or("dbo");
     let ref_table = fk.table.table_name();
-    let Some(ref_meta) = find_table(conn, ref_schema, ref_table)? else {
-        return Ok(());
-    };
-    let ref_col_names: Vec<String> = if fk.columns.is_empty() {
-        ref_meta
-            .columns
-            .iter()
-            .filter(|c| c.is_primary_key)
-            .map(|c| c.name.clone())
-            .collect()
-    } else {
-        fk.columns.clone()
-    };
+    let (ref_meta, ref_col_names) = foreign_target(conn, fk, parent_cols.len())?;
     let fk_name = fk_name_opt.map(|s| s.to_string()).unwrap_or_else(|| {
         format!(
             "FK_{}_{}_{}",
@@ -809,21 +815,16 @@ pub(super) fn record_fk_metadata(
     let fk_id = conn.last_insert_rowid();
 
     for (idx, pcol) in parent_cols.iter().enumerate() {
-        let pcol_id = parent_cols_def
-            .iter()
-            .position(|c| c.name.eq_ignore_ascii_case(pcol))
-            .map(|i| (i + 1) as i32)
-            .unwrap_or(1);
-        let rcol_id = ref_col_names
-            .get(idx)
-            .and_then(|rn| {
-                ref_meta
-                    .columns
-                    .iter()
-                    .find(|c| c.name.eq_ignore_ascii_case(rn))
-                    .map(|c| c.column_id)
-            })
-            .unwrap_or(1);
+        let pcol_id: i32 = conn.query_row(
+            "SELECT column_id FROM __sys_columns WHERE object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
+            params![parent_object_id, pcol], |r| r.get(0)
+        ).map_err(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => SqlError::invalid_column(pcol),
+            _ => SqlError::internal(e.to_string()),
+        })?;
+        let rcol = &ref_col_names[idx];
+        let rcol_id = ref_meta.columns.iter().find(|c| c.name.eq_ignore_ascii_case(rcol))
+            .ok_or_else(|| SqlError::invalid_column(rcol))?.column_id;
         conn.execute(
             r#"
             INSERT INTO __sys_fk_columns (
@@ -960,26 +961,12 @@ pub(super) fn build_column_sql_with_scope_named(
         parts.push("DEFAULT X'0000000000000000'".into());
     }
     if let Some(fk) = &col.references {
-        let ref_schema = fk.table.schema_name().unwrap_or("dbo");
-        let ref_table = fk.table.table_name();
-        let ref_meta = find_table(conn, ref_schema, ref_table)?
-            .ok_or_else(|| SqlError::invalid_object(&fk.table.display()))?;
-        let ref_col = fk
-            .columns
-            .first()
-            .cloned()
-            .or_else(|| {
-                ref_meta
-                    .columns
-                    .iter()
-                    .find(|c| c.is_primary_key)
-                    .map(|c| c.name.clone())
-            })
-            .unwrap_or_else(|| "Id".into());
+        let (ref_meta, names) = foreign_target(conn, fk, 1)?;
+        let ref_col = &names[0];
         let mut fk_sql = format!(
             "REFERENCES {} ({})",
             sqlite_ident(&ref_meta.physical_name),
-            sqlite_ident(&ref_col)
+            sqlite_ident(ref_col)
         );
         if let Some(act) = fk.on_delete {
             fk_sql.push_str(&format!(" ON DELETE {}", ref_action_sql(act)));

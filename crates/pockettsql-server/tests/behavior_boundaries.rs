@@ -531,3 +531,28 @@ fn index_and_constraint_names_are_not_interchangeable() {
         ALTER TABLE Kinds DROP CONSTRAINT uq_a; INSERT Kinds VALUES (2,2,4);").unwrap();
     assert_eq!(s.execute_batch("INSERT Kinds VALUES(3,5,3)").unwrap_err().number, 2601);
 }
+
+#[test]
+fn foreign_keys_bind_real_column_ids_and_primary_key_order() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE ParentKey (a INT, b INT, PRIMARY KEY(b,a));
+        INSERT ParentKey VALUES (11,22);
+        CREATE TABLE ChildKey (id INT, gone INT, [left,key] INT, y INT);
+        ALTER TABLE ChildKey DROP COLUMN gone;
+        INSERT ChildKey VALUES(1,22,11);
+        ALTER TABLE ChildKey ADD CONSTRAINT fk_pair FOREIGN KEY([left,key],y) REFERENCES ParentKey;").unwrap();
+    let out = s.execute_batch("SELECT parent_column_id,referenced_column_id FROM sys.foreign_key_columns
+        WHERE parent_object_id=OBJECT_ID('dbo.ChildKey') ORDER BY constraint_column_id").unwrap();
+    assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(rs) if rs.rows == [
+        vec![SqlValue::Int(3), SqlValue::Int(2)],vec![SqlValue::Int(4), SqlValue::Int(1)]
+    ])), "{out:?}");
+    for sql in [
+        "ALTER TABLE ChildKey ADD FOREIGN KEY (bad) REFERENCES ParentKey(a)",
+        "ALTER TABLE ChildKey ADD FOREIGN KEY (id) REFERENCES ParentKey(bad)",
+        "ALTER TABLE ChildKey ADD FOREIGN KEY (id) REFERENCES ParentKey",
+        "ALTER TABLE ChildKey ADD FOREIGN KEY (id) REFERENCES Absent(id)",
+    ] {
+        s.execute_batch(sql).expect_err(sql);
+    }
+}

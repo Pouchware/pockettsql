@@ -10,7 +10,7 @@ use pockettsql_engine::{CompiledRowSink, Engine, FastCellRef, FastRpcVal};
 use pockettsql_server::{ServerOptions, ServerStorage, start_server_with_shutdown};
 use pockettsql_tds::login7::decode_utf16le_into;
 use pockettsql_tds::rpc::{RpcFastScratch, try_parse_sp_executesql_fast};
-use pockettsql_tds::tokens::{encode_colmetadata_ext, encode_done, encode_fast_cell_with_max_body};
+use pockettsql_tds::tokens::{encode_colmetadata_ext, encode_done, encode_fast_column_with_max_body};
 use pockettsql_tds::{TdsClient, TdsClientConfig, TdsEncryptMode, TlsPolicy};
 use pockettsql_types::{ColumnMeta, SqlValue};
 
@@ -141,7 +141,7 @@ impl CompiledRowSink for TestTdsSink<'_> {
 
     #[inline]
     fn on_cell(&mut self, col: &ColumnMeta, cell: FastCellRef<'_>) {
-        encode_fast_cell_with_max_body(self.buf, &col.sql_type, cell, self.max_body).unwrap();
+        encode_fast_column_with_max_body(self.buf, col, cell, self.max_body).unwrap();
         if self.rows > 64 || self.buf.len() > 65_536 {
             self.aborted = true;
         }

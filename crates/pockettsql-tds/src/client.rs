@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use pockettsql_types::{ColumnMeta, ResultSet, SqlDecimal, SqlError, SqlType, SqlValue};
+use pockettsql_types::{ColumnMeta, ResultSet, SqlError, SqlType, SqlValue};
 use tokio::net::TcpStream;
 
 use crate::login7::decode_utf16le;
@@ -630,24 +630,9 @@ fn read_colmetadata(buf: &[u8], pos: &mut usize) -> Result<Vec<WireCol>, SqlErro
             0x3E => (SqlType::Float, WireColKind::Fixed(8)),
             0x7A => (SqlType::SmallMoney, WireColKind::Fixed(4)), // SMALLMONEY
             0x7F => (SqlType::BigInt, WireColKind::Fixed(8)),
-            0x68 => {
-                let _ = read_u8(buf, pos)?;
-                (SqlType::Bit, WireColKind::Var1Byte)
-            }
-            0x26 => {
-                let mlen = read_u8(buf, pos)?;
-                let ty = match mlen {
-                    1 => SqlType::TinyInt,
-                    2 => SqlType::SmallInt,
-                    4 => SqlType::Int,
-                    _ => SqlType::BigInt,
-                };
-                (ty, WireColKind::Var1Byte)
-            }
-            0x6D => {
-                let mlen = read_u8(buf, pos)?;
-                let ty = if mlen == 4 { SqlType::Real } else { SqlType::Float };
-                (ty, WireColKind::Var1Byte)
+            0x26 | 0x68 | 0x6D | 0x24 => {
+                let width = read_u8(buf, pos)?;
+                (crate::rpc::scalar_type(type_id, width)?, WireColKind::Var1Byte)
             }
             0x6E => {
                 let mlen = read_u8(buf, pos)?;
@@ -661,11 +646,8 @@ fn read_colmetadata(buf: &[u8], pos: &mut usize) -> Result<Vec<WireCol>, SqlErro
                 let _mlen = read_u8(buf, pos)?;
                 let precision = read_u8(buf, pos)?;
                 let scale = read_u8(buf, pos)?;
+                crate::rpc::check_decimal_info(precision, scale, _mlen.into())?;
                 (SqlType::Decimal { precision, scale }, WireColKind::Var1Byte)
-            }
-            0x24 => {
-                let _ = read_u8(buf, pos)?;
-                (SqlType::UniqueIdentifier, WireColKind::Var1Byte)
             }
             0x28 => (SqlType::Date, WireColKind::Var1Byte),
             0x29 => {
@@ -861,63 +843,8 @@ fn decode_typed_bytes(
     }
 
     match ty {
-        SqlType::Bit => Ok(SqlValue::Bit(bytes.first().copied().unwrap_or(0) != 0)),
-        SqlType::TinyInt => Ok(SqlValue::TinyInt(bytes.first().copied().unwrap_or(0))),
-        SqlType::SmallInt => {
-            let v = if bytes.len() >= 2 {
-                i16::from_le_bytes([bytes[0], bytes[1]])
-            } else {
-                bytes.first().copied().unwrap_or(0) as i16
-            };
-            Ok(SqlValue::SmallInt(v))
-        }
-        SqlType::Int => {
-            let v = match bytes.len() {
-                1 => bytes[0] as i8 as i32,
-                2 => i16::from_le_bytes([bytes[0], bytes[1]]) as i32,
-                _ => i32::from_le_bytes(bytes[..4].try_into().unwrap_or([0; 4])),
-            };
-            Ok(SqlValue::Int(v))
-        }
-        SqlType::BigInt => {
-            let v = match bytes.len() {
-                1 => bytes[0] as i8 as i64,
-                2 => i16::from_le_bytes([bytes[0], bytes[1]]) as i64,
-                4 => i32::from_le_bytes(bytes[..4].try_into().unwrap_or([0; 4])) as i64,
-                _ => i64::from_le_bytes(bytes[..8].try_into().unwrap_or([0; 8])),
-            };
-            Ok(SqlValue::BigInt(v))
-        }
-        SqlType::Real => {
-            let v = f32::from_le_bytes(bytes[..4].try_into().unwrap_or([0; 4]));
-            Ok(SqlValue::Real(v))
-        }
-        SqlType::Float => {
-            let v = if bytes.len() == 4 {
-                f32::from_le_bytes(bytes[..4].try_into().unwrap_or([0; 4])) as f64
-            } else {
-                f64::from_le_bytes(bytes[..8].try_into().unwrap_or([0; 8]))
-            };
-            Ok(SqlValue::Float(v))
-        }
-        SqlType::Decimal { scale: dscale, .. } => {
-            let sign = bytes.first().copied().unwrap_or(1);
-            let mut mag = [0u8; 16];
-            let copy_len = bytes.len().saturating_sub(1).min(16);
-            mag[..copy_len].copy_from_slice(&bytes[1..1 + copy_len]);
-            let mut v = i128::from_le_bytes(mag);
-            if sign == 0 {
-                v = -v;
-            }
-            Ok(SqlValue::Decimal(SqlDecimal::new(v, *dscale)?))
-        }
-        SqlType::UniqueIdentifier => {
-            let mut arr = [0u8; 16];
-            if bytes.len() >= 16 {
-                arr.copy_from_slice(&bytes[..16]);
-            }
-            Ok(SqlValue::Guid(uuid::Uuid::from_bytes_le(arr).into_bytes()))
-        }
+        SqlType::Bit | SqlType::TinyInt | SqlType::SmallInt | SqlType::Int | SqlType::BigInt
+        | SqlType::Real | SqlType::Float | SqlType::Decimal { .. } | SqlType::UniqueIdentifier => crate::rpc::decode_exact(ty, bytes),
         SqlType::NVarChar(_) | SqlType::NChar(_) | SqlType::Xml => Ok(SqlValue::String(decode_utf16le(bytes))),
         SqlType::VarChar(_) | SqlType::Char(_) => {
             if matches!(type_id, 0xE7 | 0xEF | 0x63) {

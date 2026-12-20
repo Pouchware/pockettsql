@@ -17,7 +17,7 @@
   <ItemGroup>
     <None Include="README.md" Pack="true" PackagePath="/" />
     <None Include="../../LICENSE-*" Pack="true" PackagePath="/" />
-    <Content Include="$(NativeRoot)/**/pockettsql-server*" Condition="'$(NativeRoot)' != ''">
+    <Content Pack="false" Include="$(NativeRoot)/**/pockettsql-server*" Condition="'$(NativeRoot)' != ''">
       <Link>native/%(RecursiveDir)%(Filename)%(Extension)</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>

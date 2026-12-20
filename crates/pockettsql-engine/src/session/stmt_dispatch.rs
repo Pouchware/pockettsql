@@ -128,7 +128,13 @@ impl Session {
         stmt: &Stmt,
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<FlowSignal, SqlError> {
+        let into = match stmt {
+            Stmt::Select(s) => s.body.into_target(),
+            _ => None,
+        };
         let is_local_temp = match stmt {
+            Stmt::Select(_) => into.is_some_and(|name| name.parts.len() == 1
+                && name.table_name().starts_with('#') && !name.table_name().starts_with("##")),
             Stmt::CreateTable(ct) => {
                 ct.name.parts.len() == 1
                     && ct.name.table_name().starts_with('#')
@@ -177,7 +183,7 @@ impl Session {
                     | Stmt::CreateSequence { .. }
                     | Stmt::AlterSequence { .. }
                     | Stmt::DropSequence { .. }
-            ) || matches!(stmt, Stmt::Select(s) if matches!(&s.body, SetExpr::Query(q) if q.into.is_some()));
+            ) || into.is_some();
             if writes_log {
                 return Err(SqlError::new(
                     3930,
@@ -187,9 +193,9 @@ impl Session {
                 ));
             }
         }
-        if is_object_ddl_stmt(stmt) && !is_local_temp && !self.is_current_principal_sysadmin() {
+        if (into.is_some() || is_object_ddl_stmt(stmt)) && !is_local_temp && !self.is_current_principal_sysadmin() {
             let req_perm = match stmt {
-                Stmt::CreateTable(_) => Some("CREATE TABLE"),
+                Stmt::CreateTable(_) | Stmt::Select(_) => Some("CREATE TABLE"),
                 Stmt::CreateView(_) => Some("CREATE VIEW"),
                 Stmt::CreateProcedure(_) => Some("CREATE PROCEDURE"),
                 Stmt::CreateFunction(_) => Some("CREATE FUNCTION"),
@@ -996,14 +1002,22 @@ impl Session {
         self.check_select_permissions(sel)?;
         self.check_select_disabled_clustered_indexes(sel)?;
         self.maybe_sync_dynamic_sys_views(sel)?;
-        if let SetExpr::Query(q) = &sel.body
-            && let Some(dest) = &q.into
-        {
-            self.exec_select_into(sel, dest, outputs)?;
-            return Ok(FlowSignal::None);
-        }
         let (sel_rewritten, mstvf_temps) = self.materialize_mstvfs_in_select(sel)?;
         let eff_sel = sel_rewritten.as_ref().unwrap_or(sel);
+        if let Some(dest) = sel.body.into_target() {
+            let result = self.acquire_select_logical_locks(eff_sel).and_then(|()| {
+                if self.trancount > 0 && !self.tx_sqlite_active {
+                    self.materialize_tx_to_sqlite()?;
+                }
+                self.exec_select_into(eff_sel, dest, outputs)
+            });
+            self.drop_mstvf_temps(&mstvf_temps);
+            result?;
+            if self.trancount > 0 {
+                self.tx_has_writes = true;
+            }
+            return Ok(FlowSignal::None);
+        }
         self.acquire_select_logical_locks(eff_sel)?;
 
         let planner_cfg = pockettsql_planner::PlannerConfig {

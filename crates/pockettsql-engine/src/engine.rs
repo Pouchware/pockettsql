@@ -809,6 +809,9 @@ pub(crate) fn batches_contain_write(batches: &[Batch]) -> bool {
 }
 
 pub(crate) fn stmt_is_ddl_like(stmt: &Stmt) -> bool {
+    if let Stmt::Select(s) = stmt {
+        return s.body.into_target().is_some();
+    }
     matches!(
         stmt,
         Stmt::CreateDatabase { .. }

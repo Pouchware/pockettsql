@@ -446,6 +446,9 @@ impl<'a> Parser<'a> {
             };
             let all = self.eat_kw("ALL");
             let right = self.parse_set_factor()?;
+            if right.into_target().is_some() {
+                return Err(self.syntax_err("INTO is only allowed in the first SELECT of a compound query."));
+            }
             left = SetExpr::SetOp {
                 op,
                 all,

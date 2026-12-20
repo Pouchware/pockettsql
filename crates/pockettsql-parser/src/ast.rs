@@ -756,6 +756,20 @@ pub enum SetExpr {
     Parenthesized(Box<SelectStmt>),
 }
 
+impl SetExpr {
+    /// INTO belongs to the entire compound query and is declared by its first SELECT.
+    pub fn into_target(&self) -> Option<&ObjectName> {
+        let mut current = self;
+        loop {
+            current = match current {
+                Self::Query(q) => return q.into.as_ref(),
+                Self::SetOp { left, .. } => left,
+                Self::Parenthesized(s) => &s.body,
+            };
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SetOp {
     Union,

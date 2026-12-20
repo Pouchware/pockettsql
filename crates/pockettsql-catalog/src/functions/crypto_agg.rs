@@ -838,19 +838,6 @@ pub(super) fn register_batch3_udfs(conn: &Connection) -> rusqlite::Result<()> {
     conn.create_scalar_function("tsql_bit_count", 1, det, |ctx| {
         Ok(value_as_i64(ctx.get_raw(0)).map(|v| Value::Integer(v.count_ones() as i64)).unwrap_or(Value::Null))
     })?;
-    conn.create_scalar_function("tsql_pad_char", 2, det, |ctx| {
-        let raw = ctx.get_raw(0);
-        if matches!(raw, ValueRef::Null) {
-            return Ok(Value::Null);
-        }
-        let target_len = value_as_i64(ctx.get_raw(1)).unwrap_or(0).max(0) as usize;
-        let mut s = value_ref_to_string(raw);
-        let cur = s.chars().count();
-        if cur < target_len {
-            s.extend(std::iter::repeat_n(' ', target_len - cur));
-        }
-        Ok(Value::Text(s))
-    })?;
     conn.create_scalar_function("tsql_top_limit", 1, det, |ctx| {
         match ctx.get_raw(0) {
             ValueRef::Null => Err(tsql_udf_err(

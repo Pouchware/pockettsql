@@ -1452,12 +1452,10 @@ fn checked_assignment(
     let stbl_idx = ctx.push_param(SqlValue::String(format!("{schema_name}.{table_name}")));
     let col_idx = ctx.push_param(SqlValue::String(col_name.to_string()));
     let compat = ctx.vars.compat_level();
-    let checked = format!("tsql_check_str_len({expr_sql}, {limit}, tsql_db_name(), ?{stbl_idx}, ?{col_idx}, {compat})");
-    if let Some(pad_len) = fixed_char_len {
-        format!("tsql_pad_char({checked}, {pad_len})")
-    } else {
-        checked
-    }
+    let unicode = matches!(col_type, SqlType::NChar(_) | SqlType::NVarChar(_));
+    let fixed = fixed_char_len.is_some();
+    format!("tsql_check_str_len({expr_sql}, {limit}, tsql_db_name(), ?{stbl_idx}, ?{col_idx}, {compat}, {unicode}, {fixed})")
+
 }
 
 pub(super) fn set_expr_references_name(se: &SetExpr, target: &str) -> bool {

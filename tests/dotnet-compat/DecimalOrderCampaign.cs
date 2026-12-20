@@ -8,6 +8,49 @@ namespace DotnetCompat;
 
 public sealed partial class TypedOracleTests
 {
+    [Fact]
+    public async Task DecimalRpcBoundaries()
+    {
+        await using var local = new SqlConnection(fx.ConnectionString(encrypt:false, pooling:false));
+        await local.OpenAsync();
+        await Check(local);
+        if (ReferenceConnection() is not string cs) return;
+        await using var reference = new SqlConnection(cs);
+        await reference.OpenAsync();
+        await VerifyReference(reference);
+        await Check(reference);
+
+        static async Task Check(SqlConnection connection)
+        {
+            foreach (byte precision in new byte[] { 9, 10, 19, 20, 28, 29, 38 })
+            foreach (byte scale in new byte[] { 0, 4, precision })
+            {
+                await using var cmd = new SqlCommand("SELECT @v AS amount, 42 AS sentinel", connection);
+                var param = cmd.Parameters.Add("@v", System.Data.SqlDbType.Decimal);
+                param.Precision = precision;
+                param.Scale = scale;
+                var digits = new string('9', precision);
+                var literal = scale == 0 ? digits : digits.Insert(precision - scale, ".");
+                if (scale == precision) literal = "0" + literal;
+                foreach (string sign in new[] { "", "-" })
+                {
+                    var expected = System.Data.SqlTypes.SqlDecimal.Parse(sign + literal);
+                    param.Value = expected;
+                    await using var reader = await cmd.ExecuteReaderAsync();
+                    Assert.True(await reader.ReadAsync());
+                    var column = reader.GetColumnSchema()[0];
+                    Assert.Equal((int)precision, column.NumericPrecision);
+                    Assert.Equal((int)scale, column.NumericScale);
+                    var actual = reader.GetSqlDecimal(0);
+                    Assert.Equal(expected.Data, actual.Data);
+                    Assert.Equal(expected.Scale, actual.Scale);
+                    Assert.Equal(expected.IsPositive, actual.IsPositive);
+                    Assert.Equal(42, reader.GetInt32(1));
+                }
+            }
+        }
+    }
+
     private static string DecimalQuery(decimal[] values, int precision, int scale, int shape)
     {
         var tuples = values.Select((v, i) => $"({i},'{v.ToString(CultureInfo.InvariantCulture)}')");

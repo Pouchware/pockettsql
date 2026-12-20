@@ -15,7 +15,7 @@ import (
 	_ "github.com/microsoft/go-mssqldb"
 )
 
-func getFreePort(t *testing.T) int {
+func getFreePort(t testing.TB) int {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -26,7 +26,7 @@ func getFreePort(t *testing.T) int {
 	return port
 }
 
-func startTestServer(t *testing.T) (*sql.DB, func()) {
+func startTestServer(t testing.TB) (*sql.DB, func()) {
 	t.Helper()
 	repoRoot, err := filepath.Abs("../..")
 	if err != nil {
@@ -47,6 +47,7 @@ func startTestServer(t *testing.T) (*sql.DB, func()) {
 	port := getFreePort(t)
 	cmd := exec.Command(binPath, "--host", "127.0.0.1", "--port", fmt.Sprintf("%d", port), "--memory")
 	cmd.Dir = repoRoot
+	cmd.Env = append(os.Environ(), "MSSQL_SA_PASSWORD=TestPass123!")
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start pockettsql-server: %v", err)
 	}

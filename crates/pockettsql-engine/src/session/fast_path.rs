@@ -409,6 +409,8 @@ impl Session {
         }
 
         let plan = &self.local_plan_l1[l1_idx].plan;
+        unsafe { pockettsql_catalog::writer::validate_bind_count(raw_stmt, plan.slots.len()) }
+            .map_err(|e| self.map_sqlite_err(e))?;
         let mut guard = FastStmtGuard(raw_stmt, false);
 
         for (slot_idx, slot) in plan.slots.iter().enumerate() {
@@ -435,8 +437,9 @@ impl Session {
             };
             if rc != rusqlite::ffi::SQLITE_OK {
                 guard.1 = true;
+                let error = raw_sqlite_error(&self.conn, rc);
                 drop(guard);
-                return Err(self.map_sqlite_err(raw_sqlite_error(&self.conn, rc)));
+                return Err(self.map_sqlite_err(error));
             }
         }
 
@@ -471,8 +474,9 @@ impl Session {
             } else if rc == rusqlite::ffi::SQLITE_DONE {
                 break;
             } else {
+                let error = raw_sqlite_error(&self.conn, rc);
                 drop(guard);
-                return Err(self.map_sqlite_err(raw_sqlite_error(&self.conn, rc)));
+                return Err(self.map_sqlite_err(error));
             }
         }
         drop(guard);
@@ -1055,6 +1059,8 @@ impl Session {
         };
 
         let plan = &self.local_write_l1[l1_idx].plan;
+        unsafe { pockettsql_catalog::writer::validate_bind_count(raw_stmt, plan.slots.len()) }
+            .map_err(|e| self.map_sqlite_err(e))?;
         let mut guard = FastStmtGuard(raw_stmt, false);
         for (slot_idx, slot) in plan.slots.iter().enumerate() {
             let bind_idx = (slot_idx + 1) as std::ffi::c_int;
@@ -1083,15 +1089,17 @@ impl Session {
             };
             if rc != rusqlite::ffi::SQLITE_OK {
                 guard.1 = true;
+                let error = raw_sqlite_error(&self.conn, rc);
                 drop(guard);
-                return Err(self.map_sqlite_err(raw_sqlite_error(&self.conn, rc)));
+                return Err(self.map_sqlite_err(error));
             }
         }
 
-        let rc = unsafe { rusqlite::ffi::sqlite3_step(raw_stmt) };
-        if rc != rusqlite::ffi::SQLITE_DONE && rc != rusqlite::ffi::SQLITE_ROW {
+        let rc = unsafe { pockettsql_catalog::writer::finish_write(raw_stmt) };
+        if rc != rusqlite::ffi::SQLITE_DONE {
+            let error = raw_sqlite_error(&self.conn, rc);
             drop(guard);
-            return Err(self.map_sqlite_err(raw_sqlite_error(&self.conn, rc)));
+            return Err(self.map_sqlite_err(error));
         }
         let affected = unsafe { rusqlite::ffi::sqlite3_changes64(self.conn.handle()) }.max(0) as u64;
         let track_identity = plan.track_identity;
@@ -1348,7 +1356,7 @@ pub(super) fn bind_raw_text(
     transient: bool,
 ) -> std::ffi::c_int {
     let bytes = s.as_bytes();
-    let len = i32::try_from(bytes.len()).unwrap_or(i32::MAX);
+    let len = bytes.len() as u64;
     unsafe {
         if len == 0 {
             rusqlite::ffi::sqlite3_bind_text(
@@ -1359,7 +1367,7 @@ pub(super) fn bind_raw_text(
                 rusqlite::ffi::SQLITE_STATIC(),
             )
         } else {
-            rusqlite::ffi::sqlite3_bind_text(
+            rusqlite::ffi::sqlite3_bind_text64(
                 stmt,
                 bind_idx,
                 bytes.as_ptr().cast::<std::ffi::c_char>(),
@@ -1369,6 +1377,7 @@ pub(super) fn bind_raw_text(
                 } else {
                     rusqlite::ffi::SQLITE_STATIC()
                 },
+                rusqlite::ffi::SQLITE_UTF8 as u8,
             )
         }
     }
@@ -1381,12 +1390,12 @@ pub(super) fn bind_raw_blob(
     b: &[u8],
     transient: bool,
 ) -> std::ffi::c_int {
-    let len = i32::try_from(b.len()).unwrap_or(i32::MAX);
+    let len = b.len() as u64;
     unsafe {
         if len == 0 {
             rusqlite::ffi::sqlite3_bind_zeroblob(stmt, bind_idx, 0)
         } else {
-            rusqlite::ffi::sqlite3_bind_blob(
+            rusqlite::ffi::sqlite3_bind_blob64(
                 stmt,
                 bind_idx,
                 b.as_ptr().cast::<std::ffi::c_void>(),

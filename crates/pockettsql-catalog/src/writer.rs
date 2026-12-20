@@ -584,6 +584,35 @@ fn writer_raw_err(conn: &Connection, rc: std::ffi::c_int) -> rusqlite::Error {
     rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rc), msg)
 }
 
+/// # Safety
+/// The caller must hold exclusive use of a live prepared statement.
+#[inline]
+pub unsafe fn validate_bind_count(raw_stmt: *mut rusqlite::ffi::sqlite3_stmt, count: usize) -> rusqlite::Result<()> {
+    use rusqlite::ffi;
+    // Reset retains numeric bindings. Validate arity before touching a
+    // cached statement so no request can inherit another request's values.
+    let expected = unsafe { ffi::sqlite3_bind_parameter_count(raw_stmt) } as usize;
+    if count != expected {
+        return Err(rusqlite::Error::InvalidParameterCount(count, expected));
+    }
+    Ok(())
+}
+
+/// Execute a write whose result rows are not exposed to the client.
+///
+/// # Safety
+/// The caller must own a live, fully bound statement until reset.
+#[inline]
+pub unsafe fn finish_write(raw_stmt: *mut rusqlite::ffi::sqlite3_stmt) -> i32 {
+    use rusqlite::ffi;
+    // A RETURNING row precedes final status, including commit errors.
+    let mut step_rc = unsafe { ffi::sqlite3_step(raw_stmt) };
+    while step_rc == ffi::SQLITE_ROW {
+        step_rc = unsafe { ffi::sqlite3_step(raw_stmt) };
+    }
+    step_rc
+}
+
 #[inline]
 fn exec_raw_write_stmt(
     conn: &Connection,
@@ -593,12 +622,7 @@ fn exec_raw_write_stmt(
 ) -> WriteResult {
     use rusqlite::ffi;
     let raw_stmt = cache.get_or_prepare(conn, sql)?;
-    // Reset retains numeric bindings. Validate arity before touching a
-    // cached statement so no request can inherit another request's values.
-    let expected = unsafe { ffi::sqlite3_bind_parameter_count(raw_stmt) } as usize;
-    if params.len() != expected {
-        return Err(rusqlite::Error::InvalidParameterCount(params.len(), expected));
-    }
+    unsafe { validate_bind_count(raw_stmt, params.len())? };
     let mut needs_clear = false;
     for (idx, val) in params.iter().enumerate() {
         let bind_idx = (idx + 1) as std::ffi::c_int;
@@ -641,11 +665,7 @@ fn exec_raw_write_stmt(
             return Err(error);
         }
     }
-    // A RETURNING row precedes final status, including commit errors.
-    let mut step_rc = unsafe { ffi::sqlite3_step(raw_stmt) };
-    while step_rc == ffi::SQLITE_ROW {
-        step_rc = unsafe { ffi::sqlite3_step(raw_stmt) };
-    }
+    let step_rc = unsafe { finish_write(raw_stmt) };
     let res = if step_rc == ffi::SQLITE_DONE {
         let affected = unsafe { ffi::sqlite3_changes64(conn.handle()) }.max(0) as usize;
         let lid = conn.last_insert_rowid();

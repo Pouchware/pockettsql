@@ -1223,3 +1223,36 @@ async fn write_qps_and_tls_64conn_benchmark() {
     let _ = shutdown_tx.send(true);
     let _ = srv_handle.await;
 }
+
+#[tokio::test]
+async fn bounded_rpc_values_borrow_caller_storage_after_warmup() {
+    let _serial_guard = PERF_TEST_MUTEX.lock().await;
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    let mut sink = NullBenchSink { rows: 0, checksum: 0 };
+    let unicode = "😀".repeat(50);
+    let ascii = "x".repeat(100);
+    let bytes = [0x41; 100];
+    let args = [
+        ("@n", FastRpcVal::Str(&unicode)),
+        ("@v", FastRpcVal::Str(&ascii)),
+        ("@b", FastRpcVal::Bin(&bytes)),
+    ];
+    let mut query = || {
+        s.execute_compiled_select_streaming(
+            "SELECT @n, @v, @b",
+            "@n NVARCHAR(100), @v VARCHAR(100), @b VARBINARY(100)",
+            &args, false, &mut sink,
+        ).unwrap()
+    };
+    for _ in 0..16 {
+        assert_eq!(query(), Some(1));
+    }
+    let guard = AllocMeasureGuard::start();
+    for _ in 0..1000 {
+        assert_eq!(query(), Some(1));
+    }
+    let (allocations, bytes) = guard.finish();
+    assert_eq!(sink.checksum, 1016 * 300);
+    assert_eq!(allocations, 0, "bounded RPC allocated {bytes} Rust heap bytes");
+}

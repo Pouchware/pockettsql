@@ -38,6 +38,40 @@ pub enum SqlType {
 }
 
 impl SqlType {
+    /// Prefix usable without transcoding, padding or splitting a scalar.
+    /// For VARCHAR, UTF-8 byte length is a conservative fit check. Defer
+    /// uncertain code-page conversions to the regular assignment path.
+    pub fn variable_text_prefix<'a>(&self, value: &'a str) -> Option<&'a str> {
+        match self {
+            Self::VarChar(None) | Self::NVarChar(None) => Some(value),
+            Self::VarChar(Some(n)) if value.len() <= usize::from(*n) => Some(value),
+            Self::VarChar(Some(n)) if value.is_ascii() => Some(&value[..usize::from(*n)]),
+            Self::NVarChar(Some(n)) => {
+                let mut left = usize::from(*n);
+                // UTF-8 byte count always bounds UTF-16 code unit count.
+                if value.len() <= left {
+                    return Some(value);
+                }
+                for (offset, ch) in value.char_indices() {
+                    let Some(next) = left.checked_sub(ch.len_utf16()) else {
+                        return Some(&value[..offset]);
+                    };
+                    left = next;
+                }
+                Some(value)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn variable_binary_prefix<'a>(&self, bytes: &'a [u8]) -> Option<&'a [u8]> {
+        match self {
+            Self::VarBinary(None) => Some(bytes),
+            Self::VarBinary(Some(n)) => Some(&bytes[..bytes.len().min(usize::from(*n))]),
+            _ => None,
+        }
+    }
+
     pub fn is_numeric(&self) -> bool {
         matches!(
             self,

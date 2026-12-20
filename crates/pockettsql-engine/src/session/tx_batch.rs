@@ -1269,12 +1269,34 @@ impl Session {
         outputs: &mut Vec<ExecOutput>,
         execute: impl FnOnce(&mut Self, &mut Vec<ExecOutput>) -> Result<(), SqlError>,
     ) -> Result<(), SqlError> {
-        let needs_scope = multi_step || match self.current_dml_target_oid {
+        let has_triggers = match self.current_dml_target_oid {
             Some(oid) if oid > 0 => !self.triggers_for_table_cached(oid)?.is_empty(),
             _ => false,
         };
-        if !needs_scope {
+        if !multi_step && !has_triggers {
             return execute(self, outputs);
+        }
+        // A trigger can itself issue BEGIN and COMMIT. Make the outer
+        // transaction visible to session state before entering its body.
+        if has_triggers && self.trancount == 0 && self.conn.is_autocommit() {
+            let start = outputs.len();
+            self.begin_tx()?;
+            let result = self.materialize_tx_to_sqlite()
+                .and_then(|()| execute(self, outputs))
+                .and_then(|()| {
+                    if self.trancount != 1 {
+                        return Err(SqlError::new(3609, 16, 1, "The transaction ended in the trigger. The batch has been aborted."));
+                    }
+                    self.tx_has_writes = true;
+                    self.commit_tx()
+                });
+            if result.is_err() {
+                outputs.truncate(start);
+                if self.trancount > 0 {
+                    self.rollback_tx(None)?;
+                }
+            }
+            return result;
         }
         if self.trancount > 0 && !self.tx_sqlite_active {
             self.materialize_tx_to_sqlite()?;

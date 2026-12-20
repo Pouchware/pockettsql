@@ -102,3 +102,44 @@ fn another_writer_observes_the_identity_gap_but_not_rolled_back_data() {
         |o| matches!(o, ExecOutput::ResultSet(rs) if rs.rows == vec![vec![SqlValue::Int(1)]])
     ));
 }
+
+#[test]
+fn disconnect_discards_rows_but_keeps_identity() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut reader = engine.open_session("master", "sa").unwrap();
+    reader
+        .execute_batch("CREATE TABLE Lost(id INT IDENTITY PRIMARY KEY, v INT)")
+        .unwrap();
+    {
+        let mut writer = engine.open_session("master", "sa").unwrap();
+        writer
+            .execute_batch("BEGIN TRAN; INSERT Lost(v) VALUES (1),(2)")
+            .unwrap();
+    }
+    let rows = reader
+        .execute_batch("INSERT Lost(v) VALUES (3); SELECT id FROM Lost")
+        .unwrap();
+    assert!(
+        rows.iter().any(
+            |r| matches!(r, ExecOutput::ResultSet(rs) if rs.rows == vec![vec![SqlValue::Int(3)]])
+        ),
+        "{rows:?}"
+    );
+}
+
+#[test]
+fn duplicate_key_consumes_generated_identity() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE Retry(id INT IDENTITY PRIMARY KEY, v INT UNIQUE)")
+        .unwrap();
+    let insert = "INSERT Retry(v) VALUES (1)";
+    s.execute_batch(insert).unwrap();
+    assert_eq!(s.execute_batch(insert).unwrap_err().number, 2627);
+    s.execute_batch("BEGIN TRAN").unwrap();
+    assert_eq!(s.execute_batch(insert).unwrap_err().number, 2627);
+    let rows = s
+        .execute_batch("ROLLBACK; INSERT Retry(v) VALUES (2); SELECT id FROM Retry ORDER BY id")
+        .unwrap();
+    assert!(rows.iter().any(|r| matches!(r, ExecOutput::ResultSet(rs) if rs.rows == vec![vec![SqlValue::Int(1)], vec![SqlValue::Int(4)]])), "{rows:?}");
+}

@@ -2023,7 +2023,12 @@ impl Drop for Session {
                 self.detach_shard_conn_if_clean();
             } else {
                 self.release_read_snapshot();
-                if self.trancount > 0 || self.tx_sqlite_active || !self.conn.is_autocommit() {
+                // Disconnect is an implicit rollback. Preserve allocated identities
+                // and release transaction locks in the same order as ROLLBACK.
+                if self.trancount > 0 {
+                    let _ = self.rollback_tx(None);
+                }
+                if self.tx_sqlite_active || !self.conn.is_autocommit() {
                     let _ = self.conn.execute_batch("ROLLBACK");
                     self.tx_sqlite_active = false;
                 }

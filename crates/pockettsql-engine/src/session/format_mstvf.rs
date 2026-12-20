@@ -897,14 +897,6 @@ pub(super) fn format_resultset_as_json(
     fj: &ForJsonSpec,
     json_flags: &[bool],
 ) -> Result<String, SqlError> {
-    if !fj.auto_mode && rs.columns.iter().any(|c| c.name.is_empty()) {
-        return Err(SqlError::new(
-            13600,
-            16,
-            1,
-            "Column expressions and data sources without names or aliases cannot be formatted as JSON text using FOR JSON clause. Add alias to the unnamed column or table.",
-        ));
-    }
     let mut row_strs = Vec::with_capacity(rs.rows.len());
     for row in &rs.rows {
         use pockettsql_catalog::functions::for_json::{Cell, Row};

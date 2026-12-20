@@ -1680,7 +1680,7 @@ fn wave18_babelfish_tsql_compat() {
         16911
     );
 
-    // 4. JSON_MODIFY append NULL, nested raw JSON_MODIFY/JSON_QUERY in FOR JSON, unnamed col Msg 13600
+    // 4. JSON_MODIFY append NULL, nested raw JSON_MODIFY/JSON_QUERY in FOR JSON, unnamed col Msg 13605
     let rs_jm = first_rs(
         sess.execute_batch(
             "SELECT JSON_MODIFY(N'{\"skills\":[\"C#\"]}', N'append $.skills', NULL),
@@ -1694,6 +1694,12 @@ fn wave18_babelfish_tsql_compat() {
         sess.execute_batch("SELECT 1+1 FROM dbo.w18_cur FOR JSON PATH;")
             .unwrap_err()
             .number,
+        // Microsoft error catalog 13000-13999 distinguishes unnamed PATH
+        // columns (13605) from an AUTO query without a table (13600).
+        13605
+    );
+    assert_eq!(
+        sess.execute_batch("SELECT 1 AS n FOR JSON AUTO;").unwrap_err().number,
         13600
     );
 

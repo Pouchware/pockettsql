@@ -87,4 +87,36 @@ public sealed partial class TypedOracleTests
             }
         }
     }
+
+    [Fact]
+    public async Task DocumentDiagnostics()
+    {
+        await using var local = new SqlConnection(fx.ConnectionString(encrypt:false, pooling:false));
+        await local.OpenAsync();
+        await using var reference = ReferenceConnection() is string cs ? new SqlConnection(cs) : null;
+        if (reference != null)
+        {
+            await reference.OpenAsync();
+            await VerifyReference(reference);
+        }
+        foreach (var (sql, number) in new[] {
+            ("SELECT 1 AS n FOR JSON AUTO", 13600),
+            ("SELECT 1 AS a,2 AS [a.b] WHERE 1=0 FOR JSON PATH", 13601),
+            ("SELECT 1 AS [a..b] FOR JSON PATH", 13603),
+            ("SELECT 1+1 FOR JSON PATH", 13605),
+            ("SELECT JSON_VALUE(N'{}', N'$.missing[0')", 13607),
+            ("SELECT JSON_VALUE(N'{}', N'strict $.missing')", 13608),
+            ("SELECT JSON_VALUE(N'{', N'$.missing')", 13609),
+            ("SELECT JSON_VALUE(N'{}', N'strict $')", 13623),
+            ("SELECT JSON_QUERY(N'[1]', N'strict $[0]')", 13624),
+            ("SELECT JSON_VALUE(N'[\"" + new string('x',4001) + "\"]', N'strict $[0]')", 13625)
+        })
+        {
+            var actual = await Assert.ThrowsAsync<SqlException>(() => Execute(local,sql));
+            Assert.Equal((number, (byte)16), (actual.Number,actual.Class));
+            if (reference == null) continue;
+            var expected = await Assert.ThrowsAsync<SqlException>(() => Execute(reference,sql));
+            Assert.Equal((expected.Number,expected.Class,expected.State), (actual.Number,actual.Class,actual.State));
+        }
+    }
 }

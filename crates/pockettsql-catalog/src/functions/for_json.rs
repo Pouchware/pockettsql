@@ -1,8 +1,51 @@
 //! Shared FOR JSON rendering. Numeric tokens are never reparsed as binary64.
 //! Only validated JSON fragments and typed scalar values enter the writer.
 use super::json_vector::base64_encode_bytes;
-use pockettsql_types::{SqlDecimal, SqlError, SqlType, SqlValue};
+use pockettsql_types::{ColumnMeta, SqlDecimal, SqlError, SqlType, SqlValue};
 use std::collections::HashSet;
+
+// Validate the projection even for an empty result or suppressed NULLs.
+// Use the same path state machine for schema checks and rendering.
+pub fn validate_projection(columns: &[ColumnMeta], auto: bool) -> Result<(), SqlError> {
+    let mut schema = Row::default();
+    for col in columns {
+        if matches!(
+            col.sql_type,
+            SqlType::Geography | SqlType::Geometry | SqlType::HierarchyId
+        ) {
+            return Err(SqlError::new(
+                13604,
+                16,
+                1,
+                "FOR JSON cannot serialize CLR objects.",
+            ));
+        }
+        if auto {
+            continue;
+        }
+        if col.name.is_empty() {
+            return Err(SqlError::new(
+                13605,
+                16,
+                1,
+                "Column expressions and data sources without names or aliases cannot be formatted as JSON text using FOR JSON clause. Add alias to the unnamed column or table.",
+            ));
+        }
+        if col.name.split('.').any(str::is_empty) {
+            return Err(SqlError::new(
+                13603,
+                16,
+                1,
+                format!(
+                    "Property '{}' contains an empty JSON path component.",
+                    col.name
+                ),
+            ));
+        }
+        schema.insert(&col.name, Cell(String::new()), false)?;
+    }
+    Ok(())
+}
 
 pub struct Cell(String);
 

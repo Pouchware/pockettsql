@@ -1,5 +1,5 @@
 use chrono::Datelike;
-use pockettsql_types::SqlValue;
+use pockettsql_types::{SqlError, SqlValue};
 
 use crate::model::{
     ColumnDef, ForeignKeyDef, IndexColumnDef, IndexDef, SequenceDef, SynonymDef, TableDef,
@@ -291,27 +291,21 @@ pub fn escape_sql_str(s: &str) -> String {
     s.replace('\'', "''")
 }
 
-pub fn format_sql_literal(v: &SqlValue, col: &ColumnDef) -> String {
+pub fn format_sql_literal(v: &SqlValue, col: &ColumnDef) -> Result<String, SqlError> {
     if v.is_null() {
-        return "NULL".to_string();
+        return Ok("NULL".to_string());
+    }
+    if col.type_name.eq_ignore_ascii_case("sql_variant") {
+        return Err(SqlError::internal("Migration cannot preserve SQL_VARIANT base metadata."));
     }
     if let Some(udt) = col.is_clr_spatial_or_hierarchy() {
-        let text = v.to_display_string();
-        return match udt {
-            "hierarchyid" => format!("hierarchyid::Parse(N'{}')", escape_sql_str(&text)),
-            "geometry" => format!(
-                "geometry::STGeomFromText(N'{}', 0)",
-                escape_sql_str(&text)
-            ),
-            "geography" => format!(
-                "geography::STGeomFromText(N'{}', 4326)",
-                escape_sql_str(&text)
-            ),
-            _ => format!("N'{}'", escape_sql_str(&text)),
-        };
+        if let ("hierarchyid", SqlValue::String(text)) = (udt, v) {
+            return Ok(format!("hierarchyid::Parse(N'{}')", escape_sql_str(text)));
+        }
+        return Err(SqlError::internal(format!("Lossless migration of {udt} is unsupported.")));
     }
 
-    match v {
+    Ok(match v {
         SqlValue::Null => "NULL".to_string(),
         SqlValue::Bit(b) => {
             if *b {
@@ -324,19 +318,10 @@ pub fn format_sql_literal(v: &SqlValue, col: &ColumnDef) -> String {
         SqlValue::SmallInt(x) => x.to_string(),
         SqlValue::Int(x) => x.to_string(),
         SqlValue::BigInt(x) => x.to_string(),
-        SqlValue::Real(x) => {
-            if x.is_finite() {
-                format!("{x}")
-            } else {
-                "0.0".to_string()
-            }
-        }
-        SqlValue::Float(x) => {
-            if x.is_finite() {
-                format!("{x}")
-            } else {
-                "0.0".to_string()
-            }
+        SqlValue::Real(x) if x.is_finite() => format!("{x:e}"),
+        SqlValue::Float(x) if x.is_finite() => format!("{x:e}"),
+        SqlValue::Real(_) | SqlValue::Float(_) => {
+            return Err(SqlError::internal("Non-finite migration value."));
         }
         SqlValue::Decimal(d) => d.to_string(),
         SqlValue::String(s) => format!("N'{}'", escape_sql_str(s)),
@@ -371,7 +356,10 @@ pub fn format_sql_literal(v: &SqlValue, col: &ColumnDef) -> String {
         }
         SqlValue::DateTimeOffset { dt, offset_minutes } => {
             let sign = if *offset_minutes < 0 { '-' } else { '+' };
-            let abs_m = offset_minutes.abs();
+            if !(-840..=840).contains(offset_minutes) {
+                return Err(SqlError::internal("Invalid migration time zone offset."));
+            }
+            let abs_m = offset_minutes.unsigned_abs();
             let frac7 = dt.and_utc().timestamp_subsec_nanos() / 100;
             format!(
                 "'{}.{:07} {}{:02}:{:02}'",
@@ -382,6 +370,6 @@ pub fn format_sql_literal(v: &SqlValue, col: &ColumnDef) -> String {
                 abs_m % 60
             )
         }
-        SqlValue::Variant { value, .. } => format_sql_literal(value, col),
-    }
+        SqlValue::Variant { .. } => return Err(SqlError::internal("Unsupported variant value.")),
+    })
 }

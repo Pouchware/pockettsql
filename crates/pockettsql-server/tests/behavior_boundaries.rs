@@ -2025,3 +2025,38 @@ fn projection_scope_pushdown_preserves_ambiguity_and_wildcard_ownership() {
     assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(rs)
         if rs.rows == [vec![SqlValue::Int(1)]])));
 }
+
+#[test]
+fn projection_scope_column_lists_rename_by_ordinal_and_validate_the_exposed_schema() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE Pair(k INT, v INT); INSERT Pair VALUES(1,10),(2,20)").unwrap();
+    for (sql, code) in [
+        ("SELECT x.* FROM (SELECT k AS z,v AS z FROM Pair) x", 8156),
+        ("SELECT x.* FROM (SELECT k,v FROM Pair) x(z,Z)", 8156),
+        ("SELECT x.* FROM (SELECT k,v FROM Pair) x(z)", 8158),
+        ("SELECT x.* FROM (SELECT k FROM Pair) x(z,w)", 8159),
+        ("SELECT x.* FROM (SELECT k+1 FROM Pair) x", 8155),
+        ("WITH x AS (SELECT k AS z,v AS z FROM Pair) SELECT * FROM x", 8156),
+        ("WITH x(a) AS (SELECT k,v FROM Pair) SELECT * FROM x", 8158),
+        ("SELECT * FROM (VALUES(1,2)) x(a,a)", 8156),
+        ("SELECT * FROM (VALUES(1,2)) x(a)", 8158),
+    ] {
+        let err = s.execute_batch(sql).expect_err(sql);
+        assert_eq!((err.number, err.severity), (code, 15), "{sql}");
+    }
+    for sql in [
+        "SELECT x.* FROM (SELECT k AS z,v AS z FROM Pair) x(a,b) ORDER BY x.a",
+        "WITH x(a,b) AS (SELECT k AS z,v AS z FROM Pair) SELECT * FROM x ORDER BY a",
+        "SELECT x.* FROM Pair p CROSS APPLY (SELECT p.k AS z,p.v AS z) x(a,b) ORDER BY p.k",
+        "SELECT x.* FROM (SELECT k+0, v+0 FROM Pair) x(a,b) ORDER BY x.a",
+    ] {
+        let out = s.execute_batch(sql).unwrap();
+        let rs = out.iter().find_map(|o| match o {
+            ExecOutput::ResultSet(r) => Some(r), _ => None,
+        }).unwrap();
+        assert_eq!(rs.columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["a","b"]);
+        assert_eq!(rs.rows, [vec![SqlValue::Int(1), SqlValue::Int(10)],
+            vec![SqlValue::Int(2), SqlValue::Int(20)]], "{sql}");
+    }
+}

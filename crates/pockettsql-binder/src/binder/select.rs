@@ -34,6 +34,45 @@ pub fn bind_select_into(
     Ok((bound, copied))
 }
 
+// A table expression exposes a complete ordered namespace. An explicit
+// column list replaces every inner label, including duplicate labels.
+pub(super) fn validate_relation_names(
+    relation: &str, names: &[String], width: usize,
+) -> Result<(), SqlError> {
+    if names.len() != width {
+        let (number, comparison) = if width > names.len() { (8158, "more") } else { (8159, "fewer") };
+        return Err(SqlError::new(number, 15, 1, format!(
+            "'{relation}' has {comparison} columns than were specified in the column list."
+        )));
+    }
+    let mut seen = std::collections::HashSet::with_capacity(width);
+    for (i, name) in names.iter().enumerate() {
+        if name.is_empty() {
+            return Err(SqlError::new(8155, 15, 1, format!(
+                "No column name was specified for column {} of '{relation}'.", i + 1
+            )));
+        }
+        if !seen.insert(name.to_ascii_lowercase()) {
+            return Err(SqlError::new(8156, 15, 1, format!(
+                "The column '{name}' was specified multiple times for '{relation}'."
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn relation_names(
+    relation: &str, explicit: &[String], source: &[ColumnMeta],
+) -> Result<Vec<String>, SqlError> {
+    let names = if explicit.is_empty() {
+        source.iter().map(|c| c.name.clone()).collect()
+    } else {
+        explicit.to_vec()
+    };
+    validate_relation_names(relation, &names, source.len())?;
+    Ok(names)
+}
+
 pub(super) fn lower_ctes_into_prefix(
     ctes: &[Cte],
     max_recursion: Option<u32>,
@@ -56,11 +95,12 @@ pub(super) fn lower_ctes_into_prefix(
         {
             any_recursive = true;
             let (mut lsql, lcols, _, _, lraw) = lower_set_expr(left, ctx, &[])?;
+            let names = relation_names(&cte.name, &cte.columns, &lcols)?;
             let cols: Vec<ScopeColumn> = lcols
                 .iter()
                 .enumerate()
                 .map(|(i, c)| {
-                    let cname = cte.columns.get(i).cloned().unwrap_or_else(|| c.name.clone());
+                    let cname = names[i].clone();
                     ScopeColumn {
                         qualifier: None,
                         display_name: cname.clone(),
@@ -120,12 +160,13 @@ pub(super) fn lower_ctes_into_prefix(
             }
         } else {
             let sub = lower_select_with_ctx(&cte.query, ctx)?;
+            let names = relation_names(&cte.name, &cte.columns, &sub.columns)?;
             let cols: Vec<ScopeColumn> = sub
                 .columns
                 .iter()
                 .enumerate()
                 .map(|(i, c)| {
-                    let cname = cte.columns.get(i).cloned().unwrap_or_else(|| c.name.clone());
+                    let cname = names[i].clone();
                     ScopeColumn {
                         qualifier: None,
                         display_name: cname.clone(),

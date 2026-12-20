@@ -54,6 +54,30 @@ public sealed partial class TypedOracleTests
                 Assert.Equal(code, error.Error);
                 if (reference != null) Assert.Equal(await ReadProjection(reference, sql), error);
             }
+            foreach (var (body, code) in new[] {
+                ($"(SELECT k+1 FROM {table}) d", 8155),
+                ($"(SELECT k AS z, hidden AS z FROM {table}) d", 8156),
+                ($"(SELECT k,hidden FROM {table}) d(a)", 8158),
+                ($"(SELECT k FROM {table}) d(a,b)", 8159),
+                ("(VALUES(1,2)) d(a,a)", 8156)
+            })
+            {
+                var sql = $"SELECT * FROM {body}";
+                var error = await ReadProjection(local, sql);
+                Assert.Equal(code, error.Error);
+                if (reference != null) Assert.Equal(await ReadProjection(reference, sql), error);
+            }
+            foreach (var sql in new[] {
+                $"SELECT d.b FROM (SELECT k AS z,hidden AS z FROM {table}) d(a,b) ORDER BY d.a",
+                $"WITH d(a,b) AS (SELECT k AS z,hidden AS z FROM {table}) SELECT b FROM d ORDER BY a",
+                $"SELECT d.b FROM {table} p CROSS APPLY (SELECT p.k AS z,p.hidden AS z) d(a,b) ORDER BY p.k"
+            })
+            {
+                var output = await ReadProjection(local, sql);
+                Assert.Equal("10,20,30,40,50,60,70,80,90", output.Values);
+                Assert.Equal("b", output.Name);
+                if (reference != null) Assert.Equal(await ReadProjection(reference, sql), output);
+            }
             string ambiguous = $"SELECT d.k FROM (SELECT k FROM {table}) d JOIN {table} b ON d.k=b.k WHERE k=1";
             string owned = $"SELECT d.k FROM (SELECT a.* FROM {table} a JOIN {table} b ON a.k=b.k) d WHERE d.k=1";
             var rejected = await ReadProjection(local, ambiguous);

@@ -1,5 +1,6 @@
 use pockettsql_parser::{SystemTimeClause, TableFuncCol, TableSample};
 use super::*;
+use super::select::{relation_names, validate_relation_names};
 
 // Outer joins synthesize NULLs even for NOT NULL base columns. Widen
 // the result scope only, preserving catalog declarations and other aliases.
@@ -244,32 +245,13 @@ fn lower_apply_derived(
         ));
     }
     let sub = lower_correlated_subquery(query, ctx, outer_scope)?;
-    let cols: Vec<TvfColSpec> = sub
-        .columns
-        .iter()
-        .enumerate()
-        .map(|(i, c)| {
-            let src_col = if c.name.is_empty() {
-                format!("column_{}", i + 1)
-            } else {
-                c.name.clone()
-            };
-            (src_col, c.sql_type.clone(), c.nullable)
-        })
-        .collect();
-    let dst_names: Vec<String> = sub
-        .columns
-        .iter()
-        .enumerate()
-        .map(|(i, c)| columns.get(i).cloned().unwrap_or_else(|| c.name.clone()))
-        .collect();
-    ctx.record_raw_json_cols(alias, &dst_names, &sub.col_is_raw_json);
-    let (sql, mut scope) = wrap_inner_subquery_apply(&sub.sql, &cols, alias, ctx);
-    for (sc, dst) in scope.iter_mut().zip(columns.iter()) {
-        sc.display_name = dst.clone();
-        sc.physical_name = dst.clone();
-    }
-    Ok((sql, scope))
+    let names = relation_names(alias, columns, &sub.columns)?;
+    ctx.record_raw_json_cols(alias, &names, &sub.col_is_raw_json);
+    let sql = rename_by_position(sub.sql, columns);
+    let cols = sub.columns.iter().zip(names)
+        .map(|(c, name)| (name, c.sql_type.clone(), c.nullable))
+        .collect::<Vec<_>>();
+    Ok(wrap_inner_subquery_apply(&sql, &cols, alias, ctx))
 }
 
 fn wrap_inner_subquery_apply(
@@ -462,6 +444,7 @@ struct BoundValues {
 }
 
 fn bind_values(
+    alias: &str,
     rows: &[Vec<Expr>],
     names: &[String],
     ctx: &mut BindContext<'_>,
@@ -470,6 +453,9 @@ fn bind_values(
     let Some(first) = rows.first() else {
         return Err(SqlError::syntax("VALUES clause cannot be empty.", 1));
     };
+    if !names.is_empty() {
+        validate_relation_names(alias, names, first.len())?;
+    }
     let mut columns = (0..first.len()).map(|i| {
         let name = names.get(i).cloned().unwrap_or_else(|| format!("col_{}", i + 1));
         (name, SqlType::Null, false)
@@ -503,7 +489,7 @@ fn lower_apply_values(
     ctx: &mut BindContext<'_>,
     outer_scope: &[ScopeColumn],
 ) -> Result<(String, Vec<ScopeColumn>), SqlError> {
-    let BoundValues { columns: col_types, rows } = bind_values(rows, columns, ctx, outer_scope)?;
+    let BoundValues { columns: col_types, rows } = bind_values(alias, rows, columns, ctx, outer_scope)?;
     let mut row_objs = Vec::with_capacity(rows.len());
     for row in rows {
         let pairs = row.iter().enumerate().map(|(i, sql)|
@@ -669,7 +655,7 @@ pub(super) fn lower_table_factor(
         } => {
             let mut combined_scope = outer_scope.to_vec();
             combined_scope.extend(ctx.outer_scope.iter().cloned());
-            let BoundValues { columns: col_types, rows } = bind_values(rows, columns, ctx, &combined_scope)?;
+            let BoundValues { columns: col_types, rows } = bind_values(alias, rows, columns, ctx, &combined_scope)?;
             let mut row_selects = Vec::with_capacity(rows.len());
             for (i, mut row) in rows.into_iter().enumerate() {
                 if i == 0 {
@@ -916,38 +902,9 @@ fn lower_table_source(
             let Some(pockettsql_parser::Stmt::CreateView(cv)) = batch.statements.first() else {
                 return Err(orig_err);
             };
-            let prev_force = ctx.force_column_aliases;
-            ctx.force_column_aliases = true;
-            let sub_res = lower_select_with_ctx(&cv.query, ctx);
-            ctx.force_column_aliases = prev_force;
-            let sub = sub_res?;
-            let qual = alias.clone().unwrap_or_else(|| tbl.to_string());
-            let view_col_names: Vec<String> = sub
-                .columns
-                .iter()
-                .enumerate()
-                .map(|(i, c)| cv.columns.get(i).cloned().unwrap_or_else(|| c.name.clone()))
-                .collect();
-            ctx.record_raw_json_cols(&qual, &view_col_names, &sub.col_is_raw_json);
-            let scope = sub
-                .columns
-                .iter()
-                .enumerate()
-                .map(|(i, c)| {
-                    let cname = cv.columns.get(i).cloned().unwrap_or_else(|| c.name.clone());
-                    ScopeColumn {
-                        qualifier: Some(qual.clone()),
-                        display_name: cname,
-                        physical_name: c.name.clone(),
-                        sql_type: c.sql_type.clone(),
-                        nullable: c.nullable,
-                        is_identity: c.is_identity,
-                        computed_sql: None,
-                    }
-                })
-                .collect();
-            let sql = format!("({}) AS {}", sub.sql, sqlite_ident(&qual));
-            Ok((sql, scope))
+            let sub = lower_select_with_ctx(&cv.query, ctx)?;
+            let qual = alias.as_deref().unwrap_or(tbl);
+            expose_query(sub, qual, &cv.columns, ctx)
         }
     }
 }
@@ -1009,64 +966,41 @@ fn lower_derived_table(
         }];
         return Ok((sql, scope));
     }
-    let prev_force = ctx.force_column_aliases;
-    ctx.force_column_aliases = true;
-    let sub_res = lower_select_with_ctx(query, ctx);
-    ctx.force_column_aliases = prev_force;
-    let sub = sub_res?;
-    if !columns.is_empty() {
-        let dst_names: Vec<String> = sub
-            .columns
-            .iter()
-            .enumerate()
-            .map(|(i, c)| columns.get(i).cloned().unwrap_or_else(|| c.name.clone()))
-            .collect();
-        ctx.record_raw_json_cols(alias, &dst_names, &sub.col_is_raw_json);
-        let mut proj_parts = Vec::with_capacity(sub.columns.len());
-        let mut scope = Vec::with_capacity(sub.columns.len());
-        for (i, c) in sub.columns.iter().enumerate() {
-            let dst = columns.get(i).cloned().unwrap_or_else(|| c.name.clone());
-            proj_parts.push(format!(
-                "__d.{} AS {}",
-                sqlite_ident(&c.name),
-                sqlite_ident(&dst)
-            ));
-            scope.push(ScopeColumn {
-                qualifier: Some(alias.to_string()),
-                display_name: dst.clone(),
-                physical_name: dst,
-                sql_type: c.sql_type.clone(),
-                nullable: c.nullable,
-                is_identity: c.is_identity,
-                computed_sql: None,
-            });
-        }
-        let sql = format!(
-            "(SELECT {} FROM ({}) AS __d) AS {}",
-            proj_parts.join(", "),
-            sub.sql,
-            sqlite_ident(alias)
-        );
-        Ok((sql, scope))
-    } else {
-        let col_names: Vec<String> = sub.columns.iter().map(|c| c.name.clone()).collect();
-        ctx.record_raw_json_cols(alias, &col_names, &sub.col_is_raw_json);
-        let scope = sub
-            .columns
-            .iter()
-            .map(|c| ScopeColumn {
-                qualifier: Some(alias.to_string()),
-                display_name: c.name.clone(),
-                physical_name: c.name.clone(),
-                sql_type: c.sql_type.clone(),
-                nullable: c.nullable,
-                is_identity: c.is_identity,
-                computed_sql: None,
-            })
-            .collect();
-        let sql = format!("({}) AS {}", sub.sql, sqlite_ident(alias));
-        Ok((sql, scope))
+    let sub = lower_select_with_ctx(query, ctx)?;
+    expose_query(sub, alias, columns, ctx)
+}
+
+// SQLite addresses duplicate labels by implementation-defined suffixes.
+// A CTE list assigns names by ordinal before any consumer reads a field.
+fn rename_by_position(sql: String, columns: &[String]) -> String {
+    if columns.is_empty() {
+        return sql;
     }
+    let names = columns.iter().map(|c| sqlite_ident(c)).collect::<Vec<_>>().join(", ");
+    let mut relation = String::from("__pql_named");
+    let lower = sql.to_ascii_lowercase();
+    while lower.contains(&relation) {
+        relation.push('_');
+    }
+    format!("WITH {relation}({names}) AS ({sql}) SELECT * FROM {relation}")
+}
+
+fn expose_query(
+    sub: BoundQuery, alias: &str, columns: &[String], ctx: &mut BindContext<'_>,
+) -> Result<(String, Vec<ScopeColumn>), SqlError> {
+    let names = relation_names(alias, columns, &sub.columns)?;
+    ctx.record_raw_json_cols(alias, &names, &sub.col_is_raw_json);
+    let scope = sub.columns.into_iter().zip(names).map(|(c, name)| ScopeColumn {
+        qualifier: Some(alias.to_string()),
+        display_name: name.clone(),
+        physical_name: name,
+        sql_type: c.sql_type,
+        nullable: c.nullable,
+        is_identity: c.is_identity,
+        computed_sql: None,
+    }).collect();
+    let sql = rename_by_position(sub.sql, columns);
+    Ok((format!("({sql}) AS {}", sqlite_ident(alias)), scope))
 }
 
 fn lower_table_function(

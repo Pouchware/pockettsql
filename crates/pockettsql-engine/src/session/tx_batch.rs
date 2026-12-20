@@ -399,6 +399,7 @@ impl Session {
             self.tx_touched_rows.clear();
             self.tx_staged_ops.clear();
             self.tx_snapshot_ver = None;
+            self.dropped_temps.clear();
             self.outer_tx_name = None;
             self.instance
                 .app_locks
@@ -517,7 +518,7 @@ impl Session {
                 {
                     Ok(()) => {
                         self.restore_table_vars(tv_snap);
-                        self.prune_rolled_back_temp_tables();
+                        self.reconcile_temp_tables()?;
                         return self.retain_identity_counters(counters);
                     }
                     Err(e) if e.to_string().to_ascii_lowercase().contains("no such savepoint") => {
@@ -567,8 +568,8 @@ impl Session {
             self.tx_sqlite_active = false;
             let _ = self.conn.execute_batch("PRAGMA foreign_keys = ON;");
             self.restore_table_vars(tv_snap);
-            self.prune_rolled_back_temp_tables();
-            retained = self.retain_identity_counters(counters);
+            let reconciled = self.reconcile_temp_tables();
+            retained = reconciled.and(self.retain_identity_counters(counters));
         }
         self.trancount = 0;
         self.outer_tx_name = None;
@@ -577,6 +578,7 @@ impl Session {
         self.tx_touched_rows.clear();
         self.tx_staged_ops.clear();
         self.tx_snapshot_ver = None;
+        self.dropped_temps.clear();
         self.pending_wal_batches.clear();
         if self.tx_had_ddl {
             self.tx_had_ddl = false;

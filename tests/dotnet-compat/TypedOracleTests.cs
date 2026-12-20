@@ -153,6 +153,20 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
             kind.Value = "U";
             await Execute(conn, "DROP TABLE #ScopeProbe");
         }
+        await Execute(conn, "CREATE TABLE #ScopeProbe(k INT); INSERT INTO #ScopeProbe VALUES(7)");
+        var before = Assert.IsType<int>(await lookup.ExecuteScalarAsync());
+        await Execute(conn, "BEGIN TRAN; SAVE TRAN prior; DROP TABLE #ScopeProbe");
+        await Execute(conn, "CREATE TABLE #ScopeProbe(replacement NVARCHAR(2))");
+        Assert.NotEqual(before, Assert.IsType<int>(await lookup.ExecuteScalarAsync()));
+        await Execute(conn, "ROLLBACK TRAN prior");
+        Assert.Equal(before, await lookup.ExecuteScalarAsync());
+        await using var read = new SqlCommand("SELECT k FROM #ScopeProbe", conn);
+        Assert.Equal(7, await read.ExecuteScalarAsync());
+        await Execute(conn, "DROP TABLE #ScopeProbe; ROLLBACK");
+        Assert.Equal(before, await lookup.ExecuteScalarAsync());
+        Assert.Equal(7, await read.ExecuteScalarAsync());
+        await Execute(conn, "BEGIN TRAN; DROP TABLE #ScopeProbe; COMMIT");
+        Assert.Equal(DBNull.Value, await lookup.ExecuteScalarAsync());
     }
 
     private static async Task OutputAssignments(SqlConnection conn, List<string> events)

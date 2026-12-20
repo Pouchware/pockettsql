@@ -342,6 +342,9 @@ impl Session {
             return Err(SqlError::object_already_exists(name));
         }
 
+        let next = self.temp_counter.checked_add(1)
+            .and_then(|n| i32::try_from(n).ok())
+            .ok_or_else(|| SqlError::arithmetic_overflow("temporary object id"))?;
         self.temp_counter += 1;
         let clean: String = name
             .chars()
@@ -404,7 +407,7 @@ impl Session {
             .collect();
 
         let meta = TableMeta {
-            object_id: -(self.temp_counter as i64),
+            object_id: i64::from(-next),
             schema_id: 1,
             schema_name: "tempdb".into(),
             table_name: name.to_string(),
@@ -412,6 +415,9 @@ impl Session {
             filegroup: "PRIMARY".into(),
             columns: cols_meta,
         };
+        if key.starts_with('#') {
+            self.runtime.write().temp_object_ids.insert(key.clone(), -next);
+        }
         self.temp_tables.insert(key, meta.clone());
         Ok(meta)
     }
@@ -450,13 +456,17 @@ impl Session {
 
     pub(super) fn drop_temp_table(&mut self, name: &str, if_exists: bool) -> Result<(), SqlError> {
         let key = name.to_ascii_lowercase();
-        if let Some(meta) = self.temp_tables.remove(&key) {
+        if let Some(meta) = self.temp_tables.get(&key) {
             self.conn
                 .execute_batch(&format!(
                     "DROP TABLE IF EXISTS {}",
                     sqlite_ident(&meta.physical_name)
                 ))
                 .map_err(|e| self.map_sqlite_err(e))?;
+            self.temp_tables.remove(&key);
+            if key.starts_with('#') {
+                self.runtime.write().temp_object_ids.remove(&key);
+            }
             Ok(())
         } else if if_exists {
             Ok(())
@@ -700,6 +710,7 @@ impl Session {
             .collect();
         for k in stale {
             self.temp_tables.remove(&k);
+            self.runtime.write().temp_object_ids.remove(&k);
         }
     }
 

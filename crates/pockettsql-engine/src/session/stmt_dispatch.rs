@@ -626,6 +626,7 @@ impl Session {
                 self.attach_scalar_udf_hook();
                 self.trancount = 0;
                 self.temp_tables.clear();
+                self.runtime.write().temp_object_ids.clear();
                 self.prepared.clear();
                 self.attached_dbs.borrow_mut().clear();
                 self.user_stack.clear();

@@ -40,6 +40,7 @@ impl Session {
             }
             self.outer_tx_name = None;
         }
+        self.runtime.write().temp_object_ids.clear();
         let temp_keys: Vec<String> = self.temp_tables.keys().cloned().collect();
         for k in temp_keys {
             if let Some(meta) = self.temp_tables.remove(&k) {

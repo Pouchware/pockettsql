@@ -106,48 +106,40 @@ pub(super) fn lower_function_call(
     // Special OBJECT_ID(N'dbo.Users' [, N'U'])
     if fn_upper == "OBJECT_ID" && (args.len() == 1 || args.len() == 2)
         && let FunctionArg::Expr(e) = &args[0] {
-            if let Expr::String { value, .. } = e {
-                let raw = value.trim();
-                let clean = raw
-                    .strip_prefix("tempdb..")
-                    .or_else(|| raw.strip_prefix("tempdb.dbo."))
-                    .unwrap_or(raw)
-                    .trim_matches(|c| c == '[' || c == ']');
-                if clean.starts_with('#') {
-                    let id_val = ctx
-                        .vars
-                        .find_temp_table(clean)
-                        .map(|t| SqlValue::Int(t.object_id as i32))
-                        .unwrap_or(SqlValue::Null);
-                    let idx = ctx.push_param(id_val);
-                    return Ok(BoundExpr {
-                        sql: format!("?{idx}"),
-                        sql_type: SqlType::Int,
-                        nullable: true,
-                    });
-                }
-            }
-            let be = lower_expr(e, ctx, scope)?;
-            let type_filter = if args.len() == 2
-                && let FunctionArg::Expr(te) = &args[1]
-            {
-                let bte = lower_expr(te, ctx, scope)?;
-                Some(bte.sql)
+            let name = lower_expr(e, ctx, scope)?.sql;
+            let filter = if let Some(FunctionArg::Expr(te)) = args.get(1) {
+                lower_expr(te, ctx, scope)?.sql
             } else {
-                None
+                "NULL".to_string()
             };
-            let norm_name = format!("REPLACE(REPLACE(TRIM(({})), '[', ''), ']', '')", be.sql);
-            let sql = if let Some(tf) = type_filter {
-                format!(
-                    "COALESCE((SELECT t.object_id FROM __sys_tables t JOIN __sys_schemas s ON s.schema_id = t.schema_id WHERE ((s.name || '.' || t.name) = ({0}) COLLATE SQL_Latin1_General_CP1_CI_AS OR t.name = ({0}) COLLATE SQL_Latin1_General_CP1_CI_AS) AND ('U' = ({1}) COLLATE SQL_Latin1_General_CP1_CI_AS) LIMIT 1), (SELECT m.object_id FROM __sys_modules m JOIN __sys_schemas s ON s.schema_id = m.schema_id WHERE ((s.name || '.' || m.name) = ({0}) COLLATE SQL_Latin1_General_CP1_CI_AS OR m.name = ({0}) COLLATE SQL_Latin1_General_CP1_CI_AS) AND m.object_type = ({1}) COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1))",
-                    norm_name, tf
-                )
-            } else {
-                format!(
-                    "COALESCE((SELECT t.object_id FROM __sys_tables t JOIN __sys_schemas s ON s.schema_id = t.schema_id WHERE (s.name || '.' || t.name) = ({0}) COLLATE SQL_Latin1_General_CP1_CI_AS OR t.name = ({0}) COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1), (SELECT m.object_id FROM __sys_modules m JOIN __sys_schemas s ON s.schema_id = m.schema_id WHERE (s.name || '.' || m.name) = ({0}) COLLATE SQL_Latin1_General_CP1_CI_AS OR m.name = ({0}) COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1))",
-                    norm_name
-                )
-            };
+            let default_schema = ctx.push_param(SqlValue::String(ctx.default_schema.to_owned()));
+            // Evaluate arguments once, outside the catalog aliases. The lookup
+            // must never capture an outer column named t.name or m.name.
+            let sql = format!("(WITH __pql_oid_arg AS MATERIALIZED (
+                SELECT ({name}) AS raw_name, ({filter}) AS kind
+            ), __pql_oid_parts AS MATERIALIZED (
+                SELECT tsql_parsename(raw_name, 1) AS obj,
+                       tsql_parsename(raw_name, 2) AS sch,
+                       tsql_parsename(raw_name, 3) AS db,
+                       tsql_parsename(raw_name, 4) AS srv, kind FROM __pql_oid_arg
+            )
+            SELECT CASE
+              WHEN srv IS NOT NULL OR obj IS NULL THEN NULL
+              WHEN substr(obj,1,1) = '#' THEN
+                CASE WHEN (db IS NULL OR db = 'tempdb' COLLATE NOCASE)
+                       AND (kind IS NULL OR kind = 'U' COLLATE NOCASE)
+                     THEN tsql_temp_object_id(obj) END
+              WHEN db IS NULL OR db = tsql_db_name() COLLATE SQL_Latin1_General_CP1_CI_AS THEN
+                COALESCE(
+                 (SELECT t.object_id FROM __sys_tables t JOIN __sys_schemas s ON s.schema_id=t.schema_id
+                   WHERE t.name = obj COLLATE SQL_Latin1_General_CP1_CI_AS
+                     AND s.name = COALESCE(sch, ?{default_schema}) COLLATE SQL_Latin1_General_CP1_CI_AS
+                     AND (kind IS NULL OR kind = 'U' COLLATE NOCASE)),
+                 (SELECT m.object_id FROM __sys_modules m JOIN __sys_schemas s ON s.schema_id=m.schema_id
+                   WHERE m.name = obj COLLATE SQL_Latin1_General_CP1_CI_AS
+                     AND s.name = COALESCE(sch, ?{default_schema}) COLLATE SQL_Latin1_General_CP1_CI_AS
+                     AND (kind IS NULL OR m.object_type = kind COLLATE NOCASE)))
+            END FROM __pql_oid_parts)");
             return Ok(BoundExpr {
                 sql,
                 sql_type: SqlType::Int,

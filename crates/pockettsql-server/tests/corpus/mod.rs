@@ -62,7 +62,7 @@ pub fn max_compat(name: &str) -> i32 {
     }
 }
 
-pub fn corpus_scenarios() -> Vec<Scenario> {
+pub fn corpus_scenarios(profile: pockettsql_types::SqlServerVersion) -> Vec<Scenario> {
     let mut out = Vec::new();
     out.extend(logic_nulls::scenarios());
     out.extend(numeric::scenarios());
@@ -82,7 +82,7 @@ pub fn corpus_scenarios() -> Vec<Scenario> {
     out.extend(collations_tz::scenarios());
     out.extend(temporal_xml_spatial::scenarios());
     out.extend(security_rbac_ddm_rls::scenarios());
-    out.extend(tooling_introspection::scenarios());
+    out.extend(tooling_introspection::scenarios(profile));
     out.extend(sqllogic_deep::scenarios());
     out.extend(sql2022_features::scenarios());
     out.extend(sql2025_features::scenarios());

@@ -27,7 +27,7 @@ fn database_name(prefix: &str, idx: usize) -> String {
     format!("{prefix}_{}_{nonce}_{idx}", std::process::id())
 }
 
-fn oracle_scenarios() -> Vec<Scenario> {
+fn oracle_scenarios(profile: SqlServerVersion) -> Vec<Scenario> {
     let mut all = vec![
         Scenario {
             name: "boundary_duplicate_null_unique",
@@ -190,7 +190,7 @@ fn oracle_scenarios() -> Vec<Scenario> {
             expected_rows: vec![vec!["1", "NULL", "int"]],
         },
     ];
-    all.extend(corpus_scenarios());
+    all.extend(corpus_scenarios(profile));
     all
 }
 
@@ -207,7 +207,7 @@ fn differential_oracle_local_and_optional_sqlserver() {
     let mode = if oracle.is_some() { "live SQL Server" } else { "local fixtures only" };
     let filter = std::env::var("ORACLE_FILTER").ok();
 
-    let scenarios = corpus_scenarios_with_base();
+    let scenarios = oracle_scenarios(sql_ver);
     let mut passed = 0usize;
     let mut skipped = 0usize;
     let mut failures: Vec<String> = Vec::new();
@@ -268,17 +268,11 @@ fn differential_oracle_local_and_optional_sqlserver() {
             })
             .collect();
 
-        let mut expected: Vec<Vec<String>> = sc
+        let expected: Vec<Vec<String>> = sc
             .expected_rows
             .iter()
             .map(|r| r.iter().map(|s| (*s).to_string()).collect())
             .collect();
-        if sc.name == "tooling_serverproperty_major_edition_collation"
-            && let Some(first_row) = expected.first_mut()
-            && !first_row.is_empty()
-        {
-            first_row[0] = sql_ver.product_major_version().to_string();
-        }
         if actual != expected {
             failures.push(format!(
                 "[LOCAL-MISMATCH] {}\n  expected: {expected:?}\n  actual:   {actual:?}",
@@ -395,10 +389,6 @@ fn differential_oracle_local_and_optional_sqlserver() {
         failures.len(),
         failures.join("\n\n")
     );
-}
-
-fn corpus_scenarios_with_base() -> Vec<Scenario> {
-    oracle_scenarios()
 }
 
 #[test]

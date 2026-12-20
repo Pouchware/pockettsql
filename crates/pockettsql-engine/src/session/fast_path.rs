@@ -1,4 +1,5 @@
 use super::*;
+use pockettsql_binder::lower::storage_text;
 
 impl Session {
     pub(super) fn parse_pdef_shared(&self, pdef_trimmed: &str) -> Result<Arc<[CachedVarDecl]>, SqlError> {
@@ -1494,7 +1495,7 @@ unsafe fn read_fast_cell_direct<'a>(
                 Ok(FastCellRef::Str(""))
             } else {
                 let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
-                Ok(FastCellRef::Str(std::str::from_utf8(slice).unwrap_or("")))
+                Ok(FastCellRef::Str(storage_text(slice, expected)?))
             }
         }
         FastColKind::Blob if col_ty == ffi::SQLITE_BLOB => {
@@ -1531,7 +1532,7 @@ pub(super) fn sqlite_value_ref_to_fast_cell<'a>(
                 Ok(FastCellRef::Guid(arr))
             }
             ValueRef::Text(t) => {
-                let s = std::str::from_utf8(t).unwrap_or("");
+                let s = storage_text(t, expected)?;
                 Ok(FastCellRef::Guid(pockettsql_types::parse_guid_str(s)?))
             }
             _ => Err(SqlError::conversion_failed("value", "uniqueidentifier")),
@@ -1540,7 +1541,7 @@ pub(super) fn sqlite_value_ref_to_fast_cell<'a>(
         | SqlType::VarChar(_)
         | SqlType::NChar(_)
         | SqlType::NVarChar(_) => match val {
-            ValueRef::Text(t) => Ok(FastCellRef::Str(std::str::from_utf8(t).unwrap_or(""))),
+            ValueRef::Text(t) => Ok(FastCellRef::Str(storage_text(t, expected)?)),
             ValueRef::Integer(i) => Ok(FastCellRef::Int(i)),
             ValueRef::Real(f) => Ok(FastCellRef::Float(f)),
             other => Ok(FastCellRef::Owned(sqlite_value_to_sql_value(other, expected)?)),
@@ -1552,8 +1553,7 @@ pub(super) fn sqlite_value_ref_to_fast_cell<'a>(
         },
         SqlType::Date => {
             if let ValueRef::Text(t) = val
-                && let Ok(s) = std::str::from_utf8(t)
-                && let Some(dt) = pockettsql_catalog::parse_datetime_any(s)
+                && let Some(dt) = pockettsql_catalog::parse_datetime_any(storage_text(t, expected)?)
             {
                 return Ok(FastCellRef::Date(dt.date()));
             }
@@ -1561,8 +1561,7 @@ pub(super) fn sqlite_value_ref_to_fast_cell<'a>(
         }
         SqlType::DateTime | SqlType::SmallDateTime | SqlType::DateTime2(_) => {
             if let ValueRef::Text(t) = val
-                && let Ok(s) = std::str::from_utf8(t)
-                && let Some(dt) = pockettsql_catalog::parse_datetime_any(s)
+                && let Some(dt) = pockettsql_catalog::parse_datetime_any(storage_text(t, expected)?)
             {
                 return Ok(FastCellRef::DateTime2(dt));
             }
@@ -1570,8 +1569,7 @@ pub(super) fn sqlite_value_ref_to_fast_cell<'a>(
         }
         SqlType::DateTimeOffset(_) => {
             if let ValueRef::Text(t) = val
-                && let Ok(s) = std::str::from_utf8(t)
-                && let Some((dt, offset_minutes)) = pockettsql_catalog::tz::parse_datetimeoffset_any(s)
+                && let Some((dt, offset_minutes)) = pockettsql_catalog::tz::parse_datetimeoffset_any(storage_text(t, expected)?)
             {
                 return Ok(FastCellRef::DateTimeOffset { dt, offset_minutes });
             }
@@ -3716,6 +3714,38 @@ mod numeric_path_tests {
             let buffered = sqlite_value_to_sql_value(cell, &ty).unwrap_err();
             let streamed = sqlite_value_ref_to_fast_cell(cell, &ty).unwrap_err();
             assert_eq!(buffered.number, streamed.number, "{ty:?}");
+        }
+    }
+
+    #[test]
+    fn malformed_text_never_becomes_an_empty_value_or_epoch() {
+        let cell = ValueRef::Text(&[0xff]);
+        for ty in [
+            SqlType::VarChar(None), SqlType::NVarChar(None), SqlType::Date,
+            SqlType::DateTime2(7), SqlType::DateTimeOffset(7), SqlType::Time(7),
+            SqlType::SqlVariant, SqlType::Json, SqlType::UniqueIdentifier, SqlType::Int,
+        ] {
+            let buffered = sqlite_value_to_sql_value(cell, &ty).unwrap_err();
+            let streamed = sqlite_value_ref_to_fast_cell(cell, &ty).unwrap_err();
+            assert_eq!(buffered.number, streamed.number, "{ty:?}");
+        }
+        let ty = SqlType::VarBinary(None);
+        assert_eq!(sqlite_value_to_sql_value(cell, &ty).unwrap(), SqlValue::Binary(vec![255]));
+        assert!(matches!(sqlite_value_ref_to_fast_cell(cell, &ty), Ok(FastCellRef::Bin([255]))));
+    }
+
+    #[test]
+    fn untagged_variant_preserves_integer_range_and_utf16_width() {
+        for (raw, ty, value) in [
+            (ValueRef::Integer(42), SqlType::Int, SqlValue::Int(42)),
+            (ValueRef::Integer(i64::MAX), SqlType::BigInt, SqlValue::BigInt(i64::MAX)),
+            (ValueRef::Integer(i64::MIN), SqlType::BigInt, SqlValue::BigInt(i64::MIN)),
+            (ValueRef::Text("😀".as_bytes()), SqlType::NVarChar(Some(2)), SqlValue::String("😀".into())),
+        ] {
+            let expected = SqlValue::Variant { base_type: Box::new(ty), value: Box::new(value) };
+            assert_eq!(sqlite_value_to_sql_value(raw, &SqlType::SqlVariant).unwrap(), expected);
+            assert!(matches!(sqlite_value_ref_to_fast_cell(raw, &SqlType::SqlVariant),
+                Ok(FastCellRef::Owned(actual)) if actual == expected));
         }
     }
 }

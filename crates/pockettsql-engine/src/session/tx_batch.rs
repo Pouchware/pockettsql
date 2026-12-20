@@ -356,14 +356,9 @@ impl Session {
             } else {
                 self.tx_sqlite_active = false;
             }
-        } else if self.tx_sqlite_active {
-            self.conn
-                .execute_batch(&format!("SAVEPOINT sp_{}", self.trancount))
-                .map_err(|e| self.map_sqlite_err(e))?;
-        } else {
-            self.tx_staged_ops
-                .push(StagedTxOp::Savepoint(format!("sp_{}", self.trancount)));
         }
+        // Nested BEGIN changes depth only. Synthetic SQLite savepoints
+        // collide with user names and RELEASE destroys later SAVE TRAN marks.
         self.trancount += 1;
         Ok(())
     }
@@ -443,20 +438,7 @@ impl Session {
                     self.publish_write(&db, &q)?;
                 }
             }
-        } else if self.tx_sqlite_active {
-            self.conn
-                .execute_batch(&format!("RELEASE SAVEPOINT sp_{}", self.trancount - 1))
-                .map_err(|e| self.map_sqlite_err(e))?;
-            self.trancount -= 1;
         } else {
-            let sp_name = format!("sp_{}", self.trancount - 1);
-            if let Some(pos) = self
-                .tx_staged_ops
-                .iter()
-                .rposition(|op| matches!(op, StagedTxOp::Savepoint(s) if s.eq_ignore_ascii_case(&sp_name)))
-            {
-                self.tx_staged_ops.remove(pos);
-            }
             self.trancount -= 1;
         }
         Ok(())

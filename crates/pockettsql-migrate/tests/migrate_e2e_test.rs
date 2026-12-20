@@ -966,6 +966,9 @@ async fn migration_orders_foreign_keys_and_preflights_before_replacement() {
     let mut client = TdsClient::connect(TdsClientConfig::parse(&source).unwrap()).await.unwrap();
     for sql in [
         "CREATE DATABASE Chain", "USE Chain",
+        "CREATE TABLE Countdown(id INT IDENTITY(4,-3), v INT)",
+        "INSERT Countdown(v) VALUES(1),(2),(3),(4)",
+        "DELETE FROM Countdown WHERE v=4",
         "CREATE TABLE Z(id INT PRIMARY KEY)",
         "CREATE TABLE M(id INT PRIMARY KEY, z INT REFERENCES Z(id))",
         "CREATE TABLE A(id INT PRIMARY KEY, m INT REFERENCES M(id))",
@@ -981,6 +984,9 @@ async fn migration_orders_foreign_keys_and_preflights_before_replacement() {
     {
         let engine = Engine::new(Instance::open_dir(&opts.data_dir).unwrap());
         let mut session = engine.open_session("Chain", "sa").unwrap();
+        let rows = session.execute_batch("INSERT Countdown(v) VALUES(5); SELECT id FROM Countdown WHERE v=5").unwrap();
+        assert!(rows.iter().any(|o| matches!(o, ExecOutput::ResultSet(rs)
+            if rs.rows == vec![vec![pockettsql_types::SqlValue::Int(-8)]])), "{rows:?}");
         for sql in ["DELETE FROM Z", "DELETE FROM M", "INSERT A VALUES(7,42)"] {
             assert_eq!(session.execute_batch(sql).expect_err(sql).number, 547);
         }

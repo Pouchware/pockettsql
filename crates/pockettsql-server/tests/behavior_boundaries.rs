@@ -1149,3 +1149,20 @@ fn merge_trigger_failure_reverts_base_rows_and_audit_writes() {
     let out = s.execute_batch("SELECT v FROM Items UNION ALL SELECT v FROM Audit").unwrap();
     assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(r) if r.rows==[vec![SqlValue::Int(10)]])), "{out:?}");
 }
+
+#[test]
+fn merge_assignment_subqueries_read_the_pre_write_target() {
+    use SqlValue::Int as I;
+    for source in ["(1),(2),(3)", "(3),(2),(1)"] {
+        let engine = Engine::new(Instance::in_memory().unwrap());
+        let mut s = engine.open_session("master", "sa").unwrap();
+        let out = s.execute_batch(&format!("CREATE TABLE Stock(k INT PRIMARY KEY, qty INT);
+            INSERT Stock VALUES(1,10),(2,20);
+            MERGE Stock AS t USING (VALUES {source}) AS s(k) ON t.k=s.k
+            WHEN MATCHED THEN UPDATE SET qty=(SELECT SUM(x.qty) FROM Stock AS x)+s.k
+            WHEN NOT MATCHED THEN INSERT(k,qty) VALUES(s.k,(SELECT SUM(x.qty) FROM Stock AS x)+s.k);
+            SELECT k,qty FROM Stock ORDER BY k;")).unwrap();
+        let expected = vec![vec![I(1),I(31)],vec![I(2),I(32)],vec![I(3),I(33)]];
+        assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(r) if r.rows==expected)), "{source}: {out:?}");
+    }
+}

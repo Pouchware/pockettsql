@@ -401,13 +401,17 @@ fn write_type_info_with_collation(buf: &mut Vec<u8>, ty: &SqlType, collation: [u
             buf.push(0x24); // GUIDTYPE
             buf.push(16);
         }
-        SqlType::Char(n) => {
-            buf.push(0xE7); // NVARCHARTYPE
-            let bytes_len = ((*n as u32) * 2).clamp(2, 8000) as u16;
-            buf.extend_from_slice(&bytes_len.to_le_bytes());
+        SqlType::Char(n) | SqlType::VarChar(Some(n)) => {
+            buf.push(if matches!(ty, SqlType::Char(_)) { 0xAF } else { 0xA7 });
+            buf.extend_from_slice(&(*n).clamp(1, 8000).to_le_bytes());
             buf.extend_from_slice(&collation);
         }
-        SqlType::VarChar(opt) | SqlType::NVarChar(opt) => {
+        SqlType::VarChar(None) => {
+            buf.push(0xA7);
+            buf.extend_from_slice(&u16::MAX.to_le_bytes());
+            buf.extend_from_slice(&collation);
+        }
+        SqlType::NVarChar(opt) => {
             buf.push(0xE7); // NVARCHARTYPE
             let bytes_len: u16 = match opt {
                 Some(n) => ((*n as u32) * 2).clamp(2, 8000) as u16,
@@ -520,6 +524,20 @@ pub fn encode_return_value_with_max_body(
     buf.extend_from_slice(&0x0001_u16.to_le_bytes()); // Flags (nullable)
     write_type_info(buf, ty);
     write_type_value_with_max_body(buf, ty, val, max_body);
+}
+
+fn write_text(buf: &mut Vec<u8>, ty: &SqlType, text: &str, max_body: usize) {
+    match ty {
+        SqlType::VarChar(None) => write_plp_bytes_aligned(buf, &crate::ansi::encode(text), max_body),
+        SqlType::Char(_) | SqlType::VarChar(Some(_)) => {
+            let encoded = crate::ansi::encode(text);
+            let len = encoded.len().min(8000);
+            buf.extend_from_slice(&(len as u16).to_le_bytes());
+            buf.extend_from_slice(&encoded[..len]);
+        }
+        SqlType::NChar(_) | SqlType::NVarChar(Some(_)) => write_str_utf16le_varlen(buf, text, 8000),
+        _ => write_str_utf16le_plp_aligned(buf, text, max_body),
+    }
 }
 
 pub fn write_type_value(buf: &mut Vec<u8>, ty: &SqlType, val: &SqlValue) {
@@ -649,10 +667,10 @@ pub fn write_type_value_with_max_body(
         }
         SqlType::Char(_) | SqlType::VarChar(Some(_)) | SqlType::NChar(_) | SqlType::NVarChar(Some(_)) => {
             if let SqlValue::String(s) = val {
-                write_str_utf16le_varlen(buf, s, 8000);
+                write_text(buf, ty, s, max_body);
             } else {
                 let s = val.to_display_string();
-                write_str_utf16le_varlen(buf, &s, 8000);
+                write_text(buf, ty, &s, max_body);
             }
         }
         SqlType::VarChar(None)
@@ -665,10 +683,10 @@ pub fn write_type_value_with_max_body(
         | SqlType::Vector(_)
         | SqlType::UserDefined(_) => {
             if let SqlValue::String(s) = val {
-                write_str_utf16le_plp_aligned(buf, s, max_body);
+                write_text(buf, ty, s, max_body);
             } else {
                 let s = val.to_display_string();
-                write_str_utf16le_plp_aligned(buf, &s, max_body);
+                write_text(buf, ty, &s, max_body);
             }
         }
         SqlType::Binary(_) | SqlType::VarBinary(Some(_)) | SqlType::RowVersion => {
@@ -1098,20 +1116,20 @@ pub fn encode_fast_cell_with_max_body(
         | SqlType::VarChar(Some(_))
         | SqlType::NChar(_)
         | SqlType::NVarChar(Some(_)) => match cell {
-            FastCellRef::Str(s) => write_str_utf16le_varlen(buf, s, 8000),
+            FastCellRef::Str(s) => write_text(buf, ty, s, max_body),
             FastCellRef::Int(i) => {
                 let mut cur = std::io::Cursor::new(&mut stack_buf[..]);
                 let _ = write!(cur, "{i}");
                 let pos = cur.position() as usize;
                 let s = std::str::from_utf8(&stack_buf[..pos]).unwrap_or("");
-                write_str_utf16le_varlen(buf, s, 8000);
+                write_text(buf, ty, s, max_body);
             }
             FastCellRef::Float(f) => {
                 let mut cur = std::io::Cursor::new(&mut stack_buf[..]);
                 let _ = write!(cur, "{f}");
                 let pos = cur.position() as usize;
                 let s = std::str::from_utf8(&stack_buf[..pos]).unwrap_or("");
-                write_str_utf16le_varlen(buf, s, 8000);
+                write_text(buf, ty, s, max_body);
             }
             _ => buf.extend_from_slice(&0_u16.to_le_bytes()),
         },
@@ -1124,13 +1142,13 @@ pub fn encode_fast_cell_with_max_body(
         | SqlType::Json
         | SqlType::Vector(_)
         | SqlType::UserDefined(_) => match cell {
-            FastCellRef::Str(s) => write_str_utf16le_plp_aligned(buf, s, max_body),
+            FastCellRef::Str(s) => write_text(buf, ty, s, max_body),
             FastCellRef::Int(i) => {
                 let mut cur = std::io::Cursor::new(&mut stack_buf[..]);
                 let _ = write!(cur, "{i}");
                 let pos = cur.position() as usize;
                 let s = std::str::from_utf8(&stack_buf[..pos]).unwrap_or("");
-                write_str_utf16le_plp_aligned(buf, s, max_body);
+                write_text(buf, ty, s, max_body);
             }
             _ => write_plp_bytes_aligned(buf, &[], max_body),
         },

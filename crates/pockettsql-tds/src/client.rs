@@ -198,6 +198,7 @@ enum WireColKind {
 
 #[derive(Debug, Clone)]
 struct WireCol {
+    utf8: bool,
     meta: ColumnMeta,
     type_id: u8,
     kind: WireColKind,
@@ -619,6 +620,7 @@ fn read_colmetadata(buf: &[u8], pos: &mut usize) -> Result<Vec<WireCol>, SqlErro
         let is_identity = (flags & 0x0010) != 0;
         let type_id = read_u8(buf, pos)?;
         let mut scale_val = 7u8;
+        let mut utf8 = false;
         let (sql_type, kind) = match type_id {
             0x30 => (SqlType::TinyInt, WireColKind::Fixed(1)),
             0x32 => (SqlType::Bit, WireColKind::Fixed(1)),
@@ -700,7 +702,7 @@ fn read_colmetadata(buf: &[u8], pos: &mut usize) -> Result<Vec<WireCol>, SqlErro
             }
             0xA7 | 0xAF => {
                 let mlen = read_u16(buf, pos)?;
-                *pos = pos.saturating_add(5).min(buf.len());
+                utf8 = crate::ansi::is_utf8(read_slice(buf, pos, 5)?);
                 if mlen == 0xFFFF {
                     (SqlType::VarChar(None), WireColKind::Plp)
                 } else if type_id == 0xAF {
@@ -770,6 +772,7 @@ fn read_colmetadata(buf: &[u8], pos: &mut usize) -> Result<Vec<WireCol>, SqlErro
         };
         let col_name = read_b_varchar(buf, pos)?;
         cols.push(WireCol {
+            utf8,
             meta: ColumnMeta::new(col_name, sql_type, nullable, is_identity),
             type_id,
             kind,
@@ -808,7 +811,7 @@ fn read_col_value(buf: &[u8], pos: &mut usize, wc: &WireCol) -> Result<SqlValue,
             0xA5 | 0xAD => SqlType::VarBinary(None),
             _ => SqlType::VarBinary(None),
         };
-        return decode_typed_bytes(&ty, base_type, 7, data);
+        return decode_typed_bytes(&ty, base_type, 7, false, data);
     }
 
     let raw: Option<&[u8]> = match wc.kind {
@@ -841,7 +844,7 @@ fn read_col_value(buf: &[u8], pos: &mut usize, wc: &WireCol) -> Result<SqlValue,
                 if is_unicode {
                     return Ok(SqlValue::String(decode_utf16le(slice)));
                 }
-                return decode_typed_bytes(&wc.meta.sql_type, wc.type_id, wc.scale, slice);
+                return decode_typed_bytes(&wc.meta.sql_type, wc.type_id, wc.scale, wc.utf8, slice);
             }
         }
         WireColKind::Plp => {
@@ -858,56 +861,12 @@ fn read_col_value(buf: &[u8], pos: &mut usize, wc: &WireCol) -> Result<SqlValue,
                 let slice = read_slice(buf, pos, chunk_len)?;
                 acc.extend_from_slice(slice);
             }
-            return decode_typed_bytes(&wc.meta.sql_type, wc.type_id, wc.scale, &acc);
+            return decode_typed_bytes(&wc.meta.sql_type, wc.type_id, wc.scale, wc.utf8, &acc);
         }
     };
     match raw {
         None => Ok(SqlValue::Null),
-        Some(bytes) => decode_typed_bytes(&wc.meta.sql_type, wc.type_id, wc.scale, bytes),
-    }
-}
-
-fn decode_varchar_bytes(bytes: &[u8]) -> String {
-    if let Ok(s) = std::str::from_utf8(bytes) {
-        return s.to_string();
-    }
-    // Windows-1252 / Latin-1 single-byte fallback when non-UTF8
-    bytes
-        .iter()
-        .map(|&b| cp1252_byte_to_char(b))
-        .collect()
-}
-
-fn cp1252_byte_to_char(b: u8) -> char {
-    match b {
-        0x80 => '€',
-        0x82 => '‚',
-        0x83 => 'ƒ',
-        0x84 => '„',
-        0x85 => '…',
-        0x86 => '†',
-        0x87 => '‡',
-        0x88 => 'ˆ',
-        0x89 => '‰',
-        0x8A => 'Š',
-        0x8B => '‹',
-        0x8C => 'Œ',
-        0x8E => 'Ž',
-        0x91 => '‘',
-        0x92 => '’',
-        0x93 => '“',
-        0x94 => '”',
-        0x95 => '•',
-        0x96 => '–',
-        0x97 => '—',
-        0x98 => '˜',
-        0x99 => '™',
-        0x9A => 'š',
-        0x9B => '›',
-        0x9C => 'œ',
-        0x9E => 'ž',
-        0x9F => 'Ÿ',
-        other => other as char,
+        Some(bytes) => decode_typed_bytes(&wc.meta.sql_type, wc.type_id, wc.scale, wc.utf8, bytes),
     }
 }
 
@@ -924,6 +883,7 @@ fn decode_typed_bytes(
     ty: &SqlType,
     type_id: u8,
     scale: u8,
+    utf8: bool,
     bytes: &[u8],
 ) -> Result<SqlValue, SqlError> {
     if matches!(type_id, 0x3C | 0x7A | 0x6E) {
@@ -1025,7 +985,7 @@ fn decode_typed_bytes(
             if matches!(type_id, 0xE7 | 0xEF | 0x63) {
                 Ok(SqlValue::String(decode_utf16le(bytes)))
             } else {
-                Ok(SqlValue::String(decode_varchar_bytes(bytes)))
+                Ok(SqlValue::String(crate::ansi::decode(bytes, utf8)?))
             }
         }
         SqlType::VarBinary(_) | SqlType::Binary(_) => Ok(SqlValue::Binary(bytes.to_vec())),

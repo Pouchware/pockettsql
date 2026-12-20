@@ -17,6 +17,9 @@ exclude = ["fuzz"]
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/Pouchware/pockettsql"
+homepage = "https://pockettsql.com"
+keywords = ["tsql", "sqlite", "sql-server", "database", "tds"]
 
 [workspace.dependencies]
 aes = "0.8"
@@ -51,14 +54,14 @@ uuid = { version = "1", features = ["v4"] }
 webpki-roots = "0.26"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
-pockettsql-types = { path = "crates/pockettsql-types" }
-pockettsql-parser = { path = "crates/pockettsql-parser" }
-pockettsql-catalog = { path = "crates/pockettsql-catalog" }
-pockettsql-binder = { path = "crates/pockettsql-binder" }
-pockettsql-planner = { path = "crates/pockettsql-planner" }
-pockettsql-engine = { path = "crates/pockettsql-engine" }
-pockettsql-tds = { path = "crates/pockettsql-tds" }
-pockettsql-server = { path = "crates/pockettsql-server" }
+pockettsql-types = { version = "=0.1.0", path = "crates/pockettsql-types" }
+pockettsql-parser = { version = "=0.1.0", path = "crates/pockettsql-parser" }
+pockettsql-catalog = { version = "=0.1.0", path = "crates/pockettsql-catalog" }
+pockettsql-binder = { version = "=0.1.0", path = "crates/pockettsql-binder" }
+pockettsql-planner = { version = "=0.1.0", path = "crates/pockettsql-planner" }
+pockettsql-engine = { version = "=0.1.0", path = "crates/pockettsql-engine" }
+pockettsql-tds = { version = "=0.1.0", path = "crates/pockettsql-tds" }
+pockettsql-server = { version = "=0.1.0", path = "crates/pockettsql-server" }
 
 [profile.release]
 lto = "thin"

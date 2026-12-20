@@ -3,6 +3,11 @@ name = "pockettsql-planner"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+description = "Query planning and optimization for PocketTSQL"
+include = ["src/**", "Cargo.toml", "README.md"]
 
 [dependencies]
 ahash = { workspace = true }

@@ -3,6 +3,11 @@ name = "pockettsql-engine"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+description = "Execute T-SQL batches in process with a SQLite-backed Rust database engine"
+include = ["src/**", "Cargo.toml", "README.md"]
 
 [dependencies]
 ahash = { workspace = true }

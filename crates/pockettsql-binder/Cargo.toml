@@ -3,6 +3,11 @@ name = "pockettsql-binder"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+description = "T-SQL name resolution and statement binding for PocketTSQL"
+include = ["src/**", "Cargo.toml", "README.md"]
 
 [dependencies]
 chrono = { workspace = true }

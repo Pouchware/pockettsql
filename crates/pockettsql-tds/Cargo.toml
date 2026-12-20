@@ -3,6 +3,11 @@ name = "pockettsql-tds"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+description = "TDS wire protocol support for PocketTSQL and SQL Server clients"
+include = ["src/**", "Cargo.toml", "README.md"]
 
 [dependencies]
 bytes = { workspace = true }

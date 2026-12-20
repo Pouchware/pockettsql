@@ -3,6 +3,11 @@ name = "pockettsql-types"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+description = "Shared SQL types, values and errors for PocketTSQL"
+include = ["src/**", "Cargo.toml", "README.md"]
 
 [dependencies]
 chrono = { workspace = true }

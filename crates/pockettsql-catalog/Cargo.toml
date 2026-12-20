@@ -3,6 +3,11 @@ name = "pockettsql-catalog"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+description = "SQLite-backed database catalog and schema management for PocketTSQL"
+include = ["src/**", "Cargo.toml", "README.md"]
 
 [dependencies]
 aes = { workspace = true }

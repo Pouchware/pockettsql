@@ -71,9 +71,14 @@ impl SqlValue {
             SqlValue::SmallInt(v) => Ok(Some(*v as i64)),
             SqlValue::Int(v) => Ok(Some(*v as i64)),
             SqlValue::BigInt(v) => Ok(Some(*v)),
-            SqlValue::Real(v) => Ok(Some(*v as i64)),
-            SqlValue::Float(v) => Ok(Some(*v as i64)),
-            SqlValue::Decimal(d) => Ok(Some((d.rescale(0)?.unscaled) as i64)),
+            SqlValue::Real(v) => crate::numeric::truncate_float(f64::from(*v)).map(Some),
+            SqlValue::Float(v) => crate::numeric::truncate_float(*v).map(Some),
+            SqlValue::Decimal(d) => {
+                let factor = 10_i128.checked_pow(u32::from(d.scale))
+                    .ok_or_else(|| SqlError::arithmetic_overflow("Invalid decimal scale"))?;
+                i64::try_from(d.unscaled / factor).map(Some)
+                    .map_err(|_| SqlError::arithmetic_overflow("Arithmetic overflow converting decimal to bigint."))
+            }
             SqlValue::String(s) => {
                 let t = s.trim();
                 if t.is_empty() {
@@ -99,6 +104,8 @@ impl SqlValue {
             SqlValue::SmallInt(v) => Ok(Some(*v != 0)),
             SqlValue::Int(v) => Ok(Some(*v != 0)),
             SqlValue::BigInt(v) => Ok(Some(*v != 0)),
+            SqlValue::Real(f) => Ok(Some(*f != 0.0)),
+            SqlValue::Float(f) => Ok(Some(*f != 0.0)),
             SqlValue::Decimal(d) => Ok(Some(d.unscaled != 0)),
             SqlValue::String(s) => match s.trim().to_ascii_uppercase().as_str() {
                 "1" | "TRUE" => Ok(Some(true)),

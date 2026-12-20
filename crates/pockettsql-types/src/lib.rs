@@ -1,3 +1,4 @@
+mod numeric;
 pub mod collation;
 pub mod decimal;
 pub mod error;

@@ -1,0 +1,60 @@
+use pockettsql_catalog::Instance;
+use pockettsql_engine::{CompiledRowSink, Engine, FastCellRef, FastRpcVal};
+use pockettsql_types::{ColumnMeta, ExecOutput, SqlDecimal, SqlValue};
+
+#[derive(Default)]
+struct Sink(Vec<i64>);
+
+impl CompiledRowSink for Sink {
+    fn on_columns(&mut self, _: &[ColumnMeta]) {}
+    fn on_row_start(&mut self) {}
+    fn on_cell(&mut self, _: &ColumnMeta, cell: FastCellRef<'_>) {
+        match cell {
+            FastCellRef::Int(v) => self.0.push(v),
+            other => panic!("unexpected cell {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn cached_predicates_validate_each_value() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch(
+        "CREATE TABLE KeysForRead(id INT PRIMARY KEY); INSERT KeysForRead VALUES (0),(1),(2)",
+    )
+    .unwrap();
+    let mut sink = Sink::default();
+    let mut run = |v| {
+        s.execute_compiled_select_streaming(
+            "SELECT id FROM KeysForRead WHERE id=@p",
+            "@p TINYINT",
+            &[("@p", v)],
+            false,
+            &mut sink,
+        )
+    };
+    assert_eq!(run(FastRpcVal::Int(1)).unwrap(), Some(1));
+    assert_eq!(run(FastRpcVal::Str("bad")).unwrap_err().number, 245);
+    assert_eq!(run(FastRpcVal::Int(256)).unwrap_err().number, 220);
+    assert_eq!(
+        run(FastRpcVal::Decimal(SqlDecimal::parse("1.9").unwrap())).unwrap(),
+        Some(1)
+    );
+    assert_eq!(sink.0, [1, 1]);
+}
+
+#[test]
+fn cached_writes_never_replace_invalid_parameters_with_zero() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE Saved(v INT)").unwrap();
+    let mut run =
+        |v| s.execute_compiled_dml_fast("INSERT Saved(v) VALUES(@p)", "@p SMALLINT", &[("@p", v)]);
+    assert!(run(FastRpcVal::Int(3)).unwrap().is_some());
+    assert!(run(FastRpcVal::Str("bad")).is_err());
+    assert!(run(FastRpcVal::Int(32768)).is_err());
+    assert!(run(FastRpcVal::Int(4)).unwrap().is_some());
+    let out = s.execute_batch("SELECT v FROM Saved ORDER BY v").unwrap();
+    assert!(out.iter().any(|o| matches!(o,ExecOutput::ResultSet(r) if r.rows == vec![vec![SqlValue::Int(3)],vec![SqlValue::Int(4)]])));
+}

@@ -291,7 +291,7 @@ pub(super) fn register_string_and_convert_udfs(
         if idx < 1 || (idx as usize) >= ctx.len() {
             return Ok(Value::Null);
         }
-        Ok(Value::from(ctx.get_raw(idx as usize)))
+        ctx.get::<Value>(idx as usize)
     })?;
     reg_det(conn, "tsql_sign", 1, |ctx| {
         match ctx.get_raw(0) {
@@ -694,8 +694,7 @@ pub(super) fn register_string_and_convert_udfs(
             ValueRef::Text(t) => !t.is_empty(),
             ValueRef::Blob(b) => !b.is_empty(),
         };
-        let chosen = if cond { ctx.get_raw(1) } else { ctx.get_raw(2) };
-        Ok(Value::from(chosen))
+        ctx.get::<Value>(if cond { 1 } else { 2 })
     })?;
     let rt_conv = Arc::clone(&runtime);
     reg_det(conn, "tsql_convert", -1, move |ctx| {

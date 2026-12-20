@@ -208,6 +208,15 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt) -> Result<(), S
         resolved_col_nullables.push(inferred_nullable);
     }
 
+    // Give inline UNIQUE declarations a named physical table clause so
+    // constraint removal can address just that key, including after reopen.
+    for col in &stmt.columns {
+        if col.is_unique && !col.is_primary_key {
+            let name = col.uq_constraint_name.clone().unwrap_or_else(|| format!("UQ_{table_name}_{}", col.name));
+            col_defs_sql.push(format!("CONSTRAINT {} UNIQUE ({})", sqlite_ident(&name), sqlite_ident(&col.name)));
+        }
+    }
+
     // Add composite PK or non-inline constraints
     if table_pk_cols.len() > 1 {
         let cols: Vec<String> = table_pk_cols.iter().map(|c| sqlite_ident(c)).collect();
@@ -521,7 +530,8 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt) -> Result<(), S
             record_check_constraint(conn, object_id, (idx + 1) as i32, &ck_name, &format!("({ck_sql})"))?;
         }
     }
-    for (idx, constraint) in stmt.constraints.iter().enumerate() {
+    let mut check_counter = 0;
+    for constraint in &stmt.constraints {
         match constraint {
             TableConstraint::ForeignKey {
                 name,
@@ -539,10 +549,11 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt) -> Result<(), S
                 )?;
             }
             TableConstraint::Check { name, expr } => {
+                check_counter += 1;
                 let ck_sql = lower_ddl_expr(expr, conn, &table_col_scope)?;
                 let ck_name = name
                     .clone()
-                    .unwrap_or_else(|| format!("CK_{}_{}", table_name, idx + 1));
+                    .unwrap_or_else(|| format!("CK_{table_name}_{check_counter}"));
                 record_check_constraint(conn, object_id, 0, &ck_name, &format!("({ck_sql})"))?;
             }
             _ => {}
@@ -934,7 +945,7 @@ pub(super) fn build_column_sql_with_scope_named(
     }
     if col.is_primary_key && is_single_pk {
         parts.push("PRIMARY KEY".into());
-    } else if col.is_unique {
+    } else if col.is_unique && table_name_opt.is_none() {
         parts.push("UNIQUE".into());
     }
     if let Some(def_expr) = &col.default {

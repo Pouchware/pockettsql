@@ -46,6 +46,12 @@ try {
 }
 ```
 
+## Integration examples
+
+- [Run a parameterized query through EF Core](/docs/dotnet/)
+- [Bind an integer with Node.js and mssql](/docs/nodejs/)
+- [Connect from Python with python-tds](/docs/python/)
+
 ## Troubleshooting
 
 - **Connection refused** — Wait for the server to report that it is listening. Match the client port to `--port`.

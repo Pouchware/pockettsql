@@ -789,7 +789,8 @@ impl Session {
                 Ok(FlowSignal::None)
             }
             Stmt::CreateView(cv) => {
-                let _ = bind_select(&cv.query, &self.conn, self)?;
+                let source = bind_select(&cv.query, &self.conn, self)?;
+                pockettsql_binder::binder::validate_view_projection(cv, &source.columns)?;
                 let schema = cv.name.schema_name().unwrap_or("dbo");
                 self.run_with_ddl_trigger(
                     "CREATE_VIEW",

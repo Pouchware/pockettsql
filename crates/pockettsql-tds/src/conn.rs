@@ -800,6 +800,7 @@ pub async fn handle_connection_with_limits(
                     max_body,
                     rows: 0,
                     aborted: false,
+                    error: None,
                 };
                 match session.execute_compiled_select_streaming(
                     &sql_scratch,
@@ -945,6 +946,7 @@ pub async fn handle_connection_with_limits(
                         max_body,
                         rows: 0,
                         aborted: false,
+                        error: None,
                     };
                     match session.execute_compiled_select_streaming(
                         fast_exec.stmt_sql,
@@ -1094,6 +1096,7 @@ pub async fn handle_connection_with_limits(
                             max_body,
                             rows: 0,
                             aborted: false,
+                            error: None,
                         };
                         match session.execute_compiled_select_streaming(
                             &sql_scratch,
@@ -1231,6 +1234,7 @@ pub async fn handle_connection_with_limits(
                             max_body,
                             rows: 0,
                             aborted: false,
+                            error: None,
                         };
                         match session.execute_compiled_select_streaming(
                             fast_exec.stmt_sql,
@@ -1493,6 +1497,7 @@ struct TdsDirectRowSink<'a> {
     max_body: usize,
     rows: u64,
     aborted: bool,
+    error: Option<SqlError>,
 }
 
 impl CompiledRowSink for TdsDirectRowSink<'_> {
@@ -1523,12 +1528,21 @@ impl CompiledRowSink for TdsDirectRowSink<'_> {
 
     #[inline]
     fn on_cell(&mut self, col: &ColumnMeta, cell: FastCellRef<'_>) {
-        if encode_fast_column_with_max_body(self.buf, col, cell, self.max_body).is_err() {
+        if self.aborted {
+            return;
+        }
+        if let Err(err) = encode_fast_column_with_max_body(self.buf, col, cell, self.max_body) {
+            self.error = Some(err);
             self.aborted = true;
         }
         if self.rows > 64 || self.buf.len() > 65_536 {
             self.aborted = true;
         }
+    }
+
+    #[inline]
+    fn take_error(&mut self) -> Option<SqlError> {
+        self.error.take()
     }
 
     #[inline]

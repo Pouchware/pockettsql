@@ -102,3 +102,25 @@ fn cached_writes_cannot_bypass_session_rowcount() {
     assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(rs) if rs.rows == vec![vec![SqlValue::Int(1)]])));
     assert!(s.execute_compiled_dml_fast(sql, "@v INT", &args).unwrap().is_some());
 }
+
+#[test]
+fn last_streamed_cell_can_reject_or_fail_without_reporting_success() {
+    struct Reject {
+        reject: bool,
+        error: Option<pockettsql_types::SqlError>,
+    }
+    impl CompiledRowSink for Reject {
+        fn on_columns(&mut self, _: &[ColumnMeta]) {}
+        fn on_row_start(&mut self) {}
+        fn on_cell(&mut self, _: &ColumnMeta, _: FastCellRef<'_>) { self.reject = true; }
+        fn should_abort(&self) -> bool { self.reject }
+        fn take_error(&mut self) -> Option<pockettsql_types::SqlError> { self.error.take() }
+    }
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut session = engine.open_session("master", "sa").unwrap();
+    let mut sink = Reject { reject: false, error: Some(pockettsql_types::SqlError::new(8115, 16, 1, "failed cell")) };
+    let mut run = |sink: &mut Reject| session.execute_compiled_select_streaming("SELECT 1", "", &[], false, sink);
+    assert_eq!(run(&mut sink).unwrap_err().number, 8115);
+    sink.reject = false;
+    assert_eq!(run(&mut sink).unwrap(), None);
+}

@@ -415,3 +415,19 @@ concurrent schedules, trigger firing, permissions, row security, computed
 defaults, output metadata, action expression subqueries and error details.
 The 44 local boundary tests, strict Clippy and 16 local SqlClient tests
 passed including merge_snapshot.sql. Live 2022 and 2025 runs still pending.
+
+### MERGE access and trigger boundaries
+
+Check source reads and declared target actions before mutation, including
+actions that ultimately affect zero rows. Apply target filter predicates
+to both match scans. Group transition rows by action and expose the whole
+statement count to each AFTER trigger. The statement guard covers trigger
+writes. Direct OUTPUT with enabled action triggers fails with 334.
+MERGE with applicable INSTEAD OF triggers is explicitly unsupported.
+Local checks cover permission denial, tenant filtering, empty actions,
+mixed insert/update/delete and rollback on THROW. The SqlClient workload
+merge_events.sql records ordered audit rows and final stock independently
+of trigger firing order. SQL Server 2022/2025 comparisons remain pending,
+including permission combinations, policy block predicates, nested
+triggers and error state. Verify subqueries in action expressions against
+a stable pre-write snapshot before claiming general MERGE compatibility.

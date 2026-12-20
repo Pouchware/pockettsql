@@ -50,6 +50,15 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
         var balances = new List<(int Account, int Entry, decimal Amount, decimal Balance)>();
         var changed = await Execute(conn, Workload("oee_setup.sql"));
         Record(new { changed });
+        await Execute(conn, @"CREATE TABLE EventStock(k INT PRIMARY KEY,v INT);
+            INSERT EventStock VALUES(1,10),(2,20);
+            CREATE TABLE EventAudit(op INT,total INT,old_n INT,new_n INT,old_sum INT,new_sum INT);");
+        foreach (var (op, action) in new[] { (1,"INSERT"), (2,"UPDATE"), (3,"DELETE") })
+            await Execute(conn, $@"CREATE TRIGGER CaptureEvent{op} ON EventStock AFTER {action} AS BEGIN
+                DECLARE @total INT=@@ROWCOUNT;
+                INSERT EventAudit SELECT {op},@total,(SELECT COUNT(*) FROM deleted),(SELECT COUNT(*) FROM inserted),
+                    (SELECT SUM(v) FROM deleted),(SELECT SUM(v) FROM inserted);
+                END");
         foreach (string sql in new[] {
             Workload("oee.sql"),
             Workload("ledger.sql"),
@@ -57,6 +66,7 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
             Workload("fulfillment.sql"),
             Workload("key_metadata.sql"),
             Workload("merge_snapshot.sql"),
+            Workload("merge_events.sql"),
             "MERGE MergeTickets AS t USING (VALUES(1,2),(1,3)) AS s(k,v) ON t.BatchId=s.k WHEN MATCHED THEN UPDATE SET BatchId=s.v;",
             "SELECT Ticket,BatchId,Label FROM MergeTickets ORDER BY Ticket",
             Workload("rowcount.sql"),
@@ -309,6 +319,9 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
         Assert.Contains("{\"row\":[2,40,1]}", actual);
         Assert.Contains("{\"row\":[16,1]}", actual);
         Assert.Contains(actual, entry => entry.Contains("\"Number\":8672"));
+        Assert.Contains("{\"row\":[1,4,0,2,null,77]}", actual);
+        Assert.Contains("{\"row\":[2,4,1,1,10,11]}", actual);
+        Assert.Contains("{\"row\":[3,4,1,0,20,null]}", actual);
         Assert.Equal(2, actual.Count(entry => entry == "{\"row\":[10,1,\"ok\"]}"));
         Assert.Contains("{\"row\":[6,21]}", actual);
         Assert.Contains("{\"row\":[10,2,84]}", actual);

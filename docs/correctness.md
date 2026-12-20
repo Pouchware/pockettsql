@@ -482,3 +482,21 @@ procedure side effect, overflow, width checks and reordered columns.
 TypedOracleTests records procedure errors and checks persisted values.
 Pending live verification includes identity gaps after failure, TOP
 evaluation order, nested procedures, default columns and view triggers.
+
+### OUTPUT access and trigger dispatch
+
+A writer could copy row images to a table without INSERT permission or
+read data through OUTPUT without SELECT. Check the resolved destination
+and authorize the modified object's columns when referenced. Literal-only
+output needs no image access. The current permission model checks whole
+objects. SQL Server column grants and cross-catalog behavior remain open.
+Reject cross-catalog destinations that cannot be validated locally.
+
+[OUTPUT rules](https://learn.microsoft.com/en-us/sql/t-sql/queries/output-clause-transact-sql?view=sql-server-ver17)
+and [errors 330–334](https://learn.microsoft.com/en-us/sql/relational-databases/errors-events/database-engine-events-and-errors-0-to-999?view=sql-server-ver17)
+drive destination eligibility and direct output checks. Use one set of
+images for OUTPUT INTO and triggers. A single scan supplies both images
+of INSTEAD OF UPDATE. Local cases cover both trigger timings and all
+three verbs. SqlClient records denied operations and the final contents
+of the modified, capture and trigger log tables. Live comparison pending.
+Audit temp constraints, CTE/view writes, alias resolution and contention.

@@ -209,6 +209,48 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
         Assert.Equal((byte)255, await value.ExecuteScalarAsync());
     }
 
+    private static async Task OutputAccess(SqlConnection conn, List<string> events)
+    {
+        await Execute(conn, "CREATE TABLE OutputSource(k INT); CREATE TABLE OutputSink(k INT); CREATE TABLE ImageLog(k INT)");
+        await Execute(conn, "INSERT OutputSource VALUES(1),(2); CREATE USER capture_user WITHOUT LOGIN; GRANT INSERT ON OutputSource TO capture_user");
+        async Task Denied(string sql, int number)
+        {
+            var error = await Assert.ThrowsAsync<SqlException>(() => Execute(conn, sql));
+            Assert.Equal(number, error.Number);
+            events.Add($"output-access {error.Number} {error.Class} {error.State}");
+        }
+        await Execute(conn, "EXECUTE AS USER='capture_user'");
+        try
+        {
+            await Denied("INSERT OutputSource OUTPUT inserted.k VALUES(9)", 229);
+            await Denied("INSERT OutputSource OUTPUT 1 INTO OutputSink VALUES(9)", 229);
+        }
+        finally
+        {
+            await Execute(conn, "REVERT");
+        }
+        await Execute(conn, @"CREATE TRIGGER RecordImages ON OutputSource AFTER INSERT,UPDATE,DELETE AS BEGIN
+            INSERT ImageLog SELECT k FROM inserted; INSERT ImageLog SELECT -k FROM deleted; END");
+        await Denied("UPDATE OutputSource SET k=99 OUTPUT deleted.k", 334);
+        await Denied("DELETE ImageLog OUTPUT deleted.k INTO OutputSource WHERE k=99", 331);
+        await Execute(conn, @"INSERT OutputSource OUTPUT inserted.k INTO OutputSink VALUES(3),(4);
+            UPDATE OutputSource SET k=k+10 OUTPUT inserted.k-deleted.k INTO OutputSink WHERE k=1;
+            DELETE OutputSource OUTPUT -deleted.k INTO OutputSink WHERE k=2;");
+        foreach (var (table, expected) in new[] {
+            ("OutputSource", new[] { 3,4,11 }),
+            ("OutputSink", new[] { -2,3,4,10 }),
+            ("ImageLog", new[] { -2,-1,3,4,11 })
+        })
+        {
+            await using var query = new SqlCommand($"SELECT k FROM {table} ORDER BY k", conn);
+            await using var reader = await query.ExecuteReaderAsync();
+            var values = new List<int>();
+            while (await reader.ReadAsync()) values.Add(reader.GetInt32(0));
+            events.Add(JsonSerializer.Serialize(new { table, values }));
+            Assert.Equal(expected, values);
+        }
+    }
+
     private static async Task ProcedureAssignments(SqlConnection conn, List<string> events)
     {
         await Execute(conn, "CREATE TABLE BatchItems(id INT IDENTITY(10,3), n TINYINT, label NVARCHAR(3))");
@@ -286,6 +328,7 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
             var events = await Capture(conn);
             await TriggerAtomicity(conn);
             await OutputAssignments(conn, events);
+            await OutputAccess(conn, events);
             await ProcedureAssignments(conn, events);
             await CatalogScope(conn);
             await using var contender = new SqlConnection(settings.ConnectionString);

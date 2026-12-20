@@ -16,6 +16,8 @@ use crate::lower::{sqlite_ident, sqlite_table_ref};
 
 
 mod alter_index;
+mod nullable_keys;
+pub use nullable_keys::{create_null_guard, remove_null_guard};
 
 pub use alter_index::{
     execute_alter_table, execute_create_index, execute_create_index_on_meta,
@@ -296,48 +298,6 @@ pub fn execute_create_table(conn: &Connection, stmt: &CreateTableStmt) -> Result
 
     let object_id = conn.last_insert_rowid();
 
-    // SQLite allows repeated NULLs in UNIQUE keys. Keep its ordinary index for
-    // lookups and foreign keys, and enforce only the missing NULL cases here.
-    let unique_keys = stmt.columns.iter()
-        .filter(|c| c.is_unique && !c.is_primary_key)
-        .map(|c| std::slice::from_ref(&c.name))
-        .chain(stmt.constraints.iter().filter_map(|constraint| match constraint {
-            TableConstraint::Unique { columns, .. } => Some(columns.as_slice()),
-            _ => None,
-        }));
-    for (ordinal, columns) in unique_keys.enumerate() {
-        let mut terms = Vec::new();
-        let mut predicate = Vec::new();
-        for column in columns {
-            let i = stmt.columns.iter().position(|c| c.name.eq_ignore_ascii_case(column))
-                .ok_or_else(|| SqlError::internal("Unknown UNIQUE key column"))?;
-            let id = sqlite_ident(column);
-            if resolved_col_nullables[i] == Some(false) || table_pk_cols.iter().any(|pk| pk.eq_ignore_ascii_case(column)) {
-                terms.push(id);
-                continue;
-            }
-            // The discriminator keeps NULL distinct from a real zero or empty string.
-            predicate.push(format!("{id} IS NULL"));
-            terms.push(format!("({id} IS NULL)"));
-            let collation = if resolved_col_types[i].is_string() {
-                let name = stmt.columns[i].collation.as_deref()
-                    .and_then(canonical_collation_name).unwrap_or("SQL_Latin1_General_CP1_CI_AS");
-                format!(" COLLATE {}", sqlite_ident(name))
-            } else {
-                String::new()
-            };
-            terms.push(format!("IFNULL({id}, 0){collation}"));
-        }
-        if !predicate.is_empty() {
-            let (schema, table) = phys.split_once('.').unwrap_or(("main", &phys));
-            let index = sqlite_ident(&format!("__uq_null_{object_id}_{ordinal}"));
-            conn.execute_batch(&format!(
-                "CREATE UNIQUE INDEX {}.{index} ON {} ({}) WHERE {}",
-                sqlite_ident(schema), sqlite_ident(table), terms.join(", "), predicate.join(" OR ")
-            )).map_err(|e| SqlError::internal(format!("UNIQUE key creation failed: {e}")))?;
-        }
-    }
-
     for (idx, col) in stmt.columns.iter().enumerate() {
         let col_ty = &resolved_col_types[idx];
         let is_pk = table_pk_cols
@@ -439,6 +399,11 @@ pub fn execute_create_table(conn: &Connection, stmt: &CreateTableStmt) -> Result
         }
     }
 
+    let unique_meta = if stmt.columns.iter().any(|c| c.is_unique) || uq_counter > 0 {
+        Some(find_table(conn, schema_name, table_name)?.ok_or_else(|| SqlError::invalid_object(table_name))?)
+    } else {
+        None
+    };
     let mut next_index_id = 1i32;
     if !table_pk_cols.is_empty() {
         let pk_name = pk_custom_name.unwrap_or_else(|| format!("PK_{table_name}"));
@@ -467,6 +432,9 @@ pub fn execute_create_table(conn: &Connection, stmt: &CreateTableStmt) -> Result
     for (col_idx, col) in stmt.columns.iter().enumerate() {
         if col.is_unique && !col.is_primary_key {
             let uq_name = format!("UQ_{table_name}_{}", col.name);
+            if let Some(meta) = &unique_meta {
+                create_null_guard(conn, meta, &uq_name, std::slice::from_ref(&col.name), None, true)?;
+            }
             let idx_id = next_index_id;
             conn.execute(
                 "INSERT INTO __sys_indexes (object_id, index_id, name, is_unique, is_primary_key, is_unique_constraint, columns_json) VALUES (?1, ?2, ?3, 1, 0, 1, ?4)",
@@ -488,6 +456,9 @@ pub fn execute_create_table(conn: &Connection, stmt: &CreateTableStmt) -> Result
             let uq_name = name
                 .clone()
                 .unwrap_or_else(|| format!("UQ_{table_name}_{rec_uq_counter}"));
+            if let Some(meta) = &unique_meta {
+                create_null_guard(conn, meta, &uq_name, columns, None, true)?;
+            }
             let idx_id = next_index_id;
             conn.execute(
                 "INSERT INTO __sys_indexes (object_id, index_id, name, is_unique, is_primary_key, is_unique_constraint, columns_json) VALUES (?1, ?2, ?3, 1, 0, 1, ?4)",

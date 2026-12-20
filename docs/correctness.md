@@ -107,3 +107,23 @@ local regression results. See [test commands](testing.md).
   isolation during contention, lock admission races, cancellation, schema
   invalidation, and multi-file crash recovery. Verify ANSI code pages beyond
   CP1252 and best-fit mappings independently. All live profiles remain pending.
+
+## Snapshot retention and connection reset
+
+- Keep a version pin until commit, rollback or session drop. Registration
+  and version publication share a mutex. Above 200,000 tracked keys, collect
+  only versions invisible to every outstanding reader. Long snapshots can
+  retain more memory. Compiled writes fall back while a pin is active.
+  Registration racing an already admitted write remains unverified.
+- Do not use partial rowid probe results for lock admission. An incomplete
+  probe uses the table lock. Table-level versus row-level snapshot conflict
+  tracking still needs independent validation.
+- Autocommit trigger writes use a session transaction so nested BEGIN and
+  COMMIT see the enclosing statement. Babelfish JDBC/BABEL-2079 covers this.
+- Switching databases via USE during an open transaction is unsupported
+  and raises PocketTSQL error 50000 before replacing the connection. A
+  failed reset must prevent dispatch of the associated request. The inline
+  path closes the connection on failure. Buffered dispatch sends an error.
+- Checked TDS encoders reject invalid GUID and temporal representations and
+  overlong binary payloads. Legacy datetime metadata, fractional scales,
+  variant properties and RPC return status remain open.

@@ -784,26 +784,35 @@ pub(super) fn register_string_and_convert_udfs(
         Ok(Value::Integer(a % b))
     })?;
 
-    reg_det(conn, "tsql_check_str_len", 8, |ctx| {
+    use rusqlite::types::ToSqlOutput::{Arg, Owned};
+    // Arg(0) asks SQLite to return the original value. Do not build owned
+    // strings or fetch the database name just to prove that a value fits.
+    let rt_width = Arc::clone(&runtime);
+    reg_fn(conn, "tsql_check_str_len", 7, move |ctx| {
         let raw = ctx.get_raw(0);
         if matches!(raw, ValueRef::Null) {
-            return Ok(Value::Null);
+            return Ok(Arg(0));
         }
-        let s = value_ref_to_string(raw);
+        let s = match raw {
+            ValueRef::Text(bytes) => String::from_utf8_lossy(bytes),
+            _ => std::borrow::Cow::Owned(value_ref_to_string(raw)),
+        };
         let limit = ctx.get::<u16>(1)?;
-        let unicode = ctx.get::<bool>(6)?;
-        let fixed = ctx.get::<bool>(7)?;
+        let unicode = ctx.get::<bool>(5)?;
+        let fixed = ctx.get::<bool>(6)?;
         let max_len = usize::from(limit);
         let prefix = if unicode {
             SqlType::NVarChar(Some(limit)).variable_text_prefix(&s).expect("bounded NVARCHAR")
+        } else if s.len() <= max_len {
+            &s
         } else {
             &s[..s.char_indices().nth(max_len).map_or(s.len(), |(i, _)| i)]
         };
         if !s[prefix.len()..].trim_matches(' ').is_empty() {
-            let db = value_ref_to_string(ctx.get_raw(2));
-            let stbl = value_ref_to_string(ctx.get_raw(3));
-            let col = value_ref_to_string(ctx.get_raw(4));
-            let compat = ctx.get::<i64>(5).unwrap_or(160);
+            let db = rt_width.read().db_name.clone();
+            let stbl = value_ref_to_string(ctx.get_raw(2));
+            let col = value_ref_to_string(ctx.get_raw(3));
+            let compat = ctx.get::<i64>(4)?;
             if compat >= 150 {
                 let trunc = prefix;
                 return Err(tsql_udf_err(
@@ -821,26 +830,26 @@ pub(super) fn register_string_and_convert_udfs(
             let used = if unicode { prefix.encode_utf16().count() } else { prefix.chars().count() };
             let mut padded = prefix.to_owned();
             padded.extend(std::iter::repeat_n(' ', max_len - used));
-            return Ok(Value::Text(padded));
+            return Ok(Owned(Value::Text(padded)));
         }
         if prefix.len() != s.len() {
-            return Ok(Value::Text(prefix.to_owned()));
+            return Ok(Owned(Value::Text(prefix.to_owned())));
         }
-        Ok(value_ref_to_owned(raw))
+        Ok(Arg(0))
     })?;
 
-    reg_det(conn, "tsql_check_bin_len", 7, |ctx| {
+    reg_fn(conn, "tsql_check_bin_len", 6, move |ctx| {
             let raw = ctx.get_raw(0);
             if matches!(raw, ValueRef::Null) {
-                return Ok(Value::Null);
+                return Ok(Arg(0));
             }
-            let max_len = ctx.get::<i64>(1).unwrap_or(0).max(0) as usize;
-            let is_fixed = ctx.get::<i64>(2).unwrap_or(0) != 0;
-            let db = value_ref_to_string(ctx.get_raw(3));
-            let stbl = value_ref_to_string(ctx.get_raw(4));
-            let col = value_ref_to_string(ctx.get_raw(5));
-            let compat = ctx.get::<i64>(6).unwrap_or(160);
-
+            let max_len = usize::from(ctx.get::<u16>(1)?);
+            let is_fixed = ctx.get::<bool>(2)?;
+            if let ValueRef::Blob(data) = raw
+                && (data.len() == max_len || (!is_fixed && data.len() < max_len))
+            {
+                return Ok(Arg(0));
+            }
             let (mut bytes, is_int) = match raw {
                 ValueRef::Blob(b) => (b.to_vec(), false),
                 ValueRef::Integer(i) => {
@@ -852,11 +861,14 @@ pub(super) fn register_string_and_convert_udfs(
                 }
                 ValueRef::Text(t) => (t.to_vec(), false),
                 ValueRef::Real(f) => (f.to_be_bytes().to_vec(), false),
-                ValueRef::Null => return Ok(Value::Null),
+                ValueRef::Null => return Ok(Arg(0)),
             };
 
             if bytes.len() > max_len {
-                if compat >= 150 {
+                if ctx.get::<i64>(5)? >= 150 {
+                    let db = runtime.read().db_name.clone();
+                    let stbl = value_ref_to_string(ctx.get_raw(3));
+                    let col = value_ref_to_string(ctx.get_raw(4));
                     return Err(tsql_udf_err(
                         2628,
                         16,
@@ -882,7 +894,7 @@ pub(super) fn register_string_and_convert_udfs(
                     bytes.resize(max_len, 0);
                 }
             }
-            Ok(Value::Blob(bytes))
+            Ok(Owned(Value::Blob(bytes)))
         },
     )?;
 

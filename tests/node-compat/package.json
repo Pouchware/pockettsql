@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "dependencies": {
-    "mssql": "^11.0.1",
-    "tedious": "^18.6.1"
+    "mssql": "^12.8.9",
+    "tedious": "^20.6.0"
   }
 }

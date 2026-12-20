@@ -110,6 +110,8 @@ MSSQL_SA_PASSWORD='LocalDemo42!' pockettsql-server \
 | Local development | Replace `--memory` with `--data-dir ./data`. Restart with the same directory to reopen your databases. |
 | Embedded Rust application | Create an `Instance`, open an engine session, and execute batches in-process. See the [Rust integration test](crates/pockettsql-engine/tests/engine_core_test.rs). |
 
+When using `ROWVERSION`, keep the hidden `.pockettsql-rowversions.sqlite` file with your data directory. It reserves values across crashes. A database-only backup omits these reservations. After restoring to a different directory, refresh any saved concurrency tokens before writing. See the [recovery notes](docs/correctness.md#recovery-of-in-flight-allocations-after-process-death).
+
 ### Build with Docker
 
 Build the [image](Dockerfile) from the repository root. Stop the quick-start server first to free port 14333.

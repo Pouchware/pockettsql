@@ -597,7 +597,7 @@ Warm debug Go UPDATE OUTPUT benchmark during Rust tests measured
 0.92/0.76 ms for a single row on 10k/50k and 130/511 ms for all rows.
 Mixed bulk results merit isolated measurements before release.
 
-### Open defect — in-flight token reuse across process death
+### Recovery of in-flight allocations after process death
 
 Five post-acknowledgment restart runs restored the original row and
 did not reuse the aborted token. Killing the server while the client
@@ -607,11 +607,30 @@ were 1, 2, 1, 2. The row is restored correctly. The uncommitted watermark
 is lost with the write. This is a local concurrency risk. Live SQL Server
 comparison is still required.
 
+Directory-backed databases now have a persistent random allocation
+domain in the catalog. The storage trigger passes it and the current
+counter to a non-deterministic SQLite function registered on session
+and writer connections. A separate SQLite file in the same directory
+records the inclusive high watermark per domain. Each range of up to
+4,096 values commits under BEGIN IMMEDIATE and synchronous FULL before
+its first use. Issuing a token advances the shared in-process position
+even if the calling statement aborts. A stale range is skipped if the
+stored counter overtakes it. The signed storage ceiling is checked.
+Unused ranges can leave gaps on restart or connection churn.
+
 From tests/go-compat with the debug server built, run
-`POCKETTSQL_CRASH_PROBE=1 go test -run TestInFlightWatermarkCrash -count=3 .`.
-This opt-in failure is excluded from the default Go result. The probe
-kills only its own child inside an isolated test database. A recovery
-design must reserve durable non-overlapping ranges before exposing
-tokens, coordinate multiple openers, bound overflow and handle database
-rename, backup and restore. Merely adding one on startup can reuse the
-second token from an interrupted batch.
+`go test -run Watermark -count=3 .`. The default suite now includes
+both SIGKILL schedules, a single UPDATE and an UPDATE followed by
+5,000 INSERTs inside the interrupted transaction. It verifies the
+pre-crash count, restored row, and a next token above the observed one.
+All three runs passed locally, including a blocked reservation store
+that must reject the write atomically. The Rust allocation test covers
+disjoint range holders and exhaustion. Neither test simulates power
+loss or establishes SQL Server parity.
+
+The file contains random domain IDs and integer limits, outside the
+database's TDE file. Keep it with the data directory. The domain moves
+with the database on rename. Database-only backups retain committed
+values but do not include reservations. Cross-directory restore, loss
+of the allocation file, concurrent independent server processes,
+temporary counters and exact @@DBTS visibility need separate validation.

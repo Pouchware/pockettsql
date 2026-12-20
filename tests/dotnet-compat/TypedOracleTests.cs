@@ -262,6 +262,32 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
         }
     }
 
+    private static async Task CopyIdentity(SqlConnection conn, List<string> events)
+    {
+        await Execute(conn, @"CREATE TABLE SeedSource(k INT IDENTITY(10,3) PRIMARY KEY,v INT);
+            INSERT SeedSource(v) VALUES(1),(2),(3)");
+        foreach (var (name, projection, filter) in new[] {
+            ("RenamedSeed","a.v,a.k AS n",""),
+            ("FilteredSeed","a.*","WHERE a.v<3"),
+            ("EmptySeed","*","WHERE 1=0"),
+            ("#SessionSeed","a.v,a.k AS n","")
+        })
+        {
+            await Execute(conn, $"SELECT {projection} INTO {name} FROM SeedSource a {filter}");
+            var key = projection.Contains("AS n") ? "n" : "k";
+            await using var insert = new SqlCommand(
+                $"INSERT {name}(v) OUTPUT inserted.{key} VALUES(4)", conn);
+            var next = Assert.IsType<int>(await insert.ExecuteScalarAsync());
+            events.Add(JsonSerializer.Serialize(new { copy = name, next }));
+        }
+        await Execute(conn, @"SELECT k AS firstId,k AS otherId INTO RepeatedSeed FROM SeedSource;
+            INSERT RepeatedSeed VALUES(1,1);
+            SELECT a.k AS n INTO JoinedSeed FROM SeedSource a JOIN SeedSource b ON a.k=b.k;
+            INSERT JoinedSeed VALUES(1);
+            SELECT k AS n INTO UnionSeed FROM SeedSource UNION ALL SELECT 9;
+            INSERT UnionSeed VALUES(1)");
+    }
+
     private static async Task OutputAssignments(SqlConnection conn, List<string> events)
     {
         await Execute(conn, @"CREATE TABLE OutputKeys(n INT);
@@ -429,6 +455,7 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
             await TriggerAtomicity(conn);
             await OutputAssignments(conn, events);
             await CheckRowVersions(conn, events);
+            await CopyIdentity(conn, events);
             await OutputAccess(conn, events);
             await ProcedureAssignments(conn, events);
             await CatalogScope(conn);

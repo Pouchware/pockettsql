@@ -131,3 +131,24 @@ test('temp table, Turkish_CI_AS, AT TIME ZONE, JSON and XML', async () => {
   assert.equal(res.recordset[0].XmlV, 'world');
   assert.ok(res.recordset[0].TzIso.includes('+03:00'));
 });
+
+test('copied identity and rowversion columns keep independent generators', async () => {
+  const res = await pool.request().batch(`
+    CREATE TABLE dbo.NodeSource (Id INT IDENTITY(30,-4), V INT, Stamp ROWVERSION);
+    INSERT dbo.NodeSource(V) VALUES (1),(2);
+    SELECT V, Id AS CopiedId, Stamp INTO #NodeReplica FROM dbo.NodeSource;
+    INSERT #NodeReplica(V) OUTPUT inserted.CopiedId VALUES (3);
+    INSERT #NodeReplica(V) OUTPUT inserted.CopiedId VALUES (4);
+    UPDATE #NodeReplica SET V=V OUTPUT deleted.Stamp, inserted.Stamp AS NewStamp WHERE V=1;
+    SELECT Id, Stamp FROM dbo.NodeSource WHERE V=1;
+    SELECT CopiedId, Stamp FROM #NodeReplica WHERE V=1;
+  `);
+  assert.equal(res.recordsets.length, 5);
+  const [[third], [fourth], [change], [original], [copy]] = res.recordsets;
+  assert.deepEqual([third.CopiedId, fourth.CopiedId], [22, 18]);
+  assert.equal(copy.CopiedId, original.Id);
+  assert.equal(original.Stamp.length, 8);
+  assert.deepEqual(change.Stamp, original.Stamp);
+  assert.notDeepEqual(change.NewStamp, original.Stamp);
+  assert.deepEqual(copy.Stamp, change.NewStamp);
+});

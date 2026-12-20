@@ -195,3 +195,10 @@ row sets and the count map. This catches changes after decoding but cannot
 detect a consistently misdecoded archive, missing input files, or an error
 in the source model. A successful local comparison does not certify DacFx
 or SQL Server interoperability.
+
+Archive preflight rejects unmatched BCP members and ambiguous table mappings.
+Dry runs and replacements decode every mapped member and check literal
+conversion before opening the destination. Replacement therefore reads the
+members twice. This assumes an unchanged archive. It does not provide an
+atomic database swap. DDL, constraints or I/O failures during loading can
+still leave an incomplete replacement. Keep a backup until verification.

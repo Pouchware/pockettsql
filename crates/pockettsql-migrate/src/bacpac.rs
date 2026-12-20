@@ -34,6 +34,19 @@ pub struct BacpacMigrateOptions {
     pub strict_modules: bool,
 }
 
+fn read_member(
+    archive: &mut ZipArchive<File>,
+    index: usize,
+    columns: &[&ColumnDef],
+) -> Result<Vec<Vec<SqlValue>>, SqlError> {
+    let mut member = archive.by_index(index)
+        .map_err(|e| SqlError::internal(format!("Failed opening BCP member {index}: {e}")))?;
+    let mut raw = Vec::new();
+    member.read_to_end(&mut raw)
+        .map_err(|e| SqlError::internal(format!("Failed reading BCP member {index}: {e}")))?;
+    decode_bcp_rows(&raw, columns)
+}
+
 pub fn migrate_bacpac(opts: &BacpacMigrateOptions) -> Result<MigrationReport, SqlError> {
     let f = File::open(&opts.input_path).map_err(|e| {
         SqlError::internal(format!(
@@ -70,6 +83,56 @@ pub fn migrate_bacpac(opts: &BacpacMigrateOptions) -> Result<MigrationReport, Sq
 
     let migrated = parse_bacpac_model(&db_name, &model_xml)?;
 
+    let mut bcp_map = HashMap::new();
+    for t in &migrated.tables {
+        bcp_map.insert(format!("{}.{}", t.schema, t.name).to_ascii_lowercase(), Vec::new());
+    }
+    let mut models = 0;
+    for i in 0..archive.len() {
+        let entry = archive.by_index(i)
+            .map_err(|e| SqlError::internal(format!("Failed scanning ZIP index {i}: {e}")))?;
+        let name = entry.name()
+            .map_err(|e| SqlError::internal(format!("Invalid ZIP entry {i}: {e}")))?;
+        let path = name.to_ascii_lowercase();
+        if path == "model.xml" {
+            models += 1;
+        }
+        if !path.ends_with(".bcp") {
+            continue;
+        }
+        let (dir, _) = path.strip_prefix("data/")
+            .and_then(|p| p.split_once('/'))
+            .filter(|(_, file)| !file.contains('/'))
+            .ok_or_else(|| SqlError::internal(format!("Unsupported BCP path '{name}'.")))?;
+        let files = bcp_map.get_mut(dir)
+            .ok_or_else(|| SqlError::internal(format!("Unmapped BCP member '{name}'.")))?;
+        files.push((path, i));
+    }
+    if models != 1 {
+        return Err(SqlError::internal("Ambiguous BACPAC model.xml."));
+    }
+    for files in bcp_map.values_mut() {
+        files.sort_unstable();
+        if files.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+            return Err(SqlError::internal("Duplicate BCP member path."));
+        }
+    }
+    // Validate input before --replace can drop a database. Re-read each
+    // member on import rather than retaining the entire archive in memory.
+    if opts.dry_run || opts.replace {
+        for t in &migrated.tables {
+            let key = format!("{}.{}", t.schema, t.name).to_ascii_lowercase();
+            let cols: Vec<_> = t.columns.iter().filter(|c| c.is_loadable()).collect();
+            for (_, index) in &bcp_map[&key] {
+                for row in read_member(&mut archive, *index, &cols)? {
+                    for (value, col) in row.iter().zip(&cols) {
+                        crate::ddl_emit::format_sql_literal(value, col)?;
+                    }
+                }
+            }
+        }
+    }
+
     if opts.dry_run {
         return Ok(MigrationReport {
             mode: "bacpac".to_string(),
@@ -82,34 +145,13 @@ pub fn migrate_bacpac(opts: &BacpacMigrateOptions) -> Result<MigrationReport, Sq
     let engine = Engine::new(inst);
     let mut sess = create_target_database(&engine, &migrated, opts.replace)?;
 
-    // Collect Data/<schema>.<table>/*.BCP entry names grouped by lowercase schema.table
-    let mut bcp_map: HashMap<String, Vec<String>> = HashMap::new();
-    for i in 0..archive.len() {
-        let entry = archive
-            .by_index(i)
-            .map_err(|e| SqlError::internal(format!("Failed scanning ZIP index {i}: {e}")))?;
-        let name = entry.name().map_err(|e| SqlError::internal(format!("Invalid ZIP entry {i}: {e}")))?.into_owned();
-        if let Some(rest) = name.strip_prefix("Data/")
-            && rest.to_ascii_lowercase().ends_with(".bcp")
-            && let Some((dir, _file)) = rest.split_once('/')
-        {
-            bcp_map
-                .entry(dir.to_ascii_lowercase())
-                .or_default()
-                .push(name);
-        }
-    }
-    for list in bcp_map.values_mut() {
-        list.sort();
-    }
-
     let mut table_max_ids = Vec::with_capacity(migrated.tables.len());
     let mut table_summaries = Vec::with_capacity(migrated.tables.len());
     let batch_sz = opts.batch_size.max(1);
 
     for t in &migrated.tables {
         let key = format!("{}.{}", t.schema, t.name).to_ascii_lowercase();
-        let bcp_files = bcp_map.get(&key).cloned().unwrap_or_default();
+        let bcp_files = &bcp_map[&key];
         let loadable: Vec<&ColumnDef> = t.columns.iter().filter(|c| c.is_loadable()).collect();
         let mut total_rows = 0usize;
         let mut max_id: Option<i64> = None;
@@ -117,18 +159,8 @@ pub fn migrate_bacpac(opts: &BacpacMigrateOptions) -> Result<MigrationReport, Sq
         // Archive members need not follow key order. Retain decoded rows
         // only for explicit verification and compare the entire multiset.
         let mut expected = Vec::new();
-        for bcp_entry in bcp_files {
-            let mut raw = Vec::new();
-            {
-                let mut zf = archive.by_name(&bcp_entry).map_err(|e| {
-                    SqlError::internal(format!("Failed reading BCP '{bcp_entry}': {e}"))
-                })?;
-                zf.read_to_end(&mut raw).map_err(|e| {
-                    SqlError::internal(format!("Failed reading BCP bytes '{bcp_entry}': {e}"))
-                })?;
-            }
-            let decoded = decode_bcp_rows(&raw, &loadable)?;
-            drop(raw);
+        for (_, index) in bcp_files {
+            let decoded = read_member(&mut archive, *index, &loadable)?;
             total_rows += decoded.len();
             for chunk in decoded.chunks(batch_sz) {
                 load_table_rows_batch(&mut sess, t, &loadable, chunk, &mut max_id)?;
@@ -622,7 +654,9 @@ pub fn parse_bacpac_model(db_name: &str, model_xml: &str) -> Result<MigratedData
                             }
                         }
                         let key = format!("{schema}.{name}").to_ascii_lowercase();
-                        table_idx_by_key.insert(key, tables.len());
+                        if table_idx_by_key.insert(key, tables.len()).is_some() {
+                            return Err(SqlError::internal("Ambiguous BACPAC schema.table mapping."));
+                        }
                         tables.push(TableDef {
                             schema,
                             name,

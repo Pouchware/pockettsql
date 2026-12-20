@@ -114,7 +114,7 @@ enum Command {
         #[arg(long, default_value_t = false)]
         replace: bool,
 
-        /// Inspect model.xml and validate DDL/modules without writing target DB files.
+        /// Check model, archive mappings and BCP values without writing target DB files.
         #[arg(long, default_value_t = false)]
         dry_run: bool,
 

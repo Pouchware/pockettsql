@@ -910,3 +910,42 @@ async fn live_migration_rename_db_and_exclude_table_data() {
 
     srv_handle.abort();
 }
+
+#[test]
+fn archive_preflight_rejects_unmapped_ambiguous_or_truncated_input_before_replace() {
+    let dir = TempDirGuard::new("bcp_preflight");
+    let input_path = dir.path().join("broken.bacpac");
+    let data_dir = dir.path().join("untouched");
+    let table = r#"<Element Type="SqlTable" Name="[dbo].[T]">
+        <Relationship Name="Columns"><Entry><Element Type="SqlSimpleColumn" Name="[dbo].[T].[id]">
+        <Relationship Name="TypeSpecifier"><Entry><Element Type="SqlTypeSpecifier">
+        <Relationship Name="Type"><Entry><References Name="[int]"/></Entry></Relationship>
+        </Element></Entry></Relationship></Element></Entry></Relationship></Element>"#;
+    for (extra, member, message) in [
+        ("", "Data/dbo.Missing/1.BCP", "Unmapped"),
+        (table, "Data/dbo.T/1.BCP", "Ambiguous"),
+        ("", "Data/dbo.T/1.BCP", "Unexpected EOF"),
+    ] {
+        let mut zip = ZipWriter::new(File::create(&input_path).unwrap());
+        let opt = SimpleFileOptions::default();
+        zip.start_file("model.xml", opt).unwrap();
+        write!(zip, "<DataSchemaModel><Model>{table}{extra}</Model></DataSchemaModel>").unwrap();
+        zip.start_file(member, opt).unwrap();
+        zip.write_all(&[4, 1]).unwrap();
+        zip.finish().unwrap();
+        for dry_run in [true, false] {
+            let err = migrate_bacpac(&BacpacMigrateOptions {
+                input_path: input_path.clone(),
+                database: Some("Existing".into()),
+                data_dir: data_dir.clone(),
+                replace: true,
+                dry_run,
+                verify: false,
+                batch_size: 1,
+                strict_modules: false,
+            }).unwrap_err();
+            assert!(err.to_string().contains(message), "{err}");
+            assert!(!data_dir.exists());
+        }
+    }
+}

@@ -166,9 +166,16 @@ impl TransitionOutput {
         deleted: &[Vec<SqlValue>],
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
-        for i in 0..inserted.len().max(deleted.len()) {
-            self.push(
+        let count = inserted.len().max(deleted.len());
+        self.rows.reserve(count);
+        let mut stmt = session
+            .conn()
+            .prepare_cached(&self.sql)
+            .map_err(|e| session.map_err(e))?;
+        for i in 0..count {
+            self.push_bound(
                 session,
+                &mut stmt,
                 inserted.get(i).map(Vec::as_slice),
                 deleted.get(i).map(Vec::as_slice),
                 None,
@@ -188,6 +195,17 @@ impl TransitionOutput {
             .conn()
             .prepare_cached(&self.sql)
             .map_err(|e| session.map_err(e))?;
+        self.push_bound(session, &mut stmt, new, old, source)
+    }
+
+    fn push_bound(
+        &mut self,
+        session: &Session,
+        stmt: &mut rusqlite::Statement<'_>,
+        new: Option<&[SqlValue]>,
+        old: Option<&[SqlValue]>,
+        source: Option<(&[SqlValue], &str)>,
+    ) -> Result<(), SqlError> {
         let mut slot = 1;
         let mut bind = |value: &SqlValue| -> Result<(), SqlError> {
             // SQLite omits trailing unused parameters and leaves holes between numbered ones.

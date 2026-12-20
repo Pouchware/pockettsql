@@ -581,6 +581,38 @@ fn write_numeric(buf: &mut Vec<u8>, ty: &SqlType, value: &SqlValue, variant: boo
     }
 }
 
+fn write_binary(buf: &mut Vec<u8>, ty: &SqlType, raw: &[u8], max_body: usize) -> Result<(), SqlError> {
+    let limit = match ty {
+        SqlType::VarBinary(None) => {
+            write_plp_bytes_aligned(buf, raw, max_body);
+            return Ok(());
+        }
+        SqlType::Binary(n) | SqlType::VarBinary(Some(n)) => (*n).clamp(1, 8000),
+        SqlType::RowVersion => 8,
+        _ => return Err(SqlError::internal("Unexpected binary type.")),
+    };
+    if raw.len() > usize::from(limit) {
+        return Err(SqlError::internal("Binary payload exceeds declared width."));
+    }
+    buf.extend_from_slice(&(raw.len() as u16).to_le_bytes());
+    buf.extend_from_slice(raw);
+    Ok(())
+}
+
+fn write_time(buf: &mut Vec<u8>, ty: &SqlType, t: chrono::NaiveTime) -> Result<(), SqlError> {
+    let SqlType::Time(s) = ty else { return Err(SqlError::internal("Expected TIME type.")); };
+    let scale = (*s).min(7);
+    let nbytes: usize = match scale {
+        0..=2 => 3,
+        3..=4 => 4,
+        _ => 5,
+    };
+    let ticks = ticks_100ns_in_day(t) / 10_u64.pow(7 - scale as u32);
+    buf.push(nbytes as u8);
+    buf.extend_from_slice(&ticks.to_le_bytes()[..nbytes]);
+    Ok(())
+}
+
 pub fn write_type_value(buf: &mut Vec<u8>, ty: &SqlType, val: &SqlValue) -> Result<(), SqlError> {
     write_type_value_with_max_body(buf, ty, val, DEFAULT_TDS_MAX_BODY)?;
     Ok(())
@@ -640,7 +672,7 @@ pub fn write_type_value_with_max_body(
             let bytes = match val {
                 SqlValue::Guid(g) => *g,
                 SqlValue::Binary(b) if b.len() == 16 => b.as_slice().try_into().unwrap(),
-                other => pockettsql_types::parse_guid_str(&other.to_display_string()).unwrap_or([0; 16]),
+                other => pockettsql_types::parse_guid_str(&other.to_display_string())?,
             };
             buf.push(16);
             buf.extend_from_slice(&guid_to_bytes_le(bytes));
@@ -669,33 +701,23 @@ pub fn write_type_value_with_max_body(
                 write_text(buf, ty, &s, max_body);
             }
         }
-        SqlType::Binary(_) | SqlType::VarBinary(Some(_)) | SqlType::RowVersion => {
-            let raw = match val {
-                SqlValue::Binary(b) => b.as_slice(),
-                _ => &[],
+        SqlType::Binary(_) | SqlType::VarBinary(_) | SqlType::RowVersion => {
+            let SqlValue::Binary(raw) = val else {
+                return Err(SqlError::internal("Expected binary value."));
             };
-            let len = raw.len().min(8000);
-            buf.extend_from_slice(&(len as u16).to_le_bytes());
-            buf.extend_from_slice(&raw[..len]);
-        }
-        SqlType::VarBinary(None) => {
-            let raw = match val {
-                SqlValue::Binary(b) => b.as_slice(),
-                _ => &[],
-            };
-            write_plp_bytes_aligned(buf, raw, max_body);
+            write_binary(buf, ty, raw, max_body)?;
         }
         SqlType::Date => {
             let d = match val {
                 SqlValue::Date(d) => *d,
                 SqlValue::DateTime2(dt) => dt.date(),
-                _ => chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap(),
+                _ => return Err(SqlError::internal("Invalid DATE cell.")),
             };
             let days = days_since_0001_01_01(d);
             buf.push(3);
             buf.extend_from_slice(&days.to_le_bytes()[..3]);
         }
-        SqlType::Time(s) => {
+        SqlType::Time(_) => {
             let t = match val {
                 SqlValue::DateTime2(dt) => dt.time(),
                 SqlValue::String(st) => {
@@ -712,28 +734,17 @@ pub fn write_type_value_with_max_body(
                                 })
                                 .map(|dt| dt.time())
                         })
-                        .unwrap_or_else(|_| chrono::NaiveTime::from_hms_opt(0, 0, 0).unwrap())
+                        .map_err(|_| SqlError::internal("Invalid TIME text."))?
                 }
-                _ => chrono::NaiveTime::from_hms_opt(0, 0, 0).unwrap(),
+                _ => return Err(SqlError::internal("Invalid TIME cell.")),
             };
-            let scale = (*s).min(7);
-            let nbytes: usize = match scale {
-                0..=2 => 3,
-                3..=4 => 4,
-                _ => 5,
-            };
-            let ticks = ticks_100ns_in_day(t) / 10_u64.pow(7 - scale as u32);
-            buf.push(nbytes as u8);
-            buf.extend_from_slice(&ticks.to_le_bytes()[..nbytes]);
+            write_time(buf, ty, t)?;
         }
         SqlType::DateTime | SqlType::SmallDateTime | SqlType::DateTime2(_) => {
             let dt = match val {
                 SqlValue::DateTime2(dt) => *dt,
                 SqlValue::Date(d) => d.and_hms_opt(0, 0, 0).unwrap(),
-                _ => chrono::NaiveDate::from_ymd_opt(1970, 1, 1)
-                    .unwrap()
-                    .and_hms_opt(0, 0, 0)
-                    .unwrap(),
+                _ => return Err(SqlError::internal("Invalid datetime cell.")),
             };
             let days = days_since_0001_01_01(dt.date());
             let ticks = ticks_100ns_in_day(dt.time());
@@ -745,13 +756,7 @@ pub fn write_type_value_with_max_body(
             let (dt, offset) = match val {
                 SqlValue::DateTimeOffset { dt, offset_minutes } => (*dt, *offset_minutes),
                 SqlValue::DateTime2(dt) => (*dt, 0),
-                _ => (
-                    chrono::NaiveDate::from_ymd_opt(1970, 1, 1)
-                        .unwrap()
-                        .and_hms_opt(0, 0, 0)
-                        .unwrap(),
-                    0,
-                ),
+                _ => return Err(SqlError::internal("Invalid datetimeoffset cell.")),
             };
             let days = days_since_0001_01_01(dt.date());
             let ticks = ticks_100ns_in_day(dt.time());
@@ -794,7 +799,7 @@ fn write_ssvariant_value(buf: &mut Vec<u8>, base_ty: &SqlType, val: &SqlValue) -
             let bytes = match val {
                 SqlValue::Guid(g) => *g,
                 SqlValue::Binary(b) if b.len() == 16 => b.as_slice().try_into().unwrap(),
-                other => pockettsql_types::parse_guid_str(&other.to_display_string()).unwrap_or([0; 16]),
+                other => pockettsql_types::parse_guid_str(&other.to_display_string())?,
             };
             data.extend_from_slice(&guid_to_bytes_le(bytes));
         }
@@ -810,7 +815,7 @@ fn write_ssvariant_value(buf: &mut Vec<u8>, base_ty: &SqlType, val: &SqlValue) -
             let d = match val {
                 SqlValue::Date(d) => *d,
                 SqlValue::DateTime2(dt) => dt.date(),
-                _ => chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap(),
+                _ => return Err(SqlError::internal("Invalid DATE cell.")),
             };
             let days = days_since_0001_01_01(d);
             data.extend_from_slice(&days.to_le_bytes()[..3]);
@@ -821,10 +826,7 @@ fn write_ssvariant_value(buf: &mut Vec<u8>, base_ty: &SqlType, val: &SqlValue) -
             let dt = match val {
                 SqlValue::DateTime2(dt) => *dt,
                 SqlValue::Date(d) => d.and_hms_opt(0, 0, 0).unwrap(),
-                _ => chrono::NaiveDate::from_ymd_opt(1970, 1, 1)
-                    .unwrap()
-                    .and_hms_opt(0, 0, 0)
-                    .unwrap(),
+                _ => return Err(SqlError::internal("Invalid datetime cell.")),
             };
             let days = days_since_0001_01_01(dt.date());
             let ticks = ticks_100ns_in_day(dt.time());
@@ -886,221 +888,52 @@ fn ticks_100ns_in_day(t: chrono::NaiveTime) -> u64 {
     secs * 10_000_000 + (nanos / 100)
 }
 
-/// Zero-allocation encoder for `FastCellRef<'_>` streaming directly from SQLite `ValueRef` into `buf`.
+/// Borrow SQLite text and binary directly. Stack values share the normal
+/// encoder so a representation mismatch cannot become an empty cell.
 pub fn encode_fast_cell_with_max_body(
     buf: &mut Vec<u8>,
     ty: &SqlType,
     cell: FastCellRef<'_>,
     max_body: usize,
 ) -> Result<(), SqlError> {
-    use std::io::Write;
-
-    if matches!(cell, FastCellRef::Null) {
-        let is_plp = matches!(
-            ty,
-            SqlType::VarChar(None)
-                | SqlType::NVarChar(None)
-                | SqlType::VarBinary(None)
-                | SqlType::Xml
-                | SqlType::HierarchyId
-                | SqlType::Geometry
-                | SqlType::Geography
-                | SqlType::Json
-                | SqlType::Vector(_)
-                | SqlType::UserDefined(_)
-        );
-        match ty {
-            SqlType::Char(_)
-            | SqlType::VarChar(Some(_))
-            | SqlType::NChar(_)
-            | SqlType::NVarChar(Some(_))
-            | SqlType::Binary(_)
-            | SqlType::VarBinary(Some(_))
-            | SqlType::RowVersion => buf.extend_from_slice(&0xFFFF_u16.to_le_bytes()),
-            SqlType::SqlVariant => buf.extend_from_slice(&0_u32.to_le_bytes()),
-            _ if is_plp => buf.extend_from_slice(&0xFFFF_FFFF_FFFF_FFFF_u64.to_le_bytes()),
-            _ => buf.push(0),
+    let value = match cell {
+        FastCellRef::Null => SqlValue::Null,
+        FastCellRef::Owned(value) => value,
+        FastCellRef::Bit(b) => SqlValue::Bit(b),
+        FastCellRef::Int(n) => SqlValue::BigInt(n),
+        FastCellRef::Float(n) => SqlValue::Float(n),
+        FastCellRef::Decimal(d) => SqlValue::Decimal(d),
+        FastCellRef::Guid(g) => SqlValue::Guid(g),
+        FastCellRef::Date(d) => SqlValue::Date(d),
+        FastCellRef::DateTime2(dt) => SqlValue::DateTime2(dt),
+        FastCellRef::DateTimeOffset { dt, offset_minutes } => SqlValue::DateTimeOffset { dt, offset_minutes },
+        FastCellRef::Time(t) if matches!(ty, SqlType::Time(_)) => {
+            return write_time(buf, ty, t);
         }
-        return Ok(());
-    }
-
-    if let FastCellRef::Owned(sv) = cell {
-        write_type_value_with_max_body(buf, ty, &sv, max_body)?;
-        return Ok(());
-    }
-
-    let mut stack_buf = [0u8; 64];
-    match ty {
-        SqlType::Bit | SqlType::TinyInt | SqlType::SmallInt | SqlType::Int | SqlType::Null
-        | SqlType::BigInt | SqlType::Real | SqlType::Float | SqlType::Decimal { .. }
-        | SqlType::Money | SqlType::SmallMoney => {
-            let value = match cell {
-                FastCellRef::Bit(b) => SqlValue::Bit(b),
-                FastCellRef::Int(i) => SqlValue::BigInt(i),
-                FastCellRef::Float(f) => SqlValue::Float(f),
-                FastCellRef::Decimal(d) => SqlValue::Decimal(d),
-                FastCellRef::Str(s) => SqlValue::String(s.to_owned()),
-                _ => return Err(SqlError::internal("Invalid numeric cell.")),
-            };
-            write_numeric(buf, ty, &value, false)?;
-        }
-        SqlType::UniqueIdentifier => {
-            let bytes = match cell {
-                FastCellRef::Guid(g) => g,
-                FastCellRef::Bin(b) if b.len() == 16 => b.try_into().unwrap(),
-                _ => [0; 16],
-            };
-            buf.push(16);
-            buf.extend_from_slice(&guid_to_bytes_le(bytes));
-        }
-        SqlType::Char(_)
-        | SqlType::VarChar(Some(_))
-        | SqlType::NChar(_)
-        | SqlType::NVarChar(Some(_)) => match cell {
-            FastCellRef::Str(s) => write_text(buf, ty, s, max_body),
-            FastCellRef::Int(i) => {
-                let mut cur = std::io::Cursor::new(&mut stack_buf[..]);
-                let _ = write!(cur, "{i}");
-                let pos = cur.position() as usize;
-                let s = std::str::from_utf8(&stack_buf[..pos]).unwrap_or("");
+        FastCellRef::Time(_) => return Err(SqlError::internal("Unexpected TIME cell.")),
+        FastCellRef::Str(s) => match ty {
+            SqlType::Char(_) | SqlType::VarChar(_) | SqlType::NChar(_) | SqlType::NVarChar(_)
+            | SqlType::Xml | SqlType::HierarchyId | SqlType::Geometry | SqlType::Geography
+            | SqlType::Json | SqlType::Vector(_) | SqlType::UserDefined(_) => {
                 write_text(buf, ty, s, max_body);
+                return Ok(());
             }
-            FastCellRef::Float(f) => {
-                let mut cur = std::io::Cursor::new(&mut stack_buf[..]);
-                let _ = write!(cur, "{f}");
-                let pos = cur.position() as usize;
-                let s = std::str::from_utf8(&stack_buf[..pos]).unwrap_or("");
-                write_text(buf, ty, s, max_body);
-            }
-            _ => buf.extend_from_slice(&0_u16.to_le_bytes()),
+            SqlType::SqlVariant => match SqlValue::decode_variant_json(s) {
+                Some((bt, iv)) => SqlValue::Variant { base_type: Box::new(bt), value: Box::new(iv) },
+                None => SqlValue::String(s.to_owned()),
+            },
+            SqlType::UniqueIdentifier => SqlValue::Guid(pockettsql_types::parse_guid_str(s)?),
+            _ => SqlValue::String(s.to_owned()),
         },
-        SqlType::VarChar(None)
-        | SqlType::NVarChar(None)
-        | SqlType::Xml
-        | SqlType::HierarchyId
-        | SqlType::Geometry
-        | SqlType::Geography
-        | SqlType::Json
-        | SqlType::Vector(_)
-        | SqlType::UserDefined(_) => match cell {
-            FastCellRef::Str(s) => write_text(buf, ty, s, max_body),
-            FastCellRef::Int(i) => {
-                let mut cur = std::io::Cursor::new(&mut stack_buf[..]);
-                let _ = write!(cur, "{i}");
-                let pos = cur.position() as usize;
-                let s = std::str::from_utf8(&stack_buf[..pos]).unwrap_or("");
-                write_text(buf, ty, s, max_body);
+        FastCellRef::Bin(b) => match ty {
+            SqlType::Binary(_) | SqlType::VarBinary(_) | SqlType::RowVersion => {
+                return write_binary(buf, ty, b, max_body);
             }
-            _ => write_plp_bytes_aligned(buf, &[], max_body),
+            SqlType::UniqueIdentifier if b.len() == 16 => SqlValue::Guid(b.try_into().unwrap()),
+            _ => SqlValue::Binary(b.to_vec()),
         },
-        SqlType::Binary(_) | SqlType::VarBinary(Some(_)) | SqlType::RowVersion => {
-            let raw = match cell {
-                FastCellRef::Bin(b) => b,
-                _ => &[],
-            };
-            let len = raw.len().min(8000);
-            buf.extend_from_slice(&(len as u16).to_le_bytes());
-            buf.extend_from_slice(&raw[..len]);
-        }
-        SqlType::VarBinary(None) => {
-            let raw = match cell {
-                FastCellRef::Bin(b) => b,
-                _ => &[],
-            };
-            write_plp_bytes_aligned(buf, raw, max_body);
-        }
-        SqlType::Date => {
-            let d = match cell {
-                FastCellRef::Date(d) => d,
-                FastCellRef::DateTime2(dt) => dt.date(),
-                _ => chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap(),
-            };
-            let days = days_since_0001_01_01(d);
-            buf.push(3);
-            buf.extend_from_slice(&days.to_le_bytes()[..3]);
-        }
-        SqlType::Time(s) => {
-            let t = match cell {
-                FastCellRef::Time(t) => t,
-                FastCellRef::DateTime2(dt) => dt.time(),
-                _ => chrono::NaiveTime::from_hms_opt(0, 0, 0).unwrap(),
-            };
-            let scale = (*s).min(7);
-            let nbytes: usize = match scale {
-                0..=2 => 3,
-                3..=4 => 4,
-                _ => 5,
-            };
-            let ticks = ticks_100ns_in_day(t) / 10_u64.pow(7 - scale as u32);
-            buf.push(nbytes as u8);
-            buf.extend_from_slice(&ticks.to_le_bytes()[..nbytes]);
-        }
-        SqlType::DateTime | SqlType::SmallDateTime | SqlType::DateTime2(_) => {
-            let dt = match cell {
-                FastCellRef::DateTime2(dt) => dt,
-                FastCellRef::Date(d) => d.and_hms_opt(0, 0, 0).unwrap(),
-                _ => chrono::NaiveDate::from_ymd_opt(1970, 1, 1)
-                    .unwrap()
-                    .and_hms_opt(0, 0, 0)
-                    .unwrap(),
-            };
-            let days = days_since_0001_01_01(dt.date());
-            let ticks = ticks_100ns_in_day(dt.time());
-            buf.push(8);
-            buf.extend_from_slice(&ticks.to_le_bytes()[..5]);
-            buf.extend_from_slice(&days.to_le_bytes()[..3]);
-        }
-        SqlType::DateTimeOffset(_) => {
-            let (dt, offset) = match cell {
-                FastCellRef::DateTimeOffset { dt, offset_minutes } => (dt, offset_minutes),
-                FastCellRef::DateTime2(dt) => (dt, 0),
-                _ => (
-                    chrono::NaiveDate::from_ymd_opt(1970, 1, 1)
-                        .unwrap()
-                        .and_hms_opt(0, 0, 0)
-                        .unwrap(),
-                    0,
-                ),
-            };
-            let days = days_since_0001_01_01(dt.date());
-            let ticks = ticks_100ns_in_day(dt.time());
-            buf.push(10);
-            buf.extend_from_slice(&ticks.to_le_bytes()[..5]);
-            buf.extend_from_slice(&days.to_le_bytes()[..3]);
-            buf.extend_from_slice(&offset.to_le_bytes());
-        }
-        SqlType::SqlVariant => {
-            match cell {
-                FastCellRef::Int(i) => {
-                    let v = SqlValue::BigInt(i);
-                    write_type_value_with_max_body(buf, ty, &v, max_body)?;
-                }
-                FastCellRef::Float(f) => {
-                    let v = SqlValue::Float(f);
-                    write_type_value_with_max_body(buf, ty, &v, max_body)?;
-                }
-                FastCellRef::Str(s) => {
-                    let v = match SqlValue::decode_variant_json(s) {
-                        Some((bt, iv)) => SqlValue::Variant {
-                            base_type: Box::new(bt),
-                            value: Box::new(iv),
-                        },
-                        None => SqlValue::String(s.to_string()),
-                    };
-                    write_type_value_with_max_body(buf, ty, &v, max_body)?;
-                }
-                FastCellRef::Bin(b) => {
-                    let v = SqlValue::Binary(b.to_vec());
-                    write_type_value_with_max_body(buf, ty, &v, max_body)?;
-                }
-                FastCellRef::Owned(v) => {
-                    write_type_value_with_max_body(buf, ty, &v, max_body)?;
-                }
-                _ => buf.extend_from_slice(&0_u32.to_le_bytes()),
-            }
-        }
-    }
-    Ok(())
+    };
+    write_type_value_with_max_body(buf, ty, &value, max_body)
 }
 
 /// MS-TDS `TABNAME` (`0xA4`) token used in BROWSE mode / keyset cursors.
@@ -1156,5 +989,27 @@ mod tabname_colinfo_tests {
         assert_eq!(buf[start], 0xA5);
         let clen = u16::from_le_bytes([buf[start + 1], buf[start + 2]]) as usize;
         assert_eq!(buf.len(), start + 3 + clen);
+    }
+}
+
+#[cfg(test)]
+mod cell_tests {
+    use super::*;
+
+    #[test]
+    fn invalid_cells_never_synthesize_a_value() {
+        for ty in [
+            SqlType::UniqueIdentifier, SqlType::Time(3), SqlType::Date,
+            SqlType::DateTime2(7), SqlType::DateTimeOffset(7), SqlType::Binary(3),
+        ] {
+            let mut buf = Vec::new();
+            assert!(write_type_value(&mut buf, &ty, &SqlValue::Int(12)).is_err());
+            assert!(encode_fast_cell_with_max_body(&mut buf, &ty, FastCellRef::Int(12), 4096).is_err());
+            assert!(buf.is_empty());
+        }
+        let mut buf = Vec::new();
+        let ty = SqlType::VarBinary(Some(2));
+        assert!(encode_fast_cell_with_max_body(&mut buf, &ty, FastCellRef::Bin(&[1, 2, 3]), 4096).is_err());
+        assert!(buf.is_empty());
     }
 }

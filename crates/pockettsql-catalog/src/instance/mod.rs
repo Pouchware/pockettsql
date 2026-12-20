@@ -357,6 +357,7 @@ pub struct Instance {
     pub app_locks: Arc<AppLockRegistry>,
     pub broker: BrokerRegistry,
     pub write_coordinator: Arc<WriteCoordinator>,
+    next_session_id: AtomicU64,
     pub lock_manager: LockManager,
     pub snapshot_manager: SnapshotManager,
     wal_archiver: RwLock<Arc<WalArchiver>>,
@@ -381,6 +382,12 @@ fn init_sqlite_global_perf_config() {
 }
 
 impl Instance {
+    /// Lock ownership and session metadata share the lifetime of the instance,
+    /// including when multiple embedded engines attach to it.
+    pub fn allocate_session_id(&self) -> u64 {
+        self.next_session_id.fetch_add(1, Ordering::Relaxed)
+    }
+
     pub fn in_memory() -> Result<Arc<Self>, SqlError> {
         init_sqlite_global_perf_config();
         let tag = Uuid::new_v4().simple().to_string();
@@ -404,6 +411,7 @@ impl Instance {
             app_locks: Arc::new(AppLockRegistry::new()),
             broker: BrokerRegistry::new(),
             write_coordinator: Arc::new(WriteCoordinator::new()),
+            next_session_id: AtomicU64::new(51),
             lock_manager: LockManager::new(),
             snapshot_manager: SnapshotManager::new(),
             wal_archiver: RwLock::new(Arc::new(WalArchiver::new(None)?)),
@@ -445,6 +453,7 @@ impl Instance {
             app_locks: Arc::new(AppLockRegistry::new()),
             broker: BrokerRegistry::new(),
             write_coordinator: Arc::new(WriteCoordinator::new()),
+            next_session_id: AtomicU64::new(51),
             lock_manager: LockManager::new(),
             snapshot_manager: SnapshotManager::new(),
             wal_archiver: RwLock::new(Arc::new(WalArchiver::new(None)?)),

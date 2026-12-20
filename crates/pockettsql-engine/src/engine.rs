@@ -965,7 +965,6 @@ pub(crate) fn build_parsed_batch_entry(batches: Vec<Batch>) -> ParsedBatchEntry 
 
 pub struct Engine {
     instance: Arc<Instance>,
-    next_session_id: AtomicU64,
     metrics: Arc<EngineMetrics>,
     parse_cache: ParseCache,
     pdef_cache: Arc<SharedPdefCache>,
@@ -996,7 +995,6 @@ impl Engine {
             .set(Arc::clone(&instance.write_coordinator));
         Arc::new(Self {
             instance,
-            next_session_id: AtomicU64::new(51),
             metrics,
             parse_cache: Arc::new(SharedParseCache::default()),
             pdef_cache: Arc::new(SharedPdefCache::default()),
@@ -1040,7 +1038,7 @@ impl Engine {
     }
 
     pub fn open_session(&self, db_name: &str, login_name: &str) -> Result<Session, SqlError> {
-        let sid = self.next_session_id.fetch_add(1, Ordering::Relaxed);
+        let sid = self.instance.allocate_session_id();
         Session::new_with_shared(
             Arc::clone(&self.instance),
             sid,
@@ -1121,7 +1119,7 @@ impl Engine {
                 }
             };
             if should_run {
-                let sid = self.next_session_id.fetch_add(1, Ordering::Relaxed);
+                let sid = self.instance.allocate_session_id();
                 let _ = run_msdb_job_by_id(&self.instance, &msdb, sid, &job_id);
                 executed += 1;
             }

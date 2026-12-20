@@ -73,7 +73,7 @@ impl<'a> Parser<'a> {
                 } else {
                     Vec::new()
                 };
-                let (offset, fetch) = self.parse_pagination(!order_by.is_empty(), top.is_some())?;
+                let (offset, fetch) = self.parse_pagination(!order_by.is_empty())?;
                 if self.check_kw("UNION") || self.check_kw("INTERSECT") || self.check_kw("EXCEPT") {
                     return Err(SqlError::new(
                         10734,
@@ -142,8 +142,7 @@ impl<'a> Parser<'a> {
             Vec::new()
         };
 
-        let has_top = matches!(&body, SetExpr::Query(q) if q.top.is_some());
-        let (offset, fetch) = self.parse_pagination(!order_by.is_empty(), has_top)?;
+        let (offset, fetch) = self.parse_pagination(!order_by.is_empty())?;
 
         let mut for_json = None;
         let mut for_xml = None;
@@ -466,15 +465,12 @@ impl<'a> Parser<'a> {
         Ok(SetExpr::Query(self.parse_query_spec()?))
     }
 
-    fn parse_pagination(&mut self, ordered: bool, has_top: bool) -> Result<(Option<Expr>, Option<Expr>), SqlError> {
+    fn parse_pagination(&mut self, ordered: bool) -> Result<(Option<Expr>, Option<Expr>), SqlError> {
         if !self.eat_kw("OFFSET") {
             return Ok((None, None));
         }
         if !ordered {
             return Err(self.syntax_err("Incorrect syntax near 'OFFSET'."));
-        }
-        if has_top {
-            return Err(SqlError::new(10741, 15, 1, "A TOP can not be used in the same query or sub-query as a OFFSET."));
         }
         let offset = self.parse_expr()?;
         if !self.eat_kw("ROW") {

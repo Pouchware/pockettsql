@@ -23,7 +23,7 @@ pub(super) fn build_plan_internal(
         return None;
     }
     if let Some(top) = &q.top
-        && (top.percent || top.with_ties)
+        && (sel.offset.is_some() || top.percent || top.with_ties)
     {
         return None;
     }

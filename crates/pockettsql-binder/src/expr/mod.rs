@@ -59,7 +59,19 @@ fn checked_integer(sql: String, ty: &SqlType) -> String {
 
 // Simple CASE, IN and BETWEEN compare several values with one common type.
 // Put the collation on the left: SQLite ignores collations on IN-list items.
-fn normalize_guid_operands(values: &mut [BoundExpr]) {
+fn normalize_typed_operands(values: &mut [BoundExpr]) {
+    if values.iter().any(|v| v.sql_type.is_datetime()) {
+        let ty = values.iter().map(|v| &v.sql_type).fold(SqlType::Null, widen_branch_type);
+        if ty.is_datetime() {
+            for v in values.iter_mut() {
+                if ty.common_temporal(&v.sql_type).is_some() && v.sql_type != ty {
+                    v.sql = branch_sql(std::mem::take(&mut v.sql), &v.sql_type, &ty);
+                    v.sql_type = ty.clone();
+                }
+            }
+        }
+    }
+
     if values.iter().any(|v| v.sql_type == SqlType::UniqueIdentifier) {
         for v in values.iter_mut().filter(|v| v.sql_type.is_string()) {
             v.sql = format!("tsql_convert('UNIQUEIDENTIFIER', {}, 0, 0)", v.sql);
@@ -69,7 +81,11 @@ fn normalize_guid_operands(values: &mut [BoundExpr]) {
 }
 
 fn comparison_keys(values: &mut [BoundExpr], collation: Option<String>) {
-    normalize_guid_operands(values);
+    normalize_typed_operands(values);
+    if let Some(first) = values.first_mut() && matches!(first.sql_type, SqlType::DateTimeOffset(_)) {
+        first.sql = format!("({}) COLLATE DateTimeOffset_UTC", first.sql);
+        return;
+    }
     if let Some(ty) = values.iter().map(|v| &v.sql_type)
         .filter(|t| t.is_numeric())
         .max_by_key(|t| (matches!(t, SqlType::Float | SqlType::Real), t.is_decimal(), t.max_length_bytes(), **t != SqlType::Bit))
@@ -122,6 +138,9 @@ pub(crate) fn branch_sql(sql: String, source: &SqlType, target: &SqlType) -> Str
     if source == target || *source == SqlType::Null {
         return sql;
     }
+    if target.is_datetime() && (source.is_datetime() || source.is_string()) {
+        return format!("tsql_convert('{}', {sql}, 0, 0)", target.serialize_spec());
+    }
     if target.is_numeric() && (source.is_numeric() || source.is_string()) {
         if target.is_integer() && source.is_integer() {
             return sql;
@@ -142,7 +161,9 @@ fn conditional_result(
     nullable: bool,
 ) -> BoundExpr {
     let ty = types.iter().fold(SqlType::Null, widen_branch_type);
-    let sql = if ty.is_integer() && types.iter().any(SqlType::is_string) {
+    let sql = if ty.is_datetime() && types.iter().any(|t| t != &ty && *t != SqlType::Null) {
+        format!("tsql_convert('{}', {sql}, 0, 0)", ty.serialize_spec())
+    } else if ty.is_integer() && types.iter().any(SqlType::is_string) {
         let idx = ctx.push_param(SqlValue::String(ty.serialize_spec()));
         format!("tsql_convert(?{idx}, {sql}, 0, 0, 'text')")
     } else {
@@ -641,7 +662,7 @@ fn lower_with_origin(
                         r.sql = format!("tsql_variant_unwrap({})", r.sql);
                     }
                     let mut operands = [l, r];
-                    normalize_guid_operands(&mut operands);
+                    normalize_typed_operands(&mut operands);
                     let [l, r] = operands;
                     let sql = if matches!(op, BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge)
                         && l.sql_type == SqlType::UniqueIdentifier && r.sql_type == SqlType::UniqueIdentifier

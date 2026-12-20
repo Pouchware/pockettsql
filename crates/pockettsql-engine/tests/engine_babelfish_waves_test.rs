@@ -2846,3 +2846,29 @@ fn extrema_preserve_decimal_scale_at_the_precision_cap() {
         assert_eq!(rs.rows[0][idx].to_display_string(),value);
     }
 }
+
+#[test]
+fn mixed_temporal_keys_are_normalized_before_comparison() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut session = engine.open_session("master", "sa").unwrap();
+    let date = "CAST('20251212' AS DATE)";
+    for scale in [0, 2, 4, 7] {
+        let midnight = format!("CAST('20251212' AS DATETIME2({scale}))");
+        for (a,b) in [(date,midnight.as_str()),(midnight.as_str(),date)] {
+            for (op,count) in [("UNION",1),("INTERSECT",1),("EXCEPT",0)] {
+                let sql = format!("SELECT {a} AS stamp {op} SELECT {b}");
+                let output = session.execute_batch(&sql).unwrap();
+                let ExecOutput::ResultSet(rs) = &output[0] else { panic!("missing result") };
+                assert_eq!(rs.columns[0].sql_type,pockettsql_types::SqlType::DateTime2(scale),"{sql}");
+                assert_eq!(rs.rows.len(),count,"{sql}");
+            }
+            for pred in [format!("{a}={b}"),format!("{a} BETWEEN {b} AND {b}"),
+                format!("{a} IN (SELECT {b})"),format!("{a}=ALL(SELECT {b})")] {
+                let sql = format!("SELECT CASE WHEN {pred} THEN 1 ELSE 0 END");
+                let output = session.execute_batch(&sql).unwrap();
+                let ExecOutput::ResultSet(rs) = &output[0] else { panic!("missing result") };
+                assert_eq!(rs.rows[0][0],SqlValue::Int(1),"{sql}");
+            }
+        }
+    }
+}

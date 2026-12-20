@@ -644,6 +644,9 @@ pub(crate) fn widen_branch_type(cur: SqlType, next: &SqlType) -> SqlType {
     if *next == SqlType::Null || cur == *next {
         return cur;
     }
+    if let Some(ty) = cur.common_temporal(next) {
+        return ty;
+    }
     if cur.is_string() && next.is_numeric() {
         return next.clone();
     }

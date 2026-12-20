@@ -1294,8 +1294,6 @@ pub(super) fn lower_function_call(
             let normalized = arg_sqls.into_iter().zip(&arg_types).map(|(sql, ty)| {
                 if ret_ty == SqlType::UniqueIdentifier {
                     format!("tsql_guid_key({sql})")
-                } else if ret_ty.is_datetime() && *ty != ret_ty {
-                    format!("tsql_convert('{}', {sql}, 0, 0)", ret_ty.serialize_spec())
                 } else {
                     branch_sql(sql, ty, &ret_ty)
                 }
@@ -1852,8 +1850,10 @@ fn extrema_type(types: &[SqlType]) -> Result<SqlType, SqlError> {
         ty = match (&ty, next) {
             (SqlType::Null, _) => next.clone(),
             (a,b) if a == b => a.clone(),
-            (a,b) if a.is_string() && (*b == SqlType::UniqueIdentifier || b.is_datetime()) => b.clone(),
-            (a,b) if b.is_string() && (*a == SqlType::UniqueIdentifier || a.is_datetime()) => a.clone(),
+            (a,b) if a.is_string() && *b == SqlType::UniqueIdentifier => b.clone(),
+            (a,b) if b.is_string() && *a == SqlType::UniqueIdentifier => a.clone(),
+            (a,b) if a.is_datetime() || b.is_datetime() => a.common_temporal(b)
+                .ok_or_else(|| SqlError::internal("Unsupported temporal comparison."))?,
             (a,b) if (a.is_string() || a.is_numeric()) && (b.is_string() || b.is_numeric()) =>
                 widen_branch_type(ty, next),
             (a,b) if a.is_binary() && b.is_binary() => {

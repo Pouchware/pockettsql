@@ -257,6 +257,14 @@ fn lower_select(
     let ob_consumed = ctx.order_by_consumed_by_group_sets;
     ctx.order_by_consumed_by_group_sets = prev_consumed;
 
+    if let Some(fj) = &stmt.for_json {
+        if fj.auto_mode && matches!(&stmt.body, SetExpr::Query(q) if q.from.is_empty()) {
+            return Err(SqlError::new(13600, 16, 1,
+                "FOR JSON AUTO requires at least one table for generating JSON objects."));
+        }
+        pockettsql_catalog::functions::for_json::validate_projection(&columns, fj.auto_mode)?;
+    }
+
     let mut sql = cte_prefix;
     let wrap_setop = matches!(stmt.body, SetExpr::SetOp { .. })
         && ((!stmt.order_by.is_empty() && !ob_consumed) || stmt.offset.is_some());
@@ -1438,17 +1446,7 @@ pub(crate) fn lower_for_json_scalar(
     ctx: &mut BindContext<'_>,
     outer_scope: &[ScopeColumn],
 ) -> Result<crate::expr::BoundExpr, SqlError> {
-    let mut inner_sel = sq.clone();
-    inner_sel.for_json = None;
-    let sub = lower_correlated_subquery(&inner_sel, ctx, outer_scope)?;
-    if !fj.auto_mode && sub.columns.iter().any(|c| c.name.is_empty()) {
-        return Err(SqlError::new(
-            13600,
-            16,
-            1,
-            "Column expressions and data sources without names or aliases cannot be formatted as JSON text using FOR JSON clause. Add alias to the unnamed column or table.",
-        ));
-    }
+    let sub = lower_correlated_subquery(sq, ctx, outer_scope)?;
     let json_flags = &sub.col_is_raw_json;
     let json_esc = |s: &str| {
         let mut out = String::with_capacity(s.len() + 2);

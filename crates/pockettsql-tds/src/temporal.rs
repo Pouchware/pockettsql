@@ -27,8 +27,95 @@ fn check(dt: NaiveDateTime, offset: i16) -> Result<(), SqlError> {
     Ok(())
 }
 
+pub(crate) fn legacy_type(width: u8) -> Result<SqlType, SqlError> {
+    match width {
+        4 => Ok(SqlType::SmallDateTime),
+        8 => Ok(SqlType::DateTime),
+        _ => Err(invalid()),
+    }
+}
+
+fn epoch() -> NaiveDate {
+    NaiveDate::from_ymd_opt(1900, 1, 1).unwrap()
+}
+
+fn decode_legacy(ty: &SqlType, bytes: &[u8]) -> Result<SqlValue, SqlError> {
+    let (days, millis) = match (ty, bytes) {
+        (SqlType::SmallDateTime, [a, b, c, d]) => {
+            let minutes = u16::from_le_bytes([*c, *d]);
+            if minutes >= 1440 {
+                return Err(invalid());
+            }
+            (
+                i64::from(u16::from_le_bytes([*a, *b])),
+                i64::from(minutes) * 60_000,
+            )
+        }
+        (SqlType::DateTime, [a, b, c, d, e, f, g, h]) => {
+            let ticks = u32::from_le_bytes([*e, *f, *g, *h]);
+            if ticks >= 86_400 * 300 {
+                return Err(invalid());
+            }
+            (
+                i64::from(i32::from_le_bytes([*a, *b, *c, *d])),
+                (i64::from(ticks) * 1000 + 150) / 300,
+            )
+        }
+        _ => return Err(invalid()),
+    };
+    let date = epoch()
+        .checked_add_signed(Duration::days(days))
+        .filter(|d| (1753..=9999).contains(&d.year()))
+        .ok_or_else(invalid)?;
+    Ok(SqlValue::DateTime2(
+        date.and_time(NaiveTime::MIN) + Duration::milliseconds(millis),
+    ))
+}
+
+fn encode_legacy(
+    buf: &mut Vec<u8>,
+    ty: &SqlType,
+    dt: NaiveDateTime,
+    variant: bool,
+) -> Result<(), SqlError> {
+    use pockettsql_types::temporal::{round_smalldatetime, round_sql_datetime};
+    let small = *ty == SqlType::SmallDateTime;
+    let rounded = if small {
+        round_smalldatetime(dt)
+    } else {
+        round_sql_datetime(dt)
+    }
+    .map_err(|_| {
+        SqlError::conversion_failed(
+            &dt.to_string(),
+            if small { "smalldatetime" } else { "datetime" },
+        )
+    })?;
+    let days = (rounded.date() - epoch()).num_days();
+    let secs = rounded.time().num_seconds_from_midnight();
+    if small {
+        let days = u16::try_from(days).map_err(|_| invalid())?;
+        let minutes = u16::try_from(secs / 60).map_err(|_| invalid())?;
+        if !variant {
+            buf.push(4);
+        }
+        buf.extend_from_slice(&days.to_le_bytes());
+        buf.extend_from_slice(&minutes.to_le_bytes());
+    } else {
+        let days = i32::try_from(days).map_err(|_| invalid())?;
+        let ticks = secs * 300 + (rounded.nanosecond() / 1_000_000 * 300 + 500) / 1000;
+        if !variant {
+            buf.push(8);
+        }
+        buf.extend_from_slice(&days.to_le_bytes());
+        buf.extend_from_slice(&ticks.to_le_bytes());
+    }
+    Ok(())
+}
+
 pub(crate) fn decode(ty: &SqlType, bytes: &[u8]) -> Result<SqlValue, SqlError> {
     let (n, scale, suffix) = match *ty {
+        SqlType::DateTime | SqlType::SmallDateTime => return decode_legacy(ty, bytes),
         SqlType::Date => (0, 0, 3),
         SqlType::Time(s) => (width(s)?, s, 0),
         SqlType::DateTime2(s) => (width(s)?, s, 3),
@@ -89,7 +176,7 @@ pub(crate) fn encode(
         SqlType::Time(s) => (s, 0),
         SqlType::DateTime2(s) => (s, 3),
         SqlType::DateTimeOffset(s) => (s, 5),
-        SqlType::DateTime | SqlType::SmallDateTime => (7, 3),
+        SqlType::DateTime | SqlType::SmallDateTime => return encode_legacy(buf, ty, dt, variant),
         _ => return Err(invalid()),
     };
     let n = width(scale)?;
@@ -135,6 +222,45 @@ mod tests {
     use super::*;
     use crate::rpc::{parse_tds_type_info, read_tds_type_value};
     use crate::tokens::{write_type_info, write_type_value};
+
+    #[test]
+    fn legacy_wire_units_survive_fixed_and_nullable_rpc() {
+        for (id, ty, bytes, expected) in [
+            (
+                0x3D,
+                SqlType::DateTime,
+                vec![255, 255, 255, 255, 2, 0, 0, 0],
+                NaiveDate::from_ymd_opt(1899, 12, 31)
+                    .unwrap()
+                    .and_hms_milli_opt(0, 0, 0, 7)
+                    .unwrap(),
+            ),
+            (
+                0x3A,
+                SqlType::SmallDateTime,
+                vec![255, 255, 159, 5],
+                NaiveDate::from_ymd_opt(2079, 6, 6)
+                    .unwrap()
+                    .and_hms_opt(23, 59, 0)
+                    .unwrap(),
+            ),
+        ] {
+            let fixed = parse_tds_type_info(&[id], &mut 0).unwrap();
+            let value = SqlValue::DateTime2(expected);
+            assert_eq!(read_tds_type_value(&bytes, &mut 0, &fixed).unwrap(), value);
+            let mut info = vec![];
+            write_type_info(&mut info, &ty);
+            let wire = parse_tds_type_info(&info, &mut 0).unwrap();
+            assert_eq!(wire.sql_type, ty);
+            let mut row = vec![];
+            write_type_value(&mut row, &ty, &value).unwrap();
+            assert_eq!(&row[1..], bytes);
+            assert_eq!(read_tds_type_value(&row, &mut 0, &wire).unwrap(), value);
+            assert!(read_tds_type_value(&[1, 0], &mut 0, &wire).is_err());
+        }
+        assert!(decode(&SqlType::DateTime, &[0, 0, 0, 128, 0, 0, 0, 0]).is_err());
+        assert!(decode(&SqlType::SmallDateTime, &[0, 0, 160, 5]).is_err());
+    }
 
     #[test]
     fn scaled_temporal_rows_and_rpc_agree() {

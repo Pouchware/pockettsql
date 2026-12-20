@@ -1,6 +1,5 @@
 use std::time::Duration;
 
-use chrono::{NaiveDate, NaiveTime};
 use pockettsql_types::{ColumnMeta, ResultSet, SqlDecimal, SqlError, SqlType, SqlValue};
 use tokio::net::TcpStream;
 
@@ -624,10 +623,10 @@ fn read_colmetadata(buf: &[u8], pos: &mut usize) -> Result<Vec<WireCol>, SqlErro
             0x32 => (SqlType::Bit, WireColKind::Fixed(1)),
             0x34 => (SqlType::SmallInt, WireColKind::Fixed(2)),
             0x38 => (SqlType::Int, WireColKind::Fixed(4)),
-            0x3A => (SqlType::DateTime2(0), WireColKind::Fixed(4)), // SMALLDATETIME
+            0x3A => (SqlType::SmallDateTime, WireColKind::Fixed(4)), // SMALLDATETIME
             0x3B => (SqlType::Real, WireColKind::Fixed(4)),
             0x3C => (SqlType::Money, WireColKind::Fixed(8)), // MONEY
-            0x3D => (SqlType::DateTime2(3), WireColKind::Fixed(8)), // DATETIME
+            0x3D => (SqlType::DateTime, WireColKind::Fixed(8)), // DATETIME
             0x3E => (SqlType::Float, WireColKind::Fixed(8)),
             0x7A => (SqlType::SmallMoney, WireColKind::Fixed(4)), // SMALLMONEY
             0x7F => (SqlType::BigInt, WireColKind::Fixed(8)),
@@ -656,9 +655,7 @@ fn read_colmetadata(buf: &[u8], pos: &mut usize) -> Result<Vec<WireCol>, SqlErro
             }
             0x6F => {
                 let mlen = read_u8(buf, pos)?;
-                let scale = if mlen <= 4 { 0 } else { 3 };
-                crate::temporal::width(scale)?;
-                (SqlType::DateTime2(scale), WireColKind::Var1Byte) // DATETIMN
+                (crate::temporal::legacy_type(mlen)?, WireColKind::Var1Byte) // DATETIMN
             }
             0x6A | 0x6C => {
                 let _mlen = read_u8(buf, pos)?;
@@ -860,27 +857,7 @@ fn decode_typed_bytes(
     }
 
     if matches!(type_id, 0x3D | 0x3A | 0x6F) {
-        let base_1900 = NaiveDate::from_ymd_opt(1900, 1, 1).unwrap();
-        if bytes.len() >= 8 {
-            // DATETIME: 4B signed days since 1900-01-01 + 4B 1/300s ticks
-            let days = i32::from_le_bytes(bytes[..4].try_into().unwrap_or([0; 4])) as i64;
-            let ticks300 = u32::from_le_bytes(bytes[4..8].try_into().unwrap_or([0; 4])) as u64;
-            let d = base_1900 + chrono::Duration::days(days);
-            let total_ms = (ticks300 * 1000 + 150) / 300;
-            let secs = ((total_ms / 1000) as u32).min(86399);
-            let nanos = ((total_ms % 1000) * 1_000_000) as u32;
-            let t = NaiveTime::from_num_seconds_from_midnight_opt(secs, nanos)
-                .unwrap_or_else(|| NaiveTime::from_hms_opt(0, 0, 0).unwrap());
-            return Ok(SqlValue::DateTime2(d.and_time(t)));
-        } else {
-            // SMALLDATETIME: 2B u16 days since 1900-01-01 + 2B u16 minutes
-            let days = u16::from_le_bytes([bytes[0], bytes.get(1).copied().unwrap_or(0)]) as i64;
-            let mins = u16::from_le_bytes([bytes.get(2).copied().unwrap_or(0), bytes.get(3).copied().unwrap_or(0)]) as u32;
-            let d = base_1900 + chrono::Duration::days(days);
-            let t = NaiveTime::from_num_seconds_from_midnight_opt(mins.saturating_mul(60).min(86399), 0)
-                .unwrap_or_else(|| NaiveTime::from_hms_opt(0, 0, 0).unwrap());
-            return Ok(SqlValue::DateTime2(d.and_time(t)));
-        }
+        return crate::temporal::decode(ty, bytes);
     }
 
     match ty {

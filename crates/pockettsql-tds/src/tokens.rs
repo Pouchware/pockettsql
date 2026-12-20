@@ -447,7 +447,8 @@ fn write_type_info_with_collation(buf: &mut Vec<u8>, ty: &SqlType, collation: [u
             buf.push(0x29); // TIMETYPE
             buf.push((*s).min(7));
         }
-        SqlType::DateTime | SqlType::SmallDateTime => buf.extend_from_slice(&[0x2A, 7]),
+        SqlType::DateTime => buf.extend_from_slice(&[0x6F, 8]),
+        SqlType::SmallDateTime => buf.extend_from_slice(&[0x6F, 4]),
         SqlType::DateTime2(s) => buf.extend_from_slice(&[0x2A, *s]),
         SqlType::DateTimeOffset(s) => buf.extend_from_slice(&[0x2B, *s]),
         SqlType::Xml => {
@@ -803,10 +804,11 @@ fn write_ssvariant_value(buf: &mut Vec<u8>, base_ty: &SqlType, val: &SqlValue) -
                 SqlType::Time(s) => (0x29, *s),
                 SqlType::DateTimeOffset(s) => (0x2B, *s),
                 SqlType::DateTime2(s) => (0x2A, *s),
-                _ => (0x2A, 7),
+                SqlType::DateTime => (0x3D, 0),
+                _ => (0x3A, 0),
             };
             base_type_id = id;
-            props.push(scale);
+            if id != 0x3D && id != 0x3A { props.push(scale); }
             let (dt, offset) = match val {
                 SqlValue::DateTime2(dt) => (*dt, 0),
                 SqlValue::Date(d) => (d.and_hms_opt(0, 0, 0).unwrap(), 0),

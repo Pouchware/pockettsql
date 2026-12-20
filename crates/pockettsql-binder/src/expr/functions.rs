@@ -1263,13 +1263,46 @@ pub(super) fn lower_function_call(
                 ));
             }
             let sql_fn = if fn_upper == "GREATEST" {
-                "tsql_greatest"
+                "tsql_typed_greatest"
             } else {
-                "tsql_least"
+                "tsql_typed_least"
             };
-            let ret_ty = promote_greatest_type(&arg_types);
+            if arg_types.is_empty() {
+                return Err(SqlError::new(174, 15, 1, format!("{fn_upper} requires at least one argument.")));
+            }
+            let ret_ty = extrema_type(&arg_types)?;
+            let mode = if ret_ty.is_string() {
+                let coll = args.iter().find_map(|arg| match arg {
+                    FunctionArg::Expr(e) => infer_expr_collation(e, ctx),
+                    _ => None,
+                });
+                coll.as_deref().and_then(pockettsql_types::canonical_collation_name)
+                    .unwrap_or("SQL_Latin1_General_CP1_CI_AS")
+            } else if ret_ty == SqlType::UniqueIdentifier {
+                "guid"
+            } else if ret_ty.is_binary() {
+                "binary"
+            } else if ret_ty.is_decimal() {
+                "decimal"
+            } else if matches!(ret_ty, SqlType::DateTimeOffset(_)) {
+                "DateTimeOffset_UTC"
+            } else if ret_ty.is_datetime() {
+                "Latin1_General_BIN2"
+            } else {
+                "numeric"
+            };
+            let normalized = arg_sqls.into_iter().zip(&arg_types).map(|(sql, ty)| {
+                if ret_ty == SqlType::UniqueIdentifier {
+                    format!("tsql_guid_key({sql})")
+                } else if ret_ty.is_datetime() && *ty != ret_ty {
+                    format!("tsql_convert('{}', {sql}, 0, 0)", ret_ty.serialize_spec())
+                } else {
+                    branch_sql(sql, ty, &ret_ty)
+                }
+            }).collect::<Vec<_>>();
+            let sql = format!("{sql_fn}('{mode}', {})", normalized.join(", "));
             BoundExpr {
-                sql: format!("{sql_fn}({})", arg_sqls.join(", ")),
+                sql: if ret_ty == SqlType::UniqueIdentifier { format!("tsql_guid_value({sql})") } else { sql },
                 sql_type: ret_ty,
                 nullable: true,
             }
@@ -1813,41 +1846,31 @@ pub(super) fn lower_function_call(
     Ok(base)
 }
 
-pub(super) fn promote_greatest_type(types: &[SqlType]) -> SqlType {
-    if types.iter().any(|t| matches!(t, SqlType::Float | SqlType::Real)) {
-        return SqlType::Float;
-    }
-    let mut max_p = 0u8;
-    let mut max_s = 0u8;
-    let mut any_dec = false;
-    for t in types {
-        match t {
-            SqlType::Decimal { precision, scale } => {
-                any_dec = true;
-                max_p = max_p.max(*precision);
-                max_s = max_s.max(*scale);
+fn extrema_type(types: &[SqlType]) -> Result<SqlType, SqlError> {
+    let mut ty = SqlType::Null;
+    for next in types.iter().filter(|t| **t != SqlType::Null) {
+        ty = match (&ty, next) {
+            (SqlType::Null, _) => next.clone(),
+            (a,b) if a == b => a.clone(),
+            (a,b) if a.is_string() && (*b == SqlType::UniqueIdentifier || b.is_datetime()) => b.clone(),
+            (a,b) if b.is_string() && (*a == SqlType::UniqueIdentifier || a.is_datetime()) => a.clone(),
+            (a,b) if (a.is_string() || a.is_numeric()) && (b.is_string() || b.is_numeric()) =>
+                widen_branch_type(ty, next),
+            (a,b) if a.is_binary() && b.is_binary() => {
+                let size = a.max_length_bytes().max(b.max_length_bytes());
+                SqlType::VarBinary(if a.max_length_bytes() < 0 || b.max_length_bytes() < 0 {
+                    None
+                } else { u16::try_from(size).ok() })
             }
-            SqlType::Money | SqlType::SmallMoney => {
-                any_dec = true;
-                max_p = max_p.max(19);
-                max_s = max_s.max(4);
-            }
-            _ => {}
-        }
-    }
-    if any_dec {
-        return SqlType::Decimal {
-            precision: max_p.max(12),
-            scale: max_s,
+            _ => return Err(SqlError::internal("Unsupported mixed GREATEST or LEAST argument types.")),
         };
     }
-    types
-        .iter()
-        .find(|t| **t != SqlType::Null)
-        .cloned()
-        .unwrap_or(SqlType::Int)
+    if ty == SqlType::Null { return Ok(SqlType::Int); }
+    if ty.is_numeric() || ty.is_string() || ty.is_binary() || ty.is_datetime() || ty == SqlType::UniqueIdentifier {
+        return Ok(ty);
+    }
+    Err(SqlError::internal("Unsupported GREATEST or LEAST argument type."))
 }
-
 
 fn try_lower_simple_udf(fn_upper: &str, arg_sqls: &[String]) -> Option<BoundExpr> {
     // (tsql_name, min_args, is_fixed_sql, sql_or_udf_name, return_type, nullable)

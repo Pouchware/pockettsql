@@ -1675,82 +1675,45 @@ pub(super) fn round_f64(f: f64, digits: i64, trunc: bool) -> f64 {
     }
 }
 
+/// The binder supplies the comparison domain. Never infer numeric
+/// semantics from text contents, or serialize a winning argument again.
 pub(super) fn eval_greatest_or_least(
     ctx: &rusqlite::functions::Context<'_>,
     want_max: bool,
-) -> rusqlite::Result<Value> {
-    if ctx.is_empty() {
-        return Ok(Value::Null);
+) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'static>> {
+    use rusqlite::types::ToSqlOutput::{Arg, Owned};
+    if ctx.len() < 2 {
+        return Err(tsql_udf_err(174, 15, 1, "GREATEST or LEAST requires at least one argument."));
     }
-    let mut non_null: Vec<Value> = Vec::with_capacity(ctx.len());
-    for i in 0..ctx.len() {
-        let v = ctx.get_raw(i);
-        if !matches!(v, ValueRef::Null) {
-            non_null.push(value_ref_to_owned(v));
-        }
-    }
-    if non_null.is_empty() {
-        return Ok(Value::Null);
-    }
-    let all_int = non_null.iter().all(|v| matches!(v, Value::Integer(_)));
-    if all_int {
-        let mut best = match non_null[0] {
-            Value::Integer(x) => x,
-            _ => unreachable!(),
+    let mode = ctx.get_raw(0).as_str()?;
+    let invalid = || tsql_udf_err(245, 16, 1, "Incompatible storage for GREATEST or LEAST.");
+    let collation = KEY_COLLATIONS.iter().find(|(name, _)| *name == mode).map(|(_, cmp)| cmp);
+    let mut winner = None;
+    for i in 1..ctx.len() {
+        let cell = ctx.get_raw(i);
+        if matches!(cell, ValueRef::Null) { continue; }
+        let Some(best) = winner else {
+            winner = Some(i);
+            continue;
         };
-        for v in &non_null[1..] {
-            if let Value::Integer(x) = v
-                && ((want_max && *x > best) || (!want_max && *x < best))
-            {
-                best = *x;
+        let ord = match (mode, cell, ctx.get_raw(best)) {
+            ("numeric", ValueRef::Integer(a), ValueRef::Integer(b)) => a.cmp(&b),
+            ("numeric", ValueRef::Real(a), ValueRef::Real(b)) =>
+                a.partial_cmp(&b).ok_or_else(invalid)?,
+            ("guid", ValueRef::Blob(a), ValueRef::Blob(b)) => a.cmp(b),
+            ("binary", ValueRef::Blob(a), ValueRef::Blob(b)) => super::crypto_agg::compare_binary(a,b),
+            ("decimal", a, b) => {
+                let a = SqlDecimal::parse(a.as_str()?).map_err(|_| invalid())?;
+                let b = SqlDecimal::parse(b.as_str()?).map_err(|_| invalid())?;
+                a.cmp(&b)
             }
-        }
-        return Ok(Value::Integer(best));
-    }
-    let all_num = non_null.iter().all(|v| match v {
-        Value::Integer(_) | Value::Real(_) => true,
-        Value::Text(s) => SqlDecimal::parse(s).is_ok(),
-        _ => false,
-    });
-    if all_num {
-        let as_dec = |v: &Value| -> SqlDecimal {
-            match v {
-                Value::Integer(i) => SqlDecimal::from_i64(*i),
-                Value::Real(f) => SqlDecimal::parse(&f.to_string()).unwrap_or(SqlDecimal::zero(0)),
-                Value::Text(s) => SqlDecimal::parse(s).unwrap_or(SqlDecimal::zero(0)),
-                _ => SqlDecimal::zero(0),
-            }
+            (_, a, b) => collation.ok_or_else(invalid)?(a.as_str()?, b.as_str()?),
         };
-        let mut best_idx = 0usize;
-        let mut best_dec = as_dec(&non_null[0]);
-        for (idx, v) in non_null.iter().enumerate().skip(1) {
-            let d = as_dec(v);
-            if (want_max && d > best_dec) || (!want_max && d < best_dec) {
-                best_dec = d;
-                best_idx = idx;
-            }
-        }
-        return Ok(non_null.swap_remove(best_idx));
-    }
-    let as_str = |v: &Value| -> String {
-        match v {
-            Value::Text(s) => s.clone(),
-            Value::Integer(i) => i.to_string(),
-            Value::Real(f) => f.to_string(),
-            _ => String::new(),
-        }
-    };
-    let mut best_idx = 0usize;
-    let mut best_str = as_str(&non_null[0]);
-    for (idx, v) in non_null.iter().enumerate().skip(1) {
-        let cur = as_str(v);
-        let ord = compare_ci_as(&cur, &best_str);
         if (want_max && ord.is_gt()) || (!want_max && ord.is_lt()) {
-            best_str = cur;
-            best_idx = idx;
+            winner = Some(i);
         }
     }
-    Ok(non_null.swap_remove(best_idx))
+    Ok(winner.map_or(Owned(Value::Null), Arg))
 }
 
 fn add_thousands_commas(num_str: &str) -> String {

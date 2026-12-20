@@ -213,35 +213,9 @@ pub fn register_sqlite_extensions(
 ) -> rusqlite::Result<()> {
     stamps::register(conn)?;
     // 1. Collations
-    conn.create_collation("SQL_Latin1_General_CP1_CI_AS", compare_ci_as)?;
-    conn.create_collation("SQL_Latin1_General_CP1_CI_AI", compare_ci_ai)?;
-    conn.create_collation("Latin1_General_CI_AI", compare_ci_ai)?;
-    conn.create_collation("Latin1_General_100_CI_AI", compare_ci_ai)?;
-    conn.create_collation("Latin1_General_100_CI_AI_UTF8", compare_ci_ai)?;
-    conn.create_collation("Latin1_General_CI_AS", compare_ci_as)?;
-    conn.create_collation("Latin1_General_100_CI_AS_UTF8", compare_ci_as)?;
-    conn.create_collation("DATABASE_DEFAULT", compare_ci_as)?;
-    conn.create_collation("SQL_Latin1_General_CP1_CS_AS", compare_cs_as)?;
-    conn.create_collation("Latin1_General_CS_AS", compare_cs_as)?;
-    conn.create_collation("Latin1_General_BIN2", compare_bin2)?;
-    conn.create_collation("Latin1_General_100_BIN2", compare_bin2)?;
-    conn.create_collation("Turkish_CI_AS", compare_turkish_ci_as)?;
-    conn.create_collation("Turkish_CS_AS", compare_turkish_cs_as)?;
-    conn.create_collation("TSQL_DECIMAL", compare_decimal_collation)?;
-    conn.create_collation("DateTimeOffset_UTC", |a, b| {
-        match (
-            crate::tz::parse_datetimeoffset_any(a),
-            crate::tz::parse_datetimeoffset_any(b),
-        ) {
-            (Some((da, oa)), Some((db, ob))) => {
-                let ua = da - chrono::Duration::minutes(oa as i64);
-                let ub = db - chrono::Duration::minutes(ob as i64);
-                ua.cmp(&ub)
-            }
-            _ => a.cmp(b),
-        }
-    })?;
-
+    for &(name, compare) in KEY_COLLATIONS {
+        conn.create_collation(name, compare)?;
+    }
 
     datetime::register_datetime_udfs(conn, Arc::clone(&runtime))?;
     string_convert::register_string_and_convert_udfs(conn, Arc::clone(&runtime))?;
@@ -260,6 +234,40 @@ pub fn register_sqlite_extensions(
     crate::cdc_ct::register_ct_cdc_functions(conn)?;
 
     Ok(())
+}
+
+type KeyComparison = fn(&str, &str) -> std::cmp::Ordering;
+const KEY_COLLATIONS: &[(&str, KeyComparison)] = &[
+    ("SQL_Latin1_General_CP1_CI_AS", compare_ci_as),
+    ("SQL_Latin1_General_CP1_CI_AI", compare_ci_ai),
+    ("Latin1_General_CI_AI", compare_ci_ai),
+    ("Latin1_General_100_CI_AI", compare_ci_ai),
+    ("Latin1_General_100_CI_AI_UTF8", compare_ci_ai),
+    ("Latin1_General_CI_AS", compare_ci_as),
+    ("Latin1_General_100_CI_AS_UTF8", compare_ci_as),
+    ("DATABASE_DEFAULT", compare_ci_as),
+    ("SQL_Latin1_General_CP1_CS_AS", compare_cs_as),
+    ("Latin1_General_CS_AS", compare_cs_as),
+    ("Latin1_General_BIN2", compare_bin2),
+    ("Latin1_General_100_BIN2", compare_bin2),
+    ("Turkish_CI_AS", compare_turkish_ci_as),
+    ("Turkish_CS_AS", compare_turkish_cs_as),
+    ("TSQL_DECIMAL", compare_decimal_collation),
+    ("DateTimeOffset_UTC", compare_offset),
+];
+
+fn compare_offset(a: &str, b: &str) -> std::cmp::Ordering {
+    match (
+        crate::tz::parse_datetimeoffset_any(a),
+        crate::tz::parse_datetimeoffset_any(b),
+    ) {
+        (Some((da, oa)), Some((db, ob))) => {
+            let ua = da - chrono::Duration::minutes(oa as i64);
+            let ub = db - chrono::Duration::minutes(ob as i64);
+            ua.cmp(&ub)
+        }
+        _ => a.cmp(b),
+    }
 }
 
 pub(super) fn compare_decimal_collation(a: &str, b: &str) -> std::cmp::Ordering {

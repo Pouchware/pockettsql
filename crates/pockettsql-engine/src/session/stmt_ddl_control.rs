@@ -1867,7 +1867,7 @@ impl Session {
             let Some(ref tbl_name) = opt.target_table else {
                 return Err(SqlError::syntax("SET IDENTITY_INSERT requires a table name.", 1));
             };
-            let tm = self.resolve_user_table(tbl_name).map_err(|_| {
+            let target = pockettsql_binder::binder::BindContext::new(&self.conn, self).resolve_insert_target(tbl_name).map_err(|_| {
                 SqlError::new(
                     1088,
                     16,
@@ -1878,6 +1878,7 @@ impl Session {
                     ),
                 )
             })?;
+            let tm = &target.table;
             if !tm.columns.iter().any(|c| c.is_identity) {
                 return Err(SqlError::new(
                     8106,
@@ -1889,12 +1890,7 @@ impl Session {
                     ),
                 ));
             }
-            let canon_key = format!(
-                "{}.{}.{}",
-                self.current_db_lower,
-                tm.schema_name.to_ascii_lowercase(),
-                tm.table_name.to_ascii_lowercase()
-            );
+            let canon_key = self.identity_insert_key(tm, target.attached_catalog.as_deref())?;
             if on {
                 if let Some(ref existing) = self.identity_insert_table
                     && existing != &canon_key

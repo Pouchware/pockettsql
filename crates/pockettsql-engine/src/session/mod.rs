@@ -1619,7 +1619,7 @@ impl SessionVarsView for Session {
             && self.temp_tables.get(&name.table_name().to_ascii_lowercase())
                 .is_some_and(|local| local.physical_name == target.physical_name && local.object_id == target.object_id)
         {
-            return Ok(());
+            return self.validate_identity_insert(target, names);
         }
         if name.db_name().is_some_and(|db| !db.eq_ignore_ascii_case(&self.current_db_cached))
             || name.table_name().starts_with("##")

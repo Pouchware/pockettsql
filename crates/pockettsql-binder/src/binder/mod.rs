@@ -186,6 +186,27 @@ pub enum BoundParamOrigin {
     Var(String),
 }
 
+pub struct InsertTarget {
+    pub sql: String,
+    pub table: TableMeta,
+    pub attached_catalog: Option<String>,
+}
+
+enum Relation {
+    Table(InsertTarget),
+    View(String, Vec<ColumnCatalogMeta>),
+}
+
+impl Relation {
+    fn table(table: TableMeta, attached_catalog: Option<String>) -> Self {
+        let sql = match &attached_catalog {
+            Some(alias) => format!("{}.{}", sqlite_ident(alias), sqlite_ident(&table.physical_name)),
+            None => sqlite_table_ref(&table.physical_name),
+        };
+        Self::Table(InsertTarget { sql, table, attached_catalog })
+    }
+}
+
 pub struct BindContext<'a> {
     pub conn: &'a Connection,
     pub vars: &'a dyn SessionVarsView,
@@ -411,10 +432,26 @@ impl<'a> BindContext<'a> {
         Ok(if resolved_any { Some(cur) } else { None })
     }
 
+    /// Object ids are unique only within one catalog. Keep the counter
+    /// namespace together with the physical table through INSERT binding.
+    pub fn resolve_insert_target(&self, obj: &ObjectName) -> Result<InsertTarget, SqlError> {
+        match self.resolve_relation(obj)? {
+            Relation::Table(target) => Ok(target),
+            Relation::View(..) => Err(SqlError::invalid_object(&obj.display())),
+        }
+    }
+
     pub fn resolve_table_or_view(
         &self,
         obj: &ObjectName,
     ) -> Result<(String, Vec<ColumnCatalogMeta>, Option<TableMeta>), SqlError> {
+        Ok(match self.resolve_relation(obj)? {
+            Relation::Table(t) => (t.sql, t.table.columns.clone(), Some(t.table)),
+            Relation::View(sql, cols) => (sql, cols, None),
+        })
+    }
+
+    fn resolve_relation(&self, obj: &ObjectName) -> Result<Relation, SqlError> {
         let resolved_storage;
         let obj = match self.resolve_synonym_target(obj)? {
             Some(target) => {
@@ -426,77 +463,53 @@ impl<'a> BindContext<'a> {
         let table = obj.table_name();
         let schema = obj.schema_name().unwrap_or(self.default_schema);
 
-        if obj.parts.len() == 1
-            && (table.starts_with('#')
-                || table.starts_with('@')
-                || table.eq_ignore_ascii_case("INSERTED")
-                || table.eq_ignore_ascii_case("DELETED"))
+        let temporary = obj.parts.len() == 1 || obj.db_name().is_some_and(|db| db.eq_ignore_ascii_case("tempdb"));
+        if temporary && table.starts_with("##") {
+            let (alias, tm) = self.vars.resolve_external_table("tempdb", "dbo", table)
+                .ok_or_else(|| SqlError::invalid_object(&obj.display()))?;
+            return Ok(Relation::table(tm, Some(alias)));
+        }
+        if (temporary && table.starts_with('#') || obj.parts.len() == 1
+            && (table.starts_with('@') || table.eq_ignore_ascii_case("INSERTED") || table.eq_ignore_ascii_case("DELETED")))
+            && let Some(tm) = self.vars.find_temp_table(table)
         {
-            if table.starts_with("##")
-                && let Some((attach_alias, tm)) = self.vars.resolve_external_table("tempdb", "dbo", table)
-            {
-                let cols = tm.columns.clone();
-                let sql_ref = format!("{}.{}", sqlite_ident(&attach_alias), sqlite_ident(&tm.physical_name));
-                return Ok((sql_ref, cols, Some(tm)));
-            }
-            if let Some(tm) = self.vars.find_temp_table(table) {
-                let cols = tm.columns.clone();
-                let sql_ref = sqlite_ident(&tm.physical_name);
-                return Ok((sql_ref, cols, Some(tm)));
-            }
+            return Ok(Relation::table(tm, None));
         }
 
-        if let Some(db) = obj.db_name() {
-            if db.eq_ignore_ascii_case("tempdb") && table.starts_with('#') {
-                if table.starts_with("##")
-                    && let Some((attach_alias, tm)) = self.vars.resolve_external_table("tempdb", "dbo", table)
-                {
-                    let cols = tm.columns.clone();
-                    let sql_ref = format!("{}.{}", sqlite_ident(&attach_alias), sqlite_ident(&tm.physical_name));
-                    return Ok((sql_ref, cols, Some(tm)));
-                }
-                if let Some(tm) = self.vars.find_temp_table(table) {
-                    let cols = tm.columns.clone();
-                    return Ok((sqlite_ident(&tm.physical_name), cols, Some(tm)));
-                }
-            }
-            if let Some((attach_alias, tm)) = self.vars.resolve_external_table(db, schema, table) {
-                let cols = tm.columns.clone();
-                let sql_ref = format!("{}.{}", sqlite_ident(&attach_alias), sqlite_ident(&tm.physical_name));
-                return Ok((sql_ref, cols, Some(tm)));
-            }
+        if let Some(db) = obj.db_name()
+            && let Some((alias, tm)) = self.vars.resolve_external_table(db, schema, table)
+        {
+            return Ok(Relation::table(tm, Some(alias)));
         }
 
         if let Some((view_name, cols)) = resolve_system_view(schema, table) {
+            let mut sql = sqlite_ident(view_name);
             if let Some(db) = obj.db_name() {
-                let Some(attach_alias) = self.vars.attach_external_db(db) else {
-                    return Err(SqlError::invalid_object(&obj.display()));
-                };
-                if attach_alias == "main" {
-                    return Ok((sqlite_ident(view_name), cols, None));
+                let alias = self.vars.attach_external_db(db).ok_or_else(|| SqlError::invalid_object(&obj.display()))?;
+                if alias != "main" {
+                    sql = format!("{}.{sql}", sqlite_ident(&alias));
                 }
-                return Ok((
-                    format!("{}.{}", sqlite_ident(&attach_alias), sqlite_ident(view_name)),
-                    cols,
-                    None,
-                ));
             }
-            return Ok((sqlite_ident(view_name), cols, None));
+            return Ok(Relation::View(sql, cols));
+        }
+
+        // A failed lookup in an explicit database must never redirect a
+        // write to a same-named table in the current catalog.
+        if obj.db_name().is_some_and(|db| !db.eq_ignore_ascii_case(&self.vars.current_database()))
+            || table.starts_with("##")
+        {
+            return Err(SqlError::invalid_object(&obj.display()));
         }
 
         if let Some(tm) = self.find_table_cached(schema, table)? {
-            let cols = tm.columns.clone();
-            let sql_ref = sqlite_table_ref(&tm.physical_name);
-            return Ok((sql_ref, cols, Some(tm)));
+            return Ok(Relation::table(tm, None));
         }
 
         // Fallback: if schema omitted, check dbo
         if obj.schema_name().is_none()
             && let Some(tm) = self.find_table_cached("dbo", table)?
         {
-            let cols = tm.columns.clone();
-            let sql_ref = sqlite_table_ref(&tm.physical_name);
-            return Ok((sql_ref, cols, Some(tm)));
+            return Ok(Relation::table(tm, None));
         }
 
         Err(SqlError::invalid_object(&obj.display()))

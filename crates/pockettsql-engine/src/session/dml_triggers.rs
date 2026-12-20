@@ -69,9 +69,20 @@ struct TransitionImages {
 
 impl Session {
     pub(crate) fn identity_range(&self, object_id: i64, col: &ColumnCatalogMeta) -> Result<pockettsql_types::IdentityRange, SqlError> {
+        self.identity_range_in(object_id, col, None)
+    }
+
+    fn identity_range_in(&self, object_id: i64, col: &ColumnCatalogMeta, catalog: Option<&str>) -> Result<pockettsql_types::IdentityRange, SqlError> {
         // Acquire the writer before reading the counter. The statement
         // savepoint holds it until the physical insert advances the counter.
-        let state = pockettsql_catalog::schema::identity_state_table(object_id);
+        let attached;
+        let state = match catalog {
+            Some(alias) if alias != "main" && alias != "temp" => {
+                attached = format!("{}.__sys_identity_state", sqlite_ident(alias));
+                &attached
+            }
+            _ => pockettsql_catalog::schema::identity_state_table(object_id),
+        };
         let sql = format!("UPDATE {state} SET last_value=last_value WHERE object_id=?1 RETURNING last_value");
         let last: Option<i64> = retry_busy(|| self.conn.query_row(
             &sql,
@@ -822,12 +833,26 @@ impl Session {
         self.run_trigger_list(&meta, triggers, &rows, &[], true, outputs)
     }
 
+    pub(super) fn identity_insert_key(&self, table: &TableMeta, alias: Option<&str>) -> Result<String, SqlError> {
+        let db = match alias {
+            _ if table.object_id < 0 => "tempdb".to_owned(),
+            None | Some("main") => self.current_db_lower.clone(),
+            Some(name) => self.attached_dbs.borrow().iter().find(|(_, a)| a.as_str() == name)
+                .map(|(db, _)| db.clone()).ok_or_else(|| SqlError::invalid_object(&table.table_name))?,
+        };
+        Ok(format!("{}.{}.{}#{}", db, table.schema_name.to_ascii_lowercase(),
+            table.table_name.to_ascii_lowercase(), table.object_id))
+    }
+
     pub(crate) fn validate_identity_insert(&self, table: &TableMeta, columns: &[String]) -> Result<(), SqlError> {
+        self.validate_identity_in(table, columns, None)
+    }
+
+    fn validate_identity_in(&self, table: &TableMeta, columns: &[String], alias: Option<&str>) -> Result<(), SqlError> {
         if let Some(id) = table.columns.iter().find(|c| c.is_identity)
             && columns.iter().any(|name| name.eq_ignore_ascii_case(&id.name))
         {
-            let key = format!("{}.{}.{}", self.current_db_lower,
-                table.schema_name.to_ascii_lowercase(), table.table_name.to_ascii_lowercase());
+            let key = self.identity_insert_key(table, alias)?;
             if self.identity_insert_table.as_deref() != Some(key.as_str()) {
                 return Err(SqlError::new(544, 16, 1, format!(
                     "Cannot insert explicit value for identity column in table '{}' when IDENTITY_INSERT is set to OFF.",
@@ -843,16 +868,14 @@ impl Session {
         ins: &InsertStmt,
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
-        if !is_temp_or_var_obj(&ins.table) && !ins.columns.is_empty()
-            && let Ok(table) = self.resolve_user_table(&ins.table)
-        {
-            self.validate_identity_insert(&table, &ins.columns)?;
-        }
+        let target = pockettsql_binder::binder::BindContext::new(&self.conn, self)
+            .resolve_insert_target(&ins.table)?;
+        self.validate_identity_in(&target.table, &ins.columns, target.attached_catalog.as_deref())?;
         let meta_opt = self.has_active_triggers(&ins.table, TriggerEvent::Insert)?;
 
         if let pockettsql_parser::InsertSource::Exec(exec_stmt) = &ins.source {
             pockettsql_binder::binder::validate_write_columns(ins.columns.iter())?;
-            let tmeta = self.resolve_user_table(&ins.table)?;
+            let tmeta = target.table;
             let mut proc_outputs = Vec::new();
             self.run_exec_stmt(exec_stmt, &mut proc_outputs)?;
             let mut batches = Vec::new();
@@ -874,7 +897,7 @@ impl Session {
             let rowcount = i32::try_from(keep).map_err(|_| SqlError::arithmetic_overflow("INSERT EXEC row count exceeds INT."))?;
             let range = batches.first().filter(|_| keep > 0)
                 .and_then(|(target, _)| target.generated_identity.as_ref())
-                .map(|(oid, id)| self.identity_range(*oid, id)).transpose()?;
+                .map(|(oid, id)| self.identity_range_in(*oid, id, target.attached_catalog.as_deref())).transpose()?;
             let identity = tmeta.columns.iter().position(|c| c.is_identity);
             let mut last_id = None;
             let mut full_rows = Vec::new();
@@ -933,10 +956,8 @@ impl Session {
         let mut generated_identity = None;
         let mut explicit_id_col = None;
         let has_triggers = meta_opt.is_some();
-        // Match bind_insert_with_identity, including global temps and attached databases.
-        let (target_sql, _, target) = pockettsql_binder::binder::BindContext::new(&self.conn, self)
-            .resolve_table_or_view(&ins.table)?;
-        let resolved = target.ok_or_else(|| SqlError::invalid_object(&ins.table.display()))?;
+        let resolved = target.table;
+        let target_sql = target.sql;
         if let Some(id_col) = resolved.columns.iter().find(|c| c.is_identity)
         {
             if ins.columns.iter().any(|c| c.eq_ignore_ascii_case(&id_col.name)) {
@@ -945,7 +966,7 @@ impl Session {
                 if !self.tx_staged_ops.is_empty() {
                     self.materialize_tx_to_sqlite()?;
                 }
-                generated_identity = Some((id_col.name.clone(), self.identity_range(resolved.object_id, id_col)?));
+                generated_identity = Some((id_col.name.clone(), self.identity_range_in(resolved.object_id, id_col, target.attached_catalog.as_deref())?));
             }
         }
 

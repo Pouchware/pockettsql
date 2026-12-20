@@ -463,6 +463,29 @@ pub fn load_columns(conn: &Connection, object_id: i64) -> Result<Vec<ColumnCatal
     Ok(out)
 }
 
+/// Never remove a referenced key. An unresolved legacy binding cannot safely
+/// distinguish duplicate candidate indexes, so protect all unique keys there.
+pub fn require_unreferenced_key(
+    conn: &Connection,
+    object_id: i64,
+    index_name: &str,
+) -> Result<(), SqlError> {
+    let dependent: Option<String> = conn.query_row(
+        "SELECT f.name FROM __sys_indexes i JOIN __sys_fks f
+         ON f.referenced_object_id=i.object_id
+         AND (f.key_index_id=i.index_id OR f.key_index_id IS NULL)
+         WHERE i.object_id=?1 AND i.name=?2 COLLATE SQL_Latin1_General_CP1_CI_AS
+           AND i.is_unique=1 ORDER BY f.object_id LIMIT 1",
+        params![object_id, index_name], |r| r.get(0),
+    ).optional().map_err(|e| SqlError::internal(e.to_string()))?;
+    if let Some(fk) = dependent {
+        return Err(SqlError::new(3725, 16, 1, format!(
+            "Key '{index_name}' is referenced by foreign key '{fk}'."
+        )));
+    }
+    Ok(())
+}
+
 pub fn load_table_indexes(conn: &Connection, object_id: i64) -> Result<Vec<IndexMeta>, SqlError> {
     let mut stmt = conn
         .prepare_cached(

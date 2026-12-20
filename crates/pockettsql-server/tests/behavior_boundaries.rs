@@ -635,3 +635,31 @@ fn foreign_key_requires_an_exact_unfiltered_candidate_key() {
     }).collect();
     assert_eq!(names, vec![SqlValue::String("pair_key".into()); 2]);
 }
+
+#[test]
+fn referenced_index_identity_survives_reopen_and_blocks_destructive_ddl() {
+    let dir = std::env::temp_dir().join(format!("pql_fk_{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    {
+        let engine = Engine::new(Instance::open_dir(&dir).unwrap());
+        let mut s = engine.open_session("master", "sa").unwrap();
+        s.execute_batch("CREATE TABLE P (id INT PRIMARY KEY, a INT, b INT CONSTRAINT uq_b UNIQUE);
+            CREATE UNIQUE INDEX ix_a ON P(a);
+            CREATE TABLE C (a INT REFERENCES P(a), b INT REFERENCES P(b));
+            CREATE UNIQUE INDEX duplicate_a ON P(a);").unwrap();
+    }
+    {
+        let engine = Engine::new(Instance::open_dir(&dir).unwrap());
+        let mut s = engine.open_session("master", "sa").unwrap();
+        s.execute_batch("DROP INDEX duplicate_a ON P; INSERT P VALUES(1,2,3);").unwrap();
+        for sql in ["DROP INDEX ix_a ON P", "ALTER INDEX ix_a ON P DISABLE",
+                    "ALTER TABLE P DROP CONSTRAINT uq_b", "ALTER INDEX ALL ON P DISABLE"] {
+            assert_eq!(s.execute_batch(sql).expect_err(sql).number, 3725, "{sql}");
+            s.execute_batch("SELECT id FROM P").unwrap();
+        }
+        s.execute_batch("INSERT C VALUES(2,3)").unwrap();
+        assert_eq!(s.execute_batch("INSERT C VALUES(4,3)").unwrap_err().number, 547);
+        s.execute_batch("DROP TABLE C; DROP INDEX ix_a ON P; ALTER TABLE P DROP CONSTRAINT uq_b").unwrap();
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

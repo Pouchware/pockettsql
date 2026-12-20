@@ -1399,14 +1399,20 @@ pub(super) fn bind_fast_rpc_param_raw(
     sql_type: &SqlType,
 ) -> Result<std::ffi::c_int, SqlError> {
     use rusqlite::types::Value;
-    // Same conversion as plan creation and coordinated writes. Only borrow
-    // caller storage when conversion is the identity and the guard clears it.
-    match (fv, sql_type) {
-        (FastRpcVal::Null, _) => return Ok(unsafe { rusqlite::ffi::sqlite3_bind_null(stmt, bind_idx) }),
-        (FastRpcVal::Str(s), SqlType::VarChar(None) | SqlType::NVarChar(None)) =>
-            return Ok(bind_raw_text(stmt, bind_idx, s, false)),
-        (FastRpcVal::Bin(b), SqlType::VarBinary(None)) =>
-            return Ok(bind_raw_blob(stmt, bind_idx, b, false)),
+    // Both callers arm FastStmtGuard before binding borrowed storage.
+    // Only borrow prefixes also selected by typed assignment.
+    match fv {
+        FastRpcVal::Null => return Ok(unsafe { rusqlite::ffi::sqlite3_bind_null(stmt, bind_idx) }),
+        FastRpcVal::Str(s) => {
+            if let Some(prefix) = sql_type.variable_text_prefix(s) {
+                return Ok(bind_raw_text(stmt, bind_idx, prefix, false));
+            }
+        }
+        FastRpcVal::Bin(b) => {
+            if let Some(prefix) = sql_type.variable_binary_prefix(b) {
+                return Ok(bind_raw_blob(stmt, bind_idx, prefix, false));
+            }
+        }
         _ => {}
     }
     let converted = fast_rpc_val_to_sql_value(fv, sql_type)?;

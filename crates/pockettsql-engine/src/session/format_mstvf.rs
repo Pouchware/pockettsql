@@ -478,6 +478,22 @@ pub(crate) fn coerce_value(val: SqlValue, target: &SqlType) -> Result<SqlValue, 
     if val.is_null() {
         return Ok(SqlValue::Null);
     }
+    let mut val = val;
+    match &mut val {
+        SqlValue::String(s) => {
+            if let Some(prefix) = target.variable_text_prefix(s) {
+                s.truncate(prefix.len());
+                return Ok(val);
+            }
+        }
+        SqlValue::Binary(b) => {
+            if let Some(prefix) = target.variable_binary_prefix(b) {
+                b.truncate(prefix.len());
+                return Ok(val);
+            }
+        }
+        _ => {}
+    }
     match target {
         ty if ty.is_numeric() => val.coerce_numeric(ty),
         SqlType::Date => match val {

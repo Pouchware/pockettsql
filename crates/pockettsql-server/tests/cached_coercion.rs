@@ -58,3 +58,32 @@ fn cached_writes_never_replace_invalid_parameters_with_zero() {
     let out = s.execute_batch("SELECT v FROM Saved ORDER BY v").unwrap();
     assert!(out.iter().any(|o| matches!(o,ExecOutput::ResultSet(r) if r.rows == vec![vec![SqlValue::Int(3)],vec![SqlValue::Int(4)]])));
 }
+
+#[test]
+fn bounded_values_have_identical_lengths_on_reuse() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    let mut sink = Sink::default();
+    for (text, ascii, binary) in [
+        ("A😀", "hi", b"12".as_slice()),
+        ("😀!", "abc", b"123"),
+        ("😀😀", "def", b"456"),
+        ("", "", b""),
+    ] {
+        let result = s
+            .execute_compiled_select_streaming(
+                "SELECT DATALENGTH(@n),DATALENGTH(@v),DATALENGTH(@b)",
+                "@n NVARCHAR(3), @v VARCHAR(2), @b VARBINARY(2)",
+                &[
+                    ("@n", FastRpcVal::Str(text)),
+                    ("@v", FastRpcVal::Str(ascii)),
+                    ("@b", FastRpcVal::Bin(binary)),
+                ],
+                false,
+                &mut sink,
+            )
+            .unwrap();
+        assert_eq!(result, Some(1));
+    }
+    assert_eq!(sink.0, [6, 2, 2, 6, 2, 2, 4, 2, 2, 0, 0, 0]);
+}

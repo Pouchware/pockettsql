@@ -707,6 +707,23 @@ fn writer_loop(
             );
         }
 
+        // A failed rollback must never leave the next batch inside an
+        // abandoned transaction. Retire the connection and release waiters.
+        if !conn.is_autocommit() {
+            let pending = {
+                let mut state = queue.state.lock();
+                state.closed = true;
+                std::mem::take(&mut state.pending)
+            };
+            drop(pending);
+            stmt_cache.clear();
+            drop(conn);
+            if let Some(ack) = shutdown_ack {
+                let _ = ack.send(());
+            }
+            break;
+        }
+
         if let Some(ack) = shutdown_ack {
             stmt_cache.clear();
             let _ = conn.close();
@@ -725,61 +742,80 @@ fn execute_group_commit_batch(
     coord: &WriteCoordinator,
     write_epoch: Option<&AtomicU64>,
 ) {
-    let n_ops = batch.len() as u64;
-    // Fast single-op path: SQLite auto-commit is already atomic — skip BEGIN/COMMIT.
+    let record = |successful: u64| {
+        if successful != 0 {
+            if let Some(ep) = write_epoch {
+                ep.fetch_add(1, Ordering::Release);
+            }
+            coord.batches_committed.fetch_add(1, Ordering::Release);
+            coord.ops_committed.fetch_add(successful, Ordering::Release);
+        }
+    };
     if batch.len() == 1 {
         let req = batch.pop().unwrap();
-        let exec_res = exec_raw_write_stmt(conn, stmt_cache, &req.sql, req.params.as_slice());
-        if exec_res.is_ok()
-            && let Some(ep) = write_epoch
-        {
-            ep.fetch_add(1, Ordering::Release);
-        }
-        coord.batches_committed.fetch_add(1, Ordering::Release);
-        coord.ops_committed.fetch_add(1, Ordering::Release);
-        req.reply.send(exec_res);
+        let result = exec_raw_write_stmt(conn, stmt_cache, &req.sql, req.params.as_slice());
+        record(u64::from(result.is_ok()));
+        req.reply.send(result);
         return;
     }
 
-    if conn.execute_batch("BEGIN IMMEDIATE;").is_err() {
-        let msg = "BEGIN IMMEDIATE failed (SQLITE_BUSY)".to_string();
-        for req in batch.drain(..) {
-            req.reply.send(Err(rusqlite::Error::SqliteFailure(
-                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
-                Some(msg.clone()),
-            )));
+    let tx = match conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
+        Ok(tx) => tx,
+        Err(err) => {
+            for req in batch.drain(..) {
+                req.reply.send(Err(batch_error(&err)));
+            }
+            return;
         }
-        return;
-    }
-
+    };
     outcomes.clear();
-    // SQLite's default ON CONFLICT ABORT rolls back only the failing statement while keeping
-    // the enclosing transaction active — no per-op SAVEPOINT/RELEASE overhead needed.
-    for req in batch.drain(..) {
-        let exec_res = exec_raw_write_stmt(conn, stmt_cache, &req.sql, req.params.as_slice());
-        outcomes.push((req.reply, exec_res));
+    let mut successful = 0;
+    let mut pending = batch.drain(..);
+    while let Some(req) = pending.next() {
+        let result = exec_raw_write_stmt(&tx, stmt_cache, &req.sql, req.params.as_slice());
+        // ABORT leaves the transaction alive. FULL, IOERR and ROLLBACK can
+        // end it. Never let another queued statement run in autocommit.
+        if tx.is_autocommit() {
+            let cause = result.err().unwrap_or(rusqlite::Error::InvalidQuery);
+            for (reply, previous) in outcomes.drain(..) {
+                reply.send(previous.and_then(|_| Err(batch_error(&cause))));
+            }
+            for skipped in pending {
+                skipped.reply.send(Err(batch_error(&cause)));
+            }
+            req.reply.send(Err(cause));
+            return;
+        }
+        successful += u64::from(result.is_ok());
+        outcomes.push((req.reply, result));
     }
 
-    if conn.execute_batch("COMMIT;").is_ok() {
-        if let Some(ep) = write_epoch {
-            ep.fetch_add(1, Ordering::Release);
+    match tx.commit() {
+        Ok(()) => {
+            record(successful);
+            for (reply, result) in outcomes.drain(..) {
+                reply.send(result);
+            }
         }
-        coord.batches_committed.fetch_add(1, Ordering::Release);
-        coord.ops_committed.fetch_add(n_ops, Ordering::Release);
-        for (reply, res) in outcomes.drain(..) {
-            reply.send(res);
-        }
-    } else {
-        let _ = conn.execute_batch("ROLLBACK;");
-        let msg = "COMMIT failed".to_string();
-        for (reply, res) in outcomes.drain(..) {
-            match res {
-                Err(orig) => reply.send(Err(orig)),
-                Ok(_) => reply.send(Err(rusqlite::Error::SqliteFailure(
-                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR),
-                    Some(msg.clone()),
-                ))),
+        Err(err) => {
+            for (reply, previous) in outcomes.drain(..) {
+                reply.send(previous.and_then(|_| Err(batch_error(&err))));
             }
         }
     }
 }
+
+fn batch_error(cause: &rusqlite::Error) -> rusqlite::Error {
+    use rusqlite::ffi;
+    // A sibling's constraint violation must not be attributed to an
+    // unrelated request. Preserve storage failures and lock diagnostics.
+    let code = match cause {
+        rusqlite::Error::SqliteFailure(code, _) if code.code != ffi::ErrorCode::ConstraintViolation => *code,
+        _ => ffi::Error::new(ffi::SQLITE_ABORT_ROLLBACK),
+    };
+    rusqlite::Error::SqliteFailure(code, Some(format!("Writer transaction aborted: {code}")))
+}
+
+#[cfg(test)]
+#[path = "writer_tests.rs"]
+mod tests;

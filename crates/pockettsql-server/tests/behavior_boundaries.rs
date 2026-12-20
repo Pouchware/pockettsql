@@ -2060,3 +2060,23 @@ fn projection_scope_column_lists_rename_by_ordinal_and_validate_the_exposed_sche
             vec![SqlValue::Int(2), SqlValue::Int(20)]], "{sql}");
     }
 }
+
+#[test]
+fn projection_scope_invalid_view_schema_cannot_replace_an_existing_module() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE ViewSource(k INT, v INT); INSERT ViewSource VALUES(1,10)").unwrap();
+    s.execute_batch("CREATE VIEW Good(a,b) AS SELECT k AS z, v AS z FROM ViewSource").unwrap();
+    for (sql, code) in [
+        ("CREATE OR ALTER VIEW Good AS SELECT k AS z,v AS z FROM ViewSource",4506),
+        ("CREATE OR ALTER VIEW Good(a,a) AS SELECT k,v FROM ViewSource",4506),
+        ("CREATE OR ALTER VIEW Good AS SELECT k+1 FROM ViewSource",4511),
+        ("CREATE OR ALTER VIEW Good(a,b) AS SELECT k FROM ViewSource",4502),
+    ] {
+        let err = s.execute_batch(sql).expect_err(sql);
+        assert_eq!((err.number, err.severity), (code,16), "{sql}");
+        let out = s.execute_batch("SELECT a,b FROM Good").unwrap();
+        assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(rs)
+            if rs.rows == [vec![SqlValue::Int(1), SqlValue::Int(10)]])));
+    }
+}

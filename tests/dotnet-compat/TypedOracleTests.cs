@@ -56,6 +56,7 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
             Workload("bom.sql"),
             Workload("fulfillment.sql"),
             Workload("key_metadata.sql"),
+            Workload("rowcount.sql"),
             Workload("identity_limits.sql"),
             "SELECT CAST(SCOPE_IDENTITY() AS INT) AS NewBatchIdentity, CAST(@@IDENTITY AS INT) AS ConnectionIdentity",
             "SELECT CAST(NULL AS NVARCHAR(5)) AS N, N'NULL' AS T, N'x  ' AS P, 0x00FF AS B; SELECT 1 AS I UNION ALL SELECT 1",
@@ -296,6 +297,10 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
         Assert.Contains(actual, e => e.Contains("[null,\"NULL\",\"x  \",\"00FF\"]"));
         Assert.Contains(actual, e => e.Contains("\"Number\":8115"));
         Assert.Contains(actual, e => e.StartsWith("{\"row\":[1,28800,4200,24600,"));
+        Assert.Contains("{\"row\":[6,21]}", actual);
+        Assert.Contains("{\"row\":[10,2,84]}", actual);
+        Assert.Contains("{\"row\":[20,2,84]}", actual);
+        Assert.Contains("{\"row\":[30,1,42]}", actual);
         Assert.Equal(2, actual.Count(entry => entry == "{\"row\":[20,20]}"));
         Assert.Contains("{\"row\":[11,40,8]}", actual);
         Assert.Contains("{\"row\":[8,40,8]}", actual);

@@ -2222,3 +2222,24 @@ fn json_path_contract_validates_missing_suffixes_and_utf16_scalar_capacity() {
     let sql = format!(r#"SELECT JSON_VALUE(N'["{at}x"]','strict $[0]')"#);
     assert_eq!(s.execute_batch(&sql).unwrap_err().number,13625);
 }
+
+#[test]
+fn json_path_contract_openjson_keeps_duplicates_lexemes_and_long_typed_cells() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    let long = "😀".repeat(2001);
+    let sql = format!(r#"SELECT [key],value,[type] FROM OPENJSON(N'{{"x":12345678901234567890.123456789,"x":2.00}}') ORDER BY value;
+        SELECT [a.b],textval FROM OPENJSON(N'[{{"a.b":12345678901234567890.123456789,"textval":"{long}"}}]')
+        WITH ([a.b] DECIMAL(38,9), textval NVARCHAR(MAX));
+        SELECT v FROM OPENJSON(N'[12345678901234567890.123456789]') WITH (v DECIMAL(38,9) '$')"#);
+    let out = s.execute_batch(&sql).unwrap();
+    let sets: Vec<_> = out.iter().filter_map(|o| match o {
+        ExecOutput::ResultSet(r) => Some(r), _ => None,
+    }).collect();
+    let exact = "12345678901234567890.123456789";
+    assert_eq!(sets[0].rows, [vec![SqlValue::String("x".into()),SqlValue::String(exact.into()),SqlValue::Int(2)],
+        vec![SqlValue::String("x".into()),SqlValue::String("2.00".into()),SqlValue::Int(2)]]);
+    let number = SqlValue::Decimal(pockettsql_types::SqlDecimal::parse(exact).unwrap());
+    assert_eq!(sets[1].rows, [vec![number.clone(),SqlValue::String(long)]]);
+    assert_eq!(sets[2].rows, [vec![number]]);
+}

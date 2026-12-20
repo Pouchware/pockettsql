@@ -1776,39 +1776,19 @@ fn lower_openjson_tvf(args: &[Expr], with_schema: &[TableFuncCol], qual: &str, c
             "json_each(tsql_openjson_raw({})) AS {q_ident}",
             lowered_args.join(", "),
         );
-        let scope = vec![
-            ScopeColumn {
-                qualifier: Some(qual.to_string()),
-                display_name: "key".into(),
-                physical_name: "key".into(),
-                sql_type: SqlType::NVarChar(Some(4000)),
-                nullable: true,
-                is_identity: false,
-                computed_sql: Some(format!("CAST({q_ident}.\"key\" AS TEXT)")),
-            },
-            ScopeColumn {
-                qualifier: Some(qual.to_string()),
-                display_name: "value".into(),
-                physical_name: "value".into(),
-                sql_type: SqlType::NVarChar(None),
-                nullable: true,
-                is_identity: false,
-                computed_sql: Some(format!(
-                    "CASE {q_ident}.\"type\" WHEN 'true' THEN 'true' WHEN 'false' THEN 'false' ELSE CAST({q_ident}.\"value\" AS TEXT) END"
-                )),
-            },
-            ScopeColumn {
-                qualifier: Some(qual.to_string()),
-                display_name: "type".into(),
-                physical_name: "type".into(),
-                sql_type: SqlType::TinyInt,
-                nullable: false,
-                is_identity: false,
-                computed_sql: Some(format!(
-                    "CASE {q_ident}.\"type\" WHEN 'null' THEN 0 WHEN 'text' THEN 1 WHEN 'integer' THEN 2 WHEN 'real' THEN 2 WHEN 'true' THEN 3 WHEN 'false' THEN 3 WHEN 'array' THEN 4 WHEN 'object' THEN 5 ELSE 1 END"
-                )),
-            },
-        ];
+        let scope = [
+            ("key", SqlType::NVarChar(Some(4000)), true),
+            ("value", SqlType::NVarChar(None), true),
+            ("type", SqlType::Int, false),
+        ].into_iter().enumerate().map(|(i, (name, sql_type, nullable))| ScopeColumn {
+            qualifier: Some(qual.to_owned()),
+            display_name: name.into(),
+            physical_name: name.into(),
+            sql_type,
+            nullable,
+            is_identity: false,
+            computed_sql: Some(format!("json_extract({q_ident}.\"value\", '$[{i}]')")),
+        }).collect();
         Ok((sql, scope))
     } else {
         let mut scope = Vec::with_capacity(with_schema.len());
@@ -1826,13 +1806,13 @@ fn lower_openjson_tvf(args: &[Expr], with_schema: &[TableFuncCol], qual: &str, c
             let jpath = col
                 .path
                 .clone()
-                .unwrap_or_else(|| format!("$.{}", col.name));
+                .unwrap_or_else(|| format!("$.{}", pockettsql_catalog::functions::for_json::quoted(&col.name)));
             let path_idx = ctx.push_param(SqlValue::String(jpath));
             let spec_idx =
                 ctx.push_param(SqlValue::String(col.sql_type.serialize_spec()));
             let as_json_flag = if col.as_json { 1 } else { 0 };
             let computed_sql = format!(
-                "tsql_openjson_col({q_ident}.\"value\", {q_ident}.\"type\", ?{path_idx}, ?{spec_idx}, {as_json_flag})"
+                "tsql_openjson_col({q_ident}.\"value\", ?{path_idx}, ?{spec_idx}, {as_json_flag})"
             );
             scope.push(ScopeColumn {
                 qualifier: Some(qual.to_string()),

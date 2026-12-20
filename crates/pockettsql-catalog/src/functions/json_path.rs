@@ -90,7 +90,7 @@ impl<'de> Visitor<'de> for &Seg {
     }
 }
 
-pub(super) fn read(json: &str, path: &str, scalar: bool) -> Result<Value, &'static str> {
+fn lookup<'a>(json: &'a str, path: &str) -> Result<(Option<&'a str>, bool), &'static str> {
     let (steps, strict) = parse(path)?;
     let mut raw = serde_json::from_str::<&RawValue>(json)
         .map_err(|_| BAD_JSON)?
@@ -106,11 +106,24 @@ pub(super) fn read(json: &str, path: &str, scalar: bool) -> Result<Value, &'stat
             return if strict {
                 Err("TSQL_ERR_13608_16_1:Property cannot be found on the specified JSON path.")
             } else {
-                Ok(Value::Null)
+                Ok((None, strict))
             };
         };
         raw = next.get();
     }
+    Ok((Some(raw), strict))
+}
+
+pub(super) fn read(
+    json: &str,
+    path: &str,
+    scalar: bool,
+    bounded: bool,
+) -> Result<Value, &'static str> {
+    let (raw, strict) = lookup(json, path)?;
+    let Some(raw) = raw else {
+        return Ok(Value::Null);
+    };
     let container = raw.starts_with(['{', '[']);
     if container == scalar {
         return match (strict, scalar) {
@@ -131,7 +144,7 @@ pub(super) fn read(json: &str, path: &str, scalar: bool) -> Result<Value, &'stat
     } else {
         raw.to_owned()
     };
-    if scalar && text.len() > 4000 && text.encode_utf16().count() > 4000 {
+    if bounded && scalar && text.len() > 4000 && text.encode_utf16().count() > 4000 {
         return if strict {
             Err("TSQL_ERR_13625_16_1:String value in the specified JSON path would be truncated.")
         } else {
@@ -139,4 +152,71 @@ pub(super) fn read(json: &str, path: &str, scalar: bool) -> Result<Value, &'stat
         };
     }
     Ok(Value::Text(text))
+}
+
+// SQLite must never parse a user numeric token as a floating-point JSON
+// number. Give json_each a list of opaque documents or typed row triples.
+struct Members;
+
+impl<'de> Visitor<'de> for Members {
+    type Value = Vec<(String, &'de RawValue)>;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON object")
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut rows = Vec::new();
+        while let Some(pair) = map.next_entry()? {
+            rows.push(pair);
+        }
+        Ok(rows)
+    }
+}
+
+pub(super) fn open(json: &str, path: &str, typed: bool) -> Result<String, &'static str> {
+    let (target, strict) = lookup(json, path)?;
+    let Some(raw) = target else {
+        return Ok("[]".into());
+    };
+    let members = if raw.starts_with('[') {
+        let items = serde_json::from_str::<Vec<&RawValue>>(raw).map_err(|_| BAD_JSON)?;
+        if typed {
+            return serde_json::to_string(&items.iter().map(|v| v.get()).collect::<Vec<_>>())
+                .map_err(|_| BAD_JSON);
+        }
+        items
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| (i.to_string(), v))
+            .collect()
+    } else if raw.starts_with('{') {
+        if typed {
+            return serde_json::to_string(&[raw]).map_err(|_| BAD_JSON);
+        }
+        serde_json::Deserializer::from_str(raw)
+            .deserialize_map(Members)
+            .map_err(|_| BAD_JSON)?
+    } else if strict {
+        return Err(
+            "TSQL_ERR_13607_16_1:Object or array cannot be found on the specified JSON path.",
+        );
+    } else {
+        return Ok("[]".into());
+    };
+    let mut rows = Vec::with_capacity(members.len());
+    for (key, value) in members {
+        let raw = value.get();
+        let (value, kind) = match raw.as_bytes()[0] {
+            b'n' => (None, 0),
+            b'"' => (
+                Some(serde_json::from_str::<String>(raw).map_err(|_| BAD_JSON)?),
+                1,
+            ),
+            b't' | b'f' => (Some(raw.to_owned()), 3),
+            b'[' => (Some(raw.to_owned()), 4),
+            b'{' => (Some(raw.to_owned()), 5),
+            _ => (Some(raw.to_owned()), 2),
+        };
+        rows.push((key, value, kind));
+    }
+    serde_json::to_string(&rows).map_err(|_| BAD_JSON)
 }

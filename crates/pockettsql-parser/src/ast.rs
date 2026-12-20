@@ -1164,7 +1164,7 @@ pub struct AlterTableStmt {
 pub enum AlterTableAction {
     AddColumn(ColumnDef),
     AlterColumn(ColumnDef),
-    DropColumn(String),
+    DropColumn { name: String, if_exists: bool },
     AddConstraint(TableConstraint),
     DropConstraint(String),
     SetSystemVersioning {

@@ -432,3 +432,31 @@ fn engines_sharing_an_instance_cannot_share_lock_ownership() {
     assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(r)
         if r.rows == vec![vec![SqlValue::Int(7)],vec![SqlValue::Int(9)]])));
 }
+
+#[test]
+fn schema_changes_preserve_rows_keys_and_caller_transaction() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE R (id INT PRIMARY KEY, a INT, b INT, CONSTRAINT uq_r UNIQUE(a));
+        CREATE TABLE R__pockettsql_rebuild (v INT);
+        INSERT R__pockettsql_rebuild VALUES(999);
+        INSERT R VALUES(41,1,10),(83,2,20);
+        CREATE UNIQUE INDEX ix_b ON R(b);
+        ALTER TABLE R DROP CONSTRAINT uq_r;
+        INSERT R VALUES(101,1,30);").unwrap();
+    let out = s.execute_batch("SELECT id FROM R ORDER BY id; SELECT v FROM R__pockettsql_rebuild;").unwrap();
+    let rows: Vec<_> = out.iter().filter_map(|o| match o {
+        ExecOutput::ResultSet(rs) => Some(&rs.rows),
+        _ => None,
+    }).collect();
+    assert_eq!(*rows[0], vec![vec![SqlValue::Int(41)],vec![SqlValue::Int(83)],vec![SqlValue::Int(101)]]);
+    assert_eq!(rows[1][0][0], SqlValue::Int(999));
+    s.execute_batch("BEGIN TRAN; INSERT R VALUES(111,3,40);").unwrap();
+    assert_eq!(s.execute_batch("ALTER TABLE R DROP COLUMN a, b").unwrap_err().number, 4922);
+    assert_eq!(s.trancount(), 1);
+    let out = s.execute_batch("SELECT a FROM R WHERE id = 111").unwrap();
+    assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(rs) if rs.rows[0][0] == SqlValue::Int(3))));
+    s.execute_batch("ROLLBACK; ALTER TABLE R DROP COLUMN IF EXISTS missing;").unwrap();
+    assert_eq!(s.execute_batch("ALTER TABLE R DROP COLUMN missing").unwrap_err().number, 4924);
+    assert_eq!(s.execute_batch("INSERT R VALUES(121,4,10)").unwrap_err().number, 2601);
+}

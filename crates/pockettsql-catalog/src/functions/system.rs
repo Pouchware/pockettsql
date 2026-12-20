@@ -82,11 +82,12 @@ pub(super) fn register_system_udfs(
         }
     })?;
 
-    // 8. OBJECT_ID lookup against __sys_tables in the current connection
-    // Note: in SQLite scalar functions we cannot directly query the same connection without a separate handle or DB,
-    // so we handle OBJECT_ID via a correlated scalar subquery lowering in Binder when possible, and register a stub fallback here.
-    reg_fn(conn, "tsql_object_id", -1, |_ctx| {
-        Ok(Value::Null)
+    // A cached expression must see the current session's temp catalog,
+    // including objects recreated after statement preparation.
+    let rt_temp = Arc::clone(&runtime);
+    reg_fn(conn, "tsql_temp_object_id", 1, move |ctx| {
+        let name = value_ref_to_string(ctx.get_raw(0)).to_ascii_lowercase();
+        Ok(rt_temp.read().temp_object_ids.get(&name).copied())
     })?;
 
     let rt_ci = Arc::clone(&runtime);

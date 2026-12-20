@@ -231,13 +231,9 @@ pub(super) fn register_string_and_convert_udfs(
         if !(1..=4).contains(&idx) {
             return Ok(Value::Null);
         }
-        let parts: Vec<&str> = obj.split('.').collect();
-        let len = parts.len();
-        if (idx as usize) > len {
-            return Ok(Value::Null);
-        }
-        let part = parts[len - idx as usize].trim_matches(|c| c == '[' || c == ']');
-        Ok(Value::Text(part.to_string()))
+        let Some(parts) = multipart_identifier(&obj) else { return Ok(Value::Null); };
+        Ok(parts.iter().rev().nth(idx as usize - 1)
+            .filter(|part| !part.is_empty()).map_or(Value::Null, |part| Value::Text(part.clone())))
     })?;
     reg_det(conn, "tsql_ascii", 1, |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) {
@@ -1897,3 +1893,37 @@ pub(super) fn compute_soundex(s: &str) -> String {
     out
 }
 
+
+// Empty intermediate qualifiers are significant (tempdb..#t).
+fn multipart_identifier(input: &str) -> Option<Vec<String>> {
+    let mut parts = Vec::with_capacity(4);
+    let mut chars = input.trim().chars().peekable();
+    loop {
+        if parts.len() == 4 { return None; }
+        while chars.next_if(|c| c.is_whitespace()).is_some() {}
+        let mut part = String::new();
+        if let Some(open) = chars.next_if(|c| matches!(c, '[' | '"')) {
+            let end = if open == '[' { ']' } else { '"' };
+            loop {
+                let ch = chars.next()?;
+                if ch == end && chars.next_if_eq(&end).is_none() { break; }
+                part.push(ch);
+            }
+            if part.is_empty() { return None; }
+            while chars.next_if(|c| c.is_whitespace()).is_some() {}
+        } else {
+            while let Some(c) = chars.next_if(|c| *c != '.') {
+                if matches!(c, '[' | ']' | '"') { return None; }
+                part.push(c);
+            }
+            part.truncate(part.trim_end().len());
+        }
+        if part.encode_utf16().count() > 128 { return None; }
+        parts.push(part);
+        match chars.next() {
+            None => return Some(parts),
+            Some('.') => (),
+            _ => return None,
+        }
+    }
+}

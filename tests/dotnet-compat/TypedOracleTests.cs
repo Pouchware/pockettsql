@@ -112,6 +112,49 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
         return events;
     }
 
+    private static async Task CatalogScope(SqlConnection conn)
+    {
+        await Execute(conn, "CREATE SCHEMA isolated");
+        await Execute(conn, "CREATE SCHEMA isolated__part");
+        await Execute(conn, "CREATE TABLE isolated.part__items(v int)");
+        await Execute(conn, "CREATE TABLE isolated__part.items(v int)");
+        await Execute(conn, "CREATE TABLE dbo.[a.b](v int)");
+        await Execute(conn, "INSERT isolated.part__items VALUES(11); INSERT isolated__part.items VALUES(22); INSERT [a.b] VALUES(33)");
+        await using (var values = new SqlCommand("""
+            SELECT x.v,y.v,z.v,OBJECT_ID(N'part__items'),OBJECT_ID(N'isolated.part__items',N'U'),
+                   OBJECT_ID(N'[dbo].[a.b]'), PARSENAME(N'[dbo].[a.b]',1)
+            FROM isolated.part__items x CROSS JOIN isolated__part.items y CROSS JOIN [a.b] z
+            """, conn))
+        await using (var rows = await values.ExecuteReaderAsync())
+        {
+            Assert.True(await rows.ReadAsync());
+            Assert.Equal(11, rows.GetInt32(0));
+            Assert.Equal(22, rows.GetInt32(1));
+            Assert.Equal(33, rows.GetInt32(2));
+            Assert.True(rows.IsDBNull(3));
+            Assert.NotEqual(rows.GetInt32(4), rows.GetInt32(5));
+            Assert.Equal("a.b", rows.GetString(6));
+        }
+        await using var lookup = new SqlCommand("SELECT OBJECT_ID(@name, @kind)", conn);
+        var name = lookup.Parameters.Add("@name", System.Data.SqlDbType.NVarChar, 128);
+        var kind = lookup.Parameters.Add("@kind", System.Data.SqlDbType.NVarChar, 2);
+        name.Value = "tempdb..#ScopeProbe";
+        kind.Value = "U";
+        await lookup.PrepareAsync();
+        for (int i=0; i<2; i++)
+        {
+            Assert.Equal(DBNull.Value, await lookup.ExecuteScalarAsync());
+            await Execute(conn, "CREATE TABLE #ScopeProbe(k INT)");
+            var current = Assert.IsType<int>(await lookup.ExecuteScalarAsync());
+            await using var literal = new SqlCommand("SELECT OBJECT_ID('tempdb..#ScopeProbe','U')", conn);
+            Assert.Equal(current, await literal.ExecuteScalarAsync());
+            kind.Value = "V";
+            Assert.Equal(DBNull.Value, await lookup.ExecuteScalarAsync());
+            kind.Value = "U";
+            await Execute(conn, "DROP TABLE #ScopeProbe");
+        }
+    }
+
     private static async Task OutputAssignments(SqlConnection conn, List<string> events)
     {
         await Execute(conn, "CREATE TABLE #SourceValues(v INT)");
@@ -179,6 +222,7 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
             var events = await Capture(conn);
             await TriggerAtomicity(conn);
             await OutputAssignments(conn, events);
+            await CatalogScope(conn);
             await using var contender = new SqlConnection(settings.ConnectionString);
             await contender.OpenAsync();
             await ContendedWrite(conn,contender,events);

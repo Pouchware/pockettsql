@@ -31,6 +31,7 @@ pub use datetime::{parse_datetime_any, parse_datetime_with_dateformat, round_sma
 #[derive(Debug, Clone)]
 pub struct SessionRuntimeInfo {
     pub db_name: String,
+    pub temp_object_ids: HashMap<String, i32>,
     pub login_name: String,
     pub spid: u64,
     pub session_context: HashMap<String, String>,
@@ -107,6 +108,7 @@ impl Default for SessionRuntimeInfo {
     fn default() -> Self {
         Self {
             db_name: "master".into(),
+            temp_object_ids: HashMap::new(),
             login_name: "sa".into(),
             spid: 51,
             session_context: HashMap::new(),

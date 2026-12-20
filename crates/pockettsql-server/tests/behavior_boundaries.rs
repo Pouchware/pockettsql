@@ -1623,3 +1623,32 @@ fn named_savepoints_cannot_shadow_transaction_rollback() {
         assert_eq!(sets, [vec![vec![SqlValue::Int(1)]], vec![vec![SqlValue::Int(0)]]]);
     }
 }
+
+#[test]
+fn select_into_copies_tokens_then_enables_generation() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE SrcStamps(k INT NOT NULL, rv ROWVERSION NOT NULL);
+        INSERT SrcStamps(k) VALUES(1),(2)").unwrap();
+    for dest in ["StampCopy", "#StampCopy", "##StampCopy"] {
+        let out = s.execute_batch(&format!("SELECT k,rv FROM SrcStamps ORDER BY k;
+            SELECT k,rv INTO {dest} FROM SrcStamps;
+            SELECT k,rv FROM {dest} ORDER BY k;
+            UPDATE {dest} SET k=k WHERE k=1;
+            INSERT {dest}(k) VALUES(3);
+            SELECT k,rv FROM {dest} ORDER BY k;
+            SELECT k,rv FROM SrcStamps ORDER BY k")).unwrap();
+        let sets: Vec<_> = out.into_iter().filter_map(|o| match o {
+            ExecOutput::ResultSet(r) => Some(r.rows), _ => None,
+        }).collect();
+        assert_eq!(sets[0], sets[1], "{dest}");
+        assert_eq!(sets[0], sets[3], "{dest}");
+        assert_eq!(sets[2].len(), 3);
+        assert_ne!(sets[1][0], sets[2][0], "{dest}");
+        assert_eq!(sets[1][1], sets[2][1], "{dest}");
+        assert_ne!(sets[2][0][1], sets[2][2][1], "{dest}");
+    }
+    let mut peer = engine.open_session("master", "sa").unwrap();
+    peer.execute_batch("SELECT * FROM ##StampCopy").unwrap();
+    assert_eq!(peer.execute_batch("SELECT * FROM #StampCopy").unwrap_err().number, 208);
+}

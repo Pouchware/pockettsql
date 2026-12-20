@@ -26,6 +26,28 @@ pub fn remove_rowversion(conn: &Connection, phys: &str, column: &str) -> Result<
     Ok(())
 }
 
+/// A copied token may be ahead of this database (particularly tempdb).
+/// Do not let an UPDATE allocate the value it is replacing.
+pub fn advance_rowversion(conn: &Connection, temporary: bool, floor: i64) -> Result<(), SqlError> {
+    let counter = if temporary {
+        "temp.__pql_temp_stamps"
+    } else {
+        "main.__sys_rowversion_seq"
+    };
+    let affected = conn
+        .execute(
+            &format!("UPDATE {counter} SET val=max(val,?1) WHERE id=1"),
+            [floor],
+        )
+        .map_err(storage)?;
+    if affected != 1 {
+        return Err(SqlError::internal(
+            "ROWVERSION counter missing during copy.",
+        ));
+    }
+    Ok(())
+}
+
 pub fn install_rowversion(
     conn: &Connection,
     phys: &str,

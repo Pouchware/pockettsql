@@ -337,18 +337,18 @@ impl Session {
         if if_not_exists && let Some(existing) = self.temp_tables.get(&name.to_ascii_lowercase()) {
             return Ok(existing.clone());
         }
-        self.create_temp_storage(name, columns, constraints, true)
+        self.create_temp_storage(name, columns, constraints, Some(&[]))
     }
 
     // Transition and remote result tables already contain generated values.
     pub(super) fn create_temp_snapshot(
         &mut self, name: &str, columns: &[ColumnDef],
     ) -> Result<TableMeta, SqlError> {
-        self.create_temp_storage(name, columns, &[], false)
+        self.create_temp_storage(name, columns, &[], None)
     }
 
-    fn create_temp_storage(
-        &mut self, name: &str, columns: &[ColumnDef], constraints: &[TableConstraint], generate_stamps: bool,
+    pub(super) fn create_temp_storage(
+        &mut self, name: &str, columns: &[ColumnDef], constraints: &[TableConstraint], initial_rows: Option<&[Vec<SqlValue>]>,
     ) -> Result<TableMeta, SqlError> {
         let key = name.to_ascii_lowercase();
         if self.temp_tables.contains_key(&key) {
@@ -426,11 +426,17 @@ impl Session {
         };
         pockettsql_binder::ddl::atomic_ddl(&self.conn, || {
             self.conn.execute_batch(&ddl).map_err(|e| self.map_sqlite_err(e))?;
+            // Snapshot-only tables never generate new tokens. Declared and
+            // SELECT INTO tables start generating them after the initial copy.
+            if let Some(rows) = initial_rows {
+                pockettsql_binder::ddl::populate_new_table(&self.conn, &meta.physical_name, columns, rows)?;
+            }
             for (i, col) in columns.iter().enumerate() {
-                if generate_stamps && col.sql_type == SqlType::RowVersion {
+                if let Some(rows) = initial_rows && col.sql_type == SqlType::RowVersion {
                     pockettsql_catalog::schema::install_rowversion(
                         &self.conn, &meta.physical_name, &col.name, meta.storage_rowid()?, true,
                     )?;
+                    pockettsql_binder::ddl::seed_copied_stamps(&self.conn, true, rows, i)?;
                 }
                 if col.is_unique && !col.is_primary_key {
                     pockettsql_binder::ddl::create_null_guard(

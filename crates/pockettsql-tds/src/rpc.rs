@@ -316,9 +316,15 @@ pub fn parse_tds_type_info(buf: &[u8], pos: &mut usize) -> Result<TdsWireType, S
         0x7F => Ok(TdsWireType { utf8: false, type_id, max_len: 8, precision: 0, scale: 0, is_plp: false, sql_type: SqlType::BigInt }),
         0x3B => Ok(TdsWireType { utf8: false, type_id, max_len: 4, precision: 0, scale: 0, is_plp: false, sql_type: SqlType::Real }),
         0x3E => Ok(TdsWireType { utf8: false, type_id, max_len: 8, precision: 0, scale: 0, is_plp: false, sql_type: SqlType::Float }),
-        0x6E => {
-            let max_len = read_u8(buf, pos)? as u32;
-            Ok(TdsWireType { utf8: false, type_id, max_len, precision: 19, scale: 4, is_plp: false, sql_type: SqlType::Money })
+        0x6E | 0x3C | 0x7A => {
+            let max_len = match type_id {
+                0x3C => 8,
+                0x7A => 4,
+                _ => read_u8(buf, pos)?,
+            };
+            let sql_type = money_type(max_len)?;
+            let precision = if max_len == 4 { 10 } else { 19 };
+            Ok(TdsWireType { utf8: false, type_id, max_len: max_len.into(), precision, scale: 4, is_plp: false, sql_type })
         }
         0x28 => Ok(TdsWireType { utf8: false, type_id, max_len: 3, precision: 10, scale: 0, is_plp: false, sql_type: SqlType::Date }),
         0x29 => {
@@ -522,19 +528,15 @@ pub fn read_tds_type_value(
             let b = read_exact::<8>(buf, pos)?;
             Ok(SqlValue::Float(f64::from_le_bytes(b)))
         }
-        0x6E => {
-            let val_len = read_u8(buf, pos)?;
-            if val_len == 0 {
-                return Ok(SqlValue::Null);
-            }
-            if val_len == 4 && wire.max_len >= 4 {
-                let v = read_i32(buf, pos)? as i128;
-                return Ok(SqlValue::Decimal(SqlDecimal::new(v, 4)?));
-            }
-            let hi = read_i32(buf, pos)? as i64;
-            let lo = read_u32(buf, pos)? as i64;
-            let combined = ((hi as i128) << 32) | (lo as i128);
-            Ok(SqlValue::Decimal(SqlDecimal::new(combined, 4)?))
+        0x6E | 0x3C | 0x7A => {
+            let len = if wire.type_id == 0x6E {
+                let n = read_u8(buf, pos)?;
+                if n == 0 { return Ok(SqlValue::Null); }
+                usize::from(n)
+            } else {
+                wire.max_len as usize
+            };
+            decode_money(&wire.sql_type, read_slice(buf, pos, len)?)
         }
         0x28 => {
             let val_len = read_u8(buf, pos)?;
@@ -783,16 +785,8 @@ fn decode_ssvariant(base_id: u8, props: &[u8], data: &[u8]) -> Result<SqlValue, 
             let dt = base + chrono::Duration::days(days) + chrono::Duration::milliseconds(ms);
             (SqlType::DateTime, SqlValue::DateTime2(dt))
         }
-        0x3C if data.len() >= 8 => {
-            let hi = i32::from_le_bytes([data[0], data[1], data[2], data[3]]) as i64;
-            let lo = u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as i64;
-            let raw = (hi << 32) | lo;
-            (SqlType::Money, SqlValue::Decimal(SqlDecimal::new(raw as i128, 4)?))
-        }
-        0x7A if data.len() >= 4 => {
-            let raw = i32::from_le_bytes([data[0], data[1], data[2], data[3]]) as i128;
-            (SqlType::SmallMoney, SqlValue::Decimal(SqlDecimal::new(raw, 4)?))
-        }
+        0x3C => (SqlType::Money, decode_money(&SqlType::Money, data)?),
+        0x7A => (SqlType::SmallMoney, decode_money(&SqlType::SmallMoney, data)?),
         _ => {
             let s = decode_utf16le(data);
             (SqlType::NVarChar(Some(4000)), SqlValue::String(s))
@@ -1431,5 +1425,47 @@ mod tests {
         assert_eq!(call.params[1].value, SqlValue::Null);
         assert_eq!(call.params[2].value, SqlValue::Binary(vec![1, 2, 3]));
         assert_eq!(call.params[3].value, SqlValue::Null);
+    }
+}
+
+pub(crate) fn money_type(width: u8) -> Result<SqlType, SqlError> {
+    match width {
+        4 => Ok(SqlType::SmallMoney),
+        8 => Ok(SqlType::Money),
+        _ => Err(SqlError::syntax("Invalid MONEYN width.", 1)),
+    }
+}
+
+pub(crate) fn decode_money(ty: &SqlType, bytes: &[u8]) -> Result<SqlValue, SqlError> {
+    let invalid = || SqlError::syntax("Invalid money payload width.", 1);
+    let raw = match ty {
+        SqlType::Money => i128::from(i64::from_le_bytes(bytes.try_into().map_err(|_| invalid())?).rotate_left(32)),
+        SqlType::SmallMoney => i128::from(i32::from_le_bytes(bytes.try_into().map_err(|_| invalid())?)),
+        _ => return Err(invalid()),
+    };
+    Ok(SqlValue::Decimal(SqlDecimal::new(raw, 4)?))
+}
+
+#[cfg(test)]
+mod money_tests {
+    use super::*;
+
+    #[test]
+    fn money_requires_declared_width_and_preserves_signed_words() {
+        for (width, raw) in [(4, i128::from(i32::MIN)), (8, i128::from(i64::MAX)), (8, -1)] {
+            let wire = parse_tds_type_info(&[0x6E, width], &mut 0).unwrap();
+            let value = SqlValue::Decimal(SqlDecimal::new(raw, 4).unwrap());
+            let mut bytes = Vec::new();
+            crate::tokens::write_type_value(&mut bytes, &wire.sql_type, &value).unwrap();
+            assert_eq!(bytes[0], width);
+            assert_eq!(read_tds_type_value(&bytes, &mut 0, &wire).unwrap(), value);
+            assert!(read_tds_type_value(&[0], &mut 0, &wire).unwrap().is_null());
+            assert!(read_tds_type_value(&[3, 0, 0, 0], &mut 0, &wire).is_err());
+            assert!(read_tds_type_value(&bytes[..bytes.len()-1], &mut 0, &wire).is_err());
+        }
+        assert!(parse_tds_type_info(&[0x6E, 5], &mut 0).is_err());
+        let mut buf = Vec::new();
+        assert!(crate::tokens::write_type_value(&mut buf, &SqlType::TinyInt, &SqlValue::Int(256)).is_err());
+        assert!(buf.is_empty());
     }
 }

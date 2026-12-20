@@ -628,10 +628,10 @@ fn read_colmetadata(buf: &[u8], pos: &mut usize) -> Result<Vec<WireCol>, SqlErro
             0x38 => (SqlType::Int, WireColKind::Fixed(4)),
             0x3A => (SqlType::DateTime2(0), WireColKind::Fixed(4)), // SMALLDATETIME
             0x3B => (SqlType::Real, WireColKind::Fixed(4)),
-            0x3C => (SqlType::Decimal { precision: 19, scale: 4 }, WireColKind::Fixed(8)), // MONEY
+            0x3C => (SqlType::Money, WireColKind::Fixed(8)), // MONEY
             0x3D => (SqlType::DateTime2(3), WireColKind::Fixed(8)), // DATETIME
             0x3E => (SqlType::Float, WireColKind::Fixed(8)),
-            0x7A => (SqlType::Decimal { precision: 10, scale: 4 }, WireColKind::Fixed(4)), // SMALLMONEY
+            0x7A => (SqlType::SmallMoney, WireColKind::Fixed(4)), // SMALLMONEY
             0x7F => (SqlType::BigInt, WireColKind::Fixed(8)),
             0x68 => {
                 let _ = read_u8(buf, pos)?;
@@ -654,8 +654,7 @@ fn read_colmetadata(buf: &[u8], pos: &mut usize) -> Result<Vec<WireCol>, SqlErro
             }
             0x6E => {
                 let mlen = read_u8(buf, pos)?;
-                let precision = if mlen <= 4 { 10 } else { 19 };
-                (SqlType::Decimal { precision, scale: 4 }, WireColKind::Var1Byte) // MONEYN
+                (crate::rpc::money_type(mlen)?, WireColKind::Var1Byte) // MONEYN
             }
             0x6F => {
                 let mlen = read_u8(buf, pos)?;
@@ -887,15 +886,7 @@ fn decode_typed_bytes(
     bytes: &[u8],
 ) -> Result<SqlValue, SqlError> {
     if matches!(type_id, 0x3C | 0x7A | 0x6E) {
-        // MONEY (8B) / SMALLMONEY (4B)
-        let unscaled: i128 = if bytes.len() >= 8 {
-            let hi = i32::from_le_bytes(bytes[..4].try_into().unwrap_or([0; 4])) as i64;
-            let lo = u32::from_le_bytes(bytes[4..8].try_into().unwrap_or([0; 4])) as i64;
-            ((hi << 32) | lo) as i128
-        } else {
-            i32::from_le_bytes(bytes[..4].try_into().unwrap_or([0; 4])) as i128
-        };
-        return Ok(SqlValue::Decimal(SqlDecimal::new(unscaled, 4)?));
+        return crate::rpc::decode_money(ty, bytes);
     }
 
     if matches!(type_id, 0x3D | 0x3A | 0x6F) {

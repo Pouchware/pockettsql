@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use chrono::Timelike;
 use pockettsql_engine::FastCellRef;
 use pockettsql_types::{
-    ColumnCryptoMeta, ColumnMeta, SqlDecimal, SqlError, SqlType, SqlValue, guid_to_bytes_le,
+    ColumnCryptoMeta, ColumnMeta, SqlError, SqlType, SqlValue, guid_to_bytes_le,
 };
 
 use crate::login7::encode_utf16le;
@@ -392,10 +392,8 @@ fn write_type_info_with_collation(buf: &mut Vec<u8>, ty: &SqlType, collation: [u
             buf.push((*scale).min(38));
         }
         SqlType::Money | SqlType::SmallMoney => {
-            buf.push(0x6A);
-            buf.push(17);
-            buf.push(19);
-            buf.push(4);
+            buf.push(0x6E);
+            buf.push(if *ty == SqlType::Money { 8 } else { 4 });
         }
         SqlType::UniqueIdentifier => {
             buf.push(0x24); // GUIDTYPE
@@ -480,8 +478,9 @@ fn write_type_info_with_collation(buf: &mut Vec<u8>, ty: &SqlType, collation: [u
 
 pub const DEFAULT_TDS_MAX_BODY: usize = 4088;
 
-pub fn encode_row(buf: &mut Vec<u8>, cols: &[ColumnMeta], values: &[SqlValue]) {
-    encode_row_with_max_body(buf, cols, values, DEFAULT_TDS_MAX_BODY);
+pub fn encode_row(buf: &mut Vec<u8>, cols: &[ColumnMeta], values: &[SqlValue]) -> Result<(), SqlError> {
+    encode_row_with_max_body(buf, cols, values, DEFAULT_TDS_MAX_BODY)?;
+    Ok(())
 }
 
 pub fn encode_row_with_max_body(
@@ -489,15 +488,19 @@ pub fn encode_row_with_max_body(
     cols: &[ColumnMeta],
     values: &[SqlValue],
     max_body: usize,
-) {
+) -> Result<(), SqlError> {
+    if cols.len() != values.len() {
+        return Err(SqlError::internal("TDS row length differs from column metadata."));
+    }
     buf.push(0xD1); // ROW token
     for (col, val) in cols.iter().zip(values.iter()) {
         if col.crypto_meta.is_some() {
-            write_type_value_with_max_body(buf, &SqlType::VarBinary(Some(8000)), val, max_body);
+            write_type_value_with_max_body(buf, &SqlType::VarBinary(Some(8000)), val, max_body)?;
         } else {
-            write_type_value_with_max_body(buf, &col.sql_type, val, max_body);
+            write_type_value_with_max_body(buf, &col.sql_type, val, max_body)?;
         }
     }
+    Ok(())
 }
 
 pub fn encode_return_status(buf: &mut Vec<u8>, status: i32) {
@@ -505,8 +508,9 @@ pub fn encode_return_status(buf: &mut Vec<u8>, status: i32) {
     buf.extend_from_slice(&status.to_le_bytes());
 }
 
-pub fn encode_return_value(buf: &mut Vec<u8>, name: &str, ty: &SqlType, val: &SqlValue) {
-    encode_return_value_with_max_body(buf, name, ty, val, DEFAULT_TDS_MAX_BODY);
+pub fn encode_return_value(buf: &mut Vec<u8>, name: &str, ty: &SqlType, val: &SqlValue) -> Result<(), SqlError> {
+    encode_return_value_with_max_body(buf, name, ty, val, DEFAULT_TDS_MAX_BODY)?;
+    Ok(())
 }
 
 pub fn encode_return_value_with_max_body(
@@ -515,7 +519,7 @@ pub fn encode_return_value_with_max_body(
     ty: &SqlType,
     val: &SqlValue,
     max_body: usize,
-) {
+) -> Result<(), SqlError> {
     buf.push(0xAC); // RETURNVALUE
     buf.extend_from_slice(&0_u16.to_le_bytes()); // ParamOrdinal
     write_b_varchar(buf, name);
@@ -523,7 +527,8 @@ pub fn encode_return_value_with_max_body(
     buf.extend_from_slice(&0_u32.to_le_bytes()); // UserType
     buf.extend_from_slice(&0x0001_u16.to_le_bytes()); // Flags (nullable)
     write_type_info(buf, ty);
-    write_type_value_with_max_body(buf, ty, val, max_body);
+    write_type_value_with_max_body(buf, ty, val, max_body)?;
+    Ok(())
 }
 
 fn write_text(buf: &mut Vec<u8>, ty: &SqlType, text: &str, max_body: usize) {
@@ -540,8 +545,45 @@ fn write_text(buf: &mut Vec<u8>, ty: &SqlType, text: &str, max_body: usize) {
     }
 }
 
-pub fn write_type_value(buf: &mut Vec<u8>, ty: &SqlType, val: &SqlValue) {
-    write_type_value_with_max_body(buf, ty, val, DEFAULT_TDS_MAX_BODY);
+// Normal rows, output parameters and variants share the same checked
+// conversion. Variants carry the base type instead of a length byte.
+fn write_numeric(buf: &mut Vec<u8>, ty: &SqlType, value: &SqlValue, variant: bool) -> Result<u8, SqlError> {
+    let value = value.coerce_numeric(ty)?;
+    let mut emit = |id, bytes: &[u8]| {
+        if !variant { buf.push(bytes.len() as u8); }
+        buf.extend_from_slice(bytes);
+        Ok(id)
+    };
+    match value {
+        SqlValue::Bit(b) => emit(0x32, &[u8::from(b)]),
+        SqlValue::TinyInt(n) => emit(0x30, &[n]),
+        SqlValue::SmallInt(n) => emit(0x34, &n.to_le_bytes()),
+        SqlValue::Int(n) => emit(0x38, &n.to_le_bytes()),
+        SqlValue::BigInt(n) => emit(0x7F, &n.to_le_bytes()),
+        SqlValue::Real(n) => emit(0x3B, &n.to_le_bytes()),
+        SqlValue::Float(n) => emit(0x3E, &n.to_le_bytes()),
+        SqlValue::Decimal(d) if *ty == SqlType::SmallMoney => {
+            let n = i32::try_from(d.unscaled).map_err(|_| SqlError::arithmetic_overflow("smallmoney"))?;
+            emit(0x7A, &n.to_le_bytes())
+        }
+        SqlValue::Decimal(d) if *ty == SqlType::Money => {
+            let n = i64::try_from(d.unscaled).map_err(|_| SqlError::arithmetic_overflow("money"))?;
+            // TDS MONEY sends the high 32-bit word first, little endian within each word.
+            emit(0x3C, &n.rotate_left(32).to_le_bytes())
+        }
+        SqlValue::Decimal(d) => {
+            let mut bytes = [0; 17];
+            bytes[0] = u8::from(d.unscaled >= 0);
+            bytes[1..].copy_from_slice(&d.unscaled.unsigned_abs().to_le_bytes());
+            emit(0x6C, &bytes)
+        }
+        _ => Err(SqlError::internal("Expected a non-null numeric value.")),
+    }
+}
+
+pub fn write_type_value(buf: &mut Vec<u8>, ty: &SqlType, val: &SqlValue) -> Result<(), SqlError> {
+    write_type_value_with_max_body(buf, ty, val, DEFAULT_TDS_MAX_BODY)?;
+    Ok(())
 }
 
 pub fn write_type_value_with_max_body(
@@ -549,7 +591,7 @@ pub fn write_type_value_with_max_body(
     ty: &SqlType,
     val: &SqlValue,
     max_body: usize,
-) {
+) -> Result<(), SqlError> {
     let is_plp = matches!(
         ty,
         SqlType::VarChar(None)
@@ -585,76 +627,14 @@ pub fn write_type_value_with_max_body(
                 buf.push(0); // 1-byte length = 0 means NULL
             }
         }
-        return;
+        return Ok(());
     }
 
     match ty {
-        SqlType::Bit => {
-            let b = val.as_bool().ok().flatten().unwrap_or(false);
-            buf.push(1);
-            buf.push(if b { 1 } else { 0 });
-        }
-        SqlType::TinyInt => {
-            let v = val.as_i64().ok().flatten().unwrap_or(0) as u8;
-            buf.push(1);
-            buf.push(v);
-        }
-        SqlType::SmallInt => {
-            let v = val.as_i64().ok().flatten().unwrap_or(0) as i16;
-            buf.push(2);
-            buf.extend_from_slice(&v.to_le_bytes());
-        }
-        SqlType::Int | SqlType::Null => {
-            let v = val.as_i64().ok().flatten().unwrap_or(0) as i32;
-            buf.push(4);
-            buf.extend_from_slice(&v.to_le_bytes());
-        }
-        SqlType::BigInt => {
-            let v = val.as_i64().ok().flatten().unwrap_or(0);
-            buf.push(8);
-            buf.extend_from_slice(&v.to_le_bytes());
-        }
-        SqlType::Real => {
-            let f = match val {
-                SqlValue::Real(r) => *r,
-                SqlValue::Float(fl) => *fl as f32,
-                other => other.to_display_string().parse().unwrap_or(0.0),
-            };
-            buf.push(4);
-            buf.extend_from_slice(&f.to_le_bytes());
-        }
-        SqlType::Float => {
-            let f = match val {
-                SqlValue::Float(fl) => *fl,
-                SqlValue::Real(r) => *r as f64,
-                other => other.to_display_string().parse().unwrap_or(0.0),
-            };
-            buf.push(8);
-            buf.extend_from_slice(&f.to_le_bytes());
-        }
-        SqlType::Decimal { scale, .. } => {
-            let d = match val {
-                SqlValue::Decimal(d) => d.rescale(*scale).unwrap_or(*d),
-                SqlValue::Int(i) => SqlDecimal::from_i64(*i as i64).rescale(*scale).unwrap_or(SqlDecimal::zero(*scale)),
-                SqlValue::BigInt(i) => SqlDecimal::from_i64(*i).rescale(*scale).unwrap_or(SqlDecimal::zero(*scale)),
-                other => SqlDecimal::parse(&other.to_display_string())
-                    .and_then(|x| x.rescale(*scale))
-                    .unwrap_or(SqlDecimal::zero(*scale)),
-            };
-            buf.push(17);
-            buf.push(if d.unscaled >= 0 { 1 } else { 0 });
-            buf.extend_from_slice(&d.unscaled.unsigned_abs().to_le_bytes());
-        }
-        SqlType::Money | SqlType::SmallMoney => {
-            let d = match val {
-                SqlValue::Decimal(d) => d.rescale(4).unwrap_or(*d),
-                other => SqlDecimal::parse(&other.to_display_string())
-                    .and_then(|x| x.rescale(4))
-                    .unwrap_or(SqlDecimal::zero(4)),
-            };
-            buf.push(17);
-            buf.push(if d.unscaled >= 0 { 1 } else { 0 });
-            buf.extend_from_slice(&d.unscaled.unsigned_abs().to_le_bytes());
+        SqlType::Bit | SqlType::TinyInt | SqlType::SmallInt | SqlType::Int | SqlType::Null
+        | SqlType::BigInt | SqlType::Real | SqlType::Float | SqlType::Decimal { .. }
+        | SqlType::Money | SqlType::SmallMoney => {
+            write_numeric(buf, ty, val, false)?;
         }
         SqlType::UniqueIdentifier => {
             let bytes = match val {
@@ -788,84 +768,26 @@ pub fn write_type_value_with_max_body(
             if inner_val.is_null() {
                 buf.extend_from_slice(&0_u32.to_le_bytes());
             } else {
-                write_ssvariant_value(buf, &base_ty, inner_val);
+                write_ssvariant_value(buf, &base_ty, inner_val)?;
             }
         }
     }
+    Ok(())
 }
 
-fn write_ssvariant_value(buf: &mut Vec<u8>, base_ty: &SqlType, val: &SqlValue) {
+fn write_ssvariant_value(buf: &mut Vec<u8>, base_ty: &SqlType, val: &SqlValue) -> Result<(), SqlError> {
     let base_type_id: u8;
     let mut props: Vec<u8> = Vec::new();
     let mut data: Vec<u8> = Vec::new();
 
     match base_ty {
-        SqlType::Bit => {
-            base_type_id = 0x32;
-            data.push(if val.as_bool().ok().flatten().unwrap_or(false) { 1 } else { 0 });
-        }
-        SqlType::TinyInt => {
-            base_type_id = 0x30;
-            data.push(val.as_i64().ok().flatten().unwrap_or(0) as u8);
-        }
-        SqlType::SmallInt => {
-            base_type_id = 0x34;
-            let v = val.as_i64().ok().flatten().unwrap_or(0) as i16;
-            data.extend_from_slice(&v.to_le_bytes());
-        }
-        SqlType::Int | SqlType::Null => {
-            base_type_id = 0x38;
-            let v = val.as_i64().ok().flatten().unwrap_or(0) as i32;
-            data.extend_from_slice(&v.to_le_bytes());
-        }
-        SqlType::BigInt => {
-            base_type_id = 0x7F;
-            let v = val.as_i64().ok().flatten().unwrap_or(0);
-            data.extend_from_slice(&v.to_le_bytes());
-        }
-        SqlType::Real => {
-            base_type_id = 0x3B;
-            let f = match val {
-                SqlValue::Real(r) => *r,
-                SqlValue::Float(fl) => *fl as f32,
-                other => other.to_display_string().parse().unwrap_or(0.0),
-            };
-            data.extend_from_slice(&f.to_le_bytes());
-        }
-        SqlType::Float => {
-            base_type_id = 0x3E;
-            let f = match val {
-                SqlValue::Float(fl) => *fl,
-                SqlValue::Real(r) => *r as f64,
-                other => other.to_display_string().parse().unwrap_or(0.0),
-            };
-            data.extend_from_slice(&f.to_le_bytes());
-        }
-        SqlType::Decimal { precision, scale } => {
-            base_type_id = 0x6C;
-            let d = match val {
-                SqlValue::Decimal(d) => d.rescale(*scale).unwrap_or(*d),
-                other => SqlDecimal::parse(&other.to_display_string())
-                    .and_then(|x| x.rescale(*scale))
-                    .unwrap_or(SqlDecimal::zero(*scale)),
-            };
-            props.push((*precision).clamp(1, 38));
-            props.push((*scale).min(38));
-            data.push(if d.unscaled >= 0 { 1 } else { 0 });
-            data.extend_from_slice(&d.unscaled.unsigned_abs().to_le_bytes());
-        }
-        SqlType::Money | SqlType::SmallMoney => {
-            base_type_id = 0x6C;
-            let d = match val {
-                SqlValue::Decimal(d) => d.rescale(4).unwrap_or(*d),
-                other => SqlDecimal::parse(&other.to_display_string())
-                    .and_then(|x| x.rescale(4))
-                    .unwrap_or(SqlDecimal::zero(4)),
-            };
-            props.push(19);
-            props.push(4);
-            data.push(if d.unscaled >= 0 { 1 } else { 0 });
-            data.extend_from_slice(&d.unscaled.unsigned_abs().to_le_bytes());
+        SqlType::Bit | SqlType::TinyInt | SqlType::SmallInt | SqlType::Int | SqlType::Null
+        | SqlType::BigInt | SqlType::Real | SqlType::Float | SqlType::Decimal { .. }
+        | SqlType::Money | SqlType::SmallMoney => {
+            base_type_id = write_numeric(&mut data, base_ty, val, true)?;
+            if let SqlType::Decimal { precision, scale } = base_ty {
+                props.extend_from_slice(&[*precision, *scale]);
+            }
         }
         SqlType::UniqueIdentifier => {
             base_type_id = 0x24;
@@ -926,6 +848,7 @@ fn write_ssvariant_value(buf: &mut Vec<u8>, base_ty: &SqlType, val: &SqlValue) {
     buf.push(props.len() as u8);
     buf.extend_from_slice(&props);
     buf.extend_from_slice(&data);
+    Ok(())
 }
 
 /// Writes a PLP payload split into chunks that never cross a TDS packet payload boundary (`max_body`),
@@ -969,7 +892,7 @@ pub fn encode_fast_cell_with_max_body(
     ty: &SqlType,
     cell: FastCellRef<'_>,
     max_body: usize,
-) {
+) -> Result<(), SqlError> {
     use std::io::Write;
 
     if matches!(cell, FastCellRef::Null) {
@@ -998,110 +921,28 @@ pub fn encode_fast_cell_with_max_body(
             _ if is_plp => buf.extend_from_slice(&0xFFFF_FFFF_FFFF_FFFF_u64.to_le_bytes()),
             _ => buf.push(0),
         }
-        return;
+        return Ok(());
     }
 
     if let FastCellRef::Owned(sv) = cell {
-        write_type_value_with_max_body(buf, ty, &sv, max_body);
-        return;
+        write_type_value_with_max_body(buf, ty, &sv, max_body)?;
+        return Ok(());
     }
 
     let mut stack_buf = [0u8; 64];
     match ty {
-        SqlType::Bit => {
-            let b = match cell {
-                FastCellRef::Bit(b) => b,
-                FastCellRef::Int(i) => i != 0,
-                FastCellRef::Float(f) => f != 0.0,
-                FastCellRef::Str(s) => s == "1" || s.eq_ignore_ascii_case("true"),
-                _ => false,
+        SqlType::Bit | SqlType::TinyInt | SqlType::SmallInt | SqlType::Int | SqlType::Null
+        | SqlType::BigInt | SqlType::Real | SqlType::Float | SqlType::Decimal { .. }
+        | SqlType::Money | SqlType::SmallMoney => {
+            let value = match cell {
+                FastCellRef::Bit(b) => SqlValue::Bit(b),
+                FastCellRef::Int(i) => SqlValue::BigInt(i),
+                FastCellRef::Float(f) => SqlValue::Float(f),
+                FastCellRef::Decimal(d) => SqlValue::Decimal(d),
+                FastCellRef::Str(s) => SqlValue::String(s.to_owned()),
+                _ => return Err(SqlError::internal("Invalid numeric cell.")),
             };
-            buf.push(1);
-            buf.push(u8::from(b));
-        }
-        SqlType::TinyInt => {
-            let v = match cell {
-                FastCellRef::Int(i) => i as u8,
-                FastCellRef::Bit(b) => u8::from(b),
-                FastCellRef::Float(f) => f as u8,
-                _ => 0,
-            };
-            buf.push(1);
-            buf.push(v);
-        }
-        SqlType::SmallInt => {
-            let v = match cell {
-                FastCellRef::Int(i) => i as i16,
-                FastCellRef::Bit(b) => i16::from(b),
-                FastCellRef::Float(f) => f as i16,
-                _ => 0,
-            };
-            buf.push(2);
-            buf.extend_from_slice(&v.to_le_bytes());
-        }
-        SqlType::Int | SqlType::Null => {
-            let v = match cell {
-                FastCellRef::Int(i) => i as i32,
-                FastCellRef::Bit(b) => i32::from(b),
-                FastCellRef::Float(f) => f as i32,
-                _ => 0,
-            };
-            buf.push(4);
-            buf.extend_from_slice(&v.to_le_bytes());
-        }
-        SqlType::BigInt => {
-            let v = match cell {
-                FastCellRef::Int(i) => i,
-                FastCellRef::Bit(b) => i64::from(b),
-                FastCellRef::Float(f) => f as i64,
-                _ => 0,
-            };
-            buf.push(8);
-            buf.extend_from_slice(&v.to_le_bytes());
-        }
-        SqlType::Real => {
-            let f = match cell {
-                FastCellRef::Float(f) => f as f32,
-                FastCellRef::Int(i) => i as f32,
-                FastCellRef::Bit(true) => 1.0,
-                _ => 0.0,
-            };
-            buf.push(4);
-            buf.extend_from_slice(&f.to_le_bytes());
-        }
-        SqlType::Float => {
-            let f = match cell {
-                FastCellRef::Float(f) => f,
-                FastCellRef::Int(i) => i as f64,
-                FastCellRef::Bit(true) => 1.0,
-                _ => 0.0,
-            };
-            buf.push(8);
-            buf.extend_from_slice(&f.to_le_bytes());
-        }
-        SqlType::Decimal { scale, .. } => {
-            let d = match cell {
-                FastCellRef::Decimal(d) => d.rescale(*scale).unwrap_or(d),
-                FastCellRef::Int(i) => SqlDecimal::from_i64(i)
-                    .rescale(*scale)
-                    .unwrap_or(SqlDecimal::zero(*scale)),
-                _ => SqlDecimal::zero(*scale),
-            };
-            buf.push(17);
-            buf.push(u8::from(d.unscaled >= 0));
-            buf.extend_from_slice(&d.unscaled.unsigned_abs().to_le_bytes());
-        }
-        SqlType::Money | SqlType::SmallMoney => {
-            let d = match cell {
-                FastCellRef::Decimal(d) => d.rescale(4).unwrap_or(d),
-                FastCellRef::Int(i) => SqlDecimal::from_i64(i)
-                    .rescale(4)
-                    .unwrap_or(SqlDecimal::zero(4)),
-                _ => SqlDecimal::zero(4),
-            };
-            buf.push(17);
-            buf.push(u8::from(d.unscaled >= 0));
-            buf.extend_from_slice(&d.unscaled.unsigned_abs().to_le_bytes());
+            write_numeric(buf, ty, &value, false)?;
         }
         SqlType::UniqueIdentifier => {
             let bytes = match cell {
@@ -1232,11 +1073,11 @@ pub fn encode_fast_cell_with_max_body(
             match cell {
                 FastCellRef::Int(i) => {
                     let v = SqlValue::BigInt(i);
-                    write_type_value_with_max_body(buf, ty, &v, max_body);
+                    write_type_value_with_max_body(buf, ty, &v, max_body)?;
                 }
                 FastCellRef::Float(f) => {
                     let v = SqlValue::Float(f);
-                    write_type_value_with_max_body(buf, ty, &v, max_body);
+                    write_type_value_with_max_body(buf, ty, &v, max_body)?;
                 }
                 FastCellRef::Str(s) => {
                     let v = match SqlValue::decode_variant_json(s) {
@@ -1246,19 +1087,20 @@ pub fn encode_fast_cell_with_max_body(
                         },
                         None => SqlValue::String(s.to_string()),
                     };
-                    write_type_value_with_max_body(buf, ty, &v, max_body);
+                    write_type_value_with_max_body(buf, ty, &v, max_body)?;
                 }
                 FastCellRef::Bin(b) => {
                     let v = SqlValue::Binary(b.to_vec());
-                    write_type_value_with_max_body(buf, ty, &v, max_body);
+                    write_type_value_with_max_body(buf, ty, &v, max_body)?;
                 }
                 FastCellRef::Owned(v) => {
-                    write_type_value_with_max_body(buf, ty, &v, max_body);
+                    write_type_value_with_max_body(buf, ty, &v, max_body)?;
                 }
                 _ => buf.extend_from_slice(&0_u32.to_le_bytes()),
             }
         }
     }
+    Ok(())
 }
 
 /// MS-TDS `TABNAME` (`0xA4`) token used in BROWSE mode / keyset cursors.

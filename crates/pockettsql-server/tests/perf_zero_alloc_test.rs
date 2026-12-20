@@ -141,7 +141,7 @@ impl CompiledRowSink for TestTdsSink<'_> {
 
     #[inline]
     fn on_cell(&mut self, col: &ColumnMeta, cell: FastCellRef<'_>) {
-        encode_fast_cell_with_max_body(self.buf, &col.sql_type, cell, self.max_body);
+        encode_fast_cell_with_max_body(self.buf, &col.sql_type, cell, self.max_body).unwrap();
         if self.rows > 64 || self.buf.len() > 65_536 {
             self.aborted = true;
         }

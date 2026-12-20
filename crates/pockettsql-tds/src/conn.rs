@@ -1539,7 +1539,9 @@ impl CompiledRowSink for TdsDirectRowSink<'_> {
 
     #[inline]
     fn on_cell(&mut self, col: &ColumnMeta, cell: FastCellRef<'_>) {
-        encode_fast_cell_with_max_body(self.buf, &col.sql_type, cell, self.max_body);
+        if encode_fast_cell_with_max_body(self.buf, &col.sql_type, cell, self.max_body).is_err() {
+            self.aborted = true;
+        }
         if self.rows > 64 || self.buf.len() > 65_536 {
             self.aborted = true;
         }
@@ -1637,7 +1639,13 @@ async fn write_outputs_streamed_with_bufs<W: tokio::io::AsyncWrite + Unpin>(
                 encode_colmetadata_ext(sw.buffer_mut(), &rs.columns, client_ce);
                 sw.flush_full_packets().await?;
                 for row in &rs.rows {
-                    encode_row_with_max_body(sw.buffer_mut(), &rs.columns, row, max_body);
+                    let start = sw.buffer_mut().len();
+                    if let Err(err) = encode_row_with_max_body(sw.buffer_mut(), &rs.columns, row, max_body) {
+                        sw.buffer_mut().truncate(start);
+                        encode_error(sw.buffer_mut(), &err);
+                        encode_done(sw.buffer_mut(), if is_rpc { 0xFE } else { 0xFD }, 0x0002, 0, 0);
+                        return sw.finish().await;
+                    }
                     if sw.buffer_mut().len() > max_packet_size {
                         sw.flush_full_packets().await?;
                     }
@@ -1720,7 +1728,13 @@ async fn write_outputs_streamed_with_bufs<W: tokio::io::AsyncWrite + Unpin>(
             } = out
                 && !name.eq_ignore_ascii_case("RETURN_VALUE")
             {
-                encode_return_value_with_max_body(sw.buffer_mut(), name, sql_type, value, max_body);
+                let start = sw.buffer_mut().len();
+                if let Err(err) = encode_return_value_with_max_body(sw.buffer_mut(), name, sql_type, value, max_body) {
+                    sw.buffer_mut().truncate(start);
+                    encode_error(sw.buffer_mut(), &err);
+                    encode_done(sw.buffer_mut(), if is_rpc { 0xFE } else { 0xFD }, 0x0002, 0, 0);
+                    return sw.finish().await;
+                }
             }
         }
         encode_done(
@@ -2152,7 +2166,13 @@ pub(crate) fn encode_outputs(
             ExecOutput::ResultSet(rs) => {
                 encode_colmetadata_ext(buf, &rs.columns, client_ce);
                 for row in &rs.rows {
-                    encode_row_with_max_body(buf, &rs.columns, row, max_body);
+                    let start = buf.len();
+                    if let Err(err) = encode_row_with_max_body(buf, &rs.columns, row, max_body) {
+                        buf.truncate(start);
+                        encode_error(buf, &err);
+                        encode_done(buf, if is_rpc { 0xFE } else { 0xFD }, 0x0002, 0, 0);
+                        return;
+                    }
                 }
                 // If no explicit RowCount follows immediately, emit DONE/DONEINPROC here
                 if !matches!(outputs.get(idx + 1), Some(ExecOutput::RowCount { .. })) {
@@ -2222,7 +2242,13 @@ pub(crate) fn encode_outputs(
             } = out
                 && !name.eq_ignore_ascii_case("RETURN_VALUE")
             {
-                encode_return_value_with_max_body(buf, name, sql_type, value, max_body);
+                let start = buf.len();
+                if let Err(err) = encode_return_value_with_max_body(buf, name, sql_type, value, max_body) {
+                    buf.truncate(start);
+                    encode_error(buf, &err);
+                    encode_done(buf, if is_rpc { 0xFE } else { 0xFD }, 0x0002, 0, 0);
+                    return;
+                }
             }
         }
         encode_done(

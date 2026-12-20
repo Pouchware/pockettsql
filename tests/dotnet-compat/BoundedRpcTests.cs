@@ -85,4 +85,35 @@ public sealed partial class TypedOracleTests
         await VerifyReference(reference);
         Assert.Equal(await BoundedParameters(reference, prepare), actual);
     }
+
+    [Fact]
+    public async Task MoneyWireRoundTrip()
+    {
+        await using var local = new SqlConnection(fx.ConnectionString(encrypt:false,pooling:false));
+        await local.OpenAsync();
+        await Check(local);
+        if (ReferenceConnection() is not string cs) return;
+        await using var reference = new SqlConnection(cs);
+        await reference.OpenAsync();
+        await VerifyReference(reference);
+        await Check(reference);
+
+        static async Task Check(SqlConnection conn)
+        {
+            await using var cmd = new SqlCommand("SELECT @m AS large_amount, @s AS small_amount", conn);
+            var m = cmd.Parameters.Add("@m", SqlDbType.Money);
+            var s = cmd.Parameters.Add("@s", SqlDbType.SmallMoney);
+            foreach (var pair in new[] { (-922337203685477.5808m, -214748.3648m), (922337203685477.5807m, 214748.3647m), (-0.0001m, 0.0001m) })
+            {
+                m.Value = pair.Item1;
+                s.Value = pair.Item2;
+                await using var reader = await cmd.ExecuteReaderAsync();
+                Assert.True(await reader.ReadAsync());
+                Assert.Equal("money", reader.GetDataTypeName(0));
+                Assert.Equal("smallmoney", reader.GetDataTypeName(1));
+                Assert.Equal(pair.Item1, reader.GetDecimal(0));
+                Assert.Equal(pair.Item2, reader.GetDecimal(1));
+            }
+        }
+    }
 }

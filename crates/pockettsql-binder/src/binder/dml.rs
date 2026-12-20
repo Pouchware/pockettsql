@@ -113,7 +113,7 @@ pub fn bind_insert_with_identity(
 
     let mut output_into = None;
     let output_columns = if let Some(out) = &stmt.output {
-        let (ret_sql, ret_cols) = lower_output_clause(out, &cols, DmlOutputKind::Insert, Some(stmt.table.table_name()), &mut ctx)?;
+        let (ret_sql, ret_cols) = lower_output_clause(out, meta.object_id, &cols, DmlOutputKind::Insert, Some(stmt.table.table_name()), &mut ctx)?;
         if let Some((obj, names)) = &out.into_table {
             output_into = Some(bind_output_into(obj, names, &ret_cols, conn, vars)?);
         }
@@ -624,7 +624,7 @@ pub fn bind_update(
         );
         let mut output_into = None;
         let output_columns = if let Some(out) = &stmt.output {
-            let (ret_sql, ret_cols) = lower_output_clause(out, &base_meta.columns, DmlOutputKind::Update, Some(&cte_qual), &mut ctx)?;
+            let (ret_sql, ret_cols) = lower_output_clause(out, base_meta.object_id, &base_meta.columns, DmlOutputKind::Update, Some(&cte_qual), &mut ctx)?;
             if let Some((obj, names)) = &out.into_table {
                 output_into = Some(bind_output_into(obj, names, &ret_cols, conn, vars)?);
             }
@@ -766,6 +766,7 @@ pub fn bind_update(
             }
         }
 
+        let target_oid = target_meta.object_id;
         let rls_conds = collect_rls_predicates(&[(Some(target_qual.clone()), target_meta)], &scope, &mut ctx)?;
 
         let mut sql = format!("{cte_prefix}UPDATE {phys} SET {}", sets.join(", "));
@@ -798,7 +799,7 @@ pub fn bind_update(
 
         let mut output_into = None;
         let output_columns = if let Some(out) = &stmt.output {
-            let (ret_sql, ret_cols) = lower_output_clause(out, &cols, DmlOutputKind::Update, Some(&target_qual), &mut ctx)?;
+            let (ret_sql, ret_cols) = lower_output_clause(out, target_oid, &cols, DmlOutputKind::Update, Some(&target_qual), &mut ctx)?;
             if let Some((obj, names)) = &out.into_table {
                 output_into = Some(bind_output_into(obj, names, &ret_cols, conn, vars)?);
             }
@@ -823,7 +824,7 @@ pub fn bind_update(
 
     // Multi-table UPDATE ... FROM ... [JOIN ...]
     let aliases_start = ctx.table_aliases.len();
-    let (target_phys, target_cols, target_qual, other_from_sqls, join_conds, scope) =
+    let (target_phys, target_oid, target_cols, target_qual, other_from_sqls, join_conds, scope) =
         resolve_multi_table_target(&stmt.target, &stmt.from, &mut ctx)?;
     let local_rls_aliases: Vec<(Option<String>, TableMeta)> = ctx.table_aliases[aliases_start..]
         .iter()
@@ -884,7 +885,7 @@ pub fn bind_update(
 
     let mut output_into = None;
     let output_columns = if let Some(out) = &stmt.output {
-        let (ret_sql, ret_cols) = lower_output_clause(out, &target_cols, DmlOutputKind::Update, Some(&target_qual), &mut ctx)?;
+        let (ret_sql, ret_cols) = lower_output_clause(out, target_oid, &target_cols, DmlOutputKind::Update, Some(&target_qual), &mut ctx)?;
         if let Some((obj, names)) = &out.into_table {
             output_into = Some(bind_output_into(obj, names, &ret_cols, conn, vars)?);
         }
@@ -973,7 +974,7 @@ pub fn bind_delete(
         let mut sql = format!("{cte_prefix}DELETE FROM {base_phys} WHERE {key} IN ({sub})");
         let mut output_into = None;
         let output_columns = if let Some(out) = &stmt.output {
-            let (ret_sql, ret_cols) = lower_output_clause(out, &base_meta.columns, DmlOutputKind::Delete, Some(&cte_qual), &mut ctx)?;
+            let (ret_sql, ret_cols) = lower_output_clause(out, base_meta.object_id, &base_meta.columns, DmlOutputKind::Delete, Some(&cte_qual), &mut ctx)?;
             if let Some((obj, names)) = &out.into_table {
                 output_into = Some(bind_output_into(obj, names, &ret_cols, conn, vars)?);
             }
@@ -1074,6 +1075,7 @@ pub fn bind_delete(
             })
             .collect();
 
+        let target_oid = target_meta.object_id;
         let rls_conds = collect_rls_predicates(&[(Some(target_qual.clone()), target_meta)], &scope, &mut ctx)?;
         let mut sql = format!("{cte_prefix}DELETE FROM {phys}");
         let rc = ctx.vars.rowcount_limit();
@@ -1105,7 +1107,7 @@ pub fn bind_delete(
 
         let mut output_into = None;
         let output_columns = if let Some(out) = &stmt.output {
-            let (ret_sql, ret_cols) = lower_output_clause(out, &cols, DmlOutputKind::Delete, Some(&target_qual), &mut ctx)?;
+            let (ret_sql, ret_cols) = lower_output_clause(out, target_oid, &cols, DmlOutputKind::Delete, Some(&target_qual), &mut ctx)?;
             if let Some((obj, names)) = &out.into_table {
                 output_into = Some(bind_output_into(obj, names, &ret_cols, conn, vars)?);
             }
@@ -1128,7 +1130,7 @@ pub fn bind_delete(
     }
 
     // Multi-table DELETE alias FROM ... [JOIN ...]
-    let (target_phys, target_cols, target_qual, _, _, _) =
+    let (target_phys, target_oid, target_cols, target_qual, _, _, _) =
         resolve_multi_table_target(&stmt.target, &stmt.from, &mut ctx)?;
     // Reset params because we lower from_list cleanly for the IN subquery
     ctx.params.clear();
@@ -1184,7 +1186,7 @@ pub fn bind_delete(
     let mut sql = format!("{cte_prefix}DELETE FROM {target_phys} WHERE {key} IN ({sub})");
     let mut output_into = None;
     let output_columns = if let Some(out) = &stmt.output {
-        let (ret_sql, ret_cols) = lower_output_clause(out, &target_cols, DmlOutputKind::Delete, Some(&target_qual), &mut ctx)?;
+        let (ret_sql, ret_cols) = lower_output_clause(out, target_oid, &target_cols, DmlOutputKind::Delete, Some(&target_qual), &mut ctx)?;
         if let Some((obj, names)) = &out.into_table {
             output_into = Some(bind_output_into(obj, names, &ret_cols, conn, vars)?);
         }
@@ -1226,6 +1228,7 @@ fn limit_targets(source: String, top: Option<&TopClause>, ctx: &mut BindContext<
 
 type MultiTargetResolved = (
     String,
+    i64,
     Vec<ColumnCatalogMeta>,
     String,
     Vec<String>,
@@ -1239,7 +1242,7 @@ fn resolve_multi_table_target(
     ctx: &mut BindContext<'_>,
 ) -> Result<MultiTargetResolved, SqlError> {
     let tgt_name = target.table_name();
-    let mut found_target: Option<(String, Vec<ColumnCatalogMeta>, String)> = None;
+    let mut found_target: Option<(String, i64, Vec<ColumnCatalogMeta>, String)> = None;
     let mut other_froms = Vec::new();
     let mut join_conds = Vec::new();
     let mut scope = Vec::new();
@@ -1254,6 +1257,7 @@ fn resolve_multi_table_target(
             {
                 let (phys, cols, meta_opt) = ctx.resolve_table_or_view(name)?;
                 let meta = meta_opt.ok_or_else(|| SqlError::invalid_object(&name.display()))?;
+                let oid = meta.object_id;
                 ctx.table_aliases.push((qual.to_string(), meta));
                 for c in &cols {
                     scope.push(ScopeColumn {
@@ -1266,7 +1270,7 @@ fn resolve_multi_table_target(
                         computed_sql: None,
                     });
                 }
-                found_target = Some((phys, cols, qual.to_string()));
+                found_target = Some((phys, oid, cols, qual.to_string()));
                 include_factor_as_other = false;
             }
         }
@@ -1288,6 +1292,7 @@ fn resolve_multi_table_target(
                 {
                     let (phys, cols, meta_opt) = ctx.resolve_table_or_view(name)?;
                     let meta = meta_opt.ok_or_else(|| SqlError::invalid_object(&name.display()))?;
+                    let oid = meta.object_id;
                     ctx.table_aliases.push((qual.to_string(), meta));
                     for c in &cols {
                         scope.push(ScopeColumn {
@@ -1300,7 +1305,7 @@ fn resolve_multi_table_target(
                             computed_sql: None,
                         });
                     }
-                    found_target = Some((phys, cols, qual.to_string()));
+                    found_target = Some((phys, oid, cols, qual.to_string()));
                     matched_join_target = true;
                 }
             }
@@ -1316,13 +1321,13 @@ fn resolve_multi_table_target(
         }
     }
 
-    if let Some((phys, cols, qual)) = found_target {
-        return Ok((phys, cols, qual, other_froms, join_conds, scope));
+    if let Some((phys, oid, cols, qual)) = found_target {
+        return Ok((phys, oid, cols, qual, other_froms, join_conds, scope));
     }
 
     // Fallback: target table wasn't listed inside FROM, resolve target directly
     let (phys, cols, meta_opt) = ctx.resolve_table_or_view(target)?;
-    let _ = meta_opt.ok_or_else(|| SqlError::invalid_object(&target.display()))?;
+    let oid = meta_opt.ok_or_else(|| SqlError::invalid_object(&target.display()))?.object_id;
     let qual = target.table_name().to_string();
     for c in &cols {
         scope.push(ScopeColumn {
@@ -1335,7 +1340,7 @@ fn resolve_multi_table_target(
             computed_sql: None,
         });
     }
-    Ok((phys, cols, qual, other_froms, join_conds, scope))
+    Ok((phys, oid, cols, qual, other_froms, join_conds, scope))
 }
 
 #[derive(Clone, Copy)]
@@ -1347,6 +1352,7 @@ enum DmlOutputKind {
 
 fn lower_output_clause(
     out: &OutputClause,
+    target_oid: i64,
     table_cols: &[ColumnCatalogMeta],
     kind: DmlOutputKind,
     target_qual: Option<&str>,
@@ -1398,6 +1404,12 @@ fn lower_output_clause(
     for item in &out.items {
         match item {
             SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {
+                if let SelectItem::QualifiedWildcard(q) = item
+                    && !scope.iter().any(|c| c.qualifier.as_deref().is_some_and(|name| name.eq_ignore_ascii_case(q.table_name())))
+                {
+                    return Err(SqlError::new(4104, 16, 1, format!("Cannot bind '{}.*'.", q.display())));
+                }
+                ctx.vars.check_output_read(target_oid)?;
                 for c in table_cols {
                     ret_parts.push(sqlite_ident(&c.name));
                     out_cols.push(ColumnMeta::new(
@@ -1409,9 +1421,9 @@ fn lower_output_clause(
                 }
             }
             SelectItem::Expr { expr, alias } => {
-                let previous = std::mem::replace(&mut ctx.in_output, true);
+                let previous = ctx.output_object.replace(target_oid);
                 let result = lower_expr(expr, ctx, &scope);
-                ctx.in_output = previous;
+                ctx.output_object = previous;
                 let be = result?;
                 let cname = alias.clone().unwrap_or_else(|| match expr {
                     Expr::CompoundIdent(p) => p.last().cloned().unwrap_or_default(),

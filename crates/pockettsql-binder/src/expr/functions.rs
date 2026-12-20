@@ -14,7 +14,7 @@ pub(super) fn lower_function_call(
 ) -> Result<BoundExpr, SqlError> {
     let fn_upper = name.table_name().to_ascii_uppercase();
 
-    if ctx.in_output {
+    if ctx.output_object.is_some() {
         if over.is_some() {
             return Err(SqlError::new(4108, 15, 1, "Windowed functions can only appear in the SELECT or ORDER BY clauses."));
         }

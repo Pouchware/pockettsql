@@ -1164,7 +1164,7 @@ impl Session {
             TransitionOutput::for_trigger(self, upd.output.as_ref(), &meta, TriggerEvent::Update)?
         } else {
             upd.output.as_ref().map(|out| TransitionOutput::bind(
-                self, out, &meta.columns, None, Some(TriggerEvent::Update),
+                self, out, &meta, None, Some(TriggerEvent::Update),
             )).transpose()?
         };
 

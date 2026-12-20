@@ -77,3 +77,17 @@ The release contains a source SPDX inventory. Verify a downloaded archive with
 The macOS binary requires Developer ID signing and notarization for distribution
 under Gatekeeper. Check the downloaded executable with `spctl -a -vv -t execute FILE`.
 Until a signed build passes, recommend a local source build on macOS.
+
+## Additional package candidates
+
+The manual rehearsal builds a separate package-candidates artifact.
+Use npm install on the .tgz or pip install on the .whl in an isolated
+environment and run pockettsql --version. Both bundle the same four
+server binaries as the .NET tool. The wheel includes a Python launcher
+that checks platform support at runtime. Test Linux glibc compatibility,
+Windows x64 and signed Apple Silicon binaries before registry submission.
+Check package ownership and registry size limits before publishing.
+
+After the Windows archive is available, test the Scoop manifest and run
+choco pack in the chocolatey folder on a clean Windows x64 runner.
+These candidates are deliberately excluded from automated publication.

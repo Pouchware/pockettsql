@@ -725,6 +725,15 @@ pub(super) fn register_batch3_udfs(conn: &Connection) -> rusqlite::Result<()> {
     conn.create_aggregate_function("tsql_stdevp", 1, det, VarianceAgg { population: true, stddev: true })?;
     conn.create_aggregate_function("tsql_stdev", 1, det, VarianceAgg { population: false, stddev: true })?;
 
+    use super::exact_agg::ExactAggregate;
+    for (name, aggregate) in [
+        ("tsql_sum_decimal", ExactAggregate::DecimalSum),
+        ("tsql_avg_decimal", ExactAggregate::DecimalAverage),
+        ("tsql_avg_int", ExactAggregate::IntAverage),
+        ("tsql_avg_bigint", ExactAggregate::BigIntAverage),
+    ] {
+        conn.create_window_function(name, 1, det, aggregate)?;
+    }
     conn.create_window_function("tsql_first_non_null", 1, det, IgnoreNullsWindow { take_first: true })?;
     conn.create_window_function("tsql_last_non_null", 1, det, IgnoreNullsWindow { take_first: false })?;
 

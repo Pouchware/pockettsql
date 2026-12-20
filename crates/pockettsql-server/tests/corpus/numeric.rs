@@ -3,6 +3,18 @@ use super::Scenario;
 pub fn scenarios() -> Vec<Scenario> {
     vec![
         Scenario {
+            name: "numeric_wide_exact_aggregates",
+            setup: "CREATE TABLE WideAgg(n DECIMAL(30,8), v BIGINT, t TINYINT, s SMALLINT); INSERT WideAgg VALUES(123456789012345.12345678,9007199254740993,200,30000),(123456789012345.12345680,9007199254740993,200,30000);",
+            query: "SELECT SUM(n), AVG(n), AVG(v), SUM(t), SUM(s) FROM WideAgg",
+            expected_rows: vec![vec!["246913578024690.24691358", "123456789012345.12345679", "9007199254740993", "400", "60000"]],
+        },
+        Scenario {
+            name: "numeric_moving_exact_averages",
+            setup: "CREATE TABLE RunningAgg(i INT, n DECIMAL(10,2), v INT); INSERT RunningAgg VALUES (1, NULL, NULL),(2, 1.11,-5),(3,1.12,2),(4,NULL,NULL);",
+            query: "SELECT AVG(n) OVER(ORDER BY i ROWS BETWEEN 1 PRECEDING AND CURRENT ROW), AVG(v) OVER(ORDER BY i ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM RunningAgg ORDER BY i",
+            expected_rows: vec![vec!["NULL","NULL"],vec!["1.110000","-5"],vec!["1.115000","-1"],vec!["1.120000","2"]],
+        },
+        Scenario {
             name: "coercion_integer_precedence",
             setup: "",
             query: "SELECT 1 + '2', N'12' + 3, '1' + '2', 2 * '7', '8' - 1, '7' / 2;",

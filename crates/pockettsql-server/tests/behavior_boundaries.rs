@@ -186,3 +186,14 @@ fn empty_insert_select_does_not_copy_the_last_rowid() {
         "{rows:?}"
     );
 }
+
+#[test]
+fn aggregate_overflow_reports_8115() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE Limits(i INT, b BIGINT); INSERT Limits VALUES(2147483647,9223372036854775807),(1,1)").unwrap();
+    for expr in ["AVG(i)", "SUM(i) / 2", "SUM(b)", "AVG(b)"] {
+        let sql = format!("SELECT {expr} FROM Limits");
+        assert_eq!(s.execute_batch(&sql).unwrap_err().number, 8115, "{sql}");
+    }
+}

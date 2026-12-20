@@ -23,10 +23,10 @@ impl TransitionOutput {
         session: &Session,
         out: &OutputClause,
         target: &[ColumnCatalogMeta],
-        include_deleted: bool,
         source: Option<(&str, &[ColumnMeta])>,
     ) -> Result<Self, SqlError> {
         let mut ctx = BindContext::new(session.conn(), session);
+        ctx.in_output = true;
         let mut scope = Vec::new();
         let mut add =
             |qualifier: &str, name: &str, ty: &pockettsql_types::SqlType, nullable, is_identity| {
@@ -41,10 +41,7 @@ impl TransitionOutput {
                     computed_sql: Some(format!("?{slot}")),
                 });
             };
-        for alias in ["inserted", "deleted"]
-            .into_iter()
-            .take(1 + usize::from(include_deleted))
-        {
+        for alias in ["inserted", "deleted"] {
             for c in target {
                 add(
                     alias,
@@ -148,13 +145,7 @@ impl TransitionOutput {
             slot += 1;
             Ok(())
         };
-        for image in [
-            Some(new),
-            (source.is_some() || old.is_some()).then_some(old),
-        ]
-        .into_iter()
-        .flatten()
-        {
+        for image in [new, old] {
             if let Some(values) = image {
                 if values.len() != self.width {
                     return Err(SqlError::internal("Invalid OUTPUT transition width."));

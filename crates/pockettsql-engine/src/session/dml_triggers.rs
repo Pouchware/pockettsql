@@ -719,6 +719,7 @@ impl Session {
         ins: &InsertStmt,
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
+        pockettsql_binder::binder::validate_insert_output(ins)?;
         if let Some((io_meta, io_trigs)) = self.resolve_instead_of_target(&ins.table, TriggerEvent::Insert)? {
             pockettsql_binder::binder::validate_write_columns(ins.columns.iter())?;
             let canon_key = format!(
@@ -871,7 +872,7 @@ impl Session {
             }
             self.limit_insert_rows(ins, &mut inserted_rows)?;
             let key = tmeta.storage_rowid()?;
-            let pre_max_rowid: i64 = if ins.output.is_some() || meta_opt.is_some() {
+            let pre_max_rowid: i64 = if meta_opt.is_some() {
                 self.conn
                     .query_row(
                         &format!("SELECT COALESCE(MAX({key}), 0) FROM {}", sqlite_ident(&tmeta.physical_name)),
@@ -911,7 +912,7 @@ impl Session {
             self.insert_rows_into_physical(&tmeta.physical_name, &exec_target_cols, &inserted_rows)?;
             let count = inserted_rows.len() as u64;
             self.rowcount = count as i32;
-            let full_rows = if (ins.output.is_some() || meta_opt.is_some()) && count > 0 {
+            let full_rows = if meta_opt.is_some() && count > 0 {
                 let all_col_sql: Vec<String> = tmeta.columns.iter().map(|c| sqlite_ident(&c.name)).collect();
                 let qsql = format!(
                     "SELECT {} FROM {} WHERE {key} > ?1 ORDER BY {key} ASC",
@@ -933,9 +934,6 @@ impl Session {
             } else {
                 inserted_rows
             };
-            if let Some(out) = &ins.output {
-                self.emit_output_rows_for_insert(out, &tmeta.columns, &full_rows, outputs)?;
-            }
             if !self.nocount {
                 outputs.push(ExecOutput::RowCount {
                     count,
@@ -1202,7 +1200,7 @@ impl Session {
         upd_no_out.output = None;
         let bound_no_out = bind_update(&upd_no_out, &self.conn, self)?;
         let output = upd.output.as_ref().map(|out| crate::transition_output::TransitionOutput::bind(
-            self, out, &meta.columns, true, None,
+            self, out, &meta.columns, None,
         )).transpose()?;
 
         let col_list: Vec<String> = meta.columns.iter().map(|c| sqlite_ident(&c.name)).collect();

@@ -64,6 +64,13 @@ fn insert_limit(
     Ok(Some(if rc > 0 { format!("MIN({count}, {rc})") } else { count }))
 }
 
+pub fn validate_insert_output(stmt: &InsertStmt) -> Result<(), SqlError> {
+    if stmt.output.is_some() && matches!(stmt.source, InsertSource::Exec(_)) {
+        return Err(SqlError::new(483, 16, 1, "The OUTPUT clause cannot be used in an INSERT...EXEC statement."));
+    }
+    Ok(())
+}
+
 pub fn bind_insert(
     stmt: &InsertStmt,
     conn: &Connection,
@@ -78,6 +85,7 @@ pub fn bind_insert_with_identity(
     vars: &dyn SessionVarsView,
     explicit_ident: Option<(&str, &pockettsql_types::IdentityRange)>,
 ) -> Result<BoundWrite, SqlError> {
+    validate_insert_output(stmt)?;
     validate_write_columns(stmt.columns.iter())?;
     let mut ctx = BindContext::new(conn, vars);
     let (phys, cols, meta_opt) = ctx.resolve_table_or_view(&stmt.table)?;
@@ -1362,7 +1370,10 @@ fn lower_output_clause(
                 }
             }
             SelectItem::Expr { expr, alias } => {
-                let be = lower_expr(expr, ctx, &scope)?;
+                let previous = std::mem::replace(&mut ctx.in_output, true);
+                let result = lower_expr(expr, ctx, &scope);
+                ctx.in_output = previous;
+                let be = result?;
                 let cname = alias.clone().unwrap_or_else(|| match expr {
                     Expr::CompoundIdent(p) => p.last().cloned().unwrap_or_default(),
                     Expr::Ident(s) => s.clone(),

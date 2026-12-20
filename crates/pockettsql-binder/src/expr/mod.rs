@@ -136,6 +136,10 @@ pub fn lower_expr(
     ctx: &mut BindContext<'_>,
     scope: &[ScopeColumn],
 ) -> Result<BoundExpr, SqlError> {
+    if ctx.in_output && matches!(expr, Expr::Subquery(_) | Expr::Exists { .. }
+        | Expr::InSubquery { .. } | Expr::QuantifiedCompare { .. }) {
+        return Err(SqlError::new(1046, 15, 1, "Subqueries are not allowed in this context. Only scalar expressions are allowed."));
+    }
     match expr {
         Expr::Null => Ok(BoundExpr {
             sql: "NULL".into(),

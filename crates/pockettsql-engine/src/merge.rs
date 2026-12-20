@@ -115,7 +115,7 @@ fn execute_merge_inner(
     let mut pending = Vec::new();
 
     let mut output = m.output.as_ref().map(|out| crate::transition_output::TransitionOutput::bind(
-        sess, out, &tgt_meta.columns, true, Some((src_alias, src_cols)),
+        sess, out, &tgt_meta.columns, Some((src_alias, src_cols)),
     )).transpose()?;
 
     let target_scope: Vec<ScopeColumn> = tgt_meta

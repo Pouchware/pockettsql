@@ -1219,3 +1219,23 @@ fn transition_expressions_share_typed_output_and_rollback() {
     let out = s.execute_batch("SELECT qty FROM Stock UNION ALL SELECT delta FROM Deltas").unwrap();
     assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(r) if r.rows==[vec![I(16)]])), "{out:?}");
 }
+
+#[test]
+fn output_rejects_non_scalar_work_before_mutation() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE Totals(v INT); INSERT Totals VALUES(2)").unwrap();
+    for (sql, number) in [
+        ("UPDATE Totals SET v=3 OUTPUT COALESCE(SUM(inserted.v),0)",158),
+        ("DELETE Totals OUTPUT MAX(deleted.v)",158),
+        ("INSERT Totals OUTPUT COUNT(*) VALUES(4)",158),
+        ("UPDATE Totals SET v=4 OUTPUT ROW_NUMBER() OVER(ORDER BY inserted.v)",4108),
+        ("MERGE Totals AS t USING (VALUES(1)) AS s(k) ON t.v=s.k WHEN MATCHED THEN DELETE OUTPUT AVG(deleted.v);",158),
+        ("UPDATE Totals SET v=5 OUTPUT (SELECT MAX(v) FROM Totals)",1046),
+    ] {
+        let err = s.execute_batch(sql).expect_err(sql);
+        assert_eq!(err.number,number,"{sql}: {err:?}");
+    }
+    let out = s.execute_batch("SELECT v FROM Totals").unwrap();
+    assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(r) if r.rows==[vec![SqlValue::Int(2)]])), "{out:?}");
+}

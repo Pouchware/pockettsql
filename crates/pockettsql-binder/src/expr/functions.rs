@@ -14,6 +14,18 @@ pub(super) fn lower_function_call(
 ) -> Result<BoundExpr, SqlError> {
     let fn_upper = name.table_name().to_ascii_uppercase();
 
+    if ctx.in_output {
+        if over.is_some() {
+            return Err(SqlError::new(4108, 15, 1, "Windowed functions can only appear in the SELECT or ORDER BY clauses."));
+        }
+        if matches!(fn_upper.as_str(), "SUM" | "AVG" | "MIN" | "MAX" | "COUNT" | "COUNT_BIG"
+            | "STRING_AGG" | "CHECKSUM_AGG" | "GROUPING" | "GROUPING_ID" | "STDEV" | "STDEVP"
+            | "VAR" | "VARP" | "APPROX_COUNT_DISTINCT" | "APPROX_PERCENTILE_CONT" | "APPROX_PERCENTILE_DISC"
+            | "JSON_ARRAYAGG" | "JSON_OBJECTAGG") {
+            return Err(SqlError::new(158, 15, 1, "An aggregate may not appear in the OUTPUT clause."));
+        }
+    }
+
     if fn_upper == "ISJSON" && !args.is_empty() {
         let e0 = match &args[0] {
             FunctionArg::Expr(e) => lower_expr(e, ctx, scope)?,

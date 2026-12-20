@@ -933,7 +933,7 @@ pub(super) fn format_resultset_as_json(
         format!("[{}]", row_strs.join(","))
     };
     Ok(if let Some(root_key) = &fj.root {
-        let rk = serde_json::to_string(root_key).unwrap_or_else(|_| "\"root\"".to_string());
+        let rk = pockettsql_catalog::functions::for_json::quoted(root_key);
         format!("{{{rk}:{body_str}}}")
     } else {
         body_str

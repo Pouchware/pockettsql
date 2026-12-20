@@ -187,4 +187,47 @@ public sealed partial class TypedOracleTests
             """);
         await CaptureRows(true);
     }
+
+    private static async Task AlterLegality(SqlConnection conn, List<string> events)
+    {
+        await Execute(conn, """
+            CREATE TABLE dbo.TypeGate(id INT PRIMARY KEY, n INT NULL, rv ROWVERSION);
+            CREATE TABLE dbo.GuidGate(id INT PRIMARY KEY, v NVARCHAR(40) NULL);
+            """);
+        foreach (var insert in new[] { "", "INSERT dbo.TypeGate(id,n) VALUES(1,NULL)", "INSERT dbo.TypeGate(id,n) VALUES(2,9)" })
+        {
+            if (insert.Length>0) await Execute(conn,insert);
+            foreach (var spec in new[] { "n UNIQUEIDENTIFIER NULL", "n DATE NULL", "n ROWVERSION", "rv VARBINARY(8)" })
+            {
+                var error = await Assert.ThrowsAsync<SqlException>(() =>
+                    Execute(conn,$"ALTER TABLE dbo.TypeGate ALTER COLUMN {spec}"));
+                events.Add(JsonSerializer.Serialize(new { spec, errors = error.Errors.Cast<SqlError>()
+                    .Select(e => new { e.Number, e.Class, e.State }) }));
+            }
+        }
+        await using (var check = new SqlCommand("SELECT n,rv FROM dbo.TypeGate ORDER BY id",conn))
+        await using (var reader = await check.ExecuteReaderAsync())
+        {
+            Assert.True(await reader.ReadAsync());
+            Assert.True(reader.IsDBNull(0));
+            var previous = (byte[])reader.GetValue(1);
+            Assert.True(await reader.ReadAsync());
+            Assert.Equal(9,reader.GetInt32(0));
+            Assert.False(previous.SequenceEqual((byte[])reader.GetValue(1)));
+            Assert.False(await reader.ReadAsync());
+        }
+        var guid = new Guid("00112233-4455-6677-8899-aabbccddeeff");
+        await Execute(conn,$"INSERT dbo.GuidGate VALUES(1,'{guid:D}'),(2,'bad'),(3,NULL)");
+        const string convert = "ALTER TABLE dbo.GuidGate ALTER COLUMN v UNIQUEIDENTIFIER NULL";
+        var invalid = await Assert.ThrowsAsync<SqlException>(() => Execute(conn,convert));
+        Assert.Equal(8169,invalid.Number);
+        await Execute(conn,"DELETE FROM dbo.GuidGate WHERE id=2");
+        await Execute(conn,convert);
+        await using var query = new SqlCommand("SELECT v FROM dbo.GuidGate WHERE id=1",conn);
+        Assert.Equal(guid,await query.ExecuteScalarAsync());
+        await Execute(conn,"ALTER TABLE dbo.GuidGate ALTER COLUMN v VARCHAR(36) NULL");
+        var actual = await query.ExecuteScalarAsync();
+        events.Add(JsonSerializer.Serialize(new { guid,actual }));
+        Assert.Equal(guid.ToString("D").ToUpperInvariant(),actual);
+    }
 }

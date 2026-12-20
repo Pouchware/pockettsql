@@ -2631,3 +2631,30 @@ fn alter_rewrites_comparison_keys_even_for_the_same_affinity() {
     assert!(results.next().is_none());
     assert_eq!(labels.rows, [vec![SqlValue::String("10".into())], vec![SqlValue::String("2".into())]]);
 }
+
+#[test]
+fn physical_nullability_and_decimal_keys_follow_schema_changes() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut session = engine.open_session("master", "sa").unwrap();
+    session.execute_batch(
+        "CREATE TABLE dbo.reprice (id INT PRIMARY KEY, v INT NULL, price DECIMAL(12,3));
+         INSERT INTO dbo.reprice VALUES (1,2,1.245),(2,10,1.246);
+         ALTER TABLE dbo.reprice ALTER COLUMN v INT NOT NULL;"
+    ).unwrap();
+    for sql in [
+        "INSERT dbo.reprice VALUES (3,NULL,0)",
+        "UPDATE dbo.reprice SET v=NULL WHERE id=1",
+    ] {
+        assert_eq!(session.execute_batch(sql).unwrap_err().number, 515);
+    }
+    session.execute_batch(
+        "ALTER TABLE dbo.reprice ALTER COLUMN v INT NULL;
+         INSERT INTO dbo.reprice VALUES (3,NULL,0);
+         ALTER TABLE dbo.reprice ALTER COLUMN price DECIMAL(12,2);"
+    ).unwrap();
+    let output = session.execute_batch(
+        "SELECT COUNT(*) FROM dbo.reprice WHERE price=1.25 GROUP BY price"
+    ).unwrap();
+    let ExecOutput::ResultSet(rs) = &output[0] else { panic!("missing groups") };
+    assert_eq!(rs.rows, [vec![SqlValue::Int(2)]]);
+}

@@ -99,4 +99,44 @@ public sealed partial class TypedOracleTests
             }
         }
     }
+
+    private static async Task AlterConstraints(SqlConnection conn, List<string> events)
+    {
+        await Execute(conn, """
+            CREATE TABLE dbo.Reprice (id INT PRIMARY KEY, v INT NULL, price DECIMAL(12,3));
+            INSERT dbo.Reprice VALUES (1,2,1.245),(2,10,1.246);
+            ALTER TABLE dbo.Reprice ALTER COLUMN v INT NOT NULL;
+            """);
+        foreach (var sql in new[] {
+            "INSERT dbo.Reprice VALUES (3,NULL,0)",
+            "UPDATE dbo.Reprice SET v=NULL WHERE id=1"
+        })
+        {
+            var error = await Assert.ThrowsAsync<SqlException>(() => Execute(conn,sql));
+            Assert.Equal(515,error.Number);
+            events.Add(JsonSerializer.Serialize(error.Errors.Cast<SqlError>()
+                .Select(e => new { e.Number, e.Class, e.State })));
+            await using var check = new SqlCommand("SELECT v FROM dbo.Reprice ORDER BY id",conn);
+            await using var reader = await check.ExecuteReaderAsync();
+            Assert.False(Assert.Single(reader.GetColumnSchema()).AllowDBNull);
+            Assert.True(await reader.ReadAsync());
+            Assert.Equal(2,reader.GetInt32(0));
+            Assert.True(await reader.ReadAsync());
+            Assert.Equal(10,reader.GetInt32(0));
+            Assert.False(await reader.ReadAsync());
+        }
+        await Execute(conn, """
+            ALTER TABLE dbo.Reprice ALTER COLUMN v INT NULL;
+            INSERT dbo.Reprice VALUES (3,NULL,0);
+            ALTER TABLE dbo.Reprice ALTER COLUMN price DECIMAL(12,2);
+            """);
+        await using var cmd = new SqlCommand(
+            "SELECT price, COUNT(*) FROM dbo.Reprice WHERE price=1.25 GROUP BY price",conn);
+        await using var groups = await cmd.ExecuteReaderAsync();
+        Assert.True(await groups.ReadAsync());
+        Assert.Equal(1.25m,groups.GetDecimal(0));
+        Assert.Equal(2,groups.GetInt32(1));
+        events.Add(JsonSerializer.Serialize(new { price = Cell(groups,0), count = Cell(groups,1) }));
+        Assert.False(await groups.ReadAsync());
+    }
 }

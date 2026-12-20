@@ -97,6 +97,11 @@ pub fn sqlite_value_to_sql_value(
             }
             _ => Ok(SqlValue::SmallInt(0)),
         },
+        SqlType::Int if matches!(val, ValueRef::Integer(i) if i32::try_from(i).is_err())
+            || matches!(val, ValueRef::Real(f) if !(i32::MIN as f64..=i32::MAX as f64).contains(&f.trunc())) =>
+        {
+            Err(SqlError::arithmetic_overflow("Arithmetic overflow error converting expression to data type int."))
+        }
         SqlType::Int | SqlType::Null => match val {
             ValueRef::Integer(i) => Ok(SqlValue::Int(i as i32)),
             ValueRef::Real(f) => Ok(SqlValue::Int(f as i32)),

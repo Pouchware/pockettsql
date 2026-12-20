@@ -296,6 +296,48 @@ pub fn execute_create_table(conn: &Connection, stmt: &CreateTableStmt) -> Result
 
     let object_id = conn.last_insert_rowid();
 
+    // SQLite allows repeated NULLs in UNIQUE keys. Keep its ordinary index for
+    // lookups and foreign keys, and enforce only the missing NULL cases here.
+    let unique_keys = stmt.columns.iter()
+        .filter(|c| c.is_unique && !c.is_primary_key)
+        .map(|c| std::slice::from_ref(&c.name))
+        .chain(stmt.constraints.iter().filter_map(|constraint| match constraint {
+            TableConstraint::Unique { columns, .. } => Some(columns.as_slice()),
+            _ => None,
+        }));
+    for (ordinal, columns) in unique_keys.enumerate() {
+        let mut terms = Vec::new();
+        let mut predicate = Vec::new();
+        for column in columns {
+            let i = stmt.columns.iter().position(|c| c.name.eq_ignore_ascii_case(column))
+                .ok_or_else(|| SqlError::internal("Unknown UNIQUE key column"))?;
+            let id = sqlite_ident(column);
+            if resolved_col_nullables[i] == Some(false) || table_pk_cols.iter().any(|pk| pk.eq_ignore_ascii_case(column)) {
+                terms.push(id);
+                continue;
+            }
+            // The discriminator keeps NULL distinct from a real zero or empty string.
+            predicate.push(format!("{id} IS NULL"));
+            terms.push(format!("({id} IS NULL)"));
+            let collation = if resolved_col_types[i].is_string() {
+                let name = stmt.columns[i].collation.as_deref()
+                    .and_then(canonical_collation_name).unwrap_or("SQL_Latin1_General_CP1_CI_AS");
+                format!(" COLLATE {}", sqlite_ident(name))
+            } else {
+                String::new()
+            };
+            terms.push(format!("IFNULL({id}, 0){collation}"));
+        }
+        if !predicate.is_empty() {
+            let (schema, table) = phys.split_once('.').unwrap_or(("main", &phys));
+            let index = sqlite_ident(&format!("__uq_null_{object_id}_{ordinal}"));
+            conn.execute_batch(&format!(
+                "CREATE UNIQUE INDEX {}.{index} ON {} ({}) WHERE {}",
+                sqlite_ident(schema), sqlite_ident(table), terms.join(", "), predicate.join(" OR ")
+            )).map_err(|e| SqlError::internal(format!("UNIQUE key creation failed: {e}")))?;
+        }
+    }
+
     for (idx, col) in stmt.columns.iter().enumerate() {
         let col_ty = &resolved_col_types[idx];
         let is_pk = table_pk_cols

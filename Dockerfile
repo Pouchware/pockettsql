@@ -2,9 +2,12 @@ FROM rust:1.94-bookworm AS builder
 WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
-RUN cargo build --release --bin pockettsql-server --bin pockettsql-migrate
+RUN cargo build --locked --release --bin pockettsql-server --bin pockettsql-migrate
 
 FROM debian:bookworm-slim
+LABEL org.opencontainers.image.source="https://github.com/Pouchware/pockettsql" \
+      org.opencontainers.image.url="https://pockettsql.com/docs/docker/" \
+      org.opencontainers.image.licenses="MIT OR Apache-2.0"
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \

@@ -218,3 +218,55 @@ table types, sequences and synonyms abort extraction. Failure to create a
 unique index or foreign key aborts loading even without strict module mode.
 Still verify metadata visibility with restricted source credentials and
 disabled or untrusted constraints against SQL Server.
+
+### DDL integrity and enforcement
+
+Physical table and index changes share a statement savepoint with their catalog
+mutations. Rebuilding a table reads the hidden flag from table_xinfo, copies
+primary keys, uses a fresh staging name and restores explicit indexes and
+triggers. A failed multi-column DROP must retain earlier columns and the
+caller's transaction. A referenced table cannot be dropped even when the
+referencing table is empty or its foreign key specifies ON DELETE CASCADE.
+
+Foreign key components use persisted column IDs and primary key order.
+CREATE and ALTER share the reference clause generator. ALTER adds a physical
+constraint so later writes, including parent deletes, enforce it. Newly
+created temp tables and table variables also install nullable unique key
+guards. ALTER INDEX rebuilds those guards in the same savepoint as the
+ordinary index. Local tests cover duplicate NULLs, failed rebuild, composite
+primary keys, non-contiguous column IDs, a comma in a key name, check
+enforcement after WITH NOCHECK ADD, and cascading deletes.
+
+Known gaps and next checks
+
+- Table rebuild takes table-sized work. Referenced or attached tables currently
+  reject rebuild. Check identity high-water persistence, rowid-dependent
+  structures, generated columns, schema changes during concurrent reads and
+  changes to tables with existing untrusted constraints.
+- Adding a primary key via ALTER, dropping primary or default constraints and
+  adding an inline key with a new column currently return an explicit error.
+  Recheck legacy unnamed inline constraint removal and disabled unique indexes.
+- Disabling enforcement uses connection-level settings. Reject multi-step
+  writes and trigger execution when suspension is needed. Reject foreign key
+  suspension in an active transaction and ambiguous parent mutations. Audit
+  fast paths, selective constraint toggles, untrusted rows and error states.
+- Existing databases may contain wrong foreign key column IDs from older
+  ALTER operations. Audit before migration. Check unique target eligibility,
+  composite ordering and key_index_id against live SQL Server. Multi-table
+  DROP still needs statement-wide rollback across individual drops.
+
+### Journal transition
+
+A transient lock in the encrypted backup test reproduced in one of three
+isolated runs. Before changing file storage, checkpoint and require SQLite
+to confirm DELETE mode. Retry busy or locked transitions within one deadline
+and leave journal removal to SQLite. The backup and restore test passed five
+consecutive isolated runs afterwards. A separate test holds a reader across
+a write, verifies timeout, releases the reader, reopens the database and
+checks both committed rows. The particular racing connection was not
+identified. Concurrent opens during conversion, crash-safe file replacement
+and recovery across filegroups still require verification.
+
+At ef81ec8, locked workspace tests ran serially with 239 passed, zero failed,
+zero ignored. Workspace Clippy passed with all targets and warnings denied.
+The SQL Server comparison harness ran locally without reference credentials.

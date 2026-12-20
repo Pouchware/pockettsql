@@ -487,7 +487,7 @@ func runSustainedMode(ctx context.Context, db *sql.DB, label, host string, port,
 	if shardSize < 1 {
 		shardSize = 1
 	}
-	runRepeated("64-conn 80/20 Mixed OLTP (1M rows)", 64, func(workerID int, rng *rand.Rand) error {
+	runRepeated(fmt.Sprintf("64-conn 80/20 Mixed OLTP (%d rows)", totalRows), 64, func(workerID int, rng *rand.Rand) error {
 		if rng.IntN(5) == 0 {
 			id := workerID*shardSize + rng.IntN(shardSize) + 1
 			_, err := db.ExecContext(ctx, "UPDATE dbo.bench_accounts SET balance = @p1 WHERE id = @p2", rng.IntN(100000), id)
@@ -500,7 +500,7 @@ func runSustainedMode(ctx context.Context, db *sql.DB, label, host string, port,
 	})
 
 	// 2. 64-conn Uniform Point SELECT across 1M rows
-	runRepeated("64-conn Point SELECT (1M rows)", 64, func(_ int, rng *rand.Rand) error {
+	runRepeated(fmt.Sprintf("64-conn Point SELECT (%d rows)", totalRows), 64, func(_ int, rng *rand.Rand) error {
 		id := rng.IntN(totalRows) + 1
 		var gotID, bal, st int
 		var payload string
@@ -525,7 +525,7 @@ func runSustainedMode(ctx context.Context, db *sql.DB, label, host string, port,
 	})
 
 	// 4. 64-conn Concurrent UPDATE across 1M rows (disjoint per worker)
-	runRepeated("64-conn Concurrent UPDATE (1M rows)", 64, func(workerID int, rng *rand.Rand) error {
+	runRepeated(fmt.Sprintf("64-conn Concurrent UPDATE (%d rows)", totalRows), 64, func(workerID int, rng *rand.Rand) error {
 		id := workerID*shardSize + rng.IntN(shardSize) + 1
 		_, err := db.ExecContext(ctx, "UPDATE dbo.bench_accounts SET balance = @p1 WHERE id = @p2", rng.IntN(100000), id)
 		return err
@@ -537,24 +537,24 @@ func runSustainedMode(ctx context.Context, db *sql.DB, label, host string, port,
 		t0 := time.Now()
 		rows, err := db.QueryContext(ctx, "SELECT status, COUNT(*) AS cnt, SUM(CAST(balance AS BIGINT)) AS total FROM dbo.bench_accounts GROUP BY status")
 		if err != nil {
-			log.Fatalf("1M GROUP BY failed: %v", err)
+			log.Fatalf("GROUP BY failed: %v", err)
 		}
 		for rows.Next() {
 			var st int
 			var cnt, tot int64
 			if err := rows.Scan(&st, &cnt, &tot); err != nil {
-				log.Fatalf("1M GROUP BY scan: %v", err)
+				log.Fatalf("GROUP BY scan: %v", err)
 			}
 		}
 		if err := rows.Err(); err != nil {
-			log.Fatalf("1M GROUP BY rows err: %v", err)
+			log.Fatalf("GROUP BY rows err: %v", err)
 		}
 		_ = rows.Close()
 		aggDurs[i] = time.Since(t0)
 	}
 	sort.Slice(aggDurs, func(i, j int) bool { return aggDurs[i] < aggDurs[j] })
-	fmt.Printf("1M-row Full-Table GROUP BY (5 runs): median=%s (min=%s, max=%s)\n",
-		fmtDur(aggDurs[2]), fmtDur(aggDurs[0]), fmtDur(aggDurs[4]))
+	fmt.Printf("%d-row Full-Table GROUP BY (5 runs): median=%s (min=%s, max=%s)\n",
+		totalRows, fmtDur(aggDurs[2]), fmtDur(aggDurs[0]), fmtDur(aggDurs[4]))
 
 	_, _ = db.ExecContext(ctx, "DROP TABLE dbo.bench_accounts")
 }

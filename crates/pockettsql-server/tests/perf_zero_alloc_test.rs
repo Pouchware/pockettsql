@@ -1294,3 +1294,46 @@ async fn bounded_rpc_dml_does_not_copy_fitting_values() {
             && r.rows.iter().all(|row| row == &expected)
     )));
 }
+
+#[tokio::test]
+async fn bounded_rpc_rebinds_and_encodes_exact_tds_rows_without_allocating() {
+    let _serial_guard = PERF_TEST_MUTEX.lock().await;
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut session = engine.open_session("master", "sa").unwrap();
+    let inputs = [
+        ("😀".repeat(50), "x".repeat(100), vec![0x81; 100]),
+        ("İ\0 ".to_owned(), "a\0b ".to_owned(), vec![0, 255]),
+        (String::new(), String::new(), Vec::new()),
+    ];
+    let expected = inputs.each_ref().map(|(n, v, b)| {
+        let mut row = vec![0xD1];
+        let wide = encode_utf16le_vec(n);
+        for bytes in [wide.as_slice(), v.as_bytes(), b.as_slice()] {
+            row.extend_from_slice(&u16::try_from(bytes.len()).unwrap().to_le_bytes());
+            row.extend_from_slice(bytes);
+        }
+        row
+    });
+    let mut buf = Vec::with_capacity(4096);
+    let mut query = |i: usize| {
+        let (n, v, b) = &inputs[i];
+        let args = [
+            ("@n", FastRpcVal::Str(n)),
+            ("@v", FastRpcVal::Str(v)),
+            ("@b", FastRpcVal::Bin(b)),
+        ];
+        buf.clear();
+        let mut sink = TestTdsSink { buf: &mut buf, client_ce: false, max_body: 4088, rows: 0, aborted: false };
+        let result = session.execute_compiled_select_streaming(
+            "SELECT @n, @v, @b", "@n NVARCHAR(100), @v VARCHAR(100), @b VARBINARY(100)",
+            &args, false, &mut sink,
+        ).unwrap();
+        assert_eq!(result, Some(1));
+        assert!(!sink.aborted);
+        assert!(buf.ends_with(&expected[i]));
+    };
+    for i in 0..16 { query(i % inputs.len()); }
+    let guard = AllocMeasureGuard::start();
+    for i in 0..1000 { query(i % inputs.len()); }
+    assert_eq!(guard.finish(), (0, 0));
+}

@@ -1,0 +1,49 @@
+# Releasing PocketTSQL
+
+Run the **Release** workflow manually to rehearse the build. Manual runs never
+publish, even from tags. Download the release artifact and check SHA256SUMS.
+Test the formula on Apple Silicon and validate the singleton manifest with
+`winget validate --manifest Pouchware.PocketTSQL.yaml` on Windows.
+
+## One-time setup
+
+Protect release tags and restrict workflow edits to trusted maintainers.
+Use repository Actions variables and secrets. Never commit credentials.
+
+| Setting | Kind | Purpose |
+| --- | --- | --- |
+| DOCKERHUB_USERNAME | Variable | Account with push access to pouchware/pockettsql |
+| DOCKERHUB_TOKEN | Secret | Docker Hub write token |
+| NUGET_USER | Variable | NuGet username that configured the Pouchware trusted publisher |
+| HOMEBREW_TAP_TOKEN | Secret | Fine-grained contents write access only to Pouchware/homebrew-tap |
+| CRATES_BOOTSTRAP | Variable | Set to true for the first publication |
+| CRATES_BOOTSTRAP_TOKEN | Secret | Short-lived crates.io token permitted to publish new crates |
+| RELEASE_ENABLED | Variable | Set to true only after rehearsal and registry setup |
+
+Initialize Pouchware/homebrew-tap with a default branch that permits the tap
+token to update Formula/pockettsql.rb. Configure NuGet Trusted Publishing
+for Pouchware/pockettsql and release.yml with Pouchware as the package owner.
+Check Docker Hub repository access and GHCR package permissions. Confirm the
+crates.io account email and availability of every workspace package name.
+
+## Stable release
+
+Match the workspace version, internal dependency requirements and Cargo.lock.
+Review the exact commit before pushing its vX.Y.Z tag. Tag publication creates
+the GitHub release first. Docker Hub and GHCR receive versioned tags only.
+NuGet, crates.io, containers and the Homebrew tap update independently.
+WinGet submission remains manual. Place the generated YAML under
+`manifests/p/Pouchware/PocketTSQL/X.Y.Z/` in microsoft/winget-pkgs.
+
+After initial publication configure crates.io Trusted Publishing on each
+crate for Pouchware/pockettsql and release.yml. Add github:pouchware:maintainers
+as a team owner for each crate and verify membership. Revoke and remove the
+bootstrap token and remove CRATES_BOOTSTRAP before the next release.
+
+## Recovery
+
+The release is not atomic. Check the successful destinations and published
+versions before retrying failed jobs. Never move a released tag or replace
+published archives. For a partially published workspace check each crate
+and publish only the missing versions in dependency order from the same commit.
+Configuration checks detect missing values, not invalid credentials or policies.

@@ -81,6 +81,11 @@ jobs:
       - name: Smoke test native server
         shell: bash
         run: test "$(target/release/pockettsql-server --version)" = "pockettsql-server ${{ needs.check.outputs.version }}"
+      - name: Smoke test native Linux image
+        if: runner.os == 'Linux'
+        run: |
+          docker build -t pockettsql:check .
+          bash distribution/smoke-image.sh pockettsql:check "${{ needs.check.outputs.version }}"
       - name: Package Unix archive
         if: ${{ !matrix.is_windows }}
         shell: bash

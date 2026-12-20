@@ -1,0 +1,17 @@
+name: Feature request
+description: Describe a use case PocketTSQL cannot handle yet.
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: Tell us where you get stuck and how you work around it today.
+    validations:
+      required: true
+  - type: textarea
+    id: example
+    attributes:
+      label: What would success look like?
+      description: A short query or client example helps. Use synthetic data only.
+    validations:
+      required: true

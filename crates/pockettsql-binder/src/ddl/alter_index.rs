@@ -311,7 +311,9 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt) -> Result<(), Sql
                         return Err(SqlError::cannot_insert_null(&col.name, table));
                     }
                 }
-                if ColumnRewrite::required(&existing.sql_type, &eff_ty) {
+                if ColumnRewrite::required(&existing.sql_type, &eff_ty)
+                    || eff_nullable.is_some_and(|nullable| nullable != existing.nullable)
+                {
                     ensure_column_independent(conn, meta.object_id, &existing.name)?;
                     let edit = ColumnRewrite {
                         name: &existing.name, source: &existing.sql_type, target: &eff_ty,
@@ -1155,6 +1157,7 @@ impl ColumnRewrite<'_> {
         (target.is_integer() && !source.is_integer())
             || (source != target && *target == SqlType::Bit)
             || (source.is_integer() && target.is_string())
+            || (source != target && source.is_decimal() && target.is_decimal())
     }
 
     fn convert(&self, raw: rusqlite::types::ValueRef<'_>) -> Result<SqlValue, SqlError> {
@@ -1188,7 +1191,7 @@ impl ColumnRewrite<'_> {
         while let Some(row) = rows.next().map_err(storage_error)? {
             for i in 0..columns.len() {
                 let raw = row.get_ref(i).map_err(storage_error)?;
-                if i == pos {
+                if i == pos && self.source != self.target {
                     let value = self.convert(raw)?;
                     write.raw_bind_parameter(i + 1, crate::lower::sql_value_to_sqlite_param(&value)).map_err(storage_error)?;
                 } else {
@@ -1245,7 +1248,11 @@ fn rebuild_sqlite_table(
         if !matches!(words.collect::<Vec<_>>().as_slice(), [] | ["NOT", "NULL"]) {
             return Err(SqlError::internal("Cannot safely rewrite a constrained column."));
         }
-        let declaration = if edit.target.is_string() && let Some(collation) = edit.collation {
+        let declaration = if edit.source == edit.target {
+            // Only nullability changed. Keep the actual collation and affinity.
+            let old = clause.trim_start()[name.len()..].trim();
+            old.strip_suffix(" NOT NULL").unwrap_or(old).to_owned()
+        } else if edit.target.is_string() && let Some(collation) = edit.collation {
             format!("TEXT COLLATE {collation}")
         } else {
             sql_type_to_sqlite_affinity(edit.target).to_owned()

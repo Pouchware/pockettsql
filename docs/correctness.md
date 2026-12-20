@@ -559,3 +559,12 @@ across sessions, old databases containing duplicate zero tokens, very
 wide transition projections, and stamped SELECT INTO. The SqlClient
 oracle compares eight-byte tokens within each database, including
 unchanged rows and no-op updates. Live 2022 and 2025 runs remain pending.
+
+Local SQLCMD reproduced @@DBTS 2 → 1 → 2 after an UPDATE, full rollback
+and another UPDATE on the same row. A client that retains an aborted
+token may later match another write. TypedOracleTests now compares
+token reuse as an event for both transaction and savepoint rollback.
+Do not infer server parity from a successful local state restoration.
+The counter currently participates in SQLite rollback. Any replacement
+must coordinate concurrent sessions and durable restart, including
+transactional DDL. A process-local increment alone cannot establish that.

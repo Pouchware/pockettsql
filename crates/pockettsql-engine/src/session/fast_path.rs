@@ -38,6 +38,23 @@ impl Session {
         client_ce: bool,
         sink: &mut S,
     ) -> Result<Option<u64>, SqlError> {
+        let result = self.compiled_select_inner(sql, pdef, rpc_args, client_ce, sink);
+        // A failed read cannot lend a stale snapshot to a retry. The inner
+        // statement guard has reset the statement before the snapshot ends.
+        if result.is_err() {
+            self.release_read_snapshot();
+        }
+        result
+    }
+
+    fn compiled_select_inner<S: CompiledRowSink>(
+        &mut self,
+        sql: &str,
+        pdef: &str,
+        rpc_args: &[(&str, FastRpcVal<'_>)],
+        client_ce: bool,
+        sink: &mut S,
+    ) -> Result<Option<u64>, SqlError> {
         let pdef_trimmed = pdef.trim();
         if self.fmtonly
             || self.noexec
@@ -2427,9 +2444,7 @@ fn extract_simple_col_name(expr: &Expr) -> Option<&str> {
             expr,
             sql_type,
             is_try: false,
-        } if sql_type.is_integer() || matches!(sql_type, SqlType::Bit) => {
-            extract_simple_col_name(expr)
-        }
+        } if *sql_type == SqlType::BigInt => extract_simple_col_name(expr),
         _ => None,
     }
 }
@@ -2613,7 +2628,14 @@ fn build_parallel_group_by_plan(
             }
         }
     }
-    if agg_count == 0 {
+    // Worker merge uses exact integer equality and needs every grouping key.
+    // Text collation, decimal representation and hidden keys require the regular plan.
+    if agg_count == 0
+        || ops.len() != bound_columns.len()
+        || bound_columns.iter().any(|c| !c.sql_type.is_integer())
+        || q.group_by.iter().any(|key| !q.projection.iter().any(|item|
+            matches!(item, SelectItem::Expr { expr, .. } if expr == key)))
+    {
         return None;
     }
 
@@ -2696,13 +2718,13 @@ impl RawIntAcc {
     }
 
     #[inline]
-    fn merge(&mut self, op: crate::engine::ParallelAggOp, other: Self) {
+    fn merge(&mut self, op: crate::engine::ParallelAggOp, other: Self) -> Option<()> {
         if !other.has_val {
-            return;
+            return Some(());
         }
         match op {
             crate::engine::ParallelAggOp::Count | crate::engine::ParallelAggOp::Sum => {
-                self.val = self.val.wrapping_add(other.val);
+                self.val = self.val.checked_add(other.val)?;
                 self.has_val = true;
             }
             crate::engine::ParallelAggOp::Min => {
@@ -2719,6 +2741,7 @@ impl RawIntAcc {
             }
             crate::engine::ParallelAggOp::GroupKey => {}
         }
+        Some(())
     }
 }
 
@@ -2829,7 +2852,11 @@ unsafe extern "C" fn pql_raw_agg_step(
                     let val = *argv.add(ci);
                     let ty = ffi::sqlite3_value_type(val);
                     if ty == ffi::SQLITE_INTEGER {
-                        acc.val = acc.val.wrapping_add(ffi::sqlite3_value_int64(val));
+                        let Some(sum) = acc.val.checked_add(ffi::sqlite3_value_int64(val)) else {
+                            st.aborted = true;
+                            return;
+                        };
+                        acc.val = sum;
                         acc.has_val = true;
                     } else if ty != ffi::SQLITE_NULL {
                         st.aborted = true;
@@ -3058,9 +3085,7 @@ fn try_exec_parallel_raw_int_scan<S: CompiledRowSink>(
     if !ok {
         return None;
     }
-    Some(emit_raw_int_groups(
-        plan, par, raw, all_groups, client_ce, sink,
-    ))
+    emit_raw_int_groups(plan, par, raw, all_groups, client_ce, sink)
 }
 
 fn emit_raw_int_groups<S: CompiledRowSink>(
@@ -3070,7 +3095,7 @@ fn emit_raw_int_groups<S: CompiledRowSink>(
     all_groups: Vec<(Option<i64>, [RawIntAcc; 8])>,
     client_ce: bool,
     sink: &mut S,
-) -> u64 {
+) -> Option<u64> {
     use crate::engine::ParallelAggOp;
     let out_specs = &*raw.out_specs;
     let n_out = out_specs.len();
@@ -3082,7 +3107,7 @@ fn emit_raw_int_groups<S: CompiledRowSink>(
             if let Some(ref mut map) = merged_big {
                 if let Some(existing) = map.get_mut(&k) {
                     for i in 0..n_out {
-                        existing[i].merge(out_specs[i].0, accs[i]);
+                        existing[i].merge(out_specs[i].0, accs[i])?;
                     }
                 } else {
                     map.insert(k, accs);
@@ -3090,7 +3115,7 @@ fn emit_raw_int_groups<S: CompiledRowSink>(
             } else if let Some(pos) = merged.iter().position(|(ek, _)| *ek == k) {
                 let existing = &mut merged[pos].1;
                 for i in 0..n_out {
-                    existing[i].merge(out_specs[i].0, accs[i]);
+                    existing[i].merge(out_specs[i].0, accs[i])?;
                 }
             } else if merged.len() < 64 {
                 merged.push((k, accs));
@@ -3112,12 +3137,25 @@ fn emit_raw_int_groups<S: CompiledRowSink>(
         let mut acc = empty_raw_accs(out_specs);
         for (_, w_accs) in all_groups {
             for i in 0..n_out {
-                acc[i].merge(out_specs[i].0, w_accs[i]);
+                acc[i].merge(out_specs[i].0, w_accs[i])?;
             }
         }
         vec![(None, acc)]
     };
 
+    // A partial plan may fall back only before writing metadata or rows.
+    for (key, accs) in &final_rows {
+        for (i, (op, _)) in out_specs.iter().enumerate() {
+            let value = if *op == ParallelAggOp::GroupKey {
+                *key
+            } else {
+                accs[i].has_val.then_some(accs[i].val)
+            };
+            if value.is_some_and(|v| !plan.columns[i].sql_type.accepts_integer_storage(v)) {
+                return None;
+            }
+        }
+    }
     let wire_cache = if client_ce {
         &plan.colmeta_ce_wire
     } else {
@@ -3147,7 +3185,7 @@ fn emit_raw_int_groups<S: CompiledRowSink>(
         }
         emitted += 1;
     }
-    emitted
+    Some(emitted)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -3175,7 +3213,7 @@ fn merge_sqlite_agg(
     op: crate::engine::ParallelAggOp,
     acc: &mut rusqlite::types::Value,
     val: rusqlite::types::Value,
-) {
+) -> Option<()> {
     use crate::engine::ParallelAggOp;
     use rusqlite::types::Value;
     match op {
@@ -3183,7 +3221,7 @@ fn merge_sqlite_agg(
         ParallelAggOp::Count | ParallelAggOp::Sum => match (&*acc, val) {
             (_, Value::Null) => {}
             (Value::Null, v) => *acc = v,
-            (Value::Integer(a), Value::Integer(b)) => *acc = Value::Integer(a.wrapping_add(b)),
+            (Value::Integer(a), Value::Integer(b)) => *acc = Value::Integer(a.checked_add(b)?),
             (Value::Real(a), Value::Real(b)) => *acc = Value::Real(a + b),
             (Value::Integer(a), Value::Real(b)) => *acc = Value::Real(*a as f64 + b),
             (Value::Real(a), Value::Integer(b)) => *acc = Value::Real(a + b as f64),
@@ -3208,6 +3246,7 @@ fn merge_sqlite_agg(
             _ => {}
         },
     }
+    Some(())
 }
 
 impl Session {
@@ -3243,8 +3282,11 @@ impl Session {
         let Ok((Some(min_id), Some(max_id))) = bounds else {
             return Ok(None);
         };
-        let span = max_id.saturating_sub(min_id);
-        if span < 50_000 {
+        let Some(span) = max_id.checked_sub(min_id) else {
+            return Ok(None);
+        };
+        // Reserve space for the final work-stealing increments on all workers.
+        if span < 50_000 || max_id > i64::MAX - (workers as i64 + 1) * 32_768 {
             return Ok(None);
         }
 
@@ -3259,8 +3301,7 @@ impl Session {
                 raw,
                 workers,
             ) {
-                let emitted = emit_raw_int_groups(plan, par, raw, all_groups, client_ce, sink);
-                return Ok(Some(emitted));
+                return Ok(emit_raw_int_groups(plan, par, raw, all_groups, client_ce, sink));
             }
         }
 
@@ -3372,7 +3413,7 @@ impl Session {
                 if let Some(&idx) = map.get(&key) {
                     let acc = &mut rows_out[idx];
                     for (i, op) in par.ops.iter().enumerate() {
-                        merge_sqlite_agg(*op, &mut acc[i], row[i].clone());
+                        if merge_sqlite_agg(*op, &mut acc[i], row[i].clone()).is_none() { return Ok(None); }
                     }
                 } else {
                     map.insert(key, rows_out.len());
@@ -3385,7 +3426,7 @@ impl Session {
             for row in merged_partials {
                 if let Some(ref mut a) = acc {
                     for (i, op) in par.ops.iter().enumerate() {
-                        merge_sqlite_agg(*op, &mut a[i], row[i].clone());
+                        if merge_sqlite_agg(*op, &mut a[i], row[i].clone()).is_none() { return Ok(None); }
                     }
                 } else {
                     acc = Some(row);
@@ -3394,6 +3435,15 @@ impl Session {
             acc.into_iter().collect()
         };
 
+        if final_rows.iter().any(|row| row.iter().zip(plan.columns.iter()).any(|(cell, col)| {
+            match cell {
+                Value::Null => false,
+                Value::Integer(n) => !col.sql_type.accepts_integer_storage(*n),
+                _ => true,
+            }
+        })) {
+            return Ok(None);
+        }
         let wire_cache = if client_ce {
             &plan.colmeta_ce_wire
         } else {
@@ -3423,6 +3473,31 @@ impl Session {
 #[cfg(test)]
 mod parallel_gb_tests {
     use super::*;
+
+    #[test]
+    fn unsafe_partials_require_serial_execution() {
+        let eng = crate::Engine::new(pockettsql_catalog::Instance::in_memory().unwrap());
+        let mut sess = eng.open_session("master", "sa").unwrap();
+        sess.execute_batch("CREATE TABLE Parts(id INT PRIMARY KEY, k INT, label NVARCHAR(5), d DECIMAL(10,2))").unwrap();
+        for sql in [
+            "SELECT COUNT(*) FROM Parts GROUP BY k",
+            "SELECT k, COUNT(*) FROM Parts GROUP BY k, id",
+            "SELECT label, COUNT(*) FROM Parts GROUP BY label",
+            "SELECT MIN(label), MAX(label) FROM Parts",
+            "SELECT SUM(d) FROM Parts",
+        ] {
+            let entry = sess.parse_cached(sql).unwrap();
+            let Stmt::Select(sel) = &entry.batches[0].statements[0] else { panic!() };
+            let bound = bind_select(sel, &sess.conn, &sess).unwrap();
+            assert!(build_parallel_group_by_plan(sel, &bound.sql, &bound.columns, true).is_none(), "{sql}");
+        }
+        use crate::engine::ParallelAggOp::Sum;
+        use rusqlite::types::Value;
+        let mut acc = RawIntAcc { val: i64::MAX, has_val: true };
+        assert!(acc.merge(Sum, RawIntAcc { val: 1, has_val: true }).is_none());
+        let mut partial = Value::Integer(i64::MIN);
+        assert!(merge_sqlite_agg(Sum, &mut partial, Value::Integer(-1)).is_none());
+    }
 
     #[test]
     fn parallel_group_by_plan_builds_for_status_count_sum() {
@@ -3573,6 +3648,16 @@ mod parallel_gb_tests {
             sink2.rows[0],
             vec![Some(60_000), Some(exp_tot_sum), Some(3), Some(60_000 * 3)]
         );
+
+        // The same sum without BIGINT promotion exceeds INT. No wrapped row
+        // may escape the optimized sink, including when a fallback is needed.
+        let mut overflow = CollectSink { rows: Vec::new() };
+        let err = sess.execute_compiled_select_streaming(
+            "SELECT SUM(balance) FROM dbo.par_test", "", &[], false, &mut overflow,
+        ).unwrap_err();
+        assert_eq!(err.number, 8115);
+        assert!(overflow.rows.is_empty());
+        assert!(!sess.read_snap_active);
 
         // Verify direct B-tree leaf scanner itself succeeds on Unix (Windows uses VDBE fallback).
         #[cfg(unix)]

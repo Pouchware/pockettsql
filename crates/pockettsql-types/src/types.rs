@@ -38,6 +38,23 @@ pub enum SqlType {
 }
 
 impl SqlType {
+    /// Infer transport capacity before lowering a value. A bounded type is
+    /// valid only when the entire value fits, including surrogate pairs.
+    pub fn inferred_text(s: &str, unicode: bool) -> Self {
+        if unicode {
+            let units = s.encode_utf16().take(4001).count().max(1);
+            Self::NVarChar((units <= 4000).then_some(units as u16))
+        } else {
+            let bytes = s.chars().take(8001).count().max(1);
+            Self::VarChar((bytes <= 8000).then_some(bytes as u16))
+        }
+    }
+
+    pub fn inferred_binary(len: usize) -> Self {
+        Self::VarBinary(u16::try_from(len.max(1)).ok().filter(|n| *n <= 8000))
+    }
+
+
     /// Prefix usable without transcoding, padding or splitting a scalar.
     /// For VARCHAR, UTF-8 byte length is a conservative fit check. Defer
     /// uncertain code-page conversions to the regular assignment path.

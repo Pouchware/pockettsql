@@ -52,9 +52,9 @@ impl SqlValue {
                 scale: d.scale,
             },
             SqlValue::String(s) => {
-                SqlType::NVarChar(Some(s.chars().count().clamp(1, 4000) as u16))
+                SqlType::inferred_text(s, true)
             }
-            SqlValue::Binary(b) => SqlType::VarBinary(Some(b.len().clamp(1, 8000) as u16)),
+            SqlValue::Binary(b) => SqlType::inferred_binary(b.len()),
             SqlValue::Guid(_) => SqlType::UniqueIdentifier,
             SqlValue::Date(_) => SqlType::Date,
             SqlValue::DateTime2(_) => SqlType::DateTime2(7),

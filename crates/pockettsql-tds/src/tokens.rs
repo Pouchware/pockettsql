@@ -417,13 +417,13 @@ fn write_type_info_with_collation(buf: &mut Vec<u8>, ty: &SqlType, collation: [u
             buf.extend_from_slice(&collation);
         }
         SqlType::NChar(n) => {
-            buf.push(0xE7);
+            buf.push(0xEF);
             let bytes_len = ((*n as u32) * 2).clamp(2, 8000) as u16;
             buf.extend_from_slice(&bytes_len.to_le_bytes());
             buf.extend_from_slice(&collation);
         }
         SqlType::Binary(n) => {
-            buf.push(0xA5); // BIGVARBINTYPE
+            buf.push(0xAD); // BIGBINARYTYPE
             buf.extend_from_slice(&(*n).clamp(1, 8000).to_le_bytes());
         }
         SqlType::VarBinary(opt) => {

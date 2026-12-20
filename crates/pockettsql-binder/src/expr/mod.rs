@@ -207,12 +207,7 @@ pub fn lower_expr(
             }
         }
         Expr::String { value, is_unicode } => {
-            let len = value.chars().count().clamp(1, 4000) as u16;
-            let ty = if *is_unicode {
-                SqlType::NVarChar(Some(len))
-            } else {
-                SqlType::VarChar(Some(len))
-            };
+            let ty = SqlType::inferred_text(value, *is_unicode);
             let idx = ctx.push_param(SqlValue::String(value.clone()));
             Ok(BoundExpr {
                 sql: format!("?{idx}"),
@@ -221,11 +216,11 @@ pub fn lower_expr(
             })
         }
         Expr::Binary(b) => {
-            let len = b.len().clamp(1, 8000) as u16;
+            let ty = SqlType::inferred_binary(b.len());
             let idx = ctx.push_param(SqlValue::Binary(b.clone()));
             Ok(BoundExpr {
                 sql: format!("?{idx}"),
-                sql_type: SqlType::VarBinary(Some(len)),
+                sql_type: ty,
                 nullable: false,
             })
         }

@@ -915,3 +915,21 @@ runs of three iterations. Setup and MIN/MAX/COUNT validation were untimed.
 No release baseline yet. SqlClient captures failed conversion details,
 typed metadata, transaction rollback and rereads in a second session.
 Live versioned comparisons are pending, including error chains and states.
+
+### Rejected rows and materialized comparison keys
+
+The direct TDS sink used to mark a failed cell as aborted, but the engine
+only checked that flag on the next row. A NULL in the final non-null INT
+column could leave partial ROW bytes followed by DONE. Check sink status
+before publishing success, including parallel aggregate paths. A size
+limit still permits buffered execution. Propagate encoder errors to the
+caller so it can discard the pending response without replaying the query.
+
+A NOT NULL catalog update alone allowed an invalid insert and exposed
+that last-row failure. Apply nullability physically. In a local sqlcmd
+reproduction, INSERT now yields 515 and SELECT on the same connection
+reads the two original rows. Changing scale from 3 to 2 on 1.245 and
+1.246 now yields one group and two matches for 1.25. Verify decimal
+rounding modes, index dependency diagnostics and mixed schema transactions
+against live versions. SqlClient seeds 5249, 7133 and 8903 compare direct
+writes and ALTER for BIT predicates, grouping and text ordering.

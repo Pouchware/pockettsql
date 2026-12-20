@@ -1939,3 +1939,48 @@ fn case_projection_accounts_for_missing_nullable_and_wider_arms() {
         }
     }
 }
+
+#[test]
+fn projection_scope_preserves_direct_identity_and_computed_wildcards() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    let out = s.execute_batch("CREATE TABLE ScopeKeys(k INT IDENTITY, v INT NOT NULL);
+        INSERT ScopeKeys(v) VALUES(5);
+        SELECT a.*, b.k AS copy_k, b.k+1 AS calculated FROM ScopeKeys a JOIN ScopeKeys b ON a.k=b.k;
+        CREATE TABLE ScopeCalc(k INT, doubled AS k+k);
+        INSERT ScopeCalc(k) VALUES(3);
+        SELECT a.* FROM ScopeCalc a JOIN ScopeCalc b ON a.k=b.k").unwrap();
+    let sets: Vec<_> = out.iter().filter_map(|o| match o {
+        ExecOutput::ResultSet(rs) => Some(rs), _ => None,
+    }).collect();
+    assert_eq!(sets[0].columns.iter().map(|c| c.is_identity).collect::<Vec<_>>(), [true,false,true,false]);
+    assert_eq!(sets[1].rows, [vec![SqlValue::Int(3), SqlValue::Int(6)]]);
+}
+
+#[test]
+fn derived_projection_scope_never_exposes_hidden_columns_or_loses_filters() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE ScopeData(k INT NOT NULL, hidden INT);
+        INSERT ScopeData VALUES(1,10),(2,20)").unwrap();
+    for sql in [
+        "SELECT d.hidden FROM (SELECT k FROM ScopeData) d",
+        "SELECT d.k FROM (SELECT k AS x FROM ScopeData) d",
+        "SELECT d.k FROM (SELECT k,missing FROM ScopeData) d",
+    ] {
+        assert_eq!(s.execute_batch(sql).expect_err(sql).number, 207, "{sql}");
+    }
+    for sql in [
+        "SELECT d.* FROM (SELECT k AS x FROM ScopeData WHERE hidden=20) d",
+        "SELECT d.x FROM (SELECT a.k AS x FROM (SELECT k FROM ScopeData WHERE k=2) a) d",
+        "SELECT d.x FROM (SELECT k AS x FROM ScopeData WHERE hidden=20) d",
+    ] {
+        let out = s.execute_batch(sql).unwrap();
+        let rs = out.iter().find_map(|o| match o {
+            ExecOutput::ResultSet(r) => Some(r), _ => None,
+        }).unwrap();
+        assert_eq!(rs.columns.len(), 1, "{sql}");
+        assert_eq!(rs.columns[0].name, "x");
+        assert_eq!(rs.rows, [vec![SqlValue::Int(2)]], "{sql}");
+    }
+}

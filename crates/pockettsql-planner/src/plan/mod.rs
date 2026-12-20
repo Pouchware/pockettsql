@@ -164,6 +164,15 @@ pub struct RelScanSpec {
 }
 
 impl RelScanSpec {
+    // A nonempty projection is the complete namespace of a derived table.
+    fn visible_column<'a>(&'a self, name: &'a str) -> Option<&'a str> {
+        if self.col_alias_map.is_empty() {
+            Some(name)
+        } else {
+            self.col_alias_map.get(name).map(String::as_str)
+        }
+    }
+
     pub fn row_schema(&self) -> Vec<RowColMeta> {
         self.needed_cols
             .iter()

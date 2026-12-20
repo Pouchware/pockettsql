@@ -348,3 +348,36 @@ pub fn initialize_msdb_agent_tables(conn: &Connection) -> Result<(), SqlError> {
     Ok(())
 }
 
+
+#[cfg(test)]
+mod key_upgrade_tests {
+    use super::*;
+    use crate::functions::{SessionRuntimeInfo, register_sqlite_extensions};
+    use parking_lot::RwLock;
+    use std::sync::Arc;
+
+    #[test]
+    fn legacy_binding_upgrade_never_guesses_between_candidates() {
+        let db = Connection::open_in_memory().unwrap();
+        let runtime = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
+        register_sqlite_extensions(&db, runtime).unwrap();
+        db.execute_batch(&include_str!("tables.sql").replace("    key_index_id INTEGER,", "")).unwrap();
+        db.execute_batch(
+            "INSERT INTO __sys_indexes(object_id,index_id,name,is_unique,columns_json)
+             VALUES (1,2,'one',1,'a'),(1,3,'two',1,'b'),(1,4,'three',1,'b');
+             INSERT INTO __sys_index_columns(object_id,index_id,index_column_id,column_id,key_ordinal)
+             VALUES (1,2,1,9,1),(1,3,1,11,1),(1,4,1,11,1);
+             INSERT INTO __sys_fks(object_id,name,parent_object_id,referenced_object_id,parent_columns,referenced_columns)
+             VALUES (10,'known',2,1,'x','a'),(11,'ambiguous',2,1,'y','b'),(12,'missing',2,1,'z','c');
+             INSERT INTO __sys_fk_columns VALUES (10,1,2,1,1,9),(11,1,2,2,1,11),(12,1,2,3,1,13);"
+        ).unwrap();
+        for _ in 0..2 {
+            create_catalog_tables(&db).unwrap();
+            let mut stmt = db.prepare("SELECT key_index_id FROM __sys_fks ORDER BY object_id").unwrap();
+            let ids = stmt.query_map([], |r| r.get::<_, Option<i64>>(0)).unwrap()
+                .collect::<Result<Vec<_>, _>>().unwrap();
+            assert_eq!(ids, [Some(2), None, None]);
+            assert!(require_unreferenced_key(&db, 1, "three").is_err());
+        }
+    }
+}

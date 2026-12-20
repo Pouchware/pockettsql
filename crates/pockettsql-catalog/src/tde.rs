@@ -167,12 +167,7 @@ pub fn drop_database_encryption_key(
     Ok(())
 }
 
-pub fn set_database_encryption(
-    db_conn: &Connection,
-    master_conn: Option<&Connection>,
-    db_name: &str,
-    enabled: bool,
-) -> Result<(), SqlError> {
+pub fn require_database_encryption_key(db_conn: &Connection, db_name: &str) -> Result<(), SqlError> {
     let exists_local: Option<i64> = db_conn
         .query_row(
             "SELECT database_id FROM __sys_tde_keys WHERE database_name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS",
@@ -189,6 +184,16 @@ pub fn set_database_encryption(
             format!("Cannot change database encryption state because no database encryption key is set for '{db_name}'."),
         ));
     }
+    Ok(())
+}
+
+pub fn set_database_encryption(
+    db_conn: &Connection,
+    master_conn: Option<&Connection>,
+    db_name: &str,
+    enabled: bool,
+) -> Result<(), SqlError> {
+    require_database_encryption_key(db_conn, db_name)?;
     let state = if enabled { 3i32 } else { 1i32 };
     for target in std::iter::once(db_conn).chain(master_conn) {
         target

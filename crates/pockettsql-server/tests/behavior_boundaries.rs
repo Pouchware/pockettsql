@@ -322,3 +322,40 @@ fn computed_decimal_keys_are_numeric() {
         }
     }
 }
+
+#[test]
+fn failed_storage_change_keeps_session_on_original_database() {
+    let dir =
+        std::env::temp_dir().join(format!("pockettsql_storage_failure_{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let result = {
+        let engine = Engine::new(Instance::open_dir(&dir).unwrap());
+        let mut s = engine.open_session("master", "sa").unwrap();
+        s.execute_batch(
+            "CREATE MASTER KEY ENCRYPTION BY PASSWORD = 'TestOnly42!';
+            CREATE CERTIFICATE LocalCert WITH SUBJECT = 'test';
+            CREATE DATABASE TargetDb",
+        )
+        .unwrap();
+        s.execute_batch("USE TargetDb; CREATE TABLE Marker(k INT); INSERT Marker VALUES(17);
+            CREATE DATABASE ENCRYPTION KEY WITH ALGORITHM = AES_256 ENCRYPTION BY SERVER CERTIFICATE LocalCert").unwrap();
+        let err = s
+            .execute_batch("ALTER DATABASE TargetDb SET ENCRYPTION ON")
+            .unwrap_err();
+        assert_eq!(err.number, 33111);
+        for db in ["TargetDb", "master"] {
+            let state = engine.open_session(db, "sa").unwrap()
+                .execute_batch("SELECT encryption_state FROM sys.dm_database_encryption_keys WHERE database_name=N'TargetDb'").unwrap();
+            assert!(
+                state.iter().any(|o| matches!(o, ExecOutput::ResultSet(r)
+                if r.rows == vec![vec![SqlValue::Int(1)]])),
+                "{db}: {state:?}"
+            );
+        }
+        s.execute_batch("SELECT k FROM Marker")
+    };
+    std::fs::remove_dir_all(dir).unwrap();
+    let out = result.unwrap();
+    assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(r)
+        if r.rows == vec![vec![SqlValue::Int(17)]])));
+}

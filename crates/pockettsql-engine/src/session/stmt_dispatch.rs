@@ -1407,64 +1407,46 @@ impl Session {
                     }
                 }
                 if let Some(enc_on) = encryption {
+                    if self.trancount != 0 {
+                        return Err(SqlError::new(226, 16, 6,
+                            "ALTER DATABASE statement not allowed within multi-statement transaction."));
+                    }
                     let is_curr = target_db.eq_ignore_ascii_case(&self.current_db());
-                    let master_conn = if target_db.eq_ignore_ascii_case("master") {
+                    let login = self.runtime.read().login_name.clone();
+                    let helper = |name: &str| {
+                        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(name, &login)));
+                        self.instance.open_database_connection(name, rt).map(|(_, c)| c)
+                    };
+                    let master = if target_db.eq_ignore_ascii_case("master") {
                         None
                     } else {
-                        let helper_rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(
-                            "master",
-                            &self.runtime.read().login_name,
-                        )));
-                        self.instance
-                            .open_database_connection("master", helper_rt)
-                            .ok()
-                            .map(|(_, c)| c)
+                        Some(helper("master")?)
                     };
                     if is_curr {
-                        pockettsql_catalog::tde::set_database_encryption(
-                            &self.conn,
-                            master_conn.as_ref(),
-                            &target_db,
-                            *enc_on,
-                        )?;
-                        drop(master_conn);
-                        // Detach current handle from target_db before live page-level encryption transform.
-                        let helper_rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(
-                            "master",
-                            &self.runtime.read().login_name,
-                        )));
-                        let (_, tmp_master) = self
-                            .instance
-                            .open_database_connection("master", helper_rt)?;
-                        self.fast_stmts.clear();
-                        self.conn.replace(tmp_master);
-                        self.instance
-                            .set_live_database_encryption(&target_db, *enc_on)?;
-                        let (_, reopened) = self
-                            .instance
-                            .open_database_connection(&target_db, Arc::clone(&self.runtime))?;
-                        self.fast_stmts.clear();
-                        self.conn.replace(reopened);
-                        self.attach_scalar_udf_hook();
-                    } else {
-                        {
-                            let helper_rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(
-                                target_db.as_str(),
-                                &self.runtime.read().login_name,
-                            )));
-                            let (_, target_conn) = self
-                                .instance
-                                .open_database_connection(&target_db, helper_rt)?;
-                            pockettsql_catalog::tde::set_database_encryption(
-                                &target_conn,
-                                master_conn.as_ref(),
-                                &target_db,
-                                *enc_on,
-                            )?;
+                        pockettsql_catalog::tde::require_database_encryption_key(&self.conn, &target_db)?;
+                        if self.instance.is_directory_mode() {
+                            // No user statement may run against master if the switch or reopen fails.
+                            let detached = rusqlite::Connection::open_in_memory()
+                                .map_err(|e| self.map_sqlite_err(e))?;
+                            detached.execute_batch("PRAGMA query_only=ON")
+                                .map_err(|e| self.map_sqlite_err(e))?;
+                            self.release_read_snapshot();
+                            self.fast_stmts.clear();
+                            self.conn.replace(detached);
+                            let change = self.instance.set_live_database_encryption(&target_db, *enc_on);
+                            let (_, reopened) = self.instance.open_database_connection(
+                                &target_db, Arc::clone(&self.runtime))?;
+                            self.conn.replace(reopened);
+                            self.attach_scalar_udf_hook();
+                            change?;
                         }
-                        drop(master_conn);
-                        self.instance
-                            .set_live_database_encryption(&target_db, *enc_on)?;
+                        pockettsql_catalog::tde::set_database_encryption(
+                            &self.conn, master.as_ref(), &target_db, *enc_on)?;
+                    } else {
+                        pockettsql_catalog::tde::require_database_encryption_key(&helper(&target_db)?, &target_db)?;
+                        self.instance.set_live_database_encryption(&target_db, *enc_on)?;
+                        pockettsql_catalog::tde::set_database_encryption(
+                            &helper(&target_db)?, master.as_ref(), &target_db, *enc_on)?;
                     }
                 }
                 outputs.push(ExecOutput::RowCount {

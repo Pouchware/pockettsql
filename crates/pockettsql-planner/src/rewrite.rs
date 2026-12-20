@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use pockettsql_parser::{BinaryOp, Expr, JoinType, QuerySpec, SelectItem, SelectStmt, SetExpr, TableFactor};
 
@@ -188,53 +188,17 @@ fn derived_is_pushdown_safe(sub: &SelectStmt) -> bool {
     {
         return false;
     }
-    for item in &q.projection {
-        if let SelectItem::Expr { expr, .. } = item
-            && contains_window_or_agg(expr)
-        {
-            return false;
+    // Only substitute direct references. Substituting an arbitrary
+    // expression may duplicate volatile evaluation or cross a window.
+    // A star over a join cannot be rebound as an unqualified identifier.
+    q.projection.iter().all(|item| match item {
+        SelectItem::Expr { expr, .. } => matches!(
+            expr, Expr::Ident(_) | Expr::QuotedIdent(_) | Expr::CompoundIdent(_)
+        ),
+        SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {
+            q.from.len() == 1 && q.from[0].joins.is_empty() && q.projection.len() == 1
         }
-    }
-    true
-}
-
-fn contains_window_or_agg(expr: &Expr) -> bool {
-    match expr {
-        Expr::FunctionCall { name, over, args, .. } => {
-            if over.is_some() {
-                return true;
-            }
-            let up = name.table_name().to_ascii_uppercase();
-            if matches!(
-                up.as_str(),
-                "COUNT" | "COUNT_BIG" | "SUM" | "AVG" | "MIN" | "MAX" | "STRING_AGG"
-            ) {
-                return true;
-            }
-            args.iter().any(|a| match a {
-                pockettsql_parser::FunctionArg::Expr(e) => contains_window_or_agg(e),
-                pockettsql_parser::FunctionArg::Star => false,
-            })
-        }
-        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::Convert { expr, .. } => {
-            contains_window_or_agg(expr)
-        }
-        Expr::BinaryOp { left, right, .. } => {
-            contains_window_or_agg(left) || contains_window_or_agg(right)
-        }
-        Expr::Case {
-            operand,
-            when_clauses,
-            else_clause,
-        } => {
-            operand.as_deref().is_some_and(contains_window_or_agg)
-                || when_clauses
-                    .iter()
-                    .any(|(w, t)| contains_window_or_agg(w) || contains_window_or_agg(t))
-                || else_clause.as_deref().is_some_and(contains_window_or_agg)
-        }
-        _ => false,
-    }
+    })
 }
 
 /// Builds output-column mapping `lower_col_name -> inner_expr` for a pushdown-safe derived query.
@@ -286,10 +250,15 @@ fn rewrite_expr_for_derived(
         | Expr::Var(_)
         | Expr::SysVar(_) => Some(expr.clone()),
         Expr::Ident(col) | Expr::QuotedIdent(col) => {
+            // Without bound provenance an unqualified reference may be
+            // ambiguous across relations. Leave it for normal binding.
+            if !allow_unqualified {
+                return None;
+            }
             let low = col.to_ascii_lowercase();
             if let Some(mapped) = out_map.get(&low) {
                 Some(mapped.clone())
-            } else if has_wildcard && allow_unqualified {
+            } else if has_wildcard {
                 Some(expr.clone())
             } else {
                 None
@@ -532,11 +501,7 @@ fn rewrite_query_spec(q: &mut QuerySpec, changed: &mut bool) {
         }
     }
 
-    // Also include single-table unqualified column ambiguity guard:
-    // If multiple tables have identical column names and expr is unqualified, we set allow_unqualified = false above.
     let mut remaining = Vec::new();
-    let _unique_aliases: HashSet<&str> = push_targets.iter().map(|t| t.2.as_str()).collect();
-
     for conj in conjuncts {
         let mut pushed = false;
         for (fi, ji_opt, alias_low) in &push_targets {

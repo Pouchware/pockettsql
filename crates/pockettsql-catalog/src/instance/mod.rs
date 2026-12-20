@@ -863,10 +863,7 @@ impl Instance {
                 .execute_batch("PRAGMA journal_mode = WAL;")
                 .map_err(|e| SqlError::internal(e.to_string()))?;
         }
-        master
-            .execute_batch("BEGIN IMMEDIATE;")
-            .map_err(|e| SqlError::internal(e.to_string()))?;
-        let master_init_res: Result<(), SqlError> = (|| {
+        crate::schema::catalog_transaction(&master, |master| {
         master
             .execute_batch(
                 r#"
@@ -1008,18 +1005,7 @@ impl Instance {
         }
 
         Ok(())
-        })();
-        match master_init_res {
-            Ok(()) => {
-                master
-                    .execute_batch("COMMIT;")
-                    .map_err(|e| SqlError::internal(e.to_string()))?;
-            }
-            Err(e) => {
-                let _ = master.execute_batch("ROLLBACK;");
-                return Err(e);
-            }
-        }
+        })?;
         // Ensure master's own catalog tables exist (runs its own transaction).
         initialize_db_catalog(&master)?;
         let dbs = self.list_databases_from(&master)?;

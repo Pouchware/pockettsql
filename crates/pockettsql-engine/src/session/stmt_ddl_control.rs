@@ -1523,7 +1523,7 @@ impl Session {
             && let Some(SqlType::Decimal { precision, scale }) = expected
         {
             let orig_str = match raw {
-                rusqlite::types::ValueRef::Text(t) => Some(std::str::from_utf8(t).unwrap_or("").trim().to_string()),
+                rusqlite::types::ValueRef::Text(t) => Some(pockettsql_binder::lower::storage_text(t, target_ty)?.trim().to_string()),
                 rusqlite::types::ValueRef::Real(f) => Some(format!("{f}")),
                 rusqlite::types::ValueRef::Integer(i) => Some(i.to_string()),
                 _ => None,

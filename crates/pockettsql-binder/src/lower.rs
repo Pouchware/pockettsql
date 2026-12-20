@@ -70,8 +70,7 @@ pub fn decode_numeric(val: rusqlite::types::ValueRef<'_>, ty: &SqlType) -> Resul
         ValueRef::Integer(i) => SqlValue::BigInt(i),
         ValueRef::Real(f) => SqlValue::Float(f),
         ValueRef::Text(bytes) => {
-            let s = std::str::from_utf8(bytes)
-                .map_err(|_| SqlError::conversion_failed("invalid UTF-8", ty.sql_server_name()))?;
+            let s = storage_text(bytes, ty)?;
             if ty.is_decimal() {
                 let d = match ty {
                     SqlType::Decimal { .. } => SqlDecimal::parse(s)?,
@@ -84,6 +83,13 @@ pub fn decode_numeric(val: rusqlite::types::ValueRef<'_>, ty: &SqlType) -> Resul
         ValueRef::Blob(_) => return Err(SqlError::conversion_failed("binary storage", ty.sql_server_name())),
     };
     value.coerce_numeric(ty)
+}
+
+/// SQLite TEXT can contain arbitrary bytes. Only binary consumers may bypass validation.
+#[inline]
+pub fn storage_text<'a>(bytes: &'a [u8], ty: &SqlType) -> Result<&'a str, SqlError> {
+    std::str::from_utf8(bytes)
+        .map_err(|_| SqlError::conversion_failed("invalid UTF-8", ty.sql_server_name()))
 }
 
 pub fn sqlite_value_to_sql_value(
@@ -105,7 +111,7 @@ pub fn sqlite_value_to_sql_value(
                 Ok(SqlValue::Guid(arr))
             }
             ValueRef::Text(t) => {
-                let s = std::str::from_utf8(t).unwrap_or("");
+                let s = storage_text(t, expected)?;
                 Ok(SqlValue::Guid(parse_guid_str(s)?))
             }
             _ => Err(SqlError::conversion_failed("value", "uniqueidentifier")),
@@ -118,7 +124,7 @@ pub fn sqlite_value_to_sql_value(
         },
         SqlType::Date => {
             let s = match val {
-                ValueRef::Text(t) => std::str::from_utf8(t).unwrap_or("").to_string(),
+                ValueRef::Text(t) => storage_text(t, expected)?.to_string(),
                 _ => return Err(SqlError::conversion_failed("value", "date")),
             };
             if s.trim().is_empty() {
@@ -132,7 +138,7 @@ pub fn sqlite_value_to_sql_value(
         }
         SqlType::DateTime | SqlType::SmallDateTime | SqlType::DateTime2(_) => {
             let s = match val {
-                ValueRef::Text(t) => std::str::from_utf8(t).unwrap_or("").to_string(),
+                ValueRef::Text(t) => storage_text(t, expected)?.to_string(),
                 _ => return Err(SqlError::conversion_failed("value", "datetime2")),
             };
             if s.trim().is_empty() {
@@ -149,7 +155,7 @@ pub fn sqlite_value_to_sql_value(
         }
         SqlType::DateTimeOffset(_) => {
             let s = match val {
-                ValueRef::Text(t) => std::str::from_utf8(t).unwrap_or("").to_string(),
+                ValueRef::Text(t) => storage_text(t, expected)?.to_string(),
                 _ => return Err(SqlError::conversion_failed("value", "datetimeoffset")),
             };
             if s.trim().is_empty() {
@@ -167,23 +173,29 @@ pub fn sqlite_value_to_sql_value(
         }
         SqlType::SqlVariant => match val {
             ValueRef::Text(t) => {
-                let s = String::from_utf8_lossy(t);
-                if let Some((bt, v)) = SqlValue::decode_variant_json(&s) {
+                let s = storage_text(t, expected)?;
+                if let Some((bt, v)) = SqlValue::decode_variant_json(s) {
                     Ok(SqlValue::Variant {
                         base_type: Box::new(bt),
                         value: Box::new(v),
                     })
                 } else {
                     Ok(SqlValue::Variant {
-                        base_type: Box::new(SqlType::NVarChar(Some(s.chars().count().clamp(1, 4000) as u16))),
-                        value: Box::new(SqlValue::String(s.into_owned())),
+                        base_type: Box::new(SqlType::NVarChar(Some(s.encode_utf16().count().clamp(1, 4000) as u16))),
+                        value: Box::new(SqlValue::String(s.to_owned())),
                     })
                 }
             }
-            ValueRef::Integer(i) => Ok(SqlValue::Variant {
-                base_type: Box::new(SqlType::Int),
-                value: Box::new(SqlValue::Int(i as i32)),
-            }),
+            ValueRef::Integer(i) => {
+                let (ty, value) = match i32::try_from(i) {
+                    Ok(n) => (SqlType::Int, SqlValue::Int(n)),
+                    Err(_) => (SqlType::BigInt, SqlValue::BigInt(i)),
+                };
+                Ok(SqlValue::Variant {
+                    base_type: Box::new(ty),
+                    value: Box::new(value),
+                })
+            }
             ValueRef::Real(f) => Ok(SqlValue::Variant {
                 base_type: Box::new(SqlType::Float),
                 value: Box::new(SqlValue::Float(f)),
@@ -208,7 +220,7 @@ pub fn sqlite_value_to_sql_value(
         | SqlType::UserDefined(_) => {
             match val {
                 ValueRef::Text(t) => Ok(SqlValue::String(
-                    String::from_utf8_lossy(t).into_owned(),
+                    storage_text(t, expected)?.to_owned(),
                 )),
                 ValueRef::Integer(i) => Ok(SqlValue::String(i.to_string())),
                 ValueRef::Real(f) => Ok(SqlValue::String(f.to_string())),

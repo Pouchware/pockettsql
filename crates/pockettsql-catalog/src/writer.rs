@@ -533,7 +533,9 @@ impl WriterStmtCache {
             rusqlite::ffi::sqlite3_prepare_v3(
                 conn.handle(),
                 sql.as_ptr().cast::<std::ffi::c_char>(),
-                i32::try_from(sql.len()).unwrap_or(i32::MAX),
+                i32::try_from(sql.len()).map_err(|_| rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_TOOBIG), None,
+                ))?,
                 rusqlite::ffi::SQLITE_PREPARE_PERSISTENT,
                 &mut raw_stmt,
                 std::ptr::null_mut(),
@@ -591,6 +593,12 @@ fn exec_raw_write_stmt(
 ) -> WriteResult {
     use rusqlite::ffi;
     let raw_stmt = cache.get_or_prepare(conn, sql)?;
+    // Reset retains numeric bindings. Validate arity before touching a
+    // cached statement so no request can inherit another request's values.
+    let expected = unsafe { ffi::sqlite3_bind_parameter_count(raw_stmt) } as usize;
+    if params.len() != expected {
+        return Err(rusqlite::Error::InvalidParameterCount(params.len(), expected));
+    }
     let mut needs_clear = false;
     for (idx, val) in params.iter().enumerate() {
         let bind_idx = (idx + 1) as std::ffi::c_int;
@@ -601,38 +609,44 @@ fn exec_raw_write_stmt(
             SqliteValue::Text(s) => {
                 needs_clear = true;
                 unsafe {
-                    ffi::sqlite3_bind_text(
+                    ffi::sqlite3_bind_text64(
                         raw_stmt,
                         bind_idx,
                         s.as_ptr().cast::<std::ffi::c_char>(),
-                        i32::try_from(s.len()).unwrap_or(i32::MAX),
+                        s.len() as u64,
                         ffi::SQLITE_STATIC(),
+                        ffi::SQLITE_UTF8 as u8,
                     )
                 }
             }
             SqliteValue::Blob(b) => {
                 needs_clear = true;
                 unsafe {
-                    ffi::sqlite3_bind_blob(
+                    ffi::sqlite3_bind_blob64(
                         raw_stmt,
                         bind_idx,
                         b.as_ptr().cast::<std::ffi::c_void>(),
-                        i32::try_from(b.len()).unwrap_or(i32::MAX),
+                        b.len() as u64,
                         ffi::SQLITE_STATIC(),
                     )
                 }
             }
         };
         if rc != ffi::SQLITE_OK {
+            let error = writer_raw_err(conn, rc);
             unsafe {
                 ffi::sqlite3_reset(raw_stmt);
                 ffi::sqlite3_clear_bindings(raw_stmt);
             }
-            return Err(writer_raw_err(conn, rc));
+            return Err(error);
         }
     }
-    let step_rc = unsafe { ffi::sqlite3_step(raw_stmt) };
-    let res = if step_rc == ffi::SQLITE_DONE || step_rc == ffi::SQLITE_ROW {
+    // A RETURNING row precedes final status, including commit errors.
+    let mut step_rc = unsafe { ffi::sqlite3_step(raw_stmt) };
+    while step_rc == ffi::SQLITE_ROW {
+        step_rc = unsafe { ffi::sqlite3_step(raw_stmt) };
+    }
+    let res = if step_rc == ffi::SQLITE_DONE {
         let affected = unsafe { ffi::sqlite3_changes64(conn.handle()) }.max(0) as usize;
         let lid = conn.last_insert_rowid();
         Ok((affected, lid))

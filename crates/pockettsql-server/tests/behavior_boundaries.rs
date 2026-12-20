@@ -1824,3 +1824,47 @@ fn allocation_watermarks_are_retained_per_catalog() {
         assert_ne!(rows[2][0][1], rows[5][0][1]);
     }
 }
+
+#[test]
+fn identity_schema_rules_apply_before_create_and_alter() {
+    use SqlValue::Int as I;
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    for name in ["InvalidId", "#InvalidId"] {
+        for (definition, code) in [
+            ("a INT IDENTITY,b BIGINT IDENTITY", 2744),
+            ("a INT IDENTITY NULL", 8147),
+            ("a BIT IDENTITY", 2749),
+            ("a DECIMAL(5,2) IDENTITY", 2749),
+        ] {
+            let sql = format!("CREATE TABLE {name}({definition})");
+            assert_eq!(s.execute_batch(&sql).expect_err(&sql).number,code,"{sql}");
+        }
+    }
+    s.execute_batch("CREATE TABLE Populated(rowid INT, v INT);
+        INSERT Populated VALUES(9,1),(9,2),(9,3);
+        DELETE Populated WHERE v=2").unwrap();
+    assert_eq!(s.execute_batch("ALTER TABLE Populated ADD k TINYINT IDENTITY(255,1)").unwrap_err().number,8115);
+    let out = s.execute_batch("ALTER TABLE Populated ADD k INT IDENTITY(30,-3);
+        INSERT Populated(v) OUTPUT inserted.k VALUES(4);
+        SELECT k FROM Populated ORDER BY k;
+        SELECT k AS a,k AS b INTO PlainIds FROM Populated").unwrap();
+    let sets: Vec<_> = out.into_iter().filter_map(|o| match o {
+        ExecOutput::ResultSet(r)=>Some(r),_=>None,
+    }).collect();
+    assert_eq!(sets[0].rows,[vec![I(24)]]);
+    assert_eq!(sets[1].rows,[vec![I(24)],vec![I(27)],vec![I(30)]]);
+    for (sql,code) in [
+        ("INSERT PlainIds VALUES(NULL,NULL)",515),
+        ("ALTER TABLE Populated ADD another INT IDENTITY",2744),
+        ("ALTER TABLE Populated ALTER COLUMN k INT NULL",8147),
+        ("ALTER TABLE Populated ALTER COLUMN k NVARCHAR(20)",2749),
+        ("UPDATE Populated SET k=0",8102),
+    ] {
+        assert_eq!(s.execute_batch(sql).expect_err(sql).number,code,"{sql}");
+    }
+    let out=s.execute_batch("ALTER TABLE Populated DROP COLUMN k;
+        ALTER TABLE Populated ADD n BIGINT IDENTITY(5,4);
+        INSERT Populated(v) OUTPUT inserted.n VALUES(9)").unwrap();
+    assert!(out.iter().any(|o|matches!(o,ExecOutput::ResultSet(r) if r.rows == [vec![SqlValue::BigInt(17)]])));
+}

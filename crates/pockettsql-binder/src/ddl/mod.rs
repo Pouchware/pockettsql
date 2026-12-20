@@ -133,6 +133,7 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt) -> Result<(), S
         return Err(SqlError::object_already_exists(table_name));
     }
 
+    validate_rowversion_count(stmt.columns.iter().map(|col| &col.sql_type))?;
     // Reject duplicate column names in CREATE TABLE (Msg 2705)
     let mut seen_cols: std::collections::HashSet<String> = std::collections::HashSet::new();
     for col in &stmt.columns {
@@ -540,7 +541,7 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt) -> Result<(), S
     for col in &stmt.columns {
         if matches!(col.sql_type, SqlType::RowVersion) {
             let key = pockettsql_catalog::schema::storage_rowid(stmt.columns.iter().map(|c| c.name.as_str()))?;
-            create_rowversion_triggers(conn, &phys, &col.name, key)?;
+            pockettsql_catalog::schema::install_rowversion(conn, &phys, &col.name, key, false)?;
         }
     }
 
@@ -707,6 +708,7 @@ pub fn build_temp_table_ddl(
     constraints: &[TableConstraint],
     conn: &Connection,
 ) -> Result<String, SqlError> {
+    validate_rowversion_count(columns.iter().map(|col| &col.sql_type))?;
     let (table_pk_cols, _) = primary_key(columns, constraints)?;
     let single_pk = table_pk_cols.len() == 1;
     let mut parts = Vec::with_capacity(columns.len() + 1);
@@ -873,39 +875,10 @@ pub(super) fn ref_action_code(act: ReferentialAction) -> i32 {
     }
 }
 
-pub(super) fn create_rowversion_triggers(
-    conn: &Connection,
-    phys: &str,
-    col_name: &str,
-    key: &str,
-) -> Result<(), SqlError> {
-    let t_quoted = sqlite_ident(phys);
-    let c_quoted = sqlite_ident(col_name);
-    let ins_trig = sqlite_ident(&format!("__rv_ins_{phys}_{col_name}"));
-    let upd_trig = sqlite_ident(&format!("__rv_upd_{phys}_{col_name}"));
-    conn.execute_batch(&format!(
-        r#"
-        DROP TRIGGER IF EXISTS {ins_trig};
-        CREATE TRIGGER {ins_trig} AFTER INSERT ON {t_quoted}
-        BEGIN
-            UPDATE __sys_rowversion_seq SET val = val + 1 WHERE id = 1;
-            UPDATE {t_quoted}
-            SET {c_quoted} = tsql_rowversion_bytes((SELECT val FROM __sys_rowversion_seq WHERE id = 1))
-            WHERE {key} = NEW.{key};
-        END;
-
-        DROP TRIGGER IF EXISTS {upd_trig};
-        CREATE TRIGGER {upd_trig} AFTER UPDATE ON {t_quoted}
-        WHEN OLD.{c_quoted} IS NEW.{c_quoted}
-        BEGIN
-            UPDATE __sys_rowversion_seq SET val = val + 1 WHERE id = 1;
-            UPDATE {t_quoted}
-            SET {c_quoted} = tsql_rowversion_bytes((SELECT val FROM __sys_rowversion_seq WHERE id = 1))
-            WHERE {key} = NEW.{key};
-        END;
-        "#
-    ))
-    .map_err(|e| SqlError::internal(format!("Failed to create rowversion triggers: {e}")))?;
+fn validate_rowversion_count<'a>(columns: impl Iterator<Item = &'a SqlType>) -> Result<(), SqlError> {
+    if columns.filter(|ty| **ty == SqlType::RowVersion).nth(1).is_some() {
+        return Err(SqlError::new(2738, 16, 1, "A table can only have one timestamp column."));
+    }
     Ok(())
 }
 

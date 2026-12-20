@@ -113,7 +113,7 @@ impl Session {
 
         let dest_name = dest.table_name();
         let meta = if dest.parts.len() == 1 && (dest_name.starts_with('#') || dest_name.starts_with('@')) {
-            self.create_temp_table(dest_name, &col_defs, &[], false)?
+            self.create_temp_snapshot(dest_name, &col_defs)?
         } else {
             let ct = CreateTableStmt {
                 name: dest.clone(),
@@ -1438,11 +1438,27 @@ impl Session {
         let prev_ins = self.temp_tables.remove("inserted");
         let prev_del = self.temp_tables.remove("deleted");
 
-        let ins_meta = self.create_temp_table("inserted", &col_defs, &[], false)?;
-        let del_meta = self.create_temp_table("deleted", &col_defs, &[], false)?;
-        self.insert_rows_into_physical(&ins_meta.physical_name, &col_names, inserted_rows)?;
-        self.insert_rows_into_physical(&del_meta.physical_name, &col_names, deleted_rows)?;
+        let result = (|| {
+            let ins_meta = self.create_temp_snapshot("inserted", &col_defs)?;
+            let del_meta = self.create_temp_snapshot("deleted", &col_defs)?;
+            self.insert_rows_into_physical(&ins_meta.physical_name, &col_names, inserted_rows)?;
+            self.insert_rows_into_physical(&del_meta.physical_name, &col_names, deleted_rows)?;
+            self.execute_trigger_bodies(matching, is_instead_of, outputs)
+        })();
+        let cleanup_ins = self.drop_temp_table("inserted", true);
+        let cleanup_del = self.drop_temp_table("deleted", true);
+        if let Some(p) = prev_ins {
+            self.temp_tables.insert("inserted".into(), p);
+        }
+        if let Some(p) = prev_del {
+            self.temp_tables.insert("deleted".into(), p);
+        }
+        result.and(cleanup_ins).and(cleanup_del)
+    }
 
+    fn execute_trigger_bodies(
+        &mut self, matching: Vec<TriggerMeta>, is_instead_of: bool, outputs: &mut Vec<ExecOutput>,
+    ) -> Result<(), SqlError> {
         let mut trig_vars = HashMap::new();
         std::mem::swap(&mut self.vars, &mut trig_vars);
         let prev_scope_id = self.scope_identity.take();
@@ -1521,15 +1537,6 @@ impl Session {
         self.trigger_depth -= 1;
         self.scope_identity = prev_scope_id;
         std::mem::swap(&mut self.vars, &mut trig_vars);
-        let _ = self.drop_temp_table("inserted", true);
-        let _ = self.drop_temp_table("deleted", true);
-        if let Some(p) = prev_ins {
-            self.temp_tables.insert("inserted".into(), p);
-        }
-        if let Some(p) = prev_del {
-            self.temp_tables.insert("deleted".into(), p);
-        }
-
         trig_res
     }
 

@@ -1590,7 +1590,7 @@ impl Session {
                     .collect();
                 self.temp_counter += 1;
                 let tmp_name = format!("#__linked_{}", self.temp_counter);
-                self.create_temp_table(&tmp_name, &col_defs, &[], false)?;
+                self.create_temp_snapshot(&tmp_name, &col_defs)?;
                 let col_names: Vec<String> = col_defs.iter().map(|c| c.name.clone()).collect();
                 let meta = self.resolve_user_table(&ObjectName::single(&tmp_name))?;
                 self.insert_rows_into_physical(&meta.physical_name, &col_names, &rs.rows)?;
@@ -1673,7 +1673,7 @@ impl Session {
                         .collect();
                     self.temp_counter += 1;
                     let tmp_name = format!("#__openquery_{}", self.temp_counter);
-                    let meta = self.create_temp_table(&tmp_name, &col_defs, &[], false)?;
+                    let meta = self.create_temp_snapshot(&tmp_name, &col_defs)?;
                     let cnames: Vec<String> = col_defs.iter().map(|c| c.name.clone()).collect();
                     if !rs.rows.is_empty() {
                         self.insert_rows_into_physical(&meta.physical_name, &cnames, &rs.rows)?;

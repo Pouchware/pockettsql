@@ -334,11 +334,24 @@ impl Session {
         constraints: &[TableConstraint],
         if_not_exists: bool,
     ) -> Result<TableMeta, SqlError> {
+        if if_not_exists && let Some(existing) = self.temp_tables.get(&name.to_ascii_lowercase()) {
+            return Ok(existing.clone());
+        }
+        self.create_temp_storage(name, columns, constraints, true)
+    }
+
+    // Transition and remote result tables already contain generated values.
+    pub(super) fn create_temp_snapshot(
+        &mut self, name: &str, columns: &[ColumnDef],
+    ) -> Result<TableMeta, SqlError> {
+        self.create_temp_storage(name, columns, &[], false)
+    }
+
+    fn create_temp_storage(
+        &mut self, name: &str, columns: &[ColumnDef], constraints: &[TableConstraint], generate_stamps: bool,
+    ) -> Result<TableMeta, SqlError> {
         let key = name.to_ascii_lowercase();
-        if let Some(existing) = self.temp_tables.get(&key) {
-            if if_not_exists {
-                return Ok(existing.clone());
-            }
+        if self.temp_tables.contains_key(&key) {
             return Err(SqlError::object_already_exists(name));
         }
 
@@ -414,6 +427,11 @@ impl Session {
         pockettsql_binder::ddl::atomic_ddl(&self.conn, || {
             self.conn.execute_batch(&ddl).map_err(|e| self.map_sqlite_err(e))?;
             for (i, col) in columns.iter().enumerate() {
+                if generate_stamps && col.sql_type == SqlType::RowVersion {
+                    pockettsql_catalog::schema::install_rowversion(
+                        &self.conn, &meta.physical_name, &col.name, meta.storage_rowid()?, true,
+                    )?;
+                }
                 if col.is_unique && !col.is_primary_key {
                     pockettsql_binder::ddl::create_null_guard(
                         &self.conn, &meta, &format!("col_{i}"), std::slice::from_ref(&col.name), None, true,

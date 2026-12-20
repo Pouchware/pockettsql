@@ -1427,3 +1427,20 @@ fn explicit_identity_is_captured_before_output_destination_writes() {
         assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(r) if r.rows==[row.clone()])), "{out:?}");
     }
 }
+
+#[test]
+fn hidden_returning_obeys_outer_transactions_and_named_savepoints() {
+    use SqlValue::Int as I;
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE ImportIds(id INT IDENTITY(1,1) PRIMARY KEY);
+        SET IDENTITY_INSERT ImportIds ON; BEGIN TRAN;
+        INSERT ImportIds(id) VALUES(7); SAVE TRAN checkpointA;
+        INSERT ImportIds(id) VALUES(8);").unwrap();
+    let error = s.execute_batch("INSERT ImportIds(id) VALUES(9),(7)").unwrap_err();
+    assert_eq!(error.number,2627);
+    let out = s.execute_batch("ROLLBACK TRAN checkpointA; SELECT id FROM ImportIds").unwrap();
+    assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(r) if r.rows==[vec![I(7)]])), "{out:?}");
+    let out = s.execute_batch("ROLLBACK; SELECT COUNT(*) FROM ImportIds").unwrap();
+    assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(r) if r.rows==[vec![I(0)]])), "{out:?}");
+}

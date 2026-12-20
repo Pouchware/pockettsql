@@ -1,3 +1,5 @@
+This test compares native PocketTSQL with SQL Server 2022 in Docker on the same Linux VM. We did not benchmark managed services such as Azure SQL Database, Azure SQL Managed Instance or Amazon RDS for SQL Server. These numbers cannot predict performance on those services or isolate the cost of Docker.
+
 PocketTSQL completed about **59.3 million operations** with zero reported errors or timeouts in the sustained test. Both engines ran on the same Linux VM against one million rows with a secondary index.
 
 ## Results

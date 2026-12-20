@@ -1088,3 +1088,10 @@ towards write metrics and epoch advancement. Local tests exercise FULL,
 ROLLBACK, ABORT, a deferred foreign key failure and retry. Pending work
 includes physical I/O failures, partial statement effects under FAIL,
 and end-to-end TDS error mapping.
+
+The raw writer now validates the exact binding count before binding, uses
+64-bit text/blob lengths, rejects oversized SQL and waits for SQLITE_DONE
+before reading change counts. A cached missing integer parameter used to
+repeat a previous insert. RETURNING can yield a row before autocommit fails.
+Tests cover both at the writer boundary. Reachability through specific
+drivers and other raw statement caches still needs verification.

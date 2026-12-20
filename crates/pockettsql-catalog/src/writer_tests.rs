@@ -33,7 +33,10 @@ fn automatic_rollback_never_leaks_tail_writes() {
     use rusqlite::ErrorCode::{ConstraintViolation, DiskFull};
     for (failure, expected) in [
         ("INSERT INTO t VALUES(2,zeroblob(1000000))", DiskFull),
-        ("INSERT OR ROLLBACK INTO t VALUES(1,NULL)", ConstraintViolation),
+        (
+            "INSERT OR ROLLBACK INTO t VALUES(1,NULL)",
+            ConstraintViolation,
+        ),
     ] {
         let mut db = Connection::open_in_memory().unwrap();
         db.execute_batch("PRAGMA page_size=4096; CREATE TABLE t(id INTEGER PRIMARY KEY, b BLOB); PRAGMA max_page_count=4;").unwrap();
@@ -50,7 +53,10 @@ fn automatic_rollback_never_leaks_tail_writes() {
             ],
         );
         assert!(results.iter().all(Result::is_err));
-        assert_eq!(results[1].as_ref().unwrap_err().sqlite_error_code(), Some(expected));
+        assert_eq!(
+            results[1].as_ref().unwrap_err().sqlite_error_code(),
+            Some(expected)
+        );
         assert!(db.is_autocommit());
         let count: i64 = db
             .query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))
@@ -123,4 +129,53 @@ fn deferred_batch_failure_rolls_back_and_releases_writer() {
     );
     assert!(results.iter().all(Result::is_ok));
     assert_eq!(coord.ops_committed.load(Ordering::Acquire), 2);
+}
+
+#[test]
+fn cached_write_rejects_missing_bindings_and_finishes_returning() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch("CREATE TABLE t(v INTEGER)").unwrap();
+    let mut cache = WriterStmtCache::new();
+    let sql = Arc::<str>::from("INSERT INTO t VALUES (?1)");
+    exec_raw_write_stmt(&db, &mut cache, &sql, &[SqliteValue::Integer(42)]).unwrap();
+    let missing = exec_raw_write_stmt(&db, &mut cache, &sql, &[]);
+    assert!(
+        matches!(missing, Err(rusqlite::Error::InvalidParameterCount(0, 1))),
+        "{missing:?}"
+    );
+    let sql = Arc::<str>::from("INSERT INTO t VALUES (1),(2) RETURNING v");
+    let (affected, _) = exec_raw_write_stmt(&db, &mut cache, &sql, &[]).unwrap();
+    assert_eq!(affected, 2);
+    assert_eq!(
+        db.query_row("SELECT SUM(v) FROM t", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        45
+    );
+}
+
+#[test]
+fn returning_cannot_hide_an_autocommit_constraint_error() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "PRAGMA foreign_keys=ON; CREATE TABLE p(id INTEGER PRIMARY KEY);
+        CREATE TABLE c(id INTEGER REFERENCES p(id) DEFERRABLE INITIALLY DEFERRED)",
+    )
+    .unwrap();
+    let mut cache = WriterStmtCache::new();
+    let sql = Arc::<str>::from("INSERT INTO c VALUES (1) RETURNING id");
+    let error = exec_raw_write_stmt(&db, &mut cache, &sql, &[]).unwrap_err();
+    assert_eq!(
+        error.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::ConstraintViolation)
+    );
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM c", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    db.execute("INSERT INTO p VALUES(1)", []).unwrap();
+    assert_eq!(
+        exec_raw_write_stmt(&db, &mut cache, &sql, &[]).unwrap().0,
+        1
+    );
 }

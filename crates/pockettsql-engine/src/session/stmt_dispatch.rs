@@ -382,7 +382,8 @@ impl Session {
                 let prev_oid = self.current_dml_target_oid;
                 self.current_dml_verb = "INSERT";
                 self.current_dml_target_oid = target_oid;
-                let res = self.with_constraint_guard(target_meta_opt.as_ref(), ins.output.is_some() || matches!(&ins.source, pockettsql_parser::InsertSource::Exec(_)), outputs, |session, out| {
+                let allocate = target_meta_opt.as_ref().is_some_and(|t| t.custom_identity().is_some());
+                let res = self.with_constraint_guard(target_meta_opt.as_ref(), allocate || ins.output.is_some() || matches!(&ins.source, pockettsql_parser::InsertSource::Exec(_)), outputs, |session, out| {
                     session.exec_insert_with_triggers(ins, out)
                 });
                 self.current_dml_verb = prev_verb;

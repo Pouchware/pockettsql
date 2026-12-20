@@ -760,3 +760,70 @@ fn custom_identity_checks_only_allocated_rows_in_every_source() {
     s.execute_batch("INSERT NarrowId(v) SELECT v FROM TwoRows").unwrap();
     assert_eq!(s.execute_batch("INSERT NarrowId DEFAULT VALUES").unwrap_err().number, 8115);
 }
+
+#[test]
+fn custom_identity_survives_deletion_rollback_rebuild_and_restart() {
+    let dir = std::env::temp_dir().join(format!("pql_custom_identity_{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    {
+        let engine = Engine::new(Instance::open_dir(&dir).unwrap());
+        let mut s = engine.open_session("master", "sa").unwrap();
+        s.execute_batch("CREATE TABLE Rising(id INT IDENTITY(10,3), v INT);
+            CREATE TABLE Falling(id INT IDENTITY(10,-3) PRIMARY KEY, v INT);
+            INSERT Rising(v) VALUES(1),(2);
+            INSERT Falling(v) VALUES(1),(2);
+            BEGIN TRAN;
+            INSERT Rising(v) SELECT v FROM Falling;
+            INSERT Falling(v) VALUES(3),(4);
+            ROLLBACK;
+            DELETE FROM Rising;
+            DELETE FROM Falling;
+            ALTER TABLE Falling ADD CONSTRAINT ok_v CHECK(v>0);").unwrap();
+    }
+    {
+        let engine = Engine::new(Instance::open_dir(&dir).unwrap());
+        let mut s = engine.open_session("master", "sa").unwrap();
+        for (sql, expected) in [
+            ("INSERT Rising(v) VALUES(5); SELECT id FROM Rising", 22),
+            ("INSERT Falling(v) VALUES(5); SELECT id FROM Falling", -2),
+            ("SELECT CAST(IDENT_CURRENT('Falling') AS INT)", -2),
+            ("SELECT CAST(last_value AS INT) FROM sys.identity_columns WHERE object_id=OBJECT_ID('Rising')", 22),
+            ("DBCC CHECKIDENT ('Rising', RESEED, 40); INSERT Rising(v) VALUES(6); SELECT id FROM Rising WHERE v=6", 43),
+            ("TRUNCATE TABLE Falling; INSERT Falling(v) VALUES(6); SELECT id FROM Falling", 10),
+            ("DROP TABLE Rising; CREATE TABLE Rising(id INT IDENTITY(5,2), v INT);
+              INSERT Rising(v) VALUES(1); SELECT id FROM Rising", 5),
+        ] {
+            let out = s.execute_batch(sql).unwrap();
+            let rows = out.iter().find_map(|o| match o {
+                ExecOutput::ResultSet(rs) => Some(&rs.rows),
+                _ => None,
+            }).unwrap();
+            assert_eq!(rows, &vec![vec![SqlValue::Int(expected)]], "{sql}");
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn concurrent_custom_identity_allocations_are_distinct_without_a_unique_index() {
+    let db = Instance::in_memory().unwrap();
+    let mut reader = Engine::new(db.clone()).open_session("master", "sa").unwrap();
+    reader.execute_batch("CREATE TABLE Tickets(id INT IDENTITY(100,-2), v INT)").unwrap();
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            let db = db.clone();
+            let start = &start;
+            scope.spawn(move || {
+                let mut writer = Engine::new(db).open_session("master", "sa").unwrap();
+                start.wait();
+                for _ in 0..20 {
+                    writer.execute_batch("INSERT Tickets(v) VALUES(1),(2)").unwrap();
+                }
+            });
+        }
+    });
+    let output = reader.execute_batch("SELECT id FROM Tickets ORDER BY id DESC").unwrap();
+    let expected: Vec<_> = (0..80).map(|i| vec![SqlValue::Int(100 - 2*i)]).collect();
+    assert!(output.iter().any(|o| matches!(o, ExecOutput::ResultSet(rs) if rs.rows == expected)), "{output:?}");
+}

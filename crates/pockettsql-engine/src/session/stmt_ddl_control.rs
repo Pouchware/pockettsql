@@ -722,13 +722,15 @@ impl Session {
                         ),
                     ));
                 }
-                self.conn
-                    .execute(&format!("DELETE FROM {}", sqlite_ident(&tm.physical_name)), [])
-                    .map_err(|e| self.map_sqlite_err(e))?;
-                let _ = self.conn.execute(
-                    "DELETE FROM sqlite_sequence WHERE name = ?1",
-                    params![tm.physical_name],
-                );
+                pockettsql_binder::ddl::atomic_ddl(&self.conn, || {
+                    self.conn.execute(&format!("DELETE FROM {}", sqlite_ident(&tm.physical_name)), [])
+                        .map_err(|e| self.map_sqlite_err(e))?;
+                    self.conn.execute("DELETE FROM sqlite_sequence WHERE name = ?1", [&tm.physical_name])
+                        .map_err(|e| self.map_sqlite_err(e))?;
+                    self.conn.execute("UPDATE main.__sys_identity_state SET last_value=NULL WHERE object_id=?1",
+                        [tm.object_id]).map_err(|e| self.map_sqlite_err(e))?;
+                    Ok(())
+                })?;
                 self.rowcount = 0;
                 outputs.push(ExecOutput::RowCount {
                     count: 0,
@@ -2357,40 +2359,31 @@ impl Session {
                     table.clone()
                 };
                 let tm = self.resolve_user_table(&resolved_obj)?;
-                let cur_seq: Option<i64> = self
-                    .conn
-                    .query_row(
-                        "SELECT seq FROM sqlite_sequence WHERE name = ?1",
-                        params![tm.physical_name],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(|e| self.map_sqlite_err(e))?;
+                if !tm.columns.iter().any(|c| c.is_identity) {
+                    return Err(SqlError::new(7997, 16, 1, "Table does not contain an identity column."));
+                }
+                let custom = tm.custom_identity().is_some();
+                let cur_seq: Option<i64> = if custom {
+                    self.conn.query_row("SELECT last_value FROM main.__sys_identity_state WHERE object_id=?1",
+                        [tm.object_id], |r| r.get(0)).map_err(|e| self.map_sqlite_err(e))?
+                } else {
+                    self.conn.query_row("SELECT MAX(seq) FROM main.sqlite_sequence WHERE name=?1",
+                        [&tm.physical_name], |r| r.get(0)).map_err(|e| self.map_sqlite_err(e))?
+                };
                 let mut cur_val = cur_seq.unwrap_or(0);
                 if let Some(new_val) = reseed {
-                    let exists: Option<String> = self
-                        .conn
-                        .query_row(
-                            "SELECT name FROM sqlite_sequence WHERE name = ?1",
-                            params![tm.physical_name],
-                            |r| r.get(0),
-                        )
-                        .optional()
-                        .map_err(|e| self.map_sqlite_err(e))?;
-                    if exists.is_some() {
-                        self.conn
-                            .execute(
-                                "UPDATE sqlite_sequence SET seq = ?1 WHERE name = ?2",
-                                params![new_val, tm.physical_name],
-                            )
-                            .map_err(|e| self.map_sqlite_err(e))?;
+                    if custom {
+                        let changed = self.conn.execute(
+                            "UPDATE main.__sys_identity_state SET last_value=?1 WHERE object_id=?2",
+                            params![new_val, tm.object_id]).map_err(|e| self.map_sqlite_err(e))?;
+                        if changed != 1 {
+                            return Err(SqlError::internal("Missing custom identity counter."));
+                        }
                     } else {
-                        self.conn
-                            .execute(
-                                "INSERT INTO sqlite_sequence (name, seq) VALUES (?1, ?2)",
-                                params![tm.physical_name, new_val],
-                            )
-                            .map_err(|e| self.map_sqlite_err(e))?;
+                        self.conn.execute(
+                            "INSERT OR REPLACE INTO main.sqlite_sequence(rowid,name,seq)
+                             VALUES((SELECT rowid FROM main.sqlite_sequence WHERE name=?1),?1,?2)",
+                            params![tm.physical_name, new_val]).map_err(|e| self.map_sqlite_err(e))?;
                     }
                     cur_val = *new_val;
                 } else if !noreseed

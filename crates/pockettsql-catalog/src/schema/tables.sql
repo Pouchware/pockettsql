@@ -647,3 +647,13 @@ CREATE TABLE IF NOT EXISTS __sys_cdc_lsn_time_mapping (
     lsn BLOB PRIMARY KEY,
     created_at_utc_ms INTEGER NOT NULL
 );
+
+-- Custom sequences are independent of SQLite rowids, including descending keys.
+CREATE TABLE IF NOT EXISTS __sys_identity_state (
+    object_id INTEGER PRIMARY KEY,
+    last_value INTEGER CHECK(last_value IS NULL OR typeof(last_value)='integer')
+);
+CREATE TRIGGER IF NOT EXISTS __pql_drop_identity AFTER DELETE ON __sys_tables
+BEGIN
+    DELETE FROM __sys_identity_state WHERE object_id=OLD.object_id;
+END;

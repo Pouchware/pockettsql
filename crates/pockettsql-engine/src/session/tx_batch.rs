@@ -2,6 +2,9 @@ use super::format_mstvf::*;
 use super::helpers::*;
 use super::*;
 
+// Increment zero denotes SQLite-managed AUTOINCREMENT.
+type IdentitySnapshot = Vec<(i64, String, i64, i64)>;
+
 impl Session {
     pub fn reset_connection(&mut self, skip_tran: bool) -> Result<Option<(String, String)>, SqlError> {
         // Fast path for warm connection pools (go-mssqldb, SqlClient, tedious):
@@ -464,26 +467,42 @@ impl Session {
 
     // AUTOINCREMENT is transactional in SQLite. SQL Server keeps allocated
     // identity numbers even when the corresponding rows are rolled back.
-    fn identity_counters(&self) -> rusqlite::Result<Vec<(i64, String, i64)>> {
+    fn identity_counters(&self) -> rusqlite::Result<IdentitySnapshot> {
         if self.conn.transaction_state(Some("main"))? != rusqlite::TransactionState::Write {
             return Ok(Vec::new());
         }
         let mut stmt = self.conn.prepare_cached(
-            "SELECT t.object_id, t.physical_name, sq.seq
+            "SELECT t.object_id, t.physical_name, sq.seq, 0
              FROM main.sqlite_sequence sq
              JOIN main.__sys_tables t ON t.physical_name = sq.name
              JOIN main.__sys_columns c ON c.object_id = t.object_id
              WHERE t.is_user_table = 1 AND c.is_identity = 1
-               AND c.identity_increment > 0 AND sq.seq IS NOT NULL",
+               AND c.identity_increment > 0 AND sq.seq IS NOT NULL
+               AND NOT EXISTS(SELECT 1 FROM __sys_identity_state i WHERE i.object_id=t.object_id)
+             UNION ALL
+             SELECT t.object_id,t.physical_name,i.last_value,c.identity_increment
+             FROM __sys_identity_state i JOIN __sys_tables t ON t.object_id=i.object_id
+             JOIN __sys_columns c ON c.object_id=t.object_id AND c.is_identity=1
+             WHERE i.last_value IS NOT NULL",
         )?;
-        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?.collect()
+        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?.collect()
     }
 
     fn retain_identity_counters(
         &self,
-        counters: rusqlite::Result<Vec<(i64, String, i64)>>,
+        counters: rusqlite::Result<IdentitySnapshot>,
     ) -> Result<(), SqlError> {
-        for (oid, name, seq) in counters.map_err(|e| self.map_sqlite_err(e))? {
+        for (oid, name, seq, increment) in counters.map_err(|e| self.map_sqlite_err(e))? {
+            if increment != 0 {
+                retry_busy(|| self.conn.execute(
+                    "UPDATE main.__sys_identity_state SET last_value=?3
+                     WHERE object_id=?1 AND EXISTS(SELECT 1 FROM main.__sys_tables
+                       WHERE object_id=?1 AND physical_name=?2)
+                     AND (last_value IS NULL OR (?4>0 AND last_value<?3) OR (?4<0 AND last_value>?3))",
+                    params![oid, name, seq, increment],
+                )).map_err(|e| self.map_sqlite_err(e))?;
+                continue;
+            }
             // Do not resurrect rolled-back tables or lower a newer counter.
             // sqlite_sequence.name is not UNIQUE, so reuse the rowid if present.
             retry_busy(|| self.conn.execute(

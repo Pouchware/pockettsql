@@ -1146,9 +1146,10 @@ SELECT c.object_id AS object_id, c.name AS name, c.column_id AS column_id,
        CAST(NULL AS TEXT) AS column_encryption_key_database_name,
        0 AS is_hidden, CASE WHEN c.masking_function IS NOT NULL THEN 1 ELSE 0 END AS is_masked,
        c.identity_seed AS seed_value, c.identity_increment AS increment_value,
-       COALESCE((SELECT sq.seq FROM sqlite_sequence sq JOIN __sys_tables t ON t.physical_name = sq.name WHERE t.object_id = c.object_id), NULL) AS last_value,
+       CASE WHEN i.identity_oid IS NOT NULL THEN i.last_value ELSE
+          (SELECT sq.seq FROM sqlite_sequence sq JOIN __sys_tables t ON t.physical_name = sq.name WHERE t.object_id = c.object_id) END AS last_value,
        0 AS is_not_for_replication
-FROM __sys_columns c
+FROM __sys_columns c LEFT JOIN (SELECT object_id AS identity_oid,last_value FROM __sys_identity_state) i ON i.identity_oid=c.object_id
 WHERE c.is_identity = 1;
 
 DROP VIEW IF EXISTS __view_sys_computed_columns;

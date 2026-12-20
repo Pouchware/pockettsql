@@ -113,4 +113,34 @@ public sealed partial class TypedOracleTests
                 + string.Join("\n",transfers.Select(t => t.Sql())));
         }
     }
+
+    private static async Task ContendedWrite(SqlConnection owner, SqlConnection contender, List<string> events)
+    {
+        await Execute(owner, "CREATE TABLE Contention(Id INT PRIMARY KEY, V INT); INSERT Contention VALUES(1,10)");
+        await Execute(contender,"SET LOCK_TIMEOUT 150");
+        foreach (bool commit in new[] { false, true })
+        {
+            await Execute(owner, "BEGIN TRAN; UPDATE Contention SET V=V+5 WHERE Id=1");
+            try
+            {
+                var error = await Assert.ThrowsAsync<SqlException>(() =>
+                    Execute(contender,"UPDATE Contention SET V=V+100 WHERE Id=1"));
+                Assert.True(error.Number == 1222,error.ToString());
+                events.Add(System.Text.Json.JsonSerializer.Serialize(new { error.Number, error.Class, error.State }));
+            }
+            finally
+            {
+                await Execute(owner,commit ? "COMMIT" : "ROLLBACK");
+            }
+            Assert.Equal(1,await Execute(contender,"UPDATE Contention SET V=V+1 WHERE Id=1"));
+            await using var read = new SqlCommand("SELECT V,@@TRANCOUNT,XACT_STATE() FROM Contention WHERE Id=1",contender);
+            await using var reader = await read.ExecuteReaderAsync();
+            Assert.True(await reader.ReadAsync());
+            Assert.Equal(commit ? 17 : 11,reader.GetInt32(0));
+            Assert.Equal(0,reader.GetInt32(1));
+            Assert.Equal(0,Convert.ToInt32(reader.GetValue(2)));
+            events.Add(System.Text.Json.JsonSerializer.Serialize(Enumerable.Range(0,3).Select(i=>Cell(reader,i))));
+            Assert.False(await reader.ReadAsync());
+        }
+    }
 }

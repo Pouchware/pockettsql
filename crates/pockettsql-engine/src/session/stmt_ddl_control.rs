@@ -1162,8 +1162,24 @@ impl Session {
             .map(sql_value_to_sqlite_param)
             .collect();
 
+        // Keep statement locks alive through execution, including error exits.
+        // Explicit transactions retain their locks until COMMIT or ROLLBACK.
+        struct StatementLocks(Arc<pockettsql_catalog::Instance>, u64);
+        impl Drop for StatementLocks {
+            fn drop(&mut self) {
+                self.0.lock_manager.release_all(self.1);
+            }
+        }
+        let autocommit = self.trancount == 0;
+        let needs_locks = !autocommit || self.lock_timeout_ms >= 0 || self.instance.lock_manager.has_holders()
+            || self.instance.snapshot_manager.has_snapshot_activity();
+        let _locks = (autocommit && needs_locks).then(|| StatementLocks(Arc::clone(&self.instance), self.session_id));
+        let touched = if needs_locks {
+            self.acquire_write_logical_locks_and_check_snapshot(bound, &sqlite_params)?
+        } else {
+            Vec::new()
+        };
         if !bound.output_columns.is_empty() {
-            self.acquire_write_logical_locks_and_check_snapshot(bound, &sqlite_params)?;
             let mut stmt = self
                 .conn
                 .prepare_cached(&bound.sql)
@@ -1211,16 +1227,8 @@ impl Session {
             let (affected, lid_opt) = if let Some(coord_res) =
                 self.try_execute_via_write_coordinator(bound, &sqlite_params)
             {
-                let res = coord_res?;
-                if let Some(oid) = self.current_dml_target_oid {
-                    let db_now = self.current_db();
-                    self.instance
-                        .snapshot_manager
-                        .record_commit(&db_now, &[(oid, "__table__".into())]);
-                }
-                res
+                coord_res?
             } else {
-                self.acquire_write_logical_locks_and_check_snapshot(bound, &sqlite_params)?;
                 if let Some((oid, phys)) = self.can_stage_tx_write(bound) {
                     let count_affected = self.try_count_staged_affected(&phys, bound, &sqlite_params)?;
                     self.tx_staged_ops.push(StagedTxOp::Write(StagedWrite {
@@ -1276,11 +1284,6 @@ impl Session {
                 let n = exec_res.map_err(|e| self.map_sqlite_err_for_write(e, bound))?;
                 if self.trancount > 0 {
                     self.tx_has_writes = true;
-                } else if let Some(oid) = self.current_dml_target_oid {
-                    let db_now = self.current_db();
-                    self.instance
-                        .snapshot_manager
-                        .record_commit(&db_now, &[(oid, "__table__".into())]);
                 }
                 let lid = if bound.track_identity && n > 0 {
                     Some(self.conn.last_insert_rowid())
@@ -1301,6 +1304,10 @@ impl Session {
             }
         }
 
+        if autocommit && self.rowcount > 0 && let Some(oid) = self.current_dml_target_oid {
+            let touched = if touched.is_empty() { vec![(oid, "__table__".into())] } else { touched };
+            self.instance.snapshot_manager.record_commit(&self.current_db(), &touched);
+        }
         Ok(())
     }
 

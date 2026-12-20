@@ -116,7 +116,11 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
             var settings = new SqlConnectionStringBuilder(connection) { InitialCatalog = db, Pooling = false };
             await using var conn = new SqlConnection(settings.ConnectionString);
             await conn.OpenAsync();
-            return await Capture(conn);
+            var events = await Capture(conn);
+            await using var contender = new SqlConnection(settings.ConnectionString);
+            await contender.OpenAsync();
+            await ContendedWrite(conn,contender,events);
+            return events;
         }
         finally
         {

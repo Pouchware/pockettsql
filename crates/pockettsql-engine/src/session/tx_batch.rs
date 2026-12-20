@@ -1184,9 +1184,9 @@ impl Session {
         &mut self,
         bound: &pockettsql_binder::BoundWrite,
         sqlite_params: &[rusqlite::types::Value],
-    ) -> Result<(), SqlError> {
+    ) -> Result<Vec<(i64, String)>, SqlError> {
         let Some(oid) = self.current_dml_target_oid else {
-            return Ok(());
+            return Ok(Vec::new());
         };
         let db_now = self.current_db();
         let meta_info: Option<(String, String)> = self
@@ -1198,7 +1198,7 @@ impl Session {
             )
             .ok();
         let Some((tname, phys)) = meta_info else {
-            return Ok(());
+            return Ok(Vec::new());
         };
 
         let mut target_row_keys: Vec<String> = Vec::new();
@@ -1226,40 +1226,39 @@ impl Session {
             target_row_keys.push("__table__".to_string());
         }
 
-        if self.trancount > 0 {
-            if self.isolation_level == IsolationLevel::Snapshot
-                && let Some(snap_ver) = self.tx_snapshot_ver
-            {
-                for rk in &target_row_keys {
-                    self.instance.snapshot_manager.check_write_conflict(
-                        &db_now,
-                        oid,
-                        rk,
-                        snap_ver,
-                        &tname,
-                    )?;
-                }
-            }
+        if self.isolation_level == IsolationLevel::Snapshot
+            && let Some(snap_ver) = self.tx_snapshot_ver
+        {
             for rk in &target_row_keys {
-                let lkey = if rk == "__table__" {
-                    LockKey::table(&db_now, oid)
-                } else {
-                    LockKey::row(&db_now, oid, rk.clone())
-                };
-                self.instance.lock_manager.acquire(
-                    self.session_id,
-                    lkey,
-                    LockMode::Exclusive,
-                    self.lock_timeout_ms,
+                self.instance.snapshot_manager.check_write_conflict(
+                    &db_now,
+                    oid,
+                    rk,
+                    snap_ver,
+                    &tname,
                 )?;
+            }
+        }
+        for rk in &target_row_keys {
+            let lkey = if rk == "__table__" {
+                LockKey::table(&db_now, oid)
+            } else {
+                LockKey::row(&db_now, oid, rk.clone())
+            };
+            self.instance.lock_manager.acquire(
+                self.session_id,
+                lkey,
+                LockMode::Exclusive,
+                self.lock_timeout_ms,
+            )?;
+            if self.trancount > 0 {
                 self.tx_touched_rows.push((oid, rk.clone()));
             }
-        } else {
-            // Track auto-commit modifications for concurrent SNAPSHOT transactions.
-            let touched: Vec<(i64, String)> = target_row_keys.into_iter().map(|rk| (oid, rk)).collect();
-            self.instance.snapshot_manager.record_commit(&db_now, &touched);
         }
-        Ok(())
+        if self.trancount > 0 {
+            return Ok(Vec::new());
+        }
+        Ok(target_row_keys.into_iter().map(|rk| (oid, rk)).collect())
     }
 
     /// OUTPUT may use SQLite RETURNING or collect old and new rows for

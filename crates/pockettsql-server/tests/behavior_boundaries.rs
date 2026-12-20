@@ -402,3 +402,33 @@ fn output_destination_failure_reverts_both_tables() {
         .unwrap();
     assert!(out.iter().any(|o|matches!(o,ExecOutput::ResultSet(r) if r.rows==vec![vec![SqlValue::Int(0),SqlValue::Int(1)]])), "{out:?}");
 }
+
+#[test]
+fn engines_sharing_an_instance_cannot_share_lock_ownership() {
+    let db = Instance::in_memory().unwrap();
+    let mut a = Engine::new(db.clone())
+        .open_session("master", "sa")
+        .unwrap();
+    let mut b = Engine::new(db).open_session("master", "sa").unwrap();
+    a.execute_batch(
+        "CREATE TABLE SharedRows(k INT PRIMARY KEY, v INT); INSERT SharedRows VALUES(1,0),(2,0)",
+    )
+    .unwrap();
+    b.execute_batch("SET LOCK_TIMEOUT 0").unwrap();
+    a.execute_batch("BEGIN TRAN; UPDATE SharedRows SET v=7 WHERE k=1")
+        .unwrap();
+    for sql in [
+        "UPDATE SharedRows SET v=8 WHERE k=1",
+        "DELETE FROM SharedRows",
+    ] {
+        assert_eq!(b.execute_batch(sql).unwrap_err().number, 1222);
+    }
+    b.execute_batch("UPDATE SharedRows SET v=9 WHERE k=2")
+        .unwrap();
+    a.execute_batch("COMMIT").unwrap();
+    let out = b
+        .execute_batch("SELECT v FROM SharedRows ORDER BY k")
+        .unwrap();
+    assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(r)
+        if r.rows == vec![vec![SqlValue::Int(7)],vec![SqlValue::Int(9)]])));
+}

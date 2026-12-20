@@ -1731,7 +1731,7 @@ impl Session {
                     SqlError::syntax("Incorrect syntax near SET ROWCOUNT.", 1)
                 })?
             } else {
-                opt.value.trim().parse::<i64>().unwrap_or(0)
+                opt.value.trim().parse::<i64>().map_err(|_| SqlError::syntax("Invalid SET ROWCOUNT value.", 1))?
             };
             if n < 0 {
                 return Err(SqlError::new(

@@ -521,6 +521,7 @@ impl Session {
             || self.trancount != 0
             || self.tx_had_ddl
             || !self.tx_staged_ops.is_empty()
+            || self.has_nondefault_planner_set_options()
             || self.identity_insert_table.is_some()
             || self.trigger_depth > 0
             || !self.user_stack.is_empty()

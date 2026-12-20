@@ -23,6 +23,25 @@ fn project_identity(
     )
 }
 
+fn insert_limit(
+    stmt: &InsertStmt,
+    ctx: &mut BindContext<'_>,
+    source_rows: Option<usize>,
+) -> Result<Option<String>, SqlError> {
+    let rc = ctx.vars.rowcount_limit();
+    let Some(top) = &stmt.top else { return Ok((rc > 0).then(|| rc.to_string())); };
+    let raw = lower_expr(&top.expr, ctx, &[])?.sql;
+    let count = if top.percent {
+        match source_rows {
+            Some(n) => format!("tsql_top_limit({raw}, {n})"),
+            None => format!("(SELECT tsql_top_limit({raw}, COUNT(*)) FROM __pql_insert)"),
+        }
+    } else {
+        format!("tsql_top_limit({raw})")
+    };
+    Ok(Some(if rc > 0 { format!("MIN({count}, {rc})") } else { count }))
+}
+
 pub fn bind_insert(
     stmt: &InsertStmt,
     conn: &Connection,
@@ -97,7 +116,18 @@ pub fn bind_insert_with_identity(
     let source = empty_row.as_ref().unwrap_or(&stmt.source);
     match source {
         InsertSource::DefaultValues => {
-            sql.push_str(" DEFAULT VALUES");
+            if stmt.top.is_some() {
+                // SQLite DEFAULT VALUES has no LIMIT. Supplying NULL to an
+                // unshadowed rowid alias keeps every declared default intact.
+                let alias = ["rowid", "_rowid_", "oid"].into_iter()
+                    .find(|a| !cols.iter().any(|c| c.name.eq_ignore_ascii_case(a)))
+                    .ok_or_else(|| SqlError::internal("No rowid alias for limited DEFAULT VALUES."))?;
+                if let Some(limit) = insert_limit(stmt, &mut ctx, Some(1))? {
+                    sql.push_str(&format!(" ({alias}) SELECT NULL LIMIT {limit}"));
+                }
+            } else {
+                sql.push_str(" DEFAULT VALUES");
+            }
         }
         InsertSource::Values(rows) => {
             // Infer the VALUES relation before converting to the destination.
@@ -183,18 +213,7 @@ pub fn bind_insert_with_identity(
                 }
                 row_sqls.push(format!("({})", vals.join(", ")));
             }
-            if let Some(top) = &stmt.top {
-                let raw_limit = lower_expr(&top.expr, &mut ctx, &[])?.sql;
-                let limit_sql = if top.percent {
-                    format!(
-                        "tsql_top_limit({raw_limit}, {})",
-                        row_sqls.len()
-                    )
-                } else if matches!(&*top.expr, Expr::Int(_)) {
-                    raw_limit
-                } else {
-                    format!("tsql_top_limit({raw_limit})")
-                };
+            if let Some(limit_sql) = insert_limit(stmt, &mut ctx, Some(row_sqls.len()))? {
                 let limited = format!("SELECT * FROM (VALUES {}) LIMIT {limit_sql}", row_sqls.join(", "));
                 let projected = project_identity(limited, &mut col_names, explicit_ident);
                 sql.push_str(&format!(" ({}) {projected}", col_names.join(", ")));
@@ -256,22 +275,20 @@ pub fn bind_insert_with_identity(
             }
 
             proj.extend(def_exprs);
+            let limit = insert_limit(stmt, &mut ctx, None)?;
+            // Count the same source rows we insert. Evaluate defaults and
+            // target conversions only for rows selected by the limit.
+            let materialize = if stmt.top.as_ref().is_some_and(|top| top.percent) {
+                "MATERIALIZED "
+            } else {
+                ""
+            };
             let mut inner_sel = format!(
-                "SELECT {} FROM (WITH __pql_insert({}) AS ({}) SELECT * FROM __pql_insert)",
-                proj.join(", "), aliases.join(", "), sub.sql
+                "WITH __pql_insert({}) AS {materialize}({}) SELECT {} FROM __pql_insert",
+                aliases.join(", "), sub.sql, proj.join(", ")
             );
-            if let Some(top) = &stmt.top {
-                let raw_limit = lower_expr(&top.expr, &mut ctx, &[])?.sql;
-                let limit_sql = if top.percent {
-                    format!(
-                        "(SELECT tsql_top_limit({raw_limit}, COUNT(*)) FROM ({inner_sel}))"
-                    )
-                } else if matches!(&*top.expr, Expr::Int(_)) {
-                    raw_limit
-                } else {
-                    format!("tsql_top_limit({raw_limit})")
-                };
-                inner_sel = format!("SELECT * FROM ({inner_sel}) LIMIT {limit_sql}");
+            if let Some(limit) = limit {
+                inner_sel.push_str(&format!(" LIMIT {limit}"));
             }
             let inner_sel = project_identity(inner_sel, &mut col_names, explicit_ident);
             sql.push_str(&format!(" ({}) {inner_sel}", col_names.join(", ")));

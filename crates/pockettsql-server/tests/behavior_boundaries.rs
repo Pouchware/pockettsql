@@ -1601,3 +1601,25 @@ fn rollback_restores_rows_without_recycling_observed_tokens() {
         assert_eq!(tokens[3], tokens[4]);
     }
 }
+
+#[test]
+fn named_savepoints_cannot_shadow_transaction_rollback() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE RootGuard(k INT PRIMARY KEY, rv ROWVERSION)").unwrap();
+    for mode in ["READ COMMITTED", "SERIALIZABLE"] {
+        let out = s.execute_batch(&format!("SET TRANSACTION ISOLATION LEVEL {mode};
+            BEGIN TRAN;
+            INSERT RootGuard(k) VALUES(1);
+            SAVE TRAN __pql_tx_root;
+            INSERT RootGuard(k) VALUES(2);
+            ROLLBACK TRAN __pql_tx_root;
+            SELECT COUNT(*) FROM RootGuard;
+            ROLLBACK;
+            SELECT COUNT(*) FROM RootGuard")).unwrap();
+        let sets: Vec<_> = out.into_iter().filter_map(|o| match o {
+            ExecOutput::ResultSet(r) => Some(r.rows), _ => None,
+        }).collect();
+        assert_eq!(sets, [vec![vec![SqlValue::Int(1)]], vec![vec![SqlValue::Int(0)]]]);
+    }
+}

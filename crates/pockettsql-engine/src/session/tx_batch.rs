@@ -348,7 +348,7 @@ impl Session {
                 self.isolation_level,
                 IsolationLevel::Snapshot | IsolationLevel::RepeatableRead | IsolationLevel::Serializable
             ) {
-                retry_busy(|| self.conn.execute_batch("BEGIN DEFERRED"))
+                retry_busy(|| self.begin_storage(false))
                     .map_err(|e| self.map_sqlite_err(e))?;
                 self.tx_sqlite_active = true;
             } else {
@@ -457,7 +457,7 @@ impl Session {
             self.tx_staged_ops.push(StagedTxOp::Savepoint(name.to_string()));
         } else {
             self.conn
-                .execute_batch(&format!("SAVEPOINT \"{}\"", name.replace('"', "\"\"")))
+                .execute_batch(&format!("SAVEPOINT \"__pql_user_{}\"", name.replace('"', "\"\"")))
                 .map_err(|e| self.map_sqlite_err(e))?;
         }
         Ok(())
@@ -531,6 +531,32 @@ impl Session {
         Ok(())
     }
 
+    // Keep SQLite's write lock until rollback and allocation retention are
+    // both durable. Only the counter writes after ROLLBACK TO may commit.
+    fn rollback_storage(&self) -> Result<(), SqlError> {
+        let result = (|| {
+            let Some(snapshot) = self.allocation_counters().map_err(|e| self.map_sqlite_err(e))? else {
+                return self.conn.execute_batch("ROLLBACK").map_err(|e| self.map_sqlite_err(e));
+            };
+            self.conn.execute_batch("ROLLBACK TO __pql_tx_root").map_err(|e| self.map_sqlite_err(e))?;
+            self.retain_allocation_counters(Ok(Some(snapshot)))?;
+            retry_busy(|| self.conn.execute_batch("COMMIT")).map_err(|e| self.map_sqlite_err(e))
+        })();
+        if result.is_err() && !self.conn.is_autocommit() {
+            self.conn.execute_batch("ROLLBACK").map_err(|e| self.map_sqlite_err(e))?;
+        }
+        result
+    }
+
+    pub(super) fn begin_storage(&self, immediate: bool) -> rusqlite::Result<()> {
+        self.conn.execute_batch(if immediate { "BEGIN IMMEDIATE" } else { "BEGIN DEFERRED" })?;
+        if let Err(error) = self.conn.execute_batch("SAVEPOINT __pql_tx_root") {
+            self.conn.execute_batch("ROLLBACK")?;
+            return Err(error);
+        }
+        Ok(())
+    }
+
     pub fn rollback_tx(&mut self, savepoint: Option<&str>) -> Result<(), SqlError> {
         if self.trancount <= 0 {
             return Err(SqlError::new(
@@ -547,7 +573,7 @@ impl Session {
                 let escaped = sp.replace('"', "\"\"");
                 match self
                     .conn
-                    .execute_batch(&format!("ROLLBACK TO SAVEPOINT \"{escaped}\""))
+                    .execute_batch(&format!("ROLLBACK TO SAVEPOINT \"__pql_user_{escaped}\""))
                 {
                     Ok(()) => {
                         self.restore_table_vars(tv_snap);
@@ -595,14 +621,17 @@ impl Session {
         }
         let mut retained = Ok(());
         if self.tx_sqlite_active {
-            let counters = self.allocation_counters();
             let tv_snap = self.snapshot_table_vars();
-            self.conn.execute_batch("ROLLBACK").map_err(|e| self.map_sqlite_err(e))?;
+            retained = self.rollback_storage();
+            if !self.conn.is_autocommit() {
+                self.xact_uncommittable = true;
+                return retained.and(Err(SqlError::internal("Storage rollback still active.")));
+            }
             self.tx_sqlite_active = false;
             let _ = self.conn.execute_batch("PRAGMA foreign_keys = ON;");
             self.restore_table_vars(tv_snap);
             let reconciled = self.reconcile_temp_tables();
-            retained = reconciled.and(self.retain_allocation_counters(counters));
+            retained = retained.and(reconciled);
         }
         self.trancount = 0;
         self.outer_tx_name = None;
@@ -1347,15 +1376,23 @@ impl Session {
         if self.trancount > 0 && !self.tx_sqlite_active {
             self.materialize_tx_to_sqlite()?;
         }
-        self.conn.execute_batch("SAVEPOINT __pql_statement").map_err(|e| self.map_sqlite_err(e))?;
+        // Acquire the writer before reading transition rows. Retrying a late
+        // lock upgrade would require replaying arbitrary statement effects.
+        let outer = self.conn.is_autocommit();
+        if outer {
+            retry_busy_cancellable(&self.cancel_flag, || self.conn.execute_batch("BEGIN IMMEDIATE"))
+                .map_err(|e| self.map_sqlite_err(e))?;
+        } else {
+            self.conn.execute_batch("SAVEPOINT __pql_statement").map_err(|e| self.map_sqlite_err(e))?;
+        }
         let start = outputs.len();
         let result = execute(self, outputs).and_then(|()| {
-            self.conn.execute_batch("RELEASE __pql_statement").map_err(|e| self.map_sqlite_err(e))
+            self.conn.execute_batch(if outer { "COMMIT" } else { "RELEASE __pql_statement" }).map_err(|e| self.map_sqlite_err(e))
         });
         if result.is_err() {
             outputs.truncate(start);
             if !self.conn.is_autocommit()
-                && let Err(e) = self.conn.execute_batch("ROLLBACK TO __pql_statement; RELEASE __pql_statement")
+                && let Err(e) = self.conn.execute_batch(if outer { "ROLLBACK" } else { "ROLLBACK TO __pql_statement; RELEASE __pql_statement" })
             {
                 self.xact_uncommittable = self.trancount > 0;
                 return Err(self.map_sqlite_err(e));
@@ -1370,7 +1407,7 @@ impl Session {
         if self.tx_sqlite_active {
             return Ok(());
         }
-        retry_busy_cancellable(&self.cancel_flag, || self.conn.execute_batch("BEGIN IMMEDIATE;"))
+        retry_busy_cancellable(&self.cancel_flag, || self.begin_storage(true))
             .map_err(|e| self.map_sqlite_err(e))?;
         self.tx_sqlite_active = true;
         // The SQLite transaction is fresh. On replay failure discard the entire
@@ -1396,7 +1433,7 @@ impl Session {
                 StagedTxOp::Savepoint(name) => {
                     let escaped = name.replace('"', "\"\"");
                     self.conn
-                        .execute_batch(&format!("SAVEPOINT \"{escaped}\""))
+                        .execute_batch(&format!("SAVEPOINT \"__pql_user_{escaped}\""))
                         .map_err(|e| self.map_sqlite_err(e))?;
                 }
                 StagedTxOp::Write(w) => {

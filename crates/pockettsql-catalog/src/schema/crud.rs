@@ -35,9 +35,7 @@ pub fn sync_databases_cache(
         }
     }
 
-    conn.execute_batch("BEGIN IMMEDIATE;")
-        .map_err(|e| SqlError::internal(e.to_string()))?;
-    let res = (|| -> Result<(), SqlError> {
+    catalog_transaction(conn, |conn| {
         conn.execute("DELETE FROM __sys_databases_cache", [])
             .map_err(|e| SqlError::internal(e.to_string()))?;
         for (id, name, created, compat) in dbs {
@@ -48,16 +46,7 @@ pub fn sync_databases_cache(
             .map_err(|e| SqlError::internal(e.to_string()))?;
         }
         Ok(())
-    })();
-    match res {
-        Ok(()) => conn
-            .execute_batch("COMMIT;")
-            .map_err(|e| SqlError::internal(e.to_string())),
-        Err(e) => {
-            let _ = conn.execute_batch("ROLLBACK;");
-            Err(e)
-        }
-    }
+    })
 }
 
 pub fn sync_server_principals_cache(
@@ -96,12 +85,7 @@ pub fn sync_server_principals_cache(
         }
     }
 
-    let managed_tx = conn.is_autocommit();
-    if managed_tx {
-        conn.execute_batch("BEGIN IMMEDIATE;")
-            .map_err(|e| SqlError::internal(e.to_string()))?;
-    }
-    let res = (|| -> Result<(), SqlError> {
+    let refresh = |conn: &Connection| -> Result<(), SqlError> {
         conn.execute("DELETE FROM __sys_server_principals_cache", [])
             .map_err(|e| SqlError::internal(e.to_string()))?;
         for (pid, name, is_disabled, default_db, create_date) in rows {
@@ -112,19 +96,11 @@ pub fn sync_server_principals_cache(
             .map_err(|e| SqlError::internal(e.to_string()))?;
         }
         Ok(())
-    })();
-    if managed_tx {
-        match res {
-            Ok(()) => conn
-                .execute_batch("COMMIT;")
-                .map_err(|e| SqlError::internal(e.to_string())),
-            Err(e) => {
-                let _ = conn.execute_batch("ROLLBACK;");
-                Err(e)
-            }
-        }
+    };
+    if conn.is_autocommit() {
+        catalog_transaction(conn, refresh)
     } else {
-        res
+        refresh(conn)
     }
 }
 
@@ -269,9 +245,7 @@ pub fn sync_servers_cache(conn: &Connection, servers: &[ServerCacheRow]) -> Resu
         }
     }
 
-    conn.execute_batch("BEGIN IMMEDIATE;")
-        .map_err(|e| SqlError::internal(e.to_string()))?;
-    let res = (|| -> Result<(), SqlError> {
+    catalog_transaction(conn, |conn| {
         conn.execute("DELETE FROM __sys_servers_cache", [])
             .map_err(|e| SqlError::internal(e.to_string()))?;
         for (id, name, product, provider, data_source, catalog, is_linked) in servers {
@@ -282,16 +256,7 @@ pub fn sync_servers_cache(conn: &Connection, servers: &[ServerCacheRow]) -> Resu
             .map_err(|e| SqlError::internal(e.to_string()))?;
         }
         Ok(())
-    })();
-    match res {
-        Ok(()) => conn
-            .execute_batch("COMMIT;")
-            .map_err(|e| SqlError::internal(e.to_string())),
-        Err(e) => {
-            let _ = conn.execute_batch("ROLLBACK;");
-            Err(e)
-        }
-    }
+    })
 }
 
 pub fn sync_linked_logins_cache(
@@ -329,9 +294,7 @@ pub fn sync_linked_logins_cache(
         }
     }
 
-    conn.execute_batch("BEGIN IMMEDIATE;")
-        .map_err(|e| SqlError::internal(e.to_string()))?;
-    let res = (|| -> Result<(), SqlError> {
+    catalog_transaction(conn, |conn| {
         conn.execute("DELETE FROM __sys_linked_logins_cache", [])
             .map_err(|e| SqlError::internal(e.to_string()))?;
         for (server_id, local_pid, uses_self, rmt_name) in rows {
@@ -342,16 +305,7 @@ pub fn sync_linked_logins_cache(
             .map_err(|e| SqlError::internal(e.to_string()))?;
         }
         Ok(())
-    })();
-    match res {
-        Ok(()) => conn
-            .execute_batch("COMMIT;")
-            .map_err(|e| SqlError::internal(e.to_string())),
-        Err(e) => {
-            let _ = conn.execute_batch("ROLLBACK;");
-            Err(e)
-        }
-    }
+    })
 }
 
 pub fn ensure_schema(conn: &Connection, schema_name: &str) -> Result<i64, SqlError> {
@@ -1431,3 +1385,29 @@ pub fn find_active_rls_policies(
     Ok(out)
 }
 
+
+#[test]
+fn busy_cache_commit_releases_writer_and_preserves_previous_snapshot() {
+    let dir = std::env::temp_dir().join(format!("pql_busy_cache_{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("cache.db");
+    {
+        let writer = Connection::open(&path).unwrap();
+        writer.busy_timeout(std::time::Duration::ZERO).unwrap();
+        writer.execute_batch("PRAGMA journal_mode=DELETE;
+            CREATE TABLE __sys_databases_cache(database_id INTEGER, name TEXT, create_date TEXT, compatibility_level INTEGER);
+            INSERT INTO __sys_databases_cache VALUES(1,'old','2020',150);").unwrap();
+        let reader = Connection::open(&path).unwrap();
+        reader.execute_batch("BEGIN; SELECT * FROM __sys_databases_cache;").unwrap();
+        let replacement = [(2, "new".to_owned(), "2026".to_owned(), 160)];
+        let err = sync_databases_cache(&writer, &replacement).unwrap_err();
+        assert!(err.message.contains("Failed to commit catalog transaction"), "{err:?}");
+        assert!(writer.is_autocommit());
+        let name = || writer.query_row("SELECT name FROM __sys_databases_cache", [], |r| r.get::<_, String>(0)).unwrap();
+        assert_eq!(name(), "old");
+        reader.execute_batch("COMMIT; BEGIN IMMEDIATE; ROLLBACK;").unwrap();
+        sync_databases_cache(&writer, &replacement).unwrap();
+        assert_eq!(name(), "new");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

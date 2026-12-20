@@ -1061,3 +1061,17 @@ Ordinary ALTER retains the referenced-table guard.
 Verify filtered and nullable keys, computed columns, cyclic and composite FK migrations, explicit
 index collations, SELECT * and SELECT INTO independently. Measure startup
 cost on large legacy files and validate against live SQL Server.
+
+### Catalog transaction failures
+
+Master bootstrap, database catalog initialization and the four cache
+refreshes that own immediate transactions share one rollback guard.
+A failed COMMIT may leave the transaction open. Roll it back explicitly,
+surface cleanup errors and retain the guard for unwinding. A local deferred
+foreign key failure at COMMIT verifies rollback of both DDL and inserted
+rows, autocommit restoration and a retry on the same connection.
+Principal refresh inside an existing transaction still belongs to its caller.
+A pinned reader in DELETE journal mode forces a busy cache COMMIT.
+The previous snapshot survives, another connection can acquire the writer
+lock and a retry publishes the new cache. Injected I/O failures during
+rollback remain pending. This is local storage evidence only.

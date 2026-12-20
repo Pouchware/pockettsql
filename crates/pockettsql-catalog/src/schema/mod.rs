@@ -155,9 +155,7 @@ pub fn physical_table_name(schema: &str, table: &str) -> String {
 
 
 pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
-    conn.execute_batch("BEGIN IMMEDIATE;")
-        .map_err(|e| SqlError::internal(format!("Failed to begin catalog init: {e}")))?;
-    let res = (|| -> Result<(), SqlError> {
+    catalog_transaction(conn, |conn| {
         tables_ddl::create_catalog_tables(conn)?;
         offset_keys::upgrade(conn)?;
         identity::upgrade(conn)?;
@@ -167,16 +165,50 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
         tables_ddl::seed_time_zones(conn)?;
         tables_ddl::seed_principals(conn)?;
         Ok(())
-    })();
-    match res {
-        Ok(()) => conn
-            .execute_batch("COMMIT;")
-            .map_err(|e| SqlError::internal(format!("Failed to commit catalog init: {e}"))),
-        Err(e) => {
-            let _ = conn.execute_batch("ROLLBACK;");
-            Err(e)
+    })
+}
+
+pub(crate) fn catalog_transaction(
+    conn: &Connection,
+    initialize: impl FnOnce(&Connection) -> Result<(), SqlError>,
+) -> Result<(), SqlError> {
+    // Keep a rollback guard alive through COMMIT. Deferred constraints or
+    // lock contention can reject COMMIT while leaving the transaction open.
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| SqlError::internal(format!("Failed to begin catalog transaction: {e}")))?;
+    let result = initialize(&tx).and_then(|()| {
+        tx.execute_batch("COMMIT;")
+            .map_err(|e| SqlError::internal(format!("Failed to commit catalog transaction: {e}")))
+    });
+    if let Err(cause) = result {
+        if !tx.is_autocommit() {
+            tx.rollback().map_err(|e| {
+                SqlError::internal(format!("{} Catalog rollback also failed: {e}", cause.message))
+            })?;
         }
+        return Err(cause);
     }
+    Ok(())
+}
+
+#[test]
+fn catalog_commit_failure_restores_connection_and_schema() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch("PRAGMA foreign_keys=ON;
+        CREATE TABLE parent(id INTEGER PRIMARY KEY);
+        CREATE TABLE child(pid INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED);").unwrap();
+    let error = catalog_transaction(&db, |conn| {
+        conn.execute_batch("CREATE TABLE staging(id INTEGER); INSERT INTO child VALUES(7);").unwrap();
+        Ok(())
+    }).unwrap_err();
+    assert!(error.message.contains("Failed to commit catalog transaction"));
+    assert!(db.is_autocommit());
+    catalog_transaction(&db, |conn| {
+        conn.execute_batch("CREATE TABLE staging(id INTEGER);").unwrap();
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM child", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0);
+        Ok(())
+    }).unwrap();
 }
 
 /// A declared column can hide any of SQLite's three names for its storage

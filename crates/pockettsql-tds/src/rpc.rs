@@ -1,4 +1,4 @@
-use chrono::{Duration, NaiveDate, NaiveDateTime, NaiveTime};
+use chrono::{Duration, NaiveDate, NaiveDateTime};
 use pockettsql_engine::{FastRpcVal, RpcCall, RpcParam};
 use pockettsql_types::{SqlDecimal, SqlError, SqlType, SqlValue, guid_from_bytes_le};
 
@@ -327,17 +327,15 @@ pub fn parse_tds_type_info(buf: &[u8], pos: &mut usize) -> Result<TdsWireType, S
             Ok(TdsWireType { utf8: false, type_id, max_len: max_len.into(), precision, scale: 4, is_plp: false, sql_type })
         }
         0x28 => Ok(TdsWireType { utf8: false, type_id, max_len: 3, precision: 10, scale: 0, is_plp: false, sql_type: SqlType::Date }),
-        0x29 => {
+        0x29..=0x2B => {
             let scale = read_u8(buf, pos)?;
-            Ok(TdsWireType { utf8: false, type_id, max_len: 5, precision: 16, scale, is_plp: false, sql_type: SqlType::Time(scale) })
-        }
-        0x2A => {
-            let scale = read_u8(buf, pos)?;
-            Ok(TdsWireType { utf8: false, type_id, max_len: 8, precision: 27, scale, is_plp: false, sql_type: SqlType::DateTime2(scale) })
-        }
-        0x2B => {
-            let scale = read_u8(buf, pos)?;
-            Ok(TdsWireType { utf8: false, type_id, max_len: 10, precision: 34, scale, is_plp: false, sql_type: SqlType::DateTimeOffset(scale) })
+            let (sql_type, suffix, precision) = match type_id {
+                0x29 => (SqlType::Time(scale), 0, 16),
+                0x2A => (SqlType::DateTime2(scale), 3, 27),
+                _ => (SqlType::DateTimeOffset(scale), 5, 34),
+            };
+            let max_len = u32::from(crate::temporal::width(scale)? + suffix);
+            Ok(TdsWireType { utf8: false, type_id, max_len, precision, scale, is_plp: false, sql_type })
         }
         0x6F => {
             let max_len = read_u8(buf, pos)? as u32;
@@ -538,57 +536,10 @@ pub fn read_tds_type_value(
             };
             decode_money(&wire.sql_type, read_slice(buf, pos, len)?)
         }
-        0x28 => {
-            let val_len = read_u8(buf, pos)?;
-            if val_len == 0 {
-                return Ok(SqlValue::Null);
-            }
-            let b = read_exact::<3>(buf, pos)?;
-            let days = u32::from_le_bytes([b[0], b[1], b[2], 0]);
-            let d = date_from_days_0001(days)?;
-            Ok(SqlValue::Date(d))
-        }
-        0x29 => {
-            let val_len = read_u8(buf, pos)?;
-            if val_len == 0 {
-                return Ok(SqlValue::Null);
-            }
-            let b = read_slice(buf, pos, val_len as usize)?;
-            let t = time_from_ticks(b, wire.scale);
-            Ok(SqlValue::DateTime2(NaiveDateTime::new(
-                NaiveDate::from_ymd_opt(1900, 1, 1).unwrap(),
-                t,
-            )))
-        }
-        0x2A => {
-            let val_len = read_u8(buf, pos)?;
-            if val_len == 0 {
-                return Ok(SqlValue::Null);
-            }
-            let time_len = (val_len as usize).saturating_sub(3);
-            let tb = read_slice(buf, pos, time_len)?;
-            let db = read_exact::<3>(buf, pos)?;
-            let days = u32::from_le_bytes([db[0], db[1], db[2], 0]);
-            let d = date_from_days_0001(days)?;
-            let t = time_from_ticks(tb, wire.scale);
-            Ok(SqlValue::DateTime2(NaiveDateTime::new(d, t)))
-        }
-        0x2B => {
-            let val_len = read_u8(buf, pos)?;
-            if val_len == 0 {
-                return Ok(SqlValue::Null);
-            }
-            let time_len = (val_len as usize).saturating_sub(5);
-            let tb = read_slice(buf, pos, time_len)?;
-            let db = read_exact::<3>(buf, pos)?;
-            let offset_minutes = read_i16(buf, pos)?;
-            let days = u32::from_le_bytes([db[0], db[1], db[2], 0]);
-            let d = date_from_days_0001(days)?;
-            let t = time_from_ticks(tb, wire.scale);
-            Ok(SqlValue::DateTimeOffset {
-                dt: NaiveDateTime::new(d, t),
-                offset_minutes,
-            })
+        0x28..=0x2B => {
+            let len = read_u8(buf, pos)?;
+            if len == 0 { return Ok(SqlValue::Null); }
+            crate::temporal::decode(&wire.sql_type, read_slice(buf, pos, usize::from(len))?)
         }
         0x6F => {
             let val_len = read_u8(buf, pos)?;
@@ -668,14 +619,7 @@ pub fn read_tds_type_value(
     }
 }
 
-fn date_from_days_0001(days: u32) -> Result<NaiveDate, SqlError> {
-    let epoch = NaiveDate::from_ymd_opt(1, 1, 1).unwrap();
-    epoch
-        .checked_add_days(chrono::Days::new(days as u64))
-        .ok_or_else(|| SqlError::conversion_failed(&days.to_string(), "date"))
-}
-
-fn decode_ssvariant(base_id: u8, props: &[u8], data: &[u8]) -> Result<SqlValue, SqlError> {
+pub(crate) fn decode_ssvariant(base_id: u8, props: &[u8], data: &[u8]) -> Result<SqlValue, SqlError> {
     let (bt, val) = match base_id {
         0x32 => (SqlType::Bit, SqlValue::Bit(data.first().copied().unwrap_or(0) != 0)),
         0x30 => (SqlType::TinyInt, SqlValue::TinyInt(data.first().copied().unwrap_or(0))),
@@ -729,40 +673,16 @@ fn decode_ssvariant(base_id: u8, props: &[u8], data: &[u8]) -> Result<SqlValue, 
             SqlType::VarBinary(Some(data.len().clamp(1, 8000) as u16)),
             SqlValue::Binary(data.to_vec()),
         ),
-        0x28 if data.len() >= 3 => {
-            let days = u32::from_le_bytes([data[0], data[1], data[2], 0]);
-            (SqlType::Date, SqlValue::Date(date_from_days_0001(days)?))
-        }
-        0x29 if !data.is_empty() => {
-            let scale = props.first().copied().unwrap_or(7).min(7);
-            let t = time_from_ticks(data, scale);
-            let dt = chrono::NaiveDate::from_ymd_opt(1900, 1, 1)
-                .unwrap()
-                .and_time(t);
-            (SqlType::Time(scale), SqlValue::DateTime2(dt))
-        }
-        0x2A if data.len() >= 6 => {
-            let scale = props.first().copied().unwrap_or(7).min(7);
-            let tlen = data.len() - 3;
-            let t = time_from_ticks(&data[..tlen], scale);
-            let days = u32::from_le_bytes([data[tlen], data[tlen + 1], data[tlen + 2], 0]);
-            let d = date_from_days_0001(days)?;
-            (SqlType::DateTime2(scale), SqlValue::DateTime2(d.and_time(t)))
-        }
-        0x2B if data.len() >= 8 => {
-            let scale = props.first().copied().unwrap_or(7).min(7);
-            let tlen = data.len() - 5;
-            let t = time_from_ticks(&data[..tlen], scale);
-            let days = u32::from_le_bytes([data[tlen], data[tlen + 1], data[tlen + 2], 0]);
-            let d = date_from_days_0001(days)?;
-            let offset_minutes = i16::from_le_bytes([data[tlen + 3], data[tlen + 4]]);
-            (
-                SqlType::DateTimeOffset(scale),
-                SqlValue::DateTimeOffset {
-                    dt: d.and_time(t),
-                    offset_minutes,
-                },
-            )
+        0x28..=0x2B => {
+            let ty = match (base_id, props) {
+                (0x28, []) => SqlType::Date,
+                (0x29, [s]) => SqlType::Time(*s),
+                (0x2A, [s]) => SqlType::DateTime2(*s),
+                (0x2B, [s]) => SqlType::DateTimeOffset(*s),
+                _ => return Err(SqlError::syntax("Invalid temporal variant properties.", 1)),
+            };
+            let value = crate::temporal::decode(&ty, data)?;
+            (ty, value)
         }
         0x3A if data.len() >= 4 => {
             let days = u16::from_le_bytes([data[0], data[1]]) as i64;
@@ -796,19 +716,6 @@ fn decode_ssvariant(base_id: u8, props: &[u8], data: &[u8]) -> Result<SqlValue, 
         base_type: Box::new(bt),
         value: Box::new(val),
     })
-}
-
-fn time_from_ticks(bytes: &[u8], scale: u8) -> NaiveTime {
-    let mut raw: u64 = 0;
-    for (i, &b) in bytes.iter().take(8).enumerate() {
-        raw |= (b as u64) << (i * 8);
-    }
-    let scale_pow = 10_u64.pow((7_u8.saturating_sub(scale)) as u32);
-    let ticks_100ns = raw.saturating_mul(scale_pow);
-    let total_secs = (ticks_100ns / 10_000_000) as u32;
-    let nanos = ((ticks_100ns % 10_000_000) * 100) as u32;
-    NaiveTime::from_num_seconds_from_midnight_opt(total_secs.min(86_399), nanos)
-        .unwrap_or_else(|| NaiveTime::from_hms_opt(0, 0, 0).unwrap())
 }
 
 fn read_plp(buf: &[u8], pos: &mut usize) -> Result<Option<Vec<u8>>, SqlError> {
@@ -1144,42 +1051,12 @@ fn parse_fast_scalar_param(
                 Some(FastRpcSlot::BinRange(start, len as usize))
             }
         }
-        0x28 => {
-            let vlen = read_u8(buf, pos).ok()?;
-            if vlen == 0 {
-                return Some(FastRpcSlot::Null);
-            }
-            let b = read_slice(buf, pos, 3).ok()?;
-            let mut dbytes = [0u8; 4];
-            dbytes[..3].copy_from_slice(b);
-            let days = u32::from_le_bytes(dbytes) as i64;
-            let epoch = NaiveDate::from_ymd_opt(1, 1, 1)?;
-            let d = epoch + Duration::days(days);
-            Some(FastRpcSlot::Date(d))
-        }
-        0x2A => {
-            let vlen = read_u8(buf, pos).ok()?;
-            if vlen == 0 {
-                return Some(FastRpcSlot::Null);
-            }
-            let time_bytes_len = vlen.saturating_sub(3) as usize;
-            let tslice = read_slice(buf, pos, time_bytes_len).ok()?;
-            let dslice = read_slice(buf, pos, 3).ok()?;
-            let mut tbytes = [0u8; 8];
-            tbytes[..time_bytes_len.min(8)].copy_from_slice(&tslice[..time_bytes_len.min(8)]);
-            let raw_ticks = u64::from_le_bytes(tbytes);
-            let scale_div = 10_u64.pow((7_u8.saturating_sub(wire.scale)) as u32);
-            let ticks_100ns = raw_ticks * scale_div;
-            let secs = (ticks_100ns / 10_000_000) as u32;
-            let nanos = ((ticks_100ns % 10_000_000) * 100) as u32;
-            let mut dbytes = [0u8; 4];
-            dbytes[..3].copy_from_slice(dslice);
-            let days = u32::from_le_bytes(dbytes) as i64;
-            let epoch = NaiveDate::from_ymd_opt(1, 1, 1)?;
-            let d = epoch + Duration::days(days);
-            let t = NaiveTime::from_num_seconds_from_midnight_opt(secs, nanos)?;
-            Some(FastRpcSlot::DateTime2(NaiveDateTime::new(d, t)))
-        }
+        0x28 | 0x2A => match read_tds_type_value(buf, pos, wire).ok()? {
+            SqlValue::Null => Some(FastRpcSlot::Null),
+            SqlValue::Date(d) => Some(FastRpcSlot::Date(d)),
+            SqlValue::DateTime2(dt) => Some(FastRpcSlot::DateTime2(dt)),
+            _ => None,
+        },
         _ => None,
     }
 }

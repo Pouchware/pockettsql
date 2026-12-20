@@ -785,46 +785,32 @@ pub(super) fn register_string_and_convert_udfs(
             return Ok(Arg(0));
         }
         let s = match raw {
-            ValueRef::Text(bytes) => String::from_utf8_lossy(bytes),
+            ValueRef::Text(bytes) => std::borrow::Cow::Borrowed(std::str::from_utf8(bytes)
+                .map_err(|_| tsql_udf_err(245, 16, 1, "Invalid UTF-8 in text assignment."))?),
             _ => std::borrow::Cow::Owned(value_ref_to_string(raw)),
         };
         let limit = ctx.get::<u16>(1)?;
         let unicode = ctx.get::<bool>(5)?;
         let fixed = ctx.get::<bool>(6)?;
-        let max_len = usize::from(limit);
-        let prefix = if unicode {
-            SqlType::NVarChar(Some(limit)).variable_text_prefix(&s).expect("bounded NVARCHAR")
-        } else if s.len() <= max_len {
-            &s
-        } else {
-            &s[..s.char_indices().nth(max_len).map_or(s.len(), |(i, _)| i)]
-        };
-        if !s[prefix.len()..].trim_matches(' ').is_empty() {
-            let db = rt_width.read().db_name.clone();
-            let stbl = value_ref_to_string(ctx.get_raw(2));
-            let col = value_ref_to_string(ctx.get_raw(3));
-            let compat = ctx.get::<i64>(4)?;
-            if compat >= 150 {
-                let trunc = prefix;
+        let assigned = match SqlType::checked_text_width(&s, limit, unicode, fixed) {
+            Ok(text) => text,
+            Err(trunc) => {
+                if ctx.get::<i64>(4)? < 150 {
+                    return Err(tsql_udf_err(8152, 16, 30, "String or binary data would be truncated."));
+                }
+                let db = rt_width.read().db_name.clone();
+                let stbl = value_ref_to_string(ctx.get_raw(2));
+                let col = value_ref_to_string(ctx.get_raw(3));
                 return Err(tsql_udf_err(
-                    2628,
-                    16,
-                    1,
+                    2628, 16, 1,
                     format!(
                         "String or binary data would be truncated in table '{db}.{stbl}', column '{col}'. Truncated value: '{trunc}'."
                     ),
                 ));
             }
-            return Err(tsql_udf_err(8152, 16, 30, "String or binary data would be truncated."));
-        }
-        if fixed {
-            let used = if unicode { prefix.encode_utf16().count() } else { prefix.chars().count() };
-            let mut padded = prefix.to_owned();
-            padded.extend(std::iter::repeat_n(' ', max_len - used));
-            return Ok(Owned(Value::Text(padded)));
-        }
-        if prefix.len() != s.len() {
-            return Ok(Owned(Value::Text(prefix.to_owned())));
+        };
+        if fixed || assigned.len() != s.len() {
+            return Ok(Owned(Value::Text(assigned.into_owned())));
         }
         Ok(Arg(0))
     })?;

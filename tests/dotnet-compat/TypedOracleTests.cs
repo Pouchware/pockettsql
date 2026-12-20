@@ -531,6 +531,7 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
             await OutputAccess(conn, events);
             await ProcedureAssignments(conn, events);
             await CatalogScope(conn);
+            await AlterStorage(conn, contenderConnection: settings.ConnectionString, events);
             await using var contender = new SqlConnection(settings.ConnectionString);
             await contender.OpenAsync();
             await ContendedWrite(conn,contender,events);

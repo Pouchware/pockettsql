@@ -145,6 +145,8 @@ pub struct IndexSeekSpec {
 
 #[derive(Debug, Clone)]
 pub struct RelScanSpec {
+    /// Syntactic null extension for output metadata, before join reduction.
+    pub null_extended: bool,
     pub rel_idx: usize,
     pub table_meta: TableMeta,
     pub alias: String,

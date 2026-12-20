@@ -144,6 +144,7 @@ pub(super) fn build_plan_internal(
             }
         }
         rels.push(RelScanSpec {
+            null_extended: false,
             rel_idx,
             display_name: format!("{}.{}", ext.table_meta.schema_name, ext.table_meta.table_name),
             table_meta: ext.table_meta,
@@ -199,6 +200,7 @@ pub(super) fn build_plan_internal(
                 }
             }
             rels.push(RelScanSpec {
+                null_extended: false,
                 rel_idx: r_idx,
                 display_name: format!(
                     "{}.{}",
@@ -303,6 +305,7 @@ pub(super) fn build_plan_internal(
                     }
                 }
                 let mut sub_rel = RelScanSpec {
+                    null_extended: false,
                     rel_idx: sub_idx,
                     display_name: format!(
                         "{}.{}",
@@ -425,6 +428,7 @@ pub(super) fn build_plan_internal(
                     }
                 }
                 let mut sub_rel = RelScanSpec {
+                    null_extended: false,
                     rel_idx: sub_idx,
                     display_name: format!(
                         "{}.{}",
@@ -532,6 +536,10 @@ pub(super) fn build_plan_internal(
         )
         .or_else(|| resolve_and_canonicalize_expr(&dw, &rels, &mut referenced_cols))?;
         split_conjuncts(&can, &mut rels[rel_idx].base_filters);
+    }
+
+    for ri in compute_nullable_rels(&raw_joins, rels.len()) {
+        rels[ri].null_extended = true;
     }
 
     // Resolve projection, group_by, having, order_by, WHERE, and JOIN ON
@@ -972,30 +980,7 @@ pub(super) fn build_plan_internal(
     }
 
     // Recompute nullable_rels over compacted joins
-    nullable_rels = HashSet::new();
-    for (rj, _) in &compacted_joins {
-        match rj.join_op {
-            JoinOp::Left | JoinOp::AntiNullPad => {
-                nullable_rels.insert(rj.right_rel);
-            }
-            JoinOp::Right => {
-                for li in 0..rels.len() {
-                    if (rj.syn_lhs & (1 << li)) != 0 {
-                        nullable_rels.insert(li);
-                    }
-                }
-            }
-            JoinOp::Full => {
-                nullable_rels.insert(rj.right_rel);
-                for li in 0..rels.len() {
-                    if (rj.syn_lhs & (1 << li)) != 0 {
-                        nullable_rels.insert(li);
-                    }
-                }
-            }
-            JoinOp::Inner | JoinOp::Cross | JoinOp::Semi | JoinOp::Anti => {}
-        }
-    }
+    nullable_rels = compute_nullable_rels(compacted_joins.iter().map(|(join, _)| join), rels.len());
 
     // Build EquivalenceSet and partition WHERE / JOIN ON conjuncts
     let mut equiv = EquivalenceSet::new();
@@ -1458,7 +1443,7 @@ pub(super) fn build_plan_internal(
     Some((best_plan, rels))
 }
 
-fn compute_nullable_rels(joins: &[RawJoinInput], n_rels: usize) -> HashSet<usize> {
+fn compute_nullable_rels<'a>(joins: impl IntoIterator<Item = &'a RawJoinInput>, n_rels: usize) -> HashSet<usize> {
     let mut nulls = HashSet::new();
     for j in joins {
         match j.join_op {

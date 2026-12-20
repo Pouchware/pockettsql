@@ -1,6 +1,22 @@
 use pockettsql_parser::{SystemTimeClause, TableFuncCol, TableSample};
 use super::*;
 
+// Outer joins synthesize NULLs even for NOT NULL base columns. Widen
+// the result scope only, preserving catalog declarations and other aliases.
+fn extend_join_scope(left: &mut Vec<ScopeColumn>, mut right: Vec<ScopeColumn>, join: &JoinType) {
+    if matches!(join, JoinType::Right | JoinType::Full) {
+        for col in left.iter_mut() {
+            col.nullable = true;
+        }
+    }
+    if matches!(join, JoinType::Left | JoinType::Full | JoinType::OuterApply) {
+        for col in &mut right {
+            col.nullable = true;
+        }
+    }
+    left.extend(right);
+}
+
 pub(super) fn lower_table_ref(
     tref: &TableRef,
     ctx: &mut BindContext<'_>,
@@ -26,7 +42,7 @@ pub(super) fn lower_table_ref(
                 } => {
                     let (rsql, rscope) =
                         lower_apply_derived(query, alias, columns, ctx, &combined_outer)?;
-                    scope.extend(rscope);
+                    extend_join_scope(&mut scope, rscope, &j.join_type);
                     sql.push_str(&format!(" {join_kw} {rsql} ON 1=1"));
                     continue;
                 }
@@ -37,7 +53,7 @@ pub(super) fn lower_table_ref(
                 } => {
                     let (rsql, rscope) =
                         lower_apply_values(rows, alias, columns, ctx, &combined_outer)?;
-                    scope.extend(rscope);
+                    extend_join_scope(&mut scope, rscope, &j.join_type);
                     sql.push_str(&format!(" {join_kw} {rsql} ON 1=1"));
                     continue;
                 }
@@ -91,7 +107,7 @@ pub(super) fn lower_table_ref(
                             let qual = alias.clone().unwrap_or_else(|| tbl.to_string());
                             let (rsql, rscope) =
                                 lower_apply_derived(&rewritten, &qual, &[], ctx, &combined_outer)?;
-                            scope.extend(rscope);
+                            extend_join_scope(&mut scope, rscope, &j.join_type);
                             sql.push_str(&format!(" {join_kw} {rsql} ON 1=1"));
                             continue;
                         }
@@ -116,7 +132,7 @@ pub(super) fn lower_table_ref(
                                 ctx,
                                 &combined_outer,
                             )?;
-                            scope.extend(rscope);
+                            extend_join_scope(&mut scope, rscope, &j.join_type);
                             sql.push_str(&format!(" {join_kw} {rsql} ON 1=1"));
                             continue;
                         }
@@ -129,7 +145,7 @@ pub(super) fn lower_table_ref(
                             &combined_outer,
                         ) {
                             let (rsql, rscope) = res?;
-                            scope.extend(rscope);
+                            extend_join_scope(&mut scope, rscope, &j.join_type);
                             sql.push_str(&format!(" {join_kw} {rsql} ON 1=1"));
                             continue;
                         }
@@ -155,7 +171,7 @@ pub(super) fn lower_table_ref(
                             &qual,
                             ctx,
                         );
-                        scope.extend(rscope);
+                        extend_join_scope(&mut scope, rscope, &j.join_type);
                         sql.push_str(&format!(" {join_kw} {rsql} ON 1=1"));
                         continue;
                     }
@@ -172,7 +188,7 @@ pub(super) fn lower_table_ref(
             JoinType::OuterApply => "LEFT JOIN",
         };
         let (rsql, rscope) = lower_table_factor(&j.right, ctx, &scope)?;
-        scope.extend(rscope);
+        extend_join_scope(&mut scope, rscope, &j.join_type);
         sql.push_str(&format!(" {join_kw} {rsql}"));
         if let Some(on) = &j.on {
             let bon = lower_expr(on, ctx, &scope)?;

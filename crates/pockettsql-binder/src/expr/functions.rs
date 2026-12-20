@@ -312,6 +312,11 @@ pub(super) fn lower_function_call(
                 ctx.last_subquery_is_raw_json = false;
                 let be = lower_expr(e, ctx, scope)?;
                 arg_is_raw.push(crate::binder::expr_is_raw_json_in_ctx(e, ctx));
+                let be = if matches!(fn_upper.as_str(), "MIN" | "MAX") || distinct {
+                    be.with_key_collation()
+                } else {
+                    be
+                };
                 arg_sqls.push(be.sql);
                 arg_types.push(be.sql_type);
             }
@@ -1230,7 +1235,7 @@ pub(super) fn lower_function_call(
                 for o in ob {
                     let bo = lower_expr(&o.expr, ctx, scope)?;
                     let dir = if o.asc { "ASC" } else { "DESC" };
-                    o_sqls.push(format!("{} {dir}", bo.sql));
+                    o_sqls.push(format!("{} {dir}", bo.with_key_collation().sql));
                 }
                 format!(" ORDER BY {}", o_sqls.join(", "))
             } else {
@@ -1774,7 +1779,7 @@ pub(super) fn lower_function_call(
         if !resolved_w.partition_by.is_empty() {
             let mut p_sqls = Vec::new();
             for p in &resolved_w.partition_by {
-                p_sqls.push(lower_expr(p, ctx, scope)?.sql);
+                p_sqls.push(lower_expr(p, ctx, scope)?.with_key_collation().sql);
             }
             over_parts.push(format!("PARTITION BY {}", p_sqls.join(", ")));
         }
@@ -1783,7 +1788,7 @@ pub(super) fn lower_function_call(
             for o in &resolved_w.order_by {
                 let bo = lower_expr(&o.expr, ctx, scope)?;
                 let dir = if o.asc { "ASC" } else { "DESC" };
-                o_sqls.push(format!("{} {dir}", bo.sql));
+                o_sqls.push(format!("{} {dir}", bo.with_key_collation().sql));
             }
             over_parts.push(format!("ORDER BY {}", o_sqls.join(", ")));
         }
@@ -2101,7 +2106,7 @@ fn lower_percentile_fn(
         if !resolved_w.partition_by.is_empty() {
             let mut ps = Vec::new();
             for p in &resolved_w.partition_by {
-                ps.push(lower_expr(p, ctx, scope)?.sql);
+                ps.push(lower_expr(p, ctx, scope)?.with_key_collation().sql);
             }
             parts.push(format!("PARTITION BY {}", ps.join(", ")));
         }

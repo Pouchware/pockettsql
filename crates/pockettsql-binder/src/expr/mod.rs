@@ -27,6 +27,17 @@ pub struct BoundExpr {
     pub nullable: bool,
 }
 
+impl BoundExpr {
+    /// Computed decimals have no column declaration from which SQLite could
+    /// inherit numeric ordering. Attach it where a value becomes a key.
+    pub(crate) fn with_key_collation(mut self) -> Self {
+        if self.sql_type.is_decimal() {
+            self.sql = format!("({}) COLLATE TSQL_DECIMAL", self.sql);
+        }
+        self
+    }
+}
+
 fn checked_integer(sql: String, ty: &SqlType) -> String {
     match ty {
         SqlType::TinyInt | SqlType::SmallInt => format!("tsql_convert('{}', {sql}, 0, 0)", ty.serialize_spec()),

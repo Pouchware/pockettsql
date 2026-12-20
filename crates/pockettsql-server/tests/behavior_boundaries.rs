@@ -259,8 +259,11 @@ fn unicode_column_capacity_counts_utf16_units() {
 fn transaction_checks_writes_at_statement_time() {
     let engine = Engine::new(Instance::in_memory().unwrap());
     let mut s = engine.open_session("master", "sa").unwrap();
-    s.execute_batch("CREATE TABLE Timely(i TINYINT); INSERT Timely VALUES(7);
-        CREATE TABLE UniqueValue(i INT UNIQUE); INSERT UniqueValue VALUES(1)").unwrap();
+    s.execute_batch(
+        "CREATE TABLE Timely(i TINYINT); INSERT Timely VALUES(7);
+        CREATE TABLE UniqueValue(i INT UNIQUE); INSERT UniqueValue VALUES(1)",
+    )
+    .unwrap();
     for (stmt, expected) in [
         ("INSERT Timely VALUES(500)", 220),
         ("UPDATE Timely SET i=500", 220),
@@ -268,7 +271,11 @@ fn transaction_checks_writes_at_statement_time() {
         ("INSERT UniqueValue VALUES(1)", 2627),
     ] {
         s.execute_batch("BEGIN TRAN").unwrap();
-        assert_eq!(s.execute_batch(stmt).unwrap_err().number, expected, "{stmt}");
+        assert_eq!(
+            s.execute_batch(stmt).unwrap_err().number,
+            expected,
+            "{stmt}"
+        );
         s.execute_batch("ROLLBACK").unwrap();
     }
 }
@@ -280,7 +287,38 @@ fn nested_commit_preserves_explicit_savepoints() {
         let mut s = engine.open_session("master", "sa").unwrap();
         s.execute_batch(&format!("CREATE TABLE {table}; BEGIN TRAN; INSERT Marks VALUES(1); BEGIN TRAN; SAVE TRAN sp_1; INSERT Marks VALUES(2); COMMIT; ROLLBACK TRAN sp_1; COMMIT")).unwrap();
         let out = s.execute_batch("SELECT v FROM Marks").unwrap();
-        assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(r)
-            if r.rows == vec![vec![SqlValue::Int(1)]])), "{table} {out:?}");
+        assert!(
+            out.iter().any(|o| matches!(o, ExecOutput::ResultSet(r)
+            if r.rows == vec![vec![SqlValue::Int(1)]])),
+            "{table} {out:?}"
+        );
+    }
+}
+
+#[test]
+fn computed_decimal_keys_are_numeric() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    for order in ["d", "1", "CAST(v AS DECIMAL(20,4))"] {
+        let sql = format!(
+            "SELECT CAST(v AS DECIMAL(20,4)) AS d,
+            CAST(MAX(CAST(v AS DECIMAL(20,4))) OVER () AS INT) AS biggest,
+            ROW_NUMBER() OVER (ORDER BY CAST(v AS DECIMAL(20,4))) AS rn
+            FROM (VALUES(2),(10),(-3),(-20)) a(v) ORDER BY {order}"
+        );
+        let out = s.execute_batch(&sql).unwrap();
+        let rows = out
+            .iter()
+            .find_map(|o| match o {
+                ExecOutput::ResultSet(r) => Some(&r.rows),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(rows.len(), 4);
+        for ((rank, expected), row) in (1..).zip([-20, -3, 2, 10]).zip(rows) {
+            assert_eq!(row[0].as_i64().unwrap(), Some(expected), "{order} {rows:?}");
+            assert_eq!(row[1], SqlValue::Int(10));
+            assert_eq!(row[2], SqlValue::BigInt(rank));
+        }
     }
 }

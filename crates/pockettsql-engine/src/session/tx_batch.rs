@@ -483,6 +483,42 @@ impl Session {
         self.runtime.write().current_user_name = cur;
     }
 
+    // AUTOINCREMENT is transactional in SQLite. SQL Server keeps allocated
+    // identity numbers even when the corresponding rows are rolled back.
+    fn identity_counters(&self) -> rusqlite::Result<Vec<(i64, String, i64)>> {
+        if self.conn.transaction_state(Some("main"))? != rusqlite::TransactionState::Write {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT t.object_id, t.physical_name, sq.seq
+             FROM main.sqlite_sequence sq
+             JOIN main.__sys_tables t ON t.physical_name = sq.name
+             JOIN main.__sys_columns c ON c.object_id = t.object_id
+             WHERE t.is_user_table = 1 AND c.is_identity = 1
+               AND c.identity_increment > 0 AND sq.seq IS NOT NULL",
+        )?;
+        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?.collect()
+    }
+
+    fn retain_identity_counters(
+        &self,
+        counters: rusqlite::Result<Vec<(i64, String, i64)>>,
+    ) -> Result<(), SqlError> {
+        for (oid, name, seq) in counters.map_err(|e| self.map_sqlite_err(e))? {
+            // Do not resurrect rolled-back tables or lower a newer counter.
+            // sqlite_sequence.name is not UNIQUE, so reuse the rowid if present.
+            retry_busy(|| self.conn.execute(
+                "INSERT OR REPLACE INTO main.sqlite_sequence(rowid, name, seq)
+                 SELECT sq.rowid, t.physical_name, ?3 FROM main.__sys_tables t
+                 LEFT JOIN main.sqlite_sequence sq ON sq.name = t.physical_name
+                 WHERE t.object_id = ?1 AND t.physical_name = ?2
+                   AND (sq.seq IS NULL OR sq.seq < ?3)",
+                params![oid, name, seq],
+            )).map_err(|e| self.map_sqlite_err(e))?;
+        }
+        Ok(())
+    }
+
     pub fn rollback_tx(&mut self, savepoint: Option<&str>) -> Result<(), SqlError> {
         if self.trancount <= 0 {
             return Err(SqlError::new(
@@ -495,6 +531,7 @@ impl Session {
         if let Some(sp) = savepoint {
             if self.tx_sqlite_active {
                 let tv_snap = self.snapshot_table_vars();
+                let counters = self.identity_counters();
                 let escaped = sp.replace('"', "\"\"");
                 match self
                     .conn
@@ -503,7 +540,7 @@ impl Session {
                     Ok(()) => {
                         self.restore_table_vars(tv_snap);
                         self.prune_rolled_back_temp_tables();
-                        return Ok(());
+                        return self.retain_identity_counters(counters);
                     }
                     Err(e) if e.to_string().to_ascii_lowercase().contains("no such savepoint") => {
                         if self
@@ -544,13 +581,16 @@ impl Session {
                 ));
             }
         }
+        let mut retained = Ok(());
         if self.tx_sqlite_active {
+            let counters = self.identity_counters();
             let tv_snap = self.snapshot_table_vars();
-            let _ = self.conn.execute_batch("ROLLBACK");
+            self.conn.execute_batch("ROLLBACK").map_err(|e| self.map_sqlite_err(e))?;
             self.tx_sqlite_active = false;
             let _ = self.conn.execute_batch("PRAGMA foreign_keys = ON;");
             self.restore_table_vars(tv_snap);
             self.prune_rolled_back_temp_tables();
+            retained = self.retain_identity_counters(counters);
         }
         self.trancount = 0;
         self.outer_tx_name = None;
@@ -575,7 +615,7 @@ impl Session {
             .app_locks
             .release_all_for_owner(LockOwner::Transaction(self.session_id));
         self.instance.lock_manager.release_all(self.session_id);
-        Ok(())
+        retained
     }
 
     pub(super) fn publish_write(&self, db: &str, sql: &str) -> Result<(), SqlError> {

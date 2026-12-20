@@ -3,6 +3,30 @@ use super::Scenario;
 pub fn scenarios() -> Vec<Scenario> {
     vec![
         Scenario {
+            name: "tx_identity_full_rollback",
+            setup: "CREATE TABLE IdGap(id INT IDENTITY(1,1) PRIMARY KEY, v INT);",
+            query: "BEGIN TRAN; INSERT IdGap(v) VALUES (10),(20); ROLLBACK; SELECT IDENT_CURRENT('IdGap'); INSERT IdGap(v) VALUES(30); SELECT id,v FROM IdGap;",
+            expected_rows: vec![vec!["2"], vec!["3","30"]],
+        },
+        Scenario {
+            name: "tx_identity_savepoint",
+            setup: "CREATE TABLE IdSave(id INT IDENTITY(1,1) PRIMARY KEY, v INT);",
+            query: "BEGIN TRAN; INSERT IdSave(v) VALUES(1); SAVE TRAN s; INSERT IdSave(v) VALUES(2); ROLLBACK TRAN s; INSERT IdSave(v) VALUES(3); COMMIT; SELECT id,v FROM IdSave ORDER BY id;",
+            expected_rows: vec![vec!["1","1"], vec!["3","3"]],
+        },
+        Scenario {
+            name: "tx_identity_initial_seed",
+            setup: "CREATE TABLE IdSeed(id INT IDENTITY(100,5) PRIMARY KEY, v INT); CREATE TABLE Plain(v INT);",
+            query: "SELECT IDENT_CURRENT('IdSeed'), IDENT_CURRENT('Plain'), IDENT_CURRENT('MissingTable');",
+            expected_rows: vec![vec!["100","NULL","NULL"]],
+        },
+        Scenario {
+            name: "tx_sequence_rollback",
+            setup: "CREATE SEQUENCE seqGap AS INT START WITH 1 INCREMENT BY 1;",
+            query: "BEGIN TRAN; SELECT NEXT VALUE FOR seqGap; ROLLBACK; SELECT NEXT VALUE FOR seqGap;",
+            expected_rows: vec![vec!["1"], vec!["2"]],
+        },
+        Scenario {
             name: "ddl_identity_scope_and_identity_insert",
             setup: "CREATE TABLE IdTbl (Id INT IDENTITY(10, 5) PRIMARY KEY, Name NVARCHAR(20));",
             query: "INSERT INTO IdTbl (Name) VALUES (N'a'); DECLARE @s1 INT = SCOPE_IDENTITY(); SET IDENTITY_INSERT IdTbl ON; INSERT INTO IdTbl (Id, Name) VALUES (100, N'manual'); SET IDENTITY_INSERT IdTbl OFF; INSERT INTO IdTbl (Name) VALUES (N'b'); SELECT @s1 AS FirstId, Id, Name FROM IdTbl ORDER BY Id;",

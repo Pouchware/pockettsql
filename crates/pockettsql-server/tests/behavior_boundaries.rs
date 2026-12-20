@@ -66,3 +66,39 @@ fn nullable_keys_follow_their_index_lifecycle() {
     s.execute_batch("DROP INDEX IX_K ON K; INSERT K VALUES(NULL);")
         .unwrap();
 }
+
+#[test]
+fn another_writer_observes_the_identity_gap_but_not_rolled_back_data() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut a = engine.open_session("master", "sa").unwrap();
+    let mut b = engine.open_session("master", "sa").unwrap();
+    a.execute_batch(
+        "CREATE TABLE Alloc(id INT IDENTITY PRIMARY KEY, val INT); INSERT Alloc(val) VALUES(10)",
+    )
+    .unwrap();
+    b.execute_batch("BEGIN TRAN; INSERT Alloc(val) VALUES(20),(30); ROLLBACK")
+        .unwrap();
+    let output = a
+        .execute_batch("INSERT Alloc(val) VALUES(40); SELECT id,val FROM Alloc ORDER BY id")
+        .unwrap();
+    let rows = output
+        .iter()
+        .find_map(|o| match o {
+            ExecOutput::ResultSet(rs) => Some(&rs.rows),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        rows,
+        &vec![
+            vec![SqlValue::Int(1), SqlValue::Int(10)],
+            vec![SqlValue::Int(4), SqlValue::Int(40)]
+        ]
+    );
+    b.execute_batch("TRUNCATE TABLE Alloc; INSERT Alloc(val) VALUES(50)")
+        .unwrap();
+    let after = a.execute_batch("SELECT id FROM Alloc").unwrap();
+    assert!(after.iter().any(
+        |o| matches!(o, ExecOutput::ResultSet(rs) if rs.rows == vec![vec![SqlValue::Int(1)]])
+    ));
+}

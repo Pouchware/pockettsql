@@ -568,3 +568,11 @@ Do not infer server parity from a successful local state restoration.
 The counter currently participates in SQLite rollback. Any replacement
 must coordinate concurrent sessions and durable restart, including
 transactional DDL. A process-local increment alone cannot establish that.
+
+After extending the main database allocation snapshot, the same local
+SQLCMD schedule yields 2 → 2 → 3. Full and named rollback restore the
+row but retain the allocation watermark. This protection covers normal
+rollback completion. After a full SQLite rollback, the conditional
+watermark update is a separate write. Another connection or a crash
+can intervene. Verify that gap separately from statement failures,
+temporary tables and attached databases.

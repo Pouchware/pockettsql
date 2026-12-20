@@ -592,3 +592,20 @@ fn dropping_a_referenced_table_never_cascades_to_children() {
     assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(rs) if rs.rows == [vec![SqlValue::Int(7)]])));
     s.execute_batch("DROP TABLE DetailRow; DROP TABLE MasterRow;").unwrap();
 }
+
+#[test]
+fn disabled_fk_cannot_suspend_other_writes_or_leak_into_transaction() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE GuardParent(id INT PRIMARY KEY);
+        CREATE TABLE SoftChild(id INT CONSTRAINT fk_soft REFERENCES GuardParent(id));
+        CREATE TABLE HardChild(id INT REFERENCES GuardParent(id));
+        INSERT GuardParent VALUES (1); INSERT HardChild VALUES (1);
+        ALTER TABLE SoftChild NOCHECK CONSTRAINT fk_soft;").unwrap();
+    s.execute_batch("DELETE FROM GuardParent WHERE id=1").unwrap_err();
+    s.execute_batch("BEGIN TRAN").unwrap();
+    s.execute_batch("INSERT SoftChild VALUES (8)").unwrap_err();
+    assert_eq!(s.execute_batch("INSERT HardChild VALUES (9)").unwrap_err().number, 547);
+    s.execute_batch("ROLLBACK; INSERT SoftChild VALUES(8);").unwrap();
+    assert_eq!(s.execute_batch("INSERT HardChild VALUES (9)").unwrap_err().number, 547);
+}

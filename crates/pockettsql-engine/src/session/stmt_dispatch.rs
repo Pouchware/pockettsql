@@ -382,11 +382,9 @@ impl Session {
                 let prev_oid = self.current_dml_target_oid;
                 self.current_dml_verb = "INSERT";
                 self.current_dml_target_oid = target_oid;
-                let ck_guard = self.begin_constraint_guard(target_oid, false)?;
-                let mut res = self.with_write_scope(ins.output.is_some() || matches!(&ins.source, pockettsql_parser::InsertSource::Exec(_)), outputs, |session, out| {
+                let res = self.with_constraint_guard(target_meta_opt.as_ref(), ins.output.is_some() || matches!(&ins.source, pockettsql_parser::InsertSource::Exec(_)), outputs, |session, out| {
                     session.exec_insert_with_triggers(ins, out)
                 });
-                res = self.finish_constraint_guard(target_meta_opt.as_ref(), ck_guard, res);
                 self.current_dml_verb = prev_verb;
                 self.current_dml_target_oid = prev_oid;
                 // SQLite cancels the AUTOINCREMENT update on a unique violation.
@@ -465,11 +463,9 @@ impl Session {
                 let prev_oid = self.current_dml_target_oid;
                 self.current_dml_verb = "DELETE";
                 self.current_dml_target_oid = target_oid;
-                let ck_guard = self.begin_constraint_guard(target_oid, true)?;
-                let mut res = self.with_write_scope(del.output.is_some(), outputs, |session, out| {
+                let res = self.with_constraint_guard(None, del.output.is_some(), outputs, |session, out| {
                     session.exec_delete_with_triggers(del, out)
                 });
-                res = self.finish_constraint_guard(None, ck_guard, res);
                 self.current_dml_verb = prev_verb;
                 self.current_dml_target_oid = prev_oid;
                 res?;
@@ -1208,11 +1204,9 @@ impl Session {
         let prev_oid = self.current_dml_target_oid;
         self.current_dml_verb = "UPDATE";
         self.current_dml_target_oid = target_oid;
-        let ck_guard = self.begin_constraint_guard(target_oid, false)?;
-        let mut res = self.with_write_scope(upd.output.is_some() || !upd.xml_modifies.is_empty(), outputs, |session, out| {
+        let res = self.with_constraint_guard(target_meta_opt.as_ref(), upd.output.is_some() || !upd.xml_modifies.is_empty(), outputs, |session, out| {
             session.exec_update_with_triggers(upd, out)
         });
-        res = self.finish_constraint_guard(target_meta_opt.as_ref(), ck_guard, res);
         self.current_dml_verb = prev_verb;
         self.current_dml_target_oid = prev_oid;
         res?;

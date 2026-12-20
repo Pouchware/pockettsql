@@ -7,7 +7,7 @@ use pockettsql_types::{ResultSet, SqlError, SqlValue};
 
 use crate::ddl_emit::{bracket_ident, escape_sql_str, qualified_name};
 use crate::loader::{
-    create_target_database, finalize_target_database, first_rs, load_table_rows_batch,
+    checked_count, create_target_database, finalize_target_database, first_rs, load_table_rows_batch,
     query_target_table_count, validate_dry_run,
 };
 use crate::model::{
@@ -108,7 +108,7 @@ pub async fn migrate_live(opts: &LiveMigrateOptions) -> Result<MigrationReport, 
     let inst = Instance::open_dir(&opts.data_dir)?;
     let engine = Engine::new(inst);
     let mut results = Vec::with_capacity(target_dbs.len());
-    let batch_sz = opts.batch_size.max(100);
+    let batch_sz = opts.batch_size.max(1);
 
     for db_name in &target_dbs {
         let mut extracted = extract_live_database(&mut client, db_name).await?;
@@ -773,6 +773,63 @@ fn build_select_projection(loadable_cols: &[&ColumnDef]) -> String {
         .join(", ")
 }
 
+struct TableScan {
+    select: String,
+    order: Option<String>,
+    offset: usize,
+    total: usize,
+    batch: usize,
+}
+
+struct Page {
+    sql: String,
+    offset: usize,
+    expected: usize,
+}
+
+impl Page {
+    fn validate(&self, rs: &ResultSet, width: usize) -> Result<(), SqlError> {
+        if rs.rows.len() != self.expected || rs.columns.len() != width
+            || rs.rows.iter().any(|row| row.len() != width)
+        {
+            return Err(SqlError::internal(format!(
+                "Migration scan changed at offset {}: expected {} rows with {} columns, got {} rows with {} columns.",
+                self.offset, self.expected, width, rs.rows.len(), rs.columns.len()
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl TableScan {
+    fn new(table: &TableDef, projection: &str, total: usize, batch: usize) -> Self {
+        // OFFSET across ties can skip or multiply rows. Only a unique key
+        // permits paging. Read an unkeyed relation in a single statement.
+        let order = table.primary_key.as_ref().filter(|pk| !pk.columns.is_empty())
+            .map(|pk| pk.columns.iter().map(|c| bracket_ident(&c.name)).collect::<Vec<_>>().join(", "));
+        let select = format!("SELECT {projection} FROM {}", qualified_name(&table.schema, &table.name));
+        Self { select, order, offset: 0, total, batch: batch.max(1) }
+    }
+}
+
+impl Iterator for TableScan {
+    type Item = Page;
+    fn next(&mut self) -> Option<Page> {
+        let offset = self.offset;
+        if offset >= self.total { return None; }
+        let (sql, expected) = match &self.order {
+            Some(key) if self.total > self.batch => {
+                let n = self.batch.min(self.total - offset);
+                (format!("{} ORDER BY {key} OFFSET {offset} ROWS FETCH NEXT {n} ROWS ONLY;", self.select), n)
+            }
+            Some(key) => (format!("{} ORDER BY {key};", self.select), self.total),
+            None => (format!("{};", self.select), self.total),
+        };
+        self.offset += expected;
+        Some(Page { sql, offset, expected })
+    }
+}
+
 async fn copy_live_table_data(
     client: &mut TdsClient,
     sess: &mut Session,
@@ -781,59 +838,24 @@ async fn copy_live_table_data(
     batch_size: usize,
     max_identity: &mut Option<i64>,
 ) -> Result<usize, SqlError> {
-    if loadable_cols.is_empty() {
-        return Ok(0);
-    }
     let tname = qualified_name(&table.schema, &table.name);
-    let cnt_rs = client.query(&format!("SELECT COUNT_BIG(*) FROM {tname};")).await?;
-    let total_rows = cnt_rs
-        .rows
-        .first()
-        .and_then(|r| r.first())
-        .and_then(val_as_i64)
-        .unwrap_or(0)
-        .max(0) as usize;
-    if total_rows == 0 {
+    let total = checked_count(&client.query(&format!("SELECT COUNT_BIG(*) FROM {tname};")).await?)?;
+    if total == 0 {
         return Ok(0);
     }
-
-    let proj = build_select_projection(loadable_cols);
-    if total_rows <= batch_size {
-        let rs = client.query(&format!("SELECT {proj} FROM {tname};")).await?;
-        let loaded = rs.rows.len();
-        load_table_rows_batch(sess, table, loadable_cols, &rs.rows, max_identity)?;
-        return Ok(loaded);
+    if loadable_cols.is_empty() {
+        return Err(SqlError::internal(format!("{tname} has rows but no importable columns.")));
     }
-
-    let order_cols = if let Some(pk) = &table.primary_key
-        && !pk.columns.is_empty()
-    {
-        pk.columns
-            .iter()
-            .map(|ic| bracket_ident(&ic.name))
-            .collect::<Vec<_>>()
-            .join(", ")
-    } else {
-        bracket_ident(&loadable_cols[0].name)
-    };
-
-    let mut loaded_total = 0usize;
-    let mut offset = 0usize;
-    while offset < total_rows {
-        let sql = format!(
-            "SELECT {proj} FROM {tname} ORDER BY {order_cols} OFFSET {offset} ROWS FETCH NEXT {batch_size} ROWS ONLY;"
-        );
-        let rs = client.query(&sql).await?;
-        if rs.rows.is_empty() {
-            break;
+    let projection = build_select_projection(loadable_cols);
+    let scan = TableScan::new(table, &projection, total, batch_size);
+    for page in scan {
+        let rs = client.query(&page.sql).await?;
+        page.validate(&rs, loadable_cols.len())?;
+        for chunk in rs.rows.chunks(batch_size) {
+            load_table_rows_batch(sess, table, loadable_cols, chunk, max_identity)?;
         }
-        let n = rs.rows.len();
-        load_table_rows_batch(sess, table, loadable_cols, &rs.rows, max_identity)?;
-        loaded_total += n;
-        offset += n;
     }
-
-    Ok(loaded_total)
+    Ok(total)
 }
 
 async fn verify_live_table(
@@ -1021,5 +1043,38 @@ mod verification_tests {
         assert!(!values_equivalent("time", &v, &SqlValue::String("01:02:03".into())));
         assert!(!values_equivalent("varchar", &t, &SqlValue::String("01:02:03.0000001 ".into())));
         assert!(!values_equivalent("varchar", &SqlValue::Null, &SqlValue::String("NULL".into())));
+    }
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+
+    #[test]
+    fn failed_second_insert_rolls_back_and_does_not_publish_identity() {
+        let engine = Engine::new(Instance::in_memory().unwrap());
+        let mut sess = engine.open_session("master", "sa").unwrap();
+        sess.execute_batch("CREATE TABLE dbo.ids (id INT IDENTITY(1,1) PRIMARY KEY);").unwrap();
+        let table = TableDef {
+            schema: "dbo".into(), name: "ids".into(), columns: vec![ColumnDef {
+                name: "id".into(), type_name: "int".into(), max_length: 4, precision: 10,
+                scale: 0, is_max: false, nullable: false, is_identity: true, identity_seed: 1,
+                identity_increment: 1, identity_last_value: None, is_computed: false,
+                computed_definition: None, is_persisted: false, default_definition: None,
+                default_name: None, collation_name: None, masking_function: None,
+            }], primary_key: None, unique_constraints: vec![], check_constraints: vec![],
+            indexes: vec![], foreign_keys: vec![],
+        };
+        let cols = [&table.columns[0]];
+        let mut last = None;
+        let mut rows: Vec<_> = (1..=250).map(|i| vec![SqlValue::Int(i)]).collect();
+        rows.push(rows[0].clone());
+        assert!(load_table_rows_batch(&mut sess, &table, &cols, &rows, &mut last).is_err());
+        assert_eq!(sess.trancount(), 0);
+        assert_eq!(last, None);
+        assert_eq!(query_target_table_count(&mut sess, "dbo", "ids").unwrap(), 0);
+        assert!(load_table_rows_batch(&mut sess, &table, &cols, &[vec![]], &mut last).is_err());
+        load_table_rows_batch(&mut sess, &table, &cols, &rows[..1], &mut last).unwrap();
+        assert_eq!(last, Some(1));
     }
 }

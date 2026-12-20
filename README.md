@@ -158,7 +158,7 @@ PocketTSQL speaks TDS 7.4 and 8.0, the wire protocol used by SQL Server clients.
 - **Version profiles** select SQL Server behavior with `--sql-version`. Choose `2016`, `2017`, `2019`, `2022`, `2025`, or `azure`. Each database also has a compatibility level.
 - **Storage** uses SQLite B-trees. Queries, locking, and performance can differ from SQL Server. Columnstore and memory-optimized table declarations do not provide SQL Server’s native storage engines.
 
-**Identity values after rollback.** A rolled-back insert into an `INT IDENTITY(1,1) PRIMARY KEY` can release its number in PocketTSQL. [SQL Server consumes that value even on rollback](https://learn.microsoft.com/en-us/sql/t-sql/functions/scope-identity-transact-sql). Test identity gaps, retries and concurrent writes on SQL Server.
+**Identity values after rollback.** PocketTSQL preserves allocated numbers for permanent `INT IDENTITY(1,1) PRIMARY KEY` tables on explicit rollback, including rollback to a savepoint. [SQL Server consumes that value even on rollback](https://learn.microsoft.com/en-us/sql/t-sql/functions/scope-identity-transact-sql). Verify failed inserts, disconnects and concurrent retries on SQL Server.
 
 **Nullable unique keys.** Newly created permanent tables and indexes check duplicate NULL keys. A filtered unique index with `WHERE v IS NOT NULL` still permits multiple NULLs. Recreate old test schemas to pick up this check. Existing databases are not migrated automatically.
 

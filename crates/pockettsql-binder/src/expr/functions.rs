@@ -1547,7 +1547,7 @@ pub(super) fn lower_function_call(
         },
         "IDENT_CURRENT" if !arg_sqls.is_empty() => BoundExpr {
             sql: format!(
-                "COALESCE((SELECT sq.seq FROM sqlite_sequence sq JOIN __sys_tables t ON t.physical_name = sq.name JOIN __sys_schemas s ON s.schema_id = t.schema_id WHERE (s.name || '.' || t.name) = ({0}) COLLATE SQL_Latin1_General_CP1_CI_AS OR t.name = ({0}) COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1), 1)",
+                "(SELECT COALESCE(sq.seq, c.identity_seed) FROM __sys_tables t JOIN __sys_schemas s ON s.schema_id = t.schema_id JOIN __sys_columns c ON c.object_id = t.object_id AND c.is_identity = 1 LEFT JOIN sqlite_sequence sq ON sq.name = t.physical_name WHERE (s.name || '.' || t.name) = ({0}) COLLATE SQL_Latin1_General_CP1_CI_AS OR t.name = ({0}) COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1)",
                 arg_sqls[0]
             ),
             sql_type: SqlType::Decimal {

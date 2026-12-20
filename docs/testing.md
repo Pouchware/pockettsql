@@ -48,7 +48,7 @@ distinguish SQL NULL from the literal string NULL or verify result-set
 boundaries, type metadata, transaction timing or concurrent lock behavior.
 The error suite compares error number, severity, state and English message.
 
-## Reproduce the identity difference
+## Check identity allocation after rollback
 
 Run once in a fresh test database on each engine.
 
@@ -62,6 +62,5 @@ SELECT id FROM IdentityProbe;
 DROP TABLE IdentityProbe;
 ```
 
-The local PocketTSQL reproduction returned 1. SQL Server's documented
-identity behavior gives 2 in this isolated example. Never assume that
+Expect 2. The first insert consumed 1 even though the row was rolled back. Never assume that
 IDs are contiguous or that a rolled-back number will be reused.

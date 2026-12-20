@@ -22,10 +22,13 @@ struct InsertImages {
 
 impl InsertImages {
     fn new(meta: &TableMeta) -> Result<Self, SqlError> {
+        Self::for_target(meta, &sqlite_table_ref(&meta.physical_name))
+    }
+
+    fn for_target(meta: &TableMeta, table: &str) -> Result<Self, SqlError> {
         let fields = meta.columns.iter().map(|c| sqlite_ident(&c.name)).collect::<Vec<_>>().join(", ");
         if meta.columns.iter().any(|c| c.sql_type == SqlType::RowVersion) {
             let key = meta.storage_rowid()?;
-            let table = sqlite_table_ref(&meta.physical_name);
             Ok(Self { returning: key.into(), lookup: Some(format!("SELECT {fields} FROM {table} WHERE {key}=?1")) })
         } else {
             Ok(Self { returning: fields, lookup: None })
@@ -936,7 +939,10 @@ impl Session {
         let mut generated_identity = None;
         let mut explicit_id_col = None;
         let has_triggers = meta_opt.is_some();
-        let resolved = self.resolve_user_table(&ins.table)?;
+        // Match bind_insert_with_identity, including global temps and attached databases.
+        let (target_sql, _, target) = pockettsql_binder::binder::BindContext::new(&self.conn, self)
+            .resolve_table_or_view(&ins.table)?;
+        let resolved = target.ok_or_else(|| SqlError::invalid_object(&ins.table.display()))?;
         if let Some(id_col) = resolved.columns.iter().find(|c| c.is_identity)
         {
             if ins.columns.iter().any(|c| c.eq_ignore_ascii_case(&id_col.name)) {
@@ -973,7 +979,7 @@ impl Session {
             }
             return Ok(());
         };
-        let capture = InsertImages::new(&meta)?;
+        let capture = InsertImages::for_target(&meta, &target_sql)?;
         let sql_with_ret = format!("{} RETURNING {}", bound.sql, capture.returning);
         let sqlite_params: Vec<rusqlite::types::Value> = bound
             .params

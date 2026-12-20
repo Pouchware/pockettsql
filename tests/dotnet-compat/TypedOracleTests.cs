@@ -45,10 +45,12 @@ public sealed class TypedOracleTests(PocketTSQLServerFixture fx, ITestOutputHelp
     {
         var events = new List<string>();
         void Record(object entry) => events.Add(JsonSerializer.Serialize(entry));
+        var balances = new List<(int Account, int Entry, decimal Amount, decimal Balance)>();
         var changed = await Execute(conn, Workload("oee_setup.sql"));
         Record(new { changed });
         foreach (string sql in new[] {
             Workload("oee.sql"),
+            Workload("ledger.sql"),
             "SELECT CAST(NULL AS NVARCHAR(5)) AS N, N'NULL' AS T, N'x  ' AS P, 0x00FF AS B; SELECT 1 AS I UNION ALL SELECT 1",
             "BEGIN TRAN; UPDATE ShiftPlan SET GoodUnits=0 WHERE ShiftId=1; SELECT @@TRANCOUNT AS Depth, GoodUnits FROM ShiftPlan WHERE ShiftId=1; ROLLBACK; SELECT @@TRANCOUNT AS Depth, GoodUnits FROM ShiftPlan WHERE ShiftId=1",
             "SELECT CAST(2147483647 AS INT) + 1 AS OverflowValue",
@@ -71,6 +73,11 @@ public sealed class TypedOracleTests(PocketTSQLServerFixture fx, ITestOutputHelp
                     {
                         var row = Enumerable.Range(0, reader.FieldCount).Select(i => Cell(reader,i)).ToArray();
                         Record(new { row });
+                        if (reader.FieldCount == 4 && reader.GetName(3) == "Balance")
+                            balances.Add((reader.GetInt32(0), reader.GetInt32(1),
+                                reader.GetSqlDecimal(2).Value, reader.GetSqlDecimal(3).Value));
+                        if (reader.FieldCount == 4 && reader.GetName(3) == "Net")
+                            Assert.Equal(0m, reader.GetSqlDecimal(3).Value);
                     }
                     Record(new { end = true });
                 } while (await reader.NextResultAsync());
@@ -82,6 +89,10 @@ public sealed class TypedOracleTests(PocketTSQLServerFixture fx, ITestOutputHelp
                     Record(new { error.Number, error.Class, error.State, error.Message });
             }
         }
+        Assert.Equal(new[] {
+            (7, 10, 125.125m, 125.125m), (7, 14, -25.125m, 100m),
+            (8, 11, -125.125m, -125.125m), (8, 15, 25.125m, -100m)
+        }, balances);
         return events;
     }
 
@@ -143,6 +154,8 @@ public sealed class TypedOracleTests(PocketTSQLServerFixture fx, ITestOutputHelp
         Assert.Contains(actual, e => e.Contains("\"Number\":8115"));
         Assert.Contains(actual, e => e.StartsWith("{\"row\":[1,28800,4200,24600,"));
         Assert.Contains("{\"row\":[0,351]}",actual);
+        Assert.Contains("{\"row\":[1,1,2]}", actual);
+        Assert.Contains(actual, e => e.StartsWith("{\"row\":[0,0,4,"));
         Assert.Equal(2,actual.Count(e => e == "{\"row\":[1]}"));
     }
 }

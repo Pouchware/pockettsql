@@ -1,0 +1,27 @@
+name: SQL Server compatibility
+description: A query or driver behaves differently on PocketTSQL and SQL Server.
+body:
+  - type: markdown
+    attributes:
+      value: "Use synthetic data. For vulnerabilities, follow [SECURITY.md](https://github.com/PocketTSQL/pockettsql/blob/main/SECURITY.md)."
+  - type: input
+    id: environment
+    attributes:
+      label: Versions and client
+      description: PocketTSQL commit, SQL Server version or profile, driver and OS
+    validations:
+      required: true
+  - type: textarea
+    id: batch
+    attributes:
+      label: Smallest SQL batch or client example that reproduces the difference
+      description: Include table definitions, sample rows and relevant session settings.
+    validations:
+      required: true
+  - type: textarea
+    id: results
+    attributes:
+      label: Expected and actual results
+      description: Include error numbers, result rows or metadata. Mention whether you ran the example on SQL Server.
+    validations:
+      required: true

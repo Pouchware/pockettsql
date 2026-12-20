@@ -1,0 +1,26 @@
+name: Bug report
+description: Report a crash, installation problem or unexpected behavior.
+body:
+  - type: markdown
+    attributes:
+      value: "Remove secrets and customer data. Report security issues [privately](https://github.com/PocketTSQL/pockettsql/blob/main/SECURITY.md)."
+  - type: input
+    id: environment
+    attributes:
+      label: PocketTSQL version or commit, OS and architecture
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can we reproduce it?
+      description: Include the startup options, storage mode and client where relevant.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: What happened and what did you expect?
+      description: Include relevant error messages with credentials removed.
+    validations:
+      required: true

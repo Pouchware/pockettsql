@@ -1,6 +1,28 @@
 use super::*;
 
 pub fn execute_alter_table(conn: &Connection, stmt: &AlterTableStmt) -> Result<(), SqlError> {
+    atomic_ddl(conn, || alter_table_inner(conn, stmt))
+}
+
+fn storage_error(e: rusqlite::Error) -> SqlError {
+    SqlError::internal(e.to_string())
+}
+
+/// Physical DDL and catalog rows must commit as one statement, including
+/// when the caller already owns a transaction or a trigger savepoint.
+pub fn atomic_ddl(conn: &Connection, operation: impl FnOnce() -> Result<(), SqlError>) -> Result<(), SqlError> {
+    conn.execute_batch("SAVEPOINT __pql_schema_change").map_err(storage_error)?;
+    let result = operation().and_then(|()| {
+        conn.execute_batch("RELEASE __pql_schema_change").map_err(storage_error)
+    });
+    if result.is_err() && !conn.is_autocommit() {
+        conn.execute_batch("ROLLBACK TO __pql_schema_change; RELEASE __pql_schema_change")
+            .map_err(storage_error)?;
+    }
+    result
+}
+
+fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt) -> Result<(), SqlError> {
     let schema = stmt.name.schema_name().unwrap_or("dbo");
     let table = stmt.name.table_name();
     let meta = find_table(conn, schema, table)?
@@ -130,27 +152,28 @@ pub fn execute_alter_table(conn: &Connection, stmt: &AlterTableStmt) -> Result<(
                 });
                 next_col_id += 1;
             }
-            AlterTableAction::DropColumn(cname) => {
-                if let Err(_e) = conn.execute_batch(&format!(
-                    "ALTER TABLE {} DROP COLUMN {}",
-                    sqlite_ident(&meta.physical_name),
-                    sqlite_ident(cname)
-                )) {
-                    let cname_own = cname.clone();
-                    rebuild_sqlite_table(conn, &meta.physical_name, Some(cname), |clause| {
-                        !clause_defines_or_constrains_col(clause, &cname_own)
-                    })?;
+            AlterTableAction::DropColumn { name: cname, if_exists } => {
+                let Some(pos) = scope_cols.iter().position(|c| c.display_name.eq_ignore_ascii_case(cname)) else {
+                    if *if_exists { continue; }
+                    return Err(SqlError::new(4924, 16, 1, format!("Column '{cname}' does not exist in table '{table}'.")));
+                };
+                // Never strip a constraint or index to make DROP COLUMN succeed.
+                let dependent: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM __sys_columns c
+                     WHERE c.object_id = ?1 AND c.name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS AND (
+                       EXISTS(SELECT 1 FROM __sys_index_columns i WHERE i.object_id = c.object_id AND i.column_id = c.column_id)
+                       OR EXISTS(SELECT 1 FROM __sys_fk_columns f WHERE
+                         (f.parent_object_id = c.object_id AND f.parent_column_id = c.column_id)
+                         OR (f.referenced_object_id = c.object_id AND f.referenced_column_id = c.column_id))))",
+                    params![meta.object_id, cname], |r| r.get(0)
+                ).map_err(storage_error)?;
+                if dependent {
+                    return Err(SqlError::new(4922, 16, 1, format!("Objects depend on column '{cname}'.")));
                 }
-                conn.execute(
-                    "DELETE FROM __sys_index_columns WHERE object_id = ?1 AND column_id IN (SELECT column_id FROM __sys_columns WHERE object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS)",
-                    params![meta.object_id, cname],
-                )
-                .map_err(|e| SqlError::internal(e.to_string()))?;
-                conn.execute(
-                    "DELETE FROM __sys_fk_columns WHERE parent_object_id = ?1 AND parent_column_id IN (SELECT column_id FROM __sys_columns WHERE object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS)",
-                    params![meta.object_id, cname],
-                )
-                .map_err(|e| SqlError::internal(e.to_string()))?;
+                conn.execute_batch(&format!("ALTER TABLE {} DROP COLUMN {}",
+                    sqlite_table_ref(&meta.physical_name), sqlite_ident(cname)))
+                    .map_err(storage_error)?;
+                scope_cols.remove(pos);
                 conn.execute(
                     "DELETE FROM __sys_columns WHERE object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
                     params![meta.object_id, cname],
@@ -999,52 +1022,6 @@ fn split_top_level_csv(body: &str) -> Vec<String> {
         .collect()
 }
 
-fn is_table_constraint_clause(clause: &str) -> bool {
-    let up = clause.trim_start().to_ascii_uppercase();
-    up.starts_with("CONSTRAINT ")
-        || up.starts_with("PRIMARY KEY")
-        || up.starts_with("UNIQUE")
-        || up.starts_with("FOREIGN KEY")
-        || up.starts_with("CHECK")
-}
-
-fn leading_unquoted_ident(clause: &str) -> Option<String> {
-    let t = clause.trim_start();
-    if let Some(rest) = t.strip_prefix('"') {
-        let mut out = String::new();
-        let mut chars = rest.chars().peekable();
-        while let Some(c) = chars.next() {
-            if c == '"' {
-                if chars.peek() == Some(&'"') {
-                    chars.next();
-                    out.push('"');
-                } else {
-                    return Some(out);
-                }
-            } else {
-                out.push(c);
-            }
-        }
-        None
-    } else if let Some(rest) = t.strip_prefix('[') {
-        rest.split(']').next().map(ToString::to_string)
-    } else {
-        t.split_whitespace().next().map(ToString::to_string)
-    }
-}
-
-fn clause_references_quoted_col(clause: &str, col_name: &str) -> bool {
-    let quoted_lower = format!("\"{}\"", col_name.replace('"', "\"\"").to_ascii_lowercase());
-    clause.to_ascii_lowercase().contains(&quoted_lower)
-}
-
-fn clause_defines_or_constrains_col(clause: &str, col_name: &str) -> bool {
-    if is_table_constraint_clause(clause) {
-        return clause_references_quoted_col(clause, col_name);
-    }
-    leading_unquoted_ident(clause).is_some_and(|id| id.eq_ignore_ascii_case(col_name))
-}
-
 fn clause_matches_dropped_constraint(clause: &str, cname: &str, fk_cols: &[String]) -> bool {
     let up = clause.trim_start().to_ascii_uppercase();
     let cname_prefix = format!(
@@ -1088,7 +1065,7 @@ fn rebuild_sqlite_table_dropping_constraint(
 ) -> Result<bool, SqlError> {
     let cname_own = cname.to_string();
     let fk_cols_own = fk_cols.to_vec();
-    rebuild_sqlite_table(conn, phys, None, move |clause| {
+    rebuild_sqlite_table(conn, phys, move |clause| {
         !clause_matches_dropped_constraint(clause, &cname_own, &fk_cols_own)
     })
 }
@@ -1096,7 +1073,6 @@ fn rebuild_sqlite_table_dropping_constraint(
 fn rebuild_sqlite_table(
     conn: &Connection,
     phys: &str,
-    drop_col: Option<&str>,
     keep_clause: impl Fn(&str) -> bool,
 ) -> Result<bool, SqlError> {
     let (db_prefix, bare_phys) = match phys.split_once('.') {
@@ -1104,23 +1080,13 @@ fn rebuild_sqlite_table(
         None => ("main", phys),
     };
     let db_master = format!("{}.sqlite_master", sqlite_ident(db_prefix));
-    let create_sql_opt: Option<String> = conn
-        .query_row(
-            &format!("SELECT sql FROM {db_master} WHERE type = 'table' AND LOWER(name) = LOWER(?1)"),
-            params![bare_phys],
-            |r| r.get(0),
-        )
-        .ok()
-        .flatten();
-    let Some(create_sql) = create_sql_opt else {
-        return Ok(false);
-    };
-    let Some(open_p) = create_sql.find('(') else {
-        return Ok(false);
-    };
-    let Some(close_p) = create_sql.rfind(')') else {
-        return Ok(false);
-    };
+    let create_sql: String = conn.query_row(
+        &format!("SELECT sql FROM {db_master} WHERE type = 'table' AND name = ?1 COLLATE NOCASE"),
+        [bare_phys], |r| r.get(0)
+    ).map_err(storage_error)?;
+    let open_p = create_sql.find('(').ok_or_else(|| SqlError::internal("Missing table definition."))?;
+    let close_p = create_sql.rfind(')').filter(|n| *n > open_p)
+        .ok_or_else(|| SqlError::internal("Malformed table definition."))?;
     let clauses = split_top_level_csv(&create_sql[open_p + 1..close_p]);
     let kept: Vec<String> = clauses
         .iter()
@@ -1131,90 +1097,49 @@ fn rebuild_sqlite_table(
         return Ok(false);
     }
 
-    let mut saved_indexes = Vec::new();
-    if let Ok(mut stmt) = conn.prepare(&format!(
-        "SELECT sql FROM {db_master} WHERE type = 'index' AND LOWER(tbl_name) = LOWER(?1) AND sql IS NOT NULL"
-    )) && let Ok(rows) = stmt.query_map(params![bare_phys], |r| r.get::<_, String>(0))
-    {
-        for s in rows.flatten() {
-            if drop_col.is_some_and(|dc| clause_references_quoted_col(&s, dc)) {
-                continue;
-            }
-            saved_indexes.push(s);
-        }
+    // SQLite DROP TABLE can fire cascading deletes even with deferred FKs.
+    // Do not rebuild a referenced table until that operation is safe.
+    let referenced: bool = conn.query_row(
+        &format!("SELECT EXISTS(SELECT 1 FROM {db_master} t JOIN pragma_foreign_key_list(t.name, ?1) fk
+                  WHERE t.type = 'table' AND fk.\"table\" = ?2 COLLATE NOCASE)"),
+        params![db_prefix, bare_phys], |r| r.get(0)
+    ).map_err(storage_error)?;
+    if referenced || db_prefix != "main" {
+        return Err(SqlError::internal("Cannot safely rebuild a referenced or attached table."));
     }
-
-    let mut saved_triggers = Vec::new();
-    if let Ok(mut stmt) = conn.prepare(&format!(
-        "SELECT sql FROM {db_master} WHERE type = 'trigger' AND LOWER(tbl_name) = LOWER(?1) AND sql IS NOT NULL"
-    )) && let Ok(rows) = stmt.query_map(params![bare_phys], |r| r.get::<_, String>(0))
-    {
-        for s in rows.flatten() {
-            saved_triggers.push(s);
-        }
+    let mut objects = conn.prepare(&format!(
+        "SELECT sql FROM {db_master} WHERE type IN ('index','trigger') AND tbl_name = ?1 COLLATE NOCASE AND sql IS NOT NULL ORDER BY rowid"
+    )).map_err(storage_error)?;
+    let definitions = objects.query_map([bare_phys], |r| r.get::<_, String>(0))
+        .map_err(storage_error)?.collect::<Result<Vec<_>, _>>().map_err(storage_error)?;
+    // table_xinfo column five is PK ordinal. Only the hidden flag excludes
+    // generated columns from the INSERT projection.
+    let mut info = conn.prepare("SELECT name FROM pragma_table_xinfo(?1, ?2) WHERE hidden = 0 ORDER BY cid")
+        .map_err(storage_error)?;
+    let columns = info.query_map(params![bare_phys,db_prefix], |r| r.get::<_,String>(0))
+        .map_err(storage_error)?.collect::<Result<Vec<_>, _>>().map_err(storage_error)?;
+    if columns.is_empty() {
+        return Err(SqlError::internal("No writable columns for table rebuild."));
     }
-
-    let mut copy_cols = Vec::new();
-    if let Ok(mut stmt) = conn.prepare(&format!(
-        "PRAGMA {}.table_xinfo({})",
-        sqlite_ident(db_prefix),
-        sqlite_ident(bare_phys)
-    )) && let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, i64>(5)?)))
-    {
-        for (col_name, hidden) in rows.flatten() {
-            if hidden != 0 {
-                continue;
-            }
-            if drop_col.is_some_and(|dc| dc.eq_ignore_ascii_case(&col_name)) {
-                continue;
-            }
-            copy_cols.push(col_name);
-        }
-    }
-
-    let tmp_bare = format!("{bare_phys}__pockettsql_rebuild");
-    let tmp_phys = if phys.contains('.') {
-        format!("{db_prefix}.{tmp_bare}")
-    } else {
-        tmp_bare.clone()
-    };
-    let tmp_ref = sqlite_ident(&tmp_phys);
-    let orig_ref = sqlite_ident(phys);
-
-    let _ = conn.execute_batch("PRAGMA defer_foreign_keys = ON; PRAGMA legacy_alter_table = ON;");
-    let res = (|| -> Result<(), SqlError> {
-        conn.execute_batch(&format!("DROP TABLE IF EXISTS {tmp_ref}"))
-            .map_err(|e| SqlError::internal(e.to_string()))?;
-        conn.execute_batch(&format!("CREATE TABLE {tmp_ref} ({})", kept.join(", ")))
-            .map_err(|e| SqlError::internal(e.to_string()))?;
-        if !copy_cols.is_empty() {
-            let cols_sql: Vec<String> = copy_cols.iter().map(|c| sqlite_ident(c)).collect();
-            let col_list = cols_sql.join(", ");
-            conn.execute_batch(&format!(
-                "INSERT INTO {tmp_ref} ({col_list}) SELECT {col_list} FROM {orig_ref}"
-            ))
-            .map_err(|e| SqlError::internal(e.to_string()))?;
-        }
-        conn.execute_batch(&format!("DROP TABLE {orig_ref}"))
-            .map_err(|e| SqlError::internal(e.to_string()))?;
+    let projection = columns.iter().map(|c| sqlite_ident(c)).collect::<Vec<_>>().join(", ");
+    let nonce: String = conn.query_row("SELECT hex(randomblob(16))", [], |r| r.get(0)).map_err(storage_error)?;
+    let staging = format!("main.{}", sqlite_ident(&format!("__pql_rebuild_{nonce}")));
+    let original = format!("main.{}", sqlite_ident(bare_phys));
+    let legacy: bool = conn.query_row("PRAGMA legacy_alter_table", [], |r| r.get(0)).map_err(storage_error)?;
+    conn.execute_batch("PRAGMA legacy_alter_table = ON").map_err(storage_error)?;
+    let result = (|| {
         conn.execute_batch(&format!(
-            "ALTER TABLE {tmp_ref} RENAME TO {}",
-            sqlite_ident(bare_phys)
-        ))
-        .map_err(|e| SqlError::internal(e.to_string()))?;
-        for idx_sql in saved_indexes {
-            conn.execute_batch(&idx_sql)
-                .map_err(|e| SqlError::internal(e.to_string()))?;
+            "CREATE TABLE {staging} ({}); INSERT INTO {staging} ({projection}) SELECT {projection} FROM {original};
+             DROP TABLE {original}; ALTER TABLE {staging} RENAME TO {};",
+            kept.join(", "), sqlite_ident(bare_phys)
+        )).map_err(storage_error)?;
+        for sql in definitions {
+            conn.execute_batch(&sql).map_err(storage_error)?;
         }
-        for trig_sql in saved_triggers {
-            conn.execute_batch(&trig_sql)
-                .map_err(|e| SqlError::internal(e.to_string()))?;
-        }
-        Ok(())
+        Ok(true)
     })();
-    let _ = conn.execute_batch("PRAGMA legacy_alter_table = OFF;");
-    res?;
-    Ok(true)
+    conn.pragma_update(None, "legacy_alter_table", legacy).map_err(storage_error)?;
+    result
 }
 
 /// Validate existing non-null column values before changing a column's type in `ALTER TABLE ... ALTER COLUMN`.

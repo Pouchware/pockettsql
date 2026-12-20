@@ -1,5 +1,17 @@
 export const origin = "https://pockettsql.com";
 const metadata = {
+  "docker": ["Build a local T-SQL database with Docker", "Build the PocketTSQL image, bind it to loopback, check readiness and run a T-SQL query against an isolated in-memory database."],
+  "rust": ["Use PocketTSQL from a Rust workspace", "Add the engine and catalog as local Cargo dependencies. Run embedded T-SQL without a server and learn when to use a separate TDS process."],
+  "github-actions": ["Run T-SQL integration tests in GitHub Actions", "Use a Linux runner to build PocketTSQL, wait for a local server and test a SQL Server client without pulling a SQL Server container."],
+  "dotnet": ["Test EF Core with a local T-SQL database", "Keep the EF Core SQL Server provider, connect to PocketTSQL on loopback and run a parameterized query in a .NET 10 console project."],
+  "nodejs": ["Query PocketTSQL with Node.js and mssql", "Create a connection pool with mssql, bind a typed parameter, verify the result and close the pool during local Node.js tests."],
+  "python": ["Connect to PocketTSQL from Python with python-tds", "Use a Python virtual environment and a TDS driver to check a parameterized SQL query on a local PocketTSQL instance."],
+  "sql-server": ["PocketTSQL vs SQL Server for integration tests", "Decide which queries to run locally and which need SQL Server. Compare TDS connectivity, storage semantics and migration validation."],
+  "sqlite": ["PocketTSQL vs SQLite for embedded applications", "Choose between direct SQLite access and a T-SQL engine backed by SQLite. Compare driver requirements and query syntax."],
+  "testcontainers": ["PocketTSQL and Testcontainers for .NET tests", "Separate container orchestration from database behavior. Decide where to run a PocketTSQL process and where to keep a SQL Server container."],
+  "localdb": ["PocketTSQL vs SQL Server Express LocalDB", "Compare a Windows LocalDB instance with a portable TDS listener. Adapt a connection string and plan how to test existing schemas."],
+  "azure-sql-edge": ["Local testing after Azure SQL Edge", "Inventory SQL Edge dependencies, move portable T-SQL tests to a local server and validate workloads that need Microsoft SQL Server."],
+
   home: [
     "PocketTSQL — Lightweight T-SQL database powered by SQLite",
     "Run T-SQL locally without installing SQL Server or Docker. Connect with SQL Server drivers, test in memory, or embed PocketTSQL in a Rust application.",

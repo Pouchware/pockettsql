@@ -101,6 +101,13 @@ const pages = [
   ["server", "Server configuration", "Get started"],
   ["clients", "Connect a client", "Get started"],
   ["embedded", "Embed in Rust", "Guides"],
+  ["docker", "Run with Docker", "Guides"],
+  ["rust", "Rust dependency", "Guides"],
+  ["github-actions", "GitHub Actions", "Guides"],
+  ["dotnet", ".NET and EF Core", "Clients"],
+  ["nodejs", "Node.js", "Clients"],
+  ["python", "Python", "Clients"],
+
   [
     "migration",
     "Migrate a database",
@@ -140,12 +147,17 @@ const pages = [
         repo + "/blob/main/.github/workflows/ci.yml",
       ),
   ],
+  ["sql-server", "SQL Server", "Compare"],
+  ["sqlite", "SQLite", "Compare"],
+  ["testcontainers", "Testcontainers", "Compare"],
+  ["localdb", "LocalDB", "Compare"],
+  ["azure-sql-edge", "Azure SQL Edge", "Compare"],
 ].map(([slug, title, group, md]) => ({
   slug,
   title,
   group,
   md: md || text("content/" + slug + ".md"),
-  url: "/docs/" + slug + "/",
+  url: (group === "Compare" ? "/compare/" : "/docs/") + slug + "/",
 }));
 const code = (value, lang = "text") =>
   `<div class="code"><div class="codebar"><span>${lang === "console" ? "Terminal" : lang}</span><button class="copy" aria-label="Copy code">${icon("copy")}<span>Copy</span></button></div><pre><code>${hljs.highlight(value, { language: lang === "console" ? "bash" : lang }).value}</code></pre></div>`;
@@ -164,7 +176,7 @@ marked.use({
   },
 });
 const docs = pages[0].url,
-  bench = pages[6].url;
+  bench = pages.find((p) => p.slug === "benchmarks").url;
 const logo = `<a class="brand" href="/"><img width="40" height="40" src="${assets["icon.svg"]}" alt="">Pocket<span>TSQL</span></a>`;
 const nav = `<a href="${docs}">Documentation</a><a href="${bench}">Benchmarks</a><a href="/docs/compatibility/">Compatibility</a>`;
 const gh = `<a class="github" href="${repo}">${icon("github")} GitHub ${icon("arrow-up-right")}</a>`;

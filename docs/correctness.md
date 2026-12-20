@@ -576,3 +576,23 @@ rollback completion. After a full SQLite rollback, the conditional
 watermark update is a separate write. Another connection or a crash
 can intervene. Verify that gap separately from statement failures,
 temporary tables and attached databases.
+
+### Rollback writer ownership
+
+The post-rollback race above reproduced twice in ten 50-round memory
+runs with separate Go TDS connections. A competing writer received the
+same eight bytes as an aborted UPDATE. The engine now starts an internal
+root savepoint before materialized transaction work, rolls back to it
+and commits only restored counter positions under the original writer
+lock. User savepoints occupy a separate namespace. Plain read rollback
+still ends the transaction directly. Autocommit multi-step statements
+acquire the writer before reading transition rows to prevent a late
+lock upgrade after effects have begun.
+
+After both changes, 20 × 50 memory rounds passed, followed by 5 × 50
+rounds each on memory and directory storage. The Go scheduler can vary
+the interleaving. This does not cover abrupt termination before the
+counter commit, temporary counters or attached database writers.
+Warm debug Go UPDATE OUTPUT benchmark during Rust tests measured
+0.92/0.76 ms for a single row on 10k/50k and 130/511 ms for all rows.
+Mixed bulk results merit isolated measurements before release.

@@ -2,9 +2,9 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
 
-use chrono::{NaiveDate, NaiveTime};
+use pockettsql_tds::{OffsetBasis, decode_temporal_payload};
 use pockettsql_engine::Engine;
-use pockettsql_types::{SqlDecimal, SqlError, SqlValue};
+use pockettsql_types::{SqlDecimal, SqlError, SqlType, SqlValue};
 use roxmltree::Node;
 use zip::ZipArchive;
 
@@ -1084,77 +1084,21 @@ fn read_bcp_col(buf: &[u8], pos: &mut usize, col: &ColumnDef) -> Result<SqlValue
             let v = ((hi << 32) | lo) as i128;
             Ok(SqlValue::Decimal(SqlDecimal::new(v, 4)?))
         }
-        "date" => {
-            let days = u32::from_le_bytes([slice[0], slice[1], slice[2], 0]);
-            let base = NaiveDate::from_ymd_opt(1, 1, 1).unwrap();
-            Ok(SqlValue::Date(base + chrono::Duration::days(days as i64)))
+        // DacFx fixtures use five bytes of 100 ns ticks even for TIME(3).
+        // Keep the BCP framing separate from the column's declared scale.
+        "date" | "time" | "smalldatetime" | "datetime" | "datetime2" | "datetimeoffset" => {
+            let payload = match ty.as_str() {
+                "date" => SqlType::Date,
+                "time" => SqlType::Time(7),
+                "smalldatetime" => SqlType::SmallDateTime,
+                "datetime" => SqlType::DateTime,
+                "datetime2" => SqlType::DateTime2(7),
+                _ => SqlType::DateTimeOffset(7),
+            };
+            decode_temporal_payload(&payload, slice, OffsetBasis::Local)
+                .map_err(|_| SqlError::internal(format!("Invalid BCP {ty} field.")))
         }
-        "time" => {
-            let mut tbuf = [0u8; 8];
-            let clen = slice.len().min(5);
-            tbuf[..clen].copy_from_slice(&slice[..clen]);
-            let ticks = u64::from_le_bytes(tbuf);
-            let secs = (ticks / 10_000_000) as u32;
-            let nanos = ((ticks % 10_000_000) * 100) as u32;
-            let t = NaiveTime::from_num_seconds_from_midnight_opt(secs, nanos)
-                .unwrap_or_else(|| NaiveTime::from_hms_opt(0, 0, 0).unwrap());
-            let base = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
-            Ok(SqlValue::DateTime2(base.and_time(t)))
-        }
-        "smalldatetime" => {
-            let days = u16::from_le_bytes([slice[0], slice[1]]) as i64;
-            let mins = u16::from_le_bytes([slice[2], slice[3]]) as u32;
-            let base = NaiveDate::from_ymd_opt(1900, 1, 1).unwrap();
-            let d = base + chrono::Duration::days(days);
-            let t = NaiveTime::from_num_seconds_from_midnight_opt(mins.saturating_mul(60).min(86399), 0)
-                .unwrap_or_else(|| NaiveTime::from_hms_opt(0, 0, 0).unwrap());
-            Ok(SqlValue::DateTime2(d.and_time(t)))
-        }
-        "datetime" => {
-            let days = i32::from_le_bytes(slice[..4].try_into().unwrap()) as i64;
-            let ticks300 = u32::from_le_bytes(slice[4..8].try_into().unwrap()) as u64;
-            let base = NaiveDate::from_ymd_opt(1900, 1, 1).unwrap();
-            let d = base + chrono::Duration::days(days);
-            let total_ms = (ticks300 * 1000 + 150) / 300;
-            let secs = ((total_ms / 1000) as u32).min(86399);
-            let nanos = ((total_ms % 1000) * 1_000_000) as u32;
-            let t = NaiveTime::from_num_seconds_from_midnight_opt(secs, nanos)
-                .unwrap_or_else(|| NaiveTime::from_hms_opt(0, 0, 0).unwrap());
-            Ok(SqlValue::DateTime2(d.and_time(t)))
-        }
-        "datetime2" => {
-            let tlen = slice.len().saturating_sub(3);
-            let mut tbuf = [0u8; 8];
-            tbuf[..tlen.min(5)].copy_from_slice(&slice[..tlen.min(5)]);
-            let ticks = u64::from_le_bytes(tbuf);
-            let days = u32::from_le_bytes([slice[tlen], slice[tlen + 1], slice[tlen + 2], 0]);
-            let base = NaiveDate::from_ymd_opt(1, 1, 1).unwrap();
-            let d = base + chrono::Duration::days(days as i64);
-            let secs = (ticks / 10_000_000) as u32;
-            let nanos = ((ticks % 10_000_000) * 100) as u32;
-            let t = NaiveTime::from_num_seconds_from_midnight_opt(secs, nanos)
-                .unwrap_or_else(|| NaiveTime::from_hms_opt(0, 0, 0).unwrap());
-            Ok(SqlValue::DateTime2(d.and_time(t)))
-        }
-        "datetimeoffset" => {
-            let tlen = slice.len().saturating_sub(5);
-            let mut tbuf = [0u8; 8];
-            tbuf[..tlen.min(5)].copy_from_slice(&slice[..tlen.min(5)]);
-            let ticks = u64::from_le_bytes(tbuf);
-            let days = u32::from_le_bytes([slice[tlen], slice[tlen + 1], slice[tlen + 2], 0]);
-            let off = i16::from_le_bytes([slice[tlen + 3], slice[tlen + 4]]);
-            let base = NaiveDate::from_ymd_opt(1, 1, 1).unwrap();
-            let d = base + chrono::Duration::days(days as i64);
-            let secs = (ticks / 10_000_000) as u32;
-            let nanos = ((ticks % 10_000_000) * 100) as u32;
-            let t = NaiveTime::from_num_seconds_from_midnight_opt(secs, nanos)
-                .unwrap_or_else(|| NaiveTime::from_hms_opt(0, 0, 0).unwrap());
-            Ok(SqlValue::DateTimeOffset {
-                dt: d.and_time(t),
-                offset_minutes: off,
-            })
-        }
-        _ => Ok(SqlValue::Binary(slice.to_vec())),
+        _ => Err(SqlError::internal(format!("Unsupported BCP type '{ty}'."))),
     }
 }
 
@@ -1167,6 +1111,28 @@ mod tests {
         let mut col = parse_column_from_element(doc.root_element(), "v".into());
         col.type_name = ty.into();
         col
+    }
+
+    #[test]
+    fn invalid_temporal_fields_never_clamp_or_wrap() {
+        for (ty, bytes) in [
+            ("date", vec![255; 3]),
+            ("datetime", i64::from(i32::MAX).to_le_bytes().to_vec()),
+            ("datetime", vec![0,0,0,0,255,255,255,255]),
+            ("smalldatetime", vec![0,0,160,5]),
+            ("time", 864_000_000_000u64.to_le_bytes()[..5].to_vec()),
+            ("datetime2", vec![255; 8]),
+            ("datetimeoffset", vec![0,0,0,0,0,1,0,0,73,3]),
+            ("datetimeoffset", vec![0,0,0,0,0,0,0,0,1,0]),
+        ] {
+            let mut col = column(ty);
+            col.nullable = false;
+            assert!(decode_bcp_rows(&bytes, &[&col]).is_err(), "{ty}");
+            col.nullable = true;
+            let mut prefixed = vec![u8::try_from(bytes.len()).unwrap()];
+            prefixed.extend(bytes);
+            assert!(decode_bcp_rows(&prefixed, &[&col]).is_err(), "{ty}");
+        }
     }
 
     #[test]

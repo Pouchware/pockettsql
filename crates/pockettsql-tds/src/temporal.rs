@@ -113,7 +113,24 @@ fn encode_legacy(
     Ok(())
 }
 
+/// Interpretation of the date and time fields in a DATETIMEOFFSET payload.
+#[derive(Clone, Copy)]
+pub enum OffsetBasis {
+    Utc,
+    Local,
+}
+
 pub(crate) fn decode(ty: &SqlType, bytes: &[u8]) -> Result<SqlValue, SqlError> {
+    decode_temporal_payload(ty, bytes, OffsetBasis::Utc)
+}
+
+/// Decode a temporal scalar without its length prefix. The scale in `ty`
+/// describes the payload units, which can differ from the target column.
+pub fn decode_temporal_payload(
+    ty: &SqlType,
+    bytes: &[u8],
+    basis: OffsetBasis,
+) -> Result<SqlValue, SqlError> {
     let (n, scale, suffix) = match *ty {
         SqlType::DateTime | SqlType::SmallDateTime => return decode_legacy(ty, bytes),
         SqlType::Date => (0, 0, 3),
@@ -157,10 +174,12 @@ pub(crate) fn decode(ty: &SqlType, bytes: &[u8]) -> Result<SqlValue, SqlError> {
         return Ok(SqlValue::DateTime2(dt));
     }
     let offset_minutes = i16::from_le_bytes([tail[3], tail[4]]);
-    // Wire fields represent UTC. SqlValue stores the local wall clock.
-    let dt = dt
-        .checked_add_signed(Duration::minutes(i64::from(offset_minutes)))
-        .ok_or_else(invalid)?;
+    let dt = match basis {
+        OffsetBasis::Utc => dt
+            .checked_add_signed(Duration::minutes(i64::from(offset_minutes)))
+            .ok_or_else(invalid)?,
+        OffsetBasis::Local => dt,
+    };
     check(dt, offset_minutes)?;
     Ok(SqlValue::DateTimeOffset { dt, offset_minutes })
 }

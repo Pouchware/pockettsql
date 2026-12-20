@@ -67,6 +67,7 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
             Workload("key_metadata.sql"),
             Workload("merge_snapshot.sql"),
             Workload("merge_events.sql"),
+            Workload("transition_output.sql"),
             "MERGE MergeTickets AS t USING (VALUES(1,2),(1,3)) AS s(k,v) ON t.BatchId=s.k WHEN MATCHED THEN UPDATE SET BatchId=s.v;",
             "SELECT Ticket,BatchId,Label FROM MergeTickets ORDER BY Ticket",
             Workload("rowcount.sql"),
@@ -208,6 +209,33 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
         Assert.Equal((byte)255, await value.ExecuteScalarAsync());
     }
 
+    private static async Task ProcedureAssignments(SqlConnection conn, List<string> events)
+    {
+        await Execute(conn, "CREATE TABLE BatchItems(id INT IDENTITY(10,3), n TINYINT, label NVARCHAR(3))");
+        await Execute(conn, "CREATE PROCEDURE SupplyRows AS BEGIN SELECT 1,N'one'; SELECT '2',N'two'; END");
+        await Execute(conn, "CREATE PROCEDURE ExtraField AS BEGIN SELECT 3,N'abc'; SELECT 4,N'def',5; END");
+        await Execute(conn, "INSERT BatchItems(n,label) EXEC SupplyRows");
+        foreach (var statement in new[] {
+            "INSERT BatchItems(n,label) EXEC ExtraField",
+            "INSERT BatchItems(n,label) OUTPUT inserted.n EXEC SupplyRows",
+            "UPDATE BatchItems SET n=3 OUTPUT SUM(inserted.n)"
+        })
+        {
+            var failure = await Assert.ThrowsAsync<SqlException>(() => Execute(conn, statement));
+            events.Add($"procedure-assignment {failure.Number} {failure.Class} {failure.State}");
+        }
+        await using var query = new SqlCommand("SELECT id,n,label FROM BatchItems ORDER BY id", conn);
+        await using var reader = await query.ExecuteReaderAsync();
+        foreach (var (id, n, label) in new[] { (10, (byte)1, "one"), (13, (byte)2, "two") })
+        {
+            Assert.True(await reader.ReadAsync());
+            Assert.Equal(id, reader.GetInt32(0));
+            Assert.Equal(n, reader.GetByte(1));
+            Assert.Equal(label, reader.GetString(2));
+        }
+        Assert.False(await reader.ReadAsync());
+    }
+
     private static async Task TriggerAtomicity(SqlConnection conn)
     {
         await Execute(conn, "CREATE TABLE TriggerSource(id INT PRIMARY KEY, v INT)");
@@ -258,6 +286,7 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
             var events = await Capture(conn);
             await TriggerAtomicity(conn);
             await OutputAssignments(conn, events);
+            await ProcedureAssignments(conn, events);
             await CatalogScope(conn);
             await using var contender = new SqlConnection(settings.ConnectionString);
             await contender.OpenAsync();
@@ -318,6 +347,8 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
         Assert.Contains("{\"row\":[1,31]}", actual);
         Assert.Contains("{\"row\":[2,32]}", actual);
         Assert.Contains("{\"row\":[3,33]}", actual);
+        Assert.Contains("{\"row\":[3,\"up\"]}", actual);
+        Assert.Contains("{\"row\":[1,16,5,15,\"UPDATE\"]}", actual);
         Assert.Contains("{\"row\":[2,30,2]}", actual);
         Assert.Contains("{\"row\":[2,40,1]}", actual);
         Assert.Contains("{\"row\":[16,1]}", actual);

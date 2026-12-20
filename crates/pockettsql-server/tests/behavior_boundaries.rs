@@ -492,3 +492,21 @@ fn unique_keys_cover_temp_storage_and_failed_rebuilds() {
         ALTER INDEX ix ON rebuilds REBUILD; INSERT rebuilds VALUES (NULL);").unwrap();
     assert_eq!(s.execute_batch("INSERT rebuilds VALUES(NULL)").unwrap_err().number, 2601);
 }
+
+#[test]
+fn composite_primary_keys_reject_null_in_each_component() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    for ddl in ["CREATE TABLE P", "CREATE TABLE #P", "DECLARE @P TABLE"] {
+        let name = ddl.split_whitespace().nth(if ddl.starts_with("DECLARE") { 1 } else { 2 }).unwrap();
+        for values in ["NULL,1", "2,NULL"] {
+            let sql = format!("{ddl} (a INT, b INT, PRIMARY KEY(a,b)); INSERT {name} VALUES({values});");
+            assert_eq!(s.execute_batch(&sql).expect_err(&sql).number, 515, "{sql}");
+            if !name.starts_with('@') {
+                s.execute_batch(&format!("DROP TABLE {name}")).unwrap();
+            }
+        }
+    }
+    assert_eq!(s.execute_batch("CREATE TABLE BadPK(a INT PRIMARY KEY, b INT PRIMARY KEY)").unwrap_err().number, 1779);
+    s.execute_batch("CREATE TABLE BadPK(a INT PRIMARY KEY)").unwrap();
+}

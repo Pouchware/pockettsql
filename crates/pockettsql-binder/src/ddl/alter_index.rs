@@ -49,6 +49,7 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt) -> Result<(), Sql
                 let (col_sql, resolved_ty, resolved_nullable) = build_column_sql_with_scope_named(
                     col,
                     false,
+                    false,
                     conn,
                     &scope_cols,
                     Some(&meta.physical_name),

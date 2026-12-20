@@ -960,12 +960,7 @@ impl Session {
             }
         }
 
-        // Handle explicit IDENTITY generation when:
-        // - the IDENTITY column is not a single-column INTEGER PRIMARY KEY (SQLite won't auto-generate it), OR
-        // - custom IDENTITY(seed, increment) != (1, 1)
-        let mut owned_ins: Option<InsertStmt> = None;
-        let mut custom_last_id: Option<i64> = None;
-        let mut select_ident: Option<(String, pockettsql_types::IdentityRange)> = None;
+        let mut generated_identity = None;
         let mut explicit_id_col: Option<(String, String, usize)> = None;
         if let Ok(tmeta) = self.resolve_user_table(&ins.table)
             && let Some((id_pos, id_col)) = tmeta
@@ -984,55 +979,14 @@ impl Session {
                 if !self.tx_staged_ops.is_empty() {
                     self.materialize_tx_to_sqlite()?;
                 }
-                let range = self.identity_range(&tmeta, id_col)?;
-                match &ins.source {
-                    pockettsql_parser::InsertSource::Values(_) => {
-                        let mut new_ins = ins.clone();
-                        if new_ins.columns.is_empty() {
-                            new_ins.columns = tmeta
-                                .columns
-                                .iter()
-                                .filter(|c| !c.is_identity && !c.is_computed)
-                                .map(|c| c.name.clone())
-                                .collect();
-                        }
-                        new_ins.columns.push(id_col.name.clone());
-                        if let pockettsql_parser::InsertSource::Values(ref mut new_rows) = new_ins.source {
-                            for (offset, r) in (0_i64..).zip(new_rows.iter_mut()) {
-                                let next_val = range.at(offset)?;
-                                r.push(Expr::Int(next_val.to_string()));
-                                custom_last_id = Some(next_val);
-                            }
-                        }
-                        owned_ins = Some(new_ins);
-                    }
-                    pockettsql_parser::InsertSource::DefaultValues => {
-                        let mut new_ins = ins.clone();
-                        let next_val = range.at(0)?;
-                        new_ins.columns = vec![id_col.name.clone()];
-                        new_ins.source = pockettsql_parser::InsertSource::Values(vec![vec![Expr::Int(
-                            next_val.to_string(),
-                        )]]);
-                        custom_last_id = Some(next_val);
-                        owned_ins = Some(new_ins);
-                    }
-                    pockettsql_parser::InsertSource::Select(_) => {
-                        select_ident = Some((id_col.name.clone(), range));
-                    }
-                    pockettsql_parser::InsertSource::Exec(_) => {}
-                }
+                generated_identity = Some((id_col.name.clone(), self.identity_range(&tmeta, id_col)?));
             }
         }
 
-        let eff_ins = owned_ins.as_ref().unwrap_or(ins);
-        let sel_ident_ref = select_ident
-            .as_ref()
-            .map(|(n, range)| (n.as_str(), range));
-        let bound = bind_insert_with_identity(eff_ins, &self.conn, self, sel_ident_ref)?;
+        let identity = generated_identity.as_ref().map(|(name, range)| (name.as_str(), range));
+        let bound = bind_insert_with_identity(ins, &self.conn, self, identity)?;
         let update_explicit_identity = |sess: &mut Self, inserted: Option<&Vec<Vec<SqlValue>>>, meta: Option<&TableMeta>| -> Result<(), SqlError> {
-            if let Some(lid) = custom_last_id {
-                sess.set_last_identity(lid);
-            } else if let Some((phys_name, id_name, id_pos)) = &explicit_id_col {
+            if let Some((phys_name, id_name, id_pos)) = &explicit_id_col {
                 if sess.rowcount > 0 {
                     let explicit_val = inserted
                         .and_then(|rows| rows.last())
@@ -1056,7 +1010,7 @@ impl Session {
                         sess.set_last_identity(v);
                     }
                 }
-            } else if let Some((id_name, range)) = &select_ident {
+            } else if let Some((id_name, range)) = &generated_identity {
                 if let Some(rows) = inserted
                     && let Some(m) = meta
                     && let Some(idx) = m.columns.iter().position(|c| c.name.eq_ignore_ascii_case(id_name))

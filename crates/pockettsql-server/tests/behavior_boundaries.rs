@@ -827,3 +827,29 @@ fn concurrent_custom_identity_allocations_are_distinct_without_a_unique_index() 
     let expected: Vec<_> = (0..80).map(|i| vec![SqlValue::Int(100 - 2*i)]).collect();
     assert!(output.iter().any(|o| matches!(o, ExecOutput::ResultSet(rs) if rs.rows == expected)), "{output:?}");
 }
+
+#[test]
+fn identity_follows_insert_top_cardinality_and_preserves_defaults() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE TopKeys(id TINYINT IDENTITY(253,1), v INT DEFAULT 42);
+        CREATE TABLE OnlyId(id INT IDENTITY(10,3) PRIMARY KEY);").unwrap();
+    for (sql, expected) in [
+        ("INSERT OnlyId DEFAULT VALUES", 10),
+        ("INSERT TOP (0) TopKeys(v) VALUES(1),(2)", 10),
+        ("INSERT TopKeys DEFAULT VALUES", 253),
+        ("INSERT TOP (1) TopKeys(v) VALUES(3),(4),(5)", 254),
+        ("DECLARE @n INT=1; INSERT TOP (@n) TopKeys(v) VALUES(6),(7)", 255),
+        ("INSERT TOP (0) TopKeys(v) VALUES(8)", 255),
+        ("INSERT TOP (0) TopKeys(v) SELECT 9", 255),
+    ] {
+        let batch = format!("{sql}; SELECT CAST(SCOPE_IDENTITY() AS INT)");
+        let out = s.execute_batch(&batch).unwrap();
+        assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(r)
+            if r.rows == vec![vec![SqlValue::Int(expected)]])), "{batch}: {out:?}");
+    }
+    let out = s.execute_batch("SELECT v FROM TopKeys WHERE id=253").unwrap();
+    assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(r)
+        if r.rows == vec![vec![SqlValue::Int(42)]])), "{out:?}");
+    assert_eq!(s.execute_batch("INSERT TopKeys DEFAULT VALUES").unwrap_err().number, 8115);
+}

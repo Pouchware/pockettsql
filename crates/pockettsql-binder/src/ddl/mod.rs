@@ -98,6 +98,34 @@ pub fn execute_drop_schema(conn: &Connection, name: &str, if_exists: bool) -> Re
 }
 
 pub fn execute_create_table(conn: &Connection, stmt: &CreateTableStmt) -> Result<(), SqlError> {
+    atomic_ddl(conn, || create_table_inner(conn, stmt))
+}
+
+fn primary_key(
+    columns: &[ColumnDef],
+    constraints: &[TableConstraint],
+) -> Result<(Vec<String>, Option<String>), SqlError> {
+    let mut keys = constraints.iter().filter_map(|c| match c {
+        TableConstraint::PrimaryKey { columns, name } => Some((columns.clone(), name.clone())),
+        _ => None,
+    }).chain(columns.iter().filter(|c| c.is_primary_key)
+        .map(|c| (vec![c.name.clone()], c.pk_constraint_name.clone())));
+    let (names, name) = keys.next().unwrap_or_default();
+    if keys.next().is_some() {
+        return Err(SqlError::new(1779, 16, 1, "Table already has a primary key defined."));
+    }
+    for (i, key) in names.iter().enumerate() {
+        if !columns.iter().any(|c| c.name.eq_ignore_ascii_case(key)) {
+            return Err(SqlError::invalid_column(key));
+        }
+        if names[..i].iter().any(|s| s.eq_ignore_ascii_case(key)) {
+            return Err(SqlError::new(1909, 16, 1, format!("Column '{key}' is specified more than once.")));
+        }
+    }
+    Ok((names, name))
+}
+
+fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt) -> Result<(), SqlError> {
     let schema_name = stmt.name.schema_name().unwrap_or("dbo");
     let table_name = stmt.name.table_name();
 
@@ -156,24 +184,7 @@ pub fn execute_create_table(conn: &Connection, stmt: &CreateTableStmt) -> Result
         }
     }
 
-    // Collect table-level PK columns & optional PK constraint name
-    let mut table_pk_cols: Vec<String> = Vec::new();
-    let mut pk_custom_name: Option<String> = None;
-    for c in &stmt.constraints {
-        if let TableConstraint::PrimaryKey { name, columns } = c {
-            table_pk_cols.extend(columns.clone());
-            if pk_custom_name.is_none() {
-                pk_custom_name = name.clone();
-            }
-        }
-    }
-    for col in &stmt.columns {
-        if col.is_primary_key && !table_pk_cols.iter().any(|x| x.eq_ignore_ascii_case(&col.name)) {
-            table_pk_cols.push(col.name.clone());
-            pk_custom_name = pk_custom_name.or_else(|| col.pk_constraint_name.clone());
-        }
-    }
-
+    let (table_pk_cols, pk_custom_name) = primary_key(&stmt.columns, &stmt.constraints)?;
     let table_col_scope = build_ddl_col_scope(&stmt.columns);
     let single_pk = table_pk_cols.len() == 1;
     let mut col_defs_sql = Vec::with_capacity(stmt.columns.len() + stmt.constraints.len());
@@ -186,7 +197,8 @@ pub fn execute_create_table(conn: &Connection, stmt: &CreateTableStmt) -> Result
             .any(|p| p.eq_ignore_ascii_case(&col.name));
         let (col_sql, inferred_ty, inferred_nullable) = build_column_sql_with_scope_named(
             col,
-            is_pk_col && single_pk,
+            is_pk_col,
+            single_pk,
             conn,
             &table_col_scope,
             Some(table_name),
@@ -701,24 +713,14 @@ pub fn build_temp_table_ddl(
     constraints: &[TableConstraint],
     conn: &Connection,
 ) -> Result<String, SqlError> {
-    let mut table_pk_cols: Vec<String> = Vec::new();
-    for c in constraints {
-        if let TableConstraint::PrimaryKey { columns: pkc, .. } = c {
-            table_pk_cols.extend(pkc.clone());
-        }
-    }
-    for col in columns {
-        if col.is_primary_key && !table_pk_cols.iter().any(|x| x.eq_ignore_ascii_case(&col.name)) {
-            table_pk_cols.push(col.name.clone());
-        }
-    }
+    let (table_pk_cols, _) = primary_key(columns, constraints)?;
     let single_pk = table_pk_cols.len() == 1;
     let mut parts = Vec::with_capacity(columns.len() + 1);
     for col in columns {
         let is_pk_col = table_pk_cols
             .iter()
             .any(|p| p.eq_ignore_ascii_case(&col.name));
-        parts.push(build_column_sql(col, is_pk_col && single_pk, conn)?);
+        parts.push(build_column_sql_with_scope_named(col, is_pk_col, single_pk, conn, &[], None)?.0);
     }
     let inline_pk = single_pk && columns.iter().any(|c| {
         c.name.eq_ignore_ascii_case(&table_pk_cols[0])
@@ -875,21 +877,15 @@ pub(super) fn create_rowversion_triggers(
     Ok(())
 }
 
-pub(super) fn build_column_sql(
-    col: &ColumnDef,
-    is_single_pk: bool,
-    conn: &Connection,
-) -> Result<String, SqlError> {
-    build_column_sql_with_scope_named(col, is_single_pk, conn, &[], None).map(|(s, _, _)| s)
-}
-
 pub(super) fn build_column_sql_with_scope_named(
     col: &ColumnDef,
-    is_single_pk: bool,
+    is_pk: bool,
+    single_pk: bool,
     conn: &Connection,
     table_scope: &[ScopeColumn],
     table_name_opt: Option<&str>,
 ) -> Result<(String, SqlType, Option<bool>), SqlError> {
+    let is_single_pk = is_pk && single_pk;
     if let Some(comp_expr) = &col.computed_expr {
         let vars = EmptySessionVars;
         let mut ctx = BindContext::new(conn, &vars);
@@ -933,7 +929,7 @@ pub(super) fn build_column_sql_with_scope_named(
         parts.push(sql_type_to_sqlite_affinity(&eff_ty).into());
     }
 
-    if eff_nullable == Some(false) || is_single_pk {
+    if eff_nullable == Some(false) || is_pk {
         parts.push("NOT NULL".into());
     }
     if col.is_primary_key && is_single_pk {

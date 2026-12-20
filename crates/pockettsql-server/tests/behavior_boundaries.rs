@@ -1515,3 +1515,39 @@ fn generated_columns_reject_explicit_writes_before_row_selection() {
     let out = s.execute_batch("SELECT k FROM GeneratedK UNION ALL SELECT k FROM OtherK").unwrap();
     assert!(out.iter().any(|o| matches!(o,ExecOutput::ResultSet(r) if r.rows==[vec![SqlValue::Int(1)]])), "{out:?}");
 }
+
+#[test]
+fn rowversion_backfill_and_temporary_counters_survive_schema_changes() {
+    use SqlValue::Int as I;
+    let dir = std::env::temp_dir().join(format!("pql_versions_{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let original = {
+        let engine = Engine::new(Instance::open_dir(&dir).unwrap());
+        let mut s = engine.open_session("master", "sa").unwrap();
+        let out = s.execute_batch("CREATE TABLE Stamps(k INT); INSERT Stamps VALUES(1),(2),(3);
+            ALTER TABLE Stamps ADD stamp ROWVERSION NOT NULL;
+            SELECT COUNT(DISTINCT stamp) FROM Stamps; SELECT k,stamp FROM Stamps ORDER BY k").unwrap();
+        let sets: Vec<_> = out.into_iter().filter_map(|o| match o { ExecOutput::ResultSet(r) => Some(r.rows), _ => None }).collect();
+        assert_eq!(sets[0],[vec![I(3)]]);
+        assert_eq!(s.execute_batch("ALTER TABLE Stamps ADD again TIMESTAMP").unwrap_err().number,2738);
+        let out = s.execute_batch("SELECT @@DBTS; CREATE TABLE #LocalStamps(k INT,rv ROWVERSION);
+            INSERT #LocalStamps(k) VALUES(1),(2); SELECT COUNT(DISTINCT rv) FROM #LocalStamps;
+            UPDATE #LocalStamps SET k=k+1; SELECT @@DBTS").unwrap();
+        let temp: Vec<_> = out.into_iter().filter_map(|o| match o { ExecOutput::ResultSet(r) => Some(r.rows), _ => None }).collect();
+        assert_eq!(temp[1],[vec![I(2)]]);
+        assert_eq!(temp[0],temp[2]);
+        sets[1].clone()
+    };
+    {
+        let engine = Engine::new(Instance::open_dir(&dir).unwrap());
+        let mut s = engine.open_session("master", "sa").unwrap();
+        let out = s.execute_batch("SELECT k,stamp FROM Stamps ORDER BY k; INSERT Stamps(k) VALUES(4);
+            UPDATE Stamps SET k=k WHERE k=2; SELECT COUNT(DISTINCT stamp) FROM Stamps;
+            SELECT stamp FROM Stamps WHERE k=2").unwrap();
+        let sets: Vec<_> = out.into_iter().filter_map(|o| match o { ExecOutput::ResultSet(r) => Some(r.rows), _ => None }).collect();
+        assert_eq!(sets[0],original);
+        assert_eq!(sets[1],[vec![I(4)]]);
+        assert_ne!(sets[2][0][0], original[1][1]);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

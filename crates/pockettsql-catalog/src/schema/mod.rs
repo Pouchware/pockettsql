@@ -5,6 +5,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 mod crud;
 mod identity;
+mod rowversion;
+pub use rowversion::install_rowversion;
 pub use identity::install_identity_state;
 mod tables_ddl;
 mod views_meta;
@@ -155,6 +157,7 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
     let res = (|| -> Result<(), SqlError> {
         tables_ddl::create_catalog_tables(conn)?;
         identity::upgrade(conn)?;
+        rowversion::upgrade(conn)?;
         views_sql::create_catalog_views(conn)?;
         tables_ddl::seed_sys_types(conn)?;
         tables_ddl::seed_time_zones(conn)?;

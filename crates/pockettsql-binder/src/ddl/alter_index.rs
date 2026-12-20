@@ -151,7 +151,15 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt) -> Result<(), Sql
                 if matches!(col.sql_type, SqlType::RowVersion) {
                     let key = pockettsql_catalog::schema::storage_rowid(meta.columns.iter()
                         .map(|c| c.name.as_str()).chain(std::iter::once(col.name.as_str())))?;
-                    create_rowversion_triggers(conn, &meta.physical_name, &col.name, key)?;
+                    validate_rowversion_count(meta.columns.iter().map(|c| &c.sql_type).chain(std::iter::once(&resolved_ty)))?;
+                    if pockettsql_catalog::find_temporal_meta(conn, meta.object_id)?.is_some_and(|t| t.enabled) {
+                        return Err(SqlError::internal("Adding ROWVERSION during system versioning is unsupported."));
+                    }
+                    pockettsql_catalog::schema::install_rowversion(conn, &meta.physical_name, &col.name, key, false)?;
+                    // Allocate one stamp per pre-existing row inside the DDL savepoint.
+                    let field = sqlite_ident(&col.name);
+                    conn.execute_batch(&format!("UPDATE {} SET {field}={field}", sqlite_ident(&meta.physical_name)))
+                        .map_err(storage_error)?;
                 }
                 scope_cols.push(ScopeColumn {
                     qualifier: None,

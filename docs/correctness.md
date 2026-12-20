@@ -761,3 +761,42 @@ gave medians of 10.50 ms for NOT NULL and 10.52 ms for nullable columns.
 These timings include client decoding and do not establish a speedup.
 The bounded RPC streaming tests still measured zero Rust allocations for
 1,000 warmed calls including the test with a preallocated TDS output buffer.
+
+### Projection scope before optimization
+
+A projected relation exposes only its output names. Native planning used
+to accept `SELECT d.hidden FROM (SELECT k FROM T) d` and return base-table
+values. Resolve inner filters against the input scope and outer references
+against the complete output map. Reject unresolved projection inputs before
+flattening. Use the normal binder for nested projection boundaries, mixed
+stars, projected stars requiring original output order, computed tables
+and derived sublinks whose separate scopes the native scan cannot preserve.
+Carry identity from the resolved column into explicit projections just as
+for stars. Null extension belongs to the exposed result, not the base table.
+
+Validate duplicate exposed names per FROM list before planning. See
+[SQL Server errors 1011–1013](https://learn.microsoft.com/en-us/sql/relational-databases/errors-events/database-engine-events-and-errors-1000-to-1999?view=sql-server-ver17).
+Do not substitute unqualified WHERE references through a join before
+binding. A projection of one side's star over a join also cannot be
+substituted as an unqualified column. Restrict substitution to direct
+references and single-source stars. Confirm exact error state, names
+across schemas, case-sensitive identifier rules and deferred module
+binding on live servers. Duplicate names in derived output lists,
+recursive view expansion and multi-level correlated references need
+separate coverage.
+
+SqlClient ProjectionCampaign uses seeds 7817, 11213 and 31627. Each seed
+builds 32 projection chains with aliases, filters, shadowing and hidden
+references. A one-to-one join must preserve the observed result, including
+metadata or failure. On failure, remove layers while retaining a failing
+case and report the seed, setup and reduced SQL. These are local invariants
+until a version-checked SQL Server connection is supplied.
+
+Go BenchmarkDerivedProjection checks 500 ordered keys and column names
+from 1,000 source rows. On an M3 Pro debug build the named projection
+took a median 2.11 ms before the rewrite and planning changes and 0.88 ms
+afterwards. Direct projection took 0.83 ms in both runs. Three groups of
+ten warmed reads include network and decoding. Background load varied.
+Single-source projections without aggregates no longer invoke native join
+planning solely because they have a derived wrapper. Recheck release
+throughput, joined derived scans and prepared plans separately.

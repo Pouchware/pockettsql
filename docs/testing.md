@@ -64,3 +64,19 @@ DROP TABLE IdentityProbe;
 
 Expect 2. The first insert consumed 1 even though the row was rolled back. Never assume that
 IDs are contiguous or that a rolled-back number will be reused.
+
+### Identity and retry boundaries
+
+Run `cargo test --locked -p pockettsql-server --test behavior_boundaries`
+to exercise the following cases on in-memory PocketTSQL sessions.
+
+- Dropping a session with two uncommitted inserts discards both rows. The next session gets ID 3.
+- Two single-row duplicate key failures after ID 1 consume IDs 2 and 3, including when the second attempt is rolled back.
+- A competing insert rejected with `SET LOCK_TIMEOUT 0` reports 1222. After the first writer rolls back, the retry gets ID 2.
+- An empty `INSERT ... SELECT` leaves `SCOPE_IDENTITY()` unchanged even if the previous write used another table.
+
+These checks use permanent tables with an `INT IDENTITY(1,1) PRIMARY KEY`.
+The duplicate key case covers an implicit identity and a secondary unique key
+on a table without triggers. Verify multi-row failures, custom increments,
+and concurrent allocation during rollback against your SQL Server target.
+The disconnect test drops an engine session. It does not simulate a process crash.

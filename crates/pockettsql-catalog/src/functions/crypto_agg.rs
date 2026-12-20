@@ -849,58 +849,20 @@ pub(super) fn register_batch3_udfs(conn: &Connection) -> rusqlite::Result<()> {
         };
         range.at(ctx.get(4)?).map_err(|e| tsql_udf_err(e.number, e.severity, e.state, e.message))
     })?;
-    conn.create_scalar_function("tsql_top_limit", 1, det, |ctx| {
-        match ctx.get_raw(0) {
-            ValueRef::Null => Err(tsql_udf_err(
-                1060,
-                15,
-                1,
-                "A TOP or FETCH clause contains an invalid value.",
-            )),
-            ValueRef::Integer(n) => {
-                if n < 0 {
-                    Err(tsql_udf_err(
-                        1060,
-                        15,
-                        1,
-                        "A TOP or FETCH clause can not contain a negative number.",
-                    ))
-                } else {
-                    Ok(Value::Integer(n))
-                }
-            }
-            ValueRef::Real(f) => {
-                if !f.is_finite() || f < 0.0 || f.fract() != 0.0 || f > (i64::MAX as f64) {
-                    Err(tsql_udf_err(
-                        1060,
-                        15,
-                        1,
-                        "The number of rows provided for a TOP or FETCH clause must be an integer.",
-                    ))
-                } else {
-                    Ok(Value::Integer(f as i64))
-                }
-            }
-            ValueRef::Text(b) => {
-                let s = std::str::from_utf8(b).unwrap_or("").trim();
-                match s.parse::<i64>() {
-                    Ok(n) if n >= 0 => Ok(Value::Integer(n)),
-                    _ => Err(tsql_udf_err(
-                        1060,
-                        15,
-                        1,
-                        "The number of rows provided for a TOP or FETCH clause must be an integer.",
-                    )),
-                }
-            }
-            ValueRef::Blob(_) => Err(tsql_udf_err(
-                1060,
-                15,
-                1,
-                "The number of rows provided for a TOP or FETCH clause must be an integer.",
-            )),
-        }
-    })?;
+    for arity in [1, 2] {
+        conn.create_scalar_function("tsql_top_limit", arity, det, move |ctx| {
+            use pockettsql_types::SqlValue;
+            let value = match ctx.get_raw(0) {
+                ValueRef::Null => SqlValue::Null,
+                ValueRef::Integer(n) => SqlValue::BigInt(n),
+                ValueRef::Real(f) => SqlValue::Float(f),
+                ValueRef::Text(_) => SqlValue::String(ctx.get(0)?),
+                ValueRef::Blob(_) => return Err(tsql_udf_err(1060, 15, 1, "Invalid TOP row count.")),
+            };
+            let total = if arity == 2 { Some(ctx.get(1)?) } else { None };
+            value.top_count(total).map_err(|e| tsql_udf_err(e.number, e.severity, e.state, e.message))
+        })?;
+    }
     conn.create_scalar_function("tsql_err_512", 0, det, |_ctx| {
         Err::<Value, _>(tsql_udf_err(
             512,

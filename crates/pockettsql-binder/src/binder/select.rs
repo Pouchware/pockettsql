@@ -265,11 +265,11 @@ pub fn lower_select_with_ctx(
             })
             .collect();
         let filter_sql = if percent && with_ties {
-            format!("((__top.\"__pockettsql_top_rnk\" - 1) * 100) < (__top.\"__pockettsql_top_tot\" * ({top_sql})) ORDER BY __top.\"__pockettsql_top_rnk\" ASC")
+            format!("__top.\"__pockettsql_top_rnk\" <= tsql_top_limit({top_sql}, __top.\"__pockettsql_top_tot\") ORDER BY __top.\"__pockettsql_top_rnk\" ASC")
         } else if percent {
-            format!("((__top.\"__pockettsql_top_rn\" - 1) * 100) < (__top.\"__pockettsql_top_tot\" * ({top_sql})) ORDER BY __top.\"__pockettsql_top_rn\" ASC")
+            format!("__top.\"__pockettsql_top_rn\" <= tsql_top_limit({top_sql}, __top.\"__pockettsql_top_tot\") ORDER BY __top.\"__pockettsql_top_rn\" ASC")
         } else {
-            format!("__top.\"__pockettsql_top_rnk\" <= ({top_sql}) ORDER BY __top.\"__pockettsql_top_rnk\" ASC")
+            format!("__top.\"__pockettsql_top_rnk\" <= tsql_top_limit({top_sql}) ORDER BY __top.\"__pockettsql_top_rnk\" ASC")
         };
         let rc_limit = if ctx.vars.rowcount_limit() > 0 {
             format!(" LIMIT {}", ctx.vars.rowcount_limit())

@@ -817,7 +817,7 @@ and [view errors](https://learn.microsoft.com/en-us/sql/relational-databases/err
 Live state and precedence comparisons remain pending. Verify short view
 lists, anonymous outputs under generated aliases, omitted VALUES column
 lists, duplicate view definitions at dependency refresh, and the case
-sensitivity of exposed names. APPLY still uses nullable wrapper metadata.
+sensitivity of exposed names. See the APPLY transport decision below.
 Validate CROSS APPLY separately from OUTER APPLY against a reference.
 
 Local differential_oracle fixture runs at 8f864d9, default compatibility
@@ -837,3 +837,38 @@ The latest Go projection benchmark medians in ms were 0.813 direct,
 0.854 named, 0.823 wildcard and 0.835 nested. Same local methodology
 as above. The generated SqlClient checks compare each of 96 projection
 chains both with and without a one-to-one join. No live server was used.
+
+### APPLY row transport and document fidelity
+
+Previously user text resembling a binary marker was decoded into bytes.
+The internal transport for derived APPLY, VALUES and multi-statement
+table functions now distinguishes text, NUL-containing UTF-8, blobs,
+binary64 bits, integers and NULL. Only the outer join introduces missing
+rows. Output formatting for XML and JSON no longer interprets the storage
+marker. Review persisted CDC keys separately before changing their format.
+Check large-value memory cost and inline TVF metadata against live servers.
+
+FOR JSON uses one row writer for scalar and statement projections. Write
+exact decimal tokens directly, preserve projection order, and use Base64
+for binary. Use the documented [SQL type mappings](https://learn.microsoft.com/en-us/sql/relational-databases/json/how-for-json-converts-sql-server-data-types-to-json-data-types-sql-server?view=sql-server-ver17)
+and [escaping rules](https://learn.microsoft.com/en-us/sql/relational-databases/json/how-for-json-escapes-special-characters-and-control-characters-sql-server?view=sql-server-ver17)
+as hypotheses for the live comparison. Check Base64 slash escaping, AUTO
+grouping, temporal formats, MONEY, raw fragment detection and empty sets.
+
+JSON_VALUE, JSON_QUERY, OPENJSON and JSON_MODIFY share path parsing.
+Validate the full path even after a lookup miss. Read borrowed raw spans
+to preserve repeated properties, exponent spelling and fractional zeros.
+JSON_VALUE checks its 4,000 UTF-16 unit limit separately from OPENJSON.
+OPENJSON sends raw text through SQLite to avoid coercion to REAL.
+JSON_MODIFY replaces a selected span. Removing a property rebuilds its
+parent, preserving other values and their multiplicity. Revisit partial
+document validation, nesting limits, extended 2025 path grammar, strict
+append and scalar OPENJSON errors, array insertion and JSON aggregate
+precision. Full fidelity for these paths remains unverified.
+
+Local SqlClient seeds 2999, 5077 and 8731 cover 72 RPC datasets across
+three APPLY shapes. Seeds 2063, 6841 and 11719 cover 72 nested documents
+through three query shapes with ordered duplicate keys and exact
+DECIMAL(38,9) results. Reductions remove columns or nesting layers.
+The Tedious check combines JSON mutation, OUTER APPLY and OPENJSON.
+Live comparisons still require version-checked SQL Server endpoints.

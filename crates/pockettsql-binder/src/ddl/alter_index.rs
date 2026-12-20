@@ -497,6 +497,7 @@ fn execute_add_constraint(
                     columns.first().map(|s| s.as_str()).unwrap_or("Id")
                 )
             });
+            let clause = foreign_key_clause(conn, Some(&fk_name), columns, references)?;
             record_fk_metadata(
                 conn,
                 meta.object_id,
@@ -514,6 +515,7 @@ fn execute_add_constraint(
                 )
                 .map_err(|e| SqlError::internal(e.to_string()))?;
             }
+            rebuild_sqlite_table(conn, &meta.physical_name, Some(clause), |_| true)?;
         }
         TableConstraint::Check { name, expr } => {
             let col_scope: Vec<ScopeColumn> = meta
@@ -541,6 +543,19 @@ fn execute_add_constraint(
                 )
                 .map_err(|e| SqlError::internal(e.to_string()))?;
             }
+            let clause = format!("CONSTRAINT {} CHECK ({ck_sql})", sqlite_ident(&ck_name));
+            // WITH NOCHECK exempts existing rows only. New writes must still
+            // evaluate the constraint, including on cached and bulk paths.
+            let ignore: bool = conn.query_row("PRAGMA ignore_check_constraints", [], |r| r.get(0))
+                .map_err(storage_error)?;
+            if !with_check {
+                conn.pragma_update(None, "ignore_check_constraints", true).map_err(storage_error)?;
+            }
+            let result = rebuild_sqlite_table(conn, &meta.physical_name, Some(clause), |_| true);
+            if !with_check {
+                conn.pragma_update(None, "ignore_check_constraints", ignore).map_err(storage_error)?;
+            }
+            result?;
         }
         TableConstraint::PrimaryKey { .. } => return Err(SqlError::internal("Adding a primary key to an existing table is unsupported.")),
         TableConstraint::Default { column, expr, .. } => {
@@ -1064,7 +1079,7 @@ fn rebuild_sqlite_table_dropping_constraint(
 ) -> Result<bool, SqlError> {
     let cname_own = cname.to_string();
     let fk_cols_own = fk_cols.to_vec();
-    rebuild_sqlite_table(conn, phys, move |clause| {
+    rebuild_sqlite_table(conn, phys, None, move |clause| {
         !clause_matches_dropped_constraint(clause, &cname_own, &fk_cols_own)
     })
 }
@@ -1072,6 +1087,7 @@ fn rebuild_sqlite_table_dropping_constraint(
 fn rebuild_sqlite_table(
     conn: &Connection,
     phys: &str,
+    addition: Option<String>,
     keep_clause: impl Fn(&str) -> bool,
 ) -> Result<bool, SqlError> {
     let (db_prefix, bare_phys) = match phys.split_once('.') {
@@ -1087,12 +1103,14 @@ fn rebuild_sqlite_table(
     let close_p = create_sql.rfind(')').filter(|n| *n > open_p)
         .ok_or_else(|| SqlError::internal("Malformed table definition."))?;
     let clauses = split_top_level_csv(&create_sql[open_p + 1..close_p]);
-    let kept: Vec<String> = clauses
+    let mut kept: Vec<String> = clauses
         .iter()
         .filter(|c| keep_clause(c))
         .cloned()
         .collect();
-    if kept.len() == clauses.len() || kept.is_empty() {
+    if let Some(clause) = addition {
+        kept.push(clause);
+    } else if kept.len() == clauses.len() || kept.is_empty() {
         return Ok(false);
     }
 
@@ -1121,6 +1139,9 @@ fn rebuild_sqlite_table(
         return Err(SqlError::internal("No writable columns for table rebuild."));
     }
     let projection = columns.iter().map(|c| sqlite_ident(c)).collect::<Vec<_>>().join(", ");
+    let high_water: Option<i64> = conn.query_row(
+        "SELECT MAX(seq) FROM main.sqlite_sequence WHERE name=?1", [bare_phys], |r| r.get(0)
+    ).map_err(storage_error)?;
     let nonce: String = conn.query_row("SELECT hex(randomblob(16))", [], |r| r.get(0)).map_err(storage_error)?;
     let staging = format!("main.{}", sqlite_ident(&format!("__pql_rebuild_{nonce}")));
     let original = format!("main.{}", sqlite_ident(bare_phys));
@@ -1132,6 +1153,10 @@ fn rebuild_sqlite_table(
              DROP TABLE {original}; ALTER TABLE {staging} RENAME TO {};",
             kept.join(", "), sqlite_ident(bare_phys)
         )).map_err(storage_error)?;
+        if let Some(seq) = high_water {
+            conn.execute("UPDATE main.sqlite_sequence SET seq=max(seq,?1) WHERE name=?2",
+                params![seq,bare_phys]).map_err(storage_error)?;
+        }
         for sql in definitions {
             conn.execute_batch(&sql).map_err(storage_error)?;
         }

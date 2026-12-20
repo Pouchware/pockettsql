@@ -1114,6 +1114,36 @@ mod tests {
     }
 
     #[test]
+    fn finite_float_literals_roundtrip_through_storage() {
+        use crate::ddl_emit::format_sql_literal;
+        use crate::loader::first_rs;
+        let engine = Engine::new(pockettsql_catalog::Instance::in_memory().unwrap());
+        let mut session = engine.open_session("master", "sa").unwrap();
+        session.execute_batch("CREATE TABLE nums (v FLOAT, r REAL);").unwrap();
+        for (v,r) in [(f64::MAX,f32::MAX), (f64::MIN_POSITIVE, f32::MIN_POSITIVE),
+                      (-1.2345678901234567, -1.2345678), (1e20, 1e20)] {
+            let wide = format_sql_literal(&SqlValue::Float(v), &column("float")).unwrap();
+            let narrow = format_sql_literal(&SqlValue::Real(r), &column("real")).unwrap();
+            let out = session.execute_batch(&format!(
+                "DELETE FROM nums; INSERT INTO nums VALUES ({wide},{narrow}); SELECT v,r FROM nums;"
+            )).unwrap();
+            assert_eq!(first_rs(&out).unwrap().rows[0], [SqlValue::Float(v), SqlValue::Real(r)]);
+        }
+    }
+
+    #[test]
+    fn lossy_literals_fail_before_execution() {
+        use crate::ddl_emit::format_sql_literal;
+        for v in [SqlValue::Float(f64::NAN), SqlValue::Float(f64::NEG_INFINITY), SqlValue::Real(f32::INFINITY)] {
+            assert!(format_sql_literal(&v, &column("float")).is_err());
+        }
+        for ty in ["geometry", "geography", "sql_variant"] {
+            assert!(format_sql_literal(&SqlValue::String("x".into()), &column(ty)).is_err());
+            assert_eq!(format_sql_literal(&SqlValue::Null, &column(ty)).unwrap(), "NULL");
+        }
+    }
+
+    #[test]
     fn invalid_temporal_fields_never_clamp_or_wrap() {
         for (ty, bytes) in [
             ("date", vec![255; 3]),

@@ -236,7 +236,7 @@ pub fn load_table_rows_batch(
                     sql.push_str(", ");
                 }
                 let val = &row[ci];
-                sql.push_str(&format_sql_literal(val, col));
+                sql.push_str(&format_sql_literal(val, col)?);
             }
             sql.push(')');
         }

@@ -359,3 +359,46 @@ fn failed_storage_change_keeps_session_on_original_database() {
     assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(r)
         if r.rows == vec![vec![SqlValue::Int(17)]])));
 }
+
+#[test]
+fn first_write_with_output_is_rolled_back() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE Changes(k INT PRIMARY KEY, v INT); INSERT Changes VALUES(1,42)")
+        .unwrap();
+    for stmt in [
+        "UPDATE Changes SET v=50 OUTPUT inserted.v WHERE k=1",
+        "INSERT Changes OUTPUT inserted.v VALUES(2,100)",
+        "DELETE Changes OUTPUT deleted.v WHERE k=1",
+    ] {
+        s.execute_batch("BEGIN TRAN").unwrap();
+        let result = s.execute_batch(stmt).unwrap();
+        assert!(
+            result
+                .iter()
+                .any(|o| matches!(o,ExecOutput::ResultSet(r) if r.rows.len()==1))
+        );
+        s.execute_batch("ROLLBACK").unwrap();
+        let out = s.execute_batch("SELECT v FROM Changes").unwrap();
+        assert!(
+            out.iter().any(|o| matches!(o, ExecOutput::ResultSet(r)
+            if r.rows == vec![vec![SqlValue::Int(42)]])),
+            "{stmt}: {out:?}"
+        );
+    }
+}
+
+#[test]
+fn output_destination_failure_reverts_both_tables() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE SourceRows(k INT); CREATE TABLE DestRows(k INT PRIMARY KEY); INSERT DestRows VALUES(2)").unwrap();
+    let error = s
+        .execute_batch("INSERT SourceRows OUTPUT inserted.k INTO DestRows(k) VALUES(1),(2)")
+        .unwrap_err();
+    assert_eq!(error.number, 2627);
+    let out = s
+        .execute_batch("SELECT (SELECT COUNT(*) FROM SourceRows), (SELECT COUNT(*) FROM DestRows)")
+        .unwrap();
+    assert!(out.iter().any(|o|matches!(o,ExecOutput::ResultSet(r) if r.rows==vec![vec![SqlValue::Int(0),SqlValue::Int(1)]])), "{out:?}");
+}

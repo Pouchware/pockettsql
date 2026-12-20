@@ -956,15 +956,14 @@ pub(super) fn lower_function_call(
             nullable: false,
         },
         "JSON_MODIFY" => {
-            let is_raw = arg_is_raw.get(2).copied().unwrap_or(false);
             let sql = if arg_sqls.len() == 3 {
-                format!(
-                    "tsql_json_modify({}, {}, {}, {})",
-                    arg_sqls[0],
-                    arg_sqls[1],
-                    arg_sqls[2],
-                    if is_raw { 1 } else { 0 }
-                )
+                let kind = match arg_types.get(2) {
+                    _ if arg_is_raw.get(2).copied().unwrap_or(false) => "json",
+                    Some(SqlType::Bit) => "bit",
+                    Some(SqlType::Decimal { .. }) => "decimal",
+                    _ => "scalar",
+                };
+                format!("tsql_json_modify({}, '{}')", arg_sqls.join(", "), kind)
             } else {
                 format!("tsql_json_modify({})", arg_sqls.join(", "))
             };

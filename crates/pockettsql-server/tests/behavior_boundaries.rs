@@ -2243,3 +2243,26 @@ fn json_path_contract_openjson_keeps_duplicates_lexemes_and_long_typed_cells() {
     assert_eq!(sets[1].rows, [vec![number.clone(),SqlValue::String(long)]]);
     assert_eq!(sets[2].rows, [vec![number]]);
 }
+
+#[test]
+fn json_path_contract_modify_preserves_unrelated_tokens_and_duplicate_members() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    let out = s.execute_batch(r#"SELECT
+        JSON_MODIFY(N'{"z":12345678901234567890.123456789,"a":1,"z":2}', '$.a', 3),
+        JSON_MODIFY(N'{"z":1,"z":2,"x":1.2300e+03}', '$.z', NULL),
+        JSON_MODIFY(N'{"a.b":[{"s":"😀"}]}', 'append $."a.b"', CAST(9.123 AS DECIMAL(10,3))),
+        JSON_MODIFY(N'{}', '$.b', CAST(1 AS BIT)),
+        JSON_MODIFY(N'{"a":{"x":1},"b":99}', '$.a.x', JSON_QUERY(N'{"v":12345678901234567890.123456789}'))"#).unwrap();
+    let rs = out.iter().find_map(|o| match o {
+        ExecOutput::ResultSet(r) => Some(r), _ => None,
+    }).unwrap();
+    let expected = [
+        r#"{"z":12345678901234567890.123456789,"a":3,"z":2}"#,
+        r#"{"z":2,"x":1.2300e+03}"#,
+        r#"{"a.b":[{"s":"😀"},9.123]}"#,
+        r#"{"b":true}"#,
+        r#"{"a":{"x":{"v":12345678901234567890.123456789}},"b":99}"#,
+    ];
+    assert_eq!(rs.rows, [expected.into_iter().map(|s| SqlValue::String(s.into())).collect::<Vec<_>>()]);
+}

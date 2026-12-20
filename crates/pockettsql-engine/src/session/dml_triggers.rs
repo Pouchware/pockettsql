@@ -12,6 +12,43 @@ fn handles_event(t: &TriggerMeta, event: TriggerEvent) -> bool {
     }
 }
 
+// SQLite RETURNING precedes storage AFTER triggers. For tables whose
+// stamp is maintained by such a trigger, return the physical key instead
+// and read the completed image before running logical T-SQL triggers.
+struct InsertImages {
+    returning: String,
+    lookup: Option<String>,
+}
+
+impl InsertImages {
+    fn new(meta: &TableMeta) -> Result<Self, SqlError> {
+        let fields = meta.columns.iter().map(|c| sqlite_ident(&c.name)).collect::<Vec<_>>().join(", ");
+        if meta.columns.iter().any(|c| c.sql_type == SqlType::RowVersion) {
+            let key = meta.storage_rowid()?;
+            let table = sqlite_table_ref(&meta.physical_name);
+            Ok(Self { returning: key.into(), lookup: Some(format!("SELECT {fields} FROM {table} WHERE {key}=?1")) })
+        } else {
+            Ok(Self { returning: fields, lookup: None })
+        }
+    }
+
+    fn read(&self, session: &Session, meta: &TableMeta, row: &rusqlite::Row<'_>) -> Result<Vec<SqlValue>, SqlError> {
+        let decode = |image: &rusqlite::Row<'_>| {
+            meta.columns.iter().enumerate().map(|(i, col)| {
+                let raw = image.get_ref(i).map_err(|e| session.map_sqlite_err(e))?;
+                sqlite_value_to_sql_value(raw, &col.sql_type)
+            }).collect()
+        };
+        let Some(sql) = &self.lookup else { return decode(row); };
+        let key: i64 = row.get(0).map_err(|e| session.map_sqlite_err(e))?;
+        let mut stmt = session.conn.prepare_cached(sql).map_err(|e| session.map_sqlite_err(e))?;
+        let mut images = stmt.query([key]).map_err(|e| session.map_sqlite_err(e))?;
+        let stored = images.next().map_err(|e| session.map_sqlite_err(e))?
+            .ok_or_else(|| SqlError::internal("Missing INSERT transition row."))?;
+        decode(stored)
+    }
+}
+
 struct TransitionImages {
     inserted: Vec<Vec<SqlValue>>,
     deleted: Vec<Vec<SqlValue>>,
@@ -845,8 +882,9 @@ impl Session {
             let mut last_id = None;
             let mut full_rows = Vec::new();
             let mut written = 0i64;
-            let returning = if meta_opt.is_some() {
-                tmeta.columns.iter().map(|c| sqlite_ident(&c.name)).collect::<Vec<_>>().join(", ")
+            let capture = meta_opt.as_ref().map(InsertImages::new).transpose()?;
+            let returning = if let Some(images) = &capture {
+                images.returning.clone()
             } else if let Some(pos) = identity {
                 sqlite_ident(&tmeta.columns[pos].name)
             } else {
@@ -862,17 +900,15 @@ impl Session {
                     let mut result = stmt.query(rusqlite::params_from_iter(args)).map_err(|e| self.map_sqlite_err(e))?;
                     let inserted = result.next().map_err(|e| self.map_sqlite_err(e))?
                         .ok_or_else(|| SqlError::internal("Missing INSERT EXEC row."))?;
-                    if let Some(pos) = identity {
-                        let raw = inserted.get_ref(if meta_opt.is_some() { pos } else { 0 }).map_err(|e| self.map_sqlite_err(e))?;
-                        last_id = sqlite_value_to_sql_value(raw, &tmeta.columns[pos].sql_type)?.as_i64()?;
-                    }
-                    if meta_opt.is_some() {
-                        let mut values = Vec::with_capacity(tmeta.columns.len());
-                        for (index, col) in tmeta.columns.iter().enumerate() {
-                            let raw = inserted.get_ref(index).map_err(|e| self.map_sqlite_err(e))?;
-                            values.push(sqlite_value_to_sql_value(raw, &col.sql_type)?);
+                    if let Some(images) = &capture {
+                        let values = images.read(self, &tmeta, inserted)?;
+                        if let Some(pos) = identity {
+                            last_id = values[pos].as_i64()?;
                         }
                         full_rows.push(values);
+                    } else if let Some(pos) = identity {
+                        let raw = inserted.get_ref(0).map_err(|e| self.map_sqlite_err(e))?;
+                        last_id = sqlite_value_to_sql_value(raw, &tmeta.columns[pos].sql_type)?.as_i64()?;
                     }
                     if result.next().map_err(|e| self.map_sqlite_err(e))?.is_some() {
                         return Err(SqlError::internal("Unexpected extra INSERT EXEC row."));
@@ -899,23 +935,30 @@ impl Session {
 
         let mut generated_identity = None;
         let mut explicit_id_col = None;
-        if let Ok(tmeta) = self.resolve_user_table(&ins.table)
-            && let Some(id_col) = tmeta.columns.iter().find(|c| c.is_identity)
+        let has_triggers = meta_opt.is_some();
+        let resolved = self.resolve_user_table(&ins.table)?;
+        if let Some(id_col) = resolved.columns.iter().find(|c| c.is_identity)
         {
             if ins.columns.iter().any(|c| c.eq_ignore_ascii_case(&id_col.name)) {
                 explicit_id_col = Some(id_col.clone());
-            } else if tmeta.custom_identity().is_some() {
+            } else if resolved.custom_identity().is_some() {
                 if !self.tx_staged_ops.is_empty() {
                     self.materialize_tx_to_sqlite()?;
                 }
-                generated_identity = Some((id_col.name.clone(), self.identity_range(tmeta.object_id, id_col)?));
+                generated_identity = Some((id_col.name.clone(), self.identity_range(resolved.object_id, id_col)?));
             }
         }
 
         let identity = generated_identity.as_ref().map(|(name, range)| (name.as_str(), range));
+        let meta_opt = meta_opt.or_else(|| (ins.output.is_some() && resolved.columns.iter()
+            .any(|c| c.sql_type == SqlType::RowVersion)).then_some(resolved));
         let mut plain;
-        let (projection, input) = if let Some(meta) = &meta_opt && ins.output.is_some() {
-            let projection = TransitionOutput::for_trigger(self, ins.output.as_ref(), meta, TriggerEvent::Insert)?;
+        let (projection, input) = if let Some(meta) = &meta_opt && let Some(out) = &ins.output {
+            let projection = if has_triggers {
+                TransitionOutput::for_trigger(self, Some(out), meta, TriggerEvent::Insert)?
+            } else {
+                Some(TransitionOutput::bind(self, out, meta, None, Some(TriggerEvent::Insert))?)
+            };
             plain = ins.clone();
             plain.output = None;
             (projection, &plain)
@@ -930,8 +973,8 @@ impl Session {
             }
             return Ok(());
         };
-        let col_list: Vec<String> = meta.columns.iter().map(|c| sqlite_ident(&c.name)).collect();
-        let sql_with_ret = format!("{} RETURNING {}", bound.sql, col_list.join(", "));
+        let capture = InsertImages::new(&meta)?;
+        let sql_with_ret = format!("{} RETURNING {}", bound.sql, capture.returning);
         let sqlite_params: Vec<rusqlite::types::Value> = bound
             .params
             .iter()
@@ -947,12 +990,7 @@ impl Session {
                 .map_err(|e| self.map_sqlite_err(e))?;
             let mut rows = Vec::new();
             while let Some(row) = rows_iter.next().map_err(|e| self.map_sqlite_err(e))? {
-                let mut vals = Vec::with_capacity(meta.columns.len());
-                for (i, c) in meta.columns.iter().enumerate() {
-                    let raw = row.get_ref(i).map_err(|e| self.map_sqlite_err(e))?;
-                    vals.push(sqlite_value_to_sql_value(raw, &c.sql_type)?);
-                }
-                rows.push(vals);
+                rows.push(capture.read(self, &meta, row)?);
             }
             rows
         };
@@ -966,7 +1004,9 @@ impl Session {
         if let Some(out) = projection {
             out.emit(self, &inserted_rows, &[], outputs)?;
         }
-        self.fire_triggers_for_event(&meta, TriggerEvent::Insert, &inserted_rows, &[], outputs)?;
+        if has_triggers {
+            self.fire_triggers_for_event(&meta, TriggerEvent::Insert, &inserted_rows, &[], outputs)?;
+        }
         if !self.nocount {
             outputs.push(ExecOutput::RowCount {
                 count,

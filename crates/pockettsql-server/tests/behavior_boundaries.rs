@@ -1468,3 +1468,27 @@ fn update_images_pair_the_original_and_final_stored_rowversion() {
         assert!(out.iter().any(|o| matches!(o,ExecOutput::ResultSet(r) if r.rows==[row.clone()])), "{out:?}");
     }
 }
+
+#[test]
+fn insert_outputs_and_trigger_images_include_stored_rowversions() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    let out = s.execute_batch("CREATE TABLE Versions(k INT,rv ROWVERSION);
+        INSERT Versions(k) OUTPUT inserted.k,inserted.rv VALUES(1);
+        SELECT k,rv FROM Versions").unwrap();
+    let sets: Vec<_> = out.iter().filter_map(|o| match o { ExecOutput::ResultSet(r) => Some(&r.rows), _ => None }).collect();
+    assert_eq!(sets.len(),2);
+    assert_eq!(sets[0],sets[1]);
+    s.execute_batch("CREATE TABLE Seen(k INT,rv BINARY(8)); CREATE TABLE Returned(k INT,rv BINARY(8))").unwrap();
+    s.execute_batch("CREATE TRIGGER CaptureVersions ON Versions AFTER INSERT AS BEGIN INSERT Seen SELECT k,rv FROM inserted; END").unwrap();
+    s.execute_batch("CREATE PROCEDURE SupplyKeys AS BEGIN SELECT 4; END").unwrap();
+    let out = s.execute_batch("INSERT Versions(k) OUTPUT inserted.k,inserted.rv INTO Returned VALUES(2),(3);
+        INSERT Versions(k) EXEC SupplyKeys;
+        SELECT k,rv FROM Versions WHERE k>1 ORDER BY k; SELECT k,rv FROM Seen ORDER BY k;
+        SELECT k,rv FROM Returned ORDER BY k").unwrap();
+    let sets: Vec<_> = out.iter().filter_map(|o| match o { ExecOutput::ResultSet(r) => Some(&r.rows), _ => None }).collect();
+    assert_eq!(sets.len(),3);
+    assert_eq!(sets[0].len(),3);
+    assert_eq!(sets[0],sets[1]);
+    assert_eq!(&sets[0][..2],sets[2]);
+}

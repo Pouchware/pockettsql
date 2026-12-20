@@ -149,7 +149,7 @@ pub async fn migrate_live(opts: &LiveMigrateOptions) -> Result<MigrationReport, 
             table_max_ids.push(max_id);
 
             let verification = if opts.verify {
-                Some(verify_live_table(&mut client, &mut sess, t, loaded_cnt).await?)
+                Some(verify_live_table(&mut client, &mut sess, t, loaded_cnt, batch_sz).await?)
             } else {
                 None
             };
@@ -863,6 +863,7 @@ async fn verify_live_table(
     sess: &mut Session,
     table: &TableDef,
     expected_source_rows: usize,
+    batch: usize,
 ) -> Result<VerifyTableResult, SqlError> {
     let target_rows = query_target_table_count(sess, &table.schema, &table.name)?;
     let mut sample_mismatch = if target_rows != expected_source_rows {
@@ -873,61 +874,25 @@ async fn verify_live_table(
         None
     };
 
-    if sample_mismatch.is_none() && target_rows > 0 && target_rows <= 2000 {
-        let loadable: Vec<&ColumnDef> = table.columns.iter().filter(|c| c.is_loadable()).collect();
-        if !loadable.is_empty() {
-            let tname = qualified_name(&table.schema, &table.name);
-            let proj = build_select_projection(&loadable);
-            let order_by = if let Some(pk) = &table.primary_key
-                && !pk.columns.is_empty()
-            {
-                pk.columns
-                    .iter()
-                    .map(|ic| bracket_ident(&ic.name))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            } else {
-                loadable
-                    .iter()
-                    .take(2)
-                    .map(|c| bracket_ident(&c.name))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            };
-            let src_rs = client
-                .query(&format!("SELECT {proj} FROM {tname} ORDER BY {order_by};"))
-                .await?;
-            let tgt_outs = sess.execute_batch(&format!(
-                "SELECT {proj} FROM {tname} ORDER BY {order_by};"
-            ))?;
-            let tgt_rs = first_rs(&tgt_outs)
-                .ok_or_else(|| SqlError::internal("Missing verification result set."))?;
-            if src_rs.rows.len() != expected_source_rows || tgt_rs.rows.len() != target_rows {
-                sample_mismatch = Some(format!(
-                    "verification row count changed: source={}, target={}",
-                    src_rs.rows.len(), tgt_rs.rows.len()
-                ));
-            } else {
-                for (ri, (sr, tr)) in src_rs.rows.iter().zip(tgt_rs.rows.iter()).enumerate() {
-                    if sr.len() != loadable.len() || tr.len() != loadable.len() {
-                        sample_mismatch = Some(format!("column count mismatch at row {ri}"));
-                        break;
-                    }
-                    for (ci, (sv, tv)) in sr.iter().zip(tr.iter()).enumerate() {
-                        if !values_equivalent(&loadable[ci].type_name, sv, tv) {
-                            sample_mismatch = Some(format!(
-                                "value mismatch at row {ri} col '{}': source={} target={}",
-                                loadable[ci].name,
-                                sv.to_display_string(),
-                                tv.to_display_string()
-                            ));
-                            break;
-                        }
-                    }
-                    if sample_mismatch.is_some() {
-                        break;
-                    }
-                }
+    let tname = qualified_name(&table.schema, &table.name);
+    let current = checked_count(&client.query(&format!("SELECT COUNT_BIG(*) FROM {tname};")).await?)?;
+    if current != expected_source_rows {
+        return Err(SqlError::internal(format!("Source count changed during migration of {tname}.")));
+    }
+    if sample_mismatch.is_none() && target_rows > 0 {
+        let cols: Vec<_> = table.columns.iter().filter(|c| c.is_loadable()).collect();
+        let types: Vec<_> = cols.iter().map(|c| c.type_name.to_ascii_lowercase()).collect();
+        let scan = TableScan::new(table, &build_select_projection(&cols), current, batch);
+        let ordered = scan.order.is_some();
+        for page in scan {
+            let src = client.query(&page.sql).await?;
+            let out = sess.execute_batch(&page.sql)?;
+            let dst = first_rs(&out).ok_or_else(|| SqlError::internal("Missing verification result set."))?;
+            page.validate(&src, cols.len())?;
+            page.validate(dst, cols.len())?;
+            if let Some(i) = mismatch(&types, &src.rows, &dst.rows, ordered)? {
+                sample_mismatch = Some(format!("Value or multiplicity mismatch at target row {}", page.offset + i + 1));
+                break;
             }
         }
     }
@@ -979,59 +944,97 @@ fn trim_decimal_str(s: &str) -> String {
     }
 }
 
-fn values_equivalent(sql_type: &str, a: &SqlValue, b: &SqlValue) -> bool {
-    if a.is_null() || b.is_null() {
-        return a.is_null() && b.is_null();
+// Typed keys keep hash equality identical to ordered comparison. Borrow LOBs
+// so verification never has to stringify or duplicate the payload.
+#[derive(PartialEq, Eq, Hash)]
+enum Cell<'a> {
+    Null, Bit(bool), Tiny(u8), Small(i16), Int(i32), Big(i64), Real(u32), Float(u64),
+    Decimal(String), Text(&'a str), Binary(&'a [u8]), Guid([u8; 16]),
+    Date(chrono::NaiveDate), Time(chrono::NaiveTime), Stamp(chrono::NaiveDateTime),
+    Offset(chrono::NaiveDateTime, i16),
+    Variant(&'a pockettsql_types::SqlType, Box<Cell<'a>>),
+}
+
+fn cell<'a>(ty: &str, v: &'a SqlValue) -> Option<Cell<'a>> {
+    use SqlValue::*;
+    if v.is_null() { return Some(Cell::Null); }
+    if ty == "time" { return clock_value(v).map(Cell::Time); }
+    Some(match v {
+        Null => Cell::Null,
+        Bit(x) => Cell::Bit(*x),
+        TinyInt(x) => Cell::Tiny(*x),
+        SmallInt(x) => Cell::Small(*x),
+        Int(x) => Cell::Int(*x),
+        BigInt(x) => Cell::Big(*x),
+        Real(x) => Cell::Real(x.to_bits()),
+        Float(x) => Cell::Float(x.to_bits()),
+        Decimal(x) => Cell::Decimal(trim_decimal_str(&x.to_string())),
+        Binary(x) => Cell::Binary(x),
+        Guid(x) => Cell::Guid(*x),
+        Date(x) => Cell::Date(*x),
+        DateTime2(x) => Cell::Stamp(*x),
+        DateTimeOffset {dt,offset_minutes} => Cell::Offset(*dt,*offset_minutes),
+        Variant {base_type,value} => Cell::Variant(base_type, Box::new(cell("",value)?)),
+        String(s) => match ty {
+            "decimal" | "numeric" | "money" | "smallmoney" => Cell::Decimal(trim_decimal_str(s)),
+            "datetime" | "datetime2" | "smalldatetime" => Cell::Stamp(parse_naive_dt_str(s)?),
+            "date" => Cell::Date(chrono::NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok()?),
+            "datetimeoffset" => {
+                let dto = chrono::DateTime::parse_from_str(s.trim(), "%Y-%m-%d %H:%M:%S%.f %:z")
+                    .or_else(|_| chrono::DateTime::parse_from_str(s.trim(), "%Y-%m-%d %H:%M:%S%.f %z")).ok()?;
+                Cell::Offset(dto.naive_local(), i16::try_from(dto.offset().local_minus_utc()/60).ok()?)
+            }
+            _ => Cell::Text(s),
+        }
+    })
+}
+
+fn values_equivalent(ty: &str, a: &SqlValue, b: &SqlValue) -> bool {
+    cell(ty,a).zip(cell(ty,b)).is_some_and(|(x,y)| x == y)
+}
+
+fn row_key<'a>(types: &[String], row: &'a [SqlValue]) -> Result<Vec<Cell<'a>>, SqlError> {
+    types.iter().zip(row).map(|(ty,v)| cell(ty,v)
+        .ok_or_else(|| SqlError::internal(format!("Invalid {ty} in migration verification.")))).collect()
+}
+
+// Page::validate has already checked both cardinalities and all row widths.
+fn mismatch(types: &[String], src: &[Vec<SqlValue>], dst: &[Vec<SqlValue>], ordered: bool)
+    -> Result<Option<usize>, SqlError> {
+    if ordered {
+        return Ok(src.iter().zip(dst).position(|(a,b)| types.iter().zip(a.iter().zip(b))
+            .any(|(ty,(x,y))| !values_equivalent(ty,x,y))));
     }
-    // TIME has no date. A date carrier used by a driver must not affect
-    // equality, and must never erase a date from a DATETIME2 comparison.
-    if sql_type.eq_ignore_ascii_case("time") {
-        return clock_value(a).zip(clock_value(b)).is_some_and(|(x,y)| x == y);
+    let mut counts = HashMap::new();
+    for row in src {
+        *counts.entry(row_key(types,row)?).or_insert(0usize) += 1;
     }
-    match (a, b) {
-        (SqlValue::Float(x), SqlValue::Float(y)) => x.to_bits() == y.to_bits(),
-        (SqlValue::Real(x), SqlValue::Real(y)) => x.to_bits() == y.to_bits(),
-        (SqlValue::DateTime2(dt), SqlValue::String(s))
-        | (SqlValue::String(s), SqlValue::DateTime2(dt)) => parse_naive_dt_str(s) == Some(*dt),
-        (
-            SqlValue::DateTimeOffset {
-                dt: d1,
-                offset_minutes: o1,
-            },
-            SqlValue::DateTimeOffset {
-                dt: d2,
-                offset_minutes: o2,
-            },
-        ) => {
-            o1 == o2 && d1 == d2
-        }
-        (SqlValue::DateTimeOffset { dt, offset_minutes }, SqlValue::String(s))
-        | (SqlValue::String(s), SqlValue::DateTimeOffset { dt, offset_minutes }) => {
-            let trimmed = s.trim();
-            let parsed = chrono::DateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S%.f %:z")
-                .or_else(|_| chrono::DateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S %:z"))
-                .or_else(|_| chrono::DateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S%.f %z"))
-                .or_else(|_| chrono::DateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S %z"));
-            parsed.is_ok_and(|dto| {
-                (*offset_minutes as i32) == dto.offset().local_minus_utc() / 60
-                    && *dt == dto.naive_local()
-            })
-        }
-        (SqlValue::Date(d), SqlValue::String(s))
-        | (SqlValue::String(s), SqlValue::Date(d)) => {
-            chrono::NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").is_ok_and(|other| other == *d)
-        }
-        (SqlValue::Decimal(d), SqlValue::String(s))
-        | (SqlValue::String(s), SqlValue::Decimal(d)) => {
-            trim_decimal_str(&d.to_string()) == trim_decimal_str(s)
-        }
-        _ => a == b,
+    for (i,row) in dst.iter().enumerate() {
+        let Some(n) = counts.get_mut(&row_key(types,row)?).filter(|n| **n > 0) else {
+            return Ok(Some(i));
+        };
+        *n -= 1;
     }
+    Ok(None)
 }
 
 #[cfg(test)]
 mod verification_tests {
     use super::*;
+
+    #[test]
+    fn verification_checks_tail_and_duplicate_counts() {
+        let types = ["int".to_owned()];
+        let rows: Vec<_> = (0..2003).map(|i| vec![SqlValue::Int(i/2)]).collect();
+        let mut copy = rows.clone();
+        copy.reverse();
+        assert_eq!(mismatch(&types,&rows,&copy,false).unwrap(), None);
+        copy.reverse();
+        copy[2002] = copy[2000].clone();
+        for ordered in [true,false] {
+            assert_eq!(mismatch(&types,&rows,&copy,ordered).unwrap(), Some(2002));
+        }
+    }
 
     #[test]
     fn time_carriers_do_not_mask_date_precision_text_or_null_differences() {

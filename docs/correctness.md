@@ -134,7 +134,7 @@ local regression results. See [test commands](testing.md).
 | TIME, DATETIME2, DATETIMEOFFSET | Partially compatible | Local SqlClient checks every scale, four offsets, NULL and following column alignment. Verify rounding before storage and year overflow against live servers. |
 | DATETIME, SMALLDATETIME | Partially compatible | Native wire types, pre-1900 dates, minute maximum, rollover and fractional tick tests. Check conversion from higher precision inputs at half ticks. |
 | Decimal RPC | Partially compatible | 42 signed boundary values through SqlClient and malformed wire tests. Check errors and TVP precision against live servers. |
-| Migration verification | Partially compatible | Exact time-of-day, date, offset, text and float checks for tables up to 2,000 rows. Larger tables currently receive count checks only. Audit BACPAC temporal scales and nullable field widths separately. |
+| Migration verification | Partially compatible | Live verification checks every projected row using typed comparisons. BACPAC checks counts only. Audit BACPAC temporal scales and nullable field widths separately. |
 | OBJECT_ID, PARSENAME | Partially compatible | Local schema, escaped delimiters, prepared temp lookups and type filters. Other database catalogs, global temporary tables, metadata visibility, non-dbo defaults and collation profiles need verification. |
 | Temporary DDL rollback | Partially compatible | DROP, recreate, savepoint rollback, full rollback and commit checked on a single connection. Check ALTER, disconnect, nested procedure scope and reset failures. |
 
@@ -157,3 +157,22 @@ local regression results. See [test commands](testing.md).
   A name can be dropped and reused with a different schema in the same
   transaction. Retain dropped metadata until the outer transaction ends
   and reconcile it against SQLite's restored temporary tables.
+
+## Migration integrity
+
+Keep the source quiescent during live migration. Rechecking counts and page
+widths catches incomplete reads but cannot establish a consistent snapshot
+under concurrent writes. Keyed scans page in primary key order. Different
+source and destination sort rules can cause a verification mismatch.
+Without a primary key, one query reads the whole relation to avoid paging
+across ties. Verification compares duplicate counts independently of order.
+Allow memory for both results and the comparison map. The source response
+must fit the TDS client message limit. Computed columns and rowversion are
+excluded, and spatial text projections cannot certify spatial reference IDs.
+
+A failed target batch rolls back its own inserts. Earlier committed batches
+remain. Treat a failed import as incomplete. The CLI exits unsuccessfully
+on verification mismatch. Local loopback coverage includes 2,003 keyed
+and 2,003 unkeyed rows in each of three encryption modes. A separate test
+mutates the final row without changing cardinality. SQL Server 2022 and
+2025 source runs, concurrent source changes and restart recovery remain open.

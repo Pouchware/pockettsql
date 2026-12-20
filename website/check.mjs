@@ -144,6 +144,26 @@ try {
   await page.click("#menu");
   assert(await page.isVisible("nav"));
   await page.click("#menu");
+  await page.locator(".tabs button").first().click();
+  const options = page.locator(".install-options button");
+  const methods = await options.allTextContents();
+  const published = methods.includes("NuGet");
+  assert.deepEqual(methods, published ? ["Docker", "Cargo", "NuGet", "Homebrew"] : ["Cargo", "Docker"]);
+  for (const method of methods) {
+    const choice = options.getByText(method, { exact: true });
+    await choice.click();
+    assert.equal(await choice.getAttribute("aria-pressed"), "true");
+    await page.locator(".copy:visible").click();
+    const command = await page.evaluate(() => navigator.clipboard.readText());
+    assert(command.includes({
+      Cargo: published ? "cargo install" : "cargo run",
+      Docker: published ? "pouchware/pockettsql:" : "docker build",
+      NuGet: "dotnet tool install",
+      Homebrew: "brew install",
+    }[method]));
+    assert(command.includes("14333") && command.includes("--memory"));
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  }
   await page.getByText("Query", { exact: true }).click();
   await page.locator(".copy:visible").click();
   assert.match(

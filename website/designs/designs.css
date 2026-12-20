@@ -909,3 +909,29 @@ h2 {
   color: var(--accent);
   margin-bottom: 20px;
 }
+
+.install-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 13px 14px 0;
+}
+.install-options button {
+  border-radius: 6px;
+  padding: 7px 10px;
+  color: #b9c6d6;
+  font: 500 12px Plex;
+}
+.install-options button:hover {
+  background: #253142;
+}
+.install-options button[aria-pressed="true"] {
+  background: #442b20;
+  color: #ffb377;
+}
+.refined .install-command pre {
+  min-height: 162px;
+}
+.refined .install-command .codebar {
+  padding-top: 8px;
+}

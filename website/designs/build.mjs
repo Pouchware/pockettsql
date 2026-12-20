@@ -65,6 +65,8 @@ export function buildDesigns({
   icon,
   code,
   examples,
+  setups,
+  released,
   stats,
   cards,
   repo,
@@ -80,14 +82,16 @@ export function buildDesigns({
     const refined = key === "home";
     const tech = key === "v3";
     const start = tech ? 0 : 2;
+    const picker = `<div class="install-options" role="group" aria-label="Start server with">${setups.map(([name], i) => `<button aria-pressed="${!i}">${name}</button>`).join("")}</div>
+      ${setups.map(([, command], i) => `<div class="install-command" ${i ? "hidden" : ""}>${code(command, "bash")}</div>`).join("")}`;
     const terminal = `<div class="terminal"><div class="tabs">${examples.map(([n], i) => `<button aria-pressed="${i === start}">${tech ? i + 1 + ". " : ""}${n}</button>`).join("")}</div>
  ${examples
    .map(
      (
        [, lang, s],
        i,
-     ) => `<div class="sample" ${i === start ? "" : "hidden"}>${code(refined && i === 2 ? s.replace("TABLE (", "TABLE (\n  ").replace("INT);", "INT\n);").replace(" VALUES ", "\nVALUES ").replace(" FROM ", "\nFROM ") : s, lang)}
- <div class="status">${icon(i === 2 ? "table-2" : "terminal")} ${["Run in the repository root", "Open a second terminal", "Example result"][i]}${i === 2 ? (refined ? "<b><span>player</span> Lin &nbsp; <span>points</span> 57</b>" : "<b>Lin &nbsp; 57</b>") : ""}</div></div>`,
+     ) => `<div class="sample" ${i === start ? "" : "hidden"}>${refined && i === 0 ? picker : code(refined && i === 2 ? s.replace("TABLE (", "TABLE (\n  ").replace("INT);", "INT\n);").replace(" VALUES ", "\nVALUES ").replace(" FROM ", "\nFROM ") : s, lang)}
+ <div class="status">${icon(i === 2 ? "table-2" : "terminal")} ${[refined && released ? "Local demo · POSIX shell" : "Run in the repository root", "Open a second terminal", "Example result"][i]}${i === 2 ? (refined ? "<b><span>player</span> Lin &nbsp; <span>points</span> 57</b>" : "<b>Lin &nbsp; 57</b>") : ""}</div></div>`,
    )
    .join("")}</div>`;
     const intro = `<div class="intro"><div class="kicker">${tech ? "01 / DATABASE ENGINE" : "<i></i> Built in Rust &nbsp; / &nbsp; Powered by SQLite"}</div>

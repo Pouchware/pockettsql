@@ -47,3 +47,16 @@ versions before retrying failed jobs. Never move a released tag or replace
 published archives. For a partially published workspace check each crate
 and publish only the missing versions in dependency order from the same commit.
 Configuration checks detect missing values, not invalid credentials or policies.
+
+## Enable install commands on the website
+
+Before publication run `PREVIEW_PACKAGES=1 npm test` in website to exercise
+the package picker. Production builds ignore this preview override.
+After checking all four public installs, change the README marker from
+`<!-- packages: pending -->` to `<!-- packages: live -->`, replace the
+coming-soon paragraph and update the version examples for each release.
+Run `npm test && npm run build` in website and deploy the updated site.
+
+Smoke-test the root action from a separate workflow using the release tag
+on each supported runner. Listing the action on Marketplace is a separate
+publication step.

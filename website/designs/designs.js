@@ -59,3 +59,13 @@ if (document.body.classList.contains("refined")) {
   btn.onclick = () => apply(!document.body.classList.contains("light"));
   document.querySelector(".actions").prepend(btn);
 }
+
+const installers = document.querySelectorAll(".install-options button");
+installers.forEach((button, index) => {
+  button.onclick = () => {
+    installers.forEach((item) => item.setAttribute("aria-pressed", item === button));
+    document.querySelectorAll(".install-command").forEach((block, i) => {
+      block.hidden = i !== index;
+    });
+  };
+});

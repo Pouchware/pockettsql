@@ -264,6 +264,20 @@ const stats = [
   ["zap", "148k", "QPS", "Point reads"],
   ["memory-stick", "27.2", "MiB", "Idle RSS"],
 ];
+const released = (preview && process.env.PREVIEW_PACKAGES === "1") || readme.includes("<!-- packages: live -->");
+const commands = (heading) => {
+  const command = readme.split("\n" + heading + "\n")[1]?.split("```")[1];
+  if (!command) throw Error("Missing setup example: " + heading);
+  return command.slice(command.indexOf("\n") + 1).trim();
+};
+const setups = released
+  ? ["Docker", "Cargo", "NuGet", "Homebrew"].map((name) => [
+      name, commands("#### " + name),
+    ])
+  : [
+      ["Cargo", commands("### 1. Start a temporary database").split("\n").slice(2).join("\n")],
+      ["Docker", commands("### Build with Docker")],
+    ];
 const examples = [
   ["Start server", "bash", readme.match(/MSSQL_SA_PASSWORD=.*\\\n.*/)[0]],
   ["Connect", "bash", readme.match(/SQLCMDPASSWORD=.*/)[0]],
@@ -313,6 +327,8 @@ if (preview)
 {
   const { buildDesigns } = await import("./designs/build.mjs");
   buildDesigns({
+    setups,
+    released,
     preview,
     layout,
     icon,

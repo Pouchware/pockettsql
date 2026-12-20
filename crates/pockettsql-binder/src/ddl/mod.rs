@@ -843,7 +843,7 @@ pub(super) fn record_fk_metadata(
         )
         .map_err(|e| SqlError::internal(e.to_string()))?;
     }
-    Ok(())
+    pockettsql_catalog::schema::bind_foreign_key_index(conn, Some(fk_id))
 }
 
 pub(super) fn ref_action_code(act: ReferentialAction) -> i32 {

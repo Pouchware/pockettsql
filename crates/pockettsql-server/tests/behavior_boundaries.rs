@@ -609,3 +609,29 @@ fn disabled_fk_cannot_suspend_other_writes_or_leak_into_transaction() {
     s.execute_batch("ROLLBACK; INSERT SoftChild VALUES(8);").unwrap();
     assert_eq!(s.execute_batch("INSERT HardChild VALUES (9)").unwrap_err().number, 547);
 }
+
+#[test]
+fn foreign_key_requires_an_exact_unfiltered_candidate_key() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE Targets (id INT PRIMARY KEY, a INT, b INT, tag INT);
+        CREATE INDEX ordinary ON Targets(a);
+        CREATE UNIQUE INDEX partial_key ON Targets(a) WHERE a IS NOT NULL;
+        CREATE UNIQUE INDEX pair_key ON Targets(a,b) INCLUDE(tag);
+        CREATE UNIQUE INDEX inactive ON Targets(tag);
+        ALTER INDEX inactive ON Targets DISABLE;").unwrap();
+    for (cols, target) in [("x", "a"), ("x", "tag"), ("x,y", "b,a"), ("x,y,z", "a,b,tag")] {
+        let sql = format!("CREATE TABLE InvalidRef(x INT,y INT,z INT, FOREIGN KEY({cols}) REFERENCES Targets({target}))");
+        assert_eq!(s.execute_batch(&sql).expect_err(&sql).number, 1776, "{sql}");
+    }
+    s.execute_batch("CREATE TABLE ValidRef(x INT,y INT);
+        ALTER TABLE ValidRef ADD CONSTRAINT bound_pair FOREIGN KEY(x,y) REFERENCES Targets(a,b);").unwrap();
+    let out = s.execute_batch("SELECT i.name FROM sys.foreign_keys f JOIN sys.indexes i
+        ON i.object_id=f.referenced_object_id AND i.index_id=f.key_index_id WHERE f.name='bound_pair';
+        SELECT UNIQUE_CONSTRAINT_NAME FROM INFORMATION_SCHEMA.REFERENTIAL_CONSTRAINTS WHERE CONSTRAINT_NAME='bound_pair';").unwrap();
+    let names: Vec<_> = out.iter().filter_map(|o| match o {
+        ExecOutput::ResultSet(rs) => Some(rs.rows[0][0].clone()),
+        _ => None,
+    }).collect();
+    assert_eq!(names, vec![SqlValue::String("pair_key".into()); 2]);
+}

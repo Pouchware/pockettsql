@@ -95,14 +95,70 @@ pub fn bind_insert_with_identity(
     let temporal_opt = ctx.find_temporal_meta_cached(meta.object_id)?;
     let enc_cols = ctx.table_crypto_map_cached(0, meta.object_id).unwrap_or_default();
 
+    let (source, target_cols) = lower_insert_source(stmt, &cols, temporal_opt.as_ref(), &enc_cols,
+        explicit_ident.is_some(), &mut ctx)?;
+    let mut sql = format!("INSERT INTO {phys}");
+    if let Some(source) = source {
+        let mut names: Vec<_> = target_cols.iter().map(|c| sqlite_ident(&c.name)).collect();
+        let projected = project_identity(source, &mut names, explicit_ident);
+        sql.push_str(&format!(" ({}) {projected}", names.join(", ")));
+    } else if stmt.top.is_some() {
+        let alias = meta.storage_rowid()?;
+        if let Some(limit) = insert_limit(stmt, &mut ctx, Some(1))? {
+            sql.push_str(&format!(" ({alias}) SELECT NULL LIMIT {limit}"));
+        }
+    } else {
+        sql.push_str(" DEFAULT VALUES");
+    }
+
+    let mut output_into = None;
+    let output_columns = if let Some(out) = &stmt.output {
+        let (ret_sql, ret_cols) = lower_output_clause(out, &cols, DmlOutputKind::Insert, Some(stmt.table.table_name()), &mut ctx)?;
+        if let Some((obj, names)) = &out.into_table {
+            output_into = Some(bind_output_into(obj, names, &ret_cols, conn, vars)?);
+        }
+        sql.push_str(&format!(" RETURNING {ret_sql}"));
+        ret_cols
+    } else {
+        Vec::new()
+    };
+
+    let track_identity = cols.iter().any(|c| c.is_identity);
+
+    Ok(BoundWrite {
+        sql,
+        params: ctx.params,
+        param_origins: ctx.param_origins,
+        has_volatile_sysvar: ctx.has_volatile_sysvar,
+        output_columns,
+        output_into,
+        assignments_fit: enc_cols.is_empty() && temporal_opt.is_none() && stmt.columns.is_empty()
+            && target_cols.len() == cols.len()
+            && matches!(&stmt.source, InsertSource::Values(rows) if rows.iter().all(|r|
+                r.iter().zip(&target_cols).all(|(e,c)| fits_literal(e,c)))),
+        track_identity,
+    })
+}
+
+// Build the relation before choosing physical storage or INSTEAD OF
+// transition rows. Both paths share inference, defaults and checked casts.
+fn lower_insert_source(
+    stmt: &InsertStmt,
+    cols: &[ColumnCatalogMeta],
+    temporal_opt: Option<&TemporalMeta>,
+    enc_cols: &HashMap<String, ColumnCryptoMeta>,
+    project_defaults: bool,
+    ctx: &mut BindContext<'_>,
+) -> Result<(Option<String>, Vec<ColumnCatalogMeta>), SqlError> {
     let mut omitted_defaults: Vec<Result<(String, String), String>> = Vec::new();
-    let generated_default = explicit_ident.is_some() && matches!(stmt.source, InsertSource::DefaultValues);
+    let generated_default = project_defaults && matches!(stmt.source, InsertSource::DefaultValues);
     let target_cols: Vec<ColumnCatalogMeta> = if stmt.columns.is_empty() && !generated_default {
         cols.iter()
             .filter(|c| {
                 !c.is_identity
+                    && c.sql_type != SqlType::RowVersion
                     && !c.is_computed
-                    && temporal_opt.as_ref().is_none_or(|tm| {
+                    && temporal_opt.is_none_or(|tm| {
                         !c.name.eq_ignore_ascii_case(&tm.start_col)
                             && !c.name.eq_ignore_ascii_case(&tm.end_col)
                     })
@@ -118,7 +174,7 @@ pub fn bind_insert_with_identity(
                 .ok_or_else(|| SqlError::invalid_column(cname))?;
             resolved.push(found.clone());
         }
-        for c in &cols {
+        for c in cols {
             if !c.is_identity
                 && !c.is_computed
                 && !resolved.iter().any(|r| r.name.eq_ignore_ascii_case(&c.name))
@@ -140,24 +196,13 @@ pub fn bind_insert_with_identity(
     };
 
     let explicit_col_count = target_cols.len() - omitted_defaults.len();
-    let mut col_names: Vec<String> = target_cols.iter().map(|c| sqlite_ident(&c.name)).collect();
 
-    let mut sql = format!("INSERT INTO {phys}");
+
+    let sql;
     let empty_row = generated_default.then(|| InsertSource::Values(vec![Vec::new()]));
     let source = empty_row.as_ref().unwrap_or(&stmt.source);
     match source {
-        InsertSource::DefaultValues => {
-            if stmt.top.is_some() {
-                // SQLite DEFAULT VALUES has no LIMIT. Supplying NULL to an
-                // unshadowed rowid alias keeps every declared default intact.
-                let alias = meta.storage_rowid()?;
-                if let Some(limit) = insert_limit(stmt, &mut ctx, Some(1))? {
-                    sql.push_str(&format!(" ({alias}) SELECT NULL LIMIT {limit}"));
-                }
-            } else {
-                sql.push_str(" DEFAULT VALUES");
-            }
-        }
+        InsertSource::DefaultValues => sql = None,
         InsertSource::Values(rows) => {
             // Infer the VALUES relation before converting to the destination.
             // DEFAULT and encrypted fields already belong to the target domain.
@@ -198,10 +243,10 @@ pub fn bind_insert_with_identity(
                     } else {
                         let is_enc = enc_cols.contains_key(&col.name.to_ascii_lowercase());
                         if is_enc {
-                            let be = lower_expr(expr, &mut ctx, &[])?;
+                            let be = lower_expr(expr, ctx, &[])?;
                             vals.push(Field::Ready(be.sql));
                         } else {
-                            let be = normalize_literal_for_column(expr, &col.sql_type, &mut ctx, &[])?;
+                            let be = normalize_literal_for_column(expr, &col.sql_type, ctx, &[])?;
                             common[i] = crate::expr::widen_branch_type(common[i].clone(), &be.sql_type);
                             vals.push(Field::Typed(be));
                         }
@@ -221,7 +266,7 @@ pub fn bind_insert_with_identity(
                             vals.push(checked_assignment(
                                 be, &col.sql_type,
                                 stmt.table.schema_name().unwrap_or("dbo"),
-                                stmt.table.table_name(), &col.name, &mut ctx,
+                                stmt.table.table_name(), &col.name, ctx,
                             ));
                         }
                     }
@@ -242,17 +287,12 @@ pub fn bind_insert_with_identity(
                 }
                 row_sqls.push(format!("({})", vals.join(", ")));
             }
-            if let Some(limit_sql) = insert_limit(stmt, &mut ctx, Some(row_sqls.len()))? {
-                let limited = format!("SELECT * FROM (VALUES {}) LIMIT {limit_sql}", row_sqls.join(", "));
-                let projected = project_identity(limited, &mut col_names, explicit_ident);
-                sql.push_str(&format!(" ({}) {projected}", col_names.join(", ")));
-            } else if explicit_ident.is_some() {
-                let values = format!("VALUES {}", row_sqls.join(", "));
-                let projected = project_identity(values, &mut col_names, explicit_ident);
-                sql.push_str(&format!(" ({}) {projected}", col_names.join(", ")));
+            let values = format!("VALUES {}", row_sqls.join(", "));
+            sql = Some(if let Some(limit) = insert_limit(stmt, ctx, Some(row_sqls.len()))? {
+                format!("SELECT * FROM ({values}) LIMIT {limit}")
             } else {
-                sql.push_str(&format!(" ({}) VALUES {}", col_names.join(", "), row_sqls.join(", ")));
-            }
+                values
+            });
         }
         InsertSource::Select(sel) => {
             if select_body_has_into(&sel.body) {
@@ -265,7 +305,7 @@ pub fn bind_insert_with_identity(
             }
             let prev_force = ctx.force_column_aliases;
             ctx.force_column_aliases = true;
-            let sub_res = lower_select_with_ctx(sel, &mut ctx);
+            let sub_res = lower_select_with_ctx(sel, ctx);
             ctx.force_column_aliases = prev_force;
             let sub = sub_res?;
 
@@ -287,7 +327,7 @@ pub fn bind_insert_with_identity(
                 };
                 proj.push(checked_assignment(
                     value, &tgt.sql_type, stmt.table.schema_name().unwrap_or("dbo"),
-                    stmt.table.table_name(), &tgt.name, &mut ctx,
+                    stmt.table.table_name(), &tgt.name, ctx,
                 ));
             }
 
@@ -304,7 +344,7 @@ pub fn bind_insert_with_identity(
             }
 
             proj.extend(def_exprs);
-            let limit = insert_limit(stmt, &mut ctx, None)?;
+            let limit = insert_limit(stmt, ctx, None)?;
             // Count the same source rows we insert. Evaluate defaults and
             // target conversions only for rows selected by the limit.
             let materialize = if stmt.top.as_ref().is_some_and(|top| top.percent) {
@@ -319,40 +359,39 @@ pub fn bind_insert_with_identity(
             if let Some(limit) = limit {
                 inner_sel.push_str(&format!(" LIMIT {limit}"));
             }
-            let inner_sel = project_identity(inner_sel, &mut col_names, explicit_ident);
-            sql.push_str(&format!(" ({}) {inner_sel}", col_names.join(", ")));
+            sql = Some(inner_sel);
         }
         InsertSource::Exec(_) => {
             return Err(SqlError::syntax("INSERT EXEC must be executed via session.", 1));
         }
     }
 
-    let mut output_into = None;
-    let output_columns = if let Some(out) = &stmt.output {
-        let (ret_sql, ret_cols) = lower_output_clause(out, &cols, DmlOutputKind::Insert, Some(stmt.table.table_name()), &mut ctx)?;
-        if let Some((obj, names)) = &out.into_table {
-            output_into = Some(bind_output_into(obj, names, &ret_cols, conn, vars)?);
-        }
-        sql.push_str(&format!(" RETURNING {ret_sql}"));
-        ret_cols
-    } else {
-        Vec::new()
-    };
+    Ok((sql, target_cols))
+}
 
-    let track_identity = cols.iter().any(|c| c.is_identity);
-
-    Ok(BoundWrite {
-        sql,
-        params: ctx.params,
-        param_origins: ctx.param_origins,
-        has_volatile_sysvar: ctx.has_volatile_sysvar,
-        output_columns,
-        output_into,
-        assignments_fit: enc_cols.is_empty() && temporal_opt.is_none() && stmt.columns.is_empty()
-            && target_cols.len() == cols.len()
-            && matches!(&stmt.source, InsertSource::Values(rows) if rows.iter().all(|r|
-                r.iter().zip(&target_cols).all(|(e,c)| fits_literal(e,c)))),
-        track_identity,
+pub fn bind_insert_transition(
+    stmt: &InsertStmt, meta: &TableMeta, conn: &Connection, vars: &dyn SessionVarsView,
+) -> Result<BoundQuery, SqlError> {
+    validate_write_columns(stmt.columns.iter())?;
+    let mut ctx = BindContext::new(conn, vars);
+    let temporal = ctx.find_temporal_meta_cached(meta.object_id)?;
+    let encrypted = ctx.table_crypto_map_cached(0, meta.object_id)?;
+    let (source, targets) = lower_insert_source(stmt, &meta.columns, temporal.as_ref(), &encrypted, true, &mut ctx)?;
+    let source = source.ok_or_else(|| SqlError::internal("Missing INSERT transition source."))?;
+    let names = (0..targets.len().max(1)).map(|i| format!("c{i}")).collect::<Vec<_>>();
+    let mut projection = Vec::new();
+    let mut columns = Vec::new();
+    for c in &meta.columns {
+        let value = targets.iter().position(|t| t.name.eq_ignore_ascii_case(&c.name))
+            .map_or("NULL", |i| names[i].as_str());
+        projection.push(value);
+        columns.push(ColumnMeta::new(c.name.clone(), c.sql_type.clone(), true, false));
+    }
+    Ok(BoundQuery {
+        sql: format!("WITH __transition({}) AS ({source}) SELECT {} FROM __transition",
+            names.join(", "), projection.join(", ")),
+        params: ctx.params, param_origins: ctx.param_origins,
+        has_volatile_sysvar: ctx.has_volatile_sysvar, col_is_raw_json: vec![false; columns.len()], columns,
     })
 }
 
@@ -1489,8 +1528,22 @@ pub fn bind_row_insert(
     vars: &dyn SessionVarsView,
 ) -> Result<BoundOutputInto, SqlError> {
     validate_write_columns(names.iter())?;
-    let mut ctx = BindContext::new(conn, vars);
+    let ctx = BindContext::new(conn, vars);
     let (phys, columns, _) = ctx.resolve_table_or_view(obj)?;
+    bind_row_assignment(obj, names, source, &columns, Some(&phys), ctx)
+}
+
+pub fn bind_row_transition(
+    stmt: &InsertStmt, meta: &TableMeta, source: &[ColumnMeta], conn: &Connection, vars: &dyn SessionVarsView,
+) -> Result<BoundOutputInto, SqlError> {
+    validate_write_columns(stmt.columns.iter())?;
+    bind_row_assignment(&stmt.table, &stmt.columns, source, &meta.columns, None, BindContext::new(conn, vars))
+}
+
+fn bind_row_assignment(
+    obj: &ObjectName, names: &[String], source: &[ColumnMeta], columns: &[ColumnCatalogMeta],
+    physical: Option<&str>, mut ctx: BindContext<'_>,
+) -> Result<BoundOutputInto, SqlError> {
     let targets: Vec<_> = if names.is_empty() {
         columns.iter().filter(|c| !c.is_computed && !c.is_identity && c.sql_type != SqlType::RowVersion).collect()
     } else {
@@ -1514,8 +1567,17 @@ pub fn bind_row_insert(
         values.push(checked_assignment(expr, &col.sql_type, obj.schema_name().unwrap_or("dbo"),
             obj.table_name(), &col.name, &mut ctx));
     }
+    let sql = if let Some(phys) = physical {
+        format!("INSERT INTO {phys} ({}) VALUES ({})", fields.join(", "), values.join(", "))
+    } else {
+        let projection = columns.iter().map(|c| {
+            targets.iter().position(|t| t.name.eq_ignore_ascii_case(&c.name))
+                .map_or("NULL", |i| values[i].as_str())
+        }).collect::<Vec<_>>();
+        format!("SELECT {}", projection.join(", "))
+    };
     Ok(BoundOutputInto {
-        sql: format!("INSERT INTO {phys} ({}) VALUES ({})", fields.join(", "), values.join(", ")),
+        sql,
         width,
         diagnostics: ctx.params.split_off(width),
     })

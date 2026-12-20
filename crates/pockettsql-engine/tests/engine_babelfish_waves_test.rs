@@ -2872,3 +2872,37 @@ fn mixed_temporal_keys_are_normalized_before_comparison() {
         }
     }
 }
+
+#[test]
+fn offset_keys_compare_instants_and_keep_the_original_offset() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut session = engine.open_session("master", "sa").unwrap();
+    let a = "CAST('2024-06-01T12:00:00+02:00' AS DATETIMEOFFSET(7))";
+    let b = "CAST('2024-06-01T10:00:00+00:00' AS DATETIMEOFFSET(2))";
+    for (op,count) in [("UNION",1),("UNION ALL",2),("INTERSECT",1),("EXCEPT",0)] {
+        for (lhs,rhs) in [(a,b),(b,a)] {
+            let sql = format!("SELECT {lhs} AS stamp {op} SELECT {rhs}");
+            let output = session.execute_batch(&sql).unwrap();
+            let ExecOutput::ResultSet(rs) = &output[0] else { panic!("missing rows") };
+            assert_eq!(rs.rows.len(), count, "{sql}");
+        }
+    }
+    session.execute_batch(
+        "CREATE TABLE dbo.utc_keys(k INT PRIMARY KEY, stamp DATETIMEOFFSET(7) NOT NULL UNIQUE);
+         INSERT dbo.utc_keys VALUES (1,'2024-06-01T12:00:00+02:00');"
+    ).unwrap();
+    let err = session.execute_batch("INSERT dbo.utc_keys VALUES (2,'2024-06-01T10:00:00+00:00')").unwrap_err();
+    assert!(matches!(err.number,2601|2627));
+    let output = session.execute_batch("SELECT stamp FROM dbo.utc_keys").unwrap();
+    let ExecOutput::ResultSet(rs) = &output[0] else { panic!("missing rows") };
+    assert_eq!(rs.rows.len(),1);
+    assert!(matches!(rs.rows[0][0], SqlValue::DateTimeOffset {offset_minutes:120,..}));
+    session.execute_batch(
+        "CREATE TABLE dbo.utc_groups(stamp DATETIMEOFFSET(7));
+         INSERT dbo.utc_groups VALUES ('2024-06-01T12:00:00+02:00'),('2024-06-01T10:00:00+00:00'),
+           ('2024-06-01T10:00:00.0000001+00:00');"
+    ).unwrap();
+    let output = session.execute_batch("SELECT COUNT(*) FROM dbo.utc_groups GROUP BY stamp ORDER BY stamp").unwrap();
+    let ExecOutput::ResultSet(rs) = &output[0] else { panic!("missing rows") };
+    assert_eq!(rs.rows,[vec![SqlValue::Int(2)],vec![SqlValue::Int(1)]]);
+}

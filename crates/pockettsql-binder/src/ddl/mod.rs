@@ -1071,7 +1071,6 @@ pub(super) fn sql_type_to_sqlite_affinity(ty: &SqlType) -> &'static str {
         | SqlType::DateTime
         | SqlType::SmallDateTime
         | SqlType::DateTime2(_)
-        | SqlType::DateTimeOffset(_)
         | SqlType::Xml
         | SqlType::HierarchyId
         | SqlType::SqlVariant
@@ -1080,6 +1079,7 @@ pub(super) fn sql_type_to_sqlite_affinity(ty: &SqlType) -> &'static str {
         | SqlType::Json
         | SqlType::Vector(_)
         | SqlType::UserDefined(_) => "TEXT",
+        SqlType::DateTimeOffset(_) => "TEXT COLLATE DateTimeOffset_UTC",
         SqlType::Null => "TEXT",
     }
 }

@@ -522,6 +522,7 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
             await using var conn = new SqlConnection(settings.ConnectionString);
             await conn.OpenAsync();
             var events = await Capture(conn);
+            await OeeAcrossSchemaChanges(conn,events);
             await TriggerAtomicity(conn);
             await OutputAssignments(conn, events);
             await CheckRowVersions(conn, events);

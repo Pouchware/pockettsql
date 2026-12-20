@@ -56,4 +56,47 @@ public sealed partial class TypedOracleTests
         await VerifyReference(reference);
         Assert.Equal(await Read(reference,extrema),actual);
     }
+
+    private static async Task OeeAcrossSchemaChanges(SqlConnection conn,List<string> events)
+    {
+        async Task<string> Report()
+        {
+            await using var command = new SqlCommand(Workload("oee.sql"),conn);
+            await using var reader = await command.ExecuteReaderAsync();
+            var schema = reader.GetColumnSchema().Select(c => new {
+                c.ColumnName,c.DataTypeName,c.NumericPrecision,c.NumericScale,c.AllowDBNull
+            }).ToArray();
+            var rows = new List<object?[]>();
+            while (await reader.ReadAsync())
+                rows.Add(Enumerable.Range(0,reader.FieldCount).Select(i=>Cell(reader,i)).ToArray());
+            Assert.Equal(3,rows.Count);
+            Assert.Equal(4200,rows[0][2]);
+            // 06:00–06:10 and 13:50–14:00 overlap the second shift.
+            Assert.Equal(2 * 10 * 60,rows[1][2]);
+            Assert.Equal(0,rows[2][2]);
+            return JsonSerializer.Serialize(new {schema,rows});
+        }
+        var before = await Report();
+        events.Add(before);
+        await Execute(conn,"BEGIN TRAN");
+        try
+        {
+            // Same instants. Exercise the clipped join, CASE branches, MAX
+            // frame, duration arithmetic and exact ratios after every DDL.
+            foreach (var alter in new[] {
+                "ALTER TABLE Stops ALTER COLUMN StartAt DATETIME2(7) NULL",
+                "ALTER TABLE Stops ALTER COLUMN EndAt DATETIME2(2) NULL",
+                "ALTER TABLE ShiftPlan ALTER COLUMN EndAt DATETIME2(4) NULL"
+            })
+            {
+                await Execute(conn,alter);
+                Assert.Equal(before,await Report());
+            }
+        }
+        finally
+        {
+            await Execute(conn,"ROLLBACK TRAN");
+        }
+        Assert.Equal(before,await Report());
+    }
 }

@@ -9,14 +9,14 @@ local regression results. See [test commands](testing.md).
 | Area | Current evidence and classification | Next verification |
 | --- | --- | --- |
 | Parameter binding | Partial. Cold and cached invalid numeric RPC cases covered locally. | Compare cold and warm SELECT and DML with the same typed parameters, including failures. |
-| Result materialization | Partial. Shared checked numeric decoding for buffered and streaming paths. | Share checked numeric decoding. Compare wire and embedded values and errors. |
-| Lexer, parser, AST | Implemented, unverified across profiles. | Generate nested queries with comments, quoted identifiers and scope shadowing. Check rejected syntax and locations. |
+| Result materialization | Partial. Shared checked numeric decoding for buffered and streaming paths. | Compare wire and embedded values and errors across drivers. |
+| Lexer, parser, AST | Implemented, unverified across profiles. | 96 generated local scope checks cover quoted identifiers, comments and alias shadowing. Check rejected syntax and locations. |
 | Name resolution, types, catalog | Partial. Branch widening and projection type inference have separate rules. | Compare derived tables, CTEs, views, routines and result metadata. |
 | Evaluation and lowering | Partial. Conversion rules live in the binder, engine and catalog. | Trace casts, assignments and mixed numeric expressions including session settings. |
 | Plans and rewrites | Implemented, unverified across paths. | Compare repeated executions, plan invalidation, join algorithms, parallelism and NULLs. |
-| Enterprise queries | Partial. Shift OEE with clipped overlapping intervals passed 288 local comparisons across three seeds. | Check the same fixture with live SqlClient. Add inventory, ledger, BOM, time series and ORM workloads. |
-| Storage, transactions and recovery | Partial. Explicit rollback has bounded identity coverage. | Check competing writes, statement failure, cancellation, disconnect, crash and restart using persistent storage. |
-| TDS, clients and errors | Partial. The existing sqlcmd differential harness flattens trimmed display values. | Run the typed SqlClient workload matrix. Check VARCHAR wire metadata and non-ASCII code pages. |
+| Enterprise queries | Partial. Shift OEE with clipped overlapping intervals passed 288 local comparisons across three seeds. | Run OEE, ledger, BOM and JSON/XML fulfillment against live SqlClient. Extend inventory valuation, time series and ORM workloads. |
+| Storage, transactions and recovery | Partial. Explicit rollback has bounded identity coverage. | Local writer contention, trigger rollback and WAL restart covered in selected cases. Verify cancellation and recovery under concurrent DDL. |
+| TDS, clients and errors | Partial. The existing sqlcmd differential harness flattens trimmed display values. | Run the typed matrix against real servers. Check VARCHAR wire metadata and non-ASCII code pages. |
 | Feature inventory | Incomplete. | Map advertised claims to tests by version. Identify no-op, stub and unsupported paths. |
 | Live oracle | Pending. No configured Microsoft SQL Server 2022 or 2025 endpoint. | Run both, then other advertised versions. Azure SQL Edge is not a substitute. |
 
@@ -98,7 +98,7 @@ local regression results. See [test commands](testing.md).
 - Share checked numeric TDS conversion across rows, fast cells, variants and
   output parameters. Send money widths explicitly. Rust callers of the
   fallible row and value encoders must handle errors. Verify variant
-  precision, temporal and GUID fallbacks, and return status conversion next.
+  precision, temporal metadata and return status conversion next.
 - Bounded RPC INSERT used 11,000 Rust allocations (737,000 bytes) per 1,000
   warmed calls before deferred diagnostic formatting and borrowed arguments.
   The measured fitting workload now uses zero. This excludes SQLite.

@@ -54,6 +54,17 @@ public sealed partial class TypedOracleTests
                 Assert.Equal(code, error.Error);
                 if (reference != null) Assert.Equal(await ReadProjection(reference, sql), error);
             }
+            string ambiguous = $"SELECT d.k FROM (SELECT k FROM {table}) d JOIN {table} b ON d.k=b.k WHERE k=1";
+            string owned = $"SELECT d.k FROM (SELECT a.* FROM {table} a JOIN {table} b ON a.k=b.k) d WHERE d.k=1";
+            var rejected = await ReadProjection(local, ambiguous);
+            var accepted = await ReadProjection(local, owned);
+            Assert.Equal(209, rejected.Error);
+            Assert.Equal("1", accepted.Values);
+            if (reference != null)
+            {
+                Assert.Equal(await ReadProjection(reference, ambiguous), rejected);
+                Assert.Equal(await ReadProjection(reference, owned), accepted);
+            }
             string[] names = ["k", "hidden", "other", "rank", "a.b"];
             for (int trial = 0; trial < 32; trial++)
             {
@@ -62,7 +73,7 @@ public sealed partial class TypedOracleTests
                         i > 0 && random.Next(3) == 0)).ToList();
                 bool hidden = trial % 4 == 0;
                 bool star = random.Next(2) == 0;
-                string Query(List<ProjectionStep> path)
+                string Query(List<ProjectionStep> path, bool join)
                 {
                     var source = table;
                     var name = "k";
@@ -76,17 +87,23 @@ public sealed partial class TypedOracleTests
                     }
                     string absent = name == "hidden" ? "k" : "hidden";
                     var output = hidden ? $"q.[{absent}]" : star ? "q.*" : $"q.[{name}]";
-                    return $"SELECT {output} FROM {source} q ORDER BY q.[{name}]";
+                    var suffix = join ? $" JOIN {table} outerKeys ON q.[{name}]=outerKeys.k" : "";
+                    return $"SELECT {output} FROM {source} q{suffix} ORDER BY q.[{name}]";
                 }
 
-                async Task<string?> Difference(List<ProjectionStep> path)
+                async Task<string?> Difference(List<ProjectionStep> path, bool join)
                 {
-                    string sql = Query(path);
+                    string sql = Query(path, join);
                     var actual = await ReadProjection(local, sql);
                     if (reference != null)
                     {
                         var expected = await ReadProjection(reference, sql);
                         if (expected != actual) return $"SQL Server {expected} PocketTSQL {actual}";
+                    }
+                    if (join)
+                    {
+                        var simple = await ReadProjection(local, Query(path, false));
+                        if (simple != actual) return $"single {simple} joined {actual}";
                     }
                     if (hidden) return actual.Error == 207 ? null : $"expected hidden column error, got {actual}";
                     var output = path[0].Alias;
@@ -98,20 +115,25 @@ public sealed partial class TypedOracleTests
                     return actual.Error == null && actual.Values == keys ? null : $"keys {keys}, got {actual}";
                 }
 
-                if (await Difference(steps) is not string reason) continue;
-                for (int i = 0; steps.Count > 1 && i < steps.Count;)
+                // The join preserves every key exactly once and can enable the native
+                // optimizer. Compare both execution shapes to the same contract.
+                foreach (bool join in new[] { false, true })
                 {
-                    var smaller = steps.ToList();
-                    smaller.RemoveAt(i);
-                    if (await Difference(smaller) is string reduced)
+                    if (await Difference(steps, join) is not string reason) continue;
+                    for (int i = 0; steps.Count > 1 && i < steps.Count;)
                     {
-                        steps = smaller;
-                        reason = reduced;
-                        i = 0;
+                        var smaller = steps.ToList();
+                        smaller.RemoveAt(i);
+                        if (await Difference(smaller, join) is string reduced)
+                        {
+                            steps = smaller;
+                            reason = reduced;
+                            i = 0;
+                        }
+                        else i++;
                     }
-                    else i++;
+                    Assert.Fail($"seed={seed} trial={trial} {reason}\n{create}; {insert}; {Query(steps, join)}");
                 }
-                Assert.Fail($"seed={seed} trial={trial} {reason}\n{create}; {insert}; {Query(steps)}");
             }
         }
         finally

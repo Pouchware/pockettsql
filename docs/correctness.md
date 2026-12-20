@@ -1040,10 +1040,18 @@ offsets (-14:00 through +14:00) with single-tick differences. Validate
 the original local ticks and offset, DENSE_RANK, window partitions,
 COUNT(DISTINCT) and duplicate insertion. Live comparisons remain pending.
 
-**Upgrade limitation.** Pre-existing indexes and constraints on TEXT
-without the UTC collation are not migrated. Such keys may already admit
-duplicates by UTC instant. Never discard a row to make a unique rebuild
-succeed. Audit existing database files for conflicts before migration.
-Verify filtered indexes, nullable unique keys and foreign keys, particularly
-where an old parent column and a newly built index use different collations.
-Check legacy SELECT * and SELECT INTO paths independently.
+**Legacy key upgrade (local evidence only).** Catalog initialization
+now validates legacy datetimeoffset strings and rebuilds ordinary main
+database tables with UTC ordering in the catalog transaction. ALTER and
+upgrades share the same physical copy and index recreation code. Existing
+UTC declarations skip the row scan. A duplicate instant in a unique key
+aborts opening the database and rolls back the migration. Back up the file
+and resolve conflicts with the original engine before retrying. Never
+discard a row automatically. The legacy fixture checks reopening twice,
+identity high water, duplicate rejection and rollback of rows and DDL.
+
+**Pending.** Referenced tables requiring rebuild fail explicitly to avoid
+cascades. Encrypted columns and qualified physical names are excluded.
+Verify filtered and nullable keys, computed columns, FK migrations, explicit
+index collations, SELECT * and SELECT INTO independently. Measure startup
+cost on large legacy files and validate against live SQL Server.

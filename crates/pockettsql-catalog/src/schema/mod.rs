@@ -7,6 +7,7 @@ mod crud;
 mod rebuild;
 pub use rebuild::{TableCopy, rebuild_table, table_clauses};
 mod identity;
+mod offset_keys;
 mod rowversion;
 pub use rowversion::{advance_rowversion, install_rowversion, remove_rowversion};
 pub use identity::{identity_state_table, install_identity_state};
@@ -158,6 +159,7 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
         .map_err(|e| SqlError::internal(format!("Failed to begin catalog init: {e}")))?;
     let res = (|| -> Result<(), SqlError> {
         tables_ddl::create_catalog_tables(conn)?;
+        offset_keys::upgrade(conn)?;
         identity::upgrade(conn)?;
         rowversion::upgrade(conn)?;
         views_sql::create_catalog_views(conn)?;

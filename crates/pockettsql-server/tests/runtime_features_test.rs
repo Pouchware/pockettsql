@@ -147,6 +147,8 @@ fn service_broker_activation_and_agent_background_scheduler() {
     assert!(activated, "Queue activation procedure did not fire in time");
 
     // 2. Background SQL Agent scheduler automatically runs due enabled job
+    let epoch = engine.instance().db_write_epoch_handle("msdb");
+    let before = epoch.load(std::sync::atomic::Ordering::Acquire);
     sess.execute_batch(
         r#"
         CREATE TABLE dbo.ScheduledAudit (Id INT IDENTITY(1,1) PRIMARY KEY, Note NVARCHAR(40));
@@ -163,6 +165,11 @@ fn service_broker_activation_and_agent_background_scheduler() {
     )
     .unwrap();
 
+    assert_ne!(
+        epoch.load(std::sync::atomic::Ordering::Acquire),
+        before,
+        "Attaching a schedule from master must notify the idle msdb poller"
+    );
     let deadline2 = Instant::now() + Duration::from_secs(5);
     let mut job_ran = false;
     while Instant::now() < deadline2 {
@@ -180,4 +187,33 @@ fn service_broker_activation_and_agent_background_scheduler() {
 
     drop(_scheduler_guard);
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn agent_discovers_schedules_created_before_scheduler_start() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut sess = engine.open_session("master", "sa").unwrap();
+    sess.execute_batch(
+        r#"
+        CREATE TABLE dbo.StartupAudit (Id INT);
+        EXEC msdb.dbo.sp_add_job @job_name = N'StartupJob', @enabled = 1;
+        EXEC msdb.dbo.sp_add_jobstep
+            @job_name = N'StartupJob', @step_name = N'Insert', @subsystem = N'TSQL',
+            @command = N'INSERT INTO dbo.StartupAudit VALUES (1);', @database_name = N'master';
+        EXEC msdb.dbo.sp_add_schedule @schedule_name = N'Once', @enabled = 1, @freq_type = 1, @freq_interval = 1;
+        EXEC msdb.dbo.sp_attach_schedule @job_name = N'StartupJob', @schedule_name = N'Once';
+        "#,
+    )
+    .unwrap();
+
+    let _scheduler = engine.spawn_agent_scheduler();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let out = sess.execute_batch("SELECT Id FROM dbo.StartupAudit;").unwrap();
+        if rows_from(&out) == [vec!["1".to_string()]] {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("SQL Agent missed a schedule that existed at startup");
 }

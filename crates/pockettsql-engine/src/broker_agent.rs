@@ -897,6 +897,9 @@ impl Session {
             params![sched_id, job_id],
         )
         .map_err(|e| SqlError::internal(e.to_string()))?;
+        // This write uses a separate msdb connection even when the caller
+        // runs the procedure from master. Wake the idle scheduler after commit.
+        self.instance.bump_db_write_epoch("msdb");
         Ok(())
     }
 

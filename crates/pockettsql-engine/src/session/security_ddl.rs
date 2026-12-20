@@ -74,6 +74,9 @@ impl Session {
                     );
                 }
                 if let Some(after) = d.strip_prefix("UNIQUE constraint failed:") {
+                    if after.trim_start().starts_with("index '__ix_null_") {
+                        return SqlError::new(2601, 14, 1, "Cannot insert duplicate key row with a unique index.");
+                    }
                     let items: Vec<&str> = after.split(',').map(|s| s.trim()).collect();
                     let phys = items
                         .first()
@@ -1066,10 +1069,10 @@ impl Session {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT index_id, name, is_unique, is_disabled, columns_json, filter_definition FROM __sys_indexes WHERE object_id = ?1 ORDER BY index_id",
+                "SELECT index_id, name, is_unique, is_disabled, columns_json, filter_definition, is_unique_constraint FROM __sys_indexes WHERE object_id = ?1 ORDER BY index_id",
             )
             .map_err(|e| SqlError::internal(e.to_string()))?;
-        let all_idxs: Vec<(i64, String, bool, bool, String, Option<String>)> = stmt
+        let all_idxs: Vec<_> = stmt
             .query_map(params![tm.object_id], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
@@ -1078,6 +1081,7 @@ impl Session {
                     r.get::<_, i64>(3)? != 0,
                     r.get::<_, String>(4)?,
                     r.get::<_, Option<String>>(5)?,
+                    r.get::<_, i64>(6)? != 0,
                 ))
             })
             .map_err(|e| SqlError::internal(e.to_string()))?
@@ -1087,7 +1091,7 @@ impl Session {
 
         let matching: Vec<_> = all_idxs
             .into_iter()
-            .filter(|(_, nm, _, _, _, _)| match index_name {
+            .filter(|(_, nm, _, _, _, _, _)| match index_name {
                 Some(target) => nm.eq_ignore_ascii_case(target),
                 None => true,
             })
@@ -1104,7 +1108,7 @@ impl Session {
             ));
         }
 
-        for (idx_id, nm, is_unique, is_disabled, cols_json, filter_def) in matching {
+        for (idx_id, nm, is_unique, is_disabled, cols_json, filter_def, constraint) in matching {
             let idx_phys = format!("{}__{}", tm.physical_name, nm.to_ascii_lowercase());
             let (idx_qual, tbl_bare) = match tm.physical_name.split_once('.') {
                 Some((sch_alias, bare)) => (
@@ -1113,6 +1117,9 @@ impl Session {
                 ),
                 None => (sqlite_ident(&idx_phys), sqlite_ident(&tm.physical_name)),
             };
+            if is_unique && !constraint && idx_id > 1 && matches!(action, AlterIndexAction::Disable | AlterIndexAction::Rebuild) {
+                pockettsql_binder::ddl::remove_null_guard(&self.conn, &tm, &nm, false)?;
+            }
             match action {
                 AlterIndexAction::Disable => {
                     self.conn
@@ -1155,6 +1162,8 @@ impl Session {
                             .map_err(|e| SqlError::internal(e.to_string()))?
                             .collect::<Result<Vec<_>, _>>()
                             .map_err(|e| SqlError::internal(e.to_string()))?;
+                        let guard_keys: Vec<_> = ic_cols.iter().filter(|(_, _, inc)| !inc)
+                            .map(|(name, _, _)| name.clone()).collect();
                         let mut col_exprs: Vec<String> = Vec::new();
                         if !ic_cols.is_empty() {
                             let mut key_names = Vec::new();
@@ -1216,6 +1225,9 @@ impl Session {
                                     ));
                                 }
                                 return Err(self.map_sqlite_err(e));
+                            }
+                            if is_unique && !constraint {
+                                pockettsql_binder::ddl::create_null_guard(&self.conn, &tm, &nm, &guard_keys, filter_def.as_deref(), false)?;
                             }
                         }
                     }

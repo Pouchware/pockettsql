@@ -34,3 +34,35 @@ fn unique_nulls_and_integer_overflow() {
         assert!(wide.iter().any(|o| matches!(o, ExecOutput::ResultSet(rs) if rs.rows[0][0] == SqlValue::BigInt(2147483648))));
     }
 }
+
+#[test]
+fn nullable_keys_follow_their_index_lifecycle() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch(
+        "CREATE TABLE K (v INT NULL, CONSTRAINT UQ_K UNIQUE(v)); INSERT K VALUES(NULL);",
+    )
+    .unwrap();
+    s.execute_batch("ALTER TABLE K DROP CONSTRAINT UQ_K; INSERT K VALUES(NULL);")
+        .unwrap();
+    assert_eq!(
+        s.execute_batch("CREATE UNIQUE INDEX IX_K ON K(v)")
+            .unwrap_err()
+            .number,
+        1505
+    );
+    s.execute_batch("CREATE UNIQUE INDEX IX_K ON K(v) WHERE v IS NOT NULL; INSERT K VALUES(NULL); DROP INDEX IX_K ON K;").unwrap();
+    s.execute_batch("DELETE FROM K; CREATE UNIQUE INDEX IX_K ON K(v); INSERT K VALUES(NULL);")
+        .unwrap();
+    assert_eq!(
+        s.execute_batch("INSERT K VALUES(NULL)").unwrap_err().number,
+        2601
+    );
+    s.execute_batch("ALTER INDEX IX_K ON K REBUILD").unwrap();
+    assert_eq!(
+        s.execute_batch("INSERT K VALUES(NULL)").unwrap_err().number,
+        2601
+    );
+    s.execute_batch("DROP INDEX IX_K ON K; INSERT K VALUES(NULL);")
+        .unwrap();
+}

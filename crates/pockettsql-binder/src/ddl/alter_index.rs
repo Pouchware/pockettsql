@@ -299,6 +299,8 @@ pub fn execute_alter_table(conn: &Connection, stmt: &AlterTableStmt) -> Result<(
                 let idx_phys = format!("{}__{}", meta.physical_name, cname.to_ascii_lowercase());
                 let _ = conn.execute_batch(&format!("DROP INDEX IF EXISTS {}", sqlite_ident(&idx_phys)));
 
+                remove_null_guard(conn, &meta, cname, true)?;
+
                 // Collect local column names for any matching FK constraint so we can strip
                 // physical SQLite FOREIGN KEY (...) clauses even when unnamed in sqlite_master.
                 let mut fk_cols: Vec<String> = Vec::new();
@@ -415,6 +417,10 @@ fn execute_add_constraint(
                 cols_sql.join(", ")
             ))
             .map_err(|e| SqlError::internal(e.to_string()))?;
+            if let Err(e) = create_null_guard(conn, meta, &idx_name, columns, None, true) {
+                let _ = conn.execute_batch(&format!("DROP INDEX {}", sqlite_ident(&idx_phys)));
+                return Err(e);
+            }
             let next_idx: i32 = conn
                 .query_row(
                     "SELECT COALESCE(MAX(index_id), 1) + 1 FROM __sys_indexes WHERE object_id = ?1",
@@ -768,6 +774,12 @@ pub fn execute_create_index_on_meta(
         .where_clause
         .as_ref()
         .map(|_| where_sql.trim_start_matches(" WHERE ").to_string());
+    if stmt.unique
+        && let Err(e) = create_null_guard(conn, meta, &stmt.name, &col_names, filter_def.as_deref(), false)
+    {
+        let _ = conn.execute_batch(&format!("DROP INDEX {idx_qual}"));
+        return Err(e);
+    }
     let next_idx: i32 = conn
         .query_row(
             "SELECT COALESCE(MAX(index_id), 1) + 1 FROM __sys_indexes WHERE object_id = ?1",
@@ -966,6 +978,7 @@ pub fn execute_drop_index_on_meta(
     if !record_catalog {
         return Ok(());
     }
+    remove_null_guard(conn, meta, name, false)?;
     conn.execute(
         "DELETE FROM __sys_index_columns WHERE object_id = ?1 AND index_id IN (SELECT index_id FROM __sys_indexes WHERE object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS)",
         params![meta.object_id, name],

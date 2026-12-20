@@ -170,6 +170,7 @@ pub fn execute_create_table(conn: &Connection, stmt: &CreateTableStmt) -> Result
     for col in &stmt.columns {
         if col.is_primary_key && !table_pk_cols.iter().any(|x| x.eq_ignore_ascii_case(&col.name)) {
             table_pk_cols.push(col.name.clone());
+            pk_custom_name = pk_custom_name.or_else(|| col.pk_constraint_name.clone());
         }
     }
 
@@ -431,7 +432,8 @@ pub fn execute_create_table(conn: &Connection, stmt: &CreateTableStmt) -> Result
 
     for (col_idx, col) in stmt.columns.iter().enumerate() {
         if col.is_unique && !col.is_primary_key {
-            let uq_name = format!("UQ_{table_name}_{}", col.name);
+            let uq_name = col.uq_constraint_name.clone()
+                .unwrap_or_else(|| format!("UQ_{table_name}_{}", col.name));
             if let Some(meta) = &unique_meta {
                 create_null_guard(conn, meta, &uq_name, std::slice::from_ref(&col.name), None, true)?;
             }
@@ -597,6 +599,8 @@ pub fn execute_create_table(conn: &Connection, stmt: &CreateTableStmt) -> Result
                 encrypted_with: None,
                 fk_constraint_name: None,
                 check_constraint_name: None,
+                pk_constraint_name: None,
+                uq_constraint_name: None,
             })
             .collect();
         let hist_ct = CreateTableStmt {

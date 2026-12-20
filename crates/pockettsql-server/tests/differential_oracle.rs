@@ -150,6 +150,18 @@ fn oracle_scenarios(profile: SqlServerVersion) -> Vec<Scenario> {
             expected_rows: vec![vec!["1", "30"], vec!["547"]],
         },
         Scenario {
+            name: "unique_index_constraint_metadata",
+            setup: "CREATE TABLE Flags (Id INT CONSTRAINT PK_ExplicitFlags PRIMARY KEY, Code INT CONSTRAINT UQ_Flags UNIQUE, Token INT); CREATE UNIQUE INDEX IX_Flags ON Flags(Token) WHERE Token IS NOT NULL;",
+            query: "SELECT name, CAST(is_unique AS INT), CAST(is_unique_constraint AS INT), CAST(has_filter AS INT) FROM sys.indexes WHERE object_id = OBJECT_ID('dbo.Flags') ORDER BY name;
+                    SELECT name FROM sys.key_constraints WHERE parent_object_id = OBJECT_ID('dbo.Flags') ORDER BY name;
+                    SELECT name FROM sys.objects WHERE parent_object_id = OBJECT_ID('dbo.Flags') AND type IN ('PK','UQ') ORDER BY name;
+                    SELECT CONSTRAINT_NAME FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS WHERE TABLE_NAME = 'Flags' ORDER BY CONSTRAINT_NAME;
+                    SELECT CONSTRAINT_NAME FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE WHERE TABLE_NAME = 'Flags' ORDER BY CONSTRAINT_NAME;",
+            expected_rows: vec![vec!["IX_Flags","1","0","1"],vec!["PK_ExplicitFlags","1","0","0"],vec!["UQ_Flags","1","1","0"],
+                vec!["PK_ExplicitFlags"],vec!["UQ_Flags"],vec!["PK_ExplicitFlags"],vec!["UQ_Flags"],
+                vec!["PK_ExplicitFlags"],vec!["UQ_Flags"],vec!["PK_ExplicitFlags"],vec!["UQ_Flags"]],
+        },
+        Scenario {
             name: "filtered_index",
             setup: "CREATE TABLE ItemsF (Id INT PRIMARY KEY, Active BIT NOT NULL, Code NVARCHAR(20) NOT NULL); CREATE UNIQUE INDEX IX_Active_Code ON ItemsF(Code) WHERE Active = 1; INSERT INTO ItemsF VALUES (1, 0, N'DUP'), (2, 0, N'DUP'), (3, 1, N'UNQ');",
             query: "SELECT COUNT(*) FROM ItemsF;",

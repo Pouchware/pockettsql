@@ -95,7 +95,7 @@ mod tests {
                 SqlValue::Int(7),
                 SqlValue::Decimal(SqlDecimal::parse("123.45").unwrap()),
             ],
-        );
+        ).unwrap();
         assert_eq!(buf[0], 0x81);
         assert!(buf.contains(&0xD1));
     }

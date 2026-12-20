@@ -1868,3 +1868,25 @@ fn identity_schema_rules_apply_before_create_and_alter() {
         INSERT Populated(v) OUTPUT inserted.n VALUES(9)").unwrap();
     assert!(out.iter().any(|o|matches!(o,ExecOutput::ResultSet(r) if r.rows == [vec![SqlValue::BigInt(17)]])));
 }
+
+#[test]
+fn identity_metadata_comes_from_bound_projection_origin() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master","sa").unwrap();
+    let out=s.execute_batch(r#"CREATE TABLE Origin(k INT IDENTITY(30,2),v INT);
+        INSERT Origin(v) VALUES(1);
+        SELECT k,keyed.k AS alias_id,+k AS calculated,v AS k2 FROM Origin keyed;
+        SELECT k FROM Origin UNION ALL SELECT 0;
+        SET QUOTED_IDENTIFIER ON;
+        SELECT "k",v INTO QuotedCopy FROM Origin;
+        INSERT QuotedCopy(v) VALUES(2);
+        SELECT * FROM QuotedCopy ORDER BY k"#).unwrap();
+    let sets: Vec<_>=out.into_iter().filter_map(|o|match o {
+        ExecOutput::ResultSet(r)=>Some(r),_=>None,
+    }).collect();
+    assert_eq!(sets[0].columns.iter().map(|c|c.is_identity).collect::<Vec<_>>(),[true,true,false,false]);
+    assert!(!sets[0].columns[0].nullable);
+    assert!(!sets[1].columns[0].is_identity);
+    assert!(sets[2].columns[0].is_identity);
+    assert_eq!(sets[2].rows[1][0],SqlValue::Int(32));
+}

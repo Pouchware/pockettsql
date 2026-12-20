@@ -457,6 +457,7 @@ pub(super) fn lower_set_expr(
             for (lc, rc) in lcols.iter_mut().zip(rcols.iter()) {
                 lc.sql_type = crate::expr::widen_branch_type(lc.sql_type.clone(), &rc.sql_type);
                 if *op == SetOp::Union {
+                    lc.is_identity = false;
                     lc.nullable |= rc.nullable;
                 }
             }
@@ -604,34 +605,16 @@ fn nullify_inactive_group_expr(expr: &mut Expr, all_groups: &[Expr], active_set:
 
 // Use bound source names and projection positions, never output aliases.
 // An expression or a repeated direct projection cannot become a generator.
-fn copied_identity(q: &QuerySpec, aliases: &[(String, TableMeta)], scope: &[ScopeColumn]) -> Option<CopiedIdentity> {
+fn copied_identity(q: &QuerySpec, aliases: &[(String, TableMeta)], projection: &[ColumnMeta]) -> Option<CopiedIdentity> {
     let [source] = q.from.as_slice() else { return None };
     let TableFactor::Table { name, .. } = &source.factor else { return None };
     if !source.joins.is_empty() || name.parts.len() > 3 { return None; }
     let [(_, table)] = aliases else { return None };
     let id = table.columns.iter().find(|c| c.is_identity)?;
-    let mut result = None;
-    let mut offset = 0;
-    for item in &q.projection {
-        let (direct, width) = match item {
-            SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) =>
-                (scope.iter().position(|c| c.is_identity), scope.len()),
-            SelectItem::Expr { expr, .. } => {
-                let name = match expr {
-                    Expr::Ident(n) => Some(n),
-                    Expr::CompoundIdent(parts) => parts.last(),
-                    _ => None,
-                };
-                (name.filter(|n| n.eq_ignore_ascii_case(&id.name)).map(|_| 0), 1)
-            }
-        };
-        if let Some(i) = direct {
-            if result.is_some() { return None; }
-            result = Some(CopiedIdentity { ordinal: offset+i, seed: id.identity_seed, increment: id.identity_increment });
-        }
-        offset += width;
-    }
-    result
+    let mut matches = projection.iter().enumerate().filter(|(_, c)| c.is_identity);
+    let (ordinal, _) = matches.next()?;
+    if matches.next().is_some() { return None; }
+    Some(CopiedIdentity { ordinal, seed: id.identity_seed, increment: id.identity_increment })
 }
 
 fn lower_query_spec(
@@ -1038,7 +1021,8 @@ fn lower_single_query_spec(
             }
             SelectItem::Expr { expr, alias } => {
                 ctx.last_subquery_is_raw_json = false;
-                let mut be = lower_expr(expr, ctx, &expr_scope)?.with_key_collation();
+                let (value, is_identity) = crate::expr::lower_projection(expr, ctx, &expr_scope)?;
+                let mut be = value.with_key_collation();
                 // Without a declared collation SQLite compares literal projections
                 // bytewise during duplicate elimination and set membership.
                 if matches!(expr, Expr::String { .. }) {
@@ -1068,6 +1052,7 @@ fn lower_single_query_spec(
                 } else {
                     match expr {
                         Expr::Ident(id) => id.clone(),
+                        Expr::QuotedIdent(id) if ctx.vars.quoted_identifier() => id.clone(),
                         Expr::CompoundIdent(parts) => {
                             parts.last().cloned().unwrap_or_default()
                         }
@@ -1091,7 +1076,7 @@ fn lower_single_query_spec(
                     name: col_name,
                     sql_type: be.sql_type,
                     nullable: be.nullable,
-                    is_identity: false,
+                    is_identity,
                     crypto_meta: cm.map(Box::new),
                 });
             }
@@ -1099,7 +1084,7 @@ fn lower_single_query_spec(
     }
 
     if q.into.is_some() {
-        ctx.copied_identity = copied_identity(q, &local_aliases, &scope);
+        ctx.copied_identity = copied_identity(q, &local_aliases, &out_cols);
     }
 
     let top_spec = if let Some(top) = &q.top {

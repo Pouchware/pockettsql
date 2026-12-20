@@ -136,6 +136,27 @@ pub fn lower_expr(
     ctx: &mut BindContext<'_>,
     scope: &[ScopeColumn],
 ) -> Result<BoundExpr, SqlError> {
+    lower_with_origin(expr, ctx, scope, &mut false)
+}
+
+// Only the outermost expression can be a direct projection. Nested
+// identifiers (including unary +id) do not export column properties.
+pub(crate) fn lower_projection(
+    expr: &Expr,
+    ctx: &mut BindContext<'_>,
+    scope: &[ScopeColumn],
+) -> Result<(BoundExpr, bool), SqlError> {
+    let mut identity = false;
+    let value = lower_with_origin(expr, ctx, scope, &mut identity)?;
+    Ok((value, identity))
+}
+
+fn lower_with_origin(
+    expr: &Expr,
+    ctx: &mut BindContext<'_>,
+    scope: &[ScopeColumn],
+    identity: &mut bool,
+) -> Result<BoundExpr, SqlError> {
     if ctx.output_object.is_some() && matches!(expr, Expr::Subquery(_) | Expr::Exists { .. }
         | Expr::InSubquery { .. } | Expr::QuantifiedCompare { .. }) {
         return Err(SqlError::new(1046, 15, 1, "Subqueries are not allowed in this context. Only scalar expressions are allowed."));
@@ -256,10 +277,10 @@ pub fn lower_expr(
                     nullable: false,
                 })
             } else {
-                lower_ident_expr(name, ctx, scope)
+                lower_ident_expr(name, ctx, scope, identity)
             }
         }
-        Expr::Ident(name) => lower_ident_expr(name, ctx, scope),
+        Expr::Ident(name) => lower_ident_expr(name, ctx, scope, identity),
         Expr::CompoundIdent(parts) => {
             let col_name = parts.last().map(|s| s.as_str()).unwrap_or("");
             if parts.len() == 2 && col_name == "__pockettsql_tgt_rowid" {
@@ -280,6 +301,7 @@ pub fn lower_expr(
             match resolve_scope_col(qual, col_name, scope, ctx.outer_scope.len()) {
                 Ok(col) => {
                     ctx.check_output_column(col.qualifier.as_deref())?;
+                    *identity = col.is_identity;
                     Ok(BoundExpr { sql: col.sql_ref(), sql_type: col.sql_type, nullable: col.nullable })
                 },
                 Err(_orig_err)

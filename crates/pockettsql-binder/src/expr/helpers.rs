@@ -919,10 +919,12 @@ pub(super) fn lower_ident_expr(
     name: &str,
     ctx: &mut BindContext<'_>,
     scope: &[ScopeColumn],
+    identity: &mut bool,
 ) -> Result<BoundExpr, SqlError> {
     match resolve_scope_col(None, name, scope, ctx.outer_scope.len()) {
         Ok(col) => {
             ctx.check_output_column(col.qualifier.as_deref())?;
+            *identity = col.is_identity;
             Ok(BoundExpr { sql: col.sql_ref(), sql_type: col.sql_type, nullable: col.nullable })
         },
         Err(_)

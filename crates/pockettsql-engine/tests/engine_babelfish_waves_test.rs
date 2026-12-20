@@ -2532,3 +2532,25 @@ fn wave24_p2_catalog_sps_tsql() {
     assert_eq!(rs_fmt.rows[0][3], SqlValue::SmallInt(1));
     assert_eq!(rs_fmt.rows[0][4], SqlValue::Bit(true));
 }
+
+#[test]
+fn failed_integer_alter_preserves_catalog_and_original_rows() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut session = engine.open_session("master", "sa").unwrap();
+    session.execute_batch(
+        "CREATE TABLE dbo.alter_values (id INT PRIMARY KEY, v NVARCHAR(40));
+         INSERT INTO dbo.alter_values VALUES (1, N'7'), (2, N'invalid'), (3, NULL);"
+    ).unwrap();
+    for target in ["TINYINT", "SMALLINT", "INT", "BIGINT"] {
+        let sql = format!("ALTER TABLE dbo.alter_values ALTER COLUMN v {target} NULL;");
+        assert_eq!(session.execute_batch(&sql).unwrap_err().number, 245);
+        let output = session.execute_batch("SELECT v FROM dbo.alter_values ORDER BY id").unwrap();
+        let ExecOutput::ResultSet(rs) = &output[0] else { panic!("missing rows") };
+        assert_eq!(rs.columns[0].sql_type, pockettsql_types::SqlType::NVarChar(Some(40)));
+        assert_eq!(rs.rows, [
+            vec![SqlValue::String("7".into())],
+            vec![SqlValue::String("invalid".into())],
+            vec![SqlValue::Null],
+        ]);
+    }
+}

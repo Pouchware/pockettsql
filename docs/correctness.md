@@ -319,7 +319,28 @@ checked implementation instead of SQLite arithmetic. Tests exercise BIGINT
 exhaustion, empty input, descending SMALLINT, DECIMAL(3,0) and TINYINT.
 Live comparison of error state, consumed gaps and side effects is pending.
 
-This does not establish durable allocation. Custom non-key and descending
-identities still depend on surviving rows. Verify deletion, rollback,
-concurrent writers, explicit inserts, migration reseeds, native rowid paths
-and custom IDENTITY with TOP. Decimal identity outside i64 remains unsupported.
+### Persistent identity counters
+
+For custom identities in main storage, an object-scoped catalog record holds
+the last value independently of surviving rows. A statement savepoint and
+writer acquisition serialize generation. Physical insert triggers advance
+the record in increment order. Rollback reconciliation retains allocated
+values for existing objects. TRUNCATE clears state atomically with rows.
+Metadata and IDENT_CURRENT use the record. A migration restores a supplied
+source counter even when it differs from current rows. Otherwise the loader
+uses the extreme in increment order. Invalid counter conversions and failed
+reseeds propagate as errors.
+
+At 2b6cdff the local boundary tests covered deletion, rollback, constraint
+rebuild, restart, reseed, truncate and name reuse. Two writers generated 80
+distinct descending values without a unique key in each of ten additional
+runs. At 4c14fc6 a local TDS migration resumed at -8 after deleting -5 from
+a sequence starting at 4 with increment -3. All 16 migration tests passed.
+These are local observations. Live SQL Server comparison is pending.
+
+Older databases cannot recover deleted gaps without surviving counter
+evidence. Custom identities on attached storage and decimal counters outside
+i64 remain unsupported. Verify original database upgrades, explicit writes,
+failed inserts, rollback races, crashes, native rowid range and reseed
+semantics on empty tables, TOP, temporary objects and bulk paths. Recheck
+the cost of writer acquisition and catalog triggers under contention.

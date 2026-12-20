@@ -243,7 +243,7 @@ pub fn lower_select_with_ctx(
             } else {
                 ""
             };
-            obs.push(format!("{}{coll} {dir}", be.sql));
+            obs.push(format!("{}{coll} {dir}", be.with_key_collation().sql));
         }
         order_clause = format!(" ORDER BY {}", obs.join(", "));
     }
@@ -691,7 +691,7 @@ fn lower_query_spec(
                     } else {
                         ""
                     };
-                    obs.push(format!("{}{coll} {dir}", be.sql));
+                    obs.push(format!("{}{coll} {dir}", be.with_key_collation().sql));
                 }
             }
             ctx.order_by_consumed_by_group_sets = true;
@@ -962,7 +962,7 @@ fn lower_single_query_spec(
             }
             SelectItem::Expr { expr, alias } => {
                 ctx.last_subquery_is_raw_json = false;
-                let mut be = lower_expr(expr, ctx, &expr_scope)?;
+                let mut be = lower_expr(expr, ctx, &expr_scope)?.with_key_collation();
                 // Without a declared collation SQLite compares literal projections
                 // bytewise during duplicate elimination and set membership.
                 if matches!(expr, Expr::String { .. }) {
@@ -1115,7 +1115,7 @@ fn lower_single_query_spec(
     if !q.group_by.is_empty() {
         let mut gs = Vec::new();
         for g in &q.group_by {
-            gs.push(lower_expr(g, ctx, &expr_scope)?.sql);
+            gs.push(lower_expr(g, ctx, &expr_scope)?.with_key_collation().sql);
         }
         sql.push_str(&format!(" GROUP BY {}", gs.join(", ")));
     }

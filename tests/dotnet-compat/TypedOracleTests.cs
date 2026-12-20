@@ -288,6 +288,42 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
             INSERT UnionSeed VALUES(1)");
     }
 
+    private static async Task AddedIdentity(SqlConnection conn, List<string> events)
+    {
+        await Execute(conn, @"CREATE TABLE AddSeed(v INT);
+            INSERT AddSeed VALUES(1),(2),(3);
+            DELETE AddSeed WHERE v=2;
+            ALTER TABLE AddSeed ADD k INT IDENTITY(30,-3)");
+        // The association with preexisting rows is unspecified. Compare the
+        // sorted set of values and the next allocation independently.
+        await using (var insert = new SqlCommand("INSERT AddSeed(v) OUTPUT inserted.k VALUES(4)", conn))
+            Assert.Equal(24, Assert.IsType<int>(await insert.ExecuteScalarAsync()));
+        foreach (string query in new[] { "SELECT k FROM AddSeed ORDER BY k", "SELECT * FROM AddSeed ORDER BY k" })
+        {
+            await using var cmd = new SqlCommand(query, conn);
+            await using var reader = await cmd.ExecuteReaderAsync();
+            var index = reader.GetOrdinal("k");
+            var column = reader.GetColumnSchema()[index];
+            Assert.True(column.IsIdentity);
+            Assert.False(column.AllowDBNull);
+            var values = new List<int>();
+            while (await reader.ReadAsync()) values.Add(reader.GetInt32(index));
+            Assert.Equal(new[] { 24, 27, 30 }, values);
+            events.Add(JsonSerializer.Serialize(new {
+                query, column.DataTypeName, column.IsIdentity, column.AllowDBNull, values
+            }));
+        }
+        foreach (string ddl in new[] {
+            "CREATE TABLE BadIdentity(a INT IDENTITY NULL)",
+            "CREATE TABLE BadIdentity(a INT IDENTITY,b INT IDENTITY)",
+            "CREATE TABLE BadIdentity(a DECIMAL(5,2) IDENTITY)"
+        })
+        {
+            var error = await Assert.ThrowsAsync<SqlException>(() => Execute(conn, ddl));
+            events.Add(JsonSerializer.Serialize(new { ddl, error.Number, error.Class, error.State }));
+        }
+    }
+
     private static async Task OutputAssignments(SqlConnection conn, List<string> events)
     {
         await Execute(conn, @"CREATE TABLE OutputKeys(n INT);
@@ -456,6 +492,7 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
             await OutputAssignments(conn, events);
             await CheckRowVersions(conn, events);
             await CopyIdentity(conn, events);
+            await AddedIdentity(conn, events);
             await OutputAccess(conn, events);
             await ProcedureAssignments(conn, events);
             await CatalogScope(conn);

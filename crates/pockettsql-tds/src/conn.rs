@@ -27,7 +27,7 @@ use crate::smp::{SMP_ACK, SMP_DATA, SMP_FIN, SMP_SYN, SmpHeader, read_smp_frame,
 use crate::tls::TdsStream;
 use crate::tokens::{
     encode_colmetadata_ext, encode_done, encode_envchange_bytes, encode_envchange_str, encode_error,
-    encode_fast_cell_with_max_body, encode_featureextack_with, encode_fedauthinfo, encode_info,
+    encode_fast_column_with_max_body, encode_featureextack_with, encode_fedauthinfo, encode_info,
     encode_loginack_with_version, encode_return_status, encode_return_value_with_max_body,
     encode_row_with_max_body,
 };
@@ -1523,7 +1523,7 @@ impl CompiledRowSink for TdsDirectRowSink<'_> {
 
     #[inline]
     fn on_cell(&mut self, col: &ColumnMeta, cell: FastCellRef<'_>) {
-        if encode_fast_cell_with_max_body(self.buf, &col.sql_type, cell, self.max_body).is_err() {
+        if encode_fast_column_with_max_body(self.buf, col, cell, self.max_body).is_err() {
             self.aborted = true;
         }
         if self.rows > 64 || self.buf.len() > 65_536 {

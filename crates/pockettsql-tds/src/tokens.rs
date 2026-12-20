@@ -260,6 +260,26 @@ pub fn encode_done(buf: &mut Vec<u8>, token: u8, status: u16, cur_cmd: u16, row_
     buf.extend_from_slice(&row_count.to_le_bytes()); // 8 bytes in TDS 7.2+
 }
 
+fn fixed_result_type(col: &ColumnMeta) -> Option<u8> {
+    if col.nullable || col.crypto_meta.is_some() {
+        return None;
+    }
+    Some(match col.sql_type {
+        SqlType::TinyInt => 0x30,
+        SqlType::Bit => 0x32,
+        SqlType::SmallInt => 0x34,
+        SqlType::Int => 0x38,
+        SqlType::BigInt => 0x7F,
+        SqlType::Real => 0x3B,
+        SqlType::Float => 0x3E,
+        SqlType::Money => 0x3C,
+        SqlType::SmallMoney => 0x7A,
+        SqlType::DateTime => 0x3D,
+        SqlType::SmallDateTime => 0x3A,
+        _ => return None,
+    })
+}
+
 pub fn encode_colmetadata(buf: &mut Vec<u8>, cols: &[ColumnMeta]) {
     encode_colmetadata_ext(buf, cols, false);
 }
@@ -335,14 +355,14 @@ pub fn encode_colmetadata_ext(buf: &mut Vec<u8>, cols: &[ColumnMeta], client_ce:
             buf.push(cm.encryption_type);
             buf.push(1); // NormalizationRuleVersion
         } else {
-            // Nullable wire types are always used (0x26/0x6A etc.) so keep fNullable/fUpdateable compatible.
-            if !col.nullable {
-                flags |= 0x0001;
-            }
+            // A length-prefixed wire type can encode NULL. Only the bound
+            // result column determines whether it permits NULL.
             buf.extend_from_slice(&flags.to_le_bytes());
             if col.crypto_meta.is_some() {
                 buf.push(0xA5);
                 buf.extend_from_slice(&8000_u16.to_le_bytes());
+            } else if let Some(id) = fixed_result_type(col) {
+                buf.push(id);
             } else {
                 write_type_info(buf, &col.sql_type);
             }
@@ -493,7 +513,7 @@ pub fn encode_row_with_max_body(
         if col.crypto_meta.is_some() {
             write_type_value_with_max_body(buf, &SqlType::VarBinary(Some(8000)), val, max_body)?;
         } else {
-            write_type_value_with_max_body(buf, &col.sql_type, val, max_body)?;
+            write_cell(buf, &col.sql_type, val, max_body, fixed_result_type(col).is_some())?;
         }
     }
     Ok(())
@@ -543,10 +563,10 @@ fn write_text(buf: &mut Vec<u8>, ty: &SqlType, text: &str, max_body: usize) {
 
 // Normal rows, output parameters and variants share the same checked
 // conversion. Variants carry the base type instead of a length byte.
-fn write_numeric(buf: &mut Vec<u8>, ty: &SqlType, value: &SqlValue, variant: bool) -> Result<u8, SqlError> {
+fn write_numeric(buf: &mut Vec<u8>, ty: &SqlType, value: &SqlValue, omit_length: bool) -> Result<u8, SqlError> {
     let value = value.coerce_numeric(ty)?;
     let mut emit = |id, bytes: &[u8]| {
-        if !variant { buf.push(bytes.len() as u8); }
+        if !omit_length { buf.push(bytes.len() as u8); }
         buf.extend_from_slice(bytes);
         Ok(id)
     };
@@ -611,6 +631,15 @@ pub fn write_type_value_with_max_body(
     val: &SqlValue,
     max_body: usize,
 ) -> Result<(), SqlError> {
+    write_cell(buf, ty, val, max_body, false)
+}
+
+fn write_cell(
+    buf: &mut Vec<u8>, ty: &SqlType, val: &SqlValue, max_body: usize, fixed: bool,
+) -> Result<(), SqlError> {
+    if fixed && matches!(val, SqlValue::Null) {
+        return Err(SqlError::internal("NULL in a fixed-width TDS result column."));
+    }
     let is_plp = matches!(
         ty,
         SqlType::VarChar(None)
@@ -653,7 +682,7 @@ pub fn write_type_value_with_max_body(
         SqlType::Bit | SqlType::TinyInt | SqlType::SmallInt | SqlType::Int | SqlType::Null
         | SqlType::BigInt | SqlType::Real | SqlType::Float | SqlType::Decimal { .. }
         | SqlType::Money | SqlType::SmallMoney => {
-            write_numeric(buf, ty, val, false)?;
+            write_numeric(buf, ty, val, fixed)?;
         }
         SqlType::UniqueIdentifier => {
             let bytes = match val {
@@ -733,7 +762,7 @@ pub fn write_type_value_with_max_body(
                 SqlValue::Date(d) => d.and_hms_opt(0, 0, 0).unwrap(),
                 _ => return Err(SqlError::internal("Invalid datetime cell.")),
             };
-            crate::temporal::encode(buf, ty, dt, 0, false)?;
+            crate::temporal::encode(buf, ty, dt, 0, fixed)?;
         }
         SqlType::DateTimeOffset(_) => {
             let (dt, offset) = match val {
@@ -876,6 +905,19 @@ pub fn encode_fast_cell_with_max_body(
     cell: FastCellRef<'_>,
     max_body: usize,
 ) -> Result<(), SqlError> {
+    encode_fast_cell(buf, ty, cell, max_body, false)
+}
+
+pub fn encode_fast_column_with_max_body(
+    buf: &mut Vec<u8>, col: &ColumnMeta, cell: FastCellRef<'_>, max_body: usize,
+) -> Result<(), SqlError> {
+    let ty = if col.crypto_meta.is_some() { &SqlType::VarBinary(Some(8000)) } else { &col.sql_type };
+    encode_fast_cell(buf, ty, cell, max_body, fixed_result_type(col).is_some())
+}
+
+fn encode_fast_cell(
+    buf: &mut Vec<u8>, ty: &SqlType, cell: FastCellRef<'_>, max_body: usize, fixed: bool,
+) -> Result<(), SqlError> {
     let value = match cell {
         FastCellRef::Null => SqlValue::Null,
         FastCellRef::Owned(value) => value,
@@ -913,7 +955,7 @@ pub fn encode_fast_cell_with_max_body(
             _ => SqlValue::Binary(b.to_vec()),
         },
     };
-    write_type_value_with_max_body(buf, ty, &value, max_body)
+    write_cell(buf, ty, &value, max_body, fixed)
 }
 
 /// MS-TDS `TABNAME` (`0xA4`) token used in BROWSE mode / keyset cursors.
@@ -975,6 +1017,30 @@ mod tabname_colinfo_tests {
 #[cfg(test)]
 mod cell_tests {
     use super::*;
+
+    #[test]
+    fn result_flags_and_payloads_agree_on_fixed_and_nullable_columns() {
+        let cols = [
+            ColumnMeta::new("", SqlType::Int, false, true),
+            ColumnMeta::new("", SqlType::Int, true, false),
+        ];
+        let mut buf = Vec::new();
+        encode_colmetadata(&mut buf, &cols);
+        assert_eq!(buf, [
+            0x81, 2, 0,
+            0, 0, 0, 0, 0x18, 0, 0x38, 0,
+            0, 0, 0, 0, 9, 0, 0x26, 4, 0,
+        ]);
+        buf.clear();
+        encode_row(&mut buf, &cols, &[SqlValue::Int(5), SqlValue::Int(7)]).unwrap();
+        assert_eq!(buf, [0xD1, 5, 0, 0, 0, 4, 7, 0, 0, 0]);
+        let mut fast = vec![0xD1];
+        for (col, n) in cols.iter().zip([5, 7]) {
+            encode_fast_column_with_max_body(&mut fast, col, FastCellRef::Int(n), 4096).unwrap();
+        }
+        assert_eq!(fast, buf);
+        assert!(encode_row(&mut buf, &cols, &[SqlValue::Null, SqlValue::Null]).is_err());
+    }
 
     #[test]
     fn invalid_cells_never_synthesize_a_value() {

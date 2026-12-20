@@ -1187,7 +1187,7 @@ impl Session {
         };
         let count = inserted_rows.len() as u64;
         self.rowcount = count as i32;
-        if bound.track_identity {
+        if bound.track_identity && count > 0 {
             self.set_last_identity(self.conn.last_insert_rowid());
         }
         update_explicit_identity(self, Some(&inserted_rows), Some(&meta));

@@ -143,3 +143,46 @@ fn duplicate_key_consumes_generated_identity() {
         .unwrap();
     assert!(rows.iter().any(|r| matches!(r, ExecOutput::ResultSet(rs) if rs.rows == vec![vec![SqlValue::Int(1)], vec![SqlValue::Int(4)]])), "{rows:?}");
 }
+
+#[test]
+fn competing_transaction_retries_after_identity_writer_rolls_back() {
+    let db = Instance::in_memory().unwrap();
+    let engine = Engine::new(db.clone());
+    let mut first = engine.open_session("master", "sa").unwrap();
+    first
+        .execute_batch("CREATE TABLE Race(id INT IDENTITY PRIMARY KEY, v INT)")
+        .unwrap();
+    let mut second = Engine::new(db).open_session("master", "sa").unwrap();
+    second
+        .execute_batch("SET LOCK_TIMEOUT 0; BEGIN TRAN")
+        .unwrap();
+    first
+        .execute_batch("BEGIN TRAN; INSERT Race(v) VALUES (10)")
+        .unwrap();
+    let error = second
+        .execute_batch("INSERT Race(v) VALUES (20)")
+        .unwrap_err();
+    assert_eq!(error.number, 1222, "{error:?}");
+    first.execute_batch("ROLLBACK").unwrap();
+    let rows = second
+        .execute_batch("INSERT Race(v) VALUES(30); COMMIT; SELECT id,v FROM Race")
+        .unwrap();
+    assert!(rows.iter().any(|r| matches!(r, ExecOutput::ResultSet(rs) if rs.rows == vec![vec![SqlValue::Int(2),SqlValue::Int(30)]])), "{rows:?}");
+}
+
+#[test]
+fn empty_insert_select_does_not_copy_the_last_rowid() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch(
+        "CREATE TABLE Targets(id INT IDENTITY PRIMARY KEY, v INT); CREATE TABLE Sources(v INT);",
+    )
+    .unwrap();
+    let rows = s.execute_batch("INSERT Targets(v) VALUES (1); INSERT Sources VALUES(2),(3); INSERT Targets(v) SELECT v FROM Sources WHERE v < 0; SELECT SCOPE_IDENTITY()").unwrap();
+    assert!(
+        rows.iter().any(
+            |r| matches!(r, ExecOutput::ResultSet(rs) if rs.rows[0][0].to_display_string()=="1")
+        ),
+        "{rows:?}"
+    );
+}

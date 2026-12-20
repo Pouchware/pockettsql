@@ -20,6 +20,12 @@ impl Session {
         err: rusqlite::Error,
         bound: Option<&pockettsql_binder::BoundWrite>,
     ) -> SqlError {
+        // Shared-cache SQLite can reject the write before the logical table lock.
+        if self.lock_timeout_ms == 0
+            && matches!(err.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseLocked | rusqlite::ErrorCode::DatabaseBusy))
+        {
+            return SqlError::new(1222, 16, 51, "Lock request time out period exceeded.");
+        }
         let msg = err.to_string();
         if let Some(pos) = msg.find("TSQL_ERR_") {
             let after = &msg[pos + "TSQL_ERR_".len()..];

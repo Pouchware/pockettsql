@@ -164,3 +164,40 @@ func TestUnavailableWatermarkStorage(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// Compare identical writes on directory storage, including periodic range
+// refills. The warmup allocates the first range outside the timed section.
+func BenchmarkStampUpdates(b *testing.B) {
+	for _, variant := range []struct{ name, extra string }{
+		{"plain", ""}, {"rowversion", ", rv ROWVERSION"},
+	} {
+		b.Run(variant.name, func(b *testing.B) {
+			db, stop := startServerWithStorage(b, "--data-dir", b.TempDir())
+			defer stop()
+			db.SetMaxOpenConns(1)
+			if _, err := db.Exec("CREATE TABLE StampBench(k INT PRIMARY KEY,v INT" + variant.extra + `);
+                CREATE TABLE D(d INT);
+                INSERT D VALUES(0),(1),(2),(3),(4),(5),(6),(7),(8),(9);
+                INSERT StampBench(k,v) SELECT TOP (5000) a.d+10*b.d+100*c.d+1000*d.d,0
+                FROM D a CROSS JOIN D b CROSS JOIN D c CROSS JOIN D d`); err != nil {
+				b.Fatal(err)
+			}
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if _, err := db.Exec("UPDATE StampBench SET v=v+1"); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.StopTimer()
+			var count int
+			if err := db.QueryRow("SELECT COUNT(*) FROM StampBench WHERE v=@p1", b.N).Scan(&count); err != nil || count != 5000 {
+				b.Fatalf("updated rows %d error %v", count, err)
+			}
+			if variant.name == "rowversion" {
+				if err := db.QueryRow("SELECT COUNT(DISTINCT rv) FROM StampBench").Scan(&count); err != nil || count != 5000 {
+					b.Fatalf("distinct tokens %d error %v", count, err)
+				}
+			}
+		})
+	}
+}

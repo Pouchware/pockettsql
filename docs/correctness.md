@@ -959,3 +959,36 @@ checks ordered receipt/dispatch splits, units, extended costs and cumulative
 costs. Metadata checks cover DECIMAL(24,4) and DECIMAL(38,4). Compare
 against live SQL Server before claiming parity. Negative balances, returns,
 currency conversion and backdated corrections remain unverified.
+
+### Schema conversion plans, ordering and quantified comparisons
+
+Bind column conversion before scanning rows. This closes the empty-table
+and all-NULL escape from unsupported conversions. Reject changing a
+rowversion or creating one via ALTER COLUMN. Character input to a GUID
+uses the normal conversion function and preserves its error. Unimplemented
+pairs currently raise 50000. Check SQL Server's exact message ordering
+and the full [ALTER type restrictions](https://learn.microsoft.com/en-us/sql/t-sql/statements/alter-table-transact-sql?view=sql-server-ver17)
+against live versions.
+
+GUIDs keep canonical UUID storage. Convert to a reversible comparison key
+only for ordering, ranges and extrema. Convert selected extrema back after
+window evaluation. SqlClient seeds 3733, 5857 and 10601 compare 192 keys,
+including an individual bit in every byte, with the [SqlGuid comparator](https://github.com/dotnet/runtime/blob/main/src/libraries/System.Data.Common/src/System/Data/SQLTypes/SQLGuid.cs).
+This is independent driver evidence, not a live database result. The Go
+benchmark measured median debug times of 2.14 ms for GUID order and 1.26 ms
+for equivalent integer order over 1,000 shuffled keys on M3 Pro (three
+runs of ten reads). Investigate index use, duplicate output names,
+alias shadowing, grouping sets and volatile TOP projections. Never store
+the comparison key as the result value.
+
+ANY and ALL reduce FALSE, UNKNOWN and TRUE in one subquery scan, with
+explicit identities on empty sets. TOP rank keys resolve projection
+positions before lowering into window expressions. Check collations,
+volatile inputs, and correlated aggregate scope against SQL Server.
+
+Extrema seeds 2633, 4099 and 8311 generate 60 local cases with GUID,
+integer and numeric-looking text inputs. The optional 2022/2025 reference
+records exact metadata. A failing case reduces by deleting argument tuples.
+Earlier persisted SQL that invokes untyped extrema functions may require
+rebuilding the definition. Verify generated columns and expression indexes
+from old releases before advertising upgrade compatibility.

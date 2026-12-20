@@ -1652,3 +1652,23 @@ fn select_into_copies_tokens_then_enables_generation() {
     peer.execute_batch("SELECT * FROM ##StampCopy").unwrap();
     assert_eq!(peer.execute_batch("SELECT * FROM #StampCopy").unwrap_err().number, 208);
 }
+
+#[test]
+fn compound_select_into_is_a_transactional_schema_write() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    let out = s.execute_batch("BEGIN TRAN;
+        SELECT 1 AS k INTO Copies UNION ALL SELECT 2 UNION ALL SELECT 2;
+        SELECT k FROM Copies ORDER BY k; ROLLBACK").unwrap();
+    let sets: Vec<_> = out.into_iter().filter_map(|o| match o {
+        ExecOutput::ResultSet(r) => Some(r.rows), _ => None,
+    }).collect();
+    assert_eq!(sets, [vec![vec![SqlValue::Int(1)], vec![SqlValue::Int(2)], vec![SqlValue::Int(2)]]]);
+    assert_eq!(s.execute_batch("SELECT * FROM Copies").unwrap_err().number, 208);
+    assert!(s.execute_batch("SELECT 1 AS k UNION ALL SELECT 2 AS k INTO InvalidTarget").is_err());
+    s.execute_batch("CREATE USER copy_reader WITHOUT LOGIN; EXECUTE AS USER='copy_reader'").unwrap();
+    for sql in ["SELECT 1 AS k INTO NoGrant", "SELECT 1 AS k INTO NoGrant UNION ALL SELECT 2"] {
+        assert_eq!(s.execute_batch(sql).expect_err(sql).number, 262);
+    }
+    s.execute_batch("SELECT 1 AS k INTO #LocalCopy UNION ALL SELECT 2; SELECT k FROM #LocalCopy").unwrap();
+}

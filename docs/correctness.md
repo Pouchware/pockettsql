@@ -933,3 +933,29 @@ reads the two original rows. Changing scale from 3 to 2 on 1.245 and
 rounding modes, index dependency diagnostics and mixed schema transactions
 against live versions. SqlClient seeds 5249, 7133 and 8903 compare direct
 writes and ALTER for BIT predicates, grouping and text ordering.
+
+### Column rewrite coverage and inventory evidence
+
+At 4f97392 representation changes use a physical rewrite unless the change
+is a checked integer range change or compatible variable-width widening.
+The width checker is shared with DML. Fixed-width character and binary
+targets pad on copy. Temporal conversion uses the storage function with
+session date format. The SqlClient harness records ordered errors and
+column metadata before and after two rejected ALTER statements. The local
+diagnostics were 8152 for shrinking nonblank text and 241 for an invalid
+date. Verify the error list on each release, including verbose truncation.
+
+Classification remains partial. Test catalog collation propagation, ALTER
+with nullable defaults and referenced tables, non-Unicode code pages,
+custom constraints, regenerated keys, row versions, precision loss settings,
+date range errors and unsupported conversion diagnostics. Audit type
+legality independently of data, particularly empty and all-NULL sources.
+Raw malformed UTF-8 is an internal storage test, not a T-SQL oracle case.
+
+The FIFO report uses three CTEs, interval joins, partitioned windows and
+exact DECIMAL costs. Local SqlClient seeds 7433, 11933 and 27017 each
+generate 160 movements across four SKUs. A separate queue implementation
+checks ordered receipt/dispatch splits, units, extended costs and cumulative
+costs. Metadata checks cover DECIMAL(24,4) and DECIMAL(38,4). Compare
+against live SQL Server before claiming parity. Negative balances, returns,
+currency conversion and backdated corrections remain unverified.

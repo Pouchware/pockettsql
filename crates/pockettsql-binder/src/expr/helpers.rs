@@ -643,6 +643,25 @@ pub(crate) fn widen_branch_type(cur: SqlType, next: &SqlType) -> SqlType {
     if *next == SqlType::Null || cur == *next {
         return cur;
     }
+    if cur.is_string() && next.is_numeric() {
+        return next.clone();
+    }
+    if cur.is_string() && next.is_string() {
+        let width = |ty: &SqlType| match ty {
+            SqlType::VarChar(n) | SqlType::NVarChar(n) => *n,
+            SqlType::Char(n) | SqlType::NChar(n) => Some(*n),
+            _ => None,
+        };
+        let width = width(&cur).zip(width(next)).map(|(a, b)| a.max(b));
+        return match (&cur, next) {
+            (SqlType::NVarChar(_), _) | (_, SqlType::NVarChar(_)) =>
+                SqlType::NVarChar(width.map(|n| n.min(4000))),
+            (SqlType::NChar(_), _) | (_, SqlType::NChar(_)) =>
+                width.map_or(SqlType::NVarChar(None), |n| SqlType::NChar(n.min(4000))),
+            (SqlType::Char(a), SqlType::Char(b)) => SqlType::Char(*a.max(b)),
+            _ => SqlType::VarChar(width),
+        };
+    }
     if (cur.is_numeric() || cur.is_decimal()) && (next.is_numeric() || next.is_decimal()) {
         if matches!(cur, SqlType::Float) || matches!(next, SqlType::Float) {
             return SqlType::Float;
@@ -651,9 +670,13 @@ pub(crate) fn widen_branch_type(cur: SqlType, next: &SqlType) -> SqlType {
             return SqlType::Real;
         }
         if matches!(cur, SqlType::Decimal { .. }) || matches!(next, SqlType::Decimal { .. }) {
+            let (p1, s1) = cur.precision_and_scale();
+            let (p2, s2) = next.precision_and_scale();
+            let integral = (p1 - s1).max(p2 - s2);
+            let scale = s1.max(s2).min(38 - integral);
             return SqlType::Decimal {
-                precision: 38,
-                scale: dec_scale(&cur).max(dec_scale(next)),
+                precision: (integral + scale) as u8,
+                scale: scale as u8,
             };
         }
         if matches!(cur, SqlType::Money | SqlType::SmallMoney)

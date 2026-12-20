@@ -3,6 +3,24 @@ use super::Scenario;
 pub fn scenarios() -> Vec<Scenario> {
     vec![
         Scenario {
+            name: "sets_compare_after_coercion",
+            setup: "",
+            query: "SELECT COUNT(*) FROM (SELECT '01' AS k UNION SELECT 1) u; SELECT COUNT(*) FROM (SELECT 1 AS k INTERSECT SELECT '01') u; SELECT COUNT(*) FROM (SELECT 1 AS k EXCEPT SELECT '01') u; SELECT COUNT(*) FROM (SELECT 1.00 AS v UNION SELECT 1.0) d; SELECT COUNT(*) FROM (SELECT 'a' AS k UNION SELECT 'A') u",
+            expected_rows: vec![vec!["1"],vec!["1"],vec!["0"],vec!["1"],vec!["1"]],
+        },
+        Scenario {
+            name: "sets_per_operand_top",
+            setup: "",
+            query: "SELECT COUNT(*) FROM (SELECT TOP(1) x FROM (VALUES (1),(2)) a(x) UNION ALL SELECT 3) u; SELECT COUNT(*) FROM (SELECT TOP(50) PERCENT x FROM (VALUES (1),(2),(3)) a(x) UNION ALL SELECT 4) u",
+            expected_rows: vec![vec!["2"],vec!["3"]],
+        },
+        Scenario {
+            name: "sets_values_type_order",
+            setup: "",
+            query: "SELECT v, DATALENGTH(v) FROM (VALUES (CAST(1 AS tinyint)), (300)) x(v) ORDER BY v; SELECT SUM(v) FROM (VALUES (1)) a(x) CROSS APPLY (VALUES (CAST(1 AS TINYINT)),(300)) b(v); SELECT SUM(v) FROM (VALUES ('01'), (2), (NULL)) a(v)",
+            expected_rows: vec![vec!["1","4"],vec!["300","4"],vec!["301"],vec!["3"]],
+        },
+        Scenario {
             name: "joins_group_null_keys",
             setup: "CREATE TABLE G(v INT NULL); INSERT G VALUES(NULL),(1),(NULL),(1);",
             query: "SELECT v, COUNT(*), COUNT(v), SUM(v), AVG(v) FROM G GROUP BY v ORDER BY v; SELECT COUNT(*) FROM G a JOIN G b ON a.v=b.v; SELECT COUNT(*) FROM G a LEFT JOIN G b ON a.v=b.v;",

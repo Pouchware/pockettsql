@@ -440,6 +440,46 @@ fn lower_fn_listextendedproperty_inner(
     Ok((inner_sql, cols))
 }
 
+struct BoundValues {
+    columns: Vec<(String, SqlType, bool)>,
+    rows: Vec<Vec<String>>,
+}
+
+fn bind_values(
+    rows: &[Vec<Expr>],
+    names: &[String],
+    ctx: &mut BindContext<'_>,
+    scope: &[ScopeColumn],
+) -> Result<BoundValues, SqlError> {
+    let Some(first) = rows.first() else {
+        return Err(SqlError::syntax("VALUES clause cannot be empty.", 1));
+    };
+    let mut columns = (0..first.len()).map(|i| {
+        let name = names.get(i).cloned().unwrap_or_else(|| format!("col_{}", i + 1));
+        (name, SqlType::Null, false)
+    }).collect::<Vec<_>>();
+    let mut bound = Vec::with_capacity(rows.len());
+    for row in rows {
+        if row.len() != columns.len() {
+            return Err(SqlError::new(10709, 16, 1, "The number of columns for each row in a table value constructor must be the same."));
+        }
+        let mut fields = Vec::with_capacity(row.len());
+        for (expr, (_, ty, nullable)) in row.iter().zip(&mut columns) {
+            let field = lower_expr(expr, ctx, scope)?;
+            *ty = crate::expr::widen_branch_type(ty.clone(), &field.sql_type);
+            *nullable |= field.nullable;
+            fields.push(field);
+        }
+        bound.push(fields);
+    }
+    let rows = bound.into_iter().map(|row| {
+        row.into_iter().zip(&columns).map(|(be, (_, ty, _))|
+            crate::expr::branch_sql(be.sql, &be.sql_type, ty)
+        ).collect()
+    }).collect();
+    Ok(BoundValues { columns, rows })
+}
+
 fn lower_apply_values(
     rows: &[Vec<Expr>],
     alias: &str,
@@ -447,30 +487,17 @@ fn lower_apply_values(
     ctx: &mut BindContext<'_>,
     outer_scope: &[ScopeColumn],
 ) -> Result<(String, Vec<ScopeColumn>), SqlError> {
-    if rows.is_empty() {
-        return Err(SqlError::syntax("VALUES clause cannot be empty.", 1));
-    }
+    let BoundValues { columns: col_types, rows } = bind_values(rows, columns, ctx, outer_scope)?;
     let mut row_objs = Vec::with_capacity(rows.len());
-    let mut col_types: Vec<(String, SqlType)> = Vec::new();
-    for (r_idx, row) in rows.iter().enumerate() {
-        let mut kv_pairs = Vec::with_capacity(row.len());
-        for (c_idx, expr) in row.iter().enumerate() {
-            let be = lower_expr(expr, ctx, outer_scope)?;
-            let key = format!("c{c_idx}");
-            kv_pairs.push(format!("'{key}', tsql_json_safe({})", be.sql));
-            if r_idx == 0 {
-                let cname = columns
-                    .get(c_idx)
-                    .cloned()
-                    .unwrap_or_else(|| format!("col_{}", c_idx + 1));
-                col_types.push((cname, be.sql_type));
-            }
-        }
-        row_objs.push(format!("json_object({})", kv_pairs.join(", ")));
+    for row in rows {
+        let pairs = row.iter().enumerate().map(|(i, sql)|
+            format!("'c{i}', tsql_json_safe({sql})")
+        ).collect::<Vec<_>>();
+        row_objs.push(format!("json_object({})", pairs.join(", ")));
     }
     let q_ident = sqlite_ident(alias);
     let mut scope = Vec::with_capacity(col_types.len());
-    for (i, (cname, sql_type)) in col_types.into_iter().enumerate() {
+    for (i, (cname, sql_type, _)) in col_types.into_iter().enumerate() {
         let path_idx = ctx.push_param(SqlValue::String(format!("$.c{i}")));
         let spec_idx = ctx.push_param(SqlValue::String(sql_type.serialize_spec()));
         scope.push(ScopeColumn {
@@ -624,29 +651,17 @@ pub(super) fn lower_table_factor(
             alias,
             columns,
         } => {
-            if rows.is_empty() {
-                return Err(SqlError::syntax("VALUES clause cannot be empty.", 1));
-            }
             let mut combined_scope = outer_scope.to_vec();
             combined_scope.extend(ctx.outer_scope.iter().cloned());
+            let BoundValues { columns: col_types, rows } = bind_values(rows, columns, ctx, &combined_scope)?;
             let mut row_selects = Vec::with_capacity(rows.len());
-            let mut col_types = Vec::new();
-            for (r_idx, row) in rows.iter().enumerate() {
-                let mut proj = Vec::with_capacity(row.len());
-                for (c_idx, expr) in row.iter().enumerate() {
-                    let be = lower_expr(expr, ctx, &combined_scope)?;
-                    if r_idx == 0 {
-                        let cname = columns
-                            .get(c_idx)
-                            .cloned()
-                            .unwrap_or_else(|| format!("col_{}", c_idx + 1));
-                        col_types.push((cname.clone(), be.sql_type, be.nullable));
-                        proj.push(format!("{} AS {}", be.sql, sqlite_ident(&cname)));
-                    } else {
-                        proj.push(be.sql);
+            for (i, mut row) in rows.into_iter().enumerate() {
+                if i == 0 {
+                    for (sql, (name, _, _)) in row.iter_mut().zip(&col_types) {
+                        sql.push_str(&format!(" AS {}", sqlite_ident(name)));
                     }
                 }
-                row_selects.push(format!("SELECT {}", proj.join(", ")));
+                row_selects.push(format!("SELECT {}", row.join(", ")));
             }
             let scope = col_types
                 .into_iter()

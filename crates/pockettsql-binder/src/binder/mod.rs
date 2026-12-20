@@ -26,7 +26,7 @@ mod from;
 mod select;
 
 pub use describe::{describe_undeclared_parameters, describe_undeclared_parameters_with_conn, infer_param_type_from_expr};
-pub use dml::{bind_delete, bind_insert, bind_insert_with_identity, bind_update};
+pub use dml::{bind_output_into, bind_delete, bind_insert, bind_insert_with_identity, bind_update};
 pub use select::{
     bind_select, expr_is_raw_json, expr_is_raw_json_in_ctx, lower_select_with_ctx, select_json_col_flags,
 };
@@ -486,13 +486,20 @@ pub struct BoundQuery {
 }
 
 #[derive(Debug, Clone)]
+pub struct BoundOutputInto {
+    pub sql: String,
+    pub width: usize,
+    pub diagnostics: Vec<SqlValue>,
+}
+
+#[derive(Debug, Clone)]
 pub struct BoundWrite {
     pub sql: String,
     pub params: Vec<SqlValue>,
     pub param_origins: Vec<BoundParamOrigin>,
     pub has_volatile_sysvar: bool,
     pub output_columns: Vec<ColumnMeta>,
-    pub output_into: Option<(String, Vec<String>)>,
+    pub output_into: Option<BoundOutputInto>,
     /// Only literal assignments proven representable without evaluating SQL.
     pub assignments_fit: bool,
     pub track_identity: bool,

@@ -271,16 +271,10 @@ pub fn bind_insert_with_identity(
 
     let mut output_into = None;
     let output_columns = if let Some(out) = &stmt.output {
-        if let Some((into_obj, into_cols)) = &out.into_table {
-            let (into_phys, into_meta_cols, _) = ctx.resolve_table_or_view(into_obj)?;
-            let target_col_names = if into_cols.is_empty() {
-                into_meta_cols.iter().map(|c| c.name.clone()).collect()
-            } else {
-                into_cols.clone()
-            };
-            output_into = Some((into_phys, target_col_names));
-        }
         let (ret_sql, ret_cols) = lower_output_clause(out, &cols, DmlOutputKind::Insert, Some(stmt.table.table_name()), &mut ctx)?;
+        if let Some((obj, names)) = &out.into_table {
+            output_into = Some(bind_output_into(obj, names, &ret_cols, conn, vars)?);
+        }
         sql.push_str(&format!(" RETURNING {ret_sql}"));
         ret_cols
     } else {
@@ -513,16 +507,10 @@ pub fn bind_update(
         );
         let mut output_into = None;
         let output_columns = if let Some(out) = &stmt.output {
-            if let Some((into_obj, into_cols)) = &out.into_table {
-                let (into_phys, into_meta_cols, _) = ctx.resolve_table_or_view(into_obj)?;
-                let target_col_names = if into_cols.is_empty() {
-                    into_meta_cols.iter().map(|c| c.name.clone()).collect()
-                } else {
-                    into_cols.clone()
-                };
-                output_into = Some((into_phys, target_col_names));
-            }
             let (ret_sql, ret_cols) = lower_output_clause(out, &base_meta.columns, DmlOutputKind::Update, Some(&cte_qual), &mut ctx)?;
+            if let Some((obj, names)) = &out.into_table {
+                output_into = Some(bind_output_into(obj, names, &ret_cols, conn, vars)?);
+            }
             sql.push_str(&format!(" RETURNING {ret_sql}"));
             ret_cols
         } else {
@@ -709,16 +697,10 @@ pub fn bind_update(
 
         let mut output_into = None;
         let output_columns = if let Some(out) = &stmt.output {
-            if let Some((into_obj, into_cols)) = &out.into_table {
-                let (into_phys, into_meta_cols, _) = ctx.resolve_table_or_view(into_obj)?;
-                let target_col_names = if into_cols.is_empty() {
-                    into_meta_cols.iter().map(|c| c.name.clone()).collect()
-                } else {
-                    into_cols.clone()
-                };
-                output_into = Some((into_phys, target_col_names));
-            }
             let (ret_sql, ret_cols) = lower_output_clause(out, &cols, DmlOutputKind::Update, Some(&target_qual), &mut ctx)?;
+            if let Some((obj, names)) = &out.into_table {
+                output_into = Some(bind_output_into(obj, names, &ret_cols, conn, vars)?);
+            }
             sql.push_str(&format!(" RETURNING {ret_sql}"));
             ret_cols
         } else {
@@ -828,16 +810,10 @@ pub fn bind_update(
 
     let mut output_into = None;
     let output_columns = if let Some(out) = &stmt.output {
-        if let Some((into_obj, into_cols)) = &out.into_table {
-            let (into_phys, into_meta_cols, _) = ctx.resolve_table_or_view(into_obj)?;
-            let target_col_names = if into_cols.is_empty() {
-                into_meta_cols.iter().map(|c| c.name.clone()).collect()
-            } else {
-                into_cols.clone()
-            };
-            output_into = Some((into_phys, target_col_names));
-        }
         let (ret_sql, ret_cols) = lower_output_clause(out, &target_cols, DmlOutputKind::Update, Some(&target_qual), &mut ctx)?;
+        if let Some((obj, names)) = &out.into_table {
+            output_into = Some(bind_output_into(obj, names, &ret_cols, conn, vars)?);
+        }
         sql.push_str(&format!(" RETURNING {ret_sql}"));
         ret_cols
     } else {
@@ -921,16 +897,10 @@ pub fn bind_delete(
         let mut sql = format!("{cte_prefix}DELETE FROM {base_phys} WHERE rowid IN ({sub})");
         let mut output_into = None;
         let output_columns = if let Some(out) = &stmt.output {
-            if let Some((into_obj, into_cols)) = &out.into_table {
-                let (into_phys, into_meta_cols, _) = ctx.resolve_table_or_view(into_obj)?;
-                let target_col_names = if into_cols.is_empty() {
-                    into_meta_cols.iter().map(|c| c.name.clone()).collect()
-                } else {
-                    into_cols.clone()
-                };
-                output_into = Some((into_phys, target_col_names));
-            }
             let (ret_sql, ret_cols) = lower_output_clause(out, &base_meta.columns, DmlOutputKind::Delete, Some(&cte_qual), &mut ctx)?;
+            if let Some((obj, names)) = &out.into_table {
+                output_into = Some(bind_output_into(obj, names, &ret_cols, conn, vars)?);
+            }
             sql.push_str(&format!(" RETURNING {ret_sql}"));
             ret_cols
         } else {
@@ -1066,16 +1036,10 @@ pub fn bind_delete(
 
         let mut output_into = None;
         let output_columns = if let Some(out) = &stmt.output {
-            if let Some((into_obj, into_cols)) = &out.into_table {
-                let (into_phys, into_meta_cols, _) = ctx.resolve_table_or_view(into_obj)?;
-                let target_col_names = if into_cols.is_empty() {
-                    into_meta_cols.iter().map(|c| c.name.clone()).collect()
-                } else {
-                    into_cols.clone()
-                };
-                output_into = Some((into_phys, target_col_names));
-            }
             let (ret_sql, ret_cols) = lower_output_clause(out, &cols, DmlOutputKind::Delete, Some(&target_qual), &mut ctx)?;
+            if let Some((obj, names)) = &out.into_table {
+                output_into = Some(bind_output_into(obj, names, &ret_cols, conn, vars)?);
+            }
             sql.push_str(&format!(" RETURNING {ret_sql}"));
             ret_cols
         } else {
@@ -1162,16 +1126,10 @@ pub fn bind_delete(
     let mut sql = format!("{cte_prefix}DELETE FROM {target_phys} WHERE rowid IN ({sub})");
     let mut output_into = None;
     let output_columns = if let Some(out) = &stmt.output {
-        if let Some((into_obj, into_cols)) = &out.into_table {
-            let (into_phys, into_meta_cols, _) = ctx.resolve_table_or_view(into_obj)?;
-            let target_col_names = if into_cols.is_empty() {
-                into_meta_cols.iter().map(|c| c.name.clone()).collect()
-            } else {
-                into_cols.clone()
-            };
-            output_into = Some((into_phys, target_col_names));
-        }
         let (ret_sql, ret_cols) = lower_output_clause(out, &target_cols, DmlOutputKind::Delete, Some(&target_qual), &mut ctx)?;
+        if let Some((obj, names)) = &out.into_table {
+            output_into = Some(bind_output_into(obj, names, &ret_cols, conn, vars)?);
+        }
         sql.push_str(&format!(" RETURNING {ret_sql}"));
         ret_cols
     } else {
@@ -1502,4 +1460,45 @@ pub(super) fn set_expr_references_name(se: &SetExpr, target: &str) -> bool {
         }
         SetExpr::Parenthesized(s) => set_expr_references_name(&s.body, target),
     }
+}
+
+// OUTPUT INTO is a second assignment. Its statement has a separate parameter
+// namespace so diagnostics cannot shift placeholders in the source write.
+pub fn bind_output_into(
+    obj: &ObjectName,
+    names: &[String],
+    source: &[ColumnMeta],
+    conn: &Connection,
+    vars: &dyn SessionVarsView,
+) -> Result<BoundOutputInto, SqlError> {
+    let mut ctx = BindContext::new(conn, vars);
+    let (phys, columns, _) = ctx.resolve_table_or_view(obj)?;
+    let targets: Vec<_> = if names.is_empty() {
+        columns.iter().filter(|c| !c.is_computed && !c.is_identity && c.sql_type != SqlType::RowVersion).collect()
+    } else {
+        names.iter().map(|name| columns.iter().find(|c| c.name.eq_ignore_ascii_case(name))
+            .ok_or_else(|| SqlError::invalid_column(name))).collect::<Result<_, _>>()?
+    };
+    if targets.len() != source.len() {
+        return Err(SqlError::new(213, 16, 1, "Column name or number of supplied values does not match table definition."));
+    }
+    let width = source.len();
+    for _ in 0..width { ctx.push_param(SqlValue::Null); }
+    let mut values = Vec::with_capacity(width);
+    let mut fields = Vec::with_capacity(width);
+    for (i, (col, src)) in targets.iter().zip(source).enumerate() {
+        fields.push(sqlite_ident(&col.name));
+        let expr = crate::expr::BoundExpr {
+            sql: format!("?{}", i + 1),
+            sql_type: src.sql_type.clone(),
+            nullable: src.nullable,
+        };
+        values.push(checked_assignment(expr, &col.sql_type, obj.schema_name().unwrap_or("dbo"),
+            obj.table_name(), &col.name, &mut ctx));
+    }
+    Ok(BoundOutputInto {
+        sql: format!("INSERT INTO {phys} ({}) VALUES ({})", fields.join(", "), values.join(", ")),
+        width,
+        diagnostics: ctx.params.split_off(width),
+    })
 }

@@ -131,3 +131,10 @@ NULLs, strings including trailing spaces, decimal limbs, column metadata,
 affected rows, rollback effects and a selected error. These checks cover
 the included workloads only. The larger sqlcmd corpus still uses display
 strings. Keep both reports when investigating regressions.
+
+The typed SqlClient workloads also check prepared parameter rebinding,
+signed MONEY and SMALLMONEY boundaries, first-write trigger rollback,
+OUTPUT INTO overflow and table state, nested ledger transfers, recursive
+BOM inventory, and JSON order allocation against XML receipts. The local
+crash fixture kills only its own temporary server and reopens its WAL.
+Runs without an external connection establish local regression coverage only.

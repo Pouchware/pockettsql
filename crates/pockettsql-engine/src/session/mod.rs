@@ -1531,6 +1531,22 @@ impl Session {
         self.insert_rows_into_physical(&meta.physical_name, &target_cols, rows)
     }
 
+    fn insert_output_rows(
+        &self,
+        target: &pockettsql_binder::binder::BoundOutputInto,
+        rows: &[Vec<SqlValue>],
+    ) -> Result<(), SqlError> {
+        let mut stmt = self.conn.prepare(&target.sql).map_err(|e| self.map_sqlite_err(e))?;
+        for row in rows {
+            if row.len() != target.width {
+                return Err(SqlError::internal("Unexpected OUTPUT row width."));
+            }
+            let values = row.iter().chain(&target.diagnostics).map(sql_value_to_sqlite_param);
+            stmt.execute(rusqlite::params_from_iter(values)).map_err(|e| self.map_sqlite_err(e))?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn insert_rows_into_physical(
         &self,
         phys: &str,

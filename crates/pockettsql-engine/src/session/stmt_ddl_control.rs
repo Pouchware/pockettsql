@@ -1209,8 +1209,8 @@ impl Session {
                 self.last_identity = Some(lid);
                 self.scope_identity = Some(lid);
             }
-            if let Some((into_phys, into_cols)) = &bound.output_into {
-                self.insert_rows_into_physical(into_phys, into_cols, &rows)?;
+            if let Some(target) = &bound.output_into {
+                self.insert_output_rows(target, &rows)?;
             } else {
                 outputs.push(ExecOutput::ResultSet(ResultSet {
                     columns: bound.output_columns.clone(),

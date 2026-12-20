@@ -1384,8 +1384,8 @@ impl Session {
             for (new_r, old_r) in inserted_rows.iter().zip(deleted_rows.iter()) {
                 out_rows.push(build_update_output_row(out, &meta.columns, old_r, new_r));
             }
-            if let Some((into_phys, into_cols)) = &bo.output_into {
-                self.insert_rows_into_physical(into_phys, into_cols, &out_rows)?;
+            if let Some(target) = &bo.output_into {
+                self.insert_output_rows(target, &out_rows)?;
             } else {
                 outputs.push(ExecOutput::ResultSet(ResultSet {
                     columns: bo.output_columns.clone(),

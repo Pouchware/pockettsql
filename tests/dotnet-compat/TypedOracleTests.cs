@@ -112,6 +112,23 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
         return events;
     }
 
+    private static async Task OutputAssignments(SqlConnection conn, List<string> events)
+    {
+        await Execute(conn, "CREATE TABLE #SourceValues(v INT)");
+        await Execute(conn, "CREATE TABLE #AuditValues(v TINYINT)");
+        const string insert = "INSERT INTO #SourceValues OUTPUT inserted.v INTO #AuditValues(v) VALUES";
+        var failure = await Assert.ThrowsAsync<SqlException>(() => Execute(conn, insert + "(42),(256)"));
+        events.Add($"output-overflow {failure.Number} {failure.Class} {failure.State}");
+        foreach (string name in new[] { "#SourceValues", "#AuditValues" })
+        {
+            await using var count = new SqlCommand($"SELECT COUNT(*) FROM {name}", conn);
+            Assert.Equal(0, await count.ExecuteScalarAsync());
+        }
+        await Execute(conn, insert + "(255)");
+        await using var value = new SqlCommand("SELECT v FROM #AuditValues", conn);
+        Assert.Equal((byte)255, await value.ExecuteScalarAsync());
+    }
+
     private static async Task TriggerAtomicity(SqlConnection conn)
     {
         await Execute(conn, "CREATE TABLE TriggerSource(id INT PRIMARY KEY, v INT)");
@@ -161,6 +178,7 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
             await conn.OpenAsync();
             var events = await Capture(conn);
             await TriggerAtomicity(conn);
+            await OutputAssignments(conn, events);
             await using var contender = new SqlConnection(settings.ConnectionString);
             await contender.OpenAsync();
             await ContendedWrite(conn,contender,events);

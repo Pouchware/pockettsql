@@ -1344,13 +1344,10 @@ impl Session {
             .map(|r| build_update_output_row(out, cols, &empty, r))
             .collect();
         if let Some((into_obj, into_cols)) = &out.into_table {
-            let (into_phys, into_meta_cols) = self.resolve_table_or_temp(into_obj)?;
-            let target_cols = if into_cols.is_empty() {
-                into_meta_cols.iter().map(|c| c.name.clone()).collect()
-            } else {
-                into_cols.clone()
-            };
-            self.insert_rows_into_physical(&into_phys, &target_cols, &out_rows)?;
+            let target = pockettsql_binder::binder::bind_output_into(
+                into_obj, into_cols, &out_columns, &self.conn, self,
+            )?;
+            self.insert_output_rows(&target, &out_rows)?;
         } else {
             outputs.push(ExecOutput::ResultSet(ResultSet {
                 columns: out_columns,
@@ -1358,20 +1355,6 @@ impl Session {
             }));
         }
         Ok(())
-    }
-
-    pub(super) fn resolve_table_or_temp(
-        &self,
-        obj: &ObjectName,
-    ) -> Result<(String, Vec<pockettsql_catalog::ColumnCatalogMeta>), SqlError> {
-        let tname = obj.table_name();
-        if is_temp_or_var_obj(obj)
-            && let Some(tm) = self.temp_tables.get(&tname.to_ascii_lowercase())
-        {
-            return Ok((tm.physical_name.clone(), tm.columns.clone()));
-        }
-        let tm = self.resolve_user_table(obj)?;
-        Ok((tm.physical_name, tm.columns))
     }
 
     pub(super) fn apply_result_sets_spec(

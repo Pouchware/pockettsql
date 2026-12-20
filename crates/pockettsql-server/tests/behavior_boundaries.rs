@@ -689,3 +689,23 @@ fn driver_key_metadata_uses_ordinals_owner_and_odbc_rules() {
         assert_eq!(fk[0][12], SqlValue::String("uc".into()));
     }
 }
+
+#[test]
+fn dropping_inline_constraints_preserves_other_rules_on_the_same_column() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE P1(id INT PRIMARY KEY);
+        CREATE TABLE P2(id INT PRIMARY KEY);
+        INSERT P2 VALUES(2),(-1);
+        CREATE TABLE ChildRules(x INT CONSTRAINT valid_x CHECK(x>0) CONSTRAINT first_fk REFERENCES P1(id),
+            FOREIGN KEY(x) REFERENCES P2(id));
+        ALTER TABLE ChildRules DROP CONSTRAINT first_fk;
+        INSERT ChildRules VALUES(2);").unwrap();
+    for value in [-1, 3] {
+        assert_eq!(s.execute_batch(&format!("INSERT ChildRules VALUES({value})")).unwrap_err().number, 547);
+    }
+    s.execute_batch("ALTER TABLE ChildRules DROP CONSTRAINT valid_x;
+        INSERT ChildRules VALUES(-1);
+        ALTER TABLE ChildRules DROP CONSTRAINT FK_ChildRules_P2_x;
+        INSERT ChildRules VALUES(3);").unwrap();
+}

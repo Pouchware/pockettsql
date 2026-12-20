@@ -46,8 +46,8 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt) -> Result<(), Sql
     for action in &stmt.actions {
         match action {
             AlterTableAction::AddColumn(col) => {
-                if col.is_unique || col.is_primary_key {
-                    return Err(SqlError::internal("Adding a key inline with a new column is unsupported."));
+                if col.is_unique || col.is_primary_key || col.references.is_some() || col.check_expr.is_some() {
+                    return Err(SqlError::internal("Adding a key or CHECK inline with a new column is unsupported."));
                 }
                 let (col_sql, resolved_ty, resolved_nullable) = build_column_sql_with_scope_named(
                     col,
@@ -352,27 +352,15 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt) -> Result<(), Sql
                     remove_null_guard(conn, &meta, cname, true)?;
                 }
 
-                // Collect local column names for any matching FK constraint so we can strip
-                // physical SQLite FOREIGN KEY (...) clauses even when unnamed in sqlite_master.
-                let mut fk_stmt = conn.prepare(
-                    "SELECT c.name
-                     FROM __sys_fks f
-                     JOIN __sys_fk_columns fc ON fc.constraint_object_id = f.object_id
-                     JOIN __sys_columns c ON c.object_id = f.parent_object_id AND c.column_id = fc.parent_column_id
-                     WHERE f.parent_object_id = ?1 AND f.name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS
-                     ORDER BY fc.constraint_column_id",
-                ).map_err(storage_error)?;
-                let fk_cols = fk_stmt.query_map(params![meta.object_id, cname], |r| r.get::<_, String>(0))
-                    .map_err(storage_error)?.collect::<Result<Vec<_>, _>>().map_err(storage_error)?;
-                let rebuilt = rebuild_sqlite_table_dropping_constraint(
-                    conn,
-                    &meta.physical_name,
-                    cname,
-                    &fk_cols,
-                )?;
-
-                if kind == "UQ" && !dropped_index && !rebuilt {
-                    return Err(SqlError::internal("Cannot safely remove an unnamed physical UNIQUE key."));
+                if !dropped_index {
+                    // Column lists cannot identify a legacy FK uniquely. Never
+                    // remove catalog rows without removing the exact clause.
+                    let prefix = format!("CONSTRAINT {} ", sqlite_ident(cname)).to_ascii_uppercase();
+                    if !rebuild_sqlite_table(conn, &meta.physical_name, None, |clause| {
+                        !clause.trim_start().to_ascii_uppercase().starts_with(&prefix)
+                    })? {
+                        return Err(SqlError::internal("Cannot safely identify the physical constraint."));
+                    }
                 }
                 if kind == "UQ" {
                     conn.execute(
@@ -492,15 +480,8 @@ fn execute_add_constraint(
             columns,
             references,
         } => {
-            let fk_name = name.clone().unwrap_or_else(|| {
-                format!(
-                    "FK_{}_{}_{}",
-                    table,
-                    references.table.table_name(),
-                    columns.first().map(|s| s.as_str()).unwrap_or("Id")
-                )
-            });
-            let clause = foreign_key_clause(conn, Some(&fk_name), columns, references)?;
+            let fk_name = foreign_key_name(table, name.as_deref(), columns, references);
+            let clause = foreign_key_clause(conn, &fk_name, columns, references)?;
             record_fk_metadata(
                 conn,
                 meta.object_id,
@@ -1042,52 +1023,6 @@ fn split_top_level_csv(body: &str) -> Vec<String> {
         .collect()
 }
 
-fn clause_matches_dropped_constraint(clause: &str, cname: &str, fk_cols: &[String]) -> bool {
-    let up = clause.trim_start().to_ascii_uppercase();
-    let cname_prefix = format!(
-        "CONSTRAINT \"{}\"",
-        cname.replace('"', "\"\"").to_ascii_uppercase()
-    );
-    if up.starts_with(&cname_prefix) {
-        return true;
-    }
-    if !fk_cols.is_empty() && up.starts_with("FOREIGN KEY") {
-        let after_fk = &clause.trim_start()["FOREIGN KEY".len()..];
-        let trimmed = after_fk.trim_start();
-        if let Some(rest) = trimmed.strip_prefix('(')
-            && let Some(end) = rest.find(')')
-        {
-            let cols: Vec<String> = rest[..end]
-                .split(',')
-                .map(|c| c.trim().trim_matches(['"', '[', ']']).to_string())
-                .filter(|c| !c.is_empty())
-                .collect();
-            if cols.len() == fk_cols.len()
-                && cols
-                    .iter()
-                    .zip(fk_cols.iter())
-                    .all(|(a, b)| a.eq_ignore_ascii_case(b))
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn rebuild_sqlite_table_dropping_constraint(
-    conn: &Connection,
-    phys: &str,
-    cname: &str,
-    fk_cols: &[String],
-) -> Result<bool, SqlError> {
-    let cname_own = cname.to_string();
-    let fk_cols_own = fk_cols.to_vec();
-    rebuild_sqlite_table(conn, phys, None, move |clause| {
-        !clause_matches_dropped_constraint(clause, &cname_own, &fk_cols_own)
-    })
-}
-
 fn rebuild_sqlite_table(
     conn: &Connection,
     phys: &str,
@@ -1116,6 +1051,10 @@ fn rebuild_sqlite_table(
         kept.push(clause);
     } else if kept.len() == clauses.len() || kept.is_empty() {
         return Ok(false);
+    }
+
+    if kept.len() + 1 < clauses.len() {
+        return Err(SqlError::internal("Ambiguous physical constraint name."));
     }
 
     // SQLite DROP TABLE can fire cascading deletes even with deferred FKs.

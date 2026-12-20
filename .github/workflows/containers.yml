@@ -69,6 +69,8 @@ jobs:
         with:
           context: .
           platforms: linux/amd64,linux/arm64
+          sbom: true
+          provenance: mode=min
           push: ${{ inputs.publish }}
           tags: ${{ steps.tags.outputs.images }}
           labels: org.opencontainers.image.revision=${{ github.sha }}

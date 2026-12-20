@@ -781,8 +781,8 @@ binding. A projection of one side's star over a join also cannot be
 substituted as an unqualified column. Restrict substitution to direct
 references and single-source stars. Confirm exact error state, names
 across schemas, case-sensitive identifier rules and deferred module
-binding on live servers. Duplicate names in derived output lists,
-recursive view expansion and multi-level correlated references need
+binding on live servers. See the ordinal binding checks below for duplicate output names.
+Recursive view expansion and multi-level correlated references need
 separate coverage.
 
 SqlClient ProjectionCampaign uses seeds 7817, 11213 and 31627. Each seed
@@ -800,3 +800,40 @@ ten warmed reads include network and decoding. Background load varied.
 Single-source projections without aggregates no longer invoke native join
 planning solely because they have a derived wrapper. Recheck release
 throughput, joined derived scans and prepared plans separately.
+
+### Ordered column lists and view validation
+
+A duplicate inner label used to redirect both output fields to the first
+SQLite column. For example a pair (1, 10) became (1, 1). Apply explicit
+names by ordinal before looking up any output by name. The binder uses
+a positional CTE for derived tables, views and APPLY. A declared CTE
+already has a positional list. Check the exposed namespace for duplicates,
+missing labels and width mismatches. Validate a view definition before
+changing the catalog. The driver checks that a rejected replacement
+leaves all nine prior rows available through the old names.
+
+The diagnostics follow Microsoft's [table expression errors](https://learn.microsoft.com/en-us/sql/relational-databases/errors-events/database-engine-events-and-errors-8000-to-8999?view=sql-server-ver17)
+and [view errors](https://learn.microsoft.com/en-us/sql/relational-databases/errors-events/database-engine-events-and-errors-4000-to-4999?view=sql-server-ver17).
+Live state and precedence comparisons remain pending. Verify short view
+lists, anonymous outputs under generated aliases, omitted VALUES column
+lists, duplicate view definitions at dependency refresh, and the case
+sensitivity of exposed names. APPLY still uses nullable wrapper metadata.
+Validate CROSS APPLY separately from OUTER APPLY against a reference.
+
+Local differential_oracle fixture runs at 8f864d9, default compatibility
+per profile. These counts repeat shared scenarios. Each profile also
+passed ten local compile and syntax error checks.
+
+| Profile | Level | Passed | Skipped | Failed |
+| --- | ---: | ---: | ---: | ---: |
+| 2016 | 130 | 678 | 29 | 0 |
+| 2017 | 140 | 678 | 29 | 0 |
+| 2019 | 150 | 679 | 28 | 0 |
+| 2022 | 160 | 701 | 6 | 0 |
+| 2025 | 170 | 706 | 1 | 0 |
+| Azure | 160 | 701 | 6 | 0 |
+
+The latest Go projection benchmark medians in ms were 0.813 direct,
+0.854 named, 0.823 wildcard and 0.835 nested. Same local methodology
+as above. The generated SqlClient checks compare each of 96 projection
+chains both with and without a one-to-one join. No live server was used.

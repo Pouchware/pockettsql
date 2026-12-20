@@ -344,3 +344,22 @@ i64 remain unsupported. Verify original database upgrades, explicit writes,
 failed inserts, rollback races, crashes, native rowid range and reseed
 semantics on empty tables, TOP, temporary objects and bulk paths. Recheck
 the cost of writer acquisition and catalog triggers under contention.
+
+### TOP and identity scope
+
+The complete serial workspace at 6d029c3 passed 249 tests. Subsequent
+changes move generated identity projection outside the limited INSERT
+source, preserve omitted defaults and mark SCOPE_IDENTITY as volatile.
+Batches get fresh identity scope while @@IDENTITY remains session state.
+A shared TOP check prevents negative limits from reaching SQLite as
+unbounded UPDATE or DELETE. Percentage cardinality uses ceiling without
+a fixed rounding offset. Local checks include tiny percentages, failed
+writes with unchanged rows, zero rows at exhausted capacity and a separate
+SqlClient batch after a rollback gap. At cea217f, 36 boundary tests and
+16 typed SqlClient tests passed locally, as did workspace strict Clippy.
+
+Live checks for identity_limits.sql, exact errors and row counts remain
+pending. Audit TOP with repeated volatile sources, empty sets, ordinary
+DEFAULT VALUES, MERGE, WITH TIES, SET ROWCOUNT and joined DML. Check plan
+reuse, trigger nesting and scope restoration on failures. Benchmark the
+custom identity projection under large VALUES batches.

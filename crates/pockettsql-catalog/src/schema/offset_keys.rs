@@ -28,18 +28,33 @@ pub(super) fn upgrade(conn: &Connection) -> Result<(), SqlError> {
                 .push(row.get(1).map_err(storage)?);
         }
     }
+    let mut rebuilt = false;
     for (table, columns) in tables {
-        upgrade_table(conn, &table, columns).map_err(|e| {
+        rebuilt |= upgrade_table(conn, &table, columns).map_err(|e| {
             SqlError::internal(format!(
                 "Cannot upgrade datetimeoffset keys on {table}: {}",
                 e.message
             ))
         })?;
     }
+    // Check after every table has its final collation, including cycles.
+    if rebuilt {
+        let mut check = conn
+            .prepare("PRAGMA main.foreign_key_check")
+            .map_err(storage)?;
+        let mut rows = check.query([]).map_err(storage)?;
+        if let Some(row) = rows.next().map_err(storage)? {
+            let child: String = row.get(0).map_err(storage)?;
+            let parent: String = row.get(2).map_err(storage)?;
+            return Err(SqlError::internal(format!(
+                "Foreign key violation after datetimeoffset upgrade from {child} to {parent}."
+            )));
+        }
+    }
     Ok(())
 }
 
-fn upgrade_table(conn: &Connection, table: &str, columns: Vec<String>) -> Result<(), SqlError> {
+fn upgrade_table(conn: &Connection, table: &str, columns: Vec<String>) -> Result<bool, SqlError> {
     let mut clauses = super::table_clauses(conn, table)?;
     let mut changed = false;
     for column in columns {
@@ -86,7 +101,7 @@ fn upgrade_table(conn: &Connection, table: &str, columns: Vec<String>) -> Result
         changed = true;
     }
     if changed {
-        super::rebuild_table(conn, table, &clauses, None)?;
+        super::rebuild::rebuild_for_upgrade(conn, table, &clauses)?;
     }
-    Ok(())
+    Ok(changed)
 }

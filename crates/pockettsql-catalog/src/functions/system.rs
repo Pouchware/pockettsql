@@ -841,7 +841,22 @@ pub(super) fn register_system_udfs(
     reg_det(conn, "tsql_assemblyproperty", 2, |_ctx| Ok(Value::Null),
     )?;
 
-    // 9. Exact integer division guard (omits DETERMINISTIC so SQLite doesn't hoist div-by-zero out of CASE/IIF)
+    // Check intermediate values before an outer expression can mask overflow.
+    let options = Arc::clone(&runtime);
+    reg_det(conn, "tsql_checked_int", 1, move |ctx| {
+        match ctx.get_raw(0) {
+            ValueRef::Integer(i) if i32::try_from(i).is_err() => {
+                let g = options.read();
+                if !g.arithabort && !g.ansi_warnings {
+                    return Ok(Value::Null);
+                }
+                Err(tsql_udf_err(8115, 16, 2, "Arithmetic overflow error converting expression to data type int."))
+            }
+            _ => ctx.get::<Value>(0),
+        }
+    })?;
+
+    // 9. Exact integer division guard
     let rt_idiv = Arc::clone(&runtime);
     reg_det(conn, "tsql_idiv", 2, move |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
@@ -856,7 +871,9 @@ pub(super) fn register_system_udfs(
             }
             return Err(rusqlite::Error::UserFunctionError("TSQL_ERR_8134:Divide by zero error encountered.".into()));
         }
-        Ok(Value::Integer(a / b))
+        a.checked_div(b).map(Value::Integer).ok_or_else(|| {
+            tsql_udf_err(8115, 16, 2, "Arithmetic overflow error converting expression to data type bigint.")
+        })
     })?;
 
 

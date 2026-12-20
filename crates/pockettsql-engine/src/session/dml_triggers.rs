@@ -1114,6 +1114,10 @@ impl Session {
         }
         if let Some((io_meta, io_trigs)) = self.resolve_instead_of_target(&upd.target, TriggerEvent::Update)? {
             pockettsql_binder::binder::validate_write_columns(upd.assignments.iter().map(|(name, _)| name))?;
+            for (name, _) in &upd.assignments {
+                io_meta.columns.iter().find(|c| c.name.eq_ignore_ascii_case(name))
+                    .ok_or_else(|| SqlError::invalid_column(name))?.validate_update()?;
+            }
             let projection = TransitionOutput::for_trigger(self, upd.output.as_ref(), &io_meta, TriggerEvent::Update)?;
             let mut images = build_target_select(&upd.target, upd.alias.as_deref(), &upd.from, &upd.where_clause, upd.top.as_ref(), &io_meta.columns, None);
             let changed = build_target_select(&upd.target, upd.alias.as_deref(), &upd.from, &upd.where_clause, upd.top.as_ref(), &io_meta.columns, Some(&upd.assignments));

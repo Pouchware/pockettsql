@@ -99,6 +99,34 @@ pub struct ColumnCatalogMeta {
     pub masking_function: Option<String>,
 }
 
+impl ColumnCatalogMeta {
+    fn writable(&self) -> Result<(), SqlError> {
+        if self.is_computed {
+            return Err(SqlError::new(271, 16, 1, format!("Cannot modify computed column '{}'.", self.name)));
+        }
+        Ok(())
+    }
+
+    pub fn validate_insert_value(&self, is_default: bool) -> Result<(), SqlError> {
+        self.writable()?;
+        if self.sql_type == SqlType::RowVersion && !is_default {
+            return Err(SqlError::new(273, 16, 1, "Cannot insert an explicit value into a timestamp column."));
+        }
+        Ok(())
+    }
+
+    pub fn validate_update(&self) -> Result<(), SqlError> {
+        self.writable()?;
+        if self.sql_type == SqlType::RowVersion {
+            return Err(SqlError::new(272, 16, 1, "Cannot update a timestamp column."));
+        }
+        if self.is_identity {
+            return Err(SqlError::new(8102, 16, 1, format!("Cannot update identity column '{}'.", self.name)));
+        }
+        Ok(())
+    }
+}
+
 pub fn physical_table_name(schema: &str, table: &str) -> String {
     let schema = schema.to_ascii_lowercase();
     let table = table.to_ascii_lowercase();

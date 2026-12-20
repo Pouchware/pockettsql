@@ -3,6 +3,30 @@ use super::Scenario;
 pub fn scenarios() -> Vec<Scenario> {
     vec![
         Scenario {
+            name: "coercion_isnull_literal_and_typed_null",
+            setup: "",
+            query: "SELECT ISNULL(NULL, 'abc'), ISNULL(CAST(NULL AS VARCHAR(3)), 'abcdef'), ISNULL(CAST(NULL AS INT), '002') + 1;",
+            expected_rows: vec![vec!["abc", "abc", "3"]],
+        },
+        Scenario {
+            name: "coercion_lazy_branches",
+            setup: "",
+            query: "SELECT CASE WHEN 1=1 THEN 1 ELSE 'bad' END, COALESCE(2, 'bad'), ISNULL(3, 'bad'), IIF(1=0, 'bad', 4), COALESCE('002', 1) + 1;",
+            expected_rows: vec![vec!["1", "2", "3", "4", "3"]],
+        },
+        Scenario {
+            name: "coercion_invalid_branches",
+            setup: "",
+            query: "BEGIN TRY SELECT CASE WHEN 1=1 THEN 'bad' ELSE 1 END; END TRY BEGIN CATCH SELECT ERROR_NUMBER(); END CATCH; BEGIN TRY SELECT COALESCE('bad', 1); END TRY BEGIN CATCH SELECT ERROR_NUMBER(); END CATCH; BEGIN TRY SELECT ISNULL(CAST(NULL AS INT), 'bad'); END TRY BEGIN CATCH SELECT ERROR_NUMBER(); END CATCH;",
+            expected_rows: vec![vec!["245"], vec!["245"], vec!["245"]],
+        },
+        Scenario {
+            name: "coercion_invalid_comparison",
+            setup: "",
+            query: "BEGIN TRY SELECT CASE WHEN '1.2' = 1 THEN 1 ELSE 0 END; END TRY BEGIN CATCH SELECT ERROR_NUMBER(); END CATCH;",
+            expected_rows: vec![vec!["245"]],
+        },
+        Scenario {
             name: "logic_null_3vl_arithmetic_and_comparisons",
             setup: "",
             query: "SELECT 1 + NULL AS A, CASE WHEN NULL = NULL THEN 1 ELSE 0 END AS EqNull, CASE WHEN NULL <> 1 THEN 1 ELSE 0 END AS NeqNull, CASE WHEN NOT (NULL = 1) THEN 1 ELSE 0 END AS NotNull, CASE WHEN NULL IS NULL THEN 1 ELSE 0 END AS IsN, CASE WHEN 1 IS NOT NULL THEN 1 ELSE 0 END AS IsNN;",

@@ -39,6 +39,30 @@ fn conversion_source(source: &SqlType, target: &SqlType) -> &'static str {
     }
 }
 
+// Convert only the selected value. Wrapping the complete expression preserves
+// CASE/COALESCE short-circuiting, including conversion failures in unused arms.
+fn conditional_result(
+    ctx: &mut BindContext<'_>,
+    sql: String,
+    types: &[SqlType],
+    nullable: bool,
+) -> BoundExpr {
+    let ty = types.iter().fold(SqlType::Null, |cur, next| {
+        if cur.is_string() && next.is_integer() {
+            next.clone()
+        } else {
+            widen_branch_type(cur, next)
+        }
+    });
+    let sql = if ty.is_integer() && types.iter().any(SqlType::is_string) {
+        let idx = ctx.push_param(SqlValue::String(ty.serialize_spec()));
+        format!("tsql_convert(?{idx}, {sql}, 0, 0, 'text')")
+    } else {
+        sql
+    };
+    BoundExpr { sql, sql_type: ty, nullable }
+}
+
 pub fn lower_expr(
     expr: &Expr,
     ctx: &mut BindContext<'_>,
@@ -546,11 +570,11 @@ pub fn lower_expr(
                         format!("(({}) {} ({}))", l.sql, eff_sym, r.sql)
                     } else if l.sql_type.is_string() && r.sql_type.is_numeric() {
                         let spec_idx = ctx.push_param(SqlValue::String(r.sql_type.serialize_spec()));
-                        let conv_l = format!("tsql_convert(?{spec_idx}, {}, 0, 0)", l.sql);
+                        let conv_l = format!("tsql_convert(?{spec_idx}, {}, 0, 0, 'text')", l.sql);
                         format!("(({conv_l}) {eff_sym} ({}))", r.sql)
                     } else if r.sql_type.is_string() && l.sql_type.is_numeric() {
                         let spec_idx = ctx.push_param(SqlValue::String(l.sql_type.serialize_spec()));
-                        let conv_r = format!("tsql_convert(?{spec_idx}, {}, 0, 0)", r.sql);
+                        let conv_r = format!("tsql_convert(?{spec_idx}, {}, 0, 0, 'text')", r.sql);
                         format!("(({}) {eff_sym} ({conv_r}))", l.sql)
                     } else if l.sql_type.is_string() || r.sql_type.is_string() {
                         let coll = infer_expr_collation(left, ctx)
@@ -947,7 +971,7 @@ pub fn lower_expr(
                 op_ty_opt = Some(bop.sql_type.clone());
                 parts.push(bop.sql);
             }
-            let mut res_ty = SqlType::Null;
+            let mut branch_types = Vec::with_capacity(when_clauses.len() + 1);
             for (w, t) in when_clauses {
                 let bw = if let Some(ref op_ty) = op_ty_opt {
                     lower_comparison_operand(w, op_ty, ctx, scope)?
@@ -955,20 +979,16 @@ pub fn lower_expr(
                     lower_expr(w, ctx, scope)?
                 };
                 let bt = lower_expr(t, ctx, scope)?;
-                res_ty = widen_branch_type(res_ty, &bt.sql_type);
+                branch_types.push(bt.sql_type);
                 parts.push(format!("WHEN {} THEN {}", bw.sql, bt.sql));
             }
             if let Some(el) = else_clause {
                 let bel = lower_expr(el, ctx, scope)?;
-                res_ty = widen_branch_type(res_ty, &bel.sql_type);
+                branch_types.push(bel.sql_type);
                 parts.push(format!("ELSE {}", bel.sql));
             }
             parts.push("END".into());
-            Ok(BoundExpr {
-                sql: parts.join(" "),
-                sql_type: res_ty,
-                nullable: true,
-            })
+            Ok(conditional_result(ctx, parts.join(" "), &branch_types, true))
         }
         Expr::Cast {
             expr,

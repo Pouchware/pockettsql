@@ -634,9 +634,17 @@ pub(super) fn lower_function_call(
             }
         }
         "ISNULL" => {
-            let first_ty = arg_types.first().cloned().unwrap_or(SqlType::Null);
+            let first_ty = match arg_types.first() {
+                Some(SqlType::Null) => arg_types.get(1).cloned().unwrap_or(SqlType::Null),
+                Some(ty) => ty.clone(),
+                None => SqlType::Null,
+            };
             let raw_coalesce = format!("COALESCE({})", arg_sqls.join(", "));
-            let sql = if matches!(
+            let sql = if first_ty.is_integer() && arg_types.get(1).is_some_and(|t| t != &first_ty) {
+                let spec_idx = ctx.push_param(SqlValue::String(first_ty.serialize_spec()));
+                let source = conversion_source(&arg_types[1], &first_ty);
+                format!("tsql_convert(?{spec_idx}, {raw_coalesce}, 0, 0{source})")
+            } else if matches!(
                 first_ty,
                 SqlType::Char(_)
                     | SqlType::VarChar(Some(_))
@@ -656,34 +664,15 @@ pub(super) fn lower_function_call(
                 nullable: arg_types.get(1).is_none(),
             }
         }
-        "COALESCE" => {
-            let mut ty = SqlType::Null;
-            for at in &arg_types {
-                ty = widen_branch_type(ty, at);
-            }
-            BoundExpr {
-                sql: format!("COALESCE({})", arg_sqls.join(", ")),
-                sql_type: ty,
-                nullable: true,
-            }
-        }
-        "IIF" if arg_sqls.len() >= 3 => {
-            let mut ty = SqlType::Null;
-            if let Some(t1) = arg_types.get(1) {
-                ty = widen_branch_type(ty, t1);
-            }
-            if let Some(t2) = arg_types.get(2) {
-                ty = widen_branch_type(ty, t2);
-            }
-            BoundExpr {
-                sql: format!(
-                    "(CASE WHEN ({}) THEN ({}) ELSE ({}) END)",
-                    arg_sqls[0], arg_sqls[1], arg_sqls[2]
-                ),
-                sql_type: ty,
-                nullable: true,
-            }
-        }
+        "COALESCE" => conditional_result(
+            ctx, format!("COALESCE({})", arg_sqls.join(", ")), &arg_types, true,
+        ),
+        "IIF" if arg_sqls.len() >= 3 => conditional_result(
+            ctx,
+            format!("(CASE WHEN ({}) THEN ({}) ELSE ({}) END)", arg_sqls[0], arg_sqls[1], arg_sqls[2]),
+            &arg_types[1..3],
+            true,
+        ),
         "CHOOSE" => BoundExpr {
             sql: format!("tsql_choose({})", arg_sqls.join(", ")),
             sql_type: arg_types.get(1).cloned().unwrap_or(SqlType::Null),

@@ -2606,3 +2606,28 @@ fn integer_rewrite_preserves_exact_values_and_outer_rollback() {
     let ExecOutput::ResultSet(rs) = &output[0] else { panic!("missing rows") };
     assert_eq!(rs.rows[2][0], SqlValue::Int(4));
 }
+
+#[test]
+fn alter_rewrites_comparison_keys_even_for_the_same_affinity() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut session = engine.open_session("master", "sa").unwrap();
+    session.execute_batch(
+        "CREATE TABLE dbo.rekey (id INT PRIMARY KEY, v INT, label INT);
+         INSERT INTO dbo.rekey VALUES (1,2,2),(2,10,10),(3,0,NULL),(4,NULL,NULL);
+         ALTER TABLE dbo.rekey ALTER COLUMN v BIT NULL;
+         ALTER TABLE dbo.rekey ALTER COLUMN label NVARCHAR(20) NULL;"
+    ).unwrap();
+    let output = session.execute_batch(
+        "SELECT COUNT(*) FROM dbo.rekey WHERE v=1 GROUP BY v;
+         SELECT label FROM dbo.rekey WHERE label IS NOT NULL ORDER BY label;"
+    ).unwrap();
+    let mut results = output.iter().filter_map(|item| match item {
+        ExecOutput::ResultSet(rs) => Some(rs),
+        _ => None,
+    });
+    let groups = results.next().expect("missing groups");
+    assert_eq!(groups.rows, [vec![SqlValue::Int(2)]]);
+    let labels = results.next().expect("missing labels");
+    assert!(results.next().is_none());
+    assert_eq!(labels.rows, [vec![SqlValue::String("10".into())], vec![SqlValue::String("2".into())]]);
+}

@@ -311,10 +311,11 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt) -> Result<(), Sql
                         return Err(SqlError::cannot_insert_null(&col.name, table));
                     }
                 }
-                if eff_ty.is_integer() && eff_ty != SqlType::Bit && !existing.sql_type.is_integer() {
+                if ColumnRewrite::required(&existing.sql_type, &eff_ty) {
                     ensure_column_independent(conn, meta.object_id, &existing.name)?;
-                    let edit = IntegerRewrite {
+                    let edit = ColumnRewrite {
                         name: &existing.name, source: &existing.sql_type, target: &eff_ty,
+                        collation: col.collation.as_deref().and_then(canonical_collation_name),
                         nullable: eff_nullable.unwrap_or(existing.nullable),
                     };
                     rebuild_sqlite_table(conn, &meta.physical_name, None, Some(edit), |_| true)?;
@@ -1140,14 +1141,43 @@ fn ensure_column_independent(conn: &Connection, object_id: i64, cname: &str) -> 
     Ok(())
 }
 
-struct IntegerRewrite<'a> {
+struct ColumnRewrite<'a> {
     name: &'a str,
     source: &'a SqlType,
+    collation: Option<&'static str>,
     target: &'a SqlType,
     nullable: bool,
 }
 
-impl IntegerRewrite<'_> {
+impl ColumnRewrite<'_> {
+    fn required(source: &SqlType, target: &SqlType) -> bool {
+        // BIT normalizes all nonzero integers even though its affinity is INTEGER.
+        (target.is_integer() && !source.is_integer())
+            || (source != target && *target == SqlType::Bit)
+            || (source.is_integer() && target.is_string())
+    }
+
+    fn convert(&self, raw: rusqlite::types::ValueRef<'_>) -> Result<SqlValue, SqlError> {
+        let value = crate::lower::sqlite_value_to_sql_value(raw, self.source)?;
+        if value.is_null() {
+            return Ok(value);
+        }
+        if self.target.is_numeric() {
+            return value.coerce_numeric(self.target);
+        }
+        let text = value.to_display_string();
+        let (width, fixed) = match self.target {
+            SqlType::Char(n) | SqlType::NChar(n) => (*n, true),
+            SqlType::VarChar(Some(n)) | SqlType::NVarChar(Some(n)) => (*n, false),
+            SqlType::VarChar(None) | SqlType::NVarChar(None) => return Ok(SqlValue::String(text)),
+            _ => return Err(SqlError::internal("Unsupported column rewrite.")),
+        };
+        let unicode = matches!(self.target, SqlType::NChar(_) | SqlType::NVarChar(_));
+        let assigned = SqlType::checked_text_width(&text, width, unicode, fixed)
+            .map_err(|_| SqlError::new(8152, 16, 30, "String or binary data would be truncated."))?;
+        Ok(SqlValue::String(assigned.into_owned()))
+    }
+
     fn copy_rows(&self, conn: &Connection, original: &str, staging: &str, columns: &[String], projection: &str) -> Result<(), SqlError> {
         let pos = columns.iter().position(|c| c.eq_ignore_ascii_case(self.name))
             .ok_or_else(|| SqlError::internal("Cannot convert a generated column."))?;
@@ -1159,7 +1189,7 @@ impl IntegerRewrite<'_> {
             for i in 0..columns.len() {
                 let raw = row.get_ref(i).map_err(storage_error)?;
                 if i == pos {
-                    let value = crate::lower::sqlite_value_to_sql_value(raw, self.source)?.coerce_numeric(self.target)?;
+                    let value = self.convert(raw)?;
                     write.raw_bind_parameter(i + 1, crate::lower::sql_value_to_sqlite_param(&value)).map_err(storage_error)?;
                 } else {
                     write.raw_bind_parameter(i + 1, rusqlite::types::ToSqlOutput::Borrowed(raw)).map_err(storage_error)?;
@@ -1175,7 +1205,7 @@ fn rebuild_sqlite_table(
     conn: &Connection,
     phys: &str,
     addition: Option<String>,
-    rewrite: Option<IntegerRewrite<'_>>,
+    rewrite: Option<ColumnRewrite<'_>>,
     keep_clause: impl Fn(&str) -> bool,
 ) -> Result<bool, SqlError> {
     let (db_prefix, bare_phys) = match phys.split_once('.') {
@@ -1205,7 +1235,7 @@ fn rebuild_sqlite_table(
             .ok_or_else(|| SqlError::internal("Missing physical column definition."))?;
         let mut words = clause.trim_start()[name.len()..].split_whitespace();
         let affinity = words.next();
-        if !matches!(affinity, Some("TEXT" | "REAL" | "BLOB")) {
+        if !matches!(affinity, Some("TEXT" | "REAL" | "BLOB" | "INTEGER" | "INT")) {
             return Err(SqlError::internal("Unsupported source column definition."));
         }
         if affinity == Some("TEXT") && words.clone().next() == Some("COLLATE") {
@@ -1215,7 +1245,12 @@ fn rebuild_sqlite_table(
         if !matches!(words.collect::<Vec<_>>().as_slice(), [] | ["NOT", "NULL"]) {
             return Err(SqlError::internal("Cannot safely rewrite a constrained column."));
         }
-        *clause = format!("{name} INT{}", if edit.nullable { "" } else { " NOT NULL" });
+        let declaration = if edit.target.is_string() && let Some(collation) = edit.collation {
+            format!("TEXT COLLATE {collation}")
+        } else {
+            sql_type_to_sqlite_affinity(edit.target).to_owned()
+        };
+        *clause = format!("{name} {declaration}{}", if edit.nullable { "" } else { " NOT NULL" });
     } else if let Some(clause) = addition {
         kept.push(clause);
     } else if kept.len() == clauses.len() || kept.is_empty() {

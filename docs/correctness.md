@@ -893,3 +893,25 @@ preallocated TDS writer each measured zero Rust heap allocations across
 binding. A scalar count would admit 51 emoji into NVARCHAR(100) even though
 they occupy 102 UTF-16 units. These checks do not measure SQLite internals
 or the complete network request.
+
+### Storage validation and ALTER COLUMN
+
+Decode SQLite TEXT strictly for result cells and numeric checks. Malformed
+UTF-8 is a conversion failure. Binary consumers still receive the bytes.
+Untagged integer variants outside INT retain BIGINT values. This inference
+does not recover the original type of all untagged variants.
+
+ALTER must check the original type before replacing the catalog entry.
+Converting text to an integer requires rewriting the stored keys, including
+rows with leading zeroes. Rebuild within the existing DDL savepoint,
+checking each value while copying and retaining row identifiers and identity
+watermarks. Dependent indexes and foreign keys block this rewrite.
+Constrained declarations, referenced tables and attached databases can
+still require an explicit unsupported-operation failure.
+
+At f843c9a the Go TDS benchmark on an M3 Pro measured median debug ALTER
+times of 15.15 ms for 1,000 rows and 35.95 ms for 10,000 rows over three
+runs of three iterations. Setup and MIN/MAX/COUNT validation were untimed.
+No release baseline yet. SqlClient captures failed conversion details,
+typed metadata, transaction rollback and rereads in a second session.
+Live versioned comparisons are pending, including error chains and states.

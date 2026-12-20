@@ -3,6 +3,18 @@ use super::Scenario;
 pub fn scenarios() -> Vec<Scenario> {
     vec![
         Scenario {
+            name: "numeric_comparison_precedence",
+            setup: "",
+            query: "SELECT NULLIF(1,'1'), NULLIF('01',1), NULLIF('02',1), NULLIF('a' COLLATE SQL_Latin1_General_CP1_CI_AS,'A'), NULLIF('a','a '), NULLIF('1','01'); SELECT CASE WHEN 1 IN ('1','2') THEN 1 ELSE 0 END, CASE WHEN '02' IN (1,2) THEN 1 ELSE 0 END, CASE WHEN 2 BETWEEN '1' AND '3' THEN 1 ELSE 0 END, CASE '01' WHEN 1 THEN 1 ELSE 0 END",
+            expected_rows: vec![vec!["NULL","NULL","02","NULL","NULL","1"],vec!["1","1","1","1"]],
+        },
+        Scenario {
+            name: "numeric_comparison_subquery",
+            setup: "CREATE TABLE MatchKey (id INT, k VARCHAR(10)); INSERT MatchKey VALUES(1,'01'),(2,'02'),(3,NULL);",
+            query: "SELECT m.id FROM MatchKey m WHERE m.id IN (SELECT n.k FROM MatchKey n WHERE n.id=m.id) ORDER BY m.id; SELECT CASE WHEN '02' IN (SELECT 2) THEN 1 ELSE 0 END, CASE WHEN 3 NOT IN (SELECT k FROM MatchKey) THEN 1 ELSE 0 END",
+            expected_rows: vec![vec!["1"],vec!["2"],vec!["1","0"]],
+        },
+        Scenario {
             name: "numeric_datalength_fixed_types",
             setup: "",
             query: "SELECT DATALENGTH(CAST(1 AS tinyint)),DATALENGTH(CAST(1 AS bigint)),DATALENGTH(CAST(1 AS decimal(6,2))), DATALENGTH(CAST('2020-01-01' AS date)),DATALENGTH(CAST(NULL AS bigint)), DATALENGTH(SUM(CAST(1 AS decimal(6,2))))",

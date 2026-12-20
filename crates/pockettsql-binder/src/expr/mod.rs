@@ -27,6 +27,34 @@ pub struct BoundExpr {
     pub nullable: bool,
 }
 
+// Simple CASE, IN and BETWEEN compare several values with one common type.
+// Put the collation on the left: SQLite ignores collations on IN-list items.
+fn comparison_keys(values: &mut [BoundExpr], collation: Option<String>) {
+    if let Some(ty) = values.iter().map(|v| &v.sql_type)
+        .filter(|t| t.is_numeric())
+        .max_by_key(|t| (matches!(t, SqlType::Float | SqlType::Real), t.is_decimal(), t.max_length_bytes(), **t != SqlType::Bit))
+        .cloned()
+    {
+        if ty.is_decimal() {
+            for v in values {
+                if v.sql_type.is_string() {
+                    v.sql = format!("tsql_convert('{}', {}, 0, 0, 'text')", ty.serialize_spec(), v.sql);
+                    v.sql_type = ty.clone();
+                }
+                v.sql = format!("CAST(({}) AS TEXT) COLLATE TSQL_DECIMAL", v.sql);
+            }
+            return;
+        }
+        for v in values.iter_mut().filter(|v| v.sql_type.is_string()) {
+            v.sql = format!("tsql_convert('{}', {}, 0, 0, 'text')", ty.serialize_spec(), v.sql);
+            v.sql_type = ty.clone();
+        }
+    } else if let Some(lhs) = values.first_mut() && lhs.sql_type.is_string() {
+        let coll = collation.as_deref().unwrap_or("SQL_Latin1_General_CP1_CI_AS");
+        lhs.sql = format!("({}) COLLATE {coll}", lhs.sql);
+    }
+}
+
 // SQLite stores exact decimals as text. Preserve the distinction at integer casts.
 fn conversion_source(source: &SqlType, target: &SqlType) -> &'static str {
     if matches!(target, SqlType::Binary(_) | SqlType::VarBinary(_)) {
@@ -779,22 +807,16 @@ pub fn lower_expr(
         } => {
             let lhs = lower_expr(expr, ctx, scope)?;
             let kw = if *negated { "NOT IN" } else { "IN" };
-            let mut items = Vec::with_capacity(list.len());
-            let coll = infer_expr_collation(expr, ctx)
-                .filter(|c| !c.eq_ignore_ascii_case("SQL_Latin1_General_CP1_CI_AS"))
-                .unwrap_or_else(|| "SQL_Latin1_General_CP1_CI_AS".to_string());
+            let mut keys = vec![lhs];
             for item in list {
-                let b = lower_comparison_operand(item, &lhs.sql_type, ctx, scope)?;
-                if lhs.sql_type.is_string() {
-                    items.push(format!("{} COLLATE {coll}", b.sql));
-                } else {
-                    items.push(b.sql);
-                }
+                keys.push(lower_comparison_operand(item, &keys[0].sql_type, ctx, scope)?);
             }
+            comparison_keys(&mut keys, infer_expr_collation(expr, ctx));
+            let items = keys[1..].iter().map(|v| v.sql.as_str()).collect::<Vec<_>>();
             Ok(BoundExpr {
-                sql: format!("(({}) {kw} ({}))", lhs.sql, items.join(", ")),
+                sql: format!("(({}) {kw} ({}))", keys[0].sql, items.join(", ")),
                 sql_type: SqlType::Bit,
-                nullable: lhs.nullable,
+                nullable: keys.iter().any(|v| v.nullable),
             })
         }
         Expr::InSubquery {
@@ -805,10 +827,26 @@ pub fn lower_expr(
             let lhs = lower_expr(expr, ctx, scope)?;
             let sub = lower_correlated_subquery(subquery, ctx, scope)?;
             let kw = if *negated { "NOT IN" } else { "IN" };
+            let [column] = sub.columns.as_slice() else {
+                return Err(SqlError::new(116, 16, 1, "Only one expression can be specified in the select list when the subquery is not introduced with EXISTS."));
+            };
+            let rhs = BoundExpr {
+                sql: "__item".into(),
+                sql_type: column.sql_type.clone(),
+                nullable: column.nullable,
+            };
+            let mut keys = [lhs, rhs];
+            comparison_keys(&mut keys, infer_expr_collation(expr, ctx));
+            let [lhs, rhs] = keys;
+            let query = if rhs.sql == "__item" {
+                sub.sql
+            } else {
+                format!("WITH __in_values(__item) AS ({}) SELECT {} FROM __in_values", sub.sql, rhs.sql)
+            };
             Ok(BoundExpr {
-                sql: format!("(({}) {kw} ({}))", lhs.sql, sub.sql),
+                sql: format!("(({}) {kw} ({query}))", lhs.sql),
                 sql_type: SqlType::Bit,
-                nullable: lhs.nullable,
+                nullable: lhs.nullable || rhs.nullable,
             })
         }
         Expr::Between {
@@ -820,30 +858,11 @@ pub fn lower_expr(
             let v = lower_expr(expr, ctx, scope)?;
             let lo = lower_comparison_operand(low, &v.sql_type, ctx, scope)?;
             let hi = lower_comparison_operand(high, &v.sql_type, ctx, scope)?;
+            let mut keys = [v, lo, hi];
+            comparison_keys(&mut keys, infer_expr_collation(expr, ctx));
+            let [v, lo, hi] = keys;
             let kw = if *negated { "NOT BETWEEN" } else { "BETWEEN" };
-            let sql = if v.sql_type.is_decimal() {
-                if *negated {
-                    format!(
-                        "(tsql_dec_cmp({}, {}) < 0 OR tsql_dec_cmp({}, {}) > 0)",
-                        v.sql, lo.sql, v.sql, hi.sql
-                    )
-                } else {
-                    format!(
-                        "(tsql_dec_cmp({}, {}) >= 0 AND tsql_dec_cmp({}, {}) <= 0)",
-                        v.sql, lo.sql, v.sql, hi.sql
-                    )
-                }
-            } else if v.sql_type.is_string() {
-                let coll = infer_expr_collation(expr, ctx)
-                    .filter(|c| !c.eq_ignore_ascii_case("SQL_Latin1_General_CP1_CI_AS"))
-                    .unwrap_or_else(|| "SQL_Latin1_General_CP1_CI_AS".to_string());
-                format!(
-                    "(({}) {kw} ({}) AND ({}) COLLATE {coll})",
-                    v.sql, lo.sql, hi.sql
-                )
-            } else {
-                format!("(({}) {kw} ({}) AND ({}))", v.sql, lo.sql, hi.sql)
-            };
+            let sql = format!("(({}) {kw} ({}) AND ({}))", v.sql, lo.sql, hi.sql);
             Ok(BoundExpr {
                 sql,
                 sql_type: SqlType::Bit,
@@ -979,22 +998,25 @@ pub fn lower_expr(
             else_clause,
         } => {
             let mut parts = vec!["CASE".to_string()];
-            let mut op_ty_opt: Option<SqlType> = None;
-            if let Some(op) = operand {
-                let bop = lower_expr(op, ctx, scope)?;
-                op_ty_opt = Some(bop.sql_type.clone());
-                parts.push(bop.sql);
-            }
             let mut branch_types = Vec::with_capacity(when_clauses.len() + 1);
-            for (w, t) in when_clauses {
-                let bw = if let Some(ref op_ty) = op_ty_opt {
-                    lower_comparison_operand(w, op_ty, ctx, scope)?
+            let mut keys = Vec::with_capacity(when_clauses.len() + 1);
+            if let Some(op) = operand {
+                keys.push(lower_expr(op, ctx, scope)?);
+                for (w, _) in when_clauses {
+                    keys.push(lower_comparison_operand(w, &keys[0].sql_type, ctx, scope)?);
+                }
+                comparison_keys(&mut keys, infer_expr_collation(op, ctx));
+                parts.push(keys[0].sql.clone());
+            }
+            for (idx, (w, t)) in when_clauses.iter().enumerate() {
+                let when = if operand.is_some() {
+                    keys[idx + 1].sql.clone()
                 } else {
-                    lower_expr(w, ctx, scope)?
+                    lower_expr(w, ctx, scope)?.sql
                 };
                 let bt = lower_expr(t, ctx, scope)?;
                 branch_types.push(bt.sql_type);
-                parts.push(format!("WHEN {} THEN {}", bw.sql, bt.sql));
+                parts.push(format!("WHEN {when} THEN {}", bt.sql));
             }
             if let Some(el) = else_clause {
                 let bel = lower_expr(el, ctx, scope)?;

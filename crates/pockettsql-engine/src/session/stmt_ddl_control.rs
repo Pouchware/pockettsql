@@ -1320,7 +1320,7 @@ impl Session {
                         || f.code == rusqlite::ErrorCode::DatabaseLocked)
                 {
                     let _ = self.conn.execute_batch("ROLLBACK;");
-                    retry_busy(|| self.conn.execute_batch("BEGIN IMMEDIATE;"))
+                    retry_busy(|| self.begin_storage(true))
                         .map_err(|e| self.map_sqlite_err(e))?;
                     self.tx_sqlite_active = true;
                     exec_res = retry_busy(|| exec_write(&self.conn));

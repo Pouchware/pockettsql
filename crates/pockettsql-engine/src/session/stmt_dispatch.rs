@@ -383,7 +383,9 @@ impl Session {
                 self.current_dml_verb = "INSERT";
                 self.current_dml_target_oid = target_oid;
                 let ck_guard = self.begin_constraint_guard(target_oid, false)?;
-                let mut res = self.exec_insert_with_triggers(ins, outputs);
+                let mut res = self.with_write_scope(ins.output.is_some(), outputs, |session, out| {
+                    session.exec_insert_with_triggers(ins, out)
+                });
                 res = self.finish_constraint_guard(target_meta_opt.as_ref(), ck_guard, res);
                 self.current_dml_verb = prev_verb;
                 self.current_dml_target_oid = prev_oid;
@@ -464,7 +466,9 @@ impl Session {
                 self.current_dml_verb = "DELETE";
                 self.current_dml_target_oid = target_oid;
                 let ck_guard = self.begin_constraint_guard(target_oid, true)?;
-                let mut res = self.exec_delete_with_triggers(del, outputs);
+                let mut res = self.with_write_scope(del.output.is_some(), outputs, |session, out| {
+                    session.exec_delete_with_triggers(del, out)
+                });
                 res = self.finish_constraint_guard(None, ck_guard, res);
                 self.current_dml_verb = prev_verb;
                 self.current_dml_target_oid = prev_oid;
@@ -1200,7 +1204,9 @@ impl Session {
         self.current_dml_verb = "UPDATE";
         self.current_dml_target_oid = target_oid;
         let ck_guard = self.begin_constraint_guard(target_oid, false)?;
-        let mut res = self.exec_update_with_triggers(upd, outputs);
+        let mut res = self.with_write_scope(upd.output.is_some(), outputs, |session, out| {
+            session.exec_update_with_triggers(upd, out)
+        });
         res = self.finish_constraint_guard(target_meta_opt.as_ref(), ck_guard, res);
         self.current_dml_verb = prev_verb;
         self.current_dml_target_oid = prev_oid;

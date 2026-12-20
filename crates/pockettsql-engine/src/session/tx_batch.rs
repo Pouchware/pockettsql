@@ -1262,6 +1262,39 @@ impl Session {
         Ok(())
     }
 
+    /// OUTPUT may use SQLite RETURNING or collect old and new rows for
+    /// triggers. Both routes must own the same statement boundary.
+    pub(super) fn with_write_scope(
+        &mut self,
+        has_output: bool,
+        outputs: &mut Vec<ExecOutput>,
+        execute: impl FnOnce(&mut Self, &mut Vec<ExecOutput>) -> Result<(), SqlError>,
+    ) -> Result<(), SqlError> {
+        if !has_output {
+            return execute(self, outputs);
+        }
+        if self.trancount > 0 && !self.tx_sqlite_active {
+            self.materialize_tx_to_sqlite()?;
+        }
+        self.conn.execute_batch("SAVEPOINT __pql_output").map_err(|e| self.map_sqlite_err(e))?;
+        let start = outputs.len();
+        let result = execute(self, outputs).and_then(|()| {
+            self.conn.execute_batch("RELEASE __pql_output").map_err(|e| self.map_sqlite_err(e))
+        });
+        if result.is_err() {
+            outputs.truncate(start);
+            if !self.conn.is_autocommit()
+                && let Err(e) = self.conn.execute_batch("ROLLBACK TO __pql_output; RELEASE __pql_output")
+            {
+                self.xact_uncommittable = self.trancount > 0;
+                return Err(self.map_sqlite_err(e));
+            }
+        } else if self.trancount > 0 {
+            self.tx_has_writes = true;
+        }
+        result
+    }
+
     pub(super) fn materialize_tx_to_sqlite(&mut self) -> Result<(), SqlError> {
         if self.tx_sqlite_active {
             return Ok(());

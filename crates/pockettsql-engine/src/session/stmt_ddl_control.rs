@@ -1163,9 +1163,7 @@ impl Session {
             .collect();
 
         if !bound.output_columns.is_empty() {
-            if !self.tx_staged_ops.is_empty() {
-                self.materialize_tx_to_sqlite()?;
-            }
+            self.acquire_write_logical_locks_and_check_snapshot(bound, &sqlite_params)?;
             let mut stmt = self
                 .conn
                 .prepare_cached(&bound.sql)

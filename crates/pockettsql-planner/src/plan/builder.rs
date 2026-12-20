@@ -96,12 +96,13 @@ pub(super) fn build_plan_internal(
             _ => false,
         });
 
-    // O(1) OLTP fast-path guard: simple single-table non-agg queries bypass planner cleanly!
+    // A derived wrapper alone adds no join or aggregate to optimize.
+    // Keep its projection boundary in the normal binder and let SQLite
+    // flatten eligible single-source scans after name resolution.
     if !cfg.force_for_showplan
         && sel.query_hints.join_hint.is_none()
         && !has_joins
         && !has_sublinks
-        && !has_derived
         && !has_agg
     {
         return None;

@@ -872,3 +872,24 @@ through three query shapes with ordered duplicate keys and exact
 DECIMAL(38,9) results. Reductions remove columns or nesting layers.
 The Tedious check combines JSON mutation, OUTER APPLY and OPENJSON.
 Live comparisons still require version-checked SQL Server endpoints.
+
+### FOR JSON schema checks and RPC validation
+
+Bind output names and paths before reading rows, including empty inputs and
+nested projections. The [Microsoft error catalog](https://learn.microsoft.com/en-us/sql/relational-databases/errors-events/database-engine-events-and-errors-13000-to-13999?view=sql-server-ver17)
+assigns 13605 to unnamed PATH expressions. The earlier fixture expected
+13600, which now has separate coverage for AUTO without a table. Live
+checks of error state, severity and precedence remain pending.
+
+At f0ae159 all 49 local SqlClient tests passed with both 6.1.1 and 6.1.8,
+along with six Tedious tests and the Go suite. Go debug document transport
+medians for 1,000 rows (three runs of ten reads during workspace testing)
+were 7.01 ms direct, 8.65 ms nested, 14.38 ms APPLY and 15.85 ms nested
+APPLY. These are local timings without a controlled release baseline.
+
+The three bounded RPC checks passed again. The warmed SELECT, INSERT and
+preallocated TDS writer each measured zero Rust heap allocations across
+1,000 calls. Preserve the shared assignment prefix helpers when optimizing
+binding. A scalar count would admit 51 emoji into NVARCHAR(100) even though
+they occupy 102 UTF-16 units. These checks do not measure SQLite internals
+or the complete network request.

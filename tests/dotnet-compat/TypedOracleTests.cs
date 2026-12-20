@@ -56,6 +56,9 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
             Workload("bom.sql"),
             Workload("fulfillment.sql"),
             Workload("key_metadata.sql"),
+            Workload("merge_snapshot.sql"),
+            "MERGE MergeTickets AS t USING (VALUES(1,2),(1,3)) AS s(k,v) ON t.BatchId=s.k WHEN MATCHED THEN UPDATE SET BatchId=s.v;",
+            "SELECT Ticket,BatchId,Label FROM MergeTickets ORDER BY Ticket",
             Workload("rowcount.sql"),
             Workload("identity_limits.sql"),
             "SELECT CAST(SCOPE_IDENTITY() AS INT) AS NewBatchIdentity, CAST(@@IDENTITY AS INT) AS ConnectionIdentity",
@@ -96,6 +99,11 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
                     Record(new { end = true });
                 } while (await reader.NextResultAsync());
                 Record(new { reader.RecordsAffected });
+            }
+            catch (SqlException e) when (e.Number == 8672 && sql.StartsWith("MERGE MergeTickets"))
+            {
+                foreach (SqlError error in e.Errors)
+                    Record(new { error.Number, error.Class, error.State, error.Message });
             }
             catch (SqlException e) when (e.Number == 8115 && sql.Contains("OverflowValue"))
             {
@@ -297,6 +305,11 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
         Assert.Contains(actual, e => e.Contains("[null,\"NULL\",\"x  \",\"00FF\"]"));
         Assert.Contains(actual, e => e.Contains("\"Number\":8115"));
         Assert.Contains(actual, e => e.StartsWith("{\"row\":[1,28800,4200,24600,"));
+        Assert.Contains("{\"row\":[2,30,2]}", actual);
+        Assert.Contains("{\"row\":[2,40,1]}", actual);
+        Assert.Contains("{\"row\":[16,1]}", actual);
+        Assert.Contains(actual, entry => entry.Contains("\"Number\":8672"));
+        Assert.Equal(2, actual.Count(entry => entry == "{\"row\":[10,1,\"ok\"]}"));
         Assert.Contains("{\"row\":[6,21]}", actual);
         Assert.Contains("{\"row\":[10,2,84]}", actual);
         Assert.Contains("{\"row\":[20,2,84]}", actual);

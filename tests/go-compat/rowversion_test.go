@@ -201,3 +201,80 @@ func BenchmarkStampUpdates(b *testing.B) {
 		})
 	}
 }
+
+func TestWatermarkBackupAndRename(t *testing.T) {
+	dir := t.TempDir()
+	db, stop := startServerWithStorage(t, "--data-dir", dir, "--backup-dir", dir)
+	defer stop()
+	ctx := context.Background()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	exec := func(q string) {
+		t.Helper()
+		if _, err := conn.ExecContext(ctx, q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	token := func(q string) []byte {
+		t.Helper()
+		var b []byte
+		if err := conn.QueryRowContext(ctx, q).Scan(&b); err != nil || len(b) != 8 {
+			t.Fatalf("%s: %x %v", q, b, err)
+		}
+		return b
+	}
+	exec("CREATE DATABASE StampOriginal")
+	exec("USE StampOriginal")
+	exec("CREATE TABLE Changes(k INT,rv ROWVERSION)")
+	first := token("INSERT Changes(k) OUTPUT inserted.rv VALUES(1)")
+	exec("USE master")
+	exec("BACKUP DATABASE StampOriginal TO DISK = 'stamp.bak'")
+	exec("USE StampOriginal")
+	second := token("UPDATE Changes SET k=2 OUTPUT inserted.rv")
+	exec("USE master")
+	exec("EXEC sp_renamedb 'StampOriginal','StampRenamed'")
+	exec("USE StampRenamed")
+	if !bytes.Equal(second, token("SELECT rv FROM Changes WHERE k=2")) {
+		t.Fatal("rename changed stored stamp")
+	}
+	third := token("UPDATE Changes SET k=3 OUTPUT inserted.rv")
+	exec("USE master")
+	exec("RESTORE DATABASE StampRenamed FROM DISK = 'stamp.bak' WITH REPLACE")
+	exec("USE StampRenamed")
+	if !bytes.Equal(first, token("SELECT rv FROM Changes WHERE k=1")) {
+		t.Fatal("restore changed stored stamp")
+	}
+	next := token("UPDATE Changes SET k=4 OUTPUT inserted.rv")
+	if bytes.Compare(first, second) >= 0 || bytes.Compare(second, third) >= 0 || bytes.Compare(third, next) >= 0 {
+		t.Fatalf("first %x second %x third %x next %x", first, second, third, next)
+	}
+}
+
+func TestWatermarkSeparateProcesses(t *testing.T) {
+	dir := t.TempDir()
+	a, stopA := startServerWithStorage(t, "--data-dir", dir)
+	defer stopA()
+	if _, err := a.Exec("CREATE TABLE StampShared(k INT,rv ROWVERSION); INSERT StampShared(k) VALUES(1)"); err != nil {
+		t.Fatal(err)
+	}
+	b, stopB := startServerWithStorage(t, "--data-dir", dir)
+	defer stopB()
+	var prev []byte
+	for i := 0; i < 12; i++ {
+		writer := a
+		if i%2 == 1 {
+			writer = b
+		}
+		var next []byte
+		if err := writer.QueryRow("UPDATE StampShared SET k=k+1 OUTPUT inserted.rv").Scan(&next); err != nil {
+			t.Fatal(err)
+		}
+		if len(next) != 8 || bytes.Compare(next, prev) <= 0 {
+			t.Fatalf("round %d previous %x next %x", i, prev, next)
+		}
+		prev = next
+	}
+}

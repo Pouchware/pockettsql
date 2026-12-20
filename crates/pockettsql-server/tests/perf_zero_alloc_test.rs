@@ -1256,3 +1256,41 @@ async fn bounded_rpc_values_borrow_caller_storage_after_warmup() {
     assert_eq!(sink.checksum, 1016 * 300);
     assert_eq!(allocations, 0, "bounded RPC allocated {bytes} Rust heap bytes");
 }
+
+#[tokio::test]
+async fn bounded_rpc_dml_does_not_copy_fitting_values() {
+    let _serial_guard = PERF_TEST_MUTEX.lock().await;
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    let unicode = "😀".repeat(50);
+    let ascii = "x".repeat(100);
+    let bytes = [0x41; 100];
+    let args = [
+        ("@n", FastRpcVal::Str(&unicode)),
+        ("@v", FastRpcVal::Str(&ascii)),
+        ("@b", FastRpcVal::Bin(&bytes)),
+    ];
+    let mut measure = |name: &str, limit: &str| {
+        s.execute_batch(&format!("CREATE TABLE {name}(n NVARCHAR({limit}), v VARCHAR({limit}), b VARBINARY({limit}))")).unwrap();
+        let sql = format!("INSERT {name} VALUES(@n,@v,@b)");
+        let mut write = || {
+            assert!(s.execute_compiled_dml_fast(&sql,
+                "@n NVARCHAR(100), @v VARCHAR(100), @b VARBINARY(100)", &args).unwrap().is_some());
+        };
+        for _ in 0..16 { write(); }
+        let guard = AllocMeasureGuard::start();
+        for _ in 0..1000 { write(); }
+        guard.finish()
+    };
+    let control = measure("FreeSize", "MAX");
+    let bounded = measure("WithSize", "100");
+    eprintln!("Rust allocations and bytes over 1000 inserts: MAX={control:?} bounded={bounded:?}");
+    assert_eq!(control, (0, 0));
+    assert_eq!(bounded, (0, 0));
+    let result = s.execute_batch("SELECT n,v,b FROM WithSize").unwrap();
+    let expected = vec![SqlValue::String(unicode), SqlValue::String(ascii), SqlValue::Binary(bytes.to_vec())];
+    assert!(result.iter().any(|event| matches!(event,
+        pockettsql_types::ExecOutput::ResultSet(r) if r.rows.len() == 1016
+            && r.rows.iter().all(|row| row == &expected)
+    )));
+}

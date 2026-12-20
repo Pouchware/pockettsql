@@ -1444,7 +1444,7 @@ fn checked_assignment(
             let col_idx = ctx.push_param(SqlValue::String(col_name.to_string()));
             let compat = ctx.vars.compat_level();
             return format!(
-                "tsql_check_bin_len({expr_sql}, {}, 1, tsql_db_name(), ?{stbl_idx}, ?{col_idx}, {compat})",
+                "tsql_check_bin_len({expr_sql}, {}, 1, ?{stbl_idx}, ?{col_idx}, {compat})",
                 *n
             );
         }
@@ -1453,7 +1453,7 @@ fn checked_assignment(
             let col_idx = ctx.push_param(SqlValue::String(col_name.to_string()));
             let compat = ctx.vars.compat_level();
             return format!(
-                "tsql_check_bin_len({expr_sql}, {}, 0, tsql_db_name(), ?{stbl_idx}, ?{col_idx}, {compat})",
+                "tsql_check_bin_len({expr_sql}, {}, 0, ?{stbl_idx}, ?{col_idx}, {compat})",
                 *n
             );
         }
@@ -1470,9 +1470,9 @@ fn checked_assignment(
     let stbl_idx = ctx.push_param(SqlValue::String(format!("{schema_name}.{table_name}")));
     let col_idx = ctx.push_param(SqlValue::String(col_name.to_string()));
     let compat = ctx.vars.compat_level();
-    let unicode = matches!(col_type, SqlType::NChar(_) | SqlType::NVarChar(_));
-    let fixed = fixed_char_len.is_some();
-    format!("tsql_check_str_len({expr_sql}, {limit}, tsql_db_name(), ?{stbl_idx}, ?{col_idx}, {compat}, {unicode}, {fixed})")
+    let unicode = i32::from(matches!(col_type, SqlType::NChar(_) | SqlType::NVarChar(_)));
+    let fixed = i32::from(fixed_char_len.is_some());
+    format!("tsql_check_str_len({expr_sql}, {limit}, ?{stbl_idx}, ?{col_idx}, {compat}, {unicode}, {fixed})")
 
 }
 

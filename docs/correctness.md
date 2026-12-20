@@ -388,3 +388,30 @@ pagination change. Verify live row limits, error state, empty inputs,
 assignment queries, trigger/RPC context, NULL offsets and execution costs
 of materializing large percentage inputs. Limited DEFAULT VALUES currently
 requires a free SQLite rowid alias on ordinary tables.
+
+### Physical write targets and MERGE
+
+Binding rejects TOP and OFFSET in one query scope (10741) while parsing
+retains the tree. The original core test now asserts this error, then
+checks its original result values using nested scopes. The sqlcmd script
+uses the same nested form. The unchanged parser test and both revised
+execution tests passed locally.
+
+Use a physical row identifier not hidden by a declared column. Distinct
+eligible keys form the input to limited writes, including joined targets
+and derived writes. TOP PERCENT counts a materialized set of those keys.
+Fail when all SQLite aliases are hidden and physical addressing is required.
+Check legacy triggers and search indexes created before alias selection,
+column renames, internal projection name collisions, planner fallback and
+volatile joins against live instances. Verify joined multiplicities and
+row security independently. Benchmark lock probes and large target sets.
+
+MERGE now resolves matches and selects actions before applying mutations.
+Repeated actions on an existing target produce 8672. Source reads and
+changes share a statement savepoint. Assignments use the same checked
+conversion as ordinary writes and inserts consult the custom counter.
+The pending actions retain old values in memory. Evaluate spill behavior,
+concurrent schedules, trigger firing, permissions, row security, computed
+defaults, output metadata, action expression subqueries and error details.
+The 44 local boundary tests, strict Clippy and 16 local SqlClient tests
+passed including merge_snapshot.sql. Live 2022 and 2025 runs still pending.

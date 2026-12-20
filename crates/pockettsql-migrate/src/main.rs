@@ -118,7 +118,7 @@ enum Command {
         #[arg(long, default_value_t = false)]
         dry_run: bool,
 
-        /// Verify target row counts match decoded .BCP row counts.
+        /// Compare every decoded .BCP row with the target. Requires table-sized memory.
         #[arg(long, default_value_t = false)]
         verify: bool,
 

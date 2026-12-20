@@ -24,38 +24,40 @@ pub fn execute_merge(
         .clone()
         .unwrap_or_else(|| m.target.table_name().to_string());
 
-    // Materialize source rows
-    let (src_alias, src_cols, src_rows) = materialize_merge_source(sess, &m.source)?;
-
     sess.conn()
         .execute_batch("SAVEPOINT __pockettsql_merge")
         .map_err(|e| sess.map_err(e))?;
 
-    let res = execute_merge_inner(
-        sess,
-        m,
-        &tgt_meta,
-        &tgt_alias,
-        &src_alias,
-        &src_cols,
-        &src_rows,
-        outputs,
-    );
-
-    match res {
-        Ok(()) => {
-            sess.conn()
-                .execute_batch("RELEASE SAVEPOINT __pockettsql_merge")
+    let start = outputs.len();
+    let result = (|| {
+        let (src_alias, src_cols, src_rows) = materialize_merge_source(sess, &m.source)?;
+        execute_merge_inner(sess, m, &tgt_meta, &tgt_alias, &src_alias, &src_cols, &src_rows, outputs)?;
+        sess.conn().execute_batch("RELEASE SAVEPOINT __pockettsql_merge")
+            .map_err(|e| sess.map_err(e))
+    })();
+    if result.is_err() {
+        outputs.truncate(start);
+        if !sess.conn().is_autocommit() {
+            sess.conn().execute_batch("ROLLBACK TO SAVEPOINT __pockettsql_merge; RELEASE SAVEPOINT __pockettsql_merge")
                 .map_err(|e| sess.map_err(e))?;
-            Ok(())
-        }
-        Err(e) => {
-            let _ = sess
-                .conn()
-                .execute_batch("ROLLBACK TO SAVEPOINT __pockettsql_merge; RELEASE SAVEPOINT __pockettsql_merge");
-            Err(e)
         }
     }
+    result
+}
+
+enum PendingMerge<'a> {
+    Existing {
+        rowid: i64,
+        old: Vec<SqlValue>,
+        action: &'a MergeMatchedAction,
+        source: &'a [SqlValue],
+    },
+    Insert {
+        columns: &'a [String],
+        values: &'a [Expr],
+        source: &'a [SqlValue],
+    },
+
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -72,7 +74,11 @@ fn execute_merge_inner(
     let key = tgt_meta.storage_rowid()?;
     let mut matched_rowids: HashSet<i64> = HashSet::new();
     let mut out_rows: Vec<Vec<SqlValue>> = Vec::new();
-    let mut total_affected: u64 = 0;
+    // Freeze the join and action predicates before applying any mutation.
+    // A source row cannot match a row inserted or changed by an earlier action.
+    let mut modified = HashSet::new();
+    let empty_src = vec![SqlValue::Null; src_cols.len()];
+    let mut pending = Vec::new();
 
     let mut out_cols_spec: Option<Vec<(String, SqlType)>> = None;
     if let Some(out) = &m.output {
@@ -142,58 +148,11 @@ fn execute_merge_inner(
                         {
                             continue;
                         }
-                        match action {
-                            MergeMatchedAction::Update(sets) => {
-                                let new_vals = apply_merge_update(
-                                    sess,
-                                    tgt_meta,
-                                    tgt_alias,
-                                    rowid,
-                                    &old_vals,
-                                    src_alias,
-                                    src_cols,
-                                    srow,
-                                    sets,
-                                )?;
-                                total_affected += 1;
-                                if let Some(out) = &m.output {
-                                    out_rows.push(build_merge_output_row(
-                                        out,
-                                        "UPDATE",
-                                        tgt_meta,
-                                        Some(&old_vals),
-                                        Some(&new_vals),
-                                        src_alias,
-                                        src_cols,
-                                        srow,
-                                    )?);
-                                }
-                            }
-                            MergeMatchedAction::Delete => {
-                                sess.conn()
-                                    .execute(
-                                        &format!(
-                                            "DELETE FROM {} WHERE {key} = ?1",
-                                            sqlite_ident(&tgt_meta.physical_name)
-                                        ),
-                                        rusqlite::params![rowid],
-                                    )
-                                    .map_err(|e| sess.map_err(e))?;
-                                total_affected += 1;
-                                if let Some(out) = &m.output {
-                                    out_rows.push(build_merge_output_row(
-                                        out,
-                                        "DELETE",
-                                        tgt_meta,
-                                        Some(&old_vals),
-                                        None,
-                                        src_alias,
-                                        src_cols,
-                                        srow,
-                                    )?);
-                                }
-                            }
+                        if !modified.insert(rowid) {
+                            return Err(SqlError::new(8672, 16, 1,
+                                "The MERGE statement attempted to UPDATE or DELETE the same row more than once."));
                         }
+                        pending.push(PendingMerge::Existing { rowid, old: old_vals, action, source: srow });
                         break;
                     }
                 }
@@ -220,29 +179,7 @@ fn execute_merge_inner(
                     {
                         continue;
                     }
-                    let (ins_rowid, new_vals) = apply_merge_insert(
-                        sess,
-                        tgt_meta,
-                        src_alias,
-                        src_cols,
-                        srow,
-                        columns,
-                        values,
-                    )?;
-                    matched_rowids.insert(ins_rowid);
-                    total_affected += 1;
-                    if let Some(out) = &m.output {
-                        out_rows.push(build_merge_output_row(
-                            out,
-                            "INSERT",
-                            tgt_meta,
-                            None,
-                            Some(&new_vals),
-                            src_alias,
-                            src_cols,
-                            srow,
-                        )?);
-                    }
+                    pending.push(PendingMerge::Insert { columns, values, source: srow });
                     break;
                 }
             }
@@ -281,72 +218,50 @@ fn execute_merge_inner(
                             &old_vals,
                             src_alias,
                             src_cols,
-                            &vec![SqlValue::Null; src_cols.len()],
+                            &empty_src,
                         )?
                     {
                         continue;
                     }
-                    match action {
-                        MergeMatchedAction::Update(sets) => {
-                            let empty_src = vec![SqlValue::Null; src_cols.len()];
-                            let new_vals = apply_merge_update(
-                                sess,
-                                tgt_meta,
-                                tgt_alias,
-                                rowid,
-                                &old_vals,
-                                src_alias,
-                                src_cols,
-                                &empty_src,
-                                sets,
-                            )?;
-                            total_affected += 1;
-                            if let Some(out) = &m.output {
-                                out_rows.push(build_merge_output_row(
-                                    out,
-                                    "UPDATE",
-                                    tgt_meta,
-                                    Some(&old_vals),
-                                    Some(&new_vals),
-                                    src_alias,
-                                    src_cols,
-                                    &empty_src,
-                                )?);
-                            }
-                        }
-                        MergeMatchedAction::Delete => {
-                            sess.conn()
-                                .execute(
-                                    &format!(
-                                        "DELETE FROM {} WHERE {key} = ?1",
-                                        sqlite_ident(&tgt_meta.physical_name)
-                                    ),
-                                    rusqlite::params![rowid],
-                                )
-                                .map_err(|e| sess.map_err(e))?;
-                            total_affected += 1;
-                            if let Some(out) = &m.output {
-                                let empty_src = vec![SqlValue::Null; src_cols.len()];
-                                out_rows.push(build_merge_output_row(
-                                    out,
-                                    "DELETE",
-                                    tgt_meta,
-                                    Some(&old_vals),
-                                    None,
-                                    src_alias,
-                                    src_cols,
-                                    &empty_src,
-                                )?);
-                            }
-                        }
-                    }
+                    pending.push(PendingMerge::Existing { rowid, old: old_vals, action, source: &empty_src });
                     break;
                 }
             }
         }
     }
 
-    sess.set_rowcount(total_affected as i32);
+    let affected = i32::try_from(pending.len()).map_err(|_| SqlError::arithmetic_overflow("MERGE row count exceeds INT."))?;
+    let pending_count = pending.len() as u64;
+    for change in pending {
+        let (verb, old, new, source) = match change {
+            PendingMerge::Existing { rowid, old, action, source } => match action {
+                MergeMatchedAction::Update(sets) => {
+                    let new = apply_merge_update(sess, tgt_meta, tgt_alias, rowid, &old,
+                        src_alias, src_cols, source, sets)?;
+                    ("UPDATE", Some(old), Some(new), source)
+                }
+                MergeMatchedAction::Delete => {
+                    let changed = sess.conn().execute(
+                        &format!("DELETE FROM {} WHERE {key} = ?1", sqlite_ident(&tgt_meta.physical_name)),
+                        [rowid],
+                    ).map_err(|e| sess.map_err(e))?;
+                    if changed != 1 {
+                        return Err(SqlError::internal("MERGE delete target changed during execution."));
+                    }
+                    ("DELETE", Some(old), None, source)
+                }
+            },
+            PendingMerge::Insert { columns, values, source } => {
+                let (_, new) = apply_merge_insert(sess, tgt_meta, src_alias, src_cols, source, columns, values)?;
+                ("INSERT", None, Some(new), source)
+            }
+        };
+        if let Some(out) = &m.output {
+            out_rows.push(build_merge_output_row(out, verb, tgt_meta, old.as_deref(), new.as_deref(),
+                src_alias, src_cols, source)?);
+        }
+    }
+    sess.set_rowcount(affected);
     if let Some(cols_spec) = out_cols_spec {
         if let Some(out) = &m.output
             && let Some((into_obj, into_cols)) = &out.into_table
@@ -364,7 +279,7 @@ fn execute_merge_inner(
         }
     }
     outputs.push(ExecOutput::RowCount {
-        count: total_affected,
+        count: pending_count,
         is_select: false,
     });
 
@@ -632,11 +547,8 @@ fn apply_merge_update(
         sqlite_ident(&tgt_meta.physical_name)
     );
     let read = query_target_rows(sess, &read_sql, &[SqlValue::BigInt(rowid)], tgt_meta)?;
-    Ok(read
-        .into_iter()
-        .next()
-        .map(|(_, v)| v)
-        .unwrap_or_else(|| old_vals.to_vec()))
+    read.into_iter().next().map(|(_, v)| v)
+        .ok_or_else(|| SqlError::internal("MERGE update target disappeared."))
 }
 
 fn apply_merge_insert(
@@ -737,10 +649,7 @@ fn apply_merge_insert(
         sqlite_ident(&tgt_meta.physical_name)
     );
     let read = query_target_rows(sess, &read_sql, &[SqlValue::BigInt(rowid)], tgt_meta)?;
-    Ok((
-        rowid,
-        read.into_iter().next().map(|(_, v)| v).unwrap_or_default(),
-    ))
+    read.into_iter().next().ok_or_else(|| SqlError::internal("MERGE insert target disappeared."))
 }
 
 fn describe_merge_output(

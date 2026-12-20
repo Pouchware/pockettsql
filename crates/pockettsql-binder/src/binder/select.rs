@@ -1051,6 +1051,9 @@ fn lower_single_query_spec(
     expr_scope.extend(ctx.outer_scope.iter().cloned());
 
     let mut proj_sqls = Vec::new();
+    // Window ORDER BY treats an integer as a constant and cannot see
+    // projection aliases. Retain bound expressions for TOP rank keys.
+    let mut rank_keys = q.top.as_ref().filter(|t| t.with_ties || t.percent).map(|_| Vec::new());
     let mut out_cols = Vec::new();
     let mut out_raw_json = Vec::new();
     let mut anon_counter = 0usize;
@@ -1072,6 +1075,9 @@ fn lower_single_query_spec(
                         &col.physical_name,
                         ctx,
                     );
+                    if let Some(keys) = &mut rank_keys {
+                        keys.push(ref_sql.clone());
+                    }
                     proj_sqls.push(format!("{ref_sql} AS {}", sqlite_ident(&col.display_name)));
                     let cm = find_col_crypto(col.qualifier.as_deref(), &col.physical_name);
                     out_raw_json.push(ctx.lookup_raw_json_col(col.qualifier.as_deref(), &col.display_name));
@@ -1106,6 +1112,9 @@ fn lower_single_query_spec(
                         &col.physical_name,
                         ctx,
                     );
+                    if let Some(keys) = &mut rank_keys {
+                        keys.push(ref_sql.clone());
+                    }
                     proj_sqls.push(format!("{ref_sql} AS {}", sqlite_ident(&col.display_name)));
                     let cm = find_col_crypto(col.qualifier.as_deref(), &col.physical_name);
                     out_raw_json.push(ctx.lookup_raw_json_col(col.qualifier.as_deref(), &col.display_name));
@@ -1165,6 +1174,9 @@ fn lower_single_query_spec(
                         }
                     }
                 };
+                if let Some(keys) = &mut rank_keys {
+                    keys.push(be.sql.clone());
+                }
                 if col_name.is_empty() {
                     let sql_alias = format!("column_{}", out_cols.len() + 1);
                     proj_sqls.push(format!("{} AS {}", be.sql, sqlite_ident(&sql_alias)));
@@ -1214,13 +1226,30 @@ fn lower_single_query_spec(
                 lsql
             }
         };
-        if top.with_ties && !outer_order_by.is_empty() {
-            let mut obs = Vec::new();
+        let mut obs = Vec::new();
+        if let Some(keys) = rank_keys {
             for o in outer_order_by {
-                let bo = lower_expr(&o.expr, ctx, &expr_scope)?;
+                let idx = match &o.expr {
+                    Expr::Int(n) => Some(n.parse::<usize>().ok()
+                        .and_then(|n| n.checked_sub(1)).filter(|&i| i < keys.len())
+                        .ok_or_else(|| SqlError::new(108, 16, 1, "ORDER BY position is outside the select list."))?),
+                    Expr::Ident(name) => out_cols.iter().position(|c| c.name.eq_ignore_ascii_case(name)),
+                    _ => None,
+                };
+                let bo = if let Some(i) = idx {
+                    crate::expr::BoundExpr {
+                        sql: keys[i].clone(),
+                        sql_type: out_cols[i].sql_type.clone(),
+                        nullable: out_cols[i].nullable,
+                    }
+                } else {
+                    lower_expr(&o.expr, ctx, &expr_scope)?
+                };
                 let dir = if o.asc { "ASC" } else { "DESC" };
                 obs.push(format!("{} {dir}", bo.into_order_sql()));
             }
+        }
+        if top.with_ties && !outer_order_by.is_empty() {
             proj_sqls.push(format!(
                 "RANK() OVER (ORDER BY {}) AS \"__pockettsql_top_rnk\"",
                 obs.join(", ")
@@ -1232,12 +1261,6 @@ fn lower_single_query_spec(
             let order_clause = if outer_order_by.is_empty() {
                 String::from("ORDER BY (SELECT 1)")
             } else {
-                let mut obs = Vec::new();
-                for o in outer_order_by {
-                    let bo = lower_expr(&o.expr, ctx, &expr_scope)?;
-                    let dir = if o.asc { "ASC" } else { "DESC" };
-                    obs.push(format!("{} {dir}", bo.into_order_sql()));
-                }
                 format!("ORDER BY {}", obs.join(", "))
             };
             proj_sqls.push(format!(

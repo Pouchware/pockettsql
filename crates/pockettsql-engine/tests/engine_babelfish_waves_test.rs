@@ -2769,3 +2769,40 @@ fn guid_order_is_shared_by_windows_comparisons_and_aggregates() {
         assert_eq!(rs.rows, [vec![SqlValue::Int(1)]]);
     }
 }
+
+#[test]
+fn rank_keys_and_quantified_comparisons_respect_types_and_unknown() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut session = engine.open_session("master", "sa").unwrap();
+    session.execute_batch(
+        "CREATE TABLE dbo.quantities(id INT PRIMARY KEY, n INT, g UNIQUEIDENTIFIER);
+         INSERT dbo.quantities VALUES (1,10,'FFFFFFFF-0000-0000-0000-000000000000'),
+           (2,20,'00000000-0000-0000-0000-000000000001'), (3,NULL,NULL);"
+    ).unwrap();
+    for sql in [
+        "SELECT TOP 1 WITH TIES id,g FROM dbo.quantities WHERE n IS NOT NULL ORDER BY 2",
+        "SELECT TOP 50 PERCENT id,g AS k FROM dbo.quantities WHERE n IS NOT NULL ORDER BY k",
+        "SELECT id FROM dbo.quantities WHERE g < ALL (SELECT g FROM dbo.quantities WHERE id=2)",
+        "SELECT a.id FROM dbo.quantities a WHERE a.g < ANY (SELECT b.g FROM dbo.quantities b WHERE b.id>a.id)",
+    ] {
+        let output = session.execute_batch(sql).unwrap();
+        let ExecOutput::ResultSet(rs) = &output[0] else { panic!("missing rows") };
+        assert_eq!(rs.rows.len(),1,"{sql}");
+        assert_eq!(rs.rows[0][0],SqlValue::Int(1),"{sql}");
+    }
+    for (pred, expected) in [
+        ("5 < ALL (SELECT n FROM dbo.quantities)", -1),
+        ("5 < ANY (SELECT n FROM dbo.quantities)", 1),
+        ("30 < ALL (SELECT n FROM dbo.quantities)", 0),
+        ("30 < ANY (SELECT n FROM dbo.quantities)", -1),
+        ("5 < ANY (SELECT n FROM dbo.quantities WHERE id=0)", 0),
+        ("5 < ALL (SELECT n FROM dbo.quantities WHERE id=0)", 1),
+        ("10 = ANY (SELECT 10)", 1),
+    ] {
+        let sql = format!("SELECT CASE WHEN {pred} THEN 1 WHEN NOT ({pred}) THEN 0 ELSE -1 END");
+        let output = session.execute_batch(&sql).unwrap();
+        let ExecOutput::ResultSet(rs) = &output[0] else { panic!("missing rows") };
+        assert_eq!(rs.rows[0][0], SqlValue::Int(expected), "{pred}");
+    }
+    assert_eq!(session.execute_batch("SELECT 1 WHERE 1=ANY (SELECT id,n FROM dbo.quantities)").unwrap_err().number,116);
+}

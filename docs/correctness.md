@@ -1050,8 +1050,14 @@ and resolve conflicts with the original engine before retrying. Never
 discard a row automatically. The legacy fixture checks reopening twice,
 identity high water, duplicate rejection and rollback of rows and DDL.
 
-**Pending.** Referenced tables requiring rebuild fail explicitly to avoid
-cascades. Encrypted columns and qualified physical names are excluded.
-Verify filtered and nullable keys, computed columns, FK migrations, explicit
+During catalog initialization only, each physical copy suspends SQLite
+foreign key actions on the initializing connection, restores its prior
+setting on success and failure, then validates all main database foreign
+keys after the last copy. Even a pre-existing orphan blocks migration.
+Local tests cover cascade preservation and enforcement after rollback.
+Ordinary ALTER retains the referenced-table guard.
+
+**Pending.** Encrypted columns and qualified physical names are excluded.
+Verify filtered and nullable keys, computed columns, cyclic and composite FK migrations, explicit
 index collations, SELECT * and SELECT INTO independently. Measure startup
 cost on large legacy files and validate against live SQL Server.

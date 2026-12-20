@@ -65,6 +65,39 @@ pub fn rebuild_table(
     kept: &[String],
     rewrite: Option<&dyn TableCopy>,
 ) -> Result<(), SqlError> {
+    rebuild_inner(conn, phys, kept, rewrite, false)
+}
+
+// Only catalog initialization owns an isolated connection and checks all
+// foreign keys before publishing the schema. ALTER must keep its guard.
+pub(super) fn rebuild_for_upgrade(
+    conn: &Connection,
+    phys: &str,
+    kept: &[String],
+) -> Result<(), SqlError> {
+    use rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_FKEY as FKEY;
+    let enabled = conn.db_config(FKEY).map_err(storage_error)?;
+    if enabled && conn.set_db_config(FKEY, false).map_err(storage_error)? {
+        return Err(SqlError::internal(
+            "Cannot suspend cascades during catalog upgrade.",
+        ));
+    }
+    let result = rebuild_inner(conn, phys, kept, None, true);
+    if enabled && !conn.set_db_config(FKEY, true).map_err(storage_error)? {
+        return Err(SqlError::internal(
+            "Cannot restore foreign key enforcement.",
+        ));
+    }
+    result
+}
+
+fn rebuild_inner(
+    conn: &Connection,
+    phys: &str,
+    kept: &[String],
+    rewrite: Option<&dyn TableCopy>,
+    upgrade: bool,
+) -> Result<(), SqlError> {
     if conn.is_autocommit() {
         return Err(SqlError::internal(
             "Table rebuild requires a schema transaction.",
@@ -74,7 +107,7 @@ pub fn rebuild_table(
     let db_master = format!("{}.sqlite_master", sqlite_ident(db_prefix));
     // SQLite DROP TABLE can fire cascading deletes even with deferred FKs.
     // Do not rebuild a referenced table until that operation is safe.
-    let referenced: bool = conn.query_row(
+    let referenced = !upgrade && conn.query_row(
         &format!("SELECT EXISTS(SELECT 1 FROM {db_master} t JOIN pragma_foreign_key_list(t.name, ?1) fk
                   WHERE t.type = 'table' AND fk.\"table\" = ?2 COLLATE NOCASE)"),
         params![db_prefix, bare_phys], |r| r.get(0)
@@ -174,4 +207,55 @@ pub fn rebuild_table(
     conn.pragma_update(None, "legacy_alter_table", legacy)
         .map_err(storage_error)?;
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_FKEY as FKEY;
+
+    #[test]
+    fn catalog_copy_restores_foreign_keys_even_after_unique_failure() {
+        for enabled in [false, true] {
+            for duplicate in [false, true] {
+                let mut db = Connection::open_in_memory().unwrap();
+                db.set_db_config(FKEY, enabled).unwrap();
+                db.execute_batch(
+                    "CREATE TABLE parent(id INTEGER PRIMARY KEY AUTOINCREMENT, n INTEGER);
+                    CREATE TABLE child(pid INTEGER REFERENCES parent(id) ON DELETE CASCADE);
+                    INSERT INTO parent(n) VALUES (7),(7);
+                    INSERT INTO child VALUES(1);",
+                )
+                .unwrap();
+                let tx = db.transaction().unwrap();
+                let mut clauses = table_clauses(&tx, "parent").unwrap();
+                if duplicate {
+                    clauses.push("UNIQUE(n)".to_owned());
+                }
+                assert_eq!(
+                    rebuild_for_upgrade(&tx, "parent", &clauses).is_err(),
+                    duplicate
+                );
+                assert_eq!(tx.db_config(FKEY).unwrap(), enabled);
+                if duplicate {
+                    tx.rollback().unwrap();
+                } else {
+                    tx.commit().unwrap();
+                }
+                let pid: i64 = db
+                    .query_row("SELECT pid FROM child", [], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(pid, 1);
+                assert_eq!(
+                    db.execute("INSERT INTO child VALUES(999)", []).is_err(),
+                    enabled
+                );
+                db.execute("DELETE FROM parent WHERE id=1", []).unwrap();
+                let count: i64 = db
+                    .query_row("SELECT COUNT(*) FROM child WHERE pid=1", [], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(count, i64::from(!enabled));
+            }
+        }
+    }
 }

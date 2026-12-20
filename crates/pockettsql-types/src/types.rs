@@ -81,6 +81,36 @@ impl SqlType {
         }
     }
 
+    /// Return the assigned string, or the fitting prefix for a truncation diagnostic.
+    /// Callers supply the table context and compatibility-specific error number.
+    pub fn checked_text_width(
+        s: &str,
+        limit: u16,
+        unicode: bool,
+        fixed: bool,
+    ) -> Result<std::borrow::Cow<'_, str>, &str> {
+        let width = usize::from(limit);
+        let prefix = if unicode {
+            Self::NVarChar(Some(limit)).variable_text_prefix(s).expect("bounded NVARCHAR")
+        } else if s.len() <= width {
+            s
+        } else {
+            &s[..s.char_indices().nth(width).map_or(s.len(), |(i, _)| i)]
+        };
+        if !s[prefix.len()..].trim_matches(' ').is_empty() {
+            return Err(prefix);
+        }
+        if fixed {
+            let used = if unicode { prefix.encode_utf16().count() } else { prefix.chars().count() };
+            if used < width {
+                let mut padded = prefix.to_owned();
+                padded.extend(std::iter::repeat_n(' ', width - used));
+                return Ok(std::borrow::Cow::Owned(padded));
+            }
+        }
+        Ok(std::borrow::Cow::Borrowed(prefix))
+    }
+
     pub fn variable_binary_prefix<'a>(&self, bytes: &'a [u8]) -> Option<&'a [u8]> {
         match self {
             Self::VarBinary(None) => Some(bytes),

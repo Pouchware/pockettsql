@@ -363,3 +363,28 @@ pending. Audit TOP with repeated volatile sources, empty sets, ordinary
 DEFAULT VALUES, MERGE, WITH TIES, SET ROWCOUNT and joined DML. Check plan
 reuse, trigger nesting and scope restoration on failures. Benchmark the
 custom identity projection under large VALUES batches.
+
+### Statement row limits and pagination
+
+Apply SET ROWCOUNT to the final SELECT or write, outside intermediate
+relations. For INSERT combine it with TOP before identity generation.
+Materialize a percentage source once to keep the denominator and selected
+rows consistent. Compiled writes must fall back when session planner options
+change. SQLite uses negative LIMIT for unlimited reads, so validate FETCH
+and OFFSET parameters before passing them to storage. The physical planner
+defers invalid or unresolved values to checked execution.
+
+The prior full run had 250 passes and one failure. The trigger test expected
+the earlier batch's SCOPE_IDENTITY in a new batch. Preserve both original
+trigger assertions inside the inserting batch and additionally verify NULL
+and the connection identity in the next batch. See Microsoft Learn
+[SCOPE_IDENTITY](https://learn.microsoft.com/en-us/sql/t-sql/functions/scope-identity-transact-sql?view=sql-server-ver17),
+[SET ROWCOUNT](https://learn.microsoft.com/en-us/sql/t-sql/statements/set-rowcount-transact-sql?view=sql-server-ver17)
+and [pagination errors](https://learn.microsoft.com/en-us/sql/relational-databases/errors-events/database-engine-events-and-errors-10000-to-10999?view=sql-server-ver17).
+
+Local checks passed for 65 Rust tests and strict workspace Clippy. The
+rowcount.sql capture passed locally within 16 SqlClient tests before the
+pagination change. Verify live row limits, error state, empty inputs,
+assignment queries, trigger/RPC context, NULL offsets and execution costs
+of materializing large percentage inputs. Limited DEFAULT VALUES currently
+requires a free SQLite rowid alias on ordinary tables.

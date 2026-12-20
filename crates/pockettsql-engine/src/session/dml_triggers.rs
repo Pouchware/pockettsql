@@ -13,12 +13,12 @@ fn handles_event(t: &TriggerMeta, event: TriggerEvent) -> bool {
 }
 
 impl Session {
-    pub(crate) fn identity_range(&self, table: &TableMeta, col: &ColumnCatalogMeta) -> Result<pockettsql_types::IdentityRange, SqlError> {
+    pub(crate) fn identity_range(&self, object_id: i64, col: &ColumnCatalogMeta) -> Result<pockettsql_types::IdentityRange, SqlError> {
         // Acquire the writer before reading the counter. The statement
         // savepoint holds it until the physical insert advances the counter.
         let last: Option<i64> = retry_busy(|| self.conn.query_row(
             "UPDATE main.__sys_identity_state SET last_value=last_value WHERE object_id=?1 RETURNING last_value",
-            [table.object_id], |r| r.get(0),
+            [object_id], |r| r.get(0),
         )).map_err(|e| self.map_sqlite_err(e))?;
         Ok(pockettsql_types::IdentityRange {
             ty: col.sql_type.clone(),
@@ -814,39 +814,28 @@ impl Session {
         if let pockettsql_parser::InsertSource::Exec(exec_stmt) = &ins.source {
             pockettsql_binder::binder::validate_write_columns(ins.columns.iter())?;
             let tmeta = self.resolve_user_table(&ins.table)?;
-            let mut names = if ins.columns.is_empty() {
-                tmeta.columns.iter().filter(|c| !c.is_identity && !c.is_computed && c.sql_type != SqlType::RowVersion)
-                    .map(|c| c.name.clone()).collect()
-            } else {
-                ins.columns.clone()
-            };
-            let generated = tmeta.custom_identity().filter(|id| !names.iter().any(|n| n.eq_ignore_ascii_case(&id.name)));
-            if let Some(id) = generated {
-                names.push(id.name.clone());
-            }
             let mut proc_outputs = Vec::new();
             self.run_exec_stmt(exec_stmt, &mut proc_outputs)?;
             let mut batches = Vec::new();
             let mut total = 0usize;
             for output in proc_outputs {
-                let ExecOutput::ResultSet(mut rs) = output else { continue; };
+                let ExecOutput::ResultSet(rs) = output else { continue; };
                 if rs.rows.iter().any(|row| row.len() != rs.columns.len()) {
                     return Err(SqlError::internal("INSERT EXEC received inconsistent result metadata."));
-                }
-                if let Some(id) = generated {
-                    rs.columns.push(ColumnMeta::new(id.name.clone(), SqlType::BigInt, false, false));
                 }
                 // Bind each result independently, even an empty one. Later result
                 // sets may have the same width but different conversion rules.
                 let target = pockettsql_binder::binder::bind_row_insert(
-                    &ins.table, &names, &rs.columns, &self.conn, self)?;
+                    &ins.table, &ins.columns, &rs.columns, &self.conn, self)?;
                 total = total.checked_add(rs.rows.len()).ok_or_else(|| SqlError::internal("Too many rows."))?;
                 batches.push((target, rs.rows));
             }
             let keep = self.insert_row_limit(ins, total)?;
             let count = u64::try_from(keep).map_err(|_| SqlError::internal("Too many rows."))?;
             let rowcount = i32::try_from(keep).map_err(|_| SqlError::arithmetic_overflow("INSERT EXEC row count exceeds INT."))?;
-            let range = generated.filter(|_| keep > 0).map(|id| self.identity_range(&tmeta, id)).transpose()?;
+            let range = batches.first().filter(|_| keep > 0)
+                .and_then(|(target, _)| target.generated_identity.as_ref())
+                .map(|(oid, id)| self.identity_range(*oid, id)).transpose()?;
             let identity = tmeta.columns.iter().position(|c| c.is_identity);
             let mut last_id = None;
             let mut full_rows = Vec::new();
@@ -861,12 +850,10 @@ impl Session {
             for (target, rows) in batches {
                 let sql = format!("{} RETURNING {returning}", target.sql);
                 let mut stmt = self.conn.prepare(&sql).map_err(|e| self.map_sqlite_err(e))?;
-                for mut row in rows {
+                for row in rows {
                     if written == i64::from(rowcount) { break; }
-                    if let Some(range) = &range {
-                        row.push(SqlValue::BigInt(range.at(written)?));
-                    }
-                    let args = row.iter().chain(&target.diagnostics).map(sql_value_to_sqlite_param);
+                    let generated = range.as_ref().map(|r| r.at(written).map(SqlValue::BigInt)).transpose()?;
+                    let args = row.iter().chain(&target.diagnostics).chain(&generated).map(sql_value_to_sqlite_param);
                     let mut result = stmt.query(rusqlite::params_from_iter(args)).map_err(|e| self.map_sqlite_err(e))?;
                     let inserted = result.next().map_err(|e| self.map_sqlite_err(e))?
                         .ok_or_else(|| SqlError::internal("Missing INSERT EXEC row."))?;
@@ -925,7 +912,7 @@ impl Session {
                 if !self.tx_staged_ops.is_empty() {
                     self.materialize_tx_to_sqlite()?;
                 }
-                generated_identity = Some((id_col.name.clone(), self.identity_range(&tmeta, id_col)?));
+                generated_identity = Some((id_col.name.clone(), self.identity_range(tmeta.object_id, id_col)?));
             }
         }
 

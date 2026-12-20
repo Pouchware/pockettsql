@@ -277,6 +277,24 @@ fn lower_select(
     let mut order_clause = String::new();
     if !stmt.order_by.is_empty() && !ob_consumed {
         let mut obs = Vec::new();
+        let projected_order = |idx: usize, dir: &str| -> Result<String, SqlError> {
+            let ordinal = idx + 1;
+            let Some(column) = columns.get(idx) else {
+                return Err(SqlError::internal("Invalid projected order key."));
+            };
+            if column.sql_type != SqlType::UniqueIdentifier {
+                return Ok(format!("{ordinal} {dir}"));
+            }
+            let name = if column.name.is_empty() {
+                format!("column_{ordinal}")
+            } else {
+                column.name.clone()
+            };
+            if columns.iter().enumerate().any(|(i,c)| i != idx && c.name.eq_ignore_ascii_case(&name)) {
+                return Err(SqlError::internal("Ambiguous GUID projection in ordinal ORDER BY."));
+            }
+            Ok(format!("tsql_guid_key({}) {dir}", sqlite_ident(&name)))
+        };
         for o in &stmt.order_by {
             if let Expr::Int(n_str) = &o.expr
                 && let Ok(ord) = n_str.parse::<usize>()
@@ -284,7 +302,7 @@ fn lower_select(
                 && ord <= columns.len()
             {
                 let dir = if o.asc { "ASC" } else { "DESC" };
-                obs.push(format!("{ord} {dir}"));
+                obs.push(projected_order(ord - 1, dir)?);
                 continue;
             }
             let dir = if o.asc { "ASC" } else { "DESC" };
@@ -297,7 +315,7 @@ fn lower_select(
                             .enumerate()
                             .filter(|(_, c)| c.name.eq_ignore_ascii_case(col_name));
                         if let (Some((idx, _)), None) = (matches.next(), matches.next()) {
-                            obs.push(format!("{} {dir}", idx + 1));
+                            obs.push(projected_order(idx, dir)?);
                             continue;
                         }
                     } else if matches!(stmt.body, SetExpr::SetOp { .. })
@@ -324,7 +342,7 @@ fn lower_select(
                             matches.next().map(|(i, _)| i)
                         };
                         if let Some(idx) = found_idx {
-                            obs.push(format!("{} {dir}", idx + 1));
+                            obs.push(projected_order(idx, dir)?);
                             continue;
                         }
                     }
@@ -343,7 +361,7 @@ fn lower_select(
                         .is_some_and(|sq| sq.eq_ignore_ascii_case(q))
                         && sc.display_name.eq_ignore_ascii_case(col_name)
                 }) {
-                    obs.push(format!("{} {dir}", idx + 1));
+                    obs.push(projected_order(idx, dir)?);
                     continue;
                 }
             }
@@ -356,7 +374,7 @@ fn lower_select(
             } else {
                 ""
             };
-            obs.push(format!("{}{coll} {dir}", be.with_key_collation().sql));
+            obs.push(format!("{}{coll} {dir}", be.into_order_sql()));
         }
         order_clause = format!(" ORDER BY {}", obs.join(", "));
     }
@@ -829,7 +847,7 @@ fn lower_query_spec(
                     } else {
                         ""
                     };
-                    obs.push(format!("{}{coll} {dir}", be.with_key_collation().sql));
+                    obs.push(format!("{}{coll} {dir}", be.into_order_sql()));
                 }
             }
             ctx.order_by_consumed_by_group_sets = true;
@@ -1201,7 +1219,7 @@ fn lower_single_query_spec(
             for o in outer_order_by {
                 let bo = lower_expr(&o.expr, ctx, &expr_scope)?;
                 let dir = if o.asc { "ASC" } else { "DESC" };
-                obs.push(format!("{} {dir}", bo.sql));
+                obs.push(format!("{} {dir}", bo.into_order_sql()));
             }
             proj_sqls.push(format!(
                 "RANK() OVER (ORDER BY {}) AS \"__pockettsql_top_rnk\"",
@@ -1218,7 +1236,7 @@ fn lower_single_query_spec(
                 for o in outer_order_by {
                     let bo = lower_expr(&o.expr, ctx, &expr_scope)?;
                     let dir = if o.asc { "ASC" } else { "DESC" };
-                    obs.push(format!("{} {dir}", bo.sql));
+                    obs.push(format!("{} {dir}", bo.into_order_sql()));
                 }
                 format!("ORDER BY {}", obs.join(", "))
             };
@@ -1568,7 +1586,7 @@ pub(crate) fn lower_for_xml_path_scalar(
         for o in order_by {
             let bo = lower_expr(&o.expr, ctx, &expr_scope)?;
             let dir = if o.asc { "ASC" } else { "DESC" };
-            obs.push(format!("{} {dir}", bo.sql));
+            obs.push(format!("{} {dir}", bo.into_order_sql()));
         }
         format!(" ORDER BY {}", obs.join(", "))
     };

@@ -10,6 +10,24 @@ pub(super) fn register_string_and_convert_udfs(
     reg_fn(conn, "tsql_newid", 0, |_ctx| {
         Ok(Uuid::new_v4().as_bytes().to_vec())
     })?;
+    for (name, inverse) in [("tsql_guid_key", false), ("tsql_guid_value", true)] {
+        reg_det(conn, name, 1, move |ctx| {
+            let invalid = || tsql_udf_err(8169, 16, 2, "Conversion failed when converting from a character string to uniqueidentifier.");
+            let bytes = match ctx.get_raw(0) {
+                ValueRef::Null => return Ok(None),
+                ValueRef::Blob(b) => b.try_into().map_err(|_| invalid())?,
+                ValueRef::Text(t) if !inverse => {
+                    parse_guid_str(std::str::from_utf8(t).map_err(|_| invalid())?).map_err(|_| invalid())?
+                }
+                _ => return Err(invalid()),
+            };
+            Ok(Some(if inverse {
+                pockettsql_types::guid_from_order_key(bytes)
+            } else {
+                pockettsql_types::guid_order_key(bytes)
+            }))
+        })?;
+    }
     reg_det(conn, "tsql_guid_str", 1, |ctx| {
         match ctx.get_raw(0) {
             ValueRef::Null => Ok(Value::Null),

@@ -316,7 +316,9 @@ pub(super) fn lower_function_call(
                 ctx.last_subquery_is_raw_json = false;
                 let be = lower_expr(e, ctx, scope)?;
                 arg_is_raw.push(crate::binder::expr_is_raw_json_in_ctx(e, ctx));
-                let be = if matches!(fn_upper.as_str(), "MIN" | "MAX") || distinct {
+                let be = if matches!(fn_upper.as_str(), "MIN" | "MAX") && be.sql_type == SqlType::UniqueIdentifier {
+                    BoundExpr { nullable: be.nullable, sql_type: SqlType::UniqueIdentifier, sql: be.into_order_sql() }
+                } else if matches!(fn_upper.as_str(), "MIN" | "MAX") || distinct {
                     be.with_key_collation()
                 } else {
                     be
@@ -1239,7 +1241,7 @@ pub(super) fn lower_function_call(
                 for o in ob {
                     let bo = lower_expr(&o.expr, ctx, scope)?;
                     let dir = if o.asc { "ASC" } else { "DESC" };
-                    o_sqls.push(format!("{} {dir}", bo.with_key_collation().sql));
+                    o_sqls.push(format!("{} {dir}", bo.into_order_sql()));
                 }
                 format!(" ORDER BY {}", o_sqls.join(", "))
             } else {
@@ -1792,7 +1794,7 @@ pub(super) fn lower_function_call(
             for o in &resolved_w.order_by {
                 let bo = lower_expr(&o.expr, ctx, scope)?;
                 let dir = if o.asc { "ASC" } else { "DESC" };
-                o_sqls.push(format!("{} {dir}", bo.with_key_collation().sql));
+                o_sqls.push(format!("{} {dir}", bo.into_order_sql()));
             }
             over_parts.push(format!("ORDER BY {}", o_sqls.join(", ")));
         }
@@ -1800,6 +1802,9 @@ pub(super) fn lower_function_call(
             over_parts.push(frame.clone());
         }
         base.sql = format!("{} OVER ({})", base.sql, over_parts.join(" "));
+    }
+    if matches!(fn_upper.as_str(), "MIN" | "MAX") && base.sql_type == SqlType::UniqueIdentifier {
+        base.sql = format!("tsql_guid_value({})", base.sql);
     }
     if fn_upper == "SUM" && base.sql_type == SqlType::Int {
         base.sql = format!("tsql_checked_int({})", base.sql);

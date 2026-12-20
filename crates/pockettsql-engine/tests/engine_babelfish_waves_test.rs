@@ -2736,3 +2736,36 @@ fn guid_alter_validates_rows_and_round_trips_canonical_text() {
     assert_eq!(rs.rows[0][0], SqlValue::String("01234567-89AB-CDEF-0123-456789ABCDEF".into()));
     assert_eq!(rs.rows[1][0], SqlValue::Null);
 }
+
+#[test]
+fn guid_order_is_shared_by_windows_comparisons_and_aggregates() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut session = engine.open_session("master", "sa").unwrap();
+    session.execute_batch(
+        "CREATE TABLE dbo.guids(id INT PRIMARY KEY, g UNIQUEIDENTIFIER NULL);
+         INSERT dbo.guids VALUES (1,'FFFFFFFF-0000-0000-0000-000000000000'),
+           (2,'00000000-0000-0000-0000-000000000001'),(3,NULL);"
+    ).unwrap();
+    for order in ["g", "key_alias", "2"] {
+        let output = session.execute_batch(&format!(
+            "SELECT id, g AS key_alias, ROW_NUMBER() OVER (ORDER BY g) AS rn,
+                    MIN(g) OVER () AS lo, MAX(g) OVER () AS hi
+             FROM dbo.guids ORDER BY {order}"
+        )).unwrap();
+        let ExecOutput::ResultSet(rs) = &output[0] else { panic!("missing rows") };
+        for (i, id) in [3,1,2].into_iter().enumerate() {
+            assert_eq!(rs.rows[i][0], SqlValue::Int(id), "{order}");
+            assert_eq!(rs.rows[i][2], SqlValue::BigInt(i as i64+1));
+            assert_eq!(rs.rows[i][3], rs.rows[1][1]);
+            assert_eq!(rs.rows[i][4], rs.rows[2][1]);
+        }
+    }
+    for filter in [
+        "g < '00000000-0000-0000-0000-000000000001'",
+        "g BETWEEN '00000000-0000-0000-0000-000000000000' AND 'FFFFFFFF-0000-0000-0000-000000000000'",
+    ] {
+        let output = session.execute_batch(&format!("SELECT id FROM dbo.guids WHERE {filter}")).unwrap();
+        let ExecOutput::ResultSet(rs) = &output[0] else { panic!("missing rows") };
+        assert_eq!(rs.rows, [vec![SqlValue::Int(1)]]);
+    }
+}

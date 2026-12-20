@@ -41,9 +41,15 @@ fn engine_e2e_ddl_crud_output_decimal_guid_ci_tx_sp() {
     assert_eq!(rs.rows[0][1], SqlValue::String("ilyas".into()));
 
     // CI_AS + trailing space + TOP + OFFSET/FETCH
+    let conflict = sess.execute_batch(
+        "SELECT TOP 10 Id, ExternalId, Name, Balance, Active FROM Users WHERE Name = N'ILYAS   ' ORDER BY Id OFFSET 0 ROWS FETCH NEXT 5 ROWS ONLY",
+    ).unwrap_err();
+    assert_eq!(conflict.number, 10741);
     let sel = sess
         .execute_batch(
-            "SELECT TOP 10 Id, ExternalId, Name, Balance, Active FROM Users WHERE Name = N'ILYAS   ' ORDER BY Id OFFSET 0 ROWS FETCH NEXT 5 ROWS ONLY",
+            "SELECT Id, ExternalId, Name, Balance, Active FROM
+             (SELECT TOP 10 Id, ExternalId, Name, Balance, Active FROM Users WHERE Name = N'ILYAS   ' ORDER BY Id) AS page
+             ORDER BY Id OFFSET 0 ROWS FETCH NEXT 5 ROWS ONLY",
         )
         .unwrap();
     let ExecOutput::ResultSet(rs) = &sel[0] else {

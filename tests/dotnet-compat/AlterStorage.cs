@@ -45,4 +45,58 @@ public sealed partial class TypedOracleTests
         await using var reread = new SqlCommand(select, second);
         await Observe(reread, [null, 2L, 3L, 10L, 9007199254740993L]);
     }
+
+    private static async Task AlterKeys(SqlConnection conn, List<string> events)
+    {
+        await Execute(conn, """
+            CREATE TABLE dbo.Rekey (id INT PRIMARY KEY, flag INT NULL, label INT NULL);
+            CREATE TABLE dbo.DirectKeys (id INT PRIMARY KEY, flag BIT NULL, label NVARCHAR(24) NULL);
+            """);
+        foreach (int seed in new[] { 5249, 7133, 8903 })
+        {
+            var rng = new Random(seed);
+            int?[] data = [null, 0, 1, 2, 10, -1, -10, int.MaxValue,
+                .. Enumerable.Range(0, 24).Select(_ => (int?)rng.Next(-999999, 999999))];
+            var rows = string.Join(",", data.Select((n, i) => {
+                string v = n?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "NULL";
+                return $"({i},{v},{v})";
+            }));
+            await Execute(conn, "BEGIN TRAN");
+            try
+            {
+                await Execute(conn, $"INSERT dbo.DirectKeys VALUES {rows}");
+                await Execute(conn, $"INSERT dbo.Rekey VALUES {rows}");
+                await Execute(conn, "ALTER TABLE dbo.Rekey ALTER COLUMN flag BIT NULL");
+                await Execute(conn, "ALTER TABLE dbo.Rekey ALTER COLUMN label NVARCHAR(24) NULL");
+                foreach (string template in new[] {
+                    "SELECT id,flag,label FROM dbo.{0} ORDER BY label,id",
+                    "SELECT flag,COUNT(*) AS n FROM dbo.{0} GROUP BY flag ORDER BY flag",
+                    "SELECT id FROM dbo.{0} WHERE flag=1 ORDER BY id"
+                })
+                {
+                    async Task<string> Snapshot(string table)
+                    {
+                        await using var cmd = new SqlCommand(string.Format(template, table), conn);
+                        await using var reader = await cmd.ExecuteReaderAsync();
+                        var columns = reader.GetColumnSchema().Select(c => new {
+                            c.ColumnName, c.DataTypeName, c.ColumnSize, c.AllowDBNull,
+                            c.NumericPrecision, c.NumericScale
+                        }).ToArray();
+                        var result = new List<object?[]>();
+                        while (await reader.ReadAsync())
+                            result.Add(Enumerable.Range(0,reader.FieldCount).Select(i => Cell(reader,i)).ToArray());
+                        return JsonSerializer.Serialize(new { seed, template, columns, result });
+                    }
+                    var direct = await Snapshot("DirectKeys");
+                    var altered = await Snapshot("Rekey");
+                    Assert.Equal(direct, altered);
+                    events.Add(altered);
+                }
+            }
+            finally
+            {
+                await Execute(conn, "ROLLBACK TRAN");
+            }
+        }
+    }
 }

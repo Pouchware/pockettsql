@@ -193,7 +193,7 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
     }
 
     // Counters are database-local. Compare exact tokens within each server.
-    private static async Task CheckRowVersions(SqlConnection conn)
+    private static async Task CheckRowVersions(SqlConnection conn, List<string> events)
     {
         await Execute(conn, @"CREATE TABLE StampProbe(k INT PRIMARY KEY);
             INSERT StampProbe VALUES(1),(2);
@@ -225,6 +225,22 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
         }
         Assert.Equal(updated, await Stamp("SELECT rv FROM StampProbe WHERE k=3"));
         Assert.Equal(first, await Stamp("SELECT rv FROM StampProbe WHERE k=1"));
+
+        foreach (bool savepoint in new[] { false, true })
+        {
+            await Execute(conn, savepoint ? "BEGIN TRAN; SAVE TRAN beforeStamp" : "BEGIN TRAN");
+            var discarded = await Stamp("UPDATE StampProbe SET k=k OUTPUT inserted.rv WHERE k=3");
+            Assert.NotEqual(updated, discarded);
+            await Execute(conn, savepoint ? "ROLLBACK TRAN beforeStamp; COMMIT" : "ROLLBACK");
+            Assert.Equal(updated, await Stamp("SELECT rv FROM StampProbe WHERE k=3"));
+            var next = await Stamp("UPDATE StampProbe SET k=k OUTPUT inserted.rv WHERE k=3");
+            Assert.NotEqual(updated, next);
+            events.Add(JsonSerializer.Serialize(new {
+                rowversionRollback = savepoint ? "savepoint" : "transaction",
+                reused = discarded.SequenceEqual(next)
+            }));
+            updated = next;
+        }
     }
 
     private static async Task OutputAssignments(SqlConnection conn, List<string> events)
@@ -393,7 +409,7 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
             var events = await Capture(conn);
             await TriggerAtomicity(conn);
             await OutputAssignments(conn, events);
-            await CheckRowVersions(conn);
+            await CheckRowVersions(conn, events);
             await OutputAccess(conn, events);
             await ProcedureAssignments(conn, events);
             await CatalogScope(conn);

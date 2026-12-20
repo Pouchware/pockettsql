@@ -2658,3 +2658,32 @@ fn physical_nullability_and_decimal_keys_follow_schema_changes() {
     let ExecOutput::ResultSet(rs) = &output[0] else { panic!("missing groups") };
     assert_eq!(rs.rows, [vec![SqlValue::Int(2)]]);
 }
+
+#[test]
+fn alter_width_and_temporal_conversion_validate_existing_rows() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut session = engine.open_session("master", "sa").unwrap();
+    session.execute_batch(
+        "CREATE TABLE dbo.resize_keys (id INT PRIMARY KEY, label NVARCHAR(20), raw VARBINARY(8), day_text NVARCHAR(30));
+         INSERT dbo.resize_keys VALUES (1,N'😀X',0x010203,'2024-02-29'), (2,NULL,NULL,'xx');"
+    ).unwrap();
+    for (spec, number) in [
+        ("label NVARCHAR(2)", 8152),
+        ("raw VARBINARY(2)", 8152),
+        ("day_text DATE", 241),
+    ] {
+        let sql = format!("ALTER TABLE dbo.resize_keys ALTER COLUMN {spec} NULL");
+        assert_eq!(session.execute_batch(&sql).unwrap_err().number, number, "{spec}");
+    }
+    session.execute_batch(
+        "DELETE FROM dbo.resize_keys WHERE id=2;
+         ALTER TABLE dbo.resize_keys ALTER COLUMN label NCHAR(4) NULL;
+         ALTER TABLE dbo.resize_keys ALTER COLUMN raw BINARY(4) NULL;
+         ALTER TABLE dbo.resize_keys ALTER COLUMN day_text DATE NULL;"
+    ).unwrap();
+    let output = session.execute_batch(
+        "SELECT DATALENGTH(label), raw, DAY(day_text) FROM dbo.resize_keys"
+    ).unwrap();
+    let ExecOutput::ResultSet(rs) = &output[0] else { panic!("missing rows") };
+    assert_eq!(rs.rows, [vec![SqlValue::Int(8), SqlValue::Binary(vec![1,2,3,0]), SqlValue::Int(29)]]);
+}

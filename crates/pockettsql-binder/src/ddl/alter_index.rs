@@ -312,9 +312,15 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt) -> Result<(), Sql
                         return Err(SqlError::cannot_insert_null(&col.name, table));
                     }
                 }
-                if ColumnRewrite::required(&existing.sql_type, &eff_ty)
+                let rewrite = ColumnRewrite::required(&existing.sql_type, &eff_ty)
                     || eff_nullable.is_some_and(|nullable| nullable != existing.nullable)
-                {
+                    || col.collation.is_some();
+                if !rewrite || matches!(eff_ty, SqlType::DateTime | SqlType::SmallDateTime) {
+                    validate_alter_column_existing_rows(
+                        conn, &meta.physical_name, &existing.name, &existing.sql_type, &eff_ty,
+                    )?;
+                }
+                if rewrite {
                     ensure_column_independent(conn, meta.object_id, &existing.name)?;
                     let edit = ColumnRewrite {
                         name: &existing.name, source: &existing.sql_type, target: &eff_ty,
@@ -322,10 +328,6 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt) -> Result<(), Sql
                         nullable: eff_nullable.unwrap_or(existing.nullable),
                     };
                     rebuild_sqlite_table(conn, &meta.physical_name, None, Some(edit), |_| true)?;
-                } else {
-                    validate_alter_column_existing_rows(
-                        conn, &meta.physical_name, &existing.name, &existing.sql_type, &eff_ty,
-                    )?;
                 }
                 let (prec, scale) = &eff_ty.precision_and_scale();
                 let is_nullable = match eff_nullable {
@@ -1154,11 +1156,18 @@ struct ColumnRewrite<'a> {
 
 impl ColumnRewrite<'_> {
     fn required(source: &SqlType, target: &SqlType) -> bool {
-        // BIT normalizes all nonzero integers even though its affinity is INTEGER.
-        (target.is_integer() && !source.is_integer())
-            || (source != target && *target == SqlType::Bit)
-            || (source.is_integer() && target.is_string())
-            || (source != target && source.is_decimal() && target.is_decimal())
+        // Only widenings with the same representation and checked integer
+        // range changes can reuse physical keys. BIT needs normalization.
+        if source == target {
+            return false;
+        }
+        match (source, target) {
+            (SqlType::VarChar(a), SqlType::VarChar(b))
+            | (SqlType::NVarChar(a), SqlType::NVarChar(b))
+            | (SqlType::VarBinary(a), SqlType::VarBinary(b)) =>
+                b.is_some_and(|limit| a.is_none_or(|old| old > limit)),
+            _ => !(source.is_integer() && target.is_integer() && *target != SqlType::Bit),
+        }
     }
 
     fn convert(&self, raw: rusqlite::types::ValueRef<'_>) -> Result<SqlValue, SqlError> {
@@ -1168,6 +1177,25 @@ impl ColumnRewrite<'_> {
         }
         if self.target.is_numeric() {
             return value.coerce_numeric(self.target);
+        }
+        if self.target.is_binary() && self.source.is_binary()
+            && let SqlValue::Binary(mut bytes) = value
+        {
+            let limit = match self.target {
+                SqlType::Binary(n) | SqlType::VarBinary(Some(n)) => usize::from(*n),
+                SqlType::VarBinary(None) => bytes.len(),
+                _ => return Err(SqlError::internal("Unsupported binary column rewrite.")),
+            };
+            if bytes.len() > limit {
+                return Err(SqlError::new(8152, 16, 30, "String or binary data would be truncated."));
+            }
+            if matches!(self.target, SqlType::Binary(_)) {
+                bytes.resize(limit, 0);
+            }
+            return Ok(SqlValue::Binary(bytes));
+        }
+        if !self.source.is_string() && !self.source.is_integer() {
+            return Err(SqlError::internal("Unsupported source for text column rewrite."));
         }
         let text = value.to_display_string();
         let (width, fixed) = match self.target {
@@ -1185,14 +1213,28 @@ impl ColumnRewrite<'_> {
     fn copy_rows(&self, conn: &Connection, original: &str, staging: &str, columns: &[String], projection: &str) -> Result<(), SqlError> {
         let pos = columns.iter().position(|c| c.eq_ignore_ascii_case(self.name))
             .ok_or_else(|| SqlError::internal("Cannot convert a generated column."))?;
-        let markers = vec!["?"; columns.len()].join(", ");
+        let temporal = self.target.is_datetime() && self.source != self.target;
+        let mut markers = vec!["?"; columns.len()];
+        let conversion;
+        if temporal {
+            if !(self.source.is_string() || self.source.is_datetime()) {
+                return Err(SqlError::internal("Unsupported source for temporal column rewrite."));
+            }
+            // Reuse DML conversion including the session DATEFORMAT and target precision.
+            conversion = format!("tsql_convert('{}', ?, 0, 0)", self.target.serialize_spec());
+            markers[pos] = &conversion;
+        }
+        let markers = markers.join(", ");
         let mut read = conn.prepare(&format!("SELECT {projection} FROM {original}")).map_err(storage_error)?;
         let mut write = conn.prepare(&format!("INSERT INTO {staging} ({projection}) VALUES ({markers})")).map_err(storage_error)?;
         let mut rows = read.query([]).map_err(storage_error)?;
         while let Some(row) = rows.next().map_err(storage_error)? {
             for i in 0..columns.len() {
                 let raw = row.get_ref(i).map_err(storage_error)?;
-                if i == pos && self.source != self.target {
+                if i == pos && temporal && let rusqlite::types::ValueRef::Text(text) = raw {
+                    crate::lower::storage_text(text, self.target)?;
+                }
+                if i == pos && !temporal && self.source != self.target {
                     let value = self.convert(raw)?;
                     write.raw_bind_parameter(i + 1, crate::lower::sql_value_to_sqlite_param(&value)).map_err(storage_error)?;
                 } else {
@@ -1249,7 +1291,7 @@ fn rebuild_sqlite_table(
         if !matches!(words.collect::<Vec<_>>().as_slice(), [] | ["NOT", "NULL"]) {
             return Err(SqlError::internal("Cannot safely rewrite a constrained column."));
         }
-        let declaration = if edit.source == edit.target {
+        let declaration = if edit.source == edit.target && edit.collation.is_none() {
             // Only nullability changed. Keep the actual collation and affinity.
             let old = clause.trim_start()[name.len()..].trim();
             old.strip_suffix(" NOT NULL").unwrap_or(old).to_owned()

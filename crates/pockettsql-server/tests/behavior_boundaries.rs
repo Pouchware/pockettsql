@@ -2160,3 +2160,19 @@ fn render_transport_preserves_text_binary_and_decimal_tokens_at_every_depth() {
         assert_eq!(s.execute_batch(sql).expect_err(sql).number, 13601, "{sql}");
     }
 }
+
+#[test]
+fn render_transport_uses_projection_order_and_escapes_json_paths_and_values() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    let body = "SELECT 7 AS z,N'a/b' AS [d.z/k],1 AS [d.a],3 AS [d.e.f],4 AS [d.g],5 AS a
+        FOR JSON PATH, ROOT('r/t')";
+    let expected = r#"{"r\/t":[{"z":7,"d":{"z\/k":"a\/b","a":1,"e":{"f":3},"g":4},"a":5}]}"#;
+    for sql in [body.to_owned(), format!("SELECT ({body}) AS j")] {
+        let out = s.execute_batch(&sql).unwrap();
+        let rs = out.iter().find_map(|o| match o {
+            ExecOutput::ResultSet(r) => Some(r), _ => None,
+        }).unwrap();
+        assert_eq!(rs.rows, [vec![SqlValue::String(expected.into())]], "{sql}");
+    }
+}

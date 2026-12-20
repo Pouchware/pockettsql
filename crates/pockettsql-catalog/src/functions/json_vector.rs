@@ -2365,7 +2365,7 @@ pub(super) fn format_rows_as_json_udf(spec_json: &str, rows_json: &str) -> Resul
         } else {
             format!("[{}]", row_strs.join(","))
         };
-        let rk = serde_json::to_string(root_key).unwrap_or_else(|_| "\"root\"".to_string());
+        let rk = for_json::quoted(root_key);
         return Ok(Value::Text(format!("{{{rk}:{inner}}}")));
     }
 

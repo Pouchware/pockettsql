@@ -2,7 +2,7 @@
 //! Only validated JSON fragments and typed scalar values enter the writer.
 use super::json_vector::base64_encode_bytes;
 use pockettsql_types::{SqlDecimal, SqlError, SqlType, SqlValue};
-use std::collections::BTreeMap;
+use std::collections::HashSet;
 
 pub struct Cell(String);
 
@@ -27,7 +27,9 @@ impl Cell {
             | SqlValue::Int(_)
             | SqlValue::BigInt(_)
             | SqlValue::Decimal(_) => Self(value.to_display_string()),
-            SqlValue::Binary(bytes) => Self(quoted(&base64_encode_bytes(bytes, false))),
+            SqlValue::Binary(bytes) => {
+                Self(serde_json::Value::String(base64_encode_bytes(bytes, false)).to_string())
+            }
             SqlValue::String(s) if raw => Self::fragment(s),
             SqlValue::String(s) => Self(quoted(s)),
             _ => Self(quoted(&value.to_display_string())),
@@ -54,6 +56,7 @@ impl Cell {
                 Some(1) => Self("true".into()),
                 _ => return Err("Invalid BIT in FOR JSON".into()),
             },
+            Value::String(s) if kind != "binary" => Self(quoted(&s)),
             other => Self(other.to_string()),
         })
     }
@@ -67,78 +70,87 @@ impl Cell {
     }
 }
 
-fn quoted(value: &str) -> String {
-    serde_json::Value::String(value.to_owned()).to_string()
+pub fn quoted(value: &str) -> String {
+    let encoded = serde_json::Value::String(value.to_owned()).to_string();
+    if encoded.contains('/') {
+        encoded.replace('/', r"\/")
+    } else {
+        encoded
+    }
 }
 
+// Write properties in SELECT order. Keep the still-open object path
+// instead of recursively rebuilding or alphabetizing arbitrary user keys.
 #[derive(Default)]
 pub struct Row {
-    auto: Vec<(String, Cell)>,
-    fields: BTreeMap<String, Field>,
-}
-
-enum Field {
-    Leaf(Cell),
-    Object(Row),
+    output: String,
+    path: Vec<String>,
+    seen: Vec<HashSet<String>>,
 }
 
 impl Row {
     pub fn insert(&mut self, key: &str, cell: Cell, auto: bool) -> Result<(), SqlError> {
+        if self.output.is_empty() {
+            self.output.push('{');
+            self.seen.push(HashSet::new());
+        }
         if auto {
-            self.auto.push((key.to_owned(), cell));
+            if !self.output.ends_with('{') {
+                self.output.push(',');
+            }
+            self.write_field(key, &cell.0);
             return Ok(());
         }
-        let conflict = || {
-            SqlError::new(
-                13601,
-                16,
-                1,
-                format!("Property '{key}' conflicts with another property in FOR JSON."),
-            )
-        };
-        let mut fields = &mut self.fields;
         let mut parts = key.split('.').peekable();
+        let mut shared = 0;
         while let Some(part) = parts.next() {
-            if parts.peek().is_none() {
-                if fields.contains_key(part) {
-                    return Err(conflict());
-                }
-                fields.insert(part.to_owned(), Field::Leaf(cell));
-                return Ok(());
+            let object = parts.peek().is_some();
+            if object && self.path.get(shared).is_some_and(|p| p == part) {
+                shared += 1;
+                continue;
             }
-            match fields
-                .entry(part.to_owned())
-                .or_insert_with(|| Field::Object(Row::default()))
-            {
-                Field::Object(row) => fields = &mut row.fields,
-                Field::Leaf(_) => return Err(conflict()),
+            while self.path.len() > shared {
+                self.output.push('}');
+                self.path.pop();
+                self.seen.pop();
+            }
+            let seen = &mut self.seen[shared];
+            if !seen.is_empty() {
+                self.output.push(',');
+            }
+            if !seen.insert(part.to_owned()) {
+                return Err(SqlError::new(
+                    13601,
+                    16,
+                    1,
+                    format!("Property '{key}' conflicts with another property in FOR JSON."),
+                ));
+            }
+            if object {
+                self.write_field(part, "{");
+                self.seen.push(HashSet::new());
+                self.path.push(part.to_owned());
+                shared += 1;
+            } else {
+                self.write_field(part, &cell.0);
             }
         }
         Ok(())
     }
 
-    pub fn render(&self) -> String {
-        let mut out = String::from("{");
-        for (i, (key, value)) in self.auto.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            out.push_str(&quoted(key));
-            out.push(':');
-            out.push_str(&value.0);
+    fn write_field(&mut self, name: &str, value: &str) {
+        self.output.push_str(&quoted(name));
+        self.output.push(':');
+        self.output.push_str(value);
+    }
+
+    pub fn render(mut self) -> String {
+        if self.output.is_empty() {
+            return "{}".into();
         }
-        for (i, (key, value)) in self.fields.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            out.push_str(&quoted(key));
-            out.push(':');
-            match value {
-                Field::Leaf(cell) => out.push_str(&cell.0),
-                Field::Object(row) => out.push_str(&row.render()),
-            }
+        for _ in 0..=self.path.len() {
+            self.output.push('}');
         }
-        out.push('}');
-        out
+        self.output
     }
 }

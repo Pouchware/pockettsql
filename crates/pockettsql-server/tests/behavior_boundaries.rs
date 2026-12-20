@@ -2292,3 +2292,48 @@ fn utc_unique_keys_survive_reopen_and_reject_equivalent_offsets() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn legacy_utc_unique_upgrade_is_atomic_and_idempotent() {
+    for conflict in [false, true] {
+        let dir = std::env::temp_dir().join(format!("pql_legacy_utc_{}_{}", std::process::id(), conflict));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("master.db");
+        {
+            let engine = Engine::new(Instance::open_dir(&dir).unwrap());
+            let mut s = engine.open_session("master", "sa").unwrap();
+            s.execute_batch("CREATE TABLE Clock(id INT IDENTITY(1,1) PRIMARY KEY, stamp DATETIMEOFFSET(7) NOT NULL);
+                CREATE UNIQUE INDEX clock_key ON Clock(stamp)").unwrap();
+        }
+        {
+            let db = rusqlite::Connection::open(&path).unwrap();
+            db.execute_batch(r#"DROP TABLE "dbo__clock";
+                CREATE TABLE "dbo__clock" ("id" INTEGER PRIMARY KEY AUTOINCREMENT, "stamp" TEXT NOT NULL);
+                CREATE UNIQUE INDEX clock_key ON "dbo__clock"("stamp");
+                INSERT INTO dbo__clock VALUES(1,'2024-01-01 00:00:00.0000000 +02:00'),(90,'2024-01-03 00:00:00.0000000 +02:00');
+                DELETE FROM dbo__clock WHERE id=90;"#).unwrap();
+            if conflict {
+                db.execute("INSERT INTO dbo__clock VALUES(2,'2023-12-31 22:00:00.0000000 +00:00')", []).unwrap();
+            }
+        }
+        if conflict {
+            let err = Instance::open_dir(&dir).err().expect("legacy collision");
+            assert!(err.message.to_lowercase().contains("dbo__clock"), "{err:?}");
+            let db = rusqlite::Connection::open(&path).unwrap();
+            let total: i64 = db.query_row("SELECT count(*) FROM dbo__clock", [], |r| r.get(0)).unwrap();
+            assert_eq!(total, 2);
+            let sql: String = db.query_row("SELECT sql FROM sqlite_master WHERE name='dbo__clock'", [], |r| r.get(0)).unwrap();
+            assert!(!sql.contains("DateTimeOffset_UTC"));
+        } else {
+            drop(Instance::open_dir(&dir).unwrap());
+            let engine = Engine::new(Instance::open_dir(&dir).unwrap());
+            let mut s = engine.open_session("master", "sa").unwrap();
+            s.execute_batch("INSERT Clock(stamp) VALUES('2024-01-02T00:00:00+00:00')").unwrap();
+            let out = s.execute_batch("SELECT id FROM Clock ORDER BY id").unwrap();
+            let ExecOutput::ResultSet(rs) = &out[0] else { panic!("missing rows") };
+            assert_eq!(rs.rows, [vec![SqlValue::Int(1)], vec![SqlValue::Int(91)]]);
+            assert_eq!(s.execute_batch("INSERT Clock(stamp) VALUES('2023-12-31T22:00:00+00:00')").unwrap_err().number, 2601);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

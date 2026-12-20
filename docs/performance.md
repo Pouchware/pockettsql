@@ -1,6 +1,6 @@
 # Performance & Resource Characteristics
 
-This test compares native PocketTSQL with SQL Server 2022 in Docker on the same Linux VM. We did not benchmark managed services such as Azure SQL Database, Azure SQL Managed Instance or Amazon RDS for SQL Server. These numbers cannot predict performance on those services or isolate the cost of Docker.
+This test compares native PocketTSQL with SQL Server 2022 in Docker on the same Linux VM. The 2025 compatibility profile controls SQL behavior. We have no SQL Server 2025 performance measurement for this run. We did not benchmark managed services such as Azure SQL Database, Azure SQL Managed Instance or Amazon RDS for SQL Server. These numbers cannot predict performance on those services or isolate the cost of Docker.
 
 PocketTSQL is built for low-overhead, fast-starting OLTP and tight developer/CI feedback loops—especially compared to running Microsoft SQL Server inside Docker.
 
@@ -78,6 +78,16 @@ PocketTSQL's built-in Rust release suite ([`crates/pockettsql-server/tests/perf_
 | **64-connection concurrent `UPDATE`** | **102.3k QPS** | Natural Group Commit over SQLite WAL |
 
 ## Reproduce Locally (Linux or macOS)
+
+Run `./scripts/benchmark.sh --smoke` from the checkout with Rust and Go for a short sanity check. Omit the flag for the full native workload.
+
+For a new three-engine run, use an isolated Linux x86_64 host with Docker. Host networking can expose TCP port 14399. Restrict inbound traffic. If you accept the SQL Server Developer license terms, run the following command.
+
+```bash
+ACCEPT_EULA=Y ./scripts/benchmark.sh --compare
+```
+
+The script runs the same sustained workloads sequentially on native PocketTSQL and both SQL Server Docker images (2022 and 2025). Record both image digests and the PocketTSQL commit. Report all runs including failures. Cold start and memory measurements are separate.
 
 ### 1. Sustained 1M-row × 3 × 60s benchmark vs. SQL Server 2022
 

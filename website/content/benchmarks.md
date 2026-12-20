@@ -1,4 +1,4 @@
-This test compares native PocketTSQL with SQL Server 2022 in Docker on the same Linux VM. We did not benchmark managed services such as Azure SQL Database, Azure SQL Managed Instance or Amazon RDS for SQL Server. These numbers cannot predict performance on those services or isolate the cost of Docker.
+This test compares native PocketTSQL with SQL Server 2022 in Docker on the same Linux VM. The 2025 compatibility profile controls SQL behavior. We have no SQL Server 2025 performance measurement for this run. We did not benchmark managed services such as Azure SQL Database, Azure SQL Managed Instance or Amazon RDS for SQL Server. These numbers cannot predict performance on those services or isolate the cost of Docker.
 
 PocketTSQL completed about **59.3 million operations** with zero reported errors or timeouts in the sustained test. Both engines ran on the same Linux VM against one million rows with a secondary index.
 
@@ -44,6 +44,16 @@ The Linux server binary was 24 MiB. At idle PocketTSQL used 27.2 MiB of resident
 These results describe this dataset and hardware. Test your own transaction patterns before extrapolating. See the [recorded run and variance](https://github.com/Pouchware/pockettsql/blob/main/docs/performance.md).
 
 ## Reproduce the run
+
+Run `./scripts/benchmark.sh --smoke` from the checkout with Rust and Go for a short sanity check. Omit the flag for the full native workload.
+
+For a new three-engine run, use an isolated Linux x86_64 host with Docker. Host networking can expose TCP port 14399. Restrict inbound traffic. If you accept the SQL Server Developer license terms, run the following command.
+
+```bash
+ACCEPT_EULA=Y ./scripts/benchmark.sh --compare
+```
+
+The script runs the same sustained workloads sequentially on native PocketTSQL and both SQL Server Docker images (2022 and 2025). Record both image digests and the PocketTSQL commit. Report all runs including failures. Cold start and memory measurements are separate.
 
 Use a disposable database. The benchmark creates and populates its own test table. From the repository root, build the server and driver.
 

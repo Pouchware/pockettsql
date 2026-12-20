@@ -122,7 +122,7 @@ docker run --rm -p 127.0.0.1:14333:1433 -e MSSQL_SA_PASSWORD='LocalDemo42!' \
 
 ## Performance vs. SQL Server 2022 in Docker
 
-This test compares native PocketTSQL with SQL Server 2022 in Docker on the same Linux VM. We did not benchmark managed services such as Azure SQL Database, Azure SQL Managed Instance or Amazon RDS for SQL Server. These numbers cannot predict performance on those services or isolate the cost of Docker.
+This test compares native PocketTSQL with SQL Server 2022 in Docker on the same Linux VM. The 2025 compatibility profile controls SQL behavior. We have no SQL Server 2025 performance measurement for this run. We did not benchmark managed services such as Azure SQL Database, Azure SQL Managed Instance or Amazon RDS for SQL Server. These numbers cannot predict performance on those services or isolate the cost of Docker.
 
 With 64 clients, PocketTSQL served **148,104 point reads per second** versus **37,644** for SQL Server 2022 in Docker. The gap varied by workload. For concurrent updates the same setup measured **18,432** versus **13,686** operations per second.
 

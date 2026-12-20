@@ -920,3 +920,25 @@ fn limited_default_values_preserve_declared_defaults_and_rowid_names() {
     assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(rs) if
         rs.rows == vec![vec![SqlValue::Int(1),SqlValue::Int(17),SqlValue::Int(42)]])), "{out:?}");
 }
+
+#[test]
+fn invalid_pagination_does_not_write_the_entire_source() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE Pages(v INT); INSERT Pages VALUES(1),(2),(3); CREATE TABLE SinkPage(v INT)").unwrap();
+    for (offset, fetch, number) in [(-1, 1, 10742), (0, 0, 10744), (0, -1, 10744)] {
+        let sql = format!("DECLARE @off INT={offset}, @n INT={fetch};
+            INSERT SinkPage SELECT v FROM Pages ORDER BY v OFFSET @off ROWS FETCH NEXT @n ROWS ONLY");
+        assert_eq!(s.execute_batch(&sql).expect_err(&sql).number, number);
+    }
+    for (sql, number) in [
+        ("SELECT TOP (1) v FROM Pages ORDER BY v OFFSET 0 ROWS",10741),
+        ("SELECT v FROM Pages ORDER BY v OFFSET 0.5 ROWS",10743),
+        ("SELECT v FROM Pages ORDER BY v OFFSET 0 ROWS FETCH NEXT 0 ROWS ONLY",10744),
+    ] {
+        assert_eq!(s.execute_batch(sql).expect_err(sql).number, number, "{sql}");
+    }
+    let out = s.execute_batch("INSERT SinkPage SELECT v FROM Pages ORDER BY v OFFSET 1 ROW FETCH FIRST 1 ROW ONLY;
+        SELECT v FROM SinkPage").unwrap();
+    assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(rs) if rs.rows == vec![vec![SqlValue::Int(2)]])), "{out:?}");
+}

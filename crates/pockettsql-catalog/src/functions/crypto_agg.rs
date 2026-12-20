@@ -849,8 +849,8 @@ pub(super) fn register_batch3_udfs(conn: &Connection) -> rusqlite::Result<()> {
         };
         range.at(ctx.get(4)?).map_err(|e| tsql_udf_err(e.number, e.severity, e.state, e.message))
     })?;
-    for arity in [1, 2] {
-        conn.create_scalar_function("tsql_top_limit", arity, det, move |ctx| {
+    for (name, arity) in [("tsql_top_limit", 1), ("tsql_top_limit", 2), ("tsql_offset", 1), ("tsql_fetch", 1)] {
+        conn.create_scalar_function(name, arity, det, move |ctx| {
             use pockettsql_types::SqlValue;
             let value = match ctx.get_raw(0) {
                 ValueRef::Null => SqlValue::Null,
@@ -860,7 +860,15 @@ pub(super) fn register_batch3_udfs(conn: &Connection) -> rusqlite::Result<()> {
                 ValueRef::Blob(_) => return Err(tsql_udf_err(1060, 15, 1, "Invalid TOP row count.")),
             };
             let total = if arity == 2 { Some(ctx.get(1)?) } else { None };
-            value.top_count(total).map_err(|e| tsql_udf_err(e.number, e.severity, e.state, e.message))
+            match (name, value.top_count(total)) {
+                ("tsql_offset", Err(e)) if e.number == 1014 => Err(tsql_udf_err(
+                    10742, 15, 1, "The offset specified in a OFFSET clause may not be negative.")),
+                ("tsql_offset", Err(e)) if e.number == 1060 => Err(tsql_udf_err(
+                    10743, 15, 1, "The number of rows provided for a OFFSET clause must be an integer.")),
+                ("tsql_fetch", Ok(0) | Err(pockettsql_types::SqlError { number: 1014, .. })) =>
+                    Err(tsql_udf_err(10744, 15, 1, "The number of rows provided for a FETCH clause must be greater then zero.")),
+                (_, result) => result.map_err(|e| tsql_udf_err(e.number, e.severity, e.state, e.message)),
+            }
         })?;
     }
     conn.create_scalar_function("tsql_err_512", 0, det, |_ctx| {

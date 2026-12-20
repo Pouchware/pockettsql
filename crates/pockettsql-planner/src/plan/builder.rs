@@ -1439,7 +1439,7 @@ pub(super) fn build_plan_internal(
     let fetch_val = sel.fetch.as_ref().and_then(|f| eval_const_usize(f, vars));
     if (q.top.is_some() && top_limit.is_none())
         || (sel.offset.is_some() && eval_const_usize(sel.offset.as_ref().unwrap(), vars).is_none())
-        || (sel.fetch.is_some() && fetch_val.is_none())
+        || (sel.fetch.is_some() && fetch_val.is_none_or(|n| n == 0))
     {
         return None;
     }

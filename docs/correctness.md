@@ -596,3 +596,22 @@ counter commit, temporary counters or attached database writers.
 Warm debug Go UPDATE OUTPUT benchmark during Rust tests measured
 0.92/0.76 ms for a single row on 10k/50k and 130/511 ms for all rows.
 Mixed bulk results merit isolated measurements before release.
+
+### Open defect — in-flight token reuse across process death
+
+Five post-acknowledgment restart runs restored the original row and
+did not reuse the aborted token. Killing the server while the client
+still held the transaction open reproduced reuse in 3/3 exploratory
+runs and in the standalone probe. Original, exposed, restored and next
+were 1, 2, 1, 2. The row is restored correctly. The uncommitted watermark
+is lost with the write. This is a local concurrency risk. Live SQL Server
+comparison is still required.
+
+From tests/go-compat with the debug server built, run
+`POCKETTSQL_CRASH_PROBE=1 go test -run TestInFlightWatermarkCrash -count=3 .`.
+This opt-in failure is excluded from the default Go result. The probe
+kills only its own child inside an isolated test database. A recovery
+design must reserve durable non-overlapping ranges before exposing
+tokens, coordinate multiple openers, bound overflow and handle database
+rename, backup and restore. Merely adding one on startup can reuse the
+second token from an interrupted batch.

@@ -113,6 +113,9 @@ fn comparison_keys(values: &mut [BoundExpr], collation: Option<String>) {
 
 // SQLite stores exact decimals as text. Preserve the distinction at integer casts.
 pub(crate) fn conversion_source(source: &SqlType, target: &SqlType) -> &'static str {
+    if *source == SqlType::Date && matches!(target, SqlType::DateTime2(_)) {
+        return ", 'date'";
+    }
     if matches!(target, SqlType::Binary(_) | SqlType::VarBinary(_)) {
         return match source {
             SqlType::NChar(_) | SqlType::NVarChar(_) => ", 'unicode'",
@@ -139,7 +142,8 @@ pub(crate) fn branch_sql(sql: String, source: &SqlType, target: &SqlType) -> Str
         return sql;
     }
     if target.is_datetime() && (source.is_datetime() || source.is_string()) {
-        return format!("tsql_convert('{}', {sql}, 0, 0)", target.serialize_spec());
+        let hint = conversion_source(source, target);
+        return format!("tsql_convert('{}', {sql}, 0, 0{hint})", target.serialize_spec());
     }
     if target.is_numeric() && (source.is_numeric() || source.is_string()) {
         if target.is_integer() && source.is_integer() {

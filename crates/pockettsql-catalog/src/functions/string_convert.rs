@@ -2,6 +2,33 @@ use super::json_vector::{format_rows_as_json_udf, parse_vector_f32};
 use super::datetime::*;
 use super::*;
 
+// A typed DATE has no clock or offset. Canonical input can reuse its
+// validated date portion. Everything else must use the style-aware parser.
+fn date_midnight(target: &str, value: ValueRef<'_>) -> Option<Value> {
+    let scale = target.strip_prefix("DATETIME2(")?.strip_suffix(')')?.parse::<u8>().ok()?;
+    let date = value.as_str().ok()?;
+    let bytes = date.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-'
+        || !bytes.iter().enumerate().all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit()) {
+        return None;
+    }
+    let year = date[..4].parse().ok()?;
+    if year == 0 { return None; }
+    chrono::NaiveDate::from_ymd_opt(year, date[5..7].parse().ok()?, date[8..].parse().ok()?)?;
+    // The existing scale-7 storage formatter uses milliseconds for exact
+    // millisecond boundaries. Equality and set operations rely on that form.
+    let suffix = match scale {
+        0 => " 00:00:00",
+        1..=6 => &" 00:00:00.000000"[..10 + usize::from(scale)],
+        7 => " 00:00:00.000",
+        _ => return None,
+    };
+    let mut result = String::with_capacity(date.len() + suffix.len());
+    result.push_str(date);
+    result.push_str(suffix);
+    Some(Value::Text(result))
+}
+
 pub(super) fn register_string_and_convert_udfs(
     conn: &Connection,
     runtime: Arc<RwLock<SessionRuntimeInfo>>,
@@ -679,7 +706,7 @@ pub(super) fn register_string_and_convert_udfs(
         if ctx.len() < 2 {
             return Err(rusqlite::Error::UserFunctionError("tsql_convert requires >= 2 args".into()));
         }
-        let target: String = ctx.get(0)?;
+        let target = ctx.get_raw(0).as_str()?;
         let val = ctx.get_raw(1);
         let style = if ctx.len() >= 3 {
             ctx.get::<i64>(2).unwrap_or(0)
@@ -690,12 +717,15 @@ pub(super) fn register_string_and_convert_udfs(
         if matches!(val, ValueRef::Null) {
             return Ok(Value::Null);
         }
+        let source = if ctx.len() > 4 { ctx.get_raw(4).as_str()? } else { "" };
+        if source == "date" && style == 0 && let Some(midnight) = date_midnight(target, val) {
+            return Ok(midnight);
+        }
         let (dfmt, num_ra) = {
             let guard = rt_conv.read();
             (guard.dateformat.clone(), guard.numeric_roundabort)
         };
-        let source = if ctx.len() > 4 { ctx.get::<String>(4)? } else { String::new() };
-        match convert_value_with_style_fmt(&target, val, style, &dfmt, num_ra, &source) {
+        match convert_value_with_style_fmt(target, val, style, &dfmt, num_ra, source) {
             Ok(v) => Ok(v),
             Err(_) if is_try => Ok(Value::Null),
             Err(e) => Err(rusqlite::Error::UserFunctionError(e.into())),
@@ -1886,6 +1916,26 @@ fn multipart_identifier(input: &str) -> Option<Vec<String>> {
             None => return Some(parts),
             Some('.') => (),
             _ => return None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod date_conversion_tests {
+    use super::*;
+
+    #[test]
+    fn midnight_matches_full_formatter_at_each_scale() {
+        for scale in 0..=7 {
+            let target = format!("DATETIME2({scale})");
+            for input in ["0001-01-01", "1900-02-28", "2000-02-29", "9999-12-31"] {
+                let raw = ValueRef::Text(input.as_bytes());
+                let expected = convert_value_with_style_fmt(&target, raw, 0, "mdy", false, "").unwrap();
+                assert_eq!(date_midnight(&target, raw), Some(expected), "{target} {input}");
+            }
+        }
+        for input in ["1900-02-29", "0000-01-01", "2024-13-01", "20240101", "2024-01-01 12:00:00", "2024-0é-01"] {
+            assert!(date_midnight("DATETIME2(7)", ValueRef::Text(input.as_bytes())).is_none());
         }
     }
 }

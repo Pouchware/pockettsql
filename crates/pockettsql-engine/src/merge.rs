@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use pockettsql_binder::{
-    BindContext, ScopeColumn, bind_select, lower_expr, sql_value_to_sqlite_param, sqlite_ident,
+    BindContext, ScopeColumn, bind_select, checked_assignment, lower_expr, sql_value_to_sqlite_param, sqlite_ident,
     sqlite_value_to_sql_value,
 };
 use pockettsql_catalog::TableMeta;
@@ -24,25 +24,9 @@ pub fn execute_merge(
         .clone()
         .unwrap_or_else(|| m.target.table_name().to_string());
 
-    sess.conn()
-        .execute_batch("SAVEPOINT __pockettsql_merge")
-        .map_err(|e| sess.map_err(e))?;
-
-    let start = outputs.len();
-    let result = (|| {
-        let (src_alias, src_cols, src_rows) = materialize_merge_source(sess, &m.source)?;
-        execute_merge_inner(sess, m, &tgt_meta, &tgt_alias, &src_alias, &src_cols, &src_rows, outputs)?;
-        sess.conn().execute_batch("RELEASE SAVEPOINT __pockettsql_merge")
-            .map_err(|e| sess.map_err(e))
-    })();
-    if result.is_err() {
-        outputs.truncate(start);
-        if !sess.conn().is_autocommit() {
-            sess.conn().execute_batch("ROLLBACK TO SAVEPOINT __pockettsql_merge; RELEASE SAVEPOINT __pockettsql_merge")
-                .map_err(|e| sess.map_err(e))?;
-        }
-    }
-    result
+    // The dispatcher establishes the statement savepoint before source reads.
+    let (src_alias, src_cols, src_rows) = materialize_merge_source(sess, &m.source)?;
+    execute_merge_inner(sess, m, &tgt_meta, &tgt_alias, &src_alias, &src_cols, &src_rows, outputs)
 }
 
 enum PendingMerge<'a> {
@@ -480,8 +464,13 @@ fn apply_merge_update(
             .iter()
             .position(|c| c.name.eq_ignore_ascii_case(col_name))
             .ok_or_else(|| SqlError::invalid_column(col_name))?;
+        let col = &tgt_meta.columns[cidx];
+        if col.is_identity {
+            return Err(SqlError::new(8102, 16, 1, format!("Cannot update identity column '{}'.", col.name)));
+        }
         let be = lower_expr(expr, &mut ctx, &scope)?;
-        eval_proj.push(be.sql);
+        eval_proj.push(checked_assignment(be, &col.sql_type, &tgt_meta.schema_name,
+            &tgt_meta.table_name, &col.name, &mut ctx));
         target_col_indices.push(cidx);
     }
 
@@ -561,11 +550,12 @@ fn apply_merge_insert(
     values: &[Expr],
 ) -> Result<(i64, Vec<SqlValue>), SqlError> {
     let key = tgt_meta.storage_rowid()?;
+    sess.validate_identity_insert(tgt_meta, columns)?;
     let target_cols: Vec<_> = if columns.is_empty() {
         tgt_meta
             .columns
             .iter()
-            .filter(|c| !c.is_identity)
+            .filter(|c| !c.is_identity && !c.is_computed && c.sql_type != SqlType::RowVersion)
             .cloned()
             .collect()
     } else {
@@ -592,8 +582,10 @@ fn apply_merge_insert(
     let mut ctx = BindContext::new(sess.conn(), sess);
     ctx.params = params;
     let mut eval_proj = Vec::with_capacity(values.len());
-    for v in values {
-        eval_proj.push(lower_expr(v, &mut ctx, &scope)?.sql);
+    for (v, col) in values.iter().zip(&target_cols) {
+        let be = lower_expr(v, &mut ctx, &scope)?;
+        eval_proj.push(checked_assignment(be, &col.sql_type, &tgt_meta.schema_name,
+            &tgt_meta.table_name, &col.name, &mut ctx));
     }
 
     let eval_sql = format!(
@@ -603,7 +595,7 @@ fn apply_merge_insert(
     );
     let sqlite_params: Vec<rusqlite::types::Value> =
         ctx.params.iter().map(sql_value_to_sqlite_param).collect();
-    let ins_vals: Vec<SqlValue> = {
+    let mut ins_vals: Vec<SqlValue> = {
         let mut stmt = sess.conn().prepare(&eval_sql).map_err(|e| sess.map_err(e))?;
         let mut rows = stmt
             .query(rusqlite::params_from_iter(sqlite_params.iter()))
@@ -620,8 +612,15 @@ fn apply_merge_insert(
         vals
     };
 
-    let col_names: Vec<String> = target_cols.iter().map(|c| sqlite_ident(&c.name)).collect();
-    let placeholders: Vec<String> = (1..=target_cols.len()).map(|i| format!("?{i}")).collect();
+    let mut col_names: Vec<String> = target_cols.iter().map(|c| sqlite_ident(&c.name)).collect();
+    if let Some(id) = tgt_meta.custom_identity()
+        && !target_cols.iter().any(|c| c.is_identity)
+    {
+        let value = sess.identity_range(tgt_meta, id)?.at(0)?;
+        col_names.push(sqlite_ident(&id.name));
+        ins_vals.push(SqlValue::BigInt(value));
+    }
+    let placeholders: Vec<String> = (1..=col_names.len()).map(|i| format!("?{i}")).collect();
     let ins_sql = format!(
         "INSERT INTO {} ({}) VALUES ({})",
         sqlite_ident(&tgt_meta.physical_name),
@@ -634,9 +633,6 @@ fn apply_merge_insert(
         .execute(&ins_sql, rusqlite::params_from_iter(ins_params.iter()))
         .map_err(|e| sess.map_err(e))?;
     let rowid = sess.conn().last_insert_rowid();
-    if tgt_meta.columns.iter().any(|c| c.is_identity) {
-        sess.set_last_identity(rowid);
-    }
 
     let tgt_col_list: Vec<String> = tgt_meta
         .columns
@@ -649,7 +645,12 @@ fn apply_merge_insert(
         sqlite_ident(&tgt_meta.physical_name)
     );
     let read = query_target_rows(sess, &read_sql, &[SqlValue::BigInt(rowid)], tgt_meta)?;
-    read.into_iter().next().ok_or_else(|| SqlError::internal("MERGE insert target disappeared."))
+    let inserted = read.into_iter().next().ok_or_else(|| SqlError::internal("MERGE insert target disappeared."))?;
+    if let Some(pos) = tgt_meta.columns.iter().position(|c| c.is_identity) {
+        let identity = inserted.1[pos].as_i64()?.ok_or_else(|| SqlError::internal("Missing MERGE identity."))?;
+        sess.set_last_identity(identity);
+    }
+    Ok(inserted)
 }
 
 fn describe_merge_output(

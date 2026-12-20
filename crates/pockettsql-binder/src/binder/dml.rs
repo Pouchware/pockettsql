@@ -1359,7 +1359,7 @@ fn lower_output_clause(
     Ok((ret_parts.join(", "), out_cols))
 }
 
-fn checked_assignment(
+pub fn checked_assignment(
     input: crate::expr::BoundExpr,
     col_type: &SqlType,
     schema_name: &str,

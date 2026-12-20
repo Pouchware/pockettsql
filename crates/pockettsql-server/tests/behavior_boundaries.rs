@@ -1024,3 +1024,34 @@ fn merge_matches_against_the_original_target_and_rejects_repeated_actions() {
     let expected: Vec<_> = [30,30,40].into_iter().map(|v| vec![SqlValue::Int(2),SqlValue::Int(v)]).collect();
     assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(rs) if rs.rows==expected)), "{out:?}");
 }
+
+#[test]
+fn merge_assignments_share_identity_capacity_and_transaction_boundaries() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE MergeLimits(id INT IDENTITY(10,3), k INT, v NVARCHAR(2));
+        INSERT MergeLimits(k,v) VALUES(1,N'ok')").unwrap();
+    for (sql, number) in [
+        ("MERGE MergeLimits t USING (VALUES(1)) s(k) ON t.k=s.k WHEN MATCHED THEN UPDATE SET id=1;",8102),
+        ("MERGE MergeLimits t USING (VALUES(2)) s(k) ON t.k=s.k WHEN NOT MATCHED THEN INSERT(id,k) VALUES(2,s.k);",544),
+    ] {
+        assert_eq!(s.execute_batch(sql).expect_err(sql).number, number);
+    }
+    for sql in [
+        "MERGE MergeLimits t USING (VALUES(1)) s(k) ON t.k=s.k WHEN MATCHED THEN UPDATE SET v=N'abc';",
+        "MERGE MergeLimits t USING (VALUES(1,N'a'),(2,N'abc')) s(k,v) ON t.k=s.k
+          WHEN MATCHED THEN UPDATE SET v=s.v WHEN NOT MATCHED THEN INSERT(k,v) VALUES(s.k,s.v);",
+    ] {
+        assert!(matches!(s.execute_batch(sql).expect_err(sql).number, 8152 | 2628));
+    }
+    let out = s.execute_batch("BEGIN TRAN;
+        MERGE MergeLimits t USING (VALUES(2),(3)) s(k) ON t.k=s.k WHEN NOT MATCHED THEN INSERT(k) VALUES(s.k);
+        SELECT CAST(SCOPE_IDENTITY() AS INT); ROLLBACK;
+        SELECT id,k,v FROM MergeLimits").unwrap();
+    let results: Vec<_> = out.iter().filter_map(|o| match o {
+        ExecOutput::ResultSet(rs) => Some(rs.rows.clone()),
+        _ => None,
+    }).collect();
+    assert_eq!(results, [vec![vec![SqlValue::Int(16)]],
+        vec![vec![SqlValue::Int(10),SqlValue::Int(1),SqlValue::String("ok".into())]]]);
+}

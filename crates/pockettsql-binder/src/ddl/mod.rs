@@ -98,7 +98,48 @@ pub fn execute_drop_schema(conn: &Connection, name: &str, if_exists: bool) -> Re
 }
 
 pub fn execute_create_table(conn: &Connection, stmt: &CreateTableStmt) -> Result<(), SqlError> {
-    atomic_ddl(conn, || create_table_inner(conn, stmt))
+    create_table_with_initial_rows(conn, stmt, &[])
+}
+
+/// SELECT INTO copies stored column values before enabling generated
+/// writes. Never publish a table with only a prefix of the source rows.
+pub fn create_table_with_initial_rows(
+    conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<SqlValue>],
+) -> Result<(), SqlError> {
+    atomic_ddl(conn, || create_table_inner(conn, stmt, rows))
+}
+
+pub fn seed_copied_stamps(conn: &Connection, temporary: bool, rows: &[Vec<SqlValue>], index: usize) -> Result<(), SqlError> {
+    let mut floor = 0;
+    for row in rows {
+        match &row[index] {
+            SqlValue::Null => continue,
+            SqlValue::Binary(bytes) => {
+                let raw = bytes.as_slice().try_into().map_err(|_| SqlError::internal("Invalid ROWVERSION width."))?;
+                let token = i64::try_from(u64::from_be_bytes(raw))
+                    .map_err(|_| SqlError::arithmetic_overflow("ROWVERSION exceeds storage range."))?;
+                floor = floor.max(token);
+            }
+            _ => return Err(SqlError::internal("Invalid ROWVERSION representation.")),
+        }
+    }
+    if floor > 0 { pockettsql_catalog::schema::advance_rowversion(conn, temporary, floor)?; }
+    Ok(())
+}
+
+pub fn populate_new_table(
+    conn: &Connection, phys: &str, columns: &[ColumnDef], rows: &[Vec<SqlValue>],
+) -> Result<(), SqlError> {
+    if rows.is_empty() { return Ok(()); }
+    let names = columns.iter().map(|c| sqlite_ident(&c.name)).collect::<Vec<_>>().join(",");
+    let params = vec!["?"; columns.len()].join(",");
+    let sql = format!("INSERT INTO {} ({names}) VALUES ({params})", sqlite_table_ref(phys));
+    let mut insert = conn.prepare(&sql).map_err(|e| SqlError::internal(e.to_string()))?;
+    for row in rows {
+        insert.execute(rusqlite::params_from_iter(row.iter().map(crate::lower::sql_value_to_sqlite_param)))
+            .map_err(|e| SqlError::internal(e.to_string()))?;
+    }
+    Ok(())
 }
 
 fn primary_key(
@@ -125,7 +166,7 @@ fn primary_key(
     Ok((names, name))
 }
 
-fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt) -> Result<(), SqlError> {
+fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<SqlValue>]) -> Result<(), SqlError> {
     let schema_name = stmt.name.schema_name().unwrap_or("dbo");
     let table_name = stmt.name.table_name();
 
@@ -537,11 +578,14 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt) -> Result<(), S
         }
     }
 
+    populate_new_table(conn, &phys, &stmt.columns, rows)?;
+
     // Auto-increment ROWVERSION / TIMESTAMP triggers
-    for col in &stmt.columns {
+    for (index, col) in stmt.columns.iter().enumerate() {
         if matches!(col.sql_type, SqlType::RowVersion) {
             let key = pockettsql_catalog::schema::storage_rowid(stmt.columns.iter().map(|c| c.name.as_str()))?;
             pockettsql_catalog::schema::install_rowversion(conn, &phys, &col.name, key, false)?;
+            seed_copied_stamps(conn, false, rows, index)?;
         }
     }
 

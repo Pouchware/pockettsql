@@ -4,6 +4,16 @@ use super::format_mstvf::*;
 use super::helpers::*;
 use super::*;
 
+fn create_copy(
+    conn: &Connection, dest: &ObjectName, columns: Vec<ColumnDef>, rows: &[Vec<SqlValue>],
+) -> Result<(), SqlError> {
+    let ct = CreateTableStmt {
+        name: dest.clone(), columns, constraints: Vec::new(),
+        period_system_time: None, system_versioning: false, history_table: None, filegroup: None,
+    };
+    pockettsql_binder::ddl::create_table_with_initial_rows(conn, &ct, rows)
+}
+
 fn handles_event(t: &TriggerMeta, event: TriggerEvent) -> bool {
     !t.is_disabled && match event {
         TriggerEvent::Insert => t.on_insert,
@@ -93,7 +103,7 @@ impl Session {
             col_defs.push(ColumnDef {
                 name: cname,
                 sql_type: c.sql_type.clone(),
-                nullable: Some(true),
+                nullable: Some(c.nullable),
                 identity: None,
                 default: None,
                 is_primary_key: false,
@@ -114,46 +124,27 @@ impl Session {
             });
         }
 
+        let count = i32::try_from(rs.rows.len())
+            .map_err(|_| SqlError::arithmetic_overflow("SELECT INTO row count exceeds INT."))?;
         let dest_name = dest.table_name();
-        let meta = if dest.parts.len() == 1 && (dest_name.starts_with('#') || dest_name.starts_with('@')) {
-            self.create_temp_snapshot(dest_name, &col_defs)?
-        } else {
-            let ct = CreateTableStmt {
-                name: dest.clone(),
-                columns: col_defs,
-                constraints: Vec::new(),
-                period_system_time: None,
-                system_versioning: false,
-                history_table: None,
-                filegroup: None,
-            };
-            execute_create_table(&self.conn, &ct)?;
-            self.resolve_user_table(dest)?
-        };
-
-        if !rs.rows.is_empty() && !meta.columns.is_empty() {
-            let cols_sql: Vec<String> = meta.columns.iter().map(|c| sqlite_ident(&c.name)).collect();
-            let placeholders: Vec<String> = (1..=meta.columns.len()).map(|i| format!("?{i}")).collect();
-            let ins_sql = format!(
-                "INSERT INTO {} ({}) VALUES ({})",
-                sqlite_ident(&meta.physical_name),
-                cols_sql.join(", "),
-                placeholders.join(", ")
-            );
-            let mut stmt = self
-                .conn
-                .prepare(&ins_sql)
-                .map_err(|e| self.map_sqlite_err(e))?;
-            for row in &rs.rows {
-                let params: Vec<rusqlite::types::Value> =
-                    row.iter().map(sql_value_to_sqlite_param).collect();
-                stmt.execute(rusqlite::params_from_iter(params.iter()))
-                    .map_err(|e| self.map_sqlite_err(e))?;
+        if dest.parts.len() == 1 && dest_name.starts_with("##") {
+            if self.trancount > 0 {
+                return Err(SqlError::internal("Transactional SELECT INTO a global temporary table is unsupported."));
             }
+            let runtime = Arc::new(RwLock::new(SessionRuntimeInfo::new("tempdb", &self.runtime.read().login_name)));
+            let (_, conn) = self.instance.open_database_connection("tempdb", runtime)?;
+            create_copy(&conn, dest, col_defs, &rs.rows)?;
+        } else if dest.parts.len() == 1 && (dest_name.starts_with('#') || dest_name.starts_with('@')) {
+            self.create_temp_storage(dest_name, &col_defs, &[], Some(&rs.rows))?;
+        } else {
+            if dest.db_name().is_some_and(|db| !db.eq_ignore_ascii_case(&self.current_db())) {
+                return Err(SqlError::internal("Cross-database SELECT INTO is unsupported."));
+            }
+            create_copy(&self.conn, dest, col_defs, &rs.rows)?;
         }
 
-        let count = rs.rows.len() as u64;
-        self.rowcount = count as i32;
+        self.rowcount = count;
+        let count = u64::try_from(count).expect("nonnegative row count");
         if !self.nocount {
             outputs.push(ExecOutput::RowCount {
                 count,

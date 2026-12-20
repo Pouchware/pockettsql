@@ -1158,10 +1158,27 @@ impl Session {
         bound: &pockettsql_binder::BoundWrite,
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
-        self.run_bound_write_capturing_identity(bound, outputs, None)
+        self.execute_bound_write(bound, outputs, None)
     }
 
     pub(super) fn run_bound_write_capturing_identity(
+        &mut self,
+        bound: &pockettsql_binder::BoundWrite,
+        outputs: &mut Vec<ExecOutput>,
+        explicit: Option<&ColumnCatalogMeta>,
+    ) -> Result<(), SqlError> {
+        // Hidden RETURNING performs a write followed by fallible decoding
+        // even when the public statement has no OUTPUT. Enter the same
+        // transaction/savepoint boundary before SQLite takes its first step.
+        if explicit.is_some() && bound.output_columns.is_empty() {
+            return self.with_write_scope(true, outputs, |session, out| {
+                session.execute_bound_write(bound, out, explicit)
+            });
+        }
+        self.execute_bound_write(bound, outputs, explicit)
+    }
+
+    fn execute_bound_write(
         &mut self,
         bound: &pockettsql_binder::BoundWrite,
         outputs: &mut Vec<ExecOutput>,

@@ -517,3 +517,20 @@ are both 88. TypedOracleTests records both values for comparison with
 live SQL Server. Identity order between rows in one capture is not
 assumed. Pending checks include failed-statement gaps, nested triggers,
 temporary destinations, rollback schedules and concurrent writers.
+
+### Private RETURNING transaction boundary
+
+The first full suite after adding explicit identity capture exposed an
+autocommit regression. The migration test found 250 persisted rows after
+failure of a second insert. A private RETURNING still needs the same
+statement savepoint and outer transaction enrollment as public OUTPUT.
+Enter the shared write scope before executing it. The unchanged migration
+test and a new named-savepoint rollback case now pass locally.
+
+A debug SQLCMD probe of UPDATE OUTPUT INTO with custom destination IDs
+verified counts and sums for 10k and 50k rows. With a concurrent test
+suite, medians of three end-to-end samples were 211 ms and 1276 ms.
+Sampled peak server RSS was 68368 and 86288 KiB. A single matching row
+on 50k took 145 ms versus 102 ms for plain UPDATE. These include client
+startup and sampling delays and are not release benchmarks. Profile
+the full UPDATE preimage scan and per-row projection on isolated hardware.

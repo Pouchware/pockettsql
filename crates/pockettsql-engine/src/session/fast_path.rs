@@ -1403,6 +1403,9 @@ pub(super) fn bind_fast_rpc_param_raw(
     // Only borrow prefixes also selected by typed assignment.
     match fv {
         FastRpcVal::Null => return Ok(unsafe { rusqlite::ffi::sqlite3_bind_null(stmt, bind_idx) }),
+        FastRpcVal::Int(i) if sql_type.accepts_integer_storage(i) => {
+            return Ok(unsafe { rusqlite::ffi::sqlite3_bind_int64(stmt, bind_idx, i) });
+        }
         FastRpcVal::Str(s) => {
             if let Some(prefix) = sql_type.variable_text_prefix(s) {
                 return Ok(bind_raw_text(stmt, bind_idx, prefix, false));
@@ -1456,7 +1459,12 @@ unsafe fn read_fast_cell_direct<'a>(
     }
     match kind {
         FastColKind::Int if col_ty == ffi::SQLITE_INTEGER => {
-            numeric_cell(rusqlite::types::ValueRef::Integer(unsafe { ffi::sqlite3_column_int64(raw_stmt, col_idx) }), expected)
+            let i = unsafe { ffi::sqlite3_column_int64(raw_stmt, col_idx) };
+            if expected.accepts_integer_storage(i) {
+                Ok(FastCellRef::Int(i))
+            } else {
+                numeric_cell(rusqlite::types::ValueRef::Integer(i), expected)
+            }
         }
         FastColKind::Text if col_ty == ffi::SQLITE_TEXT => {
             let ptr = unsafe { ffi::sqlite3_column_text(raw_stmt, col_idx) };

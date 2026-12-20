@@ -18,25 +18,35 @@ fn overflow(ty: &SqlType) -> SqlError {
 }
 
 impl SqlType {
+    /// Whether a physical i64 can be passed through unchanged. BIT requires
+    /// normalization, so only canonical 0 and 1 qualify.
+    #[inline(always)]
+    pub fn accepts_integer_storage(&self, v: i64) -> bool {
+        match self {
+            Self::TinyInt => u8::try_from(v).is_ok(),
+            Self::SmallInt => i16::try_from(v).is_ok(),
+            Self::Int | Self::Null => i32::try_from(v).is_ok(),
+            Self::BigInt => true,
+            Self::Bit => matches!(v, 0 | 1),
+            _ => false,
+        }
+    }
+
     #[inline]
     pub fn checked_integer(&self, v: i64) -> Result<SqlValue, SqlError> {
-        match self {
-            Self::TinyInt => u8::try_from(v)
-                .map(SqlValue::TinyInt)
-                .map_err(|_| overflow(self)),
-            Self::SmallInt => i16::try_from(v)
-                .map(SqlValue::SmallInt)
-                .map_err(|_| overflow(self)),
-            Self::Int | Self::Null => i32::try_from(v)
-                .map(SqlValue::Int)
-                .map_err(|_| overflow(self)),
-            Self::BigInt => Ok(SqlValue::BigInt(v)),
-            Self::Bit => Ok(SqlValue::Bit(v != 0)),
-            _ => Err(SqlError::conversion_failed(
-                &v.to_string(),
-                self.sql_server_name(),
-            )),
+        if *self == Self::Bit {
+            return Ok(SqlValue::Bit(v != 0));
         }
+        if !self.accepts_integer_storage(v) {
+            return Err(overflow(self));
+        }
+        Ok(match self {
+            Self::TinyInt => SqlValue::TinyInt(v as u8),
+            Self::SmallInt => SqlValue::SmallInt(v as i16),
+            Self::Int | Self::Null => SqlValue::Int(v as i32),
+            Self::BigInt => SqlValue::BigInt(v),
+            _ => return Err(SqlError::conversion_failed(&v.to_string(), self.sql_server_name())),
+        })
     }
 
     pub fn checked_decimal(&self, value: SqlDecimal) -> Result<SqlDecimal, SqlError> {

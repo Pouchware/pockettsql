@@ -307,7 +307,7 @@ pub fn finalize_target_database(
             }
             let ddl = emit_create_index(&t.schema, &t.name, idx);
             if let Err(e) = sess.execute_batch(&ddl) {
-                if strict_modules {
+                if idx.is_unique || strict_modules {
                     return Err(e);
                 }
                 warnings.push(MigrationWarning {
@@ -323,16 +323,7 @@ pub fn finalize_target_database(
     for t in &db.tables {
         for fk in &t.foreign_keys {
             let ddl = emit_add_fk(&t.schema, &t.name, fk);
-            if let Err(e) = sess.execute_batch(&ddl) {
-                if strict_modules {
-                    return Err(e);
-                }
-                warnings.push(MigrationWarning {
-                    category: "fk_create".to_string(),
-                    object_name: format!("{}.{}.{}", t.schema, t.name, fk.name),
-                    message: e.message,
-                });
-            }
+            sess.execute_batch(&ddl)?;
         }
     }
 

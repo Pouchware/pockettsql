@@ -162,6 +162,7 @@ async fn seed_live_source_server(port: u16) {
     client.query("CREATE DATABASE HrDb;").await.unwrap();
     client.query("USE HrDb;").await.unwrap();
     client.query("CREATE TABLE dbo.Events (Id INT PRIMARY KEY, Kind INT);").await.unwrap();
+    client.query("CREATE UNIQUE INDEX IX_Early ON dbo.Events(Kind) WHERE Id < 7;").await.unwrap();
     client.query("CREATE TABLE dbo.Samples (Kind INT, Note NVARCHAR(8));").await.unwrap();
     for start in (0..2003).step_by(250) {
         let ids = start..(start + 250).min(2003);
@@ -244,6 +245,9 @@ fn verify_migrated_shop_db(data_dir: &std::path::Path) {
 
     // 5. Second database HrDb exists cleanly
     let mut hr_sess = engine.open_session("HrDb", "sa").unwrap();
+    hr_sess.execute_batch("INSERT INTO dbo.Events VALUES (2100, 0);").unwrap();
+    let duplicate = hr_sess.execute_batch("INSERT INTO dbo.Events VALUES (-1, 0);").unwrap_err();
+    assert!(matches!(duplicate.number, 2601 | 2627), "{duplicate}");
     let hr_out = hr_sess
         .execute_batch("SELECT FullName FROM dbo.Employees ORDER BY EmpId;")
         .unwrap();

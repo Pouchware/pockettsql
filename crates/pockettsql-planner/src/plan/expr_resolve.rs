@@ -760,7 +760,7 @@ pub(super) fn infer_expr_type(expr: &Expr, rels: &[RelScanSpec]) -> (SqlType, bo
                     .iter()
                     .find(|c| c.name.eq_ignore_ascii_case(&parts[1]))
             {
-                return (c.sql_type.clone(), c.nullable);
+                return (c.sql_type.clone(), r.null_extended || c.nullable);
             }
             (SqlType::NVarChar(None), true)
         }

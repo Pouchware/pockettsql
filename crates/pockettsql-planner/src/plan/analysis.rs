@@ -28,7 +28,7 @@ pub(super) fn expand_select_items(
                         let expr = Expr::CompoundIdent(vec![r.alias_lower.clone(), col_low]);
                         items.push((
                             expr,
-                            ColumnMeta::new(c.name.clone(), c.sql_type.clone(), c.nullable, c.is_identity),
+                            ColumnMeta::new(c.name.clone(), c.sql_type.clone(), r.null_extended || c.nullable, c.is_identity),
                         ));
                     }
                 }
@@ -51,7 +51,7 @@ pub(super) fn expand_select_items(
                     let expr = Expr::CompoundIdent(vec![r.alias_lower.clone(), col_low]);
                     items.push((
                         expr,
-                        ColumnMeta::new(c.name.clone(), c.sql_type.clone(), c.nullable, c.is_identity),
+                        ColumnMeta::new(c.name.clone(), c.sql_type.clone(), r.null_extended || c.nullable, c.is_identity),
                     ));
                 }
             }

@@ -1890,3 +1890,27 @@ fn identity_metadata_comes_from_bound_projection_origin() {
     assert!(sets[2].columns[0].is_identity);
     assert_eq!(sets[2].rows[1][0],SqlValue::Int(32));
 }
+
+#[test]
+fn outer_join_nullability_follows_preserved_sides() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE KeysA(k INT NOT NULL); INSERT KeysA VALUES(1),(2)").unwrap();
+    for (join, expected, rows) in [
+        ("LEFT", [false, true], 2),
+        ("RIGHT", [true, false], 2),
+        ("FULL", [true, true], 4),
+        ("INNER", [false, false], 0),
+    ] {
+        let sql = format!("SELECT a.k AS lhs,b.k AS rhs FROM KeysA a {join} JOIN KeysA b ON a.k=b.k+9");
+        let out = s.execute_batch(&sql).unwrap();
+        let rs = out.iter().find_map(|o| match o {
+            ExecOutput::ResultSet(r) => Some(r), _ => None,
+        }).unwrap();
+        assert_eq!(rs.columns.iter().map(|c| c.nullable).collect::<Vec<_>>(), expected, "{join}");
+        assert_eq!(rs.rows.len(), rows, "{join}");
+        for row in &rs.rows {
+            assert_eq!(row.iter().filter(|v| matches!(v, SqlValue::Null)).count(), 1);
+        }
+    }
+}

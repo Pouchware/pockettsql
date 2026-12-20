@@ -317,12 +317,14 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt) -> Result<(), Sql
                             [],
                             |r| r.get(0),
                         )
-                        .unwrap_or(0);
+                        .map_err(storage_error)?;
                     if has_null != 0 {
                         return Err(SqlError::cannot_insert_null(&col.name, table));
                     }
                 }
-                validate_alter_column_existing_rows(conn, &meta.physical_name, &existing.name, &eff_ty)?;
+                validate_alter_column_existing_rows(
+                    conn, &meta.physical_name, &existing.name, &existing.sql_type, &eff_ty,
+                )?;
                 let (prec, scale) = &eff_ty.precision_and_scale();
                 let is_nullable = match eff_nullable {
                     Some(b) => b,
@@ -1215,16 +1217,12 @@ fn validate_alter_column_existing_rows(
     conn: &Connection,
     physical_table: &str,
     col_name: &str,
+    source_ty: &SqlType,
     target_ty: &SqlType,
 ) -> Result<(), SqlError> {
-    let range: Option<(i64, i64, &'static str)> = match target_ty {
-        SqlType::TinyInt => Some((0, 255, "tinyint")),
-        SqlType::SmallInt => Some((i16::MIN as i64, i16::MAX as i64, "smallint")),
-        SqlType::Int => Some((i32::MIN as i64, i32::MAX as i64, "int")),
-        _ => None,
-    };
+    let integer = matches!(target_ty, SqlType::TinyInt | SqlType::SmallInt | SqlType::Int | SqlType::BigInt);
     let is_dt_check = matches!(target_ty, SqlType::DateTime | SqlType::SmallDateTime);
-    if range.is_none() && !is_dt_check {
+    if !integer && !is_dt_check {
         return Ok(());
     }
 
@@ -1245,41 +1243,14 @@ fn validate_alter_column_existing_rows(
         let v = row
             .get_ref(0)
             .map_err(|e| SqlError::internal(e.to_string()))?;
-        if let Some((lo, hi, tname)) = range {
-            let num_opt: Option<i128> = match v {
-                rusqlite::types::ValueRef::Integer(i) => Some(i as i128),
-                rusqlite::types::ValueRef::Real(f) => {
-                    if f.is_finite() {
-                        Some(f.trunc() as i128)
-                    } else {
-                        None
-                    }
-                }
-                rusqlite::types::ValueRef::Text(b) => {
-                    let s = std::str::from_utf8(b).unwrap_or("").trim();
-                    s.parse::<i128>().ok().or_else(|| {
-                        s.parse::<f64>()
-                            .ok()
-                            .filter(|f| f.is_finite())
-                            .map(|f| f.trunc() as i128)
-                    })
-                }
-                _ => None,
-            };
-            if let Some(n) = num_opt
-                && (n < lo as i128 || n > hi as i128)
-            {
-                return Err(SqlError::new(
-                    220,
-                    16,
-                    1,
-                    format!("Arithmetic overflow error for data type {tname}."),
-                ));
-            }
+        if integer {
+            // A decimal stored as text and a varchar containing digits have distinct
+            // conversion rules. Decode using the old catalog before checking the new type.
+            crate::lower::sqlite_value_to_sql_value(v, source_ty)?.coerce_numeric(target_ty)?;
         } else if is_dt_check
             && let rusqlite::types::ValueRef::Text(b) = v
         {
-            let s = std::str::from_utf8(b).unwrap_or("").trim();
+            let s = crate::lower::storage_text(b, target_ty)?.trim();
             if let Some(dt) = parse_datetime_any(s) {
                 let y = dt.year();
                 if matches!(target_ty, SqlType::DateTime) && !(1753..=9999).contains(&y) {

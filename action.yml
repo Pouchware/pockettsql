@@ -1,0 +1,12 @@
+name: Setup PocketTSQL
+description: Install the PocketTSQL server and migration CLI for SQL Server driver tests.
+author: Pouchware
+branding:
+  icon: database
+  color: orange
+runs:
+  using: composite
+  steps:
+    - name: Install matching PocketTSQL release
+      shell: bash
+      run: python3 -I "$GITHUB_ACTION_PATH/distribution/setup.py"

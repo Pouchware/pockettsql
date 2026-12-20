@@ -27,4 +27,4 @@ if (answers.Single() != input) throw new Exception("Unexpected result");
 
 ## Validate your migrations
 
-Run the same migration chain against a fresh database on each engine. Compare column types, defaults and generated values before testing your application queries. Keep a [SQL Server test stage](/compare/testcontainers/) for provider-specific behavior. See the [EF Core migration tests](https://github.com/PocketTSQL/pockettsql/tree/main/tests/dotnet-compat).
+Run the same migration chain against a fresh database on each engine. Compare column types, defaults and generated values before testing your application queries. Keep a [SQL Server test stage](/compare/testcontainers/) for provider-specific behavior. See the [EF Core migration tests](https://github.com/Pouchware/pockettsql/tree/main/tests/dotnet-compat).

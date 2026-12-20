@@ -26,4 +26,4 @@ Run `node check.mjs`. A successful process exits silently. Use these unencrypted
 
 ## Isolate parallel workers
 
-Give each test worker a separate port and pool. Close the pool before stopping its server so a later test cannot reuse a connection to an earlier instance. For a runnable suite, see the [Node.js driver tests](https://github.com/PocketTSQL/pockettsql/tree/main/tests/node-compat).
+Give each test worker a separate port and pool. Close the pool before stopping its server so a later test cannot reuse a connection to an earlier instance. For a runnable suite, see the [Node.js driver tests](https://github.com/Pouchware/pockettsql/tree/main/tests/node-compat).

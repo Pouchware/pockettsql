@@ -39,7 +39,7 @@ The Linux server binary was 24 MiB. At idle PocketTSQL used 27.2 MiB of resident
 - Microsoft go-mssqldb 1.8.0 over loopback TCP, encryption disabled, 64 prewarmed connections.
 - One million accounts with a primary key on `id` and a secondary index on `customer_id`.
 
-These results describe this dataset and hardware. Test your own transaction patterns before extrapolating. See the [recorded run and variance](https://github.com/PocketTSQL/pockettsql/blob/main/docs/performance.md).
+These results describe this dataset and hardware. Test your own transaction patterns before extrapolating. See the [recorded run and variance](https://github.com/Pouchware/pockettsql/blob/main/docs/performance.md).
 
 ## Reproduce the run
 
@@ -58,4 +58,4 @@ Once the server is listening, run the driver in a second terminal.
 /tmp/pockettsql-bench --mode sustained --rows 1000000 --runs 3 --duration 60s --warmup 10s --port 14398 --password 'BenchPass123!' --label "PocketTSQL (WAL full)"
 ```
 
-See the [benchmark guide](https://github.com/PocketTSQL/pockettsql/blob/main/docs/performance.md) for the Docker comparison and other platforms.
+See the [benchmark guide](https://github.com/Pouchware/pockettsql/blob/main/docs/performance.md) for the Docker comparison and other platforms.

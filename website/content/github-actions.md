@@ -1,4 +1,4 @@
-The example runs the existing [Go driver suite](https://github.com/PocketTSQL/pockettsql/tree/main/tests/go-compat) on a Linux runner. Each job builds its own binary. The test fixture picks a port, launches the server and waits for a connection.
+The example runs the existing [Go driver suite](https://github.com/Pouchware/pockettsql/tree/main/tests/go-compat) on a Linux runner. Each job builds its own binary. The test fixture picks a port, launches the server and waits for a connection.
 
 ## Run the suite in a fork
 

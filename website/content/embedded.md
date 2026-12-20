@@ -25,4 +25,4 @@ cargo run --locked -p pockettsql-engine --example hello
 
 The output contains the integer 42. Keep the instance alive to preserve its data and reuse the session for session-scoped state. Handle errors in application code instead of using the example’s `unwrap()` calls.
 
-For examples covering transactions, stored procedures and decimal values, see the [engine integration tests](https://github.com/PocketTSQL/pockettsql/blob/main/crates/pockettsql-engine/tests/engine_core_test.rs).
+For examples covering transactions, stored procedures and decimal values, see the [engine integration tests](https://github.com/Pouchware/pockettsql/blob/main/crates/pockettsql-engine/tests/engine_core_test.rs).

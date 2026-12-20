@@ -1,7 +1,7 @@
 # Contributing to PocketTSQL
 
 A small SQL batch that demonstrates a difference from SQL Server is a useful
-contribution on its own. Use the [compatibility report](https://github.com/PocketTSQL/pockettsql/issues/new?template=compatibility.yml)
+contribution on its own. Use the [compatibility report](https://github.com/Pouchware/pockettsql/issues/new?template=compatibility.yml)
 and include both results when possible. For sensitive issues, follow [SECURITY.md](SECURITY.md).
 
 ## Working on a change

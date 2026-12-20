@@ -3,7 +3,7 @@ description: A query or driver behaves differently on PocketTSQL and SQL Server.
 body:
   - type: markdown
     attributes:
-      value: "Use synthetic data. For vulnerabilities, follow [SECURITY.md](https://github.com/PocketTSQL/pockettsql/blob/main/SECURITY.md)."
+      value: "Use synthetic data. For vulnerabilities, follow [SECURITY.md](https://github.com/Pouchware/pockettsql/blob/main/SECURITY.md)."
   - type: input
     id: environment
     attributes:

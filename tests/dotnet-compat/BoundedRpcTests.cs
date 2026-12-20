@@ -21,7 +21,8 @@ public sealed partial class TypedOracleTests
             ("","",Array.Empty<byte>()),
             (null,null,null),
             ("İğüşöç  ","tail  ",new byte[] {255,0,127,0}),
-            ("a\0b","a\0b",new byte[] {0})
+            ("a\0b","a\0b",new byte[] {0}),
+            ("€","café € Ã©",new byte[] {0x80,0xe9})
         };
         for (int i=0; i<rows.Length; i++)
         {
@@ -34,6 +35,10 @@ public sealed partial class TypedOracleTests
 
         await using var command = new SqlCommand("SELECT id,n,v,b FROM #BoundedRpc ORDER BY id",conn);
         await using var reader = await command.ExecuteReaderAsync();
+        Assert.Equal("nvarchar", reader.GetDataTypeName(1));
+        Assert.Equal("varchar", reader.GetDataTypeName(2));
+        Assert.Equal(100, reader.GetColumnSchema()[2].ColumnSize);
+        Assert.Equal("varbinary", reader.GetDataTypeName(3));
         var result = new List<string>();
         for (int i=0; i<rows.Length; i++)
         {

@@ -1152,7 +1152,8 @@ impl Engine {
         let eng = Arc::clone(self);
         let handle = std::thread::spawn(move || {
             let msdb_epoch = eng.instance.db_write_epoch_handle("msdb");
-            let mut last_msdb_ep = msdb_epoch.load(Ordering::Acquire);
+            // An existing database can already contain scheduled jobs at startup.
+            let mut last_msdb_ep = None;
             let mut has_active_jobs = false;
             let mut last_retention = Instant::now();
             while !stop_flag.load(Ordering::Relaxed) {
@@ -1164,17 +1165,15 @@ impl Engine {
                 let retention_due = last_retention.elapsed() >= Duration::from_secs(30);
                 // Avoid opening `msdb` + registering SQLite UDFs 4x/sec when idle and no
                 // schedules exist; wake up immediately whenever `msdb` is written or every 30s.
-                if !has_active_jobs && cur_ep == last_msdb_ep && !retention_due {
+                if !has_active_jobs && Some(cur_ep) == last_msdb_ep && !retention_due {
                     continue;
                 }
-                last_msdb_ep = cur_ep;
                 if retention_due {
                     last_retention = Instant::now();
                 }
-                if let Ok(ran) = eng.run_due_agent_jobs()
-                    && ran > 0
-                {
-                    has_active_jobs = true;
+                if let Ok(ran) = eng.run_due_agent_jobs() {
+                    last_msdb_ep = Some(cur_ep);
+                    has_active_jobs |= ran > 0;
                 }
             }
         });

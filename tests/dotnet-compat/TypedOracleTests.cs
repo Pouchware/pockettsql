@@ -192,6 +192,41 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
         Assert.Equal(DBNull.Value, await lookup.ExecuteScalarAsync());
     }
 
+    // Counters are database-local. Compare exact tokens within each server.
+    private static async Task CheckRowVersions(SqlConnection conn)
+    {
+        await Execute(conn, @"CREATE TABLE StampProbe(k INT PRIMARY KEY);
+            INSERT StampProbe VALUES(1),(2);
+            ALTER TABLE StampProbe ADD rv ROWVERSION NOT NULL");
+        async Task<byte[]> Stamp(string sql)
+        {
+            await using var cmd = new SqlCommand(sql, conn);
+            var token = Assert.IsType<byte[]>(await cmd.ExecuteScalarAsync());
+            Assert.Equal(8, token.Length);
+            return token;
+        }
+
+        var first = await Stamp("SELECT rv FROM StampProbe WHERE k=1");
+        var second = await Stamp("SELECT rv FROM StampProbe WHERE k=2");
+        Assert.NotEqual(first, second);
+        var third = await Stamp("INSERT StampProbe(k) OUTPUT inserted.rv VALUES(3)");
+        Assert.NotEqual(second, third);
+        Assert.Equal(third, await Stamp("SELECT rv FROM StampProbe WHERE k=3"));
+        byte[] updated;
+        await using (var cmd = new SqlCommand(
+            "UPDATE StampProbe SET k=k OUTPUT deleted.rv,inserted.rv WHERE k=3", conn))
+        await using (var rows = await cmd.ExecuteReaderAsync())
+        {
+            Assert.True(await rows.ReadAsync());
+            Assert.Equal(third, rows.GetFieldValue<byte[]>(0));
+            updated = rows.GetFieldValue<byte[]>(1);
+            Assert.NotEqual(third, updated);
+            Assert.False(await rows.ReadAsync());
+        }
+        Assert.Equal(updated, await Stamp("SELECT rv FROM StampProbe WHERE k=3"));
+        Assert.Equal(first, await Stamp("SELECT rv FROM StampProbe WHERE k=1"));
+    }
+
     private static async Task OutputAssignments(SqlConnection conn, List<string> events)
     {
         await Execute(conn, @"CREATE TABLE OutputKeys(n INT);
@@ -358,6 +393,7 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
             var events = await Capture(conn);
             await TriggerAtomicity(conn);
             await OutputAssignments(conn, events);
+            await CheckRowVersions(conn);
             await OutputAccess(conn, events);
             await ProcedureAssignments(conn, events);
             await CatalogScope(conn);

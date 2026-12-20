@@ -152,3 +152,30 @@ test('copied identity and rowversion columns keep independent generators', async
   assert.notDeepEqual(change.NewStamp, original.Stamp);
   assert.deepEqual(copy.Stamp, change.NewStamp);
 });
+
+test('APPLY and JSON preserve exact input and null extension on RPC', async () => {
+  const token = '12345678901234567890123456789.123456789';
+  const document = `{"v":${token},"v":2,"other":1}`;
+  const marker = '__POCKETTSQL_BLOB_HEX_V1__:4142';
+  const payload = Buffer.from('00000102030405060708090a0b0c0dff', 'hex');
+  const result = await pool.request()
+    .input('doc', sql.NVarChar(sql.MAX), document)
+    .input('marker', sql.NVarChar(64), marker)
+    .input('payload', sql.VarBinary(16), payload)
+    .query(`
+      SELECT a.k, x.txt, x.bin, x.n
+      FROM (VALUES(1),(2)) a(k)
+      OUTER APPLY (
+        SELECT @marker AS txt, @payload AS bin,
+          JSON_VALUE(JSON_MODIFY(@doc, '$.other', 3), '$.v') AS n WHERE a.k=1
+      ) x ORDER BY a.k;
+      SELECT [value] AS n, [type] AS t FROM OPENJSON(@doc)
+      WHERE [key]=N'v' ORDER BY LEN([value]);
+    `);
+  assert.equal(result.recordsets.length, 2);
+  const [joined, members] = result.recordsets;
+  assert.equal(joined.length, 2);
+  assert.deepEqual(joined[0], {k: 1, txt: marker, bin: payload, n: token});
+  assert.deepEqual(joined[1], {k: 2, txt: null, bin: null, n: null});
+  assert.deepEqual(Array.from(members), [{n: '2', t: 2}, {n: token, t: 2}]);
+});

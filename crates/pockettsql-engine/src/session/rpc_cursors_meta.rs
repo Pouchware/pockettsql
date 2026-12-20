@@ -1558,7 +1558,7 @@ impl Session {
             };
             let meta = find_table(&self.conn, schema, old_tbl)?
                 .ok_or_else(|| SqlError::invalid_object(&obj_raw))?;
-            let new_phys = format!("{}__{}", schema.to_ascii_lowercase(), clean_new.to_ascii_lowercase());
+            let new_phys = pockettsql_catalog::physical_table_name(schema, &clean_new);
             self.conn
                 .execute_batch(&format!(
                     "ALTER TABLE {} RENAME TO {}",

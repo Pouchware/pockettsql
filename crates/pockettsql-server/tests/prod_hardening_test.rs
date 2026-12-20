@@ -444,6 +444,7 @@ async fn live_rate_limit_max_conns_timeouts_streaming_tls_policies_and_metrics()
     .await
     .unwrap();
     let health_addr = health_opt.unwrap();
+    assert!(http_get(health_addr, "/healthz").await.contains(concat!("\"version\":\"", env!("CARGO_PKG_VERSION"), "\"")));
 
     // 1. Health / readyz probes
     run_healthcheck_probe(&format!("http://{health_addr}/healthz"))

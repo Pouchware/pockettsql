@@ -1,0 +1,135 @@
+// Deterministic expectations from integer arithmetic and SQL storage widths.
+// These checks complement the live-server oracle, not a second SQL dialect.
+use pockettsql_catalog::Instance;
+use pockettsql_engine::Engine;
+use pockettsql_types::ExecOutput;
+
+fn check(cases: Vec<(String, String)>) {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut session = engine.open_session("master", "sa").unwrap();
+    let mut failures = vec![];
+    for chunk in cases.chunks(25) {
+        let sql = format!(
+            "SELECT {}",
+            chunk
+                .iter()
+                .map(|c| c.0.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let outputs = session
+            .execute_batch(&sql)
+            .unwrap_or_else(|e| panic!("{}: {e:?}", chunk[0].0));
+        let row = outputs
+            .iter()
+            .find_map(|o| match o {
+                ExecOutput::ResultSet(rs) => rs.rows.first(),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(chunk.len(), row.len());
+        for ((expr, expected), actual) in chunk.iter().zip(row) {
+            let value = actual.to_display_string();
+            if value != *expected {
+                failures.push(format!("{expr}: expected {expected}, got {value}"));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} of {} failed: {:?}",
+        failures.len(),
+        cases.len(),
+        &failures[..failures.len().min(5)]
+    );
+}
+
+#[test]
+fn datetime_millisecond_ticks() {
+    // DATETIME has 300 ticks per second. Round to a tick, then back to milliseconds.
+    check((0..1000).map(|ms| {
+        let ticks = (ms * 300 + 500) / 1000;
+        let rounded = (ticks * 1000 + 150) / 300;
+        (format!("DATEDIFF(ms, CAST('20240101' AS DATETIME), CAST('2024-01-01T00:00:00.{ms:03}' AS DATETIME))"), rounded.to_string())
+    }).collect());
+}
+
+#[test]
+fn fixed_storage_lengths() {
+    let mut cases = vec![];
+    for p in 1..=38 {
+        for s in [0, p] {
+            let width = match p {
+                1..=9 => 5,
+                10..=19 => 9,
+                20..=28 => 13,
+                _ => 17,
+            };
+            cases.push((
+                format!("DATALENGTH(CAST(0 AS DECIMAL({p},{s})))"),
+                width.to_string(),
+            ));
+        }
+    }
+    for s in 0..=7 {
+        let time = match s {
+            0..=2 => 3,
+            3..=4 => 4,
+            _ => 5,
+        };
+        for (ty, extra) in [("TIME", 0), ("DATETIME2", 3), ("DATETIMEOFFSET", 5)] {
+            cases.push((
+                format!("DATALENGTH(CAST('2024-01-01T12:34:56' AS {ty}({s})))"),
+                (time + extra).to_string(),
+            ));
+        }
+    }
+    check(cases);
+}
+
+#[test]
+fn binary_integer_widths() {
+    let mut cases = vec![];
+    for n in [
+        -2147483647_i32,
+        -65536,
+        -32769,
+        -32768,
+        -256,
+        -1,
+        0,
+        1,
+        255,
+        256,
+        32767,
+        32768,
+        65535,
+        2147483647,
+    ] {
+        for (width, ty, expected) in [
+            (1, "TINYINT", i32::from(n as u8)),
+            (2, "SMALLINT", i32::from(n as i16)),
+            (4, "INT", n),
+        ] {
+            cases.push((
+                format!("CAST(CAST(CAST({n} AS INT) AS BINARY({width})) AS {ty})"),
+                expected.to_string(),
+            ));
+        }
+    }
+    check(cases);
+}
+
+#[test]
+fn integer_average_truncates_toward_zero() {
+    let mut cases = vec![];
+    for a in [-99999, -13, -1, 0, 1, 13, 99999] {
+        for b in [-100, -3, -1, 0, 1, 3, 100] {
+            cases.push((
+                format!("(SELECT AVG(v) FROM (VALUES ({a}), (NULL), ({b})) t(v))"),
+                ((a + b) / 2).to_string(),
+            ));
+        }
+    }
+    check(cases);
+}

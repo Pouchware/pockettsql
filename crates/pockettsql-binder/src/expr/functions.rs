@@ -678,6 +678,16 @@ pub(super) fn lower_function_call(
             sql_type: arg_types.get(1).cloned().unwrap_or(SqlType::Null),
             nullable: true,
         },
+        "DATALENGTH" if arg_types.first().is_some_and(|ty|
+            ty.is_numeric() || ty.is_datetime() || matches!(ty, SqlType::UniqueIdentifier | SqlType::RowVersion)
+        ) => {
+            let bytes = arg_types[0].max_length_bytes();
+            BoundExpr {
+                sql: format!("CASE WHEN ({}) IS NULL THEN NULL ELSE {bytes} END", arg_sqls[0]),
+                sql_type: SqlType::Int,
+                nullable: true,
+            }
+        }
         "DATALENGTH" => {
             let fn_name = if matches!(
                 arg_types.first(),

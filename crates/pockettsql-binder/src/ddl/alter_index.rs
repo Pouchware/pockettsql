@@ -501,7 +501,6 @@ fn execute_add_constraint(
                 conn,
                 meta.object_id,
                 table,
-                &[],
                 Some(&fk_name),
                 columns,
                 references,
@@ -563,7 +562,7 @@ pub fn validate_table_constraints_in_conn(
     target_constraint: Option<&str>,
     only_enabled: bool,
 ) -> Result<(), SqlError> {
-    let phys = sqlite_ident(&meta.physical_name);
+    let phys = sqlite_table_ref(&meta.physical_name);
     let enabled_cond = if only_enabled { " AND is_disabled = 0" } else { "" };
 
     // 1. Validate CHECK constraints
@@ -620,64 +619,32 @@ pub fn validate_table_constraints_in_conn(
     }
 
     // 2. Validate FOREIGN KEY constraints
-    let fk_enabled = if only_enabled { " AND f.is_disabled = 0" } else { "" };
-    let fk_sql = if target_constraint.is_some() {
-        format!(
-            "SELECT f.name, f.parent_columns, f.referenced_columns, tr.physical_name, sr.name, tr.name \
-             FROM __sys_fks f \
-             JOIN __sys_tables tr ON tr.object_id = f.referenced_object_id \
-             JOIN __sys_schemas sr ON sr.schema_id = tr.schema_id \
-             WHERE f.parent_object_id = ?1 AND f.name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS{fk_enabled}"
-        )
-    } else {
-        format!(
-            "SELECT f.name, f.parent_columns, f.referenced_columns, tr.physical_name, sr.name, tr.name \
-             FROM __sys_fks f \
-             JOIN __sys_tables tr ON tr.object_id = f.referenced_object_id \
-             JOIN __sys_schemas sr ON sr.schema_id = tr.schema_id \
-             WHERE f.parent_object_id = ?1{fk_enabled}"
-        )
-    };
-    let mut fk_rows = Vec::new();
-    {
-        let mut st = conn.prepare(&fk_sql).map_err(|e| SqlError::internal(e.to_string()))?;
-        if let Some(cname) = target_constraint {
-            let mut it = st
-                .query(params![meta.object_id, cname])
-                .map_err(|e| SqlError::internal(e.to_string()))?;
-            while let Some(r) = it.next().map_err(|e| SqlError::internal(e.to_string()))? {
-                let err_m = |e: rusqlite::Error| SqlError::internal(e.to_string());
-                fk_rows.push((
-                    r.get::<_, String>(0).map_err(err_m)?,
-                    r.get::<_, String>(1).map_err(err_m)?,
-                    r.get::<_, String>(2).map_err(err_m)?,
-                    r.get::<_, String>(3).map_err(err_m)?,
-                    r.get::<_, String>(4).map_err(err_m)?,
-                    r.get::<_, String>(5).map_err(err_m)?,
-                ));
-            }
-        } else {
-            let mut it = st
-                .query(params![meta.object_id])
-                .map_err(|e| SqlError::internal(e.to_string()))?;
-            while let Some(r) = it.next().map_err(|e| SqlError::internal(e.to_string()))? {
-                let err_m = |e: rusqlite::Error| SqlError::internal(e.to_string());
-                fk_rows.push((
-                    r.get::<_, String>(0).map_err(err_m)?,
-                    r.get::<_, String>(1).map_err(err_m)?,
-                    r.get::<_, String>(2).map_err(err_m)?,
-                    r.get::<_, String>(3).map_err(err_m)?,
-                    r.get::<_, String>(4).map_err(err_m)?,
-                    r.get::<_, String>(5).map_err(err_m)?,
-                ));
-            }
+    // Resolve key components using catalog IDs, never comma-separated names.
+    let mut fk_stmt = conn.prepare(
+        "SELECT f.object_id, f.name, t.physical_name FROM __sys_fks f
+         JOIN __sys_tables t ON t.object_id=f.referenced_object_id
+         WHERE f.parent_object_id=?1 AND (?2 IS NULL OR f.name=?2 COLLATE SQL_Latin1_General_CP1_CI_AS)
+         AND (?3=0 OR f.is_disabled=0)"
+    ).map_err(storage_error)?;
+    let mut key_stmt = conn.prepare(
+        "SELECT p.name, r.name FROM __sys_fk_columns k
+         LEFT JOIN __sys_columns p ON p.object_id=k.parent_object_id AND p.column_id=k.parent_column_id
+         LEFT JOIN __sys_columns r ON r.object_id=k.referenced_object_id AND r.column_id=k.referenced_column_id
+         WHERE k.constraint_object_id=?1 ORDER BY k.constraint_column_id"
+    ).map_err(storage_error)?;
+    let mut fks = fk_stmt.query(params![meta.object_id, target_constraint, only_enabled]).map_err(storage_error)?;
+    while let Some(row) = fks.next().map_err(storage_error)? {
+        let id: i64 = row.get(0).map_err(storage_error)?;
+        let fk_name: String = row.get(1).map_err(storage_error)?;
+        let ref_phys: String = row.get(2).map_err(storage_error)?;
+        let mut keys = key_stmt.query([id]).map_err(storage_error)?;
+        let (mut pcols, mut rcols) = (Vec::<String>::new(), Vec::<String>::new());
+        while let Some(key) = keys.next().map_err(storage_error)? {
+            pcols.push(key.get(0).map_err(storage_error)?);
+            rcols.push(key.get(1).map_err(storage_error)?);
         }
-    }
-    for (fk_name, pcols_csv, rcols_csv, ref_phys, _ref_schema, _ref_tbl) in fk_rows {
-        let pcols: Vec<&str> = pcols_csv.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
-        let rcols: Vec<&str> = rcols_csv.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
-        if pcols.is_empty() || pcols.len() != rcols.len() {
-            continue;
+        if pcols.is_empty() {
+            return Err(SqlError::internal("Missing foreign key components."));
         }
         let non_null: Vec<String> = pcols
             .iter()
@@ -691,7 +658,7 @@ pub fn validate_table_constraints_in_conn(
         let probe = format!(
             "SELECT COUNT(*) FROM {phys} p WHERE ({}) AND NOT EXISTS (SELECT 1 FROM {} r WHERE {})",
             non_null.join(" AND "),
-            sqlite_ident(&ref_phys),
+            sqlite_table_ref(&ref_phys),
             joins.join(" AND ")
         );
         let bad: i64 = conn

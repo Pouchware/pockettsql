@@ -46,6 +46,11 @@ pub trait CompiledRowSink {
     }
     fn on_row_start(&mut self);
     fn on_cell(&mut self, col: &ColumnMeta, cell: FastCellRef<'_>);
+    /// A rejected row without an error requests buffered execution. A failed
+    /// encoder must propagate its error instead of replaying the SELECT.
+    fn take_error(&mut self) -> Option<pockettsql_types::SqlError> {
+        None
+    }
     fn should_abort(&self) -> bool {
         false
     }

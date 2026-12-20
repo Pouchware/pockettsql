@@ -359,6 +359,9 @@ impl Session {
                 && let Some(row_count) =
                     self.try_exec_parallel_group_by(&plan, par, client_ce, sink)?
             {
+                if sink.should_abort() {
+                    return sink.take_error().map_or(Ok(None), Err);
+                }
                 self.rowcount = row_count.min(i32::MAX as u64) as i32;
                 return Ok(Some(row_count));
             }
@@ -445,19 +448,24 @@ impl Session {
         sink.on_columns_cached(&plan.columns, colmeta_slot);
         let cols = &plan.columns;
         let kinds = &plan.col_kinds;
+        if sink.should_abort() {
+            return sink.take_error().map_or(Ok(None), Err);
+        }
         let mut row_count = 0u64;
         loop {
             let rc = unsafe { rusqlite::ffi::sqlite3_step(raw_stmt) };
             if rc == rusqlite::ffi::SQLITE_ROW {
-                if sink.should_abort() {
-                    return Ok(None);
-                }
                 sink.on_row_start();
                 for cidx in 0..cols.len() {
                     let col = &cols[cidx];
                     let cell =
                         unsafe { read_fast_cell_direct(raw_stmt, cidx as std::ffi::c_int, kinds[cidx], &col.sql_type)? };
                     sink.on_cell(col, cell);
+                }
+                // SQLITE_DONE can immediately follow the failed cell. Never
+                // require another SQLITE_ROW to discover a rejected output.
+                if sink.should_abort() {
+                    return sink.take_error().map_or(Ok(None), Err);
                 }
                 row_count += 1;
             } else if rc == rusqlite::ffi::SQLITE_DONE {
@@ -3174,6 +3182,7 @@ fn emit_raw_int_groups<S: CompiledRowSink>(
     sink.on_columns_cached(&plan.columns, wire_cache);
     let mut emitted = 0u64;
     for (key, accs) in final_rows {
+        if sink.should_abort() { break; }
         sink.on_row_start();
         for i in 0..n_out {
             let col = &plan.columns[i];
@@ -3462,6 +3471,7 @@ impl Session {
         sink.on_columns_cached(&plan.columns, wire_cache);
         let mut emitted = 0u64;
         for row in final_rows.drain(..) {
+            if sink.should_abort() { break; }
             sink.on_row_start();
             for (i, val) in row.iter().enumerate() {
                 let col = &plan.columns[i];

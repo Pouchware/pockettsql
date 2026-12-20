@@ -637,6 +637,11 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt) -> Result<(), S
         )?;
     }
 
+    if stmt.columns.iter().any(|c| c.identity.is_some()) {
+        let table = find_table(conn, schema_name, table_name)?
+            .ok_or_else(|| SqlError::invalid_object(table_name))?;
+        pockettsql_catalog::schema::install_identity_state(conn, &table)?;
+    }
     Ok(())
 }
 

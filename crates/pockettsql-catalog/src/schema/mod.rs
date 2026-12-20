@@ -4,6 +4,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 
 mod crud;
+mod identity;
+pub use identity::install_identity_state;
 mod tables_ddl;
 mod views_meta;
 mod views_sql;
@@ -124,6 +126,7 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
         .map_err(|e| SqlError::internal(format!("Failed to begin catalog init: {e}")))?;
     let res = (|| -> Result<(), SqlError> {
         tables_ddl::create_catalog_tables(conn)?;
+        identity::upgrade(conn)?;
         views_sql::create_catalog_views(conn)?;
         tables_ddl::seed_sys_types(conn)?;
         tables_ddl::seed_time_zones(conn)?;

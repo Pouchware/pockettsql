@@ -493,6 +493,8 @@ pub struct BoundWrite {
     pub has_volatile_sysvar: bool,
     pub output_columns: Vec<ColumnMeta>,
     pub output_into: Option<(String, Vec<String>)>,
+    /// Only literal assignments proven representable without evaluating SQL.
+    pub assignments_fit: bool,
     pub track_identity: bool,
 }
 

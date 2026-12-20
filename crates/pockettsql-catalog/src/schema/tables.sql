@@ -205,6 +205,12 @@ CREATE TABLE IF NOT EXISTS __sys_fk_columns (
     PRIMARY KEY (constraint_object_id, constraint_column_id)
 );
 
+CREATE TABLE IF NOT EXISTS __sys_rowversion_domain (
+    id INTEGER PRIMARY KEY CHECK(id=1),
+    domain BLOB NOT NULL CHECK(length(domain)=16)
+);
+INSERT OR IGNORE INTO __sys_rowversion_domain(id,domain) VALUES(1,randomblob(16));
+
 CREATE TABLE IF NOT EXISTS __sys_rowversion_seq (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     val INTEGER NOT NULL DEFAULT 0

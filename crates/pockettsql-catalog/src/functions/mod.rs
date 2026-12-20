@@ -1,4 +1,5 @@
 mod exact_agg;
+mod stamps;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
@@ -207,6 +208,7 @@ pub fn register_sqlite_extensions(
     conn: &Connection,
     runtime: Arc<RwLock<SessionRuntimeInfo>>,
 ) -> rusqlite::Result<()> {
+    stamps::register(conn)?;
     // 1. Collations
     conn.create_collation("SQL_Latin1_General_CP1_CI_AS", compare_ci_as)?;
     conn.create_collation("SQL_Latin1_General_CP1_CI_AI", compare_ci_ai)?;

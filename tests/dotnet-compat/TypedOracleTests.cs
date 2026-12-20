@@ -45,6 +45,8 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
     {
         var events = new List<string>();
         void Record(object entry) => events.Add(JsonSerializer.Serialize(entry));
+        var reviews = new List<(int Shift, int Count, int Running)>();
+        var unflagged = new List<int>();
         var allocations = new List<(int Order, int Sku, int Quantity, int Received, int Remaining)>();
         var purchases = new List<(int Part, int Needed, int Stock, int Missing, decimal? Cost)>();
         var balances = new List<(int Account, int Entry, decimal Amount, decimal Balance)>();
@@ -61,6 +63,7 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
                 END");
         foreach (string sql in new[] {
             Workload("oee.sql"),
+            Workload("shift_review.sql"),
             Workload("ledger.sql"),
             Workload("bom.sql"),
             Workload("fulfillment.sql"),
@@ -95,6 +98,10 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
                     {
                         var row = Enumerable.Range(0, reader.FieldCount).Select(i => Cell(reader,i)).ToArray();
                         Record(new { row });
+                        if (reader.FieldCount == 3 && reader.GetName(2) == "RunningReviews")
+                            reviews.Add((reader.GetInt32(0),reader.GetInt32(1),reader.GetInt32(2)));
+                        if (reader.FieldCount == 1 && reader.GetName(0) == "Unflagged")
+                            unflagged.Add(reader.GetInt32(0));
                         if (reader.FieldCount == 5 && reader.GetName(4) == "remaining")
                             allocations.Add((reader.GetInt32(0), reader.GetInt32(1), reader.GetInt32(2),
                                 reader.GetInt32(3), reader.GetInt32(4)));
@@ -122,6 +129,8 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
                     Record(new { error.Number, error.Class, error.State, error.Message });
             }
         }
+        Assert.Equal(new[] { (1,2,2), (2,1,3) }, reviews);
+        Assert.Equal(new[] { 3 }, unflagged);
         Assert.Equal(new[] {
             (7, 10, 125.125m, 125.125m), (7, 14, -25.125m, 100m),
             (8, 11, -125.125m, -125.125m), (8, 15, 25.125m, -100m)
@@ -208,6 +217,16 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
 
         var first = await Stamp("SELECT rv FROM StampProbe WHERE k=1");
         var second = await Stamp("SELECT rv FROM StampProbe WHERE k=2");
+        foreach (var copy in new[] { "StampReplica", "#StampReplica" })
+        {
+            await Execute(conn, $"SELECT k,rv INTO {copy} FROM StampProbe");
+            Assert.Equal(first, await Stamp($"SELECT rv FROM {copy} WHERE k=1"));
+            Assert.Equal(second, await Stamp($"SELECT rv FROM {copy} WHERE k=2"));
+            await Execute(conn, $"UPDATE {copy} SET k=k WHERE k=1");
+            Assert.NotEqual(first, await Stamp($"SELECT rv FROM {copy} WHERE k=1"));
+            Assert.Equal(second, await Stamp($"SELECT rv FROM {copy} WHERE k=2"));
+            Assert.Equal(first, await Stamp("SELECT rv FROM StampProbe WHERE k=1"));
+        }
         Assert.NotEqual(first, second);
         var third = await Stamp("INSERT StampProbe(k) OUTPUT inserted.rv VALUES(3)");
         Assert.NotEqual(second, third);

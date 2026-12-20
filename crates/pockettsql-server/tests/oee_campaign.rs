@@ -93,11 +93,30 @@ fn check(s: &mut Session, stops: &[Stop]) -> Result<(), String> {
             other => Some(format!("unexpected {other:?}")),
         })
         .collect::<Vec<_>>();
-    if actual == expected {
-        Ok(())
-    } else {
-        Err(format!("expected {expected:?}, got {actual:?}"))
+    if actual != expected {
+        return Err(format!("expected {expected:?}, got {actual:?}"));
     }
+    // The fixed shift always has a quality issue. Its second reason applies
+    // once if any second was occupied, regardless of duplicates and overlap.
+    let review = s
+        .execute_batch(include_str!("corpus/workloads/shift_review.sql"))
+        .map_err(|e| format!("review: {e:?}"))?;
+    let sets: Vec<_> = review
+        .into_iter()
+        .filter_map(|out| match out {
+            ExecOutput::ResultSet(rs) => Some(rs.rows),
+            _ => None,
+        })
+        .collect();
+    let reasons = SqlValue::Int(1 + i32::from(down > 0));
+    let expected = vec![
+        vec![vec![SqlValue::Int(1), reasons.clone(), reasons]],
+        vec![],
+    ];
+    if sets != expected {
+        return Err(format!("review expected {expected:?}, got {sets:?}"));
+    }
+    Ok(())
 }
 
 #[test]

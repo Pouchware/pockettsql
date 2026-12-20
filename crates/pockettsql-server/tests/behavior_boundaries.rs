@@ -577,3 +577,18 @@ fn added_constraints_govern_future_writes_and_cascades() {
     s.execute_batch("ALTER TABLE Lines DROP CONSTRAINT parent_order;
         ALTER TABLE Lines DROP CONSTRAINT positive; INSERT Lines VALUES(13,8,-2);").unwrap();
 }
+
+#[test]
+fn dropping_a_referenced_table_never_cascades_to_children() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE MasterRow(id INT PRIMARY KEY);
+        CREATE TABLE DetailRow(id INT, CONSTRAINT child_fk FOREIGN KEY(id) REFERENCES MasterRow(id) ON DELETE CASCADE);").unwrap();
+    let drop_sql = "DROP TABLE IF EXISTS MasterRow";
+    assert_eq!(s.execute_batch(drop_sql).unwrap_err().number, 3726);
+    s.execute_batch("INSERT MasterRow VALUES(7); INSERT DetailRow VALUES(7);").unwrap();
+    assert_eq!(s.execute_batch(drop_sql).unwrap_err().number, 3726);
+    let out = s.execute_batch("SELECT id FROM DetailRow").unwrap();
+    assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(rs) if rs.rows == [vec![SqlValue::Int(7)]])));
+    s.execute_batch("DROP TABLE DetailRow; DROP TABLE MasterRow;").unwrap();
+}

@@ -1200,6 +1200,14 @@ pub fn execute_drop_table(
     name: &ObjectName,
     if_exists: bool,
 ) -> Result<(), SqlError> {
+    atomic_ddl(conn, || drop_table_inner(conn, name, if_exists))
+}
+
+fn drop_table_inner(
+    conn: &Connection,
+    name: &ObjectName,
+    if_exists: bool,
+) -> Result<(), SqlError> {
     let schema = name.schema_name().unwrap_or("dbo");
     let table = name.table_name();
     let Some(meta) = find_table(conn, schema, table)? else {
@@ -1217,8 +1225,29 @@ pub fn execute_drop_table(
         ));
     };
 
-    conn.execute_batch(&format!("DROP TABLE IF EXISTS {}", sqlite_table_ref(&meta.physical_name)))
+    // SQLite DROP TABLE implicitly deletes the rows and can cascade into
+    // other tables. T-SQL rejects the DDL even when both tables are empty.
+    let referenced: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM __sys_fks WHERE referenced_object_id=?1 AND parent_object_id<>?1)",
+        [meta.object_id], |r| r.get(0),
+    ).map_err(|e| SqlError::internal(e.to_string()))?;
+    if referenced {
+        return Err(SqlError::new(3726, 16, 1, format!(
+            "Could not drop object '{}' because it is referenced by a FOREIGN KEY constraint.", name.display()
+        )));
+    }
+    conn.execute_batch(&format!("DROP TABLE {}", sqlite_table_ref(&meta.physical_name)))
         .map_err(|e| SqlError::internal(e.to_string()))?;
+    for sql in [
+        "DELETE FROM __sys_modules WHERE object_id IN (SELECT object_id FROM __sys_triggers WHERE parent_class=1 AND parent_object_id=?1)",
+        "DELETE FROM __sys_triggers WHERE parent_class=1 AND parent_object_id=?1",
+        "DELETE FROM __sys_check_constraints WHERE parent_object_id=?1",
+        "DELETE FROM __sys_column_domains WHERE object_id=?1",
+        "DELETE FROM __sys_table_stats WHERE object_id=?1",
+        "DELETE FROM __sys_temporal_tables WHERE object_id=?1",
+    ] {
+        conn.execute(sql, [meta.object_id]).map_err(|e| SqlError::internal(e.to_string()))?;
+    }
     conn.execute("DELETE FROM __sys_index_columns WHERE object_id = ?1", params![meta.object_id])
         .map_err(|e| SqlError::internal(e.to_string()))?;
     conn.execute("DELETE FROM __sys_user_stats WHERE object_id = ?1", params![meta.object_id])

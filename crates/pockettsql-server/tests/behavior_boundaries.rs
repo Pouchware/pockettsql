@@ -1101,3 +1101,51 @@ fn merge_filters_both_matched_and_source_missing_target_rows() {
     let expected: Vec<_> = [30,40,99].into_iter().map(|v| vec![SqlValue::Int(v)]).collect();
     assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(r) if r.rows==expected)), "{out:?}");
 }
+
+#[test]
+fn merge_after_triggers_receive_action_rows_and_statement_count() {
+    use SqlValue::{Int as I, Null as N};
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE Inventory(k INT PRIMARY KEY,v INT);
+        INSERT Inventory VALUES(1,10),(2,20);
+        CREATE TABLE Audit(op INT,total INT,old_n INT,new_n INT,old_sum INT,new_sum INT);").unwrap();
+    for (op, event) in [(1,"INSERT"),(2,"UPDATE"),(3,"DELETE")] {
+        s.execute_batch(&format!("CREATE TRIGGER audit{op} ON Inventory AFTER {event} AS BEGIN
+            DECLARE @total INT=@@ROWCOUNT;
+            INSERT Audit SELECT {op},@total,(SELECT COUNT(*) FROM deleted),(SELECT COUNT(*) FROM inserted),
+                (SELECT SUM(v) FROM deleted),(SELECT SUM(v) FROM inserted);
+            END")).unwrap();
+    }
+    let out = s.execute_batch("MERGE Inventory AS t USING (VALUES(1,11),(3,33),(4,44)) AS s(k,v) ON t.k=s.k
+        WHEN MATCHED THEN UPDATE SET v=s.v
+        WHEN NOT MATCHED THEN INSERT(k,v) VALUES(s.k,s.v)
+        WHEN NOT MATCHED BY SOURCE THEN DELETE;
+        SELECT @@ROWCOUNT; SELECT * FROM Audit ORDER BY op").unwrap();
+    let expected = vec![vec![I(1),I(4),I(0),I(2),N,I(77)],vec![I(2),I(4),I(1),I(1),I(10),I(11)],
+                        vec![I(3),I(4),I(1),I(0),I(20),N]];
+    assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(r) if r.rows==expected)), "{out:?}");
+    assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(r) if r.rows==[vec![I(4)]])), "{out:?}");
+    let out = s.execute_batch("DELETE FROM Audit;
+        MERGE Inventory AS t USING (VALUES(99)) AS s(k) ON t.k=s.k WHEN MATCHED THEN UPDATE SET v=0;
+        SELECT * FROM Audit").unwrap();
+    assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(r) if r.rows==[vec![I(2),I(0),I(0),I(0),N,N]])), "{out:?}");
+}
+
+#[test]
+fn merge_trigger_failure_reverts_base_rows_and_audit_writes() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE Items(k INT PRIMARY KEY,v INT);
+        INSERT Items VALUES(1,10); CREATE TABLE Audit(v INT);").unwrap();
+    s.execute_batch("CREATE TRIGGER fail_write ON Items AFTER UPDATE AS BEGIN
+        INSERT Audit SELECT v FROM inserted;
+        THROW 51000, 'audit failure', 1;
+        END").unwrap();
+    let sql = "MERGE Items AS t USING (VALUES(1,11),(2,22)) AS s(k,v) ON t.k=s.k
+        WHEN MATCHED THEN UPDATE SET v=s.v WHEN NOT MATCHED THEN INSERT(k,v) VALUES(s.k,s.v)";
+    assert_eq!(s.execute_batch(&format!("{sql} OUTPUT inserted.k;")).unwrap_err().number, 334);
+    assert_eq!(s.execute_batch(&format!("{sql};")).unwrap_err().number, 51000);
+    let out = s.execute_batch("SELECT v FROM Items UNION ALL SELECT v FROM Audit").unwrap();
+    assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(r) if r.rows==[vec![SqlValue::Int(10)]])), "{out:?}");
+}

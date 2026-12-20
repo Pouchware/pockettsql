@@ -3,6 +3,14 @@ use super::format_mstvf::*;
 use super::helpers::*;
 use super::*;
 
+fn handles_event(t: &TriggerMeta, event: TriggerEvent) -> bool {
+    !t.is_disabled && match event {
+        TriggerEvent::Insert => t.on_insert,
+        TriggerEvent::Update => t.on_update,
+        TriggerEvent::Delete => t.on_delete,
+    }
+}
+
 impl Session {
     pub(crate) fn identity_range(&self, table: &TableMeta, col: &ColumnCatalogMeta) -> Result<pockettsql_types::IdentityRange, SqlError> {
         // Acquire the writer before reading the counter. The statement
@@ -593,11 +601,7 @@ impl Session {
             return Ok(None);
         }
         let trigs = self.triggers_for_table_cached(meta.object_id)?;
-        let matches = trigs.iter().any(|t| !t.is_instead_of && match ev {
-            TriggerEvent::Insert => t.on_insert,
-            TriggerEvent::Update => t.on_update,
-            TriggerEvent::Delete => t.on_delete,
-        });
+        let matches = trigs.iter().any(|t| !t.is_instead_of && handles_event(t, ev));
         if matches {
             Ok(Some(meta))
         } else {
@@ -685,13 +689,8 @@ impl Session {
             .into_iter()
             .filter(|t| {
                 t.is_instead_of
-                    && !t.is_disabled
                     && !self.active_instead_of.contains(&t.object_id)
-                    && match ev {
-                        TriggerEvent::Insert => t.on_insert,
-                        TriggerEvent::Update => t.on_update,
-                        TriggerEvent::Delete => t.on_delete,
-                    }
+                    && handles_event(t, ev)
             })
             .collect();
         if trigs.is_empty() {
@@ -1392,7 +1391,30 @@ impl Session {
         self.fire_triggers_for_event_with_cols(meta, ev, inserted_rows, deleted_rows, &default_cols, outputs)
     }
 
-    pub(super) fn fire_triggers_for_event_with_cols(
+    pub(crate) fn merge_trigger_events(
+        &self, meta: &TableMeta, events: Vec<TriggerEvent>, direct_output: bool,
+    ) -> Result<Vec<TriggerEvent>, SqlError> {
+        let triggers = self.triggers_for_table_cached(meta.object_id)?;
+        let mut active = Vec::new();
+        for event in events {
+            for trigger in triggers.iter().filter(|t| handles_event(t, event)) {
+                if trigger.is_instead_of {
+                    return Err(SqlError::internal("MERGE with an enabled INSTEAD OF trigger is unsupported."));
+                }
+                if direct_output {
+                    return Err(SqlError::new(334, 16, 1, format!(
+                        "The target table '{}' cannot have enabled triggers with OUTPUT without INTO.",
+                        meta.table_name)));
+                }
+                if !active.contains(&event) {
+                    active.push(event);
+                }
+            }
+        }
+        Ok(active)
+    }
+
+    pub(crate) fn fire_triggers_for_event_with_cols(
         &mut self,
         meta: &TableMeta,
         ev: TriggerEvent,
@@ -1402,18 +1424,8 @@ impl Session {
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
         let trigs = self.triggers_for_table_cached(meta.object_id)?;
-        let matching: Vec<_> = trigs
-            .into_iter()
-            .filter(|t| {
-                !t.is_instead_of
-                    && !t.is_disabled
-                    && match ev {
-                        TriggerEvent::Insert => t.on_insert,
-                        TriggerEvent::Update => t.on_update,
-                        TriggerEvent::Delete => t.on_delete,
-                    }
-            })
-            .collect();
+        let matching: Vec<_> = trigs.into_iter()
+            .filter(|t| !t.is_instead_of && handles_event(t, ev)).collect();
         if matching.is_empty() {
             return Ok(());
         }
@@ -1484,6 +1496,7 @@ impl Session {
         self.trigger_depth += 1;
         self.nestlevel += 1;
 
+        let entry_count = self.rowcount;
         let mut trig_res = Ok(());
         for t in matching {
             if self
@@ -1493,6 +1506,9 @@ impl Session {
             {
                 continue;
             }
+            self.rowcount = entry_count;
+            self.vars.clear();
+            self.scope_identity = None;
             if is_instead_of {
                 self.active_instead_of.push(t.object_id);
             }
@@ -1504,7 +1520,8 @@ impl Session {
                 rt.trigger_stack = self.active_trigger_stack.clone();
                 rt.proc_id = t.object_id;
             }
-            if let Ok(batch) = parse_batch(&t.definition)
+            let parsed = parse_batch(&t.definition);
+            if let Ok(batch) = &parsed
                 && let Some(Stmt::CreateTrigger(ct)) = batch.statements.first()
             {
                 self.hoist_declares(&ct.body);
@@ -1524,6 +1541,8 @@ impl Session {
                         trig_res = Err(e);
                     }
                 }
+            } else {
+                trig_res = Err(parsed.err().unwrap_or_else(|| SqlError::internal("Invalid stored trigger definition.")));
             }
             if trig_res.is_err() && self.error_origin_proc.is_none() {
                 self.error_origin_proc = self.proc_stack.last().cloned();
@@ -1544,6 +1563,7 @@ impl Session {
             }
         }
 
+        self.rowcount = entry_count;
         self.nestlevel -= 1;
         self.trigger_depth -= 1;
         self.scope_identity = prev_scope_id;

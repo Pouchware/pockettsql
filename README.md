@@ -3,13 +3,15 @@
   <img alt="PocketTSQL — We taught SQLite to speak T-SQL." src="brand/v2/banner-light.png" width="100%">
 </picture>
 
-PocketTSQL is a Rust database engine that runs T-SQL against SQLite. Connect with your existing SQL Server drivers, or embed the engine in a Rust application. No SQL Server or Docker installation required.
+**PocketTSQL runs T-SQL on SQLite.** Keep your SQL Server driver and start an in-memory database for each test run, persist data locally, or embed the engine in Rust. You can run it without installing SQL Server or Docker.
 
-[Quick start](#quick-start) · [Performance](#performance-vs-sql-server-in-docker) · [Compatibility](#compatibility) · [Migration](#migration) · [Architecture](ARCHITECTURE.md) · [Testing](docs/testing.md)
+[Quick start](#quick-start) · [Documentation](https://pockettsql.com/docs/) · [Compatibility](#compatibility) · [Benchmarks](#performance-vs-sql-server-2022-in-docker) · [Migration](#migration) · [Contributing](CONTRIBUTING.md)
+
+> **Development preview.** Start with local development and integration tests. Before relying on a workload, compare its behavior with SQL Server and verify backup and restore on a copy of your data. See [known differences](#compatibility) and [security guidance](SECURITY.md).
 
 ## Quick start
 
-You’ll need a current stable Rust toolchain and the Go version of Microsoft’s `sqlcmd`. The examples use a POSIX shell.
+Install [stable Rust](https://rustup.rs/) and [Microsoft’s Go version of `sqlcmd`](https://github.com/microsoft/go-sqlcmd#installation). The examples use a POSIX shell. To use Docker instead of Rust, clone the repository below, then follow the [Docker instructions](https://github.com/PocketTSQL/pockettsql#choose-how-to-run) before running the query.
 
 ### 1. Start a temporary database
 
@@ -75,13 +77,15 @@ docker run --rm -p 127.0.0.1:14333:1433 -e MSSQL_SA_PASSWORD='LocalDemo42!' \
 
 ## Performance vs. SQL Server 2022 in Docker
 
-Measured head-to-head on the **same Linux x86_64 VM** (GCP `n2-standard-8`, 8 vCPU Intel Xeon @ 2.80 GHz, 31 GiB RAM, `pd-ssd`, Ubuntu 24.04.5 LTS) using the same official Microsoft driver (`go-mssqldb v1.8.0`), **1,000,000 rows + secondary index**, **`10s` warmup + `3 × 60s` repeated runs** per workload, strict per-commit `fsync` (`--synchronous full`) on PocketTSQL vs. `mcr.microsoft.com/mssql/server:2022-latest` with `--network=host` (zero Docker NAT overhead):
+With 64 clients, PocketTSQL served **148,104 point reads per second** versus **37,644** for SQL Server 2022 in Docker. The gap varied by workload. For concurrent updates the same setup measured **18,432** versus **13,686** operations per second.
+
+Both engines ran on the same Linux x86_64 VM (GCP `n2-standard-8`, 8 vCPU Intel Xeon @ 2.80 GHz, 31 GiB RAM, `pd-ssd`, Ubuntu 24.04.5 LTS). The client used `go-mssqldb v1.8.0` with one million rows and a secondary index. Throughput tests used a 10-second warmup and three 60-second runs. PocketTSQL used WAL with `--synchronous full`. SQL Server used `mcr.microsoft.com/mssql/server:2022-latest` with host networking.
 
 | Metric / Workload (1M rows, median of 3 × 60s runs) | PocketTSQL (`WAL full`, strict fsync) | SQL Server 2022 (`--network=host`) | Comparison |
 | --- | ---: | ---: | ---: |
 | **Artifact size** | **24.0 MiB** native binary | **2.2 GB** Docker image | **92x smaller** |
 | **Cold start to first `SELECT 1`** | **104 ms** | **4,402 ms** (4.4 s) | **42x faster** |
-| **Idle / post-1M-64-conn heap RAM** | **13.0 MiB** idle (`27.2 MiB` `VmRSS`) / **72–203 MiB** `RssAnon` | **845.9 MiB** / **4.77 GiB** container RAM | **24–65x less RAM** |
+| **Idle / under load (64 clients)** | **13.0 MiB** idle (`27.2 MiB` `VmRSS`) / **72–203 MiB** `RssAnon` | **845.9 MiB** / **4.77 GiB** container RAM | Different memory metrics |
 | **1M-row + secondary index seed** | **20.00 s** | **83.16 s** | **4.2x faster** |
 | **64-conn 80/20 Mixed OLTP** *(~11.6M ops)* | **64,164 QPS** (p50 `226 µs`, p99 `4.99 ms`, p99.9 `6.22 ms`) | **30,570 QPS** (p50 `1.44 ms`, p99 `8.05 ms`, p99.9 `20.25 ms`) | **2.1x QPS, 3.3x lower p99.9** |
 | **64-conn Point `SELECT`** *(~26.6M ops)* | **148,104 QPS** (p50 `199 µs`, p99 `3.38 ms`, p99.9 `5.13 ms`) | **37,644 QPS** (p50 `1.63 ms`, p99 `3.41 ms`, p99.9 `6.40 ms`) | **3.9x QPS, 8.2x lower p50** |
@@ -89,7 +93,7 @@ Measured head-to-head on the **same Linux x86_64 VM** (GCP `n2-standard-8`, 8 vC
 | **64-conn Concurrent `UPDATE` (100% writes)** *(~3.25M ops)* | **18,432 QPS** (p50 `3.42 ms`, p99 `4.24 ms`, p99.9 `21.44 ms`) | **13,686 QPS** (p50 `3.38 ms`, p99 `33.53 ms`, p99.9 `83.57 ms`) | **1.35x QPS, 7.9x lower p99** |
 | **1M-row Full-Table `GROUP BY`** *(5 runs median)* | **26.68 ms** (`min 24.81 ms`, `max 39.70 ms`) | **28.14 ms** (`min 27.37 ms`, `max 229.87 ms`) | **1.05x faster median, 5.8x faster max** |
 
-PocketTSQL leads SQL Server 2022 across **every measured axis** on the 1M-row sustained suite: **42x** faster cold start, **24–28x** less heap RAM, **4.2x** faster bulk load, **3.9x–4.1x** higher point/range read throughput, **2.1x** higher 80/20 mixed OLTP throughput, **1.35x** higher 100% write throughput with **7.9x** tighter p99 latency (with strict per-commit `fsync`), and faster 1M-row full-table `GROUP BY` via a WAL-consistent parallel B-tree leaf scanner (`~9.3 ms` on a compact WAL, `26.7 ms` even immediately after 3.25M sustained updates). See the [performance guide](docs/performance.md) for full run-by-run min–max variance, p50/p95/p99/p99.9 tables, macOS Apple Silicon results, internal Rust zero-allocation benchmarks, and exact reproduction commands using [`tests/go-compat/cmd/bench/main.go`](tests/go-compat/cmd/bench/main.go).
+The memory figures compare process and container metrics, which account for memory differently. The [performance guide](docs/performance.md) includes run-to-run variation, latency percentiles and reproduction commands for the [Go benchmark](tests/go-compat/cmd/bench/main.go).
 
 ## Compatibility
 
@@ -125,6 +129,8 @@ cargo run -p pockettsql-migrate -- bacpac --input "AppDb.bacpac" \
 For a direct connection to a running SQL Server instance, see `cargo run -p pockettsql-migrate -- live --help`.
 
 ## Development
+
+Found a difference in query results? [Report a compatibility issue](https://github.com/PocketTSQL/pockettsql/issues/new?template=compatibility.yml) with a minimal batch. For a code change, start with [Contributing](CONTRIBUTING.md). Please [report security issues privately](SECURITY.md).
 
 - [Architecture](ARCHITECTURE.md) covers the path from a TDS request to SQLite storage.
 - [Testing](docs/testing.md) lists the Rust, driver, SQL Server, and Babelfish test commands.

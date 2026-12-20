@@ -209,6 +209,9 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt) -> Result<(), Sql
                 if dependent {
                     return Err(SqlError::new(4922, 16, 1, format!("Objects depend on column '{cname}'.")));
                 }
+                if scope_cols[pos].sql_type == SqlType::RowVersion {
+                    pockettsql_catalog::schema::remove_rowversion(conn, &meta.physical_name, &scope_cols[pos].display_name)?;
+                }
                 conn.execute_batch(&format!("ALTER TABLE {} DROP COLUMN {}",
                     sqlite_table_ref(&meta.physical_name), sqlite_ident(cname)))
                     .map_err(storage_error)?;
@@ -218,6 +221,8 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt) -> Result<(), Sql
                     params![meta.object_id, cname],
                 )
                 .map_err(|e| SqlError::internal(e.to_string()))?;
+                meta = find_table(conn, schema, table)?
+                    .ok_or_else(|| SqlError::invalid_object(&stmt.name.display()))?;
             }
             AlterTableAction::AlterColumn(col) => {
                 let Some(existing) = meta

@@ -1551,3 +1551,28 @@ fn rowversion_backfill_and_temporary_counters_survive_schema_changes() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn rowversion_triggers_follow_key_shadowing_and_column_replacement() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    let out = s.execute_batch("CREATE TABLE Tokens(k INT, rowid INT, unused INT, rv ROWVERSION);
+        INSERT Tokens(k) VALUES(1),(2);
+        SELECT k,rv FROM Tokens ORDER BY k;
+        UPDATE Tokens SET k=k WHERE k=1;
+        SELECT k,rv FROM Tokens ORDER BY k;
+        ALTER TABLE Tokens DROP COLUMN unused;
+        UPDATE Tokens SET k=k WHERE k=2;
+        SELECT k,rv FROM Tokens ORDER BY k;
+        ALTER TABLE Tokens DROP COLUMN RV;
+        ALTER TABLE Tokens ADD rv ROWVERSION;
+        SELECT COUNT(DISTINCT rv) FROM Tokens").unwrap();
+    let sets: Vec<_> = out.into_iter().filter_map(|o| match o {
+        ExecOutput::ResultSet(r) => Some(r.rows), _ => None,
+    }).collect();
+    assert_ne!(sets[0][0], sets[1][0]);
+    assert_eq!(sets[0][1], sets[1][1]);
+    assert_eq!(sets[1][0], sets[2][0]);
+    assert_ne!(sets[1][1], sets[2][1]);
+    assert_eq!(sets[3], [vec![SqlValue::Int(2)]]);
+}

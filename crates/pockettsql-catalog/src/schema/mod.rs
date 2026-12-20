@@ -6,7 +6,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 mod crud;
 mod identity;
 mod rowversion;
-pub use rowversion::install_rowversion;
+pub use rowversion::{install_rowversion, remove_rowversion};
 pub use identity::install_identity_state;
 mod tables_ddl;
 mod views_meta;

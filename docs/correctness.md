@@ -1025,3 +1025,25 @@ Pending checks include DATE versus TIME incompatibility, implicit legacy
 DATETIME tick conversion, offset normalization in set operations, mixed
 temporal strings under session DATEFORMAT, and temporal predicates on
 indexed columns. Local observations do not establish live parity.
+
+### UTC key comparisons
+
+SQL Server compares and indexes [datetimeoffset values in UTC](https://learn.microsoft.com/en-us/sql/t-sql/data-types/datetimeoffset-transact-sql?view=sql-server-ver17)
+and retains the original offset for retrieval. At b768e20 explicit
+projections, aggregate keys and newly declared columns and indexes carry
+the UTC collation. Conversions in compound set operands reattach the key
+collation. Rust checks include differently scaled operands in both orders
+and a directory reopen with a composite unique index crossing midnight.
+
+SqlClient seeds 6029, 7127 and 8221 shuffle six instants across nine
+offsets (-14:00 through +14:00) with single-tick differences. Validate
+the original local ticks and offset, DENSE_RANK, window partitions,
+COUNT(DISTINCT) and duplicate insertion. Live comparisons remain pending.
+
+**Upgrade limitation.** Pre-existing indexes and constraints on TEXT
+without the UTC collation are not migrated. Such keys may already admit
+duplicates by UTC instant. Never discard a row to make a unique rebuild
+succeed. Audit existing database files for conflicts before migration.
+Verify filtered indexes, nullable unique keys and foreign keys, particularly
+where an old parent column and a newly built index use different collations.
+Check legacy SELECT * and SELECT INTO paths independently.

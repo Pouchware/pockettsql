@@ -655,3 +655,32 @@ rewinding the highest observed allocation. Each step checks every row
 and its eight-byte stamp in key order. Seed 4513 disables idle connections
 to exercise disconnects. The others allow pool reuse. Three repeated
 runs passed. This is local state-machine evidence, not a live oracle.
+
+### Compound queries and copied tables
+
+The AST locates an INTO target through the first operand. Dispatch uses
+that target for DDL permission, schema invalidation and transaction
+materialization, even with UNION. Projection rows are inserted before
+installing generated-column triggers inside the DDL savepoint. Raise
+the destination counter past copied tokens when needed across database
+domains. Persistent, local and global copies retain the source bytes
+until the next write. Test the first UPDATE even if no value changes.
+
+[Microsoft rowversion documentation](https://learn.microsoft.com/en-us/sql/t-sql/data-types/rowversion-transact-sql?view=sql-server-ver17)
+describes duplicated tokens with SELECT INTO. Exact counter movement
+in tempdb, identity inheritance, failure leaving an empty table, and
+cross-database projection metadata need live checks. Cross-database
+destinations and transactional global temp copies currently fail
+explicitly. The local DDL savepoint can remove the entire destination
+on load failure.
+
+[SQL Server set precedence](https://learn.microsoft.com/en-us/sql/t-sql/language-elements/set-operators-except-and-intersect-transact-sql?view=sql-server-ver17)
+requires INTERSECT before UNION and EXCEPT. Preserve right-hand compounds
+as derived tables during SQLite lowering. Only UNION combines operand
+nullability. Reject ALL on INTERSECT and EXCEPT instead of discarding it.
+Three seeded campaigns exercised 384 mixed integer/NULL queries against
+a local multiplicity model. Failed cases reduce by deleting terms.
+The shift review workload checks 288 occupancy variants, plus exact
+ordered rows and metadata through the SqlClient oracle. Local success
+does not establish SQL Server parity for mixed collations or numeric
+types, or guarantee parity of recursive CTEs.

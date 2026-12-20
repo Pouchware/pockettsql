@@ -35,6 +35,9 @@ pub(crate) use select::{
 };
 
 pub trait SessionVarsView {
+    fn check_output_read(&self, _object_id: i64) -> Result<(), SqlError> {
+        Ok(())
+    }
     fn check_output_destination(&self, _name: &ObjectName, _target: &TableMeta) -> Result<(), SqlError> {
         Ok(())
     }
@@ -187,7 +190,8 @@ pub struct BindContext<'a> {
     pub conn: &'a Connection,
     pub vars: &'a dyn SessionVarsView,
     pub default_schema: &'a str,
-    pub in_output: bool,
+    pub output_object: Option<i64>,
+    output_read_checked: Option<i64>,
     pub merge_action_slot: Option<usize>,
     pub params: Vec<SqlValue>,
     pub param_origins: Vec<BoundParamOrigin>,
@@ -214,7 +218,8 @@ impl<'a> BindContext<'a> {
             conn,
             vars,
             default_schema: "dbo",
-            in_output: false,
+            output_object: None,
+            output_read_checked: None,
             merge_action_slot: None,
             params: Vec::new(),
             param_origins: Vec::new(),
@@ -269,6 +274,20 @@ impl<'a> BindContext<'a> {
             return true;
         }
         self.outer_raw_json_cols.iter().rev().any(search_map)
+    }
+
+    // Check the resolved image, not the text of the expression. A literal
+    // or the MERGE source alone does not read the modified table.
+    pub fn check_output_column(&mut self, qualifier: Option<&str>) -> Result<(), SqlError> {
+        if let Some(id) = self.output_object
+            && self.output_read_checked != Some(id)
+            && (self.merge_action_slot.is_none() || qualifier.is_some_and(|q|
+                q.eq_ignore_ascii_case("inserted") || q.eq_ignore_ascii_case("deleted")))
+        {
+            self.vars.check_output_read(id)?;
+            self.output_read_checked = Some(id);
+        }
+        Ok(())
     }
 
     pub fn push_param(&mut self, val: SqlValue) -> usize {

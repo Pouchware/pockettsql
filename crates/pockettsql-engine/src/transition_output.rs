@@ -5,7 +5,7 @@ use pockettsql_binder::binder::{BoundOutputInto, bind_output_into};
 use pockettsql_binder::{
     BindContext, ScopeColumn, lower_expr, sql_value_to_sqlite_param, sqlite_value_to_sql_value,
 };
-use pockettsql_catalog::ColumnCatalogMeta;
+use pockettsql_catalog::TableMeta;
 use pockettsql_parser::TriggerEvent;
 use pockettsql_parser::{Expr, OutputClause, SelectItem};
 use pockettsql_types::{ColumnMeta, ExecOutput, ResultSet, SqlError, SqlValue};
@@ -23,12 +23,13 @@ impl TransitionOutput {
     pub(crate) fn bind(
         session: &Session,
         out: &OutputClause,
-        target: &[ColumnCatalogMeta],
+        meta: &TableMeta,
         source: Option<(&str, &[ColumnMeta])>,
         event: Option<TriggerEvent>,
     ) -> Result<Self, SqlError> {
         let mut ctx = BindContext::new(session.conn(), session);
-        ctx.in_output = true;
+        let target = &meta.columns;
+        ctx.output_object = Some(meta.object_id);
         let mut scope = Vec::new();
         let mut add =
             |qualifier: &str, name: &str, ty: &pockettsql_types::SqlType, nullable, is_identity| {
@@ -89,6 +90,7 @@ impl TransitionOutput {
                         _ if event == Some(TriggerEvent::Delete) => "deleted",
                         _ => "inserted",
                     };
+                    ctx.check_output_column(Some(alias))?;
                     let before = columns.len();
                     for c in scope.iter().filter(|c| {
                         c.qualifier
@@ -154,7 +156,7 @@ impl TransitionOutput {
                 ),
             ));
         }
-        Self::bind(session, out, &meta.columns, None, Some(event)).map(Some)
+        Self::bind(session, out, meta, None, Some(event)).map(Some)
     }
 
     pub(crate) fn emit(

@@ -1361,3 +1361,26 @@ fn trigger_and_output_share_transition_rows_for_every_write() {
         }
     }
 }
+
+#[test]
+fn output_reads_require_select_on_referenced_images_only() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE ProtectedRows(k INT); CREATE TABLE CaptureRows(v INT);
+        INSERT ProtectedRows VALUES(10); CREATE USER write_only WITHOUT LOGIN;
+        GRANT INSERT ON ProtectedRows TO write_only; GRANT DELETE ON ProtectedRows TO write_only;
+        GRANT UPDATE ON ProtectedRows TO write_only; GRANT INSERT ON CaptureRows TO write_only;
+        EXECUTE AS USER='write_only'").unwrap();
+    for sql in [
+        "INSERT ProtectedRows OUTPUT inserted.* VALUES(1)",
+        "INSERT ProtectedRows OUTPUT inserted.k+10 INTO CaptureRows VALUES(1)",
+        "UPDATE ProtectedRows SET k=2 OUTPUT ISNULL(deleted.k,0)",
+        "DELETE ProtectedRows OUTPUT deleted.k INTO CaptureRows",
+        "MERGE ProtectedRows AS t USING (VALUES(1)) AS s(k) ON t.k=s.k WHEN MATCHED THEN DELETE OUTPUT deleted.k;",
+    ] {
+        assert_eq!(s.execute_batch(sql).expect_err(sql).number,229,"{sql}");
+    }
+    let out = s.execute_batch("INSERT ProtectedRows OUTPUT 7 INTO CaptureRows VALUES(20);
+        REVERT; SELECT k FROM ProtectedRows UNION ALL SELECT v FROM CaptureRows ORDER BY k").unwrap();
+    assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(r) if r.rows==[vec![SqlValue::Int(7)],vec![SqlValue::Int(10)],vec![SqlValue::Int(20)]])), "{out:?}");
+}

@@ -921,11 +921,10 @@ pub(super) fn lower_ident_expr(
     scope: &[ScopeColumn],
 ) -> Result<BoundExpr, SqlError> {
     match resolve_scope_col(None, name, scope, ctx.outer_scope.len()) {
-        Ok(col) => Ok(BoundExpr {
-            sql: col.sql_ref(),
-            sql_type: col.sql_type,
-            nullable: col.nullable,
-        }),
+        Ok(col) => {
+            ctx.check_output_column(col.qualifier.as_deref())?;
+            Ok(BoundExpr { sql: col.sql_ref(), sql_type: col.sql_type, nullable: col.nullable })
+        },
         Err(_)
             if name.eq_ignore_ascii_case("CURRENT_USER")
                 || name.eq_ignore_ascii_case("SESSION_USER")

@@ -1599,6 +1599,14 @@ impl Session {
 }
 
 impl SessionVarsView for Session {
+    fn check_output_read(&self, object_id: i64) -> Result<(), SqlError> {
+        if object_id < 0 || self.is_current_principal_sysadmin() {
+            return Ok(());
+        }
+        crate::security::check_object_permission_with_chain(&self.conn, &self.current_db_cached,
+            self.current_user_name(), object_id, "SELECT", self.ownership_chain_schema.as_deref())
+    }
+
     fn check_output_destination(&self, name: &ObjectName, target: &TableMeta) -> Result<(), SqlError> {
         if !name.table_name().starts_with("##")
             && (name.parts.len() == 1 || name.db_name().is_some_and(|db| db.eq_ignore_ascii_case("tempdb")))

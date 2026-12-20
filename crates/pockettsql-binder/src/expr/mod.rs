@@ -136,7 +136,7 @@ pub fn lower_expr(
     ctx: &mut BindContext<'_>,
     scope: &[ScopeColumn],
 ) -> Result<BoundExpr, SqlError> {
-    if ctx.in_output && matches!(expr, Expr::Subquery(_) | Expr::Exists { .. }
+    if ctx.output_object.is_some() && matches!(expr, Expr::Subquery(_) | Expr::Exists { .. }
         | Expr::InSubquery { .. } | Expr::QuantifiedCompare { .. }) {
         return Err(SqlError::new(1046, 15, 1, "Subqueries are not allowed in this context. Only scalar expressions are allowed."));
     }
@@ -278,11 +278,10 @@ pub fn lower_expr(
                 None
             };
             match resolve_scope_col(qual, col_name, scope, ctx.outer_scope.len()) {
-                Ok(col) => Ok(BoundExpr {
-                    sql: col.sql_ref(),
-                    sql_type: col.sql_type,
-                    nullable: col.nullable,
-                }),
+                Ok(col) => {
+                    ctx.check_output_column(col.qualifier.as_deref())?;
+                    Ok(BoundExpr { sql: col.sql_ref(), sql_type: col.sql_type, nullable: col.nullable })
+                },
                 Err(_orig_err)
                     if parts.len() >= 2
                         && matches!(

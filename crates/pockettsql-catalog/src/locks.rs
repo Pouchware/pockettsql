@@ -1,4 +1,5 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -356,16 +357,41 @@ impl LockManager {
     }
 }
 
+#[derive(Default)]
+struct VersionHistory {
+    readers: BTreeMap<u64, usize>,
+    rows: HashMap<(String, i64, String), u64>,
+    pruned_through: u64,
+}
+
+// A snapshot owns its retention pin. Dropping a disconnected session
+// releases it even if the client never sent COMMIT or ROLLBACK.
+pub struct SnapshotPin {
+    version: u64,
+    active: Arc<AtomicBool>,
+    history: Arc<Mutex<VersionHistory>>,
+}
+
+impl Drop for SnapshotPin {
+    fn drop(&mut self) {
+        let mut history = self.history.lock();
+        let count = history.readers.get_mut(&self.version).expect("registered snapshot");
+        *count -= 1;
+        if *count == 0 {
+            history.readers.remove(&self.version);
+        }
+        if history.readers.is_empty() {
+            history.rows = HashMap::new();
+            self.active.store(false, Ordering::Release);
+        }
+    }
+}
+
 pub struct SnapshotManager {
     commit_seq: AtomicU64,
     any_snapshot_enabled: AtomicBool,
-    /// Set to `true` only once a session actually starts a snapshot/RCSI transaction via
-    /// `begin_snapshot`. While `false`, autocommit `UPDATE`/`DELETE` statements can safely use
-    /// the batched `WriteCoordinator` (Natural Group Commit) without bypassing it on `master`/
-    /// `msdb` (which default to `ALLOW_SNAPSHOT_ISOLATION = ON`).
-    snapshot_tx_used: AtomicBool,
-    db_commit_versions: Mutex<HashMap<String, u64>>,
-    row_versions: Mutex<HashMap<(String, i64, String), u64>>,
+    snapshot_tx_used: Arc<AtomicBool>,
+    history: Arc<Mutex<VersionHistory>>,
     db_flags: Mutex<HashMap<String, (bool, bool)>>,
 }
 
@@ -380,17 +406,16 @@ impl SnapshotManager {
         Self {
             commit_seq: AtomicU64::new(1),
             any_snapshot_enabled: AtomicBool::new(false),
-            snapshot_tx_used: AtomicBool::new(false),
-            db_commit_versions: Mutex::new(HashMap::new()),
-            row_versions: Mutex::new(HashMap::new()),
+            snapshot_tx_used: Arc::default(),
+            history: Arc::default(),
             db_flags: Mutex::new(HashMap::new()),
         }
     }
 
-    /// Returns `true` if any session has started a snapshot/RCSI transaction in this instance.
+    /// Returns `true` while a snapshot/RCSI transaction holds a pin in this instance.
     #[inline]
     pub fn has_snapshot_activity(&self) -> bool {
-        self.snapshot_tx_used.load(Ordering::Relaxed)
+        self.snapshot_tx_used.load(Ordering::Acquire)
     }
 
     pub fn set_db_flags(&self, db: &str, allow_snapshot: Option<bool>, rcsi: Option<bool>) {
@@ -423,15 +448,13 @@ impl SnapshotManager {
             .unwrap_or((default_allow, false))
     }
 
-    pub fn begin_snapshot(&self, db: &str) -> u64 {
+    pub fn begin_snapshot(&self, _db: &str) -> SnapshotPin {
+        let mut history = self.history.lock();
         self.any_snapshot_enabled.store(true, Ordering::Release);
         self.snapshot_tx_used.store(true, Ordering::Release);
-        let key = db.to_ascii_lowercase();
-        *self
-            .db_commit_versions
-            .lock()
-            .entry(key)
-            .or_insert_with(|| self.commit_seq.load(Ordering::Acquire))
+        let version = self.commit_seq.load(Ordering::Acquire);
+        *history.readers.entry(version).or_default() += 1;
+        SnapshotPin { version, active: Arc::clone(&self.snapshot_tx_used), history: Arc::clone(&self.history) }
     }
 
     pub fn check_write_conflict(
@@ -439,12 +462,12 @@ impl SnapshotManager {
         db: &str,
         table_oid: i64,
         row_key: &str,
-        tx_snapshot_ver: u64,
+        snapshot: &SnapshotPin,
         table_name: &str,
     ) -> Result<(), SqlError> {
         let key = (db.to_ascii_lowercase(), table_oid, row_key.to_string());
-        if let Some(&last_ver) = self.row_versions.lock().get(&key)
-            && last_ver > tx_snapshot_ver
+        if let Some(&last_ver) = self.history.lock().rows.get(&key)
+            && last_ver > snapshot.version
         {
             return Err(SqlError::new(
                 3960,
@@ -459,21 +482,48 @@ impl SnapshotManager {
     }
 
     pub fn record_commit(&self, db: &str, touched_rows: &[(i64, String)]) -> u64 {
-        if !self.any_snapshot_enabled.load(Ordering::Relaxed) {
-            return self.commit_seq.fetch_add(1, Ordering::Relaxed) + 1;
-        }
+        let mut history = self.history.lock();
         let ver = self.commit_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let Some(&oldest) = history.readers.keys().next() else { return ver };
+        // A size threshold may trigger collection, never expiry. Avoid
+        // rescanning a large history repeatedly under a long-running reader.
+        if history.rows.len() > 200_000 && oldest > history.pruned_through {
+            history.rows.retain(|_, changed| *changed > oldest);
+            history.pruned_through = oldest;
+        }
         let db_key = db.to_ascii_lowercase();
-        self.db_commit_versions.lock().insert(db_key.clone(), ver);
-        if !touched_rows.is_empty() {
-            let mut rv = self.row_versions.lock();
-            if rv.len() > 200_000 {
-                rv.clear();
-            }
-            for (oid, rk) in touched_rows {
-                rv.insert((db_key.clone(), *oid, rk.clone()), ver);
-            }
+        for (oid, rk) in touched_rows {
+            history.rows.insert((db_key.clone(), *oid, rk.clone()), ver);
         }
         ver
+    }
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    #[test]
+    fn collection_keeps_conflicts_visible_to_all_pinned_readers() {
+        let manager = SnapshotManager::new();
+        let first = manager.begin_snapshot("db");
+        let peer = manager.begin_snapshot("db");
+        manager.record_commit("DB", &[(1, "early".into())]);
+        let later = manager.begin_snapshot("db");
+        drop(first);
+        let rows = (0..200_001).map(|n| (1, n.to_string())).collect::<Vec<_>>();
+        manager.record_commit("db", &rows);
+        manager.record_commit("db", &[(1, "late".into())]);
+        let check = |pin: &SnapshotPin, key| manager.check_write_conflict("db", 1, key, pin, "T");
+        assert_eq!(check(&peer, "early").unwrap_err().number, 3960);
+        check(&later, "early").unwrap();
+        drop(peer);
+        assert!(manager.has_snapshot_activity());
+        manager.record_commit("db", &[]);
+        assert_eq!(check(&later, "0").unwrap_err().number, 3960);
+        assert!(!manager.history.lock().rows.contains_key(&("db".into(), 1, "early".into())));
+        drop(later);
+        assert!(!manager.has_snapshot_activity());
+        assert!(manager.history.lock().rows.is_empty());
     }
 }

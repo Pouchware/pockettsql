@@ -357,7 +357,7 @@ pub struct Session {
     current_dml_target_oid: Option<i64>,
     isolation_level: IsolationLevel,
     lock_timeout_ms: i64,
-    tx_snapshot_ver: Option<u64>,
+    tx_snapshot_ver: Option<pockettsql_catalog::locks::SnapshotPin>,
     tx_touched_rows: Vec<(i64, String)>,
     tx_has_writes: bool,
     tx_sqlite_active: bool,

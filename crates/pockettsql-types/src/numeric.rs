@@ -1,0 +1,121 @@
+//! Checked conversions for typed parameters, assignments and result cells.
+//! The binder decides the target type. Storage and wire paths must not infer it again.
+use crate::{SqlDecimal, SqlError, SqlType, SqlValue};
+
+fn overflow(ty: &SqlType) -> SqlError {
+    let name = ty.sql_server_name();
+    match ty {
+        SqlType::TinyInt | SqlType::SmallInt => SqlError::new(
+            220,
+            16,
+            if *ty == SqlType::TinyInt { 2 } else { 1 },
+            format!("Arithmetic overflow error for data type {name}."),
+        ),
+        _ => SqlError::arithmetic_overflow(format!(
+            "Arithmetic overflow error converting expression to data type {name}."
+        )),
+    }
+}
+
+impl SqlType {
+    #[inline]
+    pub fn checked_integer(&self, v: i64) -> Result<SqlValue, SqlError> {
+        match self {
+            Self::TinyInt => u8::try_from(v)
+                .map(SqlValue::TinyInt)
+                .map_err(|_| overflow(self)),
+            Self::SmallInt => i16::try_from(v)
+                .map(SqlValue::SmallInt)
+                .map_err(|_| overflow(self)),
+            Self::Int | Self::Null => i32::try_from(v)
+                .map(SqlValue::Int)
+                .map_err(|_| overflow(self)),
+            Self::BigInt => Ok(SqlValue::BigInt(v)),
+            Self::Bit => Ok(SqlValue::Bit(v != 0)),
+            _ => Err(SqlError::conversion_failed(
+                &v.to_string(),
+                self.sql_server_name(),
+            )),
+        }
+    }
+
+    pub fn checked_decimal(&self, value: SqlDecimal) -> Result<SqlDecimal, SqlError> {
+        let (_, scale) = self.precision_and_scale();
+        let d = value.rescale(scale as u8)?;
+        let fits = match self {
+            Self::Decimal { precision, .. } if (1..=38).contains(precision) => {
+                d.unscaled.unsigned_abs() < 10_u128.pow(u32::from(*precision))
+            }
+            Self::SmallMoney => i32::try_from(d.unscaled).is_ok(),
+            Self::Money => i64::try_from(d.unscaled).is_ok(),
+            _ => false,
+        };
+        if fits { Ok(d) } else { Err(overflow(self)) }
+    }
+}
+
+impl SqlValue {
+    pub fn coerce_numeric(&self, target: &SqlType) -> Result<Self, SqlError> {
+        if self.is_null() {
+            return Ok(Self::Null);
+        }
+        if *target == SqlType::Bit {
+            return self.as_bool().map(|v| v.map_or(Self::Null, Self::Bit));
+        }
+        if target.is_integer() || *target == SqlType::Null {
+            return match self.as_i64()? {
+                Some(i) => target.checked_integer(i),
+                None => Ok(Self::Null),
+            };
+        }
+        if target.is_decimal() {
+            let decimal = match self {
+                Self::Decimal(d) => *d,
+                Self::TinyInt(_)
+                | Self::SmallInt(_)
+                | Self::Int(_)
+                | Self::BigInt(_)
+                | Self::Bit(_) => {
+                    SqlDecimal::from_i64(self.as_i64()?.ok_or_else(|| overflow(target))?)
+                }
+                Self::String(s) if matches!(target, SqlType::SmallMoney | SqlType::Money) => {
+                    SqlDecimal::parse_money(s, *target == SqlType::SmallMoney)?
+                }
+                Self::String(s) => SqlDecimal::parse(s)?,
+                other => SqlDecimal::parse(&other.to_display_string())?,
+            };
+            return target.checked_decimal(decimal).map(Self::Decimal);
+        }
+        if matches!(target, SqlType::Float | SqlType::Real) {
+            let f = match self {
+                Self::Float(f) => *f,
+                Self::Real(f) => f64::from(*f),
+                Self::Decimal(d) => d.to_f64(),
+                Self::String(s) if s.trim().is_empty() => 0.0,
+                Self::String(s) => s
+                    .trim()
+                    .parse()
+                    .map_err(|_| SqlError::conversion_failed(s, target.sql_server_name()))?,
+                other => other.as_i64()?.ok_or_else(|| overflow(target))? as f64,
+            };
+            return match target {
+                SqlType::Real if (f as f32).is_finite() => Ok(Self::Real(f as f32)),
+                SqlType::Float if f.is_finite() => Ok(Self::Float(f)),
+                _ => Err(overflow(target)),
+            };
+        }
+        Err(SqlError::conversion_failed(
+            &self.to_display_string(),
+            target.sql_server_name(),
+        ))
+    }
+}
+
+pub(crate) fn truncate_float(f: f64) -> Result<i64, SqlError> {
+    // i64::MAX as f64 rounds up to 2^63, so the upper endpoint is exclusive.
+    if (-9223372036854775808.0..9223372036854775808.0).contains(&f) {
+        Ok(f as i64)
+    } else {
+        Err(overflow(&SqlType::BigInt))
+    }
+}

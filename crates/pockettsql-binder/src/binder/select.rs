@@ -153,6 +153,9 @@ fn lower_select(
     ctx: &mut BindContext<'_>,
     rc: i64,
 ) -> Result<BoundQuery, SqlError> {
+    if stmt.offset.is_some() && matches!(&stmt.body, SetExpr::Query(q) if q.top.is_some()) {
+        return Err(SqlError::new(10741, 15, 1, "A TOP can not be used in the same query or sub-query as a OFFSET."));
+    }
     let (cte_prefix, _) = lower_ctes_into_prefix(&stmt.ctes, stmt.max_recursion, ctx)?;
 
     let prev_consumed = ctx.order_by_consumed_by_group_sets;

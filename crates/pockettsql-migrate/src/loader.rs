@@ -188,9 +188,13 @@ pub fn load_table_rows_batch(
     rows: &[Vec<SqlValue>],
     max_identity: &mut Option<i64>,
 ) -> Result<(), SqlError> {
-    if rows.is_empty() || loadable_cols.is_empty() {
+    if rows.is_empty() {
         return Ok(());
     }
+    if loadable_cols.is_empty() || rows.iter().any(|r| r.len() != loadable_cols.len()) {
+        return Err(SqlError::internal("Migration row width does not match the target projection."));
+    }
+    let mut next_identity = *max_identity;
     let has_identity = loadable_cols.iter().any(|c| c.is_identity);
     let id_col_idx = loadable_cols.iter().position(|c| c.is_identity);
 
@@ -205,7 +209,7 @@ pub fn load_table_rows_batch(
                     _ => None,
                 };
                 if let Some(n) = n {
-                    *max_identity = Some(max_identity.map_or(n, |prev| prev.max(n)));
+                    next_identity = Some(next_identity.map_or(n, |prev| prev.max(n)));
                 }
             }
         }
@@ -219,10 +223,6 @@ pub fn load_table_rows_batch(
         .join(", ");
 
     let mut sql = String::new();
-    sql.push_str("BEGIN TRAN;\n");
-    if has_identity {
-        sql.push_str(&format!("SET IDENTITY_INSERT {tname} ON;\n"));
-    }
 
     for chunk in rows.chunks(250) {
         sql.push_str(&format!("INSERT INTO {tname} ({col_list}) VALUES\n"));
@@ -235,7 +235,7 @@ pub fn load_table_rows_batch(
                 if ci > 0 {
                     sql.push_str(", ");
                 }
-                let val = row.get(ci).unwrap_or(&SqlValue::Null);
+                let val = &row[ci];
                 sql.push_str(&format_sql_literal(val, col));
             }
             sql.push(')');
@@ -243,12 +243,30 @@ pub fn load_table_rows_batch(
         sql.push_str(";\n");
     }
 
-    if has_identity {
-        sql.push_str(&format!("SET IDENTITY_INSERT {tname} OFF;\n"));
+    // Do not put COMMIT in the SQL batch. A statement error may otherwise
+    // allow a later statement to commit the successfully inserted prefix.
+    if sess.trancount() != 0 {
+        return Err(SqlError::internal("Migration batch requires an idle target session."));
     }
-    sql.push_str("COMMIT;\n");
-
-    sess.execute_batch(&sql)?;
+    sess.begin_tx()?;
+    let result = (|| {
+        if has_identity {
+            sess.execute_batch(&format!("SET IDENTITY_INSERT {tname} ON;"))?;
+        }
+        let inserted = sess.execute_batch(&sql);
+        if has_identity {
+            sess.execute_batch(&format!("SET IDENTITY_INSERT {tname} OFF;"))?;
+        }
+        inserted?;
+        sess.commit_tx()
+    })();
+    if let Err(error) = result {
+        if sess.trancount() > 0 {
+            sess.rollback_tx(None)?;
+        }
+        return Err(error);
+    }
+    *max_identity = next_identity;
     Ok(())
 }
 
@@ -379,16 +397,18 @@ pub fn query_target_table_count(
 ) -> Result<usize, SqlError> {
     let tname = qualified_name(schema, table);
     let outs = sess.execute_batch(&format!("SELECT COUNT_BIG(*) FROM {tname};"))?;
-    let cnt = first_rs(&outs)
-        .and_then(|rs| rs.rows.first())
-        .and_then(|r| r.first())
-        .map(|v| match v {
-            SqlValue::BigInt(n) => (*n).max(0) as usize,
-            SqlValue::Int(n) => (*n).max(0) as usize,
-            _ => 0,
-        })
-        .unwrap_or(0);
-    Ok(cnt)
+    checked_count(first_rs(&outs).ok_or_else(|| SqlError::internal("Missing target COUNT_BIG result."))?)
+}
+
+pub(crate) fn checked_count(rs: &ResultSet) -> Result<usize, SqlError> {
+    let invalid = || SqlError::internal("Expected a single nonnegative COUNT_BIG value.");
+    let [row] = rs.rows.as_slice() else { return Err(invalid()); };
+    let count = match row.as_slice() {
+        [SqlValue::BigInt(v)] => *v,
+        [SqlValue::Int(v)] => i64::from(*v),
+        _ => return Err(invalid()),
+    };
+    usize::try_from(count).map_err(|_| invalid())
 }
 
 /// Rewrites the DDL header object identifier when SQL Server `sp_rename` renamed the

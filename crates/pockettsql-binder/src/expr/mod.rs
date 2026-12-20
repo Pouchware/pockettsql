@@ -65,7 +65,7 @@ fn comparison_keys(values: &mut [BoundExpr], collation: Option<String>) {
 }
 
 // SQLite stores exact decimals as text. Preserve the distinction at integer casts.
-fn conversion_source(source: &SqlType, target: &SqlType) -> &'static str {
+pub(crate) fn conversion_source(source: &SqlType, target: &SqlType) -> &'static str {
     if matches!(target, SqlType::Binary(_) | SqlType::VarBinary(_)) {
         return match source {
             SqlType::NChar(_) | SqlType::NVarChar(_) => ", 'unicode'",

@@ -36,6 +36,17 @@ pub fn execute_merge(
     tgt_meta: &TableMeta,
     outputs: &mut Vec<ExecOutput>,
 ) -> Result<(), SqlError> {
+    use pockettsql_binder::binder::validate_write_columns;
+    for clause in &m.when_clauses {
+        match clause {
+            MergeWhen::NotMatchedByTarget { columns, .. } => validate_write_columns(columns.iter())?,
+            MergeWhen::Matched { action, .. } | MergeWhen::NotMatchedBySource { action, .. } => {
+                if let MergeMatchedAction::Update(sets) = action {
+                    validate_write_columns(sets.iter().map(|(name, _)| name))?;
+                }
+            }
+        }
+    }
     let tgt_alias = m
         .target_alias
         .clone()

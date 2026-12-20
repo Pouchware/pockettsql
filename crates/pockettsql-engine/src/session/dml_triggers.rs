@@ -720,6 +720,7 @@ impl Session {
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
         if let Some((io_meta, io_trigs)) = self.resolve_instead_of_target(&ins.table, TriggerEvent::Insert)? {
+            pockettsql_binder::binder::validate_write_columns(ins.columns.iter())?;
             let canon_key = format!(
                 "{}.{}.{}",
                 self.current_db_lower,
@@ -846,6 +847,7 @@ impl Session {
         let meta_opt = self.has_active_triggers(&ins.table, TriggerEvent::Insert)?;
 
         if let pockettsql_parser::InsertSource::Exec(exec_stmt) = &ins.source {
+            pockettsql_binder::binder::validate_write_columns(ins.columns.iter())?;
             let mut proc_outputs = Vec::new();
             self.run_exec_stmt(exec_stmt, &mut proc_outputs)?;
             let tmeta = self.resolve_user_table(&ins.table)?;
@@ -1173,6 +1175,7 @@ impl Session {
             return Ok(());
         }
         if let Some((io_meta, io_trigs)) = self.resolve_instead_of_target(&upd.target, TriggerEvent::Update)? {
+            pockettsql_binder::binder::validate_write_columns(upd.assignments.iter().map(|(name, _)| name))?;
             let del_sel = build_target_select(&upd.target, upd.alias.as_deref(), &upd.from, &upd.where_clause, upd.top.as_ref(), &io_meta.columns, None);
             let ins_sel = build_target_select(&upd.target, upd.alias.as_deref(), &upd.from, &upd.where_clause, upd.top.as_ref(), &io_meta.columns, Some(&upd.assignments));
             let del_rs = self.run_bound_query(&bind_select(&del_sel, &self.conn, self)?)?;

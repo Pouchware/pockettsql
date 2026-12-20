@@ -715,7 +715,7 @@ pub(super) fn try_direct_btree_parallel_int_scan(
                                     },
                                     ParallelAggOp::Sum => {
                                         if let Some(v) = col_vals[col_opt.unwrap()] {
-                                            acc.val = acc.val.wrapping_add(v);
+                                            acc.val = acc.val.checked_add(v)?;
                                             acc.has_val = true;
                                         }
                                     }

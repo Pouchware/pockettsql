@@ -262,24 +262,10 @@ fn wrap_inner_subquery_apply(
 ) -> (String, Vec<ScopeColumn>) {
     let q_ident = sqlite_ident(alias);
     let mut pairs = Vec::with_capacity(cols.len());
-    let mut scope = Vec::with_capacity(cols.len());
-    for (i, (cname, sql_type, _nullable)) in cols.iter().enumerate() {
-        let key = format!("c{i}");
-        pairs.push(format!("'{key}', tsql_json_safe(__ap_row.{})", sqlite_ident(cname)));
-        let path_idx = ctx.push_param(SqlValue::String(format!("$.{key}")));
-        let spec_idx = ctx.push_param(SqlValue::String(sql_type.serialize_spec()));
-        scope.push(ScopeColumn {
-            qualifier: Some(alias.to_string()),
-            display_name: cname.clone(),
-            physical_name: cname.clone(),
-            sql_type: sql_type.clone(),
-            nullable: true,
-            is_identity: false,
-            computed_sql: Some(format!(
-                "tsql_convert(?{spec_idx}, tsql_json_unbox(json_extract({q_ident}.\"value\", ?{path_idx})), 0, 0)"
-            )),
-        });
+    for (i, (name, _, _)) in cols.iter().enumerate() {
+        pairs.push(format!("'c{i}', tsql_apply_pack(__ap_row.{})", sqlite_ident(name)));
     }
+    let scope = apply_scope(cols, alias, ctx);
     let sql = format!(
         "json_each((SELECT COALESCE(json_group_array(json_object({})), '[]') FROM ({inner_sql}) AS __ap_row)) AS {q_ident}",
         pairs.join(", "),
@@ -482,6 +468,28 @@ fn bind_values(
     Ok(BoundValues { columns, rows })
 }
 
+// Only extend_join_scope may introduce NULLs for an unmatched OUTER APPLY.
+fn apply_scope(col_types: &[TvfColSpec], alias: &str, ctx: &mut BindContext<'_>) -> Vec<ScopeColumn> {
+    let q_ident = sqlite_ident(alias);
+    let mut scope = Vec::with_capacity(col_types.len());
+    for (i, (cname, sql_type, nullable)) in col_types.iter().enumerate() {
+        let path_idx = ctx.push_param(SqlValue::String(format!("$.c{i}")));
+        let spec_idx = ctx.push_param(SqlValue::String(sql_type.serialize_spec()));
+        scope.push(ScopeColumn {
+            qualifier: Some(alias.to_string()),
+            display_name: cname.clone(),
+            physical_name: cname.clone(),
+            sql_type: sql_type.clone(),
+            nullable: *nullable,
+            is_identity: false,
+            computed_sql: Some(format!(
+                "tsql_convert(?{spec_idx}, tsql_apply_unpack(json_extract({q_ident}.\"value\", ?{path_idx})), 0, 0)"
+            )),
+        });
+    }
+    scope
+}
+
 fn lower_apply_values(
     rows: &[Vec<Expr>],
     alias: &str,
@@ -493,27 +501,12 @@ fn lower_apply_values(
     let mut row_objs = Vec::with_capacity(rows.len());
     for row in rows {
         let pairs = row.iter().enumerate().map(|(i, sql)|
-            format!("'c{i}', tsql_json_safe({sql})")
+            format!("'c{i}', tsql_apply_pack({sql})")
         ).collect::<Vec<_>>();
         row_objs.push(format!("json_object({})", pairs.join(", ")));
     }
     let q_ident = sqlite_ident(alias);
-    let mut scope = Vec::with_capacity(col_types.len());
-    for (i, (cname, sql_type, _)) in col_types.into_iter().enumerate() {
-        let path_idx = ctx.push_param(SqlValue::String(format!("$.c{i}")));
-        let spec_idx = ctx.push_param(SqlValue::String(sql_type.serialize_spec()));
-        scope.push(ScopeColumn {
-            qualifier: Some(alias.to_string()),
-            display_name: cname.clone(),
-            physical_name: cname,
-            sql_type,
-            nullable: true,
-            is_identity: false,
-            computed_sql: Some(format!(
-                "tsql_convert(?{spec_idx}, tsql_json_unbox(json_extract({q_ident}.\"value\", ?{path_idx})), 0, 0)"
-            )),
-        });
-    }
+    let scope = apply_scope(&col_types, alias, ctx);
     let sql = format!("json_each(json_array({})) AS {q_ident}", row_objs.join(", "));
     Ok((sql, scope))
 }
@@ -623,7 +616,7 @@ fn lower_mstvf_table_factor(
             nullable: col.nullable.unwrap_or(true),
             is_identity: col.identity.is_some(),
             computed_sql: Some(format!(
-                "tsql_json_unbox(json_extract({q_ident}.\"value\", '$[{i}]'))"
+                "tsql_apply_unpack(json_extract({q_ident}.\"value\", '$[{i}]'))"
             )),
         })
         .collect();

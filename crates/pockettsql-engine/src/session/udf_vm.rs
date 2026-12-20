@@ -319,16 +319,10 @@ pub(super) fn eval_mstvf_json_on_conn(
     let (_, mut vm) = run_res?;
 
     let (_, rows) = vm.table_vars.remove(&ret_key).unwrap_or_default();
-    let json_rows: Vec<serde_json::Value> = rows
-        .into_iter()
-        .map(|row| {
-            serde_json::Value::Array(
-                row.into_iter()
-                    .map(sql_value_to_mstvf_json_cell)
-                    .collect(),
-            )
-        })
-        .collect();
+    let json_rows = rows.into_iter().map(|row| {
+        row.into_iter().map(sql_value_to_mstvf_json_cell)
+            .collect::<Result<Vec<_>, _>>().map(serde_json::Value::Array)
+    }).collect::<Result<Vec<_>, _>>()?;
     Ok(serde_json::Value::Array(json_rows).to_string())
 }
 
@@ -357,33 +351,14 @@ pub(super) fn resolve_tv_target_key(target: &ObjectName, from: &[TableRef]) -> S
     normalize_tv_name(want)
 }
 
-pub(super) fn sql_value_to_mstvf_json_cell(val: SqlValue) -> serde_json::Value {
-    let hex_str = |bytes: &[u8]| -> String {
-        use std::fmt::Write;
-        let mut s = String::with_capacity(24 + bytes.len() * 2);
-        s.push_str("__POCKETTSQL_BLOB_HEX_V1__:");
-        for b in bytes {
-            let _ = write!(s, "{b:02x}");
-        }
-        s
-    };
-    match val {
-        SqlValue::Null => serde_json::Value::Null,
-        SqlValue::Bit(b) => serde_json::Value::Number(i64::from(b).into()),
-        SqlValue::TinyInt(v) => serde_json::Value::Number(v.into()),
-        SqlValue::SmallInt(v) => serde_json::Value::Number(v.into()),
-        SqlValue::Int(v) => serde_json::Value::Number(v.into()),
-        SqlValue::BigInt(v) => serde_json::Value::Number(v.into()),
-        SqlValue::Real(f) => serde_json::Number::from_f64(f as f64)
-            .map(serde_json::Value::Number)
-            .unwrap_or(serde_json::Value::Null),
-        SqlValue::Float(f) => serde_json::Number::from_f64(f)
-            .map(serde_json::Value::Number)
-            .unwrap_or(serde_json::Value::Null),
-        SqlValue::Guid(g) => serde_json::Value::String(hex_str(&g)),
-        SqlValue::Binary(b) => serde_json::Value::String(hex_str(&b)),
-        other => serde_json::Value::String(other.to_display_string()),
-    }
+fn sql_value_to_mstvf_json_cell(val: SqlValue) -> Result<serde_json::Value, SqlError> {
+    use pockettsql_catalog::functions::apply::{pack, PackedCell};
+    let stored = sql_value_to_sqlite_param(&val);
+    Ok(match pack((&stored).into()).map_err(|_| SqlError::internal("Invalid table function text."))? {
+        PackedCell::Null => serde_json::Value::Null,
+        PackedCell::Integer(i) => serde_json::Value::Number(i.into()),
+        PackedCell::Tagged(s) => serde_json::Value::String(s),
+    })
 }
 
 pub(super) type UdfCursorState = Option<(Vec<Vec<SqlValue>>, isize)>;

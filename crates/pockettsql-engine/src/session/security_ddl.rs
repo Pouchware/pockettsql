@@ -27,6 +27,9 @@ impl Session {
             return SqlError::new(1222, 16, 51, "Lock request time out period exceeded.");
         }
         let msg = err.to_string();
+        if msg == "integer overflow" {
+            return SqlError::arithmetic_overflow("Arithmetic overflow in integer aggregate.");
+        }
         if let Some(pos) = msg.find("TSQL_ERR_") {
             let after = &msg[pos + "TSQL_ERR_".len()..];
             if let Some((head, rest)) = after.split_once(':') {

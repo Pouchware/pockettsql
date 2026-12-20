@@ -817,59 +817,23 @@ pub(super) fn lower_function_call(
             sql_type: SqlType::BigInt,
             nullable: false,
         },
-        "SUM" | "MIN" | "MAX" => {
-            let ty = arg_types.first().cloned().unwrap_or(SqlType::Int);
+        "SUM" | "AVG" | "MIN" | "MAX" => {
+            let input = arg_types.first().cloned().unwrap_or(SqlType::Int);
+            let (func, ty) = match (fn_upper.as_str(), &input) {
+                ("SUM", SqlType::TinyInt | SqlType::SmallInt) => ("SUM", SqlType::Int),
+                ("AVG", SqlType::BigInt) => ("tsql_avg_bigint", SqlType::BigInt),
+                ("AVG", ty) if ty.is_integer() => ("tsql_avg_int", SqlType::Int),
+                ("SUM", SqlType::Decimal { scale, .. }) => ("tsql_sum_decimal", SqlType::Decimal { precision: 38, scale: *scale }),
+                ("AVG", SqlType::Decimal { scale, .. }) => ("tsql_avg_decimal", SqlType::Decimal { precision: 38, scale: (*scale).max(6) }),
+                ("AVG", SqlType::Money | SqlType::SmallMoney) => ("tsql_avg_decimal", SqlType::Money),
+                ("SUM", SqlType::Money | SqlType::SmallMoney) => ("tsql_sum_decimal", SqlType::Money),
+                ("AVG" | "SUM", SqlType::Real | SqlType::Float) => (fn_upper.as_str(), SqlType::Float),
+                _ => (fn_upper.as_str(), input),
+            };
             BoundExpr {
-                sql: format!("{fn_upper}({distinct_prefix}{})", arg_sqls.join(", ")),
+                sql: format!("{func}({distinct_prefix}{})", arg_sqls.join(", ")),
                 sql_type: ty,
                 nullable: true,
-            }
-        }
-        "AVG" => {
-            let arg_ty = arg_types.first().cloned().unwrap_or(SqlType::Float);
-            let inner = arg_sqls.join(", ");
-            if arg_ty.is_integer() {
-                if over.is_some() {
-                    BoundExpr {
-                        sql: format!("AVG({distinct_prefix}{inner})"),
-                        sql_type: arg_ty,
-                        nullable: true,
-                    }
-                } else {
-                    BoundExpr {
-                        sql: format!("CAST(AVG({distinct_prefix}{inner}) AS INTEGER)"),
-                        sql_type: arg_ty,
-                        nullable: true,
-                    }
-                }
-            } else if arg_ty.is_decimal() {
-                if over.is_some() {
-                    BoundExpr {
-                        sql: format!("AVG({distinct_prefix}CAST({inner} AS REAL))"),
-                        sql_type: SqlType::Decimal {
-                            precision: 38,
-                            scale: 6,
-                        },
-                        nullable: true,
-                    }
-                } else {
-                    BoundExpr {
-                        sql: format!(
-                            "tsql_convert('DECIMAL(38,6)', AVG({distinct_prefix}CAST({inner} AS REAL)), 0, 0)"
-                        ),
-                        sql_type: SqlType::Decimal {
-                            precision: 38,
-                            scale: 6,
-                        },
-                        nullable: true,
-                    }
-                }
-            } else {
-                BoundExpr {
-                    sql: format!("AVG({distinct_prefix}{inner})"),
-                    sql_type: SqlType::Float,
-                    nullable: true,
-                }
             }
         }
         "ROW_NUMBER" | "RANK" | "DENSE_RANK" => BoundExpr {
@@ -1807,14 +1771,9 @@ pub(super) fn lower_function_call(
             over_parts.push(frame.clone());
         }
         base.sql = format!("{} OVER ({})", base.sql, over_parts.join(" "));
-        if fn_upper == "AVG" {
-            let arg_ty = arg_types.first().cloned().unwrap_or(SqlType::Float);
-            if arg_ty.is_integer() {
-                base.sql = format!("CAST(({}) AS INTEGER)", base.sql);
-            } else if arg_ty.is_decimal() {
-                base.sql = format!("tsql_convert('DECIMAL(38,6)', ({}), 0, 0)", base.sql);
-            }
-        }
+    }
+    if fn_upper == "SUM" && base.sql_type == SqlType::Int {
+        base.sql = format!("tsql_checked_int({})", base.sql);
     }
 
     Ok(base)

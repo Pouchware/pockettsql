@@ -10,6 +10,7 @@ description = "SQLite-backed database catalog and schema management for PocketTS
 include = ["src/**", "Cargo.toml", "README.md"]
 
 [dependencies]
+getrandom = "0.4"
 aes = { workspace = true }
 aes-gcm = { workspace = true }
 argon2 = { workspace = true }

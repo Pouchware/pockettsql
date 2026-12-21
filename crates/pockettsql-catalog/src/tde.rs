@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use aes_gcm::aead::{Aead, KeyInit};
-use aes_gcm::{Aes256Gcm, Nonce};
+use aes_gcm::Aes256Gcm;
 use chrono::Utc;
 use pockettsql_types::{ColumnCryptoMeta, SqlError, SqlType};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -21,8 +21,8 @@ pub fn encrypt_tde_bytes(master_key: &str, plaintext: &[u8]) -> Result<Vec<u8>, 
     let cipher = Aes256Gcm::new_from_slice(&key)
         .map_err(|e| SqlError::internal(format!("TDE cipher init failed: {e}")))?;
     let mut nonce_bytes = [0u8; 12];
-    nonce_bytes.copy_from_slice(&Uuid::new_v4().as_bytes()[..12]);
-    let nonce = Nonce::from_slice(&nonce_bytes);
+    getrandom::fill(&mut nonce_bytes).map_err(|e| SqlError::internal(format!("OS randomness unavailable: {e}")))?;
+    let nonce = (&nonce_bytes).into();
     let ciphertext = cipher
         .encrypt(nonce, plaintext)
         .map_err(|e| SqlError::internal(format!("TDE encryption failed: {e}")))?;
@@ -54,7 +54,7 @@ pub fn decrypt_tde_bytes(master_key: Option<&str>, blob: &[u8]) -> Result<Vec<u8
     let cipher = Aes256Gcm::new_from_slice(&key)
         .map_err(|e| SqlError::internal(format!("TDE cipher init failed: {e}")))?;
     let nonce_start = TDE_MAGIC.len();
-    let nonce = Nonce::from_slice(&blob[nonce_start..nonce_start + 12]);
+    let nonce = (&blob[nonce_start..nonce_start + 12]).try_into().map_err(|_| SqlError::internal("Invalid TDE nonce length"))?;
     let ct = &blob[nonce_start + 12..];
     cipher.decrypt(nonce, ct).map_err(|_| {
         SqlError::new(
@@ -534,7 +534,7 @@ pub fn create_symmetric_key(
         "DMK:default".to_string()
     };
     let mut raw_key = [0u8; 32];
-    aes_gcm::aead::rand_core::RngCore::fill_bytes(&mut aes_gcm::aead::OsRng, &mut raw_key);
+    getrandom::fill(&mut raw_key).map_err(|e| SqlError::internal(format!("OS randomness unavailable: {e}")))?;
     let wrapped = wrap_key_with_secret(&secret, &raw_key)?;
     let key_guid = Uuid::new_v4().as_bytes().to_vec();
     let now = Utc::now().naive_utc().format("%Y-%m-%d %H:%M:%S%.3f").to_string();
@@ -642,8 +642,8 @@ pub fn create_asymmetric_key(
     };
     let mut pub_key = [0u8; 32];
     let mut priv_key = [0u8; 32];
-    aes_gcm::aead::rand_core::RngCore::fill_bytes(&mut aes_gcm::aead::OsRng, &mut pub_key);
-    aes_gcm::aead::rand_core::RngCore::fill_bytes(&mut aes_gcm::aead::OsRng, &mut priv_key);
+    getrandom::fill(&mut pub_key).map_err(|e| SqlError::internal(format!("OS randomness unavailable: {e}")))?;
+    getrandom::fill(&mut priv_key).map_err(|e| SqlError::internal(format!("OS randomness unavailable: {e}")))?;
     let thumbprint: [u8; 32] = Sha256::digest(pub_key).into();
     let wrapped_priv = if let Some(pw) = password {
         encrypt_tde_bytes(pw, &priv_key)?
@@ -697,8 +697,8 @@ pub fn encrypt_by_sym_key(
     let cipher = Aes256Gcm::new_from_slice(raw_key)
         .map_err(|e| SqlError::internal(format!("Cipher init failed: {e}")))?;
     let mut nonce_bytes = [0u8; 12];
-    aes_gcm::aead::rand_core::RngCore::fill_bytes(&mut aes_gcm::aead::OsRng, &mut nonce_bytes);
-    let nonce = Nonce::from_slice(&nonce_bytes);
+    getrandom::fill(&mut nonce_bytes).map_err(|e| SqlError::internal(format!("OS randomness unavailable: {e}")))?;
+    let nonce = (&nonce_bytes).into();
     let ct = cipher
         .encrypt(
             nonce,
@@ -728,7 +728,7 @@ pub fn decrypt_by_sym_key(
     guid.copy_from_slice(&ciphertext[..16]);
     let raw_key = open_keys.get(&guid)?;
     let cipher = Aes256Gcm::new_from_slice(raw_key).ok()?;
-    let nonce = Nonce::from_slice(&ciphertext[16..28]);
+    let nonce = (&ciphertext[16..28]).try_into().ok()?;
     cipher
         .decrypt(
             nonce,

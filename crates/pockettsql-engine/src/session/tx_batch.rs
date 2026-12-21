@@ -363,11 +363,7 @@ impl Session {
         }
         if !replay_sql.is_empty() {
             let db_now = self.current_db();
-            if self.trancount > 0 {
-                self.pending_wal_batches.push((db_now, replay_sql));
-            } else {
-                self.publish_write(&db_now, &replay_sql)?;
-            }
+            self.journal_request(&db_now, &replay_sql, true)?;
         }
         self.metrics
             .bulk_rows_inserted
@@ -413,7 +409,7 @@ impl Session {
         // Nested BEGIN changes depth only. Synthetic SQLite savepoints
         // collide with user names and RELEASE destroys later SAVE TRAN marks.
         self.trancount += 1;
-        Ok(())
+        self.journal_control("BEGIN TRANSACTION", None)
     }
 
     pub fn commit_tx(&mut self) -> Result<(), SqlError> {
@@ -486,17 +482,10 @@ impl Session {
                 self.local_plan_l1.clear();
             self.local_write_l1.clear();
             }
-            if !self.pending_wal_batches.is_empty() {
-                let mut pending = std::mem::take(&mut self.pending_wal_batches);
-                pending.push((self.current_db(), "COMMIT TRANSACTION;".to_string()));
-                for (db, q) in pending {
-                    self.publish_write(&db, &q)?;
-                }
-            }
         } else {
             self.trancount -= 1;
         }
-        Ok(())
+        self.journal_control("COMMIT TRANSACTION", None)
     }
 
     pub fn save_tx(&mut self, name: &str) -> Result<(), SqlError> {
@@ -515,7 +504,7 @@ impl Session {
                 .execute_batch(&format!("SAVEPOINT \"__pql_user_{}\"", name.replace('"', "\"\"")))
                 .map_err(|e| self.map_sqlite_err(e))?;
         }
-        Ok(())
+        self.journal_control("SAVE TRANSACTION", Some(name))
     }
 
     pub(crate) fn sync_runtime_user(&self) {
@@ -682,7 +671,8 @@ impl Session {
                         self.restore_table_vars(tv_snap);
                         self.purge_retired_temp_storage()?;
                         self.reconcile_temp_tables()?;
-                        return self.retain_allocation_counters(counters);
+                        self.retain_allocation_counters(counters)?;
+                        return self.journal_control("ROLLBACK TRANSACTION", Some(sp));
                     }
                     Err(e) if e.to_string().to_ascii_lowercase().contains("no such savepoint") => {
                         if self
@@ -707,7 +697,7 @@ impl Session {
                 .rposition(|op| matches!(op, StagedTxOp::Savepoint(s) if s.eq_ignore_ascii_case(sp)))
             {
                 self.tx_staged_ops.truncate(idx + 1);
-                return Ok(());
+                return self.journal_control("ROLLBACK TRANSACTION", Some(sp));
             } else if self
                 .outer_tx_name
                 .as_deref()
@@ -745,7 +735,7 @@ impl Session {
         self.tx_staged_ops.clear();
         self.tx_snapshot_ver = None;
         self.dropped_temps.clear();
-        self.pending_wal_batches.clear();
+        self.journal = replay::Journal::default();
         if self.tx_had_ddl {
             self.tx_had_ddl = false;
             let db_now = self.current_db();
@@ -899,17 +889,11 @@ impl Session {
             }
         }
         self.in_execute_batch = prev_in_batch;
-        // INSERT BULK only negotiates metadata. Publish after rows commit.
-        if has_write && !batches.iter().flat_map(|b| &b.statements)
-            .all(|stmt| matches!(stmt, Stmt::InsertBulk { .. })) {
-            if self.trancount > 0 {
-                if !self.archiving_suppressed || !self.replication_suppressed {
-                    self.pending_wal_batches.push((db_at_start.clone(), sql.to_string()));
-                }
-            } else if let Err(e) = self.publish_write(&db_at_start, sql) {
-                outputs.push(ExecOutput::Error(e.clone()));
-                return (outputs, Some(e));
-            }
+        if self.replay_request(&parsed)
+            && let Err(e) = self.journal_request(&db_at_start, sql, has_write)
+        {
+            outputs.push(ExecOutput::Error(e.clone()));
+            return (outputs, Some(e));
         }
         let elapsed_us = started.elapsed().as_micros() as u64;
         if self.stats_time

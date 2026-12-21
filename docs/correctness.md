@@ -1205,3 +1205,19 @@ imports, trigger options, concurrent visibility, WAL replay and cancellation.
 - Pin negotiated bulk metadata through the write scope. SqlClient 6.1.8 sends an explicit identity column for KeepIdentity and omits it otherwise. Tested locally with custom seed/increment, stale DDL and default generation (57 .NET tests and six Rust bulk cases). One local 201-row explicit identity replay now matches a second engine including the subsequent generated value. Archive the payload in one transaction and omit standalone negotiation. Mixed batches, triggers and cross-session replay remain unverified.
 - Parse every archive line before filtering. Reject malformed records, missing terminators, unreadable input and global sequence gaps (including older archives with out-of-order writes). Per-database log backups may skip intervening global numbers. Validate their database, ordering and final watermark before STOPAT filtering. Preflight archive input before replacing the destination. Local catalog, PITR and replication checks include concurrent append and torn-tail preservation of the target.
 - Open risks include millisecond cutoff ambiguity, wall-clock reversal, SQLite commit vs archive publication, transaction grouping, cross-process writers, same-size edits, valid-prefix truncation before restart, and incomplete log chains. No SQL Server parity or crash durability inferred from local success.
+
+### Transaction archive boundaries
+
+Separate replay eligibility from write permission. SAVE and rollback-to-savepoint
+must survive across requests even though they do not write rows. One journal
+spans SQL batches, sp_executesql, bulk payloads and direct transaction controls.
+Keep request scopes separate with GO and publish at the outer commit. Full
+rollback discards pending requests. The initial local reproduction emitted
+five records including the canceled insert and omitted BEGIN, SAVE and rollback.
+The independent replay test now verifies one record, exact rows and zero
+remaining transaction depth for SQL, RPC, direct controls and mixed DML/control.
+
+Outstanding: an SQL text journal cannot reliably capture failed batches with
+committed prefixes, generated values, cross-database changes, multiple outer
+transactions per request or nondeterministic inputs. Investigate storage-level
+commit records and crash-safe publication before claiming complete recovery.

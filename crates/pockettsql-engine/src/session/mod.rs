@@ -57,6 +57,7 @@ mod rpc_dispatch;
 mod security_ddl;
 mod stmt_ddl_control;
 mod stmt_dispatch;
+mod replay;
 mod tx_batch;
 mod udf_vm;
 
@@ -375,7 +376,7 @@ pub struct Session {
     archiving_suppressed: bool,
     replication_suppressed: bool,
     in_execute_batch: bool,
-    pending_wal_batches: Vec<(String, String)>,
+    journal: replay::Journal,
     language: String,
     implicit_transactions: bool,
     rowcount_limit: i64,
@@ -906,7 +907,7 @@ impl Session {
             archiving_suppressed: false,
             replication_suppressed: false,
             in_execute_batch: false,
-            pending_wal_batches: Vec::new(),
+            journal: replay::Journal::default(),
             language: "us_english".into(),
             implicit_transactions: false,
             rowcount_limit: 0,

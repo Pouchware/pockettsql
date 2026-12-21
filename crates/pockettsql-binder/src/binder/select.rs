@@ -1300,13 +1300,12 @@ fn lower_group_branch(
                     be.sql.push_str(" COLLATE SQL_Latin1_General_CP1_CI_AS");
                 }
                 let is_raw = expr_is_raw_json_in_ctx(expr, ctx);
-                projected.push(ProjectionSemantics {
-                    raw_json: is_raw,
-                    explicit_collation: crate::expr::explicit_collation(expr),
-                    collation: if be.sql_type.is_string() {
-                        crate::expr::projected_collation(expr, ctx)
-                    } else { None },
-                });
+                let info = if be.sql_type.is_string() {
+                    crate::expr::text_semantics(expr, ctx)
+                } else {
+                    ProjectionSemantics::default()
+                };
+                projected.push(ProjectionSemantics { raw_json: is_raw, ..info });
                 let cm = match expr {
                     Expr::Ident(id) => {
                         be.sql = apply_ddm_if_needed(be.sql, &local_aliases, None, id, ctx);

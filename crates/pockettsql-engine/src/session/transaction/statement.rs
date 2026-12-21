@@ -171,3 +171,29 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[test]
+fn query_store_failure_requeues_counters_without_committing_a_prefix() {
+    let engine = crate::Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    let sql = "SELECT 47911";
+    s.instance.record_query_store_fast("master", sql, 12, 1000);
+    s.conn.execute_batch("CREATE TEMP TRIGGER fail_stats BEFORE INSERT ON __sys_query_store_runtime_stats
+        BEGIN SELECT RAISE(ABORT, 'injected stats error'); END;").unwrap();
+    assert!(s.flush_query_store_for_current_db().is_err());
+    assert!(s.conn.is_autocommit());
+    assert!(s.query_store.has_dirty.load(Ordering::Acquire));
+    let count = |session: &Session| session.conn.query_row(
+        "SELECT COUNT(*) FROM __sys_query_store_query_text WHERE query_sql_text = ?1",
+        [sql], |row| row.get::<_, i64>(0)
+    ).unwrap();
+    assert_eq!(count(&s), 0);
+    s.conn.execute_batch("DROP TRIGGER fail_stats").unwrap();
+    s.begin_tx().unwrap();
+    assert!(s.flush_query_store_for_current_db().is_err());
+    assert_eq!(s.transaction.depth(), 1);
+    s.rollback_tx(None).unwrap();
+    s.flush_query_store_for_current_db().unwrap();
+    assert_eq!(count(&s), 1);
+}

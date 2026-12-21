@@ -977,7 +977,7 @@ impl Session {
                 "SP_QUERY_STORE_FLUSH_DB"
                 | "DBO.SP_QUERY_STORE_FLUSH_DB"
                 | "SYS.SP_QUERY_STORE_FLUSH_DB" => {
-                    let _ = self.flush_query_store_for_current_db();
+                    self.flush_query_store_for_current_db()?;
                 }
                 "XP_MSVER" | "DBO.XP_MSVER" | "SYS.XP_MSVER" | "MASTER.DBO.XP_MSVER" => {
                     self.run_xp_msver(&mut outputs)?;

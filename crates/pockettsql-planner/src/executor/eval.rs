@@ -871,10 +871,26 @@ pub(super) fn eval_scalar_function(
             };
             col.sql_type.length_value(n)
         }
-        "DATALENGTH" => match vals.first() {
-            Some(v) if !v.is_null() => Ok(SqlValue::Int(sql_as_string(v).len() as i32)),
-            _ => Ok(SqlValue::Null),
-        },
+        "DATALENGTH" => {
+            let Some(FunctionArg::Expr(input)) = args.first() else {
+                return Err(SqlError::new(174, 15, 1, "DATALENGTH requires 1 argument."));
+            };
+            let slot = schema.resolve_slot(input).ok_or_else(|| SqlError::internal("Unresolved DATALENGTH input"))?;
+            let col = &schema.cols[slot];
+            let ty = &col.sql_type;
+            if vals[0].is_null() { return Ok(SqlValue::Null); }
+            if let Some(bytes) = ty.scalar_storage_bytes() {
+                return Ok(SqlValue::Int(i32::from(bytes)));
+            }
+            let bytes = match &vals[0] {
+                SqlValue::String(s) if matches!(ty, SqlType::VarChar(_) | SqlType::Char(_)) => col.collation.varchar_bytes(s),
+                SqlValue::String(s) => s.encode_utf16().count().checked_mul(2)
+                    .ok_or_else(|| SqlError::arithmetic_overflow("DATALENGTH"))?,
+                SqlValue::Binary(b) => b.len(),
+                _ => return Err(SqlError::internal("Unsupported DATALENGTH input")),
+            };
+            ty.length_value(bytes)
+        }
         "UPPER" | "LOWER" => match (args.first(), vals.first()) {
             (Some(FunctionArg::Expr(e)), Some(v)) if !v.is_null() => {
                 let converted;

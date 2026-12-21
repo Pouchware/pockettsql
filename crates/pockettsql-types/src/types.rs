@@ -158,6 +158,11 @@ impl SqlType {
         }
     }
 
+    pub fn scalar_storage_bytes(&self) -> Option<i16> {
+        (self.is_numeric() || self.is_datetime() || matches!(self, Self::UniqueIdentifier | Self::RowVersion))
+            .then(|| self.max_length_bytes())
+    }
+
     pub fn length_value(&self, n: usize) -> Result<crate::SqlValue, crate::SqlError> {
         if self.length_result() == Self::BigInt {
             i64::try_from(n).map(crate::SqlValue::BigInt)

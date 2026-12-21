@@ -781,30 +781,21 @@ fn lower_call_body(
             sql_type: arg_types.get(1).cloned().unwrap_or(SqlType::Null),
             nullable: true,
         },
-        "DATALENGTH" if arg_types.first().is_some_and(|ty|
-            ty.is_numeric() || ty.is_datetime() || matches!(ty, SqlType::UniqueIdentifier | SqlType::RowVersion)
-        ) => {
-            let bytes = arg_types[0].max_length_bytes();
-            BoundExpr {
-                sql: format!("CASE WHEN ({}) IS NULL THEN NULL ELSE {bytes} END", arg_sqls[0]),
-                sql_type: SqlType::Int,
-                nullable: true,
-            }
-        }
         "DATALENGTH" => {
-            let fn_name = if matches!(
-                arg_types.first(),
-                Some(SqlType::VarChar(_) | SqlType::Char(_))
-            ) {
-                "tsql_datalength_ansi"
-            } else {
-                "tsql_datalength"
+            let [FunctionArg::Expr(input)] = args else {
+                return Err(SqlError::new(174, 15, 1, "DATALENGTH requires 1 argument."));
             };
-            BoundExpr {
-                sql: format!("{fn_name}({})", arg_sqls.join(", ")),
-                sql_type: SqlType::Int,
-                nullable: true,
-            }
+            let ty = &arg_types[0];
+            let arg = &arg_sqls[0];
+            let sql = if let Some(bytes) = ty.scalar_storage_bytes() {
+                format!("CASE WHEN ({arg}) IS NULL THEN NULL ELSE {bytes} END")
+            } else if matches!(ty, SqlType::VarChar(_) | SqlType::Char(_)) {
+                let coll = projected_collation(input, ctx).unwrap_or("SQL_Latin1_General_CP1_CI_AS");
+                format!("tsql_datalength_ansi({arg}, '{coll}')")
+            } else {
+                format!("tsql_datalength({arg})")
+            };
+            BoundExpr { sql, sql_type: ty.length_result(), nullable: true }
         }
         "SUBSTRING" => {
             if args.len() == 2 && ctx.vars.compat_level() < 170 {

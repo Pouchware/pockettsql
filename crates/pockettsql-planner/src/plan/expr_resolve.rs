@@ -67,7 +67,7 @@ pub fn expr_is_supported(expr: &Expr) -> bool {
             ) {
                 return false;
             }
-            if up == "LEN" && !matches!(args.as_slice(),
+            if matches!(up.as_str(), "LEN" | "DATALENGTH") && !matches!(args.as_slice(),
                 [FunctionArg::Expr(Expr::CompoundIdent(_) | Expr::Ident(_))]
             ) {
                 return false;
@@ -915,11 +915,11 @@ pub(super) fn infer_expr_type(expr: &Expr, rels: &[RelScanSpec]) -> (SqlType, bo
                     Some(FunctionArg::Expr(e)) => (infer_expr_type(e, rels).0.length_result(), true),
                     _ => (SqlType::Int, true),
                 },
-                "LEN" => match args.first() {
+                "LEN" | "DATALENGTH" => match args.first() {
                     Some(FunctionArg::Expr(e)) => (infer_expr_type(e, rels).0.length_result(), true),
                     _ => (SqlType::Int, true),
                 },
-                "DATALENGTH" | "YEAR" | "MONTH" | "DAY" | "SIGN" => {
+                "YEAR" | "MONTH" | "DAY" | "SIGN" => {
                     (SqlType::Int, true)
                 }
                 "UPPER" | "LOWER" | "TRIM" | "LTRIM" | "RTRIM" | "SUBSTRING" | "LEFT" | "RIGHT"

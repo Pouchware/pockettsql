@@ -128,14 +128,21 @@ public sealed partial class TypedOracleTests
             await using var cmd = new SqlCommand($"""
                 SELECT LEN(@s COLLATE {collation}),
                        LEN(CAST(@s AS NVARCHAR(MAX)) COLLATE {collation}),
-                       CHARINDEX(N'x', @s COLLATE {collation})
+                       CHARINDEX(N'x', @s COLLATE {collation}),
+                       DATALENGTH(@s), DATALENGTH(CAST(@s AS NVARCHAR(MAX))),
+                       DATALENGTH(CAST(0x002000 AS VARBINARY(MAX)))
                 """, conn);
             cmd.Parameters.Add("@s", System.Data.SqlDbType.NVarChar, 16).Value = "😀x  ";
             await using var reader = await cmd.ExecuteReaderAsync();
             Assert.True(await reader.ReadAsync());
             int length = reader.GetInt32(0), position = reader.GetInt32(2);
             long wide = reader.GetInt64(1);
-            events.Add(JsonSerializer.Serialize(new { collation, length, position, wide }));
+            int bytes = reader.GetInt32(3);
+            long wideBytes = reader.GetInt64(4), binaryBytes = reader.GetInt64(5);
+            Assert.Equal(10, bytes);
+            Assert.Equal(10L, wideBytes);
+            Assert.Equal(3L, binaryBytes);
+            events.Add(JsonSerializer.Serialize(new { collation, length, position, wide, bytes, wideBytes, binaryBytes }));
             Assert.Equal(count, length);
             Assert.Equal(count, position);
             Assert.Equal((long)count, wide);

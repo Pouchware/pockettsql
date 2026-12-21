@@ -205,6 +205,15 @@ impl Relation {
     }
 }
 
+/// Properties of a projected value that survive a positional rename.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ProjectionSemantics {
+    pub raw_json: bool,
+    pub collation: Option<&'static str>,
+}
+
+type RelationSemantics = HashMap<String, HashMap<String, ProjectionSemantics>>;
+
 pub struct BindContext<'a> {
     pub conn: &'a Connection,
     pub vars: &'a dyn SessionVarsView,
@@ -227,9 +236,9 @@ pub struct BindContext<'a> {
     pub last_identity: Option<i64>,
     pub last_catch_error: Option<SqlError>,
     pub force_column_aliases: bool,
-    pub ctes_raw_json: HashMap<String, Vec<bool>>,
-    pub cur_raw_json_cols: HashMap<String, HashMap<String, bool>>,
-    pub outer_raw_json_cols: Vec<HashMap<String, HashMap<String, bool>>>,
+    pub cte_semantics: HashMap<String, Vec<ProjectionSemantics>>,
+    pub relation_semantics: RelationSemantics,
+    pub outer_semantics: Vec<RelationSemantics>,
     pub last_subquery_is_raw_json: bool,
 }
 
@@ -257,46 +266,42 @@ impl<'a> BindContext<'a> {
             last_identity: vars.last_identity(),
             last_catch_error: vars.last_catch_error().cloned(),
             force_column_aliases: false,
-            ctes_raw_json: HashMap::new(),
-            cur_raw_json_cols: HashMap::new(),
-            outer_raw_json_cols: Vec::new(),
+            cte_semantics: HashMap::new(),
+            relation_semantics: HashMap::new(),
+            outer_semantics: Vec::new(),
             last_subquery_is_raw_json: false,
         }
     }
 
-    pub fn record_raw_json_cols(&mut self, qual: &str, col_names: &[String], flags: &[bool]) {
-        if !flags.iter().any(|&f| f) {
-            return;
-        }
-        let entry = self
-            .cur_raw_json_cols
-            .entry(qual.to_ascii_lowercase())
-            .or_default();
-        for (name, &flag) in col_names.iter().zip(flags.iter()) {
-            if flag && !name.is_empty() {
-                entry.insert(name.to_ascii_lowercase(), true);
-            }
-        }
+    fn record_projection(&mut self, qual: &str, names: &[String], values: &[ProjectionSemantics]) {
+        let columns = names.iter().zip(values).filter(|(name, _)| !name.is_empty())
+            .map(|(name, value)| (name.to_ascii_lowercase(), *value)).collect();
+        self.relation_semantics.insert(qual.to_ascii_lowercase(), columns);
     }
 
-    pub fn lookup_raw_json_col(&self, qual: Option<&str>, col: &str) -> bool {
-        let cname = col.to_ascii_lowercase();
-        let qname = qual.map(|q| q.to_ascii_lowercase());
-        let search_map = |m: &HashMap<String, HashMap<String, bool>>| -> bool {
-            if let Some(ref q) = qname {
-                m.get(q)
-                    .and_then(|cols| cols.get(&cname))
-                    .copied()
-                    .unwrap_or(false)
+    pub(crate) fn column_semantics(&self, qual: Option<&str>, col: &str) -> ProjectionSemantics {
+        let lookup = |relations: &RelationSemantics| {
+            if relations.is_empty() { return None; }
+            let name = col.to_ascii_lowercase();
+            if let Some(q) = qual {
+                relations.get(&q.to_ascii_lowercase())?.get(&name).copied()
             } else {
-                m.values()
-                    .any(|cols| cols.get(&cname).copied().unwrap_or(false))
+                relations.values().find_map(|cols| cols.get(&name).copied())
             }
         };
-        if search_map(&self.cur_raw_json_cols) {
-            return true;
+        if let Some(info) = lookup(&self.relation_semantics) {
+            return info;
         }
-        self.outer_raw_json_cols.iter().rev().any(search_map)
+        if let Some(column) = self.table_aliases.iter().rev()
+            .filter(|(alias, _)| qual.is_none_or(|q| alias.eq_ignore_ascii_case(q)))
+            .find_map(|(_, meta)| meta.columns.iter().find(|c| c.name.eq_ignore_ascii_case(col)))
+        {
+            let collation = if column.sql_type.is_string() {
+                pockettsql_types::canonical_collation_name(column.collation_name.as_deref().unwrap_or("DATABASE_DEFAULT"))
+            } else { None };
+            return ProjectionSemantics { raw_json: false, collation };
+        }
+        self.outer_semantics.iter().rev().find_map(lookup).unwrap_or_default()
     }
 
     // Check the resolved image, not the text of the expression. A literal
@@ -530,7 +535,7 @@ pub struct BoundQuery {
     pub param_origins: Vec<BoundParamOrigin>,
     pub has_volatile_sysvar: bool,
     pub columns: Vec<ColumnMeta>,
-    pub col_is_raw_json: Vec<bool>,
+    pub projection_semantics: Vec<ProjectionSemantics>,
 }
 
 #[derive(Debug, Clone)]

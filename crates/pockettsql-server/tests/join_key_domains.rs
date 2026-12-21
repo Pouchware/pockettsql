@@ -278,3 +278,30 @@ fn like_respects_text_keys_without_folding_escape_syntax() {
         );
     }
 }
+
+#[test]
+fn projected_collations_survive_renaming_and_membership() {
+    use SqlValue::Int as I;
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch(
+        "CREATE TABLE Words(id INT PRIMARY KEY, tr NVARCHAR(8) COLLATE Turkish_CI_AS);
+        INSERT Words VALUES (1,N'I'),(2,N'i'),(3,N'ı')",
+    )
+    .unwrap();
+    for sql in [
+        "SELECT id FROM (SELECT id,tr AS token FROM Words) d WHERE token=N'I' ORDER BY id",
+        "WITH Names(n,k) AS (SELECT * FROM Words) SELECT n FROM Names WHERE k=N'I' ORDER BY n",
+        "SELECT id FROM Words WHERE tr IN (SELECT N'I') ORDER BY id",
+        "SELECT id FROM Words WHERE tr IN (SELECT tr FROM Words WHERE id=1) ORDER BY id",
+        "SELECT id FROM Words WHERE id <> 2 AND N'I' IN (SELECT tr FROM Words WHERE id=3) ORDER BY id",
+        "SELECT id FROM Words w WHERE N'I' IN (SELECT tr FROM Words x WHERE x.id=w.id) ORDER BY id",
+        "SELECT id FROM Words w WHERE N'I' = ANY (SELECT tr FROM Words x WHERE x.id=w.id) ORDER BY id",
+        "SELECT id FROM Words w WHERE N'I' = ALL (SELECT tr FROM Words x WHERE x.id=w.id) ORDER BY id",
+    ] {
+        assert_eq!(rows(&mut s, sql), vec![vec![I(1)], vec![I(3)]], "{sql}");
+    }
+    s.execute_batch("DELETE FROM Words WHERE N'I' IN (SELECT tr FROM Words x WHERE x.id=Words.id)")
+        .unwrap();
+    assert_eq!(rows(&mut s, "SELECT id FROM Words"), vec![vec![I(2)]]);
+}

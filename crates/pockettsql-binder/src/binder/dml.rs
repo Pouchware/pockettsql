@@ -400,7 +400,7 @@ pub fn bind_insert_transition(
         sql: format!("WITH {name}({}) AS ({source}) SELECT {} FROM {name}",
             names.join(", "), projection.join(", ")),
         params: ctx.params, param_origins: ctx.param_origins,
-        has_volatile_sysvar: ctx.has_volatile_sysvar, col_is_raw_json: vec![false; columns.len()], columns,
+        has_volatile_sysvar: ctx.has_volatile_sysvar, projection_semantics: vec![ProjectionSemantics::default(); columns.len()], columns,
     })
 }
 

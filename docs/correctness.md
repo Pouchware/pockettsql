@@ -1639,3 +1639,18 @@ combining sequences, locale-specific weight tables, character ranges, CHAR
 padding and non-Unicode code pages. Regenerate old text statistics for
 updated frequency estimates. Existing SQLite index comparison functions
 remain unchanged. Hints do not establish physical plan selection.
+
+### Projection metadata and subquery comparisons
+
+A renamed Turkish text column in a wildcard CTE matched I with i instead
+of dotless ı. The binder kept JSON flags by position but recovered text
+semantics from base table names. BoundQuery now carries both properties
+by output position. Derived relations associate them with their exposed
+names. Membership and quantified comparisons consult the inner projection
+before choosing comparison keys. Only FOR JSON materializes a flag vector.
+
+Local checks cover renamed columns, correlated and independent subqueries,
+and DELETE survivors. The SqlClient campaign includes five collations.
+Live SQL Server 2022 and 2025 checks remain pending. Mixed set operands,
+explicit inner collation precedence, views and computed results still
+need separate verification.

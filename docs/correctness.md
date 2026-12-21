@@ -1344,3 +1344,17 @@ rollback on colliding legacy names and rejection of missing identity rows
 after migration. The first migration still assumes the master storage table
 was never created if the entire table is absent. Recovery from deletion of
 the whole table requires independent evidence of the original mapping.
+
+### Replica image publication
+
+The follower stages each supplied database under a fresh physical identity.
+It checks every image and excludes active bindings across the target set.
+A single master transaction publishes all storage keys and the database
+cache. A failed validation, busy target or aborted mapping update leaves the
+old set intact. Tests exercise both storage modes and reopen after a late
+injected SQL failure. The API replaces only supplied databases.
+
+Unverified boundaries include power loss and synchronization with the Raft
+state store. Superseded directory files and staged files left by a failed
+commit require safe reclamation. Replication still needs an explicit policy
+for omitted databases and compatibility metadata.

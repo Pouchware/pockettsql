@@ -166,3 +166,60 @@ fn legacy_storage_migration_is_atomic_and_never_guesses_missing_mappings() {
         fs::remove_dir_all(dir).unwrap();
     }
 }
+
+#[test]
+fn replication_publishes_all_databases_together() {
+    let source = Engine::new(Instance::in_memory().unwrap());
+    create(&source, "First", 11);
+    create(&source, "NewDb", 33);
+    create(&source, "Last", 22);
+    let images = source.instance().export_user_db_snapshots().unwrap();
+    let dir = std::env::temp_dir().join(format!("pql-batch-{}", std::process::id()));
+    for disk in [false, true] {
+        let engine = Engine::new(if disk {
+            Instance::open_dir(&dir).unwrap()
+        } else {
+            Instance::in_memory().unwrap()
+        });
+        create(&engine, "First", 1);
+        create(&engine, "Last", 2);
+        let target = engine.instance();
+        let install = |items: &[(String, Vec<u8>)]| target.restore_user_db_snapshots(items);
+        let unchanged = || {
+            check(&engine, "First", 1);
+            check(&engine, "Last", 2);
+            assert!(target.resolve_database_name("NewDb").unwrap().is_none());
+        };
+        let mut broken = images.clone();
+        broken.last_mut().unwrap().1.truncate(120);
+        assert!(install(&broken).is_err());
+        unchanged();
+        let reader = engine.open_session("Last", "sa").unwrap();
+        assert_eq!(install(&images).unwrap_err().number, 3101);
+        drop(reader);
+        unchanged();
+        if disk {
+            let master = rusqlite::Connection::open(dir.join("master.db")).unwrap();
+            master.execute_batch("CREATE TRIGGER fail_last BEFORE UPDATE ON __master_storage
+                WHEN OLD.storage_key='last' BEGIN SELECT RAISE(ABORT,'late mapping failure'); END").unwrap();
+            let error = install(&images).unwrap_err();
+            assert!(error.message.contains("late mapping failure"), "{error}");
+            unchanged();
+            master.execute_batch("DROP TRIGGER fail_last").unwrap();
+            let reopened = Engine::new(Instance::open_dir(&dir).unwrap());
+            check(&reopened, "First", 1);
+            check(&reopened, "Last", 2);
+            assert!(reopened.instance().resolve_database_name("NewDb").unwrap().is_none());
+        }
+        install(&images).unwrap();
+        check(&engine, "First", 11);
+        check(&engine, "Last", 22);
+        check(&engine, "NewDb", 33);
+    }
+    let restarted = Engine::new(Instance::open_dir(&dir).unwrap());
+    check(&restarted, "First", 11);
+    check(&restarted, "Last", 22);
+    check(&restarted, "NewDb", 33);
+    drop(restarted);
+    fs::remove_dir_all(dir).unwrap();
+}

@@ -1,0 +1,184 @@
+use super::backup_file::StagedFile;
+use super::*;
+
+fn failure(e: rusqlite::Error) -> SqlError {
+    SqlError::internal(format!("Replication snapshot: {e}"))
+}
+
+struct Image {
+    name: String,
+    logical: String,
+    storage: String,
+    file: Option<StagedFile>,
+}
+
+impl Instance {
+    pub fn restore_user_db_snapshot_bytes(&self, name: &str, bytes: &[u8]) -> Result<(), SqlError> {
+        self.install_images([(name, bytes)])
+    }
+
+    pub fn restore_user_db_snapshots(&self, images: &[(String, Vec<u8>)]) -> Result<(), SqlError> {
+        self.install_images(
+            images
+                .iter()
+                .map(|(name, bytes)| (name.as_str(), bytes.as_slice())),
+        )
+    }
+
+    fn install_images<'a>(
+        &self,
+        input: impl IntoIterator<Item = (&'a str, &'a [u8])>,
+    ) -> Result<(), SqlError> {
+        let _restore = self.acquire_restore()?;
+        let mut images = Vec::new();
+        let mut names = std::collections::HashSet::new();
+        let result = (|| {
+            for (name, bytes) in input {
+                let logical = name.to_ascii_lowercase();
+                if name.trim().is_empty()
+                    || matches!(logical.as_str(), "master" | "tempdb" | "model" | "msdb")
+                    || !names.insert(logical.clone())
+                {
+                    return Err(SqlError::internal(
+                        "Invalid or duplicate replication snapshot database",
+                    ));
+                }
+                let storage = format!("~{}", Uuid::new_v4().simple());
+                let temp = match &self.mode {
+                    StorageMode::Memory { .. } => std::env::temp_dir(),
+                    StorageMode::Directory(dir) => dir.clone(),
+                };
+                let file = StagedFile::new(&temp.join("import.db"))?;
+                file.write(bytes)?;
+                let src =
+                    Connection::open_with_flags(file.path(), OpenFlags::SQLITE_OPEN_READ_ONLY)
+                        .map_err(failure)?;
+                let runtime = || Arc::new(RwLock::new(SessionRuntimeInfo::new(name, "sa")));
+                register_sqlite_extensions(&src, runtime())
+                    .map_err(|e| SqlError::internal(e.to_string()))?;
+                let tx = src.unchecked_transaction().map_err(failure)?;
+                Self::require_single_file_snapshot(&tx)?;
+                let integrity: String = tx
+                    .query_row("PRAGMA quick_check", [], |r| r.get(0))
+                    .map_err(failure)?;
+                if integrity != "ok" {
+                    return Err(SqlError::internal(format!(
+                        "Snapshot integrity failure: {integrity}"
+                    )));
+                }
+                if crate::tde::is_database_encrypted(&tx)? {
+                    return Err(SqlError::internal(
+                        "Encrypted database replication snapshots are unsupported",
+                    ));
+                }
+                images.push(Image {
+                    name: name.into(),
+                    logical,
+                    storage: storage.clone(),
+                    file: None,
+                });
+                if matches!(self.mode, StorageMode::Memory { .. }) {
+                    let mut dst = self.open_storage_db(name, runtime(), storage, true)?;
+                    let copy = rusqlite::backup::Backup::new(&tx, &mut dst).map_err(failure)?;
+                    copy.run_to_completion(256, Duration::from_millis(5), None)
+                        .map_err(failure)?;
+                }
+                drop(tx);
+                drop(src);
+                if let Some(image) = images.last_mut() {
+                    image.file = Some(file);
+                }
+            }
+            self.publish_images(&mut images)
+        })();
+        if result.is_err() {
+            let mut anchors = self.mem_anchors.lock();
+            for image in images {
+                anchors.remove(&image.storage);
+            }
+        }
+        result
+    }
+
+    // Readers take a database pin before looking up a storage key. Hold that
+    // gate through catalog commit, map replacement and cache invalidation.
+    fn publish_images(&self, images: &mut [Image]) -> Result<(), SqlError> {
+        if images.is_empty() {
+            return Ok(());
+        }
+        let phases = self.restoring_dbs.write();
+        let _catalog = self.catalog_lock.lock();
+        for image in images.iter() {
+            if phases.contains_key(&image.logical) || self.has_database_users(&image.logical) {
+                return Err(SqlError::new(
+                    3101,
+                    16,
+                    1,
+                    "Exclusive access could not be obtained because the database is in use.",
+                ));
+            }
+            if self.is_user_db_marked_tde(&image.name)? {
+                return Err(SqlError::internal(
+                    "Cannot replace encrypted storage with a plaintext replica",
+                ));
+            }
+        }
+        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
+        let master = self.open_raw_db("master", rt)?;
+        let now = Utc::now()
+            .naive_utc()
+            .format("%Y-%m-%d %H:%M:%S%.3f")
+            .to_string();
+        let compat = self.sql_version().default_compat_level();
+        for image in images.iter() {
+            self.write_coordinator.close_db(&image.name);
+        }
+        let mut keys = self.storage_keys.write();
+        crate::schema::catalog_transaction(&master, |master| {
+            for image in images.iter() {
+                if !keys.contains_key(&image.logical) {
+                    master.execute("INSERT INTO __master_databases(name, create_date, compatibility_level) VALUES (?1,?2,?3)",
+                        params![image.name,now,compat]).map_err(failure)?;
+                }
+                let count = master
+                    .execute(
+                        "INSERT INTO __master_storage(database_id, storage_key)
+                    SELECT database_id, ?1 FROM __master_databases WHERE name=?2
+                    ON CONFLICT(database_id) DO UPDATE SET storage_key=excluded.storage_key",
+                        params![image.storage, image.name],
+                    )
+                    .map_err(failure)?;
+                if count != 1 {
+                    return Err(SqlError::internal("Missing replication target"));
+                }
+            }
+            sync_databases_cache(master, &self.list_databases_from(master)?)?;
+            // Durable images precede the single catalog commit. A crash before
+            // commit can leave an unreferenced image, never a partial mapping.
+            if let StorageMode::Directory(dir) = &self.mode {
+                for image in images.iter_mut() {
+                    let file = image
+                        .file
+                        .take()
+                        .ok_or_else(|| SqlError::internal("Missing staged image"))?;
+                    file.publish(&dir.join(format!("{}.db", image.storage)))?;
+                }
+            }
+            Ok(())
+        })?;
+        for image in images {
+            let key = &image.logical;
+            if let Some(old) = keys.insert(key.clone(), image.storage.clone()) {
+                self.mem_anchors.lock().remove(&old);
+            }
+            self.initialized_dbs.lock().remove(key);
+            self.db_catalog_caches.write().remove(key);
+            self.sequences.lock().retain(|(db, _, _), _| db != key);
+            self.log_backup_watermarks.write().remove(key);
+            self.clear_query_store(key);
+            self.bump_db_schema_version(key);
+        }
+        self.db_catalog_version.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+}

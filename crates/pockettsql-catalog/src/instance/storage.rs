@@ -24,7 +24,7 @@ impl Instance {
 
     // VACUUM INTO and SQLite Backup copy only main. Validate the actual
     // snapshot, not a separate catalog read that can race concurrent DDL.
-    fn require_single_file_snapshot(conn: &Connection) -> Result<(), SqlError> {
+    pub(super) fn require_single_file_snapshot(conn: &Connection) -> Result<(), SqlError> {
         if !Self::catalog_filegroups(conn)?.is_empty() {
             return Err(SqlError::internal(
                 "Single-file backup and restore do not support secondary filegroups.",
@@ -445,39 +445,5 @@ impl Instance {
             out.push((name, bytes));
         }
         Ok(out)
-    }
-
-    pub fn restore_user_db_snapshot_bytes(&self, db_name: &str, bytes: &[u8]) -> Result<(), SqlError> {
-        if db_name.trim().is_empty() || matches!(
-            db_name.to_ascii_lowercase().as_str(),
-            "master" | "tempdb" | "model" | "msdb"
-        ) {
-            return Err(SqlError::internal("Invalid replication snapshot database"));
-        }
-        let _restore = self.acquire_restore()?;
-        let tmp = StagedFile::new(&std::env::temp_dir().join("import.db"))?;
-        tmp.write(bytes)?;
-        let src_conn = Connection::open_with_flags(tmp.path(), OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(|e| SqlError::internal(format!("Snapshot open failed: {e}")))?;
-        let src_rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(db_name, "sa")));
-        register_sqlite_extensions(&src_conn, src_rt)
-            .map_err(|e| SqlError::internal(format!("Snapshot init failed: {e}")))?;
-        // Keep validation and the SQLite backup reader on one snapshot.
-        let src_conn = src_conn.unchecked_transaction()
-            .map_err(|e| SqlError::internal(format!("Open restore snapshot failed: {e}")))?;
-        Self::require_single_file_snapshot(&src_conn)?;
-        let integrity: String = src_conn
-            .query_row("PRAGMA quick_check", [], |r| r.get(0))
-            .map_err(|e| SqlError::internal(format!("Snapshot check failed: {e}")))?;
-        if !integrity.eq_ignore_ascii_case("ok") {
-            return Err(SqlError::internal(format!(
-                "Snapshot integrity failure: {integrity}"
-            )));
-        }
-        if crate::tde::is_database_encrypted(&src_conn)? {
-            return Err(SqlError::internal("Encrypted database replication snapshots are unsupported"));
-        }
-        self.install_snapshot(db_name, &src_conn, true)?;
-        self.finish_restore(db_name, true)
     }
 }

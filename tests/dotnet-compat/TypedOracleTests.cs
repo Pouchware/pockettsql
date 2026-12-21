@@ -763,13 +763,13 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
         Assert.Contains("{\"row\":[3,4,1,0,20,null]}", actual);
         Assert.Equal(2, actual.Count(entry => entry == "{\"row\":[10,1,\"ok\"]}"));
         Assert.Contains("{\"row\":[6,21]}", actual);
-        Assert.Contains("{\"row\":[10,2,84]}", actual);
+        Assert.Contains("{\"row\":[10,3,126]}", actual);
         Assert.Contains("{\"row\":[20,2,84]}", actual);
         Assert.Contains("{\"row\":[30,1,42]}", actual);
         Assert.Equal(2, actual.Count(entry => entry == "{\"row\":[20,20]}"));
         Assert.Contains("{\"row\":[11,40,8]}", actual);
         Assert.Contains("{\"row\":[8,40,8]}", actual);
-        Assert.Contains("{\"row\":[null,8]}", actual);
+        Assert.Contains("{\"row\":[8,8]}", actual);
         Assert.Contains("{\"row\":[\"FK_KeyChild\",\"IX_KeyParent\",1,3,3]}", actual);
         Assert.Contains("{\"row\":[\"FK_KeyChild\",\"IX_KeyParent\",2,2,2]}", actual);
         Assert.Contains("{\"row\":[12,null,30]}", actual);

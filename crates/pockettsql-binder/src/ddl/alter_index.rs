@@ -60,20 +60,6 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt) -> Result<(), Sql
         .ok_or_else(|| SqlError::invalid_object(&stmt.name.display()))?;
     let mut next_col_id = meta.columns.iter().map(|c| c.column_id).max().unwrap_or(0) + 1;
 
-    let mut scope_cols: Vec<ScopeColumn> = meta
-        .columns
-        .iter()
-        .map(|c| ScopeColumn {
-            qualifier: None,
-            display_name: c.name.clone(),
-            physical_name: c.name.clone(),
-            sql_type: c.sql_type.clone(),
-            nullable: c.nullable,
-            is_identity: c.is_identity,
-            computed_sql: None,
-        })
-        .collect();
-
     for action in &stmt.actions {
         match action {
             AlterTableAction::AddColumn(col) => {
@@ -94,12 +80,12 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt) -> Result<(), Sql
                         return Err(SqlError::internal("Cannot backfill IDENTITY with DEFAULT, computed expression or system versioning."));
                     }
                 }
-                let (mut col_sql, resolved_ty, resolved_nullable) = build_column_sql_with_scope_named(
+                let BoundColumn { sql: mut col_sql, ty: resolved_ty, nullable: resolved_nullable, collation } = build_column_sql_with_scope_named(
                     col,
                     false,
                     false,
                     conn,
-                    &scope_cols,
+                    &DdlScope::catalog(&meta),
                     Some(&meta.physical_name),
                 )?;
                 if col.identity.is_some() {
@@ -110,16 +96,6 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt) -> Result<(), Sql
                     sqlite_ident(&meta.physical_name)
                 ))
                 .map_err(|e| SqlError::internal(e.to_string()))?;
-                let collation = if resolved_ty.is_string() {
-                    Some(
-                        col.collation
-                            .as_deref()
-                            .map(|c| canonical_collation_name(c).unwrap_or(c).to_string())
-                            .unwrap_or_else(|| "SQL_Latin1_General_CP1_CI_AS".into()),
-                    )
-                } else {
-                    None
-                };
                 let (prec, scale) = &resolved_ty.precision_and_scale();
                 let default_str = match col.default.as_ref() {
                     Some(Expr::NextValueFor(obj)) => Some(format!(
@@ -206,15 +182,6 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt) -> Result<(), Sql
                     conn.execute_batch(&format!("UPDATE {} SET {field}={field}", sqlite_ident(&meta.physical_name)))
                         .map_err(storage_error)?;
                 }
-                scope_cols.push(ScopeColumn {
-                    qualifier: None,
-                    display_name: col.name.clone(),
-                    physical_name: col.name.clone(),
-                    sql_type: resolved_ty,
-                    nullable: resolved_nullable.unwrap_or(true),
-                    is_identity: col.identity.is_some(),
-                    computed_sql: None,
-                });
                 // Bind against the post-ADD schema within the same savepoint.
                 // Later actions can also reference columns added in this statement.
                 meta = find_table(conn, schema, table)?
@@ -240,24 +207,23 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt) -> Result<(), Sql
                 next_col_id += 1;
             }
             AlterTableAction::DropColumn { name: cname, if_exists } => {
-                let Some(pos) = scope_cols.iter().position(|c| c.display_name.eq_ignore_ascii_case(cname)) else {
+                let Some(pos) = meta.columns.iter().position(|c| c.name.eq_ignore_ascii_case(cname)) else {
                     if *if_exists { continue; }
                     return Err(SqlError::new(4924, 16, 1, format!("Column '{cname}' does not exist in table '{table}'.")));
                 };
                 // Never strip a constraint or index to make DROP COLUMN succeed.
                 ensure_column_independent(conn, meta.object_id, cname)?;
-                if scope_cols[pos].is_identity {
+                if meta.columns[pos].is_identity {
                     let oid = meta.object_id;
                     conn.execute_batch(&format!("DROP TRIGGER IF EXISTS main.__pql_identity_{oid}")).map_err(storage_error)?;
                     conn.execute("DELETE FROM main.__sys_identity_state WHERE object_id=?1", [oid]).map_err(storage_error)?;
                 }
-                if scope_cols[pos].sql_type == SqlType::RowVersion {
-                    pockettsql_catalog::schema::remove_rowversion(conn, &meta.physical_name, &scope_cols[pos].display_name)?;
+                if meta.columns[pos].sql_type == SqlType::RowVersion {
+                    pockettsql_catalog::schema::remove_rowversion(conn, &meta.physical_name, &meta.columns[pos].name)?;
                 }
                 conn.execute_batch(&format!("ALTER TABLE {} DROP COLUMN {}",
                     sqlite_table_ref(&meta.physical_name), sqlite_ident(cname)))
                     .map_err(storage_error)?;
-                scope_cols.remove(pos);
                 conn.execute(
                     "DELETE FROM __sys_columns WHERE object_id = ?1 AND name = ?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
                     params![meta.object_id, cname],
@@ -622,19 +588,7 @@ fn execute_add_constraint(
             rebuild_sqlite_table(conn, &meta.physical_name, Some(clause), None, |_| true)?;
         }
         TableConstraint::Check { name, expr } => {
-            let col_scope: Vec<ScopeColumn> = meta
-                .columns
-                .iter()
-                .map(|c| ScopeColumn {
-                    qualifier: None,
-                    display_name: c.name.clone(),
-                    physical_name: c.name.clone(),
-                    sql_type: c.sql_type.clone(),
-                    nullable: c.nullable,
-                    is_identity: c.is_identity,
-                    computed_sql: None,
-                })
-                .collect();
+            let col_scope = DdlScope::catalog(meta);
             let ck_sql = lower_ddl_expr(expr, conn, &col_scope)?;
             let ck_name = name.clone().unwrap_or_else(|| format!("CK_{table}"));
             record_check_constraint(conn, meta.object_id, check_column_id, &ck_name, &format!("({ck_sql})"))?;
@@ -663,7 +617,7 @@ fn execute_add_constraint(
         }
         TableConstraint::PrimaryKey { .. } => return Err(SqlError::internal("Adding a primary key to an existing table is unsupported.")),
         TableConstraint::Default { column, expr, .. } => {
-            let def_sql = lower_ddl_expr(expr, conn, &[])?;
+            let def_sql = lower_ddl_expr(expr, conn, &DdlScope::default())?;
             let tagged = format!("__SQL__:{def_sql}");
             conn.execute(
                 "UPDATE __sys_columns SET default_expr = ?1 WHERE object_id = ?2 AND name = ?3 COLLATE SQL_Latin1_General_CP1_CI_AS",
@@ -861,19 +815,7 @@ fn create_index_inner(
     let uniq = if stmt.unique { "UNIQUE " } else { "" };
     let idx_phys = format!("{}__{}", meta.physical_name, stmt.name.to_ascii_lowercase());
     let where_sql = if let Some(w) = &stmt.where_clause {
-        let col_scope: Vec<ScopeColumn> = meta
-            .columns
-            .iter()
-            .map(|c| ScopeColumn {
-                qualifier: None,
-                display_name: c.name.clone(),
-                physical_name: c.name.clone(),
-                sql_type: c.sql_type.clone(),
-                nullable: c.nullable,
-                is_identity: c.is_identity,
-                computed_sql: None,
-            })
-            .collect();
+        let col_scope = DdlScope::catalog(meta);
         format!(" WHERE {}", lower_ddl_expr(w, conn, &col_scope)?)
     } else {
         String::new()
@@ -998,19 +940,7 @@ pub fn execute_create_statistics(
     }
 
     let filter_def = if let Some(w) = where_clause {
-        let col_scope: Vec<ScopeColumn> = meta
-            .columns
-            .iter()
-            .map(|c| ScopeColumn {
-                qualifier: None,
-                display_name: c.name.clone(),
-                physical_name: c.name.clone(),
-                sql_type: c.sql_type.clone(),
-                nullable: c.nullable,
-                is_identity: c.is_identity,
-                computed_sql: None,
-            })
-            .collect();
+        let col_scope = DdlScope::catalog(&meta);
         Some(lower_ddl_expr(w, conn, &col_scope)?)
     } else {
         None

@@ -30,7 +30,7 @@ pub fn scenarios() -> Vec<Scenario> {
             name: "numeric_datalength_fixed_types",
             setup: "",
             query: "SELECT DATALENGTH(CAST(1 AS tinyint)),DATALENGTH(CAST(1 AS bigint)),DATALENGTH(CAST(1 AS decimal(6,2))), DATALENGTH(CAST('2020-01-01' AS date)),DATALENGTH(CAST(NULL AS bigint)), DATALENGTH(SUM(CAST(1 AS decimal(6,2))))",
-            expected_rows: vec![vec!["1","8","5","3","NULL","17"]],
+            expected_rows: vec![vec!["1","8","5","3","NULL","5"]],
         },
         Scenario {
             name: "numeric_binary_width_and_style",

@@ -263,6 +263,7 @@ impl SqlType {
     }
 
     pub fn scalar_storage_bytes(&self) -> Option<i16> {
+        if matches!(self, Self::Decimal { .. }) { return None; }
         (self.is_numeric() || self.is_datetime() || matches!(self, Self::UniqueIdentifier | Self::RowVersion))
             .then(|| self.max_length_bytes())
     }

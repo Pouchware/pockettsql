@@ -796,7 +796,9 @@ fn lower_call_body(
             };
             let ty = &arg_types[0];
             let arg = &arg_sqls[0];
-            let sql = if let Some(bytes) = ty.scalar_storage_bytes() {
+            let sql = if let SqlType::Decimal { scale, .. } = ty {
+                format!("tsql_decimal_datalength({arg}, {scale})")
+            } else if let Some(bytes) = ty.scalar_storage_bytes() {
                 format!("CASE WHEN ({arg}) IS NULL THEN NULL ELSE {bytes} END")
             } else if matches!(ty, SqlType::VarChar(_) | SqlType::Char(_)) {
                 let coll = projected_collation(input, ctx).unwrap_or("SQL_Latin1_General_CP1_CI_AS");

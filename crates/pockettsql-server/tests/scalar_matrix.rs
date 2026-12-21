@@ -59,15 +59,10 @@ fn fixed_storage_lengths() {
     let mut cases = vec![];
     for p in 1..=38 {
         for s in [0, p] {
-            let width = match p {
-                1..=9 => 5,
-                10..=19 => 9,
-                20..=28 => 13,
-                _ => 17,
-            };
+            // Zero occupies one magnitude word at every precision.
             cases.push((
                 format!("DATALENGTH(CAST(0 AS DECIMAL({p},{s})))"),
-                width.to_string(),
+                "5".to_string(),
             ));
         }
     }

@@ -545,6 +545,10 @@ pub(super) fn eval_scalar_function(
             let col = &schema.cols[slot];
             let ty = &col.sql_type;
             if vals[0].is_null() { return Ok(SqlValue::Null); }
+            if let (SqlType::Decimal { scale, .. }, SqlValue::Decimal(d)) = (ty, &vals[0]) {
+                return ty.length_value(usize::try_from(d.data_length(*scale)?)
+                    .map_err(|_| SqlError::arithmetic_overflow("DATALENGTH"))?);
+            }
             if let Some(bytes) = ty.scalar_storage_bytes() {
                 return Ok(SqlValue::Int(i32::from(bytes)));
             }

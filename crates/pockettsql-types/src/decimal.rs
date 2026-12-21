@@ -34,6 +34,14 @@ fn is_sql_currency_symbol(ch: char) -> bool {
 }
 
 impl SqlDecimal {
+    /// DATALENGTH uses a sign byte plus occupied 32-bit magnitude words.
+    /// Zero occupies one word. Column and TDS capacity still use precision.
+    pub fn data_length(self, scale: u8) -> Result<u32, SqlError> {
+        let magnitude = self.rescale(scale)?.unscaled.unsigned_abs();
+        let bits = u128::BITS - magnitude.leading_zeros();
+        Ok(1 + 4 * bits.div_ceil(32).max(1))
+    }
+
     pub const MAX_PRECISION: u8 = 38;
 
     pub fn new(unscaled: i128, scale: u8) -> Result<Self, SqlError> {

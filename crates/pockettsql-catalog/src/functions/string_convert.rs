@@ -126,6 +126,13 @@ pub(super) fn register_string_and_convert_udfs(
                 .map_err(|_| tsql_udf_err(8115, 16, 1, "LEN overflow."))?))
         })?;
     }
+    reg_det(conn, "tsql_decimal_datalength", 2, |ctx| {
+        let value = ctx.get_raw(0);
+        if matches!(value, ValueRef::Null) { return Ok(Value::Null); }
+        let bytes = value_ref_to_decimal(value)?.data_length(ctx.get::<u8>(1)?)
+            .map_err(|e| tsql_udf_err(e.number, e.severity, e.state, &e.message))?;
+        Ok(Value::Integer(i64::from(bytes)))
+    })?;
     for (name, arity) in [("tsql_datalength", 1), ("tsql_datalength_ansi", 1), ("tsql_datalength_ansi", 2)] {
         reg_det(conn, name, arity, move |ctx| {
             let overflow = || tsql_udf_err(8115, 16, 1, "DATALENGTH overflow.");

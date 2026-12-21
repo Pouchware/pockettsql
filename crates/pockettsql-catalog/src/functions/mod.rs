@@ -422,7 +422,7 @@ pub(super) fn reg_det<F, T>(
     f: F,
 ) -> rusqlite::Result<()>
 where
-    F: Fn(&rusqlite::functions::Context<'_>) -> rusqlite::Result<T> + Send + 'static,
+    F: Fn(&mut rusqlite::functions::Context<'_>) -> rusqlite::Result<T> + Send + 'static,
     T: rusqlite::types::ToSql,
 {
     conn.create_scalar_function(
@@ -440,7 +440,7 @@ pub(super) fn reg_fn<F, T>(
     f: F,
 ) -> rusqlite::Result<()>
 where
-    F: Fn(&rusqlite::functions::Context<'_>) -> rusqlite::Result<T> + Send + 'static,
+    F: Fn(&mut rusqlite::functions::Context<'_>) -> rusqlite::Result<T> + Send + 'static,
     T: rusqlite::types::ToSql,
 {
     conn.create_scalar_function(name, n_arg, FunctionFlags::SQLITE_UTF8, f)

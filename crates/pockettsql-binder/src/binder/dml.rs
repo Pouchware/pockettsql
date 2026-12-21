@@ -1640,10 +1640,10 @@ fn bind_row_assignment(
     }
     let generated_identity = physical.and_then(|_| meta.custom_identity())
         .filter(|_| !targets.iter().any(|col| col.is_identity))
-        .map(|id| (meta.object_id, Box::new(id.clone())));
+        .map(|id| Box::new((meta.object_id, id.clone())));
     // Generated values follow all diagnostics so source and length-check
     // parameters keep their original positions.
-    if let Some((_, id)) = &generated_identity {
+    if let Some((_, id)) = generated_identity.as_deref() {
         fields.push(sqlite_ident(&id.name));
         let value = crate::expr::BoundExpr {
             sql: format!("?{}", ctx.params.len() + 1), sql_type: SqlType::BigInt, nullable: false,
@@ -1664,6 +1664,8 @@ fn bind_row_assignment(
         format!("SELECT {}", projection.join(", "))
     };
     Ok(BoundOutputInto {
+        generates_identity: physical.is_some() && columns.iter().any(|c| c.is_identity)
+            && !targets.iter().any(|c| c.is_identity),
         generated_identity,
         sql,
         width,

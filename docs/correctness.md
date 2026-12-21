@@ -2455,3 +2455,14 @@ streamed writers now use the same rule. Recursive CTE output metadata
 is nullable regardless of the anchor on both live versions. The final
 typed run passed 56 of 57 groups per version. OrderedWorkloads still
 differed at 18 positions, including ordering, identity and diagnostics.
+
+### Identity publication in INSERT
+
+SQL Server 2022 and 2025 agree across twelve ad hoc requests. An INSERT
+into a table without identity clears both session counters, including
+when no rows match. An empty insert into an identity table retains them.
+When both source and OUTPUT INTO target have identity, publish the last
+destination identity and preserve the actual source key in the row.
+UPDATE OUTPUT INTO does not publish the destination identity. Distinguish
+native rowids from catalog-managed ranges in the bound assignment.
+Further checks remain for bulk loads, triggers, RPC scope and failed writes.

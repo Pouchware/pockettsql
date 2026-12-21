@@ -1502,12 +1502,19 @@ impl Session {
         self.run_bound_query(bound)
     }
 
+    pub(crate) fn clear_insert_identity(&mut self) {
+        self.scope_identity = None;
+        self.last_identity = None;
+    }
+
     pub(crate) fn insert_output_rows(
         &self,
         target: &pockettsql_binder::binder::BoundOutputInto,
         rows: &[Vec<SqlValue>],
-    ) -> Result<(), SqlError> {
-        self.insert_bound_rows(target, rows, None).map(|_| ())
+    ) -> Result<Option<i64>, SqlError> {
+        let generated = self.insert_bound_rows(target, rows, None)?;
+        Ok((target.generates_identity && !rows.is_empty())
+            .then(|| generated.unwrap_or_else(|| self.conn.last_insert_rowid())))
     }
 
     fn insert_bound_rows(
@@ -1519,7 +1526,7 @@ impl Session {
         if rows.is_empty() {
             return Ok(None);
         }
-        let range = target.generated_identity.as_ref()
+        let range = target.generated_identity.as_deref()
             .map(|(oid, id)| self.identity_range(*oid, id)).transpose()?;
         let mut stmt = self.conn.prepare(&target.sql).map_err(|e| self.map_sqlite_err(e))?;
         let mut last = None;

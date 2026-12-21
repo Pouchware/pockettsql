@@ -165,7 +165,7 @@ impl TransitionOutput {
         inserted: &[Vec<SqlValue>],
         deleted: &[Vec<SqlValue>],
         outputs: &mut Vec<ExecOutput>,
-    ) -> Result<(), SqlError> {
+    ) -> Result<Option<i64>, SqlError> {
         let count = inserted.len().max(deleted.len());
         self.rows.reserve(count);
         let mut stmt = session
@@ -257,7 +257,7 @@ impl TransitionOutput {
         self,
         session: &Session,
         outputs: &mut Vec<ExecOutput>,
-    ) -> Result<(), SqlError> {
+    ) -> Result<Option<i64>, SqlError> {
         if let Some(target) = self.into {
             session.insert_output_rows(&target, &self.rows)
         } else {
@@ -265,7 +265,7 @@ impl TransitionOutput {
                 columns: self.columns,
                 rows: self.rows,
             }));
-            Ok(())
+            Ok(None)
         }
     }
 }

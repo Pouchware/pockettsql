@@ -1267,18 +1267,25 @@ impl Session {
                 rows.push(vals);
             }
             self.rowcount = i32::try_from(count).map_err(|_| SqlError::arithmetic_overflow("Write row count exceeds INT."))?;
-            if bound.track_identity && count > 0 {
-                let lid = identity.unwrap_or_else(|| self.conn.last_insert_rowid());
-                self.last_identity = Some(lid);
-                self.scope_identity = Some(lid);
-            }
+            drop(rows_iter);
+            drop(stmt);
+            let source_id = (bound.track_identity && count > 0)
+                .then(|| identity.unwrap_or_else(|| self.conn.last_insert_rowid()));
             if let Some(target) = &bound.output_into {
-                self.insert_output_rows(target, &rows)?;
-            } else if !bound.output_columns.is_empty() {
-                outputs.push(ExecOutput::ResultSet(ResultSet {
-                    columns: bound.output_columns.clone(),
-                    rows,
-                }));
+                let destination_id = self.insert_output_rows(target, &rows)?;
+                if let Some(id) = source_id {
+                    self.set_last_identity(destination_id.unwrap_or(id));
+                }
+            } else {
+                if let Some(id) = source_id {
+                    self.set_last_identity(id);
+                }
+                if !bound.output_columns.is_empty() {
+                    outputs.push(ExecOutput::ResultSet(ResultSet {
+                        columns: bound.output_columns.clone(),
+                        rows,
+                    }));
+                }
             }
             if !self.nocount {
                 outputs.push(ExecOutput::RowCount {

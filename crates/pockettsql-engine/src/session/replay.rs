@@ -250,8 +250,7 @@ impl Session {
     pub(super) fn needs_replica_boundary(&self, parsed: &ParsedBatchEntry) -> bool {
         parsed.has_write
             && !self.in_execute_batch
-            && !self.replication_suppressed
-            && self.instance.has_replication_hook()
+            && self.replay_enabled()
             && self.transaction.depth() == 0
             && !self.implicit_transactions
             && !self.skips_request(parsed)
@@ -305,9 +304,8 @@ impl Session {
     // A terminal COMMIT can be published while storage is still private.
     // Do not move statements that follow a commit into the transaction.
     pub(super) fn arm_terminal_commit(&mut self, parsed: &ParsedBatchEntry, sql: &str) -> bool {
-        if self.replication_suppressed
+        if !self.replay_enabled()
             || self.in_execute_batch
-            || !self.instance.has_replication_hook()
         {
             return false;
         }
@@ -346,8 +344,7 @@ impl Session {
     }
 
     pub(super) fn vote_explicit_commit(&mut self) -> Result<(), SqlError> {
-        if self.replication_suppressed
-            || !self.instance.has_replication_hook()
+        if !self.replay_enabled()
             || self.trigger_depth > 0
         {
             return Ok(());

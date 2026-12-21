@@ -2,6 +2,7 @@
 //! are isolated from the storage, journal and protocol adapters.
 pub(super) mod cleanup;
 pub mod events;
+mod publication;
 mod state;
 mod statement;
 pub(super) mod snapshot;
@@ -16,6 +17,7 @@ use super::*;
 pub(super) struct Resources {
     // Never share a committed reader across logical transactions.
     committed_reader: Option<(u64, Connection)>,
+    archive: Option<publication::Record>,
     snapshot_ver: Option<pockettsql_catalog::locks::SnapshotPin>,
     touched_rows: Vec<(i64, String)>,
     staged_ops: Vec<StagedTxOp>,
@@ -292,8 +294,7 @@ impl Session {
         let result = self.transaction.require_usable()
             .and_then(|()| self.require_committable())
             .and_then(|()| self.check_attention()).and_then(|()| {
-            if self.transaction.depth() == 0 && !self.in_execute_batch && !self.replication_suppressed
-                && self.instance.has_replication_hook()
+            if self.transaction.depth() == 0 && !self.in_execute_batch && self.replay_enabled()
                 && self.pending_bulk.as_ref().is_some_and(|p| !p.is_temp)
             {
                 self.with_replica_boundary(|s| s.apply_bulk_rows(wire_col_names, rows))
@@ -800,8 +801,9 @@ impl Session {
                 return Err(err);
             }
             if self.transaction.storage_active() {
-                if let Err(err) = retry_busy_cancellable(&self.cancel_flag, || self.conn.execute_batch("COMMIT")) {
-                    if self.replica_vote.is_some() {
+                let publishing = self.tx_resources.archive.is_some() || self.replica_vote.is_some();
+                if let Err(err) = self.commit_storage(publication::Boundary::Explicit) {
+                    if publishing {
                         self.transaction.doom();
                         self.finish_replica_vote(false)?;
                     }
@@ -809,7 +811,7 @@ impl Session {
                         self.transaction.storage_ended();
                         self.transaction.doom();
                     }
-                    return Err(self.map_sqlite_err(err));
+                    return Err(err);
                 }
                 self.transaction.storage_ended();
                 let _ = self.conn.execute_batch("PRAGMA foreign_keys = ON;");
@@ -1027,10 +1029,7 @@ impl Session {
                 self.replica_boundary = false;
                 result?;
             }
-            retry_busy(|| match &self.conn.cleanup {
-                Some(cleanup) => cleanup.commit(&self.conn),
-                None => self.conn.execute_batch("COMMIT"),
-            }).map_err(|e| self.map_sqlite_err(e))
+            self.commit_storage(publication::Boundary::Retention)
         })();
         let completion = if publish && !self.replica_boundary {
             self.finish_replica_vote(result.is_ok())
@@ -1185,8 +1184,8 @@ impl Session {
                 hook.replicate_write(db, sql)?;
             }
         }
-        if !self.archiving_suppressed {
-            self.instance.wal_archiver().append(db, sql)?;
+        if !self.archiving_suppressed && self.instance.has_wal_archiver() {
+            self.publish_archive(db, sql)?;
         }
         Ok(())
     }
@@ -1287,7 +1286,7 @@ impl Session {
             .map_err(|e| self.map_sqlite_err(e))?;
         self.replica_boundary = true;
         let result = action(self).and_then(|value| {
-            retry_busy(|| self.conn.execute_batch("COMMIT")).map_err(|e| self.map_sqlite_err(e))?;
+            self.commit_storage(publication::Boundary::Request)?;
             Ok(value)
         });
         self.replica_boundary = false;
@@ -1309,8 +1308,15 @@ impl Session {
     }
 
     fn finish_replica_vote(&mut self, committed: bool) -> Result<(), SqlError> {
+        let publication = self.tx_resources.archive.take();
         if let Some((hook, index)) = self.replica_vote.take() {
             hook.finish_local_commit(index, committed)?;
+        }
+        if let Some(publication::Record::Failed(error)) = publication {
+            return Err(error);
+        }
+        if committed && publication.is_some() {
+            return Err(SqlError::internal("Transaction finished without publishing its archive record."));
         }
         Ok(())
     }

@@ -144,9 +144,9 @@ pub async fn start_server_with_shutdown(
     };
     instance.set_storage_config(opts.storage_config);
     instance.set_file_io_policy(opts.file_io_policy);
+    instance.set_tde_master_key(opts.tde_master_key);
     instance.set_wal_archive_dir(opts.wal_archive_dir)
         .map_err(|e| std::io::Error::other(e.message))?;
-    instance.set_tde_master_key(opts.tde_master_key);
     instance.set_sa_password(opts.sa_password);
     instance.set_sql_version(opts.sql_version);
     instance.set_linked_server_client(Some(Arc::new(TdsLinkedServerClient)));

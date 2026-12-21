@@ -60,6 +60,7 @@ mod stmt_ddl_control;
 mod stmt_dispatch;
 mod replay;
 mod execution_mode;
+pub mod mars;
 pub mod transaction_events;
 mod table_access;
 mod bulk_order;

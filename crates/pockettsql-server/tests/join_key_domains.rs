@@ -691,3 +691,21 @@ fn left_right_preserve_units_trailing_spaces_and_ansi_bytes() {
         assert_eq!(s.execute_batch(&format!("SELECT {func}('abc',-1)")).unwrap_err().number, number);
     }
 }
+
+#[test]
+fn repeat_limits_apply_to_complete_copies_in_the_result_domain() {
+    use SqlValue::{BigInt, Int, Null, String as S};
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    assert_eq!(rows(&mut s, "SELECT DATALENGTH(SPACE(2147483647)),
+        DATALENGTH(REPLICATE('abc',2147483647)), DATALENGTH(REPLICATE(N'abc',2147483647)),
+        DATALENGTH(REPLICATE(N'😀a',5000)), DATALENGTH(REPLICATE(CAST(N'x' AS NVARCHAR(MAX)),100001)),
+        REPLICATE(0x4142,2), REPLICATE('x',-1), SPACE(-1), REPLICATE('',2147483647)"),
+        vec![vec![Int(8000), Int(7998), Int(7998), Int(7998), BigInt(200002),
+            S("ABAB".into()), Null, Null, S(String::new())]]);
+    assert_eq!(rows(&mut s, "DECLARE @n INT=9000; SELECT DATALENGTH(REPLICATE('abc',@n)),
+        DATALENGTH(SPACE(@n)), REPLICATE('x',NULL),REPLICATE(NULL,5)"),
+        vec![vec![Int(7998), Int(8000), Null, Null]]);
+    assert_eq!(s.execute_batch("SELECT REPLICATE(CAST(N'abc' AS NVARCHAR(MAX)),2147483647)")
+        .unwrap_err().number, 701);
+}

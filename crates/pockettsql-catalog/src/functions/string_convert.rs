@@ -2,6 +2,19 @@ use super::json_vector::{format_rows_as_json_udf, parse_vector_f32};
 use super::datetime::*;
 use super::*;
 
+/// Binary conversion depends on the bound SQL type. A 16-byte binary
+/// value must not be formatted as a GUID merely because it fits one.
+fn implicit_text(input: ValueRef<'_>, binary: bool) -> rusqlite::Result<std::borrow::Cow<'_, str>> {
+    use std::borrow::Cow;
+    Ok(match input {
+        ValueRef::Text(bytes) => Cow::Borrowed(std::str::from_utf8(bytes)
+            .map_err(|_| tsql_udf_err(245, 16, 1, "Invalid text."))?),
+        ValueRef::Blob(b) if binary => Cow::Owned(b.iter().copied()
+            .map(pockettsql_types::util::cp1252_byte_to_char).collect()),
+        _ => Cow::Owned(value_ref_to_string(input)),
+    })
+}
+
 /// Slice at SQL character boundaries. ASCII prefixes have identical byte,
 /// scalar and UTF-16 offsets, even if the rest of the string is non-ASCII.
 fn slice_text(text: &str, lo: usize, hi: usize, sc: bool) -> rusqlite::Result<&str> {
@@ -293,7 +306,7 @@ pub(super) fn register_string_and_convert_udfs(
         if n < 0 {
             return Ok(Value::Null);
         }
-        Ok(Value::Text(" ".repeat((n as usize).min(100_000))))
+        Ok(Value::Text(" ".repeat(usize::try_from(n).unwrap_or(8000).min(8000))))
     })?;
     reg_det(conn, "tsql_quotename", -1, |ctx| {
         if ctx.is_empty() || matches!(ctx.get_raw(0), ValueRef::Null) {
@@ -559,18 +572,8 @@ pub(super) fn register_string_and_convert_udfs(
                 }
                 let sc = arity == 2 || ctx.get::<bool>(2)?;
                 let binary = arity == 4 && ctx.get::<bool>(3)?;
-                let converted;
-                let text = match input {
-                    ValueRef::Text(_) => input.as_str().map_err(|_| tsql_udf_err(245, 16, 1, "Invalid text."))?,
-                    ValueRef::Blob(b) if binary => {
-                        converted = b.iter().copied().map(pockettsql_types::util::cp1252_byte_to_char).collect::<String>();
-                        &converted
-                    }
-                    _ => {
-                        converted = value_ref_to_string(input);
-                        &converted
-                    }
-                };
+                let value = implicit_text(input, binary)?;
+                let text = value.as_ref();
                 let count = usize::try_from(n).unwrap_or(usize::MAX);
                 let result = if right {
                     let units = if text.is_ascii() { text.len() } else if sc {
@@ -643,17 +646,51 @@ pub(super) fn register_string_and_convert_udfs(
         out.extend(&chars[end..]);
         Ok(Value::Text(out))
     })?;
-    reg_det(conn, "tsql_replicate", 2, |ctx| {
-        if matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
-            return Ok(Value::Null);
-        }
-        let s = value_ref_to_string(ctx.get_raw(0));
-        let n: i64 = ctx.get(1)?;
-        if n < 0 {
-            return Ok(Value::Null);
-        }
-        Ok(Value::Text(s.repeat((n as usize).min(100_000))))
-    })?;
+    for arity in [2, 5] {
+        reg_det(conn, "tsql_replicate", arity, move |ctx| {
+            use pockettsql_types::{Collation, SqlType};
+            let input = ctx.get_raw(0);
+            if matches!(input, ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
+                return Ok(Value::Null);
+            }
+            let n = ctx.get::<i64>(1)?;
+            if n < 0 { return Ok(Value::Null); }
+            if n == 0 { return Ok(Value::Text(String::new())); }
+            let value = implicit_text(input, arity == 5 && ctx.get::<bool>(4)?)?;
+            let text = value.as_ref();
+            if text.is_empty() { return Ok(Value::Text(String::new())); }
+            let mut copies = usize::try_from(n).unwrap_or(usize::MAX);
+            if arity == 5 {
+                let ty = ctx.get_raw(2).as_str().ok().and_then(SqlType::deserialize_spec)
+                    .ok_or_else(|| tsql_udf_err(8116, 16, 1, "Invalid REPLICATE domain."))?;
+                let limit = match ty {
+                    SqlType::NVarChar(Some(_)) => 4000 / text.encode_utf16().count(),
+                    SqlType::VarChar(Some(_)) => {
+                        let coll = ctx.get_raw(3).as_str().ok().and_then(Collation::from_name)
+                            .ok_or_else(|| tsql_udf_err(448, 16, 1, "Invalid REPLICATE collation."))?;
+                        8000 / coll.varchar_bytes(text)
+                    }
+                    SqlType::VarChar(None) | SqlType::NVarChar(None) => usize::MAX,
+                    _ => return Err(tsql_udf_err(8116, 16, 1, "Invalid REPLICATE type.")),
+                };
+                copies = copies.min(limit);
+            }
+            // SQLite scalar results must be contiguous. Reject oversized MAX
+            // expansions before allocating instead of returning a partial value.
+            let resource_error = || tsql_udf_err(701, 17, 1, "REPLICATE exceeds the scalar memory budget.");
+            let size = text.len().checked_mul(copies).filter(|n| *n <= 64 * 1024 * 1024)
+                .ok_or_else(resource_error)?;
+            let mut result = String::new();
+            result.try_reserve_exact(size).map_err(|_| resource_error())?;
+            if copies > 0 {
+                result.push_str(text);
+                while result.len() < size {
+                    result.extend_from_within(..result.len().min(size - result.len()));
+                }
+            }
+            Ok(Value::Text(result))
+        })?;
+    }
     reg_det(conn, "tsql_reverse", 1, |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) {
             return Ok(Value::Null);

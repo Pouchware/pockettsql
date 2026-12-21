@@ -7,7 +7,7 @@ mod crud;
 mod rebuild;
 pub use rebuild::{TableCopy, rebuild_table, table_clauses};
 mod identity;
-mod offset_keys;
+mod typed_keys;
 mod rowversion;
 pub use rowversion::{advance_rowversion, install_rowversion, remove_rowversion};
 pub use identity::{identity_state_table, install_identity_state};
@@ -157,7 +157,7 @@ pub fn physical_table_name(schema: &str, table: &str) -> String {
 pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
     catalog_transaction(conn, |conn| {
         tables_ddl::create_catalog_tables(conn)?;
-        offset_keys::upgrade(conn)?;
+        typed_keys::upgrade(conn)?;
         reconcile_text_collations(conn)?;
         identity::upgrade(conn)?;
         rowversion::upgrade(conn)?;

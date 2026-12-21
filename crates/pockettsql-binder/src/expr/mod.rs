@@ -50,12 +50,8 @@ impl BoundExpr {
     /// Computed keys cannot inherit comparison semantics from a declaration.
     /// Collation preserves the original value, including its time zone offset.
     pub(crate) fn with_key_collation(mut self) -> Self {
-        if self.sql_type == SqlType::SqlVariant {
-            self.sql = format!("({}) COLLATE TSQL_VARIANT", self.sql);
-        } else if self.sql_type.is_decimal() {
-            self.sql = format!("({}) COLLATE TSQL_DECIMAL", self.sql);
-        } else if matches!(self.sql_type, SqlType::DateTimeOffset(_)) {
-            self.sql = format!("({}) COLLATE DateTimeOffset_UTC", self.sql);
+        if let Some(collation) = self.sql_type.storage_key_collation() {
+            self.sql = format!("({}) COLLATE {collation}", self.sql);
         }
         self
     }

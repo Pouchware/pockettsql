@@ -50,6 +50,10 @@ fn key(encoded: &str) -> Option<Key> {
     })
 }
 
+pub fn is_valid_key(encoded: &str) -> bool {
+    key(encoded).is_some()
+}
+
 pub fn compare(a: &str, b: &str) -> Ordering {
     if let (Some(x), Some(y)) = (SqlValue::variant_integer(a), SqlValue::variant_integer(b)) {
         return x.cmp(&y);

@@ -13,6 +13,14 @@ PocketTSQL-only failure separately. A test expecting an error can pass
 when SQL execution fails. Compare the observed result, diagnostic chain,
 transaction state and persisted effects as well as the test verdict.
 Neither two unrelated failures nor a missing reference run proves parity.
+Equal final values can conceal different semantics. Check contributing
+rows, intermediate types and values, and sensitivity to input changes.
+Internal algorithms may differ if observable semantics are preserved.
+
+OeeContributions compares the Covered window and final metrics for the
+baseline and each single-stop deletion. Both live versions distinguish
+a nested stop (intermediate change only) from a stop ending exactly at
+shift start (no change). This probes seven removals on one dataset.
 
 ## Audit and backlog
 

@@ -801,8 +801,13 @@ impl Session {
                     // Raw and coordinator writes cannot observe the failing NEW
                     // row. Admit them only when the dispatcher needs no observer.
                     let observe = match &batches[0].statements[0] {
-                        Stmt::Insert(_) if !bound.track_identity && bound.single_input.is_none() =>
-                            self.candidate_columns(&tm, None)?.is_some(),
+                        Stmt::Insert(ins) if !bound.track_identity => {
+                            if bound.single_input.is_some() {
+                                self.insert_needs_observer(&tm, ins)?
+                            } else {
+                                self.candidate_columns(&tm, None)?.is_some()
+                            }
+                        }
                         Stmt::Update(upd) => self.candidate_columns(&tm, Some(upd))?.is_some(),
                         _ => false,
                     };

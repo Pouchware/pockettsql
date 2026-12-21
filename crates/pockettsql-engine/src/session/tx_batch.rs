@@ -29,7 +29,12 @@ fn identity_replay(schema: &str, table: &str, last: i64) -> String {
     format!("DBCC CHECKIDENT ([{}].[{}], RESEED, {last});", schema.replace(']', "]]"), table.replace(']', "]]"))
 }
 
-struct AllocationSnapshot {
+enum AllocationSnapshot {
+    Temp(cleanup::TempSnapshot),
+    Persistent(CatalogSnapshot),
+}
+
+struct CatalogSnapshot {
     schema: String,
     rowversion: i64,
     // Increment zero denotes SQLite-managed AUTOINCREMENT.
@@ -725,7 +730,7 @@ impl Session {
 
     // AUTOINCREMENT is transactional in SQLite. SQL Server keeps allocated
     // identity numbers even when the corresponding rows are rolled back.
-    fn allocation_counters(&self) -> rusqlite::Result<Vec<AllocationSnapshot>> {
+    fn allocation_counters(&mut self) -> rusqlite::Result<Vec<AllocationSnapshot>> {
         let mut snapshots = Vec::new();
         let attached = self.attached_dbs.borrow();
         for alias in std::iter::once("main").chain(attached.values().map(|(alias, _)| alias.as_str())) {
@@ -751,24 +756,14 @@ impl Session {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             let rowversion = self.conn.query_row(
                 &format!("SELECT val FROM {schema}.__sys_rowversion_seq WHERE id=1"), [], |r| r.get(0))?;
-            snapshots.push(AllocationSnapshot { schema, rowversion, identities });
+            snapshots.push(AllocationSnapshot::Persistent(CatalogSnapshot { schema, rowversion, identities }));
         }
         if !self.temp_tables.is_empty() || !self.dropped_temps.is_empty() {
-            let mut identities = Vec::new();
-            let storage = self.temp_storage_names()?;
-            if storage.contains("__pql_temp_identity_state") {
-                let mut temp = self.conn.prepare_cached(
-                    "SELECT object_id,physical_name,last_value,increment FROM temp.__pql_temp_identity_state WHERE last_value IS NOT NULL"
-                )?;
-                for row in temp.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))? {
-                    identities.push(row?);
-                }
-            }
-            let rowversion = if storage.contains("__pql_temp_stamps") {
-                self.conn.query_row("SELECT val FROM temp.__pql_temp_stamps WHERE id=1", [], |r| r.get(0))?
-            } else { 0 };
-            if rowversion > 0 || !identities.is_empty() {
-                snapshots.push(AllocationSnapshot { schema: "temp".into(), rowversion, identities });
+            drop(attached);
+            let (conn, cleanup) = self.prepare_cleanup()?;
+            let snapshot = cleanup.snapshot(conn)?;
+            if !snapshot.is_empty() {
+                snapshots.push(AllocationSnapshot::Temp(snapshot));
             }
         }
         Ok(snapshots)
@@ -782,9 +777,14 @@ impl Session {
         stmt.query_map([], |row| row.get(0))?.collect()
     }
 
-    fn has_temp_storage(&self, name: &str) -> rusqlite::Result<bool> {
-        self.conn.query_row("SELECT EXISTS(SELECT 1 FROM temp.sqlite_master WHERE type='table' AND name=?1)",
-            [name], |r| r.get(0))
+    fn prepare_cleanup(&mut self) -> rusqlite::Result<(&rusqlite::Connection, &cleanup::Cleanup)> {
+        let conn = self.conn.raw.as_ref().ok_or(rusqlite::Error::InvalidQuery)?;
+        let programs = match &mut self.conn.cleanup {
+            Some(programs) => programs,
+            slot => slot.insert(cleanup::Cleanup::new(conn)?),
+        };
+        programs.refresh(conn)?;
+        Ok((conn, programs))
     }
 
     fn rollback_root(&self) -> rusqlite::Result<()> {
@@ -794,37 +794,30 @@ impl Session {
         }
     }
 
-    fn retain_allocation_counters(&self, counters: Vec<AllocationSnapshot>, mut replay: Option<&mut String>) -> Result<(), SqlError> {
+    fn retain_allocation_counters(&mut self, counters: Vec<AllocationSnapshot>, mut replay: Option<&mut String>) -> Result<(), SqlError> {
         for snapshot in counters {
-            self.retain_catalog_counters(snapshot, replay.as_deref_mut())?;
+            match snapshot {
+                AllocationSnapshot::Persistent(catalog) => self.retain_catalog_counters(catalog, replay.as_deref_mut())?,
+                AllocationSnapshot::Temp(temp) => {
+                    self.prepare_cleanup().and_then(|(conn, programs)| programs.retain(conn, temp))
+                        .map_err(|e| self.map_sqlite_err(e))?;
+                }
+            }
         }
         Ok(())
     }
 
-    fn retain_catalog_counters(&self, snapshot: AllocationSnapshot, mut replay: Option<&mut String>) -> Result<(), SqlError> {
+    fn retain_catalog_counters(&self, snapshot: CatalogSnapshot, mut replay: Option<&mut String>) -> Result<(), SqlError> {
         let schema = snapshot.schema;
         // OUTPUT may already have exposed an aborted token. Never lower a newer watermark.
-        if snapshot.rowversion > 0 && (schema != "temp" || self.has_temp_storage("__pql_temp_stamps").map_err(|e| self.map_sqlite_err(e))?) {
-            let table = if schema == "temp" { "temp.__pql_temp_stamps".into() } else { format!("{schema}.__sys_rowversion_seq") };
+        if snapshot.rowversion > 0 {
+            let table = format!("{schema}.__sys_rowversion_seq");
             retry_busy(|| self.conn.execute(
                 &format!("UPDATE {table} SET val=?1 WHERE id=1 AND val<?1"),
                 [snapshot.rowversion],
             )).map_err(|e| self.map_sqlite_err(e))?;
         }
         for (oid, name, seq, increment) in snapshot.identities {
-            if oid < 0 {
-                // The table and the counter itself can both disappear on
-                // rollback of a declaration. Never resurrect either object.
-                if self.has_temp_storage(&name).map_err(|e| self.map_sqlite_err(e))? {
-                    self.conn.execute(
-                        "UPDATE temp.__pql_temp_identity_state SET last_value=?3
-                         WHERE object_id=?1 AND physical_name=?2 AND
-                         (last_value IS NULL OR (increment>0 AND last_value<?3) OR (increment<0 AND last_value>?3))",
-                        params![oid,name,seq],
-                    ).map_err(|e| self.map_sqlite_err(e))?;
-                }
-                continue;
-            }
             let changed = if increment != 0 {
                 retry_busy(|| self.conn.execute(
                     &format!("UPDATE {schema}.__sys_identity_state SET last_value=?3
@@ -867,7 +860,10 @@ impl Session {
             if snapshot.is_empty() {
                 return self.rollback_root().map_err(|e| self.map_sqlite_err(e));
             };
-            self.conn.execute_batch("ROLLBACK TO __pql_tx_root").map_err(|e| self.map_sqlite_err(e))?;
+            match &self.conn.cleanup {
+                Some(cleanup) => cleanup.rewind(&self.conn),
+                None => self.conn.execute_batch("ROLLBACK TO __pql_tx_root"),
+            }.map_err(|e| self.map_sqlite_err(e))?;
             // A transaction rollback discards the ordinary journal. Only
             // counters actually advanced on surviving objects can be replayed.
             let mut replay = String::new();
@@ -879,7 +875,10 @@ impl Session {
                 self.replica_boundary = false;
                 result?;
             }
-            retry_busy(|| self.conn.execute_batch("COMMIT")).map_err(|e| self.map_sqlite_err(e))
+            retry_busy(|| match &self.conn.cleanup {
+                Some(cleanup) => cleanup.commit(&self.conn),
+                None => self.conn.execute_batch("COMMIT"),
+            }).map_err(|e| self.map_sqlite_err(e))
         })();
         let completion = if publish && !self.replica_boundary {
             self.finish_replica_vote(result.is_ok())
@@ -1881,8 +1880,8 @@ impl Session {
         }
         // Shared-cache DDL prevents preparing even ROLLBACK while another
         // connection owns sqlite_master. Compile cleanup before admitting writes.
-        if !reserve_writer && self.conn.cleanup.is_none() {
-            self.conn.cleanup = Some(cleanup::Cleanup::new(&self.conn).map_err(|e| self.map_sqlite_err(e))?);
+        if !reserve_writer {
+            self.prepare_cleanup().map(|_| ()).map_err(|e| self.map_sqlite_err(e))?;
         }
         let immediate = reserve_writer || self.tx_staged_ops.iter().any(|op| matches!(op, StagedTxOp::Write(_)));
         retry_busy_cancellable(&self.cancel_flag, || self.begin_storage(immediate))

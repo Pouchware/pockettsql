@@ -2792,3 +2792,20 @@ reads and three writes sourcing a locked table at 0 and 100 ms. This
 checks schema contention only. Alias resolution under case-sensitive
 collations, unused CTEs, view and synonym expansion and the lifetime
 of locks during streaming remain open.
+
+### DDL against retained data locks
+
+Before this change, dropping an index succeeded while another transaction
+held a HOLDLOCK read on the indexed table. Both SQL Server versions
+reported 1222/16/56. Name-only schema coordination failed to see the
+existing object and row locks. Under the lock manager mutex, schema
+requests now check the resolved object ID and database against held data
+locks. While DDL owns the name, an object mapping lets later row and table
+requests detect the conflict as well. Cleanup follows lock ownership.
+
+The 78 SqlClient groups on each reference include filtered and unfiltered
+HOLDLOCK reads, ALTER TABLE and DROP INDEX, timeout 0 and 100, rollback
+and a successful DDL retry. This covers retained transaction locks, not
+a read with no retained lock. The latter needs an execution lifetime guard
+and a deterministic in-flight comparison, including cancellation and sink
+abort. Object replacement between lookup and grant remains a race to test.

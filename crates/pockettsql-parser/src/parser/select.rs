@@ -115,13 +115,21 @@ impl<'a> Parser<'a> {
         Ok(op)
     }
 
+    pub(super) fn parse_subquery(&mut self) -> Result<SelectStmt, SqlError> {
+        self.parse_select_context(true)
+    }
+
     pub(super) fn parse_select(&mut self) -> Result<SelectStmt, SqlError> {
+        self.parse_select_context(false)
+    }
+
+    fn parse_select_context(&mut self, nested: bool) -> Result<SelectStmt, SqlError> {
         let (xml_namespaces, ctes) = if self.eat_kw("WITH") {
             self.parse_with_prefix()?
         } else {
             (Vec::new(), Vec::new())
         };
-        self.parse_select_with_ctes_and_ns(ctes, xml_namespaces)
+        self.parse_query_body(ctes, xml_namespaces, nested)
     }
 
     pub(super) fn parse_select_with_ctes(&mut self, ctes: Vec<Cte>) -> Result<SelectStmt, SqlError> {
@@ -134,15 +142,28 @@ impl<'a> Parser<'a> {
         xml_namespaces: Vec<(Option<String>, String)>,
     ) -> Result<SelectStmt, SqlError> {
 
-        let body = self.parse_set_expr()?;
-        let order_by = if self.eat_kw("ORDER") {
-            self.expect_kw("BY")?;
-            self.parse_order_by_list()?
-        } else {
-            Vec::new()
-        };
+        self.parse_query_body(ctes, xml_namespaces, false)
+    }
 
-        let (offset, fetch) = self.parse_pagination(!order_by.is_empty())?;
+    fn parse_query_body(
+        &mut self,
+        ctes: Vec<Cte>,
+        xml_namespaces: Vec<(Option<String>, String)>,
+        nested: bool,
+    ) -> Result<SelectStmt, SqlError> {
+        let plain = !self.check_tok(&TokenKind::LParen);
+        let body = self.parse_set_level(false, nested)?;
+        // A single nested SELECT retains its usual AST shape. A compound
+        // keeps each ordered operand behind its own projection boundary.
+        let (body, order_by, offset, fetch) = match body {
+            SetExpr::Parenthesized(inner) if nested && plain =>
+                (inner.body, inner.order_by, inner.offset, inner.fetch),
+            other => {
+                let order = self.parse_query_order()?;
+                let (offset, fetch) = self.parse_pagination(!order.is_empty())?;
+                (other, order, offset, fetch)
+            }
+        };
 
         let mut for_json = None;
         let mut for_xml = None;
@@ -418,7 +439,7 @@ impl<'a> Parser<'a> {
             };
             self.expect_kw("AS")?;
             self.expect_tok(&TokenKind::LParen)?;
-            let query = Box::new(self.parse_select()?);
+            let query = Box::new(self.parse_subquery()?);
             self.expect_tok(&TokenKind::RParen)?;
             ctes.push(Cte {
                 name,
@@ -432,14 +453,19 @@ impl<'a> Parser<'a> {
         Ok(ctes)
     }
 
-    pub(super) fn parse_set_expr(&mut self) -> Result<SetExpr, SqlError> {
-        self.parse_set_level(false)
+    fn parse_query_order(&mut self) -> Result<Vec<OrderByExpr>, SqlError> {
+        if self.eat_kw("ORDER") {
+            self.expect_kw("BY")?;
+            self.parse_order_by_list()
+        } else {
+            Ok(Vec::new())
+        }
     }
 
     // INTERSECT binds more tightly than UNION and EXCEPT. Operators
     // within each level associate from left to right.
-    fn parse_set_level(&mut self, intersection: bool) -> Result<SetExpr, SqlError> {
-        let operand = |p: &mut Self| if intersection { p.parse_set_factor() } else { p.parse_set_level(true) };
+    fn parse_set_level(&mut self, intersection: bool, nested: bool) -> Result<SetExpr, SqlError> {
+        let operand = |p: &mut Self| if intersection { p.parse_set_factor(nested) } else { p.parse_set_level(true, nested) };
         let mut left = operand(self)?;
         loop {
             let op = if intersection && self.eat_kw("INTERSECT") {
@@ -469,13 +495,33 @@ impl<'a> Parser<'a> {
         Ok(left)
     }
 
-    pub(super) fn parse_set_factor(&mut self) -> Result<SetExpr, SqlError> {
+    fn parse_set_factor(&mut self, nested: bool) -> Result<SetExpr, SqlError> {
         if self.eat_tok(&TokenKind::LParen) {
             let inner = self.parse_select()?;
             self.expect_tok(&TokenKind::RParen)?;
             return Ok(SetExpr::Parenthesized(Box::new(inner)));
         }
-        Ok(SetExpr::Query(self.parse_query_spec()?))
+        let query = self.parse_query_spec()?;
+        // Statement ORDER BY applies after the set operation. In a
+        // subquery it belongs to the individual SELECT, even before UNION.
+        if nested && self.check_kw("ORDER") {
+            let order_by = self.parse_query_order()?;
+            let (offset, fetch) = self.parse_pagination(true)?;
+            if offset.is_none() && query.top.is_none() && !self.check_kw("FOR") {
+                return Err(SqlError::new(1033, 15, 1, "The ORDER BY clause is invalid in views, inline functions, derived tables, subqueries, and common table expressions, unless TOP, OFFSET or FOR XML is also specified."));
+            }
+            return Ok(SetExpr::Parenthesized(Box::new(SelectStmt {
+                body: SetExpr::Query(query),
+                order_by, offset, fetch,
+                ctes: Vec::new(),
+                xml_namespaces: Vec::new(),
+                for_json: None,
+                for_xml: None,
+                max_recursion: None,
+                query_hints: Default::default(),
+            })));
+        }
+        Ok(SetExpr::Query(query))
     }
 
     fn parse_pagination(&mut self, ordered: bool) -> Result<(Option<Expr>, Option<Expr>), SqlError> {
@@ -509,7 +555,7 @@ impl<'a> Parser<'a> {
         }
         let expr = if self.eat_tok(&TokenKind::LParen) {
             let e = if self.check_kw("SELECT") || self.check_kw("WITH") {
-                Expr::Subquery(Box::new(self.parse_select()?))
+                Expr::Subquery(Box::new(self.parse_subquery()?))
             } else {
                 self.parse_expr()?
             };
@@ -1137,7 +1183,7 @@ impl<'a> Parser<'a> {
                     columns,
                 });
             }
-            let query = Box::new(self.parse_select()?);
+            let query = Box::new(self.parse_subquery()?);
             self.expect_tok(&TokenKind::RParen)?;
             let alias = self
                 .parse_optional_alias(false)?

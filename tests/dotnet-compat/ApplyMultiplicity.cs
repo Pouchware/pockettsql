@@ -86,4 +86,68 @@ public sealed partial class TypedOracleTests
             }
         }
     }
+
+    [Fact]
+    public async Task SetPagination()
+    {
+        await using var local = new SqlConnection(fx.ConnectionString(encrypt:false, pooling:false));
+        await local.OpenAsync();
+        await using var reference = ReferenceConnection() is string cs ? new SqlConnection(cs) : null;
+        await OpenArithmeticReference(reference);
+        const string union = "SELECT 1 AS a UNION ALL SELECT 2 AS b";
+        foreach (var (query, rows) in new[] {
+            ($"{union} ORDER BY a OFFSET 1 ROWS", "[[2]]"),
+            ($"SELECT * FROM ({union} ORDER BY b OFFSET 1 ROWS) s", "[[1]]"),
+            ($"SELECT a FROM ({union}) s ORDER BY a OFFSET 1 ROWS", "[[2]]"),
+            ($"WITH s AS ({union} ORDER BY b OFFSET 1 ROWS) SELECT a FROM s", "[[1]]"),
+            ($"SELECT ({union} ORDER BY b OFFSET 1 ROWS) AS v", "[[1]]"),
+            ("SELECT * FROM (SELECT 1 AS a ORDER BY a OFFSET 1 ROWS UNION ALL SELECT 2 AS b) s", "[[2]]")
+        })
+        {
+            var actual = await ReadApplyRows(local, query);
+            if (reference != null) Assert.Equal(await ReadApplyRows(reference, query), actual);
+            Assert.Equal(rows, actual.Rows);
+        }
+        foreach (var (query, error) in new[] {
+            ($"SELECT * FROM ({union} ORDER BY a OFFSET 1 ROWS) d", "error 207 16 1"),
+            ($"SELECT * FROM ({union} ORDER BY b) d", "error 1033 15 1")
+        })
+        {
+            if (reference != null) Assert.Equal(error, await ScalarSnapshot(reference, query));
+            Assert.Equal(error, await ScalarSnapshot(local, query));
+        }
+        foreach (var op in new[] { "UNION ALL", "UNION", "INTERSECT", "EXCEPT" })
+        foreach (var key in new[] { "n", "1", "r.n" })
+        foreach (var direction in new[] { "DESC", "ASC" })
+        foreach (var lateral in new[] { "CROSS", "OUTER" })
+        foreach (var fetch in new[] { "", " FETCH NEXT p.id ROWS ONLY" })
+        {
+            const string left = "SELECT l.n FROM (VALUES (1),(1),(NULL),(3),(5)) l(n)";
+            const string right = "SELECT r.n FROM (VALUES (2),(3),(NULL),(5)) r(n)";
+            var page = $"{left} {op} {right} ORDER BY {key} {direction} OFFSET (p.id-1) ROWS{fetch}";
+            var bounds = "t.rn >= p.id" + (fetch == "" ? "" : " AND t.rn < 2*p.id");
+            var ranked = $"{left} {op} SELECT t.n FROM (SELECT s.n, ROW_NUMBER() OVER (ORDER BY s.n {direction}) rn " +
+                         $"FROM ({right}) s) t WHERE {bounds}";
+            string Wrap(string inner) => $"SELECT p.id,x.n FROM (VALUES (1),(2),(4),(9)) p(id) {lateral} APPLY ({inner}) x ORDER BY p.id,x.n";
+            var sql = Wrap(page);
+            var control = Wrap(ranked);
+            try
+            {
+                var expected = reference == null ? default : await ReadApplyRows(reference, sql);
+                var actual = await ReadApplyRows(local, sql);
+                var alternative = await ReadApplyRows(local, control);
+                if (reference != null)
+                {
+                    Assert.True(expected == actual, $"expected {expected} actual {actual}");
+                    var comparison = await ReadApplyRows(reference, control);
+                    Assert.True(comparison == alternative, $"control {comparison} alternative {alternative}");
+                }
+                Assert.Equal(alternative.Rows, actual.Rows);
+            }
+            catch (Exception ex)
+            {
+                throw new Xunit.Sdk.XunitException($"{sql}\n{control}\n{ex}");
+            }
+        }
+    }
 }

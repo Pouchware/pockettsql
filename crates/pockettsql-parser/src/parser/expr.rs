@@ -76,7 +76,7 @@ impl<'a> Parser<'a> {
                     Quantifier::Any
                 };
                 self.expect_tok(&TokenKind::LParen)?;
-                let subquery = Box::new(self.parse_select()?);
+                let subquery = Box::new(self.parse_subquery()?);
                 self.expect_tok(&TokenKind::RParen)?;
                 lhs = Expr::QuantifiedCompare {
                     left: Box::new(lhs),
@@ -101,7 +101,7 @@ impl<'a> Parser<'a> {
         if self.eat_kw("IN") {
             self.expect_tok(&TokenKind::LParen)?;
             if self.check_kw("SELECT") || self.check_kw("WITH") {
-                let subquery = Box::new(self.parse_select()?);
+                let subquery = Box::new(self.parse_subquery()?);
                 self.expect_tok(&TokenKind::RParen)?;
                 return Ok(Expr::InSubquery {
                     expr: Box::new(lhs),
@@ -203,7 +203,7 @@ impl<'a> Parser<'a> {
         if self.eat_kw("NOT") {
             if self.eat_kw("EXISTS") {
                 self.expect_tok(&TokenKind::LParen)?;
-                let subquery = Box::new(self.parse_select()?);
+                let subquery = Box::new(self.parse_subquery()?);
                 self.expect_tok(&TokenKind::RParen)?;
                 return Ok(Expr::Exists {
                     subquery,
@@ -307,7 +307,7 @@ impl<'a> Parser<'a> {
         }
         if self.eat_kw("EXISTS") {
             self.expect_tok(&TokenKind::LParen)?;
-            let subquery = Box::new(self.parse_select()?);
+            let subquery = Box::new(self.parse_subquery()?);
             self.expect_tok(&TokenKind::RParen)?;
             return Ok(Expr::Exists {
                 subquery,
@@ -394,7 +394,7 @@ impl<'a> Parser<'a> {
         }
         if self.eat_tok(&TokenKind::LParen) {
             if self.check_kw("SELECT") || self.check_kw("WITH") {
-                let sq = Box::new(self.parse_select()?);
+                let sq = Box::new(self.parse_subquery()?);
                 self.expect_tok(&TokenKind::RParen)?;
                 return Ok(Expr::Subquery(sq));
             }

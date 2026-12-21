@@ -503,7 +503,14 @@ pub async fn start_server_with_shutdown(
         })
         .await;
         let cp_inst = Arc::clone(&instance);
-        let _ = tokio::task::spawn_blocking(move || cp_inst.checkpoint_all_dbs()).await;
+        match tokio::task::spawn_blocking(move || cp_inst.checkpoint_report()).await {
+            Ok((_, failures)) => {
+                for error in failures {
+                    warn!(%error, "Shutdown checkpoint incomplete");
+                }
+            }
+            Err(error) => warn!(%error, "Shutdown checkpoint task failed"),
+        }
     });
 
     Ok((local_addr, health_addr, handle))

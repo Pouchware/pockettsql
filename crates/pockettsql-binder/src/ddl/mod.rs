@@ -915,7 +915,7 @@ pub(super) fn ref_action_code(act: ReferentialAction) -> i32 {
 
 fn validate_identity_count(table: &str, count: usize) -> Result<(), SqlError> {
     if count > 1 {
-        return Err(SqlError::new(2744, 16, 1, format!(
+        return Err(SqlError::new(2744, 16, 2, format!(
             "Multiple identity columns specified for table '{table}'. Only one identity column per table is allowed."
         )));
     }
@@ -924,7 +924,7 @@ fn validate_identity_count(table: &str, count: usize) -> Result<(), SqlError> {
 
 fn validate_identity_type(ty: &SqlType, column: &str, nullable: Option<bool>, table: &str) -> Result<(), SqlError> {
     if !matches!(ty, SqlType::TinyInt | SqlType::SmallInt | SqlType::Int | SqlType::BigInt | SqlType::Decimal { scale: 0, .. }) {
-        return Err(SqlError::new(2749, 16, 1, format!("Invalid data type for identity column '{column}'.")));
+        return Err(SqlError::new(2749, 16, 2, format!("Invalid data type for identity column '{column}'.")));
     }
     if nullable == Some(true) {
         return Err(SqlError::new(8147, 16, 1, format!(

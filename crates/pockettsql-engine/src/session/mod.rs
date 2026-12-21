@@ -1669,7 +1669,7 @@ impl SessionVarsView for Session {
                 self.current_user_name(), oid, "INSERT", self.ownership_chain_schema.as_deref())?;
         }
         if self.triggers_for_table_cached(oid)?.iter().any(|t| !t.is_disabled) {
-            return Err(SqlError::new(331, 15, 1, format!("OUTPUT INTO target '{display}' has enabled triggers.")));
+            return Err(SqlError::new(331, 16, 1, format!("OUTPUT INTO target '{display}' has enabled triggers.")));
         }
         let (fk, check): (bool, bool) = self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM __sys_fks WHERE parent_object_id=?1 OR referenced_object_id=?1),

@@ -2466,3 +2466,14 @@ destination identity and preserve the actual source key in the row.
 UPDATE OUTPUT INTO does not publish the destination identity. Distinguish
 native rowids from catalog-managed ranges in the bound assignment.
 Further checks remain for bulk loads, triggers, RPC scope and failed writes.
+
+### MERGE images and row assignment errors
+
+Use possible MERGE actions to determine whether inserted, deleted or
+source images can be absent. Compare unordered rows with duplicates,
+schema and ordered post-write state across six action combinations.
+Both live servers report 213 state 7 for narrow and wide INSERT EXEC
+results. Keep procedure assignment separate from bulk and OUTPUT INTO.
+The typed run passed 58 of 59 groups on 2022 and 2025. Ten differing
+positions remain in OrderedWorkloads, in ALTER conversions, ordering
+and collation diagnostics. This is not a general compatibility rate.

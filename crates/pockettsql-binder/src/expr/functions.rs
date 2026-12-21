@@ -1485,8 +1485,19 @@ pub(super) fn lower_function_call(
         "HAS_PERMS_BY_NAME" => {
             let cur = ctx.vars.current_user().to_string();
             if cur.eq_ignore_ascii_case("dbo") || cur.eq_ignore_ascii_case("sa") {
+                // Evaluate the supplied expressions even for the database owner.
+                // Folding this call to 1 leaves dangling parameter bindings.
+                if !(3..=5).contains(&arg_sqls.len()) {
+                    return Err(SqlError::new(174, 15, 1, "HAS_PERMS_BY_NAME requires 3 to 5 arguments."));
+                }
+                let inputs = arg_sqls.iter().enumerate()
+                    .map(|(i, sql)| format!("({sql}) AS a{i}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 BoundExpr {
-                    sql: "1".into(),
+                    sql: format!("(WITH __perms AS MATERIALIZED (SELECT {inputs})
+                        SELECT CASE WHEN a2 IS NULL OR (a1 IS NULL) <> (a0 IS NULL)
+                        THEN NULL ELSE 1 END FROM __perms)"),
                     sql_type: SqlType::Int,
                     nullable: true,
                 }

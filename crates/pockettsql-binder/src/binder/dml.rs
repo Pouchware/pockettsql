@@ -104,22 +104,50 @@ pub fn bind_insert_with_identity(
 
     let (source, target_cols) = lower_insert_source(stmt, &cols, temporal_opt.as_ref(), &enc_cols,
         explicit_ident.is_some(), &mut ctx)?;
-    let mut flow_input = None;
     let mut sql = format!("INSERT INTO {phys}");
+    let reads_relation = ctx.reads_relation;
+    let mut output_into = None;
+    let mut returning = String::new();
+    let output_columns = if let Some(out) = &stmt.output {
+        let (ret_sql, ret_cols) = lower_output_clause(out, meta.object_id, &cols, DmlOutputKind::Insert, Some(stmt.table.table_name()), &mut ctx)?;
+        if let Some((obj, names)) = &out.into_table {
+            output_into = Some(bind_output_into(obj, names, &ret_cols, conn, vars)?);
+        }
+        returning = format!(" RETURNING {ret_sql}");
+        ret_cols
+    } else {
+        Vec::new()
+    };
     if let Some(source) = source {
         let mut names: Vec<_> = target_cols.iter().map(|c| sqlite_ident(&c.name)).collect();
+        let shared_identity = explicit_ident.is_some() && stmt.table.db_name().is_none()
+            && output_into.as_ref().and_then(|d| d.generated_identity.as_deref())
+                .is_some_and(|(oid,_)| *oid == meta.object_id);
+        // The ordinary INSERT projects identity in SQL. The ordered path
+        // allocates lazily at each write, after any input snapshot.
+        let raw = (output_into.is_some() && explicit_ident.is_some()).then(|| source.clone());
         let projected = project_identity(source, &mut names, explicit_ident);
-        sql.push_str(&format!(" ({}) {projected}", names.join(", ")));
-        if stmt.output.as_ref().is_some_and(|o| o.into_table.is_some()) {
+        let fields = names.join(", ");
+        sql.push_str(&format!(" ({fields}) {projected}"));
+        if let Some(dest) = &mut output_into {
             // SELECT sources and subqueries within VALUES can read either
             // destination. Freeze the relation before the first mutation.
-            let input = if ctx.reads_relation {
+            let projected = raw.unwrap_or(projected);
+            let input = if reads_relation {
                 let name = private_cte_name("__pql_input", &projected);
                 format!("WITH {name} AS MATERIALIZED ({projected}) SELECT * FROM {name}")
             } else {
                 projected
             };
-            flow_input = Some((input, names));
+            // Preserve parameter ordinals in OUTPUT. Row values occupy new
+            // slots after all constants in the original bound statement.
+            let slots = (1..=names.len()).map(|i| format!("?{}",ctx.params.len()+i))
+                .collect::<Vec<_>>().join(", ");
+            dest.insert_flow = Some(Box::new(InsertFlow {
+                input, width: target_cols.len(), shared_identity,
+                identity: explicit_ident.map(|(_,range)| range.clone()),
+                write: format!("INSERT INTO {phys} ({fields}) VALUES ({slots}){returning}"),
+            }));
         }
     } else if stmt.top.is_some() {
         let alias = meta.storage_rowid()?;
@@ -129,29 +157,7 @@ pub fn bind_insert_with_identity(
     } else {
         sql.push_str(" DEFAULT VALUES");
     }
-
-    let mut output_into = None;
-    let output_columns = if let Some(out) = &stmt.output {
-        let (ret_sql, ret_cols) = lower_output_clause(out, meta.object_id, &cols, DmlOutputKind::Insert, Some(stmt.table.table_name()), &mut ctx)?;
-        if let Some((obj, names)) = &out.into_table {
-            let mut dest = bind_output_into(obj, names, &ret_cols, conn, vars)?;
-            if let Some((input, fields)) = flow_input {
-                // Preserve parameter ordinals in OUTPUT. Row values occupy new
-                // slots after all constants in the original bound statement.
-                let slots = (1..=fields.len()).map(|i| format!("?{}",ctx.params.len()+i))
-                    .collect::<Vec<_>>().join(", ");
-                dest.insert_flow = Some(Box::new(InsertFlow {
-                    input, width: fields.len(),
-                    write: format!("INSERT INTO {phys} ({}) VALUES ({slots}) RETURNING {ret_sql}",fields.join(", ")),
-                }));
-            }
-            output_into = Some(dest);
-        }
-        sql.push_str(&format!(" RETURNING {ret_sql}"));
-        ret_cols
-    } else {
-        Vec::new()
-    };
+    sql.push_str(&returning);
 
     let track_identity = cols.iter().any(|c| c.is_identity);
 

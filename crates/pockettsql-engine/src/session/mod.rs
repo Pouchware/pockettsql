@@ -1528,33 +1528,10 @@ impl Session {
         if rows.is_empty() {
             return Ok(None);
         }
-        let range = target.generated_identity.as_deref()
-            .map(|(oid, id)| self.identity_range(*oid, id)).transpose()?;
-        let mut stmt = self.conn.prepare(&target.sql).map_err(|e| self.map_sqlite_err(e))?;
+        let mut writer = insert_flow::RowWriter::new(self, target)?;
         let mut last = None;
-        for (offset, (index, row)) in (0_i64..).zip(rows.iter().enumerate()) {
-            if row.len() != target.width {
-                return Err(SqlError::internal("Unexpected OUTPUT row width."));
-            }
-            last = range.as_ref().map(|r| r.at(offset)).transpose()?;
-            let generated = last.map(SqlValue::BigInt);
-            let values = row.iter().chain(&target.diagnostics).chain(&generated).map(sql_value_to_sqlite_param);
-            if index + 1 == rows.len() && let Some(id) = explicit_id {
-                // The SQLite rowid is unrelated to a custom identity. Read
-                // the converted value, including when the input is textual.
-                let sql = format!("{} RETURNING {}", target.sql, sqlite_ident(&id.name));
-                let mut returning = self.conn.prepare(&sql).map_err(|e| self.map_sqlite_err(e))?;
-                let mut result = returning.query(rusqlite::params_from_iter(values)).map_err(|e| self.map_sqlite_err(e))?;
-                let returned = result.next().map_err(|e| self.map_sqlite_err(e))?
-                    .ok_or_else(|| SqlError::internal("Bulk identity row missing."))?;
-                let cell = returned.get_ref(0).map_err(|e| self.map_sqlite_err(e))?;
-                last = sqlite_value_to_sql_value(cell, &id.sql_type)?.as_i64()?;
-                if result.next().map_err(|e| self.map_sqlite_err(e))?.is_some() {
-                    return Err(SqlError::internal("Unexpected additional bulk identity row."));
-                }
-            } else {
-                stmt.execute(rusqlite::params_from_iter(values)).map_err(|e| self.map_sqlite_err(e))?;
-            }
+        for (index, row) in rows.iter().enumerate() {
+            last = writer.push(self, row, explicit_id.filter(|_| index + 1 == rows.len()))?;
         }
         Ok(last)
     }

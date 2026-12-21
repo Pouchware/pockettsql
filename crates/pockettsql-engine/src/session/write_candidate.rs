@@ -20,7 +20,6 @@ impl Session {
             && !matches!(ins.source, InsertSource::Exec(_))
             && let Some(dest) =
                 self.find_table_cached(name.schema_name().unwrap_or("dbo"), name.table_name())?
-            && dest.object_id != source.object_id
             && self.triggers_for_table_cached(source.object_id)?.is_empty()
         {
             return self.guarded_output_insert(ins, source, &dest, names, outputs);
@@ -99,6 +98,10 @@ impl Session {
             let (mut source_count, mut dest_count) = (0, 0);
             let result = s.with_write_scope(true, out, |s, out| {
                 s.with_write_candidate(source, None, &mut source_count, out, |s, out| {
+                    if source.object_id == dest.object_id {
+                        // The same observer counts both alternating writes.
+                        return s.exec_insert_with_triggers(ins, out);
+                    }
                     s.with_write_candidate(dest, None, &mut dest_count, out, |s, out| {
                         s.exec_insert_with_triggers(ins, out)
                     })

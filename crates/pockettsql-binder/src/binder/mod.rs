@@ -604,7 +604,10 @@ pub struct BoundQuery {
 
 #[derive(Debug, Clone)]
 pub struct InsertFlow {
-    /// Typed input relation, including defaults, TOP and generated identities.
+    /// Both writes allocate from the same custom identity in alternating order.
+    pub shared_identity: bool,
+    pub identity: Option<pockettsql_types::IdentityRange>,
+    /// Typed input relation, including defaults and TOP, before allocation.
     pub input: String,
     /// One physical assignment followed by its OUTPUT projection.
     pub write: String,

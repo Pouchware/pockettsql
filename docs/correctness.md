@@ -2689,3 +2689,17 @@ INSERT. Materialize relation-reading inputs before any assignment using
 the binder's nested SELECT signal. Both references passed all ten named
 scenarios. SqlClient additionally compared parameterized competing errors,
 transaction state, affected rows and the two tables after a rollback.
+
+### Streaming destination reuse and shared identities
+
+A destination RowWriter prepares once per statement and acquires a custom
+range only for nonempty input. If both writes allocate from one table's
+custom counter, use alternating offsets and count both in one observer.
+The binder freezes relation reads before allocating source identities.
+Both real servers passed 11 named cases and 72 SqlClient groups including
+decreasing shared identity, competing errors and rollback. For 256 rows
+in an in-memory debug build (31 iterations), ordinary destination median
+went from 3.28 ms to 2.28 ms and custom identity from 9.27 ms to 3.09 ms
+compared with preparing the destination once per row. This does not measure
+release throughput. Separate coverage is pending for mixed explicit and
+automatic identities on the same object and for rowversion projections.

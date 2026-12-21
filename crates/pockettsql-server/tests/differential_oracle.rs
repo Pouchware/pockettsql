@@ -5,7 +5,7 @@ use std::process::{Command, Stdio};
 use corpus::{Scenario, corpus_scenarios, max_compat, min_compat};
 use pockettsql_catalog::Instance;
 use pockettsql_engine::Engine;
-use pockettsql_types::{ExecOutput, SqlServerVersion};
+use pockettsql_types::{ExecOutput, SqlServerVersion, SqlValue};
 
 fn compatibility(version: &SqlServerVersion) -> i32 {
     match std::env::var("MSSQL_ORACLE_COMPAT") {
@@ -206,6 +206,175 @@ fn oracle_scenarios(profile: SqlServerVersion) -> Vec<Scenario> {
     all
 }
 
+fn check_scenario(
+    engine: &Engine,
+    idx: usize,
+    sc: &Scenario,
+    target_compat: i32,
+    oracle: Option<&(String, String)>,
+) -> Result<(), String> {
+    let mut sess = engine.open_session("master", "sa").unwrap();
+    let db = database_name("OracleDb", idx);
+    if let Err(e) = sess.execute_batch(&format!(
+        "CREATE DATABASE {db}; GO ALTER DATABASE {db} SET COMPATIBILITY_LEVEL = {target_compat}; GO USE {db};"
+    )) {
+        return Err(format!("[ERR-DB] {}: {e:?}", sc.name));
+    }
+    if !sc.setup.is_empty()
+        && let Err(e) = sess.execute_batch(sc.setup)
+    {
+        return Err(format!("[ERR-SETUP] {}: {e:?}", sc.name));
+    }
+    let out = match sess.execute_batch(sc.query) {
+        Ok(o) => o,
+        Err(e) => {
+            return Err(format!("[ERR-QUERY] {}: {e:?}", sc.name));
+        }
+    };
+    let actual: Vec<Vec<String>> = out
+        .iter()
+        .filter_map(|o| match o {
+            ExecOutput::ResultSet(r) => Some(r),
+            _ => None,
+        })
+        .flat_map(|rs| {
+            rs.rows.iter().map(|row| {
+                row.iter()
+                    .map(|v| {
+                        if v.is_null() {
+                            "NULL".to_string()
+                        } else {
+                            v.to_display_string()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            })
+        })
+        .collect();
+
+    let numeric: Vec<Vec<bool>> = out
+        .iter()
+        .filter_map(|o| match o {
+            ExecOutput::ResultSet(r) => Some(&r.rows),
+            _ => None,
+        })
+        .flatten()
+        .map(|row| row.iter().map(|v| matches!(v, SqlValue::Decimal(_))).collect())
+        .collect();
+    let expected: Vec<Vec<String>> = sc
+        .expected_rows
+        .iter()
+        .map(|r| r.iter().map(|s| (*s).to_string()).collect())
+        .collect();
+    if actual != expected {
+        return Err(format!(
+            "[LOCAL-MISMATCH] {}\n  expected: {expected:?}\n  actual:   {actual:?}",
+            sc.name
+        ));
+    }
+
+    // Optional differential comparison against real SQL Server if MSSQL_ORACLE_ADDR is configured
+    if let Some((addr, pass)) = oracle {
+        let full_sql = format!(
+            "CREATE DATABASE [{db}];\nGO\nALTER DATABASE [{db}] SET COMPATIBILITY_LEVEL = {target_compat};\nGO\nUSE [{db}];\nGO\nSET NOCOUNT ON;\nGO\n{}\nGO\nPRINT '__ORACLE_BEGIN__';\nGO\n{}\nGO\nPRINT '__ORACLE_END__';\nGO\nUSE master;\nIF DB_ID(N'{db}') IS NOT NULL BEGIN ALTER DATABASE [{db}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [{db}]; END\nGO\n",
+            sc.setup, sc.query
+        );
+        let sql_path = std::env::temp_dir().join(format!(
+            "pockettsql_oracle_{}_{idx}.sql",
+            std::process::id()
+        ));
+        std::fs::write(&sql_path, &full_sql).expect("write oracle temp sql");
+        let res = Command::new("sqlcmd")
+            .args([
+                "-S",
+                addr,
+                "-U",
+                "sa",
+                "-C",
+                // ODBC sqlcmd otherwise starts with QUOTED_IDENTIFIER OFF.
+                "-I",
+                "-b",
+                "-h",
+                "-1",
+                "-W",
+                "-s",
+                "\x1f",
+                "-i",
+                sql_path.to_str().unwrap(),
+            ])
+            .env("SQLCMDPASSWORD", pass)
+            .stdin(Stdio::null())
+            .output()
+            .expect("failed to invoke sqlcmd against MSSQL_ORACLE_ADDR");
+        let _ = std::fs::remove_file(&sql_path);
+        if !res.status.success() {
+            let stdout = String::from_utf8_lossy(&res.stdout);
+            let stderr = String::from_utf8_lossy(&res.stderr);
+            return Err(format!(
+                "[SQLCMD-ERR] {} (exit {:?})\n  stdout: {}\n  stderr: {}",
+                sc.name,
+                res.status.code(),
+                stdout.trim(),
+                stderr.trim()
+            ));
+        }
+        let stdout = String::from_utf8_lossy(&res.stdout);
+        let Some((_, tail)) = stdout.split_once("__ORACLE_BEGIN__") else {
+            return Err(format!("[MISSING-BEGIN] {}", sc.name));
+        };
+        if !tail.contains("__ORACLE_END__") {
+            return Err(format!("[MISSING-END] {}", sc.name));
+        }
+        let mut in_query = false;
+        let mut oracle_rows: Vec<Vec<String>> = stdout
+            .lines()
+            .map(|l| l.trim())
+            .filter(|l| !l.is_empty())
+            .filter_map(|l| {
+                if l == "__ORACLE_BEGIN__" {
+                    in_query = true;
+                    return None;
+                }
+                if l == "__ORACLE_END__" {
+                    in_query = false;
+                    return None;
+                }
+                if !in_query {
+                    return None;
+                }
+                if l.starts_with("Changed database context to ")
+                    || l.starts_with("Nonqualified transactions are being rolled back")
+                    || l.starts_with("Warning: Null value is eliminated")
+                    || l.starts_with("Caution: Changing any part of an object name")
+                {
+                    return None;
+                }
+                Some(l.split('\x1f').map(|c| c.trim().to_string()).collect())
+            })
+            .collect();
+        // ODBC sqlcmd prints numeric .5 where drivers and CONVERT give 0.5.
+        // Restore the zero only for cells that PocketTSQL typed as numeric.
+        for (row, cells) in oracle_rows.iter_mut().enumerate() {
+            for (col, cell) in cells.iter_mut().enumerate() {
+                if numeric.get(row).and_then(|r| r.get(col)) != Some(&true) {
+                    continue;
+                }
+                let (sign, digits) = cell.strip_prefix('-').map_or(("", cell.as_str()), |d| ("-", d));
+                if digits.starts_with('.') {
+                    *cell = format!("{sign}0{digits}");
+                }
+            }
+        }
+        if actual != oracle_rows {
+            return Err(format!(
+                "[ORACLE-MISMATCH] {}\n  pockettsql:  {actual:?}\n  sqlserver: {oracle_rows:?}",
+                sc.name
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn differential_oracle_local_and_optional_sqlserver() {
     let ver_str = std::env::var("MSSQL_ORACLE_VERSION").unwrap_or_else(|_| "2022".to_string());
@@ -220,10 +389,8 @@ fn differential_oracle_local_and_optional_sqlserver() {
     let filter = std::env::var("ORACLE_FILTER").ok();
 
     let scenarios = oracle_scenarios(sql_ver);
-    let mut passed = 0usize;
     let mut skipped = 0usize;
-    let mut failures: Vec<String> = Vec::new();
-
+    let mut selected = Vec::new();
     for (idx, sc) in scenarios.iter().enumerate() {
         if let Some(f) = &filter
             && !sc.name.contains(f.as_str())
@@ -234,160 +401,33 @@ fn differential_oracle_local_and_optional_sqlserver() {
             skipped += 1;
             continue;
         }
-
-        let mut sess = engine.open_session("master", "sa").unwrap();
-        let db = database_name("OracleDb", idx);
-        if let Err(e) = sess.execute_batch(&format!(
-            "CREATE DATABASE {db}; GO ALTER DATABASE {db} SET COMPATIBILITY_LEVEL = {target_compat}; GO USE {db};"
-        )) {
-            failures.push(format!("[ERR-DB] {}: {e:?}", sc.name));
-            println!("FAIL [ERR-DB] {}", sc.name);
-            continue;
-        }
-        if !sc.setup.is_empty()
-            && let Err(e) = sess.execute_batch(sc.setup)
-        {
-            failures.push(format!("[ERR-SETUP] {}: {e:?}", sc.name));
-            println!("FAIL [ERR-SETUP] {}: {e:?}", sc.name);
-            continue;
-        }
-        let out = match sess.execute_batch(sc.query) {
-            Ok(o) => o,
-            Err(e) => {
-                failures.push(format!("[ERR-QUERY] {}: {e:?}", sc.name));
-                println!("FAIL [ERR-QUERY] {}: {e:?}", sc.name);
-                continue;
-            }
-        };
-        let actual: Vec<Vec<String>> = out
-            .iter()
-            .filter_map(|o| match o {
-                ExecOutput::ResultSet(r) => Some(r),
-                _ => None,
-            })
-            .flat_map(|rs| {
-                rs.rows.iter().map(|row| {
-                    row.iter()
-                        .map(|v| {
-                            if v.is_null() {
-                                "NULL".to_string()
-                            } else {
-                                v.to_display_string()
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                })
-            })
-            .collect();
-
-        let expected: Vec<Vec<String>> = sc
-            .expected_rows
-            .iter()
-            .map(|r| r.iter().map(|s| (*s).to_string()).collect())
-            .collect();
-        if actual != expected {
-            failures.push(format!(
-                "[LOCAL-MISMATCH] {}\n  expected: {expected:?}\n  actual:   {actual:?}",
-                sc.name
-            ));
-            println!("FAIL [LOCAL-MISMATCH] {}", sc.name);
-            continue;
-        }
-
-        // Optional differential comparison against real SQL Server if MSSQL_ORACLE_ADDR is configured
-        if let Some((addr, pass)) = &oracle {
-            let full_sql = format!(
-                "CREATE DATABASE [{db}];\nGO\nALTER DATABASE [{db}] SET COMPATIBILITY_LEVEL = {target_compat};\nGO\nUSE [{db}];\nGO\nSET NOCOUNT ON;\nGO\n{}\nGO\nPRINT '__ORACLE_BEGIN__';\nGO\n{}\nGO\nPRINT '__ORACLE_END__';\nGO\nUSE master;\nIF DB_ID(N'{db}') IS NOT NULL BEGIN ALTER DATABASE [{db}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [{db}]; END\nGO\n",
-                sc.setup, sc.query
-            );
-            let sql_path = std::env::temp_dir().join(format!(
-                "pockettsql_oracle_{}_{idx}.sql",
-                std::process::id()
-            ));
-            std::fs::write(&sql_path, &full_sql).expect("write oracle temp sql");
-            let res = Command::new("sqlcmd")
-                .args([
-                    "-S",
-                    addr,
-                    "-U",
-                    "sa",
-                    "-C",
-                    "-b",
-                    "-h",
-                    "-1",
-                    "-W",
-                    "-s",
-                    "\x1f",
-                    "-i",
-                    sql_path.to_str().unwrap(),
-                ])
-                .env("SQLCMDPASSWORD", pass)
-                .stdin(Stdio::null())
-                .output()
-                .expect("failed to invoke sqlcmd against MSSQL_ORACLE_ADDR");
-            let _ = std::fs::remove_file(&sql_path);
-            if !res.status.success() {
-                let stdout = String::from_utf8_lossy(&res.stdout);
-                let stderr = String::from_utf8_lossy(&res.stderr);
-                failures.push(format!(
-                    "[SQLCMD-ERR] {} (exit {:?})\n  stdout: {}\n  stderr: {}",
-                    sc.name,
-                    res.status.code(),
-                    stdout.trim(),
-                    stderr.trim()
-                ));
-                println!("FAIL [SQLCMD-ERR] {}", sc.name);
-                continue;
-            }
-            let stdout = String::from_utf8_lossy(&res.stdout);
-            let Some((_, tail)) = stdout.split_once("__ORACLE_BEGIN__") else {
-                failures.push(format!("[MISSING-BEGIN] {}", sc.name));
-                continue;
-            };
-            if !tail.contains("__ORACLE_END__") {
-                failures.push(format!("[MISSING-END] {}", sc.name));
-                continue;
-            }
-            let mut in_query = false;
-            let oracle_rows: Vec<Vec<String>> = stdout
-                .lines()
-                .map(|l| l.trim())
-                .filter(|l| !l.is_empty())
-                .filter_map(|l| {
-                    if l == "__ORACLE_BEGIN__" {
-                        in_query = true;
-                        return None;
-                    }
-                    if l == "__ORACLE_END__" {
-                        in_query = false;
-                        return None;
-                    }
-                    if !in_query {
-                        return None;
-                    }
-                    if l.starts_with("Changed database context to ")
-                        || l.starts_with("Nonqualified transactions are being rolled back")
-                        || l.starts_with("Warning: Null value is eliminated")
-                        || l.starts_with("Caution: Changing any part of an object name")
-                    {
-                        return None;
-                    }
-                    Some(l.split('\x1f').map(|c| c.trim().to_string()).collect())
-                })
-                .collect();
-            if actual != oracle_rows {
-                failures.push(format!(
-                    "[ORACLE-MISMATCH] {}\n  pockettsql:  {actual:?}\n  sqlserver: {oracle_rows:?}",
-                    sc.name
-                ));
-                println!("FAIL [ORACLE-MISMATCH] {}", sc.name);
-                continue;
-            }
-        }
-
-        passed += 1;
-        println!("PASS {}", sc.name);
+        selected.push((idx, sc));
     }
+    // Each scenario owns its databases. Most live time is spent waiting on
+    // sqlcmd, so a small pool shortens the run without sharing state.
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                loop {
+                    let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some((idx, sc)) = selected.get(at) else { break };
+                    let result = check_scenario(&engine, *idx, sc, target_compat, oracle.as_ref());
+                    match &result {
+                        Ok(()) => println!("PASS {}", sc.name),
+                        Err(detail) => println!("FAIL {detail}"),
+                    }
+                    results.lock().unwrap().push((*idx, result));
+                }
+            });
+        }
+    });
+    let mut results = results.into_inner().unwrap();
+    assert_eq!(results.len(), selected.len(), "a scenario did not report a result");
+    results.sort_by_key(|(idx, _)| *idx);
+    let passed = results.iter().filter(|(_, r)| r.is_ok()).count();
+    let failures: Vec<String> = results.into_iter().filter_map(|(_, r)| r.err()).collect();
 
     assert!(passed + failures.len() > 0, "No scenarios matched this filter and compatibility level");
     println!(
@@ -563,7 +603,7 @@ fn top_level_compile_and_syntax_error_parity() {
             ));
             std::fs::write(&sql_path, &full_sql).unwrap();
             let res = Command::new("sqlcmd")
-                .args(["-S", addr, "-U", "sa", "-C", "-i", sql_path.to_str().unwrap()])
+                .args(["-S", addr, "-U", "sa", "-C", "-I", "-i", sql_path.to_str().unwrap()])
                 .env("SQLCMDPASSWORD", pass)
                 .stdin(Stdio::null())
                 .output()

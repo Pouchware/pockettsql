@@ -2498,3 +2498,78 @@ fn numeric_predicates_share_approximate_precedence() {
         assert!(matches!(&out[0],ExecOutput::ResultSet(rs) if rs.rows.len()==1), "{pred}: {out:?}");
     }
 }
+
+#[test]
+fn variant_unique_keys_preserve_family_equality_across_nulls_and_reopen() {
+    let dir = std::env::temp_dir().join(format!("pql_variant_unique_{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    {
+        let engine = Engine::new(Instance::open_dir(&dir).unwrap());
+        let mut s = engine.open_session("master", "sa").unwrap();
+        s.execute_batch("CREATE TABLE Bag(a int NULL,v sql_variant NULL);
+            CREATE UNIQUE INDEX uq_bag ON Bag(a,v);
+            INSERT Bag VALUES(NULL,2); INSERT Bag VALUES(1,2)").unwrap();
+    }
+    {
+        let engine = Engine::new(Instance::open_dir(&dir).unwrap());
+        let mut s = engine.open_session("master", "sa").unwrap();
+        for a in ["NULL", "1"] {
+            let err = s.execute_batch(&format!("INSERT Bag VALUES({a},CAST(2 AS bigint))")).unwrap_err();
+            assert_eq!((err.number,err.severity,err.state),(2601,14,1));
+        }
+        s.execute_batch("INSERT Bag VALUES(NULL,CAST(2 AS float))").unwrap();
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn legacy_variant_upgrade_preserves_keys_or_rolls_back_the_whole_catalog() {
+    for case in ["clean", "duplicate", "malformed", "null_guard"] {
+        let dir = std::env::temp_dir().join(format!("pql_variant_upgrade_{}_{case}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("master.db");
+        {
+            let engine = Engine::new(Instance::open_dir(&dir).unwrap());
+            let mut s = engine.open_session("master","sa").unwrap();
+            s.execute_batch("CREATE TABLE Early(v sql_variant NOT NULL);
+                CREATE TABLE Later(a int NULL,v sql_variant NULL);
+                CREATE UNIQUE INDEX uq_later ON Later(a,v)").unwrap();
+        }
+        {
+            let db = rusqlite::Connection::open(&path).unwrap();
+            db.execute_batch(r#"DROP TABLE dbo__early;
+                DROP TABLE dbo__later;
+                CREATE TABLE "dbo__early" ("v" TEXT NOT NULL);
+                INSERT INTO dbo__early VALUES('{"t":"INT","v":"7"}');
+                CREATE TABLE "dbo__later" ("a" INTEGER, "v" TEXT);
+                CREATE UNIQUE INDEX uq_later ON dbo__later(a,v);
+                CREATE UNIQUE INDEX "__ix_null_123_uq_later" ON "dbo__later" (("a" IS NULL), IFNULL("a", 0), ("v" IS NULL), IFNULL("v", 0)) WHERE ("a" IS NULL OR "v" IS NULL);
+                INSERT INTO dbo__later VALUES(1,'{"t":"INT","v":"2"}'),(NULL,'{"t":"INT","v":"2"}');"#).unwrap();
+            match case {
+                "duplicate" => db.execute_batch(r#"INSERT INTO dbo__later VALUES(1,'{"t":"BIGINT","v":"2"}')"#).unwrap(),
+                "null_guard" => db.execute_batch(r#"INSERT INTO dbo__later VALUES(NULL,'{"t":"BIGINT","v":"2"}')"#).unwrap(),
+                "malformed" => db.execute_batch("INSERT INTO dbo__later VALUES(2,'broken')").unwrap(),
+                _ => {}
+            }
+        }
+        if case == "clean" {
+            for _ in 0..2 {
+                let engine = Engine::new(Instance::open_dir(&dir).unwrap());
+                let mut s = engine.open_session("master","sa").unwrap();
+                for a in ["NULL", "1"] {
+                    let e = s.execute_batch(&format!("INSERT Later VALUES({a}, CAST(2 AS bigint))")).unwrap_err();
+                    assert_eq!(e.number,2601);
+                }
+            }
+        } else {
+            let err = Instance::open_dir(&dir).err().expect("unsafe upgrade succeeded");
+            assert!(err.message.contains("dbo__later"),"{err:?}");
+            let db = rusqlite::Connection::open(&path).unwrap();
+            let changes:i64 = db.query_row("SELECT count(*) FROM sqlite_master WHERE tbl_name IN ('dbo__early','dbo__later') AND sql LIKE '%TSQL_VARIANT%'",[],|r|r.get(0)).unwrap();
+            assert_eq!(changes,0);
+            let rows:i64 = db.query_row("SELECT count(*) FROM dbo__later",[],|r|r.get(0)).unwrap();
+            assert_eq!(rows,3);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

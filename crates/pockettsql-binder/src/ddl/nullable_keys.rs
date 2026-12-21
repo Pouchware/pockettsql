@@ -47,9 +47,8 @@ pub fn create_null_guard(
         // A separate discriminator keeps NULL distinct from zero or empty text.
         predicate.push(format!("{id} IS NULL"));
         terms.push(format!("({id} IS NULL)"));
-        let collation = col
-            .collation_name
-            .as_deref()
+        let collation = col.sql_type.storage_key_collation()
+            .or(col.collation_name.as_deref())
             .map(|c| format!(" COLLATE {}", sqlite_ident(c)))
             .unwrap_or_default();
         terms.push(format!("IFNULL({id}, 0){collation}"));

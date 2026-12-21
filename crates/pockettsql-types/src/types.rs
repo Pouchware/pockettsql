@@ -404,6 +404,17 @@ impl SqlType {
         }
     }
 
+    /// Comparison semantics for values kept in SQLite TEXT columns.
+    /// Expressions such as IFNULL lose the column's declared collation.
+    pub fn storage_key_collation(&self) -> Option<&'static str> {
+        match self {
+            Self::SqlVariant => Some("TSQL_VARIANT"),
+            Self::DateTimeOffset(_) => Some("DateTimeOffset_UTC"),
+            ty if ty.is_decimal() => Some("TSQL_DECIMAL"),
+            _ => None,
+        }
+    }
+
     pub fn catalog_precision_scale(&self) -> (u8, u8) {
         match self {
             SqlType::Bit => (1, 0),

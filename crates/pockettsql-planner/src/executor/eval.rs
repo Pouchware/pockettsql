@@ -113,24 +113,7 @@ pub fn eval_expr(
     match expr {
         Expr::Null => Ok(SqlValue::Null),
         Expr::Bool(b) => Ok(SqlValue::Bit(*b)),
-        Expr::Int(s) => {
-            if let Ok(i) = s.parse::<i32>() {
-                Ok(SqlValue::Int(i))
-            } else if let Ok(b) = s.parse::<i64>() {
-                Ok(SqlValue::BigInt(b))
-            } else if let Ok(f) = s.parse::<f64>() {
-                Ok(SqlValue::Float(f))
-            } else {
-                Err(SqlError::internal(format!("invalid int literal: {s}")))
-            }
-        }
-        Expr::Float(s) => {
-            if let Ok(d) = s.parse::<f64>() {
-                Ok(SqlValue::Float(d))
-            } else {
-                Err(SqlError::internal(format!("invalid float literal: {s}")))
-            }
-        }
+        Expr::Int(s) | Expr::Float(s) => SqlValue::numeric_literal(s).map(|(_, value)| value),
         Expr::String { value, .. } => Ok(SqlValue::String(value.clone())),
         Expr::Binary(b) => Ok(SqlValue::Binary(b.clone())),
         Expr::Var(name) => Ok(vars.get_var(name).map(|(_, v)| v).unwrap_or(SqlValue::Null)),
@@ -142,30 +125,12 @@ pub fn eval_expr(
             }
             match op {
                 UnaryOp::Plus => Ok(v),
-                UnaryOp::Minus => match v {
-                    SqlValue::TinyInt(x) => Ok(SqlValue::Int(-(x as i32))),
-                    SqlValue::SmallInt(x) => Ok(SqlValue::SmallInt(-x)),
-                    SqlValue::Int(x) => Ok(SqlValue::Int(-x)),
-                    SqlValue::BigInt(x) => Ok(SqlValue::BigInt(-x)),
-                    SqlValue::Real(x) => Ok(SqlValue::Real(-x)),
-                    SqlValue::Float(x) => Ok(SqlValue::Float(-x)),
-                    SqlValue::Decimal(d) => Ok(SqlValue::Decimal(SqlDecimal {
-                        unscaled: -d.unscaled,
-                        scale: d.scale,
-                    })),
-                    _ => Err(SqlError::internal("invalid unary minus operand")),
-                },
+                UnaryOp::Minus | UnaryOp::BitNot =>
+                    Err(SqlError::internal("Unary arithmetic requires bound execution")),
                 UnaryOp::Not => match v {
                     SqlValue::Bit(b) => Ok(SqlValue::Bit(!b)),
                     other => Ok(SqlValue::Bit(sql_as_i128(&other).is_none_or(|x| x == 0))),
                 },
-                UnaryOp::BitNot => {
-                    if let Some(i) = sql_as_i128(&v) {
-                        Ok(SqlValue::BigInt(!(i as i64)))
-                    } else {
-                        Ok(SqlValue::Null)
-                    }
-                }
             }
         }
         Expr::BinaryOp { op, left, right } => match op {
@@ -258,15 +223,8 @@ pub fn eval_expr(
                 if lv.is_null() || rv.is_null() {
                     return Ok(SqlValue::Null);
                 }
-                if *op == BinaryOp::Add
-                    && (matches!(lv, SqlValue::String(_)) || matches!(rv, SqlValue::String(_)))
-                    && let (SqlValue::String(a), SqlValue::String(b)) = (&lv, &rv)
-                {
-                    return Ok(SqlValue::String(format!("{a}{b}")));
-                }
-                let suppress_div0 =
-                    vars.arithignore() || (!vars.arithabort() && !vars.ansi_warnings());
-                eval_numeric_binop(*op, &lv, &rv, suppress_div0)
+                let suppress = !vars.arithabort() && !vars.ansi_warnings();
+                eval_numeric_binop(*op, &lv, &rv, vars.arithignore() || suppress, suppress)
             }
         },
         Expr::IsNull { expr, negated } => {
@@ -408,87 +366,44 @@ pub(super) fn eval_numeric_binop(
     lv: &SqlValue,
     rv: &SqlValue,
     suppress_div0: bool,
+    suppress_overflow: bool,
 ) -> Result<SqlValue, SqlError> {
-    if matches!(op, BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor) {
-        let li = sql_as_i128(lv).ok_or_else(|| SqlError::internal("bitwise operand not int"))? as i64;
-        let ri = sql_as_i128(rv).ok_or_else(|| SqlError::internal("bitwise operand not int"))? as i64;
-        return Ok(SqlValue::BigInt(match op {
-            BinaryOp::BitAnd => li & ri,
-            BinaryOp::BitOr => li | ri,
-            BinaryOp::BitXor => li ^ ri,
-            _ => unreachable!(),
-        }));
+    let integer = |v: &SqlValue| match v {
+        SqlValue::Int(i) => Ok(i128::from(*i)),
+        SqlValue::BigInt(i) => Ok(i128::from(*i)),
+        _ => Err(SqlError::internal("Numeric conversion requires bound execution")),
+    };
+    let (a, b) = (integer(lv)?, integer(rv)?);
+    if matches!(op, BinaryOp::Div | BinaryOp::Mod) && b == 0 {
+        return if suppress_div0 { Ok(SqlValue::Null) }
+            else { Err(SqlError::new(8134, 16, 1, "Divide by zero error encountered.")) };
     }
-
-    if let (Some(li), Some(ri)) = (sql_as_i128(lv), sql_as_i128(rv)) {
-        if matches!(op, BinaryOp::Div | BinaryOp::Mod) && ri == 0 {
-            if suppress_div0 {
-                return Ok(SqlValue::Null);
-            }
-            return Err(SqlError::new(
-                8134,
-                16,
-                1,
-                "Divide by zero error encountered.",
-            ));
-        }
-        let res = match op {
-            BinaryOp::Add => li.wrapping_add(ri),
-            BinaryOp::Sub => li.wrapping_sub(ri),
-            BinaryOp::Mul => li.wrapping_mul(ri),
-            BinaryOp::Div => li / ri,
-            BinaryOp::Mod => li % ri,
-            _ => unreachable!(),
-        };
-        return if matches!(lv, SqlValue::BigInt(_))
-            || matches!(rv, SqlValue::BigInt(_))
-            || res < i32::MIN as i128
-            || res > i32::MAX as i128
-        {
-            Ok(SqlValue::BigInt(res as i64))
-        } else {
-            Ok(SqlValue::Int(res as i32))
-        };
+    // Two signed 64-bit operands fit all these intermediates in i128.
+    let result = match op {
+        BinaryOp::Add => a + b,
+        BinaryOp::Sub => a - b,
+        BinaryOp::Mul => a * b,
+        BinaryOp::Div => a / b,
+        BinaryOp::Mod => a % b,
+        BinaryOp::BitAnd => a & b,
+        BinaryOp::BitOr => a | b,
+        BinaryOp::BitXor => a ^ b,
+        _ => unreachable!(),
+    };
+    let wide = matches!(lv, SqlValue::BigInt(_)) || matches!(rv, SqlValue::BigInt(_));
+    let value = if wide {
+        i64::try_from(result).ok().map(SqlValue::BigInt)
+    } else {
+        i32::try_from(result).ok().map(SqlValue::Int)
+    };
+    match value {
+        Some(v) => Ok(v),
+        None if suppress_overflow => Ok(SqlValue::Null),
+        None => Err(SqlError::arithmetic_overflow(format!(
+            "Arithmetic overflow error converting expression to data type {}.",
+            if wide { "bigint" } else { "int" }
+        ))),
     }
-
-    if let (Some(lf), Some(rf)) = (sql_as_f64(lv), sql_as_f64(rv)) {
-        if matches!(op, BinaryOp::Div | BinaryOp::Mod) && rf == 0.0 {
-            if suppress_div0 {
-                return Ok(SqlValue::Null);
-            }
-            return Err(SqlError::new(
-                8134,
-                16,
-                1,
-                "Divide by zero error encountered.",
-            ));
-        }
-        let res = match op {
-            BinaryOp::Add => lf + rf,
-            BinaryOp::Sub => lf - rf,
-            BinaryOp::Mul => lf * rf,
-            BinaryOp::Div => lf / rf,
-            BinaryOp::Mod => lf % rf,
-            _ => unreachable!(),
-        };
-        if let SqlValue::Decimal(d) = lv {
-            let unscaled = (res * 10f64.powi(d.scale as i32)).round() as i128;
-            return Ok(SqlValue::Decimal(SqlDecimal {
-                unscaled,
-                scale: d.scale,
-            }));
-        }
-        if let SqlValue::Decimal(d) = rv {
-            let unscaled = (res * 10f64.powi(d.scale as i32)).round() as i128;
-            return Ok(SqlValue::Decimal(SqlDecimal {
-                unscaled,
-                scale: d.scale,
-            }));
-        }
-        return Ok(SqlValue::Float(res));
-    }
-
-    Err(SqlError::internal("incompatible numeric operands"))
 }
 
 pub(super) fn unwrap_variant_ref(mut v: &SqlValue) -> &SqlValue {

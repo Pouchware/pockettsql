@@ -601,22 +601,8 @@ pub fn eval_const_to_key(expr: &Expr, vars: &dyn SessionVarsView, collation: Col
     match expr {
         Expr::Null => Some(SqlKey::Null),
         Expr::Bool(b) => Some(SqlKey::from_sql_value(&SqlValue::Bit(*b), collation)),
-        Expr::Int(s) => {
-            if let Ok(i) = s.parse::<i64>() {
-                Some(SqlKey::Int(i as i128))
-            } else if let Ok(f) = s.parse::<f64>() {
-                Some(SqlKey::from_sql_value(&SqlValue::Float(f), collation))
-            } else {
-                None
-            }
-        }
-        Expr::Float(s) => {
-            if let Ok(f) = s.parse::<f64>() {
-                Some(SqlKey::from_sql_value(&SqlValue::Float(f), collation))
-            } else {
-                None
-            }
-        }
+        Expr::Int(s) | Expr::Float(s) => SqlValue::numeric_literal(s).ok()
+            .map(|(_, value)| SqlKey::from_sql_value(&value, collation)),
         Expr::String { value, .. } => {
             Some(SqlKey::from_sql_value(&SqlValue::String(value.clone()), collation))
         }

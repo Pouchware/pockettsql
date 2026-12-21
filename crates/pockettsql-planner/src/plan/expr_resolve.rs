@@ -481,6 +481,15 @@ pub(super) fn resolve_and_canonicalize_expr(
             (l.is_string() && r.is_string()) || matches!(a, Expr::Null) || matches!(b, Expr::Null)
     };
     let supported = match &resolved {
+        Expr::Int(n) | Expr::Float(n) => pockettsql_types::SqlValue::numeric_literal(n).is_ok(),
+        Expr::Unary { op: UnaryOp::Minus | UnaryOp::BitNot, .. } => false,
+        Expr::BinaryOp { op: BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div |
+            BinaryOp::Mod | BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor, left, right } => {
+            // Decimal precision and rescaling, mixed conversions and small
+            // integer promotion require the binder's typed operators.
+            let native = |e| matches!(infer_expr_type(e, rels).0, SqlType::Int | SqlType::BigInt);
+            native(left) && native(right)
+        }
         Expr::BinaryOp { op: BinaryOp::Eq | BinaryOp::Neq | BinaryOp::Lt | BinaryOp::Le |
             BinaryOp::Gt | BinaryOp::Ge, left, right }
         | Expr::IsDistinctFrom { left, right, .. } => compatible(left, right),
@@ -800,14 +809,8 @@ pub(super) fn infer_expr_type(expr: &Expr, rels: &[RelScanSpec]) -> (SqlType, bo
     match expr {
         Expr::Null => (SqlType::Int, true),
         Expr::Bool(_) => (SqlType::Bit, false),
-        Expr::Int(s) => {
-            if s.parse::<i32>().is_ok() {
-                (SqlType::Int, false)
-            } else {
-                (SqlType::BigInt, false)
-            }
-        }
-        Expr::Float(_) => (SqlType::Float, false),
+        Expr::Int(s) | Expr::Float(s) => pockettsql_types::SqlValue::numeric_literal(s)
+            .map(|(ty, _)| (ty, false)).unwrap_or((SqlType::Null, true)),
         Expr::String { is_unicode, .. } => (
             if *is_unicode {
                 SqlType::NVarChar(None)

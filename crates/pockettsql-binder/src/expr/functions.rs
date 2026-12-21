@@ -1092,16 +1092,17 @@ fn lower_call_body(
         },
         "SUM" | "AVG" | "MIN" | "MAX" => {
             let input = arg_types.first().cloned().unwrap_or(SqlType::Int);
-            let (func, ty) = match (fn_upper.as_str(), &input) {
-                ("SUM", SqlType::TinyInt | SqlType::SmallInt) => ("SUM", SqlType::Int),
-                ("AVG", SqlType::BigInt) => ("tsql_avg_bigint", SqlType::BigInt),
-                ("AVG", ty) if ty.is_integer() => ("tsql_avg_int", SqlType::Int),
-                ("SUM", SqlType::Decimal { scale, .. } | SqlType::Numeric { scale, .. }) => ("tsql_sum_decimal", input.with_decimal_shape(38, *scale)),
-                ("AVG", SqlType::Decimal { scale, .. } | SqlType::Numeric { scale, .. }) => ("tsql_avg_decimal", input.with_decimal_shape(38, (*scale).max(6))),
-                ("AVG", SqlType::Money | SqlType::SmallMoney) => ("tsql_avg_decimal", SqlType::Money),
-                ("SUM", SqlType::Money | SqlType::SmallMoney) => ("tsql_sum_decimal", SqlType::Money),
-                ("AVG" | "SUM", SqlType::Real | SqlType::Float) => (fn_upper.as_str(), SqlType::Float),
-                _ => (fn_upper.as_str(), input),
+            let ty = match fn_upper.as_str() {
+                "SUM" | "AVG" => input.sum_or_average_type(fn_upper == "AVG"),
+                _ => input.clone(),
+            };
+            let func = match (fn_upper.as_str(), &input) {
+                ("AVG", SqlType::BigInt) => "tsql_avg_bigint",
+                ("AVG", ty) if ty.is_integer() => "tsql_avg_int",
+                ("AVG", SqlType::Money | SqlType::SmallMoney) => "tsql_avg_money",
+                ("AVG", ty) if ty.is_decimal() => "tsql_avg_decimal",
+                ("SUM", ty) if ty.is_decimal() => "tsql_sum_decimal",
+                _ => fn_upper.as_str(),
             };
             BoundExpr {
                 sql: format!("{func}({distinct_prefix}{})", arg_sqls.join(", ")),

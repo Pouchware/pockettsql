@@ -3619,3 +3619,14 @@ domain. ExactTypeComposition compares 25 result rows for each of four family
 pairs against both SQL Server 2022 and 2025, including crossed shapes,
 equal shapes and exact result bits. Further probes should cover multi-branch
 expressions, scale reduction at precision 38, windows and persisted views.
+
+### Exact aggregate domains
+
+SUM and AVG now share result type inference across binding and planning.
+Money AVG truncates toward zero at scale four. A six-place decimal average
+followed by a money conversion incorrectly rounded positive and negative
+remainders. Native partial aggregation must delegate fixed-point and DISTINCT
+SUM/AVG to the typed path until it supports exact state and deduplication.
+ExactWindowViews passed on SQL Server 2022 and 2025 for four input families
+across grouped, window and view queries. Pending checks include accumulator
+overflow, parallel grouping and moving frames with cancellation.

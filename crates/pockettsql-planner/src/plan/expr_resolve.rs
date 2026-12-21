@@ -483,6 +483,16 @@ pub(super) fn resolve_and_canonicalize_expr(
             (l.is_string() && r.is_string()) || matches!(a, Expr::Null) || matches!(b, Expr::Null)
     };
     let supported = match &resolved {
+        Expr::FunctionCall { name, args, distinct, .. }
+            if name.table_name().eq_ignore_ascii_case("SUM") || name.table_name().eq_ignore_ascii_case("AVG") =>
+        {
+            // The native partial accumulator uses f64 for non-integers and
+            // has no DISTINCT state for SUM/AVG. Delegate to typed aggregates.
+            !distinct && matches!(args.as_slice(), [FunctionArg::Expr(e)] if {
+                let input = infer_expr_type(e, rels).0;
+                input.is_integer() || matches!(input, SqlType::Real | SqlType::Float)
+            })
+        }
         Expr::Int(n) | Expr::Float(n) => pockettsql_types::SqlValue::numeric_literal(n).is_ok(),
         Expr::Unary { op: UnaryOp::Minus | UnaryOp::BitNot, .. } => false,
         Expr::BinaryOp { op: BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div |
@@ -867,33 +877,16 @@ pub(super) fn infer_expr_type(expr: &Expr, rels: &[RelScanSpec]) -> (SqlType, bo
             match up.as_str() {
                 "COUNT" => (SqlType::Int, false),
                 "COUNT_BIG" => (SqlType::BigInt, false),
-                "SUM" | "MIN" | "MAX" => {
-                    if let Some(FunctionArg::Expr(e)) = args.first() {
-                        let (t, _) = infer_expr_type(e, rels);
-                        (t, true)
-                    } else {
-                        (SqlType::Int, true)
-                    }
-                }
-                "AVG" => {
-                    if let Some(FunctionArg::Expr(e)) = args.first() {
-                        let (t, _) = infer_expr_type(e, rels);
-                        if t.is_integer() {
-                            (t, true)
-                        } else if t.is_decimal() {
-                            (
-                                SqlType::Decimal {
-                                    precision: 38,
-                                    scale: 6,
-                                },
-                                true,
-                            )
-                        } else {
-                            (SqlType::Float, true)
-                        }
-                    } else {
-                        (SqlType::Int, true)
-                    }
+                "SUM" | "AVG" | "MIN" | "MAX" => {
+                    let input = match args.first() {
+                        Some(FunctionArg::Expr(e)) => infer_expr_type(e, rels).0,
+                        _ => SqlType::Int,
+                    };
+                    let ty = match up.as_str() {
+                        "SUM" | "AVG" => input.sum_or_average_type(up == "AVG"),
+                        _ => input,
+                    };
+                    (ty, true)
                 }
                 "CHARINDEX" => match args.get(1) {
                     Some(FunctionArg::Expr(e)) => (infer_expr_type(e, rels).0.length_result(), true),

@@ -728,6 +728,7 @@ pub(super) fn register_batch3_udfs(conn: &Connection) -> rusqlite::Result<()> {
     use super::exact_agg::ExactAggregate;
     for (name, aggregate) in [
         ("tsql_sum_decimal", ExactAggregate::DecimalSum),
+        ("tsql_avg_money", ExactAggregate::MoneyAverage),
         ("tsql_avg_decimal", ExactAggregate::DecimalAverage),
         ("tsql_avg_int", ExactAggregate::IntAverage),
         ("tsql_avg_bigint", ExactAggregate::BigIntAverage),

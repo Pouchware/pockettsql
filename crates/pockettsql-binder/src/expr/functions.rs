@@ -257,6 +257,7 @@ fn lower_call_body(
     // Special OBJECT_ID(N'dbo.Users' [, N'U'])
     if fn_upper == "OBJECT_ID" && (args.len() == 1 || args.len() == 2)
         && let FunctionArg::Expr(e) = &args[0] {
+            ctx.mark_storage_statement();
             let name = lower_expr(e, ctx, scope)?.sql;
             let filter = if let Some(FunctionArg::Expr(te)) = args.get(1) {
                 lower_expr(te, ctx, scope)?.sql

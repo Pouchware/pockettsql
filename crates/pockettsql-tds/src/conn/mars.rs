@@ -7,9 +7,58 @@ struct Request {
     body: Vec<u8>,
 }
 
+struct BatchResult {
+    prefix: Vec<u8>,
+    out: TdsWorkOutcome,
+}
+
+fn execute_request(
+    sess: &mut Session,
+    mut req: Request,
+    client_ce: bool,
+    max_body: usize,
+) -> BatchResult {
+    let mut prefix = Vec::new();
+    // Process RESET before determining which transaction belongs to this
+    // batch. IGNORE must still discard the request without executing it.
+    if matches!(req.kind, PacketType::SqlBatch | PacketType::Rpc)
+        && req.status & 2 == 0
+        && req.status & 0x18 != 0
+    {
+        if let Err(error) = reset_for_request(sess, req.status, &mut prefix) {
+            encode_error(&mut prefix, &error);
+            encode_done(
+                &mut prefix,
+                if req.kind == PacketType::Rpc {
+                    0xfe
+                } else {
+                    0xfd
+                },
+                2,
+                0,
+                0,
+            );
+            return BatchResult {
+                prefix,
+                out: TdsWorkOutcome::Raw(Vec::new()),
+            };
+        }
+        req.status &= !0x18;
+    }
+    let initial = sess.transaction_descriptor();
+    let mut out =
+        execute_tds_request_outcome(sess, req.kind, req.status, req.body, client_ce, max_body);
+    if let TdsWorkOutcome::Outputs { outputs, .. } = &mut out
+        && let Err(error) = sess.finish_mars_batch(initial, outputs.len())
+    {
+        outputs.push(ExecOutput::Error(error));
+    }
+    BatchResult { prefix, out }
+}
+
 struct Worker {
     sid: u16,
-    task: tokio::task::JoinHandle<(Box<Session>, TdsWorkOutcome)>,
+    task: tokio::task::JoinHandle<(Box<Session>, BatchResult)>,
     interrupt: Option<Box<dyn FnOnce() + Send>>,
     abandoned: bool,
     deadline: Option<tokio::time::Instant>,
@@ -92,9 +141,7 @@ pub(super) async fn handle_mars_connection(
                         ih.interrupt();
                     })),
                     task: tokio::task::spawn_blocking(move || {
-                        let out = execute_tds_request_outcome(
-                            &mut sess, req.kind, req.status, req.body, client_ce, max_body,
-                        );
+                        let out = execute_request(&mut sess, req, client_ce, max_body);
                         (sess, out)
                     }),
                 });
@@ -116,18 +163,24 @@ pub(super) async fn handle_mars_connection(
                 }
                 res = &mut job.task => res,
             };
-            let (mut sess, out) = res.map_err(std::io::Error::other)?;
+            let (
+                mut sess,
+                BatchResult {
+                    prefix: mut bytes,
+                    out,
+                },
+            ) = res.map_err(std::io::Error::other)?;
             let cancelled = job.interrupt.take().is_none();
             let sid = job.sid;
             if !job.abandoned
                 && let Some(st) = sids.get_mut(&sid)
             {
-                let mut bytes = Vec::new();
                 if cancelled {
-                    bytes = encode_attention(&mut sess, out);
+                    bytes.extend(encode_attention(&mut sess, out));
                 } else {
                     match out {
-                        TdsWorkOutcome::Raw(raw) => bytes = raw,
+                        TdsWorkOutcome::Raw(raw) if bytes.is_empty() => bytes = raw,
+                        TdsWorkOutcome::Raw(raw) => bytes.extend(raw),
                         TdsWorkOutcome::Outputs { outputs, is_rpc } => encode_traced(
                             &mut bytes,
                             &outputs,

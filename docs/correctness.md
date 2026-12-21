@@ -3126,3 +3126,20 @@ retaining only surviving object IDs. Persistent counters retain their separate
 catalog and replay handling. The MARS matrix now includes increasing and
 decreasing identities and verifies strict advancement of 8-byte rowversion
 tokens (absolute tempdb counters vary independently across servers).
+
+### Transaction lifetime at MARS batch boundaries
+
+SQL batches and RPCs leaving a new transaction active under MARS must
+roll it back and report 3997. Capture the starting descriptor after any
+connection reset and compare descriptors at completion. A transaction
+inherited from a client TM request must survive ordinary statement boundaries.
+OBJECT_ID performs catalog access, so it participates in the binder's
+statement-wide XACT_STATE decision even if the status expression comes first.
+
+SessionLifetime.cs exercises explicit batch/RPC and implicit transactions,
+both MARS settings and physical disconnect versus pool reuse. Compare results
+and diagnostics, state before closing, physical connection reuse, local table
+visibility after reopening, committed rows and subsequent allocations.
+All ten scenarios matched 2022 and 2025 in memory and on disk. Graceful close
+does not establish abrupt disconnect behavior. Pending: cancellation during
+batch-owned transactions, queued sibling requests and partial SMP frames.

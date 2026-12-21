@@ -36,6 +36,28 @@ impl Session {
         }
     }
 
+    /// MARS scopes SQL-created transactions to the enclosing wire batch.
+    /// A transaction inherited from a TM request belongs to the client.
+    pub fn finish_mars_batch(
+        &mut self,
+        initial: [u8; 8],
+        position: usize,
+    ) -> Result<(), super::SqlError> {
+        if self.trancount == 0 || self.transaction_descriptor() == initial {
+            return Ok(());
+        }
+        if let Some(trace) = &mut self.transaction_trace {
+            trace.position = position;
+        }
+        self.rollback_tx(None)?;
+        Err(super::SqlError::new(
+            3997,
+            16,
+            1,
+            "A transaction that was started in a MARS batch is still active at the end of the batch. The transaction is rolled back.",
+        ))
+    }
+
     pub fn can_execute_without_transaction(&self) -> bool {
         self.trancount == 0 && !self.implicit_transactions
     }

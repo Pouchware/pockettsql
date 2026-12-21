@@ -92,3 +92,68 @@ fn bulk_checks_assignments_and_generated_ids_on_regular_and_temp_tables() {
         );
     }
 }
+
+#[test]
+fn bulk_metadata_is_scoped_to_the_negotiated_object_and_shape() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut client = engine.open_session("master", "sa").unwrap();
+    let mut ddl = engine.open_session("master", "sa").unwrap();
+    ddl.execute_batch("CREATE TABLE Incoming(v INT)").unwrap();
+    for change in [
+        "ALTER TABLE Incoming ALTER COLUMN v BIGINT",
+        "DROP TABLE Incoming; CREATE TABLE Incoming(v BIGINT)",
+    ] {
+        client.execute_batch("INSERT BULK Incoming(v INT)").unwrap();
+        ddl.execute_batch(change).unwrap();
+        assert!(
+            client
+                .execute_bulk_rows(&["v".into()], vec![vec![SqlValue::Int(7)]])
+                .is_err(),
+            "{change}"
+        );
+        assert!(rows(ddl.execute_batch("SELECT v FROM Incoming").unwrap()).is_empty());
+    }
+    client.execute_batch("INSERT BULK Incoming(v INT)").unwrap();
+    ddl.execute_batch("CREATE TABLE Unrelated(v INT)").unwrap();
+    client
+        .execute_bulk_rows(&["v".into()], vec![vec![SqlValue::Int(9)]])
+        .unwrap();
+    assert_eq!(
+        rows(ddl.execute_batch("SELECT v FROM Incoming").unwrap()),
+        vec![vec![SqlValue::BigInt(9)]]
+    );
+}
+
+#[test]
+fn ignoring_identity_can_leave_only_default_values() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut client = engine.open_session("master", "sa").unwrap();
+    for (table, spec) in [
+        ("NativeKeys", "IDENTITY(1,1) PRIMARY KEY"),
+        ("CustomKeys", "IDENTITY(1,3)"),
+    ] {
+        client
+            .execute_batch(&format!(
+                "CREATE TABLE {table}(id INT {spec}, v INT DEFAULT 17); INSERT BULK {table}(id INT)"
+            ))
+            .unwrap();
+        client
+            .execute_bulk_rows(
+                &["id".into()],
+                vec![vec![SqlValue::Int(100)], vec![SqlValue::Int(200)]],
+            )
+            .unwrap();
+        let second = if table == "NativeKeys" { 2 } else { 4 };
+        assert_eq!(
+            rows(
+                client
+                    .execute_batch(&format!("SELECT id,v FROM {table} ORDER BY id"))
+                    .unwrap()
+            ),
+            vec![
+                vec![SqlValue::Int(1), SqlValue::Int(17)],
+                vec![SqlValue::Int(second), SqlValue::Int(17)]
+            ]
+        );
+    }
+}

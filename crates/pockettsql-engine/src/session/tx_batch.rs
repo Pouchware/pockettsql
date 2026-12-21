@@ -237,26 +237,8 @@ impl Session {
                 ),
             ));
         }
-        let tm = if pending.is_temp {
-            self.temp_tables
-                .get(&pending.table_name.to_ascii_lowercase())
-                .cloned()
-                .ok_or_else(|| SqlError::invalid_object(&pending.table_name))?
-        } else {
-            let t = find_table(&self.conn, &pending.table_schema, &pending.table_name)?
-                .ok_or_else(|| SqlError::invalid_object(&pending.table_name))?;
-            if !self.is_current_principal_sysadmin() {
-                let db = self.current_db();
-                let usr = self.current_user_name().to_string();
-                let chain = self.ownership_chain_schema.as_deref();
-                crate::security::check_object_permission_with_chain(
-                    &self.conn, &db, &usr, t.object_id, "INSERT", chain,
-                )?;
-            }
-            t
-        };
-
-        if pending.database != self.current_db_cached || pending.object_id != tm.object_id {
+        let tm = &pending.target;
+        if pending.database != self.current_db_cached {
             return Err(SqlError::invalid_object(&pending.table_name));
         }
         let mut target_cols: Vec<String> = if !pending.columns.is_empty() {
@@ -284,8 +266,7 @@ impl Session {
                 ignored_identity = Some(index);
             }
             let ty = pending.source_types.get(index).unwrap_or(&column.sql_type);
-            let (ty, _) = resolve_sql_type_alias(&self.conn, ty)?;
-            source.push(ColumnMeta::new(name, ty, true, false));
+            source.push(ColumnMeta::new(name, ty.clone(), true, false));
         }
         if let Some(i) = ignored_identity {
             target_cols.remove(i);
@@ -299,13 +280,9 @@ impl Session {
         } else {
             vec![pending.table_schema, pending.table_name]
         }};
-        let target = pockettsql_binder::binder::bind_row_insert(
-            &obj, &target_cols, &source, &self.conn, self,
-        )?;
-
         let need_replay_sql = !pending.is_temp
             && !self.in_execute_batch
-            && (!self.archiving_suppressed
+            && ((!self.archiving_suppressed && self.instance.has_wal_archiver())
                 || (!self.replication_suppressed && self.instance.replication_hook().is_some()));
         let mut replay_chunks: Vec<String> = Vec::new();
         if need_replay_sql && !rows.is_empty() {
@@ -319,7 +296,12 @@ impl Session {
                 tm.table_name.replace(']', "]]"),
                 bracket_cols.join(", ")
             );
-            for chunk in rows.chunks(200) {
+            if target_cols.is_empty() {
+                let default = format!("INSERT INTO [{}].[{}] DEFAULT VALUES;",
+                    tm.schema_name.replace(']', "]]"), tm.table_name.replace(']', "]]"));
+                replay_chunks.resize(rows.len(), default);
+            }
+            for chunk in rows.chunks(200).filter(|_| !target_cols.is_empty()) {
                 let row_tuples: Vec<String> = chunk
                     .iter()
                     .map(|row| {
@@ -336,6 +318,25 @@ impl Session {
 
         let mut generated = None;
         self.with_write_scope(true, &mut Vec::new(), |session, _| {
+            // Read the live catalog inside the statement transaction. The
+            // caller may have spent minutes sending rows after INSERT BULK.
+            let current = if pending.is_temp {
+                session.temp_tables.get(&obj.table_name().to_ascii_lowercase()).cloned()
+            } else {
+                find_table(&session.conn, &tm.schema_name, &tm.table_name)?
+            };
+            if current.as_ref() != Some(tm) {
+                return Err(SqlError::internal(format!("Bulk target '{}' changed after INSERT BULK.", obj.display())));
+            }
+            if !pending.is_temp && !session.is_current_principal_sysadmin() {
+                crate::security::check_object_permission_with_chain(
+                    &session.conn, &pending.database, session.current_user_name(), tm.object_id,
+                    "INSERT", session.ownership_chain_schema.as_deref(),
+                )?;
+            }
+            let target = pockettsql_binder::binder::bind_bulk_rows(
+                &obj, &target_cols, &source, tm, &session.conn, session,
+            )?;
             generated = session.insert_bound_rows(&target, &rows)?;
             Ok(())
         })?;

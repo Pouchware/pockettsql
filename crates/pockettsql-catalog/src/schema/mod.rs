@@ -67,7 +67,7 @@ pub struct FullTextIndexMeta {
     pub fts_table_name: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TableMeta {
     pub object_id: i64,
     pub schema_id: i64,
@@ -88,7 +88,7 @@ pub struct IndexMeta {
     pub columns: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ColumnCatalogMeta {
     pub column_id: i32,
     pub name: String,

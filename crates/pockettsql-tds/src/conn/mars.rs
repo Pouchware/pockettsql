@@ -326,9 +326,28 @@ pub(super) async fn handle_mars_connection(
                     if let Some(job) = active.as_mut().filter(|j| j.sid == sid && !j.abandoned) {
                         job.cancel();
                     } else {
-                        queue.retain(|r| r.sid != sid);
+                        // A request cancelled before dispatch never enters
+                        // the engine. Distinguish it from a reader discarding
+                        // an already produced response or a late attention.
+                        let pending = queue
+                            .iter()
+                            .position(|r| r.sid == sid)
+                            .and_then(|index| queue.remove(index));
                         st.pending_out.clear();
                         let mut done = Vec::new();
+                        if pending.is_some_and(|r| {
+                            matches!(r.kind, PacketType::SqlBatch | PacketType::Rpc)
+                        }) {
+                            encode_error(
+                                &mut done,
+                                &SqlError::new(
+                                    3980,
+                                    16,
+                                    1,
+                                    "The request failed to run because the batch is aborted, this can be caused by abort signal sent from client, or another request is running in the same session, which makes the session busy.",
+                                ),
+                            );
+                        }
                         encode_done(&mut done, 0xfd, 0x20, 0, 0);
                         st.pending_out.extend(frame_tds_packets(
                             PacketType::TabularResult,

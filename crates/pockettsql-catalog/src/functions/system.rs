@@ -846,8 +846,8 @@ pub(super) fn register_system_udfs(
     reg_det(conn, "tsql_checked_int", 1, move |ctx| {
         match ctx.get_raw(0) {
             ValueRef::Integer(i) if i32::try_from(i).is_err() => {
-                let g = options.read();
-                if g.arithmetic_returns_null() {
+                let mut g = options.write();
+                if g.suppress_arithmetic(8115) {
                     return Ok(Value::Null);
                 }
                 Err(tsql_udf_err(8115, 16, 2, "Arithmetic overflow error converting expression to data type int."))
@@ -862,8 +862,8 @@ pub(super) fn register_system_udfs(
     reg_det(conn, "tsql_abs_bigint", 1, move |ctx| {
         let Some(value) = ctx.get::<Option<i64>>(0)? else { return Ok(Value::Null) };
         if let Some(n) = value.checked_abs() { return Ok(Value::Integer(n)); }
-        let g = options.read();
-        if g.arithmetic_returns_null() { return Ok(Value::Null); }
+        let mut g = options.write();
+        if g.suppress_arithmetic(8115) { return Ok(Value::Null); }
         Err(tsql_udf_err(8115, 16, 2, "Arithmetic overflow error converting expression to data type bigint."))
     })?;
 
@@ -872,8 +872,8 @@ pub(super) fn register_system_udfs(
     let options = Arc::clone(&runtime);
     reg_det(conn, "tsql_checked_bigint", 1, move |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Real(_)) {
-            let g = options.read();
-            if g.arithmetic_returns_null() {
+            let mut g = options.write();
+            if g.suppress_arithmetic(8115) {
                 return Ok(Value::Null);
             }
             return Err(tsql_udf_err(8115, 16, 2, "Arithmetic overflow error converting expression to data type bigint."));
@@ -894,7 +894,7 @@ pub(super) fn register_system_udfs(
             };
             match pockettsql_types::integer_div_rem(a, b, wide, remainder) {
                 Ok(value) => Ok(Value::Integer(value)),
-                Err(_) if options.read().arithmetic_returns_null() => Ok(Value::Null),
+                Err(e) if options.write().suppress_arithmetic(e.number) => Ok(Value::Null),
                 Err(e) => Err(tsql_udf_err(e.number, e.severity, e.state, &e.message)),
             }
         })?;

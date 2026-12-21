@@ -1,0 +1,170 @@
+//! Classify a runtime failure before deciding how its caller handles it.
+//! Compilation failures and connection attention have separate boundaries.
+use super::*;
+use pockettsql_types::error::ErrorOrigin;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Disposition {
+    Continue,
+    EndBatch,
+    Rollback,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct StatementFailure {
+    pub disposition: Disposition,
+    pub doom_if_caught: bool,
+    report_statement_end: bool,
+}
+
+impl StatementFailure {
+    pub(super) fn diagnostic(self, error: SqlError) -> SqlError {
+        if self.report_statement_end && error.origin == ErrorOrigin::Engine {
+            error.with_origin(ErrorOrigin::Dml)
+        } else {
+            error
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Policy {
+    ansi_warnings: bool,
+    arithabort: bool,
+    xact_abort: bool,
+}
+
+impl Policy {
+    fn classify(self, error: &SqlError, is_dml: bool) -> StatementFailure {
+        let runtime = matches!(error.origin,
+            ErrorOrigin::Engine | ErrorOrigin::Dml | ErrorOrigin::Projection);
+        let conversion = runtime && matches!(error.number, 241 | 245 | 8114 | 8169);
+        let arithmetic = runtime && matches!(error.number, 220 | 248 | 8115 | 8134)
+            && self.arithabort && !self.ansi_warnings;
+        let abort = conversion || arithmetic
+            || (self.xact_abort && !ignore_xact_abort_error(error));
+        let disposition = if abort || is_batch_txn_aborting_error(error.number, is_dml) {
+            Disposition::Rollback
+        } else if error.origin == ErrorOrigin::RaiseError || is_statement_terminating_error(error.number, is_dml) {
+            Disposition::Continue
+        } else {
+            Disposition::EndBatch
+        };
+        StatementFailure {
+            disposition,
+            // A caught RAISERROR under XACT_ABORT differs from an uncaught one.
+            doom_if_caught: abort || (self.xact_abort && error.origin == ErrorOrigin::RaiseError),
+            report_statement_end: is_dml && disposition != Disposition::Rollback,
+        }
+    }
+
+}
+
+impl Session {
+    pub(super) fn statement_failure(&self, error: &SqlError, is_dml: bool) -> StatementFailure {
+        Policy {
+            ansi_warnings: self.ansi_warnings,
+            arithabort: self.arithabort,
+            xact_abort: self.xact_abort,
+        }.classify(error, is_dml)
+    }
+
+    pub(super) fn apply_uncaught_failure(&mut self, failure: StatementFailure) -> Result<(), SqlError> {
+        if self.try_depth == 0 && self.trancount > 0 && failure.disposition == Disposition::Rollback {
+            self.rollback_after_error()?;
+        }
+        Ok(())
+    }
+}
+
+/// Matches Babelfish `err_handler.c::is_ignorable_error` (statement-terminating errors).
+/// Note: Error 547 is statement-terminating only for DML (`INSERT`/`UPDATE`/`DELETE`);
+/// for DDL (e.g. `ALTER TABLE ADD CONSTRAINT`) it is transaction-aborting.
+fn is_statement_terminating_error(num: i32, is_dml: bool) -> bool {
+    if num == 547 {
+        return is_dml;
+    }
+    matches!(
+        num,
+        155 | 201 | 206 | 213 | 220 | 232 | 241 | 242 | 244 | 245 | 248 | 266 | 296 | 306 | 477 | 512 | 515
+            | 517 | 535 | 544 | 545 | 550 | 574 | 1752 | 1801 | 2601 | 2627 | 2628 | 2732 | 2787
+            | 3701 | 3902 | 3903 | 3914 | 6401 | 6615 | 8114 | 8115 | 8134 | 8143 | 8144 | 8145
+            | 8146 | 8152 | 8169 | 8179 | 9809 | 9810 | 13600 | 13605 | 15003 | 16915 | 16950
+    )
+}
+
+/// Matches Babelfish `err_handler.c::is_batch_txn_aborting_error`:
+/// errors that abort the batch AND roll back the active transaction even when `XACT_ABORT` is OFF.
+fn is_batch_txn_aborting_error(num: i32, is_dml: bool) -> bool {
+    if num == 547 {
+        return !is_dml;
+    }
+    matches!(
+        num,
+        217 | 219 | 289 | 293 | 556 | 628 | 911 | 1205 | 1505 | 1715 | 1765 | 1768 | 1778 | 1946
+            | 2714 | 3609 | 3616 | 3623 | 3723 | 3726 | 3728 | 3729 | 3732 | 4514 | 4708 | 4712
+            | 4901 | 4920 | 8106 | 8107 | 9441 | 9451 | 10610 | 11700 | 11701 | 11702 | 11703
+            | 11705 | 11706 | 11708
+    )
+}
+
+/// Matches Babelfish `err_handler.c::ignore_xact_abort_error`:
+/// errors that do NOT trigger transaction rollback even when `SET XACT_ABORT ON`.
+fn ignore_xact_abort_error(err: &SqlError) -> bool {
+    use pockettsql_types::error::ErrorOrigin;
+    match err.origin {
+        ErrorOrigin::Throw => return false,
+        ErrorOrigin::RaiseError => return true,
+        ErrorOrigin::Engine | ErrorOrigin::ConstraintCreation { .. } | ErrorOrigin::SchemaAttention | ErrorOrigin::Attention { .. } | ErrorOrigin::Dml | ErrorOrigin::ColumnRewrite | ErrorOrigin::Projection => {}
+    }
+    let num = err.number;
+    matches!(
+        num,
+        129 | 132 | 133 | 134 | 135 | 136 | 141 | 153 | 180 | 266 | 487 | 1034 | 1049 | 2787
+            | 3701 | 10727 | 10733 | 11555 | 11709 | 15003
+    ) || num >= 50000
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn statement_and_transaction_boundaries() {
+        for ansi_warnings in [false, true] {
+            for arithabort in [false, true] {
+                for xact_abort in [false, true] {
+                    let policy = Policy { ansi_warnings, arithabort, xact_abort };
+                    for (number, abort) in [
+                        (245, true), (241, true), (8114, true), (8169, true),
+                        (2627, xact_abort), (515, xact_abort),
+                        (8134, xact_abort || (arithabort && !ansi_warnings)),
+                        (8115, xact_abort || (arithabort && !ansi_warnings)),
+                    ] {
+                        let error = SqlError::new(number, 16, 1, "test");
+                        let failure = policy.classify(&error, true);
+                        assert_eq!(failure.disposition, if abort { Disposition::Rollback } else { Disposition::Continue });
+                        assert_eq!(failure.doom_if_caught, abort);
+                        assert_eq!(failure.diagnostic(error).origin == ErrorOrigin::Dml, !abort);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn origin_and_statement_kind_affect_disposition() {
+        let policy = Policy { ansi_warnings: true, arithabort: true, xact_abort: true };
+        let raised = SqlError::new(50001, 16, 1, "user").with_origin(ErrorOrigin::RaiseError);
+        let failure = policy.classify(&raised, false);
+        assert_eq!(failure.disposition, Disposition::Continue);
+        assert!(failure.doom_if_caught);
+        let thrown = raised.with_origin(ErrorOrigin::Throw);
+        assert_eq!(policy.classify(&thrown, false).disposition, Disposition::Rollback);
+        let policy = Policy { xact_abort: false, ..policy };
+        let violation = SqlError::new(547, 16, 1, "constraint");
+        assert_eq!(policy.classify(&violation, true).disposition, Disposition::Continue);
+        assert_eq!(policy.classify(&violation, false).disposition, Disposition::Rollback);
+    }
+}

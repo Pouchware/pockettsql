@@ -853,11 +853,7 @@ impl Session {
                         // error chain. Uncaught failures retain the entire chain.
                         let err = err.constraint_summary().unwrap_or(err);
                         self.last_error = err.number;
-                        // SQL Server 16 and 17 distinguish a caught RAISERROR
-                        // from the same statement raised outside TRY.
-                        if self.xact_abort && self.trancount > 0
-                            && (err.origin == ErrorOrigin::RaiseError || !ignore_xact_abort_error(&err))
-                        {
+                        if self.trancount > 0 && self.statement_failure(&err, err.origin == ErrorOrigin::Dml).doom_if_caught {
                             self.xact_uncommittable = true;
                         }
                         let caught_proc = self

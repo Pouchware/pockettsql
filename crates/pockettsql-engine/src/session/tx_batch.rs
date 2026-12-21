@@ -266,16 +266,6 @@ impl Session {
         self.pending_bulk = None;
     }
 
-    pub(super) fn rollback_failed_statement(&mut self, error: &SqlError, is_dml: bool) -> Result<(), SqlError> {
-        if self.try_depth == 0 && self.trancount > 0
-            && ((self.xact_abort && !ignore_xact_abort_error(error))
-                || is_batch_txn_aborting_error(error.number, is_dml))
-        {
-            self.rollback_after_error()?;
-        }
-        Ok(())
-    }
-
     pub fn execute_bulk_rows(
         &mut self,
         wire_col_names: &[String],
@@ -299,15 +289,9 @@ impl Session {
             BulkOutcome::Conflict(error) => Err(error),
         });
         let result = result.or_else(|error| {
-            self.rollback_failed_statement(&error, true)?;
-            use pockettsql_types::error::ErrorOrigin;
-            // Bulk statement errors carry termination INFO only when
-            // XACT_ABORT does not terminate the entire batch.
-            Err(if !self.xact_abort && error.origin == ErrorOrigin::Engine {
-                error.with_origin(ErrorOrigin::Dml)
-            } else {
-                error
-            })
+            let failure = self.statement_failure(&error, true);
+            self.apply_uncaught_failure(failure)?;
+            Err(failure.diagnostic(error))
         });
         match &result {
             Ok(_) => self.last_error = 0,

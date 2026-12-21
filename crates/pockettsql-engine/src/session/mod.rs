@@ -52,6 +52,7 @@ mod btree_scan;
 mod fast_path;
 mod format_mstvf;
 mod helpers;
+mod failure;
 mod rpc_cursors_meta;
 mod rpc_arguments;
 mod rpc_dispatch;

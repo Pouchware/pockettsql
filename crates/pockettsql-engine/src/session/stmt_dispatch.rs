@@ -95,26 +95,20 @@ impl Session {
                         cur_stmt,
                         Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Merge(_)
                     );
-                    use pockettsql_types::error::ErrorOrigin;
-                    let e = if is_dml && e.origin == ErrorOrigin::Engine {
-                        e.with_origin(ErrorOrigin::Dml)
-                    } else {
-                        e
-                    };
+                    let failure = self.statement_failure(&e, is_dml);
+                    let e = failure.diagnostic(e);
                     self.record_statement_error(&e);
-                    let is_raiserror = matches!(cur_stmt, Stmt::RaisError { .. });
                     if self.try_depth == 0
                         // Replay must stop before a subsequent COMMIT can
                         // expose a prefix of a failed journal entry.
                         && !(self.archiving_suppressed && self.replication_suppressed)
-                        && (!self.xact_abort || ignore_xact_abort_error(&e))
-                        && (is_raiserror || is_statement_terminating_error(e.number, is_dml))
+                        && failure.disposition == super::failure::Disposition::Continue
                     {
                         outputs.push(ExecOutput::Error(e));
                         pc += 1;
                         continue;
                     }
-                    self.rollback_failed_statement(&e, is_dml)?;
+                    self.apply_uncaught_failure(failure)?;
                     *progress += pc;
                     return Err(e);
                 }
@@ -288,7 +282,20 @@ impl Session {
         } else {
             None
         };
-        let res = self.exec_stmt_inner(stmt, outputs);
+        // Nested statements must not inherit or consume another statement's
+        // suppressed arithmetic diagnostic.
+        let track = pockettsql_types::arithmetic_returns_null(self.ansi_warnings, self.arithabort);
+        let saved = if track { self.runtime.write().arithmetic_notice.take() } else { None };
+        let mut res = self.exec_stmt_inner(stmt, outputs);
+        if track {
+            let notice = std::mem::replace(&mut self.runtime.write().arithmetic_notice, saved);
+            if let (Err(error), Some(number)) = (&mut res, notice)
+                && error.number == 515 && error.trailing_info.is_none()
+            {
+                let message = if number == 3607 { "Divide by zero occurred." } else { "Arithmetic overflow occurred." };
+                error.trailing_info = Some(Box::new(SqlError::new(number, 0, 0, message)));
+            }
+        }
         if executes && res.is_ok() && stmt_is_ddl_like(stmt) && !is_local_temp {
             self.invalidate_db_schema();
         }

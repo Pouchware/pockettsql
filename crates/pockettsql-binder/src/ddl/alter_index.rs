@@ -1,7 +1,13 @@
 use super::*;
 
 pub fn execute_alter_table(conn: &Connection, stmt: &AlterTableStmt) -> Result<(), SqlError> {
-    atomic_ddl(conn, || alter_table_inner(conn, stmt))
+    execute_alter_table_in_database(conn, stmt, "", 160)
+}
+
+pub fn execute_alter_table_in_database(
+    conn: &Connection, stmt: &AlterTableStmt, database: &str, compatibility: i32,
+) -> Result<(), SqlError> {
+    atomic_ddl(conn, || alter_table_inner(conn, stmt, database, compatibility))
 }
 
 fn storage_error(e: rusqlite::Error) -> SqlError {
@@ -53,7 +59,7 @@ fn backfill_identity(conn: &Connection, table: &TableMeta) -> Result<(), SqlErro
     pockettsql_catalog::schema::install_identity_state(conn, table)
 }
 
-fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt) -> Result<(), SqlError> {
+fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt, database: &str, compatibility: i32) -> Result<(), SqlError> {
     let schema = stmt.name.schema_name().unwrap_or("dbo");
     let table = stmt.name.table_name();
     let mut meta = find_table(conn, schema, table)?
@@ -302,12 +308,16 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt) -> Result<(), Sql
                 if rewrite {
                     ensure_column_independent(conn, &meta, &existing.name)?;
                     let edit = ColumnRewrite {
+                        compatibility,
+                        table: if database.is_empty() { format!("{schema}.{table}") }
+                            else { format!("{database}.{schema}.{table}") },
                         conversion,
                         name: &existing.name, source: &existing.sql_type, target: &eff_ty,
                         collation: target_collation,
                         nullable: eff_nullable.unwrap_or(existing.nullable),
                     };
-                    rebuild_sqlite_table(conn, &meta.physical_name, None, Some(edit), |_| true)?;
+                    rebuild_sqlite_table(conn, &meta.physical_name, None, Some(edit), |_| true)
+                        .map_err(|e| e.with_origin(pockettsql_types::error::ErrorOrigin::Dml))?;
                 }
                 let (prec, scale) = &eff_ty.precision_and_scale();
                 let is_nullable = match eff_nullable {
@@ -1187,6 +1197,8 @@ impl ColumnConversion {
 }
 
 struct ColumnRewrite<'a> {
+    compatibility: i32,
+    table: String,
     conversion: ColumnConversion,
     name: &'a str,
     source: &'a SqlType,
@@ -1217,7 +1229,15 @@ impl ColumnRewrite<'_> {
             return Ok(value);
         }
         if self.conversion == ColumnConversion::Numeric {
-            return value.coerce_numeric(self.target);
+            return value.coerce_numeric(self.target).map_err(|e| {
+                if self.source.is_string() && matches!(e.number, 245 | 8114)
+                    && matches!(self.target, SqlType::BigInt | SqlType::Decimal { .. } | SqlType::Float | SqlType::Real)
+                {
+                    let target = if matches!(self.target, SqlType::Decimal { .. }) { "numeric" }
+                        else { self.target.sql_server_name() };
+                    SqlError::new(8114, 16, 5, format!("Error converting data type {} to {target}.", self.source.sql_server_name()))
+                } else { e }
+            });
         }
         if self.conversion == ColumnConversion::Binary
             && let SqlValue::Binary(mut bytes) = value
@@ -1228,7 +1248,7 @@ impl ColumnRewrite<'_> {
                 _ => return Err(SqlError::internal("Unsupported binary column rewrite.")),
             };
             if bytes.len() > limit {
-                return Err(SqlError::new(8152, 16, 30, "String or binary data would be truncated."));
+                return Err(SqlError::truncation(self.compatibility, &self.table, self.name, ""));
             }
             if matches!(self.target, SqlType::Binary(_)) {
                 bytes.resize(limit, 0);
@@ -1247,7 +1267,7 @@ impl ColumnRewrite<'_> {
         };
         let unicode = matches!(self.target, SqlType::NChar(_) | SqlType::NVarChar(_));
         let assigned = SqlType::checked_text_width(&text, width, unicode, fixed)
-            .map_err(|_| SqlError::new(8152, 16, 30, "String or binary data would be truncated."))?;
+            .map_err(|prefix| SqlError::truncation(self.compatibility, &self.table, self.name, prefix))?;
         Ok(SqlValue::String(assigned.into_owned()))
     }
 }

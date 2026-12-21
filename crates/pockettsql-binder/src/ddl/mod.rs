@@ -20,7 +20,7 @@ mod nullable_keys;
 pub use nullable_keys::{create_null_guard, remove_null_guard};
 
 pub use alter_index::{
-    atomic_ddl, execute_alter_table, execute_create_index, execute_create_index_on_meta,
+    atomic_ddl, execute_alter_table, execute_alter_table_in_database, execute_create_index, execute_create_index_on_meta,
     execute_create_statistics, execute_drop_index, execute_drop_index_on_meta,
     execute_drop_statistics, validate_table_constraints_in_conn,
 };

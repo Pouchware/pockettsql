@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use pockettsql_binder::{
     BoundParamOrigin, EmptySessionVars, SessionVarsView, bind_delete, bind_insert,
     bind_insert_with_identity, bind_select, bind_update, build_temp_table_ddl,
-    describe_undeclared_parameters, describe_undeclared_parameters_with_conn, execute_alter_table,
+    describe_undeclared_parameters, describe_undeclared_parameters_with_conn, execute_alter_table_in_database,
     execute_create_index,
     execute_create_index_on_meta, execute_create_schema, execute_create_statistics,
     execute_create_table, execute_drop_index, execute_drop_index_on_meta, execute_drop_schema,

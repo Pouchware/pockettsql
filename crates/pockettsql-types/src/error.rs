@@ -86,6 +86,15 @@ impl SqlError {
         )
     }
 
+    pub fn truncation(level: i32, table: &str, column: &str, prefix: &str) -> Self {
+        if level < 150 {
+            return Self::new(8152, 16, 30, "String or binary data would be truncated.");
+        }
+        Self::new(2628, 16, 1, format!(
+            "String or binary data would be truncated in table '{table}', column '{column}'. Truncated value: '{prefix}'."
+        ))
+    }
+
     pub fn cannot_insert_null(column: &str, table: &str) -> Self {
         Self::new(
             515,

@@ -1066,7 +1066,7 @@ impl Session {
         if rc != rusqlite::ffi::SQLITE_DONE {
             let error = raw_sqlite_error(&self.conn, rc);
             drop(guard);
-            return Err(self.map_sqlite_err(error));
+            return Err(self.map_sqlite_err(error).with_origin(pockettsql_types::error::ErrorOrigin::Dml));
         }
         let affected = unsafe { rusqlite::ffi::sqlite3_changes64(self.conn.handle()) }.max(0) as u64;
         let track_identity = plan.track_identity;
@@ -1152,7 +1152,7 @@ impl Session {
                 }
                 Ok((affected as u64, cur_cmd))
             }
-            Ok(Err(sqlite_err)) => Err(self.map_sqlite_err(sqlite_err)),
+            Ok(Err(sqlite_err)) => Err(self.map_sqlite_err(sqlite_err).with_origin(pockettsql_types::error::ErrorOrigin::Dml)),
             Err(sql_err) => Err(sql_err),
         }
     }

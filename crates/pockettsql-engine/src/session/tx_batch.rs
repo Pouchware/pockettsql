@@ -933,12 +933,12 @@ impl Session {
             let result = self.with_replica_boundary(|session| {
                 let (out, fatal) = session.execute_parsed_batch(sql, &parsed, started);
                 match fatal {
-                    Some(error) => Err(error),
-                    None => Ok(out),
+                    Some(error) if !session.approved_prefix => Err(error),
+                    _ => Ok((out, fatal)),
                 }
             });
             return match result {
-                Ok(out) => (out, None),
+                Ok(response) => response,
                 Err(error) => (vec![ExecOutput::Error(error.clone())], Some(error)),
             };
         }
@@ -956,6 +956,7 @@ impl Session {
             Ok(value)
         });
         self.replica_boundary = false;
+        self.approved_prefix = false;
         let completion = self.finish_replica_vote(result.is_ok());
         if result.is_err() && !self.conn.is_autocommit() {
             self.rollback_storage()?;
@@ -1003,6 +1004,8 @@ impl Session {
         let prev_in_batch = self.in_execute_batch;
         self.in_execute_batch = true;
         let mut outputs = Vec::new();
+        let entry_depth = self.trancount;
+        let mut progress = 0;
         for batch in batches.iter() {
             // SCOPE_IDENTITY follows local variables across a batch boundary.
             // @@IDENTITY remains connection-scoped, including nested batches.
@@ -1010,7 +1013,7 @@ impl Session {
             let mut batch_vars = HashMap::new();
             std::mem::swap(&mut self.vars, &mut batch_vars);
             self.hoist_declares(&batch.statements);
-            let res = self.exec_stmt_list(&batch.statements, &mut outputs);
+            let res = self.exec_stmt_list_tracked(&batch.statements, &mut outputs, &mut progress);
             self.cleanup_table_vars();
             self.vars = batch_vars;
             self.scope_identity = if prev_in_batch { parent_identity } else { None };
@@ -1035,7 +1038,11 @@ impl Session {
                 Ok(FlowSignal::Return(_)) | Ok(_) => {}
                 Err(e) => {
                     self.in_execute_batch = prev_in_batch;
-                    self.disarm_terminal_commit(armed);
+                    let published = self.disarm_terminal_commit(armed);
+                    let e = if should_replay && !published {
+                        self.journal_failed_request(&db_at_start, sql, &replay_sql, parsed, progress, entry_depth)
+                            .err().unwrap_or(e)
+                    } else { e };
                     self.last_error = e.number;
                     self.metrics.record_error(e.number);
                     self.metrics

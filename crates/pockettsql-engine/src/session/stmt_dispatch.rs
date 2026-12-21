@@ -60,6 +60,15 @@ impl Session {
         stmts: &[Stmt],
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<FlowSignal, SqlError> {
+        self.exec_stmt_list_tracked(stmts, outputs, &mut 0)
+    }
+
+    pub(super) fn exec_stmt_list_tracked(
+        &mut self,
+        stmts: &[Stmt],
+        outputs: &mut Vec<ExecOutput>,
+        progress: &mut usize,
+    ) -> Result<FlowSignal, SqlError> {
         let mut pc = 0usize;
         while pc < stmts.len() {
             let cur_stmt = &stmts[pc];
@@ -91,6 +100,7 @@ impl Session {
                     {
                         self.rollback_tx(None)?;
                     }
+                    *progress += pc;
                     return Err(e);
                 }
             };
@@ -124,6 +134,7 @@ impl Session {
                 sig => return Ok(sig),
             }
         }
+        *progress += pc;
         Ok(FlowSignal::None)
     }
 

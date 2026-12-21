@@ -2309,3 +2309,21 @@ Edge reported XACT_STATE -1 for severity 16 while our regression expects 1.
 Keep the distinction in [Microsoft's documentation](https://learn.microsoft.com/en-us/sql/t-sql/statements/set-xact-abort-transact-sql?view=sql-server-ver16)
 pending direct tests against SQL Server 2022 and 2025. Audit durable replay
 of successful prefixes when a subsequent statement raises an error.
+
+### Durable writes preceding a terminal error
+
+A failed request used to disappear from the transaction journal even when
+its earlier INSERT remained committable. The two-row leader reproduced as
+one row on the follower. Track top-level execution progress for batches
+and RPC. On terminal failure use parser boundaries, reparse the completed
+prefix and check its AST before journaling. Keep parameter declarations
+and batch scope. No parser pass is added on successful requests.
+
+For a local autocommit batch ending in THROW, separate approval of the
+completed writes from delivery of the SQL error. Failed replication votes
+must leave neither rows nor archive entries. The controls cover ordinary
+and parameterized execution in both autocommit and explicit transactions,
+plus rejection with an independent reader. Partial compound writes in an
+open journaled transaction can require full rollback with an internal
+error. Mixed commit boundaries, prior nonfatal errors, control flow,
+and effects of a failed statement itself still require separate coverage.

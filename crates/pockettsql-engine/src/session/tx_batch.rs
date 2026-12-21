@@ -450,9 +450,9 @@ impl Session {
             if !self.tx_sqlite_active && !self.tx_staged_ops.is_empty() {
                 self.materialize_tx_to_sqlite()?;
             }
-            if let Some(seq) = self.restore_at_commit.take() {
+            if let Some(checkpoint) = self.checkpoint_at_commit.take() {
                 self.materialize_tx_to_sqlite()?;
-                pockettsql_catalog::Instance::advance_restore_position(&self.conn, seq)?;
+                self.record_checkpoint(checkpoint)?;
             }
             if let Err(err) = self.vote_explicit_commit() {
                 self.xact_uncommittable = true;

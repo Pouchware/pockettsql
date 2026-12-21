@@ -32,6 +32,24 @@ pub fn parse_batches_with_options(input: &str, quoted_identifier: bool) -> Resul
     p.parse_batches()
 }
 
+/// Recover independently executable statement sources for one parsed batch.
+/// Check against the cached AST before any statement can commit.
+pub fn statement_sources<'a>(input: &'a str, quoted: bool, expected: &[Stmt]) -> Result<Vec<&'a str>, SqlError> {
+    let mut p = Parser::new(input, tokenize_with_options(input, quoted)?);
+    let mut result = Vec::with_capacity(expected.len());
+    for stmt in expected {
+        p.skip_semicolons();
+        let before = p.pos;
+        if p.is_eof() || &p.parse_stmt()? != stmt || p.pos <= before {
+            return Err(SqlError::internal("Archive statement differs from parsed batch"));
+        }
+        let start = p.tokens[before].span.start;
+        let end = p.tokens[p.pos - 1].span.end;
+        result.push(input.get(start..end).ok_or_else(|| SqlError::internal("Invalid statement span"))?);
+    }
+    Ok(result)
+}
+
 /// Locate a top-level boundary using the original grammar, including GO,
 /// comments, quoted strings and compound statements. Only used on failure.
 pub fn statement_start(input: &str, quoted_identifier: bool, index: usize) -> Result<usize, SqlError> {

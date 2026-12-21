@@ -783,3 +783,51 @@ fn failed_follower_retry_does_not_allocate_a_second_identity() {
     let ExecOutput::ResultSet(rows) = &out[0] else { panic!() };
     assert_eq!(rows.rows, [vec![SqlValue::Int(1)]]);
 }
+
+#[test]
+fn autocommit_errors_preserve_successful_statements_and_replay() {
+    let ddl = "CREATE TABLE ledger(i INT PRIMARY KEY)";
+    for (mid, number, severity, count) in [
+        ("SELECT CAST('oops' AS int)", 245, 16, 1),
+        ("INSERT ledger VALUES(1)", 2627, 14, 2),
+    ] {
+        for enabled in [false, true] {
+            let dir = std::env::temp_dir().join(format!("pql-batch-{}", std::process::id()));
+            let engine = Engine::new(Instance::in_memory().unwrap());
+            let mut s = engine.open_session("master", "sa").unwrap();
+            s.execute_batch(ddl).unwrap();
+            if enabled {
+                engine.instance().set_wal_archive_dir(Some(dir.clone())).unwrap();
+            }
+            let sql = format!("INSERT ledger VALUES(1); /* 雪; */ {mid}; INSERT ledger VALUES(2)");
+            let result = s.execute_batch_stream(&sql);
+            let errors: Vec<_> = result.iter().filter_map(|output| match output {
+                ExecOutput::Error(e) => Some((e.number, e.severity, e.state)),
+                _ => None,
+            }).collect();
+            assert_eq!(errors, [(number, severity, 1)]);
+            assert_eq!(result.iter().filter(|o| matches!(o, ExecOutput::RowCount { count: 1, is_select: false })).count(), count);
+            assert_eq!(s.trancount(), 0);
+            let expected: Vec<_> = (1..=count).map(|i| vec![SqlValue::Int(i32::try_from(i).unwrap())]).collect();
+            let query = "SELECT i FROM ledger ORDER BY i";
+            let out = s.execute_batch(query).unwrap();
+            let ExecOutput::ResultSet(rows) = &out[0] else { panic!() };
+            assert_eq!(rows.rows, expected);
+            if enabled {
+                let replica = Engine::new(Instance::in_memory().unwrap());
+                let mut r = replica.open_session("master", "sa").unwrap();
+                r.execute_batch(ddl).unwrap();
+                r.set_replay_mode(true);
+                let entries = engine.instance().wal_archiver().entries_after_seq("master", 0).unwrap();
+                assert_eq!(entries.len(), count);
+                for entry in entries {
+                    r.apply_replay_unit(&entry.sql).unwrap();
+                }
+                let out = r.execute_batch(query).unwrap();
+                let ExecOutput::ResultSet(rows) = &out[0] else { panic!() };
+                assert_eq!(rows.rows, expected);
+                std::fs::remove_dir_all(dir).unwrap();
+            }
+        }
+    }
+}

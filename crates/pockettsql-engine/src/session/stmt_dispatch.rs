@@ -60,7 +60,7 @@ impl Session {
         stmts: &[Stmt],
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<FlowSignal, SqlError> {
-        self.exec_stmt_list_tracked(stmts, outputs, &mut 0)
+        self.exec_stmt_list_tracked(stmts, outputs, &mut 0, None)
     }
 
     // A failed runtime statement reports zero affected rows even if a
@@ -83,11 +83,32 @@ impl Session {
         stmts: &[Stmt],
         outputs: &mut Vec<ExecOutput>,
         progress: &mut usize,
+        sources: Option<&[String]>,
     ) -> Result<FlowSignal, SqlError> {
         let mut pc = 0usize;
         while pc < stmts.len() {
             let cur_stmt = &stmts[pc];
-            let sig = match self.exec_stmt(cur_stmt, outputs) {
+            let outcome = if let Some(parts) = sources
+                && crate::engine::stmt_contains_write(cur_stmt)
+            {
+                let start = outputs.len();
+                let db = self.current_db();
+                let result = self.with_replica_boundary(|session| {
+                    let signal = session.exec_stmt(cur_stmt, outputs)?;
+                    if let Some(ExecOutput::Error(e)) = outputs[start..].iter().find(|o| matches!(o, ExecOutput::Error(_))) {
+                        return Err(e.clone());
+                    }
+                    session.journal_request(&db, &parts[pc], true)?;
+                    Ok(signal)
+                });
+                if result.is_err() {
+                    outputs.truncate(start);
+                }
+                result
+            } else {
+                self.exec_stmt(cur_stmt, outputs)
+            };
+            let sig = match outcome {
                 Ok(s) => s,
                 Err(e) => {
                     self.metrics.record_error(e.number);

@@ -1263,7 +1263,7 @@ impl Session {
                 return (vec![ExecOutput::Error(e.clone())], Some(e));
             }
         };
-        if self.needs_replica_boundary(&parsed) {
+        if self.needs_replica_boundary(&parsed) && !self.statement_publication(&parsed) {
             let result = self.with_replica_boundary(|session| {
                 let (out, fatal) = session.execute_parsed_batch(sql, &parsed, started);
                 match fatal {
@@ -1349,6 +1349,11 @@ impl Session {
         let db_at_start = self.current_db();
         let should_replay = self.replay_request(parsed);
         let replay_sql = if should_replay { self.execution_mode().replay_sql(sql) } else { std::borrow::Cow::Borrowed(sql) };
+        let sources = match self.publication_sources(parsed, sql, &replay_sql) {
+            Ok(parts) => parts,
+            Err(e) => return (vec![ExecOutput::Error(e.clone())], Some(e)),
+        };
+        let should_replay = should_replay && sources.is_none();
         let armed = should_replay && self.arm_terminal_commit(parsed, &replay_sql);
         let prev_in_batch = self.in_execute_batch;
         self.in_execute_batch = true;
@@ -1369,7 +1374,7 @@ impl Session {
             let mut batch_vars = HashMap::new();
             std::mem::swap(&mut self.vars, &mut batch_vars);
             self.hoist_declares(&batch.statements);
-            let res = self.exec_stmt_list_tracked(&batch.statements, &mut outputs, &mut progress);
+            let res = self.exec_stmt_list_tracked(&batch.statements, &mut outputs, &mut progress, sources.as_deref());
             self.cleanup_table_vars();
             self.vars = batch_vars;
             if outer.is_some() || !self.cursors.is_empty() || !self.cursor_vars.is_empty() {

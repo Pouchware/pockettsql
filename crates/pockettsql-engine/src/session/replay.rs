@@ -247,6 +247,30 @@ impl Session {
             || (!self.replication_suppressed && self.instance.has_replication_hook())
     }
 
+    // Keep a single variable scope and statement error policy, but never
+    // turn a list of autocommit statements into one storage transaction.
+    pub(super) fn statement_publication(&self, parsed: &ParsedBatchEntry) -> bool {
+        self.needs_replica_boundary(parsed)
+            && parsed.batches.len() == 1
+            && parsed.batches[0].statements.len() > 1
+            && parsed.batches[0].statements.iter().all(|stmt| matches!(stmt,
+                Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Merge(_)
+                | Stmt::Select(_) | Stmt::Throw(_) | Stmt::NoOp))
+    }
+
+    pub(super) fn publication_sources(&self, parsed: &ParsedBatchEntry, original: &str, replay: &str)
+        -> Result<Option<Vec<String>>, SqlError>
+    {
+        if !self.statement_publication(parsed) {
+            return Ok(None);
+        }
+        let prelude = replay.strip_suffix(original)
+            .ok_or_else(|| SqlError::internal("Missing replay request source."))?;
+        let parts = pockettsql_parser::parser::statement_sources(
+            original, self.quoted_identifier, &parsed.batches[0].statements)?;
+        Ok(Some(parts.into_iter().map(|part| format!("{prelude}{part}")).collect()))
+    }
+
     pub(super) fn needs_replica_boundary(&self, parsed: &ParsedBatchEntry) -> bool {
         parsed.has_write
             && !self.in_execute_batch

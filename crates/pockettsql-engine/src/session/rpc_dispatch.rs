@@ -1337,7 +1337,7 @@ impl Session {
         let stmt_sql = stmt_param.value.to_display_string();
 
         let parsed = self.parse_cached(&stmt_sql)?;
-        if self.needs_replica_boundary(&parsed) {
+        if self.needs_replica_boundary(&parsed) && !self.statement_publication(&parsed) {
             let start = outputs.len();
             let result = self.with_replica_boundary(|session| {
                 let outcome = session.run_parsed_rpc(params, outputs, stmt_sql, &parsed);
@@ -1459,6 +1459,7 @@ impl Session {
         let replay_sql = if needs_wal_sql && !decl_inits.is_empty() {
             std::borrow::Cow::Owned(format!("{}\n{replay_sql}", decl_inits.join("\n")))
         } else { replay_sql };
+        let sources = self.publication_sources(parsed, &stmt_sql, &replay_sql)?;
         let armed = needs_wal_sql && self.arm_terminal_commit(parsed, &replay_sql);
         let saved_vars = std::mem::replace(&mut self.vars, child_vars);
         let saved_scope_id = self.scope_identity.take();
@@ -1471,7 +1472,7 @@ impl Session {
         for b in batches.iter() {
             self.scope_identity = None;
             self.hoist_declares(&b.statements);
-            last_res = self.exec_stmt_list_tracked(&b.statements, outputs, &mut progress);
+            last_res = self.exec_stmt_list_tracked(&b.statements, outputs, &mut progress, sources.as_deref());
             if last_res.is_err() {
                 break;
             }
@@ -1481,7 +1482,7 @@ impl Session {
         self.scope_identity = saved_scope_id;
         let final_child_vars = std::mem::replace(&mut self.vars, saved_vars);
 
-        let needs_wal_sql = needs_wal_sql && !self.disarm_terminal_commit(armed);
+        let needs_wal_sql = needs_wal_sql && !self.disarm_terminal_commit(armed) && sources.is_none();
         if let Err(err) = last_res {
             if needs_wal_sql {
                 self.journal_failed_request(&db_at_start, &stmt_sql, &replay_sql, parsed, progress, entry_trancount)?;

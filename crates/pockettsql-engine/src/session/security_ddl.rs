@@ -102,12 +102,7 @@ impl Session {
         }
         if let rusqlite::Error::SqliteFailure(f, detail) = &err {
             if f.code == rusqlite::ErrorCode::OperationInterrupted {
-                return SqlError::new(
-                    0,
-                    11,
-                    0,
-                    "A severe error occurred on the current command. Operation cancelled by user.",
-                );
+                return SqlError::cancelled();
             }
             if f.code == rusqlite::ErrorCode::ConstraintViolation {
                 let d = detail.as_deref().unwrap_or(&msg);

@@ -778,12 +778,7 @@ impl Session {
                 let mut elapsed = 0u64;
                 while elapsed < ms {
                     if self.cancel_flag.load(Ordering::Relaxed) {
-                        return Err(SqlError::new(
-                            0,
-                            11,
-                            0,
-                            "A severe error occurred on the current command. Operation cancelled by user.",
-                        ));
+                        return Err(SqlError::cancelled());
                     }
                     let step = (ms - elapsed).min(20);
                     std::thread::sleep(std::time::Duration::from_millis(step));
@@ -797,12 +792,7 @@ impl Session {
                 let mut elapsed = 0u64;
                 while elapsed < ms {
                     if self.cancel_flag.load(Ordering::Relaxed) {
-                        return Err(SqlError::new(
-                            0,
-                            11,
-                            0,
-                            "A severe error occurred on the current command. Operation cancelled by user.",
-                        ));
+                        return Err(SqlError::cancelled());
                     }
                     let step = (ms - elapsed).min(20);
                     std::thread::sleep(std::time::Duration::from_millis(step));
@@ -900,6 +890,7 @@ impl Session {
                 let try_res = self.exec_stmt_list(try_body, outputs);
                 self.try_depth -= 1;
                 match try_res {
+                    Err(err) if err.is_attention() => Err(err),
                     Ok(sig) => {
                         self.error_origin_proc = None;
                         Ok(sig)
@@ -1222,10 +1213,22 @@ impl Session {
             || self.instance.snapshot_manager.has_snapshot_activity();
         let _locks = (autocommit && needs_locks).then(|| StatementLocks(Arc::clone(&self.instance), self.session_id));
         let touched = if needs_locks {
-            self.acquire_write_logical_locks_and_check_snapshot(bound, &sqlite_params)?
+            self.acquire_write_logical_locks_and_check_snapshot(bound, &sqlite_params)
+                .map_err(|error| {
+                    // Cancellation during DML execution terminates the statement.
+                    // With XACT_ABORT ON it terminates the batch instead.
+                    if error.is_attention() {
+                        error.with_origin(ErrorOrigin::Attention { statement_terminated: !self.xact_abort })
+                    } else {
+                        error
+                    }
+                })?
         } else {
             Vec::new()
         };
+        if self.cancel_flag.load(Ordering::Acquire) {
+            return Err(SqlError::cancelled());
+        }
         if let Some(dest) = &bound.output_into
             && let Some(flow) = &dest.insert_flow
         {

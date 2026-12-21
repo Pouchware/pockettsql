@@ -140,7 +140,7 @@ enum TdsWorkOutcome {
 
 enum RunOutcome {
     Done(Box<Session>, TdsWorkOutcome),
-    Interrupted(Box<Session>),
+    Interrupted(Box<Session>, TdsWorkOutcome),
     TimedOut(Box<Session>),
     Disconnected,
 }
@@ -198,7 +198,7 @@ where
                     cancel_flag.store(true, std::sync::atomic::Ordering::Release);
                     ih.interrupt();
                     match handle.await {
-                        Ok((s, _)) => RunOutcome::Interrupted(s),
+                        Ok((s, out)) => RunOutcome::Interrupted(s, out),
                         Err(e) => return Err(std::io::Error::other(format!("Engine task panicked: {e}"))),
                     }
                 }
@@ -230,11 +230,17 @@ where
             .await?;
             Ok(Some(s))
         }
-        RunOutcome::Interrupted(mut s) => {
+        RunOutcome::Interrupted(mut s, out) => {
             cancel_flag.store(false, std::sync::atomic::Ordering::Release);
             let mut attn = Vec::new();
             let mut tx = Notifications::from(s.take_transaction_trace());
             tx.emit(&mut attn, usize::MAX);
+            if let TdsWorkOutcome::Outputs { outputs, .. } = out
+                && let Some(ExecOutput::Error(error)) = outputs.last()
+                && error.is_attention()
+            {
+                encode_error(&mut attn, error);
+            }
             encode_done(&mut attn, 0xFD, tx.status(0x0020), 0x0000, 0);
             write_tds_message_buf(
                 stream,

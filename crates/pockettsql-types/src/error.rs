@@ -5,6 +5,7 @@ use thiserror::Error;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorOrigin {
     Engine,
+    Attention { statement_terminated: bool },
     Dml,
     Projection,
     RaiseError,
@@ -23,6 +24,16 @@ pub struct SqlError {
 }
 
 impl SqlError {
+    pub fn cancelled() -> Self {
+        Self::new(0, 11, 0, "A severe error occurred on the current command.  The results, if any, should be discarded.")
+            .with_origin(ErrorOrigin::Attention { statement_terminated: false })
+    }
+
+
+    pub fn is_attention(&self) -> bool {
+        matches!(self.origin, ErrorOrigin::Attention { .. })
+    }
+
     pub fn lock_timeout(schema: bool) -> Self {
         Self::new(1222, 16, if schema { 56 } else { 51 }, "Lock request time out period exceeded.")
     }

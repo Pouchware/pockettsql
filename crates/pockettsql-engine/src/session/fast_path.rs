@@ -163,8 +163,8 @@ impl Session {
         } else {
             None
         };
-        if self.cancel_flag.load(Ordering::Relaxed) {
-            self.cancel_flag.store(false, Ordering::Release);
+        if self.cancel_flag.load(Ordering::Acquire) {
+            return Err(SqlError::cancelled());
         }
         self.maybe_sync_db_cache();
 
@@ -660,8 +660,8 @@ impl Session {
         } else {
             None
         };
-        if self.cancel_flag.load(Ordering::Relaxed) {
-            self.cancel_flag.store(false, Ordering::Release);
+        if self.cancel_flag.load(Ordering::Acquire) {
+            return Err(SqlError::cancelled());
         }
         self.maybe_sync_db_cache();
 

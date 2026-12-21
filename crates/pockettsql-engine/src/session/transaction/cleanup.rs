@@ -4,7 +4,7 @@ use super::raw_sqlite_error;
 use rusqlite::{Connection, Result, ffi};
 use std::{collections::HashSet, ffi::CStr, ptr::NonNull};
 
-pub(super) struct Cleanup {
+pub(in crate::session) struct Cleanup {
     rollback: Program,
     tables: Program,
     rewind: Program,

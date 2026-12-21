@@ -187,7 +187,7 @@ pub enum CompiledDmlOutcome {
     },
 }
 
-mod cleanup;
+use transaction::cleanup;
 
 pub(crate) struct SessionConn {
     cleanup: Option<cleanup::Cleanup>,
@@ -1238,20 +1238,14 @@ impl Session {
             if disable_check {
                 self.conn.pragma_update(None, "ignore_check_constraints", true).map_err(|e| self.map_sqlite_err(e))?;
             }
-            self.conn.execute_batch("SAVEPOINT __pockettsql_ck").map_err(|e| self.map_sqlite_err(e))?;
-            let result = self.with_write_scope(multi_step, outputs, execute)
-                .and_then(|()| {
-                    if verify {
-                        let meta = target.ok_or_else(|| SqlError::internal("Missing constraint target."))?;
-                        pockettsql_binder::validate_table_constraints_in_conn(&self.conn, meta, None, true)?;
-                    }
-                    self.conn.execute_batch("RELEASE __pockettsql_ck").map_err(|e| self.map_sqlite_err(e))
-                });
-            if result.is_err() && !self.conn.is_autocommit() {
-                self.conn.execute_batch("ROLLBACK TO __pockettsql_ck; RELEASE __pockettsql_ck")
-                    .map_err(|e| self.map_sqlite_err(e))?;
-            }
-            result
+            self.with_statement_boundary(false, |session| {
+                session.with_write_scope(multi_step, outputs, execute)?;
+                if verify {
+                    let meta = target.ok_or_else(|| SqlError::internal("Missing constraint target."))?;
+                    pockettsql_binder::validate_table_constraints_in_conn(&session.conn, meta, None, true)?;
+                }
+                Ok(())
+            })
         })();
         if result.is_err() {
             outputs.truncate(start);

@@ -986,6 +986,7 @@ impl<'a> Parser<'a> {
     pub(super) fn parse_column_def(&mut self) -> Result<ColumnDef, SqlError> {
         let name = self.parse_identifier()?;
         if self.eat_kw("AS") {
+            let start = self.pos;
             let computed = if self.eat_tok(&TokenKind::LParen) {
                 let expr = self.parse_expr()?;
                 self.expect_tok(&TokenKind::RParen)?;
@@ -993,6 +994,7 @@ impl<'a> Parser<'a> {
             } else {
                 self.parse_expr()?
             };
+            let definition = self.slice_raw(start, self.pos);
             let persisted = self.eat_kw("PERSISTED");
             let nullable = if self.eat_kw("NOT") {
                 self.expect_kw("NULL")?;
@@ -1013,6 +1015,7 @@ impl<'a> Parser<'a> {
                 references: None,
                 collation: None,
                 computed_expr: Some(computed),
+                computed_definition: Some(definition),
                 persisted,
                 check_expr: None,
                 is_row_start: false,
@@ -1047,6 +1050,7 @@ impl<'a> Parser<'a> {
             references: None,
             collation: None,
             computed_expr: None,
+            computed_definition: None,
             persisted: false,
             check_expr: None,
             is_row_start: false,

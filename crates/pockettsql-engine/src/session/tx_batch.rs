@@ -227,6 +227,13 @@ impl Session {
         }
     }
 
+    pub(super) fn check_attention(&self) -> Result<(), SqlError> {
+        if self.cancel_flag.load(Ordering::Acquire) {
+            return Err(SqlError::cancelled());
+        }
+        Ok(())
+    }
+
     pub fn cancel_pending_bulk(&mut self) {
         self.pending_bulk = None;
     }
@@ -238,14 +245,19 @@ impl Session {
     ) -> Result<u64, SqlError> {
         self.reset_clean = false;
         self.release_read_snapshot();
-        if self.trancount == 0 && !self.in_execute_batch && !self.replication_suppressed
-            && self.instance.has_replication_hook() && self.pending_bulk.as_ref().is_some_and(|p| !p.is_temp)
-        {
-            let result = self.with_replica_boundary(|s| s.apply_bulk_rows(wire_col_names, rows));
-            self.cancel_pending_bulk();
-            return result;
-        }
-        self.apply_bulk_rows(wire_col_names, rows)
+        let result = self.check_attention().and_then(|()| {
+            if self.trancount == 0 && !self.in_execute_batch && !self.replication_suppressed
+                && self.instance.has_replication_hook()
+                && self.pending_bulk.as_ref().is_some_and(|p| !p.is_temp)
+            {
+                self.with_replica_boundary(|s| s.apply_bulk_rows(wire_col_names, rows))
+            } else {
+                self.apply_bulk_rows(wire_col_names, rows)
+            }
+        });
+        self.cancel_pending_bulk();
+        self.finish_attention();
+        result
     }
 
     fn apply_bulk_rows(
@@ -1631,6 +1643,7 @@ impl Session {
             let result = self.materialize_tx_to_sqlite()
                 .and_then(|()| execute(self, outputs))
                 .and_then(|()| {
+                    self.check_attention()?;
                     if self.trancount != 1 {
                         return Err(SqlError::new(3609, 16, 1, "The transaction ended in the trigger. The batch has been aborted."));
                     }
@@ -1659,6 +1672,8 @@ impl Session {
         }
         let start = outputs.len();
         let result = execute(self, outputs).and_then(|()| {
+            // Even the last row may have been interrupted between SQLite calls.
+            self.check_attention()?;
             self.conn.execute_batch(if outer { "COMMIT" } else { "RELEASE __pql_statement" }).map_err(|e| self.map_sqlite_err(e))
         });
         if result.is_err() {
@@ -2068,5 +2083,58 @@ mod tests {
         let out = s.execute_batch("SELECT v FROM Replay ORDER BY v").unwrap();
         assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(r)
             if r.rows == vec![vec![SqlValue::Int(1)], vec![SqlValue::Int(2)]])));
+    }
+}
+
+#[cfg(test)]
+mod bulk_attention {
+    use super::*;
+
+    #[test]
+    fn discard_current_bulk_even_if_attention_arrives_on_final_row() {
+        for explicit in [false, true] {
+            for interrupt_at in [2, 1, 0] {
+                let db = pockettsql_catalog::Instance::in_memory().unwrap();
+                let engine = crate::Engine::new(db);
+                let mut s = engine.open_session("master", "sa").unwrap();
+                s.execute_batch("CREATE TABLE #dest (id INT NOT NULL);").unwrap();
+                if explicit {
+                    s.execute_batch("BEGIN TRAN").unwrap();
+                }
+                s.execute_batch("INSERT INTO #dest VALUES (9)").unwrap();
+                s.execute_batch("INSERT BULK #dest (id INT)").unwrap();
+                let table = sqlite_ident(&s.pending_bulk.as_ref().unwrap().target.physical_name);
+                let (_, flag) = s.interrupt_handle();
+                flag.store(interrupt_at == 0, Ordering::Release);
+                // Inject attention synchronously after a real write, without a timing race.
+                let signal = Arc::clone(&flag);
+                s.conn.create_scalar_function(
+                    "signal_attention", 1, rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+                    move |ctx| {
+                        if ctx.get::<i32>(0)? == interrupt_at {
+                            signal.store(true, Ordering::Release);
+                        }
+                        Ok(0)
+                    },
+                ).unwrap();
+                s.conn.execute_batch(&format!(
+                    "CREATE TEMP TRIGGER signal AFTER INSERT ON {table}
+                     BEGIN SELECT signal_attention(new.id); END;"
+                )).unwrap();
+                let rows = vec![vec![SqlValue::Int(1)], vec![SqlValue::Int(2)]];
+                let err = s.execute_bulk_rows(&["id".into()], rows).unwrap_err();
+                assert!(err.is_attention(), "{err:?}");
+                assert!(s.pending_bulk.is_none());
+                assert!(!flag.load(Ordering::Acquire));
+                if explicit {
+                    s.execute_batch("COMMIT").unwrap();
+                }
+                s.execute_batch("INSERT INTO #dest VALUES (10)").unwrap();
+                let mut stmt = s.conn.prepare(&format!("SELECT id FROM {table} ORDER BY id")).unwrap();
+                let ids = stmt.query_map([], |r| r.get::<_, i32>(0)).unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+                assert_eq!(ids, [9, 10]);
+            }
+        }
     }
 }

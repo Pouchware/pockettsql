@@ -1345,6 +1345,10 @@ pub fn upsert_temporal_meta(
 }
 
 pub fn find_temporal_meta(conn: &Connection, object_id: i64) -> Result<Option<TemporalMeta>, SqlError> {
+    // Session-local objects have negative IDs and no persistent catalog rows.
+    if object_id < 0 {
+        return Ok(None);
+    }
     let mut stmt = conn
         .prepare_cached(
             "SELECT start_col, end_col, history_object_id, history_physical_name, enabled FROM __sys_temporal_tables WHERE object_id = ?1",

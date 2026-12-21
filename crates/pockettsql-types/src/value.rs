@@ -159,6 +159,26 @@ impl SqlValue {
         }
     }
 
+    /// SQL_VARIANT stores a base value plus a type-specific header. Neither
+    /// count includes the SQLite transport encoding or TDS framing.
+    pub fn variant_lengths(&self, ty: &SqlType) -> Result<(i64, i64), SqlError> {
+        let (bytes, header) = match (ty, self) {
+            (SqlType::Decimal { scale, .. }, Self::Decimal(d)) => (i64::from(d.data_length(*scale)?), 4),
+            (SqlType::Binary(_) | SqlType::VarBinary(_), Self::Binary(b)) => (b.len().try_into().map_err(|_| SqlError::arithmetic_overflow("binary length"))?, 4),
+            (SqlType::Char(_) | SqlType::VarChar(_), Self::String(s)) => {
+                let n = crate::Collation::default().varchar_bytes(s);
+                (i64::try_from(n).map_err(|_| SqlError::arithmetic_overflow("varchar length"))?, 8)
+            }
+            (SqlType::NChar(_) | SqlType::NVarChar(_), Self::String(s)) => {
+                let n = i64::try_from(s.encode_utf16().count()).map_err(|_| SqlError::arithmetic_overflow("nvarchar length"))?;
+                (2 * n, 8)
+            }
+            (SqlType::DateTime2(_) | SqlType::DateTimeOffset(_) | SqlType::Time(_), _) => (i64::from(ty.max_length_bytes()), 3),
+            _ => (i64::from(ty.scalar_storage_bytes().ok_or_else(|| SqlError::internal("Invalid sql_variant base value."))?), 2),
+        };
+        Ok((bytes, bytes + header))
+    }
+
     pub fn encode_variant_json(base_type: &SqlType, value: &SqlValue) -> String {
         if value.is_null() {
             return format!("{{\"t\":\"{}\",\"v\":null}}", base_type.serialize_spec());

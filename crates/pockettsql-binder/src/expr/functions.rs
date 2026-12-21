@@ -893,7 +893,9 @@ fn lower_call_body(
             };
             let ty = &arg_types[0];
             let arg = &arg_sqls[0];
-            let sql = if let SqlType::Decimal { scale, .. } = ty {
+            let sql = if *ty == SqlType::SqlVariant {
+                format!("tsql_variant_datalength({arg})")
+            } else if let SqlType::Decimal { scale, .. } = ty {
                 format!("tsql_decimal_datalength({arg}, {scale})")
             } else if let Some(bytes) = ty.scalar_storage_bytes() {
                 format!("CASE WHEN ({arg}) IS NULL THEN NULL ELSE {bytes} END")
@@ -1847,7 +1849,7 @@ fn lower_call_body(
         },
         "SQL_VARIANT_PROPERTY" if arg_sqls.len() >= 2 => BoundExpr {
             sql: format!("tsql_variant_property({}, {})", pack_variant(ctx, &arg_types[0], &arg_sqls[0]), arg_sqls[1]),
-            sql_type: SqlType::NVarChar(Some(256)),
+            sql_type: SqlType::SqlVariant,
             nullable: true,
         },
         "OBJECT_SCHEMA_NAME" if !arg_sqls.is_empty() => BoundExpr {

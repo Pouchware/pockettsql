@@ -1037,31 +1037,36 @@ pub(super) fn register_variant_udfs(conn: &Connection) -> rusqlite::Result<()> {
         },
     )?;
 
+    fn variant_parts(raw: ValueRef<'_>) -> rusqlite::Result<(SqlType, SqlValue)> {
+        match raw {
+            ValueRef::Text(t) => std::str::from_utf8(t).ok()
+                .and_then(SqlValue::decode_variant_json)
+                .ok_or_else(|| rusqlite::Error::UserFunctionError("Invalid sql_variant storage".into())),
+            ValueRef::Integer(i) => Ok(match i32::try_from(i) {
+                Ok(n) => (SqlType::Int, SqlValue::Int(n)),
+                Err(_) => (SqlType::BigInt, SqlValue::BigInt(i)),
+            }),
+            ValueRef::Real(f) => Ok((SqlType::Float, SqlValue::Float(f))),
+            ValueRef::Blob(b) => Ok((SqlType::VarBinary(Some(b.len().clamp(1, 8000) as u16)), SqlValue::Binary(b.to_vec()))),
+            ValueRef::Null => Ok((SqlType::Null, SqlValue::Null)),
+        }
+    }
+
+    reg_det(conn, "tsql_variant_datalength", 1, |ctx| {
+        let (ty, value) = variant_parts(ctx.get_raw(0))?;
+        if value.is_null() { return Ok(Value::Null); }
+        let (payload, _) = value.variant_lengths(&ty)
+            .map_err(|e| tsql_udf_err(e.number, e.severity, e.state, &e.message))?;
+        Ok(Value::Integer(payload))
+    })?;
+
     reg_det(conn, "tsql_variant_property", 2, |ctx| {
-            let v_raw = ctx.get_raw(0);
+            let (bt, val) = variant_parts(ctx.get_raw(0))?;
             let prop_raw = ctx.get_raw(1);
-            if matches!(v_raw, ValueRef::Null) || matches!(prop_raw, ValueRef::Null) {
+            if val.is_null() || matches!(prop_raw, ValueRef::Null) {
                 return Ok(Value::Null);
             }
             let prop = value_ref_to_string(prop_raw).to_ascii_uppercase();
-            let (bt, val) = match v_raw {
-                ValueRef::Text(t) => {
-                    let s = String::from_utf8_lossy(t);
-                    SqlValue::decode_variant_json(&s).unwrap_or_else(|| {
-                        (
-                            SqlType::NVarChar(Some(s.chars().count().clamp(1, 4000) as u16)),
-                            SqlValue::String(s.into_owned()),
-                        )
-                    })
-                }
-                ValueRef::Integer(i) => (SqlType::Int, SqlValue::Int(i as i32)),
-                ValueRef::Real(f) => (SqlType::Float, SqlValue::Float(f)),
-                ValueRef::Blob(b) => (
-                    SqlType::VarBinary(Some(b.len().clamp(1, 8000) as u16)),
-                    SqlValue::Binary(b.to_vec()),
-                ),
-                ValueRef::Null => return Ok(Value::Null),
-            };
             let out = match prop.as_str() {
                 "BASETYPE" => Value::Text(bt.sql_server_name().to_string()),
                 "PRECISION" => Value::Integer(match bt {
@@ -1091,8 +1096,12 @@ pub(super) fn register_variant_udfs(conn: &Connection) -> rusqlite::Result<()> {
                     SqlType::SmallDateTime => 0,
                     _ => 0,
                 }),
-                "MAXLENGTH" => Value::Integer(bt.max_length_bytes() as i64),
-                "TOTALBYTES" => Value::Integer(2 + val.to_display_string().len() as i64),
+                "MAXLENGTH" if !matches!(bt, SqlType::Decimal { .. }) => Value::Integer(i64::from(bt.max_length_bytes())),
+                "MAXLENGTH" | "TOTALBYTES" => {
+                    let (payload, total) = val.variant_lengths(&bt)
+                        .map_err(|e| tsql_udf_err(e.number, e.severity, e.state, &e.message))?;
+                    Value::Integer(if prop == "MAXLENGTH" { payload } else { total })
+                }
                 "COLLATION" => {
                     if bt.is_string() {
                         Value::Text("SQL_Latin1_General_CP1_CI_AS".into())
@@ -1102,7 +1111,13 @@ pub(super) fn register_variant_udfs(conn: &Connection) -> rusqlite::Result<()> {
                 }
                 _ => Value::Null,
             };
-            Ok(out)
+            let (ty, value) = match out {
+                Value::Text(s) => (SqlType::NVarChar(Some(128)), SqlValue::String(s)),
+                Value::Integer(n) => (SqlType::Int, SqlType::Int.checked_integer(n)
+                    .map_err(|e| tsql_udf_err(e.number, e.severity, e.state, &e.message))?),
+                _ => return Ok(Value::Null),
+            };
+            Ok(Value::Text(SqlValue::encode_variant_json(&ty, &value)))
         },
     )?;
 

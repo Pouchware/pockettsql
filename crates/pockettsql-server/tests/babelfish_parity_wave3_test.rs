@@ -62,7 +62,7 @@ fn wave3_v071_functions_sysvars_dbcc_identity_insert_and_applock() {
     .unwrap();
 
     // 2. ERROR_LINE(): NULL outside CATCH, >= 1 inside CATCH
-    let rs_err_line = first_rs(
+    let rs_err_line = caught_result(
         sess.execute_batch(
             "DECLARE @outside INT = ERROR_LINE();
              DECLARE @inside INT;
@@ -1310,4 +1310,18 @@ async fn wave3_v074_live_tds_wire_tm_savepoint_and_reset() {
 
     let _ = sock.shutdown().await;
     srv_handle.abort();
+}
+
+// The failed SELECT publishes its schema before control reaches CATCH.
+fn caught_result(outputs: Vec<ExecOutput>) -> pockettsql_types::ResultSet {
+    let mut sets = outputs.into_iter().filter_map(|out| match out {
+        ExecOutput::ResultSet(rs) => Some(rs),
+        _ => None,
+    });
+    let failed = sets.next().expect("missing failed SELECT metadata");
+    assert_eq!(failed.columns.len(), 1);
+    assert!(failed.rows.is_empty());
+    let caught = sets.next().expect("missing handler result");
+    assert!(sets.next().is_none());
+    caught
 }

@@ -1122,6 +1122,19 @@ impl Session {
     }
 
     pub(super) fn run_bound_query(&mut self, bound: &pockettsql_binder::BoundQuery) -> Result<ResultSet, SqlError> {
+        let (rs, error) = self.read_bound_query(bound)?;
+        match error {
+            Some(error) => Err(error),
+            None => Ok(rs),
+        }
+    }
+
+    // Preparation failures precede metadata. Once stepping starts, the client
+    // can observe the schema and every complete row before a runtime error.
+    pub(super) fn read_bound_query(
+        &mut self,
+        bound: &pockettsql_binder::BoundQuery,
+    ) -> Result<(ResultSet, Option<SqlError>), SqlError> {
         if !self.tx_staged_ops.is_empty() {
             self.materialize_tx_to_sqlite()?;
         }
@@ -1139,24 +1152,24 @@ impl Session {
             .map_err(|e| self.map_sqlite_err(e))?;
 
         let mut rows = Vec::new();
-        while let Some(row) = rows_iter.next().map_err(|e| self.map_sqlite_err(e))? {
-            let mut vals = Vec::with_capacity(bound.columns.len());
-            for (idx, col) in bound.columns.iter().enumerate() {
-                let raw = row.get_ref(idx).map_err(|e| self.map_sqlite_err(e))?;
-                let extract_ty = if col.crypto_meta.is_some() {
-                    &SqlType::VarBinary(Some(8000))
-                } else {
-                    &col.sql_type
-                };
-                vals.push(sqlite_value_to_sql_value(raw, extract_ty)?);
+        let read = (|| -> Result<(), SqlError> {
+            while let Some(row) = rows_iter.next().map_err(|e| self.map_sqlite_err(e))? {
+                let mut vals = Vec::with_capacity(bound.columns.len());
+                for (idx, col) in bound.columns.iter().enumerate() {
+                    let raw = row.get_ref(idx).map_err(|e| self.map_sqlite_err(e))?;
+                    let extract_ty = if col.crypto_meta.is_some() {
+                        &SqlType::VarBinary(Some(8000))
+                    } else {
+                        &col.sql_type
+                    };
+                    vals.push(sqlite_value_to_sql_value(raw, extract_ty)?);
+                }
+                rows.push(vals);
             }
-            rows.push(vals);
-        }
 
-        Ok(ResultSet {
-            columns: bound.columns.clone(),
-            rows,
-        })
+            Ok(())
+        })();
+        Ok((ResultSet { columns: bound.columns.clone(), rows }, read.err()))
     }
 
     pub(super) fn run_bound_write(

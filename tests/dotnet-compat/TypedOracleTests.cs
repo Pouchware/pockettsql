@@ -688,7 +688,19 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
         }
         finally
         {
-            await Execute(master, $"DROP DATABASE [{db}]");
+            // Closing a non-pooled socket can precede server-side session cleanup.
+            for (int attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    await Execute(master, $"DROP DATABASE [{db}]");
+                    break;
+                }
+                catch (SqlException e) when (reference && e.Number == 3702 && attempt < 5)
+                {
+                    await Task.Delay(50 << attempt);
+                }
+            }
         }
     }
 

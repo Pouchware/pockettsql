@@ -2407,3 +2407,12 @@ on one connection. After inserting 7, a separate batch read (7,7),
 nested EXEC read (NULL,7) and inserted 8, then the next batch read (7,8).
 Preserve outer identity until connection reset and isolate nested execution.
 The prior trigger test incorrectly expected a NULL outer identity.
+
+### Failed projections
+
+Live SqlClient checks against SQL Server 2022 and 2025 confirm that a
+caught SELECT can publish metadata and complete rows before CATCH, even
+when the first step fails. Preserve that prefix at the user-facing SELECT
+boundary. Consumers of intermediate rowsets still propagate the error
+without exposing raw transformation inputs. Test zero and one prior row,
+division by zero and a failed conversion. Check compiled streaming separately.

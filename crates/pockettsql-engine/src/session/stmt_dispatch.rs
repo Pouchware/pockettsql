@@ -1076,9 +1076,9 @@ impl Session {
             None
         };
 
-        let (mut rs, bound_json_flags) = if let Some(planned_rs) = rs_opt.take() {
+        let (mut rs, bound_json_flags, read_error) = if let Some(planned_rs) = rs_opt.take() {
             self.drop_mstvf_temps(&mstvf_temps);
-            (planned_rs, None)
+            (planned_rs, None, None)
         } else {
             let rw_sel = pockettsql_planner::rewrite_select(eff_sel);
             let exec_sel = rw_sel.as_ref().unwrap_or(eff_sel);
@@ -1106,10 +1106,15 @@ impl Session {
             let b_json_flags = sel.for_json.as_ref().map(|_| {
                 bound.projection_semantics.iter().map(|info| info.raw_json).collect::<Vec<_>>()
             });
-            let rs_res = self.run_bound_query(&bound);
+            let rs_res = self.read_bound_query(&bound);
             self.drop_mstvf_temps(&mstvf_temps);
-            (rs_res?, b_json_flags)
+            let (rs, error) = rs_res?;
+            (rs, b_json_flags, error)
         };
+        // The raw rows are internal for serialized projections.
+        if (sel.for_json.is_some() || sel.for_xml.is_some()) && let Some(err) = &read_error {
+            return Err(err.clone());
+        }
         let count = rs.rows.len() as u64;
         if let Some(fj) = &sel.for_json {
             let fallback_flags;
@@ -1167,6 +1172,9 @@ impl Session {
             self.rowcount = count as i32;
         }
         outputs.push(ExecOutput::ResultSet(rs));
+        if let Some(err) = read_error {
+            return Err(err);
+        }
         if self.stats_io {
             self.emit_stats_io(first_select_table_name(eff_sel), count, outputs);
         }

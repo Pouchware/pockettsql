@@ -25,7 +25,7 @@ fn v062_babelfish_builtin_functions() {
          END;",
     )
     .unwrap();
-    let rs_ep = first_rs(
+    let rs_ep = caught_result(
         sess.execute_batch(
             "DECLARE @top NVARCHAR(128), @inner NVARCHAR(128);
              BEGIN TRY SELECT 1/0; END TRY BEGIN CATCH SET @top = ERROR_PROCEDURE(); END CATCH;
@@ -1174,3 +1174,17 @@ fn multi_object_drop_and_var_only_update() {
     assert_eq!(rs.rows[0][1], SqlValue::Int(1));
 }
 
+
+// The failed SELECT publishes its schema before control reaches CATCH.
+fn caught_result(outputs: Vec<ExecOutput>) -> pockettsql_types::ResultSet {
+    let mut sets = outputs.into_iter().filter_map(|out| match out {
+        ExecOutput::ResultSet(rs) => Some(rs),
+        _ => None,
+    });
+    let failed = sets.next().expect("missing failed SELECT metadata");
+    assert_eq!(failed.columns.len(), 1);
+    assert!(failed.rows.is_empty());
+    let caught = sets.next().expect("missing handler result");
+    assert!(sets.next().is_none());
+    caught
+}

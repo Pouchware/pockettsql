@@ -1613,3 +1613,29 @@ For each of 39 complementary scale pairs, exercise two signed random values
 and an equal pair, including zero at the scale endpoints. Compare order, IN
 and BETWEEN with BigInteger arithmetic (351 calls). These local models are
 independent checks, with live differential evidence still pending.
+
+### Text keys across native and SQLite execution
+
+Native joins previously reduced every declared collation to a single case
+flag. Case-sensitive keys retained trailing spaces, Turkish I folded as Latin
+I, and accent-insensitive comparisons retained accents. DISTINCT also
+discarded the source collation after projecting a column. Carry the resolved
+Collation through native plan metadata, scans, grouping, comparisons, joins,
+ordering, statistics and direct projections. Keep the collation-specific
+LIKE matcher separate from equality padding and parse escape syntax before
+folding. Older stored LIKE expressions still accept integer flags.
+
+For directly resolved columns, reject conflicting comparison domains before
+forming a native join or performing a write. Single-table DML previously
+lacked target alias metadata, and multi-table DML discarded it before
+binding WHERE. The local tests exercise explicit overrides, rejected writes,
+five text domains and repeated join hints. The SqlClient campaign additionally
+checks parameterized patterns and persisted survivors within the connection.
+
+Partial coverage only. Collation labels still need to propagate through
+derived expressions, subquery projections, CTEs, views and TDS metadata.
+Test database defaults and conflict severity/state live. Verify Unicode
+combining sequences, locale-specific weight tables, character ranges, CHAR
+padding and non-Unicode code pages. Regenerate old text statistics for
+updated frequency estimates. Existing SQLite index comparison functions
+remain unchanged. Hints do not establish physical plan selection.

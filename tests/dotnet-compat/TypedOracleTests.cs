@@ -612,6 +612,7 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
             await AlterLegality(conn, events);
             await FifoCost(conn, events);
             await GuidOrdering(conn, events);
+            await TextKeyCampaign(conn, events);
             await QuantifierCampaign(conn, events);
             await using var contender = new SqlConnection(settings.ConnectionString);
             await contender.OpenAsync();

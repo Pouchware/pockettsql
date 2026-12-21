@@ -1,7 +1,27 @@
 use super::backup_file::StagedFile;
 use super::*;
 
+fn stored_position(seq: u64) -> Result<i64, SqlError> {
+    i64::try_from(seq).map_err(|_| SqlError::internal("Archive sequence exceeds storage range"))
+}
+
+fn restore_position(conn: &Connection) -> Result<u64, SqlError> {
+    conn.query_row("SELECT archive_seq FROM __sys_restore_position WHERE id=1", [], |r| r.get::<_, i64>(0))
+        .and_then(|seq| u64::try_from(seq).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, seq)))
+        .map_err(|e| SqlError::internal(format!("Missing or invalid backup archive position: {e}")))
+}
+
 impl Instance {
+    pub fn advance_restore_position(conn: &Connection, seq: u64) -> Result<(), SqlError> {
+        let changed = conn.execute(
+            "UPDATE __sys_restore_position SET archive_seq=?1 WHERE id=1 AND archive_seq<?1", [stored_position(seq)?],
+        ).map_err(|e| SqlError::internal(format!("Restore position update failed: {e}")))?;
+        if changed != 1 {
+            return Err(SqlError::internal("Invalid restore sequence"));
+        }
+        Ok(())
+    }
+
     pub fn backup_database(&self, db_name: &str, dest_path: &str) -> Result<(), SqlError> {
         let canonical = self
             .resolve_database_name(db_name)?
@@ -11,15 +31,29 @@ impl Instance {
         let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(canonical.clone(), "sa")));
         let conn = self.open_raw_db(&canonical, rt)?;
         let backup_ts_ms = chrono::Utc::now().timestamp_millis();
-        conn.execute(
-            "INSERT OR REPLACE INTO __sys_backup_meta (id, backup_ts_utc_ms) VALUES (1, ?1)",
-            params![backup_ts_ms],
-        )
-        .map_err(|e| SqlError::internal(format!("Backup metadata update failed: {e}")))?;
+        let archive = self.wal_archiver();
+        let position = archive.position()?;
         let path = snapshot.path().to_str()
             .ok_or_else(|| SqlError::internal("Backup path is not UTF-8"))?;
         conn.execute("VACUUM INTO ?1", params![path])
             .map_err(|e| SqlError::internal(format!("Backup failed: {e}")))?;
+        if archive.position()? != position {
+            return Err(SqlError::internal("WAL advanced during backup. Retry the snapshot."));
+        }
+        // Write metadata only to the private snapshot. Concurrent backups must
+        // never overwrite one another's cutoffs on the live database.
+        {
+            let copy = Connection::open_with_flags(snapshot.path(), OpenFlags::SQLITE_OPEN_READ_WRITE)
+                .map_err(|e| SqlError::internal(format!("Open backup snapshot failed: {e}")))?;
+            copy.execute_batch("CREATE TABLE IF NOT EXISTS __sys_restore_position (
+                id INTEGER PRIMARY KEY CHECK(id=1), archive_seq INTEGER NOT NULL CHECK(archive_seq>=0)
+            )").map_err(|e| SqlError::internal(format!("Backup position schema failed: {e}")))?;
+            copy.execute("INSERT OR REPLACE INTO __sys_restore_position VALUES (1, ?1)", [stored_position(position)?])
+                .and_then(|_| copy.execute(
+                    "INSERT OR REPLACE INTO __sys_backup_meta (id, backup_ts_utc_ms) VALUES (1, ?1)",
+                    params![backup_ts_ms],
+                )).map_err(|e| SqlError::internal(format!("Backup metadata update failed: {e}")))?;
+        }
         if crate::tde::is_database_encrypted(&conn)? {
             let mk = self.tde_master_key().ok_or_else(|| {
                 SqlError::new(
@@ -56,6 +90,16 @@ impl Instance {
         src_path: &str,
         replace: bool,
     ) -> Result<i64, SqlError> {
+        self.restore_snapshot(db_name, src_path, replace, None).map(|(ts, _)| ts)
+    }
+
+    pub fn restore_snapshot(
+        &self,
+        db_name: &str,
+        src_path: &str,
+        replace: bool,
+        stop_at_ms: Option<i64>,
+    ) -> Result<(i64, u64), SqlError> {
         if matches!(
             db_name.to_ascii_lowercase().as_str(),
             "master" | "tempdb" | "model" | "msdb"
@@ -96,7 +140,7 @@ impl Instance {
                 src
             }
         };
-        let restore_res = (|| -> Result<i64, SqlError> {
+        let restore_res = (|| -> Result<(i64, u64), SqlError> {
             let src_conn =
                 Connection::open_with_flags(&open_path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(
                     |e| {
@@ -123,6 +167,21 @@ impl Instance {
                     format!("Backup file '{src_path}' failed integrity verification: {integrity}"),
                 ));
             }
+
+            let backup_ts_ms: i64 = src_conn.query_row(
+                "SELECT backup_ts_utc_ms FROM __sys_backup_meta WHERE id=1 AND backup_ts_utc_ms>0",
+                [], |r| r.get(0),
+            ).map_err(|e| SqlError::internal(format!("Invalid full backup metadata: {e}")))?;
+            let position = if stop_at_ms.is_some() {
+                let seq = restore_position(&src_conn)?;
+                if stop_at_ms.is_some_and(|stop| stop < backup_ts_ms)
+                    || seq > self.wal_archiver().position()? {
+                    return Err(SqlError::internal("Backup outside requested recovery range"));
+                }
+                seq
+            } else {
+                0
+            };
 
             let existing = self.resolve_database_name(db_name)?;
             if existing.is_some() && !replace {
@@ -154,13 +213,6 @@ impl Instance {
                     .run_to_completion(256, Duration::from_millis(5), None)
                     .map_err(|e| SqlError::internal(format!("Restore copy failed: {e}")))?;
             }
-            let backup_ts_ms: i64 = dst_conn
-                .query_row(
-                    "SELECT COALESCE((SELECT backup_ts_utc_ms FROM __sys_backup_meta WHERE id = 1), 0)",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap_or(0);
             let key = canonical.to_ascii_lowercase();
             let ver = self.db_catalog_version.fetch_add(1, Ordering::AcqRel) + 1;
             let dbs = self.list_databases()?;
@@ -168,7 +220,7 @@ impl Instance {
             self.initialized_dbs.lock().insert(key, ver);
             self.clear_query_store(&canonical);
             self.bump_db_schema_version(&canonical);
-            Ok(backup_ts_ms)
+            Ok((backup_ts_ms, position))
         })();
         drop(temp_plain_file);
         restore_res
@@ -225,7 +277,9 @@ impl Instance {
         let raw = fs::read_to_string(&src).map_err(|e| {
             SqlError::new(3201, 16, 1, format!("Cannot open backup device '{src_path}': {e}"))
         })?;
-        crate::replication::LogBackup::decode(&raw, &canonical, stop_at_ms)
+        let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(canonical.clone(), "sa")));
+        let conn = self.open_raw_db(&canonical, rt)?;
+        crate::replication::LogBackup::decode(&raw, &canonical, restore_position(&conn)?, stop_at_ms)
     }
 
     pub fn checkpoint_all_dbs(&self) -> usize {

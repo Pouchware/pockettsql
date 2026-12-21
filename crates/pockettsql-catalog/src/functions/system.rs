@@ -995,27 +995,16 @@ pub(super) fn register_variant_udfs(conn: &Connection) -> rusqlite::Result<()> {
             if matches!(raw, ValueRef::Null) {
                 return Ok(Value::Null);
             }
-            if let ValueRef::Text(t) = raw {
-                let s = String::from_utf8_lossy(t);
-                if SqlValue::decode_variant_json(&s).is_some() {
-                    return Ok(Value::Text(s.into_owned()));
-                }
-            }
             let spec = value_ref_to_string(ctx.get_raw(0));
-            let base_ty = SqlType::deserialize_spec(&spec).unwrap_or_else(|| match raw {
-                ValueRef::Integer(_) => SqlType::Int,
-                ValueRef::Real(_) => SqlType::Float,
-                ValueRef::Blob(b) => SqlType::VarBinary(Some(b.len().clamp(1, 8000) as u16)),
-                _ => SqlType::NVarChar(Some(4000)),
-            });
+            let base_ty = SqlType::deserialize_spec(&spec).ok_or_else(||
+                rusqlite::Error::UserFunctionError("Invalid sql_variant type descriptor".into()))?;
             let inner = match raw {
-                ValueRef::Integer(i) => match base_ty {
-                    SqlType::Bit => SqlValue::Bit(i != 0),
-                    SqlType::TinyInt => SqlValue::TinyInt(i as u8),
-                    SqlType::SmallInt => SqlValue::SmallInt(i as i16),
-                    SqlType::BigInt => SqlValue::BigInt(i),
-                    _ => SqlValue::Int(i as i32),
-                },
+                ValueRef::Integer(i) if base_ty.is_numeric() => SqlValue::BigInt(i)
+                    .coerce_numeric(&base_ty)
+                    .map_err(|e| rusqlite::Error::UserFunctionError(format!(
+                        "TSQL_ERR_{}_{}_{}:{}", e.number, e.severity, e.state, e.message
+                    ).into()))?,
+                ValueRef::Integer(i) => SqlValue::BigInt(i),
                 ValueRef::Real(f) => match base_ty {
                     SqlType::Real => SqlValue::Real(f as f32),
                     _ => SqlValue::Float(f),

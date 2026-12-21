@@ -14,6 +14,8 @@ public sealed partial class TypedOracleTests
         {
             var events = new List<string>();
             foreach (var query in new[] {
+                "SELECT CAST(CAST(N'{\"t\":\"INT\",\"v\":\"47\"}' AS sql_variant) AS nvarchar(80)),CAST(SQL_VARIANT_PROPERTY(CAST(N'{\"t\":\"INT\",\"v\":\"47\"}' AS sql_variant),'BaseType') AS nvarchar(30)),CAST(SQL_VARIANT_PROPERTY(CAST(1 AS smallint),'BaseType') AS nvarchar(30)),CAST(SQL_VARIANT_PROPERTY(CAST('abc' AS varchar(50)),'MaxLength') AS int)",
+                "SELECT CAST(0x00FF41 AS sql_variant),CAST(CAST(0x00FF41 AS sql_variant) AS varbinary(8)),CAST(CAST(CAST(N'{\"t\":\"INT\",\"v\":\"47\"}' AS sql_variant) AS sql_variant) AS nvarchar(80))",
                 "SELECT TRY_CONVERT(bit,'9223372036854775808'),TRY_CONVERT(bit,'99999999999999999999999999999999999999999'),TRY_CONVERT(bit,'+'),TRY_CONVERT(bit,'-'),TRY_CONVERT(bit,'+2'),TRY_CONVERT(bit,'-0'),TRY_CONVERT(bit,'  TRUE  '),TRY_CONVERT(bit,'1.0'),TRY_CONVERT(bit,'1e2'),TRY_CONVERT(bit,'-00000000000000000000000000000000000000000000000000000')",
                 "SELECT TRY_CONVERT(bit,CHAR(9)+'1'),TRY_CONVERT(bit,'1'+CHAR(9)),TRY_CONVERT(bit,CHAR(9)),TRY_CONVERT(bit,'+   2'),TRY_CONVERT(bit,'-  00'),TRY_CONVERT(bit,'  '),TRY_CONVERT(bit,'1 0')",
                 "SELECT ISNULL(CAST(NULL AS bit),'2'),ISNULL(CAST(NULL AS bit),'-1'),CAST(0.1 AS bit),CAST(-0.1 AS bit),CAST(0.0 AS bit)",

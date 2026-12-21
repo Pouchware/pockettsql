@@ -840,9 +840,8 @@ pub fn normalize_literal_for_column(
     if matches!(target_col, SqlType::SqlVariant) {
         let be = lower_expr(expr, ctx, scope)?;
         if !matches!(be.sql_type, SqlType::SqlVariant | SqlType::Null) {
-            let spec_idx = ctx.push_param(SqlValue::String(be.sql_type.serialize_spec()));
             return Ok(BoundExpr {
-                sql: format!("tsql_variant_pack(?{spec_idx}, {})", be.sql),
+                sql: super::pack_variant(ctx, &be.sql_type, &be.sql),
                 sql_type: SqlType::SqlVariant,
                 nullable: be.nullable,
             });

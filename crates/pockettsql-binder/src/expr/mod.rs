@@ -202,6 +202,16 @@ pub(crate) fn branch_sql(sql: String, source: &SqlType, target: &SqlType) -> Str
     sql
 }
 
+// Only the declared source type can identify an already packed variant.
+// User text may itself be a perfectly valid storage envelope.
+fn pack_variant(ctx: &mut BindContext<'_>, ty: &SqlType, sql: &str) -> String {
+    if matches!(ty, SqlType::SqlVariant | SqlType::Null) {
+        return sql.to_owned();
+    }
+    let spec = ctx.push_param(SqlValue::String(ty.serialize_spec()));
+    format!("tsql_variant_pack(?{spec}, {sql})")
+}
+
 // Convert only the selected value. Wrapping the complete expression preserves
 // CASE/COALESCE short-circuiting, including conversion failures in unused arms.
 fn conditional_result(
@@ -1154,9 +1164,8 @@ fn lower_value(
             let sql_type = &eff_sql_type;
             let inner = lower_expr(input, ctx, scope)?;
             if *sql_type == SqlType::SqlVariant {
-                let src_spec = ctx.push_param(SqlValue::String(inner.sql_type.serialize_spec()));
                 return Ok(BoundExpr {
-                    sql: format!("tsql_variant_pack(?{src_spec}, {})", inner.sql),
+                    sql: pack_variant(ctx, &inner.sql_type, &inner.sql),
                     sql_type: SqlType::SqlVariant,
                     nullable: true,
                 });

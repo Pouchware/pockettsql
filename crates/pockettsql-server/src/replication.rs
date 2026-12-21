@@ -235,9 +235,16 @@ impl RaftStore {
     }
 
     fn load(&self) -> std::io::Result<RaftState> {
-        let guard = self.conn.lock().map_err(|_| std::io::Error::other("Raft store lock poisoned"))?;
-        if guard.query_row("SELECT EXISTS(SELECT 1 FROM raft_pending)", [], |r| r.get::<_, bool>(0))
-            .map_err(std::io::Error::other)? {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| std::io::Error::other("Raft store lock poisoned"))?;
+        if guard
+            .query_row("SELECT EXISTS(SELECT 1 FROM raft_pending)", [], |r| {
+                r.get::<_, bool>(0)
+            })
+            .map_err(std::io::Error::other)?
+        {
             return Err(std::io::Error::other(
                 "Interrupted Raft apply. Restore a consistent database and Raft state before restarting.",
             ));
@@ -389,7 +396,8 @@ fn apply_entry(engine: &Engine, entry: LogEntry) -> Result<(), SqlError> {
 struct ReplicateRequest {
     db: String,
     sql: String,
-    reply: oneshot::Sender<Result<(), SqlError>>,
+    pending: bool,
+    reply: oneshot::Sender<Result<u64, SqlError>>,
 }
 
 pub struct ClusterNode {
@@ -502,7 +510,7 @@ impl ClusterNode {
                         }
                     }
                     Some(req) = rep_rx.recv() => {
-                        let res = coord_node.handle_client_replicate(&peers, req.db, req.sql).await;
+                        let res = coord_node.handle_client_replicate(&peers, req.db, req.sql, req.pending).await;
                         let _ = req.reply.send(res);
                     }
                     _ = hb_ticker.tick() => {
@@ -573,7 +581,9 @@ impl ClusterNode {
     }
 
     pub fn compact_to_snapshot(&self) -> Result<u64, SqlError> {
-        if self.failed.load(Ordering::Acquire) { return Err(SqlError::internal("Raft node requires recovery")); }
+        if self.failed.load(Ordering::Acquire) {
+            return Err(SqlError::internal("Raft node requires recovery"));
+        }
         let _gate = self
             .inbound
             .try_lock()
@@ -729,9 +739,15 @@ impl ClusterNode {
         peers: &[(u64, SocketAddr)],
         db: String,
         sql: String,
-    ) -> Result<(), SqlError> {
-        let target_idx = {
+        pending: bool,
+    ) -> Result<u64, SqlError> {
+        let (target_idx, target_term) = {
             let mut s = self.state.lock().unwrap();
+            if self.failed.load(Ordering::Acquire) || s.applying {
+                return Err(SqlError::internal(
+                    "Raft node is not ready for another write",
+                ));
+            }
             if s.role != ClusterRole::Leader {
                 return Err(SqlError::new(
                     3906,
@@ -749,12 +765,14 @@ impl ClusterNode {
                 index: next_idx,
                 db,
                 sql,
-                applied_locally: true,
+                applied_locally: !pending,
             });
-            s.last_applied = s.last_applied.max(next_idx);
+            // Until a quorum decides the entry, another local write cannot
+            // safely build on it. An interrupted vote must require recovery.
+            s.applying = true;
             self.persist(&s, false)
                 .map_err(|e| SqlError::internal(e.to_string()))?;
-            next_idx
+            (next_idx, term)
         };
 
         let quorum = (self.total_nodes / 2) + 1;
@@ -770,12 +788,10 @@ impl ClusterNode {
 
         let committed = {
             let mut s = self.state.lock().unwrap();
-            if s.role != ClusterRole::Leader {
-                return Err(SqlError::new(
-                    3906,
-                    16,
-                    1,
-                    "Leadership lost during replication.",
+            if s.role != ClusterRole::Leader || s.current_term != target_term {
+                self.stop_for_recovery();
+                return Err(SqlError::internal(
+                    "Leadership lost during replication, write outcome unknown",
                 ));
             }
             let mut match_count = 1usize;
@@ -785,7 +801,11 @@ impl ClusterNode {
                 }
             }
             if match_count >= quorum {
-                s.commit_index = s.commit_index.max(target_idx);
+                s.commit_index = target_idx;
+                if !pending {
+                    s.last_applied = target_idx;
+                    s.applying = false;
+                }
                 self.persist(&s, false)
                     .map_err(|e| SqlError::internal(e.to_string()))?;
                 true
@@ -795,15 +815,16 @@ impl ClusterNode {
         };
 
         if !committed {
+            self.stop_for_recovery();
             return Err(SqlError::internal(
-                "Failed to replicate write to Raft majority quorum.",
+                "Raft quorum unavailable. Write outcome unknown, recovery required.",
             ));
         }
 
         if !peers.is_empty() {
             let _ = self.broadcast_append_entries(peers).await;
         }
-        Ok(())
+        Ok(target_idx)
     }
 
     async fn broadcast_append_entries(&self, peers: &[(u64, SocketAddr)]) -> usize {
@@ -921,7 +942,10 @@ impl ClusterNode {
                     return 0;
                 }
                 let mut s = self.state.lock().unwrap();
-                if ok {
+                if s.current_term != term || s.role != ClusterRole::Leader {
+                    return 0;
+                }
+                if ok && r_term == term {
                     let matched = resp
                         .get("match_index")
                         .and_then(|v| v.as_u64())
@@ -935,12 +959,33 @@ impl ClusterNode {
                         .get("match_index")
                         .and_then(|v| v.as_u64())
                         .unwrap_or(0);
-                    let next_back = (peer_last + 1).min(prev_idx).max(1);
+                    let next_back = peer_last.saturating_add(1).min(prev_idx).max(1);
                     s.next_index.insert(pid, next_back);
                 }
             }
         }
         acks
+    }
+}
+
+impl ClusterNode {
+    fn stop_for_recovery(&self) {
+        self.failed.store(true, Ordering::Release);
+        self.is_leader_flag.store(false, Ordering::Release);
+    }
+
+    fn request_vote_for_write(&self, db: &str, sql: &str, pending: bool) -> Result<u64, SqlError> {
+        let (tx, rx) = oneshot::channel();
+        self.rep_tx
+            .send(ReplicateRequest {
+                db: db.to_owned(),
+                sql: sql.to_owned(),
+                pending,
+                reply: tx,
+            })
+            .map_err(|_| SqlError::internal("Raft coordinator channel closed."))?;
+        rx.blocking_recv()
+            .map_err(|_| SqlError::internal("Raft replication response dropped."))?
     }
 }
 
@@ -950,16 +995,28 @@ impl ReplicationHook for ClusterNode {
     }
 
     fn replicate_write(&self, db: &str, sql: &str) -> Result<(), SqlError> {
-        let (tx, rx) = oneshot::channel();
-        self.rep_tx
-            .send(ReplicateRequest {
-                db: db.to_string(),
-                sql: sql.to_string(),
-                reply: tx,
-            })
-            .map_err(|_| SqlError::internal("Raft coordinator channel closed."))?;
-        rx.blocking_recv()
-            .map_err(|_| SqlError::internal("Raft replication response dropped."))?
+        self.request_vote_for_write(db, sql, false).map(|_| ())
+    }
+
+    fn replicate_pending(&self, db: &str, sql: &str) -> Result<Option<u64>, SqlError> {
+        self.request_vote_for_write(db, sql, true).map(Some)
+    }
+
+    fn finish_local_commit(&self, index: u64, committed: bool) -> Result<(), SqlError> {
+        let mut s = self.state.lock().unwrap();
+        if !committed || !s.applying || s.commit_index != index || s.last_log_index() != index {
+            self.stop_for_recovery();
+            return Err(SqlError::internal(
+                "Raft commit and local storage disagree. Recovery required.",
+            ));
+        }
+        if let Some(last) = s.log.last_mut() {
+            last.applied_locally = true;
+        }
+        s.last_applied = index;
+        s.applying = false;
+        self.persist(&s, false)
+            .map_err(|e| SqlError::internal(e.to_string()))
     }
 }
 
@@ -976,7 +1033,7 @@ async fn handle_rpc_conn(stream: TcpStream, node: Arc<ClusterNode>) -> std::io::
     };
     let msg_type = msg.get("type").and_then(|v| v.as_str()).unwrap_or("");
     let inbound = node.inbound.lock().await;
-    if node.failed.load(Ordering::Acquire) {
+    if node.failed.load(Ordering::Acquire) || node.state.lock().unwrap().applying {
         return Err(std::io::Error::other("Raft storage unavailable"));
     }
     let resp = match msg_type {
@@ -1503,6 +1560,93 @@ mod follower_tests {
         drop(reader);
         drop(engine);
         drop(node);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod leader_vote_tests {
+    use super::*;
+
+    async fn leader(
+        dir: &Path,
+        peers: Vec<(u64, SocketAddr)>,
+    ) -> (Arc<ClusterNode>, watch::Sender<bool>) {
+        let (stop, rx) = watch::channel(false);
+        let node = ClusterNode::start(
+            ClusterConfig {
+                node_id: 1,
+                listen_addr: "127.0.0.1:0".parse().unwrap(),
+                peers,
+                state_dir: Some(dir.join("raft")),
+            },
+            Instance::open_dir(dir.join("db")).unwrap(),
+            rx,
+        )
+        .await
+        .unwrap();
+        {
+            let mut s = node.state.lock().unwrap();
+            s.role = ClusterRole::Leader;
+            s.current_term = 1;
+            node.persist(&s, false).unwrap();
+        }
+        (node, stop)
+    }
+
+    #[tokio::test]
+    async fn local_confirmation_closes_the_durable_vote() {
+        let dir = std::env::temp_dir().join(format!("pql-vote-{}", std::process::id()));
+        let (node, stop) = leader(&dir, vec![]).await;
+        let idx = node
+            .handle_client_replicate(&[], "master".into(), "SELECT 1".into(), true)
+            .await
+            .unwrap();
+        assert_eq!(node.commit_index(), idx);
+        assert_eq!(node.state.lock().unwrap().last_applied, 0);
+        let store = node.store.as_ref().unwrap();
+        assert!(store.load().is_err());
+        assert!(node.compact_to_snapshot().is_err());
+        node.finish_local_commit(idx, true).unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.last_applied, idx);
+        assert!(loaded.log[0].applied_locally);
+        stop.send(true).unwrap();
+        drop(node);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn lost_quorum_never_publishes_a_private_write_or_accepts_a_later_one() {
+        let dir = std::env::temp_dir().join(format!("pql-noquorum-{}", std::process::id()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (node, stop) = leader(&dir, vec![(2, addr)]).await;
+        drop(listener);
+        let instance = node.instance.clone();
+        let engine = Engine::new(instance.clone());
+        let mut session = engine.open_session("master", "sa").unwrap();
+        session.execute_batch("CREATE TABLE t(i INT)").unwrap();
+        instance.set_replication_hook(Some(node.clone()));
+        tokio::task::spawn_blocking(move || {
+            let e = session.execute_batch("INSERT t VALUES(1)").unwrap_err();
+            assert!(e.message.contains("quorum"), "{e}");
+            assert!(session.execute_batch("INSERT t VALUES(2)").is_err());
+            let result = session.execute_batch("SELECT i FROM t").unwrap();
+            let pockettsql_types::ExecOutput::ResultSet(rows) = &result[0] else {
+                panic!()
+            };
+            assert!(rows.rows.is_empty());
+        })
+        .await
+        .unwrap();
+        assert!(!node.is_leader());
+        assert_eq!(node.commit_index(), 0);
+        assert_eq!(node.state.lock().unwrap().last_applied, 0);
+        assert!(node.store.as_ref().unwrap().load().is_err());
+        instance.set_replication_hook(None);
+        stop.send(true).unwrap();
+        drop((node, engine, instance));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

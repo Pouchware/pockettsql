@@ -20,6 +20,17 @@ pub struct WalEntry {
 pub trait ReplicationHook: Send + Sync {
     fn is_leader(&self) -> bool;
     fn replicate_write(&self, db: &str, sql: &str) -> Result<(), SqlError>;
+
+    /// An engine-owned storage transaction is still open. A durable
+    /// coordinator can defer advancing its applied position until completion.
+    fn replicate_pending(&self, db: &str, sql: &str) -> Result<Option<u64>, SqlError> {
+        self.replicate_write(db, sql)?;
+        Ok(None)
+    }
+
+    fn finish_local_commit(&self, _index: u64, _committed: bool) -> Result<(), SqlError> {
+        Ok(())
+    }
 }
 
 /// Append-only JSON-lines WAL archiver supporting Point-In-Time Recovery (`RESTORE ... WITH STOPAT`).

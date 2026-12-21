@@ -1820,66 +1820,12 @@ fn execute_tds_request(
         },
         PacketType::TransactionManager => {
             let body = skip_all_headers(&payload);
-            if body.len() >= 2 {
-                let req_type = u16::from_le_bytes([body[0], body[1]]);
-                let parse_tm_name = |slice: &[u8]| -> Option<String> {
-                    let byte_len = *slice.first()? as usize;
-                    if byte_len == 0 || slice.len() < 1 + byte_len {
-                        return None;
-                    }
-                    let units: Vec<u16> = slice[1..1 + byte_len]
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|c| u16::from_le_bytes(*c))
-                        .collect();
-                    Some(String::from_utf16_lossy(&units))
-                };
-                let res = match req_type {
-                    0 => {
-                        // TM_GET_DTC_ADDRESS: return empty DTC payload + DONE cleanly.
-                        Ok(())
-                    }
-                    5 => s.begin_tx().map(|_| {
-                        let tx_desc = [1u8, 0, 0, 0, 0, 0, 0, 0];
-                        encode_envchange_bytes(&mut resp, 8, &tx_desc, &[]);
-                    }),
-                    7 => s.commit_tx().map(|_| {
-                        let tx_desc = [1u8, 0, 0, 0, 0, 0, 0, 0];
-                        encode_envchange_bytes(&mut resp, 9, &[], &tx_desc);
-                    }),
-                    8 => {
-                        let savepoint = body.get(2..).and_then(parse_tm_name);
-                        s.rollback_tx(savepoint.as_deref()).map(|_| {
-                            if savepoint.is_none() {
-                                let tx_desc = [1u8, 0, 0, 0, 0, 0, 0, 0];
-                                encode_envchange_bytes(&mut resp, 10, &[], &tx_desc);
-                            }
-                        })
-                    }
-                    9 => match body.get(2..).and_then(parse_tm_name) {
-                        Some(sp_name) if !sp_name.is_empty() => s.save_tx(&sp_name),
-                        _ => Err(SqlError::new(
-                            3900,
-                            16,
-                            1,
-                            "Savepoint request with empty name.",
-                        )),
-                    },
-                    other => {
-                        warn!(other, "Unsupported TM request type");
-                        Ok(())
-                    }
-                };
-                match res {
-                    Ok(()) => encode_done(&mut resp, 0xFD, 0x0000, 0x0000, 0),
-                    Err(err) => {
-                        encode_error(&mut resp, &err);
-                        encode_done(&mut resp, 0xFD, 0x0002, 0x0000, 0);
-                    }
+            match crate::transaction::execute(s, body, &mut resp) {
+                Ok(()) => encode_done(&mut resp, 0xFD, 0x0000, 0x0000, 0),
+                Err(err) => {
+                    encode_error(&mut resp, &err);
+                    encode_done(&mut resp, 0xFD, 0x0002, 0, 0);
                 }
-            } else {
-                encode_done(&mut resp, 0xFD, 0x0000, 0x0000, 0);
             }
         }
         PacketType::Attention => {

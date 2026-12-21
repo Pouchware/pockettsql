@@ -932,10 +932,7 @@ impl Session {
                     Some(n) => self.resolve_tran_name(n)?,
                     None => None,
                 };
-                if self.trancount == 0 {
-                    self.outer_tx_name = resolved;
-                }
-                self.begin_tx()?;
+                self.begin_named_tx(resolved.as_deref(), None)?;
                 Ok(FlowSignal::None)
             }
             Stmt::CommitTran { name } => {

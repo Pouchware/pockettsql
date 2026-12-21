@@ -2054,6 +2054,17 @@ impl Session {
                     )));
                     return Ok(FlowSignal::None);
                 }
+                // Validate and snapshot the replay source before replacing the destination.
+                let replay_entries = if let Some(stop_str) = stop_at {
+                    let stop_ms = pockettsql_catalog::parse_stop_at_utc_ms(stop_str)?;
+                    let archive = self.instance.wal_archiver();
+                    if !archive.is_enabled() {
+                        return Err(SqlError::internal("STOPAT requires WAL archiving"));
+                    }
+                    archive.entries_between(&canonical, i64::MIN, stop_ms)?
+                } else {
+                    Vec::new()
+                };
                 let backup_ts_ms = self
                     .instance
                     .restore_database_with_ts(name, disk_path, *replace)?;
@@ -2061,22 +2072,18 @@ impl Session {
                     .instance
                     .resolve_database_name(name)?
                     .unwrap_or(canonical);
-                if let Some(stop_str) = stop_at {
-                    let stop_ms = pockettsql_catalog::parse_stop_at_utc_ms(stop_str)?;
-                    let entries = self
-                        .instance
-                        .wal_archiver()
-                        .entries_between(&canonical, backup_ts_ms, stop_ms)?;
-                    if !entries.is_empty() {
-                        let mut replay = Self::new_replay_session(
-                            Arc::clone(&self.instance),
-                            &canonical,
-                            Arc::clone(&self.metrics),
-                            Arc::clone(&self.parse_cache),
-                        )?;
-                        for entry in entries {
-                            replay.execute_batch(&entry.sql)?;
-                        }
+                let mut entries = replay_entries.into_iter()
+                    .filter(|entry| entry.ts_utc_ms > backup_ts_ms).peekable();
+                if entries.peek().is_some() {
+                    self.instance.set_database_restoring(&canonical, true);
+                    let mut replay = Self::new_replay_session(
+                        Arc::clone(&self.instance),
+                        &canonical,
+                        Arc::clone(&self.metrics),
+                        Arc::clone(&self.parse_cache),
+                    )?;
+                    for entry in entries {
+                        replay.execute_batch(&entry.sql)?;
                     }
                 }
                 self.instance.set_database_restoring(&canonical, !*recovery);

@@ -1,14 +1,13 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::{DateTime, NaiveDateTime, Utc};
-use pockettsql_types::SqlError;
 use parking_lot::Mutex;
-use serde_json::{Value, json};
+use pockettsql_types::SqlError;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WalEntry {
     pub seq: u64,
     pub ts_utc_ms: i64,
@@ -26,33 +25,68 @@ pub trait ReplicationHook: Send + Sync {
 /// Append-only JSON-lines WAL archiver supporting Point-In-Time Recovery (`RESTORE ... WITH STOPAT`).
 pub struct WalArchiver {
     dir: Option<PathBuf>,
-    seq: AtomicU64,
-    write_lock: Mutex<()>,
+    state: Mutex<ArchiveState>,
+}
+
+#[derive(Default, PartialEq)]
+struct ArchiveState {
+    seq: u64,
+    bytes: u64,
+    poisoned: bool,
+}
+
+impl WalEntry {
+    fn validate(&self) -> Result<(), SqlError> {
+        if self.seq == 0 || self.db.trim().is_empty() || self.sql.trim().is_empty() {
+            return Err(SqlError::internal("Invalid WAL entry"));
+        }
+        Ok(())
+    }
+}
+
+fn archive_error(e: impl std::fmt::Display) -> SqlError {
+    SqlError::internal(format!("WAL archive: {e}"))
+}
+
+fn scan(dir: &Path, mut visit: impl FnMut(WalEntry)) -> Result<ArchiveState, SqlError> {
+    let mut state = ArchiveState::default();
+    let file = match File::open(dir.join("wal_archive.jsonl")) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(state),
+        Err(e) => return Err(archive_error(e)),
+    };
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).map_err(archive_error)?;
+        if n == 0 {
+            return Ok(state);
+        }
+        if !line.ends_with('\n') {
+            return Err(archive_error("incomplete record"));
+        }
+        let entry: WalEntry = serde_json::from_str(&line).map_err(archive_error)?;
+        entry.validate()?;
+        if state.seq.checked_add(1) != Some(entry.seq) {
+            return Err(archive_error("missing or out-of-order sequence"));
+        }
+        state.bytes += n as u64;
+        state.seq = entry.seq;
+        visit(entry);
+    }
 }
 
 impl WalArchiver {
     pub fn new(dir: Option<PathBuf>) -> Result<Self, SqlError> {
-        let mut max_seq = 0u64;
-        if let Some(d) = &dir {
-            fs::create_dir_all(d)
-                .map_err(|e| SqlError::internal(format!("Failed to create WAL archive dir: {e}")))?;
-            let path = d.join("wal_archive.jsonl");
-            if path.exists() {
-                let f = File::open(&path)
-                    .map_err(|e| SqlError::internal(format!("Failed to read WAL archive: {e}")))?;
-                for line in BufReader::new(f).lines().map_while(Result::ok) {
-                    if let Ok(v) = serde_json::from_str::<Value>(&line)
-                        && let Some(s) = v.get("seq").and_then(|x| x.as_u64())
-                    {
-                        max_seq = max_seq.max(s);
-                    }
-                }
-            }
+        let mut state = ArchiveState::default();
+        if let Some(path) = &dir {
+            fs::create_dir_all(path).map_err(archive_error)?;
+            state = scan(path, |_| {})?;
         }
         Ok(Self {
             dir,
-            seq: AtomicU64::new(max_seq),
-            write_lock: Mutex::new(()),
+            state: Mutex::new(state),
         })
     }
 
@@ -72,122 +106,74 @@ impl WalArchiver {
         if trimmed.is_empty() {
             return Ok(0);
         }
-        let seq = self.seq.fetch_add(1, Ordering::AcqRel) + 1;
-        let ts_utc_ms = Utc::now().timestamp_millis();
-        let line = json!({
-            "seq": seq,
-            "ts_utc_ms": ts_utc_ms,
-            "db": db,
-            "sql": trimmed,
-        })
-        .to_string();
-        let _guard = self.write_lock.lock();
-        let path = dir.join("wal_archive.jsonl");
+        let mut state = self.state.lock();
+        if state.poisoned {
+            return Err(archive_error("previous write failed"));
+        }
+        let seq = state
+            .seq
+            .checked_add(1)
+            .ok_or_else(|| archive_error("sequence exhausted"))?;
+        let entry = WalEntry {
+            seq,
+            ts_utc_ms: Utc::now().timestamp_millis(),
+            db: db.into(),
+            sql: trimmed.into(),
+        };
+        entry.validate()?;
+        let mut line = serde_json::to_vec(&entry).map_err(archive_error)?;
+        line.push(b'\n');
         let mut file = OpenOptions::new()
-            .create(true)
+            .create(state.seq == 0)
             .append(true)
-            .open(&path)
-            .map_err(|e| SqlError::internal(format!("WAL archive open failed: {e}")))?;
-        writeln!(file, "{line}")
-            .map_err(|e| SqlError::internal(format!("WAL archive write failed: {e}")))?;
-        file.sync_data()
-            .map_err(|e| SqlError::internal(format!("WAL archive fsync failed: {e}")))?;
+            .open(dir.join("wal_archive.jsonl"))
+            .map_err(archive_error)?;
+        if file.metadata().map_err(archive_error)?.len() != state.bytes {
+            return Err(archive_error("archive size changed"));
+        }
+        if let Err(e) = file.write_all(&line).and_then(|_| file.sync_data()) {
+            state.poisoned = true;
+            return Err(archive_error(e));
+        }
+        state.seq = seq;
+        state.bytes += line.len() as u64;
         Ok(seq)
     }
 
-    /// Return all archived writes for `db` strictly after `after_ts_ms` and up to `stop_at_ms` (inclusive).
+    fn matching(
+        &self,
+        db: &str,
+        include: impl Fn(&WalEntry) -> bool,
+    ) -> Result<Vec<WalEntry>, SqlError> {
+        let Some(dir) = &self.dir else {
+            return Ok(Vec::new());
+        };
+        let state = self.state.lock();
+        let mut entries = Vec::new();
+        let observed = scan(dir, |entry| {
+            if entry.db.eq_ignore_ascii_case(db) && include(&entry) {
+                entries.push(entry);
+            }
+        })?;
+        if observed != *state {
+            return Err(archive_error("archive changed or incomplete"));
+        }
+        Ok(entries)
+    }
+
     pub fn entries_between(
         &self,
         db: &str,
         after_ts_ms: i64,
         stop_at_ms: i64,
     ) -> Result<Vec<WalEntry>, SqlError> {
-        let Some(dir) = &self.dir else {
-            return Ok(Vec::new());
-        };
-        let path = dir.join("wal_archive.jsonl");
-        if !path.exists() {
-            return Ok(Vec::new());
-        }
-        let _guard = self.write_lock.lock();
-        let f = File::open(&path)
-            .map_err(|e| SqlError::internal(format!("WAL archive read failed: {e}")))?;
-        let mut entries = Vec::new();
-        for line in BufReader::new(f).lines().map_while(Result::ok) {
-            let Ok(v) = serde_json::from_str::<Value>(&line) else {
-                continue;
-            };
-            let Some(entry_db) = v.get("db").and_then(|x| x.as_str()) else {
-                continue;
-            };
-            if !entry_db.eq_ignore_ascii_case(db) {
-                continue;
-            }
-            let Some(ts) = v.get("ts_utc_ms").and_then(|x| x.as_i64()) else {
-                continue;
-            };
-            if ts <= after_ts_ms || ts > stop_at_ms {
-                continue;
-            }
-            let seq = v.get("seq").and_then(|x| x.as_u64()).unwrap_or(0);
-            let sql = v
-                .get("sql")
-                .and_then(|x| x.as_str())
-                .unwrap_or("")
-                .to_string();
-            entries.push(WalEntry {
-                seq,
-                ts_utc_ms: ts,
-                db: entry_db.to_string(),
-                sql,
-            });
-        }
-        entries.sort_by_key(|e| (e.ts_utc_ms, e.seq));
-        Ok(entries)
+        self.matching(db, |e| {
+            e.ts_utc_ms > after_ts_ms && e.ts_utc_ms <= stop_at_ms
+        })
     }
 
-    /// Return all archived writes for `db` strictly after `after_seq`.
     pub fn entries_after_seq(&self, db: &str, after_seq: u64) -> Result<Vec<WalEntry>, SqlError> {
-        let Some(dir) = &self.dir else {
-            return Ok(Vec::new());
-        };
-        let path = dir.join("wal_archive.jsonl");
-        if !path.exists() {
-            return Ok(Vec::new());
-        }
-        let _guard = self.write_lock.lock();
-        let f = File::open(&path)
-            .map_err(|e| SqlError::internal(format!("WAL archive read failed: {e}")))?;
-        let mut entries = Vec::new();
-        for line in BufReader::new(f).lines().map_while(Result::ok) {
-            let Ok(v) = serde_json::from_str::<Value>(&line) else {
-                continue;
-            };
-            let Some(entry_db) = v.get("db").and_then(|x| x.as_str()) else {
-                continue;
-            };
-            if !entry_db.eq_ignore_ascii_case(db) {
-                continue;
-            }
-            let seq = v.get("seq").and_then(|x| x.as_u64()).unwrap_or(0);
-            if seq <= after_seq {
-                continue;
-            }
-            let ts = v.get("ts_utc_ms").and_then(|x| x.as_i64()).unwrap_or(0);
-            let sql = v
-                .get("sql")
-                .and_then(|x| x.as_str())
-                .unwrap_or("")
-                .to_string();
-            entries.push(WalEntry {
-                seq,
-                ts_utc_ms: ts,
-                db: entry_db.to_string(),
-                sql,
-            });
-        }
-        entries.sort_by_key(|e| (e.seq, e.ts_utc_ms));
-        Ok(entries)
+        self.matching(db, |e| e.seq > after_seq)
     }
 }
 
@@ -217,4 +203,84 @@ pub fn parse_stop_at_utc_ms(s: &str) -> Result<i64, SqlError> {
         1,
         format!("Invalid STOPAT date/time format: '{s}'."),
     ))
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct LogBackup {
+    pub database: String,
+    pub from_seq: u64,
+    pub to_seq: u64,
+    pub entries: Vec<WalEntry>,
+}
+
+impl LogBackup {
+    pub fn decode(raw: &str, db: &str, stop: Option<i64>) -> Result<Vec<WalEntry>, SqlError> {
+        let mut backup: Self = serde_json::from_str(raw).map_err(archive_error)?;
+        if !backup.database.eq_ignore_ascii_case(db) {
+            return Err(archive_error("wrong database"));
+        }
+        // Other databases may occupy intervening global sequence numbers.
+        let mut prev = backup.from_seq;
+        for entry in &backup.entries {
+            entry.validate()?;
+            if !entry.db.eq_ignore_ascii_case(db) || entry.seq <= prev {
+                return Err(archive_error("invalid backup entry"));
+            }
+            prev = entry.seq;
+        }
+        if prev != backup.to_seq {
+            return Err(archive_error("incomplete backup range"));
+        }
+        if let Some(limit) = stop {
+            backup.entries.retain(|e| e.ts_utc_ms <= limit);
+        }
+        Ok(backup.entries)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn archive_rejects_damage_before_filtering_and_on_reopen() {
+        let dir = std::env::temp_dir().join(format!(
+            "pql-wal-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_micros()
+        ));
+        let wal = WalArchiver::new(Some(dir.clone())).unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| wal.append("db", "INSERT INTO t VALUES (1)").unwrap());
+            }
+        });
+        let path = dir.join("wal_archive.jsonl");
+        let original = fs::read(&path).unwrap();
+        assert_eq!(wal.entries_after_seq("db", 0).unwrap().len(), 8);
+        for tail in [&b"{}\n"[..], b"\xff\n", b"{", original.as_slice()] {
+            fs::write(&path, [original.as_slice(), tail].concat()).unwrap();
+            assert!(wal.entries_between("other", 0, 1).is_err());
+            assert!(WalArchiver::new(Some(dir.clone())).is_err());
+        }
+        fs::remove_file(&path).unwrap();
+        assert!(wal.entries_after_seq("db", 0).is_err());
+        assert!(wal.append("db", "UPDATE t SET v=2").is_err());
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn log_validates_even_records_beyond_stopat() {
+        let raw = r#"{"database":"a","from_seq":1,"to_seq":4,"entries":[{"db":"a","sql":"select 1","seq":4,"ts_utc_ms":22}]}"#;
+        assert_eq!(LogBackup::decode(raw, "A", None).unwrap().len(), 1);
+        assert!(LogBackup::decode(raw, "a", Some(21)).unwrap().is_empty());
+        for bad in [
+            raw.replace("select 1", " "),
+            raw.replace("seq\":4,\"ts", "seq\":1,\"ts"),
+            raw.replace("to_seq\":4", "to_seq\":5"),
+            raw.replace("db\":\"a", "db\":\"b"),
+        ] {
+            assert!(LogBackup::decode(&bad, "a", Some(21)).is_err());
+        }
+    }
 }

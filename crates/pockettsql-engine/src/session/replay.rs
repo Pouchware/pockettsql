@@ -211,6 +211,7 @@ impl Session {
                 Ok(())
             };
         }
+        let exit_mode = self.execution_mode();
         let pending = &mut self.journal;
         if pending.sql.is_empty() {
             pending.db = db.to_owned();
@@ -218,6 +219,7 @@ impl Session {
             pending.sql.push_str("\nGO\n");
         }
         pending.sql.push_str(sql);
+        exit_mode.reset_after_request(&mut pending.sql);
         pending.writes |= writes;
         if self.trancount == 0 {
             let ready = std::mem::take(&mut self.journal);

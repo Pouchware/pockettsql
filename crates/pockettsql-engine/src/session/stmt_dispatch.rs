@@ -244,6 +244,10 @@ impl Session {
         if !(self.showplan_text || self.showplan_xml || self.showplan_all)
             && self.implicit_transactions && self.trancount == 0 && stmt_starts_implicit_tx(stmt) {
             self.begin_tx()?;
+            // Implicit BEGIN has no SQL text in the enclosing request.
+            if self.in_execute_batch && self.replay_enabled() {
+                self.journal_request(&self.current_db(), "BEGIN TRANSACTION;", false)?;
+            }
         }
         if self.trancount > 0
             && !self.tx_sqlite_active

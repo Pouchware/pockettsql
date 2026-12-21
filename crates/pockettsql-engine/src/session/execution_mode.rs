@@ -54,6 +54,21 @@ impl ExecutionMode {
         }
     }
 
+    // A later SET ... OFF may be omitted as a non-writing request.
+    // Each recorded request re-establishes its own entry mode.
+    pub(super) fn reset_after_request(self, sql: &mut String) {
+        if self.0.contains(&true) {
+            sql.push_str("\nGO\n");
+            for (name, enabled) in OPTIONS.into_iter().zip(self.0) {
+                if enabled {
+                    sql.push_str("SET ");
+                    sql.push_str(name);
+                    sql.push_str(" OFF;\n");
+                }
+            }
+        }
+    }
+
     // Replay starts with a fresh session. Establish the entry mode before
     // replaying the first statement, including a later SET ... OFF.
     pub(super) fn replay_sql(self, sql: &str) -> Cow<'_, str> {

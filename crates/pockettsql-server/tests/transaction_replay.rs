@@ -475,3 +475,57 @@ fn unsupported_showplan_statements_must_not_mutate_storage() {
         assert_eq!(rows.rows, vec![vec![SqlValue::Int(1)]]);
     }
 }
+
+fn check_boundary(requests: &[&str]) {
+    let instance = Instance::in_memory().unwrap();
+    let engine = Engine::new(instance.clone());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    let ddl = "CREATE TABLE t(i INT)";
+    s.execute_batch(ddl).unwrap();
+    let votes = std::sync::Arc::new(Votes::default());
+    instance.set_replication_hook(Some(votes.clone()));
+    for sql in requests {
+        s.execute_batch(sql).unwrap();
+    }
+    let log = votes.0.lock().unwrap();
+    assert_eq!(log.len(), 1);
+    let replica = Engine::new(Instance::in_memory().unwrap());
+    let mut follower = replica.open_session("master", "sa").unwrap();
+    follower.execute_batch(ddl).unwrap();
+    follower.set_replay_mode(true);
+    let sql = &log[0].0;
+    follower
+        .apply_replay_unit(sql)
+        .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    let out = follower
+        .execute_batch("SELECT i FROM t ORDER BY i")
+        .unwrap();
+    let ExecOutput::ResultSet(rows) = &out[0] else {
+        panic!()
+    };
+    assert_eq!(
+        rows.rows,
+        vec![vec![SqlValue::Int(1)], vec![SqlValue::Int(2)]],
+        "{sql}"
+    );
+}
+
+#[test]
+fn replay_includes_implicit_begin() {
+    check_boundary(&[
+        "SET IMPLICIT_TRANSACTIONS ON",
+        "INSERT t VALUES(1)",
+        "INSERT t VALUES(2)",
+        "COMMIT",
+    ]);
+}
+
+#[test]
+fn replay_preserves_mode_across_transaction_requests() {
+    check_boundary(&[
+        "BEGIN TRAN; INSERT t VALUES(1); SET NOEXEC ON",
+        "SET NOEXEC OFF",
+        "INSERT t VALUES(2)",
+        "COMMIT",
+    ]);
+}

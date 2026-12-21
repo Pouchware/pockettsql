@@ -61,6 +61,7 @@ mod stmt_dispatch;
 mod replay;
 mod execution_mode;
 pub mod transaction_events;
+mod table_access;
 mod tx_batch;
 mod write_target;
 mod udf_vm;

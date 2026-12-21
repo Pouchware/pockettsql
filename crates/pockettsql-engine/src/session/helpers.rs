@@ -1003,47 +1003,6 @@ pub(super) fn extract_col_exprs_for_select_assign(
     }
 }
 
-pub(super) fn select_has_table_source(sel: &SelectStmt) -> bool {
-    match &sel.body {
-        SetExpr::Query(q) => {
-            !q.from.is_empty()
-                || q.into.is_some()
-                || q.projection.iter().any(|item| match item {
-                    SelectItem::Expr { expr, .. } => expr_has_subquery(expr),
-                    _ => false,
-                })
-        }
-        SetExpr::SetOp { .. } | SetExpr::Parenthesized(_) => true,
-    }
-}
-
-pub(super) fn expr_has_subquery(expr: &Expr) -> bool {
-    match expr {
-        Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => true,
-        Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } | Expr::Cast { expr, .. } => {
-            expr_has_subquery(expr)
-        }
-        Expr::Convert { expr, style, .. } => {
-            expr_has_subquery(expr) || style.as_deref().is_some_and(expr_has_subquery)
-        }
-        Expr::BinaryOp { left, right, .. } | Expr::IsDistinctFrom { left, right, .. } => {
-            expr_has_subquery(left) || expr_has_subquery(right)
-        }
-        Expr::Case {
-            operand,
-            when_clauses,
-            else_clause,
-        } => {
-            operand.as_deref().is_some_and(expr_has_subquery)
-                || when_clauses
-                    .iter()
-                    .any(|(w, t)| expr_has_subquery(w) || expr_has_subquery(t))
-                || else_clause.as_deref().is_some_and(expr_has_subquery)
-        }
-        _ => false,
-    }
-}
-
 pub(super) fn is_object_ddl_stmt(stmt: &Stmt) -> bool {
     matches!(
         stmt,
@@ -1156,7 +1115,11 @@ pub(super) fn stmt_starts_implicit_tx(stmt: &Stmt) -> bool {
         | Stmt::Delete(_)
         | Stmt::Merge(_)
         | Stmt::TruncateTable { .. } => true,
-        Stmt::Select(sel) => sel.body.into_target().is_some() || select_has_table_source(sel),
+        // An explicit SQL BEGIN nests inside the unnamed implicit transaction.
+        // Driver BEGIN is a separate protocol request, not an SQL statement.
+        Stmt::BeginTran { .. } => true,
+        Stmt::Select(sel) => table_access::Access::default().select(sel),
+        Stmt::SelectAssign(sel) => table_access::Access::default().assignment(sel),
         _ => {
             stmt_is_ddl_like(stmt)
                 && !matches!(

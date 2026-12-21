@@ -23,6 +23,7 @@ use crate::subst::subst_select;
 mod describe;
 mod dml;
 mod from;
+pub use from::is_value_rowset;
 mod group_windows;
 mod select;
 

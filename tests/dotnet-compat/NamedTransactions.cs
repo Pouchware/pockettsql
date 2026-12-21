@@ -212,6 +212,46 @@ public sealed partial class TypedOracleTests
             }
             Assert.Equal("[[1]]", (await ReadApplyRows(conn, "SELECT @@TRANCOUNT AS n")).Rows);
             await Execute(conn, "ROLLBACK; SET IMPLICIT_TRANSACTIONS OFF");
+            await Execute(conn, "SET IMPLICIT_TRANSACTIONS ON");
+            using (var tx = conn.BeginTransaction())
+            {
+                await using var depth = new SqlCommand("SELECT @@TRANCOUNT", conn, tx);
+                Assert.Equal(1, Convert.ToInt32(await depth.ExecuteScalarAsync()));
+                tx.Rollback();
+            }
+            await Execute(conn, "SET IMPLICIT_TRANSACTIONS ON; BEGIN TRAN Root");
+            Assert.Equal("[[2]]", (await ReadApplyRows(conn, "SELECT @@TRANCOUNT AS n")).Rows);
+            var invalidName = await Assert.ThrowsAsync<SqlException>(() => Execute(conn, "ROLLBACK TRAN Root"));
+            Assert.Equal(6401, invalidName.Number);
+            await Execute(conn, "BEGIN TRAN");
+            Assert.Equal("[[3]]", (await ReadApplyRows(conn, "SELECT @@TRANCOUNT AS n")).Rows);
+            await Execute(conn, "COMMIT; COMMIT");
+            Assert.Equal("[[1]]", (await ReadApplyRows(conn, "SELECT @@TRANCOUNT AS n")).Rows);
+            await Execute(conn, "ROLLBACK; SET IMPLICIT_TRANSACTIONS OFF");
+            foreach (var (sql, depth) in new[] {
+                ("SELECT 1 UNION ALL SELECT 2", 0),
+                ("SELECT (SELECT 1)", 0),
+                ("SELECT * FROM (VALUES (1)) v(n)", 0),
+                ("SELECT * FROM (SELECT 1 AS n) d", 0),
+                ("WITH q AS (SELECT 1 AS n) SELECT * FROM q", 0),
+                ("SELECT 1 WHERE EXISTS (SELECT 1)", 0),
+                ("SELECT value FROM STRING_SPLIT('x,y', ',')", 0),
+                ("SELECT value FROM OPENJSON(N'[1]')", 0),
+                ("DECLARE @x INT; SELECT @x = n FROM #TxWire", 1),
+                ("DECLARE @x INT; SELECT @x = (SELECT MAX(n) FROM #TxWire)", 1),
+                ("SELECT COALESCE((SELECT MAX(n) FROM #TxWire), 0)", 1),
+                ("SELECT 1 WHERE EXISTS (SELECT 1 FROM #TxWire)", 1),
+                ("SELECT * FROM #TxWire WHERE 1=0", 1),
+                ("WITH q AS (SELECT n FROM #TxWire) SELECT * FROM q", 1)
+            })
+            {
+                await Execute(conn, "SET IMPLICIT_TRANSACTIONS ON");
+                await Execute(conn, sql);
+                var actual = (await ReadApplyRows(conn, "SELECT @@TRANCOUNT AS n")).Rows;
+                Assert.True(actual == $"[[{depth}]]", $"{sql}: expected {depth}, got {actual}");
+                if (depth != 0) await Execute(conn, "ROLLBACK");
+                await Execute(conn, "SET IMPLICIT_TRANSACTIONS OFF");
+            }
         }
     }
 }

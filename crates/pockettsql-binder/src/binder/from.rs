@@ -62,14 +62,9 @@ pub(super) fn lower_table_ref(
                 }
                 TableFactor::TableFunction { name, args, alias, .. } => {
                     let fn_upper = name.table_name().to_ascii_uppercase();
-                    if fn_upper != "OPENJSON"
-                        && fn_upper != "STRING_SPLIT"
-                        && fn_upper != "MAX_CONNECTIONS"
-                        && fn_upper != "REGEXP_MATCHES"
-                        && fn_upper != "REGEXP_SPLIT_TO_TABLE"
+                    if !is_value_rowset(&fn_upper)
                         && !fn_upper.starts_with("CHANGETABLE")
                         && !fn_upper.starts_with("FN_CDC_")
-                        && fn_upper != "GENERATE_SERIES"
                         && fn_upper != "OPENXML"
                         && fn_upper != "FN_LISTEXTENDEDPROPERTY"
                         && fn_upper != "DM_DB_INDEX_PHYSICAL_STATS"
@@ -1002,6 +997,14 @@ fn expose_query(
     }).collect();
     let sql = rename_by_position(sub.sql, columns);
     Ok((format!("({sql}) AS {}", sqlite_ident(alias)), scope))
+}
+
+/// Built-in rowsets computed from values without opening a user table.
+/// The caller still has to inspect arguments for subqueries.
+pub fn is_value_rowset(name: &str) -> bool {
+    ["OPENJSON", "STRING_SPLIT", "MAX_CONNECTIONS", "REGEXP_MATCHES",
+     "REGEXP_SPLIT_TO_TABLE", "GENERATE_SERIES"]
+        .iter().any(|builtin| name.eq_ignore_ascii_case(builtin))
 }
 
 fn lower_table_function(

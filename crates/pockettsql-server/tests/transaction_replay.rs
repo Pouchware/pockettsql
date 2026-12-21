@@ -679,3 +679,107 @@ fn committed_prefix_survives_terminal_error_in_sql_and_rpc() {
         }
     }
 }
+
+#[test]
+fn identity_only_votes_are_atomic_and_do_not_reapply_failed_rows() {
+    for mode in ["auto", "commit", "rollback", "abort"] {
+        let instance = Instance::in_memory().unwrap();
+        let engine = Engine::new(instance.clone());
+        let mut leader = engine.open_session("master", "sa").unwrap();
+        let ddl = "CREATE TABLE t(seq INT IDENTITY(5,-2), k INT PRIMARY KEY); INSERT t(k) VALUES(10)";
+        leader.execute_batch(ddl).unwrap();
+        let hook = std::sync::Arc::new(Votes::default());
+        instance.set_replication_hook(Some(hook.clone()));
+        if mode == "abort" {
+            leader.execute_batch("SET XACT_ABORT ON").unwrap();
+        }
+        if mode != "auto" {
+            leader.begin_tx().unwrap();
+        }
+        leader.execute_batch("INSERT BULK t(k INT)").unwrap();
+        let batch = [3, 10, 20].into_iter().map(|k| vec![SqlValue::Int(k)]).collect();
+        let err = leader.execute_bulk_rows(&["k".into()], batch).unwrap_err();
+        assert_eq!(err.number, 2627);
+        match mode {
+            "commit" => leader.commit_tx().unwrap(),
+            "rollback" => leader.rollback_tx(None).unwrap(),
+            _ => {}
+        }
+        instance.set_replication_hook(None);
+        let votes = hook.0.lock().unwrap();
+        assert_eq!(votes.len(), 1, "{mode}: {votes:?}");
+        assert!(votes[0].1);
+        let copy = Engine::new(Instance::in_memory().unwrap());
+        let mut follower = copy.open_session("master", "sa").unwrap();
+        follower.execute_batch(ddl).unwrap();
+        follower.set_replay_mode(true);
+        let receipt = [42; 32];
+        assert!(follower.apply_follower_unit(&votes[0].0, Some(receipt)).unwrap(), "{mode}: {votes:?}");
+        follower.verify_follower_receipt(&receipt).unwrap();
+        for session in [&mut leader, &mut follower] {
+            assert_eq!(session.trancount(), 0);
+            session.execute_batch("INSERT t(k) VALUES(99)").unwrap();
+            let result = session.execute_batch("SELECT seq FROM t ORDER BY k").unwrap();
+            let ExecOutput::ResultSet(rows) = &result[0] else { panic!() };
+            assert_eq!(rows.rows, [5, -1].map(|n| vec![SqlValue::Int(n)]));
+        }
+    }
+}
+
+#[test]
+fn terminal_rollback_publishes_counter_once_without_a_second_insert() {
+    for mode in ["batch", "split", "disconnect"] {
+        let instance = Instance::in_memory().unwrap();
+        let engine = Engine::new(instance.clone());
+        let mut s = engine.open_session("master", "sa").unwrap();
+        let ddl = "CREATE TABLE t(i INT IDENTITY, v INT)";
+        s.execute_batch(ddl).unwrap();
+        let hook = std::sync::Arc::new(Votes::default());
+        instance.set_replication_hook(Some(hook.clone()));
+        match mode {
+            "batch" => { s.execute_batch("BEGIN TRAN; INSERT t VALUES(1); ROLLBACK").unwrap(); }
+            "split" => {
+                s.execute_batch("BEGIN TRAN").unwrap();
+                s.execute_batch("INSERT t VALUES(1); ROLLBACK").unwrap();
+            }
+            _ => { s.execute_batch("BEGIN TRAN; INSERT t VALUES(1)").unwrap(); }
+        }
+        drop(s);
+        instance.set_replication_hook(None);
+        let votes = hook.0.lock().unwrap();
+        assert_eq!(votes.len(), 1, "{mode}: {votes:?}");
+        let copy = Engine::new(Instance::in_memory().unwrap());
+        let mut r = copy.open_session("master", "sa").unwrap();
+        r.execute_batch(ddl).unwrap();
+        r.set_replay_mode(true);
+        r.apply_replay_unit(&votes[0].0).unwrap();
+        let out = r.execute_batch("INSERT t VALUES(2); SELECT i FROM t").unwrap();
+        let rows = out.iter().find_map(|x| match x {
+            ExecOutput::ResultSet(rs) => Some(&rs.rows),
+            _ => None,
+        }).unwrap();
+        assert_eq!(rows, &[vec![SqlValue::Int(2)]]);
+    }
+}
+
+#[test]
+fn failed_follower_retry_does_not_allocate_a_second_identity() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut session = engine.open_session("master", "sa").unwrap();
+    session.execute_batch("CREATE TABLE t(i INT IDENTITY, v INT UNIQUE)").unwrap();
+    session.set_replay_mode(true);
+    for _ in 0..2 {
+        for sql in [
+            "INSERT t VALUES(1); INSERT t VALUES(1)",
+            "BEGIN TRAN; INSERT t VALUES(1); INSERT t VALUES(1); COMMIT",
+            "SET XACT_ABORT ON; BEGIN TRAN; INSERT t VALUES(1); INSERT t VALUES(1); COMMIT",
+            "BEGIN TRAN; INSERT t VALUES(1)",
+        ] {
+            assert!(session.apply_replay_unit(sql).is_err());
+        }
+    }
+    session.apply_replay_unit("INSERT t VALUES(2)").unwrap();
+    let out = session.execute_batch("SELECT i FROM t").unwrap();
+    let ExecOutput::ResultSet(rows) = &out[0] else { panic!() };
+    assert_eq!(rows.rows, [vec![SqlValue::Int(1)]]);
+}

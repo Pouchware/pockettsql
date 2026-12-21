@@ -278,3 +278,47 @@ fn clustered_order_survives_reopen_and_nonclustered_key_binding() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn failed_bulk_replays_only_the_consumed_identity_range() {
+    for step in [1, 7, -3] {
+        for mode in ["auto", "commit", "rollback", "abort"] {
+            let dir = std::env::temp_dir().join(format!("pql-gap-{}-{step}-{mode}", std::process::id()));
+            let ddl = format!("CREATE TABLE B(seq INT IDENTITY(1,{step}), k INT PRIMARY KEY); INSERT B(k) VALUES(10)");
+            let engine = Engine::new(Instance::in_memory().unwrap());
+            let mut s = engine.open_session("master", "sa").unwrap();
+            s.execute_batch(&ddl).unwrap();
+            engine.instance().set_wal_archive_dir(Some(dir.clone())).unwrap();
+            if mode == "abort" {
+                s.execute_batch("SET XACT_ABORT ON").unwrap();
+            }
+            if mode != "auto" {
+                s.execute_batch("BEGIN TRAN").unwrap();
+            }
+            s.execute_batch("INSERT BULK B(k INT)").unwrap();
+            let batch = [3, 10, 20].into_iter().map(|k| vec![SqlValue::Int(k)]).collect();
+            let err = s.execute_bulk_rows(&["k".into()], batch).unwrap_err();
+            assert_eq!(err.number, 2627);
+            match mode {
+                "commit" => { s.execute_batch("COMMIT").unwrap(); }
+                "rollback" => { s.execute_batch("ROLLBACK").unwrap(); }
+                _ => {}
+            }
+            let log = engine.instance().wal_archiver().entries_after_seq("master", 0).unwrap();
+            engine.instance().set_wal_archive_dir(None).unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+            let replica = Engine::new(Instance::in_memory().unwrap());
+            let mut r = replica.open_session("master", "sa").unwrap();
+            r.execute_batch(&ddl).unwrap();
+            r.set_replay_mode(true);
+            for entry in log {
+                r.apply_replay_unit(&entry.sql).unwrap();
+            }
+            let check = "INSERT B(k) VALUES(99); SELECT k,seq FROM B ORDER BY k";
+            let actual = rows(s.execute_batch(check).unwrap());
+            assert_eq!(actual.len(), 2);
+            assert_eq!(actual[1][1], SqlValue::Int(1 + step * 3));
+            assert_eq!(rows(r.execute_batch(check).unwrap()), actual, "{step} {mode}");
+        }
+    }
+}

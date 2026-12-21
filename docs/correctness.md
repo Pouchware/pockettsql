@@ -3011,3 +3011,29 @@ on both references, while MAX+1 yielded 4 locally. CREATE INDEX and
 ALTER TABLE ADD UNIQUE now take the first free id above 1 without
 renumbering live keys. Ten live index layouts passed on each version.
 Legacy nonclustered keys already occupying id 1 remain a migration gap.
+
+### Counter-only commits and failed replay attempts
+
+A rejected bulk operation left the next identity at 4 locally and 2
+after archive replay. Separate a committed allocation plus client error
+from an unsuccessful storage boundary. Journal the retained counter
+using a quoted CHECKIDENT reseed, never a second execution of rejected
+rows. After a full rollback, record only main-database identities that
+actually advanced on surviving objects. Terminal rollback requests
+cannot also publish the original writes. A driver isolation prelude
+before BEGIN does not preclude atomic follower receipt at COMMIT.
+
+A failed replay attempt previously retained generated values on each
+retry (next id 5 after two attempts instead of 1). Cleanup of failed
+units now discards speculative allocations. A ROLLBACK present in the
+source still retains its allocations. Local evidence covers 12 archive
+round trips across positive and negative increments, four successful
+counter-only votes with follower receipts, disconnect and split
+requests, and repeated failed local and explicit replay units.
+These are storage invariants. SQL Server evidence concerns the source
+allocation and transaction behavior only.
+
+Further checks needed for attached databases, rowversion-only changes,
+counter deltas in failed non-bulk statements, mixed batches that
+continue writing after rollback, archive append failure and vote
+rejection during rollback. Replication tests use an in-process hook.

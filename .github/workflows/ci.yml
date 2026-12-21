@@ -9,6 +9,18 @@ on:
     - cron: '0 3 * * 1'
 
 jobs:
+  conventional-commits:
+    if: github.event_name == 'push' || github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: python3 scripts/check_commits.py HEAD
+
   rust:
     strategy:
       fail-fast: false

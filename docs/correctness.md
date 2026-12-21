@@ -2952,3 +2952,26 @@ already materialized parameters with assignment conversions. Omitted
 defaults and computed keys share the INSERT candidate observer instead
 of replaying defaults. The composite case omits a leading tenant key.
 Identity consumption on a rejected batch requires a separate probe.
+
+### Identity allocation order in bulk requests
+
+Measured on SQL Server 2022 and 2025 with SqlBulkCopy. A heap and a
+nonunique index preserved input order. A single independent unique
+index, UNIQUE constraint or primary key assigned identities in key
+order, including DESC. This is observed execution behavior, not an
+ordering guarantee for arbitrary plans. The two-column test combines
+case-insensitive Unicode text, descending BIGINT above 2^53, a negative
+identity increment and two batch sizes. A rejected batch retains the
+allocation through the conflicting key in that order. Checking the
+next insert after COMMIT or XACT_ABORT rollback exposes this difference.
+
+Order rows inside the schema-validated write scope using planner keys,
+then generate replay SQL from that order. A local archive round trip
+checks 205 rows across the 200-row statement boundary and the next
+identity. Counter-only side effects of failed requests still need
+archive and replication verification. Multiple independent unique keys,
+filtered keys, omitted key components and input types requiring unsupported
+ordering conversions currently return explicit errors for multi-row
+persistent bulk loads generating identities. Temporary tables, generated
+identity primary keys combined with secondary indexes, and large batches
+need further live coverage.

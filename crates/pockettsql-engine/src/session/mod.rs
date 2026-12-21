@@ -62,6 +62,7 @@ mod replay;
 mod execution_mode;
 pub mod transaction_events;
 mod table_access;
+mod bulk_order;
 mod tx_batch;
 mod write_target;
 mod write_candidate;

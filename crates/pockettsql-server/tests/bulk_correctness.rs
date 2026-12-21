@@ -222,3 +222,28 @@ fn bulk_identity_replays_as_one_archive_record() {
     let check = "INSERT B(tag) VALUES (999); SELECT id, tag FROM B ORDER BY id";
     assert_eq!(rows(r.execute_batch(check).unwrap()), rows(s.execute_batch(check).unwrap()));
 }
+
+#[test]
+fn bulk_generated_identity_preserves_key_order_across_archive_chunks() {
+    let dir = std::env::temp_dir().join(format!("pql-bulk-order-{}", std::process::id()));
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    let ddl = "CREATE TABLE B(seq INT IDENTITY(100,-3), k INT PRIMARY KEY)";
+    s.execute_batch(ddl).unwrap();
+    engine.instance().set_wal_archive_dir(Some(dir.clone())).unwrap();
+    s.execute_batch("INSERT BULK B(k INT)").unwrap();
+    let batch = (0..205).rev().map(|i| vec![SqlValue::Int(i)]).collect();
+    assert_eq!(s.execute_bulk_rows(&["k".into()], batch).unwrap(), 205);
+    let log = engine.instance().wal_archiver().entries_after_seq("master", 0).unwrap();
+    engine.instance().set_wal_archive_dir(None).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(log.len(), 1);
+    let replica = Engine::new(Instance::in_memory().unwrap());
+    let mut r = replica.open_session("master", "sa").unwrap();
+    r.execute_batch(ddl).unwrap();
+    r.execute_batch(&log[0].sql).unwrap();
+    let check = "INSERT B(k) VALUES (205); SELECT k, seq FROM B ORDER BY k";
+    let expected: Vec<_> = (0..206).map(|k| vec![SqlValue::Int(k), SqlValue::Int(100 - 3*k)]).collect();
+    assert_eq!(rows(s.execute_batch(check).unwrap()), expected);
+    assert_eq!(rows(r.execute_batch(check).unwrap()), expected);
+}

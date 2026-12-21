@@ -364,6 +364,70 @@ impl Session {
             && !self.in_execute_batch
             && ((!self.archiving_suppressed && self.instance.has_wal_archiver())
                 || (!self.replication_suppressed && self.instance.replication_hook().is_some()));
+        // Bulk data can arrive long after INSERT BULK. Acquire logical locks
+        // before taking the SQLite writer, just as for a regular INSERT.
+        let persistent = !pending.is_temp && count > 0;
+        let _locks = persistent.then(|| self.statement_write_locks()).flatten();
+        if persistent && (self.trancount > 0 || _locks.is_some()) {
+            self.lock_write_keys(tm.object_id, &tm.table_name, Vec::new())
+                .map_err(|error| self.write_lock_error(error))?;
+        }
+        self.check_attention()?;
+        let mut generated = None;
+        let mut conflict = None;
+        self.with_write_scope(true, &mut Vec::new(), |session, outputs| {
+            // Read the live catalog inside the statement transaction. The
+            // caller may have spent minutes sending rows after INSERT BULK.
+            let current = if pending.is_temp {
+                session.temp_tables.get(&obj.table_name().to_ascii_lowercase()).cloned()
+            } else {
+                find_table(&session.conn, &tm.schema_name, &tm.table_name)?
+            };
+            if current.as_ref() != Some(tm) {
+                return Err(SqlError::internal(format!("Bulk target '{}' changed after INSERT BULK.", obj.display())));
+            }
+            if !pending.is_temp && !session.is_current_principal_sysadmin() {
+                crate::security::check_object_permission_with_chain(
+                    &session.conn, &pending.database, session.current_user_name(), tm.object_id,
+                    "INSERT", session.ownership_chain_schema.as_deref(),
+                )?;
+            }
+            let target = pockettsql_binder::binder::bind_bulk_rows(
+                &obj, &target_cols, &source, tm, &session.conn, session,
+            )?;
+            let explicit_id = tm.custom_identity().filter(|id| {
+                target_cols.iter().any(|name| name.eq_ignore_ascii_case(&id.name))
+            });
+            let retain = persistent && target.generates_identity
+                && session.order_bulk_identity(tm, &target_cols, &mut rows)?;
+            let observe = retain || (!pending.is_temp && session.omitted_key_needs_observer(tm, |c| {
+                !target_cols.iter().any(|n| n.eq_ignore_ascii_case(&c.name))
+            })?);
+            let mut write = |s: &mut Self, _: &mut Vec<ExecOutput>| {
+                generated = s.insert_bound_rows(&target, &rows, explicit_id)?;
+                Ok(())
+            };
+            if observe {
+                // Observe defaults and computed keys exactly once, after assignment.
+                let mut attempts = 0;
+                match session.with_write_candidate(tm, None, &mut attempts, outputs, write) {
+                    Err(e) if retain && attempts > 0 && matches!(e.number, 2601 | 2627) => {
+                        // The nested savepoint removed the rows. Keep the writer
+                        // until the allocated prefix is durable, then report the error.
+                        session.retain_identity_prefix(tm, attempts)?;
+                        conflict = Some(e);
+                        Ok(())
+                    }
+                    other => other,
+                }
+            } else {
+                write(session, outputs)
+            }
+        })?;
+        if let Some(error) = conflict {
+            return Err(error);
+        }
+        // Journal in assignment order, including across replay chunks.
         let mut replay_sql = String::new();
         if need_replay_sql && !rows.is_empty() {
             let bracket_cols: Vec<String> = target_cols
@@ -408,53 +472,6 @@ impl Session {
             replay_sql.push_str("COMMIT TRANSACTION;");
         }
 
-        // Bulk data can arrive long after INSERT BULK. Acquire logical locks
-        // before taking the SQLite writer, just as for a regular INSERT.
-        let persistent = !pending.is_temp && count > 0;
-        let _locks = persistent.then(|| self.statement_write_locks()).flatten();
-        if persistent && (self.trancount > 0 || _locks.is_some()) {
-            self.lock_write_keys(tm.object_id, &tm.table_name, Vec::new())
-                .map_err(|error| self.write_lock_error(error))?;
-        }
-        self.check_attention()?;
-        let mut generated = None;
-        self.with_write_scope(true, &mut Vec::new(), |session, outputs| {
-            // Read the live catalog inside the statement transaction. The
-            // caller may have spent minutes sending rows after INSERT BULK.
-            let current = if pending.is_temp {
-                session.temp_tables.get(&obj.table_name().to_ascii_lowercase()).cloned()
-            } else {
-                find_table(&session.conn, &tm.schema_name, &tm.table_name)?
-            };
-            if current.as_ref() != Some(tm) {
-                return Err(SqlError::internal(format!("Bulk target '{}' changed after INSERT BULK.", obj.display())));
-            }
-            if !pending.is_temp && !session.is_current_principal_sysadmin() {
-                crate::security::check_object_permission_with_chain(
-                    &session.conn, &pending.database, session.current_user_name(), tm.object_id,
-                    "INSERT", session.ownership_chain_schema.as_deref(),
-                )?;
-            }
-            let target = pockettsql_binder::binder::bind_bulk_rows(
-                &obj, &target_cols, &source, tm, &session.conn, session,
-            )?;
-            let explicit_id = tm.custom_identity().filter(|id| {
-                target_cols.iter().any(|name| name.eq_ignore_ascii_case(&id.name))
-            });
-            let observe = !pending.is_temp && session.omitted_key_needs_observer(tm, |c| {
-                !target_cols.iter().any(|n| n.eq_ignore_ascii_case(&c.name))
-            })?;
-            let mut write = |s: &mut Self, _: &mut Vec<ExecOutput>| {
-                generated = s.insert_bound_rows(&target, &rows, explicit_id)?;
-                Ok(())
-            };
-            if observe {
-                // Observe defaults and computed keys exactly once, after assignment.
-                session.with_write_candidate(tm, None, &mut 0, outputs, write)
-            } else {
-                write(session, outputs)
-            }
-        })?;
         if persistent && self.trancount == 0 {
             self.instance.snapshot_manager.record_commit(
                 &pending.database, &[(tm.object_id, "__table__".into())],

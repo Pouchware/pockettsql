@@ -3268,3 +3268,13 @@ They compare typed observations before, during and after a reader and the
 stored identity sequence after sibling writes. Error values were zero in
 these cases. Nonzero errors, mixed global/local cursors, nested cursor
 output parameters and cancellation during fetch still need separate probes.
+
+### Explicit conversions between numeric and modern temporal types
+
+Binding checks both static types before lowering CAST, CONVERT and their
+TRY forms. Runtime value conversion cannot distinguish a typed null from
+an untyped null. TemporalConversions compares 320 typed-null expressions
+per reference across ten numeric types and date, time, datetime2 and
+datetimeoffset in both directions. Both 2022 and 2025 matched. Legacy
+datetime and smalldatetime are deliberately outside this restriction.
+Other type pairs and implicit assignment require separate coverage.

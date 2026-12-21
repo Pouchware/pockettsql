@@ -1165,6 +1165,7 @@ fn lower_value(
             let (eff_sql_type, _) = pockettsql_catalog::resolve_sql_type_alias(ctx.conn, sql_type)?;
             let sql_type = &eff_sql_type;
             let inner = lower_expr(input, ctx, scope)?;
+            inner.sql_type.validate_explicit_conversion(sql_type)?;
             if *sql_type == SqlType::SqlVariant {
                 return Ok(BoundExpr {
                     sql: pack_variant(ctx, &inner.sql_type, &inner.sql, true)?,

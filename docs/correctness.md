@@ -3295,3 +3295,12 @@ session globals, transaction state and table cardinality. Pending work
 includes errors in parameterized RPCs, bulk conversion diagnostics,
 triggers, and errors under nondefault SET options. More error classes
 need phase-specific evidence before extending the row count rule.
+
+### Reusing RPCs after statement failures
+
+RpcStatementState compares successful execution, failure, and successful
+reuse of one SqlCommand. It captures ordered diagnostics, records affected,
+returned values, transaction globals, and every stored key after each call.
+All 32 combinations of MARS, preparation, table lifetime and operation
+matched 2022 and 2025 with both storage modes. This covers integer inputs
+with duplicate keys, division and tinyint overflow.

@@ -1147,3 +1147,17 @@ reset flags in single and fragmented requests, checks error 8179 and uses
 a primary key to prove the old INSERT did not run. This establishes local
 consistency only. Verify pooled clients, reset with retained transactions,
 handle lifetime across USE and exact reference errors on SQL Server.
+
+### Local validation checkpoint for RPC and reset changes
+
+At 8168c2c the locked workspace run passed 345 tests. Six local fixture
+profiles passed 4,143 checks with 99 skipped. After the prepared handle and
+reset changes at f6c06a0, 29 targeted Rust checks and seven performance
+tests passed, as did strict workspace Clippy, 57 .NET tests, six Node tests
+and the Go compatibility package. Repeat the full suite on the final tree.
+
+One local unoptimized run of perf_zero_alloc_test recorded zero tracked
+allocations in 2,000 warmed requests, 109,202 QPS in the 64-connection
+pure OLTP TCP test and 70,786 QPS in the group UPDATE test. These are
+single observations, without a matched baseline or external SQL Server.
+They cannot establish regression magnitude or comparative performance.

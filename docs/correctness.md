@@ -2836,3 +2836,27 @@ The SQLite snapshot control also fell from 4,222,133 to 4,046,402 QPS.
 These are local diagnostic measurements, not release estimates. Measure
 optimized builds, reduce shared reader contention, and verify memory and
 latency for multi-table plans. The single-table allocation suite passed.
+
+### Compiled reader contention
+
+The first gate design shared a reader counter across sessions. Each local
+cached statement now registers one gate for all its sources. Schema change
+takes a snapshot of live gates after claiming the name, then drains each
+under one timeout budget. Ordinary hits only touch their own gate, including
+joins. The registry keeps weak references and prunes expired entries on
+growth. The lock test covers a join and a separate reader of one input.
+
+Release point-read medians (QPS), six interleaved runs per distinct binary
+after workspace tests finished, using raw_sqlite_vs_pockettsql_engine_qps.
+An initial comparison using identical cached binaries was discarded.
+
+| Build | RPC 1 thread | Ad hoc 1 thread | RPC 8 threads | SQLite snapshot 8 threads |
+| --- | ---: | ---: | ---: | ---: |
+| 521973d before streaming guard | 1,744,515 | 1,509,835 | 9,059,209 | 13,837,193 |
+| d395bfc shared gate | 1,693,617 | 1,479,490 | 4,861,623 | 13,370,153 |
+| Session-local gate | 1,706,618 | 1,487,486 | 8,706,663 | 13,242,070 |
+
+The remaining 2.2% single-thread and 3.9% eight-thread RPC gaps include
+machine variability. The snapshot control also moved by 4.3%. Measure
+tail latency and cache churn under schema changes separately. This is an
+embedded engine benchmark, not a comparison to SQL Server.

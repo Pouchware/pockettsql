@@ -202,6 +202,7 @@ impl Session {
                     db_lower: db_k,
                     sql: sql_k,
                     pdef: pdef_k,
+                    read_gate: self.instance.lock_manager.register_reader(&hit.read_keys),
                     plan: hit,
                     stmt_gen: 0,
                     raw_stmt: std::ptr::null_mut(),
@@ -327,15 +328,15 @@ impl Session {
                         &bound.columns,
                         bound.params.is_empty(),
                     );
-                    let mut read_gates = Vec::new();
+                    let mut read_keys = Vec::new();
                     for name in tables {
-                        let gate = self.instance.lock_manager.read_gate(self.schema_key(name));
-                        if !read_gates.iter().any(|g| Arc::ptr_eq(g, &gate)) {
-                            read_gates.push(gate);
+                        let key = self.schema_key(name);
+                        if !read_keys.contains(&key) {
+                            read_keys.push(key);
                         }
                     }
                     Ok(Some(Arc::new(CompiledSelectPlan {
-                        read_gates: read_gates.into_boxed_slice(),
+                        read_keys: read_keys.into_boxed_slice(),
                         unused_params: unused_parameters(pdef_decls.as_deref(), &slots),
                         declarations: pdef_decls.clone(),
                         sqlite_sql: Box::from(bound.sql.as_str()),
@@ -370,6 +371,7 @@ impl Session {
                     db_lower: db_k,
                     sql: sql_k,
                     pdef: pdef_k,
+                    read_gate: self.instance.lock_manager.register_reader(&cached.read_keys),
                     plan: cached,
                     stmt_gen: 0,
                     raw_stmt: std::ptr::null_mut(),
@@ -380,21 +382,16 @@ impl Session {
             }
         };
 
-        // Hold stability through parallel scans, row delivery, error and
-        // sink abort. The common single-table plan allocates nothing here.
-        let cached = Arc::clone(&self.local_plan_l1[l1_idx].plan);
-        let mut gates = cached.read_gates.iter();
-        let _first = if let Some(gate) = gates.next() {
+        // One local guard covers every source through parallel scans,
+        // row delivery and early exits, without allocating on cache hits.
+        let gate = self.local_plan_l1[l1_idx].read_gate.clone();
+        let _read = if let Some(gate) = &gate {
             let Some(guard) = gate.try_read() else { return Ok(None) };
             Some(guard)
         } else {
             None
         };
-        let mut remaining = Vec::with_capacity(gates.len());
-        for gate in gates {
-            let Some(guard) = gate.try_read() else { return Ok(None) };
-            remaining.push(guard);
-        }
+        let cached = &self.local_plan_l1[l1_idx].plan;
         // DDL can win between initial admission and gate acquisition.
         if self.instance.lock_manager.has_holders()
             || self.db_schema_ver.load(Ordering::Acquire) != cur_ver

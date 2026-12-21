@@ -201,6 +201,26 @@ impl SqlValue {
         format!("{{\"t\":\"{}\",\"v\":\"{esc}\"}}", base_type.serialize_spec())
     }
 
+    // Index comparisons repeatedly read the canonical integer envelopes.
+    // Borrow the digits and validate their declared width without allocating.
+    // Other encodings, including escaped text, go through the general codec.
+    pub(crate) fn variant_integer(s: &str) -> Option<i64> {
+        let rest = s.strip_prefix(r#"{"t":""#)?;
+        let (ty, digits) = if let Some(v) = rest.strip_prefix(r#"INT","v":""#) {
+            (SqlType::Int, v)
+        } else if let Some(v) = rest.strip_prefix(r#"BIGINT","v":""#) {
+            (SqlType::BigInt, v)
+        } else if let Some(v) = rest.strip_prefix(r#"SMALLINT","v":""#) {
+            (SqlType::SmallInt, v)
+        } else if let Some(v) = rest.strip_prefix(r#"TINYINT","v":""#) {
+            (SqlType::TinyInt, v)
+        } else {
+            (SqlType::Bit, rest.strip_prefix(r#"BIT","v":""#)?)
+        };
+        let n = digits.strip_suffix(r#""}"#)?.parse::<i64>().ok()?;
+        ty.accepts_integer_storage(n).then_some(n)
+    }
+
     pub fn decode_variant_json(s: &str) -> Option<(SqlType, SqlValue)> {
         let trimmed = s.trim();
         let rest = trimmed.strip_prefix("{\"t\":\"")?;

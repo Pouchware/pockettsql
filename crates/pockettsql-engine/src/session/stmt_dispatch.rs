@@ -81,6 +81,12 @@ impl Session {
                         cur_stmt,
                         Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Merge(_)
                     );
+                    use pockettsql_types::error::ErrorOrigin;
+                    let e = if is_dml && e.origin == ErrorOrigin::Engine {
+                        e.with_origin(ErrorOrigin::Dml)
+                    } else {
+                        e
+                    };
                     let is_raiserror = matches!(cur_stmt, Stmt::RaisError { .. });
                     if self.try_depth == 0
                         // Replay must stop before a subsequent COMMIT can

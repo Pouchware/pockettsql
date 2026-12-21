@@ -4,6 +4,16 @@ This is a working audit, not a compatibility certificate. Keep open items until
 there is evidence for each execution path. Track live runs separately from
 local regression results. See [test commands](testing.md).
 
+## CI acceptance contract
+
+Run the same deterministic test against both engines under equivalent
+initial state, driver, profile and session settings. Require its verdict
+to agree in both directions. Count a PocketTSQL-only pass and a
+PocketTSQL-only failure separately. A test expecting an error can pass
+when SQL execution fails. Compare the observed result, diagnostic chain,
+transaction state and persisted effects as well as the test verdict.
+Neither two unrelated failures nor a missing reference run proves parity.
+
 ## Audit and backlog
 
 | Area | Current evidence and classification | Next verification |

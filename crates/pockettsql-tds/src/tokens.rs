@@ -251,6 +251,13 @@ pub fn encode_error(buf: &mut Vec<u8>, err: &SqlError) {
     let len_le = ((buf.len() - body_start) as u16).to_le_bytes();
     buf[len_pos] = len_le[0];
     buf[len_pos + 1] = len_le[1];
+    // Runtime write failures carry a trailing INFO token in SqlException.Errors.
+    // A scalar SELECT or user-raised error with the same number does not.
+    if err.origin == pockettsql_types::error::ErrorOrigin::Dml
+        && matches!(err.number, 220 | 515 | 2627)
+    {
+        encode_info(buf, 3621, 0, 0, "The statement has been terminated.");
+    }
 }
 
 pub fn encode_done(buf: &mut Vec<u8>, token: u8, status: u16, cur_cmd: u16, row_count: u64) {

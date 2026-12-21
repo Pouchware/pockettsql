@@ -111,6 +111,27 @@ pub fn scenarios() -> Vec<Scenario> {
             ]],
         },
         Scenario {
+            name: "err_parity_named_identity_initial_collision",
+            setup: "CREATE TABLE ErrDown(id INT IDENTITY(20,-3) PRIMARY KEY, k INT UNIQUE); CREATE TABLE ErrUp(id INT IDENTITY PRIMARY KEY, k INT UNIQUE);",
+            query: "BEGIN TRY INSERT ErrDown(k) VALUES(1),(1),(2); END TRY BEGIN CATCH SELECT ERROR_NUMBER(); END CATCH;
+                INSERT ErrDown(k) VALUES(3); SELECT id FROM ErrDown;
+                BEGIN TRY INSERT ErrUp(k) VALUES(1),(1),(2); END TRY BEGIN CATCH SELECT ERROR_NUMBER(); END CATCH;
+                INSERT ErrUp(k) VALUES(3); SELECT id FROM ErrUp;",
+            expected_rows: vec![vec!["2627"],vec!["14"],vec!["2627"],vec!["3"]],
+        },
+        Scenario {
+            name: "err_parity_named_identity_prefix",
+            setup: "CREATE TABLE ErrId(id INT IDENTITY PRIMARY KEY, k INT, CONSTRAINT UQ_IdKey UNIQUE(k)); INSERT ErrId(k) VALUES(1);",
+            query: "BEGIN TRY INSERT ErrId(k) VALUES(2),(1),(3); END TRY BEGIN CATCH SELECT ERROR_NUMBER(),XACT_STATE(); END CATCH;
+                INSERT ErrId(k) VALUES(4);
+                BEGIN TRAN;
+                BEGIN TRY INSERT ErrId(k) VALUES(4),(5),(6); END TRY BEGIN CATCH SELECT ERROR_NUMBER(),XACT_STATE(); END CATCH;
+                ROLLBACK; INSERT ErrId(k) VALUES(7); SELECT id,k FROM ErrId ORDER BY id;",
+            expected_rows: vec![
+                vec!["2627","0"],vec!["2627","1"],vec!["1","1"],vec!["4","4"],vec!["6","7"],
+            ],
+        },
+        Scenario {
             name: "err_parity_named_conflicting_row",
             setup: "CREATE TABLE ErrBatch(k int NULL,n int, CONSTRAINT UQ_Batch UNIQUE(k,n)); INSERT ErrBatch VALUES(1,7),(NULL,8),(2,7);",
             query: "BEGIN TRY INSERT ErrBatch VALUES(3,9),(1,7),(4,10); END TRY BEGIN CATCH SELECT ERROR_NUMBER(),ERROR_MESSAGE(),XACT_STATE(); END CATCH;

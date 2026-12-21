@@ -2636,3 +2636,21 @@ still need coverage beyond the existing hints. Filter changes without a key
 assignment and generated keys remain open. SQL Server 2022 and 2025 matched
 the four named error scenarios, including a second-row VALUES collision,
 INSERT SELECT, computed UPDATE, XACT_STATE and aggregate postconditions.
+
+### Identity consumption on uniqueness errors
+
+Count attempted rows, including the failing row, at the same candidate
+boundary. For eligible implicit identities hold the writer until the failed
+DML rolls back and its consumed prefix is retained. Reuse IdentityRange for
+custom increments, including decreasing sequences. A first failed batch can
+create a counter even when the table is still empty. SQL Server 2022 and
+2025 both passed six named error scenarios, including first-row, second-row,
+negative increment, explicit rollback and first-ever batch collisions.
+
+Remaining probes include OUTPUT INTO, EXEC sources, user triggers, temporary
+tables, MERGE, cross-database writes and competing writers. Do not infer an
+allocation count from the number of input rows. In the initial in-memory
+release sample, median microseconds for 1/2/64/512-row VALUES on a two-column
+unique key were 65/55/197/1197 before capture and 55/84/222/1236 after capture.
+The setup cost on short batches needs investigation. These are single-machine
+measurements, not client throughput or a comparison against SQL Server.

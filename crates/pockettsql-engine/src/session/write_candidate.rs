@@ -2,12 +2,73 @@
 //! a source query, sequence or UPDATE expression a second time.
 use super::*;
 use pockettsql_catalog::functions::WriteCandidate;
+use pockettsql_parser::{InsertSource, InsertStmt};
 
 impl Session {
+    pub(super) fn guarded_insert(
+        &mut self,
+        ins: &InsertStmt,
+        target: Option<&TableMeta>,
+        allocate: bool,
+        outputs: &mut Vec<ExecOutput>,
+    ) -> Result<(), SqlError> {
+        let local = target.filter(|_| ins.table.db_name().is_none());
+        let retain = if let Some(table) = local
+            && !matches!(ins.source, InsertSource::Exec(_))
+            && ins.output.as_ref().is_none_or(|o| o.into_table.is_none())
+            && self.identity_insert_table.is_none()
+            && table.columns.iter().any(|c| {
+                c.is_identity && !ins.columns.iter().any(|n| n.eq_ignore_ascii_case(&c.name))
+            })
+            && self.triggers_for_table_cached(table.object_id)?.is_empty()
+        {
+            // The generated PK itself cannot collide on a fresh automatic value.
+            let secondary: bool = self.conn.prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM main.__sys_indexes WHERE object_id=?1 AND is_unique=1 AND is_disabled=0 AND is_primary_key=0)"
+            ).and_then(|mut st| st.query_row([table.object_id], |r| r.get(0))).map_err(|e| self.map_sqlite_err(e))?;
+            (secondary || table.custom_identity().is_some()).then_some(table)
+        } else {
+            None
+        };
+        let single = matches!(&ins.source, InsertSource::Values(rows) if rows.len()==1);
+        let mut attempts = i64::from(single);
+        let mut conflict = None;
+        let multi = allocate || ins.output.is_some() || matches!(ins.source, InsertSource::Exec(_));
+        self.with_constraint_guard(target, multi, outputs, |s, out| {
+            // Hold the writer across the failed statement and the counter update.
+            // Return the original error only after the counter has been committed.
+            let insert = |s: &mut Self, out: &mut Vec<ExecOutput>, attempts: &mut i64| {
+                if let Some(table) = local.filter(|_| !single) {
+                    s.with_write_candidate(table, None, attempts, out, |s, o| {
+                        s.exec_insert_with_triggers(ins, o)
+                    })
+                } else {
+                    s.exec_insert_with_triggers(ins, out)
+                }
+            };
+            let Some(table) = retain else {
+                return insert(s, out, &mut attempts);
+            };
+            s.with_write_scope(true, out, |s, out| {
+                let result = insert(s, out, &mut attempts);
+                match result {
+                    Err(e) if matches!(e.number, 2601 | 2627) && attempts > 0 => {
+                        s.retain_identity_prefix(table, attempts)?;
+                        conflict = Some(e);
+                        Ok(())
+                    }
+                    other => other,
+                }
+            })
+        })?;
+        conflict.map_or(Ok(()), Err)
+    }
+
     pub(super) fn with_write_candidate(
         &mut self,
         table: &TableMeta,
         update: Option<&pockettsql_parser::UpdateStmt>,
+        attempts: &mut i64,
         outputs: &mut Vec<ExecOutput>,
         execute: impl FnOnce(&mut Self, &mut Vec<ExecOutput>) -> Result<(), SqlError>,
     ) -> Result<(), SqlError> {
@@ -54,13 +115,58 @@ impl Session {
                 "CREATE TEMP TRIGGER {trigger} BEFORE {verb} ON {}.{} BEGIN SELECT __pql_candidate({token},{args}); END;",
                 sqlite_ident(db),sqlite_ident(name))).map_err(|e| s.map_sqlite_err(e))?;
             let previous = s.runtime.write().write_candidate.replace(WriteCandidate {
-                object_id: table.object_id, token, columns, values: Vec::new()
+                object_id: table.object_id, token, columns, attempts: 0, values: Vec::new()
             });
             let result = execute(s, out);
-            s.runtime.write().write_candidate = previous;
+            if let Some(row) = std::mem::replace(&mut s.runtime.write().write_candidate, previous) {
+                *attempts = row.attempts;
+            }
             result?;
             s.conn.execute_batch(&format!("DROP TRIGGER temp.{trigger}")).map_err(|e| s.map_sqlite_err(e))
         })
+    }
+
+    // SQLite rolls the identity counter back together with the failed DML.
+    // SQL Server retains the prefix allocated up to and including the conflict.
+    fn retain_identity_prefix(&mut self, table: &TableMeta, attempts: i64) -> Result<(), SqlError> {
+        let s = self;
+        if let Some(id) = table.custom_identity() {
+            let range = s.identity_range(table.object_id, id)?;
+            let last = range.at(attempts - 1)?;
+            s.conn
+                .execute(
+                    "UPDATE main.__sys_identity_state SET last_value=?1 WHERE object_id=?2",
+                    params![last, table.object_id],
+                )
+                .map_err(|e| s.map_sqlite_err(e))?;
+        } else {
+            let (schema, name) = table
+                .physical_name
+                .split_once('.')
+                .unwrap_or(("main", &table.physical_name));
+            let seq = format!("{}.sqlite_sequence", sqlite_ident(schema));
+            let current: Option<i64> = s
+                .conn
+                .query_row(
+                    &format!("SELECT max(seq) FROM {seq} WHERE name=?1"),
+                    [name],
+                    |r| r.get(0),
+                )
+                .map_err(|e| s.map_sqlite_err(e))?;
+            let last = current
+                .unwrap_or(0)
+                .checked_add(attempts)
+                .ok_or_else(|| SqlError::arithmetic_overflow("Identity counter exhausted."))?;
+            let sql = if current.is_some() {
+                format!("UPDATE {seq} SET seq=?1 WHERE name=?2")
+            } else {
+                format!("INSERT INTO {seq}(seq,name) VALUES(?1,?2)")
+            };
+            s.conn
+                .execute(&sql, params![last, name])
+                .map_err(|e| s.map_sqlite_err(e))?;
+        }
+        Ok(())
     }
 
     pub(super) fn candidate_key(&self, oid: i64, columns: &[String]) -> Option<String> {

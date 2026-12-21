@@ -1867,3 +1867,18 @@ pins. Multi-database jobs publish independently. Budget disk for the old
 image, scratch database and staged copy. Pending work includes reclaiming
 retired storage safely, crash injection during publication, large import
 benchmarks and live SQL Server 2022 and 2025 source runs.
+
+### DATALENGTH domains
+
+Native evaluation previously formatted values as text. It now requires a
+resolved column and uses the declared type. Composed expressions go through
+binding. MAX inputs use BIGINT in both paths. Tests cover trailing spaces,
+UTF-16 surrogate pairs, single-byte versus UTF-8 é, binary zeroes, NULL,
+joins and SqlClient typed reads. Legacy one-argument ANSI expressions retain
+their old byte convention pending schema migration. Lossy code page conversions
+and unsupported collations still require independent validation.
+
+Open discrepancy on Azure SQL Edge only so far. DATALENGTH of DECIMAL(38,0)
+at 0, 2^32, 2^64 and 2^96 returned 5, 9, 13 and 17. The local precision-based
+rule returns 17 for all four. Check SQL Server 2022 and 2025 before changing
+the decimal matrix. Preserve declared catalog widths separately.

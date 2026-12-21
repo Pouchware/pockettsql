@@ -640,3 +640,21 @@ fn len_and_position_agree_on_supplementary_units() {
     assert_eq!(rows(&mut s, "SELECT LEN(0x612020),LEN(CAST(0xFF00 AS VARBINARY(MAX)))"),
         vec![vec![Int(1), BigInt(2)]]);
 }
+
+#[test]
+fn datalength_uses_declared_storage_and_result_widths() {
+    use SqlValue::{BigInt, Int, Null};
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE Widths(id INT, n NVARCHAR(MAX), a VARCHAR(8),
+        u VARCHAR(MAX) COLLATE Latin1_General_100_CI_AS_SC_UTF8, b VARBINARY(MAX));
+        INSERT Widths VALUES(1,N'😀x ',N'é',N'é',0x002000),(2,NULL,NULL,NULL,NULL)").unwrap();
+    for source in ["Widths w", "Widths w JOIN (SELECT 1 k UNION ALL SELECT 2) d ON w.id=d.k"] {
+        let sql = format!("SELECT DATALENGTH(w.id),DATALENGTH(w.n),DATALENGTH(w.a),
+            DATALENGTH(w.u),DATALENGTH(w.b) FROM {source} ORDER BY w.id");
+        assert_eq!(rows(&mut s, &sql), vec![
+            vec![Int(4), BigInt(8), Int(1), BigInt(2), BigInt(3)],
+            vec![Int(4), Null, Null, Null, Null],
+        ], "{sql}");
+    }
+}

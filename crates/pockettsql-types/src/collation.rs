@@ -15,6 +15,15 @@ pub enum Collation {
 }
 
 impl Collation {
+    /// Width of text in the supported single-byte and UTF-8 VARCHAR domains.
+    pub fn varchar_bytes(self, text: &str) -> usize {
+        if self == Self::Latin1General100CiAsUtf8 || text.is_ascii() {
+            text.len()
+        } else {
+            text.encode_utf16().count()
+        }
+    }
+
     pub fn from_name(raw: &str) -> Option<Self> {
         Some(match canonical_collation_name(raw)? {
             "SQL_Latin1_General_CP1_CI_AS" => Self::SqlLatin1GeneralCp1CiAs,

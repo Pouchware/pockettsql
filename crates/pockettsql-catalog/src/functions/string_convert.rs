@@ -92,27 +92,32 @@ pub(super) fn register_string_and_convert_udfs(
                 .map_err(|_| tsql_udf_err(8115, 16, 1, "LEN overflow."))?))
         })?;
     }
-    reg_det(conn, "tsql_datalength", 1, |ctx| {
-        match ctx.get_raw(0) {
-            ValueRef::Null => Ok(Value::Null),
-            ValueRef::Blob(b) => Ok(Value::Integer(b.len() as i64)),
-            ValueRef::Text(t) => {
-                let s = std::str::from_utf8(t).unwrap_or("");
-                Ok(Value::Integer((s.encode_utf16().count() * 2) as i64))
-            }
-            ValueRef::Integer(_) => Ok(Value::Integer(4)),
-            ValueRef::Real(_) => Ok(Value::Integer(8)),
-        }
-    })?;
-    reg_det(conn, "tsql_datalength_ansi", 1, |ctx| {
-        match ctx.get_raw(0) {
-            ValueRef::Null => Ok(Value::Null),
-            ValueRef::Blob(b) => Ok(Value::Integer(b.len() as i64)),
-            ValueRef::Text(t) => Ok(Value::Integer(t.len() as i64)),
-            ValueRef::Integer(_) => Ok(Value::Integer(4)),
-            ValueRef::Real(_) => Ok(Value::Integer(8)),
-        }
-    })?;
+    for (name, arity) in [("tsql_datalength", 1), ("tsql_datalength_ansi", 1), ("tsql_datalength_ansi", 2)] {
+        reg_det(conn, name, arity, move |ctx| {
+            let overflow = || tsql_udf_err(8115, 16, 1, "DATALENGTH overflow.");
+            let bytes = match ctx.get_raw(0) {
+                ValueRef::Null => return Ok(Value::Null),
+                ValueRef::Blob(b) => b.len(),
+                ValueRef::Text(t) => {
+                    let s = std::str::from_utf8(t)
+                        .map_err(|_| tsql_udf_err(245, 16, 1, "Invalid DATALENGTH input."))?;
+                    if arity == 2 {
+                        ctx.get_raw(1).as_str().ok().and_then(pockettsql_types::Collation::from_name)
+                            .ok_or_else(|| tsql_udf_err(448, 16, 1, "Invalid DATALENGTH collation."))?
+                            .varchar_bytes(s)
+                    } else if name == "tsql_datalength_ansi" {
+                        // Legacy persisted expressions used the SQLite byte count.
+                        t.len()
+                    } else {
+                        s.encode_utf16().count().checked_mul(2).ok_or_else(overflow)?
+                    }
+                }
+                ValueRef::Integer(_) => 4,
+                ValueRef::Real(_) => 8,
+            };
+            Ok(Value::Integer(i64::try_from(bytes).map_err(|_| overflow())?))
+        })?;
+    }
     reg_det(conn, "tsql_substring", -1, |ctx| {
         if ctx.len() < 2 || ctx.len() > 3 {
             return Err(rusqlite::Error::UserFunctionError("SUBSTRING expects 2 or 3 arguments.".into()));

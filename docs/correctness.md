@@ -2035,3 +2035,22 @@ A separate formula check against SQL Edge result metadata matched 180/180
 ordered operand and operator combinations from decimal domains (38,2),
 (38,38), (12,6), (35,0), (22,16) and (38,0) using typed NULLs. This checks
 the formula only, not end-to-end engine behavior or SQL Server parity.
+
+### Generated arithmetic comparison over TDS
+
+ArithmeticCampaign crosses the six domains above with five operators,
+typed NULLs and non-null operands, then compares direct, derived and CTE
+queries through SqlClient (1,080 executions per engine). Local consistency
+alone missed 540 differing observations against Azure SQL Edge. Correcting
+decimal arithmetic nullability left 15 differences. Arithmetic overflow must
+retain state 2 through the storage boundary, distinct from CAST conversion.
+Remainder requires both operands to fit 38 digits after scale alignment,
+even when i128 can hold the 39th digit. Four operand pairs failed this
+constraint on Edge in every query form. The local gate now requires the
+complete error triple for these cases and the addition overflow.
+
+Run the filtered test with the typed oracle settings for real servers.
+POCKET_ARITHMETIC_EDGE=1 is exploratory only and incompatible with the
+required reference gate. Extend the campaign to seeded nested expressions,
+mixed types, parameterization and reduced counterexamples. Check non-default
+session settings and precision limits for unequal-scale addition separately.

@@ -353,7 +353,7 @@ where
     let d1 = value_ref_to_decimal(v1)?;
     let d2 = value_ref_to_decimal(v2)?;
     let res = f(d1, d2).map_err(|e| {
-        rusqlite::Error::UserFunctionError(format!("TSQL_ERR_{}:{}", e.number, e.message).into())
+        tsql_udf_err(e.number, e.severity, e.state, &e.message)
     })?;
     Ok(Value::Text(res.to_string()))
 }

@@ -847,6 +847,18 @@ pub(super) fn register_string_and_convert_udfs(
     reg_det(conn, "tsql_dec_sub", 2, |ctx| {
         dec_bin_op(ctx.get_raw(0), ctx.get_raw(1), |a, b| a.checked_sub(b))
     })?;
+    for (name, subtract) in [("tsql_dec_add", false), ("tsql_dec_sub", true)] {
+        reg_det(conn, name, 4, move |ctx| {
+            let ty = pockettsql_types::SqlType::Decimal {
+                precision: ctx.get::<u8>(2)?,
+                scale: ctx.get::<u8>(3)?,
+            };
+            dec_bin_op(ctx.get_raw(0), ctx.get_raw(1), |a, b| {
+                let result = if subtract { a.checked_sub(b)? } else { a.checked_add(b)? };
+                ty.checked_decimal(result)
+            })
+        })?;
+    }
     reg_det(conn, "tsql_dec_mul", 2, |ctx| {
         dec_bin_op(ctx.get_raw(0), ctx.get_raw(1), |a, b| a.checked_mul(b))
     })?;

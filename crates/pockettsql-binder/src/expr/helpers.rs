@@ -747,15 +747,14 @@ pub(super) fn decimal_arithmetic(
     let precision = u8::try_from((integral + raw_scale + carry).clamp(1, 38))
         .map_err(|_| SqlError::arithmetic_overflow("Invalid decimal precision"))?;
     let sql_type = SqlType::Decimal { precision, scale };
-    let sql = if product {
-        format!("tsql_dec_{name}({}, {}, {precision}, {scale})", l.sql, r.sql)
+    let sql = if op == BinaryOp::Mod {
+        format!("tsql_dec_mod({}, {})", l.sql, r.sql)
     } else {
-        let raw = format!("tsql_dec_{name}({}, {})", l.sql, r.sql);
-        if integral + raw_scale + carry > 38 {
-            format!("tsql_convert('{sql_type}', {raw}, 0, 0)")
-        } else { raw }
+        format!("tsql_dec_{name}({}, {}, {precision}, {scale})", l.sql, r.sql)
     };
-    Ok(BoundExpr { sql, sql_type, nullable: l.nullable || r.nullable })
+    // Exact arithmetic can yield NULL under arithmetic error settings
+    // even with two non-nullable operands. Preserve that in result metadata.
+    Ok(BoundExpr { sql, sql_type, nullable: true })
 }
 
 pub fn lower_correlated_subquery(

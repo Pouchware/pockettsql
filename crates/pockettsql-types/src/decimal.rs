@@ -432,6 +432,11 @@ impl SqlDecimal {
             return Err(SqlError::divide_by_zero());
         }
         let (a, b, scale) = Self::align(self, rhs)?;
+        // Both operands must fit the common scale before remainder,
+        // including the 39-digit values still representable by i128.
+        if a.unsigned_abs().max(b.unsigned_abs()) >= 10_u128.pow(38) {
+            return Err(SqlError::arithmetic_overflow("Decimal remainder overflow"));
+        }
         Ok(Self {
             unscaled: a % b,
             scale,

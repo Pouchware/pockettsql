@@ -4,6 +4,7 @@ use std::cmp::Ordering;
 pub enum Collation {
     #[default]
     SqlLatin1GeneralCp1CiAs,
+    UnicodeWordCiAs,
     SqlLatin1GeneralCp1CiAi,
     SqlLatin1GeneralCp1CsAs,
     Latin1General100CiAs,
@@ -79,10 +80,10 @@ impl Collation {
     /// Fold text without trimming. Pattern matching retains literal spaces.
     pub fn fold(self, s: &str) -> String {
         match self {
-            Self::SqlLatin1GeneralCp1CiAs | Self::Latin1General100CiAs
+            Self::UnicodeWordCiAs | Self::SqlLatin1GeneralCp1CiAs | Self::Latin1General100CiAs
             | Self::Latin1General100CiAsSc | Self::Latin1General100CiAsUtf8 if s.is_ascii() =>
                 s.to_ascii_lowercase(),
-            Self::SqlLatin1GeneralCp1CiAs | Self::Latin1General100CiAs
+            Self::UnicodeWordCiAs | Self::SqlLatin1GeneralCp1CiAs | Self::Latin1General100CiAs
             | Self::Latin1General100CiAsSc | Self::Latin1General100CiAsUtf8 =>
                 s.chars().flat_map(char::to_lowercase).collect(),
             Self::SqlLatin1GeneralCp1CiAi => accent_insensitive_chars(s).collect(),
@@ -97,10 +98,10 @@ impl Collation {
         match self {
             Self::TurkishCiAs => turkish_lower(c),
             Self::SqlLatin1GeneralCp1CiAi => fold_ci_ai_char(c),
-            Self::SqlLatin1GeneralCp1CiAs | Self::Latin1General100CiAs
+            Self::UnicodeWordCiAs | Self::SqlLatin1GeneralCp1CiAs | Self::Latin1General100CiAs
             | Self::Latin1General100CiAsSc | Self::Latin1General100CiAsUtf8 if c.is_ascii() =>
                 c.to_ascii_lowercase(),
-            Self::SqlLatin1GeneralCp1CiAs | Self::Latin1General100CiAs
+            Self::UnicodeWordCiAs | Self::SqlLatin1GeneralCp1CiAs | Self::Latin1General100CiAs
             | Self::Latin1General100CiAsSc | Self::Latin1General100CiAsUtf8 =>
                 c.to_lowercase().next().unwrap_or(c),
             _ => c,
@@ -108,13 +109,14 @@ impl Collation {
     }
 
     pub fn key(self, s: &str) -> String {
+        if self == Self::UnicodeWordCiAs { return word_weights(s).collect(); }
         self.fold(trim_trailing_spaces(s))
     }
 
 
     pub fn name(&self) -> &'static str {
         match self {
-            Collation::SqlLatin1GeneralCp1CiAs => "SQL_Latin1_General_CP1_CI_AS",
+            Collation::UnicodeWordCiAs | Collation::SqlLatin1GeneralCp1CiAs => "SQL_Latin1_General_CP1_CI_AS",
             Collation::SqlLatin1GeneralCp1CiAi => "SQL_Latin1_General_CP1_CI_AI",
             Collation::SqlLatin1GeneralCp1CsAs => "SQL_Latin1_General_CP1_CS_AS",
             Collation::Latin1General100CiAs => "Latin1_General_100_CI_AS",
@@ -125,6 +127,66 @@ impl Collation {
             Collation::TurkishCsAs => "Turkish_CS_AS",
         }
     }
+}
+
+/// SQL Latin1 uses word sorting for Unicode operands. Keep this separate
+/// from the ANSI comparator registered on existing SQLite indexes.
+pub const UNICODE_WORD: &str = "TSQL_UNICODE_WORD_CI_AS";
+
+pub fn comparison_name<'a>(name: &'a str, ty: &crate::SqlType) -> &'a str {
+    if name == "SQL_Latin1_General_CP1_CI_AS" && matches!(ty, crate::SqlType::NChar(_) | crate::SqlType::NVarChar(_)) {
+        UNICODE_WORD
+    } else {
+        name
+    }
+}
+
+// ASCII weights under the Unicode SQL Latin1 profile. Non-ASCII letters
+// retain the existing lowercase fallback until full locale tables exist.
+const PUNCTUATION: &[u8] = br##" !"#$%&()*,./:;?@[\]^_`{|}~+<=>"##;
+
+fn primary(c: char) -> char {
+    if c.is_ascii_punctuation()
+        && let Some((weight, _)) = (33u8..).zip(PUNCTUATION).find(|(_, p)| char::from(**p) == c)
+    {
+        return char::from(weight);
+    }
+    if c.is_ascii_digit() {
+        return char::from_u32(65 + u32::from(c) - u32::from('0')).unwrap_or(c);
+    }
+    if c <= ' ' { return char::from_u32(c as u32 + 1).unwrap_or(c); }
+    c
+}
+
+fn word_weights(text: &str) -> impl Iterator<Item = char> + '_ {
+    let text = trim_trailing_spaces(text);
+    let letters = text.chars().filter(|c| !matches!(c, '-' | '\''))
+        .flat_map(char::to_lowercase).map(primary);
+    // A secondary run distinguishes equal primary strings by the position
+    // and identity of each deferred mark. Fixed-width big-endian positions
+    // preserve order when planner keys are compared as UTF-8.
+    let marks = text.chars().flat_map(char::to_lowercase).enumerate()
+        .filter(|(_, c)| matches!(c, '\'' | '-'))
+        .flat_map(|(i, c)| (i as u64).to_be_bytes().into_iter().map(char::from)
+            .chain(std::iter::once(c)));
+    letters.chain(std::iter::once('\0')).chain(marks)
+}
+
+pub fn compare_unicode_word(a: &str, b: &str) -> Ordering {
+    let left = trim_trailing_spaces(a).as_bytes();
+    let right = trim_trailing_spaces(b).as_bytes();
+    // For ASCII letters and digits the primary ordering is identical to
+    // folded byte order. A deferred mark may change the result even at the
+    // end of a prefix, so restart on any other character.
+    for (&x, &y) in left.iter().zip(right) {
+        if !x.is_ascii_alphanumeric() || !y.is_ascii_alphanumeric() {
+            return word_weights(a).cmp(word_weights(b));
+        }
+        let ord = x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase());
+        if ord != Ordering::Equal { return ord; }
+    }
+    if left.len() == right.len() { return Ordering::Equal; }
+    word_weights(a).cmp(word_weights(b))
 }
 
 /// Maps any supported SQL Server collation name to its registered SQLite collation name.
@@ -376,5 +438,19 @@ mod tests {
         assert_ne!(compare_cs_as("Abc", "abc"), Ordering::Equal);
         assert_eq!(compare_bin2("abc ", "abc"), Ordering::Equal);
         assert_ne!(compare_bin2("Abc", "abc"), Ordering::Equal);
+    }
+}
+
+#[test]
+fn unicode_word_order_agrees_with_owned_planner_keys() {
+    let words = ["", " ", "1", "10", "'1", "-10", "1-0", "0", "--1", "a", "a b", "A  ",
+        "ab", "a-b", "a'b", "ab-", "a--b", "\0", "İ", "İ-1", "a😀b", "a.b", "a_b", "a+b"];
+    let key = |s| Collation::UnicodeWordCiAs.key(s);
+    for a in words {
+        for b in words {
+            let order = compare_unicode_word(a, b);
+            assert_eq!(order, key(a).cmp(&key(b)), "{a:?}, {b:?}");
+            assert_eq!(order.is_eq(), compare_ci_as(a, b).is_eq(), "{a:?}, {b:?}");
+        }
     }
 }

@@ -40,6 +40,13 @@ impl BoundExpr {
         }
     }
 
+    pub(crate) fn ordered(self, name: Option<&str>) -> String {
+        let suffix = unicode_order_suffix(&self.sql_type, name);
+        let mut sql = self.into_order_sql();
+        sql.push_str(suffix);
+        sql
+    }
+
     /// Computed keys cannot inherit comparison semantics from a declaration.
     /// Collation preserves the original value, including its time zone offset.
     pub(crate) fn with_key_collation(mut self) -> Self {
@@ -50,6 +57,23 @@ impl BoundExpr {
         }
         self
     }
+}
+
+pub(crate) fn unicode_order_suffix(ty: &SqlType, name: Option<&str>) -> &'static str {
+    let name = name.unwrap_or("SQL_Latin1_General_CP1_CI_AS");
+    if pockettsql_types::collation::comparison_name(name, ty) == pockettsql_types::collation::UNICODE_WORD {
+        " COLLATE TSQL_UNICODE_WORD_CI_AS"
+    } else { "" }
+}
+
+// Deferred weights change ordering but retain literal punctuation for
+// equality. Keep the declared index collation for equality seeks.
+fn comparison_name<'a>(name: &'a str, op: &BinaryOp, left: &SqlType, right: &SqlType) -> &'a str {
+    if matches!(op, BinaryOp::Eq | BinaryOp::Neq) {
+        return name;
+    }
+    use pockettsql_types::collation::comparison_name;
+    comparison_name(comparison_name(name, left), right)
 }
 
 fn checked_integer(sql: String, ty: &SqlType) -> String {
@@ -124,6 +148,7 @@ fn comparison_keys(values: &mut [BoundExpr], collation: Option<String>) {
         }
     } else if let Some(lhs) = values.first_mut() && lhs.sql_type.is_string() {
         let coll = collation.as_deref().unwrap_or("SQL_Latin1_General_CP1_CI_AS");
+        let coll = pockettsql_types::collation::comparison_name(coll, &lhs.sql_type);
         lhs.sql = format!("({}) COLLATE {coll}", lhs.sql);
     }
 }
@@ -704,6 +729,7 @@ fn lower_value(
                         }
                     } else if has_explicit_collate {
                         let coll = helpers::comparison_collation([left.as_ref(), right.as_ref()], ctx)?;
+                        let coll = comparison_name(&coll, op, &l.sql_type, &r.sql_type);
                         format!("((({}) COLLATE {coll}) {} ({}))", l.sql, eff_sym, r.sql)
                     } else if l.sql_type.is_string() && r.sql_type.is_numeric() {
                         let spec_idx = ctx.push_param(SqlValue::String(r.sql_type.serialize_spec()));
@@ -715,6 +741,7 @@ fn lower_value(
                         format!("(({}) {eff_sym} ({conv_r}))", l.sql)
                     } else if l.sql_type.is_string() || r.sql_type.is_string() {
                         let coll = helpers::comparison_collation([left.as_ref(), right.as_ref()], ctx)?;
+                        let coll = comparison_name(&coll, op, &l.sql_type, &r.sql_type);
                         format!("((({}) COLLATE {coll}) {} ({}))", l.sql, eff_sym, r.sql)
                     } else {
                         format!("(({}) {} ({}))", l.sql, eff_sym, r.sql)

@@ -237,6 +237,7 @@ pub fn register_sqlite_extensions(
 
 type KeyComparison = fn(&str, &str) -> std::cmp::Ordering;
 const KEY_COLLATIONS: &[(&str, KeyComparison)] = &[
+    (pockettsql_types::collation::UNICODE_WORD, pockettsql_types::collation::compare_unicode_word),
     ("SQL_Latin1_General_CP1_CI_AS", compare_ci_as),
     ("SQL_Latin1_General_CP1_CI_AI", compare_ci_ai),
     ("Latin1_General_CI_AI", compare_ci_ai),

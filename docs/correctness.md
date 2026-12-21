@@ -65,11 +65,24 @@ legacy storage and variant comparisons. VariantComparison checks 28 rows
 with 15 queries before and after index creation, including exact values
 above 2^53, offsets, family ordering, grouping, joins and membership.
 Native planner hashes still erase family information, so variant tables
-use the binder. Existing persistent indexes created with older binary
-ordering need separate migration and uniqueness checks. VariantRejection
+use the binder. VariantRejection
 checks 64 invalid conversions against the full diagnostic sequence and
 the row count, plus full-width legal values. Validate declared types even
 for NULL, TRY_CONVERT and assignments with no matching rows.
+
+Legacy variant TEXT columns in the main database are upgraded during
+catalog initialization. Rebuild the physical table, indexes and nullable
+key guards in one transaction. Reject malformed payloads and newly equal
+unique keys without dropping rows. Local reopen tests check repeated
+initialization and rollback across tables. Encrypted columns and attached
+filegroups remain outside this upgrade. Verify restore and migration
+of custom storage layouts separately.
+
+VariantUniqueKeys compares diagnostics and row counts after each of 16
+inserts into a temporary table on SQL Server 2022 and 2025. Both ordinary
+keys and keys containing NULL distinguish a unique index (2601) from
+a constraint (2627). DML errors for either include the 3621 termination
+notice. The test covers error number, class and state, not message text.
 
 The variant integer comparison shortcut requires two canonical integer
 envelopes with values within the declared widths. General decoding is

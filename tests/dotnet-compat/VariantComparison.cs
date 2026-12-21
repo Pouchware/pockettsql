@@ -78,4 +78,37 @@ public sealed partial class TypedOracleTests
             if (expected[i]!=actual[i]) log.WriteLine($"reference {expected[i]} local {actual[i]}");
         Assert.Equal(expected,actual);
     }
+
+    [Fact]
+    public async Task VariantUniqueKeys()
+    {
+        if (ReferenceConnection() is not string cs) return;
+        await using var reference = new SqlConnection(cs);
+        await reference.OpenAsync();
+        await VerifyReference(reference);
+        await using var local = new SqlConnection(fx.ConnectionString(encrypt:false, pooling:false));
+        await local.OpenAsync();
+
+        static async Task<string[]> Read(SqlConnection db)
+        {
+            await Execute(db, "CREATE TABLE #U(a int NULL, v sql_variant NULL)");
+            await Execute(db, "CREATE UNIQUE INDEX ix ON #U(a,v)");
+            var events = new List<string>();
+            foreach (var a in new[] {"NULL", "1"})
+            foreach (var value in new[] {"2", "CAST(2 AS bigint)", "CAST(2 AS decimal(6,2))",
+                "CAST(2 AS float)", "'A'", "N'a '", "NULL", "NULL"})
+            {
+                await using var insert = new SqlCommand($"INSERT #U VALUES({a},{value})",db);
+                try { events.Add($"rows={await insert.ExecuteNonQueryAsync()}"); }
+                catch (SqlException e)
+                {
+                    events.Add(string.Join(",", e.Errors.Cast<SqlError>()
+                        .Select(error => $"{error.Number}/{error.Class}/{error.State}")));
+                }
+                events.Add(await ReadScalarSnapshot(db,"SELECT COUNT(*) AS n FROM #U"));
+            }
+            return events.ToArray();
+        }
+        Assert.Equal(await Read(reference), await Read(local));
+    }
 }

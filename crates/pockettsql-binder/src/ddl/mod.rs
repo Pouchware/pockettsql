@@ -16,6 +16,7 @@ use crate::lower::{sqlite_ident, sqlite_table_ref};
 
 
 mod alter_index;
+mod constraint_names;
 mod nullable_keys;
 pub use nullable_keys::{create_null_guard, null_guard_identity, remove_null_guard};
 
@@ -195,6 +196,14 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
     }
 
     let schema_id = ensure_schema(conn, schema_name)?;
+    let mut declarations = constraint_names::Declarations::default();
+    for col in &stmt.columns {
+        declarations.column(&stmt.name, col)?;
+    }
+    for constraint in &stmt.constraints {
+        declarations.constraint(constraint)?;
+    }
+    declarations.check_schema(conn, schema_id, table_name)?;
     let bare_phys = physical_table_name(schema_name, table_name);
     let raw_fg = stmt
         .filegroup

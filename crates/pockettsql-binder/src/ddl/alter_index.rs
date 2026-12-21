@@ -64,6 +64,16 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt, database: &str, c
     let table = stmt.name.table_name();
     let mut meta = find_table(conn, schema, table)?
         .ok_or_else(|| SqlError::invalid_object(&stmt.name.display()))?;
+    let mut declarations = constraint_names::Declarations::default();
+    for action in &stmt.actions {
+        match action {
+            AlterTableAction::AddColumn(col) => declarations.column(&stmt.name, col)?,
+            AlterTableAction::AddConstraint(c) | AlterTableAction::AddConstraintWithCheck { constraint: c, .. } =>
+                declarations.constraint(c)?,
+            _ => {}
+        }
+    }
+    declarations.check_schema(conn, meta.schema_id, table)?;
     let mut next_col_id = meta.columns.iter().map(|c| c.column_id).max().unwrap_or(0) + 1;
 
     for action in &stmt.actions {
@@ -341,14 +351,14 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt, database: &str, c
                 meta = find_table(conn, schema, table)?
                     .ok_or_else(|| SqlError::invalid_object(&stmt.name.display()))?;
             }
-            AlterTableAction::AddConstraint(constraint) => {
-                execute_add_constraint(conn, table, &meta, constraint, true, 0)?;
-            }
-            AlterTableAction::AddConstraintWithCheck {
-                constraint,
-                with_check,
-            } => {
-                execute_add_constraint(conn, table, &meta, constraint, *with_check, 0)?;
+            AlterTableAction::AddConstraint(constraint)
+            | AlterTableAction::AddConstraintWithCheck { constraint, .. } => {
+                let check = !matches!(action, AlterTableAction::AddConstraintWithCheck { with_check: false, .. });
+                execute_add_constraint(conn, table, &meta, constraint, check, 0)?;
+                if matches!(constraint, TableConstraint::Default { .. }) {
+                    meta = find_table(conn, schema, table)?
+                        .ok_or_else(|| SqlError::invalid_object(&stmt.name.display()))?;
+                }
             }
             AlterTableAction::ToggleConstraint {
                 with_check,
@@ -672,19 +682,10 @@ fn execute_add_constraint(
                 .ok_or_else(|| SqlError::constraint_creation(1752, 0, format!(
                     "Column '{column}' in table '{table}' is invalid for creating a default constraint.")))?;
             if target.is_identity {
-                return Err(SqlError::constraint_creation(1754, 0, format!(
-                    "Defaults cannot be created on columns with an IDENTITY attribute. Table '{table}', column '{column}'.")));
+                return Err(constraint_names::identity_default(table, column));
             }
             if target.default_expr.is_some() {
                 return Err(SqlError::constraint_creation(1781, 1, "Column already has a DEFAULT bound to it."));
-            }
-            if let Some(name) = name
-                && conn.query_row("SELECT EXISTS(SELECT 1 FROM __view_sys_objects
-                    WHERE schema_id=?1 AND name=?2 COLLATE SQL_Latin1_General_CP1_CI_AS)",
-                    params![meta.schema_id, name], |r| r.get::<_, bool>(0)).map_err(storage_error)?
-            {
-                return Err(SqlError::constraint_creation(2714, 5, format!(
-                    "There is already an object named '{name}' in the database.")));
             }
             let tagged = catalog_default(Some(expr), &target.sql_type, conn)?;
             conn.execute(

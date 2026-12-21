@@ -101,6 +101,7 @@ pub struct PendingBulkInsert {
     pub table_name: String,
     pub columns: Vec<String>,
     pub keep_identity: bool,
+    pub check_constraints: bool,
     pub is_temp: bool,
 }
 
@@ -391,6 +392,8 @@ pub struct Session {
     tx_sqlite_active: bool,
     tx_staged_ops: Vec<StagedTxOp>,
     tx_savepoints: Vec<String>,
+    // Catalog, parent and constraint IDs whose trust was lost to bulk loads.
+    tx_bulk_untrusted: Vec<(&'static str, i64, i64)>,
     stats_io: bool,
     stats_time: bool,
     showplan_text: bool,
@@ -933,6 +936,7 @@ impl Session {
             tx_sqlite_active: false,
             tx_staged_ops: Vec::new(),
             tx_savepoints: Vec::new(),
+            tx_bulk_untrusted: Vec::new(),
             stats_io: false,
             stats_time: false,
             showplan_text: false,

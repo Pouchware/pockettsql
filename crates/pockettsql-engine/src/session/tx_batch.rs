@@ -214,6 +214,7 @@ impl Session {
             self.tx_sqlite_active = false;
             self.tx_staged_ops.clear();
             self.tx_savepoints.clear();
+            self.tx_bulk_untrusted.clear();
             self.refresh_db_schema_handle(&canonical);
             self.reset_clean = true;
             return Ok(Some((cur, canonical)));
@@ -222,6 +223,7 @@ impl Session {
             self.tx_sqlite_active = false;
             self.tx_staged_ops.clear();
             self.tx_savepoints.clear();
+            self.tx_bulk_untrusted.clear();
             if self.tx_had_ddl {
                 self.tx_had_ddl = false;
                 let cur_db = self.current_db();
@@ -307,7 +309,76 @@ impl Session {
                 error
             })
         });
+        match &result {
+            Ok(_) => self.last_error = 0,
+            Err(error) => self.record_statement_error(error),
+        }
         self.finish_attention();
+        result
+    }
+
+    // SQL Server invalidates trust even if the load later fails or the
+    // user rolls it back. Keep the catalog write outside the row savepoint.
+    fn invalidate_bulk_trust(&mut self, oid: i64, replay: bool) -> Result<(bool, bool), SqlError> {
+        let (checks, keys): (bool, bool) = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM main.__sys_check_constraints WHERE parent_object_id=?1 AND is_disabled=0),
+                    EXISTS(SELECT 1 FROM main.__sys_fks WHERE parent_object_id=?1 AND is_disabled=0)",
+            [oid], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).map_err(|e| self.map_sqlite_err(e))?;
+        if !checks && !keys {
+            return Ok((false, false));
+        }
+        if replay {
+            return Err(SqlError::internal("Unchecked bulk constraints cannot be replayed as ordinary INSERT statements."));
+        }
+        for (present, catalog) in [(checks, "__sys_check_constraints"), (keys, "__sys_fks")] {
+            if !present { continue; }
+            let mut stmt = self.conn.prepare(&format!(
+                "UPDATE main.{catalog} SET is_not_trusted=1 WHERE parent_object_id=?1 AND is_disabled=0 RETURNING object_id"
+            )).map_err(|e| self.map_sqlite_err(e))?;
+            let ids = stmt.query_map([oid], |r| r.get::<_, i64>(0)).map_err(|e| self.map_sqlite_err(e))?;
+            for id in ids {
+                let key = (catalog, oid, id.map_err(|e| self.map_sqlite_err(e))?);
+                if self.trancount > 0 && !self.tx_bulk_untrusted.contains(&key) {
+                    self.tx_bulk_untrusted.push(key);
+                }
+            }
+        }
+        Ok((checks, keys))
+    }
+
+    fn retain_bulk_trust_loss(&self) -> Result<(), SqlError> {
+        for &(catalog, oid, id) in &self.tx_bulk_untrusted {
+            self.conn.execute(&format!(
+                "UPDATE main.{catalog} SET is_not_trusted=1 WHERE parent_object_id=?1 AND object_id=?2"
+            ), params![oid, id]).map_err(|e| self.map_sqlite_err(e))?;
+        }
+        Ok(())
+    }
+
+    fn unchecked_bulk_write(
+        &mut self,
+        (checks, keys): (bool, bool),
+        write: impl FnOnce(&mut Self) -> Result<(), SqlError>,
+    ) -> Result<(), SqlError> {
+        use rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_FKEY as FK;
+        let fk = keys && self.conn.db_config(FK).map_err(|e| self.map_sqlite_err(e))?;
+        let check = checks && !self.conn.pragma_query_value(None, "ignore_check_constraints", |r| r.get::<_, bool>(0))
+            .map_err(|e| self.map_sqlite_err(e))?;
+        if fk && self.conn.set_db_config(FK, false).map_err(|e| self.map_sqlite_err(e))? {
+            return Err(SqlError::internal("Cannot suspend bulk foreign key checks."));
+        }
+        let result = (|| {
+            if check {
+                self.conn.pragma_update(None, "ignore_check_constraints", true).map_err(|e| self.map_sqlite_err(e))?;
+            }
+            write(self)
+        })();
+        let restored = check.then(|| self.conn.pragma_update(None, "ignore_check_constraints", false)).transpose();
+        if fk && !self.conn.set_db_config(FK, true).map_err(|e| self.map_sqlite_err(e))? {
+            return Err(SqlError::internal("Cannot restore bulk foreign key checks."));
+        }
+        restored.map_err(|e| self.map_sqlite_err(e))?;
         result
     }
 
@@ -395,6 +466,7 @@ impl Session {
         self.check_attention()?;
         let mut generated = None;
         let mut conflict = None;
+        let mut rejected = None;
         self.with_write_scope(true, &mut Vec::new(), |session, outputs| {
             // Read the live catalog inside the statement transaction. The
             // caller may have spent minutes sending rows after INSERT BULK.
@@ -423,19 +495,37 @@ impl Session {
             let observe = !pending.is_temp && session.omitted_key_needs_observer(tm, |c| {
                 !target_cols.iter().any(|n| n.eq_ignore_ascii_case(&c.name))
             })?;
+            let bypass = if persistent && !pending.check_constraints {
+                session.invalidate_bulk_trust(tm.object_id, need_replay_sql)?
+            } else {
+                (false, false)
+            };
+            let unchecked = bypass != (false, false);
             let mut attempts = 0;
             let mut write = |s: &mut Self, _: &mut Vec<ExecOutput>| {
-                generated = s.insert_bound_rows(&target, &rows, explicit_id, &mut attempts)?;
-                Ok(())
+                let mut insert = |writer: &mut Self| {
+                    generated = writer.insert_bound_rows(&target, &rows, explicit_id, &mut attempts)?;
+                    Ok(())
+                };
+                if unchecked {
+                    s.unchecked_bulk_write(bypass, insert)
+                } else {
+                    insert(s)
+                }
             };
-            let result = if observe {
-                // Only storage-generated key components need a BEFORE
-                // trigger. For supplied keys the writer knows the position.
-                session.with_write_candidate(tm, None, &mut 0, outputs, write)
-            } else if retain {
-                session.with_write_scope(true, outputs, write)
+            // A failure can still commit trust or identity effects. Never
+            // rely on an optional candidate trigger to provide row atomicity.
+            let execute = |s: &mut Self, out: &mut Vec<ExecOutput>| {
+                if observe {
+                    s.with_write_candidate(tm, None, &mut 0, out, write)
+                } else {
+                    write(s, out)
+                }
+            };
+            let result = if retain || unchecked {
+                session.with_write_scope(true, outputs, execute)
             } else {
-                write(session, outputs)
+                execute(session, outputs)
             };
             match result {
                 Err(e) if retain && attempts > 0 && matches!(e.number, 2601 | 2627) => {
@@ -445,9 +535,17 @@ impl Session {
                     conflict = Some((e, last));
                     Ok(())
                 }
+                Err(e) if unchecked && !session.xact_uncommittable
+                    && matches!(e.number, 2601 | 2627 | 515 | 245 | 8115 | 2628 | 8152) => {
+                    rejected = Some(e);
+                    Ok(())
+                }
                 other => other,
             }
         })?;
+        if let Some(error) = rejected {
+            return Ok(BulkOutcome::Conflict(error));
+        }
         if let Some((error, last)) = conflict {
             if need_replay_sql {
                 let sql = identity_replay(&tm.schema_name, &tm.table_name, last);
@@ -585,6 +683,7 @@ impl Session {
             self.tx_touched_rows.clear();
             self.tx_staged_ops.clear();
             self.tx_savepoints.clear();
+            self.tx_bulk_untrusted.clear();
             if matches!(
                 self.isolation_level,
                 IsolationLevel::Snapshot | IsolationLevel::RepeatableRead | IsolationLevel::Serializable
@@ -683,6 +782,7 @@ impl Session {
             self.tx_touched_rows.clear();
             self.tx_staged_ops.clear();
             self.tx_savepoints.clear();
+            self.tx_bulk_untrusted.clear();
             self.tx_snapshot_ver = None;
             self.dropped_temps.clear();
             self.retired_temp_storage.clear();
@@ -870,11 +970,11 @@ impl Session {
     }
 
     // Keep SQLite's write lock until rollback and allocation retention are
-    // both durable. Only the counter writes after ROLLBACK TO may commit.
+    // both durable. Only retained counters and trust loss may commit.
     fn rollback_storage(&mut self, publish: bool) -> Result<(), SqlError> {
         let result = (|| {
             let snapshot = self.allocation_counters().map_err(|e| self.map_sqlite_err(e))?;
-            if snapshot.is_empty() {
+            if snapshot.is_empty() && self.tx_bulk_untrusted.is_empty() {
                 return self.rollback_root().map_err(|e| self.map_sqlite_err(e));
             };
             match &self.conn.cleanup {
@@ -886,6 +986,7 @@ impl Session {
             let mut replay = String::new();
             let record = publish && self.replay_enabled() && !self.replica_boundary;
             self.retain_allocation_counters(snapshot, record.then_some(&mut replay))?;
+            self.retain_bulk_trust_loss()?;
             if !replay.is_empty() {
                 self.replica_boundary = true;
                 let result = self.publish_write(&self.current_db(), &replay);
@@ -966,7 +1067,8 @@ impl Session {
                 self.restore_table_vars(tv_snap);
                 let restored = self.purge_retired_temp_storage()
                     .and_then(|()| self.reconcile_temp_tables())
-                    .and_then(|()| self.retain_allocation_counters(counters, None));
+                    .and_then(|()| self.retain_allocation_counters(counters, None))
+                    .and_then(|()| self.retain_bulk_trust_loss());
                 if let Err(err) = restored {
                     self.xact_uncommittable = true;
                     return Err(err);
@@ -1007,6 +1109,7 @@ impl Session {
         self.tx_touched_rows.clear();
         self.tx_staged_ops.clear();
         self.tx_savepoints.clear();
+        self.tx_bulk_untrusted.clear();
         self.tx_snapshot_ver = None;
         self.dropped_temps.clear();
         self.journal = replay::Journal::default();

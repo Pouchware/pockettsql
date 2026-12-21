@@ -3304,3 +3304,25 @@ returned values, transaction globals, and every stored key after each call.
 All 32 combinations of MARS, preparation, table lifetime and operation
 matched 2022 and 2025 with both storage modes. This covers integer inputs
 with duplicate keys, division and tinyint overflow.
+
+### Bulk constraint enforcement and trust
+
+INSERT BULK carries CHECK_CONSTRAINTS through negotiation. Without it,
+ordinary persistent targets skip CHECK and outgoing FK validation only
+during the row write. Uniqueness and nullability remain enforced. The
+catalog marks enabled constraints untrusted even when all inputs satisfy
+them. SQL Server retains that change across duplicate key failures,
+savepoint rewinds and user rollbacks. The row savepoint is nested under
+the trust write. On transaction rewind the engine reapplies trust loss by
+catalog, parent and constraint ID under the writer lock.
+
+BulkCheckState matched 18 SqlClient cases on both 2022 and 2025 in memory
+and on disk. It compares stored values, diagnostics, subsequent INSERT
+enforcement, globals, and the enabled and trusted bits. It covers both
+one-row and whole-request batches. Conversion error 245 and constraint
+error 547 have different trailing INFO behavior.
+
+Unchecked constrained loads requiring a replay journal are rejected because
+a plain INSERT journal cannot represent disabled validation and trust loss.
+Temporary tables, disabled constraint mixtures, concurrent DDL, interrupted
+loads and replication of trust effects still need separate validation.

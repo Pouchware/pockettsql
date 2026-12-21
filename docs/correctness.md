@@ -3165,3 +3165,15 @@ values, identities and rowversion ordering from an independent writer.
 All eight transport cases matched 2022 and 2025 in memory and on disk.
 These deterministic boundaries do not resolve ambiguous failures during
 storage sync or replication.
+
+### Queued MARS attention
+
+With a blocked writer and a second pending request, cancelling the queued
+request used to return the right database state but omit error 3980. Use the
+actual queue entry to decide whether to report pre-dispatch cancellation.
+Do not synthesize that diagnostic for an active execution, an unread response
+or an idle SID. MarsQueue.cs compares cancelling either writer, SQL/RPC,
+autocommit/client transactions, error sequences, peer completion, transaction
+state and stored values before and after connection reuse. All eight matched
+2022 and 2025 in memory and on disk. Still unverified: attention racing with
+a worker finishing and non-DML interleaving across more than two active SIDs.

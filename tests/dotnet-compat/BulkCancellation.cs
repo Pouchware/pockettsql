@@ -74,4 +74,66 @@ public sealed partial class TypedOracleTests
         Assert.Contains(3L, expected);
         Assert.Equal(expected, await Run(fx.ConnectionString(encrypt:false,pooling:false), false));
     }
+
+    [Fact]
+    public async Task AbortBulkCopyWhileWaitingForWriter()
+    {
+        var cs = ReferenceConnection();
+        if (cs == null) return;
+        var name = $"BlockedCopy{Guid.NewGuid():N}";
+        async Task<List<object>> Run(string connectionString, bool reference)
+        {
+            await using var owner = new SqlConnection(connectionString);
+            await using var writer = new SqlConnection(connectionString);
+            await owner.OpenAsync();
+            await writer.OpenAsync();
+            if (reference) await VerifyReference(owner);
+            var events = new List<object>();
+            await Execute(owner, $"CREATE TABLE dbo.{name}(id int PRIMARY KEY); INSERT dbo.{name} VALUES(1)");
+            try
+            {
+                using var bulk = new SqlBulkCopy(writer)
+                {
+                    DestinationTableName = $"dbo.{name}", NotifyAfter = 1, BulkCopyTimeout = 2
+                };
+                var data = new DataTable();
+                data.Columns.Add("id", typeof(int));
+                data.Rows.Add(2);
+                int copied = 0;
+                bulk.SqlRowsCopied += (_, args) => copied++;
+                await Execute(owner, $"BEGIN TRAN; SELECT id FROM dbo.{name} WITH (HOLDLOCK)");
+                try
+                {
+                    var work = bulk.WriteToServerAsync(data);
+                    events.Add(await Task.WhenAny(work, Task.Delay(5000)) == work);
+                    if (!work.IsCompleted) await Execute(owner, "ROLLBACK");
+                    try { await work; events.Add("completed"); }
+                    catch (SqlException ex)
+                    {
+                        foreach (SqlError err in ex.Errors)
+                            events.Add((err.Number, err.Class, err.State, err.Message));
+                    }
+                    events.Add(copied);
+                }
+                finally
+                {
+                    await Execute(owner, "IF @@TRANCOUNT > 0 ROLLBACK");
+                }
+                await using var cmd = new SqlCommand($"SELECT id FROM dbo.{name} ORDER BY id", owner);
+                await using var rows = await cmd.ExecuteReaderAsync();
+                while (await rows.ReadAsync()) events.Add(("id", rows.GetInt32(0)));
+                events.Add(writer.State);
+                log.WriteLine(string.Join(Environment.NewLine, events));
+                return events;
+            }
+            finally
+            {
+                await writer.CloseAsync();
+                await Execute(owner, $"DROP TABLE dbo.{name}");
+            }
+        }
+        var expected = await Run(cs, true);
+        Assert.DoesNotContain("completed", expected);
+        Assert.Equal(expected, await Run(fx.ConnectionString(encrypt:false,pooling:false), false));
+    }
 }

@@ -156,6 +156,7 @@ async fn run_interruptible_direct<S, F>(
     metrics: &Arc<pockettsql_engine::EngineMetrics>,
     client_ce: bool,
     pkt_scratch: &mut Vec<u8>,
+    packet_type: PacketType,
     work: F,
 ) -> std::io::Result<Option<Box<Session>>>
 where
@@ -239,7 +240,13 @@ where
                 && let Some(ExecOutput::Error(error)) = outputs.last()
                 && error.is_attention()
             {
-                encode_error(&mut attn, error);
+                // Bulk timeout reports termination INFO without the SQL
+                // batch's severity-11 ERROR. SqlClient adds its own cancel.
+                if packet_type == PacketType::BulkLoad {
+                    crate::tokens::encode_termination_info(&mut attn, error);
+                } else {
+                    encode_error(&mut attn, error);
+                }
             }
             encode_done(&mut attn, 0xFD, tx.status(0x0020), 0x0000, 0);
             write_tds_message_buf(
@@ -1203,6 +1210,7 @@ pub async fn handle_connection_with_limits(
                     &metrics_ref,
                     client_ce,
                     &mut pkt_scratch,
+                    pkt_type,
                     move |s| execute_tds_request_outcome(s, pkt_type, pkt_status, payload, client_ce, max_body),
                 )
                 .await?
@@ -1359,6 +1367,7 @@ pub async fn handle_connection_with_limits(
                     &metrics_ref,
                     client_ce,
                     &mut pkt_scratch,
+                    pkt_type,
                     move |s| execute_tds_request_outcome(s, pkt_type, pkt_status, payload, client_ce, max_body),
                 )
                 .await?
@@ -1379,6 +1388,7 @@ pub async fn handle_connection_with_limits(
                     &metrics_ref,
                     client_ce,
                     &mut pkt_scratch,
+                    pkt_type,
                     move |s| execute_tds_request_outcome(s, pkt_type, pkt_status, payload, client_ce, max_body),
                 )
                 .await?
@@ -1399,6 +1409,7 @@ pub async fn handle_connection_with_limits(
                     &metrics_ref,
                     client_ce,
                     &mut pkt_scratch,
+                    pkt_type,
                     move |s| execute_tds_request_outcome(s, pkt_type, pkt_status, payload, client_ce, max_body),
                 )
                 .await?
@@ -1428,6 +1439,22 @@ pub async fn handle_connection_with_limits(
     }
 
     Ok(())
+}
+
+fn execute_bulk(s: &mut Session, payload: &[u8], client_ce: bool) -> Result<u64, SqlError> {
+    let (cols, rows) = parse_bulk_load_payload(payload, client_ce)
+        .inspect_err(|_| s.cancel_pending_bulk())?;
+    s.execute_bulk_rows(&cols, rows)
+}
+
+fn encode_bulk(resp: &mut Vec<u8>, result: Result<u64, SqlError>) {
+    match result {
+        Ok(count) => encode_done(resp, 0xFD, 0x0010, 0x00F0, count),
+        Err(err) => {
+            encode_error(resp, &err);
+            encode_done(resp, 0xFD, 0x0002, 0x0000, 0);
+        }
+    }
 }
 
 fn execute_tds_request_outcome(
@@ -1478,6 +1505,19 @@ fn execute_tds_request_outcome(
                 }
                 Err(err) => {
                     TdsWorkOutcome::Outputs { outputs: vec![ExecOutput::Error(err)], is_rpc: true }
+                }
+            }
+        }
+        PacketType::BulkLoad => {
+            match execute_bulk(s, &payload, client_ce) {
+                Err(error) if error.is_attention() => TdsWorkOutcome::Outputs {
+                    outputs: vec![ExecOutput::Error(error)],
+                    is_rpc: false,
+                },
+                result => {
+                    let mut resp = Vec::new();
+                    encode_bulk(&mut resp, result);
+                    TdsWorkOutcome::Raw(resp)
                 }
             }
         }
@@ -1831,22 +1871,10 @@ fn execute_tds_request(
             };
             encode_traced(&mut resp, &outputs, true, client_ce, max_body, s.take_transaction_trace().into());
         }
-        PacketType::BulkLoad => match parse_bulk_load_payload(&payload, client_ce) {
-            Ok((cols, rows)) => match s.execute_bulk_rows(&cols, rows) {
-                Ok(count) => {
-                    encode_done(&mut resp, 0xFD, 0x0010, 0x00F0, count);
-                }
-                Err(err) => {
-                    encode_error(&mut resp, &err);
-                    encode_done(&mut resp, 0xFD, 0x0002, 0x0000, 0);
-                }
-            },
-            Err(err) => {
-                s.cancel_pending_bulk();
-                encode_error(&mut resp, &err);
-                encode_done(&mut resp, 0xFD, 0x0002, 0x0000, 0);
-            }
-        },
+        PacketType::BulkLoad => {
+            let result = execute_bulk(s, &payload, client_ce);
+            encode_bulk(&mut resp, result);
+        }
         PacketType::TransactionManager => {
             s.observe_transactions();
             let body = skip_all_headers(&payload);

@@ -8,6 +8,16 @@ fn savepoint_key(name: &str) -> String {
     pockettsql_types::Collation::default().fold(name.trim_end_matches(' '))
 }
 
+// Autocommit locks survive every exit from the statement, including errors.
+// Explicit transactions release their own locks at COMMIT or ROLLBACK.
+pub(super) struct StatementLocks(Arc<pockettsql_catalog::Instance>, u64);
+
+impl Drop for StatementLocks {
+    fn drop(&mut self) {
+        self.0.lock_manager.release_all(self.1);
+    }
+}
+
 struct AllocationSnapshot {
     schema: String,
     rowversion: i64,
@@ -377,6 +387,15 @@ impl Session {
             replay_sql.push_str("COMMIT TRANSACTION;");
         }
 
+        // Bulk data can arrive long after INSERT BULK. Acquire logical locks
+        // before taking the SQLite writer, just as for a regular INSERT.
+        let persistent = !pending.is_temp && count > 0;
+        let _locks = persistent.then(|| self.statement_write_locks()).flatten();
+        if persistent && (self.trancount > 0 || _locks.is_some()) {
+            self.lock_write_keys(tm.object_id, &tm.table_name, Vec::new())
+                .map_err(|error| self.write_lock_error(error))?;
+        }
+        self.check_attention()?;
         let mut generated = None;
         self.with_write_scope(true, &mut Vec::new(), |session, _| {
             // Read the live catalog inside the statement transaction. The
@@ -404,6 +423,11 @@ impl Session {
             generated = session.insert_bound_rows(&target, &rows, explicit_id)?;
             Ok(())
         })?;
+        if persistent && self.trancount == 0 {
+            self.instance.snapshot_manager.record_commit(
+                &pending.database, &[(tm.object_id, "__table__".into())],
+            );
+        }
         if self.trancount == 0 && count > 0 {
             self.db_write_epoch.fetch_add(1, Ordering::Release);
         }
@@ -1534,6 +1558,23 @@ impl Session {
         pockettsql_catalog::schema::storage_rowid(names.iter().map(String::as_str))
     }
 
+    pub(super) fn statement_write_locks(&self) -> Option<StatementLocks> {
+        (self.trancount == 0 && (self.lock_timeout_ms >= 0
+            || self.instance.lock_manager.has_holders()
+            || self.instance.snapshot_manager.has_snapshot_activity()))
+            .then(|| StatementLocks(Arc::clone(&self.instance), self.session_id))
+    }
+
+    pub(super) fn write_lock_error(&self, error: SqlError) -> SqlError {
+        if error.is_attention() {
+            error.with_origin(pockettsql_types::error::ErrorOrigin::Attention {
+                statement_terminated: !self.xact_abort,
+            })
+        } else {
+            error
+        }
+    }
+
     pub(super) fn acquire_write_logical_locks_and_check_snapshot(
         &mut self,
         bound: &pockettsql_binder::BoundWrite,
@@ -1542,7 +1583,6 @@ impl Session {
         let Some(oid) = self.current_dml_target_oid else {
             return Ok(Vec::new());
         };
-        let db_now = self.current_db();
         let meta_info: Option<(String, String)> = self
             .conn
             .query_row(
@@ -1581,6 +1621,16 @@ impl Session {
                 target_row_keys = keys;
             }
         }
+        self.lock_write_keys(oid, &tname, target_row_keys)
+    }
+
+    fn lock_write_keys(
+        &mut self,
+        oid: i64,
+        tname: &str,
+        mut target_row_keys: Vec<String>,
+    ) -> Result<Vec<(i64, String)>, SqlError> {
+        let db_now = self.current_db();
         if target_row_keys.is_empty() {
             target_row_keys.push("__table__".to_string());
         }
@@ -1594,7 +1644,7 @@ impl Session {
                     oid,
                     rk,
                     snap_ver,
-                    &tname,
+                    tname,
                 )?;
             }
         }

@@ -2670,3 +2670,15 @@ Computed keys conservatively take the same path and need separate probes.
 Skip candidate setup for implicit native AUTOINCREMENT when the catalog
 proves there is no other enabled unique key and no user trigger. This
 does not remove setup cost for short batches with secondary unique keys.
+
+### Ordered INSERT and OUTPUT INTO
+
+SQLite RETURNING buffers the entire write. That let a source collision on
+row three hide a destination collision on row two. Bind the typed relation
+once and interleave its physical writes and OUTPUT assignments. Track both
+candidates independently, roll back both tables before retaining their
+respective identity prefixes, and keep the writer throughout. The direct
+local table path matched both live servers for simultaneous conflicts and
+a self-reading SELECT with two custom identities. Trigger projections,
+synonyms, temporary tables and statement failures other than uniqueness
+still require separate allocation checks.

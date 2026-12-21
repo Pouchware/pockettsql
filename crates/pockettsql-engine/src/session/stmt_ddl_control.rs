@@ -1226,7 +1226,11 @@ impl Session {
         } else {
             Vec::new()
         };
-        if !bound.output_columns.is_empty() || explicit.is_some() {
+        if let Some(dest) = &bound.output_into
+            && let Some(flow) = &dest.insert_flow
+        {
+            self.execute_insert_flow(bound, dest, flow, &sqlite_params, explicit, outputs)?;
+        } else if !bound.output_columns.is_empty() || explicit.is_some() {
             // An OUTPUT destination can replace last_insert_rowid. Capture
             // the actual source identity as a private RETURNING column.
             let sql = explicit.map(|id| {

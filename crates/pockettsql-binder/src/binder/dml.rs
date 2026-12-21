@@ -104,11 +104,15 @@ pub fn bind_insert_with_identity(
 
     let (source, target_cols) = lower_insert_source(stmt, &cols, temporal_opt.as_ref(), &enc_cols,
         explicit_ident.is_some(), &mut ctx)?;
+    let mut flow_input = None;
     let mut sql = format!("INSERT INTO {phys}");
     if let Some(source) = source {
         let mut names: Vec<_> = target_cols.iter().map(|c| sqlite_ident(&c.name)).collect();
         let projected = project_identity(source, &mut names, explicit_ident);
         sql.push_str(&format!(" ({}) {projected}", names.join(", ")));
+        if stmt.output.as_ref().is_some_and(|o| o.into_table.is_some()) {
+            flow_input = Some((projected, names));
+        }
     } else if stmt.top.is_some() {
         let alias = meta.storage_rowid()?;
         if let Some(limit) = insert_limit(stmt, &mut ctx, InsertCardinality::Known(1))? {
@@ -122,7 +126,19 @@ pub fn bind_insert_with_identity(
     let output_columns = if let Some(out) = &stmt.output {
         let (ret_sql, ret_cols) = lower_output_clause(out, meta.object_id, &cols, DmlOutputKind::Insert, Some(stmt.table.table_name()), &mut ctx)?;
         if let Some((obj, names)) = &out.into_table {
-            output_into = Some(bind_output_into(obj, names, &ret_cols, conn, vars)?);
+            let mut dest = bind_output_into(obj, names, &ret_cols, conn, vars)?;
+            if let Some((input, fields)) = flow_input {
+                // Preserve parameter ordinals in OUTPUT. Row values occupy new
+                // slots after all constants in the original bound statement.
+                let slots = (1..=fields.len()).map(|i| format!("?{}",ctx.params.len()+i))
+                    .collect::<Vec<_>>().join(", ");
+                dest.insert_flow = Some(Box::new(InsertFlow {
+                    input, width: fields.len(),
+                    materialize: matches!(stmt.source, InsertSource::Select(_)),
+                    write: format!("INSERT INTO {phys} ({}) VALUES ({slots}) RETURNING {ret_sql}",fields.join(", ")),
+                }));
+            }
+            output_into = Some(dest);
         }
         sql.push_str(&format!(" RETURNING {ret_sql}"));
         ret_cols
@@ -138,7 +154,7 @@ pub fn bind_insert_with_identity(
         param_origins: ctx.param_origins,
         has_volatile_sysvar: ctx.has_volatile_sysvar,
         output_columns,
-        output_into,
+        output_into: output_into.map(Box::new),
         assignments_fit: enc_cols.is_empty() && temporal_opt.is_none() && stmt.columns.is_empty()
             && target_cols.len() == cols.len()
             && matches!(&stmt.source, InsertSource::Values(rows) if rows.iter().all(|r|
@@ -653,7 +669,7 @@ pub fn bind_update(
         param_origins: ctx.param_origins,
         has_volatile_sysvar: ctx.has_volatile_sysvar,
             output_columns,
-            output_into,
+            output_into: output_into.map(Box::new),
             assignments_fit: false,
             track_identity: false,
         });
@@ -834,7 +850,7 @@ pub fn bind_update(
         param_origins: ctx.param_origins,
         has_volatile_sysvar: ctx.has_volatile_sysvar,
             output_columns,
-            output_into,
+            output_into: output_into.map(Box::new),
             assignments_fit: enc_cols.is_empty() && stmt.assignments.iter().all(|(name,e)|
                 cols.iter().any(|c| c.name.eq_ignore_ascii_case(name) && fits_literal(e,c))),
             track_identity: false,
@@ -920,7 +936,7 @@ pub fn bind_update(
         param_origins: ctx.param_origins,
         has_volatile_sysvar: ctx.has_volatile_sysvar,
         output_columns,
-        output_into,
+        output_into: output_into.map(Box::new),
         assignments_fit: false,
         track_identity: false,
     })
@@ -1009,7 +1025,7 @@ pub fn bind_delete(
         param_origins: ctx.param_origins,
         has_volatile_sysvar: ctx.has_volatile_sysvar,
             output_columns,
-            output_into,
+            output_into: output_into.map(Box::new),
             assignments_fit: false,
             track_identity: false,
         });
@@ -1146,7 +1162,7 @@ pub fn bind_delete(
         param_origins: ctx.param_origins,
         has_volatile_sysvar: ctx.has_volatile_sysvar,
             output_columns,
-            output_into,
+            output_into: output_into.map(Box::new),
             assignments_fit: false,
             track_identity: false,
         });
@@ -1224,7 +1240,7 @@ pub fn bind_delete(
         param_origins: ctx.param_origins,
         has_volatile_sysvar: ctx.has_volatile_sysvar,
         output_columns,
-        output_into,
+        output_into: output_into.map(Box::new),
         assignments_fit: false,
         track_identity: false,
     })
@@ -1674,6 +1690,7 @@ fn bind_row_assignment(
         format!("SELECT {}", projection.join(", "))
     };
     Ok(BoundOutputInto {
+        insert_flow: None,
         generates_identity: physical.is_some() && columns.iter().any(|c| c.is_identity)
             && !targets.iter().any(|c| c.is_identity),
         generated_identity,

@@ -601,7 +601,18 @@ pub struct BoundQuery {
 }
 
 #[derive(Debug, Clone)]
+pub struct InsertFlow {
+    /// Typed input relation, including defaults, TOP and generated identities.
+    pub input: String,
+    /// One physical assignment followed by its OUTPUT projection.
+    pub write: String,
+    pub width: usize,
+    pub materialize: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct BoundOutputInto {
+    pub insert_flow: Option<Box<InsertFlow>>,
     /// Includes native rowid identities as well as catalog-managed ranges.
     pub generates_identity: bool,
     /// Counter metadata only. The range is acquired inside the statement's write scope.
@@ -618,7 +629,7 @@ pub struct BoundWrite {
     pub param_origins: Vec<BoundParamOrigin>,
     pub has_volatile_sysvar: bool,
     pub output_columns: Vec<ColumnMeta>,
-    pub output_into: Option<BoundOutputInto>,
+    pub output_into: Option<Box<BoundOutputInto>>,
     /// Only literal assignments proven representable without evaluating SQL.
     pub assignments_fit: bool,
     pub track_identity: bool,

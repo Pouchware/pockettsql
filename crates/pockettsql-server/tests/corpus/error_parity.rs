@@ -111,6 +111,31 @@ pub fn scenarios() -> Vec<Scenario> {
             ]],
         },
         Scenario {
+            name: "err_parity_named_output_self_read",
+            setup: "CREATE TABLE FlowSrc(id INT IDENTITY(10,2), k INT); CREATE TABLE FlowDest(id INT IDENTITY(30,5), k INT);",
+            query: "INSERT FlowSrc OUTPUT inserted.k+10 INTO FlowDest(k) VALUES(1),(2);
+                SELECT CAST(SCOPE_IDENTITY() AS INT),CAST(@@IDENTITY AS INT);
+                INSERT FlowSrc OUTPUT inserted.k+10 INTO FlowDest(k) SELECT k+1 FROM FlowSrc;
+                SELECT CAST(SCOPE_IDENTITY() AS INT),CAST(@@IDENTITY AS INT);
+                SELECT COUNT(*),SUM(id),SUM(k) FROM FlowDest;
+                SELECT COUNT(*),SUM(id),SUM(k) FROM FlowSrc;",
+            expected_rows: vec![vec!["35","35"],vec!["45","45"],vec!["4","150","48"],vec!["4","52","8"]],
+        },
+        Scenario {
+            name: "err_parity_named_output_prefix",
+            setup: "CREATE TABLE OutA(id INT IDENTITY PRIMARY KEY,k INT CONSTRAINT UQ_A UNIQUE); CREATE TABLE OutB(id INT IDENTITY PRIMARY KEY,k INT CONSTRAINT UQ_B UNIQUE); INSERT OutA VALUES(9); INSERT OutB VALUES(8);",
+            query: "BEGIN TRY INSERT OutA(k) OUTPUT inserted.k INTO OutB(k) VALUES(1),(9),(3); END TRY BEGIN CATCH SELECT ERROR_NUMBER(),ERROR_MESSAGE(),XACT_STATE(); END CATCH;
+                INSERT OutA VALUES(5); INSERT OutB VALUES(5);
+                BEGIN TRY INSERT OutA(k) OUTPUT inserted.k INTO OutB(k) VALUES(1),(8),(9); END TRY BEGIN CATCH SELECT ERROR_NUMBER(),ERROR_MESSAGE(),XACT_STATE(); END CATCH;
+                INSERT OutA VALUES(6); INSERT OutB VALUES(6);
+                SELECT id,k FROM OutA ORDER BY id; SELECT id,k FROM OutB ORDER BY id;",
+            expected_rows: vec![
+                vec!["2627","Violation of UNIQUE KEY constraint 'UQ_A'. Cannot insert duplicate key in object 'dbo.OutA'. The duplicate key value is (9).","0"],
+                vec!["2627","Violation of UNIQUE KEY constraint 'UQ_B'. Cannot insert duplicate key in object 'dbo.OutB'. The duplicate key value is (8).","0"],
+                vec!["1","9"],vec!["4","5"],vec!["7","6"],vec!["1","8"],vec!["3","5"],vec!["6","6"],
+            ],
+        },
+        Scenario {
             name: "err_parity_named_filter_membership",
             setup: "CREATE TABLE ErrFilter(id INT PRIMARY KEY, k INT NULL, active INT); CREATE UNIQUE INDEX UX_Current ON ErrFilter(k) WHERE active=1; INSERT ErrFilter VALUES(1,NULL,1),(2,NULL,0),(3,7,1),(4,7,0);",
             query: "BEGIN TRY UPDATE ErrFilter SET active=1 WHERE id=2; END TRY BEGIN CATCH SELECT ERROR_NUMBER(),ERROR_MESSAGE(); END CATCH;

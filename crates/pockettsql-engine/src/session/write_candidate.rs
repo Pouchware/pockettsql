@@ -13,6 +13,18 @@ impl Session {
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
         let local = target.filter(|_| ins.table.db_name().is_none());
+        if let Some(source) = local
+            && let Some((name, names)) = ins.output.as_ref().and_then(|o| o.into_table.as_ref())
+            && name.db_name().is_none()
+            && !is_temp_or_var_obj(name)
+            && !matches!(ins.source, InsertSource::Exec(_))
+            && let Some(dest) =
+                self.find_table_cached(name.schema_name().unwrap_or("dbo"), name.table_name())?
+            && dest.object_id != source.object_id
+            && self.triggers_for_table_cached(source.object_id)?.is_empty()
+        {
+            return self.guarded_output_insert(ins, source, &dest, names, outputs);
+        }
         let mut capture = local;
         let retain = if let Some(table) = local
             && !matches!(ins.source, InsertSource::Exec(_))
@@ -72,6 +84,50 @@ impl Session {
         conflict.map_or(Ok(()), Err)
     }
 
+    // Both tables must roll back before retaining either counter. The outer
+    // writer keeps the two adjustments indivisible to other connections.
+    fn guarded_output_insert(
+        &mut self,
+        ins: &InsertStmt,
+        source: &TableMeta,
+        dest: &TableMeta,
+        dest_names: &[String],
+        outputs: &mut Vec<ExecOutput>,
+    ) -> Result<(), SqlError> {
+        let mut conflict = None;
+        self.with_constraint_guard(Some(source), true, outputs, |s, out| {
+            let (mut source_count, mut dest_count) = (0, 0);
+            let result = s.with_write_scope(true, out, |s, out| {
+                s.with_write_candidate(source, None, &mut source_count, out, |s, out| {
+                    s.with_write_candidate(dest, None, &mut dest_count, out, |s, out| {
+                        s.exec_insert_with_triggers(ins, out)
+                    })
+                })
+            });
+            match result {
+                Err(e) if matches!(e.number, 2601 | 2627) => {
+                    for (table, names, count) in [
+                        (source, ins.columns.as_slice(), source_count),
+                        (dest, dest_names, dest_count),
+                    ] {
+                        if count > 0
+                            && table.columns.iter().any(|c| {
+                                c.is_identity
+                                    && !names.iter().any(|n| n.eq_ignore_ascii_case(&c.name))
+                            })
+                        {
+                            s.retain_identity_prefix(table, count)?;
+                        }
+                    }
+                    conflict = Some(e);
+                    Ok(())
+                }
+                other => other,
+            }
+        })?;
+        conflict.map_or(Ok(()), Err)
+    }
+
     pub(super) fn with_write_candidate(
         &mut self,
         table: &TableMeta,
@@ -96,7 +152,7 @@ impl Session {
                 .collect::<rusqlite::Result<Vec<_>>>()
             })
             .map_err(|e| self.map_sqlite_err(e))?;
-        let columns: Vec<_> = table
+        let mut columns: Vec<_> = table
             .columns
             .iter()
             .filter(|c| {
@@ -104,8 +160,11 @@ impl Session {
             })
             .map(|c| (c.name.clone(), c.sql_type.clone()))
             .collect();
-        if columns.is_empty()
-            || columns.len() > 126
+        // Counting allocations does not require reading protected key material.
+        if columns.len() > 126 {
+            columns.clear();
+        }
+        if (columns.is_empty() && !table.columns.iter().any(|c| c.is_identity))
             || update.is_some_and(|u| {
                 // A changed predicate can admit a row even when the key
                 // itself is untouched. Computed keys also depend on other fields.
@@ -129,16 +188,16 @@ impl Session {
                 .map_err(|e| s.map_sqlite_err(e))?;
             let trigger = sqlite_ident(&format!("__pql_candidate_{token}"));
             let (db, name) = table.physical_name.split_once('.').unwrap_or(("main", &table.physical_name));
-            let args = columns.iter().map(|(c,_)| format!("NEW.{}",sqlite_ident(c))).collect::<Vec<_>>().join(",");
+            let args = columns.iter().map(|(c,_)| format!(",NEW.{}",sqlite_ident(c))).collect::<String>();
             let verb = if update.is_some() { "UPDATE" } else { "INSERT" };
             s.conn.execute_batch(&format!(
-                "CREATE TEMP TRIGGER {trigger} BEFORE {verb} ON {}.{} BEGIN SELECT __pql_candidate({token},{args}); END;",
+                "CREATE TEMP TRIGGER {trigger} BEFORE {verb} ON {}.{} BEGIN SELECT __pql_candidate({token}{args}); END;",
                 sqlite_ident(db),sqlite_ident(name))).map_err(|e| s.map_sqlite_err(e))?;
-            let previous = s.runtime.write().write_candidate.replace(WriteCandidate {
+            s.runtime.write().write_candidates.push(WriteCandidate {
                 object_id: table.object_id, token, columns, attempts: 0, values: Vec::new()
             });
             let result = execute(s, out);
-            if let Some(row) = std::mem::replace(&mut s.runtime.write().write_candidate, previous) {
+            if let Some(row) = s.runtime.write().write_candidates.pop() {
                 *attempts = row.attempts;
             }
             result?;
@@ -192,9 +251,10 @@ impl Session {
     pub(super) fn candidate_key(&self, oid: i64, columns: &[String]) -> Option<String> {
         let rt = self.runtime.read();
         let row = rt
-            .write_candidate
-            .as_ref()
-            .filter(|row| row.object_id == oid)?;
+            .write_candidates
+            .iter()
+            .rev()
+            .find(|row| row.object_id == oid)?;
         let mut parts = Vec::with_capacity(columns.len());
         for column in columns {
             let index = row
@@ -230,7 +290,7 @@ mod tests {
     }
 
     fn check_clean(s: &Session) {
-        assert!(s.runtime.read().write_candidate.is_none());
+        assert!(s.runtime.read().write_candidates.is_empty());
         let count: i32 = s.conn.query_row(
             "SELECT count(*) FROM temp.sqlite_master WHERE type='trigger' AND name GLOB '__pql_candidate_*'",
             [], |r| r.get(0)).unwrap();

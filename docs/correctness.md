@@ -3108,7 +3108,10 @@ Commit surviving transactions and count prior TEMP rows. An additional test
 churns 96 projections to evict cached statements. All 33 matched in memory and
 with a fresh POCKETTSQL_TEST_DATA_DIR per server (full synchronous mode).
 
-Pending: reading #prior itself instead of VALUES during churn exposed another
-shared-schema lock before the cancellation step. Investigate read-side catalog
-access. Also exercise temporary identity and rowversion retention under DDL,
+Reading #prior itself during churn pinned the shared schema through an RLS
+lookup. Policy targets must belong to the persistent table catalog. Skip the
+lookup for session-local IDs. The extended 34-case matrix matched both
+versions in both modes, including the VALUES and #prior variants.
+
+Pending: exercise temporary identity and rowversion retention under DDL,
 and transaction rollback during connection reset and disconnect.

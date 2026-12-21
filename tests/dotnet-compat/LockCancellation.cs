@@ -30,7 +30,11 @@ public sealed partial class TypedOracleTests
     public async Task MarsCancelBlockedWriteAfterCachePressure()
         => await CheckCancellation(true, false, true, true, false, true, true);
 
-    private async Task CheckCancellation(bool schema, bool rpc, bool transaction, bool abort, bool caught, bool mars, bool pressure = false)
+    [Fact]
+    public async Task MarsCancelBlockedWriteAfterTempReads()
+        => await CheckCancellation(true, false, true, true, false, true, true, true);
+
+    private async Task CheckCancellation(bool schema, bool rpc, bool transaction, bool abort, bool caught, bool mars, bool pressure = false, bool readTemp = false)
     {
         var cs = ReferenceConnection();
         if (cs == null) return;
@@ -55,7 +59,8 @@ public sealed partial class TypedOracleTests
                     events.Add(await prior.ExecuteNonQueryAsync());
                     if (pressure)
                     {
-                        var projections = Enumerable.Range(0, 96).Select(i => $"SELECT v AS c{i} FROM (VALUES (7)) AS data(v)");
+                        var source = readTemp ? "#prior" : "(VALUES (7)) AS data(v)";
+                        var projections = Enumerable.Range(0, 96).Select(i => $"SELECT v AS c{i} FROM {source}");
                         await using var churn = new SqlCommand(string.Join(";", projections), writer, tx);
                         await using var reader = await churn.ExecuteReaderAsync();
                         do

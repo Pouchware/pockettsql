@@ -2424,3 +2424,13 @@ now agrees at the uncaught integer overflow and the caught ABS overflow
 on both live versions. The campaign still has 65 differing event positions
 per version, including MERGE metadata, RPC diagnostics and explicit
 identity with OUTPUT INTO. Event counts are not independent defect counts.
+
+### Decimal data length
+
+Both references returned 5 bytes for zero across 76 precision and scale
+pairs. Stored values, variables and aggregate results use a sign byte
+plus occupied 32-bit words of the absolute unscaled value, minimum one.
+Keep maximum storage and wire precision separate. Use the same exact
+decimal operation from planner evaluation and SQLite lowering. The signed
+boundary campaign around 2^32, 2^64 and 2^96 at three scales now matches
+both references, reducing OrderedWorkloads mismatches from 65 to 23.

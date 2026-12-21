@@ -1305,8 +1305,13 @@ impl Session {
         let prev_oid = self.current_dml_target_oid;
         self.current_dml_verb = "UPDATE";
         self.current_dml_target_oid = target_oid;
+        let temp_target = if target_meta_opt.is_none() {
+            self.temp_tables.get(&upd.target.table_name().to_ascii_lowercase()).cloned()
+        } else {
+            None
+        };
         let res = self.with_constraint_guard(target_meta_opt.as_ref(), upd.output.is_some() || !upd.xml_modifies.is_empty(), outputs, |session, out| {
-            if upd.target.db_name().is_none() && let Some(meta) = target_meta_opt.as_ref() {
+            if upd.target.db_name().is_none() && let Some(meta) = target_meta_opt.as_ref().or(temp_target.as_ref()) {
                 session.with_write_candidate(meta, Some(upd), &mut 0, out, |s, o| s.exec_update_with_triggers(upd, o))
             } else {
                 session.exec_update_with_triggers(upd, out)

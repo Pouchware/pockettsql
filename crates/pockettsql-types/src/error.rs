@@ -37,7 +37,7 @@ pub struct SqlError {
 impl SqlError {
     pub fn constraint_creation(number: i32, state: u8, message: impl Into<String>) -> Self {
         Self::new(number, 16, state, message).with_origin(ErrorOrigin::ConstraintCreation {
-            summary_state: u8::from(number == 2714),
+            summary_state: u8::from(matches!(number, 1505 | 2714)),
             local_binding: number != 2714,
         })
     }

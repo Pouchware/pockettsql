@@ -793,12 +793,67 @@ pub fn build_temp_table_ddl(
             let keys: Vec<_> = columns.iter().map(|c| sqlite_ident(c)).collect();
             parts.push(format!("UNIQUE ({})", keys.join(", ")));
         }
+        if let TableConstraint::Check { name, expr } = constraint {
+            let name = name.as_deref().map(|n| format!("CONSTRAINT {} ", sqlite_ident(n))).unwrap_or_default();
+            parts.push(format!("{name}CHECK ({})", lower_ddl_expr(expr, conn, &scope)?));
+        }
     }
     Ok((format!(
         "CREATE TEMP TABLE {} ({})",
         sqlite_ident(phys),
         parts.join(", ")
     ), types))
+}
+
+/// How ALTER TABLE fills one column of the new storage of a temporary table.
+pub enum TempSource<'a> {
+    Column(&'a pockettsql_catalog::ColumnCatalogMeta),
+    Default,
+    /// A nullable column does not apply its default to existing rows.
+    Null,
+    Identity { seed: i64, increment: i64 },
+}
+
+/// The statement that copies the rows of a temporary table to its new storage.
+pub fn temp_copy_sql(
+    conn: &Connection, old: &TableMeta, new: &TableMeta, sources: &[(usize, TempSource<'_>)],
+) -> Result<(String, Vec<SqlValue>), SqlError> {
+    let mut ctx = BindContext::new(conn, &EmptySessionVars);
+    let mut names = Vec::with_capacity(sources.len());
+    let mut values = Vec::with_capacity(sources.len());
+    for (index, source) in sources {
+        let target = &new.columns[*index];
+        names.push(sqlite_ident(&target.name));
+        values.push(match source {
+            TempSource::Column(from) if from.sql_type == target.sql_type => sqlite_ident(&from.name),
+            TempSource::Column(from) => {
+                let input = crate::expr::BoundExpr {
+                    sql: sqlite_ident(&from.name), sql_type: from.sql_type.clone(), nullable: from.nullable,
+                };
+                crate::binder::checked_assignment(
+                    input, &target.sql_type, &new.schema_name, &new.table_name, &target.name, &mut ctx)?
+            }
+            TempSource::Default => {
+                let default = target.default_expr.as_deref()
+                    .ok_or_else(|| SqlError::internal("Missing column default."))?;
+                crate::binder::bind_default_assignment(default, &target.name, &target.sql_type, new, &mut ctx)?
+            }
+            TempSource::Null => "NULL".to_owned(),
+            TempSource::Identity { seed, increment } =>
+                format!("{seed} + {increment} * (row_number() OVER (ORDER BY rowid) - 1)"),
+        });
+    }
+    let sql = format!(
+        "INSERT INTO temp.{} ({}) SELECT {} FROM temp.{} ORDER BY rowid",
+        sqlite_ident(&new.physical_name), names.join(", "), values.join(", "), sqlite_ident(&old.physical_name),
+    );
+    Ok((sql, ctx.params))
+}
+
+/// The storage form of an expression over the columns of a temporary table.
+/// Fails when the expression names a column that is not in the list.
+pub fn temp_expression_sql(expr: &Expr, columns: &[ColumnDef], conn: &Connection) -> Result<String, SqlError> {
+    lower_ddl_expr(expr, conn, &DdlScope::definitions(columns))
 }
 
 fn foreign_target(
@@ -1077,7 +1132,9 @@ fn build_column_sql_with_scope_named(
     }
     if table_name_opt.is_none() && let Some(ck) = &col.check_expr {
         let ck_sql = lower_ddl_expr(ck, conn, table_scope)?;
-        parts.push(format!("CHECK ({ck_sql})"));
+        let name = col.check_constraint_name.as_deref()
+            .map(|n| format!("CONSTRAINT {} ", sqlite_ident(n))).unwrap_or_default();
+        parts.push(format!("{name}CHECK ({ck_sql})"));
     }
 
     let collation = ddl_collation(&eff_ty, col.collation.as_deref());

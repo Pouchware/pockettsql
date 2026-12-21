@@ -84,6 +84,7 @@ impl Session {
         self.runtime.write().temp_object_ids.clear();
         self.retired_temp_storage.extend(self.temp_tables.drain().map(|(_, meta)| meta.physical_name));
         self.retired_temp_storage.extend(self.dropped_temps.drain().map(|(name, _)| name));
+        self.temp_definitions.clear();
         self.purge_retired_temp_storage()?;
 
         // SQLite owns attachments until DETACH or connection close. Preserve

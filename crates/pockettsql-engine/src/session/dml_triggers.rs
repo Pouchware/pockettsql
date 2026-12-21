@@ -153,7 +153,7 @@ impl Session {
             let (_, conn) = self.instance.open_database_connection("tempdb", runtime)?;
             create_copy(&conn, dest, col_defs, &rs.rows)?;
         } else if dest.parts.len() == 1 && (dest_name.starts_with('#') || dest_name.starts_with('@')) {
-            self.create_temp_storage(dest_name, &col_defs, &[], Some(&rs.rows))?;
+            self.create_temp_storage(dest_name, &col_defs, &[], super::temp_alter::InitialRows::Copied(&rs.rows))?;
         } else {
             if dest.db_name().is_some_and(|db| !db.eq_ignore_ascii_case(&self.current_db())) {
                 return Err(SqlError::internal("Cross-database SELECT INTO is unsupported."));

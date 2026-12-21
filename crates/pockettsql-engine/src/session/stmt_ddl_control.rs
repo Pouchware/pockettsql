@@ -44,6 +44,19 @@ impl Session {
                 Ok(FlowSignal::None)
             }
             Stmt::AlterTable(at) => {
+                let table = at.name.table_name();
+                if table.starts_with("##") {
+                    let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("tempdb", &self.runtime.read().login_name)));
+                    let (_, tempdb) = self.instance.open_database_connection("tempdb", rt)?;
+                    execute_alter_table_in_database(&tempdb, at, "tempdb", self.compat_level())?;
+                    outputs.push(ExecOutput::Done);
+                    return Ok(FlowSignal::None);
+                }
+                if table.starts_with('#') {
+                    self.alter_temp_table(at)?;
+                    outputs.push(ExecOutput::Done);
+                    return Ok(FlowSignal::None);
+                }
                 let sch = at.name.schema_name().unwrap_or("dbo");
                 let cmd_txt = format!("ALTER TABLE {}", at.name.display());
                 self.run_with_ddl_trigger(
@@ -72,6 +85,9 @@ impl Session {
                         .find_temp_table(tbl)
                         .ok_or_else(|| SqlError::invalid_object(&ci.table.display()))?;
                     execute_create_index_on_meta(&self.conn, &meta, ci, false)?;
+                    if let Some(definition) = self.temp_definitions.get_mut(&meta.physical_name) {
+                        definition.indexes.push(ci.clone());
+                    }
                 } else {
                     let sch = ci.table.schema_name().unwrap_or("dbo");
                     let cmd_txt = format!("CREATE INDEX {} ON {}", ci.name, ci.table.display());

@@ -4008,3 +4008,13 @@ reads `SET @x = column = value` as a comparison.
   version with equal start and end stays in the history table, but
   `FOR SYSTEM_TIME` does not return it.
 - Defaults of a temporary table were stored without conversion to the column type.
+
+## Temporary table declarations
+
+- `ALTER TABLE #t` reported error 208. It now builds new storage from the changed
+  declaration, copies the rows and removes the old storage in one savepoint, so a
+  rollback restores the previous table. `OBJECT_ID` changes with each ALTER TABLE.
+- Table-level CHECK constraints of temporary tables and table variables were
+  ignored. They are enforced now.
+- Errors 515, 547, 1505, 2601, 2627 and 2628 name the table, constraint and
+  duplicate value. The digits of generated names differ from the server.

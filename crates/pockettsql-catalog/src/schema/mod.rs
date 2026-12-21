@@ -133,6 +133,11 @@ impl ColumnCatalogMeta {
     }
 }
 
+/// SQL Server pads the name of a local temporary table to 128 characters.
+pub fn temp_internal_name(name: &str, object_id: i64) -> String {
+    format!("{name:_<116}{:012X}", object_id.unsigned_abs())
+}
+
 pub fn physical_table_name(schema: &str, table: &str) -> String {
     let schema = schema.to_ascii_lowercase();
     let table = table.to_ascii_lowercase();

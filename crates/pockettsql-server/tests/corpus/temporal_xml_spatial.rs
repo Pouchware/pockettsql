@@ -55,6 +55,25 @@ pub fn scenarios() -> Vec<Scenario> {
             expected_rows: vec![vec!["1"], vec!["1"], vec!["1"], vec!["1"], vec!["1"], vec!["1"], vec!["1"]],
         },
         Scenario {
+            name: "alter_table_changes_a_temporary_table",
+            setup: "",
+            query: "CREATE TABLE #a (i INT IDENTITY(1, 1), b VARCHAR(5), c INT CONSTRAINT df_c DEFAULT 4);
+                    INSERT INTO #a (b) VALUES ('1'), ('2'), ('3');
+                    DELETE FROM #a WHERE i = 3;
+                    CREATE UNIQUE INDEX ux_b ON #a (b);
+                    ALTER TABLE #a ADD d DATETIME2(0) NOT NULL DEFAULT '2024-01-01', e AS i * 10, f INT DEFAULT 6;
+                    ALTER TABLE #a DROP CONSTRAINT df_c;
+                    ALTER TABLE #a DROP COLUMN c;
+                    ALTER TABLE #a ALTER COLUMN b VARCHAR(20) NOT NULL;
+                    ALTER TABLE #a ADD CONSTRAINT pk_a PRIMARY KEY (i);
+                    INSERT INTO #a (b) VALUES ('longer than five');
+                    SELECT i, b, CONVERT(VARCHAR(10), d, 23), e, ISNULL(f, -1) FROM #a ORDER BY i;
+                    BEGIN TRAN; ALTER TABLE #a DROP COLUMN e; ALTER TABLE #a ADD g INT; ROLLBACK;
+                    SELECT SUM(e) FROM #a;",
+            expected_rows: vec![vec!["1", "1", "2024-01-01", "10", "-1"], vec!["2", "2", "2024-01-01", "20", "-1"],
+                vec!["4", "longer than five", "2024-01-01", "40", "6"], vec!["70"]],
+        },
+        Scenario {
             name: "temp_table_defaults_take_the_column_type",
             setup: "",
             query: "CREATE TABLE #d (i INT, a INT DEFAULT 1.7, b DECIMAL(9,2) DEFAULT 1.239, c CHAR(4) DEFAULT 'a', d DATETIME DEFAULT '2024-01-01 10:00:00.005', e DATETIME2(2) DEFAULT '20240101', f AS i * 1.5);

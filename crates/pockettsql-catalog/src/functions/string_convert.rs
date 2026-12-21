@@ -61,6 +61,22 @@ fn date_midnight(target: &str, value: ValueRef<'_>) -> Option<Value> {
     Some(Value::Text(result))
 }
 
+/// The table name in a truncation error. A temporary table has its internal name.
+fn target_name(runtime: &SessionRuntimeInfo, table: &str) -> String {
+    match table.split_once('.') {
+        Some((_, name)) if name.starts_with('#') => {
+            let id = runtime.temp_object_ids.get(&name.to_ascii_lowercase()).copied().unwrap_or(0);
+            format!("tempdb.dbo.{}", crate::schema::temp_internal_name(name, id.into()))
+        }
+        Some((_, name)) if name.starts_with('@') => {
+            // The internal name of a table variable is a hexadecimal number.
+            let id = name.bytes().fold(0x811C_9DC5_u32, |h, b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193));
+            format!("tempdb.dbo.#{id:08X}")
+        }
+        _ => format!("{}.{table}", runtime.db_name),
+    }
+}
+
 pub(super) fn register_string_and_convert_udfs(
     conn: &Connection,
     runtime: Arc<RwLock<SessionRuntimeInfo>>,
@@ -991,10 +1007,9 @@ pub(super) fn register_string_and_convert_udfs(
         let assigned = match SqlType::checked_text_width(&s, limit, unicode, fixed) {
             Ok(text) => text,
             Err(trunc) => {
-                let db = rt_width.read().db_name.clone();
-                let table = value_ref_to_string(ctx.get_raw(2));
+                let table = target_name(&rt_width.read(), &value_ref_to_string(ctx.get_raw(2)));
                 let col = value_ref_to_string(ctx.get_raw(3));
-                let e = pockettsql_types::SqlError::truncation(ctx.get::<i32>(4)?, &format!("{db}.{table}"), &col, trunc);
+                let e = pockettsql_types::SqlError::truncation(ctx.get::<i32>(4)?, &table, &col, trunc);
                 return Err(tsql_udf_err(e.number, e.severity, e.state, e.message));
             }
         };
@@ -1031,10 +1046,9 @@ pub(super) fn register_string_and_convert_udfs(
             };
 
             if bytes.len() > max_len {
-                let db = runtime.read().db_name.clone();
-                let table = value_ref_to_string(ctx.get_raw(3));
+                let table = target_name(&runtime.read(), &value_ref_to_string(ctx.get_raw(3)));
                 let col = value_ref_to_string(ctx.get_raw(4));
-                let e = pockettsql_types::SqlError::truncation(ctx.get::<i32>(5)?, &format!("{db}.{table}"), &col, "");
+                let e = pockettsql_types::SqlError::truncation(ctx.get::<i32>(5)?, &table, &col, "");
                 return Err(tsql_udf_err(e.number, e.severity, e.state, e.message));
             }
             if is_fixed && bytes.len() < max_len {

@@ -1,17 +1,18 @@
 use super::*;
 
+use super::temp_alter::{InitialRows, TempDefinition, temp_full_name};
 use pockettsql_binder::binder::SingleInsertInput;
 
 type DiagnosticInput<'a> = (&'a SingleInsertInput, &'a [rusqlite::types::Value]);
 
-struct DuplicateKey {
-    oid: i64,
-    schema: String,
-    table: String,
-    name: String,
-    primary: bool,
-    constraint: bool,
-    columns: Vec<String>,
+pub(super) struct DuplicateKey {
+    pub(super) oid: i64,
+    pub(super) schema: String,
+    pub(super) table: String,
+    pub(super) name: String,
+    pub(super) primary: bool,
+    pub(super) constraint: bool,
+    pub(super) columns: Vec<String>,
 }
 
 impl DuplicateKey {
@@ -109,6 +110,11 @@ impl Session {
                 if let Some(after) = d.strip_prefix("NOT NULL constraint failed:") {
                     let col_ref = after.trim();
                     let (phys, raw_col) = col_ref.split_once('.').unwrap_or(("", col_ref));
+                    if let Some(table) = self.temp_table_by_storage(phys) {
+                        return SqlError::new(515, 16, 2, format!(
+                            "Cannot insert the value NULL into column '{raw_col}', table '{}'; column does not allow nulls. {verb} fails.",
+                            temp_full_name(table)));
+                    }
                     let (schema_name, table_name, col_name) = self
                         .resolve_physical_col_meta(phys, raw_col)
                         .unwrap_or_else(|| ("dbo".into(), phys.into(), raw_col.into()));
@@ -146,6 +152,9 @@ impl Session {
                                 Err(e) => return SqlError::internal(format!("Cannot resolve nullable key: {e}")),
                             }
                         }
+                        if let Some(key) = self.temp_guard_key(oid, name, constraint) {
+                            return key.error(self, input);
+                        }
                         return if constraint {
                             SqlError::unique_violation("Violation of UNIQUE KEY constraint.".to_string())
                         } else {
@@ -164,6 +173,9 @@ impl Session {
                     let cols_joined = col_names.join(",");
                     // Local indexes live only in temp.sqlite_schema. An explicit
                     // unique index reports 2601, unlike a PK/UNIQUE constraint.
+                    if let Some(key) = self.temp_duplicate_key(phys, &col_names) {
+                        return key.error(self, input);
+                    }
                     if self.temp_tables.values().any(|t| t.physical_name == phys) {
                         let index = self.conn.query_row(
                             "SELECT i.name FROM pragma_index_list(?1,'temp') i
@@ -207,6 +219,9 @@ impl Session {
                 }
                 if let Some(after) = d.strip_prefix("CHECK constraint failed:") {
                     let ck_raw = after.trim().trim_matches('"');
+                    if let Some(error) = self.temp_check_violation(ck_raw, verb) {
+                        return error;
+                    }
                     if let Some((ck_name, schema_name, table_name, col_opt)) =
                         self.resolve_check_constraint_meta(ck_raw)
                     {
@@ -409,18 +424,18 @@ impl Session {
         if if_not_exists && let Some(existing) = self.temp_tables.get(&name.to_ascii_lowercase()) {
             return Ok(existing.clone());
         }
-        self.create_temp_storage(name, columns, constraints, Some(&[]))
+        self.create_temp_storage(name, columns, constraints, InitialRows::Copied(&[]))
     }
 
     // Transition and remote result tables already contain generated values.
     pub(super) fn create_temp_snapshot(
         &mut self, name: &str, columns: &[ColumnDef],
     ) -> Result<TableMeta, SqlError> {
-        self.create_temp_storage(name, columns, &[], None)
+        self.create_temp_storage(name, columns, &[], InitialRows::Generated)
     }
 
     pub(super) fn create_temp_storage(
-        &mut self, name: &str, columns: &[ColumnDef], constraints: &[TableConstraint], initial_rows: Option<&[Vec<SqlValue>]>,
+        &mut self, name: &str, columns: &[ColumnDef], constraints: &[TableConstraint], initial: InitialRows<'_>,
     ) -> Result<TableMeta, SqlError> {
         let key = name.to_ascii_lowercase();
         if self.temp_tables.contains_key(&key) {
@@ -436,6 +451,10 @@ impl Session {
             .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
             .collect();
         let phys = format!("__tmp_{}_{}", self.temp_counter, clean.to_ascii_lowercase());
+        let named = (!matches!(initial, InitialRows::Generated))
+            .then(|| TempDefinition::named(name, i64::from(-next), columns, constraints));
+        let (columns, constraints) = named.as_ref()
+            .map_or((columns, constraints), |d| (d.columns.as_slice(), d.constraints.as_slice()));
         let (ddl, types) = build_temp_table_ddl(&phys, columns, constraints, &self.conn)?;
         let mut pk_cols: Vec<String> = Vec::new();
         for c in constraints {
@@ -504,16 +523,23 @@ impl Session {
             self.conn.execute_batch(&ddl).map_err(|e| self.map_sqlite_err(e))?;
             // Snapshot-only tables never generate new tokens. Declared and
             // SELECT INTO tables start generating them after the initial copy.
-            if let Some(rows) = initial_rows {
+            if let InitialRows::Copied(rows) = &initial {
                 pockettsql_binder::ddl::populate_new_table(&self.conn, &meta.physical_name, columns, rows)?;
+            }
+            if let InitialRows::Rebuilt(copy) = &initial {
+                copy(self, &meta)?;
+            }
+            if !matches!(initial, InitialRows::Generated) {
                 pockettsql_catalog::schema::install_identity_state(&self.conn, &meta)?;
             }
             for (i, col) in columns.iter().enumerate() {
-                if let Some(rows) = initial_rows && col.sql_type == SqlType::RowVersion {
+                if !matches!(initial, InitialRows::Generated) && col.sql_type == SqlType::RowVersion {
                     pockettsql_catalog::schema::install_rowversion(
                         &self.conn, &meta.physical_name, &col.name, meta.storage_rowid()?, true,
                     )?;
-                    pockettsql_binder::ddl::seed_copied_stamps(&self.conn, true, rows, i)?;
+                    if let InitialRows::Copied(rows) = &initial {
+                        pockettsql_binder::ddl::seed_copied_stamps(&self.conn, true, rows, i)?;
+                    }
                 }
                 if col.is_unique && !col.is_primary_key {
                     pockettsql_binder::ddl::create_null_guard(
@@ -532,6 +558,9 @@ impl Session {
         })?;
         if key.starts_with('#') {
             self.runtime.write().temp_object_ids.insert(key.clone(), -next);
+        }
+        if let Some(definition) = named {
+            self.temp_definitions.insert(meta.physical_name.clone(), definition);
         }
         self.temp_tables.insert(key, meta.clone());
         Ok(meta)

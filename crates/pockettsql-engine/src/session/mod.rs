@@ -58,6 +58,7 @@ mod rpc_dispatch;
 mod security_ddl;
 mod stmt_ddl_control;
 mod stmt_dispatch;
+mod temp_alter;
 mod replay;
 mod execution_mode;
 pub mod mars;
@@ -305,6 +306,8 @@ pub struct Session {
     temp_tables: HashMap<String, TableMeta>,
     temp_counter: u64,
     dropped_temps: HashMap<String, TableMeta>,
+    /// Declarations by physical name. ALTER TABLE builds new storage from them.
+    temp_definitions: HashMap<String, temp_alter::TempDefinition>,
     retired_temp_storage: Vec<String>,
     initial_db: String,
     xact_abort: bool,
@@ -842,6 +845,7 @@ impl Session {
             temp_tables: HashMap::new(),
             temp_counter: 0,
             dropped_temps: HashMap::new(),
+            temp_definitions: HashMap::new(),
             retired_temp_storage: Vec::new(),
             initial_db: canonical,
             xact_abort: false,

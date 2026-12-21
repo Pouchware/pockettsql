@@ -49,6 +49,15 @@ impl Session {
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
         let local = target.filter(|_| ins.table.db_name().is_none());
+        if target.is_none() && !pockettsql_binder::binder::simple_insert_operands(ins)
+            && let Some(table) = self.temp_tables.get(&ins.table.table_name().to_ascii_lowercase()).cloned()
+            && !self.temp_key_columns(&table).0.is_empty()
+        {
+            // Observe the rows, so that the error can name the duplicate value.
+            return self.with_constraint_guard(None, true, outputs, |s, out| {
+                s.with_write_candidate(&table, None, &mut 0, out, |s, out| s.exec_insert_with_triggers(ins, out))
+            });
+        }
         if let Some(source) = local
             && let Some((name, names)) = ins.output.as_ref().and_then(|o| o.into_table.as_ref())
             && name.db_name().is_none()
@@ -177,7 +186,13 @@ impl Session {
         table: &TableMeta,
         update: Option<&pockettsql_parser::UpdateStmt>,
     ) -> Result<Option<CandidateColumns>, SqlError> {
-        let keys = self
+        let keys = if table.object_id < 0 {
+            let (names, filtered) = self.temp_key_columns(table);
+            table.columns.iter()
+                .filter(|c| names.iter().any(|n| n.eq_ignore_ascii_case(&c.name)))
+                .map(|c| (c.column_id, filtered)).collect()
+        } else {
+            self
             .conn
             .prepare_cached(
                 "SELECT k.column_id, MAX(i.has_filter) FROM main.__sys_index_columns k
@@ -192,7 +207,8 @@ impl Session {
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()
             })
-            .map_err(|e| self.map_sqlite_err(e))?;
+            .map_err(|e| self.map_sqlite_err(e))?
+        };
         let mut columns: Vec<_> = table
             .columns
             .iter()
@@ -242,7 +258,7 @@ impl Session {
             let token: i64 = s.conn.query_row("SELECT random()", [], |r| r.get(0))
                 .map_err(|e| s.map_sqlite_err(e))?;
             let trigger = sqlite_ident(&format!("__pql_candidate_{token}"));
-            let (db, name) = table.physical_name.split_once('.').unwrap_or(("main", &table.physical_name));
+            let (db, name) = table.physical_name.split_once('.').unwrap_or((if table.object_id < 0 { "temp" } else { "main" }, &table.physical_name));
             let args = columns.iter().map(|(c,_)| format!(",NEW.{}",sqlite_ident(c))).collect::<String>();
             let verb = if update.is_some() { "UPDATE" } else { "INSERT" };
             s.conn.execute_batch(&format!(

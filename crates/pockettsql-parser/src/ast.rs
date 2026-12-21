@@ -37,6 +37,15 @@ impl ObjectName {
         }
     }
 
+    /// Lossless T-SQL spelling for names persisted in catalogs or replay SQL.
+    /// display() is for diagnostics and cannot represent identifier boundaries.
+    pub fn quoted(&self) -> String {
+        self.parts.iter()
+            .map(|part| format!("[{}]", part.replace(']', "]]")))
+            .collect::<Vec<_>>()
+            .join(".")
+    }
+
     pub fn display(&self) -> String {
         self.parts.join(".")
     }

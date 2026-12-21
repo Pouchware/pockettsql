@@ -4,10 +4,20 @@ pub mod parser;
 
 pub use ast::*;
 pub use lexer::{Span, Token, TokenKind, tokenize, tokenize_with_options};
-pub use parser::{parse_batch, parse_batches, parse_batches_with_options};
+pub use parser::{parse_batch, parse_batches, parse_batches_with_options, parse_object_name};
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn persisted_object_names_round_trip_without_losing_parts() {
+        for text in ["[dbo.Target]", "db..t", "dbo.[x]]y]", "[a.b].[ c ].[d]]e.f]", "[server].[db].[schema].[table]"] {
+            let name = super::parse_object_name(text).unwrap();
+            assert_eq!(super::parse_object_name(&name.quoted()).unwrap(), name);
+        }
+        assert!(super::parse_object_name("dbo.t extra").is_err());
+        assert!(super::parse_object_name("dbo.t; SELECT 1").is_err());
+    }
+
     use super::*;
     use pockettsql_types::SqlType;
 

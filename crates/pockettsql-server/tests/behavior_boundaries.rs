@@ -2401,3 +2401,22 @@ fn local_ddl_cannot_strip_a_database_qualifier() {
     }
     s.execute_batch("TRUNCATE TABLE master.dbo.T").unwrap();
 }
+
+#[test]
+fn synonym_target_preserves_delimited_identifier_boundaries() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE dbo.[dbo.Target](i INT); CREATE TABLE dbo.Target(i INT); INSERT dbo.Target VALUES(99)").unwrap();
+    s.execute_batch("CREATE SYNONYM dbo.AliasOne FOR [dbo.Target]").unwrap();
+    s.execute_batch("INSERT dbo.AliasOne VALUES (8)").unwrap();
+    for (target, expected) in [("dbo.Target",99), ("dbo.[dbo.Target]",8), ("dbo.AliasOne",8)] {
+        let result = s.execute_batch(&format!("SELECT i FROM {target}")).unwrap();
+        let ExecOutput::ResultSet(set) = &result[0] else { panic!() };
+        assert_eq!(set.rows,vec![vec![SqlValue::Int(expected)]],"{target}");
+    }
+    s.execute_batch("CREATE TABLE dbo.[part.one]]two](i INT); INSERT dbo.[part.one]]two] VALUES(42)").unwrap();
+    s.execute_batch("CREATE SYNONYM dbo.AliasTwo FOR dbo.[part.one]]two]").unwrap();
+    let result = s.execute_batch("SELECT i FROM dbo.AliasTwo").unwrap();
+    let ExecOutput::ResultSet(set) = &result[0] else { panic!() };
+    assert_eq!(set.rows,vec![vec![SqlValue::Int(42)]]);
+}

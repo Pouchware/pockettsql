@@ -408,22 +408,7 @@ impl<'a> BindContext<'a> {
             let Some(ts) = target_str else {
                 break;
             };
-            let parts: Vec<String> = ts
-                .split('.')
-                .map(|p| {
-                    let t = p.trim();
-                    if t.starts_with('[') && t.ends_with(']') && t.len() >= 2 {
-                        t[1..t.len() - 1].to_string()
-                    } else {
-                        t.to_string()
-                    }
-                })
-                .filter(|s| !s.is_empty())
-                .collect();
-            if parts.is_empty() {
-                break;
-            }
-            cur = ObjectName { parts };
+            cur = pockettsql_parser::parse_object_name(&ts)?;
             resolved_any = true;
         }
         Ok(if resolved_any { Some(cur) } else { None })

@@ -672,7 +672,7 @@ impl Session {
             }
             Stmt::CreateSynonym { name, target } => {
                 let schema = name.schema_name().unwrap_or("dbo");
-                create_synonym(&self.conn, schema, name.table_name(), &target.display())?;
+                create_synonym(&self.conn, schema, name.table_name(), &target.quoted())?;
                 outputs.push(ExecOutput::RowCount {
                     count: 0,
                     is_select: false,

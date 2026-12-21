@@ -2197,3 +2197,16 @@ InvalidModuleReplacement checks 207, 4514, 4506, 137 and 208 against
 SQL Edge and re-reads the original function after each failed replacement.
 Check table-valued parameters, recursive definitions, cross-database
 dependencies and independent SQL Server profiles separately.
+
+### Statement transaction state
+
+XACT_STATE() is volatile. With no explicit transaction SQL Edge returned
+0 on a standalone SELECT, but 1 when the statement accessed a table,
+including reads with @@TRANCOUNT = 0 and INSERT/UPDATE expressions.
+The ledger workload reproduced this distinction after COMMIT. Track storage
+access in the binder and resolve deferred state slots across set operands
+without reusing literal slots. Explicit and doomed transaction states take
+precedence. Existing transfer and contention tests now check the standalone
+zero state separately from the active read. All 24 generated transfer
+schedules matched Edge. Verify optimizer-elided reads, system tables,
+SELECT INTO, cached execution and both SQL Server releases.

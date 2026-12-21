@@ -270,9 +270,11 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
             Assert.Equal(k, rows.GetInt32(0));
             Assert.Equal(10m * k, rows.GetDecimal(1));
             Assert.Equal(0, Convert.ToInt32(rows.GetValue(2)));
-            Assert.Equal(0, Convert.ToInt32(rows.GetValue(3)));
+            Assert.Equal(1, Convert.ToInt32(rows.GetValue(3)));
         }
         Assert.False(await rows.ReadAsync());
+        await rows.CloseAsync();
+        Assert.Equal("[[0,0]]", (await ReadApplyRows(conn, "SELECT @@TRANCOUNT AS d,XACT_STATE() AS s")).Rows);
     }
 
     private static async Task CatalogScope(SqlConnection conn)
@@ -762,7 +764,7 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
         Assert.DoesNotContain("{\"row\":[11,20,30]}", actual);
         Assert.Contains("{\"row\":[0,351]}",actual);
         Assert.Contains("{\"row\":[1,1,2]}", actual);
-        Assert.Contains(actual, e => e.StartsWith("{\"row\":[0,0,4,"));
+        Assert.Contains(actual, e => e.StartsWith("{\"row\":[0,1,4,"));
         Assert.Equal(2,actual.Count(e => e == "{\"row\":[1]}"));
     }
 }

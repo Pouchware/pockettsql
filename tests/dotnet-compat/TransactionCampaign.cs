@@ -38,7 +38,9 @@ public sealed partial class TypedOracleTests
         async Task<bool> Matches(int[] expected, int depth)
         {
             var rows = await ObserveAccounts(conn);
-            return rows.SequenceEqual(expected.Select((balance,i) => (i+1,balance,depth,depth)));
+            var standalone = await ReadApplyRows(conn, "SELECT @@TRANCOUNT AS d,XACT_STATE() AS s");
+            return standalone.Rows == $"[[{depth},{depth}]]" &&
+                rows.SequenceEqual(expected.Select((balance,i) => (i+1,balance,depth,1)));
         }
         string? error = null;
         bool ready = false;
@@ -88,8 +90,7 @@ public sealed partial class TypedOracleTests
         await Execute(local,setup);
         if (reference != null)
         {
-            await reference.OpenAsync();
-            await VerifyReference(reference);
+            await OpenArithmeticReference(reference);
             await Execute(reference,setup);
         }
         for (int trial=0; trial<8; trial++)
@@ -138,9 +139,11 @@ public sealed partial class TypedOracleTests
             Assert.True(await reader.ReadAsync());
             Assert.Equal(commit ? 17 : 11,reader.GetInt32(0));
             Assert.Equal(0,reader.GetInt32(1));
-            Assert.Equal(0,Convert.ToInt32(reader.GetValue(2)));
+            Assert.Equal(1,Convert.ToInt32(reader.GetValue(2)));
             events.Add(System.Text.Json.JsonSerializer.Serialize(Enumerable.Range(0,3).Select(i=>Cell(reader,i))));
             Assert.False(await reader.ReadAsync());
+            await reader.CloseAsync();
+            Assert.Equal("[[0,0]]", (await ReadApplyRows(contender, "SELECT @@TRANCOUNT AS d,XACT_STATE() AS s")).Rows);
         }
     }
 }

@@ -523,6 +523,7 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
             await conn.OpenAsync();
             var events = await Capture(conn);
             await OeeAcrossSchemaChanges(conn,events);
+            await GroupingCampaign(conn, events);
             await OffsetKeys(conn,events);
             await RpcArgumentCampaign(conn, events);
             await BulkTransaction(conn, events);

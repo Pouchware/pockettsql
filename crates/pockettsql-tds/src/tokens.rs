@@ -251,10 +251,10 @@ pub fn encode_error(buf: &mut Vec<u8>, err: &SqlError) {
     let len_le = ((buf.len() - body_start) as u16).to_le_bytes();
     buf[len_pos] = len_le[0];
     buf[len_pos + 1] = len_le[1];
-    encode_termination_info(buf, err);
     if let Some(info) = &err.trailing_info {
         encode_info(buf, info.number, info.state, info.severity, &info.message);
     }
+    encode_termination_info(buf, err);
     if let Some(summary) = err.constraint_summary() {
         encode_error(buf, &summary);
     }

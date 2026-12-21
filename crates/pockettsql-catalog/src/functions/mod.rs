@@ -55,6 +55,7 @@ pub struct SessionRuntimeInfo {
     pub dateformat: String,
     pub arithabort: bool,
     pub arithignore: bool,
+    pub arithmetic_notice: Option<i32>,
     pub ansi_warnings: bool,
     pub context_info: Option<Vec<u8>>,
     pub last_catch_procedure: Option<String>,
@@ -133,6 +134,7 @@ impl Default for SessionRuntimeInfo {
             dateformat: "mdy".into(),
             arithabort: true,
             arithignore: false,
+            arithmetic_notice: None,
             ansi_warnings: true,
             context_info: None,
             last_catch_procedure: None,
@@ -173,6 +175,14 @@ impl Default for SessionRuntimeInfo {
 }
 
 impl SessionRuntimeInfo {
+    pub(super) fn suppress_arithmetic(&mut self, number: i32) -> bool {
+        if !self.arithmetic_returns_null() { return false; }
+        if !self.arithignore {
+            self.arithmetic_notice = Some(if number == 8134 { 3607 } else { 3606 });
+        }
+        true
+    }
+
     pub(super) fn arithmetic_returns_null(&self) -> bool {
         pockettsql_types::arithmetic_returns_null(self.ansi_warnings, self.arithabort)
     }
@@ -387,7 +397,7 @@ where
     let d2 = value_ref_to_decimal(v2)?;
     match f(d1, d2) {
         Ok(d) => Ok(Value::Text(d.to_string())),
-        Err(e) if matches!(e.number, 8115 | 8134) && runtime.read().arithmetic_returns_null() => Ok(Value::Null),
+        Err(e) if matches!(e.number, 8115 | 8134) && runtime.write().suppress_arithmetic(e.number) => Ok(Value::Null),
         Err(e) => Err(tsql_udf_err(e.number, e.severity, e.state, &e.message)),
     }
 }

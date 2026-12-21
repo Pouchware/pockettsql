@@ -964,54 +964,6 @@ pub(super) fn finalize_outputs_or_error(outputs: Vec<ExecOutput>) -> Result<Vec<
     Ok(outputs)
 }
 
-/// Matches Babelfish `err_handler.c::is_ignorable_error` (statement-terminating errors).
-/// Note: Error 547 is statement-terminating only for DML (`INSERT`/`UPDATE`/`DELETE`);
-/// for DDL (e.g. `ALTER TABLE ADD CONSTRAINT`) it is transaction-aborting.
-pub(super) fn is_statement_terminating_error(num: i32, is_dml: bool) -> bool {
-    if num == 547 {
-        return is_dml;
-    }
-    matches!(
-        num,
-        155 | 201 | 206 | 213 | 220 | 232 | 241 | 242 | 244 | 245 | 248 | 266 | 296 | 306 | 477 | 512 | 515
-            | 517 | 535 | 544 | 545 | 550 | 574 | 1752 | 1801 | 2601 | 2627 | 2628 | 2732 | 2787
-            | 3701 | 3902 | 3903 | 3914 | 6401 | 6615 | 8114 | 8115 | 8134 | 8143 | 8144 | 8145
-            | 8146 | 8152 | 8169 | 8179 | 9809 | 9810 | 13600 | 13605 | 15003 | 16915 | 16950
-    )
-}
-
-/// Matches Babelfish `err_handler.c::is_batch_txn_aborting_error`:
-/// errors that abort the batch AND roll back the active transaction even when `XACT_ABORT` is OFF.
-pub(super) fn is_batch_txn_aborting_error(num: i32, is_dml: bool) -> bool {
-    if num == 547 {
-        return !is_dml;
-    }
-    matches!(
-        num,
-        217 | 219 | 289 | 293 | 556 | 628 | 911 | 1205 | 1505 | 1715 | 1765 | 1768 | 1778 | 1946
-            | 2714 | 3609 | 3616 | 3623 | 3723 | 3726 | 3728 | 3729 | 3732 | 4514 | 4708 | 4712
-            | 4901 | 4920 | 8106 | 8107 | 9441 | 9451 | 10610 | 11700 | 11701 | 11702 | 11703
-            | 11705 | 11706 | 11708
-    )
-}
-
-/// Matches Babelfish `err_handler.c::ignore_xact_abort_error`:
-/// errors that do NOT trigger transaction rollback even when `SET XACT_ABORT ON`.
-pub(super) fn ignore_xact_abort_error(err: &SqlError) -> bool {
-    use pockettsql_types::error::ErrorOrigin;
-    match err.origin {
-        ErrorOrigin::Throw => return false,
-        ErrorOrigin::RaiseError => return true,
-        ErrorOrigin::Engine | ErrorOrigin::ConstraintCreation { .. } | ErrorOrigin::SchemaAttention | ErrorOrigin::Attention { .. } | ErrorOrigin::Dml | ErrorOrigin::ColumnRewrite | ErrorOrigin::Projection => {}
-    }
-    let num = err.number;
-    matches!(
-        num,
-        129 | 132 | 133 | 134 | 135 | 136 | 141 | 153 | 180 | 266 | 487 | 1034 | 1049 | 2787
-            | 3701 | 10727 | 10733 | 11555 | 11709 | 15003
-    ) || num >= 50000
-}
-
 /// Matches Babelfish `err_handler.c::is_xact_abort_txn_compilation_error`:
 /// compile-time errors that roll back an open transaction when `SET XACT_ABORT ON`.
 pub(super) fn is_xact_abort_txn_compilation_error(num: i32) -> bool {

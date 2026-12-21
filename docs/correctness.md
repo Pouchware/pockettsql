@@ -3669,3 +3669,15 @@ by negative one. The native planner and bound integer operators share this
 check. A cumulative SUM stayed NULL on subsequent cancellation, while a
 moving frame recovered. Further verify warning tokens, DML rollback and
 multi-row frame recovery at full precision beyond i128.
+
+### Transaction failure policy
+
+Runtime failure classification determines batch continuation, rollback,
+CATCH viability and statement termination reporting. The SQL Server 2022
+and 2025 ArithmeticWrites and StatementTermination probes compare committed
+and provisional data, follow-up writes, diagnostic order, depth and XACT_STATE.
+Conversions such as error 245 aborted the transaction even with XACT_ABORT
+off. A caught conversion left it uncommittable. Arithmetic overflow and
+division under ARITHABORT ON with ANSI_WARNINGS OFF differed from constraint
+violations. Verify additional origins (especially RPC binding, DDL, bulk
+loads, nested procedures and attention) before extending these conclusions.

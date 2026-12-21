@@ -607,6 +607,7 @@ impl Session {
             || self.trancount != 0
             || self.tx_had_ddl
             || !self.tx_staged_ops.is_empty()
+            || self.xact_abort
             || self.has_nondefault_planner_set_options()
             || self.identity_insert_table.is_some()
             || self.trigger_depth > 0
@@ -1146,7 +1147,8 @@ impl Session {
                 }
                 Some((input.as_ref(), values.as_slice()))
             } else { None };
-            return Err(self.map_sqlite_err_inner(error, input).with_origin(pockettsql_types::error::ErrorOrigin::Dml));
+            let error = self.map_sqlite_err_inner(error, input);
+            return Err(self.statement_failure(&error, true).diagnostic(error));
         }
         let affected = unsafe { rusqlite::ffi::sqlite3_changes64(self.conn.handle()) }.max(0) as u64;
         let track_identity = plan.track_identity;
@@ -1253,7 +1255,8 @@ impl Session {
                 self.release_read_snapshot();
                 let params = op.take_failed_params();
                 let row = single_input.as_deref().zip(params.as_ref().map(|p| p.as_slice()));
-                Err(self.map_sqlite_err_inner(sqlite_err, row).with_origin(pockettsql_types::error::ErrorOrigin::Dml))
+                let error = self.map_sqlite_err_inner(sqlite_err, row);
+                Err(self.statement_failure(&error, true).diagnostic(error))
             }
             Err(sql_err) => Err(sql_err),
         }

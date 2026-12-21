@@ -836,14 +836,16 @@ pub(super) fn register_string_and_convert_udfs(
         if source == "date" && style == 0 && let Some(midnight) = date_midnight(target, val) {
             return Ok(midnight);
         }
-        let (dfmt, num_ra, null_arithmetic) = {
+        let (dfmt, num_ra) = {
             let guard = rt_conv.read();
-            (guard.dateformat.clone(), guard.numeric_roundabort, guard.arithmetic_returns_null())
+            (guard.dateformat.clone(), guard.numeric_roundabort)
         };
         match convert_value_with_style_fmt(target, val, style, &dfmt, num_ra, source) {
             Ok(v) => Ok(v),
             Err(_) if is_try => Ok(Value::Null),
-            Err(e) if null_arithmetic && (e.starts_with("TSQL_ERR_220_") || e.starts_with("TSQL_ERR_248_") || e.starts_with("TSQL_ERR_8115_")) => Ok(Value::Null),
+            Err(e) if pockettsql_types::SqlError::from_storage_function(&e)
+                .is_some_and(|fault| matches!(fault.number, 220 | 248 | 8115)
+                    && rt_conv.write().suppress_arithmetic(fault.number)) => Ok(Value::Null),
             Err(e) => Err(rusqlite::Error::UserFunctionError(e.into())),
         }
     })?;
@@ -865,11 +867,11 @@ pub(super) fn register_string_and_convert_udfs(
         };
         let value = narrow(result);
         if !value.is_finite() {
-            let g = approx_runtime.read();
-            if g.arithmetic_returns_null() {
+            let div_zero = b == 0.0 && matches!(ctx.get_raw(2), ValueRef::Text(b"/"));
+            if approx_runtime.write().suppress_arithmetic(if div_zero { 8134 } else { 8115 }) {
                 return Ok(Value::Null);
             }
-            if b == 0.0 && matches!(ctx.get_raw(2), ValueRef::Text(b"/")) {
+            if div_zero {
                 return Err(tsql_udf_err(8134, 16, 1, "Divide by zero error encountered."));
             }
             return Err(tsql_udf_err(8115, 16, 2, "Arithmetic overflow in floating point expression."));

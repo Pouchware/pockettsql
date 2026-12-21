@@ -415,28 +415,32 @@ impl Session {
             });
             let retain = persistent && target.generates_identity
                 && session.order_bulk_identity(tm, &target_cols, &mut rows)?;
-            let observe = retain || (!pending.is_temp && session.omitted_key_needs_observer(tm, |c| {
+            let observe = !pending.is_temp && session.omitted_key_needs_observer(tm, |c| {
                 !target_cols.iter().any(|n| n.eq_ignore_ascii_case(&c.name))
-            })?);
+            })?;
+            let mut attempts = 0;
             let mut write = |s: &mut Self, _: &mut Vec<ExecOutput>| {
-                generated = s.insert_bound_rows(&target, &rows, explicit_id)?;
+                generated = s.insert_bound_rows(&target, &rows, explicit_id, &mut attempts)?;
                 Ok(())
             };
-            if observe {
-                // Observe defaults and computed keys exactly once, after assignment.
-                let mut attempts = 0;
-                match session.with_write_candidate(tm, None, &mut attempts, outputs, write) {
-                    Err(e) if retain && attempts > 0 && matches!(e.number, 2601 | 2627) => {
-                        // The nested savepoint removed the rows. Keep the writer
-                        // until the allocated prefix is durable, then report the error.
-                        let last = session.retain_identity_prefix(tm, attempts)?;
-                        conflict = Some((e, last));
-                        Ok(())
-                    }
-                    other => other,
-                }
+            let result = if observe {
+                // Only storage-generated key components need a BEFORE
+                // trigger. For supplied keys the writer knows the position.
+                session.with_write_candidate(tm, None, &mut 0, outputs, write)
+            } else if retain {
+                session.with_write_scope(true, outputs, write)
             } else {
                 write(session, outputs)
+            };
+            match result {
+                Err(e) if retain && attempts > 0 && matches!(e.number, 2601 | 2627) => {
+                    // The nested savepoint removed the rows. Keep the writer
+                    // until the allocated prefix is durable, then report the error.
+                    let last = session.retain_identity_prefix(tm, attempts)?;
+                    conflict = Some((e, last));
+                    Ok(())
+                }
+                other => other,
             }
         })?;
         if let Some((error, last)) = conflict {

@@ -1510,7 +1510,7 @@ impl Session {
         target: &pockettsql_binder::binder::BoundOutputInto,
         rows: &[Vec<SqlValue>],
     ) -> Result<Option<i64>, SqlError> {
-        let generated = self.insert_bound_rows(target, rows, None)?;
+        let generated = self.insert_bound_rows(target, rows, None, &mut 0)?;
         Ok((target.generates_identity && !rows.is_empty())
             .then(|| generated.unwrap_or_else(|| self.conn.last_insert_rowid())))
     }
@@ -1520,6 +1520,7 @@ impl Session {
         target: &pockettsql_binder::binder::BoundOutputInto,
         rows: &[Vec<SqlValue>],
         explicit_id: Option<&ColumnCatalogMeta>,
+        attempts: &mut i64,
     ) -> Result<Option<i64>, SqlError> {
         if rows.is_empty() {
             return Ok(None);
@@ -1528,6 +1529,10 @@ impl Session {
         let mut last = None;
         for (index, row) in rows.iter().enumerate() {
             self.check_attention()?;
+            // One call issues exactly one physical INSERT. Count the
+            // conflicting attempt as well as the successful prefix.
+            *attempts = i64::try_from(index + 1)
+                .map_err(|_| SqlError::arithmetic_overflow("Bulk identity allocation count"))?;
             last = writer.push(self, row, explicit_id.filter(|_| index + 1 == rows.len()))?;
         }
         Ok(last)

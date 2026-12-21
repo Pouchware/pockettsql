@@ -2742,3 +2742,25 @@ async fn detached_group_commit_errors_restore_catalog_access() {
     pockettsql_engine::clear_shard_conn_pool();
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn backfill_uses_an_unshadowed_row_identifier_in_both_tables() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    for (table, existing, added) in [
+        ("FirstAlias", "id", "rowid"),
+        ("SecondAlias", "rowid", "_rowid_"),
+    ] {
+        s.execute_batch(&format!(
+            "CREATE TABLE {table}({existing} int PRIMARY KEY);
+             INSERT {table} VALUES(31),(42);
+             ALTER TABLE {table} ADD {added} int NOT NULL DEFAULT (7+2);
+             INSERT {table}({existing}) VALUES(53)"
+        )).unwrap();
+        let result = s.execute_batch(&format!(
+            "SELECT {existing},{added} FROM {table} ORDER BY {existing}"
+        )).unwrap();
+        let expected = [31, 42, 53].map(|id| vec![SqlValue::Int(id), SqlValue::Int(9)]);
+        assert!(result.iter().any(|out| matches!(out, ExecOutput::ResultSet(rs) if rs.rows == expected)), "{result:?}");
+    }
+}

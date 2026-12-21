@@ -22,6 +22,11 @@ pub(super) fn qualify_object(schema: &str, sql: &str) -> Result<String, SqlError
 }
 
 pub trait TableCopy {
+    /// An added column may hide a physical rowid alias in the destination.
+    fn added_column(&self) -> Option<&str> {
+        None
+    }
+
     fn copy_rows(
         &self,
         conn: &Connection,
@@ -151,7 +156,9 @@ fn rebuild_inner(
         .map_err(storage_error)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(storage_error)?;
-    let rowid = super::storage_rowid(all.iter().map(|(n, _)| n.as_str()))?;
+    let rowid = super::storage_rowid(
+        all.iter().map(|(n, _)| n.as_str()).chain(rewrite.and_then(TableCopy::added_column)),
+    )?;
     let mut columns = all
         .into_iter()
         .filter_map(|(n, h)| (h == 0).then_some(n))

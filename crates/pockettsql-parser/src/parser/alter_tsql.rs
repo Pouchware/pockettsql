@@ -531,6 +531,11 @@ impl<'a> Parser<'a> {
                     || self.check_kw("DEFAULT")
                 {
                     let c = self.parse_table_constraint()?;
+                    // SQL Server accepts WITH VALUES on an existing column
+                    // but does not rewrite even its NULL rows in this form.
+                    if matches!(c, TableConstraint::Default { .. }) && self.eat_kw("WITH") {
+                        self.expect_kw("VALUES")?;
+                    }
                     if let Some(wc) = with_check {
                         actions.push(AlterTableAction::AddConstraintWithCheck {
                             constraint: c,

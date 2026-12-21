@@ -400,3 +400,78 @@ fn read_statements_cannot_bypass_replication_rollback() {
         assert!(rows.rows.is_empty(), "{sql}");
     }
 }
+
+#[test]
+fn replay_observes_execution_mode_changes_in_statement_order() {
+    for mode in [
+        "NOEXEC",
+        "PARSEONLY",
+        "SHOWPLAN_TEXT",
+        "SHOWPLAN_ALL",
+        "SHOWPLAN_XML",
+    ] {
+        for rpc in [false, true] {
+            let instance = Instance::in_memory().unwrap();
+            let engine = Engine::new(instance.clone());
+            let mut s = engine.open_session("master", "sa").unwrap();
+            let ddl = "CREATE TABLE t(i INT)";
+            s.execute_batch(ddl).unwrap();
+            let votes = std::sync::Arc::new(Votes::default());
+            instance.set_replication_hook(Some(votes.clone()));
+            s.execute_batch(&format!("SET {mode} ON")).unwrap();
+            let sql = format!("INSERT t VALUES(1); SET {mode} OFF; INSERT t VALUES(2)");
+            if rpc {
+                s.execute_rpc(RpcCall {
+                    proc_name: "sp_executesql".into(),
+                    proc_id: Some(10),
+                    params: vec![RpcParam::simple(
+                        None,
+                        SqlValue::String(sql),
+                        SqlType::NVarChar(None),
+                        false,
+                    )],
+                })
+                .unwrap();
+            } else {
+                s.execute_batch(&sql).unwrap();
+            }
+            let target = Engine::new(Instance::in_memory().unwrap());
+            let mut follower = target.open_session("master", "sa").unwrap();
+            follower.execute_batch(ddl).unwrap();
+            let log = votes.0.lock().unwrap();
+            assert_eq!(log.len(), 1, "{mode}");
+            follower.execute_batch(&log[0].0).unwrap();
+            for session in [&mut s, &mut follower] {
+                let output = session.execute_batch("SELECT i FROM t").unwrap();
+                let ExecOutput::ResultSet(rows) = &output[0] else {
+                    panic!()
+                };
+                assert_eq!(rows.rows, vec![vec![SqlValue::Int(2)]], "{mode} rpc={rpc}");
+            }
+            drop(log);
+            s.execute_batch(&format!(
+                "SET {mode} ON; INSERT t VALUES(3); SET {mode} OFF"
+            ))
+            .unwrap();
+            assert_eq!(votes.0.lock().unwrap().len(), 1, "{mode}");
+        }
+    }
+}
+
+#[test]
+fn unsupported_showplan_statements_must_not_mutate_storage() {
+    for mode in ["SHOWPLAN_TEXT", "SHOWPLAN_XML", "SHOWPLAN_ALL"] {
+        let engine = Engine::new(Instance::in_memory().unwrap());
+        let mut s = engine.open_session("master", "sa").unwrap();
+        s.execute_batch("CREATE TABLE t(i INT); INSERT t VALUES(1)")
+            .unwrap();
+        s.execute_batch(&format!("SET {mode} ON")).unwrap();
+        assert!(s.execute_batch("DROP TABLE t").is_err());
+        s.execute_batch(&format!("SET {mode} OFF")).unwrap();
+        let out = s.execute_batch("SELECT i FROM t").unwrap();
+        let ExecOutput::ResultSet(rows) = &out[0] else {
+            panic!()
+        };
+        assert_eq!(rows.rows, vec![vec![SqlValue::Int(1)]]);
+    }
+}

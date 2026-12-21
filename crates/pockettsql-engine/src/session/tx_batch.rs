@@ -920,7 +920,8 @@ impl Session {
         }
         let db_at_start = self.current_db();
         let should_replay = self.replay_request(parsed);
-        let armed = should_replay && self.arm_terminal_commit(parsed, sql);
+        let replay_sql = if should_replay { self.execution_mode().replay_sql(sql) } else { std::borrow::Cow::Borrowed(sql) };
+        let armed = should_replay && self.arm_terminal_commit(parsed, &replay_sql);
         let prev_in_batch = self.in_execute_batch;
         self.in_execute_batch = true;
         let mut outputs = Vec::new();
@@ -980,7 +981,7 @@ impl Session {
             return (vec![ExecOutput::Error(err.clone())], Some(err.clone()));
         }
         if should_replay
-            && let Err(e) = self.journal_request(&db_at_start, sql, has_write)
+            && let Err(e) = self.journal_request(&db_at_start, &replay_sql, has_write)
         {
             outputs.push(ExecOutput::Error(e.clone()));
             return (outputs, Some(e));

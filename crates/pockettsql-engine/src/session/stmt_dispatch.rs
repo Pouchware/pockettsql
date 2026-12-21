@@ -128,6 +128,13 @@ impl Session {
         stmt: &Stmt,
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<FlowSignal, SqlError> {
+        use super::execution_mode::Dispatch;
+        let executes = match self.execution_mode().dispatch(stmt) {
+            Dispatch::Skip => return Ok(FlowSignal::None),
+            Dispatch::UnsupportedPlan => return Err(SqlError::internal("SHOWPLAN is unsupported for this statement.")),
+            Dispatch::Explain => false,
+            Dispatch::Execute => true,
+        };
         let into = match stmt {
             Stmt::Select(s) => s.body.into_target(),
             _ => None,
@@ -214,8 +221,6 @@ impl Session {
         if self.trancount == 0 {
             self.runtime.write().current_tx_id = self.instance.allocate_tx_id();
         }
-        let planned = self.showplan_text || self.showplan_xml || self.showplan_all;
-        let executes = !self.parseonly && !self.noexec && !planned;
         let res = self.exec_stmt_inner(stmt, outputs);
         if executes && res.is_ok() && stmt_is_ddl_like(stmt) && !is_local_temp {
             self.invalidate_db_schema();
@@ -235,40 +240,6 @@ impl Session {
                 0,
                 "A severe error occurred on the current command. Operation cancelled by user.",
             ));
-        }
-        if self.parseonly {
-            let is_parseonly_off = matches!(
-                stmt,
-                Stmt::SetOption(opt)
-                    if opt.option.eq_ignore_ascii_case("PARSEONLY")
-                        && opt.value.eq_ignore_ascii_case("OFF")
-            );
-            if !is_parseonly_off {
-                return Ok(FlowSignal::None);
-            }
-        }
-        if self.noexec {
-            let is_noexec_off = matches!(
-                stmt,
-                Stmt::SetOption(opt)
-                    if opt.option.eq_ignore_ascii_case("NOEXEC")
-                        && opt.value.eq_ignore_ascii_case("OFF")
-            );
-            if !is_noexec_off {
-                return Ok(FlowSignal::None);
-            }
-        }
-        if self.showplan_all
-            && !matches!(
-                stmt,
-                Stmt::Select(_)
-                    | Stmt::Insert(_)
-                    | Stmt::Update(_)
-                    | Stmt::Delete(_)
-                    | Stmt::SetOption(_)
-            )
-        {
-            return Ok(FlowSignal::None);
         }
         if !(self.showplan_text || self.showplan_xml || self.showplan_all)
             && self.implicit_transactions && self.trancount == 0 && stmt_starts_implicit_tx(stmt) {

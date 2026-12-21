@@ -59,6 +59,7 @@ mod security_ddl;
 mod stmt_ddl_control;
 mod stmt_dispatch;
 mod replay;
+mod execution_mode;
 mod tx_batch;
 mod write_target;
 mod udf_vm;

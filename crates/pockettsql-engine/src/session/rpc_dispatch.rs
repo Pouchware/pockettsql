@@ -1376,9 +1376,10 @@ impl Session {
         }
 
         let db_at_start = self.current_db();
+        let replay_sql = self.execution_mode().replay_sql(&stmt_sql);
         let replay_sql = if needs_wal_sql && !decl_inits.is_empty() {
-            format!("{}\n{stmt_sql}", decl_inits.join("\n"))
-        } else { stmt_sql };
+            std::borrow::Cow::Owned(format!("{}\n{replay_sql}", decl_inits.join("\n")))
+        } else { replay_sql };
         let armed = needs_wal_sql && self.arm_terminal_commit(parsed, &replay_sql);
         let saved_vars = std::mem::replace(&mut self.vars, child_vars);
         let saved_scope_id = self.scope_identity.take();

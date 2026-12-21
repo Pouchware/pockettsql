@@ -1696,6 +1696,9 @@ impl Session {
 
     fn exec_set_option_stmt(&mut self, opt: &SetOptionStmt) -> Result<FlowSignal, SqlError> {
         let on = opt.value.eq_ignore_ascii_case("ON");
+        if self.set_execution_mode(&opt.option, on) {
+            return Ok(FlowSignal::None);
+        }
         if opt.option.eq_ignore_ascii_case("NOCOUNT") {
             self.nocount = on;
         } else if opt.option.eq_ignore_ascii_case("XACT_ABORT") {
@@ -1734,10 +1737,6 @@ impl Session {
         } else if opt.option.eq_ignore_ascii_case("NUMERIC_ROUNDABORT") {
             self.numeric_roundabort = on;
             self.sync_runtime_set_options();
-        } else if opt.option.eq_ignore_ascii_case("PARSEONLY") {
-            self.parseonly = on;
-        } else if opt.option.eq_ignore_ascii_case("NOEXEC") {
-            self.noexec = on;
         } else if opt.option.eq_ignore_ascii_case("ANSI_DEFAULTS") {
             self.ansi_nulls = on;
             self.ansi_null_dflt_on = on;
@@ -1824,12 +1823,6 @@ impl Session {
             self.stats_io = on;
         } else if opt.option.eq_ignore_ascii_case("STATISTICS TIME") {
             self.stats_time = on;
-        } else if opt.option.eq_ignore_ascii_case("SHOWPLAN_TEXT") {
-            self.showplan_text = on;
-        } else if opt.option.eq_ignore_ascii_case("SHOWPLAN_XML") {
-            self.showplan_xml = on;
-        } else if opt.option.eq_ignore_ascii_case("SHOWPLAN_ALL") {
-            self.showplan_all = on;
         } else if opt.option.eq_ignore_ascii_case("TEXTSIZE") {
             let n = if let Some(expr) = &opt.value_expr {
                 let v = self.eval_expr_typed(expr, Some(&SqlType::BigInt))?;

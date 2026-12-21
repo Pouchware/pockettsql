@@ -643,6 +643,14 @@ pub(super) fn resolve_scope_col(
 }
 
 pub(crate) fn widen_branch_type(cur: SqlType, next: &SqlType) -> SqlType {
+    widen_result_type(cur, next, false)
+}
+
+pub(crate) fn widen_set_type(cur: SqlType, next: &SqlType) -> SqlType {
+    widen_result_type(cur, next, true)
+}
+
+fn widen_result_type(cur: SqlType, next: &SqlType, set_operation: bool) -> SqlType {
     if cur == SqlType::Null {
         return next.clone();
     }
@@ -683,10 +691,16 @@ pub(crate) fn widen_branch_type(cur: SqlType, next: &SqlType) -> SqlType {
             let (p2, s2) = next.precision_and_scale();
             let integral = (p1 - s1).max(p2 - s2);
             let scale = s1.max(s2).min(38 - integral);
-            return SqlType::Decimal {
-                precision: (integral + scale) as u8,
-                scale: scale as u8,
+            // Set operators retain the left exact type. Conditional branches
+            // take the right type when it already spans the common domain.
+            let first_fixed = matches!(cur, SqlType::Decimal { .. } | SqlType::Numeric { .. });
+            let next_fixed = matches!(next, SqlType::Decimal { .. } | SqlType::Numeric { .. });
+            let family = if !first_fixed || (next_fixed && !set_operation && (integral + scale, scale) == (p2, s2)) {
+                next
+            } else {
+                &cur
             };
+            return family.with_decimal_shape((integral + scale) as u8, scale as u8);
         }
         if matches!(cur, SqlType::Money | SqlType::SmallMoney)
             || matches!(next, SqlType::Money | SqlType::SmallMoney)

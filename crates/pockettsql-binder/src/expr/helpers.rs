@@ -858,7 +858,7 @@ pub(crate) fn text_input(expr: &Expr) -> Option<&Expr> {
         Expr::Cast { expr, sql_type, .. } | Expr::Convert { expr, sql_type, .. }
             if sql_type.is_string() => Some(expr.as_ref()),
         Expr::FunctionCall { name, args, .. } if name.parts.len() == 1
-            && ["LEFT", "RIGHT", "SUBSTRING", "LTRIM", "RTRIM", "REVERSE",
+            && ["LEFT", "RIGHT", "SUBSTRING", "STUFF", "LTRIM", "RTRIM", "REVERSE",
                 "UPPER", "LOWER", "REPLACE", "REPLICATE", "MIN", "MAX"].iter()
                 .any(|f| name.table_name().eq_ignore_ascii_case(f))
             && let Some(FunctionArg::Expr(first)) = args.first() => Some(first),

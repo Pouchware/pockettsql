@@ -328,16 +328,18 @@ fn locate<T: Eq>(pattern: &[T], input: impl Iterator<Item = (T, usize)>, start: 
     result
 }
 
-/// Emit only the prefix that fits the result domain, even for large expansions.
-pub fn replace_text(
-    text: &str, from: &str, to: &str, coll: crate::Collation, result: &crate::SqlType,
+/// Feed complete characters into a bounded SQL text result. Stop accepting
+/// pieces at the first character that cannot fit, even across splice boundaries.
+fn collect_text(
+    initial: usize, coll: crate::Collation, result: &crate::SqlType,
+    build: impl FnOnce(&mut dyn FnMut(&str) -> bool),
 ) -> String {
     use crate::SqlType;
     let mut remaining = match result {
         SqlType::NVarChar(Some(n)) | SqlType::VarChar(Some(n)) => usize::from(*n),
         _ => usize::MAX,
     };
-    let mut output = String::with_capacity(text.len().min(remaining));
+    let mut output = String::with_capacity(initial.min(remaining));
     let mut emit = |piece: &str| {
         if remaining == usize::MAX {
             output.push_str(piece);
@@ -355,19 +357,36 @@ pub fn replace_text(
         }
         remaining != 0
     };
-    let pattern: Vec<_> = from.chars().map(|c| coll.pattern_char(c)).collect();
-    let input = text.chars().map(|c| (coll.pattern_char(c), c.len_utf8()));
-    let mut cursor = 0;
-    visit_matches(&pattern, input, 0, |start, end| {
-        if !emit(&text[cursor..start]) || !emit(to) {
-            cursor = text.len();
-            return false;
-        }
-        cursor = end;
-        true
-    });
-    emit(&text[cursor..]);
+    build(&mut emit);
     output
+}
+
+pub fn splice_text(
+    prefix: &str, replacement: &str, suffix: &str, coll: crate::Collation, result: &crate::SqlType,
+) -> String {
+    collect_text(prefix.len().saturating_add(replacement.len()).saturating_add(suffix.len()), coll, result, |emit| {
+        if emit(prefix) && emit(replacement) { emit(suffix); }
+    })
+}
+
+/// Emit only the prefix that fits the result domain, even for large expansions.
+pub fn replace_text(
+    text: &str, from: &str, to: &str, coll: crate::Collation, result: &crate::SqlType,
+) -> String {
+    collect_text(text.len(), coll, result, |emit| {
+        let pattern: Vec<_> = from.chars().map(|c| coll.pattern_char(c)).collect();
+        let input = text.chars().map(|c| (coll.pattern_char(c), c.len_utf8()));
+        let mut cursor = 0;
+        visit_matches(&pattern, input, 0, |start, end| {
+            if !emit(&text[cursor..start]) || !emit(to) {
+                cursor = text.len();
+                return false;
+            }
+            cursor = end;
+            true
+        });
+        emit(&text[cursor..]);
+    })
 }
 
 pub fn charindex(needle: &str, text: &str, start: i64, coll: crate::Collation) -> usize {

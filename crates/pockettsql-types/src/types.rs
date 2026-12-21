@@ -191,13 +191,44 @@ impl SqlType {
         }
     }
 
+    // SQL metadata reserves up to eight bytes per UTF-8 position and two
+    // UTF-16 units per SC position. Actual storage uses the encoded length.
+    fn position_capacity(coll: crate::Collation, unicode: bool) -> u64 {
+        if !unicode && coll == crate::Collation::Latin1General100CiAsUtf8 { 8 }
+        else if unicode && coll.supplementary_characters() { 2 }
+        else { 1 }
+    }
+
+    pub fn stuff_result(&self, replacement: &Self, start: Option<u64>, len: Option<u64>, coll: crate::Collation) -> Self {
+        let source = self.implicit_text_input();
+        let insert = replacement.implicit_text_input();
+        let width = |ty: &Self| match ty {
+            Self::NVarChar(n) | Self::VarChar(n) => *n,
+            Self::NChar(n) | Self::Char(n) => Some(*n),
+            _ => None,
+        };
+        let unicode = [&source, &insert].into_iter()
+            .any(|ty| matches!(ty, Self::NVarChar(_) | Self::NChar(_)));
+        let limit = if unicode { 4000 } else { 8000 };
+        let capacity = width(&source).zip(width(&insert)).map(|(n, m)| {
+            let (Some(start), Some(len)) = (start, len) else { return limit };
+            let n = u64::from(n);
+            if start > n || matches!(self, Self::Null) { return limit; }
+            let factor = Self::position_capacity(coll, unicode);
+            let prefix = start.saturating_mul(factor).saturating_sub(1).min(n);
+            let units = prefix.max(n.saturating_sub(len)) + u64::from(m);
+            u16::try_from(units).unwrap_or(limit).clamp(1, limit)
+        });
+        if unicode { Self::NVarChar(capacity) } else { Self::VarChar(capacity) }
+    }
+
     pub fn substring_result(&self, length: Option<u64>, coll: crate::Collation) -> Option<Self> {
         let limit = |width: u16, factor: u64| {
             length.and_then(|n| u16::try_from(n.saturating_mul(factor)).ok())
                 .map_or(width, |n| width.min(n.max(1)))
         };
-        let ansi = if coll == crate::Collation::Latin1General100CiAsUtf8 { 8 } else { 1 };
-        let wide = if coll.supplementary_characters() { 2 } else { 1 };
+        let ansi = Self::position_capacity(coll, false);
+        let wide = Self::position_capacity(coll, true);
         Some(match self {
             Self::Char(n) | Self::VarChar(Some(n)) => Self::VarChar(Some(limit(*n, ansi))),
             Self::NChar(n) | Self::NVarChar(Some(n)) => Self::NVarChar(Some(limit(*n, wide))),

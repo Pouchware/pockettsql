@@ -1,6 +1,11 @@
 use pockettsql_parser::{OrderByExpr, WindowSpec};
 use super::*;
 
+fn string_position(sql: &str, ty: &SqlType) -> String {
+    if ty.is_integer() || *ty == SqlType::Null { sql.to_owned() }
+    else { format!("tsql_convert('bigint', {sql}, 0, 0)") }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn lower_function_call(
     name: &ObjectName,
@@ -815,12 +820,9 @@ fn lower_call_body(
             let source = if substring { arg_types[0].clone() } else { arg_types[0].implicit_text_input() };
             let sql_type = source.substring_result(length, domain)
                 .ok_or_else(|| SqlError::new(8116, 16, 1, "Invalid input type for SUBSTRING."))?;
-            let mut inputs = arg_sqls.clone();
-            for (sql, ty) in inputs.iter_mut().zip(&arg_types).skip(1) {
-                if !ty.is_integer() && *ty != SqlType::Null {
-                    *sql = format!("tsql_convert('bigint', {sql}, 0, 0)");
-                }
-            }
+            let inputs: Vec<_> = arg_sqls.iter().zip(&arg_types).enumerate()
+                .map(|(i, (sql, ty))| if i == 0 { sql.clone() } else { string_position(sql, ty) })
+                .collect();
             let sc = u8::from(domain.supplementary_characters());
             let sql = if substring {
                 format!("tsql_substring_collated({sc}, {})", inputs.join(", "))
@@ -834,6 +836,24 @@ fn lower_call_body(
                 nullable: true,
             }
         }
+        "STUFF" => {
+            let [FunctionArg::Expr(source), FunctionArg::Expr(start), FunctionArg::Expr(len), FunctionArg::Expr(_)] = args else {
+                return Err(SqlError::new(174, 15, 1, "STUFF requires 4 arguments."));
+            };
+            let coll = projected_collation(source, ctx).unwrap_or("SQL_Latin1_General_CP1_CI_AS");
+            let domain = pockettsql_types::Collation::from_name(coll)
+                .ok_or_else(|| SqlError::new(448, 16, 1, "Invalid STUFF collation."))?;
+            let literal = |e: &Expr| match e { Expr::Int(n) => n.parse().ok(), _ => None };
+            let sql_type = arg_types[0].stuff_result(&arg_types[3], literal(start), literal(len), domain);
+            let inputs = [arg_sqls[0].clone(), string_position(&arg_sqls[1], &arg_types[1]),
+                string_position(&arg_sqls[2], &arg_types[2]), arg_sqls[3].clone()];
+            let binary = u8::from(arg_types[0].is_binary());
+            let replacement = u8::from(arg_types[3].is_binary());
+            BoundExpr {
+                sql: format!("tsql_stuff({}, '{coll}', '{sql_type}', {binary}, {replacement})", inputs.join(", ")),
+                sql_type, nullable: true,
+            }
+        }
         "REPLICATE" | "SPACE" => {
             let space = fn_upper == "SPACE";
             let idx = usize::from(!space);
@@ -845,11 +865,7 @@ fn lower_call_body(
                 FunctionArg::Expr(Expr::Unary { op: UnaryOp::Minus, expr }) if matches!(**expr, Expr::Int(_)) => Some(0),
                 _ => None,
             };
-            let count = if arg_types[idx].is_integer() || arg_types[idx] == SqlType::Null {
-                arg_sqls[idx].clone()
-            } else {
-                format!("tsql_convert('bigint', {}, 0, 0)", arg_sqls[idx])
-            };
+            let count = string_position(&arg_sqls[idx], &arg_types[idx]);
             let (sql, sql_type) = if space {
                 let width = copies.unwrap_or(8000).clamp(1, 8000);
                 (format!("tsql_space({count})"), SqlType::VarChar(Some(u16::try_from(width).unwrap_or(8000))))
@@ -2002,7 +2018,6 @@ fn try_lower_simple_udf(fn_upper: &str, arg_sqls: &[String]) -> Option<BoundExpr
         ("TRIGGER_NESTLEVEL", 0, false, "tsql_trigger_nestlevel", SqlType::Int, false),
         ("CURSOR_STATUS", 0, false, "tsql_cursor_status", SqlType::SmallInt, true),
         ("PATINDEX", 0, false, "tsql_patindex", SqlType::Int, true),
-        ("STUFF", 0, false, "tsql_stuff", SqlType::NVarChar(None), true),
         ("REVERSE", 0, false, "tsql_reverse", SqlType::NVarChar(None), true),
         ("CONCAT", 0, false, "tsql_concat", SqlType::NVarChar(None), false),
         ("CONCAT_WS", 0, false, "tsql_concat_ws", SqlType::NVarChar(None), false),

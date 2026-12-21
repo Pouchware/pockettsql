@@ -57,6 +57,23 @@ public sealed partial class TypedOracleTests
             events.Add(JsonSerializer.Serialize(new { columns }));
             Assert.False(await reader.ReadAsync());
         }
+        await using (var cmd = new SqlCommand("""
+            SELECT STUFF('abc',2,1,'xyz'), STUFF(N'abc',2,1,NULL),
+                   STUFF(0x414243,2,1,0x44), STUFF('abc',1,3,NULL),
+                   STUFF('abc',4,0,'x'), STUFF(N'😀x' COLLATE Latin1_General_100_CI_AS_SC,2,1,N'z')
+            """, conn))
+        {
+            await using var reader = await cmd.ExecuteReaderAsync();
+            var columns = reader.GetColumnSchema().Select(c => new { c.DataTypeName, c.ColumnSize }).ToArray();
+            Assert.Equal(new[] { "varchar","nvarchar","varchar","varchar","varchar","nvarchar" },
+                columns.Select(c => c.DataTypeName));
+            Assert.Equal(new int?[] { 5,3,3,1,8000,4 }, columns.Select(c => c.ColumnSize));
+            Assert.True(await reader.ReadAsync());
+            var values = Enumerable.Range(0, reader.FieldCount).Select(i => reader.IsDBNull(i) ? null : reader.GetString(i)).ToArray();
+            Assert.Equal(new string?[] { "axyzc","ac","ADC","",null,"😀z" }, values);
+            events.Add(JsonSerializer.Serialize(new { columns, values }));
+            Assert.False(await reader.ReadAsync());
+        }
         foreach (var (collation, first, equivalent, other, pattern) in new[] {
             ("SQL_Latin1_General_CP1_CS_AS", "Ab", "Ab  ", "ab", "A%"),
             ("Latin1_General_BIN2", "Ab", "Ab  ", "ab", "A%"),

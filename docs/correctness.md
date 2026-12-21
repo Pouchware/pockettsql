@@ -3143,3 +3143,13 @@ visibility after reopening, committed rows and subsequent allocations.
 All ten scenarios matched 2022 and 2025 in memory and on disk. Graceful close
 does not establish abrupt disconnect behavior. Pending: cancellation during
 batch-owned transactions, queued sibling requests and partial SMP frames.
+
+### Abrupt socket loss
+
+Disconnect.cs uses a loopback TCP relay to reset the upstream socket while
+a client command is outstanding and a prior insert has returned an identity
+and rowversion inside an explicit transaction. No client rollback or attention
+is sent. Compare the next independent writer's row count, surviving rows,
+identity and stamp advancement. Both MARS settings matched SQL Server 2022
+and 2025 in memory and on disk. This does not establish behavior during
+commit, crash recovery, or partial frame delivery.

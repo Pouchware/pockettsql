@@ -36,6 +36,28 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
 
     private static async Task DecimalLengths(SqlConnection conn, List<string> events)
     {
+        await using (var cmd = new SqlCommand("""
+            SELECT 2147483648, -2147483648, 9223372036854775807, 2147483649/2,
+                   1.00/2, 1.0/CAST(2 AS INT), 1.00/CAST(2 AS INT),
+                   12.34-1, 12.34%3,
+                   CAST(1.23456749999999999999 AS DECIMAL(38,20))*CAST(1 AS DECIMAL(38,20))
+            """, conn))
+        {
+            await using var reader = await cmd.ExecuteReaderAsync();
+            var columns = reader.GetColumnSchema().Select(c => new { c.DataTypeName, c.NumericPrecision, c.NumericScale }).ToArray();
+            Assert.True(await reader.ReadAsync());
+            Assert.Equal(int.MinValue, reader.GetInt32(1));
+            var expected = new (byte Precision, byte Scale)[] {
+                (10,0),(19,0),(16,6),(7,6),(13,12),(14,13),(5,2),(3,2),(38,6)
+            };
+            var actual = Enumerable.Range(0,reader.FieldCount).Where(i => i != 1)
+                .Select(i => reader.GetSqlDecimal(i)).Select(n => (n.Precision,n.Scale)).ToArray();
+            Assert.Equal(expected, actual);
+            Assert.Equal(1073741824.5m, reader.GetDecimal(3));
+            Assert.Equal(1.234567m, reader.GetDecimal(9));
+            events.Add(JsonSerializer.Serialize(new { columns, row = Enumerable.Range(0,reader.FieldCount).Select(i => Cell(reader,i)).ToArray() }));
+            Assert.False(await reader.ReadAsync());
+        }
         foreach (var bits in new[] { 32, 64, 96 })
         foreach (var delta in new[] { -1, 0, 1 })
         foreach (var scale in new[] { 0, 2, 30 })

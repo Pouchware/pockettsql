@@ -490,23 +490,7 @@ fn lower_value(
                             nullable,
                         })
                     } else if l.sql_type.is_decimal() || r.sql_type.is_decimal() {
-                        let scale = match (&l.sql_type, &r.sql_type) {
-                            (
-                                SqlType::Decimal { scale: s1, .. },
-                                SqlType::Decimal { scale: s2, .. },
-                            ) => (*s1).max(*s2),
-                            (SqlType::Decimal { scale, .. }, _)
-                            | (_, SqlType::Decimal { scale, .. }) => *scale,
-                            _ => 4,
-                        };
-                        Ok(BoundExpr {
-                            sql: format!("tsql_dec_add({}, {})", l.sql, r.sql),
-                            sql_type: SqlType::Decimal {
-                                precision: 38,
-                                scale,
-                            },
-                            nullable,
-                        })
+                        decimal_arithmetic(*op, left, right, &l, &r)
                     } else {
                         arithmetic(format!("(({}) + ({}))", l.sql, r.sql))
                     }
@@ -535,46 +519,21 @@ fn lower_value(
                             nullable,
                         })
                     } else if l.sql_type.is_decimal() || r.sql_type.is_decimal() {
-                        let scale = dec_scale(&l.sql_type).max(dec_scale(&r.sql_type));
-                        Ok(BoundExpr {
-                            sql: format!("tsql_dec_sub({}, {})", l.sql, r.sql),
-                            sql_type: SqlType::Decimal {
-                                precision: 38,
-                                scale,
-                            },
-                            nullable,
-                        })
+                        decimal_arithmetic(*op, left, right, &l, &r)
                     } else {
                         arithmetic(format!("(({}) - ({}))", l.sql, r.sql))
                     }
                 }
                 BinaryOp::Mul => {
                     if l.sql_type.is_decimal() || r.sql_type.is_decimal() {
-                        let scale = (dec_scale(&l.sql_type) + dec_scale(&r.sql_type)).min(38);
-                        Ok(BoundExpr {
-                            sql: format!("tsql_dec_mul({}, {})", l.sql, r.sql),
-                            sql_type: SqlType::Decimal {
-                                precision: 38,
-                                scale,
-                            },
-                            nullable,
-                        })
+                        decimal_arithmetic(*op, left, right, &l, &r)
                     } else {
                         arithmetic(format!("(({}) * ({}))", l.sql, r.sql))
                     }
                 }
                 BinaryOp::Div => {
                     if l.sql_type.is_decimal() || r.sql_type.is_decimal() {
-                        let (p1, s1) = l.sql_type.precision_and_scale();
-                        let (p2, s2) = r.sql_type.precision_and_scale();
-                        let integral = p1 - s1 + s2;
-                        let scale = (s1 + p2 + 1).max(6).min((38 - integral).max(6)) as u8;
-                        let precision = (integral + i32::from(scale)).min(38) as u8;
-                        Ok(BoundExpr {
-                            sql: format!("tsql_dec_div({}, {}, {precision}, {scale})", l.sql, r.sql),
-                            sql_type: SqlType::Decimal { precision, scale },
-                            nullable,
-                        })
+                        decimal_arithmetic(*op, left, right, &l, &r)
                     } else if l.sql_type.is_integer() && r.sql_type.is_integer() {
                         arithmetic(format!("tsql_idiv({}, {})", l.sql, r.sql))
                     } else {
@@ -604,15 +563,7 @@ fn lower_value(
                             nullable,
                         })
                     } else if l.sql_type.is_decimal() || r.sql_type.is_decimal() {
-                        let scale = dec_scale(&l.sql_type).max(dec_scale(&r.sql_type));
-                        Ok(BoundExpr {
-                            sql: format!("tsql_dec_mod({}, {})", l.sql, r.sql),
-                            sql_type: SqlType::Decimal {
-                                precision: 38,
-                                scale,
-                            },
-                            nullable,
-                        })
+                        decimal_arithmetic(*op, left, right, &l, &r)
                     } else {
                         Ok(BoundExpr {
                             sql: format!("(({}) % ({}))", l.sql, r.sql),

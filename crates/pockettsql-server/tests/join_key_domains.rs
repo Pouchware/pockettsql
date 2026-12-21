@@ -847,3 +847,18 @@ fn literal_types_and_integer_overflow_do_not_depend_on_join_selection() {
         }
     }
 }
+
+#[test]
+fn decimal_products_round_once_at_the_bound_scale() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    let expected = ["0.500000","0.5000000000000","1.234568","-1.234568","1.234567","3.000"]
+        .map(|s| SqlValue::Decimal(pockettsql_types::SqlDecimal::parse(s).unwrap()));
+    assert_eq!(rows(&mut s, "SELECT 1.00/2, 1.00/CAST(2 AS INT),
+        CAST(1.2345675 AS DECIMAL(30,10))*CAST(1 AS DECIMAL(30,10)),
+        CAST(-1.2345675 AS DECIMAL(30,10))*CAST(1 AS DECIMAL(30,10)),
+        CAST(1.23456749999999999999 AS DECIMAL(38,20))*CAST(1 AS DECIMAL(38,20)),
+        CAST(1.50 AS DECIMAL(10,2))*CAST(2.0 AS DECIMAL(10,1))"), vec![expected.to_vec()]);
+    let sql = "SELECT CAST(99999999999999999999999999999999 AS DECIMAL(38,6))*CAST(2 AS DECIMAL(38,6))";
+    assert_eq!(s.execute_batch(sql).unwrap_err().number, 8115);
+}

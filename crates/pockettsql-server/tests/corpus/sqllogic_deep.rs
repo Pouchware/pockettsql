@@ -90,8 +90,10 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             name: "deep_division_rounding_and_modulo",
             setup: "",
-            query: "SELECT 7 / 2, 7 % 2, -7 / 2, CAST(7 AS DECIMAL(10,2)) / 2",
-            expected_rows: vec![vec!["3", "1", "-3", "3.5000000000000"]],
+            // SQL Edge returns decimal(14,6) for the literal divisor and
+            // decimal(21,13) for the explicitly typed INT divisor.
+            query: "SELECT 7 / 2, 7 % 2, -7 / 2, CAST(7 AS DECIMAL(10,2)) / 2, CAST(7 AS DECIMAL(10,2)) / CAST(2 AS INT)",
+            expected_rows: vec![vec!["3", "1", "-3", "3.500000", "3.5000000000000"]],
         },
         Scenario {
             name: "deep_case_short_circuit_no_div_zero",

@@ -1303,21 +1303,16 @@ pub(super) fn convert_value_with_style_fmt(
             ValueRef::Real(f) => Ok(Value::Integer(i64::from(f != 0.0))),
             ValueRef::Integer(i) => Ok(Value::Integer(if i != 0 { 1 } else { 0 })),
             ValueRef::Text(t) => {
-                let s = std::str::from_utf8(t).unwrap_or("").trim();
-                match s.to_ascii_uppercase().as_str() {
-                    "1" | "TRUE" => Ok(Value::Integer(1)),
-                    "0" | "FALSE" | "" => Ok(Value::Integer(0)),
-                    _ => {
-                        let nonzero = if source == "decimal" {
-                            SqlDecimal::parse(s).ok().map(|d| d.unscaled != 0)
-                        } else {
-                            s.parse::<i64>().ok().map(|i| i != 0)
-                        };
-                        nonzero.map(|v| Value::Integer(i64::from(v))).ok_or_else(|| format!(
-                            "TSQL_ERR_245_16_1:Conversion failed when converting the nvarchar value '{s}' to data type bit."
-                        ))
-                    }
-                }
+                let s = std::str::from_utf8(t).map_err(|_|
+                    "TSQL_ERR_245_16_1:Conversion failed when converting value to data type bit.".to_string())?;
+                let nonzero = if source == "decimal" {
+                    SqlDecimal::parse(s).ok().map(|d| d.unscaled != 0)
+                } else {
+                    pockettsql_types::value::text_to_bit(s)
+                };
+                nonzero.map(|v| Value::Integer(i64::from(v))).ok_or_else(|| format!(
+                    "TSQL_ERR_245_16_1:Conversion failed when converting the nvarchar value '{s}' to data type bit."
+                ))
             }
             _ => Err("TSQL_ERR_245_16_1:Conversion failed when converting value to data type bit.".into()),
         },

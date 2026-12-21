@@ -3326,3 +3326,20 @@ Unchecked constrained loads requiring a replay journal are rejected because
 a plain INSERT journal cannot represent disabled validation and trust loss.
 Temporary tables, disabled constraint mixtures, concurrent DDL, interrupted
 loads and replication of trust effects still need separate validation.
+
+### Bulk validation cost on unconstrained loads
+
+Local arm64 release build with LTO disabled, using bulk_measure as above.
+Eight run medians per version in alternating ABBA blocks, 5,000 rows per
+request. Timings are microseconds. These four tables have no CHECK or FK
+and measure the cost of determining whether enforcement must change.
+
+| Table | 7c5bceb | ea0fe62 | Change |
+| --- | ---: | ---: | ---: |
+| Heap | 3097 | 3094 | -0.10% |
+| Integer primary key | 4078.5 | 4101 | +0.55% |
+| Identity primary key | 5515 | 5444.5 | -1.28% |
+| Identity plus unique key | 6799.5 | 6842.5 | +0.63% |
+
+The differences are small in this sample. It does not measure repeated
+single-row batches, constrained loads, storage latency or concurrent loads.

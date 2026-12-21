@@ -283,6 +283,17 @@ impl Instance {
         Ok(())
     }
 
+    pub(super) fn initialize_storage_catalog(&self, name: &str, conn: &Connection) -> Result<(), SqlError> {
+        // Attach before BEGIN so the catalog migration covers every storage file.
+        if matches!(self.mode, StorageMode::Directory(_)) && conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('__sys_tables','main') WHERE name='filegroup')",
+            [], |r| r.get::<_, bool>(0),
+        ).map_err(|e| SqlError::internal(e.to_string()))? {
+            self.attach_existing_filegroups(name, conn)?;
+        }
+        initialize_db_catalog(conn)
+    }
+
     fn ensure_db_initialized(&self, canonical: &str, conn: &Connection) -> Result<(), SqlError> {
         let key = canonical.to_ascii_lowercase();
         let target_ver = self.db_catalog_version.load(Ordering::Acquire);
@@ -300,7 +311,7 @@ impl Instance {
                 conn.execute_batch("PRAGMA journal_mode = WAL;")
                     .map_err(|e| SqlError::internal(e.to_string()))?;
             }
-            initialize_db_catalog(conn)?;
+            self.initialize_storage_catalog(canonical, conn)?;
             if let Ok(mut stmt) = conn.prepare(
                 "SELECT s.name, q.name, q.current_value, q.increment_by, q.min_value, q.max_value, q.is_cycling, q.has_started FROM __sys_sequences q JOIN __sys_schemas s ON s.schema_id = q.schema_id",
             ) && let Ok(rows) = stmt.query_map([], |r| {
@@ -703,6 +714,11 @@ impl Instance {
             return Ok(());
         }
         for fg in Self::catalog_filegroups(conn)? {
+            if let Some((_, path)) = self.shard_db_spec(db_name, &fg)
+                && !path.is_file()
+            {
+                return Err(SqlError::internal(format!("Missing storage for filegroup '{fg}'.")));
+            }
             self.ensure_filegroup_attached(db_name, conn, &fg)?;
         }
         Ok(())

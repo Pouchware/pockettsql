@@ -7,6 +7,20 @@ fn storage_error(e: rusqlite::Error) -> SqlError {
     SqlError::from_storage_function(&message).unwrap_or_else(|| SqlError::internal(message))
 }
 
+// sqlite_master omits the schema on stored index and trigger definitions.
+// SQLite resolves their target table from the schema of the object name.
+pub(super) fn qualify_object(schema: &str, sql: &str) -> Result<String, SqlError> {
+    if schema == "main" {
+        return Ok(sql.to_owned());
+    }
+    for prefix in ["CREATE UNIQUE INDEX ", "CREATE INDEX ", "CREATE TRIGGER "] {
+        if let Some(rest) = sql.strip_prefix(prefix) {
+            return Ok(format!("{prefix}{}.{rest}", sqlite_ident(schema)));
+        }
+    }
+    Err(SqlError::internal("Cannot qualify stored schema object."))
+}
+
 pub trait TableCopy {
     fn copy_rows(
         &self,
@@ -112,7 +126,7 @@ fn rebuild_inner(
                   WHERE t.type = 'table' AND fk.\"table\" = ?2 COLLATE NOCASE)"),
         params![db_prefix, bare_phys], |r| r.get(0)
     ).map_err(storage_error)?;
-    if referenced || db_prefix != "main" {
+    if referenced || (!upgrade && db_prefix != "main") {
         return Err(SqlError::internal(
             "Cannot safely rebuild a referenced or attached table.",
         ));
@@ -151,18 +165,29 @@ fn rebuild_inner(
         .map(|c| sqlite_ident(c))
         .collect::<Vec<_>>()
         .join(", ");
-    let high_water: Option<i64> = conn
+    let db = sqlite_ident(db_prefix);
+    let high_water: Option<i64> = if conn
         .query_row(
-            "SELECT MAX(seq) FROM main.sqlite_sequence WHERE name=?1",
+            &format!("SELECT EXISTS(SELECT 1 FROM {db_master} WHERE name='sqlite_sequence')"),
+            [],
+            |r| r.get::<_, bool>(0),
+        )
+        .map_err(storage_error)?
+    {
+        conn.query_row(
+            &format!("SELECT MAX(seq) FROM {db}.sqlite_sequence WHERE name=?1"),
             [bare_phys],
             |r| r.get(0),
         )
-        .map_err(storage_error)?;
+        .map_err(storage_error)?
+    } else {
+        None
+    };
     let nonce: String = conn
         .query_row("SELECT hex(randomblob(16))", [], |r| r.get(0))
         .map_err(storage_error)?;
-    let staging = format!("main.{}", sqlite_ident(&format!("__pql_rebuild_{nonce}")));
-    let original = format!("main.{}", sqlite_ident(bare_phys));
+    let staging = format!("{db}.{}", sqlite_ident(&format!("__pql_rebuild_{nonce}")));
+    let original = format!("{db}.{}", sqlite_ident(bare_phys));
     let legacy: bool = conn
         .query_row("PRAGMA legacy_alter_table", [], |r| r.get(0))
         .map_err(storage_error)?;
@@ -187,19 +212,20 @@ fn rebuild_inner(
         if let Some(seq) = high_water {
             let changed = conn
                 .execute(
-                    "UPDATE main.sqlite_sequence SET seq=max(seq,?1) WHERE name=?2",
+                    &format!("UPDATE {db}.sqlite_sequence SET seq=max(seq,?1) WHERE name=?2"),
                     params![seq, bare_phys],
                 )
                 .map_err(storage_error)?;
             if changed == 0 {
                 conn.execute(
-                    "INSERT INTO main.sqlite_sequence(name,seq) VALUES(?1,?2)",
+                    &format!("INSERT INTO {db}.sqlite_sequence(name,seq) VALUES(?1,?2)"),
                     params![bare_phys, seq],
                 )
                 .map_err(storage_error)?;
             }
         }
         for sql in definitions {
+            let sql = qualify_object(db_prefix, &sql)?;
             conn.execute(&sql, []).map_err(storage_error)?;
         }
         Ok(())

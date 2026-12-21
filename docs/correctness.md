@@ -1131,3 +1131,19 @@ records affected counts, typed rows and the first error triple. Local
 checks require no rows on error. Live comparison remains pending.
 Open checks include collation-sensitive names, OUTPUT and default
 arguments, table types, and error order when multiple inputs are invalid.
+
+### Prepared statement lifetime
+
+Execution and release reject integers outside the handle width before
+lookup. Missing statement handles report 8179. Reserve checked identifiers,
+publish prepexec only after successful execution, and keep cursor
+prepexec in the cursor registry. Local tests reproduced an oversized
+identifier executing a different statement, a failed prepexec retaining
+a callable handle, and a cursor handle reachable as a regular statement.
+
+Inline TDS parsing previously resolved a handle before reset. Route reset
+RPCs through reset-aware dispatch before lookup. A wire test covers both
+reset flags in single and fragmented requests, checks error 8179 and uses
+a primary key to prove the old INSERT did not run. This establishes local
+consistency only. Verify pooled clients, reset with retained transactions,
+handle lifetime across USE and exact reference errors on SQL Server.

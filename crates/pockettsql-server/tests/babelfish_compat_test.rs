@@ -1377,6 +1377,43 @@ async fn babelfish_live_tds_wire_rpcs_and_reset_connection() {
 
     let mut stream = tds_connect(addr, "BfWirePass!2026", "master").await;
 
+    // A prepared lookup belongs to the session after RESETCONNECTION.
+    // Resolving the handle first would execute a previous borrower's SQL.
+    let setup = exec_tds(&mut stream, "CREATE TABLE ResetProbe(id INT PRIMARY KEY)").await;
+    assert!(extract_errors(&setup).is_empty());
+    for (status, fragmented) in [(8u8, false), (16, false), (8, true), (16, true)] {
+        let mut params = Vec::new();
+        push_rpc_int(&mut params, "@handle", None, true);
+        push_rpc_nvarchar(&mut params, "@params", Some(""), false);
+        push_rpc_nvarchar(&mut params, "@stmt", Some("INSERT ResetProbe VALUES(1)"), false);
+        let prepare = build_rpc_pkt_procid(11, &params);
+        write_tds_message(&mut stream, PacketType::Rpc, 0, 4096, &prepare).await.unwrap();
+        let (_, _, response) = read_tds_message(&mut stream).await.unwrap().unwrap();
+        let handle = extract_first_return_i32(&response, "@handle").unwrap();
+        params.clear();
+        push_rpc_int(&mut params, "@handle", Some(handle), false);
+        let execute = build_rpc_pkt_procid(12, &params);
+        let mut packet = Vec::new();
+        let mut chunks = execute.chunks(if fragmented { 11 } else { execute.len() }).peekable();
+        let mut id = 1u8;
+        while let Some(chunk) = chunks.next() {
+            let flags = if id == 1 { status } else { 0 };
+            packet.extend_from_slice(&[PacketType::Rpc as u8, flags | u8::from(chunks.peek().is_none())]);
+            packet.extend_from_slice(&u16::try_from(8 + chunk.len()).unwrap().to_be_bytes());
+            packet.extend_from_slice(&[0, 0, id, 0]);
+            packet.extend_from_slice(chunk);
+            id += 1;
+        }
+        tokio::io::AsyncWriteExt::write_all(&mut stream, &packet).await.unwrap();
+        let (_, _, response) = read_tds_message(&mut stream).await.unwrap().unwrap();
+        let errors = extract_errors(&response);
+        assert!(errors.iter().any(|(code, _)| *code == 8179), "reset {status}: {errors:?}");
+    }
+
+    // Any escaped insert would make this fail the primary-key constraint.
+    let probe = exec_tds(&mut stream, "INSERT ResetProbe VALUES(1)").await;
+    assert!(extract_errors(&probe).is_empty());
+
     // 103. Dirty session state over live TDS
     let setup_resp = exec_tds(
         &mut stream,

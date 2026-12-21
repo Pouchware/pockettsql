@@ -111,7 +111,15 @@ pub fn bind_insert_with_identity(
         let projected = project_identity(source, &mut names, explicit_ident);
         sql.push_str(&format!(" ({}) {projected}", names.join(", ")));
         if stmt.output.as_ref().is_some_and(|o| o.into_table.is_some()) {
-            flow_input = Some((projected, names));
+            // SELECT sources and subqueries within VALUES can read either
+            // destination. Freeze the relation before the first mutation.
+            let input = if ctx.reads_relation {
+                let name = private_cte_name("__pql_input", &projected);
+                format!("WITH {name} AS MATERIALIZED ({projected}) SELECT * FROM {name}")
+            } else {
+                projected
+            };
+            flow_input = Some((input, names));
         }
     } else if stmt.top.is_some() {
         let alias = meta.storage_rowid()?;
@@ -134,7 +142,6 @@ pub fn bind_insert_with_identity(
                     .collect::<Vec<_>>().join(", ");
                 dest.insert_flow = Some(Box::new(InsertFlow {
                     input, width: fields.len(),
-                    materialize: matches!(stmt.source, InsertSource::Select(_)),
                     write: format!("INSERT INTO {phys} ({}) VALUES ({slots}) RETURNING {ret_sql}",fields.join(", ")),
                 }));
             }

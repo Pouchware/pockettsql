@@ -37,8 +37,9 @@ impl Session {
             let mut rows = input
                 .query(rusqlite::params_from_iter(arguments))
                 .map_err(storage)?;
-            let mut insert = |values: &[Value]| -> Result<(), SqlError> {
-                for (i, v) in values.iter().enumerate() {
+            while let Some(input_row) = rows.next().map_err(storage)? {
+                for i in 0..flow.width {
+                    let v = input_row.get_ref(i).map_err(storage)?;
                     write
                         .raw_bind_parameter(params.len() + i + 1, v)
                         .map_err(storage)?;
@@ -80,24 +81,6 @@ impl Session {
                 count = count
                     .checked_add(1)
                     .ok_or_else(|| SqlError::arithmetic_overflow("Write row count exceeds INT."))?;
-                Ok(())
-            };
-            // A SELECT may read either destination. Freeze that input before
-            // writing so the scan cannot see rows produced by its own INSERT.
-            let mut buffered = Vec::new();
-            while let Some(row) = rows.next().map_err(storage)? {
-                let values = (0..flow.width)
-                    .map(|i| row.get::<_, Value>(i))
-                    .collect::<rusqlite::Result<Vec<_>>>()
-                    .map_err(storage)?;
-                if flow.materialize {
-                    buffered.push(values);
-                } else {
-                    insert(&values)?;
-                }
-            }
-            for values in buffered {
-                insert(&values)?;
             }
         }
         self.rowcount = count;

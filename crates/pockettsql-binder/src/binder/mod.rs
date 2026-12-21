@@ -241,6 +241,7 @@ pub struct BindContext<'a> {
     pub vars: &'a dyn SessionVarsView,
     module_params: Option<&'a [pockettsql_parser::ProcParam]>,
     storage_statement: bool,
+    reads_relation: bool,
     pending_xact_state: Vec<usize>,
     pub default_schema: &'a str,
     pub output_object: Option<i64>,
@@ -276,6 +277,7 @@ impl<'a> BindContext<'a> {
             vars,
             module_params: None,
             storage_statement: false,
+            reads_relation: false,
             pending_xact_state: Vec::new(),
             default_schema: "dbo",
             output_object: None,
@@ -607,7 +609,6 @@ pub struct InsertFlow {
     /// One physical assignment followed by its OUTPUT projection.
     pub write: String,
     pub width: usize,
-    pub materialize: bool,
 }
 
 #[derive(Debug, Clone)]

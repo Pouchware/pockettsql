@@ -256,6 +256,7 @@ pub fn lower_select_with_ctx(
     stmt: &SelectStmt,
     ctx: &mut BindContext<'_>,
 ) -> Result<BoundQuery, SqlError> {
+    ctx.reads_relation = true;
     // A nested relation is not a statement result. Limiting it changes
     // aggregates, joins and the denominator of an outer TOP PERCENT.
     lower_select(stmt, ctx, 0)

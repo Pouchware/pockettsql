@@ -30,7 +30,9 @@ fn key(encoded: &str) -> Option<Key> {
     Some(match value {
         SqlValue::Guid(g) => Key::Guid(guid_order_key(g)),
         SqlValue::Binary(mut bytes) => {
-            while bytes.last() == Some(&0) { bytes.pop(); }
+            while bytes.last() == Some(&0) {
+                bytes.pop();
+            }
             Key::Binary(bytes)
         }
         SqlValue::String(s) if ty.is_string() => Key::Character(s),
@@ -40,21 +42,24 @@ fn key(encoded: &str) -> Option<Key> {
         SqlValue::Date(d) => Key::Timestamp(d.and_hms_opt(0, 0, 0)?),
         SqlValue::DateTime2(dt) if matches!(ty, SqlType::Time(_)) => Key::Time(dt.time()),
         SqlValue::DateTime2(dt) => Key::Timestamp(dt),
-        SqlValue::DateTimeOffset { dt, offset_minutes } =>
-            Key::Timestamp(dt.checked_sub_signed(Duration::minutes(i64::from(offset_minutes)))?),
+        SqlValue::DateTimeOffset { dt, offset_minutes } => {
+            Key::Timestamp(dt.checked_sub_signed(Duration::minutes(i64::from(offset_minutes)))?)
+        }
         n if ty.is_integer() => Key::Exact(SqlDecimal::from_i64(n.as_i64().ok()??)),
         _ => return None,
     })
 }
 
 pub fn compare(a: &str, b: &str) -> Ordering {
+    if let (Some(x), Some(y)) = (SqlValue::variant_integer(a), SqlValue::variant_integer(b)) {
+        return x.cmp(&y);
+    }
     // SQLite collation callbacks cannot return errors. Keep invalid legacy
     // payloads in a separate class so the ordering remains transitive.
     let left = key(a).unwrap_or_else(|| Key::Invalid(a.to_owned()));
     let right = key(b).unwrap_or_else(|| Key::Invalid(b.to_owned()));
     match (&left, &right) {
-        (Key::Character(a), Key::Character(b)) =>
-            crate::collation::compare_unicode_word(a, b),
+        (Key::Character(a), Key::Character(b)) => crate::collation::compare_unicode_word(a, b),
         _ => left.cmp(&right),
     }
 }
@@ -72,12 +77,18 @@ pub fn validate_source(ty: &SqlType, explicit: bool) -> Result<(), crate::SqlErr
         _ => return Ok(()),
     };
     Err(if explicit {
-        crate::SqlError::new(529, 16, 1, format!(
-            "Explicit conversion from data type {source} to sql_variant is not allowed."
-        ))
+        crate::SqlError::new(
+            529,
+            16,
+            1,
+            format!("Explicit conversion from data type {source} to sql_variant is not allowed."),
+        )
     } else {
-        crate::SqlError::new(206, 16, 2, format!(
-            "Operand type clash: {source} is incompatible with sql_variant"
-        ))
+        crate::SqlError::new(
+            206,
+            16,
+            2,
+            format!("Operand type clash: {source} is incompatible with sql_variant"),
+        )
     })
 }

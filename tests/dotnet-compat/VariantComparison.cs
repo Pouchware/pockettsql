@@ -42,7 +42,9 @@ public sealed partial class TypedOracleTests
                     "SELECT id,DENSE_RANK() OVER(ORDER BY v) AS r FROM #V ORDER BY v,id",
                     "SELECT MIN(id) AS first_id,COUNT(*) AS n FROM #V GROUP BY v ORDER BY MIN(id)",
                     "SELECT id FROM #V WHERE v=2 ORDER BY id",
-                    "SELECT id FROM #V WHERE v IS NOT DISTINCT FROM 2 ORDER BY id",
+                    Environment.GetEnvironmentVariable("MSSQL_ORACLE_VERSION") is "2022" or "2025"
+                        ? "SELECT id FROM #V WHERE v IS NOT DISTINCT FROM 2 ORDER BY id"
+                        : "SELECT id FROM #V WHERE v <> 2 ORDER BY id",
                     "SELECT id FROM #V WHERE CASE v WHEN 2 THEN 1 ELSE 0 END=1 ORDER BY id",
                     "SELECT id FROM #V WHERE v=CAST(2 AS float) ORDER BY id",
                     "SELECT id FROM #V WHERE v='A' ORDER BY id",

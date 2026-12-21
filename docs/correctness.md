@@ -71,6 +71,16 @@ checks 64 invalid conversions against the full diagnostic sequence and
 the row count, plus full-width legal values. Validate declared types even
 for NULL, TRY_CONVERT and assignments with no matching rows.
 
+The variant integer comparison shortcut requires two canonical integer
+envelopes with values within the declared widths. General decoding is
+the fallback. The release variant_keys timing test measured 9–13 ms for
+999,900 comparisons versus 186 ms before the shortcut on this host.
+A separate loopback SqlClient run on debug binaries used 512 distinct
+INT variants, five warmups and 30 timed COUNT(DISTINCT v) queries per
+run. Median times in ABBA order were 8.72, 1.06, 1.05 and 7.44 ms.
+This compares two versions of the family-aware comparator. It does not
+measure native planner fallback costs, mixed keys or release throughput.
+
 The text-to-bit path tests digits for nonzero without an integer width
 limit. CAST and typed conversion share this rule. Decimal inputs retain
 their source type so fractional numbers and fractional text differ.

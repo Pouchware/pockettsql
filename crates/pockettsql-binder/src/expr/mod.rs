@@ -1080,6 +1080,7 @@ fn lower_value(
             else_clause,
         } => {
             let mut parts = vec!["CASE".to_string()];
+            let mut nullable = else_clause.is_none();
             let mut branch_types = Vec::with_capacity(when_clauses.len() + 1);
             let mut keys = Vec::with_capacity(when_clauses.len() + 1);
             if let Some(op) = operand {
@@ -1098,16 +1099,18 @@ fn lower_value(
                     lower_expr(w, ctx, scope)?.sql
                 };
                 let bt = lower_expr(t, ctx, scope)?;
+                nullable |= bt.nullable;
                 branch_types.push(bt.sql_type);
                 parts.push(format!("WHEN {when} THEN {}", bt.sql));
             }
             if let Some(el) = else_clause {
                 let bel = lower_expr(el, ctx, scope)?;
+                nullable |= bel.nullable;
                 branch_types.push(bel.sql_type);
                 parts.push(format!("ELSE {}", bel.sql));
             }
             parts.push("END".into());
-            Ok(conditional_result(ctx, parts.join(" "), &branch_types, true))
+            Ok(conditional_result(ctx, parts.join(" "), &branch_types, nullable))
         }
         // Explicit conversion is nullable in SQL Server result metadata.
         // Eliding an identity or widening conversion must retain this flag.

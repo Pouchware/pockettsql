@@ -2365,3 +2365,12 @@ includes metadata discrepancies in XACT_STATE and decimal projections,
 plus a result stream alignment difference at an overflow. A failed group
 can contain multiple defects. These counts apply only to the typed suite,
 not all T-SQL or all client drivers.
+
+### CI fidelity and projection contracts
+
+SQL Server 2022 and 2025 describe CASE and IIF using result branch
+nullability, with an implicit NULL for a missing ELSE. XACT_STATE is
+nullable in result metadata. ABS preserves decimal precision and scale.
+MixedTemporalKeys now passes. OrderedWorkloads still differs starting at
+the missing result metadata before a caught overflow. Treat state and row
+differences as CI risks even when client code reports success.

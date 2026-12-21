@@ -1366,6 +1366,7 @@ impl Session {
         sqlite_params: &[rusqlite::types::Value],
     ) -> Option<Result<(usize, Option<i64>), SqlError>> {
         if self.trancount != 0
+            || !self.conn.is_autocommit()
             || self.trigger_depth > 0
             || self.identity_insert_table.is_some()
             || !bound.output_columns.is_empty()

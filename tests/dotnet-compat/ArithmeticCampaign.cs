@@ -257,4 +257,46 @@ public sealed partial class TypedOracleTests
         }
         Assert.True(failures.Count == 0, $"{failures.Count} mismatches\n" + string.Join("\n", failures.Take(6)));
     }
+
+    [Fact]
+    public async Task PrepareDiagnostics()
+    {
+        await using var local = new SqlConnection(fx.ConnectionString(encrypt:false, pooling:false));
+        await local.OpenAsync();
+        await using var reference = ReferenceConnection() is string cs ? new SqlConnection(cs) : null;
+        await OpenArithmeticReference(reference);
+        var failures = new List<string>();
+        foreach (var (sql, code) in new[] {
+            ("SELECT @x + missing_column", 207),
+            ("SELECT @x + (SELECT k) FROM (SELECT 1 AS k) d CROSS JOIN (SELECT 2 AS k) e", 209),
+            ("SELECT @x FROM MissingArithmeticSource", 208),
+            ("SELECT @x + missing_alias.k", 4104),
+            ("SELECT @x + d.k FROM (SELECT 1 AS v) d", 207),
+            ("SELECT @x + (SELECT d.k FROM (SELECT 1 AS v) d) FROM (SELECT 2 AS k) d", 207),
+            ("SELECT @x + (SELECT (SELECT d.k) FROM (SELECT 1 AS v) d) FROM (SELECT 2 AS k) d", 207),
+            ("SELECT @x % CAST(3 AS FLOAT)", 402),
+        })
+        {
+            async Task<string> Observe(SqlConnection conn)
+            {
+                await using var cmd = new SqlCommand(sql, conn);
+                cmd.Parameters.Add("@x", System.Data.SqlDbType.Int).Value = 1;
+                cmd.Prepare();
+                var events = new List<string>();
+                for (int i = 0; i < 2; i++)
+                {
+                    try { events.Add(await CommandSnapshot(cmd)); }
+                    catch (SqlException e)
+                    {
+                        events.Add(string.Join(",", e.Errors.Cast<SqlError>().Select(x => x.Number)));
+                    }
+                }
+                return string.Join("/", events);
+            }
+            var actual = await Observe(local);
+            var expected = reference == null ? $"{code},8180/8179" : await Observe(reference);
+            if (actual != expected) failures.Add($"{sql} expected {expected} actual {actual}");
+        }
+        Assert.True(failures.Count == 0, string.Join("\n", failures));
+    }
 }

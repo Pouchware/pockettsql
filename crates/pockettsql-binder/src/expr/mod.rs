@@ -341,7 +341,7 @@ fn lower_value(
             } else {
                 None
             };
-            match resolve_scope_col(qual, col_name, scope, ctx.outer_scope.len()) {
+            match resolve_scope_col(qual, col_name, scope, ctx) {
                 Ok(col) => {
                     ctx.check_output_column(col.qualifier.as_deref())?;
                     *identity = col.is_identity;

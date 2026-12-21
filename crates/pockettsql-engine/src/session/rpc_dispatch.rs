@@ -26,7 +26,7 @@ impl Session {
             || call.proc_name.eq_ignore_ascii_case("sp_prepexec")
             || call.proc_name.eq_ignore_ascii_case("dbo.sp_prepexec");
         match self.execute_rpc(call) {
-            Err(e) if preparing && matches!(e.number, 102 | 156 | 207 | 208 | 402 | 4104) => {
+            Err(e) if preparing && matches!(e.number, 102 | 156 | 207 | 208 | 209 | 402 | 4104) => {
                 Ok(vec![
                     ExecOutput::Error(e),
                     ExecOutput::Error(SqlError::new(8180, 16, 1, "Statement(s) could not be prepared.")),

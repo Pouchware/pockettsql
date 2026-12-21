@@ -1016,44 +1016,44 @@ pub fn collect_rls_predicates(
             continue;
         }
         ctx.active_rls_objects.push(meta.object_id);
-        let mut next_outer = ctx.outer_scope.clone();
-        next_outer.extend(scope.iter().cloned());
-        let saved_outer = std::mem::replace(&mut ctx.outer_scope, next_outer);
-        for pol in policies {
-            let parts: Vec<&str> = pol.predicate_func.split('.').collect();
-            let (f_schema, f_name) = if parts.len() >= 2 {
-                (parts[parts.len() - 2], parts[parts.len() - 1])
-            } else {
-                ("dbo", parts[0])
-            };
-            if let Some(m) = ctx.find_module_cached(f_schema, f_name, Some("IF"))?
-                && let Ok(batch) = pockettsql_parser::parse_batch(&m.definition)
-                && let Some(Stmt::CreateFunction(cf)) = batch.statements.first()
-                && let FunctionKind::InlineTable { query } = &cf.kind
-            {
-                let mut subst = HashMap::new();
-                if let Some(first_param) = cf.params.first() {
-                    let arg_expr = if let Some(q) = qual_opt {
-                        Expr::CompoundIdent(vec![q.clone(), pol.predicate_arg_col.clone()])
-                    } else {
-                        Expr::Ident(pol.predicate_arg_col.clone())
-                    };
-                    let cast_arg = Expr::Cast {
-                        expr: Box::new(arg_expr),
-                        sql_type: first_param.sql_type.clone(),
-                        is_try: false,
-                    };
-                    subst.insert(first_param.name.to_ascii_lowercase(), cast_arg);
+        let result = (|| -> Result<(), SqlError> {
+            for pol in policies {
+                let parts: Vec<&str> = pol.predicate_func.split('.').collect();
+                let (f_schema, f_name) = if parts.len() >= 2 {
+                    (parts[parts.len() - 2], parts[parts.len() - 1])
+                } else {
+                    ("dbo", parts[0])
+                };
+                if let Some(m) = ctx.find_module_cached(f_schema, f_name, Some("IF"))?
+                    && let Ok(batch) = pockettsql_parser::parse_batch(&m.definition)
+                    && let Some(Stmt::CreateFunction(cf)) = batch.statements.first()
+                    && let FunctionKind::InlineTable { query } = &cf.kind
+                {
+                    let mut subst = HashMap::new();
+                    if let Some(first_param) = cf.params.first() {
+                        let arg_expr = if let Some(q) = qual_opt {
+                            Expr::CompoundIdent(vec![q.clone(), pol.predicate_arg_col.clone()])
+                        } else {
+                            Expr::Ident(pol.predicate_arg_col.clone())
+                        };
+                        let cast_arg = Expr::Cast {
+                            expr: Box::new(arg_expr),
+                            sql_type: first_param.sql_type.clone(),
+                            is_try: false,
+                        };
+                        subst.insert(first_param.name.to_ascii_lowercase(), cast_arg);
+                    }
+                    let rewritten = subst_select(query, &subst);
+                    let sub = lower_correlated_subquery(&rewritten, ctx, scope)?;
+                    conds.push(format!("EXISTS ({})", sub.sql));
+                } else {
+                    return Err(SqlError::internal(format!("Cannot resolve active security predicate '{}'.", pol.predicate_func)));
                 }
-                let rewritten = subst_select(query, &subst);
-                let sub = lower_select_with_ctx(&rewritten, ctx)?;
-                conds.push(format!("EXISTS ({})", sub.sql));
-            } else {
-                return Err(SqlError::internal(format!("Cannot resolve active security predicate '{}'.", pol.predicate_func)));
             }
-        }
-        ctx.outer_scope = saved_outer;
+            Ok(())
+        })();
         ctx.active_rls_objects.pop();
+        result?;
     }
     Ok(conds)
 }

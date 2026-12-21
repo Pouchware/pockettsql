@@ -55,10 +55,7 @@ impl Session {
                     outputs,
                     |s| execute_alter_table_in_database(&s.conn, at, &s.current_db(), s.compat_level()),
                 )?;
-                outputs.push(ExecOutput::RowCount {
-                    count: 0,
-                    is_select: false,
-                });
+                outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
             Stmt::CreateIndex(ci) => {
@@ -88,10 +85,7 @@ impl Session {
                         |s| execute_create_index(&s.conn, ci),
                     )?;
                 }
-                outputs.push(ExecOutput::RowCount {
-                    count: 0,
-                    is_select: false,
-                });
+                outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
             Stmt::DropIndex {
@@ -137,10 +131,7 @@ impl Session {
                 } else {
                     execute_drop_index(&self.conn, name, None, *if_exists)?;
                 }
-                outputs.push(ExecOutput::RowCount {
-                    count: 0,
-                    is_select: false,
-                });
+                outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
             Stmt::AlterIndex {
@@ -160,26 +151,17 @@ impl Session {
                     outputs,
                     |s| s.exec_alter_index(index_name.as_deref(), table, *action),
                 )?;
-                outputs.push(ExecOutput::RowCount {
-                    count: 0,
-                    is_select: false,
-                });
+                outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
             Stmt::CreateFullTextCatalog { name, is_default } => {
                 create_fulltext_catalog(&self.conn, name, *is_default)?;
-                outputs.push(ExecOutput::RowCount {
-                    count: 0,
-                    is_select: false,
-                });
+                outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
             Stmt::DropFullTextCatalog { name } => {
                 drop_fulltext_catalog(&self.conn, name)?;
-                outputs.push(ExecOutput::RowCount {
-                    count: 0,
-                    is_select: false,
-                });
+                outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
             Stmt::CreateFullTextIndex {
@@ -252,10 +234,7 @@ impl Session {
                     &idx_cols,
                     &fts_name,
                 )?;
-                outputs.push(ExecOutput::RowCount {
-                    count: 0,
-                    is_select: false,
-                });
+                outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
             Stmt::DropFullTextIndex { table } => {
@@ -273,10 +252,7 @@ impl Session {
                     ));
                     drop_fulltext_index_meta(&self.conn, tm.object_id)?;
                 }
-                outputs.push(ExecOutput::RowCount {
-                    count: 0,
-                    is_select: false,
-                });
+                outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
             Stmt::CreateSpatialIndex {
@@ -285,10 +261,7 @@ impl Session {
                 column,
             } => {
                 self.exec_create_spatial_index(name, table, column)?;
-                outputs.push(ExecOutput::RowCount {
-                    count: 0,
-                    is_select: false,
-                });
+                outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
             Stmt::CreateMessageType { name, validation } => {
@@ -346,7 +319,7 @@ impl Session {
                     self.is_current_principal_sysadmin(),
                 )?;
                 crate::security::exec_create_user(&self.conn, name, login.as_deref())?;
-                outputs.push(ExecOutput::RowCount { count: 0, is_select: false });
+                outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
             Stmt::DropUser { name, if_exists } => {
@@ -356,7 +329,7 @@ impl Session {
                     self.is_current_principal_sysadmin(),
                 )?;
                 crate::security::exec_drop_user(&self.conn, name, *if_exists)?;
-                outputs.push(ExecOutput::RowCount { count: 0, is_select: false });
+                outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
             Stmt::AlterUser {
@@ -375,7 +348,7 @@ impl Session {
                     new_name.as_deref(),
                     default_schema.as_ref().map(|o| o.as_deref()),
                 )?;
-                outputs.push(ExecOutput::RowCount { count: 0, is_select: false });
+                outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
             Stmt::CreateRole { name } => {
@@ -385,7 +358,7 @@ impl Session {
                     self.is_current_principal_sysadmin(),
                 )?;
                 crate::security::exec_create_role(&self.conn, name)?;
-                outputs.push(ExecOutput::RowCount { count: 0, is_select: false });
+                outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
             Stmt::DropRole { name, if_exists } => {
@@ -395,7 +368,7 @@ impl Session {
                     self.is_current_principal_sysadmin(),
                 )?;
                 crate::security::exec_drop_role(&self.conn, name, *if_exists)?;
-                outputs.push(ExecOutput::RowCount { count: 0, is_select: false });
+                outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
             Stmt::AlterRole { role, add, member } => {
@@ -405,7 +378,7 @@ impl Session {
                     self.is_current_principal_sysadmin(),
                 )?;
                 crate::security::exec_alter_role(&self.conn, role, *add, member)?;
-                outputs.push(ExecOutput::RowCount { count: 0, is_select: false });
+                outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
             Stmt::CreateApplicationRole { .. }
@@ -426,7 +399,7 @@ impl Session {
                 self.instance
                     .create_server_role(name, authorization.as_deref())?;
                 self.sync_server_principals_runtime();
-                outputs.push(ExecOutput::RowCount { count: 0, is_select: false });
+                outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
             Stmt::DropServerRole { name, if_exists } => {
@@ -440,7 +413,7 @@ impl Session {
                 }
                 self.instance.drop_server_role(name, *if_exists)?;
                 self.sync_server_principals_runtime();
-                outputs.push(ExecOutput::RowCount { count: 0, is_select: false });
+                outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
             Stmt::AlterServerRole { role, add, member } => {
@@ -455,7 +428,7 @@ impl Session {
                 self.instance
                     .alter_server_role_member(role, *add, member)?;
                 self.sync_server_principals_runtime();
-                outputs.push(ExecOutput::RowCount { count: 0, is_select: false });
+                outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
             Stmt::PermissionStmt {
@@ -481,15 +454,12 @@ impl Session {
                 {
                     return Err(err);
                 }
-                outputs.push(ExecOutput::RowCount { count: 0, is_select: false });
+                outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
             Stmt::ExecuteAsUser(user) => {
                 if user.is_empty() {
-                    outputs.push(ExecOutput::RowCount {
-                        count: 0,
-                        is_select: false,
-                    });
+                    outputs.push(ExecOutput::Done);
                     return Ok(FlowSignal::None);
                 }
                 if !crate::security::user_exists(&self.conn, user)? {
@@ -520,19 +490,19 @@ impl Session {
                 }
                 self.user_stack.push(user.clone());
                 self.sync_runtime_user();
-                outputs.push(ExecOutput::RowCount { count: 0, is_select: false });
+                outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
             Stmt::Revert => {
                 self.user_stack.pop();
                 self.sync_runtime_user();
-                outputs.push(ExecOutput::RowCount { count: 0, is_select: false });
+                outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
             Stmt::Checkpoint => {
                 let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
                 if !self.nocount {
-                    outputs.push(ExecOutput::RowCount { count: 0, is_select: false });
+                    outputs.push(ExecOutput::Done);
                 }
                 Ok(FlowSignal::None)
             }
@@ -551,12 +521,12 @@ impl Session {
                     target,
                     *enabled,
                 )?;
-                outputs.push(ExecOutput::RowCount { count: 0, is_select: false });
+                outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
             Stmt::DropSecurityPolicy { name, if_exists } => {
                 crate::security::exec_drop_security_policy(&self.conn, name, *if_exists)?;
-                outputs.push(ExecOutput::RowCount { count: 0, is_select: false });
+                outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
             Stmt::XmlModifyVar { var, dml } => {
@@ -640,10 +610,7 @@ impl Session {
                 let ddl = table_type_to_synth_ddl(&self.conn, columns, constraints)?;
                 let json = serde_json::json!({ "ddl": ddl }).to_string();
                 create_table_type(&self.conn, schema, name.table_name(), &json)?;
-                outputs.push(ExecOutput::RowCount {
-                    count: 0,
-                    is_select: false,
-                });
+                outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
             Stmt::CreateTypeAlias {
@@ -653,10 +620,7 @@ impl Session {
             } => {
                 let schema = name.schema_name().unwrap_or("dbo");
                 create_alias_type(&self.conn, schema, name.table_name(), base_type, *nullable)?;
-                outputs.push(ExecOutput::RowCount {
-                    count: 0,
-                    is_select: false,
-                });
+                outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
             Stmt::DropType { name, if_exists } => {
@@ -665,28 +629,19 @@ impl Session {
                 if !drop_alias_type(&self.conn, schema, tname)? {
                     drop_table_type(&self.conn, schema, tname, *if_exists)?;
                 }
-                outputs.push(ExecOutput::RowCount {
-                    count: 0,
-                    is_select: false,
-                });
+                outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
             Stmt::CreateSynonym { name, target } => {
                 let schema = name.schema_name().unwrap_or("dbo");
                 create_synonym(&self.conn, schema, name.table_name(), &target.quoted())?;
-                outputs.push(ExecOutput::RowCount {
-                    count: 0,
-                    is_select: false,
-                });
+                outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
             Stmt::DropSynonym { name, if_exists } => {
                 let schema = name.schema_name().unwrap_or("dbo");
                 drop_synonym(&self.conn, schema, name.table_name(), *if_exists)?;
-                outputs.push(ExecOutput::RowCount {
-                    count: 0,
-                    is_select: false,
-                });
+                outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
             Stmt::CreatePartitionFunction { .. } | Stmt::DropPartitionFunction { .. } | Stmt::CreatePartitionScheme { .. } | Stmt::DropPartitionScheme { .. } | Stmt::AlterPartitionFunction { .. } | Stmt::AlterPartitionScheme { .. } => self.exec_partition_stmt(stmt),
@@ -738,10 +693,7 @@ impl Session {
                     Ok(())
                 })?;
                 self.rowcount = 0;
-                outputs.push(ExecOutput::RowCount {
-                    count: 0,
-                    is_select: false,
-                });
+                outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
             Stmt::DbccCheckIdent { .. } => self.exec_dbcc_checkident_stmt(stmt, outputs),

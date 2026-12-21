@@ -945,10 +945,7 @@ impl Session {
                     password,
                     default_schema.as_deref(),
                 )?;
-                outputs.push(ExecOutput::RowCount {
-                    count: 0,
-                    is_select: false,
-                });
+                outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
             Stmt::AlterApplicationRole {
@@ -969,10 +966,7 @@ impl Session {
                     password.as_deref(),
                     default_schema.as_deref(),
                 )?;
-                outputs.push(ExecOutput::RowCount {
-                    count: 0,
-                    is_select: false,
-                });
+                outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
             Stmt::DropApplicationRole { name, if_exists } => {
@@ -982,10 +976,7 @@ impl Session {
                     self.is_current_principal_sysadmin(),
                 )?;
                 crate::security::exec_drop_application_role(&self.conn, name, *if_exists)?;
-                outputs.push(ExecOutput::RowCount {
-                    count: 0,
-                    is_select: false,
-                });
+                outputs.push(ExecOutput::Done);
                 Ok(FlowSignal::None)
             }
             _ => Ok(FlowSignal::None),

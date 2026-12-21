@@ -1,3 +1,4 @@
+using System.Data.Common;
 using Microsoft.Data.SqlClient;
 using Xunit;
 
@@ -5,6 +6,47 @@ namespace DotnetCompat;
 
 public sealed partial class TypedOracleTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task StatementCompletionCounts(bool rpc)
+    {
+        var cs = ReferenceConnection();
+        if (cs == null) return;
+        var table = $"dbo.Counts{Guid.NewGuid():N}";
+        async Task<List<int>> Run(string connectionString, bool reference)
+        {
+            var counts = new List<int>();
+            await using var client = new SqlConnection(connectionString);
+            await client.OpenAsync();
+            if (reference) await VerifyReference(client);
+            try
+            {
+                foreach (var sql in new[]
+                {
+                    $"CREATE TABLE {table}(id int PRIMARY KEY)",
+                    $"CREATE INDEX idx ON {table}(id)",
+                    $"ALTER TABLE {table} ADD v int DEFAULT 1",
+                    $"UPDATE {table} SET v=1 WHERE id=1",
+                    $"DELETE FROM {table} WHERE id=1",
+                    $"INSERT {table}(id) VALUES(1),(2)",
+                    $"UPDATE {table} SET v=3; ALTER TABLE {table} ADD w int NULL",
+                    $"TRUNCATE TABLE {table}",
+                    $"DROP TABLE {table}"
+                })
+                {
+                    await using var cmd = new SqlCommand(sql, client);
+                    if (rpc) cmd.Parameters.Add("@unused", System.Data.SqlDbType.Int).Value = 1;
+                    counts.Add(await cmd.ExecuteNonQueryAsync());
+                }
+            }
+            finally { await Execute(client, $"DROP TABLE IF EXISTS {table}"); }
+            log.WriteLine($"{reference} {string.Join(", ", counts)}");
+            return counts;
+        }
+        Assert.Equal(await Run(cs, true), await Run(fx.ConnectionString(encrypt:false,pooling:false), false));
+    }
+
     [Theory]
     [InlineData(false, false)]
     [InlineData(false, true)]
@@ -41,9 +83,19 @@ public sealed partial class TypedOracleTests
                     try
                     {
                         await using var reader = await command.ExecuteReaderAsync();
-                        events.Add(reader.FieldCount);
-                        while (await reader.ReadAsync())
-                            for (var i=0; i<reader.FieldCount; i++) events.Add(reader.GetValue(i));
+                        do
+                        {
+                            events.Add(reader.FieldCount);
+                            foreach (var col in reader.GetColumnSchema())
+                                events.Add((col.ColumnName, col.DataTypeName, col.ColumnSize,
+                                    col.NumericPrecision, col.NumericScale, col.AllowDBNull));
+                            while (await reader.ReadAsync())
+                            {
+                                events.Add("row");
+                                for (var i=0; i<reader.FieldCount; i++) events.Add(reader.GetValue(i));
+                            }
+                        } while (await reader.NextResultAsync());
+                        events.Add(("affected", reader.RecordsAffected));
                     }
                     catch (SqlException ex)
                     {

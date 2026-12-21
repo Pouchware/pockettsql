@@ -3498,3 +3498,16 @@ passed six on-disk comparisons per version (2022 and 2025), including
 explicit and implicit self-reference targets, commit, rollback, transaction
 state and subsequent rejected parent deletion. These cases cover row
 values and field counts, without proving full metadata or lock parity.
+
+### Statement completion without a row count
+
+Comparing complete reader metadata and RecordsAffected exposed a false zero
+on ALTER despite matching rows and transaction state. ExecOutput::Done
+represents completion without a count. Both TDS encoders now share the
+DONE_COUNT decision. Embedded clients matching ExecOutput exhaustively
+must handle this new variant. The SQL batch and parameterized SqlClient
+probes return -1 for DDL and 0 for empty DML on both reference versions.
+BackfillTransactions now includes full result traversal and column names,
+types, sizes, precision, scale and nullability. Raw command tags, NOCOUNT
+in nested calls, scalar return values and mixed client behavior need more
+coverage. The encoder test compares the two local paths, not oracle bytes.

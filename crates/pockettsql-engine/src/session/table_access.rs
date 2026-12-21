@@ -104,7 +104,7 @@ impl<'a> Access<'a> {
     fn optional(&mut self, e: Option<&'a Expr>) -> bool {
         e.is_some_and(|e| self.expr(e))
     }
-    fn expr(&mut self, e: &'a Expr) -> bool {
+    pub fn expr(&mut self, e: &'a Expr) -> bool {
         use Expr::*;
         match e {
             Subquery(s) | Exists { subquery: s, .. } => self.select(s),
@@ -118,6 +118,10 @@ impl<'a> Access<'a> {
                 self.expr(expr)
             }
             Convert { expr, style, .. } => self.expr(expr) || self.optional(style.as_deref()),
+            BinaryOp {
+                op: pockettsql_parser::BinaryOp::And | pockettsql_parser::BinaryOp::Or,
+                ..
+            } if known_predicate(e).is_some() => false,
             BinaryOp { left, right, .. }
             | IsDistinctFrom { left, right, .. }
             | AtTimeZone {
@@ -144,11 +148,60 @@ impl<'a> Access<'a> {
                 when_clauses,
                 else_clause,
             } => {
-                self.optional(operand.as_deref())
-                    || when_clauses
-                        .iter()
-                        .any(|(w, t)| self.expr(w) || self.expr(t))
-                    || self.optional(else_clause.as_deref())
+                if self.optional(operand.as_deref()) {
+                    return true;
+                }
+                for (condition, result) in when_clauses {
+                    if self.expr(condition) {
+                        return true;
+                    }
+                    let taken = match operand {
+                        Some(input) => {
+                            compare_ints(input, condition, pockettsql_parser::BinaryOp::Eq)
+                        }
+                        None => known_predicate(condition),
+                    };
+                    match taken {
+                        Some(false) => continue,
+                        Some(true) => return self.expr(result),
+                        None if self.expr(result) => return true,
+                        None => {}
+                    }
+                }
+                self.optional(else_clause.as_deref())
+            }
+            FunctionCall { name, args, .. }
+                if name.parts.len() == 1 && name.table_name().eq_ignore_ascii_case("COALESCE") =>
+            {
+                for arg in args {
+                    if let FunctionArg::Expr(value) = arg {
+                        if self.expr(value) {
+                            return true;
+                        }
+                        if matches!(
+                            value,
+                            Bool(_) | Int(_) | Float(_) | String { .. } | Binary(_)
+                        ) {
+                            break;
+                        }
+                    }
+                }
+                false
+            }
+            FunctionCall { name, args, .. }
+                if name.parts.len() == 1 && name.table_name().eq_ignore_ascii_case("IIF") =>
+            {
+                if let [
+                    FunctionArg::Expr(test),
+                    FunctionArg::Expr(yes),
+                    FunctionArg::Expr(no),
+                ] = args.as_slice()
+                    && let Some(taken) = known_predicate(test)
+                {
+                    return self.expr(if taken { yes } else { no });
+                }
+                args.iter()
+                    .any(|arg| matches!(arg, FunctionArg::Expr(e) if self.expr(e)))
             }
             FunctionCall {
                 args,
@@ -182,5 +235,49 @@ impl<'a> Access<'a> {
             | Default
             | NextValueFor(_) => false,
         }
+    }
+}
+
+// Only prune branches decided at compile time. Session variables and
+// predicates requiring conversion or collation remain indeterminate.
+fn compare_ints(left: &Expr, right: &Expr, op: BinaryOp) -> Option<bool> {
+    let (Expr::Int(l), Expr::Int(r)) = (left, right) else {
+        return None;
+    };
+    let (l, r) = (l.parse::<i32>().ok()?, r.parse::<i32>().ok()?);
+    Some(match op {
+        BinaryOp::Eq => l == r,
+        BinaryOp::Neq => l != r,
+        BinaryOp::Lt => l < r,
+        BinaryOp::Le => l <= r,
+        BinaryOp::Gt => l > r,
+        BinaryOp::Ge => l >= r,
+        _ => return None,
+    })
+}
+
+fn known_predicate(e: &Expr) -> Option<bool> {
+    match e {
+        Expr::Bool(value) => Some(*value),
+        Expr::Unary {
+            op: UnaryOp::Not,
+            expr,
+        } => known_predicate(expr).map(|v| !v),
+        Expr::BinaryOp {
+            op: op @ (BinaryOp::And | BinaryOp::Or),
+            left,
+            right,
+        } => {
+            // FALSE dominates AND, TRUE dominates OR, even with an unknown operand.
+            let dominant = *op == BinaryOp::Or;
+            match (known_predicate(left), known_predicate(right)) {
+                (Some(a), _) if a == dominant => Some(dominant),
+                (_, Some(b)) if b == dominant => Some(dominant),
+                (Some(_), Some(_)) => Some(!dominant),
+                _ => None,
+            }
+        }
+        Expr::BinaryOp { op, left, right } => compare_ints(left, right, *op),
+        _ => None,
     }
 }

@@ -2275,3 +2275,11 @@ distinguish constant rowsets from table reads. SqlClient checked 14 query
 shapes against SQL Edge, plus explicit and driver nesting. Coverage does
 not establish parity for catalog-dependent functions, views, sequence
 access, failed name resolution or all implicit-transaction DDL.
+
+ImplicitReadComposition pairs a constant and a table scalar subquery
+across 13 expressions and four assignment/projection contexts. SQL Edge
+exposed 28 cases with the right integer and wrong transaction depth.
+All 104 now match for that pair of observables. Structural analysis prunes
+only proven constant branches, with integer comparisons restricted to
+representable int literals. Broader constant folding, conversions, UDF
+bodies and collation-dependent branches still need differential coverage.

@@ -1120,6 +1120,9 @@ pub(super) fn stmt_starts_implicit_tx(stmt: &Stmt) -> bool {
         Stmt::BeginTran { .. } => true,
         Stmt::Select(sel) => table_access::Access::default().select(sel),
         Stmt::SelectAssign(sel) => table_access::Access::default().assignment(sel),
+        Stmt::SetVar { value, .. } => table_access::Access::default().expr(value),
+        Stmt::Declare(vars) => vars.iter().filter_map(|v| v.init.as_ref())
+            .any(|e| table_access::Access::default().expr(e)),
         _ => {
             stmt_is_ddl_like(stmt)
                 && !matches!(

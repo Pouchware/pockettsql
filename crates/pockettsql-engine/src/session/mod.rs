@@ -289,6 +289,7 @@ pub struct Session {
     pub(crate) runtime: Arc<RwLock<SessionRuntimeInfo>>,
     fast_stmts: FastStmtCache,
     pub(crate) conn: SessionConn,
+    db_pin: Option<Arc<()>>,
     login_lower: Arc<str>,
     pooled_db_keys: Option<(Arc<str>, Arc<str>)>,
     pub(crate) vars: HashMap<String, (SqlType, SqlValue)>,
@@ -311,7 +312,7 @@ pub struct Session {
     xact_abort: bool,
     xact_uncommittable: bool,
     identity_insert_table: Option<String>,
-    attached_dbs: RefCell<HashMap<String, String>>,
+    attached_dbs: RefCell<HashMap<String, (String, Arc<()>)>>,
     trigger_depth: u8,
     nestlevel: i32,
     active_instead_of: Vec<i64>,
@@ -762,6 +763,8 @@ impl Session {
         let login_lower: Arc<str> = Arc::from(login_trimmed.to_ascii_lowercase());
         let inst_ptr = Arc::as_ptr(&instance) as usize;
         let req_db_lower = initial_db.to_ascii_lowercase();
+        // Logical sessions retain their pin across thread-local pool detaches.
+        let db_pin = if bypass_restoring { None } else { Some(instance.pin_database(initial_db)?) };
         let pooled_hit_canonical = if !bypass_restoring
             && is_shard_conn_pool_enabled()
             && instance.is_directory_mode()
@@ -820,6 +823,7 @@ impl Session {
             runtime,
             fast_stmts,
             conn,
+            db_pin,
             login_lower,
             pooled_db_keys,
             vars: HashMap::new(),
@@ -2027,9 +2031,10 @@ impl SessionVarsView for Session {
 impl Session {
     fn attach_external_db_only(&self, db: &str) -> Option<String> {
         let db_key = db.to_ascii_lowercase();
-        if let Some(a) = self.attached_dbs.borrow().get(&db_key) {
+        if let Some((a, _)) = self.attached_dbs.borrow().get(&db_key) {
             return Some(a.clone());
         }
+        let pin = self.instance.pin_database(db).ok()?;
         let (canonical, dsn) = self.instance.db_attach_spec(db).ok()?;
         let alias = format!(
             "__ext_{}",
@@ -2045,7 +2050,7 @@ impl Session {
                 rusqlite::params![dsn],
             )
             .ok()?;
-        self.attached_dbs.borrow_mut().insert(db_key, alias.clone());
+        self.attached_dbs.borrow_mut().insert(db_key, (alias.clone(), pin));
         Some(alias)
     }
 }

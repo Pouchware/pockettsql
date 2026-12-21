@@ -47,6 +47,33 @@ impl Instance {
         Ok(())
     }
 
+    /// Hold for the lifetime of a session database binding or attachment.
+    /// The read guard pairs with record_restore_state's write guard: nobody
+    /// can enter between its exclusive-access check and publishing Applying.
+    pub fn pin_database(&self, db: &str) -> Result<Arc<()>, SqlError> {
+        let key = db.to_ascii_lowercase();
+        let phases = self.restoring_dbs.read();
+        if phases.contains_key(&key) {
+            return Err(SqlError::new(
+                927,
+                14,
+                2,
+                format!("Database '{db}' cannot be opened. It is in the middle of a restore."),
+            ));
+        }
+        let mut users = self.db_users.lock();
+        if let Some(pin) = users.get(&key).and_then(std::sync::Weak::upgrade) {
+            return Ok(pin);
+        }
+        // Failed opens of arbitrary database names must not grow the map.
+        if users.len() >= 64 {
+            users.retain(|_, weak| weak.strong_count() != 0);
+        }
+        let pin = Arc::new(());
+        users.insert(key, Arc::downgrade(&pin));
+        Ok(pin)
+    }
+
     pub fn is_database_restoring(&self, db: &str) -> bool {
         self.restoring_dbs
             .read()
@@ -75,6 +102,20 @@ impl Instance {
         let master = self.open_raw_db("master", rt)?;
         let key = db.to_ascii_lowercase();
         let mut phases = self.restoring_dbs.write();
+        if phase == Some(Phase::Applying)
+            && self
+                .db_users
+                .lock()
+                .get(&key)
+                .is_some_and(|pin| pin.strong_count() != 0)
+        {
+            return Err(SqlError::new(
+                3101,
+                16,
+                1,
+                "Exclusive access could not be obtained because the database is in use.",
+            ));
+        }
         let changed = master
             .execute(
                 "UPDATE __master_databases SET restore_phase=?1 WHERE name=?2",

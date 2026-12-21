@@ -626,6 +626,7 @@ impl Session {
                     return Err(SqlError::new(50000, 16, 1,
                         "Switching databases inside a transaction is not supported by PocketTSQL."));
                 }
+                let pin = self.instance.pin_database(name)?;
                 let (canonical, conn) = self
                     .instance
                     .open_database_connection(name, Arc::clone(&self.runtime))?;
@@ -636,6 +637,7 @@ impl Session {
                 self.runtime.write().compat_level = db_compat;
                 self.fast_stmts.clear();
                 self.conn.replace(conn);
+                self.db_pin = Some(pin);
                 self.attach_scalar_udf_hook();
                 self.trancount = 0;
                 self.temp_tables.clear();

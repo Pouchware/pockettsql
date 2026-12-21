@@ -1640,3 +1640,24 @@ fn engine_kuika_sqlserver_scripts_schema_fk_and_deps() {
     assert_eq!(rs_ext.rows[2][1], SqlValue::String("TABLE".into()));
 }
 
+
+#[test]
+fn insert_top_overrides_rowcount_without_resetting_it() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut sess = engine.open_session("master", "sa").unwrap();
+    let outputs = sess.execute_batch(
+        "CREATE TABLE Jobs(x int);
+         SET ROWCOUNT 2;
+         INSERT TOP(3) Jobs VALUES(1),(1),(1),(1);
+         INSERT TOP(75) PERCENT Jobs VALUES(2),(2),(2),(2);
+         INSERT Jobs VALUES(3),(3),(3),(3);
+         SET ROWCOUNT 0;
+         SELECT x, COUNT(*) FROM Jobs GROUP BY x ORDER BY x;",
+    ).unwrap();
+    let rs = outputs.iter().find_map(|out| match out {
+        ExecOutput::ResultSet(rs) => Some(rs),
+        _ => None,
+    }).expect("missing counts");
+    use SqlValue::Int;
+    assert_eq!(rs.rows, vec![vec![Int(1), Int(3)], vec![Int(2), Int(3)], vec![Int(3), Int(2)]]);
+}

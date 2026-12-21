@@ -144,11 +144,13 @@ public sealed partial class TypedOracleTests
                     if (reference && !delay)
                     {
                         await using var probe = new SqlCommand("""
-                            SELECT COUNT(*) FROM sys.dm_exec_requests
-                            WHERE session_id = @writer AND blocking_session_id = @@SPID
-                              AND wait_type LIKE 'LCK[_]M[_]%'
+                            SELECT COUNT(*) FROM sys.dm_exec_requests AS r
+                            CROSS APPLY sys.dm_exec_sql_text(r.sql_handle) AS q
+                            WHERE r.blocking_session_id = @@SPID
+                              AND r.wait_type LIKE 'LCK[_]M[_]%'
+                              AND CHARINDEX(@target, q.text) > 0
                             """, owner);
-                        probe.Parameters.Add("@writer", System.Data.SqlDbType.Int).Value = writer.ServerProcessId;
+                        probe.Parameters.Add("@target", System.Data.SqlDbType.NVarChar, 128).Value = name;
                         var wait = System.Diagnostics.Stopwatch.StartNew();
                         while ((int)(await probe.ExecuteScalarAsync())! == 0)
                         {

@@ -158,6 +158,25 @@ impl SqlType {
         }
     }
 
+    /// LEFT and RIGHT implicitly convert non-text values to VARCHAR.
+    pub fn edge_text_input(&self) -> Self {
+        let width = match self {
+            Self::Binary(n) => *n,
+            Self::VarBinary(n) => return Self::VarChar(*n),
+            Self::RowVersion => 8,
+            Self::Bit | Self::Null => 1,
+            Self::TinyInt => 4,
+            Self::SmallInt => 6,
+            Self::Int => 12,
+            Self::BigInt => 24,
+            Self::Real | Self::Float => 23,
+            Self::Decimal { .. } => 41,
+            ty if ty.is_string() => return ty.clone(),
+            _ => 40,
+        };
+        Self::VarChar(Some(width))
+    }
+
     pub fn substring_result(&self, length: Option<u64>, coll: crate::Collation) -> Option<Self> {
         let limit = |width: u16, factor: u64| {
             length.and_then(|n| u16::try_from(n.saturating_mul(factor)).ok())

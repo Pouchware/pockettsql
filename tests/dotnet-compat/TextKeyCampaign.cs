@@ -13,12 +13,15 @@ public sealed partial class TypedOracleTests
             SELECT SUBSTRING(CAST('abc' AS CHAR(9)),1,2),
                    SUBSTRING(0xAA00FF,2,2),
                    SUBSTRING(N'😀x' COLLATE Latin1_General_100_CI_AS_SC,1,1),
-                   SUBSTRING(CAST(N'abc' AS NVARCHAR(MAX)),2,2)
+                   SUBSTRING(CAST(N'abc' AS NVARCHAR(MAX)),2,2),
+                   LEFT(0x804142,2),
+                   RIGHT(N'a😀 ' COLLATE Latin1_General_100_CI_AS_SC,2),
+                   LEFT(CAST('abc' AS VARCHAR(MAX)),1)
             """, conn))
         {
             await using var reader = await cmd.ExecuteReaderAsync();
             var columns = reader.GetColumnSchema().Select(c => new { c.DataTypeName, c.ColumnSize }).ToArray();
-            Assert.Equal(new[] { "varchar", "varbinary", "nvarchar", "nvarchar" },
+            Assert.Equal(new[] { "varchar", "varbinary", "nvarchar", "nvarchar", "varchar", "nvarchar", "varchar" },
                          columns.Select(c => c.DataTypeName));
             Assert.All(columns.Take(3), c => Assert.Equal(2, c.ColumnSize));
             Assert.True(await reader.ReadAsync());
@@ -26,6 +29,11 @@ public sealed partial class TypedOracleTests
             Assert.Equal(new byte[] { 0, 255 }, reader.GetFieldValue<byte[]>(1));
             Assert.Equal("😀", reader.GetString(2));
             Assert.Equal("bc", reader.GetString(3));
+            Assert.Equal("€A", reader.GetString(4));
+            Assert.Equal("😀 ", reader.GetString(5));
+            Assert.Equal("a", reader.GetString(6));
+            Assert.Equal(2, columns[4].ColumnSize);
+            Assert.Equal(4, columns[5].ColumnSize);
             events.Add(JsonSerializer.Serialize(new { columns }));
             Assert.False(await reader.ReadAsync());
         }

@@ -771,6 +771,9 @@ pub async fn handle_connection_with_limits(
             TdsMsgSpan::Assembled { pkt_type, status } => (pkt_type, status, None),
         };
 
+        if pkt_type != PacketType::BulkLoad {
+            session.cancel_pending_bulk();
+        }
         let spid = session.session_id as u16;
         let max_body = max_packet_size.saturating_sub(PacketHeader::SIZE).max(512);
         let can_reset = (pkt_status & 0x18) == 0
@@ -1810,6 +1813,7 @@ fn execute_tds_request(
                 }
             },
             Err(err) => {
+                s.cancel_pending_bulk();
                 encode_error(&mut resp, &err);
                 encode_done(&mut resp, 0xFD, 0x0002, 0x0000, 0);
             }

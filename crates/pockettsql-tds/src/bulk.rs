@@ -19,8 +19,8 @@ pub fn parse_bulk_load_payload(
     }
 
     let col_count = read_u16(payload, &mut pos)? as usize;
-    if col_count == 0xFFFF {
-        return Ok((Vec::new(), Vec::new()));
+    if col_count == 0 || col_count == 0xFFFF {
+        return Err(SqlError::syntax("Bulk load requires column metadata.", 1));
     }
 
     if client_ce {
@@ -97,9 +97,19 @@ pub fn parse_bulk_load_payload(
                 }
                 rows.push(row);
             }
-            0xFD..=0xFF => {
-                // DONE / DONEPROC / DONEINPROC
-                break;
+            0xFD => {
+                // MS-TDS 2.2.6.1 requires a terminal DONE. A complete row
+                // prefix does not authorize publishing a truncated packet.
+                let status = read_u16(payload, &mut pos)?;
+                let _command = read_u16(payload, &mut pos)?;
+                // SqlClient 6.1.8 emits a four-byte zero placeholder
+                // for client bulk DONE even on a modern TDS connection.
+                let compact = status == 0 && payload[pos..] == [0; 4];
+                const INCOMPLETE: u16 = 0x01 | 0x02 | 0x20 | 0x100;
+                if status & INCOMPLETE != 0 || (!compact && payload.len() - pos != 8) {
+                    return Err(SqlError::syntax("Invalid terminal bulk DONE.", 1));
+                }
+                return Ok((col_names, rows));
             }
             other => {
                 return Err(SqlError::syntax(
@@ -110,5 +120,38 @@ pub fn parse_bulk_load_payload(
         }
     }
 
-    Ok((col_names, rows))
+    Err(SqlError::syntax("Missing terminal bulk DONE.", 1))
+}
+
+#[test]
+fn bulk_requires_complete_successful_done() {
+    let mut payload = vec![
+        0x81, 1, 0, 0, 0, 0, 0, 0, 0, 0x26, 4, 1, b'v', 0, 0xd1, 4, 42, 0, 0, 0, 0xfd,
+    ];
+    let status = payload.len();
+    payload.extend_from_slice(&[0; 8]);
+    assert_eq!(
+        parse_bulk_load_payload(&payload, false).unwrap().1,
+        vec![vec![SqlValue::Int(42)]]
+    );
+    payload.extend_from_slice(&[0; 4]);
+    payload[status] = 0x10;
+    payload[status + 4] = 1;
+    assert_eq!(
+        parse_bulk_load_payload(&payload, false).unwrap().1,
+        vec![vec![SqlValue::Int(42)]]
+    );
+    for end in 0..payload.len() {
+        assert!(
+            parse_bulk_load_payload(&payload[..end], false).is_err(),
+            "accepted prefix {end}"
+        );
+    }
+    for flag in [1u16, 2, 32, 256] {
+        payload[status..status + 2].copy_from_slice(&flag.to_le_bytes());
+        assert!(parse_bulk_load_payload(&payload, false).is_err());
+    }
+    payload[status..status + 2].fill(0);
+    payload.push(0xd1);
+    assert!(parse_bulk_load_payload(&payload, false).is_err());
 }

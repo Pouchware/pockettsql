@@ -208,6 +208,10 @@ impl Session {
         (self.conn.get_interrupt_handle(), Arc::clone(&self.cancel_flag))
     }
 
+    pub fn cancel_pending_bulk(&mut self) {
+        self.pending_bulk = None;
+    }
+
     pub fn execute_bulk_rows(
         &mut self,
         wire_col_names: &[String],
@@ -215,6 +219,9 @@ impl Session {
     ) -> Result<u64, SqlError> {
         self.reset_clean = false;
         self.release_read_snapshot();
+        let pending = self.pending_bulk.take().ok_or_else(|| {
+            SqlError::internal("Received TDS BulkLoad packet without prior INSERT BULK statement.")
+        })?;
         if !self.in_execute_batch
             && !self.replication_suppressed
             && let Some(hook) = self.instance.replication_hook()
@@ -230,9 +237,6 @@ impl Session {
                 ),
             ));
         }
-        let pending = self.pending_bulk.take().ok_or_else(|| {
-            SqlError::internal("Received TDS BulkLoad packet without prior INSERT BULK statement.")
-        })?;
         let tm = if pending.is_temp {
             self.temp_tables
                 .get(&pending.table_name.to_ascii_lowercase())
@@ -779,6 +783,7 @@ impl Session {
     }
 
     pub(super) fn execute_batch_core(&mut self, sql: &str) -> (Vec<ExecOutput>, Option<SqlError>) {
+        self.cancel_pending_bulk();
         let started = std::time::Instant::now();
         self.cancel_flag.store(false, Ordering::Release);
         self.metrics.inc_queries_for_session(self.session_id);

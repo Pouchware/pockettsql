@@ -20,6 +20,7 @@ fn missing_handle(handle: i32) -> SqlError {
 
 impl Session {
     pub fn execute_rpc(&mut self, call: RpcCall) -> Result<Vec<ExecOutput>, SqlError> {
+        self.cancel_pending_bulk();
         self.reset_clean = false;
         self.release_read_snapshot();
         let mut outputs = Vec::new();

@@ -1485,7 +1485,7 @@ impl Session {
         }
         let target_ty = expected.unwrap_or(&bound.columns[0].sql_type);
         if self.numeric_roundabort
-            && let Some(SqlType::Decimal { precision, scale }) = expected
+            && let Some(SqlType::Decimal { precision, scale } | SqlType::Numeric { precision, scale }) = expected
         {
             let orig_str = match raw {
                 rusqlite::types::ValueRef::Text(t) => Some(pockettsql_binder::lower::storage_text(t, target_ty)?.trim().to_string()),

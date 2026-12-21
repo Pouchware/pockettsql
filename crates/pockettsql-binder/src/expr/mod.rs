@@ -182,7 +182,7 @@ pub(crate) fn conversion_source(source: &SqlType, target: &SqlType) -> &'static 
         return "";
     }
     match source {
-        SqlType::Decimal { .. } => ", 'decimal'",
+        SqlType::Decimal { .. } | SqlType::Numeric { .. } => ", 'decimal'",
         SqlType::Char(_) | SqlType::VarChar(_) => ", 'varchar'",
         ty if ty.is_string() => ", 'text'",
         _ => "",
@@ -565,7 +565,7 @@ fn lower_value(
                             nullable,
                         })
                     } else if l.sql_type.is_decimal() || r.sql_type.is_decimal() {
-                        decimal_arithmetic(*op, left, right, &l, &r)
+                        decimal_arithmetic(*op, left, right, &l, &r, ctx.parameterized_integers)
                     } else {
                         arithmetic(format!("(({}) + ({}))", l.sql, r.sql))
                     }
@@ -594,21 +594,21 @@ fn lower_value(
                             nullable,
                         })
                     } else if l.sql_type.is_decimal() || r.sql_type.is_decimal() {
-                        decimal_arithmetic(*op, left, right, &l, &r)
+                        decimal_arithmetic(*op, left, right, &l, &r, ctx.parameterized_integers)
                     } else {
                         arithmetic(format!("(({}) - ({}))", l.sql, r.sql))
                     }
                 }
                 BinaryOp::Mul => {
                     if l.sql_type.is_decimal() || r.sql_type.is_decimal() {
-                        decimal_arithmetic(*op, left, right, &l, &r)
+                        decimal_arithmetic(*op, left, right, &l, &r, ctx.parameterized_integers)
                     } else {
                         arithmetic(format!("(({}) * ({}))", l.sql, r.sql))
                     }
                 }
                 BinaryOp::Div => {
                     if l.sql_type.is_decimal() || r.sql_type.is_decimal() {
-                        decimal_arithmetic(*op, left, right, &l, &r)
+                        decimal_arithmetic(*op, left, right, &l, &r, ctx.parameterized_integers)
                     } else if l.sql_type.is_integer() && r.sql_type.is_integer() {
                         arithmetic(format!("tsql_idiv({}, {})", l.sql, r.sql))
                     } else {
@@ -638,7 +638,7 @@ fn lower_value(
                             nullable,
                         })
                     } else if l.sql_type.is_decimal() || r.sql_type.is_decimal() {
-                        decimal_arithmetic(*op, left, right, &l, &r)
+                        decimal_arithmetic(*op, left, right, &l, &r, ctx.parameterized_integers)
                     } else {
                         Ok(BoundExpr {
                             sql: format!("(({}) % ({}))", l.sql, r.sql),

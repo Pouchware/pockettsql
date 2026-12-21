@@ -226,7 +226,7 @@ impl PartialAccum {
                         }
                         _ => SqlValue::BigInt(i_acc as i64),
                     }
-                } else if let SqlType::Decimal { scale, .. } = out_type {
+                } else if let SqlType::Decimal { scale, .. } | SqlType::Numeric { scale, .. } = out_type {
                     let s = (*scale).min(SqlDecimal::MAX_PRECISION);
                     let unscaled = (f_val * 10f64.powi(s as i32)).round() as i128;
                     SqlValue::Decimal(SqlDecimal { unscaled, scale: s })
@@ -252,7 +252,7 @@ impl PartialAccum {
                     }
                 } else if is_dec || out_type.is_decimal() {
                     let scale = match out_type {
-                        SqlType::Decimal { scale, .. } => (*scale).min(SqlDecimal::MAX_PRECISION),
+                        SqlType::Decimal { scale, .. } | SqlType::Numeric { scale, .. } => (*scale).min(SqlDecimal::MAX_PRECISION),
                         _ => 6,
                     };
                     let unscaled = ((sum_f / count as f64) * 10f64.powi(scale as i32)).round() as i128;

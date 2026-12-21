@@ -1880,8 +1880,8 @@ fn try_scan_sql_batch_sp_executesql<'a>(
             if i < b.len() && (b[i] == b'.' || b[i] == b'e' || b[i] == b'E' || is_ident_byte(b[i])) {
                 return None;
             }
-            let v: i64 = sql[num_start..i].parse().ok()?;
-            FastRpcVal::Int(v)
+            let v: i32 = sql[num_start..i].parse().ok()?;
+            FastRpcVal::Int(i64::from(v))
         };
 
         out_args[n_args] = (name, val);
@@ -2057,7 +2057,8 @@ fn try_simple_parameterize<'a>(
                             || is_ident_byte(b[j]));
                     if !bad_suffix
                         && is_safe_literal_terminator(b, j)
-                        && let Ok(v) = sql[lit_start..j].parse::<i64>()
+                        // Larger integer constants need exact numeric precision from the binder.
+                        && let Ok(v) = sql[lit_start..j].parse::<i32>()
                     {
                         if count == 0 {
                             norm_sql.clear();
@@ -2069,12 +2070,8 @@ fn try_simple_parameterize<'a>(
                         let pname = SP_PARAM_NAMES[count];
                         norm_sql.push_str(pname);
                         norm_pdef.push_str(pname);
-                        if i32::try_from(v).is_ok() {
-                            norm_pdef.push_str(" INT");
-                        } else {
-                            norm_pdef.push_str(" BIGINT");
-                        }
-                        out_args[count] = (pname, FastRpcVal::Int(v));
+                        norm_pdef.push_str(" INT");
+                        out_args[count] = (pname, FastRpcVal::Int(i64::from(v)));
                         count += 1;
                         last_copied = j;
                         i = j;
@@ -2309,7 +2306,8 @@ fn try_simple_parameterize_dml<'a>(
                         || is_ident_byte(b[j]));
                 if !bad_suffix
                     && is_safe_dml_value_terminator(b, j)
-                    && let Ok(v) = sql[lit_start..j].parse::<i64>()
+                    // Larger integer constants need exact numeric precision from the binder.
+                    && let Ok(v) = sql[lit_start..j].parse::<i32>()
                 {
                     if count == 0 {
                         norm_sql.clear();
@@ -2321,12 +2319,8 @@ fn try_simple_parameterize_dml<'a>(
                     let pname = SP_PARAM_NAMES[count];
                     norm_sql.push_str(pname);
                     norm_pdef.push_str(pname);
-                    if i32::try_from(v).is_ok() {
-                        norm_pdef.push_str(" INT");
-                    } else {
-                        norm_pdef.push_str(" BIGINT");
-                    }
-                    out_args[count] = (pname, FastRpcVal::Int(v));
+                    norm_pdef.push_str(" INT");
+                    out_args[count] = (pname, FastRpcVal::Int(i64::from(v)));
                     count += 1;
                     last_copied = j;
                     i = j;
@@ -2353,8 +2347,13 @@ fn try_simple_parameterize_dml<'a>(
                 let pname = SP_PARAM_NAMES[count];
                 norm_sql.push_str(pname);
                 norm_pdef.push_str(pname);
-                norm_pdef.push_str(simple_text_type(inner));
-                out_args[count] = (pname, FastRpcVal::Str(inner));
+                if c == b'\'' {
+                    norm_pdef.push_str(if inner.len() <= 8000 { " VARCHAR(8000)" } else { " VARCHAR(MAX)" });
+                    out_args[count] = (pname, FastRpcVal::VarChar(inner));
+                } else {
+                    norm_pdef.push_str(simple_text_type(inner));
+                    out_args[count] = (pname, FastRpcVal::Str(inner));
+                }
                 count += 1;
                 last_copied = j;
                 i = j;

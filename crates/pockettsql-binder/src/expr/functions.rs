@@ -890,7 +890,7 @@ fn lower_call_body(
             let arg = &arg_sqls[0];
             let sql = if *ty == SqlType::SqlVariant {
                 format!("tsql_variant_datalength({arg})")
-            } else if let SqlType::Decimal { scale, .. } = ty {
+            } else if let SqlType::Decimal { scale, .. } | SqlType::Numeric { scale, .. } = ty {
                 format!("tsql_decimal_datalength({arg}, {scale})")
             } else if let Some(bytes) = ty.scalar_storage_bytes() {
                 format!("CASE WHEN ({arg}) IS NULL THEN NULL ELSE {bytes} END")
@@ -1096,8 +1096,8 @@ fn lower_call_body(
                 ("SUM", SqlType::TinyInt | SqlType::SmallInt) => ("SUM", SqlType::Int),
                 ("AVG", SqlType::BigInt) => ("tsql_avg_bigint", SqlType::BigInt),
                 ("AVG", ty) if ty.is_integer() => ("tsql_avg_int", SqlType::Int),
-                ("SUM", SqlType::Decimal { scale, .. }) => ("tsql_sum_decimal", SqlType::Decimal { precision: 38, scale: *scale }),
-                ("AVG", SqlType::Decimal { scale, .. }) => ("tsql_avg_decimal", SqlType::Decimal { precision: 38, scale: (*scale).max(6) }),
+                ("SUM", SqlType::Decimal { scale, .. } | SqlType::Numeric { scale, .. }) => ("tsql_sum_decimal", SqlType::Decimal { precision: 38, scale: *scale }),
+                ("AVG", SqlType::Decimal { scale, .. } | SqlType::Numeric { scale, .. }) => ("tsql_avg_decimal", SqlType::Decimal { precision: 38, scale: (*scale).max(6) }),
                 ("AVG", SqlType::Money | SqlType::SmallMoney) => ("tsql_avg_decimal", SqlType::Money),
                 ("SUM", SqlType::Money | SqlType::SmallMoney) => ("tsql_sum_decimal", SqlType::Money),
                 ("AVG" | "SUM", SqlType::Real | SqlType::Float) => (fn_upper.as_str(), SqlType::Float),
@@ -1178,7 +1178,7 @@ fn lower_call_body(
                 let kind = match arg_types.get(2) {
                     _ if arg_is_raw.get(2).copied().unwrap_or(false) => "json",
                     Some(SqlType::Bit) => "bit",
-                    Some(SqlType::Decimal { .. }) => "decimal",
+                    Some(SqlType::Decimal { .. } | SqlType::Numeric { .. }) => "decimal",
                     _ => "scalar",
                 };
                 format!("tsql_json_modify({}, '{}')", arg_sqls.join(", "), kind)
@@ -1410,14 +1410,14 @@ fn lower_call_body(
                 (SqlType::TinyInt | SqlType::SmallInt, _) => SqlType::Int,
                 (SqlType::Bit | SqlType::Real, _) => SqlType::Float,
                 (SqlType::SmallMoney, _) => SqlType::Money,
-                (SqlType::Decimal { precision, scale }, "SIGN") => {
+                (SqlType::Decimal { precision, scale } | SqlType::Numeric { precision, scale }, "SIGN") => {
                     // Both -1 and +1 require an integral digit.
                     let scale = (*scale).min(37);
                     SqlType::Decimal { precision: (*precision).max(scale + 1), scale }
                 }
-                (SqlType::Decimal { precision, .. }, "CEILING" | "FLOOR") =>
+                (SqlType::Decimal { precision, .. } | SqlType::Numeric { precision, .. }, "CEILING" | "FLOOR") =>
                     SqlType::Decimal { precision: *precision, scale: 0 },
-                (SqlType::Decimal { scale, .. }, "POWER") =>
+                (SqlType::Decimal { scale, .. } | SqlType::Numeric { scale, .. }, "POWER") =>
                     SqlType::Decimal { precision: 38, scale: *scale },
                 (SqlType::Int | SqlType::BigInt | SqlType::Money, "POWER") => input.clone(),
                 (_, "POWER") => SqlType::Float,
@@ -1889,7 +1889,7 @@ fn lower_call_body(
         | "RADIANS" => {
             let sql_fn = format!("tsql_{}", fn_upper.to_ascii_lowercase());
             let ty = if matches!(fn_upper.as_str(), "DEGREES" | "RADIANS")
-                && matches!(arg_types.first(), Some(SqlType::Decimal { .. }))
+                && matches!(arg_types.first(), Some(SqlType::Decimal { .. } | SqlType::Numeric { .. }))
             {
                 SqlType::Decimal {
                     precision: 38,

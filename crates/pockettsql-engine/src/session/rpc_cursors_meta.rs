@@ -876,7 +876,7 @@ impl Session {
             SqlType::TinyInt | SqlType::SmallInt | SqlType::Int | SqlType::BigInt => 38,
             SqlType::Real | SqlType::Float => 109,
             SqlType::Money | SqlType::SmallMoney => 110,
-            SqlType::Decimal { .. } => 108,
+            SqlType::Decimal { .. } | SqlType::Numeric { .. } => 108,
             SqlType::Date => 40,
             SqlType::Time(_) => 41,
             SqlType::DateTime | SqlType::SmallDateTime => 111,
@@ -895,7 +895,7 @@ impl Session {
         let tds_len = match ty {
             SqlType::Xml => 0,
             SqlType::VarChar(None) | SqlType::NVarChar(None) | SqlType::VarBinary(None) => 0,
-            SqlType::Decimal { .. } => 17,
+            SqlType::Decimal { .. } | SqlType::Numeric { .. } => 17,
             SqlType::Date => 3,
             SqlType::Time(_) => 5,
             SqlType::DateTime2(_) => 8,

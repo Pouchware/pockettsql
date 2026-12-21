@@ -10,6 +10,7 @@ pub enum SqlType {
     Real,
     Float,
     Decimal { precision: u8, scale: u8 },
+    Numeric { precision: u8, scale: u8 },
     Money,
     SmallMoney,
     Char(u16),
@@ -38,6 +39,10 @@ pub enum SqlType {
 }
 
 impl SqlType {
+    pub fn fixed_decimal(precision: u8, scale: u8, numeric: bool) -> Self {
+        if numeric { Self::Numeric { precision, scale } } else { Self::Decimal { precision, scale } }
+    }
+
     /// Infer transport capacity before lowering a value. A bounded type is
     /// valid only when the entire value fits, including surrogate pairs.
     pub fn inferred_text(s: &str, unicode: bool) -> Self {
@@ -145,7 +150,7 @@ impl SqlType {
                 | SqlType::BigInt
                 | SqlType::Real
                 | SqlType::Float
-                | SqlType::Decimal { .. }
+                | SqlType::Decimal { .. } | SqlType::Numeric { .. }
                 | SqlType::Money
                 | SqlType::SmallMoney
         )
@@ -161,7 +166,7 @@ impl SqlType {
     pub fn is_decimal(&self) -> bool {
         matches!(
             self,
-            SqlType::Decimal { .. } | SqlType::Money | SqlType::SmallMoney
+            SqlType::Decimal { .. } | SqlType::Numeric { .. } | SqlType::Money | SqlType::SmallMoney
         )
     }
 
@@ -186,7 +191,7 @@ impl SqlType {
             Self::Int => 12,
             Self::BigInt => 24,
             Self::Real | Self::Float => 23,
-            Self::Decimal { .. } => 41,
+            Self::Decimal { .. } | Self::Numeric { .. } => 41,
             ty if ty.is_string() => return ty.clone(),
             _ => 40,
         };
@@ -279,7 +284,7 @@ impl SqlType {
     }
 
     pub fn scalar_storage_bytes(&self) -> Option<i16> {
-        if matches!(self, Self::Decimal { .. }) { return None; }
+        if matches!(self, Self::Decimal { .. } | Self::Numeric { .. }) { return None; }
         (self.is_numeric() || self.is_datetime() || matches!(self, Self::UniqueIdentifier | Self::RowVersion))
             .then(|| self.max_length_bytes())
     }
@@ -356,6 +361,7 @@ impl SqlType {
             SqlType::Real => "real",
             SqlType::Float => "float",
             SqlType::Decimal { .. } => "decimal",
+            SqlType::Numeric { .. } => "numeric",
             SqlType::Money => "money",
             SqlType::SmallMoney => "smallmoney",
             SqlType::Char(_) => "char",
@@ -395,6 +401,7 @@ impl SqlType {
             SqlType::Real => 59,
             SqlType::Float => 62,
             SqlType::Decimal { .. } => 106,
+            SqlType::Numeric { .. } => 108,
             SqlType::Money => 60,
             SqlType::SmallMoney => 122,
             SqlType::Char(_) => 175,
@@ -442,7 +449,7 @@ impl SqlType {
             SqlType::Float => (53, 0),
             SqlType::SmallMoney => (10, 4),
             SqlType::Money => (19, 4),
-            SqlType::Decimal { precision, scale } => (*precision, *scale),
+            SqlType::Decimal { precision, scale } | SqlType::Numeric { precision, scale } => (*precision, *scale),
             SqlType::Date => (10, 0),
             SqlType::SmallDateTime => (16, 0),
             SqlType::DateTime => (23, 3),
@@ -476,7 +483,7 @@ impl SqlType {
                 3..=4 => 9,
                 _ => 10,
             },
-            SqlType::Decimal { precision, .. } => {
+            SqlType::Decimal { precision, .. } | SqlType::Numeric { precision, .. } => {
                 if *precision <= 9 {
                     5
                 } else if *precision <= 19 {
@@ -519,6 +526,7 @@ impl SqlType {
             SqlType::Real => "REAL".into(),
             SqlType::Float => "FLOAT".into(),
             SqlType::Decimal { precision, scale } => format!("DECIMAL({precision},{scale})"),
+            SqlType::Numeric { precision, scale } => format!("NUMERIC({precision},{scale})"),
             SqlType::Money => "MONEY".into(),
             SqlType::SmallMoney => "SMALLMONEY".into(),
             SqlType::Char(n) => format!("CHAR({n})"),
@@ -559,14 +567,11 @@ impl SqlType {
     /// Parse from serialized metadata string.
     pub fn deserialize_spec(s: &str) -> Option<Self> {
         let upper = s.trim().to_ascii_uppercase();
-        if let Some(inner) = upper.strip_prefix("DECIMAL(").and_then(|r| r.strip_suffix(')')) {
+        if let Some(inner) = upper.strip_prefix("DECIMAL(").or_else(|| upper.strip_prefix("NUMERIC(")).and_then(|r| r.strip_suffix(')')) {
             let mut parts = inner.split(',');
             let p = parts.next()?.trim().parse().ok()?;
             let sc = parts.next()?.trim().parse().ok()?;
-            return Some(SqlType::Decimal {
-                precision: p,
-                scale: sc,
-            });
+            return Some(SqlType::fixed_decimal(p, sc, upper.starts_with("NUMERIC(")));
         }
         if let Some(inner) = upper.strip_prefix("CHAR(").and_then(|r| r.strip_suffix(')')) {
             return Some(SqlType::Char(inner.trim().parse().ok()?));

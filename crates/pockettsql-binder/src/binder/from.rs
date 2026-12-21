@@ -1210,9 +1210,9 @@ fn lower_table_function(
             } else {
                 None
             };
-            let val_ty = if matches!(b_start.sql_type, SqlType::Decimal { .. }) {
+            let val_ty = if matches!(b_start.sql_type, SqlType::Decimal { .. } | SqlType::Numeric { .. }) {
                 b_start.sql_type.clone()
-            } else if matches!(b_stop.sql_type, SqlType::Decimal { .. }) {
+            } else if matches!(b_stop.sql_type, SqlType::Decimal { .. } | SqlType::Numeric { .. }) {
                 b_stop.sql_type.clone()
             } else if matches!(b_start.sql_type, SqlType::Float | SqlType::Real)
                 || matches!(b_stop.sql_type, SqlType::Float | SqlType::Real)
@@ -1225,7 +1225,7 @@ fn lower_table_function(
             } else {
                 SqlType::Int
             };
-            let use_dec = matches!(val_ty, SqlType::Decimal { .. });
+            let use_dec = matches!(val_ty, SqlType::Decimal { .. } | SqlType::Numeric { .. });
             let step_sql = match &b_step {
                 Some(bs) => bs.sql.clone(),
                 None => format!("(CASE WHEN ({}) <= ({}) THEN 1 ELSE -1 END)", b_start.sql, b_stop.sql),

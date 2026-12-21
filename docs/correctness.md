@@ -3593,3 +3593,18 @@ ANSI literals distinct while parsing explicit sp_executesql arguments.
 LiteralNormalization tests compare exact matching and stored strings,
 including a 4000-character prefix collision and subsequent DELETE, on
 both reference versions. Long numeric literal inference remains open.
+
+### Exact numeric identity and literal binding
+
+Keep NUMERIC (108) and DECIMAL (106) distinct in declared types, persisted type
+specifications and TDS while sharing the exact decimal value domain. Integer
+constants outside INT must reach the numeric literal binder. Do not infer BIGINT
+from a successful host i64 parse. Preserve ANSI strings during DML normalization.
+
+SQL Server 2022 and 2025 agreed on the 22 expressions in LiteralStorageTypes,
+each observed directly and after a single-row VALUES insert. The latter gave
+INT precision to integer operands in mixed decimal arithmetic. The current
+single-row inference is provisional. Check parameterization eligibility for
+batch, variable, multi-row, procedure, UPDATE and query hint contexts. Verify
+aggregate and set-operation type identity separately. Old persisted DECIMAL
+specifications cannot recover a discarded NUMERIC spelling.

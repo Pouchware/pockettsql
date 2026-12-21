@@ -425,8 +425,8 @@ fn write_type_info_with_collation(buf: &mut Vec<u8>, ty: &SqlType, collation: [u
             buf.push(0x6D);
             buf.push(8);
         }
-        SqlType::Decimal { precision, scale } => {
-            buf.push(0x6A); // DECIMALNTYPE
+        SqlType::Decimal { precision, scale } | SqlType::Numeric { precision, scale } => {
+            buf.push(if matches!(ty, SqlType::Numeric { .. }) { 0x6C } else { 0x6A });
             buf.push(17);
             buf.push((*precision).clamp(1, 38));
             buf.push((*scale).min(38));
@@ -611,7 +611,7 @@ fn write_numeric(buf: &mut Vec<u8>, ty: &SqlType, value: &SqlValue, omit_length:
             let mut bytes = [0; 17];
             bytes[0] = u8::from(d.unscaled >= 0);
             bytes[1..].copy_from_slice(&d.unscaled.unsigned_abs().to_le_bytes());
-            emit(0x6C, &bytes)
+            emit(if matches!(ty, SqlType::Numeric { .. }) { 0x6C } else { 0x6A }, &bytes)
         }
         _ => Err(SqlError::internal("Expected a non-null numeric value.")),
     }
@@ -700,7 +700,7 @@ fn write_cell(
 
     match ty {
         SqlType::Bit | SqlType::TinyInt | SqlType::SmallInt | SqlType::Int | SqlType::Null
-        | SqlType::BigInt | SqlType::Real | SqlType::Float | SqlType::Decimal { .. }
+        | SqlType::BigInt | SqlType::Real | SqlType::Float | SqlType::Decimal { .. } | SqlType::Numeric { .. }
         | SqlType::Money | SqlType::SmallMoney => {
             write_numeric(buf, ty, val, fixed)?;
         }
@@ -814,10 +814,10 @@ fn write_ssvariant_value(buf: &mut Vec<u8>, base_ty: &SqlType, val: &SqlValue) -
 
     match base_ty {
         SqlType::Bit | SqlType::TinyInt | SqlType::SmallInt | SqlType::Int | SqlType::Null
-        | SqlType::BigInt | SqlType::Real | SqlType::Float | SqlType::Decimal { .. }
+        | SqlType::BigInt | SqlType::Real | SqlType::Float | SqlType::Decimal { .. } | SqlType::Numeric { .. }
         | SqlType::Money | SqlType::SmallMoney => {
             base_type_id = write_numeric(&mut data, base_ty, val, true)?;
-            if let SqlType::Decimal { precision, scale } = base_ty {
+            if let SqlType::Decimal { precision, scale } | SqlType::Numeric { precision, scale } = base_ty {
                 props.extend_from_slice(&[*precision, *scale]);
             }
         }

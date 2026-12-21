@@ -930,7 +930,7 @@ fn validate_identity_count(table: &str, count: usize) -> Result<(), SqlError> {
 }
 
 fn validate_identity_type(ty: &SqlType, column: &str, nullable: Option<bool>, table: &str) -> Result<(), SqlError> {
-    if !matches!(ty, SqlType::TinyInt | SqlType::SmallInt | SqlType::Int | SqlType::BigInt | SqlType::Decimal { scale: 0, .. }) {
+    if !matches!(ty, SqlType::TinyInt | SqlType::SmallInt | SqlType::Int | SqlType::BigInt | SqlType::Decimal { scale: 0, .. } | SqlType::Numeric { scale: 0, .. }) {
         return Err(SqlError::new(2749, 16, 2, format!("Invalid data type for identity column '{column}'.")));
     }
     if nullable == Some(true) {
@@ -1071,7 +1071,7 @@ pub(super) fn sql_type_to_sqlite_affinity(ty: &SqlType) -> &'static str {
             "INTEGER"
         }
         SqlType::Real | SqlType::Float => "REAL",
-        SqlType::Decimal { .. } | SqlType::Money | SqlType::SmallMoney => "TEXT COLLATE TSQL_DECIMAL",
+        SqlType::Decimal { .. } | SqlType::Numeric { .. } | SqlType::Money | SqlType::SmallMoney => "TEXT COLLATE TSQL_DECIMAL",
         SqlType::Char(_) | SqlType::VarChar(_) | SqlType::NChar(_) | SqlType::NVarChar(_) => {
             "TEXT COLLATE SQL_Latin1_General_CP1_CI_AS"
         }

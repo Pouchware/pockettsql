@@ -1012,7 +1012,7 @@ pub(super) fn register_variant_udfs(conn: &Connection) -> rusqlite::Result<()> {
                 ValueRef::Text(t) => {
                     let s = String::from_utf8_lossy(t).into_owned();
                     match base_ty {
-                        SqlType::Decimal { scale, .. } => SqlDecimal::parse(&s)
+                        SqlType::Decimal { scale, .. } | SqlType::Numeric { scale, .. } => SqlDecimal::parse(&s)
                             .and_then(|d| d.rescale(scale))
                             .map(SqlValue::Decimal)
                             .unwrap_or(SqlValue::String(s)),
@@ -1071,7 +1071,7 @@ pub(super) fn register_variant_udfs(conn: &Connection) -> rusqlite::Result<()> {
                 "BASETYPE" => Value::Text(bt.sql_server_name().to_string()),
                 "PRECISION" => Value::Integer(i64::from(bt.catalog_precision_scale().0)),
                 "SCALE" => Value::Integer(i64::from(bt.catalog_precision_scale().1)),
-                "MAXLENGTH" if !matches!(bt, SqlType::Decimal { .. }) => Value::Integer(i64::from(bt.max_length_bytes())),
+                "MAXLENGTH" if !matches!(bt, SqlType::Decimal { .. } | SqlType::Numeric { .. }) => Value::Integer(i64::from(bt.max_length_bytes())),
                 "MAXLENGTH" | "TOTALBYTES" => {
                     let (payload, total) = val.variant_lengths(&bt)
                         .map_err(|e| tsql_udf_err(e.number, e.severity, e.state, &e.message))?;
@@ -1121,7 +1121,7 @@ pub(super) fn register_variant_udfs(conn: &Connection) -> rusqlite::Result<()> {
                                 Value::Text(dt.format("%H:%M:%S%.f").to_string()),
                             _ if matches!(
                                 bt,
-                                SqlType::Decimal { .. } | SqlType::Money | SqlType::SmallMoney
+                                SqlType::Decimal { .. } | SqlType::Numeric { .. } | SqlType::Money | SqlType::SmallMoney
                             ) => {
                                 Value::Text(inner.to_display_string())
                             }

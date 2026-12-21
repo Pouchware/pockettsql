@@ -108,7 +108,7 @@ impl SqlType {
         let (_, scale) = self.precision_and_scale();
         let d = value.rescale(scale as u8)?;
         let fits = match self {
-            Self::Decimal { precision, .. } if (1..=38).contains(precision) => {
+            Self::Decimal { precision, .. } | Self::Numeric { precision, .. } if (1..=38).contains(precision) => {
                 d.unscaled.unsigned_abs() < 10_u128.pow(u32::from(*precision))
             }
             Self::SmallMoney => i32::try_from(d.unscaled).is_ok(),
@@ -136,7 +136,7 @@ impl SqlValue {
         let digits = d.unscaled.unsigned_abs().checked_ilog10().unwrap_or(0) + 1;
         let precision = u8::try_from(digits).ok().filter(|p| *p <= SqlDecimal::MAX_PRECISION)
             .ok_or_else(|| SqlError::arithmetic_overflow("Numeric literal exceeds precision 38."))?;
-        Ok((SqlType::Decimal { precision: precision.max(d.scale), scale: d.scale }, Self::Decimal(d)))
+        Ok((SqlType::Numeric { precision: precision.max(d.scale), scale: d.scale }, Self::Decimal(d)))
     }
 
     pub fn coerce_numeric(&self, target: &SqlType) -> Result<Self, SqlError> {
@@ -172,7 +172,7 @@ impl SqlValue {
                 other => SqlDecimal::parse(&other.to_display_string())?,
             };
             return target.checked_decimal(decimal).map(Self::Decimal).map_err(|mut error| {
-                if error.number == 8115 && matches!(target, SqlType::Decimal { .. }) {
+                if error.number == 8115 && matches!(target, SqlType::Decimal { .. } | SqlType::Numeric { .. }) {
                     error.state = 8;
                 }
                 error
@@ -231,7 +231,7 @@ impl IdentityRange {
         let steps = i128::from(offset) + i128::from(self.started);
         let wide = i128::from(self.base) + steps * i128::from(self.increment);
         i64::try_from(wide).ok().filter(|&v| {
-            self.ty.accepts_integer_storage(v) || matches!(self.ty, SqlType::Decimal { precision, scale: 0 }
+            self.ty.accepts_integer_storage(v) || matches!(self.ty, SqlType::Decimal { precision, scale: 0 } | SqlType::Numeric { precision, scale: 0 }
                 if precision >= 19 || wide.abs() < 10_i128.pow(u32::from(precision)))
         }).ok_or_else(|| SqlError::new(8115, 16, 1, format!(
             "Arithmetic overflow error converting IDENTITY to data type {}.", self.ty.sql_server_name()

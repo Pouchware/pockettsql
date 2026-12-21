@@ -119,7 +119,7 @@ impl Session {
             for c in &tm.columns {
                 let len = c.sql_type.max_length_bytes() as i32;
                 let (prec, scale) = match &c.sql_type {
-                    SqlType::Decimal { precision, scale } => {
+                    SqlType::Decimal { precision, scale } | SqlType::Numeric { precision, scale } => {
                         (precision.to_string(), scale.to_string())
                     }
                     SqlType::Int => ("10".into(), "0".into()),

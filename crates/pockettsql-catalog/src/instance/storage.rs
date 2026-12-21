@@ -22,10 +22,22 @@ impl Instance {
         Ok(())
     }
 
+    // VACUUM INTO and SQLite Backup copy only main. Validate the actual
+    // snapshot, not a separate catalog read that can race concurrent DDL.
+    fn require_single_file_snapshot(conn: &Connection) -> Result<(), SqlError> {
+        if !Self::catalog_filegroups(conn)?.is_empty() {
+            return Err(SqlError::internal(
+                "Single-file backup and restore do not support secondary filegroups.",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn backup_database(&self, db_name: &str, dest_path: &str) -> Result<(), SqlError> {
         let canonical = self
             .resolve_database_name(db_name)?
             .ok_or_else(|| SqlError::database_not_found(db_name))?;
+        let _pin = self.pin_database(&canonical)?;
         let dest = self.backup_destination(dest_path)?;
         let snapshot = StagedFile::new(&dest)?;
         let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(canonical.clone(), "sa")));
@@ -42,9 +54,10 @@ impl Instance {
         }
         // Write metadata only to the private snapshot. Concurrent backups must
         // never overwrite one another's cutoffs on the live database.
-        {
+        let encrypted_snapshot = {
             let copy = Connection::open_with_flags(snapshot.path(), OpenFlags::SQLITE_OPEN_READ_WRITE)
                 .map_err(|e| SqlError::internal(format!("Open backup snapshot failed: {e}")))?;
+            Self::require_single_file_snapshot(&copy)?;
             copy.execute_batch("CREATE TABLE IF NOT EXISTS __sys_restore_position (
                 id INTEGER PRIMARY KEY CHECK(id=1), archive_seq INTEGER NOT NULL CHECK(archive_seq>=0)
             )").map_err(|e| SqlError::internal(format!("Backup position schema failed: {e}")))?;
@@ -53,8 +66,9 @@ impl Instance {
                     "INSERT OR REPLACE INTO __sys_backup_meta (id, backup_ts_utc_ms) VALUES (1, ?1)",
                     params![backup_ts_ms],
                 )).map_err(|e| SqlError::internal(format!("Backup metadata update failed: {e}")))?;
-        }
-        if crate::tde::is_database_encrypted(&conn)? {
+            crate::tde::is_database_encrypted(&copy)?
+        };
+        if encrypted_snapshot {
             let mk = self.tde_master_key().ok_or_else(|| {
                 SqlError::new(
                     33111,
@@ -159,6 +173,10 @@ impl Instance {
             register_sqlite_extensions(&src_conn, src_rt).map_err(|e| {
                 SqlError::internal(format!("Failed to initialize backup connection: {e}"))
             })?;
+            // Keep validation and the SQLite backup reader on one snapshot.
+            let src_conn = src_conn.unchecked_transaction()
+                .map_err(|e| SqlError::internal(format!("Open restore snapshot failed: {e}")))?;
+            Self::require_single_file_snapshot(&src_conn)?;
             let integrity: String = src_conn
                 .query_row("PRAGMA quick_check", [], |r| r.get(0))
                 .map_err(|e| SqlError::internal(format!("Backup integrity check failed: {e}")))?;
@@ -234,6 +252,7 @@ impl Instance {
         let canonical = self
             .resolve_database_name(db_name)?
             .ok_or_else(|| SqlError::database_not_found(db_name))?;
+        let _pin = self.pin_database(&canonical)?;
         let dest = self.backup_destination(dest_path)?;
         let mut watermarks = self.log_backup_watermarks.write();
         let key = canonical.to_ascii_lowercase();
@@ -430,6 +449,10 @@ impl Instance {
             let src_rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(db_name, "sa")));
             register_sqlite_extensions(&src_conn, src_rt)
                 .map_err(|e| SqlError::internal(format!("Snapshot init failed: {e}")))?;
+            // Keep validation and the SQLite backup reader on one snapshot.
+            let src_conn = src_conn.unchecked_transaction()
+                .map_err(|e| SqlError::internal(format!("Open restore snapshot failed: {e}")))?;
+            Self::require_single_file_snapshot(&src_conn)?;
             let integrity: String = src_conn
                 .query_row("PRAGMA quick_check", [], |r| r.get(0))
                 .map_err(|e| SqlError::internal(format!("Snapshot check failed: {e}")))?;

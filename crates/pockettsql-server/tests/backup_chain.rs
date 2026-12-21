@@ -222,3 +222,42 @@ fn active_sessions_and_attached_databases_exclude_restore() {
     drop((admin, engine, inst));
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn single_file_snapshots_never_publish_or_restore_partial_filegroups() {
+    let dir = std::env::temp_dir().join(format!("pql-partial-{}", std::process::id()));
+    let inst = Instance::open_dir(dir.join("data")).unwrap();
+    inst.set_file_io_policy(FileIoPolicy {
+        allow_file_io: true,
+        backup_dir: Some(dir.clone()),
+        bulk_dir: None,
+    });
+    let engine = Engine::new(inst.clone());
+    inst.create_database("Reports").unwrap();
+    let mut writer = engine.open_session("Reports", "sa").unwrap();
+    writer.execute_batch("CREATE TABLE Summary(i INT); INSERT Summary VALUES(42)").unwrap();
+    inst.backup_database("Reports", "safe.bak").unwrap();
+    let good = fs::read(dir.join("safe.bak")).unwrap();
+    writer.execute_batch("CREATE TABLE Details(i INT) ON Archive; INSERT Details VALUES(12)").unwrap();
+    drop(writer);
+    assert!(inst.backup_database("Reports", "safe.bak").is_err());
+    assert_eq!(fs::read(dir.join("safe.bak")).unwrap(), good);
+
+    // Reproduce the former VACUUM main-only format with valid backup metadata.
+    let legacy = dir.join("partial.bak");
+    fs::write(&legacy, good).unwrap();
+    let db = rusqlite::Connection::open(&legacy).unwrap();
+    assert_eq!(db.execute("UPDATE __sys_tables SET filegroup='Archive'", []).unwrap(), 1);
+    drop(db);
+    assert!(inst.restore_database("Missing", "partial.bak", false).is_err());
+    assert!(inst.resolve_database_name("Missing").unwrap().is_none());
+    assert!(inst.restore_database("Reports", "partial.bak", true).is_err());
+    let mut reader = engine.open_session("Reports", "sa").unwrap();
+    let results = reader.execute_batch("SELECT i FROM Details").unwrap();
+    let ExecOutput::ResultSet(rows) = &results[0] else { panic!() };
+    assert_eq!(rows.rows, vec![vec![SqlValue::Int(12)]]);
+    drop(reader);
+    drop(engine);
+    drop(inst);
+    fs::remove_dir_all(dir).unwrap();
+}

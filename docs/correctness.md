@@ -1302,3 +1302,16 @@ restart, Unicode and punctuation collisions, and unrelated file survival.
 Pending work includes crash injection between catalog commit and cleanup,
 orphan reclamation, legacy migration fixtures, filegroup name collisions,
 TDE file enumeration, checkpoint busy reporting and live SQL Server comparisons.
+
+### Single-file backup boundary
+
+Full backup checks the staged catalog before publication. Restore holds a
+read transaction from validation through copy and rejects secondary filegroup
+references before target creation or replacement. This limitation also applies
+to memory catalogs declaring secondary groups. Full and log backup pin their
+source during capture. Encryption follows the staged image's TDE state.
+
+Partial support only. A future multi-file format needs a consistent cut across
+all shards, per-file integrity and atomic restore publication. The local
+backup_chain test covers preservation of a previous backup and both absent
+and existing restore targets. Live parity remains unverified.

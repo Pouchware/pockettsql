@@ -687,7 +687,7 @@ impl Instance {
         Ok(Some(alias))
     }
 
-    fn catalog_filegroups(conn: &Connection) -> Result<Vec<String>, SqlError> {
+    pub(super) fn catalog_filegroups(conn: &Connection) -> Result<Vec<String>, SqlError> {
         let mut stmt = conn
             .prepare("SELECT DISTINCT filegroup FROM __sys_tables WHERE LOWER(filegroup) != 'primary'")
             .map_err(|e| SqlError::internal(e.to_string()))?;

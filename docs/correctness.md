@@ -3177,3 +3177,14 @@ autocommit/client transactions, error sequences, peer completion, transaction
 state and stored values before and after connection reuse. All eight matched
 2022 and 2025 in memory and on disk. Still unverified: attention racing with
 a worker finishing and non-DML interleaving across more than two active SIDs.
+
+### Attention versus MARS batch rollback
+
+A trailing batch rollback diagnostic used to hide the original attention.
+The lock manager now identifies schema probes separately from execution
+waits. When the batch owns an open transaction, an interrupted statement
+reports 3997 with the original termination flag. A schema probe keeps the
+pre-execution cancellation diagnostic. An already aborted transaction is
+not rolled back again. WAITFOR independently tests execution without a DML
+termination INFO. The ten batch-owned cases matched 2022 and 2025 in both
+storage modes. Still test compilation after prior writes and nested RPCs.

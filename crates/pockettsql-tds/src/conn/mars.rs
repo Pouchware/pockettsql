@@ -49,7 +49,7 @@ fn execute_request(
     let mut out =
         execute_tds_request_outcome(sess, req.kind, req.status, req.body, client_ce, max_body);
     if let TdsWorkOutcome::Outputs { outputs, .. } = &mut out
-        && let Err(error) = sess.finish_mars_batch(initial, outputs.len())
+        && let Err(error) = sess.finish_mars_batch(initial, outputs)
     {
         outputs.push(ExecOutput::Error(error));
     }

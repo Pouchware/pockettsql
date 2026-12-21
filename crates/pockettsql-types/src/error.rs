@@ -6,6 +6,8 @@ use thiserror::Error;
 pub enum ErrorOrigin {
     Engine,
     Attention { statement_terminated: bool },
+    /// Cancelled during schema resolution, before statement execution.
+    SchemaAttention,
     Dml,
     Projection,
     RaiseError,
@@ -31,7 +33,7 @@ impl SqlError {
 
 
     pub fn is_attention(&self) -> bool {
-        matches!(self.origin, ErrorOrigin::Attention { .. })
+        matches!(self.origin, ErrorOrigin::Attention { .. } | ErrorOrigin::SchemaAttention)
     }
 
     pub fn lock_timeout(schema: bool) -> Self {

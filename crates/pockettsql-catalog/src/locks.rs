@@ -383,7 +383,12 @@ impl LockManager {
             if wait.cancelled() {
                 st.wait_for.remove(&tx_id);
                 st.victims.remove(&tx_id);
-                return Err(SqlError::cancelled());
+                let error = SqlError::cancelled();
+                return Err(if mode == LockMode::SchemaProbe {
+                    error.with_origin(pockettsql_types::error::ErrorOrigin::SchemaAttention)
+                } else {
+                    error
+                });
             }
             if st.victims.remove(&tx_id) {
                 st.wait_for.remove(&tx_id);

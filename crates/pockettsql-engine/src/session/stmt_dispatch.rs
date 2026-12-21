@@ -144,6 +144,35 @@ impl Session {
         Ok(FlowSignal::None)
     }
 
+    fn check_schema_access(&self, stmt: &Stmt) -> Result<(), SqlError> {
+        let check = |name: &ObjectName| {
+            if is_temp_or_var_obj(name) { return Ok(()); }
+            self.instance.lock_manager.acquire(self.session_id, self.schema_key(name),
+                LockMode::SchemaProbe, self.lock_timeout_ms)
+        };
+        match stmt {
+            Stmt::Insert(i) => check(&i.table)?,
+            Stmt::Update(u) => check(&u.target)?,
+            Stmt::Delete(d) => check(&d.target)?,
+            Stmt::Select(sel) => {
+                if let SetExpr::Query(q) = &sel.body {
+                    for t in &q.from {
+                        for f in std::iter::once(&t.factor).chain(t.joins.iter().map(|j| &j.right)) {
+                            if let TableFactor::Table { name, .. } = f { check(name)?; }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn schema_key(&self, name: &ObjectName) -> LockKey {
+        LockKey::schema(name.db_name().unwrap_or(&self.current_db_cached),
+            name.schema_name().unwrap_or("dbo"), name.table_name())
+    }
+
     pub(super) fn exec_stmt(
         &mut self,
         stmt: &Stmt,
@@ -217,6 +246,9 @@ impl Session {
                 self.require_committable()?;
             }
         }
+        if self.instance.lock_manager.has_holders() {
+            self.check_schema_access(stmt)?;
+        }
         self.validate_catalog_scope(stmt)?;
         if (into.is_some() || is_object_ddl_stmt(stmt)) && !is_local_temp && !self.is_current_principal_sysadmin() {
             let req_perm = match stmt {
@@ -238,9 +270,29 @@ impl Session {
         if self.trancount == 0 {
             self.runtime.write().current_tx_id = self.instance.allocate_tx_id();
         }
+        let target = match stmt {
+            Stmt::AlterTable(t) => Some(&t.name),
+            Stmt::DropTable { name, .. } => Some(name),
+            Stmt::CreateIndex(i) => Some(&i.table),
+            Stmt::DropIndex { table, .. } => table.as_ref(),
+            Stmt::AlterIndex { table, .. } => Some(table),
+            _ => None,
+        };
+        let acquired = if let Some(name) = target.filter(|n| executes && !is_temp_or_var_obj(n)) {
+            self.instance.lock_manager.begin_schema_change(
+                self.session_id, self.schema_key(name), self.tx_savepoints.len(), self.lock_timeout_ms,
+            )?
+        } else {
+            None
+        };
         let res = self.exec_stmt_inner(stmt, outputs);
         if executes && res.is_ok() && stmt_is_ddl_like(stmt) && !is_local_temp {
             self.invalidate_db_schema();
+        }
+        if let Some(key) = acquired
+            && (self.trancount == 0 || res.is_err())
+        {
+            self.instance.lock_manager.release_schema_change(self.session_id, key);
         }
         res
     }

@@ -2756,3 +2756,23 @@ savepoint before retrying the insert and committing a different key. The
 2022 and 2025 comparisons passed for typed values, column schema, row counts,
 error sequences and persisted rows. This schedule orders the DDL between
 commands. It does not test a DDL commit racing an in-flight statement.
+
+### Schema modification contention before binding
+
+While another session held an uncommitted DROP INDEX, SQL Server 2022
+and 2025 returned error 1222, severity 16, state 56 for SELECT and DML.
+PocketTSQL leaked a SQLite schema error as 50000 on reads and used the
+data lock state 51 on writes. The lock manager now tracks table names
+before catalog lookup for ALTER TABLE, DROP TABLE and named index DDL.
+Direct readers and DML targets wait before binding. Schema ownership
+survives repeated changes, follows savepoint depth, and on commit is
+released after catalog version publication. The local lock test checks
+that rollback does not discard earlier schema or row locks.
+
+The two-connection SqlClient schedule passed on both versions with
+LOCK_TIMEOUT 0 and 100, including NOLOCK, retry after rollback and typed
+result metadata. This is partial coverage. A pre-bind probe does not hold
+a stability lock for an entire running statement. Nested sources, views,
+aliases, cross-database operations, unrelated tables under SQLite shared
+cache, cancellation during a wait and the reverse race (DDL starting
+during an active read) still require investigation.

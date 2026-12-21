@@ -79,7 +79,7 @@ impl Session {
         if self.lock_timeout_ms == 0
             && matches!(err.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseLocked | rusqlite::ErrorCode::DatabaseBusy))
         {
-            return SqlError::new(1222, 16, 51, "Lock request time out period exceeded.");
+            return SqlError::lock_timeout(false);
         }
         let msg = err.to_string();
         if msg == "integer overflow" {

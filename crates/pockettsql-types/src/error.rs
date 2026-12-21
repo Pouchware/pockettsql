@@ -23,6 +23,10 @@ pub struct SqlError {
 }
 
 impl SqlError {
+    pub fn lock_timeout(schema: bool) -> Self {
+        Self::new(1222, 16, if schema { 56 } else { 51 }, "Lock request time out period exceeded.")
+    }
+
     /// Decode the error envelope emitted by T-SQL storage functions, including
     /// the legacy number-only form. The message may contain further colons.
     pub fn from_storage_function(message: &str) -> Option<Self> {

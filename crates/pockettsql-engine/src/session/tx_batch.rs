@@ -552,7 +552,6 @@ impl Session {
             self.instance
                 .app_locks
                 .release_all_for_owner(LockOwner::Transaction(self.session_id));
-            self.instance.lock_manager.release_all(self.session_id);
             if self.cursor_close_on_commit {
                 for cs in self.cursors.values_mut() {
                     cs.is_open = false;
@@ -571,8 +570,10 @@ impl Session {
                 let ver = self.db_schema_ver.load(Ordering::Acquire);
                 self.catalog_cache.clear(ver);
                 self.local_plan_l1.clear();
-            self.local_write_l1.clear();
+                self.local_write_l1.clear();
             }
+            // Wake schema waiters only after publishing the committed catalog version.
+            self.instance.lock_manager.release_all(self.session_id);
         } else {
             self.trancount -= 1;
         }
@@ -793,6 +794,7 @@ impl Session {
                 self.tx_staged_ops.truncate(index + 1);
                 self.tx_savepoints.truncate(slot + 1);
             }
+            self.instance.lock_manager.rollback_schema_locks(self.session_id, slot);
             return self.journal_control("ROLLBACK TRANSACTION", Some(sp));
         }
         let mut retained = Ok(());

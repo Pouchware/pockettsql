@@ -6,8 +6,10 @@ namespace DotnetCompat;
 
 public sealed partial class TypedOracleTests
 {
-    [Fact]
-    public async Task CachedInsertAcrossIndexChanges()
+    [Theory]
+    [InlineData(0)]
+    [InlineData(100)]
+    public async Task CachedInsertAcrossIndexChanges(int timeout)
     {
         var cs = ReferenceConnection();
         if (cs == null) return;
@@ -62,6 +64,33 @@ public sealed partial class TypedOracleTests
                 await Execute(ddl, $"CREATE UNIQUE INDEX IX_{name} ON dbo.{name}(d,k)");
                 await Write(2);
                 await Write(3);
+                await Execute(writer, $"SET LOCK_TIMEOUT {timeout}");
+                await Execute(ddl, "BEGIN TRANSACTION");
+                try
+                {
+                    await Execute(ddl, $"DROP INDEX IX_{name} ON dbo.{name}");
+                    await Write(5);
+                    foreach (var sql in new[] {
+                        $"SELECT * FROM dbo.{name}",
+                        $"SELECT * FROM dbo.{name} WITH (NOLOCK)",
+                        $"UPDATE dbo.{name} SET d=9 WHERE k=1",
+                        $"DELETE FROM dbo.{name} WHERE k=2"
+                    })
+                    {
+                        try { events.Add(("affected", await Execute(writer, sql))); }
+                        catch (SqlException ex)
+                        {
+                            foreach (SqlError error in ex.Errors)
+                                events.Add((error.Number, error.Class, error.State, error.Message));
+                        }
+                    }
+                }
+                finally
+                {
+                    await Execute(ddl, "ROLLBACK");
+                    await Execute(writer, "SET LOCK_TIMEOUT -1");
+                }
+                await Write(5);
                 await Execute(writer, "BEGIN TRANSACTION; SAVE TRANSACTION BeforeDrop");
                 try
                 {

@@ -375,7 +375,9 @@ fn lower_call_body(
                 let be = if matches!(fn_upper.as_str(), "MIN" | "MAX") && be.sql_type == SqlType::UniqueIdentifier {
                     BoundExpr { nullable: be.nullable, sql_type: SqlType::UniqueIdentifier, sql: be.into_order_sql() }
                 } else if matches!(fn_upper.as_str(), "MIN" | "MAX") || distinct {
-                    be.with_key_collation()
+                    let mut key = be.with_key_collation();
+                    key.sql.push_str(unicode_order_suffix(&key.sql_type, projected_collation(e, ctx)));
+                    key
                 } else {
                     be
                 };
@@ -1374,7 +1376,7 @@ fn lower_call_body(
                 for o in ob {
                     let bo = lower_expr(&o.expr, ctx, scope)?;
                     let dir = if o.asc { "ASC" } else { "DESC" };
-                    o_sqls.push(format!("{} {dir}", bo.into_order_sql()));
+                    o_sqls.push(format!("{} {dir}", bo.ordered(projected_collation(&o.expr, ctx))));
                 }
                 format!(" ORDER BY {}", o_sqls.join(", "))
             } else {
@@ -1969,7 +1971,7 @@ fn lower_call_body(
             for o in &resolved_w.order_by {
                 let bo = lower_expr(&o.expr, ctx, scope)?;
                 let dir = if o.asc { "ASC" } else { "DESC" };
-                o_sqls.push(format!("{} {dir}", bo.into_order_sql()));
+                o_sqls.push(format!("{} {dir}", bo.ordered(projected_collation(&o.expr, ctx))));
             }
             over_parts.push(format!("ORDER BY {}", o_sqls.join(", ")));
         }

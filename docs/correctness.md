@@ -2492,3 +2492,21 @@ FLOAT during ALTER, and 245 state 1 for INT, SMALLINT and TINYINT.
 Compiled and coordinated write failures must retain their DML origin so
 the wire encoder can report statement termination. The five previously
 different error chains now match. Three ORDER BY differences remain.
+
+### Unicode word order
+
+Use a distinct SQLite comparator and matching planner key for default
+Unicode comparisons. Do not change the ordering of existing ANSI indexes.
+Range and sort queries may need an extra sort over old keys. Equality
+retains the declared index collation. Tests cover indexed and unindexed
+sorting, ranges, window order, ordinals, MIN/MAX and binary overrides.
+Non-ASCII linguistic weights and other locale profiles remain incomplete.
+On this machine 999,900 optimized-build comparisons of adjacent generated
+SKU keys took 10–11 ms with the alphanumeric branch versus 113–115 ms with
+the general iterator and 7–10 ms with the old byte comparator. This does
+not measure indexed query throughput.
+
+The typed suite passed 60/60 on 2022 and 2025 before adding NullTransport.
+The separate numeric sqlcmd run passed 28/30 on each. Its two differences
+involve rendering SQL NULL as truncated text or 0xNULL. SqlClient verified
+the cell values but found additional column name and NULLIF metadata gaps.

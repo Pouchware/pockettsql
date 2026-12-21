@@ -323,7 +323,9 @@ fn lower_select(
                 return Err(SqlError::internal("Invalid projected order key."));
             };
             if column.sql_type != SqlType::UniqueIdentifier {
-                return Ok(format!("{ordinal} {dir}"));
+                let name = projection_semantics.get(idx).and_then(|info| info.collation);
+                let suffix = crate::expr::unicode_order_suffix(&column.sql_type, name);
+                return Ok(format!("{ordinal}{suffix} {dir}"));
             }
             let name = if column.name.is_empty() {
                 format!("column_{ordinal}")
@@ -349,6 +351,7 @@ fn lower_select(
             std::mem::swap(&mut ctx.relation_semantics, &mut scope_for_order.relations);
             std::mem::swap(&mut ctx.table_aliases, &mut scope_for_order.aliases);
             let bound = lower_expr(&o.expr, ctx, &scope_for_order.columns);
+            let order_collation = crate::expr::projected_collation(&o.expr, ctx);
             std::mem::swap(&mut ctx.table_aliases, &mut scope_for_order.aliases);
             std::mem::swap(&mut ctx.relation_semantics, &mut scope_for_order.relations);
             let be = match bound {
@@ -410,7 +413,10 @@ fn lower_select(
                     continue;
                 }
             }
-            let coll = if matches!(be.sql_type, SqlType::HierarchyId) {
+            let word = crate::expr::unicode_order_suffix(&be.sql_type, order_collation);
+            let coll = if !word.is_empty() {
+                word
+            } else if matches!(be.sql_type, SqlType::HierarchyId) {
                 " COLLATE TSQL_HIERARCHYID"
             } else if be.sql_type.is_string() && crate::expr::text_input(&o.expr).is_none() && !matches!(o.expr,
                 Expr::Collate { .. } | Expr::Ident(_) | Expr::QuotedIdent(_) | Expr::CompoundIdent(_)
@@ -966,7 +972,7 @@ fn lower_query_spec(
                     }
                 } else {
                     let be = lower_expr(&o.expr, ctx, &full_scope)?.with_key_collation();
-                    obs.push(format!("{} {dir}", be.into_order_sql()));
+                    obs.push(format!("{} {dir}", be.ordered(crate::expr::projected_collation(&o.expr, ctx))));
                 }
             }
             sql.push_str(" ORDER BY ");
@@ -1787,7 +1793,7 @@ pub(crate) fn lower_for_xml_path_scalar(
         for o in order_by {
             let bo = lower_expr(&o.expr, ctx, &expr_scope)?;
             let dir = if o.asc { "ASC" } else { "DESC" };
-            obs.push(format!("{} {dir}", bo.into_order_sql()));
+            obs.push(format!("{} {dir}", bo.ordered(crate::expr::projected_collation(&o.expr, ctx))));
         }
         format!(" ORDER BY {}", obs.join(", "))
     };

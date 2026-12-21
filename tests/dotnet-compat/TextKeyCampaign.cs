@@ -1,3 +1,4 @@
+using System.Data.Common;
 using System.Text.Json;
 using Microsoft.Data.SqlClient;
 using Xunit;
@@ -97,6 +98,25 @@ public sealed partial class TypedOracleTests
             events.Add(JsonSerializer.Serialize(new { collation, needle, source, narrow, wide }));
             Assert.Equal(expected, narrow);
             Assert.Equal((long)expected, wide);
+            Assert.False(await reader.ReadAsync());
+        }
+        await using (var cmd = new SqlCommand("""
+            SELECT REPLACE(@source COLLATE Turkish_CI_AS,N'I',N'x'),
+                   REPLACE(@source COLLATE Latin1_General_BIN2,N'I',N'x'),
+                   REPLACE(CAST(REPLICATE(N'a',3000) AS NVARCHAR(3000)),N'a',N'bb'),
+                   REPLACE(CAST(REPLICATE(N'a',3000) AS NVARCHAR(MAX)),N'a',N'bb'),
+                   REPLACE('abc','a',N'ç')
+            """, conn))
+        {
+            cmd.Parameters.Add("@source", System.Data.SqlDbType.NVarChar, 20).Value = "Iıiİ ";
+            await using var reader = await cmd.ExecuteReaderAsync();
+            Assert.True(await reader.ReadAsync());
+            var columns = reader.GetColumnSchema().Select(c => new { c.DataTypeName, c.ColumnSize }).ToArray();
+            var values = Enumerable.Range(0, reader.FieldCount).Select(reader.GetString).ToArray();
+            Assert.Equal(new[] { "xxiİ ", "xıiİ ", new string('b',4000), new string('b',6000), "çbc" }, values);
+            Assert.Equal("nvarchar", columns[4].DataTypeName);
+            Assert.Equal(4000, columns[2].ColumnSize);
+            events.Add(JsonSerializer.Serialize(new { columns, values }));
             Assert.False(await reader.ReadAsync());
         }
         foreach (var locale in new[] { "Turkish_CI_AS", "Turkish_CS_AS" })

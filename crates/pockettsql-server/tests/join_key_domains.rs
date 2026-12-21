@@ -440,3 +440,32 @@ fn charindex_respects_collation_position_and_width() {
         assert_eq!(rows(&mut s, sql), vec![vec![expected]], "{sql}");
     }
 }
+
+#[test]
+fn replace_uses_source_collation_for_writes_and_bounds_expansion() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch(
+        "CREATE TABLE RewriteKeys(id INT PRIMARY KEY, tr NVARCHAR(20) COLLATE Turkish_CI_AS,
+         bin NVARCHAR(20) COLLATE Latin1_General_BIN2);
+         INSERT RewriteKeys VALUES(1,N'Iıiİ ',N'AaaA'),(2,NULL,NULL);
+         UPDATE RewriteKeys SET tr=REPLACE(tr,N'I',N'x'),bin=REPLACE(bin,N'a',N'z')",
+    ).unwrap();
+    let text = |x: &str| SqlValue::String(x.into());
+    assert_eq!(rows(&mut s, "SELECT tr,bin FROM RewriteKeys ORDER BY id"), vec![
+        vec![text("xxiİ "),text("AzzA")], vec![SqlValue::Null,SqlValue::Null],
+    ]);
+    for (sql, expected) in [
+        ("SELECT REPLACE(N'aaaaa', N'aa', N'X')", "XXa"),
+        ("SELECT REPLACE(N'abc', N'', N'X')", "abc"),
+        ("SELECT REPLACE(N'café' COLLATE SQL_Latin1_General_CP1_CI_AI,N'E',N'!')", "caf!"),
+        ("SELECT REPLACE(N'İi', N'i', NULL)", ""),
+    ] {
+        let value = if expected.is_empty() { SqlValue::Null } else { text(expected) };
+        assert_eq!(rows(&mut s, sql), vec![vec![value]], "{sql}");
+    }
+    for (ty, size) in [("NVARCHAR(3000)",4000), ("NVARCHAR(MAX)",6000)] {
+        let sql = format!("SELECT REPLACE(CAST(REPLICATE(N'a',3000) AS {ty}), N'a', N'bb')");
+        assert_eq!(rows(&mut s, &sql), vec![vec![text(&"b".repeat(size))]]);
+    }
+}

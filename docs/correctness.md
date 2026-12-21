@@ -1727,3 +1727,21 @@ typed RPC reads. Live SQL Server checks remain pending, especially empty
 patterns, NULL starts, mixed binary/text conversion, 8,000-character
 pattern limits, code pages, supplementary characters and locale expansions.
 REPLACE still uses divergent ASCII-only and exact substring matching.
+
+### REPLACE write correctness
+
+An UPDATE of a BIN2 value AaaA stored zzzz instead of AzzA. SQLite used
+ASCII case folding while the native executor used exact Rust replacement.
+Both now visit non-overlapping matches with the same prefix matcher used
+for CHARINDEX. Source byte offsets preserve unmatched spellings and spaces.
+Result type uses all three argument types for Unicode promotion and the
+first for MAX. Bounded output stops at the applicable width during emission.
+
+The native path handles a source column and literal pattern and replacement.
+The binder resolves other forms. Legacy three-argument SQLite expressions
+have no type or collation argument and retain a default, unbounded domain.
+Check persisted generated columns and existing indexes before upgrading.
+Local tests cover written values, typed RPC results, bounded/MAX expansion,
+and 4,096 seeded BIN2 comparisons against Rust substring replacement.
+Pending live checks include return metadata, mixed collations, legacy code
+pages, binary conversion, NUL, pattern limits and supplementary characters.

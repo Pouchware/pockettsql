@@ -70,3 +70,29 @@ fn native_charindex_uses_declared_source_width_and_collation() {
         assert_eq!(eval_expr(&expr, &row, &schema, &EmptySessionVars).unwrap(), expected);
     }
 }
+
+#[test]
+fn native_replacement_preserves_original_unmatched_text() {
+    for (collation, expected) in [
+        (Collation::TurkishCiAs, "xxiİ "),
+        (Collation::Latin1GeneralBin2, "xıiİ "),
+    ] {
+        let schema = RowSchema::from_vec(vec![RowColMeta {
+            rel_idx: 0,
+            alias_lower: "t".into(),
+            col_name: "k".into(),
+            col_lower: "k".into(),
+            sql_type: SqlType::NVarChar(Some(20)),
+            nullable: true,
+            collation,
+        }]);
+        let mut expr = call("REPLACE", Expr::Ident("k".into()));
+        if let Expr::FunctionCall { args, .. } = &mut expr {
+            for v in ["I", "x"] {
+                args.push(FunctionArg::Expr(Expr::String { value: v.into(), is_unicode: true }));
+            }
+        }
+        let row = [SqlValue::String("Iıiİ ".into())];
+        assert_eq!(eval_expr(&expr, &row, &schema, &EmptySessionVars).unwrap(), SqlValue::String(expected.into()));
+    }
+}

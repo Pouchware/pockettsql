@@ -810,14 +810,21 @@ fn lower_call_body(
                 nullable: true,
             }
         }
-        "REPLACE" => BoundExpr {
-            sql: format!("tsql_replace_ci({})", arg_sqls.join(", ")),
-            sql_type: arg_types
-                .first()
-                .cloned()
-                .unwrap_or(SqlType::NVarChar(None)),
-            nullable: true,
-        },
+        "REPLACE" => {
+            let [source, pattern, replacement] = arg_types.as_slice() else {
+                return Err(SqlError::new(174, 15, 1, "REPLACE requires 3 arguments."));
+            };
+            let coll = match &args[0] {
+                FunctionArg::Expr(e) => projected_collation(e, ctx),
+                _ => None,
+            }.unwrap_or("SQL_Latin1_General_CP1_CI_AS");
+            let sql_type = source.replace_result(pattern, replacement);
+            BoundExpr {
+                sql: format!("tsql_replace_collated({}, '{coll}', '{sql_type}')", arg_sqls.join(", ")),
+                sql_type,
+                nullable: true,
+            }
+        }
         "TRANSLATE" => BoundExpr {
             sql: format!("tsql_translate({})", arg_sqls.join(", ")),
             sql_type: arg_types

@@ -201,15 +201,27 @@ pub(super) fn register_string_and_convert_udfs(
         let s = value_ref_to_string(ctx.get_raw(1));
         Ok(Value::Integer(tsql_patindex_pos(&pat, &s)))
     })?;
-    reg_det(conn, "tsql_replace_ci", 3, |ctx| {
-        if matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) || matches!(ctx.get_raw(2), ValueRef::Null) {
-            return Ok(Value::Null);
-        }
-        let s = value_ref_to_string(ctx.get_raw(0));
-        let from = value_ref_to_string(ctx.get_raw(1));
-        let to = value_ref_to_string(ctx.get_raw(2));
-        Ok(Value::Text(replace_ci(&s, &from, &to)))
-    })?;
+    // Keep the original three-argument entry point for stored expressions.
+    for (name, arity) in [("tsql_replace_ci", 3), ("tsql_replace_collated", 5)] {
+        reg_det(conn, name, arity, |ctx| {
+            use pockettsql_types::{Collation, SqlType, util};
+            if (0..3).any(|i| matches!(ctx.get_raw(i), ValueRef::Null)) {
+                return Ok(Value::Null);
+            }
+            let (coll, ty) = if ctx.len() == 3 {
+                (Collation::default(), SqlType::NVarChar(None))
+            } else {
+                let coll = ctx.get_raw(3).as_str().ok().and_then(Collation::from_name)
+                    .ok_or_else(|| tsql_udf_err(448, 16, 1, "Invalid REPLACE collation."))?;
+                let ty = ctx.get_raw(4).as_str().ok().and_then(SqlType::deserialize_spec)
+                    .filter(|ty| matches!(ty, SqlType::NVarChar(_) | SqlType::VarChar(_)))
+                    .ok_or_else(|| tsql_udf_err(50000, 16, 1, "Invalid REPLACE result domain."))?;
+                (coll, ty)
+            };
+            let [text, from, to] = [0, 1, 2].map(|i| value_ref_to_string(ctx.get_raw(i)));
+            Ok(Value::Text(util::replace_text(&text, &from, &to, coll, &ty)))
+        })?;
+    }
     reg_det(conn, "tsql_translate", 3, |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) || matches!(ctx.get_raw(2), ValueRef::Null) {
             return Ok(Value::Null);
@@ -1631,32 +1643,6 @@ fn value_ref_to_codepoint(v: ValueRef<'_>) -> Option<i64> {
 }
 
 pub(super) use pockettsql_types::{tsql_like_matches, tsql_patindex_pos};
-
-pub(super) fn replace_ci(haystack: &str, from: &str, to: &str) -> String {
-    if from.is_empty() {
-        return haystack.to_string();
-    }
-    let h_chars: Vec<char> = haystack.chars().collect();
-    let f_chars: Vec<char> = from.chars().map(|c| c.to_ascii_lowercase()).collect();
-    let flen = f_chars.len();
-    let mut out = String::with_capacity(haystack.len());
-    let mut i = 0;
-    while i < h_chars.len() {
-        if i + flen <= h_chars.len()
-            && h_chars[i..i + flen]
-                .iter()
-                .zip(f_chars.iter())
-                .all(|(hc, fc)| hc.to_ascii_lowercase() == *fc)
-        {
-            out.push_str(to);
-            i += flen;
-        } else {
-            out.push(h_chars[i]);
-            i += 1;
-        }
-    }
-    out
-}
 
 fn round_overflow() -> rusqlite::Error {
     tsql_udf_err(8115, 16, 2, "Arithmetic overflow in numeric expression.")

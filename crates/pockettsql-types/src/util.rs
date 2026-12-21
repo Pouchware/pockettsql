@@ -263,21 +263,24 @@ pub fn tsql_patindex_pos(pat: &str, text: &str) -> i64 {
 }
 
 /// Linear search with memory proportional to the pattern. Count source
-/// units, never UTF-8 bytes of a normalized copy. A zero result is no match.
-fn locate<T: Eq>(pattern: &[T], input: impl Iterator<Item = (T, usize)>, start: i64) -> usize {
+/// units, never UTF-8 bytes of a normalized copy. Visit non-overlapping
+/// half-open intervals until the consumer declines the next match.
+fn visit_matches<T: Eq>(
+    pattern: &[T], input: impl Iterator<Item = (T, usize)>, skip: usize,
+    mut visit: impl FnMut(usize, usize) -> bool,
+) {
     if pattern.is_empty() {
-        return 0;
+        return;
     }
-    let Ok(skip) = usize::try_from(start.max(1) - 1) else { return 0 };
     if let [single] = pattern {
         let mut position = 0;
         for (key, width) in input {
-            if position >= skip && key == *single {
-                return position + 1;
+            if position >= skip && key == *single && !visit(position, position + width) {
+                return;
             }
             position += width;
         }
-        return 0;
+        return;
     }
     let mut prefix = vec![0; pattern.len()];
     let mut matched = 0;
@@ -306,11 +309,65 @@ fn locate<T: Eq>(pattern: &[T], input: impl Iterator<Item = (T, usize)>, start: 
         if pattern[matched] == key {
             matched += 1;
             if matched == pattern.len() {
-                return offsets[(slot + 1) % pattern.len()] + 1;
+                if !visit(offsets[(slot + 1) % pattern.len()], position) {
+                    return;
+                }
+                matched = 0;
             }
         }
     }
-    0
+}
+
+fn locate<T: Eq>(pattern: &[T], input: impl Iterator<Item = (T, usize)>, start: i64) -> usize {
+    let Ok(skip) = usize::try_from(start.max(1) - 1) else { return 0 };
+    let mut result = 0;
+    visit_matches(pattern, input, skip, |start, _| {
+        result = start + 1;
+        false
+    });
+    result
+}
+
+/// Emit only the prefix that fits the result domain, even for large expansions.
+pub fn replace_text(
+    text: &str, from: &str, to: &str, coll: crate::Collation, result: &crate::SqlType,
+) -> String {
+    use crate::SqlType;
+    let mut remaining = match result {
+        SqlType::NVarChar(Some(n)) | SqlType::VarChar(Some(n)) => usize::from(*n),
+        _ => usize::MAX,
+    };
+    let mut output = String::with_capacity(text.len().min(remaining));
+    let mut emit = |piece: &str| {
+        if remaining == usize::MAX {
+            output.push_str(piece);
+            return true;
+        }
+        for c in piece.chars() {
+            let width = match result {
+                SqlType::NVarChar(_) => c.len_utf16(),
+                _ if coll == crate::Collation::Latin1General100CiAsUtf8 => c.len_utf8(),
+                _ => 1,
+            };
+            let Some(left) = remaining.checked_sub(width) else { return false };
+            remaining = left;
+            output.push(c);
+        }
+        remaining != 0
+    };
+    let pattern: Vec<_> = from.chars().map(|c| coll.pattern_char(c)).collect();
+    let input = text.chars().map(|c| (coll.pattern_char(c), c.len_utf8()));
+    let mut cursor = 0;
+    visit_matches(&pattern, input, 0, |start, end| {
+        if !emit(&text[cursor..start]) || !emit(to) {
+            cursor = text.len();
+            return false;
+        }
+        cursor = end;
+        true
+    });
+    emit(&text[cursor..]);
+    output
 }
 
 pub fn charindex(needle: &str, text: &str, start: i64, coll: crate::Collation) -> usize {
@@ -345,6 +402,9 @@ fn charindex_matches_naive_utf16_search() {
         let text: String = (0..draw() % 60).map(|_| alphabet[draw() as usize % alphabet.len()]).collect();
         let needle: String = (0..1 + draw() % 7).map(|_| alphabet[draw() as usize % alphabet.len()]).collect();
         let start = i64::from(draw() % 70) - 4;
+        let actual = replace_text(&text, &needle, "x😀", crate::Collation::Latin1GeneralBin2,
+            &crate::SqlType::NVarChar(None));
+        assert_eq!(actual, text.replace(&needle, "x😀"), "replacement case {case}");
         let units = text.encode_utf16().collect::<Vec<_>>();
         let key = needle.encode_utf16().collect::<Vec<_>>();
         let expected = units.windows(key.len()).enumerate()

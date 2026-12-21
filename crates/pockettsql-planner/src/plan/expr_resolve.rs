@@ -67,6 +67,13 @@ pub fn expr_is_supported(expr: &Expr) -> bool {
             ) {
                 return false;
             }
+            if up == "REPLACE" && !matches!(args.as_slice(), [
+                FunctionArg::Expr(Expr::CompoundIdent(_) | Expr::Ident(_)),
+                FunctionArg::Expr(Expr::String { .. }),
+                FunctionArg::Expr(Expr::String { .. }),
+            ]) {
+                return false;
+            }
             let supported = matches!(
                 up.as_str(),
                 "COUNT"
@@ -907,7 +914,14 @@ pub(super) fn infer_expr_type(expr: &Expr, rels: &[RelScanSpec]) -> (SqlType, bo
                     (SqlType::Int, true)
                 }
                 "UPPER" | "LOWER" | "TRIM" | "LTRIM" | "RTRIM" | "SUBSTRING" | "LEFT" | "RIGHT"
-                | "REPLACE" | "CONCAT" | "CONCAT_WS" => (SqlType::NVarChar(None), true),
+                | "CONCAT" | "CONCAT_WS" => (SqlType::NVarChar(None), true),
+                "REPLACE" => match args.as_slice() {
+                    [FunctionArg::Expr(source), FunctionArg::Expr(pattern), FunctionArg::Expr(to)] => {
+                        let ty = infer_expr_type(source, rels).0;
+                        (ty.replace_result(&infer_expr_type(pattern, rels).0, &infer_expr_type(to, rels).0), true)
+                    }
+                    _ => (SqlType::Null, true),
+                },
                 "ABS" | "FLOOR" | "CEILING" | "ROUND" => {
                     if let Some(FunctionArg::Expr(e)) = args.first() {
                         infer_expr_type(e, rels)

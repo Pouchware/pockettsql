@@ -339,28 +339,28 @@ pub fn parse_tds_type_info(buf: &[u8], pos: &mut usize) -> Result<TdsWireType, S
         }
         0x63 => {
             let max_len = read_u32(buf, pos)?;
-            let _collation = read_slice(buf, pos, 5)?;
+            let collation = read_slice(buf, pos, 5)?;
             Ok(TdsWireType {
-                utf8: false,
+                utf8: crate::ansi::is_utf8(collation),
                 type_id,
                 max_len,
                 precision: 0,
                 scale: 0,
                 is_plp: false,
-                sql_type: SqlType::NVarChar(None),
+                sql_type: SqlType::NText,
             })
         }
         0x23 => {
             let max_len = read_u32(buf, pos)?;
-            let _collation = read_slice(buf, pos, 5)?;
+            let collation = read_slice(buf, pos, 5)?;
             Ok(TdsWireType {
-                utf8: false,
+                utf8: crate::ansi::is_utf8(collation),
                 type_id,
                 max_len,
                 precision: 0,
                 scale: 0,
                 is_plp: false,
-                sql_type: SqlType::VarChar(None),
+                sql_type: SqlType::Text,
             })
         }
         0x22 => {
@@ -372,7 +372,7 @@ pub fn parse_tds_type_info(buf: &[u8], pos: &mut usize) -> Result<TdsWireType, S
                 precision: 0,
                 scale: 0,
                 is_plp: false,
-                sql_type: SqlType::VarBinary(None),
+                sql_type: SqlType::Image,
             })
         }
         other => Err(SqlError::syntax(
@@ -498,7 +498,7 @@ pub fn read_tds_type_value(
                 Ok(SqlValue::Null)
             } else {
                 let b = read_slice(buf, pos, len as usize)?;
-                Ok(SqlValue::String(String::from_utf8_lossy(b).into_owned()))
+                Ok(SqlValue::String(crate::ansi::decode(b, wire.utf8)?))
             }
         }
         0x22 => {

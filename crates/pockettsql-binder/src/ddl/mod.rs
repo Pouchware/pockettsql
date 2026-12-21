@@ -1072,11 +1072,12 @@ pub(super) fn sql_type_to_sqlite_affinity(ty: &SqlType) -> &'static str {
         }
         SqlType::Real | SqlType::Float => "REAL",
         SqlType::Decimal { .. } | SqlType::Numeric { .. } | SqlType::Money | SqlType::SmallMoney => "TEXT COLLATE TSQL_DECIMAL",
-        SqlType::Char(_) | SqlType::VarChar(_) | SqlType::NChar(_) | SqlType::NVarChar(_) => {
+        SqlType::Text | SqlType::NText | SqlType::Char(_) | SqlType::VarChar(_) | SqlType::NChar(_) | SqlType::NVarChar(_) => {
             "TEXT COLLATE SQL_Latin1_General_CP1_CI_AS"
         }
         SqlType::Binary(_)
         | SqlType::VarBinary(_)
+        | SqlType::Image
         | SqlType::UniqueIdentifier
         | SqlType::RowVersion => "BLOB",
         SqlType::Date

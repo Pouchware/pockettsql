@@ -1172,10 +1172,10 @@ impl<'a> Parser<'a> {
             "SMALLMONEY" => SqlType::SmallMoney,
             "CHAR" => SqlType::Char(default_len),
             "VARCHAR" => SqlType::VarChar(Some(default_len)),
-            "TEXT" => SqlType::VarChar(None),
+            "TEXT" => SqlType::Text,
             "NCHAR" => SqlType::NChar(default_len),
             "NVARCHAR" => SqlType::NVarChar(Some(default_len)),
-            "NTEXT" => SqlType::NVarChar(None),
+            "NTEXT" => SqlType::NText,
             "XML" => SqlType::Xml,
             "JSON" => SqlType::Json,
             "HIERARCHYID" => SqlType::HierarchyId,
@@ -1190,7 +1190,7 @@ impl<'a> Parser<'a> {
                     SqlType::VarBinary(Some(default_len))
                 }
             }
-            "IMAGE" => SqlType::VarBinary(None),
+            "IMAGE" => SqlType::Image,
             "UNIQUEIDENTIFIER" => SqlType::UniqueIdentifier,
             "DATE" => SqlType::Date,
             "TIME" => SqlType::Time(7),

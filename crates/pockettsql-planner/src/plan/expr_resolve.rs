@@ -490,8 +490,15 @@ pub(super) fn resolve_and_canonicalize_expr(
             // has no DISTINCT state for SUM/AVG. Delegate to typed aggregates.
             !distinct && matches!(args.as_slice(), [FunctionArg::Expr(e)] if {
                 let input = infer_expr_type(e, rels).0;
-                input.is_integer() || matches!(input, SqlType::Real | SqlType::Float)
+                input.accepts_aggregate(name.table_name()) &&
+                    (input.is_integer() || matches!(input, SqlType::Real | SqlType::Float))
             })
+        }
+        Expr::FunctionCall { name, args, .. }
+            if name.table_name().eq_ignore_ascii_case("MIN") || name.table_name().eq_ignore_ascii_case("MAX") =>
+        {
+            matches!(args.as_slice(), [FunctionArg::Expr(e)] if
+                infer_expr_type(e, rels).0.accepts_aggregate(name.table_name()))
         }
         Expr::Int(n) | Expr::Float(n) => pockettsql_types::SqlValue::numeric_literal(n).is_ok(),
         Expr::Unary { op: UnaryOp::Minus | UnaryOp::BitNot, .. } => false,

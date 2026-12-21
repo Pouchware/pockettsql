@@ -105,7 +105,7 @@ pub fn sqlite_value_to_sql_value(
             }
             _ => Err(SqlError::conversion_failed("value", "uniqueidentifier")),
         },
-        SqlType::Binary(_) | SqlType::VarBinary(_) | SqlType::RowVersion => match val {
+        SqlType::Image | SqlType::Binary(_) | SqlType::VarBinary(_) | SqlType::RowVersion => match val {
             ValueRef::Blob(b) => Ok(SqlValue::Binary(b.to_vec())),
             ValueRef::Text(t) => Ok(SqlValue::Binary(t.to_vec())),
             ValueRef::Integer(i) => Ok(SqlValue::Binary(i.to_be_bytes().to_vec())),
@@ -199,6 +199,7 @@ pub fn sqlite_value_to_sql_value(
         | SqlType::VarChar(_)
         | SqlType::NChar(_)
         | SqlType::NVarChar(_)
+        | SqlType::Text | SqlType::NText
         | SqlType::Time(_)
         | SqlType::Xml
         | SqlType::HierarchyId

@@ -62,9 +62,7 @@ impl ExactAggregate {
                     Self::MoneyAverage => SqlType::Money,
                     _ => SqlType::Decimal { precision: 38, scale: s.sum.scale },
                 }.sum_or_average_type(true);
-                let (precision, scale) = domain.precision_and_scale();
-                let precision = u8::try_from(precision).map_err(|_| overflow())?;
-                let scale = u8::try_from(scale).map_err(|_| overflow())?;
+                let (precision, scale) = domain.catalog_precision_scale();
                 let avg = s
                     .sum
                     .sql_quotient(SqlDecimal::from_i64(s.count), precision, scale)

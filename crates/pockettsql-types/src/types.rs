@@ -27,6 +27,9 @@ pub enum SqlType {
     DateTime2(u8),
     DateTimeOffset(u8),
     RowVersion,
+    Text,
+    NText,
+    Image,
     Xml,
     Json,
     Vector(u16),
@@ -312,14 +315,14 @@ impl SqlType {
     pub fn is_string(&self) -> bool {
         matches!(
             self,
-            SqlType::Char(_) | SqlType::VarChar(_) | SqlType::NChar(_) | SqlType::NVarChar(_)
+            SqlType::Char(_) | SqlType::VarChar(_) | SqlType::NChar(_) | SqlType::NVarChar(_) | SqlType::Text | SqlType::NText
         )
     }
 
     pub fn is_binary(&self) -> bool {
         matches!(
             self,
-            SqlType::Binary(_) | SqlType::VarBinary(_) | SqlType::RowVersion
+            SqlType::Binary(_) | SqlType::VarBinary(_) | SqlType::RowVersion | SqlType::Image
         )
     }
 
@@ -383,6 +386,9 @@ impl SqlType {
             SqlType::DateTime2(_) => "datetime2",
             SqlType::DateTimeOffset(_) => "datetimeoffset",
             SqlType::RowVersion => "timestamp",
+            SqlType::Text => "text",
+            SqlType::NText => "ntext",
+            SqlType::Image => "image",
             SqlType::Xml => "xml",
             SqlType::Json => "json",
             SqlType::Vector(_) => "vector",
@@ -423,6 +429,9 @@ impl SqlType {
             SqlType::DateTime2(_) => 42,
             SqlType::DateTimeOffset(_) => 43,
             SqlType::RowVersion => 189,
+            SqlType::Text => 35,
+            SqlType::NText => 99,
+            SqlType::Image => 34,
             SqlType::Xml => 241,
             SqlType::Json => 244,
             SqlType::Vector(_) => 245,
@@ -510,6 +519,7 @@ impl SqlType {
             SqlType::UserDefined(_) => -1,
             SqlType::Binary(n) => (*n).min(8000) as i16,
             SqlType::VarBinary(Some(n)) => (*n).min(8000) as i16,
+            SqlType::Text | SqlType::NText | SqlType::Image => 16,
             SqlType::VarBinary(None) => -1,
         }
     }
@@ -551,6 +561,9 @@ impl SqlType {
             SqlType::DateTime2(s) => format!("DATETIME2({s})"),
             SqlType::DateTimeOffset(s) => format!("DATETIMEOFFSET({s})"),
             SqlType::RowVersion => "ROWVERSION".into(),
+            SqlType::Text => "TEXT".into(),
+            SqlType::NText => "NTEXT".into(),
+            SqlType::Image => "IMAGE".into(),
             SqlType::Xml => "XML".into(),
             SqlType::Json => "JSON".into(),
             SqlType::Vector(d) => {
@@ -624,6 +637,9 @@ impl SqlType {
             return Some(SqlType::UserDefined(Box::new(inner.trim().to_string())));
         }
         match upper.as_str() {
+            "TEXT" => Some(SqlType::Text),
+            "NTEXT" => Some(SqlType::NText),
+            "IMAGE" => Some(SqlType::Image),
             "BIT" => Some(SqlType::Bit),
             "TINYINT" => Some(SqlType::TinyInt),
             "SMALLINT" => Some(SqlType::SmallInt),

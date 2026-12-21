@@ -12,6 +12,10 @@ public sealed partial class TypedOracleTests
     [InlineData("id int NOT NULL, v int, PRIMARY KEY NONCLUSTERED(id DESC), UNIQUE CLUSTERED(v ASC)", "")]
     [InlineData("id int PRIMARY KEY, v int", "ALTER TABLE {0} ADD UNIQUE NONCLUSTERED(v DESC)")]
     [InlineData("id int NOT NULL, v int, PRIMARY KEY(id DESC)", "CREATE UNIQUE INDEX ux ON {0}(v, id DESC)")]
+    [InlineData("id int NOT NULL, v int", "CREATE INDEX a ON {0}(id); CREATE INDEX b ON {0}(v); DROP INDEX a ON {0}; CREATE INDEX c ON {0}(id DESC)")]
+    [InlineData("id int UNIQUE, v int PRIMARY KEY NONCLUSTERED", "")]
+    [InlineData("id int UNIQUE CLUSTERED, v int PRIMARY KEY", "")]
+    [InlineData("id int NOT NULL, v int", "CREATE UNIQUE INDEX a ON {0}(id); CREATE CLUSTERED INDEX b ON {0}(v DESC); DROP INDEX b ON {0}")]
     public async Task IndexLayout(string columns, string after)
     {
         var cs = ReferenceConnection();

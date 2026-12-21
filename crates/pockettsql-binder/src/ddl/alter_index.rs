@@ -524,8 +524,13 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt, database: &str, c
 }
 
 fn allocate_index_id(conn: &Connection, oid: i64, clustered: bool) -> Result<i32, SqlError> {
+    // Allocate the lowest vacant nonclustered id. Existing ids may be
+    // referenced by foreign keys and must never be compacted after DROP.
     let (occupied, next): (bool, i32) = conn.query_row(
-        "SELECT COALESCE(MAX(index_id=1),0), COALESCE(MAX(index_id),1)+1 FROM __sys_indexes WHERE object_id=?1",
+        "WITH used AS (SELECT index_id FROM __sys_indexes WHERE object_id=?1),
+              candidates(id) AS (SELECT 2 UNION ALL SELECT index_id+1 FROM used WHERE index_id>=2)
+         SELECT EXISTS(SELECT 1 FROM used WHERE index_id=1), MIN(id)
+         FROM candidates WHERE id NOT IN (SELECT index_id FROM used)",
         [oid], |r| Ok((r.get(0)?, r.get(1)?)),
     ).map_err(storage_error)?;
     if clustered && occupied {

@@ -446,6 +446,7 @@ pub struct ParallelGroupByPlan {
 
 #[derive(Debug)]
 pub struct CompiledSelectPlan {
+    pub declarations: Option<Arc<[CachedVarDecl]>>,
     pub sqlite_sql: Box<str>,
     pub columns: Box<[ColumnMeta]>,
     pub col_kinds: Box<[FastColKind]>,
@@ -592,6 +593,7 @@ impl SharedPlanCache {
 
 #[derive(Debug)]
 pub struct CompiledWritePlan {
+    pub declarations: Option<Arc<[CachedVarDecl]>>,
     pub sqlite_sql: Box<str>,
     pub shard_sql: Arc<str>,
     pub slots: Box<[CompiledParamSlot]>,

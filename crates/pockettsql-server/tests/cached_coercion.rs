@@ -124,3 +124,32 @@ fn last_streamed_cell_can_reject_or_fail_without_reporting_success() {
     sink.reject = false;
     assert_eq!(run(&mut sink).unwrap(), None);
 }
+
+#[test]
+fn missing_named_arguments_cannot_reuse_another_argument_or_become_null() {
+    use pockettsql_engine::{RpcCall, RpcParam};
+    use pockettsql_types::SqlType;
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE Args(a INT,b INT)").unwrap();
+    let sql = "INSERT Args VALUES(@a,@b)";
+    let def = "@a INT,@b INT";
+    let b = ("@b",FastRpcVal::Int(5));
+    for warm in [false,true] {
+        if warm {
+            assert!(s.execute_compiled_dml_fast(sql,def,&[b,("@a",FastRpcVal::Null)]).unwrap().is_some());
+        }
+        let err = s.execute_compiled_dml_fast(sql,def,&[b]).err().expect("missing @a");
+        assert_eq!(err.number,8178);
+        let err = s.execute_compiled_select_streaming("SELECT @b",def,&[b],false,&mut Sink::default()).unwrap_err();
+        assert_eq!(err.number,8178);
+    }
+    let text = |value: &str| RpcParam::simple(None,SqlValue::String(value.into()),SqlType::NVarChar(None),false);
+    let err = s.execute_rpc(RpcCall {
+        proc_name:"sp_executesql".into(),proc_id:None,
+        params:vec![text(sql),text(def),RpcParam::simple(Some("@b".into()),SqlValue::Int(5),SqlType::Int,false)]
+    }).unwrap_err();
+    assert_eq!(err.number,8178);
+    let out = s.execute_batch("SELECT a,b FROM Args").unwrap();
+    assert!(matches!(&out[0],ExecOutput::ResultSet(r) if r.rows == vec![vec![SqlValue::Null,SqlValue::Int(5)]]));
+}

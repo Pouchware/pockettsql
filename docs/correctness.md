@@ -1161,3 +1161,41 @@ allocations in 2,000 warmed requests, 109,202 QPS in the 64-connection
 pure OLTP TCP test and 70,786 QPS in the group UPDATE test. These are
 single observations, without a matched baseline or external SQL Server.
 They cannot establish regression magnitude or comparative performance.
+
+### Pooled connection lifetime and retained transactions
+
+A reset preserving a transaction must not promote a doomed transaction
+from XACT_STATE -1 to +1 or silently change its isolation mode. Release
+session application locks independently from transaction-owned locks.
+Remove logical temporary table metadata on reset and retain only physical
+names for cleanup after savepoint or full rollback. Otherwise a rollback
+can re-expose the previous borrower's rows. Detach external SQLite
+databases before forgetting their names, or retain the mapping while a
+storage transaction still owns them. Five local reset tests cover these
+failures, including a second lock contender. Verify isolation changes and
+pooled reset variants against real engines.
+
+### Bulk request boundary
+
+A duplicate key on row two previously left row one in the caller's
+transaction. Bulk packets now use the shared statement savepoint and
+bound row assignment machinery. Preserve caller work, validate widths
+before execution and advance the autocommit write epoch on success.
+Local coverage includes custom identity increments, temporary tables,
+UTF-16 limits, numeric overflow and explicit rollback.
+
+[MS-TDS Bulk Load BCP](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-tds/ab4a7d62-cd1f-4db1-b67d-ecae58f493e3)
+requires terminal DONE. Validate completion before publishing any rows.
+SqlClient 6.1.8 sent a four-byte zero placeholder with status zero in the
+local mixed-value test. Accept this and the eight-byte form. Truncation
+to exactly the same compact bytes cannot be distinguished. A malformed
+request consumes the pending target. Wire tests exercise rejection,
+unsolicited retry and fresh negotiation. Cross-database bulk targets are
+explicitly unsupported.
+
+At 8f07870, strict workspace Clippy, 142 targeted Rust tests and 57 .NET
+tests passed locally. The SqlClient campaign records transaction state,
+duplicate errors and persisted data across rollback and commit. Pending
+work includes live reference comparisons, full workspace rerun, schema
+changes between metadata and rows, identity-only and KEEP_IDENTITY
+imports, trigger options, concurrent visibility, WAL replay and cancellation.

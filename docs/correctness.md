@@ -1905,3 +1905,15 @@ debug medians in microseconds after warmup over 11 runs were 51565 and 9946
 at 2a62773, then 8952 and 11225 at ac1ed5c. Resolving the SC flag once in
 the binder and checking only the relevant ASCII prefix gave 6267 and 8391.
 These results cover short prefixes only and are not release throughput claims.
+
+### LEFT and RIGHT
+
+Both functions now bind their result capacity from the source and constant
+count, with implicit VARCHAR for binary and numeric inputs. Default CP1252
+byte decoding is shared with TDS. RIGHT counts trailing spaces when finding
+the suffix. The native evaluator no longer suppresses negative lengths.
+Regression checks cover 536 versus 537, supplementary characters, result
+metadata, binary conversion and MAX length propagation. Legacy two-argument
+storage functions remain available for previously compiled schemas.
+Verify non-default code pages and implicit temporal and floating-point text
+formatting separately. Native join costs for LEFT and RIGHT remain unmeasured.

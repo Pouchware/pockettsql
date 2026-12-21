@@ -797,21 +797,23 @@ fn lower_call_body(
             };
             BoundExpr { sql, sql_type: ty.length_result(), nullable: true }
         }
-        "SUBSTRING" => {
-            if args.len() != 3 && !(args.len() == 2 && ctx.vars.compat_level() >= 170) {
-                return Err(SqlError::new(174, 15, 1, "Invalid number of arguments to SUBSTRING."));
+        "SUBSTRING" | "LEFT" | "RIGHT" => {
+            let substring = fn_upper == "SUBSTRING";
+            if !((substring && args.len() == 3) || (args.len() == 2 && (!substring || ctx.vars.compat_level() >= 170))) {
+                return Err(SqlError::new(174, 15, 1, format!("Invalid number of arguments to {fn_upper}.")));
             }
             let Some(FunctionArg::Expr(input)) = args.first() else {
-                return Err(SqlError::new(174, 15, 1, "SUBSTRING requires an expression."));
+                return Err(SqlError::new(174, 15, 1, format!("{fn_upper} requires an expression.")));
             };
             let coll = projected_collation(input, ctx).unwrap_or("SQL_Latin1_General_CP1_CI_AS");
             let domain = pockettsql_types::Collation::from_name(coll)
-                .ok_or_else(|| SqlError::new(448, 16, 1, "Invalid SUBSTRING collation."))?;
-            let length = match args.get(2) {
+                .ok_or_else(|| SqlError::new(448, 16, 1, format!("Invalid {fn_upper} collation.")))?;
+            let length = match args.get(if substring { 2 } else { 1 }) {
                 Some(FunctionArg::Expr(Expr::Int(n))) => n.parse().ok(),
                 _ => None,
             };
-            let sql_type = arg_types[0].substring_result(length, domain)
+            let source = if substring { arg_types[0].clone() } else { arg_types[0].edge_text_input() };
+            let sql_type = source.substring_result(length, domain)
                 .ok_or_else(|| SqlError::new(8116, 16, 1, "Invalid input type for SUBSTRING."))?;
             let mut inputs = arg_sqls.clone();
             for (sql, ty) in inputs.iter_mut().zip(&arg_types).skip(1) {
@@ -819,8 +821,15 @@ fn lower_call_body(
                     *sql = format!("tsql_convert('bigint', {sql}, 0, 0)");
                 }
             }
+            let sc = u8::from(domain.supplementary_characters());
+            let sql = if substring {
+                format!("tsql_substring_collated({sc}, {})", inputs.join(", "))
+            } else {
+                let binary = u8::from(arg_types[0].is_binary());
+                format!("tsql_{}({}, {sc}, {binary})", fn_upper.to_ascii_lowercase(), inputs.join(", "))
+            };
             BoundExpr {
-                sql: format!("tsql_substring_collated({}, {})", u8::from(domain.supplementary_characters()), inputs.join(", ")),
+                sql,
                 sql_type,
                 nullable: true,
             }
@@ -1962,8 +1971,6 @@ fn try_lower_simple_udf(fn_upper: &str, arg_sqls: &[String]) -> Option<BoundExpr
         ("EVENTDATA", 0, true, "tsql_eventdata()", SqlType::Xml, true),
         ("TRIGGER_NESTLEVEL", 0, false, "tsql_trigger_nestlevel", SqlType::Int, false),
         ("CURSOR_STATUS", 0, false, "tsql_cursor_status", SqlType::SmallInt, true),
-        ("LEFT", 0, false, "tsql_left", SqlType::NVarChar(None), true),
-        ("RIGHT", 0, false, "tsql_right", SqlType::NVarChar(None), true),
         ("PATINDEX", 0, false, "tsql_patindex", SqlType::Int, true),
         ("STUFF", 0, false, "tsql_stuff", SqlType::NVarChar(None), true),
         ("REPLICATE", 0, false, "tsql_replicate", SqlType::NVarChar(None), true),

@@ -674,3 +674,20 @@ fn substring_preserves_binary_and_text_domains() {
     assert_eq!(s.execute_batch("SELECT SUBSTRING('x',1,-1)").unwrap_err().number, 537);
     assert_eq!(s.execute_batch("SELECT SUBSTRING(N'😀' COLLATE Latin1_General_100_CI_AS,1,1)").unwrap_err().number, 40510);
 }
+
+#[test]
+fn left_right_preserve_units_trailing_spaces_and_ansi_bytes() {
+    use SqlValue::{BigInt, Int, String as S};
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    assert_eq!(rows(&mut s, "SELECT LEFT(N'😀x' COLLATE Latin1_General_100_CI_AS,2),
+        RIGHT(N'a😀 ' COLLATE Latin1_General_100_CI_AS,3),
+        RIGHT(N'a😀 ' COLLATE Latin1_General_100_CI_AS_SC,2),
+        LEFT(0x804142,2),RIGHT(0x414243,2),DATALENGTH(LEFT('abc',2)),
+        DATALENGTH(RIGHT(CAST(N'abc' AS NVARCHAR(MAX)),2)),RIGHT(123,2)"),
+        vec![vec![S("😀".into()), S("😀 ".into()), S("😀 ".into()), S("€A".into()),
+            S("BC".into()), Int(2), BigInt(4), S("23".into())]]);
+    for (func, number) in [("LEFT",537),("RIGHT",536)] {
+        assert_eq!(s.execute_batch(&format!("SELECT {func}('abc',-1)")).unwrap_err().number, number);
+    }
+}

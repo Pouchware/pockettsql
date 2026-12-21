@@ -1,6 +1,6 @@
 //! Default server collation (SQL_Latin1_General_CP1_CI_AS, sort id 52).
 //! A byte sequence valid in both encodings must follow the collation flag.
-use pockettsql_types::SqlError;
+use pockettsql_types::{SqlError, util::cp1252_byte_to_char};
 use std::borrow::Cow;
 
 pub(crate) fn is_utf8(collation: &[u8]) -> bool {
@@ -44,39 +44,6 @@ pub(crate) fn encode(s: &str) -> Cow<'_, [u8]> {
             })
             .collect(),
     )
-}
-
-fn cp1252_byte_to_char(b: u8) -> char {
-    match b {
-        0x80 => '€',
-        0x82 => '‚',
-        0x83 => 'ƒ',
-        0x84 => '„',
-        0x85 => '…',
-        0x86 => '†',
-        0x87 => '‡',
-        0x88 => 'ˆ',
-        0x89 => '‰',
-        0x8A => 'Š',
-        0x8B => '‹',
-        0x8C => 'Œ',
-        0x8E => 'Ž',
-        0x91 => '‘',
-        0x92 => '’',
-        0x93 => '“',
-        0x94 => '”',
-        0x95 => '•',
-        0x96 => '–',
-        0x97 => '—',
-        0x98 => '˜',
-        0x99 => '™',
-        0x9A => 'š',
-        0x9B => '›',
-        0x9C => 'œ',
-        0x9E => 'ž',
-        0x9F => 'Ÿ',
-        other => other as char,
-    }
 }
 
 #[cfg(test)]

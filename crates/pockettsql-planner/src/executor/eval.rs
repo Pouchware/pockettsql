@@ -916,25 +916,6 @@ pub(super) fn eval_scalar_function(
             Some(v) if !v.is_null() => Ok(SqlValue::String(sql_as_string(v).trim_end().to_string())),
             _ => Ok(SqlValue::Null),
         },
-        "LEFT" => {
-            if vals.len() >= 2 && !vals[0].is_null() && !vals[1].is_null() {
-                let s = sql_as_string(&vals[0]);
-                let n = sql_as_i128(&vals[1]).unwrap_or(0).max(0) as usize;
-                Ok(SqlValue::String(s.chars().take(n).collect()))
-            } else {
-                Ok(SqlValue::Null)
-            }
-        }
-        "RIGHT" => {
-            if vals.len() >= 2 && !vals[0].is_null() && !vals[1].is_null() {
-                let s = sql_as_string(&vals[0]);
-                let n = sql_as_i128(&vals[1]).unwrap_or(0).max(0) as usize;
-                let total = s.chars().count();
-                Ok(SqlValue::String(s.chars().skip(total.saturating_sub(n)).collect()))
-            } else {
-                Ok(SqlValue::Null)
-            }
-        }
         "REPLACE" => {
             if vals.iter().any(SqlValue::is_null) {
                 return Ok(SqlValue::Null);

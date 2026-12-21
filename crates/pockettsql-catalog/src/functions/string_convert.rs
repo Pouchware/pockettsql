@@ -542,42 +542,50 @@ pub(super) fn register_string_and_convert_udfs(
         }
         Ok(Value::Integer(depth + 1))
     })?;
-    reg_det(conn, "tsql_left", 2, |ctx| {
-        if matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
-            return Ok(Value::Null);
+    for (name, right) in [("tsql_left", false), ("tsql_right", true)] {
+        for arity in [2, 4] {
+            reg_det(conn, name, arity, move |ctx| {
+                let input = ctx.get_raw(0);
+                if matches!(input, ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
+                    return Ok(Value::Null);
+                }
+                let n = ctx.get::<i64>(1)?;
+                if n < 0 {
+                    return Err(if right {
+                        tsql_udf_err(536, 16, 4, "Invalid length parameter passed to the RIGHT function.")
+                    } else {
+                        tsql_udf_err(537, 16, 3, "Invalid length parameter passed to the LEFT or SUBSTRING function.")
+                    });
+                }
+                let sc = arity == 2 || ctx.get::<bool>(2)?;
+                let binary = arity == 4 && ctx.get::<bool>(3)?;
+                let converted;
+                let text = match input {
+                    ValueRef::Text(_) => input.as_str().map_err(|_| tsql_udf_err(245, 16, 1, "Invalid text."))?,
+                    ValueRef::Blob(b) if binary => {
+                        converted = b.iter().copied().map(pockettsql_types::util::cp1252_byte_to_char).collect::<String>();
+                        &converted
+                    }
+                    _ => {
+                        converted = value_ref_to_string(input);
+                        &converted
+                    }
+                };
+                let count = usize::try_from(n).unwrap_or(usize::MAX);
+                let result = if right {
+                    let units = if text.is_ascii() { text.len() } else if sc {
+                        text.chars().count()
+                    } else {
+                        text.encode_utf16().count()
+                    };
+                    slice_text(text, units.saturating_sub(count), units, sc)?
+                } else {
+                    slice_text(text, 0, count, sc)?
+                };
+                Ok(Value::Text(result.to_owned()))
+            })?;
         }
-        let s = value_ref_to_string(ctx.get_raw(0));
-        let n: i64 = ctx.get(1)?;
-        if n < 0 {
-            return Err(tsql_udf_err(
-                537,
-                16,
-                3,
-                "Invalid length parameter passed to the LEFT or SUBSTRING function.",
-            ));
-        }
-        let out: String = s.chars().take(n as usize).collect();
-        Ok(Value::Text(out))
-    })?;
-    reg_det(conn, "tsql_right", 2, |ctx| {
-        if matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
-            return Ok(Value::Null);
-        }
-        let s = value_ref_to_string(ctx.get_raw(0));
-        let n: i64 = ctx.get(1)?;
-        if n < 0 {
-            return Err(tsql_udf_err(
-                536,
-                16,
-                4,
-                "Invalid length parameter passed to the RIGHT function.",
-            ));
-        }
-        let chars: Vec<char> = s.chars().collect();
-        let start = chars.len().saturating_sub(n as usize);
-        let out: String = chars[start..].iter().collect();
-        Ok(Value::Text(out))
-    })?;
+    }
     reg_det(conn, "tsql_charindex", -1, |ctx| {
         use pockettsql_types::{Collation, util};
         // Older persisted expressions omit the collation and optional start.

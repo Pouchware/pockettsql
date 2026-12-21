@@ -477,25 +477,8 @@ impl SqlType {
 
     /// SQL Server catalog `(precision, scale)` pair for `sys.columns` / `sys.types`.
     pub fn precision_and_scale(&self) -> (i32, i32) {
-        match self {
-            SqlType::Decimal { precision, scale } => (*precision as i32, *scale as i32),
-            SqlType::Money => (19, 4),
-            SqlType::SmallMoney => (10, 4),
-            SqlType::Int => (10, 0),
-            SqlType::BigInt => (19, 0),
-            SqlType::SmallInt => (5, 0),
-            SqlType::TinyInt => (3, 0),
-            SqlType::Bit => (1, 0),
-            SqlType::Float => (53, 0),
-            SqlType::Real => (24, 0),
-            SqlType::Date => (10, 0),
-            SqlType::Time(s) => (16, *s as i32),
-            SqlType::DateTime => (23, 3),
-            SqlType::SmallDateTime => (16, 0),
-            SqlType::DateTime2(s) => (27, *s as i32),
-            SqlType::DateTimeOffset(s) => (34, *s as i32),
-            _ => (0, 0),
-        }
+        let (precision, scale) = self.catalog_precision_scale();
+        (i32::from(precision), i32::from(scale))
     }
 
     /// Encode type into canonical metadata string for `__sys_columns`.

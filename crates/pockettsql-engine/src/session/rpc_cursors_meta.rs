@@ -870,33 +870,7 @@ impl Session {
     }
 
     pub(super) fn describe_param_tds_metrics(ty: &SqlType) -> (u8, u8, i32, i32) {
-        let prec = match ty {
-            SqlType::Bit => 1,
-            SqlType::TinyInt => 3,
-            SqlType::SmallInt => 5,
-            SqlType::Int => 10,
-            SqlType::BigInt => 19,
-            SqlType::Real => 24,
-            SqlType::Float => 53,
-            SqlType::Money => 19,
-            SqlType::SmallMoney => 10,
-            SqlType::Decimal { precision, .. } => *precision,
-            SqlType::Date => 10,
-            SqlType::DateTime => 23,
-            SqlType::SmallDateTime => 16,
-            SqlType::DateTime2(s) => 19 + if *s > 0 { *s + 1 } else { 0 },
-            SqlType::Time(s) => 8 + if *s > 0 { *s + 1 } else { 0 },
-            SqlType::DateTimeOffset(s) => 26 + if *s > 0 { *s + 1 } else { 0 },
-            _ => 0,
-        };
-        let scale = match ty {
-            SqlType::Money | SqlType::SmallMoney => 4,
-            SqlType::Decimal { scale, .. } => *scale,
-            SqlType::DateTime => 3,
-            SqlType::SmallDateTime => 0,
-            SqlType::DateTime2(s) | SqlType::Time(s) | SqlType::DateTimeOffset(s) => *s,
-            _ => 0,
-        };
+        let (prec, scale) = if *ty == SqlType::Null { (0, 0) } else { ty.catalog_precision_scale() };
         let tds_type = match ty {
             SqlType::Bit => 104,
             SqlType::TinyInt | SqlType::SmallInt | SqlType::Int | SqlType::BigInt => 38,

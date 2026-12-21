@@ -183,7 +183,10 @@ impl SqlValue {
         if value.is_null() {
             return format!("{{\"t\":\"{}\",\"v\":null}}", base_type.serialize_spec());
         }
-        let s = value.to_display_string();
+        let s = match (base_type, value) {
+            (SqlType::Time(_), Self::DateTime2(dt)) => dt.format("%H:%M:%S%.f").to_string(),
+            _ => value.to_display_string(),
+        };
         let mut esc = String::with_capacity(s.len());
         for ch in s.chars() {
             match ch {
@@ -230,6 +233,22 @@ impl SqlValue {
             }
         }
         let val = match &base_type {
+            // These are canonical storage strings, not session-formatted
+            // user literals. Recover the native cell before TDS serialization.
+            SqlType::Date => SqlValue::Date(NaiveDate::parse_from_str(&unesc, "%Y-%m-%d").ok()?),
+            SqlType::Time(_) => {
+                let time = chrono::NaiveTime::parse_from_str(&unesc, "%H:%M:%S%.f").ok()?;
+                SqlValue::DateTime2(NaiveDate::from_ymd_opt(1900, 1, 1)?.and_time(time))
+            }
+            SqlType::DateTime | SqlType::SmallDateTime | SqlType::DateTime2(_) =>
+                SqlValue::DateTime2(NaiveDateTime::parse_from_str(&unesc, "%Y-%m-%d %H:%M:%S%.f").ok()?),
+            SqlType::DateTimeOffset(_) => {
+                let value = chrono::DateTime::parse_from_str(&unesc, "%Y-%m-%d %H:%M:%S%.f %:z").ok()?;
+                SqlValue::DateTimeOffset {
+                    dt: value.naive_local(),
+                    offset_minutes: i16::try_from(value.offset().local_minus_utc() / 60).ok()?,
+                }
+            }
             SqlType::Binary(_) | SqlType::VarBinary(_) => {
                 let digits = unesc.strip_prefix("0x")?;
                 if !digits.is_ascii() || !digits.len().is_multiple_of(2) { return None; }

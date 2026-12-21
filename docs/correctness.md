@@ -55,7 +55,12 @@ Binary values returned empty bytes or ASCII hex after a cast. NullTransport
 now exercises both casts and a temporary table through SqlClient. Compare
 DATALENGTH (payload), MaxLength and TotalBytes (including the header)
 separately. SQL_VARIANT_PROPERTY returns a variant with a typed property
-value. Coverage is partial for temporal variants, non-default collations,
+value. The native reader compares the per-cell SqlClient type and
+SqlDecimal words including precision and scale. Canonical date, time,
+datetime2 and datetimeoffset payloads must decode to temporal values.
+Catalog, RPC and variant property precision now share catalog_precision_scale.
+Live checks cover precision, scale and TotalBytes at scales 0 through 7.
+Coverage remains partial for legacy datetime, non-default collations,
 oversize payloads, legacy storage and variant comparisons.
 
 The text-to-bit path tests digits for nonzero without an integer width

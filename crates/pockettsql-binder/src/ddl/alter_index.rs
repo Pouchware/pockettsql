@@ -63,18 +63,57 @@ fn backfill_identity(conn: &Connection, table: &TableMeta) -> Result<(), SqlErro
 // UPDATE triggers or advance existing rowversion values.
 struct DefaultBackfill<'a> {
     name: &'a str,
+    table_name: &'a str,
     expression: String,
     params: Vec<SqlValue>,
 }
 
+impl DefaultBackfill<'_> {
+    fn apply(&self, conn: &Connection, meta: &TableMeta, declaration: String, literal_integer: bool) -> Result<(), SqlError> {
+        let table = sqlite_table_ref(&meta.physical_name);
+        // Do not evaluate a default against an empty source. Constant integer
+        // storage is exact and can be added without dropping a referenced table.
+        let populated = conn.query_row(&format!("SELECT EXISTS(SELECT 1 FROM {table})"), [], |r| r.get::<_, bool>(0))
+            .map_err(storage_error)?;
+        if !populated || literal_integer {
+            let suffix = if populated {
+                let value: i64 = conn.query_row(
+                    &format!("SELECT {}", self.expression),
+                    rusqlite::params_from_iter(self.params.iter().map(crate::lower::sql_value_to_sqlite_param)),
+                    |r| r.get(0),
+                ).map_err(storage_error)?;
+                format!(" DEFAULT ({value})")
+            } else {
+                String::new()
+            };
+            return conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {declaration}{suffix}"))
+                .map_err(storage_error);
+        }
+        let mut clauses = pockettsql_catalog::schema::table_clauses(conn, &meta.physical_name)?;
+        let index = clauses.iter().take_while(|c| c.trim_start().starts_with('"')).count();
+        clauses.insert(index, declaration);
+        pockettsql_catalog::schema::rebuild_table(conn, &meta.physical_name, &clauses, Some(self))
+    }
+}
+
 impl pockettsql_catalog::schema::TableCopy for DefaultBackfill<'_> {
+    fn added_column(&self) -> Option<&str> {
+        Some(self.name)
+    }
+
     fn copy_rows(&self, conn: &Connection, original: &str, staging: &str, _: &[String], projection: &str) -> Result<(), SqlError> {
         let name = sqlite_ident(self.name);
         let expression = &self.expression;
         conn.execute(
             &format!("INSERT INTO {staging} ({projection}, {name}) SELECT {projection}, {expression} FROM {original}"),
             rusqlite::params_from_iter(self.params.iter().map(crate::lower::sql_value_to_sqlite_param)),
-        ).map_err(storage_error)?;
+        ).map_err(|err| {
+            if err.sqlite_error().is_some_and(|e| e.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_NOTNULL) {
+                SqlError::cannot_insert_null(self.name, self.table_name)
+            } else {
+                storage_error(err)
+            }
+        })?;
         Ok(())
     }
 }
@@ -139,11 +178,9 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt, database: &str, c
                 {
                     let mut ctx = BindContext::new(conn, &EmptySessionVars);
                     let expression = crate::binder::bind_default_assignment(def, &col.name, &resolved_ty, &meta, &mut ctx)?;
-                    let copy = DefaultBackfill { name: &col.name, expression, params: ctx.params };
-                    let mut clauses = pockettsql_catalog::schema::table_clauses(conn, &meta.physical_name)?;
-                    let index = clauses.iter().take_while(|c| c.trim_start().starts_with('"')).count();
-                    clauses.insert(index, col_sql);
-                    pockettsql_catalog::schema::rebuild_table(conn, &meta.physical_name, &clauses, Some(&copy))
+                    let copy = DefaultBackfill { name: &col.name, table_name: table, expression, params: ctx.params };
+                    let literal_integer = resolved_ty.is_integer() && matches!(col.default, Some(Expr::Int(_)));
+                    copy.apply(conn, &meta, col_sql, literal_integer)
                         .map_err(|e| e.with_origin(pockettsql_types::error::ErrorOrigin::ColumnRewrite))?;
                 } else {
                     conn.execute_batch(&format!(

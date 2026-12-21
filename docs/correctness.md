@@ -3461,3 +3461,15 @@ rebuild restrictions on dependent objects. DefaultBackfill compares old
 and new cells, failed DDL and follow-up writes against SQL Server 2022 and
 2025 (12 cases per version in memory and on disk). Pending coverage includes
 sequence defaults, incoming foreign keys and defaults on existing columns.
+
+### Row identity during backfill
+
+A user column named rowid received physical identifiers 1 and 2 instead
+of 9 and 9 during a successful copy. Choose an alias unshadowed on both
+sides. Empty tables skip evaluation. Integer literals assigned to integer
+targets use checked assignment before native ADD, preserving incoming
+cascades without a DROP. Nonconstant defaults on referenced tables still
+require a safe rebuild strategy. SQL Server accepts WITH VALUES for a
+default on an existing column without modifying historical NULLs.
+DefaultBackfill now passes 20 cases in memory and on disk against both
+2022 and 2025, including a child row protected from cascade deletion.

@@ -699,15 +699,15 @@ fn read_colmetadata(buf: &[u8], pos: &mut usize) -> Result<Vec<WireCol>, SqlErro
             }
             0x23 | 0x63 => {
                 let _mlen = read_u32(buf, pos)?;
-                *pos = pos.saturating_add(5).min(buf.len()); // collation
+                utf8 = crate::ansi::is_utf8(read_slice(buf, pos, 5)?);
                 let num_parts = read_u8(buf, pos)?;
                 for _ in 0..num_parts {
                     let _ = read_us_varchar(buf, pos)?;
                 }
                 if type_id == 0x63 {
-                    (SqlType::NVarChar(None), WireColKind::TextPtr(true))
+                    (SqlType::NText, WireColKind::TextPtr(true))
                 } else {
-                    (SqlType::VarChar(None), WireColKind::TextPtr(false))
+                    (SqlType::Text, WireColKind::TextPtr(false))
                 }
             }
             0x22 => {
@@ -716,7 +716,7 @@ fn read_colmetadata(buf: &[u8], pos: &mut usize) -> Result<Vec<WireCol>, SqlErro
                 for _ in 0..num_parts {
                     let _ = read_us_varchar(buf, pos)?;
                 }
-                (SqlType::VarBinary(None), WireColKind::TextPtr(false))
+                (SqlType::Image, WireColKind::TextPtr(false))
             }
             0xF1 => {
                 let schema_present = read_u8(buf, pos)?;
@@ -845,15 +845,15 @@ fn decode_typed_bytes(
     match ty {
         SqlType::Bit | SqlType::TinyInt | SqlType::SmallInt | SqlType::Int | SqlType::BigInt
         | SqlType::Real | SqlType::Float | SqlType::Decimal { .. } | SqlType::Numeric { .. } | SqlType::UniqueIdentifier => crate::rpc::decode_exact(ty, bytes),
-        SqlType::NVarChar(_) | SqlType::NChar(_) | SqlType::Xml => Ok(SqlValue::String(decode_utf16le(bytes))),
-        SqlType::VarChar(_) | SqlType::Char(_) => {
+        SqlType::NText | SqlType::NVarChar(_) | SqlType::NChar(_) | SqlType::Xml => Ok(SqlValue::String(decode_utf16le(bytes))),
+        SqlType::Text | SqlType::VarChar(_) | SqlType::Char(_) => {
             if matches!(type_id, 0xE7 | 0xEF | 0x63) {
                 Ok(SqlValue::String(decode_utf16le(bytes)))
             } else {
                 Ok(SqlValue::String(crate::ansi::decode(bytes, utf8)?))
             }
         }
-        SqlType::VarBinary(_) | SqlType::Binary(_) => Ok(SqlValue::Binary(bytes.to_vec())),
+        SqlType::Image | SqlType::VarBinary(_) | SqlType::Binary(_) => Ok(SqlValue::Binary(bytes.to_vec())),
         SqlType::Date | SqlType::Time(_) | SqlType::DateTime2(_) | SqlType::DateTimeOffset(_) =>
             crate::temporal::decode(ty, bytes),
         _ => Ok(SqlValue::String(decode_utf16le(bytes))),

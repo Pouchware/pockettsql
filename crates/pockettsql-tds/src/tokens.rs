@@ -397,6 +397,15 @@ pub fn write_type_info(buf: &mut Vec<u8>, ty: &SqlType) {
 
 fn write_type_info_with_collation(buf: &mut Vec<u8>, ty: &SqlType, collation: [u8; 5]) {
     match ty {
+        SqlType::Text | SqlType::NText | SqlType::Image => {
+            buf.push(ty.system_type_id());
+            let max = if *ty == SqlType::NText { i32::MAX - 1 } else { i32::MAX };
+            buf.extend_from_slice(&max.to_le_bytes());
+            if *ty != SqlType::Image {
+                buf.extend_from_slice(&collation);
+            }
+            buf.push(0); // No source table parts for the projected value.
+        }
         SqlType::Bit => {
             buf.push(0x68); // BITNTYPE
             buf.push(1);
@@ -699,6 +708,23 @@ fn write_cell(
     }
 
     match ty {
+        SqlType::Text | SqlType::NText | SqlType::Image => {
+            // Legacy LOB rows carry a text pointer and timestamp, then a
+            // four-byte length. No updatable pointer is exposed.
+            buf.push(16);
+            buf.extend_from_slice(&[0; 24]);
+            let offset = buf.len();
+            buf.extend_from_slice(&[0; 4]);
+            match (ty, val) {
+                (SqlType::Text, SqlValue::String(s)) => buf.extend_from_slice(&crate::ansi::encode(s)),
+                (SqlType::NText, SqlValue::String(s)) => buf.extend(s.encode_utf16().flat_map(u16::to_le_bytes)),
+                (SqlType::Image, SqlValue::Binary(b)) => buf.extend_from_slice(b),
+                _ => return Err(SqlError::internal("Invalid legacy LOB value.")),
+            }
+            let len = i32::try_from(buf.len() - offset - 4)
+                .map_err(|_| SqlError::internal("Legacy LOB exceeds TDS size limit."))?;
+            buf[offset..offset + 4].copy_from_slice(&len.to_le_bytes());
+        }
         SqlType::Bit | SqlType::TinyInt | SqlType::SmallInt | SqlType::Int | SqlType::Null
         | SqlType::BigInt | SqlType::Real | SqlType::Float | SqlType::Decimal { .. } | SqlType::Numeric { .. }
         | SqlType::Money | SqlType::SmallMoney => {

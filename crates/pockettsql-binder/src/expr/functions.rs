@@ -1092,6 +1092,12 @@ fn lower_call_body(
         },
         "SUM" | "AVG" | "MIN" | "MAX" => {
             let input = arg_types.first().cloned().unwrap_or(SqlType::Int);
+            if !input.accepts_aggregate(&fn_upper) {
+                return Err(SqlError::new(8117, 16, 1, format!(
+                    "Operand data type {} is invalid for {} operator.",
+                    input.sql_server_name(), fn_upper.to_ascii_lowercase()
+                )));
+            }
             let ty = match fn_upper.as_str() {
                 "SUM" | "AVG" => input.sum_or_average_type(fn_upper == "AVG"),
                 _ => input.clone(),

@@ -3630,3 +3630,14 @@ SUM/AVG to the typed path until it supports exact state and deduplication.
 ExactWindowViews passed on SQL Server 2022 and 2025 for four input families
 across grouped, window and view queries. Pending checks include accumulator
 overflow, parallel grouping and moving frames with cancellation.
+
+### Aggregate validation and legacy large objects
+
+Validate aggregate input domains before execution, including empty tables.
+Keep TEXT, NTEXT and IMAGE distinct from MAX types in parser, catalog, binder
+and wire metadata. Both reference versions returned error 8117, severity 16,
+state 1 for invalid aggregate operands. AggregateDomains compares four functions
+across 17 domains. LegacyLobIdentity compares SqlClient type names, bytes,
+Unicode and NULL values. This does not verify updatable text pointers, legacy
+LOB mutation operations, all collations or bulk paths. Older databases that
+serialized these declarations as MAX cannot infer the original spelling.

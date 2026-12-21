@@ -104,6 +104,17 @@ impl SqlType {
         })
     }
 
+    /// Check before execution, even for an empty input or a constant NULL.
+    pub fn accepts_aggregate(&self, operation: &str) -> bool {
+        if operation.eq_ignore_ascii_case("SUM") || operation.eq_ignore_ascii_case("AVG") {
+            (self.is_numeric() && *self != Self::Bit) || *self == Self::Null
+        } else if operation.eq_ignore_ascii_case("MIN") || operation.eq_ignore_ascii_case("MAX") {
+            !matches!(self, Self::Bit | Self::Xml | Self::Text | Self::NText | Self::Image)
+        } else {
+            true
+        }
+    }
+
     /// SQL Server SUM and AVG share promotions except for fixed-point scale.
     pub fn sum_or_average_type(&self, average: bool) -> Self {
         match self {

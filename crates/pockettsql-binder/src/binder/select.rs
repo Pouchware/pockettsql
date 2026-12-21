@@ -266,7 +266,7 @@ fn lower_select(
 
     let prev_consumed = ctx.order_by_consumed;
     ctx.order_by_consumed = false;
-    let (body_sql, columns, top_spec_opt, scope_for_order, projection_semantics) =
+    let (body_sql, columns, top_spec_opt, mut scope_for_order, projection_semantics) =
         lower_set_expr(&stmt.body, ctx, &stmt.order_by)?;
     let ob_consumed = ctx.order_by_consumed;
     ctx.order_by_consumed = prev_consumed;
@@ -320,7 +320,12 @@ fn lower_select(
                 continue;
             }
             let dir = if o.asc { "ASC" } else { "DESC" };
-            let be = match lower_expr(&o.expr, ctx, &scope_for_order) {
+            std::mem::swap(&mut ctx.relation_semantics, &mut scope_for_order.relations);
+            std::mem::swap(&mut ctx.table_aliases, &mut scope_for_order.aliases);
+            let bound = lower_expr(&o.expr, ctx, &scope_for_order.columns);
+            std::mem::swap(&mut ctx.table_aliases, &mut scope_for_order.aliases);
+            std::mem::swap(&mut ctx.relation_semantics, &mut scope_for_order.relations);
+            let be = match bound {
                 Ok(be) => be,
                 Err(err) => {
                     if let Expr::Ident(col_name) = &o.expr {
@@ -342,7 +347,7 @@ fn lower_select(
                             None
                         };
                         let found_idx = if let Some(q) = qual_opt {
-                            scope_for_order.iter().position(|sc| {
+                            scope_for_order.columns.iter().position(|sc| {
                                 sc.qualifier
                                     .as_deref()
                                     .is_some_and(|sq| sq.eq_ignore_ascii_case(q))
@@ -369,7 +374,7 @@ fn lower_select(
                 && parts.len() >= 2
             {
                 let q = parts[parts.len() - 2].as_str();
-                if let Some(idx) = scope_for_order.iter().position(|sc| {
+                if let Some(idx) = scope_for_order.columns.iter().position(|sc| {
                     sc.qualifier
                         .as_deref()
                         .is_some_and(|sq| sq.eq_ignore_ascii_case(q))
@@ -381,7 +386,7 @@ fn lower_select(
             }
             let coll = if matches!(be.sql_type, SqlType::HierarchyId) {
                 " COLLATE TSQL_HIERARCHYID"
-            } else if be.sql_type.is_string() && !matches!(o.expr,
+            } else if be.sql_type.is_string() && crate::expr::text_input(&o.expr).is_none() && !matches!(o.expr,
                 Expr::Collate { .. } | Expr::Ident(_) | Expr::QuotedIdent(_) | Expr::CompoundIdent(_)
             ) {
                 // Direct references already carry the source column's collation.
@@ -475,7 +480,22 @@ fn lower_select(
 }
 
 type TopSpec = (String, bool, bool);
-type LowerSetResult = (String, Vec<ColumnMeta>, Option<TopSpec>, Vec<ScopeColumn>, Vec<ProjectionSemantics>);
+// ORDER BY binds after lowering FROM. Keep input comparison metadata
+// available until each hidden order expression has been bound.
+#[derive(Default)]
+struct OrderScope {
+    columns: Vec<ScopeColumn>,
+    relations: RelationSemantics,
+    aliases: Vec<(String, TableMeta)>,
+}
+
+impl From<Vec<ScopeColumn>> for OrderScope {
+    fn from(columns: Vec<ScopeColumn>) -> Self {
+        Self { columns, ..Self::default() }
+    }
+}
+
+type LowerSetResult = (String, Vec<ColumnMeta>, Option<TopSpec>, OrderScope, Vec<ProjectionSemantics>);
 
 // TOP belongs to the operand that owns it. Lower that operand as a complete
 // SELECT so PERCENT, ties and a plain LIMIT share the standalone implementation.
@@ -535,7 +555,7 @@ fn normalize_set_operand(
         projection.join(", "), aliases.join(", "))
 }
 
-pub(super) fn lower_set_expr(
+fn lower_set_expr(
     set_expr: &SetExpr,
     ctx: &mut BindContext<'_>,
     outer_order_by: &[OrderByExpr],
@@ -555,7 +575,7 @@ pub(super) fn lower_set_expr(
             let sub_res = lower_select_with_ctx(inner, ctx);
             ctx.force_column_aliases = prev_force;
             let sub = sub_res?;
-            let scope = sub
+            let scope: Vec<_> = sub
                 .columns
                 .iter()
                 .map(|c| ScopeColumn {
@@ -572,7 +592,7 @@ pub(super) fn lower_set_expr(
                 format!("SELECT * FROM ({})", sub.sql),
                 sub.columns,
                 None,
-                scope,
+                OrderScope::from(scope),
                 sub.projection_semantics,
             ))
         }
@@ -619,7 +639,7 @@ pub(super) fn lower_set_expr(
                 (SetOp::Except, false) => "EXCEPT",
                 (_, true) => return Err(SqlError::syntax("Incorrect syntax near 'ALL'.", 1)),
             };
-            let mut used = vec![false; lscope.len()];
+            let mut used = vec![false; lscope.columns.len()];
             let mut name_counts: HashMap<String, usize> = HashMap::new();
             for c in &lcols {
                 if !c.name.is_empty() {
@@ -629,7 +649,7 @@ pub(super) fn lower_set_expr(
             let out_scope: Vec<ScopeColumn> = lcols
                 .iter()
                 .map(|c| {
-                    let matched_qual = lscope.iter().enumerate().find_map(|(si, sc)| {
+                    let matched_qual = lscope.columns.iter().enumerate().find_map(|(si, sc)| {
                         if !used[si]
                             && sc.qualifier.is_some()
                             && (sc.display_name.eq_ignore_ascii_case(&c.name)
@@ -663,7 +683,7 @@ pub(super) fn lower_set_expr(
                     }
                 })
                 .collect();
-            Ok((format!("{lsql} {kw} {rsql}"), lcols, None, out_scope, output_info))
+            Ok((format!("{lsql} {kw} {rsql}"), lcols, None, OrderScope::from(out_scope), output_info))
         }
     }
 }
@@ -893,7 +913,7 @@ fn lower_query_spec(
             }
             ctx.order_by_consumed = true;
             let sql = rank.apply(relation, q.top.as_ref().unwrap())?;
-            return Ok((sql, first_cols, top_spec, first_scope, first_info));
+            return Ok((sql, first_cols, top_spec, first_scope.into(), first_info));
         }
         let projection = if !hidden_ob_aliases.is_empty() { visible_idents } else { vec!["__gs.*".into()] };
         let mut sql = format!("SELECT {} FROM ({relation}) AS __gs", projection.join(", "));
@@ -918,7 +938,7 @@ fn lower_query_spec(
             sql.push_str(" ORDER BY ");
             sql.push_str(&obs.join(", "));
         }
-        return Ok((sql, first_cols, top_spec, first_scope, first_info));
+        return Ok((sql, first_cols, top_spec, first_scope.into(), first_info));
     }
     lower_single_query_spec(q, ctx, outer_order_by, &q.group_by, false)
 }
@@ -1282,7 +1302,7 @@ fn lower_group_branch(
                 let is_raw = expr_is_raw_json_in_ctx(expr, ctx);
                 projected.push(ProjectionSemantics {
                     raw_json: is_raw,
-                    explicit_collation: matches!(expr, Expr::Collate { .. }),
+                    explicit_collation: crate::expr::explicit_collation(expr),
                     collation: if be.sql_type.is_string() {
                         crate::expr::projected_collation(expr, ctx)
                     } else { None },
@@ -1447,10 +1467,11 @@ fn lower_group_branch(
         }
     }
 
-    ctx.relation_semantics = saved_relations;
+    let relations = std::mem::replace(&mut ctx.relation_semantics, saved_relations);
     ctx.window_defs = saved_windows;
     ctx.table_aliases.truncate(aliases_start);
-    Ok((sql, out_cols, top_spec, order_scope, projected))
+    let order = OrderScope { columns: order_scope, relations, aliases: local_aliases };
+    Ok((sql, out_cols, top_spec, order, projected))
 }
 
 pub(crate) fn lower_for_xml_scalar(

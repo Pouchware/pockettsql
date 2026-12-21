@@ -362,3 +362,33 @@ fn non_projected_sort_keeps_source_collation() {
         assert_eq!(rows(&mut s, sql), vec![vec![I(first)]], "{sql}");
     }
 }
+
+#[test]
+fn text_transforms_preserve_source_keys() {
+    use SqlValue::Int as I;
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch(
+        "CREATE TABLE Transforms(id INT PRIMARY KEY, tr NVARCHAR(8) COLLATE Turkish_CI_AS,
+         b NVARCHAR(8) COLLATE Latin1_General_BIN2);
+         INSERT Transforms VALUES (1,N'I',N'a'),(2,N'i',N'Z'),(3,N'ı',N'A')",
+    ).unwrap();
+    for template in [
+        "CAST(@ AS NVARCHAR(8))", "CONVERT(NVARCHAR(8),@)", "LEFT(@,1)",
+        "SUBSTRING(@,1,1)", "RIGHT(@,1)", "LTRIM(RTRIM(@))", "REVERSE(@)",
+    ] {
+        let key = template.replace('@', "tr");
+        for sql in [
+            format!("SELECT id FROM Transforms WHERE {key}=N'I' ORDER BY id"),
+            format!("WITH t AS (SELECT id,{key} AS k FROM Transforms) SELECT id FROM t WHERE k=N'I' ORDER BY id"),
+            format!("SELECT id FROM Transforms WHERE {key} IN (N'I') ORDER BY id"),
+        ] {
+            assert_eq!(rows(&mut s, &sql), vec![vec![I(1)], vec![I(3)]], "{sql}");
+        }
+        let sql = format!("SELECT MIN(id) FROM Transforms GROUP BY {key} ORDER BY MIN(id)");
+        assert_eq!(rows(&mut s, &sql), vec![vec![I(1)], vec![I(2)]], "{sql}");
+        let sort = template.replace('@', "b");
+        let sql = format!("SELECT id FROM Transforms ORDER BY {sort}");
+        assert_eq!(rows(&mut s, &sql), vec![vec![I(3)], vec![I(2)], vec![I(1)]], "{sql}");
+    }
+}

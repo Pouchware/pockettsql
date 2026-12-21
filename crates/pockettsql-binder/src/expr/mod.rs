@@ -14,7 +14,7 @@ mod functions;
 mod helpers;
 
 use functions::*;
-pub(crate) use helpers::{collation_conflict, projected_collation};
+pub(crate) use helpers::{collation_conflict, explicit_collation, projected_collation, text_input};
 pub use helpers::{
     lower_comparison_operand, lower_correlated_subquery, normalize_literal_for_column,
 };
@@ -214,6 +214,20 @@ pub(crate) fn lower_projection(
 }
 
 fn lower_with_origin(
+    expr: &Expr,
+    ctx: &mut BindContext<'_>,
+    scope: &[ScopeColumn],
+    identity: &mut bool,
+) -> Result<BoundExpr, SqlError> {
+    let mut value = lower_value(expr, ctx, scope, identity)?;
+    if value.sql_type.is_string() && text_input(expr).is_some() {
+        let name = projected_collation(expr, ctx).unwrap_or("SQL_Latin1_General_CP1_CI_AS");
+        value.sql = format!("({} COLLATE {name})", value.sql);
+    }
+    Ok(value)
+}
+
+fn lower_value(
     expr: &Expr,
     ctx: &mut BindContext<'_>,
     scope: &[ScopeColumn],
@@ -751,8 +765,8 @@ fn lower_with_origin(
                             format!("(tsql_bin_cmp({}, {}) {} 0)", l.sql, r.sql, sym)
                         }
                     } else if has_explicit_collate {
-                        helpers::comparison_collation([left.as_ref(), right.as_ref()], ctx)?;
-                        format!("(({}) {} ({}))", l.sql, eff_sym, r.sql)
+                        let coll = helpers::comparison_collation([left.as_ref(), right.as_ref()], ctx)?;
+                        format!("((({}) COLLATE {coll}) {} ({}))", l.sql, eff_sym, r.sql)
                     } else if l.sql_type.is_string() && r.sql_type.is_numeric() {
                         let spec_idx = ctx.push_param(SqlValue::String(r.sql_type.serialize_spec()));
                         let conv_l = format!("tsql_convert(?{spec_idx}, {}, 0, 0, 'text')", l.sql);
@@ -763,7 +777,7 @@ fn lower_with_origin(
                         format!("(({}) {eff_sym} ({conv_r}))", l.sql)
                     } else if l.sql_type.is_string() || r.sql_type.is_string() {
                         let coll = helpers::comparison_collation([left.as_ref(), right.as_ref()], ctx)?;
-                        format!("(({}) {} ({}) COLLATE {coll})", l.sql, eff_sym, r.sql)
+                        format!("((({}) COLLATE {coll}) {} ({}))", l.sql, eff_sym, r.sql)
                     } else {
                         format!("(({}) {} ({}))", l.sql, eff_sym, r.sql)
                     };

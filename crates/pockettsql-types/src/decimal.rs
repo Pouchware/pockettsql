@@ -295,6 +295,19 @@ impl SqlDecimal {
     }
 
     pub fn checked_mul(self, rhs: Self) -> Result<Self, SqlError> {
+        self.multiply(rhs, None)
+    }
+
+    /// Round the full product once, directly to the bound output scale.
+    pub fn checked_mul_to(self, rhs: Self, precision: u8, scale: u8) -> Result<Self, SqlError> {
+        if !(1..=38).contains(&precision) || scale > precision {
+            return Err(SqlError::arithmetic_overflow("Invalid decimal product domain"));
+        }
+        let product = self.multiply(rhs, Some(scale))?;
+        crate::SqlType::Decimal { precision, scale }.checked_decimal(product)
+    }
+
+    fn multiply(self, rhs: Self, bound: Option<u8>) -> Result<Self, SqlError> {
         const MAX_DEC: u128 = 99_999_999_999_999_999_999_999_999_999_999_999_999;
         let mut total_scale = self.scale as u16 + rhs.scale as u16;
         let neg = (self.unscaled < 0) ^ (rhs.unscaled < 0);
@@ -315,8 +328,8 @@ impl SqlDecimal {
         let mut hi = p11 + (p01 >> 64) + (p10 >> 64) + (mid >> 64);
 
         let mut last_rem = 0u64;
-        while hi > 0 || lo > MAX_DEC || total_scale > Self::MAX_PRECISION as u16 {
-            if total_scale == 0 {
+        while hi > 0 || lo > MAX_DEC || total_scale > u16::from(bound.unwrap_or(Self::MAX_PRECISION)) {
+            if total_scale <= u16::from(bound.unwrap_or(0)) {
                 return Err(SqlError::arithmetic_overflow(
                     "Decimal multiplication overflow",
                 ));
@@ -330,7 +343,7 @@ impl SqlDecimal {
         if last_rem >= 5 {
             if lo < MAX_DEC {
                 lo += 1;
-            } else if total_scale > 0 {
+            } else if total_scale > 0 && bound.is_none() {
                 let (_, q_lo, _) = div_u256_by_10(0, lo);
                 lo = q_lo + 1;
                 total_scale -= 1;

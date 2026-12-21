@@ -711,12 +711,51 @@ pub(super) fn widen_numeric(a: &SqlType, b: &SqlType) -> SqlType {
     }
 }
 
-pub(super) fn dec_scale(ty: &SqlType) -> u8 {
-    match ty {
-        SqlType::Decimal { scale, .. } => *scale,
-        SqlType::Money | SqlType::SmallMoney => 4,
-        _ => 0,
+/// Literal integers contribute their own precision when combined with a
+/// decimal. Explicitly typed INT expressions contribute all ten digits.
+fn decimal_operand(expr: &Expr, ty: &SqlType) -> (i32, i32) {
+    if *ty == SqlType::Int {
+        let literal = match expr {
+            Expr::Unary { op: UnaryOp::Plus | UnaryOp::Minus, expr } => expr.as_ref(),
+            other => other,
+        };
+        if let Expr::Int(text) = literal {
+            return (i32::try_from(text.trim_start_matches('0').len()).unwrap_or(10).max(1), 0);
+        }
     }
+    ty.precision_and_scale()
+}
+
+pub(super) fn decimal_arithmetic(
+    op: BinaryOp, left: &Expr, right: &Expr, l: &BoundExpr, r: &BoundExpr,
+) -> Result<BoundExpr, SqlError> {
+    let (p1, s1) = decimal_operand(left, &l.sql_type);
+    let (p2, s2) = decimal_operand(right, &r.sql_type);
+    let (a, b) = (p1 - s1, p2 - s2);
+    let (name, integral, raw_scale, carry) = match op {
+        BinaryOp::Add => ("add", a.max(b), s1.max(s2), 1),
+        BinaryOp::Sub => ("sub", a.max(b), s1.max(s2), 1),
+        BinaryOp::Mul => ("mul", a + b + 1, s1 + s2, 0),
+        BinaryOp::Div => ("div", a + s2, (s1 + p2 + 1).max(6), 0),
+        BinaryOp::Mod => ("mod", a.min(b), s1.max(s2), 0),
+        _ => return Err(SqlError::internal("Invalid decimal operation")),
+    };
+    let product = matches!(op, BinaryOp::Mul | BinaryOp::Div);
+    let available = (38 - integral).max(if product { 6 } else { 0 });
+    let scale = u8::try_from(raw_scale.min(available))
+        .map_err(|_| SqlError::arithmetic_overflow("Invalid decimal scale"))?;
+    let precision = u8::try_from((integral + raw_scale + carry).clamp(1, 38))
+        .map_err(|_| SqlError::arithmetic_overflow("Invalid decimal precision"))?;
+    let sql_type = SqlType::Decimal { precision, scale };
+    let sql = if product {
+        format!("tsql_dec_{name}({}, {}, {precision}, {scale})", l.sql, r.sql)
+    } else {
+        let raw = format!("tsql_dec_{name}({}, {})", l.sql, r.sql);
+        if integral + raw_scale + carry > 38 {
+            format!("tsql_convert('{sql_type}', {raw}, 0, 0)")
+        } else { raw }
+    };
+    Ok(BoundExpr { sql, sql_type, nullable: l.nullable || r.nullable })
 }
 
 pub fn lower_correlated_subquery(

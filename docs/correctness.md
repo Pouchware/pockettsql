@@ -2018,3 +2018,20 @@ A join and single-table regression covers 2^53 + 1.5, the signed limits,
 a masked intermediate overflow and decimal division. SQL Edge showed a
 second discrepancy in decimal precision derivation for integer literals.
 Validate SQL Server metadata and separately audit fast parameterization.
+
+### Decimal arithmetic domains and rounding
+
+Bind precision and scale once for the five binary decimal operators. Preserve
+the distinction between an integer token and an explicitly typed INT operand.
+SQL Edge reported decimal(14,6) for CAST(7 AS DECIMAL(10,2)) / 2 and
+decimal(21,13) with CAST(2 AS INT). The corpus now checks both values.
+Round the full product directly to the bound scale before checking precision.
+Tests cover positive and negative ties, a value just below a tie and overflow.
+The typed client checks result metadata. SQL Server 2022 and 2025 validation
+remains pending. Audit unequal-scale addition and remainder near the i128
+limit, mixed approximate and money types, and parameterized plan reuse.
+
+A separate formula check against SQL Edge result metadata matched 180/180
+ordered operand and operator combinations from decimal domains (38,2),
+(38,38), (12,6), (35,0), (22,16) and (38,0) using typed NULLs. This checks
+the formula only, not end-to-end engine behavior or SQL Server parity.

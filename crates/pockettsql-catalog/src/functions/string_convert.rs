@@ -850,6 +850,11 @@ pub(super) fn register_string_and_convert_udfs(
     reg_det(conn, "tsql_dec_mul", 2, |ctx| {
         dec_bin_op(ctx.get_raw(0), ctx.get_raw(1), |a, b| a.checked_mul(b))
     })?;
+    reg_det(conn, "tsql_dec_mul", 4, |ctx| {
+        let precision = ctx.get::<u8>(2)?;
+        let scale = ctx.get::<u8>(3)?;
+        dec_bin_op(ctx.get_raw(0), ctx.get_raw(1), |a, b| a.checked_mul_to(b, precision, scale))
+    })?;
     let rt_ddiv = Arc::clone(&runtime);
     reg_det(conn, "tsql_dec_div", -1, move |ctx| {
         // Persisted views may still use the original two-argument form.

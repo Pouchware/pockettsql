@@ -158,7 +158,8 @@ pub(super) fn lower_ctes_into_prefix(
                         display_name: cname.clone(),
                         physical_name: cname,
                         sql_type: c.sql_type.clone(),
-                        nullable: c.nullable,
+                        // Recursive CTE outputs are nullable even for literal anchors.
+                        nullable: true,
                         is_identity: c.is_identity,
                         computed_sql: None,
                     }

@@ -73,6 +73,13 @@ impl SmpHeader {
 pub async fn read_smp_frame<R: AsyncRead + Unpin>(
     reader: &mut R,
 ) -> io::Result<Option<(SmpHeader, Vec<u8>)>> {
+    read_smp_frame_limited(reader, 64 * 1024 * 1024).await
+}
+
+pub(crate) async fn read_smp_frame_limited<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    max_body: usize,
+) -> io::Result<Option<(SmpHeader, Vec<u8>)>> {
     let mut hdr_buf = [0u8; SmpHeader::SIZE];
     match reader.read_exact(&mut hdr_buf).await {
         Ok(_) => {}
@@ -82,6 +89,9 @@ pub async fn read_smp_frame<R: AsyncRead + Unpin>(
 
     let hdr = SmpHeader::from_bytes(&hdr_buf)?;
     let body_len = (hdr.length as usize).saturating_sub(SmpHeader::SIZE);
+    if body_len > max_body {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "SMP frame exceeds message limit"));
+    }
     let mut payload = vec![0u8; body_len];
     if body_len > 0 {
         reader.read_exact(&mut payload).await?;

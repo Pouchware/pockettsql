@@ -24,7 +24,7 @@ use crate::prelogin::{
     ENCRYPT_ON, build_prelogin_response_with, negotiate_encryption_with_policy, parse_prelogin,
 };
 use crate::rpc::{RpcFastScratch, parse_rpc, try_parse_sp_executesql_or_execute_fast};
-use crate::smp::{SMP_ACK, SMP_DATA, SMP_FIN, SMP_SYN, SmpHeader, read_smp_frame, write_smp_frame};
+use crate::smp::{SMP_ACK, SMP_DATA, SMP_FIN, SMP_SYN, SmpHeader, write_smp_frame};
 use crate::tls::TdsStream;
 use crate::tokens::{
     encode_colmetadata_ext, encode_done, encode_envchange_bytes, encode_envchange_str, encode_error,
@@ -240,25 +240,7 @@ where
         }
         RunOutcome::Interrupted(mut s, out) => {
             cancel_flag.store(false, std::sync::atomic::Ordering::Release);
-            let mut attn = Vec::new();
-            let mut tx = Notifications::from(s.take_transaction_trace());
-            tx.emit(&mut attn, usize::MAX);
-            match out {
-                TdsWorkOutcome::Outputs { outputs, .. } => {
-                    if let Some(ExecOutput::Error(error)) = outputs.last()
-                        && error.is_attention()
-                    {
-                        encode_error(&mut attn, error);
-                    }
-                }
-                // Bulk timeout reports termination INFO without the SQL
-                // batch's severity-11 ERROR. SqlClient adds its own cancel.
-                TdsWorkOutcome::Bulk(Err(error)) if error.is_attention() => {
-                    crate::tokens::encode_termination_info(&mut attn, &error);
-                }
-                _ => {}
-            }
-            encode_done(&mut attn, 0xFD, tx.status(0x0020), 0x0000, 0);
+            let attn = encode_attention(&mut s, out);
             write_tds_message_buf(
                 stream,
                 PacketType::TabularResult,
@@ -718,7 +700,7 @@ pub async fn handle_connection_with_limits(
         if let Err(err) = session.attach_shard_conn() {
             return Err(std::io::Error::other(err.message));
         }
-        return handle_mars_connection(stream, session, max_packet_size, client_ce).await;
+        return mars::handle_mars_connection(stream, session, max_packet_size, client_ce, limits.max_message_bytes, limits.query_timeout).await;
     }
 
     let mut session = Box::new(session);
@@ -1467,6 +1449,29 @@ fn encode_bulk(resp: &mut Vec<u8>, result: Result<u64, SqlError>, mut tx: Notifi
     }
 }
 
+fn encode_attention(s: &mut Session, out: TdsWorkOutcome) -> Vec<u8> {
+    let mut attn = Vec::new();
+    let mut tx = Notifications::from(s.take_transaction_trace());
+    tx.emit(&mut attn, usize::MAX);
+    match out {
+        TdsWorkOutcome::Outputs { outputs, .. } => {
+            if let Some(ExecOutput::Error(error)) = outputs.last()
+                && error.is_attention()
+            {
+                encode_error(&mut attn, error);
+            }
+        }
+        // Bulk timeout reports termination INFO without the SQL
+        // batch's severity-11 ERROR. SqlClient adds its own cancel.
+        TdsWorkOutcome::Bulk(Err(error)) if error.is_attention() => {
+            crate::tokens::encode_termination_info(&mut attn, &error);
+        }
+        _ => {}
+    }
+    encode_done(&mut attn, 0xFD, tx.status(0x0020), 0x0000, 0);
+    attn
+}
+
 fn execute_tds_request_outcome(
     s: &mut Session,
     pkt_type: PacketType,
@@ -1475,6 +1480,9 @@ fn execute_tds_request_outcome(
     client_ce: bool,
     max_body: usize,
 ) -> TdsWorkOutcome {
+    if pkt_status & 2 != 0 {
+        return TdsWorkOutcome::Raw(execute_tds_request(s, pkt_type, pkt_status, payload, client_ce, max_body));
+    }
     match pkt_type {
         PacketType::SqlBatch => {
             if (pkt_status & 0x18) != 0 {
@@ -1946,197 +1954,7 @@ fn frame_tds_packets(
     packets
 }
 
-async fn flush_sid_out(
-    stream: &mut TdsStream,
-    sid: u16,
-    state: &mut MarsSidState,
-) -> std::io::Result<bool> {
-    let mut sent_any = false;
-    while state.seq_out < state.peer_wndw {
-        let Some(pkt) = state.pending_out.pop_front() else {
-            break;
-        };
-        state.seq_out += 1;
-        let hdr = SmpHeader {
-            flags: SMP_DATA,
-            sid,
-            length: (SmpHeader::SIZE + pkt.len()) as u32,
-            seqnum: state.seq_out,
-            wndw: state.seq_in + 4,
-        };
-        write_smp_frame(stream, hdr, &pkt).await?;
-        sent_any = true;
-    }
-    Ok(sent_any)
-}
-
-async fn handle_mars_connection(
-    mut stream: TdsStream,
-    session: Session,
-    max_packet_size: usize,
-    client_ce: bool,
-) -> std::io::Result<()> {
-    const MAX_MARS_MSG_BYTES: usize = 64 * 1024 * 1024;
-    let mut session = Some(session);
-    let mut sids: HashMap<u16, MarsSidState> = HashMap::new();
-
-    while let Some((hdr, payload)) = read_smp_frame(&mut stream).await? {
-        let sid = hdr.sid;
-        if (hdr.flags & SMP_SYN) != 0 {
-            debug!(sid, wndw = hdr.wndw, "MARS SMP SYN");
-            sids.insert(
-                sid,
-                MarsSidState {
-                    seq_in: 0,
-                    seq_out: 0,
-                    peer_wndw: hdr.wndw.max(1),
-                    in_buf: Vec::new(),
-                    tds_type: None,
-                    tds_status: 0,
-                    tds_payload: Vec::new(),
-                    pending_out: VecDeque::new(),
-                },
-            );
-            let ack = SmpHeader {
-                flags: SMP_ACK,
-                sid,
-                length: SmpHeader::SIZE as u32,
-                seqnum: 0,
-                wndw: 4,
-            };
-            write_smp_frame(&mut stream, ack, &[]).await?;
-            continue;
-        }
-
-        if (hdr.flags & SMP_FIN) != 0 {
-            debug!(sid, "MARS SMP FIN");
-            let (seq_out, wndw) = sids
-                .remove(&sid)
-                .map(|st| (st.seq_out, st.seq_in + 4))
-                .unwrap_or((0, 4));
-            let fin = SmpHeader {
-                flags: SMP_FIN,
-                sid,
-                length: SmpHeader::SIZE as u32,
-                seqnum: seq_out,
-                wndw,
-            };
-            write_smp_frame(&mut stream, fin, &[]).await?;
-            continue;
-        }
-
-        if (hdr.flags & SMP_ACK) != 0 {
-            if let Some(st) = sids.get_mut(&sid) {
-                st.peer_wndw = st.peer_wndw.max(hdr.wndw);
-                flush_sid_out(&mut stream, sid, st).await?;
-            }
-            continue;
-        }
-
-        if (hdr.flags & SMP_DATA) != 0 {
-            let mut completed_requests: Vec<(PacketType, u8, Vec<u8>)> = Vec::new();
-            let Some(st) = sids.get_mut(&sid) else {
-                warn!(sid, "MARS SMP DATA for unknown SID");
-                continue;
-            };
-            st.seq_in = hdr.seqnum;
-            st.peer_wndw = st.peer_wndw.max(hdr.wndw);
-            if st.in_buf.len().saturating_add(payload.len()) > MAX_MARS_MSG_BYTES {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!(
-                        "MARS SMP buffer exceeded max_message_bytes ({MAX_MARS_MSG_BYTES})"
-                    ),
-                ));
-            }
-            st.in_buf.extend_from_slice(&payload);
-
-            while st.in_buf.len() >= PacketHeader::SIZE {
-                let pkt_len = u16::from_be_bytes([st.in_buf[2], st.in_buf[3]]) as usize;
-                if pkt_len < PacketHeader::SIZE {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!("Invalid TDS packet length inside SMP DATA: {pkt_len}"),
-                    ));
-                }
-                if st.in_buf.len() < pkt_len {
-                    break;
-                }
-                let raw_pkt: Vec<u8> = st.in_buf.drain(..pkt_len).collect();
-                let mut hdr_arr = [0u8; 8];
-                hdr_arr.copy_from_slice(&raw_pkt[..8]);
-                let tds_hdr = PacketHeader::from_bytes(&hdr_arr)?;
-                if st.tds_type.is_none() {
-                    st.tds_type = Some(tds_hdr.packet_type);
-                    st.tds_status = tds_hdr.status;
-                }
-                if st.tds_payload.len().saturating_add(raw_pkt.len() - 8) > MAX_MARS_MSG_BYTES
-                {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!(
-                            "MARS TDS payload exceeded max_message_bytes ({MAX_MARS_MSG_BYTES})"
-                        ),
-                    ));
-                }
-                st.tds_payload.extend_from_slice(&raw_pkt[8..]);
-
-                if (tds_hdr.status & 0x01) != 0 {
-                    let pkt_type = st.tds_type.take().unwrap_or(tds_hdr.packet_type);
-                    let pkt_status = tds_hdr.completed_status(st.tds_status);
-                    st.tds_status = 0;
-                    let tds_payload = std::mem::take(&mut st.tds_payload);
-                    completed_requests.push((pkt_type, pkt_status, tds_payload));
-                }
-            }
-
-            let mut sent_data = false;
-            let max_body = max_packet_size.saturating_sub(PacketHeader::SIZE).max(512);
-            for (pkt_type, pkt_status, tds_payload) in completed_requests {
-                let Some(sess) = session.take() else {
-                    return Ok(());
-                };
-                let spid = sess.session_id as u16;
-                let (next_sess, resp_bytes) = tokio::task::spawn_blocking(move || {
-                    let mut s = sess;
-                    let bytes =
-                        execute_tds_request(&mut s, pkt_type, pkt_status, tds_payload, client_ce, max_body);
-                    (s, bytes)
-                })
-                .await
-                .map_err(|e| std::io::Error::other(format!("Engine task panicked: {e}")))?;
-                session = Some(next_sess);
-
-                if let Some(st) = sids.get_mut(&sid) {
-                    for pkt in frame_tds_packets(
-                        PacketType::TabularResult,
-                        spid,
-                        max_packet_size,
-                        &resp_bytes,
-                    ) {
-                        st.pending_out.push_back(pkt);
-                    }
-                    if flush_sid_out(&mut stream, sid, st).await? {
-                        sent_data = true;
-                    }
-                }
-            }
-
-            if !sent_data && let Some(st) = sids.get(&sid) {
-                let ack = SmpHeader {
-                    flags: SMP_ACK,
-                    sid,
-                    length: SmpHeader::SIZE as u32,
-                    seqnum: st.seq_out,
-                    wndw: st.seq_in + 4,
-                };
-                write_smp_frame(&mut stream, ack, &[]).await?;
-            }
-        }
-    }
-
-    Ok(())
-}
+mod mars;
 
 pub(crate) fn encode_outputs(
     buf: &mut Vec<u8>,

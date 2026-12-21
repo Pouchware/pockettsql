@@ -3078,3 +3078,18 @@ Both SQL Server 2022 and 2025 matched on all 24 datasets per reference
 (120 ordered result sets each). This checks a fixed shift schema using
 temporary tables and SqlClient. It does not establish parity for other
 date precisions, calendars, execution plans or client drivers.
+
+### MARS attention while waiting for locks
+
+Previously the SMP loop awaited execution before reading the next frame. This
+acknowledged attention after a blocked UPDATE had already run (durable 111
+instead of 11). Keep a single engine owner per connection, poll the same
+in-progress frame across worker completions and route attention by SID.
+Discard queued work for a cancelled SID and interrupt the active owner on
+disconnect. Use the direct path's transaction and error encoder for attention.
+
+SqlClient against both SQL Server 2022 and 2025 matched row/schema waits
+crossed with batch/RPC while a sibling reader retained 32 large rows. This
+covers autocommit. Still verify overlapping explicit transactions, queued
+cancellation, FIN/reuse, timeout diagnostics and independent bulk contexts.
+Serialized execution does not establish SQL Server interleaving parity.

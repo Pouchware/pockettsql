@@ -935,8 +935,8 @@ fn v069_babelfish_functions_and_server_db_roles() {
         )
         .unwrap(),
     );
-    assert!(rs_dt.rows[0][0].to_display_string().starts_with("2025-06-15 14:30:05"));
-    assert!(rs_dt.rows[0][1].to_display_string().starts_with("2025-06-15 14:30:00"));
+    assert_eq!(rs_dt.rows[0][0].to_display_string(), "Jun 15 2025  2:30PM");
+    assert_eq!(rs_dt.rows[0][1].to_display_string(), "Jun 15 2025  2:30PM");
     assert!(rs_dt.rows[0][2].to_display_string().contains("+03:00"));
     assert_eq!(rs_dt.rows[0][3], SqlValue::Null);
 

@@ -1609,6 +1609,15 @@ pub(crate) fn lower_for_xml_scalar(
     })
 }
 
+// FOR XML and FOR JSON render dates, floats and money in their own style.
+fn serialized_cell(ty: &SqlType, cell: &str) -> String {
+    if ty.is_datetime() || matches!(ty, SqlType::Float | SqlType::Real | SqlType::Money | SqlType::SmallMoney) {
+        format!("tsql_convert('NVARCHAR(MAX)', {cell}, 0, 0, '^{}')", ty.serialize_spec())
+    } else {
+        format!("tsql_display_cell({cell})")
+    }
+}
+
 pub fn expr_is_raw_json_in_ctx(e: &Expr, ctx: &BindContext<'_>) -> bool {
     match e {
         Expr::FunctionCall { name, .. } => matches!(
@@ -1707,7 +1716,7 @@ pub(crate) fn lower_for_json_scalar(
                     SqlType::Bit => "bit",
                     SqlType::UniqueIdentifier => "guid",
                     SqlType::VarBinary(_) | SqlType::Binary(_) | SqlType::RowVersion => "binary",
-                    SqlType::Money | SqlType::SmallMoney => "money",
+                    SqlType::Money | SqlType::SmallMoney | SqlType::Float | SqlType::Real => "number",
                     SqlType::Decimal { .. } | SqlType::Numeric { .. } => "decimal",
                     _ => "other",
                 }
@@ -1729,7 +1738,7 @@ pub(crate) fn lower_for_json_scalar(
             match c.sql_type {
                 SqlType::VarBinary(_) | SqlType::Binary(_) | SqlType::RowVersion =>
                     format!("tsql_base64_encode(__fj.{col})"),
-                _ => format!("tsql_display_cell(__fj.{col})"),
+                _ => serialized_cell(&c.sql_type, &format!("__fj.{col}")),
             }
         })
         .collect();

@@ -6,6 +6,7 @@ pub mod decimal;
 pub mod error;
 pub mod guid;
 pub mod result;
+pub mod text;
 pub mod types;
 pub mod util;
 pub mod value;

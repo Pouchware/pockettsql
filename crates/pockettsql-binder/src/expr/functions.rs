@@ -435,7 +435,8 @@ fn lower_call_body(
     let mut nullable_iif_branch = false;
     let mut first_nullable = true;
     let mut coalesce_nullable = None;
-    for a in args {
+    let mut aggregates_text = true;
+    for (position, a) in args.iter().enumerate() {
         match a {
             FunctionArg::Star => {
                 if matches!(fn_upper.as_str(), "CHECKSUM" | "BINARY_CHECKSUM") {
@@ -476,6 +477,20 @@ fn lower_call_body(
                 } else {
                     be
                 };
+                if fn_upper == "STRING_AGG" && position == 0 { aggregates_text = be.sql_type.is_string(); }
+                let text = takes_text(&fn_upper, position);
+                if be.sql_type == SqlType::SqlVariant && (text || fn_upper == "SUBSTRING" && position == 0) {
+                    return Err(match fn_upper.as_str() {
+                        "CONCAT" | "CONCAT_WS" | "CHARINDEX" | "PATINDEX" => SqlError::implicit_variant("varchar"),
+                        "TRIM" => super::invalid_variant_argument(position, "Trim"),
+                        _ => super::invalid_variant_argument(position, &fn_upper.to_ascii_lowercase()),
+                    });
+                }
+                if fn_upper == "STRING_AGG" && position == 0 && be.sql_type == SqlType::UniqueIdentifier {
+                    return Err(SqlError::new(8116, 16, 1,
+                        "Argument data type uniqueidentifier is invalid for argument 1 of string_agg function."));
+                }
+                let be = if text { be.implicit_text() } else { be };
                 arg_sqls.push(be.sql);
                 arg_types.push(be.sql_type);
             }
@@ -492,7 +507,8 @@ fn lower_call_body(
     }
 
     let mut base = if let Some(simple) = try_lower_simple_udf(&fn_upper, &arg_sqls) {
-        simple
+        let constructed = fn_upper.ends_with("FROMPARTS");
+        BoundExpr { nullable: if constructed { nullable_argument } else { simple.nullable }, ..simple }
     } else {
         match fn_upper.as_str() {
         "LEN" => {
@@ -972,6 +988,53 @@ fn lower_call_body(
             BoundExpr {
                 sql: format!("tsql_stuff({}, '{coll}', '{sql_type}', {binary}, {replacement})", inputs.join(", ")),
                 sql_type, nullable: true,
+            }
+        }
+        "TIMEFROMPARTS" | "DATETIME2FROMPARTS" | "DATETIMEOFFSETFROMPARTS" => {
+            let (name, count) = match fn_upper.as_str() {
+                "TIMEFROMPARTS" => ("time", 5),
+                "DATETIME2FROMPARTS" => ("datetime2", 8),
+                _ => ("datetimeoffset", 10),
+            };
+            if args.len() != count {
+                return Err(SqlError::new(174, 15, 1, format!(
+                    "The {} function requires {count} argument(s).", fn_upper.to_ascii_lowercase())));
+            }
+            let Some(FunctionArg::Expr(Expr::Int(scale))) = args.last() else {
+                return Err(SqlError::new(10760, 16, 1, format!(
+                    "Scale argument is not valid. Valid expressions for data type {name} scale argument are integer constants and integer constant expressions.")));
+            };
+            let scale = scale.parse::<u8>().ok().filter(|n| *n <= 7).ok_or_else(|| {
+                SqlError::new(1002, 16, 2, format!("Line 1: Specified scale {scale} is invalid."))
+            })?;
+            BoundExpr {
+                sql: format!("tsql_{}({})", fn_upper.to_ascii_lowercase(), arg_sqls.join(", ")),
+                sql_type: match name {
+                    "time" => SqlType::Time(scale),
+                    "datetime2" => SqlType::DateTime2(scale),
+                    _ => SqlType::DateTimeOffset(scale),
+                },
+                nullable: nullable_argument,
+            }
+        }
+        "SWITCHOFFSET" | "TODATETIMEOFFSET" => {
+            let sql_type = arg_types.first().map_or(SqlType::DateTimeOffset(7), SqlType::with_offset);
+            BoundExpr {
+                sql: format!("tsql_{}({})", fn_upper.to_ascii_lowercase(), arg_sqls.join(", ")),
+                sql_type,
+                nullable: true,
+            }
+        }
+        "STR" if !arg_sqls.is_empty() => {
+            let width = match args.get(1) {
+                None => 10,
+                Some(FunctionArg::Expr(Expr::Int(n))) => n.parse().unwrap_or(8000_u16).clamp(1, 8000),
+                _ => 8000,
+            };
+            BoundExpr {
+                sql: format!("tsql_str({})", arg_sqls.join(", ")),
+                sql_type: SqlType::VarChar(Some(width)),
+                nullable: true,
             }
         }
         "REPLICATE" | "SPACE" => {
@@ -1486,7 +1549,7 @@ fn lower_call_body(
             };
             BoundExpr {
                 sql: format!("GROUP_CONCAT({}{order_clause})", arg_sqls.join(", ")),
-                sql_type: SqlType::NVarChar(None),
+                sql_type: SqlType::NVarChar(if aggregates_text { None } else { Some(4000) }),
                 nullable: true,
             }
         }
@@ -2092,6 +2155,19 @@ fn lower_call_body(
     Ok(base)
 }
 
+// Argument positions that SQL Server converts to character data.
+fn takes_text(function: &str, position: usize) -> bool {
+    match function {
+        "CONCAT" | "CONCAT_WS" => true,
+        "REPLACE" | "TRANSLATE" => position < 3,
+        "CHARINDEX" | "PATINDEX" | "DIFFERENCE" => position < 2,
+        "STUFF" => matches!(position, 0 | 3),
+        "LEN" | "UPPER" | "LOWER" | "LTRIM" | "RTRIM" | "TRIM" | "REVERSE" | "ASCII" | "UNICODE" | "SOUNDEX"
+        | "QUOTENAME" | "LEFT" | "RIGHT" | "REPLICATE" | "STRING_AGG" | "STRING_ESCAPE" => position == 0,
+        _ => false,
+    }
+}
+
 fn extrema_type(types: &[SqlType]) -> Result<SqlType, SqlError> {
     let mut ty = SqlType::Null;
     for next in types.iter().filter(|t| **t != SqlType::Null) {
@@ -2123,13 +2199,11 @@ fn extrema_type(types: &[SqlType]) -> Result<SqlType, SqlError> {
 fn try_lower_simple_udf(fn_upper: &str, arg_sqls: &[String]) -> Option<BoundExpr> {
     // (tsql_name, min_args, is_fixed_sql, sql_or_udf_name, return_type, nullable)
     const SPECS: &[(&str, usize, bool, &str, SqlType, bool)] = &[
-        ("GETDATE", 0, true, "tsql_getdate()", SqlType::DateTime2(3), false),
-        ("GETUTCDATE", 0, true, "tsql_getutcdate()", SqlType::DateTime2(3), false),
-        ("SYSDATETIME", 0, true, "tsql_getdate()", SqlType::DateTime2(7), false),
-        ("SYSUTCDATETIME", 0, true, "tsql_getutcdate()", SqlType::DateTime2(7), false),
+        ("GETDATE", 0, true, "tsql_getdate()", SqlType::DateTime, false),
+        ("GETUTCDATE", 0, true, "tsql_getutcdate()", SqlType::DateTime, false),
+        ("SYSDATETIME", 0, true, "tsql_sysdatetime()", SqlType::DateTime2(7), false),
+        ("SYSUTCDATETIME", 0, true, "tsql_sysdatetime()", SqlType::DateTime2(7), false),
         ("SYSDATETIMEOFFSET", 0, true, "tsql_sysdatetimeoffset()", SqlType::DateTimeOffset(7), false),
-        ("SWITCHOFFSET", 0, false, "tsql_switchoffset", SqlType::DateTimeOffset(7), true),
-        ("TODATETIMEOFFSET", 0, false, "tsql_todatetimeoffset", SqlType::DateTimeOffset(7), true),
         ("NEWID", 0, true, "tsql_newid()", SqlType::UniqueIdentifier, false),
         ("ORIGINAL_LOGIN", 0, true, "tsql_original_login()", SqlType::NVarChar(Some(128)), false),
         ("SUSER_ID", 0, false, "tsql_suser_id", SqlType::Int, true),
@@ -2173,11 +2247,8 @@ fn try_lower_simple_udf(fn_upper: &str, arg_sqls: &[String]) -> Option<BoundExpr
         ("LOG10", 0, false, "tsql_log10", SqlType::Float, true),
         ("EXP", 0, false, "tsql_exp", SqlType::Float, true),
         ("DATEFROMPARTS", 0, false, "tsql_datefromparts", SqlType::Date, true),
-        ("TIMEFROMPARTS", 0, false, "tsql_timefromparts", SqlType::Time(7), true),
-        ("DATETIME2FROMPARTS", 0, false, "tsql_datetime2fromparts", SqlType::DateTime2(7), true),
         ("DATETIMEFROMPARTS", 0, false, "tsql_datetimefromparts", SqlType::DateTime, true),
-        ("SMALLDATETIMEFROMPARTS", 0, false, "tsql_smalldatetimefromparts", SqlType::DateTime, true),
-        ("DATETIMEOFFSETFROMPARTS", 0, false, "tsql_datetimeoffsetfromparts", SqlType::DateTimeOffset(7), true),
+        ("SMALLDATETIMEFROMPARTS", 0, false, "tsql_smalldatetimefromparts", SqlType::SmallDateTime, true),
         ("ISDATE", 0, false, "tsql_isdate", SqlType::Int, false),
         ("ISNUMERIC", 0, false, "tsql_isnumeric", SqlType::Int, false),
         ("JSON_VALUE", 0, false, "tsql_json_value", SqlType::NVarChar(Some(4000)), true),
@@ -2191,7 +2262,6 @@ fn try_lower_simple_udf(fn_upper: &str, arg_sqls: &[String]) -> Option<BoundExpr
         ("NEWSEQUENTIALID", 0, true, "tsql_newid()", SqlType::UniqueIdentifier, false),
         ("HOST_ID", 0, true, "tsql_host_id()", SqlType::Char(10), false),
         ("MAX_CONNECTIONS", 0, true, "32767", SqlType::Int, false),
-        ("STR", 0, false, "tsql_str", SqlType::VarChar(None), true),
         ("DIFFERENCE", 0, false, "tsql_difference", SqlType::Int, true),
         ("DECOMPRESS", 0, false, "tsql_decompress", SqlType::VarBinary(None), true),
         ("PI", 0, true, "tsql_pi()", SqlType::Float, false),
@@ -2265,6 +2335,45 @@ fn lower_error_info_fn(fn_upper: &str, ctx: &mut BindContext<'_>) -> BoundExpr {
     }
 }
 
+fn canonical_datepart(part: &str) -> Option<&'static str> {
+    Some(match part.trim().to_ascii_lowercase().as_str() {
+        "year" | "yy" | "yyyy" => "year",
+        "quarter" | "qq" | "q" => "quarter",
+        "month" | "mm" | "m" => "month",
+        "dayofyear" | "dy" | "y" => "dayofyear",
+        "day" | "dd" | "d" => "day",
+        "week" | "wk" | "ww" => "week",
+        "weekday" | "dw" | "w" => "weekday",
+        "iso_week" | "isowk" | "isoww" => "iso_week",
+        "hour" | "hh" => "hour",
+        "minute" | "mi" | "n" => "minute",
+        "second" | "ss" | "s" => "second",
+        "millisecond" | "ms" => "millisecond",
+        "microsecond" | "mcs" => "microsecond",
+        "nanosecond" | "ns" => "nanosecond",
+        _ => return None,
+    })
+}
+
+/// A part must exist in the type it is read from or added to.
+fn check_datepart(function: &str, part: Option<&str>, ty: &SqlType) -> Result<(), SqlError> {
+    let Some(part) = part else { return Ok(()) };
+    let time_part = matches!(part, "hour" | "minute" | "second" | "millisecond" | "microsecond" | "nanosecond");
+    let fine_part = matches!(part, "microsecond" | "nanosecond");
+    let state = match (function, ty) {
+        ("DATEADD", SqlType::Date) if time_part => 1,
+        ("DATEADD", SqlType::Time(_)) if !time_part => 1,
+        ("DATEADD", SqlType::DateTime) if fine_part => 0,
+        ("DATEADD", SqlType::SmallDateTime) if fine_part => 3,
+        ("DATEPART" | "DATENAME", SqlType::Date) if time_part => 2,
+        ("DATEPART" | "DATENAME", SqlType::Time(_)) if !time_part => 3,
+        _ => return Ok(()),
+    };
+    Err(SqlError::new(9810, 16, state, format!(
+        "The datepart {part} is not supported by date function {} for data type {}.",
+        function.to_ascii_lowercase(), ty.sql_server_name())))
+}
+
 fn lower_datepart_fn(
     fn_upper: &str,
     args: &[FunctionArg],
@@ -2276,6 +2385,7 @@ fn lower_datepart_fn(
         FunctionArg::Expr(Expr::String { value, .. }) => value.clone(),
         _ => return Err(SqlError::syntax("Invalid datepart argument.", 1)),
     };
+    let part = canonical_datepart(&part_str);
     let part_idx = ctx.push_param(SqlValue::String(part_str));
     let mut lowered_args = vec![format!("?{part_idx}")];
     let mut arg_types = Vec::new();
@@ -2288,6 +2398,9 @@ fn lower_datepart_fn(
             }
             FunctionArg::Star => lowered_args.push("*".into()),
         }
+    }
+    if let Some(ty) = arg_types.last() {
+        check_datepart(fn_upper, part, ty)?;
     }
     if fn_upper == "DATETRUNC" {
         let type_tag = match arg_types.last() {
@@ -2322,14 +2435,20 @@ fn lower_datepart_fn(
             _ => SqlType::DateTime2(3),
         },
         "DATEADD" => {
-            if matches!(arg_types.last(), Some(SqlType::Date)) {
-                SqlType::Date
-            } else {
-                SqlType::DateTime2(3)
+            let ty = arg_types.last().filter(|ty| ty.is_datetime()).cloned().unwrap_or(SqlType::DateTime);
+            if let (Some(count), Some(source)) = (lowered_args.get_mut(1), arg_types.first())
+                && !matches!(source, SqlType::TinyInt | SqlType::SmallInt | SqlType::Int)
+            {
+                // SQL Server 2025 also accepts a bigint count.
+                let target = if ctx.vars.compat_level() >= 170 { "BIGINT" } else { "INT" };
+                let hint = super::conversion_source(source, &SqlType::BigInt);
+                *count = format!("tsql_convert('{target}', {count}, 0, 0{hint})");
             }
+            lowered_args.push(format!("'{}'", ty.serialize_spec()));
+            ty
         }
         "DATEDIFF_BIG" => SqlType::BigInt,
-        "DATENAME" => SqlType::NVarChar(Some(64)),
+        "DATENAME" => SqlType::NVarChar(Some(30)),
         _ => SqlType::Int,
     };
     Ok(BoundExpr {

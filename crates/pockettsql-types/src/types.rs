@@ -225,6 +225,29 @@ impl SqlType {
         Self::VarChar(Some(width))
     }
 
+    /// Result of `+` between two character strings.
+    pub fn string_sum(&self, other: &Self) -> Self {
+        // An untyped NULL counts as one character.
+        let part = |ty: &Self| match ty {
+            Self::Null => (Some(1), false, false),
+            Self::Char(n) => (Some(*n), false, true),
+            Self::NChar(n) => (Some(*n), true, true),
+            Self::VarChar(n) => (*n, false, false),
+            Self::NVarChar(n) => (*n, true, false),
+            _ => (None, true, false),
+        };
+        let ((a, wide_a, fixed_a), (b, wide_b, fixed_b)) = (part(self), part(other));
+        let unicode = wide_a || wide_b;
+        let limit: u16 = if unicode { 4000 } else { 8000 };
+        let width = a.zip(b).map(|(a, b)| a.saturating_add(b).min(limit));
+        match (width, unicode, fixed_a && fixed_b) {
+            (Some(n), true, true) => Self::NChar(n),
+            (Some(n), false, true) => Self::Char(n),
+            (n, true, _) => Self::NVarChar(n),
+            (n, false, _) => Self::VarChar(n),
+        }
+    }
+
     pub fn concat_result(args: &[Self], separated: bool) -> Self {
         let mut unicode = false;
         let mut capacity = Some(0usize);
@@ -363,6 +386,16 @@ impl SqlType {
             (Time(a), Time(b)) => Time(*a.max(b)),
             _ => return None,
         })
+    }
+
+    /// Type of a value once a time zone offset is attached to it.
+    pub fn with_offset(&self) -> Self {
+        match self {
+            Self::DateTimeOffset(n) | Self::DateTime2(n) | Self::Time(n) => Self::DateTimeOffset(*n),
+            Self::DateTime => Self::DateTimeOffset(3),
+            Self::SmallDateTime | Self::Date => Self::DateTimeOffset(0),
+            _ => Self::DateTimeOffset(7),
+        }
     }
 
     pub fn is_datetime(&self) -> bool {

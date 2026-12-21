@@ -160,8 +160,118 @@ fn comparison_keys(values: &mut [BoundExpr], collation: Option<String>, ctx: &mu
     Ok(())
 }
 
+pub(crate) fn invalid_variant_argument(position: usize, function: &str) -> SqlError {
+    SqlError::new(8116, 16, 1, format!(
+        "Argument data type sql_variant is invalid for argument {} of {function} function.", position + 1))
+}
+
+/// Reject operand pairs that have no arithmetic or string meaning.
+fn check_operand_pair(op: BinaryOp, l: &SqlType, r: &SqlType) -> Result<(), SqlError> {
+    let name = match op {
+        BinaryOp::Add => "add",
+        BinaryOp::Sub => "subtract",
+        BinaryOp::Mul => "multiply",
+        BinaryOp::Div => "divide",
+        BinaryOp::Mod => "modulo",
+        _ => return Ok(()),
+    };
+    let text = |ty: &SqlType| matches!(ty,
+        SqlType::Char(_) | SqlType::VarChar(_) | SqlType::NChar(_) | SqlType::NVarChar(_));
+    let excluded = |ty: &SqlType| matches!(ty,
+        SqlType::Bit | SqlType::Date | SqlType::Time(_) | SqlType::DateTime2(_) | SqlType::DateTimeOffset(_)
+        | SqlType::UniqueIdentifier | SqlType::SqlVariant | SqlType::Xml | SqlType::Text | SqlType::NText
+        | SqlType::Image | SqlType::Binary(_) | SqlType::VarBinary(_));
+    let modern = |ty: &SqlType| ty.is_datetime() && !matches!(ty, SqlType::DateTime | SqlType::SmallDateTime);
+    if (modern(l) && r.is_numeric()) || (l.is_numeric() && modern(r)) {
+        let (date, number) = if modern(l) { (l, r) } else { (r, l) };
+        return Err(SqlError::new(206, 16, 2, format!("Operand type clash: {} is incompatible with {}",
+            date.sql_server_name(), number.sql_server_name())));
+    }
+    if modern(l) && l.sql_server_name() == r.sql_server_name() {
+        return Err(SqlError::new(8117, 16, 1, format!(
+            "Operand data type {} is invalid for {name} operator.", l.sql_server_name())));
+    }
+    if op != BinaryOp::Add && op != BinaryOp::Sub {
+        let legacy = |ty: &SqlType| matches!(ty, SqlType::DateTime | SqlType::SmallDateTime);
+        if let Some((date, number)) = [(l, r), (r, l)].into_iter().find(|(d, n)| legacy(d) && n.is_numeric()) {
+            return Err(SqlError::new(257, 16, 3, format!(
+                "Implicit conversion from data type {} to {} is not allowed. Use the CONVERT function to run this query.",
+                date.sql_server_name(), number.sql_server_name())));
+        }
+    }
+    let clash = (l.is_datetime() && r.is_datetime() && (modern(l) || modern(r)))
+        || (text(l) && excluded(r)) || (excluded(l) && text(r)) || (op != BinaryOp::Add && text(l) && text(r));
+    if clash {
+        return Err(SqlError::new(402, 16, 1, format!(
+            "The data types {} and {} are incompatible in the {name} operator.",
+            l.sql_server_name(), r.sql_server_name())));
+    }
+    Ok(())
+}
+
+fn legacy_result(l: &SqlType, r: &SqlType) -> SqlType {
+    if *l == SqlType::DateTime || *r == SqlType::DateTime { SqlType::DateTime } else { SqlType::SmallDateTime }
+}
+
+fn string_sum(sql: String, l: &SqlType, r: &SqlType, nullable: bool) -> BoundExpr {
+    let sql_type = l.string_sum(r);
+    let width = |ty: &SqlType| match ty {
+        SqlType::Char(n) | SqlType::NChar(n) => u32::from(*n),
+        SqlType::VarChar(n) | SqlType::NVarChar(n) => n.map_or(0, u32::from),
+        _ => 0,
+    };
+    // The bounded types drop whatever does not fit in 8000 bytes.
+    let sql = if width(&sql_type) > 0 && width(l) + width(r) > width(&sql_type) {
+        format!("tsql_convert('{}', {sql}, 0, 0)", sql_type.serialize_spec())
+    } else {
+        sql
+    };
+    BoundExpr { sql, sql_type, nullable }
+}
+
+fn binary_sum(l: &SqlType, r: &SqlType) -> SqlType {
+    let width = |ty: &SqlType| match ty {
+        SqlType::Binary(n) => Some(*n),
+        SqlType::VarBinary(n) => *n,
+        _ => None,
+    };
+    let n = width(l).zip(width(r)).map(|(a, b)| a.saturating_add(b).min(8000));
+    match (l, r, n) {
+        (SqlType::Binary(_), SqlType::Binary(_), Some(n)) => SqlType::Binary(n),
+        _ => SqlType::VarBinary(n),
+    }
+}
+
+impl BoundExpr {
+    /// Character functions and LIKE accept typed input. Give them the text
+    /// that SQL Server converts it to rather than the storage string.
+    pub(crate) fn implicit_text(self) -> Self {
+        if !self.sql_type.renders_as_text() {
+            return self;
+        }
+        let ty = self.sql_type.implicit_text_input();
+        let sql = if self.sql_type.is_integer() || matches!(self.sql_type,
+            SqlType::Bit | SqlType::Decimal { .. } | SqlType::Numeric { .. })
+        {
+            self.sql
+        } else {
+            let hint = conversion_source(&self.sql_type, &ty);
+            format!("tsql_convert('{}', {}, 0, 0{hint})", ty.serialize_spec(), self.sql)
+        };
+        Self { sql, sql_type: ty, nullable: self.nullable }
+    }
+}
+
 // SQLite stores exact decimals as text. Preserve the distinction at integer casts.
-pub(crate) fn conversion_source(source: &SqlType, target: &SqlType) -> &'static str {
+pub(crate) fn conversion_source(source: &SqlType, target: &SqlType) -> String {
+    if target.is_string() && (source.renders_as_text() || *source == SqlType::SqlVariant) {
+        // The marker says that no style was given.
+        return format!(", '~{}'", source.serialize_spec());
+    }
+    conversion_hint(source, target).to_owned()
+}
+
+fn conversion_hint(source: &SqlType, target: &SqlType) -> &'static str {
     if source.is_binary() && target.is_string() {
         return ", 'binary'";
     }
@@ -495,10 +605,12 @@ fn lower_value(
                 )
             };
 
-            // Integer precedence wins over character strings, even for +.
+            check_operand_pair(*op, &l.sql_type, &r.sql_type)?;
+            // Numeric precedence wins over character strings, even for +.
             if matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod) {
                 let mut convert = |text: &mut BoundExpr, ty: &SqlType| {
-                    if text.sql_type.is_string() && ty.is_integer() && *ty != SqlType::Bit {
+                    let legacy = matches!(ty, SqlType::DateTime | SqlType::SmallDateTime);
+                    if text.sql_type.is_string() && (legacy || ty.is_numeric() && *ty != SqlType::Bit) {
                         let idx = ctx.push_param(SqlValue::String(ty.serialize_spec()));
                         text.sql = format!("tsql_convert(?{idx}, {}, 0, 0, 'text')", text.sql);
                         text.sql_type = ty.clone();
@@ -546,9 +658,10 @@ fn lower_value(
                         || (is_dt_arith(&r.sql_type) && l.sql_type.is_numeric())
                     {
                         Ok(BoundExpr {
-                            sql: format!("tsql_date_arith(({}), ({}), 1)", l.sql, r.sql),
-                            sql_type: SqlType::DateTime,
-                            nullable,
+                            sql: format!("tsql_convert('{}', tsql_date_arith(({}), ({}), 1), 0, 0)",
+                                legacy_result(&l.sql_type, &r.sql_type).serialize_spec(), l.sql, r.sql),
+                            sql_type: legacy_result(&l.sql_type, &r.sql_type),
+                            nullable: true,
                         })
                     } else if l.sql_type.is_string() || r.sql_type.is_string() {
                         let sql = if !ctx.vars.concat_null_yields_null() {
@@ -559,9 +672,13 @@ fn lower_value(
                         } else {
                             format!("(({}) || ({}))", l.sql, r.sql)
                         };
+                        Ok(string_sum(sql, &l.sql_type, &r.sql_type, nullable))
+                    } else if let (SqlType::Binary(_) | SqlType::VarBinary(_), SqlType::Binary(_) | SqlType::VarBinary(_))
+                        = (&l.sql_type, &r.sql_type)
+                    {
                         Ok(BoundExpr {
-                            sql,
-                            sql_type: SqlType::NVarChar(None),
+                            sql: format!("CAST((({}) || ({})) AS BLOB)", l.sql, r.sql),
+                            sql_type: binary_sum(&l.sql_type, &r.sql_type),
                             nullable,
                         })
                     } else if l.sql_type.is_decimal() || r.sql_type.is_decimal() {
@@ -589,9 +706,10 @@ fn lower_value(
                         && (r.sql_type.is_numeric() || is_dt_arith(&r.sql_type))
                     {
                         Ok(BoundExpr {
-                            sql: format!("tsql_date_arith(({}), ({}), -1)", l.sql, r.sql),
-                            sql_type: SqlType::DateTime,
-                            nullable,
+                            sql: format!("tsql_convert('{}', tsql_date_arith(({}), ({}), -1), 0, 0)",
+                                legacy_result(&l.sql_type, &r.sql_type).serialize_spec(), l.sql, r.sql),
+                            sql_type: legacy_result(&l.sql_type, &r.sql_type),
+                            nullable: true,
                         })
                     } else if l.sql_type.is_decimal() || r.sql_type.is_decimal() {
                         decimal_arithmetic(*op, left, right, &l, &r, ctx.parameterized_integers)
@@ -1008,8 +1126,13 @@ fn lower_value(
             escape,
             negated,
         } => {
-            let lhs = lower_expr(expr, ctx, scope)?;
-            let pat = lower_expr(pattern, ctx, scope)?;
+            let lhs = lower_expr(expr, ctx, scope)?.implicit_text();
+            let pat = lower_expr(pattern, ctx, scope)?.implicit_text();
+            for (position, side) in [&lhs, &pat].into_iter().enumerate() {
+                if side.sql_type == SqlType::SqlVariant {
+                    return Err(invalid_variant_argument(position, "like"));
+                }
+            }
             let eq_val = if *negated { "0" } else { "1" };
             let collation = helpers::comparison_collation([expr.as_ref(), pattern.as_ref()], ctx)?;
             let esc_sql = if let Some(e) = escape {
@@ -1183,7 +1306,7 @@ fn lower_value(
                     nullable: true,
                 });
             }
-            let inner_sql = if inner.sql_type == SqlType::SqlVariant {
+            let inner_sql = if inner.sql_type == SqlType::SqlVariant && !sql_type.is_string() {
                 format!("tsql_variant_unwrap({})", inner.sql)
             } else {
                 inner.sql
@@ -1206,9 +1329,10 @@ fn lower_value(
             let source = if inner.sql_type.is_string() && sql_type.is_binary()
                 && projected_collation(input, ctx) == Some("Latin1_General_100_CI_AS_SC_UTF8")
                 && matches!(inner.sql_type, SqlType::Char(_) | SqlType::VarChar(_)) {
-                ", 'utf8'"
+                ", 'utf8'".into()
             } else {
-                conversion_source(&inner.sql_type, sql_type)
+                let source = conversion_source(&inner.sql_type, sql_type);
+                if style.is_some() { source.replacen('~', "=", 1) } else { source }
             };
             Ok(BoundExpr {
                 sql: format!(
@@ -1286,7 +1410,7 @@ fn lower_value(
             let is_dto = i32::from(matches!(inner.sql_type, SqlType::DateTimeOffset(_)));
             Ok(BoundExpr {
                 sql: format!("tsql_at_time_zone({}, {}, {is_dto})", inner.sql, tz_be.sql),
-                sql_type: SqlType::DateTimeOffset(7),
+                sql_type: inner.sql_type.with_offset(),
                 nullable: inner.nullable || tz_be.nullable,
             })
         }

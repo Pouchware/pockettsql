@@ -252,14 +252,14 @@ fn check_scenario(
         })
         .collect();
 
-    let numeric: Vec<Vec<bool>> = out
+    let typed: Vec<Vec<SqlValue>> = out
         .iter()
         .filter_map(|o| match o {
             ExecOutput::ResultSet(r) => Some(&r.rows),
             _ => None,
         })
         .flatten()
-        .map(|row| row.iter().map(|v| matches!(v, SqlValue::Decimal(_))).collect())
+        .cloned()
         .collect();
     let expected: Vec<Vec<String>> = sc
         .expected_rows
@@ -353,11 +353,19 @@ fn check_scenario(
             })
             .collect();
         // ODBC sqlcmd prints numeric .5 where drivers and CONVERT give 0.5.
-        // Restore the zero only for cells that PocketTSQL typed as numeric.
+        // It also prints whole floats as 42.0. Undo both only for cells that
+        // PocketTSQL typed accordingly.
         for (row, cells) in oracle_rows.iter_mut().enumerate() {
             for (col, cell) in cells.iter_mut().enumerate() {
-                if numeric.get(row).and_then(|r| r.get(col)) != Some(&true) {
-                    continue;
+                match typed.get(row).and_then(|r| r.get(col)) {
+                    Some(SqlValue::Decimal(_)) => {}
+                    Some(SqlValue::Float(_) | SqlValue::Real(_)) => {
+                        if let Some(whole) = cell.strip_suffix(".0") {
+                            *cell = whole.to_string();
+                        }
+                        continue;
+                    }
+                    _ => continue,
                 }
                 let (sign, digits) = cell.strip_prefix('-').map_or(("", cell.as_str()), |d| ("-", d));
                 if digits.starts_with('.') {

@@ -740,6 +740,13 @@ pub(crate) fn coerce_value(val: SqlValue, target: &SqlType) -> Result<SqlValue, 
             }
             other => Ok(other),
         },
+        SqlType::Char(_) | SqlType::VarChar(_) | SqlType::NChar(_) | SqlType::NVarChar(_)
+            if val.default_type().renders_as_text() =>
+        {
+            let source = val.default_type();
+            pockettsql_types::text::convert(&val, &source, pockettsql_types::text::NO_STYLE, target)
+                .map(SqlValue::String)
+        }
         SqlType::Char(_)
         | SqlType::VarChar(_)
         | SqlType::NChar(_)

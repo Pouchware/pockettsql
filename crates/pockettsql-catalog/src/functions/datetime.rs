@@ -5,12 +5,58 @@ pub(super) fn register_datetime_udfs(
     runtime: Arc<RwLock<SessionRuntimeInfo>>,
 ) -> rusqlite::Result<()> {
     // 2. Date/Time functions
-    reg_fn(conn, "tsql_getdate", 0, |_ctx| Ok(Utc::now().naive_utc().format("%Y-%m-%d %H:%M:%S%.3f").to_string()),
-    )?;
-    reg_fn(conn, "tsql_getutcdate", 0, |_ctx| Ok(Utc::now().naive_utc().format("%Y-%m-%d %H:%M:%S%.3f").to_string()),
-    )?;
-    reg_fn(conn, "tsql_sysdatetimeoffset", 0, |_ctx| Ok(Utc::now().format("%Y-%m-%d %H:%M:%S%.6f +00:00").to_string()),
-    )?;
+    // GETDATE has the resolution of datetime, SYSDATETIME that of datetime2(7).
+    let legacy_now = || {
+        let now = Utc::now().naive_utc();
+        round_sql_datetime(now).unwrap_or(now).format("%Y-%m-%d %H:%M:%S%.3f").to_string()
+    };
+    reg_fn(conn, "tsql_getdate", 0, move |_ctx| Ok(legacy_now()))?;
+    reg_fn(conn, "tsql_getutcdate", 0, move |_ctx| Ok(legacy_now()))?;
+    reg_fn(conn, "tsql_sysdatetime", 0, |_ctx| Ok(datetime2_text(Utc::now().naive_utc())))?;
+    reg_fn(conn, "tsql_sysdatetimeoffset", 0, |_ctx| Ok(format!("{} +00:00", datetime2_text(Utc::now().naive_utc()))))?;
+    let rt_typed = Arc::clone(&runtime);
+    // DATEADD keeps the type of its input, which the fourth argument names.
+    reg_det(conn, "tsql_dateadd", 4, move |ctx| {
+        let value = ctx.get_raw(2);
+        if matches!(value, ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
+            return Ok(Value::Null);
+        }
+        let part: String = ctx.get(0)?;
+        let n: i64 = ctx.get(1)?;
+        let spec: String = ctx.get(3)?;
+        let ty = SqlType::deserialize_spec(&spec)
+            .ok_or_else(|| rusqlite::Error::UserFunctionError("Invalid DATEADD type.".into()))?;
+        let format = rt_typed.read().dateformat.clone();
+        let (dt, offset, _, _) = parse_datetime_val_fmt(value, &format).ok_or_else(|| {
+            tsql_udf_err(241, 16, 1, "Conversion failed when converting date and/or time from character string.")
+        })?;
+        let state = match ty {
+            SqlType::DateTime => 1,
+            SqlType::SmallDateTime => 2,
+            _ => 3,
+        };
+        let overflow = || tsql_udf_err(517, 16, state,
+            format!("Adding a value to a '{}' column caused an overflow.", ty.sql_server_name()));
+        // Nanoseconds round to the 100 ns resolution of the type.
+        let n = if matches!(part.trim().to_ascii_lowercase().as_str(), "nanosecond" | "ns") {
+            n.saturating_add(50).div_euclid(100).saturating_mul(100)
+        } else {
+            n
+        };
+        let out = apply_dateadd(&part, n, dt).ok_or_else(overflow)?;
+        let text = match ty {
+            SqlType::Date => out.format("%Y-%m-%d").to_string(),
+            SqlType::Time(_) => datetime2_text(out)[11..].to_owned(),
+            SqlType::DateTime => round_sql_datetime(out).map_err(|_| overflow())?
+                .format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
+            SqlType::SmallDateTime => round_smalldatetime(out).map_err(|_| overflow())?
+                .format("%Y-%m-%d %H:%M:%S").to_string(),
+            SqlType::DateTimeOffset(_) => format!("{} {}{:02}:{:02}", datetime2_text(out),
+                if offset < 0 { '-' } else { '+' }, offset.abs() / 60, offset.abs() % 60),
+            _ => datetime2_text(out),
+        };
+        Ok(Value::Text(text))
+    })?;
     let rt_dateadd = Arc::clone(&runtime);
     reg_det(conn, "tsql_dateadd", 3, move |ctx| {
         let part: String = ctx.get(0)?;
@@ -250,18 +296,18 @@ pub(super) fn register_datetime_udfs(
             }
         }
         let h: u32 = ctx.get::<i64>(0)?.try_into().map_err(|_| {
-            tsql_udf_err(289, 16, 1, "Cannot construct data type time, some of the arguments have values which are not valid.")
+            tsql_udf_err(289, 16, 2, "Cannot construct data type time, some of the arguments have values which are not valid.")
         })?;
         let m: u32 = ctx.get::<i64>(1)?.try_into().map_err(|_| {
-            tsql_udf_err(289, 16, 1, "Cannot construct data type time, some of the arguments have values which are not valid.")
+            tsql_udf_err(289, 16, 2, "Cannot construct data type time, some of the arguments have values which are not valid.")
         })?;
         let s: u32 = ctx.get::<i64>(2)?.try_into().map_err(|_| {
-            tsql_udf_err(289, 16, 1, "Cannot construct data type time, some of the arguments have values which are not valid.")
+            tsql_udf_err(289, 16, 2, "Cannot construct data type time, some of the arguments have values which are not valid.")
         })?;
         let frac: i64 = ctx.get(3)?;
         let prec: i64 = ctx.get(4)?;
-        if h > 23 || m > 59 || s > 59 {
-            return Err(tsql_udf_err(289, 16, 1, "Cannot construct data type time, some of the arguments have values which are not valid."));
+        if h > 23 || m > 59 || s > 59 || !valid_fraction(frac, prec) {
+            return Err(tsql_udf_err(289, 16, 2, "Cannot construct data type time, some of the arguments have values which are not valid."));
         }
         if prec <= 0 {
             Ok(Value::Text(format!("{h:02}:{m:02}:{s:02}")))
@@ -279,27 +325,30 @@ pub(super) fn register_datetime_udfs(
         }
         let y: i32 = ctx.get(0)?;
         let mo: u32 = ctx.get::<i64>(1)?.try_into().map_err(|_| {
-            tsql_udf_err(289, 16, 1, "Cannot construct data type datetime2, some of the arguments have values which are not valid.")
+            tsql_udf_err(289, 16, 5, "Cannot construct data type datetime2, some of the arguments have values which are not valid.")
         })?;
         let d: u32 = ctx.get::<i64>(2)?.try_into().map_err(|_| {
-            tsql_udf_err(289, 16, 1, "Cannot construct data type datetime2, some of the arguments have values which are not valid.")
+            tsql_udf_err(289, 16, 5, "Cannot construct data type datetime2, some of the arguments have values which are not valid.")
         })?;
         let h: u32 = ctx.get::<i64>(3)?.try_into().map_err(|_| {
-            tsql_udf_err(289, 16, 1, "Cannot construct data type datetime2, some of the arguments have values which are not valid.")
+            tsql_udf_err(289, 16, 5, "Cannot construct data type datetime2, some of the arguments have values which are not valid.")
         })?;
         let mi: u32 = ctx.get::<i64>(4)?.try_into().map_err(|_| {
-            tsql_udf_err(289, 16, 1, "Cannot construct data type datetime2, some of the arguments have values which are not valid.")
+            tsql_udf_err(289, 16, 5, "Cannot construct data type datetime2, some of the arguments have values which are not valid.")
         })?;
         let s: u32 = ctx.get::<i64>(5)?.try_into().map_err(|_| {
-            tsql_udf_err(289, 16, 1, "Cannot construct data type datetime2, some of the arguments have values which are not valid.")
+            tsql_udf_err(289, 16, 5, "Cannot construct data type datetime2, some of the arguments have values which are not valid.")
         })?;
         let frac: i64 = ctx.get(6)?;
         let prec: i64 = ctx.get(7)?;
+        if !valid_fraction(frac, prec) || !(1..=9999).contains(&y) {
+            return Err(tsql_udf_err(289, 16, 5, "Cannot construct data type datetime2, some of the arguments have values which are not valid."));
+        }
         let nd = NaiveDate::from_ymd_opt(y, mo, d).ok_or_else(|| {
-            tsql_udf_err(289, 16, 1, "Cannot construct data type datetime2, some of the arguments have values which are not valid.")
+            tsql_udf_err(289, 16, 5, "Cannot construct data type datetime2, some of the arguments have values which are not valid.")
         })?;
         let nt = chrono::NaiveTime::from_hms_opt(h, mi, s).ok_or_else(|| {
-            tsql_udf_err(289, 16, 1, "Cannot construct data type datetime2, some of the arguments have values which are not valid.")
+            tsql_udf_err(289, 16, 5, "Cannot construct data type datetime2, some of the arguments have values which are not valid.")
         })?;
         let dt = NaiveDateTime::new(nd, nt);
         if prec <= 0 {
@@ -318,29 +367,29 @@ pub(super) fn register_datetime_udfs(
         }
         let y: i32 = ctx.get(0)?;
         let mo: u32 = ctx.get::<i64>(1)?.try_into().map_err(|_| {
-            tsql_udf_err(289, 16, 1, "Cannot construct data type datetime, some of the arguments have values which are not valid.")
+            tsql_udf_err(289, 16, 3, "Cannot construct data type datetime, some of the arguments have values which are not valid.")
         })?;
         let d: u32 = ctx.get::<i64>(2)?.try_into().map_err(|_| {
-            tsql_udf_err(289, 16, 1, "Cannot construct data type datetime, some of the arguments have values which are not valid.")
+            tsql_udf_err(289, 16, 3, "Cannot construct data type datetime, some of the arguments have values which are not valid.")
         })?;
         let h: u32 = ctx.get::<i64>(3)?.try_into().map_err(|_| {
-            tsql_udf_err(289, 16, 1, "Cannot construct data type datetime, some of the arguments have values which are not valid.")
+            tsql_udf_err(289, 16, 3, "Cannot construct data type datetime, some of the arguments have values which are not valid.")
         })?;
         let mi: u32 = ctx.get::<i64>(4)?.try_into().map_err(|_| {
-            tsql_udf_err(289, 16, 1, "Cannot construct data type datetime, some of the arguments have values which are not valid.")
+            tsql_udf_err(289, 16, 3, "Cannot construct data type datetime, some of the arguments have values which are not valid.")
         })?;
         let s: u32 = ctx.get::<i64>(5)?.try_into().map_err(|_| {
-            tsql_udf_err(289, 16, 1, "Cannot construct data type datetime, some of the arguments have values which are not valid.")
+            tsql_udf_err(289, 16, 3, "Cannot construct data type datetime, some of the arguments have values which are not valid.")
         })?;
         let ms: i64 = ctx.get(6)?;
         if !(1753..=9999).contains(&y) || !(0..=999).contains(&ms) {
-            return Err(tsql_udf_err(289, 16, 1, "Cannot construct data type datetime, some of the arguments have values which are not valid."));
+            return Err(tsql_udf_err(289, 16, 3, "Cannot construct data type datetime, some of the arguments have values which are not valid."));
         }
         let nd = NaiveDate::from_ymd_opt(y, mo, d).ok_or_else(|| {
-            tsql_udf_err(289, 16, 1, "Cannot construct data type datetime, some of the arguments have values which are not valid.")
+            tsql_udf_err(289, 16, 3, "Cannot construct data type datetime, some of the arguments have values which are not valid.")
         })?;
         let nt = chrono::NaiveTime::from_hms_milli_opt(h, mi, s, ms as u32).ok_or_else(|| {
-            tsql_udf_err(289, 16, 1, "Cannot construct data type datetime, some of the arguments have values which are not valid.")
+            tsql_udf_err(289, 16, 3, "Cannot construct data type datetime, some of the arguments have values which are not valid.")
         })?;
         let dt = NaiveDateTime::new(nd, nt);
         Ok(Value::Text(dt.format("%Y-%m-%d %H:%M:%S%.3f").to_string()))
@@ -353,25 +402,25 @@ pub(super) fn register_datetime_udfs(
         }
         let y: i32 = ctx.get(0)?;
         let mo: u32 = ctx.get::<i64>(1)?.try_into().map_err(|_| {
-            tsql_udf_err(289, 16, 1, "Cannot construct data type smalldatetime, some of the arguments have values which are not valid.")
+            tsql_udf_err(289, 16, 4, "Cannot construct data type smalldatetime, some of the arguments have values which are not valid.")
         })?;
         let d: u32 = ctx.get::<i64>(2)?.try_into().map_err(|_| {
-            tsql_udf_err(289, 16, 1, "Cannot construct data type smalldatetime, some of the arguments have values which are not valid.")
+            tsql_udf_err(289, 16, 4, "Cannot construct data type smalldatetime, some of the arguments have values which are not valid.")
         })?;
         let h: u32 = ctx.get::<i64>(3)?.try_into().map_err(|_| {
-            tsql_udf_err(289, 16, 1, "Cannot construct data type smalldatetime, some of the arguments have values which are not valid.")
+            tsql_udf_err(289, 16, 4, "Cannot construct data type smalldatetime, some of the arguments have values which are not valid.")
         })?;
         let mi: u32 = ctx.get::<i64>(4)?.try_into().map_err(|_| {
-            tsql_udf_err(289, 16, 1, "Cannot construct data type smalldatetime, some of the arguments have values which are not valid.")
+            tsql_udf_err(289, 16, 4, "Cannot construct data type smalldatetime, some of the arguments have values which are not valid.")
         })?;
         if !(1900..=2079).contains(&y) || (y == 2079 && (mo > 6 || (mo == 6 && d > 6))) {
-            return Err(tsql_udf_err(289, 16, 1, "Cannot construct data type smalldatetime, some of the arguments have values which are not valid."));
+            return Err(tsql_udf_err(289, 16, 4, "Cannot construct data type smalldatetime, some of the arguments have values which are not valid."));
         }
         let nd = NaiveDate::from_ymd_opt(y, mo, d).ok_or_else(|| {
-            tsql_udf_err(289, 16, 1, "Cannot construct data type smalldatetime, some of the arguments have values which are not valid.")
+            tsql_udf_err(289, 16, 4, "Cannot construct data type smalldatetime, some of the arguments have values which are not valid.")
         })?;
         let nt = chrono::NaiveTime::from_hms_opt(h, mi, 0).ok_or_else(|| {
-            tsql_udf_err(289, 16, 1, "Cannot construct data type smalldatetime, some of the arguments have values which are not valid.")
+            tsql_udf_err(289, 16, 4, "Cannot construct data type smalldatetime, some of the arguments have values which are not valid.")
         })?;
         let dt = NaiveDateTime::new(nd, nt);
         Ok(Value::Text(dt.format("%Y-%m-%d %H:%M:%S").to_string()))
@@ -384,19 +433,19 @@ pub(super) fn register_datetime_udfs(
         }
         let y: i32 = ctx.get(0)?;
         let mo: u32 = ctx.get::<i64>(1)?.try_into().map_err(|_| {
-            tsql_udf_err(289, 16, 1, "Cannot construct data type datetimeoffset, some of the arguments have values which are not valid.")
+            tsql_udf_err(289, 16, 6, "Cannot construct data type datetimeoffset, some of the arguments have values which are not valid.")
         })?;
         let d: u32 = ctx.get::<i64>(2)?.try_into().map_err(|_| {
-            tsql_udf_err(289, 16, 1, "Cannot construct data type datetimeoffset, some of the arguments have values which are not valid.")
+            tsql_udf_err(289, 16, 6, "Cannot construct data type datetimeoffset, some of the arguments have values which are not valid.")
         })?;
         let h: u32 = ctx.get::<i64>(3)?.try_into().map_err(|_| {
-            tsql_udf_err(289, 16, 1, "Cannot construct data type datetimeoffset, some of the arguments have values which are not valid.")
+            tsql_udf_err(289, 16, 6, "Cannot construct data type datetimeoffset, some of the arguments have values which are not valid.")
         })?;
         let mi: u32 = ctx.get::<i64>(4)?.try_into().map_err(|_| {
-            tsql_udf_err(289, 16, 1, "Cannot construct data type datetimeoffset, some of the arguments have values which are not valid.")
+            tsql_udf_err(289, 16, 6, "Cannot construct data type datetimeoffset, some of the arguments have values which are not valid.")
         })?;
         let s: u32 = ctx.get::<i64>(5)?.try_into().map_err(|_| {
-            tsql_udf_err(289, 16, 1, "Cannot construct data type datetimeoffset, some of the arguments have values which are not valid.")
+            tsql_udf_err(289, 16, 6, "Cannot construct data type datetimeoffset, some of the arguments have values which are not valid.")
         })?;
         let frac: i64 = ctx.get(6)?;
         let h_off: i32 = ctx.get(7)?;
@@ -409,21 +458,21 @@ pub(super) fn register_datetime_udfs(
             || !(-59..=59).contains(&m_off)
             || (h_off != 0 && m_off != 0 && h_off.signum() != m_off.signum())
         {
-            return Err(tsql_udf_err(289, 16, 1, "Cannot construct data type datetimeoffset, some of the arguments have values which are not valid."));
+            return Err(tsql_udf_err(289, 16, 6, "Cannot construct data type datetimeoffset, some of the arguments have values which are not valid."));
         }
         let total_off = h_off * 60 + m_off;
         if !(-840..=840).contains(&total_off) {
-            return Err(tsql_udf_err(289, 16, 1, "Cannot construct data type datetimeoffset, some of the arguments have values which are not valid."));
+            return Err(tsql_udf_err(289, 16, 6, "Cannot construct data type datetimeoffset, some of the arguments have values which are not valid."));
         }
         let max_frac = 10_i64.pow(prec as u32);
         if frac >= max_frac {
-            return Err(tsql_udf_err(289, 16, 1, "Cannot construct data type datetimeoffset, some of the arguments have values which are not valid."));
+            return Err(tsql_udf_err(289, 16, 6, "Cannot construct data type datetimeoffset, some of the arguments have values which are not valid."));
         }
         let nd = NaiveDate::from_ymd_opt(y, mo, d).ok_or_else(|| {
-            tsql_udf_err(289, 16, 1, "Cannot construct data type datetimeoffset, some of the arguments have values which are not valid.")
+            tsql_udf_err(289, 16, 6, "Cannot construct data type datetimeoffset, some of the arguments have values which are not valid.")
         })?;
         let nt = chrono::NaiveTime::from_hms_opt(h, mi, s).ok_or_else(|| {
-            tsql_udf_err(289, 16, 1, "Cannot construct data type datetimeoffset, some of the arguments have values which are not valid.")
+            tsql_udf_err(289, 16, 6, "Cannot construct data type datetimeoffset, some of the arguments have values which are not valid.")
         })?;
         let dt = NaiveDateTime::new(nd, nt);
         let sign = if total_off < 0 { '-' } else { '+' };
@@ -1147,6 +1196,14 @@ pub(super) fn parse_datetime_val_fmt(v: ValueRef<'_>, dateformat: &str) -> Optio
         }
         _ => None,
     }
+}
+
+fn datetime2_text(dt: NaiveDateTime) -> String {
+    format!("{}.{:07}", dt.format("%Y-%m-%d %H:%M:%S"), dt.nanosecond() % 1_000_000_000 / 100)
+}
+
+fn valid_fraction(fraction: i64, scale: i64) -> bool {
+    u32::try_from(scale).ok().and_then(|n| 10_i64.checked_pow(n)).is_some_and(|limit| (0..limit).contains(&fraction))
 }
 
 pub(super) fn apply_dateadd(part: &str, n: i64, dt: NaiveDateTime) -> Option<NaiveDateTime> {

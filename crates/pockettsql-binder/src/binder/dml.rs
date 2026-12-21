@@ -1541,8 +1541,12 @@ pub fn checked_assignment(
     }
     let expr_sql = input.sql;
     let source = &input.sql_type;
+    if *source == SqlType::SqlVariant {
+        return Err(SqlError::implicit_variant(col_type.sql_server_name()));
+    }
     if col_type.is_numeric() || (col_type.is_datetime() && source != col_type)
         || (*col_type == SqlType::UniqueIdentifier && source != col_type)
+        || (col_type.is_string() && source.renders_as_text())
     {
         let spec = col_type.serialize_spec();
         let hint = crate::expr::conversion_source(source, col_type);

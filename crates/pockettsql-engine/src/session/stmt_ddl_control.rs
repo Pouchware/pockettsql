@@ -937,7 +937,7 @@ impl Session {
                 Ok(FlowSignal::Return(val))
             }
             Stmt::Print(expr) => {
-                let val = self.eval_expr_typed(expr, None)?;
+                let val = self.eval_expr_typed(expr, Some(&SqlType::NVarChar(None)))?;
                 outputs.push(ExecOutput::Message(val.to_display_string()));
                 Ok(FlowSignal::None)
             }
@@ -1489,7 +1489,25 @@ impl Session {
                 value: Box::new(v),
             });
         }
-        let target_ty = expected.unwrap_or(&bound.columns[0].sql_type);
+        let source = &bound.columns[0].sql_type;
+        if let Some(target) = expected
+            && *source == SqlType::SqlVariant
+            && *target != SqlType::SqlVariant
+        {
+            return Err(SqlError::implicit_variant(target.sql_server_name()));
+        }
+        if let Some(target) = expected
+            && target.is_string()
+            && source.renders_as_text()
+        {
+            let value = sqlite_value_to_sql_value(raw, source)?;
+            if value.is_null() {
+                return Ok(value);
+            }
+            return pockettsql_types::text::convert(&value, source, pockettsql_types::text::NO_STYLE, target)
+                .map(SqlValue::String);
+        }
+        let target_ty = expected.unwrap_or(source);
         if self.numeric_roundabort
             && let Some(SqlType::Decimal { precision, scale } | SqlType::Numeric { precision, scale }) = expected
         {

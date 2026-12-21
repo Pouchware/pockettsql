@@ -3929,3 +3929,33 @@ The wait does not remove the single-writer limit. A session that keeps an
 explicit write transaction open still blocks writers of unrelated tables, and
 on disk a transaction whose read snapshot is stale reports 1222 without waiting.
 The tests in `concurrent_databases.rs` run six sessions in memory and on disk.
+
+## Conversion of typed values to text
+
+Character conversion used the canonical storage string of a value, so the
+source type and the style were lost. `CAST(@datetime AS varchar)` returned
+`2024-02-09 03:05:00.000` where SQL Server returns `Feb  9 2024  3:05AM`.
+
+- `pockettsql-types/src/text.rs` is now the only place that renders dates,
+  numbers, money, floats and GUIDs as text. It implements the date styles
+  including the Hijri calendar, the float and money styles, and the separate
+  outcome of every source type when the target is too narrow.
+- CAST, CONVERT, assignments, PRINT, FOR JSON and the implicit conversion of
+  character function arguments all pass the source type to it.
+- `+` follows type precedence. Text next to a number or a legacy date is
+  converted to that type, and the length of a character result is the sum of
+  its operands instead of `nvarchar(max)`. Pairs without a meaning raise 402,
+  206, 257 or 8117.
+- DATEADD, the `FROMPARTS` functions, SWITCHOFFSET, TODATETIMEOFFSET and
+  AT TIME ZONE keep the type and scale of their input. DATEADD previously
+  dropped the offset of a datetimeoffset and turned a time into a datetime2.
+- An implicit conversion from sql_variant raises 257 or 8116 instead of
+  exposing the storage envelope.
+
+The rules were read from SQL Server 2022 and 2025 with a typed SqlClient probe
+that compares column types, values, errors and completion counts. The scenarios
+in `corpus/text_conversion.rs` are part of the live differential run.
+
+Known differences: money arithmetic is typed as decimal, FORMAT covers only
+part of the .NET patterns, ISNUMERIC rejects currency symbols, and FOR XML still
+uses storage text. `GETDATE()` is evaluated for each row, not once per statement.

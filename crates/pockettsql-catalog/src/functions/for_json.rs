@@ -60,10 +60,9 @@ impl Cell {
             SqlValue::Float(f) if !f.is_finite() => {
                 return Err(SqlError::arithmetic_overflow("float"));
             }
-            SqlValue::Real(f) => Self(serde_json::json!(f).to_string()),
-            SqlValue::Float(f) => Self(serde_json::json!(f).to_string()),
-            SqlValue::Decimal(d) if matches!(ty, SqlType::Money | SqlType::SmallMoney) => {
-                Self(quoted(&d.to_string()))
+            SqlValue::Real(_) | SqlValue::Float(_) => Self(pockettsql_types::text::serialized(value, ty)?),
+            _ if ty.is_datetime() => {
+                Self(quoted(&pockettsql_types::text::serialized(value, ty)?))
             }
             SqlValue::TinyInt(_)
             | SqlValue::SmallInt(_)
@@ -89,11 +88,8 @@ impl Cell {
                     .map_err(|e| e.to_string())?
                     .to_string(),
             ),
-            value if kind == "money" => match value {
-                Value::String(s) => Self(quoted(&s)),
-                Value::Number(n) => Self(quoted(&n.to_string())),
-                _ => return Err("Invalid MONEY in FOR JSON".into()),
-            },
+            // The binder has already produced the T-SQL form of the number.
+            Value::String(s) if kind == "number" => Self(s),
             Value::Number(n) if kind == "bit" => match n.as_i64() {
                 Some(0) => Self("false".into()),
                 Some(1) => Self("true".into()),

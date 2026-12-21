@@ -30,7 +30,7 @@ fn wave3_babelfish_tsql_compat() {
         )
         .unwrap(),
     );
-    assert_eq!(rs.rows[0][0], SqlValue::String("23.12".into()));
+    assert_eq!(rs.rows[0][0], SqlValue::String("23.1200".into()));
     assert_eq!(rs.rows[0][1], SqlValue::Int(1));
     assert_eq!(rs.rows[0][2], SqlValue::Int(0));
     assert_eq!(rs.rows[0][3], SqlValue::String("dbo".into()));
@@ -553,8 +553,8 @@ fn wave8_babelfish_tsql_compat() {
         )
         .unwrap(),
     );
-    assert_eq!(rs_dt.rows[0][0], SqlValue::String("2000-02-28 23:59:59.990".into()));
-    assert_eq!(rs_dt.rows[1][0], SqlValue::String("2000-02-29 00:00:00.000".into()));
+    assert_eq!(rs_dt.rows[0][0], SqlValue::String("Feb 28 2000 11:59PM".into()));
+    assert_eq!(rs_dt.rows[1][0], SqlValue::String("Feb 29 2000 12:00AM".into()));
     assert_eq!(rs_dt.rows[0][1], SqlValue::String("2030-05-06 13:59:29.12 -08:00".into()));
     assert_eq!(rs_dt.rows[0][2], SqlValue::String("2030-05-06 13:59:29.13".into()));
     assert!(sess.execute_batch("INSERT INTO dbo.w8_dt (b) VALUES ('10000-01-01 00:00:00 +00:00');").is_err());

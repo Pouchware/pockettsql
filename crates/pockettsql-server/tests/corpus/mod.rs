@@ -22,6 +22,7 @@ pub mod sql2025_features;
 pub mod sqllogic_deep;
 pub mod strings;
 pub mod temporal_xml_spatial;
+pub mod text_conversion;
 pub mod tooling_introspection;
 pub mod xml_types;
 
@@ -67,6 +68,7 @@ pub fn corpus_scenarios(profile: pockettsql_types::SqlServerVersion) -> Vec<Scen
     out.extend(logic_nulls::scenarios());
     out.extend(numeric::scenarios());
     out.extend(strings::scenarios());
+    out.extend(text_conversion::scenarios());
     out.extend(datetime::scenarios());
     out.extend(joins_sets::scenarios());
     out.extend(analytics::scenarios());

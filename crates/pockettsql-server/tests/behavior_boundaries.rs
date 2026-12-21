@@ -2151,7 +2151,7 @@ fn render_transport_preserves_text_binary_and_decimal_tokens_at_every_depth() {
     let mut s = engine.open_session("master", "sa").unwrap();
     let body = "SELECT CAST(12345678901234567890.123456789 AS DECIMAL(38,9)) AS [a.v],
         0x0001FF AS b, CAST(12.3456 AS MONEY) AS m, N'__POCKETTSQL_BLOB_HEX_V1__:4142' AS t FOR JSON PATH";
-    let json = r#"[{"a":{"v":12345678901234567890.123456789},"b":"AAH/","m":"12.3456","t":"__POCKETTSQL_BLOB_HEX_V1__:4142"}]"#;
+    let json = r#"[{"a":{"v":12345678901234567890.123456789},"b":"AAH/","m":12.3456,"t":"__POCKETTSQL_BLOB_HEX_V1__:4142"}]"#;
     for (sql, expected) in [
         (body.to_owned(), json.to_owned()),
         (format!("SELECT ({body}) AS j"), json.to_owned()),

@@ -46,6 +46,39 @@ public sealed partial class TypedOracleTests
                 Assert.True(rows == $"[[{code},1,1,-1,3]]", $"{operation} returned {rows}");
                 Assert.Equal("[[0]]", (await ReadApplyRows(conn, "SELECT COUNT(*) AS n FROM #Doom")).Rows);
             }
+            foreach (var rpc in new[] { false, true })
+            foreach (var abort in new[] { false, true })
+            foreach (var caught in new[] { false, true })
+            {
+                await Execute(conn, abort ? "SET XACT_ABORT ON" : "SET XACT_ABORT OFF");
+                await Execute(conn, "BEGIN TRAN; INSERT #Doom VALUES(1)");
+                var fail = "THROW 50000, 'failure', 7;";
+                var body = caught ? $"BEGIN TRY {fail} END TRY BEGIN CATCH SELECT XACT_STATE(); END CATCH" : fail;
+                await using var cmd = new SqlCommand("INSERT #Doom VALUES(" + (rpc ? "@n" : "2") + "); " + body, conn);
+                if (rpc) cmd.Parameters.Add("@n", System.Data.SqlDbType.Int).Value = 2;
+                if (caught)
+                {
+                    await using var reader = await cmd.ExecuteReaderAsync();
+                    Assert.True(await reader.ReadAsync());
+                    Assert.Equal(abort ? -1 : 1, Convert.ToInt32(reader.GetValue(0)));
+                    if (abort)
+                    {
+                        var cleanup = await Assert.ThrowsAsync<SqlException>(() => reader.NextResultAsync());
+                        Assert.Equal(3998, cleanup.Number);
+                    }
+                    else Assert.False(await reader.NextResultAsync());
+                }
+                else
+                {
+                    var error = await Assert.ThrowsAsync<SqlException>(() => cmd.ExecuteNonQueryAsync());
+                    Assert.Equal(50000, error.Number);
+                    Assert.Equal(7, error.State);
+                }
+                Assert.Equal(abort ? "[[0]]" : "[[1]]", (await ReadApplyRows(conn, "SELECT @@TRANCOUNT AS depth")).Rows);
+                if (!abort) await Execute(conn, "COMMIT");
+                Assert.Equal(abort ? "[[0]]" : "[[2]]", (await ReadApplyRows(conn, "SELECT COUNT(*) AS n FROM #Doom")).Rows);
+                await Execute(conn, "DELETE FROM #Doom");
+            }
         }
     }
 }

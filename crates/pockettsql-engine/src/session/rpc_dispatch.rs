@@ -57,7 +57,8 @@ impl Session {
         self.reset_clean = false;
         self.release_read_snapshot();
         let mut outputs = Vec::new();
-        let res = self.execute_rpc_into(call, &mut outputs);
+        let res = self.execute_rpc_into(call, &mut outputs)
+            .and_then(|()| self.finish_transaction_request(&outputs));
         if self.trancount == 0 && !self.tx_sqlite_active {
             self.db_write_epoch.fetch_add(1, Ordering::Release);
         }

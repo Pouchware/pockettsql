@@ -1537,3 +1537,10 @@ contracts and do not use this check.
 Track correlated execution cost and SQLite nesting limits. Verify late errors
 in streamed result sets, trigger effects, active transactions with XACT_ABORT,
 and the error number, severity and state against live SQL Server.
+
+Run `python3 scripts/benchmark-scalar.py` for the isolated SQL shape. On
+SQLite 3.53.1, 50,000 correlated primary key lookups took a median 6.40 ms
+unchecked and 9.01 ms checked (20 alternating measured runs after warmup).
+This is a local cost estimate without PocketTSQL binding or TDS. Before
+eliding the check for indexed lookups, prove uniqueness under the comparison's
+actual conversions and collation, including joins and schema invalidation.

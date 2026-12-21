@@ -1407,3 +1407,24 @@ identity and snapshot bookkeeping on abort, visibility under concurrent
 readers, mode changes inside batches, and atomicity between the optional
 archive, the Raft store and local data on I/O failure. Local SQL replay
 does not establish SQL Server equivalence.
+
+### Journal execution context and restore boundaries
+
+Persistent SELECT INTO participates in write classification. Dispatch and
+journal admission share the top-level execution mode rules. An implicit
+transaction start needs a recorded BEGIN because the session option can
+arrive in a separate request. Recorded requests restore their entry modes
+and clear skipped execution before the next request in a transaction.
+
+Restore resets connection state between committed entries. Both STOPAT and
+log restore check for embedded statement errors, unfinished transactions
+and pending bulk input before advancing the cursor. Restore sessions reject
+USE switches before opening another database. Raft applies the same entry
+completion checks. A failed restore remains unavailable pending a fresh
+restore. This check alone cannot undo an earlier autocommitted statement.
+
+Local tests cover two writers, separate mode changes, implicit BEGIN,
+duplicate keys followed by results and unfinished transactions. Pending
+work includes cross-database qualified writes, arbitrary session settings,
+nested control flow, partial entry failure on followers and crash-safe
+coordination of data with replay positions. Live verification is pending.

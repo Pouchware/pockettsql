@@ -59,6 +59,26 @@ fn backfill_identity(conn: &Connection, table: &TableMeta) -> Result<(), SqlErro
     pockettsql_catalog::schema::install_identity_state(conn, table)
 }
 
+// Copy before reinstalling triggers. A schema change must not fire user
+// UPDATE triggers or advance existing rowversion values.
+struct DefaultBackfill<'a> {
+    name: &'a str,
+    expression: String,
+    params: Vec<SqlValue>,
+}
+
+impl pockettsql_catalog::schema::TableCopy for DefaultBackfill<'_> {
+    fn copy_rows(&self, conn: &Connection, original: &str, staging: &str, _: &[String], projection: &str) -> Result<(), SqlError> {
+        let name = sqlite_ident(self.name);
+        let expression = &self.expression;
+        conn.execute(
+            &format!("INSERT INTO {staging} ({projection}, {name}) SELECT {projection}, {expression} FROM {original}"),
+            rusqlite::params_from_iter(self.params.iter().map(crate::lower::sql_value_to_sqlite_param)),
+        ).map_err(storage_error)?;
+        Ok(())
+    }
+}
+
 fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt, database: &str, compatibility: i32) -> Result<(), SqlError> {
     let schema = stmt.name.schema_name().unwrap_or("dbo");
     let table = stmt.name.table_name();
@@ -96,8 +116,13 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt, database: &str, c
                         return Err(SqlError::internal("Cannot backfill IDENTITY with DEFAULT, computed expression or system versioning."));
                     }
                 }
+                // SQLite reads a physical ADD DEFAULT for every old row.
+                // Keep the expression in the catalog for future writes instead.
+                let mut physical = col.clone();
+                physical.default = None;
+                physical.default_metadata = None;
                 let BoundColumn { sql: mut col_sql, ty: resolved_ty, nullable: resolved_nullable, collation } = build_column_sql_with_scope_named(
-                    col,
+                    &physical,
                     false,
                     false,
                     conn,
@@ -107,13 +132,25 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt, database: &str, c
                 if col.identity.is_some() {
                     col_sql.push_str(" DEFAULT 0");
                 }
-                conn.execute_batch(&format!(
-                    "ALTER TABLE {} ADD COLUMN {col_sql}",
-                    sqlite_ident(&meta.physical_name)
-                ))
-                .map_err(|e| SqlError::internal(e.to_string()))?;
                 let (prec, scale) = &resolved_ty.precision_and_scale();
                 let default_str = catalog_default(col.default.as_ref(), conn)?;
+                if let Some(def) = &default_str
+                    && (resolved_nullable == Some(false) || col.default_metadata.as_ref().is_some_and(|d| d.with_values))
+                {
+                    let mut ctx = BindContext::new(conn, &EmptySessionVars);
+                    let expression = crate::binder::bind_default_assignment(def, &col.name, &resolved_ty, &meta, &mut ctx)?;
+                    let copy = DefaultBackfill { name: &col.name, expression, params: ctx.params };
+                    let mut clauses = pockettsql_catalog::schema::table_clauses(conn, &meta.physical_name)?;
+                    let index = clauses.iter().take_while(|c| c.trim_start().starts_with('"')).count();
+                    clauses.insert(index, col_sql);
+                    pockettsql_catalog::schema::rebuild_table(conn, &meta.physical_name, &clauses, Some(&copy))
+                        .map_err(|e| e.with_origin(pockettsql_types::error::ErrorOrigin::ColumnRewrite))?;
+                } else {
+                    conn.execute_batch(&format!(
+                        "ALTER TABLE {} ADD COLUMN {col_sql}",
+                        sqlite_ident(&meta.physical_name)
+                    )).map_err(storage_error)?;
+                }
                 let (enc_type, enc_type_desc, enc_alg, enc_cek_id) = match &col.encrypted_with {
                     Some((cek, etype, alg)) => {
                         let cek_id =

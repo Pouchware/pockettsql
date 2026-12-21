@@ -3450,3 +3450,14 @@ Carry the ANSI/Unicode source family through integer casts. SQL Server 2022 and
 WriteDiagnosticsBigintLiteral also confirms 8114/16/5 on malformed BIGINT
 writes with the previous row intact. Empty result sets before CATCH are
 skipped by this message probe, so it does not establish result-stream parity.
+
+### Adding columns with defaults
+
+Keep the default in the catalog. Nullable additions without WITH VALUES
+leave existing rows untouched. Required additions and WITH VALUES use the
+same typed assignment as later inserts, during the atomic table copy,
+before reinstalling triggers. This copy costs O(rows) and inherits the
+rebuild restrictions on dependent objects. DefaultBackfill compares old
+and new cells, failed DDL and follow-up writes against SQL Server 2022 and
+2025 (12 cases per version in memory and on disk). Pending coverage includes
+sequence defaults, incoming foreign keys and defaults on existing columns.

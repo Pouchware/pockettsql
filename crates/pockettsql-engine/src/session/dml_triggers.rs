@@ -580,18 +580,7 @@ impl Session {
             sql_type: SqlType::Int,
             value: SqlValue::Int(rc),
         });
-        if self.trancount != entry_trancount {
-            return Err(SqlError::new(
-                266,
-                16,
-                2,
-                format!(
-                    "Transaction count after EXECUTE indicates a mismatching number of BEGIN and COMMIT statements. Previous count = {entry_trancount}, current count = {}.",
-                    self.trancount
-                ),
-            ));
-        }
-        Ok(())
+        self.check_execution_depth(entry_trancount)
     }
 
     pub(super) fn has_active_triggers(&self, obj: &ObjectName, ev: TriggerEvent) -> Result<Option<TableMeta>, SqlError> {

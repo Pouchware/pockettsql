@@ -104,39 +104,68 @@ fn parse(body: &[u8]) -> Result<Request, SqlError> {
     Ok(request)
 }
 
-fn start(s: &mut Session, tx: Begin, response: &mut Vec<u8>) -> Result<(), SqlError> {
-    s.begin_named_tx(tx.name.as_deref(), tx.isolation)?;
-    if s.trancount() == 1 {
-        encode_envchange_bytes(response, 8, &s.transaction_descriptor(), &[]);
-    }
-    Ok(())
+use pockettsql_engine::session::transaction_events::{Change, Trace};
+
+pub(crate) struct Notifications {
+    active: bool,
+    events: std::iter::Peekable<std::vec::IntoIter<(usize, Change, [u8; 8])>>,
 }
 
-pub(crate) fn execute(
-    s: &mut Session,
-    body: &[u8],
-    response: &mut Vec<u8>,
-) -> Result<(), SqlError> {
+impl Default for Notifications {
+    fn default() -> Self {
+        Trace::default().into()
+    }
+}
+
+impl From<Trace> for Notifications {
+    fn from(trace: Trace) -> Self {
+        Self {
+            active: trace.initially_active,
+            events: trace.events.into_iter().peekable(),
+        }
+    }
+}
+
+impl Notifications {
+    pub fn emit(&mut self, buf: &mut Vec<u8>, position: usize) {
+        while let Some((_, change, id)) = self.events.next_if(|e| e.0 <= position) {
+            self.active = matches!(change, Change::Begin);
+            match change {
+                Change::Begin => encode_envchange_bytes(buf, 8, &id, &[]),
+                Change::Commit => encode_envchange_bytes(buf, 9, &[], &id),
+                Change::Rollback => encode_envchange_bytes(buf, 10, &[], &id),
+            }
+        }
+    }
+
+    pub fn pending(&mut self) -> bool {
+        self.events.peek().is_some()
+    }
+
+    pub fn status(&self, flags: u16) -> u16 {
+        flags | if self.active { 0x0004 } else { 0 }
+    }
+}
+
+pub(crate) fn execute(s: &mut Session, body: &[u8]) -> Result<(), SqlError> {
     match parse(body)? {
         Request::DtcAddress => Ok(()),
         Request::Save(mark) => s.save_tx(&mark),
-        Request::Begin(tx) => start(s, tx, response),
+        Request::Begin(tx) => s.begin_named_tx(tx.name.as_deref(), tx.isolation),
         Request::End {
             rollback,
             name,
             next,
         } => {
-            let old = s.transaction_descriptor();
             if rollback {
                 s.rollback_tx(name.as_deref())?;
             } else {
                 s.commit_tx()?;
             }
-            if s.trancount() == 0 {
-                encode_envchange_bytes(response, if rollback { 10 } else { 9 }, &[], &old);
-                if let Some(tx) = next {
-                    start(s, tx, response)?;
-                }
+            if s.trancount() == 0
+                && let Some(tx) = next
+            {
+                s.begin_named_tx(tx.name.as_deref(), tx.isolation)?;
             }
             Ok(())
         }

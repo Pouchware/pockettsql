@@ -402,6 +402,23 @@ impl Session {
         self.begin_named_tx(None, None)
     }
 
+    // EXEC reports a depth mismatch after execution. Never undo a completed
+    // COMMIT or ROLLBACK in an attempt to restore the caller's depth.
+    pub(super) fn check_execution_depth(&self, entry_trancount: i32) -> Result<(), SqlError> {
+        if !self.implicit_transactions && self.trancount != entry_trancount {
+            return Err(SqlError::new(
+                266,
+                16,
+                2,
+                format!(
+                    "Transaction count after EXECUTE indicates a mismatching number of BEGIN and COMMIT statements. Previous count = {entry_trancount}, current count = {}.",
+                    self.trancount
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn transaction_descriptor(&self) -> [u8; 8] {
         if self.trancount == 0 {
             return [0; 8];
@@ -454,6 +471,7 @@ impl Session {
             }
             self.tx_snapshot_ver = snapshot;
             self.outer_tx_name = name.map(str::to_owned);
+            self.record_transaction(transaction_events::Change::Begin);
         }
         // Nested BEGIN changes depth only. Synthetic SQLite savepoints
         // collide with user names and RELEASE destroys later SAVE TRAN marks.
@@ -506,6 +524,7 @@ impl Session {
                 self.tx_sqlite_active = false;
                 let _ = self.conn.execute_batch("PRAGMA foreign_keys = ON;");
             }
+            self.record_transaction(transaction_events::Change::Commit);
             self.trancount = 0;
             if self.tx_has_writes || !self.tx_touched_rows.is_empty() {
                 let db_now = self.current_db();
@@ -796,6 +815,7 @@ impl Session {
             let reconciled = self.purge_retired_temp_storage().and_then(|()| self.reconcile_temp_tables());
             retained = retained.and(reconciled);
         }
+        self.record_transaction(transaction_events::Change::Rollback);
         self.trancount = 0;
         self.outer_tx_name = None;
         self.xact_uncommittable = false;

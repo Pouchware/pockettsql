@@ -1,3 +1,4 @@
+use crate::transaction::Notifications;
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -212,8 +213,8 @@ where
     };
 
     match outcome {
-        RunOutcome::Done(s, TdsWorkOutcome::Outputs { outputs, is_rpc }) => {
-            write_outputs_streamed(stream, spid, max_packet_size, &outputs, is_rpc, client_ce)
+        RunOutcome::Done(mut s, TdsWorkOutcome::Outputs { outputs, is_rpc }) => {
+            write_outputs_streamed(stream, spid, max_packet_size, &outputs, is_rpc, client_ce, s.take_transaction_trace().into())
                 .await?;
             Ok(Some(s))
         }
@@ -229,10 +230,12 @@ where
             .await?;
             Ok(Some(s))
         }
-        RunOutcome::Interrupted(s) => {
+        RunOutcome::Interrupted(mut s) => {
             cancel_flag.store(false, std::sync::atomic::Ordering::Release);
             let mut attn = Vec::new();
-            encode_done(&mut attn, 0xFD, 0x0020, 0x0000, 0);
+            let mut tx = Notifications::from(s.take_transaction_trace());
+            tx.emit(&mut attn, usize::MAX);
+            encode_done(&mut attn, 0xFD, tx.status(0x0020), 0x0000, 0);
             write_tds_message_buf(
                 stream,
                 PacketType::TabularResult,
@@ -780,7 +783,7 @@ pub async fn handle_connection_with_limits(
             || session.can_reset_connection_inline((pkt_status & 0x10) != 0);
         let can_base_inline = allow_inline_runtime
             && limits.query_timeout.is_none()
-            && session.trancount() == 0
+            && session.can_execute_without_transaction()
             && !session.has_replication_hook()
             && can_reset;
 
@@ -1171,6 +1174,7 @@ pub async fn handle_connection_with_limits(
                                         &outputs,
                                         false,
                                         client_ce,
+                                        Notifications::default(),
                                         &mut resp_buf,
                                         &mut pkt_scratch,
                                     )
@@ -1324,6 +1328,7 @@ pub async fn handle_connection_with_limits(
                                             &outputs,
                                             true,
                                             client_ce,
+                                            Notifications::default(),
                                             &mut resp_buf,
                                             &mut pkt_scratch,
                                         )
@@ -1445,6 +1450,7 @@ fn execute_tds_request_outcome(
                     s, pkt_type, pkt_status, payload, client_ce, max_body,
                 ));
             }
+            s.observe_transactions();
             let body = skip_all_headers(&payload);
             let sql = decode_utf16le(body);
             debug!(spid = s.session_id, sql = %sql, "TDS SQL_BATCH");
@@ -1460,6 +1466,7 @@ fn execute_tds_request_outcome(
                     s, pkt_type, pkt_status, payload, client_ce, max_body,
                 ));
             }
+            s.observe_transactions();
             let body = skip_all_headers(&payload);
             match parse_rpc(body) {
                 Ok(call) => {
@@ -1470,18 +1477,12 @@ fn execute_tds_request_outcome(
                             is_rpc: true,
                         },
                         Err(err) => {
-                            let mut resp = Vec::new();
-                            encode_error(&mut resp, &err);
-                            encode_done(&mut resp, 0xFE, 0x0002, 0x00E0, 0);
-                            TdsWorkOutcome::Raw(resp)
+                            TdsWorkOutcome::Outputs { outputs: vec![ExecOutput::Error(err)], is_rpc: true }
                         }
                     }
                 }
                 Err(err) => {
-                    let mut resp = Vec::new();
-                    encode_error(&mut resp, &err);
-                    encode_done(&mut resp, 0xFE, 0x0002, 0x00E0, 0);
-                    TdsWorkOutcome::Raw(resp)
+                    TdsWorkOutcome::Outputs { outputs: vec![ExecOutput::Error(err)], is_rpc: true }
                 }
             }
         }
@@ -1583,6 +1584,7 @@ async fn write_outputs_streamed<W: tokio::io::AsyncWrite + Unpin>(
     outputs: &[ExecOutput],
     is_rpc: bool,
     client_ce: bool,
+    tx: Notifications,
 ) -> std::io::Result<()> {
     let mut staging = Vec::with_capacity(max_packet_size * 2);
     let mut pkt_buf = Vec::with_capacity(max_packet_size + PacketHeader::SIZE);
@@ -1593,6 +1595,7 @@ async fn write_outputs_streamed<W: tokio::io::AsyncWrite + Unpin>(
         outputs,
         is_rpc,
         client_ce,
+        tx,
         &mut staging,
         &mut pkt_buf,
     )
@@ -1607,6 +1610,7 @@ async fn write_outputs_streamed_with_bufs<W: tokio::io::AsyncWrite + Unpin>(
     outputs: &[ExecOutput],
     is_rpc: bool,
     client_ce: bool,
+    mut tx: Notifications,
     staging: &mut Vec<u8>,
     pkt_buf: &mut Vec<u8>,
 ) -> std::io::Result<()> {
@@ -1627,7 +1631,8 @@ async fn write_outputs_streamed_with_bufs<W: tokio::io::AsyncWrite + Unpin>(
         .any(|o| matches!(o, ExecOutput::ReturnValue { .. }));
 
     for (idx, out) in outputs.iter().enumerate() {
-        let has_more = outputs[idx + 1..]
+        tx.emit(sw.buffer_mut(), idx);
+        let has_more = tx.pending() || outputs[idx + 1..]
             .iter()
             .any(|o| !matches!(o, ExecOutput::ReturnValue { .. }));
         match out {
@@ -1639,7 +1644,7 @@ async fn write_outputs_streamed_with_bufs<W: tokio::io::AsyncWrite + Unpin>(
                     if let Err(err) = encode_row_with_max_body(sw.buffer_mut(), &rs.columns, row, max_body) {
                         sw.buffer_mut().truncate(start);
                         encode_error(sw.buffer_mut(), &err);
-                        encode_done(sw.buffer_mut(), if is_rpc { 0xFE } else { 0xFD }, 0x0002, 0, 0);
+                        encode_done(sw.buffer_mut(), if is_rpc { 0xFE } else { 0xFD }, tx.status(0x0002), 0, 0);
                         return sw.finish().await;
                     }
                     if sw.buffer_mut().len() > max_packet_size {
@@ -1655,7 +1660,7 @@ async fn write_outputs_streamed_with_bufs<W: tokio::io::AsyncWrite + Unpin>(
                     encode_done(
                         sw.buffer_mut(),
                         stmt_done_token,
-                        status,
+                        tx.status(status),
                         0x00C1,
                         rs.rows.len() as u64,
                     );
@@ -1670,7 +1675,7 @@ async fn write_outputs_streamed_with_bufs<W: tokio::io::AsyncWrite + Unpin>(
                 } else {
                     0x0010
                 };
-                encode_done(sw.buffer_mut(), stmt_done_token, status, cmd, *count);
+                encode_done(sw.buffer_mut(), stmt_done_token, tx.status(status), cmd, *count);
                 last_done_was_final = !is_rpc && (status & 0x0001) == 0;
                 sw.flush_full_packets().await?;
             }
@@ -1696,7 +1701,7 @@ async fn write_outputs_streamed_with_bufs<W: tokio::io::AsyncWrite + Unpin>(
                 encode_error(sw.buffer_mut(), err);
                 had_error = true;
                 if !is_rpc && !has_more && !has_ret_vals {
-                    encode_done(sw.buffer_mut(), 0xFD, 0x0002, 0x0000, 0);
+                    encode_done(sw.buffer_mut(), 0xFD, tx.status(0x0002), 0x0000, 0);
                     last_done_was_final = true;
                 } else {
                     last_done_was_final = false;
@@ -1706,7 +1711,8 @@ async fn write_outputs_streamed_with_bufs<W: tokio::io::AsyncWrite + Unpin>(
         }
     }
 
-    let final_err_flag = if had_error { 0x0002 } else { 0x0000 };
+    tx.emit(sw.buffer_mut(), usize::MAX);
+    let final_err_flag = tx.status(if had_error { 0x0002 } else { 0x0000 });
     if has_ret_vals {
         for out in outputs {
             if let ExecOutput::ReturnValue { name, value, .. } = out
@@ -1728,7 +1734,7 @@ async fn write_outputs_streamed_with_bufs<W: tokio::io::AsyncWrite + Unpin>(
                 if let Err(err) = encode_return_value_with_max_body(sw.buffer_mut(), name, sql_type, value, max_body) {
                     sw.buffer_mut().truncate(start);
                     encode_error(sw.buffer_mut(), &err);
-                    encode_done(sw.buffer_mut(), if is_rpc { 0xFE } else { 0xFD }, 0x0002, 0, 0);
+                    encode_done(sw.buffer_mut(), if is_rpc { 0xFE } else { 0xFD }, tx.status(0x0002), 0, 0);
                     return sw.finish().await;
                 }
             }
@@ -1777,30 +1783,21 @@ fn execute_tds_request(
     }
     match pkt_type {
         PacketType::SqlBatch => {
+            s.observe_transactions();
             let body = skip_all_headers(&payload);
             let sql = decode_utf16le(body);
             debug!(spid = s.session_id, sql = %sql, "TDS SQL_BATCH");
             let outputs = s.execute_batch_stream(&sql);
-            encode_outputs(&mut resp, &outputs, false, client_ce, max_body);
+            encode_traced(&mut resp, &outputs, false, client_ce, max_body, s.take_transaction_trace().into());
         }
         PacketType::Rpc => {
+            s.observe_transactions();
             let body = skip_all_headers(&payload);
-            match parse_rpc(body) {
-                Ok(call) => {
-                    debug!(spid = s.session_id, proc_name = %call.proc_name, proc_id = ?call.proc_id, "TDS RPC");
-                    match s.execute_rpc_wire(call) {
-                        Ok(outputs) => encode_outputs(&mut resp, &outputs, true, client_ce, max_body),
-                        Err(err) => {
-                            encode_error(&mut resp, &err);
-                            encode_done(&mut resp, 0xFE, 0x0002, 0x00E0, 0);
-                        }
-                    }
-                }
-                Err(err) => {
-                    encode_error(&mut resp, &err);
-                    encode_done(&mut resp, 0xFE, 0x0002, 0x00E0, 0);
-                }
-            }
+            let outputs = match parse_rpc(body).and_then(|call| s.execute_rpc_wire(call)) {
+                Ok(outputs) => outputs,
+                Err(err) => vec![ExecOutput::Error(err)],
+            };
+            encode_traced(&mut resp, &outputs, true, client_ce, max_body, s.take_transaction_trace().into());
         }
         PacketType::BulkLoad => match parse_bulk_load_payload(&payload, client_ce) {
             Ok((cols, rows)) => match s.execute_bulk_rows(&cols, rows) {
@@ -1819,14 +1816,15 @@ fn execute_tds_request(
             }
         },
         PacketType::TransactionManager => {
+            s.observe_transactions();
             let body = skip_all_headers(&payload);
-            match crate::transaction::execute(s, body, &mut resp) {
-                Ok(()) => encode_done(&mut resp, 0xFD, 0x0000, 0x0000, 0),
-                Err(err) => {
-                    encode_error(&mut resp, &err);
-                    encode_done(&mut resp, 0xFD, 0x0002, 0, 0);
-                }
+            let result = crate::transaction::execute(s, body);
+            let mut tx = Notifications::from(s.take_transaction_trace());
+            tx.emit(&mut resp, usize::MAX);
+            if let Err(ref err) = result {
+                encode_error(&mut resp, err);
             }
+            encode_done(&mut resp, 0xFD, tx.status(if result.is_err() { 2 } else { 0 }), 0, 0);
         }
         PacketType::Attention => {
             encode_done(&mut resp, 0xFD, 0x0020, 0x0000, 0);
@@ -2089,6 +2087,17 @@ pub(crate) fn encode_outputs(
     client_ce: bool,
     max_body: usize,
 ) {
+    encode_traced(buf, outputs, is_rpc, client_ce, max_body, Notifications::default());
+}
+
+fn encode_traced(
+    buf: &mut Vec<u8>,
+    outputs: &[ExecOutput],
+    is_rpc: bool,
+    client_ce: bool,
+    max_body: usize,
+    mut tx: Notifications,
+) {
     let mut last_done_was_final = false;
     let mut had_error = false;
     // Inside an RPC, individual statement results terminate with DONEINPROC (0xFF)
@@ -2101,7 +2110,8 @@ pub(crate) fn encode_outputs(
 
     // First emit any ResultSets, Messages, EnvChanges, RowCounts; ReturnValues go before final DONEPROC
     for (idx, out) in outputs.iter().enumerate() {
-        let has_more = outputs[idx + 1..]
+        tx.emit(buf, idx);
+        let has_more = tx.pending() || outputs[idx + 1..]
             .iter()
             .any(|o| !matches!(o, ExecOutput::ReturnValue { .. }));
         match out {
@@ -2112,7 +2122,7 @@ pub(crate) fn encode_outputs(
                     if let Err(err) = encode_row_with_max_body(buf, &rs.columns, row, max_body) {
                         buf.truncate(start);
                         encode_error(buf, &err);
-                        encode_done(buf, if is_rpc { 0xFE } else { 0xFD }, 0x0002, 0, 0);
+                        encode_done(buf, if is_rpc { 0xFE } else { 0xFD }, tx.status(0x0002), 0, 0);
                         return;
                     }
                 }
@@ -2123,7 +2133,7 @@ pub(crate) fn encode_outputs(
                     } else {
                         0x0010
                     };
-                    encode_done(buf, stmt_done_token, status, 0x00C1, rs.rows.len() as u64);
+                    encode_done(buf, stmt_done_token, tx.status(status), 0x00C1, rs.rows.len() as u64);
                     last_done_was_final = !is_rpc && (status & 0x0001) == 0;
                 }
             }
@@ -2134,7 +2144,7 @@ pub(crate) fn encode_outputs(
                 } else {
                     0x0010
                 };
-                encode_done(buf, stmt_done_token, status, cmd, *count);
+                encode_done(buf, stmt_done_token, tx.status(status), cmd, *count);
                 last_done_was_final = !is_rpc && (status & 0x0001) == 0;
             }
             ExecOutput::Message(msg) => {
@@ -2157,7 +2167,7 @@ pub(crate) fn encode_outputs(
                 encode_error(buf, err);
                 had_error = true;
                 if !is_rpc && !has_more && !has_ret_vals {
-                    encode_done(buf, 0xFD, 0x0002, 0x0000, 0);
+                    encode_done(buf, 0xFD, tx.status(0x0002), 0x0000, 0);
                     last_done_was_final = true;
                 } else {
                     last_done_was_final = false;
@@ -2166,7 +2176,8 @@ pub(crate) fn encode_outputs(
         }
     }
 
-    let final_err_flag = if had_error { 0x0002 } else { 0x0000 };
+    tx.emit(buf, usize::MAX);
+    let final_err_flag = tx.status(if had_error { 0x0002 } else { 0x0000 });
     if has_ret_vals {
         for out in outputs {
             if let ExecOutput::ReturnValue { name, value, .. } = out
@@ -2188,7 +2199,7 @@ pub(crate) fn encode_outputs(
                 if let Err(err) = encode_return_value_with_max_body(buf, name, sql_type, value, max_body) {
                     buf.truncate(start);
                     encode_error(buf, &err);
-                    encode_done(buf, if is_rpc { 0xFE } else { 0xFD }, 0x0002, 0, 0);
+                    encode_done(buf, if is_rpc { 0xFE } else { 0xFD }, tx.status(0x0002), 0, 0);
                     return;
                 }
             }

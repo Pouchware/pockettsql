@@ -1268,6 +1268,25 @@ async fn wave3_v074_live_tds_wire_tm_savepoint_and_reset() {
         assert_eq!(&end[6..14], &second[19..27]);
     }
 
+    // Net depth is zero, but clients must see both transaction lifetimes.
+    let sql = "BEGIN TRAN; BEGIN TRAN; COMMIT; COMMIT; BEGIN TRAN; ROLLBACK";
+    write_tds_message(&mut sock, PacketType::SqlBatch, 0, 4096, &sql_batch(sql)).await.unwrap();
+    let (_, _, changes) = read_tds_message(&mut sock).await.unwrap().unwrap();
+    for (offset, end) in [(0, 9), (28, 10)] {
+        assert_eq!(&changes[offset..offset+5], &[0xe3, 11, 0, 8, 8]);
+        assert_eq!(&changes[offset+14..offset+20], &[0xe3, 11, 0, end, 0, 8]);
+        assert_eq!(&changes[offset+5..offset+13], &changes[offset+20..offset+28]);
+    }
+    assert_ne!(&changes[5..13], &changes[33..41]);
+    assert_eq!(&changes[56..59], &[0xfd, 0, 0]);
+
+    for (sql, active) in [("BEGIN TRAN", 4), ("SELECT 1", 4), ("ROLLBACK", 0)] {
+        write_tds_message(&mut sock, PacketType::SqlBatch, 0, 4096, &sql_batch(sql)).await.unwrap();
+        let (_, _, reply) = read_tds_message(&mut sock).await.unwrap().unwrap();
+        assert_eq!(reply[reply.len() - 13], 0xfd);
+        assert_eq!(reply[reply.len() - 12] & 4, active, "{sql}");
+    }
+
     let rs = verifier.query("SELECT V FROM dbo.WireSp74 ORDER BY V;").await.unwrap();
     assert_eq!(rs.rows, vec![vec![SqlValue::Int(10)]]);
 

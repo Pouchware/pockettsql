@@ -132,6 +132,9 @@ impl Session {
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<FlowSignal, SqlError> {
         use super::execution_mode::Dispatch;
+        if let Some(trace) = &mut self.transaction_trace {
+            trace.position = outputs.len();
+        }
         let executes = match self.execution_mode().dispatch(stmt) {
             Dispatch::Skip => return Ok(FlowSignal::None),
             Dispatch::UnsupportedPlan => return Err(SqlError::internal("SHOWPLAN is unsupported for this statement.")),

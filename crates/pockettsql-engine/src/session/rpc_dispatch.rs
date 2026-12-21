@@ -25,23 +25,34 @@ impl Session {
         let preparing = call.proc_id == Some(13)
             || call.proc_name.eq_ignore_ascii_case("sp_prepexec")
             || call.proc_name.eq_ignore_ascii_case("dbo.sp_prepexec");
-        match self.execute_rpc(call) {
-            Err(e) if preparing && matches!(e.number, 102 | 156 | 207 | 208 | 209 | 402 | 4104) => {
-                Ok(vec![
-                    ExecOutput::Error(e),
-                    ExecOutput::Error(SqlError::new(8180, 16, 1, "Statement(s) could not be prepared.")),
-                    ExecOutput::ReturnValue {
-                        name: "@handle".into(),
-                        sql_type: SqlType::Int,
-                        value: SqlValue::Int(-1),
-                    },
-                ])
-            }
-            other => other,
+        // A terminal error does not invalidate rows already sent by the RPC.
+        // Embedded Result callers deliberately keep their all-or-error contract.
+        let (mut outputs, result) = self.execute_rpc_core(call);
+        if let Err(err) = result {
+            outputs.push(ExecOutput::Error(err));
         }
+        if preparing && let Some(ExecOutput::Error(e)) = outputs.last()
+            && matches!(e.number, 102 | 156 | 207 | 208 | 209 | 402 | 4104)
+        {
+            outputs.push(ExecOutput::Error(SqlError::new(
+                8180, 16, 1, "Statement(s) could not be prepared.",
+            )));
+            outputs.push(ExecOutput::ReturnValue {
+                name: "@handle".into(),
+                sql_type: SqlType::Int,
+                value: SqlValue::Int(-1),
+            });
+        }
+        Ok(outputs)
     }
 
     pub fn execute_rpc(&mut self, call: RpcCall) -> Result<Vec<ExecOutput>, SqlError> {
+        let (outputs, result) = self.execute_rpc_core(call);
+        result?;
+        finalize_outputs_or_error(outputs)
+    }
+
+    fn execute_rpc_core(&mut self, call: RpcCall) -> (Vec<ExecOutput>, Result<(), SqlError>) {
         self.cancel_pending_bulk();
         self.reset_clean = false;
         self.release_read_snapshot();
@@ -50,8 +61,7 @@ impl Session {
         if self.trancount == 0 && !self.tx_sqlite_active {
             self.db_write_epoch.fetch_add(1, Ordering::Release);
         }
-        res?;
-        finalize_outputs_or_error(outputs)
+        (outputs, res)
     }
 
     pub(super) fn execute_rpc_into(
@@ -1406,6 +1416,7 @@ impl Session {
         let saved_vars = std::mem::replace(&mut self.vars, child_vars);
         let saved_scope_id = self.scope_identity.take();
         let saved_chain = self.ownership_chain_schema.take();
+        let entry_trancount = self.trancount;
         let mut last_res = Ok(FlowSignal::None);
         let parent_batch = self.in_execute_batch;
         self.in_execute_batch |= needs_wal_sql;
@@ -1444,7 +1455,7 @@ impl Session {
             }
         }
 
-        Ok(())
+        self.check_execution_depth(entry_trancount)
     }
 
     pub(super) fn run_sp_prepare(

@@ -90,7 +90,7 @@ impl Session {
                 SqlValue::String(_) => ty.is_string(),
                 SqlValue::Binary(_) => ty.is_binary(),
                 SqlValue::Decimal(d) => {
-                    matches!(ty, SqlType::Decimal { scale, .. } if *scale == d.scale)
+                    matches!(ty, SqlType::Decimal { scale, .. } | SqlType::Numeric { scale, .. } if *scale == d.scale)
                 }
                 SqlValue::Variant { .. } => false,
                 _ => value.default_type() == *ty,

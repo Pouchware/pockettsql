@@ -62,7 +62,7 @@ pub fn decode_numeric(val: rusqlite::types::ValueRef<'_>, ty: &SqlType) -> Resul
             let s = storage_text(bytes, ty)?;
             if ty.is_decimal() {
                 let d = match ty {
-                    SqlType::Decimal { .. } => SqlDecimal::parse(s)?,
+                    SqlType::Decimal { .. } | SqlType::Numeric { .. } => SqlDecimal::parse(s)?,
                     _ => SqlDecimal::parse_money(s, *ty == SqlType::SmallMoney)?,
                 };
                 return ty.checked_decimal(d).map(SqlValue::Decimal);
@@ -92,7 +92,7 @@ pub fn sqlite_value_to_sql_value(
 
     match expected {
         SqlType::Bit | SqlType::TinyInt | SqlType::SmallInt | SqlType::Int | SqlType::BigInt
-        | SqlType::Null | SqlType::Float | SqlType::Real | SqlType::Decimal { .. }
+        | SqlType::Null | SqlType::Float | SqlType::Real | SqlType::Decimal { .. } | SqlType::Numeric { .. }
         | SqlType::Money | SqlType::SmallMoney => decode_numeric(val, expected),
         SqlType::UniqueIdentifier => match val {
             ValueRef::Blob(b) if b.len() == 16 => {

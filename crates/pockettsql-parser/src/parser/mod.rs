@@ -1108,10 +1108,7 @@ impl<'a> Parser<'a> {
                     } else {
                         0
                     };
-                    SqlType::Decimal {
-                        precision: p,
-                        scale: s,
-                    }
+                    SqlType::fixed_decimal(p, s, upper == "NUMERIC")
                 }
                 "CHAR" => SqlType::Char(self.parse_bounded_len("char", 8000)?),
                 "VARCHAR" => {
@@ -1170,10 +1167,7 @@ impl<'a> Parser<'a> {
             "BIGINT" => SqlType::BigInt,
             "REAL" => SqlType::Real,
             "FLOAT" => SqlType::Float,
-            "DECIMAL" | "NUMERIC" => SqlType::Decimal {
-                precision: 18,
-                scale: 0,
-            },
+            "DECIMAL" | "NUMERIC" => SqlType::fixed_decimal(18, 0, upper == "NUMERIC"),
             "MONEY" => SqlType::Money,
             "SMALLMONEY" => SqlType::SmallMoney,
             "CHAR" => SqlType::Char(default_len),

@@ -298,6 +298,10 @@ fn lower_insert_source(
                 Typed(crate::expr::BoundExpr),
             }
             let mut common = vec![SqlType::Null; explicit_col_count];
+            // Single-row VALUES can use simple parameterization. Integer
+            // operands then contribute INT precision even inside arithmetic.
+            let previous = ctx.parameterized_integers;
+            ctx.parameterized_integers = rows.len() == 1;
             let mut fields = Vec::with_capacity(rows.len());
             for row in rows {
                 if row.len() != explicit_col_count {
@@ -354,6 +358,7 @@ fn lower_insert_source(
                 }
                 row_sqls.push(format!("({})", vals.join(", ")));
             }
+            ctx.parameterized_integers = previous;
             let values = format!("VALUES {}", row_sqls.join(", "));
             Some(if let Some(limit) = insert_limit(stmt, ctx, InsertCardinality::Known(row_sqls.len()))? {
                 format!("SELECT * FROM ({values}) LIMIT {limit}")

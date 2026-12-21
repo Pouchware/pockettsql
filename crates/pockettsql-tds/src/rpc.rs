@@ -219,7 +219,7 @@ pub fn parse_tds_type_info(buf: &[u8], pos: &mut usize) -> Result<TdsWireType, S
                 precision,
                 scale,
                 is_plp: false,
-                sql_type: SqlType::Decimal { precision, scale },
+                sql_type: SqlType::fixed_decimal(precision, scale, type_id == 0x6C),
             })
         }
 
@@ -528,7 +528,7 @@ pub(crate) fn decode_ssvariant(base_id: u8, props: &[u8], data: &[u8]) -> Result
             let [precision, scale] = props else {
                 return Err(SqlError::syntax("Invalid decimal variant properties.", 1));
             };
-            let ty = SqlType::Decimal { precision: *precision, scale: *scale };
+            let ty = SqlType::fixed_decimal(*precision, *scale, base_id == 0x6C);
             let value = decode_exact(&ty, data)?;
             (ty, value)
         }
@@ -1126,7 +1126,7 @@ pub(crate) fn check_decimal_info(precision: u8, scale: u8, len: u32) -> Result<(
 pub(crate) fn decode_exact(ty: &SqlType, bytes: &[u8]) -> Result<SqlValue, SqlError> {
     let invalid = || SqlError::syntax("Invalid TDS scalar payload.", 1);
     let (precision, scale) = match *ty {
-        SqlType::Decimal { precision, scale } => (precision, scale),
+        SqlType::Decimal { precision, scale } | SqlType::Numeric { precision, scale } => (precision, scale),
         SqlType::UniqueIdentifier => return Ok(SqlValue::Guid(guid_from_bytes_le(bytes.try_into().map_err(|_| invalid())?))),
         SqlType::Bit if bytes.len() == 1 => return Ok(SqlValue::Bit(bytes[0] != 0)),
         SqlType::TinyInt if bytes.len() == 1 => return Ok(SqlValue::TinyInt(bytes[0])),

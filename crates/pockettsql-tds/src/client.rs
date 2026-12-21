@@ -647,7 +647,7 @@ fn read_colmetadata(buf: &[u8], pos: &mut usize) -> Result<Vec<WireCol>, SqlErro
                 let precision = read_u8(buf, pos)?;
                 let scale = read_u8(buf, pos)?;
                 crate::rpc::check_decimal_info(precision, scale, _mlen.into())?;
-                (SqlType::Decimal { precision, scale }, WireColKind::Var1Byte)
+                (SqlType::fixed_decimal(precision, scale, type_id == 0x6C), WireColKind::Var1Byte)
             }
             0x28 => (SqlType::Date, WireColKind::Var1Byte),
             0x29 => {
@@ -844,7 +844,7 @@ fn decode_typed_bytes(
 
     match ty {
         SqlType::Bit | SqlType::TinyInt | SqlType::SmallInt | SqlType::Int | SqlType::BigInt
-        | SqlType::Real | SqlType::Float | SqlType::Decimal { .. } | SqlType::UniqueIdentifier => crate::rpc::decode_exact(ty, bytes),
+        | SqlType::Real | SqlType::Float | SqlType::Decimal { .. } | SqlType::Numeric { .. } | SqlType::UniqueIdentifier => crate::rpc::decode_exact(ty, bytes),
         SqlType::NVarChar(_) | SqlType::NChar(_) | SqlType::Xml => Ok(SqlValue::String(decode_utf16le(bytes))),
         SqlType::VarChar(_) | SqlType::Char(_) => {
             if matches!(type_id, 0xE7 | 0xEF | 0x63) {

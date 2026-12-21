@@ -68,7 +68,7 @@ impl SqlValue {
                     .map_err(|_| invalid())?.to_be_bytes().to_vec(),
                 SqlType::SmallMoney => i32::try_from(value.rescale(4)?.unscaled)
                     .map_err(|_| invalid())?.to_be_bytes().to_vec(),
-                SqlType::Decimal { precision, scale } => {
+                SqlType::Decimal { precision, scale } | SqlType::Numeric { precision, scale } => {
                     let raw = value.rescale(scale)?.unscaled;
                     let mut out = vec![precision, scale, 0, u8::from(raw >= 0)];
                     out.extend_from_slice(&raw.unsigned_abs().to_le_bytes());
@@ -203,7 +203,7 @@ impl SqlValue {
     /// count includes the SQLite transport encoding or TDS framing.
     pub fn variant_lengths(&self, ty: &SqlType) -> Result<(i64, i64), SqlError> {
         let (bytes, header) = match (ty, self) {
-            (SqlType::Decimal { scale, .. }, Self::Decimal(d)) => (i64::from(d.data_length(*scale)?), 4),
+            (SqlType::Decimal { scale, .. } | SqlType::Numeric { scale, .. }, Self::Decimal(d)) => (i64::from(d.data_length(*scale)?), 4),
             (SqlType::Binary(_) | SqlType::VarBinary(_), Self::Binary(b)) => (b.len().try_into().map_err(|_| SqlError::arithmetic_overflow("binary length"))?, 4),
             (SqlType::Char(_) | SqlType::VarChar(_), Self::String(s)) => {
                 let n = crate::Collation::default().varchar_bytes(s);

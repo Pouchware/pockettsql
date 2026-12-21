@@ -678,7 +678,7 @@ pub(crate) fn widen_branch_type(cur: SqlType, next: &SqlType) -> SqlType {
         if matches!(cur, SqlType::Real) || matches!(next, SqlType::Real) {
             return SqlType::Real;
         }
-        if matches!(cur, SqlType::Decimal { .. }) || matches!(next, SqlType::Decimal { .. }) {
+        if matches!(cur, SqlType::Decimal { .. } | SqlType::Numeric { .. }) || matches!(next, SqlType::Decimal { .. } | SqlType::Numeric { .. }) {
             let (p1, s1) = cur.precision_and_scale();
             let (p2, s2) = next.precision_and_scale();
             let integral = (p1 - s1).max(p2 - s2);
@@ -718,8 +718,8 @@ pub(super) fn widen_numeric(a: &SqlType, b: &SqlType) -> SqlType {
 
 /// Literal integers contribute their own precision when combined with a
 /// decimal. Explicitly typed INT expressions contribute all ten digits.
-fn decimal_operand(expr: &Expr, ty: &SqlType) -> (i32, i32) {
-    if *ty == SqlType::Int {
+fn decimal_operand(expr: &Expr, ty: &SqlType, parameterized: bool) -> (i32, i32) {
+    if !parameterized && *ty == SqlType::Int {
         let literal = match expr {
             Expr::Unary { op: UnaryOp::Plus | UnaryOp::Minus, expr } => expr.as_ref(),
             other => other,
@@ -733,9 +733,10 @@ fn decimal_operand(expr: &Expr, ty: &SqlType) -> (i32, i32) {
 
 pub(super) fn decimal_arithmetic(
     op: BinaryOp, left: &Expr, right: &Expr, l: &BoundExpr, r: &BoundExpr,
+    parameterized: bool,
 ) -> Result<BoundExpr, SqlError> {
-    let (p1, s1) = decimal_operand(left, &l.sql_type);
-    let (p2, s2) = decimal_operand(right, &r.sql_type);
+    let (p1, s1) = decimal_operand(left, &l.sql_type, parameterized);
+    let (p2, s2) = decimal_operand(right, &r.sql_type, parameterized);
     let (a, b) = (p1 - s1, p2 - s2);
     let (name, integral, raw_scale, carry) = match op {
         BinaryOp::Add => ("add", a.max(b), s1.max(s2), 1),
@@ -751,7 +752,8 @@ pub(super) fn decimal_arithmetic(
         .map_err(|_| SqlError::arithmetic_overflow("Invalid decimal scale"))?;
     let precision = u8::try_from((integral + raw_scale + carry).clamp(1, 38))
         .map_err(|_| SqlError::arithmetic_overflow("Invalid decimal precision"))?;
-    let sql_type = SqlType::Decimal { precision, scale };
+    let numeric = matches!(l.sql_type, SqlType::Numeric { .. }) || matches!(r.sql_type, SqlType::Numeric { .. });
+    let sql_type = SqlType::fixed_decimal(precision, scale, numeric);
     let sql = if op == BinaryOp::Mod {
         format!("tsql_dec_mod({}, {})", l.sql, r.sql)
     } else {

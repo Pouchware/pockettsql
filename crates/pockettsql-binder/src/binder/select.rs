@@ -1708,7 +1708,7 @@ pub(crate) fn lower_for_json_scalar(
                     SqlType::UniqueIdentifier => "guid",
                     SqlType::VarBinary(_) | SqlType::Binary(_) | SqlType::RowVersion => "binary",
                     SqlType::Money | SqlType::SmallMoney => "money",
-                    SqlType::Decimal { .. } => "decimal",
+                    SqlType::Decimal { .. } | SqlType::Numeric { .. } => "decimal",
                     _ => "other",
                 }
             };

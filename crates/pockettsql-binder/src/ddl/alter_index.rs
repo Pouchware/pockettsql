@@ -1294,7 +1294,7 @@ impl ColumnConversion {
             return Ok(Self::Numeric);
         }
         if target.is_string() && (source.is_string() || source.is_integer()
-            || matches!(source, UniqueIdentifier | Decimal { .. })) {
+            || matches!(source, UniqueIdentifier | Decimal { .. } | Numeric { .. })) {
             return Ok(Self::Text);
         }
         if source.is_binary() && target.is_binary() {
@@ -1354,9 +1354,9 @@ impl ColumnRewrite<'_> {
         if self.conversion == ColumnConversion::Numeric {
             return value.coerce_numeric(self.target).map_err(|e| {
                 if self.source.is_string() && matches!(e.number, 245 | 8114)
-                    && matches!(self.target, SqlType::BigInt | SqlType::Decimal { .. } | SqlType::Float | SqlType::Real)
+                    && matches!(self.target, SqlType::BigInt | SqlType::Decimal { .. } | SqlType::Numeric { .. } | SqlType::Float | SqlType::Real)
                 {
-                    let target = if matches!(self.target, SqlType::Decimal { .. }) { "numeric" }
+                    let target = if matches!(self.target, SqlType::Decimal { .. } | SqlType::Numeric { .. }) { "numeric" }
                         else { self.target.sql_server_name() };
                     SqlError::new(8114, 16, 5, format!("Error converting data type {} to {target}.", self.source.sql_server_name()))
                 } else { e }

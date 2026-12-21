@@ -1382,3 +1382,28 @@ replica read isolation during failed batches, leader writes before quorum,
 deterministic replay of session-dependent SQL and persistent stores paired
 with volatile databases remain open. These tests do not prove consensus
 safety or SQL Server parity.
+
+### Leader write and local commit boundaries
+
+Replicated autocommit INSERT, UPDATE, DELETE and MERGE requests composed of
+DML and local declarations use an internal SQLite transaction. The SQL batch
+and sp_executesql paths share this boundary. Bulk payloads use it after
+negotiation. The writer coordinator cannot move a write to another connection
+while this transaction is open. Standalone explicit COMMIT, transaction
+manager commits and simple batches ending in COMMIT vote after materializing
+staged writes. A rejected explicit commit requires rollback.
+
+The leader persists a pending marker during a vote. For these guarded paths,
+it advances last_applied only after the engine confirms the SQLite commit.
+Lost quorum suspends participation because the distributed outcome is
+uncertain. The local rollback alone cannot prove a proposal never reached a
+different majority. Recovery currently requires consistent stores.
+
+Evidence includes an unreachable peer, attempted subsequent writes, pending
+state reload, rollback on rejected votes, replay of successful savepoints
+and suppression of standalone NOEXEC, PARSEONLY and SHOWPLAN DML.
+Outstanding work includes arbitrary mixed batches, DDL, procedures, triggers,
+identity and snapshot bookkeeping on abort, visibility under concurrent
+readers, mode changes inside batches, and atomicity between the optional
+archive, the Raft store and local data on I/O failure. Local SQL replay
+does not establish SQL Server equivalence.

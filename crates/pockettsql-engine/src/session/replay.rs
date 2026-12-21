@@ -7,6 +7,7 @@ pub(super) struct Journal {
     db: String,
     sql: String,
     writes: bool,
+    final_request: Option<String>,
 }
 
 impl Session {
@@ -79,6 +80,71 @@ impl Session {
                 )
             })
         }
+    }
+
+    // A terminal COMMIT can be published while storage is still private.
+    // Do not move statements that follow a commit into the transaction.
+    pub(super) fn arm_terminal_commit(&mut self, parsed: &ParsedBatchEntry, sql: &str) -> bool {
+        if self.replication_suppressed
+            || self.in_execute_batch
+            || !self.instance.has_replication_hook()
+        {
+            return false;
+        }
+        let mut depth = self.trancount;
+        let mut statements = parsed.batches.iter().flat_map(|b| &b.statements).peekable();
+        while let Some(stmt) = statements.next() {
+            match stmt {
+                Stmt::BeginTran { .. } => depth += 1,
+                Stmt::CommitTran { .. } if depth > 1 => depth -= 1,
+                Stmt::CommitTran { .. } if depth == 1 && statements.peek().is_none() => {
+                    if self.journal.writes || parsed.has_write {
+                        self.journal.final_request = Some(sql.to_owned());
+                        return true;
+                    }
+                }
+                Stmt::Insert(_)
+                | Stmt::Update(_)
+                | Stmt::Delete(_)
+                | Stmt::Merge(_)
+                | Stmt::SaveTran { .. }
+                    if depth > 0 => {}
+                Stmt::Declare(_) | Stmt::SetVar { .. } | Stmt::NoOp => {}
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    pub(super) fn disarm_terminal_commit(&mut self, armed: bool) -> bool {
+        armed && self.journal.final_request.take().is_none()
+    }
+
+    pub(super) fn vote_explicit_commit(&mut self) -> Result<(), SqlError> {
+        if self.replication_suppressed
+            || !self.instance.has_replication_hook()
+            || self.trigger_depth > 0
+        {
+            return Ok(());
+        }
+        let ending = if let Some(sql) = self.journal.final_request.take() {
+            sql
+        } else if !self.in_execute_batch && self.journal.writes {
+            "COMMIT TRANSACTION;".to_owned()
+        } else {
+            return Ok(());
+        };
+        let mut ready = std::mem::take(&mut self.journal);
+        if ready.sql.is_empty() {
+            ready.db = self.current_db();
+        } else {
+            ready.sql.push_str("\nGO\n");
+        }
+        ready.sql.push_str(&ending);
+        self.replica_boundary = true;
+        let result = self.publish_write(&ready.db, &ready.sql);
+        self.replica_boundary = false;
+        result
     }
 
     pub(super) fn journal_request(

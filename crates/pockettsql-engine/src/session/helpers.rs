@@ -492,13 +492,13 @@ pub(crate) fn render_tsql_literal(val: &SqlValue) -> String {
         }
         SqlValue::Guid(g) => format!("'{}'", pockettsql_types::format_guid_upper(g)),
         SqlValue::Date(d) => format!("'{}'", d.format("%Y-%m-%d")),
-        SqlValue::DateTime2(dt) => format!("'{}'", dt.format("%Y-%m-%d %H:%M:%S%.6f")),
+        SqlValue::DateTime2(dt) => format!("'{}'", pockettsql_types::temporal::format_timestamp(*dt)),
         SqlValue::DateTimeOffset { dt, offset_minutes } => {
             let sign = if *offset_minutes < 0 { '-' } else { '+' };
             let abs = offset_minutes.abs();
             format!(
                 "'{} {}{:02}:{:02}'",
-                dt.format("%Y-%m-%d %H:%M:%S%.6f"),
+                pockettsql_types::temporal::format_timestamp(*dt),
                 sign,
                 abs / 60,
                 abs % 60

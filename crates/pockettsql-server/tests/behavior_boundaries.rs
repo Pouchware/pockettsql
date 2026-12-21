@@ -2635,3 +2635,22 @@ fn filegroup_variant_keys_upgrade_together_before_writes() {
     assert!(!beta.exists());
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn filegroup_constraint_errors_identify_the_catalog_object() {
+    let dir = std::env::temp_dir().join(format!("pql_fg_error_{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    {
+        let engine = Engine::new(Instance::open_dir(&dir).unwrap());
+        let mut s = engine.open_session("master", "sa").unwrap();
+        s.execute_batch("CREATE DATABASE ShardDb").unwrap();
+        s.execute_batch("USE ShardDb; CREATE TABLE Items(id INT PRIMARY KEY, sku INT NOT NULL) ON FG_ALPHA;
+            CREATE UNIQUE INDEX ux_items ON Items(sku);
+            INSERT Items VALUES(1,10)").unwrap();
+        for (values, number) in [("2,10", 2601), ("1,20", 2627)] {
+            let err = s.execute_batch(&format!("INSERT Items VALUES({values})")).unwrap_err();
+            assert_eq!((err.number, err.severity, err.state), (number, 14, 1), "{err:?}");
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

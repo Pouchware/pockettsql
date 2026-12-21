@@ -210,7 +210,19 @@ impl Session {
     pub(super) fn resolve_physical_table(&self, phys: &str) -> Option<(i64, String, String)> {
         self.conn
             .query_row(
-                "SELECT t.object_id, s.name, t.name FROM __sys_tables t JOIN __sys_schemas s ON s.schema_id = t.schema_id WHERE t.physical_name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS LIMIT 1",
+                // SQLite constraint diagnostics omit the attached database alias.
+                // Compare the entire local name and never guess between candidates.
+                "WITH candidates AS (
+                    SELECT t.object_id, s.name AS schema_name, t.name AS table_name
+                    FROM __sys_tables t JOIN __sys_schemas s ON s.schema_id = t.schema_id
+                    WHERE t.physical_name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS
+                       OR (t.physical_name GLOB 'fg_*.*'
+                           AND substr(t.physical_name, instr(t.physical_name, '.') + 1)
+                               = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS)
+                    LIMIT 2
+                )
+                SELECT object_id, schema_name, table_name FROM candidates
+                WHERE (SELECT count(*) FROM candidates) = 1",
                 params![phys],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )

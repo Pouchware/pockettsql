@@ -54,3 +54,41 @@ fn bulk_rejects_ragged_rows_instead_of_dropping_values() {
     );
     assert!(rows(s.execute_batch("SELECT id FROM BulkRows").unwrap()).is_empty());
 }
+
+#[test]
+fn bulk_checks_assignments_and_generated_ids_on_regular_and_temp_tables() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    for table in ["BulkChecked", "#BulkChecked"] {
+        s.execute_batch(&format!(
+            "CREATE TABLE {table}(seq INT IDENTITY(10,3), v TINYINT, label NVARCHAR(2))"
+        ))
+        .unwrap();
+        let load = format!("INSERT BULK {table}(v INT,label NVARCHAR(20))");
+        let cols = ["v".into(), "label".into()];
+        let row = |v, label: &str| vec![SqlValue::Int(v), SqlValue::String(label.into())];
+        for bad in [row(256, "x"), row(2, "a😀")] {
+            s.execute_batch(&load).unwrap();
+            assert!(s.execute_bulk_rows(&cols, vec![row(1, "x"), bad]).is_err());
+            assert!(rows(s.execute_batch(&format!("SELECT v FROM {table}")).unwrap()).is_empty());
+        }
+        s.execute_batch(&load).unwrap();
+        s.execute_bulk_rows(&cols, vec![row(255, "😀"), row(4, "z")])
+            .unwrap();
+        let values = rows(
+            s.execute_batch(&format!("SELECT seq,v,label FROM {table} ORDER BY seq"))
+                .unwrap(),
+        );
+        assert_eq!(values[0][1], SqlValue::TinyInt(255));
+        assert_eq!(values[0][2], SqlValue::String("😀".into()));
+        let last = values[1][0].as_i64().unwrap().unwrap();
+        assert_eq!(last - values[0][0].as_i64().unwrap().unwrap(), 3);
+        assert_eq!(
+            rows(
+                s.execute_batch("SELECT CAST(@@IDENTITY AS BIGINT)")
+                    .unwrap()
+            )[0][0],
+            SqlValue::BigInt(last)
+        );
+    }
+}

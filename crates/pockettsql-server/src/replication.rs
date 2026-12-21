@@ -74,6 +74,61 @@ impl RaftState {
         }
     }
 
+    // Validate the entire transmitted prefix before modifying the local suffix.
+    // A heartbeat establishes agreement only through prev_log_index.
+    fn append_prefix(&mut self, msg: &Value) -> Option<(u64, bool)> {
+        let prev = msg.get("prev_log_index")?.as_u64()?;
+        let mut prior_term = msg.get("prev_log_term")?.as_u64()?;
+        let leader_commit = msg.get("leader_commit")?.as_u64()?;
+        if prev > self.last_log_index()
+            || (prev >= self.snapshot_index && self.entry_term(prev) != prior_term)
+        {
+            return None;
+        }
+        let mut matched = prev;
+        let mut replacement = None;
+        let mut suffix = Vec::new();
+        for item in msg.get("entries")?.as_array()? {
+            let index = item.get("index")?.as_u64()?;
+            let term = item.get("term")?.as_u64()?;
+            let db = item.get("db")?.as_str()?;
+            let sql = item.get("sql")?.as_str()?;
+            if index != matched.checked_add(1)? || term == 0 || term < prior_term
+                || term > self.current_term || db.trim().is_empty() || sql.trim().is_empty()
+            {
+                return None;
+            }
+            matched = index;
+            prior_term = term;
+            if index < self.snapshot_index { continue; }
+            if index == self.snapshot_index {
+                if term != self.snapshot_term { return None; }
+                continue;
+            }
+            if replacement.is_none() {
+                if let Some(old) = self.entry_at(index)
+                    && old.term == term
+                {
+                    if old.db != db || old.sql != sql { return None; }
+                    continue;
+                }
+                if index <= self.commit_index.max(self.last_applied) { return None; }
+                replacement = Some(usize::try_from(index - self.snapshot_index - 1).ok()?);
+            }
+            suffix.push(LogEntry {
+                term, index, db: db.into(), sql: sql.into(), applied_locally: false,
+            });
+        }
+        if matched < self.snapshot_index { return None; }
+        if let Some(pos) = replacement {
+            self.log.truncate(pos);
+            self.log.extend(suffix);
+        }
+        let before = self.commit_index;
+        self.commit_index = before.max(leader_commit.min(matched));
+        Some((matched, replacement.is_some() || before != self.commit_index))
+    }
+
     fn last_log_index(&self) -> u64 {
         self.log.last().map(|e| e.index).unwrap_or(self.snapshot_index)
     }
@@ -939,15 +994,6 @@ async fn handle_rpc_conn(
         "AppendEntries" => {
             let term = msg.get("term").and_then(|v| v.as_u64()).unwrap_or(0);
             let leader_id = msg.get("leader_id").and_then(|v| v.as_u64()).unwrap_or(0);
-            let prev_idx = msg.get("prev_log_index").and_then(|v| v.as_u64()).unwrap_or(0);
-            let prev_term = msg.get("prev_log_term").and_then(|v| v.as_u64()).unwrap_or(0);
-            let leader_commit = msg.get("leader_commit").and_then(|v| v.as_u64()).unwrap_or(0);
-            let entries = msg
-                .get("entries")
-                .and_then(|v| v.as_array())
-                .cloned()
-                .unwrap_or_default();
-
             let (reply_term, success, match_idx, waiters) = {
                 let mut s = node.state.lock().unwrap();
                 if term < s.current_term {
@@ -963,66 +1009,8 @@ async fn handle_rpc_conn(
                     s.leader_id = Some(leader_id);
                     s.last_heartbeat = Instant::now();
 
-                    if prev_idx < s.snapshot_index {
-                        node.sync_atomics(&s);
-                        if dirty {
-                            node.persist(&s, false);
-                        }
-                        (s.current_term, true, s.last_log_index(), Vec::new())
-                    } else if prev_idx > s.last_log_index() || s.entry_term(prev_idx) != prev_term {
-                        node.sync_atomics(&s);
-                        if dirty {
-                            node.persist(&s, false);
-                        }
-                        (s.current_term, false, s.last_log_index(), Vec::new())
-                    } else {
-                        for ev in entries {
-                            let idx = ev.get("index").and_then(|v| v.as_u64()).unwrap_or(0);
-                            let eterm = ev.get("term").and_then(|v| v.as_u64()).unwrap_or(0);
-                            let db = ev
-                                .get("db")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("master")
-                                .to_string();
-                            let sql = ev
-                                .get("sql")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string();
-                            if idx > s.snapshot_index {
-                                let pos = (idx - s.snapshot_index - 1) as usize;
-                                if pos < s.log.len() {
-                                    if s.log[pos].term != eterm {
-                                        s.log.truncate(pos);
-                                        s.log.push(LogEntry {
-                                            term: eterm,
-                                            index: idx,
-                                            db,
-                                            sql,
-                                            applied_locally: false,
-                                        });
-                                        dirty = true;
-                                    }
-                                } else {
-                                    s.log.push(LogEntry {
-                                        term: eterm,
-                                        index: idx,
-                                        db,
-                                        sql,
-                                        applied_locally: false,
-                                    });
-                                    dirty = true;
-                                }
-                            }
-                        }
-
-                        if leader_commit > s.commit_index {
-                            let new_c = leader_commit.min(s.last_log_index());
-                            if new_c > s.commit_index {
-                                s.commit_index = new_c;
-                                dirty = true;
-                            }
-                        }
+                    if let Some((matched, changed)) = s.append_prefix(&msg) {
+                        dirty |= changed;
                         let mut waiters = Vec::new();
                         while s.last_applied < s.commit_index {
                             s.last_applied += 1;
@@ -1045,7 +1033,11 @@ async fn handle_rpc_conn(
                         if dirty {
                             node.persist(&s, false);
                         }
-                        (s.current_term, true, s.last_log_index(), waiters)
+                        (s.current_term, true, matched, waiters)
+                    } else {
+                        node.sync_atomics(&s);
+                        if dirty { node.persist(&s, false); }
+                        (s.current_term, false, s.last_log_index(), Vec::new())
                     }
                 }
             };
@@ -1202,5 +1194,42 @@ mod snapshot_tests {
             let bytes: Vec<u8> = (0..=255).take(len).collect();
             assert_eq!(b64_decode(&b64_encode(&bytes)), Some(bytes));
         }
+    }
+}
+
+#[cfg(test)]
+mod prefix_tests {
+    use super::*;
+
+    fn entry(index: u64, term: u64) -> Value {
+        json!({"index":index, "term":term, "db":"test", "sql":"INSERT t VALUES(1)"})
+    }
+
+    #[test]
+    fn only_commit_the_verified_prefix_and_never_partially_merge() {
+        let mut s = RaftState::new();
+        s.current_term = 3;
+        let mut request = json!({"prev_log_index":0,"prev_log_term":0,"leader_commit":1,
+            "entries":[entry(1,1),entry(2,1),entry(3,1)]});
+        assert_eq!(s.append_prefix(&request), Some((3,true)));
+        request["leader_commit"] = json!(3);
+        request["prev_log_index"] = json!(1);
+        request["prev_log_term"] = json!(1);
+        request["entries"] = json!([]);
+        assert_eq!(s.append_prefix(&request), Some((1,false)));
+        assert_eq!(s.commit_index, 1);
+        for bad in [entry(4,2),entry(3,1),entry(3,4),json!({"index":3,"term":2})] {
+            request["entries"] = json!([entry(2,2),bad]);
+            assert_eq!(s.append_prefix(&request), None);
+            assert_eq!(s.entry_term(2), 1);
+            assert_eq!(s.last_log_index(), 3);
+        }
+        request["entries"] = json!([entry(2,2)]);
+        assert_eq!(s.append_prefix(&request), Some((2,true)));
+        assert_eq!(s.commit_index, 2);
+        assert_eq!(s.last_log_index(), 2);
+        request["entries"] = json!([entry(2,3)]);
+        assert_eq!(s.append_prefix(&request), None);
+        assert_eq!(s.entry_term(2), 2);
     }
 }

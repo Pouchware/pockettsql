@@ -1,0 +1,101 @@
+using System.Data.Common;
+using Microsoft.Data.SqlClient;
+using Xunit;
+
+namespace DotnetCompat;
+
+public sealed partial class TypedOracleTests
+{
+    [Fact]
+    public async Task CachedInsertAcrossIndexChanges()
+    {
+        var cs = ReferenceConnection();
+        if (cs == null) return;
+        string name = $"Changing{Guid.NewGuid():N}";
+        async Task<List<object>> Run(string connectionString, bool reference)
+        {
+            await using var writer = new SqlConnection(connectionString);
+            await using var ddl = new SqlConnection(connectionString);
+            await writer.OpenAsync();
+            await ddl.OpenAsync();
+            if (reference) await VerifyReference(writer);
+            var events = new List<object>();
+            await Execute(ddl, $"CREATE TABLE dbo.{name}(k int NOT NULL, d int NOT NULL DEFAULT 17)");
+            try
+            {
+                await using var cmd = new SqlCommand($"INSERT dbo.{name}(k) VALUES(@v)", writer);
+                var param = cmd.Parameters.Add("@v", System.Data.SqlDbType.Int);
+                async Task Write(int value)
+                {
+                    param.Value = value;
+                    try
+                    {
+                        events.Add(("affected", await cmd.ExecuteNonQueryAsync()));
+                    }
+                    catch (SqlException ex)
+                    {
+                        foreach (SqlError error in ex.Errors)
+                            events.Add((error.Number, error.Class, error.State, error.Message));
+                    }
+                }
+                await using var select = new SqlCommand($"SELECT * FROM dbo.{name} WHERE k=@key ORDER BY d", writer);
+                select.Parameters.Add("@key", System.Data.SqlDbType.Int).Value = 1;
+                async Task Read()
+                {
+                    await using var r = await select.ExecuteReaderAsync();
+                    foreach (var c in r.GetColumnSchema())
+                        events.Add((c.ColumnName, c.DataTypeName, c.ColumnSize, c.AllowDBNull,
+                            c.NumericPrecision, c.NumericScale));
+                    while (await r.ReadAsync())
+                        for (int i = 0; i < r.FieldCount; i++)
+                            events.Add(r.GetValue(i));
+                }
+                await Write(1);
+                await Write(2);
+                await Read();
+                await Read();
+                await Execute(ddl, $"ALTER TABLE dbo.{name} ADD amount bigint NULL");
+                await Execute(ddl, $"UPDATE dbo.{name} SET amount=4294967297 WHERE k=1");
+                await Read();
+                await Execute(ddl, $"ALTER TABLE dbo.{name} DROP COLUMN amount");
+                await Read();
+                await Execute(ddl, $"CREATE UNIQUE INDEX IX_{name} ON dbo.{name}(d,k)");
+                await Write(2);
+                await Write(3);
+                await Execute(writer, "BEGIN TRANSACTION; SAVE TRANSACTION BeforeDrop");
+                try
+                {
+                    await Execute(writer, $"DROP INDEX IX_{name} ON dbo.{name}");
+                    await Write(2);
+                    await Execute(writer, $"ALTER TABLE dbo.{name} ADD temporary_value int NULL");
+                    await Read();
+                    await Execute(writer, "ROLLBACK TRANSACTION BeforeDrop");
+                    await Write(2);
+                    await Read();
+                    await Write(4);
+                    await Execute(writer, "COMMIT");
+                }
+                finally
+                {
+                    await Execute(writer, "IF @@TRANCOUNT > 0 ROLLBACK");
+                }
+                await Execute(ddl, $"DROP INDEX IX_{name} ON dbo.{name}");
+                await Write(2);
+                await using var query = new SqlCommand($"SELECT k,d FROM dbo.{name} ORDER BY k,d", ddl);
+                await using var rows = await query.ExecuteReaderAsync();
+                while (await rows.ReadAsync())
+                    events.Add((rows.GetInt32(0), rows.GetInt32(1)));
+                return events;
+            }
+            finally
+            {
+                await Execute(ddl, $"DROP TABLE dbo.{name}");
+            }
+        }
+        var expected = await Run(cs, true);
+        var actual = await Run(fx.ConnectionString(encrypt:false, pooling:false), false);
+        log.WriteLine(string.Join(Environment.NewLine, expected));
+        log.WriteLine(string.Join(Environment.NewLine, actual));
+        Assert.Equal(expected, actual);
+    }
+}

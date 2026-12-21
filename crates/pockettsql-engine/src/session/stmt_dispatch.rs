@@ -1274,33 +1274,6 @@ impl Session {
                 target_meta_opt = Some(tm);
             }
         }
-        let mut pending_var_vals: Option<Vec<(String, SqlType, SqlValue)>> = None;
-        if upd.assignments.is_empty()
-            && upd.xml_modifies.is_empty()
-            && !upd.var_assignments.is_empty()
-        {
-            let (matched_rows, vals) = self.eval_update_var_assignments(upd)?;
-            self.rowcount = matched_rows as i32;
-            if matched_rows > 0 {
-                for (key, ty, val) in vals {
-                    let coerced = coerce_value(val.clone(), &ty).unwrap_or(val);
-                    self.vars.insert(key, (ty, coerced));
-                }
-            }
-            if !self.nocount {
-                outputs.push(ExecOutput::RowCount {
-                    count: matched_rows as u64,
-                    is_select: false,
-                });
-            }
-            if self.stats_io {
-                self.emit_stats_io(upd.target.table_name(), matched_rows as u64, outputs);
-            }
-            return Ok(FlowSignal::None);
-        }
-        if !upd.var_assignments.is_empty() {
-            pending_var_vals = Some(self.eval_update_var_assignments(upd)?.1);
-        }
         let prev_verb = self.current_dml_verb;
         let prev_oid = self.current_dml_target_oid;
         self.current_dml_verb = "UPDATE";
@@ -1312,22 +1285,14 @@ impl Session {
         };
         let res = self.with_constraint_guard(target_meta_opt.as_ref(), upd.output.is_some() || !upd.xml_modifies.is_empty(), outputs, |session, out| {
             if upd.target.db_name().is_none() && let Some(meta) = target_meta_opt.as_ref().or(temp_target.as_ref()) {
-                session.with_write_candidate(meta, Some(upd), &mut 0, out, |s, o| s.exec_update_with_triggers(upd, o))
+                session.with_write_candidate(meta, Some(upd), &mut 0, out, |s, o| s.exec_update_rows(upd, o))
             } else {
-                session.exec_update_with_triggers(upd, out)
+                session.exec_update_rows(upd, out)
             }
         });
         self.current_dml_verb = prev_verb;
         self.current_dml_target_oid = prev_oid;
         res?;
-        if self.rowcount > 0
-            && let Some(vals) = pending_var_vals
-        {
-            for (key, ty, val) in vals {
-                let coerced = coerce_value(val.clone(), &ty).unwrap_or(val);
-                self.vars.insert(key, (ty, coerced));
-            }
-        }
         if self.stats_io {
             self.emit_stats_io(upd.target.table_name(), self.rowcount.max(0) as u64, outputs);
         }

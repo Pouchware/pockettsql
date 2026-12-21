@@ -36,12 +36,8 @@ impl Stmt {
                 r.target(&u.target, &u.from);
                 r.top(&u.top);
                 r.output(&u.output);
-                r.exprs(
-                    u.assignments
-                        .iter()
-                        .chain(&u.var_assignments)
-                        .map(|(_, e)| e),
-                );
+                r.exprs(u.assignments.iter().map(|(_, e)| e));
+                r.exprs(u.var_assignments.iter().map(|v| &v.value));
                 r.exprs(&u.where_clause);
             }
             Stmt::Delete(d) => {

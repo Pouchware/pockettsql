@@ -1,3 +1,4 @@
+use crate::binder::Clause;
 use pockettsql_parser::{OrderByExpr, WindowSpec};
 use super::*;
 
@@ -144,13 +145,56 @@ pub(super) fn lower_function_call(
         });
     }
 
+    if over.is_some() {
+        match ctx.clause {
+            Clause::Select => {}
+            Clause::Aggregate | Clause::Window => return Err(SqlError::new(4109, 15, 1,
+                "Windowed functions cannot be used in the context of another windowed function or aggregate.")),
+            _ => return Err(SqlError::new(4108, 15, 1, "Windowed functions can only appear in the SELECT or ORDER BY clauses.")),
+        }
+    } else if row_aggregate && let Some(error) = misplaced_aggregate(ctx) {
+        return Err(error);
+    }
+
     // Aggregate arguments are evaluated before the grouping projection.
     let saved = (row_aggregate && over.is_none()).then(|| ctx.grouping.take());
+    let outer = ctx.clause;
+    if over.is_some() {
+        ctx.clause = Clause::Window;
+    } else if row_aggregate {
+        ctx.clause = Clause::Aggregate;
+    }
     let result = lower_call_body(name, distinct, args, within_group, over, ignore_nulls, ctx, scope, fn_upper);
+    ctx.clause = outer;
     if let Some(group) = saved {
         ctx.grouping = group;
     }
     result
+}
+
+pub(crate) fn group_by_expression_error() -> SqlError {
+    SqlError::new(144, 15, 1,
+        "Cannot use an aggregate or a subquery in an expression used for the group by list of a GROUP BY clause.")
+}
+
+pub(crate) fn nested_aggregate_error() -> SqlError {
+    SqlError::new(130, 15, 1,
+        "Cannot perform an aggregate function on an expression containing an aggregate or a subquery.")
+}
+
+fn misplaced_aggregate(ctx: &BindContext<'_>) -> Option<SqlError> {
+    let (number, message) = match ctx.clause {
+        Clause::Select | Clause::Having | Clause::Window => return None,
+        Clause::Where if ctx.in_projection => return None,
+        Clause::Where => (147, "An aggregate may not appear in the WHERE clause unless it is in a subquery contained in a HAVING clause or a select list, and the column being aggregated is an outer reference."),
+        Clause::On => (1015, "An aggregate cannot appear in an ON clause unless it is in a subquery contained in a HAVING clause or select list, and the column being aggregated is an outer reference."),
+        Clause::GroupBy => return Some(group_by_expression_error()),
+        Clause::Set => (157, "An aggregate may not appear in the set list of an UPDATE statement."),
+        Clause::Values => (5310, "Aggregates are not allowed in the VALUES list of an INSERT statement."),
+        Clause::Aggregate => return Some(nested_aggregate_error()),
+        Clause::Top => (162, "Invalid expression in a TOP or OFFSET clause."),
+    };
+    Some(SqlError::new(number, 15, 1, message))
 }
 
 #[allow(clippy::too_many_arguments)]

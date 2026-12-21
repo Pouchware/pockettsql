@@ -259,7 +259,19 @@ pub fn lower_select_with_ctx(
     ctx.reads_relation = true;
     // A nested relation is not a statement result. Limiting it changes
     // aggregates, joins and the denominator of an outer TOP PERCENT.
-    lower_select(stmt, ctx, 0)
+    match ctx.clause {
+        Clause::GroupBy => return Err(crate::expr::group_by_expression_error()),
+        Clause::Aggregate => return Err(crate::expr::nested_aggregate_error()),
+        _ => {}
+    }
+    let running = ctx.running.take();
+    let outer = (ctx.clause, ctx.in_projection);
+    ctx.in_projection = matches!(outer.0, Clause::Select | Clause::Having) && !ctx.outer_scope.is_empty();
+    ctx.clause = Clause::Select;
+    let result = lower_select(stmt, ctx, 0);
+    (ctx.clause, ctx.in_projection) = outer;
+    ctx.running = running;
+    result
 }
 
 fn lower_select(
@@ -1159,7 +1171,7 @@ impl RankStage {
 
 fn lower_limit_expr(expr: &Expr, ctx: &mut BindContext<'_>, scope: &[ScopeColumn]) -> Result<String, SqlError> {
     ctx.limit_levels.push(ctx.outer_widths.len());
-    let result = lower_expr(expr, ctx, scope);
+    let result = lower_in(Clause::Top, expr, ctx, scope);
     ctx.limit_levels.pop();
     Ok(result?.sql)
 }
@@ -1393,7 +1405,7 @@ fn lower_group_branch(
                         }
                     }
                 };
-                if expanded && q.group_by.is_empty() && proj_sqls.is_empty() {
+                if (expanded || q.having.is_some()) && q.group_by.is_empty() && proj_sqls.is_empty() {
                     // SQLite only creates an implicit grand total if the
                     // projection contains an aggregate, including on empty input.
                     be.sql = format!("CASE WHEN COUNT(*) IS NOT NULL THEN {} END", be.sql);
@@ -1470,7 +1482,7 @@ fn lower_group_branch(
     let rls_conds = collect_rls_predicates(&rls_aliases, &expr_scope, ctx)?;
     let mut where_parts = Vec::new();
     if let Some(w) = &q.where_clause {
-        let bw = lower_expr(w, ctx, &expr_scope)?;
+        let bw = lower_in(Clause::Where, w, ctx, &expr_scope)?;
         where_parts.push(bw.sql);
     }
     where_parts.extend(rls_conds);
@@ -1481,14 +1493,14 @@ fn lower_group_branch(
     if !q.group_by.is_empty() {
         let mut gs = Vec::new();
         for g in &q.group_by {
-            gs.push(lower_expr(g, ctx, &expr_scope)?.with_key_collation().sql);
+            gs.push(lower_in(Clause::GroupBy, g, ctx, &expr_scope)?.with_key_collation().sql);
         }
         sql.push_str(&format!(" GROUP BY {}", gs.join(", ")));
     }
 
     ctx.grouping = output_group;
     if let Some(h) = &q.having {
-        let bh = lower_expr(h, ctx, &expr_scope)?;
+        let bh = lower_in(Clause::Having, h, ctx, &expr_scope)?;
         sql.push_str(&format!(" HAVING {}", bh.sql));
     }
 

@@ -59,6 +59,7 @@ mod security_ddl;
 mod stmt_ddl_control;
 mod stmt_dispatch;
 mod temp_alter;
+mod update_rows;
 mod replay;
 mod execution_mode;
 pub mod mars;

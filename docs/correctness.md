@@ -4018,3 +4018,18 @@ reads `SET @x = column = value` as a comparison.
   ignored. They are enforced now.
 - Errors 515, 547, 1505, 2601, 2627 and 2628 name the table, constraint and
   duplicate value. The digits of generated names differ from the server.
+
+## Variables in UPDATE
+
+- `UPDATE t SET @x = @x + a, b = @x` read the variable once, so every row had the
+  same value. Rows are now evaluated one at a time in clustered-key order: first the
+  variables, then the columns. Subqueries, WHERE and OUTPUT read the old value.
+- `SET @x = column = value` compared the column with the value. It now assigns both.
+- `SET column = DEFAULT` stored NULL. It now stores the column default.
+- `MERGE ... SET column += value` and DEFAULT in a MERGE action failed to parse.
+- Aggregates and window functions in the wrong clause returned an internal SQLite
+  message. They now return errors 130, 144, 147, 157, 162, 1015, 4108, 4109 or 5310.
+  `HAVING` without GROUP BY and without an aggregate in the select list works.
+- Known differences: the server can choose a nonclustered index for the row order;
+  after a constraint error the variable has the value of the last row, not of the
+  failed row; an INSTEAD OF trigger sees column values from the old variable value.

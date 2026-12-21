@@ -173,86 +173,6 @@ impl Session {
     }
 
     #[allow(clippy::type_complexity)]
-    pub(super) fn eval_update_var_assignments(
-        &mut self,
-        upd: &UpdateStmt,
-    ) -> Result<(usize, Vec<(String, SqlType, SqlValue)>), SqlError> {
-        let mut declared = Vec::with_capacity(upd.var_assignments.len());
-        for (vname, _) in &upd.var_assignments {
-            let key = vname.to_ascii_lowercase();
-            let Some((ty, cur)) = self.vars.get(&key).cloned() else {
-                return Err(SqlError::undeclared_variable(&format!("@{vname}")));
-            };
-            declared.push((key, ty, cur));
-        }
-
-        let col_map: HashMap<String, Expr> = upd
-            .assignments
-            .iter()
-            .map(|(col, rhs)| (col.to_ascii_lowercase(), rhs.clone()))
-            .collect();
-
-        let projection: Vec<SelectItem> = upd
-            .var_assignments
-            .iter()
-            .map(|(_, expr)| SelectItem::Expr {
-                expr: pockettsql_binder::subst::subst_expr(expr, &col_map),
-                alias: None,
-            })
-            .collect();
-
-        let from = if upd.from.is_empty() {
-            vec![TableRef {
-                factor: TableFactor::Table {
-                    name: upd.target.clone(),
-                    alias: upd.alias.clone(),
-                    hints: Vec::new(),
-                    system_time: None,
-                    tablesample: None,
-                },
-                joins: Vec::new(),
-            }]
-        } else {
-            upd.from.clone()
-        };
-
-        let sel = SelectStmt {
-            xml_namespaces: Vec::new(),
-            ctes: upd.ctes.clone(),
-            body: SetExpr::Query(QuerySpec {
-                distinct: false,
-                top: upd.top.clone(),
-                projection,
-                into: None,
-                from,
-                where_clause: upd.where_clause.clone(),
-                group_by: Vec::new(),
-                group_by_sets: None,
-                having: None,
-                window_defs: Vec::new(),
-            }),
-            order_by: Vec::new(),
-            offset: None,
-            fetch: None,
-            max_recursion: None,
-            for_json: None,
-            for_xml: None,
-            query_hints: Default::default(),
-        };
-
-        let bound = bind_select(&sel, &self.conn, self)?;
-        let rs = self.run_bound_query(&bound)?;
-        let matched = rs.rows.len();
-        if let Some(last_row) = rs.rows.last() {
-            for (i, (_, _, slot)) in declared.iter_mut().enumerate() {
-                if let Some(v) = last_row.get(i) {
-                    *slot = v.clone();
-                }
-            }
-        }
-        Ok((matched, declared))
-    }
-
     pub(super) fn exec_scalar_udf_as_proc(
         &mut self,
         definition: &str,
@@ -1002,8 +922,14 @@ impl Session {
     pub(super) fn exec_update_with_triggers(
         &mut self,
         upd: &UpdateStmt,
+        // The write of an UPDATE whose rows are already evaluated.
+        evaluated: Option<&pockettsql_binder::BoundWrite>,
         outputs: &mut Vec<ExecOutput>,
     ) -> Result<(), SqlError> {
+        let bind = |upd: &UpdateStmt, s: &Self| match evaluated {
+            Some(write) => Ok(write.clone()),
+            None => bind_update(upd, &s.conn, s),
+        };
         if !upd.xml_modifies.is_empty() {
             let tm = self.resolve_user_table(&upd.target)?;
             let key = tm.storage_rowid()?;
@@ -1083,7 +1009,7 @@ impl Session {
             if !upd.assignments.is_empty() {
                 let mut upd_reg = upd.clone();
                 upd_reg.xml_modifies.clear();
-                let bound_reg = bind_update(&upd_reg, &self.conn, self)?;
+                let bound_reg = bind(&upd_reg, self)?;
                 return self.run_bound_write(&bound_reg, outputs);
             }
             self.rowcount = modified as i32;
@@ -1123,7 +1049,7 @@ impl Session {
         }
         let meta_opt = self.has_active_triggers(&upd.target, TriggerEvent::Update)?;
         if upd.output.is_none() && meta_opt.is_none() {
-            let bound = bind_update(upd, &self.conn, self)?;
+            let bound = bind(upd, self)?;
             return self.run_bound_write(&bound, outputs);
         }
 
@@ -1134,7 +1060,7 @@ impl Session {
         };
         let mut upd_no_out = upd.clone();
         upd_no_out.output = None;
-        let bound_no_out = bind_update(&upd_no_out, &self.conn, self)?;
+        let bound_no_out = bind(&upd_no_out, self)?;
         let output = if has_triggers {
             TransitionOutput::for_trigger(self, upd.output.as_ref(), &meta, TriggerEvent::Update)?
         } else {

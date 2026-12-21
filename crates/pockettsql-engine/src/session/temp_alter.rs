@@ -99,11 +99,19 @@ fn chain(errors: Vec<SqlError>) -> Option<SqlError> {
 /// A change of type that keeps every value and every dependent key valid.
 fn widens(old: &SqlType, new: &SqlType) -> bool {
     use SqlType::{NVarChar, VarBinary, VarChar};
-    let grows = |a: &Option<_>, b: &Option<_>| b.is_none_or(|b| a.is_some_and(|a| a <= b));
+    let grows = |a: &Option<_>, b: &Option<_>| a == b || a.zip(*b).is_some_and(|(a, b)| a <= b);
     match (old, new) {
         (VarChar(a), VarChar(b)) | (NVarChar(a), NVarChar(b)) | (VarBinary(a), VarBinary(b)) => grows(a, b),
         _ => old == new,
     }
+}
+
+#[derive(Clone, Copy)]
+enum Dependent {
+    Key,
+    /// A default or CHECK constraint.
+    Value,
+    Computed,
 }
 
 struct Edit {
@@ -120,7 +128,7 @@ impl Edit {
     }
 
     /// Objects that use a column, in the order in which the server names them.
-    fn dependents(&self, session: &Session, column: &str) -> Vec<String> {
+    fn dependents(&self, session: &Session, column: &str) -> Vec<(Dependent, String)> {
         let columns = &self.definition.columns;
         let others: Vec<ColumnDef> = columns.iter().filter(|c| !same(&c.name, column)).cloned().collect();
         let uses = |expr: &Expr| temp_expression_sql(expr, &others, &session.conn).is_err()
@@ -133,42 +141,45 @@ impl Edit {
                 _ => false,
             });
             if keyed || index.included_columns.iter().any(|c| same(c, column)) || index.where_clause.as_ref().is_some_and(uses) {
-                found.push(format!("The index '{}' is dependent on column '{column}'.", index.name));
+                found.push((Dependent::Key, format!("The index '{}' is dependent on column '{column}'.", index.name)));
             }
         }
         let object = |name: &Option<String>| format!(
             "The object '{}' is dependent on column '{column}'.", name.as_deref().unwrap_or_default());
         for c in columns {
             let own = same(&c.name, column);
-            if own && c.is_primary_key { found.push(object(&c.pk_constraint_name)); }
-            if own && c.is_unique { found.push(object(&c.uq_constraint_name)); }
+            if own && c.is_primary_key { found.push((Dependent::Key, object(&c.pk_constraint_name))); }
+            if own && c.is_unique { found.push((Dependent::Key, object(&c.uq_constraint_name))); }
             if own && c.default.is_some() {
-                found.push(object(&c.default_metadata.as_ref().and_then(|d| d.name.clone())));
+                found.push((Dependent::Value, object(&c.default_metadata.as_ref().and_then(|d| d.name.clone()))));
             }
-            if c.check_expr.as_ref().is_some_and(uses) { found.push(object(&c.check_constraint_name)); }
+            if c.check_expr.as_ref().is_some_and(uses) { found.push((Dependent::Value, object(&c.check_constraint_name))); }
         }
         for constraint in &self.definition.constraints {
             match constraint {
                 TableConstraint::PrimaryKey { name, columns, .. } | TableConstraint::Unique { name, columns, .. }
-                    if columns.iter().any(|c| same(c, column)) => found.push(object(name)),
-                TableConstraint::Check { name, expr } if uses(expr) => found.push(object(name)),
+                    if columns.iter().any(|c| same(c, column)) => found.push((Dependent::Key, object(name))),
+                TableConstraint::Check { name, expr } if uses(expr) => found.push((Dependent::Value, object(name))),
                 _ => {}
             }
         }
         for c in columns {
             if c.computed_expr.as_ref().is_some_and(uses) {
-                found.push(format!("The column '{}' is dependent on column '{column}'.", c.name));
+                found.push((Dependent::Computed, format!("The column '{}' is dependent on column '{column}'.", c.name)));
             }
         }
         found
     }
 
-    fn require_independent(&self, session: &Session, action: &str, column: &str) -> Result<(), SqlError> {
-        let mut errors: Vec<_> = self.dependents(session, column).into_iter()
-            .map(|message| SqlError::new(5074, 16, 1, message)).collect();
-        if errors.is_empty() {
+    fn require_independent(
+        &self, session: &Session, action: &str, column: &str, blocks: impl Fn(Dependent) -> bool,
+    ) -> Result<(), SqlError> {
+        let dependents = self.dependents(session, column);
+        if !dependents.iter().any(|(kind, _)| blocks(*kind)) {
             return Ok(());
         }
+        let mut errors: Vec<_> = dependents.into_iter()
+            .map(|(_, message)| SqlError::new(5074, 16, 1, message)).collect();
         errors.push(SqlError::new(4922, 16, 9, format!(
             "ALTER TABLE {action} COLUMN {column} failed because one or more objects access this column.")));
         chain(errors).map_or(Ok(()), Err)
@@ -281,7 +292,7 @@ impl Edit {
                 let Some(i) = self.position(name) else {
                     return if *if_exists { Ok(()) } else { Err(missing("DROP", name, table)) };
                 };
-                self.require_independent(session, "DROP", name)?;
+                self.require_independent(session, "DROP", name, |_| true)?;
                 self.definition.columns.remove(i);
                 self.origins.remove(i);
                 Ok(())
@@ -290,9 +301,13 @@ impl Edit {
                 let i = self.position(&column.name).ok_or_else(|| missing("ALTER", &column.name, table))?;
                 let (new_type, _) = resolve_sql_type_alias(&session.conn, &column.sql_type)?;
                 let (old_type, _) = resolve_sql_type_alias(&session.conn, &self.definition.columns[i].sql_type)?;
-                if !widens(&old_type, &new_type) {
-                    self.require_independent(session, "ALTER", &column.name)?;
-                }
+                let widens = widens(&old_type, &new_type);
+                let rejects_null = column.nullable == Some(false) && self.definition.columns[i].nullable != Some(false);
+                self.require_independent(session, "ALTER", &column.name, |kind| match kind {
+                    Dependent::Key => !widens || rejects_null,
+                    Dependent::Value => !widens,
+                    Dependent::Computed => true,
+                })?;
                 let target = &mut self.definition.columns[i];
                 target.sql_type = column.sql_type.clone();
                 target.nullable = column.nullable.or(Some(target.nullable != Some(false)));
@@ -321,6 +336,26 @@ impl Edit {
 impl Session {
     pub(super) fn temp_table_by_storage(&self, physical: &str) -> Option<&TableMeta> {
         self.temp_tables.values().find(|t| t.physical_name == physical)
+    }
+
+    pub(super) fn temp_clustered_key(&self, table: &TableMeta) -> Vec<String> {
+        let Some(definition) = self.temp_definitions.get(&table.physical_name) else {
+            return Vec::new();
+        };
+        if let Some(index) = definition.indexes.iter().rev().find(|i| i.clustered) {
+            return index_columns(index);
+        }
+        let explicit = definition.columns.iter().find(|c| c.uq_clustered).map(|c| vec![c.name.clone()])
+            .or_else(|| definition.constraints.iter().find_map(|c| match c {
+                TableConstraint::Unique { columns, clustered: Some(true), .. } => Some(columns.clone()),
+                _ => None,
+            }));
+        explicit.or_else(|| {
+            definition.columns.iter().find(|c| c.is_primary_key && c.pk_clustered != Some(false)).map(|c| vec![c.name.clone()])
+        }).or_else(|| definition.constraints.iter().find_map(|c| match c {
+            TableConstraint::PrimaryKey { columns, clustered, .. } if *clustered != Some(false) => Some(columns.clone()),
+            _ => None,
+        })).unwrap_or_default()
     }
 
     /// Columns of unique keys, and whether a filter belongs to one of the keys.

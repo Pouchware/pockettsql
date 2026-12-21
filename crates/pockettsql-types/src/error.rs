@@ -143,7 +143,11 @@ impl SqlError {
         )
     }
 
+    /// A negative level is a variable in an UPDATE. Its value is the state.
     pub fn truncation(level: i32, table: &str, column: &str, prefix: &str) -> Self {
+        if let Ok(state @ 1..) = u8::try_from(-level) {
+            return Self::new(8152, 16, state, "String or binary data would be truncated.");
+        }
         if level < 150 {
             return Self::new(8152, 16, 30, "String or binary data would be truncated.");
         }

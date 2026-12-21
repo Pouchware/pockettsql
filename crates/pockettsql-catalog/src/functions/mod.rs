@@ -96,6 +96,8 @@ pub struct SessionRuntimeInfo {
     pub language: String,
     pub options_bitmask: i32,
     pub write_candidates: Vec<WriteCandidate>,
+    /// Values that the current UPDATE has assigned to variables.
+    pub running_values: Vec<Option<rusqlite::types::Value>>,
 }
 
 #[derive(Debug, Clone)]
@@ -175,6 +177,7 @@ impl Default for SessionRuntimeInfo {
             ansi_defaults: false,
             language: "us_english".into(),
             write_candidates: Vec::new(),
+            running_values: Vec::new(),
             options_bitmask: 8 | 16 | 32 | 64 | 256 | 1024 | 4096,
         }
     }

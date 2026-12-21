@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use pockettsql_binder::{
-    BindContext, ScopeColumn, bind_select, checked_assignment, lower_expr, sql_value_to_sqlite_param, sqlite_ident,
+    BindContext, Clause, ScopeColumn, column_default, lower_in, bind_select, checked_assignment, lower_expr, sql_value_to_sqlite_param, sqlite_ident,
     sqlite_value_to_sql_value,
 };
 use pockettsql_catalog::TableMeta;
@@ -562,7 +562,12 @@ fn evaluate_merge_update(
             .position(|c| c.name.eq_ignore_ascii_case(col_name))
             .ok_or_else(|| SqlError::invalid_column(col_name))?;
         let col = &tgt_meta.columns[cidx];
-        let be = lower_expr(expr, &mut ctx, &scope)?;
+        if matches!(expr, Expr::Default) {
+            eval_proj.push(column_default(col, tgt_meta, &mut ctx)?.unwrap_or_else(|| "NULL".into()));
+            target_col_indices.push(cidx);
+            continue;
+        }
+        let be = lower_in(Clause::Set, expr, &mut ctx, &scope)?;
         eval_proj.push(checked_assignment(be, &col.sql_type, &tgt_meta.schema_name,
             &tgt_meta.table_name, &col.name, &mut ctx)?);
         target_col_indices.push(cidx);
@@ -693,7 +698,11 @@ fn evaluate_merge_insert(
             eval_proj.push("zeroblob(8)".into());
             continue;
         }
-        let be = lower_expr(v, &mut ctx, &scope)?;
+        if matches!(v, Expr::Default) {
+            eval_proj.push(column_default(col, tgt_meta, &mut ctx)?.unwrap_or_else(|| "NULL".into()));
+            continue;
+        }
+        let be = lower_in(Clause::Values, v, &mut ctx, &scope)?;
         eval_proj.push(checked_assignment(be, &col.sql_type, &tgt_meta.schema_name,
             &tgt_meta.table_name, &col.name, &mut ctx)?);
     }

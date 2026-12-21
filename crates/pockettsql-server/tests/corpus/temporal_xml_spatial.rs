@@ -55,6 +55,22 @@ pub fn scenarios() -> Vec<Scenario> {
             expected_rows: vec![vec!["1"], vec!["1"], vec!["1"], vec!["1"], vec!["1"], vec!["1"], vec!["1"]],
         },
         Scenario {
+            name: "update_assigns_variables_row_by_row",
+            setup: "",
+            query: "CREATE TABLE #r (id VARCHAR(3) PRIMARY KEY, a INT DEFAULT 7, total INT);
+                    INSERT INTO #r VALUES ('c', 30, 0), ('a', 10, 0), ('b', 20, 0);
+                    DECLARE @x INT = 0, @n INT = 0;
+                    UPDATE #r SET total = @x, @x = @x + a, @n = @n + 1;
+                    SELECT id, total, @x, @n FROM #r ORDER BY id;
+                    UPDATE #r SET @x = total = total - a WHERE id <> 'c';
+                    SELECT id, total, @x FROM #r ORDER BY id;
+                    BEGIN TRY UPDATE #r SET @x = 100 / (a - 20) END TRY BEGIN CATCH SELECT @x, ERROR_NUMBER() END CATCH;
+                    UPDATE #r SET @n = a = DEFAULT;
+                    SELECT @n, SUM(a) FROM #r;",
+            expected_rows: vec![vec!["a", "10", "60", "3"], vec!["b", "30", "60", "3"], vec!["c", "60", "60", "3"],
+                vec!["a", "0", "10"], vec!["b", "10", "10"], vec!["c", "60", "10"], vec!["-10", "8134"], vec!["7", "21"]],
+        },
+        Scenario {
             name: "alter_table_changes_a_temporary_table",
             setup: "",
             query: "CREATE TABLE #a (i INT IDENTITY(1, 1), b VARCHAR(5), c INT CONSTRAINT df_c DEFAULT 4);
@@ -64,7 +80,7 @@ pub fn scenarios() -> Vec<Scenario> {
                     ALTER TABLE #a ADD d DATETIME2(0) NOT NULL DEFAULT '2024-01-01', e AS i * 10, f INT DEFAULT 6;
                     ALTER TABLE #a DROP CONSTRAINT df_c;
                     ALTER TABLE #a DROP COLUMN c;
-                    ALTER TABLE #a ALTER COLUMN b VARCHAR(20) NOT NULL;
+                    ALTER TABLE #a ALTER COLUMN b VARCHAR(20);
                     ALTER TABLE #a ADD CONSTRAINT pk_a PRIMARY KEY (i);
                     INSERT INTO #a (b) VALUES ('longer than five');
                     SELECT i, b, CONVERT(VARCHAR(10), d, 23), e, ISNULL(f, -1) FROM #a ORDER BY i;

@@ -127,6 +127,34 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// The operator and value that follow a column in a SET list.
+    fn parse_column_value(&mut self, current: Expr) -> Result<Expr, SqlError> {
+        let op = self.parse_assign_op()?;
+        let value = if op.is_none() && self.eat_kw("DEFAULT") { Expr::Default } else { self.parse_expr()? };
+        Ok(Self::assigned_value(op, current, value))
+    }
+
+    /// The column in `@name = column = value`. A comparison is not a value in
+    /// T-SQL, so an operator after the first name decides.
+    fn eat_assigned_column(&mut self) -> Result<Option<(Option<String>, String)>, SqlError> {
+        let start = self.pos;
+        if !matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Ident(_) | TokenKind::QuotedIdent(_))) {
+            return Ok(None);
+        }
+        let mut column = (None, self.parse_identifier()?);
+        if self.eat_tok(&TokenKind::Dot) {
+            let Ok(name) = self.parse_identifier() else {
+                self.pos = start;
+                return Ok(None);
+            };
+            column = (Some(column.1), name);
+        }
+        let operator = self.pos;
+        let assigns = self.parse_assign_op().is_ok();
+        self.pos = if assigns { operator } else { start };
+        Ok(assigns.then_some(column))
+    }
+
     pub(super) fn parse_update(&mut self) -> Result<UpdateStmt, SqlError> {
         self.expect_kw("UPDATE")?;
         let top = self.parse_top_clause()?;
@@ -144,10 +172,21 @@ impl<'a> Parser<'a> {
             }) = self.peek().cloned()
             {
                 self.advance();
+                let mark = self.pos;
                 let op = self.parse_assign_op()?;
-                let val = self.parse_expr()?;
-                let val = Self::assigned_value(op, Expr::Var(v.clone()), val);
-                var_assignments.push((v, val));
+                if let Some((prefix, column)) = self.eat_assigned_column()? {
+                    if op.is_some() {
+                        self.pos = mark;
+                        return Err(self.unexpected());
+                    }
+                    let value = self.parse_column_value(Expr::Ident(column.clone()))?;
+                    assignments.push((column.clone(), value.clone()));
+                    var_assignments.push(VarAssignment { name: v, column: Some(column), prefix, value });
+                } else {
+                    let val = self.parse_expr()?;
+                    let value = Self::assigned_value(op, Expr::Var(v.clone()), val);
+                    var_assignments.push(VarAssignment { name: v, column: None, prefix: None, value });
+                }
                 if !self.eat_tok(&TokenKind::Comma) {
                     break;
                 }
@@ -212,13 +251,7 @@ impl<'a> Parser<'a> {
                     }
                 }
             }
-            let compound_op = self.parse_assign_op()?;
-            let rhs = if compound_op.is_none() && self.eat_kw("DEFAULT") {
-                Expr::Default
-            } else {
-                self.parse_expr()?
-            };
-            let val = Self::assigned_value(compound_op, Expr::Ident(col.clone()), rhs);
+            let val = self.parse_column_value(Expr::Ident(col.clone()))?;
             assignments.push((col, val));
             if !self.eat_tok(&TokenKind::Comma) && !self.check_kw("CONSTRAINT") {
                 break;
@@ -319,7 +352,7 @@ impl<'a> Parser<'a> {
                 };
                 self.expect_kw("THEN")?;
                 if by_source {
-                    let action = self.parse_merge_matched_action()?;
+                    let action = self.parse_merge_matched_action(target_alias.as_deref().unwrap_or(target.table_name()))?;
                     when_clauses.push(MergeWhen::NotMatchedBySource { condition, action });
                 } else {
                     self.expect_kw("INSERT")?;
@@ -335,7 +368,7 @@ impl<'a> Parser<'a> {
                     let mut values = Vec::new();
                     if !self.check_tok(&TokenKind::RParen) {
                         loop {
-                            values.push(self.parse_expr()?);
+                            values.push(if self.eat_kw("DEFAULT") { Expr::Default } else { self.parse_expr()? });
                             if !self.eat_tok(&TokenKind::Comma) {
                                 break;
                             }
@@ -355,7 +388,7 @@ impl<'a> Parser<'a> {
                     None
                 };
                 self.expect_kw("THEN")?;
-                let action = self.parse_merge_matched_action()?;
+                let action = self.parse_merge_matched_action(target_alias.as_deref().unwrap_or(target.table_name()))?;
                 when_clauses.push(MergeWhen::Matched { condition, action });
             }
         }
@@ -390,7 +423,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    pub(super) fn parse_merge_matched_action(&mut self) -> Result<MergeMatchedAction, SqlError> {
+    pub(super) fn parse_merge_matched_action(&mut self, target: &str) -> Result<MergeMatchedAction, SqlError> {
         if self.eat_kw("DELETE") {
             return Ok(MergeMatchedAction::Delete);
         }
@@ -402,8 +435,9 @@ impl<'a> Parser<'a> {
             if self.eat_tok(&TokenKind::Dot) {
                 col = self.parse_identifier()?;
             }
-            self.expect_tok(&TokenKind::Eq)?;
-            let val = self.parse_expr()?;
+            // The source can have a column with the same name.
+            let current = Expr::CompoundIdent(vec![target.to_owned(), col.clone()]);
+            let val = self.parse_column_value(current)?;
             sets.push((col, val));
             if !self.eat_tok(&TokenKind::Comma) && !self.check_kw("CONSTRAINT") {
                 break;

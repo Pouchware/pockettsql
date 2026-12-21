@@ -1073,6 +1073,17 @@ pub enum PermKind {
     Revoke,
 }
 
+/// `@name = value` or `@name = column = value` in the SET list of an UPDATE.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VarAssignment {
+    pub name: String,
+    /// The column that receives the same value. It is also in `assignments`.
+    pub column: Option<String>,
+    /// A qualified column is an error at execution.
+    pub prefix: Option<String>,
+    pub value: Expr,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct UpdateStmt {
     pub ctes: Vec<Cte>,
@@ -1080,7 +1091,7 @@ pub struct UpdateStmt {
     pub target: ObjectName,
     pub alias: Option<String>,
     pub assignments: Vec<(String, Expr)>,
-    pub var_assignments: Vec<(String, Expr)>,
+    pub var_assignments: Vec<VarAssignment>,
     pub xml_modifies: Vec<(String, String)>,
     pub output: Option<OutputClause>,
     pub from: Vec<TableRef>,

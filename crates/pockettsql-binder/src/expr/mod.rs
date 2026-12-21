@@ -14,6 +14,7 @@ mod functions;
 mod helpers;
 
 use functions::*;
+pub(crate) use functions::{group_by_expression_error, nested_aggregate_error};
 pub use helpers::text_source;
 pub(crate) use helpers::{collation_conflict, text_semantics, projected_collation, text_input};
 pub use helpers::{
@@ -507,8 +508,9 @@ fn lower_value(
         Expr::Var(name) => {
             let (ty, val) = ctx.resolve_var(name)?;
             let idx = ctx.push_var_param(name, val);
+            let slot = ctx.running.as_ref().and_then(|slots| slots.get(&name.to_ascii_lowercase()));
             Ok(BoundExpr {
-                sql: format!("?{idx}"),
+                sql: slot.map_or_else(|| format!("?{idx}"), |slot| format!("tsql_running({slot}, ?{idx})")),
                 sql_type: ty,
                 nullable: true,
             })

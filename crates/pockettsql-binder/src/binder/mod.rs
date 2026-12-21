@@ -29,7 +29,7 @@ mod select;
 
 pub use describe::{describe_undeclared_parameters, describe_undeclared_parameters_with_conn, infer_param_type_from_expr};
 pub(crate) use dml::bind_default_assignment;
-pub use dml::{simple_insert_operands, bind_bulk_rows, bind_row_transition, bind_insert_transition, validate_insert_output, validate_write_columns, bind_output_into, bind_row_insert, bind_delete, bind_insert, bind_insert_with_identity, checked_assignment, bind_update};
+pub use dml::{column_default, simple_insert_operands, bind_bulk_rows, bind_row_transition, bind_insert_transition, validate_insert_output, validate_write_columns, bind_output_into, bind_row_insert, bind_delete, bind_insert, bind_insert_with_identity, checked_assignment, bind_update, RunningUpdate, bind_running_update};
 pub use select::{
     bind_select, for_xml_spec, validate_inline_function, validate_view_projection, bind_select_into, CopiedIdentity, collect_rls_predicates, expr_is_raw_json, expr_is_raw_json_in_ctx, lower_select_with_ctx, select_json_col_flags,
 };
@@ -237,6 +237,33 @@ impl ProjectionSemantics {
 
 type RelationSemantics = HashMap<String, HashMap<String, ProjectionSemantics>>;
 
+/// Where an expression is. Aggregates and window functions are not valid in
+/// most places, and each place has its own error.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Clause {
+    /// A select list or ORDER BY.
+    Select,
+    Where,
+    On,
+    GroupBy,
+    Having,
+    Set,
+    Values,
+    Aggregate,
+    Window,
+    Top,
+}
+
+/// Lower an expression of the given clause.
+pub fn lower_in(
+    clause: Clause, expr: &Expr, ctx: &mut BindContext<'_>, scope: &[ScopeColumn],
+) -> Result<crate::expr::BoundExpr, SqlError> {
+    let outer = std::mem::replace(&mut ctx.clause, clause);
+    let result = lower_expr(expr, ctx, scope);
+    ctx.clause = outer;
+    result
+}
+
 pub struct BindContext<'a> {
     pub conn: &'a Connection,
     pub vars: &'a dyn SessionVarsView,
@@ -270,6 +297,14 @@ pub struct BindContext<'a> {
     pub relation_semantics: RelationSemantics,
     pub outer_semantics: Vec<RelationSemantics>,
     pub last_subquery_is_raw_json: bool,
+    /// Slots of the variables that an UPDATE assigns row by row. A subquery
+    /// reads the values from before the statement.
+    pub(crate) running: Option<HashMap<String, usize>>,
+    /// The part of the statement that contains the current expression.
+    pub clause: Clause,
+    /// The subquery belongs to a select list or HAVING, where an aggregate
+    /// over an outer column is valid.
+    pub(crate) in_projection: bool,
 }
 
 impl<'a> BindContext<'a> {
@@ -307,6 +342,9 @@ impl<'a> BindContext<'a> {
             relation_semantics: HashMap::new(),
             outer_semantics: Vec::new(),
             last_subquery_is_raw_json: false,
+            running: None,
+            clause: Clause::Select,
+            in_projection: false,
         }
     }
 
@@ -639,7 +677,7 @@ pub struct SingleInsertInput {
     pub sql: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Default, Debug, Clone)]
 pub struct BoundWrite {
     pub single_input: Option<std::sync::Arc<SingleInsertInput>>,
     pub sql: String,

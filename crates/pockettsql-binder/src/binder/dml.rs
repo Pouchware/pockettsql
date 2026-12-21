@@ -205,7 +205,7 @@ pub fn bind_insert_with_identity(
 // Explicit DEFAULT, missing columns and bulk NULL substitution must
 // resolve the same expression. Older catalogs stored Debug text, which is
 // never executable. Recover the physical default or fail explicitly.
-fn column_default(col: &ColumnCatalogMeta, meta: &TableMeta, ctx: &mut BindContext<'_>) -> Result<Option<String>, SqlError> {
+pub fn column_default(col: &ColumnCatalogMeta, meta: &TableMeta, ctx: &mut BindContext<'_>) -> Result<Option<String>, SqlError> {
     let Some(def) = &col.default_expr else { return Ok(None) };
     bind_default_assignment(def, &col.name, &col.sql_type, meta, ctx).map(Some)
 }
@@ -326,7 +326,10 @@ fn lower_insert_source(
                             let be = lower_expr(expr, ctx, &[])?;
                             vals.push(Field::Ready(be.sql));
                         } else {
-                            let be = normalize_literal_for_column(expr, &col.sql_type, ctx, &[])?;
+                            ctx.clause = Clause::Values;
+                            let be = normalize_literal_for_column(expr, &col.sql_type, ctx, &[]);
+                            ctx.clause = Clause::Select;
+                            let be = be?;
                             common[i] = crate::expr::widen_branch_type(common[i].clone(), &be.sql_type);
                             vals.push(Field::Typed(be));
                         }
@@ -583,7 +586,7 @@ fn derived_update_filter(
 ) -> Result<String, SqlError> {
     let key = base.storage_rowid()?;
     let source_key = format!("{}.__tgt_rowid", sqlite_ident(alias));
-    let predicate = stmt.where_clause.as_ref().map(|w| lower_expr(w, ctx, scope)).transpose()?;
+    let predicate = stmt.where_clause.as_ref().map(|w| lower_in(Clause::Where, w, ctx, scope)).transpose()?;
     let mut filter = format!("__tgt.{key} = {source_key}");
     if stmt.top.is_some() || ctx.vars.rowcount_limit() > 0 {
         let mut source = format!("SELECT DISTINCT {source_key} FROM {from}");
@@ -603,6 +606,244 @@ pub fn bind_update(
     stmt: &UpdateStmt,
     conn: &Connection,
     vars: &dyn SessionVarsView,
+) -> Result<BoundWrite, SqlError> {
+    bind_update_rows(stmt, conn, vars, None)
+}
+
+/// An UPDATE that assigns variables. SQL Server evaluates each row in turn:
+/// first the variables in the order of the SET list, then the columns.
+pub struct RunningUpdate {
+    /// Reads the row key and the new column values. `/*order*/` marks the
+    /// place of an index hint when only the target is read.
+    pub sql: String,
+    pub params: Vec<SqlValue>,
+    pub target: TableMeta,
+    pub key: &'static str,
+    target_sql: String,
+    columns: Vec<String>,
+    steps: usize,
+    pub variables: Vec<(String, SqlType)>,
+    /// Variables, followed by the columns that share a value with one.
+    pub slots: usize,
+}
+
+impl RunningUpdate {
+    /// The position of the first column value in a row.
+    pub fn sql_values_start(&self) -> usize {
+        1 + self.steps
+    }
+
+    pub fn column_count(&self) -> usize {
+        self.columns.len()
+    }
+
+    /// Write the values that were collected in `temp.<capture>(rid, c0, ...)`.
+    pub fn write(&self, capture: &str) -> BoundWrite {
+        let Self { target_sql, key, .. } = self;
+        // The lock probe takes the text after the first " WHERE ".
+        let mut sets = self.columns.iter().enumerate().map(|(i, column)| {
+            format!("{column} = (SELECT c{i} FROM temp.{capture}\nWHERE rid = {target_sql}.{key})")
+        }).collect::<Vec<_>>().join(", ");
+        if sets.is_empty() {
+            // The server updates each row, although no column changes.
+            sets = format!("{key} = {key}");
+        }
+        BoundWrite {
+            single_input: None,
+            sql: format!("UPDATE {target_sql} SET {sets} WHERE {key} IN (SELECT rid FROM temp.{capture})"),
+            params: Vec::new(),
+            param_origins: Vec::new(),
+            has_volatile_sysvar: false,
+            output_columns: Vec::new(),
+            output_into: None,
+            assignments_fit: false,
+            track_identity: false,
+        }
+    }
+}
+
+pub fn bind_running_update(
+    stmt: &UpdateStmt, conn: &Connection, vars: &dyn SessionVarsView,
+) -> Result<RunningUpdate, SqlError> {
+    let mut plan = None;
+    bind_update_rows(stmt, conn, vars, Some(&mut plan))?;
+    plan.ok_or_else(|| SqlError::internal("Missing UPDATE row plan."))
+}
+
+/// The variable must have the type of the column in `@name = column = value`.
+fn check_shared_type(variable: &SqlType, column: &ColumnCatalogMeta) -> Result<(), SqlError> {
+    let (from, to, name) = (&column.sql_type, variable, &column.name);
+    if from.sql_server_name() != to.sql_server_name() {
+        return Err(SqlError::new(425, 16, 1, format!(
+            "Data type {} of receiving variable is not equal to the data type {} of column '{name}'.",
+            to.sql_server_name(), from.sql_server_name())));
+    }
+    let length = |ty: &SqlType| match ty {
+        SqlType::Char(n) | SqlType::NChar(n) | SqlType::Binary(n)
+        | SqlType::VarChar(Some(n)) | SqlType::NVarChar(Some(n)) | SqlType::VarBinary(Some(n)) => Some(i32::from(*n)),
+        // The server reports this number for a MAX column.
+        SqlType::VarChar(None) | SqlType::NVarChar(None) | SqlType::VarBinary(None) => Some(8100),
+        _ => None,
+    };
+    if let (Some(variable), Some(column)) = (length(to), length(from)) && variable < column {
+        return Err(SqlError::new(426, 16, 1, format!(
+            "The length {variable} of the receiving variable is less than the length {column} of the column '{name}'.")));
+    }
+    let loses = match (from, to) {
+        (SqlType::Decimal { precision: p, scale: s }, SqlType::Decimal { precision: vp, scale: vs })
+        | (SqlType::Numeric { precision: p, scale: s }, SqlType::Numeric { precision: vp, scale: vs }) =>
+            vs < s || vp - vs < p - s,
+        (SqlType::DateTime2(s), SqlType::DateTime2(vs)) | (SqlType::Time(s), SqlType::Time(vs))
+        | (SqlType::DateTimeOffset(s), SqlType::DateTimeOffset(vs)) => vs < s,
+        _ => false,
+    };
+    if loses {
+        return Err(SqlError::new(4187, 16, 1, format!(
+            "Data type {} of receiving variable cannot store all values of the data type {} of column '{name}' without data loss.",
+            to.sql_server_name(), from.sql_server_name())));
+    }
+    Ok(())
+}
+
+struct SetTarget<'a> {
+    meta: &'a TableMeta,
+    /// The names in a truncation error.
+    schema: &'a str,
+    name: &'a str,
+    encrypted: std::collections::HashSet<String>,
+}
+
+/// The rows that an UPDATE reads.
+struct UpdateRows<'a> {
+    prefix: &'a str,
+    /// Qualifies the key of the target.
+    row: &'a str,
+    /// The target and every other relation.
+    from: &'a str,
+    /// Empty, or starts with WHERE.
+    filter: &'a str,
+}
+
+/// The new values of an UPDATE, in SET-list order.
+struct SetList<'a> {
+    stmt: &'a UpdateStmt,
+    columns: Vec<String>,
+    values: Vec<String>,
+    steps: Vec<String>,
+    variables: Vec<(String, SqlType)>,
+    /// The slot that holds the value of a column shared with a variable.
+    shared: HashMap<String, usize>,
+}
+
+impl<'a> SetList<'a> {
+    fn bind(
+        stmt: &'a UpdateStmt, running: bool, into: &SetTarget<'_>, scope: &[ScopeColumn], ctx: &mut BindContext<'_>,
+        column: impl Fn(&str) -> Option<ColumnCatalogMeta>,
+    ) -> Result<Self, SqlError> {
+        ctx.clause = Clause::Set;
+        let mut list = Self {
+            stmt, columns: Vec::new(), values: Vec::new(), steps: Vec::new(), variables: Vec::new(), shared: HashMap::new(),
+        };
+        let resolve = |name: &str| {
+            let meta = column(name).ok_or_else(|| SqlError::invalid_column(name))?;
+            meta.validate_update()?;
+            Ok::<_, SqlError>(meta)
+        };
+        let assign = |expr: &Expr, meta: &ColumnCatalogMeta, ctx: &mut BindContext<'_>| {
+            if matches!(expr, Expr::Default) {
+                return Ok(column_default(meta, into.meta, ctx)?.unwrap_or_else(|| "NULL".to_owned()));
+            }
+            if into.encrypted.contains(&meta.name.to_ascii_lowercase()) {
+                return Ok(lower_expr(expr, ctx, scope)?.sql);
+            }
+            let value = normalize_literal_for_column(expr, &meta.sql_type, ctx, scope)?;
+            checked_assignment(value, &meta.sql_type, into.schema, into.name, &meta.name, ctx)
+        };
+        if running {
+            let mut slots = HashMap::new();
+            for v in &stmt.var_assignments {
+                let (ty, _) = ctx.resolve_var(&v.name)?;
+                let key = v.name.to_ascii_lowercase();
+                if !slots.contains_key(&key) {
+                    slots.insert(key.clone(), list.variables.len());
+                    list.variables.push((key, ty));
+                }
+            }
+            ctx.running = Some(slots.clone());
+            for v in &stmt.var_assignments {
+                let slot = slots[&v.name.to_ascii_lowercase()];
+                let ty = list.variables[slot].1.clone();
+                let value = if let Some(name) = &v.column {
+                    if let Some(prefix) = &v.prefix {
+                        return Err(SqlError::new(107, 15, 1, format!(
+                            "The column prefix '{prefix}' does not match with a table name or alias name used in the query.")));
+                    }
+                    let meta = resolve(name)?;
+                    check_shared_type(&ty, &meta)?;
+                    let shared = list.variables.len() + list.shared.len();
+                    list.shared.insert(meta.name.to_ascii_lowercase(), shared);
+                    let value = assign(&v.value, &meta, ctx)?;
+                    let stored = crate::expr::BoundExpr { sql: value, sql_type: meta.sql_type.clone(), nullable: true };
+                    format!("tsql_running_set({shared}, {})", variable_value(stored, &ty, ctx)?)
+                } else {
+                    let value = normalize_literal_for_column(&v.value, &ty, ctx, scope)?;
+                    variable_value(value, &ty, ctx)?
+                };
+                list.steps.push(format!("tsql_running_set({slot}, {value})"));
+            }
+        }
+        for (name, expr) in &stmt.assignments {
+            let meta = resolve(name)?;
+            let value = match list.shared.get(&meta.name.to_ascii_lowercase()) {
+                Some(slot) => format!("tsql_running({slot}, NULL)"),
+                None => assign(expr, &meta, ctx)?,
+            };
+            list.columns.push(sqlite_ident(&meta.name));
+            list.values.push(value);
+        }
+        ctx.running = None;
+        ctx.clause = Clause::Select;
+        Ok(list)
+    }
+
+    fn sql(&self) -> String {
+        self.columns.iter().zip(&self.values).map(|(c, v)| format!("{c} = {v}")).collect::<Vec<_>>().join(", ")
+    }
+
+    fn plan(
+        self, rows: &UpdateRows<'_>, target_sql: String, target: TableMeta, ctx: BindContext<'_>,
+    ) -> Result<RunningUpdate, SqlError> {
+        let UpdateRows { prefix, row, from, filter } = rows;
+        debug_assert!(!self.stmt.var_assignments.is_empty());
+        let key = target.storage_rowid()?;
+        // SQLite evaluates result columns from left to right.
+        let list = std::iter::once(format!("{row}.{key}")).chain(self.steps.iter().cloned()).chain(self.values.iter().cloned())
+            .collect::<Vec<_>>().join(", ");
+        Ok(RunningUpdate {
+            sql: format!("{prefix}SELECT {list} FROM {from}{filter}"),
+            params: ctx.params,
+            target,
+            key,
+            target_sql,
+            slots: self.variables.len() + self.shared.len(),
+            columns: self.columns,
+            steps: self.steps.len(),
+            variables: self.variables,
+        })
+    }
+}
+
+/// A variable in an UPDATE rejects a value that is too long. SET truncates it.
+fn variable_value(value: crate::expr::BoundExpr, ty: &SqlType, ctx: &mut BindContext<'_>) -> Result<String, SqlError> {
+    let state = if matches!(ty, SqlType::Binary(_) | SqlType::VarBinary(_)) { 11 } else { 14 };
+    assignment_sql(value, ty, "", "", -state, ctx)
+}
+
+fn bind_update_rows(
+    stmt: &UpdateStmt,
+    conn: &Connection,
+    vars: &dyn SessionVarsView,
+    running: Option<&mut Option<RunningUpdate>>,
 ) -> Result<BoundWrite, SqlError> {
     validate_write_columns(stmt.assignments.iter().map(|(name, _)| name))?;
     let mut ctx = BindContext::new(conn, vars);
@@ -666,27 +907,23 @@ pub fn bind_update(
             from_list.push(fs);
             scope.extend(sc);
         }
-        let mut sets = Vec::with_capacity(stmt.assignments.len());
-        for (col_name, expr) in &stmt.assignments {
-            let cmeta = resolve_base_col_for_alias(cte_q, col_name, &base_meta, &target_cte.columns)
-                .ok_or_else(|| SqlError::invalid_column(col_name))?;
-            cmeta.validate_update()?;
-            let be = normalize_literal_for_column(expr, &cmeta.sql_type, &mut ctx, &scope)?;
-            let checked_sql = checked_assignment(
-                be,
-                &cmeta.sql_type,
-                "dbo",
-                &base_meta.table_name,
-                &cmeta.name,
-                &mut ctx,
-            )?;
-            sets.push(format!("{} = {}", sqlite_ident(&cmeta.name), checked_sql));
-        }
+        let set_target = SetTarget {
+            meta: &base_meta, schema: "dbo", name: &base_meta.table_name, encrypted: Default::default(),
+        };
+        let sets = SetList::bind(stmt, running.is_some(), &set_target, &scope, &mut ctx,
+            |name| resolve_base_col_for_alias(cte_q, name, &base_meta, &target_cte.columns).cloned())?;
         let from = from_list.join(", ");
         let filter = derived_update_filter(stmt, &base_meta, &cte_qual, &from, &scope, &mut ctx)?;
+        if let Some(plan) = running {
+            let source = format!("{from}, {base_phys} AS \"__tgt\"");
+            *plan = Some(sets.plan(&UpdateRows {
+                prefix: &cte_prefix, row: "\"__tgt\"", from: &source, filter: &format!(" WHERE {filter}"),
+            }, base_phys, base_meta, ctx)?);
+            return Ok(BoundWrite::default());
+        }
         let mut sql = format!(
             "{cte_prefix}UPDATE {base_phys} AS \"__tgt\" SET {} FROM {from} WHERE {filter}",
-            sets.join(", ")
+            sets.sql()
         );
         let mut output_into = None;
         let output_columns = if let Some(out) = &stmt.output {
@@ -752,27 +989,23 @@ pub fn bind_update(
                 from_list.push(fs);
                 scope.extend(sc);
             }
-            let mut sets = Vec::with_capacity(stmt.assignments.len());
-            for (col_name, expr) in &stmt.assignments {
-                let cmeta = resolve_base_col_for_alias(vq, col_name, &base_meta, &cv.columns)
-                    .ok_or_else(|| SqlError::invalid_column(col_name))?;
-                cmeta.validate_update()?;
-                let be = normalize_literal_for_column(expr, &cmeta.sql_type, &mut ctx, &scope)?;
-                let checked_sql = checked_assignment(
-                    be,
-                    &cmeta.sql_type,
-                    "dbo",
-                    &base_meta.table_name,
-                    &cmeta.name,
-                    &mut ctx,
-                )?;
-                sets.push(format!("{} = {}", sqlite_ident(&cmeta.name), checked_sql));
-            }
+            let set_target = SetTarget {
+                meta: &base_meta, schema: "dbo", name: &base_meta.table_name, encrypted: Default::default(),
+            };
+            let sets = SetList::bind(stmt, running.is_some(), &set_target, &scope, &mut ctx,
+                |name| resolve_base_col_for_alias(vq, name, &base_meta, &cv.columns).cloned())?;
             let from = from_list.join(", ");
             let filter = derived_update_filter(stmt, &base_meta, &view_qual, &from, &scope, &mut ctx)?;
+            if let Some(plan) = running {
+                let source = format!("{from}, {base_phys} AS \"__tgt\"");
+                *plan = Some(sets.plan(&UpdateRows {
+                prefix: &cte_prefix, row: "\"__tgt\"", from: &source, filter: &format!(" WHERE {filter}"),
+            }, base_phys, base_meta, ctx)?);
+                return Ok(BoundWrite::default());
+            }
             let sql = format!(
                 "{cte_prefix}UPDATE {base_phys} AS \"__tgt\" SET {} FROM {from} WHERE {filter}",
-                sets.join(", ")
+                sets.sql()
             );
             return Ok(BoundWrite {
                 single_input: None,
@@ -815,41 +1048,27 @@ pub fn bind_update(
             })
             .collect();
 
-        let mut sets = Vec::with_capacity(stmt.assignments.len());
-        for (col_name, expr) in &stmt.assignments {
-            let cmeta = cols
-                .iter()
-                .find(|c| c.name.eq_ignore_ascii_case(col_name))
-                .ok_or_else(|| SqlError::invalid_column(col_name))?;
-            cmeta.validate_update()?;
-            if enc_cols.contains_key(&cmeta.name.to_ascii_lowercase()) {
-                let be = lower_expr(expr, &mut ctx, &scope)?;
-                sets.push(format!("{} = {}", sqlite_ident(&cmeta.name), be.sql));
-            } else {
-                let be = normalize_literal_for_column(expr, &cmeta.sql_type, &mut ctx, &scope)?;
-                let checked_sql = checked_assignment(
-                    be,
-                    &cmeta.sql_type,
-                    stmt.target.schema_name().unwrap_or("dbo"),
-                    stmt.target.table_name(),
-                    &cmeta.name,
-                    &mut ctx,
-                )?;
-                sets.push(format!("{} = {}", sqlite_ident(&cmeta.name), checked_sql));
-            }
-        }
+        let find = |name: &str| cols.iter().find(|c| c.name.eq_ignore_ascii_case(name)).cloned();
+        let set_target = SetTarget {
+            meta: &target_meta,
+            schema: stmt.target.schema_name().unwrap_or("dbo"),
+            name: stmt.target.table_name(),
+            encrypted: enc_cols.keys().cloned().collect(),
+        };
+        let sets = SetList::bind(stmt, running.is_some(), &set_target, &scope, &mut ctx, find)?;
 
         let target_oid = target_meta.object_id;
-        let rls_conds = collect_rls_predicates(&[(Some(target_qual.clone()), target_meta)], &scope, &mut ctx)?;
+        let rls_conds = collect_rls_predicates(&[(Some(target_qual.clone()), target_meta.clone())], &scope, &mut ctx)?;
 
-        let mut sql = format!("{cte_prefix}UPDATE {phys} SET {}", sets.join(", "));
+        let mut sql = format!("{cte_prefix}UPDATE {phys} SET {}", sets.sql());
+        let filter_start = sql.len();
         let rc = ctx.vars.rowcount_limit();
         if stmt.top.is_some() || rc > 0 {
             let key = pockettsql_catalog::schema::storage_rowid(cols.iter().map(|c| c.name.as_str()))?;
             let mut sub = format!("SELECT {key} FROM {phys}");
             let mut sub_where = Vec::new();
             if let Some(w) = &stmt.where_clause {
-                let bw = lower_expr(w, &mut ctx, &scope)?;
+                let bw = lower_in(Clause::Where, w, &mut ctx, &scope)?;
                 sub_where.push(bw.sql);
             }
             sub_where.extend(rls_conds);
@@ -861,13 +1080,21 @@ pub fn bind_update(
         } else {
             let mut w_parts = Vec::new();
             if let Some(w) = &stmt.where_clause {
-                let bw = lower_expr(w, &mut ctx, &scope)?;
+                let bw = lower_in(Clause::Where, w, &mut ctx, &scope)?;
                 w_parts.push(bw.sql);
             }
             w_parts.extend(rls_conds);
             if !w_parts.is_empty() {
                 sql.push_str(&format!(" WHERE {}", w_parts.join(" AND ")));
             }
+        }
+
+        if let Some(plan) = running {
+            let source = format!("{phys} /*order*/");
+            *plan = Some(sets.plan(&UpdateRows {
+                prefix: &cte_prefix, row: &phys, from: &source, filter: &sql[filter_start..],
+            }, phys.clone(), target_meta, ctx)?);
+            return Ok(BoundWrite::default());
         }
 
         let mut output_into = None;
@@ -905,36 +1132,29 @@ pub fn bind_update(
         .map(|(q, m)| (Some(q.clone()), m.clone()))
         .collect();
 
-    let mut sets = Vec::with_capacity(stmt.assignments.len());
-    for (col_name, expr) in &stmt.assignments {
-        let cmeta = target_cols
-            .iter()
-            .find(|c| c.name.eq_ignore_ascii_case(col_name))
-            .ok_or_else(|| SqlError::invalid_column(col_name))?;
-        cmeta.validate_update()?;
-        let be = normalize_literal_for_column(expr, &cmeta.sql_type, &mut ctx, &scope)?;
-        let checked_sql = checked_assignment(
-            be,
-            &cmeta.sql_type,
-            stmt.target.schema_name().unwrap_or("dbo"),
-            stmt.target.table_name(),
-            &cmeta.name,
-            &mut ctx,
-        )?;
-        sets.push(format!("{} = {}", sqlite_ident(&cmeta.name), checked_sql));
-    }
+    let target_meta = local_rls_aliases.iter().map(|(_, m)| m).find(|m| m.object_id == target_oid).cloned()
+        .ok_or_else(|| SqlError::invalid_object(&stmt.target.display()))?;
+    let find = |name: &str| target_cols.iter().find(|c| c.name.eq_ignore_ascii_case(name)).cloned();
+    let set_target = SetTarget {
+        meta: &target_meta,
+        schema: stmt.target.schema_name().unwrap_or("dbo"),
+        name: stmt.target.table_name(),
+        encrypted: Default::default(),
+    };
+    let sets = SetList::bind(stmt, running.is_some(), &set_target, &scope, &mut ctx, find)?;
 
     let mut sql = format!(
         "{cte_prefix}UPDATE {target_phys} AS {} SET {}",
         sqlite_ident(&target_qual),
-        sets.join(", ")
+        sets.sql()
     );
     if !other_from_sqls.is_empty() {
         sql.push_str(&format!(" FROM {}", other_from_sqls.join(", ")));
     }
+    let filter_start = sql.len();
     let mut where_parts = join_conds;
     if let Some(w) = &stmt.where_clause {
-        where_parts.push(lower_expr(w, &mut ctx, &scope)?.sql);
+        where_parts.push(lower_in(Clause::Where, w, &mut ctx, &scope)?.sql);
     }
     where_parts.extend(collect_rls_predicates(&local_rls_aliases, &scope, &mut ctx)?);
     if !where_parts.is_empty() {
@@ -955,6 +1175,20 @@ pub fn bind_update(
         let sub = limit_targets(sub, stmt.top.as_ref(), &mut ctx)?;
         sql.push_str(if where_parts.is_empty() { " WHERE " } else { " AND " });
         sql.push_str(&format!("{target} IN ({sub})"));
+    }
+
+    if let Some(plan) = running {
+        let row = sqlite_ident(&target_qual);
+        let mut source = format!("{target_phys} AS {row}");
+        if other_from_sqls.is_empty() {
+            source.push_str(" /*order*/");
+        } else {
+            source.push_str(&format!(", {}", other_from_sqls.join(", ")));
+        }
+        *plan = Some(sets.plan(&UpdateRows {
+            prefix: &cte_prefix, row: &row, from: &source, filter: &sql[filter_start..],
+        }, target_phys, target_meta, ctx)?);
+        return Ok(BoundWrite::default());
     }
 
     let mut output_into = None;
@@ -1043,7 +1277,7 @@ pub fn bind_delete(
         }
         let mut sub = format!("SELECT DISTINCT {}.\"__tgt_rowid\" FROM {}", sqlite_ident(&cte_qual), sub_from.join(", "));
         if let Some(w) = &stmt.where_clause {
-            sub.push_str(&format!(" WHERE {}", lower_expr(w, &mut ctx, &scope)?.sql));
+            sub.push_str(&format!(" WHERE {}", lower_in(Clause::Where, w, &mut ctx, &scope)?.sql));
         }
         let key = base_meta.storage_rowid()?;
         let sub = limit_targets(sub, stmt.top.as_ref(), &mut ctx)?;
@@ -1113,7 +1347,7 @@ pub fn bind_delete(
             }
             let mut sub = format!("SELECT DISTINCT {}.\"__tgt_rowid\" FROM {}", sqlite_ident(&view_qual), sub_from.join(", "));
             if let Some(w) = &stmt.where_clause {
-                sub.push_str(&format!(" WHERE {}", lower_expr(w, &mut ctx, &scope)?.sql));
+                sub.push_str(&format!(" WHERE {}", lower_in(Clause::Where, w, &mut ctx, &scope)?.sql));
             }
             let key = base_meta.storage_rowid()?;
             let sub = limit_targets(sub, stmt.top.as_ref(), &mut ctx)?;
@@ -1165,7 +1399,7 @@ pub fn bind_delete(
             let mut sub = format!("SELECT {key} FROM {phys}");
             let mut sub_where = Vec::new();
             if let Some(w) = &stmt.where_clause {
-                let bw = lower_expr(w, &mut ctx, &scope)?;
+                let bw = lower_in(Clause::Where, w, &mut ctx, &scope)?;
                 sub_where.push(bw.sql);
             }
             sub_where.extend(rls_conds);
@@ -1177,7 +1411,7 @@ pub fn bind_delete(
         } else {
             let mut w_parts = Vec::new();
             if let Some(w) = &stmt.where_clause {
-                let bw = lower_expr(w, &mut ctx, &scope)?;
+                let bw = lower_in(Clause::Where, w, &mut ctx, &scope)?;
                 w_parts.push(bw.sql);
             }
             w_parts.extend(rls_conds);
@@ -1256,7 +1490,7 @@ pub fn bind_delete(
     );
     let mut sub_where = Vec::new();
     if let Some(w) = &stmt.where_clause {
-        let bw = lower_expr(w, &mut ctx, &scope)?;
+        let bw = lower_in(Clause::Where, w, &mut ctx, &scope)?;
         sub_where.push(bw.sql);
     }
     sub_where.extend(collect_rls_predicates(&local_rls_aliases, &scope, &mut ctx)?);
@@ -1297,7 +1531,7 @@ fn limit_targets(source: String, top: Option<&TopClause>, ctx: &mut BindContext<
     let Some(top) = top else {
         return Ok(if rc > 0 { format!("{source} LIMIT {rc}") } else { source });
     };
-    let raw = lower_expr(&top.expr, ctx, &[])?.sql;
+    let raw = lower_in(Clause::Top, &top.expr, ctx, &[])?.sql;
     let (source, limit) = if top.percent {
         let name = private_cte_name("__pql_keys", &source);
         (format!("WITH {name}(k) AS MATERIALIZED ({source}) SELECT k FROM {name}"),
@@ -1536,6 +1770,13 @@ pub fn checked_assignment(
     col_name: &str,
     ctx: &mut BindContext<'_>,
 ) -> Result<String, SqlError> {
+    let level = ctx.vars.compat_level();
+    assignment_sql(input, col_type, &format!("{schema_name}.{table_name}"), col_name, level, ctx)
+}
+
+fn assignment_sql(
+    input: crate::expr::BoundExpr, col_type: &SqlType, table: &str, col_name: &str, compat: i32, ctx: &mut BindContext<'_>,
+) -> Result<String, SqlError> {
     if *col_type == SqlType::SqlVariant {
         return crate::expr::pack_variant(ctx, &input.sql_type, &input.sql, false);
     }
@@ -1555,18 +1796,16 @@ pub fn checked_assignment(
     }
     match col_type {
         SqlType::Binary(n) => {
-            let stbl_idx = ctx.push_param(SqlValue::String(format!("{schema_name}.{table_name}")));
+            let stbl_idx = ctx.push_param(SqlValue::String(table.to_owned()));
             let col_idx = ctx.push_param(SqlValue::String(col_name.to_string()));
-            let compat = ctx.vars.compat_level();
             return Ok(format!(
                 "tsql_check_bin_len({expr_sql}, {}, 1, ?{stbl_idx}, ?{col_idx}, {compat})",
                 *n
             ));
         }
         SqlType::VarBinary(Some(n)) => {
-            let stbl_idx = ctx.push_param(SqlValue::String(format!("{schema_name}.{table_name}")));
+            let stbl_idx = ctx.push_param(SqlValue::String(table.to_owned()));
             let col_idx = ctx.push_param(SqlValue::String(col_name.to_string()));
-            let compat = ctx.vars.compat_level();
             return Ok(format!(
                 "tsql_check_bin_len({expr_sql}, {}, 0, ?{stbl_idx}, ?{col_idx}, {compat})",
                 *n
@@ -1582,9 +1821,8 @@ pub fn checked_assignment(
     let Some(limit) = max_len else {
         return Ok(expr_sql);
     };
-    let stbl_idx = ctx.push_param(SqlValue::String(format!("{schema_name}.{table_name}")));
+    let stbl_idx = ctx.push_param(SqlValue::String(table.to_owned()));
     let col_idx = ctx.push_param(SqlValue::String(col_name.to_string()));
-    let compat = ctx.vars.compat_level();
     let unicode = i32::from(matches!(col_type, SqlType::NChar(_) | SqlType::NVarChar(_)));
     let fixed = i32::from(fixed_char_len.is_some());
     Ok(format!("tsql_check_str_len({expr_sql}, {limit}, ?{stbl_idx}, ?{col_idx}, {compat}, {unicode}, {fixed})"))

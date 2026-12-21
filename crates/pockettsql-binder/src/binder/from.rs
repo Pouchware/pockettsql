@@ -197,7 +197,7 @@ pub(super) fn lower_table_ref(
         if let Some(on) = &j.on {
             let local_len = scope.len();
             scope.extend_from_slice(initial_outer_scope);
-            let bon = lower_expr(on, ctx, &scope)?;
+            let bon = lower_in(Clause::On, on, ctx, &scope)?;
             scope.truncate(local_len);
             sql.push_str(&format!(" ON {}", bon.sql));
         }

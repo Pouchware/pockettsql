@@ -3,6 +3,27 @@ use super::Scenario;
 pub fn scenarios() -> Vec<Scenario> {
     vec![
         Scenario {
+            name: "misplaced_aggregates_and_windows",
+            setup: "",
+            query: "CREATE TABLE #m (a INT DEFAULT 5, b INT); INSERT INTO #m VALUES (1, 1);
+                    BEGIN TRY EXEC('SELECT a FROM #m WHERE SUM(a) > 1') END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_SEVERITY(), ERROR_STATE() END CATCH;
+                    BEGIN TRY EXEC('DELETE #m WHERE COUNT(*) > 1') END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_SEVERITY(), ERROR_STATE() END CATCH;
+                    BEGIN TRY EXEC('SELECT x.a FROM #m x JOIN #m y ON MAX(x.a) = y.a') END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_SEVERITY(), ERROR_STATE() END CATCH;
+                    BEGIN TRY EXEC('SELECT SUM(a) FROM #m GROUP BY SUM(a)') END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_SEVERITY(), ERROR_STATE() END CATCH;
+                    BEGIN TRY EXEC('SELECT SUM(SUM(a)) FROM #m') END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_SEVERITY(), ERROR_STATE() END CATCH;
+                    BEGIN TRY EXEC('UPDATE #m SET a = SUM(a)') END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_SEVERITY(), ERROR_STATE() END CATCH;
+                    BEGIN TRY EXEC('INSERT #m VALUES (SUM(1), 1)') END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_SEVERITY(), ERROR_STATE() END CATCH;
+                    BEGIN TRY EXEC('SELECT a FROM #m WHERE ROW_NUMBER() OVER (ORDER BY a) = 1') END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_SEVERITY(), ERROR_STATE() END CATCH;
+                    BEGIN TRY EXEC('SELECT SUM(ROW_NUMBER() OVER (ORDER BY a)) FROM #m') END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_SEVERITY(), ERROR_STATE() END CATCH;
+                    BEGIN TRY EXEC('SELECT TOP (SUM(1)) a FROM #m') END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_SEVERITY(), ERROR_STATE() END CATCH;
+                    SELECT 7 FROM #m WHERE a = 9 HAVING COUNT(*) = 0;
+                    MERGE #m t USING (VALUES (1, 10), (2, 20)) s (a, k) ON t.a = s.a
+                    WHEN MATCHED THEN UPDATE SET a = DEFAULT, b += s.k
+                    WHEN NOT MATCHED THEN INSERT (a, b) VALUES (DEFAULT, s.k);
+                    SELECT a, b FROM #m ORDER BY b;",
+            expected_rows: vec![vec!["147", "15", "1"], vec!["147", "15", "1"], vec!["1015", "15", "1"], vec!["144", "15", "1"], vec!["130", "15", "1"], vec!["157", "15", "1"], vec!["5310", "15", "1"], vec!["4108", "15", "1"], vec!["4109", "15", "1"], vec!["162", "15", "1"], vec!["7"], vec!["5", "11"], vec!["5", "20"]],
+        },
+        Scenario {
             name: "err_parity_divide_by_zero",
             setup: "",
             query: "BEGIN TRY SELECT 1 / 0; END TRY BEGIN CATCH SELECT ERROR_NUMBER(), ERROR_SEVERITY(), ERROR_STATE(), ERROR_MESSAGE(); END CATCH;",

@@ -987,6 +987,25 @@ pub(super) fn register_string_and_convert_udfs(
         Ok(Value::Integer(ord))
     })?;
 
+    // Variables that an UPDATE assigns keep their value from row to row.
+    let running = Arc::clone(&runtime);
+    reg_fn(conn, "tsql_running", 2, move |ctx| {
+        let slot = usize::from(ctx.get::<u16>(0)?);
+        match running.read().running_values.get(slot) {
+            Some(Some(value)) => Ok(value.clone()),
+            _ => ctx.get::<Value>(1),
+        }
+    })?;
+    let running = Arc::clone(&runtime);
+    reg_fn(conn, "tsql_running_set", 2, move |ctx| {
+        let slot = usize::from(ctx.get::<u16>(0)?);
+        let value = ctx.get::<Value>(1)?;
+        if let Some(target) = running.write().running_values.get_mut(slot) {
+            *target = Some(value.clone());
+        }
+        Ok(value)
+    })?;
+
     use ScalarResult::{Arg, Owned};
     // Arg(0) asks SQLite to return the original value. Do not build owned
     // strings or fetch the database name just to prove that a value fits.

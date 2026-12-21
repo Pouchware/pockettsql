@@ -1197,7 +1197,11 @@ impl Session {
                 && let Expr::Var(v) = &arg.value {
                     caller_var_refs.push((idx, v.clone()));
                 }
-            let sql_type = val.default_type();
+            let sql_type = match &arg.value {
+                Expr::Var(name) => self.vars.get(&name.to_ascii_lowercase()).map(|(ty, _)| ty.clone()).unwrap_or_else(|| val.default_type()),
+                Expr::String { is_unicode: false, .. } => SqlType::VarChar(None),
+                _ => val.default_type(),
+            };
             rpc_params.push(RpcParam::simple(
                 arg.name.clone().map(|n| format!("@{n}")),
                 val,
@@ -1284,14 +1288,7 @@ impl Session {
             if let Some((_, source, value)) = slot
                 && let Some((target, current)) = self.vars.get_mut(&caller.to_ascii_lowercase())
             {
-                *current = coerce_value(value.clone(), target).map_err(|err| {
-                    if matches!(err.number, 220 | 244 | 245 | 248 | 8114 | 8115) {
-                        SqlError::new(8114, 16, 2, format!("Error converting data type {} to {}.",
-                            source.sql_server_name(), target.sql_server_name()))
-                    } else {
-                        err
-                    }
-                })?;
+                *current = super::rpc_arguments::convert_parameter(value.clone(), source, target, 2)?;
             }
         }
         // A failed status/functional return conversion leaves the caller's
@@ -1384,14 +1381,20 @@ impl Session {
         let pdef_trimmed = pdef_str.trim();
         let arguments = params.get(2..).unwrap_or_default();
         if !pdef_trimmed.is_empty() || !arguments.is_empty() {
-            let decls = if pdef_trimmed.is_empty() { Arc::default() } else { self.parse_pdef_shared(pdef_trimmed)? };
+            use crate::engine::BoundSignature;
+            let key = self.signature_key(None, &stmt_sql, pdef_trimmed);
+            let (decls, cached) = match self.pdef_cache.signature(&key) {
+                Some(BoundSignature::Dynamic(decls)) => (decls, true),
+                _ if pdef_trimmed.is_empty() => (Arc::default(), false),
+                _ => (self.parse_pdef_shared(pdef_trimmed)?, false),
+            };
             let bindings = super::rpc_arguments::bind(
                 "sp_executesql", &decls, |d| &d.name_lower, arguments, super::rpc_arguments::rpc_name,
                 |d| d.default_init.is_none().then(|| d.missing_argument(pdef_trimmed, &stmt_sql)),
             )?;
-            bindings.check_directions(&decls, arguments, |d| (&d.orig_name, d.is_output))?;
             child_vars.reserve(decls.len());
             for (i, d) in decls.iter().enumerate() {
+                bindings.check_direction(i, arguments, &d.orig_name, d.is_output)?;
                 let (target, _) = resolve_sql_type_alias(&self.conn, &d.sql_type)?;
                 let provided = bindings.position(i).map(|pos| &arguments[pos]);
                 let (var_type, val) = match provided {
@@ -1409,7 +1412,7 @@ impl Session {
                     }
                     Some(p) => (
                         target.clone(),
-                        coerce_value(p.value.clone(), &target)?,
+                        super::rpc_arguments::input(p, &target, cached)?,
                     ),
                     None => {
                         if let Some(def_expr) = &d.default_init {
@@ -1438,6 +1441,9 @@ impl Session {
                     d.name_lower.to_string(),
                     (var_type, val),
                 );
+            }
+            if !cached && !self.tx_had_ddl {
+                self.pdef_cache.publish_signature(key, BoundSignature::Dynamic(decls));
             }
         }
 

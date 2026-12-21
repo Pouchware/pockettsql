@@ -95,7 +95,7 @@ fn unused_arguments_still_convert_on_cache_hits() {
     s.execute_batch("CREATE TABLE Received(a INT)").unwrap();
     let sql = "INSERT Received VALUES (@a)";
     let def = "@a INT,@unused TINYINT";
-    for v in [256, 5, 256] {
+    for (v, state) in [(256, 5), (5, 0), (256, 1)] {
         let result = s.execute_compiled_dml_fast(
             sql,
             def,
@@ -104,7 +104,9 @@ fn unused_arguments_still_convert_on_cache_hits() {
         if v == 5 {
             assert!(result.unwrap().is_some());
         } else {
-            assert_eq!(result.err().expect("unused overflow").number, 220);
+            // SQL Server 2022 and 2025, UnusedParameterConversion.
+            let err = result.err().expect("unused overflow");
+            assert_eq!((err.number, err.severity, err.state), (8114, 16, state));
         }
     }
     let out = s.execute_batch("SELECT a FROM Received").unwrap();
@@ -128,7 +130,8 @@ fn declaration_aliases_follow_catalog_changes_and_never_default_to_text() {
         ],
     };
     let def = "@a dbo.PacketCode";
-    assert_eq!(s.execute_rpc(call(def)).unwrap_err().number, 220);
+    let error = s.execute_rpc(call(def)).unwrap_err();
+    assert_eq!((error.number, error.severity, error.state), (8114, 16, 5));
     assert_eq!(
         s.execute_rpc(call("@a wrongschema.PacketCode"))
             .unwrap_err()

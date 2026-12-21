@@ -35,8 +35,12 @@ fn cached_predicates_validate_each_value() {
         )
     };
     assert_eq!(run(FastRpcVal::Int(1)).unwrap(), Some(1));
-    assert_eq!(run(FastRpcVal::Str("bad")).unwrap_err().number, 245);
-    assert_eq!(run(FastRpcVal::Int(256)).unwrap_err().number, 220);
+    // CachedPredicateConversions on SQL Server 2022 and 2025.
+    for (value, source) in [(FastRpcVal::Str("bad"), "nvarchar"), (FastRpcVal::Int(256), "int")] {
+        let error = run(value).unwrap_err();
+        assert_eq!((error.number, error.severity, error.state), (8114, 16, 1));
+        assert_eq!(error.message, format!("Error converting data type {source} to tinyint."));
+    }
     assert_eq!(
         run(FastRpcVal::Decimal(SqlDecimal::parse("1.9").unwrap())).unwrap(),
         Some(1)

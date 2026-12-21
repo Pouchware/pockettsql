@@ -40,8 +40,9 @@ and negative rounding, scale reduction at precision 38, unused invalid
 branches and nullable alternatives. ConditionalScaleCampaign generates
 one to four conversion layers and compares rendered and amplified
 results plus metadata. Seeds 1933, 4583 and 7919 each cover 32 queries.
-These runs cover the selected branch with a fixed flag. Variable branch
-selection, nullable predicates and error schedules need separate evidence.
+Each query reads flags 1, 0 and NULL in order. CASE and IIF thus see
+true, false and unknown predicates. Error schedules and non-NULL first
+operands in the generated ISNULL and COALESCE layers remain to verify.
 
 ## Audit and backlog
 

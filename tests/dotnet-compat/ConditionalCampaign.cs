@@ -27,8 +27,12 @@ public sealed partial class TypedOracleTests
             var columns = reader.GetColumnSchema().Select(c => new {
                 c.ColumnName, c.DataTypeName, c.ColumnSize, c.AllowDBNull, c.NumericPrecision, c.NumericScale
             }).ToArray();
-            Assert.True(await reader.ReadAsync(), sql);
-            var cells = Enumerable.Range(0, reader.FieldCount).Select(i => Cell(reader, i)).ToArray();
+            var cells = new List<object?[]>();
+            for (int i = 0; i < 3; i++)
+            {
+                Assert.True(await reader.ReadAsync(), sql);
+                cells.Add(Enumerable.Range(0, reader.FieldCount).Select(i => Cell(reader, i)).ToArray());
+            }
             Assert.False(await reader.ReadAsync(), sql);
             Assert.False(await reader.NextResultAsync(), sql);
             return JsonSerializer.Serialize(new { columns, cells });
@@ -54,7 +58,7 @@ public sealed partial class TypedOracleTests
                     };
                     expr = $"CONVERT(varchar(40),{expr})";
                 }
-                return $"SELECT {expr} AS rendered, CAST({expr} AS decimal(14,6))*1000000 AS amplified FROM (VALUES (1)) t(flag)";
+                return $"SELECT flag, {expr} AS rendered, CAST({expr} AS decimal(14,6))*1000000 AS amplified FROM (VALUES (1),(0),(CAST(NULL AS int))) t(flag) ORDER BY flag";
             }
 
             async Task<bool> Differs(string sql)

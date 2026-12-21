@@ -59,6 +59,14 @@ pub fn expr_is_supported(expr: &Expr) -> bool {
                 return false;
             }
             let up = name.table_name().to_ascii_uppercase();
+            // The native evaluator needs a known search domain and declared
+            // source width. Let the binder resolve computed and mixed inputs.
+            if up == "CHARINDEX" && !matches!(args.as_slice(),
+                [FunctionArg::Expr(Expr::String { .. }), FunctionArg::Expr(Expr::CompoundIdent(_) | Expr::Ident(_))]
+                | [FunctionArg::Expr(Expr::String { .. }), FunctionArg::Expr(Expr::CompoundIdent(_) | Expr::Ident(_)), FunctionArg::Expr(Expr::Int(_))]
+            ) {
+                return false;
+            }
             let supported = matches!(
                 up.as_str(),
                 "COUNT"
@@ -891,7 +899,11 @@ pub(super) fn infer_expr_type(expr: &Expr, rels: &[RelScanSpec]) -> (SqlType, bo
                         (SqlType::Int, true)
                     }
                 }
-                "LEN" | "DATALENGTH" | "CHARINDEX" | "YEAR" | "MONTH" | "DAY" | "SIGN" => {
+                "CHARINDEX" => match args.get(1) {
+                    Some(FunctionArg::Expr(e)) => (infer_expr_type(e, rels).0.charindex_result(), true),
+                    _ => (SqlType::Int, true),
+                },
+                "LEN" | "DATALENGTH" | "YEAR" | "MONTH" | "DAY" | "SIGN" => {
                     (SqlType::Int, true)
                 }
                 "UPPER" | "LOWER" | "TRIM" | "LTRIM" | "RTRIM" | "SUBSTRING" | "LEFT" | "RIGHT"

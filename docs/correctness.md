@@ -1708,3 +1708,22 @@ Turkish comparison modes, nested calls, NULL and trailing spaces. Live
 SQL Server and wider Unicode version-specific casing checks remain open.
 Audit CHARINDEX next. Its native implementation lowercases both arguments
 unconditionally and casts positions without checking the output range.
+
+### CHARINDEX search domain and output width
+
+Both execution paths lowercased inputs before locating a substring.
+This found a lowercase a at position 1 in BIN2 text Aa. They also counted
+Unicode scalars for every locale and reported INT for MAX sources.
+Use one streaming prefix matcher with original offsets for text and bytes.
+Use UTF-16 units for non-SC text and scalar positions for the supported
+UTF8 collation. The binder resolves collation precedence and the declared
+source type selects INT or BIGINT. Native planning admits a literal search
+in a column with an optional integer literal start. Other forms use the
+binder. Older two- and three-argument UDF calls retain the default locale.
+
+Local evidence includes 4,096 seeded BIN2 comparisons with an independent
+UTF-16 slice model, binary and text boundaries, native evaluation, and
+typed RPC reads. Live SQL Server checks remain pending, especially empty
+patterns, NULL starts, mixed binary/text conversion, 8,000-character
+pattern limits, code pages, supplementary characters and locale expansions.
+REPLACE still uses divergent ASCII-only and exact substring matching.

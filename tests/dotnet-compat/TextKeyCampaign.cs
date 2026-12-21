@@ -77,6 +77,28 @@ public sealed partial class TypedOracleTests
             }
             await Execute(conn,"DROP TABLE TextKeys");
         }
+        foreach (var (collation, needle, source, expected) in new[] {
+            ("Turkish_CI_AS", "I", "iı", 2),
+            ("Latin1_General_BIN2", "a", "Aa", 2),
+            ("Latin1_General_BIN2", "x", "😀x", 3),
+            ("SQL_Latin1_General_CP1_CI_AI", "e", "é", 1)
+        })
+        {
+            await using var cmd = new SqlCommand($"""
+                SELECT CHARINDEX(@needle, @source COLLATE {collation}),
+                       CHARINDEX(@needle, CAST(@source AS NVARCHAR(MAX)) COLLATE {collation})
+                """, conn);
+            cmd.Parameters.Add("@needle", System.Data.SqlDbType.NVarChar, 8).Value = needle;
+            cmd.Parameters.Add("@source", System.Data.SqlDbType.NVarChar, 32).Value = source;
+            await using var reader = await cmd.ExecuteReaderAsync();
+            Assert.True(await reader.ReadAsync());
+            var narrow = reader.GetInt32(0);
+            var wide = reader.GetInt64(1);
+            events.Add(JsonSerializer.Serialize(new { collation, needle, source, narrow, wide }));
+            Assert.Equal(expected, narrow);
+            Assert.Equal((long)expected, wide);
+            Assert.False(await reader.ReadAsync());
+        }
         foreach (var locale in new[] { "Turkish_CI_AS", "Turkish_CS_AS" })
         {
             await using var cmd = new SqlCommand($"""

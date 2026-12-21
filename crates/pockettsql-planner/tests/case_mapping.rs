@@ -46,3 +46,27 @@ fn native_case_mapping_uses_input_locale_through_nested_calls() {
         }
     }
 }
+
+#[test]
+fn native_charindex_uses_declared_source_width_and_collation() {
+    for (ty, expected) in [
+        (SqlType::NVarChar(Some(8)), SqlValue::Int(2)),
+        (SqlType::NVarChar(None), SqlValue::BigInt(2)),
+    ] {
+        let schema = RowSchema::from_vec(vec![RowColMeta {
+            rel_idx: 0,
+            alias_lower: "t".into(),
+            col_name: "k".into(),
+            col_lower: "k".into(),
+            sql_type: ty,
+            nullable: true,
+            collation: Collation::TurkishCiAs,
+        }]);
+        let mut expr = call("CHARINDEX", Expr::String { value: "I".into(), is_unicode: true });
+        if let Expr::FunctionCall { args, .. } = &mut expr {
+            args.push(FunctionArg::Expr(Expr::Ident("k".into())));
+        }
+        let row = [SqlValue::String("iı".into())];
+        assert_eq!(eval_expr(&expr, &row, &schema, &EmptySessionVars).unwrap(), expected);
+    }
+}

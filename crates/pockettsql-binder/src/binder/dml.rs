@@ -45,18 +45,23 @@ fn project_identity(
     )
 }
 
+enum InsertCardinality<'a> {
+    Known(usize),
+    Relation(&'a str),
+}
+
 fn insert_limit(
     stmt: &InsertStmt,
     ctx: &mut BindContext<'_>,
-    source_rows: Option<usize>,
+    source_rows: InsertCardinality<'_>,
 ) -> Result<Option<String>, SqlError> {
     let rc = ctx.vars.rowcount_limit();
     let Some(top) = &stmt.top else { return Ok((rc > 0).then(|| rc.to_string())); };
     let raw = lower_expr(&top.expr, ctx, &[])?.sql;
     let count = if top.percent {
         match source_rows {
-            Some(n) => format!("tsql_top_limit({raw}, {n})"),
-            None => format!("(SELECT tsql_top_limit({raw}, COUNT(*)) FROM __pql_insert)"),
+            InsertCardinality::Known(n) => format!("tsql_top_limit({raw}, {n})"),
+            InsertCardinality::Relation(name) => format!("(SELECT tsql_top_limit({raw}, COUNT(*)) FROM {name})"),
         }
     } else {
         format!("tsql_top_limit({raw})")
@@ -104,7 +109,7 @@ pub fn bind_insert_with_identity(
         sql.push_str(&format!(" ({}) {projected}", names.join(", ")));
     } else if stmt.top.is_some() {
         let alias = meta.storage_rowid()?;
-        if let Some(limit) = insert_limit(stmt, &mut ctx, Some(1))? {
+        if let Some(limit) = insert_limit(stmt, &mut ctx, InsertCardinality::Known(1))? {
             sql.push_str(&format!(" ({alias}) SELECT NULL LIMIT {limit}"));
         }
     } else {
@@ -289,7 +294,7 @@ fn lower_insert_source(
                 row_sqls.push(format!("({})", vals.join(", ")));
             }
             let values = format!("VALUES {}", row_sqls.join(", "));
-            Some(if let Some(limit) = insert_limit(stmt, ctx, Some(row_sqls.len()))? {
+            Some(if let Some(limit) = insert_limit(stmt, ctx, InsertCardinality::Known(row_sqls.len()))? {
                 format!("SELECT * FROM ({values}) LIMIT {limit}")
             } else {
                 values
@@ -346,7 +351,8 @@ fn lower_insert_source(
             }
 
             proj.extend(def_exprs);
-            let limit = insert_limit(stmt, ctx, None)?;
+            let name = private_cte_name("__pql_insert", &sub.sql);
+            let limit = insert_limit(stmt, ctx, InsertCardinality::Relation(&name))?;
             // Count the same source rows we insert. Evaluate defaults and
             // target conversions only for rows selected by the limit.
             let materialize = if stmt.top.as_ref().is_some_and(|top| top.percent) {
@@ -355,7 +361,7 @@ fn lower_insert_source(
                 ""
             };
             let mut inner_sel = format!(
-                "WITH __pql_insert({}) AS {materialize}({}) SELECT {} FROM __pql_insert",
+                "WITH {name}({}) AS {materialize}({}) SELECT {} FROM {name}",
                 aliases.join(", "), sub.sql, proj.join(", ")
             );
             if let Some(limit) = limit {
@@ -389,8 +395,9 @@ pub fn bind_insert_transition(
         projection.push(value);
         columns.push(ColumnMeta::new(c.name.clone(), c.sql_type.clone(), true, false));
     }
+    let name = private_cte_name("__transition", &source);
     Ok(BoundQuery {
-        sql: format!("WITH __transition({}) AS ({source}) SELECT {} FROM __transition",
+        sql: format!("WITH {name}({}) AS ({source}) SELECT {} FROM {name}",
             names.join(", "), projection.join(", ")),
         params: ctx.params, param_origins: ctx.param_origins,
         has_volatile_sysvar: ctx.has_volatile_sysvar, col_is_raw_json: vec![false; columns.len()], columns,
@@ -1223,8 +1230,9 @@ fn limit_targets(source: String, top: Option<&TopClause>, ctx: &mut BindContext<
     };
     let raw = lower_expr(&top.expr, ctx, &[])?.sql;
     let (source, limit) = if top.percent {
-        (format!("WITH __pql_keys(k) AS MATERIALIZED ({source}) SELECT k FROM __pql_keys"),
-         format!("(SELECT tsql_top_limit({raw}, COUNT(*)) FROM __pql_keys)"))
+        let name = private_cte_name("__pql_keys", &source);
+        (format!("WITH {name}(k) AS MATERIALIZED ({source}) SELECT k FROM {name}"),
+         format!("(SELECT tsql_top_limit({raw}, COUNT(*)) FROM {name})"))
     } else {
         (source, format!("tsql_top_limit({raw})"))
     };

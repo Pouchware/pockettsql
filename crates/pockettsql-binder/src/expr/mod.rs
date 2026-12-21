@@ -968,7 +968,8 @@ fn lower_with_origin(
             let query = if rhs.sql == "__item" {
                 sub.sql
             } else {
-                format!("WITH __in_values(__item) AS ({}) SELECT {} FROM __in_values", sub.sql, rhs.sql)
+                let name = crate::binder::private_cte_name("__in_values", &sub.sql);
+                format!("WITH {name}(__item) AS ({}) SELECT {} FROM {name}", sub.sql, rhs.sql)
             };
             Ok(BoundExpr {
                 sql: format!("(({}) {kw} ({query}))", lhs.sql),
@@ -1053,8 +1054,12 @@ fn lower_with_origin(
             let [column] = sub.columns.as_slice() else {
                 return Err(SqlError::new(116, 16, 1, "Only one expression can be specified in the select list when the subquery is not introduced with EXISTS."));
             };
+            // The left expression still references outer columns inside the
+            // reduction. Neither its qualifier nor a bare name can be captured.
+            let name = crate::binder::private_cte_name("__quantified", &format!("{} {}", lhs.sql, sub.sql));
+            let item = crate::binder::private_cte_name("__item", &lhs.sql);
             let rhs = BoundExpr {
-                sql: "__quantified.__item".into(),
+                sql: format!("{name}.{item}"),
                 sql_type: column.sql_type.clone(),
                 nullable: column.nullable,
             };
@@ -1069,7 +1074,7 @@ fn lower_with_origin(
                 Quantifier::Any => ("MAX", 0),
             };
             let sql = format!(
-                "(WITH __quantified(__item) AS ({}) SELECT CASE COALESCE({aggregate}(COALESCE(2 * (({lhs}) {sym} ({rhs})), 1)), {empty}) WHEN 0 THEN 0 WHEN 2 THEN 1 ELSE NULL END FROM __quantified)",
+                "(WITH {name}({item}) AS ({}) SELECT CASE COALESCE({aggregate}(COALESCE(2 * (({lhs}) {sym} ({rhs})), 1)), {empty}) WHEN 0 THEN 0 WHEN 2 THEN 1 ELSE NULL END FROM {name})",
                 sub.sql
             );
             Ok(BoundExpr {

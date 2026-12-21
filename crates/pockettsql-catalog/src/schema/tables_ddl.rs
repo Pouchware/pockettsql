@@ -45,6 +45,11 @@ pub(super) fn create_catalog_tables(conn: &Connection) -> Result<(), SqlError> {
     if !conn.column_exists(Some("main"), "__sys_indexes", "is_clustered").map_err(storage)? {
         conn.execute("ALTER TABLE __sys_indexes ADD COLUMN is_clustered INTEGER", []).map_err(storage)?;
     }
+    for column in ["default_definition", "default_constraint_name"] {
+        if !conn.column_exists(Some("main"), "__sys_columns", column).map_err(storage)? {
+            conn.execute(&format!("ALTER TABLE __sys_columns ADD COLUMN {column} TEXT"), []).map_err(storage)?;
+        }
+    }
     if !conn.column_exists(Some("main"), "__sys_columns", "computed_definition").map_err(storage)? {
         conn.execute("ALTER TABLE __sys_columns ADD COLUMN computed_definition TEXT", [])
             .map_err(storage)?;

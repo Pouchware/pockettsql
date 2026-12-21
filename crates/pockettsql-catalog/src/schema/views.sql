@@ -141,7 +141,7 @@ JOIN __sys_tables t ON t.object_id = i.object_id
 WHERE i.is_primary_key = 1 OR i.is_unique_constraint = 1
 UNION ALL
 SELECT
-    ('DF_' || t.name || '_' || c.name) AS name,
+    COALESCE(c.default_constraint_name, 'DF_' || t.name || '_' || c.name) AS name,
     (2000000 + c.object_id * 1000 + c.column_id) AS object_id,
     CAST(NULL AS INTEGER) AS principal_id,
     t.schema_id AS schema_id,
@@ -444,7 +444,7 @@ SELECT
     t.name AS TABLE_NAME,
     c.name AS COLUMN_NAME,
     c.column_id AS ORDINAL_POSITION,
-    c.default_expr AS COLUMN_DEFAULT,
+    c.default_definition AS COLUMN_DEFAULT,
     CASE WHEN c.is_nullable = 1 THEN 'YES' ELSE 'NO' END AS IS_NULLABLE,
     CASE c.system_type_id
         WHEN 56 THEN 'int'
@@ -559,7 +559,7 @@ FROM __sys_fk_columns;
 DROP VIEW IF EXISTS __view_sys_default_constraints;
 CREATE VIEW __view_sys_default_constraints AS
 SELECT
-    ('DF_' || t.name || '_' || c.name) AS name,
+    COALESCE(c.default_constraint_name, 'DF_' || t.name || '_' || c.name) AS name,
     (2000000 + c.object_id * 1000 + c.column_id) AS object_id,
     CAST(NULL AS INTEGER) AS principal_id,
     t.schema_id AS schema_id,
@@ -572,8 +572,8 @@ SELECT
     0 AS is_published,
     0 AS is_schema_published,
     c.column_id AS parent_column_id,
-    c.default_expr AS definition,
-    0 AS is_system_named
+    c.default_definition AS definition,
+    (c.default_constraint_name IS NULL) AS is_system_named
 FROM __sys_columns c
 JOIN __sys_tables t ON t.object_id = c.object_id
 WHERE c.is_computed = 0 AND c.default_expr IS NOT NULL;
@@ -2187,7 +2187,7 @@ SELECT tsql_db_name() AS TABLE_CATALOG,
        t.name AS TABLE_NAME,
        c.name AS COLUMN_NAME,
        c.column_id AS ORDINAL_POSITION,
-       c.default_expr AS COLUMN_DEFAULT,
+       c.default_definition AS COLUMN_DEFAULT,
        CASE WHEN c.is_nullable = 1 THEN 'YES' ELSE 'NO' END AS IS_NULLABLE,
        tsql_type_name(c.system_type_id) AS DATA_TYPE,
        CASE WHEN c.system_type_id IN (167, 175, 231, 239) THEN c.max_length ELSE NULL END AS CHARACTER_MAXIMUM_LENGTH,

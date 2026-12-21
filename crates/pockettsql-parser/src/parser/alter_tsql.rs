@@ -578,6 +578,7 @@ impl<'a> Parser<'a> {
                     references: None,
                     collation: None,
                     computed_expr: None,
+                    default_metadata: None,
                     computed_definition: None,
                     persisted: false,
                     check_expr: None,

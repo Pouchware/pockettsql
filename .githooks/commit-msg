@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+# Match the history check's exemption for Git-generated merge commits.
+if test -f "$(git rev-parse --git-path MERGE_HEAD)"; then exit 0; fi
+exec python3 scripts/check_commits.py --message "$1"

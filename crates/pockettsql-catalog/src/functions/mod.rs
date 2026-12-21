@@ -255,6 +255,7 @@ const KEY_COLLATIONS: &[(&str, KeyComparison)] = &[
     ("Latin1_General_100_BIN2", compare_bin2),
     ("Turkish_CI_AS", compare_turkish_ci_as),
     ("Turkish_CS_AS", compare_turkish_cs_as),
+    ("TSQL_VARIANT", pockettsql_types::variant::compare),
     ("TSQL_DECIMAL", compare_decimal_collation),
     ("DateTimeOffset_UTC", compare_offset),
 ];

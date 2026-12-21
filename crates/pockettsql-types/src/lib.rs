@@ -9,6 +9,7 @@ pub mod result;
 pub mod types;
 pub mod util;
 pub mod value;
+pub mod variant;
 pub mod version;
 
 pub use collation::{

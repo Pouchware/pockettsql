@@ -138,7 +138,26 @@ public sealed partial class TypedOracleTests
                         ? $"ALTER TABLE dbo.{name} ADD extra int NULL"
                         : $"SELECT k FROM dbo.{name} WITH (HOLDLOCK)");
                     work = cmd.ExecuteNonQueryAsync();
-                    await Task.Delay(150);
+                    // A pending client task may still be compiling or queued on
+                    // the server. An attention there need not terminate a DML
+                    // statement. Verify that the reference reached our lock.
+                    if (reference && !delay)
+                    {
+                        await using var probe = new SqlCommand("""
+                            SELECT COUNT(*) FROM sys.dm_exec_requests
+                            WHERE session_id = @writer AND blocking_session_id = @@SPID
+                              AND wait_type LIKE 'LCK[_]M[_]%'
+                            """, owner);
+                        probe.Parameters.Add("@writer", System.Data.SqlDbType.Int).Value = writer.ServerProcessId;
+                        var wait = System.Diagnostics.Stopwatch.StartNew();
+                        while ((int)(await probe.ExecuteScalarAsync())! == 0)
+                        {
+                            Assert.False(work.IsCompleted, "reference completed before reaching the lock");
+                            Assert.True(wait.ElapsedMilliseconds < 3500, "reference lock wait was not observed");
+                            await Task.Delay(10);
+                        }
+                    }
+                    else await Task.Delay(150);
                     Assert.False(work.IsCompleted, "write did not wait for the held lock");
                     cmd.Cancel();
                     events.Add(await Task.WhenAny(work, Task.Delay(1500)) == work);

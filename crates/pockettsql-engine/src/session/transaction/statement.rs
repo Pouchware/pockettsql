@@ -103,6 +103,7 @@ impl Session {
         execute: impl FnOnce(&mut Self) -> Result<(), SqlError>,
     ) -> Result<(), SqlError> {
         self.transaction.require_usable()?;
+        self.require_committable()?;
         let outer = reserve_writer && self.conn.is_autocommit();
         if outer {
             retry_busy_cancellable(&self.cancel_flag, || self.conn.execute_batch("BEGIN IMMEDIATE"))
@@ -114,6 +115,9 @@ impl Session {
             self.conn.execute_batch(if outer { "COMMIT" } else { "RELEASE __pql_statement" })
                 .map_err(|e| self.map_sqlite_err(e))
         });
+        if result.is_err() {
+            self.observe_storage_error();
+        }
         if result.is_err() && !self.conn.is_autocommit() {
             let unwind = if outer { "ROLLBACK" } else { "ROLLBACK TO __pql_statement; RELEASE __pql_statement" };
             if let Err(error) = self.conn.execute_batch(unwind) {
@@ -294,5 +298,27 @@ mod cleanup_failures {
         s.reset_connection(false).unwrap();
         assert!(s.conn.is_autocommit());
         assert!(!s.temp_storage_names().unwrap().contains("partial"));
+    }
+
+    #[test]
+    fn sqlite_automatic_rollback_cannot_leak_a_followup_write() {
+        let engine = crate::Engine::new(Instance::in_memory().unwrap());
+        let mut s = engine.open_session("master", "sa").unwrap();
+        s.execute_batch("CREATE TABLE dbo.abort_test(i int PRIMARY KEY)").unwrap();
+        s.conn.execute_batch("CREATE TEMP TABLE abort_source(i INTEGER UNIQUE ON CONFLICT ROLLBACK)").unwrap();
+        s.begin_tx().unwrap();
+        s.materialize_tx_to_sqlite().unwrap();
+        let result = s.with_statement_boundary(false, |inner| {
+            inner.conn.execute_batch("INSERT INTO abort_source VALUES(1),(1)")
+                .map_err(|e| inner.map_sqlite_err(e))
+        });
+        assert!(result.is_err());
+        assert!(s.conn.is_autocommit());
+        assert_eq!(s.transaction.xact_state(), -1);
+        assert_eq!(s.execute_batch("INSERT dbo.abort_test VALUES(42)").unwrap_err().number, 3930);
+        assert_eq!(s.commit_tx().unwrap_err().number, 3930);
+        s.rollback_tx(None).unwrap();
+        assert_eq!(s.transaction.depth(), 0);
+        s.execute_batch("INSERT dbo.abort_test VALUES(42)").unwrap();
     }
 }

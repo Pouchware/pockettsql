@@ -282,6 +282,9 @@ impl Session {
         let track = pockettsql_types::arithmetic_returns_null(self.ansi_warnings, self.arithabort);
         let saved = if track { self.runtime.write().arithmetic_notice.take() } else { None };
         let mut res = self.exec_stmt_inner(stmt, outputs);
+        if res.is_err() {
+            self.observe_storage_error();
+        }
         if track {
             let notice = std::mem::replace(&mut self.runtime.write().arithmetic_notice, saved);
             if let (Err(error), Some(number)) = (&mut res, notice)

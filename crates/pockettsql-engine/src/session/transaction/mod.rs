@@ -287,7 +287,9 @@ impl Session {
     ) -> Result<u64, SqlError> {
         self.reset_clean = false;
         self.release_read_snapshot();
-        let result = self.transaction.require_usable().and_then(|()| self.check_attention()).and_then(|()| {
+        let result = self.transaction.require_usable()
+            .and_then(|()| self.require_committable())
+            .and_then(|()| self.check_attention()).and_then(|()| {
             if self.transaction.depth() == 0 && !self.in_execute_batch && !self.replication_suppressed
                 && self.instance.has_replication_hook()
                 && self.pending_bulk.as_ref().is_some_and(|p| !p.is_temp)
@@ -303,6 +305,7 @@ impl Session {
             BulkOutcome::Conflict(error) => Err(error),
         });
         let result = result.or_else(|error| {
+            self.observe_storage_error();
             let failure = self.statement_failure(&error, true);
             self.apply_uncaught_failure(failure)?;
             Err(failure.diagnostic(error))
@@ -1055,6 +1058,15 @@ impl Session {
         Ok(())
     }
 
+    // SQLite can unwind the entire transaction on a statement failure.
+    // Keep the logical owner and its locks until full rollback, but forbid
+    // subsequent writes which would otherwise execute in autocommit mode.
+    pub(super) fn observe_storage_error(&mut self) {
+        if self.transaction.storage_active() && self.conn.is_autocommit() {
+            self.transaction.doom();
+        }
+    }
+
     fn note_failed_cleanup(&mut self) {
         if !self.conn.is_autocommit() {
             self.transaction.cleanup_failed();
@@ -1110,7 +1122,11 @@ impl Session {
         let mut retained = Ok(());
         if self.transaction.storage_active() {
             let tv_snap = self.snapshot_table_vars();
-            retained = if keep_allocations {
+            retained = if self.conn.is_autocommit() {
+                // The pager already rolled back. Do not replay counters from
+                // outside the original transaction or issue another rollback.
+                Ok(())
+            } else if keep_allocations {
                 self.rollback_storage(true)
             } else {
                 self.conn.execute_batch("ROLLBACK").map_err(|e| self.map_sqlite_err(e))

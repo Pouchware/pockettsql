@@ -2340,3 +2340,13 @@ ProjectionCampaign, MixedTemporalKeys, NestedScopeCampaign, ExtremaDecimalScale
 and OrderedWorkloads. Each generated test may stop at the first difference.
 Do not count unvisited cases as successes. The expanded DoomedTransactions
 test passed on both versions after correcting the caught RAISERROR rule.
+
+### Numeric precision and projection metadata on 16.0 and 17.0
+
+Both reference servers report decimal(38,1) for extrema over decimal(38,1)
+and decimal(38,2), including the three-operand case with decimal(38,3).
+The result over money and decimal(20,1) is decimal(23,4). Use branch
+widening without a second scale override. Both live typed runs improved
+from 35 to 42 of 54 after this and the conversion, count, ranking and
+extrema nullability corrections. Remaining failures include metadata,
+relation diagnostics, temporal comparisons and ordered result streams.

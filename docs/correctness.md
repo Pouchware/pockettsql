@@ -22,6 +22,15 @@ baseline and each single-stop deletion. Both live versions distinguish
 a nested stop (intermediate change only) from a stop ending exactly at
 shift start (no change). This probes seven removals on one dataset.
 
+NullTransport compares unnamed projections, SQL NULL, empty binary and
+literal text that sqlcmd can print for NULL. Compare native SqlClient
+fields before using widened display columns in the CLI corpus.
+On SQL Server 2022 and 2025, changing the first operand of NULLIF from
+1 to CAST(1 AS INT) or 1+0 leaves the value unchanged against 2 but
+changes DATALENGTH from 1 to 4. Changing only the second operand from
+2 to 1+1 preserves non-nullability. Check both transformations separately.
+Constant metadata inference remains partial for non-integer expressions.
+
 ## Audit and backlog
 
 | Area | Current evidence and classification | Next verification |

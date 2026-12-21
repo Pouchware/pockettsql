@@ -1,0 +1,52 @@
+using System.Data.Common;
+using System.Text.Json;
+using Microsoft.Data.SqlClient;
+using Xunit;
+
+namespace DotnetCompat;
+
+public sealed partial class TypedOracleTests
+{
+    [Fact]
+    public async Task NullTransport()
+    {
+        async Task<string[]> Read(SqlConnection connection)
+        {
+            var events = new List<string>();
+            foreach (var query in new[] {
+                "SELECT NULLIF(1,'1'), NULLIF('01',1), NULLIF('02',1), NULLIF('a' COLLATE SQL_Latin1_General_CP1_CI_AS,'A'), NULLIF('a','a '), NULLIF('1','01'); SELECT CASE WHEN 1 IN ('1','2') THEN 1 ELSE 0 END, CASE WHEN '02' IN (1,2) THEN 1 ELSE 0 END, CASE WHEN 2 BETWEEN '1' AND '3' THEN 1 ELSE 0 END, CASE '01' WHEN 1 THEN 1 ELSE 0 END",
+                "SELECT CONVERT(VARCHAR(20), CAST('abc' AS BINARY(5)),2), CONVERT(VARCHAR(20),CAST(N'A' AS VARBINARY(5)),2), CONVERT(VARCHAR(20),CAST(258 AS BINARY(1)),2),CONVERT(VARCHAR(20),CAST(258 AS VARBINARY(8)),2), CONVERT(VARCHAR(20), CONVERT(BINARY(4),'0x41FF',1),2), CONVERT(VARCHAR(20),CONVERT(VARBINARY(3),'41424344',2),2), TRY_CONVERT(VARBINARY(8),'bad',2), TRY_CONVERT(VARBINARY(8),'0xFF',2)",
+                "SELECT NULLIF(0,1),NULLIF(255,1),NULLIF(256,1),NULLIF(32767,1),NULLIF(32768,1),NULLIF(-1,1),NULLIF(-32768,1),NULLIF(-32769,1)",
+                "SELECT NULLIF(1,2),NULLIF(1,1+1),NULLIF(1,CAST(2 AS int)),NULLIF(1,1/2),NULLIF(1,NULL),NULLIF(0,''),NULLIF(255,256)",
+                "SELECT NULLIF(CAST(1 AS int),2),NULLIF(1+1,1),NULLIF(1,v) FROM (VALUES(2)) t(v)",
+                "SELECT 'N','NU','NUL','NULL','0xNULL',CAST(NULL AS VARCHAR(1)),CAST(NULL AS VARBINARY(5)),0x"
+            })
+            {
+                await using var cmd = new SqlCommand(query,connection);
+                await using var reader = await cmd.ExecuteReaderAsync();
+                do
+                {
+                    var columns = reader.GetColumnSchema().Select(c => new {
+                        c.ColumnName,c.DataTypeName,c.ColumnSize,c.AllowDBNull,c.NumericPrecision,c.NumericScale
+                    }).ToArray();
+                    Assert.True(await reader.ReadAsync());
+                    var cells = Enumerable.Range(0,reader.FieldCount).Select(i => Cell(reader,i)).ToArray();
+                    events.Add(JsonSerializer.Serialize(new { columns,cells }));
+                    Assert.False(await reader.ReadAsync());
+                } while (await reader.NextResultAsync());
+            }
+            return events.ToArray();
+        }
+        if (ReferenceConnection() is not string cs) return;
+        await using var reference = new SqlConnection(cs);
+        await reference.OpenAsync();
+        await VerifyReference(reference);
+        var expected = await Read(reference);
+        await using var local = new SqlConnection(fx.ConnectionString(encrypt:false,pooling:false));
+        await local.OpenAsync();
+        var actual = await Read(local);
+        for (int i=0; i<Math.Min(expected.Length,actual.Length); i++)
+            if (expected[i]!=actual[i]) log.WriteLine($"reference {expected[i]} local {actual[i]}");
+        Assert.Equal(expected,actual);
+    }
+}

@@ -1384,7 +1384,7 @@ fn lower_group_branch(
                         }
                         _ => {
                             anon_counter += 1;
-                            if anon_counter == 1 && !ctx.force_column_aliases {
+                            if !ctx.force_column_aliases {
                                 String::new()
                             } else {
                                 format!("column_{anon_counter}")

@@ -732,7 +732,7 @@ fn bacpac_offline_import_e2e_types_multi_bcp_and_warnings() {
         xml_doc: None,
     });
 
-    {
+    let archive = |second: &[u8]| {
         let f = File::create(&bacpac_path).unwrap();
         let mut zip = ZipWriter::new(f);
         let opt = SimpleFileOptions::default();
@@ -743,9 +743,10 @@ fn bacpac_offline_import_e2e_types_multi_bcp_and_warnings() {
         zip.start_file("Data/sales.Items/TableData-000-00000.BCP", opt).unwrap();
         zip.write_all(&item_bcp_0).unwrap();
         zip.start_file("Data/sales.Items/TableData-000-00001.BCP", opt).unwrap();
-        zip.write_all(&item_bcp_1).unwrap();
+        zip.write_all(second).unwrap();
         zip.finish().unwrap();
-    }
+    };
+    archive(&item_bcp_1);
 
     // 1. Dry run reports CLR warning cleanly
     let out_dir = TempDirGuard::new("pockettsql_bacpac_out");
@@ -769,6 +770,28 @@ fn bacpac_offline_import_e2e_types_multi_bcp_and_warnings() {
         "expected unsupported_clr warning in dry-run"
     );
 
+    // Fail after earlier batches commit. Reopen the original database on disk.
+    {
+        let engine = Engine::new(Instance::open_dir(out_dir.path()).unwrap());
+        engine.open_session("master", "sa").unwrap().execute_batch("CREATE DATABASE StoreFromBacpac").unwrap();
+        engine.open_session("StoreFromBacpac", "sa").unwrap()
+            .execute_batch("CREATE TABLE Original(id INT); INSERT Original VALUES(42)").unwrap();
+    }
+    archive(&item_bcp_0);
+    let failure = migrate_bacpac(&BacpacMigrateOptions {
+        input_path: bacpac_path.clone(), database: Some("StoreFromBacpac".into()),
+        data_dir: out_dir.path().into(), replace: true, dry_run: false, verify: true,
+        batch_size: 1, strict_modules: false,
+    }).unwrap_err();
+    assert!(matches!(failure.number, 2627 | 2601), "{failure}");
+    {
+        let engine = Engine::new(Instance::open_dir(out_dir.path()).unwrap());
+        let rows = engine.open_session("StoreFromBacpac", "sa").unwrap()
+            .execute_batch("SELECT id FROM Original").unwrap();
+        assert!(rows.iter().any(|o| matches!(o, ExecOutput::ResultSet(rs)
+            if rs.rows == vec![vec![pockettsql_types::SqlValue::Int(42)]])));
+    }
+    archive(&item_bcp_1);
     // 2. Full BACPAC migration + verification
     let rep = migrate_bacpac(&BacpacMigrateOptions {
         input_path: bacpac_path,

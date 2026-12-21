@@ -148,51 +148,29 @@ pub(crate) fn foreign_key_order(db: &MigratedDatabase) -> Result<Vec<&TableDef>,
     Ok(order)
 }
 
+/// Publish a schema only. Full imports defer publication until data and modules are complete.
 pub fn create_target_database(
     engine: &Engine,
     db: &MigratedDatabase,
     replace: bool,
 ) -> Result<Session, SqlError> {
+    let target = engine.instance();
+    let (import, session) = crate::staging::Import::begin(&std::env::temp_dir(), target, db, replace)?;
+    import.publish(target, session, &[])?;
+    engine.open_session(&db.name, "sa")
+}
+
+pub(crate) fn install_schema(
+    engine: &Engine,
+    db: &MigratedDatabase,
+) -> Result<Session, SqlError> {
     foreign_key_order(db)?;
-    // Resolve and parse before --replace can remove an existing target.
     let type_ddl = db.table_types.iter().map(emit_create_table_type).collect::<Result<Vec<_>, _>>()?;
     let table_ddl = db.tables.iter().map(emit_create_table).collect::<Result<Vec<_>, _>>()?;
     for ddl in type_ddl.iter().chain(&table_ddl) {
         parse_batches(ddl)?;
     }
     let mut master = engine.open_session("master", "sa")?;
-    let db_b = bracket_ident(&db.name);
-    let db_esc = escape_sql_str(&db.name);
-    let check_sql = format!("SELECT DB_ID(N'{db_esc}');");
-    let exists = first_rs(&master.execute_batch(&check_sql)?)
-        .and_then(|rs| rs.rows.first())
-        .and_then(|r| r.first())
-        .is_some_and(|v| !v.is_null());
-    if exists {
-        if replace {
-            // A syntactically valid expression may still reference a missing
-            // column. Bind the same schema in isolation before dropping data.
-            let scratch = Engine::new(pockettsql_catalog::Instance::in_memory()?);
-            let mut preview = scratch.open_session("master", "sa")?;
-            install_schema(&scratch, &mut preview, db, &type_ddl, &table_ddl)?;
-            master.execute_batch(&format!(
-                "ALTER DATABASE {db_b} SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE {db_b};"
-            ))?;
-        } else {
-            return Err(SqlError::internal(format!(
-                "Target database '{}' already exists (pass --replace to overwrite).",
-                db.name
-            )));
-        }
-    }
-
-    install_schema(engine, &mut master, db, &type_ddl, &table_ddl)
-}
-
-fn install_schema(
-    engine: &Engine, master: &mut Session, db: &MigratedDatabase,
-    type_ddl: &[String], table_ddl: &[String],
-) -> Result<Session, SqlError> {
     let db_b = bracket_ident(&db.name);
     master.execute_batch(&format!("CREATE DATABASE {db_b};"))?;
     let compat = db.compatibility_level.clamp(100, 170);
@@ -234,7 +212,7 @@ fn install_schema(
     }
 
     // 2. Table types, sequences, synonyms
-    for ddl in type_ddl {
+    for ddl in &type_ddl {
         sess.execute_batch(ddl)?;
     }
     for seq in &db.sequences {
@@ -245,7 +223,7 @@ fn install_schema(
     }
 
     // 3. Base tables (without non-PK indexes or FKs)
-    for ddl in table_ddl {
+    for ddl in &table_ddl {
         sess.execute_batch(ddl)?;
     }
 
@@ -644,7 +622,8 @@ mod tests {
 
 #[test]
 fn missing_computed_expression_cannot_replace_an_existing_target() {
-    let engine = Engine::new(pockettsql_catalog::Instance::in_memory().unwrap());
+    let inst = pockettsql_catalog::Instance::in_memory().unwrap();
+    let engine = Engine::new(inst.clone());
     let mut master = engine.open_session("master", "sa").unwrap();
     master.execute_batch("CREATE DATABASE ExistingTarget").unwrap();
     {
@@ -676,7 +655,24 @@ fn missing_computed_expression_cannot_replace_an_existing_target() {
         assert_eq!(first_rs(&out).unwrap().rows, [vec![SqlValue::Int(42)]]);
     }
     model.tables[0].columns[1].computed_definition = Some("x + 1".into());
+    let (import, session) = crate::staging::Import::begin(&std::env::temp_dir(), &inst, &model, true).unwrap();
+    let mismatch = TableMigrationSummary {
+        schema: "dbo".into(), name: "Incoming".into(), rows_loaded: 1,
+        verification: Some(crate::VerifyTableResult {
+            source_rows: 1, target_rows: 1, rows_matched: false,
+            sample_mismatch: Some("different value".into()),
+        }),
+    };
+    assert!(import.publish(&inst, session, &[mismatch]).is_err());
+    {
+        let mut reader = engine.open_session("ExistingTarget", "sa").unwrap();
+        assert!(create_target_database(&engine, &model, true).is_err());
+        let out = reader.execute_batch("SELECT id FROM KeepMe").unwrap();
+        assert_eq!(first_rs(&out).unwrap().rows, [vec![SqlValue::Int(42)]]);
+    }
+    model.compatibility_level = 140;
     let mut target = create_target_database(&engine, &model, true).unwrap();
+    assert_eq!(inst.get_database_compat_level("ExistingTarget").unwrap(), 140);
     let out = target.execute_batch("INSERT Incoming(x) VALUES (2); SELECT formula FROM Incoming").unwrap();
     assert_eq!(first_rs(&out).unwrap().rows, [vec![SqlValue::Int(3)]]);
 }

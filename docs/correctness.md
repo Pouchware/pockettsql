@@ -1849,3 +1849,21 @@ with 20 columns each had medians of 82.16 ms for INT and 87.13 ms for
 Turkish NVARCHAR. This includes engine catalog initialization during
 other test activity. It is a local workload comparison, not a before/after
 measurement of the repair pass or a release performance claim.
+
+### Offline import publication
+
+Live TDS and BACPAC imports used to drop an existing database before
+committing individual loads. Both now build a private file-backed instance
+per database. After loading, requested verification and finalization, SQLite
+backup copies the completed image in bounded page batches. The replica image
+publisher checks integrity and switches storage and compatibility level in
+one master transaction. A verification mismatch aborts publication. Existing
+non-strict warning policy still applies to optional indexes and modules.
+
+Local checks cover duplicate keys after a committed batch and reopening the
+old target, verification failure, a pinned reader, replacement and level 140.
+The destination must be offline. Separate instances do not share session
+pins. Multi-database jobs publish independently. Budget disk for the old
+image, scratch database and staged copy. Pending work includes reclaiming
+retired storage safely, crash injection during publication, large import
+benchmarks and live SQL Server 2022 and 2025 source runs.

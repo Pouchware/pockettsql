@@ -2,13 +2,15 @@ use crate::verification::{build_select_projection, mismatch};
 use std::collections::{HashMap, HashSet};
 
 use pockettsql_catalog::Instance;
-use pockettsql_engine::{Engine, Session};
+use pockettsql_engine::Session;
+#[cfg(test)]
+use pockettsql_engine::Engine;
 use pockettsql_tds::{TdsClient, TdsClientConfig, TdsEncryptMode};
 use pockettsql_types::{ResultSet, SqlError, SqlValue};
 
 use crate::ddl_emit::{bracket_ident, escape_sql_str, qualified_name};
 use crate::loader::{
-    checked_count, create_target_database, finalize_target_database, first_rs, load_table_rows_batch,
+    checked_count, finalize_target_database, first_rs, load_table_rows_batch,
     query_target_table_count, validate_dry_run,
 };
 use crate::model::{
@@ -112,13 +114,12 @@ pub async fn migrate_live(opts: &LiveMigrateOptions) -> Result<MigrationReport, 
     }
 
     let inst = Instance::open_dir(&opts.data_dir)?;
-    let engine = Engine::new(inst);
     let mut results = Vec::with_capacity(target_dbs.len());
     let batch_sz = opts.batch_size.max(1);
 
     for (db_name, extracted) in target_dbs.iter().zip(models) {
         client.use_database(db_name).await?;
-        let mut sess = create_target_database(&engine, &extracted, opts.replace)?;
+        let (import, mut sess) = crate::staging::Import::begin(&opts.data_dir, &inst, &extracted, opts.replace)?;
 
         let mut warnings = extracted.warnings.clone();
         let mut table_max_ids = Vec::with_capacity(extracted.tables.len());
@@ -172,6 +173,7 @@ pub async fn migrate_live(opts: &LiveMigrateOptions) -> Result<MigrationReport, 
             opts.strict_modules,
         )?;
 
+        import.publish(&inst, sess, &table_summaries)?;
         results.push(DatabaseMigrationResult {
             database: extracted.name,
             tables: table_summaries,

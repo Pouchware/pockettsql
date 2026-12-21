@@ -6,13 +6,14 @@ use std::fs::File;
 use std::io::Read;
 
 use pockettsql_tds::{OffsetBasis, decode_temporal_payload};
+#[cfg(test)]
 use pockettsql_engine::Engine;
 use pockettsql_types::{SqlDecimal, SqlError, SqlType, SqlValue};
 use roxmltree::Node;
 use zip::ZipArchive;
 
 use crate::loader::{
-    create_target_database, finalize_target_database, load_table_rows_batch,
+    finalize_target_database, load_table_rows_batch,
     query_target_table_count, validate_dry_run,
 };
 use crate::model::{
@@ -143,8 +144,7 @@ pub fn migrate_bacpac(opts: &BacpacMigrateOptions) -> Result<MigrationReport, Sq
     }
 
     let inst = pockettsql_catalog::Instance::open_dir(&opts.data_dir)?;
-    let engine = Engine::new(inst);
-    let mut sess = create_target_database(&engine, &migrated, opts.replace)?;
+    let (import, mut sess) = crate::staging::Import::begin(&opts.data_dir, &inst, &migrated, opts.replace)?;
 
     let mut table_max_ids = Vec::with_capacity(migrated.tables.len());
     let mut table_summaries = Vec::with_capacity(migrated.tables.len());
@@ -214,6 +214,7 @@ pub fn migrate_bacpac(opts: &BacpacMigrateOptions) -> Result<MigrationReport, Sq
         opts.strict_modules,
     )?;
 
+    import.publish(&inst, sess, &table_summaries)?;
     Ok(MigrationReport {
         mode: "bacpac".to_string(),
         dry_run: false,

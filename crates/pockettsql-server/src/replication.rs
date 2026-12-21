@@ -458,13 +458,10 @@ fn apply_entry(
     engine: &Engine,
     entry: LogEntry,
     receipt: Option<[u8; 32]>,
-) -> Result<(), SqlError> {
+) -> Result<bool, SqlError> {
     let mut session = engine.open_session(&entry.db, "sa")?;
     session.set_replay_mode(true);
-    match receipt {
-        Some(receipt) => session.apply_follower_unit(&entry.sql, receipt),
-        None => session.apply_replay_unit(&entry.sql),
-    }
+    session.apply_follower_unit(&entry.sql, receipt)
 }
 
 struct ReplicateRequest {
@@ -1316,7 +1313,11 @@ async fn handle_rpc_conn(stream: TcpStream, node: Arc<ClusterNode>) -> std::io::
                     for entry in pending {
                         if !entry.applied_locally {
                             let receipt = receipts.remove(&entry.index);
-                            apply_entry(&engine, entry, receipt)?;
+                            if !apply_entry(&engine, entry, receipt)? {
+                                // A later receipt must not certify an earlier
+                                // mixed or cross-database batch.
+                                receipts.clear();
+                            }
                         }
                     }
                     Ok::<_, SqlError>(())
@@ -1577,6 +1578,74 @@ mod store_tests {
 #[cfg(test)]
 mod follower_tests {
     use super::*;
+    // Fail the final Raft metadata write in a separate test process. Exit
+    // without dropping the node, closing connections or checkpointing WAL.
+    #[tokio::test]
+    async fn restart_after_data_commit_before_raft_ack() {
+        const CHILD: &str = "POCKETTSQL_TEST_RAFT_CRASH_DIR";
+        let child = std::env::var_os(CHILD);
+        let dir = child.clone().map(PathBuf::from).unwrap_or_else(|| {
+            std::env::temp_dir().join(format!("pql-crash-{}", uuid::Uuid::new_v4()))
+        });
+        let config = ClusterConfig {
+            node_id: 2,
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            peers: vec![],
+            state_dir: Some(dir.clone()),
+        };
+        let request = json!({
+            "type":"AppendEntries","leader_id":1,"term":1,
+            "prev_log_index":0,"prev_log_term":0,"leader_commit":1,
+            "entries":[{"index":1,"term":1,"db":"Orders","sql":"INSERT t VALUES(7)"}]
+        })
+        .to_string();
+        if child.is_some() {
+            let instance = Instance::open_dir(dir.join("data")).unwrap();
+            instance.create_database("Orders").unwrap();
+            let engine = Engine::new(instance.clone());
+            let mut reader = engine.open_session("Orders", "sa").unwrap();
+            reader.execute_batch("CREATE TABLE t(i INT)").unwrap();
+            let (_shutdown, rx) = watch::channel(false);
+            let node = ClusterNode::start(config, instance, rx).await.unwrap();
+            node.store.as_ref().unwrap().conn.lock().unwrap().execute_batch(
+                "CREATE TEMP TRIGGER fail_ack BEFORE INSERT ON raft_meta WHEN NEW.last_applied=1
+                 BEGIN SELECT RAISE(ABORT,'simulated metadata failure'); END;"
+            ).unwrap();
+            assert!(send_rpc(node.listen_addr(), &request, 3000).await.is_none());
+            assert!(node.failed.load(Ordering::Acquire));
+            assert_eq!(node.state.lock().unwrap().last_applied, 1);
+            std::process::exit(86);
+        }
+        let run = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "replication::follower_tests::restart_after_data_commit_before_raft_ack",
+                "--nocapture",
+            ])
+            .env(CHILD, &dir)
+            .output()
+            .unwrap();
+        assert_eq!(run.status.code(), Some(86), "{run:?}");
+        let instance = Instance::open_dir(dir.join("data")).unwrap();
+        let (shutdown, rx) = watch::channel(false);
+        let node = ClusterNode::start(config, instance.clone(), rx)
+            .await
+            .unwrap();
+        assert_eq!(node.store.as_ref().unwrap().load().unwrap().last_applied, 1);
+        let ack = send_rpc(node.listen_addr(), &request, 3000).await.unwrap();
+        assert_eq!(ack["success"], true);
+        let engine = Engine::new(instance);
+        let mut reader = engine.open_session("Orders", "sa").unwrap();
+        let result = reader.execute_batch("SELECT i FROM t").unwrap();
+        let pockettsql_types::ExecOutput::ResultSet(rows) = &result[0] else {
+            panic!()
+        };
+        assert_eq!(rows.rows, vec![vec![pockettsql_types::SqlValue::Int(7)]]);
+        shutdown.send(true).unwrap();
+        drop((reader, engine, node));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn interrupted_follower_requires_matching_receipts_from_every_database() {
         let dir = std::env::temp_dir().join(format!("pql-receipts-{}", uuid::Uuid::new_v4()));

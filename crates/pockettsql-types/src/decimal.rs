@@ -114,9 +114,11 @@ impl SqlDecimal {
                     SqlError::arithmetic_overflow(format!("Decimal overflow: {input}"))
                 })?;
         }
-        let mut adj_scale: i32 = frac_part.len() as i32 - exp_val;
+        let mut adj_scale = (frac_part.len() as i32)
+            .checked_sub(exp_val)
+            .ok_or_else(|| SqlError::conversion_failed(input, "decimal"))?;
         if adj_scale < 0 {
-            let mul_zeros = (-adj_scale) as u32;
+            let mul_zeros = adj_scale.unsigned_abs();
             if mul_zeros > Self::MAX_PRECISION as u32 {
                 return Err(SqlError::arithmetic_overflow(format!(
                     "Decimal overflow: {input}"
@@ -537,6 +539,15 @@ fn div_u256_by_10(hi: u128, lo: u128) -> (u128, u128, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decimal_exponent_boundaries() {
+        for text in ["1e-2147483648", "1.0e-2147483647", "1e2147483647", "1e-39"] {
+            assert!(SqlDecimal::parse(text).is_err(), "{text}");
+        }
+        assert_eq!(SqlDecimal::parse("1e-38").unwrap().scale, 38);
+        assert_eq!(SqlDecimal::parse("1.2e1").unwrap().to_string(), "12");
+    }
 
     #[test]
     fn decimal_parse_format_and_arith() {

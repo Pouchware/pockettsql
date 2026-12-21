@@ -119,6 +119,28 @@ public sealed partial class TypedOracleTests
             events.Add(JsonSerializer.Serialize(new { columns, values }));
             Assert.False(await reader.ReadAsync());
         }
+        foreach (var (collation, count) in new[] {
+            ("Latin1_General_100_CI_AS", 3),
+            ("Latin1_General_100_CI_AS_SC", 2),
+            ("Latin1_General_100_CI_AS_SC_UTF8", 2)
+        })
+        {
+            await using var cmd = new SqlCommand($"""
+                SELECT LEN(@s COLLATE {collation}),
+                       LEN(CAST(@s AS NVARCHAR(MAX)) COLLATE {collation}),
+                       CHARINDEX(N'x', @s COLLATE {collation})
+                """, conn);
+            cmd.Parameters.Add("@s", System.Data.SqlDbType.NVarChar, 16).Value = "😀x  ";
+            await using var reader = await cmd.ExecuteReaderAsync();
+            Assert.True(await reader.ReadAsync());
+            int length = reader.GetInt32(0), position = reader.GetInt32(2);
+            long wide = reader.GetInt64(1);
+            events.Add(JsonSerializer.Serialize(new { collation, length, position, wide }));
+            Assert.Equal(count, length);
+            Assert.Equal(count, position);
+            Assert.Equal((long)count, wide);
+            Assert.False(await reader.ReadAsync());
+        }
         foreach (var locale in new[] { "Turkish_CI_AS", "Turkish_CS_AS" })
         {
             await using var cmd = new SqlCommand($"""

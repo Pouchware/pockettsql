@@ -6,6 +6,8 @@ pub enum Collation {
     SqlLatin1GeneralCp1CiAs,
     SqlLatin1GeneralCp1CiAi,
     SqlLatin1GeneralCp1CsAs,
+    Latin1General100CiAs,
+    Latin1General100CiAsSc,
     Latin1General100CiAsUtf8,
     Latin1GeneralBin2,
     TurkishCiAs,
@@ -18,12 +20,27 @@ impl Collation {
             "SQL_Latin1_General_CP1_CI_AS" => Self::SqlLatin1GeneralCp1CiAs,
             "SQL_Latin1_General_CP1_CI_AI" => Self::SqlLatin1GeneralCp1CiAi,
             "SQL_Latin1_General_CP1_CS_AS" | "Latin1_General_CS_AS" => Self::SqlLatin1GeneralCp1CsAs,
-            "Latin1_General_100_CI_AS_UTF8" => Self::Latin1General100CiAsUtf8,
+            "Latin1_General_100_CI_AS" => Self::Latin1General100CiAs,
+            "Latin1_General_100_CI_AS_SC" => Self::Latin1General100CiAsSc,
+            "Latin1_General_100_CI_AS_SC_UTF8" => Self::Latin1General100CiAsUtf8,
             "Latin1_General_BIN2" | "Latin1_General_100_BIN2" => Self::Latin1GeneralBin2,
             "Turkish_CI_AS" => Self::TurkishCiAs,
             "Turkish_CS_AS" => Self::TurkishCsAs,
             _ => return None,
         })
+    }
+
+    pub fn supplementary_characters(self) -> bool {
+        matches!(self, Self::Latin1General100CiAsSc | Self::Latin1General100CiAsUtf8)
+    }
+
+    pub fn text_len(self, input: &str) -> usize {
+        let text = trim_trailing_spaces(input);
+        if self.supplementary_characters() {
+            text.chars().count()
+        } else {
+            text.encode_utf16().count()
+        }
     }
 
     pub fn uses_turkish_casing(self) -> bool {
@@ -53,9 +70,11 @@ impl Collation {
     /// Fold text without trimming. Pattern matching retains literal spaces.
     pub fn fold(self, s: &str) -> String {
         match self {
-            Self::SqlLatin1GeneralCp1CiAs | Self::Latin1General100CiAsUtf8 if s.is_ascii() =>
+            Self::SqlLatin1GeneralCp1CiAs | Self::Latin1General100CiAs
+            | Self::Latin1General100CiAsSc | Self::Latin1General100CiAsUtf8 if s.is_ascii() =>
                 s.to_ascii_lowercase(),
-            Self::SqlLatin1GeneralCp1CiAs | Self::Latin1General100CiAsUtf8 =>
+            Self::SqlLatin1GeneralCp1CiAs | Self::Latin1General100CiAs
+            | Self::Latin1General100CiAsSc | Self::Latin1General100CiAsUtf8 =>
                 s.chars().flat_map(char::to_lowercase).collect(),
             Self::SqlLatin1GeneralCp1CiAi => accent_insensitive_chars(s).collect(),
             Self::TurkishCiAs => s.chars().map(turkish_lower).collect(),
@@ -69,9 +88,11 @@ impl Collation {
         match self {
             Self::TurkishCiAs => turkish_lower(c),
             Self::SqlLatin1GeneralCp1CiAi => fold_ci_ai_char(c),
-            Self::SqlLatin1GeneralCp1CiAs | Self::Latin1General100CiAsUtf8 if c.is_ascii() =>
+            Self::SqlLatin1GeneralCp1CiAs | Self::Latin1General100CiAs
+            | Self::Latin1General100CiAsSc | Self::Latin1General100CiAsUtf8 if c.is_ascii() =>
                 c.to_ascii_lowercase(),
-            Self::SqlLatin1GeneralCp1CiAs | Self::Latin1General100CiAsUtf8 =>
+            Self::SqlLatin1GeneralCp1CiAs | Self::Latin1General100CiAs
+            | Self::Latin1General100CiAsSc | Self::Latin1General100CiAsUtf8 =>
                 c.to_lowercase().next().unwrap_or(c),
             _ => c,
         }
@@ -87,7 +108,9 @@ impl Collation {
             Collation::SqlLatin1GeneralCp1CiAs => "SQL_Latin1_General_CP1_CI_AS",
             Collation::SqlLatin1GeneralCp1CiAi => "SQL_Latin1_General_CP1_CI_AI",
             Collation::SqlLatin1GeneralCp1CsAs => "SQL_Latin1_General_CP1_CS_AS",
-            Collation::Latin1General100CiAsUtf8 => "Latin1_General_100_CI_AS_UTF8",
+            Collation::Latin1General100CiAs => "Latin1_General_100_CI_AS",
+            Collation::Latin1General100CiAsSc => "Latin1_General_100_CI_AS_SC",
+            Collation::Latin1General100CiAsUtf8 => "Latin1_General_100_CI_AS_SC_UTF8",
             Collation::Latin1GeneralBin2 => "Latin1_General_BIN2",
             Collation::TurkishCiAs => "Turkish_CI_AS",
             Collation::TurkishCsAs => "Turkish_CS_AS",
@@ -110,8 +133,11 @@ pub fn canonical_collation_name(raw: &str) -> Option<&'static str> {
         | "LATIN1_GENERAL_CI_AI"
         | "LATIN1_GENERAL_100_CI_AI"
         | "LATIN1_GENERAL_100_CI_AI_UTF8" => Some("SQL_Latin1_General_CP1_CI_AI"),
-        "LATIN1_GENERAL_100_CI_AS_UTF8" | "LATIN1_GENERAL_100_CI_AS" => {
-            Some("Latin1_General_100_CI_AS_UTF8")
+        "LATIN1_GENERAL_100_CI_AS" => Some("Latin1_General_100_CI_AS"),
+        "LATIN1_GENERAL_100_CI_AS_SC" => Some("Latin1_General_100_CI_AS_SC"),
+        // The shorter UTF8 alias is present in existing physical schemas.
+        "LATIN1_GENERAL_100_CI_AS_UTF8" | "LATIN1_GENERAL_100_CI_AS_SC_UTF8" => {
+            Some("Latin1_General_100_CI_AS_SC_UTF8")
         }
         "SQL_LATIN1_GENERAL_CP1_CS_AS" => Some("SQL_Latin1_General_CP1_CS_AS"),
         "LATIN1_GENERAL_CS_AS" | "LATIN1_GENERAL_100_CS_AS" => Some("Latin1_General_CS_AS"),
@@ -170,7 +196,7 @@ fn canonical_windows_or_sql_collation(upper: &str) -> Option<&'static str> {
         if is_turkish {
             Some("Turkish_CI_AS")
         } else if upper.contains("_UTF8") {
-            Some("Latin1_General_100_CI_AS_UTF8")
+            Some("Latin1_General_100_CI_AS_SC_UTF8")
         } else {
             Some("SQL_Latin1_General_CP1_CI_AS")
         }

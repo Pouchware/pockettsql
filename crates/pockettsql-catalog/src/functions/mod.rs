@@ -13,7 +13,6 @@ use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, Timelike, 
 use pockettsql_types::{
     SqlDecimal, SqlServerVersion, SqlType, SqlValue, compare_bin2, compare_ci_ai, compare_ci_as,
     compare_cs_as, compare_turkish_ci_as, compare_turkish_cs_as, format_guid_upper, parse_guid_str,
-    trim_trailing_spaces,
 };
 use parking_lot::RwLock;
 use rusqlite::Connection;
@@ -244,6 +243,9 @@ const KEY_COLLATIONS: &[(&str, KeyComparison)] = &[
     ("Latin1_General_100_CI_AI", compare_ci_ai),
     ("Latin1_General_100_CI_AI_UTF8", compare_ci_ai),
     ("Latin1_General_CI_AS", compare_ci_as),
+    ("Latin1_General_100_CI_AS", compare_ci_as),
+    ("Latin1_General_100_CI_AS_SC", compare_ci_as),
+    ("Latin1_General_100_CI_AS_SC_UTF8", compare_ci_as),
     ("Latin1_General_100_CI_AS_UTF8", compare_ci_as),
     ("DATABASE_DEFAULT", compare_ci_as),
     ("SQL_Latin1_General_CP1_CS_AS", compare_cs_as),

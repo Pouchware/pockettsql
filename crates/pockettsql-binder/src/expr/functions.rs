@@ -389,6 +389,17 @@ fn lower_call_body(
         simple
     } else {
         match fn_upper.as_str() {
+        "LEN" => {
+            let [FunctionArg::Expr(input)] = args else {
+                return Err(SqlError::new(174, 15, 1, "LEN requires 1 argument."));
+            };
+            let coll = projected_collation(input, ctx).unwrap_or("SQL_Latin1_General_CP1_CI_AS");
+            BoundExpr {
+                sql: format!("tsql_len({}, '{coll}')", arg_sqls[0]),
+                sql_type: arg_types[0].length_result(),
+                nullable: true,
+            }
+        }
         "CHARINDEX" => {
             if !(2..=3).contains(&args.len()) {
                 return Err(SqlError::new(174, 15, 1, "CHARINDEX requires 2 or 3 arguments."));
@@ -401,7 +412,7 @@ fn lower_call_body(
             let start = arg_sqls.get(2).map(String::as_str).unwrap_or("1");
             BoundExpr {
                 sql: format!("tsql_charindex({}, {}, {start}, '{coll}')", arg_sqls[0], arg_sqls[1]),
-                sql_type: arg_types[1].charindex_result(),
+                sql_type: arg_types[1].length_result(),
                 nullable: true,
             }
         }
@@ -1947,7 +1958,6 @@ fn try_lower_simple_udf(fn_upper: &str, arg_sqls: &[String]) -> Option<BoundExpr
         ("EVENTDATA", 0, true, "tsql_eventdata()", SqlType::Xml, true),
         ("TRIGGER_NESTLEVEL", 0, false, "tsql_trigger_nestlevel", SqlType::Int, false),
         ("CURSOR_STATUS", 0, false, "tsql_cursor_status", SqlType::SmallInt, true),
-        ("LEN", 0, false, "tsql_len", SqlType::Int, true),
         ("LEFT", 0, false, "tsql_left", SqlType::NVarChar(None), true),
         ("RIGHT", 0, false, "tsql_right", SqlType::NVarChar(None), true),
         ("PATINDEX", 0, false, "tsql_patindex", SqlType::Int, true),

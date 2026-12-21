@@ -621,3 +621,22 @@ fn computed_definitions_survive_reopen_without_becoming_defaults() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn len_and_position_agree_on_supplementary_units() {
+    use SqlValue::{BigInt, Int};
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    for (collation, units) in [
+        ("Latin1_General_100_CI_AS", 3),
+        ("Latin1_General_100_CI_AS_SC", 2),
+        ("Latin1_General_100_CI_AS_SC_UTF8", 2),
+    ] {
+        let sql = format!("SELECT LEN(N'😀x  ' COLLATE {collation}),
+            CHARINDEX(N'x',N'😀x' COLLATE {collation}),
+            LEN(CAST(N'😀x  ' AS NVARCHAR(MAX)) COLLATE {collation})");
+        assert_eq!(rows(&mut s, &sql), vec![vec![Int(units), Int(units), BigInt(i64::from(units))]], "{sql}");
+    }
+    assert_eq!(rows(&mut s, "SELECT LEN(0x612020),LEN(CAST(0xFF00 AS VARBINARY(MAX)))"),
+        vec![vec![Int(1), BigInt(2)]]);
+}

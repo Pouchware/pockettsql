@@ -636,68 +636,135 @@ impl<'a> Parser<'a> {
     }
 
     pub(super) fn parse_group_by(&mut self) -> Result<ParsedGroupBy, SqlError> {
-        if self.eat_kw("ROLLUP") {
-            self.expect_tok(&TokenKind::LParen)?;
-            let items = self.parse_expr_list()?;
-            self.expect_tok(&TokenKind::RParen)?;
-            let mut sets = Vec::with_capacity(items.len() + 1);
-            for len in (0..=items.len()).rev() {
-                sets.push(items[..len].to_vec());
-            }
-            return Ok((items, Some(sets)));
-        }
-        if self.eat_kw("CUBE") {
-            self.expect_tok(&TokenKind::LParen)?;
-            let items = self.parse_expr_list()?;
-            self.expect_tok(&TokenKind::RParen)?;
-            let n = items.len().min(6);
-            let mut sets = Vec::new();
-            for mask in (0..(1usize << n)).rev() {
-                let mut subset = Vec::new();
-                for (i, item) in items[..n].iter().enumerate() {
-                    if (mask & (1 << i)) != 0 {
-                        subset.push(item.clone());
-                    }
-                }
-                sets.push(subset);
-            }
-            sets.sort_by_key(|s| std::cmp::Reverse(s.len()));
-            return Ok((items, Some(sets)));
-        }
-        if self.eat_kw("GROUPING") && self.eat_kw("SETS") {
-            self.expect_tok(&TokenKind::LParen)?;
-            let mut sets = Vec::new();
-            let mut all_exprs = Vec::new();
-            loop {
-                if self.eat_tok(&TokenKind::LParen) {
-                    if self.eat_tok(&TokenKind::RParen) {
-                        sets.push(Vec::new());
+        // Comma-separated grouping elements form a Cartesian product.
+        // GROUPING SETS concatenates alternatives, preserving duplicates.
+        let mut fixed = Vec::new();
+        let mut product: Option<Vec<Vec<Expr>>> = None;
+        loop {
+            let alternatives = if self.check_kw("GROUPING") && self.check_kw_at(1, "SETS") {
+                self.pos += 2;
+                self.expect_tok(&TokenKind::LParen)?;
+                let mut sets = Vec::new();
+                loop {
+                    let group = if self.check_kw("ROLLUP") || self.check_kw("CUBE") {
+                        self.parse_grouping_operator()?
                     } else {
-                        let subset = self.parse_expr_list()?;
-                        self.expect_tok(&TokenKind::RParen)?;
-                        for e in &subset {
-                            if !all_exprs.contains(e) {
-                                all_exprs.push(e.clone());
-                            }
-                        }
-                        sets.push(subset);
-                    }
-                } else {
-                    let e = self.parse_expr()?;
-                    if !all_exprs.contains(&e) {
-                        all_exprs.push(e.clone());
-                    }
-                    sets.push(vec![e]);
+                        vec![self.parse_grouping_tuple()?]
+                    };
+                    Self::check_group_count(sets.len() + group.len())?;
+                    sets.extend(group);
+                    if !self.eat_tok(&TokenKind::Comma) { break; }
                 }
-                if !self.eat_tok(&TokenKind::Comma) {
-                    break;
+                self.expect_tok(&TokenKind::RParen)?;
+                Some(sets)
+            } else if self.check_kw("ROLLUP") || self.check_kw("CUBE") {
+                Some(self.parse_grouping_operator()?)
+            } else if self.check_tok(&TokenKind::LParen) && self.check_tok_at(1, &TokenKind::RParen) {
+                self.pos += 2;
+                Some(vec![Vec::new()])
+            } else {
+                fixed.push(self.parse_expr()?);
+                None
+            };
+            if let Some(next) = alternatives {
+                product = Some(if let Some(prefixes) = product {
+                    let count = prefixes.len() * next.len();
+                    Self::check_group_count(count)?;
+                    let mut joined = Vec::with_capacity(count);
+                    for prefix in &prefixes {
+                        for suffix in &next {
+                            Self::check_group_width(prefix.len() + suffix.len())?;
+                            joined.push(prefix.iter().chain(suffix).cloned().collect());
+                        }
+                    }
+                    joined
+                } else {
+                    next
+                });
+            }
+            if !self.eat_tok(&TokenKind::Comma) { break; }
+        }
+        let Some(mut sets) = product else { return Ok((fixed, None)); };
+        Self::check_group_width(fixed.len())?;
+        let mut keys = fixed.clone();
+        for set in &mut sets {
+            Self::check_group_width(fixed.len() + set.len())?;
+            for key in set.iter() {
+                if !keys.contains(key) {
+                    keys.push(key.clone());
+                    Self::check_group_width(keys.len())?;
                 }
             }
-            self.expect_tok(&TokenKind::RParen)?;
-            return Ok((all_exprs, Some(sets)));
+            set.extend_from_slice(&fixed);
         }
-        let exprs = self.parse_expr_list()?;
-        Ok((exprs, None))
+        Ok((keys, Some(sets)))
+    }
+
+    fn check_group_width(n: usize) -> Result<(), SqlError> {
+        if n > 32 {
+            return Err(SqlError::new(10706, 15, 1, "Too many expressions are specified in the GROUP BY clause. The maximum number is 32 when grouping sets are supplied."));
+        }
+        Ok(())
+    }
+
+    fn check_group_count(n: usize) -> Result<(), SqlError> {
+        if n > 4096 {
+            return Err(SqlError::new(10703, 15, 1, "Too many grouping sets. The maximum number is 4096."));
+        }
+        Ok(())
+    }
+
+    fn parse_grouping_tuple(&mut self) -> Result<Vec<Expr>, SqlError> {
+        if !self.check_tok(&TokenKind::LParen) {
+            return Ok(vec![self.parse_expr()?]);
+        }
+        let start = self.pos;
+        self.pos += 1;
+        if self.eat_tok(&TokenKind::RParen) { return Ok(Vec::new()); }
+        let keys = self.parse_expr_list()?;
+        self.expect_tok(&TokenKind::RParen)?;
+        if keys.len() == 1 {
+            // Parentheses may be part of a larger arithmetic expression.
+            self.pos = start;
+            return Ok(vec![self.parse_expr()?]);
+        }
+        Ok(keys)
+    }
+
+    fn parse_grouping_operator(&mut self) -> Result<Vec<Vec<Expr>>, SqlError> {
+        let cube = self.eat_kw("CUBE");
+        if !cube { self.expect_kw("ROLLUP")?; }
+        self.expect_tok(&TokenKind::LParen)?;
+        let mut units = Vec::new();
+        let mut width = 0;
+        loop {
+            let tuple = self.parse_grouping_tuple()?;
+            if tuple.is_empty() { return Err(SqlError::syntax("Empty grouping element.", 1)); }
+            width += tuple.len();
+            Self::check_group_width(width)?;
+            units.push(tuple);
+            if !self.eat_tok(&TokenKind::Comma) { break; }
+        }
+        self.expect_tok(&TokenKind::RParen)?;
+        if !cube {
+            return Ok((0..=units.len()).rev()
+                .map(|n| units[..n].iter().flatten().cloned().collect()).collect());
+        }
+        // Check before expanding or shifting, including on 32-bit targets.
+        if units.len() > 12 {
+            return Err(SqlError::new(10703, 15, 1, "Too many grouping sets. The maximum number is 4096."));
+        }
+        let mut sets = vec![Vec::new()];
+        for tuple in units {
+            let n = sets.len();
+            for i in 0..n {
+                let mut next = sets[i].clone();
+                next.extend_from_slice(&tuple);
+                sets.push(next);
+            }
+        }
+        sets.reverse();
+        Ok(sets)
     }
 
     pub(super) fn parse_expr_list(&mut self) -> Result<Vec<Expr>, SqlError> {

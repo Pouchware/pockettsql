@@ -2446,3 +2446,18 @@ fn scalar_subqueries_enforce_cardinality_before_writes() {
     use SqlValue::{Int as I, Null as N};
     assert!(matches!(&out[0], ExecOutput::ResultSet(rs) if rs.rows == vec![vec![I(1),I(5),I(8),N],vec![I(2),I(6),I(9),N]]), "{out:?}");
 }
+
+#[test]
+fn quantified_sources_do_not_shadow_outer_rows() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    let out = s.execute_batch("CREATE TABLE OuterValues(__item INT);
+        INSERT OuterValues VALUES (1),(2),(NULL);
+        SELECT __item FROM OuterValues AS __quantified
+        WHERE __quantified.__item = ANY (SELECT 2) ORDER BY __item").unwrap();
+    assert!(out.iter().any(|o| matches!(o,ExecOutput::ResultSet(rs) if rs.rows == vec![vec![SqlValue::Int(2)]])), "{out:?}");
+    let out = s.execute_batch("DELETE __quantified FROM OuterValues AS __quantified
+        WHERE __quantified.__item = ANY (SELECT 2);
+        SELECT __item FROM OuterValues ORDER BY __item").unwrap();
+    assert!(out.iter().any(|o| matches!(o,ExecOutput::ResultSet(rs) if rs.rows == vec![vec![SqlValue::Null],vec![SqlValue::Int(1)]])), "{out:?}");
+}

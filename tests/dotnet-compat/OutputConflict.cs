@@ -36,6 +36,11 @@ public sealed partial class TypedOracleTests
                     foreach (SqlError error in ex.Errors)
                         events.Add($"{error.Number}/{error.Class}/{error.State} {error.Message}");
                 }
+                single.CommandText = $"INSERT dbo.{name}(n,k) VALUES(7,@v+1)";
+                input.Value = 1;
+                var computed = await Assert.ThrowsAsync<SqlException>(() => single.ExecuteNonQueryAsync());
+                foreach (SqlError error in computed.Errors)
+                    events.Add($"{error.Number}/{error.Class}/{error.State} {error.Message}");
                 await using var update = new SqlCommand($"UPDATE dbo.{name} SET k=@v WHERE k=2",conn);
                 update.Parameters.Add("@v",System.Data.SqlDbType.Int).Value = 1;
                 var updateError = await Assert.ThrowsAsync<SqlException>(() => update.ExecuteNonQueryAsync());

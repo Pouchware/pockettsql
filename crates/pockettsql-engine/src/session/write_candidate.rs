@@ -51,7 +51,7 @@ impl Session {
         } else {
             None
         };
-        let single = matches!(&ins.source, InsertSource::Values(rows) if rows.len()==1);
+        let single = pockettsql_binder::binder::simple_insert_operands(ins);
         let mut attempts = i64::from(single);
         let mut conflict = None;
         let multi = allocate || ins.output.is_some() || matches!(ins.source, InsertSource::Exec(_));

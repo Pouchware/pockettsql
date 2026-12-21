@@ -915,9 +915,17 @@ impl Session {
                 Ok(FlowSignal::None)
             }
             Stmt::Return(expr) => {
-                let val = match expr {
-                    Some(e) => Some(self.eval_expr_typed(e, Some(&SqlType::Int))?),
-                    None => None,
+                let val = if let Some(e) = expr {
+                    let value = self.eval_expr_typed(e, None)?;
+                    Some(coerce_value(value, &SqlType::Int).map_err(|mut error| {
+                        if error.number == 8115 && let Some(name) = self.proc_stack.last() {
+                            error.trailing_info = Some(Box::new(SqlError::new(282, 0, 1,
+                                format!("The '{name}' procedure attempted to return a status of NULL, which is not allowed. A status of 0 will be returned instead."))));
+                        }
+                        error
+                    })?)
+                } else {
+                    None
                 };
                 Ok(FlowSignal::Return(val))
             }

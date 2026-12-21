@@ -25,6 +25,7 @@ pub struct SqlError {
     pub severity: u8,
     pub message: String,
     pub line: i32,
+    pub trailing_info: Option<Box<SqlError>>,
 }
 
 impl SqlError {
@@ -83,6 +84,7 @@ impl SqlError {
             severity,
             message: message.into(),
             line: 1,
+            trailing_info: None,
         }
     }
 

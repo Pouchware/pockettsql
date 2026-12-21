@@ -1531,6 +1531,29 @@ fn execute_tds_request_outcome(
     }
 }
 
+fn encode_routine_returns(buf: &mut Vec<u8>, outputs: &[ExecOutput], max_body: usize) -> Result<(), SqlError> {
+    for out in outputs {
+        if let ExecOutput::ReturnValue { name, value, .. } = out
+            && name.eq_ignore_ascii_case("RETURN_VALUE")
+        {
+            let pockettsql_types::SqlValue::Int(status) = value else {
+                return Err(SqlError::internal("Expected an INT procedure status."));
+            };
+            encode_return_status(buf, *status);
+        }
+    }
+    for out in outputs {
+        match out {
+            ExecOutput::ScalarReturn { sql_type, value } =>
+                encode_return_value_with_max_body(buf, "", sql_type, value, max_body)?,
+            ExecOutput::ReturnValue { name, sql_type, value } if !name.eq_ignore_ascii_case("RETURN_VALUE") =>
+                encode_return_value_with_max_body(buf, name, sql_type, value, max_body)?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 // DONE_COUNT means the count is valid, including zero. A statement
 // without a count must leave SqlClient.RecordsAffected unchanged.
 fn completion_fields(output: &ExecOutput, more: bool) -> (u16, u16, u64) {
@@ -1705,13 +1728,13 @@ async fn write_outputs_streamed_with_bufs<W: tokio::io::AsyncWrite + Unpin>(
     let stmt_done_token = if is_rpc { 0xFF } else { 0xFD };
     let has_ret_vals = outputs
         .iter()
-        .any(|o| matches!(o, ExecOutput::ReturnValue { .. }));
+        .any(|o| matches!(o, ExecOutput::ReturnValue { .. } | ExecOutput::ScalarReturn { .. }));
 
     for (idx, out) in outputs.iter().enumerate() {
         tx.emit(sw.buffer_mut(), idx);
         let has_more = tx.pending() || outputs[idx + 1..]
             .iter()
-            .any(|o| !matches!(o, ExecOutput::ReturnValue { .. }));
+            .any(|o| !matches!(o, ExecOutput::ReturnValue { .. } | ExecOutput::ScalarReturn { .. }));
         match out {
             ExecOutput::ResultSet(rs) => {
                 encode_colmetadata_ext(sw.buffer_mut(), &rs.columns, client_ce);
@@ -1768,7 +1791,7 @@ async fn write_outputs_streamed_with_bufs<W: tokio::io::AsyncWrite + Unpin>(
                 last_done_was_final = false;
                 sw.flush_full_packets().await?;
             }
-            ExecOutput::ReturnValue { .. } => {}
+            ExecOutput::ReturnValue { .. } | ExecOutput::ScalarReturn { .. } => {}
             ExecOutput::Error(err) => {
                 encode_error(sw.buffer_mut(), err);
                 had_error = true;
@@ -1786,30 +1809,12 @@ async fn write_outputs_streamed_with_bufs<W: tokio::io::AsyncWrite + Unpin>(
     tx.emit(sw.buffer_mut(), usize::MAX);
     let final_err_flag = tx.status(if had_error { 0x0002 } else { 0x0000 });
     if has_ret_vals {
-        for out in outputs {
-            if let ExecOutput::ReturnValue { name, value, .. } = out
-                && name.eq_ignore_ascii_case("RETURN_VALUE")
-            {
-                let rc = value.as_i64().ok().flatten().unwrap_or(0) as i32;
-                encode_return_status(sw.buffer_mut(), rc);
-            }
-        }
-        for out in outputs {
-            if let ExecOutput::ReturnValue {
-                name,
-                sql_type,
-                value,
-            } = out
-                && !name.eq_ignore_ascii_case("RETURN_VALUE")
-            {
-                let start = sw.buffer_mut().len();
-                if let Err(err) = encode_return_value_with_max_body(sw.buffer_mut(), name, sql_type, value, max_body) {
-                    sw.buffer_mut().truncate(start);
-                    encode_error(sw.buffer_mut(), &err);
-                    encode_done(sw.buffer_mut(), if is_rpc { 0xFE } else { 0xFD }, tx.status(0x0002), 0, 0);
-                    return sw.finish().await;
-                }
-            }
+        let start = sw.buffer_mut().len();
+        if let Err(err) = encode_routine_returns(sw.buffer_mut(), outputs, max_body) {
+            sw.buffer_mut().truncate(start);
+            encode_error(sw.buffer_mut(), &err);
+            encode_done(sw.buffer_mut(), if is_rpc { 0xFE } else { 0xFD }, tx.status(0x0002), 0, 0);
+            return sw.finish().await;
         }
         encode_done(
             sw.buffer_mut(),
@@ -1990,14 +1995,14 @@ fn encode_traced(
     let stmt_done_token = if is_rpc { 0xFF } else { 0xFD };
     let has_ret_vals = outputs
         .iter()
-        .any(|o| matches!(o, ExecOutput::ReturnValue { .. }));
+        .any(|o| matches!(o, ExecOutput::ReturnValue { .. } | ExecOutput::ScalarReturn { .. }));
 
     // First emit any ResultSets, Messages, EnvChanges, RowCounts; ReturnValues go before final DONEPROC
     for (idx, out) in outputs.iter().enumerate() {
         tx.emit(buf, idx);
         let has_more = tx.pending() || outputs[idx + 1..]
             .iter()
-            .any(|o| !matches!(o, ExecOutput::ReturnValue { .. }));
+            .any(|o| !matches!(o, ExecOutput::ReturnValue { .. } | ExecOutput::ScalarReturn { .. }));
         match out {
             ExecOutput::ResultSet(rs) => {
                 encode_colmetadata_ext(buf, &rs.columns, client_ce);
@@ -2041,7 +2046,7 @@ fn encode_traced(
                 );
                 last_done_was_final = false;
             }
-            ExecOutput::ReturnValue { .. } => {}
+            ExecOutput::ReturnValue { .. } | ExecOutput::ScalarReturn { .. } => {}
             ExecOutput::Error(err) => {
                 encode_error(buf, err);
                 had_error = true;
@@ -2058,30 +2063,12 @@ fn encode_traced(
     tx.emit(buf, usize::MAX);
     let final_err_flag = tx.status(if had_error { 0x0002 } else { 0x0000 });
     if has_ret_vals {
-        for out in outputs {
-            if let ExecOutput::ReturnValue { name, value, .. } = out
-                && name.eq_ignore_ascii_case("RETURN_VALUE")
-            {
-                let rc = value.as_i64().ok().flatten().unwrap_or(0) as i32;
-                encode_return_status(buf, rc);
-            }
-        }
-        for out in outputs {
-            if let ExecOutput::ReturnValue {
-                name,
-                sql_type,
-                value,
-            } = out
-                && !name.eq_ignore_ascii_case("RETURN_VALUE")
-            {
-                let start = buf.len();
-                if let Err(err) = encode_return_value_with_max_body(buf, name, sql_type, value, max_body) {
-                    buf.truncate(start);
-                    encode_error(buf, &err);
-                    encode_done(buf, if is_rpc { 0xFE } else { 0xFD }, tx.status(0x0002), 0, 0);
-                    return;
-                }
-            }
+        let start = buf.len();
+        if let Err(err) = encode_routine_returns(buf, outputs, max_body) {
+            buf.truncate(start);
+            encode_error(buf, &err);
+            encode_done(buf, if is_rpc { 0xFE } else { 0xFD }, tx.status(0x0002), 0, 0);
+            return;
         }
         encode_done(
             buf,

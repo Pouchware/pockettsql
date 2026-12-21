@@ -1251,6 +1251,10 @@ impl Session {
         let mut return_val: Option<SqlValue> = None;
         let mut positional_out_idx = 0usize;
         rpc_outputs.retain(|o| match o {
+            ExecOutput::ScalarReturn { value, .. } => {
+                return_val = Some(value.clone());
+                false
+            }
             ExecOutput::ReturnValue { name, value, .. } => {
                 if name == "RETURN_VALUE" {
                     return_val = Some(value.clone());

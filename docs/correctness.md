@@ -3519,3 +3519,15 @@ Use the same uncounted completion as DDL. Direct and parameterized paths
 now match both references across the scalar call, a NOCOUNT procedure,
 outer writes, explicit NOCOUNT changes, a zero-row delete and final count.
 This does not yet test return status binding on a native RPC.
+
+### Native RPC function results
+
+SqlClient receives a typed unnamed return parameter from a scalar function
+and an INT status from a procedure. Treating both as RETURNSTATUS wrapped
+BIGINT, dropped decimal scale and substituted zero for strings and NULL.
+ExecOutput::ScalarReturn separates the two throughout dispatch and TDS.
+The shared serializer rejects malformed procedure statuses. Procedure
+return conversion overflow also carries message 282 in SqlError.trailing_info.
+NativeReturnStatus compares six cases across both routine kinds against
+2022 and 2025. Other clients, local EXEC assignment failures and procedure
+warnings on successful NULL returns still need coverage.

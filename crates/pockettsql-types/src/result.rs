@@ -65,6 +65,7 @@ pub enum ExecOutput {
     RowCount { count: u64, is_select: bool },
     Message(String),
     EnvDbChange { old_db: String, new_db: String },
+    ScalarReturn { sql_type: SqlType, value: SqlValue },
     ReturnValue { name: String, sql_type: SqlType, value: SqlValue },
     Error(SqlError),
 }

@@ -99,6 +99,9 @@ impl Session {
     }
 
     pub fn reset_connection(&mut self, skip_tran: bool) -> Result<Option<(String, String)>, SqlError> {
+        if skip_tran {
+            self.transaction.require_usable()?;
+        }
         // Fast path for warm connection pools (go-mssqldb, SqlClient, tedious):
         // when no session state was dirtied since creation or the previous reset,
         // skip global lock-manager mutexes, RwLock writes, heap string allocations,
@@ -116,10 +119,10 @@ impl Session {
             if self.transaction.depth() > 0 {
                 self.rollback_tx(None)?;
             }
-            if self.transaction.storage_active() || !self.conn.is_autocommit() {
+            if !self.conn.is_autocommit() {
                 self.conn.execute_batch("ROLLBACK").map_err(|e| self.map_sqlite_err(e))?;
-                self.transaction.storage_ended();
             }
+            self.transaction.storage_ended();
             self.instance
                 .app_locks
                 .release_all_for_owner(LockOwner::Transaction(self.session_id));
@@ -284,7 +287,7 @@ impl Session {
     ) -> Result<u64, SqlError> {
         self.reset_clean = false;
         self.release_read_snapshot();
-        let result = self.check_attention().and_then(|()| {
+        let result = self.transaction.require_usable().and_then(|()| self.check_attention()).and_then(|()| {
             if self.transaction.depth() == 0 && !self.in_execute_batch && !self.replication_suppressed
                 && self.instance.has_replication_hook()
                 && self.pending_bulk.as_ref().is_some_and(|p| !p.is_temp)
@@ -655,6 +658,7 @@ impl Session {
     }
 
     pub fn begin_named_tx(&mut self, name: Option<&str>, isolation: Option<IsolationLevel>) -> Result<(), SqlError> {
+        self.transaction.require_usable()?;
         self.require_committable()?;
         let previous = self.isolation_level;
         if let Some(level) = isolation {
@@ -691,7 +695,7 @@ impl Session {
                 self.isolation_level,
                 IsolationLevel::Snapshot | IsolationLevel::RepeatableRead | IsolationLevel::Serializable
             ) {
-                retry_busy(|| self.begin_storage(false))
+                self.begin_storage(false, false)
                     .map_err(|e| self.map_sqlite_err(e))?;
                 self.transaction.storage_started();
             } else {
@@ -753,7 +757,7 @@ impl Session {
         }
         self.conn.execute_batch("ROLLBACK").map_err(|e| self.map_sqlite_err(e))?;
         self.transaction.storage_ended();
-        retry_busy(|| self.begin_storage(true)).map_err(|e| self.map_sqlite_err(e))?;
+        self.begin_storage(true, false).map_err(|e| self.map_sqlite_err(e))?;
         self.transaction.storage_started();
         Ok(())
     }
@@ -1032,13 +1036,29 @@ impl Session {
         result
     }
 
-    pub(super) fn begin_storage(&self, immediate: bool) -> rusqlite::Result<()> {
-        self.conn.execute_batch(if immediate { "BEGIN IMMEDIATE" } else { "BEGIN DEFERRED" })?;
+    // Retry only acquisition. Once BEGIN succeeds, a failure to establish
+    // the root mark must be unwound before another BEGIN can be attempted.
+    fn begin_storage(&mut self, immediate: bool, cancellable: bool) -> rusqlite::Result<()> {
+        let acquire = || self.conn.execute_batch(if immediate { "BEGIN IMMEDIATE" } else { "BEGIN DEFERRED" });
+        if cancellable {
+            retry_busy_cancellable(&self.cancel_flag, acquire)?;
+        } else {
+            retry_busy(acquire)?;
+        }
         if let Err(error) = self.conn.execute_batch("SAVEPOINT __pql_tx_root") {
-            self.conn.execute_batch("ROLLBACK")?;
+            if !self.conn.is_autocommit() && let Err(cleanup) = self.conn.execute_batch("ROLLBACK") {
+                self.note_failed_cleanup();
+                return Err(cleanup);
+            }
             return Err(error);
         }
         Ok(())
+    }
+
+    fn note_failed_cleanup(&mut self) {
+        if !self.conn.is_autocommit() {
+            self.transaction.cleanup_failed();
+        }
     }
 
     pub fn rollback_tx(&mut self, savepoint: Option<&str>) -> Result<(), SqlError> {
@@ -1187,6 +1207,9 @@ impl Session {
     }
 
     pub(super) fn execute_batch_core(&mut self, sql: &str) -> (Vec<ExecOutput>, Option<SqlError>) {
+        if let Err(error) = self.transaction.require_usable() {
+            return (vec![ExecOutput::Error(error.clone())], Some(error));
+        }
         let (mut outputs, mut fatal) = self.execute_batch_request(sql);
         if fatal.is_none() && let Err(err) = self.finish_transaction_request(&outputs) {
             outputs.push(ExecOutput::Error(err.clone()));
@@ -1240,7 +1263,7 @@ impl Session {
     // Keep the SQLite transaction private through the replication vote.
     // This internal boundary must not affect @@TRANCOUNT or batch scope.
     pub(super) fn with_replica_boundary<T>(&mut self, action: impl FnOnce(&mut Self) -> Result<T, SqlError>) -> Result<T, SqlError> {
-        retry_busy_cancellable(&self.cancel_flag, || self.begin_storage(true))
+        self.begin_storage(true, true)
             .map_err(|e| self.map_sqlite_err(e))?;
         self.replica_boundary = true;
         let result = action(self).and_then(|value| {
@@ -1251,10 +1274,14 @@ impl Session {
         self.approved_prefix = false;
         let completion = self.finish_replica_vote(result.is_ok());
         if result.is_err() && !self.conn.is_autocommit() {
-            if self.archiving_suppressed && self.replication_suppressed {
-                self.conn.execute_batch("ROLLBACK").map_err(|e| self.map_sqlite_err(e))?;
+            let cleanup = if self.archiving_suppressed && self.replication_suppressed {
+                self.conn.execute_batch("ROLLBACK").map_err(|e| self.map_sqlite_err(e))
             } else {
-                self.rollback_storage(false)?;
+                self.rollback_storage(false)
+            };
+            if let Err(error) = cleanup {
+                self.note_failed_cleanup();
+                return Err(error);
             }
         }
         completion?;
@@ -2005,7 +2032,7 @@ impl Session {
             self.prepare_cleanup().map(|_| ()).map_err(|e| self.map_sqlite_err(e))?;
         }
         let immediate = reserve_writer || self.tx_resources.staged_ops.iter().any(|op| matches!(op, StagedTxOp::Write(_)));
-        retry_busy_cancellable(&self.cancel_flag, || self.begin_storage(immediate))
+        self.begin_storage(immediate, true)
             .map_err(|e| self.map_sqlite_err(e))?;
         self.transaction.storage_started();
         // The SQLite transaction is fresh. On replay failure discard the entire

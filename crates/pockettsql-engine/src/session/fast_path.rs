@@ -71,6 +71,7 @@ impl Session {
         client_ce: bool,
         sink: &mut S,
     ) -> Result<Option<u64>, SqlError> {
+        self.transaction.require_usable()?;
         let pdef_trimmed = pdef.trim();
         if self.fmtonly
             || self.noexec
@@ -566,6 +567,7 @@ impl Session {
         pdef: &str,
         rpc_args: &[(&str, FastRpcVal<'_>)],
     ) -> Result<Option<CompiledDmlOutcome>, SqlError> {
+        self.transaction.require_usable()?;
         let pdef_trimmed = pdef.trim();
         if self.fmtonly
             || self.noexec

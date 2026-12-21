@@ -149,6 +149,9 @@ impl Session {
             }
         };
 
+        if name_upper != "SP_RESET_CONNECTION" {
+            self.transaction.require_usable()?;
+        }
         let mut outputs = Vec::new();
         let rpc_res: Result<(), SqlError> = (|| {
             match name_upper.as_str() {

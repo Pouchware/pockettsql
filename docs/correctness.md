@@ -3736,3 +3736,15 @@ cargo test --locked -p pockettsql-engine --lib transaction::
 Remaining work includes fault injection on rollback itself, crash/restart
 between journal and storage operations, lock release and snapshot behavior
 under competing writers, and differential checks with other drivers.
+
+### Rollback refusal and session reuse
+
+A SQLite authorizer denying ROLLBACK reproduced a successful BEGIN over
+a failed internal write. XACT_STATE alone cannot represent this case.
+When physical storage remains active without a logical owner the session
+rejects new work and transaction-preserving resets. A full reset can return
+the session to service only after rollback succeeds. An explicit owner
+instead keeps its depth and becomes uncommittable until rollback succeeds.
+The tests cover writer and savepoint boundaries, replica refusal, explicit
+rollback retry, and both direct reset and sp_reset_connection. These are
+storage safety invariants. They do not establish SQL Server error parity.

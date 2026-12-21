@@ -826,3 +826,24 @@ fn binary_conversion_respects_width_style_and_code_page() {
     assert_eq!(s.execute_batch("SELECT CONVERT(VARCHAR(8),0x4142,'2')").unwrap_err().number, 8116);
     assert_eq!(s.execute_batch("SELECT CONVERT(VARCHAR(8),0x4142,3)").unwrap_err().number, 9809);
 }
+
+#[test]
+fn literal_types_and_integer_overflow_do_not_depend_on_join_selection() {
+    use SqlValue::{Decimal, Int};
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE LiteralKeys(id INT PRIMARY KEY, i INT, b BIGINT);
+        INSERT LiteralKeys VALUES(1,2147483647,9223372036854775807)").unwrap();
+    let decimal = |s| Decimal(pockettsql_types::SqlDecimal::parse(s).unwrap());
+    for from in ["LiteralKeys a", "LiteralKeys a JOIN LiteralKeys b ON a.id=b.id"] {
+        let sql = format!("SELECT 2147483648, -2147483648, 9223372036854775807,
+            9007199254740993.50, 2147483649/2, 0.0010 FROM {from}");
+        assert_eq!(rows(&mut s, &sql), vec![vec![decimal("2147483648"),Int(i32::MIN),
+            decimal("9223372036854775807"),decimal("9007199254740993.50"),
+            decimal("1073741824.500000"),decimal("0.0010")]], "{sql}");
+        for expr in ["a.i+1", "a.b+1", "a.b*a.b", "(a.i+1)-1"] {
+            let sql = format!("SELECT {expr} FROM {from}");
+            assert_eq!(s.execute_batch(&sql).expect_err(&sql).number, 8115, "{sql}");
+        }
+    }
+}

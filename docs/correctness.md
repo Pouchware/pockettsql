@@ -2006,3 +2006,15 @@ Rust and SqlClient regressions cover round trips, truncation, padding, odd
 bytes and style errors. SQL Edge provided local examples. Legacy stored
 byte UDFs have no width metadata. Verify code pages other than CP1252,
 isolated surrogate handling and live SQL Server 2022 and 2025 separately.
+
+### Numeric tokens and native integer operators
+
+Binding, native evaluation, plan inference and histogram key extraction
+share numeric literal parsing. Whole numbers outside INT are exact decimals.
+The signed INT minimum is handled before negation. Native arithmetic now
+requires INT or BIGINT operands, uses i128 intermediates and checks the
+result domain before any outer operation. Other arithmetic follows binding.
+A join and single-table regression covers 2^53 + 1.5, the signed limits,
+a masked intermediate overflow and decimal division. SQL Edge showed a
+second discrepancy in decimal precision derivation for integer literals.
+Validate SQL Server metadata and separately audit fast parameterization.

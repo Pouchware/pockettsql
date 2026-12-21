@@ -269,61 +269,10 @@ fn lower_value(
                 nullable: false,
             })
         }
-        Expr::Int(s) => {
-            if let Ok(v) = s.parse::<i32>() {
-                let idx = ctx.push_param(SqlValue::Int(v));
-                Ok(BoundExpr {
-                    sql: format!("?{idx}"),
-                    sql_type: SqlType::Int,
-                    nullable: false,
-                })
-            } else if let Ok(v) = s.parse::<i64>() {
-                let idx = ctx.push_param(SqlValue::BigInt(v));
-                Ok(BoundExpr {
-                    sql: format!("?{idx}"),
-                    sql_type: SqlType::BigInt,
-                    nullable: false,
-                })
-            } else {
-                let d = SqlDecimal::parse(s)?;
-                let idx = ctx.push_param(SqlValue::Decimal(d));
-                Ok(BoundExpr {
-                    sql: format!("?{idx}"),
-                    sql_type: SqlType::Decimal {
-                        precision: 38,
-                        scale: 0,
-                    },
-                    nullable: false,
-                })
-            }
-        }
-        Expr::Float(s) => {
-            if s.contains('e') || s.contains('E') {
-                let f = s
-                    .parse::<f64>()
-                    .map_err(|_| SqlError::conversion_failed(s, "float"))?;
-                let idx = ctx.push_param(SqlValue::Float(f));
-                Ok(BoundExpr {
-                    sql: format!("?{idx}"),
-                    sql_type: SqlType::Float,
-                    nullable: false,
-                })
-            } else {
-                let d = SqlDecimal::parse(s)?;
-                let scale = d.scale;
-                // Decimal constants use the smallest precision that preserves trailing zeros.
-                let digits = d.unscaled.unsigned_abs().checked_ilog10().unwrap_or(0) + 1;
-                let precision = scale.max(digits as u8).min(38);
-                let idx = ctx.push_param(SqlValue::Decimal(d));
-                Ok(BoundExpr {
-                    sql: format!("?{idx}"),
-                    sql_type: SqlType::Decimal {
-                        precision,
-                        scale,
-                    },
-                    nullable: false,
-                })
-            }
+        Expr::Int(s) | Expr::Float(s) => {
+            let (sql_type, value) = SqlValue::numeric_literal(s)?;
+            let idx = ctx.push_param(value);
+            Ok(BoundExpr { sql: format!("?{idx}"), sql_type, nullable: false })
         }
         Expr::String { value, is_unicode } => {
             let ty = SqlType::inferred_text(value, *is_unicode);
@@ -416,6 +365,11 @@ fn lower_value(
                 }
                 Err(e) => Err(e),
             }
+        }
+        Expr::Unary { op: UnaryOp::Minus, expr } if matches!(expr.as_ref(),
+            Expr::Int(n) if n.parse::<u32>() == Ok(i32::MIN.unsigned_abs())) => {
+            let idx = ctx.push_param(SqlValue::Int(i32::MIN));
+            Ok(BoundExpr { sql: format!("?{idx}"), sql_type: SqlType::Int, nullable: false })
         }
         Expr::Unary { op, expr } => {
             let inner = lower_expr(expr, ctx, scope)?;

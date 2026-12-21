@@ -77,6 +77,25 @@ impl SqlType {
 }
 
 impl SqlValue {
+    /// Resolve the SQL token before choosing a physical representation.
+    /// Only scientific notation is approximate. Whole numbers outside
+    /// INT use minimum-precision decimal even when they fit in an i64.
+    pub fn numeric_literal(text: &str) -> Result<(SqlType, Self), SqlError> {
+        if let Ok(n) = text.parse::<i32>() {
+            return Ok((SqlType::Int, Self::Int(n)));
+        }
+        if text.contains(['e', 'E']) {
+            let f = text.parse::<f64>().map_err(|_| SqlError::conversion_failed(text, "float"))?;
+            if !f.is_finite() { return Err(overflow(&SqlType::Float)); }
+            return Ok((SqlType::Float, Self::Float(f)));
+        }
+        let d = SqlDecimal::parse(text)?;
+        let digits = d.unscaled.unsigned_abs().checked_ilog10().unwrap_or(0) + 1;
+        let precision = u8::try_from(digits).ok().filter(|p| *p <= SqlDecimal::MAX_PRECISION)
+            .ok_or_else(|| SqlError::arithmetic_overflow("Numeric literal exceeds precision 38."))?;
+        Ok((SqlType::Decimal { precision: precision.max(d.scale), scale: d.scale }, Self::Decimal(d)))
+    }
+
     pub fn coerce_numeric(&self, target: &SqlType) -> Result<Self, SqlError> {
         if self.is_null() {
             return Ok(Self::Null);

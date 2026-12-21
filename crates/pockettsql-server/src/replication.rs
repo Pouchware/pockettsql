@@ -380,17 +380,7 @@ impl RaftStore {
 fn apply_entry(engine: &Engine, entry: LogEntry) -> Result<(), SqlError> {
     let mut session = engine.open_session(&entry.db, "sa")?;
     session.set_replay_mode(true);
-    for output in session.execute_batch(&entry.sql)? {
-        if let pockettsql_types::ExecOutput::Error(error) = output {
-            return Err(error);
-        }
-    }
-    if session.trancount() != 0 {
-        return Err(SqlError::internal(
-            "Incomplete transaction in replication entry",
-        ));
-    }
-    Ok(())
+    session.apply_replay_unit(&entry.sql)
 }
 
 struct ReplicateRequest {

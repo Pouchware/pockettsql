@@ -598,6 +598,9 @@ impl Session {
                     return Err(SqlError::new(50000, 16, 1,
                         "Switching databases inside a transaction is not supported by PocketTSQL."));
                 }
+                if self.db_pin.is_none() {
+                    return Err(SqlError::internal("Cannot change databases during archive replay"));
+                }
                 let pin = self.instance.pin_database(name)?;
                 let (canonical, conn) = self
                     .instance

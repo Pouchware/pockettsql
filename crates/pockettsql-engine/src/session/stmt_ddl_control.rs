@@ -2042,20 +2042,7 @@ impl Session {
                     .instance
                     .resolve_database_name(name)?
                     .unwrap_or(canonical);
-                let mut entries = replay_entries.into_iter()
-                    .filter(|entry| entry.seq > position).peekable();
-                if entries.peek().is_some() {
-                    let mut replay = Self::new_replay_session(
-                        Arc::clone(&self.instance),
-                        &canonical,
-                        Arc::clone(&self.metrics),
-                        Arc::clone(&self.parse_cache),
-                    )?;
-                    for entry in entries {
-                        replay.execute_batch(&entry.sql)?;
-                        Instance::advance_restore_position(&replay.conn, entry.seq)?;
-                    }
-                }
+                self.replay_archive(&canonical, replay_entries.into_iter().filter(|entry| entry.seq > position))?;
                 self.instance.finish_restore(&canonical, *recovery)?;
                 if *recovery && self.current_db().eq_ignore_ascii_case(&canonical) {
                     let (_, new_conn) = self
@@ -2092,16 +2079,7 @@ impl Session {
                     .read_log_backup(&canonical, disk_path, stop_ms)?;
                 if !entries.is_empty() {
                     self.instance.mark_restore_in_progress(&canonical)?;
-                    let mut replay = Self::new_replay_session(
-                        Arc::clone(&self.instance),
-                        &canonical,
-                        Arc::clone(&self.metrics),
-                        Arc::clone(&self.parse_cache),
-                    )?;
-                    for entry in entries {
-                        replay.execute_batch(&entry.sql)?;
-                        Instance::advance_restore_position(&replay.conn, entry.seq)?;
-                    }
+                    self.replay_archive(&canonical, entries)?;
                 }
                 self.instance.finish_restore(&canonical, *recovery)?;
                 if *recovery && self.current_db().eq_ignore_ascii_case(&canonical) {

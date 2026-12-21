@@ -9,6 +9,8 @@ pub enum ErrorOrigin {
     Attention { statement_terminated: bool },
     /// Cancelled during schema resolution, before statement execution.
     SchemaAttention,
+    SchemaProbeTimeout { local_binding: bool },
+    SchemaChangeTimeout,
     ConstraintCreation { summary_state: u8, local_binding: bool },
     Dml,
     ColumnRewrite,
@@ -38,6 +40,9 @@ impl SqlError {
     }
 
     pub fn leaves_execution_scope(mut self) -> Self {
+        if let ErrorOrigin::SchemaProbeTimeout { local_binding } = &mut self.origin {
+            *local_binding = false;
+        }
         if let ErrorOrigin::ConstraintCreation { local_binding, .. } = &mut self.origin {
             *local_binding = false;
         }

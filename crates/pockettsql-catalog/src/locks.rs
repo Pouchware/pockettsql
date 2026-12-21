@@ -42,13 +42,17 @@ pub enum LockMode {
     Exclusive,
     /// Pre-bind wait only. Never retained as a transaction data lock.
     SchemaProbe,
+    /// Read committed waits for existing writers without retaining a lock
+    /// after the probe. The SQLite read supplies the committed snapshot.
+    ReadProbe,
     SchemaModification(usize),
 }
 
 impl LockMode {
     fn compatible(a: Self, b: Self) -> bool {
+        let held = |mode| if mode == Self::ReadProbe { Self::Shared } else { mode };
         matches!(
-            (a, b),
+            (held(a), held(b)),
             (Self::Shared, Self::Shared)
                 | (Self::Shared, Self::Update)
                 | (Self::Update, Self::Shared)
@@ -259,7 +263,7 @@ impl<'a> LockWait<'a> {
             if self.cancelled() { return Err(SqlError::cancelled()); }
             if let Some(delay) = self.next_wait() {
                 if gate.try_write_for(delay).is_some() { return Ok(()); }
-                if self.expired() { return Err(SqlError::lock_timeout(true)); }
+                if self.expired() { return Err(SqlError::lock_timeout(true).with_origin(pockettsql_types::error::ErrorOrigin::SchemaChangeTimeout)); }
             } else {
                 drop(gate.write());
                 return Ok(());
@@ -405,7 +409,7 @@ impl LockManager {
             let blockers = st.blockers(tx_id, &key, mode, schema_oid);
             if blockers.is_empty() {
                 st.wait_for.remove(&tx_id);
-                if mode == LockMode::SchemaProbe {
+                if matches!(mode, LockMode::SchemaProbe | LockMode::ReadProbe) {
                     return Ok(false);
                 }
                 if let Some(oid) = schema_oid {
@@ -444,7 +448,13 @@ impl LockManager {
 
             if wait.expired() {
                 st.wait_for.remove(&tx_id);
-                return Err(SqlError::lock_timeout(schema));
+                let err = SqlError::lock_timeout(schema);
+                use pockettsql_types::error::ErrorOrigin;
+                return Err(match mode {
+                    LockMode::SchemaProbe => err.with_origin(ErrorOrigin::SchemaProbeTimeout { local_binding: true }),
+                    LockMode::SchemaModification(_) => err.with_origin(ErrorOrigin::SchemaChangeTimeout),
+                    _ => err,
+                });
             }
             if let Some(delay) = wait.next_wait() {
                 self.cv.wait_for(&mut st, delay);
@@ -495,7 +505,7 @@ impl LockManager {
         for (key, holders) in &st.holders {
             for (&tx_id, &mode) in holders {
                 let mstr = match mode {
-                    LockMode::Shared => "S",
+                    LockMode::Shared | LockMode::ReadProbe => "S",
                     LockMode::Update => "U",
                     LockMode::Exclusive => "X",
                     LockMode::SchemaModification(_) => "Sch-M",
@@ -775,6 +785,25 @@ mod schema_tests {
         let token = change(b).unwrap().unwrap();
         locks.release_schema_change(2, token);
         assert_eq!(change(a).unwrap_err().state, 56);
+    }
+
+    #[test]
+    fn read_committed_waits_without_retaining_or_downgrading_locks() {
+        let locks = LockManager::new();
+        let row = LockKey::row("db", 42, "9");
+        let probe = |id| locks.acquire(id, row.clone(), LockMode::ReadProbe, 0);
+        probe(1).unwrap();
+        assert!(!locks.has_holders());
+        locks.acquire(1, row.clone(), LockMode::Update, 0).unwrap();
+        probe(2).unwrap();
+        locks.acquire(1, row.clone(), LockMode::Exclusive, 0).unwrap();
+        probe(1).unwrap();
+        let err = probe(2).unwrap_err();
+        assert_eq!((err.number, err.state), (1222, 51));
+        locks.acquire(2, LockKey::row("db", 42, "10"), LockMode::ReadProbe, 0).unwrap();
+        locks.release_all(1);
+        probe(2).unwrap();
+        assert!(!locks.has_holders());
     }
 
     #[test]

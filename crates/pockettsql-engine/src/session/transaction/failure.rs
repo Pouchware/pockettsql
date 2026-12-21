@@ -41,11 +41,14 @@ impl Policy {
         let conversion = runtime && matches!(error.number, 241 | 245 | 8114 | 8169);
         let arithmetic = runtime && matches!(error.number, 220 | 248 | 8115 | 8134)
             && self.arithabort && !self.ansi_warnings;
-        let abort = conversion || arithmetic
+        let abort = conversion || arithmetic || error.origin == ErrorOrigin::SchemaChangeTimeout
             || (self.xact_abort && !ignore_xact_abort_error(error));
         let disposition = if abort || is_batch_txn_aborting_error(error.number, is_dml) {
             Disposition::Rollback
-        } else if error.origin == ErrorOrigin::RaiseError || is_statement_terminating_error(error.number, is_dml) {
+        } else if error.origin == ErrorOrigin::RaiseError
+            || (runtime && error.number == 1222)
+            || is_statement_terminating_error(error.number, is_dml)
+        {
             Disposition::Continue
         } else {
             Disposition::EndBatch
@@ -151,7 +154,7 @@ fn ignore_xact_abort_error(err: &SqlError) -> bool {
     match err.origin {
         ErrorOrigin::Throw => return false,
         ErrorOrigin::RaiseError => return true,
-        ErrorOrigin::Engine | ErrorOrigin::ParameterBinding | ErrorOrigin::ConstraintCreation { .. } | ErrorOrigin::SchemaAttention | ErrorOrigin::Attention { .. } | ErrorOrigin::Dml | ErrorOrigin::ColumnRewrite | ErrorOrigin::Projection => {}
+        ErrorOrigin::SchemaProbeTimeout { .. } | ErrorOrigin::SchemaChangeTimeout | ErrorOrigin::Engine | ErrorOrigin::ParameterBinding | ErrorOrigin::ConstraintCreation { .. } | ErrorOrigin::SchemaAttention | ErrorOrigin::Attention { .. } | ErrorOrigin::Dml | ErrorOrigin::ColumnRewrite | ErrorOrigin::Projection => {}
     }
     let num = err.number;
     matches!(
@@ -186,6 +189,24 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn lock_timeouts_depend_on_request_phase() {
+        let policy = Policy { ansi_warnings: true, arithabort: true, xact_abort: false };
+        let row = SqlError::lock_timeout(false);
+        let bind = SqlError::lock_timeout(true)
+            .with_origin(ErrorOrigin::SchemaProbeTimeout { local_binding: true });
+        let change = SqlError::lock_timeout(true).with_origin(ErrorOrigin::SchemaChangeTimeout);
+        assert_eq!(policy.classify(&row, true).disposition, Disposition::Continue);
+        assert_eq!(policy.classify(&row, false).disposition, Disposition::Continue);
+        assert_eq!(policy.classify(&bind, false).disposition, Disposition::EndBatch);
+        assert!(policy.classify(&change, false).doom_if_caught);
+        assert_eq!(policy.classify(&change, false).disposition, Disposition::Rollback);
+        let abort = Policy { xact_abort: true, ..policy };
+        for error in [row, bind, change] {
+            assert_eq!(abort.classify(&error, false).disposition, Disposition::Rollback);
         }
     }
 

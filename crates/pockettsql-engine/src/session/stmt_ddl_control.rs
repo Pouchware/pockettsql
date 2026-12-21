@@ -843,7 +843,8 @@ impl Session {
                 self.try_depth -= 1;
                 match try_res {
                     Err(err) if err.is_attention() || matches!(err.origin,
-                        ErrorOrigin::ConstraintCreation { local_binding: true, .. }) => Err(err),
+                        ErrorOrigin::ConstraintCreation { local_binding: true, .. }
+                        | ErrorOrigin::SchemaProbeTimeout { local_binding: true }) => Err(err),
                     Ok(sig) => {
                         self.error_origin_proc = None;
                         Ok(sig)

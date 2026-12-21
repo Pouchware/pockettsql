@@ -3764,3 +3764,24 @@ compares ordered ledger rows with an independent replay of the SQL archive
 into an empty engine. The recovered database must admit a new write.
 These four boundaries do not simulate power loss or a stop between SQLite
 commit and publication of the archive record.
+
+### Timeout disposition and read visibility
+
+TransactionTimeout runs two clients with an explicit transaction, an earlier
+TEMP write and a savepoint. It compares UPDATE, DELETE, SELECT, ALTER TABLE
+and a SELECT blocked during schema binding, both caught and uncaught, with
+XACT_ABORT ON and OFF. SQL Server 2022 and 2025 both distinguished the phase
+of error 1222. With XACT_ABORT OFF, row timeouts allowed the following
+statement to run, and failed DML reported INFO 3621. A schema change timeout
+aborted the transaction. A schema probe timeout ended the batch and bypassed
+the local handler, even though both schema errors reported state 56.
+
+The lock manager now probes conflicting exclusive locks for ordinary
+locking read committed reads without retaining or downgrading existing
+locks. This verifies timeout behavior for the direct table path. Verify
+successful wakeups, plan-dependent probe coverage, joins, subqueries and
+changes to a predicate while waiting before extending that claim.
+A separate schedule starting a TEMP write *after* another connection takes
+a schema modification lock still encounters SQLite shared-cache schema
+locking in memory. The current campaign establishes its TEMP write before
+the blocker takes the lock. Keep that setup-order limitation open.

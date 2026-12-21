@@ -1732,7 +1732,9 @@ impl Session {
     }
 
     pub(super) fn acquire_select_logical_locks(&self, sel: &SelectStmt) -> Result<(), SqlError> {
-        if self.transaction.depth() <= 0 {
+        let explicit = self.transaction.depth() > 0;
+        let contended = self.instance.lock_manager.has_holders();
+        if !explicit && !contended {
             return Ok(());
         }
         let SetExpr::Query(q) = &sel.body else {
@@ -1757,19 +1759,20 @@ impl Session {
                 if has_nolock || self.isolation_level == IsolationLevel::ReadUncommitted {
                     continue;
                 }
-                let mode = if hints.iter().any(|h| h == "XLOCK") {
+                let retain = explicit && (hints.iter().any(|h| matches!(h.as_str(),
+                    "XLOCK" | "UPDLOCK" | "HOLDLOCK" | "REPEATABLEREAD" | "SERIALIZABLE"))
+                    || matches!(self.isolation_level, IsolationLevel::RepeatableRead | IsolationLevel::Serializable));
+                let mode = if !retain {
+                    let locking_read = hints.iter().any(|h| h == "READCOMMITTEDLOCK")
+                        || (self.isolation_level == IsolationLevel::ReadCommitted
+                            && !self.instance.snapshot_manager.db_flags(&db_now).1);
+                    (contended && locking_read).then_some(LockMode::ReadProbe)
+                } else if hints.iter().any(|h| h == "XLOCK") {
                     Some(LockMode::Exclusive)
                 } else if hints.iter().any(|h| h == "UPDLOCK") {
                     Some(LockMode::Update)
-                } else if hints.iter().any(|h| h == "HOLDLOCK" || h == "REPEATABLEREAD" || h == "SERIALIZABLE")
-                    || matches!(
-                        self.isolation_level,
-                        IsolationLevel::RepeatableRead | IsolationLevel::Serializable
-                    )
-                {
-                    Some(LockMode::Shared)
                 } else {
-                    None
+                    Some(LockMode::Shared)
                 };
                 let Some(lock_mode) = mode else {
                     continue;

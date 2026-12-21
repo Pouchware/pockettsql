@@ -271,29 +271,7 @@ pub fn clear_shard_conn_pool() {
     SHARD_CONN_POOL.with(|p| p.borrow_mut().clear());
 }
 
-/// Release any open `BEGIN DEFERRED` WAL read snapshots held by idle connections in this
-/// I/O shard's thread-local pool so background `PRAGMA wal_checkpoint(PASSIVE)` is never
-/// pinned behind a stale reader snapshot from an earlier read workload.
-#[inline]
-pub fn release_shard_read_snapshots() {
-    SHARD_CONN_POOL.with(|p| {
-        let mut v = p.borrow_mut();
-        for e in v.iter_mut() {
-            if e.read_snapshot_active {
-                e.read_snapshot_active = false;
-                let _ = unsafe {
-                    rusqlite::ffi::sqlite3_exec(
-                        e.conn.handle(),
-                        c"COMMIT;".as_ptr(),
-                        None,
-                        std::ptr::null_mut(),
-                        std::ptr::null_mut(),
-                    )
-                };
-            }
-        }
-    });
-}
+pub use transaction::snapshot::release_shard_read_snapshots;
 
 #[inline]
 fn is_shard_conn_pool_enabled() -> bool {
@@ -1033,6 +1011,10 @@ impl Session {
         {
             self.release_read_snapshot();
         }
+        // Never pool an untracked storage transaction.
+        if !self.read_snap_active && !self.conn.is_autocommit() {
+            return;
+        }
         let Some(raw_conn) = self.conn.take() else {
             return;
         };
@@ -1271,28 +1253,6 @@ impl Session {
         self.local_plan_l1.clear();
         self.local_write_l1.clear();
         self.synced_db_catalog_ver = self.instance.db_catalog_version();
-    }
-
-    #[inline]
-    pub fn has_read_snapshot(&self) -> bool {
-        self.read_snap_active
-    }
-
-    #[inline]
-    pub fn release_read_snapshot(&mut self) {
-        if self.read_snap_active {
-            self.read_snap_active = false;
-            self.read_snap_ops = 0;
-            unsafe {
-                rusqlite::ffi::sqlite3_exec(
-                    self.conn.handle(),
-                    c"COMMIT;".as_ptr(),
-                    None,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                );
-            }
-        }
     }
 
     pub fn shrink_idle_memory(&mut self) {

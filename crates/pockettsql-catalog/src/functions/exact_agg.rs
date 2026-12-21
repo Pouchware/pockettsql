@@ -4,6 +4,7 @@ use super::*;
 pub(super) enum ExactAggregate {
     DecimalSum,
     DecimalAverage,
+    MoneyAverage,
     IntAverage,
     BigIntAverage,
 }
@@ -54,10 +55,20 @@ impl ExactAggregate {
         };
         Ok(match self {
             Self::DecimalSum => Value::Text(s.sum.to_string()),
-            Self::DecimalAverage => {
+            Self::MoneyAverage | Self::DecimalAverage => {
+                // Divide at the result scale. Converting a six-place average
+                // to money later would round a quotient that must truncate.
+                let domain = match self {
+                    Self::MoneyAverage => SqlType::Money,
+                    _ => SqlType::Decimal { precision: 38, scale: s.sum.scale },
+                }.sum_or_average_type(true);
+                let (precision, scale) = domain.precision_and_scale();
+                let precision = u8::try_from(precision).map_err(|_| overflow())?;
+                let scale = u8::try_from(scale).map_err(|_| overflow())?;
                 let avg = s
                     .sum
-                    .sql_quotient(SqlDecimal::from_i64(s.count), 38, s.sum.scale.max(6))
+                    .sql_quotient(SqlDecimal::from_i64(s.count), precision, scale)
+                    .and_then(|d| domain.checked_decimal(d))
                     .map_err(|_| overflow())?;
                 Value::Text(avg.to_string())
             }

@@ -104,6 +104,18 @@ impl SqlType {
         })
     }
 
+    /// SQL Server SUM and AVG share promotions except for fixed-point scale.
+    pub fn sum_or_average_type(&self, average: bool) -> Self {
+        match self {
+            Self::TinyInt | Self::SmallInt => Self::Int,
+            Self::SmallMoney => Self::Money,
+            Self::Real => Self::Float,
+            Self::Numeric { scale, .. } | Self::Decimal { scale, .. } =>
+                self.with_decimal_shape(38, if average { (*scale).max(6) } else { *scale }),
+            _ => self.clone(),
+        }
+    }
+
     pub fn checked_decimal(&self, value: SqlDecimal) -> Result<SqlDecimal, SqlError> {
         let (_, scale) = self.precision_and_scale();
         let d = value.rescale(scale as u8)?;

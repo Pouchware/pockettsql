@@ -313,9 +313,17 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt) -> Result<(), Sql
                         return Err(SqlError::cannot_insert_null(&col.name, table));
                     }
                 }
+                let target_collation = if eff_ty.is_string() {
+                    let raw = col.collation.as_deref().unwrap_or("DATABASE_DEFAULT");
+                    Some(canonical_collation_name(raw).ok_or_else(|| {
+                        SqlError::new(448, 16, 1, format!("Invalid collation '{raw}'."))
+                    })?)
+                } else {
+                    None
+                };
                 let rewrite = ColumnRewrite::required(&existing.sql_type, &eff_ty)
                     || eff_nullable.is_some_and(|nullable| nullable != existing.nullable)
-                    || col.collation.is_some();
+                    || target_collation != existing.collation_name.as_deref();
                 if !rewrite || matches!(eff_ty, SqlType::DateTime | SqlType::SmallDateTime) {
                     validate_alter_column_existing_rows(
                         conn, &meta.physical_name, &existing.name, &existing.sql_type, &eff_ty,
@@ -326,7 +334,7 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt) -> Result<(), Sql
                     let edit = ColumnRewrite {
                         conversion,
                         name: &existing.name, source: &existing.sql_type, target: &eff_ty,
-                        collation: col.collation.as_deref().and_then(canonical_collation_name),
+                        collation: target_collation,
                         nullable: eff_nullable.unwrap_or(existing.nullable),
                     };
                     rebuild_sqlite_table(conn, &meta.physical_name, None, Some(edit), |_| true)?;
@@ -340,7 +348,7 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt) -> Result<(), Sql
                     r#"
                     UPDATE __sys_columns
                     SET type_spec = ?1, system_type_id = ?2, max_length = ?3,
-                        precision = ?4, scale = ?5, is_nullable = ?6
+                        precision = ?4, scale = ?5, is_nullable = ?6, collation_name = ?9
                     WHERE object_id = ?7 AND column_id = ?8
                     "#,
                     params![
@@ -352,9 +360,12 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt) -> Result<(), Sql
                         if is_nullable { 1 } else { 0 },
                         meta.object_id,
                         existing.column_id,
+                        target_collation,
                     ],
                 )
                 .map_err(|e| SqlError::internal(e.to_string()))?;
+                meta = find_table(conn, schema, table)?
+                    .ok_or_else(|| SqlError::invalid_object(&stmt.name.display()))?;
             }
             AlterTableAction::AddConstraint(constraint) => {
                 execute_add_constraint(conn, table, &meta, constraint, true, 0)?;

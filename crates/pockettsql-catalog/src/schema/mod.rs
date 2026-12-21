@@ -158,6 +158,7 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
     catalog_transaction(conn, |conn| {
         tables_ddl::create_catalog_tables(conn)?;
         offset_keys::upgrade(conn)?;
+        reconcile_text_collations(conn)?;
         identity::upgrade(conn)?;
         rowversion::upgrade(conn)?;
         views_sql::create_catalog_views(conn)?;
@@ -166,6 +167,41 @@ pub fn initialize_db_catalog(conn: &Connection) -> Result<(), SqlError> {
         tables_ddl::seed_principals(conn)?;
         Ok(())
     })
+}
+
+// Older ALTER COLUMN implementations changed the physical declaration but
+// left the previous comparison in __sys_columns. Recover only explicit
+// PocketTSQL text declarations, never SQLite's implicit BINARY fallback.
+fn reconcile_text_collations(conn: &Connection) -> Result<(), SqlError> {
+    let storage = |e: rusqlite::Error| SqlError::internal(e.to_string());
+    let mut stmt = conn.prepare(
+        "SELECT t.physical_name,c.name,c.object_id,c.column_id,c.collation_name
+         FROM __sys_tables t JOIN __sys_columns c ON c.object_id=t.object_id
+         JOIN main.sqlite_master m ON m.type='table' AND m.name=t.physical_name
+         WHERE t.is_user_table=1 AND c.is_computed=0 AND c.encryption_type IS NULL
+           AND c.system_type_id IN (167,175,231,239)"
+    ).map_err(storage)?;
+    let mut repairs = Vec::new();
+    let mut rows = stmt.query([]).map_err(storage)?;
+    while let Some(row) = rows.next().map_err(storage)? {
+        let table: String = row.get(0).map_err(storage)?;
+        let column: String = row.get(1).map_err(storage)?;
+        let (_, physical, ..) = conn.column_metadata(Some("main"), &table, &column).map_err(storage)?;
+        let Some(physical) = physical else { continue };
+        let name = physical.to_str().map_err(|e| SqlError::internal(e.to_string()))?;
+        if name.eq_ignore_ascii_case("BINARY") { continue; }
+        let canonical = pockettsql_types::canonical_collation_name(name)
+            .ok_or_else(|| SqlError::internal(format!("Unknown storage collation on {table}.{column}")))?;
+        let saved: Option<String> = row.get(4).map_err(storage)?;
+        if saved.as_deref() != Some(canonical) {
+            repairs.push((canonical, row.get::<_, i64>(2).map_err(storage)?, row.get::<_, i64>(3).map_err(storage)?));
+        }
+    }
+    for repair in repairs {
+        conn.execute("UPDATE __sys_columns SET collation_name=?1 WHERE object_id=?2 AND column_id=?3",
+            repair).map_err(storage)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn catalog_transaction(

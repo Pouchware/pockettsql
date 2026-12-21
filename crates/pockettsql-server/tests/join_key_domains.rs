@@ -469,3 +469,47 @@ fn replace_uses_source_collation_for_writes_and_bounds_expansion() {
         assert_eq!(rows(&mut s, &sql), vec![vec![text(&"b".repeat(size))]]);
     }
 }
+
+#[test]
+fn altered_collation_governs_writes_after_reopen() {
+    let dir = std::env::temp_dir().join(format!("pql_alter_coll_{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    {
+        let engine = Engine::new(Instance::open_dir(&dir).unwrap());
+        let mut s = engine.open_session("master", "sa").unwrap();
+        s.execute_batch(
+            "CREATE TABLE AlterKeys(id INT PRIMARY KEY, k NVARCHAR(10));
+             INSERT AlterKeys VALUES (1,N'A'),(2,N'a');
+             ALTER TABLE AlterKeys ALTER COLUMN k NVARCHAR(10) COLLATE Latin1_General_BIN2",
+        ).unwrap();
+        assert_eq!(rows(&mut s, "SELECT id FROM AlterKeys WHERE k=N'a'"), vec![vec![SqlValue::Int(2)]]);
+    }
+    // Synthesize the old on-disk split between the catalog and declaration.
+    {
+        let db = rusqlite::Connection::open(dir.join("master.db")).unwrap();
+        let changed = db.execute(
+            "UPDATE __sys_columns SET collation_name='SQL_Latin1_General_CP1_CI_AS'
+             WHERE column_id=2 AND object_id IN
+             (SELECT object_id FROM __sys_tables WHERE physical_name COLLATE BINARY='dbo__alterkeys')",
+            [],
+        ).unwrap();
+        assert_eq!(changed, 1);
+    }
+    drop(Instance::open_dir(&dir).unwrap());
+    {
+        let db = rusqlite::Connection::open(dir.join("master.db")).unwrap();
+        let saved: String = db.query_row(
+            "SELECT collation_name FROM __sys_columns WHERE column_id=2 AND object_id IN
+             (SELECT object_id FROM __sys_tables WHERE physical_name COLLATE BINARY='dbo__alterkeys')",
+            [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(saved, "Latin1_General_BIN2");
+    }
+    {
+        let engine = Engine::new(Instance::open_dir(&dir).unwrap());
+        let mut s = engine.open_session("master", "sa").unwrap();
+        s.execute_batch("DELETE FROM AlterKeys WHERE k=N'a'").unwrap();
+        assert_eq!(rows(&mut s, "SELECT id FROM AlterKeys"), vec![vec![SqlValue::Int(1)]]);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

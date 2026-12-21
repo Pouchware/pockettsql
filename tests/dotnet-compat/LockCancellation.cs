@@ -34,7 +34,21 @@ public sealed partial class TypedOracleTests
     public async Task MarsCancelBlockedWriteAfterTempReads()
         => await CheckCancellation(true, false, true, true, false, true, true, true);
 
-    private async Task CheckCancellation(bool schema, bool rpc, bool transaction, bool abort, bool caught, bool mars, bool pressure = false, bool readTemp = false)
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public async Task MarsCancelBlockedWriteAllocations(bool schema, bool abort)
+        => await CheckCancellation(schema, true, true, abort, false, true, pressure: true, allocations: true);
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task MarsCancelBlockedWriteDescendingIdentity(bool schema)
+        => await CheckCancellation(schema, false, true, true, true, true, pressure: true, allocations: true, descending: true);
+
+    private async Task CheckCancellation(bool schema, bool rpc, bool transaction, bool abort, bool caught, bool mars, bool pressure = false, bool readTemp = false, bool allocations = false, bool descending = false)
     {
         var cs = ReferenceConnection();
         if (cs == null) return;
@@ -51,12 +65,25 @@ public sealed partial class TypedOracleTests
             try
             {
                 await Execute(writer, abort ? "SET XACT_ABORT ON" : "SET XACT_ABORT OFF");
-                if (transaction && mars) await Execute(writer, "CREATE TABLE #prior(v int)");
+                if (transaction && mars) await Execute(writer, allocations
+                    ? $"CREATE TABLE #prior(id int IDENTITY(11,{(descending ? -3 : 3)}), v int, rv rowversion)"
+                    : "CREATE TABLE #prior(v int)");
+                byte[]? stamp = null;
                 await using var tx = transaction && mars ? writer.BeginTransaction() : null;
                 if (tx != null)
                 {
-                    await using var prior = new SqlCommand("INSERT #prior VALUES(7)", writer, tx);
+                    await using var prior = new SqlCommand("INSERT #prior(v) VALUES(7)", writer, tx);
                     events.Add(await prior.ExecuteNonQueryAsync());
+                    if (allocations)
+                    {
+                        await using var first = new SqlCommand("SELECT id,rv FROM #prior", writer, tx);
+                        await using var r = await first.ExecuteReaderAsync();
+                        Assert.True(await r.ReadAsync());
+                        events.Add(r.GetInt32(0));
+                        stamp = r.GetFieldValue<byte[]>(1);
+                        Assert.Equal(8, stamp.Length);
+                        Assert.False(await r.ReadAsync());
+                    }
                     if (pressure)
                     {
                         var source = readTemp ? "#prior" : "(VALUES (7)) AS data(v)";
@@ -132,6 +159,18 @@ public sealed partial class TypedOracleTests
                     if (tx.Connection != null) tx.Commit();
                     await using var persisted = new SqlCommand("SELECT COUNT(*) FROM #prior", writer);
                     events.Add((int)(await persisted.ExecuteScalarAsync())!);
+                    if (stamp != null)
+                    {
+                        await Execute(writer, "INSERT #prior(v) VALUES(8)");
+                        await using var next = new SqlCommand("SELECT id,rv FROM #prior WHERE v=8", writer);
+                        await using var r = await next.ExecuteReaderAsync();
+                        Assert.True(await r.ReadAsync());
+                        var current = r.GetFieldValue<byte[]>(1);
+                        Assert.Equal(8, current.Length);
+                        // tempdb stamps are shared across sessions, so gaps can vary.
+                        events.Add((r.GetInt32(0), current.AsSpan().SequenceCompareTo(stamp) > 0));
+                        Assert.False(await r.ReadAsync());
+                    }
                 }
                 else await Execute(writer, "IF @@TRANCOUNT > 0 COMMIT");
                 events.Add(await Execute(writer, $"UPDATE dbo.{name} SET v=v+1 WHERE k=1"));

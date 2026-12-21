@@ -3115,3 +3115,14 @@ versions in both modes, including the VALUES and #prior variants.
 
 Pending: exercise temporary identity and rowversion retention under DDL,
 and transaction rollback during connection reset and disconnect.
+
+### Preserving temporary allocations across attention
+
+Schema contention can also prevent preparing counter reads and writes. Under
+XACT_ABORT this reused an already observed identity (11 rather than 14) and
+rowversion after rollback. Keep read, rewind, retention and commit programs
+with the connection. Refresh the available TEMP counters after rollback,
+retaining only surviving object IDs. Persistent counters retain their separate
+catalog and replay handling. The MARS matrix now includes increasing and
+decreasing identities and verifies strict advancement of 8-byte rowversion
+tokens (absolute tempdb counters vary independently across servers).

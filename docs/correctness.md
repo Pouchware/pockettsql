@@ -3531,3 +3531,15 @@ return conversion overflow also carries message 282 in SqlError.trailing_info.
 NativeReturnStatus compares six cases across both routine kinds against
 2022 and 2025. Other clients, local EXEC assignment failures and procedure
 warnings on successful NULL returns still need coverage.
+
+### EXEC output copy-back
+
+SQL Server copies OUTPUT parameters in caller order. A failed conversion
+raises 8114 state 2, leaving earlier successful assignments intact and the
+status variable unchanged. Function/status assignment conversion failure
+instead preserved the caller value with @@ERROR zero in the tested cases.
+Emit only requested procedure outputs and never store an unconverted value
+under a conflicting type. ExecAssignments and ExecOutputOrder passed 11
+cases on both references, including reversed names, positional calls with
+only one OUTPUT and overflow on both sides. Mixed cursor and scalar outputs,
+non-numeric conversion failures and remote execution remain unverified.

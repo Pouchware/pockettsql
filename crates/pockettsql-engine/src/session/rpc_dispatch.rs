@@ -1144,6 +1144,11 @@ impl Session {
             }
             return Ok(());
         }
+        if let Some(rv) = &exec_stmt.return_var
+            && !self.vars.contains_key(&rv.to_ascii_lowercase())
+        {
+            return Err(SqlError::undeclared_variable(rv));
+        }
         let mut rpc_params = Vec::with_capacity(exec_stmt.args.len());
         let mut caller_var_refs: Vec<(usize, String)> = Vec::new();
         let mut cursor_out_targets: Vec<(Option<String>, usize, String)> = Vec::new();
@@ -1248,76 +1253,65 @@ impl Session {
             self.sync_cursor_status();
         }
 
-        let mut return_val: Option<SqlValue> = None;
-        let mut positional_out_idx = 0usize;
-        rpc_outputs.retain(|o| match o {
+        // Copy OUTPUT values in call-site order. On failure SQL Server
+        // keeps earlier assignments and leaves the status slot untouched.
+        let mut return_val = None;
+        let mut returned = Vec::new();
+        rpc_outputs.retain(|out| match out {
             ExecOutput::ScalarReturn { value, .. } => {
                 return_val = Some(value.clone());
                 false
             }
-            ExecOutput::ReturnValue { name, value, .. } => {
+            ExecOutput::ReturnValue { name, value, sql_type } => {
                 if name == "RETURN_VALUE" {
                     return_val = Some(value.clone());
-                    false
                 } else {
-                    let ret_clean = name.trim_start_matches('@');
-                    let named_caller = exec_stmt.args.iter().find_map(|arg| {
-                        if arg.is_output
-                            && arg
-                                .name
-                                .as_deref()
-                                .map(|n| n.eq_ignore_ascii_case(ret_clean))
-                                .unwrap_or(false)
-                            && let Expr::Var(v) = &arg.value
-                        {
-                            Some(v.as_str())
-                        } else {
-                            None
-                        }
-                    });
-                    let caller_var_name: Option<String> = if let Some(v) = named_caller {
-                        Some(v.to_string())
-                    } else {
-                        let pos_vars: Vec<&str> = caller_var_refs
-                            .iter()
-                            .filter(|(idx, _)| exec_stmt.args[*idx].name.is_none())
-                            .map(|(_, v)| v.as_str())
-                            .collect();
-                        if let Some(v) = pos_vars.get(positional_out_idx) {
-                            positional_out_idx += 1;
-                            Some((*v).to_string())
-                        } else {
-                            Some(ret_clean.to_string())
-                        }
-                    };
-                    if let Some(cv) = caller_var_name {
-                        let key = cv.to_ascii_lowercase();
-                        if let Some((ty, _)) = self.vars.get(&key).cloned() {
-                            let coerced = coerce_value(value.clone(), &ty).unwrap_or_else(|_| value.clone());
-                            self.vars.insert(key, (ty, coerced));
-                        }
-                    }
-                    false
+                    returned.push((name.trim_start_matches('@').to_owned(), sql_type.clone(), value.clone()));
                 }
+                false
             }
             _ => true,
         });
+        let mut positional = 0;
+        for (idx, caller) in caller_var_refs {
+            let slot = if let Some(name) = &exec_stmt.args[idx].name {
+                returned.iter().find(|(n, _, _)| n.eq_ignore_ascii_case(name.trim_start_matches('@')))
+            } else {
+                let result = returned.get(positional);
+                positional += 1;
+                result
+            };
+            if let Some((_, source, value)) = slot
+                && let Some((target, current)) = self.vars.get_mut(&caller.to_ascii_lowercase())
+            {
+                *current = coerce_value(value.clone(), target).map_err(|err| {
+                    if matches!(err.number, 220 | 244 | 245 | 248 | 8114 | 8115) {
+                        SqlError::new(8114, 16, 2, format!("Error converting data type {} to {}.",
+                            source.sql_server_name(), target.sql_server_name()))
+                    } else {
+                        err
+                    }
+                })?;
+            }
+        }
+        // A failed status/functional return conversion leaves the caller's
+        // value unchanged. Never store the source in a differently typed slot.
+        let assign_return = |session: &mut Self| -> Result<(), SqlError> {
+            if let Some(rv) = &exec_stmt.return_var {
+                let (ty, current) = session.vars.get_mut(&rv.to_ascii_lowercase())
+                    .ok_or_else(|| SqlError::undeclared_variable(rv))?;
+                match coerce_value(return_val.unwrap_or(SqlValue::Int(0)), ty) {
+                    Ok(value) => *current = value,
+                    Err(err) if matches!(err.number, 220 | 244 | 245 | 248 | 8114 | 8115) => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            Ok(())
+        };
         if let Err(e) = rpc_res {
             if e.number == 266 {
                 outputs.extend(rpc_outputs);
-                if let Some(rv) = &exec_stmt.return_var {
-                    let key = rv.to_ascii_lowercase();
-                    let ty = self
-                        .vars
-                        .get(&key)
-                        .map(|(t, _)| t.clone())
-                        .unwrap_or(SqlType::Int);
-                    let final_val = match return_val {
-                        Some(v) => coerce_value(v.clone(), &ty).unwrap_or(v),
-                        None => SqlValue::Int(0),
-                    };
-                    self.vars.insert(key, (ty, final_val));
-                }
+                assign_return(self)?;
             }
             return Err(e);
         }
@@ -1328,20 +1322,7 @@ impl Session {
         }
         outputs.extend(rpc_outputs);
 
-        if let Some(rv) = &exec_stmt.return_var {
-            let key = rv.to_ascii_lowercase();
-            let ty = self
-                .vars
-                .get(&key)
-                .map(|(t, _)| t.clone())
-                .unwrap_or(SqlType::Int);
-            let final_val = match return_val {
-                Some(v) => coerce_value(v.clone(), &ty).unwrap_or(v),
-                None => SqlValue::Int(0),
-            };
-            self.vars.insert(key, (ty, final_val));
-        }
-
+        assign_return(self)?;
         Ok(())
     }
 

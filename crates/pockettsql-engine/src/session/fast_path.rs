@@ -440,31 +440,7 @@ impl Session {
                 s
             }
         };
-        // Epoch-validated WAL read snapshot: skips per-SELECT fcntl/shm read-mark locks
-        // while no writes have committed to this DB (linearizable via db_write_epoch).
-        if self.read_snap_allowed {
-            let cur_ep = self.db_write_epoch.load(Ordering::Acquire);
-            if self.read_snap_active && (self.read_snap_epoch != cur_ep || self.read_snap_ops >= 4096) {
-                self.release_read_snapshot();
-            }
-            if !self.read_snap_active {
-                let rc = unsafe {
-                    rusqlite::ffi::sqlite3_exec(
-                        self.conn.handle(),
-                        c"BEGIN DEFERRED;".as_ptr(),
-                        None,
-                        std::ptr::null_mut(),
-                        std::ptr::null_mut(),
-                    )
-                };
-                if rc == rusqlite::ffi::SQLITE_OK {
-                    self.read_snap_active = true;
-                    self.read_snap_epoch = cur_ep;
-                    self.read_snap_ops = 0;
-                }
-            }
-            self.read_snap_ops += 1;
-        }
+        self.prepare_read_snapshot()?;
 
         let plan = &self.local_plan_l1[l1_idx].plan;
         unsafe { pockettsql_catalog::writer::validate_bind_count(raw_stmt, plan.slots.len()) }

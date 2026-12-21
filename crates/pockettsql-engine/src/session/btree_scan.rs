@@ -451,33 +451,7 @@ pub(super) fn try_direct_btree_parallel_int_scan(
 
     // Acquire a read snapshot on `conn` so SQLite's WAL read-mark pins both `.db` and `.db-wal`
     // frames `1..=mxFrame` for the entire duration of the scan.
-    let rc_begin = unsafe {
-        rusqlite::ffi::sqlite3_exec(
-            conn.handle(),
-            c"BEGIN DEFERRED;".as_ptr(),
-            None,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        )
-    };
-    if rc_begin != rusqlite::ffi::SQLITE_OK {
-        return None;
-    }
-    struct SnapGuard<'a>(&'a rusqlite::Connection);
-    impl Drop for SnapGuard<'_> {
-        fn drop(&mut self) {
-            unsafe {
-                rusqlite::ffi::sqlite3_exec(
-                    self.0.handle(),
-                    c"COMMIT;".as_ptr(),
-                    None,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                );
-            }
-        }
-    }
-    let _snap_guard = SnapGuard(conn);
+    let _snap_guard = super::transaction::snapshot::ScanGuard::begin(conn)?;
 
     // Execute a tiny read inside the transaction so SQLite actually acquires the WAL read-mark!
     let layout = resolve_table_scan_layout(conn, table_ident, &raw.scan_cols)?;

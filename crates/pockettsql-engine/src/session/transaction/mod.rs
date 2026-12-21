@@ -4,6 +4,7 @@ pub(super) mod cleanup;
 pub mod events;
 mod state;
 mod statement;
+pub(super) mod snapshot;
 pub(super) mod failure;
 pub(super) use state::State;
 use state::RollbackTarget;

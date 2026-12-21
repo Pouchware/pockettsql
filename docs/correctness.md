@@ -1898,3 +1898,10 @@ Non-SC slicing that would return an isolated UTF-16 surrogate reports
 gap. Stored legacy expressions without a collation argument retain scalar
 positions. Check 2022 and 2025 metadata, large index overflow semantics,
 profile-specific arity and the cost of bypassing native expression plans.
+
+The manual string_slice_perf test materializes and verifies 8192 slices of
+512-character ASCII input, once directly and once with a self join. Local
+debug medians in microseconds after warmup over 11 runs were 51565 and 9946
+at 2a62773, then 8952 and 11225 at ac1ed5c. Resolving the SC flag once in
+the binder and checking only the relevant ASCII prefix gave 6267 and 8391.
+These results cover short prefixes only and are not release throughput claims.

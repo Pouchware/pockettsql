@@ -275,8 +275,9 @@ fn check_scenario(
 
     // Optional differential comparison against real SQL Server if MSSQL_ORACLE_ADDR is configured
     if let Some((addr, pass)) = oracle {
+        let drop_db = format!("USE master;\nIF DB_ID(N'{db}') IS NOT NULL BEGIN ALTER DATABASE [{db}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [{db}]; END\nGO\n");
         let full_sql = format!(
-            "CREATE DATABASE [{db}];\nGO\nALTER DATABASE [{db}] SET COMPATIBILITY_LEVEL = {target_compat};\nGO\nUSE [{db}];\nGO\nSET NOCOUNT ON;\nGO\n{}\nGO\nPRINT '__ORACLE_BEGIN__';\nGO\n{}\nGO\nPRINT '__ORACLE_END__';\nGO\nUSE master;\nIF DB_ID(N'{db}') IS NOT NULL BEGIN ALTER DATABASE [{db}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [{db}]; END\nGO\n",
+            "{drop_db}CREATE DATABASE [{db}];\nGO\nALTER DATABASE [{db}] SET COMPATIBILITY_LEVEL = {target_compat};\nGO\nUSE [{db}];\nGO\nSET NOCOUNT ON;\nGO\n{}\nGO\nPRINT '__ORACLE_BEGIN__';\nGO\n{}\nGO\nPRINT '__ORACLE_END__';\nGO\n{drop_db}",
             sc.setup, sc.query
         );
         let sql_path = std::env::temp_dir().join(format!(
@@ -284,7 +285,7 @@ fn check_scenario(
             std::process::id()
         ));
         std::fs::write(&sql_path, &full_sql).expect("write oracle temp sql");
-        let res = Command::new("sqlcmd")
+        let run = || Command::new("sqlcmd")
             .args([
                 "-S",
                 addr,
@@ -306,6 +307,16 @@ fn check_scenario(
             .stdin(Stdio::null())
             .output()
             .expect("failed to invoke sqlcmd against MSSQL_ORACLE_ADDR");
+        let mut res = run();
+        // Parallel CREATE and DROP DATABASE can deadlock inside SQL Server's
+        // own CDC trigger procedure. No scenario can cause that error itself.
+        for _ in 0..3 {
+            let stdout = String::from_utf8_lossy(&res.stdout);
+            if !stdout.lines().any(|l| l.starts_with("Msg 1205,") && l.contains("Procedure sys.sp_MScdc")) {
+                break;
+            }
+            res = run();
+        }
         let _ = std::fs::remove_file(&sql_path);
         if !res.status.success() {
             let stdout = String::from_utf8_lossy(&res.stdout);

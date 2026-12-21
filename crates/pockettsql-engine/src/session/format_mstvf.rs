@@ -873,175 +873,24 @@ pub(super) fn format_resultset_as_json(
     })
 }
 
-pub(super) fn format_resultset_as_xml_for_select(
-    sel: &SelectStmt,
-    rs: &ResultSet,
-    fx: &ForXmlSpec,
-) -> String {
-    match &fx.mode {
-        ForXmlMode::Auto => {
-            let col_names: Vec<String> = rs.columns.iter().map(|c| c.name.clone()).collect();
-            let col_tables = derive_for_xml_auto_tables(sel, col_names.len());
-            let rows: Vec<Vec<Option<String>>> = rs
-                .rows
-                .iter()
-                .map(|row| {
-                    row.iter()
-                        .map(|val| {
-                            if val.is_null() {
-                                None
-                            } else {
-                                Some(val.to_display_string())
-                            }
-                        })
-                        .collect()
-                })
-                .collect();
-            pockettsql_catalog::xml::format_rows_as_xml_auto_with_ns(
-                &col_names,
-                &col_tables,
-                &rows,
-                fx.root.as_deref(),
-                fx.elements,
-                fx.elements_xsinil,
-                &sel.xml_namespaces,
-            )
-        }
-        ForXmlMode::Explicit => {
-            let col_names: Vec<String> = rs.columns.iter().map(|c| c.name.clone()).collect();
-            let rows: Vec<Vec<Option<String>>> = rs
-                .rows
-                .iter()
-                .map(|row| {
-                    row.iter()
-                        .map(|val| {
-                            if val.is_null() {
-                                None
-                            } else {
-                                Some(val.to_display_string())
-                            }
-                        })
-                        .collect()
-                })
-                .collect();
-            pockettsql_catalog::xml::format_rows_as_xml_explicit(
-                &col_names,
-                &rows,
-                fx.root.as_deref(),
-                fx.elements_xsinil,
-            )
-        }
-        _ => format_resultset_as_xml_with_ns(rs, fx, &sel.xml_namespaces),
-    }
-}
-
-pub(super) fn derive_for_xml_auto_tables(sel: &SelectStmt, col_len: usize) -> Vec<String> {
-    let SetExpr::Query(q) = &sel.body else {
-        return vec!["row".into(); col_len];
-    };
-    let mut table_entries: Vec<(String, String)> = Vec::new();
-    let push_tf = |tf: &TableFactor, entries: &mut Vec<(String, String)>| {
-        if let TableFactor::Table { name, alias, .. } = tf {
-            let tname = name.table_name().to_string();
-            let key = alias
-                .as_ref()
-                .map(|a| a.to_string())
-                .unwrap_or_else(|| tname.clone());
-            entries.push((key, tname));
-        }
-    };
-    for tr in &q.from {
-        push_tf(&tr.factor, &mut table_entries);
-        for j in &tr.joins {
-            push_tf(&j.right, &mut table_entries);
-        }
-    }
-    let default_tbl = table_entries
-        .first()
-        .map(|(k, _)| k.clone())
-        .unwrap_or_else(|| "row".into());
-    if table_entries.len() <= 1 && q.projection.len() != col_len {
-        return vec![default_tbl; col_len];
-    }
-    let mut out = Vec::with_capacity(col_len);
-    for item in &q.projection {
-        match item {
-            SelectItem::QualifiedWildcard(qual_name) => {
-                let qual = qual_name.table_name();
-                let tag = table_entries
-                    .iter()
-                    .find(|(k, t)| k.eq_ignore_ascii_case(qual) || t.eq_ignore_ascii_case(qual))
-                    .map(|(k, _)| k.clone())
-                    .unwrap_or_else(|| qual.to_string());
-                out.push(tag);
-            }
-            SelectItem::Wildcard => out.push(default_tbl.clone()),
-            SelectItem::Expr { expr, .. } => {
-                let tag = match expr {
-                    Expr::CompoundIdent(parts) if parts.len() >= 2 => {
-                        let q = &parts[parts.len() - 2];
-                        table_entries
-                            .iter()
-                            .find(|(k, t)| k.eq_ignore_ascii_case(q) || t.eq_ignore_ascii_case(q))
-                            .map(|(k, _)| k.clone())
-                            .unwrap_or_else(|| q.clone())
-                    }
-                    _ => default_tbl.clone(),
-                };
-                out.push(tag);
-            }
-        }
-    }
-    while out.len() < col_len {
-        out.push(default_tbl.clone());
-    }
-    out.truncate(col_len);
-    out
-}
-
-pub(super) fn format_resultset_as_xml_with_ns(
-    rs: &ResultSet,
-    fx: &ForXmlSpec,
-    xml_namespaces: &[(Option<String>, String)],
-) -> String {
-    let row_tag: Option<String> = match &fx.mode {
-        ForXmlMode::Raw(opt) => Some(opt.clone().unwrap_or_else(|| "row".into())),
-        ForXmlMode::Auto | ForXmlMode::Explicit => Some("row".into()),
-        ForXmlMode::Path(None) => Some("row".into()),
-        ForXmlMode::Path(Some(p)) => {
-            if p.is_empty() {
-                None
-            } else {
-                Some(p.clone())
-            }
-        }
-    };
-    let use_elements = matches!(fx.mode, ForXmlMode::Path(_)) || fx.elements;
-    let col_names: Vec<String> = rs.columns.iter().map(|c| c.name.clone()).collect();
-    let rows: Vec<Vec<Option<String>>> = rs
-        .rows
-        .iter()
-        .map(|row| {
-            row.iter()
-                .map(|val| {
-                    if val.is_null() {
-                        None
-                    } else {
-                        Some(val.to_display_string())
-                    }
-                })
-                .collect()
-        })
-        .collect();
-    pockettsql_catalog::xml::format_rows_as_xml_with_ns(
-        &col_names,
-        &rows,
-        row_tag.as_deref(),
-        fx.root.as_deref(),
-        use_elements,
-        fx.elements_xsinil,
-        xml_namespaces,
-    )
+/// `None` when the query produced no rows.
+pub(super) fn format_resultset_as_xml(sel: &SelectStmt, rs: &ResultSet, fx: &ForXmlSpec) -> Result<Option<String>, SqlError> {
+    let spec = pockettsql_binder::binder::for_xml_spec(sel, fx, &rs.columns)?;
+    let rows = rs.rows.iter().map(|row| {
+        row.iter().zip(&rs.columns).map(|(value, column)| {
+            Ok(match value {
+                SqlValue::Null => None,
+                SqlValue::Binary(bytes) => Some(pockettsql_catalog::functions::base64_encode_bytes(bytes, false)),
+                _ if column.sql_type.is_datetime() || matches!(column.sql_type,
+                    SqlType::Float | SqlType::Real | SqlType::Money | SqlType::SmallMoney) =>
+                {
+                    Some(pockettsql_types::text::serialized(value, &column.sql_type)?)
+                }
+                _ => Some(value.to_display_string()),
+            })
+        }).collect::<Result<Vec<_>, SqlError>>()
+    }).collect::<Result<Vec<_>, SqlError>>()?;
+    pockettsql_catalog::for_xml::render(&spec, &rows)
 }
 
 pub(super) fn retry_busy<T, F>(mut op: F) -> Result<T, rusqlite::Error>

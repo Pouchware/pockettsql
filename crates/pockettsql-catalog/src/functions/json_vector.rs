@@ -1914,7 +1914,7 @@ pub(super) fn format_rows_as_json_udf(spec_json: &str, rows_json: &str) -> Resul
     Ok(Value::Text(format!("[{}]", row_strs.join(","))))
 }
 
-pub(super) fn base64_encode_bytes(input: &[u8], url_safe: bool) -> String {
+pub fn base64_encode_bytes(input: &[u8], url_safe: bool) -> String {
     const STD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     const URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let tbl = if url_safe { URL } else { STD };

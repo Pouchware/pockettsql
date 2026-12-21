@@ -1524,87 +1524,138 @@ fn lower_group_branch(
     Ok((sql, out_cols, top_spec, order, projected))
 }
 
+/// Element name of every column in AUTO mode.
+fn for_xml_tables(sel: &SelectStmt, col_len: usize) -> Vec<String> {
+    let SetExpr::Query(q) = &sel.body else {
+        return vec!["row".into(); col_len];
+    };
+    let mut table_entries: Vec<(String, String)> = Vec::new();
+    let push_tf = |tf: &TableFactor, entries: &mut Vec<(String, String)>| {
+        match tf {
+            TableFactor::Table { name, alias, .. } => {
+                let table = name.table_name().to_string();
+                entries.push((alias.clone().unwrap_or_else(|| table.clone()), table));
+            }
+            TableFactor::Derived { alias, .. } | TableFactor::Values { alias, .. } => {
+                entries.push((alias.clone(), alias.clone()));
+            }
+            TableFactor::TableFunction { name, alias, .. } => {
+                let table = name.table_name().to_string();
+                entries.push((alias.clone().unwrap_or_else(|| table.clone()), table));
+            }
+            _ => {}
+        }
+    };
+    for tr in &q.from {
+        push_tf(&tr.factor, &mut table_entries);
+        for j in &tr.joins {
+            push_tf(&j.right, &mut table_entries);
+        }
+    }
+    let default_tbl = table_entries
+        .first()
+        .map(|(k, _)| k.clone())
+        .unwrap_or_else(|| "row".into());
+    if table_entries.len() <= 1 && q.projection.len() != col_len {
+        return vec![default_tbl; col_len];
+    }
+    let mut out = Vec::with_capacity(col_len);
+    for item in &q.projection {
+        match item {
+            SelectItem::QualifiedWildcard(qual_name) => {
+                let qual = qual_name.table_name();
+                let tag = table_entries
+                    .iter()
+                    .find(|(k, t)| k.eq_ignore_ascii_case(qual) || t.eq_ignore_ascii_case(qual))
+                    .map(|(k, _)| k.clone())
+                    .unwrap_or_else(|| qual.to_string());
+                out.push(tag);
+            }
+            SelectItem::Wildcard => out.push(default_tbl.clone()),
+            SelectItem::Expr { expr, .. } => {
+                let tag = match expr {
+                    Expr::CompoundIdent(parts) if parts.len() >= 2 => {
+                        let q = &parts[parts.len() - 2];
+                        table_entries
+                            .iter()
+                            .find(|(k, t)| k.eq_ignore_ascii_case(q) || t.eq_ignore_ascii_case(q))
+                            .map(|(k, _)| k.clone())
+                            .unwrap_or_else(|| q.clone())
+                    }
+                    // Computed columns stay with the element before them.
+                    _ => out.last().cloned().unwrap_or_else(|| default_tbl.clone()),
+                };
+                out.push(tag);
+            }
+        }
+    }
+    while out.len() < col_len {
+        out.push(default_tbl.clone());
+    }
+    out.truncate(col_len);
+    out
+}
+
+pub fn for_xml_spec(
+    sel: &SelectStmt,
+    fx: &ForXmlSpec,
+    columns: &[pockettsql_types::ColumnMeta],
+) -> Result<pockettsql_catalog::for_xml::Spec, SqlError> {
+    use pockettsql_catalog::for_xml::{Column, Mode, Spec};
+    let mode = match &fx.mode {
+        ForXmlMode::Raw(tag) => Mode::Raw(tag.clone().unwrap_or_else(|| "row".into())),
+        ForXmlMode::Path(tag) => Mode::Path(tag.clone().unwrap_or_else(|| "row".into())),
+        ForXmlMode::Explicit => Mode::Explicit,
+        ForXmlMode::Auto => {
+            if matches!(&sel.body, SetExpr::Query(q) if q.from.is_empty()) {
+                return Err(SqlError::new(6800, 16, 1, "FOR XML AUTO requires at least one table for generating XML tags. Use FOR XML RAW or add a FROM clause with a table name."));
+            }
+            Mode::Auto
+        }
+    };
+    let tables = if mode == Mode::Auto { for_xml_tables(sel, columns.len()) } else { vec![String::new(); columns.len()] };
+    Ok(Spec {
+        mode,
+        root: fx.root.clone(),
+        elements: fx.elements,
+        xsinil: fx.elements_xsinil,
+        base64: fx.binary_base64,
+        namespaces: sel.xml_namespaces.clone(),
+        columns: columns.iter().zip(tables).map(|(column, table)| Column {
+            name: column.name.clone(),
+            table,
+            xml: column.sql_type == SqlType::Xml,
+            binary: column.sql_type.is_binary(),
+        }).collect(),
+    })
+}
+
 pub(crate) fn lower_for_xml_scalar(
     sq: &SelectStmt,
     fx: &ForXmlSpec,
     ctx: &mut BindContext<'_>,
     outer_scope: &[ScopeColumn],
 ) -> Result<crate::expr::BoundExpr, SqlError> {
-    if matches!(fx.mode, ForXmlMode::Path(Some(ref p)) if p.is_empty())
-        && let SetExpr::Query(q) = &sq.body
-        && q.projection.len() == 1
-        && fx.root.is_none()
-    {
-        return lower_for_xml_path_scalar(q, &sq.order_by, ctx, outer_scope);
-    }
-
-    let mut inner_sel = sq.clone();
-    inner_sel.for_xml = None;
-    let sub = lower_correlated_subquery(&inner_sel, ctx, outer_scope)?;
-    let row_tag: Option<String> = match &fx.mode {
-        ForXmlMode::Raw(opt) => Some(opt.clone().unwrap_or_else(|| "row".into())),
-        ForXmlMode::Auto | ForXmlMode::Explicit => Some("row".into()),
-        ForXmlMode::Path(None) => Some("row".into()),
-        ForXmlMode::Path(Some(p)) => {
-            if p.is_empty() {
-                None
-            } else {
-                Some(p.clone())
-            }
+    let mut inner = sq.clone();
+    inner.for_xml = None;
+    let sub = lower_correlated_subquery(&inner, ctx, outer_scope)?;
+    let spec = for_xml_spec(sq, fx, &sub.columns)?;
+    let spec = ctx.push_param(SqlValue::String(spec.encode()?));
+    // Column names may repeat or be empty, so address them by position.
+    let names: Vec<String> = (1..=sub.columns.len()).map(|i| format!("c{i}")).collect();
+    let cells: Vec<String> = sub.columns.iter().zip(&names).map(|(column, name)| {
+        if column.sql_type.is_binary() {
+            format!("tsql_base64_encode({name})")
+        } else {
+            serialized_cell(&column.sql_type, name)
         }
-    };
-    let use_elements = matches!(fx.mode, ForXmlMode::Path(_)) || fx.elements;
-    let json_esc = |s: &str| {
-        let mut out = String::with_capacity(s.len() + 2);
-        out.push('"');
-        for ch in s.chars() {
-            match ch {
-                '"' => out.push_str("\\\""),
-                '\\' => out.push_str("\\\\"),
-                '\n' => out.push_str("\\n"),
-                '\r' => out.push_str("\\r"),
-                '\t' => out.push_str("\\t"),
-                c => out.push(c),
-            }
-        }
-        out.push('"');
-        out
-    };
-    let opt_str = |o: Option<&str>| match o {
-        Some(s) => json_esc(s),
-        None => "null".into(),
-    };
-    let cols_json: Vec<String> = sub.columns.iter().map(|c| json_esc(&c.name)).collect();
-    let spec_json = format!(
-        "{{\"row_tag\":{},\"root\":{},\"use_elements\":{},\"xsinil\":{},\"cols\":[{}]}}",
-        opt_str(row_tag.as_deref()),
-        opt_str(fx.root.as_deref()),
-        use_elements,
-        fx.elements_xsinil,
-        cols_json.join(",")
-    );
-    let spec_idx = ctx.push_param(SqlValue::String(spec_json));
-    let arr_args: Vec<String> = sub
-        .columns
-        .iter()
-        .enumerate()
-        .map(|(i, c)| {
-            let cname = if c.name.is_empty() {
-                format!("column_{}", i + 1)
-            } else {
-                c.name.clone()
-            };
-            format!("tsql_display_cell(__fx.{})", sqlite_ident(&cname))
-        })
-        .collect();
+    }).collect();
     let sql = format!(
-        "tsql_for_xml(?{spec_idx}, COALESCE((SELECT json_group_array(json_array({})) FROM ({}) AS __fx), '[]'))",
-        arr_args.join(", "),
-        sub.sql
-    );
+        "(WITH __fx({}) AS ({}) SELECT tsql_for_xml(?{spec}, json_group_array(json_array({}))) FROM __fx)",
+        names.join(", "), sub.sql, cells.join(", "));
     Ok(crate::expr::BoundExpr {
         sql,
-        sql_type: SqlType::Xml,
+        sql_type: if fx.type_directive { SqlType::Xml } else { SqlType::NVarChar(None) },
         nullable: true,
     })
 }
@@ -1772,67 +1823,3 @@ pub(crate) fn lower_for_json_scalar(
         nullable: true,
     })
 }
-
-pub(crate) fn lower_for_xml_path_scalar(
-    q: &QuerySpec,
-    order_by: &[OrderByExpr],
-    ctx: &mut BindContext<'_>,
-    outer_scope: &[ScopeColumn],
-) -> Result<crate::expr::BoundExpr, SqlError> {
-    let mut from_parts = Vec::new();
-    let mut scope = Vec::new();
-    let aliases_start = ctx.table_aliases.len();
-    let saved_relations = std::mem::take(&mut ctx.relation_semantics);
-    for tref in &q.from {
-        let (part_sql, part_scope) = lower_table_ref(tref, ctx, outer_scope)?;
-        from_parts.push(part_sql);
-        scope.extend(part_scope);
-    }
-    let local_aliases: Vec<(String, TableMeta)> = ctx.table_aliases[aliases_start..].to_vec();
-    let mut expr_scope = scope.clone();
-    expr_scope.extend(outer_scope.iter().cloned());
-
-    let val_expr = match q.projection.first() {
-        Some(SelectItem::Expr { expr, .. }) => lower_expr(expr, ctx, &expr_scope)?.sql,
-        _ => "''".into(),
-    };
-    let order_clause = if order_by.is_empty() {
-        String::new()
-    } else {
-        let mut obs = Vec::new();
-        for o in order_by {
-            let bo = lower_expr(&o.expr, ctx, &expr_scope)?;
-            let dir = if o.asc { "ASC" } else { "DESC" };
-            obs.push(format!("{} {dir}", bo.ordered(crate::expr::projected_collation(&o.expr, ctx))));
-        }
-        format!(" ORDER BY {}", obs.join(", "))
-    };
-    let mut sql = format!("(SELECT COALESCE(GROUP_CONCAT(COALESCE(({val_expr}), ''), ''{order_clause}), '')");
-    if !from_parts.is_empty() {
-        sql.push_str(" FROM ");
-        sql.push_str(&from_parts.join(", "));
-    }
-    let rls_aliases: Vec<(Option<String>, TableMeta)> = local_aliases
-        .iter()
-        .map(|(q, m)| (Some(q.clone()), m.clone()))
-        .collect();
-    let rls_conds = collect_rls_predicates(&rls_aliases, &expr_scope, ctx)?;
-    let mut where_parts = Vec::new();
-    if let Some(w) = &q.where_clause {
-        let bw = lower_expr(w, ctx, &expr_scope)?;
-        where_parts.push(bw.sql);
-    }
-    where_parts.extend(rls_conds);
-    if !where_parts.is_empty() {
-        sql.push_str(&format!(" WHERE {}", where_parts.join(" AND ")));
-    }
-    sql.push(')');
-    ctx.relation_semantics = saved_relations;
-    ctx.table_aliases.truncate(aliases_start);
-    Ok(crate::expr::BoundExpr {
-        sql,
-        sql_type: SqlType::NVarChar(None),
-        nullable: true,
-    })
-}
-

@@ -256,6 +256,7 @@ impl<'a> Parser<'a> {
                 let mut elements = false;
                 let mut elements_xsinil = false;
                 let mut type_directive = false;
+                let mut binary_base64 = false;
                 while self.eat_tok(&TokenKind::Comma) {
                     if self.eat_kw("TYPE") {
                         type_directive = true;
@@ -267,7 +268,8 @@ impl<'a> Parser<'a> {
                             let _ = self.eat_kw("ABSENT");
                         }
                     } else if self.eat_kw("BINARY") {
-                        let _ = self.eat_kw("BASE64");
+                        self.expect_kw("BASE64")?;
+                        binary_base64 = true;
                     } else if self.eat_kw("XMLDATA") {
                         // accepted legacy FOR XML directive
                     } else if self.eat_kw("XMLSCHEMA") {
@@ -298,6 +300,7 @@ impl<'a> Parser<'a> {
                     elements,
                     elements_xsinil,
                     type_directive,
+                    binary_base64,
                 });
             } else if self.eat_kw("BROWSE") {
                 // SELECT ... FOR BROWSE accepted

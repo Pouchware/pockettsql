@@ -3957,5 +3957,21 @@ that compares column types, values, errors and completion counts. The scenarios
 in `corpus/text_conversion.rs` are part of the live differential run.
 
 Known differences: money arithmetic is typed as decimal, FORMAT covers only
-part of the .NET patterns, ISNUMERIC rejects currency symbols, and FOR XML still
-uses storage text. `GETDATE()` is evaluated for each row, not once per statement.
+part of the .NET patterns, and ISNUMERIC rejects currency symbols. `GETDATE()` is evaluated for each row, not once per statement.
+
+## FOR XML documents
+
+Result sets and scalar subqueries used different writers. The common
+`STUFF((SELECT ',' + s ... FOR XML PATH('')), 1, 1, '')` form did not escape
+markup and ignored aliases, DISTINCT and TOP.
+
+- `pockettsql-catalog/src/for_xml.rs` now renders RAW, AUTO, PATH and EXPLICIT for
+  both. It covers name encoding, node tests, `data()` separators, nested XML
+  values, whitespace entities, `XSINIL` and errors 6800, 6809, 6829, 6850, 6852 and
+  6864.
+- Without `TYPE` a subquery is `nvarchar(max)` and a result set is `ntext`. A
+  query without rows returns no document for FOR XML and FOR JSON. The completion
+  count is the number of source rows.
+
+The 47 dedicated FOR XML probe batches match SQL Server 2022 and 2025, including
+column types. AUTO assigns an unqualified column of a join to the preceding table.

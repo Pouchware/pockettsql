@@ -31,7 +31,7 @@ pub use describe::{describe_undeclared_parameters, describe_undeclared_parameter
 pub(crate) use dml::bind_default_assignment;
 pub use dml::{simple_insert_operands, bind_bulk_rows, bind_row_transition, bind_insert_transition, validate_insert_output, validate_write_columns, bind_output_into, bind_row_insert, bind_delete, bind_insert, bind_insert_with_identity, checked_assignment, bind_update};
 pub use select::{
-    bind_select, validate_inline_function, validate_view_projection, bind_select_into, CopiedIdentity, collect_rls_predicates, expr_is_raw_json, expr_is_raw_json_in_ctx, lower_select_with_ctx, select_json_col_flags,
+    bind_select, for_xml_spec, validate_inline_function, validate_view_projection, bind_select_into, CopiedIdentity, collect_rls_predicates, expr_is_raw_json, expr_is_raw_json_in_ctx, lower_select_with_ctx, select_json_col_flags,
 };
 pub(crate) use select::{
     lower_for_json_scalar, lower_for_xml_scalar,

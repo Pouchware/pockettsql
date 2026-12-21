@@ -13,6 +13,7 @@ pub mod spatial;
 pub mod tde;
 pub mod tz;
 pub mod writer;
+pub mod for_xml;
 pub mod xml;
 
 pub use applock::{AppLockRegistry, LockOwner};

@@ -87,5 +87,31 @@ pub fn scenarios() -> Vec<Scenario> {
                 "[{\"a\":1.5000,\"b\":2.500000000000000e+000,\"c\":\"2024-02-09T00:00:00\",\"d\":\"2024-02-09T10:20:30Z\",\"e\":\"10:20:30\"}]",
             ]],
         },
+        Scenario {
+            name: "xml_path_concatenation_escapes_and_names",
+            setup: "CREATE TABLE dbo.X(g int, s varchar(20));\nGO\nINSERT dbo.X VALUES(1,'a<b'),(1,'c&d'),(1,'c&d'),(2,'e');",
+            query: "SELECT g, STUFF((SELECT ',' + s FROM dbo.X i WHERE i.g = o.g ORDER BY s FOR XML PATH('')), 1, 1, ''),
+                    STUFF((SELECT DISTINCT ',' + s FROM dbo.X i WHERE i.g = o.g FOR XML PATH(''), TYPE).value('.', 'varchar(max)'), 1, 1, ''),
+                    (SELECT TOP 1 s FROM dbo.X i WHERE i.g = o.g ORDER BY s FOR XML PATH(''))
+                FROM dbo.X o GROUP BY g ORDER BY g;",
+            expected_rows: vec![
+                vec!["1", "a&lt;b,c&amp;d,c&amp;d", "a<b,c&d", "<s>a&lt;b</s>"],
+                vec!["2", "e", "e", "<s>e</s>"],
+            ],
+        },
+        Scenario {
+            name: "xml_node_tests_nesting_and_value_forms",
+            setup: "",
+            query: "SELECT (SELECT 'z' AS [@id], 'b' AS [text()], 1 AS [a/b], 2 AS [a/c], (SELECT 1 AS k FOR XML PATH('in'), TYPE) FOR XML PATH('w')),
+                    (SELECT v AS [data()] FROM (VALUES('p'), ('q')) t(v) FOR XML PATH('')),
+                    (SELECT CAST(1.5 AS money) AS [m 1], CAST(2.5 AS float) AS f, CAST('2024-02-09' AS datetime) AS d FOR XML RAW),
+                    (SELECT 1 AS a WHERE 1 = 0 FOR XML PATH);",
+            expected_rows: vec![vec![
+                "<w id=\"z\">b<a><b>1</b><c>2</c></a><in><k>1</k></in></w>",
+                "p q",
+                "<row m_x0020_1=\"1.5000\" f=\"2.500000000000000e+000\" d=\"2024-02-09T00:00:00\"/>",
+                "NULL",
+            ]],
+        },
     ]
 }

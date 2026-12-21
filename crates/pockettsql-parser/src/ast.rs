@@ -743,6 +743,7 @@ pub struct ForXmlSpec {
     pub elements: bool,
     pub elements_xsinil: bool,
     pub type_directive: bool,
+    pub binary_base64: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

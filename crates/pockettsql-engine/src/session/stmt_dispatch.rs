@@ -1157,7 +1157,10 @@ impl Session {
                     &fallback_flags
                 }
             };
-            let json_str = format_resultset_as_json(&rs, fj, json_flags)?;
+            let mut rows = Vec::new();
+            if count > 0 {
+                rows.push(vec![SqlValue::String(format_resultset_as_json(&rs, fj, json_flags)?)]);
+            }
             rs = ResultSet {
                 columns: vec![ColumnMeta::new(
                     "JSON_F52E2B61-18A1-11d1-B105-00805F49916B",
@@ -1165,21 +1168,25 @@ impl Session {
                     true,
                     false,
                 )],
-                rows: vec![vec![SqlValue::String(json_str)]],
+                rows,
             };
-            self.rowcount = 1;
+            // The completion counts source rows, not the single document.
+            self.rowcount = count as i32;
         } else if let Some(fx) = &sel.for_xml {
-            let xml_str = format_resultset_as_xml_for_select(sel, &rs, fx);
-            rs = ResultSet {
-                columns: vec![ColumnMeta::new(
-                    "XML_F52E2B61-18A1-11d1-B105-00805F49916B",
-                    SqlType::Xml,
-                    true,
-                    false,
-                )],
-                rows: vec![vec![SqlValue::String(xml_str)]],
+            let xml = format_resultset_as_xml(sel, &rs, fx)?;
+            let (name, sql_type) = if fx.type_directive {
+                ("", SqlType::Xml)
+            } else {
+                ("XML_F52E2B61-18A1-11d1-B105-00805F49916B", SqlType::NText)
             };
-            self.rowcount = 1;
+            // With TYPE the document is an ordinary value, NULL without rows.
+            self.rowcount = if fx.type_directive { 1 } else { count as i32 };
+            let rows = match xml {
+                Some(xml) if fx.type_directive || !xml.is_empty() => vec![vec![SqlValue::String(xml)]],
+                None if fx.type_directive => vec![vec![SqlValue::Null]],
+                _ => Vec::new(),
+            };
+            rs = ResultSet { columns: vec![ColumnMeta::new(name, sql_type, true, false)], rows };
         } else {
             if self.textsize < 2_147_483_647 {
                 let limit = self.textsize.max(0) as usize;

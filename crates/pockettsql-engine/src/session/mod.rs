@@ -28,7 +28,7 @@ use pockettsql_catalog::{
 };
 use pockettsql_parser::{
     AlterIndexAction, AssignOp, ColumnDef, CreateTableStmt, DbccStmt, DeleteStmt, ExecStmt, Expr,
-    FetchOrientation, ForJsonSpec, ForXmlMode, ForXmlSpec, FunctionKind, InsertStmt, ObjectName,
+    FetchOrientation, ForJsonSpec, ForXmlSpec, FunctionKind, InsertStmt, ObjectName,
     ProcParam, QuerySpec, ResultSetsSpec, SelectItem, SelectStmt, SetExpr, Stmt, TableConstraint,
     TableFactor, TableRef, TriggerEvent, TriggerScope, UpdateStmt, parse_batch, parse_batches,
     parse_batches_with_options,

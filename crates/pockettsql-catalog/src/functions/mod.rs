@@ -26,6 +26,7 @@ mod crypto_agg;
 mod datetime;
 mod json_path;
 mod json_vector;
+pub use json_vector::base64_encode_bytes;
 mod string_convert;
 mod system;
 
@@ -450,7 +451,7 @@ pub(super) fn value_ref_to_owned(v: ValueRef<'_>) -> Value {
     }
 }
 
-pub(super) fn tsql_udf_err(
+pub(crate) fn tsql_udf_err(
     number: i32,
     severity: u8,
     state: u8,

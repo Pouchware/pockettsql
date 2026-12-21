@@ -111,6 +111,20 @@ pub fn scenarios() -> Vec<Scenario> {
             ]],
         },
         Scenario {
+            name: "err_parity_named_conflicting_row",
+            setup: "CREATE TABLE ErrBatch(k int NULL,n int, CONSTRAINT UQ_Batch UNIQUE(k,n)); INSERT ErrBatch VALUES(1,7),(NULL,8),(2,7);",
+            query: "BEGIN TRY INSERT ErrBatch VALUES(3,9),(1,7),(4,10); END TRY BEGIN CATCH SELECT ERROR_NUMBER(),ERROR_MESSAGE(),XACT_STATE(); END CATCH;
+                BEGIN TRY INSERT ErrBatch SELECT NULL, 4+4; END TRY BEGIN CATCH SELECT ERROR_NUMBER(),ERROR_MESSAGE(),XACT_STATE(); END CATCH;
+                BEGIN TRY UPDATE ErrBatch SET k=k-1 WHERE k=2; END TRY BEGIN CATCH SELECT ERROR_NUMBER(),ERROR_MESSAGE(),XACT_STATE(); END CATCH;
+                SELECT COUNT(*),SUM(k),SUM(n) FROM ErrBatch;",
+            expected_rows: vec![
+                vec!["2627", "Violation of UNIQUE KEY constraint 'UQ_Batch'. Cannot insert duplicate key in object 'dbo.ErrBatch'. The duplicate key value is (1, 7).", "0"],
+                vec!["2627", "Violation of UNIQUE KEY constraint 'UQ_Batch'. Cannot insert duplicate key in object 'dbo.ErrBatch'. The duplicate key value is (<NULL>, 8).", "0"],
+                vec!["2627", "Violation of UNIQUE KEY constraint 'UQ_Batch'. Cannot insert duplicate key in object 'dbo.ErrBatch'. The duplicate key value is (1, 7).", "0"],
+                vec!["3","3","22"],
+            ],
+        },
+        Scenario {
             name: "err_parity_named_nullable_keys",
             setup: "CREATE TABLE ErrKeys(a int NULL,b int,c int NULL, CONSTRAINT UQ_Keys UNIQUE(a,b)); CREATE UNIQUE INDEX UX_Keys ON ErrKeys(c,b) WHERE b>0; INSERT ErrKeys VALUES(NULL,7,3),(1,7,NULL);",
             query: "BEGIN TRY INSERT ErrKeys VALUES(NULL,7,4); END TRY BEGIN CATCH SELECT ERROR_NUMBER(),ERROR_SEVERITY(),ERROR_STATE(),ERROR_MESSAGE(); END CATCH; BEGIN TRY INSERT ErrKeys VALUES(2,7,NULL); END TRY BEGIN CATCH SELECT ERROR_NUMBER(),ERROR_SEVERITY(),ERROR_STATE(),ERROR_MESSAGE(); END CATCH;",

@@ -64,6 +64,7 @@ pub mod transaction_events;
 mod table_access;
 mod tx_batch;
 mod write_target;
+mod write_candidate;
 mod udf_vm;
 
 pub(crate) use format_mstvf::{coerce_value, find_param, split_two_part_name};

@@ -3,6 +3,7 @@ use super::helpers::*;
 use super::*;
 
 struct DuplicateKey {
+    oid: i64,
     schema: String,
     table: String,
     name: String,
@@ -12,7 +13,7 @@ struct DuplicateKey {
 }
 
 impl DuplicateKey {
-    fn error(self, bound: Option<&pockettsql_binder::BoundWrite>) -> SqlError {
+    fn error(self, session: &Session, bound: Option<&pockettsql_binder::BoundWrite>) -> SqlError {
         let object = format!("{}.{}", self.schema, self.table);
         let name = self.name;
         let (number, mut message) = if self.primary || self.constraint {
@@ -21,11 +22,10 @@ impl DuplicateKey {
         } else {
             (2601, format!("Cannot insert duplicate key row in object '{object}' with unique index '{name}'."))
         };
-        if let Some(write) = bound {
-            let value = extract_dup_key_hint(write, &self.columns);
-            if !value.is_empty() {
-                message.push_str(&format!(" The duplicate key value is ({value})."));
-            }
+        let value = session.candidate_key(self.oid, &self.columns)
+            .or_else(|| bound.map(|write| extract_dup_key_hint(write, &self.columns)));
+        if let Some(value) = value.filter(|s| !s.is_empty()) {
+            message.push_str(&format!(" The duplicate key value is ({value})."));
         }
         SqlError::new(number, 14, 1, message)
     }
@@ -115,13 +115,13 @@ impl Session {
                                  WHERE i.object_id=?1 AND i.name=?2 COLLATE NOCASE
                                    AND i.is_unique=1 AND i.is_disabled=0 AND i.is_unique_constraint=?3",
                                 params![oid, name, constraint], |r| Ok(DuplicateKey {
-                                    schema: r.get(0)?, table: r.get(1)?, name: r.get(2)?,
+                                    oid, schema: r.get(0)?, table: r.get(1)?, name: r.get(2)?,
                                     primary: false, constraint,
                                     columns: r.get::<_, String>(3)?.split(',').map(str::to_owned).collect(),
                                 }),
                             );
                             match key {
-                                Ok(key) => return key.error(bound),
+                                Ok(key) => return key.error(self, bound),
                                 // Legacy guards can carry an obsolete object ID. The
                                 // guard kind still determines the error number.
                                 Err(rusqlite::Error::QueryReturnedNoRows) => {}
@@ -178,9 +178,9 @@ impl Session {
                         };
                         if let Some((name, pk, constraint)) = idx_row {
                             return DuplicateKey {
-                                schema: schema_name, table: table_name, name,
+                                oid, schema: schema_name, table: table_name, name,
                                 primary: pk != 0, constraint: constraint != 0, columns: col_names,
-                            }.error(bound);
+                            }.error(self, bound);
                         }
                     }
                     return SqlError::unique_violation(format!(

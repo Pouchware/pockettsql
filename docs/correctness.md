@@ -2623,3 +2623,16 @@ execution time. Bound SQL hints cannot reliably describe computed values,
 multi-row writes, partial updates or overlapping filtered indexes. Avoid
 reporting the first VALUES tuple for a later conflict or interpreting length
 check metadata as user input. Cover these paths with typed client tests.
+
+### Observe the failing write candidate
+
+For local catalog tables, complex INSERT sources and updates to unique keys
+now observe converted NEW key columns with a connection-local BEFORE trigger
+inside the statement boundary. The runtime retains the latest candidate
+through SQLite ABORT. It restores prior state on return. Capture is limited
+to 126 projected columns and excludes masked and encrypted columns.
+Single-row VALUES, temporary and cross-database targets and fast RPC writes
+still need coverage beyond the existing hints. Filter changes without a key
+assignment and generated keys remain open. SQL Server 2022 and 2025 matched
+the four named error scenarios, including a second-row VALUES collision,
+INSERT SELECT, computed UPDATE, XACT_STATE and aggregate postconditions.

@@ -2071,3 +2071,15 @@ Edge replay of the two corpus queries and separate cast controls confirmed
 the distinction. All 300 passed after separating those operations. The
 3,000-expression run exposed a separate alignment overflow (65537/529).
 Validate both rules with 2022 and 2025 before generalizing to all profiles.
+
+### Bound addition across unequal scales
+
+The binder derives the common domain. The catalog passes that domain to
+SqlDecimal for both addition and subtraction. Instead of multiplying the
+coarser operand to the finest scale and overflowing before the sum, split
+the fine operand into whole output units and a signed residual. Resolve
+half ties using the combined sign. SQL Edge confirmed the tie directions
+for ±1 plus ∓0.5 at scale zero. The minimized 65537/529 case now returns
+-20.890 at scale 23. All 3,000 direct and CTE pairs matched Edge after
+this change. Stored two-argument UDFs, mixed approximate operands and
+prepared statement reuse still require dedicated differential coverage.

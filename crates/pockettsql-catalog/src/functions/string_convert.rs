@@ -849,13 +849,10 @@ pub(super) fn register_string_and_convert_udfs(
     })?;
     for (name, subtract) in [("tsql_dec_add", false), ("tsql_dec_sub", true)] {
         reg_det(conn, name, 4, move |ctx| {
-            let ty = pockettsql_types::SqlType::Decimal {
-                precision: ctx.get::<u8>(2)?,
-                scale: ctx.get::<u8>(3)?,
-            };
+            let precision = ctx.get::<u8>(2)?;
+            let scale = ctx.get::<u8>(3)?;
             dec_bin_op(ctx.get_raw(0), ctx.get_raw(1), |a, b| {
-                let result = if subtract { a.checked_sub(b)? } else { a.checked_add(b)? };
-                ty.checked_decimal(result)
+                a.checked_add_to(if subtract { b.checked_neg()? } else { b }, precision, scale)
             })
         })?;
     }

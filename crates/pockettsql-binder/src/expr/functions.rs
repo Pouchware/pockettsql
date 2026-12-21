@@ -33,6 +33,25 @@ fn known_int(expr: &Expr) -> Option<i32> {
     }
 }
 
+// SQL Server describes ISNULL after converting the fallback. Conversion
+// failures affect metadata, but may only raise if that branch is selected.
+fn replacement_nullable(arg: &FunctionArg, target: &SqlType, nullable: bool) -> bool {
+    let FunctionArg::Expr(expr) = arg else { return nullable; };
+    if !target.is_numeric() { return nullable; }
+    let value = match expr {
+        Expr::String { value, .. } => SqlValue::String(value.clone()),
+        Expr::Float(n) | Expr::Int(n) => match SqlValue::numeric_literal(n) {
+            Ok((_, v)) => v,
+            Err(_) => return true,
+        },
+        _ => match known_int(expr) {
+            Some(n) => SqlValue::Int(n),
+            None => return nullable,
+        },
+    };
+    value.coerce_numeric(target).is_err()
+}
+
 fn nullif_metadata(args: &[FunctionArg], ty: &SqlType, coll: &str) -> (SqlType, bool) {
     let [FunctionArg::Expr(first), FunctionArg::Expr(second)] = args else {
         return (ty.clone(), true);
@@ -419,7 +438,7 @@ fn lower_call_body(
     let mut arg_is_raw = Vec::with_capacity(args.len());
     let mut nullable_argument = false;
     let mut nullable_iif_branch = false;
-    let mut all_nullable = true;
+    let mut first_nullable = true;
     let mut coalesce_nullable = None;
     for a in args {
         match a {
@@ -441,7 +460,7 @@ fn lower_call_body(
                 let be = lower_expr(e, ctx, scope)?;
                 nullable_iif_branch |= !arg_types.is_empty() && be.nullable;
                 nullable_argument |= be.nullable;
-                all_nullable &= be.nullable;
+                if arg_types.is_empty() { first_nullable = be.nullable; }
                 if fn_upper == "COALESCE" {
                     // Constant NULL operands affect type precedence but cannot be selected.
                     let mut input = e;
@@ -851,7 +870,7 @@ fn lower_call_body(
             BoundExpr {
                 sql: format!("COALESCE({}, {fallback})", arg_sqls[0]),
                 sql_type: target.clone(),
-                nullable: all_nullable,
+                nullable: first_nullable && replacement_nullable(&args[1], target, nullable_iif_branch),
             }
         }
         "COALESCE" => conditional_result(

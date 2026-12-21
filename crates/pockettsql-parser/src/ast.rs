@@ -67,6 +67,7 @@ pub enum Stmt {
         columns: Vec<(String, SqlType)>,
         keep_identity: bool,
         check_constraints: bool,
+        keep_nulls: bool,
     },
     Update(UpdateStmt),
     Delete(DeleteStmt),

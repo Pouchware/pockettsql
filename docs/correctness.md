@@ -3343,3 +3343,20 @@ and measure the cost of determining whether enforcement must change.
 
 The differences are small in this sample. It does not measure repeated
 single-row batches, constrained loads, storage latency or concurrent loads.
+
+### Default expressions at write boundaries
+
+The catalog previously stored Rust Debug output for inline defaults and
+the DDL lowerer discarded expressions requiring bound parameters. The
+binder now resolves one executable default for explicit DEFAULT, omitted
+columns, and bulk NULL substitution. Legacy rows recover defaults from
+physical column metadata or fail explicitly. KEEP_NULLS applies only to
+supplied fields. The journal emits DEFAULT for substituted values. The
+diagnostic projection must not evaluate generated defaults twice.
+
+BulkNulls and DefaultAssignments matched 19 cases against both references
+in disk mode. Tests include missing and supplied columns, mixed NULL and
+empty strings, arithmetic, escaped strings, batch size, and defaults added
+after CREATE. Public metadata rendering is a separate pending check.
+Nondeterministic replay, legacy schema upgrades, default expression type
+coercion, and sequence allocation under failure need further coverage.

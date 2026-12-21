@@ -102,6 +102,7 @@ pub struct PendingBulkInsert {
     pub columns: Vec<String>,
     pub keep_identity: bool,
     pub check_constraints: bool,
+    pub keep_nulls: bool,
     pub is_temp: bool,
 }
 

@@ -436,6 +436,15 @@ impl SnapshotManager {
         }
     }
 
+    pub(crate) fn retire_database(&self, old: &str, new: Option<String>) {
+        let mut flags = self.db_flags.lock();
+        if let Some(options) = flags.remove(old)
+            && let Some(key) = new
+        {
+            flags.insert(key, options);
+        }
+    }
+
     pub fn db_flags(&self, db: &str) -> (bool, bool) {
         let default_allow = db.eq_ignore_ascii_case("master") || db.eq_ignore_ascii_case("msdb");
         if !self.any_snapshot_enabled.load(Ordering::Relaxed) {

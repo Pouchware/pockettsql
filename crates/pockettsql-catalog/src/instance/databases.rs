@@ -109,6 +109,12 @@ impl Instance {
         let _restore = self.acquire_restore()?;
         let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
         let master = self.open_raw_db("master", rt)?;
+        let key = name.to_ascii_lowercase();
+        let mut phases = self.restoring_dbs.write();
+        if self.has_database_users(&key) {
+            return Err(SqlError::new(3702, 16, 1,
+                format!("Cannot drop database \"{name}\" because it is currently in use.")));
+        }
         let deleted = master
             .execute(
                 "DELETE FROM __master_databases WHERE name = ?1 COLLATE SQL_Latin1_General_CP1_CI_AS",
@@ -123,14 +129,14 @@ impl Instance {
             return Err(SqlError::database_not_found(name));
         }
 
-        let key = name.to_ascii_lowercase();
-        self.restoring_dbs.write().remove(&key);
+        phases.remove(&key);
+        self.sequences.lock().retain(|(db, _, _), _| db != &key);
+        self.snapshot_manager.retire_database(&key, None);
         self.log_backup_watermarks.write().remove(&key);
         self.write_coordinator.close_db(name);
         self.clear_query_store(name);
         self.db_catalog_caches.write().remove(&key);
-        self.db_schema_versions.write().remove(&key);
-        self.bump_db_schema_version(name);
+        // Keep the epoch monotonic so shared plans cannot match a recreated database.
         let _guard = self.catalog_lock.lock();
         self.initialized_dbs.lock().remove(&key);
         match &self.mode {
@@ -197,6 +203,7 @@ impl Instance {
         if new_name.trim().is_empty() {
             return Err(SqlError::syntax("Invalid new database name.", 1));
         }
+        let _restore = self.acquire_restore()?;
         let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
         let master = self.open_raw_db("master", rt)?;
         let exists_old: Option<String> = master
@@ -229,10 +236,15 @@ impl Instance {
 
         let old_key = canonical_old.to_ascii_lowercase();
         let new_key = new_name.to_ascii_lowercase();
+        let phases = self.restoring_dbs.write();
+        if phases.contains_key(&old_key) || self.has_database_users(&old_key) {
+            return Err(SqlError::new(5030, 16, 1,
+                format!("The database {canonical_old} could not be exclusively locked to perform the operation.")));
+        }
         self.write_coordinator.close_db(&canonical_old);
         self.clear_query_store(&canonical_old);
         self.db_catalog_caches.write().remove(&old_key);
-        self.db_schema_versions.write().remove(&old_key);
+        self.bump_db_schema_version(&old_key);
         let _guard = self.catalog_lock.lock();
         self.initialized_dbs.lock().remove(&old_key);
 
@@ -240,7 +252,7 @@ impl Instance {
             StorageMode::Memory { .. } => {
                 let mut anchors = self.mem_anchors.lock();
                 if let Some(conn) = anchors.remove(&old_key) {
-                    anchors.insert(new_key, conn);
+                    anchors.insert(new_key.clone(), conn);
                 }
             }
             StorageMode::Directory(dir) => {
@@ -265,6 +277,7 @@ impl Instance {
         let dbs = self.list_databases_from(&master)?;
         sync_databases_cache(&master, &dbs)?;
         self.db_catalog_version.fetch_add(1, Ordering::Release);
+        self.snapshot_manager.retire_database(&old_key, Some(new_key));
         self.bump_db_schema_version(new_name);
         Ok(())
     }

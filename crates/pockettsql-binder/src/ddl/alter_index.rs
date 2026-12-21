@@ -429,8 +429,14 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt, database: &str, c
                 if matches!(kind.as_str(), "PK" | "UQ") {
                     pockettsql_catalog::schema::require_unreferenced_key(conn, meta.object_id, cname)?;
                 }
-                if kind == "PK" || kind == "D" {
-                    return Err(SqlError::internal("Dropping primary key or default constraints is unsupported."));
+                if kind == "D" {
+                    drop_default(conn, &meta, cname)?;
+                    meta = find_table(conn, schema, table)?
+                        .ok_or_else(|| SqlError::invalid_object(&stmt.name.display()))?;
+                    continue;
+                }
+                if kind == "PK" {
+                    return Err(SqlError::internal("Dropping primary key constraints is unsupported."));
                 }
                 let mut dropped_index = false;
                 if kind == "UQ" {
@@ -531,6 +537,33 @@ fn allocate_index_id(conn: &Connection, oid: i64, clustered: bool) -> Result<i32
         return Err(SqlError::new(1902, 16, 3, "Cannot create more than one clustered index on a table."));
     }
     Ok(if clustered { 1 } else { next })
+}
+
+// Inline defaults also exist in the physical declaration. Remove only
+// the exact clause reported by SQLite, never search inside quoted values.
+fn drop_default(conn: &Connection, meta: &TableMeta, name: &str) -> Result<(), SqlError> {
+    let (id, column): (i64, String) = conn.query_row(
+        "SELECT c.column_id,c.name FROM __view_sys_default_constraints d
+         JOIN __sys_columns c ON c.object_id=d.parent_object_id AND c.column_id=d.parent_column_id
+         WHERE d.parent_object_id=?1 AND d.name=?2 COLLATE SQL_Latin1_General_CP1_CI_AS",
+        params![meta.object_id, name], |r| Ok((r.get(0)?, r.get(1)?))
+    ).map_err(storage_error)?;
+    let default: Option<String> = conn.query_row(
+        "SELECT dflt_value FROM pragma_table_xinfo(?1) WHERE name=?2 COLLATE NOCASE",
+        params![meta.physical_name, column], |r| r.get(0)
+    ).map_err(storage_error)?;
+    if let Some(sql) = default {
+        let mut clauses = pockettsql_catalog::schema::table_clauses(conn, &meta.physical_name)?;
+        let field = sqlite_ident(&column);
+        let clause = clauses.iter_mut().find(|c| c.trim_start().starts_with(&field))
+            .ok_or_else(|| SqlError::internal("Missing physical default target."))?;
+        *clause = clause.strip_suffix(&format!(" DEFAULT ({sql})"))
+            .ok_or_else(|| SqlError::internal("Cannot safely remove this physical default."))?.to_owned();
+        pockettsql_catalog::schema::rebuild_table(conn, &meta.physical_name, &clauses, None)?;
+    }
+    conn.execute("UPDATE __sys_columns SET default_expr=NULL,default_definition=NULL,default_constraint_name=NULL
+                  WHERE object_id=?1 AND column_id=?2", params![meta.object_id, id]).map_err(storage_error)?;
+    Ok(())
 }
 
 fn execute_add_constraint(
@@ -635,8 +668,25 @@ fn execute_add_constraint(
         }
         TableConstraint::PrimaryKey { .. } => return Err(SqlError::internal("Adding a primary key to an existing table is unsupported.")),
         TableConstraint::Default { column, expr, name, definition } => {
-            let def_sql = lower_ddl_expr(expr, conn, &DdlScope::default())?;
-            let tagged = format!("__SQL__:{def_sql}");
+            let target = meta.columns.iter().find(|c| c.name.eq_ignore_ascii_case(column) && !c.is_computed)
+                .ok_or_else(|| SqlError::constraint_creation(1752, 0, format!(
+                    "Column '{column}' in table '{table}' is invalid for creating a default constraint.")))?;
+            if target.is_identity {
+                return Err(SqlError::constraint_creation(1754, 0, format!(
+                    "Defaults cannot be created on columns with an IDENTITY attribute. Table '{table}', column '{column}'.")));
+            }
+            if target.default_expr.is_some() {
+                return Err(SqlError::constraint_creation(1781, 1, "Column already has a DEFAULT bound to it."));
+            }
+            if let Some(name) = name
+                && conn.query_row("SELECT EXISTS(SELECT 1 FROM __view_sys_objects
+                    WHERE schema_id=?1 AND name=?2 COLLATE SQL_Latin1_General_CP1_CI_AS)",
+                    params![meta.schema_id, name], |r| r.get::<_, bool>(0)).map_err(storage_error)?
+            {
+                return Err(SqlError::constraint_creation(2714, 5, format!(
+                    "There is already an object named '{name}' in the database.")));
+            }
+            let tagged = catalog_default(Some(expr), &target.sql_type, conn)?;
             conn.execute(
                 "UPDATE __sys_columns SET default_expr = ?1, default_definition = ?4, default_constraint_name = ?5 WHERE object_id = ?2 AND name = ?3 COLLATE SQL_Latin1_General_CP1_CI_AS",
                 params![tagged, meta.object_id, column, definition, name],

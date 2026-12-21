@@ -252,6 +252,9 @@ pub fn encode_error(buf: &mut Vec<u8>, err: &SqlError) {
     buf[len_pos] = len_le[0];
     buf[len_pos + 1] = len_le[1];
     encode_termination_info(buf, err);
+    if let Some(summary) = err.constraint_summary() {
+        encode_error(buf, &summary);
+    }
 }
 
 pub(crate) fn encode_termination_info(buf: &mut Vec<u8>, err: &SqlError) {

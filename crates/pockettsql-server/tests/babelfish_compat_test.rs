@@ -482,7 +482,7 @@ fn babelfish_builtin_functions_parity() {
 
     // 27..29. ERROR_PROCEDURE() inside batch (NULL), inside proc, inside nested proc
     assert_eq!(
-        scalar_val(
+        caught_scalar(
             &mut sess,
             "BEGIN TRY SELECT 1/0; END TRY BEGIN CATCH SELECT ERROR_PROCEDURE(); END CATCH;"
         ),
@@ -502,7 +502,7 @@ fn babelfish_builtin_functions_parity() {
     )
     .unwrap();
     assert_eq!(
-        scalar_val(&mut sess, "EXEC dbo.usp_OuterErr;"),
+        caught_scalar(&mut sess, "EXEC dbo.usp_OuterErr;"),
         SqlValue::String("usp_InnerErr".into())
     );
 
@@ -1180,7 +1180,7 @@ fn babelfish_core_tsql_compat_suite() {
     assert_eq!(rs_col.rows[0][3], SqlValue::Int(1)); // ANSI blank padding
 
     // 87..88. TRY/CATCH + XACT_STATE + THROW
-    let rs_xs = first_rs(
+    let rs_xs = caught_result(
         sess.execute_batch(
             "CREATE TABLE dbo.TxLog (Id INT PRIMARY KEY);
              SET XACT_ABORT ON;
@@ -1517,4 +1517,22 @@ async fn babelfish_live_tds_wire_rpcs_and_reset_connection() {
     let _ = tx.send(true);
     let _ = handle.await;
     let _ = std::fs::remove_dir_all(&base);
+}
+
+fn caught_scalar(sess: &mut Session, sql: &str) -> SqlValue {
+    caught_result(sess.execute_batch(sql).unwrap()).rows[0][0].clone()
+}
+
+// The failed SELECT publishes its schema before control reaches CATCH.
+fn caught_result(outputs: Vec<ExecOutput>) -> pockettsql_types::ResultSet {
+    let mut sets = outputs.into_iter().filter_map(|out| match out {
+        ExecOutput::ResultSet(rs) => Some(rs),
+        _ => None,
+    });
+    let failed = sets.next().expect("missing failed SELECT metadata");
+    assert_eq!(failed.columns.len(), 1);
+    assert!(failed.rows.is_empty());
+    let caught = sets.next().expect("missing handler result");
+    assert!(sets.next().is_none());
+    caught
 }

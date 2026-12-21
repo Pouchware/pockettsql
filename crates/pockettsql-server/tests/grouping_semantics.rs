@@ -192,3 +192,52 @@ fn windows_see_the_combined_rollup_relation() {
         ]
     );
 }
+
+#[test]
+fn ranked_top_counts_distinct_output_rows() {
+    use SqlValue::Int as I;
+    assert_eq!(
+        query("SELECT DISTINCT TOP (50) PERCENT plant FROM production ORDER BY plant").rows,
+        vec![vec![I(1)]]
+    );
+    let rows =
+        query("SELECT DISTINCT TOP (3) WITH TIES plant,line FROM production ORDER BY plant").rows;
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[2], vec![I(2), I(3)]);
+}
+
+#[test]
+fn ranked_top_sorts_window_output_and_keeps_duplicate_labels() {
+    use SqlValue::{BigInt as B, Int as I};
+    assert_eq!(query("SELECT TOP (50) PERCENT ROW_NUMBER() OVER(ORDER BY qty DESC) AS pos, qty FROM production ORDER BY pos").rows, vec![vec![B(1), I(20)],vec![B(2), I(10)]]);
+    assert_eq!(
+        query("SELECT TOP (25) PERCENT plant AS k,qty AS k FROM production ORDER BY qty DESC").rows,
+        vec![vec![I(1), I(20)]]
+    );
+}
+
+#[test]
+fn rank_hidden_keys_ties_and_errors() {
+    use SqlValue::Int as I;
+    assert_eq!(
+        query("SELECT TOP (25) PERCENT plant FROM production ORDER BY qty + 3").rows,
+        vec![vec![I(1)]]
+    );
+    assert_eq!(
+        query("SELECT TOP (25) PERCENT WITH TIES plant FROM production ORDER BY plant").rows,
+        vec![vec![I(1)]; 3]
+    );
+    assert_eq!(query("SELECT TOP (1) WITH TIES plant FROM production GROUP BY ROLLUP(plant) ORDER BY SUM(qty)").rows,vec![vec![I(2)]]);
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    let err = s.execute_batch("SELECT TOP (1) WITH TIES 42").unwrap_err();
+    assert_eq!((err.number, err.severity), (1062, 16));
+    assert_eq!(
+        s.execute_batch(
+            "SELECT DISTINCT TOP (10) PERCENT a FROM (SELECT 1 AS a, 2 AS b) x ORDER BY b"
+        )
+        .unwrap_err()
+        .number,
+        145
+    );
+}

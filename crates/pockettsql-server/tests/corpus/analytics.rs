@@ -3,6 +3,15 @@ use super::Scenario;
 pub fn scenarios() -> Vec<Scenario> {
     vec![
         Scenario {
+            name: "analytics_rank_distinct_before_ties",
+            setup: "CREATE TABLE RankPlants(plant INT, line INT);
+                    INSERT RankPlants VALUES (1,2),(1,2),(1,NULL),(2,3);",
+            query: "SELECT plant,line FROM (
+                        SELECT DISTINCT TOP (3) WITH TIES plant,line FROM RankPlants ORDER BY plant
+                    ) ranked ORDER BY plant,line;",
+            expected_rows: vec![vec!["1","NULL"],vec!["1","2"],vec!["2","3"]],
+        },
+        Scenario {
             name: "analytics_grouping_masks_nullable_keys",
             setup: "CREATE TABLE ProductionMasks(plant INT NOT NULL, line INT, qty INT);
                     INSERT ProductionMasks VALUES (1,2,10),(1,2,20),(1,NULL,5),(2,3,7);",

@@ -264,12 +264,12 @@ fn lower_select(
     };
     let (cte_prefix, _) = lower_ctes_into_prefix(&stmt.ctes, stmt.max_recursion, ctx)?;
 
-    let prev_consumed = ctx.order_by_consumed_by_group_sets;
-    ctx.order_by_consumed_by_group_sets = false;
+    let prev_consumed = ctx.order_by_consumed;
+    ctx.order_by_consumed = false;
     let (body_sql, columns, top_spec_opt, scope_for_order, col_is_raw_json) =
         lower_set_expr(&stmt.body, ctx, &stmt.order_by)?;
-    let ob_consumed = ctx.order_by_consumed_by_group_sets;
-    ctx.order_by_consumed_by_group_sets = prev_consumed;
+    let ob_consumed = ctx.order_by_consumed;
+    ctx.order_by_consumed = prev_consumed;
 
     if let Some(fj) = &stmt.for_json {
         if fj.auto_mode && matches!(&stmt.body, SetExpr::Query(q) if q.from.is_empty()) {
@@ -404,7 +404,7 @@ fn lower_select(
                 } else {
                     sqlite_ident(&c.name)
                 };
-                format!("__top.{nm}")
+                format!("__top.p{i} AS {nm}")
             })
             .collect();
         let filter_sql = if percent && with_ties {
@@ -861,32 +861,45 @@ fn lower_query_spec(
             union_sql
         };
         let windowed = q.top.as_ref().is_some_and(|t| t.with_ties || t.percent);
-        let rank_keys = windowed.then(|| visible_idents.clone());
-        let mut projection = if !hidden_ob_aliases.is_empty() { visible_idents } else { vec!["__gs.*".into()] };
-        let top_spec = lower_top(q.top.as_ref(), ctx, &full_scope, &order, &first_cols, rank_keys, &mut projection)?;
-        let mut sql = format!("SELECT {} FROM ({relation}) AS __gs", projection.join(", "));
-        if !order.is_empty() || windowed {
-            ctx.order_by_consumed_by_group_sets = true;
-            if !windowed {
-                let mut obs = Vec::new();
-                for o in &order {
-                    let dir = if o.asc { "ASC" } else { "DESC" };
-                    if let Expr::Int(n) = &o.expr {
-                        let ordinal = n.parse::<usize>().ok().filter(|i| (1..=first_cols.len()).contains(i))
-                            .ok_or_else(|| SqlError::new(108, 16, 1, "ORDER BY position is outside the select list."))?;
-                        if first_cols[ordinal - 1].sql_type == SqlType::UniqueIdentifier {
-                            obs.push(format!("tsql_guid_key({}) {dir}", full_scope[ordinal - 1].sql_ref()));
-                        } else {
-                            obs.push(format!("{ordinal} {dir}"));
-                        }
-                    } else {
-                        let be = lower_expr(&o.expr, ctx, &full_scope)?.with_key_collation();
-                        obs.push(format!("{} {dir}", be.into_order_sql()));
-                    }
-                }
-                sql.push_str(" ORDER BY ");
-                sql.push_str(&obs.join(", "));
+        let top_spec = lower_top(q.top.as_ref(), ctx, &full_scope)?;
+        if windowed {
+            let mut rank = RankStage::new(first_cols.len());
+            for (oi, o) in order.iter().enumerate() {
+                let index = if let Some(h) = hidden_ob_aliases.iter().position(|(i, _)| *i == oi) {
+                    rank.width += 1;
+                    first_cols.len() + h
+                } else {
+                    projected_index(&o.expr, &first_cols)?
+                        .ok_or_else(|| SqlError::internal("Unresolved grouping sort key"))?
+                };
+                rank.push(index, &full_scope[index].sql_type, o.asc);
             }
+            ctx.order_by_consumed = true;
+            let sql = rank.apply(relation, q.top.as_ref().unwrap())?;
+            return Ok((sql, first_cols, top_spec, first_scope, first_raw));
+        }
+        let projection = if !hidden_ob_aliases.is_empty() { visible_idents } else { vec!["__gs.*".into()] };
+        let mut sql = format!("SELECT {} FROM ({relation}) AS __gs", projection.join(", "));
+        if !order.is_empty() {
+            ctx.order_by_consumed = true;
+            let mut obs = Vec::new();
+            for o in &order {
+                let dir = if o.asc { "ASC" } else { "DESC" };
+                if let Expr::Int(n) = &o.expr {
+                    let ordinal = n.parse::<usize>().ok().filter(|i| (1..=first_cols.len()).contains(i))
+                        .ok_or_else(|| SqlError::new(108, 16, 1, "ORDER BY position is outside the select list."))?;
+                    if first_cols[ordinal - 1].sql_type == SqlType::UniqueIdentifier {
+                        obs.push(format!("tsql_guid_key({}) {dir}", full_scope[ordinal - 1].sql_ref()));
+                    } else {
+                        obs.push(format!("{ordinal} {dir}"));
+                    }
+                } else {
+                    let be = lower_expr(&o.expr, ctx, &full_scope)?.with_key_collation();
+                    obs.push(format!("{} {dir}", be.into_order_sql()));
+                }
+            }
+            sql.push_str(" ORDER BY ");
+            sql.push_str(&obs.join(", "));
         }
         return Ok((sql, first_cols, top_spec, first_scope, first_raw));
     }
@@ -1008,14 +1021,73 @@ pub fn collect_rls_predicates(
     Ok(conds)
 }
 
+fn projected_index(expr: &Expr, cols: &[ColumnMeta]) -> Result<Option<usize>, SqlError> {
+    match expr {
+        Expr::Int(n) => n.parse::<usize>().ok().and_then(|n| n.checked_sub(1))
+            .filter(|&i| i < cols.len()).map(Some)
+            .ok_or_else(|| SqlError::new(108, 16, 1, "ORDER BY position is outside the select list.")),
+        Expr::Ident(name) | Expr::QuotedIdent(name) => {
+            let mut found = cols.iter().enumerate().filter(|(_, c)| c.name.eq_ignore_ascii_case(name));
+            let first = found.next().map(|(i, _)| i);
+            if found.next().is_some() {
+                return Err(SqlError::new(209, 16, 1, format!("Ambiguous column name '{name}'.")));
+            }
+            Ok(first)
+        }
+        _ => Ok(None),
+    }
+}
+
+// Rank the completed relation. Internal slots keep duplicate output labels
+// distinct and prevent hidden ordering keys from leaking into client metadata.
+struct RankStage {
+    visible: usize,
+    width: usize,
+    order: Vec<String>,
+}
+
+impl RankStage {
+    fn new(visible: usize) -> Self {
+        Self { visible, width: visible, order: Vec::new() }
+    }
+
+    fn push(&mut self, index: usize, ty: &SqlType, asc: bool) {
+        let key = crate::expr::BoundExpr {
+            sql: format!("p{index}"), sql_type: ty.clone(), nullable: true,
+        }.with_key_collation().into_order_sql();
+        let dir = if asc { "ASC" } else { "DESC" };
+        self.order.push(format!("{key} {dir}"));
+    }
+
+    fn apply(self, input: String, top: &TopClause) -> Result<String, SqlError> {
+        if top.with_ties && self.order.is_empty() {
+            return Err(SqlError::new(1062, 16, 1, "The TOP N WITH TIES clause is not allowed without a corresponding ORDER BY clause."));
+        }
+        let slots = (0..self.width).map(|i| format!("p{i}")).collect::<Vec<_>>();
+        let mut output = slots[..self.visible].to_vec();
+        let order = if self.order.is_empty() { String::new() } else {
+            format!("ORDER BY {}", self.order.join(", "))
+        };
+        let (func, suffix) = if top.with_ties { ("RANK", "rnk") } else { ("ROW_NUMBER", "rn") };
+        output.push(format!("{func}() OVER ({order}) AS __pockettsql_top_{suffix}"));
+        if top.percent {
+            output.push("COUNT(*) OVER () AS __pockettsql_top_tot".into());
+        }
+        // A caller can supply a CTE named __rank_input.
+        let mut source = String::from("__rank_input");
+        let folded = input.to_ascii_lowercase();
+        while folded.contains(&source) {
+            source.push('_');
+        }
+        Ok(format!("SELECT {} FROM (WITH {source}({}) AS ({input}) SELECT * FROM {source})",
+            output.join(", "), slots.join(", ")))
+    }
+}
+
 fn lower_top(
     top: Option<&TopClause>,
     ctx: &mut BindContext<'_>,
     expr_scope: &[ScopeColumn],
-    outer_order_by: &[OrderByExpr],
-    out_cols: &[ColumnMeta],
-    rank_keys: Option<Vec<String>>,
-    proj_sqls: &mut Vec<String>,
 ) -> Result<Option<TopSpec>, SqlError> {
     let top_spec = if let Some(top) = top {
         let limit_sql = if let Expr::Subquery(sq) = &*top.expr {
@@ -1045,48 +1117,6 @@ fn lower_top(
                 lsql
             }
         };
-        let mut obs = Vec::new();
-        if let Some(keys) = rank_keys {
-            for o in outer_order_by {
-                let idx = match &o.expr {
-                    Expr::Int(n) => Some(n.parse::<usize>().ok()
-                        .and_then(|n| n.checked_sub(1)).filter(|&i| i < keys.len())
-                        .ok_or_else(|| SqlError::new(108, 16, 1, "ORDER BY position is outside the select list."))?),
-                    Expr::Ident(name) => out_cols.iter().position(|c| c.name.eq_ignore_ascii_case(name)),
-                    _ => None,
-                };
-                let bo = if let Some(i) = idx {
-                    crate::expr::BoundExpr {
-                        sql: keys[i].clone(),
-                        sql_type: out_cols[i].sql_type.clone(),
-                        nullable: out_cols[i].nullable,
-                    }
-                } else {
-                    lower_expr(&o.expr, ctx, expr_scope)?
-                };
-                let dir = if o.asc { "ASC" } else { "DESC" };
-                obs.push(format!("{} {dir}", bo.into_order_sql()));
-            }
-        }
-        if top.with_ties && !outer_order_by.is_empty() {
-            proj_sqls.push(format!(
-                "RANK() OVER (ORDER BY {}) AS \"__pockettsql_top_rnk\"",
-                obs.join(", ")
-            ));
-            if top.percent {
-                proj_sqls.push("COUNT(*) OVER () AS \"__pockettsql_top_tot\"".to_string());
-            }
-        } else if top.percent {
-            let order_clause = if outer_order_by.is_empty() {
-                String::from("ORDER BY (SELECT 1)")
-            } else {
-                format!("ORDER BY {}", obs.join(", "))
-            };
-            proj_sqls.push(format!(
-                "ROW_NUMBER() OVER ({order_clause}) AS \"__pockettsql_top_rn\""
-            ));
-            proj_sqls.push("COUNT(*) OVER () AS \"__pockettsql_top_tot\"".to_string());
-        }
         Some((limit_sql, top.percent, top.with_ties))
     } else {
         None
@@ -1171,8 +1201,7 @@ fn lower_group_branch(
     expr_scope.extend(ctx.outer_scope.iter().cloned());
 
     let mut proj_sqls = Vec::new();
-    // Window ORDER BY treats an integer as a constant and cannot see
-    // projection aliases. Retain bound expressions for TOP rank keys.
+    // Keep source expressions aligned with expanded wildcard columns.
     let mut rank_keys = q.top.as_ref().filter(|t| t.with_ties || t.percent).map(|_| Vec::new());
     let mut out_cols = Vec::new();
     let mut out_raw_json = Vec::new();
@@ -1199,7 +1228,7 @@ fn lower_group_branch(
                         ctx,
                     );
                     if let Some(keys) = &mut rank_keys {
-                        keys.push(ref_sql.clone());
+                        keys.push((None, Some(col)));
                     }
                     proj_sqls.push(format!("{ref_sql} AS {}", sqlite_ident(&col.display_name)));
                     let cm = find_col_crypto(col.qualifier.as_deref(), &col.physical_name);
@@ -1236,7 +1265,7 @@ fn lower_group_branch(
                         ctx,
                     );
                     if let Some(keys) = &mut rank_keys {
-                        keys.push(ref_sql.clone());
+                        keys.push((None, Some(col)));
                     }
                     proj_sqls.push(format!("{ref_sql} AS {}", sqlite_ident(&col.display_name)));
                     let cm = find_col_crypto(col.qualifier.as_deref(), &col.physical_name);
@@ -1303,7 +1332,7 @@ fn lower_group_branch(
                     be.sql = format!("CASE WHEN COUNT(*) IS NOT NULL THEN {} END", be.sql);
                 }
                 if let Some(keys) = &mut rank_keys {
-                    keys.push(be.sql.clone());
+                    keys.push((Some(expr), None));
                 }
                 if col_name.is_empty() {
                     let sql_alias = format!("column_{}", out_cols.len() + 1);
@@ -1322,12 +1351,39 @@ fn lower_group_branch(
         }
     }
 
+    let mut stage = None;
+    if let Some(keys) = rank_keys {
+        let mut rank = RankStage::new(out_cols.len());
+        for o in outer_order_by {
+            let index = projected_index(&o.expr, &out_cols)?.or_else(|| {
+                keys.iter().position(|(expr, col)| {
+                    expr.is_some_and(|e| exprs_match_group(e, &o.expr)) ||
+                    col.is_some_and(|c| matches!(&o.expr, Expr::CompoundIdent(parts)
+                        if parts.len() == 2 && c.display_name.eq_ignore_ascii_case(&parts[1])
+                            && c.qualifier.as_ref().is_some_and(|q| q.eq_ignore_ascii_case(&parts[0]))))
+                })
+            });
+            if let Some(i) = index {
+                rank.push(i, &out_cols[i].sql_type, o.asc);
+            } else {
+                if q.distinct {
+                    return Err(SqlError::new(145, 15, 1,
+                        "ORDER BY items must appear in the select list if SELECT DISTINCT is specified."));
+                }
+                let key = lower_expr(&o.expr, ctx, &expr_scope)?;
+                rank.push(rank.width, &key.sql_type, o.asc);
+                rank.width += 1;
+                proj_sqls.push(key.sql);
+            }
+        }
+        stage = Some(rank);
+    }
     let output_group = ctx.grouping.take();
     if q.into.is_some() {
         ctx.copied_identity = copied_identity(q, &local_aliases, &out_cols);
     }
 
-    let top_spec = lower_top(q.top.as_ref(), ctx, &expr_scope, outer_order_by, &out_cols, rank_keys, &mut proj_sqls)?;
+    let top_spec = lower_top(q.top.as_ref(), ctx, &expr_scope)?;
 
     let mut sql = String::from("SELECT ");
     if q.distinct {
@@ -1367,6 +1423,11 @@ fn lower_group_branch(
     if let Some(h) = &q.having {
         let bh = lower_expr(h, ctx, &expr_scope)?;
         sql.push_str(&format!(" HAVING {}", bh.sql));
+    }
+
+    if let Some(rank) = stage {
+        sql = rank.apply(sql, q.top.as_ref().unwrap())?;
+        ctx.order_by_consumed = true;
     }
 
     // Scope for ORDER BY includes output aliases too

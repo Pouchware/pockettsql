@@ -18,6 +18,17 @@ impl Drop for StatementLocks {
     }
 }
 
+// A duplicate key can commit allocation state while rejecting every row.
+// Keep the client diagnostic separate from failure of the storage boundary.
+enum BulkOutcome {
+    Inserted(u64),
+    Conflict(SqlError),
+}
+
+fn identity_replay(schema: &str, table: &str, last: i64) -> String {
+    format!("DBCC CHECKIDENT ([{}].[{}], RESEED, {last});", schema.replace(']', "]]"), table.replace(']', "]]"))
+}
+
 struct AllocationSnapshot {
     schema: String,
     rowversion: i64,
@@ -253,7 +264,7 @@ impl Session {
             && ((self.xact_abort && !ignore_xact_abort_error(error))
                 || is_batch_txn_aborting_error(error.number, is_dml))
         {
-            self.rollback_tx(None)?;
+            self.rollback_after_error()?;
         }
         Ok(())
     }
@@ -276,6 +287,10 @@ impl Session {
             }
         });
         self.cancel_pending_bulk();
+        let result = result.and_then(|outcome| match outcome {
+            BulkOutcome::Inserted(count) => Ok(count),
+            BulkOutcome::Conflict(error) => Err(error),
+        });
         let result = result.or_else(|error| {
             self.rollback_failed_statement(&error, true)?;
             use pockettsql_types::error::ErrorOrigin;
@@ -295,7 +310,7 @@ impl Session {
         &mut self,
         wire_col_names: &[String],
         mut rows: Vec<Vec<SqlValue>>,
-    ) -> Result<u64, SqlError> {
+    ) -> Result<BulkOutcome, SqlError> {
         let pending = self.pending_bulk.take().ok_or_else(|| {
             SqlError::internal("Received TDS BulkLoad packet without prior INSERT BULK statement.")
         })?;
@@ -414,8 +429,8 @@ impl Session {
                     Err(e) if retain && attempts > 0 && matches!(e.number, 2601 | 2627) => {
                         // The nested savepoint removed the rows. Keep the writer
                         // until the allocated prefix is durable, then report the error.
-                        session.retain_identity_prefix(tm, attempts)?;
-                        conflict = Some(e);
+                        let last = session.retain_identity_prefix(tm, attempts)?;
+                        conflict = Some((e, last));
                         Ok(())
                     }
                     other => other,
@@ -424,8 +439,12 @@ impl Session {
                 write(session, outputs)
             }
         })?;
-        if let Some(error) = conflict {
-            return Err(error);
+        if let Some((error, last)) = conflict {
+            if need_replay_sql {
+                let sql = identity_replay(&tm.schema_name, &tm.table_name, last);
+                self.journal_request(&pending.database, &sql, true)?;
+            }
+            return Ok(BulkOutcome::Conflict(error));
         }
         // Journal in assignment order, including across replay chunks.
         let mut replay_sql = String::new();
@@ -491,7 +510,7 @@ impl Session {
         if count > 0 && tm.columns.iter().any(|c| c.is_identity) {
             self.set_last_identity(generated.unwrap_or_else(|| self.conn.last_insert_rowid()));
         }
-        Ok(count)
+        Ok(BulkOutcome::Inserted(count))
     }
 
     pub fn begin_tx(&mut self) -> Result<(), SqlError> {
@@ -755,14 +774,14 @@ impl Session {
             [name], |r| r.get(0))
     }
 
-    fn retain_allocation_counters(&self, counters: Vec<AllocationSnapshot>) -> Result<(), SqlError> {
+    fn retain_allocation_counters(&self, counters: Vec<AllocationSnapshot>, mut replay: Option<&mut String>) -> Result<(), SqlError> {
         for snapshot in counters {
-            self.retain_catalog_counters(snapshot)?;
+            self.retain_catalog_counters(snapshot, replay.as_deref_mut())?;
         }
         Ok(())
     }
 
-    fn retain_catalog_counters(&self, snapshot: AllocationSnapshot) -> Result<(), SqlError> {
+    fn retain_catalog_counters(&self, snapshot: AllocationSnapshot, mut replay: Option<&mut String>) -> Result<(), SqlError> {
         let schema = snapshot.schema;
         // OUTPUT may already have exposed an aborted token. Never lower a newer watermark.
         if snapshot.rowversion > 0 && (schema != "temp" || self.has_temp_storage("__pql_temp_stamps").map_err(|e| self.map_sqlite_err(e))?) {
@@ -786,45 +805,69 @@ impl Session {
                 }
                 continue;
             }
-            if increment != 0 {
+            let changed = if increment != 0 {
                 retry_busy(|| self.conn.execute(
                     &format!("UPDATE {schema}.__sys_identity_state SET last_value=?3
                      WHERE object_id=?1 AND EXISTS(SELECT 1 FROM {schema}.__sys_tables
                        WHERE object_id=?1 AND physical_name=?2)
                      AND (last_value IS NULL OR (?4>0 AND last_value<?3) OR (?4<0 AND last_value>?3))"),
                     params![oid, name, seq, increment],
-                )).map_err(|e| self.map_sqlite_err(e))?;
-                continue;
+                )).map_err(|e| self.map_sqlite_err(e))?
+            } else {
+                // Do not resurrect rolled-back tables or lower a newer counter.
+                // sqlite_sequence.name is not UNIQUE, so reuse the rowid if present.
+                retry_busy(|| self.conn.execute(
+                    &format!("INSERT OR REPLACE INTO {schema}.sqlite_sequence(rowid, name, seq)
+                     SELECT sq.rowid, t.physical_name, ?3 FROM {schema}.__sys_tables t
+                     LEFT JOIN {schema}.sqlite_sequence sq ON sq.name = t.physical_name
+                     WHERE t.object_id = ?1 AND t.physical_name = ?2
+                       AND (sq.seq IS NULL OR sq.seq < ?3)"),
+                    params![oid, name, seq],
+                )).map_err(|e| self.map_sqlite_err(e))?
+            };
+            if changed != 0 && schema == sqlite_ident("main")
+                && let Some(sql) = replay.as_deref_mut()
+            {
+                let (owner, table): (String, String) = self.conn.query_row(
+                    "SELECT s.name,t.name FROM main.__sys_tables t JOIN main.__sys_schemas s
+                     ON t.schema_id=s.schema_id WHERE t.object_id=?1 AND t.physical_name=?2",
+                    params![oid, name], |r| Ok((r.get(0)?,r.get(1)?)),
+                ).map_err(|e| self.map_sqlite_err(e))?;
+                sql.push_str(&identity_replay(&owner, &table, seq));
             }
-            // Do not resurrect rolled-back tables or lower a newer counter.
-            // sqlite_sequence.name is not UNIQUE, so reuse the rowid if present.
-            retry_busy(|| self.conn.execute(
-                &format!("INSERT OR REPLACE INTO {schema}.sqlite_sequence(rowid, name, seq)
-                 SELECT sq.rowid, t.physical_name, ?3 FROM {schema}.__sys_tables t
-                 LEFT JOIN {schema}.sqlite_sequence sq ON sq.name = t.physical_name
-                 WHERE t.object_id = ?1 AND t.physical_name = ?2
-                   AND (sq.seq IS NULL OR sq.seq < ?3)"),
-                params![oid, name, seq],
-            )).map_err(|e| self.map_sqlite_err(e))?;
         }
         Ok(())
     }
 
     // Keep SQLite's write lock until rollback and allocation retention are
     // both durable. Only the counter writes after ROLLBACK TO may commit.
-    fn rollback_storage(&self) -> Result<(), SqlError> {
+    fn rollback_storage(&mut self, publish: bool) -> Result<(), SqlError> {
         let result = (|| {
             let snapshot = self.allocation_counters().map_err(|e| self.map_sqlite_err(e))?;
             if snapshot.is_empty() {
                 return self.conn.execute_batch("ROLLBACK").map_err(|e| self.map_sqlite_err(e));
             };
             self.conn.execute_batch("ROLLBACK TO __pql_tx_root").map_err(|e| self.map_sqlite_err(e))?;
-            self.retain_allocation_counters(snapshot)?;
+            // A transaction rollback discards the ordinary journal. Only
+            // counters actually advanced on surviving objects can be replayed.
+            let mut replay = String::new();
+            let record = publish && self.replay_enabled() && !self.replica_boundary;
+            self.retain_allocation_counters(snapshot, record.then_some(&mut replay))?;
+            if !replay.is_empty() {
+                self.replica_boundary = true;
+                let result = self.publish_write(&self.current_db(), &replay);
+                self.replica_boundary = false;
+                result?;
+            }
             retry_busy(|| self.conn.execute_batch("COMMIT")).map_err(|e| self.map_sqlite_err(e))
         })();
+        let completion = if publish && !self.replica_boundary {
+            self.finish_replica_vote(result.is_ok())
+        } else { Ok(()) };
         if result.is_err() && !self.conn.is_autocommit() {
             self.conn.execute_batch("ROLLBACK").map_err(|e| self.map_sqlite_err(e))?;
         }
+        completion?;
         result
     }
 
@@ -838,6 +881,16 @@ impl Session {
     }
 
     pub fn rollback_tx(&mut self, savepoint: Option<&str>) -> Result<(), SqlError> {
+        self.rollback_transaction(savepoint, true)
+    }
+
+    pub(super) fn rollback_after_error(&mut self) -> Result<(), SqlError> {
+        // A failed replay attempt is not a SQL ROLLBACK in the source log.
+        // Its counters must revert too so retries start at the same position.
+        self.rollback_transaction(None, !(self.archiving_suppressed && self.replication_suppressed))
+    }
+
+    fn rollback_transaction(&mut self, savepoint: Option<&str>, keep_allocations: bool) -> Result<(), SqlError> {
         if self.trancount <= 0 {
             return Err(SqlError::new(
                 3903,
@@ -876,7 +929,7 @@ impl Session {
                 self.restore_table_vars(tv_snap);
                 let restored = self.purge_retired_temp_storage()
                     .and_then(|()| self.reconcile_temp_tables())
-                    .and_then(|()| self.retain_allocation_counters(counters));
+                    .and_then(|()| self.retain_allocation_counters(counters, None));
                 if let Err(err) = restored {
                     self.xact_uncommittable = true;
                     return Err(err);
@@ -894,7 +947,11 @@ impl Session {
         let mut retained = Ok(());
         if self.tx_sqlite_active {
             let tv_snap = self.snapshot_table_vars();
-            retained = self.rollback_storage();
+            retained = if keep_allocations {
+                self.rollback_storage(true)
+            } else {
+                self.conn.execute_batch("ROLLBACK").map_err(|e| self.map_sqlite_err(e))
+            };
             if !self.conn.is_autocommit() {
                 self.xact_uncommittable = true;
                 return retained.and(Err(SqlError::internal("Storage rollback still active.")));
@@ -1055,7 +1112,11 @@ impl Session {
         self.approved_prefix = false;
         let completion = self.finish_replica_vote(result.is_ok());
         if result.is_err() && !self.conn.is_autocommit() {
-            self.rollback_storage()?;
+            if self.archiving_suppressed && self.replication_suppressed {
+                self.conn.execute_batch("ROLLBACK").map_err(|e| self.map_sqlite_err(e))?;
+            } else {
+                self.rollback_storage(false)?;
+            }
         }
         completion?;
         result
@@ -1149,7 +1210,8 @@ impl Session {
             }
         }
         self.in_execute_batch = prev_in_batch;
-        let should_replay = should_replay && !self.disarm_terminal_commit(armed);
+        let should_replay = should_replay && !self.disarm_terminal_commit(armed)
+            && !self.rolled_back_request(parsed, entry_depth);
         if should_replay && self.trancount == 0 && !self.conn.is_autocommit()
             && let Some(ExecOutput::Error(err)) = outputs.iter().find(|out| matches!(out, ExecOutput::Error(_)))
         {

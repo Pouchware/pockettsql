@@ -14,6 +14,9 @@ pub(super) struct Journal {
 // transaction control and options that change transaction ownership cannot.
 fn local_statement(stmt: &Stmt) -> bool {
     match stmt {
+        Stmt::DbccCheckIdent { table, reseed: Some(_), .. } => {
+            table.parts.len() <= 2 && !table.table_name().starts_with(['#', '@'])
+        }
         Stmt::Select(_)
         | Stmt::Insert(_)
         | Stmt::Update(_)
@@ -177,7 +180,7 @@ impl Session {
         if result.is_err() {
             self.cancel_pending_bulk();
             if self.trancount > 0 {
-                self.rollback_tx(None)?;
+                self.rollback_after_error()?;
             }
         }
         result
@@ -276,6 +279,29 @@ impl Session {
         }
     }
 
+    // After a full rollback the only durable effects of the transaction
+    // are retained counters. Replaying the original DML as well would
+    // allocate twice, or even publish rows from a split request.
+    pub(super) fn rolled_back_request(&self, parsed: &ParsedBatchEntry, entry_depth: i32) -> bool {
+        if self.trancount != 0 {
+            return false;
+        }
+        let mut depth = entry_depth;
+        let mut statements = parsed.batches.iter().flat_map(|b| &b.statements);
+        while let Some(stmt) = statements.next() {
+            match stmt {
+                Stmt::BeginTran { .. } => depth += 1,
+                Stmt::CommitTran { .. } if depth > 1 => depth -= 1,
+                Stmt::SaveTran { .. } if depth > 0 => {}
+                Stmt::RollbackTran { .. } if depth > 0 => return statements.all(read_only_tail),
+                _ if local_statement(stmt)
+                    && (depth > 0 || !crate::engine::stmt_contains_write(stmt)) => {}
+                _ => return false,
+            }
+        }
+        false
+    }
+
     // A terminal COMMIT can be published while storage is still private.
     // Do not move statements that follow a commit into the transaction.
     pub(super) fn arm_terminal_commit(&mut self, parsed: &ParsedBatchEntry, sql: &str) -> bool {
@@ -299,6 +325,10 @@ impl Session {
         let mut statements = parsed.batches.iter().flat_map(|b| &b.statements);
         while let Some(stmt) = statements.next() {
             match stmt {
+                // Driver BEGIN records inherited isolation before the first
+                // transaction. This prelude does not change storage ownership.
+                Stmt::SetOption(opt) if depth == 0
+                    && opt.option.eq_ignore_ascii_case("TRANSACTION ISOLATION LEVEL") => {}
                 Stmt::BeginTran { .. } => depth += 1,
                 Stmt::CommitTran { .. } if depth > 1 => depth -= 1,
                 Stmt::CommitTran { .. } if depth == 1 => return statements.all(tail),

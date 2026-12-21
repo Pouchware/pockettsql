@@ -89,7 +89,7 @@ pub struct SessionRuntimeInfo {
     pub ansi_defaults: bool,
     pub language: String,
     pub options_bitmask: i32,
-    pub write_candidate: Option<WriteCandidate>,
+    pub write_candidates: Vec<WriteCandidate>,
 }
 
 #[derive(Debug, Clone)]
@@ -166,7 +166,7 @@ impl Default for SessionRuntimeInfo {
             ansi_null_dflt_on: true,
             ansi_defaults: false,
             language: "us_english".into(),
-            write_candidate: None,
+            write_candidates: Vec::new(),
             options_bitmask: 8 | 16 | 32 | 64 | 256 | 1024 | 4096,
         }
     }
@@ -228,8 +228,8 @@ pub fn register_sqlite_extensions(
     conn.create_scalar_function("__pql_candidate", -1, FunctionFlags::SQLITE_UTF8, move |ctx| {
         if !ctx.is_empty()
             && let ValueRef::Integer(token) = ctx.get_raw(0)
-            && let Some(row) = capture.write().write_candidate.as_mut()
-            && row.token == token && ctx.len() == row.columns.len() + 1
+            && let Some(row) = capture.write().write_candidates.iter_mut().rev().find(|r| r.token == token)
+            && ctx.len() == row.columns.len() + 1
         {
             row.attempts = row.attempts.checked_add(1).ok_or(rusqlite::Error::InvalidQuery)?;
             row.values.clear();

@@ -1379,43 +1379,18 @@ impl Session {
         if bound.sql.contains("\"__temp_")
             || bound.sql.contains("\"__tmp_")
             || bound.sql.contains("\"#")
-            || bound.sql.contains("\"__db_")
+            || !self.attached_dbs.borrow().is_empty()
             || bound.sql.contains("tsql_next_seq")
             || bound.sql.contains("tsql_get_var")
         {
             return None;
         }
-        let (phys, filegroup): (String, String) = self
-            .conn
-            .query_row(
-                "SELECT physical_name, COALESCE(filegroup, 'PRIMARY') FROM __sys_tables WHERE object_id = ?1 LIMIT 1",
-                params![oid],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .ok()?;
-        let bare_phys = phys.split_once('.').map(|(_, b)| b).unwrap_or(&phys);
-        let has_sqlite_triggers: i64 = self
-            .conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND LOWER(tbl_name) = LOWER(?1))",
-                params![bare_phys],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        if has_sqlite_triggers != 0 {
-            return None;
-        }
-        let has_fks: i64 = self
-            .conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM __sys_fks WHERE parent_object_id = ?1 OR referenced_object_id = ?1)",
-                params![oid],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        if has_fks != 0 {
-            return None;
-        }
+        let target = match self.simple_write_target(oid) {
+            Ok(Some(target)) if !target.has_foreign_keys => target,
+            Ok(_) => return None,
+            Err(e) => return Some(Err(e)),
+        };
+        let filegroup = target.filegroup;
 
         let cur_db = self.current_db();
         if !bound.sql.starts_with("INSERT ")

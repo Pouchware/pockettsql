@@ -153,3 +153,68 @@ fn missing_named_arguments_cannot_reuse_another_argument_or_become_null() {
     let out = s.execute_batch("SELECT a,b FROM Args").unwrap();
     assert!(matches!(&out[0],ExecOutput::ResultSet(r) if r.rows == vec![vec![SqlValue::Null,SqlValue::Int(5)]]));
 }
+
+#[test]
+fn attached_synonyms_cannot_publish_connection_local_sql_to_shared_plans() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut setup = engine.open_session("master", "sa").unwrap();
+    setup.execute_batch("CREATE DATABASE Ext").unwrap();
+    setup.execute_batch("USE Ext; CREATE TABLE dbo.RemoteRows(id INT); INSERT dbo.RemoteRows VALUES (12)").unwrap();
+    setup.execute_batch("USE master; CREATE SYNONYM dbo.ViaAlias FOR Ext.dbo.RemoteRows").unwrap();
+    for _ in 0..2 {
+        let mut s = engine.open_session("master","sa").unwrap();
+        let sql = "SELECT id FROM dbo.ViaAlias";
+        let mut sink = Sink::default();
+        match s.execute_compiled_select_streaming(sql, "", &[], false, &mut sink).unwrap() {
+            Some(count) => {
+                assert_eq!(count,1);
+                assert_eq!(sink.0, vec![12]);
+            }
+            None => {
+                let out = s.execute_batch(sql).unwrap();
+                let ExecOutput::ResultSet(rs) = &out[0] else {panic!()};
+                assert_eq!(rs.rows,vec![vec![SqlValue::Int(12)]]);
+            }
+        }
+    }
+}
+
+#[test]
+fn change_tracking_retires_warm_compiled_writes() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut admin = engine.open_session("master","sa").unwrap();
+    admin.execute_batch("CREATE DATABASE Tracked").unwrap();
+    admin.execute_batch("USE Tracked; ALTER DATABASE Tracked SET CHANGE_TRACKING = ON (CHANGE_RETENTION = 2 DAYS); CREATE TABLE T(id INT PRIMARY KEY)").unwrap();
+    let mut writer = engine.open_session("Tracked","sa").unwrap();
+    let sql = "INSERT T(id) VALUES(@p)";
+    assert!(writer.execute_compiled_dml_fast(sql,"@p INT",&[("@p", FastRpcVal::Int(1))]).unwrap().is_some());
+    admin.execute_batch("ALTER TABLE T ENABLE CHANGE_TRACKING WITH (TRACK_COLUMNS_UPDATED = ON)").unwrap();
+    assert!(writer.execute_compiled_dml_fast(sql,"@p INT",&[("@p", FastRpcVal::Int(2))]).unwrap().is_none());
+    writer.execute_batch("INSERT T(id) VALUES(2)").unwrap();
+    let out = admin.execute_batch("SELECT id FROM CHANGETABLE(CHANGES dbo.T, 0) AS changes").unwrap();
+    let ExecOutput::ResultSet(set) = &out[0] else { panic!() };
+    assert_eq!(set.rows, vec![vec![SqlValue::Int(2)]]);
+}
+
+#[test]
+fn encrypted_column_metadata_excludes_direct_writes_even_if_omitted() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch(
+        "CREATE COLUMN MASTER KEY Cmk WITH (KEY_STORE_PROVIDER_NAME = N'MSSQL_CERTIFICATE_STORE', KEY_PATH = N'CurrentUser/My/TEST');
+         CREATE COLUMN ENCRYPTION KEY Cek WITH VALUES (COLUMN_MASTER_KEY = Cmk, ALGORITHM = N'RSA_OAEP', ENCRYPTED_VALUE = 0x01020304AABB);
+         CREATE TABLE dbo.ProtectedRows (
+             id INT PRIMARY KEY,
+             value NVARCHAR(20) ENCRYPTED WITH (
+                 COLUMN_ENCRYPTION_KEY = Cek,
+                 ENCRYPTION_TYPE = DETERMINISTIC,
+                 ALGORITHM = 'AEAD_AES_256_CBC_HMAC_SHA_256'
+             ) NULL
+         )"
+    ).unwrap();
+    let sql = "INSERT ProtectedRows(id) VALUES(@id)";
+    assert!(s.execute_compiled_dml_fast(sql, "@id INT", &[("@id", FastRpcVal::Int(1))]).unwrap().is_none());
+    let result = s.execute_batch("SELECT id FROM ProtectedRows").unwrap();
+    let ExecOutput::ResultSet(set) = &result[0] else { panic!() };
+    assert!(set.rows.is_empty());
+}

@@ -60,6 +60,7 @@ mod stmt_ddl_control;
 mod stmt_dispatch;
 mod replay;
 mod tx_batch;
+mod write_target;
 mod udf_vm;
 
 pub(crate) use format_mstvf::{coerce_value, find_param, split_two_part_name};
@@ -312,6 +313,9 @@ pub struct Session {
     xact_abort: bool,
     xact_uncommittable: bool,
     identity_insert_table: Option<String>,
+    // Counts resolutions, including hits on already-attached databases.
+    // A shared plan cannot depend on a connection-local ATTACH alias.
+    attachment_epoch: std::cell::Cell<u64>,
     attached_dbs: RefCell<HashMap<String, (String, Arc<()>)>>,
     trigger_depth: u8,
     nestlevel: i32,
@@ -846,6 +850,7 @@ impl Session {
             xact_abort: false,
             xact_uncommittable: false,
             identity_insert_table: None,
+            attachment_epoch: std::cell::Cell::new(0),
             attached_dbs: RefCell::new(HashMap::new()),
             trigger_depth: 0,
             nestlevel: 0,
@@ -1976,6 +1981,7 @@ impl SessionVarsView for Session {
         if db.eq_ignore_ascii_case(&self.current_db_cached) {
             return Ok(Some("main".to_string()));
         }
+        self.attachment_epoch.set(self.attachment_epoch.get().wrapping_add(1));
         let db_key = db.to_ascii_lowercase();
         if let Some((a, _)) = self.attached_dbs.borrow().get(&db_key) {
             return Ok(Some(a.clone()));

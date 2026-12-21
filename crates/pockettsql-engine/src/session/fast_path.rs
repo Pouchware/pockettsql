@@ -1164,7 +1164,13 @@ impl Session {
                 }
                 Ok((affected as u64, cur_cmd))
             }
-            Ok(Err(sqlite_err)) => Err(self.map_sqlite_err(sqlite_err).with_origin(pockettsql_types::error::ErrorOrigin::Dml)),
+            Ok(Err(sqlite_err)) => {
+                // I/O shards release their SQLite connection while awaiting
+                // group commit. Diagnostics can require the catalog again.
+                self.attach_shard_conn()?;
+                self.release_read_snapshot();
+                Err(self.map_sqlite_err(sqlite_err).with_origin(pockettsql_types::error::ErrorOrigin::Dml))
+            }
             Err(sql_err) => Err(sql_err),
         }
     }

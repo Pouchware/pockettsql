@@ -2710,3 +2710,30 @@ fn competing_duplicate_batches_keep_identity_prefixes_across_restart() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[tokio::test]
+async fn detached_group_commit_errors_restore_catalog_access() {
+    use pockettsql_engine::{CompiledDmlOutcome, FastRpcVal};
+    let dir = std::env::temp_dir().join(format!("pql_pending_conflict_{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    {
+        let engine = Engine::new(Instance::open_dir(&dir).unwrap());
+        engine.open_session("master", "sa").unwrap().execute_batch(
+            "CREATE TABLE Queued(k INT NOT NULL CONSTRAINT UQ_Q UNIQUE); INSERT Queued VALUES(7)"
+        ).unwrap();
+        engine.metrics().active_connections.store(2, std::sync::atomic::Ordering::Relaxed);
+        let mut s = engine.open_session("master","sa").unwrap();
+        let outcome = s.execute_compiled_dml_fast("INSERT Queued VALUES(@k)", "@k int", &[("@k",FastRpcVal::Int(7))]).unwrap();
+        let Some(CompiledDmlOutcome::Pending { op,cur_cmd,track_identity,qs_entry,started }) = outcome else {
+            panic!("expected a queued write");
+        };
+        s.detach_shard_conn_if_clean();
+        let err = s.finish_pending_compiled_dml(op.await,cur_cmd,track_identity,qs_entry,started).unwrap_err();
+        assert_eq!(err.number,2627,"{err:?}");
+        assert!(err.message.contains("UQ_Q"),"{err:?}");
+        s.attach_shard_conn().unwrap();
+        s.execute_batch("INSERT Queued VALUES(8)").unwrap();
+    }
+    pockettsql_engine::clear_shard_conn_pool();
+    std::fs::remove_dir_all(dir).unwrap();
+}

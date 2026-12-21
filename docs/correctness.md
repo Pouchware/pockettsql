@@ -3583,3 +3583,13 @@ representation now distinguish small and large integer families, REAL
 and ANSI strings. Both SQL Server profiles agreed with the revised errors.
 Borrowed ANSI text must arm the same statement cleanup as Unicode text.
 Fixed-width character and binary source tags still require separate probes.
+
+### Literal normalization and MAX
+
+The SQL batch fast path was narrowing Unicode literals to 4000 UTF-16
+units. Exact equality missed existing 4001- and 4030-character values.
+Choose MAX for long synthetic parameters in both SELECT and DML. Keep
+ANSI literals distinct while parsing explicit sp_executesql arguments.
+LiteralNormalization tests compare exact matching and stored strings,
+including a 4000-character prefix collision and subsequent DELETE, on
+both reference versions. Long numeric literal inference remains open.

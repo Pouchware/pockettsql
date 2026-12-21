@@ -72,7 +72,7 @@ fn insert_limit(
 
 pub fn validate_insert_output(stmt: &InsertStmt) -> Result<(), SqlError> {
     if stmt.output.is_some() && matches!(stmt.source, InsertSource::Exec(_)) {
-        return Err(SqlError::new(483, 16, 1, "The OUTPUT clause cannot be used in an INSERT...EXEC statement."));
+        return Err(SqlError::new(483, 16, 2, "The OUTPUT clause cannot be used in an INSERT...EXEC statement."));
     }
     Ok(())
 }
@@ -1574,7 +1574,7 @@ pub fn bind_output_into(
     };
     let meta = meta.ok_or_else(view_error)?;
     vars.check_output_destination(dest, &meta, names)?;
-    bind_row_assignment(obj, names, source, &meta, Some(&phys), ctx, false)
+    bind_row_assignment(obj, names, source, &meta, Some(&phys), ctx, RowSource::Output)
 }
 
 pub fn bind_row_insert(
@@ -1588,7 +1588,7 @@ pub fn bind_row_insert(
     let ctx = BindContext::new(conn, vars);
     let (phys, _, meta) = ctx.resolve_table_or_view(obj)?;
     let meta = meta.ok_or_else(|| SqlError::invalid_object(&obj.display()))?;
-    bind_row_assignment(obj, names, source, &meta, Some(&phys), ctx, false)
+    bind_row_assignment(obj, names, source, &meta, Some(&phys), ctx, RowSource::Procedure)
 }
 
 /// Bulk column lists are already expanded. An empty list after removing
@@ -1599,29 +1599,37 @@ pub fn bind_bulk_rows(
 ) -> Result<BoundOutputInto, SqlError> {
     validate_write_columns(names.iter())?;
     let physical = crate::lower::sqlite_table_ref(&meta.physical_name);
-    bind_row_assignment(obj, names, source, meta, Some(&physical), BindContext::new(conn, vars), true)
+    bind_row_assignment(obj, names, source, meta, Some(&physical), BindContext::new(conn, vars), RowSource::Bulk)
 }
 
 pub fn bind_row_transition(
     stmt: &InsertStmt, meta: &TableMeta, source: &[ColumnMeta], conn: &Connection, vars: &dyn SessionVarsView,
 ) -> Result<BoundOutputInto, SqlError> {
     validate_write_columns(stmt.columns.iter())?;
-    bind_row_assignment(&stmt.table, &stmt.columns, source, meta, None, BindContext::new(conn, vars), false)
+    bind_row_assignment(&stmt.table, &stmt.columns, source, meta, None, BindContext::new(conn, vars), RowSource::Procedure)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RowSource {
+    Output,
+    Procedure,
+    Bulk,
 }
 
 fn bind_row_assignment(
     obj: &ObjectName, names: &[String], source: &[ColumnMeta], meta: &TableMeta,
-    physical: Option<&str>, mut ctx: BindContext<'_>, explicit: bool,
+    physical: Option<&str>, mut ctx: BindContext<'_>, origin: RowSource,
 ) -> Result<BoundOutputInto, SqlError> {
     let columns = &meta.columns;
-    let targets: Vec<_> = if names.is_empty() && !explicit {
+    let targets: Vec<_> = if names.is_empty() && origin != RowSource::Bulk {
         columns.iter().filter(|c| !c.is_computed && !c.is_identity && c.sql_type != SqlType::RowVersion).collect()
     } else {
         names.iter().map(|name| columns.iter().find(|c| c.name.eq_ignore_ascii_case(name))
             .ok_or_else(|| SqlError::invalid_column(name))).collect::<Result<_, _>>()?
     };
     if targets.len() != source.len() {
-        return Err(SqlError::new(213, 16, 1, "Column name or number of supplied values does not match table definition."));
+        let state = if origin == RowSource::Procedure { 7 } else { 1 };
+        return Err(SqlError::new(213, 16, state, "Column name or number of supplied values does not match table definition."));
     }
     let width = source.len();
     for _ in 0..width { ctx.push_param(SqlValue::Null); }

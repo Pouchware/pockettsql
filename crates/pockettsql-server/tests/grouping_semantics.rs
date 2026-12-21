@@ -132,3 +132,26 @@ fn grouping_limits_are_enforced_before_expansion() {
         assert_eq!(s.execute_batch(&sql).unwrap_err().number, code);
     }
 }
+
+#[test]
+fn grouping_limits_apply_to_the_complete_relation() {
+    use SqlValue::{Int as I, Null as N};
+    for top in ["TOP (2)", "TOP (50) PERCENT", "TOP (2) WITH TIES"] {
+        let rs = query(&format!(
+            "SELECT {top} plant, SUM(qty) AS units FROM production GROUP BY ROLLUP(plant) ORDER BY units DESC"
+        ));
+        assert_eq!(rs.rows, vec![vec![N, I(42)], vec![I(1), I(35)]], "{top}");
+    }
+    let rs =
+        query("SELECT DISTINCT plant FROM production GROUP BY CUBE(plant,line) ORDER BY plant");
+    assert_eq!(rs.rows, vec![vec![N], vec![I(1)], vec![I(2)]]);
+    let rs = query(
+        "SELECT DISTINCT TOP (50) PERCENT plant FROM production GROUP BY CUBE(plant,line) ORDER BY plant",
+    );
+    assert_eq!(rs.rows, vec![vec![N], vec![I(1)]]);
+    let rs = query(
+        "SELECT TOP (1) WITH TIES plant FROM production GROUP BY ROLLUP(plant) ORDER BY GROUPING(plant)",
+    );
+    assert_eq!(rs.rows.len(), 2);
+    assert!(rs.rows.contains(&vec![I(1)]) && rs.rows.contains(&vec![I(2)]));
+}

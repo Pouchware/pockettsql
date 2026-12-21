@@ -712,6 +712,9 @@ fn lower_query_spec(
         // Clone the query once, not the entire power set for each branch.
         let mut sub_q = q.clone();
         sub_q.group_by_sets = None;
+        // TOP and DISTINCT apply after concatenating all grouping branches.
+        sub_q.top = None;
+        sub_q.distinct = false;
         for (oi, hname) in &hidden_ob_aliases {
             sub_q.projection.push(SelectItem::Expr {
                 expr: outer_order_by[*oi].expr.clone(),
@@ -792,58 +795,57 @@ fn lower_query_spec(
                 format!("__gs.{}", sqlite_ident(&n))
             })
             .collect();
-        if has_grouping_ob {
-            let mut full_scope = first_scope.clone();
-            for sc in &mut full_scope {
-                sc.qualifier = Some("__gs".into());
-            }
-            for (_, hname) in &hidden_ob_aliases {
-                full_scope.push(ScopeColumn {
-                    qualifier: Some("__gs".into()),
-                    display_name: hname.clone(),
-                    physical_name: hname.clone(),
-                    sql_type: SqlType::Int,
-                    nullable: false,
-                    is_identity: false,
-                    computed_sql: None,
-                });
-            }
-            let mut obs = Vec::new();
-            for (oi, o) in outer_order_by.iter().enumerate() {
-                let dir = if o.asc { "ASC" } else { "DESC" };
-                if let Some((_, hname)) = hidden_ob_aliases.iter().find(|(hi, _)| *hi == oi) {
-                    obs.push(format!("__gs.{} {dir}", sqlite_ident(hname)));
-                } else {
-                    let be = lower_expr(&o.expr, ctx, &full_scope)?;
-                    let coll = if be.sql_type.is_string() && !matches!(o.expr, Expr::Collate { .. }) {
-                        " COLLATE SQL_Latin1_General_CP1_CI_AS"
-                    } else {
-                        ""
-                    };
-                    obs.push(format!("{}{coll} {dir}", be.into_order_sql()));
-                }
-            }
-            ctx.order_by_consumed_by_group_sets = true;
-            return Ok((
-                format!(
-                    "SELECT {} FROM ({}) AS __gs ORDER BY {}",
-                    visible_idents.join(", "),
-                    union_sql,
-                    obs.join(", ")
-                ),
-                first_cols,
-                None,
-                first_scope,
-                first_raw.clone(),
-            ));
+        let mut full_scope = first_scope.clone();
+        for sc in &mut full_scope {
+            sc.qualifier = Some("__gs".into());
         }
-        return Ok((
-            format!("SELECT * FROM ({union_sql})"),
-            first_cols,
-            None,
-            first_scope,
-            first_raw,
-        ));
+        let mut order = outer_order_by.to_vec();
+        for (oi, hname) in &hidden_ob_aliases {
+            order[*oi].expr = Expr::Ident(hname.clone());
+            full_scope.push(ScopeColumn {
+                qualifier: Some("__gs".into()),
+                display_name: hname.clone(),
+                physical_name: hname.clone(),
+                sql_type: SqlType::Int,
+                nullable: false,
+                is_identity: false,
+                computed_sql: None,
+            });
+        }
+        let relation = if q.distinct {
+            if has_grouping_ob {
+                return Err(SqlError::new(145, 15, 1,
+                    "ORDER BY items must appear in the select list if SELECT DISTINCT is specified."));
+            }
+            format!("SELECT DISTINCT * FROM ({union_sql})")
+        } else {
+            union_sql
+        };
+        let windowed = q.top.as_ref().is_some_and(|t| t.with_ties || t.percent);
+        let rank_keys = windowed.then(|| visible_idents.clone());
+        let mut projection = if has_grouping_ob { visible_idents } else { vec!["__gs.*".into()] };
+        let top_spec = lower_top(q.top.as_ref(), ctx, &full_scope, &order, &first_cols, rank_keys, &mut projection)?;
+        let mut sql = format!("SELECT {} FROM ({relation}) AS __gs", projection.join(", "));
+        if has_grouping_ob || windowed {
+            ctx.order_by_consumed_by_group_sets = true;
+            if !windowed {
+                let mut obs = Vec::new();
+                for o in &order {
+                    let dir = if o.asc { "ASC" } else { "DESC" };
+                    if let Expr::Int(n) = &o.expr {
+                        let ordinal = n.parse::<usize>().ok().filter(|i| (1..=first_cols.len()).contains(i))
+                            .ok_or_else(|| SqlError::new(108, 16, 1, "ORDER BY position is outside the select list."))?;
+                        obs.push(format!("{ordinal} {dir}"));
+                    } else {
+                        let be = lower_expr(&o.expr, ctx, &full_scope)?.with_key_collation();
+                        obs.push(format!("{} {dir}", be.into_order_sql()));
+                    }
+                }
+                sql.push_str(" ORDER BY ");
+                sql.push_str(&obs.join(", "));
+            }
+        }
+        return Ok((sql, first_cols, top_spec, first_scope, first_raw));
     }
     lower_single_query_spec(q, ctx, outer_order_by, &q.group_by, false)
 }
@@ -961,6 +963,93 @@ pub fn collect_rls_predicates(
         ctx.active_rls_objects.pop();
     }
     Ok(conds)
+}
+
+fn lower_top(
+    top: Option<&TopClause>,
+    ctx: &mut BindContext<'_>,
+    expr_scope: &[ScopeColumn],
+    outer_order_by: &[OrderByExpr],
+    out_cols: &[ColumnMeta],
+    rank_keys: Option<Vec<String>>,
+    proj_sqls: &mut Vec<String>,
+) -> Result<Option<TopSpec>, SqlError> {
+    let top_spec = if let Some(top) = top {
+        let limit_sql = if let Expr::Subquery(sq) = &*top.expr {
+            let sub = crate::expr::lower_correlated_subquery(sq, ctx, expr_scope)?;
+            if sub.columns.len() != 1 {
+                return Err(SqlError::new(
+                    116,
+                    16,
+                    1,
+                    "Only one expression can be specified in the select list when the subquery is not introduced with EXISTS.",
+                ));
+            }
+            let raw_sub = format!("({})", sub.sql);
+            let checked = format!(
+                "(CASE WHEN (SELECT COUNT(*) FROM (SELECT 1 FROM {raw_sub} LIMIT 2)) > 1 THEN tsql_err_512() ELSE {raw_sub} END)"
+            );
+            if top.percent || top.with_ties {
+                checked
+            } else {
+                format!("tsql_top_limit({checked})")
+            }
+        } else {
+            let lsql = lower_expr(&top.expr, ctx, expr_scope)?.sql;
+            if !matches!(&*top.expr, Expr::Int(_)) && !top.percent && !top.with_ties {
+                format!("tsql_top_limit({lsql})")
+            } else {
+                lsql
+            }
+        };
+        let mut obs = Vec::new();
+        if let Some(keys) = rank_keys {
+            for o in outer_order_by {
+                let idx = match &o.expr {
+                    Expr::Int(n) => Some(n.parse::<usize>().ok()
+                        .and_then(|n| n.checked_sub(1)).filter(|&i| i < keys.len())
+                        .ok_or_else(|| SqlError::new(108, 16, 1, "ORDER BY position is outside the select list."))?),
+                    Expr::Ident(name) => out_cols.iter().position(|c| c.name.eq_ignore_ascii_case(name)),
+                    _ => None,
+                };
+                let bo = if let Some(i) = idx {
+                    crate::expr::BoundExpr {
+                        sql: keys[i].clone(),
+                        sql_type: out_cols[i].sql_type.clone(),
+                        nullable: out_cols[i].nullable,
+                    }
+                } else {
+                    lower_expr(&o.expr, ctx, expr_scope)?
+                };
+                let dir = if o.asc { "ASC" } else { "DESC" };
+                obs.push(format!("{} {dir}", bo.into_order_sql()));
+            }
+        }
+        if top.with_ties && !outer_order_by.is_empty() {
+            proj_sqls.push(format!(
+                "RANK() OVER (ORDER BY {}) AS \"__pockettsql_top_rnk\"",
+                obs.join(", ")
+            ));
+            if top.percent {
+                proj_sqls.push("COUNT(*) OVER () AS \"__pockettsql_top_tot\"".to_string());
+            }
+        } else if top.percent {
+            let order_clause = if outer_order_by.is_empty() {
+                String::from("ORDER BY (SELECT 1)")
+            } else {
+                format!("ORDER BY {}", obs.join(", "))
+            };
+            proj_sqls.push(format!(
+                "ROW_NUMBER() OVER ({order_clause}) AS \"__pockettsql_top_rn\""
+            ));
+            proj_sqls.push("COUNT(*) OVER () AS \"__pockettsql_top_tot\"".to_string());
+        }
+        Some((limit_sql, top.percent, top.with_ties))
+    } else {
+        None
+    };
+
+    Ok(top_spec)
 }
 
 fn lower_single_query_spec(
@@ -1195,80 +1284,7 @@ fn lower_group_branch(
         ctx.copied_identity = copied_identity(q, &local_aliases, &out_cols);
     }
 
-    let top_spec = if let Some(top) = &q.top {
-        let limit_sql = if let Expr::Subquery(sq) = &*top.expr {
-            let sub = crate::expr::lower_correlated_subquery(sq, ctx, &expr_scope)?;
-            if sub.columns.len() != 1 {
-                return Err(SqlError::new(
-                    116,
-                    16,
-                    1,
-                    "Only one expression can be specified in the select list when the subquery is not introduced with EXISTS.",
-                ));
-            }
-            let raw_sub = format!("({})", sub.sql);
-            let checked = format!(
-                "(CASE WHEN (SELECT COUNT(*) FROM (SELECT 1 FROM {raw_sub} LIMIT 2)) > 1 THEN tsql_err_512() ELSE {raw_sub} END)"
-            );
-            if top.percent || top.with_ties {
-                checked
-            } else {
-                format!("tsql_top_limit({checked})")
-            }
-        } else {
-            let lsql = lower_expr(&top.expr, ctx, &expr_scope)?.sql;
-            if !matches!(&*top.expr, Expr::Int(_)) && !top.percent && !top.with_ties {
-                format!("tsql_top_limit({lsql})")
-            } else {
-                lsql
-            }
-        };
-        let mut obs = Vec::new();
-        if let Some(keys) = rank_keys {
-            for o in outer_order_by {
-                let idx = match &o.expr {
-                    Expr::Int(n) => Some(n.parse::<usize>().ok()
-                        .and_then(|n| n.checked_sub(1)).filter(|&i| i < keys.len())
-                        .ok_or_else(|| SqlError::new(108, 16, 1, "ORDER BY position is outside the select list."))?),
-                    Expr::Ident(name) => out_cols.iter().position(|c| c.name.eq_ignore_ascii_case(name)),
-                    _ => None,
-                };
-                let bo = if let Some(i) = idx {
-                    crate::expr::BoundExpr {
-                        sql: keys[i].clone(),
-                        sql_type: out_cols[i].sql_type.clone(),
-                        nullable: out_cols[i].nullable,
-                    }
-                } else {
-                    lower_expr(&o.expr, ctx, &expr_scope)?
-                };
-                let dir = if o.asc { "ASC" } else { "DESC" };
-                obs.push(format!("{} {dir}", bo.into_order_sql()));
-            }
-        }
-        if top.with_ties && !outer_order_by.is_empty() {
-            proj_sqls.push(format!(
-                "RANK() OVER (ORDER BY {}) AS \"__pockettsql_top_rnk\"",
-                obs.join(", ")
-            ));
-            if top.percent {
-                proj_sqls.push("COUNT(*) OVER () AS \"__pockettsql_top_tot\"".to_string());
-            }
-        } else if top.percent {
-            let order_clause = if outer_order_by.is_empty() {
-                String::from("ORDER BY (SELECT 1)")
-            } else {
-                format!("ORDER BY {}", obs.join(", "))
-            };
-            proj_sqls.push(format!(
-                "ROW_NUMBER() OVER ({order_clause}) AS \"__pockettsql_top_rn\""
-            ));
-            proj_sqls.push("COUNT(*) OVER () AS \"__pockettsql_top_tot\"".to_string());
-        }
-        Some((limit_sql, top.percent, top.with_ties))
-    } else {
-        None
-    };
+    let top_spec = lower_top(q.top.as_ref(), ctx, &expr_scope, outer_order_by, &out_cols, rank_keys, &mut proj_sqls)?;
 
     let mut sql = String::from("SELECT ");
     if q.distinct {

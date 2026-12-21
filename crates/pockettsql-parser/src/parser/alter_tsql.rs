@@ -854,7 +854,6 @@ impl<'a> Parser<'a> {
                         (SqlType::NVarChar(None), Some(self.parse_object_name()?))
                     }
                 };
-                let _ = self.eat_kw("OUTPUT") || self.eat_kw("OUT");
                 let init = if self.eat_tok(&TokenKind::Eq) {
                     Some(self.parse_expr()?)
                 } else {

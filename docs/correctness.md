@@ -3543,3 +3543,15 @@ under a conflicting type. ExecAssignments and ExecOutputOrder passed 11
 cases on both references, including reversed names, positional calls with
 only one OUTPUT and overflow on both sides. Mixed cursor and scalar outputs,
 non-numeric conversion failures and remote execution remain unverified.
+
+### Parameter direction before execution
+
+An input-only declaration previously accepted OUTPUT and ran the body,
+including INSERT. Parse dynamic SQL signatures with the procedure grammar,
+keep the direction in CachedVarDecl and validate resolved slots before
+initializers or execution. Local DECLARE no longer consumes OUT. Both
+references returned 8162/16/2 without inserting a row. OutputDirection
+and PreparedDirection cover text and RPC procedures, sp_executesql,
+sp_prepare/sp_execute, sp_prepexec and scalar functions. The TDS fast
+decoder declines output requests. Outstanding checks include direction
+precedence with multiple argument errors, aliases and table parameters.

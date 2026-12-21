@@ -7,6 +7,25 @@ pub(super) struct Bindings {
 }
 
 impl Bindings {
+    /// Validate every output request before any default or body can run.
+    pub(super) fn check_directions<'a, D>(
+        &self, declarations: &'a [D], args: &[RpcParam],
+        formal: impl Fn(&'a D) -> (&'a str, bool),
+    ) -> Result<(), SqlError> {
+        for (index, decl) in declarations.iter().enumerate() {
+            if self.position(index).is_some_and(|pos| args[pos].is_output) {
+                let (name, output) = formal(decl);
+                if !output {
+                    let name = name.trim_start_matches('@');
+                    return Err(SqlError::new(8162, 16, 2, format!(
+                        r#"The formal parameter "@{name}" was not declared as an OUTPUT parameter, but the actual parameter passed in requested output."#
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn position(&self, index: usize) -> Option<usize> {
         let pos = if self.large.is_empty() {
             self.inline[index]

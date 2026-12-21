@@ -1389,6 +1389,7 @@ impl Session {
                 "sp_executesql", &decls, |d| &d.name_lower, arguments, super::rpc_arguments::rpc_name,
                 |d| d.default_init.is_none().then(|| d.missing_argument(pdef_trimmed, &stmt_sql)),
             )?;
+            bindings.check_directions(&decls, arguments, |d| (&d.orig_name, d.is_output))?;
             child_vars.reserve(decls.len());
             for (i, d) in decls.iter().enumerate() {
                 let (target, _) = resolve_sql_type_alias(&self.conn, &d.sql_type)?;

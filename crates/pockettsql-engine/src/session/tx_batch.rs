@@ -248,6 +248,16 @@ impl Session {
         self.pending_bulk = None;
     }
 
+    pub(super) fn rollback_failed_statement(&mut self, error: &SqlError, is_dml: bool) -> Result<(), SqlError> {
+        if self.try_depth == 0 && self.trancount > 0
+            && ((self.xact_abort && !ignore_xact_abort_error(error))
+                || is_batch_txn_aborting_error(error.number, is_dml))
+        {
+            self.rollback_tx(None)?;
+        }
+        Ok(())
+    }
+
     pub fn execute_bulk_rows(
         &mut self,
         wire_col_names: &[String],
@@ -266,6 +276,10 @@ impl Session {
             }
         });
         self.cancel_pending_bulk();
+        let result = result.or_else(|error| {
+            self.rollback_failed_statement(&error, true)?;
+            Err(error)
+        });
         self.finish_attention();
         result
     }

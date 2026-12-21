@@ -2434,3 +2434,13 @@ Keep maximum storage and wire precision separate. Use the same exact
 decimal operation from planner evaluation and SQLite lowering. The signed
 boundary campaign around 2^32, 2^64 and 2^96 at three scales now matches
 both references, reducing OrderedWorkloads mismatches from 65 to 23.
+
+### RPC rejection precedence
+
+Both references reject excess RPC arguments with 8144 state 2 even when
+an invalid name occurs first. At matching arity a duplicate or unknown
+name leaving a mandatory slot open instead reports 201 state 4 for a
+procedure and 8178 state 1 for sp_executesql. Test both name positions,
+cold and warm binding, absence of writes and valid retries. These results
+cover ordinary scalar declarations. Optional, alias and TVP interactions
+need additional differential checks.

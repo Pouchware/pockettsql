@@ -275,6 +275,7 @@ impl Session {
 
         let bindings = super::rpc_arguments::bind(
             &cf.name.display(), &cf.params, |p| &p.name, params, super::rpc_arguments::rpc_name,
+            |_| None,
         )?;
         let mut final_raw_args = Vec::with_capacity(cf.params.len());
         for (i, dp) in cf.params.iter().enumerate() {
@@ -356,8 +357,14 @@ impl Session {
             return Err(SqlError::internal("Corrupt stored procedure definition in __sys_modules."));
         };
 
+        let procedure = cp.name.display();
+        let missing = |name: &str| SqlError::new(
+            201, 16, 4, format!("Procedure or function '{procedure}' expects parameter '@{}', which was not supplied.",
+                name.trim_start_matches('@')),
+        );
         let bindings = super::rpc_arguments::bind(
-            &cp.name.display(), &cp.params, |p| &p.name, params, super::rpc_arguments::rpc_name,
+            &procedure, &cp.params, |p| &p.name, params, super::rpc_arguments::rpc_name,
+            |p| (p.default.is_none() && !p.is_cursor && p.table_type.is_none()).then(|| missing(&p.name)),
         )?;
         let mut proc_vars: HashMap<String, (SqlType, SqlValue)> = HashMap::new();
         let mut proc_cursor_vars: HashMap<String, Option<CursorState>> = HashMap::new();
@@ -376,16 +383,7 @@ impl Session {
                         None => match &p.default {
                             Some(def_expr) => self.eval_expr_typed(def_expr, Some(&alias_ty))?,
                             None => {
-                                return Err(SqlError::new(
-                                    201,
-                                    16,
-                                    4,
-                                    format!(
-                                        "Procedure or function '{}' expects parameter '@{}', which was not supplied.",
-                                        cp.name.display(),
-                                        p.name
-                                    ),
-                                ));
+                                return Err(missing(&p.name));
                             }
                         },
                     };
@@ -402,16 +400,7 @@ impl Session {
                     if let Some(def_expr) = &p.default {
                         self.eval_expr_typed(def_expr, Some(&p.sql_type))?
                     } else {
-                        return Err(SqlError::new(
-                            201,
-                            16,
-                            4,
-                            format!(
-                                "Procedure or function '{}' expects parameter '@{}', which was not supplied.",
-                                cp.name.display(),
-                                p.name
-                            ),
-                        ));
+                        return Err(missing(&p.name));
                     }
                 }
             };

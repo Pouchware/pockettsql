@@ -1365,6 +1365,7 @@ impl Session {
             let decls = if pdef_trimmed.is_empty() { Arc::default() } else { self.parse_pdef_shared(pdef_trimmed)? };
             let bindings = super::rpc_arguments::bind(
                 "sp_executesql", &decls, |d| &d.name_lower, arguments, super::rpc_arguments::rpc_name,
+                |d| d.default_init.is_none().then(|| d.missing_argument(pdef_trimmed, &stmt_sql)),
             )?;
             child_vars.reserve(decls.len());
             for (i, d) in decls.iter().enumerate() {

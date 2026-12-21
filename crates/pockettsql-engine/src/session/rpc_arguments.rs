@@ -27,7 +27,14 @@ pub(super) fn bind<'d, 'a, D, A>(
     declared: impl Fn(&'d D) -> &'d str,
     args: &'a [A],
     supplied: impl Fn(&'a A) -> &'a str,
+    missing: impl Fn(&D) -> Option<SqlError>,
 ) -> Result<Bindings, SqlError> {
+    // Both live SQL Server profiles check arity before resolving names.
+    if args.len() > declarations.len() {
+        return Err(SqlError::new(8144, 16, 2,
+            format!("Procedure or function {procedure} has too many arguments specified.")));
+    }
+    let mut invalid_name = None;
     let mut bindings = Bindings {
         inline: [usize::MAX; 32],
         large: Vec::new(),
@@ -53,14 +60,6 @@ pub(super) fn bind<'d, 'a, D, A>(
                     ),
                 ));
             }
-            if index >= slots.len() {
-                return Err(SqlError::new(
-                    8144,
-                    16,
-                    2,
-                    format!("Procedure or function {procedure} has too many arguments specified."),
-                ));
-            }
             index
         } else {
             named = true;
@@ -73,28 +72,30 @@ pub(super) fn bind<'d, 'a, D, A>(
             if declarations.get(index).is_some_and(&matches) {
                 index
             } else {
-                declarations.iter().position(matches).ok_or_else(|| {
-                    SqlError::new(
-                        8145,
-                        16,
-                        1,
-                        format!("@{clean} is not a parameter for procedure {procedure}."),
-                    )
-                })?
+                let Some(position) = declarations.iter().position(matches) else {
+                    invalid_name.get_or_insert_with(|| SqlError::new(8145, 16, 1,
+                        format!("@{clean} is not a parameter for procedure {procedure}.")));
+                    continue;
+                };
+                position
             }
         };
         if slots[target] != usize::MAX {
-            return Err(SqlError::new(
-                8143,
-                16,
-                1,
-                format!(
-                    "Parameter '@{}' was supplied multiple times.",
-                    name.trim_start_matches('@')
-                ),
-            ));
+            invalid_name.get_or_insert_with(|| SqlError::new(8143, 16, 1,
+                format!("Parameter '@{}' was supplied multiple times.", name.trim_start_matches('@'))));
+            continue;
         }
         slots[target] = index;
+    }
+    if let Some(error) = invalid_name {
+        // An invalid assignment can leave a required declaration unbound.
+        // Report that first without evaluating defaults or running the body.
+        for (slot, decl) in slots.iter().zip(declarations) {
+            if *slot == usize::MAX && let Some(required) = missing(decl) {
+                return Err(required);
+            }
+        }
+        return Err(error);
     }
     Ok(bindings)
 }

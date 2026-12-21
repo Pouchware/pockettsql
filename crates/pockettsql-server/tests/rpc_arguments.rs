@@ -49,11 +49,13 @@ fn invalid_arguments_never_reach_writes() {
             );
         }
         for (names, expected) in [
-            (&["@a", "@b", "@A"][..], 8143),
-            (&["", "@a", "@b"], 8143),
+            (&["@a", "@b", "@A"][..], 8144),
+            (&["", "@a", "@b"], 8144),
             (&["@b", ""], 119),
             (&["", "", ""], 8144),
-            (&["@a", "@b", "@extra"], 8145),
+            (&["@a", "@b", "@extra"], 8144),
+            (&["@a", "@a"], 8178),
+            (&["@a", "@extra"], 8178),
         ] {
             let fast: Vec<_> = names.iter().map(|n| (*n, FastRpcVal::Int(3))).collect();
             let err = s
@@ -75,6 +77,7 @@ fn invalid_arguments_never_reach_writes() {
                         params,
                     })
                     .unwrap_err();
+                let expected = if expected == 8178 && proc_name == "ReceivePair" { 201 } else { expected };
                 assert_eq!(err.number, expected, "{proc_name} {names:?}");
             }
         }

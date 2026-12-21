@@ -5,6 +5,99 @@ use super::*;
 use pockettsql_binder::binder::{BoundOutputInto, InsertFlow};
 use rusqlite::types::Value;
 
+/// One destination statement for both materialized and streaming row sources.
+/// Acquire a custom range lazily so an empty source never touches its counter.
+pub(super) struct RowWriter<'a> {
+    target: &'a BoundOutputInto,
+    statement: rusqlite::Statement<'a>,
+    offset: i64,
+    range: Option<pockettsql_types::IdentityRange>,
+}
+
+impl<'a> RowWriter<'a> {
+    pub(super) fn new(session: &'a Session, target: &'a BoundOutputInto) -> Result<Self, SqlError> {
+        let statement = session
+            .conn
+            .prepare(&target.sql)
+            .map_err(|e| session.map_sqlite_err(e))?;
+        Ok(Self {
+            target,
+            statement,
+            offset: 0,
+            range: None,
+        })
+    }
+    pub(super) fn push(
+        &mut self,
+        session: &Session,
+        row: &[SqlValue],
+        explicit_id: Option<&ColumnCatalogMeta>,
+    ) -> Result<Option<i64>, SqlError> {
+        let target = self.target;
+        if self.offset == 0
+            && let Some((oid, id)) = target.generated_identity.as_deref()
+        {
+            self.range = Some(session.identity_range(*oid, id)?);
+        }
+        if row.len() != target.width {
+            return Err(SqlError::internal("Unexpected OUTPUT row width."));
+        }
+        let mut last = self.range.as_ref().map(|r| r.at(self.offset)).transpose()?;
+        let generated = last.map(SqlValue::BigInt);
+        let values = row
+            .iter()
+            .chain(&target.diagnostics)
+            .chain(&generated)
+            .map(sql_value_to_sqlite_param);
+        if let Some(id) = explicit_id {
+            // The SQLite rowid is unrelated to a custom identity. Read
+            // the converted value, including when the input is textual.
+            let sql = format!("{} RETURNING {}", target.sql, sqlite_ident(&id.name));
+            let mut returning = session
+                .conn
+                .prepare(&sql)
+                .map_err(|e| session.map_sqlite_err(e))?;
+            let mut result = returning
+                .query(rusqlite::params_from_iter(values))
+                .map_err(|e| session.map_sqlite_err(e))?;
+            let returned = result
+                .next()
+                .map_err(|e| session.map_sqlite_err(e))?
+                .ok_or_else(|| SqlError::internal("Bulk identity row missing."))?;
+            let cell = returned.get_ref(0).map_err(|e| session.map_sqlite_err(e))?;
+            last = sqlite_value_to_sql_value(cell, &id.sql_type)?.as_i64()?;
+            if result
+                .next()
+                .map_err(|e| session.map_sqlite_err(e))?
+                .is_some()
+            {
+                return Err(SqlError::internal(
+                    "Unexpected additional bulk identity row.",
+                ));
+            }
+        } else {
+            self.statement
+                .execute(rusqlite::params_from_iter(values))
+                .map_err(|e| session.map_sqlite_err(e))?;
+        }
+
+        let step = if target
+            .insert_flow
+            .as_ref()
+            .is_some_and(|flow| flow.shared_identity)
+        {
+            2
+        } else {
+            1
+        };
+        self.offset = self
+            .offset
+            .checked_add(step)
+            .ok_or_else(|| SqlError::arithmetic_overflow("Row offset exceeds BIGINT."))?;
+        Ok(last)
+    }
+}
+
 impl Session {
     pub(super) fn execute_insert_flow(
         &mut self,
@@ -30,13 +123,15 @@ impl Session {
                 }
             }
             let mut input = self.conn.prepare(&flow.input).map_err(storage)?;
-            if input.column_count() != flow.width || input.parameter_count() > params.len() {
+            if input.column_count() != flow.width.max(1) || input.parameter_count() > params.len() {
                 return Err(SqlError::internal("Inconsistent bound INSERT input."));
             }
             let arguments = &params[..input.parameter_count()];
             let mut rows = input
                 .query(rusqlite::params_from_iter(arguments))
                 .map_err(storage)?;
+            let mut destination = RowWriter::new(self, dest)?;
+            let mut projected = Vec::with_capacity(bound.output_columns.len());
             while let Some(input_row) = rows.next().map_err(storage)? {
                 for i in 0..flow.width {
                     let v = input_row.get_ref(i).map_err(storage)?;
@@ -44,12 +139,20 @@ impl Session {
                         .raw_bind_parameter(params.len() + i + 1, v)
                         .map_err(storage)?;
                 }
+                if let Some(range) = &flow.identity {
+                    // The destination advances this offset only after success.
+                    // A shared counter uses even and odd allocations in turn.
+                    let id = range.at(destination.offset)?;
+                    write
+                        .raw_bind_parameter(params.len() + flow.width + 1, id)
+                        .map_err(storage)?;
+                }
                 let mut result = write.raw_query();
                 let row = result
                     .next()
                     .map_err(storage)?
                     .ok_or_else(|| SqlError::internal("Missing INSERT row."))?;
-                let mut projected = Vec::with_capacity(bound.output_columns.len());
+                projected.clear();
                 for (idx, col) in bound.output_columns.iter().enumerate() {
                     let ty = if col.crypto_meta.is_some() {
                         &SqlType::VarBinary(Some(8000))
@@ -76,7 +179,10 @@ impl Session {
                 let source_id = bound
                     .track_identity
                     .then(|| source_id.unwrap_or_else(|| self.conn.last_insert_rowid()));
-                let dest_id = self.insert_output_rows(dest, &[projected])?;
+                let generated = destination.push(self, &projected, None)?;
+                let dest_id = dest
+                    .generates_identity
+                    .then(|| generated.unwrap_or_else(|| self.conn.last_insert_rowid()));
                 identity = dest_id.or(source_id);
                 count = count
                     .checked_add(1)

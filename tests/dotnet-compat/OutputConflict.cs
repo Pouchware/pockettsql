@@ -11,7 +11,7 @@ public sealed partial class TypedOracleTests
         var cs = ReferenceConnection();
         if (cs == null) return;
         string key = Guid.NewGuid().ToString("N");
-        string a = $"Src{key}", b = $"Dst{key}";
+        string a = $"Src{key}", b = $"Dst{key}", shared = $"Both{key}";
 
         async Task<List<string>> Run(SqlConnection conn)
         {
@@ -46,12 +46,30 @@ public sealed partial class TypedOracleTests
                     await using var r = await query.ExecuteReaderAsync();
                     while (await r.ReadAsync()) events.Add($"{table} {r.GetInt32(0)}/{r.GetInt32(1)}");
                 }
+                // A decreasing counter shared by the source and destination.
+                // Row two fails at its destination, so four allocations survive.
+                await Execute(conn,$"CREATE TABLE dbo.{shared}(id int IDENTITY(50,-3) PRIMARY KEY,k int CONSTRAINT U_S{key} UNIQUE)");
+                await Execute(conn,$"INSERT dbo.{shared} VALUES(12)");
+                await using var failure = new SqlCommand(
+                    $"INSERT dbo.{shared} OUTPUT inserted.k+10 INTO dbo.{shared}(k) VALUES(1),(2),(3)",conn);
+                var sharedError = await Assert.ThrowsAsync<SqlException>(() => failure.ExecuteNonQueryAsync());
+                foreach (SqlError error in sharedError.Errors)
+                    events.Add($"{error.Number}/{error.Class}/{error.State} {error.Message}");
+                await using var success = new SqlCommand(
+                    $"INSERT dbo.{shared} OUTPUT inserted.k+20 INTO dbo.{shared}(k) VALUES(4),(5);" +
+                    $"SELECT CAST(SCOPE_IDENTITY() AS int),CAST(@@IDENTITY AS int); SELECT id,k FROM dbo.{shared} ORDER BY id DESC",conn);
+                await using var values = await success.ExecuteReaderAsync();
+                do
+                {
+                    events.Add("result");
+                    while (await values.ReadAsync()) events.Add($"{values.GetInt32(0)}/{values.GetInt32(1)}");
+                } while (await values.NextResultAsync());
                 return events;
             }
             finally
             {
                 await Execute(conn,"IF @@TRANCOUNT > 0 ROLLBACK");
-                await Execute(conn,$"DROP TABLE IF EXISTS dbo.{b}; DROP TABLE dbo.{a}");
+                await Execute(conn,$"DROP TABLE IF EXISTS dbo.{shared}; DROP TABLE IF EXISTS dbo.{b}; DROP TABLE dbo.{a}");
             }
         }
 

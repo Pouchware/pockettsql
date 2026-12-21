@@ -111,6 +111,13 @@ pub fn scenarios() -> Vec<Scenario> {
             ]],
         },
         Scenario {
+            name: "err_parity_named_output_shared_counter",
+            setup: "CREATE TABLE SameDest(id INT IDENTITY(10,2) PRIMARY KEY, k INT);",
+            query: "INSERT SameDest OUTPUT inserted.k+100 INTO SameDest(k) VALUES(1),(2);
+                SELECT id,k FROM SameDest ORDER BY id; SELECT CAST(SCOPE_IDENTITY() AS INT),CAST(@@IDENTITY AS INT);",
+            expected_rows: vec![vec!["10","1"],vec!["12","101"],vec!["14","2"],vec!["16","102"],vec!["16","16"]],
+        },
+        Scenario {
             name: "err_parity_named_output_scalar_snapshot",
             setup: "CREATE TABLE ScalarSrc(k INT); CREATE TABLE ScalarDest(k INT); INSERT ScalarSrc VALUES(9);",
             query: "INSERT ScalarSrc OUTPUT inserted.k INTO ScalarDest VALUES((SELECT COUNT(*) FROM ScalarSrc)),((SELECT COUNT(*) FROM ScalarSrc));

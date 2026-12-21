@@ -311,23 +311,41 @@ impl Instance {
     }
 
     pub fn checkpoint_all_dbs(&self) -> usize {
+        self.checkpoint_report().0
+    }
+
+    /// Shutdown is best effort. A busy reader leaves a recoverable WAL on
+    /// disk and must not be reported as a successful truncation.
+    pub fn checkpoint_report(&self) -> (usize, Vec<SqlError>) {
         if !matches!(self.mode, StorageMode::Directory(_)) {
-            return 0;
+            return (0, Vec::new());
         }
         self.write_coordinator.shutdown_all();
-        let Ok(dbs) = self.list_databases() else {
-            return 0;
+        let dbs = match self.list_databases() {
+            Ok(dbs) => dbs,
+            Err(e) => return (0, vec![e]),
         };
-        let mut count = 0usize;
+        let mut count = 0;
+        let mut failures = Vec::new();
         for (_, name, _, _) in dbs {
             let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(name.clone(), "sa")));
-            if let Ok(conn) = self.open_raw_db(&name, rt)
-                && conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").is_ok()
-            {
-                count += 1;
+            let result = self.pin_database(&name).and_then(|_pin| {
+                let _guard = self.catalog_lock.lock();
+                let conn = self.open_raw_db(&name, rt)?;
+                let busy = conn.busy_timeout(Duration::ZERO)
+                    .and_then(|()| conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get::<_, i64>(0)))
+                    .map_err(|e| SqlError::internal(format!("Checkpoint failed for '{name}': {e}")))?;
+                if busy != 0 {
+                    return Err(SqlError::internal(format!("Checkpoint busy for '{name}', WAL retained")));
+                }
+                Ok(())
+            });
+            match result {
+                Ok(()) => count += 1,
+                Err(e) => failures.push(e),
             }
         }
-        count
+        (count, failures)
     }
 
     /// Epoch-gated non-blocking `PASSIVE` WAL checkpoint for Directory databases whose write epoch
@@ -351,9 +369,6 @@ impl Instance {
         if dirty.is_empty() {
             return 0;
         }
-        let StorageMode::Directory(dir) = &self.mode else {
-            return 0;
-        };
         // Skip this tick if a DDL / TDE / backup-restore operation holds `catalog_lock`
         // so background PASSIVE checkpoints never race with `PRAGMA journal_mode = DELETE`.
         let Some(_cat_guard) = self.catalog_lock.try_lock() else {
@@ -361,11 +376,10 @@ impl Instance {
         };
         let mut count = 0usize;
         for (name, epoch) in dirty {
-            let path = dir.join(format!("{}.db", name.to_ascii_lowercase()));
-            if !path.exists() || crate::aes_vfs::is_registered_encrypted_path(&path) {
+            let Some(path) = self.parallel_read_db_path(&name) else {
                 continue;
-            }
-            if let Ok(conn) = Connection::open(&path)
+            };
+            if let Ok(conn) = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
                 && conn.execute_batch("PRAGMA busy_timeout = 0;").is_ok()
                 && let Ok((busy, log_frames, checkpointed)) = conn.query_row(
                     "PRAGMA wal_checkpoint(PASSIVE);",

@@ -1329,3 +1329,12 @@ apply and term changes, atomic multi-database installation, ensuring durable
 apply before acknowledgement, compaction at a consistent committed cut,
 and propagating persistent store failures. Manifest validation alone cannot
 prevent partial installation if a later database fails integrity checks.
+
+### Checkpoint identity and shutdown
+
+Passive checkpoint resolves persistent storage keys and never creates missing
+files. Shutdown reads SQLite's busy result without waiting on active readers,
+retains the WAL on contention and reports incomplete checkpoints to the server.
+The local lifetime test covers renamed storage and a pinned reader followed by
+a successful retry. Separate shard checkpoints and abrupt-process restart
+under outstanding readers still need dedicated verification.

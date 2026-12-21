@@ -94,3 +94,31 @@ fn catalog_keys_do_not_alias_files_or_filegroups() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn checkpoint_tracks_physical_identity_and_busy_readers() {
+    let dir = std::env::temp_dir().join(format!("pql-checkpoint-{}", std::process::id()));
+    let inst = Instance::open_dir(&dir).unwrap();
+    let engine = Engine::new(inst.clone());
+    create(&engine, "Original", 1);
+    inst.rename_database("Original", "New.Name").unwrap();
+    let mut epochs = std::collections::HashMap::new();
+    inst.bump_db_write_epoch("New.Name");
+    inst.passive_checkpoint_dirty_dbs(&mut epochs);
+    assert!(epochs.contains_key("new.name"));
+    assert!(!epochs.contains_key("original"));
+
+    let path = inst.parallel_read_db_path("New.Name").unwrap();
+    let reader = rusqlite::Connection::open(&path).unwrap();
+    reader.execute_batch("BEGIN; SELECT count(*) FROM sqlite_master").unwrap();
+    let writer = rusqlite::Connection::open(path).unwrap();
+    writer.execute_batch("CREATE TABLE checkpoint_probe(i INTEGER)").unwrap();
+    let busy = inst.checkpoint_all_dbs();
+    reader.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(inst.checkpoint_all_dbs(), busy + 1);
+    drop(writer);
+    drop(reader);
+    drop(engine);
+    drop(inst);
+    fs::remove_dir_all(dir).unwrap();
+}

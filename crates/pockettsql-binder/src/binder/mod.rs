@@ -210,6 +210,27 @@ impl Relation {
 pub struct ProjectionSemantics {
     pub raw_json: bool,
     pub collation: Option<&'static str>,
+    pub explicit_collation: bool,
+}
+
+impl ProjectionSemantics {
+    /// A literal has no preferred collation. An explicit COLLATE outranks
+    /// a column reference until a new relation exposes it as a column.
+    pub(crate) fn combine(self, other: Self) -> Result<Self, SqlError> {
+        let collation = match (self.collation, other.collation) {
+            (Some(a), Some(b)) if a != b => match (self.explicit_collation, other.explicit_collation) {
+                (true, false) => Some(a),
+                (false, true) => Some(b),
+                _ => return Err(crate::expr::collation_conflict(a, b)),
+            },
+            (a, b) => a.or(b),
+        };
+        Ok(Self {
+            raw_json: self.raw_json && other.raw_json,
+            collation,
+            explicit_collation: self.explicit_collation || other.explicit_collation,
+        })
+    }
 }
 
 type RelationSemantics = HashMap<String, HashMap<String, ProjectionSemantics>>;
@@ -275,7 +296,7 @@ impl<'a> BindContext<'a> {
 
     fn record_projection(&mut self, qual: &str, names: &[String], values: &[ProjectionSemantics]) {
         let columns = names.iter().zip(values).filter(|(name, _)| !name.is_empty())
-            .map(|(name, value)| (name.to_ascii_lowercase(), *value)).collect();
+            .map(|(name, value)| (name.to_ascii_lowercase(), ProjectionSemantics { explicit_collation: false, ..*value })).collect();
         self.relation_semantics.insert(qual.to_ascii_lowercase(), columns);
     }
 
@@ -299,7 +320,7 @@ impl<'a> BindContext<'a> {
             let collation = if column.sql_type.is_string() {
                 pockettsql_types::canonical_collation_name(column.collation_name.as_deref().unwrap_or("DATABASE_DEFAULT"))
             } else { None };
-            return ProjectionSemantics { raw_json: false, collation };
+            return ProjectionSemantics { raw_json: false, collation, explicit_collation: false };
         }
         self.outer_semantics.iter().rev().find_map(lookup).unwrap_or_default()
     }

@@ -305,3 +305,31 @@ fn projected_collations_survive_renaming_and_membership() {
         .unwrap();
     assert_eq!(rows(&mut s, "SELECT id FROM Words"), vec![vec![I(2)]]);
 }
+
+#[test]
+fn set_keys_use_the_stronger_collation_on_either_side() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch(
+        "CREATE TABLE Words(tr NVARCHAR(8) COLLATE Turkish_CI_AS);
+         INSERT Words VALUES (N'ı')",
+    )
+    .unwrap();
+    for (a, b, same) in [
+        ("SELECT N'I' AS k", "SELECT tr FROM Words", true),
+        ("SELECT N'i' AS k", "SELECT tr FROM Words", false),
+        ("SELECT N'I' COLLATE Latin1_General_BIN2 AS k", "SELECT tr FROM Words", false),
+    ] {
+        for (left, right) in [(a, b), (b, a)] {
+            for (op, expected) in [
+                ("UNION", if same { 1 } else { 2 }),
+                ("INTERSECT", usize::from(same)),
+                ("EXCEPT", usize::from(!same)),
+                ("UNION ALL", 2),
+            ] {
+                let sql = format!("{left} {op} {right}");
+                assert_eq!(rows(&mut s, &sql).len(), expected, "{sql}");
+            }
+        }
+    }
+}

@@ -865,17 +865,16 @@ pub(crate) fn projected_collation(expr: &Expr, ctx: &BindContext<'_>) -> Option<
 pub(super) fn membership_collation(
     expr: &Expr, sub: &crate::binder::BoundQuery, ctx: &BindContext<'_>,
 ) -> Result<Option<String>, SqlError> {
-    let outer = projected_collation(expr, ctx);
-    let inner = sub.projection_semantics.first().and_then(|s| s.collation);
-    if let (Some(a), Some(b)) = (outer, inner)
-        && a != b && !matches!(expr, Expr::Collate { .. })
-    {
-        return Err(collation_conflict(a, b));
-    }
-    Ok(outer.or(inner).map(str::to_owned))
+    let outer = crate::binder::ProjectionSemantics {
+        collation: projected_collation(expr, ctx),
+        explicit_collation: matches!(expr, Expr::Collate { .. }),
+        raw_json: false,
+    };
+    let inner = sub.projection_semantics.first().copied().unwrap_or_default();
+    Ok(outer.combine(inner)?.collation.map(str::to_owned))
 }
 
-fn collation_conflict(a: &str, b: &str) -> SqlError {
+pub(crate) fn collation_conflict(a: &str, b: &str) -> SqlError {
     SqlError::new(468, 16, 1, format!(
         "Cannot resolve the collation conflict between '{a}' and '{b}' in the comparison operation."
     ))

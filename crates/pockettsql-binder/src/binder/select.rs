@@ -496,7 +496,10 @@ fn lower_set_operand(expr: &SetExpr, ctx: &mut BindContext<'_>) -> Result<LowerS
 
 // A positional CTE avoids relying on unique or even named input expressions.
 // The outer projection restores the first operand's public column names.
-fn normalize_set_operand(sql: String, source: &[ColumnMeta], output: &[ColumnMeta]) -> String {
+fn normalize_set_operand(
+    sql: String, source: &[ColumnMeta], output: &[ColumnMeta],
+    input_info: &[ProjectionSemantics], output_info: &[ProjectionSemantics],
+) -> String {
     let needs_conversion = source.iter().zip(output).any(|(src, dst)| {
         src.sql_type != dst.sql_type && (
             dst.sql_type.common_temporal(&src.sql_type).is_some()
@@ -505,17 +508,23 @@ fn normalize_set_operand(sql: String, source: &[ColumnMeta], output: &[ColumnMet
                 && !(src.sql_type.is_integer() && dst.sql_type.is_integer()))
         )
     });
-    if !needs_conversion {
+    let needs_collation = input_info.iter().zip(output_info)
+        .any(|(src, dst)| dst.collation.is_some() && src.collation != dst.collation);
+    if !needs_conversion && !needs_collation {
         return sql;
     }
     let aliases = (0..source.len()).map(|i| format!("__c{i}")).collect::<Vec<_>>();
-    let projection = source.iter().zip(output).zip(&aliases).map(|((src, dst), alias)| {
+    let projection = source.iter().zip(output).zip(&aliases).zip(output_info).map(|(((src, dst), alias), info)| {
         let value = crate::expr::BoundExpr {
             sql: crate::expr::branch_sql(alias.clone(), &src.sql_type, &dst.sql_type),
             sql_type: dst.sql_type.clone(),
             nullable: src.nullable,
         }.with_key_collation();
-        format!("{} AS {}", value.sql, sqlite_ident(&dst.name))
+        if dst.sql_type.is_string() && let Some(name) = info.collation {
+            format!("{} COLLATE {} AS {}", value.sql, name, sqlite_ident(&dst.name))
+        } else {
+            format!("{} AS {}", value.sql, sqlite_ident(&dst.name))
+        }
     }).collect::<Vec<_>>();
     let name = private_cte_name("__pql_operand", &sql);
     format!("SELECT {} FROM (WITH {name}({}) AS ({sql}) SELECT * FROM {name})",
@@ -575,14 +584,6 @@ pub(super) fn lower_set_expr(
                 return Err(SqlError::new(205, 16, 1, "All queries combined using a UNION, INTERSECT or EXCEPT operator must have an equal number of expressions in their target lists."));
             }
             let mut lcols = left_cols.clone();
-            let output_info: Vec<ProjectionSemantics> = left_info
-                .into_iter()
-                .zip(right_info)
-                .map(|(l, r)| ProjectionSemantics {
-                    raw_json: l.raw_json && r.raw_json,
-                    collation: l.collation.or(r.collation),
-                })
-                .collect();
             for (lc, rc) in lcols.iter_mut().zip(rcols.iter()) {
                 lc.sql_type = crate::expr::widen_branch_type(lc.sql_type.clone(), &rc.sql_type);
                 if *op == SetOp::Union {
@@ -590,8 +591,16 @@ pub(super) fn lower_set_expr(
                     lc.nullable |= rc.nullable;
                 }
             }
-            let lsql = normalize_set_operand(lsql, &left_cols, &lcols);
-            let rsql = normalize_set_operand(rsql, &rcols, &lcols);
+            let output_info = left_info.iter().zip(&right_info).zip(&lcols)
+                .map(|((&l, &r), col)| {
+                    if col.sql_type.is_string() {
+                        l.combine(r)
+                    } else {
+                        Ok(ProjectionSemantics::default())
+                    }
+                }).collect::<Result<Vec<_>, SqlError>>()?;
+            let lsql = normalize_set_operand(lsql, &left_cols, &lcols, &left_info, &output_info);
+            let rsql = normalize_set_operand(rsql, &rcols, &lcols, &right_info, &output_info);
             // SQLite evaluates compound operators left-to-right. Keep
             // right-hand compound expressions intact through translation.
             let rsql = if matches!(right.as_ref(), SetExpr::SetOp { .. }) {
@@ -1269,6 +1278,7 @@ fn lower_group_branch(
                 let is_raw = expr_is_raw_json_in_ctx(expr, ctx);
                 projected.push(ProjectionSemantics {
                     raw_json: is_raw,
+                    explicit_collation: matches!(expr, Expr::Collate { .. }),
                     collation: if be.sql_type.is_string() {
                         crate::expr::projected_collation(expr, ctx)
                     } else { None },

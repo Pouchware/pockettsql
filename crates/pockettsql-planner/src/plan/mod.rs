@@ -1,3 +1,4 @@
+use pockettsql_types::Collation;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
@@ -11,12 +12,12 @@ use pockettsql_types::{ColumnMeta, SqlError, SqlType, SqlValue};
 use rusqlite::Connection;
 
 use crate::equiv::{EquivMember, EquivalenceSet};
-use crate::executor::execute_plan;
+use crate::executor::{RowSchema, execute_plan};
 use crate::rewrite::{
     combine_conjuncts, rewrite_select, simplify_expr_with_nullability, split_conjuncts,
 };
 use crate::stats::{
-    TableStats, col_is_ci_as, estimate_join_selectivity, estimate_predicate_selectivity,
+    TableStats, column_collation, estimate_join_selectivity, estimate_predicate_selectivity,
     extract_col_ref, load_or_estimate_table_stats,
 };
 
@@ -132,7 +133,7 @@ pub struct RowColMeta {
     pub col_lower: String,
     pub sql_type: SqlType,
     pub nullable: bool,
-    pub ci_as: bool,
+    pub collation: Collation,
 }
 
 #[derive(Debug, Clone)]
@@ -154,8 +155,8 @@ pub struct RelScanSpec {
     pub display_name: String,
     pub stats: TableStats,
     pub indexes: Vec<IndexMeta>,
-    /// Columns materialized from SQLite for this relation (`col_name`, `sql_type`, `nullable`, `ci_as`).
-    pub needed_cols: Vec<(String, SqlType, bool, bool)>,
+    /// Columns materialized from SQLite for this relation (`col_name`, `sql_type`, `nullable`, `collation`).
+    pub needed_cols: Vec<(String, SqlType, bool, Collation)>,
     /// Derived-table column rename mapping if flattened from `TableFactor::Derived`
     /// (`outer_col_lower -> inner_table_col_name`).
     pub col_alias_map: HashMap<String, String>,
@@ -176,14 +177,14 @@ impl RelScanSpec {
     pub fn row_schema(&self) -> Vec<RowColMeta> {
         self.needed_cols
             .iter()
-            .map(|(name, ty, nullable, ci_as)| RowColMeta {
+            .map(|(name, ty, nullable, collation)| RowColMeta {
                 rel_idx: self.rel_idx,
                 alias_lower: self.alias_lower.clone(),
                 col_name: name.clone(),
                 col_lower: name.to_ascii_lowercase(),
                 sql_type: ty.clone(),
                 nullable: *nullable,
-                ci_as: *ci_as,
+                collation: *collation,
             })
             .collect()
     }
@@ -428,7 +429,7 @@ impl PhysicalPlan {
                     col_lower: t.agg_key.to_ascii_lowercase(),
                     sql_type: t.sql_type.clone(),
                     nullable: true,
-                    ci_as: true,
+                    collation: Collation::default(),
                 })
                 .collect(),
             PhysicalPlan::Filter { child, .. }
@@ -463,8 +464,9 @@ impl PhysicalPlan {
                 s
             }
             PhysicalPlan::ParallelHashAggregate {
-                group_by, aggs, ..
+                child, group_by, aggs, ..
             } => {
+                let input = RowSchema::from_vec(child.output_schema());
                 let mut s: Vec<RowColMeta> = group_by.iter().map(|(_, m)| m.clone()).collect();
                 for agg in aggs {
                     s.push(RowColMeta {
@@ -474,23 +476,23 @@ impl PhysicalPlan {
                         col_lower: agg.key.to_ascii_lowercase(),
                         sql_type: agg.sql_type.clone(),
                         nullable: agg.nullable,
-                        ci_as: true,
+                        collation: input.aggregate_collation(&agg.kind),
                     });
                 }
                 s
             }
-            PhysicalPlan::Project { items, .. } => items
-                .iter()
-                .map(|(_, cm)| RowColMeta {
+            PhysicalPlan::Project { items, child, .. } => {
+                let input = RowSchema::from_vec(child.output_schema());
+                items.iter().map(|(expr, cm)| RowColMeta {
                     rel_idx: usize::MAX,
                     alias_lower: String::new(),
                     col_name: cm.name.clone(),
                     col_lower: cm.name.to_ascii_lowercase(),
                     sql_type: cm.sql_type.clone(),
                     nullable: cm.nullable,
-                    ci_as: true,
-                })
-                .collect(),
+                    collation: input.col_collation(expr),
+                }).collect()
+            }
         }
     }
 }

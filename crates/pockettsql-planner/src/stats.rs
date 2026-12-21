@@ -1,3 +1,4 @@
+use pockettsql_types::Collation;
 use std::collections::{HashMap, HashSet};
 
 use chrono::Utc;
@@ -35,7 +36,7 @@ pub struct ColumnStats {
     pub max_val: Option<SqlKey>,
     pub mcv: Vec<McvEntry>,
     pub histogram: Vec<SqlKey>,
-    pub ci_as: bool,
+    pub collation: Collation,
 }
 
 #[derive(Debug, Clone)]
@@ -54,14 +55,8 @@ impl TableStats {
     }
 }
 
-pub fn col_is_ci_as(col: &ColumnCatalogMeta) -> bool {
-    col.collation_name
-        .as_deref()
-        .map(|c| {
-            let up = c.to_ascii_uppercase();
-            !up.contains("_CS_") && !up.contains("_BIN")
-        })
-        .unwrap_or(true)
+pub fn column_collation(col: &ColumnCatalogMeta) -> Collation {
+    col.collation_name.as_deref().and_then(Collation::from_name).unwrap_or_default()
 }
 
 fn next_xorshift64(state: &mut u64) -> u64 {
@@ -152,7 +147,7 @@ pub fn update_table_statistics(conn: &Connection, meta: &TableMeta) -> Result<Ta
             .query([])
             .map_err(|e| SqlError::internal(format!("UPDATE STATISTICS query failed: {e}")))?;
 
-        let ci_flags: Vec<bool> = sample_cols.iter().map(|c| col_is_ci_as(c)).collect();
+        let collations: Vec<Collation> = sample_cols.iter().map(|c| column_collation(c)).collect();
         let mut rng_state = (meta.object_id as u64) ^ 0x9e37_79b9_7f4a_7c15;
         if rng_state == 0 {
             rng_state = 0xdead_beef_cafe_babe;
@@ -179,7 +174,7 @@ pub fn update_table_statistics(conn: &Connection, meta: &TableMeta) -> Result<Ta
                         SqlError::internal(format!("UPDATE STATISTICS cell read failed: {e}"))
                     })?;
                     let sql_val = sqlite_value_to_sql_value(val_ref, &col.sql_type)?;
-                    keys.push(SqlKey::from_sql_value(&sql_val, ci_flags[idx]));
+                    keys.push(SqlKey::from_sql_value(&sql_val, collations[idx]));
                 }
                 if slot < reservoir.len() {
                     reservoir[slot] = (seq_num, keys);
@@ -197,7 +192,7 @@ pub fn update_table_statistics(conn: &Connection, meta: &TableMeta) -> Result<Ta
     let mut computed_cols = Vec::with_capacity(sample_cols.len());
 
     for (idx, col) in sample_cols.iter().enumerate() {
-        let ci_as = col_is_ci_as(col);
+        let collation = column_collation(col);
         if sample_n == 0 {
             let cs = ColumnStats {
                 column_name: col.name.clone(),
@@ -208,7 +203,7 @@ pub fn update_table_statistics(conn: &Connection, meta: &TableMeta) -> Result<Ta
                 max_val: None,
                 mcv: Vec::new(),
                 histogram: Vec::new(),
-                ci_as,
+                collation,
             };
             col_stats_map.insert(col.name.to_ascii_lowercase(), cs.clone());
             computed_cols.push(cs);
@@ -371,7 +366,7 @@ pub fn update_table_statistics(conn: &Connection, meta: &TableMeta) -> Result<Ta
             max_val,
             mcv,
             histogram,
-            ci_as,
+            collation,
         };
         col_stats_map.insert(col.name.to_ascii_lowercase(), cs.clone());
         computed_cols.push(cs);
@@ -475,16 +470,16 @@ pub fn load_or_estimate_table_stats(
                 r.get::<_, Option<String>>(7)?,
             ))
         }) {
-            let meta_cols: HashMap<String, bool> = meta
+            let meta_cols: HashMap<String, Collation> = meta
                 .columns
                 .iter()
-                .map(|c| (c.name.to_ascii_lowercase(), col_is_ci_as(c)))
+                .map(|c| (c.name.to_ascii_lowercase(), column_collation(c)))
                 .collect();
 
             for item in rows.flatten() {
                 let (col_name, null_frac, ndv, correlation, min_s, max_s, mcv_s, hist_s) = item;
                 let key_name = col_name.to_ascii_lowercase();
-                let ci_as = meta_cols.get(&key_name).copied().unwrap_or(true);
+                let collation = meta_cols.get(&key_name).copied().unwrap_or_default();
                 let min_val = min_s.and_then(|s| serde_json::from_str::<SqlKey>(&s).ok());
                 let max_val = max_s.and_then(|s| serde_json::from_str::<SqlKey>(&s).ok());
                 let mcv = mcv_s
@@ -505,7 +500,7 @@ pub fn load_or_estimate_table_stats(
                         max_val,
                         mcv,
                         histogram,
-                        ci_as,
+                        collation,
                     },
                 );
             }
@@ -577,7 +572,7 @@ pub fn load_or_estimate_table_stats(
                 max_val: None,
                 mcv: Vec::new(),
                 histogram: Vec::new(),
-                ci_as: col_is_ci_as(c),
+                collation: column_collation(c),
             },
         );
     }
@@ -602,37 +597,37 @@ pub enum IneqOp {
 
 /// Evaluates a simple constant expression (`Int`, `Float`, `String`, `Bool`, `Null`, unary `-`,
 /// `@var`, `CAST(lit AS ...)`) into a `SqlKey` for selectivity estimation.
-pub fn eval_const_to_key(expr: &Expr, vars: &dyn SessionVarsView, ci_as: bool) -> Option<SqlKey> {
+pub fn eval_const_to_key(expr: &Expr, vars: &dyn SessionVarsView, collation: Collation) -> Option<SqlKey> {
     match expr {
         Expr::Null => Some(SqlKey::Null),
-        Expr::Bool(b) => Some(SqlKey::from_sql_value(&SqlValue::Bit(*b), ci_as)),
+        Expr::Bool(b) => Some(SqlKey::from_sql_value(&SqlValue::Bit(*b), collation)),
         Expr::Int(s) => {
             if let Ok(i) = s.parse::<i64>() {
                 Some(SqlKey::Int(i as i128))
             } else if let Ok(f) = s.parse::<f64>() {
-                Some(SqlKey::from_sql_value(&SqlValue::Float(f), ci_as))
+                Some(SqlKey::from_sql_value(&SqlValue::Float(f), collation))
             } else {
                 None
             }
         }
         Expr::Float(s) => {
             if let Ok(f) = s.parse::<f64>() {
-                Some(SqlKey::from_sql_value(&SqlValue::Float(f), ci_as))
+                Some(SqlKey::from_sql_value(&SqlValue::Float(f), collation))
             } else {
                 None
             }
         }
         Expr::String { value, .. } => {
-            Some(SqlKey::from_sql_value(&SqlValue::String(value.clone()), ci_as))
+            Some(SqlKey::from_sql_value(&SqlValue::String(value.clone()), collation))
         }
         Expr::Unary {
             op: UnaryOp::Minus,
             expr,
-        } => match eval_const_to_key(expr, vars, ci_as)? {
+        } => match eval_const_to_key(expr, vars, collation)? {
             SqlKey::Int(i) => Some(SqlKey::Int(-i)),
             SqlKey::Float(b) => Some(SqlKey::from_sql_value(
                 &SqlValue::Float(-f64::from_bits(b)),
-                ci_as,
+                collation,
             )),
             SqlKey::Decimal { unscaled, scale } => Some(SqlKey::Decimal {
                 unscaled: -unscaled,
@@ -643,12 +638,12 @@ pub fn eval_const_to_key(expr: &Expr, vars: &dyn SessionVarsView, ci_as: bool) -
         Expr::Unary {
             op: UnaryOp::Plus,
             expr,
-        } => eval_const_to_key(expr, vars, ci_as),
+        } => eval_const_to_key(expr, vars, collation),
         Expr::Var(name) => vars
             .get_var(name)
-            .map(|(_, v)| SqlKey::from_sql_value(&v, ci_as)),
-        Expr::Cast { expr, .. } => eval_const_to_key(expr, vars, ci_as),
-        Expr::Convert { expr, .. } => eval_const_to_key(expr, vars, ci_as),
+            .map(|(_, v)| SqlKey::from_sql_value(&v, collation)),
+        Expr::Cast { expr, .. } => eval_const_to_key(expr, vars, collation),
+        Expr::Convert { expr, .. } => eval_const_to_key(expr, vars, collation),
         _ => None,
     }
 }
@@ -820,13 +815,13 @@ pub fn estimate_predicate_selectivity(
             let pair = if let Some((q, c)) = extract_col_ref(left)
                 && col_matches_table(q.as_deref(), &c, table_aliases, stats)
                 && let Some(cs) = stats.column(&c)
-                && let Some(k) = eval_const_to_key(right, vars, cs.ci_as)
+                && let Some(k) = eval_const_to_key(right, vars, cs.collation)
             {
                 Some((cs, k, *op))
             } else if let Some((q, c)) = extract_col_ref(right)
                 && col_matches_table(q.as_deref(), &c, table_aliases, stats)
                 && let Some(cs) = stats.column(&c)
-                && let Some(k) = eval_const_to_key(left, vars, cs.ci_as)
+                && let Some(k) = eval_const_to_key(left, vars, cs.collation)
             {
                 let flipped = match op {
                     BinaryOp::Lt => BinaryOp::Gt,
@@ -863,8 +858,8 @@ pub fn estimate_predicate_selectivity(
                 && col_matches_table(q.as_deref(), &c, table_aliases, stats)
                 && let Some(cs) = stats.column(&c)
                 && let (Some(k_lo), Some(k_hi)) = (
-                    eval_const_to_key(low, vars, cs.ci_as),
-                    eval_const_to_key(high, vars, cs.ci_as),
+                    eval_const_to_key(low, vars, cs.collation),
+                    eval_const_to_key(high, vars, cs.collation),
                 )
             {
                 let le_hi = scalarineqsel(cs, &k_hi, IneqOp::LtEq);
@@ -892,7 +887,7 @@ pub fn estimate_predicate_selectivity(
             {
                 let mut miss_prob = 1.0;
                 for item in list {
-                    let sel = if let Some(k) = eval_const_to_key(item, vars, cs.ci_as) {
+                    let sel = if let Some(k) = eval_const_to_key(item, vars, cs.collation) {
                         eqsel(cs, &k)
                     } else {
                         (1.0 / (cs.ndv.max(1) as f64)).min(0.1)

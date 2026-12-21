@@ -13,6 +13,37 @@ pub enum Collation {
 }
 
 impl Collation {
+    pub fn from_name(raw: &str) -> Option<Self> {
+        Some(match canonical_collation_name(raw)? {
+            "SQL_Latin1_General_CP1_CI_AS" => Self::SqlLatin1GeneralCp1CiAs,
+            "SQL_Latin1_General_CP1_CI_AI" => Self::SqlLatin1GeneralCp1CiAi,
+            "SQL_Latin1_General_CP1_CS_AS" | "Latin1_General_CS_AS" => Self::SqlLatin1GeneralCp1CsAs,
+            "Latin1_General_100_CI_AS_UTF8" => Self::Latin1General100CiAsUtf8,
+            "Latin1_General_BIN2" | "Latin1_General_100_BIN2" => Self::Latin1GeneralBin2,
+            "Turkish_CI_AS" => Self::TurkishCiAs,
+            "Turkish_CS_AS" => Self::TurkishCsAs,
+            _ => return None,
+        })
+    }
+
+    /// Fold text without trimming. Pattern matching retains literal spaces.
+    pub fn fold(self, s: &str) -> String {
+        match self {
+            Self::SqlLatin1GeneralCp1CiAs | Self::Latin1General100CiAsUtf8 if s.is_ascii() =>
+                s.to_ascii_lowercase(),
+            Self::SqlLatin1GeneralCp1CiAs | Self::Latin1General100CiAsUtf8 =>
+                s.chars().flat_map(char::to_lowercase).collect(),
+            Self::SqlLatin1GeneralCp1CiAi => accent_insensitive_chars(s).collect(),
+            Self::TurkishCiAs => s.chars().map(turkish_lower).collect(),
+            _ => s.to_owned(),
+        }
+    }
+
+    pub fn key(self, s: &str) -> String {
+        self.fold(trim_trailing_spaces(s))
+    }
+
+
     pub fn name(&self) -> &'static str {
         match self {
             Collation::SqlLatin1GeneralCp1CiAs => "SQL_Latin1_General_CP1_CI_AS",
@@ -192,29 +223,16 @@ fn fold_ci_ai_char(c: char) -> char {
 pub fn compare_ci_ai(a: &str, b: &str) -> Ordering {
     let ta = trim_trailing_spaces(a);
     let tb = trim_trailing_spaces(b);
-    let mut ia = ta
-        .chars()
-        .filter(|c| !('\u{0300}'..='\u{036F}').contains(c))
-        .map(fold_ci_ai_char);
-    let mut ib = tb
-        .chars()
-        .filter(|c| !('\u{0300}'..='\u{036F}').contains(c))
-        .map(fold_ci_ai_char);
-    loop {
-        match (ia.next(), ib.next()) {
-            (Some(ca), Some(cb)) => {
-                if ca != cb {
-                    return ca.cmp(&cb);
-                }
-            }
-            (Some(_), None) => return Ordering::Greater,
-            (None, Some(_)) => return Ordering::Less,
-            (None, None) => return Ordering::Equal,
-        }
-    }
+    accent_insensitive_chars(ta).cmp(accent_insensitive_chars(tb))
 }
 
-/// Codepoint binary comparison (`*_BIN2`) — preserves trailing spaces and exact case.
+fn accent_insensitive_chars(s: &str) -> impl Iterator<Item = char> + '_ {
+    s.chars()
+        .filter(|c| !('\u{0300}'..='\u{036F}').contains(c))
+        .map(fold_ci_ai_char)
+}
+
+/// Codepoint binary comparison (`*_BIN2`) — ignores trailing ASCII spaces and preserves case.
 pub fn compare_bin2(a: &str, b: &str) -> Ordering {
     trim_trailing_spaces(a)
         .as_bytes()

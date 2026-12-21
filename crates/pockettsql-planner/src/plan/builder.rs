@@ -573,7 +573,7 @@ pub(super) fn build_plan_internal(
                 col_lower: parts[1].clone(),
                 sql_type: ty,
                 nullable,
-                ci_as: true,
+                collation: projection_origin(&can, &rels).map(|(_, c)| column_collation(c)).unwrap_or_default(),
             },
             _ => RowColMeta {
                 rel_idx: usize::MAX,
@@ -582,7 +582,7 @@ pub(super) fn build_plan_internal(
                 col_lower: format!("__gb_{gi}"),
                 sql_type: ty,
                 nullable,
-                ci_as: true,
+                collation: Collation::default(),
             },
         };
         group_by_can.push(can);
@@ -1251,7 +1251,7 @@ pub(super) fn build_plan_internal(
         let mut needed = Vec::new();
         for c in &r.table_meta.columns {
             if referenced_cols[i].contains(&c.name.to_ascii_lowercase()) {
-                needed.push((c.name.clone(), c.sql_type.clone(), c.nullable, col_is_ci_as(c)));
+                needed.push((c.name.clone(), c.sql_type.clone(), c.nullable, column_collation(c)));
             }
         }
         r.needed_cols = needed;

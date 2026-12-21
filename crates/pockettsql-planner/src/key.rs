@@ -1,3 +1,4 @@
+use pockettsql_types::Collation;
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 
@@ -14,8 +15,7 @@ use serde::{Deserialize, Serialize};
 ///    hash and compare identically.
 /// 2. Fractional `Decimal` strips trailing decimal zeros (`1.50` == `1.5`).
 /// 3. `Float` canonicalizes `-0.0` to `+0.0` and NaN to a single bit pattern.
-/// 4. Under `CI_AS` collations, strings trim trailing ASCII spaces (SQL Server ANSI comparison)
-///    and lowercase; under `CS`/`BIN2`, case and trailing whitespace are preserved.
+/// 4. Text keys use the column collation and ignore trailing ASCII spaces.
 /// 5. `Date`, `DateTime2`, and UTC `DateTimeOffset` normalize into `TimestampTicks(i128)` so
 ///    date/datetime joins and comparisons agree.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -65,7 +65,7 @@ fn timestamp_ticks(dt: NaiveDateTime) -> i128 {
 }
 
 impl SqlKey {
-    pub fn from_sql_value(val: &SqlValue, ci_as: bool) -> Self {
+    pub fn from_sql_value(val: &SqlValue, collation: Collation) -> Self {
         match val {
             SqlValue::Null => SqlKey::Null,
             SqlValue::Bit(b) => SqlKey::Int(if *b { 1 } else { 0 }),
@@ -76,13 +76,7 @@ impl SqlKey {
             SqlValue::Real(v) => normalize_float(*v as f64),
             SqlValue::Float(v) => normalize_float(*v),
             SqlValue::Decimal(d) => normalize_decimal(d.unscaled, d.scale),
-            SqlValue::String(s) => {
-                if ci_as {
-                    SqlKey::Text(s.trim_end_matches(' ').to_lowercase())
-                } else {
-                    SqlKey::Text(s.clone())
-                }
-            }
+            SqlValue::String(s) => SqlKey::Text(collation.key(s)),
             SqlValue::Binary(b) => SqlKey::Bytes(b.clone()),
             SqlValue::Guid(g) => SqlKey::Guid(*g),
             SqlValue::Date(d) => {
@@ -95,7 +89,7 @@ impl SqlKey {
                 let utc_ticks = local_ticks - i128::from(*offset_minutes) * 60 * 10_000_000;
                 SqlKey::TimestampTicks(utc_ticks)
             }
-            SqlValue::Variant { value, .. } => Self::from_sql_value(value, ci_as),
+            SqlValue::Variant { value, .. } => Self::from_sql_value(value, collation),
         }
     }
 

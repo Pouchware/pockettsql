@@ -219,8 +219,8 @@ pub fn eval_expr(
                 if lv.is_null() || rv.is_null() {
                     return Ok(SqlValue::Null);
                 }
-                let ci = schema.col_ci_as(left) && schema.col_ci_as(right);
-                let ord = compare_sql_values(&lv, &rv, ci)?;
+                let collation = schema.comparison_collation(left, right);
+                let ord = compare_sql_values(&lv, &rv, collation)?;
                 let res = match op {
                     BinaryOp::Eq => ord == Ordering::Equal,
                     BinaryOp::Neq => ord != Ordering::Equal,
@@ -284,8 +284,8 @@ pub fn eval_expr(
                 (true, true) => true,
                 (true, false) | (false, true) => false,
                 (false, false) => {
-                    let ci = schema.col_ci_as(left) && schema.col_ci_as(right);
-                    compare_sql_values(&lv, &rv, ci)? == Ordering::Equal
+                    let collation = schema.comparison_collation(left, right);
+                    compare_sql_values(&lv, &rv, collation)? == Ordering::Equal
                 }
             };
             Ok(SqlValue::Bit(if *negated { same } else { !same }))
@@ -302,9 +302,9 @@ pub fn eval_expr(
             if v.is_null() || l.is_null() || h.is_null() {
                 return Ok(SqlValue::Null);
             }
-            let ci = schema.col_ci_as(expr);
-            let inside = compare_sql_values(&v, &l, ci)? != Ordering::Less
-                && compare_sql_values(&v, &h, ci)? != Ordering::Greater;
+            let collation = schema.col_collation(expr);
+            let inside = compare_sql_values(&v, &l, collation)? != Ordering::Less
+                && compare_sql_values(&v, &h, collation)? != Ordering::Greater;
             Ok(SqlValue::Bit(if *negated { !inside } else { inside }))
         }
         Expr::InList {
@@ -316,13 +316,13 @@ pub fn eval_expr(
             if v.is_null() {
                 return Ok(SqlValue::Null);
             }
-            let ci = schema.col_ci_as(expr);
+            let collation = schema.col_collation(expr);
             let mut saw_null = false;
             for item in list {
                 let iv = eval_expr(item, row, schema, vars)?;
                 if iv.is_null() {
                     saw_null = true;
-                } else if compare_sql_values(&v, &iv, ci)? == Ordering::Equal {
+                } else if compare_sql_values(&v, &iv, collation)? == Ordering::Equal {
                     return Ok(SqlValue::Bit(!*negated));
                 }
             }
@@ -352,11 +352,8 @@ pub fn eval_expr(
             };
             let s_val = sql_as_string(&v);
             let p_val = sql_as_string(&p);
-            let matched = if schema.col_ci_as(expr) {
-                tsql_like(&s_val.to_lowercase(), &p_val.to_lowercase(), esc)
-            } else {
-                tsql_like(&s_val, &p_val, esc)
-            };
+            let collation = schema.col_collation(expr);
+            let matched = tsql_like(&collation.fold(&s_val), &collation.fold(&p_val), esc);
             Ok(SqlValue::Bit(if *negated { !matched } else { matched }))
         }
         Expr::Case {
@@ -367,10 +364,10 @@ pub fn eval_expr(
             if let Some(op_expr) = operand {
                 let ov = eval_expr(op_expr, row, schema, vars)?;
                 if !ov.is_null() {
-                    let ci = schema.col_ci_as(op_expr);
+                    let collation = schema.col_collation(op_expr);
                     for (w, t) in when_clauses {
                         let wv = eval_expr(w, row, schema, vars)?;
-                        if !wv.is_null() && compare_sql_values(&ov, &wv, ci)? == Ordering::Equal {
+                        if !wv.is_null() && compare_sql_values(&ov, &wv, collation)? == Ordering::Equal {
                             return eval_expr(t, row, schema, vars);
                         }
                     }
@@ -568,19 +565,19 @@ pub(super) fn coerce_string_for_target(str_val: &SqlValue, target: &SqlValue) ->
     }
 }
 
-pub(super) fn compare_sql_values(lv: &SqlValue, rv: &SqlValue, ci: bool) -> Result<Ordering, SqlError> {
+pub(super) fn compare_sql_values(lv: &SqlValue, rv: &SqlValue, collation: Collation) -> Result<Ordering, SqlError> {
     let lu = unwrap_variant_ref(lv);
     let ru = unwrap_variant_ref(rv);
     match (lu, ru) {
         (SqlValue::String(_), other) if !matches!(other, SqlValue::String(_) | SqlValue::Null) => {
             let coerced = coerce_string_for_target(lu, other)?;
-            Ok(SqlKey::from_sql_value(&coerced, ci).cmp(&SqlKey::from_sql_value(other, ci)))
+            Ok(SqlKey::from_sql_value(&coerced, collation).cmp(&SqlKey::from_sql_value(other, collation)))
         }
         (other, SqlValue::String(_)) if !matches!(other, SqlValue::String(_) | SqlValue::Null) => {
             let coerced = coerce_string_for_target(ru, other)?;
-            Ok(SqlKey::from_sql_value(other, ci).cmp(&SqlKey::from_sql_value(&coerced, ci)))
+            Ok(SqlKey::from_sql_value(other, collation).cmp(&SqlKey::from_sql_value(&coerced, collation)))
         }
-        _ => Ok(SqlKey::from_sql_value(lu, ci).cmp(&SqlKey::from_sql_value(ru, ci))),
+        _ => Ok(SqlKey::from_sql_value(lu, collation).cmp(&SqlKey::from_sql_value(ru, collation))),
     }
 }
 
@@ -833,10 +830,14 @@ pub(super) fn eval_scalar_function(
             }
         }
         "NULLIF" => {
+            let collation = match args {
+                [FunctionArg::Expr(a), FunctionArg::Expr(b)] => schema.comparison_collation(a,b),
+                _ => Collation::default(),
+            };
             if vals.len() >= 2
                 && !vals[0].is_null()
                 && !vals[1].is_null()
-                && SqlKey::from_sql_value(&vals[0], true) == SqlKey::from_sql_value(&vals[1], true)
+                && SqlKey::from_sql_value(&vals[0], collation) == SqlKey::from_sql_value(&vals[1], collation)
             {
                 Ok(SqlValue::Null)
             } else {

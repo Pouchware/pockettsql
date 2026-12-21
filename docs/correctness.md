@@ -2118,3 +2118,19 @@ table controls distinguished UNION ORDER BY with the invisible second
 qualifier (4104) from a missing column on the visible first qualifier (207).
 Both wave tests now require both diagnostics. Extend the same checks to
 APPLY, XML projections, recursive CTEs and multi-part diagnostic text.
+
+### Lateral visibility and JOIN predicates
+
+Pass enclosing columns once from the query to table expressions. APPLY
+adds left siblings to this scope, including generic rowsets (OPENJSON).
+Ordinary JOIN excludes left siblings from its right table expression.
+ON sees both operands plus enclosing levels. VALUES and multi-statement
+TVF lowering consume the supplied scope without duplicating ancestors.
+
+ApplyScopeMatrix compares 384 singleton APPLY/scalar pairs and six JOIN,
+VALUES and OPENJSON controls over SqlClient. Distinct sentinel values
+also test lexical resolution locally. An extra outer alias made 16
+unambiguous lookups incorrectly return 209. A correlated ON incorrectly
+raised 4104 and illegal lateral CROSS JOIN reached storage (50000).
+All 774 executions matched SQL Edge after correction. Real SQL Server,
+multirow lateral cardinality, XML and TVF-specific cases remain pending.

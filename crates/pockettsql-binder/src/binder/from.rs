@@ -18,6 +18,9 @@ fn extend_join_scope(left: &mut Vec<ScopeColumn>, mut right: Vec<ScopeColumn>, j
     left.extend(right);
 }
 
+/// initial_outer_scope already contains all enclosing query levels.
+/// Only APPLY exposes sibling columns to the right-hand table expression.
+/// ON can see both local operands and the enclosing levels.
 pub(super) fn lower_table_ref(
     tref: &TableRef,
     ctx: &mut BindContext<'_>,
@@ -34,7 +37,6 @@ pub(super) fn lower_table_ref(
             };
             let mut combined_outer = scope.clone();
             combined_outer.extend(initial_outer_scope.iter().cloned());
-            combined_outer.extend(ctx.outer_scope.iter().cloned());
             match &j.right {
                 TableFactor::Derived {
                     query,
@@ -179,23 +181,30 @@ pub(super) fn lower_table_ref(
                 }
                 _ => {}
             }
+            // Built-in rowsets such as OPENJSON use the generic lowering
+            // path but retain the same lateral visibility as derived APPLY.
+            let (rsql, rscope) = lower_table_factor(&j.right, ctx, &combined_outer)?;
+            extend_join_scope(&mut scope, rscope, &j.join_type);
+            sql.push_str(&format!(" {join_kw} {rsql} ON 1=1"));
+            continue;
         }
         let join_kw = match j.join_type {
             JoinType::Inner => "INNER JOIN",
             JoinType::Left => "LEFT JOIN",
             JoinType::Right => "RIGHT JOIN",
             JoinType::Full => "FULL OUTER JOIN",
-            JoinType::Cross | JoinType::CrossApply => "CROSS JOIN",
-            JoinType::OuterApply => "LEFT JOIN",
+            JoinType::Cross => "CROSS JOIN",
+            JoinType::CrossApply | JoinType::OuterApply => unreachable!("APPLY lowered above"),
         };
-        let (rsql, rscope) = lower_table_factor(&j.right, ctx, &scope)?;
+        let (rsql, rscope) = lower_table_factor(&j.right, ctx, initial_outer_scope)?;
         extend_join_scope(&mut scope, rscope, &j.join_type);
         sql.push_str(&format!(" {join_kw} {rsql}"));
         if let Some(on) = &j.on {
+            let local_len = scope.len();
+            scope.extend_from_slice(initial_outer_scope);
             let bon = lower_expr(on, ctx, &scope)?;
+            scope.truncate(local_len);
             sql.push_str(&format!(" ON {}", bon.sql));
-        } else if matches!(j.join_type, JoinType::OuterApply) {
-            sql.push_str(" ON 1=1");
         }
     }
 
@@ -646,9 +655,7 @@ pub(super) fn lower_table_factor(
             alias,
             columns,
         } => {
-            let mut combined_scope = outer_scope.to_vec();
-            combined_scope.extend(ctx.outer_scope.iter().cloned());
-            let BoundValues { columns: col_types, rows } = bind_values(alias, rows, columns, ctx, &combined_scope)?;
+            let BoundValues { columns: col_types, rows } = bind_values(alias, rows, columns, ctx, outer_scope)?;
             let mut row_selects = Vec::with_capacity(rows.len());
             for (i, mut row) in rows.into_iter().enumerate() {
                 if i == 0 {
@@ -1565,15 +1572,13 @@ fn lower_table_function(
                 && let Some(Stmt::CreateFunction(cf)) = batch.statements.first()
                 && matches!(cf.kind, FunctionKind::MultiStatementTable { .. })
             {
-                let mut combined_arg_scope = outer_scope.to_vec();
-                combined_arg_scope.extend(ctx.outer_scope.iter().cloned());
                 return lower_mstvf_table_factor(
                     &m,
                     cf,
                     args,
                     &qual,
                     ctx,
-                    &combined_arg_scope,
+                    outer_scope,
                 );
             }
             if let Some(res) = try_lower_scalar_fn_as_table_factor(

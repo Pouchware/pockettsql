@@ -1731,7 +1731,6 @@ pub(crate) fn lower_for_xml_path_scalar(
     let local_aliases: Vec<(String, TableMeta)> = ctx.table_aliases[aliases_start..].to_vec();
     let mut expr_scope = scope.clone();
     expr_scope.extend(outer_scope.iter().cloned());
-    expr_scope.extend(ctx.outer_scope.iter().cloned());
 
     let val_expr = match q.projection.first() {
         Some(SelectItem::Expr { expr, .. }) => lower_expr(expr, ctx, &expr_scope)?.sql,

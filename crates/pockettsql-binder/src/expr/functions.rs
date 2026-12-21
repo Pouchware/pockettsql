@@ -798,17 +798,30 @@ fn lower_call_body(
             BoundExpr { sql, sql_type: ty.length_result(), nullable: true }
         }
         "SUBSTRING" => {
-            if args.len() == 2 && ctx.vars.compat_level() < 170 {
-                return Err(SqlError::new(
-                    174,
-                    15,
-                    1,
-                    "The substring function requires 3 argument(s).",
-                ));
+            if args.len() != 3 && !(args.len() == 2 && ctx.vars.compat_level() >= 170) {
+                return Err(SqlError::new(174, 15, 1, "Invalid number of arguments to SUBSTRING."));
+            }
+            let Some(FunctionArg::Expr(input)) = args.first() else {
+                return Err(SqlError::new(174, 15, 1, "SUBSTRING requires an expression."));
+            };
+            let coll = projected_collation(input, ctx).unwrap_or("SQL_Latin1_General_CP1_CI_AS");
+            let domain = pockettsql_types::Collation::from_name(coll)
+                .ok_or_else(|| SqlError::new(448, 16, 1, "Invalid SUBSTRING collation."))?;
+            let length = match args.get(2) {
+                Some(FunctionArg::Expr(Expr::Int(n))) => n.parse().ok(),
+                _ => None,
+            };
+            let sql_type = arg_types[0].substring_result(length, domain)
+                .ok_or_else(|| SqlError::new(8116, 16, 1, "Invalid input type for SUBSTRING."))?;
+            let mut inputs = arg_sqls.clone();
+            for (sql, ty) in inputs.iter_mut().zip(&arg_types).skip(1) {
+                if !ty.is_integer() && *ty != SqlType::Null {
+                    *sql = format!("tsql_convert('bigint', {sql}, 0, 0)");
+                }
             }
             BoundExpr {
-                sql: format!("tsql_substring({})", arg_sqls.join(", ")),
-                sql_type: SqlType::NVarChar(None),
+                sql: format!("tsql_substring_collated('{coll}', {})", inputs.join(", ")),
+                sql_type,
                 nullable: true,
             }
         }

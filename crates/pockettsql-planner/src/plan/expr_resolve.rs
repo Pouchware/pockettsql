@@ -79,6 +79,8 @@ pub fn expr_is_supported(expr: &Expr) -> bool {
             ]) {
                 return false;
             }
+            // SUBSTRING needs compatibility-level arity, collation and typed
+            // binary slicing. Bind it before lowering to the storage function.
             let supported = matches!(
                 up.as_str(),
                 "COUNT"
@@ -98,7 +100,6 @@ pub fn expr_is_supported(expr: &Expr) -> bool {
                     | "TRIM"
                     | "LTRIM"
                     | "RTRIM"
-                    | "SUBSTRING"
                     | "LEFT"
                     | "RIGHT"
                     | "REPLACE"
@@ -922,7 +923,7 @@ pub(super) fn infer_expr_type(expr: &Expr, rels: &[RelScanSpec]) -> (SqlType, bo
                 "YEAR" | "MONTH" | "DAY" | "SIGN" => {
                     (SqlType::Int, true)
                 }
-                "UPPER" | "LOWER" | "TRIM" | "LTRIM" | "RTRIM" | "SUBSTRING" | "LEFT" | "RIGHT"
+                "UPPER" | "LOWER" | "TRIM" | "LTRIM" | "RTRIM" | "LEFT" | "RIGHT"
                 | "CONCAT" | "CONCAT_WS" => (SqlType::NVarChar(None), true),
                 "REPLACE" => match args.as_slice() {
                     [FunctionArg::Expr(source), FunctionArg::Expr(pattern), FunctionArg::Expr(to)] => {

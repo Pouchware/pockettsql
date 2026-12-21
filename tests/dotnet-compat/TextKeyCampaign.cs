@@ -9,6 +9,26 @@ public sealed partial class TypedOracleTests
 {
     private static async Task TextKeyCampaign(SqlConnection conn, List<string> events)
     {
+        await using (var cmd = new SqlCommand("""
+            SELECT SUBSTRING(CAST('abc' AS CHAR(9)),1,2),
+                   SUBSTRING(0xAA00FF,2,2),
+                   SUBSTRING(N'😀x' COLLATE Latin1_General_100_CI_AS_SC,1,1),
+                   SUBSTRING(CAST(N'abc' AS NVARCHAR(MAX)),2,2)
+            """, conn))
+        {
+            await using var reader = await cmd.ExecuteReaderAsync();
+            var columns = reader.GetColumnSchema().Select(c => new { c.DataTypeName, c.ColumnSize }).ToArray();
+            Assert.Equal(new[] { "varchar", "varbinary", "nvarchar", "nvarchar" },
+                         columns.Select(c => c.DataTypeName));
+            Assert.All(columns.Take(3), c => Assert.Equal(2, c.ColumnSize));
+            Assert.True(await reader.ReadAsync());
+            Assert.Equal("ab", reader.GetString(0));
+            Assert.Equal(new byte[] { 0, 255 }, reader.GetFieldValue<byte[]>(1));
+            Assert.Equal("😀", reader.GetString(2));
+            Assert.Equal("bc", reader.GetString(3));
+            events.Add(JsonSerializer.Serialize(new { columns }));
+            Assert.False(await reader.ReadAsync());
+        }
         foreach (var (collation, first, equivalent, other, pattern) in new[] {
             ("SQL_Latin1_General_CP1_CS_AS", "Ab", "Ab  ", "ab", "A%"),
             ("Latin1_General_BIN2", "Ab", "Ab  ", "ab", "A%"),

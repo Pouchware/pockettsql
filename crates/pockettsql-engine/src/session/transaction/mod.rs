@@ -1,6 +1,22 @@
+//! Session transaction coordinator. Lifecycle state and error disposition
+//! are isolated from the storage, journal and protocol adapters.
+pub mod events;
+mod state;
+pub(super) mod failure;
+pub(super) use state::State;
+use state::RollbackTarget;
 use super::format_mstvf::*;
 use super::helpers::*;
 use super::*;
+
+#[derive(Default)]
+pub(super) struct Resources {
+    snapshot_ver: Option<pockettsql_catalog::locks::SnapshotPin>,
+    touched_rows: Vec<(i64, String)>,
+    staged_ops: Vec<StagedTxOp>,
+    // Catalog, parent and constraint IDs whose trust was lost to bulk loads.
+    bulk_untrusted: Vec<(&'static str, i64, i64)>,
+}
 
 // Savepoints use default case-insensitive identifier comparison. The
 // outer transaction name, in contrast, is matched exactly.
@@ -51,7 +67,7 @@ impl Session {
                 &format!("DROP TABLE IF EXISTS temp.{}", sqlite_ident(physical)), [],
             ).map_err(|e| self.map_sqlite_err(e))?;
         }
-        if !self.tx_sqlite_active {
+        if !self.transaction.storage_active() {
             self.retired_temp_storage.clear();
         }
         Ok(())
@@ -65,7 +81,7 @@ impl Session {
 
         // SQLite owns attachments until DETACH or connection close. Preserve
         // the mapping while a retained transaction may still use them.
-        if !self.tx_sqlite_active && !self.attached_dbs.borrow().is_empty() {
+        if !self.transaction.storage_active() && !self.attached_dbs.borrow().is_empty() {
             self.fast_stmts.clear();
             self.conn.flush_prepared_statement_cache();
             let mut attached = self.attached_dbs.borrow_mut();
@@ -84,7 +100,7 @@ impl Session {
         // when no session state was dirtied since creation or the previous reset,
         // skip global lock-manager mutexes, RwLock writes, heap string allocations,
         // prepared-statement invalidation, and PRAGMA shrink_memory.
-        if self.reset_clean && self.trancount == 0 && !self.tx_sqlite_active {
+        if self.reset_clean && self.transaction.depth() == 0 && !self.transaction.storage_active() {
             self.rowcount = 0;
             self.last_identity = None;
             self.scope_identity = None;
@@ -94,12 +110,12 @@ impl Session {
         }
         self.release_read_snapshot();
         if !skip_tran {
-            if self.trancount > 0 {
+            if self.transaction.depth() > 0 {
                 self.rollback_tx(None)?;
             }
-            if self.tx_sqlite_active || !self.conn.is_autocommit() {
+            if self.transaction.storage_active() || !self.conn.is_autocommit() {
                 self.conn.execute_batch("ROLLBACK").map_err(|e| self.map_sqlite_err(e))?;
-                self.tx_sqlite_active = false;
+                self.transaction.storage_ended();
             }
             self.instance
                 .app_locks
@@ -114,11 +130,10 @@ impl Session {
                 }
                 self.sync_cursor_status();
             }
-            self.outer_tx_name = None;
         }
         self.reset_session_storage()?;
         self.instance.app_locks.release_all_for_owner(LockOwner::Session(self.session_id));
-        let retain_transaction = skip_tran && self.trancount > 0;
+        let retain_transaction = skip_tran && self.transaction.depth() > 0;
         self.vars.clear();
         self.prepared.clear();
         self.rowcount = 0;
@@ -128,9 +143,6 @@ impl Session {
         self.try_depth = 0;
         self.nocount = false;
         self.xact_abort = false;
-        if !retain_transaction {
-            self.xact_uncommittable = false;
-        }
         self.last_catch_error = None;
         self.identity_insert_table = None;
         self.runtime.write().session_context.clear();
@@ -210,22 +222,18 @@ impl Session {
             self.conn.replace(conn);
             self.db_pin = Some(pin);
             self.attach_scalar_udf_hook();
-            self.trancount = 0;
-            self.tx_sqlite_active = false;
-            self.tx_staged_ops.clear();
-            self.tx_savepoints.clear();
-            self.tx_bulk_untrusted.clear();
+            self.transaction.finish();
+            self.tx_resources.staged_ops.clear();
+            self.tx_resources.bulk_untrusted.clear();
             self.refresh_db_schema_handle(&canonical);
             self.reset_clean = true;
             return Ok(Some((cur, canonical)));
         }
         if !skip_tran {
-            self.tx_sqlite_active = false;
-            self.tx_staged_ops.clear();
-            self.tx_savepoints.clear();
-            self.tx_bulk_untrusted.clear();
-            if self.tx_had_ddl {
-                self.tx_had_ddl = false;
+            let completed = self.transaction.finish();
+            self.tx_resources.staged_ops.clear();
+            self.tx_resources.bulk_untrusted.clear();
+            if completed.ddl {
                 let cur_db = self.current_db();
                 self.instance.bump_db_schema_version(&cur_db);
                 self.fast_stmts.clear();
@@ -274,7 +282,7 @@ impl Session {
         self.reset_clean = false;
         self.release_read_snapshot();
         let result = self.check_attention().and_then(|()| {
-            if self.trancount == 0 && !self.in_execute_batch && !self.replication_suppressed
+            if self.transaction.depth() == 0 && !self.in_execute_batch && !self.replication_suppressed
                 && self.instance.has_replication_hook()
                 && self.pending_bulk.as_ref().is_some_and(|p| !p.is_temp)
             {
@@ -323,8 +331,8 @@ impl Session {
             let ids = stmt.query_map([oid], |r| r.get::<_, i64>(0)).map_err(|e| self.map_sqlite_err(e))?;
             for id in ids {
                 let key = (catalog, oid, id.map_err(|e| self.map_sqlite_err(e))?);
-                if self.trancount > 0 && !self.tx_bulk_untrusted.contains(&key) {
-                    self.tx_bulk_untrusted.push(key);
+                if self.transaction.depth() > 0 && !self.tx_resources.bulk_untrusted.contains(&key) {
+                    self.tx_resources.bulk_untrusted.push(key);
                 }
             }
         }
@@ -332,7 +340,7 @@ impl Session {
     }
 
     fn retain_bulk_trust_loss(&self) -> Result<(), SqlError> {
-        for &(catalog, oid, id) in &self.tx_bulk_untrusted {
+        for &(catalog, oid, id) in &self.tx_resources.bulk_untrusted {
             self.conn.execute(&format!(
                 "UPDATE main.{catalog} SET is_not_trusted=1 WHERE parent_object_id=?1 AND object_id=?2"
             ), params![oid, id]).map_err(|e| self.map_sqlite_err(e))?;
@@ -443,7 +451,7 @@ impl Session {
         // before taking the SQLite writer, just as for a regular INSERT.
         let persistent = !pending.is_temp && count > 0;
         let _locks = persistent.then(|| self.statement_write_locks()).flatten();
-        if persistent && (self.trancount > 0 || _locks.is_some()) {
+        if persistent && (self.transaction.depth() > 0 || _locks.is_some()) {
             self.lock_write_keys(tm.object_id, &tm.table_name, Vec::new())
                 .map_err(|error| self.write_lock_error(error))?;
         }
@@ -519,7 +527,7 @@ impl Session {
                     conflict = Some((e, last));
                     Ok(())
                 }
-                Err(e) if unchecked && !session.xact_uncommittable
+                Err(e) if unchecked && !session.transaction.doomed()
                     && matches!(e.number, 2601 | 2627 | 515 | 245 | 8115 | 2628 | 8152) => {
                     rejected = Some(e);
                     Ok(())
@@ -593,12 +601,12 @@ impl Session {
             replay_sql.push_str("COMMIT TRANSACTION;");
         }
 
-        if persistent && self.trancount == 0 {
+        if persistent && self.transaction.depth() == 0 {
             self.instance.snapshot_manager.record_commit(
                 &pending.database, &[(tm.object_id, "__table__".into())],
             );
         }
-        if self.trancount == 0 && count > 0 {
+        if self.transaction.depth() == 0 && count > 0 {
             self.db_write_epoch.fetch_add(1, Ordering::Release);
         }
         if !replay_sql.is_empty() {
@@ -622,14 +630,14 @@ impl Session {
     // EXEC reports a depth mismatch after execution. Never undo a completed
     // COMMIT or ROLLBACK in an attempt to restore the caller's depth.
     pub(super) fn check_execution_depth(&self, entry_trancount: i32) -> Result<(), SqlError> {
-        if !self.implicit_transactions && self.trancount != entry_trancount {
+        if !self.implicit_transactions && self.transaction.depth() != entry_trancount {
             return Err(SqlError::new(
                 266,
                 16,
                 2,
                 format!(
                     "Transaction count after EXECUTE indicates a mismatching number of BEGIN and COMMIT statements. Previous count = {entry_trancount}, current count = {}.",
-                    self.trancount
+                    self.transaction.depth()
                 ),
             ));
         }
@@ -637,7 +645,7 @@ impl Session {
     }
 
     pub fn transaction_descriptor(&self) -> [u8; 8] {
-        if self.trancount == 0 {
+        if self.transaction.depth() == 0 {
             return [0; 8];
         }
         self.runtime.read().current_tx_id.to_le_bytes()
@@ -659,7 +667,7 @@ impl Session {
     }
 
     fn begin_tx_inner(&mut self, name: Option<&str>) -> Result<(), SqlError> {
-        if self.trancount == 0 {
+        if self.transaction.depth() == 0 {
             self.runtime.write().current_tx_id = self.instance.allocate_tx_id();
             let db_now = self.current_db();
             let (allow_snapshot, rcsi) = self.instance.snapshot_manager.db_flags(&db_now);
@@ -674,40 +682,72 @@ impl Session {
             let snapshot = (self.isolation_level == IsolationLevel::Snapshot
                 || (self.isolation_level == IsolationLevel::ReadCommitted && rcsi))
                 .then(|| self.instance.snapshot_manager.begin_snapshot(&db_now));
-            self.tx_has_writes = false;
-            self.tx_touched_rows.clear();
-            self.tx_staged_ops.clear();
-            self.tx_savepoints.clear();
-            self.tx_bulk_untrusted.clear();
+            self.tx_resources.touched_rows.clear();
+            self.tx_resources.staged_ops.clear();
+            self.tx_resources.bulk_untrusted.clear();
             if matches!(
                 self.isolation_level,
                 IsolationLevel::Snapshot | IsolationLevel::RepeatableRead | IsolationLevel::Serializable
             ) {
                 retry_busy(|| self.begin_storage(false))
                     .map_err(|e| self.map_sqlite_err(e))?;
-                self.tx_sqlite_active = true;
+                self.transaction.storage_started();
             } else {
-                self.tx_sqlite_active = false;
+                self.transaction.storage_ended();
             }
-            self.tx_snapshot_ver = snapshot;
-            self.outer_tx_name = name.map(str::to_owned);
+            self.tx_resources.snapshot_ver = snapshot;
             self.record_transaction(transaction_events::Change::Begin);
         }
         // Nested BEGIN changes depth only. Synthetic SQLite savepoints
         // collide with user names and RELEASE destroys later SAVE TRAN marks.
-        self.trancount += 1;
+        self.transaction.begin(name)?;
         self.journal_begin(name)
     }
 
     pub(super) fn require_committable(&self) -> Result<(), SqlError> {
-        if self.xact_uncommittable {
-            return Err(SqlError::new(
-                3930,
-                16,
-                1,
-                "The current transaction cannot be committed and cannot support operations that write to the log file. Roll back the transaction.",
-            ));
+        self.transaction.require_committable()
+    }
+
+    pub(super) fn restore_transaction_depth(&mut self, descriptor: [u8; 8], depth: i32) {
+        if self.transaction_descriptor() == descriptor {
+            self.transaction.restore_batch_depth(depth);
         }
+    }
+
+    pub(super) fn disconnect_transaction(&mut self) {
+        if self.transaction.depth() > 0 {
+            let _ = self.rollback_tx(None);
+        }
+        if self.transaction.storage_active() || !self.conn.is_autocommit() {
+            let _ = self.conn.execute_batch("ROLLBACK");
+            self.transaction.finish();
+        }
+    }
+
+    pub(super) fn has_staged_ops(&self) -> bool {
+        !self.tx_resources.staged_ops.is_empty()
+    }
+
+    pub(super) fn stage_write(&mut self, write: StagedWrite) {
+        self.tx_resources.staged_ops.push(StagedTxOp::Write(write));
+        self.transaction.mark_write();
+    }
+
+    pub(super) fn can_retry_as_writer(&self) -> bool {
+        self.transaction.can_restart_storage()
+            && !self.has_staged_ops()
+            && self.isolation_level == IsolationLevel::ReadCommitted
+    }
+
+    // Losing a read snapshot must never discard staged writes or user marks.
+    pub(super) fn retry_as_writer(&mut self) -> Result<(), SqlError> {
+        if !self.can_retry_as_writer() {
+            return Err(SqlError::internal("Cannot restart a non-restartable transaction."));
+        }
+        self.conn.execute_batch("ROLLBACK").map_err(|e| self.map_sqlite_err(e))?;
+        self.transaction.storage_ended();
+        retry_busy(|| self.begin_storage(true)).map_err(|e| self.map_sqlite_err(e))?;
+        self.transaction.storage_started();
         Ok(())
     }
 
@@ -725,20 +765,13 @@ impl Session {
     }
 
     pub fn commit_tx(&mut self) -> Result<(), SqlError> {
-        if self.trancount <= 0 {
-            return Err(SqlError::new(
-                3902,
-                16,
-                1,
-                "The COMMIT TRANSACTION request has no corresponding BEGIN TRANSACTION.",
-            ));
-        }
-        if self.trancount == 1 {
+        self.transaction.require_commit_scope()?;
+        if self.transaction.depth() == 1 {
             self.require_exclusive_transaction(1)?;
         }
         self.require_committable()?;
-        if self.trancount == 1 {
-            if !self.tx_sqlite_active && !self.tx_staged_ops.is_empty() {
+        if self.transaction.depth() == 1 {
+            if !self.transaction.storage_active() && !self.tx_resources.staged_ops.is_empty() {
                 self.materialize_tx_to_sqlite()?;
             }
             if let Some(checkpoint) = self.checkpoint_at_commit.take() {
@@ -746,42 +779,39 @@ impl Session {
                 self.record_checkpoint(checkpoint)?;
             }
             if let Err(err) = self.vote_explicit_commit() {
-                self.xact_uncommittable = true;
+                self.transaction.doom();
                 self.finish_replica_vote(false)?;
                 return Err(err);
             }
-            if self.tx_sqlite_active {
+            if self.transaction.storage_active() {
                 if let Err(err) = retry_busy_cancellable(&self.cancel_flag, || self.conn.execute_batch("COMMIT")) {
                     if self.replica_vote.is_some() {
-                        self.xact_uncommittable = true;
+                        self.transaction.doom();
                         self.finish_replica_vote(false)?;
                     }
                     if self.conn.is_autocommit() {
-                        self.tx_sqlite_active = false;
-                        self.xact_uncommittable = true;
+                        self.transaction.storage_ended();
+                        self.transaction.doom();
                     }
                     return Err(self.map_sqlite_err(err));
                 }
-                self.tx_sqlite_active = false;
+                self.transaction.storage_ended();
                 let _ = self.conn.execute_batch("PRAGMA foreign_keys = ON;");
             }
             self.record_transaction(transaction_events::Change::Commit);
-            self.trancount = 0;
-            if self.tx_has_writes || !self.tx_touched_rows.is_empty() {
+            let completed = self.transaction.finish();
+            if completed.writes || !self.tx_resources.touched_rows.is_empty() {
                 let db_now = self.current_db();
                 self.instance
                     .snapshot_manager
-                    .record_commit(&db_now, &self.tx_touched_rows);
+                    .record_commit(&db_now, &self.tx_resources.touched_rows);
             }
-            self.tx_has_writes = false;
-            self.tx_touched_rows.clear();
-            self.tx_staged_ops.clear();
-            self.tx_savepoints.clear();
-            self.tx_bulk_untrusted.clear();
-            self.tx_snapshot_ver = None;
+            self.tx_resources.touched_rows.clear();
+            self.tx_resources.staged_ops.clear();
+            self.tx_resources.bulk_untrusted.clear();
+            self.tx_resources.snapshot_ver = None;
             self.dropped_temps.clear();
             self.retired_temp_storage.clear();
-            self.outer_tx_name = None;
             self.instance
                 .app_locks
                 .release_all_for_owner(LockOwner::Transaction(self.session_id));
@@ -794,8 +824,7 @@ impl Session {
                 }
                 self.sync_cursor_status();
             }
-            if self.tx_had_ddl {
-                self.tx_had_ddl = false;
+            if completed.ddl {
                 let db_now = self.current_db();
                 self.instance.bump_db_schema_version(&db_now);
                 self.fast_stmts.clear();
@@ -808,30 +837,23 @@ impl Session {
             // Wake schema waiters only after publishing the committed catalog version.
             self.instance.lock_manager.release_all(self.session_id);
         } else {
-            self.trancount -= 1;
+            self.transaction.commit_nested()?;
         }
         self.finish_replica_vote(true)?;
         self.journal_control("COMMIT TRANSACTION", None)
     }
 
     pub fn save_tx(&mut self, name: &str) -> Result<(), SqlError> {
-        if self.trancount <= 0 {
-            return Err(SqlError::new(
-                628,
-                16,
-                0,
-                "Cannot issue SAVE TRANSACTION when there is no active transaction.",
-            ));
-        }
+        self.transaction.require_save_scope()?;
         self.require_exclusive_transaction(2)?;
         self.require_committable()?;
-        let slot = self.tx_savepoints.len();
-        if self.tx_sqlite_active {
+        let slot = self.transaction.mark_count();
+        if self.transaction.storage_active() {
             self.create_storage_mark(slot)?;
         } else {
-            self.tx_staged_ops.push(StagedTxOp::Savepoint(slot));
+            self.tx_resources.staged_ops.push(StagedTxOp::Savepoint(slot));
         }
-        self.tx_savepoints.push(savepoint_key(name));
+        self.transaction.save(name);
         self.journal_control("SAVE TRANSACTION", Some(name))
     }
 
@@ -969,7 +991,7 @@ impl Session {
     fn rollback_storage(&mut self, publish: bool) -> Result<(), SqlError> {
         let result = (|| {
             let snapshot = self.allocation_counters().map_err(|e| self.map_sqlite_err(e))?;
-            if snapshot.is_empty() && self.tx_bulk_untrusted.is_empty() {
+            if snapshot.is_empty() && self.tx_resources.bulk_untrusted.is_empty() {
                 return self.rollback_root().map_err(|e| self.map_sqlite_err(e));
             };
             match &self.conn.cleanup {
@@ -1023,63 +1045,43 @@ impl Session {
     }
 
     fn rollback_transaction(&mut self, savepoint: Option<&str>, keep_allocations: bool) -> Result<(), SqlError> {
-        if self.trancount <= 0 {
-            return Err(SqlError::new(
-                3903,
-                16,
-                1,
-                "The ROLLBACK TRANSACTION request has no corresponding BEGIN TRANSACTION.",
-            ));
-        }
+        self.transaction.require_rollback_scope()?;
         if let Some(sp) = savepoint {
-            if sp.is_empty() {
-                return Err(SqlError::new(6401, 16, 2,
-                    "Cannot roll back . No transaction or savepoint of that name was found."));
-            }
-            // Resolve names without mutating storage. Same-name savepoints
-            // shadow the outer transaction, even when rollback is forbidden.
-            let key = savepoint_key(sp);
-            let Some(slot) = self.tx_savepoints.iter().rposition(|mark| mark == &key) else {
-                if self.outer_tx_name.as_deref() == Some(sp) {
-                    return self.rollback_tx(None);
-                }
-                return Err(SqlError::new(
-                    6401, 16, 1,
-                    format!("Cannot roll back {sp}. No transaction or savepoint of that name was found."),
-                ));
+            let RollbackTarget::Mark(slot) = self.transaction.resolve(sp)? else {
+                return self.rollback_tx(None);
             };
             self.require_exclusive_transaction(3)?;
-            if self.xact_uncommittable {
+            if self.transaction.doomed() {
                 return Err(SqlError::new(3931, 16, 1,
                     "The current transaction cannot be committed and cannot be rolled back to a savepoint. Roll back the entire transaction."));
             }
-            if self.tx_sqlite_active {
+            if self.transaction.storage_active() {
                 let tv_snap = self.snapshot_table_vars();
                 let counters = self.allocation_counters().map_err(|e| self.map_sqlite_err(e))?;
                 self.conn.execute_batch(&format!("ROLLBACK TO SAVEPOINT __pql_user_{slot}"))
                     .map_err(|e| self.map_sqlite_err(e))?;
-                self.tx_savepoints.truncate(slot + 1);
+                self.transaction.rolled_back_to(slot);
                 self.restore_table_vars(tv_snap);
                 let restored = self.purge_retired_temp_storage()
                     .and_then(|()| self.reconcile_temp_tables())
                     .and_then(|()| self.retain_allocation_counters(counters, None))
                     .and_then(|()| self.retain_bulk_trust_loss());
                 if let Err(err) = restored {
-                    self.xact_uncommittable = true;
+                    self.transaction.doom();
                     return Err(err);
                 }
             } else {
-                let index = self.tx_staged_ops.iter()
+                let index = self.tx_resources.staged_ops.iter()
                     .rposition(|op| matches!(op, StagedTxOp::Savepoint(id) if *id == slot))
                     .ok_or_else(|| SqlError::internal("Missing deferred savepoint."))?;
-                self.tx_staged_ops.truncate(index + 1);
-                self.tx_savepoints.truncate(slot + 1);
+                self.tx_resources.staged_ops.truncate(index + 1);
+                self.transaction.rolled_back_to(slot);
             }
             self.instance.lock_manager.rollback_schema_locks(self.session_id, slot);
             return self.journal_control("ROLLBACK TRANSACTION", Some(sp));
         }
         let mut retained = Ok(());
-        if self.tx_sqlite_active {
+        if self.transaction.storage_active() {
             let tv_snap = self.snapshot_table_vars();
             retained = if keep_allocations {
                 self.rollback_storage(true)
@@ -1087,29 +1089,24 @@ impl Session {
                 self.conn.execute_batch("ROLLBACK").map_err(|e| self.map_sqlite_err(e))
             };
             if !self.conn.is_autocommit() {
-                self.xact_uncommittable = true;
+                self.transaction.doom();
                 return retained.and(Err(SqlError::internal("Storage rollback still active.")));
             }
-            self.tx_sqlite_active = false;
+            self.transaction.storage_ended();
             let _ = self.conn.execute_batch("PRAGMA foreign_keys = ON;");
             self.restore_table_vars(tv_snap);
             let reconciled = self.purge_retired_temp_storage().and_then(|()| self.reconcile_temp_tables());
             retained = retained.and(reconciled);
         }
         self.record_transaction(transaction_events::Change::Rollback);
-        self.trancount = 0;
-        self.outer_tx_name = None;
-        self.xact_uncommittable = false;
-        self.tx_has_writes = false;
-        self.tx_touched_rows.clear();
-        self.tx_staged_ops.clear();
-        self.tx_savepoints.clear();
-        self.tx_bulk_untrusted.clear();
-        self.tx_snapshot_ver = None;
+        let completed = self.transaction.finish();
+        self.tx_resources.touched_rows.clear();
+        self.tx_resources.staged_ops.clear();
+        self.tx_resources.bulk_untrusted.clear();
+        self.tx_resources.snapshot_ver = None;
         self.dropped_temps.clear();
         self.journal = replay::Journal::default();
-        if self.tx_had_ddl {
-            self.tx_had_ddl = false;
+        if completed.ddl {
             let db_now = self.current_db();
             self.instance.bump_db_schema_version(&db_now);
             self.fast_stmts.clear();
@@ -1151,7 +1148,7 @@ impl Session {
         self.reset_clean = false;
         self.release_read_snapshot();
         let (outputs, fatal_err) = self.execute_batch_core(sql);
-        if self.trancount == 0 && !self.tx_sqlite_active {
+        if self.transaction.depth() == 0 && !self.transaction.storage_active() {
             self.db_write_epoch.fetch_add(1, Ordering::Release);
         }
         if let Some(err) = fatal_err {
@@ -1164,14 +1161,14 @@ impl Session {
         self.reset_clean = false;
         self.release_read_snapshot();
         let out = self.execute_batch_core(sql).0;
-        if self.trancount == 0 && !self.tx_sqlite_active {
+        if self.transaction.depth() == 0 && !self.transaction.storage_active() {
             self.db_write_epoch.fetch_add(1, Ordering::Release);
         }
         out
     }
 
     pub(super) fn finish_transaction_request(&mut self, outputs: &[ExecOutput]) -> Result<(), SqlError> {
-        if self.trancount == 0 || !self.xact_uncommittable || self.try_depth > 0 || self.in_execute_batch {
+        if self.transaction.depth() == 0 || !self.transaction.doomed() || self.try_depth > 0 || self.in_execute_batch {
             return Ok(());
         }
         if let Some(trace) = &mut self.transaction_trace {
@@ -1206,7 +1203,7 @@ impl Session {
                 // Parse/compile errors do NOT honor SET XACT_ABORT ON in SQL Server,
                 // except for the specific compilation error codes in Babelfish `err_handler.c`.
                 if self.xact_abort
-                    && self.trancount > 0
+                    && self.transaction.depth() > 0
                     && is_xact_abort_txn_compilation_error(e.number)
                 {
                     let _ = self.rollback_tx(None);
@@ -1296,7 +1293,7 @@ impl Session {
         let prev_in_batch = self.in_execute_batch;
         self.in_execute_batch = true;
         let mut outputs = Vec::new();
-        let entry_depth = self.trancount;
+        let entry_depth = self.transaction.depth();
         let mut progress = 0;
         for batch in batches.iter() {
             // Ad hoc requests share the connection's outer identity scope.
@@ -1362,7 +1359,7 @@ impl Session {
         self.in_execute_batch = prev_in_batch;
         let should_replay = should_replay && !self.disarm_terminal_commit(armed)
             && !self.rolled_back_request(parsed, entry_depth);
-        if should_replay && self.trancount == 0 && !self.conn.is_autocommit()
+        if should_replay && self.transaction.depth() == 0 && !self.conn.is_autocommit()
             && let Some(ExecOutput::Error(err)) = outputs.iter().find(|out| matches!(out, ExecOutput::Error(_)))
         {
             return (vec![ExecOutput::Error(err.clone())], Some(err.clone()));
@@ -1391,7 +1388,7 @@ impl Session {
             && !self.showplan_all
             && !self.noexec
             && !self.parseonly
-            && self.trancount == 0
+            && self.transaction.depth() == 0
             && !self.replication_suppressed
             && !mentions_query_store
             && !contains_ascii_ignore_case(sql, "__sys_")
@@ -1685,7 +1682,7 @@ impl Session {
     }
 
     pub(super) fn acquire_select_logical_locks(&self, sel: &SelectStmt) -> Result<(), SqlError> {
-        if self.trancount <= 0 {
+        if self.transaction.depth() <= 0 {
             return Ok(());
         }
         let SetExpr::Query(q) = &sel.body else {
@@ -1820,7 +1817,7 @@ impl Session {
     }
 
     pub(super) fn statement_write_locks(&self) -> Option<StatementLocks> {
-        (self.trancount == 0 && (self.lock_timeout_ms >= 0
+        (self.transaction.depth() == 0 && (self.lock_timeout_ms >= 0
             || self.instance.lock_manager.has_holders()
             || self.instance.snapshot_manager.has_snapshot_activity()))
             .then(|| StatementLocks(Arc::clone(&self.instance), self.session_id))
@@ -1897,7 +1894,7 @@ impl Session {
         }
 
         if self.isolation_level == IsolationLevel::Snapshot
-            && let Some(snap_ver) = &self.tx_snapshot_ver
+            && let Some(snap_ver) = &self.tx_resources.snapshot_ver
         {
             for rk in &target_row_keys {
                 self.instance.snapshot_manager.check_write_conflict(
@@ -1921,11 +1918,11 @@ impl Session {
                 LockMode::Exclusive,
                 self.lock_wait(),
             )?;
-            if self.trancount > 0 {
-                self.tx_touched_rows.push((oid, rk.clone()));
+            if self.transaction.depth() > 0 {
+                self.tx_resources.touched_rows.push((oid, rk.clone()));
             }
         }
-        if self.trancount > 0 {
+        if self.transaction.depth() > 0 {
             return Ok(Vec::new());
         }
         Ok(target_row_keys.into_iter().map(|rk| (oid, rk)).collect())
@@ -1948,28 +1945,28 @@ impl Session {
         }
         // A trigger can itself issue BEGIN and COMMIT. Make the outer
         // transaction visible to session state before entering its body.
-        if has_triggers && self.trancount == 0 && self.conn.is_autocommit() {
+        if has_triggers && self.transaction.depth() == 0 && self.conn.is_autocommit() {
             let start = outputs.len();
             self.begin_tx()?;
             let result = self.materialize_tx_to_sqlite()
                 .and_then(|()| execute(self, outputs))
                 .and_then(|()| {
                     self.check_attention()?;
-                    if self.trancount != 1 {
+                    if self.transaction.depth() != 1 {
                         return Err(SqlError::new(3609, 16, 1, "The transaction ended in the trigger. The batch has been aborted."));
                     }
-                    self.tx_has_writes = true;
+                    self.transaction.mark_write();
                     self.commit_tx()
                 });
             if result.is_err() {
                 outputs.truncate(start);
-                if self.trancount > 0 {
+                if self.transaction.depth() > 0 {
                     self.rollback_tx(None)?;
                 }
             }
             return result;
         }
-        if self.trancount > 0 && !self.tx_sqlite_active {
+        if self.transaction.depth() > 0 && !self.transaction.storage_active() {
             self.materialize_tx_to_sqlite()?;
         }
         // Acquire the writer before reading transition rows. Retrying a late
@@ -1992,11 +1989,11 @@ impl Session {
             if !self.conn.is_autocommit()
                 && let Err(e) = self.conn.execute_batch(if outer { "ROLLBACK" } else { "ROLLBACK TO __pql_statement; RELEASE __pql_statement" })
             {
-                self.xact_uncommittable = self.trancount > 0;
+                self.transaction.doom();
                 return Err(self.map_sqlite_err(e));
             }
-        } else if self.trancount > 0 {
-            self.tx_has_writes = true;
+        } else if self.transaction.depth() > 0 {
+            self.transaction.mark_write();
         }
         result
     }
@@ -2006,7 +2003,7 @@ impl Session {
     }
 
     pub(super) fn materialize_storage(&mut self, reserve_writer: bool) -> Result<(), SqlError> {
-        if self.tx_sqlite_active {
+        if self.transaction.storage_active() {
             return Ok(());
         }
         // Shared-cache DDL prevents preparing even ROLLBACK while another
@@ -2014,24 +2011,24 @@ impl Session {
         if !reserve_writer {
             self.prepare_cleanup().map(|_| ()).map_err(|e| self.map_sqlite_err(e))?;
         }
-        let immediate = reserve_writer || self.tx_staged_ops.iter().any(|op| matches!(op, StagedTxOp::Write(_)));
+        let immediate = reserve_writer || self.tx_resources.staged_ops.iter().any(|op| matches!(op, StagedTxOp::Write(_)));
         retry_busy_cancellable(&self.cancel_flag, || self.begin_storage(immediate))
             .map_err(|e| self.map_sqlite_err(e))?;
-        self.tx_sqlite_active = true;
+        self.transaction.storage_started();
         // The SQLite transaction is fresh. On replay failure discard the entire
         // prefix and keep the original queue, including named savepoints.
         if let Err(error) = self.replay_staged_ops() {
             if !self.conn.is_autocommit()
                 && let Err(cleanup) = self.conn.execute_batch("ROLLBACK")
             {
-                self.xact_uncommittable = true;
-                self.tx_sqlite_active = !self.conn.is_autocommit();
+                self.transaction.doom();
+                if self.conn.is_autocommit() { self.transaction.storage_ended(); }
                 return Err(self.map_sqlite_err(cleanup));
             }
-            self.tx_sqlite_active = false;
+            self.transaction.storage_ended();
             return Err(error);
         }
-        self.tx_staged_ops.clear();
+        self.tx_resources.staged_ops.clear();
         Ok(())
     }
 
@@ -2041,7 +2038,7 @@ impl Session {
     }
 
     fn replay_staged_ops(&self) -> Result<(), SqlError> {
-        for op in &self.tx_staged_ops {
+        for op in &self.tx_resources.staged_ops {
             match op {
                 StagedTxOp::Savepoint(slot) => self.create_storage_mark(*slot)?,
                 StagedTxOp::Write(w) => {
@@ -2057,8 +2054,8 @@ impl Session {
     pub(super) fn can_stage_tx_write(&self, bound: &pockettsql_binder::BoundWrite) -> Option<(i64, String)> {
         // Counting matching rows cannot validate runtime assignments.
         if !bound.assignments_fit || bound.has_volatile_sysvar
-            || self.trancount <= 0
-            || self.tx_sqlite_active
+            || self.transaction.depth() <= 0
+            || self.transaction.storage_active()
             || self.trigger_depth > 0
             || !bound.output_columns.is_empty()
             || bound.track_identity
@@ -2122,7 +2119,7 @@ impl Session {
         // write is an UPDATE/DELETE, materialize first so predicates observe uncommitted rows.
         if (is_update || is_delete)
             && self
-                .tx_staged_ops
+                .tx_resources.staged_ops
                 .iter()
                 .any(|op| matches!(op, StagedTxOp::Write(w) if w.target_oid == oid))
         {
@@ -2349,9 +2346,9 @@ mod tests {
             if materialized {
                 s.materialize_tx_to_sqlite().unwrap();
             }
-            s.xact_uncommittable = true;
+            s.transaction.doom();
             s.reset_connection(true).unwrap();
-            assert!(s.xact_uncommittable);
+            assert!(s.transaction.doomed());
             assert_eq!(s.save_tx("d").unwrap_err().number, 3930);
             assert_eq!(s.begin_tx().unwrap_err().number, 3930);
             assert_eq!(s.commit_tx().unwrap_err().number, 3930);
@@ -2359,7 +2356,7 @@ mod tests {
                 assert_eq!(s.rollback_tx(Some(name)).unwrap_err().number, number);
             }
             assert_eq!(s.trancount(), 1);
-            assert_eq!(s.tx_sqlite_active, materialized);
+            assert_eq!(s.transaction.storage_active(), materialized);
             s.rollback_tx(Some("Root")).unwrap();
             s.begin_tx().unwrap();
             assert_eq!(s.rollback_tx(Some("c")).unwrap_err().number, 6401);
@@ -2391,14 +2388,14 @@ mod tests {
         let engine = crate::Engine::new(pockettsql_catalog::Instance::in_memory().unwrap());
         let mut s = engine.open_session("master", "sa").unwrap();
         s.execute_batch("CREATE TABLE Replay(v INT); BEGIN TRAN; INSERT Replay VALUES(1); INSERT Replay VALUES(2)").unwrap();
-        assert_eq!(s.tx_staged_ops.len(), 2);
-        let StagedTxOp::Write(second) = &mut s.tx_staged_ops[1] else { panic!() };
+        assert_eq!(s.tx_resources.staged_ops.len(), 2);
+        let StagedTxOp::Write(second) = &mut s.tx_resources.staged_ops[1] else { panic!() };
         let original = std::mem::replace(&mut second.bound.sql, "INSERT INTO missing VALUES(2)".into());
         assert!(s.commit_tx().is_err());
-        assert_eq!(s.trancount, 1);
+        assert_eq!(s.trancount(), 1);
         assert!(s.conn.is_autocommit());
         assert!(s.commit_tx().is_err());
-        let StagedTxOp::Write(second) = &mut s.tx_staged_ops[1] else { panic!() };
+        let StagedTxOp::Write(second) = &mut s.tx_resources.staged_ops[1] else { panic!() };
         second.bound.sql = original;
         s.commit_tx().unwrap();
         let out = s.execute_batch("SELECT v FROM Replay ORDER BY v").unwrap();

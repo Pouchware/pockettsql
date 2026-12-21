@@ -102,7 +102,7 @@ impl Session {
                         // Replay must stop before a subsequent COMMIT can
                         // expose a prefix of a failed journal entry.
                         && !(self.archiving_suppressed && self.replication_suppressed)
-                        && failure.disposition == super::failure::Disposition::Continue
+                        && failure.disposition == super::transaction::failure::Disposition::Continue
                     {
                         outputs.push(ExecOutput::Error(e));
                         pc += 1;
@@ -201,7 +201,7 @@ impl Session {
             }),
             _ => false,
         };
-        if self.xact_uncommittable {
+        if self.transaction.doomed() {
             let writes_log = matches!(
                 stmt,
                 Stmt::Insert(_)
@@ -256,7 +256,7 @@ impl Session {
                 req_perm,
             )?;
         }
-        if self.trancount == 0 {
+        if self.transaction.depth() == 0 {
             self.runtime.write().current_tx_id = self.instance.allocate_tx_id();
         }
         let target = match stmt {
@@ -277,7 +277,7 @@ impl Session {
             let oid = self.find_table_cached(name.schema_name().unwrap_or("dbo"), name.table_name())?
                 .map(|t| t.object_id);
             self.instance.lock_manager.begin_schema_change(
-                self.session_id, key, self.tx_savepoints.len(), self.lock_wait(), oid,
+                self.session_id, key, self.transaction.mark_count(), self.lock_wait(), oid,
             )?
         } else {
             None
@@ -300,7 +300,7 @@ impl Session {
             self.invalidate_db_schema();
         }
         if let Some(key) = acquired
-            && (self.trancount == 0 || res.is_err())
+            && (self.transaction.depth() == 0 || res.is_err())
         {
             self.instance.lock_manager.release_schema_change(self.session_id, key);
         }
@@ -313,7 +313,7 @@ impl Session {
         if name.eq_ignore_ascii_case(&self.current_db_cached) {
             return Ok(());
         }
-        if self.trancount > 0 || self.tx_sqlite_active {
+        if self.transaction.depth() > 0 || self.transaction.storage_active() {
             return Err(SqlError::new(50000, 16, 1,
                 "Switching databases inside a transaction is not supported by PocketTSQL."));
         }
@@ -366,7 +366,7 @@ impl Session {
             return Err(SqlError::cancelled());
         }
         if !(self.showplan_text || self.showplan_xml || self.showplan_all)
-            && self.implicit_transactions && self.trancount == 0 && stmt_starts_implicit_tx(stmt) {
+            && self.implicit_transactions && self.transaction.depth() == 0 && stmt_starts_implicit_tx(stmt) {
             self.begin_tx()?;
             // Implicit BEGIN has no SQL text in the enclosing request.
             if self.in_execute_batch && self.replay_enabled() {
@@ -375,7 +375,7 @@ impl Session {
         }
         // SQLite TEMP writes need rollback scope, but reserving the main
         // writer here would block unrelated DDL on every other connection.
-        if self.trancount > 0 && !self.tx_sqlite_active {
+        if self.transaction.depth() > 0 && !self.transaction.storage_active() {
             let target = match stmt {
                 Stmt::Insert(i) => Some(&i.table),
                 Stmt::Update(u) => Some(&u.target),
@@ -387,8 +387,8 @@ impl Session {
                 self.materialize_storage(false)?;
             }
         }
-        if self.trancount > 0
-            && !self.tx_sqlite_active
+        if self.transaction.depth() > 0
+            && !self.transaction.storage_active()
             && !matches!(
                 stmt,
                 Stmt::Select(_)
@@ -1025,15 +1025,15 @@ impl Session {
         let eff_sel = sel_rewritten.as_ref().unwrap_or(sel);
         if let Some(dest) = sel.body.into_target() {
             let result = self.acquire_select_logical_locks(eff_sel).and_then(|()| {
-                if self.trancount > 0 && !self.tx_sqlite_active {
+                if self.transaction.depth() > 0 && !self.transaction.storage_active() {
                     self.materialize_tx_to_sqlite()?;
                 }
                 self.exec_select_into(eff_sel, dest, outputs)
             });
             self.drop_mstvf_temps(&mstvf_temps);
             result?;
-            if self.trancount > 0 {
-                self.tx_has_writes = true;
+            if self.transaction.depth() > 0 {
+                self.transaction.mark_write();
             }
             return Ok(FlowSignal::None);
         }
@@ -1042,7 +1042,7 @@ impl Session {
         let planner_cfg = pockettsql_planner::PlannerConfig {
             parallel_db_path: self.instance.parallel_read_db_path(&self.current_db()),
             maxdop: eff_sel.query_hints.maxdop.unwrap_or(0) as usize,
-            trancount: self.trancount,
+            trancount: self.transaction.depth(),
             force_for_showplan: false,
             work_mem_bytes: self.metrics.work_mem_bytes.load(Ordering::Relaxed),
         };
@@ -1061,7 +1061,7 @@ impl Session {
         }
 
         let mut rs_opt = if !self.fmtonly
-            && self.tx_staged_ops.is_empty()
+            && !self.has_staged_ops()
             && !self.has_nondefault_planner_set_options()
         {
             match pockettsql_planner::try_plan_and_execute(
@@ -1462,7 +1462,7 @@ impl Session {
                     }
                 }
                 if let Some(enc_on) = encryption {
-                    if self.trancount != 0 {
+                    if self.transaction.depth() != 0 {
                         return Err(SqlError::new(226, 16, 6,
                             "ALTER DATABASE statement not allowed within multi-statement transaction."));
                     }

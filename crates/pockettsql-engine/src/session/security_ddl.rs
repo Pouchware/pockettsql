@@ -576,7 +576,7 @@ impl Session {
                     sqlite_ident(&meta.physical_name)
                 ))
                 .map_err(|e| self.map_sqlite_err(e))?;
-            if self.tx_sqlite_active && key.starts_with('#') {
+            if self.transaction.storage_active() && key.starts_with('#') {
                 self.dropped_temps.insert(meta.physical_name.clone(), meta.clone());
             }
             self.temp_tables.remove(&key);
@@ -1093,7 +1093,7 @@ impl Session {
     }
 
     pub(super) fn has_any_disabled_clustered_cached(&self) -> bool {
-        if self.tx_had_ddl {
+        if self.transaction.schema_changed() {
             return self
                 .conn
                 .prepare_cached(

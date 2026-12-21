@@ -751,7 +751,7 @@ impl Session {
         let owner = if lock_owner_str.eq_ignore_ascii_case("Session") {
             LockOwner::Session(self.session_id)
         } else {
-            if self.trancount <= 0 {
+            if self.transaction.depth() <= 0 {
                 return Err(SqlError::new(
                     3989,
                     16,

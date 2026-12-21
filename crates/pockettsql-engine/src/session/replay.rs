@@ -150,7 +150,7 @@ impl Session {
         if !self.archiving_suppressed
             || !self.replication_suppressed
             || self.pending_bulk.is_some()
-            || self.trancount != 0
+            || self.transaction.depth() != 0
             || !self.conn.is_autocommit()
         {
             return Err(SqlError::internal("Replay requires an idle replay session"));
@@ -179,7 +179,7 @@ impl Session {
         };
         if result.is_err() {
             self.cancel_pending_bulk();
-            if self.trancount > 0 {
+            if self.transaction.depth() > 0 {
                 self.rollback_after_error()?;
             }
         }
@@ -196,7 +196,7 @@ impl Session {
                 return Err(error);
             }
         }
-        if self.trancount != 0
+        if self.transaction.depth() != 0
             || self.conn.is_autocommit() == self.replica_boundary
             || self.pending_bulk.is_some()
         {
@@ -252,7 +252,7 @@ impl Session {
             && !self.in_execute_batch
             && !self.replication_suppressed
             && self.instance.has_replication_hook()
-            && self.trancount == 0
+            && self.transaction.depth() == 0
             && !self.implicit_transactions
             && !self.skips_request(parsed)
             && local_batch(parsed)
@@ -283,7 +283,7 @@ impl Session {
     // are retained counters. Replaying the original DML as well would
     // allocate twice, or even publish rows from a split request.
     pub(super) fn rolled_back_request(&self, parsed: &ParsedBatchEntry, entry_depth: i32) -> bool {
-        if self.trancount != 0 {
+        if self.transaction.depth() != 0 {
             return false;
         }
         let mut depth = entry_depth;
@@ -321,7 +321,7 @@ impl Session {
     }
 
     fn has_terminal_commit(&self, parsed: &ParsedBatchEntry, tail: fn(&Stmt) -> bool) -> bool {
-        let mut depth = self.trancount;
+        let mut depth = self.transaction.depth();
         let mut statements = parsed.batches.iter().flat_map(|b| &b.statements);
         while let Some(stmt) = statements.next() {
             match stmt {
@@ -383,7 +383,7 @@ impl Session {
         completed: usize,
         entry_depth: i32,
     ) -> Result<(), SqlError> {
-        if self.xact_uncommittable || (entry_depth > 0 && self.trancount == 0) {
+        if self.transaction.doomed() || (entry_depth > 0 && self.transaction.depth() == 0) {
             return Ok(());
         }
         let statements = || parsed.batches.iter().flat_map(|b| b.statements.iter());
@@ -397,14 +397,14 @@ impl Session {
         let control = prefix.any(|s| matches!(s, Stmt::BeginTran { .. } | Stmt::SaveTran { .. }
             | Stmt::CommitTran { .. } | Stmt::RollbackTran { .. }));
         // A rollback must never be serialized as a successful prefix.
-        if self.trancount == 0 && (control || self.implicit_transactions) {
+        if self.transaction.depth() == 0 && (control || self.implicit_transactions) {
             return Ok(());
         }
         // An incomplete compound statement may itself have executed writes.
         // Do not guess which nested operations succeeded.
-        if self.trancount > 0 && statements().nth(completed).is_some_and(|s| !local_statement(s)
+        if self.transaction.depth() > 0 && statements().nth(completed).is_some_and(|s| !local_statement(s)
             && crate::engine::stmt_contains_write(s)) {
-            self.xact_uncommittable = true;
+            self.transaction.doom();
             return Err(SqlError::internal("Cannot journal a partially executed compound statement. Roll back the transaction."));
         }
         if !writes && !control {
@@ -424,8 +424,8 @@ impl Session {
         })();
         if result.is_ok() && self.replica_boundary && writes {
             self.approved_prefix = true;
-        } else if result.is_err() && self.trancount > 0 {
-            self.xact_uncommittable = true;
+        } else if result.is_err() && self.transaction.depth() > 0 {
+            self.transaction.doom();
         }
         result
     }
@@ -436,7 +436,7 @@ impl Session {
         sql: &str,
         writes: bool,
     ) -> Result<(), SqlError> {
-        if self.trancount == 0 && self.journal.sql.is_empty() {
+        if self.transaction.depth() == 0 && self.journal.sql.is_empty() {
             return if writes {
                 self.publish_write(db, sql)
             } else {
@@ -453,7 +453,7 @@ impl Session {
         pending.sql.push_str(sql);
         exit_mode.reset_after_request(&mut pending.sql);
         pending.writes |= writes;
-        if self.trancount == 0 {
+        if self.transaction.depth() == 0 {
             let ready = std::mem::take(&mut self.journal);
             if ready.writes {
                 self.publish_write(&ready.db, &ready.sql)?;

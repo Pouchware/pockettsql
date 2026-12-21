@@ -146,7 +146,7 @@ impl Session {
             .map_err(|_| SqlError::arithmetic_overflow("SELECT INTO row count exceeds INT."))?;
         let dest_name = dest.table_name();
         if dest.parts.len() == 1 && dest_name.starts_with("##") {
-            if self.trancount > 0 || self.replica_boundary {
+            if self.transaction.depth() > 0 || self.replica_boundary {
                 return Err(SqlError::internal("Transactional SELECT INTO a global temporary table is unsupported."));
             }
             let runtime = Arc::new(RwLock::new(SessionRuntimeInfo::new("tempdb", &self.runtime.read().login_name)));
@@ -413,7 +413,7 @@ impl Session {
             proc_vars.insert(p.name.to_ascii_lowercase(), (p.sql_type.clone(), val));
         }
 
-        if !cached && !self.tx_had_ddl {
+        if !cached && !self.transaction.schema_changed() {
             self.pdef_cache.publish_signature(key, BoundSignature::Procedure(Arc::clone(&batch)));
         }
         let at_keys: Vec<String> = self
@@ -466,7 +466,7 @@ impl Session {
         let proc_schema = cp.name.schema_name().unwrap_or("dbo").to_string();
         let prev_chain = self.ownership_chain_schema.replace(proc_schema);
         let prev_scope_id = self.scope_identity.take();
-        let entry_trancount = self.trancount;
+        let entry_trancount = self.transaction.depth();
         let saved_set = (
             self.nocount,
             self.xact_abort,
@@ -916,7 +916,7 @@ impl Session {
             if ins.columns.iter().any(|c| c.eq_ignore_ascii_case(&id_col.name)) {
                 explicit_id_col = Some(id_col.clone());
             } else if resolved.custom_identity().is_some() {
-                if !self.tx_staged_ops.is_empty() {
+                if self.has_staged_ops() {
                     self.materialize_tx_to_sqlite()?;
                 }
                 generated_identity = Some((id_col.name.clone(), self.identity_range_in(resolved.object_id, id_col, target.attached_catalog.as_deref())?));
@@ -1761,7 +1761,7 @@ impl Session {
             } => {
                 let db = database.clone().unwrap_or_else(|| self.current_db());
                 if *table_results {
-                    let rows = if self.trancount > 0 {
+                    let rows = if self.transaction.depth() > 0 {
                         vec![vec![
                             SqlValue::String("OLDACT_SPID".into()),
                             SqlValue::String(self.session_id.to_string()),
@@ -1777,7 +1777,7 @@ impl Session {
                         rows,
                     }));
                 } else if !*no_infomsgs {
-                    if self.trancount > 0 {
+                    if self.transaction.depth() > 0 {
                         outputs.push(ExecOutput::Message(format!(
                             "Transaction information for database '{db}'.\nOldest active transaction:\n    SPID (server process ID): {}",
                             self.session_id

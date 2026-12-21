@@ -13,8 +13,8 @@ pub enum Change {
 pub struct Trace {
     pub initially_active: bool,
     pub events: Vec<(usize, Change, [u8; 8])>,
-    pub(super) position: usize,
-    pub(super) base: usize,
+    pub(in crate::session) position: usize,
+    pub(in crate::session) base: usize,
 }
 
 impl Session {
@@ -35,7 +35,7 @@ impl Session {
 
     pub fn observe_transactions(&mut self) {
         self.transaction_trace = Some(Trace {
-            initially_active: self.trancount != 0,
+            initially_active: self.transaction.depth() != 0,
             ..Trace::default()
         });
     }
@@ -44,7 +44,7 @@ impl Session {
         self.transaction_trace.take().unwrap_or_default()
     }
 
-    pub(super) fn record_transaction(&mut self, change: Change) {
+    pub(in crate::session) fn record_transaction(&mut self, change: Change) {
         if let Some(trace) = &mut self.transaction_trace {
             let descriptor = self.runtime.read().current_tx_id.to_le_bytes();
             trace.events.push((trace.position, change, descriptor));
@@ -58,7 +58,7 @@ impl Session {
         initial: [u8; 8],
         outputs: &mut [super::ExecOutput],
     ) -> Result<(), super::SqlError> {
-        if self.trancount == 0 || self.transaction_descriptor() == initial {
+        if self.transaction.depth() == 0 || self.transaction_descriptor() == initial {
             return Ok(());
         }
         use pockettsql_types::error::ErrorOrigin;
@@ -91,6 +91,6 @@ impl Session {
     }
 
     pub fn can_execute_without_transaction(&self) -> bool {
-        self.trancount == 0 && !self.implicit_transactions
+        self.transaction.depth() == 0 && !self.implicit_transactions
     }
 }

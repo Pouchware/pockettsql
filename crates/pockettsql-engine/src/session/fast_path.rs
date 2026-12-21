@@ -84,9 +84,9 @@ impl Session {
             || self.instance.lock_manager.has_holders()
             || self.textsize < 2_147_483_647
             || self.implicit_transactions
-            || self.trancount != 0
-            || self.tx_had_ddl
-            || !self.tx_staged_ops.is_empty()
+            || self.transaction.depth() != 0
+            || self.transaction.schema_changed()
+            || self.has_staged_ops()
             || self.has_nondefault_planner_set_options()
             || self.isolation_level != IsolationLevel::ReadCommitted
             || !self.user_stack.is_empty()
@@ -408,8 +408,8 @@ impl Session {
         };
 
         if self.read_snap_allowed
-            && self.trancount == 0
-            && !self.tx_sqlite_active
+            && self.transaction.depth() == 0
+            && !self.transaction.storage_active()
             && self.local_plan_l1[l1_idx].plan.parallel_agg.is_some()
         {
             let plan = Arc::clone(&self.local_plan_l1[l1_idx].plan);
@@ -604,9 +604,9 @@ impl Session {
             || self.lock_timeout_ms >= 0
             || self.instance.lock_manager.has_holders()
             || self.instance.snapshot_manager.has_snapshot_activity()
-            || self.trancount != 0
-            || self.tx_had_ddl
-            || !self.tx_staged_ops.is_empty()
+            || self.transaction.depth() != 0
+            || self.transaction.schema_changed()
+            || self.has_staged_ops()
             || self.xact_abort
             || self.has_nondefault_planner_set_options()
             || self.identity_insert_table.is_some()

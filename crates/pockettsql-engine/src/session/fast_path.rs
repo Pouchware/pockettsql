@@ -6,11 +6,7 @@ impl Session {
         if let Some(cached) = self.pdef_cache.get(pdef_trimmed) {
             return Ok(cached);
         }
-        let decl_sql = format!("DECLARE {pdef_trimmed}");
-        let decl_batch = parse_batch(&decl_sql)?;
-        let [Stmt::Declare(declarations)] = decl_batch.statements.as_slice() else {
-            return Err(SqlError::syntax("Expected a parameter declaration list.", 1));
-        };
+        let declarations = pockettsql_parser::parser::parse_parameter_list(pdef_trimmed)?;
         let mut vec_decls = Vec::with_capacity(declarations.len());
         let mut names = std::collections::HashSet::new();
         for vd in declarations {
@@ -20,7 +16,7 @@ impl Session {
                     "The variable name '@{}' has already been declared. Variable names must be unique within a query batch or stored procedure.", vd.name
                 )));
             }
-            // Cache syntax only. DECLARE stores alias candidates separately
+            // Cache syntax only. Parameters store alias candidates separately
             // from the scalar placeholder. Never cache a database's base type.
             let sql_type = match &vd.table_type {
                 Some(obj) => SqlType::UserDefined(Box::new(obj.display())),
@@ -30,7 +26,8 @@ impl Session {
                 orig_name: Box::from(vd.name.as_str()),
                 name_lower: name_lower.into_boxed_str(),
                 sql_type,
-                default_init: vd.init.clone(),
+                default_init: vd.default,
+                is_output: vd.is_output,
             });
         }
         let arc: Arc<[CachedVarDecl]> = Arc::from(vec_decls);

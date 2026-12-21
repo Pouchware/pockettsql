@@ -280,6 +280,7 @@ impl Session {
             &cf.name.display(), &cf.params, |p| &p.name, params, super::rpc_arguments::rpc_name,
             |_| None,
         )?;
+        bindings.check_directions(&cf.params, params, |p| (&p.name, p.is_output))?;
         let mut final_raw_args = Vec::with_capacity(cf.params.len());
         for (i, dp) in cf.params.iter().enumerate() {
             if let Some(index) = bindings.position(i) {
@@ -365,6 +366,7 @@ impl Session {
             &procedure, &cp.params, |p| &p.name, params, super::rpc_arguments::rpc_name,
             |p| (p.default.is_none() && !p.is_cursor && p.table_type.is_none()).then(|| missing(&p.name)),
         )?;
+        bindings.check_directions(&cp.params, params, |p| (&p.name, p.is_output))?;
         let mut proc_vars: HashMap<String, (SqlType, SqlValue)> = HashMap::new();
         let mut proc_cursor_vars: HashMap<String, Option<CursorState>> = HashMap::new();
         let mut tvp_payloads: Vec<(String, ObjectName, Option<&RpcParam>)> = Vec::new();

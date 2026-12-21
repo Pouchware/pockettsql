@@ -10,6 +10,16 @@ pub use parser::{parse_batch, parse_batches, parse_batches_with_options, parse_o
 #[cfg(test)]
 mod tests {
     #[test]
+    fn parameter_direction_belongs_to_signatures_only() {
+        let params = super::parser::parse_parameter_list(
+            "@input int, @a varchar(20) OUT, @b decimal(10,2) OUTPUT",
+        ).unwrap();
+        assert_eq!(params.iter().map(|p| p.is_output).collect::<Vec<_>>(), [false, true, true]);
+        assert!(super::parser::parse_parameter_list("@a int; SELECT 1").is_err());
+        assert!(super::parse_batch("DECLARE @a int OUTPUT").is_err());
+    }
+
+    #[test]
     fn persisted_object_names_round_trip_without_losing_parts() {
         for text in ["[dbo.Target]", "db..t", "dbo.[x]]y]", "[a.b].[ c ].[d]]e.f]", "[server].[db].[schema].[table]"] {
             let name = super::parse_object_name(text).unwrap();

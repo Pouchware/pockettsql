@@ -10,6 +10,18 @@ mod dml;
 mod expr;
 mod select;
 
+/// Parse a dynamic SQL signature with the same direction and type syntax
+/// as a procedure. Never interpret it as a batch of local declarations.
+pub fn parse_parameter_list(input: &str) -> Result<Vec<ProcParam>, SqlError> {
+    let mut parser = Parser::new(input, tokenize(input)?);
+    let declarations = parser.parse_formal_parameters()?;
+    parser.skip_semicolons();
+    if !parser.is_eof() {
+        return Err(parser.unexpected());
+    }
+    Ok(declarations)
+}
+
 pub fn parse_batches(input: &str) -> Result<Vec<Batch>, SqlError> {
     parse_batches_with_options(input, true)
 }

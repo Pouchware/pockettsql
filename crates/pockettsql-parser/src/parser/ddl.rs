@@ -1756,67 +1756,73 @@ impl<'a> Parser<'a> {
         }))
     }
 
+    pub(super) fn parse_formal_parameters(&mut self) -> Result<Vec<ProcParam>, SqlError> {
+        let mut params = Vec::new();
+        loop {
+            let pname = match self.advance() {
+                Some(Token {
+                    kind: TokenKind::Var(v),
+                    ..
+                }) => v.clone(),
+                _ => return Err(self.unexpected()),
+            };
+            let _ = self.eat_kw("AS");
+            let mut is_cursor = false;
+            let (sql_type, table_type) = if self.eat_kw("CURSOR") {
+                is_cursor = true;
+                let _ = self.eat_kw("VARYING");
+                (SqlType::NVarChar(None), None)
+            } else {
+                let saved = self.pos;
+                match self.parse_sql_type() {
+                    Ok(ty) => (ty, None),
+                    Err(_) => {
+                        self.pos = saved;
+                        (SqlType::NVarChar(None), Some(self.parse_object_name()?))
+                    }
+                }
+            };
+            if !is_cursor {
+                let _ = self.eat_kw("VARYING");
+                if self.eat_kw("NOT") {
+                    self.expect_kw("NULL")?;
+                } else {
+                    let _ = self.eat_kw("NULL");
+                }
+            }
+            let default = if !is_cursor && self.eat_tok(&TokenKind::Eq) {
+                Some(self.parse_expr()?)
+            } else {
+                None
+            };
+            let mut is_output = self.eat_kw("OUTPUT") || self.eat_kw("OUT");
+            let is_readonly = self.eat_kw("READONLY");
+            if !is_output {
+                is_output = self.eat_kw("OUTPUT") || self.eat_kw("OUT");
+            }
+            params.push(ProcParam {
+                name: pname,
+                sql_type,
+                default,
+                is_output,
+                table_type,
+                is_readonly,
+                is_cursor,
+            });
+            if !self.eat_tok(&TokenKind::Comma) {
+                break;
+            }
+        }
+        Ok(params)
+    }
+
     pub(super) fn parse_procedure_def(&mut self, start_tok_idx: usize, or_alter: bool) -> Result<Stmt, SqlError> {
         let name = self.parse_object_name()?;
         let has_parens = self.eat_tok(&TokenKind::LParen);
         let mut params = Vec::new();
         if has_parens || matches!(self.peek(), Some(Token { kind: TokenKind::Var(_), .. })) {
             if !(has_parens && self.check_tok(&TokenKind::RParen)) {
-                loop {
-                    let pname = match self.advance() {
-                        Some(Token {
-                            kind: TokenKind::Var(v),
-                            ..
-                        }) => v.clone(),
-                        _ => return Err(self.unexpected()),
-                    };
-                    let _ = self.eat_kw("AS");
-                    let mut is_cursor = false;
-                    let (sql_type, table_type) = if self.eat_kw("CURSOR") {
-                        is_cursor = true;
-                        let _ = self.eat_kw("VARYING");
-                        (SqlType::NVarChar(None), None)
-                    } else {
-                        let saved = self.pos;
-                        match self.parse_sql_type() {
-                            Ok(ty) => (ty, None),
-                            Err(_) => {
-                                self.pos = saved;
-                                (SqlType::NVarChar(None), Some(self.parse_object_name()?))
-                            }
-                        }
-                    };
-                    if !is_cursor {
-                        let _ = self.eat_kw("VARYING");
-                        if self.eat_kw("NOT") {
-                            self.expect_kw("NULL")?;
-                        } else {
-                            let _ = self.eat_kw("NULL");
-                        }
-                    }
-                    let default = if !is_cursor && self.eat_tok(&TokenKind::Eq) {
-                        Some(self.parse_expr()?)
-                    } else {
-                        None
-                    };
-                    let mut is_output = self.eat_kw("OUTPUT") || self.eat_kw("OUT");
-                    let is_readonly = self.eat_kw("READONLY");
-                    if !is_output {
-                        is_output = self.eat_kw("OUTPUT") || self.eat_kw("OUT");
-                    }
-                    params.push(ProcParam {
-                        name: pname,
-                        sql_type,
-                        default,
-                        is_output,
-                        table_type,
-                        is_readonly,
-                        is_cursor,
-                    });
-                    if !self.eat_tok(&TokenKind::Comma) {
-                        break;
-                    }
-                }
+                params = self.parse_formal_parameters()?;
             }
             if has_parens {
                 self.expect_tok(&TokenKind::RParen)?;

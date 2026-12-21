@@ -1,0 +1,130 @@
+using Microsoft.Data.SqlClient;
+using Xunit;
+
+namespace DotnetCompat;
+
+public sealed partial class TypedOracleTests
+{
+    [Fact]
+    public async Task NamedTransactions()
+    {
+        await using var local = new SqlConnection(fx.ConnectionString(encrypt:false, pooling:false));
+        await local.OpenAsync();
+        await using var reference = ReferenceConnection() is string cs ? new SqlConnection(cs) : null;
+        await OpenArithmeticReference(reference);
+        if (reference != null) await Execute(reference, "USE tempdb");
+        var table = "dbo.Marks_" + Guid.NewGuid().ToString("N");
+
+        async Task<List<string>> Observe(SqlConnection conn)
+        {
+            var events = new List<string>();
+            await Execute(conn, $"CREATE TABLE {table}(id INT NOT NULL)");
+            async Task Step(string sql)
+            {
+                try { events.Add("ok " + await Execute(conn, sql)); }
+                catch (SqlException e) { events.Add($"error {e.Number} {e.Class} {e.State}"); }
+            }
+            async Task CaptureState()
+            {
+                var snapshot = await ReadApplyRows(conn,
+                    $"SELECT @@TRANCOUNT AS depth,XACT_STATE() AS state,COUNT(*) AS n, SUM(id) AS total FROM {table}");
+                events.Add(snapshot.Rows);
+            }
+            try
+            {
+                foreach (var isolation in new[] { "READ COMMITTED", "SERIALIZABLE" })
+                foreach (var (root, mark, target) in new[] {
+                    ("Root","Mark","root"), ("Root","Mark","Root"),
+                    ("Root","Root","Root"), ("Root","Mark","mark"),
+                    ("Root","[Ä]","[ä]"), ("Root","[Mark ]","Mark"),
+                    ("Root","[@mark]","[@mark]"), ("[@root]","Mark","[@root]"),
+                    ("Root","Mark","InnerTx"), ("Root","Mark","Absent"),
+                })
+                {
+                    events.Add($"{isolation} {root} {mark} {target}");
+                    await Execute(conn, $"SET TRANSACTION ISOLATION LEVEL {isolation}");
+                    await Step($"BEGIN TRAN {root}");
+                    await Step($"INSERT {table} VALUES (1)");
+                    await Step($"SAVE TRAN {mark}");
+                    await Step("BEGIN TRAN InnerTx");
+                    await Step($"INSERT {table} VALUES (2)");
+                    await Step($"SAVE TRAN {mark}");
+                    await Step($"INSERT {table} VALUES (4)");
+                    await Step($"ROLLBACK TRAN {target}");
+                    await CaptureState();
+                    var full = target == root && mark != root;
+                    var missing = target is "root" or "InnerTx" or "Absent";
+                    Assert.Equal(missing ? "error 6401 16 1" : "ok -1", events[^2]);
+                    Assert.Equal(full ? "[[0,1,0,null]]" : missing ? "[[2,1,3,7]]" : "[[2,1,2,3]]", events[^1]);
+                    await Execute(conn, "IF @@TRANCOUNT > 0 ROLLBACK");
+                    await CaptureState();
+                    Assert.Equal("[[0,1,0,null]]", events[^1]);
+                    Assert.Equal("[[0,0]]", (await ReadApplyRows(conn, "SELECT @@TRANCOUNT AS d,XACT_STATE() AS s")).Rows);
+                    await Execute(conn, $"DELETE FROM {table}");
+                }
+            }
+            finally
+            {
+                await Execute(conn, "IF @@TRANCOUNT > 0 ROLLBACK");
+                await Execute(conn, $"DROP TABLE IF EXISTS {table}");
+            }
+            return events;
+        }
+        var expected = reference == null ? null : await Observe(reference);
+        var actual = await Observe(local);
+        if (expected != null)
+        {
+            var diffs = actual.Select((v,i) => v == expected[i] ? "" :
+                $"{actual[i-i%11]} step {i%11} {v} expected {expected[i]}").Where(v => v != "");
+            Assert.True(expected.SequenceEqual(actual), string.Join("\n",diffs));
+        }
+    }
+
+    [Fact]
+    public async Task NamedTransactionsVariableDomains()
+    {
+        await using var local = new SqlConnection(fx.ConnectionString(encrypt:false, pooling:false));
+        await local.OpenAsync();
+        await using var reference = ReferenceConnection() is string cs ? new SqlConnection(cs) : null;
+        await OpenArithmeticReference(reference);
+        const string prefix = "abcdefghijklmnopqrstuvwxyzABCDEF";
+        foreach (var conn in new[] { reference, local })
+        {
+            if (conn == null) continue;
+            await Execute(conn, "CREATE TABLE #Marks(i int)");
+            try
+            {
+                foreach (var verb in new[] { "BEGIN", "SAVE", "ROLLBACK", "COMMIT" })
+                {
+                    var invalid = $"INSERT #Marks VALUES (7); {verb} TRAN {prefix}x";
+                    var error = await Assert.ThrowsAsync<SqlException>(() => Execute(conn,invalid));
+                    Assert.Equal((103,15,2), (error.Number,(int)error.Class,(int)error.State));
+                    Assert.Equal("[]", (await ReadApplyRows(conn,"SELECT i FROM #Marks")).Rows);
+                }
+                foreach (var (value, target, depth) in new[] {
+                    ("NULL", "@n", 0), ("N'NULL'", "@n", 1),
+                    ("N' Root'", "[ Root]", 1), ($"N'{prefix}x'", prefix, 1)
+                })
+                {
+                    await Execute(conn, $"DECLARE @n nvarchar(80)={value}; BEGIN TRAN; INSERT #Marks VALUES (1); SAVE TRAN @n; INSERT #Marks VALUES (2); ROLLBACK TRAN {target}");
+                    Assert.Equal($"[[{depth}]]", (await ReadApplyRows(conn,"SELECT @@TRANCOUNT AS d")).Rows);
+                    Assert.Equal(depth == 0 ? "[]" : "[[1]]", (await ReadApplyRows(conn,"SELECT i FROM #Marks")).Rows);
+                    if (depth > 0) await Execute(conn, "ROLLBACK");
+                }
+                await Execute(conn, "BEGIN TRAN; INSERT #Marks VALUES (1)");
+                foreach (var (declaration, number, state) in new[] { ("int=123",3914,0), ("nvarchar(32)=N''",6401,2) })
+                {
+                    var error = await Assert.ThrowsAsync<SqlException>(() =>
+                        Execute(conn,$"DECLARE @n {declaration}; ROLLBACK TRAN @n"));
+                    Assert.Equal((number,16,state),(error.Number,(int)error.Class,(int)error.State));
+                    Assert.Equal("[[1]]", (await ReadApplyRows(conn,"SELECT i FROM #Marks")).Rows);
+                }
+            }
+            finally
+            {
+                await Execute(conn, "IF @@TRANCOUNT > 0 ROLLBACK");
+                await Execute(conn, "DROP TABLE #Marks");
+            }
+        }
+    }
+}

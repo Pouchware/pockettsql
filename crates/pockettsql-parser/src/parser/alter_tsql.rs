@@ -1331,20 +1331,25 @@ impl<'a> Parser<'a> {
         Ok(Stmt::While { condition, body })
     }
 
+    fn parse_transaction_name(&mut self) -> Result<TransactionName, SqlError> {
+        if let Some(Token { kind: TokenKind::Var(v), .. }) = self.peek().cloned() {
+            self.advance();
+            return Ok(TransactionName::Variable(v));
+        }
+        let name = self.parse_identifier()?;
+        if name.encode_utf16().count() > 32 {
+            return Err(SqlError::new(103, 15, 2, format!(
+                "The identifier that starts with '{name}' is too long. Maximum length is 32."
+            )));
+        }
+        Ok(TransactionName::Identifier(name))
+    }
+
     pub(super) fn parse_begin(&mut self) -> Result<Stmt, SqlError> {
         self.expect_kw("BEGIN")?;
         if self.eat_kw("TRAN") || self.eat_kw("TRANSACTION") {
             let name = if !self.is_stmt_end() && !self.check_kw("WITH") {
-                if let Some(Token {
-                    kind: TokenKind::Var(v),
-                    ..
-                }) = self.peek().cloned()
-                {
-                    self.advance();
-                    Some(format!("@{v}"))
-                } else {
-                    Some(self.parse_identifier()?)
-                }
+                Some(self.parse_transaction_name()?)
             } else {
                 None
             };
@@ -1425,16 +1430,7 @@ impl<'a> Parser<'a> {
             return Ok(Stmt::CommitTran { name: None });
         }
         let name = if !self.is_stmt_end() && !self.check_kw("WITH") {
-            if let Some(Token {
-                kind: TokenKind::Var(v),
-                ..
-            }) = self.peek().cloned()
-            {
-                self.advance();
-                Some(format!("@{v}"))
-            } else {
-                Some(self.parse_identifier()?)
-            }
+            Some(self.parse_transaction_name()?)
         } else {
             None
         };
@@ -1460,16 +1456,7 @@ impl<'a> Parser<'a> {
             return Ok(Stmt::RollbackTran { name: None });
         }
         let name = if !self.is_stmt_end() {
-            if let Some(Token {
-                kind: TokenKind::Var(v),
-                ..
-            }) = self.peek().cloned()
-            {
-                self.advance();
-                Some(format!("@{v}"))
-            } else {
-                Some(self.parse_identifier()?)
-            }
+            Some(self.parse_transaction_name()?)
         } else {
             None
         };
@@ -1479,16 +1466,7 @@ impl<'a> Parser<'a> {
     pub(super) fn parse_save_tran(&mut self) -> Result<Stmt, SqlError> {
         self.expect_kw("SAVE")?;
         let _ = self.eat_kw("TRAN") || self.eat_kw("TRANSACTION");
-        let name = if let Some(Token {
-            kind: TokenKind::Var(v),
-            ..
-        }) = self.peek().cloned()
-        {
-            self.advance();
-            format!("@{v}")
-        } else {
-            self.parse_identifier()?
-        };
+        let name = self.parse_transaction_name()?;
         Ok(Stmt::SaveTran { name })
     }
 

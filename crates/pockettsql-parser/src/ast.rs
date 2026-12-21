@@ -51,6 +51,12 @@ impl ObjectName {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransactionName {
+    Identifier(String),
+    Variable(String),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 #[allow(clippy::large_enum_variant)]
 pub enum Stmt {
@@ -532,16 +538,16 @@ pub enum Stmt {
         catch_body: Vec<Stmt>,
     },
     BeginTran {
-        name: Option<String>,
+        name: Option<TransactionName>,
     },
     CommitTran {
-        name: Option<String>,
+        name: Option<TransactionName>,
     },
     RollbackTran {
-        name: Option<String>,
+        name: Option<TransactionName>,
     },
     SaveTran {
-        name: String,
+        name: TransactionName,
     },
     Exec(ExecStmt),
     Return(Option<Expr>),

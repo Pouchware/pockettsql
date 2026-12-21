@@ -929,7 +929,7 @@ impl Session {
             }
             Stmt::BeginTran { name } => {
                 let resolved = match name {
-                    Some(n) => Some(self.resolve_tran_name(n)?),
+                    Some(n) => self.resolve_tran_name(n)?,
                     None => None,
                 };
                 if self.trancount == 0 {
@@ -946,7 +946,11 @@ impl Session {
                 Ok(FlowSignal::None)
             }
             Stmt::RollbackTran { name } => {
-                if self.in_ddl_trigger && name.is_none() {
+                let resolved = match name {
+                    Some(n) => self.resolve_tran_name(n)?,
+                    None => None,
+                };
+                if self.in_ddl_trigger && resolved.is_none() {
                     self.ddl_trigger_rolled_back = true;
                     return Err(SqlError::new(
                         3609,
@@ -955,16 +959,12 @@ impl Session {
                         "The transaction ended in the trigger. The batch has been aborted.",
                     ));
                 }
-                let resolved = match name {
-                    Some(n) => Some(self.resolve_tran_name(n)?),
-                    None => None,
-                };
                 self.rollback_tx(resolved.as_deref())?;
                 Ok(FlowSignal::None)
             }
             Stmt::SaveTran { name } => {
                 let resolved = self.resolve_tran_name(name)?;
-                self.save_tx(&resolved)?;
+                self.save_tx(resolved.as_deref().unwrap_or(" "))?;
                 Ok(FlowSignal::None)
             }
             Stmt::Exec(exec_stmt) => {
@@ -1099,25 +1099,30 @@ impl Session {
         }
     }
 
-    fn resolve_tran_name(&self, raw: &str) -> Result<String, SqlError> {
-        if let Some(var_name) = raw.strip_prefix('@') {
-            let key = var_name.to_ascii_lowercase();
-            let Some((_, val)) = self.vars.get(&key) else {
-                return Err(SqlError::undeclared_variable(raw));
-            };
-            let s = val.to_display_string();
-            return Ok(s.trim().chars().take(32).collect());
+    fn resolve_tran_name(&self, name: &pockettsql_parser::TransactionName) -> Result<Option<String>, SqlError> {
+        use pockettsql_parser::TransactionName;
+        match name {
+            TransactionName::Identifier(id) => Ok(Some(id.clone())),
+            TransactionName::Variable(var) => {
+                let (ty, val) = self.vars.get(&var.to_ascii_lowercase())
+                    .ok_or_else(|| SqlError::undeclared_variable(&format!("@{var}")))?;
+                if !ty.is_string() {
+                    return Err(SqlError::new(3914, 16, 0, format!(
+                        "The data type \"{}\" is invalid for transaction names or savepoint names. Allowed data types are char, varchar, nchar, varchar(max), nvarchar, and nvarchar(max).",
+                        ty.sql_server_name()
+                    )));
+                }
+                if val.is_null() {
+                    return Ok(None);
+                }
+                let raw = val.to_display_string();
+                let mut units = 0;
+                Ok(Some(raw.chars().take_while(|ch| {
+                    units += ch.len_utf16();
+                    units <= 32
+                }).collect()))
+            }
         }
-        if raw.chars().count() > 32 {
-            let prefix: String = raw.chars().take(32).collect();
-            return Err(SqlError::new(
-                103,
-                15,
-                4,
-                format!("The identifier that starts with '{prefix}' is too long. Maximum length is 32."),
-            ));
-        }
-        Ok(raw.to_string())
     }
 
     pub(super) fn run_bound_query(&mut self, bound: &pockettsql_binder::BoundQuery) -> Result<ResultSet, SqlError> {

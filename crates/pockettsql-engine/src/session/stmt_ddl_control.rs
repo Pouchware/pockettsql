@@ -2055,8 +2055,8 @@ impl Session {
                     return Ok(FlowSignal::None);
                 }
                 // Validate and snapshot the replay source before replacing the destination.
-                let replay_entries = if let Some(stop_str) = stop_at {
-                    let stop_ms = pockettsql_catalog::parse_stop_at_utc_ms(stop_str)?;
+                let stop_at_ms = stop_at.as_deref().map(pockettsql_catalog::parse_stop_at_utc_ms).transpose()?;
+                let replay_entries = if let Some(stop_ms) = stop_at_ms {
                     let archive = self.instance.wal_archiver();
                     if !archive.is_enabled() {
                         return Err(SqlError::internal("STOPAT requires WAL archiving"));
@@ -2065,15 +2065,13 @@ impl Session {
                 } else {
                     Vec::new()
                 };
-                let backup_ts_ms = self
-                    .instance
-                    .restore_database_with_ts(name, disk_path, *replace)?;
+                let (_, position) = self.instance.restore_snapshot(name, disk_path, *replace, stop_at_ms)?;
                 let canonical = self
                     .instance
                     .resolve_database_name(name)?
                     .unwrap_or(canonical);
                 let mut entries = replay_entries.into_iter()
-                    .filter(|entry| entry.ts_utc_ms > backup_ts_ms).peekable();
+                    .filter(|entry| entry.seq > position).peekable();
                 if entries.peek().is_some() {
                     self.instance.set_database_restoring(&canonical, true);
                     let mut replay = Self::new_replay_session(
@@ -2084,6 +2082,7 @@ impl Session {
                     )?;
                     for entry in entries {
                         replay.execute_batch(&entry.sql)?;
+                        Instance::advance_restore_position(&replay.conn, entry.seq)?;
                     }
                 }
                 self.instance.set_database_restoring(&canonical, !*recovery);
@@ -2127,6 +2126,7 @@ impl Session {
                     )?;
                     for entry in entries {
                         replay.execute_batch(&entry.sql)?;
+                        Instance::advance_restore_position(&replay.conn, entry.seq)?;
                     }
                 }
                 if *recovery {

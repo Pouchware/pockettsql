@@ -98,6 +98,14 @@ impl WalArchiver {
         self.dir.as_deref()
     }
 
+    pub(crate) fn position(&self) -> Result<u64, SqlError> {
+        let state = self.state.lock();
+        if state.poisoned {
+            return Err(archive_error("previous write failed"));
+        }
+        Ok(state.seq)
+    }
+
     pub fn append(&self, db: &str, sql: &str) -> Result<u64, SqlError> {
         let Some(dir) = &self.dir else {
             return Ok(0);
@@ -214,7 +222,12 @@ pub(crate) struct LogBackup {
 }
 
 impl LogBackup {
-    pub fn decode(raw: &str, db: &str, stop: Option<i64>) -> Result<Vec<WalEntry>, SqlError> {
+    pub fn decode(
+        raw: &str,
+        db: &str,
+        after: u64,
+        stop: Option<i64>,
+    ) -> Result<Vec<WalEntry>, SqlError> {
         let mut backup: Self = serde_json::from_str(raw).map_err(archive_error)?;
         if !backup.database.eq_ignore_ascii_case(db) {
             return Err(archive_error("wrong database"));
@@ -231,9 +244,12 @@ impl LogBackup {
         if prev != backup.to_seq {
             return Err(archive_error("incomplete backup range"));
         }
-        if let Some(limit) = stop {
-            backup.entries.retain(|e| e.ts_utc_ms <= limit);
+        if backup.from_seq > after {
+            return Err(archive_error("missing earlier log backup"));
         }
+        backup
+            .entries
+            .retain(|e| e.seq > after && stop.is_none_or(|limit| e.ts_utc_ms <= limit));
         Ok(backup.entries)
     }
 }
@@ -272,15 +288,15 @@ mod tests {
     #[test]
     fn log_validates_even_records_beyond_stopat() {
         let raw = r#"{"database":"a","from_seq":1,"to_seq":4,"entries":[{"db":"a","sql":"select 1","seq":4,"ts_utc_ms":22}]}"#;
-        assert_eq!(LogBackup::decode(raw, "A", None).unwrap().len(), 1);
-        assert!(LogBackup::decode(raw, "a", Some(21)).unwrap().is_empty());
+        assert_eq!(LogBackup::decode(raw, "A", 1, None).unwrap().len(), 1);
+        assert!(LogBackup::decode(raw, "a", 1, Some(21)).unwrap().is_empty());
         for bad in [
             raw.replace("select 1", " "),
             raw.replace("seq\":4,\"ts", "seq\":1,\"ts"),
             raw.replace("to_seq\":4", "to_seq\":5"),
             raw.replace("db\":\"a", "db\":\"b"),
         ] {
-            assert!(LogBackup::decode(&bad, "a", Some(21)).is_err());
+            assert!(LogBackup::decode(&bad, "a", 1, Some(21)).is_err());
         }
     }
 }

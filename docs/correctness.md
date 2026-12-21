@@ -2911,3 +2911,22 @@ The raw probe compares bytes and subsequent rows for single and split
 SQL batches, RPC and armed bulk. SqlClient abort tests separately check
 transaction state, commit and contents across four batch configurations.
 MARS shares the handling but still needs independent live coverage.
+
+### Admission and cancellation of bulk writes
+
+A complete bulk request bypassed the DML lock manager. With a concurrent
+HOLDLOCK scan, SqlBulkCopy inserted a second row while SQL Server 2022
+and 2025 timed out and retained only the first. Bulk now uses INSERT's
+table lock and snapshot key before acquiring the storage writer. The
+statement lock guard releases on error in autocommit. Explicit transactions
+retain their locks. This still uses conservative table keys, so disjoint
+range concurrency and lock escalation need independent verification.
+
+An embedded test injects cancellation before admission and after the
+first or last actual write, with and without an outer transaction.
+The write scope checks cancellation before commit or savepoint release.
+The six local cases verify atomicity and request cleanup, not live timing
+equivalence. The live blocked bulk comparison checks SqlClient diagnostics
+(including termination INFO without an extra severity-11 error), progress,
+connection state and durable rows. Outstanding cases include XACT_ABORT,
+explicit transaction timeouts, snapshot races and MARS attention.

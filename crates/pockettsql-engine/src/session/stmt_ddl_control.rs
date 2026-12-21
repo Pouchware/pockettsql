@@ -1200,29 +1200,11 @@ impl Session {
             .map(sql_value_to_sqlite_param)
             .collect();
 
-        // Keep statement locks alive through execution, including error exits.
-        // Explicit transactions retain their locks until COMMIT or ROLLBACK.
-        struct StatementLocks(Arc<pockettsql_catalog::Instance>, u64);
-        impl Drop for StatementLocks {
-            fn drop(&mut self) {
-                self.0.lock_manager.release_all(self.1);
-            }
-        }
         let autocommit = self.trancount == 0;
-        let needs_locks = !autocommit || self.lock_timeout_ms >= 0 || self.instance.lock_manager.has_holders()
-            || self.instance.snapshot_manager.has_snapshot_activity();
-        let _locks = (autocommit && needs_locks).then(|| StatementLocks(Arc::clone(&self.instance), self.session_id));
-        let touched = if needs_locks {
+        let _locks = self.statement_write_locks();
+        let touched = if !autocommit || _locks.is_some() {
             self.acquire_write_logical_locks_and_check_snapshot(bound, &sqlite_params)
-                .map_err(|error| {
-                    // Cancellation during DML execution terminates the statement.
-                    // With XACT_ABORT ON it terminates the batch instead.
-                    if error.is_attention() {
-                        error.with_origin(ErrorOrigin::Attention { statement_terminated: !self.xact_abort })
-                    } else {
-                        error
-                    }
-                })?
+                .map_err(|error| self.write_lock_error(error))?
         } else {
             Vec::new()
         };

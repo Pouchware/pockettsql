@@ -251,6 +251,10 @@ pub fn encode_error(buf: &mut Vec<u8>, err: &SqlError) {
     let len_le = ((buf.len() - body_start) as u16).to_le_bytes();
     buf[len_pos] = len_le[0];
     buf[len_pos + 1] = len_le[1];
+    encode_termination_info(buf, err);
+}
+
+pub(crate) fn encode_termination_info(buf: &mut Vec<u8>, err: &SqlError) {
     // Runtime write failures carry a trailing INFO token in SqlException.Errors.
     // A scalar SELECT or user-raised error with the same number does not.
     use pockettsql_types::error::ErrorOrigin;

@@ -49,6 +49,19 @@ constant fallback conversions for nullability without raising errors
 on inactive branches. Runtime and binding share checked_decimal.
 Further work includes session-dependent errors and nonconstant fallbacks.
 
+Variant storage must be selected by the declared SQL type. A user
+string matching the storage envelope previously decoded as an integer.
+Binary values returned empty bytes or ASCII hex after a cast. NullTransport
+now exercises both casts and a temporary table through SqlClient. Compare
+DATALENGTH (payload), MaxLength and TotalBytes (including the header)
+separately. SQL_VARIANT_PROPERTY returns a variant with a typed property
+value. Coverage is partial for temporal variants, non-default collations,
+oversize payloads, legacy storage and variant comparisons.
+
+The text-to-bit path tests digits for nonzero without an integer width
+limit. CAST and typed conversion share this rule. Decimal inputs retain
+their source type so fractional numbers and fractional text differ.
+
 ## Audit and backlog
 
 | Area | Current evidence and classification | Next verification |

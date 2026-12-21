@@ -1022,7 +1022,7 @@ impl Instance {
         Ok(())
         })?;
         // Ensure master's own catalog tables exist (runs its own transaction).
-        initialize_db_catalog(&master)?;
+        self.initialize_storage_catalog("master", &master)?;
         let dbs = self.list_databases_from(&master)?;
         sync_databases_cache(&master, &dbs)?;
         let ver = self.db_catalog_version.load(Ordering::Acquire);
@@ -1034,7 +1034,7 @@ impl Instance {
         if matches!(self.mode, StorageMode::Directory(_)) {
             let _ = msdb.execute_batch("PRAGMA journal_mode = WAL;");
         }
-        initialize_db_catalog(&msdb)?;
+        self.initialize_storage_catalog("msdb", &msdb)?;
         sync_databases_cache(&msdb, &dbs)?;
         initialize_msdb_agent_tables(&msdb)?;
         self.initialized_dbs.lock().insert("msdb".to_string(), ver);

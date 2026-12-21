@@ -16,10 +16,9 @@ pub(super) fn upgrade(conn: &Connection) -> Result<(), SqlError> {
             JOIN __sys_columns c ON c.object_id=t.object_id
             WHERE t.is_user_table=1 AND c.encryption_type IS NULL
               AND (c.system_type_id IN (?1,?2) OR
-                   (c.system_type_id IN (?3,?4,?5) AND t.physical_name IN
+                   (c.system_type_id IN (?3,?4,?5) AND (instr(t.physical_name,'.')>0 OR t.physical_name IN
                       (SELECT tbl_name FROM main.sqlite_master WHERE type='index'
-                       AND (name GLOB '__ix_null_*' OR name GLOB '__uq_null_*'))))
-              AND instr(t.physical_name,'.')=0",
+                       AND (name GLOB '__ix_null_*' OR name GLOB '__uq_null_*')))))",
             )
             .map_err(storage)?;
         let mut rows = stmt
@@ -46,19 +45,29 @@ pub(super) fn upgrade(conn: &Connection) -> Result<(), SqlError> {
                 ));
         }
     }
-    let mut rebuilt = false;
+    let mut rebuilt = std::collections::BTreeSet::new();
     for (table, columns) in tables {
-        rebuilt |= upgrade_table(conn, &table, columns).map_err(|e| {
+        if upgrade_table(conn, &table, columns).map_err(|e| {
             SqlError::internal(format!(
                 "Cannot upgrade typed keys on {table}: {}",
                 e.message
             ))
-        })?;
+        })? {
+            rebuilt.insert(
+                table
+                    .split_once('.')
+                    .map_or("main", |(db, _)| db)
+                    .to_owned(),
+            );
+        }
     }
     // Check after every table has its final collation, including cycles.
-    if rebuilt {
+    for schema in rebuilt {
         let mut check = conn
-            .prepare("PRAGMA main.foreign_key_check")
+            .prepare(&format!(
+                "PRAGMA {}.foreign_key_check",
+                sqlite_ident(&schema)
+            ))
             .map_err(storage)?;
         let mut rows = check.query([]).map_err(storage)?;
         if let Some(row) = rows.next().map_err(storage)? {
@@ -83,6 +92,7 @@ fn upgrade_table(
         upgrade_null_guards(conn, table, &columns)?;
         return Ok(false);
     }
+    let (schema, bare) = table.split_once('.').unwrap_or(("main", table));
     let mut clauses = super::table_clauses(conn, table)?;
     let mut changed = false;
     for (column, ty) in &columns {
@@ -128,8 +138,9 @@ fn upgrade_table(
         }
         let mut stmt = conn
             .prepare(&format!(
-                "SELECT {name} FROM {} WHERE {name} IS NOT NULL",
-                sqlite_ident(table)
+                "SELECT {name} FROM {}.{} WHERE {name} IS NOT NULL",
+                sqlite_ident(schema),
+                sqlite_ident(bare)
             ))
             .map_err(storage)?;
         let mut rows = stmt.query([]).map_err(storage)?;
@@ -161,11 +172,13 @@ fn upgrade_null_guards(
     table: &str,
     columns: &[(String, SqlType)],
 ) -> Result<(), SqlError> {
+    let (schema, table) = table.split_once('.').unwrap_or(("main", table));
+    let db = sqlite_ident(schema);
     let guards = conn
-        .prepare(
-            "SELECT name,sql FROM main.sqlite_master WHERE type='index'
-        AND tbl_name=?1 AND (name GLOB '__ix_null_*' OR name GLOB '__uq_null_*')",
-        )
+        .prepare(&format!(
+            "SELECT name,sql FROM {db}.sqlite_master WHERE type='index'
+        AND tbl_name=?1 AND (name GLOB '__ix_null_*' OR name GLOB '__uq_null_*')"
+        ))
         .map_err(storage)?
         .query_map([table], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -211,10 +224,13 @@ fn upgrade_null_guards(
             }
         }
         if changed {
-            conn.execute(&format!("DROP INDEX main.{}", sqlite_ident(&name)), [])
+            conn.execute(&format!("DROP INDEX {db}.{}", sqlite_ident(&name)), [])
                 .map_err(storage)?;
-            conn.execute(&format!("{prefix}{}{suffix}", keys.join(", ")), [])
-                .map_err(storage)?;
+            let sql = super::rebuild::qualify_object(
+                schema,
+                &format!("{prefix}{}{suffix}", keys.join(", ")),
+            )?;
+            conn.execute(&sql, []).map_err(storage)?;
         }
     }
     Ok(())

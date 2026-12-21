@@ -2573,3 +2573,65 @@ fn legacy_variant_upgrade_preserves_keys_or_rolls_back_the_whole_catalog() {
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+
+#[test]
+fn filegroup_variant_keys_upgrade_together_before_writes() {
+    let dir = std::env::temp_dir().join(format!("pql_fg_variant_{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    {
+        let engine = Engine::new(Instance::open_dir(&dir).unwrap());
+        let mut s = engine.open_session("master", "sa").unwrap();
+        s.execute_batch("CREATE DATABASE ShardDb").unwrap();
+        s.execute_batch("USE ShardDb; CREATE TABLE Early(v sql_variant) ON FG_ALPHA;
+            CREATE TABLE Later(v sql_variant) ON FG_BETA;").unwrap();
+    }
+    let alpha = dir.join("sharddb__fg_fg_alpha.db");
+    let beta = dir.join("sharddb__fg_fg_beta.db");
+    for (path, table) in [(&alpha, "dbo__early"), (&beta, "dbo__later")] {
+        assert!(path.exists());
+        let db = rusqlite::Connection::open(path).unwrap();
+        db.execute_batch(&format!(r#"DROP TABLE {table};
+            CREATE TABLE "{table}" ("v" TEXT);
+            CREATE UNIQUE INDEX ux ON {table}(v);
+            CREATE UNIQUE INDEX "__ix_null_test" ON "{table}" (IFNULL("v", 0)) WHERE "v" IS NULL;
+            CREATE TABLE audit(n INTEGER);
+            CREATE TRIGGER log_insert AFTER INSERT ON {table} BEGIN INSERT INTO audit VALUES(1); END;
+            INSERT INTO {table} VALUES('{{"t":"INT","v":"2"}}');"#)).unwrap();
+    }
+    let open = || {
+        let engine = Engine::new(Instance::open_dir(&dir).unwrap());
+        engine.open_session("ShardDb", "sa").map(|_| ())
+    };
+    {
+        let db = rusqlite::Connection::open(&beta).unwrap();
+        db.execute_batch(r#"INSERT INTO dbo__later VALUES('{"t":"BIGINT","v":"2"}')"#).unwrap();
+    }
+    let upgraded = |path: &std::path::Path| {
+        let db = rusqlite::Connection::open(path).unwrap();
+        db.query_row("SELECT sql LIKE '%TSQL_VARIANT%' FROM sqlite_master WHERE name IN ('dbo__early','dbo__later')", [], |r| r.get::<_, bool>(0)).unwrap()
+    };
+    assert!(open().unwrap_err().message.contains("UNIQUE"));
+    assert!(!upgraded(&alpha));
+    {
+        let db = rusqlite::Connection::open(&beta).unwrap();
+        db.execute_batch("DELETE FROM dbo__later WHERE rowid=2").unwrap();
+    }
+    open().unwrap();
+    open().unwrap();
+    assert!(upgraded(&alpha) && upgraded(&beta));
+    for path in [&alpha, &beta] {
+        let db = rusqlite::Connection::open(path).unwrap();
+        let count: i32 = db.query_row(
+            "SELECT count(*) FROM sqlite_master WHERE name IN ('ux','log_insert')
+             OR (name='__ix_null_test' AND sql LIKE '%TSQL_VARIANT%')",
+            [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(count, 3);
+        let writes: i32 = db.query_row("SELECT count(*) FROM audit", [], |r| r.get(0)).unwrap();
+        assert_eq!(writes, if path == &alpha { 1 } else { 2 });
+    }
+    std::fs::remove_file(&beta).unwrap();
+    assert!(open().is_err());
+    assert!(!beta.exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}

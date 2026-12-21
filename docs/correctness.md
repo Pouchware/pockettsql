@@ -2586,3 +2586,18 @@ The typed suite passed 60/60 on 2022 and 2025 before adding NullTransport.
 The separate numeric sqlcmd run passed 28/30 on each. Its two differences
 involve rendering SQL NULL as truncated text or 0xNULL. SqlClient verified
 the cell values but found additional column name and NULLIF metadata gaps.
+
+### Typed keys in secondary filegroups
+
+Directory startup previously skipped qualified physical names. Legacy TEXT
+indexes could therefore admit equal sql_variant keys encoded as INT and BIGINT.
+Attach catalogued storage before the migration transaction. Rebuild each
+table, its indexes, triggers and nullable key guards in its original schema,
+preserve any identity high-water mark and check foreign keys per changed schema.
+A missing file blocks reopening instead of creating empty replacement storage.
+
+Local coverage includes a conflict in the second file, rollback of the first
+file, repair and two reopens, trigger side effects and missing storage. This
+establishes rollback on ordinary errors only. Crash recovery across distinct
+WAL files, concurrent external file replacement, encrypted column keys and
+filegroup-specific SQL Server diagnostics remain unverified.

@@ -1775,3 +1775,14 @@ values, exercise CREATE and ALTER checks, and verify filtered uniqueness.
 Existing generated SQL that embedded a default label or an old UDF call
 cannot infer the original T-SQL from the result type alone. Migration of
 those expressions and their dependent indexes is still pending.
+
+### Schema dependencies before ALTER
+
+Changing a source collation left old comparison names embedded in generated
+expressions. Inspect delimited references in binder-emitted SQL for computed
+columns, CHECK constraints, index filters and statistics filters before a
+rewrite, DROP or metadata-only type widening. Use the existing dependency
+error path (4922) before changing data. Test literal names separately.
+Azure SQL Edge reports a preceding 5074 diagnostic for a computed dependent.
+The full SQL Server error sequence, quoted legacy SQL and dependency rules
+for other object kinds still need verification.

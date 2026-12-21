@@ -37,6 +37,7 @@ pub use datetime::{parse_datetime_any, parse_datetime_with_dateformat, round_sma
 pub struct WriteCandidate {
     pub object_id: i64,
     pub token: i64,
+    pub attempts: i64,
     pub columns: Vec<(String, SqlType)>,
     pub values: Vec<Value>,
 }
@@ -230,6 +231,7 @@ pub fn register_sqlite_extensions(
             && let Some(row) = capture.write().write_candidate.as_mut()
             && row.token == token && ctx.len() == row.columns.len() + 1
         {
+            row.attempts = row.attempts.checked_add(1).ok_or(rusqlite::Error::InvalidQuery)?;
             row.values.clear();
             row.values.extend((1..ctx.len()).map(|i| value_ref_to_owned(ctx.get_raw(i))));
         }

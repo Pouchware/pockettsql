@@ -389,35 +389,9 @@ impl Session {
                     || ins.table.table_name().starts_with("##")
                     || self.temp_tables.get(&ins.table.table_name().to_ascii_lowercase())
                         .is_some_and(|t| t.custom_identity().is_some());
-                let res = self.with_constraint_guard(target_meta_opt.as_ref(), allocate || ins.output.is_some() || matches!(&ins.source, pockettsql_parser::InsertSource::Exec(_)), outputs, |session, out| {
-                    if ins.table.db_name().is_none()
-                        && !matches!(&ins.source, pockettsql_parser::InsertSource::Values(rows) if rows.len() == 1)
-                        && let Some(meta) = target_meta_opt.as_ref()
-                    {
-                        session.with_write_candidate(meta, None, out, |s, o| s.exec_insert_with_triggers(ins, o))
-                    } else {
-                        session.exec_insert_with_triggers(ins, out)
-                    }
-                });
+                let res = self.guarded_insert(ins, target_meta_opt.as_ref(), allocate, outputs);
                 self.current_dml_verb = prev_verb;
                 self.current_dml_target_oid = prev_oid;
-                // SQLite cancels the AUTOINCREMENT update on a unique violation.
-                // A single VALUES row with an implicit identity consumed one number.
-                // Do not guess how far a multi-row statement or trigger got.
-                if res.as_ref().is_err_and(|e| matches!(e.number, 2601 | 2627))
-                    && matches!(&ins.source, pockettsql_parser::InsertSource::Values(rows) if rows.len() == 1)
-                    && let Some(tm) = target_meta_opt.as_ref()
-                    && let Some(id) = tm.columns.iter().find(|c| c.is_identity && c.is_primary_key)
-                    && id.identity_seed == 1 && id.identity_increment == 1
-                    && !ins.columns.iter().any(|name| name.eq_ignore_ascii_case(&id.name))
-                    && self.identity_insert_table.is_none()
-                    && find_triggers_for_table(&self.conn, tm.object_id)?.is_empty()
-                {
-                    retry_busy(|| self.conn.execute(
-                        "UPDATE main.sqlite_sequence SET seq = seq + 1 WHERE name = ?1 AND seq < 9223372036854775807",
-                        params![tm.physical_name],
-                    )).map_err(|e| self.map_sqlite_err(e))?;
-                }
                 res?;
                 if self.stats_io {
                     self.emit_stats_io(ins.table.table_name(), self.rowcount.max(0) as u64, outputs);
@@ -1258,7 +1232,7 @@ impl Session {
         self.current_dml_target_oid = target_oid;
         let res = self.with_constraint_guard(target_meta_opt.as_ref(), upd.output.is_some() || !upd.xml_modifies.is_empty(), outputs, |session, out| {
             if upd.target.db_name().is_none() && let Some(meta) = target_meta_opt.as_ref() {
-                session.with_write_candidate(meta, Some(upd), out, |s, o| s.exec_update_with_triggers(upd, o))
+                session.with_write_candidate(meta, Some(upd), &mut 0, out, |s, o| s.exec_update_with_triggers(upd, o))
             } else {
                 session.exec_update_with_triggers(upd, out)
             }

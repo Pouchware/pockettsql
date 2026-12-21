@@ -1428,3 +1428,19 @@ duplicate keys followed by results and unfinished transactions. Pending
 work includes cross-database qualified writes, arbitrary session settings,
 nested control flow, partial entry failure on followers and crash-safe
 coordination of data with replay positions. Live verification is pending.
+
+### Replay failure atomicity
+
+Local DML batches use the same private storage boundary for replay and
+leader voting. Archive replay updates the restore position inside that
+boundary. A stale position test rejects the update after INSERT and verifies
+that a subsequent valid attempt leaves exactly one row. Replay stops on
+uncaught statement errors before a later COMMIT and rolls back unfinished
+transactions. Tests retry failed entries on the same session across GO,
+duplicate keys and missing COMMIT.
+
+Explicit SQL COMMIT still precedes archive position advancement. DDL,
+mixed transaction boundaries, identity allocation and the separate Raft
+applied index require further crash and retry testing. Leader-side capture
+of partially successful statements needs a policy for preserving actual
+effects without replaying failed SQL.

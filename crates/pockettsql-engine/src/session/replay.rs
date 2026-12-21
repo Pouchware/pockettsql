@@ -38,6 +38,14 @@ fn local_statement(stmt: &Stmt) -> bool {
     }
 }
 
+fn local_batch(parsed: &ParsedBatchEntry) -> bool {
+    parsed
+        .batches
+        .iter()
+        .flat_map(|b| &b.statements)
+        .all(local_statement)
+}
+
 fn read_only_tail(stmt: &Stmt) -> bool {
     matches!(stmt, Stmt::Select(s) if s.body.into_target().is_none()) || matches!(stmt, Stmt::NoOp)
 }
@@ -46,22 +54,56 @@ impl Session {
     /// Apply one complete journal entry. A normal client can consume result
     /// sets following a statement error, but a replay cursor cannot skip it.
     pub fn apply_replay_unit(&mut self, sql: &str) -> Result<(), SqlError> {
+        self.apply_unit(sql, None)
+    }
+
+    fn apply_unit(&mut self, sql: &str, restore: Option<(&str, u64)>) -> Result<(), SqlError> {
         if !self.archiving_suppressed
             || !self.replication_suppressed
+            || self.pending_bulk.is_some()
             || self.trancount != 0
             || !self.conn.is_autocommit()
         {
             return Err(SqlError::internal("Replay requires an idle replay session"));
         }
+        let parsed = self.parse_cached(sql)?;
+        // Match the private boundary used by the leader. Explicit transaction
+        // control must retain its own BEGIN, savepoints and COMMIT.
+        let result = if parsed.has_write && !self.implicit_transactions && local_batch(&parsed) {
+            self.with_replica_boundary(|s| s.execute_unit(sql, restore))
+        } else {
+            self.execute_unit(sql, restore)
+        };
+        if result.is_err() {
+            self.cancel_pending_bulk();
+            if self.trancount > 0 {
+                self.rollback_tx(None)?;
+            }
+        }
+        result
+    }
+
+    fn execute_unit(&mut self, sql: &str, restore: Option<(&str, u64)>) -> Result<(), SqlError> {
         for output in self.execute_batch(sql)? {
             if let super::ExecOutput::Error(error) = output {
                 return Err(error);
             }
         }
-        if self.trancount != 0 || !self.conn.is_autocommit() || self.pending_bulk.is_some() {
+        if self.trancount != 0
+            || self.conn.is_autocommit() == self.replica_boundary
+            || self.pending_bulk.is_some()
+        {
             return Err(SqlError::internal(
                 "Incomplete transaction or bulk payload in replay entry",
             ));
+        }
+        if let Some((canonical, seq)) = restore {
+            if !self.current_db().eq_ignore_ascii_case(canonical) {
+                return Err(SqlError::internal(
+                    "Replay changed the restore target database",
+                ));
+            }
+            pockettsql_catalog::Instance::advance_restore_position(&self.conn, seq)?;
         }
         Ok(())
     }
@@ -85,13 +127,7 @@ impl Session {
             // Consecutive units may originate from unrelated connections.
             // Preserve scope within an entry, including GO-separated requests.
             replay.reset_connection(false)?;
-            replay.apply_replay_unit(&entry.sql)?;
-            if !replay.current_db().eq_ignore_ascii_case(canonical) {
-                return Err(SqlError::internal(
-                    "Replay changed the restore target database",
-                ));
-            }
-            pockettsql_catalog::Instance::advance_restore_position(&replay.conn, entry.seq)?;
+            replay.apply_unit(&entry.sql, Some((canonical, entry.seq)))?;
         }
         Ok(())
     }
@@ -109,11 +145,7 @@ impl Session {
             && self.trancount == 0
             && !self.implicit_transactions
             && !self.skips_request(parsed)
-            && parsed
-                .batches
-                .iter()
-                .flat_map(|b| &b.statements)
-                .all(local_statement)
+            && local_batch(parsed)
     }
 
     pub(super) fn replay_request(&self, parsed: &ParsedBatchEntry) -> bool {
@@ -244,5 +276,44 @@ impl Session {
             None => format!("{command};"),
         };
         self.journal_request(&self.current_db(), &sql, false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Engine;
+    use pockettsql_catalog::Instance;
+    use pockettsql_types::{ExecOutput, SqlValue};
+
+    #[test]
+    fn local_writes_and_restore_position_commit_together() {
+        let engine = Engine::new(Instance::in_memory().unwrap());
+        let mut s = engine.open_session("master", "sa").unwrap();
+        s.execute_batch("CREATE TABLE t(i INT)").unwrap();
+        s.conn
+            .execute_batch(
+                "CREATE TABLE __sys_restore_position(id INTEGER PRIMARY KEY, archive_seq INTEGER);
+            INSERT INTO __sys_restore_position VALUES(1, 4)",
+            )
+            .unwrap();
+        s.set_replay_mode(true);
+        let sql = "INSERT t VALUES(1)";
+        let err = s.apply_unit(sql, Some(("master", 4))).unwrap_err();
+        assert!(err.message.contains("Invalid restore sequence"), "{err:?}");
+        s.apply_unit(sql, Some(("master", 5))).unwrap();
+        let out = s.execute_batch("SELECT i FROM t").unwrap();
+        let ExecOutput::ResultSet(rows) = &out[0] else {
+            panic!()
+        };
+        assert_eq!(rows.rows, vec![vec![SqlValue::Int(1)]]);
+        let pos: i64 = s
+            .conn
+            .query_row(
+                "SELECT archive_seq FROM __sys_restore_position WHERE id=1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(pos, 5);
     }
 }

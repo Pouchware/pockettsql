@@ -144,6 +144,52 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
         return events;
     }
 
+    private static async Task ScalarCardinality(SqlConnection conn, List<string> events)
+    {
+        await Execute(conn, @"CREATE TABLE ScalarRates(k INT, rate DECIMAL(28,8));
+            INSERT ScalarRates VALUES(1,123.45678901),(2,NULL),(2,42),(3,NULL);
+            CREATE TABLE ScalarTotals(k INT PRIMARY KEY, rate DECIMAL(28,8));
+            INSERT ScalarTotals VALUES(1,10),(2,20)");
+        await using var cmd = new SqlCommand(
+            "SELECT (SELECT rate FROM ScalarRates WHERE k=@k) AS rate", conn);
+        var key = cmd.Parameters.Add("@k", System.Data.SqlDbType.Int);
+        foreach (int k in new[] { 1, 2, 0, 3, 2, 1 })
+        {
+            key.Value = k;
+            if (k == 2)
+            {
+                var error = await Assert.ThrowsAsync<SqlException>(() => cmd.ExecuteScalarAsync());
+                Assert.Equal(512, error.Number);
+                events.Add($"scalar {k} {error.Number} {error.Class} {error.State}");
+                continue;
+            }
+            await using var reader = await cmd.ExecuteReaderAsync();
+            Assert.True(await reader.ReadAsync());
+            if (k == 1) Assert.Equal(123.45678901m, reader.GetDecimal(0));
+            else Assert.True(reader.IsDBNull(0));
+            var col = reader.GetColumnSchema()[0];
+            events.Add(JsonSerializer.Serialize(new { k, col.DataTypeName, col.NumericPrecision,
+                col.NumericScale, col.AllowDBNull, value = Cell(reader, 0) }));
+            Assert.False(await reader.ReadAsync());
+        }
+        var failed = await Assert.ThrowsAsync<SqlException>(() => Execute(conn,
+            "UPDATE ScalarTotals SET rate=(SELECT r.rate FROM ScalarRates r WHERE r.k=ScalarTotals.k)"));
+        Assert.Equal(512, failed.Number);
+        events.Add($"scalar update {failed.Number} {failed.Class} {failed.State}");
+        await using var check = new SqlCommand(
+            "SELECT k,rate,@@TRANCOUNT,XACT_STATE() FROM ScalarTotals ORDER BY k", conn);
+        await using var rows = await check.ExecuteReaderAsync();
+        for (int k = 1; k <= 2; k++)
+        {
+            Assert.True(await rows.ReadAsync());
+            Assert.Equal(k, rows.GetInt32(0));
+            Assert.Equal(10m * k, rows.GetDecimal(1));
+            Assert.Equal(0, Convert.ToInt32(rows.GetValue(2)));
+            Assert.Equal(0, Convert.ToInt32(rows.GetValue(3)));
+        }
+        Assert.False(await rows.ReadAsync());
+    }
+
     private static async Task CatalogScope(SqlConnection conn)
     {
         await Execute(conn, "CREATE SCHEMA isolated");
@@ -524,6 +570,7 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
             var events = await Capture(conn);
             await OeeAcrossSchemaChanges(conn,events);
             await GroupingCampaign(conn, events);
+            await ScalarCardinality(conn, events);
             await OffsetKeys(conn,events);
             await RpcArgumentCampaign(conn, events);
             await BulkTransaction(conn, events);

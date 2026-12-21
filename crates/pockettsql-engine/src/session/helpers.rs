@@ -1094,7 +1094,14 @@ pub(super) fn is_batch_txn_aborting_error(num: i32, is_dml: bool) -> bool {
 
 /// Matches Babelfish `err_handler.c::ignore_xact_abort_error`:
 /// errors that do NOT trigger transaction rollback even when `SET XACT_ABORT ON`.
-pub(super) fn ignore_xact_abort_error(num: i32) -> bool {
+pub(super) fn ignore_xact_abort_error(err: &SqlError) -> bool {
+    use pockettsql_types::error::ErrorOrigin;
+    match err.origin {
+        ErrorOrigin::Throw => return false,
+        ErrorOrigin::RaiseError => return true,
+        ErrorOrigin::Engine => {}
+    }
+    let num = err.number;
     matches!(
         num,
         129 | 132 | 133 | 134 | 135 | 136 | 141 | 153 | 180 | 266 | 487 | 1034 | 1049 | 2787

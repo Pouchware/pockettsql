@@ -1,8 +1,18 @@
 use thiserror::Error;
 
+/// Transaction effects depend on the statement that raised a diagnostic,
+/// even when its public SQL number, severity and state are identical.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorOrigin {
+    Engine,
+    RaiseError,
+    Throw,
+}
+
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 #[error("Msg {number}, Level {severity}, State {state}, Line {line}: {message}")]
 pub struct SqlError {
+    pub origin: ErrorOrigin,
     pub number: i32,
     pub state: u8,
     pub severity: u8,
@@ -25,12 +35,18 @@ impl SqlError {
 
     pub fn new(number: i32, severity: u8, state: u8, message: impl Into<String>) -> Self {
         Self {
+            origin: ErrorOrigin::Engine,
             number,
             state,
             severity,
             message: message.into(),
             line: 1,
         }
+    }
+
+    pub fn with_origin(mut self, origin: ErrorOrigin) -> Self {
+        self.origin = origin;
+        self
     }
 
     pub fn with_line(mut self, line: i32) -> Self {

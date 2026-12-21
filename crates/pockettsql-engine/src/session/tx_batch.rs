@@ -882,7 +882,28 @@ impl Session {
         out
     }
 
+    pub(super) fn finish_transaction_request(&mut self, outputs: &[ExecOutput]) -> Result<(), SqlError> {
+        if self.trancount == 0 || !self.xact_uncommittable || self.try_depth > 0 || self.in_execute_batch {
+            return Ok(());
+        }
+        if let Some(trace) = &mut self.transaction_trace {
+            trace.position = outputs.len();
+        }
+        self.rollback_tx(None)?;
+        Err(SqlError::new(3998, 16, 1,
+            "Uncommittable transaction is detected at the end of the batch. The transaction is rolled back."))
+    }
+
     pub(super) fn execute_batch_core(&mut self, sql: &str) -> (Vec<ExecOutput>, Option<SqlError>) {
+        let (mut outputs, fatal) = self.execute_batch_request(sql);
+        if fatal.is_none() && let Err(err) = self.finish_transaction_request(&outputs) {
+            outputs.push(ExecOutput::Error(err.clone()));
+            return (outputs, Some(err));
+        }
+        (outputs, fatal)
+    }
+
+    fn execute_batch_request(&mut self, sql: &str) -> (Vec<ExecOutput>, Option<SqlError>) {
         self.cancel_pending_bulk();
         let started = std::time::Instant::now();
         self.cancel_flag.store(false, Ordering::Release);
@@ -1016,12 +1037,6 @@ impl Session {
                     self.in_execute_batch = prev_in_batch;
                     self.disarm_terminal_commit(armed);
                     self.last_error = e.number;
-                    if self.trancount > 0
-                        && ((self.xact_abort && !ignore_xact_abort_error(e.number))
-                            || is_batch_txn_aborting_error(e.number, false))
-                    {
-                        let _ = self.rollback_tx(None);
-                    }
                     self.metrics.record_error(e.number);
                     self.metrics
                         .record_query_duration_for_session(self.session_id, started.elapsed().as_micros() as u64);

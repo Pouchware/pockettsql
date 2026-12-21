@@ -77,7 +77,7 @@ impl Session {
                         // Replay must stop before a subsequent COMMIT can
                         // expose a prefix of a failed journal entry.
                         && !(self.archiving_suppressed && self.replication_suppressed)
-                        && (!self.xact_abort || ignore_xact_abort_error(e.number))
+                        && (!self.xact_abort || ignore_xact_abort_error(&e))
                         && (is_raiserror || is_statement_terminating_error(e.number, is_dml))
                     {
                         outputs.push(ExecOutput::Error(e));
@@ -86,9 +86,10 @@ impl Session {
                     }
                     if self.try_depth == 0
                         && self.trancount > 0
-                        && is_batch_txn_aborting_error(e.number, is_dml)
+                        && ((self.xact_abort && !ignore_xact_abort_error(&e))
+                            || is_batch_txn_aborting_error(e.number, is_dml))
                     {
-                        let _ = self.rollback_tx(None);
+                        self.rollback_tx(None)?;
                     }
                     return Err(e);
                 }
@@ -165,7 +166,6 @@ impl Session {
             }),
             _ => false,
         };
-        self.last_error_was_raiserror = false;
         if self.xact_uncommittable {
             let writes_log = matches!(
                 stmt,

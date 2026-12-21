@@ -1,3 +1,4 @@
+use pockettsql_types::error::ErrorOrigin;
 use pockettsql_parser::{SelectAssignStmt, SetOptionStmt};
 use super::format_mstvf::*;
 use super::helpers::*;
@@ -905,12 +906,7 @@ impl Session {
                     }
                     Err(err) => {
                         self.last_error = err.number;
-                        let was_raiserror = self.last_error_was_raiserror;
-                        self.last_error_was_raiserror = false;
-                        if self.xact_abort
-                            && self.trancount > 0
-                            && !was_raiserror
-                            && !ignore_xact_abort_error(err.number)
+                        if self.xact_abort && self.trancount > 0 && !ignore_xact_abort_error(&err)
                         {
                             self.xact_uncommittable = true;
                         }
@@ -1013,9 +1009,10 @@ impl Session {
                             ),
                         ));
                     }
-                    Err(SqlError::user_error(num_i64 as i32, 16, state_i64 as u8, msg))
+                    Err(SqlError::user_error(num_i64 as i32, 16, state_i64 as u8, msg)
+                        .with_origin(ErrorOrigin::Throw))
                 } else if let Some(err) = self.last_catch_error.clone() {
-                    Err(err)
+                    Err(err.with_origin(ErrorOrigin::Throw))
                 } else {
                     Err(SqlError::new(
                         10704,
@@ -1084,8 +1081,7 @@ impl Session {
                     st_i64.clamp(0, 255) as u8
                 };
                 if sev >= 11 {
-                    self.last_error_was_raiserror = true;
-                    Err(SqlError::user_error(err_num, sev, st, msg))
+                    Err(SqlError::user_error(err_num, sev, st, msg).with_origin(ErrorOrigin::RaiseError))
                 } else {
                     outputs.push(ExecOutput::Message(msg));
                     Ok(FlowSignal::None)

@@ -2293,3 +2293,19 @@ rollback is legal. A missing mark gives 6401 and a present mark gives
 shadows it. SQL Edge matched seven post-failure operations including error
 state, depth, XACT_STATE, visible sum and post-rollback row count. The
 embedded controls exercise deferred and materialized storage separately.
+
+### XACT_ABORT diagnostics
+
+Carry the origin on SqlError, replacing a mutable last-statement flag.
+External Rust callers constructing SqlError literals now need the origin
+field or SqlError::new. THROW, including rethrow, honors XACT_ABORT even
+with error 50000. Check transaction effects at statement failure and
+report 3998 after prior results if a caught error leaves a doomed transaction
+at the request boundary. Eight SQL batch and RPC schedules matched Edge
+for caught and uncaught THROW, with XACT_ABORT on and off.
+
+Do not infer RAISERROR parity from Edge. In TRY/CATCH with XACT_ABORT ON,
+Edge reported XACT_STATE -1 for severity 16 while our regression expects 1.
+Keep the distinction in [Microsoft's documentation](https://learn.microsoft.com/en-us/sql/t-sql/statements/set-xact-abort-transact-sql?view=sql-server-ver16)
+pending direct tests against SQL Server 2022 and 2025. Audit durable replay
+of successful prefixes when a subsequent statement raises an error.

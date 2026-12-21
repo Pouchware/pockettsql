@@ -1451,6 +1451,11 @@ impl Session {
         expr: &Expr,
         expected: Option<&SqlType>,
     ) -> Result<SqlValue, SqlError> {
+        let bound = self.bind_scalar_expression(expr)?;
+        self.eval_bound_scalar(&bound, expected)
+    }
+
+    fn bind_scalar_expression(&self, expr: &Expr) -> Result<pockettsql_binder::BoundQuery, SqlError> {
         let sel = SelectStmt {
             ctes: Vec::new(),
             xml_namespaces: Vec::new(),
@@ -1478,7 +1483,14 @@ impl Session {
             query_hints: Default::default(),
         };
         self.maybe_sync_dynamic_sys_views(&sel)?;
-        let bound = bind_select(&sel, &self.conn, self)?;
+        bind_select(&sel, &self.conn, self)
+    }
+
+    fn eval_bound_scalar(
+        &self,
+        bound: &pockettsql_binder::BoundQuery,
+        expected: Option<&SqlType>,
+    ) -> Result<SqlValue, SqlError> {
         if matches!(expected, Some(SqlType::SqlVariant)) {
             pockettsql_types::variant::validate_source(&bound.columns[0].sql_type, false)?;
         }
@@ -1818,20 +1830,10 @@ impl Session {
             }
             self.dateformat = resolved;
         } else if opt.option.eq_ignore_ascii_case("CONTEXT_INFO") {
-            let bytes = if let Some(expr) = &opt.value_expr {
-                let v = self.eval_expr_typed(expr, Some(&SqlType::VarBinary(Some(128))))?;
-                match v {
-                    SqlValue::Null => None,
-                    SqlValue::Binary(b) => Some(b.into_iter().take(128).collect()),
-                    other => {
-                        let b = other.to_display_string().into_bytes();
-                        Some(b.into_iter().take(128).collect())
-                    }
-                }
-            } else {
-                None
-            };
-            self.context_info = bytes;
+            let expr = opt.value_expr.as_ref().ok_or_else(|| SqlError::syntax("Missing CONTEXT_INFO value.", 1))?;
+            let bound = self.bind_scalar_expression(expr)?;
+            let value = self.eval_bound_scalar(&bound, None)?;
+            self.context_info = value.into_context_info(&bound.columns[0].sql_type)?;
         } else if opt.option.eq_ignore_ascii_case("STATISTICS IO") {
             self.stats_io = on;
         } else if opt.option.eq_ignore_ascii_case("STATISTICS TIME") {

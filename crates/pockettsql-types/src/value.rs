@@ -48,6 +48,46 @@ pub enum SqlValue {
 }
 
 impl SqlValue {
+    /// SET CONTEXT_INFO checks the original payload before right-padding.
+    /// Converting to a bounded varbinary first would silently truncate it.
+    pub fn into_context_info(self, source: &SqlType) -> Result<Option<Vec<u8>>, SqlError> {
+        let invalid = || SqlError::new(2743, 16, 3,
+            "SET CONTEXT_INFO option requires varbinary (128) NOT NULL parameter.");
+        let mut bytes = match self {
+            Self::Binary(bytes) => bytes,
+            Self::Bit(value) => vec![u8::from(value)],
+            Self::TinyInt(value) => vec![value],
+            Self::SmallInt(value) => value.to_be_bytes().to_vec(),
+            Self::Int(value) => value.to_be_bytes().to_vec(),
+            Self::BigInt(value) => value.to_be_bytes().to_vec(),
+            Self::Real(value) => value.to_be_bytes().to_vec(),
+            Self::Float(value) => value.to_be_bytes().to_vec(),
+            Self::Guid(value) => crate::guid_to_bytes_le(value).to_vec(),
+            Self::Decimal(value) => match *source {
+                SqlType::Money => i64::try_from(value.rescale(4)?.unscaled)
+                    .map_err(|_| invalid())?.to_be_bytes().to_vec(),
+                SqlType::SmallMoney => i32::try_from(value.rescale(4)?.unscaled)
+                    .map_err(|_| invalid())?.to_be_bytes().to_vec(),
+                SqlType::Decimal { precision, scale } => {
+                    let raw = value.rescale(scale)?.unscaled;
+                    let mut out = vec![precision, scale, 0, u8::from(raw >= 0)];
+                    out.extend_from_slice(&raw.unsigned_abs().to_le_bytes());
+                    out
+                }
+                _ => return Err(invalid()),
+            },
+            _ => return Err(invalid()),
+        };
+        match bytes.len() {
+            0 => Ok(None),
+            1..=128 => {
+                bytes.resize(128, 0);
+                Ok(Some(bytes))
+            }
+            _ => Err(invalid()),
+        }
+    }
+
     pub fn is_null(&self) -> bool {
         matches!(self, SqlValue::Null)
     }

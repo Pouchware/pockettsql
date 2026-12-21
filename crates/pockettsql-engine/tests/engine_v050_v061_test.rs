@@ -1114,10 +1114,9 @@ fn v061_set_options_and_table_var_rollback_survival() {
             .unwrap(),
     );
     assert_eq!(rs_ctx.rows[0][0], SqlValue::Int(2500));
-    assert_eq!(
-        rs_ctx.rows[0][1],
-        SqlValue::Binary(vec![0xDE, 0xAD, 0xBE, 0xEF])
-    );
+    let mut expected_context = vec![0; 128];
+    expected_context[..4].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+    assert_eq!(rs_ctx.rows[0][1], SqlValue::Binary(expected_context));
 
     sess.execute_batch("SET PARSEONLY ON;").unwrap();
     sess.execute_batch("INSERT INTO dbo.TSetV061 VALUES (999, 'skipped');")

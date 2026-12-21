@@ -18,7 +18,7 @@ pockettsql-parser = { workspace = true }
 pockettsql-planner = { workspace = true }
 pockettsql-types = { workspace = true }
 parking_lot = { workspace = true }
-rusqlite = { workspace = true }
+rusqlite = { workspace = true, features = ["hooks"] }
 serde_json = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }

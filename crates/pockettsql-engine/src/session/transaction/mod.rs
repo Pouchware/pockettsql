@@ -1731,7 +1731,48 @@ impl Session {
         Ok(())
     }
 
-    pub(super) fn acquire_select_logical_locks(&self, sel: &SelectStmt) -> Result<(), SqlError> {
+    // A TEMP write can pin a main-database snapshot even though this
+    // transaction has no changes there. READ COMMITTED needs a statement
+    // snapshot after the writer releases its lock, not the TEMP snapshot.
+    pub(super) fn committed_reader(&self, sel: &SelectStmt) -> Result<Option<Connection>, SqlError> {
+        if self.transaction.depth() == 0 || !self.transaction.storage_active()
+            || self.isolation_level != IsolationLevel::ReadCommitted
+            || self.has_staged_ops() || self.transaction.schema_changed()
+            || !self.attached_dbs.borrow().is_empty()
+            || self.conn.transaction_state(Some("main")).map_err(|e| self.map_sqlite_err(e))?
+                == rusqlite::TransactionState::Write
+            || self.conn.transaction_state(Some("temp")).map_err(|e| self.map_sqlite_err(e))?
+                != rusqlite::TransactionState::Write
+        {
+            return Ok(None);
+        }
+        // Attached filegroups can have independent uncommitted writes.
+        // Only main and temp can participate in this split.
+        if self.conn.db_name(2).is_ok() {
+            return Ok(None);
+        }
+        let refs = sel.table_references();
+        if refs.is_empty() || refs.iter().any(|name| is_temp_or_var_obj(name)
+            || name.db_name().is_some()
+            || name.schema_name().is_some_and(|schema| schema.eq_ignore_ascii_case("sys"))) {
+            return Ok(None);
+        }
+        let (_, mut reader) = self.instance.open_database_connection(
+            &self.current_db(), Arc::clone(&self.runtime),
+        )?;
+        // The transport interrupt handle points to the primary connection.
+        // Observe the same cancellation flag while stepping the other VM.
+        let cancel = Arc::clone(&self.cancel_flag);
+        reader.progress_handler(1000, Some(move || cancel.load(Ordering::Acquire)))
+            .map_err(|e| self.map_sqlite_err(e))?;
+        reader.pragma_update(None, "query_only", true).map_err(|e| self.map_sqlite_err(e))?;
+        super::udf_vm::register_scalar_udf_hook(
+            &reader, self.session_id, Arc::clone(&self.runtime), self.parse_cache.clone(),
+        );
+        Ok(Some(reader))
+    }
+
+    pub(super) fn acquire_select_logical_locks(&self, sel: &SelectStmt, reader: &Connection) -> Result<(), SqlError> {
         let explicit = self.transaction.depth() > 0;
         let contended = self.instance.lock_manager.has_holders();
         if !explicit && !contended {
@@ -1778,7 +1819,7 @@ impl Session {
                     continue;
                 };
                 let schema = name.schema_name().unwrap_or("dbo");
-                let Some(tm) = find_table(&self.conn, schema, name.table_name())? else {
+                let Some(tm) = find_table(reader, schema, name.table_name())? else {
                     continue;
                 };
                 // Probe matching rowids on filtered single-table SELECT so disjoint rows do not block each other.
@@ -1824,14 +1865,14 @@ impl Session {
                         query_hints: Default::default(),
                     };
                     if let Ok(key) = tm.storage_rowid()
-                        && let Ok(b) = bind_select(&rowid_sel, &self.conn, self)
+                        && let Ok(b) = bind_select(&rowid_sel, reader, self)
                         && let Some(from_idx) = b.sql.find(" FROM ")
                     {
                         let probe_sql = format!("SELECT {key}{}", &b.sql[from_idx..]);
                         let sqlite_params: Vec<rusqlite::types::Value> =
                             b.params.iter().map(sql_value_to_sqlite_param).collect();
                         let probe = || -> rusqlite::Result<Vec<i64>> {
-                            let mut st = self.conn.prepare(&probe_sql)?;
+                            let mut st = reader.prepare(&probe_sql)?;
                             st.query_map(rusqlite::params_from_iter(sqlite_params.iter()), |r| r.get(0))?.collect()
                         };
                         if let Ok(ids) = probe() {

@@ -104,3 +104,35 @@ fn failed_scan_acquisition_cannot_end_the_callers_transaction() {
     drop(ScanGuard::begin(&conn).unwrap());
     assert!(conn.is_autocommit());
 }
+
+#[cfg(test)]
+#[test]
+fn committed_reader_shares_cancellation_and_never_hides_local_data() {
+    let engine = crate::Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE t(id int PRIMARY KEY); CREATE TABLE #scratch(id int)").unwrap();
+    s.execute_batch("BEGIN TRAN; INSERT #scratch VALUES(1); SAVE TRAN before_write").unwrap();
+    let reader_for = |s: &Session, sql: &str| {
+        let batch = parse_batch(sql).unwrap();
+        let Stmt::Select(sel) = &batch.statements[0] else { panic!("expected query") };
+        s.committed_reader(sel).unwrap()
+    };
+    assert!(reader_for(&s, "SELECT id FROM #scratch").is_none());
+    assert!(reader_for(&s, "SELECT id FROM t WHERE id IN (SELECT id FROM #scratch)").is_none());
+    let reader = reader_for(&s, "SELECT id FROM t").unwrap();
+    assert_eq!(reader.execute_batch("CREATE TABLE invalid(i INT)").unwrap_err().sqlite_error_code(),
+        Some(rusqlite::ErrorCode::ReadOnly));
+    s.cancel_flag.store(true, Ordering::Release);
+    let err = reader.execute_batch("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<10000)
+        SELECT sum(i) FROM n").unwrap_err();
+    assert_eq!(err.sqlite_error_code(), Some(rusqlite::ErrorCode::OperationInterrupted));
+    s.finish_attention();
+    drop(reader);
+    s.execute_batch("INSERT t VALUES(7)").unwrap();
+    assert!(reader_for(&s, "SELECT id FROM t").is_none());
+    let out = s.execute_batch("SELECT id FROM t").unwrap();
+    let ExecOutput::ResultSet(rows) = &out[0] else { panic!("expected row") };
+    assert_eq!(rows.rows, vec![vec![SqlValue::Int(7)]]);
+    s.rollback_tx(Some("before_write")).unwrap();
+    s.commit_tx().unwrap();
+}

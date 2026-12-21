@@ -86,4 +86,57 @@ public sealed partial class TypedOracleTests
         }
         Assert.Equal(await Run(cs,true), await Run(fx.ConnectionString(encrypt:false,pooling:false),false));
     }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task TransactionReadWakeup(bool commit, bool tempWrite)
+    {
+        var cs = ReferenceConnection();
+        if (cs == null) return;
+        async Task<List<object>> Run(string connectionString, bool reference)
+        {
+            await using var owner = new SqlConnection(connectionString);
+            await using var reader = new SqlConnection(connectionString);
+            await owner.OpenAsync();
+            await reader.OpenAsync();
+            if (reference) await VerifyReference(owner);
+            var table = "dbo.wakeup_" + Guid.NewGuid().ToString("N");
+            var events = new List<object>();
+            await Execute(owner, $"CREATE TABLE {table}(id int PRIMARY KEY, v int); INSERT {table} VALUES(1,10),(2,20)");
+            try
+            {
+                await Execute(reader, "SET LOCK_TIMEOUT 3000; CREATE TABLE #changes(id int); BEGIN TRAN");
+                if (tempWrite) await Execute(reader, "INSERT #changes VALUES(1); SAVE TRAN checkpoint1");
+                await Execute(owner, $"BEGIN TRAN; UPDATE {table} SET v=11 WHERE id=1");
+                await using var cmd = new SqlCommand($"SELECT v FROM {table} WHERE id=1", reader);
+                var pending = cmd.ExecuteScalarAsync();
+                await Task.WhenAny(pending, Task.Delay(150));
+                events.Add(pending.IsCompleted);
+                try { await Execute(owner, commit ? "COMMIT" : "ROLLBACK"); }
+                catch
+                {
+                    await Execute(owner, "IF @@TRANCOUNT > 0 ROLLBACK");
+                    await pending;
+                    throw;
+                }
+                events.Add((await pending)!);
+                events.Add((await cmd.ExecuteScalarAsync())!);
+                if (tempWrite) await Execute(reader, "ROLLBACK TRAN checkpoint1");
+                await Execute(reader, "COMMIT");
+                events.Add((await cmd.ExecuteScalarAsync())!);
+            }
+            finally
+            {
+                await Execute(owner, "IF @@TRANCOUNT > 0 ROLLBACK");
+                await Execute(reader, "IF @@TRANCOUNT > 0 ROLLBACK");
+                await Execute(owner, $"DROP TABLE {table}");
+            }
+            log.WriteLine($"{reference} {string.Join(" | ", events)}");
+            return events;
+        }
+        Assert.Equal(await Run(cs,true), await Run(fx.ConnectionString(encrypt:false,pooling:false),false));
+    }
 }

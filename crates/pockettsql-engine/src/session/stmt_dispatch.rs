@@ -965,7 +965,7 @@ impl Session {
         let (sel_rewritten, mstvf_temps) = self.materialize_mstvfs_in_select(sel)?;
         let eff_sel = sel_rewritten.as_ref().unwrap_or(sel);
         if let Some(dest) = sel.body.into_target() {
-            let result = self.acquire_select_logical_locks(eff_sel).and_then(|()| {
+            let result = self.acquire_select_logical_locks(eff_sel, &self.conn).and_then(|()| {
                 if self.transaction.depth() > 0 && !self.transaction.storage_active() {
                     self.materialize_tx_to_sqlite()?;
                 }
@@ -978,7 +978,9 @@ impl Session {
             }
             return Ok(FlowSignal::None);
         }
-        self.acquire_select_logical_locks(eff_sel)?;
+        let committed = self.committed_reader(eff_sel)?;
+        let reader = committed.as_ref().unwrap_or(&self.conn);
+        self.acquire_select_logical_locks(eff_sel, reader)?;
 
         let planner_cfg = pockettsql_planner::PlannerConfig {
             parallel_db_path: self.instance.parallel_read_db_path(&self.current_db()),
@@ -992,7 +994,7 @@ impl Session {
             && (self.showplan_text || self.showplan_xml || self.showplan_all)
             && let Some(plan) = pockettsql_planner::explain_select_plan(
                 eff_sel,
-                &self.conn,
+                reader,
                 self,
                 planner_cfg.clone(),
             )
@@ -1007,7 +1009,7 @@ impl Session {
         {
             match pockettsql_planner::try_plan_and_execute(
                 eff_sel,
-                &self.conn,
+                reader,
                 self,
                 planner_cfg,
             ) {
@@ -1027,7 +1029,7 @@ impl Session {
         } else {
             let rw_sel = pockettsql_planner::rewrite_select(eff_sel);
             let exec_sel = rw_sel.as_ref().unwrap_or(eff_sel);
-            let bound = bind_select(exec_sel, &self.conn, self);
+            let bound = bind_select(exec_sel, reader, self);
             let bound = match bound {
                 Ok(b) => b,
                 Err(e) => {
@@ -1051,7 +1053,7 @@ impl Session {
             let b_json_flags = sel.for_json.as_ref().map(|_| {
                 bound.projection_semantics.iter().map(|info| info.raw_json).collect::<Vec<_>>()
             });
-            let rs_res = self.read_bound_query(&bound);
+            let rs_res = self.read_bound_query_on(&bound, committed.as_ref());
             self.drop_mstvf_temps(&mstvf_temps);
             let (rs, error) = rs_res?;
             (rs, b_json_flags, error)

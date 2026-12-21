@@ -1085,11 +1085,18 @@ impl Session {
         &mut self,
         bound: &pockettsql_binder::BoundQuery,
     ) -> Result<(ResultSet, Option<SqlError>), SqlError> {
+        self.read_bound_query_on(bound, None)
+    }
+
+    pub(super) fn read_bound_query_on(
+        &mut self,
+        bound: &pockettsql_binder::BoundQuery,
+        reader: Option<&Connection>,
+    ) -> Result<(ResultSet, Option<SqlError>), SqlError> {
         if self.has_staged_ops() {
             self.materialize_tx_to_sqlite()?;
         }
-        let mut stmt = self
-            .conn
+        let mut stmt = reader.unwrap_or(&self.conn)
             .prepare_cached(&bound.sql)
             .map_err(|e| self.map_sqlite_err(e))?;
         self.param_scratch.clear();

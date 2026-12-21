@@ -1013,27 +1013,13 @@ fn lower_with_origin(
             let lhs = lower_expr(expr, ctx, scope)?;
             let pat = lower_expr(pattern, ctx, scope)?;
             let eq_val = if *negated { "0" } else { "1" };
-            let coll_opt = Some(helpers::comparison_collation([expr.as_ref(), pattern.as_ref()], ctx)?);
-            let is_cs = coll_opt
-                .as_deref()
-                .map(|c| {
-                    let up = c.to_ascii_uppercase();
-                    up.contains("_CS_") || up.ends_with("_BIN") || up.ends_with("_BIN2")
-                })
-                .unwrap_or(false);
-            let call = if is_cs {
-                let esc_sql = if let Some(e) = escape {
-                    lower_expr(e, ctx, scope)?.sql
-                } else {
-                    "NULL".into()
-                };
-                format!("tsql_like_collated({}, {}, {esc_sql}, 1)", lhs.sql, pat.sql)
-            } else if let Some(e) = escape {
-                let be = lower_expr(e, ctx, scope)?;
-                format!("tsql_like({}, {}, {})", lhs.sql, pat.sql, be.sql)
+            let collation = helpers::comparison_collation([expr.as_ref(), pattern.as_ref()], ctx)?;
+            let esc_sql = if let Some(e) = escape {
+                lower_expr(e, ctx, scope)?.sql
             } else {
-                format!("tsql_like({}, {})", lhs.sql, pat.sql)
+                "NULL".into()
             };
+            let call = format!("tsql_like_collated({}, {}, {esc_sql}, '{collation}')", lhs.sql, pat.sql);
             Ok(BoundExpr {
                 sql: format!("({call} = {eq_val})"),
                 sql_type: SqlType::Bit,

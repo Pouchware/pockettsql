@@ -160,8 +160,15 @@ pub(super) fn register_string_and_convert_udfs(
         } else {
             value_ref_to_string(ctx.get_raw(2)).chars().next()
         };
-        let is_cs = ctx.get::<i64>(3).unwrap_or(0) != 0;
-        Ok(Value::Integer(if tsql_like_matches(&s, &pat, esc, is_cs) { 1 } else { 0 }))
+        use pockettsql_types::Collation;
+        let collation = match ctx.get_raw(3) {
+            // Previously persisted expressions used a case-sensitive flag.
+            ValueRef::Integer(0) => Collation::default(),
+            ValueRef::Integer(1) => Collation::Latin1GeneralBin2,
+            value => value.as_str().ok().and_then(Collation::from_name)
+                .ok_or_else(|| tsql_udf_err(448, 16, 1, "Invalid collation for LIKE."))?,
+        };
+        Ok(Value::Integer(i64::from(pockettsql_types::util::like_collated(&s, &pat, esc, collation))))
     })?;
     reg_det(conn, "tsql_upper", 2, |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) {

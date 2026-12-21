@@ -352,8 +352,8 @@ pub fn eval_expr(
             };
             let s_val = sql_as_string(&v);
             let p_val = sql_as_string(&p);
-            let collation = schema.col_collation(expr);
-            let matched = tsql_like(&collation.fold(&s_val), &collation.fold(&p_val), esc);
+            let collation = schema.comparison_collation(expr, pattern);
+            let matched = pockettsql_types::util::like_collated(&s_val, &p_val, esc, collation);
             Ok(SqlValue::Bit(if *negated { !matched } else { matched }))
         }
         Expr::Case {
@@ -1064,8 +1064,4 @@ pub(super) fn eval_scalar_function(
             "unsupported planner scalar function: {fn_upper}"
         ))),
     }
-}
-
-pub(super) fn tsql_like(text: &str, pattern: &str, escape: Option<char>) -> bool {
-    pockettsql_types::tsql_like_matches(text, pattern, escape, true)
 }

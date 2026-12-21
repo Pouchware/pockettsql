@@ -22,6 +22,7 @@ pub(super) fn qualify_object(schema: &str, sql: &str) -> Result<String, SqlError
 }
 
 pub trait TableCopy {
+    /// Only for additive copies preserving every existing row, key and value.
     /// An added column may hide a physical rowid alias in the destination.
     fn added_column(&self) -> Option<&str> {
         None
@@ -87,21 +88,29 @@ pub fn rebuild_table(
     rebuild_inner(conn, phys, kept, rewrite, false)
 }
 
-// Only catalog initialization owns an isolated connection and checks all
-// foreign keys before publishing the schema. ALTER must keep its guard.
+// Catalog initialization also checks foreign keys before publishing the schema.
 pub(super) fn rebuild_for_upgrade(
     conn: &Connection,
     phys: &str,
     kept: &[String],
 ) -> Result<(), SqlError> {
+    without_cascades(conn, || rebuild_inner(conn, phys, kept, None, true))
+}
+
+// PRAGMA foreign_keys is ineffective inside a transaction. Restore the
+// connection setting on both success and failure, before returning to DML.
+fn without_cascades(
+    conn: &Connection,
+    operation: impl FnOnce() -> Result<(), SqlError>,
+) -> Result<(), SqlError> {
     use rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_FKEY as FKEY;
     let enabled = conn.db_config(FKEY).map_err(storage_error)?;
     if enabled && conn.set_db_config(FKEY, false).map_err(storage_error)? {
         return Err(SqlError::internal(
-            "Cannot suspend cascades during catalog upgrade.",
+            "Cannot suspend cascades during schema rebuild.",
         ));
     }
-    let result = rebuild_inner(conn, phys, kept, None, true);
+    let result = operation();
     if enabled && !conn.set_db_config(FKEY, true).map_err(storage_error)? {
         return Err(SqlError::internal(
             "Cannot restore foreign key enforcement.",
@@ -125,13 +134,15 @@ fn rebuild_inner(
     let (db_prefix, bare_phys) = phys.split_once('.').unwrap_or(("main", phys));
     let db_master = format!("{}.sqlite_master", sqlite_ident(db_prefix));
     // SQLite DROP TABLE can fire cascading deletes even with deferred FKs.
-    // Do not rebuild a referenced table until that operation is safe.
+    // Only an additive copy can swap a referenced table. Type changes
+    // and arbitrary rewrites could invalidate keys or change their equality.
+    let added = rewrite.and_then(TableCopy::added_column);
     let referenced = !upgrade && conn.query_row(
         &format!("SELECT EXISTS(SELECT 1 FROM {db_master} t JOIN pragma_foreign_key_list(t.name, ?1) fk
                   WHERE t.type = 'table' AND fk.\"table\" = ?2 COLLATE NOCASE)"),
         params![db_prefix, bare_phys], |r| r.get(0)
     ).map_err(storage_error)?;
-    if referenced || (!upgrade && db_prefix != "main") {
+    if (referenced && added.is_none()) || (!upgrade && db_prefix != "main") {
         return Err(SqlError::internal(
             "Cannot safely rebuild a referenced or attached table.",
         ));
@@ -156,9 +167,7 @@ fn rebuild_inner(
         .map_err(storage_error)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(storage_error)?;
-    let rowid = super::storage_rowid(
-        all.iter().map(|(n, _)| n.as_str()).chain(rewrite.and_then(TableCopy::added_column)),
-    )?;
+    let rowid = super::storage_rowid(all.iter().map(|(n, _)| n.as_str()).chain(added))?;
     let mut columns = all
         .into_iter()
         .filter_map(|(n, h)| (h == 0).then_some(n))
@@ -211,11 +220,19 @@ fn rebuild_inner(
             ))
             .map_err(storage_error)?;
         }
-        conn.execute_batch(&format!(
-            "DROP TABLE {original}; ALTER TABLE {staging} RENAME TO {};",
-            sqlite_ident(bare_phys)
-        ))
-        .map_err(storage_error)?;
+        let swap = || {
+            conn.execute_batch(&format!(
+                "DROP TABLE {original}; ALTER TABLE {staging} RENAME TO {};",
+                sqlite_ident(bare_phys)
+            ))
+            .map_err(storage_error)
+        };
+        if referenced {
+            // Never evaluate defaults or run user code with enforcement off.
+            without_cascades(conn, swap)?;
+        } else {
+            swap()?;
+        }
         if let Some(seq) = high_water {
             let changed = conn
                 .execute(
@@ -235,6 +252,28 @@ fn rebuild_inner(
             let sql = qualify_object(db_prefix, &sql)?;
             conn.execute(&sql, []).map_err(storage_error)?;
         }
+        if referenced {
+            // External unique indexes must be restored before this check.
+            // Fail inside the caller's schema savepoint on any dangling key.
+            let invalid: bool = conn
+                .query_row(
+                    r#"SELECT EXISTS(
+                    SELECT 1 FROM main.sqlite_master AS t
+                    JOIN pragma_foreign_key_list(t.name, 'main') AS fk
+                    JOIN pragma_foreign_key_check(t.name, 'main') AS violation
+                      ON violation.fkid = fk.id
+                    WHERE t.type = 'table' AND fk."table" = ?1 COLLATE NOCASE
+                )"#,
+                    [bare_phys],
+                    |row| row.get(0),
+                )
+                .map_err(storage_error)?;
+            if invalid {
+                return Err(SqlError::fk_violation(
+                    "Table rebuild would leave a dangling reference.",
+                ));
+            }
+        }
         Ok(())
     })();
     conn.pragma_update(None, "legacy_alter_table", legacy)
@@ -246,6 +285,85 @@ fn rebuild_inner(
 mod tests {
     use super::*;
     use rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_FKEY as FKEY;
+
+    #[test]
+    fn failed_swap_restores_enforcement_before_outer_rollback() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.set_db_config(FKEY, true).unwrap();
+        db.execute_batch(
+            "CREATE TABLE parent(id INTEGER PRIMARY KEY);
+             CREATE TABLE child(pid INTEGER REFERENCES parent(id) ON DELETE CASCADE);
+             INSERT INTO parent VALUES(1);
+             INSERT INTO child VALUES(1);",
+        )
+        .unwrap();
+        let tx = db.transaction().unwrap();
+        let result = without_cascades(&tx, || {
+            tx.execute_batch("DROP TABLE parent; ALTER TABLE missing RENAME TO parent;")
+                .map_err(storage_error)
+        });
+        assert!(result.is_err());
+        assert!(tx.db_config(FKEY).unwrap());
+        assert_eq!(
+            tx.query_row("SELECT pid FROM child", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        tx.rollback().unwrap();
+        assert!(db.execute("INSERT INTO child VALUES(2)", []).is_err());
+        db.execute("DELETE FROM parent", []).unwrap();
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM child", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn additive_copy_cannot_publish_a_missing_parent_key() {
+        struct BrokenCopy;
+        impl TableCopy for BrokenCopy {
+            fn added_column(&self) -> Option<&str> {
+                Some("v")
+            }
+
+            fn copy_rows(
+                &self,
+                _: &Connection,
+                _: &str,
+                _: &str,
+                _: &[String],
+                _: &str,
+            ) -> Result<(), SqlError> {
+                // Simulate a faulty copy reporting success without copying the key.
+                Ok(())
+            }
+        }
+        let mut db = Connection::open_in_memory().unwrap();
+        db.set_db_config(FKEY, true).unwrap();
+        db.execute_batch(
+            "CREATE TABLE parent(id INTEGER PRIMARY KEY);
+             CREATE TABLE child(pid INTEGER REFERENCES parent(id) ON DELETE CASCADE);
+             INSERT INTO parent VALUES(1);
+             INSERT INTO child VALUES(1);",
+        )
+        .unwrap();
+        let tx = db.transaction().unwrap();
+        let mut clauses = table_clauses(&tx, "parent").unwrap();
+        clauses.push("v INTEGER".to_owned());
+        let err = rebuild_table(&tx, "parent", &clauses, Some(&BrokenCopy)).unwrap_err();
+        assert_eq!(err.number, 547);
+        assert!(tx.db_config(FKEY).unwrap());
+        tx.rollback().unwrap();
+        let keys: i64 = db
+            .query_row(
+                "SELECT count(*) FROM child JOIN parent ON id=pid",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(keys, 1);
+    }
 
     #[test]
     fn catalog_copy_restores_foreign_keys_even_after_unique_failure() {

@@ -21,6 +21,10 @@ public sealed partial class TypedOracleTests
     [InlineData("int", "7", false, true, "existing")]
     [InlineData("tinyint", "256", false, true, "existing")]
     [InlineData("int", "7", true, false, "referenced")]
+    [InlineData("int", "(7+2)", true, false, "referenced")]
+    [InlineData("int", "(7+2)", false, true, "referenced")]
+    [InlineData("tinyint", "(255+1)", true, false, "referenced")]
+    [InlineData("uniqueidentifier", "NEWID()", true, false, "referenced")]
     [InlineData("int", "NULL", true, false)]
     [InlineData("int", "NULL", true, false, "empty")]
     [InlineData("tinyint", "256", true, false, "empty")]
@@ -71,11 +75,22 @@ public sealed partial class TypedOracleTests
                     await using var children = await child.ExecuteReaderAsync();
                     while (await children.ReadAsync()) events.Add(children.GetInt32(0));
                 }
-                await using var cmd = new SqlCommand($"SELECT * FROM {table} ORDER BY id", client);
+                var query = type == "uniqueidentifier"
+                    ? $"SELECT COUNT(*), COUNT(v), COUNT(DISTINCT v) FROM {table}"
+                    : $"SELECT * FROM {table} ORDER BY id";
+                await using var cmd = new SqlCommand(query, client);
                 await using var rows = await cmd.ExecuteReaderAsync();
                 events.Add(rows.FieldCount);
                 while (await rows.ReadAsync())
                     for (var i=0; i<rows.FieldCount; i++) events.Add(rows.GetValue(i));
+                await rows.CloseAsync();
+                if (mode == "referenced")
+                {
+                    await Apply($"INSERT {table}Child VALUES(999)");
+                    await Apply($"DELETE FROM {table} WHERE id=1");
+                    await using var check = new SqlCommand($"SELECT COUNT(*) FROM {table}Child", client);
+                    events.Add((int)(await check.ExecuteScalarAsync())!);
+                }
             }
             finally
             {

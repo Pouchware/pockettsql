@@ -785,3 +785,26 @@ fn numeric_functions_retain_exact_values_and_errors_across_joins() {
         }
     }
 }
+
+#[test]
+fn cast_projection_and_nullable_antijoin_use_bound_domains() {
+    use SqlValue::{BigInt, Decimal, Int, Null, String as S};
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE CastInputs(id INT PRIMARY KEY, n BIGINT NOT NULL, txt VARCHAR(8) NOT NULL);
+        INSERT CastInputs VALUES(1,9007199254740993,'bad'),(2,256,'2')").unwrap();
+    for from in ["CastInputs p", "CastInputs p JOIN CastInputs q ON p.id=q.id"] {
+        let sql = format!("SELECT CAST(p.n AS DECIMAL(24,2)),TRY_CAST(p.n AS TINYINT),
+            TRY_CONVERT(INT,p.txt),CAST(p.txt AS VARCHAR(1)),CONVERT(BIGINT,p.id)
+            FROM {from} ORDER BY p.id");
+        assert_eq!(rows(&mut s, &sql), vec![
+            vec![Decimal(pockettsql_types::SqlDecimal::parse("9007199254740993.00").unwrap()), Null, Null, S("b".into()), BigInt(1)],
+            vec![Decimal(pockettsql_types::SqlDecimal::parse("256.00").unwrap()), Null, Int(2), S("2".into()), BigInt(2)],
+        ], "{sql}");
+        let err = s.execute_batch(&format!("SELECT CAST(p.n AS INT) FROM {from}")).unwrap_err();
+        assert_eq!(err.number, 8115);
+    }
+    assert!(rows(&mut s, "SELECT id FROM CastInputs WHERE id NOT IN
+        (SELECT TRY_CAST(txt AS INT) FROM CastInputs)").is_empty());
+    assert_eq!(rows(&mut s, "SELECT COUNT(TRY_CAST(txt AS INT)) FROM CastInputs"), vec![vec![Int(1)]]);
+}

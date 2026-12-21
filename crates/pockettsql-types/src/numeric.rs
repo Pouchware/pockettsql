@@ -18,6 +18,18 @@ fn overflow(ty: &SqlType) -> SqlError {
 }
 
 impl SqlType {
+    /// A storage identity only when the entire source domain fits and
+    /// no BIT normalization, rounding or session-dependent error is possible.
+    pub fn widens_integer_to(&self, target: &Self) -> bool {
+        match target {
+            Self::BigInt => self.is_integer(),
+            Self::Int => matches!(self, Self::Bit | Self::TinyInt | Self::SmallInt | Self::Int),
+            Self::SmallInt => matches!(self, Self::Bit | Self::TinyInt | Self::SmallInt),
+            Self::TinyInt => matches!(self, Self::Bit | Self::TinyInt),
+            _ => false,
+        }
+    }
+
     /// Whether a physical i64 can be passed through unchanged. BIT requires
     /// normalization, so only canonical 0 and 1 qualify.
     #[inline(always)]

@@ -642,8 +642,8 @@ pub fn eval_const_to_key(expr: &Expr, vars: &dyn SessionVarsView, collation: Col
         Expr::Var(name) => vars
             .get_var(name)
             .map(|(_, v)| SqlKey::from_sql_value(&v, collation)),
-        Expr::Cast { expr, .. } => eval_const_to_key(expr, vars, collation),
-        Expr::Convert { expr, .. } => eval_const_to_key(expr, vars, collation),
+        // A cast may truncate, round or produce NULL. Never estimate with the raw operand.
+        Expr::Cast { .. } | Expr::Convert { .. } => None,
         _ => None,
     }
 }

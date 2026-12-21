@@ -3748,3 +3748,9 @@ instead keeps its depth and becomes uncommittable until rollback succeeds.
 The tests cover writer and savepoint boundaries, replica refusal, explicit
 rollback retry, and both direct reset and sp_reset_connection. These are
 storage safety invariants. They do not establish SQL Server error parity.
+
+A separate fault case uses SQLite ON CONFLICT ROLLBACK to end the
+physical transaction while a logical owner still exists. The failure
+previously left XACT_STATE at 1. Until full rollback the owner is now
+uncommittable. The test checks that a later insert cannot escape into
+autocommit, then repeats the same insert after explicit cleanup.

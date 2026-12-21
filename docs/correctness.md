@@ -2054,3 +2054,20 @@ POCKET_ARITHMETIC_EDGE=1 is exploratory only and incompatible with the
 required reference gate. Extend the campaign to seeded nested expressions,
 mixed types, parameterization and reduced counterexamples. Check non-default
 session settings and precision limits for unequal-scale addition separately.
+
+### Nested arithmetic generation and reduction
+
+NestedArithmeticCampaign uses seeds 1729, 65537 and 314159. Each generates
+100 expressions by default. Set POCKET_ARITHMETIC_CASES=1000 for the longer
+run. Compare direct and CTE results on each connection and across engines.
+Group failures by differing fields or error triples and greedily replace
+subtrees while preserving that signature. A group can contain unrelated
+causes. Seed and index reproduce the original expression.
+
+SQL Edge exposed 44 value differences in the first 300 expressions. All
+three reduced examples were divisions. Exact division and decimal AVG
+discard the remainder, while explicit narrowing casts still round. Direct
+Edge replay of the two corpus queries and separate cast controls confirmed
+the distinction. All 300 passed after separating those operations. The
+3,000-expression run exposed a separate alignment overflow (65537/529).
+Validate both rules with 2022 and 2025 before generalizing to all profiles.

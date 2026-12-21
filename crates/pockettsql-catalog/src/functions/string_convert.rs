@@ -887,7 +887,7 @@ pub(super) fn register_string_and_convert_udfs(
             return Ok(Value::Null);
         }
         dec_bin_op(v1, v2, |a, b| match result_type {
-            Some((p, s)) => a.checked_div_to(b, p, s),
+            Some((p, s)) => a.sql_quotient(b, p, s),
             None => a.checked_div(b),
         })
     })?;

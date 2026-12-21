@@ -57,7 +57,7 @@ impl ExactAggregate {
             Self::DecimalAverage => {
                 let avg = s
                     .sum
-                    .checked_div_to(SqlDecimal::from_i64(s.count), 38, s.sum.scale.max(6))
+                    .sql_quotient(SqlDecimal::from_i64(s.count), 38, s.sum.scale.max(6))
                     .map_err(|_| overflow())?;
                 Value::Text(avg.to_string())
             }

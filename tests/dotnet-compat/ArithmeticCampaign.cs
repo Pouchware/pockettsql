@@ -34,18 +34,7 @@ public sealed partial class TypedOracleTests
         await using var local = new SqlConnection(fx.ConnectionString(encrypt:false, pooling:false));
         await local.OpenAsync();
         await using var reference = ReferenceConnection() is string cs ? new SqlConnection(cs) : null;
-        if (reference != null)
-        {
-            await reference.OpenAsync();
-            if (Environment.GetEnvironmentVariable("POCKET_ARITHMETIC_EDGE") == "1")
-            {
-                Assert.NotEqual("1", Environment.GetEnvironmentVariable("MSSQL_ORACLE_REQUIRED"));
-                await using var edition = new SqlCommand("SELECT @@VERSION", reference);
-                Assert.Contains("Azure SQL Edge", (string)(await edition.ExecuteScalarAsync())!);
-                log.WriteLine("Exploratory SQL Edge comparison only.");
-            }
-            else await VerifyReference(reference);
-        }
+        await OpenArithmeticReference(reference);
 
         var domains = new[] { (38,2), (38,38), (12,6), (35,0), (22,16), (38,0) };
         var failures = new List<string>();
@@ -77,5 +66,125 @@ public sealed partial class TypedOracleTests
             }
         }
         Assert.True(failures.Count == 0, $"{failures.Count} mismatches\n" + string.Join("\n", failures.Take(5)));
+    }
+
+    private async Task OpenArithmeticReference(SqlConnection? reference)
+    {
+        if (reference != null)
+        {
+            await reference.OpenAsync();
+            if (Environment.GetEnvironmentVariable("POCKET_ARITHMETIC_EDGE") == "1")
+            {
+                Assert.NotEqual("1", Environment.GetEnvironmentVariable("MSSQL_ORACLE_REQUIRED"));
+                await using var edition = new SqlCommand("SELECT @@VERSION", reference);
+                Assert.Contains("Azure SQL Edge", (string)(await edition.ExecuteScalarAsync())!);
+                log.WriteLine("Exploratory SQL Edge comparison only.");
+            }
+            else await VerifyReference(reference);
+        }
+    }
+
+    private sealed record ArithmeticNode(string Token, ArithmeticNode? Left = null, ArithmeticNode? Right = null)
+    {
+        public string Sql => Left == null ? Token : $"({Left.Sql} {Token} {Right!.Sql})";
+
+        public IEnumerable<ArithmeticNode> Reductions()
+        {
+            if (Left == null || Right == null) yield break;
+            yield return Left;
+            yield return Right;
+            foreach (var x in Left.Reductions()) yield return this with { Left = x };
+            foreach (var y in Right.Reductions()) yield return this with { Right = y };
+        }
+
+        public static ArithmeticNode Generate(Random rng, int depth)
+        {
+            if (depth > 0)
+                return new("+-*/%"[rng.Next(5)].ToString(),
+                    Generate(rng, depth - 1), Generate(rng, rng.Next(depth)));
+            int p = rng.Next(2, 39), s = rng.Next(p);
+            string value = new[] { "0.125", "-1.75", "3", "7.005", "-0.5", "2.51" }[rng.Next(6)];
+            return new($"CAST({value} AS decimal({p},{s}))");
+        }
+    }
+
+    private static string Difference(string expected, string actual)
+    {
+        if (expected == actual) return "";
+        if (expected.StartsWith("error ") || actual.StartsWith("error "))
+            return (expected.StartsWith("error ") ? expected : "row") + " -> " +
+                (actual.StartsWith("error ") ? actual : "row");
+        using var a = JsonDocument.Parse(expected);
+        using var b = JsonDocument.Parse(actual);
+        return string.Join(",", a.RootElement.EnumerateObject()
+            .Where(x => x.Value.GetRawText() != b.RootElement.GetProperty(x.Name).GetRawText())
+            .Select(x => x.Name));
+    }
+
+    [Theory]
+    [InlineData(1729)]
+    [InlineData(65537)]
+    [InlineData(314159)]
+    public async Task NestedArithmeticCampaign(int seed)
+    {
+        await using var local = new SqlConnection(fx.ConnectionString(encrypt:false, pooling:false));
+        await local.OpenAsync();
+        await using var reference = ReferenceConnection() is string cs ? new SqlConnection(cs) : null;
+        await OpenArithmeticReference(reference);
+
+        async Task<(string Key, string Detail)> Compare(ArithmeticNode node)
+        {
+            var sql = $"SELECT {node.Sql} AS v";
+            var direct = await ScalarSnapshot(local, sql);
+            var cte = $"WITH d AS ({sql}) SELECT v FROM d";
+            var wrapped = await ScalarSnapshot(local, cte);
+            if (direct != wrapped)
+                return ("cte " + Difference(direct, wrapped), $"{sql}\n{direct}\n{wrapped}");
+            if (reference != null)
+            {
+                var expected = await ScalarSnapshot(reference, sql);
+                var projected = await ScalarSnapshot(reference, cte);
+                if (expected != projected)
+                    return ("reference cte " + Difference(expected, projected), $"{cte}\n{expected}\n{projected}");
+                if (expected != direct)
+                    return ("oracle " + Difference(expected, direct), $"{sql}\n{expected}\n{direct}");
+            }
+            else if (direct.StartsWith("error ") && !direct.StartsWith("error 8115 ") &&
+                     !direct.StartsWith("error 8134 "))
+                return (direct, sql);
+            return ("", "");
+        }
+
+        var repetitions = Environment.GetEnvironmentVariable("POCKET_ARITHMETIC_CASES") is string raw
+            ? int.Parse(raw) : 100;
+        Assert.InRange(repetitions, 100, 100000);
+        var rng = new Random(seed);
+        var groups = new Dictionary<string, (int Count, string Example)>();
+        for (int i = 0; i < repetitions; i++)
+        {
+            var node = ArithmeticNode.Generate(rng, rng.Next(2, 5));
+            var (key, detail) = await Compare(node);
+            if (key == "") continue;
+            if (groups.TryGetValue(key, out var group))
+            {
+                groups[key] = (group.Count + 1, group.Example);
+                continue;
+            }
+            while (true)
+            {
+                var before = node;
+                foreach (var smaller in node.Reductions())
+                {
+                    var candidate = await Compare(smaller);
+                    if (candidate.Key != key) continue;
+                    node = smaller;
+                    detail = candidate.Detail;
+                    break;
+                }
+                if (node == before) break;
+            }
+            groups[key] = (1, $"seed={seed} index={i} {key} {detail}");
+        }
+        Assert.True(groups.Count == 0, string.Join("\n", groups.Values.Select(g => $"{g.Count}x {g.Example}")));
     }
 }

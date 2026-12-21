@@ -371,10 +371,20 @@ impl SqlDecimal {
     }
 
     pub fn checked_div(self, rhs: Self) -> Result<Self, SqlError> {
-        self.checked_div_to(rhs, 38, self.scale.clamp(6, 18))
+        self.sql_quotient(rhs, 38, self.scale.clamp(6, 18))
     }
 
+    /// Rounded fixed-point division for callers explicitly requesting rounding.
     pub fn checked_div_to(self, rhs: Self, precision: u8, scale: u8) -> Result<Self, SqlError> {
+        self.divide_to(rhs, precision, scale, true)
+    }
+
+    /// SQL decimal division and AVG discard the remaining fractional digits.
+    pub fn sql_quotient(self, rhs: Self, precision: u8, scale: u8) -> Result<Self, SqlError> {
+        self.divide_to(rhs, precision, scale, false)
+    }
+
+    fn divide_to(self, rhs: Self, precision: u8, scale: u8, round: bool) -> Result<Self, SqlError> {
         if rhs.unscaled == 0 {
             return Err(SqlError::divide_by_zero());
         }
@@ -418,7 +428,7 @@ impl SqlDecimal {
             }
             rem >= d - rem
         };
-        q = q.checked_add(u128::from(round_up)).ok_or_else(overflow)?;
+        q = q.checked_add(u128::from(round && round_up)).ok_or_else(overflow)?;
         if q >= 10_u128.pow(precision.into()) {
             return Err(overflow());
         }

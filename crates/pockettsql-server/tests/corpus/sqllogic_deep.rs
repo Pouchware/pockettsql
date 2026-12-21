@@ -5,14 +5,14 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             name: "deep_decimal_literal_precision",
             setup: "",
-            query: "SELECT 1.00 / 3.00, 2.00 / 3.0000",
-            expected_rows: vec![vec!["0.333333", "0.66666667"]],
+            query: "SELECT 1.00 / 3.00, 2.00 / 3.0000, CAST(0.6666666666 AS decimal(9,8))",
+            expected_rows: vec![vec!["0.333333", "0.66666666", "0.66666667"]],
         },
         Scenario {
             name: "deep_decimal_division_scale",
             setup: "",
-            query: "SELECT CAST(1 AS DECIMAL(6,2))/CAST(3 AS DECIMAL(6,2)), CAST(-2 AS DECIMAL(6,2))/CAST(3 AS DECIMAL(6,2)), CAST(2 AS DECIMAL(38,2))/CAST(3 AS DECIMAL(38,2))",
-            expected_rows: vec![vec!["0.333333333", "-0.666666667", "0.666667"]],
+            query: "SELECT CAST(1 AS DECIMAL(6,2))/CAST(3 AS DECIMAL(6,2)), CAST(-2 AS DECIMAL(6,2))/CAST(3 AS DECIMAL(6,2)), CAST(2 AS DECIMAL(38,2))/CAST(3 AS DECIMAL(38,2)), CAST(-0.6666666666 AS decimal(10,9)), CAST(0.6666666666 AS decimal(7,6))",
+            expected_rows: vec![vec!["0.333333333", "-0.666666666", "0.666666", "-0.666666667", "0.666667"]],
         },
         Scenario {
             name: "deep_three_valued_logic_nulls",

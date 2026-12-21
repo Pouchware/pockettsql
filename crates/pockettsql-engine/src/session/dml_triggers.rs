@@ -328,8 +328,7 @@ impl Session {
             FlowSignal::Return(Some(v)) => coerce_value(v, &eff_ret_ty)?,
             _ => SqlValue::Null,
         };
-        outputs.push(ExecOutput::ReturnValue {
-            name: "RETURN_VALUE".into(),
+        outputs.push(ExecOutput::ScalarReturn {
             sql_type: eff_ret_ty,
             value: ret_val,
         });
@@ -561,7 +560,9 @@ impl Session {
             }
         }
         let rc = match sig {
-            FlowSignal::Return(Some(v)) => v.as_i64()?.unwrap_or(0) as i32,
+            FlowSignal::Return(Some(SqlValue::Int(status))) => status,
+            FlowSignal::Return(Some(SqlValue::Null)) => 0,
+            FlowSignal::Return(Some(_)) => return Err(SqlError::internal("Expected an INT procedure status.")),
             _ => 0,
         };
         outputs.push(ExecOutput::ReturnValue {

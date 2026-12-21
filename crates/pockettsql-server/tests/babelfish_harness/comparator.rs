@@ -117,6 +117,7 @@ pub fn exec_outputs_to_outcomes(
                     }
                     ExecOutput::Message(_)
                     | ExecOutput::EnvDbChange { .. }
+                    | ExecOutput::ScalarReturn { .. }
                     | ExecOutput::Done
                     | ExecOutput::ReturnValue { .. } => {}
                 }

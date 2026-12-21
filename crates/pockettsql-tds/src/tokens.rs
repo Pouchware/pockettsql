@@ -252,6 +252,9 @@ pub fn encode_error(buf: &mut Vec<u8>, err: &SqlError) {
     buf[len_pos] = len_le[0];
     buf[len_pos + 1] = len_le[1];
     encode_termination_info(buf, err);
+    if let Some(info) = &err.trailing_info {
+        encode_info(buf, info.number, info.state, info.severity, &info.message);
+    }
     if let Some(summary) = err.constraint_summary() {
         encode_error(buf, &summary);
     }
@@ -556,7 +559,7 @@ pub fn encode_return_value_with_max_body(
     buf.push(0xAC); // RETURNVALUE
     buf.extend_from_slice(&0_u16.to_le_bytes()); // ParamOrdinal
     write_b_varchar(buf, name);
-    buf.push(0x01); // Status: output parameter
+    buf.push(if name.is_empty() { 0x02 } else { 0x01 }); // UDF return or named output
     buf.extend_from_slice(&0_u32.to_le_bytes()); // UserType
     buf.extend_from_slice(&0x0001_u16.to_le_bytes()); // Flags (nullable)
     write_type_info(buf, ty);

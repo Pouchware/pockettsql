@@ -1106,3 +1106,28 @@ sp_executesql and compiled execution share name resolution and missing
 argument error 8178. Local tests cover reordered names, missing first
 argument, explicit NULL and persisted effects. Verify duplicate names,
 extra arguments, mixed positional forms and defaults on live servers.
+
+### RPC bindings and parameter type identity
+
+The binding map assigns each declaration at most one argument, before
+conversions and body execution. Compiled SELECT and DML reuse declaration
+ordinals, including reordered named inputs. Unused declarations still
+undergo type conversion on hits. Ordinary sp_executesql, scalar function
+RPC and user procedure invocation use the same duplicate, excess, unknown
+and positional ordering checks. Error numbers follow the
+[Microsoft error catalog](https://learn.microsoft.com/en-us/sql/relational-databases/errors-events/database-engine-events-and-errors-8000-to-8999).
+Their precedence, severity and state remain pending on live references.
+
+Cache only declaration syntax. Resolve alias types in the active database
+at execution and route alias parameters to ordinary execution until the
+compiled plan tracks these dependencies. Reject duplicate declarations
+and trailing statements. Never substitute a dbo alias for a missing
+explicitly qualified schema. Local tests change an alias from TINYINT to
+INT and drop it while reusing the declaration.
+
+The typed SqlClient campaign invokes a procedure and sp_executesql with
+reordered, missing, duplicate, unknown, NULL and valid retry inputs. It
+records affected counts, typed rows and the first error triple. Local
+checks require no rows on error. Live comparison remains pending.
+Open checks include collation-sensitive names, OUTPUT and default
+arguments, table types, and error order when multiple inputs are invalid.

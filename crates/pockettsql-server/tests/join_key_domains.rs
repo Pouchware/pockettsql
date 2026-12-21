@@ -709,3 +709,21 @@ fn repeat_limits_apply_to_complete_copies_in_the_result_domain() {
     assert_eq!(s.execute_batch("SELECT REPLICATE(CAST(N'abc' AS NVARCHAR(MAX)),2147483647)")
         .unwrap_err().number, 701);
 }
+
+#[test]
+fn stuff_preserves_domain_and_deletion_boundaries() {
+    use SqlValue::{BigInt, Int, Null, String as S};
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    assert_eq!(rows(&mut s, "SELECT STUFF(0x414243,2,1,0x44), STUFF('abc',1,3,NULL),
+        STUFF('abc',4,0,'x'), STUFF('abc',2,-1,'x'), STUFF('abc',2,99,NULL),
+        STUFF(N'😀x' COLLATE Latin1_General_100_CI_AS,3,1,N'z'),
+        STUFF(N'😀x' COLLATE Latin1_General_100_CI_AS_SC,2,1,N'z')"),
+        vec![vec![S("ADC".into()), S(String::new()), Null, Null, S("a".into()),
+            S("😀z".into()), S("😀z".into())]]);
+    assert_eq!(rows(&mut s, "SELECT DATALENGTH(STUFF('abc',2,1,'xyz')),
+        DATALENGTH(STUFF('abc',2,1,N'xyz')),DATALENGTH(STUFF(REPLICATE('a',8000),1,0,'xx')),
+        DATALENGTH(STUFF(REPLICATE(N'a',4000),1,0,N'xx')),
+        DATALENGTH(STUFF('abc',1,1,CAST('x' AS VARCHAR(MAX))))"),
+        vec![vec![Int(5), Int(10), Int(8000), Int(8000), BigInt(3)]]);
+}

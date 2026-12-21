@@ -1933,3 +1933,18 @@ rejects output over 64 MiB of internal UTF-8 with error 701 before allocating.
 Streaming MAX values and migration of legacy two-argument expressions
 (which lack input type information) remain pending. Validate TDS results,
 dynamic expressions and large counts against SQL Server 2022 and 2025.
+
+### STUFF domains and clipping
+
+STUFF formerly formatted binary inputs as hexadecimal or GUIDs and always
+advertised NVARCHAR(MAX). Binding now tracks both input widths, MAX
+propagation, source collation and literal positions. The storage function
+uses the same character boundaries as SUBSTRING and the same bounded
+output builder as REPLACE. A NULL replacement deletes characters. Deleting
+the entire input yields an empty string, distinct from an invalid position.
+
+Local cases include binary text, deletion beyond the end, bounded expansion,
+mixed Unicode inputs, MAX promotion and supplementary positions. SQL Edge
+probes informed the metadata examples. SQL Server 2022 and 2025, mixed
+collation precedence, code pages other than CP1252 for binary inputs and
+legacy stored expressions without domain arguments remain pending.

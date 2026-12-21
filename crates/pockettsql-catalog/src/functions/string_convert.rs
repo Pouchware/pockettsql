@@ -620,32 +620,40 @@ pub(super) fn register_string_and_convert_udfs(
         Ok(Value::Integer(i64::try_from(pos)
             .map_err(|_| tsql_udf_err(8115, 16, 1, "CHARINDEX position overflow."))?))
     })?;
-    reg_det(conn, "tsql_stuff", 4, |ctx| {
-        if matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) || matches!(ctx.get_raw(2), ValueRef::Null) {
-            return Ok(Value::Null);
-        }
-        let s = value_ref_to_string(ctx.get_raw(0));
-        let start: i64 = ctx.get(1)?;
-        let len: i64 = ctx.get(2)?;
-        if start <= 0 || len < 0 {
-            return Ok(Value::Null);
-        }
-        let chars: Vec<char> = s.chars().collect();
-        let idx = (start - 1) as usize;
-        if idx >= chars.len() {
-            return Ok(Value::Null);
-        }
-        let repl = if matches!(ctx.get_raw(3), ValueRef::Null) {
-            String::new()
-        } else {
-            value_ref_to_string(ctx.get_raw(3))
-        };
-        let end = (idx + len as usize).min(chars.len());
-        let mut out: String = chars[..idx].iter().collect();
-        out.push_str(&repl);
-        out.extend(&chars[end..]);
-        Ok(Value::Text(out))
-    })?;
+    for arity in [4, 8] {
+        reg_det(conn, "tsql_stuff", arity, move |ctx| {
+            use pockettsql_types::{Collation, SqlType, util};
+            if (0..3).any(|i| matches!(ctx.get_raw(i), ValueRef::Null)) {
+                return Ok(Value::Null);
+            }
+            let start = ctx.get::<i64>(1)?;
+            let len = ctx.get::<i64>(2)?;
+            if start <= 0 || len < 0 { return Ok(Value::Null); }
+            let (coll, ty) = if arity == 4 {
+                (Collation::Latin1General100CiAsSc, SqlType::NVarChar(None))
+            } else {
+                let coll = ctx.get_raw(4).as_str().ok().and_then(Collation::from_name)
+                    .ok_or_else(|| tsql_udf_err(448, 16, 1, "Invalid STUFF collation."))?;
+                let ty = ctx.get_raw(5).as_str().ok().and_then(SqlType::deserialize_spec)
+                    .filter(|ty| matches!(ty, SqlType::NVarChar(_) | SqlType::VarChar(_)))
+                    .ok_or_else(|| tsql_udf_err(8116, 16, 1, "Invalid STUFF result domain."))?;
+                (coll, ty)
+            };
+            let text = implicit_text(ctx.get_raw(0), arity == 8 && ctx.get::<bool>(6)?)?;
+            let sc = coll.supplementary_characters();
+            let lo = usize::try_from(start - 1).unwrap_or(usize::MAX);
+            let hi = lo.saturating_add(usize::try_from(len).unwrap_or(usize::MAX));
+            let prefix = slice_text(&text, 0, lo, sc)?;
+            if prefix.len() == text.len() { return Ok(Value::Null); }
+            let suffix = slice_text(&text, hi, usize::MAX, sc)?;
+            let replacement = if matches!(ctx.get_raw(3), ValueRef::Null) {
+                std::borrow::Cow::Borrowed("")
+            } else {
+                implicit_text(ctx.get_raw(3), arity == 8 && ctx.get::<bool>(7)?)?
+            };
+            Ok(Value::Text(util::splice_text(prefix, &replacement, suffix, coll, &ty)))
+        })?;
+    }
     for arity in [2, 5] {
         reg_det(conn, "tsql_replicate", arity, move |ctx| {
             use pockettsql_types::{Collation, SqlType};

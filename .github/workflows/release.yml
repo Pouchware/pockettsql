@@ -100,7 +100,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item target/release/pockettsql-server.exe, target/release/pockettsql-migrate.exe, README.md, ARCHITECTURE.md, LICENSE-MIT, LICENSE-APACHE -Destination dist/
           Compress-Archive -Path dist\* -DestinationPath "${{ matrix.archive }}" -Force
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.archive }}
           path: ${{ matrix.archive }}
@@ -149,7 +149,7 @@ jobs:
           cd out/assets
           sha256sum * > SHA256SUMS
           sha256sum -c SHA256SUMS
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release
           path: out/assets/
@@ -177,7 +177,7 @@ jobs:
           for cli in out/venv/bin/pockettsql out/js/node_modules/.bin/pockettsql; do
             test "$("$cli" --version)" = "pockettsql-server $VERSION"
           done
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: package-candidates
           path: |

@@ -4,7 +4,7 @@ use super::*;
 use pockettsql_types::error::ErrorOrigin;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::session) enum Disposition {
+enum Disposition {
     Continue,
     EndBatch,
     Rollback,
@@ -12,8 +12,8 @@ pub(in crate::session) enum Disposition {
 
 #[derive(Debug, Clone, Copy)]
 pub(in crate::session) struct StatementFailure {
-    pub disposition: Disposition,
-    pub doom_if_caught: bool,
+    disposition: Disposition,
+    doom_if_caught: bool,
     report_statement_end: bool,
 }
 
@@ -60,7 +60,26 @@ impl Policy {
 
 }
 
+/// Matches Babelfish `err_handler.c::is_xact_abort_txn_compilation_error`:
+/// compile-time errors that roll back an open transaction when `SET XACT_ABORT ON`.
+pub(super) fn is_xact_abort_txn_compilation_error(num: i32) -> bool {
+    matches!(num, 2747 | 8159 | 11717 | 16948)
+}
+
 impl Session {
+    pub(in crate::session) fn apply_caught_failure(&mut self, error: &SqlError) {
+        if self.statement_failure(error, error.origin == ErrorOrigin::Dml).doom_if_caught {
+            self.transaction.doom();
+        }
+    }
+
+    pub(in crate::session) fn may_continue_after(&self, failure: StatementFailure) -> bool {
+        // Replay must stop before a later COMMIT can expose a failed entry's prefix.
+        self.try_depth == 0 && !(self.archiving_suppressed && self.replication_suppressed)
+            && failure.disposition == Disposition::Continue
+    }
+
+
     pub(in crate::session) fn statement_failure(&self, error: &SqlError, is_dml: bool) -> StatementFailure {
         Policy {
             ansi_warnings: self.ansi_warnings,

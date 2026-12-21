@@ -2,6 +2,7 @@
 //! are isolated from the storage, journal and protocol adapters.
 pub mod events;
 mod state;
+mod statement;
 pub(super) mod failure;
 pub(super) use state::State;
 use state::RollbackTarget;
@@ -668,7 +669,6 @@ impl Session {
 
     fn begin_tx_inner(&mut self, name: Option<&str>) -> Result<(), SqlError> {
         if self.transaction.depth() == 0 {
-            self.runtime.write().current_tx_id = self.instance.allocate_tx_id();
             let db_now = self.current_db();
             let (allow_snapshot, rcsi) = self.instance.snapshot_manager.db_flags(&db_now);
             if self.isolation_level == IsolationLevel::Snapshot && !allow_snapshot {
@@ -695,6 +695,7 @@ impl Session {
             } else {
                 self.transaction.storage_ended();
             }
+            self.runtime.write().current_tx_id = self.instance.allocate_tx_id();
             self.tx_resources.snapshot_ver = snapshot;
             self.record_transaction(transaction_events::Change::Begin);
         }
@@ -722,6 +723,10 @@ impl Session {
             let _ = self.conn.execute_batch("ROLLBACK");
             self.transaction.finish();
         }
+    }
+
+    pub(super) fn journal_failed(&mut self) {
+        self.transaction.doom();
     }
 
     pub(super) fn has_staged_ops(&self) -> bool {
@@ -1204,7 +1209,7 @@ impl Session {
                 // except for the specific compilation error codes in Babelfish `err_handler.c`.
                 if self.xact_abort
                     && self.transaction.depth() > 0
-                    && is_xact_abort_txn_compilation_error(e.number)
+                    && failure::is_xact_abort_txn_compilation_error(e.number)
                 {
                     let _ = self.rollback_tx(None);
                 }

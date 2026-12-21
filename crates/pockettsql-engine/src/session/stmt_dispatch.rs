@@ -98,12 +98,7 @@ impl Session {
                     let failure = self.statement_failure(&e, is_dml);
                     let e = failure.diagnostic(e);
                     self.record_statement_error(&e);
-                    if self.try_depth == 0
-                        // Replay must stop before a subsequent COMMIT can
-                        // expose a prefix of a failed journal entry.
-                        && !(self.archiving_suppressed && self.replication_suppressed)
-                        && failure.disposition == super::transaction::failure::Disposition::Continue
-                    {
+                    if self.may_continue_after(failure) {
                         outputs.push(ExecOutput::Error(e));
                         pc += 1;
                         continue;
@@ -365,64 +360,7 @@ impl Session {
         if self.cancel_flag.load(Ordering::Relaxed) {
             return Err(SqlError::cancelled());
         }
-        if !(self.showplan_text || self.showplan_xml || self.showplan_all)
-            && self.implicit_transactions && self.transaction.depth() == 0 && stmt_starts_implicit_tx(stmt) {
-            self.begin_tx()?;
-            // Implicit BEGIN has no SQL text in the enclosing request.
-            if self.in_execute_batch && self.replay_enabled() {
-                self.journal_request(&self.current_db(), "BEGIN TRANSACTION;", false)?;
-            }
-        }
-        // SQLite TEMP writes need rollback scope, but reserving the main
-        // writer here would block unrelated DDL on every other connection.
-        if self.transaction.depth() > 0 && !self.transaction.storage_active() {
-            let target = match stmt {
-                Stmt::Insert(i) => Some(&i.table),
-                Stmt::Update(u) => Some(&u.target),
-                Stmt::Delete(d) => Some(&d.target),
-                _ => None,
-            };
-            if target.is_some_and(|name| name.parts.len() == 1
-                && name.table_name().starts_with('#') && !name.table_name().starts_with("##")) {
-                self.materialize_storage(false)?;
-            }
-        }
-        if self.transaction.depth() > 0
-            && !self.transaction.storage_active()
-            && !matches!(
-                stmt,
-                Stmt::Select(_)
-                    | Stmt::Insert(_)
-                    | Stmt::Update(_)
-                    | Stmt::Delete(_)
-                    | Stmt::BeginTran { .. }
-                    | Stmt::CommitTran { .. }
-                    | Stmt::RollbackTran { .. }
-                    | Stmt::SaveTran { .. }
-                    | Stmt::WaitForDelay(_)
-                    | Stmt::WaitForTime(_)
-                    | Stmt::SetOption(_)
-                    | Stmt::SetVar { .. }
-                    | Stmt::SelectAssign(_)
-                    | Stmt::Declare(_)
-                    | Stmt::DeclareTable { .. }
-                    | Stmt::Print(_)
-                    | Stmt::If { .. }
-                    | Stmt::While { .. }
-                    | Stmt::BeginEnd(_)
-                    | Stmt::TryCatch { .. }
-                    | Stmt::Return(_)
-                    | Stmt::Break
-                    | Stmt::Continue
-                    | Stmt::Goto(_)
-                    | Stmt::Label(_)
-                    | Stmt::Throw(_)
-                    | Stmt::RaisError { .. }
-                    | Stmt::NoOp
-            )
-        {
-            self.materialize_tx_to_sqlite()?;
-        }
+        self.prepare_statement_transaction(stmt)?;
         match stmt {
             Stmt::UpdateStatistics { target } => {
                 let meta = self.resolve_user_table(target)?;

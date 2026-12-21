@@ -404,7 +404,7 @@ impl Session {
         // Do not guess which nested operations succeeded.
         if self.transaction.depth() > 0 && statements().nth(completed).is_some_and(|s| !local_statement(s)
             && crate::engine::stmt_contains_write(s)) {
-            self.transaction.doom();
+            self.journal_failed();
             return Err(SqlError::internal("Cannot journal a partially executed compound statement. Roll back the transaction."));
         }
         if !writes && !control {
@@ -425,7 +425,7 @@ impl Session {
         if result.is_ok() && self.replica_boundary && writes {
             self.approved_prefix = true;
         } else if result.is_err() && self.transaction.depth() > 0 {
-            self.transaction.doom();
+            self.journal_failed();
         }
         result
     }

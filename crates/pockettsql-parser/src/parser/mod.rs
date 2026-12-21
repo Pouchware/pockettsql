@@ -20,6 +20,16 @@ pub fn parse_batches_with_options(input: &str, quoted_identifier: bool) -> Resul
     p.parse_batches()
 }
 
+/// Consume a complete catalog identifier using the same rules as SQL text.
+pub fn parse_object_name(input: &str) -> Result<ObjectName, SqlError> {
+    let mut parser = Parser::new(input, tokenize(input)?);
+    let name = parser.parse_object_name()?;
+    if !parser.is_eof() || name.parts.len() > 4 {
+        return Err(parser.unexpected());
+    }
+    Ok(name)
+}
+
 pub fn parse_batch(input: &str) -> Result<Batch, SqlError> {
     let tokens = tokenize(input)?;
     let mut p = Parser::new(input, tokens);

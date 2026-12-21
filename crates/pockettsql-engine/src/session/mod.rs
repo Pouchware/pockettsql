@@ -1565,36 +1565,7 @@ impl Session {
     }
 
     pub(crate) fn resolve_synonym_obj(&self, obj: &ObjectName) -> Result<Option<ObjectName>, SqlError> {
-        let mut cur = obj.clone();
-        let mut resolved = false;
-        for _ in 0..4 {
-            let tbl = cur.table_name();
-            if cur.db_name().is_some() || tbl.starts_with('#') || tbl.starts_with('@') {
-                break;
-            }
-            let schema = cur.schema_name().unwrap_or("dbo");
-            let next_str = match find_synonym(&self.conn, schema, tbl)? {
-                Some(s) => Some(s),
-                None if cur.schema_name().is_none() && !schema.eq_ignore_ascii_case("dbo") => {
-                    find_synonym(&self.conn, "dbo", tbl)?
-                }
-                None => None,
-            };
-            let Some(ts) = next_str else {
-                break;
-            };
-            let parts: Vec<String> = ts
-                .split('.')
-                .map(|p| p.trim().trim_matches(|c| c == '[' || c == ']').to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-            if parts.is_empty() {
-                break;
-            }
-            cur = ObjectName { parts };
-            resolved = true;
-        }
-        Ok(if resolved { Some(cur) } else { None })
+        pockettsql_binder::BindContext::new(&self.conn, self).resolve_synonym_target(obj)
     }
 
     pub(crate) fn resolve_user_table(&self, obj: &ObjectName) -> Result<TableMeta, SqlError> {

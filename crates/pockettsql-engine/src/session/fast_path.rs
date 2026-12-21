@@ -258,7 +258,7 @@ impl Session {
                     dummy_vars.reserve(decls.len());
                     for (i, d) in decls.iter().enumerate() {
                         let fv = bindings.value(rpc_args, i)?;
-                        let sv = fast_rpc_val_to_sql_value(fv, &d.sql_type)?;
+                        let sv = convert_fast_parameter(fv, &d.sql_type, 5)?;
                         dummy_vars.insert(d.name_lower.to_string(), (d.sql_type.clone(), sv));
                     }
                 }
@@ -822,7 +822,7 @@ impl Session {
                     dummy_vars.reserve(decls.len());
                     for (i, d) in decls.iter().enumerate() {
                         let fv = bindings.value(rpc_args, i)?;
-                        let sv = fast_rpc_val_to_sql_value(fv, &d.sql_type)?;
+                        let sv = convert_fast_parameter(fv, &d.sql_type, 5)?;
                         dummy_vars.insert(d.name_lower.to_string(), (d.sql_type.clone(), sv));
                     }
                 }
@@ -1391,6 +1391,10 @@ fn compiled_arguments(
 }
 
 pub(super) fn fast_rpc_val_to_sql_value(fv: FastRpcVal<'_>, target: &SqlType) -> Result<SqlValue, SqlError> {
+    convert_fast_parameter(fv, target, 1)
+}
+
+fn convert_fast_parameter(fv: FastRpcVal<'_>, target: &SqlType, state: u8) -> Result<SqlValue, SqlError> {
     let raw = match fv {
         FastRpcVal::Null => return Ok(SqlValue::Null),
         FastRpcVal::Bit(b) => SqlValue::Bit(b),
@@ -1409,7 +1413,8 @@ pub(super) fn fast_rpc_val_to_sql_value(fv: FastRpcVal<'_>, target: &SqlType) ->
         FastRpcVal::Str(s) => SqlValue::String(s.to_string()),
         FastRpcVal::Bin(b) => SqlValue::Binary(b.to_vec()),
     };
-    coerce_value(raw, target)
+    let source = raw.default_type();
+    super::rpc_arguments::convert_parameter(raw, &source, target, state)
 }
 
 #[inline]

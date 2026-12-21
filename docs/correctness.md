@@ -3555,3 +3555,22 @@ and PreparedDirection cover text and RPC procedures, sp_executesql,
 sp_prepare/sp_execute, sp_prepexec and scalar functions. The TDS fast
 decoder declines output requests. Outstanding checks include direction
 precedence with multiple argument errors, aliases and table parameters.
+
+### Conversion at routine boundaries
+
+Resolve directions and conversions in formal order. Input conversion uses
+8114 state 5 during first binding, state 1 on reuse, versus state 2 during
+output copy-back. ParameterFailures, RpcParameterFailures,
+UnusedParameterConversion and CachedPredicateConversions exercise both
+SQL Server references. Repeated failed calls stayed at 5 until a valid
+binding. A second connection then saw 1, switching ANSI_WARNINGS off
+produced 5 and restoring it brought back 1. The explicit alias and unused
+argument probes and cached predicate oracle supersede the older local
+220/245 expectations. No procedure rows may be inserted on failure.
+
+Bounded shared signatures retain parsed procedures or dynamic declarations,
+never session values. Alias resolution still consults the current catalog.
+The signature cache is an approximation of SQL Server plan residency.
+Exact eviction, long signatures, transactional DDL, mixed fast/general plan
+reuse, and source widths erased by the compact fast RPC representation
+still need investigation. The fast path uses its actual compilation stage.

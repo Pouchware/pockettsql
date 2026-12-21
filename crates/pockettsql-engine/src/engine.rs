@@ -338,13 +338,34 @@ pub struct CachedVarDecl {
 
 type PdefCacheShard = RwLock<HashMap<Box<str>, Arc<[CachedVarDecl]>>>;
 
+#[derive(Hash, PartialEq, Eq)]
+pub(crate) struct SignatureKey {
+    pub db: Box<str>,
+    pub epoch: u64,
+    pub options: i32,
+    pub date_first: i32,
+    pub date_format: Box<str>,
+    pub language: Box<str>,
+    pub module: Option<i64>,
+    pub sql: Box<str>,
+    pub definition: Box<str>,
+}
+
+#[derive(Clone)]
+pub(crate) enum BoundSignature {
+    Procedure(Arc<pockettsql_parser::Batch>),
+    Dynamic(Arc<[CachedVarDecl]>),
+}
+
 pub struct SharedPdefCache {
+    signatures: RwLock<HashMap<SignatureKey, BoundSignature>>,
     shards: [PdefCacheShard; CACHE_SHARDS],
 }
 
 impl Default for SharedPdefCache {
     fn default() -> Self {
         Self {
+            signatures: RwLock::default(),
             shards: std::array::from_fn(|_| RwLock::new(HashMap::new())),
         }
     }
@@ -368,7 +389,19 @@ impl SharedPdefCache {
         guard.insert(Box::from(pdef), decls);
     }
 
+    pub(crate) fn signature(&self, key: &SignatureKey) -> Option<BoundSignature> {
+        self.signatures.read().get(key).cloned()
+    }
+
+    pub(crate) fn publish_signature(&self, key: SignatureKey, signature: BoundSignature) {
+        if key.sql.len() + key.definition.len() > 16384 { return; }
+        let mut cache = self.signatures.write();
+        if cache.len() >= 256 { cache.clear(); }
+        cache.insert(key, signature);
+    }
+
     pub fn clear(&self) {
+        self.signatures.write().clear();
         for shard in &self.shards {
             shard.write().clear();
         }

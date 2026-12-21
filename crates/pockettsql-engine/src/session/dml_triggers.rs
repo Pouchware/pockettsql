@@ -280,9 +280,9 @@ impl Session {
             &cf.name.display(), &cf.params, |p| &p.name, params, super::rpc_arguments::rpc_name,
             |_| None,
         )?;
-        bindings.check_directions(&cf.params, params, |p| (&p.name, p.is_output))?;
         let mut final_raw_args = Vec::with_capacity(cf.params.len());
         for (i, dp) in cf.params.iter().enumerate() {
+            bindings.check_direction(i, params, &dp.name, dp.is_output)?;
             if let Some(index) = bindings.position(i) {
                 let (eff_ty, _) = resolve_sql_type_alias(&self.conn, &dp.sql_type)?;
                 let value = coerce_value(params[index].value.clone(), &eff_ty)?;
@@ -352,7 +352,12 @@ impl Session {
                 "Maximum stored procedure, function, trigger, or view nesting level exceeded (limit 32).",
             ));
         }
-        let batch = parse_batch(definition)?;
+        use crate::engine::BoundSignature;
+        let key = self.signature_key(Some(proc_object_id), definition, "");
+        let (batch, cached) = match self.pdef_cache.signature(&key) {
+            Some(BoundSignature::Procedure(batch)) => (batch, true),
+            _ => (Arc::new(parse_batch(definition)?), false),
+        };
         let Some(Stmt::CreateProcedure(cp)) = batch.statements.first() else {
             return Err(SqlError::internal("Corrupt stored procedure definition in __sys_modules."));
         };
@@ -366,11 +371,11 @@ impl Session {
             &procedure, &cp.params, |p| &p.name, params, super::rpc_arguments::rpc_name,
             |p| (p.default.is_none() && !p.is_cursor && p.table_type.is_none()).then(|| missing(&p.name)),
         )?;
-        bindings.check_directions(&cp.params, params, |p| (&p.name, p.is_output))?;
         let mut proc_vars: HashMap<String, (SqlType, SqlValue)> = HashMap::new();
         let mut proc_cursor_vars: HashMap<String, Option<CursorState>> = HashMap::new();
         let mut tvp_payloads: Vec<(String, ObjectName, Option<&RpcParam>)> = Vec::new();
         for (idx, p) in cp.params.iter().enumerate() {
+            bindings.check_direction(idx, params, &p.name, p.is_output)?;
             if p.is_cursor {
                 proc_cursor_vars.insert(p.name.to_ascii_lowercase(), None);
                 continue;
@@ -380,7 +385,7 @@ impl Session {
             if let Some(tt_obj) = &p.table_type {
                 if let Some(alias_ty) = self.resolve_alias_obj(tt_obj)? {
                     let val = match provided {
-                        Some(rp) => coerce_value(rp.value.clone(), &alias_ty)?,
+                        Some(rp) => super::rpc_arguments::input(rp, &alias_ty, cached)?,
                         None => match &p.default {
                             Some(def_expr) => self.eval_expr_typed(def_expr, Some(&alias_ty))?,
                             None => {
@@ -396,7 +401,7 @@ impl Session {
             }
 
             let val = match provided {
-                Some(rp) => coerce_value(rp.value.clone(), &p.sql_type)?,
+                Some(rp) => super::rpc_arguments::input(rp, &p.sql_type, cached)?,
                 None => {
                     if let Some(def_expr) = &p.default {
                         self.eval_expr_typed(def_expr, Some(&p.sql_type))?
@@ -408,6 +413,9 @@ impl Session {
             proc_vars.insert(p.name.to_ascii_lowercase(), (p.sql_type.clone(), val));
         }
 
+        if !cached && !self.tx_had_ddl {
+            self.pdef_cache.publish_signature(key, BoundSignature::Procedure(Arc::clone(&batch)));
+        }
         let at_keys: Vec<String> = self
             .temp_tables
             .keys()

@@ -1,5 +1,37 @@
 //! Resolve each supplied argument once, before evaluating defaults or running a body.
-use super::{RpcParam, SqlError};
+use super::{RpcParam, Session, SqlError, SqlType, SqlValue, coerce_value};
+use crate::engine::SignatureKey;
+
+impl Session {
+    pub(super) fn signature_key(&self, module: Option<i64>, sql: &str, definition: &str) -> SignatureKey {
+        SignatureKey {
+            db: self.current_db_lower.as_str().into(),
+            epoch: self.db_schema_ver.load(std::sync::atomic::Ordering::Acquire),
+            options: self.options_bitmask() & (8 | 16 | 32 | 64 | 128 | 256 | 1024 | 4096 | 8192),
+            date_first: self.datefirst,
+            date_format: self.dateformat.as_str().into(),
+            language: self.language.as_str().into(),
+            module,
+            sql: sql.into(),
+            definition: definition.into(),
+        }
+    }
+}
+
+pub(super) fn convert_parameter(value: SqlValue, source: &SqlType, target: &SqlType, state: u8) -> Result<SqlValue, SqlError> {
+    coerce_value(value, target).map_err(|err| {
+        if matches!(err.number, 220 | 241 | 242 | 244 | 245 | 248 | 8114 | 8115) {
+            SqlError::new(8114, 16, state, format!("Error converting data type {} to {}.",
+                source.sql_server_name(), target.sql_server_name()))
+        } else {
+            err
+        }
+    })
+}
+
+pub(super) fn input(arg: &RpcParam, target: &SqlType, cached: bool) -> Result<SqlValue, SqlError> {
+    convert_parameter(arg.value.clone(), &arg.sql_type, target, if cached { 1 } else { 5 })
+}
 
 pub(super) struct Bindings {
     inline: [usize; 32],
@@ -7,21 +39,14 @@ pub(super) struct Bindings {
 }
 
 impl Bindings {
-    /// Validate every output request before any default or body can run.
-    pub(super) fn check_directions<'a, D>(
-        &self, declarations: &'a [D], args: &[RpcParam],
-        formal: impl Fn(&'a D) -> (&'a str, bool),
-    ) -> Result<(), SqlError> {
-        for (index, decl) in declarations.iter().enumerate() {
-            if self.position(index).is_some_and(|pos| args[pos].is_output) {
-                let (name, output) = formal(decl);
-                if !output {
-                    let name = name.trim_start_matches('@');
-                    return Err(SqlError::new(8162, 16, 2, format!(
-                        r#"The formal parameter "@{name}" was not declared as an OUTPUT parameter, but the actual parameter passed in requested output."#
-                    )));
-                }
-            }
+    // Direction precedes conversion for the same formal, but must not
+    // mask a conversion failure in an earlier formal.
+    pub(super) fn check_direction(&self, index: usize, args: &[RpcParam], name: &str, output: bool) -> Result<(), SqlError> {
+        if !output && self.position(index).is_some_and(|pos| args[pos].is_output) {
+            let name = name.trim_start_matches('@');
+            return Err(SqlError::new(8162, 16, 2, format!(
+                r#"The formal parameter "@{name}" was not declared as an OUTPUT parameter, but the actual parameter passed in requested output."#
+            )));
         }
         Ok(())
     }

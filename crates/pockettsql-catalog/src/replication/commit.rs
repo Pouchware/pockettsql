@@ -120,6 +120,13 @@ impl WalArchiver {
             .filter(|n| *n <= line.len() as u64)
             .ok_or_else(|| archive_error("unexpected length after interrupted commit"))?
             as usize;
+        // Validate the history before extending it, even for a valid receipt.
+        let prefix = scan_reader((&mut file).take(intent.offset), |_| {})?;
+        if prefix.bytes != intent.offset || prefix.seq.checked_add(1) != Some(intent.seq) {
+            return Err(archive_error(
+                "archive prefix conflicts with commit receipt",
+            ));
+        }
         file.seek(SeekFrom::Start(intent.offset))
             .map_err(archive_error)?;
         let mut bytes = vec![0; suffix];
@@ -179,7 +186,13 @@ impl WalArchiver {
                 return Err(e);
             }
         }
-        if let Err(error) = commit() {
+        if let Err(error) = commit().and_then(|_| {
+            if conn.is_autocommit() {
+                Ok(())
+            } else {
+                Err(archive_error("storage commit left transaction open"))
+            }
+        }) {
             if durable.is_some() {
                 // An ambiguous I/O failure may have ended the transaction.
                 // Leave the decision for recovery instead of guessing.
@@ -209,6 +222,26 @@ impl WalArchiver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unfinished_storage_commit_cannot_publish() {
+        let dir = std::env::temp_dir().join(format!("pql-open-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let archive = WalArchiver::new(Some(dir.clone())).unwrap();
+        let conn = Connection::open(dir.join("test.db")).unwrap();
+        conn.execute_batch("BEGIN; CREATE TABLE ledger(i int)")
+            .unwrap();
+        assert!(
+            archive
+                .commit_with_archive(&conn, "db", "CREATE TABLE ledger(i int)", || Ok(()))
+                .is_err()
+        );
+        assert!(!dir.join(PENDING).exists());
+        conn.execute_batch("ROLLBACK").unwrap();
+        assert!(archive.entries_after_seq("db", 0).unwrap().is_empty());
+        drop(conn);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn crash_between_archive_and_storage() {
@@ -251,7 +284,9 @@ mod tests {
                 .unwrap();
             unreachable!();
         }
-        for phase in ["before", "after", "partial", "complete", "conflict"] {
+        for phase in [
+            "before", "after", "partial", "complete", "conflict", "prefix",
+        ] {
             let dir = std::env::temp_dir().join(format!("pql-decision-{}", uuid::Uuid::new_v4()));
             fs::create_dir(&dir).unwrap();
             let status = std::process::Command::new(std::env::current_exe().unwrap())
@@ -265,11 +300,20 @@ mod tests {
                 .unwrap();
             assert_eq!(status.code(), Some(84));
             let open = |_: &str| Connection::open(dir.join("test.db")).map_err(archive_error);
+            if phase == "prefix" {
+                File::options()
+                    .write(true)
+                    .open(dir.join(ARCHIVE))
+                    .unwrap()
+                    .write_all(b"!")
+                    .unwrap();
+            }
+            let original = fs::read(dir.join(ARCHIVE)).unwrap();
             let recovery = WalArchiver::recover_pending(&dir, open);
-            if phase == "conflict" {
+            if matches!(phase, "conflict" | "prefix") {
                 assert!(recovery.is_err());
                 assert!(dir.join(PENDING).exists());
-                assert!(fs::read(dir.join(ARCHIVE)).unwrap().ends_with(b"bad"));
+                assert_eq!(fs::read(dir.join(ARCHIVE)).unwrap(), original);
             } else {
                 recovery.unwrap();
                 WalArchiver::recover_pending(&dir, open).unwrap();

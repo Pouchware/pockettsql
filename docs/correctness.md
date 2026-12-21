@@ -3808,3 +3808,20 @@ Local unoptimized microbenchmark, 100 reads interleaved with 10 commits on
 a second connection, in memory. Opening a reader per statement took
 105–119 ms across three reruns. Reusing an idle reader took 5.97–6.00 ms.
 This measures only the committed_reads workload on this machine.
+
+### Archive publication and storage commit
+
+For writes routed through the transaction coordinator with a file-backed
+database, persist a pending decision before SQLite commit. Store the replay
+record and token inside the same SQLite transaction as the user changes.
+After restart, reconcile the token, sequence, validated history and any
+partial final record before extending the archive. A conflicting record
+blocks recovery. The latest receipt retains SQL text in the database.
+In-memory databases have no durable receipt.
+
+Local evidence includes subprocess termination before and after commit,
+partial and complete records, conflicting tails, damaged history and an
+unfinished commit callback. This covers process exit, not power loss.
+Open work includes mixed batches with statement-level errors, DDL and
+procedure paths outside the coordinator, live archive reconfiguration and
+backup races. SQL Server parity for those paths remains unverified.

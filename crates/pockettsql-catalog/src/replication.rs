@@ -61,13 +61,17 @@ fn archive_error(e: impl std::fmt::Display) -> SqlError {
     SqlError::internal(format!("WAL archive: {e}"))
 }
 
-fn scan(dir: &Path, mut visit: impl FnMut(WalEntry)) -> Result<ArchiveState, SqlError> {
-    let mut state = ArchiveState::default();
+fn scan(dir: &Path, visit: impl FnMut(WalEntry)) -> Result<ArchiveState, SqlError> {
     let file = match File::open(dir.join("wal_archive.jsonl")) {
         Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(state),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ArchiveState::default()),
         Err(e) => return Err(archive_error(e)),
     };
+    scan_reader(file, visit)
+}
+
+fn scan_reader(file: impl std::io::Read, mut visit: impl FnMut(WalEntry)) -> Result<ArchiveState, SqlError> {
+    let mut state = ArchiveState::default();
     let mut reader = BufReader::new(file);
     let mut line = String::new();
     loop {

@@ -119,6 +119,22 @@ impl SqlType {
         }
     }
 
+    /// CAST and CONVERT reject forbidden type pairs before evaluating
+    /// the operand, including in TRY variants and for typed nulls.
+    pub fn validate_explicit_conversion(&self, target: &Self) -> Result<(), crate::SqlError> {
+        let modern_temporal = |ty: &Self| matches!(ty,
+            Self::Date | Self::Time(_) | Self::DateTime2(_) | Self::DateTimeOffset(_));
+        if (self.is_numeric() && modern_temporal(target))
+            || (modern_temporal(self) && target.is_numeric())
+        {
+            return Err(crate::SqlError::new(529, 16, 1, format!(
+                "Explicit conversion from data type {} to {} is not allowed.",
+                self.sql_server_name(), target.sql_server_name()
+            )));
+        }
+        Ok(())
+    }
+
     pub fn is_numeric(&self) -> bool {
         matches!(
             self,

@@ -207,29 +207,29 @@ pub(super) fn table_type_to_synth_ddl(
         }
         if c.is_primary_key {
             s.push_str(" PRIMARY KEY");
+            if let Some(clustered) = c.pk_clustered { s.push_str(if clustered { " CLUSTERED" } else { " NONCLUSTERED" }); }
         }
         if c.is_unique {
             s.push_str(" UNIQUE");
+            if c.uq_clustered { s.push_str(" CLUSTERED"); }
         }
         parts.push(s);
     }
     for con in constraints {
         match con {
-            TableConstraint::PrimaryKey { name, columns } => {
-                let cs: Vec<String> = columns.iter().map(|n| format!("[{n}]")).collect();
-                if let Some(cname) = name {
-                    parts.push(format!("CONSTRAINT [{cname}] PRIMARY KEY ({})", cs.join(", ")));
-                } else {
-                    parts.push(format!("PRIMARY KEY ({})", cs.join(", ")));
-                }
-            }
-            TableConstraint::Unique { name, columns } => {
-                let cs: Vec<String> = columns.iter().map(|n| format!("[{n}]")).collect();
-                if let Some(cname) = name {
-                    parts.push(format!("CONSTRAINT [{cname}] UNIQUE ({})", cs.join(", ")));
-                } else {
-                    parts.push(format!("UNIQUE ({})", cs.join(", ")));
-                }
+            TableConstraint::PrimaryKey { name, columns, clustered, descending }
+            | TableConstraint::Unique { name, columns, clustered, descending } => {
+                let prefix = name.as_ref().map(|n| format!("CONSTRAINT [{n}] ")).unwrap_or_default();
+                let kind = if matches!(con, TableConstraint::PrimaryKey { .. }) { "PRIMARY KEY" } else { "UNIQUE" };
+                let mode = match clustered {
+                    Some(true) => " CLUSTERED",
+                    Some(false) => " NONCLUSTERED",
+                    None => "",
+                };
+                let keys = columns.iter().zip(descending).map(|(n, desc)| {
+                    format!("[{n}]{}", if *desc { " DESC" } else { "" })
+                }).collect::<Vec<_>>();
+                parts.push(format!("{prefix}{kind}{mode} ({})", keys.join(", ")));
             }
             _ => {}
         }

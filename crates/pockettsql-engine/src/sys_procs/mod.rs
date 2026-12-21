@@ -1216,7 +1216,7 @@ impl Session {
                 .conn
                 .prepare(
                     r#"
-                    SELECT i.name, i.is_unique, i.is_primary_key, CASE WHEN i.is_primary_key != 0 THEN 1 ELSE 2 END, ic.key_ordinal, c.name, ic.is_descending_key, i.filter_definition
+                    SELECT i.name, i.is_unique, i.is_primary_key, CASE WHEN COALESCE(i.is_clustered,i.is_primary_key) != 0 THEN 1 ELSE 2 END, ic.key_ordinal, c.name, ic.is_descending_key, i.filter_definition
                     FROM __sys_indexes i
                     JOIN __sys_index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
                     JOIN __sys_columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id

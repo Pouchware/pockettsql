@@ -1139,6 +1139,8 @@ pub struct ColumnDef {
     pub encrypted_with: Option<(String, String, String)>,
     pub fk_constraint_name: Option<String>,
     pub check_constraint_name: Option<String>,
+    pub pk_clustered: Option<bool>,
+    pub uq_clustered: bool,
     pub pk_constraint_name: Option<String>,
     pub uq_constraint_name: Option<String>,
 }
@@ -1164,10 +1166,14 @@ pub enum TableConstraint {
     PrimaryKey {
         name: Option<String>,
         columns: Vec<String>,
+        clustered: Option<bool>,
+        descending: Vec<bool>,
     },
     Unique {
         name: Option<String>,
         columns: Vec<String>,
+        clustered: Option<bool>,
+        descending: Vec<bool>,
     },
     ForeignKey {
         name: Option<String>,
@@ -1223,6 +1229,7 @@ pub enum AlterTableAction {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CreateIndexStmt {
+    pub clustered: bool,
     pub name: String,
     pub table: ObjectName,
     pub unique: bool,

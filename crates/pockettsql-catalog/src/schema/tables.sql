@@ -41,6 +41,7 @@ CREATE TABLE IF NOT EXISTS __sys_columns (
 );
 
 CREATE TABLE IF NOT EXISTS __sys_indexes (
+    is_clustered INTEGER,
     object_id INTEGER NOT NULL,
     index_id INTEGER NOT NULL,
     name TEXT NOT NULL COLLATE SQL_Latin1_General_CP1_CI_AS,

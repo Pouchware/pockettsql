@@ -274,8 +274,8 @@ FROM __sys_table_types tt;
 DROP VIEW IF EXISTS __view_sys_indexes;
 CREATE VIEW __view_sys_indexes AS
 SELECT object_id, name, index_id,
-       CASE WHEN is_primary_key = 1 THEN 1 ELSE 2 END AS type,
-       CASE WHEN is_primary_key = 1 THEN 'CLUSTERED' ELSE 'NONCLUSTERED' END AS type_desc,
+       CASE WHEN COALESCE(is_clustered,is_primary_key) = 1 THEN 1 ELSE 2 END AS type,
+       CASE WHEN COALESCE(is_clustered,is_primary_key) = 1 THEN 'CLUSTERED' ELSE 'NONCLUSTERED' END AS type_desc,
        is_unique,
        1 AS data_space_id,
        0 AS ignore_dup_key,
@@ -290,7 +290,14 @@ SELECT object_id, name, index_id,
        has_filter,
        filter_definition,
        0 AS auto_created
-FROM __sys_indexes;
+FROM __sys_indexes
+UNION ALL
+SELECT t.object_id, NULL, 0, 0, 'HEAP', 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, NULL, 0
+FROM __sys_tables t
+WHERE t.is_user_table=1 AND NOT EXISTS (
+    SELECT 1 FROM __sys_indexes i WHERE i.object_id=t.object_id
+        AND COALESCE(i.is_clustered,i.is_primary_key)=1
+);
 
 DROP VIEW IF EXISTS __view_sys_stats;
 CREATE VIEW __view_sys_stats AS

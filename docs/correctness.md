@@ -2975,3 +2975,20 @@ ordering conversions currently return explicit errors for multi-row
 persistent bulk loads generating identities. Temporary tables, generated
 identity primary keys combined with secondary indexes, and large batches
 need further live coverage.
+
+### Clustering is independent of key constraints
+
+The parser discarded CLUSTERED, NONCLUSTERED and table constraint
+directions. New DDL persists them. Index id 1 belongs to the clustered
+index, nonclustered ids begin at 2 and sys.indexes projects a heap row
+with id 0 when appropriate. Existing catalogs cannot recover discarded
+tokens. They keep original ids for foreign key safety and use the previous
+primary-key convention when clustering is unknown. Disabling a
+nonclustered PK returns an explicit unsupported error because SQLite's
+constraint would continue to reject writes.
+
+Six live SqlClient layouts on 2022 and 2025 compare the typed index and
+column rows. A local reopen test checks a nonclustered FK target, a
+descending clustered constraint and duplicate cluster rejection.
+Unverified areas include index id reuse, legacy id 1 collisions,
+temp tables, and full fidelity of ALTER INDEX operations.

@@ -147,7 +147,7 @@ fn primary_key(
     constraints: &[TableConstraint],
 ) -> Result<(Vec<String>, Option<String>), SqlError> {
     let mut keys = constraints.iter().filter_map(|c| match c {
-        TableConstraint::PrimaryKey { columns, name } => Some((columns.clone(), name.clone())),
+        TableConstraint::PrimaryKey { columns, name, .. } => Some((columns.clone(), name.clone())),
         _ => None,
     }).chain(columns.iter().filter(|c| c.is_primary_key)
         .map(|c| (vec![c.name.clone()], c.pk_constraint_name.clone())));
@@ -229,6 +229,20 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
 
     let (table_pk_cols, pk_custom_name) = primary_key(&stmt.columns, &stmt.constraints)?;
     let table_col_scope = DdlScope::definitions(&stmt.columns);
+    let explicit_unique = stmt.columns.iter().filter(|c| c.uq_clustered).count()
+        + stmt.constraints.iter().filter(|c| matches!(c, TableConstraint::Unique { clustered: Some(true), .. })).count();
+    let mut pk_mode = stmt.columns.iter().find_map(|c| c.pk_clustered);
+    let mut pk_desc = &[][..];
+    for constraint in &stmt.constraints {
+        if let TableConstraint::PrimaryKey { clustered, descending, .. } = constraint {
+            pk_mode = *clustered;
+            pk_desc = descending;
+        }
+    }
+    let pk_clustered = !table_pk_cols.is_empty() && pk_mode.unwrap_or(explicit_unique == 0);
+    if explicit_unique + usize::from(pk_clustered) > 1 {
+        return Err(SqlError::new(1902, 16, 3, "Cannot create more than one clustered index on a table."));
+    }
     let single_pk = table_pk_cols.len() == 1;
     let mut col_defs_sql = Vec::with_capacity(stmt.columns.len() + stmt.constraints.len());
     let mut resolved = Vec::with_capacity(stmt.columns.len());
@@ -296,7 +310,7 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
     for constraint in &stmt.constraints {
         match constraint {
             TableConstraint::PrimaryKey { .. } => {}
-            TableConstraint::Unique { name, columns } => {
+            TableConstraint::Unique { name, columns, .. } => {
                 uq_counter += 1;
                 let uq_name = name
                     .clone()
@@ -440,15 +454,23 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
     } else {
         None
     };
-    let mut next_index_id = 1i32;
+    // Index id 1 is reserved for the clustered index, even on a heap.
+    let mut next_index_id = 2i32;
+    let mut allocate_index = |clustered| {
+        if clustered { return 1; }
+        let id = next_index_id;
+        next_index_id += 1;
+        id
+    };
     if !table_pk_cols.is_empty() {
+        let pk_id = allocate_index(pk_clustered);
         let pk_name = pk_custom_name.unwrap_or_else(|| format!("PK_{table_name}"));
         conn.execute(
-            "INSERT INTO __sys_indexes (object_id, index_id, name, is_unique, is_primary_key, is_unique_constraint, columns_json) VALUES (?1, 1, ?2, 1, 1, 0, ?3)",
-            params![object_id, pk_name, table_pk_cols.join(",")],
+            "INSERT INTO __sys_indexes (object_id, index_id, name, is_unique, is_primary_key, is_unique_constraint, columns_json, is_clustered) VALUES (?1, ?4, ?2, 1, 1, 0, ?3, ?5)",
+            params![object_id, pk_name, table_pk_cols.join(","), pk_id, pk_clustered],
         )
         .map_err(|e| SqlError::internal(e.to_string()))?;
-        next_index_id = 2;
+
 
         for (ord, pk_col) in table_pk_cols.iter().enumerate() {
             if let Some(col_idx) = stmt
@@ -457,8 +479,8 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
                 .position(|c| c.name.eq_ignore_ascii_case(pk_col))
             {
                 conn.execute(
-                    "INSERT INTO __sys_index_columns (object_id, index_id, index_column_id, column_id, key_ordinal, is_descending_key) VALUES (?1, 1, ?2, ?3, ?2, 0)",
-                    params![object_id, (ord + 1) as i32, (col_idx + 1) as i32],
+                    "INSERT INTO __sys_index_columns (object_id, index_id, index_column_id, column_id, key_ordinal, is_descending_key) VALUES (?1, ?4, ?2, ?3, ?2, ?5)",
+                    params![object_id, (ord + 1) as i32, (col_idx + 1) as i32, pk_id, pk_desc.get(ord).copied().unwrap_or(false)],
                 )
                 .map_err(|e| SqlError::internal(e.to_string()))?;
             }
@@ -472,9 +494,9 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
             if let Some(meta) = &unique_meta {
                 create_null_guard(conn, meta, &uq_name, std::slice::from_ref(&col.name), None, true)?;
             }
-            let idx_id = next_index_id;
+            let idx_id = allocate_index(col.uq_clustered);
             conn.execute(
-                "INSERT INTO __sys_indexes (object_id, index_id, name, is_unique, is_primary_key, is_unique_constraint, columns_json) VALUES (?1, ?2, ?3, 1, 0, 1, ?4)",
+                "INSERT INTO __sys_indexes (object_id, index_id, name, is_unique, is_primary_key, is_unique_constraint, columns_json, is_clustered) VALUES (?1, ?2, ?3, 1, 0, 1, ?4, ?2=1)",
                 params![object_id, idx_id, uq_name, col.name],
             )
             .map_err(|e| SqlError::internal(e.to_string()))?;
@@ -483,12 +505,12 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
                 params![object_id, idx_id, (col_idx + 1) as i32],
             )
             .map_err(|e| SqlError::internal(e.to_string()))?;
-            next_index_id += 1;
+
         }
     }
     let mut rec_uq_counter = 0usize;
     for constraint in &stmt.constraints {
-        if let TableConstraint::Unique { name, columns } = constraint {
+        if let TableConstraint::Unique { name, columns, clustered, descending } = constraint {
             rec_uq_counter += 1;
             let uq_name = name
                 .clone()
@@ -496,9 +518,9 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
             if let Some(meta) = &unique_meta {
                 create_null_guard(conn, meta, &uq_name, columns, None, true)?;
             }
-            let idx_id = next_index_id;
+            let idx_id = allocate_index(clustered.unwrap_or(false));
             conn.execute(
-                "INSERT INTO __sys_indexes (object_id, index_id, name, is_unique, is_primary_key, is_unique_constraint, columns_json) VALUES (?1, ?2, ?3, 1, 0, 1, ?4)",
+                "INSERT INTO __sys_indexes (object_id, index_id, name, is_unique, is_primary_key, is_unique_constraint, columns_json, is_clustered) VALUES (?1, ?2, ?3, 1, 0, 1, ?4, ?2=1)",
                 params![object_id, idx_id, uq_name, columns.join(",")],
             )
             .map_err(|e| SqlError::internal(e.to_string()))?;
@@ -509,13 +531,13 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
                     .position(|c| c.name.eq_ignore_ascii_case(uq_col))
                 {
                     conn.execute(
-                        "INSERT INTO __sys_index_columns (object_id, index_id, index_column_id, column_id, key_ordinal, is_descending_key) VALUES (?1, ?2, ?3, ?4, ?3, 0)",
-                        params![object_id, idx_id, (ord + 1) as i32, (col_idx + 1) as i32],
+                        "INSERT INTO __sys_index_columns (object_id, index_id, index_column_id, column_id, key_ordinal, is_descending_key) VALUES (?1, ?2, ?3, ?4, ?3, ?5)",
+                        params![object_id, idx_id, (ord + 1) as i32, (col_idx + 1) as i32, descending[ord]],
                     )
                     .map_err(|e| SqlError::internal(e.to_string()))?;
                 }
             }
-            next_index_id += 1;
+
         }
     }
 
@@ -636,6 +658,8 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
                 encrypted_with: None,
                 fk_constraint_name: None,
                 check_constraint_name: None,
+                pk_clustered: None,
+                uq_clustered: false,
                 pk_constraint_name: None,
                 uq_constraint_name: None,
             })

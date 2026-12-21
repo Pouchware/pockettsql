@@ -1113,7 +1113,7 @@ impl Session {
             return self
                 .conn
                 .prepare_cached(
-                    "SELECT 1 FROM __sys_indexes WHERE index_id = 1 AND is_disabled = 1 LIMIT 1",
+                    "SELECT 1 FROM __sys_indexes WHERE COALESCE(is_clustered,is_primary_key) = 1 AND is_disabled = 1 LIMIT 1",
                 )
                 .and_then(|mut s| s.exists([]))
                 .unwrap_or(false);
@@ -1129,7 +1129,7 @@ impl Session {
         let val = self
             .conn
             .prepare_cached(
-                "SELECT 1 FROM __sys_indexes WHERE index_id = 1 AND is_disabled = 1 LIMIT 1",
+                "SELECT 1 FROM __sys_indexes WHERE COALESCE(is_clustered,is_primary_key) = 1 AND is_disabled = 1 LIMIT 1",
             )
             .and_then(|mut s| s.exists([]))
             .unwrap_or(false);
@@ -1146,7 +1146,7 @@ impl Session {
         }
         self.conn
             .prepare_cached(
-                "SELECT 1 FROM __sys_indexes WHERE object_id = ?1 AND index_id = 1 AND is_disabled = 1 LIMIT 1",
+                "SELECT 1 FROM __sys_indexes WHERE object_id = ?1 AND COALESCE(is_clustered,is_primary_key) = 1 AND is_disabled = 1 LIMIT 1",
             )
             .and_then(|mut s| s.exists(params![object_id]))
             .unwrap_or(false)
@@ -1163,7 +1163,7 @@ impl Session {
         let disabled_idx: Option<String> = self
             .conn
             .prepare_cached(
-                "SELECT name FROM __sys_indexes WHERE object_id = ?1 AND index_id = 1 AND is_disabled = 1 LIMIT 1",
+                "SELECT name FROM __sys_indexes WHERE object_id = ?1 AND COALESCE(is_clustered,is_primary_key) = 1 AND is_disabled = 1 LIMIT 1",
             )
             .map_err(|e| SqlError::internal(e.to_string()))?
             .query_row(params![object_id], |r| r.get(0))
@@ -1219,7 +1219,7 @@ impl Session {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT index_id, name, is_unique, is_disabled, columns_json, filter_definition, is_unique_constraint FROM __sys_indexes WHERE object_id = ?1 ORDER BY index_id",
+                "SELECT index_id, name, is_unique, is_disabled, columns_json, filter_definition, is_unique_constraint, is_primary_key, COALESCE(is_clustered,is_primary_key) FROM __sys_indexes WHERE object_id = ?1 ORDER BY index_id",
             )
             .map_err(|e| SqlError::internal(e.to_string()))?;
         let all_idxs: Vec<_> = stmt
@@ -1232,6 +1232,8 @@ impl Session {
                     r.get::<_, String>(4)?,
                     r.get::<_, Option<String>>(5)?,
                     r.get::<_, i64>(6)? != 0,
+                    r.get::<_, bool>(7)?,
+                    r.get::<_, bool>(8)?,
                 ))
             })
             .map_err(|e| SqlError::internal(e.to_string()))?
@@ -1241,7 +1243,7 @@ impl Session {
 
         let matching: Vec<_> = all_idxs
             .into_iter()
-            .filter(|(_, nm, _, _, _, _, _)| match index_name {
+            .filter(|(_, nm, ..)| match index_name {
                 Some(target) => nm.eq_ignore_ascii_case(target),
                 None => true,
             })
@@ -1258,7 +1260,7 @@ impl Session {
             ));
         }
 
-        for (idx_id, nm, is_unique, is_disabled, cols_json, filter_def, constraint) in matching {
+        for (idx_id, nm, is_unique, is_disabled, cols_json, filter_def, constraint, primary, clustered) in matching {
             let idx_phys = format!("{}__{}", tm.physical_name, nm.to_ascii_lowercase());
             let (idx_qual, tbl_bare) = match tm.physical_name.split_once('.') {
                 Some((sch_alias, bare)) => (
@@ -1269,11 +1271,14 @@ impl Session {
             };
             if is_unique && matches!(action, AlterIndexAction::Disable) {
                 pockettsql_catalog::schema::require_unreferenced_key(&self.conn, tm.object_id, &nm)?;
+                if primary && !clustered {
+                    return Err(SqlError::internal("Disabling a nonclustered primary key is unsupported."));
+                }
                 if constraint {
                     return Err(SqlError::internal("Disabling a UNIQUE constraint index is unsupported."));
                 }
             }
-            if is_unique && !constraint && idx_id > 1 && matches!(action, AlterIndexAction::Disable | AlterIndexAction::Rebuild) {
+            if is_unique && !constraint && !clustered && !primary && matches!(action, AlterIndexAction::Disable | AlterIndexAction::Rebuild) {
                 pockettsql_binder::ddl::remove_null_guard(&self.conn, &tm, &nm, false)?;
             }
             match action {
@@ -1284,14 +1289,14 @@ impl Session {
                             params![tm.object_id, idx_id],
                         )
                         .map_err(|e| SqlError::internal(e.to_string()))?;
-                    if idx_id > 1 {
+                    if !clustered && !primary {
                         self.conn
                             .execute_batch(&format!("DROP INDEX IF EXISTS {idx_qual}"))
                             .map_err(|e| SqlError::internal(e.to_string()))?;
                     }
                 }
                 AlterIndexAction::Rebuild => {
-                    if idx_id > 1 {
+                    if !clustered && !primary {
                         self.conn
                             .execute_batch(&format!("DROP INDEX IF EXISTS {idx_qual}"))
                             .map_err(|e| SqlError::internal(e.to_string()))?;

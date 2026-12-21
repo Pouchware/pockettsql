@@ -790,7 +790,7 @@ impl<'a> Parser<'a> {
         }
 
         let unique = self.eat_kw("UNIQUE");
-        let _ = self.eat_kw("CLUSTERED") || self.eat_kw("NONCLUSTERED");
+        let clustered = self.parse_clustering().unwrap_or(false);
         if self.eat_kw("STATISTICS") {
             let name = self.parse_identifier()?;
             self.expect_kw("ON")?;
@@ -872,6 +872,7 @@ impl<'a> Parser<'a> {
                 }
             }
             return Ok(Stmt::CreateIndex(CreateIndexStmt {
+                clustered,
                 name,
                 table,
                 unique,
@@ -1024,6 +1025,8 @@ impl<'a> Parser<'a> {
                 encrypted_with: None,
                 fk_constraint_name: None,
                 check_constraint_name: None,
+                pk_clustered: None,
+                uq_clustered: false,
                 pk_constraint_name: None,
                 uq_constraint_name: None,
             });
@@ -1059,6 +1062,8 @@ impl<'a> Parser<'a> {
             encrypted_with: None,
             fk_constraint_name: None,
             check_constraint_name: None,
+            pk_clustered: None,
+            uq_clustered: false,
             pk_constraint_name: None,
             uq_constraint_name: None,
         };
@@ -1118,21 +1123,23 @@ impl<'a> Parser<'a> {
                 let cname = self.parse_identifier()?;
                 if self.eat_kw("PRIMARY") {
                     self.expect_kw("KEY")?;
-                    let _ = self.eat_kw("CLUSTERED") || self.eat_kw("NONCLUSTERED");
+                    let clustered = self.parse_clustering();
                     if self.check_tok(&TokenKind::LParen) {
                         self.pos = saved;
                         break;
                     }
                     col.is_primary_key = true;
+                    col.pk_clustered = clustered;
                     col.pk_constraint_name = Some(cname);
                     self.skip_index_constraint_tail()?;
                 } else if self.eat_kw("UNIQUE") {
-                    let _ = self.eat_kw("CLUSTERED") || self.eat_kw("NONCLUSTERED");
+                    let clustered = self.parse_clustering();
                     if self.check_tok(&TokenKind::LParen) {
                         self.pos = saved;
                         break;
                     }
                     col.is_unique = true;
+                    col.uq_clustered = clustered.unwrap_or(false);
                     col.uq_constraint_name = Some(cname);
                     self.skip_index_constraint_tail()?;
                 } else if self.eat_kw("FOREIGN") {
@@ -1164,11 +1171,11 @@ impl<'a> Parser<'a> {
                 col.default = Some(self.parse_default_expr()?);
             } else if self.eat_kw("PRIMARY") {
                 self.expect_kw("KEY")?;
-                let _ = self.eat_kw("CLUSTERED") || self.eat_kw("NONCLUSTERED");
+                col.pk_clustered = self.parse_clustering();
                 col.is_primary_key = true;
                 self.skip_index_constraint_tail()?;
             } else if self.eat_kw("UNIQUE") {
-                let _ = self.eat_kw("CLUSTERED") || self.eat_kw("NONCLUSTERED");
+                col.uq_clustered = self.parse_clustering().unwrap_or(false);
                 col.is_unique = true;
                 self.skip_index_constraint_tail()?;
             } else if self.eat_kw("CHECK") {
@@ -1269,19 +1276,19 @@ impl<'a> Parser<'a> {
 
         if self.eat_kw("PRIMARY") {
             self.expect_kw("KEY")?;
-            let _ = self.eat_kw("CLUSTERED") || self.eat_kw("NONCLUSTERED");
+            let clustered = self.parse_clustering();
             self.expect_tok(&TokenKind::LParen)?;
-            let columns = self.parse_index_col_names()?;
+            let (columns, descending) = self.parse_index_col_names()?;
             self.expect_tok(&TokenKind::RParen)?;
             self.skip_index_constraint_tail()?;
-            Ok(TableConstraint::PrimaryKey { name, columns })
+            Ok(TableConstraint::PrimaryKey { name, columns, clustered, descending })
         } else if self.eat_kw("UNIQUE") {
-            let _ = self.eat_kw("CLUSTERED") || self.eat_kw("NONCLUSTERED");
+            let clustered = self.parse_clustering();
             self.expect_tok(&TokenKind::LParen)?;
-            let columns = self.parse_index_col_names()?;
+            let (columns, descending) = self.parse_index_col_names()?;
             self.expect_tok(&TokenKind::RParen)?;
             self.skip_index_constraint_tail()?;
-            Ok(TableConstraint::Unique { name, columns })
+            Ok(TableConstraint::Unique { name, columns, clustered, descending })
         } else if self.eat_kw("FOREIGN") {
             self.expect_kw("KEY")?;
             self.expect_tok(&TokenKind::LParen)?;
@@ -1332,16 +1339,21 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    pub(super) fn parse_index_col_names(&mut self) -> Result<Vec<String>, SqlError> {
+    fn parse_clustering(&mut self) -> Option<bool> {
+        if self.eat_kw("CLUSTERED") { Some(true) }
+        else if self.eat_kw("NONCLUSTERED") { Some(false) }
+        else { None }
+    }
+
+    fn parse_index_col_names(&mut self) -> Result<(Vec<String>, Vec<bool>), SqlError> {
         let mut cols = Vec::new();
+        let mut descending = Vec::new();
         loop {
             cols.push(self.parse_identifier()?);
-            let _ = self.eat_kw("ASC") || self.eat_kw("DESC");
-            if !self.eat_tok(&TokenKind::Comma) && !self.check_kw("CONSTRAINT") {
-                break;
-            }
+            descending.push(!self.eat_kw("ASC") && self.eat_kw("DESC"));
+            if !self.eat_tok(&TokenKind::Comma) { break; }
         }
-        Ok(cols)
+        Ok((cols, descending))
     }
 
     pub(super) fn parse_ident_list(&mut self) -> Result<Vec<String>, SqlError> {

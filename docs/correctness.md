@@ -3376,3 +3376,22 @@ and ALTER ADD CONSTRAINT on 2022 and 2025 in memory and on disk. Tests check
 explicit names, system naming flags, column IDs and exact definition strings.
 Generated names are engine-specific. Complex functions and nested operator
 parenthesization have not been exhaustively verified.
+
+### Default constraint lifecycle and diagnostic scope
+
+ALTER ADD DEFAULT previously overwrote an existing binding and reported
+success on missing columns. Validate column eligibility, existing bindings
+and schema names before modifying storage. DROP resolves the exact catalog
+column and removes a physical default only if its generated suffix matches
+the SQLite column metadata. The DDL savepoint protects both changes.
+
+Constraint failures preserve primary and summary diagnostics for TDS.
+Same-scope binding failures escape TRY, whereas a caller catching EXEC
+observes the final 1750 diagnostic. Name collisions are catchable locally.
+DefaultLifecycle matched 18 cases per reference in memory and on disk,
+including exact uncaught messages, post-error writes, computed columns,
+and rollback of DROP with an unrelated quoted default.
+
+Pending checks include CREATE-time duplicate constraint names, multiple
+actions targeting one column, stored procedures, embedded diagnostic
+chains, and safe removal on tables with incoming foreign keys.

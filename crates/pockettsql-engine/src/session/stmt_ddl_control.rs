@@ -890,12 +890,16 @@ impl Session {
                 let try_res = self.exec_stmt_list(try_body, outputs);
                 self.try_depth -= 1;
                 match try_res {
-                    Err(err) if err.is_attention() => Err(err),
+                    Err(err) if err.is_attention() || matches!(err.origin,
+                        ErrorOrigin::ConstraintCreation { local_binding: true, .. }) => Err(err),
                     Ok(sig) => {
                         self.error_origin_proc = None;
                         Ok(sig)
                     }
                     Err(err) => {
+                        // CATCH observes the final diagnostic in a constraint
+                        // error chain. Uncaught failures retain the entire chain.
+                        let err = err.constraint_summary().unwrap_or(err);
                         self.last_error = err.number;
                         // SQL Server 16 and 17 distinguish a caught RAISERROR
                         // from the same statement raised outside TRY.
@@ -955,7 +959,7 @@ impl Session {
                 Ok(FlowSignal::None)
             }
             Stmt::Exec(exec_stmt) => {
-                self.run_exec_stmt(exec_stmt, outputs)?;
+                self.run_exec_stmt(exec_stmt, outputs).map_err(SqlError::leaves_execution_scope)?;
                 Ok(FlowSignal::None)
             }
             Stmt::Return(expr) => {

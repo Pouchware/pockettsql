@@ -8,6 +8,7 @@ pub enum ErrorOrigin {
     Attention { statement_terminated: bool },
     /// Cancelled during schema resolution, before statement execution.
     SchemaAttention,
+    ConstraintCreation { summary_state: u8, local_binding: bool },
     Dml,
     Projection,
     RaiseError,
@@ -26,6 +27,27 @@ pub struct SqlError {
 }
 
 impl SqlError {
+    pub fn constraint_creation(number: i32, state: u8, message: impl Into<String>) -> Self {
+        Self::new(number, 16, state, message).with_origin(ErrorOrigin::ConstraintCreation {
+            summary_state: u8::from(number == 2714),
+            local_binding: number != 2714,
+        })
+    }
+
+    pub fn leaves_execution_scope(mut self) -> Self {
+        if let ErrorOrigin::ConstraintCreation { local_binding, .. } = &mut self.origin {
+            *local_binding = false;
+        }
+        self
+    }
+
+    pub fn constraint_summary(&self) -> Option<Self> {
+        let ErrorOrigin::ConstraintCreation { summary_state, .. } = self.origin else { return None };
+        let mut summary = Self::new(1750, 16, summary_state, "Could not create constraint or index. See previous errors.");
+        summary.line = self.line;
+        Some(summary)
+    }
+
     pub fn cancelled() -> Self {
         Self::new(0, 11, 0, "A severe error occurred on the current command.  The results, if any, should be discarded.")
             .with_origin(ErrorOrigin::Attention { statement_terminated: false })

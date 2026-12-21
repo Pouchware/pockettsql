@@ -3487,3 +3487,14 @@ failure, invalid child insertion and a subsequent cascading delete.
 Catalog fault injection covers a failed rename and a missing parent key.
 Remaining checks include nested transaction rollback, composite and
 self-referencing keys, and the cost of validation on large child tables.
+
+### Self-referencing keys during CREATE
+
+Stage the table, columns and ordered primary index inside the schema
+savepoint before resolving foreign keys. Both physical and catalog
+declarations consume one ordered list of foreign keys. This fixes the
+missing-object error on composite self-references. BackfillTransactions
+passed six on-disk comparisons per version (2022 and 2025), including
+explicit and implicit self-reference targets, commit, rollback, transaction
+state and subsequent rejected parent deletion. These cases cover row
+values and field counts, without proving full metadata or lock parity.

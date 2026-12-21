@@ -272,13 +272,14 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
         resolved.push(bound);
     }
 
+    let mut foreign_keys = Vec::new();
     // Give inline declarations a named physical table clause so
     // constraint removal can address just that key, including after reopen.
     for col in &stmt.columns {
         if let Some(fk) = &col.references {
             let columns = std::slice::from_ref(&col.name);
             let name = foreign_key_name(table_name, col.fk_constraint_name.as_deref(), columns, fk);
-            col_defs_sql.push(foreign_key_clause(conn, &name, columns, fk)?);
+            foreign_keys.push((name, columns, fk));
         }
         if let Some(check) = &col.check_expr {
             let name = column_check_name(table_name, col);
@@ -333,8 +334,7 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
                 references,
             } => {
                 let name = foreign_key_name(table_name, name.as_deref(), columns, references);
-                let fk_sql = foreign_key_clause(conn, &name, columns, references)?;
-                col_defs_sql.push(fk_sql);
+                foreign_keys.push((name, columns.as_slice(), references));
             }
             TableConstraint::Check { name, expr } => {
                 check_counter += 1;
@@ -347,14 +347,6 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
             TableConstraint::Default { .. } => {}
         }
     }
-
-    let create_sql = format!(
-        "CREATE TABLE {} ({})",
-        sqlite_table_ref(&phys),
-        col_defs_sql.join(", ")
-    );
-    conn.execute_batch(&create_sql)
-        .map_err(|e| SqlError::internal(format!("CREATE TABLE failed: {e}")))?;
 
     let now = Utc::now().naive_utc().format("%Y-%m-%d %H:%M:%S%.3f").to_string();
     conn.execute(
@@ -490,6 +482,20 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
         }
     }
 
+    // Resolve references after staging the columns and ordered primary key
+    // in the DDL savepoint. Self-references now use the same catalog lookup
+    // as external keys, including REFERENCES without an explicit column list.
+    for (name, columns, fk) in &foreign_keys {
+        col_defs_sql.push(foreign_key_clause(conn, name, columns, fk)?);
+    }
+    let create_sql = format!(
+        "CREATE TABLE {} ({})",
+        sqlite_table_ref(&phys),
+        col_defs_sql.join(", ")
+    );
+    conn.execute_batch(&create_sql)
+        .map_err(|e| SqlError::internal(format!("CREATE TABLE failed: {e}")))?;
+
     for (col_idx, col) in stmt.columns.iter().enumerate() {
         if col.is_unique && !col.is_primary_key {
             let uq_name = col.uq_constraint_name.clone()
@@ -544,18 +550,8 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
         }
     }
 
-    // Record Foreign Keys in __sys_fks and __sys_fk_columns
-    for col in &stmt.columns {
-        if let Some(fk) = &col.references {
-            record_fk_metadata(
-                conn,
-                object_id,
-                table_name,
-                col.fk_constraint_name.as_deref(),
-                std::slice::from_ref(&col.name),
-                fk,
-            )?;
-        }
+    for (name, columns, fk) in foreign_keys {
+        record_fk_metadata(conn, object_id, table_name, Some(&name), columns, fk)?;
     }
     // Record Check constraints in __sys_check_constraints
     for (idx, col) in stmt.columns.iter().enumerate() {
@@ -567,30 +563,13 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
     }
     let mut check_counter = 0;
     for constraint in &stmt.constraints {
-        match constraint {
-            TableConstraint::ForeignKey {
-                name,
-                columns,
-                references,
-            } => {
-                record_fk_metadata(
-                    conn,
-                    object_id,
-                    table_name,
-                    name.as_deref(),
-                    columns,
-                    references,
-                )?;
-            }
-            TableConstraint::Check { name, expr } => {
-                check_counter += 1;
-                let ck_sql = lower_ddl_expr(expr, conn, &table_col_scope)?;
-                let ck_name = name
-                    .clone()
-                    .unwrap_or_else(|| format!("CK_{table_name}_{check_counter}"));
-                record_check_constraint(conn, object_id, 0, &ck_name, &format!("({ck_sql})"))?;
-            }
-            _ => {}
+        if let TableConstraint::Check { name, expr } = constraint {
+            check_counter += 1;
+            let ck_sql = lower_ddl_expr(expr, conn, &table_col_scope)?;
+            let ck_name = name
+                .clone()
+                .unwrap_or_else(|| format!("CK_{table_name}_{check_counter}"));
+            record_check_constraint(conn, object_id, 0, &ck_name, &format!("({ck_sql})"))?;
         }
     }
 

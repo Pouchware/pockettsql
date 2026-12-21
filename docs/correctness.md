@@ -2350,3 +2350,18 @@ widening without a second scale override. Both live typed runs improved
 from 35 to 42 of 54 after this and the conversion, count, ranking and
 extrema nullability corrections. Remaining failures include metadata,
 relation diagnostics, temporal comparisons and ordered result streams.
+
+### Live projection and JSON follow-up
+
+The same 2022 and 2025 servers each passed 52 of 54 TypedOracleTests.
+Resolve explicit view column lists using relation alias rules. Both
+servers report severity 16 for duplicate row sources and projection
+errors. OPENJSON exposes a non-null nvarchar(4000) key and tinyint type.
+The JSON grammar reports different path error states on 16.x and 17.x.
+Arithmetic metadata can be nullable even with non-null inputs.
+
+Open groups are MixedTemporalKeys and OrderedWorkloads. The latter
+includes metadata discrepancies in XACT_STATE and decimal projections,
+plus a result stream alignment difference at an overflow. A failed group
+can contain multiple defects. These counts apply only to the typed suite,
+not all T-SQL or all client drivers.

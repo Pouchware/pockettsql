@@ -376,11 +376,12 @@ fn lower_value(
             match op {
                 UnaryOp::Plus => Ok(inner),
                 UnaryOp::Minus => {
+                    let nullable = inner.nullable || !matches!(expr.as_ref(), Expr::Int(_) | Expr::Float(_));
                     if inner.sql_type.is_decimal() {
                         Ok(BoundExpr {
                             sql: format!("tsql_dec_neg({})", inner.sql),
                             sql_type: inner.sql_type,
-                            nullable: inner.nullable,
+                            nullable,
                         })
                     } else {
                         let ty = match inner.sql_type {
@@ -390,7 +391,7 @@ fn lower_value(
                         Ok(BoundExpr {
                             sql: checked_integer(format!("(-({}))", inner.sql), &ty),
                             sql_type: ty,
-                            nullable: inner.nullable,
+                            nullable,
                         })
                     }
                 }
@@ -413,7 +414,11 @@ fn lower_value(
         Expr::BinaryOp { op, left, right } => {
             let mut l = lower_expr(left, ctx, scope)?;
             let mut r = lower_expr(right, ctx, scope)?;
-            let nullable = l.nullable || r.nullable;
+            // Numeric operators can produce NULL on arithmetic failure.
+            // The metadata is independent of the current ARITHABORT mode.
+            let nullable = l.nullable || r.nullable ||
+                (matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod)
+                    && l.sql_type.is_numeric() && r.sql_type.is_numeric());
 
             // Normalize string literal compared against UniqueIdentifier
             if matches!(l.sql_type, SqlType::UniqueIdentifier) && r.sql_type.is_string() {

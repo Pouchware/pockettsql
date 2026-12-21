@@ -2003,7 +2003,7 @@ fn projection_scope_rejects_duplicate_exposed_names_before_join_rewriting() {
     ] {
         let sql = format!("SELECT * FROM {from}");
         let err = s.execute_batch(&sql).expect_err(&sql);
-        assert_eq!((err.number, err.severity), (number, 15), "{sql}");
+        assert_eq!((err.number, err.severity), (number, 16), "{sql}");
     }
     let out = s.execute_batch("SELECT a.k FROM Exposed a WHERE EXISTS
         (SELECT 1 FROM Exposed a WHERE a.k=2) ORDER BY a.k").unwrap();
@@ -2043,7 +2043,7 @@ fn projection_scope_column_lists_rename_by_ordinal_and_validate_the_exposed_sche
         ("SELECT * FROM (VALUES(1,2)) x(a)", 8158),
     ] {
         let err = s.execute_batch(sql).expect_err(sql);
-        assert_eq!((err.number, err.severity), (code, 15), "{sql}");
+        assert_eq!((err.number, err.severity), (code, 16), "{sql}");
     }
     for sql in [
         "SELECT x.* FROM (SELECT k AS z,v AS z FROM Pair) x(a,b) ORDER BY x.a",
@@ -2069,9 +2069,9 @@ fn projection_scope_invalid_view_schema_cannot_replace_an_existing_module() {
     s.execute_batch("CREATE VIEW Good(a,b) AS SELECT k AS z, v AS z FROM ViewSource").unwrap();
     for (sql, code) in [
         ("CREATE OR ALTER VIEW Good AS SELECT k AS z,v AS z FROM ViewSource",4506),
-        ("CREATE OR ALTER VIEW Good(a,a) AS SELECT k,v FROM ViewSource",4506),
+        ("CREATE OR ALTER VIEW Good(a,a) AS SELECT k,v FROM ViewSource",8156),
         ("CREATE OR ALTER VIEW Good AS SELECT k+1 FROM ViewSource",4511),
-        ("CREATE OR ALTER VIEW Good(a,b) AS SELECT k FROM ViewSource",4502),
+        ("CREATE OR ALTER VIEW Good(a,b) AS SELECT k FROM ViewSource",8159),
     ] {
         let err = s.execute_batch(sql).expect_err(sql);
         assert_eq!((err.number, err.severity), (code,16), "{sql}");
@@ -2237,8 +2237,8 @@ fn json_path_contract_openjson_keeps_duplicates_lexemes_and_long_typed_cells() {
         ExecOutput::ResultSet(r) => Some(r), _ => None,
     }).collect();
     let exact = "12345678901234567890.123456789";
-    assert_eq!(sets[0].rows, [vec![SqlValue::String("x".into()),SqlValue::String(exact.into()),SqlValue::Int(2)],
-        vec![SqlValue::String("x".into()),SqlValue::String("2.00".into()),SqlValue::Int(2)]]);
+    assert_eq!(sets[0].rows, [vec![SqlValue::String("x".into()),SqlValue::String(exact.into()),SqlValue::TinyInt(2)],
+        vec![SqlValue::String("x".into()),SqlValue::String("2.00".into()),SqlValue::TinyInt(2)]]);
     let number = SqlValue::Decimal(pockettsql_types::SqlDecimal::parse(exact).unwrap());
     assert_eq!(sets[1].rows, [vec![number.clone(),SqlValue::String(long)]]);
     assert_eq!(sets[2].rows, [vec![number]]);

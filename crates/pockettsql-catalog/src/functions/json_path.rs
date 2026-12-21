@@ -12,47 +12,70 @@ pub(super) enum Seg {
     Idx(usize),
 }
 
-const BAD_PATH: &str = "TSQL_ERR_13607_16_1:JSON path is not properly formatted.";
+// State codes identify the path grammar failure and vary by engine version.
+#[derive(Clone, Copy)]
+pub(super) enum PathGrammar { Legacy, Sql2025 }
+
+impl PathGrammar {
+    fn diagnostic(self, legacy: &'static str, modern: &'static str) -> &'static str {
+        match self {
+            Self::Legacy => legacy,
+            Self::Sql2025 => modern,
+        }
+    }
+}
+
+macro_rules! path_error {
+    ($grammar:expr, $old:literal, $new:literal) => {
+        $grammar.diagnostic(
+            concat!("TSQL_ERR_13607_16_", $old, ":JSON path is not properly formatted."),
+            concat!("TSQL_ERR_13607_16_", $new, ":JSON path is not properly formatted."),
+        )
+    };
+}
 const BAD_JSON: &str = "TSQL_ERR_13609_16_1:JSON text is not properly formatted.";
 
-pub(super) fn parse(path: &str) -> Result<(Vec<Seg>, bool), &'static str> {
+pub(super) fn parse(path: &str, grammar: PathGrammar) -> Result<(Vec<Seg>, bool), &'static str> {
     let path = path.trim();
     let strict = strip_json_path_kw(path, "strict");
     let path = strict
         .or_else(|| strip_json_path_kw(path, "lax"))
         .unwrap_or(path);
-    let mut rest = path.strip_prefix('$').ok_or(BAD_PATH)?;
+    let mut rest = path.strip_prefix('$').ok_or(path_error!(grammar, 3, 22))?;
     let mut steps = Vec::new();
     while !rest.is_empty() {
         if let Some(key) = rest.strip_prefix('.') {
             if key.starts_with('"') {
                 let mut iter = serde_json::Deserializer::from_str(key).into_iter::<String>();
-                let name = iter.next().ok_or(BAD_PATH)?.map_err(|_| BAD_PATH)?;
+                let name = iter.next().ok_or(path_error!(grammar, 9, 20))?.map_err(|_| path_error!(grammar, 9, 20))?;
                 steps.push(Seg::Key(name));
                 rest = &key[iter.byte_offset()..];
             } else {
                 let end = key.find(['.', '[']).unwrap_or(key.len());
                 let name = &key[..end];
+                if name.contains(char::is_whitespace) {
+                    return Err(path_error!(grammar, 4, 22));
+                }
                 if name.is_empty()
                     || name
                         .chars()
-                        .any(|c| c.is_whitespace() || matches!(c, '"' | ']'))
+                        .any(|c| matches!(c, '"' | ']'))
                 {
-                    return Err(BAD_PATH);
+                    return Err(path_error!(grammar, 4, 14));
                 }
                 steps.push(Seg::Key(name.to_owned()));
                 rest = &key[end..];
             }
         } else if let Some(index) = rest.strip_prefix('[') {
-            let (digits, tail) = index.split_once(']').ok_or(BAD_PATH)?;
+            let (digits, tail) = index.split_once(']').ok_or(path_error!(grammar, 4, 14))?;
             let digits = digits.trim();
-            if !digits.bytes().all(|c| c.is_ascii_digit()) {
-                return Err(BAD_PATH);
+            if let Some(bad) = digits.bytes().position(|c| !c.is_ascii_digit()) {
+                return Err(if bad == 0 { path_error!(grammar, 4, 21) } else { path_error!(grammar, 4, 15) });
             }
-            steps.push(Seg::Idx(digits.parse().map_err(|_| BAD_PATH)?));
+            steps.push(Seg::Idx(digits.parse().map_err(|_| path_error!(grammar, 4, 14))?));
             rest = tail;
         } else {
-            return Err(BAD_PATH);
+            return Err(path_error!(grammar, 4, 22));
         }
     }
     Ok((steps, strict.is_some()))
@@ -90,8 +113,8 @@ impl<'de> Visitor<'de> for &Seg {
     }
 }
 
-fn lookup<'a>(json: &'a str, path: &str) -> Result<(Option<&'a str>, bool), &'static str> {
-    let (steps, strict) = parse(path)?;
+fn lookup<'a>(json: &'a str, path: &str, grammar: PathGrammar) -> Result<(Option<&'a str>, bool), &'static str> {
+    let (steps, strict) = parse(path, grammar)?;
     Ok((locate(json, &steps, strict)?, strict))
 }
 
@@ -122,8 +145,9 @@ pub(super) fn read(
     path: &str,
     scalar: bool,
     bounded: bool,
+    grammar: PathGrammar,
 ) -> Result<Value, &'static str> {
-    let (raw, strict) = lookup(json, path)?;
+    let (raw, strict) = lookup(json, path, grammar)?;
     let Some(raw) = raw else {
         return Ok(Value::Null);
     };
@@ -132,10 +156,10 @@ pub(super) fn read(
         return match (strict, scalar) {
             (false, _) => Ok(Value::Null),
             (true, true) => {
-                Err("TSQL_ERR_13623_16_1:Scalar value cannot be found in the specified JSON path.")
+                Err("TSQL_ERR_13623_16_2:Scalar value cannot be found in the specified JSON path.")
             }
             (true, false) => Err(
-                "TSQL_ERR_13624_16_1:Object or array cannot be found in the specified JSON path.",
+                "TSQL_ERR_13624_16_2:Object or array cannot be found in the specified JSON path.",
             ),
         };
     }
@@ -175,8 +199,8 @@ impl<'de> Visitor<'de> for Members {
     }
 }
 
-pub(super) fn open(json: &str, path: &str, typed: bool) -> Result<String, &'static str> {
-    let (target, strict) = lookup(json, path)?;
+pub(super) fn open(json: &str, path: &str, typed: bool, grammar: PathGrammar) -> Result<String, &'static str> {
+    let (target, strict) = lookup(json, path, grammar)?;
     let Some(raw) = target else {
         return Ok("[]".into());
     };
@@ -249,9 +273,9 @@ fn append_to(input: &str, container: &str, field: &str) -> Result<String, &'stat
     substitute(input, tail, &format!("{comma}{field}{tail}"))
 }
 
-pub(super) fn modify(input: &str, path: &str, value: Option<&str>) -> Result<String, &'static str> {
+pub(super) fn modify(input: &str, path: &str, value: Option<&str>, grammar: PathGrammar) -> Result<String, &'static str> {
     let append = strip_json_path_kw(path.trim(), "append");
-    let (steps, strict) = parse(append.unwrap_or(path))?;
+    let (steps, strict) = parse(append.unwrap_or(path), grammar)?;
     let new = value.unwrap_or("null");
     let target = locate(input, &steps, false)?;
     if append.is_some() {

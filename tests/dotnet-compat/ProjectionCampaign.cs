@@ -47,9 +47,9 @@ public sealed partial class TypedOracleTests
                 await Execute(conn, $"CREATE VIEW Projected(a,b) AS SELECT k AS z,hidden AS z FROM {table}");
             foreach (var (definition, code) in new[] {
                 ("Projected AS SELECT k AS z,hidden AS z", 4506),
-                ("Projected(a,a) AS SELECT k,hidden", 4506),
+                ("Projected(a,a) AS SELECT k,hidden", 8156),
                 ("Projected AS SELECT k+1", 4511),
-                ("Projected(a,b) AS SELECT k", 4502)
+                ("Projected(a,b) AS SELECT k", 8159)
             })
             {
                 var sql = $"CREATE OR ALTER VIEW {definition} FROM {table}";

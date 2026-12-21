@@ -771,7 +771,8 @@ impl ClusterNode {
                     let matched = resp
                         .get("match_index")
                         .and_then(|v| v.as_u64())
-                        .unwrap_or(sent_last);
+                        .unwrap_or(0)
+                        .min(sent_last);
                     s.match_index.insert(pid, matched);
                     s.next_index.insert(pid, matched + 1);
                     acks += 1;
@@ -869,16 +870,10 @@ async fn handle_rpc_conn(
                 .get("last_included_term")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0);
-            let snaps_raw = msg
-                .get("snapshots")
-                .and_then(|v| v.as_array())
-                .cloned()
-                .unwrap_or_default();
-
-            let (proceed, reply_term) = {
+            let (proceed, retry, reply_term) = {
                 let mut s = node.state.lock().unwrap();
                 if term < s.current_term {
-                    (false, s.current_term)
+                    (false, false, s.current_term)
                 } else {
                     if term > s.current_term || s.role != ClusterRole::Follower {
                         s.current_term = term;
@@ -888,59 +883,64 @@ async fn handle_rpc_conn(
                     s.leader_id = Some(leader_id);
                     s.last_heartbeat = Instant::now();
                     node.sync_atomics(&s);
-                    (true, s.current_term)
+                    // Never overwrite a newer committed or applied prefix on retry.
+                    let newer =
+                        last_inc_idx > s.commit_index.max(s.last_applied).max(s.snapshot_index);
+                    let retry = last_inc_idx <= s.last_applied
+                        && s.entry_term(last_inc_idx) == last_inc_term;
+                    (newer, retry, s.current_term)
                 }
             };
 
-            if !proceed {
+            if (!proceed && !retry)
+                || last_inc_idx == 0
+                || last_inc_term == 0
+                || last_inc_term > term
+            {
                 json!({ "term": reply_term, "success": false, "match_index": 0 })
-            } else {
-                let mut decoded_snaps = Vec::with_capacity(snaps_raw.len());
-                for item in snaps_raw {
-                    let db = item
-                        .get("db")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let b64 = item.get("b64").and_then(|v| v.as_str()).unwrap_or("");
-                    if !db.is_empty()
-                        && let Some(bytes) = b64_decode(b64)
-                    {
-                        decoded_snaps.push((db, bytes));
-                    }
-                }
-                let inst = Arc::clone(&node.instance);
-                let snaps_for_restore = decoded_snaps.clone();
-                let restore_ok = tokio::task::spawn_blocking(move || -> Result<(), SqlError> {
-                    for (db, bytes) in snaps_for_restore {
-                        inst.restore_user_db_snapshot_bytes(&db, &bytes)?;
-                    }
-                    Ok(())
-                })
-                .await
-                .map(|r| r.is_ok())
-                .unwrap_or(false);
-
-                if restore_ok {
-                    let mut s = node.state.lock().unwrap();
-                    if last_inc_idx > s.snapshot_index {
-                        s.snapshot_index = last_inc_idx;
-                        s.snapshot_term = last_inc_term;
-                        s.snapshot_blobs = decoded_snaps;
-                        s.commit_index = s.commit_index.max(last_inc_idx);
-                        s.last_applied = s.last_applied.max(last_inc_idx);
-                        s.log.retain(|e| e.index > last_inc_idx);
-                        node.sync_atomics(&s);
-                        node.persist(&s, true);
-                    }
-                    json!({
-                        "term": s.current_term,
-                        "success": true,
-                        "match_index": s.last_log_index(),
-                    })
+            } else if let Some(decoded_snaps) = decode_snapshots(&msg) {
+                if retry {
+                    json!({ "term": reply_term, "success": true, "match_index": last_inc_idx })
                 } else {
-                    json!({ "term": reply_term, "success": false, "match_index": 0 })
+                    let inst = Arc::clone(&node.instance);
+                    let snaps_for_restore = decoded_snaps.clone();
+                    let restore_ok =
+                        tokio::task::spawn_blocking(move || -> Result<(), SqlError> {
+                            for (db, bytes) in snaps_for_restore {
+                                inst.restore_user_db_snapshot_bytes(&db, &bytes)?;
+                            }
+                            Ok(())
+                        })
+                        .await
+                        .map(|r| r.is_ok())
+                        .unwrap_or(false);
+
+                    if restore_ok {
+                        let mut s = node.state.lock().unwrap();
+                        if last_inc_idx > s.snapshot_index {
+                            if s.entry_term(last_inc_idx) != last_inc_term {
+                                s.log.clear();
+                            }
+                            s.snapshot_index = last_inc_idx;
+                            s.snapshot_term = last_inc_term;
+                            s.snapshot_blobs = decoded_snaps;
+                            s.commit_index = s.commit_index.max(last_inc_idx);
+                            s.last_applied = s.last_applied.max(last_inc_idx);
+                            s.log.retain(|e| e.index > last_inc_idx);
+                            node.sync_atomics(&s);
+                            node.persist(&s, true);
+                        }
+                        json!({
+                            "term": s.current_term,
+                            "success": true,
+                            "match_index": last_inc_idx,
+                        })
+                    } else {
+                        json!({ "term": reply_term, "success": false, "match_index": 0 })
+                    }
                 }
+            } else {
+                json!({ "term": reply_term, "success": false, "match_index": 0 })
             }
         }
         "AppendEntries" => {
@@ -1124,6 +1124,26 @@ fn b64_encode(input: &[u8]) -> String {
     out
 }
 
+fn decode_snapshots(msg: &Value) -> Option<Vec<(String, Vec<u8>)>> {
+    let mut names = std::collections::HashSet::new();
+    msg.get("snapshots")?
+        .as_array()?
+        .iter()
+        .map(|item| {
+            let db = item.get("db")?.as_str()?;
+            let key = db.to_ascii_lowercase();
+            if key.trim().is_empty()
+                || matches!(key.as_str(), "master" | "model" | "msdb" | "tempdb")
+                || !names.insert(key)
+            {
+                return None;
+            }
+            let bytes = b64_decode(item.get("b64")?.as_str()?)?;
+            (!bytes.is_empty()).then(|| (db.to_owned(), bytes))
+        })
+        .collect()
+}
+
 fn b64_decode(s: &str) -> Option<Vec<u8>> {
     fn val(c: u8) -> Option<u32> {
         match c {
@@ -1140,13 +1160,19 @@ fn b64_decode(s: &str) -> Option<Vec<u8>> {
         return None;
     }
     let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
-    for chunk in bytes.as_chunks::<4>().0 {
+    for (i, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
         let v0 = val(chunk[0])?;
         let v1 = val(chunk[1])?;
         let p2 = chunk[2] == b'=';
         let p3 = chunk[3] == b'=';
         let v2 = if p2 { 0 } else { val(chunk[2])? };
         let v3 = if p3 { 0 } else { val(chunk[3])? };
+        if ((p2 || p3) && i + 1 != bytes.len() / 4)
+            || (p2 && (!p3 || v1 & 15 != 0))
+            || (!p2 && p3 && v2 & 3 != 0)
+        {
+            return None;
+        }
         let n = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
         out.push(((n >> 16) & 0xFF) as u8);
         if !p2 {
@@ -1157,4 +1183,31 @@ fn b64_decode(s: &str) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn decode_the_whole_manifest_or_reject_it() {
+        assert!(decode_snapshots(&json!({})).is_none());
+        assert_eq!(decode_snapshots(&json!({"snapshots": []})), Some(vec![]));
+        let first = json!({"db":"Data", "b64":"AQ=="});
+        for bad in [
+            json!({"db":"data","b64":"AQ=="}),
+            json!({"db":"master","b64":"AQ=="}),
+            json!({"db":"other"}),
+            json!({"db":"other","b64":"AQ==AA=="}),
+            json!({"db":"other","b64":"AQ=A"}),
+            json!({"db":"other","b64":"AR=="}),
+            json!({"db":"other","b64":""}),
+        ] {
+            assert!(decode_snapshots(&json!({"snapshots":[first, bad]})).is_none());
+        }
+        for len in 1..=256 {
+            let bytes: Vec<u8> = (0..=255).take(len).collect();
+            assert_eq!(b64_decode(&b64_encode(&bytes)), Some(bytes));
+        }
+    }
 }

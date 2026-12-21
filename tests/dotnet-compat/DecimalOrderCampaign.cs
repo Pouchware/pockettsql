@@ -1,5 +1,7 @@
 using System.Data.Common;
+using System.Data.SqlTypes;
 using System.Globalization;
+using System.Numerics;
 using System.Text.Json;
 using Microsoft.Data.SqlClient;
 using Xunit;
@@ -34,7 +36,7 @@ public sealed partial class TypedOracleTests
                 if (scale == precision) literal = "0" + literal;
                 foreach (string sign in new[] { "", "-" })
                 {
-                    var expected = System.Data.SqlTypes.SqlDecimal.Parse(sign + literal);
+                    var expected = SqlDecimal.Parse(sign + literal);
                     param.Value = expected;
                     await using var reader = await cmd.ExecuteReaderAsync();
                     Assert.True(await reader.ReadAsync());
@@ -48,6 +50,72 @@ public sealed partial class TypedOracleTests
                     Assert.Equal(42, reader.GetInt32(1));
                 }
             }
+        }
+    }
+
+    [Fact]
+    public async Task CrossScaleRpcComparisons()
+    {
+        await using var local = new SqlConnection(fx.ConnectionString(encrypt:false, pooling:false));
+        await local.OpenAsync();
+        var actual = await Run(local);
+        if (ReferenceConnection() is not string cs) return;
+        await using var reference = new SqlConnection(cs);
+        await reference.OpenAsync();
+        await VerifyReference(reference);
+        Assert.Equal(await Run(reference), actual);
+
+        static async Task<List<string>> Run(SqlConnection connection)
+        {
+            var events = new List<string>();
+            await using var cmd = new SqlCommand("""
+                SELECT CASE WHEN @a < @b THEN -1 WHEN @a > @b THEN 1 ELSE 0 END AS cmp,
+                       CASE WHEN @a IN (@b) THEN 1 ELSE 0 END AS same_value,
+                       CASE WHEN @b BETWEEN @a AND @a THEN 1 ELSE 0 END AS in_range
+                """, connection);
+            var a = cmd.Parameters.Add("@a", System.Data.SqlDbType.Decimal);
+            var b = cmd.Parameters.Add("@b", System.Data.SqlDbType.Decimal);
+            a.Precision = b.Precision = 38;
+            foreach (var seed in new[] { 43, 2027, 8009 })
+            {
+                var rng = new Random(seed);
+                string Digits() => string.Concat(Enumerable.Range(0,38).Select(i =>
+                    (char)('0' + rng.Next(i == 0 ? 1 : 0,10))));
+                for (byte scale = 0; scale <= 38; scale++)
+                {
+                    a.Scale = scale;
+                    b.Scale = (byte)(38 - scale);
+                    var first = Digits();
+                    var second = Digits();
+                    var unit = scale == 0 || scale == 38 ? "0" : "1";
+                    var equalA = unit.PadRight(Math.Min(38,scale+1),'0').PadLeft(38,'0');
+                    var equalB = unit.PadRight(Math.Min(38,b.Scale+1),'0').PadLeft(38,'0');
+                    foreach (var (sign,x,y) in new[] {
+                        ("",first,second), ("-",first,second), ("",equalA,equalB)
+                    })
+                    {
+                        static SqlDecimal Value(string sign, string digits, int scale)
+                        {
+                            var value = scale == 0 ? digits : digits.Insert(38-scale,".");
+                            return SqlDecimal.Parse(sign + (scale == 38 ? "0" : "") + value);
+                        }
+                        a.Value = Value(sign,x,a.Scale);
+                        b.Value = Value(sign,y,b.Scale);
+                        var left = BigInteger.Parse(sign + x, CultureInfo.InvariantCulture);
+                        var right = BigInteger.Parse(sign + y, CultureInfo.InvariantCulture);
+                        int expected = (left * BigInteger.Pow(10,b.Scale))
+                            .CompareTo(right * BigInteger.Pow(10,a.Scale));
+                        await using var reader = await cmd.ExecuteReaderAsync();
+                        Assert.True(await reader.ReadAsync());
+                        int cmp = reader.GetInt32(0), eq = reader.GetInt32(1), range = reader.GetInt32(2);
+                        string trace = $"seed={seed} a={a.Value} b={b.Value} cmp={cmp} eq={eq} range={range}";
+                        Assert.True(cmp == expected && eq == (expected == 0 ? 1 : 0) && range == eq, trace);
+                        events.Add(trace);
+                        Assert.False(await reader.ReadAsync());
+                    }
+                }
+            }
+            return events;
         }
     }
 

@@ -1597,3 +1597,19 @@ rows and captures exact values for a future live comparison. Verify existing
 indexes with computed columns and mixed-scale data on upgrade. Further
 work includes mixed approximate ordering, preexisting statistics, and
 comparison behavior in other client paths.
+
+### Native key eligibility and client checks
+
+The mixed-predicate guard initially excluded INT/DECIMAL from native hash
+joins. The existing plan assertion caught this regression. Retain native
+comparison for exact integer and decimal domains now that their equality,
+order and hashing agree. Continue to route approximate conversions through
+the binder. GUID keys retain their stored bytes and use the shared SQL Server
+permutation for ordering. Compare the joined order for three hints and three
+seeds against SqlGuid through SqlClient.
+
+CrossScaleRpcComparisons reuses a typed command for seeds 43, 2027 and 8009.
+For each of 39 complementary scale pairs, exercise two signed random values
+and an equal pair, including zero at the scale endpoints. Compare order, IN
+and BETWEEN with BigInteger arithmetic (351 calls). These local models are
+independent checks, with live differential evidence still pending.

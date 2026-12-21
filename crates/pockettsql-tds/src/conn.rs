@@ -853,25 +853,12 @@ pub async fn handle_connection_with_limits(
                                 .await?;
                                 continue;
                             }
-                            Ok(Some(pockettsql_engine::CompiledDmlOutcome::Pending {
-                                op,
-                                cur_cmd,
-                                track_identity,
-                                qs_entry,
-                                started,
-                            })) => {
+                            Ok(Some(pending @ pockettsql_engine::CompiledDmlOutcome::Pending { .. })) => {
                                 read_buf.advance(pkt_len);
                                 if is_io_shard {
                                     session.detach_shard_conn_if_clean();
                                 }
-                                let op_res = op.await;
-                                match session.finish_pending_compiled_dml(
-                                    op_res,
-                                    cur_cmd,
-                                    track_identity,
-                                    qs_entry,
-                                    started,
-                                ) {
+                                match session.complete_compiled_dml(pending).await {
                                     Ok((row_count, cur_cmd)) => {
                                         let (st, cnt) = if session.is_nocount() {
                                             (0x0000, 0)
@@ -998,25 +985,12 @@ pub async fn handle_connection_with_limits(
                                     .await?;
                                     continue;
                                 }
-                                Ok(Some(pockettsql_engine::CompiledDmlOutcome::Pending {
-                                    op,
-                                    cur_cmd,
-                                    track_identity,
-                                    qs_entry,
-                                    started,
-                                })) => {
+                                Ok(Some(pending @ pockettsql_engine::CompiledDmlOutcome::Pending { .. })) => {
                                     read_buf.advance(pkt_len);
                                     if is_io_shard {
                                         session.detach_shard_conn_if_clean();
                                     }
-                                    let op_res = op.await;
-                                    match session.finish_pending_compiled_dml(
-                                        op_res,
-                                        cur_cmd,
-                                        track_identity,
-                                        qs_entry,
-                                        started,
-                                    ) {
+                                    match session.complete_compiled_dml(pending).await {
                                         Ok((row_count, cur_cmd)) => {
                                             if !session.is_nocount() {
                                                 encode_done(

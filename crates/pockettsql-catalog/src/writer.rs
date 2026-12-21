@@ -55,6 +55,7 @@ impl WriteParams {
 }
 
 struct AsyncWriteState {
+    failed_params: Option<Box<WriteParams>>,
     res: Option<WriteResult>,
     waker: Option<Waker>,
     closed: bool,
@@ -98,6 +99,14 @@ impl Drop for AsyncWriteReply {
 pub struct PendingWriteOp {
     state: Arc<Mutex<AsyncWriteState>>,
     _inflight: InflightGuard,
+}
+
+impl PendingWriteOp {
+    /// Available only after a constraint failure. Successful requests release
+    /// their parameters on the writer thread just as before.
+    pub fn take_failed_params(&mut self) -> Option<Box<WriteParams>> {
+        self.state.lock().failed_params.take()
+    }
 }
 
 impl Future for PendingWriteOp {
@@ -144,6 +153,17 @@ struct WriteRequest {
     reply: WriteReply,
 }
 
+impl WriteRequest {
+    fn finish(self, result: WriteResult) -> (WriteReply, WriteResult) {
+        if result.as_ref().is_err_and(|e| e.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation))
+            && let WriteReply::Async(reply) = &self.reply
+        {
+            reply.state.lock().failed_params = Some(Box::new(self.params));
+        }
+        (self.reply, result)
+    }
+}
+
 struct QueueState {
     pending: Vec<WriteRequest>,
     shutdown: Option<SyncSender<()>>,
@@ -183,6 +203,7 @@ impl ShardWriterHandle {
         let inflight_guard = InflightGuard(Arc::clone(&self.inflight));
 
         let state = Arc::new(Mutex::new(AsyncWriteState {
+            failed_params: None,
             res: None,
             waker: None,
             closed: false,
@@ -789,7 +810,8 @@ fn execute_group_commit_batch(
         let req = batch.pop().unwrap();
         let result = exec_raw_write_stmt(conn, stmt_cache, &req.sql, req.params.as_slice());
         record(u64::from(result.is_ok()));
-        req.reply.send(result);
+        let (reply,result) = req.finish(result);
+        reply.send(result);
         return;
     }
 
@@ -821,7 +843,7 @@ fn execute_group_commit_batch(
             return;
         }
         successful += u64::from(result.is_ok());
-        outcomes.push((req.reply, result));
+        outcomes.push(req.finish(result));
     }
 
     match tx.commit() {

@@ -592,6 +592,7 @@ impl SharedPlanCache {
 
 #[derive(Debug)]
 pub struct CompiledWritePlan {
+    pub single_input: Option<Arc<pockettsql_binder::binder::SingleInsertInput>>,
     pub declarations: Option<Arc<[CachedVarDecl]>>,
     pub unused_params: Box<[usize]>,
     pub sqlite_sql: Box<str>,

@@ -174,6 +174,7 @@ pub enum CompiledDmlOutcome {
     },
     Pending {
         op: pockettsql_catalog::PendingWriteOp,
+        single_input: Option<Arc<pockettsql_binder::binder::SingleInsertInput>>,
         cur_cmd: u16,
         track_identity: bool,
         qs_entry: Option<Arc<pockettsql_catalog::QueryStoreEntry>>,

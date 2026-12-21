@@ -627,7 +627,17 @@ pub struct BoundOutputInto {
 }
 
 #[derive(Debug, Clone)]
+pub struct SingleInsertInput {
+    pub object_id: i64,
+    pub columns: Vec<(String, SqlType)>,
+    /// Only the pure, typed VALUES projection. Never a write, default,
+    /// subquery, user function, or sequence.
+    pub sql: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct BoundWrite {
+    pub single_input: Option<std::sync::Arc<SingleInsertInput>>,
     pub sql: String,
     pub params: Vec<SqlValue>,
     pub param_origins: Vec<BoundParamOrigin>,

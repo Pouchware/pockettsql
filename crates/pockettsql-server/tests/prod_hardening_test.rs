@@ -614,21 +614,7 @@ async fn sigkill_crash_recovery_and_multi_db_concurrent_soak() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 
-    let bin = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("target")
-        .join("debug")
-        .join(format!("pockettsql-server{}", std::env::consts::EXE_SUFFIX));
-    if !bin.exists() {
-        let status = Command::new("cargo")
-            .args(["build", "--bin", "pockettsql-server"])
-            .status()
-            .unwrap();
-        assert!(status.success());
-    }
+    let bin = std::path::PathBuf::from(env!("CARGO_BIN_EXE_pockettsql-server"));
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();

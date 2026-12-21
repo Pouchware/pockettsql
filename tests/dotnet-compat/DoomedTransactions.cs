@@ -46,6 +46,17 @@ public sealed partial class TypedOracleTests
                 Assert.True(rows == $"[[{code},1,1,-1,3]]", $"{operation} returned {rows}");
                 Assert.Equal("[[0]]", (await ReadApplyRows(conn, "SELECT COUNT(*) AS n FROM #Doom")).Rows);
             }
+            var caughtRaise = await ReadApplyRows(conn, """
+                BEGIN TRAN;
+                BEGIN TRY RAISERROR('soft err',16,1); END TRY
+                BEGIN CATCH SELECT XACT_STATE() AS x; ROLLBACK; END CATCH;
+                """);
+            Assert.Equal("[[-1]]", caughtRaise.Rows);
+            await Execute(conn, "BEGIN TRAN");
+            var raised = await Assert.ThrowsAsync<SqlException>(() => Execute(conn, "RAISERROR('soft err',16,1)"));
+            Assert.Equal(50000, raised.Number);
+            Assert.Equal("[[1]]", (await ReadApplyRows(conn, "SELECT XACT_STATE() AS x")).Rows);
+            await Execute(conn, "ROLLBACK");
             foreach (var rpc in new[] { false, true })
             foreach (var abort in new[] { false, true })
             foreach (var caught in new[] { false, true })

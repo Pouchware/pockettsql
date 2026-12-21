@@ -616,6 +616,7 @@ pub struct InsertFlow {
 
 #[derive(Debug, Clone)]
 pub struct BoundOutputInto {
+    pub diagnostic_input: Option<Box<SingleInsertInput>>,
     pub insert_flow: Option<Box<InsertFlow>>,
     /// Includes native rowid identities as well as catalog-managed ranges.
     pub generates_identity: bool,

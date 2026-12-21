@@ -262,7 +262,7 @@ impl Session {
 
     // SQLite rolls the identity counter back together with the failed DML.
     // SQL Server retains the prefix allocated up to and including the conflict.
-    fn retain_identity_prefix(&mut self, table: &TableMeta, attempts: i64) -> Result<(), SqlError> {
+    pub(super) fn retain_identity_prefix(&mut self, table: &TableMeta, attempts: i64) -> Result<(), SqlError> {
         let s = self;
         if let Some(id) = table.custom_identity() {
             let range = s.identity_range(table.object_id, id)?;

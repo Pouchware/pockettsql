@@ -884,3 +884,6 @@ fn read_us_varchar(buf: &[u8], pos: &mut usize) -> Result<String, SqlError> {
     let bytes = read_slice(buf, pos, cch * 2)?;
     Ok(decode_utf16le(bytes))
 }
+
+#[cfg(test)]
+mod ignore_event;

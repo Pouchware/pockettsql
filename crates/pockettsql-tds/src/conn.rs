@@ -756,7 +756,27 @@ pub async fn handle_connection_with_limits(
             break;
         };
 
+        let (pkt_type, pkt_status, inline_pkt_len) = match span {
+            TdsMsgSpan::Inline {
+                pkt_type,
+                status,
+                pkt_len,
+            } => (pkt_type, status, Some(pkt_len)),
+            TdsMsgSpan::Assembled { pkt_type, status } => (pkt_type, status, None),
+        };
+
+        if pkt_status & 0x02 != 0 {
+            if let Some(len) = inline_pkt_len {
+                read_buf.advance(len);
+            }
+            resp_buf.clear();
+            ignore_event(&mut session, pkt_type, &mut resp_buf);
+            write_tabular_fast(&mut stream, session.session_id as u16, max_packet_size,
+                &resp_buf, &mut pkt_scratch).await?;
+            continue;
+        }
         if is_io_shard && let Err(err) = session.attach_shard_conn() {
+            if let Some(len) = inline_pkt_len { read_buf.advance(len); }
             resp_buf.clear();
             encode_error(&mut resp_buf, &err);
             encode_done(&mut resp_buf, 0xFD, 0x0002, 0x0000, 0);
@@ -770,15 +790,6 @@ pub async fn handle_connection_with_limits(
             .await?;
             continue;
         }
-
-        let (pkt_type, pkt_status, inline_pkt_len) = match span {
-            TdsMsgSpan::Inline {
-                pkt_type,
-                status,
-                pkt_len,
-            } => (pkt_type, status, Some(pkt_len)),
-            TdsMsgSpan::Assembled { pkt_type, status } => (pkt_type, status, None),
-        };
 
         if pkt_type != PacketType::BulkLoad {
             session.cancel_pending_bulk();
@@ -1772,6 +1783,15 @@ fn reset_for_request(session: &mut Session, status: u8, buf: &mut Vec<u8>) -> Re
     Ok(())
 }
 
+// MS-TDS 2.2.1.7. An incomplete request is discarded before decoding,
+// including any pending INSERT BULK. There is no attention ACK.
+fn ignore_event(session: &mut Session, pkt_type: PacketType, response: &mut Vec<u8>) {
+    session.cancel_pending_bulk();
+    // SQL Server retains the bulk command in DONE.CurCmd on discard.
+    let command = if pkt_type == PacketType::BulkLoad { 0xFD } else { 0 };
+    encode_done(response, 0xFD, 0x0002, command, 0);
+}
+
 fn execute_tds_request(
     s: &mut Session,
     pkt_type: PacketType,
@@ -1781,6 +1801,10 @@ fn execute_tds_request(
     max_body: usize,
 ) -> Vec<u8> {
     let mut resp = Vec::new();
+    if pkt_status & 0x02 != 0 {
+        ignore_event(s, pkt_type, &mut resp);
+        return resp;
+    }
     if pkt_status & 0x18 != 0
         && matches!(pkt_type, PacketType::Rpc | PacketType::SqlBatch | PacketType::TransactionManager)
         && let Err(err) = reset_for_request(s, pkt_status, &mut resp)
@@ -2033,7 +2057,7 @@ async fn handle_mars_connection(
 
                 if (tds_hdr.status & 0x01) != 0 {
                     let pkt_type = st.tds_type.take().unwrap_or(tds_hdr.packet_type);
-                    let pkt_status = st.tds_status;
+                    let pkt_status = tds_hdr.completed_status(st.tds_status);
                     st.tds_status = 0;
                     let tds_payload = std::mem::take(&mut st.tds_payload);
                     completed_requests.push((pkt_type, pkt_status, tds_payload));

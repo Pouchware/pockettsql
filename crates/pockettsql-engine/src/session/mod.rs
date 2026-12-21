@@ -319,7 +319,7 @@ pub struct Session {
     try_depth: usize,
     pub(crate) nocount: bool,
     last_catch_error: Option<SqlError>,
-    prepared: HashMap<i32, (String, String)>,
+    prepared: HashMap<i32, rpc_dispatch::PreparedStatement>,
     next_prep_handle: i32,
     temp_tables: HashMap<String, TableMeta>,
     temp_counter: u64,
@@ -1346,7 +1346,7 @@ impl Session {
         stmt_out: &mut String,
         pdef_out: &mut String,
     ) -> bool {
-        if let Some((pdef, sql)) = self.prepared.get(&handle) {
+        if let Ok((pdef, sql)) = self.prepared_sql(handle) {
             stmt_out.clear();
             stmt_out.push_str(sql);
             pdef_out.clear();

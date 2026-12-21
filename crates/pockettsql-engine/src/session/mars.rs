@@ -7,7 +7,10 @@ use super::Session;
 // and arithmetic must not read different options from the runtime UDFs.
 macro_rules! batch_fields {
     ($($field:ident: $ty:ty),+ $(,)?) => {
+        #[derive(Clone)]
         pub struct Environment {
+            database: String,
+            pin: Option<std::sync::Arc<()>>,
             descriptor: [u8; 8],
             depth: i32,
             $($field: $ty,)+
@@ -16,6 +19,8 @@ macro_rules! batch_fields {
         impl Environment {
             pub fn capture(session: &Session) -> Self {
                 Self {
+                    database: session.current_db(),
+                    pin: session.db_pin.clone(),
                     descriptor: session.transaction_descriptor(),
                     depth: session.trancount,
                     $($field: session.$field.clone(),)+
@@ -23,12 +28,15 @@ macro_rules! batch_fields {
             }
 
             pub fn update(&mut self, session: &Session) {
+                self.database.clone_from(&session.current_db_cached);
+                self.pin.clone_from(&session.db_pin);
                 self.descriptor = session.transaction_descriptor();
                 self.depth = session.trancount;
                 $(self.$field.clone_from(&session.$field);)+
             }
 
-            pub fn apply(&self, session: &mut Session) {
+            pub fn apply(&self, session: &mut Session) -> Result<(), super::SqlError> {
+                session.switch_database(&self.database)?;
                 // Never resurrect a transaction ended by a sibling.
                 if self.depth > 0 && session.transaction_descriptor() == self.descriptor {
                     session.trancount = self.depth;
@@ -37,6 +45,7 @@ macro_rules! batch_fields {
                     $(session.$field.clone_from(&self.$field);)+
                     session.sync_runtime_set_options();
                 }
+                Ok(())
             }
         }
     }

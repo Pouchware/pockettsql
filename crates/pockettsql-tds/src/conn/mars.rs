@@ -80,7 +80,7 @@ fn execute_request(
 
 struct Worker {
     sid: u16,
-    task: tokio::task::JoinHandle<(Box<Session>, BatchResult)>,
+    task: tokio::task::JoinHandle<(Box<Session>, bool, BatchResult)>,
     interrupt: Option<Box<dyn FnOnce() + Send>>,
     abandoned: bool,
     deadline: Option<tokio::time::Instant>,
@@ -137,7 +137,7 @@ pub(super) async fn handle_mars_connection(
     let max_body = max_packet_size.saturating_sub(PacketHeader::SIZE).max(512);
     let mut queue = VecDeque::<Request>::new();
     let mut active: Option<Worker> = None;
-    let mut published = Environment::capture(&session);
+    let mut published = Arc::new(Environment::capture(&session));
     let mut session = Some(session);
     let mut sids: HashMap<u16, MarsSidState> = HashMap::new();
 
@@ -154,7 +154,7 @@ pub(super) async fn handle_mars_connection(
                 && let Some(req) = queue.pop_front()
             {
                 let mut sess = Box::new(session.take().expect("idle MARS session"));
-                published.apply(&mut sess);
+                let environment = Arc::clone(&published);
                 let (ih, flag) = sess.interrupt_handle();
                 active = Some(Worker {
                     sid: req.sid,
@@ -165,8 +165,19 @@ pub(super) async fn handle_mars_connection(
                         ih.interrupt();
                     })),
                     task: tokio::task::spawn_blocking(move || {
-                        let out = execute_request(&mut sess, req, client_ce, max_body);
-                        (sess, out)
+                        let restored = environment.apply(&mut sess);
+                        let publish = restored.is_ok();
+                        let out = match restored {
+                            Ok(()) => execute_request(&mut sess, req, client_ce, max_body),
+                            Err(error) => BatchResult {
+                                prefix: Vec::new(),
+                                out: TdsWorkOutcome::Outputs {
+                                    outputs: vec![ExecOutput::Error(error)],
+                                    is_rpc: req.kind == PacketType::Rpc,
+                                },
+                            },
+                        };
+                        (sess, publish, out)
                     }),
                 });
             }
@@ -189,6 +200,7 @@ pub(super) async fn handle_mars_connection(
             };
             let (
                 mut sess,
+                publish,
                 BatchResult {
                     prefix: mut bytes,
                     out,
@@ -228,10 +240,12 @@ pub(super) async fn handle_mars_connection(
                 // Preserve logical batch completion order across flow control.
                 // The engine may finish materializing a reader long before
                 // the last response packet can leave this SID.
-                if st.pending_out.is_empty() {
-                    published.update(&sess);
-                } else {
-                    st.completion = Some(Environment::capture(&sess));
+                if publish {
+                    if st.pending_out.is_empty() {
+                        Arc::make_mut(&mut published).update(&sess);
+                    } else {
+                        st.completion = Some(Environment::capture(&sess));
+                    }
                 }
             }
             session = Some(*sess);
@@ -301,7 +315,7 @@ pub(super) async fn handle_mars_connection(
                 if st.pending_out.is_empty()
                     && let Some(completed) = st.completion.take()
                 {
-                    published = completed;
+                    published = Arc::new(completed);
                 }
             }
             continue;
@@ -418,7 +432,7 @@ pub(super) async fn handle_mars_connection(
             if st.pending_out.is_empty()
                 && let Some(completed) = st.completion.take()
             {
-                published = completed;
+                published = Arc::new(completed);
             }
             if !sent {
                 let ack = SmpHeader {

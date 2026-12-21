@@ -285,6 +285,56 @@ impl Session {
         res
     }
 
+    /// USE and MARS environment restoration share the same physical switch.
+    /// A session owns its TEMP schema across changes of the main database.
+    pub(super) fn switch_database(&mut self, name: &str) -> Result<(), SqlError> {
+        if name.eq_ignore_ascii_case(&self.current_db_cached) {
+            return Ok(());
+        }
+        if self.trancount > 0 || self.tx_sqlite_active {
+            return Err(SqlError::new(50000, 16, 1,
+                "Switching databases inside a transaction is not supported by PocketTSQL."));
+        }
+        if self.db_pin.is_none() {
+            return Err(SqlError::internal("Cannot change databases during archive replay"));
+        }
+        self.release_read_snapshot();
+        let pin = self.instance.pin_database(name)?;
+        let previous = self.runtime.read().compat_level;
+        let opened = (|| {
+            let (canonical, mut conn) = self.instance.open_database_connection(name, Arc::clone(&self.runtime))?;
+            if !self.temp_tables.is_empty() {
+                // Copy the schema as one consistent image, including generated
+                // triggers, indexes, identity counters and rowversion state.
+                let backup = rusqlite::backup::Backup::new_with_names(&self.conn, "temp", &mut conn, "temp")
+                    .map_err(|e| self.map_sqlite_err(e))?;
+                if !matches!(backup.step(-1).map_err(|e| self.map_sqlite_err(e))?, rusqlite::backup::StepResult::Done) {
+                    return Err(SqlError::internal("Could not transfer the session TEMP schema."));
+                }
+            }
+            Ok((canonical, conn))
+        })();
+        let (canonical, conn) = opened.inspect_err(|_| {
+            let mut rt = self.runtime.write();
+            rt.db_name.clone_from(&self.current_db_cached);
+            rt.compat_level = previous;
+        })?;
+        self.fast_stmts.clear();
+        self.conn.replace(conn);
+        self.db_pin = Some(pin);
+        self.attach_scalar_udf_hook();
+        self.attached_dbs.borrow_mut().clear();
+        self.user_stack.clear();
+        self.app_role_cookie = None;
+        {
+            let mut rt = self.runtime.write();
+            rt.open_symmetric_keys.clear();
+            rt.current_user_name = "dbo".into();
+        }
+        self.refresh_db_schema_handle(&canonical);
+        Ok(())
+    }
+
     pub(super) fn exec_stmt_inner(
         &mut self,
         stmt: &Stmt,
@@ -638,49 +688,10 @@ impl Session {
             }
             Stmt::UseDatabase { name } => {
                 let old_db = self.current_db();
-                if name.eq_ignore_ascii_case(&old_db) {
-                    outputs.push(ExecOutput::EnvDbChange {
-                        old_db: old_db.clone(),
-                        new_db: old_db,
-                    });
-                    return Ok(FlowSignal::None);
-                }
-                if self.trancount > 0 || self.tx_sqlite_active {
-                    return Err(SqlError::new(50000, 16, 1,
-                        "Switching databases inside a transaction is not supported by PocketTSQL."));
-                }
-                if self.db_pin.is_none() {
-                    return Err(SqlError::internal("Cannot change databases during archive replay"));
-                }
-                let pin = self.instance.pin_database(name)?;
-                let (canonical, conn) = self
-                    .instance
-                    .open_database_connection(name, Arc::clone(&self.runtime))?;
-                let db_compat = self
-                    .instance
-                    .get_database_compat_level(&canonical)
-                    .unwrap_or_else(|_| self.instance.sql_version().default_compat_level());
-                self.runtime.write().compat_level = db_compat;
-                self.fast_stmts.clear();
-                self.conn.replace(conn);
-                self.db_pin = Some(pin);
-                self.attach_scalar_udf_hook();
-                self.trancount = 0;
-                self.temp_tables.clear();
-                self.runtime.write().temp_object_ids.clear();
-                self.prepared.clear();
-                self.attached_dbs.borrow_mut().clear();
-                self.user_stack.clear();
-                self.app_role_cookie = None;
-                {
-                    let mut rt = self.runtime.write();
-                    rt.open_symmetric_keys.clear();
-                    rt.current_user_name = "dbo".into();
-                }
-                self.refresh_db_schema_handle(&canonical);
+                self.switch_database(name)?;
                 outputs.push(ExecOutput::EnvDbChange {
                     old_db,
-                    new_db: canonical,
+                    new_db: self.current_db(),
                 });
                 Ok(FlowSignal::None)
             }

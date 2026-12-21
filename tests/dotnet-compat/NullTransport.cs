@@ -13,12 +13,21 @@ public sealed partial class TypedOracleTests
         async Task<string[]> Read(SqlConnection connection)
         {
             var events = new List<string>();
+            var temporalProperties =
+                from scale in Enumerable.Range(0, 8)
+                let inputs = new[] { ("time", "12:00"), ("datetime2", "2025-01-01"), ("datetimeoffset", "2025-01-01") }
+                let properties = from input in inputs
+                                 from prop in new[] { "Precision", "Scale", "TotalBytes" }
+                                 select $"SQL_VARIANT_PROPERTY(CAST('{input.Item2}' AS {input.Item1}({scale})),'{prop}')"
+                select "SELECT " + string.Join(",", properties);
             foreach (var query in new[] {
                 "SELECT CAST(CAST(N'{\"t\":\"INT\",\"v\":\"47\"}' AS sql_variant) AS nvarchar(80)),CAST(SQL_VARIANT_PROPERTY(CAST(N'{\"t\":\"INT\",\"v\":\"47\"}' AS sql_variant),'BaseType') AS nvarchar(30)),CAST(SQL_VARIANT_PROPERTY(CAST(1 AS smallint),'BaseType') AS nvarchar(30)),CAST(SQL_VARIANT_PROPERTY(CAST('abc' AS varchar(50)),'MaxLength') AS int)",
                 "SELECT CAST(0x00FF41 AS sql_variant),CAST(CAST(0x00FF41 AS sql_variant) AS varbinary(8)),CAST(CAST(CAST(N'{\"t\":\"INT\",\"v\":\"47\"}' AS sql_variant) AS sql_variant) AS nvarchar(80))",
                 "SELECT SQL_VARIANT_PROPERTY(47,'BaseType'),SQL_VARIANT_PROPERTY(47,'TotalBytes'),SQL_VARIANT_PROPERTY(CAST('abc' AS varchar(20)),'TotalBytes'),SQL_VARIANT_PROPERTY(0x00FF41,'TotalBytes'),SQL_VARIANT_PROPERTY(CAST(1.23 AS decimal(6,2)),'TotalBytes'),SQL_VARIANT_PROPERTY(N'abc','TotalBytes')",
                 "SELECT DATALENGTH(CAST(47 AS sql_variant)),DATALENGTH(CAST(N'abc' AS sql_variant)),DATALENGTH(CAST(0x00FF41 AS sql_variant)),SQL_VARIANT_PROPERTY(CAST(1 AS decimal(38,2)), 'MaxLength'), SQL_VARIANT_PROPERTY(CAST(1 AS decimal(38,2)), 'TotalBytes'), SQL_VARIANT_PROPERTY(CAST(1 AS decimal(38,2)), 'Precision')",
                 "CREATE TABLE #Variants (s sql_variant,b sql_variant,n sql_variant); INSERT #Variants VALUES (N'{\"t\":\"INT\",\"v\":\"47\"}',0x00FF41,CAST(1.23 AS decimal(38,2))); SELECT s,b,n,SQL_VARIANT_PROPERTY(s,'BaseType'),SQL_VARIANT_PROPERTY(b,'TotalBytes'),SQL_VARIANT_PROPERTY(n,'MaxLength'),DATALENGTH(s),DATALENGTH(b),DATALENGTH(n) FROM #Variants; DROP TABLE #Variants",
+                "SELECT CAST(CAST(123456789012345678901234567890.12345678 AS decimal(38,8)) AS sql_variant), CAST(CAST(1 AS smallint) AS sql_variant), CAST(CAST(1 AS bigint) AS sql_variant), CAST(CAST(1 AS tinyint) AS sql_variant), CAST(CAST(1 AS bit) AS sql_variant)",
+                "SELECT CAST(CAST('20251101' AS date) AS sql_variant),CAST(CAST('2025-11-01T01:02:03.1234567' AS datetime2(7)) AS sql_variant),CAST(CAST('01:02:03.123' AS time(3)) AS sql_variant),CAST(CAST('2025-11-01T01:02:03.1234567+03:00' AS datetimeoffset(7)) AS sql_variant)",
                 "SELECT TRY_CONVERT(bit,'9223372036854775808'),TRY_CONVERT(bit,'99999999999999999999999999999999999999999'),TRY_CONVERT(bit,'+'),TRY_CONVERT(bit,'-'),TRY_CONVERT(bit,'+2'),TRY_CONVERT(bit,'-0'),TRY_CONVERT(bit,'  TRUE  '),TRY_CONVERT(bit,'1.0'),TRY_CONVERT(bit,'1e2'),TRY_CONVERT(bit,'-00000000000000000000000000000000000000000000000000000')",
                 "SELECT TRY_CONVERT(bit,CHAR(9)+'1'),TRY_CONVERT(bit,'1'+CHAR(9)),TRY_CONVERT(bit,CHAR(9)),TRY_CONVERT(bit,'+   2'),TRY_CONVERT(bit,'-  00'),TRY_CONVERT(bit,'  '),TRY_CONVERT(bit,'1 0')",
                 "SELECT ISNULL(CAST(NULL AS bit),'2'),ISNULL(CAST(NULL AS bit),'-1'),CAST(0.1 AS bit),CAST(-0.1 AS bit),CAST(0.0 AS bit)",
@@ -34,7 +43,7 @@ public sealed partial class TypedOracleTests
                 "SELECT NULLIF(1,2),NULLIF(1,1+1),NULLIF(1,CAST(2 AS int)),NULLIF(1,1/2),NULLIF(1,NULL),NULLIF(0,''),NULLIF(255,256)",
                 "SELECT NULLIF(CAST(1 AS int),2),NULLIF(1+1,1),NULLIF(1,v) FROM (VALUES(2)) t(v)",
                 "SELECT 'N','NU','NUL','NULL','0xNULL',CAST(NULL AS VARCHAR(1)),CAST(NULL AS VARBINARY(5)),0x"
-            })
+            }.Concat(temporalProperties))
             {
                 await using var cmd = new SqlCommand(query,connection);
                 await using var reader = await cmd.ExecuteReaderAsync();

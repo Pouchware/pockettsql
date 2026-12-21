@@ -1069,33 +1069,8 @@ pub(super) fn register_variant_udfs(conn: &Connection) -> rusqlite::Result<()> {
             let prop = value_ref_to_string(prop_raw).to_ascii_uppercase();
             let out = match prop.as_str() {
                 "BASETYPE" => Value::Text(bt.sql_server_name().to_string()),
-                "PRECISION" => Value::Integer(match bt {
-                    SqlType::Bit => 1,
-                    SqlType::TinyInt => 3,
-                    SqlType::SmallInt => 5,
-                    SqlType::Int => 10,
-                    SqlType::BigInt => 19,
-                    SqlType::Real => 24,
-                    SqlType::Float => 53,
-                    SqlType::Decimal { precision, .. } => precision as i64,
-                    SqlType::Money => 19,
-                    SqlType::SmallMoney => 10,
-                    SqlType::Date => 10,
-                    SqlType::Time(_) => 16,
-                    SqlType::DateTime => 23,
-                    SqlType::SmallDateTime => 16,
-                    SqlType::DateTime2(_) => 27,
-                    SqlType::DateTimeOffset(_) => 34,
-                    _ => 0,
-                }),
-                "SCALE" => Value::Integer(match bt {
-                    SqlType::Decimal { scale, .. } => scale as i64,
-                    SqlType::Money | SqlType::SmallMoney => 4,
-                    SqlType::Time(s) | SqlType::DateTime2(s) | SqlType::DateTimeOffset(s) => s as i64,
-                    SqlType::DateTime => 3,
-                    SqlType::SmallDateTime => 0,
-                    _ => 0,
-                }),
+                "PRECISION" => Value::Integer(i64::from(bt.catalog_precision_scale().0)),
+                "SCALE" => Value::Integer(i64::from(bt.catalog_precision_scale().1)),
                 "MAXLENGTH" if !matches!(bt, SqlType::Decimal { .. }) => Value::Integer(i64::from(bt.max_length_bytes())),
                 "MAXLENGTH" | "TOTALBYTES" => {
                     let (payload, total) = val.variant_lengths(&bt)
@@ -1142,6 +1117,8 @@ pub(super) fn register_variant_udfs(conn: &Connection) -> rusqlite::Result<()> {
                             SqlValue::Float(f) => Value::Real(f),
                             SqlValue::Binary(b) => Value::Blob(b),
                             SqlValue::Guid(g) => Value::Blob(g.to_vec()),
+                            SqlValue::DateTime2(dt) if matches!(bt, SqlType::Time(_)) =>
+                                Value::Text(dt.format("%H:%M:%S%.f").to_string()),
                             _ if matches!(
                                 bt,
                                 SqlType::Decimal { .. } | SqlType::Money | SqlType::SmallMoney

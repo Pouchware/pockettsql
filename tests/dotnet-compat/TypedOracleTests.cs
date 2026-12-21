@@ -22,7 +22,21 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
             var n = reader.GetSqlDecimal(i);
             return new { n.IsPositive, n.Scale, n.Data };
         }
-        return reader.GetValue(i) switch
+        // Variant columns can change base type from row to row. Preserve
+        // that discriminator even when different types serialize identically.
+        if (reader.GetDataTypeName(i) == "sql_variant")
+        {
+            var inner = reader.GetSqlValue(i);
+            if (inner is System.Data.SqlTypes.SqlDecimal d)
+                return new { d.IsPositive, d.Precision, d.Scale, d.Data };
+            return new { BaseType = inner.GetType().Name, Value = SnapshotValue(reader.GetValue(i)) };
+        }
+        return SnapshotValue(reader.GetValue(i));
+    }
+
+    private static object SnapshotValue(object input)
+    {
+        return input switch
         {
             float x => BitConverter.SingleToInt32Bits(x),
             double x => BitConverter.DoubleToInt64Bits(x),

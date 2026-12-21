@@ -1694,3 +1694,17 @@ CONVERT, LEFT, RIGHT, SUBSTRING, nested LTRIM/RTRIM and REVERSE. Live
 verification remains pending. Source tracking does not verify the character
 mapping in UPPER/LOWER, supplementary character handling, multi-source
 expressions, correlated outer sort references or user-defined type aliases.
+
+### Locale-aware UPPER and LOWER
+
+Direct evaluation in the native planner mapped Turkish i to I. The SQLite
+functions had separate locale rules and allocated vectors per character.
+Both now use Collation::map_case. The planner resolves the input slot for
+collation inheritance separately from the value slot. The SQLite functions
+keep the existing integer locale argument for persisted expressions.
+
+Direct evaluator, embedded and parameterized SqlClient checks cover both
+Turkish comparison modes, nested calls, NULL and trailing spaces. Live
+SQL Server and wider Unicode version-specific casing checks remain open.
+Audit CHARINDEX next. Its native implementation lowercases both arguments
+unconditionally and casts positions without checking the output range.

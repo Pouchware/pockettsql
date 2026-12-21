@@ -26,6 +26,30 @@ impl Collation {
         })
     }
 
+    pub fn uses_turkish_casing(self) -> bool {
+        matches!(self, Self::TurkishCiAs | Self::TurkishCsAs)
+    }
+
+    /// Case conversion preserves spaces and applies even for case-sensitive
+    /// comparisons. Comparison keys and accent folding are separate operations.
+    pub fn map_case(self, text: &str, upper: bool) -> String {
+        if !self.uses_turkish_casing() {
+            return if upper { text.to_uppercase() } else { text.to_lowercase() };
+        }
+        let mut result = String::with_capacity(text.len());
+        for c in text.chars() {
+            match (upper, c) {
+                (true, 'i') => result.push('İ'),
+                (true, 'ı') => result.push('I'),
+                (false, 'I') => result.push('ı'),
+                (false, 'İ') => result.push('i'),
+                (true, _) => result.extend(c.to_uppercase()),
+                (false, _) => result.extend(c.to_lowercase()),
+            }
+        }
+        result
+    }
+
     /// Fold text without trimming. Pattern matching retains literal spaces.
     pub fn fold(self, s: &str) -> String {
         match self {

@@ -865,12 +865,17 @@ pub(super) fn eval_scalar_function(
             Some(v) if !v.is_null() => Ok(SqlValue::Int(sql_as_string(v).len() as i32)),
             _ => Ok(SqlValue::Null),
         },
-        "UPPER" => match vals.first() {
-            Some(v) if !v.is_null() => Ok(SqlValue::String(sql_as_string(v).to_uppercase())),
-            _ => Ok(SqlValue::Null),
-        },
-        "LOWER" => match vals.first() {
-            Some(v) if !v.is_null() => Ok(SqlValue::String(sql_as_string(v).to_lowercase())),
+        "UPPER" | "LOWER" => match (args.first(), vals.first()) {
+            (Some(FunctionArg::Expr(e)), Some(v)) if !v.is_null() => {
+                let converted;
+                let text = if let SqlValue::String(s) = v {
+                    s
+                } else {
+                    converted = sql_as_string(v);
+                    &converted
+                };
+                Ok(SqlValue::String(schema.col_collation(e).map_case(text, fn_upper == "UPPER")))
+            }
             _ => Ok(SqlValue::Null),
         },
         "TRIM" => match vals.first() {

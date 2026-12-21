@@ -170,40 +170,29 @@ pub(super) fn register_string_and_convert_udfs(
         };
         Ok(Value::Integer(i64::from(pockettsql_types::util::like_collated(&s, &pat, esc, collation))))
     })?;
-    reg_det(conn, "tsql_upper", 2, |ctx| {
-        if matches!(ctx.get_raw(0), ValueRef::Null) {
-            return Ok(Value::Null);
-        }
-        let s = value_ref_to_string(ctx.get_raw(0));
-        let is_tr = ctx.get::<i64>(1).unwrap_or(0) != 0;
-        if is_tr {
-            let out: String = s.chars().flat_map(|c| match c {
-                'i' => ['İ'].into_iter().collect::<String>().chars().collect::<Vec<_>>(),
-                'ı' => vec!['I'],
-                other => other.to_uppercase().collect::<Vec<_>>(),
-            }).collect();
-            Ok(Value::Text(out))
-        } else {
-            Ok(Value::Text(s.to_uppercase()))
-        }
-    })?;
-    reg_det(conn, "tsql_lower", 2, |ctx| {
-        if matches!(ctx.get_raw(0), ValueRef::Null) {
-            return Ok(Value::Null);
-        }
-        let s = value_ref_to_string(ctx.get_raw(0));
-        let is_tr = ctx.get::<i64>(1).unwrap_or(0) != 0;
-        if is_tr {
-            let out: String = s.chars().flat_map(|c| match c {
-                'İ' => vec!['i'],
-                'I' => vec!['ı'],
-                other => other.to_lowercase().collect::<Vec<_>>(),
-            }).collect();
-            Ok(Value::Text(out))
-        } else {
-            Ok(Value::Text(s.to_lowercase()))
-        }
-    })?;
+    for (name, upper) in [("tsql_upper", true), ("tsql_lower", false)] {
+        reg_det(conn, name, 2, move |ctx| {
+            use pockettsql_types::Collation;
+            let value = ctx.get_raw(0);
+            if matches!(value, ValueRef::Null) {
+                return Ok(Value::Null);
+            }
+            let collation = match ctx.get_raw(1) {
+                // Keep the persisted integer ABI and avoid per-row name parsing.
+                ValueRef::Integer(0) => Collation::default(),
+                ValueRef::Integer(1) => Collation::TurkishCiAs,
+                _ => return Err(tsql_udf_err(448, 16, 1, "Invalid case mapping collation.")),
+            };
+            let converted;
+            let text = if let Ok(text) = value.as_str() {
+                text
+            } else {
+                converted = value_ref_to_string(value);
+                &converted
+            };
+            Ok(Value::Text(collation.map_case(text, upper)))
+        })?;
+    }
     reg_det(conn, "tsql_patindex", 2, |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
             return Ok(Value::Null);

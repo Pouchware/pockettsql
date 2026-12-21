@@ -392,3 +392,28 @@ fn text_transforms_preserve_source_keys() {
         assert_eq!(rows(&mut s, &sql), vec![vec![I(3)], vec![I(2)], vec![I(1)]], "{sql}");
     }
 }
+
+#[test]
+fn case_mapping_keeps_turkish_locale_and_spaces() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    for coll in ["Turkish_CI_AS", "Turkish_CS_AS"] {
+        s.execute_batch(&format!(
+            "CREATE TABLE Letters(id INT PRIMARY KEY, k NVARCHAR(16) COLLATE {coll});
+             INSERT Letters VALUES (1,N'IıİiŞ '),(2,NULL)"
+        )).unwrap();
+        for sql in [
+            "SELECT UPPER(k), LOWER(k) FROM Letters ORDER BY id",
+            "SELECT UPPER(LOWER(k)), LOWER(UPPER(k)) FROM Letters ORDER BY id",
+            "WITH t AS (SELECT id,CAST(k AS NVARCHAR(16)) AS v FROM Letters)
+             SELECT UPPER(v),LOWER(v) FROM t ORDER BY id",
+            "SELECT UPPER(a.k),LOWER(b.k) FROM Letters a JOIN Letters b ON a.id=b.id ORDER BY a.id",
+        ] {
+            assert_eq!(rows(&mut s, sql), vec![
+                vec![SqlValue::String("IIİİŞ ".into()), SqlValue::String("ııiiş ".into())],
+                vec![SqlValue::Null, SqlValue::Null],
+            ], "{coll} {sql}");
+        }
+        s.execute_batch("DROP TABLE Letters").unwrap();
+    }
+}

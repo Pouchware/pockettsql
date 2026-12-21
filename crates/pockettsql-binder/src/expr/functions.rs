@@ -828,45 +828,17 @@ fn lower_call_body(
                 nullable: false,
             }
         }
-        "UPPER" => {
-            let is_tr = args
-                .first()
-                .and_then(|a| match a {
-                    FunctionArg::Expr(e) => infer_expr_collation(e, ctx),
-                    FunctionArg::Star => None,
-                })
-                .is_some_and(|c| c.to_ascii_uppercase().starts_with("TURKISH"));
+        "UPPER" | "LOWER" => {
+            let collation = match args.first() {
+                Some(FunctionArg::Expr(e)) => projected_collation(e, ctx),
+                _ => None,
+            }.and_then(pockettsql_types::Collation::from_name).unwrap_or_default();
+            let locale = u8::from(collation.uses_turkish_casing());
+            let udf = if fn_upper == "UPPER" { "tsql_upper" } else { "tsql_lower" };
+            let input = arg_sqls.first().map(String::as_str).unwrap_or("NULL");
             BoundExpr {
-                sql: format!(
-                    "tsql_upper({}, {})",
-                    arg_sqls.first().map(String::as_str).unwrap_or("NULL"),
-                    if is_tr { 1 } else { 0 }
-                ),
-                sql_type: arg_types
-                    .first()
-                    .cloned()
-                    .unwrap_or(SqlType::NVarChar(None)),
-                nullable: true,
-            }
-        }
-        "LOWER" => {
-            let is_tr = args
-                .first()
-                .and_then(|a| match a {
-                    FunctionArg::Expr(e) => infer_expr_collation(e, ctx),
-                    FunctionArg::Star => None,
-                })
-                .is_some_and(|c| c.to_ascii_uppercase().starts_with("TURKISH"));
-            BoundExpr {
-                sql: format!(
-                    "tsql_lower({}, {})",
-                    arg_sqls.first().map(String::as_str).unwrap_or("NULL"),
-                    if is_tr { 1 } else { 0 }
-                ),
-                sql_type: arg_types
-                    .first()
-                    .cloned()
-                    .unwrap_or(SqlType::NVarChar(None)),
+                sql: format!("{udf}({input}, {locale})"),
+                sql_type: arg_types.first().cloned().unwrap_or(SqlType::NVarChar(None)),
                 nullable: true,
             }
         }

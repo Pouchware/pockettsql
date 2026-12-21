@@ -801,6 +801,7 @@ pub async fn handle_connection_with_limits(
                     0
                 };
                 let mut sink = TdsDirectRowSink {
+                    row_start: None,
                     buf: &mut resp_buf,
                     client_ce,
                     max_body,
@@ -914,7 +915,7 @@ pub async fn handle_connection_with_limits(
                     }
                     Err(err) => {
                         read_buf.advance(pkt_len);
-                        resp_buf.truncate(reset_prefix_len);
+                        sink.discard_incomplete_row();
                         encode_error(&mut resp_buf, &err);
                         encode_done(&mut resp_buf, 0xFD, 0x0002, 0x0000, 0);
                         write_tds_message_buf(
@@ -942,6 +943,7 @@ pub async fn handle_connection_with_limits(
                     let n_args = fast_exec.fill_args(&mut stack_args);
                     resp_buf.clear();
                     let mut sink = TdsDirectRowSink {
+                        row_start: None,
                         buf: &mut resp_buf,
                         client_ce,
                         max_body,
@@ -1062,7 +1064,7 @@ pub async fn handle_connection_with_limits(
                         }
                         Err(err) => {
                             read_buf.advance(pkt_len);
-                            resp_buf.clear();
+                            sink.discard_incomplete_row();
                             encode_error(&mut resp_buf, &err);
                             encode_done(&mut resp_buf, 0xFE, 0x0002, 0x00E0, 0);
                             write_tds_message_buf(
@@ -1092,6 +1094,7 @@ pub async fn handle_connection_with_limits(
                     if (pkt_status & 0x18) == 0 {
                         resp_buf.clear();
                         let mut sink = TdsDirectRowSink {
+                            row_start: None,
                             buf: &mut resp_buf,
                             client_ce,
                             max_body,
@@ -1123,7 +1126,7 @@ pub async fn handle_connection_with_limits(
                                 resp_buf.clear();
                             }
                             Err(err) => {
-                                resp_buf.clear();
+                                sink.discard_incomplete_row();
                                 encode_error(&mut resp_buf, &err);
                                 encode_done(&mut resp_buf, 0xFD, 0x0002, 0x0000, 0);
                                 write_tds_message_buf(
@@ -1231,6 +1234,7 @@ pub async fn handle_connection_with_limits(
                         let n_args = fast_exec.fill_args(&mut stack_args);
                         resp_buf.clear();
                         let mut sink = TdsDirectRowSink {
+                            row_start: None,
                             buf: &mut resp_buf,
                             client_ce,
                             max_body,
@@ -1263,7 +1267,7 @@ pub async fn handle_connection_with_limits(
                                 resp_buf.clear();
                             }
                             Err(err) => {
-                                resp_buf.clear();
+                                sink.discard_incomplete_row();
                                 encode_error(&mut resp_buf, &err);
                                 encode_done(&mut resp_buf, 0xFE, 0x0002, 0x00E0, 0);
                                 write_tds_message_buf(
@@ -1491,6 +1495,7 @@ fn execute_tds_request_outcome(
 }
 
 struct TdsDirectRowSink<'a> {
+    row_start: Option<usize>,
     buf: &'a mut Vec<u8>,
     client_ce: bool,
     max_body: usize,
@@ -1499,7 +1504,21 @@ struct TdsDirectRowSink<'a> {
     error: Option<SqlError>,
 }
 
+impl TdsDirectRowSink<'_> {
+    fn discard_incomplete_row(&mut self) {
+        if let Some(start) = self.row_start.take() {
+            self.buf.truncate(start);
+        }
+    }
+}
+
 impl CompiledRowSink for TdsDirectRowSink<'_> {
+    fn on_row_end(&mut self) {
+        if !self.aborted {
+            self.row_start = None;
+        }
+    }
+
     #[inline]
     fn on_columns(&mut self, cols: &[ColumnMeta]) {
         encode_colmetadata_ext(self.buf, cols, self.client_ce);
@@ -1521,6 +1540,7 @@ impl CompiledRowSink for TdsDirectRowSink<'_> {
 
     #[inline]
     fn on_row_start(&mut self) {
+        self.row_start = Some(self.buf.len());
         self.buf.push(0xD1);
         self.rows += 1;
     }
@@ -2232,4 +2252,31 @@ fn parse_fedauth_token_packet(payload: &[u8]) -> String {
     } else {
         String::from_utf8_lossy(raw).into_owned()
     }
+}
+
+#[test]
+fn direct_sink_keeps_metadata_and_only_complete_rows_on_failure() {
+    let mut buf = vec![0xE3];
+    let mut sink = TdsDirectRowSink {
+        row_start: None,
+        buf: &mut buf,
+        client_ce: false,
+        max_body: 0,
+        rows: 0,
+        aborted: false,
+        error: None,
+    };
+    let column = ColumnMeta::new("n", pockettsql_types::SqlType::Int, false, false);
+    sink.on_columns(std::slice::from_ref(&column));
+    let metadata = sink.buf.clone();
+    sink.discard_incomplete_row();
+    assert_eq!(*sink.buf, metadata);
+    sink.on_row_start();
+    sink.on_cell(&column, FastCellRef::Int(42));
+    sink.on_row_end();
+    let complete = sink.buf.clone();
+    assert!(complete.len() > metadata.len());
+    sink.on_row_start();
+    sink.discard_incomplete_row();
+    assert_eq!(*sink.buf, complete);
 }

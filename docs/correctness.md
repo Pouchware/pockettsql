@@ -2416,3 +2416,11 @@ when the first step fails. Preserve that prefix at the user-facing SELECT
 boundary. Consumers of intermediate rowsets still propagate the error
 without exposing raw transformation inputs. Test zero and one prior row,
 division by zero and a failed conversion. Check compiled streaming separately.
+
+Compiled TDS reads now retain the reset prefix, metadata and completed
+rows on failure. Explicit row completion distinguishes a failed decode
+mid-row from a failure while fetching the next row. OrderedWorkloads
+now agrees at the uncaught integer overflow and the caught ABS overflow
+on both live versions. The campaign still has 65 differing event positions
+per version, including MERGE metadata, RPC diagnostics and explicit
+identity with OUTPUT INTO. Event counts are not independent defect counts.

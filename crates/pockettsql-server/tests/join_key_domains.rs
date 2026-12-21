@@ -333,3 +333,32 @@ fn set_keys_use_the_stronger_collation_on_either_side() {
         }
     }
 }
+
+#[test]
+fn non_projected_sort_keeps_source_collation() {
+    use SqlValue::Int as I;
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch(
+        "CREATE TABLE SortKeys(id INT PRIMARY KEY, token NVARCHAR(8) COLLATE Latin1_General_BIN2);
+         INSERT SortKeys VALUES (1,N'a'),(2,N'Z')",
+    )
+    .unwrap();
+    for sql in [
+        "SELECT id FROM SortKeys ORDER BY token",
+        "SELECT id FROM SortKeys k ORDER BY k.token",
+        "WITH KeysCTE(n,k) AS (SELECT * FROM SortKeys) SELECT n FROM KeysCTE ORDER BY k",
+        "SELECT id FROM (SELECT id,token AS k FROM SortKeys) d ORDER BY d.k",
+    ] {
+        assert_eq!(rows(&mut s, sql), vec![vec![I(2)], vec![I(1)]], "{sql}");
+    }
+    for (sql, first) in [
+        ("SELECT TOP 1 id FROM SortKeys ORDER BY token", 2),
+        ("SELECT TOP 1 WITH TIES id FROM SortKeys ORDER BY token", 2),
+        ("SELECT TOP 1 id FROM SortKeys ORDER BY token DESC", 1),
+        ("SELECT TOP 1 id FROM SortKeys ORDER BY token COLLATE SQL_Latin1_General_CP1_CI_AS", 1),
+        ("SELECT id FROM SortKeys ORDER BY token OFFSET 1 ROWS FETCH NEXT 1 ROWS ONLY", 1),
+    ] {
+        assert_eq!(rows(&mut s, sql), vec![vec![I(first)]], "{sql}");
+    }
+}

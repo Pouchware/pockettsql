@@ -381,7 +381,11 @@ fn lower_select(
             }
             let coll = if matches!(be.sql_type, SqlType::HierarchyId) {
                 " COLLATE TSQL_HIERARCHYID"
-            } else if be.sql_type.is_string() && !matches!(o.expr, Expr::Collate { .. }) {
+            } else if be.sql_type.is_string() && !matches!(o.expr,
+                Expr::Collate { .. } | Expr::Ident(_) | Expr::QuotedIdent(_) | Expr::CompoundIdent(_)
+            ) {
+                // Direct references already carry the source column's collation.
+                // An explicit default here overrides even a binary sort key.
                 " COLLATE SQL_Latin1_General_CP1_CI_AS"
             } else {
                 ""

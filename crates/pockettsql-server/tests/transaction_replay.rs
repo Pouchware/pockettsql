@@ -899,3 +899,104 @@ fn invalid_statement_inputs_never_apply_a_write_or_leak_into_the_next_unit() {
     let ExecOutput::ResultSet(rows) = &out[0] else { panic!() };
     assert_eq!(rows.rows, vec![vec![SqlValue::Null], vec![SqlValue::Int(2627)]]);
 }
+
+/// Run one request with and without archiving, then replay every record on
+/// a fresh connection. All three databases must hold the same rows.
+fn check_split(ddl: &str, sql: &str, param: Option<i32>, query: &str, entries: usize) -> Vec<Vec<SqlValue>> {
+    let read = |engine: &Engine| {
+        let out = engine.open_session("master", "sa").unwrap().execute_batch(query).unwrap();
+        let ExecOutput::ResultSet(rows) = &out[0] else { panic!() };
+        rows.rows.clone()
+    };
+    let run = |archive: Option<&std::path::Path>| {
+        let engine = Engine::new(Instance::in_memory().unwrap());
+        let mut s = engine.open_session("master", "sa").unwrap();
+        s.execute_batch(ddl).unwrap();
+        if let Some(dir) = archive {
+            engine.instance().set_wal_archive_dir(Some(dir.into())).unwrap();
+        }
+        let errors: Vec<_> = if let Some(n) = param {
+            let result = s.execute_rpc(RpcCall {
+                proc_name: "sp_executesql".into(),
+                proc_id: Some(10),
+                params: vec![
+                    RpcParam::simple(None, SqlValue::String(sql.into()), SqlType::NVarChar(None), false),
+                    RpcParam::simple(None, SqlValue::String("@p int".into()), SqlType::NVarChar(None), false),
+                    RpcParam::simple(Some("@p".into()), SqlValue::Int(n), SqlType::Int, false),
+                ],
+            });
+            result.err().map(|e| e.number).into_iter().collect()
+        } else {
+            s.execute_batch_stream(sql).into_iter().filter_map(|o| match o {
+                ExecOutput::Error(e) => Some(e.number),
+                _ => None,
+            }).collect()
+        };
+        assert_eq!(s.trancount(), 0);
+        drop(s);
+        (engine, errors)
+    };
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("pql-split-{}-{id}", std::process::id()));
+    let (plain, expected) = run(None);
+    let (source, errors) = run(Some(&dir));
+    assert_eq!(errors, expected, "{sql}");
+    let rows = read(&plain);
+    assert_eq!(read(&source), rows, "archiving changed the source: {sql}");
+    let replica = Engine::new(Instance::in_memory().unwrap());
+    replica.open_session("master", "sa").unwrap().execute_batch(ddl).unwrap();
+    let log = source.instance().wal_archiver().entries_after_seq("master", 0).unwrap();
+    assert_eq!(log.len(), entries, "{log:?}");
+    for entry in &log {
+        let mut fresh = replica.open_session("master", "sa").unwrap();
+        fresh.set_replay_mode(true);
+        fresh.apply_replay_unit(&entry.sql).unwrap_or_else(|e| panic!("{e}: {}", entry.sql));
+    }
+    assert_eq!(read(&replica), rows, "{log:?}");
+    std::fs::remove_dir_all(dir).unwrap();
+    rows
+}
+
+#[test]
+fn archiving_keeps_autocommit_boundaries_around_variables() {
+    let ddl = "CREATE TABLE ledger(i INT PRIMARY KEY)";
+    let query = "SELECT i FROM ledger ORDER BY i";
+    let int = |v: &[i32]| v.iter().map(|i| vec![SqlValue::Int(*i)]).collect::<Vec<_>>();
+    for (sql, param, expected) in [
+        ("DECLARE @n INT = 1; INSERT ledger VALUES(@n); INSERT ledger VALUES(@n); INSERT ledger VALUES(2)", None, &[1, 2][..]),
+        ("DECLARE @n INT; SET @n = 1; INSERT ledger VALUES(@n); SET @n += 4; INSERT ledger VALUES(@N)", None, &[1, 5]),
+        ("DECLARE @n INT; INSERT ledger VALUES(3); SELECT @n = MAX(i) + 1 FROM ledger; INSERT ledger VALUES(@n)", None, &[3, 4]),
+        ("SET NOCOUNT ON; INSERT ledger VALUES(1); INSERT ledger VALUES(1); INSERT ledger VALUES(2)", None, &[1, 2]),
+        ("SET XACT_ABORT ON; INSERT ledger VALUES(1); INSERT ledger VALUES(1); INSERT ledger VALUES(2)", None, &[1]),
+        ("INSERT ledger VALUES(@p); SET @p = @p + 1; INSERT ledger VALUES(@p)", Some(7), &[7, 8]),
+        ("DECLARE @q INT = @p * 2; INSERT ledger VALUES(@p); INSERT ledger VALUES(@q)", Some(7), &[7, 14]),
+    ] {
+        assert_eq!(check_split(ddl, sql, param, query, expected.len()), int(expected), "{sql}");
+    }
+}
+
+#[test]
+fn split_writes_restore_every_scalar_variable_type() {
+    for (ty, literal) in [
+        ("BIT", "1"), ("TINYINT", "255"), ("SMALLINT", "-32768"), ("INT", "-2147483648"),
+        ("BIGINT", "-9223372036854775808"), ("REAL", "1.1"), ("REAL", "3.4e38"),
+        ("FLOAT", "0.1"), ("FLOAT", "1e300"), ("FLOAT", "-4.9e-300"),
+        ("DECIMAL(38,10)", "1234567890123456789012345678.0123456789"), ("NUMERIC(5,2)", "-999.99"),
+        ("MONEY", "922337203685477.5807"), ("SMALLMONEY", "-214748.3648"),
+        ("CHAR(5)", "'a''b'"), ("VARCHAR(20)", "'x@y;--'"), ("VARCHAR(MAX)", "''"),
+        ("NCHAR(4)", "N'\u{96ea}'"), ("NVARCHAR(20)", "N'\u{130}\u{1f600} '"), ("NVARCHAR(20)", "NULL"),
+        ("BINARY(4)", "0x01"), ("VARBINARY(8)", "0x00FF"), ("VARBINARY(MAX)", "0x"),
+        ("UNIQUEIDENTIFIER", "'01020304-0506-0708-090A-0B0C0D0E0F10'"),
+        ("DATE", "'0001-01-01'"), ("TIME(7)", "'23:59:59.9999999'"), ("DATETIME", "'2026-12-21T23:59:59.997'"),
+        ("DATETIME", "'2026-12-21T01:02:03.003'"), ("SMALLDATETIME", "'2026-12-21T23:14:00'"),
+        ("DATETIME2(7)", "'9999-12-31T23:59:59.9999999'"),
+        ("DATETIMEOFFSET(7)", "'2026-12-21T23:59:59.1234567 -05:30'"),
+    ] {
+        let ddl = format!("CREATE TABLE vals(k INT, v {ty} NULL)");
+        let sql = format!("DECLARE @v {ty} = {literal}; INSERT vals VALUES(1,@v); INSERT vals VALUES(2,@v)");
+        let rows = check_split(&ddl, &sql, None, "SELECT k,v FROM vals ORDER BY k", 2);
+        assert_eq!(rows.len(), 2, "{ty} {literal}");
+        assert_eq!(rows[0][1].is_null(), literal == "NULL", "{ty} {literal}");
+    }
+}

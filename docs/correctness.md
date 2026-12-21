@@ -3846,6 +3846,30 @@ failed identity allocations, assignments, compound control
 flow and multiple GO batches. A SQL text log alone cannot generally
 reconstruct session state or nondeterministic values.
 
+### Variables across split writes
+
+A DECLARE, SET or NOCOUNT/XACT_ABORT statement previously kept the whole
+batch in one storage transaction while archiving. An error 2627 in such a
+batch also discarded the INSERTs that had succeeded. Those batches now use
+the per-statement boundary. Each record declares the variables its statement
+mentions with their values immediately before the write, so replay does not
+reevaluate a SELECT assignment against newer data. RPC parameters follow
+the same rule after reassignment. The !PQL-STMT-1 format is unchanged.
+Batches declaring sql_variant, XML, table, cursor or user-defined types keep
+the old boundary and its data loss on error.
+
+Float literals use scientific notation. Positional output of 1e300 is not a
+valid exact numeric, which also affected RPC and bulk records.
+
+The regression compares a source without archiving, a source with archiving
+and a replica fed on a fresh connection per record, across 24 scalar types.
+An exploratory matrix of 32 deliberately difficult requests still diverges
+on replay in 28. Causes are registers read in a later request, transaction,
+GO batch or procedure, failed identity allocations, session SET options,
+temporary tables as a source, and NEWID, RAND and current time. Extending
+the text record case by case does not close this class. Evaluate a row-level
+record, such as an SQLite changeset, before adding more inputs.
+
 ### Archive directory ownership
 
 A storage commit and its archive publication hold an exclusive, nonblocking

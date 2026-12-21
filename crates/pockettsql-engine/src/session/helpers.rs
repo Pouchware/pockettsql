@@ -366,14 +366,16 @@ pub(crate) fn render_tsql_literal(val: &SqlValue) -> String {
         SqlValue::BigInt(v) => v.to_string(),
         SqlValue::Real(f) => {
             if f.is_finite() {
-                format!("{f}")
+                // Every f32 is exact as f64, so parsing cannot round twice.
+                format!("{:e}", f64::from(*f))
             } else {
                 "NULL".into()
             }
         }
+        // Positional notation turns 1e300 into an invalid exact numeric.
         SqlValue::Float(f) => {
             if f.is_finite() {
-                format!("{f}")
+                format!("{f:e}")
             } else {
                 "NULL".into()
             }

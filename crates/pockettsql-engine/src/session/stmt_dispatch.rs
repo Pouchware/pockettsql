@@ -97,7 +97,7 @@ impl Session {
             let outcome = if let Some(parts) = sources
                 && crate::engine::stmt_contains_write(cur_stmt)
             {
-                let record = super::replay::StatementInputs::capture(self).encode(&parts[pc])?;
+                let record = self.statement_record(&parts[pc])?;
                 let start = outputs.len();
                 let db = self.current_db();
                 let result = self.with_replica_boundary(|session| {

@@ -1,4 +1,4 @@
-use super::{ParsedBatchEntry, Session, SqlError, Stmt};
+use super::{ParsedBatchEntry, Session, SqlError, SqlType, Stmt, helpers::render_tsql_literal};
 
 /// Transaction control changes replay semantics even though it does not
 /// require write permission. Preserve the caller's variable scopes with GO.
@@ -38,6 +38,50 @@ fn local_statement(stmt: &Stmt) -> bool {
         ]
         .iter()
         .any(|name| opt.option.eq_ignore_ascii_case(name)),
+        _ => false,
+    }
+}
+
+// A split write carries variable values, not the statements that computed
+// them. Accept only types whose literal restores the same declared value.
+fn scalar_input(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Declare(vars) => vars.iter().all(|v| {
+            v.table_type.is_none()
+                && matches!(
+                    v.sql_type,
+                    SqlType::Bit
+                        | SqlType::TinyInt
+                        | SqlType::SmallInt
+                        | SqlType::Int
+                        | SqlType::BigInt
+                        | SqlType::Real
+                        | SqlType::Float
+                        | SqlType::Decimal { .. }
+                        | SqlType::Numeric { .. }
+                        | SqlType::Money
+                        | SqlType::SmallMoney
+                        | SqlType::Char(_)
+                        | SqlType::VarChar(_)
+                        | SqlType::NChar(_)
+                        | SqlType::NVarChar(_)
+                        | SqlType::Binary(_)
+                        | SqlType::VarBinary(_)
+                        | SqlType::UniqueIdentifier
+                        | SqlType::Date
+                        | SqlType::Time(_)
+                        | SqlType::DateTime
+                        | SqlType::SmallDateTime
+                        | SqlType::DateTime2(_)
+                        | SqlType::DateTimeOffset(_)
+                )
+        }),
+        Stmt::SetVar { .. } | Stmt::SelectAssign(_) => true,
+        // Neither option changes the effect of a write that succeeded alone.
+        Stmt::SetOption(opt) => {
+            opt.option.eq_ignore_ascii_case("NOCOUNT")
+                || opt.option.eq_ignore_ascii_case("XACT_ABORT")
+        }
         _ => false,
     }
 }
@@ -85,7 +129,7 @@ impl StatementInputs {
         s.last_error = self.error;
     }
 
-    pub(super) fn encode(self, sql: &str) -> Result<String, SqlError> {
+    fn encode(self, sql: &str) -> Result<String, SqlError> {
         let header = serde_json::to_string(&(self.scope, self.identity, self.rows, self.error))
             .map_err(|_| SqlError::internal("Cannot encode replay inputs"))?;
         Ok(format!("{INPUT_FRAME}{header}\n{sql}"))
@@ -325,7 +369,33 @@ impl Session {
             && parsed.batches[0].statements.len() > 1
             && parsed.batches[0].statements.iter().all(|stmt| matches!(stmt,
                 Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Merge(_)
-                | Stmt::Select(_) | Stmt::Throw(_) | Stmt::NoOp))
+                | Stmt::Select(_) | Stmt::Throw(_) | Stmt::NoOp) || scalar_input(stmt))
+    }
+
+    /// Record the registers and referenced variables as they are before
+    /// this write. Reevaluating earlier statements could read newer data.
+    pub(super) fn statement_record(&self, sql: &str) -> Result<String, SqlError> {
+        let mut names = std::collections::BTreeSet::new();
+        // Matches in strings and comments only add an unused declaration.
+        for (at, _) in sql.match_indices('@') {
+            let name = sql[at + 1..]
+                .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .next()
+                .unwrap_or_default();
+            names.insert(name.to_ascii_lowercase());
+        }
+        let mut record = String::new();
+        for name in names {
+            if let Some((ty, value)) = self.vars.get(&name) {
+                record.push_str(&format!(
+                    "DECLARE @{name} {} = {};\n",
+                    ty.serialize_spec(),
+                    render_tsql_literal(value)
+                ));
+            }
+        }
+        record.push_str(sql);
+        StatementInputs::capture(self).encode(&record)
     }
 
     pub(super) fn publication_sources(&self, parsed: &ParsedBatchEntry, original: &str, replay: &str)

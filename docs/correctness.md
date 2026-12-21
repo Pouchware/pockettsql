@@ -3834,7 +3834,14 @@ text from parser tokens checked against the original AST before executing
 the first write. Keep the enclosing variable scope and error policy.
 The local archive test compares errors 245 and 2627 with archiving off and
 on, then replays successful statements into an independent database.
-Pending cases include scope-dependent expressions (e.g. SCOPE_IDENTITY
-and @@ROWCOUNT), failed identity allocations, assignments, compound control
+For these split writes, a versioned replay record carries the incoming
+SCOPE_IDENTITY(), @@IDENTITY, @@ROWCOUNT and @@ERROR. Apply these after
+RPC declarations and restore the replay caller's registers on exit. The
+!PQL-STMT-1 format is internal to replay, not executable client SQL. Readers
+must support it before writers emit it. Existing plain SQL records remain
+readable but cannot retroactively recover missing session inputs.
+
+Pending cases include dependencies across separate client requests,
+failed identity allocations, assignments, compound control
 flow and multiple GO batches. A SQL text log alone cannot generally
 reconstruct session state or nondeterministic values.

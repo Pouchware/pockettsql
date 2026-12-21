@@ -85,12 +85,19 @@ impl Session {
         progress: &mut usize,
         sources: Option<&[String]>,
     ) -> Result<FlowSignal, SqlError> {
+        // Consume once at the outer list, never inside a trigger. RPC
+        // parameter declarations must run before the captured registers.
+        let inputs = self.replay_inputs.take();
         let mut pc = 0usize;
         while pc < stmts.len() {
+            if pc + 1 == stmts.len() && let Some(inputs) = inputs {
+                inputs.restore(self);
+            }
             let cur_stmt = &stmts[pc];
             let outcome = if let Some(parts) = sources
                 && crate::engine::stmt_contains_write(cur_stmt)
             {
+                let record = super::replay::StatementInputs::capture(self).encode(&parts[pc])?;
                 let start = outputs.len();
                 let db = self.current_db();
                 let result = self.with_replica_boundary(|session| {
@@ -98,7 +105,7 @@ impl Session {
                     if let Some(ExecOutput::Error(e)) = outputs[start..].iter().find(|o| matches!(o, ExecOutput::Error(_))) {
                         return Err(e.clone());
                     }
-                    session.journal_request(&db, &parts[pc], true)?;
+                    session.journal_request(&db, &record, true)?;
                     Ok(signal)
                 });
                 if result.is_err() {

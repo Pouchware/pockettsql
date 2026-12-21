@@ -60,6 +60,46 @@ pub(super) enum Checkpoint {
     Follower([u8; 32]),
 }
 
+// A replay record may be played by a fresh session or an unrelated
+// follower. SQL text alone cannot reproduce the preceding statement.
+// The marker is deliberately invalid SQL so old readers fail closed.
+const INPUT_FRAME: &str = "!PQL-STMT-1 ";
+
+#[derive(Clone, Copy)]
+pub(super) struct StatementInputs {
+    scope: Option<i64>,
+    identity: Option<i64>,
+    rows: i32,
+    error: i32,
+}
+
+impl StatementInputs {
+    pub(super) fn capture(s: &Session) -> Self {
+        Self { scope: s.scope_identity, identity: s.last_identity, rows: s.rowcount, error: s.last_error }
+    }
+
+    pub(super) fn restore(self, s: &mut Session) {
+        s.scope_identity = self.scope;
+        s.last_identity = self.identity;
+        s.rowcount = self.rows;
+        s.last_error = self.error;
+    }
+
+    pub(super) fn encode(self, sql: &str) -> Result<String, SqlError> {
+        let header = serde_json::to_string(&(self.scope, self.identity, self.rows, self.error))
+            .map_err(|_| SqlError::internal("Cannot encode replay inputs"))?;
+        Ok(format!("{INPUT_FRAME}{header}\n{sql}"))
+    }
+
+    fn decode(record: &str) -> Result<(Option<Self>, &str), SqlError> {
+        let Some(frame) = record.strip_prefix(INPUT_FRAME) else { return Ok((None, record)) };
+        let invalid = || SqlError::internal("Invalid statement replay inputs");
+        let (header, sql) = frame.split_once('\n').ok_or_else(invalid)?;
+        let (scope, identity, rows, error) = serde_json::from_str(header).map_err(|_| invalid())?;
+        Ok((Some(Self { scope, identity, rows, error }), sql))
+    }
+}
+
 impl Session {
     pub(super) fn record_checkpoint(&self, checkpoint: Checkpoint) -> Result<(), SqlError> {
         match checkpoint {
@@ -108,13 +148,14 @@ impl Session {
         sql: &str,
         receipt: Option<[u8; 32]>,
     ) -> Result<bool, SqlError> {
+        let (inputs, sql) = StatementInputs::decode(sql)?;
         let parsed = self.parse_cached(sql)?;
         let atomic = self.local_replay(&parsed) || self.terminal_replay(&parsed);
         let db = self.current_db();
         let checkpoint = receipt
             .filter(|_| atomic)
             .map(|id| (db.as_str(), Checkpoint::Follower(id)));
-        self.apply_parsed_unit(sql, checkpoint, &parsed)?;
+        self.apply_parsed_unit(sql, checkpoint, &parsed, inputs)?;
         Ok(atomic)
     }
 
@@ -137,8 +178,9 @@ impl Session {
         sql: &str,
         restore: Option<(&str, Checkpoint)>,
     ) -> Result<(), SqlError> {
+        let (inputs, sql) = StatementInputs::decode(sql)?;
         let parsed = self.parse_cached(sql)?;
-        self.apply_parsed_unit(sql, restore, &parsed)
+        self.apply_parsed_unit(sql, restore, &parsed, inputs)
     }
 
     fn apply_parsed_unit(
@@ -146,6 +188,7 @@ impl Session {
         sql: &str,
         restore: Option<(&str, Checkpoint)>,
         parsed: &ParsedBatchEntry,
+        inputs: Option<StatementInputs>,
     ) -> Result<(), SqlError> {
         if !self.archiving_suppressed
             || !self.replication_suppressed
@@ -155,10 +198,37 @@ impl Session {
         {
             return Err(SqlError::internal("Replay requires an idle replay session"));
         }
+        if inputs.is_some() {
+            let [batch] = parsed.batches.as_slice() else {
+                return Err(SqlError::internal("Expected one replay batch"));
+            };
+            let Some((write, prelude)) = batch.statements.split_last() else {
+                return Err(SqlError::internal("Missing replay statement"));
+            };
+            if !self.local_replay(parsed) || !crate::engine::stmt_contains_write(write)
+                || !prelude.iter().all(|stmt| matches!(stmt, Stmt::Declare(_) | Stmt::SetOption(_)))
+            {
+                return Err(SqlError::internal("Invalid replay statement boundary"));
+            }
+        }
         // Match the private boundary used by the leader. Explicit transaction
         // control must retain its own BEGIN, savepoints and COMMIT.
         let result = if self.local_replay(parsed) {
-            self.with_replica_boundary(|s| s.execute_unit(sql, restore))
+            let previous = inputs.map(|_| StatementInputs::capture(self));
+            let outcome = self.with_replica_boundary(|s| {
+                s.replay_inputs = inputs;
+                let result = s.execute_unit(sql, restore);
+                let missed = s.replay_inputs.take().is_some();
+                result?;
+                if missed {
+                    return Err(SqlError::internal("Replay did not consume statement inputs"));
+                }
+                Ok(())
+            });
+            if let Some(previous) = previous {
+                previous.restore(self);
+            }
+            outcome
         } else if let Some((db, checkpoint)) = restore
             && self.current_db().eq_ignore_ascii_case(db)
             && self.terminal_replay(parsed)

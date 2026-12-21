@@ -831,3 +831,71 @@ fn autocommit_errors_preserve_successful_statements_and_replay() {
         }
     }
 }
+
+#[test]
+fn replay_restores_statement_inputs_after_connection_reset() {
+    let ddl = "CREATE TABLE source_ids(id INT IDENTITY(41,1), n INT);
+               CREATE TABLE observed(scope_id INT, global_id INT, rc INT, err INT)";
+    let sql = "INSERT source_ids(n) VALUES (10),(20);
+               INSERT observed VALUES(SCOPE_IDENTITY(), @@IDENTITY, @@ROWCOUNT, @@ERROR)";
+    for rpc in [false, true] {
+        let dir = std::env::temp_dir().join(format!("pql-input-{}-{rpc}", std::process::id()));
+        let engine = Engine::new(Instance::in_memory().unwrap());
+        let mut s = engine.open_session("master", "sa").unwrap();
+        s.execute_batch(ddl).unwrap();
+        engine.instance().set_wal_archive_dir(Some(dir.clone())).unwrap();
+        if rpc {
+            s.execute_rpc(RpcCall {
+                proc_name: "sp_executesql".into(),
+                proc_id: Some(10),
+                params: vec![
+                    RpcParam::simple(None, SqlValue::String(sql.replace("10", "@n")), SqlType::NVarChar(None), false),
+                    RpcParam::simple(None, SqlValue::String("@n int".into()), SqlType::NVarChar(None), false),
+                    RpcParam::simple(Some("@n".into()), SqlValue::Int(10), SqlType::Int, false),
+                ],
+            }).unwrap();
+        } else {
+            s.execute_batch(sql).unwrap();
+        }
+        let replica = Engine::new(Instance::in_memory().unwrap());
+        let mut r = replica.open_session("master", "sa").unwrap();
+        r.execute_batch(ddl).unwrap();
+        let entries = engine.instance().wal_archiver().entries_after_seq("master", 0).unwrap();
+        assert_eq!(entries.len(), 2);
+        for entry in entries {
+            let mut fresh = replica.open_session("master", "sa").unwrap();
+            fresh.set_replay_mode(true);
+            fresh.apply_replay_unit(&entry.sql).unwrap();
+        }
+        for session in [&mut s, &mut r] {
+            let out = session.execute_batch("SELECT * FROM observed").unwrap();
+            let ExecOutput::ResultSet(rows) = &out[0] else { panic!() };
+            assert_eq!(rows.rows, vec![vec![SqlValue::Int(42), SqlValue::Int(42), SqlValue::Int(2), SqlValue::Int(0)]], "rpc={rpc}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn invalid_statement_inputs_never_apply_a_write_or_leak_into_the_next_unit() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE marks(i INT)").unwrap();
+    s.set_replay_mode(true);
+    for invalid in [
+        "!PQL-STMT-1 [1,1,2147483648,0]\nINSERT marks VALUES(1)",
+        "!PQL-STMT-1 [1,1,2,0]\nINSERT marks VALUES(2); INSERT marks VALUES(3)",
+        "!PQL-STMT-1 [1,1,2,0]\nINSERT marks VALUES(4)\nGO\nINSERT marks VALUES(5)",
+        "!PQL-STMT-1 [1,1,2,0]\nINSERT nonexistent VALUES(1)",
+    ] {
+        assert!(s.apply_follower_unit(invalid, Some([7; 32])).is_err());
+        assert_eq!(s.trancount(), 0);
+        assert!(s.verify_follower_receipt(&[7; 32]).is_err());
+    }
+    s.apply_replay_unit("INSERT marks VALUES(SCOPE_IDENTITY())").unwrap();
+    assert!(s.apply_follower_unit("!PQL-STMT-1 [42,null,3,2627]\nINSERT marks VALUES(@@ERROR)", Some([8; 32])).unwrap());
+    s.verify_follower_receipt(&[8; 32]).unwrap();
+    let out = s.execute_batch("SELECT i FROM marks ORDER BY i").unwrap();
+    let ExecOutput::ResultSet(rows) = &out[0] else { panic!() };
+    assert_eq!(rows.rows, vec![vec![SqlValue::Null], vec![SqlValue::Int(2627)]]);
+}

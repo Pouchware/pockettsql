@@ -377,7 +377,8 @@ fn babelfish_set_options_and_session_semantics() {
     let ctx = scalar_val(&mut sess, "SELECT CONTEXT_INFO();");
     match ctx {
         SqlValue::Binary(b) => {
-            assert_eq!(b.as_slice(), &[0xDE, 0xAD, 0xBE, 0xEF]);
+            assert_eq!(&b[..4], &[0xDE, 0xAD, 0xBE, 0xEF]);
+            assert_eq!(&b[4..], &[0; 124]);
         }
         other => panic!("expected 128-byte binary CONTEXT_INFO, got {other:?}"),
     }

@@ -3208,3 +3208,15 @@ transaction state and the rows observed by an independent connection. All 19
 matched both 2022 and 2025 in both storage modes. Pending: other execution
 environment fields, mismatched descriptors, non-SqlClient clients, and
 interleaving with more than two siblings.
+
+### CONTEXT_INFO payload and assignment
+
+Bind once and preserve the source type until SET CONTEXT_INFO has validated
+the untruncated value. The original target-first conversion accepted NULL,
+silently cut 129-byte input and widened INT to eight bytes. SQL Server 2022
+and 2025 returned 128 bytes for 0xDEADBEEF (four bytes plus 124 zeroes).
+Two local assertions previously required four bytes. Both now assert every
+byte of the reference result. Empty binary clears the context. NULL, oversized
+and incompatible input report 2743 state 3 and preserve the previous value.
+ContextInfo.cs compares 38 assignments including decimal precision, GUID
+byte order, money, integer widths, binary limits and invalid inputs.

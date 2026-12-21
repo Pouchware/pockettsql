@@ -34,7 +34,7 @@ ctr = "0.9"
 jsonwebtoken = "9"
 logos = "0.16"
 mimalloc = { version = "0.1", default-features = false }
-parking_lot = "0.12"
+parking_lot = "0.13"
 rcgen = "0.13"
 regex = "1"
 ring = "0.17"

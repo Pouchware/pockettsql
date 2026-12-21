@@ -90,7 +90,10 @@ impl Instance {
         src_path: &str,
         replace: bool,
     ) -> Result<i64, SqlError> {
-        self.restore_snapshot(db_name, src_path, replace, None).map(|(ts, _)| ts)
+        let _restore = self.acquire_restore()?;
+        let (ts, _) = self.restore_snapshot(db_name, src_path, replace, None)?;
+        self.finish_restore(db_name, true)?;
+        Ok(ts)
     }
 
     pub fn restore_snapshot(
@@ -202,6 +205,7 @@ impl Instance {
                 db_name.to_string()
             };
 
+            self.mark_restore_in_progress(&canonical)?;
             self.write_coordinator.close_db(&canonical);
             let _guard = self.catalog_lock.lock();
             let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new(canonical.clone(), "sa")));
@@ -259,6 +263,7 @@ impl Instance {
         let canonical = self
             .resolve_database_name(db_name)?
             .unwrap_or_else(|| db_name.to_string());
+        self.check_restore_ready(&canonical)?;
         if !self.is_database_restoring(&canonical) {
             return Err(SqlError::new(
                 3117,

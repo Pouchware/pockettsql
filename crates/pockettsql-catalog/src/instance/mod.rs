@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -32,6 +32,7 @@ use crate::writer::WriteCoordinator;
 mod backup_file;
 mod databases;
 mod security;
+mod recovery;
 mod storage;
 
 #[derive(Debug, Clone)]
@@ -364,7 +365,8 @@ pub struct Instance {
     wal_archiver: RwLock<Arc<WalArchiver>>,
     replication_hook: RwLock<Option<Arc<dyn ReplicationHook>>>,
     tde_master_key: RwLock<Option<String>>,
-    restoring_dbs: RwLock<HashSet<String>>,
+    restoring_dbs: RwLock<HashMap<String, recovery::Phase>>,
+    restore_lock: Mutex<()>,
     log_backup_watermarks: RwLock<HashMap<String, u64>>,
     linked_server_client: RwLock<Option<Arc<dyn LinkedServerClient>>>,
     next_tx_id: AtomicI64,
@@ -418,7 +420,8 @@ impl Instance {
             wal_archiver: RwLock::new(Arc::new(WalArchiver::new(None)?)),
             replication_hook: RwLock::new(None),
             tde_master_key: RwLock::new(None),
-            restoring_dbs: RwLock::new(HashSet::new()),
+            restoring_dbs: RwLock::new(HashMap::new()),
+            restore_lock: Mutex::new(()),
             log_backup_watermarks: RwLock::new(HashMap::new()),
             linked_server_client: RwLock::new(None),
             next_tx_id: AtomicI64::new(100),
@@ -460,7 +463,8 @@ impl Instance {
             wal_archiver: RwLock::new(Arc::new(WalArchiver::new(None)?)),
             replication_hook: RwLock::new(None),
             tde_master_key: RwLock::new(None),
-            restoring_dbs: RwLock::new(HashSet::new()),
+            restoring_dbs: RwLock::new(HashMap::new()),
+            restore_lock: Mutex::new(()),
             log_backup_watermarks: RwLock::new(HashMap::new()),
             linked_server_client: RwLock::new(None),
             next_tx_id: AtomicI64::new(100),
@@ -948,6 +952,7 @@ impl Instance {
             "ALTER TABLE __master_linked_servers ADD COLUMN options_json TEXT NOT NULL DEFAULT '{}'",
             [],
         );
+        self.load_restore_state(master)?;
         let def_compat = self.sql_version().default_compat_level();
         let now = Utc::now().naive_utc().format("%Y-%m-%d %H:%M:%S%.3f").to_string();
         for sys_db in ["master", "tempdb", "model", "msdb"] {

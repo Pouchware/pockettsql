@@ -106,6 +106,7 @@ impl Instance {
                 "Cannot drop system database '{name}'."
             )));
         }
+        let _restore = self.acquire_restore()?;
         let rt = Arc::new(RwLock::new(SessionRuntimeInfo::new("master", "sa")));
         let master = self.open_raw_db("master", rt)?;
         let deleted = master
@@ -123,6 +124,8 @@ impl Instance {
         }
 
         let key = name.to_ascii_lowercase();
+        self.restoring_dbs.write().remove(&key);
+        self.log_backup_watermarks.write().remove(&key);
         self.write_coordinator.close_db(name);
         self.clear_query_store(name);
         self.db_catalog_caches.write().remove(&key);
@@ -346,22 +349,6 @@ impl Instance {
         let dbs = self.list_databases()?;
         sync_databases_cache(conn, &dbs)?;
         sync_server_principals_cache(conn, &self.server_principal_rows())
-    }
-
-    pub fn is_database_restoring(&self, db_name: &str) -> bool {
-        self.restoring_dbs
-            .read()
-            .contains(&db_name.to_ascii_lowercase())
-    }
-
-    pub fn set_database_restoring(&self, db_name: &str, restoring: bool) {
-        let key = db_name.to_ascii_lowercase();
-        let mut guard = self.restoring_dbs.write();
-        if restoring {
-            guard.insert(key);
-        } else {
-            guard.remove(&key);
-        }
     }
 
     pub fn open_database_connection(

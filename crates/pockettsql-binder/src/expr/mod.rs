@@ -62,6 +62,19 @@ fn checked_integer(sql: String, ty: &SqlType) -> String {
 // Simple CASE, IN and BETWEEN compare several values with one common type.
 // Put the collation on the left: SQLite ignores collations on IN-list items.
 fn normalize_typed_operands(values: &mut [BoundExpr]) {
+    // Approximate numerics outrank exact numerics. SQLite compares INTEGER
+    // and REAL without rounding the integer and stores DECIMAL as text.
+    // Apply the common type before any predicate chooses its comparison key.
+    if values.iter().any(|v| matches!(v.sql_type, SqlType::Float | SqlType::Real))
+        && values.iter().all(|v| v.sql_type.is_numeric() || v.sql_type.is_string() || v.sql_type == SqlType::Null)
+    {
+        let ty = values.iter().map(|v| &v.sql_type).fold(SqlType::Null, widen_branch_type);
+        for v in values.iter_mut().filter(|v| v.sql_type != ty && v.sql_type != SqlType::Null) {
+            v.sql = branch_sql(std::mem::take(&mut v.sql), &v.sql_type, &ty);
+            v.sql_type = ty.clone();
+        }
+        return;
+    }
     if values.iter().any(|v| v.sql_type.is_datetime()) {
         let ty = values.iter().map(|v| &v.sql_type).fold(SqlType::Null, widen_branch_type);
         if ty.is_datetime() {
@@ -167,7 +180,8 @@ fn conditional_result(
     nullable: bool,
 ) -> BoundExpr {
     let ty = types.iter().fold(SqlType::Null, widen_branch_type);
-    let sql = if ty.is_datetime() && types.iter().any(|t| t != &ty && *t != SqlType::Null) {
+    let sql = if (ty.is_datetime() || matches!(ty, SqlType::Real | SqlType::Float))
+        && types.iter().any(|t| t != &ty && *t != SqlType::Null) {
         format!("tsql_convert('{}', {sql}, 0, 0)", ty.serialize_spec())
     } else if ty.is_integer() && types.iter().any(SqlType::is_string) {
         let idx = ctx.push_param(SqlValue::String(ty.serialize_spec()));
@@ -792,8 +806,9 @@ fn lower_with_origin(
             if ctx.vars.compat_level() < 160 {
                 return Err(SqlError::syntax("Incorrect syntax near 'DISTINCT'.", 1));
             }
-            let l = lower_expr(left, ctx, scope)?;
-            let r = lower_expr(right, ctx, scope)?;
+            let mut operands = [lower_expr(left, ctx, scope)?, lower_expr(right, ctx, scope)?];
+            normalize_typed_operands(&mut operands);
+            let [l, r] = operands;
             let sql = if l.sql_type.is_decimal() || r.sql_type.is_decimal() {
                 if *negated {
                     format!(

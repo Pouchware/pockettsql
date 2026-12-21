@@ -1544,3 +1544,22 @@ unchecked and 9.01 ms checked (20 alternating measured runs after warmup).
 This is a local cost estimate without PocketTSQL binding or TDS. Before
 eliding the check for indexed lookups, prove uniqueness under the comparison's
 actual conversions and collation, including joins and schema invalidation.
+
+### Comparison domains and generated names
+
+A quantified subquery captured the caller's __quantified.__item reference.
+That selected every row including NULL. Generate private relation and column
+names outside caller references and decline planner aliases already in use.
+The local regression checks both SELECT and the surviving rows after DELETE.
+
+At the precision boundaries of REAL and FLOAT, the binder, conversion UDF
+and native semi-join disagreed. Convert numeric operands to the selected
+approximate type before comparing. REAL conversion goes through the checked
+single-precision value representation. Decline direct native comparisons
+that need coercion, including generated semi-join keys and their scan filters.
+Exact-only predicates must retain exact precision.
+
+Live verification remains pending for mixed numeric membership and rounding.
+Measure the native fallback cost on heterogeneous joins. Audit type inference
+for literals, REAL arithmetic intermediates, double rounding, mixed character
+collations and conversion errors before widening native eligibility.

@@ -447,6 +447,34 @@ pub(super) fn resolve_and_canonicalize_expr(
     rels: &[RelScanSpec],
     referenced_cols: &mut [HashSet<String>],
 ) -> Option<Expr> {
+    let resolved = resolve_expr_node(expr, rels, referenced_cols)?;
+    // Native comparisons and join keys use storage values directly. Route
+    // conversions through the binder before forming equivalence classes,
+    // including synthetic join predicates produced by IN decorrelation.
+    let compatible = |a: &Expr, b: &Expr| {
+        let l = infer_expr_type(a, rels).0;
+        let r = infer_expr_type(b, rels).0;
+        l == r || (l.is_integer() && r.is_integer()) ||
+            (l.is_string() && r.is_string()) || matches!(a, Expr::Null) || matches!(b, Expr::Null)
+    };
+    let supported = match &resolved {
+        Expr::BinaryOp { op: BinaryOp::Eq | BinaryOp::Neq | BinaryOp::Lt | BinaryOp::Le |
+            BinaryOp::Gt | BinaryOp::Ge, left, right }
+        | Expr::IsDistinctFrom { left, right, .. } => compatible(left, right),
+        Expr::InList { expr, list, .. } => list.iter().all(|v| compatible(expr, v)),
+        Expr::Between { expr, low, high, .. } => compatible(expr, low) && compatible(expr, high),
+        Expr::Case { operand: Some(key), when_clauses, .. } =>
+            when_clauses.iter().all(|(test, _)| compatible(key, test)),
+        _ => true,
+    };
+    supported.then_some(resolved)
+}
+
+fn resolve_expr_node(
+    expr: &Expr,
+    rels: &[RelScanSpec],
+    referenced_cols: &mut [HashSet<String>],
+) -> Option<Expr> {
     match expr {
         Expr::Null
         | Expr::Bool(_)

@@ -1243,24 +1243,24 @@ pub(super) fn convert_value_with_style_fmt(
         }
         "FLOAT" | "REAL" => {
             let base_lower = if base == "REAL" { "real" } else { "float" };
-            match val {
-                ValueRef::Integer(i) => Ok(Value::Real(i as f64)),
-                ValueRef::Real(f) => Ok(Value::Real(f)),
-                ValueRef::Text(t) => {
-                    let s = std::str::from_utf8(t).unwrap_or("").trim();
-                    if s.is_empty() {
-                        Ok(Value::Real(0.0))
-                    } else {
-                        s.parse::<f64>().map(Value::Real).map_err(|_| {
-                            format!(
-                                "TSQL_ERR_8114_16_5:Error converting data type nvarchar to {base_lower}."
-                            )
-                        })
-                    }
-                }
-                _ => Err(format!(
-                    "TSQL_ERR_8114_16_5:Error converting data type to {base_lower}."
+            use pockettsql_types::{SqlType, SqlValue};
+            let target = if base == "REAL" { SqlType::Real } else { SqlType::Float };
+            let input = match val {
+                ValueRef::Integer(i) => SqlValue::BigInt(i),
+                ValueRef::Real(f) => SqlValue::Float(f),
+                ValueRef::Text(t) => SqlValue::String(std::str::from_utf8(t)
+                    .map_err(|_| format!("TSQL_ERR_8114_16_5:Error converting data type nvarchar to {base_lower}."))?.to_owned()),
+                ValueRef::Null => return Ok(Value::Null),
+                ValueRef::Blob(_) => return Err(format!("TSQL_ERR_8114_16_5:Error converting data type to {base_lower}.")),
+            };
+            match input.coerce_numeric(&target) {
+                Ok(SqlValue::Float(f)) => Ok(Value::Real(f)),
+                Ok(SqlValue::Real(f)) => Ok(Value::Real(f64::from(f))),
+                Err(e) if e.number == 245 => Err(format!(
+                    "TSQL_ERR_8114_16_5:Error converting data type nvarchar to {base_lower}."
                 )),
+                Err(e) => Err(format!("TSQL_ERR_{}_{}_{}:{}", e.number, e.severity, e.state, e.message)),
+                _ => Err("Unexpected approximate numeric representation".into()),
             }
         }
         "NVARCHAR" | "VARCHAR" | "NCHAR" | "CHAR" | "TEXT" | "NTEXT" => {

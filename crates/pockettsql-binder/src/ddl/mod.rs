@@ -17,7 +17,7 @@ use crate::lower::{sqlite_ident, sqlite_table_ref};
 
 mod alter_index;
 mod nullable_keys;
-pub use nullable_keys::{create_null_guard, remove_null_guard};
+pub use nullable_keys::{create_null_guard, null_guard_identity, remove_null_guard};
 
 pub use alter_index::{
     atomic_ddl, execute_alter_table, execute_alter_table_in_database, execute_create_index, execute_create_index_on_meta,

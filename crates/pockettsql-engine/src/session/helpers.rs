@@ -358,33 +358,28 @@ pub(super) fn build_target_select(
 
 pub(super) use pockettsql_types::split_top_level_csv;
 
-pub(super) fn resolve_expr_hint(expr_sql: &str, params: &[SqlValue]) -> Option<String> {
-    let bytes = expr_sql.as_bytes();
-    for i in 0..bytes.len() {
-        if bytes[i] == b'?' {
-            let mut j = i + 1;
-            while j < bytes.len() && bytes[j].is_ascii_digit() {
-                j += 1;
-            }
-            if j > i + 1
-                && let Ok(idx) = expr_sql[i + 1..j].parse::<usize>()
-                && idx >= 1
-                && let Some(val) = params.get(idx - 1)
-            {
-                return Some(if val.is_null() {
-                    "NULL".to_string()
-                } else {
-                    val.to_display_string()
-                });
-            }
+// Only inspect the value operand of an assignment. The remaining parameters
+// contain metadata, and evaluating arbitrary expressions again can have effects.
+fn resolve_expr_hint(expr_sql: &str, params: &[SqlValue]) -> Option<String> {
+    let mut value = expr_sql.trim();
+    for (wrapper, operand) in [
+        ("tsql_convert(", 1),
+        ("tsql_check_str_len(", 0),
+        ("tsql_check_bin_len(", 0),
+    ] {
+        if let Some(args) = value.strip_prefix(wrapper).and_then(|s| s.strip_suffix(')')) {
+            value = split_top_level_csv(args).get(operand)?.trim();
+            break;
         }
     }
-    let t = expr_sql.trim();
-    if t.is_empty() {
-        None
-    } else {
-        Some(t.trim_matches('\'').to_string())
+    if value.eq_ignore_ascii_case("NULL") {
+        return Some("<NULL>".into());
     }
+    if let Some(slot) = value.strip_prefix('?') {
+        let val = params.get(slot.parse::<usize>().ok()?.checked_sub(1)?)?;
+        return Some(if val.is_null() { "<NULL>".into() } else { val.to_display_string() });
+    }
+    value.parse::<i64>().ok().map(|n| n.to_string())
 }
 
 pub(super) fn extract_dup_key_hint(bound: &pockettsql_binder::BoundWrite, key_cols: &[String]) -> String {
@@ -418,6 +413,10 @@ pub(super) fn extract_dup_key_hint(bound: &pockettsql_binder::BoundWrite, key_co
                 }
             }
         }
+        // A multi-row failure need not involve the first VALUES row.
+        if after_v_open[end_idx..].strip_prefix(')').is_some_and(|rest| rest.trim_start().starts_with(',')) {
+            return String::new();
+        }
         let val_parts = split_top_level_csv(&after_v_open[..end_idx]);
         let mut hints = Vec::with_capacity(key_cols.len());
         for kc in key_cols {
@@ -428,7 +427,7 @@ pub(super) fn extract_dup_key_hint(bound: &pockettsql_binder::BoundWrite, key_co
                 hints.push(h);
             }
         }
-        if !hints.is_empty() {
+        if hints.len() == key_cols.len() {
             return hints.join(", ");
         }
     }
@@ -446,7 +445,7 @@ pub(super) fn extract_dup_key_hint(bound: &pockettsql_binder::BoundWrite, key_co
                 }
             }
         }
-        if !hints.is_empty() {
+        if hints.len() == key_cols.len() {
             return hints.join(", ");
         }
     }

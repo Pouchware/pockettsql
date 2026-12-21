@@ -16,6 +16,8 @@ public sealed partial class TypedOracleTests
             foreach (var (label, names) in new (string, string[])[] {
                 ("reordered", ["@b","@a"]), ("missing", ["@b"]),
                 ("duplicate", ["@a","@b","@A"]), ("unknown", ["@a","@b","@extra"]),
+                ("duplicateWithin", ["@a","@a"]), ("unknownWithin", ["@a","@extra"]),
+                ("duplicateEarly", ["@a","@a","@b"]), ("unknownEarly", ["@extra","@a","@b"]),
                 ("null", ["@a","@b"]), ("retry", ["@a","@b"])
             })
             {

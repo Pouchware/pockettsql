@@ -18,7 +18,8 @@ fn savepoint_replay_preserves_batch_scope_and_commit_boundary() {
         let read = || archive.entries_after_seq("master", 0).unwrap();
         let mut send = |sql: &str| {
             if mode == "rpc" {
-                s.execute_rpc(RpcCall {
+                let before = s.trancount();
+                let result = s.execute_rpc(RpcCall {
                     proc_name: "sp_executesql".into(),
                     proc_id: Some(10),
                     params: vec![RpcParam::simple(
@@ -27,8 +28,22 @@ fn savepoint_replay_preserves_batch_scope_and_commit_boundary() {
                         SqlType::NVarChar(None),
                         false,
                     )],
-                })
-                .unwrap();
+                });
+                // SQL Edge reports 266 after EXEC changes depth, including
+                // a nested BEGIN or COMMIT. The change itself survives.
+                let expected = match sql {
+                    "BEGIN TRAN" => before + 1,
+                    "COMMIT" => before - 1,
+                    "ROLLBACK" => 0,
+                    _ => before,
+                };
+                if expected != before {
+                    let err = result.unwrap_err();
+                    assert_eq!((err.number, err.severity, err.state), (266, 16, 2));
+                } else {
+                    result.unwrap();
+                }
+                assert_eq!(s.trancount(), expected);
             } else if mode == "direct" {
                 match sql {
                     "BEGIN TRAN" => s.begin_tx().unwrap(),

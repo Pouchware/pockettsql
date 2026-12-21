@@ -48,11 +48,8 @@ pub trait SessionVarsView {
     fn find_temp_table(&self, _name: &str) -> Option<TableMeta> {
         None
     }
-    fn resolve_external_table(&self, _db: &str, _schema: &str, _table: &str) -> Option<(String, TableMeta)> {
-        None
-    }
-    fn attach_external_db(&self, _db: &str) -> Option<String> {
-        None
+    fn attach_external_db(&self, _db: &str) -> Result<Option<String>, SqlError> {
+        Ok(None)
     }
     fn get_xml_doc(&self, _handle: i32) -> Option<String> {
         None
@@ -465,7 +462,9 @@ impl<'a> BindContext<'a> {
 
         let temporary = obj.parts.len() == 1 || obj.db_name().is_some_and(|db| db.eq_ignore_ascii_case("tempdb"));
         if temporary && table.starts_with("##") {
-            let (alias, tm) = self.vars.resolve_external_table("tempdb", "dbo", table)
+            let alias = self.vars.attach_external_db("tempdb")?
+                .ok_or_else(|| SqlError::invalid_object(&obj.display()))?;
+            let tm = pockettsql_catalog::schema::find_table_in_catalog(self.conn, &alias, "dbo", table)?
                 .ok_or_else(|| SqlError::invalid_object(&obj.display()))?;
             return Ok(Relation::table(tm, Some(alias)));
         }
@@ -476,16 +475,20 @@ impl<'a> BindContext<'a> {
             return Ok(Relation::table(tm, None));
         }
 
-        if let Some(db) = obj.db_name()
-            && let Some((alias, tm)) = self.vars.resolve_external_table(db, schema, table)
+        let attached = match obj.db_name() {
+            Some(db) => self.vars.attach_external_db(db)?,
+            None => None,
+        };
+        if let Some(alias) = &attached
+            && let Some(tm) = pockettsql_catalog::schema::find_table_in_catalog(self.conn, alias, schema, table)?
         {
-            return Ok(Relation::table(tm, Some(alias)));
+            return Ok(Relation::table(tm, attached));
         }
 
         if let Some((view_name, cols)) = resolve_system_view(schema, table) {
             let mut sql = sqlite_ident(view_name);
-            if let Some(db) = obj.db_name() {
-                let alias = self.vars.attach_external_db(db).ok_or_else(|| SqlError::invalid_object(&obj.display()))?;
+            if obj.db_name().is_some() {
+                let alias = attached.ok_or_else(|| SqlError::invalid_object(&obj.display()))?;
                 if alias != "main" {
                     sql = format!("{}.{sql}", sqlite_ident(&alias));
                 }

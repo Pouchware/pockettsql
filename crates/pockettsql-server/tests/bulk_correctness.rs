@@ -125,7 +125,7 @@ fn bulk_metadata_is_scoped_to_the_negotiated_object_and_shape() {
 }
 
 #[test]
-fn ignoring_identity_can_leave_only_default_values() {
+fn implicit_bulk_columns_can_leave_only_default_values() {
     let engine = Engine::new(Instance::in_memory().unwrap());
     let mut client = engine.open_session("master", "sa").unwrap();
     for (table, spec) in [
@@ -134,7 +134,7 @@ fn ignoring_identity_can_leave_only_default_values() {
     ] {
         client
             .execute_batch(&format!(
-                "CREATE TABLE {table}(id INT {spec}, v INT DEFAULT 17); INSERT BULK {table}(id INT)"
+                "CREATE TABLE {table}(id INT {spec}, v INT DEFAULT 17); INSERT BULK {table}"
             ))
             .unwrap();
         client
@@ -153,6 +153,48 @@ fn ignoring_identity_can_leave_only_default_values() {
             vec![
                 vec![SqlValue::Int(1), SqlValue::Int(17)],
                 vec![SqlValue::Int(second), SqlValue::Int(17)]
+            ]
+        );
+    }
+}
+
+#[test]
+fn explicit_bulk_identity_preserves_rows_and_generator_extreme() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut client = engine.open_session("master", "sa").unwrap();
+    for (table, step, first, last, next) in
+        [("AscKeys", 3, 71, 68, 74), ("DescKeys", -3, -71, -68, -74)]
+    {
+        client.execute_batch(&format!("CREATE TABLE {table}(id INT IDENTITY(10,{step}) PRIMARY KEY, tag INT); INSERT BULK {table}(tag INT,id INT)")).unwrap();
+        client
+            .execute_bulk_rows(
+                &["tag".into(), "id".into()],
+                vec![
+                    vec![SqlValue::Int(1), SqlValue::Int(first)],
+                    vec![SqlValue::Int(2), SqlValue::Int(last)],
+                ],
+            )
+            .unwrap();
+        let identity = rows(
+            client
+                .execute_batch("SELECT CAST(@@IDENTITY AS BIGINT)")
+                .unwrap(),
+        );
+        assert_eq!(identity[0][0], SqlValue::BigInt(i64::from(last)));
+        client
+            .execute_batch(&format!("INSERT {table}(tag) VALUES(3)"))
+            .unwrap();
+        let got = rows(
+            client
+                .execute_batch(&format!("SELECT id FROM {table} ORDER BY tag"))
+                .unwrap(),
+        );
+        assert_eq!(
+            got,
+            vec![
+                vec![SqlValue::Int(first)],
+                vec![SqlValue::Int(last)],
+                vec![SqlValue::Int(next)]
             ]
         );
     }

@@ -241,7 +241,10 @@ impl Session {
         if pending.database != self.current_db_cached {
             return Err(SqlError::invalid_object(&pending.table_name));
         }
-        let mut target_cols: Vec<String> = if !pending.columns.is_empty() {
+        // SqlBulkCopy omits the identity from INSERT BULK unless the caller
+        // requests KeepIdentity. Its explicit list is already projected.
+        let explicit_columns = !pending.columns.is_empty();
+        let mut target_cols: Vec<String> = if explicit_columns {
             pending.columns
         } else if !wire_col_names.is_empty() {
             wire_col_names.to_vec()
@@ -262,7 +265,7 @@ impl Session {
         for (index, name) in target_cols.iter().enumerate() {
             let column = tm.columns.iter().find(|c| c.name.eq_ignore_ascii_case(name))
                 .ok_or_else(|| SqlError::invalid_column(name))?;
-            if column.is_identity && !pending.keep_identity {
+            if column.is_identity && !pending.keep_identity && !explicit_columns {
                 ignored_identity = Some(index);
             }
             let ty = pending.source_types.get(index).unwrap_or(&column.sql_type);
@@ -337,7 +340,10 @@ impl Session {
             let target = pockettsql_binder::binder::bind_bulk_rows(
                 &obj, &target_cols, &source, tm, &session.conn, session,
             )?;
-            generated = session.insert_bound_rows(&target, &rows)?;
+            let explicit_id = tm.custom_identity().filter(|id| {
+                target_cols.iter().any(|name| name.eq_ignore_ascii_case(&id.name))
+            });
+            generated = session.insert_bound_rows(&target, &rows, explicit_id)?;
             Ok(())
         })?;
         if self.trancount == 0 && count > 0 {

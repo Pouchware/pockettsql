@@ -526,6 +526,7 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
             await OffsetKeys(conn,events);
             await RpcArgumentCampaign(conn, events);
             await BulkTransaction(conn, events);
+            await BulkIdentity(conn, events);
             await TriggerAtomicity(conn);
             await OutputAssignments(conn, events);
             await CheckRowVersions(conn, events);

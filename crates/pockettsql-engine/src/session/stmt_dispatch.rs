@@ -63,6 +63,21 @@ impl Session {
         self.exec_stmt_list_tracked(stmts, outputs, &mut 0)
     }
 
+    // A failed runtime statement reports zero affected rows even if a
+    // projection sent a prefix. Binding failures preserve the previous count.
+    // Batch continuation is a separate decision (e.g. column count errors).
+    pub(super) fn record_statement_error(&mut self, error: &SqlError) {
+        use pockettsql_types::error::ErrorOrigin;
+        self.last_error = error.number;
+        if matches!(error.origin, ErrorOrigin::RaiseError | ErrorOrigin::Throw | ErrorOrigin::Projection)
+            || matches!(error.number, 220 | 232 | 241 | 242 | 245 | 296 | 512 | 515 | 517 | 535
+                | 544 | 545 | 550 | 2601 | 2627 | 2628 | 8114 | 8115 | 8134 | 8152 | 8169)
+            || (error.origin == ErrorOrigin::Dml && error.number == 547)
+        {
+            self.rowcount = 0;
+        }
+    }
+
     pub(super) fn exec_stmt_list_tracked(
         &mut self,
         stmts: &[Stmt],
@@ -75,7 +90,6 @@ impl Session {
             let sig = match self.exec_stmt(cur_stmt, outputs) {
                 Ok(s) => s,
                 Err(e) => {
-                    self.last_error = e.number;
                     self.metrics.record_error(e.number);
                     let is_dml = matches!(
                         cur_stmt,
@@ -87,6 +101,7 @@ impl Session {
                     } else {
                         e
                     };
+                    self.record_statement_error(&e);
                     let is_raiserror = matches!(cur_stmt, Stmt::RaisError { .. });
                     if self.try_depth == 0
                         // Replay must stop before a subsequent COMMIT can

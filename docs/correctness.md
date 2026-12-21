@@ -3278,3 +3278,20 @@ per reference across ten numeric types and date, time, datetime2 and
 datetimeoffset in both directions. Both 2022 and 2025 matched. Legacy
 datetime and smalldatetime are deliberately outside this restriction.
 Other type pairs and implicit assignment require separate coverage.
+
+### Statement errors and subsequent observations
+
+Compiled reads, immediate and deferred compiled writes, and the statement
+interpreter now share failure accounting. Fallback and queued work do not
+publish successful completion. The rule for continuing a batch cannot
+determine the row count. For example, 213 preserves the previous count
+whereas 8134 clears it even after a partial projection. Error 245 lacked
+termination INFO in the tested INSERT and UPDATE shapes. Missing temporary
+objects returned 208 state zero, unlike the permanent table control.
+
+MarsErrors matched both reference versions on 42 cases in both storage
+modes, comparing ordered SqlClient diagnostics and two subsequent reads of
+session globals, transaction state and table cardinality. Pending work
+includes errors in parameterized RPCs, bulk conversion diagnostics,
+triggers, and errors under nondefault SET options. More error classes
+need phase-specific evidence before extending the row count rule.

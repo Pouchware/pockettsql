@@ -3701,3 +3701,38 @@ Keep the binding origin through dispatch even when the error number matches.
 
 Pending verification includes direct driver RPC and prepared variants,
 failed physical cleanup, and isolation under writer upgrade contention.
+
+### Storage boundaries and RPC entry
+
+All session SQL control statements for managed SQLite transactions now
+live under session/transaction. Statement boundaries own DDL trigger,
+constraint validation and multi-step DML rollback. Tests cover nested
+savepoints, failure of a deferred foreign key at release, and unsuccessful
+scan acquisition inside an existing transaction. Snapshot pooling retains
+only tracked readers or idle connections. Observing a user transaction
+must never grant a scan permission to commit it.
+
+Query Store maintenance owns an independent writer. A failed flush requeues
+keys after unwinding the storage changes. Automatic flushes may be deferred
+while the caller has a transaction. Explicit flush during an active scope
+with dirty counters currently returns an error. This limitation has not
+been verified against SQL Server. The test injects a failure on the last
+stats insert and checks both the absence of a prefix and a successful retry.
+
+TransactionBinding exercises a direct SqlClient procedure call, parameterized
+EXEC and prepared EXEC with alternating valid and invalid arguments.
+The direct RPC previously skipped statement dispatch, leaving an earlier
+write committable under XACT_ABORT ON after 8114. Both SQL Server versions
+rolled back that write. Top-level binding now enters the common failure
+policy. Nested EXEC still passes through the enclosing TRY or statement.
+
+Run the database-independent state and policy tests alongside the storage
+and RPC adapter tests with the following command.
+
+```sh
+cargo test --locked -p pockettsql-engine --lib transaction::
+```
+
+Remaining work includes fault injection on rollback itself, crash/restart
+between journal and storage operations, lock release and snapshot behavior
+under competing writers, and differential checks with other drivers.

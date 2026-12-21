@@ -93,8 +93,8 @@ impl Session {
         let res = if self.cancel_flag.load(Ordering::Acquire) {
             Err(SqlError::cancelled())
         } else {
-            self.execute_rpc_into(call, &mut outputs)
-                .and_then(|()| self.finish_transaction_request(&outputs))
+            let result = self.execute_rpc_into(call, &mut outputs);
+            self.finish_rpc_transaction(result, &outputs)
         };
         self.finish_attention();
         if self.transaction.depth() == 0 && !self.transaction.storage_active() {

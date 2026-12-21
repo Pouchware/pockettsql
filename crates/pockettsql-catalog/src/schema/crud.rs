@@ -1391,6 +1391,11 @@ pub fn find_active_rls_policies(
     conn: &Connection,
     target_object_id: i64,
 ) -> Result<Vec<SecurityPolicyMeta>, SqlError> {
+    // CREATE SECURITY POLICY resolves its target in the persistent table
+    // catalog. Session-local IDs never belong to that namespace.
+    if target_object_id < 0 {
+        return Ok(Vec::new());
+    }
     let mut stmt = conn
         .prepare_cached(
             "SELECT object_id, schema_id, name, predicate_func, predicate_arg_col, target_object_id FROM __sys_security_policies WHERE target_object_id = ?1 AND is_enabled = 1",

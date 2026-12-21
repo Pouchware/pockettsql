@@ -204,6 +204,19 @@ fn lower_with_origin(
     scope: &[ScopeColumn],
     identity: &mut bool,
 ) -> Result<BoundExpr, SqlError> {
+    if ctx.grouping.as_ref().and_then(|group| group.omitted(expr)) == Some(true) {
+        // Bind once against input scope to keep type, errors and placeholders.
+        // SQLite's lazy CASE suppresses evaluation of the absent key.
+        let group = ctx.grouping.take();
+        let source = lower_expr(expr, ctx, scope);
+        ctx.grouping = group;
+        let source = source?;
+        return Ok(BoundExpr {
+            sql: format!("CASE WHEN 0 THEN {} END", source.sql),
+            sql_type: source.sql_type,
+            nullable: true,
+        });
+    }
     if ctx.output_object.is_some() && matches!(expr, Expr::Subquery(_) | Expr::Exists { .. }
         | Expr::InSubquery { .. } | Expr::QuantifiedCompare { .. }) {
         return Err(SqlError::new(1046, 15, 1, "Subqueries are not allowed in this context. Only scalar expressions are allowed."));

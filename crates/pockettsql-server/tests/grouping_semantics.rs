@@ -1,0 +1,82 @@
+use pockettsql_catalog::Instance;
+use pockettsql_engine::Engine;
+use pockettsql_types::{ExecOutput, SqlType, SqlValue};
+
+fn query(sql: &str) -> pockettsql_types::ResultSet {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch(
+        "CREATE TABLE production(plant INT NOT NULL, line INT, qty INT);
+    INSERT production VALUES (1,2,10),(1,2,20),(1,NULL,5),(2,3,7)",
+    )
+    .unwrap();
+    let out = s
+        .execute_batch(sql)
+        .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    let ExecOutput::ResultSet(rs) = out.into_iter().next().unwrap() else {
+        panic!()
+    };
+    rs
+}
+
+#[test]
+fn cube_preserves_input_rows_distinguishes_real_nulls_and_orders_bits() {
+    use SqlValue::{Int as I, Null as N};
+    let rs = query(
+        "SELECT plant,line,GROUPING_ID(plant,line) AS mask,GROUPING_ID(line,plant) AS rev,
+        COUNT(line) AS present,SUM(plant) AS plants,SUM(qty) AS units
+        FROM production GROUP BY CUBE(plant,line) ORDER BY mask,plant,line",
+    );
+    assert_eq!(
+        rs.rows,
+        vec![
+            vec![I(1), N, I(0), I(0), I(0), I(1), I(5)],
+            vec![I(1), I(2), I(0), I(0), I(2), I(2), I(30)],
+            vec![I(2), I(3), I(0), I(0), I(1), I(2), I(7)],
+            vec![I(1), N, I(1), I(2), I(2), I(3), I(35)],
+            vec![I(2), N, I(1), I(2), I(1), I(2), I(7)],
+            vec![N, N, I(2), I(1), I(0), I(1), I(5)],
+            vec![N, I(2), I(2), I(1), I(2), I(2), I(30)],
+            vec![N, I(3), I(2), I(1), I(1), I(2), I(7)],
+            vec![N, N, I(3), I(3), I(3), I(5), I(42)],
+        ]
+    );
+    assert!(rs.columns[0].nullable);
+    assert_eq!(rs.columns[2].sql_type, SqlType::Int);
+}
+#[test]
+fn grand_total_is_a_single_group_even_without_visible_aggregates() {
+    for filter in ["", "WHERE qty < 0"] {
+        let rs = query(&format!(
+            "SELECT plant, GROUPING_ID(plant) AS flag FROM production {filter} GROUP BY ROLLUP(plant) HAVING GROUPING(plant)=1"
+        ));
+        assert_eq!(rs.rows, vec![vec![SqlValue::Null, SqlValue::Int(1)]]);
+    }
+}
+#[test]
+fn grouping_expressions_are_scoped_and_checked_before_parameter_lowering() {
+    let rs = query(
+        "SELECT GROUPING_ID(plant+1) AS mask, SUM(plant+1) AS output_sum FROM production GROUP BY ROLLUP(plant+1) ORDER BY GROUPING_ID(plant+1), output_sum",
+    );
+    assert_eq!(
+        rs.rows,
+        vec![
+            vec![SqlValue::Int(0), SqlValue::Int(3)],
+            vec![SqlValue::Int(0), SqlValue::Int(6)],
+            vec![SqlValue::Int(1), SqlValue::Int(9)]
+        ]
+    );
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE t(a INT,b INT)").unwrap();
+    for (sql, num) in [
+        ("SELECT GROUPING(a) FROM t", 8160),
+        ("SELECT GROUPING_ID(a,b) FROM t GROUP BY ROLLUP(a)", 8161),
+        (
+            "SELECT (SELECT GROUPING(a)) FROM t GROUP BY ROLLUP(a)",
+            8160,
+        ),
+    ] {
+        assert_eq!(s.execute_batch(sql).unwrap_err().number, num, "{sql}");
+    }
+}

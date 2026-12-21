@@ -31,7 +31,7 @@ pub use select::{
     bind_select, validate_view_projection, bind_select_into, CopiedIdentity, collect_rls_predicates, expr_is_raw_json, expr_is_raw_json_in_ctx, lower_select_with_ctx, select_json_col_flags,
 };
 pub(crate) use select::{
-    exprs_match_group, lower_for_json_scalar, lower_for_xml_scalar,
+    lower_for_json_scalar, lower_for_xml_scalar,
 };
 
 pub trait SessionVarsView {
@@ -219,7 +219,7 @@ pub struct BindContext<'a> {
     pub outer_scope: Vec<ScopeColumn>,
     pub table_aliases: Vec<(String, TableMeta)>,
     pub active_rls_objects: Vec<i64>,
-    pub active_grouping_set: Option<Vec<Expr>>,
+    pub(crate) grouping: Option<select::Grouping>,
     pub window_defs: HashMap<String, pockettsql_parser::WindowSpec>,
     pub order_by_consumed_by_group_sets: bool,
     pub last_identity: Option<i64>,
@@ -248,7 +248,7 @@ impl<'a> BindContext<'a> {
             outer_scope: Vec::new(),
             table_aliases: Vec::new(),
             active_rls_objects: Vec::new(),
-            active_grouping_set: None,
+            grouping: None,
             window_defs: HashMap::new(),
             order_by_consumed_by_group_sets: false,
             last_identity: vars.last_identity(),

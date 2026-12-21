@@ -848,39 +848,50 @@ pub fn normalize_literal_for_column(
 }
 
 pub(super) fn infer_expr_collation(expr: &Expr, ctx: &BindContext<'_>) -> Option<String> {
-    match expr {
-        Expr::Collate { collation, .. } => {
-            pockettsql_types::canonical_collation_name(collation).map(|s| s.to_string())
-        }
-        Expr::Ident(id) => {
-            for (_, meta) in &ctx.table_aliases {
-                if let Some(c) = meta.columns.iter().find(|c| c.name.eq_ignore_ascii_case(id)) {
-                    return c.collation_name.clone();
-                }
-            }
-            None
-        }
-        Expr::CompoundIdent(parts) if !parts.is_empty() => {
-            let cname = parts[parts.len() - 1].as_str();
-            if parts.len() >= 2 {
-                let q = parts[parts.len() - 2].as_str();
-                for (a, meta) in &ctx.table_aliases {
-                    if a.eq_ignore_ascii_case(q)
-                        && let Some(c) = meta.columns.iter().find(|c| c.name.eq_ignore_ascii_case(cname))
-                    {
-                        return c.collation_name.clone();
-                    }
-                }
-            }
-            for (_, meta) in &ctx.table_aliases {
-                if let Some(c) = meta.columns.iter().find(|c| c.name.eq_ignore_ascii_case(cname)) {
-                    return c.collation_name.clone();
-                }
-            }
-            None
-        }
-        _ => None,
+    let (qualifier, name) = match expr {
+        Expr::Collate { collation, .. } =>
+            return pockettsql_types::canonical_collation_name(collation).map(str::to_owned),
+        Expr::Ident(id) | Expr::QuotedIdent(id) => (None, id),
+        Expr::CompoundIdent(parts) => (parts.iter().rev().nth(1), parts.last()?),
+        _ => return None,
+    };
+    // Search the innermost alias first. A missing qualifier must never
+    // borrow a comparison rule from an unrelated same-named column.
+    let column = ctx.table_aliases.iter().rev()
+        .filter(|(alias, _)| qualifier.is_none_or(|q| alias.eq_ignore_ascii_case(q)))
+        .find_map(|(_, meta)| meta.columns.iter().find(|c| c.name.eq_ignore_ascii_case(name)))?;
+    if !column.sql_type.is_string() {
+        return None;
     }
+    let raw = column.collation_name.as_deref().unwrap_or("DATABASE_DEFAULT");
+    pockettsql_types::canonical_collation_name(raw).map(str::to_owned)
+}
+
+/// Explicit COLLATE outranks implicit columns, which outrank coercible
+/// literals. Inspect all explicit operands first so list order cannot decide.
+pub(super) fn comparison_collation<'a>(
+    operands: impl IntoIterator<Item = &'a Expr> + Clone,
+    ctx: &BindContext<'_>,
+) -> Result<String, SqlError> {
+    for explicit in [true, false] {
+        let mut chosen = None;
+        for operand in operands.clone() {
+            if matches!(operand, Expr::Collate { .. }) != explicit {
+                continue;
+            }
+            let Some(name) = infer_expr_collation(operand, ctx) else { continue };
+            if let Some(previous) = &chosen && *previous != name {
+                return Err(SqlError::new(468, 16, 1, format!(
+                    "Cannot resolve the collation conflict between '{previous}' and '{name}' in the comparison operation."
+                )));
+            }
+            chosen = Some(name);
+        }
+        if let Some(name) = chosen {
+            return Ok(name);
+        }
+    }
+    Ok("SQL_Latin1_General_CP1_CI_AS".into())
 }
 
 pub(super) fn lower_objectproperty_sql(id_e: &str, prop_e: &str, include_basetype: bool) -> String {

@@ -741,6 +741,9 @@ pub fn bind_update(
             .alias
             .clone()
             .unwrap_or_else(|| stmt.target.table_name().to_string());
+        // UPDATE and DELETE predicates need the target's declared comparison
+        // domain just like SELECT, including when TOP introduces a subquery.
+        ctx.table_aliases.push((target_qual.clone(), target_meta.clone()));
         let scope: Vec<ScopeColumn> = cols
             .iter()
             .map(|c| ScopeColumn {
@@ -842,7 +845,6 @@ pub fn bind_update(
         .iter()
         .map(|(q, m)| (Some(q.clone()), m.clone()))
         .collect();
-    ctx.table_aliases.truncate(aliases_start);
 
     let mut sets = Vec::with_capacity(stmt.assignments.len());
     for (col_name, expr) in &stmt.assignments {
@@ -1075,6 +1077,9 @@ pub fn bind_delete(
             .alias
             .clone()
             .unwrap_or_else(|| stmt.target.table_name().to_string());
+        // UPDATE and DELETE predicates need the target's declared comparison
+        // domain just like SELECT, including when TOP introduces a subquery.
+        ctx.table_aliases.push((target_qual.clone(), target_meta.clone()));
         let scope: Vec<ScopeColumn> = cols
             .iter()
             .map(|c| ScopeColumn {
@@ -1179,7 +1184,6 @@ pub fn bind_delete(
         .iter()
         .map(|(q, m)| (Some(q.clone()), m.clone()))
         .collect();
-    ctx.table_aliases.truncate(aliases_start);
     let key = pockettsql_catalog::schema::storage_rowid(target_cols.iter().map(|c| c.name.as_str()))?;
     let mut sub = format!(
         "SELECT DISTINCT {}.{key} FROM {}",

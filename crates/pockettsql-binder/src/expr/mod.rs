@@ -750,6 +750,7 @@ fn lower_with_origin(
                             format!("(tsql_bin_cmp({}, {}) {} 0)", l.sql, r.sql, sym)
                         }
                     } else if has_explicit_collate {
+                        helpers::comparison_collation([left.as_ref(), right.as_ref()], ctx)?;
                         format!("(({}) {} ({}))", l.sql, eff_sym, r.sql)
                     } else if l.sql_type.is_string() && r.sql_type.is_numeric() {
                         let spec_idx = ctx.push_param(SqlValue::String(r.sql_type.serialize_spec()));
@@ -760,13 +761,7 @@ fn lower_with_origin(
                         let conv_r = format!("tsql_convert(?{spec_idx}, {}, 0, 0, 'text')", r.sql);
                         format!("(({}) {eff_sym} ({conv_r}))", l.sql)
                     } else if l.sql_type.is_string() || r.sql_type.is_string() {
-                        let coll = infer_expr_collation(left, ctx)
-                            .filter(|c| !c.eq_ignore_ascii_case("SQL_Latin1_General_CP1_CI_AS"))
-                            .or_else(|| {
-                                infer_expr_collation(right, ctx)
-                                    .filter(|c| !c.eq_ignore_ascii_case("SQL_Latin1_General_CP1_CI_AS"))
-                            })
-                            .unwrap_or_else(|| "SQL_Latin1_General_CP1_CI_AS".to_string());
+                        let coll = helpers::comparison_collation([left.as_ref(), right.as_ref()], ctx)?;
                         format!("(({}) {} ({}) COLLATE {coll})", l.sql, eff_sym, r.sql)
                     } else {
                         format!("(({}) {} ({}))", l.sql, eff_sym, r.sql)
@@ -824,13 +819,7 @@ fn lower_with_origin(
                     )
                 }
             } else if l.sql_type.is_string() || r.sql_type.is_string() {
-                let coll = infer_expr_collation(left, ctx)
-                    .filter(|c| !c.eq_ignore_ascii_case("SQL_Latin1_General_CP1_CI_AS"))
-                    .or_else(|| {
-                        infer_expr_collation(right, ctx)
-                            .filter(|c| !c.eq_ignore_ascii_case("SQL_Latin1_General_CP1_CI_AS"))
-                    })
-                    .unwrap_or_else(|| "SQL_Latin1_General_CP1_CI_AS".to_string());
+                let coll = helpers::comparison_collation([left.as_ref(), right.as_ref()], ctx)?;
                 let op = if *negated { "IS" } else { "IS NOT" };
                 format!("((({}) COLLATE {coll}) {op} (({}) COLLATE {coll}))", l.sql, r.sql)
             } else {
@@ -953,7 +942,8 @@ fn lower_with_origin(
             for item in list {
                 keys.push(lower_comparison_operand(item, &keys[0].sql_type, ctx, scope)?);
             }
-            comparison_keys(&mut keys, infer_expr_collation(expr, ctx));
+            let operands = std::iter::once(expr.as_ref()).chain(list.iter());
+            comparison_keys(&mut keys, Some(helpers::comparison_collation(operands, ctx)?));
             let items = keys[1..].iter().map(|v| v.sql.as_str()).collect::<Vec<_>>();
             Ok(BoundExpr {
                 sql: format!("(({}) {kw} ({}))", keys[0].sql, items.join(", ")),
@@ -1002,7 +992,8 @@ fn lower_with_origin(
             let lo = lower_comparison_operand(low, &v.sql_type, ctx, scope)?;
             let hi = lower_comparison_operand(high, &v.sql_type, ctx, scope)?;
             let mut keys = [v, lo, hi];
-            comparison_keys(&mut keys, infer_expr_collation(expr, ctx));
+            let operands = [expr.as_ref(), low.as_ref(), high.as_ref()];
+            comparison_keys(&mut keys, Some(helpers::comparison_collation(operands, ctx)?));
             let [v, lo, hi] = keys;
             let kw = if *negated { "NOT BETWEEN" } else { "BETWEEN" };
             let nullable = v.nullable || lo.nullable || hi.nullable;
@@ -1022,7 +1013,7 @@ fn lower_with_origin(
             let lhs = lower_expr(expr, ctx, scope)?;
             let pat = lower_expr(pattern, ctx, scope)?;
             let eq_val = if *negated { "0" } else { "1" };
-            let coll_opt = infer_expr_collation(expr, ctx).or_else(|| infer_expr_collation(pattern, ctx));
+            let coll_opt = Some(helpers::comparison_collation([expr.as_ref(), pattern.as_ref()], ctx)?);
             let is_cs = coll_opt
                 .as_deref()
                 .map(|c| {
@@ -1157,7 +1148,8 @@ fn lower_with_origin(
                 for (w, _) in when_clauses {
                     keys.push(lower_comparison_operand(w, &keys[0].sql_type, ctx, scope)?);
                 }
-                comparison_keys(&mut keys, infer_expr_collation(op, ctx));
+                let operands = std::iter::once(op.as_ref()).chain(when_clauses.iter().map(|(w, _)| w));
+                comparison_keys(&mut keys, Some(helpers::comparison_collation(operands, ctx)?));
                 parts.push(keys[0].sql.clone());
             }
             for (idx, (w, t)) in when_clauses.iter().enumerate() {

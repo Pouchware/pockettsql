@@ -353,6 +353,10 @@ pub fn load_table_column_crypto_map(
     database_id: u32,
     object_id: i64,
 ) -> Result<HashMap<String, ColumnCryptoMeta>, SqlError> {
+    // Session-local objects have negative IDs and no persistent catalog rows.
+    if object_id < 0 {
+        return Ok(HashMap::new());
+    }
     let mut stmt = conn
         .prepare_cached(
             r#"

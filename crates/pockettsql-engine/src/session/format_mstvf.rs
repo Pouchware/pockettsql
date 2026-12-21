@@ -1270,7 +1270,9 @@ impl Session {
         &mut self,
         sel: &SelectStmt,
     ) -> Result<(Option<SelectStmt>, Vec<String>), SqlError> {
-        if !self.has_any_mstvf_cached() && !select_has_4part_table(sel) {
+        // A speculative catalog read pins the shared schema for the whole
+        // transaction. Walk sources directly when there is a storage transaction.
+        if !self.tx_sqlite_active && !self.has_any_mstvf_cached() && !select_has_4part_table(sel) {
             return Ok((None, Vec::new()));
         }
         let mut temps = Vec::new();

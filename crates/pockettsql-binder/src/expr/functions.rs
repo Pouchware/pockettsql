@@ -298,17 +298,11 @@ fn lower_call_body(
             });
         }
 
-    // Check user-defined scalar function ("FN") before lowering args so DEFAULT args work
-    {
-        let schema = name.schema_name().unwrap_or(ctx.default_schema);
+    // T-SQL scalar UDF calls require a schema. An unqualified built-in
+    // must not depend on a same-named UDF in the default schema.
+    if let Some(schema) = name.schema_name() {
         let tbl = name.table_name();
-        let udf_opt = ctx.find_module_cached(schema, tbl, Some("FN"))?.or_else(|| {
-            if name.schema_name().is_none() {
-                ctx.find_module_cached("dbo", tbl, Some("FN")).ok().flatten()
-            } else {
-                None
-            }
-        });
+        let udf_opt = ctx.find_module_cached(schema, tbl, Some("FN"))?;
         if let Some(m) = udf_opt
             && let Ok(batch) = pockettsql_parser::parse_batch(&m.definition)
             && let Some(Stmt::CreateFunction(cf)) = batch.statements.first()

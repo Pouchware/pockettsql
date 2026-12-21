@@ -598,3 +598,53 @@ pub fn skip_all_headers(payload: &[u8]) -> &[u8] {
     }
     payload
 }
+
+/// MS-TDS ALL_HEADERS transaction descriptor. OutstandingRequestCount
+/// includes the current request even when all earlier rows fit one frame.
+pub(crate) fn transaction_header(payload: &[u8]) -> Option<([u8; 8], u32)> {
+    let total = payload.len() - skip_all_headers(payload).len();
+    let mut headers = payload.get(4..total)?;
+    let mut transaction = None;
+    while !headers.is_empty() {
+        let length = u32::from_le_bytes(headers.get(..4)?.try_into().ok()?) as usize;
+        if length < 6 {
+            return None;
+        }
+        let (header, rest) = headers.split_at_checked(length)?;
+        if header[4..6] == [2, 0] {
+            if length != 18 || transaction.is_some() {
+                return None;
+            }
+            transaction = Some((
+                header[6..14].try_into().ok()?,
+                u32::from_le_bytes(header[14..18].try_into().ok()?),
+            ));
+        }
+        headers = rest;
+    }
+    transaction
+}
+
+#[cfg(test)]
+mod transaction_header_tests {
+    use super::transaction_header;
+
+    #[test]
+    fn transaction_descriptor_requires_a_complete_unambiguous_header_list() {
+        let mut frame = vec![28, 0, 0, 0, 6, 0, 0, 0, 3, 0, 18, 0, 0, 0, 2, 0];
+        frame.extend([7; 8]);
+        frame.extend(258_u32.to_le_bytes());
+        for n in 0..frame.len() {
+            assert_eq!(transaction_header(&frame[..n]), None);
+        }
+        assert_eq!(transaction_header(&frame), Some(([7; 8], 258)));
+        frame.extend_from_within(10..);
+        frame[0] = 46;
+        assert_eq!(transaction_header(&frame), None);
+        frame[0] = 29;
+        assert_eq!(transaction_header(&frame), None);
+        frame[0] = 28;
+        frame[10] = 0;
+        assert_eq!(transaction_header(&frame), None);
+    }
+}

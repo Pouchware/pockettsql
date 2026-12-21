@@ -350,6 +350,7 @@ fn lower_call_body(
     let mut arg_types = Vec::with_capacity(args.len());
     let mut arg_is_raw = Vec::with_capacity(args.len());
     let mut nullable_argument = false;
+    let mut nullable_iif_branch = false;
     for a in args {
         match a {
             FunctionArg::Star => {
@@ -368,6 +369,7 @@ fn lower_call_body(
             FunctionArg::Expr(e) => {
                 ctx.last_subquery_is_raw_json = false;
                 let be = lower_expr(e, ctx, scope)?;
+                nullable_iif_branch |= !arg_types.is_empty() && be.nullable;
                 nullable_argument |= be.nullable;
                 arg_is_raw.push(crate::binder::expr_is_raw_json_in_ctx(e, ctx));
                 let be = if matches!(fn_upper.as_str(), "MIN" | "MAX") && be.sql_type == SqlType::UniqueIdentifier {
@@ -781,7 +783,7 @@ fn lower_call_body(
             ctx,
             format!("(CASE WHEN ({}) THEN ({}) ELSE ({}) END)", arg_sqls[0], arg_sqls[1], arg_sqls[2]),
             &arg_types[1..3],
-            true,
+            nullable_iif_branch,
         ),
         "CHOOSE" => BoundExpr {
             sql: format!("tsql_choose({})", arg_sqls.join(", ")),
@@ -1319,7 +1321,7 @@ fn lower_call_body(
                 }
                 (SqlType::Decimal { precision, .. }, "CEILING" | "FLOOR") =>
                     SqlType::Decimal { precision: *precision, scale: 0 },
-                (SqlType::Decimal { scale, .. }, "ABS" | "POWER") =>
+                (SqlType::Decimal { scale, .. }, "POWER") =>
                     SqlType::Decimal { precision: 38, scale: *scale },
                 (SqlType::Int | SqlType::BigInt | SqlType::Money, "POWER") => input.clone(),
                 (_, "POWER") => SqlType::Float,
@@ -1361,7 +1363,7 @@ fn lower_call_body(
             BoundExpr {
                 sql: format!("?{idx}"),
                 sql_type: SqlType::SmallInt,
-                nullable: false,
+                nullable: true,
             }
         }
         "STRING_AGG" => {

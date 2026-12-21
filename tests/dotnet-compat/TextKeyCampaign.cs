@@ -1,0 +1,70 @@
+using System.Text.Json;
+using Microsoft.Data.SqlClient;
+using Xunit;
+
+namespace DotnetCompat;
+
+public sealed partial class TypedOracleTests
+{
+    private static async Task TextKeyCampaign(SqlConnection conn, List<string> events)
+    {
+        foreach (var (collation, first, equivalent, other, pattern) in new[] {
+            ("SQL_Latin1_General_CP1_CS_AS", "Ab", "Ab  ", "ab", "A%"),
+            ("Latin1_General_BIN2", "Ab", "Ab  ", "ab", "A%"),
+            ("Turkish_CI_AS", "Işık", "ışık ", "işık", "ıŞ%"),
+            ("SQL_Latin1_General_CP1_CI_AI", "café", "CAFE ", "caff", "cafe%"),
+            ("SQL_Latin1_General_CP1_CI_AS", "Ab", "ab  ", "áB", "a%")
+        })
+        {
+            await Execute(conn, $"""
+                CREATE TABLE TextKeys(id INT PRIMARY KEY, token NVARCHAR(32) COLLATE {collation});
+                INSERT TextKeys VALUES(1,N'{first}'),(2,N'{equivalent}'),(3,N'{other}'),(4,NULL);
+                """);
+            foreach (var hint in new[] { "HASH", "MERGE", "LOOP" })
+            {
+                await using var cmd = new SqlCommand($"""
+                    SELECT a.id,b.id FROM TextKeys a JOIN TextKeys b ON a.token=b.token
+                    ORDER BY a.id,b.id OPTION ({hint} JOIN)
+                    """, conn);
+                await using var reader = await cmd.ExecuteReaderAsync();
+                var pairs = new List<int[]>();
+                while (await reader.ReadAsync())
+                    pairs.Add([reader.GetInt32(0), reader.GetInt32(1)]);
+                events.Add(JsonSerializer.Serialize(new { collation, hint, pairs }));
+                Assert.Equal(new[] { 1,1,1,2,2,1,2,2,3,3 }, pairs.SelectMany(pair => pair));
+            }
+            await using (var cmd = new SqlCommand(
+                "SELECT id FROM TextKeys WHERE token LIKE @pattern ORDER BY id", conn))
+            {
+                cmd.Parameters.Add("@pattern", System.Data.SqlDbType.NVarChar,32).Value = pattern;
+                await using var reader = await cmd.ExecuteReaderAsync();
+                var matches = new List<int>();
+                while (await reader.ReadAsync()) matches.Add(reader.GetInt32(0));
+                events.Add(JsonSerializer.Serialize(new { collation, pattern, matches }));
+                Assert.Equal(new[] { 1,2 }, matches);
+            }
+            await Execute(conn,"DROP TABLE TextKeys");
+        }
+        await Execute(conn, """
+            CREATE TABLE ConflictingKeys(id INT PRIMARY KEY, a NVARCHAR(8) COLLATE Turkish_CI_AS,
+                b NVARCHAR(8) COLLATE Latin1_General_BIN2);
+            INSERT ConflictingKeys VALUES (1,N'I',N'ı'),(2,N'A',N'A');
+            """);
+        foreach (var sql in new[] {
+            "UPDATE ConflictingKeys SET id=id+10 WHERE a=b",
+            "DELETE FROM ConflictingKeys WHERE a=b"
+        })
+        {
+            var error = await Assert.ThrowsAsync<SqlException>(() => Execute(conn,sql));
+            Assert.Equal(468,error.Number);
+            events.Add(JsonSerializer.Serialize(new { sql, error.Number, error.Class, error.State }));
+        }
+        await using var check = new SqlCommand(
+            "SELECT id FROM ConflictingKeys WHERE a=b COLLATE Turkish_CI_AS ORDER BY id",conn);
+        await using var survivors = await check.ExecuteReaderAsync();
+        var ids = new List<int>();
+        while (await survivors.ReadAsync()) ids.Add(survivors.GetInt32(0));
+        Assert.Equal(new[] { 1,2 }, ids);
+        events.Add(JsonSerializer.Serialize(new { survivors = ids }));
+    }
+}

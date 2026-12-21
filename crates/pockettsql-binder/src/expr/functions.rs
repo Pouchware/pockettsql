@@ -812,7 +812,7 @@ fn lower_call_body(
                 Some(FunctionArg::Expr(Expr::Int(n))) => n.parse().ok(),
                 _ => None,
             };
-            let source = if substring { arg_types[0].clone() } else { arg_types[0].edge_text_input() };
+            let source = if substring { arg_types[0].clone() } else { arg_types[0].implicit_text_input() };
             let sql_type = source.substring_result(length, domain)
                 .ok_or_else(|| SqlError::new(8116, 16, 1, "Invalid input type for SUBSTRING."))?;
             let mut inputs = arg_sqls.clone();
@@ -833,6 +833,36 @@ fn lower_call_body(
                 sql_type,
                 nullable: true,
             }
+        }
+        "REPLICATE" | "SPACE" => {
+            let space = fn_upper == "SPACE";
+            let idx = usize::from(!space);
+            if args.len() != idx + 1 || arg_sqls.len() != args.len() {
+                return Err(SqlError::new(174, 15, 1, format!("Invalid number of arguments to {fn_upper}.")));
+            }
+            let copies = match &args[idx] {
+                FunctionArg::Expr(Expr::Int(n)) => n.parse().ok(),
+                FunctionArg::Expr(Expr::Unary { op: UnaryOp::Minus, expr }) if matches!(**expr, Expr::Int(_)) => Some(0),
+                _ => None,
+            };
+            let count = if arg_types[idx].is_integer() || arg_types[idx] == SqlType::Null {
+                arg_sqls[idx].clone()
+            } else {
+                format!("tsql_convert('bigint', {}, 0, 0)", arg_sqls[idx])
+            };
+            let (sql, sql_type) = if space {
+                let width = copies.unwrap_or(8000).clamp(1, 8000);
+                (format!("tsql_space({count})"), SqlType::VarChar(Some(u16::try_from(width).unwrap_or(8000))))
+            } else {
+                let coll = match &args[0] {
+                    FunctionArg::Expr(e) => projected_collation(e, ctx),
+                    _ => None,
+                }.unwrap_or("SQL_Latin1_General_CP1_CI_AS");
+                let ty = arg_types[0].replicate_result(copies);
+                let binary = u8::from(arg_types[0].is_binary());
+                (format!("tsql_replicate({}, {count}, '{ty}', '{coll}', {binary})", arg_sqls[0]), ty)
+            };
+            BoundExpr { sql, sql_type, nullable: true }
         }
         "REPLACE" => {
             let [source, pattern, replacement] = arg_types.as_slice() else {
@@ -1973,8 +2003,6 @@ fn try_lower_simple_udf(fn_upper: &str, arg_sqls: &[String]) -> Option<BoundExpr
         ("CURSOR_STATUS", 0, false, "tsql_cursor_status", SqlType::SmallInt, true),
         ("PATINDEX", 0, false, "tsql_patindex", SqlType::Int, true),
         ("STUFF", 0, false, "tsql_stuff", SqlType::NVarChar(None), true),
-        ("REPLICATE", 0, false, "tsql_replicate", SqlType::NVarChar(None), true),
-        ("SPACE", 0, false, "tsql_space", SqlType::VarChar(None), true),
         ("REVERSE", 0, false, "tsql_reverse", SqlType::NVarChar(None), true),
         ("CONCAT", 0, false, "tsql_concat", SqlType::NVarChar(None), false),
         ("CONCAT_WS", 0, false, "tsql_concat_ws", SqlType::NVarChar(None), false),

@@ -1917,3 +1917,19 @@ metadata, binary conversion and MAX length propagation. Legacy two-argument
 storage functions remain available for previously compiled schemas.
 Verify non-default code pages and implicit temporal and floating-point text
 formatting separately. Native join costs for LEFT and RIGHT remain unmeasured.
+
+### Repetition domains
+
+SPACE and REPLICATE used an arbitrary count cutoff that silently lost MAX
+data and could allocate the entire repeated input for a bounded result.
+The binder now distinguishes constant capacity, runtime count and MAX.
+Bounded repetition emits only whole copies within 8000 bytes, counting
+UTF-16 units for NVARCHAR. An Azure SQL Edge probe returned 7998 bytes
+for both REPLICATE('abc',3000) and REPLICATE(N'abc',3000). Typed checks cover
+capacity, binary input and a MAX payload above 100000 characters.
+
+PocketTSQL currently requires a contiguous scalar allocation. REPLICATE
+rejects output over 64 MiB of internal UTF-8 with error 701 before allocating.
+Streaming MAX values and migration of legacy two-argument expressions
+(which lack input type information) remain pending. Validate TDS results,
+dynamic expressions and large counts against SQL Server 2022 and 2025.

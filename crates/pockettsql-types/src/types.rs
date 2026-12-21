@@ -158,8 +158,8 @@ impl SqlType {
         }
     }
 
-    /// LEFT and RIGHT implicitly convert non-text values to VARCHAR.
-    pub fn edge_text_input(&self) -> Self {
+    /// LEFT, RIGHT and REPLICATE implicitly convert non-text values to VARCHAR.
+    pub fn implicit_text_input(&self) -> Self {
         let width = match self {
             Self::Binary(n) => *n,
             Self::VarBinary(n) => return Self::VarChar(*n),
@@ -175,6 +175,20 @@ impl SqlType {
             _ => 40,
         };
         Self::VarChar(Some(width))
+    }
+
+    /// Literal counts narrow metadata. Runtime counts need the whole bounded
+    /// domain, while MAX is inherited regardless of the number of copies.
+    pub fn replicate_result(&self, copies: Option<u64>) -> Self {
+        let width = |n: u16, limit: u16, minimum: u16| {
+            copies.and_then(|k| u16::try_from(k.saturating_mul(u64::from(n))).ok())
+                .map_or(limit, |n| if n == 0 { minimum } else { n.min(limit) })
+        };
+        match self.implicit_text_input() {
+            Self::NChar(n) | Self::NVarChar(Some(n)) => Self::NVarChar(Some(width(n, 4000, 1))),
+            Self::Char(n) | Self::VarChar(Some(n)) => Self::VarChar(Some(width(n, 8000, 2))),
+            large => large,
+        }
     }
 
     pub fn substring_result(&self, length: Option<u64>, coll: crate::Collation) -> Option<Self> {

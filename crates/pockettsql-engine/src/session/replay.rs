@@ -48,34 +48,6 @@ impl Session {
             || (!self.replication_suppressed && self.instance.has_replication_hook())
     }
 
-    pub(super) fn skips_request(&self, parsed: &ParsedBatchEntry) -> bool {
-        let statements = parsed.batches.iter().flat_map(|b| &b.statements);
-        if self.noexec || self.parseonly {
-            return !statements.clone().any(|stmt| matches!(stmt, Stmt::SetOption(opt)
-                if opt.value.eq_ignore_ascii_case("OFF") &&
-                   (opt.option.eq_ignore_ascii_case("NOEXEC") || opt.option.eq_ignore_ascii_case("PARSEONLY"))));
-        }
-        (self.showplan_text || self.showplan_xml || self.showplan_all)
-            && statements
-                .filter(|s| crate::engine::stmt_contains_write(s))
-                .all(|s| {
-                    matches!(
-                        s,
-                        Stmt::Select(_) | Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_)
-                    )
-                })
-            && !parsed.batches.iter().flat_map(|b| &b.statements).any(|s| {
-                matches!(
-                    s,
-                    Stmt::SetOption(_)
-                        | Stmt::CommitTran { .. }
-                        | Stmt::BeginTran { .. }
-                        | Stmt::RollbackTran { .. }
-                        | Stmt::SaveTran { .. }
-                )
-            })
-    }
-
     pub(super) fn needs_replica_boundary(&self, parsed: &ParsedBatchEntry) -> bool {
         parsed.has_write
             && !self.in_execute_batch

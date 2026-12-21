@@ -693,18 +693,37 @@ fn lower_query_spec(
     ctx: &mut BindContext<'_>,
     outer_order_by: &[OrderByExpr],
 ) -> Result<LowerSetResult, SqlError> {
-    if let Some(sets) = &q.group_by_sets
-        && !sets.is_empty()
-    {
-        let has_grouping_ob = outer_order_by.iter().any(|o| expr_has_grouping(&o.expr));
-        let mut hidden_ob_aliases: Vec<(usize, String)> = Vec::new();
-        if has_grouping_ob {
-            for (oi, o) in outer_order_by.iter().enumerate() {
-                if expr_has_grouping(&o.expr) {
-                    hidden_ob_aliases.push((oi, format!("__grp_ord_{oi}")));
-                }
+    // A simple GROUP BY can also use GROUPING in its ORDER BY. Bind
+    // this inside the grouping scope instead of the final result scope.
+    let sets = q.group_by_sets.as_deref().or_else(|| {
+        (!q.group_by.is_empty() && outer_order_by.iter().any(|o| expr_has_grouping(&o.expr)))
+            .then(|| std::slice::from_ref(&q.group_by))
+    });
+    if let Some(sets) = sets.filter(|sets| !sets.is_empty()) {
+        // Output aliases and ordinals refer to the projected relation.
+        // All remaining sort expressions must be bound against source rows
+        // inside each grouping branch (including non-projected aggregates).
+        let mut order = outer_order_by.to_vec();
+        let mut hidden_ob_aliases = Vec::new();
+        for (oi, o) in order.iter_mut().enumerate() {
+            if matches!(o.expr, Expr::Int(_)) { continue; }
+            if let Expr::Ident(name) | Expr::QuotedIdent(name) = &o.expr
+                && q.projection.iter().any(|p| matches!(p, SelectItem::Expr {
+                    alias: Some(alias), .. } if alias.eq_ignore_ascii_case(name)))
+            {
+                continue;
+            }
+            if let Some(index) = q.projection.iter().position(|p| matches!(p,
+                SelectItem::Expr { expr, .. } if exprs_match_group(expr, &o.expr)))
+            {
+                o.expr = Expr::Int((index + 1).to_string());
+            } else {
+                let alias = format!("__grp_ord_{oi}");
+                o.expr = Expr::Ident(alias.clone());
+                hidden_ob_aliases.push((oi, alias));
             }
         }
+        let mut hidden_columns = Vec::new();
         let mut union_sqls = Vec::with_capacity(sets.len());
         let mut first_cols = Vec::new();
         let mut first_scope = Vec::new();
@@ -734,6 +753,7 @@ fn lower_query_spec(
             }
             let visible_len = s_cols.len().saturating_sub(hidden_ob_aliases.len());
             if idx == 0 {
+                hidden_columns = s_cols[visible_len..].to_vec();
                 first_cols = s_cols[..visible_len].to_vec();
                 first_raw = s_raw.into_iter().take(visible_len).collect();
                 first_scope = first_cols
@@ -799,21 +819,19 @@ fn lower_query_spec(
         for sc in &mut full_scope {
             sc.qualifier = Some("__gs".into());
         }
-        let mut order = outer_order_by.to_vec();
-        for (oi, hname) in &hidden_ob_aliases {
-            order[*oi].expr = Expr::Ident(hname.clone());
+        for hidden in hidden_columns {
             full_scope.push(ScopeColumn {
                 qualifier: Some("__gs".into()),
-                display_name: hname.clone(),
-                physical_name: hname.clone(),
-                sql_type: SqlType::Int,
-                nullable: false,
+                display_name: hidden.name.clone(),
+                physical_name: hidden.name,
+                sql_type: hidden.sql_type,
+                nullable: hidden.nullable,
                 is_identity: false,
                 computed_sql: None,
             });
         }
         let relation = if q.distinct {
-            if has_grouping_ob {
+            if !hidden_ob_aliases.is_empty() {
                 return Err(SqlError::new(145, 15, 1,
                     "ORDER BY items must appear in the select list if SELECT DISTINCT is specified."));
             }
@@ -823,10 +841,10 @@ fn lower_query_spec(
         };
         let windowed = q.top.as_ref().is_some_and(|t| t.with_ties || t.percent);
         let rank_keys = windowed.then(|| visible_idents.clone());
-        let mut projection = if has_grouping_ob { visible_idents } else { vec!["__gs.*".into()] };
+        let mut projection = if !hidden_ob_aliases.is_empty() { visible_idents } else { vec!["__gs.*".into()] };
         let top_spec = lower_top(q.top.as_ref(), ctx, &full_scope, &order, &first_cols, rank_keys, &mut projection)?;
         let mut sql = format!("SELECT {} FROM ({relation}) AS __gs", projection.join(", "));
-        if has_grouping_ob || windowed {
+        if !order.is_empty() || windowed {
             ctx.order_by_consumed_by_group_sets = true;
             if !windowed {
                 let mut obs = Vec::new();
@@ -835,7 +853,11 @@ fn lower_query_spec(
                     if let Expr::Int(n) = &o.expr {
                         let ordinal = n.parse::<usize>().ok().filter(|i| (1..=first_cols.len()).contains(i))
                             .ok_or_else(|| SqlError::new(108, 16, 1, "ORDER BY position is outside the select list."))?;
-                        obs.push(format!("{ordinal} {dir}"));
+                        if first_cols[ordinal - 1].sql_type == SqlType::UniqueIdentifier {
+                            obs.push(format!("tsql_guid_key({}) {dir}", full_scope[ordinal - 1].sql_ref()));
+                        } else {
+                            obs.push(format!("{ordinal} {dir}"));
+                        }
                     } else {
                         let be = lower_expr(&o.expr, ctx, &full_scope)?.with_key_collation();
                         obs.push(format!("{} {dir}", be.into_order_sql()));

@@ -155,3 +155,22 @@ fn grouping_limits_apply_to_the_complete_relation() {
     assert_eq!(rs.rows.len(), 2);
     assert!(rs.rows.contains(&vec![I(1)]) && rs.rows.contains(&vec![I(2)]));
 }
+
+#[test]
+fn grouped_order_keys_bind_in_their_source_scope() {
+    use SqlValue::{Int as I, Null as N};
+    let rs =
+        query("SELECT TOP (2) plant FROM production GROUP BY ROLLUP(plant) ORDER BY SUM(qty) DESC");
+    assert_eq!(rs.rows, vec![vec![N], vec![I(1)]]);
+    let rs = query(
+        "SELECT DISTINCT GROUPING_ID(plant) AS mask FROM production GROUP BY ROLLUP(plant) ORDER BY GROUPING_ID(plant)",
+    );
+    assert_eq!(rs.rows, vec![vec![I(0)], vec![I(1)]]);
+    let rs =
+        query("SELECT plant FROM production GROUP BY plant ORDER BY GROUPING(plant), plant DESC");
+    assert_eq!(rs.rows, vec![vec![I(2)], vec![I(1)]]);
+    let rs = query(
+        "SELECT TOP (1) WITH TIES plant FROM production GROUP BY ROLLUP(plant) ORDER BY SUM(qty) DESC",
+    );
+    assert_eq!(rs.rows, vec![vec![N]]);
+}

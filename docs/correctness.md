@@ -3473,3 +3473,17 @@ require a safe rebuild strategy. SQL Server accepts WITH VALUES for a
 default on an existing column without modifying historical NULLs.
 DefaultBackfill now passes 20 cases in memory and on disk against both
 2022 and 2025, including a child row protected from cascade deletion.
+
+### Referenced tables during additive copies
+
+The earlier restriction on nonconstant defaults is lifted for additive
+copies in main. Preserve the existing columns, evaluate the checked
+expression before the swap, suppress SQLite DROP cascades only during
+replacement, restore indexes and check incoming foreign keys before
+releasing the schema savepoint. Other referenced rewrites remain guarded.
+The 24 DefaultBackfill probes passed in memory and on disk against SQL
+Server 2022 and 2025. They now exercise NEWID cardinality, conversion
+failure, invalid child insertion and a subsequent cascading delete.
+Catalog fault injection covers a failed rename and a missing parent key.
+Remaining checks include nested transaction rollback, composite and
+self-referencing keys, and the cost of validation on large child tables.

@@ -34,6 +34,26 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
         };
     }
 
+    private static async Task DecimalLengths(SqlConnection conn, List<string> events)
+    {
+        foreach (var bits in new[] { 32, 64, 96 })
+        foreach (var delta in new[] { -1, 0, 1 })
+        foreach (var scale in new[] { 0, 2, 30 })
+        foreach (var sign in new[] { "", "-" })
+        {
+            var magnitude = (System.Numerics.BigInteger.One << bits) + delta;
+            var digits = magnitude.ToString(System.Globalization.CultureInfo.InvariantCulture).PadLeft(scale + 1, '0');
+            var literal = sign + (scale == 0 ? digits : digits.Insert(digits.Length - scale, "."));
+            var sql = $"SELECT DATALENGTH(CAST('{literal}' AS DECIMAL(38,{scale}))) AS BytesUsed";
+            await using var cmd = new SqlCommand(sql, conn);
+            await using var reader = await cmd.ExecuteReaderAsync();
+            Assert.True(await reader.ReadAsync());
+            var bytes = reader.GetInt32(0);
+            events.Add(JsonSerializer.Serialize(new { sql, bytes }));
+            Assert.False(await reader.ReadAsync());
+        }
+    }
+
     private static async Task<int> Execute(SqlConnection conn, string sql)
     {
         await using var cmd = new SqlCommand(sql, conn);
@@ -612,6 +632,7 @@ public sealed partial class TypedOracleTests(PocketTSQLServerFixture fx, ITestOu
             await AlterLegality(conn, events);
             await FifoCost(conn, events);
             await GuidOrdering(conn, events);
+            await DecimalLengths(conn, events);
             await TextKeyCampaign(conn, events);
             await QuantifierCampaign(conn, events);
             await using var contender = new SqlConnection(settings.ConnectionString);

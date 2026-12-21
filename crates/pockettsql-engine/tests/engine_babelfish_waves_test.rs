@@ -2230,7 +2230,7 @@ fn wave22_p0_critical_fixes() {
     assert_eq!(rs_id.rows[0][0].as_i64().unwrap(), Some(1));
     assert_eq!(rs_id.rows[0][1].as_i64().unwrap(), Some(100));
     let next_batch = first_rs(sess.execute_batch("SELECT SCOPE_IDENTITY(), @@IDENTITY;").unwrap());
-    assert_eq!(next_batch.rows[0][0], SqlValue::Null);
+    assert_eq!(next_batch.rows[0][0].as_i64().unwrap(), Some(1));
     assert_eq!(next_batch.rows[0][1].as_i64().unwrap(), Some(100));
 
     // 2. INSERT ... OUTPUT without INTO on table with AFTER trigger -> Msg 334

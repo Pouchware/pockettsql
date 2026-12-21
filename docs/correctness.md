@@ -2381,3 +2381,11 @@ VALUES sources. Explicit TOP owns the limit for that statement only.
 Apply this in ordinary inserts and trigger transition row selection.
 OrderedWorkloads now agrees on [10,3,126] for INSERT SELECT on both
 versions. Overflow event order and identity behavior remain open.
+
+### Outer identity scope
+
+SQL Server 2022 and 2025 retain SCOPE_IDENTITY across ad hoc requests
+on one connection. After inserting 7, a separate batch read (7,7),
+nested EXEC read (NULL,7) and inserted 8, then the next batch read (7,8).
+Preserve outer identity until connection reset and isolate nested execution.
+The prior trigger test incorrectly expected a NULL outer identity.

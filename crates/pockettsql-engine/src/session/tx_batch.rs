@@ -1007,16 +1007,16 @@ impl Session {
         let entry_depth = self.trancount;
         let mut progress = 0;
         for batch in batches.iter() {
-            // SCOPE_IDENTITY follows local variables across a batch boundary.
-            // @@IDENTITY remains connection-scoped, including nested batches.
-            let parent_identity = self.scope_identity.take();
+            // Ad hoc requests share the connection's outer identity scope.
+            // Nested execution starts empty and restores its caller on every exit.
+            let parent_identity = prev_in_batch.then(|| self.scope_identity.take());
             let mut batch_vars = HashMap::new();
             std::mem::swap(&mut self.vars, &mut batch_vars);
             self.hoist_declares(&batch.statements);
             let res = self.exec_stmt_list_tracked(&batch.statements, &mut outputs, &mut progress);
             self.cleanup_table_vars();
             self.vars = batch_vars;
-            self.scope_identity = if prev_in_batch { parent_identity } else { None };
+            if let Some(saved) = parent_identity { self.scope_identity = saved; }
             match res {
                 Ok(FlowSignal::Goto(label)) => {
                     self.in_execute_batch = prev_in_batch;

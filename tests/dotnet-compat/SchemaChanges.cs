@@ -7,9 +7,11 @@ namespace DotnetCompat;
 public sealed partial class TypedOracleTests
 {
     [Theory]
-    [InlineData(0)]
-    [InlineData(100)]
-    public async Task CachedInsertAcrossIndexChanges(int timeout)
+    [InlineData(0, false)]
+    [InlineData(100, false)]
+    [InlineData(0, true)]
+    [InlineData(100, true)]
+    public async Task CachedInsertAcrossIndexChanges(int timeout, bool filtered)
     {
         var cs = ReferenceConnection();
         if (cs == null) return;
@@ -118,6 +120,30 @@ public sealed partial class TypedOracleTests
                 {
                     await Execute(writer, "IF @@TRANCOUNT > 0 ROLLBACK");
                 }
+                await Execute(ddl, $"SET LOCK_TIMEOUT {timeout}");
+                await Execute(writer, "BEGIN TRANSACTION");
+                try
+                {
+                    var predicate = filtered ? " WHERE k=1" : "";
+                    await Execute(writer, $"SELECT k FROM dbo.{name} WITH (HOLDLOCK){predicate}");
+                    foreach (var sql in new[] {
+                        $"ALTER TABLE dbo.{name} ADD blocked int NULL",
+                        $"DROP INDEX IX_{name} ON dbo.{name}"
+                    })
+                    {
+                        try { events.Add(("affected", await Execute(ddl, sql))); }
+                        catch (SqlException ex)
+                        {
+                            foreach (SqlError error in ex.Errors)
+                                events.Add((error.Number, error.Class, error.State, error.Message));
+                        }
+                    }
+                }
+                finally
+                {
+                    await Execute(writer, "ROLLBACK");
+                    await Execute(ddl, "SET LOCK_TIMEOUT -1");
+                }
                 await Execute(ddl, $"DROP INDEX IX_{name} ON dbo.{name}");
                 await Write(2);
                 await using var query = new SqlCommand($"SELECT k,d FROM dbo.{name} ORDER BY k,d", ddl);
@@ -132,8 +158,8 @@ public sealed partial class TypedOracleTests
             }
         }
         var expected = await Run(cs, true);
-        var actual = await Run(fx.ConnectionString(encrypt:false, pooling:false), false);
         log.WriteLine(string.Join(Environment.NewLine, expected));
+        var actual = await Run(fx.ConnectionString(encrypt:false, pooling:false), false);
         log.WriteLine(string.Join(Environment.NewLine, actual));
         Assert.Equal(expected, actual);
     }

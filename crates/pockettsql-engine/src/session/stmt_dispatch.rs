@@ -265,8 +265,16 @@ impl Session {
             _ => None,
         };
         let acquired = if let Some(name) = target.filter(|n| executes && !is_temp_or_var_obj(n)) {
+            let key = self.schema_key(name);
+            if self.instance.lock_manager.has_holders() {
+                self.instance.lock_manager.acquire(
+                    self.session_id, key.clone(), LockMode::SchemaProbe, self.lock_timeout_ms,
+                )?;
+            }
+            let oid = self.find_table_cached(name.schema_name().unwrap_or("dbo"), name.table_name())?
+                .map(|t| t.object_id);
             self.instance.lock_manager.begin_schema_change(
-                self.session_id, self.schema_key(name), self.tx_savepoints.len(), self.lock_timeout_ms,
+                self.session_id, key, self.tx_savepoints.len(), self.lock_timeout_ms, oid,
             )?
         } else {
             None

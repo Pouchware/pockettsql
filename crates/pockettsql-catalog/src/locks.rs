@@ -101,15 +101,22 @@ impl LockKey {
 #[derive(Default)]
 struct LockState {
     holders: HashMap<LockKey, HashMap<u64, LockMode>>,
+    // Only active schema changes need a name-to-object mapping. Ordinary
+    // row requests never scan the full set of held row locks.
+    schema_objects: HashMap<LockKey, i64>,
     wait_for: HashMap<u64, HashSet<u64>>,
     priorities: HashMap<u64, i8>,
     victims: HashSet<u64>,
 }
 
 impl LockState {
+    fn prune_schema_objects(&mut self) {
+        self.schema_objects.retain(|key, _| self.holders.contains_key(key));
+    }
+
     // A table request overlaps every row. A row request overlaps only the
     // same row and its enclosing table. Use the same test after a timeout.
-    fn blockers(&self, tx_id: u64, key: &LockKey, mode: LockMode) -> Vec<u64> {
+    fn blockers(&self, tx_id: u64, key: &LockKey, mode: LockMode, schema_oid: Option<i64>) -> Vec<u64> {
         let mut owners = Vec::new();
         let mut visit = |bucket: &HashMap<u64, LockMode>| {
             for (&owner, &held) in bucket {
@@ -129,6 +136,21 @@ impl LockState {
             for (held, bucket) in &self.holders {
                 if held.table_oid == key.table_oid && held.db == key.db {
                     visit(bucket);
+                }
+            }
+        }
+        if let Some(oid) = schema_oid {
+            // Sch-M conflicts with data locks even when only one row is held.
+            for (held, bucket) in &self.holders {
+                if held.db == key.db && held.table_oid == oid {
+                    visit(bucket);
+                }
+            }
+        } else if !self.schema_objects.is_empty() {
+            // A DDL request may have won the race after the name probe.
+            for (name, oid) in &self.schema_objects {
+                if name.db == key.db && *oid == key.table_oid {
+                    visit(&self.holders[name]);
                 }
             }
         }
@@ -231,15 +253,15 @@ impl LockManager {
         mode: LockMode,
         timeout_ms: i64,
     ) -> Result<(), SqlError> {
-        self.acquire_new(tx_id, key, mode, timeout_ms).map(|_| ())
+        self.acquire_new(tx_id, key, mode, timeout_ms, None).map(|_| ())
     }
 
     /// Returns a release token only for a newly acquired name. A failed
     /// nested DDL must never unlock a prior change by the same transaction.
     pub fn begin_schema_change(
-        &self, tx_id: u64, key: LockKey, depth: usize, timeout_ms: i64,
+        &self, tx_id: u64, key: LockKey, depth: usize, timeout_ms: i64, schema_oid: Option<i64>,
     ) -> Result<Option<LockKey>, SqlError> {
-        let new = self.acquire_new(tx_id, key.clone(), LockMode::SchemaModification(depth), timeout_ms)?;
+        let new = self.acquire_new(tx_id, key.clone(), LockMode::SchemaModification(depth), timeout_ms, schema_oid)?;
         Ok(new.then_some(key))
     }
 
@@ -251,6 +273,7 @@ impl LockManager {
             bucket.remove(&tx_id);
             if bucket.is_empty() {
                 st.holders.remove(&key);
+                st.schema_objects.remove(&key);
             }
             self.occupied.store(!st.holders.is_empty(), Ordering::Release);
             self.cv.notify_all();
@@ -258,7 +281,7 @@ impl LockManager {
     }
 
     fn acquire_new(
-        &self, tx_id: u64, key: LockKey, mode: LockMode, timeout_ms: i64,
+        &self, tx_id: u64, key: LockKey, mode: LockMode, timeout_ms: i64, schema_oid: Option<i64>,
     ) -> Result<bool, SqlError> {
         let deadline = if timeout_ms < 0 {
             None
@@ -280,11 +303,14 @@ impl LockManager {
                     ),
                 ));
             }
-            let blockers = st.blockers(tx_id, &key, mode);
+            let blockers = st.blockers(tx_id, &key, mode, schema_oid);
             if blockers.is_empty() {
                 st.wait_for.remove(&tx_id);
                 if mode == LockMode::SchemaProbe {
                     return Ok(false);
+                }
+                if let Some(oid) = schema_oid {
+                    st.schema_objects.insert(key.clone(), oid);
                 }
                 let bucket = st.holders.entry(key).or_default();
                 let new_mode = bucket
@@ -336,7 +362,7 @@ impl LockManager {
                             ),
                         ));
                     }
-                    if !st.blockers(tx_id, &key, mode).is_empty() {
+                    if !st.blockers(tx_id, &key, mode, schema_oid).is_empty() {
                         st.wait_for.remove(&tx_id);
                         return Err(SqlError::lock_timeout(matches!(mode, LockMode::SchemaProbe | LockMode::SchemaModification(_))));
                     }
@@ -355,6 +381,7 @@ impl LockManager {
             }
             !bucket.is_empty()
         });
+        st.prune_schema_objects();
         self.occupied.store(!st.holders.is_empty(), Ordering::Release);
         self.cv.notify_all();
     }
@@ -369,6 +396,7 @@ impl LockManager {
             }
             !bucket.is_empty()
         });
+        st.prune_schema_objects();
         self.occupied.store(!st.holders.is_empty(), Ordering::Release);
         for edge_set in st.wait_for.values_mut() {
             if edge_set.remove(&tx_id) {
@@ -590,15 +618,31 @@ mod schema_tests {
     use super::*;
 
     #[test]
+    fn schema_and_row_requests_conflict_in_both_orders() {
+        let locks = LockManager::new();
+        let name = LockKey::schema("db", "dbo", "items");
+        let row = LockKey::row("db", 42, "9");
+        locks.acquire(1, row.clone(), LockMode::Shared, 0).unwrap();
+        let change = || locks.begin_schema_change(2, name.clone(), 0, 0, Some(42));
+        assert_eq!(change().unwrap_err().state, 56);
+        locks.release_all(1);
+        let token = change().unwrap().unwrap();
+        locks.acquire(1, LockKey::row("other", 42, "9"), LockMode::Shared, 0).unwrap();
+        assert_eq!(locks.acquire(1, row.clone(), LockMode::Shared, 0).unwrap_err().number, 1222);
+        locks.release_schema_change(2, token);
+        locks.acquire(1, row, LockMode::Shared, 0).unwrap();
+    }
+
+    #[test]
     fn schema_waits_preserve_outer_changes_and_data_locks() {
         let locks = LockManager::new();
         let a = LockKey::schema("db", "dbo", "a");
         let b = LockKey::schema("db", "dbo", "b");
         let data = LockKey::row("db", 42, "1");
         locks.acquire(1, data.clone(), LockMode::Exclusive, 0).unwrap();
-        let token = locks.begin_schema_change(1, a.clone(), 0, 0).unwrap().unwrap();
-        assert!(locks.begin_schema_change(1, a.clone(), 1, 0).unwrap().is_none());
-        locks.begin_schema_change(1, b.clone(), 1, 0).unwrap().unwrap();
+        let token = locks.begin_schema_change(1, a.clone(), 0, 0, Some(12)).unwrap().unwrap();
+        assert!(locks.begin_schema_change(1, a.clone(), 1, 0, Some(12)).unwrap().is_none());
+        locks.begin_schema_change(1, b.clone(), 1, 0, Some(13)).unwrap().unwrap();
         let check = |key| locks.acquire(2, key, LockMode::SchemaProbe, 0);
         assert_eq!(check(b.clone()).unwrap_err().state, 56);
         locks.rollback_schema_locks(1, 0);

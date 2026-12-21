@@ -853,8 +853,8 @@ impl Session {
                         // error chain. Uncaught failures retain the entire chain.
                         let err = err.constraint_summary().unwrap_or(err);
                         self.last_error = err.number;
-                        if self.trancount > 0 && self.statement_failure(&err, err.origin == ErrorOrigin::Dml).doom_if_caught {
-                            self.xact_uncommittable = true;
+                        if self.transaction.depth() > 0 && self.statement_failure(&err, err.origin == ErrorOrigin::Dml).doom_if_caught {
+                            self.transaction.doom();
                         }
                         let caught_proc = self
                             .error_origin_proc
@@ -1086,7 +1086,7 @@ impl Session {
         &mut self,
         bound: &pockettsql_binder::BoundQuery,
     ) -> Result<(ResultSet, Option<SqlError>), SqlError> {
-        if !self.tx_staged_ops.is_empty() {
+        if self.has_staged_ops() {
             self.materialize_tx_to_sqlite()?;
         }
         let mut stmt = self
@@ -1160,7 +1160,7 @@ impl Session {
             .map(sql_value_to_sqlite_param)
             .collect();
 
-        let autocommit = self.trancount == 0;
+        let autocommit = self.transaction.depth() == 0;
         let _locks = self.statement_write_locks();
         let touched = if !autocommit || _locks.is_some() {
             self.acquire_write_logical_locks_and_check_snapshot(bound, &sqlite_params)
@@ -1250,12 +1250,11 @@ impl Session {
             } else {
                 if let Some((oid, phys)) = self.can_stage_tx_write(bound) {
                     let count_affected = self.try_count_staged_affected(&phys, bound, &sqlite_params)?;
-                    self.tx_staged_ops.push(StagedTxOp::Write(StagedWrite {
+                    self.stage_write(StagedWrite {
                         target_oid: oid,
                         bound: bound.clone(),
                         params: sqlite_params,
-                    }));
-                    self.tx_has_writes = true;
+                    });
                     self.rowcount = count_affected as i32;
                     if !self.nocount {
                         outputs.push(ExecOutput::RowCount {
@@ -1265,7 +1264,7 @@ impl Session {
                     }
                     return Ok(());
                 }
-                if self.trancount > 0 && !self.tx_sqlite_active {
+                if self.transaction.depth() > 0 && !self.transaction.storage_active() {
                     self.materialize_tx_to_sqlite()?;
                 }
                 let exec_write = |conn: &rusqlite::Connection| {
@@ -1277,9 +1276,7 @@ impl Session {
                             .and_then(|mut s| s.execute(rusqlite::params_from_iter(sqlite_params.iter())))
                     }
                 };
-                let mut exec_res = if self.trancount > 0
-                    && !self.tx_has_writes
-                    && self.isolation_level != IsolationLevel::Snapshot
+                let mut exec_res = if self.can_retry_as_writer()
                 {
                     // Single non-blocking attempt to upgrade DEFERRED -> write; on busy/snapshot conflict,
                     // roll back the empty read snapshot immediately and acquire BEGIN IMMEDIATE.
@@ -1288,21 +1285,16 @@ impl Session {
                     retry_busy(|| exec_write(&self.conn))
                 };
                 if let Err(rusqlite::Error::SqliteFailure(f, _)) = &exec_res
-                    && self.trancount > 0
-                    && !self.tx_has_writes
-                    && self.isolation_level != IsolationLevel::Snapshot
+                    && self.can_retry_as_writer()
                     && (f.code == rusqlite::ErrorCode::DatabaseBusy
                         || f.code == rusqlite::ErrorCode::DatabaseLocked)
                 {
-                    let _ = self.conn.execute_batch("ROLLBACK;");
-                    retry_busy(|| self.begin_storage(true))
-                        .map_err(|e| self.map_sqlite_err(e))?;
-                    self.tx_sqlite_active = true;
+                    self.retry_as_writer()?;
                     exec_res = retry_busy(|| exec_write(&self.conn));
                 }
                 let n = exec_res.map_err(|e| self.map_sqlite_err_for_write(e, bound))?;
-                if self.trancount > 0 {
-                    self.tx_has_writes = true;
+                if self.transaction.depth() > 0 {
+                    self.transaction.mark_write();
                 }
                 let lid = if bound.track_identity && n > 0 {
                     Some(self.conn.last_insert_rowid())
@@ -1335,7 +1327,7 @@ impl Session {
         bound: &pockettsql_binder::BoundWrite,
         sqlite_params: &[rusqlite::types::Value],
     ) -> Option<Result<(usize, Option<i64>), SqlError>> {
-        if self.trancount != 0
+        if self.transaction.depth() != 0
             || !self.conn.is_autocommit()
             || self.trigger_depth > 0
             || self.identity_insert_table.is_some()

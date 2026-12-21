@@ -209,7 +209,7 @@ impl Session {
         if dirty.is_empty() {
             return Ok(());
         }
-        let own_tx = self.trancount == 0 && !self.tx_sqlite_active;
+        let own_tx = self.transaction.depth() == 0 && !self.transaction.storage_active();
         if own_tx {
             let _ = retry_busy(|| self.conn.execute_batch("BEGIN IMMEDIATE;"));
         }
@@ -1237,7 +1237,7 @@ impl Session {
     }
 
     pub(super) fn has_any_mstvf_cached(&self) -> bool {
-        if self.tx_had_ddl {
+        if self.transaction.schema_changed() {
             return self
                 .conn
                 .prepare_cached("SELECT EXISTS(SELECT 1 FROM __sys_modules WHERE object_type = 'TF')")
@@ -1272,7 +1272,7 @@ impl Session {
     ) -> Result<(Option<SelectStmt>, Vec<String>), SqlError> {
         // A speculative catalog read pins the shared schema for the whole
         // transaction. Walk sources directly when there is a storage transaction.
-        if !self.tx_sqlite_active && !self.has_any_mstvf_cached() && !select_has_4part_table(sel) {
+        if !self.transaction.storage_active() && !self.has_any_mstvf_cached() && !select_has_4part_table(sel) {
             return Ok((None, Vec::new()));
         }
         let mut temps = Vec::new();

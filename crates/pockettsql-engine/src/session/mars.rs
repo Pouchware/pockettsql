@@ -22,7 +22,7 @@ macro_rules! batch_fields {
                     database: session.current_db(),
                     pin: session.db_pin.clone(),
                     descriptor: session.transaction_descriptor(),
-                    depth: session.trancount,
+                    depth: session.transaction.depth(),
                     $($field: session.$field.clone(),)+
                 }
             }
@@ -31,16 +31,14 @@ macro_rules! batch_fields {
                 self.database.clone_from(&session.current_db_cached);
                 self.pin.clone_from(&session.db_pin);
                 self.descriptor = session.transaction_descriptor();
-                self.depth = session.trancount;
+                self.depth = session.transaction.depth();
                 $(self.$field.clone_from(&session.$field);)+
             }
 
             pub fn apply(&self, session: &mut Session) -> Result<(), super::SqlError> {
                 session.switch_database(&self.database)?;
                 // Never resurrect a transaction ended by a sibling.
-                if self.depth > 0 && session.transaction_descriptor() == self.descriptor {
-                    session.trancount = self.depth;
-                }
+                session.restore_transaction_depth(self.descriptor, self.depth);
                 if $(session.$field != self.$field)||+ {
                     $(session.$field.clone_from(&self.$field);)+
                     session.sync_runtime_set_options();

@@ -4,21 +4,21 @@ use super::*;
 use pockettsql_types::error::ErrorOrigin;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Disposition {
+pub(in crate::session) enum Disposition {
     Continue,
     EndBatch,
     Rollback,
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(super) struct StatementFailure {
+pub(in crate::session) struct StatementFailure {
     pub disposition: Disposition,
     pub doom_if_caught: bool,
     report_statement_end: bool,
 }
 
 impl StatementFailure {
-    pub(super) fn diagnostic(self, error: SqlError) -> SqlError {
+    pub(in crate::session) fn diagnostic(self, error: SqlError) -> SqlError {
         if self.report_statement_end && error.origin == ErrorOrigin::Engine {
             error.with_origin(ErrorOrigin::Dml)
         } else {
@@ -61,7 +61,7 @@ impl Policy {
 }
 
 impl Session {
-    pub(super) fn statement_failure(&self, error: &SqlError, is_dml: bool) -> StatementFailure {
+    pub(in crate::session) fn statement_failure(&self, error: &SqlError, is_dml: bool) -> StatementFailure {
         Policy {
             ansi_warnings: self.ansi_warnings,
             arithabort: self.arithabort,
@@ -69,8 +69,8 @@ impl Session {
         }.classify(error, is_dml)
     }
 
-    pub(super) fn apply_uncaught_failure(&mut self, failure: StatementFailure) -> Result<(), SqlError> {
-        if self.try_depth == 0 && self.trancount > 0 && failure.disposition == Disposition::Rollback {
+    pub(in crate::session) fn apply_uncaught_failure(&mut self, failure: StatementFailure) -> Result<(), SqlError> {
+        if self.try_depth == 0 && self.transaction.depth() > 0 && failure.disposition == Disposition::Rollback {
             self.rollback_after_error()?;
         }
         Ok(())

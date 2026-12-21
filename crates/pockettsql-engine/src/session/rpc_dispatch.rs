@@ -97,7 +97,7 @@ impl Session {
                 .and_then(|()| self.finish_transaction_request(&outputs))
         };
         self.finish_attention();
-        if self.trancount == 0 && !self.tx_sqlite_active {
+        if self.transaction.depth() == 0 && !self.transaction.storage_active() {
             self.db_write_epoch.fetch_add(1, Ordering::Release);
         }
         (outputs, res)
@@ -1442,7 +1442,7 @@ impl Session {
                     (var_type, val),
                 );
             }
-            if !cached && !self.tx_had_ddl {
+            if !cached && !self.transaction.schema_changed() {
                 self.pdef_cache.publish_signature(key, BoundSignature::Dynamic(decls));
             }
         }
@@ -1460,7 +1460,7 @@ impl Session {
         let saved_vars = std::mem::replace(&mut self.vars, child_vars);
         let saved_scope_id = self.scope_identity.take();
         let saved_chain = self.ownership_chain_schema.take();
-        let entry_trancount = self.trancount;
+        let entry_trancount = self.transaction.depth();
         let mut progress = 0;
         let mut last_res = Ok(FlowSignal::None);
         let parent_batch = self.in_execute_batch;
@@ -1485,7 +1485,7 @@ impl Session {
             }
             return Err(err);
         }
-        if needs_wal_sql && self.trancount == 0 && !self.conn.is_autocommit()
+        if needs_wal_sql && self.transaction.depth() == 0 && !self.conn.is_autocommit()
             && let Some(ExecOutput::Error(err)) = outputs[start..].iter().find(|out| matches!(out, ExecOutput::Error(_)))
         {
             return Err(err.clone());

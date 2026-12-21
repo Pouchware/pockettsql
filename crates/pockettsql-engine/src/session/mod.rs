@@ -52,7 +52,6 @@ mod btree_scan;
 mod fast_path;
 mod format_mstvf;
 mod helpers;
-mod failure;
 mod rpc_cursors_meta;
 mod rpc_arguments;
 mod rpc_dispatch;
@@ -62,10 +61,10 @@ mod stmt_dispatch;
 mod replay;
 mod execution_mode;
 pub mod mars;
-pub mod transaction_events;
+pub use transaction::events as transaction_events;
 mod table_access;
 mod bulk_order;
-mod tx_batch;
+mod transaction;
 mod write_target;
 mod write_candidate;
 mod insert_flow;
@@ -314,7 +313,7 @@ pub struct Session {
     pooled_db_keys: Option<(Arc<str>, Arc<str>)>,
     pub(crate) vars: HashMap<String, (SqlType, SqlValue)>,
     pub(crate) rowcount: i32,
-    trancount: i32,
+    transaction: transaction::State,
     checkpoint_at_commit: Option<replay::Checkpoint>,
     last_identity: Option<i64>,
     scope_identity: Option<i64>,
@@ -330,7 +329,6 @@ pub struct Session {
     retired_temp_storage: Vec<String>,
     initial_db: String,
     xact_abort: bool,
-    xact_uncommittable: bool,
     identity_insert_table: Option<String>,
     // Counts resolutions, including hits on already-attached databases.
     // A shared plan cannot depend on a connection-local ATTACH alias.
@@ -378,7 +376,6 @@ pub struct Session {
     read_snap_active: bool,
     read_snap_epoch: u64,
     read_snap_ops: u32,
-    tx_had_ddl: bool,
     catalog_cache: Arc<DbCatalogCache>,
     current_db_cached: String,
     current_db_lower: String,
@@ -388,14 +385,7 @@ pub struct Session {
     current_dml_target_oid: Option<i64>,
     isolation_level: IsolationLevel,
     lock_timeout_ms: i64,
-    tx_snapshot_ver: Option<pockettsql_catalog::locks::SnapshotPin>,
-    tx_touched_rows: Vec<(i64, String)>,
-    tx_has_writes: bool,
-    tx_sqlite_active: bool,
-    tx_staged_ops: Vec<StagedTxOp>,
-    tx_savepoints: Vec<String>,
-    // Catalog, parent and constraint IDs whose trust was lost to bulk loads.
-    tx_bulk_untrusted: Vec<(&'static str, i64, i64)>,
+    tx_resources: transaction::Resources,
     stats_io: bool,
     stats_time: bool,
     showplan_text: bool,
@@ -436,7 +426,6 @@ pub struct Session {
     ddl_trigger_rolled_back: bool,
     transaction_trace: Option<transaction_events::Trace>,
     pending_mars_transaction: Option<[u8; 8]>,
-    outer_tx_name: Option<String>,
     pub(crate) app_role_cookie: Option<(String, Vec<u8>)>,
     /// True when the session holds only default resettable state (no SET option changes,
     /// temp tables, cursors, variables, locks, transactions, or DB switches since creation
@@ -860,7 +849,7 @@ impl Session {
             pooled_db_keys,
             vars: HashMap::new(),
             rowcount: 0,
-            trancount: 0,
+            transaction: transaction::State::default(),
             checkpoint_at_commit: None,
             last_identity: None,
             scope_identity: None,
@@ -876,7 +865,6 @@ impl Session {
             retired_temp_storage: Vec::new(),
             initial_db: canonical,
             xact_abort: false,
-            xact_uncommittable: false,
             identity_insert_table: None,
             attachment_epoch: std::cell::Cell::new(0),
             attached_dbs: RefCell::new(HashMap::new()),
@@ -922,7 +910,6 @@ impl Session {
             read_snap_active: false,
             read_snap_epoch: 0,
             read_snap_ops: 0,
-            tx_had_ddl: false,
             catalog_cache,
             current_db_cached,
             current_db_lower,
@@ -932,13 +919,7 @@ impl Session {
             current_dml_target_oid: None,
             isolation_level: IsolationLevel::ReadCommitted,
             lock_timeout_ms: -1,
-            tx_snapshot_ver: None,
-            tx_touched_rows: Vec::new(),
-            tx_has_writes: false,
-            tx_sqlite_active: false,
-            tx_staged_ops: Vec::new(),
-            tx_savepoints: Vec::new(),
-            tx_bulk_untrusted: Vec::new(),
+            tx_resources: transaction::Resources::default(),
             stats_io: false,
             stats_time: false,
             showplan_text: false,
@@ -979,7 +960,6 @@ impl Session {
             ddl_trigger_rolled_back: false,
             transaction_trace: None,
             pending_mars_transaction: None,
-            outer_tx_name: None,
             app_role_cookie: None,
             reset_clean: true,
         };
@@ -1041,8 +1021,8 @@ impl Session {
         if !self.conn.is_attached()
             || !self.reset_clean
             || !self.read_snap_allowed
-            || self.trancount != 0
-            || self.tx_sqlite_active
+            || self.transaction.depth() != 0
+            || self.transaction.storage_active()
             || !self.temp_tables.is_empty()
             || !self.attached_dbs.borrow().is_empty()
         {
@@ -1201,13 +1181,13 @@ impl Session {
         self.local_parse_cache.borrow_mut().1.clear();
         self.local_plan_l1.clear();
         self.local_write_l1.clear();
-        if self.trancount == 0 {
+        if self.transaction.depth() == 0 {
             let cur_db = self.current_db_cached.clone();
             self.instance.bump_db_schema_version(&cur_db);
             let new_ver = self.db_schema_ver.load(Ordering::Acquire);
             self.catalog_cache.clear(new_ver);
         } else {
-            self.tx_had_ddl = true;
+            self.transaction.mark_ddl();
         }
     }
 
@@ -1241,12 +1221,12 @@ impl Session {
             [oid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         ).map_err(|e| self.map_sqlite_err(e))?;
         if multi_step || !self.triggers_for_table_cached(oid)?.is_empty()
-            || (disable_fk && (self.trancount != 0 || !self.conn.is_autocommit()))
+            || (disable_fk && (self.transaction.depth() != 0 || !self.conn.is_autocommit()))
             || ((delete || update) && incoming)
         {
             return Err(SqlError::internal("Cannot safely suspend selected constraints for this write."));
         }
-        if self.trancount != 0 && !self.tx_sqlite_active {
+        if self.transaction.depth() != 0 && !self.transaction.storage_active() {
             self.materialize_tx_to_sqlite()?;
         }
         let verify = !delete && ((disable_check && enabled_check) || (disable_fk && enabled_fk));
@@ -1288,7 +1268,7 @@ impl Session {
         let ver = handle.load(Ordering::Acquire);
         self.db_schema_ver = handle;
         self.db_write_epoch = self.instance.db_write_epoch_handle(db_name);
-        self.tx_had_ddl = false;
+        self.transaction.catalog_refreshed();
         self.current_db_cached = db_name.to_string();
         self.current_db_lower = db_name.to_ascii_lowercase();
         self.catalog_cache = self.instance.db_catalog_cache(db_name);
@@ -1332,7 +1312,7 @@ impl Session {
 
     pub(super) fn maybe_sync_db_cache(&mut self) {
         let cur = self.instance.db_catalog_version();
-        if self.synced_db_catalog_ver != cur && self.trancount == 0 && !self.tx_sqlite_active {
+        if self.synced_db_catalog_ver != cur && self.transaction.depth() == 0 && !self.transaction.storage_active() {
             let db = self.current_db_cached.clone();
             if let Ok(ver) = self.instance.sync_db_cache_if_stale(&db, &self.conn) {
                 self.synced_db_catalog_ver = ver;
@@ -1410,7 +1390,7 @@ impl Session {
     }
 
     pub(super) fn find_table_cached(&self, schema: &str, name: &str) -> Result<Option<TableMeta>, SqlError> {
-        if self.tx_had_ddl {
+        if self.transaction.schema_changed() {
             return find_table(&self.conn, schema, name);
         }
         let cur_ver = self.db_schema_ver.load(Ordering::Acquire);
@@ -1439,7 +1419,7 @@ impl Session {
         name: &str,
         obj_type: Option<&str>,
     ) -> Result<Option<ModuleMeta>, SqlError> {
-        if self.tx_had_ddl {
+        if self.transaction.schema_changed() {
             return find_module(&self.conn, schema, name, obj_type);
         }
         let cur_ver = self.db_schema_ver.load(Ordering::Acquire);
@@ -1467,7 +1447,7 @@ impl Session {
     }
 
     pub(super) fn triggers_for_table_cached(&self, parent_object_id: i64) -> Result<Vec<TriggerMeta>, SqlError> {
-        if self.tx_had_ddl {
+        if self.transaction.schema_changed() {
             return find_triggers_for_table(&self.conn, parent_object_id);
         }
         let cur_ver = self.db_schema_ver.load(Ordering::Acquire);
@@ -1625,7 +1605,7 @@ impl Session {
     }
 
     pub fn trancount(&self) -> i32 {
-        self.trancount
+        self.transaction.depth()
     }
 
     /// Return whether `SET NOCOUNT ON` is currently active on this session.
@@ -1699,7 +1679,7 @@ impl SessionVarsView for Session {
             )),
             "SPID" => Some((SqlType::SmallInt, SqlValue::SmallInt(self.session_id as i16))),
             "ROWCOUNT" => Some((SqlType::Int, SqlValue::Int(self.rowcount))),
-            "TRANCOUNT" => Some((SqlType::Int, SqlValue::Int(self.trancount))),
+            "TRANCOUNT" => Some((SqlType::Int, SqlValue::Int(self.transaction.depth()))),
             "IDENTITY" => Some((
                 SqlType::Decimal {
                     precision: 38,
@@ -1751,13 +1731,7 @@ impl SessionVarsView for Session {
             "MICROSOFTVERSION" => Some((SqlType::Int, SqlValue::Int(0x1000_03E8_u32 as i32))),
             "XACT_STATE" => Some((
                 SqlType::SmallInt,
-                SqlValue::SmallInt(if self.xact_uncommittable {
-                    -1
-                } else if self.trancount > 0 {
-                    1
-                } else {
-                    0
-                }),
+                SqlValue::SmallInt(self.transaction.xact_state()),
             )),
             other => builtin_static_sys_var(other),
         }
@@ -1857,7 +1831,7 @@ impl SessionVarsView for Session {
     }
 
     fn cached_database_id(&self) -> Option<u32> {
-        if self.tx_had_ddl {
+        if self.transaction.schema_changed() {
             return Some(pockettsql_catalog::tde::lookup_database_id(
                 &self.conn,
                 &self.current_db_cached,
@@ -1880,7 +1854,7 @@ impl SessionVarsView for Session {
     }
 
     fn cached_find_synonym(&self, schema: &str, name: &str) -> Option<Option<String>> {
-        if self.tx_had_ddl {
+        if self.transaction.schema_changed() {
             return find_synonym(&self.conn, schema, name).ok();
         }
         let cur_ver = self.db_schema_ver.load(Ordering::Acquire);
@@ -1917,7 +1891,7 @@ impl SessionVarsView for Session {
     }
 
     fn cached_rls_policies(&self, object_id: i64) -> Option<Vec<SecurityPolicyMeta>> {
-        if self.tx_had_ddl {
+        if self.transaction.schema_changed() {
             return find_active_rls_policies(&self.conn, object_id).ok();
         }
         let cur_ver = self.db_schema_ver.load(Ordering::Acquire);
@@ -1942,7 +1916,7 @@ impl SessionVarsView for Session {
     }
 
     fn cached_table_crypto_map(&self, object_id: i64) -> Option<HashMap<String, ColumnCryptoMeta>> {
-        if self.tx_had_ddl {
+        if self.transaction.schema_changed() {
             let db_id = self.cached_database_id().unwrap_or(5);
             return pockettsql_catalog::tde::load_table_column_crypto_map(
                 &self.conn, db_id, object_id,
@@ -1973,7 +1947,7 @@ impl SessionVarsView for Session {
     }
 
     fn cached_temporal_meta(&self, object_id: i64) -> Option<Option<TemporalMeta>> {
-        if self.tx_had_ddl {
+        if self.transaction.schema_changed() {
             return find_temporal_meta(&self.conn, object_id).ok();
         }
         let cur_ver = self.db_schema_ver.load(Ordering::Acquire);
@@ -2035,21 +2009,15 @@ impl Drop for Session {
         if self.conn.is_attached() {
             if is_shard_conn_pool_enabled()
                 && self.reset_clean
-                && self.trancount == 0
-                && !self.tx_sqlite_active
+                && self.transaction.depth() == 0
+                && !self.transaction.storage_active()
             {
                 self.detach_shard_conn_if_clean();
             } else {
                 self.release_read_snapshot();
                 // Disconnect is an implicit rollback. Preserve allocated identities
                 // and release transaction locks in the same order as ROLLBACK.
-                if self.trancount > 0 {
-                    let _ = self.rollback_tx(None);
-                }
-                if self.tx_sqlite_active || !self.conn.is_autocommit() {
-                    let _ = self.conn.execute_batch("ROLLBACK");
-                    self.tx_sqlite_active = false;
-                }
+                self.disconnect_transaction();
             }
         }
         self.instance

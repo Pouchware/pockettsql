@@ -1278,32 +1278,6 @@ pub(super) fn factor_is_compiled_cacheable(f: &TableFactor) -> bool {
     }
 }
 
-pub(super) fn collect_table_names_from_set_expr<'a>(se: &'a SetExpr, out: &mut Vec<&'a ObjectName>) {
-    match se {
-        SetExpr::Query(q) => {
-            for tr in &q.from {
-                collect_table_names_from_factor(&tr.factor, out);
-                for j in &tr.joins {
-                    collect_table_names_from_factor(&j.right, out);
-                }
-            }
-        }
-        SetExpr::SetOp { left, right, .. } => {
-            collect_table_names_from_set_expr(left, out);
-            collect_table_names_from_set_expr(right, out);
-        }
-        SetExpr::Parenthesized(s) => collect_table_names_from_set_expr(&s.body, out),
-    }
-}
-
-pub(super) fn collect_table_names_from_factor<'a>(f: &'a TableFactor, out: &mut Vec<&'a ObjectName>) {
-    match f {
-        TableFactor::Table { name, .. } => out.push(name),
-        TableFactor::Derived { query, .. } => collect_table_names_from_set_expr(&query.body, out),
-        _ => {}
-    }
-}
-
 impl CachedVarDecl {
     pub(super) fn missing_argument(&self, definition: &str, sql: &str) -> SqlError {
         let name = self.orig_name.trim_start_matches('@');

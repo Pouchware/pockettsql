@@ -64,6 +64,7 @@ public sealed partial class TypedOracleTests
                 await Execute(ddl, $"CREATE UNIQUE INDEX IX_{name} ON dbo.{name}(d,k)");
                 await Write(2);
                 await Write(3);
+                await Execute(writer, "CREATE TABLE #sink(k INT)");
                 await Execute(writer, $"SET LOCK_TIMEOUT {timeout}");
                 await Execute(ddl, "BEGIN TRANSACTION");
                 try
@@ -73,6 +74,15 @@ public sealed partial class TypedOracleTests
                     foreach (var sql in new[] {
                         $"SELECT * FROM dbo.{name}",
                         $"SELECT * FROM dbo.{name} WITH (NOLOCK)",
+                        $"WITH C AS (SELECT k FROM dbo.{name}) SELECT k FROM C",
+                        $"SELECT k FROM (SELECT k FROM dbo.{name}) AS derived",
+                        $"SELECT 0 UNION ALL SELECT k FROM dbo.{name}",
+                        $"SELECT (SELECT MAX(k) FROM dbo.{name})",
+                        $"SELECT 1 WHERE EXISTS (SELECT 1 FROM dbo.{name})",
+                        $"SELECT CASE WHEN 1 IN (SELECT k FROM dbo.{name}) THEN 1 END",
+                        $"INSERT #sink SELECT k FROM dbo.{name}",
+                        $"UPDATE #sink SET k=(SELECT MAX(k) FROM dbo.{name})",
+                        $"DELETE FROM #sink WHERE EXISTS (SELECT 1 FROM dbo.{name})",
                         $"UPDATE dbo.{name} SET d=9 WHERE k=1",
                         $"DELETE FROM dbo.{name} WHERE k=2"
                     })

@@ -1,6 +1,7 @@
 pub mod ast;
 pub mod lexer;
 pub mod parser;
+mod relations;
 
 pub use ast::*;
 pub use lexer::{Span, Token, TokenKind, tokenize, tokenize_with_options};

@@ -2774,6 +2774,19 @@ fn build_parallel_group_by_plan(
     if meta.storage_rowid().ok()? != "rowid" || sqlite_ident(&meta.physical_name) != table_ident {
         return None;
     }
+    // Reordering signed sums can hide an overflowing prefix. Only split
+    // widened inputs whose worst-case total fits even without cancellation.
+    for ((item, op), out) in q.projection.iter().zip(&ops).zip(bound_columns) {
+        if !matches!(op, ParallelAggOp::Sum) { continue; }
+        let SelectItem::Expr { expr: Expr::FunctionCall { args, .. }, .. } = item else { return None };
+        let [pockettsql_parser::FunctionArg::Expr(arg)] = args.as_slice() else { return None };
+        let column = extract_simple_col_name(arg)?;
+        let input = meta.columns.iter().find(|c| c.name.eq_ignore_ascii_case(column))?;
+        if out.sql_type != SqlType::BigInt || !matches!(input.sql_type,
+            SqlType::TinyInt | SqlType::SmallInt | SqlType::Int) {
+            return None;
+        }
+    }
     let has_group_by = !q.group_by.is_empty();
     let partial_sql = if has_group_by {
         let gb_pos = bound_sql.find(" GROUP BY ")?;
@@ -3401,6 +3414,10 @@ impl Session {
         let Some(span) = max_id.checked_sub(min_id) else {
             return Ok(None);
         };
+        // At most 2^32 - 1 rows, each with magnitude at most 2^31.
+        if span >= i64::from(u32::MAX) && par.ops.iter().any(|op| matches!(op, crate::engine::ParallelAggOp::Sum)) {
+            return Ok(None);
+        }
         // Reserve space for the final work-stealing increments on all workers.
         if span < 50_000 || max_id > i64::MAX - (workers as i64 + 1) * 32_768 {
             return Ok(None);
@@ -3591,6 +3608,23 @@ impl Session {
 #[cfg(test)]
 mod parallel_gb_tests {
     use super::*;
+
+    #[test]
+    fn window_overflow_preserves_the_completed_prefix() {
+        let eng = crate::Engine::new(pockettsql_catalog::Instance::in_memory().unwrap());
+        let mut sess = eng.open_session("master", "sa").unwrap();
+        sess.execute_batch("CREATE TABLE PrefixRows(id INT PRIMARY KEY, v INT);
+            INSERT PrefixRows VALUES (1,2147483647),(2,1),(3,-1)").unwrap();
+        for op in ["SUM", "AVG"] {
+            let sql = format!("SELECT {op}(v) OVER (ORDER BY id ROWS UNBOUNDED PRECEDING) FROM PrefixRows WHERE id <= 3 ORDER BY id");
+            let entry = sess.parse_cached(&sql).unwrap();
+            let Stmt::Select(sel) = &entry.batches[0].statements[0] else { panic!() };
+            let bound = bind_select(sel, &sess.conn, &sess).unwrap();
+            let (result, err) = sess.read_bound_query(&bound).unwrap();
+            assert_eq!(err.unwrap().number, 8115);
+            assert_eq!(result.rows, vec![vec![SqlValue::Int(i32::MAX)]], "{}", bound.sql);
+        }
+    }
 
     #[test]
     fn unsafe_partials_require_serial_execution() {

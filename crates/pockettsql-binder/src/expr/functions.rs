@@ -1107,6 +1107,9 @@ fn lower_call_body(
                 ("AVG", ty) if ty.is_integer() => "tsql_avg_int",
                 ("AVG", SqlType::Money | SqlType::SmallMoney) => "tsql_avg_money",
                 ("AVG", ty) if ty.is_decimal() => "tsql_avg_decimal",
+                ("SUM", SqlType::BigInt) => "tsql_sum_bigint",
+                ("SUM", ty) if ty.is_integer() => "tsql_sum_int",
+                ("SUM", SqlType::Money | SqlType::SmallMoney) => "tsql_sum_money",
                 ("SUM", ty) if ty.is_decimal() => "tsql_sum_decimal",
                 _ => fn_upper.as_str(),
             };

@@ -3641,3 +3641,18 @@ across 17 domains. LegacyLobIdentity compares SqlClient type names, bytes,
 Unicode and NULL values. This does not verify updatable text pointers, legacy
 LOB mutation operations, all collations or bulk paths. Older databases that
 serialized these declarations as MAX cannot infer the original spelling.
+
+### Intermediate overflow and streamed failure
+
+A fitting final sum does not prove its prefixes fit. Check the accumulator
+on each step for integer and money SUM and AVG. Ordered native workers retain
+both prefix extrema and translate them by the preceding worker's sum. Raw
+rowid partitioning requires a widened bound that fits for any traversal order.
+The inline TDS batch now consumes the same output stream as the worker so
+complete rows before a projection error survive.
+
+AggregateOverflow checks values emitted before 8115, class 16, state 2 for
+INT, BIGINT, MONEY and NUMERIC(38,0) on 2022 and 2025. Only the ordered window
+has a specified input order. The scalar case records observed behavior for
+this indexed fixture. Investigate eager join preaggregation, alternate scan
+orders, removal from sliding frames and arithmetic session settings separately.

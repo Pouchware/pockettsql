@@ -3003,3 +3003,11 @@ therefore differs from a heap with only that secondary index. Keep
 allocation retention independent of whether sorting is needed. Eighteen
 live layouts and batch configurations passed per version. Filtered,
 omitted and conversion-dependent ordering remain limited.
+
+### Index id reuse after DROP
+
+Creating ids 2 and 3, dropping 2 and adding another index yielded 2
+on both references, while MAX+1 yielded 4 locally. CREATE INDEX and
+ALTER TABLE ADD UNIQUE now take the first free id above 1 without
+renumbering live keys. Ten live index layouts passed on each version.
+Legacy nonclustered keys already occupying id 1 remain a migration gap.

@@ -2444,3 +2444,14 @@ procedure and 8178 state 1 for sp_executesql. Test both name positions,
 cold and warm binding, absence of writes and valid retries. These results
 cover ordinary scalar declarations. Optional, alias and TVP interactions
 need additional differential checks.
+
+### Diagnostic ordering after a partial SELECT
+
+SqlClient must observe ERROR before DONE for uncaught projection errors.
+An early DONE made ReadAsync return false in three seeded arithmetic
+campaigns and one deterministic group. Distinguish projection errors
+from independent errors in a subsequent statement. Both buffered and
+streamed writers now use the same rule. Recursive CTE output metadata
+is nullable regardless of the anchor on both live versions. The final
+typed run passed 56 of 57 groups per version. OrderedWorkloads still
+differed at 18 positions, including ordering, identity and diagnostics.

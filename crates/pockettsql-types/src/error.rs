@@ -6,6 +6,7 @@ use thiserror::Error;
 pub enum ErrorOrigin {
     Engine,
     Dml,
+    Projection,
     RaiseError,
     Throw,
 }

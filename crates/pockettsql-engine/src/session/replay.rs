@@ -71,6 +71,21 @@ impl Session {
         // control must retain its own BEGIN, savepoints and COMMIT.
         let result = if parsed.has_write && !self.implicit_transactions && local_batch(&parsed) {
             self.with_replica_boundary(|s| s.execute_unit(sql, restore))
+        } else if let Some((db, seq)) = restore
+            && self.current_db().eq_ignore_ascii_case(db)
+            && self.has_terminal_commit(&parsed, |stmt| matches!(stmt, Stmt::NoOp))
+        {
+            // Only a terminal outer COMMIT can safely acknowledge the entry.
+            self.restore_at_commit = Some(seq);
+            let outcome = self.execute_unit(sql, None);
+            let skipped = self.restore_at_commit.take().is_some();
+            if outcome.is_ok() && skipped {
+                Err(SqlError::internal(
+                    "Restore did not reach the expected COMMIT",
+                ))
+            } else {
+                outcome
+            }
         } else {
             self.execute_unit(sql, restore)
         };
@@ -178,18 +193,23 @@ impl Session {
         {
             return false;
         }
+        if (self.journal.writes || parsed.has_write)
+            && self.has_terminal_commit(parsed, read_only_tail)
+        {
+            self.journal.final_request = Some(sql.to_owned());
+            return true;
+        }
+        false
+    }
+
+    fn has_terminal_commit(&self, parsed: &ParsedBatchEntry, tail: fn(&Stmt) -> bool) -> bool {
         let mut depth = self.trancount;
         let mut statements = parsed.batches.iter().flat_map(|b| &b.statements);
         while let Some(stmt) = statements.next() {
             match stmt {
                 Stmt::BeginTran { .. } => depth += 1,
                 Stmt::CommitTran { .. } if depth > 1 => depth -= 1,
-                Stmt::CommitTran { .. } if depth == 1 && statements.clone().all(read_only_tail) => {
-                    if self.journal.writes || parsed.has_write {
-                        self.journal.final_request = Some(sql.to_owned());
-                        return true;
-                    }
-                }
+                Stmt::CommitTran { .. } if depth == 1 => return statements.all(tail),
                 Stmt::SaveTran { .. } if depth > 0 => {}
                 _ if local_statement(stmt)
                     && (depth > 0 || !crate::engine::stmt_contains_write(stmt)) => {}
@@ -287,6 +307,16 @@ mod tests {
 
     #[test]
     fn local_writes_and_restore_position_commit_together() {
+        for sql in [
+            "INSERT t VALUES(1)",
+            "BEGIN TRAN; INSERT t VALUES(1); COMMIT",
+            "BEGIN TRAN; BEGIN TRAN; INSERT t VALUES(1); COMMIT\nGO\nCOMMIT",
+        ] {
+            check_position(sql);
+        }
+    }
+
+    fn check_position(sql: &str) {
         let engine = Engine::new(Instance::in_memory().unwrap());
         let mut s = engine.open_session("master", "sa").unwrap();
         s.execute_batch("CREATE TABLE t(i INT)").unwrap();
@@ -297,7 +327,6 @@ mod tests {
             )
             .unwrap();
         s.set_replay_mode(true);
-        let sql = "INSERT t VALUES(1)";
         let err = s.apply_unit(sql, Some(("master", 4))).unwrap_err();
         assert!(err.message.contains("Invalid restore sequence"), "{err:?}");
         s.apply_unit(sql, Some(("master", 5))).unwrap();

@@ -97,11 +97,29 @@ impl Session {
         Ok(())
     }
 
-    pub fn apply_follower_unit(&mut self, sql: &str, receipt: [u8; 32]) -> Result<(), SqlError> {
-        self.apply_unit(
-            sql,
-            Some((&self.current_db(), Checkpoint::Follower(receipt))),
-        )
+    /// Only single-database units with an atomic storage boundary can
+    /// attest to durable completion. Mixed batches still execute normally.
+    pub fn apply_follower_unit(
+        &mut self,
+        sql: &str,
+        receipt: Option<[u8; 32]>,
+    ) -> Result<bool, SqlError> {
+        let parsed = self.parse_cached(sql)?;
+        let atomic = self.local_replay(&parsed) || self.terminal_replay(&parsed);
+        let db = self.current_db();
+        let checkpoint = receipt
+            .filter(|_| atomic)
+            .map(|id| (db.as_str(), Checkpoint::Follower(id)));
+        self.apply_parsed_unit(sql, checkpoint, &parsed)?;
+        Ok(atomic)
+    }
+
+    fn local_replay(&self, parsed: &ParsedBatchEntry) -> bool {
+        parsed.has_write && !self.implicit_transactions && local_batch(parsed)
+    }
+
+    fn terminal_replay(&self, parsed: &ParsedBatchEntry) -> bool {
+        self.has_terminal_commit(parsed, |stmt| matches!(stmt, Stmt::NoOp))
     }
 
     /// Apply one complete journal entry. A normal client can consume result
@@ -115,6 +133,16 @@ impl Session {
         sql: &str,
         restore: Option<(&str, Checkpoint)>,
     ) -> Result<(), SqlError> {
+        let parsed = self.parse_cached(sql)?;
+        self.apply_parsed_unit(sql, restore, &parsed)
+    }
+
+    fn apply_parsed_unit(
+        &mut self,
+        sql: &str,
+        restore: Option<(&str, Checkpoint)>,
+        parsed: &ParsedBatchEntry,
+    ) -> Result<(), SqlError> {
         if !self.archiving_suppressed
             || !self.replication_suppressed
             || self.pending_bulk.is_some()
@@ -123,14 +151,13 @@ impl Session {
         {
             return Err(SqlError::internal("Replay requires an idle replay session"));
         }
-        let parsed = self.parse_cached(sql)?;
         // Match the private boundary used by the leader. Explicit transaction
         // control must retain its own BEGIN, savepoints and COMMIT.
-        let result = if parsed.has_write && !self.implicit_transactions && local_batch(&parsed) {
+        let result = if self.local_replay(parsed) {
             self.with_replica_boundary(|s| s.execute_unit(sql, restore))
         } else if let Some((db, checkpoint)) = restore
             && self.current_db().eq_ignore_ascii_case(db)
-            && self.has_terminal_commit(&parsed, |stmt| matches!(stmt, Stmt::NoOp))
+            && self.terminal_replay(parsed)
         {
             // Only a terminal outer COMMIT can safely acknowledge the entry.
             self.checkpoint_at_commit = Some(checkpoint);

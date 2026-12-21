@@ -1456,8 +1456,10 @@ Raft prefix before applying any SQL. Entries execute sequentially. Each
 database records a receipt on its last entry in the group. The receipt
 binds the attempt, ordered entries (term, index, local flag, database and
 SQL) and final database index. Local DML and terminal transactions store
-this receipt in the same SQLite transaction as the rows. Other successful
-batches record it afterwards, leaving a possible manual recovery window.
+this receipt in the same SQLite transaction as the rows. Mixed batches, including
+CREATE DATABASE followed by USE, run without attesting to their completion.
+They suppress later receipts in the same group so an interrupted group
+still requires manual recovery.
 
 Startup validates the log and checks every required receipt before updating
 last_applied and clearing pending state in one Raft store transaction.
@@ -1466,5 +1468,7 @@ attempts, pending leader votes and snapshot interruptions still require
 explicit recovery. This assumes the original coherent data directory and
 serialized application. Receipts cannot validate external data changes
 or separately restored files. Tests reopen both stores after simulating an
-interruption with two databases. Process-kill and power-loss injection,
-large batch cost and leader-side recovery remain open.
+interruption with two databases. A subprocess test aborts the final
+Raft metadata write, exits without closing SQLite, restarts the node and
+retransmits the RPC. Power-loss injection, large batch cost and leader-side
+recovery remain open.

@@ -2682,3 +2682,10 @@ local table path matched both live servers for simultaneous conflicts and
 a self-reading SELECT with two custom identities. Trigger projections,
 synonyms, temporary tables and statement failures other than uniqueness
 still require separate allocation checks.
+
+Input snapshots also cover scalar subqueries inside VALUES. Without this
+boundary a second COUNT over the target saw the first row of the same
+INSERT. Materialize relation-reading inputs before any assignment using
+the binder's nested SELECT signal. Both references passed all ten named
+scenarios. SqlClient additionally compared parameterized competing errors,
+transaction state, affected rows and the two tables after a rollback.

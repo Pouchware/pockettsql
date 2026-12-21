@@ -111,6 +111,13 @@ pub fn scenarios() -> Vec<Scenario> {
             ]],
         },
         Scenario {
+            name: "err_parity_named_output_scalar_snapshot",
+            setup: "CREATE TABLE ScalarSrc(k INT); CREATE TABLE ScalarDest(k INT); INSERT ScalarSrc VALUES(9);",
+            query: "INSERT ScalarSrc OUTPUT inserted.k INTO ScalarDest VALUES((SELECT COUNT(*) FROM ScalarSrc)),((SELECT COUNT(*) FROM ScalarSrc));
+                SELECT COUNT(*),MIN(k),MAX(k) FROM ScalarDest;",
+            expected_rows: vec![vec!["2","1","1"]],
+        },
+        Scenario {
             name: "err_parity_named_output_self_read",
             setup: "CREATE TABLE FlowSrc(id INT IDENTITY(10,2), k INT); CREATE TABLE FlowDest(id INT IDENTITY(30,5), k INT);",
             query: "INSERT FlowSrc OUTPUT inserted.k+10 INTO FlowDest(k) VALUES(1),(2);

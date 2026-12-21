@@ -258,6 +258,7 @@ impl Session {
                 }
                 let saved_vars = std::mem::replace(&mut self.vars, dummy_vars);
 
+                let before_bind = self.attachment_epoch.get();
                 let bind_attempt = (|| -> Result<Option<Arc<CompiledSelectPlan>>, SqlError> {
                     let (sel_rw, mstvf_temps) = self.materialize_mstvfs_in_select(sel)?;
                     if sel_rw.is_some() {
@@ -283,7 +284,8 @@ impl Session {
                         }
                     }
                     let bound = bind_select(exec_sel, &self.conn, self)?;
-                    if bound.has_volatile_sysvar
+                    if self.attachment_epoch.get() != before_bind
+                        || bound.has_volatile_sysvar
                         || bound.params.len() > 64
                         || bound.columns.iter().any(|c| c.crypto_meta.is_some())
                     {
@@ -749,59 +751,11 @@ impl Session {
                 {
                     return Ok(None);
                 }
-                let has_cdc_ct_ae: i64 = self
-                    .conn
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM __sys_ct_tables WHERE object_id = ?1) \
-                         OR EXISTS(SELECT 1 FROM __sys_cdc_tables WHERE source_object_id = ?1) \
-                         OR EXISTS(SELECT 1 FROM __sys_column_encryption WHERE object_id = ?1)",
-                        params![tm.object_id],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or(0);
-                if has_cdc_ct_ae != 0 {
+                let Some(target) = self.simple_write_target(tm.object_id)? else {
                     return Ok(None);
-                }
-                let has_disabled_constraint: i64 = self
-                    .conn
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM __sys_check_constraints WHERE parent_object_id = ?1 AND is_disabled = 1) \
-                         OR EXISTS(SELECT 1 FROM __sys_fks WHERE (parent_object_id = ?1 OR referenced_object_id = ?1) AND is_disabled = 1)",
-                        params![tm.object_id],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or(1);
-                if has_disabled_constraint != 0 {
-                    return Ok(None);
-                }
-                let (phys, filegroup): (String, String) = self
-                    .conn
-                    .query_row(
-                        "SELECT physical_name, COALESCE(filegroup, 'PRIMARY') FROM __sys_tables WHERE object_id = ?1 LIMIT 1",
-                        params![tm.object_id],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .map_err(|e| self.map_sqlite_err(e))?;
-                let bare_phys = phys.split_once('.').map(|(_, b)| b).unwrap_or(&phys);
-                let has_sqlite_triggers: i64 = self
-                    .conn
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND LOWER(tbl_name) = LOWER(?1))",
-                        params![bare_phys],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or(1);
-                if has_sqlite_triggers != 0 {
-                    return Ok(None);
-                }
-                let has_fks: i64 = self
-                    .conn
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM __sys_fks WHERE parent_object_id = ?1 OR referenced_object_id = ?1)",
-                        params![tm.object_id],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or(1);
+                };
+                let filegroup = target.filegroup;
+                let allow_coordinator = !target.has_foreign_keys;
 
                 let pdef_decls = if pdef_trimmed.is_empty() {
                     None
@@ -827,6 +781,7 @@ impl Session {
                 let saved_vars = std::mem::replace(&mut self.vars, dummy_vars);
 
                 let cur_db = self.current_db_cached.clone();
+                let before_bind = self.attachment_epoch.get();
                 let bind_attempt = (|| -> Result<Option<Arc<CompiledWritePlan>>, SqlError> {
                     let bound = match &batches[0].statements[0] {
                         Stmt::Insert(ins) => bind_insert(ins, &self.conn, self)?,
@@ -842,14 +797,14 @@ impl Session {
                     ).map_err(|e| self.map_sqlite_err(e))? {
                         return Ok(None);
                     }
-                    if bound.has_volatile_sysvar
+                    if self.attachment_epoch.get() != before_bind
+                        || bound.has_volatile_sysvar
                         || bound.params.len() > 64
                         || !bound.output_columns.is_empty()
                         || bound.sql.contains(" RETURNING ")
                         || bound.sql.contains("\"__temp_")
                         || bound.sql.contains("\"__tmp_")
                         || bound.sql.contains("\"#")
-                        || bound.sql.contains("\"__db_")
                         || bound.sql.contains("tsql_next_seq")
                         || bound.sql.contains("tsql_get_var")
                     {
@@ -889,7 +844,7 @@ impl Session {
                             } else {
                                 bound.sql.clone()
                             };
-                            (Arc::from(exec_sql), Some(path), has_fks == 0)
+                            (Arc::from(exec_sql), Some(path), allow_coordinator)
                         } else {
                             (Arc::from(bound.sql.as_str()), None, false)
                         };

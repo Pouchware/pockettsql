@@ -1551,19 +1551,16 @@ impl Session {
             || !self.attached_dbs.borrow().is_empty()
             || bound.sql.contains("\"__temp_")
             || bound.sql.contains("\"#")
-            || bound.sql.contains("\"__db_")
         {
             return None;
         }
         let oid = self.current_dml_target_oid?;
-        let phys: String = self
-            .conn
-            .query_row(
-                "SELECT physical_name FROM __sys_tables WHERE object_id = ?1 LIMIT 1",
-                params![oid],
-                |r| r.get(0),
-            )
-            .ok()?;
+        // Any unproven precondition falls back to execution on this connection.
+        let target = self.simple_write_target(oid).ok()??;
+        if target.has_foreign_keys || !target.filegroup.eq_ignore_ascii_case("PRIMARY") {
+            return None;
+        }
+        let phys = target.physical;
         if phys.contains("__temp_") {
             return None;
         }
@@ -1578,17 +1575,6 @@ impl Session {
             params![&phys], |row| row.get(0)
         ).ok()?;
         if constrained {
-            return None;
-        }
-        let has_sqlite_trig: bool = self
-            .conn
-            .query_row(
-                "SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND tbl_name = ?1 LIMIT 1",
-                params![&phys],
-                |_| Ok(true),
-            )
-            .unwrap_or(false);
-        if has_sqlite_trig {
             return None;
         }
         let has_fk = {

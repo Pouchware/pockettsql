@@ -1439,7 +1439,11 @@ uncaught statement errors before a later COMMIT and rolls back unfinished
 transactions. Tests retry failed entries on the same session across GO,
 duplicate keys and missing COMMIT.
 
-Explicit SQL COMMIT still precedes archive position advancement. DDL,
+For a single explicit transaction with a terminal outer COMMIT, restore
+advances its position in that transaction before the storage commit.
+The stale-position retry test covers nested BEGIN and GO as well. The
+classifier shares the leader's statement checks but excludes trailing
+queries that could fail after COMMIT. Transactions with trailing queries, DDL,
 mixed transaction boundaries, identity allocation and the separate Raft
 applied index require further crash and retry testing. Leader-side capture
 of partially successful statements needs a policy for preserving actual

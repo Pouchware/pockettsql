@@ -2714,3 +2714,22 @@ with different inputs now matches all messages, error triples and persisted
 count on both versions. All 73 SqlClient groups and seven performance tests
 passed. Single-row RPC key text, cached plans under concurrent schema
 changes and the cost of falling back for successful key updates need probes.
+
+### Single-row conflict diagnostics and queued completion
+
+A reused SqlCommand inserting (n,k) into a UNIQUE(k,n) table lost the
+conflicting tuple even though the write failed with 2627. A detached
+group-commit session could also panic during catalog lookup. The engine
+now owns completion, reacquires the connection on SQLite failure and
+uses the failed request's parameters. A plan stores only a read-only
+projection of primitive inputs with assignment conversions. Computed
+inputs such as @v+1 need the actual candidate row, so keyed writes
+requiring observation go through the dispatcher. This avoids rerunning
+user expressions and replaces parsing of lowered SQL for key hints.
+
+Both primitive and computed variants failed before their respective
+changes on SQL Server 2022 and 2025 comparisons. All 73 SqlClient groups
+passed on both after the changes, including exact SqlError sequences and
+row counts. Detached group commit has a local regression test. Omitted
+key columns supplied by defaults, masked keys, concurrent schema changes,
+and throughput on computed inserts require separate verification.

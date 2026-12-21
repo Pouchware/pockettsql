@@ -2,6 +2,16 @@ use super::from::{lower_table_factor, lower_table_ref, select_body_has_into};
 use super::select::{collect_rls_predicates, lower_ctes_into_prefix};
 use super::*;
 
+/// Only these operands can be projected for diagnostics without re-running
+/// user expressions. Schema-specific restrictions are checked during binding.
+pub fn simple_insert_operands(stmt: &InsertStmt) -> bool {
+    let InsertSource::Values(rows) = &stmt.source else { return false };
+    let [row] = rows.as_slice() else { return false };
+    stmt.top.is_none() && stmt.output.is_none()
+        && row.iter().all(|e| matches!(e, Expr::Null | Expr::Int(_) | Expr::Bool(_)
+            | Expr::Float(_) | Expr::String { .. } | Expr::Binary(_) | Expr::Var(_)))
+}
+
 /// SQLite silently chooses between duplicate targets. Reject them at
 /// binding even when a predicate, TOP or MERGE branch selects no rows.
 pub fn validate_write_columns<'a>(names: impl ExactSizeIterator<Item = &'a String> + Clone) -> Result<(), SqlError> {
@@ -109,11 +119,9 @@ pub fn bind_insert_with_identity(
     let single_input = if let InsertSource::Values(rows) = &stmt.source
         && let [row] = rows.as_slice()
         && row.len() == target_cols.len()
-        && stmt.top.is_none() && stmt.output.is_none()
+        && simple_insert_operands(stmt)
         && enc_cols.is_empty() && !ctx.reads_relation
         && target_cols.iter().all(|c| c.masking_function.is_none())
-        && row.iter().all(|e| matches!(e, Expr::Null | Expr::Int(_) | Expr::Bool(_)
-            | Expr::Float(_) | Expr::String { .. } | Expr::Binary(_) | Expr::Var(_)))
     {
         source.as_ref().map(|sql| std::sync::Arc::new(SingleInsertInput {
             object_id: meta.object_id,

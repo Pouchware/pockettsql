@@ -322,3 +322,67 @@ fn failed_bulk_replays_only_the_consumed_identity_range() {
         }
     }
 }
+
+#[test]
+fn typed_defaults_survive_reopen_and_failed_bulk_does_not_store_invalid_cells() {
+    let dir = std::env::temp_dir().join(format!("pql_bulk_defaults_{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    {
+        let engine = Engine::new(Instance::open_dir(&dir).unwrap());
+        let mut s = engine.open_session("master", "sa").unwrap();
+        s.execute_batch(
+            "CREATE TABLE Payload(id int PRIMARY KEY,
+            amount decimal(24,6) DEFAULT 9007199254740993.123456,
+            label char(5) DEFAULT 'a', payload binary(4) DEFAULT 0x1234,
+            qty tinyint NULL CONSTRAINT qty_default DEFAULT 256)",
+        )
+        .unwrap();
+    }
+    {
+        let engine = Engine::new(Instance::open_dir(&dir).unwrap());
+        let mut s = engine.open_session("master", "sa").unwrap();
+        s.execute_batch("INSERT BULK Payload(id int, qty tinyint)")
+            .unwrap();
+        let columns = ["id".to_owned(), "qty".to_owned()];
+        let input = vec![
+            vec![SqlValue::Int(1), SqlValue::TinyInt(7)],
+            vec![SqlValue::Int(2), SqlValue::Null],
+        ];
+        assert_eq!(
+            s.execute_bulk_rows(&columns, input.clone())
+                .unwrap_err()
+                .number,
+            220
+        );
+        assert!(rows(s.execute_batch("SELECT id FROM Payload").unwrap()).is_empty());
+        s.execute_batch("INSERT BULK Payload(id int, qty tinyint) WITH (KEEP_NULLS)")
+            .unwrap();
+        assert_eq!(s.execute_bulk_rows(&columns, input).unwrap(), 2);
+    }
+    {
+        let engine = Engine::new(Instance::open_dir(&dir).unwrap());
+        let mut s = engine.open_session("master", "sa").unwrap();
+        let stored = rows(
+            s.execute_batch("SELECT id,amount,label,payload,qty FROM Payload ORDER BY id")
+                .unwrap(),
+        );
+        let amount = pockettsql_types::SqlDecimal::parse("9007199254740993.123456").unwrap();
+        let expected = |id, qty| {
+            vec![
+                SqlValue::Int(id),
+                SqlValue::Decimal(amount),
+                SqlValue::String("a    ".into()),
+                SqlValue::Binary(vec![0x12, 0x34, 0, 0]),
+                qty,
+            ]
+        };
+        assert_eq!(
+            stored,
+            vec![
+                expected(1, SqlValue::TinyInt(7)),
+                expected(2, SqlValue::Null)
+            ]
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -224,7 +224,7 @@ pub fn sqlite_value_to_sql_value(
     }
 }
 
-mod hex {
+pub(crate) mod hex {
     pub fn encode_upper(b: &[u8]) -> String {
         let mut s = String::with_capacity(b.len() * 2);
         for byte in b {

@@ -380,7 +380,7 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
             None => (0i64, 1, 1),
         };
         let collation = resolved[idx].collation;
-        let default_str = catalog_default(col.default.as_ref(), col_ty, conn)?;
+        let default_str = catalog_default(col.default.as_ref(), conn)?;
         let (prec, scale) = col_ty.precision_and_scale();
 
         let (enc_type, enc_type_desc, enc_alg, enc_cek_id) = match &col.encrypted_with {
@@ -1050,8 +1050,9 @@ fn build_column_sql_with_scope_named(
         parts.push("UNIQUE".into());
     }
     if let Some(def_expr) = &col.default {
-        if let Some(def_sql) = lower_default_expr(def_expr, &eff_ty, conn)? {
-            parts.push(format!("DEFAULT ({def_sql})"));
+        if !matches!(def_expr, Expr::NextValueFor(_)) {
+            let default = bind_default_expr(def_expr, conn)?;
+            parts.push(format!("DEFAULT ({})", default.sql));
         }
     } else if col.is_row_start {
         parts.push("DEFAULT (tsql_getutcdate())".into());
@@ -1187,6 +1188,7 @@ pub(super) fn inline_ddl_params(sql: &str, params: &[SqlValue]) -> String {
             SqlValue::Real(f) => f.to_string(),
             SqlValue::Float(f) => f.to_string(),
             SqlValue::Decimal(d) => format!("'{}'", d),
+            SqlValue::Binary(bytes) => format!("X'{}'", crate::lower::hex::encode_upper(bytes)),
             SqlValue::String(s) => format!("'{}'", s.replace('\'', "''")),
             SqlValue::Date(d) => format!("'{}'", d.format("%Y-%m-%d")),
             SqlValue::DateTime2(dt) => format!("'{}'", dt.format("%Y-%m-%d %H:%M:%S%.3f")),
@@ -1227,62 +1229,37 @@ fn replace_param_placeholder(sql: &str, needle: &str, replacement: &str) -> Stri
     res
 }
 
-fn catalog_default(expr: Option<&Expr>, ty: &SqlType, conn: &Connection) -> Result<Option<String>, SqlError> {
+fn catalog_default(expr: Option<&Expr>, conn: &Connection) -> Result<Option<String>, SqlError> {
     match expr {
         None => Ok(None),
         Some(Expr::NextValueFor(obj)) => Ok(Some(format!("NEXT VALUE FOR {}.{}",
             obj.schema_name().unwrap_or("dbo"), obj.table_name()))),
-        Some(expr) => lower_default_expr(expr, ty, conn)?
-            .map(|sql| Some(format!("__SQL__:{sql}")))
-            .ok_or_else(|| SqlError::internal("Unsupported column default expression.")),
+        Some(expr) => {
+            let bound = bind_default_expr(expr, conn)?;
+            // Keep the operand type until DML binding. Runtime storage classes
+            // cannot distinguish a decimal literal from a quoted string.
+            Ok(Some(format!("__BOUND__:{}:{}", bound.sql_type.serialize_spec(), bound.sql)))
+        }
     }
 }
 
-pub(super) fn lower_default_expr(
-    expr: &Expr,
-    target_ty: &SqlType,
-    conn: &Connection,
-) -> Result<Option<String>, SqlError> {
-    match expr {
-        Expr::Int(s) => Ok(Some(if target_ty.is_decimal() {
-            format!("'{s}'")
-        } else {
-            s.clone()
-        })),
-        Expr::Float(s) => Ok(Some(if target_ty.is_decimal() {
-            format!("'{s}'")
-        } else {
-            s.clone()
-        })),
-        Expr::Bool(b) => Ok(Some(if *b { "1".into() } else { "0".into() })),
-        Expr::String { value, .. } => {
-            let esc = value.replace('\'', "''");
-            Ok(Some(format!("'{esc}'")))
-        }
-        Expr::Null => Ok(Some("NULL".into())),
-        Expr::NextValueFor(_) => Ok(None),
-        Expr::FunctionCall { name, .. } => {
-            let up = name.table_name().to_ascii_uppercase();
-            match up.as_str() {
-                "GETDATE" | "SYSDATETIME" => Ok(Some("tsql_getdate()".into())),
-                "GETUTCDATE" | "SYSUTCDATETIME" => Ok(Some("tsql_getutcdate()".into())),
-                "SYSDATETIMEOFFSET" => Ok(Some("tsql_sysdatetimeoffset()".into())),
-                "NEWID" | "NEWSEQUENTIALID" => Ok(Some("tsql_newid()".into())),
-                _ => lower_ddl_expr(expr, conn, &DdlScope::default()).map(Some),
-            }
-        }
-        Expr::Ident(id)
-            if id.eq_ignore_ascii_case("USER")
-                || id.eq_ignore_ascii_case("CURRENT_USER")
-                || id.eq_ignore_ascii_case("SESSION_USER") =>
-        {
-            Ok(Some("'dbo'".into()))
-        }
-        Expr::Ident(id) if id.eq_ignore_ascii_case("SYSTEM_USER") => {
-            Ok(Some("tsql_suser_sname()".into()))
-        }
-        _ => lower_ddl_expr(expr, conn, &DdlScope::default()).map(Some),
+fn bind_default_expr(expr: &Expr, conn: &Connection) -> Result<crate::expr::BoundExpr, SqlError> {
+    let special = match expr {
+        Expr::FunctionCall { name, args, .. } if args.is_empty() && name.table_name().eq_ignore_ascii_case("NEWSEQUENTIALID") =>
+            Some(("tsql_newid()", SqlType::UniqueIdentifier)),
+        Expr::Ident(id) if id.eq_ignore_ascii_case("USER") || id.eq_ignore_ascii_case("CURRENT_USER")
+            || id.eq_ignore_ascii_case("SESSION_USER") => Some(("'dbo'", SqlType::NVarChar(Some(128)))),
+        Expr::Ident(id) if id.eq_ignore_ascii_case("SYSTEM_USER") =>
+            Some(("tsql_suser_sname()", SqlType::NVarChar(Some(128)))),
+        _ => None,
+    };
+    if let Some((sql, sql_type)) = special {
+        return Ok(crate::expr::BoundExpr { sql: sql.into(), sql_type, nullable: false });
     }
+    let mut ctx = BindContext::new(conn, &EmptySessionVars);
+    let mut bound = lower_expr(expr, &mut ctx, &[])?;
+    bound.sql = inline_ddl_params(&bound.sql, &ctx.params);
+    Ok(bound)
 }
 
 pub(super) fn ref_action_sql(act: ReferentialAction) -> &'static str {

@@ -1670,3 +1670,13 @@ stable representative. Conflict numbers and states, UNION ALL with
 incompatible implicit labels, and nested expressions still need live
 verification. Equal-priority incompatible names currently fail during
 binding even where a later COLLATE might resolve them.
+
+### Ordering by a hidden text key
+
+ORDER BY appended a default comparison to direct column references when
+the key did not appear in the result. This reversed the order of Z and a
+for a BIN2 column. Preserve the bound column comparison for direct names
+and qualified references. Local fixtures cover base tables, derived tables,
+CTEs, TOP, WITH TIES, DESC, explicit overrides and OFFSET/FETCH.
+Computed sort expressions still need explicit propagation of their result
+collation. Live ordering checks remain pending.

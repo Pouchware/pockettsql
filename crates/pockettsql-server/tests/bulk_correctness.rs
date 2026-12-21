@@ -247,3 +247,34 @@ fn bulk_generated_identity_preserves_key_order_across_archive_chunks() {
     assert_eq!(rows(s.execute_batch(check).unwrap()), expected);
     assert_eq!(rows(r.execute_batch(check).unwrap()), expected);
 }
+
+#[test]
+fn clustered_order_survives_reopen_and_nonclustered_key_binding() {
+    let dir = std::env::temp_dir().join(format!("pql-bulk-layout-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    {
+        let engine = Engine::new(Instance::open_dir(&dir).unwrap());
+        let mut s = engine.open_session("master", "sa").unwrap();
+        s.execute_batch(
+            "CREATE TABLE Layout(seq INT IDENTITY PRIMARY KEY NONCLUSTERED,
+                k INT NOT NULL, CONSTRAINT layout_order UNIQUE CLUSTERED(k DESC));
+             CREATE TABLE Child(parent_id INT REFERENCES Layout(seq));"
+        ).unwrap();
+    }
+    {
+        let engine = Engine::new(Instance::open_dir(&dir).unwrap());
+        let mut s = engine.open_session("master", "sa").unwrap();
+        let keys = rows(s.execute_batch(
+            "SELECT key_index_id FROM sys.foreign_keys WHERE parent_object_id=OBJECT_ID('dbo.Child')"
+        ).unwrap());
+        assert_eq!(keys, [vec![SqlValue::Int(2)]]);
+        s.execute_batch("INSERT BULK Layout(k INT)").unwrap();
+        let batch = [1, 3, 2].into_iter().map(|k| vec![SqlValue::Int(k)]).collect();
+        s.execute_bulk_rows(&["k".into()], batch).unwrap();
+        let actual = rows(s.execute_batch("SELECT k FROM Layout ORDER BY seq").unwrap());
+        assert_eq!(actual, [3, 2, 1].map(|k| vec![SqlValue::Int(k)]));
+        let err = s.execute_batch("CREATE CLUSTERED INDEX extra ON Layout(k)").unwrap_err();
+        assert_eq!(err.number, 1902);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

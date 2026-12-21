@@ -2992,3 +2992,14 @@ column rows. A local reopen test checks a nonclustered FK target, a
 descending clustered constraint and duplicate cluster rejection.
 Unverified areas include index id reuse, legacy id 1 collisions,
 temp tables, and full fidelity of ALTER INDEX operations.
+
+### Multiple index bulk order
+
+Supersedes the earlier single-index limitation. In the tested cases a
+clustered key governs identity order. Without one, a sole unique index
+orders the input while multiple unique indexes preserve input order.
+A primary key on the generated identity plus a secondary unique index
+therefore differs from a heap with only that secondary index. Keep
+allocation retention independent of whether sorting is needed. Eighteen
+live layouts and batch configurations passed per version. Filtered,
+omitted and conversion-dependent ordering remain limited.

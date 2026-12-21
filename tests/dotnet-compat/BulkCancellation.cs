@@ -193,7 +193,13 @@ public sealed partial class TypedOracleTests
     [InlineData("", "CREATE INDEX ix ON")]
     [InlineData("", "CREATE UNIQUE INDEX ix ON")]
     [InlineData("", "CREATE UNIQUE INDEX ix ON", "DESC")]
-    public async Task BulkIdentityAssignment(string key, string index = "", string direction = "ASC")
+    [InlineData("UNIQUE", "", "ASC", true)]
+    [InlineData("", "CREATE UNIQUE INDEX ix ON", "DESC", true)]
+    [InlineData("PRIMARY KEY", "", "ASC", false, "UNIQUE")]
+    [InlineData("UNIQUE", "", "ASC", false, "UNIQUE")]
+    [InlineData("UNIQUE", "", "ASC", false, "PRIMARY KEY NONCLUSTERED")]
+    [InlineData("", "CREATE UNIQUE INDEX ix ON", "DESC", false, "UNIQUE")]
+    public async Task BulkIdentityAssignment(string key, string index = "", string direction = "ASC", bool identityPrimary = false, string identityIndex = "")
     {
         var cs = ReferenceConnection();
         if (cs == null) return;
@@ -203,7 +209,8 @@ public sealed partial class TypedOracleTests
             await using var conn = new SqlConnection(connectionString);
             await conn.OpenAsync();
             if (reference) await VerifyReference(conn);
-            await Execute(conn, $"CREATE TABLE dbo.{name}(id int NOT NULL {key}, seq int IDENTITY(1,1))");
+            var identityKey = identityPrimary ? "PRIMARY KEY" : identityIndex;
+            await Execute(conn, $"CREATE TABLE dbo.{name}(id int NOT NULL {key}, seq int IDENTITY(1,1) {identityKey})");
             try
             {
                 if (index.Length > 0) await Execute(conn, $"{index} dbo.{name}(id {direction})");
@@ -228,7 +235,10 @@ public sealed partial class TypedOracleTests
     [Theory]
     [InlineData(0)]
     [InlineData(3)]
-    public async Task BulkIdentityAssignmentComposite(int batchSize)
+    [InlineData(0, "PRIMARY KEY")]
+    [InlineData(0, "PRIMARY KEY NONCLUSTERED")]
+    [InlineData(0, "UNIQUE")]
+    public async Task BulkIdentityAssignmentComposite(int batchSize, string secondary = "")
     {
         var cs = ReferenceConnection();
         if (cs == null) return;
@@ -238,7 +248,7 @@ public sealed partial class TypedOracleTests
             await using var conn = new SqlConnection(connectionString);
             await conn.OpenAsync();
             if (reference) await VerifyReference(conn);
-            await Execute(conn, $"CREATE TABLE dbo.{name}(seq int IDENTITY(100,-3), id bigint NOT NULL, label nvarchar(20) NOT NULL)");
+            await Execute(conn, $"CREATE TABLE dbo.{name}(seq int IDENTITY(100,-3), id bigint NOT NULL {secondary}, label nvarchar(20) NOT NULL)");
             try
             {
                 await Execute(conn, $"CREATE UNIQUE INDEX ix ON dbo.{name}(label ASC, id DESC)");
@@ -259,6 +269,7 @@ public sealed partial class TypedOracleTests
                 var result = new List<(string, long, int)>();
                 while (await rows.ReadAsync()) result.Add((rows.GetString(0), rows.GetInt64(1), rows.GetInt32(2)));
                 Assert.Equal(data.Rows.Count, result.Count);
+                log.WriteLine(string.Join(", ", result));
                 return result;
             }
             finally { await Execute(conn, $"DROP TABLE dbo.{name}"); }

@@ -47,12 +47,52 @@ pub(super) fn exec_minmax_index_agg(
     Ok(vec![row])
 }
 
+// Each worker summarizes an ordered slice. Translate its prefix extrema by
+// the preceding total before checking the complete stream's SQL domain.
+#[derive(Debug, Clone, Default)]
+pub(super) struct IntegerTotals {
+    total: i128,
+    low: i128,
+    high: i128,
+    count: i64,
+}
+
+fn aggregate_overflow() -> SqlError {
+    SqlError::arithmetic_overflow("Arithmetic overflow in aggregate.")
+}
+
+impl IntegerTotals {
+    fn append(&mut self, value: i128, count: i64) -> Result<(), SqlError> {
+        self.total = self.total.checked_add(value).ok_or_else(aggregate_overflow)?;
+        self.low = self.low.min(self.total);
+        self.high = self.high.max(self.total);
+        self.count = self.count.checked_add(count).ok_or_else(aggregate_overflow)?;
+        Ok(())
+    }
+
+    fn merge(&mut self, other: Self) -> Result<(), SqlError> {
+        self.low = self.low.min(self.total.checked_add(other.low).ok_or_else(aggregate_overflow)?);
+        self.high = self.high.max(self.total.checked_add(other.high).ok_or_else(aggregate_overflow)?);
+        self.append(other.total, other.count)
+    }
+
+    fn result(self, ty: &SqlType, average: bool) -> Result<SqlValue, SqlError> {
+        if self.count == 0 { return Ok(SqlValue::Null); }
+        for bound in [self.low, self.high] {
+            let value = i64::try_from(bound).map_err(|_| aggregate_overflow())?;
+            if !ty.accepts_integer_storage(value) { return Err(aggregate_overflow()); }
+        }
+        let value = if average { self.total / i128::from(self.count) } else { self.total };
+        ty.checked_integer(i64::try_from(value).map_err(|_| aggregate_overflow())?)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) enum PartialAccum {
     Count(i64),
     CountDistinct(HashSet<SqlKey>),
-    Sum(Option<f64>, bool, i128), // (float_acc, is_int, int_acc)
-    Avg { sum_f: f64, sum_i: i128, count: i64, is_int: bool, is_dec: bool },
+    Integer(IntegerTotals, bool),
+    Approximate { total: f64, count: i64, average: bool },
     Min(Option<(SqlKey, SqlValue)>),
     Max(Option<(SqlKey, SqlValue)>),
 }
@@ -62,126 +102,58 @@ impl PartialAccum {
         match kind {
             AggFuncKind::CountStar | AggFuncKind::CountExpr(_) => PartialAccum::Count(0),
             AggFuncKind::CountDistinct(_) => PartialAccum::CountDistinct(HashSet::new()),
-            AggFuncKind::Sum(_) => PartialAccum::Sum(None, ty.is_integer(), 0),
-            AggFuncKind::Avg(_) | AggFuncKind::CombineAvg { .. } => PartialAccum::Avg {
-                sum_f: 0.0,
-                sum_i: 0,
-                count: 0,
-                is_int: ty.is_integer(),
-                is_dec: ty.is_decimal(),
-            },
+            AggFuncKind::Sum(_) | AggFuncKind::Avg(_) | AggFuncKind::CombineAvg { .. } => {
+                let average = !matches!(kind, AggFuncKind::Sum(_));
+                if ty.is_integer() {
+                    Self::Integer(IntegerTotals::default(), average)
+                } else {
+                    Self::Approximate { total: 0.0, count: 0, average }
+                }
+            }
             AggFuncKind::Min(_) => PartialAccum::Min(None),
             AggFuncKind::Max(_) => PartialAccum::Max(None),
         }
     }
 
-    fn update(&mut self, val: &SqlValue, collation: Collation) {
+    fn update(&mut self, val: &SqlValue, collation: Collation, weight: i64) -> Result<(), SqlError> {
+        if val.is_null() { return Ok(()); }
         match self {
-            PartialAccum::Count(c) => {
-                if !val.is_null() {
-                    *c += 1;
-                }
-            }
+            PartialAccum::Count(c) => *c = c.checked_add(1).ok_or_else(aggregate_overflow)?,
             PartialAccum::CountDistinct(set) => {
-                if !val.is_null() {
-                    set.insert(SqlKey::from_sql_value(val, collation));
-                }
+                set.insert(SqlKey::from_sql_value(val, collation));
             }
-            PartialAccum::Sum(f_opt, is_int, i_acc) => {
-                if val.is_null() {
-                    return;
-                }
-                if *is_int && let Some(iv) = sql_as_i128(val) {
-                    *i_acc = i_acc.saturating_add(iv);
-                    *f_opt = Some(*i_acc as f64);
-                } else if let Some(fv) = sql_as_f64(val) {
-                    *is_int = false;
-                    *f_opt = Some(f_opt.unwrap_or(0.0) + fv);
-                }
+            Self::Integer(state, _) => {
+                let value = sql_as_i128(val).ok_or_else(aggregate_overflow)?;
+                state.append(value, weight)?;
             }
-            PartialAccum::Avg {
-                sum_f,
-                sum_i,
-                count,
-                is_int,
-                ..
-            } => {
-                if val.is_null() {
-                    return;
-                }
-                *count += 1;
-                if *is_int && let Some(iv) = sql_as_i128(val) {
-                    *sum_i = sum_i.saturating_add(iv);
-                    *sum_f += iv as f64;
-                } else if let Some(fv) = sql_as_f64(val) {
-                    *is_int = false;
-                    *sum_f += fv;
-                }
+            Self::Approximate { total, count, .. } => {
+                *total += sql_as_f64(val).ok_or_else(aggregate_overflow)?;
+                *count = count.checked_add(weight).ok_or_else(aggregate_overflow)?;
             }
             PartialAccum::Min(cur) => {
-                if val.is_null() {
-                    return;
-                }
                 let k = SqlKey::from_sql_value(val, collation);
                 if cur.as_ref().is_none_or(|(ck, _)| &k < ck) {
                     *cur = Some((k, val.clone()));
                 }
             }
             PartialAccum::Max(cur) => {
-                if val.is_null() {
-                    return;
-                }
                 let k = SqlKey::from_sql_value(val, collation);
                 if cur.as_ref().is_none_or(|(ck, _)| &k > ck) {
                     *cur = Some((k, val.clone()));
                 }
             }
         }
+        Ok(())
     }
 
-    fn merge(&mut self, other: Self) {
+    fn merge(&mut self, other: Self) -> Result<(), SqlError> {
         match (self, other) {
-            (PartialAccum::Count(a), PartialAccum::Count(b)) => *a += b,
+            (PartialAccum::Count(a), PartialAccum::Count(b)) => *a = a.checked_add(b).ok_or_else(aggregate_overflow)?,
             (PartialAccum::CountDistinct(a), PartialAccum::CountDistinct(b)) => a.extend(b),
-            (
-                PartialAccum::Sum(fa, isa, ia),
-                PartialAccum::Sum(fb, isb, ib),
-            ) => {
-                if fb.is_none() {
-                    return;
-                }
-                if fa.is_none() {
-                    *fa = fb;
-                    *isa = isb;
-                    *ia = ib;
-                } else if *isa && isb {
-                    *ia = ia.saturating_add(ib);
-                    *fa = Some(*ia as f64);
-                } else {
-                    *isa = false;
-                    *fa = Some(fa.unwrap_or(0.0) + fb.unwrap_or(0.0));
-                }
-            }
-            (
-                PartialAccum::Avg {
-                    sum_f: sfa,
-                    sum_i: sia,
-                    count: ca,
-                    is_int: isa,
-                    ..
-                },
-                PartialAccum::Avg {
-                    sum_f: sfb,
-                    sum_i: sib,
-                    count: cb,
-                    is_int: isb,
-                    ..
-                },
-            ) => {
-                *ca += cb;
-                *sfa += sfb;
-                *isa = *isa && isb;
-                *sia = sia.saturating_add(sib);
+            (Self::Integer(a, _), Self::Integer(b, _)) => a.merge(b)?,
+            (Self::Approximate { total, count, .. }, Self::Approximate { total: t, count: c, .. }) => {
+                *total += t;
+                *count = count.checked_add(c).ok_or_else(aggregate_overflow)?;
             }
             (PartialAccum::Min(ca), PartialAccum::Min(cb)) => {
                 if let Some((kb, vb)) = cb
@@ -197,74 +169,25 @@ impl PartialAccum {
                     *ca = Some((kb, vb));
                 }
             }
-            _ => {}
+            _ => return Err(SqlError::internal("Mismatched partial aggregate states.")),
         }
+        Ok(())
     }
 
-    fn finalize(self, out_type: &SqlType) -> SqlValue {
-        match self {
-            PartialAccum::Count(c) => match out_type {
-                SqlType::BigInt => SqlValue::BigInt(c),
-                _ => SqlValue::Int(c as i32),
-            },
-            PartialAccum::CountDistinct(set) => {
-                let c = set.len() as i64;
-                match out_type {
-                    SqlType::BigInt => SqlValue::BigInt(c),
-                    _ => SqlValue::Int(c as i32),
-                }
-            }
-            PartialAccum::Sum(f_opt, is_int, i_acc) => {
-                let Some(f_val) = f_opt else {
-                    return SqlValue::Null;
-                };
-                if is_int {
-                    match out_type {
-                        SqlType::BigInt => SqlValue::BigInt(i_acc as i64),
-                        _ if i_acc >= i32::MIN as i128 && i_acc <= i32::MAX as i128 => {
-                            SqlValue::Int(i_acc as i32)
-                        }
-                        _ => SqlValue::BigInt(i_acc as i64),
-                    }
-                } else if let SqlType::Decimal { scale, .. } | SqlType::Numeric { scale, .. } = out_type {
-                    let s = (*scale).min(SqlDecimal::MAX_PRECISION);
-                    let unscaled = (f_val * 10f64.powi(s as i32)).round() as i128;
-                    SqlValue::Decimal(SqlDecimal { unscaled, scale: s })
-                } else {
-                    SqlValue::Float(f_val)
-                }
-            }
-            PartialAccum::Avg {
-                sum_f,
-                sum_i,
-                count,
-                is_int,
-                is_dec,
-            } => {
-                if count == 0 {
-                    return SqlValue::Null;
-                }
-                if is_int {
-                    let avg_i = sum_i / (count as i128);
-                    match out_type {
-                        SqlType::BigInt => SqlValue::BigInt(avg_i as i64),
-                        _ => SqlValue::Int(avg_i as i32),
-                    }
-                } else if is_dec || out_type.is_decimal() {
-                    let scale = match out_type {
-                        SqlType::Decimal { scale, .. } | SqlType::Numeric { scale, .. } => (*scale).min(SqlDecimal::MAX_PRECISION),
-                        _ => 6,
-                    };
-                    let unscaled = ((sum_f / count as f64) * 10f64.powi(scale as i32)).round() as i128;
-                    SqlValue::Decimal(SqlDecimal { unscaled, scale })
-                } else {
-                    SqlValue::Float(sum_f / count as f64)
-                }
+    fn finalize(self, out_type: &SqlType) -> Result<SqlValue, SqlError> {
+        Ok(match self {
+            Self::Count(c) => out_type.checked_integer(c)?,
+            Self::CountDistinct(set) => out_type.checked_integer(i64::try_from(set.len()).map_err(|_| aggregate_overflow())?)?,
+            Self::Integer(state, average) => return state.result(out_type, average),
+            Self::Approximate { total, count, average } => {
+                if count == 0 { SqlValue::Null }
+                else if average { SqlValue::Float(total / count as f64) }
+                else { SqlValue::Float(total) }
             }
             PartialAccum::Min(v) | PartialAccum::Max(v) => {
                 v.map(|(_, sv)| sv).unwrap_or(SqlValue::Null)
             }
-        }
+        })
     }
 }
 
@@ -320,7 +243,7 @@ pub(super) fn exec_parallel_hash_agg(
                 match &agg.kind {
                     AggFuncKind::CountStar => {
                         if let PartialAccum::Count(c) = &mut entry.1[ai] {
-                            *c += 1;
+                            *c = c.checked_add(1).ok_or_else(aggregate_overflow)?;
                         }
                     }
                     AggFuncKind::CombineAvg {
@@ -329,26 +252,9 @@ pub(super) fn exec_parallel_hash_agg(
                     } => {
                         let sv = eval_expr(sum_expr, row, &in_schema, vars)?;
                         let cv = eval_expr(count_expr, row, &in_schema, vars)?;
-                        let c = sql_as_i128(&cv).unwrap_or(0) as i64;
-                        if c > 0
-                            && !sv.is_null()
-                            && let PartialAccum::Avg {
-                                sum_f,
-                                sum_i,
-                                count,
-                                is_int,
-                                ..
-                            } = &mut entry.1[ai]
-                        {
-                            *count += c;
-                            if *is_int && let Some(iv) = sql_as_i128(&sv) {
-                                *sum_i = sum_i.saturating_add(iv);
-                                *sum_f += iv as f64;
-                            } else if let Some(fv) = sql_as_f64(&sv) {
-                                *is_int = false;
-                                *sum_f += fv;
-                            }
-                        }
+                        let c = sql_as_i128(&cv).and_then(|n| i64::try_from(n).ok())
+                            .filter(|n| *n >= 0).ok_or_else(aggregate_overflow)?;
+                        if c > 0 { entry.1[ai].update(&sv, agg_collations[ai], c)?; }
                     }
                     AggFuncKind::CountExpr(e)
                     | AggFuncKind::CountDistinct(e)
@@ -357,7 +263,7 @@ pub(super) fn exec_parallel_hash_agg(
                     | AggFuncKind::Min(e)
                     | AggFuncKind::Max(e) => {
                         let v = eval_expr(e, row, &in_schema, vars)?;
-                        entry.1[ai].update(&v, agg_collations[ai]);
+                        entry.1[ai].update(&v, agg_collations[ai], 1)?;
                     }
                 }
             }
@@ -389,7 +295,7 @@ pub(super) fn exec_parallel_hash_agg(
                         std::collections::hash_map::Entry::Occupied(mut occ) => {
                             let target_accs = &mut occ.get_mut().1;
                             for (dst, src) in target_accs.iter_mut().zip(accs) {
-                                dst.merge(src);
+                                dst.merge(src)?;
                             }
                         }
                     }
@@ -426,7 +332,7 @@ pub(super) fn exec_parallel_hash_agg(
     let mut out_rows = Vec::with_capacity(final_map.len());
     for (_, (mut gvals, accs)) in final_map {
         for (acc, spec) in accs.into_iter().zip(aggs.iter()) {
-            gvals.push(acc.finalize(&spec.sql_type));
+            gvals.push(acc.finalize(&spec.sql_type)?);
         }
         if let Some(h) = having
             && !eval_predicate(h, &gvals, &out_schema, vars)?
@@ -647,3 +553,39 @@ pub(super) fn exec_top_n_sort(
 // Pure-Rust Expression Evaluator
 // ============================================================================
 
+
+
+#[cfg(test)]
+mod prefix_tests {
+    use super::*;
+
+    #[test]
+    fn every_partition_preserves_integer_overflow_and_cancellation() {
+        for (ty, hi, lo) in [
+            (SqlType::Int, i128::from(i32::MAX), i128::from(i32::MIN)),
+            (SqlType::BigInt, i128::from(i64::MAX), i128::from(i64::MIN)),
+        ] {
+            for (values, overflow) in [
+                ([hi, 1, -1], true), ([lo, -1, 1], true),
+                ([-1, hi, 1], false), ([1, lo, -1], false),
+            ] {
+                for cut in 0..=values.len() {
+                    let mut left = IntegerTotals::default();
+                    let mut right = IntegerTotals::default();
+                    for &v in &values[..cut] { left.append(v, 1).unwrap(); }
+                    for &v in &values[cut..] { right.append(v, 1).unwrap(); }
+                    left.merge(right).unwrap();
+                    for average in [true, false] {
+                        let result = left.clone().result(&ty, average);
+                        if overflow {
+                            assert_eq!(result.unwrap_err().number, 8115);
+                        } else {
+                            let expected = values.iter().sum::<i128>() / if average { 3 } else { 1 };
+                            assert_eq!(sql_as_i128(&result.unwrap()), Some(expected));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -2,6 +2,9 @@ use super::*;
 
 #[derive(Clone, Copy)]
 pub(super) enum ExactAggregate {
+    IntSum,
+    BigIntSum,
+    MoneySum,
     DecimalSum,
     DecimalAverage,
     MoneyAverage,
@@ -37,8 +40,9 @@ impl ExactAggregate {
         }
         .map_err(|_| overflow())?;
         let fits = match self {
-            Self::IntAverage => i32::try_from(sum.unscaled).is_ok(),
-            Self::BigIntAverage => i64::try_from(sum.unscaled).is_ok(),
+            Self::IntSum | Self::IntAverage => i32::try_from(sum.unscaled).is_ok(),
+            Self::BigIntSum | Self::BigIntAverage => i64::try_from(sum.unscaled).is_ok(),
+            Self::MoneySum | Self::MoneyAverage => SqlType::Money.checked_decimal(sum).is_ok(),
             _ => sum.unscaled.unsigned_abs() < 10_u128.pow(38),
         };
         if !fits {
@@ -54,7 +58,7 @@ impl ExactAggregate {
             return Ok(Value::Null);
         };
         Ok(match self {
-            Self::DecimalSum => Value::Text(s.sum.to_string()),
+            Self::MoneySum | Self::DecimalSum => Value::Text(s.sum.to_string()),
             Self::MoneyAverage | Self::DecimalAverage => {
                 // Divide at the result scale. Converting a six-place average
                 // to money later would round a quotient that must truncate.
@@ -70,8 +74,13 @@ impl ExactAggregate {
                     .map_err(|_| overflow())?;
                 Value::Text(avg.to_string())
             }
-            Self::IntAverage | Self::BigIntAverage => {
-                Value::Integer(s.sum.unscaled as i64 / s.count)
+            Self::IntSum | Self::BigIntSum | Self::IntAverage | Self::BigIntAverage => {
+                let sum = i64::try_from(s.sum.unscaled).map_err(|_| overflow())?;
+                Value::Integer(if matches!(self, Self::IntAverage | Self::BigIntAverage) {
+                    sum / s.count
+                } else {
+                    sum
+                })
             }
         })
     }

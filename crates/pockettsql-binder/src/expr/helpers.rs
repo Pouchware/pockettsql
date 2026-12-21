@@ -955,7 +955,7 @@ pub(super) fn membership_collation(
 }
 
 pub(crate) fn collation_conflict(a: &str, b: &str) -> SqlError {
-    SqlError::new(468, 16, 1, format!(
+    SqlError::new(468, 16, 9, format!(
         "Cannot resolve the collation conflict between '{a}' and '{b}' in the comparison operation."
     ))
 }

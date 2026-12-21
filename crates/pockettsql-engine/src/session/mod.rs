@@ -1362,8 +1362,8 @@ impl Session {
     }
 
 
-    pub(super) fn select_has_rls_ddm_crypto_or_temporal(&self, sel: &SelectStmt) -> Result<bool, SqlError> {
-        for name in sel.table_references() {
+    pub(super) fn requires_catalog_execution(&self, tables: &[&ObjectName]) -> Result<bool, SqlError> {
+        for &name in tables {
             // Admit only resolved local tables with known metadata. An absent
             // cache result can mean a catalog error, not an empty policy list.
             if name.db_name().is_some() || is_temp_or_var_obj(name) {

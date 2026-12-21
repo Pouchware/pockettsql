@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use pockettsql_types::SqlError;
-use parking_lot::{Condvar, Mutex};
+use parking_lot::{Condvar, Mutex, RwLock};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum IsolationLevel {
@@ -104,6 +104,7 @@ struct LockState {
     // Only active schema changes need a name-to-object mapping. Ordinary
     // row requests never scan the full set of held row locks.
     schema_objects: HashMap<LockKey, i64>,
+    read_gates: HashMap<LockKey, std::sync::Weak<RwLock<()>>>,
     wait_for: HashMap<u64, HashSet<u64>>,
     priorities: HashMap<u64, i8>,
     victims: HashSet<u64>,
@@ -256,13 +257,47 @@ impl LockManager {
         self.acquire_new(tx_id, key, mode, timeout_ms, None).map(|_| ())
     }
 
+    /// Plans retain a shared gate for each referenced table. Weak entries
+    /// allow eviction without coupling the plan cache to the lock manager.
+    pub fn read_gate(&self, key: LockKey) -> Arc<RwLock<()>> {
+        let mut state = self.state.lock();
+        if let Some(gate) = state.read_gates.get(&key).and_then(std::sync::Weak::upgrade) {
+            return gate;
+        }
+        if state.read_gates.len() >= 1024 {
+            state.read_gates.retain(|_, gate| gate.strong_count() != 0);
+        }
+        let gate = Arc::new(RwLock::new(()));
+        state.read_gates.insert(key, Arc::downgrade(&gate));
+        gate
+    }
+
     /// Returns a release token only for a newly acquired name. A failed
     /// nested DDL must never unlock a prior change by the same transaction.
     pub fn begin_schema_change(
         &self, tx_id: u64, key: LockKey, depth: usize, timeout_ms: i64, schema_oid: Option<i64>,
     ) -> Result<Option<LockKey>, SqlError> {
+        let started = Instant::now();
         let new = self.acquire_new(tx_id, key.clone(), LockMode::SchemaModification(depth), timeout_ms, schema_oid)?;
-        Ok(new.then_some(key))
+        if !new {
+            return Ok(None);
+        }
+        // Publishing ownership first bars new compiled readers. Drain prior
+        // executions without holding the lock manager mutex. Both waits
+        // consume the same timeout budget.
+        let gate = self.state.lock().read_gates.get(&key).and_then(std::sync::Weak::upgrade);
+        if let Some(gate) = gate {
+            if timeout_ms < 0 {
+                drop(gate.write());
+            } else {
+                let remaining = Duration::from_millis(timeout_ms as u64).saturating_sub(started.elapsed());
+                if gate.try_write_for(remaining).is_none() {
+                    self.release_schema_change(tx_id, key);
+                    return Err(SqlError::lock_timeout(true));
+                }
+            }
+        }
+        Ok(Some(key))
     }
 
     pub fn release_schema_change(&self, tx_id: u64, key: LockKey) {

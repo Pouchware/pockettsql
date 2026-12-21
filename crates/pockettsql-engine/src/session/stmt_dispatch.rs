@@ -154,7 +154,7 @@ impl Session {
         Ok(())
     }
 
-    fn schema_key(&self, name: &ObjectName) -> LockKey {
+    pub(super) fn schema_key(&self, name: &ObjectName) -> LockKey {
         LockKey::schema(name.db_name().unwrap_or(&self.current_db_cached),
             name.schema_name().unwrap_or("dbo"), name.table_name())
     }

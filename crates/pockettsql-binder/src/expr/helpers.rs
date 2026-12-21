@@ -728,9 +728,9 @@ pub fn lower_correlated_subquery(
     let mut combined = scope.to_vec();
     combined.extend(prev.iter().cloned());
     ctx.outer_scope = combined;
-    ctx.outer_raw_json_cols.push(ctx.cur_raw_json_cols.clone());
+    ctx.outer_semantics.push(ctx.relation_semantics.clone());
     let res = crate::binder::lower_select_with_ctx(sq, ctx);
-    ctx.outer_raw_json_cols.pop();
+    ctx.outer_semantics.pop();
     ctx.outer_scope = prev;
     res
 }
@@ -848,23 +848,37 @@ pub fn normalize_literal_for_column(
 }
 
 pub(super) fn infer_expr_collation(expr: &Expr, ctx: &BindContext<'_>) -> Option<String> {
-    let (qualifier, name) = match expr {
-        Expr::Collate { collation, .. } =>
-            return pockettsql_types::canonical_collation_name(collation).map(str::to_owned),
-        Expr::Ident(id) | Expr::QuotedIdent(id) => (None, id),
-        Expr::CompoundIdent(parts) => (parts.iter().rev().nth(1), parts.last()?),
-        _ => return None,
-    };
-    // Search the innermost alias first. A missing qualifier must never
-    // borrow a comparison rule from an unrelated same-named column.
-    let column = ctx.table_aliases.iter().rev()
-        .filter(|(alias, _)| qualifier.is_none_or(|q| alias.eq_ignore_ascii_case(q)))
-        .find_map(|(_, meta)| meta.columns.iter().find(|c| c.name.eq_ignore_ascii_case(name)))?;
-    if !column.sql_type.is_string() {
-        return None;
+    projected_collation(expr, ctx).map(str::to_owned)
+}
+
+pub(crate) fn projected_collation(expr: &Expr, ctx: &BindContext<'_>) -> Option<&'static str> {
+    match expr {
+        Expr::Collate { collation, .. } => pockettsql_types::canonical_collation_name(collation),
+        Expr::Ident(id) | Expr::QuotedIdent(id) => ctx.column_semantics(None, id).collation,
+        Expr::CompoundIdent(parts) => ctx.column_semantics(
+            parts.iter().rev().nth(1).map(String::as_str), parts.last()?
+        ).collation,
+        _ => None,
     }
-    let raw = column.collation_name.as_deref().unwrap_or("DATABASE_DEFAULT");
-    pockettsql_types::canonical_collation_name(raw).map(str::to_owned)
+}
+
+pub(super) fn membership_collation(
+    expr: &Expr, sub: &crate::binder::BoundQuery, ctx: &BindContext<'_>,
+) -> Result<Option<String>, SqlError> {
+    let outer = projected_collation(expr, ctx);
+    let inner = sub.projection_semantics.first().and_then(|s| s.collation);
+    if let (Some(a), Some(b)) = (outer, inner)
+        && a != b && !matches!(expr, Expr::Collate { .. })
+    {
+        return Err(collation_conflict(a, b));
+    }
+    Ok(outer.or(inner).map(str::to_owned))
+}
+
+fn collation_conflict(a: &str, b: &str) -> SqlError {
+    SqlError::new(468, 16, 1, format!(
+        "Cannot resolve the collation conflict between '{a}' and '{b}' in the comparison operation."
+    ))
 }
 
 /// Explicit COLLATE outranks implicit columns, which outrank coercible
@@ -874,16 +888,14 @@ pub(super) fn comparison_collation<'a>(
     ctx: &BindContext<'_>,
 ) -> Result<String, SqlError> {
     for explicit in [true, false] {
-        let mut chosen = None;
+        let mut chosen: Option<String> = None;
         for operand in operands.clone() {
             if matches!(operand, Expr::Collate { .. }) != explicit {
                 continue;
             }
             let Some(name) = infer_expr_collation(operand, ctx) else { continue };
             if let Some(previous) = &chosen && *previous != name {
-                return Err(SqlError::new(468, 16, 1, format!(
-                    "Cannot resolve the collation conflict between '{previous}' and '{name}' in the comparison operation."
-                )));
+                return Err(collation_conflict(previous, &name));
             }
             chosen = Some(name);
         }

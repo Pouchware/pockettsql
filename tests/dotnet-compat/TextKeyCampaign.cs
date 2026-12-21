@@ -43,6 +43,20 @@ public sealed partial class TypedOracleTests
                 events.Add(JsonSerializer.Serialize(new { collation, pattern, matches }));
                 Assert.Equal(new[] { 1,2 }, matches);
             }
+            foreach (var sql in new[] {
+                $"WITH Tokens(n,k) AS (SELECT * FROM TextKeys) SELECT n FROM Tokens WHERE k=N'{first}' ORDER BY n",
+                $"SELECT id FROM TextKeys t WHERE N'{first}' IN (SELECT token FROM TextKeys x WHERE x.id=t.id) ORDER BY id",
+                $"SELECT id FROM TextKeys t WHERE N'{first}' = ANY (SELECT token FROM TextKeys x WHERE x.id=t.id) ORDER BY id",
+                $"SELECT id FROM TextKeys t WHERE N'{first}' = ALL (SELECT token FROM TextKeys x WHERE x.id=t.id) ORDER BY id"
+            })
+            {
+                await using var cmd = new SqlCommand(sql, conn);
+                await using var reader = await cmd.ExecuteReaderAsync();
+                var selected = new List<int>();
+                while (await reader.ReadAsync()) selected.Add(reader.GetInt32(0));
+                events.Add(JsonSerializer.Serialize(new { collation, sql, selected }));
+                Assert.Equal(new[] { 1, 2 }, selected);
+            }
             await Execute(conn,"DROP TABLE TextKeys");
         }
         await Execute(conn, """

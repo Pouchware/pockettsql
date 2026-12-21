@@ -126,7 +126,7 @@ pub(super) fn lower_ctes_into_prefix(
             && set_expr_references_name(right, &cte.name)
         {
             any_recursive = true;
-            let (mut lsql, lcols, _, _, lraw) = lower_set_expr(left, ctx, &[])?;
+            let (mut lsql, lcols, _, _, left_info) = lower_set_expr(left, ctx, &[])?;
             let names = relation_names(&cte.name, &cte.columns, &lcols)?;
             let cols: Vec<ScopeColumn> = lcols
                 .iter()
@@ -180,12 +180,12 @@ pub(super) fn lower_ctes_into_prefix(
                 let (rsql, _, _, _, _) = lower_query_spec(&rq_mod, ctx, &[])?;
                 lsql = format!("SELECT __rec_anc.*, 0 AS \"__pockettsql_depth\" FROM ({lsql}) AS __rec_anc");
                 ctx.ctes.insert(cte.name.to_ascii_lowercase(), cols);
-                ctx.ctes_raw_json.insert(cte.name.to_ascii_lowercase(), lraw);
+                ctx.cte_semantics.insert(cte.name.to_ascii_lowercase(), left_info);
                 let kw = if *all { "UNION ALL" } else { "UNION" };
                 format!("{lsql} {kw} {rsql}")
             } else {
                 ctx.ctes.insert(cte.name.to_ascii_lowercase(), cols);
-                ctx.ctes_raw_json.insert(cte.name.to_ascii_lowercase(), lraw);
+                ctx.cte_semantics.insert(cte.name.to_ascii_lowercase(), left_info);
                 let (rsql, _, _, _, _) = lower_set_expr(right, ctx, &[])?;
                 let kw = if *all { "UNION ALL" } else { "UNION" };
                 format!("{lsql} {kw} {rsql}")
@@ -211,7 +211,7 @@ pub(super) fn lower_ctes_into_prefix(
                 })
                 .collect();
             ctx.ctes.insert(cte.name.to_ascii_lowercase(), cols);
-            ctx.ctes_raw_json.insert(cte.name.to_ascii_lowercase(), sub.col_is_raw_json);
+            ctx.cte_semantics.insert(cte.name.to_ascii_lowercase(), sub.projection_semantics);
             sub.sql
         };
         let col_list = if cte.columns.is_empty() {
@@ -266,7 +266,7 @@ fn lower_select(
 
     let prev_consumed = ctx.order_by_consumed;
     ctx.order_by_consumed = false;
-    let (body_sql, columns, top_spec_opt, scope_for_order, col_is_raw_json) =
+    let (body_sql, columns, top_spec_opt, scope_for_order, projection_semantics) =
         lower_set_expr(&stmt.body, ctx, &stmt.order_by)?;
     let ob_consumed = ctx.order_by_consumed;
     ctx.order_by_consumed = prev_consumed;
@@ -429,7 +429,7 @@ fn lower_select(
             param_origins: Vec::new(),
             has_volatile_sysvar: false,
             columns,
-            col_is_raw_json,
+            projection_semantics,
         });
     }
 
@@ -466,12 +466,12 @@ fn lower_select(
         param_origins: Vec::new(),
         has_volatile_sysvar: false,
         columns,
-        col_is_raw_json,
+        projection_semantics,
     })
 }
 
 type TopSpec = (String, bool, bool);
-type LowerSetResult = (String, Vec<ColumnMeta>, Option<TopSpec>, Vec<ScopeColumn>, Vec<bool>);
+type LowerSetResult = (String, Vec<ColumnMeta>, Option<TopSpec>, Vec<ScopeColumn>, Vec<ProjectionSemantics>);
 
 // TOP belongs to the operand that owns it. Lower that operand as a complete
 // SELECT so PERCENT, ties and a plain LIMIT share the standalone implementation.
@@ -560,7 +560,7 @@ pub(super) fn lower_set_expr(
                 sub.columns,
                 None,
                 scope,
-                sub.col_is_raw_json,
+                sub.projection_semantics,
             ))
         }
         SetExpr::SetOp {
@@ -569,16 +569,19 @@ pub(super) fn lower_set_expr(
             left,
             right,
         } => {
-            let (lsql, left_cols, _, lscope, lraw) = lower_set_operand(left, ctx)?;
-            let (rsql, rcols, _, _, rraw) = lower_set_operand(right, ctx)?;
+            let (lsql, left_cols, _, lscope, left_info) = lower_set_operand(left, ctx)?;
+            let (rsql, rcols, _, _, right_info) = lower_set_operand(right, ctx)?;
             if left_cols.len() != rcols.len() {
                 return Err(SqlError::new(205, 16, 1, "All queries combined using a UNION, INTERSECT or EXCEPT operator must have an equal number of expressions in their target lists."));
             }
             let mut lcols = left_cols.clone();
-            let out_raw: Vec<bool> = lraw
+            let output_info: Vec<ProjectionSemantics> = left_info
                 .into_iter()
-                .zip(rraw)
-                .map(|(l, r)| l && r)
+                .zip(right_info)
+                .map(|(l, r)| ProjectionSemantics {
+                    raw_json: l.raw_json && r.raw_json,
+                    collation: l.collation.or(r.collation),
+                })
                 .collect();
             for (lc, rc) in lcols.iter_mut().zip(rcols.iter()) {
                 lc.sql_type = crate::expr::widen_branch_type(lc.sql_type.clone(), &rc.sql_type);
@@ -647,7 +650,7 @@ pub(super) fn lower_set_expr(
                     }
                 })
                 .collect();
-            Ok((format!("{lsql} {kw} {rsql}"), lcols, None, out_scope, out_raw))
+            Ok((format!("{lsql} {kw} {rsql}"), lcols, None, out_scope, output_info))
         }
     }
 }
@@ -749,7 +752,7 @@ fn lower_query_spec(
         let mut union_sqls = Vec::with_capacity(sets.len());
         let mut first_cols = Vec::new();
         let mut first_scope = Vec::new();
-        let mut first_raw = Vec::new();
+        let mut first_info = Vec::new();
         // Clone the query once, not the entire power set for each branch.
         let mut sub_q = q.clone();
         sub_q.group_by_sets = None;
@@ -769,7 +772,7 @@ fn lower_query_spec(
             let outer_params = ctx.repeated_params.replace(first_param..first_end);
             let branch = lower_single_query_spec(&sub_q, ctx, &[], &q.group_by, true);
             ctx.repeated_params = outer_params;
-            let (s_sql, s_cols, _, _s_scope, s_raw) = branch?;
+            let (s_sql, s_cols, _, _s_scope, sub_info) = branch?;
             if idx == 0 {
                 first_end = ctx.params.len();
             }
@@ -777,7 +780,7 @@ fn lower_query_spec(
             if idx == 0 {
                 hidden_columns = s_cols[visible_len..].to_vec();
                 first_cols = s_cols[..visible_len].to_vec();
-                first_raw = s_raw.into_iter().take(visible_len).collect();
+                first_info = sub_info.into_iter().take(visible_len).collect();
                 first_scope = first_cols
                     .iter()
                     .enumerate()
@@ -877,7 +880,7 @@ fn lower_query_spec(
             }
             ctx.order_by_consumed = true;
             let sql = rank.apply(relation, q.top.as_ref().unwrap())?;
-            return Ok((sql, first_cols, top_spec, first_scope, first_raw));
+            return Ok((sql, first_cols, top_spec, first_scope, first_info));
         }
         let projection = if !hidden_ob_aliases.is_empty() { visible_idents } else { vec!["__gs.*".into()] };
         let mut sql = format!("SELECT {} FROM ({relation}) AS __gs", projection.join(", "));
@@ -902,7 +905,7 @@ fn lower_query_spec(
             sql.push_str(" ORDER BY ");
             sql.push_str(&obs.join(", "));
         }
-        return Ok((sql, first_cols, top_spec, first_scope, first_raw));
+        return Ok((sql, first_cols, top_spec, first_scope, first_info));
     }
     lower_single_query_spec(q, ctx, outer_order_by, &q.group_by, false)
 }
@@ -1123,7 +1126,7 @@ fn lower_group_branch(
     let mut from_parts = Vec::new();
     let mut scope = Vec::new();
     let aliases_start = ctx.table_aliases.len();
-    let saved_cur_raw = std::mem::take(&mut ctx.cur_raw_json_cols);
+    let saved_relations = std::mem::take(&mut ctx.relation_semantics);
 
     let query_outer = ctx.outer_scope.clone();
     for tref in &q.from {
@@ -1179,7 +1182,7 @@ fn lower_group_branch(
     // Keep source expressions aligned with expanded wildcard columns.
     let mut rank_keys = q.top.as_ref().filter(|t| t.with_ties || t.percent).map(|_| Vec::new());
     let mut out_cols = Vec::new();
-    let mut out_raw_json = Vec::new();
+    let mut projected = Vec::new();
     let mut anon_counter = 0usize;
 
     if expanded || !keys.is_empty() {
@@ -1207,7 +1210,7 @@ fn lower_group_branch(
                     }
                     proj_sqls.push(format!("{ref_sql} AS {}", sqlite_ident(&col.display_name)));
                     let cm = find_col_crypto(col.qualifier.as_deref(), &col.physical_name);
-                    out_raw_json.push(ctx.lookup_raw_json_col(col.qualifier.as_deref(), &col.display_name));
+                    projected.push(ctx.column_semantics(col.qualifier.as_deref(), &col.display_name));
                     out_cols.push(ColumnMeta {
                         name: col.display_name.clone(),
                         sql_type: col.sql_type.clone(),
@@ -1244,7 +1247,7 @@ fn lower_group_branch(
                     }
                     proj_sqls.push(format!("{ref_sql} AS {}", sqlite_ident(&col.display_name)));
                     let cm = find_col_crypto(col.qualifier.as_deref(), &col.physical_name);
-                    out_raw_json.push(ctx.lookup_raw_json_col(col.qualifier.as_deref(), &col.display_name));
+                    projected.push(ctx.column_semantics(col.qualifier.as_deref(), &col.display_name));
                     out_cols.push(ColumnMeta {
                         name: col.display_name.clone(),
                         sql_type: col.sql_type.clone(),
@@ -1264,7 +1267,12 @@ fn lower_group_branch(
                     be.sql.push_str(" COLLATE SQL_Latin1_General_CP1_CI_AS");
                 }
                 let is_raw = expr_is_raw_json_in_ctx(expr, ctx);
-                out_raw_json.push(is_raw);
+                projected.push(ProjectionSemantics {
+                    raw_json: is_raw,
+                    collation: if be.sql_type.is_string() {
+                        crate::expr::projected_collation(expr, ctx)
+                    } else { None },
+                });
                 let cm = match expr {
                     Expr::Ident(id) => {
                         be.sql = apply_ddm_if_needed(be.sql, &local_aliases, None, id, ctx);
@@ -1425,10 +1433,10 @@ fn lower_group_branch(
         }
     }
 
-    ctx.cur_raw_json_cols = saved_cur_raw;
+    ctx.relation_semantics = saved_relations;
     ctx.window_defs = saved_windows;
     ctx.table_aliases.truncate(aliases_start);
-    Ok((sql, out_cols, top_spec, order_scope, out_raw_json))
+    Ok((sql, out_cols, top_spec, order_scope, projected))
 }
 
 pub(crate) fn lower_for_xml_scalar(
@@ -1528,7 +1536,7 @@ pub fn expr_is_raw_json_in_ctx(e: &Expr, ctx: &BindContext<'_>) -> bool {
                 .is_some_and(|fj| !fj.without_array_wrapper)
                 || ctx.last_subquery_is_raw_json
         }
-        Expr::Ident(id) => ctx.lookup_raw_json_col(None, id),
+        Expr::Ident(id) => ctx.column_semantics(None, id).raw_json,
         Expr::CompoundIdent(parts) if !parts.is_empty() => {
             let cname = parts[parts.len() - 1].as_str();
             let qual = if parts.len() >= 2 {
@@ -1536,7 +1544,7 @@ pub fn expr_is_raw_json_in_ctx(e: &Expr, ctx: &BindContext<'_>) -> bool {
             } else {
                 None
             };
-            ctx.lookup_raw_json_col(qual, cname)
+            ctx.column_semantics(qual, cname).raw_json
         }
         _ => false,
     }
@@ -1581,7 +1589,7 @@ pub(crate) fn lower_for_json_scalar(
     outer_scope: &[ScopeColumn],
 ) -> Result<crate::expr::BoundExpr, SqlError> {
     let sub = lower_correlated_subquery(sq, ctx, outer_scope)?;
-    let json_flags = &sub.col_is_raw_json;
+    let json_flags = &sub.projection_semantics;
     let json_esc = |s: &str| {
         let mut out = String::with_capacity(s.len() + 2);
         out.push('"');
@@ -1607,7 +1615,7 @@ pub(crate) fn lower_for_json_scalar(
         .iter()
         .enumerate()
         .map(|(i, c)| {
-            let kind = if json_flags.get(i).copied().unwrap_or(false) {
+            let kind = if json_flags.get(i).is_some_and(|info| info.raw_json) {
                 "json"
             } else {
                 match &c.sql_type {
@@ -1680,7 +1688,7 @@ pub(crate) fn lower_for_xml_path_scalar(
     let mut from_parts = Vec::new();
     let mut scope = Vec::new();
     let aliases_start = ctx.table_aliases.len();
-    let saved_cur_raw = std::mem::take(&mut ctx.cur_raw_json_cols);
+    let saved_relations = std::mem::take(&mut ctx.relation_semantics);
     for tref in &q.from {
         let (part_sql, part_scope) = lower_table_ref(tref, ctx, outer_scope)?;
         from_parts.push(part_sql);
@@ -1726,7 +1734,7 @@ pub(crate) fn lower_for_xml_path_scalar(
         sql.push_str(&format!(" WHERE {}", where_parts.join(" AND ")));
     }
     sql.push(')');
-    ctx.cur_raw_json_cols = saved_cur_raw;
+    ctx.relation_semantics = saved_relations;
     ctx.table_aliases.truncate(aliases_start);
     Ok(crate::expr::BoundExpr {
         sql,

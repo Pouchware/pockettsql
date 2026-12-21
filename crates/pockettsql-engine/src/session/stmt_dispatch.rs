@@ -1087,10 +1087,12 @@ impl Session {
                 self.drop_mstvf_temps(&mstvf_temps);
                 return self.emit_showplan(&bound.sql, outputs);
             }
-            let b_json_flags = bound.col_is_raw_json.clone();
+            let b_json_flags = sel.for_json.as_ref().map(|_| {
+                bound.projection_semantics.iter().map(|info| info.raw_json).collect::<Vec<_>>()
+            });
             let rs_res = self.run_bound_query(&bound);
             self.drop_mstvf_temps(&mstvf_temps);
-            (rs_res?, Some(b_json_flags))
+            (rs_res?, b_json_flags)
         };
         let count = rs.rows.len() as u64;
         if let Some(fj) = &sel.for_json {

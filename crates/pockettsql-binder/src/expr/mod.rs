@@ -14,6 +14,7 @@ mod functions;
 mod helpers;
 
 use functions::*;
+pub(crate) use helpers::projected_collation;
 pub use helpers::{
     lower_comparison_operand, lower_correlated_subquery, normalize_literal_for_column,
 };
@@ -968,7 +969,7 @@ fn lower_with_origin(
                 nullable: column.nullable,
             };
             let mut keys = [lhs, rhs];
-            comparison_keys(&mut keys, infer_expr_collation(expr, ctx));
+            comparison_keys(&mut keys, helpers::membership_collation(expr, &sub, ctx)?);
             let [lhs, rhs] = keys;
             let query = if rhs.sql == "__item" {
                 sub.sql
@@ -1056,7 +1057,7 @@ fn lower_with_origin(
                 nullable: column.nullable,
             };
             let mut keys = [lhs, rhs];
-            comparison_keys(&mut keys, infer_expr_collation(left, ctx));
+            comparison_keys(&mut keys, helpers::membership_collation(left, &sub, ctx)?);
             let [a, b] = keys;
             let (lhs, rhs) = (a.into_order_sql(), b.into_order_sql());
             // FALSE < UNKNOWN < TRUE. Reduce once, retaining empty-set identities
@@ -1101,7 +1102,7 @@ fn lower_with_origin(
                     "Only one expression can be specified in the select list when the subquery is not introduced with EXISTS.",
                 ));
             };
-            ctx.last_subquery_is_raw_json = sub.col_is_raw_json.first().copied().unwrap_or(false);
+            ctx.last_subquery_is_raw_json = sub.projection_semantics.first().is_some_and(|info| info.raw_json);
             // SQLite scalar subqueries silently discard every row after the first.
             // Inspect at most two rows of the completed relation in one pass.
             // COUNT(*) includes NULLs. The bare value is read only for a singleton.

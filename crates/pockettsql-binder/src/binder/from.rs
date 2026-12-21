@@ -231,10 +231,10 @@ fn lower_apply_derived(
             .first()
             .cloned()
             .unwrap_or_else(|| "JSON_F52E2B61-18A1-11d1-B105-00805F49916B".into());
-        ctx.record_raw_json_cols(
+        ctx.record_projection(
             alias,
             std::slice::from_ref(&cname),
-            &[!fj.without_array_wrapper],
+            &[ProjectionSemantics { raw_json: !fj.without_array_wrapper, collation: None }],
         );
         let inner_sql = format!("SELECT ({}) AS {}", bx.sql, sqlite_ident(&cname));
         return Ok(wrap_inner_subquery_apply(
@@ -246,7 +246,7 @@ fn lower_apply_derived(
     }
     let sub = lower_correlated_subquery(query, ctx, outer_scope)?;
     let names = relation_names(alias, columns, &sub.columns)?;
-    ctx.record_raw_json_cols(alias, &names, &sub.col_is_raw_json);
+    ctx.record_projection(alias, &names, &sub.projection_semantics);
     let sql = rename_by_position(sub.sql, columns);
     let cols = sub.columns.iter().zip(names)
         .map(|(c, name)| (name, c.sql_type.clone(), c.nullable))
@@ -747,10 +747,10 @@ fn lower_table_source(
                     computed_sql: None,
                 })
                 .collect();
-            if let Some(cte_raw) = ctx.ctes_raw_json.get(&key).cloned() {
+            if let Some(cte_info) = ctx.cte_semantics.get(&key).cloned() {
                 let cte_names: Vec<String> =
                     scope.iter().map(|c| c.display_name.clone()).collect();
-                ctx.record_raw_json_cols(&qual, &cte_names, &cte_raw);
+                ctx.record_projection(&qual, &cte_names, &cte_info);
             }
             let sql = format!("{} AS {}", sqlite_ident(name.table_name()), sqlite_ident(&qual));
             return Ok((sql, scope));
@@ -937,10 +937,10 @@ fn lower_derived_table(
             .first()
             .cloned()
             .unwrap_or_else(|| "JSON_F52E2B61-18A1-11d1-B105-00805F49916B".into());
-        ctx.record_raw_json_cols(
+        ctx.record_projection(
             alias,
             std::slice::from_ref(&cname),
-            &[!fj.without_array_wrapper],
+            &[ProjectionSemantics { raw_json: !fj.without_array_wrapper, collation: None }],
         );
         let sql = format!(
             "(SELECT ({}) AS {}) AS {}",
@@ -982,7 +982,7 @@ fn expose_query(
     sub: BoundQuery, alias: &str, columns: &[String], ctx: &mut BindContext<'_>,
 ) -> Result<(String, Vec<ScopeColumn>), SqlError> {
     let names = relation_names(alias, columns, &sub.columns)?;
-    ctx.record_raw_json_cols(alias, &names, &sub.col_is_raw_json);
+    ctx.record_projection(alias, &names, &sub.projection_semantics);
     let scope = sub.columns.into_iter().zip(names).map(|(c, name)| ScopeColumn {
         qualifier: Some(alias.to_string()),
         display_name: name.clone(),

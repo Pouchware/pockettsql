@@ -159,7 +159,7 @@ fn raw_sql_batch(sql: &str) -> Vec<u8> {
 fn raw_tm_pkt(req_type: u16) -> Vec<u8> {
     let mut out = raw_all_headers();
     out.extend_from_slice(&req_type.to_le_bytes());
-    out.push(0x00); // isolation/flags payload byte
+    out.extend_from_slice(&[0, 0]); // isolation + name, or name + flags
     out
 }
 

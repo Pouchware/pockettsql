@@ -2228,3 +2228,20 @@ controls. Audit non-default server collations, supplementary Unicode at
 the width boundary, null SAVE semantics and archive replay separately.
 Changing transaction AST fields from String to TransactionName affects
 downstream users that construct parser nodes directly.
+
+### Driver transaction boundaries
+
+Decode the complete [MS-TDS transaction manager request](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-tds/0fb28ba5-ddcb-4d02-95c3-aa5b05ec6092)
+before invoking session operations. An incomplete savepoint name previously
+became an unnamed full rollback. Exercise every proper prefix of 72 generated
+requests and verify on the wire that rejected messages preserve the savepoint.
+Use the session transaction ID for the matching begin and end tokens.
+Archive driver isolation and quoted names together, including inherited
+isolation. Replay tests compare committed rows and the session isolation DMV.
+
+SqlClient named transactions were checked against SQL Edge at four isolation
+levels. This checks session settings and rollback effects only. Lock behavior,
+snapshot conflicts, descriptor validation on incoming requests, error numbers
+for malformed packets and SQL Server 2022/2025 remain unverified. DTC address
+discovery still returns an empty acknowledgement. Distributed enlistment is
+unsupported.

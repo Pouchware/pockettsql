@@ -127,4 +127,41 @@ public sealed partial class TypedOracleTests
             }
         }
     }
+
+    [Fact]
+    public async Task DriverTransactions()
+    {
+        await using var local = new SqlConnection(fx.ConnectionString(encrypt:false, pooling:false));
+        await local.OpenAsync();
+        await using var reference = ReferenceConnection() is string cs ? new SqlConnection(cs) : null;
+        await OpenArithmeticReference(reference);
+        foreach (var conn in new[] { reference, local })
+        {
+            if (conn == null) continue;
+            await Execute(conn, "CREATE TABLE #TxWire (n int)");
+            foreach (var (level, code) in new[] {
+                (System.Data.IsolationLevel.ReadUncommitted, 1),
+                (System.Data.IsolationLevel.ReadCommitted, 2),
+                (System.Data.IsolationLevel.RepeatableRead, 3),
+                (System.Data.IsolationLevel.Serializable, 4)
+            })
+            {
+                using var tx = conn.BeginTransaction(level, "OuterTx");
+                async Task<int> Scalar(string sql)
+                {
+                    await using var cmd = new SqlCommand(sql, conn, tx);
+                    return Convert.ToInt32(await cmd.ExecuteScalarAsync());
+                }
+                Assert.Equal(code, await Scalar("SELECT transaction_isolation_level FROM sys.dm_exec_sessions WHERE session_id=@@SPID"));
+                await Scalar("INSERT #TxWire VALUES(1)");
+                tx.Save("Checkpoint");
+                await Scalar("INSERT #TxWire VALUES(2)");
+                tx.Rollback("Checkpoint");
+                Assert.Equal(1, await Scalar("SELECT SUM(n) FROM #TxWire"));
+                Assert.Equal(1, await Scalar("SELECT @@TRANCOUNT"));
+                tx.Rollback("OuterTx");
+                Assert.Equal("[[0]]", (await ReadApplyRows(conn, "SELECT COUNT(*) AS n FROM #TxWire")).Rows);
+            }
+        }
+    }
 }

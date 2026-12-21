@@ -374,6 +374,26 @@ impl Session {
     }
 
     // TDS transaction manager packets have no enclosing SQL text.
+    pub(super) fn journal_begin(&mut self, name: Option<&str>) -> Result<(), SqlError> {
+        use pockettsql_catalog::IsolationLevel::*;
+        if self.in_execute_batch || !self.replay_enabled() {
+            return Ok(());
+        }
+        // Driver requests have no SQL text. Include inherited isolation too,
+        // since successive entries can come from different connections.
+        let level = match self.isolation_level {
+            ReadUncommitted => "READ UNCOMMITTED",
+            ReadCommitted | ReadCommittedSnapshot => "READ COMMITTED",
+            RepeatableRead => "REPEATABLE READ",
+            Serializable => "SERIALIZABLE",
+            Snapshot => "SNAPSHOT",
+        };
+        self.journal_control(
+            &format!("SET TRANSACTION ISOLATION LEVEL {level}; BEGIN TRANSACTION"),
+            name,
+        )
+    }
+
     pub(super) fn journal_control(
         &mut self,
         command: &str,

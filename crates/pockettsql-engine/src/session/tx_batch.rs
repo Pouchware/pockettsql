@@ -399,6 +399,31 @@ impl Session {
     }
 
     pub fn begin_tx(&mut self) -> Result<(), SqlError> {
+        self.begin_named_tx(None, None)
+    }
+
+    pub fn transaction_descriptor(&self) -> [u8; 8] {
+        if self.trancount == 0 {
+            return [0; 8];
+        }
+        self.runtime.read().current_tx_id.to_le_bytes()
+    }
+
+    pub fn begin_named_tx(&mut self, name: Option<&str>, isolation: Option<IsolationLevel>) -> Result<(), SqlError> {
+        let previous = self.isolation_level;
+        if let Some(level) = isolation {
+            self.isolation_level = level;
+            self.sync_runtime_set_options();
+        }
+        let result = self.begin_tx_inner(name);
+        if result.is_err() && isolation.is_some() {
+            self.isolation_level = previous;
+            self.sync_runtime_set_options();
+        }
+        result
+    }
+
+    fn begin_tx_inner(&mut self, name: Option<&str>) -> Result<(), SqlError> {
         if self.trancount == 0 {
             self.runtime.write().current_tx_id = self.instance.allocate_tx_id();
             let db_now = self.current_db();
@@ -428,11 +453,12 @@ impl Session {
                 self.tx_sqlite_active = false;
             }
             self.tx_snapshot_ver = snapshot;
+            self.outer_tx_name = name.map(str::to_owned);
         }
         // Nested BEGIN changes depth only. Synthetic SQLite savepoints
         // collide with user names and RELEASE destroys later SAVE TRAN marks.
         self.trancount += 1;
-        self.journal_control("BEGIN TRANSACTION", None)
+        self.journal_begin(name)
     }
 
     pub fn commit_tx(&mut self) -> Result<(), SqlError> {

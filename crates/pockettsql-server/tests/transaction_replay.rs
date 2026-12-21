@@ -554,3 +554,46 @@ fn failed_replay_cannot_leave_a_prefix_or_an_open_transaction() {
         s.apply_replay_unit("INSERT t VALUES(1)").unwrap();
     }
 }
+
+#[test]
+fn named_control_replay_preserves_quoted_and_repeated_savepoints() {
+    use pockettsql_engine::IsolationLevel;
+    for level in [IsolationLevel::ReadCommitted, IsolationLevel::Serializable] {
+        let dir = std::env::temp_dir().join(format!("pql-named-{}-{level:?}", std::process::id()));
+        let engine = Engine::new(Instance::in_memory().unwrap());
+        let mut live = engine.open_session("master", "sa").unwrap();
+        let ddl = "CREATE TABLE Marks(k INT PRIMARY KEY)";
+        live.execute_batch(ddl).unwrap();
+        engine.instance().set_wal_archive_dir(Some(dir.clone())).unwrap();
+        let archive = engine.instance().wal_archiver();
+        live.begin_named_tx(Some("@Root]"), Some(level)).unwrap();
+        live.execute_batch("INSERT Marks VALUES (1)").unwrap();
+        live.save_tx("@Ä]mark").unwrap();
+        live.execute_batch("INSERT Marks VALUES (2)").unwrap();
+        live.save_tx("@ä]MARK").unwrap();
+        live.execute_batch("INSERT Marks VALUES (3)").unwrap();
+        live.rollback_tx(Some("@Ä]mark")).unwrap();
+        assert_eq!(live.rollback_tx(Some("@root]")).unwrap_err().number, 6401);
+        live.commit_tx().unwrap();
+        let log = archive.entries_after_seq("master", 0).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(log.len(), 1);
+        let restored = Engine::new(Instance::in_memory().unwrap());
+        let mut replay = restored.open_session("master", "sa").unwrap();
+        replay.set_replay_mode(true);
+        replay.execute_batch(ddl).unwrap();
+        replay.apply_replay_unit(&log[0].sql).unwrap();
+        for session in [&mut live, &mut replay] {
+            assert_eq!(session.trancount(), 0);
+            let iso = session.execute_batch(
+                "SELECT transaction_isolation_level FROM sys.dm_exec_sessions WHERE session_id=@@SPID",
+            ).unwrap();
+            let expected = if level == IsolationLevel::Serializable { 4 } else { 2 };
+            assert!(matches!(&iso[0], ExecOutput::ResultSet(rs)
+                if rs.rows == vec![vec![SqlValue::SmallInt(expected)]]), "{iso:?}");
+            let rows = session.execute_batch("SELECT k FROM Marks ORDER BY k").unwrap();
+            assert!(matches!(&rows[0], ExecOutput::ResultSet(rs)
+                if rs.rows == vec![vec![SqlValue::Int(1)],vec![SqlValue::Int(2)]]));
+        }
+    }
+}

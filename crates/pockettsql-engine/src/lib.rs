@@ -7,6 +7,7 @@ pub mod security;
 pub mod session;
 pub mod sys_procs;
 
+pub use pockettsql_catalog::IsolationLevel;
 pub use engine::{CompiledSelectPlan, CompiledWritePlan, Engine, EngineMetrics};
 pub use rpc::{CompiledRowSink, FastCellRef, FastRpcVal, RpcCall, RpcParam};
 pub use session::{

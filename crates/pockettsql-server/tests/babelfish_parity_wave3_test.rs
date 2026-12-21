@@ -1175,6 +1175,7 @@ async fn wave3_v074_live_tds_wire_tm_savepoint_and_reset() {
     let tm_pkt = |req_type: u16, sp_name: Option<&str>| -> Vec<u8> {
         let mut out = all_headers();
         out.extend_from_slice(&req_type.to_le_bytes());
+        if req_type == 5 { out.push(0); } // isolation
         if let Some(sp) = sp_name {
             let utf16: Vec<u8> = sp
                 .encode_utf16()
@@ -1185,6 +1186,7 @@ async fn wave3_v074_live_tds_wire_tm_savepoint_and_reset() {
         } else {
             out.push(0);
         }
+        if matches!(req_type, 0 | 7 | 8) { out.push(0); } // DTC length or flags
         out
     };
 
@@ -1217,6 +1219,23 @@ async fn wave3_v074_live_tds_wire_tm_savepoint_and_reset() {
         .unwrap();
     let _ = read_tds_message(&mut sock).await.unwrap().unwrap();
 
+    // Invalid control messages must not commit, roll back, or publish an
+    // ENVCHANGE. The valid rollback and final row check verify preservation.
+    for body in [
+        &[8, 0, 6, b'a', 0][..], // truncated name
+        &[8, 0, 0],              // missing flags
+        &[8, 0, 2, 0, 0xd8, 0], // unpaired UTF-16 surrogate
+        &[7, 0, 0, 1, 4],       // incomplete chained BEGIN
+        &[7, 0, 0, 2],          // reserved flags
+        &[5, 0, 6, 0],          // unknown isolation
+    ] {
+        let mut request = all_headers();
+        request.extend_from_slice(body);
+        write_tds_message(&mut sock, PacketType::TransactionManager, 0, 4096, &request).await.unwrap();
+        let (_, _, response) = read_tds_message(&mut sock).await.unwrap().unwrap();
+        assert_eq!(response.first(), Some(&0xAA), "{body:?}");
+    }
+
     write_tds_message(&mut sock, PacketType::TransactionManager, 0, 4096, &tm_pkt(8, Some("sp_a")))
         .await
         .unwrap();
@@ -1228,6 +1247,26 @@ async fn wave3_v074_live_tds_wire_tm_savepoint_and_reset() {
         .await
         .unwrap();
     let _ = read_tds_message(&mut sock).await.unwrap().unwrap();
+
+    // Each chained end must retire exactly the descriptor it replaces.
+    for kind in [7, 8] {
+        let mut request = all_headers();
+        request.extend_from_slice(&[5, 0, 2, 0]);
+        write_tds_message(&mut sock, PacketType::TransactionManager, 0, 4096, &request).await.unwrap();
+        let (_, _, first) = read_tds_message(&mut sock).await.unwrap().unwrap();
+        assert_eq!(&first[..5], &[0xe3, 11, 0, 8, 8]);
+        let mut chain = all_headers();
+        chain.extend_from_slice(&[kind, 0, 0, 1, 4, 0]);
+        write_tds_message(&mut sock, PacketType::TransactionManager, 0, 4096, &chain).await.unwrap();
+        let (_, _, second) = read_tds_message(&mut sock).await.unwrap().unwrap();
+        assert_eq!(&second[..6], &[0xe3, 11, 0, kind + 2, 0, 8]);
+        assert_eq!(&second[6..14], &first[5..13]);
+        assert_eq!(&second[14..19], &first[..5]);
+        assert_ne!(&second[19..27], &first[5..13]);
+        write_tds_message(&mut sock, PacketType::TransactionManager, 0, 4096, &tm_pkt(8, None)).await.unwrap();
+        let (_, _, end) = read_tds_message(&mut sock).await.unwrap().unwrap();
+        assert_eq!(&end[6..14], &second[19..27]);
+    }
 
     let rs = verifier.query("SELECT V FROM dbo.WireSp74 ORDER BY V;").await.unwrap();
     assert_eq!(rs.rows, vec![vec![SqlValue::Int(10)]]);

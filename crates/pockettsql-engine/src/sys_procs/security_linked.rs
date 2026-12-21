@@ -678,7 +678,7 @@ impl Session {
             .conn
             .prepare(
                 r#"
-                SELECT s.name, t.name, c.name, c.column_id, c.default_expr, c.is_nullable,
+                SELECT s.name, t.name, c.name, c.column_id, c.default_definition, c.is_nullable,
                        tp.name, c.max_length, c.precision, c.scale
                 FROM __sys_columns c
                 JOIN __sys_tables t ON t.object_id = c.object_id

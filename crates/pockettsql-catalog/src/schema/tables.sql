@@ -36,6 +36,8 @@ CREATE TABLE IF NOT EXISTS __sys_columns (
     is_computed INTEGER NOT NULL DEFAULT 0,
     computed_definition TEXT NULL,
     default_expr TEXT NULL,
+    default_definition TEXT NULL,
+    default_constraint_name TEXT NULL,
     collation_name TEXT NULL,
     PRIMARY KEY (object_id, column_id)
 );

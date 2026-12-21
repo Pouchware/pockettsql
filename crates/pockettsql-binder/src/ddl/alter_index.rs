@@ -128,8 +128,8 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt, database: &str, c
                         object_id, column_id, name, type_spec, system_type_id, max_length,
                         precision, scale, is_nullable, is_identity, identity_seed, identity_increment,
                         is_primary_key, is_computed, default_expr, collation_name, masking_function,
-                        encryption_type, encryption_type_desc, encryption_algorithm_name, column_encryption_key_id, computed_definition
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?18, ?19, ?20, 0, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?21)
+                        encryption_type, encryption_type_desc, encryption_algorithm_name, column_encryption_key_id, computed_definition, default_definition, default_constraint_name
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?18, ?19, ?20, 0, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?21, ?22, ?23)
                     "#,
                     params![
                         meta.object_id,
@@ -153,6 +153,8 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt, database: &str, c
                         col.identity.map_or(1, |v| v.0),
                         col.identity.map_or(1, |v| v.1),
                         col.computed_definition,
+                        col.default_metadata.as_ref().map(|m| &m.definition),
+                        col.default_metadata.as_ref().and_then(|m| m.name.as_ref()),
                     ],
                 )
                 .map_err(|e| SqlError::internal(e.to_string()))?;
@@ -632,12 +634,12 @@ fn execute_add_constraint(
             result?;
         }
         TableConstraint::PrimaryKey { .. } => return Err(SqlError::internal("Adding a primary key to an existing table is unsupported.")),
-        TableConstraint::Default { column, expr, .. } => {
+        TableConstraint::Default { column, expr, name, definition } => {
             let def_sql = lower_ddl_expr(expr, conn, &DdlScope::default())?;
             let tagged = format!("__SQL__:{def_sql}");
             conn.execute(
-                "UPDATE __sys_columns SET default_expr = ?1 WHERE object_id = ?2 AND name = ?3 COLLATE SQL_Latin1_General_CP1_CI_AS",
-                params![tagged, meta.object_id, column],
+                "UPDATE __sys_columns SET default_expr = ?1, default_definition = ?4, default_constraint_name = ?5 WHERE object_id = ?2 AND name = ?3 COLLATE SQL_Latin1_General_CP1_CI_AS",
+                params![tagged, meta.object_id, column, definition, name],
             )
             .map_err(|e| SqlError::internal(e.to_string()))?;
         }

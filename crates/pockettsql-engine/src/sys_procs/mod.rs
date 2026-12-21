@@ -414,7 +414,7 @@ impl Session {
             .prepare(
                 r#"
                 SELECT s.name, t.name, c.name, c.system_type_id, tp.name, c.max_length,
-                       c.precision, c.scale, c.is_nullable, c.default_expr, c.column_id
+                       c.precision, c.scale, c.is_nullable, c.default_definition, c.column_id
                 FROM __sys_columns c
                 JOIN __sys_tables t ON t.object_id = c.object_id
                 JOIN __sys_schemas s ON s.schema_id = t.schema_id

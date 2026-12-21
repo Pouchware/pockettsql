@@ -1120,12 +1120,19 @@ pub struct CreateTableStmt {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct DefaultMetadata {
+    pub name: Option<String>,
+    pub definition: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct ColumnDef {
     pub name: String,
     pub sql_type: SqlType,
     pub nullable: Option<bool>,
     pub identity: Option<(i64, i64)>,
     pub default: Option<Expr>,
+    pub default_metadata: Option<Box<DefaultMetadata>>,
     pub is_primary_key: bool,
     pub is_unique: bool,
     pub references: Option<ForeignKeyRef>,
@@ -1188,6 +1195,7 @@ pub enum TableConstraint {
     },
     Default {
         name: Option<String>,
+        definition: String,
         column: String,
         expr: Expr,
     },

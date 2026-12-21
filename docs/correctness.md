@@ -3360,3 +3360,19 @@ empty strings, arithmetic, escaped strings, batch size, and defaults added
 after CREATE. Public metadata rendering is a separate pending check.
 Nondeterministic replay, legacy schema upgrades, default expression type
 coercion, and sequence allocation under failure need further coverage.
+
+### Default constraint metadata
+
+Store the declared name and T-SQL definition separately from executable
+storage expressions. The parser preserves original tokens for forms without
+a canonical renderer. sys.objects and sys.default_constraints now agree on
+named defaults, and INFORMATION_SCHEMA and system procedures read the public
+definition. Catalog initialization adds nullable metadata columns to old
+databases. An old definition that was never recorded remains NULL. Previous
+explicit names cannot be distinguished from generated ones on those rows.
+
+DefaultMetadata matched eight expressions across CREATE, ALTER ADD COLUMN
+and ALTER ADD CONSTRAINT on 2022 and 2025 in memory and on disk. Tests check
+explicit names, system naming flags, column IDs and exact definition strings.
+Generated names are engine-specific. Complex functions and nested operator
+parenthesization have not been exhaustively verified.

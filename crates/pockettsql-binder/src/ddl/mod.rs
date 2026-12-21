@@ -398,8 +398,8 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
                 object_id, column_id, name, type_spec, system_type_id, max_length,
                 precision, scale, is_nullable, is_identity, identity_seed, identity_increment,
                 is_primary_key, is_computed, default_expr, collation_name, masking_function,
-                encryption_type, encryption_type_desc, encryption_algorithm_name, column_encryption_key_id, computed_definition
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
+                encryption_type, encryption_type_desc, encryption_algorithm_name, column_encryption_key_id, computed_definition, default_definition, default_constraint_name
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)
             "#,
             params![
                 object_id,
@@ -424,6 +424,8 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
                 enc_alg,
                 enc_cek_id,
                 col.computed_definition,
+                col.default_metadata.as_ref().map(|m| &m.definition),
+                col.default_metadata.as_ref().and_then(|m| m.name.as_ref()),
             ],
         )
         .map_err(|e| SqlError::internal(e.to_string()))?;
@@ -641,6 +643,7 @@ fn create_table_inner(conn: &Connection, stmt: &CreateTableStmt, rows: &[Vec<Sql
                 references: None,
                 collation: c.collation.clone(),
                 computed_expr: None,
+                default_metadata: None,
                 computed_definition: None,
                 persisted: false,
                 check_expr: None,

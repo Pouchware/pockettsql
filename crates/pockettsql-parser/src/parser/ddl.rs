@@ -1016,6 +1016,7 @@ impl<'a> Parser<'a> {
                 references: None,
                 collation: None,
                 computed_expr: Some(computed),
+                default_metadata: None,
                 computed_definition: Some(definition),
                 persisted,
                 check_expr: None,
@@ -1053,6 +1054,7 @@ impl<'a> Parser<'a> {
             references: None,
             collation: None,
             computed_expr: None,
+            default_metadata: None,
             computed_definition: None,
             persisted: false,
             check_expr: None,
@@ -1153,7 +1155,7 @@ impl<'a> Parser<'a> {
                     col.fk_constraint_name = Some(cname);
                     let _ = self.eat_not_for_replication();
                 } else if self.eat_kw("DEFAULT") {
-                    col.default = Some(self.parse_default_expr()?);
+                    self.parse_column_default(&mut col, Some(cname))?;
                 } else if self.eat_kw("CHECK") {
                     let _ = self.eat_not_for_replication();
                     self.expect_tok(&TokenKind::LParen)?;
@@ -1168,7 +1170,7 @@ impl<'a> Parser<'a> {
                     return Err(self.unexpected());
                 }
             } else if self.eat_kw("DEFAULT") {
-                col.default = Some(self.parse_default_expr()?);
+                self.parse_column_default(&mut col, None)?;
             } else if self.eat_kw("PRIMARY") {
                 self.expect_kw("KEY")?;
                 col.pk_clustered = self.parse_clustering();
@@ -1208,6 +1210,53 @@ impl<'a> Parser<'a> {
         }
 
         Ok(col)
+    }
+
+    fn parse_column_default(&mut self, col: &mut ColumnDef, name: Option<String>) -> Result<(), SqlError> {
+        let start = self.pos;
+        let expr = self.parse_default_expr()?;
+        let definition = self.default_definition(start, &expr);
+        col.default_metadata = Some(Box::new(DefaultMetadata { name, definition }));
+        col.default = Some(expr);
+        Ok(())
+    }
+
+    // Metadata is T-SQL. Never reverse-engineer it from storage SQL.
+    fn default_definition(&self, start: usize, expr: &Expr) -> String {
+        fn render(expr: &Expr) -> Option<String> {
+            match expr {
+                Expr::Null => Some("NULL".into()),
+                Expr::Int(n) | Expr::Float(n) => Some(format!("({n})")),
+                Expr::Unary { op: UnaryOp::Minus, expr } => match expr.as_ref() {
+                    Expr::Int(n) | Expr::Float(n) => Some(format!("(-{n})")),
+                    _ => None,
+                },
+                Expr::String { value, is_unicode } => {
+                    let prefix = if *is_unicode { "N" } else { "" };
+                    Some(format!("{prefix}'{}'", value.replace('\'', "''")))
+                }
+                Expr::FunctionCall { name, args, .. } if args.is_empty() && name.parts.len() == 1 =>
+                    Some(format!("{}()", name.table_name().to_ascii_lowercase())),
+                Expr::BinaryOp { left, op, right } => {
+                    let symbol = match op {
+                        BinaryOp::Add => "+", BinaryOp::Sub => "-", BinaryOp::Mul => "*",
+                        BinaryOp::Div => "/", BinaryOp::Mod => "%", _ => return None,
+                    };
+                    let operand = |e: &Expr| render(e).map(|sql| if matches!(e, Expr::BinaryOp { .. }) {
+                        format!("({sql})")
+                    } else { sql });
+                    Some(format!("{}{symbol}{}", operand(left)?, operand(right)?))
+                }
+                _ => None,
+            }
+        }
+        match render(expr) {
+            Some(sql) => format!("({sql})"),
+            None => {
+                let raw = self.slice_raw(start, self.pos);
+                if raw.starts_with('(') { raw } else { format!("({raw})") }
+            }
+        }
     }
 
     pub(super) fn parse_default_expr(&mut self) -> Result<Expr, SqlError> {
@@ -1309,10 +1358,12 @@ impl<'a> Parser<'a> {
             self.expect_tok(&TokenKind::RParen)?;
             Ok(TableConstraint::Check { name, expr })
         } else if self.eat_kw("DEFAULT") {
+            let start = self.pos;
             let expr = self.parse_default_expr()?;
+            let definition = self.default_definition(start, &expr);
             self.expect_kw("FOR")?;
             let column = self.parse_identifier()?;
-            Ok(TableConstraint::Default { name, column, expr })
+            Ok(TableConstraint::Default { name, definition, column, expr })
         } else {
             Err(self.unexpected())
         }

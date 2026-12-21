@@ -39,6 +39,11 @@ pub enum SqlType {
 }
 
 impl SqlType {
+    /// Preserve the declared exact type when an operation changes its shape.
+    pub fn with_decimal_shape(&self, precision: u8, scale: u8) -> Self {
+        Self::fixed_decimal(precision, scale, matches!(self, Self::Numeric { .. }))
+    }
+
     pub fn fixed_decimal(precision: u8, scale: u8, numeric: bool) -> Self {
         if numeric { Self::Numeric { precision, scale } } else { Self::Decimal { precision, scale } }
     }

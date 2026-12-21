@@ -3608,3 +3608,14 @@ single-row inference is provisional. Check parameterization eligibility for
 batch, variable, multi-row, procedure, UPDATE and query hint contexts. Verify
 aggregate and set-operation type identity separately. Old persisted DECIMAL
 specifications cannot recover a discarded NUMERIC spelling.
+
+### Decimal result families in composition
+
+The precision and scale calculation is shared. Result type identity depends
+on the operation. Preserve the source family through SUM, AVG and unary
+numeric transformations. For sets, retain the left fixed-point family.
+For CASE and COALESCE, use the right family if its shape spans the merged
+domain. ExactTypeComposition compares 25 result rows for each of four family
+pairs against both SQL Server 2022 and 2025, including crossed shapes,
+equal shapes and exact result bits. Further probes should cover multi-branch
+expressions, scale reduction at precision 38, windows and persisted views.

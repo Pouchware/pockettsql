@@ -649,7 +649,7 @@ fn lower_set_expr(
             }
             let mut lcols = left_cols.clone();
             for (lc, rc) in lcols.iter_mut().zip(rcols.iter()) {
-                lc.sql_type = crate::expr::widen_branch_type(lc.sql_type.clone(), &rc.sql_type);
+                lc.sql_type = crate::expr::widen_set_type(lc.sql_type.clone(), &rc.sql_type);
                 if *op == SetOp::Union {
                     lc.is_identity = false;
                     lc.nullable |= rc.nullable;

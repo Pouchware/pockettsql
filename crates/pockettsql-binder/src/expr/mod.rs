@@ -19,7 +19,7 @@ pub(crate) use helpers::{collation_conflict, text_semantics, projected_collation
 pub use helpers::{
     lower_comparison_operand, lower_correlated_subquery, normalize_literal_for_column,
 };
-pub(crate) use helpers::widen_branch_type;
+pub(crate) use helpers::{widen_branch_type, widen_set_type};
 use helpers::*;
 
 #[derive(Debug, Clone)]

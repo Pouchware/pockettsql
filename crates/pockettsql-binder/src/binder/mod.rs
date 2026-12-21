@@ -602,8 +602,10 @@ pub struct BoundQuery {
 
 #[derive(Debug, Clone)]
 pub struct BoundOutputInto {
+    /// Includes native rowid identities as well as catalog-managed ranges.
+    pub generates_identity: bool,
     /// Counter metadata only. The range is acquired inside the statement's write scope.
-    pub generated_identity: Option<(i64, Box<ColumnCatalogMeta>)>,
+    pub generated_identity: Option<Box<(i64, ColumnCatalogMeta)>>,
     pub sql: String,
     pub width: usize,
     pub diagnostics: Vec<SqlValue>,

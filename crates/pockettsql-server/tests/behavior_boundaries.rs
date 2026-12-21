@@ -178,13 +178,20 @@ fn empty_insert_select_does_not_copy_the_last_rowid() {
         "CREATE TABLE Targets(id INT IDENTITY PRIMARY KEY, v INT); CREATE TABLE Sources(v INT);",
     )
     .unwrap();
-    let rows = s.execute_batch("INSERT Targets(v) VALUES (1); INSERT Sources VALUES(2),(3); INSERT Targets(v) SELECT v FROM Sources WHERE v < 0; SELECT SCOPE_IDENTITY()").unwrap();
-    assert!(
-        rows.iter().any(
-            |r| matches!(r, ExecOutput::ResultSet(rs) if rs.rows[0][0].to_display_string()=="1")
-        ),
-        "{rows:?}"
-    );
+    let rows = s.execute_batch("INSERT Targets(v) VALUES (1);
+        SELECT CAST(SCOPE_IDENTITY() AS INT);
+        INSERT Sources VALUES(2),(3);
+        SELECT CAST(SCOPE_IDENTITY() AS INT);
+        INSERT Targets(v) SELECT v FROM Sources WHERE v < 0;
+        SELECT CAST(SCOPE_IDENTITY() AS INT);
+        INSERT Targets(v) VALUES(4);
+        INSERT Targets(v) SELECT v FROM Sources WHERE v < 0;
+        SELECT CAST(SCOPE_IDENTITY() AS INT);").unwrap();
+    let values: Vec<_> = rows.iter().filter_map(|out| match out {
+        ExecOutput::ResultSet(rs) => Some(rs.rows[0][0].clone()),
+        _ => None,
+    }).collect();
+    assert_eq!(values, [SqlValue::Int(1), SqlValue::Null, SqlValue::Null, SqlValue::Int(2)]);
 }
 
 #[test]
@@ -1408,7 +1415,7 @@ fn captured_rows_share_the_destination_identity_counter() {
 }
 
 #[test]
-fn explicit_identity_is_captured_before_output_destination_writes() {
+fn output_identity_is_published_without_losing_explicit_source_values() {
     use SqlValue::Int as I;
     let engine = Engine::new(Instance::in_memory().unwrap());
     let mut s = engine.open_session("master", "sa").unwrap();
@@ -1419,7 +1426,7 @@ fn explicit_identity_is_captured_before_output_destination_writes() {
         INSERT Z(id,v) OUTPUT inserted.id INTO Y(v) VALUES(88,8);
         SELECT CAST(SCOPE_IDENTITY() AS INT),CAST(@@IDENTITY AS INT);
         SET IDENTITY_INSERT Z OFF;").unwrap();
-    assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(r) if r.rows==[vec![I(88),I(88)]])), "{out:?}");
+    assert!(out.iter().any(|o| matches!(o, ExecOutput::ResultSet(r) if r.rows==[vec![I(16),I(16)]])), "{out:?}");
     let err = s.execute_batch("INSERT Z(v) OUTPUT inserted.v,inserted.id INTO Y(id,v) VALUES(1000)").unwrap_err();
     assert_eq!(err.number,544);
     let out = s.execute_batch("SELECT id,v FROM Y WHERE v=88; SELECT id,v FROM Z").unwrap();

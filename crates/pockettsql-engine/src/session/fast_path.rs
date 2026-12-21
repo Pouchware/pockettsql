@@ -1077,6 +1077,8 @@ impl Session {
         self.rowcount = affected as i32;
         if track_identity && affected > 0 {
             self.set_last_identity(self.conn.last_insert_rowid());
+        } else if cur_cmd == 0x00C3 && !track_identity {
+            self.clear_insert_identity();
         }
         if let Some(started_at) = started {
             let batch_count = self.pending_fast_queries + 1;
@@ -1123,6 +1125,8 @@ impl Session {
                 self.rowcount = affected as i32;
                 if track_identity && affected > 0 {
                     self.set_last_identity(lid);
+                } else if cur_cmd == 0x00C3 && !track_identity {
+                    self.clear_insert_identity();
                 }
                 if let Some(started_at) = started {
                     let batch_count = self.pending_fast_queries + 1;

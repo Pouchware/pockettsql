@@ -831,7 +831,7 @@ impl Session {
             let count = u64::try_from(keep).map_err(|_| SqlError::internal("Too many rows."))?;
             let rowcount = i32::try_from(keep).map_err(|_| SqlError::arithmetic_overflow("INSERT EXEC row count exceeds INT."))?;
             let range = batches.first().filter(|_| keep > 0)
-                .and_then(|(target, _)| target.generated_identity.as_ref())
+                .and_then(|(target, _)| target.generated_identity.as_deref())
                 .map(|(oid, id)| self.identity_range_in(*oid, id, target.attached_catalog.as_deref())).transpose()?;
             let identity = tmeta.columns.iter().position(|c| c.is_identity);
             let mut last_id = None;
@@ -873,6 +873,8 @@ impl Session {
             }
             if let Some(id) = last_id {
                 self.set_last_identity(id);
+            } else if identity.is_none() {
+                self.clear_insert_identity();
             }
             self.rowcount = rowcount;
             if !self.nocount {
@@ -924,7 +926,11 @@ impl Session {
         let bound = bind_insert_with_identity(input, &self.conn, self, identity)?;
         let Some(meta) = meta_opt else {
             self.run_bound_write_capturing_identity(&bound, outputs, explicit_id_col.as_ref())?;
-            if let Some((_, range)) = &generated_identity && self.rowcount > 0 {
+            if !bound.track_identity {
+                self.clear_insert_identity();
+            } else if let Some((_, range)) = &generated_identity && self.rowcount > 0
+                && !bound.output_into.as_ref().is_some_and(|target| target.generates_identity)
+            {
                 self.set_last_identity(range.at(i64::from(self.rowcount) - 1)?);
             }
             return Ok(());
@@ -952,13 +958,18 @@ impl Session {
         };
         let count = inserted_rows.len() as u64;
         self.rowcount = count as i32;
-        if let Some(row) = inserted_rows.last()
-            && let Some(pos) = meta.columns.iter().position(|c| c.is_identity)
-        {
-            self.set_last_identity(row[pos].as_i64()?.ok_or_else(|| SqlError::internal("Missing inserted identity."))?);
-        }
-        if let Some(out) = projection {
-            out.emit(self, &inserted_rows, &[], outputs)?;
+        let output_id = if let Some(out) = projection {
+            out.emit(self, &inserted_rows, &[], outputs)?
+        } else {
+            None
+        };
+        if let Some(pos) = meta.columns.iter().position(|c| c.is_identity) {
+            if let Some(row) = inserted_rows.last() {
+                let source_id = row[pos].as_i64()?.ok_or_else(|| SqlError::internal("Missing inserted identity."))?;
+                self.set_last_identity(output_id.unwrap_or(source_id));
+            }
+        } else {
+            self.clear_insert_identity();
         }
         if has_triggers {
             self.fire_triggers_for_event(&meta, TriggerEvent::Insert, &inserted_rows, &[], outputs)?;

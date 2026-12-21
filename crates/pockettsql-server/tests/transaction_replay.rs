@@ -210,3 +210,118 @@ fn rejected_bulk_payload_is_rolled_back_as_one_write() {
     };
     assert!(rows.rows.is_empty());
 }
+
+#[test]
+fn rejected_explicit_commit_cannot_leak_rows() {
+    for mode in ["sql", "direct", "rpc", "one_batch"] {
+        let instance = Instance::in_memory().unwrap();
+        let engine = Engine::new(instance.clone());
+        let mut s = engine.open_session("master", "sa").unwrap();
+        s.execute_batch("CREATE TABLE t(i INT)").unwrap();
+        let hook = std::sync::Arc::new(RejectWrites(Default::default()));
+        instance.set_replication_hook(Some(hook.clone()));
+        if mode != "one_batch" {
+            s.execute_batch("BEGIN TRAN").unwrap();
+            s.execute_batch("INSERT t VALUES(7)").unwrap();
+        }
+        let error = match mode {
+            "one_batch" => s
+                .execute_batch("BEGIN TRAN; INSERT t VALUES(7); COMMIT TRAN")
+                .unwrap_err(),
+            "direct" => s.commit_tx().unwrap_err(),
+            "rpc" => s
+                .execute_rpc(RpcCall {
+                    proc_name: "sp_executesql".into(),
+                    proc_id: Some(10),
+                    params: vec![RpcParam::simple(
+                        None,
+                        SqlValue::String("COMMIT TRAN".into()),
+                        SqlType::NVarChar(None),
+                        false,
+                    )],
+                })
+                .unwrap_err(),
+            _ => s.execute_batch("COMMIT TRAN").unwrap_err(),
+        };
+        assert!(error.message.contains("quorum unavailable"), "{error}");
+        assert_eq!(hook.0.load(std::sync::atomic::Ordering::Relaxed), 1);
+        if s.trancount() > 0 {
+            assert_eq!(s.commit_tx().unwrap_err().number, 3930);
+            s.rollback_tx(None).unwrap();
+        }
+        let result = s.execute_batch("SELECT i FROM t").unwrap();
+        let ExecOutput::ResultSet(rows) = &result[0] else {
+            panic!()
+        };
+        assert!(rows.rows.is_empty(), "{mode}");
+    }
+}
+
+#[derive(Default)]
+struct Votes(std::sync::Mutex<Vec<(String, bool)>>);
+impl pockettsql_catalog::ReplicationHook for Votes {
+    fn is_leader(&self) -> bool {
+        true
+    }
+    fn replicate_write(&self, _: &str, _: &str) -> Result<(), pockettsql_types::SqlError> {
+        panic!("publication after local commit");
+    }
+    fn replicate_pending(
+        &self,
+        _: &str,
+        sql: &str,
+    ) -> Result<Option<u64>, pockettsql_types::SqlError> {
+        let mut votes = self.0.lock().unwrap();
+        votes.push((sql.into(), false));
+        Ok(Some(votes.len() as u64))
+    }
+    fn finish_local_commit(&self, id: u64, ok: bool) -> Result<(), pockettsql_types::SqlError> {
+        let mut votes = self.0.lock().unwrap();
+        let vote = &mut votes[usize::try_from(id).unwrap() - 1];
+        assert!(!vote.1);
+        assert!(ok);
+        vote.1 = true;
+        Ok(())
+    }
+}
+
+#[test]
+fn successful_votes_publish_one_replayable_unit_per_commit() {
+    let instance = Instance::in_memory().unwrap();
+    let engine = Engine::new(instance.clone());
+    let mut writer = engine.open_session("master", "sa").unwrap();
+    let ddl = "CREATE TABLE t(i INT PRIMARY KEY)";
+    writer.execute_batch(ddl).unwrap();
+    let hook = std::sync::Arc::new(Votes::default());
+    instance.set_replication_hook(Some(hook.clone()));
+    writer.execute_batch("INSERT t VALUES(1)").unwrap();
+    writer.begin_tx().unwrap();
+    writer.execute_batch("INSERT t VALUES(2)").unwrap();
+    writer.save_tx("mark").unwrap();
+    writer.execute_batch("INSERT t VALUES(3)").unwrap();
+    writer.rollback_tx(Some("mark")).unwrap();
+    writer.commit_tx().unwrap();
+    writer
+        .execute_batch("BEGIN TRAN; INSERT t VALUES(4); COMMIT")
+        .unwrap();
+    writer.execute_batch("BEGIN TRAN").unwrap();
+    writer.execute_batch("INSERT t VALUES(5)").unwrap();
+    writer.execute_batch("COMMIT").unwrap();
+    let copy = Engine::new(Instance::in_memory().unwrap());
+    let mut reader = copy.open_session("master", "sa").unwrap();
+    reader.execute_batch(ddl).unwrap();
+    let votes = hook.0.lock().unwrap();
+    assert_eq!(votes.len(), 4);
+    for (sql, committed) in votes.iter() {
+        assert!(committed);
+        reader.execute_batch(sql).unwrap();
+        assert_eq!(reader.trancount(), 0);
+    }
+    for session in [&mut writer, &mut reader] {
+        let result = session.execute_batch("SELECT i FROM t ORDER BY i").unwrap();
+        let ExecOutput::ResultSet(rows) = &result[0] else {
+            panic!()
+        };
+        assert_eq!(rows.rows, [1, 2, 4, 5].map(|n| vec![SqlValue::Int(n)]));
+    }
+}

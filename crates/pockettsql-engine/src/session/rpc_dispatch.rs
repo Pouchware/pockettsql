@@ -1376,6 +1376,10 @@ impl Session {
         }
 
         let db_at_start = self.current_db();
+        let replay_sql = if needs_wal_sql && !decl_inits.is_empty() {
+            format!("{}\n{stmt_sql}", decl_inits.join("\n"))
+        } else { stmt_sql };
+        let armed = needs_wal_sql && self.arm_terminal_commit(parsed, &replay_sql);
         let saved_vars = std::mem::replace(&mut self.vars, child_vars);
         let saved_scope_id = self.scope_identity.take();
         let saved_chain = self.ownership_chain_schema.take();
@@ -1395,6 +1399,7 @@ impl Session {
         self.scope_identity = saved_scope_id;
         let final_child_vars = std::mem::replace(&mut self.vars, saved_vars);
 
+        let needs_wal_sql = needs_wal_sql && !self.disarm_terminal_commit(armed);
         last_res?;
         if needs_wal_sql && self.trancount == 0 && !self.conn.is_autocommit()
             && let Some(ExecOutput::Error(err)) = outputs[start..].iter().find(|out| matches!(out, ExecOutput::Error(_)))
@@ -1403,11 +1408,6 @@ impl Session {
         }
 
         if needs_wal_sql {
-            let replay_sql = if decl_inits.is_empty() {
-                stmt_sql
-            } else {
-                format!("{}\n{stmt_sql}", decl_inits.join("\n"))
-            };
             self.journal_request(&db_at_start, &replay_sql, has_write)?;
         }
 

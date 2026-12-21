@@ -450,8 +450,17 @@ impl Session {
             if !self.tx_sqlite_active && !self.tx_staged_ops.is_empty() {
                 self.materialize_tx_to_sqlite()?;
             }
+            if let Err(err) = self.vote_explicit_commit() {
+                self.xact_uncommittable = true;
+                self.finish_replica_vote(false)?;
+                return Err(err);
+            }
             if self.tx_sqlite_active {
                 if let Err(err) = retry_busy_cancellable(&self.cancel_flag, || self.conn.execute_batch("COMMIT")) {
+                    if self.replica_vote.is_some() {
+                        self.xact_uncommittable = true;
+                        self.finish_replica_vote(false)?;
+                    }
                     if self.conn.is_autocommit() {
                         self.tx_sqlite_active = false;
                         self.xact_uncommittable = true;
@@ -502,6 +511,7 @@ impl Session {
         } else {
             self.trancount -= 1;
         }
+        self.finish_replica_vote(true)?;
         self.journal_control("COMMIT TRANSACTION", None)
     }
 
@@ -910,6 +920,7 @@ impl Session {
         }
         let db_at_start = self.current_db();
         let should_replay = self.replay_request(parsed);
+        let armed = should_replay && self.arm_terminal_commit(parsed, sql);
         let prev_in_batch = self.in_execute_batch;
         self.in_execute_batch = true;
         let mut outputs = Vec::new();
@@ -927,6 +938,7 @@ impl Session {
             match res {
                 Ok(FlowSignal::Goto(label)) => {
                     self.in_execute_batch = prev_in_batch;
+                    self.disarm_terminal_commit(armed);
                     let err = SqlError::new(
                         133,
                         15,
@@ -944,6 +956,7 @@ impl Session {
                 Ok(FlowSignal::Return(_)) | Ok(_) => {}
                 Err(e) => {
                     self.in_execute_batch = prev_in_batch;
+                    self.disarm_terminal_commit(armed);
                     self.last_error = e.number;
                     if self.trancount > 0
                         && ((self.xact_abort && !ignore_xact_abort_error(e.number))
@@ -960,6 +973,7 @@ impl Session {
             }
         }
         self.in_execute_batch = prev_in_batch;
+        let should_replay = should_replay && !self.disarm_terminal_commit(armed);
         if should_replay && self.trancount == 0 && !self.conn.is_autocommit()
             && let Some(ExecOutput::Error(err)) = outputs.iter().find(|out| matches!(out, ExecOutput::Error(_)))
         {

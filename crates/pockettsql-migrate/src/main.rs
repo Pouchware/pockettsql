@@ -51,11 +51,11 @@ enum Command {
         #[arg(long, default_value_t = false)]
         all_user_dbs: bool,
 
-        /// Target pockettsql data directory.
+        /// Target PocketTSQL data directory. Stop all processes using it before import.
         #[arg(long, default_value = "./data")]
         data_dir: PathBuf,
 
-        /// Drop and recreate target database(s) if they already exist.
+        /// Replace each existing target only after its import succeeds.
         #[arg(long, default_value_t = false)]
         replace: bool,
 
@@ -106,11 +106,11 @@ enum Command {
         #[arg(long)]
         db: Option<String>,
 
-        /// Target pockettsql data directory.
+        /// Target PocketTSQL data directory. Stop all processes using it before import.
         #[arg(long, default_value = "./data")]
         data_dir: PathBuf,
 
-        /// Drop and recreate the target database if it already exists.
+        /// Replace each existing target only after its import succeeds.
         #[arg(long, default_value_t = false)]
         replace: bool,
 

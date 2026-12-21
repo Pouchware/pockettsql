@@ -34,6 +34,7 @@ CREATE TABLE IF NOT EXISTS __sys_columns (
     identity_increment INTEGER NOT NULL DEFAULT 1,
     is_primary_key INTEGER NOT NULL DEFAULT 0,
     is_computed INTEGER NOT NULL DEFAULT 0,
+    computed_definition TEXT NULL,
     default_expr TEXT NULL,
     collation_name TEXT NULL,
     PRIMARY KEY (object_id, column_id)

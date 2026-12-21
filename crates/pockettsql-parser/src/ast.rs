@@ -1123,6 +1123,8 @@ pub struct ColumnDef {
     pub references: Option<ForeignKeyRef>,
     pub collation: Option<String>,
     pub computed_expr: Option<Expr>,
+    /// Original expression tokens, excluding AS and PERSISTED.
+    pub computed_definition: Option<String>,
     pub persisted: bool,
     pub check_expr: Option<Expr>,
     pub is_row_start: bool,

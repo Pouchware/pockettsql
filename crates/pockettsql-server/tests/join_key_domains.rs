@@ -596,3 +596,28 @@ fn explicit_comparison_survives_derived_and_union_projection() {
         assert_eq!(rows(&mut s, sql), vec![vec![SqlValue::Int(4)]], "{sql}");
     }
 }
+
+#[test]
+fn computed_definitions_survive_reopen_without_becoming_defaults() {
+    let dir = std::env::temp_dir().join(format!("pql_definition_{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    {
+        let engine = Engine::new(Instance::open_dir(&dir).unwrap());
+        let mut s = engine.open_session("master", "sa").unwrap();
+        s.execute_batch(
+            "CREATE TABLE Formulas(k NVARCHAR(10), token AS REPLACE(k,N'a',N'x') PERSISTED);
+             ALTER TABLE Formulas ADD pos AS (CHARINDEX(N'a',k))",
+        ).unwrap();
+    }
+    {
+        let engine = Engine::new(Instance::open_dir(&dir).unwrap());
+        let mut s = engine.open_session("master", "sa").unwrap();
+        let values = rows(&mut s, "SELECT definition,CAST(is_persisted AS INT)
+            FROM sys.computed_columns WHERE object_id=OBJECT_ID(N'dbo.Formulas') ORDER BY column_id");
+        assert_eq!(values, vec![
+            vec![SqlValue::String("REPLACE(k,N'a',N'x')".into()), SqlValue::Int(1)],
+            vec![SqlValue::String("(CHARINDEX(N'a',k))".into()), SqlValue::Int(0)],
+        ]);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -1170,8 +1170,10 @@ SELECT c.object_id AS object_id, c.name AS name, c.column_id AS column_id,
        CAST(NULL AS TEXT) AS column_encryption_key_database_name,
        0 AS is_hidden, CASE WHEN c.masking_function IS NOT NULL THEN 1 ELSE 0 END AS is_masked,
        CAST(NULL AS INTEGER) AS graph_type, CAST(NULL AS TEXT) AS graph_type_desc,
-       c.default_expr AS definition, 1 AS uses_database_collation, 0 AS is_persisted
-FROM __sys_columns c
+       c.computed_definition AS definition, 1 AS uses_database_collation,
+       (SELECT x.hidden = 3 FROM pragma_table_xinfo(t.physical_name) AS x
+        WHERE x.name = c.name COLLATE NOCASE) AS is_persisted
+FROM __sys_columns c JOIN __sys_tables t ON t.object_id=c.object_id
 WHERE c.is_computed = 1;
 
 DROP VIEW IF EXISTS __view_sys_table_types;

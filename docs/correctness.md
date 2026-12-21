@@ -1796,3 +1796,17 @@ together for comparisons, membership and subsequent projections.
 An Azure SQL Edge probe joined a and á via an accent-insensitive derived
 column and returned four pairs. This is additional evidence only.
 Repeat on SQL Server 2022 and 2025, including conflicting explicit labels.
+
+### Computed column catalog source
+
+CREATE lost the expression and ALTER stored the Rust Debug form in a
+default field. Capture the original expression token span in ColumnDef
+and store it separately in the catalog. Read persistence from the
+physical generated column kind, including on older databases. A missing
+legacy source remains NULL. Existing physical expressions and data are
+unchanged. Query both definitions after reopening the database.
+
+SQL Server may normalize whitespace, brackets and function names.
+Original source retention does not reproduce normalized display text.
+The dependency flag still needs semantic inference. Legacy expressions
+with missing source must not be migrated as AS (NULL).

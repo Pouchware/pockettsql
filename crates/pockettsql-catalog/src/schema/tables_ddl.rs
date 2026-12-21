@@ -37,6 +37,13 @@ pub(super) fn create_catalog_tables(conn: &Connection) -> Result<(), SqlError> {
     for ddl in MIGRATIONS {
         let _ = conn.execute(ddl, []);
     }
+    // A missing source expression on old databases is unknown. Do not
+    // present a Rust Debug dump or an SQLite expression as the original SQL.
+    let storage = |e: rusqlite::Error| SqlError::internal(e.to_string());
+    if !conn.column_exists(Some("main"), "__sys_columns", "computed_definition").map_err(storage)? {
+        conn.execute("ALTER TABLE __sys_columns ADD COLUMN computed_definition TEXT", [])
+            .map_err(storage)?;
+    }
     let has_binding: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('__sys_fks') WHERE name='key_index_id')",
         [], |row| row.get(0),

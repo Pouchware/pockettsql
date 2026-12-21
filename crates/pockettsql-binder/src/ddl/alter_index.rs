@@ -104,7 +104,7 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt) -> Result<(), Sql
                         obj.table_name()
                     )),
                     Some(e) => Some(format!("{e:?}")),
-                    None => col.computed_expr.as_ref().map(|e| format!("{e:?}")),
+                    None => None,
                 };
                 let (enc_type, enc_type_desc, enc_alg, enc_cek_id) = match &col.encrypted_with {
                     Some((cek, etype, alg)) => {
@@ -130,8 +130,8 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt) -> Result<(), Sql
                         object_id, column_id, name, type_spec, system_type_id, max_length,
                         precision, scale, is_nullable, is_identity, identity_seed, identity_increment,
                         is_primary_key, is_computed, default_expr, collation_name, masking_function,
-                        encryption_type, encryption_type_desc, encryption_algorithm_name, column_encryption_key_id
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?18, ?19, ?20, 0, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+                        encryption_type, encryption_type_desc, encryption_algorithm_name, column_encryption_key_id, computed_definition
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?18, ?19, ?20, 0, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?21)
                     "#,
                     params![
                         meta.object_id,
@@ -154,6 +154,7 @@ fn alter_table_inner(conn: &Connection, stmt: &AlterTableStmt) -> Result<(), Sql
                         col.identity.is_some(),
                         col.identity.map_or(1, |v| v.0),
                         col.identity.map_or(1, |v| v.1),
+                        col.computed_definition,
                     ],
                 )
                 .map_err(|e| SqlError::internal(e.to_string()))?;

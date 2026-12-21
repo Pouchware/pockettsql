@@ -197,12 +197,10 @@ fn lower_insert_source(
 
     let explicit_col_count = target_cols.len() - omitted_defaults.len();
 
-
-    let sql;
     let empty_row = generated_default.then(|| InsertSource::Values(vec![Vec::new()]));
     let source = empty_row.as_ref().unwrap_or(&stmt.source);
-    match source {
-        InsertSource::DefaultValues => sql = None,
+    let sql = match source {
+        InsertSource::DefaultValues => None,
         InsertSource::Values(rows) => {
             // Infer the VALUES relation before converting to the destination.
             // DEFAULT and encrypted fields already belong to the target domain.
@@ -291,11 +289,11 @@ fn lower_insert_source(
                 row_sqls.push(format!("({})", vals.join(", ")));
             }
             let values = format!("VALUES {}", row_sqls.join(", "));
-            sql = Some(if let Some(limit) = insert_limit(stmt, ctx, Some(row_sqls.len()))? {
+            Some(if let Some(limit) = insert_limit(stmt, ctx, Some(row_sqls.len()))? {
                 format!("SELECT * FROM ({values}) LIMIT {limit}")
             } else {
                 values
-            });
+            })
         }
         InsertSource::Select(sel) => {
             if select_body_has_into(&sel.body) {
@@ -363,12 +361,12 @@ fn lower_insert_source(
             if let Some(limit) = limit {
                 inner_sel.push_str(&format!(" LIMIT {limit}"));
             }
-            sql = Some(inner_sel);
+            Some(inner_sel)
         }
         InsertSource::Exec(_) => {
             return Err(SqlError::syntax("INSERT EXEC must be executed via session.", 1));
         }
-    }
+    };
 
     Ok((sql, target_cols))
 }

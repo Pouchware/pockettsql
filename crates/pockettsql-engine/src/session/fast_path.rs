@@ -798,6 +798,18 @@ impl Session {
                     ).map_err(|e| self.map_sqlite_err(e))? {
                         return Ok(None);
                     }
+                    // Raw and coordinator writes cannot observe the failing NEW
+                    // row. Admit them only when the dispatcher needs no observer.
+                    let observe = match &batches[0].statements[0] {
+                        Stmt::Insert(ins) if !bound.track_identity
+                            && matches!(&ins.source, pockettsql_parser::InsertSource::Values(rows) if rows.len() > 1) =>
+                            self.candidate_columns(&tm, None)?.is_some(),
+                        Stmt::Update(upd) => self.candidate_columns(&tm, Some(upd))?.is_some(),
+                        _ => false,
+                    };
+                    if observe {
+                        return Ok(None);
+                    }
                     if self.attachment_epoch.get() != before_bind
                         || bound.has_volatile_sysvar
                         || bound.params.len() > 64

@@ -4,6 +4,8 @@ use super::*;
 use pockettsql_catalog::functions::WriteCandidate;
 use pockettsql_parser::{InsertSource, InsertStmt};
 
+type CandidateColumns = Vec<(String, SqlType)>;
+
 impl Session {
     pub(super) fn guarded_insert(
         &mut self,
@@ -131,14 +133,13 @@ impl Session {
         conflict.map_or(Ok(()), Err)
     }
 
-    pub(super) fn with_write_candidate(
-        &mut self,
+    // Both the dispatcher and the compiled RPC admission check use this
+    // decision. None means the statement needs no per-row observation.
+    pub(super) fn candidate_columns(
+        &self,
         table: &TableMeta,
         update: Option<&pockettsql_parser::UpdateStmt>,
-        attempts: &mut i64,
-        outputs: &mut Vec<ExecOutput>,
-        execute: impl FnOnce(&mut Self, &mut Vec<ExecOutput>) -> Result<(), SqlError>,
-    ) -> Result<(), SqlError> {
+    ) -> Result<Option<CandidateColumns>, SqlError> {
         let keys = self
             .conn
             .prepare_cached(
@@ -182,8 +183,22 @@ impl Session {
                         .any(|(name, _)| columns.iter().any(|(c, _)| c.eq_ignore_ascii_case(name)))
             })
         {
-            return execute(self, outputs);
+            return Ok(None);
         }
+        Ok(Some(columns))
+    }
+
+    pub(super) fn with_write_candidate(
+        &mut self,
+        table: &TableMeta,
+        update: Option<&pockettsql_parser::UpdateStmt>,
+        attempts: &mut i64,
+        outputs: &mut Vec<ExecOutput>,
+        execute: impl FnOnce(&mut Self, &mut Vec<ExecOutput>) -> Result<(), SqlError>,
+    ) -> Result<(), SqlError> {
+        let Some(columns) = self.candidate_columns(table, update)? else {
+            return execute(self, outputs);
+        };
         // The TEMP trigger belongs to this connection only. Its creation and
         // removal share the write boundary, including rollback on cleanup errors.
         self.with_write_scope(true, outputs, |s, out| {

@@ -2245,3 +2245,19 @@ snapshot conflicts, descriptor validation on incoming requests, error numbers
 for malformed packets and SQL Server 2022/2025 remain unverified. DTC address
 discovery still returns an empty acknowledgement. Distributed enlistment is
 unsupported.
+
+### Transaction notifications and EXEC scope
+
+Observe outer transaction transitions at the session lifecycle boundary.
+Per-request observation is optional. A change in depth alone cannot model
+commit followed by begin within one batch. Streamed and buffered TDS responses
+share the notification cursor and DONE transaction flag. Nested BEGIN, inner
+COMMIT and savepoint rollback do not retire the outer descriptor.
+
+Check EXEC depth after successful module or dynamic SQL execution. SQL Edge
+reported 266 (severity 16, state 2) for explicit depth changes with implicit
+transactions off. The changed transaction state and prior result sets survive
+that diagnostic. SqlClient comparisons cover SQL and parameterized completion
+of driver transactions, prior rows read before NextResult raises 266, dynamic
+BEGIN, and implicit DML. Verify nested result ordering, cancellation races,
+bulk requests and prepared statement diagnostics against 2022 and 2025.

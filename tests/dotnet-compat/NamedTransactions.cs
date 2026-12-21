@@ -162,6 +162,56 @@ public sealed partial class TypedOracleTests
                 tx.Rollback("OuterTx");
                 Assert.Equal("[[0]]", (await ReadApplyRows(conn, "SELECT COUNT(*) AS n FROM #TxWire")).Rows);
             }
+            // End a driver-owned transaction with SQL, then reuse the connection.
+            foreach (var rpc in new[] { false, true })
+            foreach (var commit in new[] { false, true })
+            {
+                await Execute(conn, "DELETE FROM #TxWire");
+                using var tx = conn.BeginTransaction();
+                await using var cmd = new SqlCommand(
+                    "INSERT #TxWire VALUES(" + (rpc ? "@n" : "7") + "); " +
+                    (commit ? "COMMIT" : "ROLLBACK"), conn, tx);
+                if (rpc) cmd.Parameters.Add("@n", System.Data.SqlDbType.Int).Value = 7;
+                if (rpc)
+                {
+                    var error = await Assert.ThrowsAsync<SqlException>(() => cmd.ExecuteNonQueryAsync());
+                    Assert.Equal(266, error.Number);
+                    Assert.Equal(16, error.Class);
+                    Assert.Equal(2, error.State);
+                }
+                else await cmd.ExecuteNonQueryAsync();
+                Assert.Null(tx.Connection);
+                Assert.Equal(commit ? "[[1]]" : "[[0]]",
+                    (await ReadApplyRows(conn, "SELECT COUNT(*) AS n FROM #TxWire")).Rows);
+            }
+            using (var tx = conn.BeginTransaction())
+            {
+                await using var cmd = new SqlCommand("SELECT @n AS n; COMMIT", conn, tx);
+                cmd.Parameters.Add("@n", System.Data.SqlDbType.Int).Value = 23;
+                await using var reader = await cmd.ExecuteReaderAsync();
+                Assert.True(await reader.ReadAsync());
+                Assert.Equal(23, reader.GetInt32(0));
+                var mismatch = await Assert.ThrowsAsync<SqlException>(() => reader.NextResultAsync());
+                Assert.Equal(266, mismatch.Number);
+                Assert.Null(tx.Connection);
+            }
+            foreach (var sql in new[] { "EXEC(N'BEGIN TRAN')", "EXEC sp_executesql N'BEGIN TRAN'" })
+            {
+                var error = await Assert.ThrowsAsync<SqlException>(() => Execute(conn, sql));
+                Assert.Equal(266, error.Number);
+                Assert.Equal(16, error.Class);
+                Assert.Equal(2, error.State);
+                Assert.Equal("[[1]]", (await ReadApplyRows(conn, "SELECT @@TRANCOUNT AS n")).Rows);
+                await Execute(conn, "ROLLBACK");
+            }
+            await Execute(conn, "SET IMPLICIT_TRANSACTIONS ON");
+            await using (var insert = new SqlCommand("INSERT #TxWire VALUES(@n)", conn))
+            {
+                insert.Parameters.Add("@n", System.Data.SqlDbType.Int).Value = 9;
+                await insert.ExecuteNonQueryAsync();
+            }
+            Assert.Equal("[[1]]", (await ReadApplyRows(conn, "SELECT @@TRANCOUNT AS n")).Rows);
+            await Execute(conn, "ROLLBACK; SET IMPLICIT_TRANSACTIONS OFF");
         }
     }
 }

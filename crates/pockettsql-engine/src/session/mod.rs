@@ -60,6 +60,7 @@ mod stmt_ddl_control;
 mod stmt_dispatch;
 mod replay;
 mod execution_mode;
+pub mod transaction_events;
 mod tx_batch;
 mod write_target;
 mod udf_vm;
@@ -413,6 +414,7 @@ pub struct Session {
     last_input_sql: String,
     in_ddl_trigger: bool,
     ddl_trigger_rolled_back: bool,
+    transaction_trace: Option<transaction_events::Trace>,
     outer_tx_name: Option<String>,
     pub(crate) app_role_cookie: Option<(String, Vec<u8>)>,
     /// True when the session holds only default resettable state (no SET option changes,
@@ -952,6 +954,7 @@ impl Session {
             last_input_sql: String::new(),
             in_ddl_trigger: false,
             ddl_trigger_rolled_back: false,
+            transaction_trace: None,
             outer_tx_name: None,
             app_role_cookie: None,
             reset_clean: true,

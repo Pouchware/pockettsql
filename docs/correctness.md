@@ -2899,3 +2899,15 @@ then checks the result after a new write. This avoids hiding a cancelled
 write behind a test rollback. The wait scenario uses a 150 ms delay and
 requires that the request is still pending at cancellation. Local lock
 tests synchronize on the actual wait graph or schema ownership.
+
+### Discard incomplete TDS requests before dispatch
+
+The first header carries reset options, while the last carries IGNORE.
+Preserving only the first header or dispatching a single ignored packet
+could execute an abandoned INSERT. Assemble the flags before dispatch
+and consume pending bulk state on discard. SQL Server 2022 and 2025
+returned DONE_ERROR with CurCmd 0 for SQL and RPC and 0xFD for bulk.
+The raw probe compares bytes and subsequent rows for single and split
+SQL batches, RPC and armed bulk. SqlClient abort tests separately check
+transaction state, commit and contents across four batch configurations.
+MARS shares the handling but still needs independent live coverage.

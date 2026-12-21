@@ -51,6 +51,12 @@ pub const DEFAULT_MAX_TDS_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 impl PacketHeader {
     pub const SIZE: usize = 8;
 
+    // MS-TDS 2.2.3.1.2. Reset flags belong to the first packet. IGNORE
+    // belongs to the terminal packet and cancels the entire assembled event.
+    pub(crate) fn completed_status(self, initial: u8) -> u8 {
+        initial | (self.status & 0x03)
+    }
+
     pub fn from_bytes(buf: &[u8; 8]) -> std::io::Result<Self> {
         let packet_type = PacketType::from_u8(buf[0]).ok_or_else(|| {
             std::io::Error::new(
@@ -63,6 +69,11 @@ impl PacketHeader {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!("Invalid TDS packet length < {}: {length}", Self::SIZE),
+            ));
+        }
+        if buf[1] & 0x03 == 0x02 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData, "TDS IGNORE requires EOM",
             ));
         }
         Ok(Self {
@@ -136,6 +147,7 @@ pub async fn read_tds_message_limited<R: AsyncRead + Unpin>(
         }
 
         if (hdr.status & 0x01) != 0 {
+            msg_status = hdr.completed_status(msg_status);
             break;
         }
     }
@@ -265,6 +277,7 @@ pub async fn read_tds_message_into<R: AsyncRead + Unpin>(
             packet_count += 1;
             cursor += pkt_len;
             if (hdr.status & 0x01) != 0 {
+                msg_status = hdr.completed_status(msg_status);
                 complete = true;
                 break;
             }

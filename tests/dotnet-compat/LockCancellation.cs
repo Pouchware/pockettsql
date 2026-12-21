@@ -48,7 +48,25 @@ public sealed partial class TypedOracleTests
     public async Task MarsCancelBlockedWriteDescendingIdentity(bool schema)
         => await CheckCancellation(schema, false, true, true, true, true, pressure: true, allocations: true, descending: true);
 
-    private async Task CheckCancellation(bool schema, bool rpc, bool transaction, bool abort, bool caught, bool mars, bool pressure = false, bool readTemp = false, bool allocations = false, bool descending = false)
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(true, false, false)]
+    [InlineData(true, true, false)]
+    [InlineData(false, false, true)]
+    [InlineData(false, true, true)]
+    [InlineData(true, false, true)]
+    [InlineData(true, true, true)]
+    public Task MarsCancelBatchTransaction(bool schema, bool rpc, bool abort)
+        => CheckCancellation(schema, rpc, false, abort, false, true, batchTransaction: true);
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task MarsCancelBatchTransactionDelay(bool abort)
+        => CheckCancellation(false, false, false, abort, false, true, batchTransaction: true, delay: true);
+
+    private async Task CheckCancellation(bool schema, bool rpc, bool transaction, bool abort, bool caught, bool mars, bool pressure = false, bool readTemp = false, bool allocations = false, bool descending = false, bool batchTransaction = false, bool delay = false)
     {
         var cs = ReferenceConnection();
         if (cs == null) return;
@@ -102,13 +120,15 @@ public sealed partial class TypedOracleTests
                 var update = $"UPDATE dbo.{name} SET v=v+{(rpc ? "@v" : "100")} WHERE k=1";
                 if (caught)
                     update = $"BEGIN TRY {update}; END TRY BEGIN CATCH THROW 50001, 'Attention reached CATCH', 1; END CATCH";
+                if (delay) update = $"WAITFOR DELAY '00:00:04'; {update}";
+                if (batchTransaction) update = $"BEGIN TRANSACTION; {update}; COMMIT";
                 await using var cmd = new SqlCommand(update, writer, tx);
                 if (rpc) cmd.Parameters.Add("@v", System.Data.SqlDbType.Int).Value = 100;
                 // Leave more than one SMP window unread while cancelling a different SID.
                 var siblingRows = string.Join(",", Enumerable.Range(1, 32).Select(n => $"({n})"));
                 await using var sibling = new SqlCommand(
                     $"SELECT n, REPLICATE(N'x', 3900) FROM (VALUES {siblingRows}) AS v(n) ORDER BY n", writer, tx);
-                await using var cursor = mars ? await sibling.ExecuteReaderAsync() : null;
+                await using var cursor = mars && !batchTransaction ? await sibling.ExecuteReaderAsync() : null;
                 if (cursor != null) Assert.True(await cursor.ReadAsync());
                 await Execute(owner, "BEGIN TRANSACTION");
                 Task<int> work;

@@ -41,21 +41,38 @@ impl Session {
     pub fn finish_mars_batch(
         &mut self,
         initial: [u8; 8],
-        position: usize,
+        outputs: &mut [super::ExecOutput],
     ) -> Result<(), super::SqlError> {
         if self.trancount == 0 || self.transaction_descriptor() == initial {
             return Ok(());
         }
+        use pockettsql_types::error::ErrorOrigin;
+        let position = outputs.len();
+        let attention = match outputs.last_mut() {
+            Some(super::ExecOutput::Error(error)) if error.is_attention() => Some(error),
+            _ => None,
+        };
         if let Some(trace) = &mut self.transaction_trace {
             trace.position = position;
         }
         self.rollback_tx(None)?;
-        Err(super::SqlError::new(
+        let aborted = super::SqlError::new(
             3997,
             16,
             1,
             "A transaction that was started in a MARS batch is still active at the end of the batch. The transaction is rolled back.",
-        ))
+        );
+        // An interrupted statement reports the batch rollback as its primary error
+        // while retaining the attention origin and termination INFO. A
+        // pre-execution schema wait keeps its original diagnostic.
+        if let Some(error) = attention {
+            if error.origin != ErrorOrigin::SchemaAttention {
+                *error = aborted.with_origin(error.origin);
+            }
+            Ok(())
+        } else {
+            Err(aborted)
+        }
     }
 
     pub fn can_execute_without_transaction(&self) -> bool {

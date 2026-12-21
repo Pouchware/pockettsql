@@ -2,6 +2,20 @@
 //! The binder decides the target type. Storage and wire paths must not infer it again.
 use crate::{SqlDecimal, SqlError, SqlType, SqlValue};
 
+/// ARITHIGNORE affects diagnostics. It cannot override an aborting
+/// arithmetic policy selected by ANSI_WARNINGS or ARITHABORT.
+pub fn arithmetic_returns_null(ansi_warnings: bool, arithabort: bool) -> bool {
+    !ansi_warnings && !arithabort
+}
+
+/// SQL Server checks the quotient even when only the remainder is used.
+pub fn integer_div_rem(a: i64, b: i64, wide: bool, remainder: bool) -> Result<i64, SqlError> {
+    if b == 0 { return Err(SqlError::divide_by_zero()); }
+    let q = a.checked_div(b).ok_or_else(|| overflow(&SqlType::BigInt))?;
+    if !wide && i32::try_from(q).is_err() { return Err(overflow(&SqlType::Int)); }
+    Ok(if remainder { a % b } else { q })
+}
+
 fn overflow(ty: &SqlType) -> SqlError {
     let name = ty.sql_server_name();
     match ty {

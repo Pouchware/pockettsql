@@ -521,7 +521,7 @@ fn value_as_i64(raw: ValueRef<'_>) -> Option<i64> {
     }
 }
 
-pub(super) fn register_batch3_udfs(conn: &Connection) -> rusqlite::Result<()> {
+pub(super) fn register_batch3_udfs(conn: &Connection, runtime: Arc<RwLock<SessionRuntimeInfo>>) -> rusqlite::Result<()> {
     let det = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
 
     conn.create_scalar_function("tsql_str", -1, det, |ctx| {
@@ -736,7 +736,7 @@ pub(super) fn register_batch3_udfs(conn: &Connection) -> rusqlite::Result<()> {
         ("tsql_avg_int", ExactAggregate::IntAverage),
         ("tsql_avg_bigint", ExactAggregate::BigIntAverage),
     ] {
-        conn.create_window_function(name, 1, det, aggregate)?;
+        conn.create_window_function(name, 1, det, aggregate.with_runtime(Arc::clone(&runtime)))?;
     }
     conn.create_window_function("tsql_first_non_null", 1, det, IgnoreNullsWindow { take_first: true })?;
     conn.create_window_function("tsql_last_non_null", 1, det, IgnoreNullsWindow { take_first: false })?;

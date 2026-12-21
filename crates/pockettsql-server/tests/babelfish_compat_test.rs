@@ -350,14 +350,15 @@ fn babelfish_set_options_and_session_semantics() {
     );
     sess.execute_batch("SET QUOTED_IDENTIFIER ON;").unwrap();
 
-    // 17..18. SET ARITHABORT OFF + ANSI_WARNINGS OFF & SET ARITHIGNORE ON suppress div-by-zero
+    // 17..18. ARITHIGNORE cannot override ANSI_WARNINGS or ARITHABORT.
     assert_eq!(sess.execute_batch("SELECT 10 / 0;").unwrap_err().number, 8134);
     sess.execute_batch("SET ARITHABORT OFF; SET ANSI_WARNINGS OFF;")
         .unwrap();
     assert_eq!(scalar_val(&mut sess, "SELECT 10 / 0;"), SqlValue::Null);
     sess.execute_batch("SET ARITHABORT ON; SET ANSI_WARNINGS ON; SET ARITHIGNORE ON;")
         .unwrap();
-    assert_eq!(scalar_val(&mut sess, "SELECT 10 / 0;"), SqlValue::Null);
+    let err = sess.execute_batch("SELECT 10 / 0;").unwrap_err();
+    assert_eq!((err.number, err.severity, err.state), (8134, 16, 1));
     sess.execute_batch("SET ARITHIGNORE OFF;").unwrap();
 
     // 19. SET PARSEONLY ON parses without executing DML, still validates syntax

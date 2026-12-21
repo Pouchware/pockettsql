@@ -173,6 +173,10 @@ impl Default for SessionRuntimeInfo {
 }
 
 impl SessionRuntimeInfo {
+    pub(super) fn arithmetic_returns_null(&self) -> bool {
+        pockettsql_types::arithmetic_returns_null(self.ansi_warnings, self.arithabort)
+    }
+
     pub fn new(db_name: impl Into<String>, login_name: impl Into<String>) -> Self {
         Self {
             db_name: db_name.into(),
@@ -256,6 +260,7 @@ pub fn register_sqlite_extensions(
     crate::tz::register_timezone_udfs(conn)?;
     system::register_variant_udfs(conn)?;
     system::register_ddm_udf(conn)?;
+    crypto_agg::register_batch3_udfs(conn, Arc::clone(&runtime))?;
     crate::cdc_ct::register_ct_cdc_functions(conn)?;
 
     Ok(())
@@ -371,7 +376,7 @@ pub(super) fn value_ref_to_decimal(v: ValueRef<'_>) -> rusqlite::Result<SqlDecim
     }
 }
 
-pub(super) fn dec_bin_op<F>(v1: ValueRef<'_>, v2: ValueRef<'_>, f: F) -> rusqlite::Result<Value>
+pub(super) fn dec_bin_op<F>(runtime: &RwLock<SessionRuntimeInfo>, v1: ValueRef<'_>, v2: ValueRef<'_>, f: F) -> rusqlite::Result<Value>
 where
     F: FnOnce(SqlDecimal, SqlDecimal) -> Result<SqlDecimal, pockettsql_types::SqlError>,
 {
@@ -380,10 +385,11 @@ where
     }
     let d1 = value_ref_to_decimal(v1)?;
     let d2 = value_ref_to_decimal(v2)?;
-    let res = f(d1, d2).map_err(|e| {
-        tsql_udf_err(e.number, e.severity, e.state, &e.message)
-    })?;
-    Ok(Value::Text(res.to_string()))
+    match f(d1, d2) {
+        Ok(d) => Ok(Value::Text(d.to_string())),
+        Err(e) if matches!(e.number, 8115 | 8134) && runtime.read().arithmetic_returns_null() => Ok(Value::Null),
+        Err(e) => Err(tsql_udf_err(e.number, e.severity, e.state, &e.message)),
+    }
 }
 
 pub(super) fn get_f64_arg(v: ValueRef<'_>) -> rusqlite::Result<Option<f64>> {

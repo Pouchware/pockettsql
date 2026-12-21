@@ -223,8 +223,8 @@ pub fn eval_expr(
                 if lv.is_null() || rv.is_null() {
                     return Ok(SqlValue::Null);
                 }
-                let suppress = !vars.arithabort() && !vars.ansi_warnings();
-                eval_numeric_binop(*op, &lv, &rv, vars.arithignore() || suppress, suppress)
+                let suppress = pockettsql_types::arithmetic_returns_null(vars.ansi_warnings(), vars.arithabort());
+                eval_numeric_binop(*op, &lv, &rv, suppress)
             }
         },
         Expr::IsNull { expr, negated } => {
@@ -365,8 +365,7 @@ pub(super) fn eval_numeric_binop(
     op: BinaryOp,
     lv: &SqlValue,
     rv: &SqlValue,
-    suppress_div0: bool,
-    suppress_overflow: bool,
+    suppress: bool,
 ) -> Result<SqlValue, SqlError> {
     let integer = |v: &SqlValue| match v {
         SqlValue::Int(i) => Ok(i128::from(*i)),
@@ -374,23 +373,29 @@ pub(super) fn eval_numeric_binop(
         _ => Err(SqlError::internal("Numeric conversion requires bound execution")),
     };
     let (a, b) = (integer(lv)?, integer(rv)?);
-    if matches!(op, BinaryOp::Div | BinaryOp::Mod) && b == 0 {
-        return if suppress_div0 { Ok(SqlValue::Null) }
-            else { Err(SqlError::new(8134, 16, 1, "Divide by zero error encountered.")) };
+    let wide = matches!(lv, SqlValue::BigInt(_)) || matches!(rv, SqlValue::BigInt(_));
+    if matches!(op, BinaryOp::Div | BinaryOp::Mod) {
+        let ty = if wide { SqlType::BigInt } else { SqlType::Int };
+        return match pockettsql_types::integer_div_rem(
+            i64::try_from(a).map_err(|_| SqlError::arithmetic_overflow("Invalid dividend"))?,
+            i64::try_from(b).map_err(|_| SqlError::arithmetic_overflow("Invalid divisor"))?,
+            wide, op == BinaryOp::Mod,
+        ) {
+            Ok(v) => ty.checked_integer(v),
+            Err(_) if suppress => Ok(SqlValue::Null),
+            Err(e) => Err(e),
+        };
     }
     // Two signed 64-bit operands fit all these intermediates in i128.
     let result = match op {
         BinaryOp::Add => a + b,
         BinaryOp::Sub => a - b,
         BinaryOp::Mul => a * b,
-        BinaryOp::Div => a / b,
-        BinaryOp::Mod => a % b,
         BinaryOp::BitAnd => a & b,
         BinaryOp::BitOr => a | b,
         BinaryOp::BitXor => a ^ b,
         _ => unreachable!(),
     };
-    let wide = matches!(lv, SqlValue::BigInt(_)) || matches!(rv, SqlValue::BigInt(_));
     let value = if wide {
         i64::try_from(result).ok().map(SqlValue::BigInt)
     } else {
@@ -398,7 +403,7 @@ pub(super) fn eval_numeric_binop(
     };
     match value {
         Some(v) => Ok(v),
-        None if suppress_overflow => Ok(SqlValue::Null),
+        None if suppress => Ok(SqlValue::Null),
         None => Err(SqlError::arithmetic_overflow(format!(
             "Arithmetic overflow error converting expression to data type {}.",
             if wide { "bigint" } else { "int" }

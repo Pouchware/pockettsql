@@ -610,10 +610,10 @@ fn lower_value(
                     if l.sql_type.is_decimal() || r.sql_type.is_decimal() {
                         decimal_arithmetic(*op, left, right, &l, &r, ctx.parameterized_integers)
                     } else if l.sql_type.is_integer() && r.sql_type.is_integer() {
-                        arithmetic(format!("tsql_idiv({}, {})", l.sql, r.sql))
+                        let wide = u8::from(widen_numeric(&l.sql_type, &r.sql_type) == SqlType::BigInt);
+                        arithmetic(format!("tsql_idiv({}, {}, {wide})", l.sql, r.sql))
                     } else {
-                        let suppress = ctx.vars.arithignore()
-                            || (!ctx.vars.arithabort() && !ctx.vars.ansi_warnings());
+                        let suppress = pockettsql_types::arithmetic_returns_null(ctx.vars.ansi_warnings(), ctx.vars.arithabort());
                         let sql = if suppress {
                             format!(
                                 "(CASE WHEN CAST(({r}) AS REAL) = 0.0 THEN NULL ELSE (({l}) / ({r})) END)",
@@ -632,9 +632,11 @@ fn lower_value(
                 }
                 BinaryOp::Mod => {
                     if l.sql_type.is_integer() && r.sql_type.is_integer() {
+                        let sql_type = widen_numeric(&l.sql_type, &r.sql_type);
+                        let wide = u8::from(sql_type == SqlType::BigInt);
                         Ok(BoundExpr {
-                            sql: format!("tsql_imod({}, {})", l.sql, r.sql),
-                            sql_type: widen_numeric(&l.sql_type, &r.sql_type),
+                            sql: format!("tsql_imod({}, {}, {wide})", l.sql, r.sql),
+                            sql_type,
                             nullable,
                         })
                     } else if l.sql_type.is_decimal() || r.sql_type.is_decimal() {

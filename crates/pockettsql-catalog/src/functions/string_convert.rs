@@ -836,13 +836,14 @@ pub(super) fn register_string_and_convert_udfs(
         if source == "date" && style == 0 && let Some(midnight) = date_midnight(target, val) {
             return Ok(midnight);
         }
-        let (dfmt, num_ra) = {
+        let (dfmt, num_ra, null_arithmetic) = {
             let guard = rt_conv.read();
-            (guard.dateformat.clone(), guard.numeric_roundabort)
+            (guard.dateformat.clone(), guard.numeric_roundabort, guard.arithmetic_returns_null())
         };
         match convert_value_with_style_fmt(target, val, style, &dfmt, num_ra, source) {
             Ok(v) => Ok(v),
             Err(_) if is_try => Ok(Value::Null),
+            Err(e) if null_arithmetic && (e.starts_with("TSQL_ERR_220_") || e.starts_with("TSQL_ERR_248_") || e.starts_with("TSQL_ERR_8115_")) => Ok(Value::Null),
             Err(e) => Err(rusqlite::Error::UserFunctionError(e.into())),
         }
     })?;
@@ -865,7 +866,7 @@ pub(super) fn register_string_and_convert_udfs(
         let value = narrow(result);
         if !value.is_finite() {
             let g = approx_runtime.read();
-            if g.arithignore || (!g.arithabort && !g.ansi_warnings) {
+            if g.arithmetic_returns_null() {
                 return Ok(Value::Null);
             }
             if b == 0.0 && matches!(ctx.get_raw(2), ValueRef::Text(b"/")) {
@@ -876,69 +877,29 @@ pub(super) fn register_string_and_convert_udfs(
         Ok(Value::Real(value))
     })?;
 
-    // 6. Exact Decimal UDFs (tsql_dec_div omits DETERMINISTIC so SQLite doesn't hoist div-by-zero out of CASE/IIF)
-    reg_det(conn, "tsql_dec_add", 2, |ctx| {
-        dec_bin_op(ctx.get_raw(0), ctx.get_raw(1), |a, b| a.checked_add(b))
-    })?;
-    reg_det(conn, "tsql_dec_sub", 2, |ctx| {
-        dec_bin_op(ctx.get_raw(0), ctx.get_raw(1), |a, b| a.checked_sub(b))
-    })?;
-    for (name, subtract) in [("tsql_dec_add", false), ("tsql_dec_sub", true)] {
-        reg_det(conn, name, 4, move |ctx| {
-            let precision = ctx.get::<u8>(2)?;
-            let scale = ctx.get::<u8>(3)?;
-            dec_bin_op(ctx.get_raw(0), ctx.get_raw(1), |a, b| {
-                a.checked_add_to(if subtract { b.checked_neg()? } else { b }, precision, scale)
+    // Persisted views may still use the two-argument forms.
+    for name in ["tsql_dec_add", "tsql_dec_sub", "tsql_dec_mul", "tsql_dec_div", "tsql_dec_mod"] {
+        let options = Arc::clone(&runtime);
+        reg_det(conn, name, -1, move |ctx| {
+            let shape = match ctx.len() {
+                2 => None,
+                4 => Some((ctx.get::<u8>(2)?, ctx.get::<u8>(3)?)),
+                _ => return Err(rusqlite::Error::InvalidParameterCount(ctx.len(), 4)),
+            };
+            dec_bin_op(&options, ctx.get_raw(0), ctx.get_raw(1), |a, b| match (name, shape) {
+                ("tsql_dec_add", Some((p, s))) => a.checked_add_to(b, p, s),
+                ("tsql_dec_sub", Some((p, s))) => a.checked_add_to(b.checked_neg()?, p, s),
+                ("tsql_dec_mul", Some((p, s))) => a.checked_mul_to(b, p, s),
+                ("tsql_dec_div", Some((p, s))) => a.sql_quotient(b, p, s),
+                ("tsql_dec_add", None) => a.checked_add(b),
+                ("tsql_dec_sub", None) => a.checked_sub(b),
+                ("tsql_dec_mul", None) => a.checked_mul(b),
+                ("tsql_dec_div", None) => a.checked_div(b),
+                ("tsql_dec_mod", None) => a.checked_rem(b),
+                _ => Err(pockettsql_types::SqlError::internal("Invalid fixed-point operation.")),
             })
         })?;
     }
-    reg_det(conn, "tsql_dec_mul", 2, |ctx| {
-        dec_bin_op(ctx.get_raw(0), ctx.get_raw(1), |a, b| a.checked_mul(b))
-    })?;
-    reg_det(conn, "tsql_dec_mul", 4, |ctx| {
-        let precision = ctx.get::<u8>(2)?;
-        let scale = ctx.get::<u8>(3)?;
-        dec_bin_op(ctx.get_raw(0), ctx.get_raw(1), |a, b| a.checked_mul_to(b, precision, scale))
-    })?;
-    let rt_ddiv = Arc::clone(&runtime);
-    reg_det(conn, "tsql_dec_div", -1, move |ctx| {
-        // Persisted views may still use the original two-argument form.
-        let result_type = match ctx.len() {
-            2 => None,
-            4 => Some((ctx.get::<u8>(2)?, ctx.get::<u8>(3)?)),
-            _ => return Err(rusqlite::Error::InvalidParameterCount(ctx.len(), 4)),
-        };
-        let v1 = ctx.get_raw(0);
-        let v2 = ctx.get_raw(1);
-        if matches!(v1, ValueRef::Null) || matches!(v2, ValueRef::Null) {
-            return Ok(Value::Null);
-        }
-        let g = rt_ddiv.read();
-        let suppress = g.arithignore || (!g.arithabort && !g.ansi_warnings);
-        drop(g);
-        if suppress && let Ok(d2) = value_ref_to_decimal(v2) && d2.unscaled == 0 {
-            return Ok(Value::Null);
-        }
-        dec_bin_op(v1, v2, |a, b| match result_type {
-            Some((p, s)) => a.sql_quotient(b, p, s),
-            None => a.checked_div(b),
-        })
-    })?;
-    let rt_dmod = Arc::clone(&runtime);
-    reg_det(conn, "tsql_dec_mod", 2, move |ctx| {
-        let v1 = ctx.get_raw(0);
-        let v2 = ctx.get_raw(1);
-        if matches!(v1, ValueRef::Null) || matches!(v2, ValueRef::Null) {
-            return Ok(Value::Null);
-        }
-        let g = rt_dmod.read();
-        let suppress = g.arithignore || (!g.arithabort && !g.ansi_warnings);
-        drop(g);
-        if suppress && let Ok(d2) = value_ref_to_decimal(v2) && d2.unscaled == 0 {
-            return Ok(Value::Null);
-        }
-        dec_bin_op(v1, v2, |a, b| a.checked_rem(b))
-    })?;
     reg_det(conn, "tsql_dec_neg", 1, |ctx| {
         let v = ctx.get_raw(0);
         if matches!(v, ValueRef::Null) {
@@ -962,23 +923,6 @@ pub(super) fn register_string_and_convert_udfs(
             std::cmp::Ordering::Greater => 1,
         };
         Ok(Value::Integer(ord))
-    })?;
-
-    let rt_imod = Arc::clone(&runtime);
-    reg_det(conn, "tsql_imod", 2, move |ctx| {
-        if matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
-            return Ok(Value::Null);
-        }
-        let a: i64 = ctx.get(0)?;
-        let b: i64 = ctx.get(1)?;
-        if b == 0 {
-            let g = rt_imod.read();
-            if g.arithignore || (!g.arithabort && !g.ansi_warnings) {
-                return Ok(Value::Null);
-            }
-            return Err(tsql_udf_err(8134, 16, 1, "Divide by zero error encountered."));
-        }
-        Ok(Value::Integer(a % b))
     })?;
 
     use ScalarResult::{Arg, Owned};

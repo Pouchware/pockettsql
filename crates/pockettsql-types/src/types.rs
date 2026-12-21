@@ -149,6 +149,15 @@ impl SqlType {
         )
     }
 
+    pub fn replace_result(&self, pattern: &Self, replacement: &Self) -> Self {
+        let large = matches!(self, Self::VarChar(None) | Self::NVarChar(None));
+        if [self, pattern, replacement].iter().any(|t| matches!(t, Self::NChar(_) | Self::NVarChar(_))) {
+            Self::NVarChar((!large).then_some(4000))
+        } else {
+            Self::VarChar((!large).then_some(8000))
+        }
+    }
+
     pub fn charindex_result(&self) -> Self {
         match self {
             Self::VarChar(None) | Self::NVarChar(None) | Self::VarBinary(None) => Self::BigInt,

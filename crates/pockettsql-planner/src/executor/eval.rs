@@ -922,13 +922,22 @@ pub(super) fn eval_scalar_function(
             }
         }
         "REPLACE" => {
-            if vals.len() >= 3 && !vals[0].is_null() && !vals[1].is_null() && !vals[2].is_null() {
-                Ok(SqlValue::String(
-                    sql_as_string(&vals[0]).replace(&sql_as_string(&vals[1]), &sql_as_string(&vals[2])),
-                ))
-            } else {
-                Ok(SqlValue::Null)
+            if vals.iter().any(SqlValue::is_null) {
+                return Ok(SqlValue::Null);
             }
+            let [FunctionArg::Expr(source), FunctionArg::Expr(Expr::String { is_unicode: pat, .. }),
+                FunctionArg::Expr(Expr::String { is_unicode: to, .. })] = args else {
+                return Err(SqlError::internal("Unresolved REPLACE arguments"));
+            };
+            let slot = schema.resolve_slot(source)
+                .ok_or_else(|| SqlError::internal("Unresolved REPLACE source"))?;
+            let column = &schema.cols[slot];
+            let literal = |unicode| if unicode { SqlType::NVarChar(None) } else { SqlType::VarChar(None) };
+            let ty = column.sql_type.replace_result(&literal(*pat), &literal(*to));
+            let [text, pattern, replacement] = [0, 1, 2].map(|i| sql_as_string(&vals[i]));
+            Ok(SqlValue::String(pockettsql_types::util::replace_text(
+                &text, &pattern, &replacement, column.collation, &ty,
+            )))
         }
         "CHARINDEX" => {
             if vals.iter().any(SqlValue::is_null) {

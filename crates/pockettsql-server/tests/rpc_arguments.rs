@@ -84,3 +84,26 @@ fn invalid_arguments_never_reach_writes() {
         matches!(&out[0],ExecOutput::ResultSet(r) if r.rows==vec![vec![SqlValue::Int(1),SqlValue::Int(2)]])
     );
 }
+
+#[test]
+fn unused_arguments_still_convert_on_cache_hits() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE Received(a INT)").unwrap();
+    let sql = "INSERT Received VALUES (@a)";
+    let def = "@a INT,@unused TINYINT";
+    for v in [256, 5, 256] {
+        let result = s.execute_compiled_dml_fast(
+            sql,
+            def,
+            &[("@unused", FastRpcVal::Int(v)), ("@a", FastRpcVal::Int(1))],
+        );
+        if v == 5 {
+            assert!(result.unwrap().is_some());
+        } else {
+            assert_eq!(result.err().expect("unused overflow").number, 220);
+        }
+    }
+    let out = s.execute_batch("SELECT a FROM Received").unwrap();
+    assert!(matches!(&out[0],ExecOutput::ResultSet(r) if r.rows==vec![vec![SqlValue::Int(1)]]));
+}

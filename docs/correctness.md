@@ -1247,3 +1247,9 @@ multiple processes, clock reversal, the window from SQLite commit to archive
 publication, and non-atomic updates spanning master and user databases.
 Crash tests should inject process termination at each durable transition.
 A global position cannot identify a separate archive with reused numbers.
+
+The crash_restore integration test kills a separate process after observing
+the first replayed sequence in the destination file, before the delayed
+second statement finishes. Reopening rejects access and recovery-only, then
+allows a fresh full restore. This covers one interruption point on local disk.
+It does not simulate torn sectors, power loss or interrupted master writes.

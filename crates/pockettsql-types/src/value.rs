@@ -5,6 +5,21 @@ use crate::error::SqlError;
 use crate::guid::format_guid_upper;
 use crate::types::SqlType;
 
+/// Text to BIT is a zero test, not a bounded integer conversion.
+/// SQL Server accepts spaces after the optional sign, but not tabs.
+pub fn text_to_bit(text: &str) -> Option<bool> {
+    let text = text.trim_matches(' ');
+    if text.eq_ignore_ascii_case("true") { return Some(true); }
+    if text.eq_ignore_ascii_case("false") { return Some(false); }
+    let digits = text.strip_prefix(['+', '-']).unwrap_or(text).trim_start_matches(' ');
+    let mut nonzero = false;
+    for byte in digits.bytes() {
+        if !byte.is_ascii_digit() { return None; }
+        nonzero |= byte != b'0';
+    }
+    Some(nonzero)
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum SqlValue {
     Null,
@@ -107,11 +122,8 @@ impl SqlValue {
             SqlValue::Real(f) => Ok(Some(*f != 0.0)),
             SqlValue::Float(f) => Ok(Some(*f != 0.0)),
             SqlValue::Decimal(d) => Ok(Some(d.unscaled != 0)),
-            SqlValue::String(s) => match s.trim().to_ascii_uppercase().as_str() {
-                "1" | "TRUE" => Ok(Some(true)),
-                "0" | "FALSE" | "" => Ok(Some(false)),
-                _ => Err(SqlError::conversion_failed(s, "bit")),
-            },
+            SqlValue::String(s) => text_to_bit(s).map(Some)
+                .ok_or_else(|| SqlError::conversion_failed(s, "bit")),
             other => Err(SqlError::conversion_failed(&other.to_display_string(), "bit")),
         }
     }
@@ -229,4 +241,23 @@ fn hex_encode(bytes: &[u8]) -> String {
         let _ = write!(&mut out, "{b:02X}");
     }
     out
+}
+
+#[cfg(test)]
+mod bit_tests {
+    use super::*;
+
+    #[test]
+    fn bit_text_conversion_scans_all_digits_without_integer_overflow() {
+        for (text, expected) in [
+            ("-  00", false), ("+", false), ("-1", true), ("  TRUE  ", true),
+            ("99999999999999999999999999999999999999999", true),
+        ] {
+            assert_eq!(SqlValue::String(text.into()).coerce_numeric(&SqlType::Bit).unwrap(),
+                SqlValue::Bit(expected));
+        }
+        for text in ["0.1", "1e2", "1 0", "1\t", "99999999999999999999999999999999999999999x"] {
+            assert!(SqlValue::String(text.into()).coerce_numeric(&SqlType::Bit).is_err());
+        }
+    }
 }

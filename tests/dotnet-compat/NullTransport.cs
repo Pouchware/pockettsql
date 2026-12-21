@@ -14,6 +14,9 @@ public sealed partial class TypedOracleTests
         {
             var events = new List<string>();
             foreach (var query in new[] {
+                "SELECT TRY_CONVERT(bit,'9223372036854775808'),TRY_CONVERT(bit,'99999999999999999999999999999999999999999'),TRY_CONVERT(bit,'+'),TRY_CONVERT(bit,'-'),TRY_CONVERT(bit,'+2'),TRY_CONVERT(bit,'-0'),TRY_CONVERT(bit,'  TRUE  '),TRY_CONVERT(bit,'1.0'),TRY_CONVERT(bit,'1e2'),TRY_CONVERT(bit,'-00000000000000000000000000000000000000000000000000000')",
+                "SELECT TRY_CONVERT(bit,CHAR(9)+'1'),TRY_CONVERT(bit,'1'+CHAR(9)),TRY_CONVERT(bit,CHAR(9)),TRY_CONVERT(bit,'+   2'),TRY_CONVERT(bit,'-  00'),TRY_CONVERT(bit,'  '),TRY_CONVERT(bit,'1 0')",
+                "SELECT ISNULL(CAST(NULL AS bit),'2'),ISNULL(CAST(NULL AS bit),'-1'),CAST(0.1 AS bit),CAST(-0.1 AS bit),CAST(0.0 AS bit)",
                 "SELECT ISNULL(CAST(NULL AS decimal(6,2)),1.239),ISNULL(CAST(NULL AS decimal(6,2)),1.239)*1000,ISNULL(CAST(NULL AS decimal(6,2)),1.239)+1",
                 "SELECT TOP (1) COALESCE(x,1),COALESCE(1,x),COALESCE(x,x),ISNULL(x,x),ISNULL(x,1),ISNULL(1,x),COALESCE(x,NULL,1),ISNULL(x,NULL) FROM (VALUES(CAST(NULL AS int)),(2)) t(x) ORDER BY x",
                 "SELECT ISNULL(NULL,NULL),ISNULL(NULL,1),COALESCE(NULL,1),COALESCE(1,NULL),COALESCE(CAST(NULL AS INT),1)",

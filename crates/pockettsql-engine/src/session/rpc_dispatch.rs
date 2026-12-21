@@ -1294,16 +1294,9 @@ impl Session {
                 if !decls.is_empty() {
                     child_vars.reserve(decls.len());
                     for (i, d) in decls.iter().enumerate() {
-                        let provided = params
-                            .iter()
-                            .skip(2)
-                            .find(|p| {
-                                p.name
-                                    .as_deref()
-                                    .map(|n| n.trim_start_matches('@').eq_ignore_ascii_case(&d.name_lower))
-                                    .unwrap_or(false)
-                            })
-                            .or_else(|| params.get(2 + i));
+                        let provided = super::fast_path::rpc_argument(
+                            &params[2..], i, &d.name_lower, |p| p.name.as_deref().unwrap_or(""),
+                        );
 
                         let (var_type, val) = match provided {
                             Some(p)
@@ -1327,15 +1320,7 @@ impl Session {
                                     let dv = self.eval_expr_typed(def_expr, Some(&d.sql_type))?;
                                     (d.sql_type.clone(), dv)
                                 } else {
-                                    let clean_name = d.orig_name.trim_start_matches('@');
-                                    return Err(SqlError::new(
-                                        8178,
-                                        16,
-                                        1,
-                                        format!(
-                                            "The parameterized query '({pdef_trimmed}){stmt_sql}' expects the parameter '@{clean_name}', which was not supplied."
-                                        ),
-                                    ));
+                                    return Err(d.missing_argument(pdef_trimmed, &stmt_sql));
                                 }
                             }
                         };

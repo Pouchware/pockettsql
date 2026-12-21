@@ -228,11 +228,14 @@ impl Session {
                     Some(self.parse_pdef_shared(pdef_trimmed)?)
                 };
 
+                if !arguments_present(pdef_decls.as_deref(), rpc_args, pdef_trimmed, sql)? {
+                    return Ok(None);
+                }
                 let mut dummy_vars = HashMap::new();
                 if let Some(decls) = &pdef_decls {
                     dummy_vars.reserve(decls.len());
                     for (i, d) in decls.iter().enumerate() {
-                        let fv = find_fast_rpc_arg(rpc_args, &d.name_lower, Some(i));
+                        let fv = find_fast_rpc_arg(rpc_args, &d.name_lower, i)?;
                         let sv = fast_rpc_val_to_sql_value(fv, &d.sql_type)?;
                         dummy_vars.insert(d.name_lower.to_string(), (d.sql_type.clone(), sv));
                     }
@@ -307,6 +310,7 @@ impl Session {
                         bound.params.is_empty(),
                     );
                     Ok(Some(Arc::new(CompiledSelectPlan {
+                        declarations: pdef_decls.clone(),
                         sqlite_sql: Box::from(bound.sql.as_str()),
                         columns: bound.columns.into_boxed_slice(),
                         col_kinds,
@@ -348,6 +352,10 @@ impl Session {
                 0
             }
         };
+
+        if !arguments_present(self.local_plan_l1[l1_idx].plan.declarations.as_deref(), rpc_args, pdef_trimmed, sql)? {
+            return Ok(None);
+        }
 
         if self.read_snap_allowed
             && self.trancount == 0
@@ -428,7 +436,7 @@ impl Session {
                     param_pos,
                     sql_type,
                 } => {
-                    let fv = find_fast_rpc_arg_exact(rpc_args, var_with_at, var_lower, *param_pos);
+                    let fv = find_fast_rpc_arg_exact(rpc_args, var_with_at, var_lower, *param_pos)?;
                     if matches!(fv, FastRpcVal::Str(_) | FastRpcVal::Bin(_)) {
                         guard.1 = true;
                     }
@@ -785,11 +793,14 @@ impl Session {
                     Some(self.parse_pdef_shared(pdef_trimmed)?)
                 };
 
+                if !arguments_present(pdef_decls.as_deref(), rpc_args, pdef_trimmed, sql)? {
+                    return Ok(None);
+                }
                 let mut dummy_vars = HashMap::new();
                 if let Some(decls) = &pdef_decls {
                     dummy_vars.reserve(decls.len());
                     for (i, d) in decls.iter().enumerate() {
-                        let fv = find_fast_rpc_arg(rpc_args, &d.name_lower, Some(i));
+                        let fv = find_fast_rpc_arg(rpc_args, &d.name_lower, i)?;
                         let sv = fast_rpc_val_to_sql_value(fv, &d.sql_type)?;
                         dummy_vars.insert(d.name_lower.to_string(), (d.sql_type.clone(), sv));
                     }
@@ -871,6 +882,7 @@ impl Session {
 
                     let qs_entry = self.query_store.get_or_create_entry(sql);
                     Ok(Some(Arc::new(CompiledWritePlan {
+                        declarations: pdef_decls.clone(),
                         sqlite_sql: Box::from(bound.sql.as_str()),
                         shard_sql,
                         slots: slots.into_boxed_slice(),
@@ -916,6 +928,10 @@ impl Session {
             }
         };
 
+        if !arguments_present(self.local_write_l1[l1_idx].plan.declarations.as_deref(), rpc_args, pdef_trimmed, sql)? {
+            return Ok(None);
+        }
+
         // Release any active WAL read snapshot before writing.
         self.release_read_snapshot();
 
@@ -947,7 +963,7 @@ impl Session {
                                 var_with_at,
                                 var_lower,
                                 *param_pos,
-                            );
+                            )?;
                             let sv = fast_rpc_val_to_sql_value(fv, sql_type)?;
                             sql_value_to_sqlite_param(&sv)
                         }
@@ -973,7 +989,7 @@ impl Session {
                                 var_with_at,
                                 var_lower,
                                 *param_pos,
-                            );
+                            )?;
                             let sv = fast_rpc_val_to_sql_value(fv, sql_type)?;
                             sqlite_params.push(sql_value_to_sqlite_param(&sv));
                         }
@@ -1001,7 +1017,7 @@ impl Session {
                                         var_with_at,
                                         var_lower,
                                         *param_pos,
-                                    );
+                                    )?;
                                     let sv = fast_rpc_val_to_sql_value(fv, sql_type)?;
                                     v.push(sql_value_to_sqlite_param(&sv));
                                 }
@@ -1080,7 +1096,7 @@ impl Session {
                     param_pos,
                     sql_type,
                 } => {
-                    let fv = find_fast_rpc_arg_exact(rpc_args, var_with_at, var_lower, *param_pos);
+                    let fv = find_fast_rpc_arg_exact(rpc_args, var_with_at, var_lower, *param_pos)?;
                     if matches!(fv, FastRpcVal::Str(_) | FastRpcVal::Bin(_)) {
                         guard.1 = true;
                     }
@@ -1289,41 +1305,68 @@ pub(super) fn collect_table_names_from_factor<'a>(f: &'a TableFactor, out: &mut 
     }
 }
 
+impl CachedVarDecl {
+    pub(super) fn missing_argument(&self, definition: &str, sql: &str) -> SqlError {
+        let name = self.orig_name.trim_start_matches('@');
+        SqlError::new(8178, 16, 1, format!(
+            "The parameterized query '({definition}){sql}' expects the parameter '@{name}', which was not supplied."
+        ))
+    }
+}
+
+// Only unnamed arguments can bind by position. Explicit NULL remains supplied.
+#[inline]
+pub(super) fn rpc_argument<'a, T>(
+    args: &'a [T], position: usize, expected: &str, name: impl Fn(&'a T) -> &'a str,
+) -> Option<&'a T> {
+    let matches = |n: &str| n.trim_start_matches('@').eq_ignore_ascii_case(expected);
+    if let Some(arg) = args.get(position) {
+        let n = name(arg);
+        if n.is_empty() || matches(n) {
+            return Some(arg);
+        }
+    }
+    args.iter().find(|arg| matches(name(arg)))
+}
+
+fn arguments_present(
+    declarations: Option<&[CachedVarDecl]>, args: &[(&str, FastRpcVal<'_>)], definition: &str, sql: &str,
+) -> Result<bool, SqlError> {
+    for (i, decl) in declarations.unwrap_or_default().iter().enumerate() {
+        if rpc_argument(args, i, &decl.name_lower, |arg| arg.0).is_none() {
+            if decl.default_init.is_some() {
+                return Ok(false);
+            }
+            return Err(decl.missing_argument(definition, sql));
+        }
+    }
+    Ok(true)
+}
+
 #[inline(always)]
 fn find_fast_rpc_arg_exact<'a>(
     args: &[(&str, FastRpcVal<'a>)],
     var_with_at: &str,
     var_lower: &str,
     pos: usize,
-) -> FastRpcVal<'a> {
+) -> Result<FastRpcVal<'a>, SqlError> {
     if let Some((n, v)) = args.get(pos)
         && (*n == var_with_at || n.is_empty() || *n == var_lower)
     {
-        return *v;
+        return Ok(*v);
     }
-    find_fast_rpc_arg(args, var_lower, Some(pos))
+    find_fast_rpc_arg(args, var_lower, pos)
 }
 
 #[inline]
 pub(super) fn find_fast_rpc_arg<'a>(
     args: &[(&str, FastRpcVal<'a>)],
     var_lower: &str,
-    pos_opt: Option<usize>,
-) -> FastRpcVal<'a> {
-    if let Some(pos) = pos_opt
-        && let Some((n, v)) = args.get(pos)
-        && (n.is_empty()
-            || *n == var_lower
-            || n.trim_start_matches('@').eq_ignore_ascii_case(var_lower))
-    {
-        return *v;
-    }
-    if let Some((_, v)) = args.iter().find(|(n, _)| {
-        !n.is_empty() && n.trim_start_matches('@').eq_ignore_ascii_case(var_lower)
-    }) {
-        return *v;
-    }
-    FastRpcVal::Null
+    position: usize,
+) -> Result<FastRpcVal<'a>, SqlError> {
+    rpc_argument(args, position, var_lower, |arg| arg.0)
+        .map(|arg| arg.1)
+        .ok_or_else(|| SqlError::internal("Compiled parameter is absent from the validated RPC arguments."))
 }
 
 pub(super) fn fast_rpc_val_to_sql_value(fv: FastRpcVal<'_>, target: &SqlType) -> Result<SqlValue, SqlError> {

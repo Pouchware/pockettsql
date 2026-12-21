@@ -1095,3 +1095,14 @@ before reading change counts. A cached missing integer parameter used to
 repeat a previous insert. RETURNING can yield a row before autocommit fails.
 Tests cover both at the writer boundary. Reachability through specific
 drivers and other raw statement caches still needs verification.
+
+### RPC declaration presence
+
+Compiled SELECT and DML plans retain every declaration, including unused
+ones. Validate supplied arguments on cache hits and before compiling.
+Named arguments cannot fill another parameter by position. Explicit NULL
+counts as present. Missing defaults route to ordinary evaluation. Ordinary
+sp_executesql and compiled execution share name resolution and missing
+argument error 8178. Local tests cover reordered names, missing first
+argument, explicit NULL and persisted effects. Verify duplicate names,
+extra arguments, mixed positional forms and defaults on live servers.

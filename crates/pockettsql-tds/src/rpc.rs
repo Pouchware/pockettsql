@@ -638,13 +638,18 @@ pub(crate) fn read_slice<'a>(buf: &'a [u8], pos: &mut usize, len: usize) -> Resu
 pub enum FastRpcSlot {
     Null,
     Bit(bool),
+    TinyInt(u8),
+    SmallInt(i16),
     Int(i64),
+    BigInt(i64),
+    Real(f32),
     Float(f64),
     Decimal(SqlDecimal),
     Guid([u8; 16]),
     Date(NaiveDate),
     DateTime2(NaiveDateTime),
     StrRange(usize, usize),
+    AnsiRange(usize, usize),
     BinRange(usize, usize),
 }
 
@@ -709,7 +714,12 @@ impl<'a> FastSpExec<'a> {
             let val = match slot {
                 FastRpcSlot::Null => FastRpcVal::Null,
                 FastRpcSlot::Bit(b) => FastRpcVal::Bit(b),
+                FastRpcSlot::TinyInt(v) => FastRpcVal::TinyInt(v),
+                FastRpcSlot::SmallInt(v) => FastRpcVal::SmallInt(v),
                 FastRpcSlot::Int(v) => FastRpcVal::Int(v),
+                FastRpcSlot::BigInt(v) => FastRpcVal::BigInt(v),
+                FastRpcSlot::Real(v) => FastRpcVal::Real(v),
+                FastRpcSlot::AnsiRange(s, l) => FastRpcVal::VarChar(&self.str_arena[s..s + l]),
                 FastRpcSlot::Float(v) => FastRpcVal::Float(v),
                 FastRpcSlot::Decimal(d) => FastRpcVal::Decimal(d),
                 FastRpcSlot::Guid(g) => FastRpcVal::Guid(g),
@@ -774,11 +784,11 @@ fn parse_fast_scalar_param(
     match wire.type_id {
         0x30 | 0x32 | 0x34 | 0x38 | 0x7F | 0x3B | 0x3E
         | 0x26 | 0x68 | 0x6D | 0x6A | 0x6C | 0x24 => match read_tds_type_value(buf, pos, wire).ok()? {
-            SqlValue::TinyInt(v) => Some(FastRpcSlot::Int(v.into())),
-            SqlValue::SmallInt(v) => Some(FastRpcSlot::Int(v.into())),
+            SqlValue::TinyInt(v) => Some(FastRpcSlot::TinyInt(v)),
+            SqlValue::SmallInt(v) => Some(FastRpcSlot::SmallInt(v)),
             SqlValue::Int(v) => Some(FastRpcSlot::Int(v.into())),
-            SqlValue::BigInt(v) => Some(FastRpcSlot::Int(v)),
-            SqlValue::Real(v) => Some(FastRpcSlot::Float(v.into())),
+            SqlValue::BigInt(v) => Some(FastRpcSlot::BigInt(v)),
+            SqlValue::Real(v) => Some(FastRpcSlot::Real(v)),
             SqlValue::Float(v) => Some(FastRpcSlot::Float(v)),
             SqlValue::Bit(v) => Some(FastRpcSlot::Bit(v)),
             SqlValue::Null => Some(FastRpcSlot::Null),
@@ -818,7 +828,7 @@ fn parse_fast_scalar_param(
             };
             let start = str_arena.len();
             crate::ansi::append(str_arena, slice, wire.utf8).ok()?;
-            Some(FastRpcSlot::StrRange(start, str_arena.len() - start))
+            Some(FastRpcSlot::AnsiRange(start, str_arena.len() - start))
         }
         0xA5 | 0xAD => {
             if wire.is_plp {
@@ -966,7 +976,7 @@ where
                 return None;
             }
             match parse_fast_scalar_param(payload, &mut pos, &wire, &mut scratch.stmt_sql)? {
-                FastRpcSlot::StrRange(_, _) => {}
+                FastRpcSlot::StrRange(_, _) | FastRpcSlot::AnsiRange(_, _) => {}
                 _ => return None,
             }
             if name_str_len > 0 {
@@ -988,7 +998,7 @@ where
             scratch.name_arena.truncate(name_start);
             if matches!(wire.type_id, 0xE7 | 0xEF | 0xA7 | 0xAF) {
                 match parse_fast_scalar_param(payload, &mut pos, &wire, &mut scratch.pdef_sql)? {
-                    FastRpcSlot::StrRange(_, _) | FastRpcSlot::Null => {}
+                    FastRpcSlot::StrRange(_, _) | FastRpcSlot::AnsiRange(_, _) | FastRpcSlot::Null => {}
                     _ => return None,
                 }
             } else {

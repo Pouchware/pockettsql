@@ -17,28 +17,7 @@ pub struct Trace {
     pub(super) base: usize,
 }
 
-/// A MARS batch publishes its nesting depth on completion. Storage and
-/// rollback state remain shared. A stale reader cannot revive a closed tx.
-#[derive(Clone, Copy)]
-pub struct MarsDepth {
-    descriptor: [u8; 8],
-    depth: i32,
-}
-
 impl Session {
-    pub fn mars_depth(&self) -> MarsDepth {
-        MarsDepth {
-            descriptor: self.transaction_descriptor(),
-            depth: self.trancount,
-        }
-    }
-
-    pub fn publish_mars_depth(&mut self, state: MarsDepth) {
-        if state.depth > 0 && self.transaction_descriptor() == state.descriptor {
-            self.trancount = state.depth;
-        }
-    }
-
     /// Scope the client-reported sibling requests to their transaction.
     /// Nested SQL and TM requests use the same physical commit boundary.
     pub fn with_mars_requests<T>(

@@ -3220,3 +3220,15 @@ byte of the reference result. Empty binary clears the context. NULL, oversized
 and incompatible input report 2743 state 3 and preserve the previous value.
 ContextInfo.cs compares 38 assignments including decimal precision, GUID
 byte order, money, integer widths, binary limits and invalid inputs.
+
+### MARS execution environment
+
+Publish SET fields and context bytes using the same completion order as
+transaction depth. Keep locks, transaction viability and storage shared.
+A still-streaming DATEFIRST change previously changed a sibling's weekday
+from 7 to 5. Seven environment cases test small and flow-controlled results,
+draining versus closing, competing SET batches, XACT_ABORT, NOCOUNT,
+DATEFIRST, weekday arithmetic, LOCK_TIMEOUT, TEXTSIZE and CONTEXT_INFO.
+All seven plus the 38 assignment cases matched both versions in memory
+and on disk. Database context, cursor state, global variables and settings
+outside this matrix require separate verification.

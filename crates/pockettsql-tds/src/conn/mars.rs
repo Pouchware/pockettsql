@@ -1,4 +1,5 @@
 use super::*;
+use pockettsql_engine::session::mars::Environment;
 
 struct Request {
     sid: u16,
@@ -136,7 +137,7 @@ pub(super) async fn handle_mars_connection(
     let max_body = max_packet_size.saturating_sub(PacketHeader::SIZE).max(512);
     let mut queue = VecDeque::<Request>::new();
     let mut active: Option<Worker> = None;
-    let mut published = session.mars_depth();
+    let mut published = Environment::capture(&session);
     let mut session = Some(session);
     let mut sids: HashMap<u16, MarsSidState> = HashMap::new();
 
@@ -153,7 +154,7 @@ pub(super) async fn handle_mars_connection(
                 && let Some(req) = queue.pop_front()
             {
                 let mut sess = Box::new(session.take().expect("idle MARS session"));
-                sess.publish_mars_depth(published);
+                published.apply(&mut sess);
                 let (ih, flag) = sess.interrupt_handle();
                 active = Some(Worker {
                     sid: req.sid,
@@ -227,11 +228,10 @@ pub(super) async fn handle_mars_connection(
                 // Preserve logical batch completion order across flow control.
                 // The engine may finish materializing a reader long before
                 // the last response packet can leave this SID.
-                let depth = sess.mars_depth();
                 if st.pending_out.is_empty() {
-                    published = depth;
+                    published.update(&sess);
                 } else {
-                    st.completion = Some(depth);
+                    st.completion = Some(Environment::capture(&sess));
                 }
             }
             session = Some(*sess);
@@ -299,9 +299,9 @@ pub(super) async fn handle_mars_connection(
                 st.peer_wndw = st.peer_wndw.max(hdr.wndw);
                 flush_sid_out(&mut stream, sid, st).await?;
                 if st.pending_out.is_empty()
-                    && let Some(depth) = st.completion.take()
+                    && let Some(completed) = st.completion.take()
                 {
-                    published = depth;
+                    published = completed;
                 }
             }
             continue;
@@ -416,9 +416,9 @@ pub(super) async fn handle_mars_connection(
             }
             let sent = flush_sid_out(&mut stream, sid, st).await?;
             if st.pending_out.is_empty()
-                && let Some(depth) = st.completion.take()
+                && let Some(completed) = st.completion.take()
             {
-                published = depth;
+                published = completed;
             }
             if !sent {
                 let ack = SmpHeader {

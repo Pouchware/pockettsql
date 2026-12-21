@@ -1677,16 +1677,7 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect_kw("AS")?;
-        let query = if self.eat_kw("WITH") {
-            let ctes = self.parse_cte_list()?;
-            let mut q = self.parse_select()?;
-            if q.ctes.is_empty() {
-                q.ctes = ctes;
-            }
-            Box::new(q)
-        } else {
-            Box::new(self.parse_select()?)
-        };
+        let query = Box::new(self.parse_subquery()?);
         if self.check_kw("WITH") && self.check_kw_at(1, "CHECK") {
             self.advance();
             self.expect_kw("CHECK")?;
@@ -1833,11 +1824,11 @@ impl<'a> Parser<'a> {
             self.expect_kw("AS")?;
             self.expect_kw("RETURN")?;
             let query = if self.eat_tok(&TokenKind::LParen) {
-                let q = Box::new(self.parse_select()?);
+                let q = Box::new(self.parse_subquery()?);
                 self.expect_tok(&TokenKind::RParen)?;
                 q
             } else {
-                Box::new(self.parse_select()?)
+                Box::new(self.parse_subquery()?)
             };
             FunctionKind::InlineTable { query }
         } else if matches!(self.peek(), Some(Token { kind: TokenKind::Var(_), .. })) {

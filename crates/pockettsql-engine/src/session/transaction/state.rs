@@ -83,6 +83,21 @@ impl State {
         }
     }
 
+    // A failed physical rollback cannot be represented by XACT_STATE alone.
+    // Without a user scope, only a full reset or disconnect may recover it.
+    pub(super) fn cleanup_failed(&mut self) {
+        self.storage = true;
+        self.doom();
+    }
+
+    #[inline]
+    pub(in crate::session) fn require_usable(&self) -> Result<(), SqlError> {
+        if self.storage && matches!(self.phase, Phase::Idle) {
+            return Err(SqlError::internal("Storage rollback failed. Reset or close the connection."));
+        }
+        Ok(())
+    }
+
     pub(super) fn storage_started(&mut self) {
         self.storage = true;
     }

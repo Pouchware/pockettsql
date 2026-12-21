@@ -30,6 +30,7 @@ fn stmt_starts_implicit_tx(stmt: &Stmt) -> bool {
 
 impl Session {
     pub(in crate::session) fn prepare_statement_transaction(&mut self, stmt: &Stmt) -> Result<(), SqlError> {
+        self.transaction.require_usable()?;
         if !(self.showplan_text || self.showplan_xml || self.showplan_all)
             && self.implicit_transactions && self.transaction.depth() == 0 && stmt_starts_implicit_tx(stmt) {
             self.begin_tx()?;
@@ -101,6 +102,7 @@ impl Session {
         reserve_writer: bool,
         execute: impl FnOnce(&mut Self) -> Result<(), SqlError>,
     ) -> Result<(), SqlError> {
+        self.transaction.require_usable()?;
         let outer = reserve_writer && self.conn.is_autocommit();
         if outer {
             retry_busy_cancellable(&self.cancel_flag, || self.conn.execute_batch("BEGIN IMMEDIATE"))
@@ -115,7 +117,7 @@ impl Session {
         if result.is_err() && !self.conn.is_autocommit() {
             let unwind = if outer { "ROLLBACK" } else { "ROLLBACK TO __pql_statement; RELEASE __pql_statement" };
             if let Err(error) = self.conn.execute_batch(unwind) {
-                self.transaction.doom();
+                self.note_failed_cleanup();
                 return Err(self.map_sqlite_err(error));
             }
         }
@@ -196,4 +198,101 @@ fn query_store_failure_requeues_counters_without_committing_a_prefix() {
     s.rollback_tx(None).unwrap();
     s.flush_query_store_for_current_db().unwrap();
     assert_eq!(count(&s), 1);
+}
+
+#[cfg(test)]
+mod cleanup_failures {
+    use super::*;
+    use rusqlite::ffi;
+    use std::ffi::{CStr, c_char, c_int, c_void};
+
+    unsafe extern "C" fn deny_rollback(
+        _: *mut c_void, action: c_int, op: *const c_char, _: *const c_char,
+        _: *const c_char, _: *const c_char,
+    ) -> c_int {
+        if matches!(action, ffi::SQLITE_TRANSACTION | ffi::SQLITE_SAVEPOINT)
+            && !op.is_null()
+            // SAFETY: SQLite supplies a NUL-terminated operation name for this callback.
+            && unsafe { CStr::from_ptr(op) }.to_bytes() == b"ROLLBACK"
+        {
+            ffi::SQLITE_DENY
+        } else {
+            ffi::SQLITE_OK
+        }
+    }
+
+    fn deny(session: &Session, active: bool) {
+        // SAFETY: no callback state, connection used synchronously in this test.
+        let rc = unsafe {
+            ffi::sqlite3_set_authorizer(session.conn.handle(), active.then_some(deny_rollback), std::ptr::null_mut())
+        };
+        assert_eq!(rc, ffi::SQLITE_OK);
+    }
+
+    #[test]
+    fn unowned_write_is_quarantined_until_full_reset() {
+        let engine = crate::Engine::new(Instance::in_memory().unwrap());
+        for reserve in [true, false] {
+            let mut s = engine.open_session("master", "sa").unwrap();
+            s.conn.execute_batch("CREATE TEMP TABLE pending(i INTEGER)").unwrap();
+            deny(&s, true);
+            let result = s.with_statement_boundary(reserve, |inner| {
+                inner.conn.execute_batch("INSERT INTO pending VALUES(1)").unwrap();
+                Err(SqlError::internal("injected write failure"))
+            });
+            assert!(result.is_err());
+            assert!(!s.conn.is_autocommit());
+            assert!(s.begin_tx().is_err());
+            assert!(s.execute_batch("SELECT 1").is_err());
+            assert!(s.reset_connection(true).is_err());
+            assert!(s.reset_connection(false).is_err());
+            deny(&s, false);
+            if reserve {
+                s.reset_connection(false).unwrap();
+            } else {
+                s.execute_rpc(RpcCall {
+                    proc_name: "sys.sp_reset_connection".into(), proc_id: None, params: vec![],
+                }).unwrap();
+            }
+            assert!(s.conn.is_autocommit());
+            assert_eq!(s.conn.query_row("SELECT COUNT(*) FROM pending", [], |r| r.get::<_,i64>(0)).unwrap(), 0);
+            s.execute_batch("SELECT 1").unwrap();
+        }
+    }
+
+    #[test]
+    fn user_rollback_failure_keeps_depth_and_blocks_commit_until_retry() {
+        let engine = crate::Engine::new(Instance::in_memory().unwrap());
+        let mut s = engine.open_session("master", "sa").unwrap();
+        s.begin_tx().unwrap();
+        s.materialize_tx_to_sqlite().unwrap();
+        s.conn.execute_batch("CREATE TEMP TABLE must_disappear(i INTEGER)").unwrap();
+        deny(&s, true);
+        assert!(s.rollback_tx(None).is_err());
+        assert_eq!((s.transaction.depth(), s.transaction.xact_state()), (1, -1));
+        assert_eq!(s.commit_tx().unwrap_err().number, 3930);
+        deny(&s, false);
+        s.rollback_tx(None).unwrap();
+        assert_eq!((s.transaction.depth(), s.transaction.xact_state()), (0, 0));
+        assert!(s.conn.is_autocommit());
+        assert!(!s.temp_storage_names().unwrap().contains("must_disappear"));
+    }
+
+    #[test]
+    fn failed_replica_cleanup_blocks_unrelated_requests() {
+        let engine = crate::Engine::new(Instance::in_memory().unwrap());
+        let mut s = engine.open_session("master", "sa").unwrap();
+        deny(&s, true);
+        let result: Result<(), SqlError> = s.with_replica_boundary(|session| {
+            session.conn.execute_batch("CREATE TEMP TABLE partial(i INTEGER)").unwrap();
+            Err(SqlError::internal("replica refused"))
+        });
+        assert!(result.is_err());
+        assert!(!s.conn.is_autocommit());
+        assert!(s.execute_batch("SELECT 1").is_err());
+        deny(&s, false);
+        s.reset_connection(false).unwrap();
+        assert!(s.conn.is_autocommit());
+        assert!(!s.temp_storage_names().unwrap().contains("partial"));
+    }
 }

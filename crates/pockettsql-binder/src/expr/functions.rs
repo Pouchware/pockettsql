@@ -537,7 +537,7 @@ fn lower_call_body(
             let mut keys = arg_sqls.iter().zip(&arg_types).map(|(sql, ty)| BoundExpr {
                 sql: sql.clone(), sql_type: ty.clone(), nullable: true,
             }).collect::<Vec<_>>();
-            comparison_keys(&mut keys, coll, ctx);
+            comparison_keys(&mut keys, coll, ctx)?;
             // Return the original value, preserving leading zeros and the first type.
             let sql = if keys[0].sql_type != arg_types[0] || arg_types.iter().any(SqlType::is_decimal) {
                 format!("CASE WHEN ({}) = ({}) THEN NULL ELSE {} END", keys[0].sql, keys[1].sql, arg_sqls[0])
@@ -1848,7 +1848,7 @@ fn lower_call_body(
             nullable: true,
         },
         "SQL_VARIANT_PROPERTY" if arg_sqls.len() >= 2 => BoundExpr {
-            sql: format!("tsql_variant_property({}, {})", pack_variant(ctx, &arg_types[0], &arg_sqls[0]), arg_sqls[1]),
+            sql: format!("tsql_variant_property({}, {})", pack_variant(ctx, &arg_types[0], &arg_sqls[0], false)?, arg_sqls[1]),
             sql_type: SqlType::SqlVariant,
             nullable: true,
         },

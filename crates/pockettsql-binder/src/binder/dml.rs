@@ -275,7 +275,7 @@ fn lower_insert_source(
                                 be, &col.sql_type,
                                 stmt.table.schema_name().unwrap_or("dbo"),
                                 stmt.table.table_name(), &col.name, ctx,
-                            ));
+                            )?);
                         }
                     }
                 }
@@ -337,7 +337,7 @@ fn lower_insert_source(
                 proj.push(checked_assignment(
                     value, &tgt.sql_type, stmt.table.schema_name().unwrap_or("dbo"),
                     stmt.table.table_name(), &tgt.name, ctx,
-                ));
+                )?);
             }
 
             let mut def_exprs = Vec::new();
@@ -627,7 +627,7 @@ pub fn bind_update(
                 &base_meta.table_name,
                 &cmeta.name,
                 &mut ctx,
-            );
+            )?;
             sets.push(format!("{} = {}", sqlite_ident(&cmeta.name), checked_sql));
         }
         let from = from_list.join(", ");
@@ -712,7 +712,7 @@ pub fn bind_update(
                     &base_meta.table_name,
                     &cmeta.name,
                     &mut ctx,
-                );
+                )?;
                 sets.push(format!("{} = {}", sqlite_ident(&cmeta.name), checked_sql));
             }
             let from = from_list.join(", ");
@@ -780,7 +780,7 @@ pub fn bind_update(
                     stmt.target.table_name(),
                     &cmeta.name,
                     &mut ctx,
-                );
+                )?;
                 sets.push(format!("{} = {}", sqlite_ident(&cmeta.name), checked_sql));
             }
         }
@@ -865,7 +865,7 @@ pub fn bind_update(
             stmt.target.table_name(),
             &cmeta.name,
             &mut ctx,
-        );
+        )?;
         sets.push(format!("{} = {}", sqlite_ident(&cmeta.name), checked_sql));
     }
 
@@ -1475,7 +1475,10 @@ pub fn checked_assignment(
     table_name: &str,
     col_name: &str,
     ctx: &mut BindContext<'_>,
-) -> String {
+) -> Result<String, SqlError> {
+    if *col_type == SqlType::SqlVariant {
+        return crate::expr::pack_variant(ctx, &input.sql_type, &input.sql, false);
+    }
     let expr_sql = input.sql;
     let source = &input.sql_type;
     if col_type.is_numeric() || (col_type.is_datetime() && source != col_type)
@@ -1483,26 +1486,26 @@ pub fn checked_assignment(
     {
         let spec = col_type.serialize_spec();
         let hint = crate::expr::conversion_source(source, col_type);
-        return format!("tsql_convert('{spec}', {expr_sql}, 0, 0{hint})");
+        return Ok(format!("tsql_convert('{spec}', {expr_sql}, 0, 0{hint})"));
     }
     match col_type {
         SqlType::Binary(n) => {
             let stbl_idx = ctx.push_param(SqlValue::String(format!("{schema_name}.{table_name}")));
             let col_idx = ctx.push_param(SqlValue::String(col_name.to_string()));
             let compat = ctx.vars.compat_level();
-            return format!(
+            return Ok(format!(
                 "tsql_check_bin_len({expr_sql}, {}, 1, ?{stbl_idx}, ?{col_idx}, {compat})",
                 *n
-            );
+            ));
         }
         SqlType::VarBinary(Some(n)) => {
             let stbl_idx = ctx.push_param(SqlValue::String(format!("{schema_name}.{table_name}")));
             let col_idx = ctx.push_param(SqlValue::String(col_name.to_string()));
             let compat = ctx.vars.compat_level();
-            return format!(
+            return Ok(format!(
                 "tsql_check_bin_len({expr_sql}, {}, 0, ?{stbl_idx}, ?{col_idx}, {compat})",
                 *n
-            );
+            ));
         }
         _ => {}
     }
@@ -1512,15 +1515,14 @@ pub fn checked_assignment(
         _ => (None, None),
     };
     let Some(limit) = max_len else {
-        return expr_sql;
+        return Ok(expr_sql);
     };
     let stbl_idx = ctx.push_param(SqlValue::String(format!("{schema_name}.{table_name}")));
     let col_idx = ctx.push_param(SqlValue::String(col_name.to_string()));
     let compat = ctx.vars.compat_level();
     let unicode = i32::from(matches!(col_type, SqlType::NChar(_) | SqlType::NVarChar(_)));
     let fixed = i32::from(fixed_char_len.is_some());
-    format!("tsql_check_str_len({expr_sql}, {limit}, ?{stbl_idx}, ?{col_idx}, {compat}, {unicode}, {fixed})")
-
+    Ok(format!("tsql_check_str_len({expr_sql}, {limit}, ?{stbl_idx}, ?{col_idx}, {compat}, {unicode}, {fixed})"))
 }
 
 pub(super) fn set_expr_references_name(se: &SetExpr, target: &str) -> bool {
@@ -1644,7 +1646,7 @@ fn bind_row_assignment(
             nullable: src.nullable,
         };
         values.push(checked_assignment(expr, &col.sql_type, obj.schema_name().unwrap_or("dbo"),
-            obj.table_name(), &col.name, &mut ctx));
+            obj.table_name(), &col.name, &mut ctx)?);
     }
     let generated_identity = physical.and_then(|_| meta.custom_identity())
         .filter(|_| !targets.iter().any(|col| col.is_identity))
@@ -1656,7 +1658,7 @@ fn bind_row_assignment(
         let value = crate::expr::BoundExpr {
             sql: format!("?{}", ctx.params.len() + 1), sql_type: SqlType::BigInt, nullable: false,
         };
-        values.push(checked_assignment(value, &id.sql_type, &meta.schema_name, &meta.table_name, &id.name, &mut ctx));
+        values.push(checked_assignment(value, &id.sql_type, &meta.schema_name, &meta.table_name, &id.name, &mut ctx)?);
     }
     let sql = if let Some(phys) = physical {
         if fields.is_empty() {

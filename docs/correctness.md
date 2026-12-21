@@ -61,7 +61,15 @@ datetime2 and datetimeoffset payloads must decode to temporal values.
 Catalog, RPC and variant property precision now share catalog_precision_scale.
 Live checks cover precision, scale and TotalBytes at scales 0 through 7.
 Coverage remains partial for legacy datetime, non-default collations,
-oversize payloads, legacy storage and variant comparisons.
+legacy storage and variant comparisons. VariantComparison checks 28 rows
+with 15 queries before and after index creation, including exact values
+above 2^53, offsets, family ordering, grouping, joins and membership.
+Native planner hashes still erase family information, so variant tables
+use the binder. Existing persistent indexes created with older binary
+ordering need separate migration and uniqueness checks. VariantRejection
+checks 64 invalid conversions against the full diagnostic sequence and
+the row count, plus full-width legal values. Validate declared types even
+for NULL, TRY_CONVERT and assignments with no matching rows.
 
 The text-to-bit path tests digits for nonzero without an integer width
 limit. CAST and typed conversion share this rule. Decimal inputs retain

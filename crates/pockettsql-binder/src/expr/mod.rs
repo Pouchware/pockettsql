@@ -89,13 +89,13 @@ fn checked_integer(sql: String, ty: &SqlType) -> String {
 
 // Simple CASE, IN and BETWEEN compare several values with one common type.
 // Put the collation on the left: SQLite ignores collations on IN-list items.
-fn normalize_typed_operands(ctx: &mut BindContext<'_>, values: &mut [BoundExpr]) {
+fn normalize_typed_operands(ctx: &mut BindContext<'_>, values: &mut [BoundExpr]) -> Result<(), SqlError> {
     if values.iter().any(|v| v.sql_type == SqlType::SqlVariant) {
         for value in values {
-            value.sql = format!("({}) COLLATE TSQL_VARIANT", pack_variant(ctx, &value.sql_type, &value.sql));
+            value.sql = format!("({}) COLLATE TSQL_VARIANT", pack_variant(ctx, &value.sql_type, &value.sql, false)?);
             value.sql_type = SqlType::SqlVariant;
         }
-        return;
+        return Ok(());
     }
     // Approximate numerics outrank exact numerics. SQLite compares INTEGER
     // and REAL without rounding the integer and stores DECIMAL as text.
@@ -108,7 +108,7 @@ fn normalize_typed_operands(ctx: &mut BindContext<'_>, values: &mut [BoundExpr])
             v.sql = branch_sql(std::mem::take(&mut v.sql), &v.sql_type, &ty);
             v.sql_type = ty.clone();
         }
-        return;
+        return Ok(());
     }
     if values.iter().any(|v| v.sql_type.is_datetime()) {
         let ty = values.iter().map(|v| &v.sql_type).fold(SqlType::Null, widen_branch_type);
@@ -128,13 +128,14 @@ fn normalize_typed_operands(ctx: &mut BindContext<'_>, values: &mut [BoundExpr])
             v.sql_type = SqlType::UniqueIdentifier;
         }
     }
+    Ok(())
 }
 
-fn comparison_keys(values: &mut [BoundExpr], collation: Option<String>, ctx: &mut BindContext<'_>) {
-    normalize_typed_operands(ctx, values);
+fn comparison_keys(values: &mut [BoundExpr], collation: Option<String>, ctx: &mut BindContext<'_>) -> Result<(), SqlError> {
+    normalize_typed_operands(ctx, values)?;
     if let Some(first) = values.first_mut() && matches!(first.sql_type, SqlType::DateTimeOffset(_)) {
         first.sql = format!("({}) COLLATE DateTimeOffset_UTC", first.sql);
-        return;
+        return Ok(());
     }
     if let Some(ty) = values.iter().map(|v| &v.sql_type)
         .filter(|t| t.is_numeric())
@@ -149,7 +150,7 @@ fn comparison_keys(values: &mut [BoundExpr], collation: Option<String>, ctx: &mu
                 }
                 v.sql = format!("CAST(({}) AS TEXT) COLLATE TSQL_DECIMAL", v.sql);
             }
-            return;
+            return Ok(());
         }
         for v in values.iter_mut().filter(|v| v.sql_type.is_string()) {
             v.sql = format!("tsql_convert('{}', {}, 0, 0, 'text')", ty.serialize_spec(), v.sql);
@@ -160,6 +161,7 @@ fn comparison_keys(values: &mut [BoundExpr], collation: Option<String>, ctx: &mu
         let coll = pockettsql_types::collation::comparison_name(coll, &lhs.sql_type);
         lhs.sql = format!("({}) COLLATE {coll}", lhs.sql);
     }
+    Ok(())
 }
 
 // SQLite stores exact decimals as text. Preserve the distinction at integer casts.
@@ -213,12 +215,13 @@ pub(crate) fn branch_sql(sql: String, source: &SqlType, target: &SqlType) -> Str
 
 // Only the declared source type can identify an already packed variant.
 // User text may itself be a perfectly valid storage envelope.
-fn pack_variant(ctx: &mut BindContext<'_>, ty: &SqlType, sql: &str) -> String {
+pub(crate) fn pack_variant(ctx: &mut BindContext<'_>, ty: &SqlType, sql: &str, explicit: bool) -> Result<String, SqlError> {
+    pockettsql_types::variant::validate_source(ty, explicit)?;
     if matches!(ty, SqlType::SqlVariant | SqlType::Null) {
-        return sql.to_owned();
+        return Ok(sql.to_owned());
     }
     let spec = ctx.push_param(SqlValue::String(ty.serialize_spec()));
-    format!("tsql_variant_pack(?{spec}, {sql})")
+    Ok(format!("tsql_variant_pack(?{spec}, {sql})"))
 }
 
 // Convert only the selected value. Wrapping the complete expression preserves
@@ -689,7 +692,7 @@ fn lower_value(
                     let has_explicit_collate = matches!(left.as_ref(), Expr::Collate { .. })
                         || matches!(right.as_ref(), Expr::Collate { .. });
                     let mut operands = [l, r];
-                    normalize_typed_operands(ctx, &mut operands);
+                    normalize_typed_operands(ctx, &mut operands)?;
                     let [l, r] = operands;
                     let sql = if matches!(op, BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge)
                         && l.sql_type == SqlType::UniqueIdentifier && r.sql_type == SqlType::UniqueIdentifier
@@ -798,7 +801,7 @@ fn lower_value(
                 return Err(SqlError::syntax("Incorrect syntax near 'DISTINCT'.", 1));
             }
             let mut operands = [lower_expr(left, ctx, scope)?, lower_expr(right, ctx, scope)?];
-            normalize_typed_operands(ctx, &mut operands);
+            normalize_typed_operands(ctx, &mut operands)?;
             let [l, r] = operands;
             let sql = if l.sql_type.is_decimal() || r.sql_type.is_decimal() {
                 if *negated {
@@ -939,7 +942,7 @@ fn lower_value(
                 keys.push(lower_comparison_operand(item, &keys[0].sql_type, ctx, scope)?);
             }
             let operands = std::iter::once(expr.as_ref()).chain(list.iter());
-            comparison_keys(&mut keys, Some(helpers::comparison_collation(operands, ctx)?), ctx);
+            comparison_keys(&mut keys, Some(helpers::comparison_collation(operands, ctx)?), ctx)?;
             let items = keys[1..].iter().map(|v| v.sql.as_str()).collect::<Vec<_>>();
             Ok(BoundExpr {
                 sql: format!("(({}) {kw} ({}))", keys[0].sql, items.join(", ")),
@@ -964,7 +967,7 @@ fn lower_value(
                 nullable: column.nullable,
             };
             let mut keys = [lhs, rhs];
-            comparison_keys(&mut keys, helpers::membership_collation(expr, &sub, ctx)?, ctx);
+            comparison_keys(&mut keys, helpers::membership_collation(expr, &sub, ctx)?, ctx)?;
             let [lhs, rhs] = keys;
             let query = if rhs.sql == "__item" {
                 sub.sql
@@ -989,7 +992,7 @@ fn lower_value(
             let hi = lower_comparison_operand(high, &v.sql_type, ctx, scope)?;
             let mut keys = [v, lo, hi];
             let operands = [expr.as_ref(), low.as_ref(), high.as_ref()];
-            comparison_keys(&mut keys, Some(helpers::comparison_collation(operands, ctx)?), ctx);
+            comparison_keys(&mut keys, Some(helpers::comparison_collation(operands, ctx)?), ctx)?;
             let [v, lo, hi] = keys;
             let kw = if *negated { "NOT BETWEEN" } else { "BETWEEN" };
             let nullable = v.nullable || lo.nullable || hi.nullable;
@@ -1052,7 +1055,7 @@ fn lower_value(
                 nullable: column.nullable,
             };
             let mut keys = [lhs, rhs];
-            comparison_keys(&mut keys, helpers::membership_collation(left, &sub, ctx)?, ctx);
+            comparison_keys(&mut keys, helpers::membership_collation(left, &sub, ctx)?, ctx)?;
             let [a, b] = keys;
             let (lhs, rhs) = (a.into_order_sql(), b.into_order_sql());
             // FALSE < UNKNOWN < TRUE. Reduce once, retaining empty-set identities
@@ -1132,7 +1135,7 @@ fn lower_value(
                     keys.push(lower_comparison_operand(w, &keys[0].sql_type, ctx, scope)?);
                 }
                 let operands = std::iter::once(op.as_ref()).chain(when_clauses.iter().map(|(w, _)| w));
-                comparison_keys(&mut keys, Some(helpers::comparison_collation(operands, ctx)?), ctx);
+                comparison_keys(&mut keys, Some(helpers::comparison_collation(operands, ctx)?), ctx)?;
                 parts.push(keys[0].sql.clone());
             }
             for (idx, (w, t)) in when_clauses.iter().enumerate() {
@@ -1168,7 +1171,7 @@ fn lower_value(
             let inner = lower_expr(input, ctx, scope)?;
             if *sql_type == SqlType::SqlVariant {
                 return Ok(BoundExpr {
-                    sql: pack_variant(ctx, &inner.sql_type, &inner.sql),
+                    sql: pack_variant(ctx, &inner.sql_type, &inner.sql, true)?,
                     sql_type: SqlType::SqlVariant,
                     nullable: true,
                 });

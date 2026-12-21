@@ -873,29 +873,29 @@ pub fn text_source(mut expr: &Expr) -> &Expr {
     expr
 }
 
-pub(crate) fn explicit_collation(expr: &Expr) -> bool {
-    matches!(text_source(expr), Expr::Collate { .. })
+pub(crate) fn text_semantics(expr: &Expr, ctx: &BindContext<'_>) -> crate::binder::ProjectionSemantics {
+    match text_source(expr) {
+        Expr::Collate { collation, .. } => crate::binder::ProjectionSemantics {
+            collation: pockettsql_types::canonical_collation_name(collation),
+            explicit_collation: true,
+            raw_json: false,
+        },
+        Expr::Ident(id) | Expr::QuotedIdent(id) => ctx.column_semantics(None, id),
+        Expr::CompoundIdent(parts) if let Some(id) = parts.last() => ctx.column_semantics(
+            parts.iter().rev().nth(1).map(String::as_str), id,
+        ),
+        _ => Default::default(),
+    }
 }
 
 pub(crate) fn projected_collation(expr: &Expr, ctx: &BindContext<'_>) -> Option<&'static str> {
-    match text_source(expr) {
-        Expr::Collate { collation, .. } => pockettsql_types::canonical_collation_name(collation),
-        Expr::Ident(id) | Expr::QuotedIdent(id) => ctx.column_semantics(None, id).collation,
-        Expr::CompoundIdent(parts) => ctx.column_semantics(
-            parts.iter().rev().nth(1).map(String::as_str), parts.last()?
-        ).collation,
-        _ => None,
-    }
+    text_semantics(expr, ctx).collation
 }
 
 pub(super) fn membership_collation(
     expr: &Expr, sub: &crate::binder::BoundQuery, ctx: &BindContext<'_>,
 ) -> Result<Option<String>, SqlError> {
-    let outer = crate::binder::ProjectionSemantics {
-        collation: projected_collation(expr, ctx),
-        explicit_collation: explicit_collation(expr),
-        raw_json: false,
-    };
+    let outer = text_semantics(expr, ctx);
     let inner = sub.projection_semantics.first().copied().unwrap_or_default();
     Ok(outer.combine(inner)?.collation.map(str::to_owned))
 }
@@ -913,19 +913,20 @@ pub(super) fn comparison_collation<'a>(
     ctx: &BindContext<'_>,
 ) -> Result<String, SqlError> {
     for explicit in [true, false] {
-        let mut chosen: Option<String> = None;
+        let mut chosen: Option<&str> = None;
         for operand in operands.clone() {
-            if explicit_collation(operand) != explicit {
+            let info = text_semantics(operand, ctx);
+            if info.explicit_collation != explicit {
                 continue;
             }
-            let Some(name) = infer_expr_collation(operand, ctx) else { continue };
-            if let Some(previous) = &chosen && *previous != name {
-                return Err(collation_conflict(previous, &name));
+            let Some(name) = info.collation else { continue };
+            if let Some(previous) = chosen && previous != name {
+                return Err(collation_conflict(previous, name));
             }
             chosen = Some(name);
         }
         if let Some(name) = chosen {
-            return Ok(name);
+            return Ok(name.to_owned());
         }
     }
     Ok("SQL_Latin1_General_CP1_CI_AS".into())

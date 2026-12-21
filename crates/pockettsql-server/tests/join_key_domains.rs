@@ -579,3 +579,20 @@ fn dependent_schema_expressions_block_collation_changes() {
             DROP TABLE Dependencies").unwrap();
     }
 }
+
+#[test]
+fn explicit_comparison_survives_derived_and_union_projection() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE Labels(k NVARCHAR(8) COLLATE SQL_Latin1_General_CP1_CI_AS);
+        INSERT Labels VALUES (N'a'),(N'á')").unwrap();
+    for sql in [
+        "SELECT COUNT(*) FROM Labels l JOIN (SELECT k COLLATE Latin1_General_CI_AI AS k FROM Labels) d ON l.k=d.k",
+        "WITH d(k) AS (SELECT k COLLATE Latin1_General_CI_AI FROM Labels)
+         SELECT COUNT(*) FROM Labels l JOIN d ON d.k=l.k",
+        "SELECT COUNT(*) FROM Labels l JOIN (SELECT N'a' COLLATE Latin1_General_CI_AI AS k
+         UNION ALL SELECT N'á' COLLATE Latin1_General_CI_AI) d ON l.k=d.k",
+    ] {
+        assert_eq!(rows(&mut s, sql), vec![vec![SqlValue::Int(4)]], "{sql}");
+    }
+}

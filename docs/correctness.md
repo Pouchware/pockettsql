@@ -1660,7 +1660,7 @@ need separate verification.
 A literal on the left of UNION caused SQLite to use its default comparison
 even when the right column used Turkish_CI_AS. Resolve each string result
 by position before generating either operand. Carry explicit precedence
-through compound expressions and reset it at a relation boundary. Reuse
+through compound expressions, derived relations and CTEs. Reuse
 the positional conversion wrapper when a branch must adopt a different
 collation. Membership uses the same precedence rule.
 
@@ -1786,3 +1786,13 @@ error path (4922) before changing data. Test literal names separately.
 Azure SQL Edge reports a preceding 5074 diagnostic for a computed dependent.
 The full SQL Server error sequence, quoted legacy SQL and dependency rules
 for other object kinds still need verification.
+
+### Explicit comparison precedence through projections
+
+The full workspace exposed a false 468 conflict in a metadata import
+using CROSS APPLY and UNION ALL. Relation registration discarded the
+explicit label while retaining the name. Resolve name and precedence
+together for comparisons, membership and subsequent projections.
+An Azure SQL Edge probe joined a and á via an accent-insensitive derived
+column and returned four pairs. This is additional evidence only.
+Repeat on SQL Server 2022 and 2025, including conflicting explicit labels.

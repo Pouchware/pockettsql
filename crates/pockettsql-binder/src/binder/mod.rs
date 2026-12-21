@@ -215,7 +215,7 @@ pub struct ProjectionSemantics {
 
 impl ProjectionSemantics {
     /// A literal has no preferred collation. An explicit COLLATE outranks
-    /// a column reference until a new relation exposes it as a column.
+    /// a column reference, including across derived projections.
     pub(crate) fn combine(self, other: Self) -> Result<Self, SqlError> {
         let collation = match (self.collation, other.collation) {
             (Some(a), Some(b)) if a != b => match (self.explicit_collation, other.explicit_collation) {
@@ -296,7 +296,7 @@ impl<'a> BindContext<'a> {
 
     fn record_projection(&mut self, qual: &str, names: &[String], values: &[ProjectionSemantics]) {
         let columns = names.iter().zip(values).filter(|(name, _)| !name.is_empty())
-            .map(|(name, value)| (name.to_ascii_lowercase(), ProjectionSemantics { explicit_collation: false, ..*value })).collect();
+            .map(|(name, value)| (name.to_ascii_lowercase(), *value)).collect();
         self.relation_semantics.insert(qual.to_ascii_lowercase(), columns);
     }
 

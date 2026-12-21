@@ -93,6 +93,7 @@ pub fn bind_insert_with_identity(
     validate_insert_output(stmt)?;
     validate_write_columns(stmt.columns.iter())?;
     let mut ctx = BindContext::new(conn, vars);
+    ctx.mark_storage_statement();
     let (phys, cols, meta_opt) = ctx.resolve_table_or_view(&stmt.table)?;
     let meta = meta_opt
         .as_ref()
@@ -382,6 +383,7 @@ pub fn bind_insert_transition(
 ) -> Result<BoundQuery, SqlError> {
     validate_write_columns(stmt.columns.iter())?;
     let mut ctx = BindContext::new(conn, vars);
+    ctx.mark_storage_statement();
     let temporal = ctx.find_temporal_meta_cached(meta.object_id)?;
     let encrypted = ctx.table_crypto_map_cached(0, meta.object_id)?;
     let (source, targets) = lower_insert_source(stmt, &meta.columns, temporal.as_ref(), &encrypted, true, &mut ctx)?;
@@ -551,6 +553,7 @@ pub fn bind_update(
 ) -> Result<BoundWrite, SqlError> {
     validate_write_columns(stmt.assignments.iter().map(|(name, _)| name))?;
     let mut ctx = BindContext::new(conn, vars);
+    ctx.mark_storage_statement();
 
     // Check if target is a CTE in `stmt.ctes`
     if stmt.target.parts.len() == 1
@@ -928,6 +931,7 @@ pub fn bind_delete(
     vars: &dyn SessionVarsView,
 ) -> Result<BoundWrite, SqlError> {
     let mut ctx = BindContext::new(conn, vars);
+    ctx.mark_storage_statement();
 
     if stmt.target.parts.len() == 1
         && let Some(cte_idx) = stmt

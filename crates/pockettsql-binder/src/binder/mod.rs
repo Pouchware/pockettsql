@@ -239,6 +239,8 @@ pub struct BindContext<'a> {
     pub conn: &'a Connection,
     pub vars: &'a dyn SessionVarsView,
     module_params: Option<&'a [pockettsql_parser::ProcParam]>,
+    storage_statement: bool,
+    pending_xact_state: Vec<usize>,
     pub default_schema: &'a str,
     pub output_object: Option<i64>,
     copied_identity: Option<CopiedIdentity>,
@@ -272,6 +274,8 @@ impl<'a> BindContext<'a> {
             conn,
             vars,
             module_params: None,
+            storage_statement: false,
+            pending_xact_state: Vec::new(),
             default_schema: "dbo",
             output_object: None,
             copied_identity: None,
@@ -345,6 +349,32 @@ impl<'a> BindContext<'a> {
         Ok(())
     }
 
+    // Autocommit has an active statement transaction while accessing
+    // storage. A later set operand or subquery may establish that fact
+    // after an earlier projection has already bound XACT_STATE().
+    pub(crate) fn mark_storage_statement(&mut self) {
+        self.storage_statement = true;
+        for slot in self.pending_xact_state.drain(..) {
+            self.params[slot] = SqlValue::SmallInt(1);
+        }
+    }
+
+    pub(crate) fn bind_xact_state(&mut self) -> Result<usize, SqlError> {
+        self.has_volatile_sysvar = true;
+        let (_, mut value) = self.resolve_sys_var("XACT_STATE")?;
+        if matches!(value, SqlValue::SmallInt(0)) {
+            if self.storage_statement {
+                value = SqlValue::SmallInt(1);
+            } else {
+                self.pending_xact_state.push(self.params.len());
+            }
+        }
+        // A deferred slot must never alias an unrelated numeric literal.
+        self.params.push(value);
+        self.param_origins.push(BoundParamOrigin::Literal);
+        Ok(self.params.len())
+    }
+
     pub fn push_param(&mut self, val: SqlValue) -> usize {
         self.bind_param(BoundParamOrigin::Literal, val)
     }
@@ -358,6 +388,7 @@ impl<'a> BindContext<'a> {
         // will still be identical after rebinding a cached plan. A different
         // expression order or a volatile value simply gets a fresh slot.
         if let Some(index) = self.repeated_params.as_mut().and_then(Iterator::next)
+            && !self.pending_xact_state.contains(&index)
             && self.param_origins.get(index) == Some(&origin)
             && let Some(prior) = self.params.get(index)
             && match (prior, &val) {

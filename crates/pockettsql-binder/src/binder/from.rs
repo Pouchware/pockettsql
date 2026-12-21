@@ -777,6 +777,7 @@ fn lower_table_source(
                 None
             };
             if let Some(meta) = meta_opt {
+                ctx.mark_storage_statement();
                 ctx.table_aliases.push((qual.clone(), meta));
             }
             let sql = if let (Some(st_clause), Some(tm)) = (system_time, temporal_opt) {

@@ -1353,11 +1353,10 @@ fn lower_call_body(
             BoundExpr { sql, sql_type: ty, nullable: true }
         }
         "XACT_STATE" => {
-            let (ty, val) = ctx.resolve_sys_var("XACT_STATE")?;
-            let idx = ctx.push_param(val);
+            let idx = ctx.bind_xact_state()?;
             BoundExpr {
                 sql: format!("?{idx}"),
-                sql_type: ty,
+                sql_type: SqlType::SmallInt,
                 nullable: false,
             }
         }

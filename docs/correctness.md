@@ -3153,3 +3153,15 @@ is sent. Compare the next independent writer's row count, surviving rows,
 identity and stamp advancement. Both MARS settings matched SQL Server 2022
 and 2025 in memory and on disk. This does not establish behavior during
 commit, crash recovery, or partial frame delivery.
+
+### Commit transport boundaries
+
+After a successful transactional insert, parse complete post-login TM frames
+in the test relay. Cut before the last header byte, before the last body byte,
+or withhold the server's response. Both incomplete requests rolled back.
+Loss of the response left the insert committed despite a SqlClient exception.
+Compare client error numbers, classes and states, row counts, ordered durable
+values, identities and rowversion ordering from an independent writer.
+All eight transport cases matched 2022 and 2025 in memory and on disk.
+These deterministic boundaries do not resolve ambiguous failures during
+storage sync or replication.

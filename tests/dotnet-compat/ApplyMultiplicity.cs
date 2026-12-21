@@ -32,16 +32,22 @@ public sealed partial class TypedOracleTests
         await OpenArithmeticReference(reference);
         foreach (var expr in new[] { "d.k", "k+1", "(SELECT d.k)" })
         {
-            var invalid = $"SELECT TOP ({expr}) d.k FROM (VALUES (1),(2)) d(k)";
-            Assert.Equal("error 4115 15 1", await ScalarSnapshot(local, invalid));
-            if (reference != null)
-                Assert.Equal("error 4115 15 1", await ScalarSnapshot(reference, invalid));
+            foreach (var invalid in new[] {
+                $"SELECT TOP ({expr}) d.k FROM (VALUES (1),(2)) d(k)",
+                $"SELECT d.k FROM (VALUES (1),(2)) d(k) ORDER BY d.k OFFSET ({expr}) ROWS",
+                $"SELECT d.k FROM (VALUES (1),(2)) d(k) ORDER BY d.k OFFSET 0 ROWS FETCH NEXT ({expr}) ROWS ONLY"
+            })
+            {
+                if (reference != null)
+                    Assert.Equal("error 4115 15 1", await ScalarSnapshot(reference, invalid));
+                Assert.Equal("error 4115 15 1", await ScalarSnapshot(local, invalid));
+            }
         }
         var rng = new Random(seed);
         const string parents = "(VALUES (1,1),(2,1),(3,2),(4,3),(5,4)) p(id,k)";
         var children = "(VALUES " + string.Join(",", Enumerable.Range(1,16)
             .Select(i => $"({i},{rng.Next(1,4)},{(i % 4 == 0 ? "NULL" : rng.Next(-2,3).ToString())})")) + ") c(id,k,n)";
-        foreach (var limit in new[] { "0", "1", "2", "5", "20", "p.id" })
+        foreach (var limit in new[] { "0", "1", "2", "5", "20", "p.id", "page" })
         foreach (var outer in new[] { false, true })
         foreach (var direction in new[] { "ASC", "DESC" })
         foreach (var ties in new[] { false, true })
@@ -52,12 +58,17 @@ public sealed partial class TypedOracleTests
             var unique = distinct ? "DISTINCT " : "";
             var apply = outer ? "OUTER" : "CROSS";
             var join = outer ? "LEFT" : "INNER";
+            bool page = limit == "page";
+            if (page && ties) continue;
+            var top = page ? "" : $"TOP ({limit}) {keep}";
+            var afterSort = page ? " OFFSET (p.id-1) ROWS FETCH NEXT p.id ROWS ONLY" : "";
+            var bounds = page ? "a.rn>=p.id AND a.rn<2*p.id" : $"a.rn<={limit}";
             var sql = $"SELECT p.id,a.n FROM {parents} {apply} APPLY " +
-                $"(SELECT {unique}TOP ({limit}) {keep}c.n FROM {children} WHERE c.k=p.k ORDER BY c.n {direction}) a " +
+                $"(SELECT {unique}{top}c.n FROM {children} WHERE c.k=p.k ORDER BY c.n {direction}{afterSort}) a " +
                 "ORDER BY p.id,a.n";
             var control = $"SELECT p.id,a.n FROM {parents} {join} JOIN " +
                 $"(SELECT u.k,u.n,{rank}() OVER (PARTITION BY u.k ORDER BY u.n {direction}) AS rn " +
-                $"FROM (SELECT {unique}c.k,c.n FROM {children}) u) a ON a.k=p.k AND a.rn<={limit} ORDER BY p.id,a.n";
+                $"FROM (SELECT {unique}c.k,c.n FROM {children}) u) a ON a.k=p.k AND {bounds} ORDER BY p.id,a.n";
             try
             {
                 var actual = await ReadApplyRows(local, sql);

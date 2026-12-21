@@ -2146,3 +2146,14 @@ over seeds 239, 617 and 1907. It covers duplicates, NULLs, absent children,
 DISTINCT, ties, zero limits, per-parent limits and both sort directions.
 288 pairs passed on Edge. Extend to correlated OFFSET/FETCH and verify
 limit evaluation on empty input and all advertised SQL Server releases.
+
+### Correlated pagination
+
+TOP, OFFSET and FETCH share lexical validation for local column references.
+For correlated query specifications, rank after DISTINCT and filter using
+row number minus offset to avoid overflowing offset + fetch. Ordinary
+uncorrelated pages retain direct LIMIT/OFFSET. The extended campaign matched
+312 ordered query pairs and nine invalid-expression forms across three seeds
+on SQL Edge. This includes 24 per-parent page pairs. Correlated set-operation
+pagination, volatile bounds, empty-input validation and grouped pages need
+further investigation. SQL Server 2022/2025 checks remain outstanding.

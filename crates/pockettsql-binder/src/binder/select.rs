@@ -177,7 +177,7 @@ pub(super) fn lower_ctes_into_prefix(
                     },
                     alias: Some("__pockettsql_depth".into()),
                 });
-                let (rsql, _, _, _, _) = lower_query_spec(&rq_mod, ctx, &[])?;
+                let (rsql, _, _, _, _) = lower_query_spec(&rq_mod, ctx, &[], false)?;
                 lsql = format!("SELECT __rec_anc.*, 0 AS \"__pockettsql_depth\" FROM ({lsql}) AS __rec_anc");
                 ctx.ctes.insert(cte.name.to_ascii_lowercase(), cols);
                 ctx.cte_semantics.insert(cte.name.to_ascii_lowercase(), left_info);
@@ -266,8 +266,13 @@ fn lower_select(
 
     let prev_consumed = ctx.order_by_consumed;
     ctx.order_by_consumed = false;
+    let rank_page = stmt.offset.is_some() && !ctx.outer_scope.is_empty()
+        && matches!(stmt.body, SetExpr::Query(_));
     let (body_sql, columns, top_spec_opt, mut scope_for_order, projection_semantics) =
-        lower_set_expr(&stmt.body, ctx, &stmt.order_by)?;
+        match &stmt.body {
+            SetExpr::Query(q) if rank_page => lower_query_spec(q, ctx, &stmt.order_by, true)?,
+            _ => lower_set_expr(&stmt.body, ctx, &stmt.order_by)?,
+        };
     let ob_consumed = ctx.order_by_consumed;
     ctx.order_by_consumed = prev_consumed;
 
@@ -400,21 +405,14 @@ fn lower_select(
         order_clause = format!(" ORDER BY {}", obs.join(", "));
     }
 
+    let ranked_columns = || columns.iter().enumerate().map(|(i, c)| {
+        let name = if c.name.is_empty() { format!("column_{}", i + 1) } else { sqlite_ident(&c.name) };
+        format!("__top.p{i} AS {name}")
+    }).collect::<Vec<_>>();
     if let Some(TopSpec::Ranked { ref value, percent, ties }) = top_spec_opt
         && stmt.offset.is_none()
     {
-        let out_select_cols: Vec<String> = columns
-            .iter()
-            .enumerate()
-            .map(|(i, c)| {
-                let nm = if c.name.is_empty() {
-                    format!("column_{}", i + 1)
-                } else {
-                    sqlite_ident(&c.name)
-                };
-                format!("__top.p{i} AS {nm}")
-            })
-            .collect();
+        let out_select_cols = ranked_columns();
         let key = if ties { "__pockettsql_top_rnk" } else { "__pockettsql_top_rn" };
         let limit = if percent {
             format!("tsql_top_limit({value}, __top.__pockettsql_top_tot)")
@@ -444,20 +442,26 @@ fn lower_select(
     sql.push_str(&order_clause);
 
     if let Some(off) = &stmt.offset {
-        let offset = lower_expr(off, ctx, &[])?.sql;
-        let limit = if let Some(fet) = &stmt.fetch {
-            let fetch = lower_expr(fet, ctx, &[])?.sql;
-            if rc > 0 {
-                format!("MIN(tsql_fetch({fetch}), {rc})")
-            } else {
-                format!("tsql_fetch({fetch})")
+        scope_for_order.columns.extend_from_slice(&ctx.outer_scope);
+        let offset = lower_limit_expr(off, ctx, &scope_for_order.columns)?;
+        let fetch = stmt.fetch.as_ref().map(|fet| lower_limit_expr(fet, ctx, &scope_for_order.columns)).transpose()?;
+        if rank_page {
+            let rn = "__top.__pockettsql_top_rn";
+            let mut predicate = format!("{rn} > tsql_offset({offset})");
+            if let Some(fetch) = fetch {
+                predicate.push_str(&format!(" AND {rn} - tsql_offset({offset}) <= tsql_fetch({fetch})"));
             }
-        } else if rc > 0 {
-            rc.to_string()
+            sql = format!("SELECT {} FROM ({sql}) AS __top WHERE {predicate} ORDER BY {rn}", ranked_columns().join(", "));
+            if rc > 0 { sql.push_str(&format!(" LIMIT {rc}")); }
         } else {
-            "-1".to_string()
-        };
-        sql.push_str(&format!(" LIMIT {limit} OFFSET tsql_offset({offset})"));
+            let limit = match (fetch, rc > 0) {
+                (Some(value), true) => format!("MIN(tsql_fetch({value}), {rc})"),
+                (Some(value), false) => format!("tsql_fetch({value})"),
+                (None, true) => rc.to_string(),
+                (None, false) => "-1".to_string(),
+            };
+            sql.push_str(&format!(" LIMIT {limit} OFFSET tsql_offset({offset})"));
+        }
     } else if let Some(TopSpec::Limit(top_sql)) = top_spec_opt {
         if rc > 0 {
             sql.push_str(&format!(" LIMIT MIN(CAST(({top_sql}) AS INTEGER), {rc})"));
@@ -572,9 +576,9 @@ fn lower_set_expr(
         SetExpr::Query(q) => {
             // Bare operands of a set operation do not pass through lower_select.
             if outer_order_by.is_empty() && let Some((outer, _)) = group_windows::split(q, &[]) {
-                lower_query_spec(&outer, ctx, &[])
+                lower_query_spec(&outer, ctx, &[], false)
             } else {
-                lower_query_spec(q, ctx, outer_order_by)
+                lower_query_spec(q, ctx, outer_order_by, false)
             }
         }
         SetExpr::Parenthesized(inner) => {
@@ -758,6 +762,7 @@ fn lower_query_spec(
     q: &QuerySpec,
     ctx: &mut BindContext<'_>,
     outer_order_by: &[OrderByExpr],
+    rank_page: bool,
 ) -> Result<LowerSetResult, SqlError> {
     // A simple GROUP BY can also use GROUPING in its ORDER BY. Bind
     // this inside the grouping scope instead of the final result scope.
@@ -811,7 +816,7 @@ fn lower_query_spec(
         for (idx, active_set) in sets.iter().enumerate() {
             sub_q.group_by.clone_from(active_set);
             let outer_params = ctx.repeated_params.replace(first_param..first_end);
-            let branch = lower_single_query_spec(&sub_q, ctx, &[], &q.group_by, true);
+            let branch = lower_single_query_spec(&sub_q, ctx, &[], &q.group_by, true, false);
             ctx.repeated_params = outer_params;
             let (s_sql, s_cols, _, _s_scope, sub_info) = branch?;
             if idx == 0 {
@@ -905,7 +910,7 @@ fn lower_query_spec(
         } else {
             union_sql
         };
-        let windowed = q.top.as_ref().is_some_and(|t| needs_rank(t, ctx));
+        let windowed = rank_page || q.top.as_ref().is_some_and(|t| needs_rank(t, ctx));
         let top_spec = lower_top(q.top.as_ref(), ctx, &full_scope)?;
         if windowed {
             let mut rank = RankStage::new(first_cols.len());
@@ -920,7 +925,7 @@ fn lower_query_spec(
                 rank.push(index, &full_scope[index].sql_type, o.asc);
             }
             ctx.order_by_consumed = true;
-            let sql = rank.apply(relation, q.top.as_ref().unwrap())?;
+            let sql = rank.apply(relation, q.top.as_ref())?;
             return Ok((sql, first_cols, top_spec, first_scope.into(), first_info));
         }
         let projection = if !hidden_ob_aliases.is_empty() { visible_idents } else { vec!["__gs.*".into()] };
@@ -948,7 +953,7 @@ fn lower_query_spec(
         }
         return Ok((sql, first_cols, top_spec, first_scope.into(), first_info));
     }
-    lower_single_query_spec(q, ctx, outer_order_by, &q.group_by, false)
+    lower_single_query_spec(q, ctx, outer_order_by, &q.group_by, false, rank_page)
 }
 
 pub(crate) fn exprs_match_group(a: &Expr, b: &Expr) -> bool {
@@ -1104,8 +1109,8 @@ impl RankStage {
         self.order.push(format!("{key} {dir}"));
     }
 
-    fn apply(self, input: String, top: &TopClause) -> Result<String, SqlError> {
-        if top.with_ties && self.order.is_empty() {
+    fn apply(self, input: String, top: Option<&TopClause>) -> Result<String, SqlError> {
+        if top.is_some_and(|t| t.with_ties) && self.order.is_empty() {
             return Err(SqlError::new(1062, 16, 1, "The TOP N WITH TIES clause is not allowed without a corresponding ORDER BY clause."));
         }
         let slots = (0..self.width).map(|i| format!("p{i}")).collect::<Vec<_>>();
@@ -1113,9 +1118,9 @@ impl RankStage {
         let order = if self.order.is_empty() { String::new() } else {
             format!("ORDER BY {}", self.order.join(", "))
         };
-        let (func, suffix) = if top.with_ties { ("RANK", "rnk") } else { ("ROW_NUMBER", "rn") };
+        let (func, suffix) = if top.is_some_and(|t| t.with_ties) { ("RANK", "rnk") } else { ("ROW_NUMBER", "rn") };
         output.push(format!("{func}() OVER ({order}) AS __pockettsql_top_{suffix}"));
-        if top.percent {
+        if top.is_some_and(|t| t.percent) {
             output.push("COUNT(*) OVER () AS __pockettsql_top_tot".into());
         }
         let source = private_cte_name("__rank_input", &input);
@@ -1124,16 +1129,20 @@ impl RankStage {
     }
 }
 
+fn lower_limit_expr(expr: &Expr, ctx: &mut BindContext<'_>, scope: &[ScopeColumn]) -> Result<String, SqlError> {
+    ctx.limit_levels.push(ctx.outer_widths.len());
+    let result = lower_expr(expr, ctx, scope);
+    ctx.limit_levels.pop();
+    Ok(result?.sql)
+}
+
 fn lower_top(
     top: Option<&TopClause>,
     ctx: &mut BindContext<'_>,
     expr_scope: &[ScopeColumn],
 ) -> Result<Option<TopSpec>, SqlError> {
     let top_spec = if let Some(top) = top {
-        ctx.limit_levels.push(ctx.outer_widths.len());
-        let result = lower_expr(&top.expr, ctx, expr_scope);
-        ctx.limit_levels.pop();
-        let value = result?.sql;
+        let value = lower_limit_expr(&top.expr, ctx, expr_scope)?;
         Some(if needs_rank(top, ctx) {
             TopSpec::Ranked { value, percent: top.percent, ties: top.with_ties }
         } else if matches!(&*top.expr, Expr::Int(_)) {
@@ -1154,9 +1163,10 @@ fn lower_single_query_spec(
     outer_order_by: &[OrderByExpr],
     keys: &[Expr],
     expanded: bool,
+    rank_page: bool,
 ) -> Result<LowerSetResult, SqlError> {
     let outer = ctx.grouping.take();
-    let result = lower_group_branch(q, ctx, outer_order_by, keys, expanded);
+    let result = lower_group_branch(q, ctx, outer_order_by, keys, expanded, rank_page);
     ctx.grouping = outer;
     result
 }
@@ -1167,6 +1177,7 @@ fn lower_group_branch(
     outer_order_by: &[OrderByExpr],
     keys: &[Expr],
     expanded: bool,
+    rank_page: bool,
 ) -> Result<LowerSetResult, SqlError> {
     let mut from_parts = Vec::new();
     let mut scope = Vec::new();
@@ -1225,7 +1236,7 @@ fn lower_group_branch(
 
     let mut proj_sqls = Vec::new();
     // Keep source expressions aligned with expanded wildcard columns.
-    let mut rank_keys = q.top.as_ref().filter(|t| needs_rank(t, ctx)).map(|_| Vec::new());
+    let mut rank_keys = (rank_page || q.top.as_ref().is_some_and(|t| needs_rank(t, ctx))).then(Vec::new);
     let mut out_cols = Vec::new();
     let mut projected = Vec::new();
     let mut anon_counter = 0usize;
@@ -1454,7 +1465,7 @@ fn lower_group_branch(
     }
 
     if let Some(rank) = stage {
-        sql = rank.apply(sql, q.top.as_ref().unwrap())?;
+        sql = rank.apply(sql, q.top.as_ref())?;
         ctx.order_by_consumed = true;
     }
 

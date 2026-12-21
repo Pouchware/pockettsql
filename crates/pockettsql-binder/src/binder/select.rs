@@ -653,57 +653,24 @@ fn expr_has_grouping(e: &Expr) -> bool {
     }
 }
 
-fn nullify_inactive_group_expr(expr: &mut Expr, all_groups: &[Expr], active_set: &[Expr]) {
-    if let Expr::FunctionCall { name, .. } = expr {
-        let up = name.table_name().to_ascii_uppercase();
-        if up == "GROUPING" || up == "GROUPING_ID" {
-            return;
+/// A grouping branch has two domains. Row predicates and aggregate inputs
+/// see source values. Projection and HAVING see NULL for omitted keys.
+pub(crate) struct Grouping {
+    keys: Vec<(Expr, bool)>,
+}
+
+impl Grouping {
+    fn new(all: &[Expr], active: &[Expr]) -> Self {
+        Self {
+            keys: all.iter().map(|key| {
+                let omitted = !active.iter().any(|item| exprs_match_group(item, key));
+                (key.clone(), omitted)
+            }).collect(),
         }
     }
-    if all_groups.iter().any(|g| exprs_match_group(g, expr))
-        && !active_set.iter().any(|a| exprs_match_group(a, expr))
-    {
-        *expr = Expr::Null;
-        return;
-    }
-    match expr {
-        Expr::BinaryOp { left, right, .. } => {
-            nullify_inactive_group_expr(left, all_groups, active_set);
-            nullify_inactive_group_expr(right, all_groups, active_set);
-        }
-        Expr::Unary { expr: inner, .. }
-        | Expr::Cast { expr: inner, .. }
-        | Expr::Convert { expr: inner, .. }
-        | Expr::Collate { expr: inner, .. } => {
-            nullify_inactive_group_expr(inner, all_groups, active_set);
-        }
-        Expr::IsNull { expr: inner, .. } => {
-            nullify_inactive_group_expr(inner, all_groups, active_set);
-        }
-        Expr::FunctionCall { args, .. } => {
-            for a in args {
-                if let FunctionArg::Expr(sub) = a {
-                    nullify_inactive_group_expr(sub, all_groups, active_set);
-                }
-            }
-        }
-        Expr::Case {
-            operand,
-            when_clauses,
-            else_clause,
-        } => {
-            if let Some(op) = operand {
-                nullify_inactive_group_expr(op, all_groups, active_set);
-            }
-            for (w, t) in when_clauses {
-                nullify_inactive_group_expr(w, all_groups, active_set);
-                nullify_inactive_group_expr(t, all_groups, active_set);
-            }
-            if let Some(el) = else_clause {
-                nullify_inactive_group_expr(el, all_groups, active_set);
-            }
-        }
-        _ => {}
+
+    pub(crate) fn omitted(&self, expr: &Expr) -> Option<bool> {
+        self.keys.iter().find(|(key, _)| exprs_match_group(key, expr)).map(|(_, omitted)| *omitted)
     }
 }
 
@@ -742,36 +709,19 @@ fn lower_query_spec(
         let mut first_cols = Vec::new();
         let mut first_scope = Vec::new();
         let mut first_raw = Vec::new();
+        // Clone the query once, not the entire power set for each branch.
+        let mut sub_q = q.clone();
+        sub_q.group_by_sets = None;
+        for (oi, hname) in &hidden_ob_aliases {
+            sub_q.projection.push(SelectItem::Expr {
+                expr: outer_order_by[*oi].expr.clone(),
+                alias: Some(hname.clone()),
+            });
+        }
         for (idx, active_set) in sets.iter().enumerate() {
-            let prev_gs = ctx.active_grouping_set.replace(active_set.clone());
-            let mut sub_q = q.clone();
-            sub_q.group_by = active_set.clone();
-            sub_q.group_by_sets = None;
-            for item in &mut sub_q.projection {
-                if let SelectItem::Expr { expr, alias } = item {
-                    if alias.is_none()
-                        && q.group_by.iter().any(|g| exprs_match_group(g, expr))
-                        && !active_set.iter().any(|a| exprs_match_group(a, expr))
-                    {
-                        *alias = match expr {
-                            Expr::Ident(id) => Some(id.clone()),
-                            Expr::CompoundIdent(p) => p.last().cloned(),
-                            _ => None,
-                        };
-                    }
-                    nullify_inactive_group_expr(expr, &q.group_by, active_set);
-                }
-            }
-            for (oi, hname) in &hidden_ob_aliases {
-                let mut gexpr = outer_order_by[*oi].expr.clone();
-                nullify_inactive_group_expr(&mut gexpr, &q.group_by, active_set);
-                sub_q.projection.push(SelectItem::Expr {
-                    expr: gexpr,
-                    alias: Some(hname.clone()),
-                });
-            }
-            let (s_sql, s_cols, _, _s_scope, s_raw) = lower_single_query_spec(&sub_q, ctx, &[])?;
-            ctx.active_grouping_set = prev_gs;
+            sub_q.group_by.clone_from(active_set);
+            let (s_sql, s_cols, _, _s_scope, s_raw) =
+                lower_single_query_spec(&sub_q, ctx, &[], &q.group_by, true)?;
             let visible_len = s_cols.len().saturating_sub(hidden_ob_aliases.len());
             if idx == 0 {
                 first_cols = s_cols[..visible_len].to_vec();
@@ -798,11 +748,15 @@ fn lower_query_spec(
                     .collect();
             } else {
                 for (fc, sc) in first_cols.iter_mut().zip(s_cols[..visible_len].iter()) {
+                    fc.nullable |= sc.nullable;
+                    fc.is_identity &= sc.is_identity;
                     if matches!(fc.sql_type, SqlType::Null) && !matches!(sc.sql_type, SqlType::Null) {
                         fc.sql_type = sc.sql_type.clone();
                     }
                 }
                 for (fs, ss) in first_scope.iter_mut().zip(s_cols[..visible_len].iter()) {
+                    fs.nullable |= ss.nullable;
+                    fs.is_identity &= ss.is_identity;
                     if matches!(fs.sql_type, SqlType::Null) && !matches!(ss.sql_type, SqlType::Null) {
                         fs.sql_type = ss.sql_type.clone();
                     }
@@ -875,7 +829,7 @@ fn lower_query_spec(
             first_raw,
         ));
     }
-    lower_single_query_spec(q, ctx, outer_order_by)
+    lower_single_query_spec(q, ctx, outer_order_by, &q.group_by, false)
 }
 
 pub(crate) fn exprs_match_group(a: &Expr, b: &Expr) -> bool {
@@ -997,6 +951,21 @@ fn lower_single_query_spec(
     q: &QuerySpec,
     ctx: &mut BindContext<'_>,
     outer_order_by: &[OrderByExpr],
+    keys: &[Expr],
+    expanded: bool,
+) -> Result<LowerSetResult, SqlError> {
+    let outer = ctx.grouping.take();
+    let result = lower_group_branch(q, ctx, outer_order_by, keys, expanded);
+    ctx.grouping = outer;
+    result
+}
+
+fn lower_group_branch(
+    q: &QuerySpec,
+    ctx: &mut BindContext<'_>,
+    outer_order_by: &[OrderByExpr],
+    keys: &[Expr],
+    expanded: bool,
 ) -> Result<LowerSetResult, SqlError> {
     let mut from_parts = Vec::new();
     let mut scope = Vec::new();
@@ -1061,6 +1030,9 @@ fn lower_single_query_spec(
     let mut out_raw_json = Vec::new();
     let mut anon_counter = 0usize;
 
+    if expanded || !keys.is_empty() {
+        ctx.grouping = Some(Grouping::new(keys, &q.group_by));
+    }
     for item in &q.projection {
         match item {
             SelectItem::Wildcard => {
@@ -1177,6 +1149,11 @@ fn lower_single_query_spec(
                         }
                     }
                 };
+                if expanded && q.group_by.is_empty() && proj_sqls.is_empty() {
+                    // SQLite only creates an implicit grand total if the
+                    // projection contains an aggregate, including on empty input.
+                    be.sql = format!("CASE WHEN COUNT(*) IS NOT NULL THEN {} END", be.sql);
+                }
                 if let Some(keys) = &mut rank_keys {
                     keys.push(be.sql.clone());
                 }
@@ -1197,6 +1174,7 @@ fn lower_single_query_spec(
         }
     }
 
+    let output_group = ctx.grouping.take();
     if q.into.is_some() {
         ctx.copied_identity = copied_identity(q, &local_aliases, &out_cols);
     }
@@ -1310,6 +1288,7 @@ fn lower_single_query_spec(
         sql.push_str(&format!(" GROUP BY {}", gs.join(", ")));
     }
 
+    ctx.grouping = output_group;
     if let Some(h) = &q.having {
         let bh = lower_expr(h, ctx, &expr_scope)?;
         sql.push_str(&format!(" HAVING {}", bh.sql));

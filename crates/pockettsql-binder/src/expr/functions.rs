@@ -14,18 +14,65 @@ pub(super) fn lower_function_call(
 ) -> Result<BoundExpr, SqlError> {
     let fn_upper = name.table_name().to_ascii_uppercase();
 
+    let row_aggregate = matches!(fn_upper.as_str(), "SUM" | "AVG" | "MIN" | "MAX" | "COUNT" | "COUNT_BIG"
+            | "STRING_AGG" | "CHECKSUM_AGG" | "STDEV" | "STDEVP"
+            | "VAR" | "VARP" | "APPROX_COUNT_DISTINCT" | "APPROX_PERCENTILE_CONT" | "APPROX_PERCENTILE_DISC"
+            | "JSON_ARRAYAGG" | "JSON_OBJECTAGG");
     if ctx.output_object.is_some() {
         if over.is_some() {
             return Err(SqlError::new(4108, 15, 1, "Windowed functions can only appear in the SELECT or ORDER BY clauses."));
         }
-        if matches!(fn_upper.as_str(), "SUM" | "AVG" | "MIN" | "MAX" | "COUNT" | "COUNT_BIG"
-            | "STRING_AGG" | "CHECKSUM_AGG" | "GROUPING" | "GROUPING_ID" | "STDEV" | "STDEVP"
-            | "VAR" | "VARP" | "APPROX_COUNT_DISTINCT" | "APPROX_PERCENTILE_CONT" | "APPROX_PERCENTILE_DISC"
-            | "JSON_ARRAYAGG" | "JSON_OBJECTAGG") {
+        if row_aggregate || matches!(fn_upper.as_str(), "GROUPING" | "GROUPING_ID") {
             return Err(SqlError::new(158, 15, 1, "An aggregate may not appear in the OUTPUT clause."));
         }
     }
 
+    if matches!(fn_upper.as_str(), "GROUPING" | "GROUPING_ID") {
+        let single = fn_upper == "GROUPING";
+        if args.is_empty() || args.len() > 32 || (single && args.len() != 1) {
+            return Err(SqlError::new(174, 15, 1, format!("Invalid argument count for {fn_upper}.")));
+        }
+        let grouping = ctx.grouping.as_ref().ok_or_else(|| SqlError::new(
+            8160, 15, 1, "A GROUPING or GROUPING_ID function can only be specified when there is a GROUP BY clause."
+        ))?;
+        let mut mask = 0i32;
+        for (index, arg) in args.iter().enumerate() {
+            let omitted = match arg {
+                FunctionArg::Expr(expr) => grouping.omitted(expr),
+                FunctionArg::Star => None,
+            }.ok_or_else(|| SqlError::new(8161, 15, 1, format!(
+                "Argument {} of the {fn_upper} function does not match any of the expressions in the GROUP BY clause.", index + 1
+            )))?;
+            mask = (mask << 1) | i32::from(omitted);
+        }
+        return Ok(BoundExpr {
+            sql: mask.to_string(),
+            sql_type: if single { SqlType::TinyInt } else { SqlType::Int },
+            nullable: false,
+        });
+    }
+
+    // Aggregate arguments are evaluated before the grouping projection.
+    let saved = (row_aggregate && over.is_none()).then(|| ctx.grouping.take());
+    let result = lower_call_body(name, distinct, args, within_group, over, ignore_nulls, ctx, scope, fn_upper);
+    if let Some(group) = saved {
+        ctx.grouping = group;
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_call_body(
+    name: &ObjectName,
+    distinct: bool,
+    args: &[FunctionArg],
+    within_group: Option<&[OrderByExpr]>,
+    over: Option<&WindowSpec>,
+    ignore_nulls: bool,
+    ctx: &mut BindContext<'_>,
+    scope: &[ScopeColumn],
+    fn_upper: String,
+) -> Result<BoundExpr, SqlError> {
     if fn_upper == "ISJSON" && !args.is_empty() {
         let e0 = match &args[0] {
             FunctionArg::Expr(e) => lower_expr(e, ctx, scope)?,
@@ -890,24 +937,6 @@ pub(super) fn lower_function_call(
             sql_type: SqlType::Float,
             nullable: false,
         },
-        "GROUPING" => {
-            let val = if let (Some(active), Some(FunctionArg::Expr(arg_e))) =
-                (&ctx.active_grouping_set, args.first())
-            {
-                if active.iter().any(|g| crate::binder::exprs_match_group(g, arg_e)) {
-                    0
-                } else {
-                    1
-                }
-            } else {
-                0
-            };
-            BoundExpr {
-                sql: val.to_string(),
-                sql_type: SqlType::TinyInt,
-                nullable: false,
-            }
-        }
         "STRING_ESCAPE" if arg_sqls.len() >= 2 => BoundExpr {
             sql: format!("tsql_string_escape({}, {})", arg_sqls[0], arg_sqls[1]),
             sql_type: SqlType::NVarChar(None),
@@ -1118,11 +1147,6 @@ pub(super) fn lower_function_call(
         "ORIGINAL_DB_NAME" => BoundExpr {
             sql: "tsql_db_name()".into(),
             sql_type: SqlType::NVarChar(Some(128)),
-            nullable: false,
-        },
-        "GROUPING_ID" if !arg_sqls.is_empty() => BoundExpr {
-            sql: format!("(CASE WHEN ({}) IS NULL THEN 0 ELSE 0 END)", arg_sqls[0]),
-            sql_type: SqlType::Int,
             nullable: false,
         },
         "FILE_ID" if !arg_sqls.is_empty() => BoundExpr {

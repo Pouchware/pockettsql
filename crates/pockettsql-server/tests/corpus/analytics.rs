@@ -2,6 +2,24 @@ use super::Scenario;
 
 pub fn scenarios() -> Vec<Scenario> {
     vec![
+        Scenario {
+            name: "analytics_grouping_masks_nullable_keys",
+            setup: "CREATE TABLE ProductionMasks(plant INT NOT NULL, line INT, qty INT);
+                    INSERT ProductionMasks VALUES (1,2,10),(1,2,20),(1,NULL,5),(2,3,7);",
+            query: "SELECT plant, line, GROUPING_ID(plant,line) AS mask, GROUPING_ID(line,plant) AS rev,
+                           COUNT(line) AS present, SUM(plant) AS plants, SUM(qty) AS units
+                    FROM ProductionMasks GROUP BY CUBE(plant,line)
+                    HAVING GROUPING(line)=1 OR GROUPING(plant)=1
+                    ORDER BY mask,plant,line;",
+            expected_rows: vec![
+                vec!["1", "NULL", "1", "2", "2", "3", "35"],
+                vec!["2", "NULL", "1", "2", "1", "2", "7"],
+                vec!["NULL", "NULL", "2", "1", "0", "1", "5"],
+                vec!["NULL", "2", "2", "1", "2", "2", "30"],
+                vec!["NULL", "3", "2", "1", "1", "2", "7"],
+                vec!["NULL", "NULL", "3", "3", "3", "5", "42"],
+            ],
+        },
         // The first shift loses 5 + 60 + 5 minutes. The nested interval
         // must not hide the earlier interval's end when clipping event 4.
         Scenario {

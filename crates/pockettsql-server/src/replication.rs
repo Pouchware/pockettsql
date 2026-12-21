@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use pockettsql_catalog::{Instance, ReplicationHook};
@@ -47,6 +47,7 @@ struct RaftState {
     log: Vec<LogEntry>,
     commit_index: u64,
     last_applied: u64,
+    applying: bool,
     snapshot_index: u64,
     snapshot_term: u64,
     snapshot_blobs: Vec<(String, Vec<u8>)>,
@@ -65,6 +66,7 @@ impl RaftState {
             log: Vec::new(),
             commit_index: 0,
             last_applied: 0,
+            applying: false,
             snapshot_index: 0,
             snapshot_term: 0,
             snapshot_blobs: Vec::new(),
@@ -93,48 +95,75 @@ impl RaftState {
             let term = item.get("term")?.as_u64()?;
             let db = item.get("db")?.as_str()?;
             let sql = item.get("sql")?.as_str()?;
-            if index != matched.checked_add(1)? || term == 0 || term < prior_term
-                || term > self.current_term || db.trim().is_empty() || sql.trim().is_empty()
+            if index != matched.checked_add(1)?
+                || term == 0
+                || term < prior_term
+                || term > self.current_term
+                || db.trim().is_empty()
+                || sql.trim().is_empty()
             {
                 return None;
             }
             matched = index;
             prior_term = term;
-            if index < self.snapshot_index { continue; }
+            if index < self.snapshot_index {
+                continue;
+            }
             if index == self.snapshot_index {
-                if term != self.snapshot_term { return None; }
+                if term != self.snapshot_term {
+                    return None;
+                }
                 continue;
             }
             if replacement.is_none() {
                 if let Some(old) = self.entry_at(index)
                     && old.term == term
                 {
-                    if old.db != db || old.sql != sql { return None; }
+                    if old.db != db || old.sql != sql {
+                        return None;
+                    }
                     continue;
                 }
-                if index <= self.commit_index.max(self.last_applied) { return None; }
+                if index <= self.commit_index.max(self.last_applied) {
+                    return None;
+                }
                 replacement = Some(usize::try_from(index - self.snapshot_index - 1).ok()?);
             }
             suffix.push(LogEntry {
-                term, index, db: db.into(), sql: sql.into(), applied_locally: false,
+                term,
+                index,
+                db: db.into(),
+                sql: sql.into(),
+                applied_locally: false,
             });
         }
-        if matched < self.snapshot_index { return None; }
+        if matched < self.snapshot_index {
+            return None;
+        }
         if let Some(pos) = replacement {
             self.log.truncate(pos);
             self.log.extend(suffix);
         }
         let before = self.commit_index;
         self.commit_index = before.max(leader_commit.min(matched));
-        Some((matched, replacement.is_some() || before != self.commit_index))
+        Some((
+            matched,
+            replacement.is_some() || before != self.commit_index,
+        ))
     }
 
     fn last_log_index(&self) -> u64 {
-        self.log.last().map(|e| e.index).unwrap_or(self.snapshot_index)
+        self.log
+            .last()
+            .map(|e| e.index)
+            .unwrap_or(self.snapshot_index)
     }
 
     fn last_log_term(&self) -> u64 {
-        self.log.last().map(|e| e.term).unwrap_or(self.snapshot_term)
+        self.log
+            .last()
+            .map(|e| e.term)
+            .unwrap_or(self.snapshot_term)
     }
 
     fn entry_at(&self, index: u64) -> Option<&LogEntry> {
@@ -186,6 +215,7 @@ impl RaftStore {
                  snapshot_index INTEGER NOT NULL,
                  snapshot_term INTEGER NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS raft_pending (id INTEGER PRIMARY KEY CHECK(id=1));
              CREATE TABLE IF NOT EXISTS raft_log (
                  idx INTEGER PRIMARY KEY,
                  term INTEGER NOT NULL,
@@ -204,9 +234,29 @@ impl RaftStore {
         })
     }
 
-    fn load(&self) -> rusqlite::Result<RaftState> {
-        let mut guard = self.conn.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
+    fn load(&self) -> std::io::Result<RaftState> {
+        let guard = self.conn.lock().map_err(|_| std::io::Error::other("Raft store lock poisoned"))?;
+        if guard.query_row("SELECT EXISTS(SELECT 1 FROM raft_pending)", [], |r| r.get::<_, bool>(0))
+            .map_err(std::io::Error::other)? {
+            return Err(std::io::Error::other(
+                "Interrupted Raft apply. Restore a consistent database and Raft state before restarting.",
+            ));
+        }
+        drop(guard);
+        self.read_state().map_err(std::io::Error::other)
+    }
+
+    fn read_state(&self) -> rusqlite::Result<RaftState> {
+        let mut guard = self
+            .conn
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
         let c = guard.transaction()?;
+        if c.query_row("SELECT EXISTS(SELECT 1 FROM raft_pending)", [], |r| {
+            r.get::<_, bool>(0)
+        })? {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
         let mut s = RaftState::new();
         let meta = c.query_row(
             "SELECT current_term, voted_for, commit_index, last_applied, snapshot_index, snapshot_term FROM raft_meta WHERE id=1",
@@ -214,19 +264,38 @@ impl RaftStore {
                 read_counter(r.get(2)?)?, read_counter(r.get(3)?)?, read_counter(r.get(4)?)?, read_counter(r.get(5)?)?)),
         ).optional()?;
         if let Some(values) = meta {
-            (s.current_term, s.voted_for, s.commit_index, s.last_applied, s.snapshot_index, s.snapshot_term) = values;
+            (
+                s.current_term,
+                s.voted_for,
+                s.commit_index,
+                s.last_applied,
+                s.snapshot_index,
+                s.snapshot_term,
+            ) = values;
         }
-        s.log = c.prepare("SELECT idx, term, db, sql, applied_locally FROM raft_log ORDER BY idx")?
-            .query_map([], |r| Ok(LogEntry {
-                index: read_counter(r.get(0)?)?, term: read_counter(r.get(1)?)?, db: r.get(2)?, sql: r.get(3)?,
-                applied_locally: match r.get::<_, i64>(4)? {
-                    0 => false, 1 => true, _ => return Err(rusqlite::Error::InvalidQuery),
-                },
-            }))?.collect::<rusqlite::Result<_>>()?;
-        s.snapshot_blobs = c.prepare("SELECT db_name, data FROM raft_snapshots ORDER BY db_name")?
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        s.log = c
+            .prepare("SELECT idx, term, db, sql, applied_locally FROM raft_log ORDER BY idx")?
+            .query_map([], |r| {
+                Ok(LogEntry {
+                    index: read_counter(r.get(0)?)?,
+                    term: read_counter(r.get(1)?)?,
+                    db: r.get(2)?,
+                    sql: r.get(3)?,
+                    applied_locally: match r.get::<_, i64>(4)? {
+                        0 => false,
+                        1 => true,
+                        _ => return Err(rusqlite::Error::InvalidQuery),
+                    },
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        s.snapshot_blobs = c
+            .prepare("SELECT db_name, data FROM raft_snapshots ORDER BY db_name")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
         if (meta.is_none() && (!s.log.is_empty() || !s.snapshot_blobs.is_empty()))
-            || s.snapshot_index > s.commit_index || s.snapshot_index > s.last_applied
+            || s.snapshot_index > s.commit_index
+            || s.snapshot_index > s.last_applied
             || s.commit_index.max(s.last_applied) > s.last_log_index()
             || (s.snapshot_index == 0) != (s.snapshot_term == 0)
             || s.snapshot_term > s.current_term
@@ -235,8 +304,13 @@ impl RaftStore {
         }
         let mut previous = (s.snapshot_index, s.snapshot_term);
         for entry in &s.log {
-            if entry.index != previous.0 + 1 || entry.term == 0 || entry.term < previous.1
-                || entry.term > s.current_term || entry.db.is_empty() || entry.sql.is_empty() {
+            if entry.index != previous.0 + 1
+                || entry.term == 0
+                || entry.term < previous.1
+                || entry.term > s.current_term
+                || entry.db.is_empty()
+                || entry.sql.is_empty()
+            {
                 return Err(rusqlite::Error::InvalidQuery);
             }
             previous = (entry.index, entry.term);
@@ -246,7 +320,10 @@ impl RaftStore {
     }
 
     fn save(&self, s: &RaftState, save_snapshots: bool) -> rusqlite::Result<()> {
-        let mut guard = self.conn.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let mut guard = self
+            .conn
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
         let c = guard.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         {
             c.execute(
@@ -260,6 +337,11 @@ impl RaftStore {
                     store_counter(s.snapshot_term)?,
                 ],
             )?;
+            if s.applying {
+                c.execute("INSERT OR IGNORE INTO raft_pending VALUES(1)", [])?;
+            } else {
+                c.execute("DELETE FROM raft_pending", [])?;
+            }
             c.execute("DELETE FROM raft_log", [])?;
             {
                 let mut ins = c.prepare_cached(
@@ -288,11 +370,20 @@ impl RaftStore {
     }
 }
 
-struct ApplyItem {
-    index: u64,
-    db: String,
-    sql: String,
-    done: Option<oneshot::Sender<()>>,
+fn apply_entry(engine: &Engine, entry: LogEntry) -> Result<(), SqlError> {
+    let mut session = engine.open_session(&entry.db, "sa")?;
+    session.set_replay_mode(true);
+    for output in session.execute_batch(&entry.sql)? {
+        if let pockettsql_types::ExecOutput::Error(error) = output {
+            return Err(error);
+        }
+    }
+    if session.trancount() != 0 {
+        return Err(SqlError::internal(
+            "Incomplete transaction in replication entry",
+        ));
+    }
+    Ok(())
 }
 
 struct ReplicateRequest {
@@ -313,6 +404,8 @@ pub struct ClusterNode {
     state: Arc<Mutex<RaftState>>,
     store: Option<RaftStore>,
     failed: AtomicBool,
+    inbound: tokio::sync::Mutex<()>,
+    apply_engine: Arc<Engine>,
     instance: Arc<Instance>,
     rep_tx: mpsc::UnboundedSender<ReplicateRequest>,
 }
@@ -331,13 +424,16 @@ impl ClusterNode {
         let store = match &cfg.state_dir {
             Some(dir) => {
                 let st = RaftStore::open(dir)?;
-                initial = st.load().map_err(std::io::Error::other)?;
+                initial = st.load()?;
                 Some(st)
             }
             None => None,
         };
-        // Wait: re-apply any persisted committed entries above snapshot if needed (note: in dir mode
-        // sqlite DB files already hold committed writes up to `last_applied`).
+        if initial.commit_index != initial.last_applied {
+            return Err(std::io::Error::other(
+                "Persisted Raft commit and apply positions differ. Recovery required.",
+            ));
+        }
         let init_term = initial.current_term;
         let init_commit = initial.commit_index;
         let init_snap = initial.snapshot_index;
@@ -345,7 +441,6 @@ impl ClusterNode {
         let state = Arc::new(Mutex::new(initial));
         let is_leader_flag = Arc::new(AtomicBool::new(false));
         let (rep_tx, mut rep_rx) = mpsc::unbounded_channel::<ReplicateRequest>();
-        let (apply_tx, mut apply_rx) = mpsc::unbounded_channel::<ApplyItem>();
 
         let node = Arc::new(Self {
             node_id: cfg.node_id,
@@ -359,43 +454,14 @@ impl ClusterNode {
             state: Arc::clone(&state),
             store,
             failed: AtomicBool::new(false),
+            inbound: tokio::sync::Mutex::new(()),
+            apply_engine: Engine::new(Arc::clone(&instance)),
             instance: Arc::clone(&instance),
             rep_tx,
         });
 
-        // Serial applier task for committed entries received from a leader.
-        let apply_inst = Arc::clone(&instance);
-        tokio::spawn(async move {
-            let apply_engine = Engine::new(Arc::clone(&apply_inst));
-            while let Some(item) = apply_rx.recv().await {
-                let eng = Arc::clone(&apply_engine);
-                let db = item.db;
-                let sql = item.sql;
-                let idx = item.index;
-                let res = tokio::task::spawn_blocking(move || {
-                    match eng.open_session(&db, "sa") {
-                        Ok(mut sess) => {
-                            sess.set_replay_mode(true);
-                            if let Err(e) = sess.execute_batch(&sql) {
-                                warn!(index = idx, error = %e.message, "Follower apply error");
-                            }
-                        }
-                        Err(e) => warn!(index = idx, error = %e.message, "Follower session error"),
-                    }
-                })
-                .await;
-                if let Err(e) = res {
-                    warn!(index = idx, error = %e, "Follower apply task panicked");
-                }
-                if let Some(tx) = item.done {
-                    let _ = tx.send(());
-                }
-            }
-        });
-
         // RPC accept loop.
         let rpc_node = Arc::clone(&node);
-        let rpc_apply = apply_tx.clone();
         let mut rpc_shutdown = shutdown_rx.clone();
         tokio::spawn(async move {
             loop {
@@ -409,9 +475,8 @@ impl ClusterNode {
                         match accepted {
                             Ok((stream, _peer)) => {
                                 let n = Arc::clone(&rpc_node);
-                                let atx = rpc_apply.clone();
                                 tokio::spawn(async move {
-                                    let _ = handle_rpc_conn(stream, n, atx).await;
+                                    let _ = handle_rpc_conn(stream, n).await;
                                 });
                             }
                             Err(_) => break,
@@ -508,12 +573,24 @@ impl ClusterNode {
     }
 
     pub fn compact_to_snapshot(&self) -> Result<u64, SqlError> {
+        if self.failed.load(Ordering::Acquire) { return Err(SqlError::internal("Raft node requires recovery")); }
+        let _gate = self
+            .inbound
+            .try_lock()
+            .map_err(|_| SqlError::internal("Raft apply in progress"))?;
+        let before = self.state.lock().unwrap().commit_index;
         let snapshots = self.instance.export_user_db_snapshots()?;
         let mut s = self.state.lock().unwrap();
+        if before != s.commit_index || s.last_applied != before || s.applying {
+            return Err(SqlError::internal(
+                "Raft state changed during snapshot capture",
+            ));
+        }
         let snap_idx = s.commit_index;
         if snap_idx == 0 {
             s.snapshot_blobs = snapshots;
-            self.persist(&s, true).map_err(|e| SqlError::internal(e.to_string()))?;
+            self.persist(&s, true)
+                .map_err(|e| SqlError::internal(e.to_string()))?;
             return Ok(0);
         }
         let snap_term = s.entry_term(snap_idx);
@@ -521,13 +598,16 @@ impl ClusterNode {
         s.snapshot_term = snap_term;
         s.snapshot_blobs = snapshots;
         s.log.retain(|e| e.index > snap_idx);
-        self.persist(&s, true).map_err(|e| SqlError::internal(e.to_string()))?;
+        self.persist(&s, true)
+            .map_err(|e| SqlError::internal(e.to_string()))?;
         Ok(snap_idx)
     }
 
     fn sync_atomics(&self, s: &RaftState) {
-        self.is_leader_flag
-            .store(s.role == ClusterRole::Leader && !self.failed.load(Ordering::Acquire), Ordering::Release);
+        self.is_leader_flag.store(
+            s.role == ClusterRole::Leader && !self.failed.load(Ordering::Acquire),
+            Ordering::Release,
+        );
         self.term_atomic.store(s.current_term, Ordering::Relaxed);
         self.leader_atomic
             .store(s.leader_id.unwrap_or(0), Ordering::Relaxed);
@@ -540,7 +620,9 @@ impl ClusterNode {
         if self.failed.load(Ordering::Acquire) {
             return Err(std::io::Error::other("Raft node requires recovery"));
         }
-        if let Some(st) = &self.store && let Err(error) = st.save(s, save_snapshots) {
+        if let Some(st) = &self.store
+            && let Err(error) = st.save(s, save_snapshots)
+        {
             self.failed.store(true, Ordering::Release);
             self.is_leader_flag.store(false, Ordering::Release);
             warn!(%error, "Raft storage failure, stopping participation");
@@ -552,13 +634,21 @@ impl ClusterNode {
 
     async fn run_election(&self, peers: &[(u64, SocketAddr)]) {
         let (term, last_idx, last_term) = {
+            let Ok(_gate) = self.inbound.try_lock() else {
+                return;
+            };
+            if self.failed.load(Ordering::Acquire) {
+                return;
+            }
             let mut s = self.state.lock().unwrap();
             s.current_term += 1;
             s.role = ClusterRole::Candidate;
             s.voted_for = Some(self.node_id);
             s.leader_id = None;
             s.last_heartbeat = Instant::now();
-            if self.persist(&s, false).is_err() { return; }
+            if self.persist(&s, false).is_err() {
+                return;
+            }
             (s.current_term, s.last_log_index(), s.last_log_term())
         };
 
@@ -594,7 +684,9 @@ impl ClusterNode {
                             s.role = ClusterRole::Follower;
                             s.voted_for = None;
                             s.last_heartbeat = Instant::now();
-                            if self.persist(&s, false).is_err() { return; }
+                            if self.persist(&s, false).is_err() {
+                                return;
+                            }
                         }
                         return;
                     }
@@ -617,7 +709,9 @@ impl ClusterNode {
                     s.next_index.insert(pid, next);
                     s.match_index.insert(pid, 0);
                 }
-                if self.persist(&s, false).is_err() { return; }
+                if self.persist(&s, false).is_err() {
+                    return;
+                }
                 true
             } else {
                 false
@@ -643,7 +737,9 @@ impl ClusterNode {
                     3906,
                     16,
                     1,
-                    format!("Failed to update database \"{db}\" because the database is read-only."),
+                    format!(
+                        "Failed to update database \"{db}\" because the database is read-only."
+                    ),
                 ));
             }
             let next_idx = s.last_log_index() + 1;
@@ -656,7 +752,8 @@ impl ClusterNode {
                 applied_locally: true,
             });
             s.last_applied = s.last_applied.max(next_idx);
-            self.persist(&s, false).map_err(|e| SqlError::internal(e.to_string()))?;
+            self.persist(&s, false)
+                .map_err(|e| SqlError::internal(e.to_string()))?;
             next_idx
         };
 
@@ -689,7 +786,8 @@ impl ClusterNode {
             }
             if match_count >= quorum {
                 s.commit_index = s.commit_index.max(target_idx);
-                self.persist(&s, false).map_err(|e| SqlError::internal(e.to_string()))?;
+                self.persist(&s, false)
+                    .map_err(|e| SqlError::internal(e.to_string()))?;
                 true
             } else {
                 false
@@ -792,7 +890,12 @@ impl ClusterNode {
         let mut handles = Vec::with_capacity(per_peer.len());
         for (pid, addr, prev_idx, sent_last, timeout_ms, payload) in per_peer {
             handles.push(tokio::spawn(async move {
-                (pid, prev_idx, sent_last, send_rpc(addr, &payload, timeout_ms).await)
+                (
+                    pid,
+                    prev_idx,
+                    sent_last,
+                    send_rpc(addr, &payload, timeout_ms).await,
+                )
             }));
         }
 
@@ -800,7 +903,10 @@ impl ClusterNode {
         for h in handles {
             if let Ok((pid, prev_idx, sent_last, Some(resp))) = h.await {
                 let r_term = resp.get("term").and_then(|v| v.as_u64()).unwrap_or(0);
-                let ok = resp.get("success").and_then(|v| v.as_bool()).unwrap_or(false);
+                let ok = resp
+                    .get("success")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 if r_term > term {
                     let mut s = self.state.lock().unwrap();
                     if r_term > s.current_term {
@@ -808,7 +914,9 @@ impl ClusterNode {
                         s.role = ClusterRole::Follower;
                         s.voted_for = None;
                         s.leader_id = None;
-                        if self.persist(&s, false).is_err() { return 0; }
+                        if self.persist(&s, false).is_err() {
+                            return 0;
+                        }
                     }
                     return 0;
                 }
@@ -823,7 +931,10 @@ impl ClusterNode {
                     s.next_index.insert(pid, matched + 1);
                     acks += 1;
                 } else {
-                    let peer_last = resp.get("match_index").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let peer_last = resp
+                        .get("match_index")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
                     let next_back = (peer_last + 1).min(prev_idx).max(1);
                     s.next_index.insert(pid, next_back);
                 }
@@ -852,11 +963,7 @@ impl ReplicationHook for ClusterNode {
     }
 }
 
-async fn handle_rpc_conn(
-    stream: TcpStream,
-    node: Arc<ClusterNode>,
-    apply_tx: mpsc::UnboundedSender<ApplyItem>,
-) -> std::io::Result<()> {
+async fn handle_rpc_conn(stream: TcpStream, node: Arc<ClusterNode>) -> std::io::Result<()> {
     let (rh, mut wh) = stream.into_split();
     let mut reader = BufReader::new(rh);
     let mut line = String::new();
@@ -868,13 +975,25 @@ async fn handle_rpc_conn(
         return Ok(());
     };
     let msg_type = msg.get("type").and_then(|v| v.as_str()).unwrap_or("");
-    if node.failed.load(Ordering::Acquire) { return Err(std::io::Error::other("Raft storage unavailable")); }
+    let inbound = node.inbound.lock().await;
+    if node.failed.load(Ordering::Acquire) {
+        return Err(std::io::Error::other("Raft storage unavailable"));
+    }
     let resp = match msg_type {
         "RequestVote" => {
             let term = msg.get("term").and_then(|v| v.as_u64()).unwrap_or(0);
-            let cand_id = msg.get("candidate_id").and_then(|v| v.as_u64()).unwrap_or(0);
-            let last_idx = msg.get("last_log_index").and_then(|v| v.as_u64()).unwrap_or(0);
-            let last_term = msg.get("last_log_term").and_then(|v| v.as_u64()).unwrap_or(0);
+            let cand_id = msg
+                .get("candidate_id")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let last_idx = msg
+                .get("last_log_index")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let last_term = msg
+                .get("last_log_term")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
 
             let mut s = node.state.lock().unwrap();
             let mut dirty = false;
@@ -893,9 +1012,10 @@ async fn handle_rpc_conn(
                 s.last_heartbeat = Instant::now();
                 dirty = true;
             }
-            node.sync_atomics(&s);
             if dirty {
                 node.persist(&s, false)?;
+            } else {
+                node.sync_atomics(&s);
             }
             debug!(
                 node_id = node.node_id,
@@ -923,8 +1043,10 @@ async fn handle_rpc_conn(
                     (false, false, s.current_term)
                 } else {
                     if term > s.current_term || s.role != ClusterRole::Follower {
+                        if term > s.current_term {
+                            s.voted_for = None;
+                        }
                         s.current_term = term;
-                        s.voted_for = None;
                         s.role = ClusterRole::Follower;
                     }
                     s.leader_id = Some(leader_id);
@@ -949,18 +1071,29 @@ async fn handle_rpc_conn(
                 if retry {
                     json!({ "term": reply_term, "success": true, "match_index": last_inc_idx })
                 } else {
+                    {
+                        let mut s = node.state.lock().unwrap();
+                        s.applying = true;
+                        node.persist(&s, false)?;
+                    }
                     let inst = Arc::clone(&node.instance);
                     let restored = tokio::task::spawn_blocking(move || {
                         inst.restore_user_db_snapshots(&decoded_snaps)?;
                         Ok::<_, SqlError>(decoded_snaps)
-                    }).await;
+                    })
+                    .await;
 
-                    if let Ok(Ok(decoded_snaps)) = restored {
+                    let restored = restored.map_err(|e| {
+                        node.failed.store(true, Ordering::Release);
+                        std::io::Error::other(e)
+                    })?;
+                    if let Ok(decoded_snaps) = restored {
                         let mut s = node.state.lock().unwrap();
                         if last_inc_idx > s.snapshot_index {
                             if s.entry_term(last_inc_idx) != last_inc_term {
                                 s.log.clear();
                             }
+                            s.applying = false;
                             s.snapshot_index = last_inc_idx;
                             s.snapshot_term = last_inc_term;
                             s.snapshot_blobs = decoded_snaps;
@@ -975,6 +1108,9 @@ async fn handle_rpc_conn(
                             "match_index": last_inc_idx,
                         })
                     } else {
+                        let mut s = node.state.lock().unwrap();
+                        s.applying = false;
+                        node.persist(&s, false)?;
                         json!({ "term": reply_term, "success": false, "match_index": 0 })
                     }
                 }
@@ -985,15 +1121,17 @@ async fn handle_rpc_conn(
         "AppendEntries" => {
             let term = msg.get("term").and_then(|v| v.as_u64()).unwrap_or(0);
             let leader_id = msg.get("leader_id").and_then(|v| v.as_u64()).unwrap_or(0);
-            let (reply_term, success, match_idx, waiters) = {
+            let (reply_term, success, match_idx, pending) = {
                 let mut s = node.state.lock().unwrap();
                 if term < s.current_term {
                     (s.current_term, false, 0, Vec::new())
                 } else {
                     let mut dirty = false;
                     if term > s.current_term || s.role != ClusterRole::Follower {
+                        if term > s.current_term {
+                            s.voted_for = None;
+                        }
                         s.current_term = term;
-                        s.voted_for = None;
                         s.role = ClusterRole::Follower;
                         dirty = true;
                     }
@@ -1002,39 +1140,54 @@ async fn handle_rpc_conn(
 
                     if let Some((matched, changed)) = s.append_prefix(&msg) {
                         dirty |= changed;
-                        let mut waiters = Vec::new();
-                        while s.last_applied < s.commit_index {
-                            s.last_applied += 1;
-                            let idx = s.last_applied;
-                            dirty = true;
-                            if let Some(entry) = s.entry_at(idx).cloned()
-                                && !entry.applied_locally
-                            {
-                                let (tx, rx) = oneshot::channel();
-                                let _ = apply_tx.send(ApplyItem {
-                                    index: entry.index,
-                                    db: entry.db,
-                                    sql: entry.sql,
-                                    done: Some(tx),
-                                });
-                                waiters.push(rx);
+                        let mut entries = Vec::new();
+                        if s.last_applied < s.commit_index {
+                            for index in s.last_applied + 1..=s.commit_index {
+                                let entry = s.entry_at(index).ok_or_else(|| {
+                                    std::io::Error::other("Missing committed Raft entry")
+                                })?;
+                                entries.push(entry.clone());
                             }
+                            s.applying = true;
+                            dirty = true;
                         }
-                        node.sync_atomics(&s);
                         if dirty {
                             node.persist(&s, false)?;
                         }
-                        (s.current_term, true, matched, waiters)
-                    } else {
                         node.sync_atomics(&s);
-                        if dirty { node.persist(&s, false)?; }
+                        (s.current_term, true, matched, entries)
+                    } else {
+                        if dirty {
+                            node.persist(&s, false)?;
+                        } else {
+                            node.sync_atomics(&s);
+                        }
                         (s.current_term, false, s.last_log_index(), Vec::new())
                     }
                 }
             };
 
-            for rx in waiters {
-                let _ = tokio::time::timeout(Duration::from_secs(3), rx).await;
+            if !pending.is_empty() {
+                let engine = Arc::clone(&node.apply_engine);
+                let result = tokio::task::spawn_blocking(move || {
+                    for entry in pending {
+                        if !entry.applied_locally {
+                            apply_entry(&engine, entry)?;
+                        }
+                    }
+                    Ok::<_, SqlError>(())
+                })
+                .await;
+                if !matches!(result, Ok(Ok(()))) {
+                    node.failed.store(true, Ordering::Release);
+                    node.is_leader_flag.store(false, Ordering::Release);
+                    warn!(?result, "Follower apply failed, recovery required");
+                    return Err(std::io::Error::other("Follower apply failed"));
+                }
+                let mut s = node.state.lock().unwrap();
+                s.last_applied = s.commit_index;
+                s.applying = false;
+                node.persist(&s, false)?;
             }
             json!({
                 "term": reply_term,
@@ -1045,6 +1198,7 @@ async fn handle_rpc_conn(
         _ => json!({ "error": "unknown" }),
     };
 
+    drop(inbound);
     let out = format!("{resp}\n");
     wh.write_all(out.as_bytes()).await?;
     Ok(())
@@ -1068,8 +1222,11 @@ async fn send_rpc(addr: SocketAddr, line_json: &str, io_timeout_ms: u64) -> Opti
     }
     let mut reader = BufReader::new(stream);
     let mut resp = String::new();
-    match tokio::time::timeout(Duration::from_millis(io_timeout_ms), reader.read_line(&mut resp))
-        .await
+    match tokio::time::timeout(
+        Duration::from_millis(io_timeout_ms),
+        reader.read_line(&mut resp),
+    )
+    .await
     {
         Ok(Ok(n)) if n > 0 => serde_json::from_str::<Value>(resp.trim()).ok(),
         _ => None,
@@ -1202,24 +1359,29 @@ mod prefix_tests {
         s.current_term = 3;
         let mut request = json!({"prev_log_index":0,"prev_log_term":0,"leader_commit":1,
             "entries":[entry(1,1),entry(2,1),entry(3,1)]});
-        assert_eq!(s.append_prefix(&request), Some((3,true)));
+        assert_eq!(s.append_prefix(&request), Some((3, true)));
         request["leader_commit"] = json!(3);
         request["prev_log_index"] = json!(1);
         request["prev_log_term"] = json!(1);
         request["entries"] = json!([]);
-        assert_eq!(s.append_prefix(&request), Some((1,false)));
+        assert_eq!(s.append_prefix(&request), Some((1, false)));
         assert_eq!(s.commit_index, 1);
-        for bad in [entry(4,2),entry(3,1),entry(3,4),json!({"index":3,"term":2})] {
-            request["entries"] = json!([entry(2,2),bad]);
+        for bad in [
+            entry(4, 2),
+            entry(3, 1),
+            entry(3, 4),
+            json!({"index":3,"term":2}),
+        ] {
+            request["entries"] = json!([entry(2, 2), bad]);
             assert_eq!(s.append_prefix(&request), None);
             assert_eq!(s.entry_term(2), 1);
             assert_eq!(s.last_log_index(), 3);
         }
-        request["entries"] = json!([entry(2,2)]);
-        assert_eq!(s.append_prefix(&request), Some((2,true)));
+        request["entries"] = json!([entry(2, 2)]);
+        assert_eq!(s.append_prefix(&request), Some((2, true)));
         assert_eq!(s.commit_index, 2);
         assert_eq!(s.last_log_index(), 2);
-        request["entries"] = json!([entry(2,3)]);
+        request["entries"] = json!([entry(2, 3)]);
         assert_eq!(s.append_prefix(&request), None);
         assert_eq!(s.entry_term(2), 2);
     }
@@ -1236,7 +1398,11 @@ mod store_tests {
         let mut state = RaftState::new();
         state.current_term = 1;
         state.log.push(LogEntry {
-            index: 1, term: 1, db: "Test".into(), sql: "SELECT 1".into(), applied_locally: false,
+            index: 1,
+            term: 1,
+            db: "Test".into(),
+            sql: "SELECT 1".into(),
+            applied_locally: false,
         });
         store.save(&state, true).unwrap();
         state.current_term = 2;
@@ -1247,7 +1413,9 @@ mod store_tests {
         assert_eq!(loaded.last_log_index(), 1);
         state.log[0].index = 1;
         let execute = |sql| store.conn.lock().unwrap().execute_batch(sql).unwrap();
-        execute("CREATE TRIGGER fail_write BEFORE INSERT ON raft_log BEGIN SELECT RAISE(ABORT,'write failure'); END");
+        execute(
+            "CREATE TRIGGER fail_write BEFORE INSERT ON raft_log BEGIN SELECT RAISE(ABORT,'write failure'); END",
+        );
         assert!(store.save(&state, false).is_err());
         assert_eq!(store.load().unwrap().current_term, 1);
         execute("UPDATE raft_log SET idx=2");
@@ -1257,6 +1425,84 @@ mod store_tests {
         execute("UPDATE raft_log SET term=1, sql=x'ff'");
         assert!(store.load().is_err());
         drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod follower_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn retransmission_is_idempotent_and_failed_apply_never_advances_or_restarts_silently() {
+        let dir = std::env::temp_dir().join(format!("pql-apply-{}", std::process::id()));
+        let config = ClusterConfig {
+            node_id: 2,
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            peers: vec![],
+            state_dir: Some(dir.clone()),
+        };
+        let instance = Instance::open_dir(dir.join("data")).unwrap();
+        instance.create_database("Orders").unwrap();
+        let engine = Engine::new(instance.clone());
+        let mut reader = engine.open_session("Orders", "sa").unwrap();
+        reader.execute_batch("CREATE TABLE t(i INT)").unwrap();
+        let (shutdown, rx) = watch::channel(false);
+        let node = ClusterNode::start(config.clone(), instance.clone(), rx)
+            .await
+            .unwrap();
+        let addr = node.listen_addr();
+        let request = |index: u64, sql: &str| {
+            json!({
+                "type":"AppendEntries", "leader_id":1, "term":1,
+                "prev_log_index":index-1, "prev_log_term": if index == 1 {0} else {1},
+                "leader_commit":index,
+                "entries":[{"index":index,"term":1,"db":"Orders","sql":sql}],
+            })
+            .to_string()
+        };
+        for _ in 0..2 {
+            let ack = send_rpc(addr, &request(1, "INSERT t VALUES(7)"), 3000)
+                .await
+                .unwrap();
+            assert_eq!(ack["success"], true);
+            assert_eq!(ack["match_index"], 1);
+        }
+        let result = reader.execute_batch("SELECT i FROM t").unwrap();
+        let pockettsql_types::ExecOutput::ResultSet(rows) = &result[0] else {
+            panic!()
+        };
+        assert_eq!(rows.rows, vec![vec![pockettsql_types::SqlValue::Int(7)]]);
+        assert!(
+            send_rpc(addr, &request(2, "INSERT missing_table VALUES(9)"), 3000)
+                .await
+                .is_none()
+        );
+        assert!(node.failed.load(Ordering::Acquire));
+        assert_eq!(node.state.lock().unwrap().last_applied, 1);
+        let stored = node
+            .store
+            .as_ref()
+            .unwrap()
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT commit_index, last_applied FROM raft_meta",
+                [],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .unwrap();
+        assert_eq!(stored, (2, 1));
+        shutdown.send(true).unwrap();
+        assert!(
+            ClusterNode::start(config, instance, shutdown.subscribe())
+                .await
+                .is_err()
+        );
+        drop(reader);
+        drop(engine);
+        drop(node);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

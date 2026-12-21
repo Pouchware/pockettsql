@@ -102,8 +102,6 @@ pub fn expr_is_supported(expr: &Expr) -> bool {
                     | "RTRIM"
                     | "REPLACE"
                     | "CHARINDEX"
-                    | "CONCAT"
-                    | "CONCAT_WS"
                     | "ABS"
                     | "ROUND"
                     | "FLOOR"
@@ -921,8 +919,7 @@ pub(super) fn infer_expr_type(expr: &Expr, rels: &[RelScanSpec]) -> (SqlType, bo
                 "YEAR" | "MONTH" | "DAY" | "SIGN" => {
                     (SqlType::Int, true)
                 }
-                "UPPER" | "LOWER" | "TRIM" | "LTRIM" | "RTRIM"
-                | "CONCAT" | "CONCAT_WS" => (SqlType::NVarChar(None), true),
+                "UPPER" | "LOWER" | "TRIM" | "LTRIM" | "RTRIM" => (SqlType::NVarChar(None), true),
                 "REPLACE" => match args.as_slice() {
                     [FunctionArg::Expr(source), FunctionArg::Expr(pattern), FunctionArg::Expr(to)] => {
                         let ty = infer_expr_type(source, rels).0;

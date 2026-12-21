@@ -2,6 +2,8 @@ use super::json_vector::{format_rows_as_json_udf, parse_vector_f32};
 use super::datetime::*;
 use super::*;
 
+const MAX_SCALAR_TEXT_BYTES: usize = 64 * 1024 * 1024;
+
 /// Binary conversion depends on the bound SQL type. A 16-byte binary
 /// value must not be formatted as a GUID merely because it fits one.
 fn implicit_text(input: ValueRef<'_>, binary: bool) -> rusqlite::Result<std::borrow::Cow<'_, str>> {
@@ -686,7 +688,7 @@ pub(super) fn register_string_and_convert_udfs(
             // SQLite scalar results must be contiguous. Reject oversized MAX
             // expansions before allocating instead of returning a partial value.
             let resource_error = || tsql_udf_err(701, 17, 1, "REPLICATE exceeds the scalar memory budget.");
-            let size = text.len().checked_mul(copies).filter(|n| *n <= 64 * 1024 * 1024)
+            let size = text.len().checked_mul(copies).filter(|n| *n <= MAX_SCALAR_TEXT_BYTES)
                 .ok_or_else(resource_error)?;
             let mut result = String::new();
             result.try_reserve_exact(size).map_err(|_| resource_error())?;
@@ -706,40 +708,43 @@ pub(super) fn register_string_and_convert_udfs(
         let s = value_ref_to_string(ctx.get_raw(0));
         Ok(Value::Text(s.chars().rev().collect()))
     })?;
-    reg_det(conn, "tsql_concat", -1, |ctx| {
-        let mut out = String::new();
-        for i in 0..ctx.len() {
-            let v = ctx.get_raw(i);
-            if !matches!(v, ValueRef::Null) {
-                out.push_str(&value_ref_to_string(v));
-            }
-        }
-        Ok(Value::Text(out))
-    })?;
-    reg_det(conn, "tsql_concat_ws", -1, |ctx| {
-        if ctx.len() < 2 {
-            return Ok(Value::Text(String::new()));
-        }
-        let sep_raw = ctx.get_raw(0);
-        let sep = if matches!(sep_raw, ValueRef::Null) {
-            String::new()
-        } else {
-            value_ref_to_string(sep_raw)
-        };
-        let mut out = String::new();
-        let mut first = true;
-        for i in 1..ctx.len() {
-            let v = ctx.get_raw(i);
-            if !matches!(v, ValueRef::Null) {
-                if !first {
-                    out.push_str(&sep);
+    // Stored definitions may still call the untyped variants.
+    for name in ["tsql_concat", "tsql_concat_ws", "tsql_concat_typed"] {
+        reg_det(conn, name, -1, move |ctx| {
+            use pockettsql_types::{Collation, SqlType, util};
+            let invalid = || tsql_udf_err(8116, 16, 1, "Invalid CONCAT domain.");
+            let (offset, separated, ty, coll, binary) = if name == "tsql_concat_typed" {
+                if ctx.len() < 6 { return Err(invalid()); }
+                let ty = ctx.get_raw(1).as_str().ok().and_then(SqlType::deserialize_spec)
+                    .filter(|t| matches!(t, SqlType::VarChar(_) | SqlType::NVarChar(_))).ok_or_else(invalid)?;
+                let coll = ctx.get_raw(2).as_str().ok().and_then(Collation::from_name).ok_or_else(invalid)?;
+                let flags = ctx.get_raw(3).as_str().map_err(|_| invalid())?.as_bytes();
+                if flags.len() != ctx.len() - 4 { return Err(invalid()); }
+                (4, ctx.get::<bool>(0)?, ty, coll, flags)
+            } else {
+                (0, name == "tsql_concat_ws", SqlType::NVarChar(None), Collation::default(), &[][..])
+            };
+            let piece = |i| implicit_text(ctx.get_raw(i), binary.get(i - offset) == Some(&b'1'));
+            let separator = if separated && ctx.len() > offset && !matches!(ctx.get_raw(offset), ValueRef::Null) {
+                piece(offset)?
+            } else {
+                std::borrow::Cow::Borrowed("")
+            };
+            let mut pieces = Vec::with_capacity(ctx.len() - offset);
+            let mut bytes = 0usize;
+            for i in offset + usize::from(separated)..ctx.len() {
+                if matches!(ctx.get_raw(i), ValueRef::Null) { continue; }
+                let part = piece(i)?;
+                if !pieces.is_empty() { bytes = bytes.saturating_add(separator.len()); }
+                bytes = bytes.saturating_add(part.len());
+                if matches!(ty, SqlType::VarChar(None) | SqlType::NVarChar(None)) && bytes > MAX_SCALAR_TEXT_BYTES {
+                    return Err(tsql_udf_err(701, 17, 1, "CONCAT exceeds the scalar memory budget."));
                 }
-                first = false;
-                out.push_str(&value_ref_to_string(v));
+                pieces.push(part);
             }
-        }
-        Ok(Value::Text(out))
-    })?;
+            Ok(Value::Text(util::concat_text(pieces.iter().map(|p| p.as_ref()), &separator, coll, &ty)))
+        })?;
+    }
 
     // 5. Conditional / Conversion
     reg_det(conn, "tsql_bytes_to_nvarchar", 1, |ctx| {

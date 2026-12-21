@@ -1948,3 +1948,17 @@ mixed Unicode inputs, MAX promotion and supplementary positions. SQL Edge
 probes informed the metadata examples. SQL Server 2022 and 2025, mixed
 collation precedence, code pages other than CP1252 for binary inputs and
 legacy stored expressions without domain arguments remain pending.
+
+### CONCAT and CONCAT_WS
+
+The native join evaluator returned NULL for a NULL separator while storage
+used an empty separator. Both previously reported NVARCHAR(MAX). Binding now
+resolves capacity, Unicode promotion, binary inputs and collation before
+using the shared bounded text builder. NULL elements disappear and empty
+elements retain their separators. The local suite covers joins, 254 versus
+255 arguments, exact typed SqlClient values and non-null metadata.
+
+SQL Edge informed expected results. Live 2022 and 2025 remain pending.
+The 64 MiB contiguous scalar budget applies to MAX concatenation. Legacy
+stored expressions lack binary type flags. Temporal and approximate numeric
+formatting, mixed code pages and native plan performance still need review.

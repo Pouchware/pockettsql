@@ -956,31 +956,6 @@ pub(super) fn eval_scalar_function(
             };
             schema.cols[slot].sql_type.length_value(pos)
         }
-        "CONCAT" => {
-            let mut s = String::new();
-            for v in vals {
-                if !v.is_null() {
-                    s.push_str(&sql_as_string(&v));
-                }
-            }
-            Ok(SqlValue::String(s))
-        }
-        "CONCAT_WS" => {
-            let Some(sep_val) = vals.first() else {
-                return Ok(SqlValue::String(String::new()));
-            };
-            if sep_val.is_null() {
-                return Ok(SqlValue::Null);
-            }
-            let sep = sql_as_string(sep_val);
-            let parts: Vec<String> = vals
-                .iter()
-                .skip(1)
-                .filter(|v| !v.is_null())
-                .map(sql_as_string)
-                .collect();
-            Ok(SqlValue::String(parts.join(&sep)))
-        }
         "ABS" => match vals.first() {
             Some(SqlValue::Int(x)) => Ok(SqlValue::Int(x.abs())),
             Some(SqlValue::BigInt(x)) => Ok(SqlValue::BigInt(x.abs())),

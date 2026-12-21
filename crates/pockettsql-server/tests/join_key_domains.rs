@@ -727,3 +727,32 @@ fn stuff_preserves_domain_and_deletion_boundaries() {
         DATALENGTH(STUFF('abc',1,1,CAST('x' AS VARCHAR(MAX))))"),
         vec![vec![Int(5), Int(10), Int(8000), Int(8000), BigInt(3)]]);
 }
+
+#[test]
+fn concat_domains_and_null_separators_survive_joins() {
+    use SqlValue::{BigInt, Int, String as S};
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    s.execute_batch("CREATE TABLE Pieces(id INT PRIMARY KEY, a VARCHAR(8), b VARCHAR(8));
+        INSERT Pieces VALUES(1,'a','b'),(2,NULL,''),(3,NULL,NULL)").unwrap();
+    for source in ["Pieces p", "Pieces p JOIN Pieces q ON p.id=q.id"] {
+        let sql = format!("SELECT CONCAT_WS(NULL,p.a,p.b),CONCAT_WS('-',p.a,NULL,p.b,'x'),
+            DATALENGTH(CONCAT(p.a,p.b)) FROM {source} ORDER BY p.id");
+        assert_eq!(rows(&mut s, &sql), vec![
+            vec![S("ab".into()), S("a-b-x".into()), Int(2)],
+            vec![S("".into()), S("-x".into()), Int(0)],
+            vec![S("".into()), S("x".into()), Int(0)],
+        ]);
+    }
+    assert_eq!(rows(&mut s, "SELECT CONCAT(0x4142,'x'), CONCAT(NULL,NULL),
+        DATALENGTH(CONCAT(REPLICATE('a',8000),'x')),
+        DATALENGTH(CONCAT_WS(',',REPLICATE(N'a',4000),'x')),
+        DATALENGTH(CONCAT(CAST('a' AS VARCHAR(MAX)),N'b'))"),
+        vec![vec![S("ABx".into()), S("".into()), Int(8000), Int(8000), BigInt(4)]]);
+    let args = vec!["'x'"; 254].join(",");
+    assert_eq!(rows(&mut s, &format!("SELECT LEN(CONCAT({args}))")), vec![vec![Int(254)]]);
+    assert_eq!(s.execute_batch(&format!("SELECT CONCAT({args},'x')")).unwrap_err().number, 189);
+    for sql in ["SELECT CONCAT('a')", "SELECT CONCAT_WS('x','a')"] {
+        assert_eq!(s.execute_batch(sql).unwrap_err().number, 189);
+    }
+}

@@ -1024,7 +1024,7 @@ fn lower_call_body(
         "PERCENT_RANK" | "CUME_DIST" => BoundExpr {
             sql: format!("{fn_upper}()"),
             sql_type: SqlType::Float,
-            nullable: false,
+            nullable: true,
         },
         "STRING_ESCAPE" if arg_sqls.len() >= 2 => BoundExpr {
             sql: format!("tsql_string_escape({}, {})", arg_sqls[0], arg_sqls[1]),

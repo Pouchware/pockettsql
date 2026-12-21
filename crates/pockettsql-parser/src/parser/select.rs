@@ -1655,7 +1655,7 @@ fn validate_exposed_names(refs: &[TableRef]) -> Result<(), SqlError> {
                 (false, false) => (1013, format!("The objects \"{name}\" and \"{name}\" in the FROM clause have the same exposed names. Use correlation names to distinguish them.")),
                 _ => (1012, format!("The correlation name '{name}' has the same exposed name as table '{name}'.")),
             };
-            return Err(SqlError::new(number, 15, 1, message));
+            return Err(SqlError::new(number, 16, 1, message));
         }
     }
     Ok(())

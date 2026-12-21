@@ -48,7 +48,9 @@ pub fn validate_view_projection(view: &CreateViewStmt, source: &[ColumnMeta]) ->
         inferred = source.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
         &inferred
     } else {
-        &view.columns
+        // An explicit list is a relation alias list. Only inferred names
+        // are validated as stored view output names.
+        return validate_relation_names(&view.name.display(), &view.columns, source.len());
     };
     check_column_list(&view.name.display(), names, source.len(), RelationKind::View)
 }
@@ -74,14 +76,9 @@ fn check_column_list(
     relation: &str, names: &[String], width: usize, kind: RelationKind,
 ) -> Result<(), SqlError> {
     let stored = !matches!(kind, RelationKind::Derived);
-    if stored && names.len() > width {
-        return Err(SqlError::new(4502, 16, 1, format!(
-            "View or function '{relation}' has more column names specified than columns defined."
-        )));
-    }
     if names.len() != width {
         let (number, comparison) = if width > names.len() { (8158, "more") } else { (8159, "fewer") };
-        return Err(SqlError::new(number, 15, 1, format!(
+        return Err(SqlError::new(number, 16, 1, format!(
             "'{relation}' has {comparison} columns than were specified in the column list."
         )));
     }
@@ -98,7 +95,7 @@ fn check_column_list(
                     "Create View or Function failed because no column name was specified for column {}.", i + 1
                 )));
             }
-            return Err(SqlError::new(8155, 15, 1, format!(
+            return Err(SqlError::new(8155, 16, 2, format!(
                 "No column name was specified for column {} of '{relation}'.", i + 1
             )));
         }
@@ -108,7 +105,7 @@ fn check_column_list(
                     "Column names in each view or function must be unique. Column name '{name}' in view or function '{relation}' is specified more than once."
                 )));
             }
-            return Err(SqlError::new(8156, 15, 1, format!(
+            return Err(SqlError::new(8156, 16, 1, format!(
                 "The column '{name}' was specified multiple times for '{relation}'."
             )));
         }

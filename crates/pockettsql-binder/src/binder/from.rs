@@ -1786,9 +1786,9 @@ fn lower_openjson_tvf(args: &[Expr], with_schema: &[TableFuncCol], qual: &str, c
             lowered_args.join(", "),
         );
         let scope = [
-            ("key", SqlType::NVarChar(Some(4000)), true),
+            ("key", SqlType::NVarChar(Some(4000)), false),
             ("value", SqlType::NVarChar(None), true),
-            ("type", SqlType::Int, false),
+            ("type", SqlType::TinyInt, false),
         ].into_iter().enumerate().map(|(i, (name, sql_type, nullable))| ScopeColumn {
             qualifier: Some(qual.to_owned()),
             display_name: name.into(),

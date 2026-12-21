@@ -6,18 +6,22 @@ pub(super) fn register_json_format_udfs(
     conn: &Connection,
     runtime: Arc<RwLock<SessionRuntimeInfo>>,
 ) -> rusqlite::Result<()> {
+    let grammar = match runtime.read().server_version {
+        pockettsql_types::SqlServerVersion::Sql2025 => json_path::PathGrammar::Sql2025,
+        _ => json_path::PathGrammar::Legacy,
+    };
     // 10. JSON, FORMAT, ROWVERSION, STRING_SPLIT helpers
-    reg_det(conn, "tsql_json_value", 2, |ctx| {
+    reg_det(conn, "tsql_json_value", 2, move |ctx| {
         if matches!(ctx.get_raw(0), ValueRef::Null) || matches!(ctx.get_raw(1), ValueRef::Null) {
             return Ok(Value::Null);
         }
         let json_str = value_ref_to_string(ctx.get_raw(0));
         let path = value_ref_to_string(ctx.get_raw(1));
-        json_path::read(&json_str, &path, true, true)
+        json_path::read(&json_str, &path, true, true, grammar)
             .map_err(|e| rusqlite::Error::UserFunctionError(e.into()))
     })?;
 
-    reg_det(conn, "tsql_json_query", -1, |ctx| {
+    reg_det(conn, "tsql_json_query", -1, move |ctx| {
         if ctx.is_empty() || ctx.len() > 2 {
             return Err(rusqlite::Error::UserFunctionError(
                 "TSQL_ERR_174_15_1:The json_query function requires 1 to 2 arguments.".into(),
@@ -35,7 +39,7 @@ pub(super) fn register_json_format_udfs(
             "$".to_string()
         };
         let json_str = value_ref_to_string(ctx.get_raw(0));
-        json_path::read(&json_str, &path, false, false)
+        json_path::read(&json_str, &path, false, false, grammar)
             .map_err(|e| rusqlite::Error::UserFunctionError(e.into()))
     })?;
 
@@ -174,7 +178,7 @@ pub(super) fn register_json_format_udfs(
             }
             let input = ctx.get::<String>(0)?;
             let path = if ctx.len() > 1 { ctx.get::<String>(1)? } else { "$".into() };
-            json_path::open(&input, &path, typed).map(Value::Text)
+            json_path::open(&input, &path, typed, grammar).map(Value::Text)
                 .map_err(|e| rusqlite::Error::UserFunctionError(e.into()))
         })?;
     }
@@ -188,7 +192,7 @@ pub(super) fn register_json_format_udfs(
         let path = ctx.get::<String>(1)?;
         let target_spec = ctx.get::<String>(2)?;
         let as_json = ctx.get::<i64>(3)? != 0;
-        let value = json_path::read(&input, &path, !as_json, false)
+        let value = json_path::read(&input, &path, !as_json, false, grammar)
             .map_err(|e| rusqlite::Error::UserFunctionError(e.into()))?;
         if as_json { return Ok(value); }
         let Value::Text(scalar_str) = value else { return Ok(Value::Null); };
@@ -713,7 +717,7 @@ pub(super) fn register_json_format_udfs(
         Ok(Value::Blob(d[..16].to_vec()))
     })?;
 
-    reg_det(conn, "tsql_json_modify", -1, |ctx| {
+    reg_det(conn, "tsql_json_modify", -1, move |ctx| {
         if ctx.len() < 3 || ctx.len() > 4 {
             return Err(tsql_udf_err(
                 174,
@@ -744,7 +748,7 @@ pub(super) fn register_json_format_udfs(
             }
             ValueRef::Blob(_) => Some(for_json::quoted(&value_ref_to_string(ctx.get_raw(2)))),
         };
-        json_path::modify(&input, &path, replacement.as_deref())
+        json_path::modify(&input, &path, replacement.as_deref(), grammar)
             .map(Value::Text).map_err(|e| rusqlite::Error::UserFunctionError(e.into()))
     })?;
 
@@ -1694,7 +1698,7 @@ fn resolve_json_path_mode<'a>(
     mut cur: &'a serde_json::Value,
     path: &str,
 ) -> Result<(Option<&'a serde_json::Value>, bool), &'static str> {
-    let (steps, strict) = json_path::parse(path)?;
+    let (steps, strict) = json_path::parse(path, json_path::PathGrammar::Sql2025)?;
     for step in steps {
         let next = match step {
             json_path::Seg::Key(key) => cur.get(&key),

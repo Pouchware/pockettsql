@@ -254,3 +254,27 @@ fn conflicting_text_keys_reject_writes_unless_explicitly_collated() {
         vec![vec![SqlValue::Int(2)]]
     );
 }
+
+#[test]
+fn like_respects_text_keys_without_folding_escape_syntax() {
+    let engine = Engine::new(Instance::in_memory().unwrap());
+    let mut s = engine.open_session("master", "sa").unwrap();
+    for (coll, text, pattern, expected) in [
+        ("Turkish_CI_AS", "Işık", "ıŞ%", 1),
+        ("Turkish_CI_AS", "Işık", "i%", 0),
+        ("SQL_Latin1_General_CP1_CI_AI", "Café", "caFE", 1),
+        ("Latin1_General_BIN2", "A", "!A", 1),
+        ("Latin1_General_BIN2", "a", "!A", 0),
+        ("SQL_Latin1_General_CP1_CS_AS", "A%", "A!%", 1),
+        ("SQL_Latin1_General_CP1_CI_AS", "a", "a ", 0),
+    ] {
+        let sql = format!(
+            "SELECT CASE WHEN N'{text}' COLLATE {coll} LIKE N'{pattern}' ESCAPE N'!' THEN 1 ELSE 0 END"
+        );
+        assert_eq!(
+            rows(&mut s, &sql),
+            vec![vec![SqlValue::Int(expected)]],
+            "{sql}"
+        );
+    }
+}

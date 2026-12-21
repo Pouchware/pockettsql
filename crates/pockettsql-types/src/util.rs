@@ -117,7 +117,7 @@ fn compile_tsql_pattern(pat: &str, escape: Option<char>) -> Vec<LikeToken> {
         let ch = chars[i];
         if Some(ch) == escape {
             if i + 1 < chars.len() {
-                out.push(LikeToken::Literal(chars[i + 1].to_ascii_lowercase()));
+                out.push(LikeToken::Literal(chars[i + 1]));
                 i += 2;
                 continue;
             }
@@ -174,7 +174,7 @@ fn compile_tsql_pattern(pat: &str, escape: Option<char>) -> Vec<LikeToken> {
     out
 }
 
-fn match_like_tokens(text: &[char], pat: &[LikeToken], cs: bool) -> bool {
+fn match_like_tokens(text: &[char], pat: &[LikeToken], collation: crate::Collation) -> bool {
     let m = pat.len();
     let mut dp = vec![false; m + 1];
     dp[0] = true;
@@ -183,9 +183,10 @@ fn match_like_tokens(text: &[char], pat: &[LikeToken], cs: bool) -> bool {
             dp[j + 1] = dp[j];
         }
     }
+    let mut next = vec![false; m + 1];
     for &tc in text {
-        let tl = if cs { tc } else { tc.to_ascii_lowercase() };
-        let mut next = vec![false; m + 1];
+        let tl = collation.pattern_char(tc);
+        next.fill(false);
         for j in 0..m {
             match &pat[j] {
                 LikeToken::Percent => {
@@ -195,15 +196,15 @@ fn match_like_tokens(text: &[char], pat: &[LikeToken], cs: bool) -> bool {
                     next[j + 1] = dp[j];
                 }
                 LikeToken::Literal(c) => {
-                    let pc = if cs { *c } else { c.to_ascii_lowercase() };
+                    let pc = collation.pattern_char(*c);
                     if tl == pc {
                         next[j + 1] = dp[j];
                     }
                 }
                 LikeToken::CharClass { negated, ranges } => {
                     let hit = ranges.iter().any(|&(lo, hi)| {
-                        let a = if cs { lo } else { lo.to_ascii_lowercase() };
-                        let b = if cs { hi } else { hi.to_ascii_lowercase() };
+                        let a = collation.pattern_char(lo);
+                        let b = collation.pattern_char(hi);
                         tl >= a && tl <= b
                     });
                     if (hit && !negated) || (!hit && *negated) {
@@ -212,16 +213,21 @@ fn match_like_tokens(text: &[char], pat: &[LikeToken], cs: bool) -> bool {
                 }
             }
         }
-        dp = next;
+        std::mem::swap(&mut dp, &mut next);
     }
     dp[m]
 }
 
 /// Full T-SQL `LIKE` matcher supporting `%`, `_`, `[a-z]`, `[^x]`, optional `ESCAPE`, and CI/CS.
 pub fn tsql_like_matches(text: &str, pat: &str, escape: Option<char>, cs: bool) -> bool {
+    let collation = if cs { crate::Collation::Latin1GeneralBin2 } else { crate::Collation::default() };
+    like_collated(text, pat, escape, collation)
+}
+
+pub fn like_collated(text: &str, pat: &str, escape: Option<char>, collation: crate::Collation) -> bool {
     let t: Vec<char> = text.chars().collect();
     let tokens = compile_tsql_pattern(pat, escape);
-    match_like_tokens(&t, &tokens, cs)
+    match_like_tokens(&t, &tokens, collation)
 }
 
 /// Full T-SQL `PATINDEX(pattern, text)` returning 1-based start position or 0 if not found.
@@ -242,12 +248,12 @@ pub fn tsql_patindex_pos(pat: &str, text: &str) -> i64 {
     let max_start = if has_lead_pct { t.len() } else { 0 };
     for start in 0..=max_start {
         if !has_trail_pct {
-            if match_like_tokens(&t[start..], core, false) {
+            if match_like_tokens(&t[start..], core, crate::Collation::default()) {
                 return (start + 1) as i64;
             }
         } else {
             for end in start..=t.len() {
-                if match_like_tokens(&t[start..end], core, false) {
+                if match_like_tokens(&t[start..end], core, crate::Collation::default()) {
                     return (start + 1) as i64;
                 }
             }

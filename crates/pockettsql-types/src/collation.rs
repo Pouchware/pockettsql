@@ -39,6 +39,20 @@ impl Collation {
         }
     }
 
+    // LIKE consumes one input character per literal or wildcard. Escape
+    // handling and bracket syntax must be parsed before case folding.
+    pub(crate) fn pattern_char(self, c: char) -> char {
+        match self {
+            Self::TurkishCiAs => turkish_lower(c),
+            Self::SqlLatin1GeneralCp1CiAi => fold_ci_ai_char(c),
+            Self::SqlLatin1GeneralCp1CiAs | Self::Latin1General100CiAsUtf8 if c.is_ascii() =>
+                c.to_ascii_lowercase(),
+            Self::SqlLatin1GeneralCp1CiAs | Self::Latin1General100CiAsUtf8 =>
+                c.to_lowercase().next().unwrap_or(c),
+            _ => c,
+        }
+    }
+
     pub fn key(self, s: &str) -> String {
         self.fold(trim_trailing_spaces(s))
     }

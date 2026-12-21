@@ -378,7 +378,7 @@ pub(super) fn can_expr_be_null(expr: &Expr, rels: &[RelScanSpec], extra_conjs: &
             });
             !has_not_null_filter
         }
-        Expr::Cast { expr, .. } | Expr::Unary { expr, .. } => {
+        Expr::Cast { expr, is_try: false, .. } | Expr::Unary { expr, .. } => {
             can_expr_be_null(expr, rels, extra_conjs)
         }
         _ => true,

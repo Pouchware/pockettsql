@@ -665,33 +665,20 @@ fn resolve_expr_node(
                 else_clause: el,
             })
         }
-        Expr::Cast {
-            expr,
-            sql_type,
-            is_try,
-        } => Some(Expr::Cast {
-            expr: Box::new(resolve_and_canonicalize_expr(expr, rels, referenced_cols)?),
-            sql_type: sql_type.clone(),
-            is_try: *is_try,
-        }),
-        Expr::Convert {
-            sql_type,
-            expr,
-            style,
-            is_try,
-        } => Some(Expr::Convert {
-            sql_type: sql_type.clone(),
-            expr: Box::new(resolve_and_canonicalize_expr(expr, rels, referenced_cols)?),
-            style: match style {
-                Some(s) => Some(Box::new(resolve_and_canonicalize_expr(
-                    s,
-                    rels,
-                    referenced_cols,
-                )?)),
-                None => None,
-            },
-            is_try: *is_try,
-        }),
+        Expr::Cast { expr, sql_type, is_try }
+        | Expr::Convert { expr, sql_type, style: None, is_try } => {
+            // A direct integer widening is total. All other conversions need
+            // the binder's source domain, conversion style and error policy.
+            let source = resolve_and_canonicalize_expr(expr, rels, referenced_cols)?;
+            let (_, column) = projection_origin(&source, rels)?;
+            if !column.sql_type.widens_integer_to(sql_type) { return None; }
+            Some(Expr::Cast {
+                expr: Box::new(source),
+                sql_type: sql_type.clone(),
+                is_try: *is_try,
+            })
+        }
+        Expr::Convert { style: Some(_), .. } => None,
         Expr::FunctionCall {
             name,
             distinct,

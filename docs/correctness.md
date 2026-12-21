@@ -1978,3 +1978,16 @@ SQL Edge probes exposed INT overflow for both ROUND arguments. Pending
 checks include SQL Server version-specific decimal metadata, POWER domain
 errors and approximate rounding extremes. The performance effect of
 falling back for these numeric join projections remains unmeasured.
+
+### Conversion eligibility for native plans
+
+Native CAST and CONVERT previously narrowed with Rust casts, rounded
+decimals through floating point, ignored string widths and swallowed
+arbitrary errors in TRY_CAST. Only a resolved integer column whose entire
+domain fits the target can now bypass binding. Binder and planner share the
+same widening predicate. A TRY_CAST cannot prove a NOT IN operand non-null.
+Statistics no longer estimate cast constants by stripping the cast.
+Tests include 2^53 + 1, narrowing overflow, failed conversions in COUNT
+and NOT IN, string truncation and equivalent joined projections.
+Measure native eligibility changes on cast-heavy workloads. Pending work
+includes exact large literal inference, binary conversions and live parity.

@@ -384,26 +384,15 @@ pub fn eval_expr(
                 None => Ok(SqlValue::Null),
             }
         }
-        Expr::Cast {
-            expr,
-            sql_type,
-            is_try,
-        }
-        | Expr::Convert {
-            expr,
-            sql_type,
-            is_try,
-            ..
-        } => {
-            let v = eval_expr(expr, row, schema, vars)?;
-            if v.is_null() {
-                return Ok(SqlValue::Null);
+        Expr::Cast { expr, sql_type, .. }
+        | Expr::Convert { expr, sql_type, style: None, .. } => {
+            let Some(slot) = schema.resolve_slot(expr) else {
+                return Err(SqlError::internal("Conversion requires bound execution"));
+            };
+            if !schema.cols[slot].sql_type.widens_integer_to(sql_type) {
+                return Err(SqlError::internal("Non-widening conversion requires bound execution"));
             }
-            match cast_sql_value(&v, sql_type) {
-                Ok(res) => Ok(res),
-                Err(_) if *is_try => Ok(SqlValue::Null),
-                Err(e) => Err(e),
-            }
+            row[slot].coerce_numeric(sql_type)
         }
         Expr::FunctionCall { name, args, .. } => {
             eval_scalar_function(&name.table_name().to_ascii_uppercase(), args, row, schema, vars)
@@ -522,47 +511,31 @@ pub(super) fn coerce_to_guid(v: &SqlValue) -> Option<SqlValue> {
     }
 }
 
-pub(super) fn coerce_string_for_target(str_val: &SqlValue, target: &SqlValue) -> Result<SqlValue, SqlError> {
-    let target_u = unwrap_variant_ref(target);
-    let s_raw = match unwrap_variant_ref(str_val) {
-        SqlValue::String(s) => s.as_str(),
-        other => return Ok(other.clone()),
+fn coerce_string_for_target(value: &SqlValue, target: &SqlValue) -> Result<SqlValue, SqlError> {
+    let SqlValue::String(text) = value else { return Ok(value.clone()) };
+    let numeric = match target {
+        SqlValue::Bit(_) => SqlType::Bit,
+        SqlValue::TinyInt(_) => SqlType::TinyInt,
+        SqlValue::SmallInt(_) => SqlType::SmallInt,
+        SqlValue::Int(_) => SqlType::Int,
+        SqlValue::BigInt(_) => SqlType::BigInt,
+        SqlValue::Real(_) => SqlType::Real,
+        SqlValue::Float(_) => SqlType::Float,
+        SqlValue::Decimal(_) => return SqlDecimal::parse(text.trim()).map(SqlValue::Decimal),
+        SqlValue::Guid(_) => return pockettsql_types::parse_guid_str(text).map(SqlValue::Guid),
+        SqlValue::Date(_) | SqlValue::DateTime2(_) | SqlValue::DateTimeOffset { .. } => {
+            let raw = if text.trim().is_empty() { "1900-01-01" } else { text.trim() };
+            let (dt, offset_minutes) = pockettsql_catalog::tz::parse_datetimeoffset_any(raw)
+                .ok_or_else(|| SqlError::conversion_failed(text, "datetime"))?;
+            return Ok(match target {
+                SqlValue::Date(_) => SqlValue::Date(dt.date()),
+                SqlValue::DateTime2(_) => SqlValue::DateTime2(dt),
+                _ => SqlValue::DateTimeOffset { dt, offset_minutes },
+            });
+        }
+        _ => return Err(SqlError::internal("Comparison requires bound conversion")),
     };
-    match target_u {
-        SqlValue::Guid(_) => cast_sql_value(str_val, &SqlType::UniqueIdentifier),
-        SqlValue::DateTimeOffset { .. } => cast_sql_value(str_val, &SqlType::DateTimeOffset(7)),
-        SqlValue::DateTime2(_) => cast_sql_value(str_val, &SqlType::DateTime2(7)),
-        SqlValue::Date(_) => cast_sql_value(str_val, &SqlType::Date),
-        SqlValue::Bit(_) => cast_sql_value(str_val, &SqlType::Bit),
-        SqlValue::TinyInt(_)
-        | SqlValue::SmallInt(_)
-        | SqlValue::Int(_)
-        | SqlValue::BigInt(_) => {
-            let t = s_raw.trim();
-            if t.contains('.') || t.contains('e') || t.contains('E') {
-                cast_sql_value(str_val, &SqlType::Float)
-            } else {
-                cast_sql_value(str_val, &SqlType::BigInt)
-                    .or_else(|_| cast_sql_value(str_val, &SqlType::Float))
-            }
-        }
-        SqlValue::Decimal(_) => {
-            let t = s_raw.trim();
-            if t.contains('e') || t.contains('E') {
-                cast_sql_value(str_val, &SqlType::Float)
-            } else {
-                cast_sql_value(
-                    str_val,
-                    &SqlType::Decimal {
-                        precision: 38,
-                        scale: 10,
-                    },
-                )
-            }
-        }
-        SqlValue::Real(_) | SqlValue::Float(_) => cast_sql_value(str_val, &SqlType::Float),
-        _ => Ok(str_val.clone()),
-    }
+    value.coerce_numeric(&numeric)
 }
 
 pub(super) fn compare_sql_values(lv: &SqlValue, rv: &SqlValue, collation: Collation) -> Result<Ordering, SqlError> {
@@ -578,228 +551,6 @@ pub(super) fn compare_sql_values(lv: &SqlValue, rv: &SqlValue, collation: Collat
             Ok(SqlKey::from_sql_value(other, collation).cmp(&SqlKey::from_sql_value(&coerced, collation)))
         }
         _ => Ok(SqlKey::from_sql_value(lu, collation).cmp(&SqlKey::from_sql_value(ru, collation))),
-    }
-}
-
-pub(super) fn cast_sql_value(v: &SqlValue, ty: &SqlType) -> Result<SqlValue, SqlError> {
-    match ty {
-        SqlType::Bit => {
-            if let Some(i) = sql_as_i128(v) {
-                Ok(SqlValue::Bit(i != 0))
-            } else {
-                Ok(SqlValue::Bit(sql_as_string(v).trim().eq_ignore_ascii_case("true")))
-            }
-        }
-        SqlType::TinyInt => sql_as_i128(v)
-            .or_else(|| sql_as_f64(v).map(|f| f.trunc() as i128))
-            .map(|i| SqlValue::TinyInt(i as u8))
-            .ok_or_else(|| SqlError::internal("cast error")),
-        SqlType::SmallInt => sql_as_i128(v)
-            .or_else(|| sql_as_f64(v).map(|f| f.trunc() as i128))
-            .map(|i| SqlValue::SmallInt(i as i16))
-            .ok_or_else(|| SqlError::internal("cast error")),
-        SqlType::Int => sql_as_i128(v)
-            .or_else(|| sql_as_f64(v).map(|f| f.trunc() as i128))
-            .map(|i| SqlValue::Int(i as i32))
-            .ok_or_else(|| SqlError::internal("cast error")),
-        SqlType::BigInt => sql_as_i128(v)
-            .or_else(|| sql_as_f64(v).map(|f| f.trunc() as i128))
-            .map(|i| SqlValue::BigInt(i as i64))
-            .ok_or_else(|| SqlError::internal("cast error")),
-        SqlType::Real => sql_as_f64(v)
-            .map(|f| SqlValue::Real(f as f32))
-            .ok_or_else(|| SqlError::internal("cast error")),
-        SqlType::Float => sql_as_f64(v)
-            .map(SqlValue::Float)
-            .ok_or_else(|| SqlError::internal("cast error")),
-        SqlType::Decimal { scale, .. } => sql_as_f64(v)
-            .map(|f| {
-                let s = (*scale).min(SqlDecimal::MAX_PRECISION);
-                let u = (f * 10f64.powi(s as i32)).round() as i128;
-                SqlValue::Decimal(SqlDecimal { unscaled: u, scale: s })
-            })
-            .ok_or_else(|| SqlError::internal("cast error")),
-        SqlType::Money | SqlType::SmallMoney => sql_as_f64(v)
-            .map(|f| {
-                let s = 4u8;
-                let u = (f * 10_000.0).round() as i128;
-                SqlValue::Decimal(SqlDecimal { unscaled: u, scale: s })
-            })
-            .ok_or_else(|| SqlError::internal("cast error")),
-        SqlType::Date => match v {
-            SqlValue::Date(d) => Ok(SqlValue::Date(*d)),
-            SqlValue::DateTime2(dt) => Ok(SqlValue::Date(dt.date())),
-            SqlValue::DateTimeOffset { dt, .. } => Ok(SqlValue::Date(dt.date())),
-            SqlValue::TinyInt(_)
-            | SqlValue::SmallInt(_)
-            | SqlValue::Int(_)
-            | SqlValue::BigInt(_)
-            | SqlValue::Real(_)
-            | SqlValue::Float(_)
-            | SqlValue::Decimal(_) => {
-                let epoch = chrono::NaiveDate::from_ymd_opt(1900, 1, 1).unwrap();
-                let days = sql_as_i128(v)
-                    .or_else(|| sql_as_f64(v).map(|f| f.trunc() as i128))
-                    .unwrap_or(0) as i64;
-                let delta = chrono::Duration::try_days(days)
-                    .ok_or_else(|| SqlError::new(517, 16, 1, "Adding a value to a 'date' column caused an overflow."))?;
-                epoch
-                    .checked_add_signed(delta)
-                    .map(SqlValue::Date)
-                    .ok_or_else(|| SqlError::new(517, 16, 1, "Adding a value to a 'date' column caused an overflow."))
-            }
-            SqlValue::String(s) => {
-                let t = s.trim();
-                if t.is_empty() {
-                    Ok(SqlValue::Date(
-                        chrono::NaiveDate::from_ymd_opt(1900, 1, 1).unwrap(),
-                    ))
-                } else {
-                    pockettsql_catalog::tz::parse_datetimeoffset_any(t)
-                        .map(|(dt, _)| SqlValue::Date(dt.date()))
-                        .ok_or_else(|| SqlError::conversion_failed(s, "date"))
-                }
-            }
-            _ => Err(SqlError::internal("cast error to date")),
-        },
-        SqlType::DateTime | SqlType::SmallDateTime | SqlType::DateTime2(_) => match v {
-            SqlValue::Date(d) => Ok(SqlValue::DateTime2(d.and_hms_opt(0, 0, 0).unwrap())),
-            SqlValue::DateTime2(dt) => Ok(SqlValue::DateTime2(*dt)),
-            SqlValue::DateTimeOffset { dt, .. } => Ok(SqlValue::DateTime2(*dt)),
-            SqlValue::TinyInt(_)
-            | SqlValue::SmallInt(_)
-            | SqlValue::Int(_)
-            | SqlValue::BigInt(_)
-            | SqlValue::Real(_)
-            | SqlValue::Float(_)
-            | SqlValue::Decimal(_) => {
-                let epoch = chrono::NaiveDate::from_ymd_opt(1900, 1, 1)
-                    .unwrap()
-                    .and_hms_opt(0, 0, 0)
-                    .unwrap();
-                let ms = sql_as_f64(v)
-                    .map(|f| f * 86_400_000.0)
-                    .filter(|f| f.is_finite() && *f >= (i64::MIN as f64) && *f <= (i64::MAX as f64))
-                    .map(|f| f.round() as i64)
-                    .ok_or_else(|| SqlError::new(517, 16, 1, "Adding a value to a 'datetime' column caused an overflow."))?;
-                let delta = chrono::Duration::try_milliseconds(ms)
-                    .ok_or_else(|| SqlError::new(517, 16, 1, "Adding a value to a 'datetime' column caused an overflow."))?;
-                epoch
-                    .checked_add_signed(delta)
-                    .map(SqlValue::DateTime2)
-                    .ok_or_else(|| SqlError::new(517, 16, 1, "Adding a value to a 'datetime' column caused an overflow."))
-            }
-            SqlValue::String(s) => {
-                let t = s.trim();
-                if t.is_empty() {
-                    Ok(SqlValue::DateTime2(
-                        chrono::NaiveDate::from_ymd_opt(1900, 1, 1)
-                            .unwrap()
-                            .and_hms_opt(0, 0, 0)
-                            .unwrap(),
-                    ))
-                } else {
-                    pockettsql_catalog::tz::parse_datetimeoffset_any(t)
-                        .map(|(dt, _)| SqlValue::DateTime2(dt))
-                        .ok_or_else(|| SqlError::conversion_failed(s, "datetime"))
-                }
-            }
-            _ => Err(SqlError::internal("cast error to datetime")),
-        },
-        SqlType::DateTimeOffset(_) => match v {
-            SqlValue::Date(d) => Ok(SqlValue::DateTimeOffset {
-                dt: d.and_hms_opt(0, 0, 0).unwrap(),
-                offset_minutes: 0,
-            }),
-            SqlValue::DateTime2(dt) => Ok(SqlValue::DateTimeOffset {
-                dt: *dt,
-                offset_minutes: 0,
-            }),
-            SqlValue::DateTimeOffset { dt, offset_minutes } => Ok(SqlValue::DateTimeOffset {
-                dt: *dt,
-                offset_minutes: *offset_minutes,
-            }),
-            SqlValue::TinyInt(_)
-            | SqlValue::SmallInt(_)
-            | SqlValue::Int(_)
-            | SqlValue::BigInt(_)
-            | SqlValue::Real(_)
-            | SqlValue::Float(_)
-            | SqlValue::Decimal(_) => {
-                let epoch = chrono::NaiveDate::from_ymd_opt(1900, 1, 1)
-                    .unwrap()
-                    .and_hms_opt(0, 0, 0)
-                    .unwrap();
-                let ms = sql_as_f64(v)
-                    .map(|f| f * 86_400_000.0)
-                    .filter(|f| f.is_finite() && *f >= (i64::MIN as f64) && *f <= (i64::MAX as f64))
-                    .map(|f| f.round() as i64)
-                    .ok_or_else(|| SqlError::new(517, 16, 1, "Adding a value to a 'datetimeoffset' column caused an overflow."))?;
-                let delta = chrono::Duration::try_milliseconds(ms)
-                    .ok_or_else(|| SqlError::new(517, 16, 1, "Adding a value to a 'datetimeoffset' column caused an overflow."))?;
-                let dt = epoch
-                    .checked_add_signed(delta)
-                    .ok_or_else(|| SqlError::new(517, 16, 1, "Adding a value to a 'datetimeoffset' column caused an overflow."))?;
-                Ok(SqlValue::DateTimeOffset {
-                    dt,
-                    offset_minutes: 0,
-                })
-            }
-            SqlValue::String(s) => {
-                let t = s.trim();
-                if t.is_empty() {
-                    Ok(SqlValue::DateTimeOffset {
-                        dt: chrono::NaiveDate::from_ymd_opt(1900, 1, 1)
-                            .unwrap()
-                            .and_hms_opt(0, 0, 0)
-                            .unwrap(),
-                        offset_minutes: 0,
-                    })
-                } else {
-                    pockettsql_catalog::tz::parse_datetimeoffset_any(t)
-                        .map(|(dt, offset_minutes)| SqlValue::DateTimeOffset { dt, offset_minutes })
-                        .ok_or_else(|| SqlError::conversion_failed(s, "datetimeoffset"))
-                }
-            }
-            _ => Err(SqlError::internal("cast error to datetimeoffset")),
-        },
-        SqlType::Time(scale) => {
-            let dt = match v {
-                SqlValue::DateTime2(dt) => *dt,
-                SqlValue::DateTimeOffset { dt, .. } => *dt,
-                SqlValue::String(s) => {
-                    let t = s.trim();
-                    if t.is_empty() {
-                        chrono::NaiveDate::from_ymd_opt(1900, 1, 1)
-                            .unwrap()
-                            .and_hms_opt(0, 0, 0)
-                            .unwrap()
-                    } else {
-                        pockettsql_catalog::tz::parse_datetimeoffset_any(t)
-                            .map(|(dt, _)| dt)
-                            .ok_or_else(|| SqlError::conversion_failed(s, "time"))?
-                    }
-                }
-                _ => return Err(SqlError::internal("cast error to time")),
-            };
-            let fmt = if *scale == 0 { "%H:%M:%S" } else { "%H:%M:%S%.3f" };
-            Ok(SqlValue::String(dt.format(fmt).to_string()))
-        }
-        SqlType::UniqueIdentifier => match v {
-            SqlValue::Guid(g) => Ok(SqlValue::Guid(*g)),
-            SqlValue::String(s) => pockettsql_types::parse_guid_str(s).map(SqlValue::Guid),
-            SqlValue::Binary(b) if b.len() == 16 => {
-                let mut arr = [0u8; 16];
-                arr.copy_from_slice(b);
-                Ok(SqlValue::Guid(arr))
-            }
-            _ => Err(SqlError::internal("cast error to uniqueidentifier")),
-        },
-        SqlType::Char(_)
-        | SqlType::VarChar(_)
-        | SqlType::NChar(_)
-        | SqlType::NVarChar(_) => Ok(SqlValue::String(sql_as_string(v))),
-        _ => Err(SqlError::internal("unsupported planner cast target")),
     }
 }
 

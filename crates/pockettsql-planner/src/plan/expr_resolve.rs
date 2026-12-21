@@ -67,6 +67,11 @@ pub fn expr_is_supported(expr: &Expr) -> bool {
             ) {
                 return false;
             }
+            if up == "LEN" && !matches!(args.as_slice(),
+                [FunctionArg::Expr(Expr::CompoundIdent(_) | Expr::Ident(_))]
+            ) {
+                return false;
+            }
             if up == "REPLACE" && !matches!(args.as_slice(), [
                 FunctionArg::Expr(Expr::CompoundIdent(_) | Expr::Ident(_)),
                 FunctionArg::Expr(Expr::String { .. }),
@@ -907,10 +912,14 @@ pub(super) fn infer_expr_type(expr: &Expr, rels: &[RelScanSpec]) -> (SqlType, bo
                     }
                 }
                 "CHARINDEX" => match args.get(1) {
-                    Some(FunctionArg::Expr(e)) => (infer_expr_type(e, rels).0.charindex_result(), true),
+                    Some(FunctionArg::Expr(e)) => (infer_expr_type(e, rels).0.length_result(), true),
                     _ => (SqlType::Int, true),
                 },
-                "LEN" | "DATALENGTH" | "YEAR" | "MONTH" | "DAY" | "SIGN" => {
+                "LEN" => match args.first() {
+                    Some(FunctionArg::Expr(e)) => (infer_expr_type(e, rels).0.length_result(), true),
+                    _ => (SqlType::Int, true),
+                },
+                "DATALENGTH" | "YEAR" | "MONTH" | "DAY" | "SIGN" => {
                     (SqlType::Int, true)
                 }
                 "UPPER" | "LOWER" | "TRIM" | "LTRIM" | "RTRIM" | "SUBSTRING" | "LEFT" | "RIGHT"

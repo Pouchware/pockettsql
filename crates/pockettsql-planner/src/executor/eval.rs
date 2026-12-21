@@ -857,10 +857,20 @@ pub(super) fn eval_scalar_function(
                 Ok(SqlValue::Null)
             }
         }
-        "LEN" => match vals.first() {
-            Some(v) if !v.is_null() => Ok(SqlValue::Int(sql_as_string(v).trim_end_matches(' ').chars().count() as i32)),
-            _ => Ok(SqlValue::Null),
-        },
+        "LEN" => {
+            let Some(FunctionArg::Expr(input)) = args.first() else {
+                return Err(SqlError::new(174, 15, 1, "LEN requires 1 argument."));
+            };
+            let slot = schema.resolve_slot(input).ok_or_else(|| SqlError::internal("Unresolved LEN input"))?;
+            let col = &schema.cols[slot];
+            let n = match &vals[0] {
+                SqlValue::Null => return Ok(SqlValue::Null),
+                SqlValue::String(s) => col.collation.text_len(s),
+                SqlValue::Binary(b) => pockettsql_types::util::binary_len(b),
+                v => col.collation.text_len(&sql_as_string(v)),
+            };
+            col.sql_type.length_value(n)
+        }
         "DATALENGTH" => match vals.first() {
             Some(v) if !v.is_null() => Ok(SqlValue::Int(sql_as_string(v).len() as i32)),
             _ => Ok(SqlValue::Null),
@@ -959,11 +969,7 @@ pub(super) fn eval_scalar_function(
                 (SqlValue::String(a), SqlValue::String(b)) => pockettsql_types::util::charindex(a, b, start, coll),
                 (a, b) => pockettsql_types::util::charindex(&sql_as_string(a), &sql_as_string(b), start, coll),
             };
-            if schema.cols[slot].sql_type.charindex_result() == SqlType::BigInt {
-                i64::try_from(pos).map(SqlValue::BigInt)
-            } else {
-                i32::try_from(pos).map(SqlValue::Int)
-            }.map_err(|_| SqlError::arithmetic_overflow("CHARINDEX position"))
+            schema.cols[slot].sql_type.length_value(pos)
         }
         "CONCAT" => {
             let mut s = String::new();

@@ -158,7 +158,15 @@ impl SqlType {
         }
     }
 
-    pub fn charindex_result(&self) -> Self {
+    pub fn length_value(&self, n: usize) -> Result<crate::SqlValue, crate::SqlError> {
+        if self.length_result() == Self::BigInt {
+            i64::try_from(n).map(crate::SqlValue::BigInt)
+        } else {
+            i32::try_from(n).map(crate::SqlValue::Int)
+        }.map_err(|_| crate::SqlError::arithmetic_overflow("String length or position"))
+    }
+
+    pub fn length_result(&self) -> Self {
         match self {
             Self::VarChar(None) | Self::NVarChar(None) | Self::VarBinary(None) => Self::BigInt,
             _ => Self::Int,

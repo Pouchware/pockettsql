@@ -1824,3 +1824,28 @@ The preflight adds work only for existing replacement targets beyond DDL
 rendering and parsing. It does not make the subsequent data load, indexes,
 constraints, modules or multiple database replacements atomic. Verify
 large models and failures after schema creation separately.
+
+### Supplementary units and LEN
+
+The old resolver mapped Latin1_General_100_CI_AS to a UTF8 collation.
+Keep ordinary, SC and SC_UTF8 labels distinct across storage, comparisons
+and length inference. LEN and CHARINDEX share the decision to count UTF-16
+units or scalar positions, and the declared MAX input selects BIGINT.
+Binary LEN ignores trailing 0x20. Keep the original one-argument LEN UDF
+available to avoid changing the meaning of legacy indexed expressions.
+
+Azure SQL Edge returned 3, 2 and 2 for both LEN and the position of x
+in 😀x under these three labels. It rejected the historical shorter
+Latin1_General_100_CI_AS_UTF8 alias with 448. PocketTSQL still accepts
+that alias for older databases. Older ordinary declarations previously
+collapsed to the same alias cannot be distinguished automatically.
+Other locales, unknown-name validation, legacy indexes and version-specific
+support need live verification. Test SC_UTF8 on SQL Server 2019 and later.
+
+### Reopen timing sample
+
+On this development machine at 87c1491, 11 debug opens of 100 tables
+with 20 columns each had medians of 82.16 ms for INT and 87.13 ms for
+Turkish NVARCHAR. This includes engine catalog initialization during
+other test activity. It is a local workload comparison, not a before/after
+measurement of the repair pass or a release performance claim.

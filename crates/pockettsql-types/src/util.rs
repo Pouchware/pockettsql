@@ -371,7 +371,7 @@ pub fn replace_text(
 }
 
 pub fn charindex(needle: &str, text: &str, start: i64, coll: crate::Collation) -> usize {
-    let sc = coll == crate::Collation::Latin1General100CiAsUtf8;
+    let sc = coll.supplementary_characters();
     let mut chars = needle.chars();
     let Some(first) = chars.next() else { return 0 };
     if chars.as_str().is_empty() {
@@ -384,6 +384,10 @@ pub fn charindex(needle: &str, text: &str, start: i64, coll: crate::Collation) -
     locate(&pattern, text.chars().map(|c| {
         (coll.pattern_char(c), if sc { 1 } else { c.len_utf16() })
     }), start)
+}
+
+pub fn binary_len(bytes: &[u8]) -> usize {
+    bytes.iter().rposition(|&b| b != b' ').map_or(0, |last| last + 1)
 }
 
 pub fn binary_index(needle: &[u8], bytes: &[u8], start: i64) -> usize {

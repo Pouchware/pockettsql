@@ -71,21 +71,27 @@ pub(super) fn register_string_and_convert_udfs(
     })?;
 
     // 4. String functions (T-SQL semantics!)
-    reg_det(conn, "tsql_len", 1, |ctx| {
-        match ctx.get_raw(0) {
-            ValueRef::Null => Ok(Value::Null),
-            ValueRef::Text(t) => {
-                let s = std::str::from_utf8(t).unwrap_or("");
-                // T-SQL LEN excludes trailing spaces
-                let trimmed = trim_trailing_spaces(s);
-                Ok(Value::Integer(trimmed.chars().count() as i64))
-            }
-            other => {
-                let s = value_ref_to_string(other);
-                Ok(Value::Integer(trim_trailing_spaces(&s).chars().count() as i64))
-            }
-        }
-    })?;
+    for arity in [1, 2] {
+        reg_det(conn, "tsql_len", arity, |ctx| {
+            use pockettsql_types::Collation;
+            let coll = if ctx.len() == 1 {
+                // Preserve scalar counting for legacy stored expressions.
+                Collation::Latin1General100CiAsSc
+            } else {
+                ctx.get_raw(1).as_str().ok().and_then(Collation::from_name)
+                    .ok_or_else(|| tsql_udf_err(448, 16, 1, "Invalid LEN collation."))?
+            };
+            let len = match ctx.get_raw(0) {
+                ValueRef::Null => return Ok(Value::Null),
+                ValueRef::Text(t) => coll.text_len(std::str::from_utf8(t)
+                    .map_err(|_| tsql_udf_err(245, 16, 1, "Invalid LEN input."))?),
+                ValueRef::Blob(b) => pockettsql_types::util::binary_len(b),
+                other => coll.text_len(&value_ref_to_string(other)),
+            };
+            Ok(Value::Integer(i64::try_from(len)
+                .map_err(|_| tsql_udf_err(8115, 16, 1, "LEN overflow."))?))
+        })?;
+    }
     reg_det(conn, "tsql_datalength", 1, |ctx| {
         match ctx.get_raw(0) {
             ValueRef::Null => Ok(Value::Null),

@@ -2477,3 +2477,8 @@ results. Keep procedure assignment separate from bulk and OUTPUT INTO.
 The typed run passed 58 of 59 groups on 2022 and 2025. Ten differing
 positions remain in OrderedWorkloads, in ALTER conversions, ordering
 and collation diagnostics. This is not a general compatibility rate.
+
+Both servers report 468 severity 16 state 9 for conflicting comparison
+collations. Expanded the existing write checks with equality, inequality,
+ordering, LIKE, IN and BETWEEN. The targeted rerun leaves eight positions
+in OrderedWorkloads, five ALTER diagnostic chains and three ordering cases.

@@ -300,6 +300,12 @@ public sealed partial class TypedOracleTests
             INSERT ConflictingKeys VALUES (1,N'I',N'ı'),(2,N'A',N'A');
             """);
         foreach (var sql in new[] {
+            "SELECT id FROM ConflictingKeys WHERE a=b",
+            "SELECT id FROM ConflictingKeys WHERE a<>b",
+            "SELECT id FROM ConflictingKeys WHERE a>b",
+            "SELECT id FROM ConflictingKeys WHERE a LIKE b",
+            "SELECT id FROM ConflictingKeys WHERE a IN (b)",
+            "SELECT id FROM ConflictingKeys WHERE a BETWEEN b AND b",
             "UPDATE ConflictingKeys SET id=id+10 WHERE a=b",
             "DELETE FROM ConflictingKeys WHERE a=b"
         })

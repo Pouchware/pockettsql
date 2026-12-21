@@ -1292,11 +1292,7 @@ impl Session {
             ));
         }
 
-        let needs_wal_sql = has_write
-            && !self.in_execute_batch
-            && ((!self.archiving_suppressed && self.instance.has_wal_archiver())
-                || (!self.replication_suppressed && self.instance.has_replication_hook()));
-
+        let needs_wal_sql = self.replay_request(&parsed);
         let mut child_vars = HashMap::new();
         let mut decl_inits: Vec<String> = Vec::new();
         let mut output_names: Vec<(String, Option<String>)> = Vec::new();
@@ -1370,6 +1366,8 @@ impl Session {
         let saved_scope_id = self.scope_identity.take();
         let saved_chain = self.ownership_chain_schema.take();
         let mut last_res = Ok(FlowSignal::None);
+        let parent_batch = self.in_execute_batch;
+        self.in_execute_batch |= needs_wal_sql;
         for b in batches.iter() {
             self.scope_identity = None;
             self.hoist_declares(&b.statements);
@@ -1378,26 +1376,20 @@ impl Session {
                 break;
             }
         }
+        self.in_execute_batch = parent_batch;
         self.ownership_chain_schema = saved_chain;
         self.scope_identity = saved_scope_id;
         let final_child_vars = std::mem::replace(&mut self.vars, saved_vars);
 
         last_res?;
 
-        if has_write
-            && !self.in_execute_batch
-            && (!self.archiving_suppressed || !self.replication_suppressed)
-        {
+        if needs_wal_sql {
             let replay_sql = if decl_inits.is_empty() {
-                stmt_sql.clone()
+                stmt_sql
             } else {
                 format!("{}\n{stmt_sql}", decl_inits.join("\n"))
             };
-            if self.trancount > 0 {
-                self.pending_wal_batches.push((db_at_start, replay_sql));
-            } else {
-                self.publish_write(&db_at_start, &replay_sql)?;
-            }
+            self.journal_request(&db_at_start, &replay_sql, has_write)?;
         }
 
         for (local_name, out_name) in output_names {

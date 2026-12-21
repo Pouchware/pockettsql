@@ -1253,3 +1253,33 @@ the first replayed sequence in the destination file, before the delayed
 second statement finishes. Reopening rejects access and recovery-only, then
 allows a fresh full restore. This covers one interruption point on local disk.
 It does not simulate torn sectors, power loss or interrupted master writes.
+
+### Restore exclusivity, object binding and write eligibility
+
+- A logical session pins its database before pool lookup. USE and reset acquire
+  the next pin before changing connections. An attachment retains its pin
+  until detach. Restore rejects active bindings with 3101 under the same lock
+  that excludes new opens during replay. See the [SQL Server error catalog](https://learn.microsoft.com/en-us/sql/relational-databases/errors-events/database-engine-events-and-errors-3000-to-3999?view=sql-server-ver17).
+  Independent raw catalog connections, out-of-process users and DROP/recreate
+  with retained handles still require additional lifetime coverage.
+- Main and attached table lookups use one metadata decoder. Never fall back to
+  dbo for a missing explicit schema or silently invent NVARCHAR for an invalid
+  type. Attach errors propagate, including 927 during recovery. Operations
+  that only mutate the current catalog reject foreign targets before the
+  first side effect (50000, unsupported). Cross-database DDL is partial.
+- New synonyms store bracket-escaped components. The binder and execution
+  paths share the parser. Old unescaped names that lost their original
+  boundaries cannot be recovered automatically. Review and recreate legacy
+  synonyms whose identifiers contain delimiters before using them for writes.
+- Check actual attachment use during binding, including indirect synonym
+  references. A shared compiled plan cannot depend on another connection's
+  alias. The group writer conservatively avoids sessions with attachments.
+- Direct DML, staged transactions and group writes share target metadata
+  checks for CT, CDC, encrypted columns, disabled constraints, triggers and
+  foreign keys. The former query against a nonexistent encryption table
+  disabled all three tracking/encryption checks. Local evidence includes
+  plan invalidation after enabling CT, encrypted column omission, distinct
+  logical sessions, per-schema writes and warmed allocation tests.
+
+Pending live comparisons include object error precedence, synonym behavior,
+cross-catalog triggers, isolation and metadata visibility under concurrent DDL.
